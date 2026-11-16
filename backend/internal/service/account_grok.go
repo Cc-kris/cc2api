@@ -3,6 +3,7 @@ package service
 import (
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
@@ -35,8 +36,10 @@ func (a *Account) IsOpenAICompatible() bool {
 		isDomesticOpenAICompatiblePlatform(a.Platform))
 }
 
+// isDomesticOpenAICompatiblePlatform 报告平台是否为国产单一厂商（kimi/zhipu/deepseek），
+// 由平台清单的 CNProvider 标记派生。
 func isDomesticOpenAICompatiblePlatform(platform string) bool {
-	return platform == PlatformKimi || platform == PlatformZhipu || platform == PlatformDeepSeek
+	return domain.IsCNProviderPlatform(platform)
 }
 
 // IsOpenAICompatibleAPIKey identifies API-key accounts that can use the

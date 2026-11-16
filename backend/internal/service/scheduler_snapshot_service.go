@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 )
 
@@ -1468,8 +1469,14 @@ func (l *fallbackLimiter) Allow() bool {
 	return true
 }
 
-func schedulerSnapshotPlatforms() [5]string {
-	return [5]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok}
+// schedulerSnapshotPlatforms 返回需要维护调度快照的具体平台，由平台清单派生：
+// 只包含走聊天网关的平台（anthropic / openai / gemini / antigravity）。seedace 与
+// ollama 没有聊天网关，不建桶；grok、kimi、zhipu、deepseek 经 openai 网关转发，
+// 与 anthropic / gemini / openai 一样维护 single / forced 两种模式。
+func schedulerSnapshotPlatforms() []string {
+	return domain.PlatformIDsWhere(func(spec domain.PlatformSpec) bool {
+		return spec.Gateway != domain.PlatformGatewayNone
+	})
 }
 
 func schedulerBucketsForGroup(groupID int64) []SchedulerBucket {
@@ -1480,8 +1487,9 @@ func schedulerBucketsForGroup(groupID int64) []SchedulerBucket {
 }
 
 func schedulerCanonicalBuckets(groupID int64) []SchedulerBucket {
-	buckets := make([]SchedulerBucket, 0, 12)
-	for _, platform := range schedulerSnapshotPlatforms() {
+	platforms := schedulerSnapshotPlatforms()
+	buckets := make([]SchedulerBucket, 0, 2*len(platforms))
+	for _, platform := range platforms {
 		buckets = append(buckets,
 			SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeSingle},
 			SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeForced},

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -38,10 +39,10 @@ func RegisterGatewayRoutes(
 	// 未分组 Key 拦截中间件（按协议格式区分错误响应）
 	requireGroupAnthropic := middleware.RequireGroupAssignment(settingService, middleware.AnthropicErrorWriter)
 	requireGroupGoogle := middleware.RequireGroupAssignment(settingService, middleware.GoogleErrorWriter)
+	// OpenAI 网关族：openai、grok 与国产兼容供应商（kimi/zhipu/deepseek）经
+	// OpenAI 网关转发，由平台清单派生；seedace / ollama 返回 false。
 	isOpenAICompatiblePlatform := func(c *gin.Context) bool {
-		platform := getGroupPlatform(c)
-		return platform == service.PlatformOpenAI || platform == service.PlatformGrok ||
-			platform == service.PlatformKimi || platform == service.PlatformZhipu || platform == service.PlatformDeepSeek
+		return domain.UsesOpenAIGateway(getGroupPlatform(c))
 	}
 	imagesHandler := func(c *gin.Context) {
 		switch getGroupPlatform(c) {

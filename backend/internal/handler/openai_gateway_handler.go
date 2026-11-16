@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -96,9 +97,11 @@ type grokMediaEligibilityProber interface {
 
 func openAICompatibleRequestPlatform(apiKey *service.APIKey) string {
 	if apiKey != nil && apiKey.Group != nil {
-		switch apiKey.Group.Platform {
-		case service.PlatformGrok, service.PlatformKimi, service.PlatformZhipu, service.PlatformDeepSeek:
-			return apiKey.Group.Platform
+		// grok 与国产兼容供应商（kimi/zhipu/deepseek）保留原平台做精确调度，
+		// 其余经 [OI] 网关的平台归一为 openai（平台清单派生）。
+		platform := apiKey.Group.Platform
+		if platform != service.PlatformOpenAI && domain.UsesOpenAIGateway(platform) {
+			return platform
 		}
 	}
 	return service.PlatformOpenAI

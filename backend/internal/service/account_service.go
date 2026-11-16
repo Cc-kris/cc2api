@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/shopspring/decimal"
@@ -533,6 +534,11 @@ func (s *AccountService) TestCredentials(ctx context.Context, id int64) error {
 	case PlatformSeedace:
 		return nil
 	default:
+		// 已登记但无专用测试逻辑的平台（如 grok）走 OpenAI 兼容检查，视为通过；
+		// ollama 虽已登记，但不在此处放行，仍报 unsupported，避免误以为可以测试连接。
+		if domain.IsConcretePlatform(account.Platform) && account.Platform != PlatformOllama {
+			return nil
+		}
 		return fmt.Errorf("unsupported platform: %s", account.Platform)
 	}
 }
