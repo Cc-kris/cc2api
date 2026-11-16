@@ -50,19 +50,11 @@ const (
 )
 
 // AllowedQuotaPlatforms 是允许设置 user × platform quota 的平台列表（单一权威来源）。
+// 由平台清单（domain/platforms.go）中 QuotaPlatform=true 的条目派生，顺序即展示顺序；
+// 不是分组平台或没有用户额度的平台（如 ollama）不在此列。
 // ent/schema/user_platform_quota.go 的 Validate 函数独立维护（构建期约束），
 // 若新增平台需同步修改该 schema。
-var AllowedQuotaPlatforms = []string{
-	PlatformAnthropic,
-	PlatformOpenAI,
-	PlatformGemini,
-	PlatformAntigravity,
-	PlatformGrok,
-	PlatformSeedace,
-	PlatformKimi,
-	PlatformZhipu,
-	PlatformDeepSeek,
-}
+var AllowedQuotaPlatforms = domain.QuotaPlatformIDs()
 
 // IsAllowedQuotaPlatform 报告 s 是否为合法的 quota platform 标识。
 func IsAllowedQuotaPlatform(s string) bool {
