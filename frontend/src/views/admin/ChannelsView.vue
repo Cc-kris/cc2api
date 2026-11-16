@@ -650,6 +650,7 @@ import { mTokToPerToken, perTokenToMTok, apiIntervalsToForm, formIntervalsToAPI,
 import type { AdminGroup, GroupPlatform } from '@/types'
 import type { Column } from '@/components/common/types'
 import { platformTextClass, platformBadgeLightClass } from '@/utils/platformColors'
+import { listGroupPlatforms } from '@/constants/platformCatalog'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -775,7 +776,9 @@ const form = reactive({
 let abortController: AbortController | null = null
 
 // ── Platform config ──
-const platformOrder: GroupPlatform[] = ['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'seedace', 'ollama', 'kimi', 'zhipu', 'deepseek']
+const platformOrder = computed<GroupPlatform[]>(() =>
+  listGroupPlatforms().map(platform => platform.id)
+)
 
 // ── Helpers ──
 function formatDate(value: string): string {
@@ -1211,12 +1214,15 @@ function apiToForm(channel: Channel): PlatformSection[] {
     if (p.platform) activePlatforms.add(p.platform as GroupPlatform)
   }
   for (const p of Object.keys(channel.model_mapping || {})) {
-    if (platformOrder.includes(p as GroupPlatform)) activePlatforms.add(p as GroupPlatform)
+    if (platformOrder.value.includes(p as GroupPlatform)) activePlatforms.add(p as GroupPlatform)
   }
 
-  // Build sections in platform order
+  // Build sections in platform order, then preserve unregistered historical entries.
   const sections: PlatformSection[] = []
-  for (const platform of platformOrder) {
+  const orderedPlatforms = [...platformOrder.value, ...activePlatforms].filter(
+    (platform, index, all) => all.indexOf(platform) === index
+  )
+  for (const platform of orderedPlatforms) {
     if (!activePlatforms.has(platform)) continue
 
     const groupIds = (channel.group_ids || []).filter(gid => groupPlatformMap.get(gid) === platform)

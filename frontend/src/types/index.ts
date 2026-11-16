@@ -503,7 +503,8 @@ export interface PaginationConfig {
 
 // ==================== API Key & Group Types ====================
 
-export type GroupPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek'
+/** A registered platform or the logical composite group. */
+export type GroupPlatform = AccountPlatform | 'composite'
 
 export type SubscriptionType = 'standard' | 'subscription'
 
@@ -729,7 +730,10 @@ export interface UpdateGroupRequest {
 
 // ==================== Account & Proxy Types ====================
 
-export type AccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek'
+/** Platforms with built-in labels, icons, colors or account forms. */
+export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek'
+/** Keep literal completion for built-ins while accepting newly registered backend platforms. */
+export type AccountPlatform = KnownAccountPlatform | (string & {})
 export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
 export type OAuthAddMethod = 'oauth' | 'setup-token'
 export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'

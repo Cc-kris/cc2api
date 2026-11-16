@@ -3315,13 +3315,13 @@
                       </tr>
                     </thead>
                     <tbody class="space-y-2">
-                      <tr v-for="p in (['anthropic', 'openai', 'gemini', 'antigravity', 'seedace'] as const)" :key="p" class="align-top">
+                      <tr v-for="row in defaultPlatformQuotaRows" :key="row.id" class="align-top">
                         <td class="pr-4 py-1">
-                          <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ p }}</span>
+                          <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ row.id }}</span>
                         </td>
                         <td class="pr-4 py-1">
                           <input
-                            v-model.number="form.default_platform_quotas[p]!.daily"
+                            v-model.number="row.quotas.daily"
                             type="number"
                             step="0.01"
                             min="0"
@@ -3331,7 +3331,7 @@
                         </td>
                         <td class="pr-4 py-1">
                           <input
-                            v-model.number="form.default_platform_quotas[p]!.weekly"
+                            v-model.number="row.quotas.weekly"
                             type="number"
                             step="0.01"
                             min="0"
@@ -3341,7 +3341,7 @@
                         </td>
                         <td class="py-1">
                           <input
-                            v-model.number="form.default_platform_quotas[p]!.monthly"
+                            v-model.number="row.quotas.monthly"
                             type="number"
                             step="0.01"
                             min="0"
@@ -3650,13 +3650,13 @@
                             </tr>
                           </thead>
                           <tbody>
-                            <tr v-for="p in (['anthropic', 'openai', 'gemini', 'antigravity', 'seedace'] as const)" :key="`${authSource.source}-pq-${p}`" class="align-top">
+                            <tr v-for="row in authSourcePlatformQuotaRows[authSource.source]" :key="`${authSource.source}-pq-${row.id}`" class="align-top">
                               <td class="pr-4 py-1">
-                                <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ p }}</span>
+                                <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ row.id }}</span>
                               </td>
                               <td class="pr-4 py-1">
                                 <input
-                                  v-model.number="authSourceDefaults[authSource.source].platform_quotas[p]!.daily"
+                                  v-model.number="row.quotas.daily"
                                   type="number"
                                   step="0.01"
                                   min="0"
@@ -3666,7 +3666,7 @@
                               </td>
                               <td class="pr-4 py-1">
                                 <input
-                                  v-model.number="authSourceDefaults[authSource.source].platform_quotas[p]!.weekly"
+                                  v-model.number="row.quotas.weekly"
                                   type="number"
                                   step="0.01"
                                   min="0"
@@ -3676,7 +3676,7 @@
                               </td>
                               <td class="py-1">
                                 <input
-                                  v-model.number="authSourceDefaults[authSource.source].platform_quotas[p]!.monthly"
+                                  v-model.number="row.quotas.monthly"
                                   type="number"
                                   step="0.01"
                                   min="0"
@@ -7341,6 +7341,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { listPlatforms } from "@/constants/platformCatalog";
 import { adminAPI } from "@/api";
 import {
   appendAuthSourceDefaultsToUpdateRequest,
@@ -7646,6 +7647,7 @@ type SettingsForm = Omit<
   | "wechat_connect_open_enabled"
   | "wechat_connect_mp_enabled"
   | "wechat_connect_mobile_enabled"
+  | "default_platform_quotas"
 > & {
   smtp_password: string;
   announcement_translation_api_key: string;
@@ -7666,8 +7668,45 @@ type SettingsForm = Omit<
   openai_advanced_scheduler_enabled: boolean;
   account_scheduling_thresholds: Record<string, number>;
   // 系统全局平台限额 map；form 内始终归一化为全平台对象（模板非空绑定依赖此不变量）
-  default_platform_quotas: DefaultPlatformQuotasMap;
+  default_platform_quotas: Record<string, import("@/api/admin/settings").PlatformQuotaLimits>;
 };
+
+const defaultPlatformQuotaRows = computed(() =>
+  listPlatforms()
+    .filter(platform => platform.quota_platform)
+    .map(platform => ({
+      id: platform.id,
+      quotas: form.default_platform_quotas[platform.id] ?? { daily: null, weekly: null, monthly: null },
+    })),
+);
+
+/** Rows changed by the template need a string index signature, unlike the narrow API map. */
+const indexedAuthSourceDefaults = computed(
+  () => authSourceDefaults as unknown as Record<
+    string,
+    { platform_quotas: Record<string, { daily: number | null; weekly: number | null; monthly: number | null }> }
+  >,
+);
+
+/** Catalog rows with guaranteed non-null bindings, filled into the reactive map when missing. */
+const authSourcePlatformQuotaRows = computed(() =>
+  Object.fromEntries(
+    authSourceDefaultsMeta.value.map(meta => {
+      const quotasMap = indexedAuthSourceDefaults.value[meta.source].platform_quotas;
+      return [
+        meta.source,
+        listPlatforms()
+          .filter(platform => platform.quota_platform)
+          .map(platform => {
+            if (!quotasMap[platform.id]) {
+              quotasMap[platform.id] = { daily: null, weekly: null, monthly: null };
+            }
+            return { id: platform.id, quotas: quotasMap[platform.id] };
+          }),
+      ];
+    }),
+  ),
+);
 
 const form = reactive<SettingsForm>({
   registration_enabled: true,
@@ -8652,7 +8691,7 @@ async function loadSettings(): Promise<boolean> {
     schedulerStickyWeighted.value = settings.openai_advanced_scheduler_sticky_weighted_enabled ?? false;
     schedulerSubscriptionPriority.value = settings.openai_advanced_scheduler_subscription_priority_enabled ?? false;
     form.account_scheduling_thresholds = { openai: 100, anthropic: 100, grok: 100, ...settings.account_scheduling_thresholds };
-    form.default_platform_quotas = normalizePlatformQuotasMap(settings.default_platform_quotas);
+    form.default_platform_quotas = normalizePlatformQuotasMap(settings.default_platform_quotas as DefaultPlatformQuotasMap) as Record<string, import("@/api/admin/settings").PlatformQuotaLimits>;
     form.backend_mode_enabled = settings.backend_mode_enabled;
     form.registration_domain_limit_enabled = settings.registration_domain_limit_enabled ?? false;
     form.registration_domain_limit_per_domain = settings.registration_domain_limit_per_domain || 3;
@@ -9374,7 +9413,7 @@ async function saveSettings() {
     schedulerStickyWeighted.value = updated.openai_advanced_scheduler_sticky_weighted_enabled ?? false;
     schedulerSubscriptionPriority.value = updated.openai_advanced_scheduler_subscription_priority_enabled ?? false;
     form.account_scheduling_thresholds = { openai: 100, anthropic: 100, grok: 100, ...updated.account_scheduling_thresholds };
-    form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas);
+    form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas as DefaultPlatformQuotasMap) as Record<string, import("@/api/admin/settings").PlatformQuotaLimits>;
     const updateXSearchPrice = (adminAPI.settings as typeof adminAPI.settings & { updateXSearchPrice?: (price: string) => Promise<{ price_per_request: string }> }).updateXSearchPrice;
     if (updateXSearchPrice) {
       xSearchPriceSaving.value = true;

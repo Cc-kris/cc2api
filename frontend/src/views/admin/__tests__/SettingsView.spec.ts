@@ -443,6 +443,11 @@ const baseSettingsResponse = {
     openai:      { daily: null, weekly: 12.5, monthly: null },
     gemini:      { daily: null, weekly: null, monthly: 200 },
     antigravity: { daily: null, weekly: null, monthly: null },
+    grok:        { daily: null, weekly: null, monthly: null },
+    seedace:     { daily: null, weekly: null, monthly: null },
+    kimi:        { daily: null, weekly: null, monthly: null },
+    zhipu:       { daily: null, weekly: null, monthly: null },
+    deepseek:    { daily: null, weekly: null, monthly: null },
   },
 };
 
@@ -1534,6 +1539,10 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(html).toContain("gemini");
     expect(html).toContain("antigravity");
     expect(html).toContain("seedace");
+    expect(html).toContain("grok");
+    expect(html).toContain("kimi");
+    expect(html).toContain("zhipu");
+    expect(html).toContain("deepseek");
   });
 
   it("保存时 updateSettings payload 应包含嵌套 default_platform_quotas 对象（含全平台）", async () => {
@@ -1552,7 +1561,7 @@ describe("admin SettingsView platform quota matrix", () => {
     // 应携带嵌套对象，而非扁平字段
     expect(payload).toHaveProperty("default_platform_quotas");
     const quotas = payload["default_platform_quotas"] as Record<string, unknown>;
-    const platforms = ["anthropic", "openai", "gemini", "antigravity", "seedace"];
+    const platforms = ["anthropic", "openai", "gemini", "antigravity", "grok", "seedace", "kimi", "zhipu", "deepseek"];
     for (const p of platforms) {
       expect(quotas).toHaveProperty(p);
       const pq = quotas[p] as Record<string, unknown>;

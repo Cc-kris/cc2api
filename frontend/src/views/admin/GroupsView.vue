@@ -3068,6 +3068,8 @@ import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
 import Select from "@/components/common/Select.vue";
 import PlatformIcon from "@/components/common/PlatformIcon.vue";
+import { GROUP_PLATFORM_OPTIONS } from "@/constants/platforms";
+import { platformLabel } from "@/utils/platformColors";
 import Icon from "@/components/icons/Icon.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
@@ -3142,18 +3144,7 @@ const exclusiveOptions = computed(() => [
   { value: "false", label: t("admin.groups.nonExclusive") },
 ]);
 
-const platformOptions = computed(() => [
-  { value: "anthropic", label: "Anthropic" },
-  { value: "openai", label: "OpenAI" },
-  { value: "gemini", label: "Gemini" },
-  { value: "antigravity", label: "Antigravity" },
-  { value: "grok", label: "Grok" },
-  { value: "seedace", label: "Seedace" },
-  { value: "ollama", label: "Ollama" },
-  { value: "kimi", label: "Kimi" },
-  { value: "zhipu", label: "智谱" },
-  { value: "deepseek", label: "DeepSeek" },
-]);
+const platformOptions = computed(() => GROUP_PLATFORM_OPTIONS);
 
 const groupPlatformValue = (value: unknown): GroupPlatform | undefined => {
   if (typeof value !== "string") return undefined;
@@ -3168,22 +3159,13 @@ const groupPlatformKey = (value: unknown): string => groupPlatformValue(value) |
 const groupPlatformLabel = (value: unknown): string => {
   const platform = groupPlatformKey(value);
   if (!platform) return "—";
-  const translated = t(`admin.groups.platforms.${platform}`, platform);
+  const translated = t(`admin.groups.platforms.${platform}`, platformLabel(platform));
   return typeof translated === "string" ? translated : platform;
 };
 
 const platformFilterOptions = computed(() => [
   { value: "", label: t("admin.groups.allPlatforms") },
-  { value: "anthropic", label: "Anthropic" },
-  { value: "openai", label: "OpenAI" },
-  { value: "gemini", label: "Gemini" },
-  { value: "antigravity", label: "Antigravity" },
-  { value: "grok", label: "Grok" },
-  { value: "seedace", label: "Seedace" },
-  { value: "ollama", label: "Ollama" },
-  { value: "kimi", label: "Kimi" },
-  { value: "zhipu", label: "智谱" },
-  { value: "deepseek", label: "DeepSeek" },
+  ...GROUP_PLATFORM_OPTIONS,
 ]);
 
 const editStatusOptions = computed(() => [
