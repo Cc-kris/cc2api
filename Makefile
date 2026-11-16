@@ -1,4 +1,4 @@
-.PHONY: build build-backend build-frontend build-datamanagementd test test-backend test-frontend test-frontend-critical test-datamanagementd secret-scan
+.PHONY: build build-backend build-frontend build-datamanagementd test test-backend test-frontend test-frontend-critical test-datamanagementd secret-scan generate-platform-catalog
 
 FRONTEND_CRITICAL_VITEST := \
 	src/views/auth/__tests__/LinuxDoCallbackView.spec.ts \
@@ -42,3 +42,8 @@ test-datamanagementd:
 
 secret-scan:
 	@python3 tools/secret_scan.py
+
+# 后端平台清单 domain/platforms.go 变更后，运行本目标重新生成前端内置清单。
+# TestFrontendBuiltinPlatformCatalogInSync 失败时也应运行本目标。
+generate-platform-catalog:
+	@cd backend && GOTOOLCHAIN=go1.27.4 GENERATE_PLATFORM_CATALOG=1 go test ./internal/service -run '^TestGenerateFrontendBuiltinPlatformCatalog$$' -count=1
