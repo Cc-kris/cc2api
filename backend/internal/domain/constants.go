@@ -28,6 +28,8 @@ const (
 	PlatformKimi        = "kimi"
 	PlatformZhipu       = "zhipu"
 	PlatformDeepSeek    = "deepseek"
+	// PlatformComposite 仅为后续组合分组能力保留，不登记为具体平台。
+	PlatformComposite = "composite"
 )
 
 // Account type constants
