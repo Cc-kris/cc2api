@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { platformQuotaPlatforms } from '@/api/admin/users'
+import {
+  BUILTIN_PLATFORM_CATALOG,
+  resetPlatformCatalog,
+  setPlatformCatalog,
+} from '@/constants/platformCatalog'
 
 const apiMocks = vi.hoisted(() => ({
   getPlatformQuotas: vi.fn(),
@@ -79,14 +85,11 @@ describe('UserPlatformQuotaModal', () => {
     expect(apiMocks.getPlatformQuotas).toHaveBeenCalledWith(99)
   })
 
-  it('空数据渲染全部 platform 行', async () => {
+  it('空数据渲染清单中的全部 platform 行（顺序同清单）', async () => {
     const w = await mountAndOpen()
-    const html = w.html()
-    expect(html).toContain('anthropic')
-    expect(html).toContain('openai')
-    expect(html).toContain('gemini')
-    expect(html).toContain('antigravity')
-    expect(html).toContain('seedace')
+    const rows = w.findAll('tbody tr')
+    expect(rows.map((r) => r.find('td').text())).toEqual(platformQuotaPlatforms())
+    expect(w.html()).toContain('ollama')
   })
 
   it('已有数据正确填充 limit input', async () => {
@@ -98,8 +101,8 @@ describe('UserPlatformQuotaModal', () => {
     })
     const w = await mountAndOpen()
     const inputs = w.findAll('input[type=number]')
-    // 5 platforms × 3 windows = 15 inputs
-    expect(inputs.length).toBe(15)
+    // All catalog platforms × 3 windows.
+    expect(inputs.length).toBe(platformQuotaPlatforms().length * 3)
     // 第一个 input 是 anthropic.daily = 10
     expect((inputs[0].element as HTMLInputElement).value).toBe('10')
   })
@@ -121,9 +124,95 @@ describe('UserPlatformQuotaModal', () => {
     expect(apiMocks.updatePlatformQuotas).toHaveBeenCalledTimes(1)
     const [uid, payload] = apiMocks.updatePlatformQuotas.mock.calls[0]
     expect(uid).toBe(99)
-    expect(payload).toHaveLength(5) // all platforms always submitted
+    expect(payload).toHaveLength(platformQuotaPlatforms().length)
     const openai = payload.find((p: any) => p.platform === 'openai')
     expect(openai.weekly_limit_usd).toBe(20)
+  })
+
+  it('数据加载前不渲染平台行，避免清单外的空绑定', async () => {
+    let resolveLoad: (value: unknown) => void = () => {}
+    apiMocks.getPlatformQuotas.mockReturnValueOnce(new Promise((resolve) => { resolveLoad = resolve }))
+    const w = mount(UserPlatformQuotaModal, { props: { show: false, user: makeUser() } })
+    await w.setProps({ show: true })
+    expect(w.findAll('tbody tr')).toHaveLength(0)
+    resolveLoad({ platform_quotas: [] })
+    await flushPromises()
+    expect(w.findAll('tbody tr').map((r) => r.find('td').text())).toEqual(platformQuotaPlatforms())
+  })
+
+  it('清单新增平台时按清单顺序渲染', async () => {
+    const builtin = BUILTIN_PLATFORM_CATALOG.platforms
+    setPlatformCatalog({
+      ...BUILTIN_PLATFORM_CATALOG,
+      platforms: [...builtin, { id: 'testprov', display_name: 'Test Provider' }],
+    })
+    try {
+      const w = await mountAndOpen()
+      const platforms = w.findAll('tbody tr').map((r) => r.find('td').text())
+      expect(platforms).toContain('testprov')
+      expect(platforms).toEqual(platformQuotaPlatforms())
+      const saveBtn = w.findAll('button')
+        .find((b) => b.text() === 'admin.users.platformQuota.save')
+      await saveBtn!.trigger('click')
+      await flushPromises()
+      const [, payload] = apiMocks.updatePlatformQuotas.mock.calls[0]
+      expect(payload.map((p: any) => p.platform)).toContain('testprov')
+    } finally {
+      resetPlatformCatalog()
+    }
+  })
+
+  it('加载失败仍生成完整清单行且可保存全部平台', async () => {
+    apiMocks.getPlatformQuotas.mockRejectedValueOnce(new Error('boom'))
+    const w = await mountAndOpen()
+    const rows = w.findAll('tbody tr')
+    expect(rows.map((r) => r.find('td').text())).toEqual(platformQuotaPlatforms())
+    const saveBtn = w.findAll('button')
+      .find((b) => b.text() === 'admin.users.platformQuota.save')
+    await saveBtn!.trigger('click')
+    await flushPromises()
+    const [, payload] = apiMocks.updatePlatformQuotas.mock.calls[0]
+    expect(payload.map((p: any) => p.platform)).toEqual(platformQuotaPlatforms())
+    expect(payload.every((p: any) => p.daily_limit_usd === null)).toBe(true)
+  })
+
+  it('只改目标窗口：其他平台与其他窗口的值原样提交', async () => {
+    apiMocks.getPlatformQuotas.mockResolvedValueOnce({
+      platform_quotas: [
+        { platform: 'anthropic', daily_limit_usd: 0, weekly_limit_usd: 12, monthly_limit_usd: 34,
+          daily_usage_usd: 1, weekly_usage_usd: 2, monthly_usage_usd: 3 },
+        { platform: 'seedace', daily_limit_usd: 7, weekly_limit_usd: null, monthly_limit_usd: null,
+          daily_usage_usd: 0, weekly_usage_usd: 0, monthly_usage_usd: 0 },
+      ],
+    })
+    const w = await mountAndOpen()
+    const openaiRow = w.findAll('tbody tr').find((r) => r.find('td').text() === 'openai')!
+    const openaiInputs = openaiRow.findAll('input[type=number]')
+    await openaiInputs[1].setValue('9.5') // openai.weekly
+    await w.findAll('button')
+      .find((b) => b.text() === 'admin.users.platformQuota.save')!.trigger('click')
+    await flushPromises()
+
+    const [, payload] = apiMocks.updatePlatformQuotas.mock.calls[0]
+    const byPlatform = Object.fromEntries(payload.map((p: any) => [p.platform, p]))
+    expect(byPlatform.openai).toEqual({
+      platform: 'openai',
+      daily_limit_usd: null,
+      weekly_limit_usd: 9.5,
+      monthly_limit_usd: null,
+    })
+    expect(byPlatform.anthropic).toEqual({
+      platform: 'anthropic',
+      daily_limit_usd: 0,
+      weekly_limit_usd: 12,
+      monthly_limit_usd: 34,
+    })
+    expect(byPlatform.seedace).toEqual({
+      platform: 'seedace',
+      daily_limit_usd: 7,
+      weekly_limit_usd: null,
+      monthly_limit_usd: null,
+    })
   })
 
   it('全部清空把所有 limit 置 null（确认通过）', async () => {

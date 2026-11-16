@@ -136,6 +136,7 @@ import { accountsAPI } from '@/api/admin/accounts'
 import ModelIcon from '@/components/common/ModelIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { allModels, getModelsByPlatform } from '@/composables/useModelWhitelist'
+import { isKnownPlatform } from '@/constants/platformCatalog'
 
 const { t } = useI18n()
 
@@ -174,11 +175,10 @@ const normalizedPlatforms = computed(() => {
   )
 })
 
-const upstreamSyncPlatforms = new Set(['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'seedace'])
 const canSyncUpstream = computed(() => {
   if (!props.accountId) return false
   if (normalizedPlatforms.value.length === 0) return true
-  return normalizedPlatforms.value.some(platform => upstreamSyncPlatforms.has(platform.toLowerCase()))
+  return normalizedPlatforms.value.some(platform => isKnownPlatform(platform.toLowerCase()))
 })
 
 const availableOptions = computed(() => {

@@ -21,9 +21,9 @@ describe('Grok admin configuration flow', () => {
     expect(source).toMatch(/const platformOrder = computed<GroupPlatform\[\]>\(\(\) =>\s*listGroupPlatforms/)
   })
 
-  it('allows live upstream model synchronization for Grok accounts', () => {
+  it('allows live upstream model synchronization for registered platforms', () => {
     const source = readSource('src/components/account/ModelWhitelistSelector.vue')
 
-    expect(source).toContain("'antigravity', 'grok', 'seedace'")
+    expect(source).toContain("isKnownPlatform(platform.toLowerCase())")
   })
 })
