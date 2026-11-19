@@ -1194,8 +1194,13 @@ func normalizeGrokExhaustedWindowResets(snapshot *xai.QuotaSnapshot, resetAt, no
 }
 
 func grokRateLimitResetAt(snapshot *xai.QuotaSnapshot, now time.Time) (time.Time, bool) {
+	resetAt, limited, _ := grokRateLimitResetWithAuthority(snapshot, now)
+	return resetAt, limited
+}
+
+func grokRateLimitResetWithAuthority(snapshot *xai.QuotaSnapshot, now time.Time) (reset time.Time, limited, authoritative bool) {
 	if snapshot == nil {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
 
 	// Retry-After is xAI's explicit retry boundary. Use the observation time so
@@ -1232,23 +1237,23 @@ func grokRateLimitResetAt(snapshot *xai.QuotaSnapshot, now time.Time) (time.Time
 		}
 	}
 	if !resetAt.IsZero() {
-		return resetAt, true
+		return resetAt, true, true
 	}
 	// An observed Retry-After is an absolute boundary once combined with the
 	// snapshot timestamp. Do not turn an expired persisted snapshot into a new
 	// rolling fallback cooldown, but still allow a later explicit window reset.
 	if retryAfterExpired {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
 	if exhausted || snapshot.StatusCode == http.StatusTooManyRequests {
-		return now.Add(grokRateLimitFallbackCooldown), true
+		return now.Add(grokRateLimitFallbackCooldown), true, false
 	}
-	return time.Time{}, false
+	return time.Time{}, false, false
 }
 
 func grokRateLimitResetAtForAccount(account *Account, snapshot *xai.QuotaSnapshot, now time.Time) (time.Time, bool) {
-	resetAt, limited := grokRateLimitResetAt(snapshot, now)
-	if !limited || !isGrokOAuthAccount(account) || snapshot == nil || snapshot.StatusCode != http.StatusTooManyRequests {
+	resetAt, limited, authoritative := grokRateLimitResetWithAuthority(snapshot, now)
+	if !limited || authoritative || !isGrokOAuthAccount(account) || snapshot == nil || snapshot.StatusCode != http.StatusTooManyRequests {
 		return resetAt, limited
 	}
 	if account.RateLimitedAt == nil || account.RateLimitResetAt == nil {

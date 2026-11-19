@@ -2740,11 +2740,9 @@ func TestHandleGrokAccountUpstreamError429UsesFallbackReset(t *testing.T) {
 
 func TestGrokRateLimitResetAtForAccountEscalatesRepeated429s(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	retryAfter := 45
 	snapshot := &xai.QuotaSnapshot{
-		StatusCode:        http.StatusTooManyRequests,
-		RetryAfterSeconds: &retryAfter,
-		UpdatedAt:         now.Format(time.RFC3339),
+		StatusCode: http.StatusTooManyRequests,
+		UpdatedAt:  now.Format(time.RFC3339),
 	}
 	tests := []struct {
 		name             string
@@ -2798,9 +2796,6 @@ func TestGrokRateLimitResetAtForAccountPreservesAuthoritativeAndQuietRecovery(t 
 	require.True(t, limited)
 	require.WithinDuration(t, now.Add(45*time.Second), resetAt, time.Second)
 
-	authoritativeReset := now.Add(2 * time.Hour)
-	remaining := int64(0)
-	snapshot.Requests = &xai.QuotaWindow{Remaining: &remaining, ResetUnix: grokInt64PtrForTest(authoritativeReset.Unix())}
 	recentReset := now.Add(-time.Second)
 	recentLimited := recentReset.Add(-grokRateLimitSustainedCooldown)
 	account.RateLimitResetAt = &recentReset
@@ -2808,7 +2803,15 @@ func TestGrokRateLimitResetAtForAccountPreservesAuthoritativeAndQuietRecovery(t 
 
 	resetAt, limited = grokRateLimitResetAtForAccount(account, snapshot, now)
 	require.True(t, limited)
-	require.WithinDuration(t, authoritativeReset, resetAt, time.Second)
+	require.Equal(t, now.Add(45*time.Second), resetAt, "explicit Retry-After takes precedence over the adaptive cooldown")
+
+	for _, authoritativeReset := range []time.Time{now.Add(time.Minute), now.Add(2 * time.Hour)} {
+		remaining := int64(0)
+		snapshot.Requests = &xai.QuotaWindow{Remaining: &remaining, ResetUnix: grokInt64PtrForTest(authoritativeReset.Unix())}
+		resetAt, limited = grokRateLimitResetAtForAccount(account, snapshot, now)
+		require.True(t, limited)
+		require.WithinDuration(t, authoritativeReset, resetAt, time.Second)
+	}
 }
 
 func TestGrokRateLimitResetAtForAccountLeavesAPIKey429PolicyUnchanged(t *testing.T) {
