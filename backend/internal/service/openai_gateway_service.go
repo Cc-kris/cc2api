@@ -4668,14 +4668,25 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	pendingLines := make([]string, 0, 8)
 	flushPending := false
+	residualEventOpen := false
 	flushPendingOutput := func() {
 		if !clientDisconnected && flushPending {
 			flusher.Flush()
 			flushPending = false
 		}
 	}
-	// EOF or a read error can leave a last event without a blank delimiter.
-	defer flushPendingOutput()
+	defer func() {
+		// On a nonterminal EOF/read error the handler may append response.failed.
+		// Separate it from an already-written residual; never release pendingLines
+		// here, since a staged preamble must remain eligible for failover.
+		if !clientDisconnected && flushPending && residualEventOpen && !sawDone && !sawTerminalEvent && !sawFailedEvent {
+			if _, err := io.WriteString(w, "\n"); err != nil {
+				clientDisconnected = true
+				return
+			}
+		}
+		flushPendingOutput()
+	}()
 	writePendingLines := func() bool {
 		s.noteStagedOpenAICodexTurnStateCommitted(c, account, stagedTurnState)
 		for _, pending := range pendingLines {
@@ -4895,6 +4906,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				clientDisconnected = true
 				continue
 			}
+			residualEventOpen = line != "" && len(afterContentParts) == 0
 			flushPending = true
 			if line == "" {
 				flushPendingOutput()
