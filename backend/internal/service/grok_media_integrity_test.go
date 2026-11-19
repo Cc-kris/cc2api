@@ -20,6 +20,58 @@ func TestGrokT33MediaCountsOnlyDeliveredImageEntries(t *testing.T) {
 	require.Equal(t, []string{"1024x1024", "2048x2048"}, usage.ImageOutputSizes)
 }
 
+type grokT33VideoBindingReader struct {
+	UsageLogRepository
+	grokVideoBillingRepository // unexpected writes fail; lookup must be read-only
+	read                       func(context.Context, int64, int64, *int64, string) (*GrokVideoTaskBinding, error)
+}
+
+func (r *grokT33VideoBindingReader) GetGrokVideoTaskBinding(ctx context.Context, apiKeyID, userID int64, groupID *int64, taskID string) (*GrokVideoTaskBinding, error) {
+	return r.read(ctx, apiKeyID, userID, groupID, taskID)
+}
+
+func TestGrokT33VideoBindingReadFailureDoesNotAuthorizeStickyAndLaterPollRecovers(t *testing.T) {
+	const taskID = "task-fixture"
+	const userID, apiKeyID, ownerID, staleOwnerID int64 = 41, 51, 63, 64
+	groupID := int64(7)
+	stored := &GrokVideoTaskBinding{AccountID: ownerID, CreatedAt: time.Unix(1700000000, 0), Billing: &GrokVideoBillingSnapshot{
+		Model: "grok-imagine-video", BillingModel: "grok-imagine-video", Resolution: "720p", Duration: 5,
+	}}
+	readErr := errors.New("fixture temporary binding read failure")
+	reads := 0
+	repo := &grokT33VideoBindingReader{read: func(_ context.Context, gotKeyID, gotUserID int64, gotGroupID *int64, gotTaskID string) (*GrokVideoTaskBinding, error) {
+		reads++
+		require.Equal(t, apiKeyID, gotKeyID)
+		require.Equal(t, userID, gotUserID)
+		require.Equal(t, &groupID, gotGroupID)
+		require.Equal(t, taskID, gotTaskID)
+		if reads == 1 {
+			return nil, readErr
+		}
+		snapshot := *stored.Billing
+		binding := *stored
+		binding.Billing = &snapshot
+		return &binding, nil
+	}}
+	cache := &stubGatewayCache{}
+	svc := &OpenAIGatewayService{usageLogRepo: repo, cache: cache}
+	ctx := context.Background()
+	cacheKey := svc.openAISessionCacheKey(GrokMediaVideoRequestSessionHash(taskID, userID, apiKeyID))
+	require.NoError(t, cache.SetSessionAccountID(ctx, groupID, cacheKey, staleOwnerID, time.Minute))
+
+	binding, err := svc.ResolveGrokMediaVideoTask(ctx, &groupID, taskID, userID, apiKeyID)
+	require.ErrorIs(t, err, readErr)
+	require.Nil(t, binding, "a sticky hint cannot authorize a poll during store failure")
+	require.Equal(t, 1, reads)
+	require.Equal(t, staleOwnerID, cache.sessionBindings[cacheKey])
+
+	binding, err = svc.ResolveGrokMediaVideoTask(ctx, &groupID, taskID, userID, apiKeyID)
+	require.NoError(t, err)
+	require.Equal(t, 2, reads)
+	require.Equal(t, stored, binding)
+	require.Equal(t, ownerID, cache.sessionBindings[cacheKey])
+}
+
 func TestGrokT33VideoSettlementRejectsMissingDurationAndRetriesWithStableKey(t *testing.T) {
 	usage := &openAIRecordUsageLogRepoStub{inserted: true}
 	debit := &openAIRecordUsageBillingRepoStub{}
