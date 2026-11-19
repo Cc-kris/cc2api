@@ -332,13 +332,12 @@ describe('EmailVerifyView', () => {
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 
-    expect(apiClientPostMock).toHaveBeenCalledWith('/auth/oauth/pending/create-account', {
+    const [path, payload] = apiClientPostMock.mock.calls.find(([path]) => path === '/auth/oauth/pending/create-account')!
+    expect(path).toBe('/auth/oauth/pending/create-account')
+    expect(payload).toStrictEqual({
       email: 'fresh@example.com',
       password: 'secret-123',
       verify_code: '123456',
-      invitation_code: undefined,
-      adopt_display_name: undefined,
-      adopt_avatar: undefined,
     })
     expect(persistOAuthTokenContextMock).toHaveBeenCalledWith({
       access_token: 'oauth-access-token',
@@ -370,6 +369,8 @@ describe('EmailVerifyView', () => {
       JSON.stringify({
         email: 'fresh@example.com',
         password: 'secret-123',
+        invitation_code: 'INVITE-FIXTURE',
+        pending_adoption_decision: { adopt_display_name: false, adopt_avatar: true },
       })
     )
     apiClientPostMock.mockResolvedValue({
@@ -402,6 +403,9 @@ describe('EmailVerifyView', () => {
       email: 'fresh@example.com',
       password: 'secret-123',
       verify_code: '123456',
+      invitation_code: 'INVITE-FIXTURE',
+      adopt_display_name: false,
+      adopt_avatar: true,
     })
     expect(setPendingAuthSessionMock).toHaveBeenCalledWith({
       token: '',
