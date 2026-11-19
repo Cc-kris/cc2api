@@ -4717,8 +4717,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 
-	for documentScanner.Scan() {
+	terminalFrameComplete := false
+	for !terminalFrameComplete && documentScanner.Scan() {
 		line := documentScanner.Text()
+		// Process the blank delimiter before finishing. A pending bare error
+		// (even if followed by [DONE]) still needs an authoritative terminal.
+		terminalFrameComplete = line == "" && sawTerminalEvent && len(bareErrorPayload) == 0
 		if strings.HasPrefix(strings.TrimSpace(line), "event:") {
 			billingPayload = appendFinanceBillingPayload(billingPayload, []byte(strings.TrimSpace(line)+"\n"))
 		}
@@ -6339,6 +6343,12 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		}
 	}
 
+	terminalFrameComplete := func() bool {
+		// A data line alone is not a finished SSE frame. Keep reading through
+		// the delimiter, and never treat [DONE] after a bare error as success.
+		return sawTerminalEvent && !eventInProgress && len(bareErrorPayload) == 0
+	}
+
 	// 无超时/无 keepalive 的常见路径走同步扫描，减少 goroutine 与 channel 开销。
 	if streamInterval <= 0 && keepaliveInterval <= 0 {
 		defer putSSEScannerBuf64K(scanBuf)
@@ -6346,6 +6356,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			processSSELine(documentScanner.Text(), true)
 			if streamFailoverErr != nil {
 				return resultWithUsage(), streamFailoverErr
+			}
+			if terminalFrameComplete() {
+				return finalizeStream()
 			}
 		}
 		if result, err, done := handleScanErr(documentScanner.Err()); done {
@@ -6399,10 +6412,17 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if streamFailoverErr != nil {
 				return resultWithUsage(), streamFailoverErr
 			}
+			if terminalFrameComplete() {
+				result, err := finalizeStream()
+				// The scanner goroutine may already be blocked reading the next frame.
+				_ = resp.Body.Close()
+				return result, err
+			}
 
 		case <-intervalCh:
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
-			if time.Since(lastRead) < streamInterval {
+			if len(events) > 0 || time.Since(lastRead) < streamInterval {
+				// The watchdog must not preempt frames already read upstream.
 				continue
 			}
 			return handleIdleTimeout()
