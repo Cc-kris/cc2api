@@ -4634,7 +4634,7 @@ export default {
       accountTestMedia: {
         imageLabel: '参考图片（可选）',
         firstFrameLabel: '首帧图片（可选）',
-        imageHint: '支持 PNG、JPEG、WebP 或 GIF，最大 6 MB。',
+        imageHint: '支持 PNG、JPEG、WebP 或 GIF，最大 4 MiB。每边须为 8–8192 像素。',
         imageInvalid: '请选择 PNG、JPEG、WebP 或 GIF 图片。',
         imageReading: '请等待图片加载完成。',
         imagePreview: '所选图片预览',

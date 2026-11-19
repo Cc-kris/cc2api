@@ -29,7 +29,7 @@ import LocalFilePicker from '@/components/common/LocalFilePicker.vue'
 const props = defineProps<{ mode: 'image' | 'video' | 'other'; disabled?: boolean }>()
 const { t } = useI18n()
 const imageTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
-const maxImageBytes = 6 * 1024 * 1024
+const maxImageBytes = 4 * 1024 * 1024
 const isMedia = computed(() => props.mode === 'image' || props.mode === 'video')
 const image = ref<{ name: string; dataURL: string }>()
 const imageError = ref('')

@@ -4491,7 +4491,7 @@ export default {
       accountTestMedia: {
         imageLabel: 'Reference image (optional)',
         firstFrameLabel: 'First-frame image (optional)',
-        imageHint: 'PNG, JPEG, WebP or GIF, up to 6 MB.',
+        imageHint: 'PNG, JPEG, WebP or GIF, up to 4 MiB. Each side must be 8–8192 pixels.',
         imageInvalid: 'Choose a PNG, JPEG, WebP or GIF image.',
         imageReading: 'Wait for the image to finish loading.',
         imagePreview: 'Selected image preview',
