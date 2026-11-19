@@ -262,7 +262,9 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 	mappedModel string,
 ) ([]byte, error) {
 	if strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") {
-		body, err := convertClaudeMessagesToGeminiGenerateContent(claudeBody)
+		// Use the mapped model's sampling policy, not the client-supplied alias.
+		allowSampling := !antigravity.IsGeminiReasoningModel(mappedModel)
+		body, err := convertClaudeMessagesToGeminiGenerateContentWithSampling(claudeBody, allowSampling)
 		if err != nil {
 			return nil, err
 		}

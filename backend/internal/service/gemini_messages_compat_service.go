@@ -3821,6 +3821,10 @@ func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
 }
 
 func convertClaudeMessagesToGeminiGenerateContent(body []byte) ([]byte, error) {
+	return convertClaudeMessagesToGeminiGenerateContentWithSampling(body, true)
+}
+
+func convertClaudeMessagesToGeminiGenerateContentWithSampling(body []byte, allowSampling bool) ([]byte, error) {
 	var req map[string]any
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, err
@@ -3846,7 +3850,7 @@ func convertClaudeMessagesToGeminiGenerateContent(body []byte) ([]byte, error) {
 		out["tools"] = tools
 	}
 
-	generationConfig := convertClaudeGenerationConfig(req)
+	generationConfig := convertClaudeGenerationConfig(req, allowSampling)
 	if generationConfig != nil {
 		out["generationConfig"] = generationConfig
 	}
@@ -4417,19 +4421,21 @@ func schemaNumberFloat64(value any) (float64, bool) {
 	}
 }
 
-func convertClaudeGenerationConfig(req map[string]any) map[string]any {
+func convertClaudeGenerationConfig(req map[string]any, allowSampling bool) map[string]any {
 	out := make(map[string]any)
 	if mt, ok := asInt(req["max_tokens"]); ok && mt > 0 {
 		out["maxOutputTokens"] = mt
 	}
-	if temp, ok := req["temperature"].(float64); ok {
-		out["temperature"] = temp
-	}
-	if topP, ok := req["top_p"].(float64); ok {
-		out["topP"] = topP
-	}
-	if stopSeq, ok := req["stop_sequences"].([]any); ok && len(stopSeq) > 0 {
-		out["stopSequences"] = stopSeq
+	if allowSampling {
+		if temp, ok := req["temperature"].(float64); ok {
+			out["temperature"] = temp
+		}
+		if topP, ok := req["top_p"].(float64); ok {
+			out["topP"] = topP
+		}
+		if stopSeq, ok := req["stop_sequences"].([]any); ok && len(stopSeq) > 0 {
+			out["stopSequences"] = stopSeq
+		}
 	}
 	if len(out) == 0 {
 		return nil
