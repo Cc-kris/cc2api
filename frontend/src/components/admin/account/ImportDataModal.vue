@@ -16,29 +16,17 @@
         {{ t('admin.accounts.dataImportWarning') }}
       </div>
 
-      <div>
-        <label class="input-label">{{ t('admin.accounts.dataImportFile') }}</label>
-        <div
-          class="flex items-center justify-between gap-3 rounded-lg border border-dashed border-gray-300 bg-gray-50 px-4 py-3 dark:border-dark-600 dark:bg-dark-800"
-        >
-          <div class="min-w-0">
-            <div class="truncate text-sm text-gray-700 dark:text-dark-200">
-              {{ fileName || t('admin.accounts.dataImportSelectFile') }}
-            </div>
-            <div class="text-xs text-gray-500 dark:text-dark-400">JSON (.json)</div>
-          </div>
-          <button type="button" class="btn btn-secondary shrink-0" @click="openFilePicker">
-            {{ t('common.chooseFile') }}
-          </button>
-        </div>
-        <input
-          ref="fileInput"
-          type="file"
-          class="hidden"
-          accept="application/json,.json"
-          @change="handleFileChange"
-        />
-      </div>
+      <LocalFilePicker
+        class="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-3 dark:border-dark-600 dark:bg-dark-800"
+        accept="application/json,.json"
+        :label="t('admin.accounts.dataImportFile')"
+        :file-name="file?.name"
+        :error="fileError"
+        :disabled="importing"
+        hint="JSON (.json)"
+        @select="setFile"
+        @cancel="setFile(null)"
+      />
 
       <div
         v-if="result"
@@ -88,6 +76,7 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import LocalFilePicker from '@/components/common/LocalFilePicker.vue'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import type { AdminDataImportResult } from '@/types'
@@ -111,31 +100,16 @@ const importing = ref(false)
 const file = ref<File | null>(null)
 const result = ref<AdminDataImportResult | null>(null)
 
-const fileInput = ref<HTMLInputElement | null>(null)
-const fileName = computed(() => file.value?.name || '')
-
+const fileError = ref('')
 const errorItems = computed(() => result.value?.errors || [])
 
-watch(
-  () => props.show,
-  (open) => {
-    if (open) {
-      file.value = null
-      result.value = null
-      if (fileInput.value) {
-        fileInput.value.value = ''
-      }
-    }
-  }
-)
+watch(() => props.show, () => setFile(null))
 
-const openFilePicker = () => {
-  fileInput.value?.click()
-}
-
-const handleFileChange = (event: Event) => {
-  const target = event.target as HTMLInputElement
-  file.value = target.files?.[0] || null
+function setFile(next: File | null) {
+  if (importing.value) return
+  file.value = next
+  result.value = null
+  fileError.value = ''
 }
 
 const handleClose = () => {
@@ -162,12 +136,14 @@ const readFileAsText = async (sourceFile: File): Promise<string> => {
 }
 
 const handleImport = async () => {
+  if (importing.value) return
   if (!file.value) {
-    appStore.showError(t('admin.accounts.dataImportSelectFile'))
+    fileError.value = t('admin.accounts.dataImportSelectFile')
     return
   }
 
   importing.value = true
+  fileError.value = ''
   try {
     const text = await readFileAsText(file.value)
     const dataPayload = JSON.parse(text)
@@ -194,7 +170,7 @@ const handleImport = async () => {
     }
   } catch (error: any) {
     if (error instanceof SyntaxError) {
-      appStore.showError(t('admin.accounts.dataImportParseFailed'))
+      fileError.value = t('admin.accounts.dataImportParseFailed')
     } else {
       appStore.showError(error?.message || t('admin.accounts.dataImportFailed'))
     }
