@@ -202,6 +202,25 @@ export function serializeHeaderOverrideRows(rows: HeaderOverrideRow[]): string {
 /** OAuth 账号建号/刷新默认写入的 CLI 网关 host——只有它视同"未定制"。 */
 const GROK_DEFAULT_GATEWAY_HOST = 'cli-chat-proxy.grok.com'
 
+// Match the server's HTTPS and URL component checks before exchanging tokens.
+// Check delimiters as well as parsed properties: URL.search is empty for a trailing '?'.
+export function isValidGrokUpstreamBaseUrl(value: string): boolean {
+  const trimmed = value.trim()
+  if (!/^https:\/\//i.test(trimmed) || /[?#\\]/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (!parsed.hostname || parsed.username || parsed.password) return false
+    const host = parsed.hostname.toLowerCase()
+    if (host === GROK_DEFAULT_GATEWAY_HOST || host === 'api.x.ai' || host.endsWith('.api.x.ai')) {
+      const path = parsed.pathname.replace(/\/+$/, '')
+      return path === '' || path === '/v1'
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * 判断 Grok 账号存储的 base_url 是否为主动指定的上游端点。
  * 运营方可在官方 API / 区域 API / 第三方转发地址之间手动切换（应对单端点

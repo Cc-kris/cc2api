@@ -4009,7 +4009,7 @@ export default {
         hint: '开启后账号流量（对话/媒体/探测）改发指定地址；OAuth 授权与令牌刷新不受影响，仍走官方端点。',
         placeholder: 'https://relay.example.com/v1',
         required: '开启自定义上游地址后必须填写地址',
-        invalid: '上游地址格式不正确（需为 http(s):// 开头的完整地址）',
+        invalid: '请输入不含登录信息、查询参数或片段的完整 HTTPS 地址。官方端点仅接受根路径或 /v1。',
         presets: {
           cli: 'CLI 网关',
           official: '官方 API'

@@ -3853,7 +3853,7 @@ export default {
         hint: 'When enabled, account traffic (chat/media/probes) is forwarded to the specified address. OAuth authorization and token refresh are unaffected and stay on the official endpoints.',
         placeholder: 'https://relay.example.com/v1',
         required: 'An address is required when Custom Upstream URL is enabled',
-        invalid: 'Invalid upstream address (must be a full http(s):// URL)',
+        invalid: 'Enter a full HTTPS URL without login details, a query, or a fragment. Official endpoints accept only the root or /v1 path.',
         presets: {
           cli: 'CLI Gateway',
           official: 'Official API'

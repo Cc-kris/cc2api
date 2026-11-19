@@ -588,6 +588,7 @@
             type="text"
             class="input"
             data-testid="grok-custom-base-url-input"
+            :aria-label="t('admin.accounts.grokCustomBaseUrl.title')"
             :placeholder="t('admin.accounts.grokCustomBaseUrl.placeholder')"
           />
           <GrokBaseUrlPresets @select="grokOAuthBaseUrl = $event" />
@@ -2535,6 +2536,7 @@ import {
   applyInterceptWarmup,
   isCustomGrokBaseUrl,
   isHeaderOverrideCapable,
+  isValidGrokUpstreamBaseUrl,
   splitHeaderOverridesObject,
   validateHeaderOverrideRows,
   type HeaderOverrideRow
@@ -4189,7 +4191,7 @@ const handleSubmit = async () => {
           appStore.showError(t('admin.accounts.grokCustomBaseUrl.required'))
           return
         }
-        if (!/^https?:\/\//i.test(trimmedBaseUrl)) {
+        if (!isValidGrokUpstreamBaseUrl(trimmedBaseUrl)) {
           appStore.showError(t('admin.accounts.grokCustomBaseUrl.invalid'))
           return
         }

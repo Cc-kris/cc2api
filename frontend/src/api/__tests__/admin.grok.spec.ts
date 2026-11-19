@@ -17,10 +17,10 @@ describe('admin Grok SSO import API', () => {
   })
 
   it.each([
-    [1, 180_000],
-    [3, 180_000],
-    [4, 270_000],
-    [7, 360_000],
+    [1, 210_000],
+    [3, 210_000],
+    [4, 330_000],
+    [7, 450_000],
   ])('uses a timeout sized for %i keys', async (keyCount, expectedTimeout) => {
     expect(getGrokSSOImportTimeout(keyCount)).toBe(expectedTimeout)
 

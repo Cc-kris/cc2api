@@ -124,8 +124,7 @@ export function useGrokOAuth() {
       sub: tokenInfo.sub,
       team_id: tokenInfo.team_id,
       subscription_tier: tokenInfo.subscription_tier,
-      entitlement_status: tokenInfo.entitlement_status,
-      base_url: 'https://cli-chat-proxy.grok.com/v1'
+      entitlement_status: tokenInfo.entitlement_status
     }
     if (tokenInfo.refresh_token) credentials.refresh_token = tokenInfo.refresh_token
     if (tokenInfo.id_token) credentials.id_token = tokenInfo.id_token

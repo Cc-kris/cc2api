@@ -2,8 +2,19 @@ import { describe, it, expect } from 'vitest'
 import {
   ANTIGRAVITY_PROJECT_ID_CREDENTIAL_KEY,
   applyAntigravityProjectID,
-  applyInterceptWarmup
+  applyInterceptWarmup,
+  isValidGrokUpstreamBaseUrl
 } from '../credentialsBuilder'
+
+describe('isValidGrokUpstreamBaseUrl', () => {
+  it.each(['https://api.x.ai', 'https://api.x.ai/v1/', 'https://relay.example.com/team/v1'])('allows %s', (url) => {
+    expect(isValidGrokUpstreamBaseUrl(url)).toBe(true)
+  })
+
+  it.each(['https://api.x.ai/v1?', 'https://api.x.ai/v1?key=value', 'https://api.x.ai/v1#', 'https://api.x.ai/v2', 'http://api.x.ai/v1'])('rejects %s', (url) => {
+    expect(isValidGrokUpstreamBaseUrl(url)).toBe(false)
+  })
+})
 
 describe('applyInterceptWarmup', () => {
   it('create + enabled=true: should set intercept_warmup_requests to true', () => {

@@ -2015,6 +2015,7 @@
             type="text"
             class="input"
             data-testid="grok-custom-base-url-input"
+            :aria-label="t('admin.accounts.grokCustomBaseUrl.title')"
             :placeholder="t('admin.accounts.grokCustomBaseUrl.placeholder')"
           />
           <GrokBaseUrlPresets @select="grokOAuthBaseUrl = $event" />
@@ -3562,6 +3563,7 @@ import {
   applyHeaderOverride,
   applyInterceptWarmup,
   isHeaderOverrideCapable,
+  isValidGrokUpstreamBaseUrl,
   validateHeaderOverrideRows,
   type HeaderOverrideRow
 } from '@/components/account/credentialsBuilder'
@@ -3779,7 +3781,7 @@ const validateGrokOAuthUpstreamConfig = (): boolean => {
       appStore.showError(t('admin.accounts.grokCustomBaseUrl.required'))
       return false
     }
-    if (!/^https?:\/\//i.test(trimmed)) {
+    if (!isValidGrokUpstreamBaseUrl(trimmed)) {
       appStore.showError(t('admin.accounts.grokCustomBaseUrl.invalid'))
       return false
     }
