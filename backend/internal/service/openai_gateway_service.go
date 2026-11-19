@@ -5407,10 +5407,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		}
 	}
 
-	// Whitelist passthrough headers
+	// OpenAI-Beta on native Responses is caller-owned, apart from the exact
+	// legacy OAuth token filtered below. Do not add it to unrelated routes.
+	responsesPath := isOpenAIResponsesRequestPath(c)
 	for key, values := range c.Request.Header {
 		lowerKey := strings.ToLower(key)
-		if openaiAllowedHeaders[lowerKey] {
+		if openaiAllowedHeaders[lowerKey] || (responsesPath && lowerKey == "openai-beta") {
 			for _, v := range values {
 				req.Header.Add(key, v)
 			}
@@ -5430,7 +5432,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 			if req.Header.Get("OpenAI-Beta") == "" {
 				req.Header.Set("OpenAI-Beta", openAILegacyResponsesBeta)
 			}
-			if isOpenAIResponsesRequestPath(c) {
+			if responsesPath {
 				stripOpenAILegacyResponsesBetaHeader(req.Header)
 			}
 			req.Header.Set("originator", resolveOpenAIUpstreamOriginator(c, isCodexCLI))
