@@ -34,6 +34,7 @@ func newGatewayRoutesTestRouterForPlatform(platform string) *gin.Engine {
 				GroupID: &groupID,
 				Group:   &service.Group{Platform: platform},
 			})
+			c.Set(string(servermiddleware.ContextKeyUser), servermiddleware.AuthSubject{UserID: 1})
 			c.Next()
 		}),
 		nil,
@@ -44,6 +45,24 @@ func newGatewayRoutesTestRouterForPlatform(platform string) *gin.Engine {
 	)
 
 	return router
+}
+
+func TestGatewayRoutesSeedaceUsesVideoOnly(t *testing.T) {
+	router := newGatewayRoutesTestRouterForPlatform(service.PlatformSeedace)
+	for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+		// The generic gateway validates the request body. The empty OpenAI handler
+		// would instead return Service Unavailable for missing dependencies.
+		require.Equal(t, http.StatusBadRequest, w.Code, path)
+		require.Contains(t, w.Body.String(), "Request body is empty", path)
+	}
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/video/generations", nil))
+	// No video service is configured here, but the Seedace handler is reached.
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Contains(t, w.Body.String(), "Seedace video service is unavailable")
 }
 
 func TestGatewayRoutesGrokCountTokensEstimatesLocally(t *testing.T) {

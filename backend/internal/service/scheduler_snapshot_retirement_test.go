@@ -262,5 +262,9 @@ func TestSchedulerFallbackReturnsDBAccountsWhenBucketRetired(t *testing.T) {
 	require.Zero(t, published)
 }
 
-func (c *retirementRaceCache) TryAcquireGroupLifecycleLease(context.Context, int64, time.Duration) (SchedulerGroupLifecycleLease, bool, error) { return SchedulerGroupLifecycleLease{}, false, nil }
-func (c *retirementRaceCache) ReleaseGroupLifecycleLease(context.Context, SchedulerGroupLifecycleLease) error { return nil }
+func (c *retirementRaceCache) TryAcquireGroupLifecycleLease(context.Context, int64, time.Duration) (SchedulerGroupLifecycleLease, bool, error) {
+	return SchedulerGroupLifecycleLease{}, false, nil
+}
+func (c *retirementRaceCache) ReleaseGroupLifecycleLease(context.Context, SchedulerGroupLifecycleLease) error {
+	return nil
+}

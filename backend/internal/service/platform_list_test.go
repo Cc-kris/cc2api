@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,24 +53,36 @@ func TestPlatformListDerivedPredicatesMatchLegacy(t *testing.T) {
 	require.False(t, IsAllowedQuotaPlatform(PlatformOllama))
 	require.False(t, domain.UsesOpenAIGateway(PlatformOllama))
 
-	// 新增的四项全部走 OpenAI 网关，与旧实现行为一致。
-	for _, p := range []string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek} {
+	// 保留旧 OpenAI 账号范围，确保账号与 HTTP 网关使用同一平台判断。
+	for _, p := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek} {
 		require.True(t, domain.UsesOpenAIGateway(p), p)
+		require.True(t, (&Account{Platform: p}).IsOpenAICompatible(), p)
 	}
+	for _, p := range []string{PlatformAnthropic, PlatformGemini, PlatformAntigravity, PlatformSeedace, PlatformOllama, "unknown"} {
+		require.False(t, (&Account{Platform: p}).IsOpenAICompatible(), p)
+	}
+	require.False(t, (*Account)(nil).IsOpenAICompatible())
+}
 
-	// 派生网关平台列表与旧硬编码集合一致（V06-AC03 覆盖的调度桶范围）。
-	derivedGateway := domain.PlatformIDsWhere(func(s domain.PlatformSpec) bool {
-		return s.Gateway != domain.PlatformGatewayNone
-	})
-	require.NotContains(t, derivedGateway, PlatformSeedace)
-	require.NotContains(t, derivedGateway, PlatformOllama)
-	require.ElementsMatch(t,
-		[]string{
-			PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
-			PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
-		},
-		derivedGateway,
-	)
+func TestPlatformListGatewayConsumers(t *testing.T) {
+	want := []string{
+		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
+		PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+	}
+	// AC03: every chat gateway platform gets both canonical scheduler modes.
+	require.ElementsMatch(t, want, schedulerSnapshotPlatforms())
+	require.ElementsMatch(t, want, model.AllPlatforms())
+
+	const groupID int64 = 51
+	buckets := schedulerCanonicalBuckets(groupID)
+	for _, platform := range want {
+		for _, mode := range []string{SchedulerModeSingle, SchedulerModeForced} {
+			require.Contains(t, buckets, SchedulerBucket{GroupID: groupID, Platform: platform, Mode: mode})
+		}
+	}
+	for _, bucket := range buckets {
+		require.Contains(t, want, bucket.Platform)
+	}
 }
 
 // TestGetDefaultPlatformQuotas_DerivedKeys 验证默认额度 map 现在包含全部 9 个 key，

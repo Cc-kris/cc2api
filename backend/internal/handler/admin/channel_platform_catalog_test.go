@@ -1,0 +1,29 @@
+package admin
+
+import (
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPlatformLiteLLMProviderUsesLocalOverrides(t *testing.T) {
+	for platform, want := range map[string]string{
+		service.PlatformAnthropic:   "anthropic",
+		service.PlatformOpenAI:      "openai",
+		service.PlatformGemini:      "google",
+		service.PlatformAntigravity: "anthropic",
+		service.PlatformGrok:        "xai",
+		service.PlatformKimi:        "moonshot",
+		service.PlatformZhipu:       "zhipu",
+		service.PlatformDeepSeek:    "deepseek",
+	} {
+		got, ok := platformLiteLLMProvider(platform)
+		require.True(t, ok, platform)
+		require.Equal(t, want, got, platform)
+	}
+	for _, platform := range []string{service.PlatformSeedace, service.PlatformOllama, "unknown"} {
+		_, ok := platformLiteLLMProvider(platform)
+		require.False(t, ok, platform)
+	}
+}

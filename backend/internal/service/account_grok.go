@@ -31,9 +31,9 @@ func (a *Account) IsGrokOAuth() bool {
 	return a.IsGrok() && a.Type == AccountTypeOAuth
 }
 
+// IsOpenAICompatible reports whether the account's platform uses the OpenAI gateway.
 func (a *Account) IsOpenAICompatible() bool {
-	return a != nil && (a.Platform == PlatformOpenAI || a.Platform == PlatformGrok ||
-		isDomesticOpenAICompatiblePlatform(a.Platform))
+	return a != nil && domain.UsesOpenAIGateway(a.Platform)
 }
 
 // isDomesticOpenAICompatiblePlatform 报告平台是否为国产单一厂商（kimi/zhipu/deepseek），

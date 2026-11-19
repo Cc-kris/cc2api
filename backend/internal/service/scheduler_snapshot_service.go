@@ -1469,10 +1469,9 @@ func (l *fallbackLimiter) Allow() bool {
 	return true
 }
 
-// schedulerSnapshotPlatforms 返回需要维护调度快照的具体平台，由平台清单派生：
-// 只包含走聊天网关的平台（anthropic / openai / gemini / antigravity）。seedace 与
-// ollama 没有聊天网关，不建桶；grok、kimi、zhipu、deepseek 经 openai 网关转发，
-// 与 anthropic / gemini / openai 一样维护 single / forced 两种模式。
+// schedulerSnapshotPlatforms 从平台清单选出所有有聊天网关的平台（包括经 OpenAI
+// 网关转发的 grok、kimi、zhipu、deepseek），用于预建 single / forced 调度桶。
+// seedace 和 ollama 没有聊天网关，不预建调度桶。
 func schedulerSnapshotPlatforms() []string {
 	return domain.PlatformIDsWhere(func(spec domain.PlatformSpec) bool {
 		return spec.Gateway != domain.PlatformGatewayNone
