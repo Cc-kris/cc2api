@@ -29,7 +29,11 @@ func (s *grokStandaloneFakeUpstream) Do(req *http.Request, _ string, _ int64, _ 
 		return nil, err
 	}
 	s.requests = append(s.requests, string(body))
-	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"resp_search","object":"response","status":"completed","output":[{"id":"native_search","type":"web_search_call","status":"completed","action":{"sources":[{"url":"https://example.test/results","title":"Result","snippet":"Matches query"}]}}],"usage":{"input_tokens":300,"output_tokens":20}}`))}, nil
+	callType := "web_search_call"
+	if gjson.GetBytes(body, "tools.0.type").String() == "x_search" {
+		callType = "x_search_call"
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"resp_search","object":"response","status":"completed","output":[{"id":"native_search","type":"` + callType + `","status":"completed","action":{"sources":[{"url":"https://example.test/results","title":"Result","snippet":"Matches query"},"https://example.test/another"]}}],"usage":{"input_tokens":300,"output_tokens":20}}`))}, nil
 }
 
 func (s *grokStandaloneFakeUpstream) DoWithTLS(req *http.Request, proxy string, id int64, limit int, _ *tlsfingerprint.Profile) (*http.Response, error) {
@@ -69,8 +73,13 @@ func TestGrokStandaloneSearchHTTPReturnsResultsAndRecordsFixedUsage(t *testing.T
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.Equal(t, "billing example", gjson.Get(w.Body.String(), "query").String())
 		require.Equal(t, "grok-native", gjson.Get(w.Body.String(), "provider").String())
-		require.Equal(t, "https://example.test/results", gjson.Get(w.Body.String(), "results.0.url").String())
-		require.Equal(t, tc.tool, gjson.Get(upstream.requests[len(upstream.requests)-1], "tools.0.type").String())
+		require.JSONEq(t, `[{"url":"https://example.test/results","title":"Result","snippet":"Matches query"}]`, gjson.Get(w.Body.String(), "results").Raw)
+		wire := gjson.Parse(upstream.requests[len(upstream.requests)-1])
+		require.Equal(t, tc.tool, wire.Get("tools.0.type").String())
+		require.Equal(t, tc.tool+"_call.action.sources", wire.Get("include.0").String())
+		require.Equal(t, gjson.False, wire.Get("store").Type)
+		require.Equal(t, gjson.False, wire.Get("stream").Type)
+		require.Contains(t, wire.Get("input").String(), "billing example")
 		select {
 		case usage := <-records.created:
 			require.Equal(t, .01, usage.TotalCost)
