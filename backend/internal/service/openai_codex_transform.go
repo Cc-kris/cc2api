@@ -700,7 +700,12 @@ func hasOpenAIInputImage(reqBody map[string]any) bool {
 	if reqBody == nil {
 		return false
 	}
-	return hasOpenAIInputImageValue(reqBody["input"]) || hasOpenAIInputImageValue(reqBody["messages"])
+	if hasOpenAIInputImageValue(reqBody["input"]) {
+		return true
+	}
+	// The legacy messages field is inspected for the current turn only.
+	messages, _ := reqBody["messages"].([]any)
+	return len(messages) > 0 && hasOpenAIInputImageValue(messages[len(messages)-1])
 }
 
 func hasOpenAIInputImageValue(value any) bool {
@@ -798,7 +803,7 @@ func normalizeOpenAIResponsesImageGenerationToolsInBody(body []byte, mappedImage
 		return body, false, nil
 	}
 	var reqBody map[string]any
-	if err := json.Unmarshal(body, &reqBody); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
 		return body, false, err
 	}
 	if !normalizeOpenAIResponsesImageGenerationToolsForModel(reqBody, mappedImageModel) {
@@ -825,7 +830,7 @@ func NormalizeOpenAIWSImageGenerationChannelMapping(body []byte, requestedModel 
 		return body, false, nil
 	}
 	var reqBody map[string]any
-	if err := json.Unmarshal(body, &reqBody); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
 		return body, false, err
 	}
 	modified := false

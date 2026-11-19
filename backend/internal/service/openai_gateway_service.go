@@ -2976,11 +2976,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 		}
 
-		// 移除 gpt-5.2-codex 以下的版本 verbosity 参数
-		// 确保高版本模型向低版本模型映射不报错
+		// Strip verbosity only when the resolved upstream model does not support it.
 		if !SupportsVerbosity(upstreamModel) {
 			if text, ok := reqBody["text"].(map[string]any); ok {
-				delete(text, "verbosity")
+				if _, exists := text["verbosity"]; exists {
+					delete(text, "verbosity")
+					markPatchDelete("text.verbosity")
+				}
 			}
 		}
 	}
@@ -9360,12 +9362,15 @@ func buildOpenAIFastPolicyBlockedWSEvent(err *OpenAIFastBlockedError) []byte {
 }
 
 func sanitizeEmptyBase64InputImagesInOpenAIBody(body []byte) ([]byte, bool, error) {
-	if len(body) == 0 || !bytes.Contains(body, []byte(`"image_url"`)) || !bytes.Contains(body, []byte(`base64,`)) {
+	if !bytes.Contains(body, []byte("input_image")) && !bytes.Contains(body, []byte(`\u`)) {
+		return body, false, nil
+	}
+	if json.Valid(body) && !openAIRequestHasEmptyBase64InputImage(body) {
 		return body, false, nil
 	}
 
 	var reqBody map[string]any
-	if err := json.Unmarshal(body, &reqBody); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
 		return body, false, fmt.Errorf("sanitize request body: %w", err)
 	}
 	if !sanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(reqBody) {
@@ -9376,6 +9381,48 @@ func sanitizeEmptyBase64InputImagesInOpenAIBody(body []byte) ([]byte, bool, erro
 		return body, false, fmt.Errorf("serialize sanitized request body: %w", err)
 	}
 	return normalized, true, nil
+}
+
+// Inspect only the two shapes the sanitizer actually edits, borrowing the raw
+// bytes so a valid base64 attachment does not incur a full input decode.
+func openAIRequestHasEmptyBase64InputImage(body []byte) bool {
+	input := openAIJSONLastField(gjson.Parse(openAIWSPayloadStringView(body)), "input")
+	return openAIJSONArrayAny(input, func(item gjson.Result) bool {
+		return openAIJSONIsEmptyBase64Image(item) ||
+			openAIJSONArrayAny(openAIJSONLastField(item, "content"), openAIJSONIsEmptyBase64Image)
+	})
+}
+
+func openAIJSONLastField(object gjson.Result, field string) (result gjson.Result) {
+	if object.IsObject() {
+		object.ForEach(func(key, value gjson.Result) bool {
+			if key.Str == field {
+				result = value
+			}
+			return true
+		})
+	}
+	return result
+}
+
+func openAIJSONArrayAny(array gjson.Result, match func(gjson.Result) bool) bool {
+	if !array.IsArray() {
+		return false
+	}
+	found := false
+	array.ForEach(func(_ gjson.Result, item gjson.Result) bool {
+		found = match(item)
+		return !found
+	})
+	return found
+}
+
+func openAIJSONIsEmptyBase64Image(item gjson.Result) bool {
+	if openAIJSONString(openAIJSONLastField(item, "type")) != "input_image" {
+		return false
+	}
+	url := openAIJSONLastField(item, "image_url")
+	return url.Type == gjson.String && isEmptyBase64DataURI(url.Str)
 }
 
 func sanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(reqBody map[string]any) bool {

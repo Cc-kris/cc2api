@@ -76,6 +76,8 @@ func TestOpenAIV06ForwardRawPatchParity(t *testing.T) {
 		cache                 bool
 	}{
 		{"no-op", `{ "model":"test-text", "input":"hello", "metadata":{` + number + `}}`, `{ "model":"test-text", "input":"hello", "metadata":{` + number + `}}`, false},
+		{"unsupported verbosity", `{"model":"gpt-5.1","input":"hello","text":{"verbosity":"high","format":{"type":"text"}},"metadata":{` + number + `}}`, `{"model":"gpt-5.1","input":"hello","text":{"format":{"type":"text"}},"metadata":{` + number + `}}`, false},
+		{"supported verbosity", `{"model":"gpt-5.4","input":"hello","text":{"verbosity":"high"}}`, `{"model":"gpt-5.4","input":"hello","text":{"verbosity":"high"}}`, false},
 		{"set and delete", `{"model":"test-text","input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}],"reasoning":{"effort":"minimal"},"metadata":{` + number + `},"safety_identifier":"example"}`, `{"model":"test-text","input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}],"reasoning":{"effort":"none"},"metadata":{` + number + `}}`, false},
 		{"decoded fallback", `{"model":"test-text","input":"hello","metadata":{` + number + `},"reasoning":{"effort":"low","effort":"minimal"}}`, `{"input":"hello","metadata":{` + number + `},"model":"test-text","reasoning":{"effort":"none"}}`, true},
 		{"complex input fallback", `{"model":"test-text","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,"},{"type":"input_text","text":"hello"}]}],"metadata":{` + number + `}}`, `{"input":[{"content":[{"text":"hello","type":"input_text"}],"role":"user"}],"metadata":{` + number + `},"model":"test-text"}`, true},
