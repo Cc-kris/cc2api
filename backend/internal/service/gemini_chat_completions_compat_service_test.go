@@ -37,6 +37,46 @@ func TestGeminiResponseToChatCompletionsRetainsTextAndToolBehavior(t *testing.T)
 	require.JSONEq(t, `{"city":"Paris"}`, choice.Message.ToolCalls[0].Function.Arguments)
 }
 
+func TestGeminiAC144_InlineImageDataURLIsChatOnly(t *testing.T) {
+	const (
+		model   = "gemini-test"
+		caption = "Rendered image:\n"
+	)
+	for _, tc := range []struct {
+		mimeType string
+		data     string
+	}{
+		{"image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMw7vgPAAKsAbugSMvFAAAAAElFTkSuQmCC"},
+		{"image/gif", "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"},
+	} {
+		t.Run(tc.mimeType, func(t *testing.T) {
+			geminiResp := map[string]any{
+				"candidates": []any{map[string]any{
+					"content": map[string]any{"parts": []any{
+						map[string]any{"text": caption},
+						map[string]any{"inlineData": map[string]any{"mimeType": tc.mimeType, "data": tc.data}},
+					}},
+					"finishReason": "STOP",
+				}},
+			}
+			rawData, err := json.Marshal(geminiResp)
+			require.NoError(t, err)
+
+			chat, _, err := geminiResponseToChatCompletions(geminiResp, model, rawData, nil)
+			require.NoError(t, err)
+			require.Len(t, chat.Choices, 1)
+			var content string
+			require.NoError(t, json.Unmarshal(chat.Choices[0].Message.Content, &content))
+			require.Equal(t, caption+"![image](data:"+tc.mimeType+";base64,"+tc.data+")", content)
+			require.Equal(t, "stop", chat.Choices[0].FinishReason)
+
+			// The API-key-backed Messages adapter uses the default, non-Chat conversion.
+			messages, _ := convertGeminiToClaudeMessage(geminiResp, model, rawData)
+			require.Equal(t, []any{map[string]any{"type": "text", "text": caption}}, messages["content"])
+		})
+	}
+}
+
 func TestGeminiResponseToChatCompletionsOmitsThoughtParts(t *testing.T) {
 	rawData := []byte(`{"candidates":[{"content":{"role":"model","parts":[` +
 		`{"text":"**Solving the puzzle**\n\nThe ball costs 0.05.\n\n\n","thought":true},` +
