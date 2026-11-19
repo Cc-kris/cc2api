@@ -397,7 +397,7 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	out, err = sanitizeGrokReasoningNullContent(out)
+	out, err = sanitizeGrokInputNulls(out)
 	if err != nil {
 		return nil, err
 	}
@@ -571,33 +571,64 @@ func grokResponsesToolDedupKey(tool gjson.Result) string {
 	return "json:" + normalizeCompatSeedJSON(json.RawMessage(tool.Raw))
 }
 
-// sanitizeGrokReasoningNullContent 删除 reasoning 项中的 "content": null。
-// xAI 的 untagged enum 反序列化器拒收该字段，返回 422。
-func sanitizeGrokReasoningNullContent(body []byte) ([]byte, error) {
+// sanitizeGrokInputNulls removes explicit nulls from structured Responses
+// input so xAI's untagged ModelInput decoder can accept it. Compaction is
+// opaque, and fields outside input are not rewritten.
+func sanitizeGrokInputNulls(body []byte) ([]byte, error) {
 	input := gjson.GetBytes(body, "input")
-	if !input.Exists() || !input.IsArray() {
+	if !input.IsArray() && !input.IsObject() {
 		return body, nil
 	}
 
-	items := input.Array()
-	changed := false
-	for i := len(items) - 1; i >= 0; i-- {
-		item := items[i]
-		if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
-			continue
-		}
-		contentResult := item.Get("content")
-		if contentResult.Exists() && contentResult.Type == gjson.Null {
-			var err error
-			body, err = sjson.DeleteBytes(body, fmt.Sprintf("input.%d.content", i))
-			if err != nil {
-				return nil, err
-			}
-			changed = true
-		}
+	var decoded any
+	decoder := json.NewDecoder(strings.NewReader(input.Raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, fmt.Errorf("decode Grok Responses input for null normalization: %w", err)
 	}
-	_ = changed
-	return body, nil
+	cleaned, changed := stripGrokInputNulls(decoded)
+	if !changed {
+		return body, nil
+	}
+	out, err := marshalOpenAIUpstreamJSON(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	return sjson.SetRawBytes(body, "input", out)
+}
+
+func stripGrokInputNulls(value any) (any, bool) {
+	changed := false
+	switch node := value.(type) {
+	case map[string]any:
+		if isOpenAICompactionType(stringValue(node["type"])) {
+			return node, false
+		}
+		for key, child := range node {
+			if child == nil {
+				delete(node, key)
+				changed = true
+				continue
+			}
+			if cleaned, ok := stripGrokInputNulls(child); ok {
+				node[key] = cleaned
+				changed = true
+			}
+		}
+	case []any:
+		kept := node[:0]
+		for _, child := range node {
+			if child == nil {
+				changed = true
+				continue
+			}
+			cleaned, childChanged := stripGrokInputNulls(child)
+			kept = append(kept, cleaned)
+			changed = changed || childChanged
+		}
+		return kept, changed
+	}
+	return value, changed
 }
 
 var grokResponsesSupportedToolTypes = map[string]struct{}{

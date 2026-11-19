@@ -71,6 +71,11 @@ type GrokMediaRequestInfo struct {
 	MaskImageURL    string
 	Uploads         []OpenAIImagesUpload
 	MaskUpload      *OpenAIImagesUpload
+
+	// Preserve multipart image geometry separately from video billing
+	// resolution, which is normalized by the shared request parser.
+	imageResolution string
+	aspectRatio     string
 }
 
 func (r GrokMediaRequestInfo) ModerationBody() []byte {
@@ -288,6 +293,9 @@ func parseGrokMediaMultipartRequest(contentType string, body []byte, info *GrokM
 			info.Size = value
 		case "resolution":
 			info.Resolution = value
+			info.imageResolution = value
+		case "aspect_ratio":
+			info.aspectRatio = value
 		case "duration":
 			if duration, err := strconv.Atoi(value); err == nil {
 				info.DurationSeconds = duration
@@ -718,7 +726,10 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 		return body, contentType, nil
 	}
 
-	info := ParseGrokMediaRequest(contentType, body)
+	info, err := ParseGrokMediaRequestStrict(contentType, body)
+	if err != nil {
+		return nil, "", err
+	}
 	payload := make(map[string]any)
 	if info.Model != "" {
 		payload["model"] = info.Model
@@ -731,6 +742,12 @@ func prepareGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conten
 	}
 	if info.Size != "" {
 		payload["size"] = info.Size
+	}
+	if info.imageResolution != "" {
+		payload["resolution"] = info.imageResolution
+	}
+	if info.aspectRatio != "" {
+		payload["aspect_ratio"] = info.aspectRatio
 	}
 
 	images := make([]map[string]string, 0, len(info.InputImageURLs)+len(info.Uploads))
@@ -854,12 +871,9 @@ func sanitizeGrokMediaForwardBody(endpoint GrokMediaEndpoint, body []byte, conte
 	}
 	switch endpoint {
 	case GrokMediaEndpointImagesGenerations, GrokMediaEndpointImagesEdits:
-		if !gjson.GetBytes(body, "size").Exists() {
-			return body, contentType, nil
-		}
-		out, err := sjson.DeleteBytes(body, "size")
+		out, err := applyGrokImagineImageGeometry(body)
 		if err != nil {
-			return nil, "", fmt.Errorf("sanitize grok media size: %w", err)
+			return nil, "", fmt.Errorf("normalize grok image geometry: %w", err)
 		}
 		return out, contentType, nil
 	default:
