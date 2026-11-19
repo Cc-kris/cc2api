@@ -160,12 +160,137 @@ func (v openAIRequestView) Decode(c *gin.Context) (map[string]any, error) {
 	return reqBody, nil
 }
 
+// decodeWithDeferredTextInput is only for native HTTP API-key forwarding. It
+// decodes the bounded remainder with the same UseNumber and duplicate-key rules
+// as Decode, leaving ordinary text input in the immutable body. The null slot
+// preserves the distinction between a present input and an omitted one.
+// Never publish this incomplete map to the request context.
+func (v openAIRequestView) decodeWithDeferredTextInput() (map[string]any, []byte) {
+	const maxMetadataBytes = 16 << 10
+	object := bytes.TrimLeft(v.body, " \n\r\t")
+	if len(object) == 0 || object[0] != '{' {
+		return nil, nil
+	}
+	root := gjson.Result{Type: gjson.JSON, Raw: openAIWSPayloadStringView(object)}
+	var input gjson.Result
+	eligible := true
+	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "input":
+			if input.Exists() {
+				eligible = false
+				return false
+			}
+			input = value
+		case "messages", "tools", "tool_choice", "previous_response_id":
+			eligible = false
+			return false
+		}
+		return true
+	})
+	if !eligible || !input.Exists() || len(object)-len(input.Raw) > maxMetadataBytes ||
+		!isOpenAIPlainTextInput(input) || !json.Valid(v.body) {
+		return nil, nil
+	}
+	end := input.Index + len(input.Raw)
+	if input.Index <= 0 || end >= len(object) {
+		return nil, nil
+	}
+	metadata := make([]byte, 0, len(object)-len(input.Raw)+len("null"))
+	metadata = append(metadata, object[:input.Index]...)
+	metadata = append(metadata, "null"...)
+	metadata = append(metadata, object[end:]...)
+	fields, err := (openAIRequestView{body: metadata}).Decode(nil)
+	if err != nil {
+		return nil, nil
+	}
+	return fields, object[input.Index:end]
+}
+
+// Structured input stays deferred only for arrays of unambiguous text messages
+// below the truncation threshold. Unknown fields, images, and history items use
+// the full transform path. This scan does not retain text strings.
+func isOpenAIPlainTextInput(input gjson.Result) bool {
+	if input.Type == gjson.String {
+		return true
+	}
+	if !input.IsArray() || len(input.Raw) > openAIResponsesInputTextMaxChars {
+		return false
+	}
+	plain := true
+	input.ForEach(func(_, item gjson.Result) bool {
+		plain = isOpenAIPlainTextMessage(item)
+		return plain
+	})
+	return plain
+}
+
+func isOpenAIPlainTextMessage(item gjson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	const (
+		typeField = 1 << iota
+		roleField
+		contentField
+	)
+	var seen int
+	valid := true
+	item.ForEach(func(key, value gjson.Result) bool {
+		var field int
+		switch key.Str {
+		case "type":
+			field, valid = typeField, value.Type == gjson.String && value.Str == "message"
+		case "role":
+			field, valid = roleField, value.Type == gjson.String
+		case "content":
+			field, valid = contentField, value.Type == gjson.String || isOpenAIPlainTextParts(value)
+		default:
+			valid = false
+		}
+		valid = valid && seen&field == 0
+		seen |= field
+		return valid
+	})
+	return valid && seen&(roleField|contentField) == roleField|contentField
+}
+
+func isOpenAIPlainTextParts(content gjson.Result) bool {
+	if !content.IsArray() {
+		return false
+	}
+	plain := true
+	content.ForEach(func(_, part gjson.Result) bool {
+		if !part.IsObject() {
+			plain = false
+			return false
+		}
+		var seenType, seenText bool
+		part.ForEach(func(key, value gjson.Result) bool {
+			switch key.Str {
+			case "type":
+				plain = !seenType && value.Type == gjson.String && (value.Str == "input_text" || value.Str == "output_text")
+				seenType = true
+			case "text":
+				plain = !seenText && value.Type == gjson.String
+				seenText = true
+			default:
+				plain = false
+			}
+			return plain
+		})
+		plain = plain && seenType && seenText
+		return plain
+	})
+	return plain
+}
+
 func (v *openAIRequestView) MarkPatchSet(path string, value any) {
 	if v == nil || v.patchesDisabled {
 		return
 	}
 	path = strings.TrimSpace(path)
-	if path == "" {
+	if !isSimpleOpenAIRequestPatchPath(path) {
 		v.DisablePatches()
 		return
 	}
@@ -177,11 +302,63 @@ func (v *openAIRequestView) MarkPatchDelete(path string) {
 		return
 	}
 	path = strings.TrimSpace(path)
-	if path == "" {
+	if !isSimpleOpenAIRequestPatchPath(path) {
 		v.DisablePatches()
 		return
 	}
 	v.patches = append(v.patches, openAIRequestPatch{path: path, delete: true})
+}
+
+func isSimpleOpenAIRequestPatchPath(path string) bool {
+	for path != "" {
+		part, rest, nested := strings.Cut(path, ".")
+		if part == "" || nested && rest == "" {
+			return false
+		}
+		for i := range len(part) {
+			b := part[i]
+			if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || i > 0 && (b >= '0' && b <= '9' || b == '-')) {
+				return false
+			}
+		}
+		if !nested {
+			return true
+		}
+		path = rest
+	}
+	return false
+}
+
+// SJSON patches the first matching key, while Decode reads the last. Reject
+// ambiguous matches (including alternate key spellings) on the edited path;
+// unrelated raw fields remain byte-identical when a patch can proceed.
+func canPatchOpenAIRequestPath(object gjson.Result, path string) bool {
+	for {
+		if !object.IsObject() {
+			return false
+		}
+		part, rest, nested := strings.Cut(path, ".")
+		var value gjson.Result
+		found, ambiguous := false, false
+		object.ForEach(func(key, candidate gjson.Result) bool {
+			if key.Str != part {
+				return true
+			}
+			if found || len(key.Raw) != len(part)+2 {
+				ambiguous = true
+				return false
+			}
+			found, value = true, candidate
+			return true
+		})
+		if ambiguous {
+			return false
+		}
+		if !nested || !found {
+			return true
+		}
+		object, path = value, rest
+	}
 }
 
 func (v *openAIRequestView) DisablePatches() {
@@ -202,6 +379,10 @@ func (v openAIRequestView) ApplyPatches() ([]byte, error) {
 	}
 	body := v.body
 	for _, patch := range v.patches {
+		object := gjson.Parse(openAIWSPayloadStringView(body))
+		if !isSimpleOpenAIRequestPatchPath(patch.path) || !canPatchOpenAIRequestPath(object, patch.path) {
+			return nil, errors.New("request field requires decoded serialization")
+		}
 		var err error
 		if patch.delete {
 			body, err = sjson.DeleteBytes(body, patch.path)

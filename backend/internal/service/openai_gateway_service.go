@@ -2782,10 +2782,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return s.forwardOpenAIPassthrough(ctx, c, account, originalBody, reqModel, reasoningEffort, reqStream, startTime)
 	}
 
-	requestView := newOpenAIRequestView(body)
-	reqBody, err := requestView.Decode(c)
-	if err != nil {
-		return nil, err
+	requestView := openAIRequestView{body: body}
+	var reqBody map[string]any
+	var deferredInput []byte
+	if account.IsOpenAIApiKey() && wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && clientTransport != OpenAIClientTransportWS &&
+		!compatMessagesBridge && !compactPath && !responsesLite && !StreamContinuationFromContext(c).Active() {
+		reqBody, deferredInput = requestView.decodeWithDeferredTextInput()
+	}
+	if deferredInput != nil {
+		releaseOpenAIParsedRequestBody(c)
+	} else {
+		var err error
+		reqBody, err = requestView.Decode(c)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if v, ok := reqBody["model"].(string); ok {
 		reqModel = v
@@ -3161,18 +3172,25 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 		}
 		if !serializedByPatch {
+			if deferredInput != nil {
+				var input any
+				if decodeErr := decodeOpenAIJSONUseNumber(deferredInput, &input); decodeErr != nil {
+					return nil, fmt.Errorf("parse deferred request input: %w", decodeErr)
+				}
+				reqBody["input"] = input
+				deferredInput = nil
+				c.Set(OpenAIParsedRequestBodyKey, reqBody)
+			}
 			var marshalErr error
 			body, marshalErr = json.Marshal(reqBody)
 			if marshalErr != nil {
 				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
 			}
 		}
-		if serializedByPatch {
-			// The request map cached before patching is stale. Refresh it before
-			// lineage cleanup and the WS request path consume it.
-			releaseOpenAIParsedRequestBody(c)
-			requestView = newOpenAIRequestView(body)
-			refreshed, decodeErr := requestView.Decode(c)
+		if serializedByPatch && deferredInput == nil {
+			// The decoded path may need the final map for lineage or WS. The
+			// deferred HTTP text path decodes the final bytes only on retry.
+			refreshed, decodeErr := (openAIRequestView{body: body}).Decode(c)
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
@@ -3509,13 +3527,22 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				} else if changed {
 					rejectedFieldRetryTried = true
 					body = next
-					if decodeErr := json.Unmarshal(body, &reqBody); decodeErr != nil {
-						return nil, decodeErr
+					reqBody, err = (openAIRequestView{body: body}).Decode(c)
+					if err != nil {
+						return nil, err
 					}
+					deferredInput = nil
 					continue
 				}
 			}
 			if !httpInvalidEncryptedContentRetryTried && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, respBody) {
+				if deferredInput != nil {
+					reqBody, err = (openAIRequestView{body: body}).Decode(c)
+					if err != nil {
+						return nil, err
+					}
+					deferredInput = nil
+				}
 				invalidDigests := collectOpenAIEncryptedContentDigestsRaw(lineageEntryBody)
 				if trimOpenAIEncryptedReasoningItems(reqBody) {
 					body, err = json.Marshal(reqBody)
