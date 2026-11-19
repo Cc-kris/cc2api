@@ -12,6 +12,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestApplyCodexOAuthTransform_AllowedToolsReservedNameReferences(t *testing.T) {
@@ -177,6 +178,44 @@ func TestAliasOpenAIOAuthReservedToolNamesIsAtomic(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, changed)
 	require.Equal(t, "python", body["tools"].([]any)[0].(map[string]any)["name"])
+}
+
+func TestAliasOpenAIOAuthReservedToolNamesBody_PreservesExactSchemaInteger(t *testing.T) {
+	const original = `{"tools":[{"type":"function","name":"python","parameters":{"type":"object","properties":{"sequence":{"type":"integer","const":9007199254740993}}}}]} `
+	input := []byte(original)
+	body, reverse, changed, err := aliasOpenAIOAuthReservedToolNamesBody(input)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, map[string]string{"python__sub2api": "python"}, reverse)
+	require.Equal(t, "python__sub2api", gjson.GetBytes(body, "tools.0.name").String())
+	require.Equal(t, "9007199254740993", gjson.GetBytes(body, "tools.0.parameters.properties.sequence.const").Raw)
+	require.Equal(t, original, string(input))
+}
+
+func TestAliasOpenAIOAuthReservedToolNamesBody_NoRewriteOnNoopOrInvalidJSON(t *testing.T) {
+	const valid = `{"tools":[{"type":"function","name":"python"}]}`
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"no alias needed", ` { "input": "About python" } `, false},
+		{"malformed object", `{"tools":[{"type":"function","name":"python"}`, true},
+		{"trailing garbage", valid + ` garbage`, true},
+		{"second JSON value", valid + ` {}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, reverse, changed, err := aliasOpenAIOAuthReservedToolNamesBody([]byte(tc.body))
+			if tc.wantErr {
+				require.ErrorContains(t, err, "decode OAuth reserved tool names")
+			} else {
+				require.NoError(t, err)
+			}
+			require.False(t, changed)
+			require.Nil(t, reverse)
+			require.Equal(t, tc.body, string(body))
+		})
+	}
 }
 
 func TestAliasOpenAIOAuthReservedToolNamesRestoresResponse(t *testing.T) {

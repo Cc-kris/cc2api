@@ -219,7 +219,7 @@ func aliasOpenAIOAuthReservedToolNamesBody(body []byte) ([]byte, map[string]stri
 		return body, nil, false, nil
 	}
 	var reqBody map[string]any
-	if err := json.Unmarshal(body, &reqBody); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
 		return body, nil, false, fmt.Errorf("decode OAuth reserved tool names: %w", err)
 	}
 	reverse, changed, err := aliasOpenAIOAuthReservedToolNames(reqBody)
