@@ -614,14 +614,20 @@ func TestGeminiToolConfig_PreservesMixedBuiltinsAndClientFunctions(t *testing.T)
 		return req, string(body)
 	}
 
-	t.Run("mixed builtin and function tools are preserved", func(t *testing.T) {
-		req, raw := transform(t, []ClaudeTool{functionTool, webSearchTool}, "claude-sonnet-4-6")
+	t.Run("mixed builtins and function tools are preserved", func(t *testing.T) {
+		const model = "gemini-3.1-pro-high"
+		req, _ := transform(t, []ClaudeTool{functionTool, webSearchTool, {Type: "code_execution"}}, model)
 
 		require.Equal(t, "agent", req.RequestType)
-		require.Equal(t, "claude-sonnet-4-6", req.Model)
-		require.Len(t, req.Request.Tools, 2)
+		require.Equal(t, model, req.Model)
+		require.Len(t, req.Request.Tools, 3)
+		require.Len(t, req.Request.Tools[0].FunctionDeclarations, 1)
+		require.Equal(t, "get_weather", req.Request.Tools[0].FunctionDeclarations[0].Name)
 		require.NotNil(t, req.Request.Tools[1].GoogleSearch)
-		require.Contains(t, raw, "includeServerSideToolInvocations")
+		require.NotNil(t, req.Request.Tools[2].CodeExecution)
+		require.NotNil(t, req.Request.ToolConfig)
+		require.NotNil(t, req.Request.ToolConfig.IncludeServerSideToolInvocations)
+		require.True(t, *req.Request.ToolConfig.IncludeServerSideToolInvocations)
 	})
 
 	t.Run("function tools only leave the flag unset", func(t *testing.T) {
@@ -659,38 +665,59 @@ func TestBuildParts_DocumentBecomesInlineData(t *testing.T) {
 // TestToolConfigForReasoningModels omits the forced empty tool config for
 // reasoning models, while retaining it when tools or non-reasoning models need it.
 func TestToolConfigForReasoningModels(t *testing.T) {
-	cases := []struct {
-		name  string
-		model string
-		tools []ClaudeTool
+	samplingFields := []string{"temperature", "topP", "topK", "stopSequences"}
+	function := ClaudeTool{Name: "fixture_function", InputSchema: map[string]any{"type": "object"}}
+	for _, tc := range []struct {
+		model         string
+		wantReasoning bool
 	}{
-		{name: "reasoning model without tools", model: "gemini-3.1-pro-high"},
-		{name: "reasoning model with tools", model: "gemini-3.1-pro-high", tools: []ClaudeTool{{
-			Name:        "web_search",
-			Description: "Search the web",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-		}}},
-		{name: "non-reasoning model without tools", model: "gemini-3.1-pro"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			claudeReq := &ClaudeRequest{
-				Model:    tc.model,
-				Messages: []ClaudeMessage{{Role: "user", Content: json.RawMessage(`"Hello"`)}},
-				Tools:    tc.tools,
-			}
-			body, err := TransformClaudeToGeminiWithOptions(claudeReq, "project-1", tc.model, DefaultTransformOptions())
-			require.NoError(t, err)
+		{"gemini-2.5-flash-thinking", true},
+		{"gemini-3-pro-high", true},
+		{"gemini-3.1-pro-high", true},
+		{"gemini-3-pro-preview", true},
+		{"gemini-3.1-pro", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			for _, tools := range []struct {
+				name string
+				list []ClaudeTool
+			}{{"no tools", nil}, {"client function", []ClaudeTool{function}}} {
+				t.Run(tools.name, func(t *testing.T) {
+					temperature, topP, topK := 0.25, 0.75, 12
+					claudeReq := &ClaudeRequest{
+						Model: "fixture-alias", Messages: []ClaudeMessage{{Role: "user", Content: json.RawMessage(`"Hello"`)}},
+						MaxTokens: 512, Temperature: &temperature, TopP: &topP, TopK: &topK, Tools: tools.list,
+					}
+					body, err := TransformClaudeToGeminiWithOptions(claudeReq, "fixture-project", tc.model, DefaultTransformOptions())
+					require.NoError(t, err)
 
-			var req V1InternalRequest
-			require.NoError(t, json.Unmarshal(body, &req))
-			if tc.model == "gemini-3.1-pro-high" && len(tc.tools) == 0 {
-				require.Nil(t, req.Request.ToolConfig)
-				return
+					var wire struct {
+						Model   string
+						Request struct {
+							GenerationConfig map[string]json.RawMessage
+							Tools            []GeminiToolDeclaration
+							ToolConfig       json.RawMessage
+						}
+					}
+					require.NoError(t, json.Unmarshal(body, &wire))
+					require.Equal(t, tc.model, wire.Model)
+					require.JSONEq(t, `512`, string(wire.Request.GenerationConfig["maxOutputTokens"]))
+					for _, field := range samplingFields {
+						_, present := wire.Request.GenerationConfig[field]
+						require.Equal(t, !tc.wantReasoning, present, field)
+					}
+					if tc.wantReasoning && len(tools.list) == 0 {
+						require.Nil(t, wire.Request.ToolConfig, "toolConfig must be omitted, not null or empty")
+					} else {
+						require.JSONEq(t, `{"functionCallingConfig":{"mode":"VALIDATED"}}`, string(wire.Request.ToolConfig))
+					}
+					require.Len(t, wire.Request.Tools, len(tools.list))
+					if len(tools.list) > 0 {
+						require.Len(t, wire.Request.Tools[0].FunctionDeclarations, 1)
+						require.Equal(t, function.Name, wire.Request.Tools[0].FunctionDeclarations[0].Name)
+					}
+				})
 			}
-			require.NotNil(t, req.Request.ToolConfig, "toolConfig must be present")
-			require.NotNil(t, req.Request.ToolConfig.FunctionCallingConfig)
-			require.Equal(t, "VALIDATED", req.Request.ToolConfig.FunctionCallingConfig.Mode)
 		})
 	}
 }

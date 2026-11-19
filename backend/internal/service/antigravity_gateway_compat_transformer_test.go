@@ -1,0 +1,108 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+// These tests deliberately stop at serialized request data. No token provider,
+// account, HTTP client, or forwarding method is involved.
+func TestAntigravityCompatTransformer_ChatTokenLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, limits string
+		want         int64
+	}{
+		{"legacy limit below bridge floor", `,"max_tokens":8`, 8},
+		{"completion limit beats larger legacy limit", `,"max_tokens":65000,"max_completion_tokens":13`, 13},
+		{"at ceiling", `,"max_completion_tokens":64000`, 64000},
+		{"legacy limit above ceiling", `,"max_tokens":64001`, 64000},
+		{"completion limit above ceiling takes precedence", `,"max_tokens":8,"max_completion_tokens":64001`, 64000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chat apicompat.ChatCompletionsRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"model":"fixture-alias","messages":[{"role":"user","content":"hello"}]`+tc.limits+`}`), &chat))
+			responses, err := apicompat.ChatCompletionsToResponses(&chat)
+			require.NoError(t, err)
+			claude, err := apicompat.ResponsesToAnthropicRequest(responses)
+			require.NoError(t, err)
+			preserveChatCompletionTokenLimit(&chat, claude)
+			require.EqualValues(t, tc.want, claude.MaxTokens)
+
+			body, err := json.Marshal(claude)
+			require.NoError(t, err)
+			var request antigravity.ClaudeRequest
+			require.NoError(t, json.Unmarshal(body, &request))
+			svc := &AntigravityGatewayService{}
+			for _, model := range []string{"gemini-3.1-pro-high", "claude-sonnet-4-5"} {
+				t.Run(model, func(t *testing.T) {
+					wire, err := svc.buildAntigravityCompatGeminiBody(context.Background(), body, &request, "fixture-project", model)
+					require.NoError(t, err)
+					require.Equal(t, model, gjson.GetBytes(wire, "model").String())
+					require.Equal(t, tc.want, gjson.GetBytes(wire, "request.generationConfig.maxOutputTokens").Int())
+				})
+			}
+		})
+	}
+}
+
+func TestAntigravityCompatTransformer_MixedGeminiToolFlag(t *testing.T) {
+	const function = `{"functionDeclarations":[{"name":"fixture_function"}]}`
+	const search = `{"googleSearch":{}}`
+	const code = `{"codeExecution":{}}`
+	const existingConfig = `"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}},`
+	for _, tc := range []struct {
+		name, tools     string
+		wantServerCalls bool
+	}{
+		{"all three declarations", function + "," + search + "," + code, true},
+		{"function plus code without search", function + "," + code, true},
+		{"function plus search without code", function + "," + search, true},
+		{"functions only", function, false},
+		{"builtins only", search + "," + code, false},
+		{"empty function declarations", `{"functionDeclarations":[]},` + search, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{` + existingConfig + `"tools":[` + tc.tools + `]}`)
+			got, err := enableMixedGeminiToolInvocations(body)
+			require.NoError(t, err)
+			wantConfig := `"toolConfig":{"functionCallingConfig":{"mode":"AUTO"},"includeServerSideToolInvocations":true},`
+			if !tc.wantServerCalls {
+				wantConfig = existingConfig
+			}
+			require.JSONEq(t, `{`+wantConfig+`"tools":[`+tc.tools+`]}`, string(got))
+		})
+	}
+}
+
+func TestAntigravityCompatTransformer_ResponsesTools(t *testing.T) {
+	var responses apicompat.ResponsesRequest
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"model":"gemini-3.1-pro-high","input":"hello",
+		"tools":[
+			{"type":"function","name":"fixture_function","parameters":{"type":"object"}},
+			{"type":"web_search"},
+			{"type":"x_search"},
+			{"type":"fixture_unsupported_builtin"}
+		]
+	}`), &responses))
+	claude, err := apicompat.ResponsesToAnthropicRequest(&responses)
+	require.NoError(t, err)
+	body, err := json.Marshal(claude)
+	require.NoError(t, err)
+	var request antigravity.ClaudeRequest
+	require.NoError(t, json.Unmarshal(body, &request))
+	wire, err := (&AntigravityGatewayService{}).buildAntigravityCompatGeminiBody(context.Background(), body, &request, "fixture-project", responses.Model)
+	require.NoError(t, err)
+	tools := gjson.GetBytes(wire, "request.tools").Array()
+	require.Len(t, tools, 2)
+	require.Len(t, tools[0].Get("functionDeclarations").Array(), 1)
+	require.Equal(t, "fixture_function", tools[0].Get("functionDeclarations.0.name").String())
+	require.JSONEq(t, `{}`, tools[1].Get("googleSearch").Raw)
+	require.Equal(t, "true", gjson.GetBytes(wire, "request.toolConfig.includeServerSideToolInvocations").Raw)
+}
