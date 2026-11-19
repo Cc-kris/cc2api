@@ -1,17 +1,19 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { shallowRef } from 'vue'
 import AccountUsageCell from '../AccountUsageCell.vue'
-import type { Account } from '@/types'
+import type { GrokQuotaProbeResult } from '@/api/admin/grok'
+import type { Account, AccountUsageInfo } from '@/types'
 
-const { getUsage } = vi.hoisted(() => ({
-  getUsage: vi.fn()
+const { getUsage, queryQuota } = vi.hoisted(() => ({
+  getUsage: vi.fn(),
+  queryQuota: vi.fn()
 }))
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
-    accounts: {
-      getUsage
-    }
+    accounts: { getUsage },
+    grok: { queryQuota }
   }
 }))
 
@@ -20,7 +22,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string, params?: { result?: string }) => params?.result ? `${key}: ${params.result}` : key
     })
   }
 })
@@ -54,9 +56,33 @@ function makeAccount(overrides: Partial<Account>): Account {
   }
 }
 
+const manualQuotaResult: GrokQuotaProbeResult = {
+  source: 'active_probe',
+  status_code: 200,
+  snapshot: {
+    requests: { limit: 100, remaining: 71 },
+    entitlement_status: 'active',
+    status_code: 200,
+    headers_observed: true,
+    updated_at: '2026-11-19T00:00:00Z'
+  },
+  headers_observed: true,
+  reset_supported: false,
+  fetched_at: 1
+}
+const probeButton = 'button[title="admin.accounts.usageWindow.grokProbeTooltip"]'
+const observedUsage: AccountUsageInfo = {
+  updated_at: null,
+  five_hour: null,
+  seven_day: null,
+  seven_day_sonnet: null,
+  grok_quota_snapshot_state: 'observed'
+}
+
 describe('AccountUsageCell', () => {
   beforeEach(() => {
     getUsage.mockReset()
+    queryQuota.mockReset()
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
       value: vi.fn().mockImplementation(() => ({
@@ -155,6 +181,84 @@ describe('AccountUsageCell', () => {
     ])
     expect(meters[0].get('div').classes()).toContain('bg-green-700')
     expect(meters[1].get('div').classes()).toContain('bg-red-700')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { forbidden_type: 'validation', needs_verify: true, validation_url: 'https://example.test/verify' },
+    { forbidden_type: 'violation', is_banned: true }
+  ])('keeps a $forbidden_type blocker received during a manual Grok probe', async (flags) => {
+    const probe = Promise.withResolvers<GrokQuotaProbeResult>()
+    queryQuota.mockReturnValue(probe.promise)
+    const account = makeAccount({ id: 4502, platform: 'grok', schedulable: false })
+    const usage = shallowRef(observedUsage)
+    const blocked: AccountUsageInfo = {
+      ...observedUsage,
+      ...flags,
+      is_forbidden: true,
+      grok_entitlement_status: 'forbidden',
+      grok_last_status_code: 403,
+      error: 'Persisted denial',
+      error_code: 'forbidden'
+    }
+    const beginRowUpdate = vi.fn()
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account,
+        desktopBatch: { read: () => ({ data: usage.value, pending: false, failed: false }), beginRowUpdate }
+      }
+    })
+
+    await wrapper.get(probeButton).trigger('click')
+    usage.value = blocked
+    await flushPromises()
+    expect(wrapper.text()).toContain('forbidden')
+    expect(wrapper.find(probeButton).exists()).toBe(false)
+
+    probe.resolve(manualQuotaResult)
+    await flushPromises()
+    expect(queryQuota.mock.calls).toEqual([[account.id]])
+    expect(wrapper.text()).toContain('forbidden')
+    expect(wrapper.text()).toContain('grokProbeResult: admin.accounts.usageWindow.grokRequests 71/100 | active')
+    expect(beginRowUpdate).not.toHaveBeenCalled()
+    expect(getUsage).not.toHaveBeenCalled()
+    expect(account.schedulable).toBe(false)
+    expect(usage.value).toEqual(blocked)
+    wrapper.unmount()
+  })
+
+  it('keeps the single-row usage error when a Grok manual probe succeeds', async () => {
+    getUsage.mockResolvedValue({ ...observedUsage, error: 'Persisted usage error', error_code: 'rate_limited' })
+    queryQuota.mockResolvedValue(manualQuotaResult)
+    const wrapper = mount(AccountUsageCell, { props: { account: makeAccount({ id: 4503, platform: 'grok' }) } })
+    await flushPromises()
+
+    await wrapper.get(probeButton).trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[title="Persisted usage error"]').text()).toBe('admin.accounts.rateLimited')
+    expect(wrapper.text()).toContain('71/100')
+    expect(getUsage).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('does not supersede a failed desktop usage read with a manual Grok result', async () => {
+    queryQuota.mockResolvedValue(manualQuotaResult)
+    const beginRowUpdate = vi.fn()
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({ id: 4504, platform: 'grok' }),
+        desktopBatch: { read: () => ({ data: null, pending: false, failed: true }), beginRowUpdate }
+      }
+    })
+
+    await wrapper.get(probeButton).trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('common.error')
+    expect(wrapper.text()).toContain('71/100')
+    expect(beginRowUpdate).not.toHaveBeenCalled()
+    expect(getUsage).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

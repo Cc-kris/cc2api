@@ -3693,6 +3693,7 @@ export default {
         grokUnknown: 'Grok 配额需等待首次上游响应返回 xAI rate-limit 头后显示。',
         grokRetryAfter: '{time} 后重试',
         grokProbe: '探测',
+        grokProbeResult: '手动探测：{result}',
         grokProbeTooltip: '发送最小 xAI Responses 探测请求并读取配额响应头',
         grokResetUnsupported: '不支持重置',
         grokResetUnsupportedTooltip: 'xAI 未向 Grok OAuth 账号开放重置额度接口',

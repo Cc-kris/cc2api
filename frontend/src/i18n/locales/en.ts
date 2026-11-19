@@ -4570,6 +4570,7 @@ export default {
         grokUnknown: 'Grok quota is unknown until the first upstream response includes xAI rate-limit headers.',
         grokRetryAfter: 'Retry after {time}',
         grokProbe: 'Probe',
+        grokProbeResult: 'Manual probe: {result}',
         grokProbeTooltip: 'Send a minimal xAI Responses probe and read quota headers',
         grokResetUnsupported: 'Reset unsupported',
         grokResetUnsupportedTooltip: 'xAI does not expose reset credits for Grok OAuth accounts',

@@ -321,7 +321,6 @@
       </div>
       <div v-else-if="error" class="space-y-1">
         <div class="text-xs text-red-500">{{ error }}</div>
-        <GrokQuotaProbeCell v-if="desktopBatch" :account="account" @probed="handleGrokProbed" />
       </div>
       <div v-else-if="needsReauth" class="space-y-1">
         <span class="inline-block rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-medium text-orange-700 dark:bg-orange-900/40 dark:text-orange-300">
@@ -389,12 +388,13 @@
         <div v-if="grokQuotaUnknown" class="text-[10px] text-gray-500 dark:text-gray-400">{{ grokQuotaUnknownLabel }}</div>
         <div v-else-if="usageInfo.error" class="max-w-[200px] truncate text-xs text-amber-600 dark:text-amber-400" :title="usageInfo.error">{{ usageErrorLabel }}</div>
         <div v-if="grokQuotaStatusLine" class="text-[10px] text-gray-500 dark:text-gray-400">{{ grokQuotaStatusLine }}</div>
-        <GrokQuotaProbeCell :account="account" @probed="handleGrokProbed" />
       </div>
-      <div v-else class="space-y-1">
-        <div class="text-xs text-gray-400">-</div>
-        <GrokQuotaProbeCell :account="account" @probed="handleGrokProbed" />
-      </div>
+      <div v-else class="text-xs text-gray-400">-</div>
+      <!-- Manual diagnostics are row-local; only usage reads update the authoritative snapshot. -->
+      <GrokQuotaProbeCell
+        :account="account"
+        :show-controls="!loading && (error ? !!desktopBatch : !needsReauth && !isForbidden)"
+      />
     </template>
 
     <template v-else-if="account.platform === 'ollama'">
@@ -589,7 +589,6 @@
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
-import type { GrokQuotaProbeResult } from '@/api/admin/grok'
 import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
 import type { AccountUsageBatch } from '@/composables/useAccountUsageBatch'
 import { ACCOUNT_USAGE_CACHE_TTL, ACCOUNT_USAGE_DESKTOP_QUERY, accountUsageIdentity, buildAccountUsageRefreshKey, canLoadAccountUsage } from '@/utils/accountUsageRefresh'
@@ -1185,16 +1184,15 @@ const storeSingleUsage = (data: AccountUsageInfo) => {
   singleFreshUntil = data.error ? 0 : Date.now() + ACCOUNT_USAGE_CACHE_TTL
 }
 
-const loadUsage = async (action?: 'active' | 'afterProbe') => {
+const loadUsage = async (active = false) => {
   const batch = props.desktopBatch
-  if (!shouldFetchUsage.value || (!action && (batch || singleFreshUntil > Date.now()))) return
+  if (!shouldFetchUsage.value || (!active && (batch || singleFreshUntil > Date.now()))) return
   const account = props.account
   const key = usageRefreshKey.value
   const seq = ++requestSequence
   const current = () => !unmounted && seq === requestSequence && key === usageRefreshKey.value && batch === props.desktopBatch
-  const finish = action ? batch?.beginRowUpdate(account) : undefined
+  const finish = active ? batch?.beginRowUpdate(account) : undefined
   const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
-  const active = action === 'active'
   singleLoading.value = !active
   activeQueryLoading.value = active
   singleError.value = null
@@ -1269,58 +1267,7 @@ const attachVisibilityObserver = () => {
   observer.observe(rootRef.value)
 }
 
-const loadActiveUsage = () => loadUsage('active')
-
-const handleGrokProbed = (result: GrokQuotaProbeResult) => {
-  const current = usageInfo.value
-  if (!current) {
-    void loadUsage('afterProbe')
-    return
-  }
-  const snapshot = result.snapshot
-  const statusCode = snapshot?.status_code ?? result.status_code
-  const hasActiveProbeSnapshot = snapshot != null && (
-    result.source === 'active_probe' ||
-    result.source === 'hybrid_probe' ||
-    snapshot.observation_source === 'active_probe'
-  )
-  const probeSucceeded = hasActiveProbeSnapshot && statusCode != null && statusCode >= 200 && statusCode < 300
-  const snapshotEntitlement = snapshot?.entitlement_status?.trim()
-  const currentEntitlement = current.grok_entitlement_status?.trim()
-  const entitlementStatus = snapshotEntitlement || (
-    probeSucceeded && currentEntitlement?.toLowerCase() === 'forbidden'
-      ? undefined
-      : current.grok_entitlement_status
-  )
-  const merged: AccountUsageInfo = {
-    ...current,
-    grok_billing: result.billing ?? current.grok_billing,
-    grok_local_usage_24h: result.local_usage_24h ?? current.grok_local_usage_24h,
-    grok_local_usage_7d: result.local_usage_7d ?? current.grok_local_usage_7d,
-    grok_local_usage_monthly: result.local_usage_monthly ?? current.grok_local_usage_monthly,
-    grok_request_quota: snapshot?.requests ?? current.grok_request_quota,
-    grok_token_quota: snapshot?.tokens ?? current.grok_token_quota,
-    grok_retry_after_seconds: snapshot?.retry_after_seconds ?? current.grok_retry_after_seconds,
-    grok_entitlement_status: entitlementStatus,
-    grok_quota_snapshot_state: result.billing ? 'billing_observed' : snapshot?.headers_observed ? 'observed' : current.grok_quota_snapshot_state,
-    grok_last_quota_probe_at: result.billing?.fetched_at ?? snapshot?.last_probe_at ?? current.grok_last_quota_probe_at,
-    grok_last_headers_seen_at: snapshot?.last_headers_seen_at ?? current.grok_last_headers_seen_at,
-    grok_last_status_code: result.status_code ?? snapshot?.status_code ?? current.grok_last_status_code,
-    is_forbidden: probeSucceeded ? false : current.is_forbidden,
-    forbidden_reason: probeSucceeded ? undefined : current.forbidden_reason,
-    forbidden_type: probeSucceeded ? undefined : current.forbidden_type,
-    validation_url: probeSucceeded ? undefined : current.validation_url,
-    needs_verify: probeSucceeded ? false : current.needs_verify,
-    is_banned: probeSucceeded ? false : current.is_banned,
-    error: result.billing || snapshot ? undefined : current.error,
-    error_code: result.billing || snapshot ? undefined : current.error_code
-  }
-  requestSequence += 1
-  singleLoading.value = false
-  singleError.value = null
-  if (props.desktopBatch) props.desktopBatch.beginRowUpdate(props.account)(merged)
-  else storeSingleUsage(merged)
-}
+const loadActiveUsage = () => loadUsage(true)
 
 // ===== API Key quota progress bars =====
 
