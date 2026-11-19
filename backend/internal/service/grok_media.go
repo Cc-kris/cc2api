@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -454,6 +455,8 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		defer cancel()
 		upstreamCtx = lookupCtx
 	}
+	upstreamCtx, cancelRead := context.WithCancelCause(upstreamCtx)
+	defer cancelRead(nil)
 	upstreamReq, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(upstreamCtx), endpoint.httpMethod(), targetURL, bodyReader)
 	if err != nil {
 		return nil, err
@@ -495,7 +498,8 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	}
 
 	s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
-	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	reader := grokMediaReadBody(upstreamCtx, cancelRead, resp.Body, s.grokMediaReadInterval(endpoint))
+	respBody, err := ReadUpstreamResponseBody(reader, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		return nil, err
 	}
@@ -591,6 +595,9 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 
 	upstreamCtx, stop := grokVideoDownloadContext(ctx)
 	defer stop()
+	upstreamCtx, cancelRead := context.WithCancelCause(upstreamCtx)
+	defer cancelRead(nil)
+	interval := s.grokMediaReadInterval(GrokMediaEndpointVideoContent)
 	statusReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodGet, statusURL, nil)
 	if err != nil {
 		return nil, err
@@ -621,7 +628,8 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		}
 		return s.handleGrokMediaErrorResponse(ctx, statusResp, c, account, statusRequestID, "")
 	}
-	statusBody, err := ReadUpstreamResponseBody(statusResp.Body, s.cfg, c, openAITooLargeError)
+	statusReader := grokMediaReadBody(upstreamCtx, cancelRead, statusResp.Body, interval)
+	statusBody, err := ReadUpstreamResponseBody(statusReader, s.cfg, c, openAITooLargeError)
 	_ = statusResp.Body.Close()
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
@@ -687,6 +695,10 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		s.updateGrokUsageFromResponse(ctx, account, contentResp.Header, contentResp.StatusCode)
 	}
 	observedAt := time.Now()
+	contentResp.Body = grokMediaReadCloser{
+		Reader: grokMediaReadBody(upstreamCtx, cancelRead, contentResp.Body, interval),
+		Closer: contentResp.Body,
+	}
 	written, err := writeGrokMediaContentResponse(upstreamCtx, c, contentResp)
 	if err != nil {
 		if signedContent && !errors.Is(err, errGrokVideoContentTooLarge) {
@@ -1169,6 +1181,23 @@ func writeGrokMediaContentResponse(ctx context.Context, c *gin.Context, resp *ht
 		}
 		defer cleanup()
 		body, length = file, size
+	} else if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+		// A declared length does not prove a body arrived. Preserve the
+		// uncommitted error path when the first read fails or stalls.
+		buffered := bufio.NewReader(body)
+		if _, err := buffered.Peek(1); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		body = buffered
+	}
+	if err := context.Cause(ctx); err != nil {
+		return 0, err
+	}
+	if length == 0 && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+		return 0, io.ErrUnexpectedEOF
 	}
 
 	for _, name := range []string{
@@ -1194,6 +1223,9 @@ func writeGrokMediaContentResponse(ctx context.Context, c *gin.Context, resp *ht
 	c.Status(resp.StatusCode)
 	MarkResponseCommitted(c)
 	written, err := io.CopyN(c.Writer, body, length)
+	if err == nil {
+		err = context.Cause(ctx)
+	}
 	if errors.Is(err, io.EOF) {
 		err = io.ErrUnexpectedEOF
 	}
