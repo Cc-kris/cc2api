@@ -2918,25 +2918,7 @@
         </div>
       </div>
 
-      <!-- Anthropic API Key: Web Search Emulation (hidden when global disabled) -->
-      <div
-        v-if="form.platform === 'anthropic' && accountCategory === 'apikey' && webSearchGlobalEnabled"
-        class="border-t border-gray-200 pt-4 dark:border-dark-600"
-      >
-        <div class="flex items-center justify-between">
-          <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.anthropic.webSearchEmulation') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.anthropic.webSearchEmulationDesc') }}
-            </p>
-          </div>
-          <select v-model="webSearchEmulationMode" class="input w-24 text-sm">
-            <option value="default">{{ t('admin.accounts.anthropic.webSearchDefault') }}</option>
-            <option value="enabled">{{ t('admin.accounts.anthropic.webSearchEnabled') }}</option>
-            <option value="disabled">{{ t('admin.accounts.anthropic.webSearchDisabled') }}</option>
-          </select>
-        </div>
-      </div>
+      <WebSearchEmulationField v-if="showWebSearchEmulation" v-model="webSearchEmulationMode" />
 
       <!-- OpenAI OAuth Codex 官方客户端限制开关 -->
       <div
@@ -3510,6 +3492,8 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import WebSearchEmulationField from './WebSearchEmulationField.vue'
+import { supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
 import { useAppStore } from '@/stores/app'
 import {
   claudeModels,
@@ -3814,8 +3798,10 @@ const codexCLIOnlyEnabled = ref(false)
 const codexIdentityMode = ref<'disabled' | 'device' | 'session' | 'full'>('disabled')
 const anthropicPassthroughEnabled = ref(false)
 const seedaceUrlRelayEnabled = ref(true)
-const webSearchEmulationMode = ref('default')
+const webSearchEmulationMode = ref<WebSearchEmulationMode>('default')
 const webSearchGlobalEnabled = ref(false)
+const showWebSearchEmulation = computed(() => webSearchGlobalEnabled.value &&
+  supportsAccountWebSearchEmulation(form.platform, accountCategory.value))
 const {
   globalEnabled: quotaNotifyGlobalEnabled,
   state: quotaNotifyState,
@@ -4248,8 +4234,8 @@ watch(
     }
     if (newPlatform !== 'anthropic') {
       anthropicPassthroughEnabled.value = false
-      webSearchEmulationMode.value = 'default'
     }
+    webSearchEmulationMode.value = 'default'
     // Reset OAuth states
     oauth.resetState()
     openaiOAuth.resetState()
@@ -4269,8 +4255,8 @@ watch(
     }
     if (platform !== 'anthropic' || category !== 'apikey') {
       anthropicPassthroughEnabled.value = false
-      webSearchEmulationMode.value = 'default'
     }
+    if (!supportsAccountWebSearchEmulation(platform, category)) webSearchEmulationMode.value = 'default'
   }
 )
 
@@ -4790,13 +4776,14 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
   } else {
     delete extra.anthropic_passthrough
   }
-  if (webSearchEmulationMode.value === 'default') {
-    delete extra.web_search_emulation
-  } else {
-    extra.web_search_emulation = webSearchEmulationMode.value
-  }
-
   return Object.keys(extra).length > 0 ? extra : undefined
+}
+
+const buildWebSearchExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined => {
+  if (!showWebSearchEmulation.value || webSearchEmulationMode.value === 'default') return base
+  const extra = { ...base }
+  writeAccountWebSearchEmulation(extra, webSearchEmulationMode.value)
+  return extra
 }
 
 const buildSeedaceExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined => {
@@ -5128,7 +5115,7 @@ const handleSubmit = async () => {
   }
 
   form.credentials = credentials
-  const extra = buildSeedaceExtra(buildAnthropicExtra(buildOpenAIExtra()))
+  const extra = buildWebSearchExtra(buildSeedaceExtra(buildAnthropicExtra(buildOpenAIExtra())))
 
   await doCreateAccount({
     ...form,

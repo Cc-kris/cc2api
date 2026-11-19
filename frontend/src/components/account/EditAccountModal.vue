@@ -1807,25 +1807,7 @@
         </div>
       </div>
 
-      <!-- Anthropic API Key: Web Search Emulation (hidden when global disabled) -->
-      <div
-        v-if="(account?.platform === 'anthropic' || account?.platform === 'openai') && account?.type === 'apikey' && webSearchGlobalEnabled"
-        class="border-t border-gray-200 pt-4 dark:border-dark-600"
-      >
-        <div class="flex items-center justify-between">
-          <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.anthropic.webSearchEmulation') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.anthropic.webSearchEmulationDesc') }}
-            </p>
-          </div>
-          <select v-model="webSearchEmulationMode" class="input w-24 text-sm">
-            <option value="default">{{ t('admin.accounts.anthropic.webSearchDefault') }}</option>
-            <option value="enabled">{{ t('admin.accounts.anthropic.webSearchEnabled') }}</option>
-            <option value="disabled">{{ t('admin.accounts.anthropic.webSearchDisabled') }}</option>
-          </select>
-        </div>
-      </div>
+      <WebSearchEmulationField v-if="showWebSearchEmulation" v-model="webSearchEmulationMode" />
 
       <!-- 配额控制 (Anthropic apikey/bedrock: 配额限制 + 亲和) -->
       <div
@@ -2557,6 +2539,8 @@
 <script setup lang="ts">
 import { ref, reactive, computed, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import WebSearchEmulationField from './WebSearchEmulationField.vue'
+import { readAccountWebSearchEmulation, supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
@@ -2819,8 +2803,10 @@ const codexCLIOnlyEnabled = ref(false)
 const codexIdentityMode = ref<'disabled' | 'device' | 'session' | 'full'>('disabled')
 const anthropicPassthroughEnabled = ref(false)
 const seedaceUrlRelayEnabled = ref(true)
-const webSearchEmulationMode = ref('default')
+const webSearchEmulationMode = ref<WebSearchEmulationMode>('default')
 const webSearchGlobalEnabled = ref(false)
+const showWebSearchEmulation = computed(() => webSearchGlobalEnabled.value &&
+  supportsAccountWebSearchEmulation(props.account?.platform, props.account?.type))
 const {
   globalEnabled: quotaNotifyGlobalEnabled,
   state: quotaNotifyState,
@@ -3180,15 +3166,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   }
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
     anthropicPassthroughEnabled.value = extra?.anthropic_passthrough === true
-    // 三态：string "default"/"enabled"/"disabled"，向后兼容旧 bool
-    const wsVal = extra?.web_search_emulation
-    if (wsVal === 'enabled' || wsVal === 'disabled') {
-      webSearchEmulationMode.value = wsVal
-    } else if (wsVal === true) {
-      webSearchEmulationMode.value = 'enabled'
-    } else {
-      webSearchEmulationMode.value = 'default'
-    }
+  }
+  if (supportsAccountWebSearchEmulation(newAccount.platform, newAccount.type)) {
+    webSearchEmulationMode.value = readAccountWebSearchEmulation(extra?.web_search_emulation)
   }
 
   // Load quota limit for apikey/bedrock accounts (bedrock quota is also loaded in its own branch above)
@@ -4509,7 +4489,7 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // For Anthropic API Key accounts, handle passthrough mode + web search emulation in extra
+    // For Anthropic API Key accounts, handle passthrough mode in extra
     if (props.account.platform === 'anthropic' && props.account.type === 'apikey') {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
@@ -4517,11 +4497,6 @@ const handleSubmit = async () => {
         newExtra.anthropic_passthrough = true
       } else {
         delete newExtra.anthropic_passthrough
-      }
-      if (webSearchEmulationMode.value === 'default') {
-        delete newExtra.web_search_emulation
-      } else {
-        newExtra.web_search_emulation = webSearchEmulationMode.value
       }
       updatePayload.extra = newExtra
     }
@@ -4650,6 +4625,13 @@ const handleSubmit = async () => {
       writeQuotaNotifyToExtra(newExtra, 'update')
       removeUpstreamPrepaidFromExtra(newExtra)
       updatePayload.extra = newExtra
+    }
+
+    if (showWebSearchEmulation.value) {
+      // An empty map is a deliberate replacement when the override was the only key.
+      const nextExtra = { ...(updatePayload.extra ?? props.account.extra) }
+      writeAccountWebSearchEmulation(nextExtra, webSearchEmulationMode.value)
+      updatePayload.extra = nextExtra
     }
 
     // V03-R11：上游请求 ID 头名。其他分支没动 extra 且头名未变时不发送 extra。
