@@ -801,69 +801,132 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsJSON(resp *h
 
 func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	// Do not commit the HTTP response until the first valid upstream event is
-	// transformed.  A malformed first event must still be eligible for the
-	// handler's normal 502 response rather than becoming a truncated 200 stream.
 	state := apicompat.NewChatCompletionsToAnthropicStreamState(originalModel)
+	stream := newAnthropicCompatStream(s.cfg, c, resp, "openai messages chat fallback", requestID)
+	defer stream.stop()
+	// Bound the whole offline drain, not just the gap between upstream lines.
+	stream.maxDisconnectDrain = anthropicNativeStreamInterval(s.cfg)
+	if stream.maxDisconnectDrain <= 0 {
+		stream.maxDisconnectDrain = anthropicCompatDisconnectDrainInterval
+	}
 	var usage OpenAIUsage
 	var firstTokenMs *int
-	scanner := bufio.NewScanner(resp.Body)
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
+	startSize := c.Writer.Size()
+	resultWithUsage := func() *OpenAIForwardResult {
+		return &OpenAIForwardResult{
+			RequestID:     requestID,
+			ResponseID:    state.ResponseID,
+			Usage:         usage,
+			Model:         originalModel,
+			BillingModel:  billingModel,
+			UpstreamModel: upstreamModel,
+			Stream:        true,
+			Duration:      time.Since(startTime),
+			FirstTokenMs:  firstTokenMs,
+		}
 	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
+	incomplete := func(err error) (*OpenAIForwardResult, error) {
+		if c.Writer.Size() != startSize || (stream.clientDisconnected && usage.hasObservedTokens()) {
+			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
+		}
+		return nil, err
+	}
+	clientConnected := func() bool {
+		select {
+		case <-stream.clientGone:
+			stream.markClientDisconnected()
+		default:
+		}
+		return !stream.clientDisconnected
+	}
+	streamHeadersWritten := false
+	writeEvents := func(events []apicompat.AnthropicStreamEvent) error {
+		if len(events) == 0 || !clientConnected() {
+			return nil
+		}
+		encoded := make([]string, 0, len(events))
+		for _, event := range events {
+			sse, err := apicompat.ResponsesAnthropicEventToSSE(event)
+			if err != nil {
+				return fmt.Errorf("marshal anthropic stream event: %w", err)
+			}
+			encoded = append(encoded, sse)
+		}
+		for _, sse := range encoded {
+			if !clientConnected() {
+				return nil
+			}
+			// Stage SSE headers with the first encoded frame so pre-output
+			// failures can still use the handler's normal JSON error response.
+			if !streamHeadersWritten {
+				h := c.Writer.Header()
+				if s.responseHeaderFilter != nil {
+					responseheaders.WriteFilteredHeaders(h, resp.Header, s.responseHeaderFilter)
+				}
+				h.Set("Content-Type", "text/event-stream")
+				h.Set("Cache-Control", "no-cache")
+				h.Set("Connection", "keep-alive")
+				streamHeadersWritten = true
+			}
+			if n, err := c.Writer.WriteString(sse); err != nil || n != len(sse) {
+				stream.markClientDisconnected()
+				return nil
+			}
+		}
+		if clientConnected() {
+			c.Writer.Flush()
+		}
+		return nil
+	}
+	for {
+		clientConnected()
+		line, ok := stream.nextLine()
+		if !ok {
+			break
+		}
+		payload, ok := extractOpenAISSEDataLine(strings.TrimSpace(line))
+		if !ok || payload == "" {
 			continue
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			continue
+		if payload == "[DONE]" {
+			stream.sawTerminal = true
+			break
 		}
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			return nil, fmt.Errorf("parse chat completions stream event: %w", err)
+			return incomplete(fmt.Errorf("parse chat completions stream event: %w", err))
 		}
-		if firstTokenMs == nil {
+		if firstTokenMs == nil && chatChunkStartsResponsesOutput(&chunk) {
 			value := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &value
 		}
 		if chunk.Usage != nil {
 			usage = openAIUsageFromChatUsage(chunk.Usage)
 		}
-		for _, event := range apicompat.ChatCompletionsChunkToAnthropicEvents(&chunk, state) {
-			sse, marshalErr := apicompat.ResponsesAnthropicEventToSSE(event)
-			if marshalErr != nil {
-				return nil, fmt.Errorf("marshal anthropic stream event: %w", marshalErr)
+		if stream.clientDisconnected {
+			// Keep billing metadata, but do not accumulate text or tool arguments
+			// during a drain when they can no longer be delivered.
+			if chunk.ID != "" {
+				state.ResponseID = chunk.ID
 			}
-			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
-				return nil, fmt.Errorf("write anthropic stream event: %w", err)
-			}
+			continue
 		}
-		c.Writer.Flush()
-	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
-		return nil, fmt.Errorf("read chat completions stream: %w", err)
-	}
-	for _, event := range apicompat.FinalizeChatCompletionsAnthropicStream(state) {
-		sse, marshalErr := apicompat.ResponsesAnthropicEventToSSE(event)
-		if marshalErr != nil {
-			return nil, fmt.Errorf("marshal final anthropic stream event: %w", marshalErr)
-		}
-		if _, err := fmt.Fprint(c.Writer, sse); err != nil {
-			return nil, fmt.Errorf("write final anthropic stream event: %w", err)
+		if err := writeEvents(apicompat.ChatCompletionsChunkToAnthropicEvents(&chunk, state)); err != nil {
+			return incomplete(err)
 		}
 	}
-	c.Writer.Flush()
-	return &OpenAIForwardResult{RequestID: requestID, ResponseID: state.ResponseID, Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: true, Duration: time.Since(startTime), FirstTokenMs: firstTokenMs}, nil
+	if err := stream.readErr; err != nil && !errors.Is(err, io.EOF) {
+		return incomplete(fmt.Errorf("read chat completions stream: %w", err))
+	}
+	if !stream.sawTerminal {
+		logger.L().Debug("openai messages chat fallback: upstream stream ended without done sentinel", zap.String("request_id", requestID))
+	}
+	if !stream.clientDisconnected {
+		if err := writeEvents(apicompat.FinalizeChatCompletionsAnthropicStream(state)); err != nil {
+			return incomplete(err)
+		}
+	}
+	return resultWithUsage(), nil
 }
 
 func openAIUsageFromChatUsage(usage *apicompat.ChatUsage) OpenAIUsage {

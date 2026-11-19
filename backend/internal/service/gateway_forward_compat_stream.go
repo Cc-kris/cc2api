@@ -37,6 +37,9 @@ type anthropicCompatStream struct {
 	// clientGone 是请求 ctx 的 Done，客户端断开后为 nil。
 	clientGone <-chan struct{}
 
+	// Opt-in total budget for callers that must bound even a busy drain.
+	maxDisconnectDrain time.Duration
+	drainDeadline      time.Time
 	clientDisconnected bool
 	sawMessageStart    bool
 	// sawTerminal 表示上游已发出 message_stop、带 stop_reason 的 message_delta 或 [DONE]。
@@ -91,6 +94,9 @@ func (st *anthropicCompatStream) markClientDisconnected() {
 	st.clientDisconnected = true
 	st.clientGone = nil
 	st.pump.enableInterval(anthropicCompatDisconnectDrainInterval)
+	if st.maxDisconnectDrain > 0 {
+		st.drainDeadline = time.Now().Add(st.maxDisconnectDrain)
+	}
 	logger.L().Info(st.logPrefix+" stream: client disconnected, continuing to drain upstream for billing",
 		zap.String("request_id", st.requestID),
 	)
@@ -101,6 +107,17 @@ func (st *anthropicCompatStream) markClientDisconnected() {
 // 上游流结束时请求 ctx 已取消的，按客户端已断开收尾。
 func (st *anthropicCompatStream) nextLine() (string, bool) {
 	for {
+		if !st.drainDeadline.IsZero() {
+			remaining := time.Until(st.drainDeadline)
+			if remaining <= 0 {
+				st.readErr = ErrAnthropicNativeStreamIdle
+				_ = st.body.Close()
+				return "", false
+			}
+			if st.pump.interval <= 0 || remaining < st.pump.interval {
+				st.pump.interval = remaining
+			}
+		}
 		line, err := st.pump.nextOrClientGone(st.clientGone)
 		if err == nil {
 			if payload, ok := extractOpenAISSEDataLine(line); ok && strings.TrimSpace(payload) == "[DONE]" {

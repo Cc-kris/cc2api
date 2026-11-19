@@ -21,12 +21,14 @@ func TestAnthropicChatFallback_MalformedFirstEventDoesNotCommitSuccess(t *testin
 		Body:   io.NopCloser(strings.NewReader("data: not-json\\n\\n")),
 	}
 
-	_, err := (&OpenAIGatewayService{}).handleAnthropicFromRawChatCompletionsStream(
+	result, err := (&OpenAIGatewayService{}).handleAnthropicFromRawChatCompletionsStream(
 		resp, c, "claude-test", "claude-test", "provider-model", time.Now(),
 	)
 
 	require.ErrorContains(t, err, "parse chat completions stream event")
+	require.Nil(t, result)
 	require.False(t, c.Writer.Written(), "the handler must retain the ability to return a non-200 error")
+	require.Empty(t, c.Writer.Header().Get("Content-Type"), "do not leak SSE headers into the JSON error response")
 	require.Empty(t, w.Body.String())
 }
 
