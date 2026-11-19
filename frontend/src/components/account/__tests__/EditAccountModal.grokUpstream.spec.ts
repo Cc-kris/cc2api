@@ -318,80 +318,44 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     expect(openAIOAuthWrapper.find('[data-testid="grok-client-tool-cache-toggle"]').exists()).toBe(false)
   })
 
-  it('loads and disables client-tool caching while preserving unrelated extra fields', async () => {
+  it.each([
+    { name: 'unset', stored: undefined, initial: true, change: false, saved: true },
+    { name: 'explicit opt-in', stored: true, initial: true, change: true, saved: false },
+    { name: 'explicit opt-out unchanged', stored: false, initial: false, change: false, saved: false },
+    { name: 'explicit opt-out re-enabled', stored: false, initial: false, change: true, saved: true },
+    { name: 'malformed value', stored: 'true', initial: false, change: false, saved: false }
+  ])('round-trips $name through a replacement extra payload and a fresh reopen', async ({ stored, initial, change, saved }) => {
+    const key = 'grok_client_tool_cache_enabled'
+    const preserved = { value: 'keep-me', flags: [true, false] }
     const account = buildGrokOAuthAccount({}, {
-      grok_client_tool_cache_enabled: true,
-      custom_setting: 'keep-me'
+      custom_setting: preserved,
+      ...(stored === undefined ? {} : { [key]: stored })
     })
-    updateAccountMock.mockResolvedValue(account)
-
+    let record = account
+    // Match UpdateAccount's non-nil extra replacement, not a per-key merge.
+    updateAccountMock.mockImplementation(async (_id, payload) => {
+      record = { ...record, extra: JSON.parse(JSON.stringify(payload.extra)) }
+      return record
+    })
     const wrapper = mountModal(account)
-    const toggle = wrapper.get('[data-testid="grok-client-tool-cache-toggle"]')
-    expect(toggle.attributes('aria-checked')).toBe('true')
+    const selector = '[data-testid="grok-client-tool-cache-toggle"]'
+    const toggle = wrapper.get(selector)
+    expect(toggle.attributes('aria-checked')).toBe(String(initial))
+    if (change) await toggle.trigger('click')
+    await wrapper.get('#edit-account-form').trigger('submit')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(record.extra).toMatchObject({ [key]: saved, custom_setting: preserved })
+    wrapper.unmount()
 
-    await toggle.trigger('click')
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-    const payload = updateAccountMock.mock.calls[0]?.[1]
-    expect(payload?.extra?.custom_setting).toBe('keep-me')
-    expect(payload?.extra?.grok_client_tool_cache_enabled).toBe(false)
+    const reopened = mountModal(record)
+    expect(reopened.get(selector).attributes('aria-checked')).toBe(String(saved))
+    reopened.unmount()
   })
 
-  it('defaults client-tool caching on when the setting is missing and persists explicit true', async () => {
-    const account = buildGrokOAuthAccount({}, { custom_setting: 'keep-me' })
-    updateAccountMock.mockResolvedValue(account)
-
-    const wrapper = mountModal(account)
-    const toggle = wrapper.get('[data-testid="grok-client-tool-cache-toggle"]')
-    expect(toggle.attributes('aria-checked')).toBe('true')
-
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-    const payload = updateAccountMock.mock.calls[0]?.[1]
-    expect(payload?.extra).toMatchObject({
-      grok_client_tool_cache_enabled: true,
-      custom_setting: 'keep-me'
-    })
-  })
-
-  it('keeps an explicit false opt-out when saving an untouched account', async () => {
-    const account = buildGrokOAuthAccount(
-      {},
-      {
-        grok_client_tool_cache_enabled: false,
-        custom_setting: 'keep-me'
-      }
-    )
-    updateAccountMock.mockResolvedValue(account)
-
-    const wrapper = mountModal(account)
-    const toggle = wrapper.get('[data-testid="grok-client-tool-cache-toggle"]')
-    expect(toggle.attributes('aria-checked')).toBe('false')
-
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
-
-    const payload = updateAccountMock.mock.calls[0]?.[1]
-    expect(payload?.extra).toMatchObject({
-      grok_client_tool_cache_enabled: false,
-      custom_setting: 'keep-me'
-    })
-  })
-
-  it('shows malformed cache settings as disabled so the UI matches the fail-closed backend', () => {
-    const account = buildGrokOAuthAccount(
-      {},
-      {
-        grok_client_tool_cache_enabled: 'true',
-        custom_setting: 'keep-me'
-      }
-    )
-
-    const wrapper = mountModal(account)
-    expect(
-      wrapper.get('[data-testid="grok-client-tool-cache-toggle"]').attributes('aria-checked')
-    ).toBe('false')
+  it('does not expose the Grok OAuth policy on Grok API key accounts', () => {
+    const wrapper = mountModal({ ...buildGrokOAuthAccount({ api_key: 'fixture-only' }), type: 'apikey' })
+    expect(wrapper.find('[data-testid="grok-client-tool-cache-toggle"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 })
