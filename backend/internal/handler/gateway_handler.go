@@ -1068,45 +1068,15 @@ func (h *GatewayHandler) ModelsRetrieve(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "model_not_found"}})
 		return
 	}
-	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
-	var groupID *int64
-	platform := ""
-	if apiKey != nil && apiKey.Group != nil {
-		groupID, platform = &apiKey.Group.ID, apiKey.Group.Platform
-	}
-	if forced, ok := middleware2.GetForcePlatformFromContext(c); ok && strings.TrimSpace(forced) != "" {
-		platform = forced
-	}
-	available := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
-	if available == nil {
-		switch platform {
-		case service.PlatformOpenAI:
-			available = openai.DefaultModelIDs()
-		case service.PlatformGemini:
-			available = make([]string, 0, len(geminicli.DefaultModels))
-			for _, m := range geminicli.DefaultModels {
-				available = append(available, m.ID)
-			}
-		case service.PlatformGrok:
-			available = xai.DefaultModelIDs()
-		default:
-			available = claude.DefaultModelIDs()
-		}
-	}
-	for _, id := range available {
-		if id == modelID {
-			c.JSON(http.StatusOK, gin.H{"id": id, "object": "model", "owned_by": "sub2api"})
-			return
-		}
-	}
-	c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "model_not_found", "param": "model", "message": "model is not available"}})
+	h.writeModelCatalog(c, modelID)
 }
 
-// Models handles listing available models
-// GET /v1/models
-// Returns models based on account configurations (model_mapping whitelist)
-// Falls back to default models if no whitelist is configured
+// Models handles GET /v1/models, returning the group whitelist or platform defaults.
 func (h *GatewayHandler) Models(c *gin.Context) {
+	h.writeModelCatalog(c, "")
+}
+
+func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
 
 	var groupID *int64
@@ -1123,63 +1093,54 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 	// Get available models from account configurations for the selected group platform.
 	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
 
-	if len(availableModels) > 0 {
-		if platform == service.PlatformGrok {
-			writeGrokModelsList(c, availableModels)
-			return
+	if platform == service.PlatformGrok {
+		if len(availableModels) == 0 {
+			availableModels = xai.DefaultModelIDs()
 		}
-		// Build model list from whitelist
+		writeGrokModels(c, availableModels, modelID)
+		return
+	}
+	if len(availableModels) > 0 {
 		models := make([]claude.Model, 0, len(availableModels))
-		for _, modelID := range availableModels {
+		for _, id := range availableModels {
 			models = append(models, claude.Model{
-				ID:          modelID,
+				ID:          id,
 				Type:        "model",
-				DisplayName: modelID,
+				DisplayName: id,
 				CreatedAt:   "2024-01-01T00:00:00Z",
 			})
 		}
-		c.JSON(http.StatusOK, gin.H{
-			"object": "list",
-			"data":   models,
-		})
+		writeCatalogModels(c, models, modelID, func(m claude.Model) string { return m.ID })
 		return
 	}
 
-	// Fallback to default models
-	if platform == service.PlatformOpenAI {
-		// GetAvailableModels 对 OpenAI 返回非 nil 的空切片表示「过滤退役模型后为空」，
-		// 不能再回落含 gpt-5.5 的默认列表（V02-T18）。
+	switch platform {
+	case service.PlatformOpenAI:
+		models := openai.DefaultModels
+		// A non-nil empty slice means retirement filtering excluded every model.
 		if availableModels != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"object": "list",
-				"data":   []openai.Model{},
-			})
+			models = []openai.Model{}
+		}
+		writeCatalogModels(c, models, modelID, func(m openai.Model) string { return m.ID })
+	case service.PlatformGemini:
+		writeCatalogModels(c, geminicli.DefaultModels, modelID, func(m geminicli.Model) string { return m.ID })
+	default:
+		writeCatalogModels(c, claude.DefaultModels, modelID, func(m claude.Model) string { return m.ID })
+	}
+}
+
+func writeCatalogModels[T any](c *gin.Context, models []T, modelID string, idOf func(T) string) {
+	if modelID == "" {
+		c.JSON(http.StatusOK, gin.H{"object": "list", "data": models})
+		return
+	}
+	for _, model := range models {
+		if idOf(model) == modelID {
+			c.JSON(http.StatusOK, model)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{
-			"object": "list",
-			"data":   openai.DefaultModels,
-		})
-		return
 	}
-
-	if platform == service.PlatformGemini {
-		c.JSON(http.StatusOK, gin.H{
-			"object": "list",
-			"data":   geminicli.DefaultModels,
-		})
-		return
-	}
-
-	if platform == service.PlatformGrok {
-		writeGrokModelsList(c, xai.DefaultModelIDs())
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"object": "list",
-		"data":   claude.DefaultModels,
-	})
+	c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "model_not_found", "param": "model", "message": "model is not available"}})
 }
 
 type grokReasoningEffortOption struct {
@@ -1195,7 +1156,7 @@ type grokModelListItem struct {
 	ReasoningEfforts        []grokReasoningEffortOption `json:"reasoningEfforts,omitempty"`
 }
 
-func writeGrokModelsList(c *gin.Context, modelIDs []string) {
+func writeGrokModels(c *gin.Context, modelIDs []string, modelID string) {
 	defaults := xai.DefaultModels()
 	defaultsByID := make(map[string]xai.Model, len(defaults))
 	for _, model := range defaults {
@@ -1230,10 +1191,7 @@ func writeGrokModelsList(c *gin.Context, modelIDs []string) {
 		models = append(models, item)
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"object": "list",
-		"data":   models,
-	})
+	writeCatalogModels(c, models, modelID, func(m grokModelListItem) string { return m.ID })
 }
 
 func grokModelSupportsConfigurableReasoning(modelID string) bool {
