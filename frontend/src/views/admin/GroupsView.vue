@@ -868,6 +868,11 @@
               <input v-model.number="createForm.video_price_1080p" type="number" step="0.001" min="0" class="input" placeholder="0.25" />
             </div>
           </div>
+          <GroupVideoModelPrices
+            id="create-group-video-model-prices"
+            ref="createVideoModelPriceFields"
+            v-model="createVideoModelPrices"
+          />
           <p class="mt-3 text-xs text-gray-500 dark:text-gray-400">
             {{ t("admin.groups.videoPricing.modeHint") }}
           </p>
@@ -2165,6 +2170,11 @@
               <input v-model.number="editForm.video_price_1080p" type="number" step="0.001" min="0" class="input" placeholder="0.25" />
             </div>
           </div>
+          <GroupVideoModelPrices
+            id="edit-group-video-model-prices"
+            ref="editVideoModelPriceFields"
+            v-model="editVideoModelPrices"
+          />
           <p class="mt-3 text-xs text-gray-500 dark:text-gray-400">
             {{ t("admin.groups.videoPricing.modeHint") }}
           </p>
@@ -3085,6 +3095,8 @@ import PlatformIcon from "@/components/common/PlatformIcon.vue";
 import { GROUP_PLATFORM_OPTIONS } from "@/constants/platforms";
 import { platformLabel } from "@/utils/platformColors";
 import Icon from "@/components/icons/Icon.vue";
+import GroupVideoModelPrices from "@/components/admin/group/GroupVideoModelPrices.vue";
+import { videoModelPricesToDraft } from "@/components/admin/group/groupVideoModelPrices";
 import GroupSearchPriceField from "@/components/admin/group/GroupSearchPriceField.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
@@ -3332,6 +3344,11 @@ const sortState = reactive({
 let abortController: AbortController | null = null;
 
 const showCreateModal = ref(false);
+const createVideoModelPrices = ref(videoModelPricesToDraft());
+const editVideoModelPrices = ref(videoModelPricesToDraft());
+const initialVideoPriceDraft = ref("");
+const createVideoModelPriceFields = ref<InstanceType<typeof GroupVideoModelPrices>>();
+const editVideoModelPriceFields = ref<InstanceType<typeof GroupVideoModelPrices>>();
 const createSearchPrice = ref("");
 const editSearchPrice = ref("");
 const initialSearchPrice = ref("");
@@ -3914,6 +3931,7 @@ const closeCreateModal = () => {
   });
   clearAllAccountSearchState();
   createSearchPrice.value = "";
+  createVideoModelPrices.value = videoModelPricesToDraft();
   createForm.name = "";
   createForm.description = "";
   createForm.platform = "anthropic";
@@ -3998,11 +4016,16 @@ const handleCreateGroup = async () => {
   const searchPrice = saveSearchPrice ? createSearchPriceField.value?.validate(true) : undefined;
   if (saveSearchPrice && searchPrice === undefined) return;
 
+  const validateVideoPrices = createForm.platform === "grok";
+  const videoModelPrices = validateVideoPrices ? createVideoModelPriceFields.value?.validate() : undefined;
+  if (validateVideoPrices && videoModelPrices === undefined) return;
+
   submitting.value = true;
   try {
     // 构建请求数据，包含模型路由配置
     const requestData = {
       ...createForm,
+      ...(videoModelPrices && Object.keys(videoModelPrices).length && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
 		model_pricing: parseGroupModelPricing(createForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
@@ -4067,6 +4090,8 @@ const handleEdit = async (group: AdminGroup) => {
   editingGroup.value = group;
   initialSearchPrice.value = group.search_price_per_1k ?? "";
   editSearchPrice.value = initialSearchPrice.value;
+  editVideoModelPrices.value = videoModelPricesToDraft(group.video_model_prices);
+  initialVideoPriceDraft.value = JSON.stringify(editVideoModelPrices.value);
   editForm.name = group.name;
   editForm.description = group.description || "";
   editForm.platform = group.platform;
@@ -4152,11 +4177,17 @@ const handleUpdateGroup = async () => {
   const searchPrice = saveSearchPrice ? editSearchPriceField.value?.validate(true) : undefined;
   if (saveSearchPrice && searchPrice === undefined) return;
 
+  const validateVideoPrices = editForm.platform === "grok" &&
+    JSON.stringify(editVideoModelPrices.value) !== initialVideoPriceDraft.value;
+  const videoModelPrices = validateVideoPrices ? editVideoModelPriceFields.value?.validate() : undefined;
+  if (validateVideoPrices && videoModelPrices === undefined) return;
+
   submitting.value = true;
   try {
     // 转换 fallback_group_id: null -> 0 (后端使用 0 表示清除)
     const payload = {
       ...editForm,
+      ...(videoModelPrices && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
 		model_pricing: parseGroupModelPricing(editForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(

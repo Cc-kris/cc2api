@@ -2489,6 +2489,9 @@ export default {
         invalid: 'Enter a non-negative decimal with up to 12 digits before and 8 digits after the decimal separator.'
       },
       videoPricing: {
+        modelPricesTitle: 'Model-family prices',
+        modelPricesHint: 'Prices are in USD per second. Leave a box blank to use the matching group resolution price, or the provider default if no group price is set. Enter 0 for a free tier.',
+        modelPriceInvalid: 'Enter a finite, non-negative price, or leave the field blank.',
         title: 'Grok Video Generation Pricing',
         description: 'Configure per-second base prices by resolution. Empty values use the official xAI defaults.',
         independentMultiplier: 'Use independent video multiplier',

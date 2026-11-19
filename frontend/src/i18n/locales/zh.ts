@@ -2574,6 +2574,9 @@ export default {
         invalid: '请输入非负小数，整数部分最多 12 位，小数部分最多 8 位。'
       },
       videoPricing: {
+        modelPricesTitle: '模型族价格',
+        modelPricesHint: '单位为美元／秒。留空则使用同分辨率的分组价格；未配置分组价格时，使用上游默认价。填写 0 表示该档免费。',
+        modelPriceInvalid: '请输入有限的非负价格，或留空。',
         title: 'Grok 视频生成计费',
         description: '按视频分辨率配置每秒基础单价，留空时使用 xAI 官方默认价格',
         independentMultiplier: '视频倍率独立',
