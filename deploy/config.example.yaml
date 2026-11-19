@@ -443,6 +443,16 @@ gateway:
   # Allow failover on selected 400 errors (default: off)
   # 允许在特定 400 错误时进行故障转移（默认：关闭）
   failover_on_400: false
+  # Local rolling quota guard for explicitly Free Grok OAuth accounts.
+  # 仅对明确标记为 Free 的 Grok OAuth 账号启用本地滚动额度门禁。
+  grok:
+    free_quota_soft_gate_enabled: true
+    free_quota_token_limit: 500000
+    free_quota_soft_gate_percent: 95
+    free_quota_window_hours: 24
+    # Missing stats fail open; 0 keeps known results without expiring them.
+    # 用量统计缺失时放行；0 表示已知结果不过期。
+    free_quota_stats_cache_seconds: 60
   # Scheduling configuration
   # 调度配置
   scheduling:

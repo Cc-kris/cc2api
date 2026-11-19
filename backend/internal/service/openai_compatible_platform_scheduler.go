@@ -139,9 +139,16 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 		return nil, decision, err
 	}
 
+	var freeQuotaBlocked map[int64]struct{}
+	if platform == PlatformGrok {
+		freeQuotaBlocked = s.grokFreeQuota.blocked(s.cfg, s.usageLogRepo, accounts)
+	}
 	candidates := make([]*Account, 0, len(accounts))
 	for i := range accounts {
 		account := &accounts[i]
+		if _, blocked := freeQuotaBlocked[account.ID]; blocked {
+			continue
+		}
 		if _, excluded := excludedIDs[account.ID]; excluded {
 			continue
 		}

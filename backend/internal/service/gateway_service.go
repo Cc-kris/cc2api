@@ -731,6 +731,7 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 
 // GatewayService handles API gateway operations
 type GatewayService struct {
+	grokFreeQuota         grokFreeQuotaGate
 	accountRepo           AccountRepository
 	groupRepo             GroupRepository
 	usageLogRepo          UsageLogRepository
@@ -2581,7 +2582,10 @@ func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Conte
 	if account == nil {
 		return false
 	}
-	return account.IsSchedulableForModelWithContext(ctx, requestedModel) && (s.rateLimitService == nil || (!s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account) && !s.rateLimitService.ApplyModelSchedulingThreshold(ctx, account, requestedModel)))
+	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) || (s.rateLimitService != nil && (s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account) || s.rateLimitService.ApplyModelSchedulingThreshold(ctx, account, requestedModel))) {
+		return false
+	}
+	return !isExplicitGrokFreeOAuthAccount(account) || len(s.grokFreeQuota.blocked(s.cfg, s.usageLogRepo, []Account{*account})) == 0
 }
 
 // isAccountInGroup checks if the account belongs to the specified group.

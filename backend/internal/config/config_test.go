@@ -138,6 +138,16 @@ func TestLoadDefaultSchedulingConfig(t *testing.T) {
 	}
 }
 
+func TestLoadGrokFreeQuotaGateDefaults(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, GatewayGrokConfig{
+		FreeQuotaSoftGateEnabled: true, FreeQuotaTokenLimit: 500_000, FreeQuotaSoftGatePercent: 95,
+		FreeQuotaWindowHours: 24, FreeQuotaStatsCacheSeconds: 60,
+	}, cfg.Gateway.Grok)
+}
+
 func TestLoadDefaultUpstreamAllowlistAcceptsDomesticProviderDefaults(t *testing.T) {
 	resetViperWithJWTSecret(t)
 
