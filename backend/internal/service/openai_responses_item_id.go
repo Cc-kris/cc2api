@@ -63,7 +63,10 @@ func shouldStripOpenAIResponsesNonPairCallID(itemType string) bool {
 }
 
 func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
-	input := parseRawJSONView(body).Get("input")
+	// Borrow the request only for this synchronous scan. No view escapes: a
+	// no-op returns body itself, and a rewrite owns its assembled output.
+	// Keep GJSON's first-match behavior for duplicate fields.
+	input := gjson.Parse(openAIWSPayloadStringView(body)).Get("input")
 	if !input.IsArray() {
 		return body, false, nil
 	}

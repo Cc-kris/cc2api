@@ -39,6 +39,25 @@ func TestLargeRawInputRewritePreservesImageAndSurroundingFields(t *testing.T) {
 	}
 }
 
+func TestRawInputRewriteUsesFirstDuplicateField(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, expected string
+		changed               bool
+	}{
+		{"first input is valid", `{"input":[{"type":"message","id":"msg_keep"}], "input":[{"type":"message","id":"bad"}]}`, `{"input":[{"type":"message","id":"msg_keep"}], "input":[{"type":"message","id":"bad"}]}`, false},
+		{"only first input is rebuilt", `{"input":[{"type":"message","id":"bad"}], "input":[{"type":"message","id":"bad"}]}`, `{"input":[{"type":"message"}], "input":[{"type":"message","id":"bad"}]}`, true},
+		{"first item ID is valid", `{"input":[{"type":"message","id":"msg_keep","id":"bad"}]}`, `{"input":[{"type":"message","id":"msg_keep","id":"bad"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.input)
+			out, changed, err := sanitizeOpenAIResponsesInputItemIDs(body)
+			if err != nil || changed != tc.changed || string(out) != tc.expected || string(body) != tc.input {
+				t.Fatalf("unexpected duplicate-field handling: changed=%v, out=%s, err=%v", changed, out, err)
+			}
+		})
+	}
+}
+
 func BenchmarkOpenAILargeRawInput(b *testing.B) {
 	for _, tc := range []struct {
 		name, itemID string
