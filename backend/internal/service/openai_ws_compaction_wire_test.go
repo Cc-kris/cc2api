@@ -99,7 +99,7 @@ func TestOpenAIWSIngressWire_ExplicitHTTPBridgeAndOAuthFactorOne(t *testing.T) {
 				case <-r.Context().Done():
 					return
 				}
-				event := []byte(`{"type":"response.completed","response":{"id":"resp_wire","model":"gpt-5.4","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+				event := []byte(`{"type":"response.completed","response":{"id":"resp_wire","model":"gpt-5.4","output":[{"id":"ig_wire","type":"image_generation_call","status":"in_progress","result":"fixture-image"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
 				if conn != nil {
 					for {
 						if err := conn.Write(r.Context(), coderws.MessageText, event); err != nil {
@@ -193,6 +193,8 @@ func TestOpenAIWSIngressWire_ExplicitHTTPBridgeAndOAuthFactorOne(t *testing.T) {
 				_, event, err := conn.Read(ctx)
 				require.NoError(t, err)
 				require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+				require.Equal(t, "completed", gjson.GetBytes(event, "response.output.0.status").String())
+				require.Equal(t, "fixture-image", gjson.GetBytes(event, "response.output.0.result").String())
 			}
 			if mode == OpenAIWSIngressModeCtxPool {
 				replacement := connect("thread-a")

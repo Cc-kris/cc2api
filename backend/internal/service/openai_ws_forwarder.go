@@ -2434,6 +2434,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
+		if eventType == "response.output_item.done" || eventType == "response.completed" || eventType == "response.done" {
+			if normalized, changed := normalizeCompletedImageGenerationStatus(message); changed {
+				message = normalized
+				// The saved non-streaming response must use the normalized output too.
+				_, _, responseField = parseOpenAIWSEventEnvelope(message)
+			}
+		}
 		if eventType == "" {
 			continue
 		}
@@ -3449,6 +3456,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+			if eventType == "response.output_item.done" || eventType == "response.completed" || eventType == "response.done" {
+				if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
+					upstreamMessage = normalized
+				}
+			}
 			if responseID == "" && eventResponseID != "" {
 				responseID = eventResponseID
 			}

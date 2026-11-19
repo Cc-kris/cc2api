@@ -39,6 +39,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 	captureConn := &openAIWSCaptureConn{
 		events: [][]byte{
 			[]byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"imagegen","call_id":"call_image_1","arguments":"{\"prompt\":\"new image\",\"referenced_image_paths\":[],\"num_last_images_to_include\":0}"}}`),
+			[]byte(`{"type":"response.output_item.done","item":{"id":"ig_ingress_1","type":"image_generation_call","status":"generating","result":"fixture-image"}}`),
 			[]byte(`{"type":"response.completed","response":{"id":"resp_ingress_turn_1","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`),
 			[]byte(`{"type":"response.completed","response":{"id":"resp_ingress_turn_2","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`),
 		},
@@ -145,6 +146,10 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 	require.Equal(t, "imagegen", gjson.GetBytes(imageToolEvent, "item.name").String())
 	require.Equal(t, "image_gen", gjson.GetBytes(imageToolEvent, "item.namespace").String())
 	require.JSONEq(t, `{"prompt":"new image"}`, gjson.GetBytes(imageToolEvent, "item.arguments").String())
+	imageResult := readMessage()
+	require.Equal(t, "response.output_item.done", gjson.GetBytes(imageResult, "type").String())
+	require.Equal(t, "completed", gjson.GetBytes(imageResult, "item.status").String())
+	require.Equal(t, "fixture-image", gjson.GetBytes(imageResult, "item.result").String())
 	firstTurnEvent := readMessage()
 	require.Equal(t, "response.completed", gjson.GetBytes(firstTurnEvent, "type").String())
 	require.Equal(t, "resp_ingress_turn_1", gjson.GetBytes(firstTurnEvent, "response.id").String())
@@ -323,7 +328,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughModeR
 
 	upstreamConn := &openAIWSCaptureConn{
 		events: [][]byte{
-			[]byte(`{"type":"response.completed","response":{"id":"resp_passthrough_turn_1","model":"gpt-5.1","usage":{"input_tokens":2,"output_tokens":3}}}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_passthrough_turn_1","model":"gpt-5.1","output":[{"id":"ig_passthrough_1","type":"image_generation_call","status":"generating","result":"fixture-image"},{"id":"ig_passthrough_2","type":"image_generation_call","status":"generating"}],"usage":{"input_tokens":2,"output_tokens":3}}}`),
 		},
 	}
 	captureDialer := &openAIWSCaptureDialer{conn: upstreamConn}
@@ -416,6 +421,9 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughModeR
 	require.NoError(t, readErr)
 	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
 	require.Equal(t, "resp_passthrough_turn_1", gjson.GetBytes(event, "response.id").String())
+	require.Equal(t, "completed", gjson.GetBytes(event, "response.output.0.status").String())
+	require.Equal(t, "fixture-image", gjson.GetBytes(event, "response.output.0.result").String())
+	require.Equal(t, "generating", gjson.GetBytes(event, "response.output.1.status").String())
 	_ = clientConn.Close(coderws.StatusNormalClosure, "done")
 
 	select {
