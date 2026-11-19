@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -178,16 +179,24 @@ func (a *Account) GrokMediaGenerationEligibility() (bool, string) {
 	if err != nil || billing == nil {
 		return false, "billing_unobserved"
 	}
-	if billing.StatusCode == 403 || billing.WeeklyStatusCode == 403 || billing.MonthlyStatusCode == 403 {
+	if grokBillingReportsForbidden(billing) {
 		return false, "billing_forbidden"
 	}
-	if isKnownGrokFreeAccount(a) {
+	if isGrokFreeSubscriptionTier(billing.Plan) || isKnownGrokFreeAccount(a) {
 		return false, "billing_free_tier"
 	}
-	if !grokBillingHasAuthoritativeQuota(billing) {
+	// Even HTTP 200 can be unusable when both windows fail to parse. Do not
+	// accept missing/failed current evidence or retained quota on a failed read.
+	if billing.StatusCode < http.StatusOK || billing.StatusCode >= http.StatusMultipleChoices ||
+		billing.WeeklyStatusCode == http.StatusUnauthorized || billing.MonthlyStatusCode == http.StatusUnauthorized ||
+		len(billing.FailedWindows) >= 2 {
 		return false, "billing_inconclusive"
 	}
-	return true, "eligible"
+	if !isGrokUnknownSubscriptionTier(billing.Plan) || billing.UsagePercent != nil || billing.UsedPercent != nil ||
+		(billing.MonthlyLimitCents != nil && *billing.MonthlyLimitCents > 0) {
+		return true, "eligible"
+	}
+	return true, "billing_inconclusive"
 }
 
 func grokMediaEligibilityOverride(extra map[string]any) (bool, bool) {
