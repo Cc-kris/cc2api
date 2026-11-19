@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -26,15 +27,20 @@ func TestOpenAIResponsesAC129FramedTerminalEndsWithoutEOF(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			for _, tc := range []struct {
 				name, prefix, terminal, want string
+				tail                         []string
+				wantTrailer, awaitGrace      bool
 			}{
-				{"completed", "", completed, `"type":"response.completed"`},
-				{"done_only", "", done, "[DONE]"},
-				{"bare_error_then_completed", bare + done + "\n", completed, `"type":"response.completed"`},
-				{"bare_error_then_failed", bare + done + "\n", failed, `"type":"response.failed"`},
+				{name: "completed", terminal: completed, want: `"type":"response.completed"`, tail: []string{queued}},
+				{name: "done_only", terminal: done, want: "[DONE]", tail: []string{queued}},
+				{name: "bare_error_then_completed", prefix: bare + done + "\n", terminal: completed, want: `"type":"response.completed"`, tail: []string{queued}},
+				{name: "bare_error_then_failed", prefix: bare + done + "\n", terminal: failed, want: `"type":"response.failed"`, tail: []string{queued}},
+				{name: "bare_error_split_trailer", prefix: bare, terminal: completed, want: `"type":"response.completed"`, tail: []string{"", done, "\n" + done + "\n" + queued}, wantTrailer: true},
+				{name: "bare_error_no_trailer", prefix: bare, terminal: completed, want: `"type":"response.completed"`, tail: []string{""}, awaitGrace: true},
+				{name: "bare_error_unframed_trailer", prefix: bare, terminal: failed, want: `"type":"response.failed"`, tail: []string{"", done}, awaitGrace: true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						testAC129StreamTerminal(t, mode, delta+tc.prefix, tc.terminal, queued, tc.want)
+						testAC129StreamTerminal(t, mode, delta+tc.prefix, tc.terminal, tc.want, tc.tail, tc.wantTrailer, tc.awaitGrace)
 					})
 				})
 			}
@@ -42,7 +48,7 @@ func TestOpenAIResponsesAC129FramedTerminalEndsWithoutEOF(t *testing.T) {
 	}
 }
 
-func testAC129StreamTerminal(t *testing.T, mode, prefix, terminal, queued, want string) {
+func testAC129StreamTerminal(t *testing.T, mode, prefix, terminal, want string, tail []string, wantTrailer, awaitGrace bool) {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -82,10 +88,23 @@ func testAC129StreamTerminal(t *testing.T, mode, prefix, terminal, queued, want 
 	require.Empty(t, result, "terminal data is not complete until the blank delimiter")
 	require.NotEmpty(t, w.flushes)
 	require.NotContains(t, rec.Body.String()[:w.flushes[len(w.flushes)-1]], want)
-	_, err = io.WriteString(writer, "\n"+queued)
+	_, err = io.WriteString(writer, "\n"+tail[0])
 	require.NoError(t, err)
 	synctest.Wait()
-	require.Len(t, result, 1, "must return after flushing a complete terminal frame, with no upstream EOF")
+	require.Contains(t, rec.Body.String()[:w.flushes[len(w.flushes)-1]], want, "terminal must flush before waiting for a trailer")
+	for _, chunk := range tail[1:] {
+		require.Empty(t, result)
+		require.NotContains(t, rec.Body.String(), "[DONE]", "trailer must not be emitted without a delimiter")
+		_, err = io.WriteString(writer, chunk)
+		require.NoError(t, err)
+		synctest.Wait()
+	}
+	if awaitGrace {
+		require.Empty(t, result)
+		time.Sleep(openAIBareErrorDoneGrace)
+		synctest.Wait()
+	}
+	require.Len(t, result, 1, "must return once the terminal and any optional trailer are settled, with no upstream EOF")
 	got := <-result
 	switch want {
 	case `"type":"response.failed"`:
@@ -98,8 +117,38 @@ func testAC129StreamTerminal(t *testing.T, mode, prefix, terminal, queued, want 
 		require.NoError(t, got.err)
 	}
 	require.Equal(t, 1, strings.Count(rec.Body.String(), want), rec.Body.String())
+	if wantTrailer {
+		require.Equal(t, 1, strings.Count(rec.Body.String(), "[DONE]"))
+		require.True(t, strings.HasSuffix(rec.Body.String(), "data: [DONE]\n\n"))
+	} else if want != "[DONE]" {
+		require.NotContains(t, rec.Body.String(), "[DONE]")
+	}
 	require.NotContains(t, rec.Body.String(), "fixture bare error")
 	require.NotContains(t, rec.Body.String(), "ignore after terminal")
 	require.Equal(t, rec.Body.Len(), w.flushes[len(w.flushes)-1])
 	require.True(t, strings.HasSuffix(rec.Body.String(), "\n\n"))
+}
+
+func TestOpenAIResponsesAC129TrailerGraceCancelsTransportBeforeBodyClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, _ := detachUpstreamContext(context.Background())
+		r, w := io.Pipe()
+		defer r.Close()
+		defer w.Close()
+		stop := context.AfterFunc(ctx, func() { _ = w.CloseWithError(ctx.Err()) })
+		defer stop()
+		resp := &http.Response{
+			Request: httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx),
+			Body:    io.NopCloser(r), // Closing the wrapper cannot interrupt a read.
+		}
+		start := time.Now()
+		trailer := readOpenAIBareErrorDoneTrailer(resp, func() (string, bool) {
+			var b [1]byte
+			_, err := resp.Body.Read(b[:])
+			require.ErrorIs(t, err, context.Canceled)
+			return "", false
+		})
+		require.Empty(t, trailer)
+		require.Equal(t, openAIBareErrorDoneGrace, time.Since(start))
+	})
 }

@@ -4664,6 +4664,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	responseID := ""
 	var bareErrorPayload []byte
 	deferredDone := false // A synthesized failure must precede the stop sentinel.
+	terminalSupersededBareError := false
 	var createdAtTracker responsesCreatedAtStamper
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	pendingLines := make([]string, 0, 8)
@@ -4790,8 +4791,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				}
 			}
 			eventType := strings.TrimSpace(gjson.Get(trimmedData, "type").String())
-			if trimmedData != "[DONE]" && openAIStreamEventIsTerminal(trimmedData) {
+			if len(bareErrorPayload) > 0 && trimmedData != "[DONE]" && openAIStreamEventIsTerminal(trimmedData) {
 				bareErrorPayload = nil // An authoritative terminal supersedes a bare error.
+				terminalSupersededBareError = true
 			}
 			if stampedData, changed := createdAtTracker.Stamp(dataBytes, eventType); changed {
 				dataBytes = stampedData
@@ -4910,6 +4912,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			flushPending = true
 			if line == "" {
 				flushPendingOutput()
+			}
+		}
+	}
+	if terminalFrameComplete && terminalSupersededBareError && !clientDisconnected {
+		if trailer := readOpenAIBareErrorDoneTrailer(resp, documentScanner.nextLine); trailer != "" {
+			if _, err := fmt.Fprintln(w, trailer+"\n"); err == nil {
+				flusher.Flush()
 			}
 		}
 	}
@@ -5883,6 +5892,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	clientOutputStarted := false
 	var bareErrorPayload []byte
 	deferredDone := false // A synthesized failure must precede the stop sentinel.
+	terminalSupersededBareError := false
 	var pendingSSEEventType string
 	var eventInProgress, eventShouldFlush bool
 	flushPending := func() {
@@ -6136,6 +6146,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if !originalDone && openAIStreamEventTypeIsTerminal(originalEventType) && len(bareErrorPayload) > 0 {
 				bareErrorPayload = nil
 				failedMessage = ""
+				terminalSupersededBareError = true
 			}
 			// V03-R11 审计：在模型名替换之前观测上游原始响应模型（只读）。
 			observeOpenAIResponseModel(c, []byte(data), originalEventType)
@@ -6360,6 +6371,18 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		// the delimiter, and never treat [DONE] after a bare error as success.
 		return sawTerminalEvent && !eventInProgress && len(bareErrorPayload) == 0
 	}
+	forwardTerminalTrailer := func(nextLine func() (string, bool)) {
+		if !terminalSupersededBareError || clientDisconnected {
+			return
+		}
+		flushPending() // The optional trailer must not delay the typed terminal.
+		if !clientDisconnected {
+			if trailer := readOpenAIBareErrorDoneTrailer(resp, nextLine); trailer != "" {
+				processSSELine(trailer, true)
+				processSSELine("", true)
+			}
+		}
+	}
 
 	// 无超时/无 keepalive 的常见路径走同步扫描，减少 goroutine 与 channel 开销。
 	if streamInterval <= 0 && keepaliveInterval <= 0 {
@@ -6370,6 +6393,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				return resultWithUsage(), streamFailoverErr
 			}
 			if terminalFrameComplete() {
+				forwardTerminalTrailer(documentScanner.nextLine)
 				return finalizeStream()
 			}
 		}
@@ -6425,6 +6449,10 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				return resultWithUsage(), streamFailoverErr
 			}
 			if terminalFrameComplete() {
+				forwardTerminalTrailer(func() (string, bool) {
+					next, ok := <-events
+					return next.line, ok && next.err == nil
+				})
 				result, err := finalizeStream()
 				// The scanner goroutine may already be blocked reading the next frame.
 				_ = resp.Body.Close()
