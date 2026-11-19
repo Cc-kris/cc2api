@@ -24,6 +24,54 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestForwardGrokResponsesPingAndEmptyCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		delta      string
+		completion string
+		wantUsage  int
+		failover   bool
+	}{
+		{name: "empty before output", completion: `,"output":[],"usage":null,"error":null`, failover: true},
+		{name: "usage only", completion: `,"usage":{"input_tokens":3,"output_tokens":0}`, wantUsage: 3},
+		{name: "output before empty completion", delta: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test\",\"status\":\"in_progress\"}}\n\n" +
+				"event: ping\ndata: {\"type\":\"ping\",\"cost\":\"0\"}\n\n" + tc.delta +
+				`data: {"type":"response.completed","response":{"id":"resp_test","status":"completed"` + tc.completion + "}}\n\n"
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+				Body: io.NopCloser(strings.NewReader(stream)),
+			}}
+			svc := newOpenAIImageGenerationControlTestService(upstream)
+			c, recorder := newOpenAIImageGenerationControlTestContext(true, "test-client")
+			account := newOpenAIImageGenerationControlTestAccount()
+			account.Platform = PlatformGrok
+			body := []byte(`{"model":"grok-4.5","stream":true,"input":"Hello"}`)
+			result, err := svc.Forward(context.Background(), c, account, body)
+			if tc.failover {
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, http.StatusBadGateway, failover.StatusCode)
+				require.Contains(t, string(failover.ResponseBody), "completed without output or usage")
+				require.Nil(t, result)
+				require.Empty(t, recorder.Body.String())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantUsage, result.Usage.InputTokens)
+			require.Contains(t, recorder.Body.String(), ": ping\n\n")
+			require.Contains(t, recorder.Body.String(), "response.completed")
+			require.Contains(t, recorder.Body.String(), `"created_at":`)
+			require.NotContains(t, recorder.Body.String(), "event: ping")
+			if tc.delta != "" {
+				require.Contains(t, recorder.Body.String(), "hello")
+			}
+		})
+	}
+}
+
 func TestPatchGrokResponsesBodySetsMappedModelAndDropsUnsupportedFields(t *testing.T) {
 	t.Parallel()
 

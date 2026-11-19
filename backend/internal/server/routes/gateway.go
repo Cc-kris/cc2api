@@ -183,6 +183,8 @@ func RegisterGatewayRoutes(
 		gateway.POST("/videos/extensions", videoExtensionHandler)
 		gateway.GET("/videos/:request_id", videoStatusHandler)
 		gateway.GET("/videos/:request_id/content", videoContentHandler)
+		gateway.GET("/videos/generations/:request_id", videoStatusHandler)
+		gateway.GET("/videos/edits/:request_id/content", videoContentHandler)
 		gateway.POST("/video/generations", func(c *gin.Context) {
 			if getGroupPlatform(c) != service.PlatformSeedace {
 				c.JSON(http.StatusNotFound, gin.H{

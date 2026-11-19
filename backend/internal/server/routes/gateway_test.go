@@ -201,6 +201,29 @@ func TestGatewayRoutesOpenAIVideoCreationPathsAreRegistered(t *testing.T) {
 	}
 }
 
+func TestGatewayRoutesGrokVideoLookupAliases(t *testing.T) {
+	grok := newGatewayRoutesTestRouterForPlatform(service.PlatformGrok)
+	openAI := newGatewayRoutesTestRouterForPlatform(service.PlatformOpenAI)
+	for _, path := range []string{
+		"/v1/videos/task-1",
+		"/v1/videos/task-1/content",
+		"/v1/videos/generations/task-1",
+		"/v1/videos/edits/task-1/content",
+	} {
+		t.Run(path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			openAI.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusNotFound, w.Code)
+			require.Contains(t, w.Body.String(), "Videos API is not supported for this platform")
+
+			w = httptest.NewRecorder()
+			grok.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			// The empty Grok handler reaches its dependency check without any upstream request.
+			require.Equal(t, http.StatusServiceUnavailable, w.Code)
+		})
+	}
+}
+
 func TestGatewayRoutesCodexModelsPathsAreRegistered(t *testing.T) {
 	router := newGatewayRoutesTestRouter()
 	routes := router.Routes()
