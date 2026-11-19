@@ -130,7 +130,7 @@ const (
 	SettingKeyRegistrationEmailSuffixWhitelist = "registration_email_suffix_whitelist" // 注册邮箱后缀白名单（JSON 数组）
 	SettingKeyRegistrationDomainLimitEnabled   = "registration_domain_limit_enabled"
 	SettingKeyRegistrationDomainLimitPerDomain = "registration_domain_limit_per_domain"
-	SettingKeyXSearchPricePerRequest           = "x_search_price_per_request"       // x_search 单次 USD 价格（decimal(20,10)）
+	SettingKeyXSearchPricePerRequest           = "x_search_price_per_request"       // Deprecated: migration 263/rollback only; not used by runtime billing.
 	SettingKeyPromoCodeEnabled                 = "promo_code_enabled"               // 是否启用优惠码功能
 	SettingKeyPasswordResetEnabled             = "password_reset_enabled"           // 是否启用忘记密码功能（需要先开启邮件验证）
 	SettingKeyFrontendURL                      = "frontend_url"                     // 前端基础URL，用于生成邮件中的重置密码链接

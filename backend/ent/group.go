@@ -12,6 +12,7 @@ import (
 	"entgo.io/ent/dialect/sql"
 	"github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/shopspring/decimal"
 )
 
 // Group is the model entity for the Group schema.
@@ -65,6 +66,8 @@ type Group struct {
 	VideoRateIndependent bool `json:"video_rate_independent,omitempty"`
 	// 视频生成独立倍率，仅 video_rate_independent=true 时生效
 	VideoRateMultiplier float64 `json:"video_rate_multiplier,omitempty"`
+	// SearchPricePer1k holds the value of the "search_price_per_1k" field.
+	SearchPricePer1k *decimal.Decimal `json:"search_price_per_1k,omitempty"`
 	// VideoPrice480p holds the value of the "video_price_480p" field.
 	VideoPrice480p *float64 `json:"video_price_480p,omitempty"`
 	// VideoPrice720p holds the value of the "video_price_720p" field.
@@ -211,6 +214,8 @@ func (*Group) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
+		case group.FieldSearchPricePer1k:
+			values[i] = &sql.NullScanner{S: new(decimal.Decimal)}
 		case group.FieldModelRouting, group.FieldSupportedModelScopes, group.FieldMessagesDispatchModelConfig, group.FieldModelPricing:
 			values[i] = new([]byte)
 		case group.FieldIsExclusive, group.FieldAllowImageGeneration, group.FieldImageRateIndependent, group.FieldImageCountBilling, group.FieldVideoRateIndependent, group.FieldClaudeCodeOnly, group.FieldModelRoutingEnabled, group.FieldMcpXMLInject, group.FieldAllowMessagesDispatch, group.FieldRequireOauthOnly, group.FieldRequirePrivacySet, group.FieldLongContextPricingEnabled, group.FieldFailoverOnAnyError:
@@ -389,6 +394,13 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field video_rate_multiplier", values[i])
 			} else if value.Valid {
 				_m.VideoRateMultiplier = value.Float64
+			}
+		case group.FieldSearchPricePer1k:
+			if value, ok := values[i].(*sql.NullScanner); !ok {
+				return fmt.Errorf("unexpected type %T for field search_price_per_1k", values[i])
+			} else if value.Valid {
+				_m.SearchPricePer1k = new(decimal.Decimal)
+				*_m.SearchPricePer1k = *value.S.(*decimal.Decimal)
 			}
 		case group.FieldVideoPrice480p:
 			if value, ok := values[i].(*sql.NullFloat64); !ok {
@@ -683,6 +695,11 @@ func (_m *Group) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("video_rate_multiplier=")
 	builder.WriteString(fmt.Sprintf("%v", _m.VideoRateMultiplier))
+	builder.WriteString(", ")
+	if v := _m.SearchPricePer1k; v != nil {
+		builder.WriteString("search_price_per_1k=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
 	builder.WriteString(", ")
 	if v := _m.VideoPrice480p; v != nil {
 		builder.WriteString("video_price_480p=")

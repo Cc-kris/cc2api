@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"math"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -2817,48 +2816,6 @@ func (s *SettingService) GetRegistrationDomainLimitPerDomain(ctx context.Context
 		}
 	}
 	return 3
-}
-
-var xSearchPricePattern = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,9})(?:\.[0-9]{1,10})?$`)
-
-// NormalizeXSearchPrice validates the positive USD decimal used by x_search.
-// The shape matches decimal(20,10): at most ten integer and ten fractional digits.
-func NormalizeXSearchPrice(raw string) (string, error) {
-	value := strings.TrimSpace(raw)
-	if !xSearchPricePattern.MatchString(value) || strings.Trim(value, "0.") == "" || value == "0" {
-		return "", fmt.Errorf("x_search price must be a positive decimal with at most 10 fractional digits")
-	}
-	return value, nil
-}
-
-// GetXSearchPricePerRequest returns the configured price, or an empty string when unset.
-func (s *SettingService) GetXSearchPricePerRequest(ctx context.Context) (string, error) {
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyXSearchPricePerRequest)
-	if err != nil {
-		if errors.Is(err, ErrSettingNotFound) {
-			return "", nil
-		}
-		return "", fmt.Errorf("get x_search price: %w", err)
-	}
-	return NormalizeXSearchPrice(value)
-}
-
-// SetXSearchPricePerRequest validates and persists the x_search unit price.
-func (s *SettingService) SetXSearchPricePerRequest(ctx context.Context, raw string) (string, error) {
-	if strings.TrimSpace(raw) == "" {
-		if err := s.settingRepo.Delete(ctx, SettingKeyXSearchPricePerRequest); err != nil && !errors.Is(err, ErrSettingNotFound) {
-			return "", fmt.Errorf("clear x_search price: %w", err)
-		}
-		return "", nil
-	}
-	value, err := NormalizeXSearchPrice(raw)
-	if err != nil {
-		return "", infraerrors.BadRequest("INVALID_X_SEARCH_PRICE", err.Error())
-	}
-	if err := s.settingRepo.Set(ctx, SettingKeyXSearchPricePerRequest, value); err != nil {
-		return "", fmt.Errorf("set x_search price: %w", err)
-	}
-	return value, nil
 }
 
 // IsPromoCodeEnabled 检查是否启用优惠码功能

@@ -29014,6 +29014,8 @@ type GroupMutation struct {
 	video_rate_independent                  *bool
 	video_rate_multiplier                   *float64
 	addvideo_rate_multiplier                *float64
+	search_price_per_1k                     *decimal.Decimal
+	addsearch_price_per_1k                  *decimal.Decimal
 	video_price_480p                        *float64
 	addvideo_price_480p                     *float64
 	video_price_720p                        *float64
@@ -30300,6 +30302,76 @@ func (m *GroupMutation) AddedVideoRateMultiplier() (r float64, exists bool) {
 func (m *GroupMutation) ResetVideoRateMultiplier() {
 	m.video_rate_multiplier = nil
 	m.addvideo_rate_multiplier = nil
+}
+
+// SetSearchPricePer1k sets the "search_price_per_1k" field.
+func (m *GroupMutation) SetSearchPricePer1k(d decimal.Decimal) {
+	m.search_price_per_1k = &d
+	m.addsearch_price_per_1k = nil
+}
+
+// SearchPricePer1k returns the value of the "search_price_per_1k" field in the mutation.
+func (m *GroupMutation) SearchPricePer1k() (r decimal.Decimal, exists bool) {
+	v := m.search_price_per_1k
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSearchPricePer1k returns the old "search_price_per_1k" field's value of the Group entity.
+// If the Group object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *GroupMutation) OldSearchPricePer1k(ctx context.Context) (v *decimal.Decimal, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSearchPricePer1k is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSearchPricePer1k requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSearchPricePer1k: %w", err)
+	}
+	return oldValue.SearchPricePer1k, nil
+}
+
+// AddSearchPricePer1k adds d to the "search_price_per_1k" field.
+func (m *GroupMutation) AddSearchPricePer1k(d decimal.Decimal) {
+	if m.addsearch_price_per_1k != nil {
+		*m.addsearch_price_per_1k = m.addsearch_price_per_1k.Add(d)
+	} else {
+		m.addsearch_price_per_1k = &d
+	}
+}
+
+// AddedSearchPricePer1k returns the value that was added to the "search_price_per_1k" field in this mutation.
+func (m *GroupMutation) AddedSearchPricePer1k() (r decimal.Decimal, exists bool) {
+	v := m.addsearch_price_per_1k
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearSearchPricePer1k clears the value of the "search_price_per_1k" field.
+func (m *GroupMutation) ClearSearchPricePer1k() {
+	m.search_price_per_1k = nil
+	m.addsearch_price_per_1k = nil
+	m.clearedFields[group.FieldSearchPricePer1k] = struct{}{}
+}
+
+// SearchPricePer1kCleared returns if the "search_price_per_1k" field was cleared in this mutation.
+func (m *GroupMutation) SearchPricePer1kCleared() bool {
+	_, ok := m.clearedFields[group.FieldSearchPricePer1k]
+	return ok
+}
+
+// ResetSearchPricePer1k resets all changes to the "search_price_per_1k" field.
+func (m *GroupMutation) ResetSearchPricePer1k() {
+	m.search_price_per_1k = nil
+	m.addsearch_price_per_1k = nil
+	delete(m.clearedFields, group.FieldSearchPricePer1k)
 }
 
 // SetVideoPrice480p sets the "video_price_480p" field.
@@ -31618,7 +31690,7 @@ func (m *GroupMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *GroupMutation) Fields() []string {
-	fields := make([]string, 0, 43)
+	fields := make([]string, 0, 44)
 	if m.created_at != nil {
 		fields = append(fields, group.FieldCreatedAt)
 	}
@@ -31687,6 +31759,9 @@ func (m *GroupMutation) Fields() []string {
 	}
 	if m.video_rate_multiplier != nil {
 		fields = append(fields, group.FieldVideoRateMultiplier)
+	}
+	if m.search_price_per_1k != nil {
+		fields = append(fields, group.FieldSearchPricePer1k)
 	}
 	if m.video_price_480p != nil {
 		fields = append(fields, group.FieldVideoPrice480p)
@@ -31802,6 +31877,8 @@ func (m *GroupMutation) Field(name string) (ent.Value, bool) {
 		return m.VideoRateIndependent()
 	case group.FieldVideoRateMultiplier:
 		return m.VideoRateMultiplier()
+	case group.FieldSearchPricePer1k:
+		return m.SearchPricePer1k()
 	case group.FieldVideoPrice480p:
 		return m.VideoPrice480p()
 	case group.FieldVideoPrice720p:
@@ -31897,6 +31974,8 @@ func (m *GroupMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldVideoRateIndependent(ctx)
 	case group.FieldVideoRateMultiplier:
 		return m.OldVideoRateMultiplier(ctx)
+	case group.FieldSearchPricePer1k:
+		return m.OldSearchPricePer1k(ctx)
 	case group.FieldVideoPrice480p:
 		return m.OldVideoPrice480p(ctx)
 	case group.FieldVideoPrice720p:
@@ -32107,6 +32186,13 @@ func (m *GroupMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetVideoRateMultiplier(v)
 		return nil
+	case group.FieldSearchPricePer1k:
+		v, ok := value.(decimal.Decimal)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSearchPricePer1k(v)
+		return nil
 	case group.FieldVideoPrice480p:
 		v, ok := value.(float64)
 		if !ok {
@@ -32285,6 +32371,9 @@ func (m *GroupMutation) AddedFields() []string {
 	if m.addvideo_rate_multiplier != nil {
 		fields = append(fields, group.FieldVideoRateMultiplier)
 	}
+	if m.addsearch_price_per_1k != nil {
+		fields = append(fields, group.FieldSearchPricePer1k)
+	}
 	if m.addvideo_price_480p != nil {
 		fields = append(fields, group.FieldVideoPrice480p)
 	}
@@ -32334,6 +32423,8 @@ func (m *GroupMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedImagePrice4k()
 	case group.FieldVideoRateMultiplier:
 		return m.AddedVideoRateMultiplier()
+	case group.FieldSearchPricePer1k:
+		return m.AddedSearchPricePer1k()
 	case group.FieldVideoPrice480p:
 		return m.AddedVideoPrice480p()
 	case group.FieldVideoPrice720p:
@@ -32427,6 +32518,13 @@ func (m *GroupMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddVideoRateMultiplier(v)
 		return nil
+	case group.FieldSearchPricePer1k:
+		v, ok := value.(decimal.Decimal)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddSearchPricePer1k(v)
+		return nil
 	case group.FieldVideoPrice480p:
 		v, ok := value.(float64)
 		if !ok {
@@ -32508,6 +32606,9 @@ func (m *GroupMutation) ClearedFields() []string {
 	if m.FieldCleared(group.FieldImagePrice4k) {
 		fields = append(fields, group.FieldImagePrice4k)
 	}
+	if m.FieldCleared(group.FieldSearchPricePer1k) {
+		fields = append(fields, group.FieldSearchPricePer1k)
+	}
 	if m.FieldCleared(group.FieldVideoPrice480p) {
 		fields = append(fields, group.FieldVideoPrice480p)
 	}
@@ -32563,6 +32664,9 @@ func (m *GroupMutation) ClearField(name string) error {
 		return nil
 	case group.FieldImagePrice4k:
 		m.ClearImagePrice4k()
+		return nil
+	case group.FieldSearchPricePer1k:
+		m.ClearSearchPricePer1k()
 		return nil
 	case group.FieldVideoPrice480p:
 		m.ClearVideoPrice480p()
@@ -32658,6 +32762,9 @@ func (m *GroupMutation) ResetField(name string) error {
 		return nil
 	case group.FieldVideoRateMultiplier:
 		m.ResetVideoRateMultiplier()
+		return nil
+	case group.FieldSearchPricePer1k:
+		m.ResetSearchPricePer1k()
 		return nil
 	case group.FieldVideoPrice480p:
 		m.ResetVideoPrice480p()

@@ -464,11 +464,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	// 余额模式在途预占（V03-R12），计费落库后释放；续写换号复用同一个预占。
-	// x_search 走固定单价（FixedRequestPrice），按确定金额预占，余额必须覆盖单价。
+	// 独立搜索按请求快照的实际扣费预占（含用户倍率）。
 	var inflightDone func()
 	var inflightErr error
-	if xSearchPrice := openAIXSearchFixedPrice(c); xSearchPrice != nil {
-		inflightDone, inflightErr = reserveInflightFixedCharge(c, h.billingCacheService, apiKey, subscription, xSearchPrice.InexactFloat64())
+	var standaloneSearchQuote *service.GrokSearchQuote
+	if isStandaloneGrokSearch(c) {
+		standaloneSearchQuote, inflightErr = h.gatewayService.QuoteGrokStandaloneSearch(c.Request.Context(), apiKey, subject.UserID)
+		if inflightErr != nil {
+			reqLog.Error("grok_search.invalid_quote", zap.Error(inflightErr))
+			h.handleStreamingAwareError(c, http.StatusInternalServerError, "api_error", "Unable to calculate search price", streamStarted)
+			return
+		}
+		inflightDone, inflightErr = reserveInflightFixedCharge(c, h.billingCacheService, apiKey, subscription, standaloneSearchQuote.Charge())
 	} else {
 		inflightEstimate := tokenInflightEstimate(reqModel, body, service.InflightOpenAIServiceTier(body))
 		inflightEstimate.MayGenerateImage = imageIntent
@@ -513,7 +520,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
 		upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
-		fixedRequestPrice := service.CloneDecimalSnapshot(openAIXSearchFixedPrice(c))
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
@@ -534,7 +540,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     usageChannelMapping.ToUsageFields(reqModel, result.UpstreamModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
-				FixedRequestPrice:      fixedRequestPrice,
+				StandaloneSearchQuote:  standaloneSearchQuote,
 			}); err != nil {
 				logger.L().With(
 					zap.String("component", "handler.openai_gateway.responses"),
@@ -545,7 +551,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 				).Error("openai.record_usage_failed", zap.Error(err))
 			}
-		})
+		}, standaloneSearchQuote != nil)
 	}
 	// 续写中断尝试的已观测用量（只用于续写耗尽且已输出内容时收费一次）。
 	var lastObservedResult *service.OpenAIForwardResult
@@ -1258,7 +1264,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 
 		upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
-		fixedRequestPrice := service.CloneDecimalSnapshot(openAIXSearchFixedPrice(c))
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
@@ -1279,7 +1284,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     channelMappingMsg.ToUsageFields(reqModel, result.UpstreamModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
-				FixedRequestPrice:      fixedRequestPrice,
 			}); err != nil {
 				logger.L().With(
 					zap.String("component", "handler.openai_gateway.messages"),
@@ -2966,8 +2970,8 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 	task(ctx)
 }
 
-func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTask(parent context.Context, result *service.OpenAIForwardResult, task service.UsageRecordTask) {
-	if result != nil && result.ImageCount > 0 {
+func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTask(parent context.Context, result *service.OpenAIForwardResult, task service.UsageRecordTask, standaloneSearch ...bool) {
+	if (len(standaloneSearch) > 0 && standaloneSearch[0]) || (result != nil && (result.ImageCount > 0 || result.GrokNativeSearchCount > 0)) {
 		h.submitMandatoryUsageRecordTask(parent, task)
 		return
 	}

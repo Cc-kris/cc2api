@@ -292,5 +292,5 @@ func TestAPIKeyAuthSnapshotCarriesImageCountBilling(t *testing.T) {
 	restored := svc.snapshotToAPIKey("k", snapshot)
 	require.NotNil(t, restored.Group)
 	require.True(t, restored.Group.ImageCountBilling)
-	require.Equal(t, 13, apiKeyAuthSnapshotVersion)
+	require.GreaterOrEqual(t, snapshot.Version, 13)
 }

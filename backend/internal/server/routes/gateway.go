@@ -165,6 +165,8 @@ func RegisterGatewayRoutes(
 			}
 			h.Gateway.Responses(c)
 		}))
+		gateway.POST("/x_search", h.OpenAIGateway.XSearch)
+		gateway.POST("/web_search", h.OpenAIGateway.XSearch)
 		gateway.GET("/responses", h.OpenAIGateway.ResponsesWebSocket)
 		// OpenAI Chat Completions API: auto-route based on group platform
 		gateway.POST("/chat/completions", func(c *gin.Context) {

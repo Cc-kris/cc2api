@@ -8,6 +8,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -63,6 +64,36 @@ func TestGatewayRoutesSeedaceUsesVideoOnly(t *testing.T) {
 	// No video service is configured here, but the Seedace handler is reached.
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 	require.Contains(t, w.Body.String(), "Seedace video service is unavailable")
+}
+
+func TestGatewayRoutesGrokStandaloneSearch(t *testing.T) {
+	for _, platform := range []string{service.PlatformGrok, service.PlatformOpenAI, service.PlatformSeedace} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		for _, path := range []string{"/v1/x_search", "/v1/web_search", "/x_search"} {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(w, req)
+			if platform == service.PlatformGrok {
+				require.Equal(t, http.StatusBadRequest, w.Code, path)
+				require.Contains(t, w.Body.String(), "query is required")
+			} else {
+				require.Equal(t, http.StatusNotFound, w.Code, path)
+			}
+		}
+	}
+}
+
+func TestAdminLegacyXSearchPriceRoutesAreRemoved(t *testing.T) {
+	router := gin.New()
+	registerSettingsRoutes(router.Group("/api/v1/admin"), &handler.Handlers{
+		Admin: &handler.AdminHandlers{Setting: &admin.SettingHandler{}},
+	})
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(method, "/api/v1/admin/settings/x-search-price", nil))
+		require.Equal(t, http.StatusNotFound, w.Code)
+	}
 }
 
 func TestGatewayRoutesGrokCountTokensEstimatesLocally(t *testing.T) {

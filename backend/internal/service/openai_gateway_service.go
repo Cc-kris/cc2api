@@ -333,10 +333,11 @@ func GetActualOpenAIUpstreamEndpoint(c *gin.Context) string {
 
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
-	RequestID  string
-	ResponseID string
-	Usage      OpenAIUsage
-	Model      string // 原始模型（用于响应和日志显示）
+	GrokNativeSearchCount int
+	RequestID             string
+	ResponseID            string
+	Usage                 OpenAIUsage
+	Model                 string // 原始模型（用于响应和日志显示）
 	// BillingModel is the model used for cost calculation.
 	// When non-empty, CalculateCost uses this instead of Model.
 	// This is set by the Anthropic Messages conversion path where
@@ -6066,6 +6067,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			}
 
 			dataBytes := []byte(data)
+			grokSearchCounterFromContext(c).observeEvent(data, eventType)
 			if responseID == "" {
 				responseID = extractOpenAIResponseIDFromJSONBytes(dataBytes)
 			}
@@ -6711,6 +6713,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		return nil, fmt.Errorf("parse response: invalid json response")
 	}
 	usage := &usageValue
+	if tracker := grokSearchCounterFromContext(c); tracker != nil {
+		tracker.observeOutput(gjson.ParseBytes(body))
+	}
 
 	// Replace model in response if needed
 	if originalModel != mappedModel {
@@ -6741,7 +6746,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 
 	s.relayOpenAICodexTurnState(c, account, resp.Header)
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+	if !writeGrokStructuredSearch(c, resp.StatusCode, body) && !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
 	}
 
@@ -6772,6 +6777,7 @@ func bodyHasSSEFraming(body []byte) bool {
 
 func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Context, body []byte, originalModel, mappedModel string, accounts ...*Account) (*openaiNonStreamingResult, error) {
 	bodyText := string(body)
+	grokSearchCounterFromContext(c).observeSSE(bodyText)
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
 	if !ok {
 		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
@@ -6846,7 +6852,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		body = normalizeCodexImageGenerationExtensionResponse(c, body)
 	}
 	s.relayOpenAICodexTurnState(c, firstOpenAIResponseAccount(accounts), resp.Header)
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+	if !writeGrokStructuredSearch(c, resp.StatusCode, body) && !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Writer.Header().Set("Content-Type", contentType)
 		c.Data(resp.StatusCode, contentType, body)
 	}
@@ -7812,20 +7818,10 @@ type OpenAIRecordUsageInput struct {
 	APIKeyService          APIKeyQuotaUpdater
 	UpstreamCostMultiplier *decimal.Decimal // 账号选中时的上游采购倍率快照
 	UpstreamAttempts       []UsageUpstreamAttempt
-	// FixedRequestPrice freezes a per-request sales price for special gateway
-	// capabilities such as x_search. Nil keeps the normal token pricing path.
-	FixedRequestPrice     *decimal.Decimal
+	// StandaloneSearchQuote pins the fixed charge used for admission.
+	StandaloneSearchQuote *GrokSearchQuote
 	grokVideoSettlementID string // minted only from a verified durable task
 	ChannelUsageFields
-}
-
-// XSearchPricePerRequest returns the configured x_search unit price. An empty
-// string means the capability is not enabled for billing.
-func (s *OpenAIGatewayService) XSearchPricePerRequest(ctx context.Context) (string, error) {
-	if s == nil || s.settingService == nil {
-		return "", errors.New("x_search price service is unavailable")
-	}
-	return s.settingService.GetXSearchPricePerRequest(ctx)
 }
 
 // RecordUsage records usage and deducts balance
@@ -7870,17 +7866,12 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		ImageOutputTokens:   result.Usage.ImageOutputTokens,
 	}
 
-	// Get rate multiplier
+	standaloneSearch := input.StandaloneSearchQuote != nil
 	multiplier := 1.0
-	if s.cfg != nil {
-		multiplier = s.cfg.Default.RateMultiplier
-	}
-	if apiKey.GroupID != nil && apiKey.Group != nil {
-		resolver := s.userGroupRateResolver
-		if resolver == nil {
-			resolver = newUserGroupRateResolver(nil, nil, resolveUserGroupRateCacheTTL(s.cfg), nil, "service.openai_gateway")
-		}
-		multiplier = resolver.Resolve(ctx, user.ID, *apiKey.GroupID, apiKey.Group.RateMultiplier)
+	if standaloneSearch {
+		multiplier = input.StandaloneSearchQuote.multiplier
+	} else {
+		multiplier = s.usageRateMultiplier(ctx, apiKey, user.ID)
 	}
 	imageMultiplier := resolveImageRateMultiplier(apiKey, multiplier)
 	videoMultiplier := resolveVideoRateMultiplier(apiKey, multiplier)
@@ -7919,28 +7910,26 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result.ServiceTier != nil {
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
 	}
-	cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier)
-	if err != nil {
-		if input.grokVideoSettlementID != "" || !isUsagePricingUnavailableError(err) {
-			return err
+	nativeSearch := account.IsGrok() && result.GrokNativeSearchCount > 0 && !standaloneSearch
+	if standaloneSearch {
+		cost = &CostBreakdown{BillingMode: string(BillingModePerRequest)}
+	} else {
+		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier)
+		if err != nil {
+			if nativeSearch || input.grokVideoSettlementID != "" || !isUsagePricingUnavailableError(err) {
+				return err
+			}
+			logger.L().With(
+				zap.String("component", "service.openai_gateway"),
+				zap.Strings("billing_models", billingModels),
+				zap.String("requested_model", input.OriginalModel),
+				zap.String("mapped_model", input.ChannelMappedModel),
+				zap.String("upstream_model", result.UpstreamModel),
+				zap.Int64("api_key_id", apiKey.ID),
+				zap.Int64("account_id", account.ID),
+			).Warn("openai_usage.pricing_missing_record_zero_cost", zap.Error(err))
+			cost = &CostBreakdown{BillingMode: string(BillingModeToken)}
 		}
-		logger.L().With(
-			zap.String("component", "service.openai_gateway"),
-			zap.Strings("billing_models", billingModels),
-			zap.String("requested_model", input.OriginalModel),
-			zap.String("mapped_model", input.ChannelMappedModel),
-			zap.String("upstream_model", result.UpstreamModel),
-			zap.Int64("api_key_id", apiKey.ID),
-			zap.Int64("account_id", account.ID),
-		).Warn("openai_usage.pricing_missing_record_zero_cost", zap.Error(err))
-		cost = &CostBreakdown{BillingMode: string(BillingModeToken)}
-	}
-	xSearchBilling, err := newXSearchBillingSnapshot(input.FixedRequestPrice)
-	if err != nil {
-		return err
-	}
-	if xSearchBilling != nil {
-		cost = xSearchBilling.cost()
 	}
 
 	// Determine billing type
@@ -8074,34 +8063,50 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		input.ChannelMappedModel,
 		result.UpstreamModel,
 	)
-	pricingContext, pricingErr := ResolveLegacySalesPricingContext(
-		ctx,
-		s.resolver,
-		s.billingService,
-		requestedModel,
-		billingModel,
-		legacyPricingSource,
-		apiKey.GroupID,
-		BillingMode(effectiveUsageBillingMode(usageLog)),
-		max(max(usageLog.ImageCount, usageLog.VideoCount), 1),
-		intSnapshotValue(usageLog.VideoDurationSeconds),
-		cost,
-		decimal.NewFromFloat(usageLog.RateMultiplier),
-		s.settingService,
-	)
-	if xSearchBilling != nil {
-		xSearchBilling.apply(usageLog)
-	} else if pricingErr != nil {
-		logger.L().With(zap.String("component", "service.openai_gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(pricingErr))
-	} else {
-		appliedCost, applyErr := ApplyConfiguredSalesPricing(
-			ctx, s.settingService, s.resolver, s.channelService, s.billingService,
-			apiKey.GroupID, requestedModel, usageLog, pricingContext, cost,
-			decimal.NewFromFloat(multiplier),
+	if !standaloneSearch {
+		pricingContext, pricingErr := ResolveLegacySalesPricingContext(
+			ctx,
+			s.resolver,
+			s.billingService,
+			requestedModel,
+			billingModel,
+			legacyPricingSource,
+			apiKey.GroupID,
+			BillingMode(effectiveUsageBillingMode(usageLog)),
+			max(max(usageLog.ImageCount, usageLog.VideoCount), 1),
+			intSnapshotValue(usageLog.VideoDurationSeconds),
+			cost,
+			decimal.NewFromFloat(usageLog.RateMultiplier),
+			s.settingService,
 		)
-		cost = appliedCost
-		if applyErr != nil {
-			logger.L().With(zap.String("component", "service.openai_gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(applyErr))
+		if pricingErr != nil {
+			logger.L().With(zap.String("component", "service.openai_gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(pricingErr))
+		} else {
+			appliedCost, applyErr := ApplyConfiguredSalesPricing(
+				ctx, s.settingService, s.resolver, s.channelService, s.billingService,
+				apiKey.GroupID, requestedModel, usageLog, pricingContext, cost,
+				decimal.NewFromFloat(multiplier),
+			)
+			cost = appliedCost
+			if applyErr != nil {
+				logger.L().With(zap.String("component", "service.openai_gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(applyErr))
+			}
+		}
+	}
+	tokenListCost := cost.TotalCost
+	searchQuote := input.StandaloneSearchQuote
+	if nativeSearch {
+		searchQuote, err = newGrokSearchQuote(apiKey.Group, multiplier, result.GrokNativeSearchCount)
+		if err != nil {
+			return err
+		}
+	}
+	if searchQuote != nil {
+		if err := searchQuote.addToUsage(usageLog, cost, standaloneSearch); err != nil {
+			return err
+		}
+		if searchQuote.configured && searchQuote.per1K.IsZero() {
+			logger.L().Info("openai_usage.search_price_per_1k_explicit_free", zap.Int64("api_key_id", apiKey.ID), zap.Int("search_count", searchQuote.count))
 		}
 	}
 
@@ -8109,7 +8114,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if apiKey.GroupID != nil {
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
-			tokens, cost.TotalCost,
+			tokens, tokenListCost,
 		)
 	}
 

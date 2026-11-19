@@ -99,63 +99,6 @@ func TestOpenAIGatewayServiceRecordUsage_RejectsNilInput(t *testing.T) {
 	require.Error(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{}))
 }
 
-func TestXSearchBillingSnapshotFreezesTenDecimalPrice(t *testing.T) {
-	price := decimal.RequireFromString("0.0123456789")
-	snapshot, err := newXSearchBillingSnapshot(&price)
-	require.NoError(t, err)
-	require.NotNil(t, snapshot)
-	require.Equal(t, "0.0123456789", snapshot.price.StringFixed(10))
-
-	log := &UsageLog{}
-	snapshot.apply(log)
-	require.NotNil(t, log.UsageListValue)
-	require.Equal(t, "0.0123456789", log.UsageListValue.StringFixed(10))
-	require.Equal(t, "0.0123456789", decimal.NewFromFloat(log.ActualCost).StringFixed(10))
-	require.Equal(t, "per_request", *log.BillingMode)
-	require.Equal(t, "x_search", *log.SalesPricingSource)
-
-	cost := snapshot.cost()
-	require.Equal(t, "0.0123456789", decimal.NewFromFloat(cost.ActualCost).StringFixed(10))
-	require.Equal(t, string(BillingModePerRequest), cost.BillingMode)
-}
-
-func TestXSearchBillingSnapshotRejectsNonPositivePrice(t *testing.T) {
-	zero := decimal.Zero
-	_, err := newXSearchBillingSnapshot(&zero)
-	require.EqualError(t, err, "x_search fixed request price must be positive")
-}
-
-func TestXSearchBillingSnapshotRejectsFloatPrecisionLoss(t *testing.T) {
-	large := decimal.RequireFromString("1234567890.1234567890")
-	_, err := newXSearchBillingSnapshot(&large)
-	require.EqualError(t, err, "x_search fixed request price exceeds lossless billing precision")
-}
-
-func TestOpenAIGatewayServiceRecordUsage_UsesXSearchFixedPriceSnapshot(t *testing.T) {
-	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
-	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
-	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
-	price := decimal.RequireFromString("0.0123456789")
-	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
-		Result:            &OpenAIForwardResult{RequestID: "x-search-fixed-price", Model: "x_search", Duration: time.Second},
-		APIKey:            &APIKey{ID: 10, Group: &Group{RateMultiplier: 9}},
-		User:              &User{ID: 20},
-		Account:           &Account{ID: 30, Type: AccountTypeAPIKey},
-		InboundEndpoint:   "/x_search",
-		UpstreamEndpoint:  "/v1/responses",
-		FixedRequestPrice: &price,
-	})
-	require.NoError(t, err)
-	require.NotNil(t, usageRepo.lastLog)
-	// V03-R01：扣费金额量化到 NUMERIC(20,8)，用量记录、销售值与余额扣减一致。
-	require.Equal(t, "0.0123456800", usageRepo.lastLog.UsageListValue.StringFixed(10))
-	require.Equal(t, "0.0123456800", decimal.NewFromFloat(usageRepo.lastLog.ActualCost).StringFixed(10))
-	require.Equal(t, "0.0123456789", decimal.NewFromFloat(usageRepo.lastLog.TotalCost).StringFixed(10))
-	require.Equal(t, "per_request", *usageRepo.lastLog.BillingMode)
-	require.Equal(t, 1, billingRepo.calls)
-	require.Equal(t, "0.0123456800", decimal.NewFromFloat(billingRepo.lastCmd.BalanceCost).StringFixed(10))
-}
-
 func TestOpenAIGatewayServiceRecordUsage_PersistsRequestTimeUpstreamMultiplier(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)

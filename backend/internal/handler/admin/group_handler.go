@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 )
 
 // GroupHandler handles admin group management
@@ -83,16 +84,39 @@ func NewGroupHandler(adminService service.AdminService, dashboardService *servic
 }
 
 // CreateGroupRequest represents create group request
+type optionalSearchPrice struct {
+	set   bool
+	value *decimal.Decimal
+}
+
+func (f *optionalSearchPrice) UnmarshalJSON(raw []byte) error {
+	f.set = true
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		f.value = nil
+		return nil
+	}
+	var value decimal.Decimal
+	if len(raw) > 128 || value.UnmarshalJSON(raw) != nil {
+		return fmt.Errorf("search_price_per_1k must be a decimal or null")
+	}
+	if err := service.ValidateGroupSearchPrice(&value); err != nil {
+		return err
+	}
+	f.value = &value
+	return nil
+}
+
 type CreateGroupRequest struct {
-	Name             string             `json:"name" binding:"required"`
-	Description      string             `json:"description"`
-	Platform         string             `json:"platform" binding:"omitempty,group_platform"`
-	RateMultiplier   float64            `json:"rate_multiplier"`
-	IsExclusive      bool               `json:"is_exclusive"`
-	SubscriptionType string             `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
-	DailyLimitUSD    optionalLimitField `json:"daily_limit_usd"`
-	WeeklyLimitUSD   optionalLimitField `json:"weekly_limit_usd"`
-	MonthlyLimitUSD  optionalLimitField `json:"monthly_limit_usd"`
+	SearchPricePer1K optionalSearchPrice `json:"search_price_per_1k"`
+	Name             string              `json:"name" binding:"required"`
+	Description      string              `json:"description"`
+	Platform         string              `json:"platform" binding:"omitempty,group_platform"`
+	RateMultiplier   float64             `json:"rate_multiplier"`
+	IsExclusive      bool                `json:"is_exclusive"`
+	SubscriptionType string              `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
+	DailyLimitUSD    optionalLimitField  `json:"daily_limit_usd"`
+	WeeklyLimitUSD   optionalLimitField  `json:"weekly_limit_usd"`
+	MonthlyLimitUSD  optionalLimitField  `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
 	AllowImageGeneration            bool     `json:"allow_image_generation"`
 	ImageCountBilling               bool     `json:"image_count_billing"`
@@ -133,16 +157,17 @@ type CreateGroupRequest struct {
 
 // UpdateGroupRequest represents update group request
 type UpdateGroupRequest struct {
-	Name             string             `json:"name"`
-	Description      string             `json:"description"`
-	Platform         string             `json:"platform" binding:"omitempty,group_platform"`
-	RateMultiplier   *float64           `json:"rate_multiplier"`
-	IsExclusive      *bool              `json:"is_exclusive"`
-	Status           string             `json:"status" binding:"omitempty,oneof=active inactive"`
-	SubscriptionType string             `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
-	DailyLimitUSD    optionalLimitField `json:"daily_limit_usd"`
-	WeeklyLimitUSD   optionalLimitField `json:"weekly_limit_usd"`
-	MonthlyLimitUSD  optionalLimitField `json:"monthly_limit_usd"`
+	SearchPricePer1K optionalSearchPrice `json:"search_price_per_1k"`
+	Name             string              `json:"name"`
+	Description      string              `json:"description"`
+	Platform         string              `json:"platform" binding:"omitempty,group_platform"`
+	RateMultiplier   *float64            `json:"rate_multiplier"`
+	IsExclusive      *bool               `json:"is_exclusive"`
+	Status           string              `json:"status" binding:"omitempty,oneof=active inactive"`
+	SubscriptionType string              `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
+	DailyLimitUSD    optionalLimitField  `json:"daily_limit_usd"`
+	WeeklyLimitUSD   optionalLimitField  `json:"weekly_limit_usd"`
+	MonthlyLimitUSD  optionalLimitField  `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
 	AllowImageGeneration            *bool    `json:"allow_image_generation"`
 	ImageCountBilling               *bool    `json:"image_count_billing"`
@@ -288,6 +313,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		ImagePrice4K:                    req.ImagePrice4K,
 		VideoRateIndependent:            req.VideoRateIndependent,
 		VideoRateMultiplier:             req.VideoRateMultiplier,
+		SearchPricePer1K:                req.SearchPricePer1K.value,
 		VideoPrice480P:                  req.VideoPrice480P,
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,
@@ -353,6 +379,8 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		ImagePrice4K:                    req.ImagePrice4K,
 		VideoRateIndependent:            req.VideoRateIndependent,
 		VideoRateMultiplier:             req.VideoRateMultiplier,
+		SearchPricePer1K:                req.SearchPricePer1K.value,
+		SearchPriceProvided:             req.SearchPricePer1K.set,
 		VideoPrice480P:                  req.VideoPrice480P,
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,

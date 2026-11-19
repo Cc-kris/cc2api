@@ -20,6 +20,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -343,10 +344,7 @@ func TestGatewayHandlerMessages_RejectsWhenInflightExceedsBalance(t *testing.T) 
 func newXSearchInflightHandler(t *testing.T, billing *service.BillingCacheService) *OpenAIGatewayHandler {
 	t.Helper()
 	cfg := &config.Config{}
-	settings := service.NewSettingService(&pageSettingRepoStub{values: map[string]string{
-		service.SettingKeyXSearchPricePerRequest: "0.025",
-	}}, cfg)
-	gw := service.NewOpenAIGatewayService(nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, nil, nil, nil, nil, nil, nil, settings, nil, nil)
+	gw := service.NewOpenAIGatewayService(nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	return &OpenAIGatewayHandler{
 		gatewayService:      gw,
 		billingCacheService: billing,
@@ -366,9 +364,10 @@ func serveXSearch(h *OpenAIGatewayHandler, userID int64) *httptest.ResponseRecor
 	c.Request = httptest.NewRequest(http.MethodPost, "/x_search", bytes.NewBufferString(`{"query":"sub2api"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
 	groupID := int64(38)
+	price := decimal.NewFromInt(25)
 	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
 		ID: 38, GroupID: &groupID, User: &service.User{ID: userID, Status: service.StatusActive},
-		Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, RateMultiplier: 1, Status: service.StatusActive},
+		Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, SearchPricePer1K: &price, RateMultiplier: 1, Status: service.StatusActive},
 	})
 	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: userID, Concurrency: 10})
 	h.XSearch(c)

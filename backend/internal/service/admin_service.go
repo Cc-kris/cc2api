@@ -185,6 +185,7 @@ type AdminBoundAuthIdentityChannel struct {
 }
 
 type CreateGroupInput struct {
+	SearchPricePer1K *decimal.Decimal
 	Name             string
 	Description      string
 	Platform         string
@@ -235,16 +236,18 @@ type CreateGroupInput struct {
 }
 
 type UpdateGroupInput struct {
-	Name             string
-	Description      string
-	Platform         string
-	RateMultiplier   *float64 // 使用指针以支持设置为0
-	IsExclusive      *bool
-	Status           string
-	SubscriptionType string   // standard/subscription
-	DailyLimitUSD    *float64 // 日限额 (USD)
-	WeeklyLimitUSD   *float64 // 周限额 (USD)
-	MonthlyLimitUSD  *float64 // 月限额 (USD)
+	SearchPricePer1K    *decimal.Decimal
+	SearchPriceProvided bool
+	Name                string
+	Description         string
+	Platform            string
+	RateMultiplier      *float64 // 使用指针以支持设置为0
+	IsExclusive         *bool
+	Status              string
+	SubscriptionType    string   // standard/subscription
+	DailyLimitUSD       *float64 // 日限额 (USD)
+	WeeklyLimitUSD      *float64 // 周限额 (USD)
+	MonthlyLimitUSD     *float64 // 月限额 (USD)
 	// 图片生成计费配置（仅 antigravity 平台使用）
 	AllowImageGeneration *bool
 	ImageCountBilling    *bool
@@ -1757,6 +1760,9 @@ func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, erro
 }
 
 func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error) {
+	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
+		return nil, err
+	}
 	if createGroupHasSalesPricingMutation(input) && s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
 		return nil, ErrSalesPricingResolverDisabled
 	}
@@ -1879,6 +1885,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		ImagePrice4K:                    imagePrice4K,
 		VideoRateIndependent:            input.VideoRateIndependent,
 		VideoRateMultiplier:             videoRateMultiplier,
+		SearchPricePer1K:                CloneDecimalSnapshot(input.SearchPricePer1K),
 		VideoPrice480P:                  videoPrice480P,
 		VideoPrice720P:                  videoPrice720P,
 		VideoPrice1080P:                 videoPrice1080P,
@@ -2021,6 +2028,9 @@ func (s *adminServiceImpl) validateFallbackGroupOnInvalidRequest(ctx context.Con
 }
 
 func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error) {
+	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
+		return nil, err
+	}
 	if updateGroupHasSalesPricingMutation(input) && s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
 		return nil, ErrSalesPricingResolverDisabled
 	}
@@ -2098,6 +2108,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			return nil, errors.New("video_rate_multiplier must be >= 0")
 		}
 		group.VideoRateMultiplier = *input.VideoRateMultiplier
+	}
+	if input.SearchPriceProvided || input.SearchPricePer1K != nil {
+		group.SearchPricePer1K = CloneDecimalSnapshot(input.SearchPricePer1K)
 	}
 	if input.VideoPrice480P != nil {
 		group.VideoPrice480P = normalizePrice(input.VideoPrice480P)

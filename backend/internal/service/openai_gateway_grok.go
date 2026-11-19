@@ -175,6 +175,10 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 
 	s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
 
+	searchCounter := newGrokSearchCounter(patchedBody)
+	c.Set(grokSearchCounterKey, searchCounter)
+	defer c.Set(grokSearchCounterKey, nil)
+
 	var usage *OpenAIUsage
 	var firstTokenMs *int
 	responseID := ""
@@ -208,17 +212,18 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	}
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(patchedBody, originalModel)
 	return &OpenAIForwardResult{
-		RequestID:       firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
-		ResponseID:      responseID,
-		Usage:           *usage,
-		Model:           originalModel,
-		UpstreamModel:   upstreamModel,
-		ReasoningEffort: reasoningEffort,
-		Stream:          reqStream,
-		OpenAIWSMode:    false,
-		ResponseHeaders: resp.Header.Clone(),
-		Duration:        time.Since(startTime),
-		FirstTokenMs:    firstTokenMs,
+		GrokNativeSearchCount: searchCounter.count,
+		RequestID:             firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
+		ResponseID:            responseID,
+		Usage:                 *usage,
+		Model:                 originalModel,
+		UpstreamModel:         upstreamModel,
+		ReasoningEffort:       reasoningEffort,
+		Stream:                reqStream,
+		OpenAIWSMode:          false,
+		ResponseHeaders:       resp.Header.Clone(),
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
 	}, nil
 }
 

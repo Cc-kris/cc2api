@@ -736,35 +736,6 @@ type UpdateSettingsRequest struct {
 	AuthSourceDingTalkPlatformQuotas map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_dingtalk_platform_quotas"`
 }
 
-type xSearchPriceRequest struct {
-	PricePerRequest string `json:"price_per_request"`
-}
-
-// GetXSearchPrice returns the admin-only x_search per-request price contract.
-func (h *SettingHandler) GetXSearchPrice(c *gin.Context) {
-	price, err := h.settingService.GetXSearchPricePerRequest(c.Request.Context())
-	if err != nil {
-		response.ErrorFrom(c, err)
-		return
-	}
-	response.Success(c, gin.H{"price_per_request": price})
-}
-
-// UpdateXSearchPrice validates and persists the admin-only x_search price.
-func (h *SettingHandler) UpdateXSearchPrice(c *gin.Context) {
-	var req xSearchPriceRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "price_per_request is required")
-		return
-	}
-	price, err := h.settingService.SetXSearchPricePerRequest(c.Request.Context(), req.PricePerRequest)
-	if err != nil {
-		response.ErrorFrom(c, err)
-		return
-	}
-	response.Success(c, gin.H{"price_per_request": price})
-}
-
 // UpdateSettings 更新系统设置
 // PUT /api/v1/admin/settings
 func (h *SettingHandler) UpdateSettings(c *gin.Context) {
