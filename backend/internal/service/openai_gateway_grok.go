@@ -48,7 +48,13 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		upstreamModel = grokDefaultResponsesModel
 	}
 	if isGrokImageGenerationModel(upstreamModel) {
-		return nil, fmt.Errorf("model %s is an image model and is not available on the Responses endpoint; use /v1/images/generations instead", upstreamModel)
+		err := fmt.Errorf("model %s is an image model and is not available on the Responses endpoint; use /v1/images/generations instead", upstreamModel)
+		if c != nil && !c.Writer.Written() {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+				"type": "invalid_request_error", "param": "model", "message": err.Error(),
+			}})
+		}
+		return nil, err
 	}
 	patchedBody, clientToolMapping, err := patchGrokResponsesBodyWithClientTools(body, upstreamModel)
 	if err != nil {
@@ -70,7 +76,13 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	}
 	// Derive the identity from the request xAI will actually see. This makes
 	// Codex Responses Lite additional_tools part of the stable tool prefix.
-	cacheIdentity := resolveGrokCacheIdentity(c, patchedBody, "", upstreamModel)
+	cacheIdentityBody := patchedBody
+	if extractClaudeCodeSessionIDFromPayload(body) != "" {
+		// The original session identity still participates in the tenant-isolated
+		// cache key, even though the client identifier is removed at egress.
+		cacheIdentityBody = body
+	}
+	cacheIdentity := resolveGrokCacheIdentity(c, cacheIdentityBody, "", upstreamModel)
 	mixedCacheIntentBody := append([]byte(nil), patchedBody...)
 	patchedBody, err = applyGrokResponsesCacheIdentity(patchedBody, body, cacheIdentity, account.IsGrokOAuth())
 	if err != nil {
@@ -434,6 +446,18 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 			}
 		}
 	}
+	// Keep unrelated request metadata (including on compact retry), but never
+	// send the client session identifier that is used only for cache routing.
+	if metadata := gjson.GetBytes(out, "metadata"); metadata.Get("user_id").Exists() {
+		if len(metadata.Map()) == 1 {
+			out, err = sjson.DeleteBytes(out, "metadata")
+		} else {
+			out, err = sjson.DeleteBytes(out, "metadata.user_id")
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	if strings.EqualFold(upstreamModel, "grok-4.5") {
 		for _, unsupportedField := range []string{"presence_penalty", "presencePenalty", "frequency_penalty", "frequencyPenalty", "stop"} {
 			if gjson.GetBytes(out, unsupportedField).Exists() {
@@ -464,7 +488,8 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	out, _, err = sanitizeOpenAIResponsesToolSchemasForPlatform(out, PlatformGrok)
+	return out, err
 }
 
 func sanitizeGrokResponsesModelCapabilities(body []byte, upstreamModel string) ([]byte, error) {
@@ -509,7 +534,7 @@ func sanitizeGrokResponsesUnsupportedFields(body []byte) ([]byte, error) {
 	}
 
 	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
 		return nil, err
 	}
 	if !deleteJSONFields(payload, grokResponsesUnsupportedRecursiveFields) {
@@ -672,21 +697,44 @@ var grokResponsesSupportedToolTypes = map[string]struct{}{
 
 func sanitizeGrokResponsesTools(body []byte) ([]byte, error) {
 	tools := gjson.GetBytes(body, "tools")
-	if !tools.Exists() || !tools.IsArray() {
-		return body, nil
+	if !tools.IsArray() {
+		var err error
+		if tools.Exists() {
+			body, err = sjson.DeleteBytes(body, "tools")
+			if err != nil {
+				return nil, err
+			}
+		}
+		return sjson.DeleteBytes(body, "tool_choice")
 	}
 
 	rawTools := tools.Array()
 	filteredTools := make([]json.RawMessage, 0, len(rawTools))
+	changed := false
 	for _, tool := range rawTools {
 		toolType := strings.TrimSpace(tool.Get("type").String())
-		if _, ok := grokResponsesSupportedToolTypes[toolType]; ok {
-			filteredTools = append(filteredTools, json.RawMessage(tool.Raw))
+		if _, ok := grokResponsesSupportedToolTypes[toolType]; !ok {
+			changed = true
+			continue
 		}
+		raw := json.RawMessage(tool.Raw)
+		if toolType == "function" && grokFunctionParametersHaveMixedUnionRoot(tool.Get("parameters")) {
+			var err error
+			raw, err = sjson.SetRawBytes(raw, "parameters", []byte(`{"type":"object","properties":{},"additionalProperties":true}`))
+			if err != nil {
+				return nil, err
+			}
+			raw, err = sjson.SetBytes(raw, "strict", false)
+			if err != nil {
+				return nil, err
+			}
+			changed = true
+		}
+		filteredTools = append(filteredTools, raw)
 	}
 
 	var err error
-	if len(filteredTools) != len(rawTools) {
+	if changed {
 		if len(filteredTools) == 0 {
 			body, err = sjson.DeleteBytes(body, "tools")
 		} else {
@@ -713,6 +761,19 @@ func sanitizeGrokResponsesTools(body []byte) ([]byte, error) {
 		}
 	}
 	return body, nil
+}
+
+func grokFunctionParametersHaveMixedUnionRoot(parameters gjson.Result) bool {
+	for _, keyword := range []string{"anyOf", "oneOf"} {
+		if branches := parameters.Get(keyword); branches.IsArray() {
+			for _, branch := range branches.Array() {
+				if branch.Get("type").String() != "object" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func shouldDropGrokToolChoice(toolChoice gjson.Result, tools []json.RawMessage) bool {
