@@ -1858,15 +1858,23 @@ func buildOpenAIWSReplayInputSequence(
 	if !previousFullInputExists {
 		return cloneOpenAIWSRawMessages(currentItems), currentExists, nil
 	}
-	previousFullInput = sanitizeOpenAIWSHistoricalReplayToolCalls(previousFullInput, currentItems)
-	if !currentExists || len(currentItems) == 0 {
-		return cloneOpenAIWSRawMessages(previousFullInput), true, nil
+	// Recognize a resent history prefix before filtering it. Comparing only
+	// against filtered history can append the entire original history again,
+	// restoring the dropped calls and duplicating the surviving pairs.
+	resentFullHistory := openAIWSRawItemsHasPrefix(currentItems, previousFullInput)
+	if resentFullHistory {
+		currentItems = currentItems[len(previousFullInput):]
 	}
-	if openAIWSRawItemsHasPrefix(currentItems, previousFullInput) {
+	previousFullInput = sanitizeOpenAIWSHistoricalReplayToolCalls(previousFullInput, currentItems)
+	// A client can also resend the already cleaned history.
+	if !resentFullHistory && len(previousFullInput) > 0 && openAIWSRawItemsHasPrefix(currentItems, previousFullInput) {
 		return cloneOpenAIWSRawMessages(currentItems), true, nil
 	}
+	if !currentExists || len(currentItems) == 0 {
+		return previousFullInput, true, nil
+	}
 	merged := make([]json.RawMessage, 0, len(previousFullInput)+len(currentItems))
-	merged = append(merged, cloneOpenAIWSRawMessages(previousFullInput)...)
+	merged = append(merged, previousFullInput...)
 	merged = append(merged, cloneOpenAIWSRawMessages(currentItems)...)
 	return merged, true, nil
 }

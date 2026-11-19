@@ -29,6 +29,8 @@ import (
 // clients to access OpenAI models through the standard /v1/messages endpoint.
 func openAIMessagesGroupID(c *gin.Context) *int64 { id := getOpenAIGroupIDFromContext(c); return &id }
 
+type openAIMessagesFullReplayKey struct{}
+
 func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	ctx context.Context,
 	c *gin.Context,
@@ -122,7 +124,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	compatReplayGuardEnabled := shouldAutoInjectPromptCacheKeyForCompat(upstreamModel)
 	compatContinuationEnabled := openAICompatContinuationEnabled(account, upstreamModel)
 	previousResponseID := ""
-	if compatContinuationEnabled {
+	replayWithoutContinuation, _ := ctx.Value(openAIMessagesFullReplayKey{}).(bool)
+	if compatContinuationEnabled && !replayWithoutContinuation {
 		previousResponseID = s.getOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey)
 	}
 	compatContinuationDisabled := compatContinuationEnabled &&
@@ -195,6 +198,14 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesBody, err := json.Marshal(responsesReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses request: %w", err)
+	}
+	if replayWithoutContinuation {
+		// Results whose calls were available only through previous_response_id
+		// cannot be replayed without that context. Keep complete local pairs.
+		responsesBody, _, err = sanitizeOpenAIResponsesOrphanToolOutputsBody(responsesBody)
+		if err != nil {
+			return nil, fmt.Errorf("sanitize full Responses replay: %w", err)
+		}
 	}
 
 	if account.Type == AccountTypeOAuth && account.Platform != PlatformGrok {
@@ -455,7 +466,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				zap.String("previous_response_id", truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen)),
 				zap.String("upstream_model", upstreamModel),
 			)
-			return s.ForwardAsAnthropic(ctx, c, account, body, promptCacheKey, defaultMappedModel)
+			// Another request may bind a fresh ID for this session. This request
+			// still gets exactly one replay, with no continuation attached.
+			return s.ForwardAsAnthropic(context.WithValue(ctx, openAIMessagesFullReplayKey{}, true), c, account, body, promptCacheKey, defaultMappedModel)
 		}
 		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
