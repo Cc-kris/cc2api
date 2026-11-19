@@ -219,6 +219,8 @@ func NewBillingService(cfg *config.Config, pricingService *PricingService) *Bill
 // initFallbackPricing 初始化硬编码回退价格（当动态价格不可用时使用）
 // 价格单位：USD per token（与LiteLLM格式一致）
 func (s *BillingService) initFallbackPricing() {
+	s.initGrokTextFallbackPricing()
+
 	// Claude 4.5 Opus
 	s.fallbackPrices["claude-opus-4.5"] = &ModelPricing{
 		InputPricePerToken:         5e-6,    // $5 per MTok
@@ -506,6 +508,14 @@ func (s *BillingService) initFallbackPricing() {
 
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+	if _, card, grok := grokPricingLookup(grokPricingNativeID(model)); grok {
+		if price := s.fallbackPrices[card]; price != nil {
+			// The resolver mutates prices when applying group/channel overrides.
+			cloned := *price
+			return &cloned
+		}
+		return nil
+	}
 	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
 
 	// 按模型系列匹配
@@ -597,17 +607,6 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		case "gpt-5.3-codex", "gpt-5.3-codex-spark":
 			return s.fallbackPrices["gpt-5.3-codex"]
 		}
-	}
-
-	switch modelLower {
-	case "grok-4.7", "grok-4.7-latest":
-		return s.fallbackPrices["grok-4.7"]
-	// Grok 4.7 Fast IDs (grok-4.7-fast, and the Grok Build ID
-	// grok-4.7-build-fast). Without these cases both fall into the standard
-	// 4.7 card or have no price at all. The upstream catalog has no
-	// grok-4.7-build-fast entry, so this case is the only way it gets priced.
-	case "grok-4.7-fast", "grok-4.7-build-fast":
-		return s.fallbackPrices["grok-4.7-fast"]
 	}
 
 	return nil
@@ -994,11 +993,10 @@ func (s *BillingService) calculateCostInternalWithPolicy(model string, tokens Us
 
 // grokLongContextCard 返回 Grok 4.7 族的回退价卡（带 200k 长上下文阶梯），其他模型返回 nil。
 func (s *BillingService) grokLongContextCard(model string) *ModelPricing {
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case "grok-4.7", "grok-4.7-latest":
-		return s.fallbackPrices["grok-4.7"]
-	case "grok-4.7-fast", "grok-4.7-build-fast":
-		return s.fallbackPrices["grok-4.7-fast"]
+	_, card, _ := grokPricingLookup(grokPricingNativeID(model))
+	switch card {
+	case "grok-4.7", "grok-4.7-fast":
+		return s.fallbackPrices[card]
 	}
 	return nil
 }

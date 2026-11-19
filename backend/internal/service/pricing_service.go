@@ -1083,6 +1083,21 @@ func (s *PricingService) GetModelPricing(modelName string) *LiteLLMModelPricing 
 
 	// 标准化模型名称（同时兼容 "models/xxx"、VertexAI 资源名等前缀）
 	modelLower := strings.ToLower(strings.TrimSpace(modelName))
+	if native := grokPricingNativeID(modelLower); native != "" {
+		if canonical, card, grok := grokPricingLookup(native); grok {
+			// Prefer exact configured IDs, then known model aliases and price
+			// families. Unknown Grok IDs must not enter generic fuzzy matching.
+			for _, candidate := range []string{modelLower, native, canonical} {
+				if candidate != "" && s.pricingData[candidate] != nil {
+					return s.pricingData[candidate]
+				}
+			}
+			if canonical != "" && card != canonical {
+				return s.pricingData[card]
+			}
+			return nil
+		}
+	}
 	lookupCandidates := s.buildModelLookupCandidates(modelLower)
 
 	// 1. 精确匹配
