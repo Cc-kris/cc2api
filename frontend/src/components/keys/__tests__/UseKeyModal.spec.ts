@@ -10,85 +10,109 @@ vi.mock('vue-i18n', () => ({
   })
 }))
 
+const { copyToClipboard } = vi.hoisted(() => ({ copyToClipboard: vi.fn() }))
 vi.mock('@/composables/useClipboard', () => ({
-  useClipboard: () => ({
-    copyToClipboard: vi.fn().mockResolvedValue(true)
-  })
+  useClipboard: () => ({ copyToClipboard })
 }))
 
 import UseKeyModal from '../UseKeyModal.vue'
 
 describe('UseKeyModal', () => {
-  it('renders Grok Build config for Grok groups', () => {
-    const wrapper = mount(UseKeyModal, {
-      props: {
-        show: true,
-        apiKey: 'sk-grok-test',
-        baseUrl: 'https://example.com/v1',
-        platform: 'grok'
-      },
+  const key = 'sk-grok-fixture'
+  function mountGrok() {
+    copyToClipboard.mockReset().mockResolvedValue(true)
+    return mount(UseKeyModal, {
+      props: { show: true, apiKey: key, baseUrl: 'https://example.com/v1/', platform: 'grok' },
       global: {
         stubs: {
-          BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
-          },
-          Icon: {
-            template: '<span />'
-          }
+          BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+          Icon: { template: '<span />' }
         }
       }
     })
+  }
 
-    const grokConfig = wrapper.findAll('pre code')
-      .map((code) => code.text())
-      .find((content) => content.includes('[model."grok"]'))
+  it('defaults to Grok CLI with two client tabs and a complete key-free configuration preview', async () => {
+    const wrapper = mountGrok()
+    expect(wrapper.findAll('nav[aria-label="Client"] button').map(button => button.text())).toEqual([
+      'keys.useKeyModal.cliTabs.grokCli', 'keys.useKeyModal.cliTabs.opencode'
+    ])
+    const blocks = wrapper.findAll('pre code').map(code => code.text())
+    const build = blocks.find(content => content.includes('[model."grok-4.5"]'))!
+    expect(wrapper.text()).toContain('~/.grok/config.toml')
+    for (const value of [
+      'models_base_url = "https://example.com/v1"', 'models_list_url = "https://example.com/v1/models"',
+      '[auth]\npreferred_method = "api_key"', 'env_key = "XAI_API_KEY"', 'api_backend = "responses"',
+      'context_window = 500000', 'web_search = "grok-4.5"', 'supports_backend_search = true',
+      '[session]\nauto_compact_threshold_percent = 80', '[features]\nimage_gen = true',
+      'image_gen_model_override = "grok-imagine-image-quality"', 'grok-imagine-video', 'grok inspect'
+    ]) expect(build).toContain(value)
+    expect(blocks[0]).toContain("export XAI_API_KEY='YOUR_SUB2API_API_KEY'")
+    expect(wrapper.html()).not.toContain(key)
+    expect(copyToClipboard).not.toHaveBeenCalled()
 
-    expect(grokConfig).toBeDefined()
-    expect(grokConfig).toContain('model = "grok-4.5"')
-    expect(grokConfig).toContain('base_url = "https://example.com/v1"')
-    expect(grokConfig).toContain('api_key = "sk-grok-test"')
-    expect(grokConfig).toContain('api_backend = "responses"')
+    await wrapper.findAll('button').find(button => button.text() === 'Windows')!.trigger('click')
+    expect(wrapper.text()).toContain('%USERPROFILE%\\.grok\\config.toml')
+    expect(wrapper.findAll('pre code')[0].text()).toContain("$env:XAI_API_KEY='YOUR_SUB2API_API_KEY'")
+    expect(wrapper.html()).not.toContain(key)
+    const copyButton = wrapper.findAll('button').find(button => button.text() === 'keys.useKeyModal.copy')!
+    await copyButton.trigger('click')
+    expect(copyToClipboard).toHaveBeenCalledWith(expect.stringContaining(`$env:XAI_API_KEY='${key}'`), 'keys.copied')
+    expect(wrapper.text()).toContain('keys.useKeyModal.copied')
+    wrapper.unmount()
   })
 
-  it('renders Codex WebSocket setup through the native Grok Responses gateway', async () => {
-    const wrapper = mount(UseKeyModal, {
-      props: {
-        show: true,
-        apiKey: 'sk-grok-codex-test',
-        baseUrl: 'https://example.com/v1',
-        platform: 'grok'
-      },
-      global: {
-        stubs: {
-          BaseDialog: {
-            template: '<div><slot /><slot name="footer" /></div>'
-          },
-          Icon: {
-            template: '<span />'
-          }
-        }
-      }
-    })
+  it('offers a Codex Responses example without adding a third client tab or embedding the key', () => {
+    const wrapper = mountGrok()
+    const disclosure = wrapper.get('details')
+    expect(disclosure.get('summary').text()).toBe('keys.useKeyModal.grok.codexExample')
+    expect(disclosure.text()).toContain('~/.codex/config.toml')
+    const config = disclosure.findAll('pre code').find(code => code.text().includes('[model_providers.sub2api_grok]'))!.text()
+    for (const value of [
+      'model_context_window = 500000', 'base_url = "https://example.com/v1"',
+      'env_key = "SUB2API_API_KEY"', '# experimental_bearer_token =',
+      'wire_api = "responses"', 'requires_openai_auth = false', 'supports_websockets = false'
+    ]) expect(config).toContain(value)
+    expect(disclosure.html()).not.toContain(key)
+    expect(disclosure.text()).not.toContain('auth.json')
+    wrapper.unmount()
+  })
 
-    const codexTab = wrapper.findAll('button').find((button) =>
-      button.text().includes('keys.useKeyModal.cliTabs.codexCli')
-    )
-    expect(codexTab).toBeDefined()
-    await codexTab!.trigger('click')
-    await nextTick()
+  it('renders the OpenCode adapter and four model limits, then reports copy failure and retry success', async () => {
+    const wrapper = mountGrok()
+    await wrapper.findAll('nav[aria-label="Client"] button')[1].trigger('click')
+    expect(wrapper.find('details').exists()).toBe(false)
+    const json = JSON.parse(wrapper.get('pre code').text())
+    const provider = json.provider.grok
+    expect(json.model).toBe('grok/grok-4.5')
+    expect(provider.npm).toBe('@ai-sdk/openai-compatible')
+    expect(provider.options).toEqual({ baseURL: 'https://example.com/v1', apiKey: 'YOUR_SUB2API_API_KEY' })
+    expect(Object.keys(provider.models)).toEqual(['grok-4.5', 'grok-4.3', 'grok-build-0.1', 'grok-composer-2.5-fast'])
+    expect(provider.models['grok-4.5'].limit).toEqual({ context: 500000, output: 64000 })
+    for (const model of Object.values(provider.models) as { limit: { context: number; output: number } }[]) {
+      expect(model.limit.context).toBeGreaterThan(0)
+      expect(model.limit.output).toBe(64000)
+    }
+    expect(copyToClipboard).not.toHaveBeenCalled()
+    const copyButton = wrapper.findAll('button').find(button => button.text() === 'keys.useKeyModal.copy')!
+    copyToClipboard.mockResolvedValueOnce(false)
+    await copyButton.trigger('click')
+    expect(wrapper.get('[role="status"]').text()).toBe('common.copyFailed')
+    await copyButton.trigger('click')
+    const [copied] = copyToClipboard.mock.lastCall!
+    expect(JSON.parse(copied).provider.grok.options.apiKey).toBe(key)
+    expect(wrapper.get('[role="status"]').text()).toBe('keys.useKeyModal.copied')
+    expect(wrapper.html()).not.toContain(key)
+    wrapper.unmount()
+  })
 
-    const codeBlocks = wrapper.findAll('pre code').map((code) => code.text())
-    const configToml = codeBlocks.find((content) => content.includes('[model_providers.sub2api_grok]'))
-    expect(configToml).toBeDefined()
-    expect(configToml).toContain('model_provider = "sub2api_grok"')
-    expect(configToml).toContain('model = "grok-4.5"')
-    expect(configToml).toContain('base_url = "https://example.com/v1"')
-    expect(configToml).toContain('env_key = "SUB2API_API_KEY"')
-    expect(configToml).toContain('wire_api = "responses"')
-    expect(configToml).toContain('supports_websockets = true')
-    expect(configToml).toContain('[features]\nresponses_websockets_v2 = true')
-    expect(codeBlocks).toContain('export SUB2API_API_KEY="sk-grok-codex-test"')
-    expect(wrapper.text()).not.toContain('auth.json')
+  it.each([en, zh])('includes Grok paths and inspection guidance in both locales', (locale) => {
+    const hints = locale.keys.useKeyModal.grok
+    expect(hints.note).toContain('~/.grok/config.toml')
+    expect(hints.noteWindows).toContain('%USERPROFILE%\\.grok\\config.toml')
+    expect(`${hints.note} ${hints.noteWindows}`).toContain('grok inspect')
+    expect(hints.openCodeHint).toContain('opencode.json')
+    expect(hints.codexExample).toContain('Codex')
   })
 
   it('renders Codex config as a single config.toml with inline bearer token', async () => {

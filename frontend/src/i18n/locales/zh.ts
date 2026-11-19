@@ -809,16 +809,13 @@ export default {
         note: '这些环境变量将在当前终端会话中生效。如需永久配置，请将其添加到 ~/.bashrc、~/.zshrc 或相应的配置文件中。'
       },
       grok: {
-        description: '配置 Grok Build、Claude Code、Codex 或 OpenCode，让请求通过当前 Sub2API Grok 分组发送。',
-        claudeDescription: '配置 Claude Code，让 Messages API 请求通过当前 Sub2API Grok 分组发送。',
-        codexDescription: '配置 Codex，让 Responses API 请求通过当前 Sub2API Grok 分组发送。',
-        configTomlHint: '如已有 config.toml，请先备份再合并此模型配置。保存后运行 grok inspect 验证生效配置。',
-        codexConfigTomlHint: '如已有 config.toml，请先备份再合并此服务商配置。',
-        note: '保存为 ~/.grok/config.toml，然后运行 grok inspect，并在 /model 中选择 grok。',
-        noteWindows: '保存为 %USERPROFILE%\\.grok\\config.toml，然后运行 grok inspect，并在 /model 中选择 grok。',
-        claudeNote: '二选一即可：终端命令仅在当前会话生效；保存 settings.json 可作为用户级持久配置。',
-        codexNote: '将 config.toml 保存到 ~/.codex，并在启动 Codex 前设置 SUB2API_API_KEY。',
-        codexNoteWindows: '将 config.toml 保存到 %USERPROFILE%\\.codex，并在 PowerShell 中设置 SUB2API_API_KEY 后启动 Codex。'
+        description: '配置 Grok Build 或 OpenCode 以使用当前 Sub2API Grok 分组。预览不显示密钥，仅在复制需要密钥的代码块时填入。',
+        configTomlHint: '如已有 config.toml，请先备份再合并此配置。',
+        codexExample: '可选：Codex 配置',
+        codexConfigTomlHint: '如已有 config.toml，请先备份；在启动 Codex 前请在终端设置 SUB2API_API_KEY。',
+        openCodeHint: '保存为 ~/.config/opencode/opencode.json（或 opencode.jsonc）。复制的 JSON 包含 API 密钥，请妥善保管文件。',
+        note: '先运行终端命令，保存为 ~/.grok/config.toml，再运行 grok inspect，并在 /model 中选择 grok-4.5。',
+        noteWindows: '先运行 PowerShell 命令，保存为 %USERPROFILE%\\.grok\\config.toml，再运行 grok inspect，并在 /model 中选择 grok-4.5。'
       },
       opencode: {
         title: 'OpenCode 配置示例',

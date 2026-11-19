@@ -35,6 +35,21 @@ describe('ccswitchImport utils', () => {
   })
 
   it.each([
+    ['https://api.example.com', 'https://api.example.com/v1'],
+    ['https://api.example.com/v1/', 'https://api.example.com/v1'],
+    ['https://api.example.com///', 'https://api.example.com/v1'],
+    ['https://api.example.com/proxy/v1/v1/?old=yes#unused', 'https://api.example.com/proxy/v1']
+  ])('imports Grok keys into Grok Build with a single /v1 for %s', (baseUrl, endpoint) => {
+    const params = paramsFromDeeplink(buildCcSwitchImportDeeplink({
+      ...baseInput, baseUrl, platform: 'grok', clientType: 'gemini'
+    }))
+    expect(params.get('app')).toBe('grokbuild')
+    expect(params.get('model')).toBe('grok-4.5')
+    expect(params.get('endpoint')).toBe(endpoint)
+    expect(params.get('apiKey')).toBe(baseInput.apiKey)
+  })
+
+  it.each([
     { platform: 'anthropic' as GroupPlatform, clientType: 'claude' as const, app: 'claude' },
     { platform: 'gemini' as GroupPlatform, clientType: 'gemini' as const, app: 'gemini' }
   ])('does not add a model parameter for $platform imports', ({ platform, clientType, app }) => {
