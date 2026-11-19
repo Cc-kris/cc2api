@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -21,7 +23,7 @@ type grokOAuthClientStub struct {
 
 func (s *grokOAuthClientStub) ExchangeCode(context.Context, string, string, string, string, string) (*xai.TokenResponse, error) {
 	s.exchangeCalls++
-	return &xai.TokenResponse{}, nil
+	return &xai.TokenResponse{AccessToken: "fixture-access"}, nil
 }
 
 func (s *grokOAuthClientStub) RefreshToken(context.Context, string, string, string) (*xai.TokenResponse, error) {
@@ -49,12 +51,19 @@ func TestGrokOAuthServiceRefreshTokenPreservesOriginalRefreshTokenWhenNotRotated
 	require.Equal(t, "client-id", info.ClientID)
 }
 
-func TestGrokOAuthServiceExchangeCodeRequiresStateForCallbackURLAndConsumesSession(t *testing.T) {
+func TestGrokOAuthServiceCrossInstanceValidatesBeforeConsumingSession(t *testing.T) {
+	mr := miniredis.RunT(t)
 	client := &grokOAuthClientStub{}
-	svc := NewGrokOAuthService(nil, client)
-	defer svc.Stop()
+	newInstance := func() *GrokOAuthService {
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
+		t.Cleanup(func() { _ = rdb.Close() })
+		svc := ProvideGrokOAuthService(nil, client, rdb)
+		t.Cleanup(svc.Stop)
+		return svc
+	}
+	issuer, svc := newInstance(), newInstance()
 
-	auth, err := svc.GenerateAuthURL(context.Background(), nil, "")
+	auth, err := issuer.GenerateAuthURL(context.Background(), nil, "")
 	require.NoError(t, err)
 
 	_, err = svc.ExchangeCode(context.Background(), &GrokExchangeCodeInput{
@@ -65,14 +74,19 @@ func TestGrokOAuthServiceExchangeCodeRequiresStateForCallbackURLAndConsumesSessi
 	require.Contains(t, err.Error(), "GROK_OAUTH_STATE_REQUIRED")
 	require.Zero(t, client.exchangeCalls)
 
-	_, err = svc.ExchangeCode(context.Background(), &GrokExchangeCodeInput{
-		SessionID: auth.SessionID,
-		Code:      "code-with-state",
-		State:     auth.State,
-	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "GROK_OAUTH_SESSION_NOT_FOUND")
+	valid := &GrokExchangeCodeInput{SessionID: auth.SessionID, Code: "fixture-code", State: auth.State}
+	invalid := *valid
+	invalid.RedirectURI = "https://example.test/callback"
+	_, err = svc.ExchangeCode(context.Background(), &invalid)
+	require.ErrorContains(t, err, "GROK_OAUTH_REDIRECT_URI_MISMATCH")
 	require.Zero(t, client.exchangeCalls)
+
+	info, err := svc.ExchangeCode(context.Background(), valid)
+	require.NoError(t, err)
+	require.Equal(t, "fixture-access", info.AccessToken)
+	_, err = issuer.ExchangeCode(context.Background(), valid)
+	require.ErrorContains(t, err, "GROK_OAUTH_SESSION_NOT_FOUND")
+	require.Equal(t, 1, client.exchangeCalls)
 }
 
 func TestGrokOAuthServiceBuildAccountCredentialsDefaultsToSubscriptionProxy(t *testing.T) {

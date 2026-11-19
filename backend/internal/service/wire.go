@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/google/wire"
 	"github.com/redis/go-redis/v9"
 )
@@ -19,6 +20,11 @@ import (
 type BuildInfo struct {
 	Version   string
 	BuildType string
+}
+
+// ProvideGrokOAuthService shares PKCE sessions across server instances.
+func ProvideGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient, redisClient *redis.Client) *GrokOAuthService {
+	return newGrokOAuthService(proxyRepo, oauthClient, xai.NewRedisSessionStore(redisClient))
 }
 
 // ProvidePricingService creates and initializes PricingService
@@ -775,7 +781,7 @@ var ProviderSet = wire.NewSet(
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),
 	NewOAuthService,
 	NewOpenAIOAuthService,
-	NewGrokOAuthService,
+	ProvideGrokOAuthService,
 	wire.Bind(new(GrokOAuthTokenService), new(*GrokOAuthService)),
 	NewGeminiOAuthService,
 	NewGeminiQuotaService,

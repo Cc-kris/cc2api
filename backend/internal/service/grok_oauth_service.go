@@ -21,8 +21,12 @@ type GrokOAuthService struct {
 }
 
 func NewGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient) *GrokOAuthService {
+	return newGrokOAuthService(proxyRepo, oauthClient, xai.NewSessionStore())
+}
+
+func newGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient, sessions *xai.SessionStore) *GrokOAuthService {
 	return &GrokOAuthService{
-		sessionStore: xai.NewSessionStore(),
+		sessionStore: sessions,
 		proxyRepo:    proxyRepo,
 		oauthClient:  oauthClient,
 	}
@@ -114,8 +118,6 @@ func (s *GrokOAuthService) ExchangeCode(ctx context.Context, input *GrokExchange
 	if !ok {
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_SESSION_NOT_FOUND", "session not found or expired")
 	}
-	defer s.sessionStore.Delete(input.SessionID)
-
 	parsed := xai.ParseAuthorizationInput(input.Code)
 	code := strings.TrimSpace(parsed.Code)
 	if code == "" {
@@ -140,14 +142,23 @@ func (s *GrokOAuthService) ExchangeCode(ctx context.Context, input *GrokExchange
 			return nil, err
 		}
 	}
-	redirectURI := session.RedirectURI
-	if strings.TrimSpace(input.RedirectURI) != "" {
-		redirectURI = input.RedirectURI
+	if override := strings.TrimSpace(input.RedirectURI); override != "" && override != session.RedirectURI {
+		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_REDIRECT_URI_MISMATCH", "redirect_uri does not match the OAuth session")
 	}
+	if s.oauthClient == nil {
+		return nil, infraerrors.New(http.StatusServiceUnavailable, "GROK_OAUTH_CLIENT_UNAVAILABLE", "Grok OAuth client is unavailable")
+	}
+	if !s.sessionStore.TryConsumeSession(input.SessionID) {
+		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_SESSION_ALREADY_USED", "oauth session has already been used")
+	}
+	defer s.sessionStore.Delete(input.SessionID)
 
-	tokenResp, err := s.oauthClient.ExchangeCode(ctx, code, session.CodeVerifier, redirectURI, proxyURL, session.ClientID)
+	tokenResp, err := s.oauthClient.ExchangeCode(ctx, code, session.CodeVerifier, session.RedirectURI, proxyURL, session.ClientID)
 	if err != nil {
 		return nil, err
+	}
+	if tokenResp == nil || strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_ACCESS_TOKEN_MISSING", "Grok OAuth response did not include an access token")
 	}
 	return s.tokenInfoFromResponse(tokenResp, session.ClientID, nil), nil
 }
