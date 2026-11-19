@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -866,6 +867,9 @@ func openAIUsageFromChatUsage(usage *apicompat.ChatUsage) OpenAIUsage {
 		return OpenAIUsage{}
 	}
 	result := OpenAIUsage{InputTokens: usage.PromptTokens, OutputTokens: usage.CompletionTokens}
+	if details := usage.CompletionTokensDetails; details != nil {
+		result.OutputTokens = int(xai.IncludeIndependentReasoningTokens(int64(usage.PromptTokens), int64(usage.CompletionTokens), int64(usage.TotalTokens), int64(details.ReasoningTokens)))
+	}
 	if usage.PromptTokensDetails != nil {
 		result.CacheReadInputTokens = usage.PromptTokensDetails.CachedTokens
 	}
@@ -1452,6 +1456,9 @@ func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUs
 	result := OpenAIUsage{
 		InputTokens:  usage.InputTokens,
 		OutputTokens: usage.OutputTokens,
+	}
+	if details := usage.OutputTokensDetails; details != nil {
+		result.OutputTokens = int(xai.IncludeIndependentReasoningTokens(int64(usage.InputTokens), int64(usage.OutputTokens), int64(usage.TotalTokens), int64(details.ReasoningTokens)))
 	}
 	if usage.InputTokensDetails != nil {
 		result.CacheReadInputTokens = usage.InputTokensDetails.CachedTokens

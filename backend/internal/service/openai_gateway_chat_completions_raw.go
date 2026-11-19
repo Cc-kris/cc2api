@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -515,16 +516,16 @@ func extractCCStreamUsage(payload string) *OpenAIUsage {
 	if !usageResult.Exists() || !usageResult.IsObject() {
 		return nil
 	}
+	input := usageResult.Get("prompt_tokens").Int()
+	output := usageResult.Get("completion_tokens").Int()
+	output = xai.IncludeIndependentReasoningTokens(input, output, usageResult.Get("total_tokens").Int(), usageResult.Get("completion_tokens_details.reasoning_tokens").Int())
 	u := OpenAIUsage{
-		InputTokens:  int(gjson.Get(payload, "usage.prompt_tokens").Int()),
-		OutputTokens: int(gjson.Get(payload, "usage.completion_tokens").Int()),
+		InputTokens:          int(input),
+		OutputTokens:         int(output),
+		CacheReadInputTokens: int(usageResult.Get("prompt_tokens_details.cached_tokens").Int()),
+		// Raw Chat Completions can report image input tokens in the details.
+		ImageInputTokens: max(int(usageResult.Get("prompt_tokens_details.image_tokens").Int()), 0),
 	}
-	if cached := gjson.Get(payload, "usage.prompt_tokens_details.cached_tokens"); cached.Exists() {
-		u.CacheReadInputTokens = int(cached.Int())
-	}
-	// Raw Chat Completions upstreams can report image input tokens separately
-	// under prompt_tokens_details, just like the Responses conversion path.
-	u.ImageInputTokens = max(int(gjson.Get(payload, "usage.prompt_tokens_details.image_tokens").Int()), 0)
 	return &u
 }
 
@@ -558,13 +559,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 		}
 		if ccResp.Usage != nil {
-			usage = OpenAIUsage{
-				InputTokens:  ccResp.Usage.PromptTokens,
-				OutputTokens: ccResp.Usage.CompletionTokens,
-			}
-			if ccResp.Usage.PromptTokensDetails != nil {
-				usage.CacheReadInputTokens = ccResp.Usage.PromptTokensDetails.CachedTokens
-			}
+			usage = openAIUsageFromChatUsage(ccResp.Usage)
 			// ChatTokenDetails intentionally mirrors OpenAI's standard fields and
 			// does not include the extended image_tokens field; parse it directly.
 			usage.ImageInputTokens = max(int(gjson.GetBytes(respBody, "usage.prompt_tokens_details.image_tokens").Int()), 0)
