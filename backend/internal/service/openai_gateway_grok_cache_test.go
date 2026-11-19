@@ -897,14 +897,15 @@ func TestGrokFreeMessagesFunctionToolCacheRouteRequiresKnownFreeTier(t *testing.
 			}(),
 		},
 		{
-			name: "partial billing without monthly evidence remains unknown",
+			name: "partial billing with stale monthly timestamp remains unknown",
 			account: func() *Account {
 				a := healthyGrokOAuthGatewayTestAccount(9122, "access-token")
 				a.Extra = map[string]any{grokBillingExtraKey: map[string]any{
-					"status_code":    http.StatusOK,
-					"source":         "billing_probe",
-					"partial":        true,
-					"failed_windows": []string{"monthly"},
+					"status_code":        http.StatusOK,
+					"source":             "billing_probe",
+					"partial":            true,
+					"failed_windows":     []string{"monthly"},
+					"monthly_updated_at": "2026-07-15T05:00:00Z",
 				}}
 				return a
 			}(),

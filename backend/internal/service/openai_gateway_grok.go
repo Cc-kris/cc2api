@@ -78,7 +78,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	// fallbacks, use the normalized tool prefix, including promoted Lite tools.
 	cacheIdentity := resolveGrokCacheIdentityFromSeed(c, patchedBody, explicitGrokCacheSeed(c, body, ""), upstreamModel)
 	mixedCacheIntentBody := append([]byte(nil), patchedBody...)
-	patchedBody, err = applyGrokResponsesCacheIdentity(patchedBody, body, cacheIdentity, account.IsGrokOAuth())
+	patchedBody, err = applyGrokResponsesCacheIdentity(patchedBody, body, cacheIdentity, allowsGrokToolFreeCacheAugmentation(c, account))
 	if err != nil {
 		return nil, fmt.Errorf("apply grok prompt cache identity: %w", err)
 	}
@@ -488,11 +488,19 @@ func deleteJSONFields(value any, fields map[string]struct{}) bool {
 // the top level. Preserve top-level order, append newly discovered tools in
 // carrier order, then let sanitizeGrokResponsesTools filter unsupported types.
 func sanitizeGrokResponsesInput(body []byte) ([]byte, error) {
-	if !bytes.Contains(body, []byte(`"additional_tools"`)) {
+	if !bytes.Contains(body, []byte("additional_tools")) && !bytes.Contains(body, []byte(`\u`)) {
 		return body, nil
 	}
 	input := gjson.GetBytes(body, "input")
-	if !input.Exists() || !input.IsArray() {
+	if !input.IsArray() {
+		return body, nil
+	}
+	hasCarrier := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		hasCarrier = strings.TrimSpace(item.Get("type").String()) == "additional_tools"
+		return !hasCarrier
+	})
+	if !hasCarrier {
 		return body, nil
 	}
 

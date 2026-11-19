@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -214,34 +215,64 @@ func hasGrokResponsesToolIntent(body []byte) bool {
 // client-specific opt-in headers. Operators can explicitly disable this per
 // account when native search tools would change the desired behavior (#4486).
 func applyGrokFreeMessagesFunctionToolCacheRoute(body, intentSourceBody []byte, account *Account, cacheIdentity string) ([]byte, error) {
-	allowPureClientTools, _ := grokClientToolCacheAccountPolicy(account)
-	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity, allowPureClientTools, true)
+	allowed, _ := grokClientToolCacheAccountPolicy(account)
+	if !allowed {
+		return body, nil
+	}
+	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity)
 }
 
-// applyGrokFreeRequestToolCacheRoute also accepts a request-scoped opt-in. The
-// sub2api header is consumed locally because buildGrokResponsesRequest only
-// forwards the explicitly supported OpenAI-Beta header from downstream.
-func applyGrokFreeRequestToolCacheRoute(c *gin.Context, body, intentSourceBody []byte, account *Account, cacheIdentity string) ([]byte, error) {
-	allowPureClientTools, accountPolicyExplicit := grokClientToolCacheAccountPolicy(account)
-	requestOptOut := false
-	if c != nil {
-		switch strings.ToLower(strings.TrimSpace(c.GetHeader(grokClientToolCacheOptInHeader))) {
-		case "1", "true", "yes", "on", "prefer-cache":
-			allowPureClientTools = true
-		case "0", "false", "no", "off":
-			allowPureClientTools = false
-			requestOptOut = true
-		}
+// grokClientToolCacheRequestOverride is consumed by the gateway only. Treat
+// an unrecognized nonempty value as an opt-out rather than mutating tools.
+func grokClientToolCacheRequestOverride(c *gin.Context) (enabled, present bool) {
+	if c == nil || c.Request == nil {
+		return false, false
 	}
-	if !allowPureClientTools && !accountPolicyExplicit && !requestOptOut && isGrokClaudeDesktopResponsesCacheRequest(c) {
+	switch strings.ToLower(strings.TrimSpace(c.GetHeader(grokClientToolCacheOptInHeader))) {
+	case "":
+		return false, false
+	case "1", "true", "yes", "on", "prefer-cache":
+		return true, true
+	default:
+		return false, true
+	}
+}
+
+func grokClientToolCachePolicyMalformed(account *Account) bool {
+	if account == nil {
+		return false
+	}
+	value, exists := account.Extra[grokClientToolCacheOptInExtraKey]
+	_, valid := value.(bool)
+	return exists && !valid
+}
+
+// Tool-free requests never need an override to broaden eligibility. Honor
+// local opt-outs without dropping the otherwise independent cache identity.
+func allowsGrokToolFreeCacheAugmentation(c *gin.Context, account *Account) bool {
+	allowed, _ := grokClientToolCacheAccountPolicy(account)
+	enabled, present := grokClientToolCacheRequestOverride(c)
+	return allowed && (!present || enabled)
+}
+
+func applyGrokFreeRequestToolCacheRoute(c *gin.Context, body, intentSourceBody []byte, account *Account, cacheIdentity string) ([]byte, error) {
+	if grokClientToolCachePolicyMalformed(account) {
+		return body, nil
+	}
+	allowPureClientTools, accountPolicyExplicit := grokClientToolCacheAccountPolicy(account)
+	if enabled, present := grokClientToolCacheRequestOverride(c); present {
+		if !enabled {
+			return body, nil
+		}
+		allowPureClientTools = true
+	} else if !allowPureClientTools && !accountPolicyExplicit && isGrokClaudeDesktopResponsesCacheRequest(c) {
+		// The downstream account check still requires positive Free evidence.
 		allowPureClientTools = true
 	}
-	// A function merely named web_search/x_search is still a client function.
-	// Known Free OAuth accounts use the cache route by default; a request-scoped
-	// opt-in may override an account opt-out, while an explicit request opt-out
-	// always wins. The legacy Claude fingerprint remains only as a compatibility
-	// fallback when no account policy has been recorded (#4486).
-	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity, allowPureClientTools, allowPureClientTools)
+	if !allowPureClientTools {
+		return body, nil
+	}
+	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity)
 }
 
 // grokClientToolCacheAccountPolicy is intentionally strict for configured
@@ -294,7 +325,7 @@ func isGrokClaudeDesktopResponsesCacheRequest(c *gin.Context) bool {
 	return strings.TrimSpace(c.GetHeader("X-Claude-Code-Session-Id")) != ""
 }
 
-func applyGrokFreeToolCacheRoute(body, intentSourceBody []byte, account *Account, cacheIdentity string, allowPureClientTools, allowFunctionSearch bool) ([]byte, error) {
+func applyGrokFreeToolCacheRoute(body, intentSourceBody []byte, account *Account, cacheIdentity string) ([]byte, error) {
 	if strings.TrimSpace(cacheIdentity) == "" || !isKnownGrokFreeAccount(account) {
 		return body, nil
 	}
@@ -308,7 +339,7 @@ func applyGrokFreeToolCacheRoute(body, intentSourceBody []byte, account *Account
 		// client has explicitly disabled all tool execution.
 		return appendGrokFreeCacheNativeToolsWithPolicy(body, true, false)
 	}
-	return appendGrokFreeCacheNativeToolsWithPolicy(body, allowPureClientTools, allowFunctionSearch)
+	return appendGrokFreeCacheNativeToolsWithPolicy(body, true, true)
 }
 
 func isKnownGrokFreeAccount(account *Account) bool {
@@ -333,10 +364,13 @@ func isKnownGrokFreeAccount(account *Account) bool {
 		// xAI deliberately reports an empty plan for Free accounts; only paid
 		// subscriptions receive a SuperGrok plan/monthly limit. A successful
 		// monthly billing observation with no paid signal is therefore positive
-		// Free evidence, not an unknown tier. Keep partial probes fail-closed.
-		if strings.TrimSpace(billing.MonthlyUpdatedAt) != "" ||
+		// Free evidence, not an unknown tier. A failed monthly refresh can
+		// retain an older MonthlyUpdatedAt; do not infer Free from it.
+		monthlyFailed := slices.Contains(billing.FailedWindows, "monthly") ||
+			(billing.MonthlyStatusCode != 0 && (billing.MonthlyStatusCode < http.StatusOK || billing.MonthlyStatusCode >= http.StatusMultipleChoices))
+		if !monthlyFailed && (strings.TrimSpace(billing.MonthlyUpdatedAt) != "" ||
 			(billing.StatusCode >= http.StatusOK && billing.StatusCode < http.StatusMultipleChoices &&
-				!billing.Partial && len(billing.FailedWindows) == 0) {
+				!billing.Partial && len(billing.FailedWindows) == 0)) {
 			inferredFreeSignal = true
 		}
 	}
