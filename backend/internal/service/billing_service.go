@@ -733,6 +733,8 @@ type CostInput struct {
 	ServiceTier    string                // "priority","flex","" 等
 	Resolver       *ModelPricingResolver // 定价解析器
 	Resolved       *ResolvedPricing      // 可选：预解析的定价结果（避免重复 Resolve 调用）
+
+	requireGrokMediaPrice bool
 }
 
 // CalculateCostUnified 统一计费入口，支持三种计费模式。
@@ -779,6 +781,9 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 	totalContext := input.Tokens.InputTokens + input.Tokens.CacheReadTokens
 
 	pricing := input.Resolver.GetIntervalPricing(resolved, totalContext)
+	if input.requireGrokMediaPrice && !hasGrokMediaTokenPrice(pricing) {
+		return nil, fmt.Errorf("%w for token model %s", errGrokMediaPricingUnavailable, input.Model)
+	}
 	if pricing == nil {
 		return nil, fmt.Errorf("no pricing available for model: %s: %w", input.Model, ErrModelPricingUnavailable)
 	}
@@ -923,6 +928,14 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 	count := input.RequestCount
 	if count <= 0 {
 		count = 1
+	}
+
+	if input.requireGrokMediaPrice {
+		unitPrice, ok := grokMediaChannelUnitPrice(resolved, input.SizeTier, input.Tokens)
+		if !ok {
+			return nil, fmt.Errorf("%w for channel model %s", errGrokMediaPricingUnavailable, input.Model)
+		}
+		return grokMediaUnitCost(unitPrice, count, input.RateMultiplier, resolved.Mode), nil
 	}
 
 	var unitPrice float64
@@ -1128,6 +1141,9 @@ const (
 	defaultGrokImagineImagePrice2K        = 0.02
 	defaultGrokImagineImageQualityPrice1K = 0.05
 	defaultGrokImagineImageQualityPrice2K = 0.07
+	// V06-R19 reference 8e92c892b: default Medium quality (USD/image).
+	defaultGrokImagineImage20Price1K = 0.06
+	defaultGrokImagineImage20Price2K = 0.08
 
 	defaultGrokImagineVideoPrice480P    = 0.05
 	defaultGrokImagineVideoPrice720P    = 0.07
@@ -1187,26 +1203,24 @@ func (s *BillingService) CalculateVideoCost(model, resolution string, videoCount
 
 // getImageUnitPrice 获取图片单价
 func (s *BillingService) getImageUnitPrice(model string, imageSize string, groupConfig *ImagePriceConfig) float64 {
-	// 优先使用分组配置的价格
-	if groupConfig != nil {
+	if price := configuredImageUnitPrice(imageSize, groupConfig); price != nil {
+		return *price
+	}
+	return s.getDefaultImagePrice(model, imageSize)
+}
+
+func configuredImageUnitPrice(imageSize string, group *ImagePriceConfig) *float64 {
+	if group != nil {
 		switch imageSize {
-		case "1K":
-			if groupConfig.Price1K != nil {
-				return *groupConfig.Price1K
-			}
-		case "2K":
-			if groupConfig.Price2K != nil {
-				return *groupConfig.Price2K
-			}
-		case "4K":
-			if groupConfig.Price4K != nil {
-				return *groupConfig.Price4K
-			}
+		case ImageBillingSize1K:
+			return group.Price1K
+		case ImageBillingSize2K:
+			return group.Price2K
+		case ImageBillingSize4K:
+			return group.Price4K
 		}
 	}
-
-	// 回退到 LiteLLM 默认价格
-	return s.getDefaultImagePrice(model, imageSize)
+	return nil
 }
 
 func (s *BillingService) getVideoUnitPrice(model, resolution string, groupConfig *VideoPriceConfig) float64 {
@@ -1239,6 +1253,10 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 		basePrice = defaultImageGenerationPrice
 	}
 
+	return scaleImageUnitPrice(basePrice, imageSize)
+}
+
+func scaleImageUnitPrice(basePrice float64, imageSize string) float64 {
 	// 2K 尺寸 1.5 倍，4K 尺寸翻倍
 	if imageSize == "2K" {
 		return basePrice * 1.5
@@ -1251,8 +1269,16 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 }
 
 func getDefaultGrokImagineImagePrice(model, imageSize string) (float64, bool) {
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case "grok-imagine-image-quality":
+	switch grokPricingNativeID(model) {
+	case "grok-imagine-image-2.0":
+		switch NormalizeImageBillingTierOrDefault(imageSize) {
+		case ImageBillingSize1K:
+			return defaultGrokImagineImage20Price1K, true
+		case ImageBillingSize2K:
+			return defaultGrokImagineImage20Price2K, true
+		}
+		return 0, false
+	case "grok-imagine-image-quality", "grok-imagine-1":
 		return getGrokImagineImageTierPrice(imageSize, defaultGrokImagineImageQualityPrice1K, defaultGrokImagineImageQualityPrice2K), true
 	case "grok-imagine", "grok-imagine-image", "grok-imagine-edit":
 		return getGrokImagineImageTierPrice(imageSize, defaultGrokImagineImagePrice1K, defaultGrokImagineImagePrice2K), true
@@ -1269,9 +1295,8 @@ func getGrokImagineImageTierPrice(imageSize string, price1K, price2K float64) fl
 }
 
 func getDefaultGrokImagineVideoPrice(model, resolution string) (float64, bool) {
-	model = strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.HasPrefix(model, "grok-imagine-video-1.5"):
+	switch CanonicalGrokImagineVideoPriceFamily(model) {
+	case VideoPriceFamilyGrokImagineVideo15:
 		switch NormalizeVideoBillingResolutionOrDefault(resolution) {
 		case VideoBillingResolution480P:
 			return defaultGrokImagineVideo15Price480P, true
@@ -1280,7 +1305,7 @@ func getDefaultGrokImagineVideoPrice(model, resolution string) (float64, bool) {
 		case VideoBillingResolution1080P:
 			return defaultGrokImagineVideo15Price1080P, true
 		}
-	case strings.HasPrefix(model, "grok-imagine-video"):
+	case VideoPriceFamilyGrokImagineVideo:
 		if NormalizeVideoBillingResolutionOrDefault(resolution) == VideoBillingResolution480P {
 			return defaultGrokImagineVideoPrice480P, true
 		}

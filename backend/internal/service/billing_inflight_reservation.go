@@ -788,7 +788,8 @@ func (s *OpenAIGatewayService) inflightLegacyCost(ctx context.Context, apiKey *A
 	if tier != "" {
 		result.ServiceTier = &tier
 	}
-	return s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, []string{model}, rates.text, rates.image, rates.video, usageTokensFromOpenAIUsage(result.Usage), tier)
+	grokGroup := apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformGrok
+	return s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, []string{model}, rates.text, rates.image, rates.video, usageTokensFromOpenAIUsage(result.Usage), tier, grokGroup)
 }
 
 // inflightAccountMappedModels 从调度器快照读取账号级映射候选；没有快照时不回源查库。

@@ -41,11 +41,8 @@ func grokPricingLookup(native string) (canonical, card string, grok bool) {
 	if native != "grok" && !strings.HasPrefix(native, "grok-") && !strings.HasPrefix(native, "imagine") && !strings.HasPrefix(native, "composer-") {
 		return "", "", false
 	}
-	// Vision is intentionally not a marker: multimodal chat still uses tokens.
-	for _, marker := range []string{"imagine", "image", "video", "audio", "voice", "speech", "tts", "transcribe", "realtime"} {
-		if strings.Contains(native, marker) {
-			return "", "", true
-		}
+	if hasGrokMediaPricingMarker(native) {
+		return "", "", true
 	}
 	canonical = xai.ResolveGrokTextResponsesModelID(native)
 	switch canonical {

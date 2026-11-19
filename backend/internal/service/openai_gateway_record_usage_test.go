@@ -2078,11 +2078,12 @@ func TestGrokVideoChannelPerSecondBillingMultipliesDurationAndCount(t *testing.T
 		{name: "fifteen seconds two videos", duration: 15, count: 2, want: 3.00},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cost := svc.calculateOpenAIVideoCost(context.Background(), "grok-imagine-video-1.5", apiKey, &OpenAIForwardResult{
+			cost, err := svc.calculateOpenAIVideoCost(context.Background(), "grok-imagine-video-1.5", apiKey, &OpenAIForwardResult{
 				VideoCount:           tt.count,
 				VideoDurationSeconds: tt.duration,
 				VideoResolution:      VideoBillingResolution720P,
 			}, 1)
+			require.NoError(t, err)
 			require.NotNil(t, cost)
 			require.InDelta(t, tt.want, cost.TotalCost, 1e-12)
 		})
@@ -2118,7 +2119,7 @@ func TestOpenAIRecordUsagePricesAuxiliaryModelSeparately(t *testing.T) {
 
 	cost, err := svc.calculateOpenAIRecordUsageCost(
 		context.Background(), result, &APIKey{GroupID: i64p(groupID), Group: &Group{ID: groupID}}, []string{"grok-composer-2.5-fast"}, 1, 1, 1,
-		UsageTokens{InputTokens: 15, OutputTokens: 8}, "",
+		UsageTokens{InputTokens: 15, OutputTokens: 8}, "", true,
 	)
 	require.NoError(t, err)
 	require.InDelta(t, 4.70, cost.TotalCost, 1e-12)
@@ -2150,7 +2151,7 @@ func TestOpenAIRecordUsageMissingAuxiliaryPriceKeepsMainCharge(t *testing.T) {
 
 	cost, err := svc.calculateOpenAIRecordUsageCost(
 		context.Background(), result, &APIKey{ID: 9, GroupID: i64p(groupID), Group: &Group{ID: groupID}}, []string{"grok-composer-2.5-fast"}, 1, 1, 1,
-		UsageTokens{InputTokens: 15, OutputTokens: 8}, "priority",
+		UsageTokens{InputTokens: 15, OutputTokens: 8}, "priority", true,
 	)
 	require.NoError(t, err)
 	require.InDelta(t, 2.0, cost.TotalCost, 1e-12)

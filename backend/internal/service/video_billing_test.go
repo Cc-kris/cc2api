@@ -28,9 +28,10 @@ func TestVideoModelPricePriority(t *testing.T) {
 		{"grok-imagine-video-1.5", "unsupported", 0.08},
 	} {
 		t.Run(tt.model+"/"+tt.resolution, func(t *testing.T) {
-			cost := svc.calculateOpenAIVideoCost(context.Background(), tt.model, &APIKey{Group: group}, &OpenAIForwardResult{
+			cost, err := svc.calculateOpenAIVideoCost(context.Background(), tt.model, &APIKey{Group: group}, &OpenAIForwardResult{
 				VideoCount: 1, VideoResolution: tt.resolution, VideoDurationSeconds: 5,
 			}, 2)
+			require.NoError(t, err)
 			require.Equal(t, string(BillingModeVideo), cost.BillingMode)
 			require.InDelta(t, 5*tt.price, cost.TotalCost, 1e-10)
 			require.InDelta(t, 10*tt.price, cost.ActualCost, 1e-10)

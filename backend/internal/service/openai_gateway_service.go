@@ -7937,9 +7937,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if standaloneSearch {
 		cost = &CostBreakdown{BillingMode: string(BillingModePerRequest)}
 	} else {
-		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier)
+		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier, account.IsGrok())
 		if err != nil {
-			if nativeSearch || input.grokVideoSettlementID != "" || !isUsagePricingUnavailableError(err) {
+			if nativeSearch || input.grokVideoSettlementID != "" || errors.Is(err, errGrokMediaPricingUnavailable) || !isUsagePricingUnavailableError(err) {
 				return err
 			}
 			logger.L().With(
@@ -8223,39 +8223,55 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	videoMultiplier float64,
 	tokens UsageTokens,
 	serviceTier string,
+	grokAccount bool,
 ) (*CostBreakdown, error) {
 	billingModel := firstUsageBillingModel(billingModels)
-	if isGrokVideoUsageResult(result, billingModels) {
+	strictMedia := isGrokMediaPricingModel(billingModel) || isGrokVideoUsageResult(result, billingModels) || (result != nil &&
+		(isGrokMediaPricingModel(result.UpstreamModel) || (grokAccount && (result.VideoCount > 0 || result.ImageCount > 0))))
+	if result != nil && result.VideoCount > 0 && strictMedia {
 		if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved == nil || resolved.Mode != BillingModeToken {
-			return s.calculateOpenAIVideoCost(ctx, billingModel, apiKey, result, videoMultiplier), nil
+			return s.calculateOpenAIVideoCost(ctx, billingModel, apiKey, result, videoMultiplier)
 		}
 	}
 	if result != nil && result.ImageCount > 0 {
 		// 分组开启按张计费且来自图片端点时强制按张（V03-T15，上游 fd998129e / aa1a1b11c）：
 		// 渠道 token 定价被跳过，按次/图片模式渠道价或分组图片价按实际张数结算。
-		if imageCountBillingApplies(apiKey, result.ImageEndpoint) {
-			return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
-		}
-		if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved != nil {
-			gid := apiKey.Group.ID
-			channelMultiplier := imageMultiplier
-			if resolved.Mode == BillingModeToken {
-				channelMultiplier = multiplier
+		if !imageCountBillingApplies(apiKey, result.ImageEndpoint) {
+			if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved != nil {
+				gid := apiKey.Group.ID
+				channelMultiplier := imageMultiplier
+				if resolved.Mode == BillingModeToken {
+					channelMultiplier = multiplier
+				}
+				cost, err := s.billingService.CalculateCostUnified(CostInput{
+					Ctx:                   ctx,
+					Model:                 billingModel,
+					GroupID:               &gid,
+					Tokens:                tokens,
+					RequestCount:          result.ImageCount,
+					SizeTier:              NormalizeImageBillingTierOrDefault(result.ImageSize),
+					RateMultiplier:        channelMultiplier,
+					ServiceTier:           serviceTier,
+					Resolver:              s.resolver,
+					Resolved:              resolved,
+					requireGrokMediaPrice: strictMedia,
+				})
+				if !errors.Is(err, errGrokMediaPricingUnavailable) {
+					return cost, err
+				}
 			}
-			return s.billingService.CalculateCostUnified(CostInput{
-				Ctx:            ctx,
-				Model:          billingModel,
-				GroupID:        &gid,
-				Tokens:         tokens,
-				RequestCount:   result.ImageCount,
-				SizeTier:       NormalizeImageBillingTierOrDefault(result.ImageSize),
-				RateMultiplier: channelMultiplier,
-				ServiceTier:    serviceTier,
-				Resolver:       s.resolver,
-				Resolved:       resolved,
-			})
 		}
-		return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
+		return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier, strictMedia)
+	}
+	if strictMedia {
+		// Never try another candidate (such as a text alias) when the media
+		// model lacks pricing. Explicitly configured token pricing still works.
+		if !isGrokMediaPricingModel(billingModel) {
+			if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved == nil || resolved.Mode != BillingModeToken {
+				return nil, fmt.Errorf("%w for model %s", errGrokMediaPricingUnavailable, billingModel)
+			}
+		}
+		return s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, billingModel, multiplier, tokens, serviceTier, true)
 	}
 	if len(billingModels) == 0 || billingModel == "" {
 		return nil, errors.New("openai usage billing model is empty")
@@ -8274,7 +8290,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 			if model == "" {
 				return nil, errors.New("openai auxiliary usage billing model is empty")
 			}
-			auxiliaryCost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, model, multiplier, usageTokensFromOpenAIUsage(auxiliary.Usage), "")
+			auxiliaryCost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, model, multiplier, usageTokensFromOpenAIUsage(auxiliary.Usage), "", false)
 			if err != nil {
 				if !isUsagePricingUnavailableError(err) {
 					return nil, fmt.Errorf("calculate auxiliary model %s cost: %w", model, err)
@@ -8310,7 +8326,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostCandidates(
 		if candidate == "" {
 			continue
 		}
-		cost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, candidate, multiplier, tokens, serviceTier)
+		cost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, candidate, multiplier, tokens, serviceTier, false)
 		if err == nil {
 			return cost, nil
 		}
@@ -8399,19 +8415,28 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCost(
 	multiplier float64,
 	tokens UsageTokens,
 	serviceTier string,
+	strictMedia bool,
 ) (*CostBreakdown, error) {
 	if (s.settingService == nil || s.settingService.IsSalesPricingResolverEnabled(ctx)) && s.resolver != nil && apiKey.Group != nil {
 		gid := apiKey.Group.ID
 		return s.billingService.CalculateCostUnified(CostInput{
-			Ctx:            ctx,
-			Model:          billingModel,
-			GroupID:        &gid,
-			Tokens:         tokens,
-			RequestCount:   1,
-			RateMultiplier: multiplier,
-			ServiceTier:    serviceTier,
-			Resolver:       s.resolver,
+			Ctx:                   ctx,
+			Model:                 billingModel,
+			GroupID:               &gid,
+			Tokens:                tokens,
+			RequestCount:          1,
+			RateMultiplier:        multiplier,
+			ServiceTier:           serviceTier,
+			Resolver:              s.resolver,
+			requireGrokMediaPrice: strictMedia,
 		})
+	}
+	if strictMedia {
+		pricing, err := s.billingService.GetModelPricing(billingModel)
+		if err != nil || !hasGrokMediaTokenPrice(pricing) {
+			return nil, fmt.Errorf("%w for token model %s", errGrokMediaPricingUnavailable, billingModel)
+		}
+		return s.billingService.computeTokenBreakdown(pricing, tokens, multiplier, serviceTier, LongContextPricingEnabledForGroup(apiKey.Group)), nil
 	}
 	return s.billingService.CalculateCostForGroup(billingModel, tokens, multiplier, serviceTier, apiKey.Group)
 }
@@ -8422,23 +8447,25 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 	apiKey *APIKey,
 	result *OpenAIForwardResult,
 	multiplier float64,
-) *CostBreakdown {
+	strictMedia bool,
+) (*CostBreakdown, error) {
 	sizeTier := NormalizeImageBillingTierOrDefault(result.ImageSize)
 	if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved != nil &&
 		(resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage) {
 		gid := apiKey.Group.ID
 		cost, err := s.billingService.CalculateCostUnified(CostInput{
-			Ctx:            ctx,
-			Model:          billingModel,
-			GroupID:        &gid,
-			RequestCount:   result.ImageCount,
-			SizeTier:       sizeTier,
-			RateMultiplier: multiplier,
-			Resolver:       s.resolver,
-			Resolved:       resolved,
+			Ctx:                   ctx,
+			Model:                 billingModel,
+			GroupID:               &gid,
+			RequestCount:          result.ImageCount,
+			SizeTier:              sizeTier,
+			RateMultiplier:        multiplier,
+			Resolver:              s.resolver,
+			Resolved:              resolved,
+			requireGrokMediaPrice: strictMedia,
 		})
 		if err == nil {
-			return cost
+			return cost, nil
 		}
 		logger.LegacyPrintf("service.openai_gateway", "Calculate image channel cost failed: %v", err)
 	}
@@ -8451,7 +8478,10 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 			Price4K: apiKey.Group.ImagePrice4K,
 		}
 	}
-	return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+	if strictMedia {
+		return s.billingService.strictGrokImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+	}
+	return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier), nil
 }
 
 func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
@@ -8460,7 +8490,7 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 	apiKey *APIKey,
 	result *OpenAIForwardResult,
 	multiplier float64,
-) *CostBreakdown {
+) (*CostBreakdown, error) {
 	videoCount := result.VideoCount
 	if videoCount <= 0 {
 		videoCount = 1
@@ -8469,7 +8499,7 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 	durationSeconds := NormalizeVideoBillingDurationSecondsOrDefault(result.VideoDurationSeconds)
 	groupConfig := videoPriceConfigFromAPIKey(apiKey)
 	if groupConfig.configuredVideoUnitPrice(billingModel, result.VideoResolution) != nil {
-		return s.billingService.CalculateVideoCost(billingModel, result.VideoResolution, videoCount, durationSeconds, groupConfig, multiplier)
+		return s.billingService.strictGrokVideoCost(billingModel, result.VideoResolution, videoCount, durationSeconds, groupConfig, multiplier)
 	}
 	if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved != nil &&
 		(resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage || resolved.Mode == BillingModePerSecond) {
@@ -8479,22 +8509,23 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 		}
 		gid := apiKey.Group.ID
 		cost, err := s.billingService.CalculateCostUnified(CostInput{
-			Ctx:            ctx,
-			Model:          billingModel,
-			GroupID:        &gid,
-			RequestCount:   requestCount,
-			SizeTier:       resolution,
-			RateMultiplier: multiplier,
-			Resolver:       s.resolver,
-			Resolved:       resolved,
+			Ctx:                   ctx,
+			Model:                 billingModel,
+			GroupID:               &gid,
+			RequestCount:          requestCount,
+			SizeTier:              resolution,
+			RateMultiplier:        multiplier,
+			Resolver:              s.resolver,
+			Resolved:              resolved,
+			requireGrokMediaPrice: true,
 		})
 		if err == nil {
 			cost.BillingMode = string(BillingModeVideo)
-			return cost
+			return cost, nil
 		}
 		logger.LegacyPrintf("service.openai_gateway", "Calculate video channel cost failed: %v", err)
 	}
-	return s.billingService.CalculateVideoCost(billingModel, result.VideoResolution, videoCount, durationSeconds, groupConfig, multiplier)
+	return s.billingService.strictGrokVideoCost(billingModel, result.VideoResolution, videoCount, durationSeconds, groupConfig, multiplier)
 }
 
 func (s *OpenAIGatewayService) resolveOpenAIChannelPricing(ctx context.Context, billingModel string, apiKey *APIKey) *ResolvedPricing {
