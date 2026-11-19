@@ -18,4 +18,24 @@ describe('usePersistedPageSize', () => {
 
     expect(getPersistedPageSize()).toBe(1000)
   })
+
+  it('uses runtime configuration over an unmarked preference on page load', () => {
+    localStorage.setItem('table-page-size', '50')
+    window.__APP_CONFIG__ = {
+      table_default_page_size: 100,
+      table_page_size_options: [20, 50, 100]
+    } as any
+
+    expect(getPersistedPageSize()).toBe(100)
+    window.__APP_CONFIG__.table_default_page_size = 20
+    expect(getPersistedPageSize()).toBe(20)
+    expect(localStorage.getItem('table-page-size')).toBe('50')
+  })
+
+  it('uses local storage when runtime configuration is absent, then the default', () => {
+    localStorage.setItem('table-page-size', '50')
+    expect(getPersistedPageSize()).toBe(50)
+    localStorage.removeItem('table-page-size')
+    expect(getPersistedPageSize()).toBe(20)
+  })
 })

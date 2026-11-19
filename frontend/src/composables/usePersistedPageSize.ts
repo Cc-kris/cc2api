@@ -5,6 +5,10 @@ const STORAGE_SOURCE_KEY = 'table-page-size-source'
 
 export function getPersistedPageSize(fallback = getConfiguredTableDefaultPageSize()): number {
   if (typeof window !== 'undefined') {
+    // Runtime policy wins even for stored values without the legacy source flag.
+    if (window.__APP_CONFIG__?.table_default_page_size !== undefined) {
+      return normalizeTablePageSize(getConfiguredTableDefaultPageSize())
+    }
     try {
       if (window.localStorage.getItem(STORAGE_SOURCE_KEY)) {
         window.localStorage.removeItem(STORAGE_KEY)
