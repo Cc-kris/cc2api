@@ -12,14 +12,37 @@ import (
 )
 
 func TestAntigravityAC143_ForwardUpstreamRecordsUnaryRequestIDWithoutEcho(t *testing.T) {
+	testAntigravityAC143ForwardUpstreamRequestID(t, false)
+}
+
+func TestAntigravityAC143_ForwardUpstreamRecordsStreamingRequestIDWithoutEcho(t *testing.T) {
+	testAntigravityAC143ForwardUpstreamRequestID(t, true)
+}
+
+func testAntigravityAC143ForwardUpstreamRequestID(t *testing.T, stream bool) {
+	t.Helper()
 	const (
 		model        = "claude-sonnet-4"
 		customHeader = "X-Fixture-Upstream-Id"
 		defaultID    = "fixture-default-id"
 		customID     = "fixture-custom-id"
-		request      = `{"model":"` + model + `","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`
-		response     = `{"type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":17,"output_tokens":8,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}`
+		requestStart = `{"model":"` + model + `","max_tokens":16,"messages":[{"role":"user","content":"hello"}]`
+		usageJSON    = `{"input_tokens":17,"output_tokens":8,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}`
 	)
+	request := requestStart + `}`
+	response := `{"type":"message","content":[{"type":"text","text":"ok"}],"usage":` + usageJSON + `}`
+	contentType := "application/json"
+	if stream {
+		request = requestStart + `,"stream":true}`
+		contentType = "text/event-stream"
+		response = "event: message_start\n" +
+			`data: {"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"` + model + `","content":[],"stop_reason":null,"usage":{"input_tokens":17,"output_tokens":0,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}` + "\n\n" +
+			"event: content_block_start\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+			"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n" +
+			"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n" +
+			"event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":` + usageJSON + `}` + "\n\n" +
+			"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
+	}
 	for _, tc := range []struct {
 		name, selectedHeader, customValue, wantID string
 	}{
@@ -32,7 +55,7 @@ func TestAntigravityAC143_ForwardUpstreamRecordsUnaryRequestIDWithoutEcho(t *tes
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/antigravity/v1/messages", strings.NewReader(request))
 			headers := make(http.Header)
-			headers.Set("Content-Type", "application/json")
+			headers.Set("Content-Type", contentType)
 			headers.Set("X-Request-Id", defaultID)
 			headers.Set(customHeader, tc.customValue)
 			upstream := &httpUpstreamRecorder{resp: &http.Response{
@@ -45,7 +68,7 @@ func TestAntigravityAC143_ForwardUpstreamRecordsUnaryRequestIDWithoutEcho(t *tes
 			if tc.selectedHeader != "" {
 				account.Extra = map[string]any{AccountExtraUpstreamRequestIDHeader: tc.selectedHeader}
 			}
-			svc := &AntigravityGatewayService{httpUpstream: upstream}
+			svc := &AntigravityGatewayService{httpUpstream: upstream, settingService: &SettingService{}}
 			ctx := c.Request.Context()
 			result, err := svc.ForwardUpstream(ctx, c, account, []byte(request))
 			require.NoError(t, err)
@@ -55,12 +78,16 @@ func TestAntigravityAC143_ForwardUpstreamRecordsUnaryRequestIDWithoutEcho(t *tes
 			require.Equal(t, "/v1/messages", upstream.requests[0].URL.Path)
 			require.Equal(t, defaultID, result.UpstreamHeaders.Get("X-Request-Id"))
 			require.Equal(t, tc.customValue, result.UpstreamHeaders.Get(customHeader))
-			require.False(t, result.Stream)
+			require.Equal(t, stream, result.Stream)
+			if stream {
+				require.NotNil(t, result.FirstTokenMs)
+				require.False(t, result.ClientDisconnect)
+			}
 			require.Equal(t, ClaudeUsage{InputTokens: 17, OutputTokens: 8, CacheReadInputTokens: 3, CacheCreationInputTokens: 2}, result.Usage)
 			client := rec.Result()
 			defer func() { _ = client.Body.Close() }()
 			require.Equal(t, http.StatusOK, client.StatusCode)
-			require.Equal(t, "application/json", client.Header.Get("Content-Type"))
+			require.Equal(t, contentType, client.Header.Get("Content-Type"))
 			require.Empty(t, client.Header.Values("X-Request-Id"))
 			require.Empty(t, client.Header.Values(customHeader))
 			require.Equal(t, response, rec.Body.String())
@@ -72,6 +99,7 @@ func TestAntigravityAC143_ForwardUpstreamRecordsUnaryRequestIDWithoutEcho(t *tes
 			}))
 			require.Equal(t, 1, usageRepo.calls)
 			require.NotNil(t, usageRepo.lastLog)
+			require.Equal(t, stream, usageRepo.lastLog.Stream)
 			require.Equal(t, 17, usageRepo.lastLog.InputTokens)
 			require.Equal(t, 8, usageRepo.lastLog.OutputTokens)
 			require.Equal(t, 3, usageRepo.lastLog.CacheReadTokens)
