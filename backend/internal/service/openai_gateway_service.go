@@ -3956,15 +3956,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 	if resp.StatusCode == 400 {
 		errBody, _ := s.readUpstreamErrorBodyWithError(resp)
-		if !isOpenAITransientProcessingError(resp.StatusCode, extractUpstreamErrorMessage(errBody), errBody) && !isOpenAIModelUnavailableError(errBody) {
-			upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(errBody))
+		rawMessage := extractUpstreamErrorMessage(errBody)
+		contextWindow := isOpenAIContextWindowErrorLocal(rawMessage, errBody)
+		if contextWindow || (!isOpenAITransientProcessingError(resp.StatusCode, rawMessage, errBody) && !isOpenAIModelUnavailableError(errBody)) {
+			upstreamMsg := sanitizeUpstreamErrorMessage(rawMessage)
 			setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
 				UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
 				Passthrough: true, Kind: "http_error", Message: upstreamMsg,
 			})
-			if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
+			if contextWindow && upstreamMsg != "" {
+				writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
+			} else if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
 				writeOpenAIUpstreamClientError(c, resp.StatusCode, errBody, upstreamMsg)
 			}
 			return nil, fmt.Errorf("upstream rejected request: %d", resp.StatusCode)
@@ -4297,6 +4301,10 @@ func writeSanitizedOpenAIPassthroughError(c *gin.Context, status int, headers ht
 			message = "Upstream service temporarily unavailable"
 		}
 	}
+	writeOpenAIPassthroughErrorEnvelope(c, downstream, headers, message)
+}
+
+func writeOpenAIPassthroughErrorEnvelope(c *gin.Context, downstream int, headers http.Header, message string) {
 	body, _ := json.Marshal(gin.H{"error": gin.H{"type": "upstream_error", "message": message}})
 	if writeOpenAICompactSSEBridge(c, downstream, body) {
 		return
@@ -4577,10 +4585,14 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
 }
 
 func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(c *gin.Context, resp *http.Response, account *Account, passthrough bool, terminalType string, payload []byte, message string) *UpstreamFailoverError {
-	if account == nil || IsResponseCommitted(c) {
+	if account == nil || openAIUnarySSEAlreadyCommitted(c) || isOpenAIContextWindowErrorLocal(message, payload) {
 		return nil
 	}
-	if !openAIStreamFailedEventShouldFailover(payload, message) {
+	shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
+	if terminalType == "error" {
+		shouldFailover = openAIUnarySSEBareErrorShouldFailover(payload, message)
+	}
+	if !shouldFailover {
 		return nil
 	}
 	var headers http.Header
@@ -5048,15 +5060,15 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 // preserving passthrough payloads, except compact-only model remapping may
 // rewrite model fields back to the original requested model.
 func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c *gin.Context, body []byte, originalModel string, mappedModel string, accounts ...*Account) (*openaiNonStreamingResultPassthrough, error) {
-	bodyText := string(body)
-	finalResponse, ok := extractCodexFinalResponse(bodyText)
-	if !ok {
-		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
-		if terminalOK {
-			finalResponse, ok = extractOpenAINonCompletedTerminalResponse(terminalType, terminalPayload)
-		}
+	if openAIUnarySSEAlreadyCommitted(c) {
+		return nil, fmt.Errorf("cannot convert OpenAI SSE after response commitment")
 	}
-
+	bodyText, terminal := inspectOpenAIUnarySSE(string(body))
+	if terminal.kind == "response.failed" || terminal.kind == "error" {
+		return nil, s.handleOpenAIUnarySSETerminalFailure(c, resp, firstOpenAIResponseAccount(accounts), true, terminal)
+	}
+	finalResponse := terminal.response
+	ok := finalResponse != nil
 	usage := &OpenAIUsage{}
 	if ok {
 		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse); parsed {
@@ -5086,17 +5098,6 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		body = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)
 		body = ensureOpenAIResponseObjectCreatedAt(body)
 	} else {
-		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
-		if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
-			msg := extractOpenAISSEErrorMessage(terminalPayload)
-			if msg == "" {
-				msg = "Upstream compact response failed"
-			}
-			if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, firstOpenAIResponseAccount(accounts), true, terminalType, terminalPayload, msg); failoverErr != nil {
-				return nil, failoverErr
-			}
-			return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
-		}
 		usage = s.parseSSEUsageFromBody(bodyText)
 		if originalModel != "" && mappedModel != "" && originalModel != mappedModel {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)
@@ -6806,16 +6807,16 @@ func bodyHasSSEFraming(body []byte) bool {
 }
 
 func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Context, body []byte, originalModel, mappedModel string, accounts ...*Account) (*openaiNonStreamingResult, error) {
-	bodyText := string(body)
-	grokSearchCounterFromContext(c).observeSSE(bodyText)
-	finalResponse, ok := extractCodexFinalResponse(bodyText)
-	if !ok {
-		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
-		if terminalOK {
-			finalResponse, ok = extractOpenAINonCompletedTerminalResponse(terminalType, terminalPayload)
-		}
+	if openAIUnarySSEAlreadyCommitted(c) {
+		return nil, fmt.Errorf("cannot convert OpenAI SSE after response commitment")
 	}
-
+	bodyText, terminal := inspectOpenAIUnarySSE(string(body))
+	if terminal.kind == "response.failed" || terminal.kind == "error" {
+		return nil, s.handleOpenAIUnarySSETerminalFailure(c, resp, firstOpenAIResponseAccount(accounts), false, terminal)
+	}
+	grokSearchCounterFromContext(c).observeSSE(bodyText)
+	finalResponse := terminal.response
+	ok := finalResponse != nil
 	usage := &OpenAIUsage{}
 	if ok {
 		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse); parsed {
@@ -6850,17 +6851,6 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		restoredBody = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)
 		body = ensureOpenAIResponseObjectCreatedAt(restoredBody)
 	} else {
-		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
-		if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
-			msg := extractOpenAISSEErrorMessage(terminalPayload)
-			if msg == "" {
-				msg = "Upstream compact response failed"
-			}
-			if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, firstOpenAIResponseAccount(accounts), false, terminalType, terminalPayload, msg); failoverErr != nil {
-				return nil, failoverErr
-			}
-			return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
-		}
 		usage = s.parseSSEUsageFromBody(bodyText)
 		if originalModel != mappedModel {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)
@@ -6897,26 +6887,6 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	}, nil
 }
 
-func extractOpenAISSETerminalEvent(body string) (string, []byte, bool) {
-	var terminalType string
-	var terminalPayload []byte
-	forEachOpenAISSEDataPayload(body, func(data []byte) {
-		if terminalPayload != nil {
-			return
-		}
-		eventType := strings.TrimSpace(gjson.GetBytes(data, "type").String())
-		switch eventType {
-		case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
-			terminalType = eventType
-			terminalPayload = append([]byte(nil), data...)
-		}
-	})
-	if terminalPayload != nil {
-		return terminalType, terminalPayload, true
-	}
-	return "", nil, false
-}
-
 func extractOpenAISSEErrorMessage(payload []byte) string {
 	if len(payload) == 0 {
 		return ""
@@ -6944,19 +6914,6 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 		},
 	})
 	return fmt.Errorf("non-streaming openai protocol error: %s", message)
-}
-
-func extractOpenAINonCompletedTerminalResponse(terminalType string, payload []byte) ([]byte, bool) {
-	switch terminalType {
-	case "response.incomplete", "response.cancelled", "response.canceled":
-	default:
-		return nil, false
-	}
-	response := gjson.GetBytes(payload, "response")
-	if response.Exists() && response.IsObject() {
-		return []byte(response.Raw), true
-	}
-	return nil, false
 }
 
 func extractCodexFinalResponse(body string) ([]byte, bool) {

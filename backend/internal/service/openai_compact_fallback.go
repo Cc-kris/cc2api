@@ -73,6 +73,11 @@ func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Accoun
 }
 
 func isOpenAIContextWindowErrorLocal(message string, body []byte) bool {
+	for _, field := range []string{"error.code", "response.error.code", "code"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, field).String()), "context_length_exceeded") {
+			return true
+		}
+	}
 	text := strings.ToLower(strings.TrimSpace(message) + " " + strings.TrimSpace(string(body)))
 	return strings.Contains(text, "context length") || strings.Contains(text, "context window") || strings.Contains(text, "maximum context")
 }
