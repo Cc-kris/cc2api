@@ -8,6 +8,7 @@ package service
 import (
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"golang.org/x/net/http/httpguts"
@@ -53,6 +54,9 @@ func usageUpstreamRequestIDPtr(account *Account, h http.Header, wsMode bool) *st
 	if id == "" {
 		return nil
 	}
+	if !utf8.ValidString(id) {
+		return nil
+	}
 	for _, r := range id {
 		if r < 0x20 || r == 0x7f {
 			return nil
@@ -62,6 +66,9 @@ func usageUpstreamRequestIDPtr(account *Account, h http.Header, wsMode bool) *st
 		id = id[:maxUsageUpstreamRequestIDLen]
 		for len(id) > 0 && !utf8ValidTail(id) {
 			id = id[:len(id)-1]
+		}
+		if id == "" {
+			return nil
 		}
 	}
 	return &id
