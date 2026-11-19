@@ -441,7 +441,12 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	defer releaseUpstreamCtx()
-	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, endpoint.httpMethod(), targetURL, bodyReader)
+	if endpoint == GrokMediaEndpointVideoStatus {
+		lookupCtx, cancel := grokVideoDownloadContext(ctx)
+		defer cancel()
+		upstreamCtx = lookupCtx
+	}
+	upstreamReq, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(upstreamCtx), endpoint.httpMethod(), targetURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -474,6 +479,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 
 	requestIDHeader := firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id"))
 	requestModel := requestInfo.Model
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("grok media upstream redirect is not allowed")
+	}
 	if resp.StatusCode >= 400 {
 		return s.handleGrokMediaErrorResponse(ctx, resp, c, account, requestIDHeader, requestModel)
 	}
@@ -495,12 +503,20 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	}
 	completed := false
 	if endpoint == GrokMediaEndpointVideoStatus {
-		completed = resp.StatusCode >= 200 && resp.StatusCode < 300 && grokVideoTaskCompleted(respBody, requestID, false)
-		respBody = rewriteGrokMediaVideoContentURLs(
-			respBody,
-			requestID,
-			grokMediaContentProxyURL(c, requestID),
-		)
+		signedURL, relay, err := validateGrokVideoContentLocator(respBody, requestID, targetURL+"/content")
+		if err != nil {
+			return nil, err
+		}
+		resp.Header.Set("Content-Type", "application/json")
+		if signedURL != "" || relay {
+			completed = resp.StatusCode >= 200 && resp.StatusCode < 300 && grokVideoTaskCompleted(respBody, requestID, true)
+			if localURL := grokMediaContentProxyURL(c, requestID); localURL != "" {
+				respBody, err = sjson.SetBytes(respBody, "video.url", localURL)
+				if err != nil {
+					return nil, fmt.Errorf("rewrite grok media status content URL: %w", err)
+				}
+			}
+		}
 	}
 	usage := grokMediaUsageFromResponse(endpoint, requestInfo, respBody)
 	if endpoint.IsVideoCreationRequest() && strings.TrimSpace(usage.ResponseID) == "" {
@@ -563,14 +579,9 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		return nil, err
 	}
 
-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	defer releaseUpstreamCtx()
-	statusReq, err := http.NewRequestWithContext(
-		WithHTTPUpstreamRedirectsDisabled(upstreamCtx),
-		http.MethodGet,
-		statusURL,
-		nil,
-	)
+	upstreamCtx, stop := grokVideoDownloadContext(ctx)
+	defer stop()
+	statusReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodGet, statusURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -607,18 +618,15 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		return nil, err
 	}
 
-	contentURL, err := grokMediaSignedVideoContentURL(statusBody, requestID)
+	relayURL := statusURL + "/content"
+	contentURL, _, err := validateGrokVideoContentLocator(statusBody, requestID, relayURL)
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		return nil, err
 	}
 	signedContent := contentURL != ""
 	if !signedContent {
-		contentURL, err = buildGrokMediaURL(account, s.cfg, GrokMediaEndpointVideoContent, requestID)
-		if err != nil {
-			SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
-			return nil, err
-		}
+		contentURL = relayURL
 	}
 
 	contentReq, err := http.NewRequestWithContext(
@@ -648,6 +656,9 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	contentResp, err := s.httpUpstream.Do(contentReq, proxyURL, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
+		if signedContent {
+			return nil, fmt.Errorf("grok video download failed")
+		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	defer func() { _ = contentResp.Body.Close() }()
@@ -656,19 +667,28 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		return nil, fmt.Errorf("grok media signed content redirect is not allowed")
 	}
 	if contentResp.StatusCode >= 400 && contentResp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		if signedContent {
+			return nil, fmt.Errorf("grok video download returned status %d", contentResp.StatusCode)
+		}
 		return s.handleGrokMediaErrorResponse(ctx, contentResp, c, account, contentRequestID, "")
 	}
 
-	s.updateGrokUsageFromResponse(ctx, account, contentResp.Header, contentResp.StatusCode)
+	if !signedContent {
+		s.updateGrokUsageFromResponse(ctx, account, contentResp.Header, contentResp.StatusCode)
+	}
 	written, err := writeGrokMediaContentResponse(c, contentResp)
 	if err != nil {
+		if signedContent && !errors.Is(err, errGrokVideoContentTooLarge) {
+			return nil, fmt.Errorf("grok video download failed")
+		}
 		return nil, err
 	}
 	completed := false
 	if written > 0 && statusResp.StatusCode >= 200 && statusResp.StatusCode < 300 &&
 		(contentResp.StatusCode == http.StatusOK || contentResp.StatusCode == http.StatusPartialContent) {
-		mediaType, _, _ := mime.ParseMediaType(c.Writer.Header().Get("Content-Type"))
-		deliveredVideo := strings.HasPrefix(mediaType, "video/") || mediaType == "application/octet-stream"
+		upstreamType := contentResp.Header.Get("Content-Type")
+		mediaType, _, _ := mime.ParseMediaType(upstreamType)
+		deliveredVideo := strings.HasPrefix(mediaType, "video/") || mediaType == "application/octet-stream" || mediaType == "multipart/byteranges" || upstreamType == ""
 		completed = deliveredVideo && grokVideoTaskCompleted(statusBody, requestID, true)
 	}
 	return &OpenAIForwardResult{
@@ -677,27 +697,6 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		Duration:           time.Since(startTime),
 		grokVideoCompleted: completed,
 	}, nil
-}
-
-func grokMediaSignedVideoContentURL(body []byte, requestID string) (string, error) {
-	rawURL := strings.TrimSpace(gjson.GetBytes(body, "video.url").String())
-	if rawURL == "" {
-		return "", nil
-	}
-	// An upstream Sub2API rewrites protected content URLs to its own proxy
-	// endpoint. Treat that as an authenticated relay path, not as a signed URL;
-	// the caller will rebuild it against the configured account base URL and
-	// attach the upstream API key.
-	if isGrokMediaVideoContentURL(rawURL, requestID) {
-		return "", nil
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || !strings.EqualFold(parsed.Scheme, "https") ||
-		!strings.EqualFold(parsed.Hostname(), "vidgen.x.ai") ||
-		(parsed.Port() != "" && parsed.Port() != "443") || parsed.User != nil {
-		return "", fmt.Errorf("grok media status returned an unsupported video content URL")
-	}
-	return parsed.String(), nil
 }
 
 func isGrokCLIProxyTarget(rawURL string) bool {
@@ -1070,6 +1069,15 @@ func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) (int64, 
 	if c == nil || resp == nil || resp.Body == nil {
 		return 0, fmt.Errorf("grok media content response is incomplete")
 	}
+	length := resp.ContentLength
+	if value := strings.TrimSpace(resp.Header.Get("Content-Length")); value != "" {
+		if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
+			length = parsed
+		}
+	}
+	if length > grokVideoContentMaxBytes {
+		return 0, errGrokVideoContentTooLarge
+	}
 
 	for _, name := range []string{
 		"Content-Type",
@@ -1085,110 +1093,18 @@ func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) (int64, 
 	if strings.TrimSpace(c.Writer.Header().Get("Content-Length")) == "" && resp.ContentLength >= 0 {
 		c.Header("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
 	}
-	if strings.TrimSpace(c.Writer.Header().Get("Content-Type")) == "" {
-		c.Header("Content-Type", "application/octet-stream")
+	mediaType, _, _ := mime.ParseMediaType(c.Writer.Header().Get("Content-Type"))
+	if mediaType != "application/octet-stream" && mediaType != "multipart/byteranges" && !strings.HasPrefix(mediaType, "video/") {
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			c.Header("Content-Type", "text/plain; charset=utf-8")
+		} else {
+			c.Header("Content-Type", "application/octet-stream")
+		}
 	}
+	c.Header("X-Content-Type-Options", "nosniff")
 	c.Status(resp.StatusCode)
 	MarkResponseCommitted(c)
-	return io.Copy(c.Writer, resp.Body)
-}
-
-func rewriteGrokMediaVideoContentURLs(body []byte, requestID, proxyURL string) []byte {
-	if len(body) == 0 || strings.TrimSpace(requestID) == "" || strings.TrimSpace(proxyURL) == "" || !gjson.ValidBytes(body) {
-		return body
-	}
-
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return body
-	}
-	changed := rewriteGrokMediaKnownVideoURL(&value, proxyURL)
-	if rewriteGrokMediaVideoContentURLValue(&value, requestID, proxyURL) {
-		changed = true
-	}
-	if !changed {
-		return body
-	}
-	rewritten, err := json.Marshal(value)
-	if err != nil {
-		return body
-	}
-	return rewritten
-}
-
-func rewriteGrokMediaKnownVideoURL(value *any, proxyURL string) bool {
-	if value == nil {
-		return false
-	}
-	root, ok := (*value).(map[string]any)
-	if !ok {
-		return false
-	}
-	video, ok := root["video"].(map[string]any)
-	if !ok {
-		return false
-	}
-	rawURL, ok := video["url"].(string)
-	if !ok || strings.TrimSpace(rawURL) == "" {
-		return false
-	}
-	video["url"] = proxyURL
-	return true
-}
-
-func rewriteGrokMediaVideoContentURLValue(value *any, requestID, proxyURL string) bool {
-	if value == nil {
-		return false
-	}
-	switch typed := (*value).(type) {
-	case map[string]any:
-		changed := false
-		for key, child := range typed {
-			childValue := child
-			if rewriteGrokMediaVideoContentURLValue(&childValue, requestID, proxyURL) {
-				typed[key] = childValue
-				changed = true
-			}
-		}
-		return changed
-	case []any:
-		changed := false
-		for index, child := range typed {
-			childValue := child
-			if rewriteGrokMediaVideoContentURLValue(&childValue, requestID, proxyURL) {
-				typed[index] = childValue
-				changed = true
-			}
-		}
-		return changed
-	case string:
-		if isGrokMediaVideoContentURL(typed, requestID) {
-			*value = proxyURL
-			return true
-		}
-	}
-	return false
-}
-
-func isGrokMediaVideoContentURL(rawURL, requestID string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Path == "" {
-		return false
-	}
-	segments := strings.Split(strings.Trim(parsed.EscapedPath(), "/"), "/")
-	if len(segments) < 3 {
-		return false
-	}
-	requestID = strings.Trim(requestID, "/")
-	decodedID, err := url.PathUnescape(segments[len(segments)-2])
-	if err != nil {
-		return false
-	}
-	return segments[len(segments)-3] == "videos" &&
-		decodedID == requestID &&
-		segments[len(segments)-1] == "content"
+	return copyGrokVideoContent(c.Writer, resp.Body, grokVideoContentMaxBytes)
 }
 
 func grokMediaContentProxyURL(c *gin.Context, requestID string) string {

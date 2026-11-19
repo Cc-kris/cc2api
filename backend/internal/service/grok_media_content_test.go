@@ -257,7 +257,7 @@ func TestForwardGrokMediaContentFollowsAuthenticatedSub2APIRelay(t *testing.T) {
 func TestForwardGrokMediaContentRejectsUntrustedSignedURL(t *testing.T) {
 	upstream := &grokMediaContentUpstreamStub{
 		responses: []*http.Response{
-			grokMediaContentStatusResponse(`{"status":"done","video":{"url":"http://169.` + `254.169.254/latest/meta-data"}}`),
+			grokMediaContentStatusResponse(`{"status":"done","video":{"url":"https://other-relay.example/v1/videos/task-1/content"}}`),
 		},
 	}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
@@ -280,23 +280,23 @@ func TestGrokMediaSignedVideoContentURLRejectsDeceptiveOrigins(t *testing.T) {
 		"http://vidgen.x.ai/video.mp4",
 	} {
 		t.Run(rawURL, func(t *testing.T) {
-			_, err := grokMediaSignedVideoContentURL([]byte(`{"video":{"url":"`+rawURL+`"}}`), "task-1")
+			_, _, err := validateGrokVideoContentLocator([]byte(`{"video":{"url":"`+rawURL+`"}}`), "task-1", "https://relay.example/v1/videos/task-1/content")
 			require.ErrorContains(t, err, "unsupported video content URL")
 		})
 	}
 }
 
 func TestGrokMediaSignedVideoContentURLRejectsDifferentRelayTask(t *testing.T) {
-	_, err := grokMediaSignedVideoContentURL(
+	_, _, err := validateGrokVideoContentLocator(
 		[]byte(`{"video":{"url":"/v1/videos/task-2/content"}}`),
-		"task-1",
+		"task-1", "https://relay.example/v1/videos/task-1/content",
 	)
 
 	require.ErrorContains(t, err, "unsupported video content URL")
 }
 
 func TestForwardGrokVideoStatusRewritesOnlyProtectedContentURL(t *testing.T) {
-	statusBody := `{"id":"task-1","status":"completed","url":"https://relay.example/v1/videos/task-1/content","download_url":"/v1/videos/task-1/content","video_url":"https://vidgen.x.ai/task-1.mp4","counter":9007199254740993}`
+	statusBody := `{"id":"task-1","status":"completed","video":{"url":"https://vidgen.x.ai/task-1.mp4?token=fixture","duration":8},"url":"https://relay.example/v1/videos/task-1/content","download_url":"/v1/videos/task-1/content","counter":9007199254740993}`
 	upstream := &grokMediaContentUpstreamStub{
 		response: &http.Response{
 			StatusCode: http.StatusOK,
@@ -317,28 +317,23 @@ func TestForwardGrokVideoStatusRewritesOnlyProtectedContentURL(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, recorder.Code)
-	require.Equal(t, "/v1/videos/task-1/content", gjson.Get(recorder.Body.String(), "url").String())
+	require.Equal(t, "/v1/videos/task-1/content", gjson.Get(recorder.Body.String(), "video.url").String())
+	require.EqualValues(t, 8, gjson.Get(recorder.Body.String(), "video.duration").Int())
+	require.Equal(t, "https://relay.example/v1/videos/task-1/content", gjson.Get(recorder.Body.String(), "url").String())
 	require.Equal(t, "/v1/videos/task-1/content", gjson.Get(recorder.Body.String(), "download_url").String())
-	require.Equal(t, "https://vidgen.x.ai/task-1.mp4", gjson.Get(recorder.Body.String(), "video_url").String())
 	require.Equal(t, "9007199254740993", gjson.Get(recorder.Body.String(), "counter").String())
 	require.NotContains(t, recorder.Body.String(), "malicious.invalid")
 }
 
-func TestRewriteGrokMediaVideoContentURLsPreservesOtherIDsAndHandlesNestedEscapedID(t *testing.T) {
-	body := []byte(`{"nested":[{"url":"https://relay.example/v1/videos/task%2Fone/content"},{"url":"https://relay.example/v1/videos/task-two/content"}]}`)
+func TestGrokVideoContentEnforcesStreamLimit(t *testing.T) {
+	var dst strings.Builder
+	n, err := copyGrokVideoContent(&dst, strings.NewReader("sample"), 3)
+	require.ErrorIs(t, err, errGrokVideoContentTooLarge)
+	require.EqualValues(t, 3, n)
+	require.Equal(t, "sam", dst.String())
 
-	rewritten := rewriteGrokMediaVideoContentURLs(body, "task/one", "/v1/videos/task%2Fone/content")
-
-	require.Equal(t, "/v1/videos/task%2Fone/content", gjson.GetBytes(rewritten, "nested.0.url").String())
-	require.Equal(t, "https://relay.example/v1/videos/task-two/content", gjson.GetBytes(rewritten, "nested.1.url").String())
-}
-
-func TestRewriteGrokMediaVideoContentURLsRewritesSignedVideoURL(t *testing.T) {
-	body := []byte(`{"status":"done","video":{"url":"https://vidgen.x.ai/signed-token/xai-video-request-1.mp4","duration":8}}`)
-
-	rewritten := rewriteGrokMediaVideoContentURLs(body, "request-1", "/v1/videos/request-1/content")
-
-	require.Equal(t, "/v1/videos/request-1/content", gjson.GetBytes(rewritten, "video.url").String())
-	require.Equal(t, "8", gjson.GetBytes(rewritten, "video.duration").String())
-	require.Equal(t, "done", gjson.GetBytes(rewritten, "status").String())
+	dst.Reset()
+	n, err = copyGrokVideoContent(&dst, strings.NewReader("sam"), 3)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, n)
 }

@@ -23,7 +23,9 @@ func TestGrokVideoCompletionRequiresDeliverableMatchingStatus(t *testing.T) {
 		{"unsupported content host", `{"status":"done","video":{"url":"https://example.test/fixture.mp4"}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := &OpenAIForwardResult{grokVideoCompleted: grokVideoTaskCompleted([]byte(tc.body), "task-1", false)}
+			body := []byte(tc.body)
+			url, relay, err := validateGrokVideoContentLocator(body, "task-1", "")
+			result := &OpenAIForwardResult{grokVideoCompleted: grokVideoTaskCompleted(body, "task-1", err == nil && (url != "" || relay))}
 			pending := &GrokVideoTaskBinding{Billing: &GrokVideoBillingSnapshot{}}
 			require.Equal(t, tc.want, pending.NeedsSettlement(result))
 			require.False(t, (&GrokVideoTaskBinding{}).NeedsSettlement(result), "legacy task must not settle")

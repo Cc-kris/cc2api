@@ -115,10 +115,10 @@ func (s *OpenAIGatewayService) SelectGrokMediaVideoTaskAccount(ctx context.Conte
 	}}, decision, nil
 }
 
-// grokVideoTaskCompleted checks for a matching terminal status and either a
-// deliverable URL or a successful download from the bound account's content endpoint.
-func grokVideoTaskCompleted(statusBody []byte, requestID string, contentDelivered bool) bool {
-	if !gjson.ValidBytes(statusBody) {
+// grokVideoTaskCompleted requires a matching terminal status and a validated
+// locator or a media download already delivered from the bound account.
+func grokVideoTaskCompleted(statusBody []byte, requestID string, deliverable bool) bool {
+	if !deliverable || !gjson.ValidBytes(statusBody) {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(statusBody, "status").String())) {
@@ -129,16 +129,7 @@ func grokVideoTaskCompleted(statusBody []byte, requestID string, contentDelivere
 	if responseID := extractGrokMediaVideoRequestID(statusBody); responseID != "" && responseID != requestID {
 		return false
 	}
-	if contentDelivered {
-		return true
-	}
-	content := gjson.GetBytes(statusBody, "video.url")
-	if content.Type != gjson.String {
-		return false
-	}
-	// Use the existing content path's URL rules, including a relay's protected URL.
-	signedURL, err := grokMediaSignedVideoContentURL(statusBody, requestID)
-	return err == nil && (signedURL != "" || isGrokMediaVideoContentURL(content.String(), requestID))
+	return true
 }
 
 // NeedsSettlement reports whether a lookup observed deliverable completion for
