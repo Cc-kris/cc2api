@@ -39,3 +39,10 @@ func hasDuplicateJSONObjectKeys(object gjson.Result) bool {
 	})
 	return duplicate
 }
+
+func parseRawJSONView(raw []byte) gjson.Result {
+	if len(raw) == 0 {
+		return gjson.Result{}
+	}
+	return gjson.ParseBytes(raw)
+}

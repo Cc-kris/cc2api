@@ -472,6 +472,11 @@ func isOpenAIImageGenerationModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-image-") || isGrokImageGenerationModel(model)
 }
 
+func isGrokImageGenerationModel(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return model == "grok-imagine" || model == "grok-imagine-edit" || strings.HasPrefix(model, "grok-imagine-image")
+}
+
 // validateOpenAIImagesModel only rejects an empty model name.
 //
 // Earlier versions required a gpt-image-*/grok-imagine prefix here, which made
