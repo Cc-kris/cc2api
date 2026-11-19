@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
+
+const fetchUpstreamModels = vi.hoisted(() => vi.fn())
 
 const { updateAccountMock, checkMixedChannelRiskMock, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
@@ -28,7 +30,8 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
       update: updateAccountMock,
-      checkMixedChannelRisk: checkMixedChannelRiskMock
+      checkMixedChannelRisk: checkMixedChannelRiskMock,
+      fetchUpstreamModels
     },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
@@ -121,7 +124,75 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     authIsSimpleMode.value = true
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset()
+    fetchUpstreamModels.mockReset()
     checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+  })
+
+  it('keeps mapping and whitelist drafts mounted across mode switches and same-account refreshes', async () => {
+    const account = { ...buildGrokOAuthAccount({ model_mapping: { Alias: 'saved-target' } }), updated_at: '2026-11-19T12:00:00Z' }
+    const wrapper = mountModal(account)
+    const row = () => wrapper.get('[data-testid=grok-mapping-row]')
+    const target = () => row().findAll<HTMLInputElement>('input')[1]
+    const originalId = target().attributes('id')
+    const selector = wrapper.get('model-whitelist-selector-stub').element
+    await target().setValue('draft-target')
+    await wrapper.get('[data-testid=grok-mode-whitelist]').trigger('click')
+    expect(wrapper.get('[data-testid=grok-mode-whitelist]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('model-whitelist-selector-stub').element).toBe(selector)
+    await wrapper.setProps({ account: { ...account, updated_at: '2026-11-19T12:01:00Z' } })
+    await wrapper.get('[data-testid=grok-mode-mapping]').trigger('click')
+    expect(target().element.value).toBe('draft-target')
+    expect(target().attributes('id')).toBe(originalId)
+    await wrapper.setProps({ account: { ...account, id: 6, credentials: { model_mapping: { Other: 'other-target' } } } })
+    expect(target().element.value).toBe('other-target')
+    wrapper.unmount()
+  })
+
+  it('drops stale import replies and adds only new model IDs to the current draft', async () => {
+    const account = { ...buildGrokOAuthAccount({ model_mapping: { Alias: 'saved-target' } }), updated_at: '2026-11-19T12:00:00Z' }
+    let finishOld!: (value: Array<{ id: string }>) => void
+    let finishNew!: (value: Array<{ id: string }>) => void
+    fetchUpstreamModels.mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNew = resolve }))
+    const wrapper = mountModal(account)
+    const importButton = wrapper.get('[data-testid=grok-add-upstream-mappings]')
+    await importButton.trigger('click')
+    await importButton.trigger('click')
+    expect(fetchUpstreamModels).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ account: { ...account, updated_at: '2026-11-19T12:01:00Z' } })
+    await importButton.trigger('click')
+    expect(fetchUpstreamModels).toHaveBeenCalledTimes(2)
+    const target = wrapper.get('[data-testid=grok-mapping-row]').findAll<HTMLInputElement>('input')[1]
+    await target.setValue('new-draft-target')
+    finishOld([{ id: 'stale-model' }])
+    await flushPromises()
+    expect(importButton.attributes('aria-disabled')).toBe('true')
+    finishNew([{ id: 'Alias' }, { id: 'new-model' }, { id: 'new-model' }])
+    await flushPromises()
+    expect(wrapper.findAll<HTMLInputElement>('[data-testid=grok-mapping-row] input').map(input => input.element.value))
+      .toEqual(['Alias', 'new-draft-target', 'new-model', 'new-model'])
+    expect(importButton.attributes('aria-disabled')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it('uses unique stable field names for duplicate draft rows and restores focus after deletion', async () => {
+    const wrapper = mountModal(buildGrokOAuthAccount({ model_mapping: { Alias: 'saved-target' } }))
+    document.body.append(wrapper.element)
+    const add = wrapper.get('[data-testid=grok-add-mapping]')
+    await add.trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.findAll('[data-testid=grok-mapping-row] input')[2].element)
+    await add.trigger('click')
+    await flushPromises()
+    const fields = wrapper.findAll('[data-testid=grok-mapping-row] input')
+    expect(new Set(fields.map(field => field.attributes('id'))).size).toBe(6)
+    expect(document.activeElement).toBe(fields[4].element)
+    await wrapper.findAll('[data-testid=grok-remove-mapping]')[1].trigger('click')
+    await flushPromises()
+    const remaining = wrapper.findAll('[data-testid=grok-mapping-row] input')
+    expect(document.activeElement).toBe(remaining[2].element)
+    expect(remaining[2].attributes('id')).toBe(fields[4].attributes('id'))
+    wrapper.unmount()
   })
 
   it('enabling the custom base URL toggle and saving persists base_url', async () => {

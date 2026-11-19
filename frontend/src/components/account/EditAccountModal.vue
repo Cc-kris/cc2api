@@ -88,6 +88,17 @@
         :account-id="account.id"
       />
 
+      <GrokModelRestrictionEditor
+        v-if="show && account.platform === 'grok' && ['apikey', 'oauth', 'setup-token'].includes(account.type)"
+        :key="`${account.id}-${account.type}`"
+        v-model:mode="modelRestrictionMode"
+        v-model:allowed="allowedModels"
+        v-model:rows="modelMappings"
+        :account-id="account.id"
+        :request-version="grokMappingRequestVersion"
+        :presets="presetMappings"
+      />
+
       <!-- API Key fields (only for apikey type) -->
       <div v-if="account.type === 'apikey'" class="space-y-4">
         <div>
@@ -183,7 +194,7 @@
         </div>
 
         <!-- Model Restriction Section (不适用于 Antigravity) -->
-        <div v-if="account.platform !== 'antigravity'" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div v-if="account.platform !== 'antigravity' && account.platform !== 'grok'" class="border-t border-gray-200 pt-4 dark:border-dark-600">
           <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
 
           <div
@@ -664,7 +675,7 @@
 
       <!-- OAuth/Setup Token Model Mapping (OAuth/SetupToken 类型没有 apikey 容器，需要独立的模型映射区域) -->
       <div
-        v-if="account.platform !== 'antigravity' && (account.type === 'oauth' || account.type === 'setup-token')"
+        v-if="account.platform !== 'antigravity' && account.platform !== 'grok' && (account.type === 'oauth' || account.type === 'setup-token')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
@@ -2564,6 +2575,7 @@ import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
+import GrokModelRestrictionEditor from '@/components/account/GrokModelRestrictionEditor.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
@@ -2678,6 +2690,10 @@ const isBedrockAPIKeyMode = computed(() =>
 const modelMappings = ref<ModelMapping[]>([])
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
+const grokMappingRequestVersion = ref(0)
+let grokMappingBaseline = ''
+let grokMappingUpdatedAt = NaN
+const grokMappingSignature = () => JSON.stringify([modelRestrictionMode.value, allowedModels.value, modelMappings.value])
 const allowedModels = ref<string[]>([])
 const DEFAULT_POOL_MODE_RETRY_COUNT = 2
 const MAX_POOL_MODE_RETRY_COUNT = 10
@@ -3400,7 +3416,28 @@ watch(
     if (!wasShow || newAccount !== previousAccount) {
       teamWorkspaceStatus.value = null
       teamWorkspaceStatusError.value = false
+      const sameGrok = wasShow && newAccount.platform === 'grok' && previousAccount?.platform === 'grok'
+        && newAccount.id === previousAccount.id && newAccount.type === previousAccount.type
+      const draft = sameGrok ? {
+        mode: modelRestrictionMode.value,
+        allowed: allowedModels.value,
+        mappings: modelMappings.value,
+        signature: grokMappingSignature(),
+      } : null
+      const updatedAt = Date.parse(newAccount.updated_at)
+      const stale = sameGrok && Number.isFinite(updatedAt) && updatedAt < grokMappingUpdatedAt
+      if (newAccount.platform === 'grok') ++grokMappingRequestVersion.value
       syncFormFromAccount(newAccount)
+      if (newAccount.platform === 'grok') {
+        const hydrated = grokMappingSignature()
+        if (draft && (stale || draft.signature === hydrated || draft.signature !== grokMappingBaseline)) {
+          modelRestrictionMode.value = draft.mode
+          allowedModels.value = draft.allowed
+          modelMappings.value = draft.mappings
+        }
+        if (!stale) grokMappingBaseline = hydrated
+        if (!sameGrok || (!stale && Number.isFinite(updatedAt))) grokMappingUpdatedAt = updatedAt
+      }
       loadTLSProfiles()
       loadTeamWorkspaceStatus()
     }

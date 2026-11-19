@@ -2,40 +2,47 @@
   <div>
     <!-- Multi-select Dropdown -->
     <div class="relative mb-3">
-      <div
-        @click="toggleDropdown"
-        class="cursor-pointer rounded-lg border border-gray-300 bg-white px-3 py-2 dark:border-dark-500 dark:bg-dark-700"
-      >
+      <div class="min-w-0 rounded-lg border border-gray-300 bg-white px-3 py-2 dark:border-dark-500 dark:bg-dark-700">
         <div class="grid grid-cols-2 gap-1.5">
           <span
             v-for="model in modelValue"
             :key="model"
-            class="inline-flex items-center justify-between gap-1 rounded bg-gray-100 px-2 py-1 text-xs text-gray-700 dark:bg-dark-600 dark:text-gray-300"
+            class="inline-flex min-w-0 items-center justify-between gap-1 rounded bg-gray-100 px-2 py-1 text-xs text-gray-700 dark:bg-dark-600 dark:text-gray-300"
           >
-            <span class="flex items-center gap-1 truncate">
+            <span class="flex min-w-0 items-center gap-1">
               <ModelIcon :model="model" size="14px" />
-              <span class="truncate">{{ model }}</span>
+              <span class="min-w-0 break-all">{{ model }}</span>
             </span>
             <button
               type="button"
-              @click.stop="removeModel(model)"
-              class="shrink-0 rounded-full hover:bg-gray-200 dark:hover:bg-dark-500"
+              :aria-label="t('admin.accounts.grokMappingEditor.removeModel', { model })"
+              @click="removeModel(model); dropdownButton?.focus()"
+              class="shrink-0 rounded-full p-1 hover:bg-gray-200 dark:hover:bg-dark-500"
             >
-              <Icon name="x" size="xs" class="h-3.5 w-3.5" :stroke-width="2" />
+              <Icon name="x" size="xs" class="h-3.5 w-3.5" :stroke-width="2" aria-hidden="true" />
             </button>
           </span>
         </div>
-        <div class="mt-2 flex items-center justify-between border-t border-gray-200 pt-2 dark:border-dark-600">
-          <span class="text-xs text-gray-400">{{ t('admin.accounts.modelCount', { count: modelValue.length }) }}</span>
-          <svg class="h-5 w-5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <button
+          ref="dropdownButton"
+          type="button"
+          :aria-expanded="showDropdown"
+          :aria-controls="listId"
+          class="mt-2 flex min-h-11 w-full items-center justify-between border-t border-gray-200 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:border-dark-600"
+          @click="toggleDropdown"
+        >
+          <span class="text-xs text-gray-600 dark:text-gray-300">{{ t('admin.accounts.modelCount', { count: modelValue.length }) }}</span>
+          <svg class="h-5 w-5 text-gray-500 dark:text-gray-300" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
           </svg>
-        </div>
+        </button>
       </div>
       <!-- Dropdown List -->
       <div
-        v-if="showDropdown"
+        v-show="showDropdown"
+        :id="listId"
         class="absolute left-0 right-0 top-full z-50 mt-1 rounded-lg border border-gray-200 bg-white shadow-lg dark:border-dark-600 dark:bg-dark-700"
+        @keydown.esc.stop.prevent="closeDropdown"
       >
         <div class="sticky top-0 border-b border-gray-200 bg-white p-2 dark:border-dark-600 dark:bg-dark-700">
           <input
@@ -129,7 +136,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { accountsAPI } from '@/api/admin/accounts'
@@ -154,6 +161,8 @@ const emit = defineEmits<{
 const appStore = useAppStore()
 
 const showDropdown = ref(false)
+const listId = useId()
+const dropdownButton = ref<HTMLButtonElement | null>(null)
 const searchQuery = ref('')
 const customModel = ref('')
 const isComposing = ref(false)
@@ -207,6 +216,12 @@ const filteredModels = computed(() => {
 const toggleDropdown = () => {
   showDropdown.value = !showDropdown.value
   if (!showDropdown.value) searchQuery.value = ''
+}
+
+const closeDropdown = () => {
+  showDropdown.value = false
+  searchQuery.value = ''
+  dropdownButton.value?.focus()
 }
 
 const removeModel = (model: string) => {
