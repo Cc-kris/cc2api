@@ -18,7 +18,7 @@ import (
 // V02-T28 / AC28（404 部分）：OpenAI 端点选号失败时，没有账号支持该模型返回 404
 // model_not_found，账号都在限流返回 503，上游都不会收到请求。
 
-func newOpenAINoAccountTestHandler(t *testing.T, accounts []service.Account, upstream *openAIHTTPPassthroughSSEStatusUpstream) *OpenAIGatewayHandler {
+func newOpenAINoAccountTestHandler(t *testing.T, accounts []service.Account, upstream service.HTTPUpstream) *OpenAIGatewayHandler {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
