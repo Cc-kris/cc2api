@@ -6674,13 +6674,15 @@ func (s *OpenAIGatewayService) replaceModelInSSELine(line, fromModel, toModel st
 		return line
 	}
 	data, ok := extractOpenAISSEDataLine(line)
-	if !ok || !gjson.Valid(data) {
+	// Fast path: text delta frames carry no "model" key and skip JSON validation.
+	if !ok || !strings.Contains(data, `"model"`) || !gjson.Valid(data) {
 		return line
 	}
 	updated := data
 	// Only protocol model fields are rewritten; text and tool payloads are untouched.
+	// Fields already carrying toModel are left as they are.
 	for _, path := range []string{"model", "response.model"} {
-		if m := gjson.Get(updated, path); m.Type == gjson.String {
+		if m := gjson.Get(updated, path); m.Type == gjson.String && m.Str != toModel {
 			var err error
 			updated, err = sjson.Set(updated, path, toModel)
 			if err != nil {
@@ -7950,10 +7952,10 @@ func appendOpenAIResponsesRequestPathSuffix(baseURL, suffix string) string {
 
 func (s *OpenAIGatewayService) replaceModelInResponseBody(body []byte, fromModel, toModel string) []byte {
 	// A mapped request must retain its public name even when upstream uses an alias.
-	if fromModel == "" || toModel == "" || fromModel == toModel || !gjson.ValidBytes(body) {
+	if fromModel == "" || toModel == "" || fromModel == toModel || !bytes.Contains(body, []byte(`"model"`)) || !gjson.ValidBytes(body) {
 		return body
 	}
-	if m := gjson.GetBytes(body, "model"); m.Type == gjson.String {
+	if m := gjson.GetBytes(body, "model"); m.Type == gjson.String && m.Str != toModel {
 		newBody, err := sjson.SetBytes(body, "model", toModel)
 		if err != nil {
 			return body
