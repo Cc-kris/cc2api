@@ -98,7 +98,7 @@ func (s *AccountTestService) testGrokAccountMode(c *gin.Context, account *Accoun
 	}
 	switch mode {
 	case "text", "search":
-		err = s.runGrokTestResponses(c, ctx, account, token, model, prompt, mode == "search", legacy)
+		err = s.runGrokTestResponses(c, ctx, account, token, model, prompt, mode == "search")
 	case "image":
 		err = s.runGrokTestImage(c, ctx, account, token, model, prompt, source)
 	case "video":
@@ -125,7 +125,7 @@ func (s *AccountTestService) grokTestCredential(ctx context.Context, account *Ac
 		}
 		token, err := s.grokTokenProvider.GetAccessTokenForManualTest(ctx, account)
 		if err != nil {
-			return "", errors.New("Failed to get Grok access token")
+			return "", errors.New(grokManualCredentialMessage(err))
 		}
 		return token, nil
 	case AccountTypeAPIKey:
@@ -165,7 +165,7 @@ func (s *AccountTestService) doGrokTestRequest(ctx context.Context, account *Acc
 	return resp, nil
 }
 
-func (s *AccountTestService) runGrokTestResponses(c *gin.Context, ctx context.Context, account *Account, token, model, prompt string, search, legacy bool) error {
+func (s *AccountTestService) runGrokTestResponses(c *gin.Context, ctx context.Context, account *Account, token, model, prompt string, search bool) error {
 	target, err := buildGrokResponsesURL(account, s.cfg)
 	if err != nil {
 		return errors.New("Invalid Grok base URL")
@@ -200,21 +200,6 @@ func (s *AccountTestService) runGrokTestResponses(c *gin.Context, ctx context.Co
 		return err
 	}
 	defer resp.Body.Close()
-	// Keep legacy quota observations for existing automation until the read-only
-	// diagnostic phase migrates them. Never clear scheduling blocks here.
-	if legacy && s.accountRepo != nil {
-		now := time.Now()
-		if snapshot := parseGrokQuotaSnapshot(resp.Header, resp.StatusCode, now); snapshot != nil {
-			resetAt, limited := grokRateLimitResetAtForAccount(account, snapshot, now)
-			if limited {
-				normalizeGrokExhaustedWindowResets(snapshot, resetAt, now)
-			}
-			_ = s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{grokQuotaSnapshotExtraKey: snapshot})
-			if limited {
-				persistGrokRateLimit(ctx, s.accountRepo, account, resetAt)
-			}
-		}
-	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("Grok Responses API returned %d", resp.StatusCode)
 	}

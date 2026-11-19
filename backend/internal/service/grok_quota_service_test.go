@@ -320,7 +320,7 @@ func TestGrokQuotaServiceFetchBillingStopsAfterSingleTransientRetry(t *testing.T
 	require.Nil(t, summary)
 	require.Equal(t, http.StatusBadGateway, status)
 	require.Equal(t, "GROK_QUOTA_PROBE_UPSTREAM_ERROR", infraerrors.Reason(err))
-	require.Contains(t, infraerrors.Message(err), "billing returned 502: cloudflare failure")
+	require.Equal(t, "billing returned 502", infraerrors.Message(err))
 	require.Len(t, upstream.snapshotRequests(), 2)
 }
 

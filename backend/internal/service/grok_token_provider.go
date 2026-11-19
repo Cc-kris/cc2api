@@ -194,13 +194,13 @@ func (p *GrokTokenProvider) GetAccessTokenForManualTest(ctx context.Context, acc
 
 	accessToken := strings.TrimSpace(account.GetGrokAccessToken())
 	expiresAt := account.GetCredentialAsTime("expires_at")
-	tokenValid := accessToken != "" && expiresAt != nil && time.Now().Before(*expiresAt)
+	tokenValid := func() bool { return accessToken != "" && expiresAt != nil && time.Now().Before(*expiresAt) }
 	if accessToken != "" && expiresAt != nil && time.Until(*expiresAt) > grokTokenRefreshSkew {
 		return accessToken, nil
 	}
 
 	if p.refreshAPI == nil || p.executor == nil {
-		if tokenValid {
+		if tokenValid() {
 			return accessToken, nil
 		}
 		return "", errGrokOAuthRefreshNotConfigured
@@ -213,13 +213,13 @@ func (p *GrokTokenProvider) GetAccessTokenForManualTest(ctx context.Context, acc
 	defer cancel()
 	result, err := p.refreshAPI.RefreshIfNeeded(refreshCtx, account, p.executor, grokTokenRefreshSkew)
 	if err != nil {
-		if tokenValid {
+		if tokenValid() {
 			return accessToken, nil
 		}
 		return "", err
 	}
 	if result != nil && result.LockHeld {
-		if tokenValid {
+		if tokenValid() {
 			return accessToken, nil
 		}
 		return "", errors.New("token refresh is already in progress on another worker; retry in a few seconds")
@@ -236,6 +236,19 @@ func (p *GrokTokenProvider) GetAccessTokenForManualTest(ctx context.Context, acc
 		return "", errGrokOAuthAccessTokenExpired
 	}
 	return accessToken, nil
+}
+
+// grokManualCredentialMessage reports actionable local causes without exposing
+// OAuth response bodies, proxy credentials, or refresh endpoint details.
+func grokManualCredentialMessage(err error) string {
+	for _, cause := range []error{errGrokOAuthRefreshNotConfigured, errGrokOAuthRefreshTokenMissing,
+		errGrokOAuthAccessTokenMissing, errGrokOAuthAccessTokenExpired, errGrokOAuthConfiguredProxyMiss,
+		errOAuthRefreshAccountStateChanged} {
+		if errors.Is(err, cause) {
+			return cause.Error()
+		}
+	}
+	return "Failed to get a valid Grok access token; check or reauthorize the account"
 }
 
 func (p *GrokTokenProvider) waitForRefreshedToken(ctx context.Context, account *Account, cacheKey string) (string, error) {
