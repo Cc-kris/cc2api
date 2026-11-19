@@ -19,11 +19,9 @@ func TestResponsesToChatCompletionsRequest_AgentMessageBecomesUserMessage(t *tes
 				{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/alpha_task\nSender: /root\nPayload:\n"},
 				{"type":"encrypted_content","encrypted_content":"Reply with the single word: ALPHA"}
 			]},
-			{"type":"reasoning","summary":[{"type":"summary_text","text":"just answer"}]},
+			{"type":"reasoning","encrypted_content":"opaque-reasoning-fixture","summary":[{"type":"summary_text","text":"just answer"}]},
 			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ALPHA"}]},
-			{"type":"agent_message","id":"amsg_2","author":"/root/alpha_task","recipient":"/root","content":[
-				{"type":"input_text","text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/alpha_task\nPayload:\nALPHA"}
-			]}
+			{"type":"agent_message","id":"amsg_2","author":"/root/alpha_task","recipient":"/root","content":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/alpha_task\nPayload:\nALPHA"}
 		]`),
 	}
 
@@ -36,8 +34,13 @@ func TestResponsesToChatCompletionsRequest_AgentMessageBecomesUserMessage(t *tes
 	require.JSONEq(t, `"Message Type: NEW_TASK\nTask name: /root/alpha_task\nSender: /root\nPayload:\nReply with the single word: ALPHA"`, string(out.Messages[1].Content), "信封与 encrypted_content 里的正文要按原顺序拼接")
 	require.Equal(t, "assistant", out.Messages[2].Role)
 	require.JSONEq(t, `"ALPHA"`, string(out.Messages[2].Content))
+	require.Equal(t, "just answer", out.Messages[2].ReasoningContent)
 	require.Equal(t, "user", out.Messages[3].Role, "子智能体回给父线程的消息同样是 user 消息")
 	require.JSONEq(t, `"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/alpha_task\nPayload:\nALPHA"`, string(out.Messages[3].Content))
+	require.Empty(t, out.Messages[3].ReasoningContent)
+	wire, err := json.Marshal(out)
+	require.NoError(t, err)
+	require.NotContains(t, string(wire), "opaque-reasoning-fixture")
 }
 
 func TestResponsesToChatCompletionsRequest_AgentMessageWithoutTextIsSkipped(t *testing.T) {

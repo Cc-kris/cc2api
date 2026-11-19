@@ -61,18 +61,45 @@ func TestOpenAIModelGeneration(t *testing.T) {
 	}
 }
 
-func TestAnthropicToResponses_TemperatureStrippedForGPT6Astra(t *testing.T) {
-	temp := 0.7
-	req := &AnthropicRequest{
-		Model:       "gpt-6-astra",
-		MaxTokens:   1024,
-		Messages:    []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"Hello"`)}},
-		Temperature: &temp,
-		TopP:        &temp,
+func TestAnthropicToResponses_SamplingGenerationBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, model string
+		reasoning   bool
+	}{
+		{"gpt5", "gpt-5", true},
+		{"gpt5_5", "gpt-5.5", true},
+		{"gpt6", "gpt-6", true},
+		{"astra", "gpt-6-astra", true},
+		{"sol", "gpt-6-sol", true},
+		{"luna", "gpt-6-luna", true},
+		{"case_and_space", "  GPT-7-Future  ", true},
+		{"two_digit_generation", "gpt-10-future", true},
+		{"gpt4o", "gpt-4o", false},
+		{"gpt4_1", "gpt-4.1", false},
+		{"image", "gpt-image-1", false},
+		{"audio", "gpt-audio", false},
+		{"other_provider", "claude-opus-4-6", false},
+		{"empty", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			temperature, topP := 0.7, 0.85
+			resp, err := AnthropicToResponses(&AnthropicRequest{
+				Model: tc.model, MaxTokens: 1024,
+				Messages:    []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"Hello"`)}},
+				Temperature: &temperature, TopP: &topP,
+			})
+			require.NoError(t, err)
+			wire, err := json.Marshal(resp)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(wire, &fields))
+			if tc.reasoning {
+				require.NotContains(t, fields, "temperature")
+				require.NotContains(t, fields, "top_p")
+				return
+			}
+			require.JSONEq(t, "0.7", string(fields["temperature"]))
+			require.JSONEq(t, "0.85", string(fields["top_p"]))
+		})
 	}
-
-	resp, err := AnthropicToResponses(req)
-	require.NoError(t, err)
-	require.Nil(t, resp.Temperature, "gpt-6-astra is reasoning-only: temperature must be stripped")
-	require.Nil(t, resp.TopP, "gpt-6-astra is reasoning-only: top_p must be stripped")
 }
