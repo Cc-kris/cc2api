@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -590,6 +591,62 @@ func TestForwardAsChatCompletions_UnknownResponsesSupportFallbackUsesVersionedCh
 	require.Equal(t, "https://open.bigmodel.cn/api/paas/v4/chat/completions", upstream.requests[1].URL.String())
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Contains(t, rec.Body.String(), `"content":"ok"`)
+}
+
+func TestOpenAIChatAC121VersionedCapabilityFallback(t *testing.T) {
+	const base = "https://compatible.example.test/api/v4"
+	const body = `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":false}`
+	const chatResult = `{"id":"chatcmpl_ac121","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`
+	for _, tc := range []struct {
+		name     string
+		extra    map[string]any
+		status   int
+		wantPath []string
+	}{
+		{"unknown 404", nil, http.StatusNotFound, []string{"/responses", "/chat/completions"}},
+		{"unknown 405", nil, http.StatusMethodNotAllowed, []string{"/responses", "/chat/completions"}},
+		{"unknown 400", nil, http.StatusBadRequest, []string{"/responses"}},
+		{"unknown 403", nil, http.StatusForbidden, []string{"/responses"}},
+		{"known supported 404", map[string]any{openai_compat.ExtraKeyResponsesSupported: true}, http.StatusNotFound, []string{"/responses"}},
+		{"known unsupported", map[string]any{openai_compat.ExtraKeyResponsesSupported: false}, http.StatusOK, []string{"/chat/completions"}},
+		{"forced Responses 405", map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceResponses)}, http.StatusMethodNotAllowed, []string{"/responses"}},
+		{"forced Chat", map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions)}, http.StatusOK, []string{"/chat/completions"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			response := func(status int, payload string) *http.Response {
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}
+			}
+			first := chatResult
+			if tc.status >= 400 {
+				first = `{"error":{"message":"synthetic endpoint response"}}`
+			}
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{response(tc.status, first), response(http.StatusOK, chatResult)}, resp: response(http.StatusTeapot, `{}`)}
+			account := rawChatCompletionsTestAccount()
+			account.Credentials["base_url"] = base
+			account.Extra = tc.extra
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			result, err := svc.ForwardAsChatCompletions(c.Request.Context(), c, account, []byte(body), "", "")
+			require.Len(t, upstream.requests, len(tc.wantPath))
+			for i, suffix := range tc.wantPath {
+				require.Equal(t, base+suffix, upstream.requests[i].URL.String())
+				wire := gjson.ParseBytes(upstream.bodies[i])
+				require.Equal(t, suffix == "/responses", wire.Get("input").Exists())
+				require.Equal(t, suffix == "/chat/completions", wire.Get("messages").Exists())
+			}
+			if tc.wantPath[len(tc.wantPath)-1] == "/chat/completions" {
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, "ok", gjson.Get(w.Body.String(), "choices.0.message.content").String())
+			} else {
+				require.Error(t, err)
+				require.Nil(t, result)
+			}
+		})
+	}
 }
 
 func TestIsOpenAIChatUsageOnlyStreamChunk(t *testing.T) {
