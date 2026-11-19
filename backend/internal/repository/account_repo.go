@@ -94,7 +94,7 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 		SetNillableNotes(account.Notes).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
-		SetCredentials(normalizeJSONMap(account.Credentials)).
+		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
 		SetExtra(normalizeJSONMap(account.Extra)).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
@@ -172,7 +172,7 @@ func (r *accountRepository) CreateWithUpstreamMultiplierAudit(ctx context.Contex
 		SetNillableNotes(account.Notes).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
-		SetCredentials(normalizeJSONMap(account.Credentials)).
+		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
 		SetExtra(normalizeJSONMap(account.Extra)).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
@@ -422,7 +422,7 @@ func (r *accountRepository) UpdateAccountWithUpstreamMultiplierAudit(
 		SetNillableNotes(account.Notes).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
-		SetCredentials(normalizeJSONMap(account.Credentials)).
+		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
 		SetExtra(normalizeJSONMap(account.Extra)).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
@@ -910,7 +910,7 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 		SetNillableNotes(account.Notes).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
-		SetCredentials(normalizeJSONMap(account.Credentials)).
+		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
 		SetExtra(normalizeJSONMap(account.Extra)).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
@@ -1003,7 +1003,7 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
 	_, err := r.client.Account.UpdateOneID(id).
-		SetCredentials(normalizeJSONMap(credentials)).
+		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(credentials))).
 		Save(ctx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
@@ -1384,7 +1384,7 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(ctx context.Co
 	if err != nil {
 		return false, err
 	}
-	credentialsJSON, err := marshalGrokCredentialsForCAS(r, credentials)
+	credentialsJSON, err := marshalGrokCredentialsForCAS(r, service.SanitizeStoredCredentials(credentials))
 	if err != nil {
 		return false, err
 	}
@@ -2311,8 +2311,8 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 		idx++
 	}
 	// JSONB 需要合并而非覆盖，使用 raw SQL 保持旧行为。
-	if len(updates.Credentials) > 0 {
-		payload, err := json.Marshal(updates.Credentials)
+	if credentials := service.SanitizeStoredCredentials(updates.Credentials); len(credentials) > 0 {
+		payload, err := json.Marshal(credentials)
 		if err != nil {
 			return "", nil, false, err
 		}

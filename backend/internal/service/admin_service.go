@@ -2702,7 +2702,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		Notes:       normalizeAccountNotes(input.Notes),
 		Platform:    input.Platform,
 		Type:        input.Type,
-		Credentials: input.Credentials,
+		Credentials: SanitizeStoredCredentials(input.Credentials),
 		Extra:       accountExtra,
 		ProxyID:     input.ProxyID,
 		Concurrency: input.Concurrency,
@@ -2843,7 +2843,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if len(input.Credentials) > 0 {
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
-		account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
+		account.Credentials = SanitizeStoredCredentials(MergePreservingSensitiveCreds(account.Credentials, input.Credentials))
 	}
 	// Extra 使用 map：需要区分“未提供(nil)”与“显式清空({})”。
 	// 关闭配额限制时前端会删除 quota_* 键并提交 extra:{}，此时也必须落库。
@@ -3052,7 +3052,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// Prepare bulk updates for columns and JSONB fields.
 	dropDeprecatedUpstreamWarningExtra(input.Extra)
 	repoUpdates := AccountBulkUpdate{
-		Credentials: input.Credentials,
+		Credentials: SanitizeStoredCredentials(input.Credentials),
 		Extra:       input.Extra,
 	}
 	if input.Name != "" {

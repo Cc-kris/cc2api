@@ -23,7 +23,9 @@ func RedactCredentials(in map[string]any) (out map[string]any, status map[string
 			}
 			continue
 		}
-		out[k] = v
+		if !service.IsTransientLoginCredentialKey(k) {
+			out[k] = v
+		}
 	}
 	return out, status
 }

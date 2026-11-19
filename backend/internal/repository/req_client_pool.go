@@ -17,6 +17,7 @@ type reqClientOptions struct {
 	Timeout     time.Duration // 请求超时时间
 	Impersonate bool          // 是否模拟 Chrome 浏览器指纹
 	ForceHTTP2  bool          // 是否强制使用 HTTP/2
+	NoRedirect  bool          // 不跟随携带认证数据的请求重定向
 }
 
 // sharedReqClients 存储按配置参数缓存的 req 客户端实例
@@ -44,6 +45,9 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 	}
 
 	client := req.C().SetTimeout(opts.Timeout)
+	if opts.NoRedirect {
+		client.SetRedirectPolicy(req.NoRedirectPolicy())
+	}
 	if opts.ForceHTTP2 {
 		client = client.EnableForceHTTP2()
 	}
@@ -66,11 +70,12 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 }
 
 func buildReqClientKey(opts reqClientOptions) string {
-	return fmt.Sprintf("%s|%s|%t|%t",
+	return fmt.Sprintf("%s|%s|%t|%t|%t",
 		strings.TrimSpace(opts.ProxyURL),
 		opts.Timeout.String(),
 		opts.Impersonate,
 		opts.ForceHTTP2,
+		opts.NoRedirect,
 	)
 }
 

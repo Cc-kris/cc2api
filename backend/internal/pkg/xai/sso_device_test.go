@@ -133,18 +133,24 @@ func TestSSODeviceCookieJarHonorsDomainAndPath(t *testing.T) {
 	flow.captureCookies(accountsURL, ssoDeviceResponse(http.StatusOK, http.Header{"Set-Cookie": {
 		"host-only=accounts; Path=/",
 		"shared=all-xai; Domain=x.ai; Path=/",
-		"narrow=oauth-only; Domain=x.ai; Path=/oauth2",
+		"narrow=accounts-only; Domain=accounts.x.ai; Path=/account",
 	}}, ""))
 
-	authCookies := flow.cookieHeader(authURL)
-	require.NotContains(t, authCookies, "host-only=accounts")
-	require.Contains(t, authCookies, "shared=all-xai")
-	require.Contains(t, authCookies, "narrow=oauth-only")
+	require.Empty(t, flow.cookieHeader(authURL))
+	require.Equal(t, "host-only=accounts", flow.cookieHeader(accountsURL))
+	accountPage := accountsURL.ResolveReference(&url.URL{Path: "/account/settings"})
+	require.Contains(t, flow.cookieHeader(accountPage), "narrow=accounts-only")
 
-	accountsCookies := flow.cookieHeader(accountsURL)
-	require.Contains(t, accountsCookies, "host-only=accounts")
-	require.Contains(t, accountsCookies, "shared=all-xai")
-	require.NotContains(t, accountsCookies, "narrow=oauth-only")
+	// The legitimate authentication host can set its scoped CSRF cookie,
+	// but cannot replace a user-supplied SSO credential.
+	seedSSOCookies(jar, "fixture-cookie")
+	flow.captureCookies(authURL, ssoDeviceResponse(http.StatusOK, http.Header{"Set-Cookie": {
+		"csrf=fixture-csrf; Path=/oauth2; Secure",
+		"sso=unexpected-value; Path=/; Secure",
+	}}, ""))
+	require.Contains(t, flow.cookieHeader(authURL), "csrf=fixture-csrf")
+	require.Contains(t, flow.cookieHeader(authURL), "sso=fixture-cookie")
+	require.NotContains(t, flow.cookieHeader(accountsURL), "csrf=")
 }
 
 func ssoDeviceResponse(status int, header http.Header, body string) *http.Response {

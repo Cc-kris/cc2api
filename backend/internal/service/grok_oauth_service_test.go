@@ -76,6 +76,14 @@ func TestGrokOAuthServiceCrossInstanceValidatesBeforeConsumingSession(t *testing
 
 	valid := &GrokExchangeCodeInput{SessionID: auth.SessionID, Code: "fixture-code", State: auth.State}
 	invalid := *valid
+	invalid.State = ""
+	_, err = svc.ExchangeCode(context.Background(), &invalid)
+	require.ErrorContains(t, err, "GROK_OAUTH_STATE_REQUIRED")
+	invalid = *valid
+	invalid.Code = "http://127.0.0.1:56121/callback?code=fixture-code&state=other-session"
+	_, err = svc.ExchangeCode(context.Background(), &invalid)
+	require.ErrorContains(t, err, "GROK_OAUTH_INVALID_STATE")
+	invalid = *valid
 	invalid.RedirectURI = "https://example.test/callback"
 	_, err = svc.ExchangeCode(context.Background(), &invalid)
 	require.ErrorContains(t, err, "GROK_OAUTH_REDIRECT_URI_MISMATCH")
@@ -122,6 +130,36 @@ func TestGrokOAuthServiceConvertFromSSOExtractsBuildClaims(t *testing.T) {
 	require.Equal(t, "user@example.com", credentials["email"])
 	require.Equal(t, "user-sub", credentials["sub"])
 	require.Equal(t, "team-1", credentials["team_id"])
+}
+
+func TestGrokOAuthServiceFailsClosedWithoutClientOrAccessToken(t *testing.T) {
+	ctx := context.Background()
+	svc := NewGrokOAuthService(nil, nil)
+	defer svc.Stop()
+	_, err := svc.GenerateAuthURL(ctx, nil, "")
+	require.ErrorContains(t, err, "GROK_OAUTH_CLIENT_UNAVAILABLE")
+	_, err = svc.ExchangeCode(ctx, nil)
+	require.ErrorContains(t, err, "GROK_OAUTH_CLIENT_UNAVAILABLE")
+	_, err = svc.RefreshToken(ctx, "fixture", "", "")
+	require.ErrorContains(t, err, "GROK_OAUTH_CLIENT_UNAVAILABLE")
+	_, err = svc.ConvertFromSSO(ctx, "fixture", nil)
+	require.ErrorContains(t, err, "GROK_OAUTH_CLIENT_UNAVAILABLE")
+
+	svc.oauthClient = &grokOAuthClientStub{refreshResponse: &xai.TokenResponse{}}
+	_, err = svc.RefreshToken(ctx, "fixture", "", "")
+	require.ErrorContains(t, err, "GROK_OAUTH_ACCESS_TOKEN_MISSING")
+	_, err = svc.ConvertFromSSO(ctx, "fixture", nil)
+	require.ErrorContains(t, err, "GROK_OAUTH_ACCESS_TOKEN_MISSING")
+	proxyID := int64(1)
+	_, err = svc.RefreshTokenWithProxy(ctx, "fixture", &proxyID, "")
+	require.ErrorContains(t, err, "GROK_OAUTH_PROXY_NOT_AVAILABLE")
+}
+
+func TestGrokOAuthSanitizeStoredCredentialsKeepsOperationalKeys(t *testing.T) {
+	input := map[string]any{" Password ": "fixture", "sso_token": "fixture", "cookie": "fixture", "refresh_token": "fixture-rt", "base_url": "https://api.x.ai/v1"}
+	out := SanitizeStoredCredentials(input)
+	require.Equal(t, map[string]any{"refresh_token": "fixture-rt", "base_url": "https://api.x.ai/v1"}, out)
+	require.Len(t, input, 5)
 }
 
 func makeGrokOAuthJWT(claims map[string]any) string {

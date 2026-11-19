@@ -108,7 +108,8 @@ func TestGrokOAuthClientStatusErrorRedactsSensitiveResponseBody(t *testing.T) {
 
 	errText := err.Error()
 	require.Contains(t, errText, "status 400")
-	require.Contains(t, errText, `\"refresh_token\":\"***\"`)
+	require.Contains(t, errText, "invalid_grant")
+	require.NotContains(t, errText, "body:")
 	require.NotContains(t, errText, "access-secret")
 	require.NotContains(t, errText, "refresh-secret")
 	require.NotContains(t, errText, "verifier-secret")

@@ -38,7 +38,17 @@ type GrokAuthURLResult struct {
 	State     string `json:"state"`
 }
 
+func (s *GrokOAuthService) requireOAuthClient() error {
+	if s == nil || s.oauthClient == nil {
+		return infraerrors.New(http.StatusServiceUnavailable, "GROK_OAUTH_CLIENT_UNAVAILABLE", "Grok OAuth client is unavailable")
+	}
+	return nil
+}
+
 func (s *GrokOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64, redirectURI string) (*GrokAuthURLResult, error) {
+	if err := s.requireOAuthClient(); err != nil {
+		return nil, err
+	}
 	state, err := xai.GenerateState()
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "GROK_OAUTH_STATE_FAILED", "failed to generate state: %v", err)
@@ -111,6 +121,9 @@ type GrokTokenInfo struct {
 }
 
 func (s *GrokOAuthService) ExchangeCode(ctx context.Context, input *GrokExchangeCodeInput) (*GrokTokenInfo, error) {
+	if err := s.requireOAuthClient(); err != nil {
+		return nil, err
+	}
 	if input == nil {
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_INPUT", "input is required")
 	}
@@ -125,12 +138,13 @@ func (s *GrokOAuthService) ExchangeCode(ctx context.Context, input *GrokExchange
 	}
 	state := strings.TrimSpace(input.State)
 	if state == "" {
-		state = strings.TrimSpace(parsed.State)
+		state = parsed.State
 	}
-	if parsed.RequiresState && state == "" {
-		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_STATE_REQUIRED", "oauth state is required for callback URLs")
+	if state == "" || (parsed.RequiresState && parsed.State == "") {
+		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_STATE_REQUIRED", "oauth state is required")
 	}
-	if state != "" && subtle.ConstantTimeCompare([]byte(state), []byte(session.State)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(state), []byte(session.State)) != 1 ||
+		(parsed.State != "" && subtle.ConstantTimeCompare([]byte(parsed.State), []byte(session.State)) != 1) {
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_STATE", "invalid oauth state")
 	}
 
@@ -144,9 +158,6 @@ func (s *GrokOAuthService) ExchangeCode(ctx context.Context, input *GrokExchange
 	}
 	if override := strings.TrimSpace(input.RedirectURI); override != "" && override != session.RedirectURI {
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_REDIRECT_URI_MISMATCH", "redirect_uri does not match the OAuth session")
-	}
-	if s.oauthClient == nil {
-		return nil, infraerrors.New(http.StatusServiceUnavailable, "GROK_OAUTH_CLIENT_UNAVAILABLE", "Grok OAuth client is unavailable")
 	}
 	if !s.sessionStore.TryConsumeSession(input.SessionID) {
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_SESSION_ALREADY_USED", "oauth session has already been used")
@@ -164,6 +175,9 @@ func (s *GrokOAuthService) ExchangeCode(ctx context.Context, input *GrokExchange
 }
 
 func (s *GrokOAuthService) RefreshToken(ctx context.Context, refreshToken, proxyURL, clientID string) (*GrokTokenInfo, error) {
+	if err := s.requireOAuthClient(); err != nil {
+		return nil, err
+	}
 	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_NO_REFRESH_TOKEN", "refresh_token is required")
@@ -171,6 +185,9 @@ func (s *GrokOAuthService) RefreshToken(ctx context.Context, refreshToken, proxy
 	tokenResp, err := s.oauthClient.RefreshToken(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
 		return nil, err
+	}
+	if tokenResp == nil || strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_ACCESS_TOKEN_MISSING", "Grok OAuth response did not include an access token")
 	}
 	tokenInfo := s.tokenInfoFromResponse(tokenResp, clientID, nil)
 	if tokenInfo.RefreshToken == "" {
@@ -180,14 +197,28 @@ func (s *GrokOAuthService) RefreshToken(ctx context.Context, refreshToken, proxy
 }
 
 func (s *GrokOAuthService) ValidateRefreshToken(ctx context.Context, refreshToken string, proxyID *int64) (*GrokTokenInfo, error) {
+	return s.RefreshTokenWithProxy(ctx, refreshToken, proxyID, xai.EffectiveClientID())
+}
+
+func (s *GrokOAuthService) RefreshTokenWithProxy(ctx context.Context, refreshToken string, proxyID *int64, clientID string) (*GrokTokenInfo, error) {
+	if err := s.requireOAuthClient(); err != nil {
+		return nil, err
+	}
 	proxyURL, err := s.proxyURL(ctx, proxyID)
 	if err != nil {
 		return nil, err
 	}
-	return s.RefreshToken(ctx, refreshToken, proxyURL, xai.EffectiveClientID())
+	return s.RefreshToken(ctx, refreshToken, proxyURL, clientID)
 }
 
 func (s *GrokOAuthService) ConvertFromSSO(ctx context.Context, ssoToken string, proxyID *int64) (*GrokTokenInfo, error) {
+	if err := s.requireOAuthClient(); err != nil {
+		return nil, err
+	}
+	ssoToken = xai.NormalizeSSOToken(ssoToken)
+	if ssoToken == "" {
+		return nil, infraerrors.New(http.StatusBadRequest, "GROK_SSO_INVALID_TOKEN", "Grok SSO input is invalid")
+	}
 	proxyURL, err := s.proxyURL(ctx, proxyID)
 	if err != nil {
 		return nil, err
@@ -196,10 +227,16 @@ func (s *GrokOAuthService) ConvertFromSSO(ctx context.Context, ssoToken string, 
 	if err != nil {
 		return nil, err
 	}
+	if tokenResp == nil || strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_ACCESS_TOKEN_MISSING", "Grok OAuth response did not include an access token")
+	}
 	return s.tokenInfoFromResponse(tokenResp, xai.DefaultClientID, nil), nil
 }
 
 func (s *GrokOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*GrokTokenInfo, error) {
+	if err := s.requireOAuthClient(); err != nil {
+		return nil, err
+	}
 	if account == nil || account.Platform != PlatformGrok {
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_ACCOUNT", "account is not a Grok account")
 	}

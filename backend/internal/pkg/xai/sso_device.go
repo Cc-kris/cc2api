@@ -26,7 +26,7 @@ const (
 	SSOVerifyURL         = OAuthIssuer + "/oauth2/device/verify"
 	SSOApproveURL        = OAuthIssuer + "/oauth2/device/approve"
 	SSOTokenURL          = OAuthIssuer + "/oauth2/token"
-	SSOConversionTimeout = 90 * time.Second
+	SSOConversionTimeout = 120 * time.Second
 
 	ssoMaxAuthBody     = 2 << 20
 	ssoMaxTokenLength  = 16 << 10
@@ -376,15 +376,23 @@ func (f *ssoDeviceFlow) captureCookies(requestURL *url.URL, response *http.Respo
 	if f == nil || f.cookieJar == nil || requestURL == nil || response == nil {
 		return
 	}
+	if !safeXAIAuthURL(requestURL.String()) {
+		return
+	}
+	host := strings.ToLower(requestURL.Hostname())
 	cookies := make([]*http.Cookie, 0)
 	for _, cookie := range response.Cookies() {
-		name := strings.TrimSpace(cookie.Name)
-		value := strings.TrimSpace(cookie.Value)
-		if name == "" || len(name) > 128 || len(value) > 16384 || strings.ContainsAny(name+value, "\r\n\x00") {
+		if cookie.Valid() != nil || len(cookie.Name) > 128 || len(cookie.Value) > ssoMaxTokenLength {
 			continue
 		}
-		cookie.Name = name
-		cookie.Value = value
+		if (cookie.Name == "sso" || cookie.Name == "sso-rw") && host != "accounts.x.ai" {
+			continue
+		}
+		if domain := strings.ToLower(strings.TrimPrefix(cookie.Domain, ".")); domain != "" && domain != host {
+			continue
+		}
+		// Never widen an upstream cookie to sibling hosts.
+		cookie.Domain = ""
 		cookies = append(cookies, cookie)
 	}
 	f.cookieJar.SetCookies(requestURL, cookies)
@@ -408,14 +416,15 @@ func safeXAIAuthURL(raw string) bool {
 	if err != nil || parsed.User != nil || parsed.Hostname() == "" {
 		return false
 	}
-	if AllowUnsafeURLOverrides() {
-		return parsed.Scheme != "" && parsed.Host != ""
-	}
-	if parsed.Scheme != "https" {
+	if parsed.Scheme != "https" || (parsed.Port() != "" && parsed.Port() != "443") {
 		return false
 	}
-	host := strings.ToLower(parsed.Hostname())
-	return host == "x.ai" || strings.HasSuffix(host, ".x.ai")
+	switch strings.ToLower(parsed.Hostname()) {
+	case "accounts.x.ai", "auth.x.ai":
+		return true
+	default:
+		return false
+	}
 }
 
 func NormalizeSSOToken(value string) string {
@@ -440,9 +449,15 @@ func NormalizeSSOToken(value string) string {
 }
 
 func sanitizeSSOToken(value string) string {
-	value = strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(strings.TrimSpace(value))
+	value = strings.TrimSpace(value)
 	if len(value) > ssoMaxTokenLength {
 		return ""
+	}
+	for i := range len(value) {
+		b := value[i]
+		if b < 0x21 || b > 0x7e || b == '"' || b == '\\' || b == ',' || b == ';' {
+			return ""
+		}
 	}
 	return value
 }
