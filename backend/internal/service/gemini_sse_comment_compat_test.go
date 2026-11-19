@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -52,28 +53,33 @@ func TestAntigravityGeminiStreamSkipsCommentKeepaliveForGoGenai(t *testing.T) {
 		comments  bool
 	}{{"curl/8.7.1", true}, {"google-genai-sdk/1.71.0 gl-go/go1.28", false}} {
 		t.Run(tc.userAgent, func(t *testing.T) {
-			gin.SetMode(gin.TestMode)
-			svc := newAntigravityTestService(&config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize, StreamKeepaliveInterval: 1}})
-			recorder := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(recorder)
-			c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
-			c.Request.Header.Set("User-Agent", tc.userAgent)
-			reader, writer := io.Pipe()
-			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: reader}
-			done := make(chan error, 1)
-			go func() {
-				_, err := svc.handleGeminiStreamingResponse(c, resp, time.Now())
-				done <- err
-			}()
-			_, err := io.WriteString(writer, `data: {"response":{"responseId":"resp_1","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}`+"\n\n")
-			require.NoError(t, err)
-			time.Sleep(1200 * time.Millisecond)
-			require.NoError(t, writer.Close())
-			require.NoError(t, <-done)
-			require.NoError(t, reader.Close())
-			out := recorder.Body.String()
-			require.Contains(t, out, `"text":"partial"`)
-			require.Equal(t, tc.comments, strings.Contains(out, ":\n\n"))
+			synctest.Test(t, func(t *testing.T) {
+				gin.SetMode(gin.TestMode)
+				svc := newAntigravityTestService(&config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize, StreamKeepaliveInterval: 1}})
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+				c.Request.Header.Set("User-Agent", tc.userAgent)
+				reader, writer := io.Pipe()
+				defer reader.Close()
+				defer writer.Close()
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: reader}
+				done := make(chan error, 1)
+				go func() {
+					_, err := svc.handleGeminiStreamingResponse(c, resp, time.Now())
+					done <- err
+				}()
+				_, err := io.WriteString(writer, `data: {"response":{"responseId":"resp_1","candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}`+"\n\n")
+				require.NoError(t, err)
+				synctest.Wait() // Drain the received lines before advancing the virtual clock.
+				time.Sleep(2*time.Second + time.Millisecond)
+				synctest.Wait()
+				require.NoError(t, writer.Close())
+				require.NoError(t, <-done)
+				out := recorder.Body.String()
+				require.Contains(t, out, `"text":"partial"`)
+				require.Equal(t, tc.comments, strings.Contains(out, ":\n\n"))
+			})
 		})
 	}
 }
