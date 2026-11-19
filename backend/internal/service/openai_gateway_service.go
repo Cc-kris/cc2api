@@ -5850,6 +5850,33 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	var bareErrorPayload []byte
 	deferredDone := false // A synthesized failure must precede the stop sentinel.
 	var pendingSSEEventType string
+	var eventInProgress, eventShouldFlush bool
+	flushPending := func() {
+		if clientDisconnected || bufferedWriter.Buffered() == 0 {
+			return
+		}
+		if err := flushBuffered(); err != nil {
+			clientDisconnected = true
+			logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming flush, continuing to drain upstream for billing")
+			return
+		}
+		clientOutputStarted = true
+		lastDownstreamWriteAt = time.Now()
+	}
+	flushResidual := func() {
+		if clientDisconnected || (!eventShouldFlush && !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted)) {
+			return
+		}
+		if eventInProgress {
+			// Delimit an EOF residual before the handler can write a terminal frame.
+			if err := bufferedWriter.WriteByte('\n'); err != nil {
+				clientDisconnected = true
+				return
+			}
+			eventInProgress = false
+		}
+		flushPending()
+	}
 	grokSearch := grokSearchCounterFromContext(c)
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	var streamFailoverErr error
@@ -5915,6 +5942,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		}
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
+		flushResidual()
 		if len(bareErrorPayload) > 0 && !sawFailedEvent && !clientDisconnected {
 			// Drain first to allow a real terminal to supersede a bare error,
 			// but never expose [DONE] before this synthesized failure.
@@ -5969,16 +5997,6 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if sawFailedEvent {
 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 		}
-		if !clientDisconnected {
-			hadBufferedData := bufferedWriter.Buffered() > 0
-			if err := flushBuffered(); err != nil {
-				clientDisconnected = true
-				logger.LegacyPrintf("service.openai_gateway", "Client disconnected during final flush, returning collected usage")
-			} else if hadBufferedData {
-				clientOutputStarted = true
-				lastDownstreamWriteAt = time.Now()
-			}
-		}
 		return resultWithUsage(), nil
 	}
 	handleIdleTimeout := func() (*openaiStreamingResult, error) {
@@ -5999,14 +6017,14 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if scanErr == nil {
 			return nil, nil, false
 		}
-		if sawTerminalEvent && !sawFailedEvent {
-			s.clearOpenAIProxyStreamDisconnect(account)
-			logger.LegacyPrintf("service.openai_gateway", "Upstream scan ended after terminal event: %v", scanErr)
-			return resultWithUsage(), nil, true
+		if sawTerminalEvent || sawFailedEvent {
+			if !sawFailedEvent {
+				logger.LegacyPrintf("service.openai_gateway", "Upstream scan ended after terminal event: %v", scanErr)
+			}
+			result, err := finalizeStream()
+			return result, err, true
 		}
-		if sawFailedEvent {
-			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage), true
-		}
+		flushResidual()
 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
 		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
@@ -6047,6 +6065,10 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	processSSELine := func(line string, queueDrained bool) {
 		if streamFailoverErr != nil {
 			return
+		}
+		eventInProgress = line != ""
+		if !eventInProgress {
+			pendingSSEEventType = ""
 		}
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
@@ -6251,23 +6273,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				} else if _, err := bufferedWriter.WriteString("\n"); err != nil {
 					clientDisconnected = true
 					logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
-				} else if shouldFlush {
-					if err := flushBuffered(); err != nil {
-						clientDisconnected = true
-						logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming flush, continuing to drain upstream for billing")
-					} else {
-						clientOutputStarted = true
-						lastDownstreamWriteAt = time.Now()
-					}
+				} else {
+					eventShouldFlush = eventShouldFlush || shouldFlush
 				}
-				if !clientDisconnected && len(afterContentParts) > 0 {
-					if !writeResponsesDataPayloads(bufferedWriter, afterContentParts) {
-						clientDisconnected = true
-					} else if shouldFlush {
-						if err := flushBuffered(); err != nil {
-							clientDisconnected = true
-						}
-					}
+				if !clientDisconnected && !writeResponsesDataPayloads(bufferedWriter, afterContentParts) {
+					clientDisconnected = true
 				}
 			}
 
@@ -6288,14 +6298,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			} else if _, err := bufferedWriter.WriteString("\n"); err != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
-			} else if queueDrained && clientOutputStarted {
-				if err := flushBuffered(); err != nil {
-					clientDisconnected = true
-					logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming flush, continuing to drain upstream for billing")
-				} else {
-					clientOutputStarted = true
-					lastDownstreamWriteAt = time.Now()
+			} else if !eventInProgress {
+				if eventShouldFlush || (queueDrained && clientOutputStarted) {
+					flushPending()
 				}
+				eventShouldFlush = false
 			}
 		}
 	}
@@ -6369,7 +6376,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			return handleIdleTimeout()
 
 		case <-keepaliveCh:
-			if clientDisconnected {
+			if clientDisconnected || eventInProgress {
 				continue
 			}
 			if time.Since(lastDownstreamWriteAt) < keepaliveInterval {
