@@ -539,16 +539,13 @@ export default {
         "note": "Diese Umgebungsvariablen werden in der aktuellen Terminalsitzung aktiv sein. Fügen Sie diese zur permanenten Konfiguration zu ~/.bashrc, ~/.zshrc oder der entsprechenden Konfigurationsdatei hinzu."
       },
       "grok": {
-        "description": "Konfigurieren Sie Grok Build, Claude Code, Codex oder OpenCode, um Anfragen über Ihre Sub2API Grok-Gruppe zu senden.",
-        "claudeDescription": "Konfigurieren Sie Claude Code, um Nachrichten-API-Datenverkehr über Ihre Sub2API Grok-Gruppe zu senden.",
-        "codexDescription": "Konfigurieren Sie den Codex, um API-Datenverkehr über Ihre Sub2API Grok-Gruppe zu senden.",
-        "configTomlHint": "Sichern Sie eine vorhandene config.toml, bevor Sie diesen Modelleintrag zusammenführen. Führen Sie grok inspect nach dem Speichern aus, um die effektive Konfiguration zu überprüfen.",
-        "codexConfigTomlHint": "Sichern Sie eine vorhandene config.toml, bevor Sie diese Provider-Konfiguration zusammenführen.",
-        "note": "Speichern Sie die Datei als ~/.grok/config.toml, führen Sie dann grok inspect aus und wählen Sie grok aus /model aus.",
-        "noteWindows": "Speichern Sie die Datei als %USERPROFILE%\\.grok\\config.toml, führen Sie dann grok inspect aus und wählen Sie grok aus /model aus.",
-        "claudeNote": "Wählen Sie eine Methode aus: Führen Sie die Terminalbefehle für die aktuelle Sitzung aus oder speichern Sie settings.json für die persistente Konfiguration auf Benutzerebene.",
-        "codexNote": "Speichern Sie config.toml unter ~/.codex und setzen Sie SUB2API API KEY, bevor Sie den Codex starten.",
-        "codexNoteWindows": "Speichern Sie config.toml unter %USERPROFILE%\\.codex und setzen Sie SUB2API API KEY in PowerShell, bevor Sie den Codex starten."
+        "description": "Richten Sie Grok Build oder OpenCode für Ihre Sub2API-Grok-Gruppe ein. Ihr Schlüssel bleibt in der Vorschau verborgen und wird erst beim Kopieren eines Blocks eingefügt, der ihn benötigt.",
+        "configTomlHint": "Sichern Sie eine vorhandene config.toml, bevor Sie diese Konfiguration übernehmen.",
+        "codexExample": "Optional: Codex-Konfiguration",
+        "openCodeHint": "Speichern Sie die Datei als ~/.config/opencode/opencode.json (oder opencode.jsonc). Die kopierte JSON-Datei enthält Ihren API-Schlüssel. Geben Sie die Datei nicht weiter.",
+        "codexConfigTomlHint": "Sichern Sie eine vorhandene config.toml und setzen Sie dann vor dem Start von Codex SUB2API_API_KEY in der Shell.",
+        "note": "Führen Sie die Terminalbefehle aus und speichern Sie die Datei als ~/.grok/config.toml. Führen Sie danach grok inspect aus und wählen Sie grok-4.5 über /model.",
+        "noteWindows": "Führen Sie die PowerShell-Befehle aus und speichern Sie die Datei als %USERPROFILE%\\.grok\\config.toml. Führen Sie danach grok inspect aus und wählen Sie grok-4.5 über /model."
       },
       "opencode": {
         "title": "OpenCode Beispiel",
