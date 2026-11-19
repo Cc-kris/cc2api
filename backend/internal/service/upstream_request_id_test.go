@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 )
@@ -66,6 +67,31 @@ func TestUsageUpstreamRequestIDPtr(t *testing.T) {
 	ctrl := http.Header{}
 	ctrl["X-Request-Id"] = []string{"req\x01abc"}
 	require.Nil(t, usageUpstreamRequestIDPtr(nil, ctrl, false))
+}
+
+// T59 边界：非法 UTF-8 在截断前整体拒绝；截断后为空也返回 nil；合法 4 字节字符按字符边界截断；
+// 配置的自定义头未出现时不回退到 x-request-id。全部使用合成响应头，不访问网络或数据库。
+func TestUsageUpstreamRequestIDPtr_T59Boundaries(t *testing.T) {
+	invalidShort := http.Header{}
+	invalidShort["X-Request-Id"] = []string{"ok\xff"}
+	require.Nil(t, usageUpstreamRequestIDPtr(nil, invalidShort, false), "short malformed UTF-8 must be rejected")
+
+	invalidLong := http.Header{}
+	invalidLong["X-Request-Id"] = []string{strings.Repeat("\xff", 200)}
+	require.Nil(t, usageUpstreamRequestIDPtr(nil, invalidLong, false), "all-invalid input over the column width must stay nil, not empty string")
+
+	// "a" + 40 个 4 字节 emoji = 161 字节；截到 128 字节会切在第 32 个 emoji 中间，应回退到 125 字节。
+	emoji := http.Header{}
+	emoji["X-Request-Id"] = []string{"a" + strings.Repeat("😀", 40)}
+	got := usageUpstreamRequestIDPtr(nil, emoji, false)
+	require.NotNil(t, got)
+	require.Len(t, *got, 125)
+	require.True(t, utf8.ValidString(*got), "truncation must land on a rune boundary")
+
+	account := &Account{Platform: PlatformOpenAI, Extra: map[string]any{AccountExtraUpstreamRequestIDHeader: "X-Custom-Id"}}
+	unmatched := http.Header{}
+	unmatched["X-Request-Id"] = []string{"req_abc"}
+	require.Nil(t, usageUpstreamRequestIDPtr(account, unmatched, false), "configured header absent must not fall back to x-request-id")
 }
 
 // AC32（校验部分）：65 字符或含换行的头名被拒；空白头名视为未配置并删除。
