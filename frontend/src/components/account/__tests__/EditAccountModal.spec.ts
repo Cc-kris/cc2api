@@ -180,6 +180,8 @@ function buildAntigravityAccount(projectId = 'configured-project') {
     type: 'oauth',
     credentials: {
       antigravity_project_id: projectId,
+      project_id: 'synthetic-onboard-project',
+      plan_type: 'pro',
       model_mapping: {
         'gemini-2.5-flash': 'gemini-2.5-flash'
       }
@@ -566,8 +568,14 @@ describe('EditAccountModal upstream request id header', () => {
     }
   })
 
-  it('loads and submits Antigravity configured project fallback', async () => {
-    const account = buildAntigravityAccount('configured-project')
+  it.each([
+    { name: 'an unchanged fallback', entered: 'configured-project', expected: 'configured-project' },
+    { name: 'a trimmed replacement', entered: '  updated-project  ', expected: 'updated-project' },
+    { name: 'a cleared fallback', entered: '', expected: undefined }
+  ])('submits $name without touching other Antigravity credentials', async ({ entered, expected }) => {
+    const account = buildAntigravityAccount()
+    // Edit receives the redacted admin DTO, not a refresh or access token.
+    const originalCredentials = structuredClone(account.credentials)
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset()
     checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
@@ -576,32 +584,18 @@ describe('EditAccountModal upstream request id header', () => {
     const wrapper = mountModal(account)
     const input = wrapper.get<HTMLInputElement>('[data-testid="antigravity-project-id-input"]')
     expect(input.element.value).toBe('configured-project')
-
-    await input.setValue('  updated-project  ')
+    if (entered !== input.element.value) await input.setValue(entered)
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.antigravity_project_id).toBe(
-      'updated-project'
-    )
-  })
-
-  it('clears Antigravity configured project fallback when input is empty', async () => {
-    const account = buildAntigravityAccount('configured-project')
-    updateAccountMock.mockReset()
-    checkMixedChannelRiskMock.mockReset()
-    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
-    updateAccountMock.mockResolvedValue(account)
-
-    const wrapper = mountModal(account)
-    const input = wrapper.get<HTMLInputElement>('[data-testid="antigravity-project-id-input"]')
-
-    await input.setValue('')
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-
-    expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).not.toHaveProperty(
-      'antigravity_project_id'
-    )
+    const { antigravity_project_id: _originalFallback, ...preserved } = originalCredentials
+    const credentials = updateAccountMock.mock.calls[0][1].credentials
+    expect(credentials).toEqual(expected === undefined ? preserved : {
+      ...preserved, antigravity_project_id: expected
+    })
+    expect(credentials).not.toHaveProperty('refresh_token')
+    expect(credentials).not.toHaveProperty('access_token')
+    expect(account.credentials).toEqual(originalCredentials)
+    wrapper.unmount()
   })
 })

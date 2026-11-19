@@ -73,13 +73,16 @@ describe('applyAntigravityProjectID', () => {
     expect(ANTIGRAVITY_PROJECT_ID_CREDENTIAL_KEY in creds).toBe(false)
   })
 
-  it('edit + empty project id: deletes existing fallback', () => {
-    const creds: Record<string, unknown> = {
-      access_token: 'tok',
-      [ANTIGRAVITY_PROJECT_ID_CREDENTIAL_KEY]: 'old-project'
+  it.each(['', '   '])('edit + blank project id clears only the configured fallback (%j)', (value) => {
+    const otherCredentials = {
+      project_id: 'synthetic-onboard-project',
+      refresh_token: 'synthetic-existing-refresh',
+      plan_type: 'pro',
+      model_mapping: { 'gemini-*': 'gemini-2.5-flash' }
     }
-    applyAntigravityProjectID(creds, '', 'edit')
-    expect(ANTIGRAVITY_PROJECT_ID_CREDENTIAL_KEY in creds).toBe(false)
+    const creds = { ...otherCredentials, [ANTIGRAVITY_PROJECT_ID_CREDENTIAL_KEY]: 'old-project' }
+    applyAntigravityProjectID(creds, value, 'edit')
+    expect(creds).toEqual(otherCredentials)
   })
 
   it('does not affect onboard project_id or other credentials', () => {
