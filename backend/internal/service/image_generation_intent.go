@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
+	"unsafe"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -697,6 +699,77 @@ func CodexImageResponseAdapterEnabled(c *gin.Context) bool {
 	}
 	enabled, _ := value.(bool)
 	return enabled
+}
+
+// openAIPassthroughImageIntent projects the permission and billing decisions
+// from one body lookup. An advertised image tool can affect billing without
+// justifying a permission rejection, so the two decisions are not equivalent.
+func openAIPassthroughImageIntent(model string, body []byte, checkPermission bool) (permission, billing bool) {
+	if isOpenAIImageGenerationModel(model) {
+		return checkPermission, true
+	}
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return false, false
+	}
+	const (
+		modelField uint8 = 1 << iota
+		toolsField
+		inputField
+		choiceField
+		allFields = modelField | toolsField | inputField | choiceField
+	)
+	object := bytes.TrimLeft(body, " \n\r\t")
+	if len(object) == 0 || object[0] != '{' {
+		return false, false
+	}
+	// gjson.ValidBytes already established the object boundary. Borrow the
+	// immutable bytes just for iteration; only boolean decisions leave it.
+	root := gjson.Result{Type: gjson.JSON, Raw: unsafe.String(unsafe.SliceData(object), len(object))}
+	var seen uint8
+	root.ForEach(func(key, value gjson.Result) bool {
+		var field uint8
+		switch key.Str {
+		case "model":
+			field = modelField
+		case "tools":
+			field = toolsField
+		case "input":
+			field = inputField
+		case "tool_choice":
+			field = choiceField
+		}
+		if field == 0 || seen&field != 0 {
+			return true
+		}
+		seen |= field
+		switch field {
+		case modelField:
+			if isOpenAIImageGenerationModel(strings.TrimSpace(value.String())) {
+				billing, permission = true, checkPermission
+			}
+		case toolsField:
+			if value.IsArray() {
+				value.ForEach(func(_, tool gjson.Result) bool {
+					toolType := openAIJSONString(tool.Get("type"))
+					if isOpenAIImageGenerationType(toolType) {
+						billing = true
+						permission = permission || checkPermission && isOpenAIImageGenerationModel(openAIJSONString(tool.Get("model")))
+					} else if toolType == "namespace" && isOpenAIImageGenNamespaceName(openAIJSONString(tool.Get("name"))) {
+						billing = true
+					}
+					return !billing || checkPermission && !permission
+				})
+			}
+		case inputField:
+			billing = billing || openAIJSONInputContainsImageGenTool(value)
+		case choiceField:
+			if openAIJSONToolChoiceSelectsImageGeneration(value) {
+				billing, permission = true, checkPermission
+			}
+		}
+		return seen != allFields && (!billing || checkPermission && !permission)
+	})
+	return permission, billing
 }
 
 // IsImageGenerationIntent classifies requests that can produce generated images.
