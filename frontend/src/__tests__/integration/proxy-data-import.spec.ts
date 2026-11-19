@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import ImportDataModal from '@/components/admin/proxy/ImportDataModal.vue'
 
 const showError = vi.fn()
@@ -43,7 +43,9 @@ describe('Proxy ImportDataModal', () => {
     })
 
     await wrapper.find('form').trigger('submit')
-    expect(showError).toHaveBeenCalledWith('admin.proxies.dataImportSelectFile')
+    expect(wrapper.get('[role="alert"]').text()).toBe('admin.proxies.dataImportSelectFile')
+    expect(showError).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('无效 JSON 时提示解析失败', async () => {
@@ -67,8 +69,10 @@ describe('Proxy ImportDataModal', () => {
 
     await input.trigger('change')
     await wrapper.find('form').trigger('submit')
-    await Promise.resolve()
+    await flushPromises()
 
-    expect(showError).toHaveBeenCalledWith('admin.proxies.dataImportParseFailed')
+    expect(wrapper.get('[role="alert"]').text()).toBe('admin.proxies.dataImportParseFailed')
+    expect(showError).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })
