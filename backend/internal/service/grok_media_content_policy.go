@@ -1,14 +1,15 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/url"
+	"os"
 	"strings"
 	"time"
-
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -19,39 +20,103 @@ const (
 var (
 	errGrokVideoContentURL      = errors.New("grok media status returned an unsupported video content URL")
 	errGrokVideoContentTooLarge = errors.New("grok video content exceeds the download limit")
+	errGrokVideoStagingBusy     = errors.New("grok video staging capacity exhausted")
+	// Four slots at 128 MiB each cap unknown-length disk staging at 512 MiB
+	// per process. Slots are held until the temporary file is removed.
+	grokVideoStagingSlots = make(chan struct{}, 4)
 )
 
-// validateGrokVideoContentLocator returns only a vetted provider URL. Relay
-// paths are markers, never destinations: the caller rebuilds the content URL
-// from the same already-selected account. relayURL is that configured URL.
-func validateGrokVideoContentLocator(body []byte, requestID, relayURL string) (signedURL string, relay bool, err error) {
-	if !gjson.ValidBytes(body) {
-		return "", false, errGrokVideoContentURL
+type grokStatusValue struct{ start, end int }
+
+// Decode the key spelling before checking duplicates. Retain the URL value's
+// byte offsets so status rewriting does not reinterpret or reserialize other fields.
+func grokStatusFields(data []byte, names ...string) (map[string]grokStatusValue, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if open, err := decoder.Token(); err != nil || open != json.Delim('{') {
+		return nil, errGrokVideoContentURL
 	}
-	for _, field := range []string{"request_id", "id"} {
-		if id := gjson.GetBytes(body, field); id.Exists() && strings.TrimSpace(id.String()) != requestID {
-			return "", false, errGrokVideoContentURL
+	fields := make(map[string]grokStatusValue, len(names))
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return nil, errGrokVideoContentURL
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return nil, errGrokVideoContentURL
+		}
+		for _, name := range names {
+			if key != name {
+				continue
+			}
+			if _, duplicate := fields[name]; duplicate {
+				return nil, errGrokVideoContentURL
+			}
+			end := int(decoder.InputOffset())
+			fields[name] = grokStatusValue{end - len(raw), end}
 		}
 	}
-	value := gjson.GetBytes(body, "video.url")
-	if !value.Exists() || value.Type == gjson.Null || (value.Type == gjson.String && strings.TrimSpace(value.String()) == "") {
-		return "", false, nil
+	if close, err := decoder.Token(); err != nil || close != json.Delim('}') {
+		return nil, errGrokVideoContentURL
 	}
-	if value.Type != gjson.String {
-		return "", false, errGrokVideoContentURL
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, errGrokVideoContentURL
 	}
-	lookup, err := url.Parse(strings.TrimSpace(value.String()))
+	return fields, nil
+}
+
+func grokStatusContentValue(data []byte, requestID string) (grokStatusValue, string, error) {
+	fields, err := grokStatusFields(data, "id", "request_id", "status", "video")
+	if err != nil {
+		return grokStatusValue{}, "", err
+	}
+	for _, name := range []string{"id", "request_id", "status"} {
+		if field, ok := fields[name]; ok {
+			var value *string
+			if err := json.Unmarshal(data[field.start:field.end], &value); err != nil || value == nil ||
+				(name != "status" && strings.TrimSpace(*value) != requestID) {
+				return grokStatusValue{}, "", errGrokVideoContentURL
+			}
+		}
+	}
+	video, ok := fields["video"]
+	if !ok || bytes.Equal(data[video.start:video.end], []byte("null")) {
+		return grokStatusValue{}, "", nil
+	}
+	videoFields, err := grokStatusFields(data[video.start:video.end], "url")
+	if err != nil {
+		return grokStatusValue{}, "", err
+	}
+	value, ok := videoFields["url"]
+	if !ok {
+		return grokStatusValue{}, "", nil
+	}
+	value.start += video.start
+	value.end += video.start
+	var locator string
+	if err := json.Unmarshal(data[value.start:value.end], &locator); err != nil {
+		return grokStatusValue{}, "", errGrokVideoContentURL
+	}
+	return value, strings.TrimSpace(locator), nil
+}
+
+// Relay values are markers, not destinations. The caller rebuilds the content
+// URL from the same selected account after validating the marker's origin/path.
+func validateGrokVideoContentLocator(body []byte, requestID, relayURL string) (signedURL string, relay bool, err error) {
+	_, value, err := grokStatusContentValue(body, requestID)
+	if err != nil || value == "" {
+		return "", false, err
+	}
+	lookup, err := url.Parse(value)
 	if err != nil || lookup.User != nil || lookup.Opaque != "" || lookup.Fragment != "" || lookup.EscapedPath() == "" {
 		return "", false, errGrokVideoContentURL
 	}
 	configured, _ := url.Parse(relayURL)
-	// The relay's protected filename must point at this task, and absolutely
-	// addressed relay markers must match the selected account's actual origin.
 	canonical := "/videos/" + url.PathEscape(requestID) + "/content"
 	path := lookup.EscapedPath()
 	relayPath := path == canonical || path == "/v1"+canonical || (configured != nil && path == configured.EscapedPath())
 	if relayPath && lookup.RawQuery == "" && !lookup.ForceQuery {
-		if lookup.Scheme == "" && lookup.Host == "" && strings.HasPrefix(value.String(), "/") {
+		if lookup.Scheme == "" && lookup.Host == "" && strings.HasPrefix(value, "/") {
 			return "", true, nil
 		}
 		if configured != nil && configured.Host != "" && sameGrokVideoOrigin(lookup, configured) {
@@ -67,6 +132,20 @@ func validateGrokVideoContentLocator(body []byte, requestID, relayURL string) (s
 		return "", false, errGrokVideoContentURL
 	}
 	return lookup.String(), false, nil
+}
+
+func rewriteGrokVideoLocator(body []byte, taskID, localURL string) ([]byte, error) {
+	span, value, err := grokStatusContentValue(body, taskID)
+	if err != nil || value == "" {
+		return body, err
+	}
+	quoted, err := json.Marshal(localURL)
+	if err != nil {
+		return nil, err
+	}
+	out := append(make([]byte, 0, len(body)+len(quoted)), body[:span.start]...)
+	out = append(out, quoted...)
+	return append(out, body[span.end:]...), nil
 }
 
 func sameGrokVideoOrigin(a, b *url.URL) bool {
@@ -87,6 +166,41 @@ func sameGrokVideoOrigin(a, b *url.URL) bool {
 
 func grokVideoDownloadContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(WithHTTPUpstreamRedirectsDisabled(parent), grokVideoContentTimeout)
+}
+
+// For an unknown length, stage up to the cap before committing any response.
+// Otherwise a chunked client could mistake the capped prefix for a full video.
+func stageGrokVideoContent(ctx context.Context, src io.Reader, limit int64) (*os.File, int64, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, nil, err
+	}
+	select {
+	case grokVideoStagingSlots <- struct{}{}:
+	default:
+		return nil, 0, nil, errGrokVideoStagingBusy
+	}
+	file, err := os.CreateTemp("", "grok-video-*")
+	if err != nil {
+		<-grokVideoStagingSlots
+		return nil, 0, nil, err
+	}
+	cleanup := func() {
+		_ = file.Close()
+		_ = os.Remove(file.Name())
+		<-grokVideoStagingSlots
+	}
+	length, err := copyGrokVideoContent(file, src, limit)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		_, err = file.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		cleanup()
+		return nil, 0, nil, err
+	}
+	return file, length, cleanup, nil
 }
 
 func copyGrokVideoContent(dst io.Writer, src io.Reader, limit int64) (int64, error) {

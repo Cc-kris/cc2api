@@ -513,7 +513,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 				completedAt = time.Now()
 			}
 			if localURL := grokMediaContentProxyURL(c, requestID); localURL != "" {
-				respBody, err = sjson.SetBytes(respBody, "video.url", localURL)
+				respBody, err = rewriteGrokVideoLocator(respBody, requestID, localURL)
 				if err != nil {
 					return nil, fmt.Errorf("rewrite grok media status content URL: %w", err)
 				}
@@ -679,7 +679,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		s.updateGrokUsageFromResponse(ctx, account, contentResp.Header, contentResp.StatusCode)
 	}
 	observedAt := time.Now()
-	written, err := writeGrokMediaContentResponse(c, contentResp)
+	written, err := writeGrokMediaContentResponse(upstreamCtx, c, contentResp)
 	if err != nil {
 		if signedContent && !errors.Is(err, errGrokVideoContentTooLarge) {
 			return nil, fmt.Errorf("grok video download failed")
@@ -1070,23 +1070,33 @@ func writeGrokMediaResponse(c *gin.Context, resp *http.Response, body []byte, fi
 	c.Data(resp.StatusCode, contentType, body)
 }
 
-func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) (int64, error) {
+func writeGrokMediaContentResponse(ctx context.Context, c *gin.Context, resp *http.Response) (int64, error) {
 	if c == nil || resp == nil || resp.Body == nil {
 		return 0, fmt.Errorf("grok media content response is incomplete")
 	}
 	length := resp.ContentLength
 	if value := strings.TrimSpace(resp.Header.Get("Content-Length")); value != "" {
-		if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
-			length = parsed
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed < 0 {
+			return 0, fmt.Errorf("invalid grok video content length")
 		}
+		length = parsed
 	}
 	if length > grokVideoContentMaxBytes {
 		return 0, errGrokVideoContentTooLarge
 	}
+	var body io.Reader = resp.Body
+	if length <= 0 {
+		file, size, cleanup, err := stageGrokVideoContent(ctx, body, grokVideoContentMaxBytes)
+		if err != nil {
+			return 0, err
+		}
+		defer cleanup()
+		body, length = file, size
+	}
 
 	for _, name := range []string{
 		"Content-Type",
-		"Content-Length",
 		"Content-Range",
 		"Accept-Ranges",
 		"Content-Disposition",
@@ -1095,9 +1105,7 @@ func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) (int64, 
 			c.Header(name, value)
 		}
 	}
-	if strings.TrimSpace(c.Writer.Header().Get("Content-Length")) == "" && resp.ContentLength >= 0 {
-		c.Header("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-	}
+	c.Header("Content-Length", strconv.FormatInt(length, 10))
 	mediaType, _, _ := mime.ParseMediaType(c.Writer.Header().Get("Content-Type"))
 	if mediaType != "application/octet-stream" && mediaType != "multipart/byteranges" && !strings.HasPrefix(mediaType, "video/") {
 		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
@@ -1109,7 +1117,11 @@ func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) (int64, 
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Status(resp.StatusCode)
 	MarkResponseCommitted(c)
-	return copyGrokVideoContent(c.Writer, resp.Body, grokVideoContentMaxBytes)
+	written, err := io.CopyN(c.Writer, body, length)
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
+	return written, err
 }
 
 func grokMediaContentProxyURL(c *gin.Context, requestID string) string {
