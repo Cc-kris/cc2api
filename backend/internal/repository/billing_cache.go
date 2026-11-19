@@ -479,6 +479,10 @@ local ver = redis.call("HGET", KEYS[1], "schema_version")
 if ver == false or tonumber(ver) ~= tonumber(ARGV[3]) then
     return 0
 end
+local limits = redis.call("HMGET", KEYS[1], "daily_limit", "weekly_limit", "monthly_limit")
+if limits[1] == "" and limits[2] == "" and limits[3] == "" then
+    return 0
+end
 redis.call("HINCRBYFLOAT", KEYS[1], "daily_usage", ARGV[1])
 redis.call("HINCRBYFLOAT", KEYS[1], "weekly_usage", ARGV[1])
 redis.call("HINCRBYFLOAT", KEYS[1], "monthly_usage", ARGV[1])

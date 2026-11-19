@@ -101,9 +101,11 @@ func TestUserPlatformQuotaCache_IncrHitAccumulates(t *testing.T) {
 	c, _ := newMiniRedisCache(t)
 	ctx := context.Background()
 	// SchemaVersion 必须显式设为 V1,否则 Lua 脚本会因 schema 不匹配而 return 0,跳过累加。
+	limit := 5.0
 	_ = c.SetUserPlatformQuotaCache(ctx, 1, "openai", &service.UserPlatformQuotaCacheEntry{
 		Version:       1,
 		SchemaVersion: service.UserPlatformQuotaCacheSchemaV1,
+		DailyLimitUSD: &limit,
 	}, time.Minute)
 	if err := c.IncrUserPlatformQuotaUsageCache(ctx, 1, "openai", 0.5, time.Minute); err != nil {
 		t.Fatal(err)
@@ -117,6 +119,30 @@ func TestUserPlatformQuotaCache_IncrHitAccumulates(t *testing.T) {
 	}
 	if got.Version != 3 {
 		t.Errorf("version = %d, want 3 (initial 1 + 2 incr)", got.Version)
+	}
+}
+
+func TestUserPlatformQuotaCache_SentinelIsNotIncrementedOrRenewed(t *testing.T) {
+	c, mr := newMiniRedisCache(t)
+	ctx := context.Background()
+	const userID = 1
+	const platform = "anthropic"
+	ttl := time.Hour
+	if err := c.SetUserPlatformQuotaCache(ctx, userID, platform, &service.UserPlatformQuotaCacheEntry{
+		SchemaVersion: service.UserPlatformQuotaCacheSchemaV1,
+	}, ttl); err != nil {
+		t.Fatal(err)
+	}
+	mr.FastForward(time.Minute)
+	if err := c.IncrUserPlatformQuotaUsageCache(ctx, userID, platform, 1, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	key := userPlatformQuotaCacheKey(userID, platform)
+	if got := mr.TTL(key); got != ttl-time.Minute {
+		t.Fatalf("sentinel TTL changed to %v; want %v", got, ttl-time.Minute)
+	}
+	if got := mr.HGet(key, "daily_usage"); got != "0" {
+		t.Fatalf("sentinel accumulated usage %q", got)
 	}
 }
 

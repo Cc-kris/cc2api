@@ -1084,6 +1084,8 @@ billing:
   # Cache TTL (seconds) for per-user × per-platform quota records
   # 用户 × 平台 quota 缓存 TTL（秒），默认 86400=1天，覆盖典型 daily 窗口
   user_platform_quota_cache_ttl_seconds: 86400
+  # Cache TTL (seconds) for missing user/platform quota rows; <= 0 falls back to 3600.
+  user_platform_quota_sentinel_ttl_seconds: 3600
   # In-flight balance reservation (Redis, balance mode only). At admission the
   # gateway estimates the request's maximum cost with the same pricing function
   # used for billing (input ~ body bytes / 4, output = max_tokens) and atomically
