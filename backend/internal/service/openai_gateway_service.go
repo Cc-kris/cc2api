@@ -2810,6 +2810,20 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return s.forwardOpenAIPassthrough(ctx, c, account, originalBody, reqModel, reasoningEffort, reqStream, startTime)
 	}
 
+	if wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && clientTransport != OpenAIClientTransportWS &&
+		!compatMessagesBridge && !responsesLite && isOpenAIResponsesRequestPath(c) && rawOpenAIResponsesRequestPathSuffix(c) == "" {
+		filtered, changed, filterErr := filterOpenAIResponsesNoneReasoningEffortForAccount(account, body)
+		if filterErr != nil {
+			return nil, filterErr
+		}
+		if changed {
+			// Decode and build retries from the same account-local bytes. Do
+			// not mutate the caller's body or retain its pre-filter parse.
+			body = filtered
+			releaseOpenAIParsedRequestBody(c)
+		}
+	}
+
 	requestView := openAIRequestView{body: body}
 	var reqBody map[string]any
 	var deferredInput []byte
