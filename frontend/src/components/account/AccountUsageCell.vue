@@ -360,6 +360,7 @@
         <UsageProgressBar
           v-if="!grokWeeklyBillingBar && !grokIsFree && grokRequestQuotaBar"
           :label="t('admin.accounts.usageWindow.grokRequests')"
+          :meter-label="t('admin.accounts.usageWindow.grokRequestsRemaining')"
           :utilization="grokRequestQuotaBar.utilization"
           :resets-at="grokRequestQuotaBar.resetsAt"
           :remaining-capacity="true"
@@ -368,6 +369,7 @@
         <UsageProgressBar
           v-if="!grokWeeklyBillingBar && !grokIsFree && grokTokenQuotaBar"
           :label="t('admin.accounts.usageWindow.grokTokens')"
+          :meter-label="t('admin.accounts.usageWindow.grokTokensRemaining')"
           :utilization="grokTokenQuotaBar.utilization"
           :resets-at="grokTokenQuotaBar.resetsAt"
           :remaining-capacity="true"

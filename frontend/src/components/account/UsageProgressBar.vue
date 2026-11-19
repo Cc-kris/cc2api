@@ -30,20 +30,29 @@
       <!-- Label badge (fixed width for alignment) -->
       <span
         :class="['w-[32px] shrink-0 rounded px-1 text-center text-[10px] font-medium', labelClass]"
+        :aria-hidden="remainingCapacity || undefined"
       >
         {{ label }}
       </span>
 
       <!-- Progress bar container -->
-      <div class="h-1.5 w-8 shrink-0 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
+      <div
+        class="h-1.5 w-8 shrink-0 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700"
+        :role="remainingCapacity ? 'meter' : undefined"
+        :aria-label="remainingCapacity ? (meterLabel || label) : undefined"
+        :aria-valuemin="remainingCapacity ? 0 : undefined"
+        :aria-valuemax="remainingCapacity ? 100 : undefined"
+        :aria-valuenow="remainingCapacity ? boundedPercent : undefined"
+        :aria-valuetext="remainingCapacity ? displayPercent : undefined"
+      >
         <div
-          :class="['h-full transition-all duration-300', barClass]"
+          :class="['h-full motion-safe:transition-[width] duration-300', barClass]"
           :style="{ width: barWidth }"
         ></div>
       </div>
 
       <!-- Percentage -->
-      <span :class="['w-[32px] shrink-0 text-right text-[10px] font-medium', textClass]">
+      <span :class="['w-[32px] shrink-0 text-right text-[10px] font-medium', textClass]" :aria-hidden="remainingCapacity || undefined">
         {{ displayPercent }}
       </span>
 
@@ -69,6 +78,8 @@ const props = defineProps<{
   color: 'indigo' | 'emerald' | 'purple' | 'amber'
   windowStats?: WindowStats | null
   showNowWhenIdle?: boolean
+  remainingCapacity?: boolean
+  meterLabel?: string
 }>()
 
 const { t } = useI18n()
@@ -107,48 +118,45 @@ const labelClass = computed(() => {
   return colors[props.color]
 })
 
-// Progress bar color based on utilization
-const barClass = computed(() => {
-  if (props.utilization >= 100) {
-    return 'bg-red-500'
-  } else if (props.utilization >= 80) {
-    return 'bg-amber-500'
+const boundedPercent = computed(() => Math.min(100, Math.max(0, props.utilization)))
+const severity = computed(() => {
+  if (props.remainingCapacity) {
+    if (boundedPercent.value <= 20) return 'critical'
+    if (boundedPercent.value <= 50) return 'warning'
   } else {
-    return 'bg-green-500'
+    if (props.utilization >= 100) return 'critical'
+    if (props.utilization >= 80) return 'warning'
   }
+  return 'normal'
 })
 
-// Text color based on utilization
-const textClass = computed(() => {
-  if (props.utilization >= 100) {
-    return 'text-red-600 dark:text-red-400'
-  } else if (props.utilization >= 80) {
-    return 'text-amber-600 dark:text-amber-400'
-  } else {
-    return 'text-gray-600 dark:text-gray-400'
-  }
-})
+const barClass = computed(() => (props.remainingCapacity ? {
+  critical: 'bg-red-700 dark:bg-red-400',
+  warning: 'bg-amber-700 dark:bg-amber-400',
+  normal: 'bg-green-700 dark:bg-green-400'
+} : {
+  critical: 'bg-red-500', warning: 'bg-amber-500', normal: 'bg-green-500'
+})[severity.value])
 
-// Bar width (capped at 100%)
-const barWidth = computed(() => {
-  return `${Math.min(props.utilization, 100)}%`
-})
+const textClass = computed(() => ({
+  critical: 'text-red-600 dark:text-red-400',
+  warning: props.remainingCapacity ? 'text-amber-700 dark:text-amber-400' : 'text-amber-600 dark:text-amber-400',
+  normal: 'text-gray-600 dark:text-gray-400'
+})[severity.value])
 
-// Display percentage (cap at 999% for readability)
+const barWidth = computed(() => `${boundedPercent.value}%`)
 const displayPercent = computed(() => {
-  const percent = Math.round(props.utilization)
+  const percent = Math.round(props.remainingCapacity ? boundedPercent.value : props.utilization)
   return percent > 999 ? '>999%' : `${percent}%`
 })
 
-const shouldShowResetTime = computed(() => {
-  if (props.resetsAt) return true
-  return Boolean(props.showNowWhenIdle && props.utilization <= 0)
-})
+const showIdleReset = computed(() => !props.remainingCapacity && props.showNowWhenIdle && props.utilization <= 0)
+const shouldShowResetTime = computed(() => Boolean(props.resetsAt || showIdleReset.value))
 
 // Format reset time
 const formatResetTime = computed(() => {
   // For rolling windows, when utilization is 0%, treat as immediately available.
-  if (props.showNowWhenIdle && props.utilization <= 0) {
+  if (showIdleReset.value) {
     return '现在'
   }
 

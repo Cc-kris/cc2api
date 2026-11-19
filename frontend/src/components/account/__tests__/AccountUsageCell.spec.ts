@@ -137,6 +137,27 @@ describe('AccountUsageCell', () => {
     expect(wrapper.find('[data-test="grok-probe"]').exists()).toBe(true)
   })
 
+  it('renders distinct request and token meters from remaining/limit, clamped at both bounds', async () => {
+    getUsage.mockResolvedValue({
+      subscription_tier: 'SuperGrok', grok_quota_snapshot_state: 'observed',
+      grok_request_quota: { limit: 100, remaining: 110, reset_at: '2026-11-20T00:00:00Z' },
+      grok_token_quota: { limit: 1000, remaining: -1 }
+    })
+    const wrapper = mount(AccountUsageCell, {
+      props: { account: makeAccount({ id: 4541, platform: 'grok' }) },
+      global: { stubs: { GrokQuotaProbeCell: true } }
+    })
+    await flushPromises()
+    const meters = wrapper.findAll('[role="meter"]')
+    expect(meters.map(meter => [meter.attributes('aria-label'), meter.attributes('aria-valuetext')])).toEqual([
+      ['admin.accounts.usageWindow.grokRequestsRemaining', '100%'],
+      ['admin.accounts.usageWindow.grokTokensRemaining', '0%']
+    ])
+    expect(meters[0].get('div').classes()).toContain('bg-green-700')
+    expect(meters[1].get('div').classes()).toContain('bg-red-700')
+    wrapper.unmount()
+  })
+
   it('Antigravity 图片用量会聚合新旧 image 模型', async () => {
     getUsage.mockResolvedValue({
       antigravity_quota: {
