@@ -33,27 +33,45 @@ func TestGrokCatalogParserParity(t *testing.T) {
 func TestGrokCatalogParserRejectsBadInput(t *testing.T) {
 	t.Parallel()
 
-	inputs := []string{
-		`{"error":{"message":"denied"}}`,
-		`{"error":{"message":"denied"},"data":[{"model":"grok-4.7"}]}`,
-		`{"data":[{"id":123}]}`,
-		`{"data":[{}]}`,
-		`{"data":[]}`,
-		`{"data":`,
-		`null`,
-		`{"models":{}}`,
-		`{"models":{"grok-4.7":{"model":"grok-4.7"}}}`,
+	invalid := errGrokCatalogInvalidResponse
+	empty := errGrokCatalogEmpty
+	cases := []struct {
+		name string
+		body string
+		want error
+	}{
+		{"error object", `{"error":{"message":"denied"}}`, invalid},
+		{"error with valid data", `{"error":{"message":"denied"},"data":[{"model":"grok-4.7"}]}`, invalid},
+		{"malformed JSON", `{"data":`, invalid},
+		{"blank body", ` `, invalid},
+		{"null root", `null`, invalid},
+		{"string root", `"grok-4.7"`, invalid},
+		{"number root", `42`, invalid},
+		{"boolean root", `true`, invalid},
+		{"no catalog key", `{"entries":["grok-4.7"]}`, invalid},
+		{"object-valued data", `{"data":{"id":"grok-4.7"}}`, invalid},
+		{"object-valued models", `{"models":{"grok-4.7":{"model":"grok-4.7"}}}`, invalid},
+		{"null data with valid models", `{"data":null,"models":["grok-4.7"]}`, invalid},
+		{"scalar models with valid data", `{"data":["grok-4.7"],"models":"grok-4.7"}`, invalid},
+		{"nested bare entry", `["grok-4.7",["other"]]`, invalid},
+		{"null data entry", `{"data":["grok-4.7",null]}`, invalid},
+		{"scalar models entry", `{"models":["grok-4.7",false]}`, invalid},
+		{"number ID", `{"data":[{"id":123}]}`, invalid},
+		{"object ID after valid entry", `{"models":["grok-4.7",{"id":{"value":"denied"}}]}`, invalid},
+		{"entry has no ID", `{"data":[{}]}`, empty},
+		{"empty bare array", `[]`, empty},
+		{"empty data array", `{"data":[]}`, empty},
+		{"empty models array", `{"models":[]}`, empty},
 	}
-	for _, input := range inputs {
-		t.Run(input, func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			for _, parse := range []func([]byte) ([]string, error){
 				parseGrokCatalogModelIDs,
 				extractGrokUpstreamModelIDs,
-				parseGrokCatalogModelIDs,
 			} {
-				ids, err := parse([]byte(input))
-				require.Error(t, err)
+				ids, err := parse([]byte(tc.body))
+				require.ErrorIs(t, err, tc.want)
 				require.Empty(t, ids)
 				require.NotContains(t, err.Error(), "denied")
 				require.NotContains(t, err.Error(), "grok-4.7")

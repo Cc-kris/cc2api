@@ -233,6 +233,64 @@ func TestGrokCatalogPersistKeepsNewerSnapshotWhenObservationIsOlder(t *testing.T
 	require.Equal(t, "keep", stored.Extra["unrelated"])
 }
 
+func TestGrokCatalogPersistInterleavedFailuresPreserveSuccess(t *testing.T) {
+	t.Parallel()
+
+	const accountID = 25
+	ctx := context.Background()
+	repo := newGrokCatalogMemoryRepo(&Account{ID: accountID, Platform: PlatformGrok})
+	successScope, err := NewGrokCatalogScope(accountID, AccountTypeAPIKey, "https://catalog.example.invalid/v1/models?revision=1")
+	require.NoError(t, err)
+	failureScope, err := NewGrokCatalogScope(accountID, AccountTypeAPIKey, "https://catalog.example.invalid/v1/models?revision=2")
+	require.NoError(t, err)
+	success := grokCatalogPersistSuccess(successScope, "2026-10-25T02:00:00Z", "2026-10-25T02:00:01Z", "kept")
+	newerFailure := GrokCatalogObservation{Attempt: GrokCatalogAttempt{
+		StartedAt: "2026-10-25T04:00:00Z", FinishedAt: "2026-10-25T04:00:01Z",
+		Status: "failed", ErrorCode: "http_error", Scope: failureScope,
+	}}
+	wantSuccess := GrokObservedModelsSnapshot{
+		Models: []string{"kept"}, FetchedAt: success.Attempt.FinishedAt, Source: "upstream_v1_models",
+		Scope: successScope, SuccessStartedAt: success.Attempt.StartedAt, LastAttempt: &success.Attempt,
+	}
+	wantFailure := wantSuccess
+	wantFailure.LastAttempt = &newerFailure.Attempt
+
+	failure := func(started, finished string) GrokCatalogObservation {
+		return GrokCatalogObservation{Attempt: GrokCatalogAttempt{
+			StartedAt: started, FinishedAt: finished,
+			Status: "failed", ErrorCode: "transport", Scope: failureScope,
+		}}
+	}
+	steps := []struct {
+		name        string
+		observation GrokCatalogObservation
+		want        *GrokObservedModelsSnapshot
+		write       int
+	}{
+		{"record success", success, &wantSuccess, 1},
+		{"older failure finishes after success", failure("2026-10-25T01:00:00Z", "2026-10-25T03:00:01Z"), &wantSuccess, 0},
+		{"equal instant failure cannot flip success", failure("2026-10-25T03:00:00+01:00", "2026-10-25T03:00:05+01:00"), &wantSuccess, 0},
+		{"newer failure advances only last attempt", newerFailure, &wantFailure, 1},
+		{"middle failure cannot replace latest failure", failure("2026-10-25T03:00:00Z", "2026-10-25T05:00:00Z"), &wantFailure, 0},
+		{"repeat latest failure is idempotent", newerFailure, &wantFailure, 0},
+	}
+	for _, step := range steps {
+		if !t.Run(step.name, func(t *testing.T) {
+			writesBefore := repo.casCalls
+			got, err := PersistGrokCatalogObservation(ctx, repo, accountID, step.observation)
+			require.NoError(t, err)
+			require.Equal(t, step.want, got)
+			require.Equal(t, step.write, repo.casCalls-writesBefore)
+			stored, err := repo.GetByID(ctx, accountID)
+			require.NoError(t, err)
+			require.Equal(t, step.want, parseGrokObservedModels(stored.Extra))
+		}) {
+			return // The remaining steps depend on the snapshot written by this step.
+		}
+	}
+	require.Zero(t, repo.updateExtraCalls)
+}
+
 func TestGrokCatalogPersistCancelStopsImmediately(t *testing.T) {
 	t.Parallel()
 
