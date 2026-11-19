@@ -5,9 +5,35 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
+
+// mergeManagedCatalogExtra keeps catalog fields out of generic writes. For a
+// full Extra replacement, current must come from the row locked for update.
+func mergeManagedCatalogExtra(incoming, current map[string]any) map[string]any {
+	for _, key := range []string{service.GrokObservedModelsExtraKey, service.UpstreamModelMetadataExtraKey} {
+		_, supplied := incoming[key]
+		_, saved := current[key]
+		if !supplied && !saved {
+			continue
+		}
+		extra := maps.Clone(incoming)
+		if extra == nil {
+			extra = make(map[string]any, 2)
+		}
+		for _, owned := range []string{service.GrokObservedModelsExtraKey, service.UpstreamModelMetadataExtraKey} {
+			delete(extra, owned)
+			if value, ok := current[owned]; ok {
+				extra[owned] = value
+			}
+		}
+		return extra
+	}
+	return incoming
+}
 
 var errGrokCatalogInvalidJSON = errors.New("grok model catalog: invalid json")
 

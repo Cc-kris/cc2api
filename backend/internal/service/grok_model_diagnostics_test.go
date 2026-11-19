@@ -326,7 +326,7 @@ func TestGrokModelDiagnosticsUsesActualRuntimeMapping(t *testing.T) {
 	snap := grokDiagnosticFreshSnapshot(scope, now)
 	snap.Models = append(snap.Models, "custom-model")
 	diag = EvaluateGrokModelDiagnostics(account, scope, snap, now)
-	require.Equal(t, GrokModelDiagnosticItem{Requested: "bare", Upstream: "grok-4.6", Status: "unverifiable"}, diagnosticByRequested(diag.Mappings)["bare"])
+	require.Equal(t, GrokModelDiagnosticItem{Requested: "bare", Upstream: "grok", Status: "unverifiable"}, diagnosticByRequested(diag.Mappings)["bare"])
 	require.Equal(t, "unverifiable", diagnosticByRequested(diag.Mappings)["custom"].Status)
 }
 

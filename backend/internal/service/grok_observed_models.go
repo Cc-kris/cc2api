@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
 
-const grokObservedModelsExtraKey = "grok_observed_models"
+const GrokObservedModelsExtraKey = "grok_observed_models"
+const grokObservedModelsExtraKey = GrokObservedModelsExtraKey
+const UpstreamModelMetadataExtraKey = "upstream_model_metadata"
 const grokObservedModelsTTL = 6 * time.Hour
 
 func parseGrokObservedModels(extra map[string]any) *GrokObservedModelsSnapshot {
@@ -108,12 +111,14 @@ func grokObservedSnapshotFresh(snap *GrokObservedModelsSnapshot, scope *GrokCata
 	return now.Sub(fetched) < grokObservedModelsTTL
 }
 
+// Go's time.Parse accepts some non-RFC3339 forms, including one-digit
+// hours, comma decimals, and out-of-range offsets. Those are not evidence.
+var grokCatalogRFC3339 = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
+
 func parseGrokCatalogTimestamp(value string) (time.Time, bool) {
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		parsed, err := time.Parse(layout, strings.TrimSpace(value))
-		if err == nil {
-			return parsed, true
-		}
+	if !grokCatalogRFC3339.MatchString(value) {
+		return time.Time{}, false
 	}
-	return time.Time{}, false
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	return parsed, err == nil
 }

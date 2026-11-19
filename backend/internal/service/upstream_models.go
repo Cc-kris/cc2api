@@ -45,10 +45,9 @@ func (e *UpstreamModelSyncError) Error() string {
 	if e == nil {
 		return ""
 	}
-	if e.Err == nil {
-		return e.Message
-	}
-	return e.Message + ": " + e.Err.Error()
+	// Transport and parser errors may contain request URLs or reflected data.
+	// Keep the cause available to errors.Is/As, not to logs or clients.
+	return e.SafeMessage()
 }
 
 func (e *UpstreamModelSyncError) Unwrap() error {
@@ -177,7 +176,8 @@ func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account
 		return nil, req, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices ||
+		(account.IsGrok() && resp.StatusCode != http.StatusOK) {
 		return nil, req, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, Message: fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode), StatusCode: resp.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, upstreamModelsBodyLimit+1))
@@ -229,10 +229,18 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 		return nil, newUpstreamModelSyncConfigError("Account is required", nil)
 	}
 
-	var (
-		authToken string
-		isOAuth   = account.IsGrokOAuth()
-	)
+	switch account.Type {
+	case AccountTypeAPIKey, AccountTypeOAuth:
+	default:
+		return nil, newUpstreamModelSyncUnsupportedError("Unsupported Grok account type for upstream model sync", nil)
+	}
+	// Reject invalid destinations before invoking the manual token provider,
+	// which may need to refresh an existing authorized credential.
+	modelsURL, err := s.grokModelDiagnosticsModelsURL(ctx, account)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
+	}
+	var authToken string
 	switch account.Type {
 	case AccountTypeAPIKey:
 		authToken = strings.TrimSpace(account.GetCredential("api_key"))
@@ -251,32 +259,33 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 		if authToken == "" {
 			return nil, newUpstreamModelSyncConfigError("No Grok access token is available", nil)
 		}
-	default:
-		return nil, newUpstreamModelSyncUnsupportedError(fmt.Sprintf("Unsupported Grok account type for upstream model sync: %s", account.Type), nil)
 	}
 
-	modelsURL, err := s.grokModelDiagnosticsModelsURL(ctx, account)
-	if err != nil {
-		return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(ctx), http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid Grok model list URL", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
-	if isOAuth {
-		applyGrokCLIHeaders(req.Header)
-		if isGrokCLIProxyTarget(req.URL.String()) {
-			if userID := strings.TrimSpace(account.GetCredential("sub")); userID != "" {
-				req.Header.Set("X-UserID", userID)
-			}
-			if email := strings.TrimSpace(account.GetCredential("email")); email != "" {
-				req.Header.Set("X-Email", email)
-			}
+	account.ApplyHeaderOverrides(req.Header)
+	trustedCLI := account.IsGrokOAuth() && isGrokCLIProxyTarget(modelsURL)
+	for key := range req.Header {
+		name := strings.ToLower(key)
+		if strings.HasPrefix(name, "x-grok-client-") || name == "x-xai-token-auth" ||
+			name == "x-authenticateresponse" || name == "x-userid" || name == "x-email" ||
+			(trustedCLI && name == "user-agent") {
+			delete(req.Header, key)
 		}
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	if trustedCLI {
+		applyGrokCLIHeaders(req.Header)
+		if userID := strings.TrimSpace(account.GetCredential("sub")); userID != "" {
+			req.Header.Set("X-UserID", userID)
+		}
+		if email := strings.TrimSpace(account.GetCredential("email")); email != "" {
+			req.Header.Set("X-Email", email)
+		}
+	}
 	return req, nil
 }
 

@@ -95,7 +95,7 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(account.Extra)).
+		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, nil))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -173,7 +173,7 @@ func (r *accountRepository) CreateWithUpstreamMultiplierAudit(ctx context.Contex
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(account.Extra)).
+		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, nil))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -423,7 +423,7 @@ func (r *accountRepository) UpdateAccountWithUpstreamMultiplierAudit(
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(account.Extra)).
+		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, current.Extra))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -526,6 +526,7 @@ func (r *accountRepository) UpdateAccountWithUpstreamMultiplierAudit(
 	account.UpstreamCostMultiplierSource = "account_config"
 	account.CurrentFinanceProfileID = &profileID
 	account.UpdatedAt = updated.UpdatedAt
+	account.Extra = updated.Extra
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(account.GroupIDs)); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue audited account update failed: account=%d err=%v", account.ID, err)
 	}
@@ -905,13 +906,29 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 		schedulable = false
 	}
 
-	builder := r.client.Account.UpdateOneID(account.ID).
+	client := r.client
+	tx, err := client.Tx(ctx)
+	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+		return err
+	}
+	if tx != nil {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
+	}
+	// Preserve sync-owned JSON under the same row lock as the edit. A
+	// service-level merge from the pre-edit read can still race catalog CAS.
+	current, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).
+		Select(dbaccount.FieldExtra).ForUpdate().Only(ctx)
+	if err != nil {
+		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	builder := client.Account.UpdateOneID(account.ID).
 		SetName(account.Name).
 		SetNillableNotes(account.Notes).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(account.Extra)).
+		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, current.Extra))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -991,7 +1008,13 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
 	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	account.UpdatedAt = updated.UpdatedAt
+	account.Extra = updated.Extra
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(account.GroupIDs)); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue account update failed: account=%d err=%v", account.ID, err)
 	}
@@ -2202,6 +2225,7 @@ func (r *accountRepository) AutoPauseExpiredAccounts(ctx context.Context, now ti
 }
 
 func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates map[string]any) error {
+	updates = mergeManagedCatalogExtra(updates, nil)
 	if len(updates) == 0 {
 		return nil
 	}
@@ -2340,8 +2364,8 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 		args = append(args, payload)
 		idx++
 	}
-	if len(updates.Extra) > 0 {
-		payload, err := json.Marshal(updates.Extra)
+	if extra := mergeManagedCatalogExtra(updates.Extra, nil); len(extra) > 0 {
+		payload, err := json.Marshal(extra)
 		if err != nil {
 			return "", nil, false, err
 		}

@@ -259,11 +259,16 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	if req != nil && req.URL != nil {
 		targetHost = req.URL.Host
 	}
-	proxyInfo := "direct"
-	if proxyURL != "" {
-		proxyInfo = proxyURL
+	protectedRequest := req != nil && service.HTTPUpstreamRedirectsDisabled(req.Context())
+	if protectedRequest {
+		slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "proxied", proxyURL != "")
+	} else {
+		proxyInfo := "direct"
+		if proxyURL != "" {
+			proxyInfo = proxyURL
+		}
+		slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "target", targetHost, "proxy", proxyInfo, "profile", profile.Name)
 	}
-	slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "target", targetHost, "proxy", proxyInfo, "profile", profile.Name)
 
 	if err := s.validateRequestHost(req); err != nil {
 		return nil, err
@@ -271,7 +276,11 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 
 	entry, err := s.acquireClientWithTLS(proxyURL, accountID, accountConcurrency, profile, upstreamProfile)
 	if err != nil {
-		slog.Debug("tls_fingerprint_acquire_client_failed", "account_id", accountID, "error", err)
+		if protectedRequest {
+			slog.Debug("tls_fingerprint_acquire_client_failed", "account_id", accountID)
+		} else {
+			slog.Debug("tls_fingerprint_acquire_client_failed", "account_id", accountID, "error", err)
+		}
 		return nil, err
 	}
 
@@ -281,7 +290,11 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	if err != nil {
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
-		slog.Debug("tls_fingerprint_request_failed", "account_id", accountID, "error", err)
+		if protectedRequest {
+			slog.Debug("tls_fingerprint_request_failed", "account_id", accountID)
+		} else {
+			slog.Debug("tls_fingerprint_request_failed", "account_id", accountID, "error", err)
+		}
 		return nil, err
 	}
 

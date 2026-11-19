@@ -91,10 +91,7 @@ func MergeGrokCatalogObservation(previous *GrokObservedModelsSnapshot, observati
 	if err := validateGrokCatalogObservation(observation); err != nil {
 		return nil, false, err
 	}
-	started, err := time.Parse(time.RFC3339Nano, observation.Attempt.StartedAt)
-	if err != nil {
-		return nil, false, errGrokCatalogInvalidObservation
-	}
+	started, _ := parseGrokCatalogTimestamp(observation.Attempt.StartedAt)
 
 	next := cloneGrokObservedSnapshot(previous)
 	if next == nil {
@@ -123,15 +120,9 @@ func validateGrokCatalogObservation(observation GrokCatalogObservation) error {
 	default:
 		return errGrokCatalogInvalidObservation
 	}
-	started, err := time.Parse(time.RFC3339Nano, observation.Attempt.StartedAt)
-	if err != nil {
-		return errGrokCatalogInvalidObservation
-	}
-	finished, err := time.Parse(time.RFC3339Nano, observation.Attempt.FinishedAt)
-	if err != nil {
-		return errGrokCatalogInvalidObservation
-	}
-	if finished.Before(started) {
+	started, startedOK := parseGrokCatalogTimestamp(observation.Attempt.StartedAt)
+	finished, finishedOK := parseGrokCatalogTimestamp(observation.Attempt.FinishedAt)
+	if !startedOK || !finishedOK || finished.Before(started) {
 		return errGrokCatalogInvalidObservation
 	}
 	if observation.Attempt.Status == grokCatalogStatusSuccess {
@@ -155,8 +146,8 @@ func shouldReplaceGrokCatalogAttempt(current *GrokCatalogAttempt, started time.T
 	if current == nil {
 		return true
 	}
-	previous, err := time.Parse(time.RFC3339Nano, current.StartedAt)
-	if err != nil {
+	previous, ok := parseGrokCatalogTimestamp(current.StartedAt)
+	if !ok {
 		return true
 	}
 	return started.After(previous)
@@ -166,8 +157,8 @@ func shouldReplaceGrokCatalogSuccess(current *GrokObservedModelsSnapshot, starte
 	if current == nil || current.SuccessStartedAt == "" {
 		return true
 	}
-	previous, err := time.Parse(time.RFC3339Nano, current.SuccessStartedAt)
-	if err != nil {
+	previous, ok := parseGrokCatalogTimestamp(current.SuccessStartedAt)
+	if !ok {
 		return true
 	}
 	return started.After(previous)

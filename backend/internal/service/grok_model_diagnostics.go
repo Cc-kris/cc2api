@@ -111,20 +111,37 @@ func (s *AccountTestService) grokModelDiagnosticsModelsURL(ctx context.Context, 
 func (s *AccountTestService) grokModelDiagnosticsBaseURL(_ context.Context, account *Account) (string, error) {
 	switch account.Type {
 	case AccountTypeAPIKey:
-		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
-		if baseURL == "" {
-			baseURL = "https://api.x.ai"
-		}
-		return s.validateUpstreamBaseURL(baseURL)
+		return validateGrokCatalogBaseURL(account.GetGrokBaseURL(), s.validateUpstreamBaseURL)
 	case AccountTypeOAuth:
 		validator, err := grokBaseURLValidator(account, s.cfg)
 		if err != nil {
 			return "", err
 		}
-		return validator(account.GetGrokBaseURL())
+		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = xai.DefaultCLIBaseURL
+		}
+		return validateGrokCatalogBaseURL(baseURL, validator)
 	default:
 		return "", errGrokCatalogInvalidModelsURL
 	}
+}
+
+func validateGrokCatalogBaseURL(raw string, validate xai.BaseURLValidator) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(raw, "#") {
+		return "", errGrokCatalogInvalidModelsURL
+	}
+	// The shared transport adds existing CLI headers based on the hostname.
+	// Do not let a catalog request reach that hostname over an untrusted origin.
+	if isGrokCLIProxyTarget(raw) && (u.Scheme != "https" || (u.Port() != "" && u.Port() != "443")) {
+		return "", errGrokCatalogInvalidModelsURL
+	}
+	base, err := validate(raw)
+	if err != nil {
+		return "", errGrokCatalogInvalidModelsURL
+	}
+	return base, nil
 }
 
 func grokModelDiagnosticState(current *GrokCatalogScope, snapshot *GrokObservedModelsSnapshot, now time.Time) (string, time.Time, bool) {
@@ -207,14 +224,15 @@ func grokDiagnosticItem(requested, target, defaultText, state string, catalog ma
 		item.Status = grokModelDiagnosticStatusOutOfScope
 		return item
 	}
-	canonical := xai.ResolveGrokTextResponsesModelID(trimmed, defaultText)
-	item.Upstream = canonical
-	// Bare aliases show the current routing target, but do not attest that
-	// the account's current upstream actually lists the alias.
+	// Bare aliases do not identify a single protocol model across forwards.
+	// Display them literally, not as evidence about the runtime default.
 	switch strings.ToLower(xai.StripGrokProviderPrefix(trimmed)) {
 	case "grok", "grok-latest":
+		item.Upstream = trimmed
 		return item
 	}
+	canonical := xai.ResolveGrokTextResponsesModelID(trimmed, defaultText)
+	item.Upstream = canonical
 	_, inCatalog := catalog[canonical]
 	switch {
 	case inCatalog && (state == grokModelDiagnosticStateFresh || state == grokModelDiagnosticStateStale):
