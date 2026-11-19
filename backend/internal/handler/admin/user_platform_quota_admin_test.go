@@ -132,12 +132,17 @@ func TestUpdateUserPlatformQuotas_RejectsDuplicatePlatform(t *testing.T) {
 }
 
 func TestUpdateUserPlatformQuotas_RejectsInvalidPlatform(t *testing.T) {
-	h := buildTestHandler(&upsertCapturingQuotaRepo{}, &billingCacheStub{})
-	body := `{"quotas":[{"platform":"unknown","daily_limit_usd":1}]}`
-	c, w := putReq(t, body)
-	h.UpdateUserPlatformQuotas(c)
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected 400, got %d: %s", w.Code, w.Body.String())
+	for _, platform := range []string{"foo", "ollama"} {
+		t.Run(platform, func(t *testing.T) {
+			repo := &upsertCapturingQuotaRepo{}
+			h := buildTestHandler(repo, &billingCacheStub{})
+			body := `{"quotas":[{"platform":"` + platform + `","daily_limit_usd":1}]}`
+			c, w := putReq(t, body)
+			h.UpdateUserPlatformQuotas(c)
+			if w.Code != http.StatusBadRequest || len(repo.upsertCalls) != 0 {
+				t.Fatalf("expected 400 without repository writes, got %d and %d writes: %s", w.Code, len(repo.upsertCalls), w.Body.String())
+			}
+		})
 	}
 }
 
