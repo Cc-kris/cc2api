@@ -260,14 +260,27 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return nil, fmt.Errorf("prepare http bridge body: %w", err)
 	}
 	var clientToolMapping apicompat.ResponsesClientToolMapping
-	if account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey {
+	var bridgeToolState openAIWSHTTPBridgeToolState
+	isGrok := account.IsGrok()
+	if isGrok {
+		body, err = sanitizeGrokResponsesInput(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if isGrok || (account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey) {
 		inheritedState, _ := openAIWSHTTPBridgeToolStateFromContext(c)
 		toolsPresent := gjson.GetBytes(body, "tools").Exists()
-		body, clientToolMapping, err = adaptResponsesClientToolsForFunctionUpstreamWithMapping(
-			body,
-			"OpenAI WS HTTP bridge",
-			inheritedState.ClientMapping,
-		)
+		if isGrok && !toolsPresent && len(inheritedState.LoweredTools) == 0 {
+			// The normal adapter can promote completed discovery history on a
+			// fresh connection even when the client omitted declarations.
+			body, clientToolMapping, err = adaptGrokResponsesClientTools(body)
+			toolsPresent = gjson.GetBytes(body, "tools").Exists()
+		} else {
+			body, clientToolMapping, err = adaptResponsesClientToolsForFunctionUpstreamWithMapping(
+				body, "OpenAI WS HTTP bridge", inheritedState.ClientMapping,
+			)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("adapt OpenAI WS HTTP bridge client tools: %w", err)
 		}
@@ -280,10 +293,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				return nil, fmt.Errorf("inherit OpenAI WS HTTP bridge tools: %w", err)
 			}
 		}
-		setOpenAIWSHTTPBridgeToolState(c, openAIWSHTTPBridgeToolState{
-			ClientMapping: clientToolMapping,
-			LoweredTools:  loweredTools,
-		})
+		bridgeToolState = openAIWSHTTPBridgeToolState{ClientMapping: clientToolMapping, LoweredTools: loweredTools}
+		if !isGrok {
+			setOpenAIWSHTTPBridgeToolState(c, bridgeToolState)
+		}
 	}
 
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
@@ -417,6 +430,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	sawDone := false
 	wroteDownstream := false
 	clientDisconnected := false
+	var pendingPrelude [][]byte
+	preludeBytes := 0
+	const grokPreludeLimit = 64 << 10
+	var toolRestorer *apicompat.ResponsesClientToolStreamRestorer
+	if isGrok && hasGrokResponsesClientToolMapping(clientToolMapping) {
+		toolRestorer = apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
+	}
 	mappedModel := ""
 	needModelReplace := false
 	var mappedModelBytes []byte
@@ -479,6 +499,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		if trimmedData == "[DONE]" {
 			sawDone = true
+			if isGrok {
+				break
+			}
 			continue
 		}
 
@@ -520,7 +543,16 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if stamped, changed := createdAtStamper.Stamp(upstreamMessage, eventType); changed {
 			upstreamMessage = stamped
 		}
-		replayCollector.AddEvent(eventType, upstreamMessage)
+		messages := [][]byte{upstreamMessage}
+		if toolRestorer != nil {
+			restored, changed, restoreErr := toolRestorer.RestoreEvent(upstreamMessage)
+			if restoreErr != nil {
+				return nil, fmt.Errorf("restore Grok WS HTTP bridge client tools: %w", restoreErr)
+			}
+			if changed {
+				messages = restored
+			}
+		}
 
 		var upstreamEventErr error
 		if eventType == "error" {
@@ -566,8 +598,24 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			bareErrorMessage = errMessage
 		}
 
-		if !clientDisconnected && upstreamEventErr == nil {
-			if err := writeClientMessage(upstreamMessage); err != nil {
+		if isGrok && turn == 1 && !wroteDownstream && (eventType == "response.created" || eventType == "response.in_progress") && preludeBytes+len(upstreamMessage) <= grokPreludeLimit {
+			pendingPrelude = append(pendingPrelude, messages...)
+			preludeBytes += len(upstreamMessage)
+			continue
+		}
+		if upstreamEventErr == nil && len(messages) != 0 {
+			messages = append(pendingPrelude, messages...)
+			pendingPrelude = nil
+		}
+		for _, message := range messages {
+			if upstreamEventErr != nil {
+				break
+			}
+			replayCollector.AddEvent(gjson.GetBytes(message, "type").String(), message)
+			if clientDisconnected {
+				continue
+			}
+			if err := writeClientMessage(message); err != nil {
 				if isOpenAIWSClientDisconnectError(err) {
 					clientDisconnected = true
 					closeStatus, closeReason := summarizeOpenAIWSReadCloseError(err)
@@ -599,6 +647,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			return resultWithUsage(), upstreamEventErr
 		}
 		if isOpenAIWSTerminalEvent(eventType) {
+			if isGrok && (eventType == "response.completed" || eventType == "response.done") {
+				status := gjson.GetBytes(upstreamMessage, "response.status").String()
+				if status == "" || status == "completed" {
+					setOpenAIWSHTTPBridgeToolState(c, bridgeToolState)
+				}
+			}
 			upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, canonicalOpenAIAccountSchedulingModel(account, originalModel), resp.Header, upstreamMessage)
 			terminalEventCount++
 			firstTokenMsValue := -1

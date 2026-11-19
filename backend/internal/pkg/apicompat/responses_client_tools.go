@@ -161,6 +161,7 @@ func AdaptResponsesClientToolsWithInheritedMapping(
 
 	changed := rewriteClientToolHistory(req["input"], &inherited)
 	if len(inherited.NamespaceTools) > 0 {
+		changed = rewriteResponsesNamespaceToolChoice(req, inherited.NamespaceTools, nil) || changed
 		rewriteNamespaceQualifiedCalls(req["input"], inherited.NamespaceTools)
 		if _, inputPresent := req["input"]; inputPresent {
 			changed = true
