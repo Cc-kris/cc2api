@@ -4642,6 +4642,15 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	var createdAtTracker responsesCreatedAtStamper
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	pendingLines := make([]string, 0, 8)
+	flushPending := false
+	flushPendingOutput := func() {
+		if !clientDisconnected && flushPending {
+			flusher.Flush()
+			flushPending = false
+		}
+	}
+	// EOF or a read error can leave a last event without a blank delimiter.
+	defer flushPendingOutput()
 	writePendingLines := func() bool {
 		s.noteStagedOpenAICodexTurnStateCommitted(c, account, stagedTurnState)
 		for _, pending := range pendingLines {
@@ -4844,14 +4853,17 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if _, err := fmt.Fprintln(w, line); err != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
-			} else {
-				clientOutputStarted = true
-				flusher.Flush()
+				continue
 			}
+			clientOutputStarted = true
 			if !writeResponsesDataPayloads(w, afterContentParts) {
 				clientDisconnected = true
+				continue
 			}
-			flusher.Flush()
+			flushPending = true
+			if line == "" {
+				flushPendingOutput()
+			}
 		}
 	}
 	if err := documentScanner.Err(); err != nil {
@@ -4918,10 +4930,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 		if deferredDone {
 			if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
+				clientDisconnected = true
 				return resultWithUsage(), err
 			}
 		}
-		flusher.Flush()
+		flushPending = true
+		flushPendingOutput()
 		clientOutputStarted = true
 		sawFailedEvent = true
 		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
