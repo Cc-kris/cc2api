@@ -83,6 +83,11 @@
         </div>
       </div>
 
+      <GrokModelDiagnosticsPanel
+        v-if="show && account.platform === 'grok' && account.id > 0"
+        :account-id="account.id"
+      />
+
       <!-- API Key fields (only for apikey type) -->
       <div v-if="account.type === 'apikey'" class="space-y-4">
         <div>
@@ -2558,6 +2563,7 @@ import { applyUpstreamRequestIdHeader, isValidUpstreamRequestIdHeader, readUpstr
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'

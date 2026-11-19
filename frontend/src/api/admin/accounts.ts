@@ -6,6 +6,7 @@
 import { apiClient } from '../client'
 import type {
   Account,
+  GrokModelDiagnostics,
   CreateAccountRequest,
   UpdateAccountRequest,
   PaginatedResponse,
@@ -123,8 +124,8 @@ export async function listWithEtag(
  * @param id - Account ID
  * @returns Account details
  */
-export async function getById(id: number): Promise<Account> {
-  const { data } = await apiClient.get<Account>(`/admin/accounts/${id}`)
+export async function getById(id: number, signal?: AbortSignal): Promise<Account> {
+  const { data } = await apiClient.get<Account>(`/admin/accounts/${id}`, signal ? { signal } : undefined)
   return data
 }
 
@@ -603,6 +604,9 @@ export async function fetchUpstreamModels(id: number): Promise<ClaudeModel[]> {
 
 export interface SyncUpstreamModelsResult {
   models: string[]
+  discovery_source?: 'upstream' | 'configured_fallback'
+  warnings?: { code: string; message: string }[]
+  grok_model_diagnostics?: GrokModelDiagnostics
 }
 
 /**
@@ -610,8 +614,8 @@ export interface SyncUpstreamModelsResult {
  * @param id - Account ID
  * @returns List of model IDs returned by the upstream
  */
-export async function syncUpstreamModels(id: number): Promise<SyncUpstreamModelsResult> {
-  const { data } = await apiClient.post<SyncUpstreamModelsResult>(`/admin/accounts/${id}/models/sync-upstream`)
+export async function syncUpstreamModels(id: number, signal?: AbortSignal): Promise<SyncUpstreamModelsResult> {
+  const { data } = await apiClient.post<SyncUpstreamModelsResult>(`/admin/accounts/${id}/models/sync-upstream`, undefined, signal ? { signal } : undefined)
   return data
 }
 

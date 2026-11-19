@@ -859,7 +859,27 @@ export interface TempUnschedulableStatus {
   state?: TempUnschedulableState
 }
 
+export type GrokCatalogState = 'unknown' | 'fresh' | 'stale' | 'source_changed'
+export type GrokCatalogMappingStatus = 'listed' | 'not_listed' | 'unverifiable' | 'out_of_scope'
+
+export interface GrokModelDiagnostics {
+  state: GrokCatalogState
+  source?: 'upstream'
+  endpoint?: string
+  fetched_at?: string
+  expires_at?: string
+  models: string[]
+  mappings: { requested: string; upstream?: string; status: GrokCatalogMappingStatus }[]
+  last_attempt?: {
+    status: 'success' | 'failed' | 'configured_fallback'
+    started_at: string
+    finished_at: string
+    error_code?: string
+  }
+}
+
 export interface Account {
+  grok_model_diagnostics?: GrokModelDiagnostics
   id: number
   name: string
   notes?: string | null
