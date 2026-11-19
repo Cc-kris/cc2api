@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -220,7 +221,7 @@ func grokChatResponsesBridgeEligibility(body []byte) (bool, string) {
 				}
 				continue
 			}
-			if ok, reason := grokChatStructuredContentBridgeable(raw); !ok {
+			if ok, reason := grokChatStructuredContentBridgeable(raw, false); !ok {
 				// The converter can still emit a standalone reasoning part when
 				// an otherwise empty content array accompanies reasoning_content.
 				// Do not broaden this exception to unsupported/malformed parts.
@@ -364,7 +365,7 @@ func grokChatRequiredMessageContentBridgeable(raw json.RawMessage) (bool, string
 	// Structured content: only allow arrays whose parts are text or
 	// image_url. These are losslessly convertible to Responses input_text/
 	// input_image parts, so the bridge preserves Chat Completions semantics.
-	return grokChatStructuredContentBridgeable(raw)
+	return grokChatStructuredContentBridgeable(raw, true)
 }
 
 func grokChatAssistantToolCallsBridgeable(raw json.RawMessage) (int, string) {
@@ -421,7 +422,7 @@ func grokChatAssistantToolCallsBridgeable(raw json.RawMessage) (int, string) {
 	return len(calls), ""
 }
 
-func grokChatStructuredContentBridgeable(raw json.RawMessage) (bool, string) {
+func grokChatStructuredContentBridgeable(raw json.RawMessage, allowImages bool) (bool, string) {
 	var parts []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return false, "non_text_message_content"
@@ -436,15 +437,20 @@ func grokChatStructuredContentBridgeable(raw json.RawMessage) (bool, string) {
 		if !ok || json.Unmarshal(rawType, &partType) != nil {
 			return false, "non_text_message_content"
 		}
-		switch strings.TrimSpace(partType) {
+		switch partType {
 		case "text":
-			var text string
-			if raw, ok := part["text"]; ok && json.Unmarshal(raw, &text) == nil {
-				if strings.TrimSpace(text) != "" {
-					hasContent = true
-				}
+			var text *string
+			if len(part) != 2 || json.Unmarshal(part["text"], &text) != nil || text == nil {
+				return false, "invalid_text_part"
 			}
+			hasContent = hasContent || strings.TrimSpace(*text) != ""
 		case "image_url", "input_image":
+			if !allowImages {
+				return false, "unsupported_assistant_image_part"
+			}
+			if _, ok := grokChatBridgeImage(partType, part); !ok {
+				return false, "invalid_image_part"
+			}
 			hasContent = true
 		default:
 			return false, "unsupported_content_part_" + strings.TrimSpace(partType)
@@ -454,6 +460,86 @@ func grokChatStructuredContentBridgeable(raw json.RawMessage) (bool, string) {
 		return false, "empty_message_content"
 	}
 	return true, ""
+}
+
+// Accept only image shapes the Responses conversion can preserve. A native
+// input_image part carries its URL directly; Chat image_url nests it in an object.
+func grokChatBridgeImage(partType string, part map[string]json.RawMessage) (apicompat.ChatImageURL, bool) {
+	var image apicompat.ChatImageURL
+	fields := part
+	urlField := "image_url"
+	if partType == "image_url" {
+		fields = nil
+		if len(part) != 2 || json.Unmarshal(part["image_url"], &fields) != nil {
+			return image, false
+		}
+		urlField = "url"
+	}
+	for field := range fields {
+		if field != urlField && field != "detail" && !(partType == "input_image" && field == "type") {
+			return image, false
+		}
+	}
+	if json.Unmarshal(fields[urlField], &image.URL) != nil || strings.TrimSpace(image.URL) == "" {
+		return image, false
+	}
+	if strings.HasPrefix(image.URL, "data:") {
+		if _, payload, ok := strings.Cut(image.URL, ";base64,"); ok && strings.TrimSpace(payload) == "" {
+			return image, false
+		}
+	}
+	if raw, present := fields["detail"]; present {
+		if json.Unmarshal(raw, &image.Detail) != nil {
+			return image, false
+		}
+		switch image.Detail {
+		case "auto", "low", "high":
+		default:
+			return image, false
+		}
+	}
+	return image, true
+}
+
+func normalizeGrokChatInputImages(messages []apicompat.ChatMessage) error {
+	for i := range messages {
+		raw := bytes.TrimSpace(messages[i].Content)
+		if len(raw) == 0 || raw[0] != '[' {
+			continue
+		}
+		var parts []json.RawMessage
+		if err := json.Unmarshal(raw, &parts); err != nil {
+			return err
+		}
+		changed := false
+		for j, part := range parts {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(part, &fields); err != nil {
+				return err
+			}
+			var typ string
+			if json.Unmarshal(fields["type"], &typ) != nil || typ != "input_image" {
+				continue
+			}
+			image, ok := grokChatBridgeImage(typ, fields)
+			if !ok {
+				return fmt.Errorf("invalid Grok Chat input_image at message %d part %d", i, j)
+			}
+			rebuilt, err := json.Marshal(apicompat.ChatContentPart{Type: "image_url", ImageURL: &image})
+			if err != nil {
+				return err
+			}
+			parts[j], changed = rebuilt, true
+		}
+		if changed {
+			rebuilt, err := json.Marshal(parts)
+			if err != nil {
+				return err
+			}
+			messages[i].Content = rebuilt
+		}
+	}
+	return nil
 }
 
 func grokChatNullOrNone(raw json.RawMessage) bool {
@@ -531,6 +617,9 @@ func (s *OpenAIGatewayService) forwardGrokChatCompletionsViaResponses(
 		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
 
+	if err := normalizeGrokChatInputImages(chatReq.Messages); err != nil {
+		return nil, fmt.Errorf("normalize Grok Chat image input: %w", err)
+	}
 	responsesReq, err := chatCompletionsToResponses(s.cfg, &chatReq)
 	if err != nil {
 		return nil, fmt.Errorf("convert grok chat completions to responses: %w", err)
