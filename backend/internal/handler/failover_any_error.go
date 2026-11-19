@@ -44,7 +44,7 @@ func anyErrorSameAccountRetryLimit(ctx context.Context, cfg *config.Config, fail
 
 // anyErrorSameAccountRetryLimitEnabled 在已确认开关生效时计算同账号重试次数。
 func anyErrorSameAccountRetryLimitEnabled(cfg *config.Config, failoverErr *service.UpstreamFailoverError) int {
-	if cfg == nil || failoverErr == nil || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.GatewayFailureReasonPoolStatus || isDeterministicAccountError(failoverErr) {
+	if cfg == nil || failoverErr == nil || failoverErr.IsCredentialFailure() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.GatewayFailureReasonPoolStatus || isDeterministicAccountError(failoverErr) {
 		return 0
 	}
 	n := cfg.Gateway.FailoverSameAccountRetries
@@ -62,7 +62,7 @@ func anyErrorSameAccountRetryLimitEnabled(cfg *config.Config, failoverErr *servi
 func sameAccountRetryLimit(ctx context.Context, cfg *config.Config, account *service.Account, failoverErr *service.UpstreamFailoverError) int {
 	// Once output is committed, continue on a different account rather than
 	// spending the pre-output retry budget on the same broken stream.
-	if failoverErr != nil && (failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted) {
+	if failoverErr != nil && (failoverErr.IsCredentialFailure() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted) {
 		return 0
 	}
 	if isPoolHTTPStatusFailure(account, failoverErr) {
