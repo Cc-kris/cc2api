@@ -5835,6 +5835,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	var bareErrorPayload []byte
 	deferredDone := false // A synthesized failure must precede the stop sentinel.
 	var pendingSSEEventType string
+	grokSearch := grokSearchCounterFromContext(c)
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	var streamFailoverErr error
 	// 流式续写：已推给客户端的内容不撤回，中途断开时换号让新账号接着写（仅内存、仅本次请求）
@@ -6060,6 +6061,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			}
 			// V03-R11 审计：在模型名替换之前观测上游原始响应模型（只读）。
 			observeOpenAIResponseModel(c, []byte(data), originalEventType)
+			if grokSearch != nil {
+				grokSearch.observeEvent(data, firstNonEmpty(originalEventType, pendingSSEEventType))
+			}
 			// Replace model in response if needed.
 			// Fast path: most events do not contain model field values.
 			if needModelReplace && mappedModel != "" && strings.Contains(data, mappedModel) {
@@ -6067,7 +6071,6 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			}
 
 			dataBytes := []byte(data)
-			grokSearchCounterFromContext(c).observeEvent(data, eventType)
 			if responseID == "" {
 				responseID = extractOpenAIResponseIDFromJSONBytes(dataBytes)
 			}
