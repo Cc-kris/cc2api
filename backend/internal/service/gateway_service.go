@@ -674,6 +674,10 @@ type UpstreamFailoverError struct {
 	NextAccountAction               NextAccountAction
 	ClientStatusCode                int
 	ClientMessage                   string
+	// RawFailedEvent is the exact upstream response.failed event for Chat terminal
+	// failures. Only typed-error consumers may read it. It is never written to the
+	// client, logs, or passthrough matching, which use the normalized ResponseBody.
+	RawFailedEvent []byte
 
 	// 流式续写中断时的已观测用量快照（仅在观测到 token 时非 nil）。
 	// 只用于财务成本证据（上游尝试记录）和「续写耗尽按最后一个有用量的尝试收费」，

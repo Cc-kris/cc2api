@@ -646,6 +646,15 @@ func (s *OpenAIGatewayService) handleChatCompletionsErrorResponse(
 	return s.handleCompatErrorResponse(resp, c, account, writeChatCompletionsError)
 }
 
+// chatTerminalFailedFailover builds the typed failover error for an ordinary
+// response.failed terminal on the Chat path. The normalized ResponseBody keeps
+// rule matching working, and RawFailedEvent keeps the exact upstream event.
+func (s *OpenAIGatewayService) chatTerminalFailedFailover(c *gin.Context, account *Account, requestID string, payload []byte, headers http.Header) *UpstreamFailoverError {
+	failure := s.newOpenAIStreamFailoverError(c, account, false, requestID, payload, extractOpenAISSEErrorMessage(payload), headers)
+	failure.RawFailedEvent = append([]byte(nil), payload...)
+	return failure
+}
+
 // handleChatBufferedStreamingResponse reads all Responses SSE events from the
 // upstream, finds the terminal event, converts to a Chat Completions JSON
 // response, and writes it to the client.
@@ -661,7 +670,11 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	requestID := resp.Header.Get("x-request-id")
 
 	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai chat_completions buffered", requestID, func(payload []byte) error {
-		return writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeChatCompletionsError)
+		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeChatCompletionsError); err != nil {
+			return err
+		}
+		// No custom rule matched: an ordinary failed terminal must not become a Chat success.
+		return s.chatTerminalFailedFailover(c, account, requestID, payload, resp.Header)
 	})
 	if err != nil {
 		return nil, err
@@ -836,6 +849,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			if matchedFailure != nil {
 				return true
 			}
+			// No custom rule matched: stop before converting the failed terminal
+			// into chunks, so it can never be emitted as a Chat success.
+			matchedFailure = s.chatTerminalFailedFailover(c, account, requestID, []byte(payload), resp.Header)
+			return true
 		}
 		switch strings.TrimSpace(event.Type) {
 		case "response.completed", "response.done":
@@ -897,6 +914,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	finalizeStream := func() (*OpenAIForwardResult, error) {
 		if matchedFailure != nil {
+			if !c.Writer.Written() {
+				return nil, matchedFailure
+			}
 			return resultWithUsage(), matchedFailure
 		}
 		if terminalMissingUsage {
