@@ -18,6 +18,17 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		return nil, fmt.Errorf("responses request is nil")
 	}
 	isHaiku55 := claude.IsHaiku55(req.Model)
+	if isHaiku55 {
+		if req.Temperature != nil && req.TopP != nil {
+			return nil, fmt.Errorf("temperature and top_p cannot be specified together for claude-haiku-5-5")
+		}
+		if req.TopP != nil && *req.TopP != 0.99 {
+			return nil, fmt.Errorf("top_p must be 0.99 for claude-haiku-5-5")
+		}
+		if req.Temperature != nil && *req.Temperature != 1 {
+			return nil, fmt.Errorf("temperature must be 1 for claude-haiku-5-5")
+		}
+	}
 	system, messages, err := convertResponsesInputToAnthropicSigned(req.Instructions, req.Input, isHaiku55)
 	if err != nil {
 		return nil, err

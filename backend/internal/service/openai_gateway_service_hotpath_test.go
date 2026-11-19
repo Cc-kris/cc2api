@@ -7,7 +7,29 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+func TestOpenAIRequestViewAppliesMultiplePatchesWithoutDecodingNumbers(t *testing.T) {
+	view := newOpenAIRequestView([]byte(`{"model":"gpt-5","reasoning":{"effort":"minimal"},"input":[{"type":"message","nonce":9007199254740993}],"sequence":1e1000000}`))
+	view.MarkPatchSet("model", "gpt-5.5")
+	view.MarkPatchSet("reasoning.effort", "none")
+	view.MarkPatchDelete("sequence")
+	patched, err := view.ApplyPatches()
+	require.NoError(t, err)
+	require.Equal(t, "9007199254740993", gjson.GetBytes(patched, "input.0.nonce").Raw)
+	require.False(t, gjson.GetBytes(patched, "sequence").Exists())
+	require.Equal(t, "none", gjson.GetBytes(patched, "reasoning.effort").String())
+}
+
+func TestOpenAIRequestViewDisablePatches(t *testing.T) {
+	view := newOpenAIRequestView([]byte(`{"model":"gpt-5"}`))
+	view.MarkPatchSet("model", "gpt-5.5")
+	view.DisablePatches()
+	require.False(t, view.HasPatches())
+	_, err := view.ApplyPatches()
+	require.Error(t, err)
+}
 
 func TestExtractOpenAIRequestMetaFromBody(t *testing.T) {
 	tests := []struct {

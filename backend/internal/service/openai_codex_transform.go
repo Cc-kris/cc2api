@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/tidwall/gjson"
 )
 
@@ -80,14 +81,18 @@ type codexTransformResult struct {
 	Modified        bool
 	NormalizedModel string
 	PromptCacheKey  string
+	ToolNameReverse map[string]string
+	Error           error
 }
 
 type codexOAuthTransformOptions struct {
-	IsCodexCLI              bool
-	IsCompact               bool
-	SkipDefaultInstructions bool
-	PreserveToolCallIDs     bool
-	ResponsesLite           bool
+	IsCodexCLI                            bool
+	IsCompact                             bool
+	SkipDefaultInstructions               bool
+	PreserveToolCallIDs                   bool
+	ResponsesLite                         bool
+	OmitPromotedSystemMessagesFromInput   bool
+	PreservePromotedSystemMessagesInInput bool
 }
 
 const (
@@ -96,26 +101,45 @@ const (
 )
 
 func normalizeCodexCallID(id string) string {
+	return normalizeCodexCallIDForItemType("function_call", id)
+}
+
+func normalizeCodexCallIDForItemType(itemType, id string) string {
+	prefix := openAIResponsesToolCallIDPrefix(itemType) + "_"
 	candidate := id
 	switch {
 	case id == "":
 		return ""
-	case strings.HasPrefix(id, "fc"):
+	case strings.HasPrefix(id, strings.TrimSuffix(prefix, "_")):
 	case strings.HasPrefix(id, "call_"):
-		candidate = codexCallIDPrefix + strings.TrimPrefix(id, "call_")
+		candidate = prefix + strings.TrimPrefix(id, "call_")
 	default:
-		candidate = codexCallIDPrefix + id
+		candidate = prefix + trimOpenAIResponsesKnownCallIDPrefix(id)
 	}
 	if len(candidate) <= codexCallIDMaxLength {
 		return candidate
 	}
-	return compactCodexCallID(candidate)
+	return compactCodexCallIDForItemType(itemType, candidate)
+}
+
+func trimOpenAIResponsesKnownCallIDPrefix(id string) string {
+	for _, prefix := range []string{"fc_", "ctc_", "tsc_"} {
+		if strings.HasPrefix(id, prefix) {
+			return strings.TrimPrefix(id, prefix)
+		}
+	}
+	return id
 }
 
 func compactCodexCallID(id string) string {
+	return compactCodexCallIDForItemType("function_call", id)
+}
+
+func compactCodexCallIDForItemType(itemType, id string) string {
+	prefix := openAIResponsesToolCallIDPrefix(itemType) + "_"
 	digest := sha256.Sum256([]byte("sub2api:codex-call-id:v1:" + id))
 	encoded := hex.EncodeToString(digest[:])
-	return codexCallIDPrefix + encoded[:codexCallIDMaxLength-len(codexCallIDPrefix)]
+	return prefix + encoded[:codexCallIDMaxLength-len(prefix)]
 }
 
 const (
@@ -149,6 +173,16 @@ func applyCodexOAuthTransform(reqBody map[string]any, isCodexCLI bool, isCompact
 
 func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuthTransformOptions) codexTransformResult {
 	result := codexTransformResult{}
+	if stripOpenAIInternalInputMetadata(reqBody) {
+		result.Modified = true
+	}
+	toolNameReverse, toolNamesChanged, err := aliasOpenAIOAuthReservedToolNames(reqBody)
+	if err != nil {
+		result.Error = err
+		return result
+	}
+	result.ToolNameReverse = toolNameReverse
+	result.Modified = result.Modified || toolNamesChanged
 	// 工具续链需求会影响存储策略与 input 过滤逻辑。
 	needsToolContinuation := NeedsToolContinuation(reqBody)
 
@@ -243,8 +277,10 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		}
 	}
 
-	// 提取 input 中 role:"system" 消息至 instructions（OAuth 上游不支持 system role）。
-	if extractSystemMessagesFromInput(reqBody) {
+	if opts.PreservePromotedSystemMessagesInInput {
+		reqBody["__preserve_promoted_system_messages"] = true
+	}
+	if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
 		result.Modified = true
 	}
 
@@ -747,6 +783,12 @@ func normalizeOpenAIResponsesImageGenerationToolsForModel(reqBody map[string]any
 			delete(toolMap, "compression")
 			modified = true
 		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(firstNonEmptyString(toolMap["model"]))), "gpt-image-2") {
+			if _, ok := toolMap["input_fidelity"]; ok {
+				delete(toolMap, "input_fidelity")
+				modified = true
+			}
+		}
 	}
 	return modified
 }
@@ -1021,46 +1063,92 @@ func extractTextFromContent(content any) string {
 	}
 }
 
-// extractSystemMessagesFromInput scans the input array for items with role=="system",
-// removes them, and merges their content into reqBody["instructions"].
-// If instructions is already non-empty, extracted content is prepended with "\n\n".
-// Returns true if any system messages were extracted.
-func extractSystemMessagesFromInput(reqBody map[string]any) bool {
+func extractSystemMessagesFromInput(reqBody map[string]any, omitPromoted bool) bool {
 	input, ok := reqBody["input"].([]any)
 	if !ok || len(input) == 0 {
 		return false
 	}
-
 	var systemTexts []string
-	remaining := make([]any, 0, len(input))
-
+	filtered := make([]any, 0, len(input))
+	modified := false
+	preserve := false
+	if v, ok := reqBody["__preserve_promoted_system_messages"].(bool); ok {
+		preserve = v
+		delete(reqBody, "__preserve_promoted_system_messages")
+	}
 	for _, item := range input {
 		m, ok := item.(map[string]any)
-		if !ok {
-			remaining = append(remaining, item)
+		if !ok || m["role"] != "system" {
+			filtered = append(filtered, item)
 			continue
 		}
-		if role, _ := m["role"].(string); role != "system" {
-			remaining = append(remaining, item)
+		if preserve {
+			if text := extractTextFromContent(m["content"]); text != "" {
+				systemTexts = append(systemTexts, text)
+			}
+			m["role"] = "developer"
+			filtered = append(filtered, item)
+			modified = true
 			continue
+		}
+		if omitPromoted {
+			if text, lossless := extractLosslessTextFromContent(m["content"]); lossless {
+				if text != "" {
+					systemTexts = append(systemTexts, text)
+				}
+				modified = true
+				continue
+			}
 		}
 		if text := extractTextFromContent(m["content"]); text != "" {
 			systemTexts = append(systemTexts, text)
 		}
+		if omitPromoted {
+			m["role"] = "developer"
+			filtered = append(filtered, item)
+		}
+		modified = true
 	}
-
+	if modified {
+		reqBody["input"] = filtered
+	}
 	if len(systemTexts) == 0 {
-		return false
+		return modified
 	}
-
 	extracted := strings.Join(systemTexts, "\n\n")
 	if existing, ok := reqBody["instructions"].(string); ok && strings.TrimSpace(existing) != "" {
 		reqBody["instructions"] = extracted + "\n\n" + existing
 	} else {
 		reqBody["instructions"] = extracted
 	}
-	reqBody["input"] = remaining
 	return true
+}
+
+func extractLosslessTextFromContent(content any) (string, bool) {
+	switch v := content.(type) {
+	case string:
+		return v, true
+	case []any:
+		var b strings.Builder
+		for _, part := range v {
+			m, ok := part.(map[string]any)
+			if !ok {
+				return "", false
+			}
+			typ, ok := m["type"].(string)
+			if !ok || (typ != "text" && typ != "input_text" && typ != "output_text") {
+				return "", false
+			}
+			text, ok := m["text"].(string)
+			if !ok {
+				return "", false
+			}
+			b.WriteString(text)
+		}
+		return b.String(), true
+	default:
+		return "", false
+	}
 }
 
 func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
@@ -1087,6 +1175,9 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 
 // applyInstructions 处理 instructions 字段：仅在 instructions 为空时填充默认值。
 func defaultCodexSynthInstructions(model string) string {
+	if instructions := strings.TrimSpace(openai.CodexBaseInstructionsForModel(model)); instructions != "" {
+		return instructions
+	}
 	return "You are a helpful coding assistant."
 }
 
@@ -1094,7 +1185,8 @@ func applyInstructions(reqBody map[string]any, isCodexCLI bool) bool {
 	if !isInstructionsEmpty(reqBody) {
 		return false
 	}
-	reqBody["instructions"] = "You are a helpful coding assistant."
+	model, _ := reqBody["model"].(string)
+	reqBody["instructions"] = defaultCodexSynthInstructions(model)
 	return true
 }
 

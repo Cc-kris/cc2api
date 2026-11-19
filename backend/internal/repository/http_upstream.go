@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/mod/semver"
 	"golang.org/x/net/http2"
 
@@ -1456,6 +1457,20 @@ func decompressResponseBody(resp *http.Response) {
 		reader = brotli.NewReader(resp.Body)
 	case "deflate":
 		reader = flate.NewReader(resp.Body)
+	case "zstd":
+		// Validate the frame magic before changing response metadata. Decoder errors
+		// discovered after streaming starts cannot safely fall back to compressed bytes.
+		prefix := make([]byte, 4)
+		n, readErr := io.ReadFull(resp.Body, prefix)
+		resp.Body = &prefixedReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix[:n]), resp.Body), Closer: resp.Body}
+		if readErr != nil || !isZstdFrameMagic(prefix) {
+			return // 解压失败，保持原始 body 和 header
+		}
+		zr, err := zstd.NewReader(resp.Body)
+		if err != nil {
+			return
+		}
+		reader = zr
 	default:
 		return
 	}
@@ -1465,6 +1480,18 @@ func decompressResponseBody(resp *http.Response) {
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Del("Content-Length") // 解压后长度不确定
 	resp.ContentLength = -1
+}
+
+func isZstdFrameMagic(prefix []byte) bool {
+	if len(prefix) != 4 {
+		return false
+	}
+	// Standard frame magic is 0xFD2FB528 in little-endian byte order.
+	if bytes.Equal(prefix, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		return true
+	}
+	// Zstandard also permits skippable frames (0x184D2A50 through 0x184D2A5F).
+	return prefix[0] == 0x50 && prefix[1] == 0x2a && prefix[2] == 0x4d && prefix[3]&0xf0 == 0x18
 }
 
 // decompressedBody 组合解压 reader 和原始 body 的 close。

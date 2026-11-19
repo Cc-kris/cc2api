@@ -128,24 +128,20 @@ func RegisterGatewayRoutes(
 			}
 			h.Gateway.Messages(c)
 		})
-		// /v1/messages/count_tokens: Grok estimates locally; OpenAI remains unsupported.
+		// /v1/messages/count_tokens: Grok estimates locally; OpenAI uses the
+		// Anthropic-compatible Responses input_tokens bridge.
 		gateway.POST("/messages/count_tokens", func(c *gin.Context) {
 			switch getGroupPlatform(c) {
 			case service.PlatformGrok:
 				h.OpenAIGateway.GrokCountTokens(c)
 				return
 			case service.PlatformOpenAI:
-				c.JSON(http.StatusNotFound, gin.H{
-					"type": "error",
-					"error": gin.H{
-						"type":    "not_found_error",
-						"message": "Token counting is not supported for this platform",
-					},
-				})
+				h.OpenAIGateway.CountTokens(c)
 				return
 			}
 			h.Gateway.CountTokens(c)
 		})
+		gateway.GET("/models/:model", h.Gateway.ModelsRetrieve)
 		gateway.GET("/models", func(c *gin.Context) {
 			if isOpenAICompatiblePlatform(c) && strings.TrimSpace(c.Query("client_version")) != "" {
 				h.OpenAIGateway.CodexModels(c)

@@ -29,6 +29,11 @@ func readRequestBodyWithDiagnostics(c *gin.Context) ([]byte, error) {
 		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
 		return body, err
 	}
+	body, err = httputil.NormalizeLenientJSONRequestBody(body, 0)
+	if err != nil {
+		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
+		return nil, err
+	}
 	// V03-R11 审计：在任何改写之前记下客户端请求的推理强度（只读）。
 	service.CaptureRequestedReasoningEffort(c, body)
 	return body, err

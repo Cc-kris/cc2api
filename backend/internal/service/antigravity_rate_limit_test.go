@@ -998,20 +998,32 @@ func TestIsAntigravityAccountSwitchError(t *testing.T) {
 	}
 }
 
-func TestResolveAntigravityForwardBaseURL_DefaultDaily(t *testing.T) {
-	t.Setenv(antigravityForwardBaseURLEnv, "")
-
+func TestResolveAntigravityForwardBaseURL(t *testing.T) {
 	oldBaseURLs := append([]string(nil), antigravity.BaseURLs...)
-	defer func() {
-		antigravity.BaseURLs = oldBaseURLs
-	}()
-
-	prodURL := "https://prod.test"
-	dailyURL := "https://daily.test"
-	antigravity.BaseURLs = []string{dailyURL, prodURL}
-
-	resolved := resolveAntigravityForwardBaseURL()
-	require.Equal(t, dailyURL, resolved)
+	defer func() { antigravity.BaseURLs = oldBaseURLs }()
+	prodURL, dailyURL := "https://prod.test", "https://daily.test"
+	antigravity.BaseURLs = []string{prodURL, dailyURL}
+	tests := []struct {
+		name    string
+		env     string
+		account *Account
+		want    string
+	}{
+		{name: "pro defaults daily", account: &Account{Credentials: map[string]any{"plan_type": " Pro "}}, want: dailyURL},
+		{name: "ultra defaults daily", account: &Account{Credentials: map[string]any{"plan_type": "ULTRA"}}, want: dailyURL},
+		{name: "free defaults prod", account: &Account{Credentials: map[string]any{"plan_type": "free"}}, want: prodURL},
+		{name: "abnormal defaults prod", account: &Account{Credentials: map[string]any{"plan_type": "Abnormal"}}, want: prodURL},
+		{name: "unknown defaults prod", account: &Account{Credentials: map[string]any{"plan_type": "enterprise"}}, want: prodURL},
+		{name: "nil account defaults prod", want: prodURL},
+		{name: "daily override", env: " daily ", want: dailyURL},
+		{name: "prod override wins for paid", env: " PROD ", account: &Account{Credentials: map[string]any{"plan_type": "pro"}}, want: prodURL},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(antigravityForwardBaseURLEnv, tt.env)
+			require.Equal(t, tt.want, resolveAntigravityForwardBaseURL(tt.account))
+		})
+	}
 }
 
 func TestAntigravityAccountSwitchError_Error(t *testing.T) {

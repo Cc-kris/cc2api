@@ -82,11 +82,78 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		googleError(c, http.StatusBadGateway, err.Error())
 		return
 	}
-	if shouldFallbackGeminiModels(res) {
-		writeVisibleGeminiFallback(c, visibility, gemini.FallbackModelsList())
+	agModelIDs, err := h.geminiCompatService.AntigravityGeminiModelIDs(c.Request.Context(), apiKey.GroupID, true)
+	if err != nil {
+		googleError(c, http.StatusServiceUnavailable, "Unable to list Antigravity models")
 		return
 	}
+	if shouldFallbackGeminiModels(res) {
+		fallback := gemini.FallbackModelsList()
+		fallback.Models = appendGeminiFallbackMappings(fallback.Models, agModelIDs)
+		writeVisibleGeminiFallback(c, visibility, fallback)
+		return
+	}
+	if res.StatusCode == http.StatusOK && len(agModelIDs) > 0 {
+		if merged, ok := appendGeminiMappedModels(res.Body, agModelIDs); ok {
+			res.Body = merged
+		}
+	}
 	writeVisibleGeminiUpstream(c, visibility, res)
+}
+
+func appendGeminiFallbackMappings(models []gemini.Model, ids []string) []gemini.Model {
+	seen := make(map[string]bool, len(models))
+	for _, model := range models {
+		seen[model.Name] = true
+	}
+	for _, id := range ids {
+		name := strings.TrimPrefix(id, "models/")
+		if name == "" || seen["models/"+name] {
+			continue
+		}
+		models = append(models, gemini.FallbackModel(name))
+		seen["models/"+name] = true
+	}
+	return models
+}
+
+// appendGeminiMappedModels adds only missing mapped models and preserves the
+// native envelope, including pagination tokens and existing model metadata.
+func appendGeminiMappedModels(body []byte, ids []string) ([]byte, bool) {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(body, &envelope) != nil || envelope == nil {
+		return body, false
+	}
+	var models []json.RawMessage
+	if json.Unmarshal(envelope["models"], &models) != nil {
+		return body, false
+	}
+	seen := make(map[string]bool, len(models))
+	for _, raw := range models {
+		var item struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &item) != nil {
+			return body, false
+		}
+		seen[item.Name] = true
+	}
+	for _, id := range ids {
+		name := strings.TrimPrefix(id, "models/")
+		full := "models/" + name
+		if name == "" || seen[full] {
+			continue
+		}
+		encoded, err := json.Marshal(gemini.FallbackModel(name))
+		if err != nil {
+			return body, false
+		}
+		models = append(models, encoded)
+		seen[full] = true
+	}
+	envelope["models"], _ = json.Marshal(models)
+	merged, err := json.Marshal(envelope)
+	return merged, err == nil
 }
 
 // GeminiV1BetaGetModel proxies:

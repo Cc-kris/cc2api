@@ -263,7 +263,7 @@ func TestBuildTools_CustomTypeTools(t *testing.T) {
 	}
 }
 
-func TestBuildTools_DropsWebSearchWhenClientFunctionsPresent(t *testing.T) {
+func TestBuildTools_PreservesWebSearchWhenClientFunctionsPresent(t *testing.T) {
 	tools := []ClaudeTool{
 		{
 			Name:        "get_weather",
@@ -277,11 +277,11 @@ func TestBuildTools_DropsWebSearchWhenClientFunctionsPresent(t *testing.T) {
 	}
 
 	result := buildTools(tools)
-	// Antigravity v1internal rejects mixed built-in + functionDeclarations (#6464).
-	require.Len(t, result, 1)
+	// Compatibility mode preserves mixed built-in + function declarations.
+	require.Len(t, result, 2)
 	require.Len(t, result[0].FunctionDeclarations, 1)
 	require.Equal(t, "get_weather", result[0].FunctionDeclarations[0].Name)
-	require.Nil(t, result[0].GoogleSearch)
+	require.NotNil(t, result[1].GoogleSearch)
 }
 
 func TestBuildTools_KeepsWebSearchWhenNoClientFunctions(t *testing.T) {
@@ -438,6 +438,115 @@ func TestTransformClaudeToGeminiWithOptions_PreservesBillingHeaderSystemBlock(t 
 	}
 }
 
+func TestTransformClaudeToGeminiWithOptions_MessageRoles(t *testing.T) {
+	transform := func(t *testing.T, claudeReq *ClaudeRequest) V1InternalRequest {
+		t.Helper()
+
+		body, err := TransformClaudeToGeminiWithOptions(claudeReq, "project-1", "gemini-2.5-flash", DefaultTransformOptions())
+		require.NoError(t, err)
+
+		var req V1InternalRequest
+		require.NoError(t, json.Unmarshal(body, &req))
+		return req
+	}
+
+	systemText := func(content *GeminiContent) string {
+		if content == nil {
+			return ""
+		}
+		var texts []string
+		for _, part := range content.Parts {
+			texts = append(texts, part.Text)
+		}
+		return strings.Join(texts, "\n")
+	}
+
+	t.Run("message system role moves to system instruction", func(t *testing.T) {
+		req := transform(t, &ClaudeRequest{
+			Model: "claude-3-5-sonnet-latest",
+			Messages: []ClaudeMessage{
+				{
+					Role:    "system",
+					Content: json.RawMessage(`[{"type":"text","text":"skills context"}]`),
+				},
+				{
+					Role:    "user",
+					Content: json.RawMessage(`"hello"`),
+				},
+			},
+		})
+
+		require.Len(t, req.Request.Contents, 1)
+		require.Equal(t, "user", req.Request.Contents[0].Role)
+		require.Contains(t, systemText(req.Request.SystemInstruction), "skills context")
+		for _, content := range req.Request.Contents {
+			require.NotEqual(t, "system", content.Role)
+		}
+	})
+
+	t.Run("assistant role still maps to model", func(t *testing.T) {
+		req := transform(t, &ClaudeRequest{
+			Model: "claude-3-5-sonnet-latest",
+			Messages: []ClaudeMessage{
+				{
+					Role:    "assistant",
+					Content: json.RawMessage(`"hello from assistant"`),
+				},
+			},
+		})
+
+		require.Len(t, req.Request.Contents, 1)
+		require.Equal(t, "model", req.Request.Contents[0].Role)
+		require.Equal(t, "hello from assistant", req.Request.Contents[0].Parts[0].Text)
+	})
+
+	t.Run("top level and message system instructions are merged", func(t *testing.T) {
+		req := transform(t, &ClaudeRequest{
+			Model:  "claude-3-5-sonnet-latest",
+			System: json.RawMessage(`"top level system"`),
+			Messages: []ClaudeMessage{
+				{
+					Role:    "system",
+					Content: json.RawMessage(`"message system"`),
+				},
+				{
+					Role:    "user",
+					Content: json.RawMessage(`"hello"`),
+				},
+			},
+		})
+
+		mergedSystem := systemText(req.Request.SystemInstruction)
+		require.Contains(t, mergedSystem, "top level system")
+		require.Contains(t, mergedSystem, "message system")
+		require.Less(t, strings.Index(mergedSystem, "top level system"), strings.Index(mergedSystem, "message system"))
+		require.Len(t, req.Request.Contents, 1)
+		require.Equal(t, "user", req.Request.Contents[0].Role)
+	})
+
+	t.Run("ordinary user assistant conversation is unchanged", func(t *testing.T) {
+		req := transform(t, &ClaudeRequest{
+			Model: "claude-3-5-sonnet-latest",
+			Messages: []ClaudeMessage{
+				{
+					Role:    "user",
+					Content: json.RawMessage(`"question"`),
+				},
+				{
+					Role:    "assistant",
+					Content: json.RawMessage(`"answer"`),
+				},
+			},
+		})
+
+		require.Len(t, req.Request.Contents, 2)
+		require.Equal(t, "user", req.Request.Contents[0].Role)
+		require.Equal(t, "question", req.Request.Contents[0].Parts[0].Text)
+		require.Equal(t, "model", req.Request.Contents[1].Role)
+		require.Equal(t, "answer", req.Request.Contents[1].Parts[0].Text)
+	})
+}
+
 func TestTransformClaudeToGeminiWithOptions_PreservesWebSearchAlongsideFunctions(t *testing.T) {
 	claudeReq := &ClaudeRequest{
 		Model: "claude-3-5-sonnet-latest",
@@ -465,17 +574,17 @@ func TestTransformClaudeToGeminiWithOptions_PreservesWebSearchAlongsideFunctions
 
 	var req V1InternalRequest
 	require.NoError(t, json.Unmarshal(body, &req))
-	// Antigravity v1internal cannot mix googleSearch with functionDeclarations
-	// (#6464). Prefer client tools so Codex-style sessions keep working.
 	require.Equal(t, "agent", req.RequestType)
 	require.Equal(t, "claude-sonnet-4-6", req.Model)
-	require.Len(t, req.Request.Tools, 1)
+	require.Len(t, req.Request.Tools, 2)
 	require.Len(t, req.Request.Tools[0].FunctionDeclarations, 1)
 	require.Equal(t, "get_weather", req.Request.Tools[0].FunctionDeclarations[0].Name)
-	require.Nil(t, req.Request.Tools[0].GoogleSearch)
+	require.NotNil(t, req.Request.Tools[1].GoogleSearch)
+	require.NotNil(t, req.Request.ToolConfig.IncludeServerSideToolInvocations)
+	require.True(t, *req.Request.ToolConfig.IncludeServerSideToolInvocations)
 }
 
-func TestGeminiToolConfig_DropsBuiltinsWhenClientFunctionsPresent(t *testing.T) {
+func TestGeminiToolConfig_PreservesMixedBuiltinsAndClientFunctions(t *testing.T) {
 	functionTool := ClaudeTool{
 		Name:        "get_weather",
 		Description: "Get weather information",
@@ -505,15 +614,14 @@ func TestGeminiToolConfig_DropsBuiltinsWhenClientFunctionsPresent(t *testing.T) 
 		return req, string(body)
 	}
 
-	t.Run("mixed builtin and function tools keep only client functions", func(t *testing.T) {
+	t.Run("mixed builtin and function tools are preserved", func(t *testing.T) {
 		req, raw := transform(t, []ClaudeTool{functionTool, webSearchTool}, "claude-sonnet-4-6")
 
 		require.Equal(t, "agent", req.RequestType)
 		require.Equal(t, "claude-sonnet-4-6", req.Model)
-		require.Len(t, req.Request.Tools, 1)
-		require.Len(t, req.Request.Tools[0].FunctionDeclarations, 1)
-		require.NotContains(t, raw, "googleSearch")
-		require.NotContains(t, raw, "includeServerSideToolInvocations")
+		require.Len(t, req.Request.Tools, 2)
+		require.NotNil(t, req.Request.Tools[1].GoogleSearch)
+		require.Contains(t, raw, "includeServerSideToolInvocations")
 	})
 
 	t.Run("function tools only leave the flag unset", func(t *testing.T) {
@@ -548,9 +656,9 @@ func TestBuildParts_DocumentBecomesInlineData(t *testing.T) {
 	require.Equal(t, "JVBERi0=", parts[1].InlineData.Data)
 }
 
-// TestToolConfigAlwaysPresent ensures toolConfig is always emitted, including for
-// reasoning models without any tools: upstream rejects requests that omit it.
-func TestToolConfigAlwaysPresent(t *testing.T) {
+// TestToolConfigForReasoningModels omits the forced empty tool config for
+// reasoning models, while retaining it when tools or non-reasoning models need it.
+func TestToolConfigForReasoningModels(t *testing.T) {
 	cases := []struct {
 		name  string
 		model string
@@ -576,6 +684,10 @@ func TestToolConfigAlwaysPresent(t *testing.T) {
 
 			var req V1InternalRequest
 			require.NoError(t, json.Unmarshal(body, &req))
+			if tc.model == "gemini-3.1-pro-high" && len(tc.tools) == 0 {
+				require.Nil(t, req.Request.ToolConfig)
+				return
+			}
 			require.NotNil(t, req.Request.ToolConfig, "toolConfig must be present")
 			require.NotNil(t, req.Request.ToolConfig.FunctionCallingConfig)
 			require.Equal(t, "VALIDATED", req.Request.ToolConfig.FunctionCallingConfig.Mode)

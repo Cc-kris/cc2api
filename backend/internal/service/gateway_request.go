@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -17,6 +18,19 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// DescribeInvalidJSON provides bounded diagnostics without including request content.
+func DescribeInvalidJSON(body []byte) error {
+	var raw json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return fmt.Errorf("invalid json (len=%d, offset=%d): %s", len(body), syntaxErr.Offset, syntaxErr.Error())
+		}
+		return fmt.Errorf("invalid json (len=%d): %w", len(body), err)
+	}
+	return fmt.Errorf("invalid json (len=%d)", len(body))
+}
 
 var (
 	// 这些字节模式用于 fast-path 判断，避免每次 []byte("...") 产生临时分配。
@@ -66,6 +80,7 @@ type SessionContext struct {
 // 3. 避免重复 json.Unmarshal，减少 CPU 和内存开销
 type ParsedRequest struct {
 	Body            []byte          // 原始请求体（保留用于转发）
+	InputRaw        []byte          // Responses input 原始 JSON，用于 session hash 锚定
 	Model           string          // 请求的模型名称
 	Stream          bool            // 是否为流式请求
 	MetadataUserID  string          // metadata.user_id（用于会话亲和）
@@ -84,6 +99,16 @@ type ParsedRequest struct {
 	// OnUpstreamAccepted 上游接受请求后立即调用（用于提前释放串行锁）
 	// 流式请求在收到 2xx 响应头后调用，避免持锁等流完成
 	OnUpstreamAccepted func()
+}
+
+// ReleaseParsedObjectGraph drops decoded request subtrees after synchronous forwarding is complete.
+// The raw request bytes and scalar routing fields remain available to the handler.
+func (p *ParsedRequest) ReleaseParsedObjectGraph() {
+	if p == nil {
+		return
+	}
+	p.System = nil
+	p.Messages = nil
 }
 
 // NormalizeSessionUserAgent reduces UA noise for sticky-session and digest hashing.
@@ -129,6 +154,13 @@ func normalizeSessionUserAgentFallback(raw string) string {
 	return strings.Join(strings.Fields(normalized), " ")
 }
 
+func normalizeClaudeCodeLongContextModel(model string) string {
+	for strings.HasSuffix(model, "[1m]") {
+		model = strings.TrimSuffix(model, "[1m]")
+	}
+	return model
+}
+
 // ParseGatewayRequest 解析网关请求体并返回结构化结果。
 // protocol 指定请求协议格式（domain.PlatformAnthropic / domain.PlatformGemini），
 // 不同协议使用不同的 system/messages 字段名。
@@ -136,7 +168,7 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 	// 保持与旧实现一致：请求体必须是合法 JSON。
 	// 注意：gjson.GetBytes 对非法 JSON 不会报错，因此需要显式校验。
 	if !gjson.ValidBytes(body) {
-		return nil, fmt.Errorf("invalid json")
+		return nil, DescribeInvalidJSON(body)
 	}
 
 	// 性能：
@@ -146,6 +178,11 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 
 	parsed := &ParsedRequest{
 		Body: body,
+	}
+	if protocol == "responses" {
+		if input := gjson.Get(jsonStr, "input"); input.Exists() {
+			parsed.InputRaw = sliceRawFromBody(body, input)
+		}
 	}
 
 	// --- gjson 提取简单字段（避免完整 Unmarshal） ---
@@ -157,6 +194,13 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 			return nil, fmt.Errorf("invalid model field type")
 		}
 		parsed.Model = modelResult.String()
+		if protocol == domain.PlatformAnthropic {
+			normalized := normalizeClaudeCodeLongContextModel(parsed.Model)
+			if normalized != parsed.Model {
+				parsed.Model = normalized
+				parsed.Body, _ = sjson.SetBytes(body, "model", normalized)
+			}
+		}
 	}
 	if err := ValidateHaiku55Request(body, parsed.Model); err != nil {
 		return nil, err
@@ -377,6 +421,27 @@ func StripEmptyTextBlocks(body []byte) []byte {
 	return out
 }
 
+// ValidateHaiku55Sampling enforces the accepted sampling contract for Claude Haiku 5.5.
+// top_p is allowed only at the documented default; temperature+top_p and non-default
+// temperature are rejected before local conflict stripping can hide the client input.
+func ValidateHaiku55Sampling(body []byte, model string) error {
+	if !claude.IsHaiku55(model) {
+		return nil
+	}
+	temperature := gjson.GetBytes(body, "temperature")
+	topP := gjson.GetBytes(body, "top_p")
+	if temperature.Exists() && topP.Exists() {
+		return fmt.Errorf("temperature and top_p cannot be specified together for claude-haiku-5-5")
+	}
+	if topP.Exists() && (topP.Type != gjson.Number || topP.Float() != 0.99) {
+		return fmt.Errorf("top_p must be 0.99 for claude-haiku-5-5")
+	}
+	if temperature.Exists() && (temperature.Type != gjson.Number || temperature.Float() != 1) {
+		return fmt.Errorf("temperature must be 1 for claude-haiku-5-5")
+	}
+	return nil
+}
+
 // isClaudeSamplingLockedModel 判断采样锁定模型：sonnet-5-5、haiku-5-5 上
 // temperature 和 top_p 同时出现时上游直接 400（上游 d56f5e787、c4bdc4847）。
 func isClaudeSamplingLockedModel(model string) bool {
@@ -407,7 +472,10 @@ func StripClaudeSamplingConflict(body []byte, model string) []byte {
 //   - 当 thinking.type 不是 "enabled"/"adaptive"：移除所有 thinking 相关块
 //   - 当 thinking.type 是 "enabled"/"adaptive"：仅移除缺失/无效 signature 的 thinking 块（避免 400）
 //     (blocks with missing/empty/dummy signatures that would cause 400 errors)
-func FilterThinkingBlocks(body []byte) []byte {
+func FilterThinkingBlocks(body []byte, mappedModels ...string) []byte {
+	if len(mappedModels) > 0 && !ShouldPreFilterThinkingBlocks(mappedModels[0]) {
+		return body
+	}
 	return filterThinkingBlocksInternal(body, false)
 }
 
@@ -425,7 +493,10 @@ func FilterThinkingBlocks(body []byte) []byte {
 //   - Convert `thinking` blocks to `text` blocks (preserve the thinking content).
 //   - Remove `redacted_thinking` blocks (cannot be converted to text).
 //   - Ensure no message ends up with empty content.
-func FilterThinkingBlocksForRetry(body []byte) []byte {
+func FilterThinkingBlocksForRetry(body []byte, mappedModels ...string) []byte {
+	if len(mappedModels) > 0 && !ShouldApplyRetryFilters(mappedModels[0]) {
+		return body
+	}
 	hasThinkingContent := bytes.Contains(body, patternTypeThinking) ||
 		bytes.Contains(body, patternTypeThinkingSpaced) ||
 		bytes.Contains(body, patternTypeRedactedThinking) ||
@@ -705,7 +776,10 @@ func removeThinkingDependentContextStrategies(body []byte) []byte {
 //
 // Use this only when needed: converting tool blocks to text changes model behaviour and can increase the
 // risk of prompt injection (tool output becomes plain conversation text).
-func FilterSignatureSensitiveBlocksForRetry(body []byte) []byte {
+func FilterSignatureSensitiveBlocksForRetry(body []byte, mappedModels ...string) []byte {
+	if len(mappedModels) > 0 && !ShouldApplyRetryFilters(mappedModels[0]) {
+		return body
+	}
 	// Fast path: only run when we see likely relevant constructs.
 	if !bytes.Contains(body, []byte(`"type":"thinking"`)) &&
 		!bytes.Contains(body, []byte(`"type": "thinking"`)) &&
@@ -1118,12 +1192,16 @@ const (
 
 // isThinkingBudgetConstraintError detects whether an upstream error message indicates
 // a budget_tokens constraint violation (e.g. "budget_tokens >= 1024").
-// Matches three conditions (all must be true):
+// Also recognizes Baseten's final-answer reserve constraint.
+// For the original budget constraint, all three conditions must be true:
 //  1. Contains "budget_tokens" or "budget tokens"
 //  2. Contains "thinking"
 //  3. Contains ">= 1024" or "greater than or equal to 1024" or ("1024" + "input should be")
 func isThinkingBudgetConstraintError(errMsg string) bool {
 	m := strings.ToLower(errMsg)
+	if isFinalAnswerReserveError(m) {
+		return true
+	}
 
 	// Condition 1: budget_tokens or budget tokens
 	hasBudget := strings.Contains(m, "budget_tokens") || strings.Contains(m, "budget tokens")
@@ -1145,6 +1223,14 @@ func isThinkingBudgetConstraintError(errMsg string) bool {
 	}
 
 	return false
+}
+
+// isFinalAnswerReserveError matches the specific reserve constraint, rather than
+// treating arbitrary reasoning quota or context-length errors as repairable.
+func isFinalAnswerReserveError(errMsg string) bool {
+	m := strings.ToLower(errMsg)
+	return strings.Contains(m, "must be greater than 1024 to reserve tokens for a final answer") &&
+		strings.Contains(m, "baseten reasoning is enabled")
 }
 
 // RectifyThinkingBudget modifies the request body to fix budget_tokens constraint errors.

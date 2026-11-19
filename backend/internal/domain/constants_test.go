@@ -25,6 +25,21 @@ func TestDefaultAntigravityModelMapping_ImageCompatibilityAliases(t *testing.T) 
 	}
 }
 
+func TestDefaultAntigravityModelMapping_PreservesExplicitSonnet45AndAliases(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"claude-sonnet-4-5":          "claude-sonnet-4-5",
+		"claude-sonnet-4-5-thinking": "claude-sonnet-4-5-thinking",
+		"claude-sonnet-4-5-20250929": "claude-sonnet-4-5",
+	}
+	for requested, want := range cases {
+		if got := DefaultAntigravityModelMapping[requested]; got != want {
+			t.Errorf("explicit Antigravity model %q mapped to %q, want %q", requested, got, want)
+		}
+	}
+}
+
 func TestDefaultAntigravityModelMapping_ContainsNewClaudeModels(t *testing.T) {
 	t.Parallel()
 

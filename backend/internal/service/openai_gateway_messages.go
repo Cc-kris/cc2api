@@ -16,8 +16,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -25,6 +27,8 @@ import (
 // to OpenAI Responses API format, forwards to the OpenAI upstream, and converts
 // the response back to Anthropic Messages format. This enables Claude Code
 // clients to access OpenAI models through the standard /v1/messages endpoint.
+func openAIMessagesGroupID(c *gin.Context) *int64 { id := getOpenAIGroupIDFromContext(c); return &id }
+
 func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	ctx context.Context,
 	c *gin.Context,
@@ -41,6 +45,17 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		body = sanitizedBody
 	}
 	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
+	// OpenAI API Key Chat upstreams do not understand Anthropic web_search; use
+	// the shared emulation only for an explicitly enabled, search-only request.
+	if account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
+		shouldEmulateWebSearchFor(ctx, s.settingService, s.channelService, account, openAIMessagesGroupID(c), body) {
+		stream := gjson.GetBytes(body, "stream").Bool()
+		res, err := writeEmulatedWebSearch(ctx, c, account, body, gjson.GetBytes(body, "model").String(), stream)
+		if err != nil {
+			return nil, err
+		}
+		return &OpenAIForwardResult{Model: res.Model, Stream: stream, Duration: res.Duration}, nil
+	}
 	// Domestic providers default to the controlled Anthropic↔Chat bridge. A
 	// fixed anthropic protocol is an explicit operator declaration that this
 	// account has a native Messages endpoint, so it must use that selected URL.
@@ -48,6 +63,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if account.GetOpenAIAPIProtocol() == OpenAIAPIProtocolAnthropic {
 			return s.forwardAnthropicViaNativeMessages(ctx, c, account, body, defaultMappedModel)
 		}
+		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+	}
+	// Generic API-key accounts configured for Chat-only (or detected as
+	// Responses-incompatible) reuse the same local bridge. OAuth, forced
+	// Responses, and auto+supported accounts retain the Responses path.
+	if account != nil && account.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(account.Extra) {
 		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
 	startTime := time.Now()
@@ -115,7 +136,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	// 3. Convert Anthropic → Responses after compatibility-only replay guard.
-	responsesReq, err := apicompat.AnthropicToResponses(&anthropicReq)
+	responsesReq, err := anthropicToResponses(s.cfg, &anthropicReq)
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic to responses: %w", err)
 	}

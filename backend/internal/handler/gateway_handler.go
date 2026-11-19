@@ -155,7 +155,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	parsedReq, err := service.ParseGatewayRequest(body, domain.PlatformAnthropic)
 	if err != nil {
+		logRequestBodyParseFailure(reqLog, body, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+		return
+	}
+	body = parsedReq.Body
+	if err := service.ValidateHaiku55Sampling(body, parsedReq.Model); err != nil {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 	reqModel := parsedReq.Model
@@ -537,7 +543,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 					Result:                 result,
-					ParsedRequest:          parsedReq,
 					QuotaPlatform:          quotaPlatform,
 					APIKey:                 apiKey,
 					User:                   apiKey.User,
@@ -611,7 +616,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 					Result:                 result,
-					ParsedRequest:          parsedReq,
 					QuotaPlatform:          quotaPlatform,
 					APIKey:                 currentAPIKey,
 					User:                   currentAPIKey.User,
@@ -845,8 +849,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				parsedReq.Model = channelMapping.MappedModel
 				parsedReq.Body = h.gatewayService.ReplaceModelInBody(parsedReq.Body, channelMapping.MappedModel)
 			}
-			// Bedrock CC 兼容：渠道模型映射后，清理 Anthropic API 专有字段、注入 Bedrock 必需字段
-			parsedReq.Body = h.gatewayService.ApplyBedrockCCCompat(c.Request.Context(), parsedReq.Body, parsedReq.Model, account, apiKey.GroupID)
+			// Bedrock CC 兼容：清理 body 专有字段并过滤 anthropic-beta header，适用于所有转发路径
+			parsedReq.Body = h.gatewayService.ApplyBedrockCCCompat(c, parsedReq.Body, parsedReq.Model, account, apiKey.GroupID)
 			body = parsedReq.Body
 
 			// 转发请求 - 根据账号平台分流
@@ -1055,6 +1059,47 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			return
 		}
 	}
+}
+
+// ModelsRetrieve returns one visible model entry from the same catalogue used by Models.
+func (h *GatewayHandler) ModelsRetrieve(c *gin.Context) {
+	modelID := strings.TrimSpace(c.Param("model"))
+	if modelID == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "model_not_found"}})
+		return
+	}
+	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	var groupID *int64
+	platform := ""
+	if apiKey != nil && apiKey.Group != nil {
+		groupID, platform = &apiKey.Group.ID, apiKey.Group.Platform
+	}
+	if forced, ok := middleware2.GetForcePlatformFromContext(c); ok && strings.TrimSpace(forced) != "" {
+		platform = forced
+	}
+	available := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
+	if available == nil {
+		switch platform {
+		case service.PlatformOpenAI:
+			available = openai.DefaultModelIDs()
+		case service.PlatformGemini:
+			available = make([]string, 0, len(geminicli.DefaultModels))
+			for _, m := range geminicli.DefaultModels {
+				available = append(available, m.ID)
+			}
+		case service.PlatformGrok:
+			available = xai.DefaultModelIDs()
+		default:
+			available = claude.DefaultModelIDs()
+		}
+	}
+	for _, id := range available {
+		if id == modelID {
+			c.JSON(http.StatusOK, gin.H{"id": id, "object": "model", "owned_by": "sub2api"})
+			return
+		}
+	}
+	c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "model_not_found", "param": "model", "message": "model is not available"}})
 }
 
 // Models handles listing available models
@@ -1756,7 +1801,13 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	parsedReq, err := service.ParseGatewayRequest(body, domain.PlatformAnthropic)
 	if err != nil {
+		logRequestBodyParseFailure(reqLog, body, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+		return
+	}
+	body = parsedReq.Body
+	if err := service.ValidateHaiku55Sampling(body, parsedReq.Model); err != nil {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 	// count_tokens 走 messages 严格校验时，复用已解析请求，避免二次反序列化。

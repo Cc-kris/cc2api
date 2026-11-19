@@ -81,6 +81,43 @@ func (s *GatewayService) shouldEmulateWebSearch(ctx context.Context, account *Ac
 }
 
 // isOnlyWebSearchToolInBody checks if the body contains exactly one web_search tool.
+func shouldEmulateWebSearchFor(ctx context.Context, setting *SettingService, channels *ChannelService, account *Account, groupID *int64, body []byte) bool {
+	if getWebSearchManager() == nil || account == nil || setting == nil || !isOnlyWebSearchToolInBody(body) || !setting.IsWebSearchEmulationEnabled(ctx) {
+		return false
+	}
+	switch account.GetWebSearchEmulationMode() {
+	case WebSearchModeEnabled:
+		return true
+	case WebSearchModeDisabled:
+		return false
+	}
+	if groupID == nil || channels == nil {
+		return false
+	}
+	ch, err := channels.GetChannelForGroup(ctx, *groupID)
+	return err == nil && ch != nil && ch.IsWebSearchEmulationEnabled(account.Platform)
+}
+
+func writeEmulatedWebSearch(ctx context.Context, c *gin.Context, account *Account, body []byte, model string, stream bool) (*ForwardResult, error) {
+	query := extractSearchQueryFromBody(body)
+	if query == "" {
+		return nil, errors.New("web search emulation: no query found in messages")
+	}
+	resp, provider, err := doWebSearch(ctx, account, query)
+	if err != nil {
+		return nil, err
+	}
+	slog.Info("web search emulation: search completed", "provider", provider, "results_count", len(resp.Results))
+	if model == "" {
+		model = defaultWebSearchModel
+	}
+	start := time.Now()
+	if stream {
+		return writeWebSearchStreamResponse(c, query, resp, model, start)
+	}
+	return writeWebSearchNonStreamResponse(c, query, resp, model, start)
+}
+
 func isOnlyWebSearchToolInBody(body []byte) bool {
 	tools := gjson.GetBytes(body, "tools")
 	if !tools.IsArray() {

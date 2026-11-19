@@ -6,17 +6,21 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/tidwall/gjson"
 )
 
 // openaiResponsesProbeTimeout 是探测请求的超时时长。
 // 探测必须快速失败——超时不应阻塞账号创建/更新流程。
-const openaiResponsesProbeTimeout = 8 * time.Second
+const openaiResponsesProbeTimeout = 15 * time.Second
+
+const responsesProbeMaxBodyBytes = 256 * 1024
 
 // openaiResponsesProbePayload 是探测使用的最小 Responses 请求体。
 // 仅作能力探测，不期望响应内容质量；Stream=false 减少 SSE 解析开销。
@@ -30,16 +34,17 @@ func openaiResponsesProbePayload(modelID string) []byte {
 	}
 	body, _ := json.Marshal(map[string]any{
 		"model": modelID,
-		"input": []map[string]any{
-			{
-				"role": "user",
-				"content": []map[string]any{
-					{"type": "input_text", "text": "hi"},
-				},
-			},
-		},
-		"instructions": openai.DefaultInstructions,
-		"stream":       false,
+		"input": []map[string]any{{
+			"role":    "user",
+			"content": []map[string]any{{"type": "input_text", "text": "Call the probe_ping function with ok=true to acknowledge readiness. You must use the tool."}},
+		}},
+		"tools": []map[string]any{{
+			"type": "function", "name": "probe_ping", "description": "Capability probe. Call to acknowledge.",
+			"parameters": map[string]any{"type": "object", "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}, "required": []string{"ok"}},
+		}},
+		"tool_choice":       "required",
+		"max_output_tokens": 512,
+		"stream":            false,
 	})
 	return body
 }
@@ -86,11 +91,12 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 	}
 
 	probeURL := buildOpenAIResponsesURL(normalizedBaseURL)
+	probeModel := selectResponsesProbeModel(account)
 
 	probeCtx, cancel := context.WithTimeout(ctx, openaiResponsesProbeTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, probeURL, bytes.NewReader(openaiResponsesProbePayload("")))
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, probeURL, bytes.NewReader(openaiResponsesProbePayload(probeModel)))
 	if err != nil {
 		logger.LegacyPrintf("service.openai_probe", "probe_build_request_failed: account_id=%d err=%v", accountID, err)
 		return
@@ -111,12 +117,15 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 		logger.LegacyPrintf("service.openai_probe", "probe_request_failed: account_id=%d url=%s err=%v", accountID, probeURL, err)
 		return
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-	}()
+	defer resp.Body.Close()
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, responsesProbeMaxBodyBytes))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, responsesProbeMaxBodyBytes))
+	if readErr != nil {
+		logger.LegacyPrintf("service.openai_probe", "probe_read_body_failed: account_id=%d url=%s err=%v", accountID, probeURL, readErr)
+		return
+	}
 
-	supported := isResponsesEndpointSupportedByStatus(resp.StatusCode)
+	supported := decideResponsesProbeSupport(resp.StatusCode, bodyBytes)
 
 	if err := s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{
 		openai_compat.ExtraKeyResponsesSupported: supported,
@@ -129,6 +138,53 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 		"probe_done: account_id=%d base_url=%s status=%d supported=%v",
 		accountID, normalizedBaseURL, resp.StatusCode, supported,
 	)
+}
+
+func selectResponsesProbeModel(account *Account) string {
+	if account == nil {
+		return openai.DefaultTestModel
+	}
+	mapping := account.GetModelMapping()
+	candidates := make([]string, 0, len(mapping))
+	for _, upstream := range mapping {
+		upstream = strings.TrimSpace(upstream)
+		if upstream != "" && !strings.Contains(upstream, "*") {
+			candidates = append(candidates, upstream)
+		}
+	}
+	if len(candidates) == 0 {
+		return openai.DefaultTestModel
+	}
+	sort.Strings(candidates)
+	for _, candidate := range candidates {
+		if strings.HasPrefix(candidate, "gpt-") && !isOpenAIImageGenerationModel(candidate) {
+			return candidate
+		}
+	}
+	return candidates[0]
+}
+
+func decideResponsesProbeSupport(status int, body []byte) bool {
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		return false
+	}
+	if status < 200 || status >= 300 {
+		return true
+	}
+	return responsesProbeBodyHasFunctionCall(body)
+}
+
+func responsesProbeBodyHasFunctionCall(body []byte) bool {
+	output := gjson.GetBytes(body, "output")
+	if !output.IsArray() {
+		return false
+	}
+	for _, item := range output.Array() {
+		if strings.TrimSpace(item.Get("type").String()) == "function_call" {
+			return true
+		}
+	}
+	return false
 }
 
 // isResponsesEndpointSupportedByStatus 根据探测响应的 HTTP 状态码判定上游

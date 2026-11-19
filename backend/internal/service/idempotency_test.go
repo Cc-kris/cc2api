@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
@@ -771,6 +772,14 @@ func TestIdempotencyCoordinator_MarkAndMarshalBranches(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Equal(t, "plain failure", err.Error())
+}
+
+func TestIdempotencyCoordinator_TruncatesStoredResponseAtUTF8Boundary(t *testing.T) {
+	c := NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), IdempotencyConfig{MaxStoredResponseLen: 10})
+	body, err := c.marshalStoredResponse(map[string]any{"value": "你好世界"})
+	require.NoError(t, err)
+	require.True(t, utf8.ValidString(body), "stored response must remain valid UTF-8")
+	require.Contains(t, body, "...(truncated)")
 }
 
 func TestIdempotencyCoordinator_HelperBranches(t *testing.T) {

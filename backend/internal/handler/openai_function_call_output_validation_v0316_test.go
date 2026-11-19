@@ -58,8 +58,8 @@ func TestValidateFunctionCallOutputRequest_DoesNotRejectBeforeAccountSelection(t
 	}
 }
 
-// 受影响的请求仍应写入解析缓存，供后续转发复用，避免重复 Unmarshal。
-func TestValidateFunctionCallOutputRequest_CachesParsedBody(t *testing.T) {
+// The precheck scans raw JSON; it must not allocate a full request object.
+func TestValidateFunctionCallOutputRequest_DoesNotDecodeParsedBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	w := httptest.NewRecorder()
@@ -70,7 +70,7 @@ func TestValidateFunctionCallOutputRequest_CachesParsedBody(t *testing.T) {
 	h := &OpenAIGatewayHandler{}
 	require.True(t, h.validateFunctionCallOutputRequest(c, []byte(body), zap.NewNop()))
 
-	cached, ok := c.Get("openai_parsed_request_body")
-	require.True(t, ok, "解析结果应写入 context 缓存")
-	require.NotNil(t, cached)
+	_, ok := c.Get("openai_parsed_request_body")
+	require.False(t, ok, "the byte scan must not populate a full parsed-body cache")
+	require.Empty(t, w.Body.String(), "pass-through must not commit a response")
 }

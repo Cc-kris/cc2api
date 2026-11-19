@@ -125,6 +125,65 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 	return decoded, nil
 }
 
+const jsonUTF8BOMLen = 3
+
+// ReadLenientJSONRequestBodyWithPrealloc reads and decompresses a request body,
+// escapes raw control bytes only while inside JSON strings, and enforces a normalized size limit.
+func ReadLenientJSONRequestBodyWithPrealloc(req *http.Request, maxNormalizedBytes int64) ([]byte, error) {
+	body, err := ReadRequestBodyWithPrealloc(req)
+	if err != nil {
+		return nil, err
+	}
+	return NormalizeLenientJSONRequestBody(body, maxNormalizedBytes)
+}
+
+func NormalizeLenientJSONRequestBody(body []byte, maxNormalizedBytes int64) ([]byte, error) {
+	if maxNormalizedBytes <= 0 {
+		maxNormalizedBytes = maxDecompressedBodySize
+	}
+	if len(body) >= jsonUTF8BOMLen && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf {
+		body = body[jsonUTF8BOMLen:]
+	}
+	if int64(len(body)) > maxNormalizedBytes {
+		return nil, &http.MaxBytesError{Limit: maxNormalizedBytes}
+	}
+	var out []byte
+	inString, escaped := false, false
+	for i, b := range body {
+		if inString && (b < 0x20 || b == 0x7f) {
+			if out == nil {
+				out = make([]byte, 0, min(len(body)+6, int(maxNormalizedBytes)))
+				out = append(out, body[:i]...)
+			}
+			if int64(len(out)+6) > maxNormalizedBytes {
+				return nil, &http.MaxBytesError{Limit: maxNormalizedBytes}
+			}
+			const hex = "0123456789abcdef"
+			out = append(out, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f])
+			escaped = false
+			continue
+		}
+		switch {
+		case escaped:
+			escaped = false
+		case inString && b == '\\':
+			escaped = true
+		case b == '"':
+			inString = !inString
+		}
+		if out != nil {
+			if int64(len(out)+1) > maxNormalizedBytes {
+				return nil, &http.MaxBytesError{Limit: maxNormalizedBytes}
+			}
+			out = append(out, b)
+		}
+	}
+	if out != nil {
+		return out, nil
+	}
+	return body, nil
+}
+
 func classifyRequestBodyReadError(err error) RequestBodyReadErrorKind {
 	if err == nil {
 		return RequestBodyReadFailed

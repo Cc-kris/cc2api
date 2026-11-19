@@ -112,13 +112,19 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 	allowDummyThought := strings.HasPrefix(targetModel, "gemini-")
 
 	// 1. 构建 contents
-	contents, strippedThinking, err := buildContents(claudeReq.Messages, toolIDToName, isThinkingEnabled, allowDummyThought, gemini.SupportsMultimodalFunctionResponses(targetModel))
+	contents, messageSystemParts, strippedThinking, err := buildContents(claudeReq.Messages, toolIDToName, isThinkingEnabled, allowDummyThought, gemini.SupportsMultimodalFunctionResponses(targetModel))
 	if err != nil {
 		return nil, fmt.Errorf("build contents: %w", err)
 	}
 
 	// 2. 构建 systemInstruction（使用 targetModel 而非原始请求模型，确保身份注入基于最终模型）
 	systemInstruction := buildSystemInstruction(claudeReq.System, targetModel, opts, claudeReq.Tools)
+	if len(messageSystemParts) > 0 {
+		if systemInstruction == nil {
+			systemInstruction = &GeminiContent{Role: "user"}
+		}
+		systemInstruction.Parts = append(systemInstruction.Parts, messageSystemParts...)
+	}
 
 	// 3. 构建 generationConfig
 	reqForConfig := claudeReq
@@ -142,14 +148,19 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 	// 5. 构建内部请求
 	innerRequest := GeminiRequest{
 		Contents: contents,
+		// 总是生成 sessionId，基于用户消息内容
+		SessionID: generateStableSessionID(contents),
+	}
+
+	// 针对 Gemini Reasoning 模型（如 gemini-3.1-pro-high等）过滤强制空 ToolConfig
+	isReasoning := IsGeminiReasoningModel(targetModel)
+	if !isReasoning || len(tools) > 0 {
 		// 总是设置 toolConfig，与官方客户端一致
-		ToolConfig: &GeminiToolConfig{
+		innerRequest.ToolConfig = &GeminiToolConfig{
 			FunctionCallingConfig: &GeminiFunctionCallingConfig{
 				Mode: "VALIDATED",
 			},
-		},
-		// 总是生成 sessionId，基于用户消息内容
-		SessionID: generateStableSessionID(contents),
+		}
 	}
 
 	if systemInstruction != nil {
@@ -413,8 +424,9 @@ func buildSystemInstruction(system json.RawMessage, modelName string, opts Trans
 }
 
 // buildContents 构建 contents
-func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isThinkingEnabled, allowDummyThought, multimodalToolResults bool) ([]GeminiContent, bool, error) {
+func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isThinkingEnabled, allowDummyThought, multimodalToolResults bool) ([]GeminiContent, []GeminiPart, bool, error) {
 	var contents []GeminiContent
+	var systemParts []GeminiPart
 	strippedThinking := false
 
 	for i, msg := range messages {
@@ -425,10 +437,15 @@ func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isT
 
 		parts, strippedThisMsg, err := buildParts(msg.Content, toolIDToName, allowDummyThought, multimodalToolResults)
 		if err != nil {
-			return nil, false, fmt.Errorf("build parts for message %d: %w", i, err)
+			return nil, nil, false, fmt.Errorf("build parts for message %d: %w", i, err)
 		}
 		if strippedThisMsg {
 			strippedThinking = true
+		}
+
+		if role == "system" {
+			systemParts = append(systemParts, parts...)
+			continue
 		}
 
 		// 只有 Gemini 模型支持 dummy thinking block workaround
@@ -462,7 +479,7 @@ func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isT
 		})
 	}
 
-	return contents, strippedThinking, nil
+	return contents, systemParts, strippedThinking, nil
 }
 
 // DummyThoughtSignature 用于跳过 Gemini 3 thought_signature 验证
@@ -689,7 +706,11 @@ func buildGenerationConfig(req *ClaudeRequest) *GeminiGenerationConfig {
 	maxLimit := maxOutputTokensLimit(req.Model)
 	config := &GeminiGenerationConfig{
 		MaxOutputTokens: defaultMaxOutputTokens, // 默认最大输出
-		StopSequences:   DefaultStopSequences,
+	}
+
+	isReasoning := IsGeminiReasoningModel(req.Model)
+	if !isReasoning {
+		config.StopSequences = DefaultStopSequences
 	}
 
 	// 如果请求中指定了 MaxTokens，使用请求值
@@ -735,14 +756,16 @@ func buildGenerationConfig(req *ClaudeRequest) *GeminiGenerationConfig {
 	}
 
 	// 其他参数
-	if req.Temperature != nil {
-		config.Temperature = req.Temperature
-	}
-	if req.TopP != nil {
-		config.TopP = req.TopP
-	}
-	if req.TopK != nil {
-		config.TopK = req.TopK
+	if !isReasoning {
+		if req.Temperature != nil {
+			config.Temperature = req.Temperature
+		}
+		if req.TopP != nil {
+			config.TopP = req.TopP
+		}
+		if req.TopK != nil {
+			config.TopK = req.TopK
+		}
 	}
 
 	return config
@@ -755,6 +778,15 @@ func hasWebSearchTool(tools []ClaudeTool) bool {
 		}
 	}
 	return false
+}
+
+func isCodeExecutionTool(tool ClaudeTool) bool {
+	toolType := strings.ToLower(strings.TrimSpace(tool.Type))
+	if toolType == "code_execution" || toolType == "code_interpreter" || toolType == "codeexecution" {
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(tool.Name))
+	return name == "code_execution" || name == "code_interpreter" || name == "codeexecution"
 }
 
 // hasClientFunctionTools 判断是否存在可转发的客户端 function/custom 工具。
@@ -791,7 +823,7 @@ func hasMixedToolInvocations(declarations []GeminiToolDeclaration) bool {
 		if len(declaration.FunctionDeclarations) > 0 {
 			hasFunc = true
 		}
-		if declaration.GoogleSearch != nil {
+		if declaration.GoogleSearch != nil || declaration.CodeExecution != nil {
 			hasBuiltin = true
 		}
 	}
@@ -805,11 +837,18 @@ func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
 	}
 
 	hasWebSearch := hasWebSearchTool(tools)
+	hasCodeExecution := false
+	for _, tool := range tools {
+		if isCodeExecutionTool(tool) {
+			hasCodeExecution = true
+			break
+		}
+	}
 
 	// 普通工具
 	var funcDecls []GeminiFunctionDecl
 	for _, tool := range tools {
-		if isWebSearchTool(tool) {
+		if isWebSearchTool(tool) || isCodeExecutionTool(tool) {
 			continue
 		}
 		// 跳过无效工具名称
@@ -856,17 +895,7 @@ func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
 		})
 	}
 
-	// Antigravity v1internal 协议不支持内置工具与 functionDeclarations 混用：
-	// 即便带上 includeServerSideToolInvocations 仍返回 400（上游 issue #6464）。
-	// Codex 默认同时带 web_search 与 shell 等客户端工具，优先保留客户端工具，
-	// 使代理会话可继续，而不是整单 upstream_error。
-	if len(funcDecls) > 0 {
-		if hasWebSearch {
-			log.Printf("[antigravity] dropping built-in web_search because client function tools are present; Antigravity v1internal rejects the mix")
-		}
-		hasWebSearch = false
-	}
-
+	// Keep client functions and built-in tools together; mixed invocation support is enabled in toolConfig.
 	var declarations []GeminiToolDeclaration
 	if len(funcDecls) > 0 {
 		declarations = append(declarations, GeminiToolDeclaration{
@@ -882,6 +911,11 @@ func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
 					},
 				},
 			},
+		})
+	}
+	if hasCodeExecution {
+		declarations = append(declarations, GeminiToolDeclaration{
+			CodeExecution: &GeminiCodeExecution{},
 		})
 	}
 	if len(declarations) == 0 {

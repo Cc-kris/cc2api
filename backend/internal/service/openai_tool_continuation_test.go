@@ -1,10 +1,52 @@
 package service
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestValidateFunctionCallOutputContextBytesMatchesMapValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "no_input", body: map[string]any{"model": "gpt-5.4"}},
+		{name: "missing_call_id", body: map[string]any{"input": []any{map[string]any{"type": "function_call_output"}}}},
+		{name: "call_id_without_reference", body: map[string]any{"input": []any{map[string]any{"type": "function_call_output", "call_id": "call_1"}}}},
+		{name: "matching_reference", body: map[string]any{"input": []any{
+			map[string]any{"type": "function_call_output", "call_id": "call_1"},
+			map[string]any{"type": "item_reference", "id": "call_1"},
+		}}},
+		{name: "partial_reference", body: map[string]any{"input": []any{
+			map[string]any{"type": "function_call_output", "call_id": "call_1"},
+			map[string]any{"type": "tool_search_output", "call_id": "call_2"},
+			map[string]any{"type": "item_reference", "id": "call_1"},
+		}}},
+		{name: "tool_context", body: map[string]any{"input": []any{
+			map[string]any{"type": "function_call_output", "call_id": "call_1"},
+			map[string]any{"type": "function_call", "call_id": "call_1"},
+		}}},
+		{name: "all_codex_tool_outputs", body: map[string]any{"input": []any{
+			map[string]any{"type": "function_call_output", "call_id": "call_function"},
+			map[string]any{"type": "tool_search_output", "call_id": "call_search"},
+			map[string]any{"type": "custom_tool_call_output", "call_id": "call_custom"},
+			map[string]any{"type": "mcp_tool_call_output", "call_id": "call_mcp"},
+			map[string]any{"type": "item_reference", "id": "call_function"},
+			map[string]any{"type": "item_reference", "id": "call_search"},
+			map[string]any{"type": "item_reference", "id": "call_custom"},
+			map[string]any{"type": "item_reference", "id": "call_mcp"},
+		}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(tc.body)
+			require.NoError(t, err)
+			require.Equal(t, ValidateFunctionCallOutputContext(tc.body), ValidateFunctionCallOutputContextBytes(body))
+		})
+	}
+}
 
 func TestNeedsToolContinuationSignals(t *testing.T) {
 	// 覆盖所有触发续链的信号来源，确保判定逻辑完整。

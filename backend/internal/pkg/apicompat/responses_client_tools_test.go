@@ -73,6 +73,39 @@ func requireResponsesClientToolValue[T any](t *testing.T, value any) T {
 	return typed
 }
 
+func TestAdaptResponsesClientToolsWithInheritedMapping(t *testing.T) {
+	mapping := ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}}
+	req := map[string]any{
+		"input": []any{
+			map[string]any{"type": "custom_tool_call", "id": "ctc_old", "call_id": "call_1", "name": "exec", "input": "pwd"},
+			map[string]any{"type": "custom_tool_call_output", "id": "ctco_old", "call_id": "call_1", "output": "ok"},
+		},
+	}
+	gotMapping, changed, err := AdaptResponsesClientToolsWithInheritedMapping(req, mapping)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.True(t, gotMapping.CustomTools["exec"])
+	input := requireResponsesClientToolValue[[]any](t, req["input"])
+	call := requireResponsesClientToolValue[map[string]any](t, input[0])
+	require.Equal(t, "function_call", call["type"])
+	require.Equal(t, "fc_old", call["id"])
+	require.Equal(t, "call_1", call["call_id"])
+	output := requireResponsesClientToolValue[map[string]any](t, input[1])
+	require.Equal(t, "function_call_output", output["type"])
+	require.NotContains(t, output, "id")
+	require.Equal(t, "call_1", output["call_id"])
+
+	// An explicit empty declaration replaces session-level tools and mapping.
+	explicit := map[string]any{"tools": []any{}, "input": []any{
+		map[string]any{"type": "custom_tool_call", "call_id": "call_2", "name": "exec", "input": "pwd"},
+	}}
+	gotMapping, changed, err = AdaptResponsesClientToolsWithInheritedMapping(explicit, mapping)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Empty(t, gotMapping.CustomTools)
+	require.Equal(t, "custom_tool_call", requireResponsesClientToolValue[map[string]any](t, requireResponsesClientToolValue[[]any](t, explicit["input"])[0])["type"])
+}
+
 func TestAdaptResponsesClientTools_RemovesDeferredFlagsWhenToolSearchIsLowered(t *testing.T) {
 	req := map[string]any{
 		"tools": []any{

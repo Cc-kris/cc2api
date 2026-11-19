@@ -52,7 +52,8 @@ func TestHandleErrorResponsePassthroughCompactClientStreamWritesOnlyFailedSSE(t 
 	events := parseCompactBridgeSSE(t, rec.Body.String())
 	require.Len(t, events, 1)
 	require.Equal(t, "response.failed", events[0][0])
-	require.Equal(t, "W4 independent compact failure", gjson.Get(events[0][1], "response.error.message").String())
+	require.Equal(t, "Upstream request failed", gjson.Get(events[0][1], "response.error.message").String())
+	require.NotContains(t, rec.Body.String(), "W4 independent compact failure")
 	require.Positive(t, gjson.Get(events[0][1], "response.created_at").Int())
 	require.True(t, ResponsesTerminalEventWritten(c))
 }

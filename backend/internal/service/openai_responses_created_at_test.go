@@ -170,6 +170,34 @@ func TestProxyOpenAIWSHTTPBridgeTurn_BareErrorSynthesizedFailedCarriesCreatedAt(
 	require.EqualValues(t, 1, gjson.GetBytes(writes[1], "sequence_number").Int())
 }
 
+func TestProxyOpenAIWSHTTPBridgeTurn_InheritsOmittedClientTools(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	completed := func(id string) *http.Response {
+		body := `data: {"type":"response.completed","response":{"id":"` + id + `","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}` + "\n\n"
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}
+	}
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{completed("resp_1"), completed("resp_2")}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{ID: 113, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	invoke := func(payload string) {
+		t.Helper()
+		_, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "sk-test", []byte(payload), len(payload), "gpt-5", "", "", "", "", 2, func([]byte) error { return nil })
+		require.NoError(t, err)
+	}
+	invoke(`{"type":"response.create","model":"gpt-5","tools":[{"type":"custom","name":"exec","format":{"type":"text"}}],"input":"run"}`)
+	invoke(`{"type":"response.create","model":"gpt-5","input":[{"type":"custom_tool_call","call_id":"call_1","name":"exec","input":"pwd"}]}`)
+
+	require.Len(t, upstream.bodies, 2)
+	require.Equal(t, "function", gjson.GetBytes(upstream.bodies[0], "tools.0.type").String())
+	require.Equal(t, "function", gjson.GetBytes(upstream.bodies[1], "tools.0.type").String())
+	require.Equal(t, "exec", gjson.GetBytes(upstream.bodies[1], "tools.0.name").String())
+	require.Equal(t, "function_call", gjson.GetBytes(upstream.bodies[1], "input.0.type").String())
+	require.Equal(t, "call_1", gjson.GetBytes(upstream.bodies[1], "input.0.call_id").String())
+}
+
 func TestHandleStreamingResponse_BareErrorSynthesizedFailedCarriesCreatedAt(t *testing.T) {
 	body := `data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_bare","object":"response","created_at":1700000000,"status":"in_progress","output":[]}}` + "\n\n" +
 		`data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"partial"}` + "\n\n" +

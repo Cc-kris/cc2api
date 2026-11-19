@@ -483,23 +483,17 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	var usage ClaudeUsage
 	var firstTokenMs *int
 	firstChunk := true
-	// 客户端断开后停止向下游写入，继续读完上游以合并 message_delta 的最终 usage（上游 94c7d6b02）。
-	clientDisconnected := false
+	writerSizeBeforeStream := c.Writer.Size()
 	streamCont := StreamContinuationFromContext(c)
 	streamCont.BeginAttempt()
 
-	rawScanner := bufio.NewScanner(resp.Body)
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
-	}
-	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval())
-	defer scanner.stop()
+	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_responses", requestID)
+	defer stream.stop()
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
 			RequestID:        requestID,
+			UpstreamHeaders:  resp.Header,
 			Usage:            usage,
 			Model:            originalModel,
 			UpstreamModel:    mappedModel,
@@ -507,7 +501,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			Stream:           true,
 			Duration:         time.Since(startTime),
 			FirstTokenMs:     firstTokenMs,
-			ClientDisconnect: clientDisconnected,
+			ClientDisconnect: stream.clientDisconnected,
 		}
 	}
 
@@ -540,10 +534,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				restored = []byte(rewritten)
 			}
 			if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
-				clientDisconnected = true
-				logger.L().Info("forward_as_responses stream: client disconnected, continuing to drain upstream for billing",
-					zap.String("request_id", requestID),
-				)
+				stream.markClientDisconnected()
 				return false
 			}
 		}
@@ -566,7 +557,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if event.Type == "message_start" && event.Message != nil {
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
-		if clientDisconnected {
+		if stream.clientDisconnected {
 			return
 		}
 
@@ -583,7 +574,12 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	finalizeStream := func() (*ForwardResult, error) {
-		if clientDisconnected {
+		if failure := stream.failure(); failure != nil {
+			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
+			})
+		}
+		if stream.clientDisconnected {
 			return resultWithUsage(), nil
 		}
 		if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 {
@@ -599,7 +595,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// Read Anthropic SSE events
 	interruptForContinuation := func(message string) *UpstreamFailoverError {
-		if streamCont == nil || clientDisconnected || !streamCont.Active() || !streamCont.Recoverable() {
+		if streamCont == nil || stream.clientDisconnected || !streamCont.Active() || !streamCont.Recoverable() {
 			return nil
 		}
 		foErr := streamCont.NewStreamInterruptedFailover(message)
@@ -607,22 +603,25 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		return foErr
 	}
 	sawMessageStop := false
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "event: ") {
-			continue
-		}
-		eventType := strings.TrimPrefix(line, "event: ")
-
-		// Read data line
-		if !scanner.Scan() {
+	for {
+		line, ok := stream.nextLine()
+		if !ok {
 			break
 		}
-		dataLine := scanner.Text()
-		if !strings.HasPrefix(dataLine, "data: ") {
+		eventType, ok := extractOpenAISSEEventLine(line)
+		if !ok {
 			continue
 		}
-		payload := dataLine[6:]
+
+		// Read data line
+		dataLine, ok := stream.nextLine()
+		if !ok {
+			break
+		}
+		payload, ok := extractOpenAISSEDataLine(dataLine)
+		if !ok {
+			continue
+		}
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
@@ -652,36 +651,25 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			sawMessageStop = true
 		}
 
+		stream.observe(&event, payload)
+		if stream.upstreamErrType != "" {
+			break
+		}
 		processEvent(&event)
 	}
 
-	readErr := scanner.Err()
-	if errors.Is(readErr, ErrAnthropicNativeStreamIdle) {
-		logger.L().Warn("forward_as_responses stream: data interval timeout", zap.String("request_id", requestID))
-		if !sawMessageStop {
-			if foErr := interruptForContinuation(readErr.Error()); foErr != nil {
-				return nil, foErr
-			}
-		}
-		return resultWithUsage(), readErr
-	}
-	if err := readErr; err != nil && !sawMessageStop {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			logger.L().Warn("forward_as_responses stream: read error",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-			if foErr := interruptForContinuation("upstream stream disconnected: " + sanitizeStreamError(err)); foErr != nil {
-				return nil, foErr
-			}
-		}
-	}
 	if !sawMessageStop {
-		if foErr := interruptForContinuation("upstream stream ended without message_stop"); foErr != nil {
+		message := "upstream stream ended without message_stop"
+		if err := stream.readErr; err != nil && !errors.Is(err, io.EOF) {
+			message = "upstream stream disconnected: " + sanitizeStreamError(err)
+		}
+		if foErr := interruptForContinuation(message); foErr != nil {
 			return nil, foErr
 		}
 	}
-
+	if errors.Is(stream.readErr, ErrAnthropicNativeStreamIdle) {
+		return resultWithUsage(), stream.readErr
+	}
 	return finalizeStream()
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -694,6 +695,33 @@ func TestBuildOpenAIWSReplayInputSequence(t *testing.T) {
 		require.Equal(t, "hello", gjson.GetBytes(items[0], "text").String())
 		require.Equal(t, "world", gjson.GetBytes(items[1], "text").String())
 	})
+
+	t.Run("previous_response_id_filters_only_historical_orphans", func(t *testing.T) {
+		previous := []json.RawMessage{
+			json.RawMessage(`{"type":"custom_tool_call","call_id":"orphan","name":"exec","input":"pwd"}`),
+			json.RawMessage(`{"type":"function_call","call_id":"paired","name":"lookup","arguments":"{}"}`),
+			json.RawMessage(`{"type":"function_call_output","call_id":"paired","output":"ok"}`),
+		}
+		items, exists, err := buildOpenAIWSReplayInputSequence(previous, true,
+			[]byte(`{"previous_response_id":"resp_1","input":[{"type":"item_reference","id":"orphan"},{"type":"custom_tool_call","call_id":"current-orphan","name":"exec","input":"pwd"},{"role":"user","content":"continue"}]}`), true)
+		require.NoError(t, err)
+		require.True(t, exists)
+		require.Len(t, items, 5)
+		require.Equal(t, "function_call", gjson.GetBytes(items[0], "type").String())
+		require.Equal(t, "function_call_output", gjson.GetBytes(items[1], "type").String())
+		require.Equal(t, "item_reference", gjson.GetBytes(items[2], "type").String())
+		require.Equal(t, "custom_tool_call", gjson.GetBytes(items[3], "type").String())
+		require.Equal(t, "current-orphan", gjson.GetBytes(items[3], "call_id").String())
+	})
+}
+
+func TestOpenAICompatPreviousResponseUnavailableRecognition(t *testing.T) {
+	t.Parallel()
+	body := []byte(`{"error":{"message":"previous_response_id is not available for this user","type":"invalid_request_error"}}`)
+	require.True(t, isOpenAICompatPreviousResponseNotFound(http.StatusBadRequest, "", body))
+	require.False(t, isOpenAICompatPreviousResponseNotFound(http.StatusForbidden, "", body))
+	require.False(t, isOpenAICompatPreviousResponseNotFound(http.StatusBadRequest, "permission is not available for this user", nil))
+	require.False(t, isOpenAICompatPreviousResponseNotFound(http.StatusBadRequest, "previous_response_id is not available for this project", nil))
 }
 
 func TestOpenAIWSRawPayloadHasToolCallOutput(t *testing.T) {

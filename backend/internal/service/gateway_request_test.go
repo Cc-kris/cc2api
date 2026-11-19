@@ -25,6 +25,52 @@ func TestParseGatewayRequest(t *testing.T) {
 	require.False(t, parsed.ThinkingEnabled)
 }
 
+func TestValidateHaiku55Sampling(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{name: "top_p default accepted", body: `{"top_p":0.99}`},
+		{name: "top_p alone not injected temperature", body: `{"top_p":0.99}`},
+		{name: "default temperature accepted", body: `{"temperature":1}`},
+		{name: "nondefault top_p rejected", body: `{"top_p":0.9}`, wantErr: true},
+		{name: "nondefault temperature rejected", body: `{"temperature":0.5}`, wantErr: true},
+		{name: "both rejected", body: `{"temperature":1,"top_p":0.99}`, wantErr: true},
+		{name: "wrong type rejected", body: `{"top_p":"0.99"}`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateHaiku55Sampling([]byte(tt.body), "claude-haiku-5-5")
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+	require.NoError(t, ValidateHaiku55Sampling([]byte(`{"temperature":0.5,"top_p":0.8}`), "claude-sonnet-4-6"))
+}
+
+func TestParsedRequestReleaseParsedObjectGraph(t *testing.T) {
+	parsed := &ParsedRequest{System: map[string]any{"prompt": "large"}, Messages: []any{map[string]any{"content": "large"}}}
+	parsed.ReleaseParsedObjectGraph()
+	require.Nil(t, parsed.System)
+	require.Nil(t, parsed.Messages)
+}
+
+func TestParseGatewayRequest_NormalizesClaudeCodeOneMillionSuffix(t *testing.T) {
+	body := []byte(`{"model":"claude-sonnet-4-6[1m][1m]","messages":[]}`)
+	parsed, err := ParseGatewayRequest(body, domain.PlatformAnthropic)
+	require.NoError(t, err)
+	require.Equal(t, "claude-sonnet-4-6", parsed.Model)
+	require.JSONEq(t, `{"model":"claude-sonnet-4-6","messages":[]}`, string(parsed.Body))
+
+	otherProtocol, err := ParseGatewayRequest(body, domain.PlatformOpenAI)
+	require.NoError(t, err)
+	require.Equal(t, "claude-sonnet-4-6[1m][1m]", otherProtocol.Model)
+}
+
 func TestParseGatewayRequest_ThinkingEnabled(t *testing.T) {
 	body := []byte(`{"model":"claude-sonnet-4-5","thinking":{"type":"enabled"},"messages":[{"content":"hi"}]}`)
 	parsed, err := ParseGatewayRequest(body, "")

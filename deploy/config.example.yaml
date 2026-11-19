@@ -162,6 +162,8 @@ security:
 # 网关配置
 # =============================================================================
 gateway:
+  # Minimum max_output_tokens for Chat/Anthropic to Responses conversion (default: 128, minimum: 16)
+  min_output_tokens: 128
   # Timeout for waiting upstream response headers (seconds)
   # 等待上游响应头超时时间（秒）
   response_header_timeout: 600

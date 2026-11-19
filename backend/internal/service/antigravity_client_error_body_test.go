@@ -54,7 +54,9 @@ func TestAntigravityForwardGemini_UpstreamErrorBodyIsSanitized(t *testing.T) {
 	account := &Account{
 		ID: 7, Name: "acc-sanitize", Platform: PlatformAntigravity, Type: AccountTypeOAuth,
 		Status: StatusActive, Concurrency: 1,
-		Credentials: map[string]any{"access_token": "token"},
+		// V05：standard-tier 账号必须先解析出 project_id 才会发往上游，否则会在
+		// resolveAntigravityProjectID 处 400 短路，走不到错误体脱敏分支。
+		Credentials: map[string]any{"access_token": "token", "project_id": "sanitize-proj"},
 	}
 
 	_, err = svc.ForwardGemini(context.Background(), c, account, "gemini-2.5-flash", "generateContent", false, body, false)

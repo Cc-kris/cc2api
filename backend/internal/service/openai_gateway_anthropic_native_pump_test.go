@@ -44,6 +44,31 @@ func TestAnthropicNativeLinePumpStartsIntervalOnDemand(t *testing.T) {
 	})
 }
 
+func TestAnthropicNativeLinePumpResumesPendingReadAfterClientDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body, writer := io.Pipe()
+		defer body.Close()
+		pump := newAnthropicNativeLinePump(bufio.NewScanner(body), body, 0)
+		defer pump.stop()
+		clientGone := make(chan struct{})
+		go func() {
+			defer writer.Close()
+			time.Sleep(time.Second)
+			close(clientGone)
+			time.Sleep(500 * time.Millisecond)
+			_, _ = io.WriteString(writer, "usage\n")
+		}()
+		_, err := pump.nextOrClientGone(clientGone)
+		require.ErrorIs(t, err, errAnthropicNativeClientGone)
+		pump.enableInterval(time.Second)
+		line, err := pump.nextOrClientGone(nil)
+		require.NoError(t, err)
+		require.Equal(t, "usage", line)
+		_, err = pump.nextOrClientGone(nil)
+		require.ErrorIs(t, err, io.EOF)
+	})
+}
+
 func TestAnthropicNativeLinePumpDisabled(t *testing.T) {
 	for _, interval := range []time.Duration{0, -time.Second} {
 		synctest.Test(t, func(t *testing.T) {
