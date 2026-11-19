@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -77,7 +78,11 @@ func TestGatewayModelsRetrieveMatchesPublicCatalog(t *testing.T) {
 	for _, tc := range []struct {
 		name, platform, visible, hidden string
 		accounts                        []service.Account
+		wantOfficialOpenAI              bool
 	}{
+		{name: "official OpenAI metadata", platform: service.PlatformOpenAI, visible: "gpt-5.5", wantOfficialOpenAI: true, accounts: []service.Account{{
+			ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		}}},
 		{name: "Grok metadata", platform: service.PlatformGrok, visible: "grok-4.5"},
 		{name: "Gemini metadata", platform: service.PlatformGemini, visible: "gemini-3.5-flash"},
 		{name: "mapped public name", platform: service.PlatformAnthropic, visible: "public-alias", hidden: "claude-sonnet-4-6", accounts: []service.Account{{
@@ -98,15 +103,21 @@ func TestGatewayModelsRetrieveMatchesPublicCatalog(t *testing.T) {
 			})
 			r.GET("/v1/models", h.Models)
 			r.GET("/v1/models/:model", h.ModelsRetrieve)
-			get := func(path string) *httptest.ResponseRecorder {
+			get := func(path, ifNoneMatch string) *httptest.ResponseRecorder {
 				rec := httptest.NewRecorder()
 				req := httptest.NewRequest(http.MethodGet, path, nil)
-				req.Header.Set("If-None-Match", `"collection-tag"`)
+				if ifNoneMatch != "" {
+					req.Header.Set("If-None-Match", ifNoneMatch)
+				}
 				r.ServeHTTP(rec, req)
 				return rec
 			}
-			list := get("/v1/models")
+			list := get("/v1/models", "")
 			require.Equal(t, http.StatusOK, list.Code)
+			collectionTag := list.Header().Get("ETag")
+			if collectionTag == "" {
+				collectionTag = `"collection-tag"`
+			}
 			var catalog struct {
 				Data []json.RawMessage `json:"data"`
 			}
@@ -124,19 +135,26 @@ func TestGatewayModelsRetrieveMatchesPublicCatalog(t *testing.T) {
 			}
 			if tc.visible != "" {
 				require.NotEmpty(t, expected)
-				entry := get("/v1/models/" + tc.visible)
+				entry := get("/v1/models/"+tc.visible, collectionTag)
 				require.Equal(t, http.StatusOK, entry.Code)
 				require.Empty(t, entry.Header().Get("ETag"))
 				require.JSONEq(t, string(expected), entry.Body.String())
+				if tc.wantOfficialOpenAI {
+					idx := slices.IndexFunc(openai.DefaultModels, func(model openai.Model) bool { return model.ID == tc.visible })
+					require.GreaterOrEqual(t, idx, 0)
+					official, err := json.Marshal(openai.DefaultModels[idx])
+					require.NoError(t, err)
+					require.JSONEq(t, string(official), entry.Body.String())
+				}
 			}
 			for _, id := range []string{"unknown-fixture-model", tc.hidden} {
 				if id == "" {
 					continue
 				}
-				entry := get("/v1/models/" + id)
+				entry := get("/v1/models/"+id, collectionTag)
 				require.Equal(t, http.StatusNotFound, entry.Code)
 				require.Empty(t, entry.Header().Get("ETag"))
-				require.Contains(t, entry.Body.String(), `"code":"model_not_found"`)
+				require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"model_not_found","param":"model","message":"model is not available"}}`, entry.Body.String())
 			}
 		})
 	}
