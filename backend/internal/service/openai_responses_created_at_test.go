@@ -139,8 +139,16 @@ func TestBuildOpenAIWSHTTPBridgeFailedEvent_CarriesCreatedAtAndSequenceNumber(t 
 	require.EqualValues(t, 1700000000, gjson.GetBytes(event, "response.created_at").Int())
 
 	event = buildOpenAIWSHTTPBridgeFailedEvent("resp_1", "", 0, []byte(`{"type":"error","error":{"message":"boom"}}`), "")
-	require.EqualValues(t, 0, gjson.GetBytes(event, "sequence_number").Int())
+	require.Equal(t, "0", gjson.GetBytes(event, "sequence_number").Raw)
 	require.Positive(t, gjson.GetBytes(event, "response.created_at").Int())
+}
+
+func TestBuildOpenAIWSHTTPBridgeErrorEvent_CarriesSequenceNumberZero(t *testing.T) {
+	event := buildOpenAIWSHTTPBridgeErrorEvent(http.StatusBadGateway, "fixture upstream error")
+	require.Equal(t, "error", gjson.GetBytes(event, "type").String())
+	require.EqualValues(t, http.StatusBadGateway, gjson.GetBytes(event, "status").Int())
+	require.Equal(t, "fixture upstream error", gjson.GetBytes(event, "error.message").String())
+	require.Equal(t, "0", gjson.GetBytes(event, "sequence_number").Raw)
 }
 
 // Grok 账号挂在不发 created_at 的上游（第三方中转）后面：每个生命周期事件都要补齐，

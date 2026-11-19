@@ -31,11 +31,12 @@ type responsesFailedBody struct {
 	Error     responsesFailedError `json:"error"`
 }
 
-// responsesFailedEvent 是写入 SSE data 行的顶层结构。
-// 故意不带 sequence_number：spec 标记可选，且本函数被调用时无法可靠拿到 last seq。
+// responsesFailedEvent is the top-level SSE payload. Strict Responses clients
+// require sequence_number even when the terminal writer has no prior sequence.
 type responsesFailedEvent struct {
-	Type     string              `json:"type"`
-	Response responsesFailedBody `json:"response"`
+	Type           string              `json:"type"`
+	SequenceNumber int                 `json:"sequence_number"`
+	Response       responsesFailedBody `json:"response"`
 }
 
 type responsesCompletedUsage struct {
@@ -55,8 +56,9 @@ type responsesCompletedBody struct {
 }
 
 type responsesCompletedEvent struct {
-	Type     string                 `json:"type"`
-	Response responsesCompletedBody `json:"response"`
+	Type           string                 `json:"type"`
+	SequenceNumber int                    `json:"sequence_number"`
+	Response       responsesCompletedBody `json:"response"`
 }
 
 // writeCodexImageContinuationCompleted ends the no-text follow-up sent after
@@ -110,8 +112,7 @@ func writeCodexImageContinuationCompleted(c *gin.Context, stream bool) {
 // 而抛出 "stream closed before response.completed"。
 //
 // 字段集对齐 apicompat.makeResponsesCompletedEvent：id/object/model/status/output/error。
-// 故意不写 sequence_number：本函数被调用时无法可靠拿到当前流的 last sequence，
-// 而 OpenAI spec 将 sequence_number 设为可选；省略避免破坏单调性约束。
+// 当前终止帧没有可用的上一帧序号，写 0 而不是省略，以兼容严格客户端。
 //
 // 返回 true 表示已尝试 SSE 写出（不论 Write 是否成功，caller 都应直接 return）。
 // 返回 false 表示 writer 不支持 Flusher，无法以 SSE 形式回报错误；

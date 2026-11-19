@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -93,12 +95,13 @@ func TestBuildOpenAICompactSSEPayload_EmitsItemsAndCompleted(t *testing.T) {
 
 	events := parseCompactBridgeSSE(t, string(payload))
 	require.Len(t, events, 3)
+	for i, event := range events {
+		require.Equal(t, strconv.Itoa(i), gjson.Get(event[1], "sequence_number").Raw, "frame %d must carry an integer sequence_number", i)
+	}
 
 	require.Equal(t, "response.output_item.done", events[0][0])
 	first := events[0][1]
 	require.Equal(t, "response.output_item.done", gjson.Get(first, "type").String())
-	require.True(t, gjson.Get(first, "sequence_number").Exists(), "compact 合成帧必须带 sequence_number")
-	require.Equal(t, int64(0), gjson.Get(first, "sequence_number").Int())
 	require.Equal(t, int64(0), gjson.Get(first, "output_index").Int())
 	require.Equal(t, "compaction", gjson.Get(first, "item.type").String())
 	require.Equal(t, "cmp_1", gjson.Get(first, "item.id").String())
@@ -107,14 +110,12 @@ func TestBuildOpenAICompactSSEPayload_EmitsItemsAndCompleted(t *testing.T) {
 	require.True(t, gjson.Get(first, "item.opaque.kept").Bool(), "item 原始字段必须逐字节保留")
 
 	require.Equal(t, "response.output_item.done", events[1][0])
-	require.Equal(t, int64(1), gjson.Get(events[1][1], "sequence_number").Int())
 	require.Equal(t, int64(1), gjson.Get(events[1][1], "output_index").Int())
 	require.Equal(t, "message", gjson.Get(events[1][1], "item.type").String())
 
 	require.Equal(t, "response.completed", events[2][0])
 	completed := events[2][1]
 	require.Equal(t, "response.completed", gjson.Get(completed, "type").String())
-	require.Equal(t, int64(2), gjson.Get(completed, "sequence_number").Int())
 	require.Equal(t, "resp_compact_1", gjson.Get(completed, "response.id").String())
 	require.Equal(t, int64(13), gjson.Get(completed, "response.usage.total_tokens").Int())
 	require.Len(t, gjson.Get(completed, "response.output").Array(), 2)
@@ -161,6 +162,41 @@ func TestBuildOpenAICompactSSEPayload_KeepsWellFormedUsage(t *testing.T) {
 	require.Equal(t, int64(2), gjson.Get(completed, "response.usage.input_tokens_details.cached_tokens").Int())
 }
 
+func TestBuildOpenAICompactSSEPayload_SequencesOnlyEmittedFrames(t *testing.T) {
+	for _, tc := range []struct {
+		name, output  string
+		wantItemCount int
+	}{
+		{name: "no items", output: `[]`},
+		{name: "skipped entries", output: `[null,{"type":"compaction"},false,{"type":"message"}]`, wantItemCount: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, ok := buildOpenAICompactSSEPayload([]byte(`{"id":"resp_fixture","output":` + tc.output + `}`))
+			require.True(t, ok)
+			events := parseCompactBridgeSSE(t, string(payload))
+			require.Len(t, events, tc.wantItemCount+1)
+			for i, event := range events {
+				require.Equal(t, strconv.Itoa(i), gjson.Get(event[1], "sequence_number").Raw)
+				if i < tc.wantItemCount {
+					require.Equal(t, "response.output_item.done", event[0])
+				}
+			}
+			require.Equal(t, "response.completed", events[tc.wantItemCount][0])
+		})
+	}
+}
+
+func TestAppendOpenAICompactSSEEvent_SequenceStampFailureDoesNotWriteFrame(t *testing.T) {
+	var buf bytes.Buffer
+	require.True(t, appendOpenAICompactSSEEvent(&buf, "response.output_item.done", []byte(`{"type":"response.output_item.done"}`), 0))
+	before := buf.String()
+
+	// A named sequence field cannot be stamped on an array. Don't write any
+	// part of the frame, even if there are earlier events in the buffer.
+	require.False(t, appendOpenAICompactSSEEvent(&buf, "response.completed", []byte(`[]`), 1))
+	require.Equal(t, before, buf.String())
+}
+
 func TestBuildOpenAICompactSSEPayload_RejectsNonJSONObject(t *testing.T) {
 	for name, body := range map[string][]byte{
 		"empty":     nil,
@@ -169,8 +205,9 @@ func TestBuildOpenAICompactSSEPayload_RejectsNonJSONObject(t *testing.T) {
 		"non_json":  []byte("upstream said no"),
 		"bare_true": []byte("true"),
 	} {
-		_, ok := buildOpenAICompactSSEPayload(body)
+		payload, ok := buildOpenAICompactSSEPayload(body)
 		require.False(t, ok, "case %s 不应被合成为 SSE", name)
+		require.Nil(t, payload)
 	}
 }
 

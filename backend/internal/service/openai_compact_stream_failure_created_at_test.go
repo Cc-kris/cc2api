@@ -44,7 +44,7 @@ func TestWriteOpenAICompactSSEFailureMessage_CarriesCreatedAt(t *testing.T) {
 
 	require.Equal(t, "response.failed", event.Type)
 	require.NotNil(t, event.SequenceNumber, "response.failed 必须带 sequence_number，否则 grok-build 读不出这帧")
-	require.GreaterOrEqual(t, *event.SequenceNumber, 0)
+	require.Zero(t, *event.SequenceNumber)
 	require.Equal(t, "response", event.Response.Object)
 	require.Equal(t, "failed", event.Response.Status)
 	require.Greater(t, event.Response.CreatedAt, int64(0),

@@ -194,16 +194,10 @@ func buildOpenAICompactSSEPayload(finalResponse []byte) ([]byte, bool) {
 	outputIndex := 0
 	sequenceNumber := 0
 	appendEvent := func(eventType string, data []byte) bool {
-		numbered, err := sjson.SetBytes(data, "sequence_number", sequenceNumber)
-		if err != nil {
+		if !appendOpenAICompactSSEEvent(&buf, eventType, data, sequenceNumber) {
 			return false
 		}
 		sequenceNumber++
-		_, _ = buf.WriteString("event: ")
-		_, _ = buf.WriteString(eventType)
-		_, _ = buf.WriteString("\ndata: ")
-		_, _ = buf.Write(numbered)
-		_, _ = buf.WriteString("\n\n")
 		return true
 	}
 	for _, item := range gjson.GetBytes(response, "output").Array() {
@@ -232,6 +226,20 @@ func buildOpenAICompactSSEPayload(finalResponse []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return buf.Bytes(), true
+}
+
+// appendOpenAICompactSSEEvent writes nothing if the sequence cannot be stamped.
+func appendOpenAICompactSSEEvent(buf *bytes.Buffer, eventType string, data []byte, sequenceNumber int) bool {
+	numbered, err := sjson.SetBytes(data, "sequence_number", sequenceNumber)
+	if err != nil {
+		return false
+	}
+	_, _ = buf.WriteString("event: ")
+	_, _ = buf.WriteString(eventType)
+	_, _ = buf.WriteString("\ndata: ")
+	_, _ = buf.Write(numbered)
+	_, _ = buf.WriteString("\n\n")
+	return true
 }
 
 func openAICompactUsageParsableByCodex(usage gjson.Result) bool {
