@@ -704,7 +704,9 @@ func resolveGrokWSCacheIdentity(c *gin.Context, account *Account, payload []byte
 	if err != nil {
 		return "", err
 	}
-	return resolveGrokCacheIdentity(c, body, "", upstreamModel), nil
+	// HTTP replay removes previous_response_id and sanitizes metadata. Use
+	// the original frame for explicit seeds without restoring them at egress.
+	return resolveGrokCacheIdentityFromSeed(c, body, explicitGrokCacheSeed(c, payload, ""), upstreamModel), nil
 }
 
 func resolveGrokWSUpstreamModel(account *Account, body []byte, originalModel string) string {

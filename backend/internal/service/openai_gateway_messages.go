@@ -306,7 +306,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	grokCacheIdentity := ""
 	if account.Platform == PlatformGrok {
 		grokIntentBody := responsesBody
-		grokCacheIdentity = resolveGrokCacheIdentity(c, grokIntentBody, promptCacheKey, upstreamModel)
+		grokCacheIdentity = resolveGrokCacheIdentityFromSeed(c, grokIntentBody, explicitGrokCacheSeed(c, body, promptCacheKey), upstreamModel)
 		patchedBody, patchErr := patchGrokResponsesBody(grokIntentBody, upstreamModel)
 		if patchErr != nil {
 			return nil, patchErr

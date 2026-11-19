@@ -64,6 +64,13 @@ func extractClaudeCodeSessionIDFromPayload(body []byte) string {
 // internal probes and incomplete request contexts instead of creating a cache
 // identity that could be shared by unrelated tenants.
 func resolveGrokCacheIdentity(c *gin.Context, body []byte, explicitKey, upstreamModel string) string {
+	return resolveGrokCacheIdentityFromSeed(c, body, explicitGrokCacheSeed(c, body, explicitKey), upstreamModel)
+}
+
+// Adapters may take the explicit seed from the original request before a
+// conversion removes metadata or continuation fields. Derive content-based
+// fallbacks from the converted request so its normalized tool prefix counts.
+func resolveGrokCacheIdentityFromSeed(c *gin.Context, body []byte, seed, upstreamModel string) string {
 	apiKeyID := getAPIKeyIDFromContext(c)
 	if apiKeyID <= 0 {
 		return ""
@@ -80,7 +87,6 @@ func resolveGrokCacheIdentity(c *gin.Context, body []byte, explicitKey, upstream
 		return ""
 	}
 
-	seed := explicitGrokCacheSeed(c, body, explicitKey)
 	if seed == "" {
 		seed = deriveOpenAIStablePrefixSessionSeed(body)
 		if seed == "" {
@@ -109,16 +115,28 @@ func explicitGrokCacheSeed(c *gin.Context, body []byte, explicitKey string) stri
 	if seed == "" {
 		seed = explicitOpenAIHeaderSessionID(c)
 	}
+	if seed == "" {
+		// Clients can give recap/title requests a new conversation header but
+		// retain their parent prompt cache key.
+		seed = grokCacheBodySeed(body, "prompt_cache_key")
+	}
 	if seed == "" && c != nil {
 		seed = strings.TrimSpace(c.GetHeader(grokConversationIDHeader))
-	}
-	if seed == "" && len(body) > 0 {
-		seed = strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
 	}
 	if seed == "" {
 		seed = strings.TrimSpace(explicitKey)
 	}
+	if seed == "" {
+		seed = grokCacheBodySeed(body, "previous_response_id")
+	}
 	return seed
+}
+
+func grokCacheBodySeed(body []byte, field string) string {
+	if value := gjson.GetBytes(body, field); value.Type == gjson.String {
+		return strings.TrimSpace(value.String())
+	}
+	return ""
 }
 
 func isGrokRequestContext(c *gin.Context) bool {

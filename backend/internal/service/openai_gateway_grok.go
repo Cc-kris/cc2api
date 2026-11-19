@@ -74,15 +74,9 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			return nil, err
 		}
 	}
-	// Derive the identity from the request xAI will actually see. This makes
-	// Codex Responses Lite additional_tools part of the stable tool prefix.
-	cacheIdentityBody := patchedBody
-	if extractClaudeCodeSessionIDFromPayload(body) != "" {
-		// The original session identity still participates in the tenant-isolated
-		// cache key, even though the client identifier is removed at egress.
-		cacheIdentityBody = body
-	}
-	cacheIdentity := resolveGrokCacheIdentity(c, cacheIdentityBody, "", upstreamModel)
+	// Take explicit session information before egress sanitization. For content
+	// fallbacks, use the normalized tool prefix, including promoted Lite tools.
+	cacheIdentity := resolveGrokCacheIdentityFromSeed(c, patchedBody, explicitGrokCacheSeed(c, body, ""), upstreamModel)
 	mixedCacheIntentBody := append([]byte(nil), patchedBody...)
 	patchedBody, err = applyGrokResponsesCacheIdentity(patchedBody, body, cacheIdentity, account.IsGrokOAuth())
 	if err != nil {

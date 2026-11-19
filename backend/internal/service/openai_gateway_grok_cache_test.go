@@ -151,7 +151,6 @@ func TestResolveGrokCacheIdentityIDEHeaderPriority(t *testing.T) {
 		{name: openCodeSessionIDHeader, value: "opencode-session-id"},
 		{name: openCodeNativeSessionHeader, value: "opencode-native-session"},
 		{name: codeBuddyConversationHeader, value: "codebuddy-conversation"},
-		{name: grokConversationIDHeader, value: "grok-conversation"},
 	}
 
 	c := newGrokCacheTestContext(402)
@@ -182,19 +181,58 @@ func TestExplicitGrokCacheSeedPriority(t *testing.T) {
 		{name: openCodeSessionIDHeader, value: "opencode-session-id"},
 		{name: openCodeNativeSessionHeader, value: "opencode-native-session"},
 		{name: codeBuddyConversationHeader, value: "codebuddy-conversation"},
-		{name: grokConversationIDHeader, value: "grok-conversation"},
 	}
 	for _, header := range headers {
 		c.Request.Header.Set(header.name, header.value)
 	}
 
-	body := []byte(`{"model":"grok","prompt_cache_key":"body-key","input":"hi"}`)
+	c.Request.Header.Set(grokConversationIDHeader, "grok-conversation")
+	body := []byte(`{"model":"grok","prompt_cache_key":" body-key ","previous_response_id":"resp_parent","input":"hi"}`)
 	for _, header := range headers {
 		require.Equal(t, header.value, explicitGrokCacheSeed(c, body, "explicit-argument"), header.name)
 		c.Request.Header.Del(header.name)
 	}
 	require.Equal(t, "body-key", explicitGrokCacheSeed(c, body, "explicit-argument"))
-	require.Equal(t, "explicit-argument", explicitGrokCacheSeed(c, []byte(`{"model":"grok"}`), "explicit-argument"))
+	body = []byte(`{"model":"grok","previous_response_id":" resp_parent "}`)
+	require.Equal(t, "grok-conversation", explicitGrokCacheSeed(c, body, "explicit-argument"))
+	c.Request.Header.Del(grokConversationIDHeader)
+	require.Equal(t, "explicit-argument", explicitGrokCacheSeed(c, body, "explicit-argument"))
+	require.Equal(t, "resp_parent", explicitGrokCacheSeed(c, body, ""))
+	require.Empty(t, explicitGrokCacheSeed(c, []byte(`{"prompt_cache_key":42,"previous_response_id":{}}`), ""))
+}
+
+func TestResolveGrokCacheIdentitySideCallsKeepParentKey(t *testing.T) {
+	c := newGrokCacheTestContext(404)
+	c.Request.Header.Set(grokConversationIDHeader, "parent")
+	const model = "grok-4.5"
+	parent := resolveGrokCacheIdentity(c, []byte(`{"input":"Write an outline"}`), "", model)
+	require.NotEmpty(t, parent)
+	for _, side := range []string{"recap", "title"} {
+		t.Run(side, func(t *testing.T) {
+			c.Request.Header.Set(grokConversationIDHeader, side+"-conversation")
+			body := []byte(`{"input":"` + side + `","prompt_cache_key":"parent","previous_response_id":"resp_parent"}`)
+			require.Equal(t, parent, resolveGrokCacheIdentity(c, body, "other-key", model))
+			otherTenant := newGrokCacheTestContext(405)
+			otherTenant.Request.Header.Set(grokConversationIDHeader, side+"-conversation")
+			require.NotEqual(t, parent, resolveGrokCacheIdentity(otherTenant, body, "", model))
+			require.NotEqual(t, parent, resolveGrokCacheIdentity(c, body, "", "grok-4.3"))
+		})
+	}
+}
+
+func TestResolveGrokWSCacheIdentityUsesPreReplaySeed(t *testing.T) {
+	c := newGrokCacheTestContext(406)
+	const model = "grok-4.5"
+	payload := []byte(`{"type":"response.create","model":"grok-4.5","previous_response_id":"resp_parent","input":"continue"}`)
+	identity, err := resolveGrokWSCacheIdentity(c, nil, payload, "")
+	require.NoError(t, err)
+	want := resolveGrokCacheIdentity(c, nil, "resp_parent", model)
+	require.NotEmpty(t, want)
+	require.Equal(t, want, identity)
+
+	prepared, err := prepareOpenAIWSHTTPBridgeBody(payload)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(prepared, "previous_response_id").Exists())
 }
 
 func TestResolveGrokCacheIdentityIDEHeadersAreStableIsolatedAndOpaque(t *testing.T) {
