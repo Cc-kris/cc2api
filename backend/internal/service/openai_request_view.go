@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unsafe"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -38,6 +39,96 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 	if len(body) == 0 {
 		return openAIRequestView{}
 	}
+	view := openAIRequestView{body: body}
+	object := bytes.TrimLeft(body, " \n\r\t")
+	if len(object) == 0 {
+		return view
+	}
+	if object[0] != '{' {
+		return readLegacyOpenAIRequestView(body)
+	}
+
+	const (
+		modelField uint8 = 1 << iota
+		streamField
+		promptCacheKeyField
+		previousResponseIDField
+		serviceTierField
+		reasoningField
+		allFields = modelField | streamField | promptCacheKeyField | previousResponseIDField | serviceTierField | reasoningField
+	)
+	// Borrow the immutable request buffer only for this iteration. The result
+	// retains no string aliases to it, so later in-place patches are safe.
+	raw := unsafe.String(unsafe.SliceData(object), len(object))
+	root := gjson.Result{Type: gjson.JSON, Raw: raw}
+	var seen uint8
+	cursor := 1
+	first := true
+	irregular := false
+	root.ForEach(func(key, value gjson.Result) bool {
+		// ForEach is lenient. On irregular syntax, preserve the old field
+		// lookup behavior instead of relying on a different recovery algorithm.
+		keyEnd := key.Index + len(key.Raw)
+		valueEnd := value.Index + len(value.Raw)
+		if key.Index < cursor || keyEnd > value.Index || valueEnd > len(raw) {
+			irregular = true
+			return false
+		}
+		separator := strings.TrimSpace(raw[cursor:key.Index])
+		if (first && separator != "") || (!first && separator != ",") ||
+			strings.TrimSpace(raw[keyEnd:value.Index]) != ":" {
+			irregular = true
+			return false
+		}
+		first = false
+		cursor = valueEnd
+		var field uint8
+		switch key.Str {
+		case "model":
+			field = modelField
+		case "stream":
+			field = streamField
+		case "prompt_cache_key":
+			field = promptCacheKeyField
+		case "previous_response_id":
+			field = previousResponseIDField
+		case "service_tier":
+			field = serviceTierField
+		case "reasoning":
+			field = reasoningField
+		}
+		if field == 0 || seen&field != 0 {
+			return true
+		}
+		switch field {
+		case modelField:
+			view.Model = strings.Clone(strings.TrimSpace(value.String()))
+		case streamField:
+			view.Stream = value.Bool()
+		case promptCacheKeyField:
+			view.PromptCacheKey = strings.Clone(strings.TrimSpace(value.String()))
+		case previousResponseIDField:
+			view.PreviousResponseID = strings.Clone(strings.TrimSpace(value.String()))
+		case serviceTierField:
+			view.ServiceTier = strings.Clone(strings.TrimSpace(value.String()))
+		case reasoningField:
+			effort := value.Get("effort")
+			if !effort.Exists() {
+				// A duplicate parent can provide the first matching nested path.
+				return true
+			}
+			view.ReasoningEffort = strings.Clone(strings.TrimSpace(effort.String()))
+		}
+		seen |= field
+		return seen != allFields
+	})
+	if irregular || (seen != allFields && !strings.HasPrefix(strings.TrimLeft(raw[cursor:], " \n\r\t"), "}")) {
+		return readLegacyOpenAIRequestView(body)
+	}
+	return view
+}
+
+func readLegacyOpenAIRequestView(body []byte) openAIRequestView {
 	return openAIRequestView{
 		body:               body,
 		Model:              strings.TrimSpace(gjson.GetBytes(body, "model").String()),
