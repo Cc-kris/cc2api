@@ -85,6 +85,11 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 					if err := ctx.Err(); err != nil {
 						return nil, err
 					}
+					// Match automatic single-cell reads even when the page refreshes.
+					// An active Anthropic query remains an explicit per-account action.
+					if account.IsAnthropicOAuthOrSetupToken() {
+						return s.getPassiveUsageForAccount(ctx, account), nil
+					}
 					// Usage can replace Extra on the current request's account copy.
 					local := *account
 					local.Extra = maps.Clone(account.Extra)

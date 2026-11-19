@@ -130,6 +130,28 @@ func TestGetAccountUsageBatchGrokUsesLoadedAccountWithoutPersisting(t *testing.T
 	}
 }
 
+func TestGetAccountUsageBatchAnthropicRemainsPassive(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		account := &Account{ID: 21, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{
+			"session_window_utilization":   0.23,
+			"passive_usage_7d_utilization": 0.42,
+			"passive_usage_sampled_at":     "2026-11-19T12:00:00Z",
+		}}
+		repo := &batchUsageAccountRepo{accounts: []*Account{account}}
+		// Only local window stats are cached; no provider client or write-capable repo is installed.
+		cache := NewUsageCache()
+		cache.windowStatsCache.Store(account.ID, &windowStatsCache{stats: &WindowStats{}, timestamp: time.Now()})
+		svc := &AccountUsageService{accountRepo: repo, cache: cache}
+		usage, failures, err := svc.GetUsageBatch(context.Background(), []int64{21}, force)
+		require.NoError(t, err)
+		require.Empty(t, failures)
+		require.Equal(t, "passive", usage[21].Source)
+		require.InDelta(t, 42, usage[21].SevenDay.Utilization, 0.001)
+		require.Equal(t, "2026-11-19T12:00:00Z", usage[21].UpdatedAt.Format(time.RFC3339))
+		require.Equal(t, [][]int64{{21}}, repo.loads)
+	}
+}
+
 func TestGetAccountUsageBatchLimitAndCancellation(t *testing.T) {
 	repo := &batchUsageAccountRepo{}
 	svc := &AccountUsageService{accountRepo: repo}
