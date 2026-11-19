@@ -246,12 +246,14 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 ) (*ForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	scanner := bufio.NewScanner(resp.Body)
+	rawScanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval())
+	defer scanner.stop()
 
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
@@ -310,6 +312,10 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	}
 
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
+			writeGatewayCCError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
+			return nil, err
+		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_cc buffered: read error",
 				zap.Error(err),
@@ -395,12 +401,14 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	// 客户端断开后停止向下游写入，继续读完上游以合并 message_delta 的最终 usage（上游 94c7d6b02）。
 	clientDisconnected := false
 
-	scanner := bufio.NewScanner(resp.Body)
+	rawScanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval())
+	defer scanner.stop()
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
@@ -494,6 +502,10 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	}
 
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
+			logger.L().Warn("forward_as_cc stream: data interval timeout", zap.String("request_id", requestID))
+			return resultWithUsage(), err
+		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_cc stream: read error",
 				zap.Error(err),

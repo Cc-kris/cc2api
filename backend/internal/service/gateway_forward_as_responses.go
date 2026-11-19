@@ -323,12 +323,14 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 ) (*ForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	scanner := bufio.NewScanner(resp.Body)
+	rawScanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval())
+	defer scanner.stop()
 
 	// Accumulate the final Anthropic response from streaming events
 	var finalResp *apicompat.AnthropicResponse
@@ -397,6 +399,10 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
+			writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
+			return nil, err
+		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_responses buffered: read error",
 				zap.Error(err),
@@ -482,12 +488,14 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	streamCont := StreamContinuationFromContext(c)
 	streamCont.BeginAttempt()
 
-	scanner := bufio.NewScanner(resp.Body)
+	rawScanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval())
+	defer scanner.stop()
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
@@ -647,7 +655,17 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		processEvent(&event)
 	}
 
-	if err := scanner.Err(); err != nil && !sawMessageStop {
+	readErr := scanner.Err()
+	if errors.Is(readErr, ErrAnthropicNativeStreamIdle) {
+		logger.L().Warn("forward_as_responses stream: data interval timeout", zap.String("request_id", requestID))
+		if !sawMessageStop {
+			if foErr := interruptForContinuation(readErr.Error()); foErr != nil {
+				return nil, foErr
+			}
+		}
+		return resultWithUsage(), readErr
+	}
+	if err := readErr; err != nil && !sawMessageStop {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_responses stream: read error",
 				zap.Error(err),

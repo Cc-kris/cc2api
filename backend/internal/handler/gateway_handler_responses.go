@@ -262,7 +262,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			accountReleaseFunc()
 		}
 
-		if err != nil {
+		// An interrupted native stream may still carry billable usage. Do not
+		// synthesize a downstream terminal event; persist the partial result.
+		if err != nil && !(result != nil && errors.Is(err, service.ErrAnthropicNativeStreamIdle)) {
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				appendBillableUsageAttemptFromFailover(c, account, reqModel, failoverErr)

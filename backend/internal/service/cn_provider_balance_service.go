@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
 // CNProviderBalanceService exposes a balance-oriented view over the shared
@@ -21,6 +24,9 @@ func (s *CNProviderBalanceService) GetBalance(ctx context.Context, account *Acco
 		return nil, nil, errors.New("balance resolver unavailable")
 	}
 	snapshot, err := s.quota.GetSnapshot(ctx, account, force)
+	if infraerrors.Reason(err) == cnQuotaURLRejected {
+		err = infraerrors.New(http.StatusForbidden, cnBalanceURLRejected, errCNProbeURLRejected.Error())
+	}
 	if snapshot == nil {
 		return nil, nil, err
 	}

@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
-	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
 const (
@@ -239,11 +239,12 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 	if quotaURL == "" {
 		return nil, errors.New("quota_url is not configured")
 	}
-	url, err := f.validateQuotaURL(quotaURL)
+	url, err := cnValidateProbeURL(f.cfg, quotaURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid quota_url: %w", err)
+		return nil, infraerrors.New(http.StatusForbidden, cnQuotaURLRejected, err.Error())
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	// A redirect would require a fresh policy decision before credentials are sent.
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(ctx), http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build quota request: %w", err)
 	}
@@ -288,20 +289,6 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 		snap.ExpiresAt = snap.ResetAt
 	}
 	return snap, nil
-}
-
-func (f *HTTPCNProviderQuotaFetcher) validateQuotaURL(raw string) (string, error) {
-	if f.cfg == nil {
-		return "", errors.New("config is not available")
-	}
-	if !f.cfg.Security.URLAllowlist.Enabled {
-		return urlvalidator.ValidateURLFormat(raw, f.cfg.Security.URLAllowlist.AllowInsecureHTTP)
-	}
-	return urlvalidator.ValidateHTTPSURL(raw, urlvalidator.ValidationOptions{
-		AllowedHosts:     f.cfg.Security.URLAllowlist.UpstreamHosts,
-		RequireAllowlist: true,
-		AllowPrivate:     f.cfg.Security.URLAllowlist.AllowPrivateHosts,
-	})
 }
 
 func decodeCNQuotaSnapshot(raw any) *CNProviderQuotaSnapshot {
