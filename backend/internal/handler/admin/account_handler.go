@@ -874,6 +874,7 @@ type TestAccountRequest struct {
 	ModelID string `json:"model_id"`
 	Prompt  string `json:"prompt"`
 	Mode    string `json:"mode"`
+	service.AccountTestOptions
 }
 
 type SyncFromCRSRequest struct {
@@ -900,8 +901,26 @@ func (h *AccountHandler) Test(c *gin.Context) {
 	}
 
 	var req TestAccountRequest
-	// Allow empty body, model_id is optional
-	_ = c.ShouldBindJSON(&req)
+	// Leave room for a 4 MiB source image after base64 encoding; empty bodies remain valid.
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 6<<20)
+	decoder := json.NewDecoder(c.Request.Body)
+	decodeErr := decoder.Decode(&req)
+	if decodeErr == nil {
+		var extra json.RawMessage
+		decodeErr = decoder.Decode(&extra)
+		if decodeErr == nil {
+			decodeErr = errors.New("unexpected trailing JSON")
+		}
+	}
+	if decodeErr != io.EOF {
+		var tooLarge *http.MaxBytesError
+		if errors.As(decodeErr, &tooLarge) {
+			response.Error(c, http.StatusRequestEntityTooLarge, "Account test request is too large")
+		} else {
+			response.BadRequest(c, "Invalid account test request")
+		}
+		return
+	}
 
 	// Use AccountTestService to test the account with SSE streaming
 	var teamProbe *service.OpenAITeamProbeLease
@@ -923,7 +942,8 @@ func (h *AccountHandler) Test(c *gin.Context) {
 			}
 		}
 	}
-	if err := h.accountTestService.TestAccountConnection(c, accountID, req.ModelID, req.Prompt, req.Mode); err != nil {
+	skipRecovery, err := h.accountTestService.TestAccountConnectionWithOptions(c, accountID, req.ModelID, req.Prompt, req.Mode, req.AccountTestOptions)
+	if err != nil {
 		if teamProbe != nil {
 			_ = h.rateLimitService.CompleteOpenAITeamProbe(c.Request.Context(), teamProbe, false)
 		}
@@ -931,7 +951,7 @@ func (h *AccountHandler) Test(c *gin.Context) {
 		return
 	}
 
-	if h.rateLimitService != nil {
+	if h.rateLimitService != nil && (!skipRecovery || teamProbe != nil) {
 		var err error
 		if teamProbe != nil {
 			err = h.rateLimitService.CompleteOpenAITeamProbe(c.Request.Context(), teamProbe, true)
