@@ -1,7 +1,11 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { shallowRef } from 'vue'
+import { getCurrentInstance, shallowRef } from 'vue'
+import { createI18n } from 'vue-i18n'
 import AccountUsageCell from '../AccountUsageCell.vue'
+import UsageProgressBar from '../UsageProgressBar.vue'
+import en from '@/i18n/locales/en'
+import zh from '@/i18n/locales/zh'
 import type { GrokQuotaProbeResult } from '@/api/admin/grok'
 import type { Account, AccountUsageInfo } from '@/types'
 
@@ -21,9 +25,10 @@ vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
-    useI18n: () => ({
-      t: (key: string, params?: { result?: string }) => params?.result ? `${key}: ${params.result}` : key
-    })
+    // Keep key-based assertions for fixtures without an explicit locale plugin.
+    useI18n: () => getCurrentInstance()?.appContext.config.globalProperties.$i18n
+      ? actual.useI18n()
+      : { t: (key: string, params?: { result?: string }) => params?.result ? `${key}: ${params.result}` : key }
   }
 })
 
@@ -163,25 +168,57 @@ describe('AccountUsageCell', () => {
     expect(wrapper.find('[data-test="grok-probe"]').exists()).toBe(true)
   })
 
-  it('renders distinct request and token meters from remaining/limit, clamped at both bounds', async () => {
-    getUsage.mockResolvedValue({
-      subscription_tier: 'SuperGrok', grok_quota_snapshot_state: 'observed',
-      grok_request_quota: { limit: 100, remaining: 110, reset_at: '2026-11-20T00:00:00Z' },
-      grok_token_quota: { limit: 1000, remaining: -1 }
-    })
-    const wrapper = mount(AccountUsageCell, {
-      props: { account: makeAccount({ id: 4541, platform: 'grok' }) },
-      global: { stubs: { GrokQuotaProbeCell: true } }
-    })
-    await flushPromises()
-    const meters = wrapper.findAll('[role="meter"]')
-    expect(meters.map(meter => [meter.attributes('aria-label'), meter.attributes('aria-valuetext')])).toEqual([
-      ['admin.accounts.usageWindow.grokRequestsRemaining', '100%'],
-      ['admin.accounts.usageWindow.grokTokensRemaining', '0%']
-    ])
-    expect(meters[0].get('div').classes()).toContain('bg-green-700')
-    expect(meters[1].get('div').classes()).toContain('bg-red-700')
-    wrapper.unmount()
+  it.each([
+    ['en', 'Grok request quota remaining', 'Grok token quota remaining'],
+    ['zh', 'Grok 剩余请求配额', 'Grok 剩余 Token 配额']
+  ] as const)('renders localized Grok meters with clamped values and independent resets in %s', async (locale, requestLabel, tokenLabel) => {
+    const usage: AccountUsageInfo = {
+      ...observedUsage,
+      subscription_tier: 'SuperGrok',
+      grok_request_quota: { limit: 100, remaining: 110, reset_at: '2026-11-20T00:01:00Z' },
+      grok_token_quota: { limit: 1000, remaining: -1, reset_at: '2026-11-20T00:03:00Z' }
+    }
+    const i18n = createI18n({ legacy: false, globalInjection: true, locale, fallbackLocale: false, messages: { en, zh } })
+    const beginRowUpdate = vi.fn()
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-20T00:00:00Z'))
+    try {
+      const wrapper = mount(AccountUsageCell, {
+        props: {
+          account: makeAccount({ id: 4541, platform: 'grok' }),
+          desktopBatch: { read: () => ({ data: usage, pending: false, failed: false }), beginRowUpdate }
+        },
+        global: { plugins: [i18n], stubs: { GrokQuotaProbeCell: true } }
+      })
+      try {
+        const bars = wrapper.findAllComponents(UsageProgressBar)
+        expect(bars).toHaveLength(2)
+        const [requests, tokens] = bars
+        const meters = bars.map(bar => bar.get('[role="meter"]'))
+        expect(meters.map(meter => [meter.attributes('aria-label'), meter.attributes('aria-valuetext')])).toEqual([
+          [requestLabel, '100%'],
+          [tokenLabel, '0%']
+        ])
+        expect(meters[0].get('div').classes()).toContain('bg-green-700')
+        expect(meters[1].get('div').classes()).toContain('bg-red-700')
+        expect(requests.text()).toContain('1m')
+        expect(tokens.text()).toContain('3m')
+        expect(tokens.text()).not.toContain('现在')
+
+        // The request reset has arrived, but the empty token meter still has time left.
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(requests.text()).toContain('现在')
+        expect(tokens.text()).toContain('2m')
+        expect(tokens.text()).not.toContain('现在')
+        expect(getUsage).not.toHaveBeenCalled()
+        expect(queryQuota).not.toHaveBeenCalled()
+        expect(beginRowUpdate).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each([
