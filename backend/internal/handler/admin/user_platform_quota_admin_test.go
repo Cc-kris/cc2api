@@ -156,15 +156,33 @@ func TestUpdateUserPlatformQuotas_RejectsNegativeLimit(t *testing.T) {
 	}
 }
 
-func TestUpdateUserPlatformQuotas_RejectsTooManyEntries(t *testing.T) {
-	h := buildTestHandler(&upsertCapturingQuotaRepo{}, &billingCacheStub{})
-	body := `{"quotas":[
-		{"platform":"anthropic"},{"platform":"openai"},{"platform":"gemini"},{"platform":"antigravity"},{"platform":"anthropic"}
-	]}`
-	c, w := putReq(t, body)
-	h.UpdateUserPlatformQuotas(c)
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected 400, got %d: %s", w.Code, w.Body.String())
+func TestUpdateUserPlatformQuotas_AcceptsAllCatalogPlatforms(t *testing.T) {
+	repo := &upsertCapturingQuotaRepo{}
+	h := buildTestHandler(repo, nil)
+	platforms := service.AllowedQuotaPlatforms
+	entries := make([]map[string]any, 0, len(platforms)+1)
+	for _, platform := range platforms {
+		entries = append(entries, map[string]any{"platform": platform, "daily_limit_usd": 0})
+	}
+
+	put := func(entries []map[string]any) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{"quotas": entries})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, w := putReq(t, string(body))
+		h.UpdateUserPlatformQuotas(c)
+		return w
+	}
+
+	if w := put(entries); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for full catalog, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(repo.upsertCalls) != 1 || len(repo.upsertCalls[0].records) != len(platforms) {
+		t.Fatalf("expected full catalog to reach the repository: %+v", repo.upsertCalls)
+	}
+	if w := put(append(entries, entries[0])); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "quotas length") {
+		t.Errorf("expected size rejection over the catalog limit, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

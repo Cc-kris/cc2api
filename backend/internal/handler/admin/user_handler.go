@@ -900,8 +900,8 @@ func (h *UserHandler) UpdateUserPlatformQuotas(c *gin.Context) {
 		return
 	}
 
-	if len(req.Quotas) > 4 {
-		response.BadRequest(c, "quotas length must be <= 4")
+	if maxPlatforms := len(service.AllowedQuotaPlatforms); len(req.Quotas) > maxPlatforms {
+		response.BadRequest(c, fmt.Sprintf("quotas length must be <= %d", maxPlatforms))
 		return
 	}
 	seen := make(map[string]struct{}, len(req.Quotas))
