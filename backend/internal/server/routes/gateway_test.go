@@ -96,6 +96,14 @@ func TestAdminLegacyXSearchPriceRoutesAreRemoved(t *testing.T) {
 	}
 }
 
+func TestGatewayRoutesOpenAICountTokensUsesMessagesDispatchGuard(t *testing.T) {
+	router := newGatewayRoutesTestRouterForPlatform(service.PlatformOpenAI)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil))
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "This group does not allow /v1/messages dispatch")
+}
+
 func TestGatewayRoutesGrokCountTokensEstimatesLocally(t *testing.T) {
 	router := newGatewayRoutesTestRouterForPlatform(service.PlatformGrok)
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"grok-4","messages":[{"role":"user","content":"hello world"}]}`))

@@ -1598,7 +1598,7 @@ func (s *OpenAIGatewayService) SelectAccountForModel(ctx context.Context, groupI
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
 // SelectAccountForModelWithExclusions 选择支持指定模型的账号，同时排除指定的账号。
 func (s *OpenAIGatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
-	return s.selectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs, false, 0)
+	return s.selectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs, false, 0, nil)
 }
 
 // noAvailableOpenAISelectionError builds the standard "no account available" error
@@ -1726,12 +1726,18 @@ func resolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedMode
 // selectAccountForModelWithExclusions 包一层代理断流熔断的 fail-open（V02-T06）：上游只包了
 // 调度器路径；CCAI 的旧选号路径（Codex 模型清单、Gemini 兼容、内容中心等）同样经过
 // resolveFresh/recheck 的隔离检查，所有候选都在被隔离代理下时也要整轮放行重选。
-func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64) (*Account, error) {
-	account, err := s.selectAccountForModelWithExclusionsOnce(ctx, groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID)
+func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, countTokensGroup *Group) (*Account, error) {
+	account, err := s.selectAccountForModelWithExclusionsOnce(ctx, groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, countTokensGroup)
 	if !s.shouldRetryOpenAISelectionWithQuarantineBypass(ctx, err, requestedModel) {
 		return account, err
 	}
-	return s.selectAccountForModelWithExclusionsOnce(withOpenAIProxyStreamQuarantineBypass(ctx), groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID)
+	return s.selectAccountForModelWithExclusionsOnce(withOpenAIProxyStreamQuarantineBypass(ctx), groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, countTokensGroup)
+}
+
+// SelectAccountForCountTokens applies model/account admission without taking a
+// generation slot or writing generation session affinity.
+func (s *OpenAIGatewayService) SelectAccountForCountTokens(ctx context.Context, groupID *int64, group *Group, model string) (*Account, error) {
+	return s.selectAccountForModelWithExclusions(ctx, groupID, "", model, nil, false, 0, group)
 }
 
 // shouldRetryOpenAISelectionWithQuarantineBypass：本轮因无可用账号失败、且熔断确实隔离了代理时，
@@ -1751,7 +1757,7 @@ func (s *OpenAIGatewayService) shouldRetryOpenAISelectionWithQuarantineBypass(ct
 	return true
 }
 
-func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsOnce(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64) (*Account, error) {
+func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsOnce(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, countTokensGroup *Group) (*Account, error) {
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
@@ -1774,7 +1780,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsOnce(ctx conte
 
 	// 3. 按优先级 + LRU 选择最佳账号
 	// Select by priority + LRU
-	selected, compactBlocked := s.selectBestAccount(ctx, groupID, accounts, requestedModel, excludedIDs, requireCompact)
+	selected, compactBlocked := s.selectBestAccount(ctx, groupID, accounts, requestedModel, excludedIDs, requireCompact, countTokensGroup)
 
 	if selected == nil {
 		return nil, openAISelectionModelCooldownError(noAvailableOpenAISelectionError(requestedModel, compactBlocked), accounts, requestedModel, requireCompact, excludedIDs)
@@ -1862,7 +1868,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 // Returns nil if no available account. The second return reports whether at
 // least one candidate was filtered out solely because it lacks compact support
 // (only meaningful when requireCompact=true).
-func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *int64, accounts []Account, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool) (*Account, bool) {
+func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *int64, accounts []Account, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, countTokensGroup *Group) (*Account, bool) {
 	var selected *Account
 	selectedCompactTier := -1
 	compactBlocked := false
@@ -1883,6 +1889,10 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 		}
 		fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, requestedModel, false)
 		if fresh == nil {
+			continue
+		}
+		if countTokensGroup != nil && ((countTokensGroup.RequirePrivacySet && !fresh.IsPrivacySet()) ||
+			(countTokensGroup.RequireOAuthOnly && fresh.Type == AccountTypeAPIKey)) {
 			continue
 		}
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
@@ -1978,7 +1988,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		}
 	}
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
-		account, err := s.selectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID)
+		account, err := s.selectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, nil)
 		if err != nil {
 			return nil, err
 		}
