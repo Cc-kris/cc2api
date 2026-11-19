@@ -40,6 +40,40 @@ func t65Forward(t *testing.T, mode string, body string) (*OpenAIForwardResult, *
 	return result, rec
 }
 
+// Explicit nested zero wins over populated top-level usage. The accounting usage
+// and the wire usage must both be zero, matching the precedence in the streaming
+// converter where response.usage overrides top-level usage.
+func TestOpenAIMessagesT65_NestedZeroBeatsPopulatedTopLevel(t *testing.T) {
+	terminal := `data: {"type":"response.completed","usage":{"input_tokens":72,"output_tokens":18,"total_tokens":90,"input_tokens_details":{"cached_tokens":11}},"response":{"id":"resp_t65","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"cached_tokens":0}}}}` + "\n\n"
+	wantWire := apicompat.AnthropicUsage{}
+
+	t.Run("buffered", func(t *testing.T) {
+		result, rec := t65Forward(t, "buffered", t65Created+terminal)
+		require.Equal(t, OpenAIUsage{}, result.Usage)
+		var message apicompat.AnthropicResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &message))
+		require.Equal(t, wantWire, message.Usage)
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		result, rec := t65Forward(t, "streaming", t65Created+terminal)
+		require.Equal(t, OpenAIUsage{}, result.Usage)
+		var usages []apicompat.AnthropicUsage
+		for _, line := range strings.Split(rec.Body.String(), "\n") {
+			payload, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			var event apicompat.AnthropicStreamEvent
+			require.NoError(t, json.Unmarshal([]byte(payload), &event))
+			if event.Type == "message_delta" && event.Usage != nil {
+				usages = append(usages, *event.Usage)
+			}
+		}
+		require.Equal(t, []apicompat.AnthropicUsage{wantWire}, usages)
+	})
+}
+
 // Top-level-only usage: the terminal event carries usage at the top level and
 // no response.usage. Per AC149 the top-level usage must propagate to accounting
 // and to the Anthropic wire usage in both buffered and streaming modes.

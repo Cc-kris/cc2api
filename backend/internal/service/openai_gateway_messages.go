@@ -1023,6 +1023,12 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	acc.SupplementResponseOutput(finalResponse)
 
 	anthropicResp := apicompat.ResponsesToAnthropic(finalResponse, originalModel)
+	// ResponsesToAnthropic reads only response.usage. When the terminal event
+	// carried usage at the top level, the wire usage comes from the same chosen
+	// usage that feeds accounting.
+	if finalResponse.Usage == nil {
+		anthropicResp.Usage = anthropicWireUsageFromOpenAIUsage(usage)
+	}
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -1573,6 +1579,22 @@ func openAICompatTerminalUsage(event *apicompat.ResponsesStreamEvent) *apicompat
 		return event.Response.Usage
 	}
 	return event.Usage
+}
+
+// anthropicWireUsageFromOpenAIUsage maps the chosen terminal usage to the
+// Anthropic Messages wire shape. Input excludes cache read and creation tokens,
+// matching apicompat.anthropicUsageFromResponsesUsage.
+func anthropicWireUsageFromOpenAIUsage(usage OpenAIUsage) apicompat.AnthropicUsage {
+	inputTokens := usage.InputTokens - usage.CacheReadInputTokens - usage.CacheCreationInputTokens
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	return apicompat.AnthropicUsage{
+		InputTokens:              inputTokens,
+		OutputTokens:             usage.OutputTokens,
+		CacheReadInputTokens:     usage.CacheReadInputTokens,
+		CacheCreationInputTokens: usage.CacheCreationInputTokens,
+	}
 }
 
 func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUsage {
