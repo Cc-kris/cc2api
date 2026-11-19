@@ -801,9 +801,9 @@ func TestHandleChatStreamingResponse_SmallSilentRefusalTriggersRetryableFailover
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	upstreamBody := strings.Join([]string{
-		`data: {"type":"response.created","response":{"id":"resp_silent","model":"grok-4.5"}}`,
+		`data: {"type":"response.created","response":{"id":"resp_silent","model":"gpt-5.4"}}`,
 		``,
-		`data: {"type":"response.completed","response":{"id":"resp_silent","object":"response","model":"grok-4.5","status":"completed","output":[]}}`,
+		`data: {"type":"response.completed","response":{"id":"resp_silent","object":"response","model":"gpt-5.4","status":"completed","output":[]}}`,
 		``,
 	}, "\n")
 	resp := &http.Response{
@@ -814,7 +814,7 @@ func TestHandleChatStreamingResponse_SmallSilentRefusalTriggersRetryableFailover
 	account := &Account{ID: 120, Name: "grok", Platform: PlatformOpenAI}
 	svc := &OpenAIGatewayService{}
 
-	result, err := svc.handleChatStreamingResponse(resp, c, account, "grok-4.5", "grok-4.5", "grok-4.5", false, time.Now())
+	result, err := svc.handleChatStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", false, time.Now())
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.True(t, errors.As(err, &failoverErr))
@@ -828,7 +828,7 @@ func TestHandleChatBufferedStreamingResponse_SilentRefusalTriggersRetryableFailo
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
-	upstreamBody := `data: {"type":"response.completed","response":{"id":"resp_silent_json","object":"response","model":"grok-4.5","status":"completed","output":[]}}` + "\n\n"
+	upstreamBody := `data: {"type":"response.completed","response":{"id":"resp_silent_json","object":"response","model":"gpt-5.4","status":"completed","output":[]}}` + "\n\n"
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_grok_silent_json"}},
@@ -837,7 +837,7 @@ func TestHandleChatBufferedStreamingResponse_SilentRefusalTriggersRetryableFailo
 	account := &Account{ID: 120, Name: "grok", Platform: PlatformOpenAI}
 	svc := &OpenAIGatewayService{}
 
-	result, err := svc.handleChatBufferedStreamingResponse(resp, c, account, "grok-4.5", "grok-4.5", "grok-4.5", time.Now())
+	result, err := svc.handleChatBufferedStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.True(t, errors.As(err, &failoverErr))

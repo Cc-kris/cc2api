@@ -383,6 +383,9 @@ func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int
 
 // handleCCFailoverExhausted writes a failover-exhausted error in CC format.
 func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	if writeGrokMissingUsageChatError(c, lastErr, streamStarted) {
+		return
+	}
 	if streamStarted {
 		return
 	}

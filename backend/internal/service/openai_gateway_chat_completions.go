@@ -670,6 +670,15 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
 
+	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, finalResponse.Model) {
+		if finalResponse.Usage != nil {
+			usage.CacheCreationInputTokens = finalResponse.Usage.CacheCreationInputTokens
+		}
+		if (finalResponse.Status == "" || finalResponse.Status == "completed") && !hasBillableGrokChatUsage(usage) {
+			return nil, newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
+		}
+	}
+
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
@@ -781,6 +790,12 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 	}
 
+	requireUsage := requiresBillableGrokChatUsage(account, billingModel, upstreamModel)
+	missingUsage := func() error {
+		return newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
+	}
+	terminalMissingUsage := false
+	canReleasePrelude := func() bool { return canReleaseChatPrelude(refusalDetector, requireUsage, usage) }
 	processDataLine := func(payload string) bool {
 		// 保持大版本更新前的兼容口径：首 token 记录首个可解析的上游事件，
 		// 包括 response.created/response.in_progress 等前置事件。
@@ -804,8 +819,22 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if isTerminalEvent {
 			billingPayload = append(billingPayload[:0], []byte(payload)...)
 		}
-		if isTerminalEvent && event.Response != nil && event.Response.Usage != nil {
-			usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+		if event.Response != nil {
+			requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, event.Response.Model)
+			if isTerminalEvent && event.Response.Usage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+				if requireUsage {
+					usage.CacheCreationInputTokens = event.Response.Usage.CacheCreationInputTokens
+				}
+			}
+		}
+		switch strings.TrimSpace(event.Type) {
+		case "response.completed", "response.done":
+			success := event.Response == nil || event.Response.Status == "" || event.Response.Status == "completed"
+			if success && requireUsage && !hasBillableGrokChatUsage(usage) {
+				terminalMissingUsage = true
+				return true // Finalize with the missing-usage error, not a success frame.
+			}
 		}
 		tierObserver.ObservePayload([]byte(payload), event.Type)
 
@@ -821,7 +850,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 					)
 					continue
 				}
-				if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
+				if !clientOutputStarted && !canReleasePrelude() {
 					pendingSSE = append(pendingSSE, sse)
 					continue
 				}
@@ -858,6 +887,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 
 	finalizeStream := func() (*OpenAIForwardResult, error) {
+		if terminalMissingUsage {
+			return nil, missingUsage()
+		}
 		if finalChunks := apicompat.FinalizeResponsesChatStream(state); len(finalChunks) > 0 && !clientDisconnected {
 			for _, chunk := range finalChunks {
 				refusalDetector.ObserveChatChunk(chunk)
@@ -865,7 +897,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				if err != nil {
 					continue
 				}
-				if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
+				if !clientOutputStarted && !canReleasePrelude() {
 					pendingSSE = append(pendingSSE, sse)
 					continue
 				}
@@ -940,6 +972,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+		if requireUsage && !hasBillableGrokChatUsage(usage) {
+			return nil, missingUsage()
+		}
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {

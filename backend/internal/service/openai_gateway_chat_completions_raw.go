@@ -359,12 +359,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	clientOutputStarted := false
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector()
+	requireUsage := requiresBillableGrokChatUsage(account, billingModel, upstreamModel)
 
 	writeLine := func(line string) {
 		if clientDisconnected {
 			return
 		}
-		if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
+		if !clientOutputStarted && !canReleaseChatPrelude(refusalDetector, requireUsage, usage) {
 			pendingLines = append(pendingLines, line)
 			return
 		}
@@ -392,23 +393,38 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	missingUsage := func() error {
+		return newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
+	}
+	lacksUsage := func() bool {
+		return requireUsage && !refusalDetector.sawError && !hasBillableGrokChatUsage(usage)
+	}
 	for scanner.Scan() {
 		line := scanner.Text()
-		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
-			trimmedPayload := strings.TrimSpace(payload)
-			if trimmedPayload != "[DONE]" {
-				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
+			if strings.TrimSpace(payload) == "[DONE]" {
+				if lacksUsage() {
+					return nil, missingUsage()
+				}
+			} else {
+				requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, gjson.Get(payload, "model").String())
 				if u := extractCCStreamUsage(payload); u != nil {
-					usage = *u
+					if requireUsage {
+						u.CacheCreationInputTokens = int(gjson.Get(payload, "usage.cache_creation_input_tokens").Int())
+					}
+					// An empty trailing usage object cannot erase a billable snapshot.
+					if !requireUsage || !hasBillableGrokChatUsage(usage) || hasBillableGrokChatUsage(*u) {
+						usage = *u
+					}
 				}
 				tierObserver.ObservePayload([]byte(payload), gjson.Get(payload, "type").String())
-				if firstTokenMs == nil && !usageOnlyChunk {
+				if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 				}
 			}
 		}
+		refusalDetector.ObserveSSELine(line)
 
 		writeLine(line)
 		if line == "" {
@@ -422,6 +438,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	if lacksUsage() && scanner.Err() == nil {
+		return nil, missingUsage()
+	}
 	if err := scanner.Err(); err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai chat_completions raw: stream read error",
@@ -533,8 +552,9 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 
 	var ccResp apicompat.ChatCompletionsResponse
 	var usage OpenAIUsage
+	requireUsage := requiresBillableGrokChatUsage(account, billingModel, upstreamModel, gjson.GetBytes(respBody, "model").String())
 	if err := json.Unmarshal(respBody, &ccResp); err == nil {
-		if isOpenAIChatCompletionsSilentRefusal(&ccResp) {
+		if !requireUsage && isOpenAIChatCompletionsSilentRefusal(&ccResp) {
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 		}
 		if ccResp.Usage != nil {
@@ -551,6 +571,14 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		}
 	}
 
+	if requireUsage && !gjson.GetBytes(respBody, "error").IsObject() {
+		if ccResp.Usage != nil {
+			usage.CacheCreationInputTokens = int(gjson.GetBytes(respBody, "usage.cache_creation_input_tokens").Int())
+		}
+		if !hasBillableGrokChatUsage(usage) {
+			return nil, newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
+		}
+	}
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
