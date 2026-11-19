@@ -2187,6 +2187,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 
 	preemptionArmed := false
+	grokCredentialFailurePending := false
 	for attempt := 1; attempt <= maxOpenAIWSSilentSwitchAttempts; attempt++ {
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
 			ctx,
@@ -2231,10 +2232,18 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "team_workspace_deactivated")
 				return
 			}
+			if grokCredentialFailurePending {
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.GrokCredentialUnavailableClientMessage)
+				return
+			}
 			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if grokCredentialFailurePending {
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.GrokCredentialUnavailableClientMessage)
+				return
+			}
 			if wsTeamBlocked(c) {
 				writeOpenAITeamWorkspaceWSError(ctx, wsConn)
 				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "team_workspace_deactivated")
@@ -2297,15 +2306,31 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			accountReleaseFunc = fastReleaseFunc
 		}
 		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
-		if err := h.gatewayService.BindStickySession(ctx, selectionGroupIDWS, sessionHash, account.ID); err != nil {
-			reqLog.Warn("openai.websocket_bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-		}
-
-		token, _, err := h.gatewayService.GetAccessToken(ctx, account)
+		token, _, err := h.gatewayService.GetRequestCredential(ctx, c, account)
 		if err != nil {
+			if currentAccountRelease != nil {
+				currentAccountRelease()
+				currentAccountRelease = nil
+			}
+			if account.IsGrokOAuth() {
+				if ctx.Err() != nil {
+					return
+				}
+				if shouldRetryGrokWSCredentialFailure(err, attempt, canSwitchAccountSilently) {
+					grokCredentialFailurePending = true
+					excludedAccountIDs[account.ID] = struct{}{}
+					continue
+				}
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.GrokCredentialUnavailableClientMessage)
+				return
+			}
 			reqLog.Warn("openai.websocket_get_access_token_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "failed to get access token")
 			return
+		}
+		grokCredentialFailurePending = false
+		if err := h.gatewayService.BindStickySession(ctx, selectionGroupIDWS, sessionHash, account.ID); err != nil {
+			reqLog.Warn("openai.websocket_bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		}
 
 		reqLog.Debug("openai.websocket_account_selected",
@@ -2686,6 +2711,13 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 const openAITeamWorkspaceBlockedContextKey = "openai_ws_team_workspace_blocked"
 const openAITeamWorkspacePlatformContextKey = "openai_team_workspace_platform"
 const maxOpenAIWSSilentSwitchAttempts = 3
+
+func shouldRetryGrokWSCredentialFailure(err error, attempt int, canMove bool) bool {
+	var failure *service.UpstreamFailoverError
+	return canMove && attempt < maxOpenAIWSSilentSwitchAttempts &&
+		errors.As(err, &failure) && failure.IsCredentialFailure() &&
+		failure.Scope == service.GatewayFailureScopeAccount && failure.ShouldRetryNextAccount()
+}
 
 func isOpenAITeamWorkspaceFailover(err error, resolverEnabled ...bool) bool {
 	if len(resolverEnabled) > 0 && !resolverEnabled[0] {
