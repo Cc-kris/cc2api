@@ -61,7 +61,7 @@ type GrokOAuthReconciler interface {
 // OAuth account when its credential document still exactly matches the state
 // observed immediately before the mutation.
 type GrokOAuthConditionalErrorRepository interface {
-	SetGrokOAuthErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, errorMsg string) (bool, error)
+	SetGrokOAuthErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error)
 }
 
 type GrokOAuthReconcileInput struct {
@@ -177,10 +177,11 @@ func (s *TokenRefreshService) ReconcileGrokOAuth(ctx context.Context, input Grok
 		return nil, errors.New("grok OAuth conditional error mutation is not configured")
 	}
 	providerState := &tokenRefreshProviderState{
-		service:      s,
-		registration: registration,
-		rateGate:     s.providerRateGate(PlatformGrok),
-		poolGate:     s.providerConcurrencyGate(PlatformGrok),
+		service:       s,
+		registration:  registration,
+		rateGate:      s.providerRateGate(PlatformGrok),
+		poolGate:      s.providerConcurrencyGate(PlatformGrok),
+		reportPartial: true,
 	}
 
 	for i := range accounts {
@@ -233,6 +234,7 @@ func (s *TokenRefreshService) ReconcileGrokOAuth(ctx context.Context, input Grok
 				ctx,
 				account.ID,
 				account.Credentials,
+				account.ProxyID,
 				"Grok OAuth credential reconciliation: missing refresh token",
 			)
 			if err != nil {
@@ -270,15 +272,19 @@ func (s *TokenRefreshService) ReconcileGrokOAuth(ctx context.Context, input Grok
 				result.Skipped++
 				break
 			}
-			if providerState.isTripped() {
-				item.Outcome = GrokOAuthReconcileOutcomeSkipped
-				result.Skipped++
-				break
-			}
 			refreshErr := s.refreshWithRetryWithRateGate(ctx, account, registration.refresher, registration.executor, refreshWindow, providerState)
-			providerState.recordResult(refreshErr)
+			cachePartial := errors.Is(refreshErr, errRefreshCachePartial)
+			if cachePartial {
+				providerState.recordResult(nil) // credentials were durably refreshed
+			} else {
+				providerState.recordResult(refreshErr)
+			}
 			var permanentErr *accountPermanentRefreshError
 			switch {
+			case cachePartial:
+				item.Outcome = GrokOAuthReconcileOutcomePartial
+				result.Refreshed++
+				result.Partial++
 			case refreshErr == nil:
 				item.Outcome = GrokOAuthReconcileOutcomeApplied
 				result.Refreshed++

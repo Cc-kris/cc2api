@@ -126,6 +126,7 @@ func (r *grokReconcileRepo) SetGrokOAuthErrorIfCredentialsUnchanged(
 	_ context.Context,
 	id int64,
 	expectedCredentials map[string]any,
+	expectedProxyID *int64,
 	message string,
 ) (bool, error) {
 	r.mu.Lock()
@@ -146,7 +147,7 @@ func (r *grokReconcileRepo) SetGrokOAuthErrorIfCredentialsUnchanged(
 			}
 		}
 		if account.Platform != PlatformGrok || account.Type != AccountTypeOAuth || account.Status != StatusActive ||
-			strings.TrimSpace(account.GetGrokRefreshToken()) != "" || !reflect.DeepEqual(account.Credentials, expectedCredentials) {
+			strings.TrimSpace(account.GetGrokRefreshToken()) != "" || !reflect.DeepEqual(account.Credentials, expectedCredentials) || !grokCredentialProxyIDsEqual(account.ProxyID, expectedProxyID) {
 			return false, nil
 		}
 		r.setErrorIDs = append(r.setErrorIDs, id)
@@ -561,6 +562,26 @@ func TestTokenRefreshService_ReconcileGrokOAuthReportsConcurrentRefreshReauthori
 	require.NoError(t, getErr)
 	require.Equal(t, StatusActive, latest.Status)
 	require.Equal(t, "fresh-refresh", latest.GetGrokRefreshToken())
+}
+
+func TestTokenRefreshService_ReconcileGrokOAuthReportsDurableRefreshWithCacheFailureAsPartial(t *testing.T) {
+	account := grokReconcileFixtures()[2]
+	repo := &grokReconcileRepo{accounts: []Account{account}}
+	refresher := &poolHealthRefresher{newCredentials: map[string]any{
+		"access_token": "fixture-next", "refresh_token": "fixture-refresh",
+		"expires_at": time.Now().UTC().Add(4 * time.Hour).Format(time.RFC3339),
+	}}
+	svc := newGrokReconcileService(repo, refresher, &reconcileInvalidator{err: errors.New("fixture cache unavailable")})
+	result, err := svc.ReconcileGrokOAuth(context.Background(), GrokOAuthReconcileInput{Apply: true})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Refreshed)
+	require.Equal(t, 1, result.Partial)
+	require.Zero(t, result.Failed)
+	require.Equal(t, GrokOAuthReconcileOutcomePartial, result.Items[0].Outcome)
+	require.Equal(t, int64(1), refresher.calls.Load())
+	latest, err := repo.GetByID(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, "fixture-next", latest.GetGrokAccessToken())
 }
 
 func TestTokenRefreshService_ReconcileGrokOAuthReportsInvalidationFailureAsPartial(t *testing.T) {

@@ -268,10 +268,11 @@ type tokenRefreshPageStats struct {
 }
 
 type tokenRefreshProviderState struct {
-	service      *TokenRefreshService
-	registration tokenRefreshRegistration
-	rateGate     refreshAttemptGate
-	poolGate     *tokenRefreshConcurrencyGate
+	service       *TokenRefreshService
+	registration  tokenRefreshRegistration
+	rateGate      refreshAttemptGate
+	poolGate      *tokenRefreshConcurrencyGate
+	reportPartial bool // reconciliation reports a durable refresh whose cache sync failed
 
 	mu                  sync.Mutex
 	consecutiveFailures int
@@ -934,10 +935,14 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 				// the internal attempt budget elapsed while bounded detached cleanup
 				// completed; do not convert that success into retry/cooldown/breaker
 				// evidence. Publish cache state with a fresh cleanup context and stop.
-				s.postRefreshStateSyncWithCleanup(ctx, account)
+				if s.postRefreshStateSyncWithCleanup(ctx, account) && providerStateReportsPartial(gate) {
+					return errRefreshCachePartial
+				}
 				return nil
 			}
-			s.postRefreshActions(ctx, account)
+			if s.postRefreshActions(ctx, account) && providerStateReportsPartial(gate) {
+				return errRefreshCachePartial
+			}
 			return nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1146,7 +1151,8 @@ func (s *TokenRefreshService) retryBackoff(accountID int64, attempt int) time.Du
 }
 
 // postRefreshActions 刷新成功后的后续动作（清除错误状态、缓存失效、调度器同步等）
-func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *Account) {
+func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *Account) bool {
+	cacheFailed := false
 	s.clearAntigravityForceTokenRefresh(ctx, account, "success")
 
 	// Antigravity 账户：如果之前是因为缺少 project_id 而标记为 error，现在成功获取到了，清除错误状态
@@ -1177,6 +1183,7 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 		// 同步清除 Redis 缓存，避免调度器读到过期的临时不可调度状态
 		if s.tempUnschedCache != nil {
 			if clearErr := s.tempUnschedCache.DeleteTempUnsched(ctx, account.ID); clearErr != nil {
+				cacheFailed = true
 				slog.Warn("token_refresh.clear_temp_unsched_cache_failed",
 					"account_id", account.ID,
 					"error", clearErr,
@@ -1184,27 +1191,37 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 			}
 		}
 	}
-	s.postRefreshStateSync(ctx, account)
+	stateSyncFailed := s.postRefreshStateSync(ctx, account)
 	// OpenAI OAuth: 刷新成功后，检查是否已设置 privacy_mode，未设置则尝试关闭训练数据共享
 	s.ensureOpenAIPrivacy(ctx, account)
 	// Antigravity OAuth: 刷新成功后，检查是否已设置 privacy_mode，未设置则调用 setUserSettings
 	s.ensureAntigravityPrivacy(ctx, account)
+	return cacheFailed || stateSyncFailed
 }
 
-func (s *TokenRefreshService) postRefreshStateSyncWithCleanup(parent context.Context, account *Account) {
+var errRefreshCachePartial = errors.New("credentials refreshed but cache synchronization failed")
+
+func providerStateReportsPartial(gate refreshAttemptGate) bool {
+	state, ok := gate.(*tokenRefreshProviderState)
+	return ok && state != nil && state.reportPartial
+}
+
+func (s *TokenRefreshService) postRefreshStateSyncWithCleanup(parent context.Context, account *Account) bool {
 	cleanupParent := context.Background()
 	if parent != nil {
 		cleanupParent = context.WithoutCancel(parent)
 	}
 	ctx, cancel := context.WithTimeout(cleanupParent, defaultTokenRefreshCleanupTimeout)
 	defer cancel()
-	s.postRefreshStateSync(ctx, account)
+	return s.postRefreshStateSync(ctx, account)
 }
 
-func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account *Account) {
+func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account *Account) bool {
+	cacheFailed := false
 	// 对所有 OAuth 账号调用缓存失效（InvalidateToken 内部根据平台判断是否需要处理）
 	if s.cacheInvalidator != nil && account.Type == AccountTypeOAuth {
 		if err := s.cacheInvalidator.InvalidateToken(ctx, account); err != nil {
+			cacheFailed = true
 			slog.Warn("token_refresh.invalidate_token_cache_failed",
 				"account_id", account.ID,
 				"error", err,
@@ -1216,6 +1233,7 @@ func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account 
 	// 同步更新调度器缓存，确保调度获取的 Account 对象包含最新的 credentials
 	if s.schedulerCache != nil {
 		if err := s.schedulerCache.SetAccount(ctx, account); err != nil {
+			cacheFailed = true
 			slog.Warn("token_refresh.sync_scheduler_cache_failed",
 				"account_id", account.ID,
 				"error", err,
@@ -1224,6 +1242,7 @@ func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account 
 			slog.Debug("token_refresh.scheduler_cache_synced", "account_id", account.ID)
 		}
 	}
+	return cacheFailed
 }
 
 func (s *TokenRefreshService) clearAntigravityForceTokenRefresh(ctx context.Context, account *Account, outcome string) {

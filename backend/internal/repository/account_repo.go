@@ -1361,7 +1361,7 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 	}, nil
 }
 
-func (r *accountRepository) SetGrokOAuthErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, errorMsg string) (bool, error) {
+func (r *accountRepository) SetGrokOAuthErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {
 	expectedJSON, err := marshalGrokCredentialsForCAS(r, expectedCredentials)
 	if err != nil {
 		return false, err
@@ -1370,13 +1370,13 @@ func (r *accountRepository) SetGrokOAuthErrorIfCredentialsUnchanged(ctx context.
 		WITH updated AS (
 		UPDATE accounts AS a SET status = $1, error_message = $2, schedulable = FALSE, updated_at = NOW()
 		WHERE a.id = $3 AND a.deleted_at IS NULL AND a.platform = $4 AND a.type = $5
-			AND a.status = $6 AND a.credentials = $7::jsonb
+			AND a.status = $6 AND a.credentials = $7::jsonb AND a.proxy_id IS NOT DISTINCT FROM $8
 			AND NULLIF(BTRIM(a.credentials->>'refresh_token'), '') IS NULL
 		RETURNING a.id)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $8, updated.id, NULL, NULL FROM updated`,
+		SELECT $9, updated.id, NULL, NULL FROM updated`,
 		service.StatusError, errorMsg, id, service.PlatformGrok, service.AccountTypeOAuth,
-		service.StatusActive, expectedJSON, service.SchedulerOutboxEventAccountChanged)
+		service.StatusActive, expectedJSON, expectedProxyID, service.SchedulerOutboxEventAccountChanged)
 }
 
 func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error) {

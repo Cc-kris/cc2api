@@ -53,6 +53,27 @@ func TestGrokRepositoryClearRateLimitIfObserved(t *testing.T) {
 	require.Equal(t, 1, grokCatalogOutboxCount(t, tx, account.ID))
 }
 
+func TestGrokRepositoryReconcileBlockRequiresObservedProxy(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	repo := newAccountRepositoryWithSQL(client, tx, nil)
+	credentials := map[string]any{"access_token": "fixture-access"}
+	account := mustCreateAccount(t, client, &service.Account{Name: "reconcile-proxy", Platform: service.PlatformGrok, Credentials: credentials})
+	proxy := mustCreateProxy(t, client, &service.Proxy{Name: "new-reconcile-proxy"})
+	_, err := client.Account.UpdateOneID(account.ID).SetProxyID(proxy.ID).Save(ctx)
+	require.NoError(t, err)
+	applied, err := repo.SetGrokOAuthErrorIfCredentialsUnchanged(ctx, account.ID, credentials, nil, "missing refresh token")
+	require.NoError(t, err)
+	require.False(t, applied)
+	require.Zero(t, grokCatalogOutboxCount(t, tx, account.ID))
+
+	applied, err = repo.SetGrokOAuthErrorIfCredentialsUnchanged(ctx, account.ID, credentials, &proxy.ID, "missing refresh token")
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Equal(t, 1, grokCatalogOutboxCount(t, tx, account.ID))
+}
+
 func TestGrokRepositoryMediaEligibilityOverridePatchesOnlyItsKey(t *testing.T) {
 	ctx := context.Background()
 	tx := testEntTx(t)
