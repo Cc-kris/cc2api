@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { Doughnut } from 'vue-chartjs'
+import type { GroupStat } from '@/types'
 
 import GroupDistributionChart from '../GroupDistributionChart.vue'
 
@@ -80,6 +82,30 @@ describe('GroupDistributionChart', () => {
       dataset: { data: [1200, 600] },
     })
     expect(label).toBe('group-a: 1.20K (66.7%)')
+  })
+
+  it('normalizes missing and non-finite values before sorting and drawing either metric', async () => {
+    const rawStats = [null, undefined, NaN, Infinity, -Infinity, -2, 5.5].map((value, i) => ({
+      ...groupStats[0],
+      group_id: i + 1,
+      group_name: `group-${i}`,
+      total_tokens: value,
+      actual_cost: value,
+      requests: value,
+    }))
+    const wrapper = mount(GroupDistributionChart, {
+      props: { groupStats: rawStats as GroupStat[] },
+    })
+
+    for (const metric of ['tokens', 'actual_cost'] as const) {
+      await wrapper.setProps({ metric })
+      const data = wrapper.getComponent(Doughnut).props('data')
+      expect(data.labels).toEqual(['group-6', 'group-0', 'group-1', 'group-2', 'group-3', 'group-4', 'group-5'])
+      expect(data.datasets[0].data).toEqual([5.5, 0, 0, 0, 0, 0, -2])
+    }
+    expect(wrapper.findAll('tbody tr')[1].findAll('td').slice(1, 4).map((cell) => cell.text()))
+      .toEqual(['0', '0', '$0.0000'])
+    expect(rawStats[3].total_tokens).toBe(Infinity)
   })
 
   it('uses actual_cost and reorders rows in actual cost mode', () => {

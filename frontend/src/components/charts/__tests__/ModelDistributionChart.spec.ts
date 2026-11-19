@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { Doughnut } from 'vue-chartjs'
+import type { ModelStat, UserSpendingRankingItem } from '@/types'
 
 import ModelDistributionChart from '../ModelDistributionChart.vue'
 
@@ -127,6 +129,48 @@ describe('ModelDistributionChart', () => {
       dataset: { data: [1.4, 0.2] },
     })
     expect(label).toBe('model-b: $1.40 (87.5%)')
+  })
+
+  it('normalizes invalid metrics before ordering the selected model source', async () => {
+    const rawStats = [NaN, null, Infinity, undefined, 2.75].map((value, i) => ({
+      ...modelStats[0], model: `mapped-${i}`, total_tokens: value, actual_cost: value,
+    }))
+    const wrapper = mount(ModelDistributionChart, {
+      props: { modelStats, mappingModelStats: rawStats as ModelStat[], source: 'mapping' },
+    })
+
+    for (const metric of ['tokens', 'actual_cost'] as const) {
+      await wrapper.setProps({ metric })
+      const data = wrapper.getComponent(Doughnut).props('data')
+      expect(data.labels).toEqual(['mapped-4', 'mapped-0', 'mapped-1', 'mapped-2', 'mapped-3'])
+      expect(data.datasets[0].data).toEqual([2.75, 0, 0, 0, 0])
+    }
+    expect(rawStats[2].actual_cost).toBe(Infinity)
+  })
+
+  it('normalizes ranking values and totals independently when computing Others', async () => {
+    const rankingItems = [
+      { user_id: 1, email: 'valid@example.test', actual_cost: 4, requests: 2, tokens: 3 },
+      { user_id: 2, email: 'invalid@example.test', actual_cost: Infinity, requests: undefined, tokens: NaN },
+      { user_id: 3, email: 'missing@example.test', actual_cost: null, requests: NaN, tokens: Infinity },
+    ] as UserSpendingRankingItem[]
+    const wrapper = mount(ModelDistributionChart, {
+      props: {
+        modelStats: [], enableRankingView: true, rankingItems,
+        rankingTotalActualCost: 9, rankingTotalRequests: 8, rankingTotalTokens: 10,
+      },
+    })
+    await wrapper.findAll('button').find((button) => button.text() === 'User Spending Ranking')!.trigger('click')
+    const chart = () => wrapper.getComponent(Doughnut).props('data')
+    const lastRowMetrics = () => wrapper.findAll('tbody tr').at(-1)!.findAll('td').slice(1).map((cell) => cell.text())
+    expect(chart().labels?.at(-1)).toBe('Others')
+    expect(chart().datasets[0].data).toEqual([4, 0, 0, 5])
+    expect(lastRowMetrics()).toEqual(['6', '7', '$5.00'])
+
+    await wrapper.setProps({ rankingTotalActualCost: Infinity, rankingTotalRequests: NaN, rankingTotalTokens: 10 })
+    expect(chart().labels?.at(-1)).toBe('Others')
+    expect(chart().datasets[0].data).toEqual([4, 0, 0, 0])
+    expect(lastRowMetrics()).toEqual(['0', '7', '$0.0000'])
   })
 
   it('renders Others in the spending ranking table and uses a dedicated chart color', async () => {

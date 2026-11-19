@@ -246,6 +246,7 @@ import { Chart as ChartJS, ArcElement, Tooltip, Legend } from 'chart.js'
 import { Doughnut } from 'vue-chartjs'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import UserBreakdownSubTable from './UserBreakdownSubTable.vue'
+import { finiteOrZero } from './chartNumbers'
 import type { ModelStat, UserSpendingRankingItem, UserBreakdownItem } from '@/types'
 import { getUserBreakdown } from '@/api/admin/dashboard'
 
@@ -354,7 +355,13 @@ const displayModelStats = computed(() => {
   if (!sourceStats?.length) return []
 
   const metricKey = props.metric === 'actual_cost' ? 'actual_cost' : 'total_tokens'
-  return [...sourceStats].sort((a, b) => b[metricKey] - a[metricKey])
+  return sourceStats
+    .map((model) => ({
+      ...model,
+      total_tokens: finiteOrZero(model.total_tokens),
+      actual_cost: finiteOrZero(model.actual_cost),
+    }))
+    .sort((a, b) => b[metricKey] - a[metricKey])
 })
 
 const chartData = computed(() => {
@@ -376,7 +383,7 @@ const rankingChartData = computed(() => {
   if (!props.rankingItems?.length) return null
 
   const labels = props.rankingItems.map((item, index) => `#${index + 1} ${getRankingUserLabel(item)}`)
-  const data = props.rankingItems.map((item) => item.actual_cost)
+  const data = props.rankingItems.map((item) => finiteOrZero(item.actual_cost))
   const backgroundColor = chartColors.slice(0, props.rankingItems.length)
 
   if (otherRankingItem.value) {
@@ -400,13 +407,13 @@ const rankingChartData = computed(() => {
 const otherRankingItem = computed<RankingDisplayItem | null>(() => {
   if (!props.rankingItems?.length) return null
 
-  const rankedActualCost = props.rankingItems.reduce((sum, item) => sum + item.actual_cost, 0)
-  const rankedRequests = props.rankingItems.reduce((sum, item) => sum + item.requests, 0)
-  const rankedTokens = props.rankingItems.reduce((sum, item) => sum + item.tokens, 0)
+  const rankedActualCost = props.rankingItems.reduce((sum, item) => sum + finiteOrZero(item.actual_cost), 0)
+  const rankedRequests = props.rankingItems.reduce((sum, item) => sum + finiteOrZero(item.requests), 0)
+  const rankedTokens = props.rankingItems.reduce((sum, item) => sum + finiteOrZero(item.tokens), 0)
 
-  const otherActualCost = Math.max((props.rankingTotalActualCost || 0) - rankedActualCost, 0)
-  const otherRequests = Math.max((props.rankingTotalRequests || 0) - rankedRequests, 0)
-  const otherTokens = Math.max((props.rankingTotalTokens || 0) - rankedTokens, 0)
+  const otherActualCost = finiteOrZero(Math.max(finiteOrZero(props.rankingTotalActualCost) - rankedActualCost, 0))
+  const otherRequests = finiteOrZero(Math.max(finiteOrZero(props.rankingTotalRequests) - rankedRequests, 0))
+  const otherTokens = finiteOrZero(Math.max(finiteOrZero(props.rankingTotalTokens) - rankedTokens, 0))
 
   if (otherActualCost <= 0.000001 && otherRequests <= 0 && otherTokens <= 0) return null
 
@@ -470,7 +477,8 @@ const rankingDoughnutOptions = computed(() => ({
   }
 }))
 
-const formatTokens = (value: number): string => {
+const formatTokens = (input: number): string => {
+  const value = finiteOrZero(input)
   if (value >= 1_000_000_000) {
     return `${(value / 1_000_000_000).toFixed(2)}B`
   } else if (value >= 1_000_000) {
@@ -482,7 +490,7 @@ const formatTokens = (value: number): string => {
 }
 
 const formatNumber = (value: number): string => {
-  return value.toLocaleString()
+  return finiteOrZero(value).toLocaleString()
 }
 
 const getRankingUserLabel = (item: UserSpendingRankingItem): string => {
