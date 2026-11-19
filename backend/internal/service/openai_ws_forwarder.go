@@ -153,7 +153,7 @@ func IsOpenAIWSSilentRetrySafe(err error) bool {
 
 func isOpenAIWSSilentRetryStage(stage string) bool {
 	switch strings.TrimSpace(stage) {
-	case "write_upstream", "read_upstream", "acquire_conn", "acquire_timeout":
+	case "write_upstream", "read_upstream", "acquire_conn", "acquire_timeout", "invalid_event_json":
 		return true
 	default:
 		return false
@@ -3453,6 +3453,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					fmt.Errorf("read upstream websocket event: %w", readErr),
 					wroteDownstream,
 				)
+			}
+
+			if !json.Valid(upstreamMessage) {
+				lease.MarkBroken()
+				if wroteDownstream && !clientDisconnected {
+					failed := buildOpenAIResponseFailedData(responseID, originalModel, turnStart.Unix(), nil, "Upstream request failed")
+					_ = writeClientMessage(failed)
+				}
+				return nil, wrapOpenAIWSIngressTurnError("invalid_event_json", errors.New("upstream websocket returned malformed Responses event JSON"), wroteDownstream)
 			}
 
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)

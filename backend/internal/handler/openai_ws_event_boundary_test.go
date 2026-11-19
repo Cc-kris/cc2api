@@ -1,0 +1,86 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	coderws "github.com/coder/websocket"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestResponsesNativeWSMalformedUpstreamEventBoundary(t *testing.T) {
+	const delta = `{"type":"response.output_text.delta","delta":"ok","sequence_number":1}`
+	const completion = `{"type":"response.completed","response":{"id":"resp_fresh","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}}`
+	for _, tc := range []struct {
+		name      string
+		first     []string
+		want      []string
+		alternate int32
+	}{
+		{"before_output", []string{"fixture-not-json"}, []string{"response.completed"}, 1},
+		{"after_output", []string{delta, `{"type":"response.in_progress"}fixture-tail`}, []string{"response.output_text.delta", "response.failed"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var firstHits, alternateHits atomic.Int32
+			upstream := func(hits *atomic.Int32, messages []string) *httptest.Server {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hits.Add(1)
+					conn, err := coderws.Accept(w, r, nil)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.CloseNow()
+					ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+					defer cancel()
+					if _, _, err := conn.Read(ctx); err != nil {
+						t.Error(err)
+						return
+					}
+					for _, message := range messages {
+						if err := conn.Write(ctx, coderws.MessageText, []byte(message)); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				}))
+				t.Cleanup(srv.Close)
+				return srv
+			}
+			first := upstream(&firstHits, tc.first)
+			alternate := upstream(&alternateHits, []string{completion})
+			accounts := []service.Account{
+				newOpenAIWSSilentRetryAccount(9801, "fixture-first", first.URL, 0),
+				newOpenAIWSSilentRetryAccount(9802, "fixture-alternate", alternate.URL, 1),
+			}
+			for i := range accounts {
+				accounts[i].Extra["openai_apikey_responses_websockets_v2_mode"] = service.OpenAIWSIngressModeCtxPool
+			}
+			server := newOpenAIWSSilentRetryHandlerTestServer(t, accounts, &openAIWSUsageHandlerUsageLogRepoStub{})
+			defer server.Close()
+			client := dialOpenAIWSTestClient(t, server.URL)
+			defer client.CloseNow()
+			writeOpenAIWSTestPayload(t, client, `{"type":"response.create","model":"gpt-5.4","input":"hello","stream":true}`)
+			for _, want := range tc.want {
+				_, event, err := readOpenAIWSTestMessage(t, client)
+				require.NoError(t, err)
+				require.True(t, json.Valid(event))
+				require.NotContains(t, string(event), "fixture-")
+				require.Equal(t, want, gjson.GetBytes(event, "type").String())
+			}
+			if tc.alternate == 0 {
+				_, _, err := readOpenAIWSTestMessage(t, client)
+				require.Equal(t, coderws.StatusInternalError, coderws.CloseStatus(err), "the failure must be followed by close, not a second terminal event")
+			}
+			require.Equal(t, int32(1), firstHits.Load())
+			require.Equal(t, tc.alternate, alternateHits.Load())
+		})
+	}
+}
