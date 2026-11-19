@@ -1163,8 +1163,8 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						}
 						acc.ProcessEvent(&event)
 						if isOpenAICompatResponsesTerminalEvent(event.Type) && event.Response != nil {
-							if event.Response.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+							if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
+								usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
 							}
 							usage.ResponseServiceTier = openAICompatTerminalServiceTier(payload, event.Type)
 							return event.Response, usage, acc, nil
@@ -1210,8 +1210,8 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			acc.ProcessEvent(&event)
 
 			if isOpenAICompatResponsesTerminalEvent(event.Type) && event.Response != nil {
-				if event.Response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+				if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
+					usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
 				}
 				usage.ResponseServiceTier = openAICompatTerminalServiceTier(payload, event.Type)
 				return event.Response, usage, acc, nil
@@ -1323,8 +1323,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			if id := strings.TrimSpace(event.Response.ID); id != "" {
 				responseID = id
 			}
-			if event.Response.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+			if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
 			}
 		}
 		tierObserver.ObservePayload([]byte(payload), event.Type)
@@ -1563,6 +1563,16 @@ func writeAnthropicError(c *gin.Context, statusCode int, errType, message string
 			"message": message,
 		},
 	})
+}
+
+// openAICompatTerminalUsage returns the usage carried by a terminal Responses
+// event. An explicit response.usage object wins, even when its counts are zero.
+// Top-level usage is used only when response.usage is absent.
+func openAICompatTerminalUsage(event *apicompat.ResponsesStreamEvent) *apicompat.ResponsesUsage {
+	if event.Response != nil && event.Response.Usage != nil {
+		return event.Response.Usage
+	}
+	return event.Usage
 }
 
 func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUsage {
