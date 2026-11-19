@@ -1,12 +1,126 @@
 package service
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestApplyCodexOAuthTransform_AllowedToolsReservedNameReferences(t *testing.T) {
+	for _, placement := range []string{"top_level", "additional_tools"} {
+		for _, mode := range []string{"auto", "required"} {
+			t.Run(placement+"/"+mode, func(t *testing.T) {
+				declaration := map[string]any{"type": "function", "name": "python", "description": "fixture"}
+				reqBody := map[string]any{
+					"model": "gpt-6-astra",
+					"tools": []any{
+						map[string]any{"type": "function", "name": "lookup"},
+						map[string]any{"type": "web_search"},
+					},
+					"tool_choice": map[string]any{
+						"type": "allowed_tools", "mode": mode,
+						"tools": []any{
+							map[string]any{"type": "function", "name": "python"},
+							map[string]any{"type": "function", "name": "lookup"},
+							map[string]any{"type": "web_search"},
+						},
+					},
+				}
+				if placement == "top_level" {
+					reqBody["tools"] = append(reqBody["tools"].([]any), declaration)
+				} else {
+					reqBody["input"] = []any{
+						map[string]any{"type": "additional_tools", "role": "developer", "tools": []any{declaration}},
+					}
+				}
+
+				result := applyCodexOAuthTransform(reqBody, true, false)
+				require.NoError(t, result.Error)
+				require.Equal(t, map[string]string{"python__sub2api": "python"}, result.ToolNameReverse)
+				wantDeclaration := map[string]any{"type": "function", "name": "python__sub2api", "description": "fixture"}
+				if placement == "top_level" {
+					require.Equal(t, wantDeclaration, reqBody["tools"].([]any)[2])
+				} else {
+					item := reqBody["input"].([]any)[0].(map[string]any)
+					require.Equal(t, "additional_tools", item["type"])
+					require.Equal(t, []any{wantDeclaration}, item["tools"])
+				}
+				require.Equal(t, map[string]any{
+					"type": "allowed_tools", "mode": mode,
+					"tools": []any{
+						map[string]any{"type": "function", "name": "python__sub2api"},
+						map[string]any{"type": "function", "name": "lookup"},
+						map[string]any{"type": "web_search"},
+					},
+				}, reqBody["tool_choice"])
+
+				restored := restoreCodexToolNamesInJSON([]byte(`{"type":"function_call","name":"python__sub2api"}`), result.ToolNameReverse)
+				require.JSONEq(t, `{"type":"function_call","name":"python"}`, string(restored))
+			})
+		}
+	}
+}
+
+func TestApplyCodexOAuthTransform_AllowedToolsMalformedChoiceUntouched(t *testing.T) {
+	const pythonSelector = `{"type":"function","name":"python"}`
+	for _, tc := range []struct{ name, choice string }{
+		{"missing mode", `{"type":"allowed_tools","tools":[` + pythonSelector + `]}`},
+		{"invalid mode", `{"type":"allowed_tools","mode":"invalid","tools":[` + pythonSelector + `]}`},
+		{"non-array tools", `{"type":"allowed_tools","mode":"required","tools":` + pythonSelector + `}`},
+		{"non-object selector", `{"type":"allowed_tools","mode":"required","tools":[` + pythonSelector + `,null]}`},
+		{"missing name", `{"type":"allowed_tools","mode":"required","tools":[` + pythonSelector + `,{"type":"function"}]}`},
+		{"undeclared function", `{"type":"allowed_tools","mode":"required","tools":[` + pythonSelector + `,{"type":"function","name":"missing"}]}`},
+		{"case mismatch", `{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"Python"}]}`},
+		{"unexpected direct names", `{"type":"allowed_tools","mode":"auto","name":"python","function":{"name":"python"},"tools":[` + pythonSelector + `]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reqBody map[string]any
+			require.NoError(t, json.Unmarshal([]byte(`{"model":"gpt-6-astra","tools":[`+pythonSelector+`],"tool_choice":`+tc.choice+`}`), &reqBody))
+			result := applyCodexOAuthTransform(reqBody, true, false)
+			require.NoError(t, result.Error)
+			require.Equal(t, map[string]string{"python__sub2api": "python"}, result.ToolNameReverse)
+			require.Equal(t, "python__sub2api", reqBody["tools"].([]any)[0].(map[string]any)["name"])
+			choice, err := json.Marshal(reqBody["tool_choice"])
+			require.NoError(t, err)
+			require.JSONEq(t, tc.choice, string(choice))
+		})
+	}
+}
+
+func TestAliasOpenAIOAuthReservedToolNames_AllowedToolsDoesNotBindDanglingAlias(t *testing.T) {
+	body := []byte(`{"tools":[{"type":"function","name":"python"}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"python__sub2api"}]}}`)
+	got, reverse, changed, err := aliasOpenAIOAuthReservedToolNamesBody(body)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Nil(t, reverse)
+	require.Equal(t, body, got)
+}
+
+func TestAliasOpenAIOAuthReservedToolNames_AllowedToolsCollisionIsAtomic(t *testing.T) {
+	const original = `{
+		"tools":[{"type":"function","name":"python"}],
+		"input":[{"type":"additional_tools","tools":[{"type":"function","name":"python__sub2api"}]}],
+		"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"python"}]}
+	}`
+	var reqBody map[string]any
+	require.NoError(t, json.Unmarshal([]byte(original), &reqBody))
+	reverse, changed, err := aliasOpenAIOAuthReservedToolNames(reqBody)
+	require.ErrorContains(t, err, `both normalize to "python__sub2api"`)
+	require.False(t, changed)
+	require.Nil(t, reverse)
+	got, err := json.Marshal(reqBody)
+	require.NoError(t, err)
+	require.JSONEq(t, original, string(got))
+
+	body, reverse, changed, err := aliasOpenAIOAuthReservedToolNamesBody([]byte(original))
+	require.Error(t, err)
+	require.False(t, changed)
+	require.Nil(t, reverse)
+	require.Equal(t, original, string(body))
+}
 
 func TestAliasOpenAIOAuthReservedToolNamesIsAtomic(t *testing.T) {
 	body := map[string]any{"tools": []any{

@@ -29,6 +29,8 @@ func aliasOpenAIOAuthReservedToolNames(reqBody map[string]any) (map[string]strin
 	}
 
 	fields := collectOpenAIResponsesToolNameFields(reqBody)
+	choiceFields, wouldBindUndeclaredAlias := collectCodexAllowedToolsNameFields(reqBody)
+	fields = append(fields, choiceFields...)
 	owners := make(map[string]string)
 	reverse := make(map[string]string)
 	for _, field := range fields {
@@ -45,7 +47,9 @@ func aliasOpenAIOAuthReservedToolNames(reqBody map[string]any) (map[string]strin
 			reverse[normalized] = original
 		}
 	}
-	if len(reverse) == 0 {
+	// Do not let renaming a declaration satisfy a previously dangling selector.
+	// Keep the original request for upstream validation, after checking collisions.
+	if len(reverse) == 0 || wouldBindUndeclaredAlias {
 		return nil, false, nil
 	}
 	for _, field := range fields {
@@ -100,11 +104,14 @@ func collectOpenAIResponsesToolNameFields(reqBody map[string]any) []codexToolNam
 	collectTools(reqBody["tools"])
 	collectTools(reqBody["functions"])
 	if choice, ok := reqBody["tool_choice"].(map[string]any); ok {
-		if !strings.EqualFold(strings.TrimSpace(firstNonEmptyString(choice["type"])), "namespace") {
-			appendName(choice, "name")
-		}
-		if function, ok := choice["function"].(map[string]any); ok {
-			appendName(function, "name")
+		choiceType := strings.TrimSpace(firstNonEmptyString(choice["type"]))
+		if choiceType != "allowed_tools" {
+			if !strings.EqualFold(choiceType, "namespace") {
+				appendName(choice, "name")
+			}
+			if function, ok := choice["function"].(map[string]any); ok {
+				appendName(function, "name")
+			}
 		}
 	}
 	if input, ok := reqBody["input"].([]any); ok {
@@ -126,6 +133,85 @@ func collectOpenAIResponsesToolNameFields(reqBody map[string]any) []codexToolNam
 		}
 	}
 	return fields
+}
+
+// collectCodexAllowedToolsNameFields only stages a rewrite when the whole
+// restriction can be matched to declarations. Unrecognized or invalid selector
+// shapes remain upstream's responsibility; they are not repaired here.
+func collectCodexAllowedToolsNameFields(reqBody map[string]any) ([]codexToolNameField, bool) {
+	choice, ok := reqBody["tool_choice"].(map[string]any)
+	if !ok || choice["type"] != "allowed_tools" || len(choice) != 3 {
+		return nil, false
+	}
+	mode, _ := choice["mode"].(string)
+	selectors, ok := choice["tools"].([]any)
+	if (mode != "auto" && mode != "required") || !ok || len(selectors) == 0 {
+		return nil, false
+	}
+
+	type toolKey struct{ typ, name string }
+	declared := make(map[toolKey]struct{})
+	hasReservedFunction := false
+	addDeclarations := func(rawTools any) {
+		tools, _ := rawTools.([]any)
+		for _, raw := range tools {
+			tool, _ := raw.(map[string]any)
+			typ, _ := tool["type"].(string)
+			name := ""
+			if typ == "function" {
+				name, _ = tool["name"].(string)
+				hasReservedFunction = hasReservedFunction || aliasOpenAIOAuthReservedToolName(name) != name
+			}
+			declared[toolKey{typ, name}] = struct{}{}
+		}
+	}
+	addDeclarations(reqBody["tools"])
+	input, _ := reqBody["input"].([]any)
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "additional_tools" {
+			addDeclarations(item["tools"])
+		}
+	}
+	if !hasReservedFunction {
+		return nil, false
+	}
+
+	var fields []codexToolNameField
+	allMatched, wouldBindUndeclaredAlias := true, false
+	for _, raw := range selectors {
+		selector, _ := raw.(map[string]any)
+		typ, _ := selector["type"].(string)
+		name := ""
+		switch typ {
+		case "function":
+			name, _ = selector["name"].(string)
+			if len(selector) != 2 || name == "" || name != strings.TrimSpace(name) {
+				allMatched = false
+				continue
+			}
+		case "web_search", "web_search_preview", "file_search", "image_generation", "code_interpreter", "computer_use_preview":
+			if len(selector) != 1 {
+				allMatched = false
+				continue
+			}
+		default:
+			allMatched = false
+			continue
+		}
+		if _, ok := declared[toolKey{typ, name}]; !ok {
+			allMatched = false
+			wouldBindUndeclaredAlias = wouldBindUndeclaredAlias || (typ == "function" && name == codexPythonToolAlias)
+			continue
+		}
+		if aliasOpenAIOAuthReservedToolName(name) != name {
+			fields = append(fields, codexToolNameField{object: selector, key: "name", name: name})
+		}
+	}
+	if !allMatched {
+		return nil, wouldBindUndeclaredAlias
+	}
+	return fields, false
 }
 
 func aliasOpenAIOAuthReservedToolNamesBody(body []byte) ([]byte, map[string]string, bool, error) {
