@@ -90,30 +90,41 @@ func TestClearOpenAIResponsesClientToolMappingRemovesStaleContextState(t *testin
 
 func TestOpenAIPassthroughAPIKeyRestoresClientToolsNonStreaming(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	body := openAIClientToolsRequest(false)
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	const upstreamJSON = `{"id":"resp_tools","status":"completed","output":[{"type":"function_call","id":"i1","call_id":"c1","name":"exec","arguments":"{\"input\":\"first fixture\"}"},{"type":"function_call","id":"i2","call_id":"c2","name":"apply_patch","arguments":"{\"input\":\"second fixture\"}"}],"usage":{}}`
+	const upstreamSSE = `data: {"type":"response.completed","response":` + upstreamJSON + "}\n\n"
+	for _, tt := range []struct {
+		name, header, wire string
+	}{
+		{"JSON", "application/json", upstreamJSON},
+		{"JSON labeled SSE", "text/event-stream", upstreamJSON},
+		{"SSE with no header", "", upstreamSSE},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := openAIClientToolsRequest(false)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tt.wire)),
+			}}
+			if tt.header != "" {
+				upstream.resp.Header.Set("Content-Type", tt.header)
+			}
+			svc := openAIClientToolsTestService(upstream)
+			account := &Account{ID: 5659, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test-key"}}
 
-	upstream := &httpUpstreamRecorder{resp: &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body: io.NopCloser(strings.NewReader(`{"id":"resp_tools","status":"completed","output":[
-			{"type":"function_call","id":"i1","call_id":"c1","name":"exec","arguments":"{\"input\":\"pwd\"}"},
-			{"type":"function_call","id":"i2","call_id":"c2","name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\"}"}],"usage":{}}`)),
-	}}
-	svc := openAIClientToolsTestService(upstream)
-	account := &Account{ID: 5659, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test-key"}}
+			result, err := svc.forwardOpenAIPassthrough(context.Background(), c, account, body, "gpt-5.4", nil, false, time.Now())
 
-	result, err := svc.forwardOpenAIPassthrough(context.Background(), c, account, body, "gpt-5.4", nil, false, time.Now())
-
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assertOpenAIClientToolsLowered(t, upstream.lastBody)
-	require.Equal(t, "custom_tool_call", gjson.Get(recorder.Body.String(), "output.0.type").String())
-	require.Equal(t, "pwd", gjson.Get(recorder.Body.String(), "output.0.input").String())
-	require.Equal(t, "custom_tool_call", gjson.Get(recorder.Body.String(), "output.1.type").String())
-	require.Equal(t, "*** Begin Patch", gjson.Get(recorder.Body.String(), "output.1.input").String())
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assertOpenAIClientToolsLowered(t, upstream.lastBody)
+			require.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
+			require.Equal(t, "custom_tool_call", gjson.Get(recorder.Body.String(), "output.0.type").String())
+			require.Equal(t, "first fixture", gjson.Get(recorder.Body.String(), "output.0.input").String())
+			require.Equal(t, "custom_tool_call", gjson.Get(recorder.Body.String(), "output.1.type").String())
+			require.Equal(t, "second fixture", gjson.Get(recorder.Body.String(), "output.1.input").String())
+		})
+	}
 }
 
 func TestOpenAIPassthroughAPIKeyRestoresClientToolsStreaming(t *testing.T) {

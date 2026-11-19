@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	"mime"
 	"net/http"
 	"sort"
 	"strconv"
@@ -3990,7 +3991,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 		return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body)
 	}
-	if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
+	if mapping, ok := openAIResponsesClientToolMapping(c); ok && clientRequestedStream && reqStream && isEventStreamResponse(resp.Header) {
 		maxLineSize := defaultMaxLineSize
 		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 			maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -4974,34 +4975,33 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		return nil, err
 	}
 	observeOpenAIResponseBody(c, body) // V03-R11 审计：只读观测
-	responseAccount := firstOpenAIResponseAccount(accounts)
-	// Some upstreams (e.g. other sub2api instances) may return SSE even when
-	// stream=false was requested. Without this conversion the client would
-	// receive raw SSE text or a terminal event with empty output.
-	if isEventStreamResponse(resp.Header) || (responseAccount != nil && responseAccount.Type == AccountTypeOAuth && bodyHasSSEFraming(body)) {
+	validJSON := gjson.ValidBytes(body)
+	if !validJSON && bodyHasSSEFraming(body) {
+		// Restore SSE tool events only after classifying the actual body, not
+		// from a header that might describe valid JSON as an event stream.
+		if mapping, ok := openAIResponsesClientToolMapping(c); ok {
+			maxLineSize := defaultMaxLineSize
+			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+				maxLineSize = s.cfg.Gateway.MaxLineSize
+			}
+			stream := newGrokResponsesClientToolStreamBody(io.NopCloser(bytes.NewReader(body)), mapping, maxLineSize)
+			defer stream.Close()
+			body, err = ReadUpstreamResponseBody(stream, s.cfg, c, openAITooLargeError)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return s.handlePassthroughSSEToJSON(resp, c, body, originalModel, mappedModel, accounts...)
 	}
-
-	usage := &OpenAIUsage{}
-	usageParsed := false
-	if len(body) > 0 {
-		if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(body); ok {
-			*usage = parsedUsage
-			usageParsed = true
-		}
-	}
-	if !usageParsed {
-		if bodyHasSSEFraming(body) {
-			return s.handlePassthroughSSEToJSON(resp, c, body, originalModel, mappedModel, accounts...)
-		}
-		// 兜底：尝试从 SSE 文本中解析 usage
-		usage = s.parseSSEUsageFromBody(string(body))
-	}
+	usageValue, _ := extractOpenAIUsageFromJSONBytes(body)
+	usage := &usageValue
 
 	writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
+	if validJSON {
+		contentType = openAINonStreamingJSONContentType(contentType)
+	} else if contentType == "" {
 		contentType = "application/json"
 	}
 	if originalModel != "" && mappedModel != "" && originalModel != mappedModel {
@@ -5030,6 +5030,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	body = ensureOpenAIResponseObjectCreatedAt(body)
 	s.relayOpenAICodexTurnState(c, firstOpenAIResponseAccount(accounts), resp.Header)
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+		c.Writer.Header().Set("Content-Type", contentType)
 		c.Data(resp.StatusCode, contentType, body)
 	}
 	return &openaiNonStreamingResultPassthrough{
@@ -5106,9 +5107,9 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 
 	contentType := "application/json; charset=utf-8"
 	if !ok {
-		contentType = resp.Header.Get("Content-Type")
-		if contentType == "" {
-			contentType = "text/event-stream"
+		contentType = "text/event-stream"
+		if isEventStreamResponse(resp.Header) {
+			contentType = resp.Header.Get("Content-Type")
 		}
 	}
 	if codexImageGenerationExtensionEnabled(c) {
@@ -6718,20 +6719,13 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 	observeOpenAIResponseBody(c, body) // V03-R11 审计：只读观测
 
-	// Detect SSE responses for ALL account types via Content-Type header.
-	// Some OpenAI-compatible upstreams (including other sub2api instances)
-	// may return SSE even when stream=false was requested.
-	if isEventStreamResponse(resp.Header) {
-		return s.handleSSEToJSON(resp, c, body, originalModel, mappedModel, account)
-	}
-	// For OAuth accounts, also fall back to a body-content heuristic because
-	// the upstream may omit the Content-Type header while still sending SSE.
-	// This heuristic is NOT applied to API-key accounts to avoid false
-	// positives on JSON responses that coincidentally contain "data:" or
-	// "event:" in their text content.
-	bodyLooksLikeSSE := bodyHasSSEFraming(body)
-	if account != nil && account.Type == AccountTypeOAuth && bodyLooksLikeSSE {
-		return s.handleSSEToJSON(resp, c, body, originalModel, mappedModel, account)
+	// The body takes precedence over Content-Type. A valid JSON response
+	// need not include usage, and an SSE response need not advertise SSE.
+	if !gjson.ValidBytes(body) {
+		if bodyHasSSEFraming(body) {
+			return s.handleSSEToJSON(resp, c, body, originalModel, mappedModel, account)
+		}
+		return nil, fmt.Errorf("parse response: invalid json response")
 	}
 	if account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c) {
 		body, err = convertGrokResponseToOpenAICompact(body)
@@ -6740,13 +6734,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		}
 	}
 
-	usageValue, usageOK := extractOpenAIUsageFromJSONBytes(body)
-	if !usageOK {
-		if bodyLooksLikeSSE {
-			return s.handleSSEToJSON(resp, c, body, originalModel, mappedModel, account)
-		}
-		return nil, fmt.Errorf("parse response: invalid json response")
-	}
+	usageValue, _ := extractOpenAIUsageFromJSONBytes(body)
 	usage := &usageValue
 	if tracker := grokSearchCounterFromContext(c); tracker != nil {
 		tracker.observeOutput(gjson.ParseBytes(body))
@@ -6775,13 +6763,12 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 
 	contentType := "application/json"
 	if s.cfg != nil && !s.cfg.Security.ResponseHeaders.Enabled {
-		if upstreamType := resp.Header.Get("Content-Type"); upstreamType != "" {
-			contentType = upstreamType
-		}
+		contentType = openAINonStreamingJSONContentType(resp.Header.Get("Content-Type"))
 	}
 
 	s.relayOpenAICodexTurnState(c, account, resp.Header)
 	if !writeGrokStructuredSearch(c, resp.StatusCode, body) && !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
+		c.Writer.Header().Set("Content-Type", contentType)
 		c.Data(resp.StatusCode, contentType, body)
 	}
 
@@ -6793,6 +6780,14 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
 		billingPayload:   append([]byte(nil), body...),
 	}, nil
+}
+
+func openAINonStreamingJSONContentType(upstreamType string) string {
+	mediaType, _, err := mime.ParseMediaType(upstreamType)
+	if err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")) {
+		return upstreamType
+	}
+	return "application/json"
 }
 
 func isEventStreamResponse(header http.Header) bool {
@@ -6878,9 +6873,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 
 	contentType := "application/json; charset=utf-8"
 	if !ok {
-		contentType = resp.Header.Get("Content-Type")
-		if contentType == "" {
-			contentType = "text/event-stream"
+		contentType = "text/event-stream"
+		if isEventStreamResponse(resp.Header) {
+			contentType = resp.Header.Get("Content-Type")
 		}
 	}
 	if codexImageGenerationExtensionEnabled(c) {
