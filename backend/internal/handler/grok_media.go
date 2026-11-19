@@ -210,6 +210,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	requestCtx := c.Request.Context()
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var pressureRetryAccountID int64
+	var pressureRetryErr *service.UpstreamFailoverError
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	mediaEligibilityRejected := false
@@ -227,7 +229,13 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		}
 		var selection *service.AccountSelectionResult
 		var scheduleDecision service.OpenAIAccountScheduleDecision
-		if videoBinding != nil {
+		if pressureRetryAccountID != 0 {
+			selection, scheduleDecision, err = h.gatewayService.SelectGrokMediaVideoTaskAccount(requestCtx, apiKey.GroupID, pressureRetryAccountID)
+			if err != nil || selection == nil || selection.Account == nil {
+				writeGrokMediaPressure(c, h, pressureRetryErr)
+				return
+			}
+		} else if videoBinding != nil {
 			selection, scheduleDecision, err = h.gatewayService.SelectGrokMediaVideoTaskAccount(requestCtx, apiKey.GroupID, videoBinding.AccountID)
 			if err != nil {
 				reqLog.Warn("grok_media.video_lookup_bound_account_unavailable", zap.Error(err))
@@ -291,6 +299,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		if endpoint.IsGenerationRequest() {
 			eligible, eligibilityReason, eligibilityErr := h.ensureGrokMediaAccountEligibility(requestCtx, account)
 			if !eligible {
+				if pressureRetryErr != nil {
+					writeGrokMediaPressure(c, h, pressureRetryErr)
+					return
+				}
 				mediaEligibilityRejected = true
 				failedAccountIDs[account.ID] = struct{}{}
 				reqLog.Warn("grok_media.account_eligibility_rejected",
@@ -346,6 +358,20 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 						zap.Int64("account_id", account.ID),
 						zap.Int("upstream_status", failoverErr.StatusCode),
 					)
+					return
+				}
+				if failoverErr.Reason == service.GatewayFailureReasonGrokMediaPressure {
+					if c.Writer.Size() == writerSizeBeforeForward && sameAccountRetryCount[account.ID] < sameAccountRetryLimit(requestCtx, h.cfg, account, failoverErr) {
+						sameAccountRetryCount[account.ID]++
+						pressureRetryAccountID, pressureRetryErr = account.ID, failoverErr
+						select {
+						case <-requestCtx.Done():
+							return
+						case <-time.After(sameAccountRetryDelay):
+						}
+						continue
+					}
+					writeGrokMediaPressure(c, h, failoverErr)
 					return
 				}
 				if failoverErr.ShouldReportAccountScheduleFailure() {
@@ -445,6 +471,14 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 		return
 	}
+}
+
+func writeGrokMediaPressure(c *gin.Context, h *OpenAIGatewayHandler, failure *service.UpstreamFailoverError) {
+	if c.Writer.Written() || failoverClientGone(c) {
+		return
+	}
+	copyFailoverRetryAfter(c, failure.ResponseHeaders)
+	h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Upstream is temporarily busy; please retry")
 }
 
 func (h *OpenAIGatewayHandler) ensureGrokMediaAccountEligibility(ctx context.Context, account *service.Account) (bool, string, error) {

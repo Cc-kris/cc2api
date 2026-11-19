@@ -1584,6 +1584,31 @@ func TestGrokMedia429FailoverPreservesRetryAfter(t *testing.T) {
 	require.Equal(t, "45", failoverErr.ResponseHeaders.Get("Retry-After"))
 }
 
+func TestGrokMediaCapacity429StaysRequestScoped(t *testing.T) {
+	account := &Account{ID: 642, Platform: PlatformGrok, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	repo := &grokQuotaAccountRepo{}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	c, recorder := grokMediaContentTestContext(http.MethodPost, "/v1/videos/generations", nil)
+	resp := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Retry-After": {"1"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"model_capacity","message":"model capacity temporarily unavailable"}}`)),
+	}
+	result, err := svc.handleGrokMediaErrorResponse(context.Background(), resp, c, account, "fixture-request", "grok-imagine-video")
+	var failure *UpstreamFailoverError
+	require.Nil(t, result)
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, GatewayFailureScopeRequest, failure.Scope)
+	require.Equal(t, GatewayFailureReasonGrokMediaPressure, failure.Reason)
+	require.True(t, failure.RetryableOnSameAccount)
+	require.False(t, failure.ShouldRetryNextAccount())
+	require.Empty(t, recorder.Body.String())
+	require.Zero(t, repo.rateLimitedCalls)
+	require.Zero(t, repo.tempUnschedCalls)
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.False(t, isGrokMediaRequestPressure(http.StatusTooManyRequests, []byte(`{"error":{"code":"quota_exceeded","message":"credits exhausted"}}`)))
+}
+
 func healthyGrokOAuthGatewayTestAccount(id int64, token string) *Account {
 	return &Account{
 		ID:          id,

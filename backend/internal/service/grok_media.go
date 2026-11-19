@@ -941,9 +941,12 @@ func (s *OpenAIGatewayService) handleGrokMediaErrorResponse(
 	requestedModel string,
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
-	// Reconcile readiness before configurable passthrough branches can return;
-	// otherwise a Grok 429 can remain schedulable.
-	s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	retryHere := isGrokMediaRequestPressure(resp.StatusCode, body)
+	// Quota/entitlement errors still update account readiness. Explicit
+	// concurrency/capacity pressure is limited to this media request.
+	if !retryHere {
+		s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	}
 	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
 	if upstreamMsg == "" {
 		upstreamMsg = fmt.Sprintf("xAI upstream returned status %d", resp.StatusCode)
@@ -1019,6 +1022,13 @@ func (s *OpenAIGatewayService) handleGrokMediaErrorResponse(
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
+	if kind == "failover" && retryHere {
+		return nil, &UpstreamFailoverError{
+			StatusCode: resp.StatusCode, ResponseHeaders: resp.Header.Clone(),
+			RetryableOnSameAccount: true, Scope: GatewayFailureScopeRequest, Reason: GatewayFailureReasonGrokMediaPressure,
+			NextAccountAction: NextAccountStop,
+		}
+	}
 	if kind == "failover" {
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
@@ -1031,6 +1041,27 @@ func (s *OpenAIGatewayService) handleGrokMediaErrorResponse(
 	MarkResponseCommitted(c)
 	writeGrokMediaErrorResponse(c, resp.StatusCode, grokMediaErrorType(resp.StatusCode), upstreamMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+}
+
+const GatewayFailureReasonGrokMediaPressure GatewayFailureReason = "grok_media_pressure"
+
+func isGrokMediaRequestPressure(statusCode int, body []byte) bool {
+	if statusCode != http.StatusTooManyRequests {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "error.code").String()))
+	msg := strings.ToLower(extractUpstreamErrorMessage(body))
+	// Explicit entitlement/quota failures belong to existing account policy.
+	for _, marker := range []string{"quota", "free usage", "free_usage", "billing", "entitlement", "credits"} {
+		if strings.Contains(code, marker) || strings.Contains(msg, marker) {
+			return false
+		}
+	}
+	switch code {
+	case "model_capacity", "engine_overloaded", "server_busy", "too_many_concurrent_requests":
+		return true
+	}
+	return strings.Contains(msg, "too many concurrent") || strings.Contains(msg, "model capacity") || strings.Contains(msg, "engine is overloaded")
 }
 
 func grokMediaErrorType(statusCode int) string {
