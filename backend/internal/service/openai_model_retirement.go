@@ -100,6 +100,13 @@ func supportsOpenAIRequestModel(account *Account, requestedModel string, require
 		isRetiredOpenAISubscriptionModel(account, resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)) {
 		return false
 	}
+	if account.IsOpenAIOAuth() && !account.IsOpenAIPassthroughEnabled() && len(account.GetModelMapping()) == 0 {
+		// Check before Codex normalization can turn a foreign name into a default model.
+		if requireCompact {
+			requestedModel = resolveOpenAICompactForwardModel(account, requestedModel)
+		}
+		return isOpenAIOAuthServableModel(requestedModel)
+	}
 	return account.isModelMappingSupported(requestedModel)
 }
 
