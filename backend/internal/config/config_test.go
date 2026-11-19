@@ -21,6 +21,29 @@ func resetViperWithJWTSecret(t *testing.T) {
 	t.Setenv("JWT_SECRET", strings.Repeat("x", 32))
 }
 
+func TestLoadModelsListReadMaxBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		want        int64
+	}{
+		{name: "default", want: 8 << 20},
+		{name: "configured", value: "32", want: 32},
+		{name: "invalid", value: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("GATEWAY_MODELS_LIST_READ_MAX_BYTES", tc.value)
+			cfg, err := Load()
+			if tc.want == 0 {
+				require.ErrorContains(t, err, "gateway.models_list_read_max_bytes must be positive")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Gateway.ModelsListReadMaxBytes)
+		})
+	}
+}
+
 func TestLoadRedisUsernameFromEnvironment(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("REDIS_USERNAME", "app-user")
