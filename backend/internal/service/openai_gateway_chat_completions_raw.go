@@ -92,6 +92,14 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	if upstreamModel != originalModel {
 		upstreamBody = ReplaceModelInBody(body, upstreamModel)
 	}
+	if account.IsGrok() {
+		var err error
+		upstreamBody, err = normalizeGrokHighReasoningEffort(upstreamBody, upstreamModel, "reasoning_effort", "reasoningEffort")
+		if err != nil {
+			return nil, err
+		}
+		reasoningEffort = extractOpenAIReasoningEffortFromBody(upstreamBody, originalModel)
+	}
 
 	// 4. Apply OpenAI fast policy on the CC body
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, upstreamBody)

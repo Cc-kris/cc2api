@@ -405,7 +405,7 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 
 func sanitizeGrokResponsesModelCapabilities(body []byte, upstreamModel string) ([]byte, error) {
 	if !grokModelRejectsReasoningEffort(upstreamModel) {
-		return body, nil
+		return normalizeGrokHighReasoningEffort(body, upstreamModel, "reasoning.effort", "reasoning_effort", "reasoningEffort")
 	}
 
 	out := body

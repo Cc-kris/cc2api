@@ -1214,13 +1214,17 @@ func writeGrokModelsList(c *gin.Context, modelIDs []string) {
 			}
 		}
 		item := grokModelListItem{Model: model}
-		if grokModelSupportsConfigurableReasoning(modelID) {
+		supportsXHigh := service.GrokSupportsXHighReasoningEffort(modelID)
+		if supportsXHigh || grokModelSupportsConfigurableReasoning(modelID) {
 			item.SupportsReasoningEffort = true
 			item.ReasoningEffort = "high"
 			item.ReasoningEfforts = []grokReasoningEffortOption{
 				{Value: "low", Label: "Low"},
 				{Value: "medium", Label: "Medium"},
 				{Value: "high", Label: "High", Default: true},
+			}
+			if supportsXHigh {
+				item.ReasoningEfforts = append(item.ReasoningEfforts, grokReasoningEffortOption{Value: "xhigh", Label: "xHigh"})
 			}
 		}
 		models = append(models, item)

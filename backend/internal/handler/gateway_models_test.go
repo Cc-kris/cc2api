@@ -172,6 +172,33 @@ func TestGatewayModels_Grok45AdvertisesReasoningEffort(t *testing.T) {
 	}, got.Data[0].ReasoningEfforts)
 }
 
+func TestGatewayModels_GrokBuildAdvertisesXHighOnlyOnExact46IDs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	models := []string{"grok-4.6", "xai/GROK-4.6-LATEST", "grok-4.5", "grok-latest", "grok-build-0.1", "grok-4.6-build", "grok-4.6-1101"}
+	writeGrokModelsList(c, models)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var got gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Len(t, got.Data, len(models))
+	for i, item := range got.Data {
+		require.Equal(t, models[i], item.ID)
+		var xhigh bool
+		for _, option := range item.ReasoningEfforts {
+			if option.Value == "xhigh" {
+				xhigh = true
+				require.False(t, option.Default)
+			}
+		}
+		require.Equal(t, i < 2, xhigh, item.ID)
+		if xhigh {
+			require.True(t, item.SupportsReasoningEffort)
+			require.Equal(t, "high", item.ReasoningEffort)
+		}
+	}
+}
+
 func TestGatewayModels_GeminiGroupFiltersMappedModelsByPlatform(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
