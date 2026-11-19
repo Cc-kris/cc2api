@@ -7,25 +7,29 @@
     <div class="flex flex-wrap items-start justify-between gap-2">
       <div class="min-w-0 space-y-1">
         <h3 :id="titleId" class="font-medium text-gray-900 dark:text-gray-100">{{ t(`${ns}.title`) }}</h3>
-        <p class="text-gray-700 dark:text-gray-300" data-testid="grok-catalog-state" aria-live="polite">
-          {{ t(`${ns}.states.${state}`) }} · {{ t(`${ns}.modelCount`, { count: catalog.models.length }) }}
+        <p class="text-gray-700 dark:text-gray-300" data-testid="grok-catalog-state">
+          {{ t(`${ns}.states.${state}`) }} · {{ t(`${ns}.${state === 'fresh' || !catalog.models.length ? 'modelCount' : 'historicalModelCount'}`, { count: catalog.models.length }) }}
           <template v-if="catalog.host"> · <span class="break-all">{{ catalog.host }}</span></template>
           <template v-if="lastSuccess"> · {{ t(`${ns}.lastSeen`, { time: lastSuccess }) }}</template>
         </p>
       </div>
       <button
-        class="btn btn-secondary btn-sm min-h-11"
+        ref="syncButton"
+        class="btn btn-secondary btn-sm min-h-11 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
         type="button"
         data-testid="sync-grok-catalog"
-        :disabled="busy !== null"
+        :aria-disabled="busy !== null || !validAccount"
         @click="load(true)"
       >{{ t(busy === 'sync' ? `${ns}.syncing` : `${ns}.sync`) }}</button>
     </div>
     <p class="mt-2 text-xs text-gray-600 dark:text-gray-300">{{ t(`${ns}.savedOnly`) }}</p>
     <p v-if="busy === 'read' && !catalog.models.length" class="mt-2" data-testid="grok-catalog-loading">{{ t('common.loading') }}</p>
-    <p v-if="failure" class="mt-2 text-red-700 dark:text-red-300" role="status" data-testid="grok-catalog-error">
-      {{ t(`${ns}.${failure}`) }}
-      <button v-if="failure === 'readFailed'" type="button" class="min-h-11 underline" @click="load(false)">{{ t(`${ns}.retry`) }}</button>
+    <div v-if="failure" class="mt-2 text-red-700 dark:text-red-300" data-testid="grok-catalog-error">
+      <p>{{ t(`${ns}.${failure}`) }}</p>
+      <button v-if="failure === 'readFailed'" type="button" class="min-h-11 underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500" @click="retryRead">{{ t(`${ns}.retry`) }}</button>
+    </div>
+    <p class="sr-only" role="status" aria-atomic="true" data-testid="grok-catalog-announcement">
+      {{ announcement ? t(`${ns}.${announcement}`) : '' }}
     </p>
     <p v-if="catalog.attempt === 'configured_fallback' || fallback" class="mt-2 text-amber-800 dark:text-amber-200">{{ t(`${ns}.fallback`) }}</p>
     <p v-else-if="catalog.attempt === 'failed'" class="mt-2 text-amber-800 dark:text-amber-200">{{ t(`${ns}.attemptFailed`) }}</p>
@@ -150,11 +154,15 @@ const busy = ref<'read' | 'sync' | null>(null)
 const failure = ref<'readFailed' | 'syncFailed' | null>(null)
 const fallback = ref(false)
 const copyStatus = ref<'copied' | 'copyFailed' | null>(null)
+const announcement = ref<'readFailed' | 'syncFailed' | 'synced' | 'fallback' | null>(null)
+const syncButton = ref<HTMLButtonElement | null>(null)
+const validAccount = computed(() => Number.isSafeInteger(props.accountId) && props.accountId > 0)
 const state = computed<GrokCatalogState>(() => {
   const { state, fetchedAt, expiresAt } = catalog.value
   if (state !== 'fresh') return state
   if (fetchedAt === null || expiresAt === null || fetchedAt > now.value || expiresAt < fetchedAt) return 'unknown'
-  return now.value < expiresAt ? 'fresh' : 'stale'
+  if (expiresAt <= now.value) return 'stale'
+  return fallback.value ? 'unknown' : 'fresh'
 })
 function effectiveStatus(status: GrokCatalogMappingStatus): GrokCatalogMappingStatus {
   return state.value !== 'fresh' && (status === 'listed' || status === 'not_listed') ? 'unverifiable' : status
@@ -170,25 +178,55 @@ const lastSuccess = computed(() => {
 })
 
 let generation = 0
+let copyGeneration = 0
 let controller: AbortController | null = null
-let timer: ReturnType<typeof setInterval> | undefined
+let timer: ReturnType<typeof setTimeout> | undefined
+
+function updateClock() {
+  clearTimeout(timer)
+  timer = undefined
+  const time = Date.now()
+  now.value = time
+  const { fetchedAt, expiresAt, state: snapshotState } = catalog.value
+  if (fetchedAt === null) return
+  const elapsed = time - fetchedAt
+  // Update at the next displayed time boundary, or earlier when freshness expires.
+  const unit = elapsed < 3_600_000 ? 60_000 : elapsed < 86_400_000 ? 3_600_000 : 86_400_000
+  const relativeDelay = elapsed < 0 ? -elapsed : unit - (elapsed % unit)
+  const expiryDelay = snapshotState === 'fresh' && expiresAt !== null && expiresAt > time ? expiresAt - time : Infinity
+  timer = setTimeout(updateClock, Math.min(relativeDelay, expiryDelay, 86_400_000))
+}
+
+function invalidateCopy() {
+  ++copyGeneration
+  copyStatus.value = null
+}
+
+function retryRead(event: MouseEvent) {
+  if (busy.value || !validAccount.value) return
+  // Retry is removed while loading. Keep keyboard focus in the panel if it owned focus.
+  if (document.activeElement === event.currentTarget) syncButton.value?.focus()
+  void load(false)
+}
 
 async function load(sync: boolean) {
   const id = props.accountId
-  if (busy.value || !Number.isSafeInteger(id) || id <= 0) return
+  if (busy.value || !validAccount.value) return
   const current = ++generation
   const request = new AbortController()
   controller = request
-  const active = () => current === generation && id === props.accountId
+  const active = () => current === generation && id === props.accountId && !request.signal.aborted
   failure.value = null
-  copyStatus.value = null
+  announcement.value = null
+  invalidateCopy()
   busy.value = sync ? 'sync' : 'read'
+  let configuredFallback = false
   try {
     let raw: unknown
     if (sync) {
       const reply = await accounts.syncUpstreamModels(id, request.signal)
       if (!active()) return
-      fallback.value = own(reply, 'discovery_source') === 'configured_fallback'
+      configuredFallback = own(reply, 'discovery_source') === 'configured_fallback'
       raw = own(reply, 'grok_model_diagnostics')
       // A successful sync can omit diagnostics if the server's reread failed.
       if (raw === undefined) {
@@ -199,12 +237,19 @@ async function load(sync: boolean) {
       const details = await accounts.getById(id, request.signal)
       raw = own(details, 'grok_model_diagnostics')
     }
-    if (active()) {
-      now.value = Date.now()
-      catalog.value = normalize(raw)
-    }
+    if (!active()) return
+    const next = normalize(raw)
+    fallback.value = configuredFallback || next.attempt === 'configured_fallback'
+    // A clipboard write started during a reread is tied to the old snapshot.
+    invalidateCopy()
+    catalog.value = next
+    updateClock()
+    if (sync) announcement.value = fallback.value ? 'fallback' : 'synced'
   } catch {
-    if (active()) failure.value = sync ? 'syncFailed' : 'readFailed'
+    if (!active()) return
+    if (configuredFallback) fallback.value = true
+    failure.value = sync ? 'syncFailed' : 'readFailed'
+    announcement.value = failure.value
   } finally {
     if (active()) {
       busy.value = null
@@ -214,33 +259,43 @@ async function load(sync: boolean) {
 }
 
 async function copyModels() {
-  const current = generation
+  const current = ++copyGeneration
+  const models = catalog.value.models
+  if (!models.length) return
+  copyStatus.value = null
   try {
-    await navigator.clipboard.writeText(catalog.value.models.join('\n'))
-    if (current === generation) copyStatus.value = 'copied'
+    await navigator.clipboard.writeText(models.join('\n'))
+    if (current === copyGeneration) copyStatus.value = 'copied'
   } catch {
-    if (current === generation) copyStatus.value = 'copyFailed'
+    if (current === copyGeneration) copyStatus.value = 'copyFailed'
   }
 }
 
 watch(() => props.accountId, () => {
   ++generation
   controller?.abort()
+  controller = null
   busy.value = null
   failure.value = null
+  announcement.value = null
   fallback.value = false
-  copyStatus.value = null
+  invalidateCopy()
   catalog.value = normalize(null)
+  updateClock()
   void load(false)
 }, { flush: 'sync' })
 
 onMounted(() => {
+  window.addEventListener('focus', updateClock)
+  document.addEventListener('visibilitychange', updateClock)
   void load(false)
-  timer = setInterval(() => { now.value = Date.now() }, 15_000)
 })
 onBeforeUnmount(() => {
   ++generation
+  ++copyGeneration
   controller?.abort()
-  clearInterval(timer)
+  clearTimeout(timer)
+  window.removeEventListener('focus', updateClock)
+  document.removeEventListener('visibilitychange', updateClock)
 })
 </script>
