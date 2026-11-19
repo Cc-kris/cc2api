@@ -38,12 +38,13 @@ func BenchmarkOpenAIV06ForwardRawPatch2MiB(b *testing.B) {
 	gin.SetMode(gin.TestMode)
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: openAIV06RawPatchUpstream{}}
 	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test"}}
-	for name, extra := range map[string]string{
-		"Noop":  "",
-		"Patch": `,"reasoning":{"effort":"minimal"}`,
+	for _, tc := range []struct{ name, extra string }{
+		{"Noop", ""},
+		{"Patch", `,"reasoning":{"effort":"minimal"}`},
+		{"DecodedFallback", `,"reasoning":{"effort":"low","effort":"minimal"}`},
 	} {
-		b.Run(name, func(b *testing.B) {
-			body := []byte(`{"model":"test-text","input":"` + strings.Repeat("x", 2<<20) + `","metadata":{"fixture":9007199254740993}` + extra + `}`)
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(`{"model":"test-text","input":"` + strings.Repeat("x", 2<<20) + `","metadata":{"fixture":9007199254740993}` + tc.extra + `}`)
 			b.SetBytes(int64(len(body)))
 			b.ReportAllocs()
 			for b.Loop() {
