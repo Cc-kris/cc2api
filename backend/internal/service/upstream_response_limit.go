@@ -2,15 +2,15 @@ package service
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
 )
 
-var ErrUpstreamResponseBodyTooLarge = errors.New("upstream response body too large")
+var ErrUpstreamResponseBodyTooLarge = httputil.ErrUpstreamResponseBodyTooLarge
 
 // defaultUpstreamResponseReadMaxBytes 源自 config.DefaultUpstreamResponseReadMaxBytes，
 // 仅在 cfg 为 nil 时作为兜底（测试或极端场景）。
@@ -24,21 +24,17 @@ func resolveUpstreamResponseReadLimit(cfg *config.Config) int64 {
 }
 
 func readUpstreamResponseBodyLimited(reader io.Reader, maxBytes int64) ([]byte, error) {
-	if reader == nil {
-		return nil, errors.New("response body is nil")
-	}
 	if maxBytes <= 0 {
 		maxBytes = defaultUpstreamResponseReadMaxBytes
 	}
+	return httputil.ReadUpstreamResponseBodyLimited(reader, maxBytes)
+}
 
-	body, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
-	if err != nil {
-		return nil, err
+func resolveModelsListReadLimit(cfg *config.Config) int64 {
+	if cfg != nil && cfg.Gateway.ModelsListReadMaxBytes > 0 {
+		return cfg.Gateway.ModelsListReadMaxBytes
 	}
-	if int64(len(body)) > maxBytes {
-		return nil, fmt.Errorf("%w: limit=%d", ErrUpstreamResponseBodyTooLarge, maxBytes)
-	}
-	return body, nil
+	return config.DefaultModelsListReadMaxBytes
 }
 
 // TooLargeWriter 在响应超限时向客户端写格式化的错误响应。

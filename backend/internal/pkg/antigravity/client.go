@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 )
@@ -657,6 +658,14 @@ type FetchAvailableModelsResponse struct {
 // FetchAvailableModels 获取可用模型和配额信息，返回解析后的结构体和原始 JSON
 // 支持 URL fallback：sandbox → daily → prod
 func (c *Client) FetchAvailableModels(ctx context.Context, accessToken, projectID string) (*FetchAvailableModelsResponse, map[string]any, error) {
+	return c.FetchAvailableModelsWithLimit(ctx, accessToken, projectID, fetchAvailableModelsBodyLimit)
+}
+
+// FetchAvailableModelsWithLimit bounds the response using the caller's model-list limit.
+func (c *Client) FetchAvailableModelsWithLimit(ctx context.Context, accessToken, projectID string, bodyLimit int64) (*FetchAvailableModelsResponse, map[string]any, error) {
+	if bodyLimit <= 0 {
+		return nil, nil, errors.New("fetchAvailableModels body limit must be positive")
+	}
 	if c == nil || c.httpClient == nil {
 		return nil, nil, errors.New("antigravity client is not configured")
 	}
@@ -693,13 +702,13 @@ func (c *Client) FetchAvailableModels(ctx context.Context, accessToken, projectI
 			return nil, nil, lastErr
 		}
 
-		respBodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, fetchAvailableModelsBodyLimit+1))
+		respBodyBytes, err := httputil.ReadUpstreamResponseBodyLimited(resp.Body, bodyLimit)
 		_ = resp.Body.Close() // 立即关闭，避免循环内 defer 导致的资源泄漏
+		if errors.Is(err, httputil.ErrUpstreamResponseBodyTooLarge) {
+			return nil, nil, fmt.Errorf("响应超过 %d 字节", bodyLimit)
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("读取响应失败: %w", err)
-		}
-		if int64(len(respBodyBytes)) > fetchAvailableModelsBodyLimit {
-			return nil, nil, fmt.Errorf("响应超过 %d 字节", fetchAvailableModelsBodyLimit)
 		}
 
 		// 检查是否需要 URL 降级
