@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -19,6 +21,7 @@ type passthroughBoundaryWriter struct {
 	gin.ResponseWriter
 	recorder       *httptest.ResponseRecorder
 	flushes        []int
+	flushedBodies  chan string
 	failAfterFlush bool
 }
 
@@ -32,6 +35,101 @@ func (w *passthroughBoundaryWriter) Write(p []byte) (int, error) {
 func (w *passthroughBoundaryWriter) Flush() {
 	w.flushes = append(w.flushes, w.recorder.Body.Len())
 	w.ResponseWriter.Flush()
+	if w.flushedBodies != nil {
+		w.flushedBodies <- w.recorder.Body.String()
+	}
+}
+
+func TestOpenAIResponsesBoundaryKeepsHeartbeatOutsidePendingEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		flushed := make(chan string, 8)
+		c.Writer = &passthroughBoundaryWriter{ResponseWriter: c.Writer, recorder: rec, flushedBodies: flushed}
+		r, w := io.Pipe()
+		defer r.Close()
+		defer w.Close()
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: r}
+		svc := &OpenAIGatewayService{
+			cfg:           &config.Config{Gateway: config.GatewayConfig{StreamKeepaliveInterval: 1}},
+			toolCorrector: NewCodexToolCorrector(),
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1}, time.Now(), "fixture-model", "fixture-model")
+			done <- err
+		}()
+		const delta = `data: {"type":"response.output_text.delta","delta":"hello"}`
+		_, err := io.WriteString(w, "event: response.output_text.delta\n"+delta+"\n")
+		require.NoError(t, err)
+		synctest.Wait()
+		time.Sleep(2*time.Second + time.Millisecond)
+		synctest.Wait()
+		require.Empty(t, flushed, "no heartbeat or event flush before blank delimiter")
+		_, err = io.WriteString(w, "\n")
+		require.NoError(t, err)
+		synctest.Wait()
+		require.Len(t, flushed, 1)
+		out := <-flushed
+		require.Contains(t, out, `"delta":"hello"`)
+		require.True(t, strings.HasSuffix(out, "\n\n"))
+		time.Sleep(2100 * time.Millisecond)
+		synctest.Wait()
+		require.NotEmpty(t, flushed)
+		for len(flushed) > 0 {
+			out += ":\n\n"
+			require.Equal(t, out, <-flushed)
+		}
+		_, err = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_fixture","output":[],"usage":{"input_tokens":3,"output_tokens":2}}}`+"\n\n")
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		require.NoError(t, <-done)
+		require.Equal(t, 1, strings.Count(rec.Body.String(), `"type":"response.completed"`))
+	})
+}
+
+func TestOpenAIResponsesBoundaryDeliversTerminalBeforeIdleExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		r, w := io.Pipe()
+		defer r.Close()
+		defer w.Close()
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: r}
+		svc := &OpenAIGatewayService{
+			cfg:           &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 1}},
+			toolCorrector: NewCodexToolCorrector(),
+		}
+		type outcome struct {
+			result *openaiStreamingResult
+			err    error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			result, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1}, time.Now(), "fixture-model", "fixture-model")
+			done <- outcome{result, err}
+		}()
+		// Leave the stream open without the terminal frame's blank delimiter.
+		_, err := io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_fixture","output":[],"usage":{"input_tokens":3,"output_tokens":2}}}`+"\n")
+		require.NoError(t, err)
+		synctest.Wait()
+		time.Sleep(2*time.Second + time.Millisecond)
+		synctest.Wait()
+		require.Len(t, done, 1, "idle exit must not wait for upstream EOF")
+		got := <-done
+		require.NoError(t, got.err)
+		require.Equal(t, 3, got.result.usage.InputTokens)
+		require.Equal(t, 2, got.result.usage.OutputTokens)
+		require.True(t, ResponsesTerminalEventWritten(c))
+		body := rec.Body.String()
+		require.Equal(t, 1, strings.Count(body, `"type":"response.completed"`))
+		require.NotContains(t, body, "stream_timeout")
+		require.True(t, strings.HasSuffix(body, "\n\n"))
+	})
 }
 
 func TestOpenAIResponsesBoundaryFlush(t *testing.T) {

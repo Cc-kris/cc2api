@@ -5837,9 +5837,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	// based on downstream idle time.
 	lastDownstreamWriteAt := time.Now()
 
-	// 仅发送一次错误事件，避免多次写入导致协议混乱。
-	// 注意：OpenAI `/v1/responses` streaming 事件必须符合 OpenAI Responses schema；
-	// 否则下游 SDK（例如 OpenCode）会因为类型校验失败而报错。
+	// Preserve the legacy local error envelope only before downstream output.
 	errorEventSent := false
 	clientDisconnected := false // 客户端断开后继续 drain 上游以收集 usage
 	sawTerminalEvent := false
@@ -5902,10 +5900,12 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		return foErr
 	}
 	sendErrorEvent := func(reason string) {
-		if errorEventSent || clientDisconnected {
+		if errorEventSent || clientDisconnected || openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			// The Responses handler writes one protocol terminal for committed failures.
 			return
 		}
 		errorEventSent = true
+		bufferedWriter.Reset(w) // Do not commit an unfinished, output-free upstream event.
 		payload := `{"type":"error","sequence_number":0,"error":{"type":"upstream_error","message":` + strconv.Quote(reason) + `,"code":` + strconv.Quote(reason) + `}}`
 		if err := flushBuffered(); err != nil {
 			clientDisconnected = true
@@ -6000,6 +6000,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		return resultWithUsage(), nil
 	}
 	handleIdleTimeout := func() (*openaiStreamingResult, error) {
+		if sawTerminalEvent || sawFailedEvent || len(bareErrorPayload) > 0 {
+			// A terminal can arrive without a delimiter, then the upstream may stall.
+			return finalizeStream()
+		}
+		flushResidual()
 		if clientDisconnected {
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 		}
