@@ -3,9 +3,15 @@
 package handler
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -17,80 +23,62 @@ func newObservedLogger(t *testing.T) (*zap.Logger, *observer.ObservedLogs) {
 	return zap.New(core), logs
 }
 
-func loggedFields(t *testing.T, logs *observer.ObservedLogs) map[string]any {
+func requireParseFailureLog(t *testing.T, logs *observer.ObservedLogs, want map[string]any, excluded ...string) {
 	t.Helper()
 	entries := logs.All()
 	require.Len(t, entries, 1)
-	fields := map[string]any{}
-	for _, f := range entries[0].Context {
-		switch f.Key {
-		case "body_len":
-			fields[f.Key] = int(f.Integer)
-		case "error":
-			fields[f.Key] = f.Interface.(error).Error()
-		default:
-			fields[f.Key] = f.String
-		}
+	entry := entries[0]
+	require.Equal(t, zap.WarnLevel, entry.Level)
+	require.Equal(t, "parse request body failed", entry.Message)
+	require.Len(t, entry.Context, len(want))
+	require.Equal(t, want, entry.ContextMap())
+	for _, marker := range excluded {
+		require.NotContains(t, entry.Message+fmt.Sprint(entry.ContextMap()), marker)
 	}
-	return fields
 }
 
-func TestLogRequestBodyParseFailure_DerivesErrorWhenNil(t *testing.T) {
+func TestLogRequestBodyParseFailure_DerivesOffsetWhenNil(t *testing.T) {
 	log, logs := newObservedLogger(t)
 	body := []byte(`{"model": bad}`)
 
 	logRequestBodyParseFailure(log, body, nil)
 
-	fields := loggedFields(t, logs)
-	require.Equal(t, len(body), fields["body_len"])
-	require.Contains(t, fields["error"], "invalid json")
-	require.Contains(t, fields["error"], "offset=11")
+	requireParseFailureLog(t, logs, map[string]any{
+		"body_len": int64(len(body)), "error_kind": "invalid_json", "error_offset": int64(11),
+	})
 }
 
-func TestLogRequestBodyParseFailure_ShortBodyHasNoTail(t *testing.T) {
+func TestLogRequestBodyParseFailure_OmitsPayloadOnActiveRoute(t *testing.T) {
+	const head = "fixture-private-prompt-head"
+	const tail = "fixture-private-key-tail"
+	// Missing closing brace; one marker in each of the former log excerpts.
+	body := `{"input":"` + head + `","padding":"` + strings.Repeat("x", 1024) + `","api_key":"` + tail + `"`
 	log, logs := newObservedLogger(t)
-	body := []byte(`{"broken":`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(body))
+	c.Request = req.WithContext(logger.IntoContext(req.Context(), log))
 
-	logRequestBodyParseFailure(log, body, nil)
+	(&OpenAIGatewayHandler{}).GrokCountTokens(c)
 
-	fields := loggedFields(t, logs)
-	require.Contains(t, fields, "body_head")
-	require.NotContains(t, fields, "body_tail")
-	require.Contains(t, fields["body_head"].(string), `{\"broken\":`)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "Failed to parse request body")
+	requireParseFailureLog(t, logs, map[string]any{
+		"component": "handler.openai_gateway.grok_count_tokens",
+		"body_len":  int64(len(body)), "error_kind": "invalid_json", "error_offset": int64(len(body)),
+	}, head, tail)
 }
 
-func TestLogRequestBodyParseFailure_LargeBodyBoundedSnippets(t *testing.T) {
+func TestLogRequestBodyParseFailure_OmitsRawValidationError(t *testing.T) {
+	const marker = "fixture-private-error-detail"
 	log, logs := newObservedLogger(t)
-	// ~1MB body: head must show the structural prefix, tail the trailing bytes,
-	// and neither snippet may exceed the configured bound (plus quoting overhead).
-	body := []byte(`{"model":"claude-sonnet-4-6","big":"` + strings.Repeat("A", 1<<20) + `"`)
+	body := []byte(`{"model":9}`)
 
-	logRequestBodyParseFailure(log, body, nil)
+	logRequestBodyParseFailure(log, body, errors.New(marker))
 
-	fields := loggedFields(t, logs)
-	require.Equal(t, len(body), fields["body_len"])
-	head := fields["body_head"].(string)
-	tail := fields["body_tail"].(string)
-	require.Contains(t, head, "claude-sonnet-4-6")
-	require.Contains(t, tail, "AAA")
-	require.NotContains(t, tail, "claude-sonnet-4-6")
-	// strconv.Quote adds surrounding quotes and escapes; 4x is a generous cap.
-	require.LessOrEqual(t, len(head), parseFailureSnippetLen*4)
-	require.LessOrEqual(t, len(tail), parseFailureSnippetLen*4)
-}
-
-func TestLogRequestBodyParseFailure_EscapesControlCharacters(t *testing.T) {
-	log, logs := newObservedLogger(t)
-	body := []byte("{\"model\":\x01\n\"x\"}")
-
-	logRequestBodyParseFailure(log, body, nil)
-
-	fields := loggedFields(t, logs)
-	head := fields["body_head"].(string)
-	require.NotContains(t, head, "\n")
-	require.NotContains(t, head, "\x01")
-	require.Contains(t, head, `\n`)
-	require.Contains(t, head, `\x01`)
+	requireParseFailureLog(t, logs, map[string]any{
+		"body_len": int64(len(body)), "error_kind": "validation_failed",
+	}, marker)
 }
 
 func TestLogRequestBodyParseFailure_NilLoggerNoPanic(t *testing.T) {
