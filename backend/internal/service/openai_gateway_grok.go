@@ -1363,6 +1363,9 @@ func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Contex
 		return
 	}
 	now := time.Now()
+	if s.handleGrokModelFreeQuota(ctx, account, statusCode, headers, responseBody, now) {
+		return // Do not turn a model-specific quota response into an account-wide cooldown.
+	}
 	s.updateGrokUsageSnapshot(ctx, account, parseGrokQuotaSnapshot(headers, statusCode, now))
 	switch statusCode {
 	case http.StatusUnauthorized:
