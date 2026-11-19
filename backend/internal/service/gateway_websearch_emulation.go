@@ -47,12 +47,30 @@ func getWebSearchManager() *websearch.Manager {
 	return webSearchManagerPtr.Load()
 }
 
+type webSearchSearcher interface {
+	SearchWithBestProvider(context.Context, websearch.SearchRequest) (*websearch.SearchResponse, string, error)
+}
+
+func (s *GatewayService) messagesWebSearchSearcher() webSearchSearcher {
+	if s.webSearchSearcher != nil {
+		return s.webSearchSearcher
+	}
+	return configuredWebSearchSearcher()
+}
+
+func configuredWebSearchSearcher() webSearchSearcher {
+	if mgr := getWebSearchManager(); mgr != nil {
+		return mgr
+	}
+	return nil
+}
+
 // shouldEmulateWebSearch checks whether a request should be intercepted.
 //
 // Judgment chain: manager exists → only web_search tool → global enabled → account/channel enabled.
 // Account-level mode: "enabled" (force on), "disabled" (force off), "default" (follow channel).
 func (s *GatewayService) shouldEmulateWebSearch(ctx context.Context, account *Account, groupID *int64, body []byte) bool {
-	if getWebSearchManager() == nil {
+	if s.messagesWebSearchSearcher() == nil {
 		return false
 	}
 	if !isOnlyWebSearchToolInBody(body) {
@@ -103,7 +121,7 @@ func writeEmulatedWebSearch(ctx context.Context, c *gin.Context, account *Accoun
 	if query == "" {
 		return nil, errors.New("web search emulation: no query found in messages")
 	}
-	resp, provider, err := doWebSearch(ctx, account, query)
+	resp, provider, err := doWebSearch(ctx, configuredWebSearchSearcher(), account, query)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +213,7 @@ func (s *GatewayService) handleWebSearchEmulation(
 	slog.Info("web search emulation: executing search",
 		"account_id", account.ID, "account_name", account.Name, "query", query)
 
-	resp, providerName, err := doWebSearch(ctx, account, query)
+	resp, providerName, err := doWebSearch(ctx, s.messagesWebSearchSearcher(), account, query)
 	if err != nil {
 		// Proxy unavailable → trigger account switch via UpstreamFailoverError
 		if errors.Is(err, websearch.ErrProxyUnavailable) {
@@ -221,14 +239,12 @@ func (s *GatewayService) handleWebSearchEmulation(
 	return writeWebSearchNonStreamResponse(c, query, resp, model, startTime)
 }
 
-func doWebSearch(ctx context.Context, account *Account, query string) (*websearch.SearchResponse, string, error) {
-	proxyURL := resolveAccountProxyURL(account)
-	mgr := getWebSearchManager()
-	if mgr == nil {
+func doWebSearch(ctx context.Context, searcher webSearchSearcher, account *Account, query string) (*websearch.SearchResponse, string, error) {
+	if searcher == nil {
 		return nil, "", fmt.Errorf("web search emulation: manager not initialized")
 	}
-	resp, providerName, err := mgr.SearchWithBestProvider(ctx, websearch.SearchRequest{
-		Query: query, MaxResults: webSearchDefaultMaxResults, ProxyURL: proxyURL,
+	resp, providerName, err := searcher.SearchWithBestProvider(ctx, websearch.SearchRequest{
+		Query: query, MaxResults: webSearchDefaultMaxResults, ProxyURL: resolveAccountProxyURL(account),
 	})
 	if err != nil {
 		slog.Error("web search emulation: search failed", "error", err)

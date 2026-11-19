@@ -748,6 +748,7 @@ type GatewayService struct {
 	billingCacheService   *BillingCacheService
 	identityService       *IdentityService
 	httpUpstream          HTTPUpstream
+	webSearchSearcher     webSearchSearcher // nil uses the live-configured manager
 	deferredService       *DeferredService
 	concurrencyService    *ConcurrencyService
 	claudeTokenProvider   *ClaudeTokenProvider
