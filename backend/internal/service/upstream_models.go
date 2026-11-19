@@ -3,15 +3,19 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
 const upstreamModelsBodyLimit int64 = 8 << 20
@@ -26,13 +30,15 @@ const (
 	UpstreamModelSyncErrorUnsupported UpstreamModelSyncErrorKind = "unsupported"
 	// UpstreamModelSyncErrorUpstream means the configured upstream failed or returned an unusable response.
 	UpstreamModelSyncErrorUpstream UpstreamModelSyncErrorKind = "upstream"
+	UpstreamModelSyncErrorInternal UpstreamModelSyncErrorKind = "internal"
 )
 
 // UpstreamModelSyncError keeps internal failure details wrapped while exposing a safe client message.
 type UpstreamModelSyncError struct {
-	Kind    UpstreamModelSyncErrorKind
-	Message string
-	Err     error
+	Kind       UpstreamModelSyncErrorKind
+	Message    string
+	Err        error
+	StatusCode int
 }
 
 func (e *UpstreamModelSyncError) Error() string {
@@ -72,63 +78,131 @@ func newUpstreamModelSyncUpstreamError(message string, err error) error {
 	return &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, Message: message, Err: err}
 }
 
-// FetchUpstreamSupportedModels fetches the live model list from the account's upstream API format.
+// UpstreamModelCatalog preserves the existing models DTO with Grok-only provenance.
+type UpstreamModelCatalog struct {
+	Models               []string                   `json:"models"`
+	DiscoverySource      string                     `json:"discovery_source,omitempty"`
+	Warnings             []UpstreamModelSyncWarning `json:"warnings,omitempty"`
+	GrokModelDiagnostics *GrokModelDiagnostics      `json:"grok_model_diagnostics,omitempty"`
+}
+
+type UpstreamModelSyncWarning struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// FetchUpstreamSupportedModels is the read-only preview; it never writes a catalog.
 func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, account *Account) ([]string, error) {
-	if s == nil {
-		return nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
-	}
-	if account == nil {
-		return nil, newUpstreamModelSyncConfigError("Account is required", nil)
-	}
+	models, _, err := s.fetchUpstreamModelList(ctx, account)
+	return models, err
+}
 
-	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
-		return s.fetchAntigravityOAuthUpstreamModels(ctx, account)
+// SyncUpstreamModelCatalog reuses preview's request/parser and records genuine
+// observations for saved Grok accounts only. A fallback never attests to listing.
+func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
+	started := time.Now().UTC()
+	models, req, err := s.fetchUpstreamModelList(ctx, account)
+	catalog := &UpstreamModelCatalog{Models: models}
+	if s == nil || account == nil || !account.IsGrok() {
+		if err != nil {
+			return nil, err
+		}
+		return catalog, nil
 	}
-
-	if s.httpUpstream == nil {
-		return nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
+	if err == nil {
+		catalog.DiscoverySource = "upstream"
 	}
-
-	req, err := s.buildUpstreamModelsRequest(ctx, account)
+	observation := buildGrokCatalogObservation(account, req, started, models, err)
+	var syncErr *UpstreamModelSyncError
+	if err != nil && errors.As(err, &syncErr) && (syncErr.StatusCode == 404 || syncErr.StatusCode == 405 || syncErr.StatusCode == 501) {
+		if configured := grokConfiguredCatalogModels(account); len(configured) != 0 {
+			observation.Attempt.Status = grokCatalogStatusConfiguredFallback
+			catalog.Models, catalog.DiscoverySource = configured, "configured_fallback"
+			catalog.Warnings = []UpstreamModelSyncWarning{{Code: "grok_model_catalog_configured_fallback", Message: "Upstream model listing is unavailable; these are configured model IDs, not an upstream observation."}}
+			err = nil
+		}
+	}
+	if account.ID > 0 {
+		if _, saveErr := PersistGrokCatalogObservation(ctx, s.accountRepo, account.ID, observation); saveErr != nil {
+			if err == nil {
+				return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorInternal, Message: "Failed to save upstream model catalog", Err: saveErr}
+			}
+			slog.Warn("grok_model_catalog_attempt_not_saved", "account_id", account.ID)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
+	return catalog, nil
+}
 
-	proxyURL := upstreamModelsProxyURL(account)
-	resp, err := s.doUpstreamModelsRequest(req, proxyURL, account)
-	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
+func grokConfiguredCatalogModels(account *Account) []string {
+	// Do not turn built-in mapping defaults into configured fallback models.
+	mapping, _ := account.Credentials["model_mapping"].(map[string]any)
+	opts := xai.RuntimeModelMappingOptions()
+	models := make([]string, 0, len(mapping))
+	for _, raw := range mapping {
+		id, ok := raw.(string)
+		if !ok || strings.Contains(id, "*") {
+			continue
+		}
+		id = xai.ResolveGrokTextResponsesModelID(id, opts.DefaultText)
+		if grokCatalogSafeID(account, id) {
+			models = append(models, id)
+		}
 	}
-	defer func() { _ = resp.Body.Close() }()
+	return dedupeAndSortModelIDs(models)
+}
 
+func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account *Account) ([]string, *http.Request, error) {
+	if s == nil {
+		return nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
+	}
+	if account == nil {
+		return nil, nil, newUpstreamModelSyncConfigError("Account is required", nil)
+	}
+	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
+		models, err := s.fetchAntigravityOAuthUpstreamModels(ctx, account)
+		return models, nil, err
+	}
+	if s.httpUpstream == nil {
+		return nil, nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
+	}
+	req, err := s.buildUpstreamModelsRequest(ctx, account)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+	if err != nil {
+		return nil, req, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, req, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, Message: fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode), StatusCode: resp.StatusCode}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, upstreamModelsBodyLimit+1))
 	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
+		return nil, req, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
 	}
 	if int64(len(body)) > upstreamModelsBodyLimit {
-		return nil, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes", upstreamModelsBodyLimit))
+		return nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", nil)
 	}
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, newUpstreamModelSyncUpstreamError(
-			fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode),
-			fmt.Errorf("upstream model list returned HTTP %d", resp.StatusCode),
-		)
-	}
-
-	extractModels := extractUpstreamModelIDs
+	extract := extractUpstreamModelIDs
 	if account.IsGrok() {
-		extractModels = extractGrokUpstreamModelIDs
+		extract = extractGrokUpstreamModelIDs
 	}
-	models, err := extractModels(body)
-	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
+	models, err := extract(body)
+	if err != nil && !errors.Is(err, errGrokCatalogEmpty) {
+		return nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
+	}
+	if account.IsGrok() {
+		// Even a successful upstream can reflect the actual request's credentials.
+		models = filteredGrokCatalogIDs(account, models, strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
 	}
 	if len(models) == 0 {
-		return nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
+		return nil, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", errGrokCatalogEmpty)
 	}
-
-	return models, nil
+	return models, req, nil
 }
 
 func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
@@ -156,9 +230,8 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 	}
 
 	var (
-		authToken         string
-		normalizedBaseURL string
-		isOAuth           = account.IsGrokOAuth()
+		authToken string
+		isOAuth   = account.IsGrokOAuth()
 	)
 	switch account.Type {
 	case AccountTypeAPIKey:
@@ -166,15 +239,6 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 		if authToken == "" {
 			return nil, newUpstreamModelSyncConfigError("No Grok API key is available", nil)
 		}
-		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
-		if baseURL == "" {
-			baseURL = "https://api.x.ai"
-		}
-		validatedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
-		if err != nil {
-			return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
-		}
-		normalizedBaseURL = validatedBaseURL
 	case AccountTypeOAuth:
 		if s.grokTokenProvider == nil {
 			return nil, newUpstreamModelSyncConfigError("Grok token provider is not configured", nil)
@@ -187,20 +251,15 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 		if authToken == "" {
 			return nil, newUpstreamModelSyncConfigError("No Grok access token is available", nil)
 		}
-		validator, err := grokBaseURLValidator(account, s.cfg)
-		if err != nil {
-			return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
-		}
-		validatedBaseURL, err := validator(account.GetGrokBaseURL())
-		if err != nil {
-			return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
-		}
-		normalizedBaseURL = validatedBaseURL
 	default:
 		return nil, newUpstreamModelSyncUnsupportedError(fmt.Sprintf("Unsupported Grok account type for upstream model sync: %s", account.Type), nil)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildOpenAIModelsURL(normalizedBaseURL), nil)
+	modelsURL, err := s.grokModelDiagnosticsModelsURL(ctx, account)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid Grok model list URL", err)
 	}
@@ -488,6 +547,7 @@ type upstreamModelEntry struct {
 	ModelIDSnake string          `json:"model_id"`
 	Name         string          `json:"name"`
 	Meta         json.RawMessage `json:"_meta"`
+	Slug         string          `json:"slug"`
 }
 
 type upstreamModelEntryMetadata struct {
@@ -503,7 +563,7 @@ func extractUpstreamModelIDs(body []byte) ([]string, error) {
 }
 
 func extractGrokUpstreamModelIDs(body []byte) ([]string, error) {
-	return extractUpstreamModelIDsWithSelector(body, grokUpstreamModelEntryID)
+	return parseGrokCatalogModelIDs(body)
 }
 
 func extractUpstreamModelIDsWithSelector(body []byte, selectID func(upstreamModelEntry) string) ([]string, error) {
@@ -552,7 +612,7 @@ func grokUpstreamModelEntryID(entry upstreamModelEntry) string {
 			candidates = append(candidates, meta.Model, meta.ModelID, meta.ModelIDSnake, meta.ID, meta.Name)
 		}
 	}
-	candidates = append(candidates, entry.Name)
+	candidates = append(candidates, entry.Slug, entry.Name)
 	for _, candidate := range candidates {
 		if modelID := strings.TrimSpace(candidate); modelID != "" {
 			return strings.TrimPrefix(modelID, "models/")

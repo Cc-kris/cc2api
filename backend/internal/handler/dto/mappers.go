@@ -223,7 +223,7 @@ func accountExtraForResponse(extra map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(extra))
 	for k, v := range extra {
-		if service.IsSensitiveAccountExtraKey(k) {
+		if k == "grok_observed_models" || service.IsSensitiveAccountExtraKey(k) {
 			continue
 		}
 		out[k] = v

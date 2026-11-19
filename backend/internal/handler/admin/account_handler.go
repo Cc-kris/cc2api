@@ -523,7 +523,11 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+	result := h.buildAccountResponseWithRuntime(c.Request.Context(), account)
+	if account != nil && account.IsGrok() {
+		result.GrokModelDiagnostics = h.accountTestService.GetGrokModelDiagnostics(c.Request.Context(), account)
+	}
+	response.Success(c, result)
 }
 
 // CheckMixedChannel handles checking mixed channel risk for account-group binding.
@@ -2601,7 +2605,16 @@ func (h *AccountHandler) FetchUpstreamModels(c *gin.Context) {
 
 	models, err := h.fetchUpstreamModels(c.Request.Context(), account)
 	if err != nil {
-		response.Error(c, http.StatusBadGateway, err.Error())
+		if account != nil && account.IsGrok() {
+			var syncErr *service.UpstreamModelSyncError
+			if errors.As(err, &syncErr) {
+				response.Error(c, http.StatusBadGateway, syncErr.SafeMessage())
+			} else {
+				response.Error(c, http.StatusBadGateway, "Failed to fetch upstream models")
+			}
+		} else {
+			response.Error(c, http.StatusBadGateway, err.Error())
+		}
 		return
 	}
 	if len(models) == 0 {
@@ -3152,11 +3165,13 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	models, err := h.accountTestService.FetchUpstreamSupportedModels(c.Request.Context(), account)
+	catalog, err := h.accountTestService.SyncUpstreamModelCatalog(c.Request.Context(), account)
 	if err != nil {
 		var syncErr *service.UpstreamModelSyncError
 		if errors.As(err, &syncErr) {
 			switch syncErr.Kind {
+			case service.UpstreamModelSyncErrorInternal:
+				response.InternalError(c, syncErr.SafeMessage())
 			case service.UpstreamModelSyncErrorConfiguration, service.UpstreamModelSyncErrorUnsupported:
 				response.BadRequest(c, syncErr.SafeMessage())
 			default:
@@ -3171,7 +3186,12 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, gin.H{"models": models})
+	if account != nil && account.IsGrok() {
+		if latest, readErr := h.adminService.GetAccount(c.Request.Context(), account.ID); readErr == nil {
+			catalog.GrokModelDiagnostics = h.accountTestService.GetGrokModelDiagnostics(c.Request.Context(), latest)
+		}
+	}
+	response.Success(c, catalog)
 }
 
 // SetPrivacy handles setting privacy for a single OpenAI/Antigravity OAuth account
