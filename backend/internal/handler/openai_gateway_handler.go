@@ -1204,11 +1204,29 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if err == nil && result != nil && result.FirstTokenMs != nil {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
+		var chatStreamFailure *service.MessagesChatStreamIncompleteError
 		if err != nil {
 			if account.IsGrokOAuth() && c.Request.Context().Err() != nil {
 				return
 			}
-			if result != nil && result.ImageCount > 0 {
+			if errors.As(err, &chatStreamFailure) {
+				// Never replay a truncated Chat fallback. Account health and Ops
+				// reflect the failure even when its observed use is billable.
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+				service.MarkOpsStreamFailure(c, "api_error", "stream_usage_incomplete", "Upstream request failed", http.StatusBadGateway)
+				wroteFallback := false
+				if !chatStreamFailure.ClientDisconnected && c.Request.Context().Err() == nil {
+					wroteFallback = h.ensureAnthropicErrorResponse(c, streamStarted)
+				}
+				reqLog.Warn("openai_messages.forward_failed",
+					zap.Int64("account_id", account.ID),
+					zap.Bool("fallback_error_response_written", wroteFallback),
+					zap.Error(err),
+				)
+				if result == nil || !chatStreamFailure.ObservedUsage {
+					return
+				}
+			} else if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai_messages.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),
 					zap.Int("image_count", result.ImageCount),
@@ -1289,10 +1307,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				return
 			}
 		}
-		if result != nil {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, result.FirstTokenMs)
-		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, nil)
+		if chatStreamFailure == nil {
+			if result != nil {
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, result.FirstTokenMs)
+			} else {
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, nil)
+			}
 		}
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := ip.GetClientIP(c)
@@ -1304,7 +1324,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		recordUsage := func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 				Result:                 result,
 				APIKey:                 apiKey,
@@ -1331,7 +1351,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 				).Error("openai_messages.record_usage_failed", zap.Error(err))
 			}
-		})
+		}
+		if chatStreamFailure != nil {
+			h.submitMandatoryUsageRecordTask(c.Request.Context(), recordUsage)
+			return
+		}
+		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, recordUsage)
 		reqLog.Debug("openai_messages.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),

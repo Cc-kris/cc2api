@@ -799,6 +799,21 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsJSON(resp *h
 	return &OpenAIForwardResult{RequestID: requestID, ResponseID: chatResp.ID, Usage: openAIUsageFromChatUsage(chatResp.Usage), Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: false, Duration: time.Since(startTime)}, nil
 }
 
+// MessagesChatStreamIncompleteError ends a Chat-backed Messages attempt without
+// replay. ObservedUsage means the accompanying result holds metered tokens;
+// ClientDisconnected means the handler must not attempt another write or flush.
+type MessagesChatStreamIncompleteError struct {
+	ObservedUsage      bool
+	ClientDisconnected bool
+	cause              error
+}
+
+func (e *MessagesChatStreamIncompleteError) Error() string {
+	return "stream usage incomplete: " + e.cause.Error()
+}
+
+func (e *MessagesChatStreamIncompleteError) Unwrap() error { return e.cause }
+
 func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 	state := apicompat.NewChatCompletionsToAnthropicStreamState(originalModel)
@@ -825,12 +840,6 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 			FirstTokenMs:  firstTokenMs,
 		}
 	}
-	incomplete := func(err error) (*OpenAIForwardResult, error) {
-		if c.Writer.Size() != startSize || (stream.clientDisconnected && usage.hasObservedTokens()) {
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
-		}
-		return nil, err
-	}
 	clientConnected := func() bool {
 		select {
 		case <-stream.clientGone:
@@ -838,6 +847,20 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		default:
 		}
 		return !stream.clientDisconnected
+	}
+	incomplete := func(err error) (*OpenAIForwardResult, error) {
+		disconnected := !clientConnected()
+		committed := c.Writer.Size() != startSize
+		if !committed && !disconnected {
+			return nil, err
+		}
+		failure := &MessagesChatStreamIncompleteError{
+			ObservedUsage: usage.hasObservedTokens(), ClientDisconnected: disconnected, cause: err,
+		}
+		if committed || failure.ObservedUsage {
+			return resultWithUsage(), failure
+		}
+		return nil, failure
 	}
 	streamHeadersWritten := false
 	writeEvents := func(events []apicompat.AnthropicStreamEvent) error {
