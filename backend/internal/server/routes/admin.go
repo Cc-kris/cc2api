@@ -413,6 +413,8 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		accounts.POST("/sync/crs", h.Admin.Account.SyncFromCRS)
 		accounts.POST("/sync/crs/preview", h.Admin.Account.PreviewFromCRS)
 		accounts.PUT("/:id", h.Admin.Account.Update)
+		accounts.GET("/:id/grok-media-eligibility", h.Admin.Account.GetGrokMediaEligibility)
+		accounts.PUT("/:id/grok-media-eligibility", h.Admin.Account.UpdateGrokMediaEligibility)
 		accounts.GET("/:id/upstream-multiplier-changes", h.Admin.Account.ListUpstreamMultiplierChanges)
 		accounts.GET("/:id/finance/profile", h.Admin.Finance.AccountProfile)
 		accounts.PUT("/:id/finance/profile", h.Admin.Finance.UpdateAccountProfile)

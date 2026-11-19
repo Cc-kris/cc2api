@@ -97,6 +97,14 @@ func TestGrokMediaCapabilityKeepsOnlyUnobservedOAuthAsProbeCandidate(t *testing.
 		}},
 	}
 	require.False(t, inconclusive.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityGrokMediaGeneration))
+	for _, malformed := range []any{nil, "broken", []string{"invalid"}} {
+		account := &Account{Platform: PlatformGrok, Type: AccountTypeOAuth, Extra: map[string]any{grokBillingExtraKey: malformed}}
+		eligible, reason := account.GrokMediaGenerationEligibility()
+		require.False(t, eligible)
+		require.Equal(t, "billing_unobserved", reason)
+		require.False(t, account.CanProbeGrokMediaEligibility())
+		require.False(t, account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityGrokMediaGeneration))
+	}
 }
 
 func TestGrokMediaCapabilityFiltersOnlyGeneration(t *testing.T) {

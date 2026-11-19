@@ -554,6 +554,37 @@
         </div>
       </div>
 
+      <fieldset
+        v-if="account.platform === 'grok' && account.type === 'oauth'"
+        class="border-t border-gray-200 pt-3 dark:border-dark-600"
+        :disabled="!grokMediaState || grokMediaLoading || submitting"
+        :aria-describedby="`${grokMediaFieldID}-hint ${grokMediaFieldID}-status`"
+        data-testid="grok-media-eligibility-card"
+      >
+        <legend class="input-label mb-0">{{ t('admin.accounts.grokMediaEligibility.title') }}</legend>
+        <p :id="`${grokMediaFieldID}-hint`" class="mb-2 text-sm text-gray-600 dark:text-gray-300">
+          {{ t('admin.accounts.grokMediaEligibility.hint') }}
+        </p>
+        <div class="flex flex-wrap gap-x-4">
+          <label v-for="mode in grokMediaModes" :key="mode" class="inline-flex min-h-12 items-center gap-2 text-sm">
+            <input v-model="grokMediaMode" type="radio" :name="grokMediaFieldID" :value="mode" />
+            {{ t(`admin.accounts.grokMediaEligibility.${mode}`) }}
+          </label>
+        </div>
+        <div :id="`${grokMediaFieldID}-status`" role="status" class="mt-1 text-sm text-gray-600 dark:text-gray-300">
+          <p v-if="grokMediaLoading">{{ t('admin.accounts.grokMediaEligibility.loading') }}</p>
+          <p v-else-if="grokMediaState" data-testid="grok-media-eligibility-status">
+            {{ t('admin.accounts.grokMediaEligibility.current') }}
+            {{ t(`admin.accounts.grokMediaEligibility.${grokMediaState.eligible ? 'eligible' : 'ineligible'}`) }}
+            · {{ t(`admin.accounts.grokMediaEligibility.reasons.${grokMediaState.reason}`, grokMediaState.reason) }}
+          </p>
+          <p v-if="grokMediaMode === 'enabled'" class="mt-1 text-amber-800 dark:text-amber-300">
+            {{ t('admin.accounts.grokMediaEligibility.forceEnableWarning') }}
+          </p>
+        </div>
+        <p v-if="grokMediaError" role="alert" class="mt-1 text-sm text-red-700 dark:text-red-300">{{ grokMediaError }}</p>
+      </fieldset>
+
       <div
         v-if="account.platform === 'grok' && account.type === 'oauth'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -2508,11 +2539,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
+import type { GrokMediaEligibilityMode, GrokMediaEligibilityState } from '@/api/admin/accounts'
 import { useQuotaNotifyState } from '@/composables/useQuotaNotifyState'
 import type { Account, Proxy, AdminGroup, CheckMixedChannelResponse, OpenAICompactMode, OpenAIResponsesMode, OpenAIStructuredOutputMode } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -2695,6 +2727,13 @@ const GROK_CLIENT_TOOL_CACHE_EXTRA_KEY = 'grok_client_tool_cache_enabled'
 const grokOAuthCustomBaseUrlEnabled = ref(false)
 const grokOAuthBaseUrl = ref('')
 const grokClientToolCacheEnabled = ref(true)
+const grokMediaFieldID = useId()
+const grokMediaModes = ['auto', 'enabled', 'disabled'] as const
+const grokMediaMode = ref<GrokMediaEligibilityMode>('auto')
+const grokMediaState = ref<GrokMediaEligibilityState | null>(null)
+const grokMediaLoading = ref(false)
+const grokMediaError = ref('')
+let grokMediaVersion = 0
 const interceptWarmupRequests = ref(false)
 const autoPauseOnExpired = ref(false)
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
@@ -3312,6 +3351,40 @@ async function loadTLSProfiles() {
   }
 }
 
+const currentGrokMediaView = (accountID: number, version: number) =>
+  props.show && props.account?.id === accountID && grokMediaVersion === version
+
+async function loadGrokMediaState(accountID: number, version: number) {
+  grokMediaLoading.value = true
+  try {
+    const state = await adminAPI.accounts.getGrokMediaEligibility(accountID)
+    if (!currentGrokMediaView(accountID, version) || state.account_id !== accountID) return
+    grokMediaState.value = state
+    grokMediaMode.value = state.mode
+    return state
+  } catch {
+    if (currentGrokMediaView(accountID, version)) {
+      grokMediaState.value = null
+      grokMediaError.value = t('admin.accounts.grokMediaEligibility.loadFailed')
+    }
+  } finally {
+    if (currentGrokMediaView(accountID, version)) grokMediaLoading.value = false
+  }
+}
+
+watch(
+  [() => props.show, () => props.account?.id, () => props.account?.platform, () => props.account?.type],
+  ([show, id, platform, type]) => {
+    const version = ++grokMediaVersion
+    grokMediaState.value = null
+    grokMediaMode.value = 'auto'
+    grokMediaLoading.value = false
+    grokMediaError.value = ''
+    if (show && id && platform === 'grok' && type === 'oauth') void loadGrokMediaState(id, version)
+  },
+  { immediate: true }
+)
+
 watch(
   [() => props.show, () => props.account],
   ([show, newAccount], [wasShow, previousAccount]) => {
@@ -3829,10 +3902,47 @@ const handleClose = () => {
   emit('close')
 }
 
+function applyGrokMediaMode(account: Account, mode: GrokMediaEligibilityMode) {
+  account.extra = { ...account.extra }
+  if (mode === 'auto') delete account.extra.grok_media_eligible
+  else account.extra.grok_media_eligible = mode === 'enabled'
+}
+
 const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
+  const version = grokMediaVersion
+  const desiredMediaMode = grokMediaMode.value
+  const mediaChanged = grokMediaState.value?.account_id === accountID && grokMediaState.value.mode !== desiredMediaMode
   submitting.value = true
   try {
     const updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
+    if (!currentGrokMediaView(accountID, version)) {
+      emit('updated', updatedAccount)
+      return
+    }
+    if (mediaChanged) {
+      grokMediaError.value = ''
+      try {
+        const media = await adminAPI.accounts.updateGrokMediaEligibility(accountID, desiredMediaMode)
+        if (media.account_id !== accountID) throw new Error('Media eligibility account mismatch')
+        applyGrokMediaMode(updatedAccount, media.mode)
+        if (!currentGrokMediaView(accountID, version)) {
+          emit('updated', updatedAccount)
+          return
+        }
+        grokMediaState.value = media
+        grokMediaMode.value = media.mode
+      } catch {
+        if (currentGrokMediaView(accountID, version)) {
+          const observed = await loadGrokMediaState(accountID, version)
+          if (observed) applyGrokMediaMode(updatedAccount, observed.mode)
+          if (currentGrokMediaView(accountID, version)) {
+            grokMediaError.value = t('admin.accounts.grokMediaEligibility.partialSave')
+          }
+        }
+        emit('updated', updatedAccount)
+        return
+      }
+    }
     appStore.showSuccess(t(
       Object.prototype.hasOwnProperty.call(updatePayload, 'upstream_cost_multiplier')
         ? 'admin.accounts.upstreamCostMultiplierUpdated'

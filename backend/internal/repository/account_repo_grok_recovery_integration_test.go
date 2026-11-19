@@ -53,6 +53,38 @@ func TestGrokRepositoryClearRateLimitIfObserved(t *testing.T) {
 	require.Equal(t, 1, grokCatalogOutboxCount(t, tx, account.ID))
 }
 
+func TestGrokRepositoryMediaEligibilityOverridePatchesOnlyItsKey(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	repo := newAccountRepositoryWithSQL(client, tx, nil)
+	account := mustCreateGrokCatalogAccount(t, client, "eligibility-override")
+	_, err := client.Account.UpdateOneID(account.ID).SetExtra(map[string]any{"unchanged": true}).Save(ctx)
+	require.NoError(t, err)
+	for _, enabled := range []bool{true, false} {
+		applied, err := repo.UpdateGrokMediaEligibilityOverride(ctx, account.ID, &enabled)
+		require.NoError(t, err)
+		require.True(t, applied)
+		row, err := client.Account.Get(ctx, account.ID)
+		require.NoError(t, err)
+		require.Equal(t, map[string]any{"unchanged": true, service.GrokMediaEligibleExtraKey: enabled}, row.Extra)
+	}
+	applied, err := repo.UpdateGrokMediaEligibilityOverride(ctx, account.ID, nil)
+	require.NoError(t, err)
+	require.True(t, applied)
+	row, err := client.Account.Get(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"unchanged": true}, row.Extra)
+	require.Equal(t, 3, grokCatalogOutboxCount(t, tx, account.ID))
+	_, err = client.Account.UpdateOneID(account.ID).SetType(service.AccountTypeAPIKey).Save(ctx)
+	require.NoError(t, err)
+	enabled := true
+	applied, err = repo.UpdateGrokMediaEligibilityOverride(ctx, account.ID, &enabled)
+	require.NoError(t, err)
+	require.False(t, applied)
+	require.Equal(t, 3, grokCatalogOutboxCount(t, tx, account.ID))
+}
+
 func TestGrokRepositoryCredentialCASRequiresCurrentProxyAndCredentials(t *testing.T) {
 	ctx := context.Background()
 	tx := testEntTx(t)

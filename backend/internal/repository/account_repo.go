@@ -2052,6 +2052,26 @@ func (r *accountRepository) ClearRateLimitIfObserved(ctx context.Context, id int
 	return applied, err
 }
 
+// UpdateGrokMediaEligibilityOverride changes only the manual override. A nil
+// value removes the key entirely so that provider observations apply again.
+func (r *accountRepository) UpdateGrokMediaEligibilityOverride(ctx context.Context, id int64, value *bool) (bool, error) {
+	if r == nil || r.sql == nil {
+		return false, errors.New("account repository SQL executor is not configured")
+	}
+	return r.execGrokCredentialCAS(ctx, id, `
+		WITH updated AS (
+			UPDATE accounts AS a SET extra = CASE WHEN $5::boolean IS NULL
+				THEN COALESCE(extra, '{}'::jsonb) - $4::text
+				ELSE jsonb_set(COALESCE(extra, '{}'::jsonb), ARRAY[$4::text], to_jsonb($5::boolean))
+				END, updated_at = NOW()
+			WHERE a.id = $1 AND a.deleted_at IS NULL AND a.platform = $2 AND a.type = $3
+			RETURNING a.id)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $6, updated.id, NULL, NULL FROM updated`,
+		id, service.PlatformGrok, service.AccountTypeOAuth, service.GrokMediaEligibleExtraKey, value,
+		service.SchedulerOutboxEventAccountChanged)
+}
+
 func (r *accountRepository) ClearAntigravityQuotaScopes(ctx context.Context, id int64) error {
 	client := clientFromContext(ctx, r.client)
 	result, err := client.ExecContext(

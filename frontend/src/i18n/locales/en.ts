@@ -3824,6 +3824,29 @@ export default {
       interceptWarmupRequests: 'Intercept Warmup Requests',
       interceptWarmupRequestsDesc:
         'When enabled, warmup requests like title generation will return mock responses without consuming upstream tokens',
+      grokMediaEligibility: {
+        title: 'Grok media generation eligibility',
+        hint: 'Choose whether this OAuth account can receive new image and video generation requests.',
+        auto: 'Automatic',
+        enabled: 'Force enable',
+        disabled: 'Disable',
+        loading: 'Checking current eligibility…',
+        current: 'Current:',
+        eligible: 'Eligible',
+        ineligible: 'Not eligible',
+        forceEnableWarning: 'Force enable bypasses the billing check. The provider may still deny media generation.',
+        loadFailed: 'Could not load media eligibility. Reopen the editor to retry.',
+        partialSave: 'Account settings were saved, but the media eligibility update could not be confirmed. Review the current mode before retrying.',
+        reasons: {
+          override_enabled: 'Manually enabled',
+          override_disabled: 'Manually disabled',
+          billing_unobserved: 'No usable billing observation',
+          billing_forbidden: 'Provider denied the billing query',
+          billing_free_tier: 'Free tier detected',
+          billing_inconclusive: 'Billing data does not confirm eligibility',
+          eligible: 'Paid allowance observed'
+        }
+      },
       grokClientToolCache: {
 		title: 'Client Tool Cache (May Change Automatic Tool Selection)',
 		hint: 'For detected Grok Free OAuth accounts, this is enabled by default for client function tools such as Codex and Trae. Turn it off to opt out if the automatic tool-selection behavior is not acceptable.'

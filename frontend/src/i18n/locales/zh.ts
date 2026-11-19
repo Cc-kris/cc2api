@@ -3980,6 +3980,29 @@ export default {
       errorCodeExists: '该错误码已被选中',
       interceptWarmupRequests: '拦截预热请求',
       interceptWarmupRequestsDesc: '启用后，标题生成等预热请求将返回 mock 响应，不消耗上游 token',
+      grokMediaEligibility: {
+        title: 'Grok 媒体生成资格',
+        hint: '设置此 OAuth 账号是否可接收新的图片和视频生成请求。',
+        auto: '自动判断',
+        enabled: '强制启用',
+        disabled: '禁用',
+        loading: '正在读取当前资格…',
+        current: '当前：',
+        eligible: '具备资格',
+        ineligible: '不具备资格',
+        forceEnableWarning: '强制启用会跳过计费资格检查，上游仍可能拒绝媒体生成。',
+        loadFailed: '无法读取媒体生成资格，请重新打开编辑窗口后重试。',
+        partialSave: '账号设置已保存，但媒体资格更新未能确认。请核对当前模式后再重试。',
+        reasons: {
+          override_enabled: '手动启用',
+          override_disabled: '手动禁用',
+          billing_unobserved: '没有可用的计费观测',
+          billing_forbidden: '上游拒绝计费查询',
+          billing_free_tier: '检测到免费套餐',
+          billing_inconclusive: '计费数据无法确认资格',
+          eligible: '已观测到付费额度'
+        }
+      },
       grokClientToolCache: {
 		title: '客户端工具缓存（可能改变自动工具选择）',
 		hint: '仅对已识别为 Free 的 Grok OAuth 账号生效，默认会为 Codex、Trae 等客户端函数工具请求启用上游提示缓存；如不接受自动工具选择行为，可关闭此开关退出。'

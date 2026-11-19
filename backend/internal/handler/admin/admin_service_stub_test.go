@@ -327,6 +327,10 @@ func (s *stubAdminService) GetAccount(ctx context.Context, id int64) (*service.A
 	return &account, nil
 }
 
+func (s *stubAdminService) UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*service.Account, error) {
+	return s.GetAccount(ctx, id)
+}
+
 func (s *stubAdminService) GetAccountsByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
 	out := make([]*service.Account, 0, len(ids))
 	for _, id := range ids {

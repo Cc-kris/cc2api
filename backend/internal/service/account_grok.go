@@ -105,8 +105,8 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		case OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityResponses:
 			return true
 		case OpenAIEndpointCapabilityGrokMediaGeneration:
-			eligible, reason := a.GrokMediaGenerationEligibility()
-			return eligible || reason == "billing_unobserved"
+			eligible, _ := a.GrokMediaGenerationEligibility()
+			return eligible || a.CanProbeGrokMediaEligibility()
 		default:
 			return false
 		}
@@ -146,6 +146,19 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		return true
 	}
 	return configured[string(capability)]
+}
+
+// CanProbeGrokMediaEligibility permits a first billing probe only when no
+// observation is stored. A malformed or incomplete observation is not a miss.
+func (a *Account) CanProbeGrokMediaEligibility() bool {
+	if a == nil || !a.IsGrokOAuth() {
+		return false
+	}
+	if _, overridden := grokMediaEligibilityOverride(a.Extra); overridden {
+		return false
+	}
+	_, observed := a.Extra[grokBillingExtraKey]
+	return !observed
 }
 
 func (a *Account) GrokMediaGenerationEligibility() (bool, string) {

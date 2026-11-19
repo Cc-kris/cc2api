@@ -71,6 +71,7 @@ type AdminService interface {
 	// Account management
 	ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error)
 	GetAccount(ctx context.Context, id int64) (*Account, error)
+	UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*Account, error)
 	GetAccountsByIDs(ctx context.Context, ids []int64) ([]*Account, error)
 	CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error)
 	UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
@@ -2592,6 +2593,25 @@ func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int,
 
 func (s *adminServiceImpl) GetAccount(ctx context.Context, id int64) (*Account, error) {
 	return s.accountRepo.GetByID(ctx, id)
+}
+
+type grokMediaEligibilityOverrideRepository interface {
+	UpdateGrokMediaEligibilityOverride(ctx context.Context, id int64, value *bool) (bool, error)
+}
+
+func (s *adminServiceImpl) UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*Account, error) {
+	repo, ok := s.accountRepo.(grokMediaEligibilityOverrideRepository)
+	if !ok {
+		return nil, infraerrors.ServiceUnavailable("GROK_MEDIA_ELIGIBILITY_UNAVAILABLE", "Grok media eligibility storage is unavailable")
+	}
+	updated, err := repo.UpdateGrokMediaEligibilityOverride(ctx, id, override)
+	if err != nil {
+		return nil, err
+	}
+	if !updated {
+		return nil, ErrAccountNotFound
+	}
+	return s.GetAccount(ctx, id)
 }
 
 func (s *adminServiceImpl) GetAccountsByIDs(ctx context.Context, ids []int64) ([]*Account, error) {

@@ -450,7 +450,7 @@ func (h *OpenAIGatewayHandler) ensureGrokMediaAccountEligibility(ctx context.Con
 		return false, "missing_account", errors.New("grok media account is required")
 	}
 	eligible, reason := account.GrokMediaGenerationEligibility()
-	if eligible || reason != "billing_unobserved" {
+	if eligible || !account.CanProbeGrokMediaEligibility() {
 		return eligible, reason, nil
 	}
 	if h == nil || h.grokMediaEligibilityProber == nil {
