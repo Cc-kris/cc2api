@@ -40,6 +40,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	// Account-local thinking credentials cannot follow this request to a different
+	// account. Keep this before all routing branches, including raw Messages.
+	preparedBody, prepareErr := prepareMessagesThinkingForAccount(c, account, body)
+	if prepareErr != nil {
+		return nil, fmt.Errorf("sanitize Messages thinking for account switch: %w", prepareErr)
+	}
+	body = preparedBody
 	// 工具 Schema 清洗必须先于所有分流：每条下游路径都会把 tools 原样带给上游，
 	// 严格校验方会因 input_schema 里的 required:null 或 type:null 直接 400。
 	if sanitizedBody, schemaChanged, schemaErr := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform); schemaErr != nil {
@@ -368,8 +375,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		proxyURL = account.Proxy.URL()
 	}
 	var resp *http.Response
-	for attempt := 0; ; attempt++ {
-		if attempt > 0 {
+	recoveredEncryptedContent := false
+	for {
+		if recoveredEncryptedContent {
 			upstreamCtxRetry, releaseRetry := detachUpstreamContext(ctx)
 			upstreamReq, err = buildGrokResponsesRequest(upstreamCtxRetry, c, account, responsesBody, token, grokCacheIdentity, s.cfg)
 			releaseRetry()
@@ -396,7 +404,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream request failed")
 			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
-		if account.Platform != PlatformGrok || attempt > 0 || resp.StatusCode != http.StatusBadRequest {
+		if account.Platform != PlatformGrok || recoveredEncryptedContent || !isGrokEncryptedContentRecoveryStatus(resp.StatusCode) {
 			break
 		}
 
@@ -404,9 +412,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		shouldStrip := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) ||
-			requestHasGrokEncryptedReasoning(responsesBody)
-		if !shouldStrip {
+		if !isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
 		}
@@ -419,10 +425,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			break
 		}
 		responsesBody = retryBody
+		recoveredEncryptedContent = true
 		logger.L().Info("openai messages: retrying after stripping invalid Grok encrypted_content",
 			zap.Int64("account_id", account.ID),
 			zap.Bool("cache_identity_present", strings.TrimSpace(grokCacheIdentity) != ""),
-			zap.String("upstream_error_preview", truncateOpenAIWSLogValue(string(respBody), 240)),
 		)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -436,22 +442,16 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		if account.Platform == PlatformGrok {
-			if isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) &&
-				!grokEncryptedContentStripRetried(ctx) {
-				if strippedBody, ok := stripAnthropicThinkingSignatures(body); ok {
-					logger.L().Info("openai messages: stripping thinking signatures for Grok failover retry",
-						zap.Int64("account_id", account.ID),
-					)
-					return s.ForwardAsAnthropic(markGrokEncryptedContentStripRetried(ctx), c, account, strippedBody, promptCacheKey, defaultMappedModel)
-				}
-			}
 			s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-			if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
+			// Request-shape errors are terminal for this Messages attempt. A
+			// decryption rejection has already had its sole local recovery above.
+			if !isGrokEncryptedContentRecoveryStatus(resp.StatusCode) && s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 				return nil, &UpstreamFailoverError{
-					StatusCode:             resp.StatusCode,
-					ResponseBody:           respBody,
-					ResponseHeaders:        resp.Header.Clone(),
-					RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+					StatusCode:                      resp.StatusCode,
+					ResponseBody:                    respBody,
+					ResponseHeaders:                 resp.Header.Clone(),
+					RetryableOnSameAccount:          !recoveredEncryptedContent && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+					SameAccountRetryBudgetExhausted: recoveredEncryptedContent,
 				}
 			}
 			return s.handleAnthropicErrorResponse(resp, c, account)
