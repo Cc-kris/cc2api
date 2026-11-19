@@ -1,0 +1,147 @@
+//go:build unit
+
+package service
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"github.com/stretchr/testify/require"
+)
+
+type batchUsageAccountRepo struct {
+	AccountRepository
+	accounts []*Account
+	loads    [][]int64
+}
+
+func (r *batchUsageAccountRepo) GetByIDs(_ context.Context, ids []int64) ([]*Account, error) {
+	r.loads = append(r.loads, append([]int64(nil), ids...))
+	return r.accounts, nil
+}
+
+type batchUsageWindowRepo struct {
+	UsageLogRepository
+	start             chan int64
+	release           <-chan struct{}
+	mu                sync.Mutex
+	calls             map[int64]int
+	active, maxActive int
+}
+
+func (r *batchUsageWindowRepo) GetAccountWindowStats(ctx context.Context, id int64, _ time.Time) (*usagestats.AccountStats, error) {
+	r.mu.Lock()
+	r.calls[id]++
+	r.active++
+	r.maxActive = max(r.active, r.maxActive)
+	r.mu.Unlock()
+	defer func() { r.mu.Lock(); r.active--; r.mu.Unlock() }()
+	r.start <- id
+	select {
+	case <-r.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if id == 7 {
+		return nil, errors.New("private fixture provider detail")
+	}
+	return &usagestats.AccountStats{Tokens: id}, nil
+}
+
+func TestGetAccountUsageBatchBoundedAndPartial(t *testing.T) {
+	accounts := &batchUsageAccountRepo{}
+	for id := int64(1); id <= 9; id++ {
+		accounts.accounts = append(accounts.accounts, &Account{ID: id, Platform: PlatformOllama})
+	}
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	local := &batchUsageWindowRepo{start: make(chan int64, 10), release: release, calls: make(map[int64]int)}
+	svc := &AccountUsageService{accountRepo: accounts, usageLogRepo: local}
+	type result struct {
+		usage    map[int64]*UsageInfo
+		failures map[int64]string
+		err      error
+	}
+	out := make(chan result, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		usage, failures, err := svc.GetUsageBatch(ctx, []int64{1, 2, 2, 3, 4, 5, 6, 7, 8, 10, 0}, false)
+		out <- result{usage, failures, err}
+	}()
+	for range accountUsageBatchWorkers {
+		select {
+		case <-local.start:
+		case <-ctx.Done():
+			t.Fatal("workers did not start")
+		}
+	}
+	select {
+	case id := <-local.start:
+		t.Fatalf("account %d started without a free slot", id)
+	default:
+	}
+	unblock()
+	var got result
+	select {
+	case got = <-out:
+	case <-ctx.Done():
+		t.Fatal("batch did not finish")
+	}
+	require.NoError(t, got.err)
+	require.Len(t, got.usage, 7)
+	require.EqualValues(t, 2, got.usage[2].FiveHour.WindowStats.Tokens)
+	require.Equal(t, map[int64]string{7: "account usage unavailable", 10: "account not found", 0: "invalid account ID"}, got.failures)
+	require.Equal(t, [][]int64{{1, 2, 3, 4, 5, 6, 7, 8, 10}}, accounts.loads)
+	require.Equal(t, accountUsageBatchWorkers, local.maxActive)
+	require.Equal(t, 1, local.calls[2])
+	require.NotContains(t, local.calls, int64(9))
+	require.NotContains(t, local.calls, int64(10))
+}
+
+func TestGetAccountUsageBatchGrokUsesLoadedAccountWithoutPersisting(t *testing.T) {
+	account := healthyGrokQuotaOAuthAccount(11)
+	// The embedded repo is nil: a redundant GetByID or a usage write fails the test.
+	repo := &batchUsageAccountRepo{accounts: []*Account{account}}
+	usagePercent := 20.0
+	upstream := &grokHybridUpstream{weeklyUsagePercent: &usagePercent}
+	svc := &AccountUsageService{
+		accountRepo:      repo,
+		grokQuotaFetcher: NewGrokQuotaFetcher(),
+		grokQuotaService: NewGrokQuotaService(repo, nil, NewGrokTokenProvider(repo, nil), upstream, nil),
+	}
+	usage, failures, err := svc.GetUsageBatch(context.Background(), []int64{11, 11}, true)
+	require.NoError(t, err)
+	require.Empty(t, failures)
+	require.NotNil(t, usage[11].GrokBilling)
+	require.Equal(t, usagePercent, *usage[11].GrokBilling.UsagePercent)
+	require.Empty(t, account.Extra)
+	require.Equal(t, [][]int64{{11}}, repo.loads)
+	requests, _ := upstream.snapshot()
+	require.Len(t, requests, 2)
+	for _, req := range requests {
+		require.Equal(t, "GET", req.Method)
+		require.True(t, HTTPUpstreamRedirectsDisabled(req.Context()))
+	}
+}
+
+func TestGetAccountUsageBatchLimitAndCancellation(t *testing.T) {
+	repo := &batchUsageAccountRepo{}
+	svc := &AccountUsageService{accountRepo: repo}
+	_, _, err := svc.GetUsageBatch(context.Background(), make([]int64, MaxAccountUsageBatchIDs+1), false)
+	require.ErrorIs(t, err, errAccountUsageBatchLimit)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err = svc.GetUsageBatch(ctx, []int64{1}, false)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, repo.loads)
+	usage, failures, err := svc.GetUsageBatch(context.Background(), nil, false)
+	require.NoError(t, err)
+	require.Equal(t, map[int64]*UsageInfo{}, usage)
+	require.Equal(t, map[int64]string{}, failures)
+}

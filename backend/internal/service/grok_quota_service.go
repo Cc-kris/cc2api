@@ -274,7 +274,20 @@ func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64, re
 	if err != nil {
 		return nil, err
 	}
+	return s.fetchBillingWindows(ctx, account, token, proxyURL, readOnly)
+}
 
+// probeBatchBilling uses the account already selected by the batch lookup. Its
+// evidence is returned to the caller without publishing new scheduler inputs.
+func (s *GrokQuotaService) probeBatchBilling(ctx context.Context, account *Account) (*GrokQuotaProbeResult, error) {
+	probeAccount, token, proxyURL, err := s.prepareLoadedProbe(ctx, account, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.fetchBillingWindows(ctx, probeAccount, token, proxyURL, true)
+}
+
+func (s *GrokQuotaService) fetchBillingWindows(ctx context.Context, account *Account, token, proxyURL string, readOnly bool) (*GrokQuotaProbeResult, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, grokQuotaUpstreamTimeout)
 	defer cancel()
 	type billingResult struct {
@@ -524,6 +537,13 @@ func (s *GrokQuotaService) prepareProbe(ctx context.Context, accountID int64, re
 	account, err := s.loadGrokOAuthAccount(ctx, accountID)
 	if err != nil {
 		return nil, "", "", err
+	}
+	return s.prepareLoadedProbe(ctx, account, readOnly)
+}
+
+func (s *GrokQuotaService) prepareLoadedProbe(ctx context.Context, account *Account, readOnly bool) (*Account, string, string, error) {
+	if s == nil || s.tokenProvider == nil || s.httpUpstream == nil {
+		return nil, "", "", infraerrors.New(http.StatusInternalServerError, "GROK_QUOTA_NOT_CONFIGURED", "grok quota service is not configured")
 	}
 	// Resolving a missing proxy edge must not mutate a shared repository value.
 	probeAccount := *account

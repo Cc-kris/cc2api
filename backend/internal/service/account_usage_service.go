@@ -347,17 +347,27 @@ func (s *AccountUsageService) SetCNBalanceService(balance *CNProviderBalanceServ
 // Setup Token账号: 根据session_window推算5h窗口，7d数据不可用（没有profile scope）
 // API Key账号: 不支持usage查询
 func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, force ...bool) (*UsageInfo, error) {
-	forceProbe := len(force) > 0 && force[0]
-
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("get account failed: %w", err)
 	}
+	return s.getUsageForAccount(ctx, account, len(force) > 0 && force[0], true)
+}
 
+func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *Account, forceProbe, allowRecovery bool) (*UsageInfo, error) {
+	if account == nil {
+		return nil, ErrAccountNotFound
+	}
+	maybeRecover := func() {
+		if allowRecovery {
+			s.tryClearRecoverableAccountError(ctx, account)
+		}
+	}
+	accountID := account.ID
 	if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth {
 		usage, err := s.getOpenAIUsage(ctx, account, forceProbe)
 		if err == nil {
-			s.tryClearRecoverableAccountError(ctx, account)
+			maybeRecover()
 		}
 		return usage, err
 	}
@@ -365,7 +375,7 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 	if account.Platform == PlatformGemini {
 		usage, err := s.getGeminiUsage(ctx, account)
 		if err == nil {
-			s.tryClearRecoverableAccountError(ctx, account)
+			maybeRecover()
 		}
 		return usage, err
 	}
@@ -374,15 +384,15 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 	if account.Platform == PlatformAntigravity {
 		usage, err := s.getAntigravityUsage(ctx, account)
 		if err == nil {
-			s.tryClearRecoverableAccountError(ctx, account)
+			maybeRecover()
 		}
 		return usage, err
 	}
 
 	if account.Platform == PlatformGrok {
-		usage, err := s.getGrokUsage(ctx, account, forceProbe)
+		usage, err := s.getGrokUsageWithBilling(ctx, account, forceProbe, !allowRecovery)
 		if err == nil && usage != nil && usage.Error == "" {
-			s.tryClearRecoverableAccountError(ctx, account)
+			maybeRecover()
 		}
 		return usage, err
 	}
@@ -394,9 +404,9 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 		var snapshot *CNProviderQuotaSnapshot
 		var err error
 		if s.cnBalanceService != nil {
-			_, snapshot, err = s.cnBalanceService.GetBalance(ctx, account, len(force) > 0 && force[0])
+			_, snapshot, err = s.cnBalanceService.GetBalance(ctx, account, forceProbe)
 		} else {
-			snapshot, err = s.cnQuotaService.GetSnapshot(ctx, account, len(force) > 0 && force[0])
+			snapshot, err = s.cnQuotaService.GetSnapshot(ctx, account, forceProbe)
 		}
 		if snapshot == nil {
 			return &UsageInfo{Source: "failed", Error: "quota snapshot unavailable"}, err
@@ -494,7 +504,7 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 		// 5. 将主动查询结果同步到被动缓存，下次 passive 加载即为最新值
 		s.syncActiveToPassive(ctx, account.ID, usage)
 
-		s.tryClearRecoverableAccountError(ctx, account)
+		maybeRecover()
 		return usage, nil
 	}
 
@@ -1026,13 +1036,23 @@ func enrichUsageWithAccountError(info *UsageInfo, account *Account) {
 // addWindowStats 为 usage 数据添加窗口期统计
 // 使用独立缓存（1 分钟），与 API 缓存分离
 func (s *AccountUsageService) getGrokUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
+	return s.getGrokUsageWithBilling(ctx, account, force, false)
+}
+
+func (s *AccountUsageService) getGrokUsageWithBilling(ctx context.Context, account *Account, force, bulk bool) (*UsageInfo, error) {
 	if s.grokQuotaFetcher == nil {
 		now := time.Now()
 		return &UsageInfo{UpdatedAt: &now}, nil
 	}
 	var billingProbeResult *GrokQuotaProbeResult
 	if account != nil && account.IsGrokOAuth() && s.grokQuotaService != nil && (force || grokBillingSnapshotNeedsRefresh(account, time.Now())) && s.shouldProbeGrokBilling(account.ID, time.Now(), force) {
-		result, err := s.grokQuotaService.ProbeBilling(ctx, account.ID)
+		var result *GrokQuotaProbeResult
+		var err error
+		if bulk {
+			result, err = s.grokQuotaService.probeBatchBilling(ctx, account)
+		} else {
+			result, err = s.grokQuotaService.ProbeBilling(ctx, account.ID)
+		}
 		if err == nil && result != nil && result.Billing != nil {
 			billingProbeResult = result
 			mergeAccountExtra(account, map[string]any{grokBillingExtraKey: result.Billing})
