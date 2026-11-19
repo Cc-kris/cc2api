@@ -40,24 +40,25 @@ func TestOpenAICompactFallbackRejectsIneligibleTarget(t *testing.T) {
 	const requested = "gpt-5.4"
 	body := []byte(`{"model":"gpt-5.4","service_tier":"priority","input":[{"type":"compaction_trigger"}]}`)
 	failure := []byte(`{"error":{"code":"model_not_found"}}`)
-	s := newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{
-		Rules: []OpenAIFastPolicyRule{{
-			ServiceTier: OpenAIFastTierPriority, Scope: BetaPolicyScopeAll,
-			Action: BetaPolicyActionPass, ModelWhitelist: []string{requested, "gpt-5.4-eligible"},
-			FallbackAction: BetaPolicyActionBlock,
-		}},
-	})
 	for _, tc := range []struct {
-		name, platform, typ, model string
-		want                       bool
+		name, platform, typ, model, tierAction string
+		want                                   bool
 	}{
-		{"eligible", PlatformOpenAI, AccountTypeAPIKey, "gpt-5.4-eligible", true},
-		{"policy blocked", PlatformOpenAI, AccountTypeAPIKey, "not-allowed", false},
-		{"retired subscription model", PlatformOpenAI, AccountTypeOAuth, "gpt-5.5", false},
-		{"other platform", PlatformGrok, AccountTypeAPIKey, "gpt-5.4-eligible", false},
-		{"not an image route", PlatformOpenAI, AccountTypeAPIKey, "gpt-image-2", false},
+		{"eligible", PlatformOpenAI, AccountTypeAPIKey, "gpt-5.4-eligible", BetaPolicyActionBlock, true},
+		{"policy blocked", PlatformOpenAI, AccountTypeAPIKey, "not-allowed", BetaPolicyActionBlock, false},
+		{"policy would strip tier", PlatformOpenAI, AccountTypeAPIKey, "not-allowed", BetaPolicyActionFilter, false},
+		{"retired subscription model", PlatformOpenAI, AccountTypeOAuth, "gpt-5.5", BetaPolicyActionPass, false},
+		{"other platform", PlatformGrok, AccountTypeAPIKey, "gpt-5.4-eligible", BetaPolicyActionPass, false},
+		{"not an image route", PlatformOpenAI, AccountTypeAPIKey, "gpt-image-2", BetaPolicyActionPass, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			s := newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{
+				Rules: []OpenAIFastPolicyRule{{
+					ServiceTier: OpenAIFastTierPriority, Scope: BetaPolicyScopeAll,
+					Action: BetaPolicyActionPass, ModelWhitelist: []string{requested, "gpt-5.4-eligible"},
+					FallbackAction: tc.tierAction,
+				}},
+			})
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			account := &Account{Platform: tc.platform, Type: tc.typ, Credentials: map[string]any{
@@ -72,6 +73,131 @@ func TestOpenAICompactFallbackRejectsIneligibleTarget(t *testing.T) {
 				require.Nil(t, retry)
 			}
 		})
+	}
+}
+
+func TestOpenAICompactFallbackChannelRestriction(t *testing.T) {
+	const requested = "gpt-5.4"
+	const fallback = "gpt-5.4-compact-fixture"
+	body := []byte(`{"model":"` + requested + `","input":[{"type":"compaction_trigger"}]}`)
+	failure := []byte(`{"error":{"code":"model_not_found"}}`)
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{
+		"compact_model_mapping": map[string]any{requested: fallback},
+	}}
+	for _, tc := range []struct {
+		name, source string
+		pricedModels []string
+		wantRetry    bool
+	}{
+		{"upstream-priced fallback is restricted", BillingModelSourceUpstream, []string{requested}, false},
+		{"upstream-priced fallback is allowed", BillingModelSourceUpstream, []string{requested, fallback}, true},
+		{"requested-priced model remains allowed", BillingModelSourceRequested, []string{requested}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const groupID = int64(52)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			id := groupID
+			c.Set("api_key", &APIKey{GroupID: &id})
+			s := &OpenAIGatewayService{channelService: newOpenAIImageGenerationControlChannelService(groupID, &Channel{
+				ID:                 1,
+				Status:             StatusActive,
+				RestrictModels:     true,
+				BillingModelSource: tc.source,
+				ModelPricing:       []ChannelModelPricing{{Platform: PlatformOpenAI, Models: tc.pricedModels}},
+			})}
+			retry, model := s.prepareOpenAICompactFallbackRetry(c.Request.Context(), c, account, requested, body, http.StatusBadRequest, failure, false)
+			if tc.wantRetry {
+				require.Equal(t, fallback, model)
+				require.Equal(t, fallback, gjson.GetBytes(retry, "model").String())
+			} else {
+				require.Empty(t, model)
+				require.Nil(t, retry)
+			}
+		})
+	}
+}
+
+func TestOpenAICompactFallbackWithRejectedFieldRecovery(t *testing.T) {
+	const requested = "gpt-5.4"
+	const fallback = "gpt-5.4-compact-fixture"
+	const payload = `{"model":"` + requested + `","stream":false,"input":[{"type":"compaction_trigger"}],"max_output_tokens":123}`
+	const rejection = `{"error":{"code":"unknown_parameter","param":"max_output_tokens","message":"Unknown parameter: max_output_tokens"}}`
+	const compact = "event: response.failed\ndata: " + `{"type":"response.failed","response":{"status":"failed","model":"failed-model","error":{"code":"context_length_exceeded"},"usage":{"input_tokens":999,"output_tokens":999}}}` + "\n\n"
+	const success = `{"id":"resp_final","status":"completed","model":"` + fallback + `","output":[],"usage":{"input_tokens":23,"output_tokens":4}}`
+	type attempt struct {
+		id, payload, contentType string
+		status                   int
+	}
+	const jsonType = "application/json"
+	const eventType = "text/event-stream"
+	repairAttempt := attempt{"rid_repair", rejection, jsonType, http.StatusBadRequest}
+	compactAttempt := attempt{"rid_compact", compact, eventType, http.StatusOK}
+	finalAttempt := attempt{"rid_final", success, jsonType, http.StatusOK}
+	for _, passthrough := range []bool{false, true} {
+		for _, compactFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("passthrough=%t/compact_first=%t", passthrough, compactFirst), func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				MarkOpenAINativeCompactionV2(c)
+				account := &Account{
+					ID: 52, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 2,
+					Credentials: map[string]any{"api_key": "synthetic-not-a-credential", "compact_model_mapping": map[string]any{requested: fallback}},
+					Extra:       map[string]any{"openai_passthrough": passthrough},
+				}
+				attempts := []attempt{repairAttempt, compactAttempt, finalAttempt}
+				if compactFirst {
+					attempts[0], attempts[1] = attempts[1], attempts[0]
+				}
+				bodies := make([]*compactFallbackFixtureBody, len(attempts))
+				upstream := &compactFallbackFixtureUpstream{}
+				for i, a := range attempts {
+					bodies[i] = &compactFallbackFixtureBody{Reader: strings.NewReader(a.payload)}
+					upstream.responses = append(upstream.responses, &http.Response{StatusCode: a.status,
+						Header: http.Header{"Content-Type": {a.contentType}, "X-Request-Id": {a.id}}, Body: bodies[i]})
+				}
+				upstream.beforeAttempt = func(n int, req *http.Request, _ string, id int64, concurrency int) {
+					require.Less(t, n, len(attempts))
+					require.Equal(t, account.ID, id)
+					require.Equal(t, account.Concurrency, concurrency)
+					require.NoError(t, req.Context().Err())
+					if n > 0 {
+						require.Equal(t, 1, bodies[n-1].closed)
+					}
+				}
+				s := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				result, err := s.Forward(c.Request.Context(), c, account, []byte(payload))
+				require.NoError(t, err)
+				require.Len(t, upstream.bodies, 3)
+				require.Equal(t, 1, bodies[2].closed)
+				for i, wire := range upstream.bodies {
+					require.True(t, HasCompactionTriggerInInput(wire))
+					wantModel := requested
+					wantTokenField := i == 0 || (i == 1 && compactFirst)
+					if i == 2 || (i == 1 && compactFirst) {
+						wantModel = fallback
+					}
+					require.Equal(t, wantModel, gjson.GetBytes(wire, "model").String())
+					require.Equal(t, wantTokenField, gjson.GetBytes(wire, "max_output_tokens").Exists())
+				}
+				v, ok := c.Get(OpsUpstreamErrorsKey)
+				require.True(t, ok)
+				events := v.([]*OpsUpstreamErrorEvent)
+				require.Len(t, events, 1, "only the Compact failure is attributed by the fallback")
+				require.Equal(t, "compact_model_fallback", events[0].Reason)
+				require.Equal(t, "rid_compact", events[0].UpstreamRequestID)
+				require.Equal(t, "rid_final", result.RequestID)
+				require.Equal(t, "rid_final", ObservedUpstreamResponseHeaders(c).Get("X-Request-Id"))
+				require.Equal(t, fallback, ObservedUpstreamResponseModel(c))
+				require.Equal(t, requested, result.Model)
+				require.Equal(t, fallback, result.UpstreamModel)
+				require.Equal(t, 23, result.Usage.InputTokens)
+				require.Equal(t, 4, result.Usage.OutputTokens)
+				require.Equal(t, "resp_final", gjson.GetBytes(rec.Body.Bytes(), "id").String())
+				require.Equal(t, requested, gjson.GetBytes(rec.Body.Bytes(), "model").String())
+			})
+		}
 	}
 }
 
