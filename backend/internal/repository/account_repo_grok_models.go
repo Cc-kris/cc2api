@@ -11,10 +11,15 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-// mergeManagedCatalogExtra keeps catalog fields out of generic writes. For a
-// full Extra replacement, current must come from the row locked for update.
+var accountManagedExtraKeys = [...]string{
+	service.GrokObservedModelsExtraKey, service.UpstreamModelMetadataExtraKey,
+	service.GrokQuotaObservationExtraKey, service.GrokBillingSnapshotExtraKey,
+}
+
+// mergeManagedCatalogExtra keeps managed observations out of general writes.
+// For full Extra replacement, current must come from the row locked for update.
 func mergeManagedCatalogExtra(incoming, current map[string]any) map[string]any {
-	for _, key := range []string{service.GrokObservedModelsExtraKey, service.UpstreamModelMetadataExtraKey} {
+	for _, key := range accountManagedExtraKeys {
 		_, supplied := incoming[key]
 		_, saved := current[key]
 		if !supplied && !saved {
@@ -24,7 +29,7 @@ func mergeManagedCatalogExtra(incoming, current map[string]any) map[string]any {
 		if extra == nil {
 			extra = make(map[string]any, 2)
 		}
-		for _, owned := range []string{service.GrokObservedModelsExtraKey, service.UpstreamModelMetadataExtraKey} {
+		for _, owned := range accountManagedExtraKeys {
 			delete(extra, owned)
 			if value, ok := current[owned]; ok {
 				extra[owned] = value

@@ -33,7 +33,17 @@ func (f *GrokQuotaFetcher) BuildUsageInfo(account *Account) *UsageInfo {
 
 	billing, _ := grokBillingSnapshotFromExtra(account.Extra)
 	snapshot, err := grokQuotaSnapshotFromExtra(account.Extra)
-	activeProbeClearsForbidden := newerSuccessfulGrokActiveProbeClearsBillingForbidden(billing, snapshot)
+	state, ordered := grokQuotaObservationFromExtra(account.Extra)
+	if ordered {
+		// Passive headers can convey a denial, but never successful recovery.
+		if denial := grokQuotaDenial(snapshot); denial != "" && snapshot.ObservationSource != "active_probe" {
+			if observedAt, ok := grokQuotaObservationTime(snapshot); ok {
+				state.recordDenial(observedAt, denial)
+			}
+		}
+		defer state.applyUsage(usage)
+	}
+	activeProbeClearsForbidden := !ordered && newerSuccessfulGrokActiveProbeClearsBillingForbidden(billing, snapshot)
 	if billing != nil {
 		usage.GrokBilling = billing
 		if billing.Plan != "" {

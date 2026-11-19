@@ -60,6 +60,18 @@ func (r *grokQuotaAccountRepo) UpdateExtra(_ context.Context, id int64, updates 
 	return nil
 }
 
+func (r *grokQuotaAccountRepo) RecordGrokQuotaProbeObservation(ctx context.Context, id int64, observation GrokQuotaProbeObservation) (bool, error) {
+	var extra map[string]any
+	if r.mockAccountRepoForPlatform != nil && r.accountsByID[id] != nil {
+		extra = r.accountsByID[id].Extra
+	}
+	patch := MergeGrokQuotaProbeObservation(extra, observation)
+	if len(patch) == 0 {
+		return false, nil
+	}
+	return true, r.UpdateExtra(ctx, id, patch)
+}
+
 func (r *grokQuotaAccountRepo) SetRateLimited(_ context.Context, id int64, resetAt time.Time) error {
 	r.rateLimitedCalls++
 	r.lastRateLimitedID = id

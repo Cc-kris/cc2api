@@ -23,7 +23,7 @@ const (
 	grokQuotaUpstreamTimeout = 20 * time.Second
 	grokQuotaProbeInput      = "hi"
 	grokQuotaDefaultModel    = grokDefaultResponsesModel
-	grokBillingExtraKey      = "grok_billing_snapshot"
+	grokBillingExtraKey      = GrokBillingSnapshotExtraKey
 	grokBillingMaxAttempts   = 2
 	grokBillingRetryDelay    = 100 * time.Millisecond
 )
@@ -156,6 +156,7 @@ func (s *GrokQuotaService) ProbeUsage(ctx context.Context, accountID int64) (*Gr
 }
 
 func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64, readOnly bool) (*GrokQuotaProbeResult, error) {
+	started := time.Now()
 	account, token, proxyURL, err := s.prepareProbe(ctx, accountID, readOnly)
 	if err != nil {
 		return nil, err
@@ -202,10 +203,10 @@ func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64, read
 	}
 	persisted := false
 	if !readOnly {
-		persisted = s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{grokQuotaSnapshotExtraKey: snapshot}) == nil
+		persisted = s.recordQuotaObservation(ctx, account.ID, GrokQuotaProbeObservation{StartedAt: started, Active: snapshot})
 		if limited {
 			persistGrokRateLimit(ctx, s.accountRepo, account, resetAt)
-		} else if isSuccessfulGrokRateLimitRecovery(account, snapshot) {
+		} else if persisted && snapshot.StatusCode == http.StatusOK && grokQuotaDenial(snapshot) == "" && isSuccessfulGrokRateLimitRecovery(account, snapshot) {
 			clearGrokRateLimitAfterRecovery(ctx, s.accountRepo, account)
 		}
 	}
@@ -287,7 +288,20 @@ func (s *GrokQuotaService) probeBatchBilling(ctx context.Context, account *Accou
 	return s.fetchBillingWindows(ctx, probeAccount, token, proxyURL, true)
 }
 
+func (s *GrokQuotaService) recordQuotaObservation(ctx context.Context, id int64, observation GrokQuotaProbeObservation) bool {
+	repo, ok := s.accountRepo.(grokQuotaObservationRepository)
+	if !ok {
+		return false
+	}
+	applied, err := repo.RecordGrokQuotaProbeObservation(ctx, id, observation)
+	if err != nil {
+		slog.Warn("grok_quota_observation_not_saved", "account_id", id)
+	}
+	return applied && err == nil
+}
+
 func (s *GrokQuotaService) fetchBillingWindows(ctx context.Context, account *Account, token, proxyURL string, readOnly bool) (*GrokQuotaProbeResult, error) {
+	started := time.Now()
 	probeCtx, cancel := context.WithTimeout(ctx, grokQuotaUpstreamTimeout)
 	defer cancel()
 	type billingResult struct {
@@ -321,9 +335,7 @@ func (s *GrokQuotaService) fetchBillingWindows(ctx context.Context, account *Acc
 		billing.MonthlyStatusCode = monthly.status
 		if !readOnly {
 			billing = xai.StampBillingSummary(billing, preferBillingObservationStatus(weekly.status, monthly.status), "billing_probe")
-			if persistErr := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{grokBillingExtraKey: billing}); persistErr != nil {
-				slog.Warn("grok_billing_failure_persist_failed", "account_id", account.ID, "error", persistErr)
-			}
+			s.recordQuotaObservation(ctx, account.ID, GrokQuotaProbeObservation{StartedAt: started, Billing: billing})
 		}
 		return nil, probeErr
 	}
@@ -334,11 +346,7 @@ func (s *GrokQuotaService) fetchBillingWindows(ctx context.Context, account *Acc
 	billing = xai.StampBillingSummary(billing, statusCode, "billing_probe")
 	persisted := false
 	if !readOnly {
-		persistErr := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{grokBillingExtraKey: billing})
-		persisted = persistErr == nil
-		if persistErr != nil {
-			slog.Warn("grok_billing_persist_failed", "account_id", account.ID, "error", persistErr)
-		}
+		persisted = s.recordQuotaObservation(ctx, account.ID, GrokQuotaProbeObservation{StartedAt: started, Billing: billing})
 	}
 	now := time.Now().UTC()
 	localUsage24h, localUsage7d, localUsageMonthly := grokLocalUsageForQuota(ctx, s.usageLogRepo, account.ID, billing, now)
