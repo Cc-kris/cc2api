@@ -65,7 +65,8 @@ func TestV06AC146AntigravityCompatHandler(t *testing.T) {
 				// Static synthetic token only: no OAuth service, token refresh, or project lookup.
 				provider := service.NewAntigravityTokenProvider(nil, nil, nil)
 				upstream := &ac146AntigravityUpstream{streamBillingUpstream: h.upstream}
-				h.handler.antigravityGatewayService = service.NewAntigravityGatewayService(nil, nil, nil, provider, nil, upstream, nil, nil)
+				settings := service.NewSettingService(nil, nil)
+				h.handler.antigravityGatewayService = service.NewAntigravityGatewayService(nil, nil, nil, provider, nil, upstream, settings, nil)
 
 				w := serve(h.handler, h.apiKey, `{"model":"`+model+`","stream":false,`+tc.input+`}`)
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
