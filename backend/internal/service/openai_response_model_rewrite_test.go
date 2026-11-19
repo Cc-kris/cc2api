@@ -54,14 +54,14 @@ func TestMappedResponseModelForwarding(t *testing.T) {
 				name += "/passthrough"
 			}
 			t.Run(name, func(t *testing.T) {
-				payload := `{"model":"` + returned + `","choices":[{"delta":{"content":"keep alias","tool_calls":[{"function":{"arguments":"{\"model\":\"alias\"}"}}]}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`
+				const payload = `{"id":"resp_alias_fixture","object":"response","model":"` + returned + `","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"keep alias"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`
 				contentType := "application/json"
 				body := payload
 				if kind == "stream" {
 					contentType = "text/event-stream"
-					body = "data: " + payload + "\n\ndata: [DONE]\n\n"
+					body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"keep alias\"}\n\n" +
+						"data: {\"type\":\"response.completed\",\"response\":" + payload + "}\n\n"
 				}
-				want := strings.Replace(payload, `"model":"`+returned+`"`, `"model":"`+publicName+`"`, 1)
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
@@ -80,11 +80,53 @@ func TestMappedResponseModelForwarding(t *testing.T) {
 					_, err = svc.handleStreamingResponse(context.Background(), resp, c, account, time.Now(), publicName, mapped)
 				}
 				require.NoError(t, err)
-				require.Contains(t, rec.Body.String(), want)
+				require.Contains(t, rec.Body.String(), `"model":"`+publicName+`"`)
+				require.Contains(t, rec.Body.String(), "keep alias")
 				require.Equal(t, contentType, rec.Header().Get("Content-Type"))
 				require.Equal(t, returned, ObservedUpstreamResponseModel(c))
 				require.NotContains(t, rec.Body.String(), returned)
 			})
 		}
+	}
+}
+
+func TestMappedResponseModelRawChatPreservesAudit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const returned = "provider-returned-alias"
+	const mapped = "provider-mapped-name"
+	const publicName = "chat-public-name"
+	const buffered = `{"id":"chat_alias_fixture","object":"chat.completion","model":"` + returned + `","choices":[{"index":0,"message":{"role":"assistant","content":"Synthetic reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`
+	const chunk = `{"id":"chat_alias_fixture","object":"chat.completion.chunk","model":"` + returned + `","choices":[{"index":0,"delta":{"content":"Synthetic reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`
+	for _, stream := range []bool{false, true} {
+		name, body, contentType := "buffered", buffered, "application/json"
+		if stream {
+			name, body, contentType = "streaming", "data: "+chunk+"\n\ndata: [DONE]\n\n", "text/event-stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body))}
+			svc := &OpenAIGatewayService{}
+			account := &Account{ID: 1, Platform: PlatformOpenAI}
+			var result *OpenAIForwardResult
+			var err error
+			if stream {
+				result, err = svc.streamRawChatCompletions(c, resp, account, publicName, mapped, mapped, nil, nil, time.Now())
+			} else {
+				result, err = svc.bufferRawChatCompletions(c, resp, account, publicName, mapped, mapped, nil, nil, time.Now())
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Contains(t, rec.Body.String(), `"model":"`+publicName+`"`)
+			require.Contains(t, rec.Body.String(), "Synthetic reply")
+			require.Equal(t, returned, ObservedUpstreamResponseModel(c))
+			require.Equal(t, mapped, result.UpstreamModel)
+			require.Equal(t, 5, result.Usage.InputTokens)
+			require.Equal(t, 2, result.Usage.OutputTokens)
+			if !stream {
+				require.Equal(t, buffered, string(result.UpstreamBillingPayload))
+			}
+		})
 	}
 }

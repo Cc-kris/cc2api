@@ -430,7 +430,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						usage = *u
 					}
 				}
-				tierObserver.ObservePayload([]byte(payload), gjson.Get(payload, "type").String())
+				eventType := gjson.Get(payload, "type").String()
+				tierObserver.ObservePayload([]byte(payload), eventType)
+				if originalModel != upstreamModel && strings.Contains(payload, `"model"`) {
+					observeOpenAIResponseModel(c, []byte(payload), eventType)
+				}
 				if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
@@ -439,7 +443,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		refusalDetector.ObserveSSELine(line)
 
-		writeLine(line)
+		writeLine(s.replaceModelInSSELine(line, upstreamModel, originalModel))
 		if line == "" {
 			if !clientDisconnected && clientOutputStarted {
 				c.Writer.Flush()
@@ -594,8 +598,15 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	} else {
 		c.Writer.Header().Set("Content-Type", "application/json")
 	}
+	if originalModel != upstreamModel {
+		observeOpenAIResponseBody(c, respBody)
+	}
+	clientBody := s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
+	if len(clientBody) != len(respBody) {
+		c.Writer.Header().Del("Content-Length")
+	}
 	c.Writer.WriteHeader(http.StatusOK)
-	_, _ = c.Writer.Write(respBody)
+	_, _ = c.Writer.Write(clientBody)
 
 	var tierObserver openAIResponseServiceTierObserver
 	tierObserver.ObservePayload(respBody, gjson.GetBytes(respBody, "type").String())
