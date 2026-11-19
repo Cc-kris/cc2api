@@ -894,6 +894,8 @@ func TestAPIContracts(t *testing.T) {
 					"openai_codex_client_version":        "",
 					"openai_codex_client_version_synced": "",
 					"openai_codex_version_auto_sync_enabled": true,
+					"grok_default_text_model": "grok-4.6",
+					"grok_cross_client_model_map_enabled": false,
 					"openai_fast_policy_settings": {
 						"rules": []
 					},
@@ -1175,6 +1177,8 @@ func TestAPIContracts(t *testing.T) {
 					"openai_codex_client_version":        "",
 					"openai_codex_client_version_synced": "",
 					"openai_codex_version_auto_sync_enabled": true,
+					"grok_default_text_model": "grok-4.6",
+					"grok_cross_client_model_map_enabled": false,
 					"openai_fast_policy_settings": {
 						"rules": []
 					},

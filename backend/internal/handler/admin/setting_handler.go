@@ -283,6 +283,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		OpenAICodexClientVersion:                settings.OpenAICodexClientVersion,
 		OpenAICodexClientVersionSynced:          settings.OpenAICodexClientVersionSynced,
 		OpenAICodexVersionAutoSyncEnabled:       settings.OpenAICodexVersionAutoSyncEnabled,
+		GrokDefaultTextModel:                    settings.GrokDefaultTextModel,
+		GrokCrossClientModelMapEnabled:          settings.GrokCrossClientModelMapEnabled,
 		ClaudeCodeClientVersion:                 settings.ClaudeCodeClientVersion,
 		ClaudeCodeClientVersionSynced:           settings.ClaudeCodeClientVersionSynced,
 		ClaudeCodeVersionAutoSyncEnabled:        settings.ClaudeCodeVersionAutoSyncEnabled,
@@ -640,6 +642,8 @@ type UpdateSettingsRequest struct {
 	AntigravityUserAgentVersion            *string `json:"antigravity_user_agent_version"`
 	OpenAICodexUserAgent                   *string `json:"openai_codex_user_agent"`
 	OpenAICodexClientVersion               *string `json:"openai_codex_client_version"`
+	GrokDefaultTextModel                   *string `json:"grok_default_text_model"`
+	GrokCrossClientModelMapEnabled         *bool   `json:"grok_cross_client_model_map_enabled"`
 	OpenAICodexVersionAutoSyncEnabled      *bool   `json:"openai_codex_version_auto_sync_enabled"`
 	ClaudeCodeClientVersion                *string `json:"claude_code_client_version"`
 	ClaudeCodeVersionAutoSyncEnabled       *bool   `json:"claude_code_version_auto_sync_enabled"`
@@ -1876,6 +1880,18 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}(),
 		// 同步值由自动同步任务独占写入，面板保存时原样带回，避免被清空。
 		OpenAICodexClientVersionSynced: previousSettings.OpenAICodexClientVersionSynced,
+		GrokDefaultTextModel: func() string {
+			if req.GrokDefaultTextModel != nil {
+				return *req.GrokDefaultTextModel
+			}
+			return previousSettings.GrokDefaultTextModel
+		}(),
+		GrokCrossClientModelMapEnabled: func() bool {
+			if req.GrokCrossClientModelMapEnabled != nil {
+				return *req.GrokCrossClientModelMapEnabled
+			}
+			return previousSettings.GrokCrossClientModelMapEnabled
+		}(),
 		OpenAICodexVersionAutoSyncEnabled: func() bool {
 			if req.OpenAICodexVersionAutoSyncEnabled != nil {
 				return *req.OpenAICodexVersionAutoSyncEnabled
@@ -2364,6 +2380,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		OpenAICodexClientVersion:                updatedSettings.OpenAICodexClientVersion,
 		OpenAICodexClientVersionSynced:          updatedSettings.OpenAICodexClientVersionSynced,
 		OpenAICodexVersionAutoSyncEnabled:       updatedSettings.OpenAICodexVersionAutoSyncEnabled,
+		GrokDefaultTextModel:                    updatedSettings.GrokDefaultTextModel,
+		GrokCrossClientModelMapEnabled:          updatedSettings.GrokCrossClientModelMapEnabled,
 		ClaudeCodeClientVersion:                 updatedSettings.ClaudeCodeClientVersion,
 		ClaudeCodeClientVersionSynced:           updatedSettings.ClaudeCodeClientVersionSynced,
 		ClaudeCodeVersionAutoSyncEnabled:        updatedSettings.ClaudeCodeVersionAutoSyncEnabled,
@@ -2881,6 +2899,12 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.OpenAICodexClientVersion != after.OpenAICodexClientVersion {
 		changed = append(changed, "openai_codex_client_version")
+	}
+	if before.GrokDefaultTextModel != after.GrokDefaultTextModel {
+		changed = append(changed, "grok_default_text_model")
+	}
+	if before.GrokCrossClientModelMapEnabled != after.GrokCrossClientModelMapEnabled {
+		changed = append(changed, "grok_cross_client_model_map_enabled")
 	}
 	if before.OpenAICodexVersionAutoSyncEnabled != after.OpenAICodexVersionAutoSyncEnabled {
 		changed = append(changed, "openai_codex_version_auto_sync_enabled")

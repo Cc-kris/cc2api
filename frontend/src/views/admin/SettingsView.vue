@@ -4062,6 +4062,46 @@
                 />
               </div>
 
+              <fieldset class="space-y-3 rounded-lg border border-gray-200 p-4 dark:border-dark-600">
+                <legend class="text-sm font-medium">
+                  {{ t('admin.settings.gatewayForwarding.grokModelMappingTitle') }}
+                </legend>
+                <label for="grok-cross-client-model-map" class="flex min-h-11 cursor-pointer items-center gap-3 text-sm font-medium">
+                  <input
+                    id="grok-cross-client-model-map"
+                    v-model="form.grok_cross_client_model_map_enabled"
+                    name="grok_cross_client_model_map_enabled"
+                    type="checkbox"
+                    role="switch"
+                    v-bind="{ switch: '' }"
+                    aria-describedby="grok-cross-client-model-map-hint"
+                    class="h-4 w-4 shrink-0 accent-primary-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-600"
+                  />
+                  {{ t('admin.settings.gatewayForwarding.grokCrossClientModelMapping') }}
+                </label>
+                <p id="grok-cross-client-model-map-hint" class="text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.gatewayForwarding.grokCrossClientModelMappingHint') }}
+                </p>
+                <div>
+                  <label for="grok-default-text-model" class="mb-1 block text-sm font-medium">
+                    {{ t('admin.settings.gatewayForwarding.grokDefaultTextModel') }}
+                  </label>
+                  <input
+                    id="grok-default-text-model"
+                    v-model="form.grok_default_text_model"
+                    name="grok_default_text_model"
+                    type="text"
+                    spellcheck="false"
+                    aria-describedby="grok-default-text-model-hint"
+                    class="input w-full font-mono text-sm"
+                    placeholder="grok-4.6"
+                  />
+                  <p id="grok-default-text-model-hint" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.settings.gatewayForwarding.grokDefaultTextModelHint') }}
+                  </p>
+                </div>
+              </fieldset>
+
               <!-- Claude Code 客户端版本号 -->
               <div>
                 <label
@@ -7885,6 +7925,8 @@ const form = reactive<SettingsForm>({
   // 只读展示：自动同步任务写入的官方最新稳定版，不参与提交
   openai_codex_client_version_synced: "",
   openai_codex_version_auto_sync_enabled: true,
+  grok_default_text_model: "",
+  grok_cross_client_model_map_enabled: false,
   claude_code_client_version: "",
   // 只读展示：自动同步任务写入的官方最新版本，不参与提交
   claude_code_client_version_synced: "",
@@ -9249,6 +9291,8 @@ async function saveSettings() {
         form.openai_codex_client_version?.trim() || "",
       openai_codex_version_auto_sync_enabled:
         form.openai_codex_version_auto_sync_enabled,
+      grok_default_text_model: form.grok_default_text_model.trim(),
+      grok_cross_client_model_map_enabled: form.grok_cross_client_model_map_enabled,
       claude_code_client_version: form.claude_code_client_version?.trim() || "",
       claude_code_version_auto_sync_enabled:
         form.claude_code_version_auto_sync_enabled,

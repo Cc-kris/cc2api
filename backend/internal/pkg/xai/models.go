@@ -5,37 +5,55 @@ import (
 	"sync/atomic"
 )
 
-// runtimeMappingOpts holds operator-configured defaults applied when Grok
-// accounts leave credentials.model_mapping empty. Updated from settings.
-var runtimeMappingOpts atomic.Value // ModelMappingOptions
-var runtimeMappingVersion atomic.Uint64
-
-func init() {
-	runtimeMappingOpts.Store(ModelMappingOptions{})
-	runtimeMappingVersion.Store(1)
+// Capture the policy and its generation together so account caches are never
+// tagged with the generation of a different policy.
+type runtimeModelMappingSnapshot struct {
+	options    ModelMappingOptions
+	generation uint64
 }
 
-// SetRuntimeModelMappingOptions updates process-wide defaults used by
-// DefaultModelMapping (e.g. after settings load). Safe for concurrent use.
+var runtimeModelMapping atomic.Pointer[runtimeModelMappingSnapshot]
+
+// SetRuntimeModelMappingOptions publishes new process-wide defaults. An
+// unchanged policy keeps the existing generation and account caches valid.
 func SetRuntimeModelMappingOptions(opts ModelMappingOptions) {
-	runtimeMappingOpts.Store(opts)
-	runtimeMappingVersion.Add(1)
-}
-
-// RuntimeModelMappingVersion changes whenever runtime mapping options change.
-// Account-level caches include it so settings updates take effect without a restart.
-func RuntimeModelMappingVersion() uint64 {
-	return runtimeMappingVersion.Load()
-}
-
-// RuntimeModelMappingOptions returns the last options set via SetRuntimeModelMappingOptions.
-func RuntimeModelMappingOptions() ModelMappingOptions {
-	if v := runtimeMappingOpts.Load(); v != nil {
-		if opts, ok := v.(ModelMappingOptions); ok {
-			return opts
+	opts.DefaultText = opts.defaultText()
+	for {
+		old := runtimeModelMapping.Load()
+		if old != nil && old.options == opts {
+			return
+		}
+		if old == nil && opts == (ModelMappingOptions{DefaultText: DefaultTextModel}) {
+			return
+		}
+		generation := uint64(1)
+		if old != nil {
+			generation = old.generation + 1
+		}
+		next := &runtimeModelMappingSnapshot{options: opts, generation: generation}
+		if runtimeModelMapping.CompareAndSwap(old, next) {
+			return
 		}
 	}
-	return ModelMappingOptions{}
+}
+
+// RuntimeModelMappingState returns a generation and its matching policy in
+// one atomic load. Account mapping cache entries must derive from this pair.
+func RuntimeModelMappingState() (ModelMappingOptions, uint64) {
+	if snapshot := runtimeModelMapping.Load(); snapshot != nil {
+		return snapshot.options, snapshot.generation
+	}
+	return ModelMappingOptions{DefaultText: DefaultTextModel}, 0
+}
+
+func RuntimeModelMappingVersion() uint64 {
+	_, generation := RuntimeModelMappingState()
+	return generation
+}
+
+func RuntimeModelMappingOptions() ModelMappingOptions {
+	options, _ := RuntimeModelMappingState()
+	return options
 }
 
 // Model describes an xAI model in OpenAI-compatible /models shape.

@@ -80,6 +80,7 @@ type Account struct {
 	modelMappingCacheRawPtr         uintptr
 	modelMappingCacheRawLen         int
 	modelMappingCacheRawSig         uint64
+	modelMappingCacheRuntimeVersion uint64
 	modelMappingCacheShared         bool
 
 	// header_overrides hot-path cache.
@@ -545,6 +546,11 @@ func (a *Account) GetModelMapping() map[string]string {
 }
 
 func (a *Account) getModelMappingLocked() map[string]string {
+	var runtimeOptions xai.ModelMappingOptions
+	var runtimeVersion uint64
+	if a.Platform == domain.PlatformGrok {
+		runtimeOptions, runtimeVersion = xai.RuntimeModelMappingState()
+	}
 	credentialsPtr := mapPtr(a.Credentials)
 	rawMapping, _ := a.Credentials["model_mapping"].(map[string]any)
 	rawPtr := mapPtr(rawMapping)
@@ -555,7 +561,8 @@ func (a *Account) getModelMappingLocked() map[string]string {
 	if a.modelMappingCacheReady &&
 		a.modelMappingCacheCredentialsPtr == credentialsPtr &&
 		a.modelMappingCacheRawPtr == rawPtr &&
-		a.modelMappingCacheRawLen == rawLen {
+		a.modelMappingCacheRawLen == rawLen &&
+		a.modelMappingCacheRuntimeVersion == runtimeVersion {
 		if a.modelMappingCacheShared {
 			return a.modelMappingCache
 		}
@@ -566,7 +573,7 @@ func (a *Account) getModelMappingLocked() map[string]string {
 		}
 	}
 
-	mapping := a.resolveModelMapping(rawMapping)
+	mapping := a.resolveModelMapping(rawMapping, runtimeOptions)
 	if !rawSigReady {
 		rawSig = modelMappingSignature(rawMapping)
 	}
@@ -577,11 +584,12 @@ func (a *Account) getModelMappingLocked() map[string]string {
 	a.modelMappingCacheRawPtr = rawPtr
 	a.modelMappingCacheRawLen = rawLen
 	a.modelMappingCacheRawSig = rawSig
+	a.modelMappingCacheRuntimeVersion = runtimeVersion
 	a.modelMappingCacheShared = false
 	return mapping
 }
 
-func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]string {
+func (a *Account) resolveModelMapping(rawMapping map[string]any, runtimeOptions xai.ModelMappingOptions) map[string]string {
 	if a.Credentials == nil {
 		if a.IsGeminiGoogleOne() {
 			return geminicli.GoogleOneModelMapping()
@@ -591,7 +599,7 @@ func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]stri
 			return domain.DefaultAntigravityModelMapping
 		}
 		if a.Platform == domain.PlatformGrok {
-			return xai.DefaultModelMapping()
+			return xai.ModelMappingWithOptions(runtimeOptions)
 		}
 		// Bedrock 默认映射由 forwardBedrock 统一处理（需配合 region prefix 调整）
 		return nil
@@ -605,7 +613,7 @@ func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]stri
 			return domain.DefaultAntigravityModelMapping
 		}
 		if a.Platform == domain.PlatformGrok {
-			return xai.DefaultModelMapping()
+			return xai.ModelMappingWithOptions(runtimeOptions)
 		}
 		return nil
 	}
@@ -631,7 +639,7 @@ func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]stri
 		return domain.DefaultAntigravityModelMapping
 	}
 	if a.Platform == domain.PlatformGrok {
-		return xai.DefaultModelMapping()
+		return xai.ModelMappingWithOptions(runtimeOptions)
 	}
 	return nil
 }

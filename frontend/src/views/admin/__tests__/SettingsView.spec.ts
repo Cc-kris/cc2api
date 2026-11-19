@@ -898,6 +898,24 @@ describe("admin SettingsView payment visible method controls", () => {
     ).toBeUndefined();
   });
 
+  it("saves Grok mapping only after explicit form submission", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, grok_default_text_model: "grok-4.6" });
+    const wrapper = mountView();
+    await flushPromises();
+    const toggle = wrapper.get<HTMLInputElement>("#grok-cross-client-model-map");
+    expect(toggle.element.checked).toBe(false);
+    await toggle.setValue(true);
+    await wrapper.get("#grok-default-text-model").setValue(" grok-4.7 ");
+    expect(updateSettings).not.toHaveBeenCalled();
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      grok_default_text_model: "grok-4.7",
+      grok_cross_client_model_map_enabled: true,
+    }));
+  });
+
   it("manages balance low notification excluded users", async () => {
     vi.useFakeTimers();
     getSettings.mockResolvedValueOnce({

@@ -183,6 +183,7 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 // SettingService 系统设置服务
 type SettingService struct {
 	settingRepo                SettingRepository
+	grokSettingsMu             sync.Mutex
 	defaultSubGroupReader      DefaultSubscriptionGroupReader
 	proxyRepo                  ProxyRepository // for resolving websearch provider proxy URLs
 	cfg                        *config.Config
@@ -1876,11 +1877,7 @@ func (s *SettingService) UpdateSettings(ctx context.Context, settings *SystemSet
 		return err
 	}
 
-	err = s.settingRepo.SetMultiple(ctx, updates)
-	if err == nil {
-		s.refreshCachedSettings(settings)
-	}
-	return err
+	return s.persistSystemSettings(ctx, updates, settings)
 }
 
 func (s *SettingService) OIDCSecurityWriteDefaults(ctx context.Context) (bool, bool, error) {
@@ -1920,11 +1917,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaults(ctx context.Contex
 		updates[key] = value
 	}
 
-	err = s.settingRepo.SetMultiple(ctx, updates)
-	if err == nil {
-		s.refreshCachedSettings(settings)
-	}
-	return err
+	return s.persistSystemSettings(ctx, updates, settings)
 }
 
 func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, settings *SystemSettings) (map[string]string, error) {
@@ -2305,6 +2298,9 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyAntigravityUserAgentVersion] = antigravity.NormalizeUserAgentVersion(settings.AntigravityUserAgentVersion)
 	updates[SettingKeyOpenAICodexUserAgent] = strings.TrimSpace(settings.OpenAICodexUserAgent)
 	updates[SettingKeyOpenAICodexClientVersion] = NormalizeCodexClientVersion(settings.OpenAICodexClientVersion)
+	if err := buildGrokMappingSettingsUpdates(updates, settings); err != nil {
+		return nil, err
+	}
 	updates[SettingKeyOpenAICodexVersionAutoSyncEnabled] = strconv.FormatBool(settings.OpenAICodexVersionAutoSyncEnabled)
 	// SettingKeyOpenAICodexClientVersionSynced 由自动同步任务独占写入，此处不得覆盖。
 	updates[SettingKeyClaudeCodeClientVersion] = NormalizeClaudeCodeClientVersion(settings.ClaudeCodeClientVersion)
@@ -3191,6 +3187,8 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyOpenAICodexClientVersion:                  "",
 		SettingKeyOpenAICodexClientVersionSynced:            "",
 		SettingKeyOpenAICodexVersionAutoSyncEnabled:         "true",
+		SettingKeyGrokDefaultTextModel:                      defaultGrokMappingTextModel,
+		SettingKeyGrokCrossClientModelMapEnabled:            "false",
 		SettingKeyEnableClaudeOAuthSystemPromptInjection:    "true",
 		SettingKeyClaudeOAuthSystemPrompt:                   "",
 		SettingKeyClaudeOAuthSystemPromptBlocks:             "",
@@ -3906,6 +3904,7 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	result.LocalResponseCacheEnabled = settings[SettingKeyLocalResponseCacheEnabled] == "true"
 	result.AntigravityUserAgentVersion = antigravity.NormalizeUserAgentVersion(settings[SettingKeyAntigravityUserAgentVersion])
 	result.OpenAICodexUserAgent = strings.TrimSpace(settings[SettingKeyOpenAICodexUserAgent])
+	parseGrokMappingSettings(settings, result)
 	result.OpenAICodexClientVersion = NormalizeCodexClientVersion(settings[SettingKeyOpenAICodexClientVersion])
 	result.OpenAICodexClientVersionSynced = NormalizeCodexClientVersion(settings[SettingKeyOpenAICodexClientVersionSynced])
 	// 自动同步默认开启：缺失/空值一律视为开启。
