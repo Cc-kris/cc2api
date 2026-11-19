@@ -32,6 +32,13 @@ func NormalizeVideoBillingDurationSecondsOrDefault(durationSeconds int) int {
 }
 
 func NormalizeVideoBillingResolutionOrDefault(resolution string) string {
+	if tier := normalizeVideoBillingResolution(resolution); tier != "" {
+		return tier
+	}
+	return VideoBillingResolution480P
+}
+
+func normalizeVideoBillingResolution(resolution string) string {
 	switch strings.ToLower(strings.TrimSpace(resolution)) {
 	case "480", "480p", "sd":
 		return VideoBillingResolution480P
@@ -40,6 +47,6 @@ func NormalizeVideoBillingResolutionOrDefault(resolution string) string {
 	case "1080", "1080p", "full_hd", "full-hd", "fhd":
 		return VideoBillingResolution1080P
 	default:
-		return VideoBillingResolution480P
+		return ""
 	}
 }

@@ -1117,9 +1117,10 @@ type ImagePriceConfig struct {
 
 // VideoPriceConfig 视频生成计费配置，价格均为每秒单价（USD/s）。
 type VideoPriceConfig struct {
-	Price480P  *float64
-	Price720P  *float64
-	Price1080P *float64
+	Price480P   *float64
+	Price720P   *float64
+	Price1080P  *float64
+	ModelPrices map[string]map[string]float64
 }
 
 const (
@@ -1173,7 +1174,6 @@ func (s *BillingService) CalculateVideoCost(model, resolution string, videoCount
 	if videoCount <= 0 {
 		return &CostBreakdown{}
 	}
-	resolution = NormalizeVideoBillingResolutionOrDefault(resolution)
 	durationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(durationSeconds)
 	unitPrice := s.getVideoUnitPrice(model, resolution, groupConfig)
 	totalCost := unitPrice * float64(durationSeconds) * float64(videoCount)
@@ -1212,21 +1212,8 @@ func (s *BillingService) getImageUnitPrice(model string, imageSize string, group
 }
 
 func (s *BillingService) getVideoUnitPrice(model, resolution string, groupConfig *VideoPriceConfig) float64 {
-	if groupConfig != nil {
-		switch resolution {
-		case VideoBillingResolution480P:
-			if groupConfig.Price480P != nil {
-				return *groupConfig.Price480P
-			}
-		case VideoBillingResolution720P:
-			if groupConfig.Price720P != nil {
-				return *groupConfig.Price720P
-			}
-		case VideoBillingResolution1080P:
-			if groupConfig.Price1080P != nil {
-				return *groupConfig.Price1080P
-			}
-		}
+	if price := groupConfig.configuredVideoUnitPrice(model, resolution); price != nil {
+		return *price
 	}
 	if price, ok := getDefaultGrokImagineVideoPrice(model, resolution); ok {
 		return price

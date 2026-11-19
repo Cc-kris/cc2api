@@ -25,6 +25,36 @@ type GroupHandler struct {
 	groupCapacityService *service.GroupCapacityService
 }
 
+// Validate the wire shape before decoding numeric prices: encoding/json
+// otherwise treats a null float as zero, which would silently make a tier free.
+type videoModelPriceField map[string]map[string]float64
+
+func (f *videoModelPriceField) UnmarshalJSON(raw []byte) error {
+	var matrix map[string]map[string]*float64
+	if err := json.Unmarshal(raw, &matrix); err != nil {
+		return err
+	}
+	if matrix == nil {
+		*f = nil
+		return nil
+	}
+	out := make(videoModelPriceField, len(matrix))
+	for family, tiers := range matrix {
+		if tiers == nil {
+			return fmt.Errorf("video_model_prices requires an object for each model family")
+		}
+		out[family] = make(map[string]float64, len(tiers))
+		for tier, price := range tiers {
+			if price == nil {
+				return fmt.Errorf("video_model_prices requires a number for each resolution")
+			}
+			out[family][tier] = *price
+		}
+	}
+	*f = out
+	return nil
+}
+
 type optionalLimitField struct {
 	set   bool
 	value *float64
@@ -118,21 +148,22 @@ type CreateGroupRequest struct {
 	WeeklyLimitUSD   optionalLimitField  `json:"weekly_limit_usd"`
 	MonthlyLimitUSD  optionalLimitField  `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
-	AllowImageGeneration            bool     `json:"allow_image_generation"`
-	ImageCountBilling               bool     `json:"image_count_billing"`
-	ImageRateIndependent            bool     `json:"image_rate_independent"`
-	ImageRateMultiplier             *float64 `json:"image_rate_multiplier"`
-	ImagePrice1K                    *float64 `json:"image_price_1k"`
-	ImagePrice2K                    *float64 `json:"image_price_2k"`
-	ImagePrice4K                    *float64 `json:"image_price_4k"`
-	VideoRateIndependent            bool     `json:"video_rate_independent"`
-	VideoRateMultiplier             *float64 `json:"video_rate_multiplier"`
-	VideoPrice480P                  *float64 `json:"video_price_480p"`
-	VideoPrice720P                  *float64 `json:"video_price_720p"`
-	VideoPrice1080P                 *float64 `json:"video_price_1080p"`
-	ClaudeCodeOnly                  bool     `json:"claude_code_only"`
-	FallbackGroupID                 *int64   `json:"fallback_group_id"`
-	FallbackGroupIDOnInvalidRequest *int64   `json:"fallback_group_id_on_invalid_request"`
+	AllowImageGeneration            bool                 `json:"allow_image_generation"`
+	ImageCountBilling               bool                 `json:"image_count_billing"`
+	ImageRateIndependent            bool                 `json:"image_rate_independent"`
+	ImageRateMultiplier             *float64             `json:"image_rate_multiplier"`
+	ImagePrice1K                    *float64             `json:"image_price_1k"`
+	ImagePrice2K                    *float64             `json:"image_price_2k"`
+	ImagePrice4K                    *float64             `json:"image_price_4k"`
+	VideoRateIndependent            bool                 `json:"video_rate_independent"`
+	VideoRateMultiplier             *float64             `json:"video_rate_multiplier"`
+	VideoPrice480P                  *float64             `json:"video_price_480p"`
+	VideoPrice720P                  *float64             `json:"video_price_720p"`
+	VideoPrice1080P                 *float64             `json:"video_price_1080p"`
+	VideoModelPrices                videoModelPriceField `json:"video_model_prices"`
+	ClaudeCodeOnly                  bool                 `json:"claude_code_only"`
+	FallbackGroupID                 *int64               `json:"fallback_group_id"`
+	FallbackGroupIDOnInvalidRequest *int64               `json:"fallback_group_id_on_invalid_request"`
 	// 模型路由配置（仅 anthropic 平台使用）
 	ModelRouting        map[string][]int64 `json:"model_routing"`
 	ModelRoutingEnabled bool               `json:"model_routing_enabled"`
@@ -169,21 +200,22 @@ type UpdateGroupRequest struct {
 	WeeklyLimitUSD   optionalLimitField  `json:"weekly_limit_usd"`
 	MonthlyLimitUSD  optionalLimitField  `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
-	AllowImageGeneration            *bool    `json:"allow_image_generation"`
-	ImageCountBilling               *bool    `json:"image_count_billing"`
-	ImageRateIndependent            *bool    `json:"image_rate_independent"`
-	ImageRateMultiplier             *float64 `json:"image_rate_multiplier"`
-	ImagePrice1K                    *float64 `json:"image_price_1k"`
-	ImagePrice2K                    *float64 `json:"image_price_2k"`
-	ImagePrice4K                    *float64 `json:"image_price_4k"`
-	VideoRateIndependent            *bool    `json:"video_rate_independent"`
-	VideoRateMultiplier             *float64 `json:"video_rate_multiplier"`
-	VideoPrice480P                  *float64 `json:"video_price_480p"`
-	VideoPrice720P                  *float64 `json:"video_price_720p"`
-	VideoPrice1080P                 *float64 `json:"video_price_1080p"`
-	ClaudeCodeOnly                  *bool    `json:"claude_code_only"`
-	FallbackGroupID                 *int64   `json:"fallback_group_id"`
-	FallbackGroupIDOnInvalidRequest *int64   `json:"fallback_group_id_on_invalid_request"`
+	AllowImageGeneration            *bool                `json:"allow_image_generation"`
+	ImageCountBilling               *bool                `json:"image_count_billing"`
+	ImageRateIndependent            *bool                `json:"image_rate_independent"`
+	ImageRateMultiplier             *float64             `json:"image_rate_multiplier"`
+	ImagePrice1K                    *float64             `json:"image_price_1k"`
+	ImagePrice2K                    *float64             `json:"image_price_2k"`
+	ImagePrice4K                    *float64             `json:"image_price_4k"`
+	VideoRateIndependent            *bool                `json:"video_rate_independent"`
+	VideoRateMultiplier             *float64             `json:"video_rate_multiplier"`
+	VideoPrice480P                  *float64             `json:"video_price_480p"`
+	VideoPrice720P                  *float64             `json:"video_price_720p"`
+	VideoPrice1080P                 *float64             `json:"video_price_1080p"`
+	VideoModelPrices                videoModelPriceField `json:"video_model_prices"`
+	ClaudeCodeOnly                  *bool                `json:"claude_code_only"`
+	FallbackGroupID                 *int64               `json:"fallback_group_id"`
+	FallbackGroupIDOnInvalidRequest *int64               `json:"fallback_group_id_on_invalid_request"`
 	// 模型路由配置（仅 anthropic 平台使用）
 	ModelRouting        map[string][]int64 `json:"model_routing"`
 	ModelRoutingEnabled *bool              `json:"model_routing_enabled"`
@@ -317,6 +349,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		VideoPrice480P:                  req.VideoPrice480P,
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,
+		VideoModelPrices:                req.VideoModelPrices,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
@@ -384,6 +417,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		VideoPrice480P:                  req.VideoPrice480P,
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,
+		VideoModelPrices:                req.VideoModelPrices,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,

@@ -78,6 +78,10 @@ func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) er
 		SetModelPricing(groupModelPricingJSON(groupIn.ModelPricing)).
 		SetFailoverOnAnyError(groupIn.FailoverOnAnyError)
 
+	if groupIn.VideoModelPrices != nil {
+		builder = builder.SetVideoModelPrices(groupIn.VideoModelPrices)
+	}
+
 	// 设置模型路由配置
 	if groupIn.ModelRouting != nil {
 		builder = builder.SetModelRouting(groupIn.ModelRouting)
@@ -211,6 +215,11 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		builder = builder.SetVideoPrice1080p(*groupIn.VideoPrice1080P)
 	} else {
 		builder = builder.ClearVideoPrice1080p()
+	}
+	if groupIn.VideoModelPrices != nil {
+		builder = builder.SetVideoModelPrices(groupIn.VideoModelPrices)
+	} else {
+		builder = builder.ClearVideoModelPrices()
 	}
 
 	// 处理 FallbackGroupID：nil 时清除，否则设置

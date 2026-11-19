@@ -208,6 +208,7 @@ type CreateGroupInput struct {
 	VideoPrice480P       *float64
 	VideoPrice720P       *float64
 	VideoPrice1080P      *float64
+	VideoModelPrices     map[string]map[string]float64
 	ClaudeCodeOnly       bool   // 仅允许 Claude Code 客户端
 	FallbackGroupID      *int64 // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
@@ -261,6 +262,7 @@ type UpdateGroupInput struct {
 	VideoPrice480P       *float64
 	VideoPrice720P       *float64
 	VideoPrice1080P      *float64
+	VideoModelPrices     map[string]map[string]float64
 	ClaudeCodeOnly       *bool  // 仅允许 Claude Code 客户端
 	FallbackGroupID      *int64 // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
@@ -1731,11 +1733,11 @@ func cloneAdminAuthIdentityMetadata(input map[string]any) map[string]any {
 
 // Group management implementations
 func createGroupHasSalesPricingMutation(input *CreateGroupInput) bool {
-	return input != nil && (input.RateMultiplier != 1 || input.ImageRateIndependent || input.ImageRateMultiplier != nil || input.ImagePrice1K != nil || input.ImagePrice2K != nil || input.ImagePrice4K != nil || input.VideoRateIndependent || input.VideoRateMultiplier != nil || input.VideoPrice480P != nil || input.VideoPrice720P != nil || input.VideoPrice1080P != nil || input.LongContextPricingProvided || len(input.ModelPricing) > 0)
+	return input != nil && (input.RateMultiplier != 1 || input.ImageRateIndependent || input.ImageRateMultiplier != nil || input.ImagePrice1K != nil || input.ImagePrice2K != nil || input.ImagePrice4K != nil || input.VideoRateIndependent || input.VideoRateMultiplier != nil || input.VideoPrice480P != nil || input.VideoPrice720P != nil || input.VideoPrice1080P != nil || input.VideoModelPrices != nil || input.LongContextPricingProvided || len(input.ModelPricing) > 0)
 }
 
 func updateGroupHasSalesPricingMutation(input *UpdateGroupInput) bool {
-	return input != nil && (input.RateMultiplier != nil || input.ImageRateIndependent != nil || input.ImageRateMultiplier != nil || input.ImagePrice1K != nil || input.ImagePrice2K != nil || input.ImagePrice4K != nil || input.VideoRateIndependent != nil || input.VideoRateMultiplier != nil || input.VideoPrice480P != nil || input.VideoPrice720P != nil || input.VideoPrice1080P != nil || input.LongContextPricingEnabled != nil || input.ModelPricing != nil)
+	return input != nil && (input.RateMultiplier != nil || input.ImageRateIndependent != nil || input.ImageRateMultiplier != nil || input.ImagePrice1K != nil || input.ImagePrice2K != nil || input.ImagePrice4K != nil || input.VideoRateIndependent != nil || input.VideoRateMultiplier != nil || input.VideoPrice480P != nil || input.VideoPrice720P != nil || input.VideoPrice1080P != nil || input.VideoModelPrices != nil || input.LongContextPricingEnabled != nil || input.ModelPricing != nil)
 }
 
 func (s *adminServiceImpl) ListGroups(ctx context.Context, page, pageSize int, platform, status, search string, isExclusive *bool, sortBy, sortOrder string) ([]Group, int64, error) {
@@ -1761,6 +1763,10 @@ func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, erro
 
 func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error) {
 	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
+		return nil, err
+	}
+	videoModelPrices, err := NormalizeVideoModelPrices(input.VideoModelPrices)
+	if err != nil {
 		return nil, err
 	}
 	if createGroupHasSalesPricingMutation(input) && s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
@@ -1889,6 +1895,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		VideoPrice480P:                  videoPrice480P,
 		VideoPrice720P:                  videoPrice720P,
 		VideoPrice1080P:                 videoPrice1080P,
+		VideoModelPrices:                videoModelPrices,
 		ClaudeCodeOnly:                  input.ClaudeCodeOnly,
 		FallbackGroupID:                 input.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: fallbackOnInvalidRequest,
@@ -2031,6 +2038,10 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
 		return nil, err
 	}
+	videoModelPrices, err := NormalizeVideoModelPrices(input.VideoModelPrices)
+	if err != nil {
+		return nil, err
+	}
 	if updateGroupHasSalesPricingMutation(input) && s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
 		return nil, ErrSalesPricingResolverDisabled
 	}
@@ -2120,6 +2131,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.VideoPrice1080P != nil {
 		group.VideoPrice1080P = normalizePrice(input.VideoPrice1080P)
+	}
+	if input.VideoModelPrices != nil {
+		group.VideoModelPrices = videoModelPrices
 	}
 
 	// Claude Code 客户端限制

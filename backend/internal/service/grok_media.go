@@ -149,7 +149,15 @@ func parseGrokMediaRequest(contentType string, body []byte, strict bool) (GrokMe
 	info.Prompt = strings.TrimSpace(info.Prompt)
 	info.Size = strings.TrimSpace(info.Size)
 	info.SizeTier = NormalizeImageBillingTierOrDefault(info.Size)
-	info.Resolution = NormalizeVideoBillingResolutionOrDefault(info.Resolution)
+	// Preserve an explicitly unknown tier through durable billing. It must
+	// not accidentally match a group override for the omitted/default tier.
+	if tier := normalizeVideoBillingResolution(info.Resolution); tier != "" {
+		info.Resolution = tier
+	} else if info.Resolution == "" {
+		info.Resolution = VideoBillingResolution480P
+	} else {
+		info.Resolution = "unknown"
+	}
 	info.DurationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(info.DurationSeconds)
 	if info.N <= 0 {
 		info.N = 1

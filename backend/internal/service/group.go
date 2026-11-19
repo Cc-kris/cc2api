@@ -42,6 +42,7 @@ type Group struct {
 	VideoPrice480P       *float64
 	VideoPrice720P       *float64
 	VideoPrice1080P      *float64
+	VideoModelPrices     map[string]map[string]float64
 
 	// Claude Code 客户端限制
 	ClaudeCodeOnly  bool
