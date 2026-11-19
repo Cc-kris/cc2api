@@ -23,11 +23,7 @@ const openaiResponsesProbeTimeout = 15 * time.Second
 const responsesProbeMaxBodyBytes = 256 * 1024
 
 // openaiResponsesProbePayload 是探测使用的最小 Responses 请求体。
-// 仅作能力探测，不期望响应内容质量；Stream=false 减少 SSE 解析开销。
-//
-// 注意：探测的目标是区分"端点存在"与"端点不存在"——只要上游返回非 404 的
-// 4xx/5xx（如 400 invalid_request_error / 401 unauthorized / 422 等），
-// 都视为"端点存在 → 支持 Responses"。仅 404 / 405 视为"端点不存在"。
+// 仅作能力探测，不执行返回的工具调用；stream=false 避免解析 SSE。
 func openaiResponsesProbePayload(modelID string) []byte {
 	if strings.TrimSpace(modelID) == "" {
 		modelID = openai.DefaultTestModel
@@ -55,12 +51,10 @@ func openaiResponsesProbePayload(modelID string) []byte {
 // 调用时机：账号创建/更新后，且仅当 platform=openai && type=apikey 时。
 //
 // 探测策略（参见包文档 internal/pkg/openai_compat）：
-//   - 上游 404 / 405 → 不支持，写 false
-//   - 上游 2xx / 其他 4xx（401/422/400 等）/ 5xx → 支持，写 true
-//   - 网络层失败（连接错误、超时）→ 不写标记，保持 unknown
-//     （后续请求仍按"现状即证据"默认走 Responses）
-//
-// 该方法是幂等的：重复调用会以最新探测结果覆盖标记。
+//   - 上游 2xx → 仅当响应包含 function_call 时写 true
+//   - 普通 404 / 405 → 不支持，写 false
+//   - 其他非 2xx → 保留原先的端点存在判定，写 true
+//   - 模型不可用的 400 / 404，或传输、读取失败 → 不写标记，保留原值
 //
 // 关于失败处理：探测本身的失败不应阻塞账号创建——账号能创建/更新成功就够了，
 // 探测结果只影响后续路由优化。所有错误都仅记录日志，不向调用方传播。
@@ -113,7 +107,7 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
-		// 网络层失败：不写标记，保持 unknown，下次重试或由网关 fallback 处理
+		// 网络层失败不提供能力证据，保留已有标记。
 		logger.LegacyPrintf("service.openai_probe", "probe_request_failed: account_id=%d url=%s err=%v", accountID, probeURL, err)
 		return
 	}
@@ -125,6 +119,10 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 		return
 	}
 
+	if isResponsesProbeModelUnavailable(resp.StatusCode, bodyBytes) {
+		logger.LegacyPrintf("service.openai_probe", "probe_model_unavailable: account_id=%d status=%d", accountID, resp.StatusCode)
+		return
+	}
 	supported := decideResponsesProbeSupport(resp.StatusCode, bodyBytes)
 
 	if err := s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{
@@ -172,6 +170,20 @@ func decideResponsesProbeSupport(status int, body []byte) bool {
 		return true
 	}
 	return responsesProbeBodyHasFunctionCall(body)
+}
+
+// A missing probe model is not evidence for or against Responses support.
+func isResponsesProbeModelUnavailable(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusNotFound {
+		return false
+	}
+	for _, path := range []string{"error.code", "error.type", "response.error.code", "response.error.type"} {
+		switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, path).String())) {
+		case "model_not_found", "model_not_available", "unsupported_model", "invalid_model":
+			return true
+		}
+	}
+	return isExplicitOpenAIModelAvailabilityMessage(extractUpstreamErrorMessage(body))
 }
 
 func responsesProbeBodyHasFunctionCall(body []byte) bool {
