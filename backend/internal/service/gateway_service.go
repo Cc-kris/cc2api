@@ -9179,6 +9179,7 @@ type postUsageBillingParams struct {
 	Account               *Account
 	Subscription          *UserSubscription
 	RequestPayloadHash    string
+	RequestFingerprint    string // optional stable identity for an immutable durable task
 	IsSubscriptionBill    bool
 	AccountRateMultiplier float64
 	APIKeyService         APIKeyQuotaUpdater
@@ -9329,6 +9330,7 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 		AccountID:          p.Account.ID,
 		AccountType:        p.Account.Type,
 		RequestPayloadHash: strings.TrimSpace(p.RequestPayloadHash),
+		RequestFingerprint: p.RequestFingerprint,
 	}
 	if usageLog != nil {
 		cmd.Model = usageLog.Model

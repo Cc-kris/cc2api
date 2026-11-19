@@ -404,6 +404,13 @@ sudo ./install.sh upgrade
 sudo ./install.sh uninstall
 ```
 
+### Grok video billing upgrade (migration 267)
+
+- Apply the additive migration before sending traffic to a binary that uses deferred Grok video billing. Keep migration 171 unchanged. The nullable `billing_snapshot` column is compatible with older writers; never backfill `NULL` rows, since older versions may already have billed them at creation.
+- Pause and drain Grok video creation traffic before switching versions in either direction. Reopen it after all writers are on the intended version. Do not replay a pre-switch create against the other version: an old binary may bill on create even if the upstream returns a task ID already recorded by the new binary. Old writers still running during a mixed rollout charge at creation; new writers defer to a qualifying completion lookup.
+- On rollback, leave migration 267 and the billing dedup records in place. The old binary does not settle status/content lookups. New-format tasks can resume settlement on a later authorized completion lookup after redeployment; do not manually rebill or convert these tasks to legacy rows.
+- The PostgreSQL transaction commits at most one debit per task. A failed transaction can be retried by another authorized lookup while upstream still reports deliverable completion. No background reconciliation is provided for tasks that are not polled or no longer pass existing billing admission. Usage-log writes remain best effort and are not part of the debit transaction.
+
 ### Service Management
 
 ```bash

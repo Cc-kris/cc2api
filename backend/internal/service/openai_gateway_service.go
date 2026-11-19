@@ -387,6 +387,7 @@ type OpenAIForwardResult struct {
 	GrokMediaResponseBody []byte
 	GrokMediaStatusCode   int
 	GrokMediaBuffered     bool
+	grokVideoCompleted    bool
 
 	wsReplayInput       []json.RawMessage
 	wsReplayInputExists bool
@@ -7786,7 +7787,8 @@ type OpenAIRecordUsageInput struct {
 	UpstreamAttempts       []UsageUpstreamAttempt
 	// FixedRequestPrice freezes a per-request sales price for special gateway
 	// capabilities such as x_search. Nil keeps the normal token pricing path.
-	FixedRequestPrice *decimal.Decimal
+	FixedRequestPrice     *decimal.Decimal
+	grokVideoSettlementID string // minted only from a verified durable task
 	ChannelUsageFields
 }
 
@@ -7892,7 +7894,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier)
 	if err != nil {
-		if !isUsagePricingUnavailableError(err) {
+		if input.grokVideoSettlementID != "" || !isUsagePricingUnavailableError(err) {
 			return err
 		}
 		logger.L().With(
@@ -7924,7 +7926,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// Create usage log
 	durationMs := int(result.Duration.Milliseconds())
 	accountRateMultiplier := account.BillingRateMultiplier()
-	requestID := resolveUsageBillingRequestID(ctx, result.RequestID)
+	requestID := input.grokVideoSettlementID
+	if requestID == "" {
+		requestID = resolveUsageBillingRequestID(ctx, result.RequestID)
+	}
 
 	// 确定 RequestedModel（渠道映射前的原始模型）
 	requestedModel := result.Model
@@ -8089,22 +8094,25 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		return nil
 	}
 
-	billingErr := func() error {
-		_, err := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
-			Cost:                  cost,
-			User:                  user,
-			APIKey:                apiKey,
-			Account:               account,
-			Subscription:          subscription,
-			RequestPayloadHash:    resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
-			IsSubscriptionBill:    isSubscriptionBilling,
-			AccountRateMultiplier: accountRateMultiplier,
-			APIKeyService:         input.APIKeyService,
-			Platform:              PlatformFromAPIKey(apiKey),
-		}, s.billingDeps(), s.usageBillingRepo)
-		return err
-	}()
+	applied, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
+		Cost:                  cost,
+		User:                  user,
+		APIKey:                apiKey,
+		Account:               account,
+		Subscription:          subscription,
+		RequestPayloadHash:    resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
+		RequestFingerprint:    input.grokVideoSettlementID,
+		IsSubscriptionBill:    isSubscriptionBilling,
+		AccountRateMultiplier: accountRateMultiplier,
+		APIKeyService:         input.APIKeyService,
+		Platform:              PlatformFromAPIKey(apiKey),
+	}, s.billingDeps(), s.usageBillingRepo)
 
+	if input.grokVideoSettlementID != "" && (billingErr != nil || !applied) {
+		// Don't let a failed attempt or a racing duplicate write its own
+		// cost to the shared usage-log key before the successful settlement.
+		return billingErr
+	}
 	if billingErr != nil {
 		usageLog.ActualCost = 0
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")

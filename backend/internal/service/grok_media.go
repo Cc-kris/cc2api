@@ -485,7 +485,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 			}
 		}
 	}
+	completed := false
 	if endpoint == GrokMediaEndpointVideoStatus {
+		completed = resp.StatusCode >= 200 && resp.StatusCode < 300 && grokVideoTaskCompleted(respBody, requestID, false)
 		respBody = rewriteGrokMediaVideoContentURLs(
 			respBody,
 			requestID,
@@ -513,6 +515,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		VideoCount:           usage.VideoCount,
 		VideoResolution:      usage.VideoResolution,
 		VideoDurationSeconds: usage.VideoDurationSeconds,
+		grokVideoCompleted:   completed,
 	}
 	if endpoint.IsVideoCreationRequest() {
 		result.GrokMediaResponseBody = respBody
@@ -649,13 +652,22 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	}
 
 	s.updateGrokUsageFromResponse(ctx, account, contentResp.Header, contentResp.StatusCode)
-	if err := writeGrokMediaContentResponse(c, contentResp); err != nil {
+	written, err := writeGrokMediaContentResponse(c, contentResp)
+	if err != nil {
 		return nil, err
 	}
+	completed := false
+	if written > 0 && statusResp.StatusCode >= 200 && statusResp.StatusCode < 300 &&
+		(contentResp.StatusCode == http.StatusOK || contentResp.StatusCode == http.StatusPartialContent) {
+		mediaType, _, _ := mime.ParseMediaType(c.Writer.Header().Get("Content-Type"))
+		deliveredVideo := strings.HasPrefix(mediaType, "video/") || mediaType == "application/octet-stream"
+		completed = deliveredVideo && grokVideoTaskCompleted(statusBody, requestID, true)
+	}
 	return &OpenAIForwardResult{
-		RequestID:       contentRequestID,
-		ResponseHeaders: contentResp.Header.Clone(),
-		Duration:        time.Since(startTime),
+		RequestID:          contentRequestID,
+		ResponseHeaders:    contentResp.Header.Clone(),
+		Duration:           time.Since(startTime),
+		grokVideoCompleted: completed,
 	}, nil
 }
 
@@ -1046,9 +1058,9 @@ func writeGrokMediaResponse(c *gin.Context, resp *http.Response, body []byte, fi
 	c.Data(resp.StatusCode, contentType, body)
 }
 
-func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) error {
+func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) (int64, error) {
 	if c == nil || resp == nil || resp.Body == nil {
-		return fmt.Errorf("grok media content response is incomplete")
+		return 0, fmt.Errorf("grok media content response is incomplete")
 	}
 
 	for _, name := range []string{
@@ -1070,8 +1082,7 @@ func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) error {
 	}
 	c.Status(resp.StatusCode)
 	MarkResponseCommitted(c)
-	_, err := io.Copy(c.Writer, resp.Body)
-	return err
+	return io.Copy(c.Writer, resp.Body)
 }
 
 func rewriteGrokMediaVideoContentURLs(body []byte, requestID, proxyURL string) []byte {
