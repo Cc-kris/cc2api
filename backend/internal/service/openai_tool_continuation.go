@@ -304,7 +304,9 @@ func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValid
 	if len(body) == 0 {
 		return result
 	}
-	input := parseRawJSONView(body).Get("input")
+	// Only boolean signals escape this scan; borrow the request so stopping
+	// after the necessary signals also avoids copying the unvisited history.
+	input := gjson.Parse(openAIWSPayloadStringView(body)).Get("input")
 	if !input.IsArray() {
 		return result
 	}
