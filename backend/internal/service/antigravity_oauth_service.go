@@ -92,6 +92,9 @@ type AntigravityTokenInfo struct {
 	ProjectIDMissing bool   `json:"-"`
 	PlanType         string `json:"plan_type,omitempty"`
 	PrivacyMode      string `json:"-"`
+
+	// Nil means enrichment returned no subscription observation; keep stored metadata.
+	subscription *AntigravitySubscriptionResult
 }
 
 // ExchangeCode 用 authorization code 交换 token
@@ -153,12 +156,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 		fmt.Printf("[AntigravityOAuth] 警告: 获取 project_id 失败（重试后）: %v\n", loadErr)
 		result.ProjectIDMissing = true
 	}
-	if loadResult != nil {
-		result.ProjectID = loadResult.ProjectID
-		if loadResult.Subscription != nil {
-			result.PlanType = loadResult.Subscription.PlanType
-		}
-	}
+	result.applyCodeAssistResult(loadResult)
 
 	// 令牌刚获取，立即设置隐私（不依赖后续账号创建流程）
 	result.PrivacyMode = setAntigravityPrivacy(ctx, result.AccessToken, result.ProjectID, proxyURL)
@@ -245,12 +243,7 @@ func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refr
 		fmt.Printf("[AntigravityOAuth] 警告: 获取 project_id 失败（重试后）: %v\n", loadErr)
 		tokenInfo.ProjectIDMissing = true
 	}
-	if loadResult != nil {
-		tokenInfo.ProjectID = loadResult.ProjectID
-		if loadResult.Subscription != nil {
-			tokenInfo.PlanType = loadResult.Subscription.PlanType
-		}
-	}
+	tokenInfo.applyCodeAssistResult(loadResult)
 
 	// 令牌刚获取，立即设置隐私
 	tokenInfo.PrivacyMode = setAntigravityPrivacy(ctx, tokenInfo.AccessToken, tokenInfo.ProjectID, proxyURL)
@@ -314,16 +307,22 @@ func (s *AntigravityOAuthService) RefreshAccountToken(ctx context.Context, accou
 			tokenInfo.ProjectIDMissing = true
 		}
 	}
-	if loadResult != nil {
-		if loadResult.ProjectID != "" {
-			tokenInfo.ProjectID = loadResult.ProjectID
-		}
-		if loadResult.Subscription != nil {
-			tokenInfo.PlanType = loadResult.Subscription.PlanType
-		}
-	}
+	tokenInfo.applyCodeAssistResult(loadResult)
 
 	return tokenInfo, nil
+}
+
+func (info *AntigravityTokenInfo) applyCodeAssistResult(result *loadCodeAssistResult) {
+	if result == nil {
+		return
+	}
+	if result.ProjectID != "" {
+		info.ProjectID = result.ProjectID
+	}
+	if result.Subscription != nil {
+		info.PlanType = result.Subscription.PlanType
+		info.subscription = result.Subscription
+	}
 }
 
 // loadCodeAssistResult 封装 loadProjectIDWithRetry 的返回结果，
@@ -475,6 +474,11 @@ func (s *AntigravityOAuthService) BuildAccountCredentials(tokenInfo *Antigravity
 	}
 	if tokenInfo.PlanType != "" {
 		creds["plan_type"] = tokenInfo.PlanType
+	}
+	if subscription := tokenInfo.subscription; subscription != nil {
+		// An empty status replaces a previous abnormal observation. Do not
+		// persist the provider's free-form reason in the credential snapshot.
+		creds["subscription_status"] = subscription.SubscriptionStatus
 	}
 	return creds
 }
