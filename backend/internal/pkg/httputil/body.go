@@ -89,8 +89,7 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 		}
 	}
 
-	buf := bytes.NewBuffer(make([]byte, 0, capHint))
-	bytesRead, err := io.Copy(buf, req.Body)
+	raw, bytesRead, err := readRequestBodyChunks(req.Body, capHint, req.ContentLength)
 	if err != nil {
 		return nil, &RequestBodyReadError{
 			Kind:          classifyRequestBodyReadError(err),
@@ -100,8 +99,6 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 			Err:           err,
 		}
 	}
-	raw := buf.Bytes()
-
 	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))
 	if enc == "" || enc == "identity" {
 		return raw, nil
@@ -123,6 +120,60 @@ func ReadRequestBodyWithPrealloc(req *http.Request) ([]byte, error) {
 	req.ContentLength = int64(len(decoded))
 
 	return decoded, nil
+}
+
+// readRequestBodyChunks reads into independently sized chunks and assembles
+// them once. Content-Length is only an allocation hint; EOF and wrapped
+// readers (for example, http.MaxBytesReader) still determine the body boundary.
+func readRequestBodyChunks(reader io.Reader, capacity int, contentLength int64) ([]byte, int64, error) {
+	const maxConsecutiveEmptyReads = 100
+	var chunks [][]byte
+	total, emptyReads := 0, 0
+	for {
+		chunkSize := capacity
+		if contentLength >= int64(total) && contentLength-int64(total) < int64(chunkSize) {
+			// Leave room to observe EOF or data beyond the size hint.
+			chunkSize = int(contentLength-int64(total)) + 1
+		}
+		chunk := make([]byte, chunkSize)
+		used := 0
+		var err error
+		for used < len(chunk) && err == nil {
+			var n int
+			n, err = reader.Read(chunk[used:])
+			used += n
+			if n > 0 {
+				emptyReads = 0
+			} else if err == nil {
+				emptyReads++
+				if emptyReads == maxConsecutiveEmptyReads {
+					err = io.ErrNoProgress
+				}
+			}
+		}
+		total += used
+		if err != nil && err != io.EOF {
+			return nil, int64(total), err
+		}
+		if err == io.EOF && len(chunks) == 0 {
+			return chunk[:used], int64(total), nil
+		}
+		if used > 0 {
+			chunks = append(chunks, chunk[:used])
+		}
+		if err == io.EOF {
+			if len(chunks) == 1 {
+				return chunks[0], int64(total), nil
+			}
+			body := make([]byte, total)
+			offset := 0
+			for _, part := range chunks {
+				offset += copy(body[offset:], part)
+			}
+			return body, int64(total), nil
+		}
+		capacity = min(capacity*2, requestBodyReadMaxInitCap)
+	}
 }
 
 const jsonUTF8BOMLen = 3
