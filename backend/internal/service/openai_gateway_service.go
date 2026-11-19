@@ -3484,6 +3484,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	httpInvalidEncryptedContentRetryTried := false
 	rejectedFieldRetryTried := false
+	compactRetried := false
+	retryCompact := func(resp *http.Response, status int, payload []byte) bool {
+		next, model := s.prepareOpenAICompactFallbackRetry(ctx, c, account, originalModel, body, status, payload, compactRetried)
+		if model == "" {
+			return false
+		}
+		compactRetried = true
+		body, upstreamModel = next, model
+		reqBody["model"] = model
+		recordOpenAICompactFallbackRetry(c, account, resp, status, model, false)
+		return true
+	}
 	for {
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
@@ -3501,6 +3513,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 
 		// Send request
+		if compactRetried {
+			if err := checkOpenAICompactReplay(ctx, c); err != nil {
+				return nil, err
+			}
+		}
 		upstreamStart := time.Now()
 		resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
@@ -3530,8 +3547,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 		// Handle error response
 		if resp.StatusCode >= 400 {
-			respBody, _ := s.readUpstreamErrorBodyWithError(resp)
+			respBody, readErr := s.readUpstreamErrorBodyWithError(resp)
 			_ = resp.Body.Close()
+			if isExplicitOpenAICompactRequest(c, body) && openAIUnarySSEAlreadyCommitted(c) {
+				return nil, fmt.Errorf("upstream Compact request failed after response commitment: %d", resp.StatusCode)
+			}
+			if readErr == nil && retryCompact(resp, resp.StatusCode, respBody) {
+				continue
+			}
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
@@ -3608,7 +3631,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return s.handleErrorResponse(ctx, resp, c, account, body)
 		}
-		defer func() { _ = resp.Body.Close() }()
 
 		reasoningEffort := extractOpenAIReasoningEffort(reqBody, originalModel)
 		serviceTier := extractOpenAIServiceTier(reqBody)
@@ -3622,6 +3644,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageCount := 0
 		var imageOutputSizes []string
 		if reqStream {
+			defer func() { _ = resp.Body.Close() }()
 			streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, upstreamModel)
 			if err != nil {
 				if s.shouldRetryOpenAIHTTPStreamFailover(account.ID, err) {
@@ -3640,6 +3663,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamBillingPayload = append([]byte(nil), streamResult.billingPayload...)
 		} else {
 			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
+			_ = resp.Body.Close()
+			if signal, ok := asOpenAICompactFallbackSignal(err); ok {
+				if retryCompact(resp, http.StatusBadRequest, signal.payload) {
+					continue
+				}
+				return nil, s.finishOpenAICompactFallbackSignal(c, resp)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -3880,14 +3910,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			body, _ = s.stripSessionInvalidEncryptedContentLogged(body, invalidDigests, "invalid_encrypted_lineage_strip", account.ID, 0)
 		}
 	}
-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	syncOpenAIResponsesInstructionsEcho(c, body)
 	body = normalizeDeepSeekResponsesRequestBody(account, body)
-	upstreamReq, err := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)
-	releaseUpstreamCtx()
-	if err != nil {
-		return nil, err
-	}
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -3898,184 +3921,222 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		c.Set("openai_passthrough", true)
 	}
 
-	upstreamStart := time.Now()
-	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
-	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
-	if err != nil {
-		safeErr := sanitizeUpstreamErrorMessage(err.Error())
-		setOpsUpstreamError(c, 0, safeErr, "")
-		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-			Platform:           account.Platform,
-			AccountID:          account.ID,
-			AccountName:        account.Name,
-			UpstreamStatusCode: 0,
-			Passthrough:        true,
-			Kind:               "request_error",
-			Message:            safeErr,
-		})
-		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
-			return nil, foErr
+	compactRetried := false
+	requestRecoveryRetried := false
+	retryCompact := func(resp *http.Response, status int, payload []byte) bool {
+		next, model := s.prepareOpenAICompactFallbackRetry(ctx, c, account, reqModel, body, status, payload, compactRetried)
+		if model == "" {
+			return false
 		}
-		writeOpenAIJSONResponse(c, http.StatusBadGateway, gin.H{
-			"error": gin.H{
-				"type":    "upstream_error",
-				"message": "Upstream request failed",
-			},
-		})
-		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
+		compactRetried = true
+		body, upstreamPassthroughModel = next, model
+		recordOpenAICompactFallbackRetry(c, account, resp, status, model, true)
+		return true
 	}
-	if resp.StatusCode == http.StatusBadRequest {
-		errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, readErr
+	for {
+		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		syncOpenAIResponsesInstructionsEcho(c, body)
+		upstreamReq, err := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)
+		releaseUpstreamCtx()
+		if err != nil {
+			return nil, err
 		}
-		resp.Body = io.NopCloser(bytes.NewReader(errBody))
-		next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, errBody)
-		if normErr != nil {
-			return nil, normErr
-		}
-		if !changed && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, errBody) {
-			next, changed, normErr = trimOpenAIEncryptedContentRetryBody(body)
-			if normErr != nil {
-				return nil, fmt.Errorf("prepare passthrough invalid encrypted_content retry: %w", normErr)
-			}
-			if changed {
-				if lineageSessionHash == "" {
-					lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
-				}
-				s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, collectOpenAIEncryptedContentDigestsRaw(body))
-			}
-		}
-		if changed {
-			body = next
-			// Closing the previous response releases its adopted upstream context.
-			// Each retry therefore needs a fresh lifecycle from the original client
-			// context, not the canceled context owned by the previous response.
-			retryCtx, releaseRetryCtx := detachUpstreamContext(ctx)
-			retryReq, buildErr := s.buildUpstreamRequestOpenAIPassthrough(retryCtx, c, account, body, token)
-			releaseRetryCtx()
-			if buildErr != nil {
-				return nil, buildErr
-			}
-			resp, err = s.httpUpstream.Do(retryReq, proxyURL, account.ID, account.Concurrency)
-			if err != nil {
+		if compactRetried {
+			if err := checkOpenAICompactReplay(ctx, c); err != nil {
 				return nil, err
 			}
 		}
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode == 400 {
-		errBody, _ := s.readUpstreamErrorBodyWithError(resp)
-		rawMessage := extractUpstreamErrorMessage(errBody)
-		contextWindow := isOpenAIContextWindowErrorLocal(rawMessage, errBody)
-		if contextWindow || (!isOpenAITransientProcessingError(resp.StatusCode, rawMessage, errBody) && !isOpenAIModelUnavailableError(errBody)) {
-			upstreamMsg := sanitizeUpstreamErrorMessage(rawMessage)
-			setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
-			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-				Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
-				UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
-				Passthrough: true, Kind: "http_error", Message: upstreamMsg,
-			})
-			if contextWindow && upstreamMsg != "" {
-				writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
-			} else if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
-				writeOpenAIUpstreamClientError(c, resp.StatusCode, errBody, upstreamMsg)
+		upstreamStart := time.Now()
+		resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+		if err != nil {
+			if requestRecoveryRetried && !compactRetried {
+				return nil, err
 			}
-			return nil, fmt.Errorf("upstream rejected request: %d", resp.StatusCode)
+			safeErr := sanitizeUpstreamErrorMessage(err.Error())
+			setOpsUpstreamError(c, 0, safeErr, "")
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				Platform:           account.Platform,
+				AccountID:          account.ID,
+				AccountName:        account.Name,
+				UpstreamStatusCode: 0,
+				Passthrough:        true,
+				Kind:               "request_error",
+				Message:            safeErr,
+			})
+			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+				return nil, foErr
+			}
+			writeOpenAIJSONResponse(c, http.StatusBadGateway, gin.H{
+				"error": gin.H{
+					"type":    "upstream_error",
+					"message": "Upstream request failed",
+				},
+			})
+			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
-		resp.Body = io.NopCloser(bytes.NewReader(errBody))
-	}
-	if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
-		return nil, poolModeStatusFailover(resp, account)
-	}
-	if resp.StatusCode >= 400 {
-		// 透传模式默认保持原样代理；但 429/529 属于网关必须兜底的
-		// 上游容量类错误，应先触发多账号 failover 以维持基础 SLA。
-		if shouldFailoverOpenAIPassthroughResponse(resp.StatusCode) {
-			return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body)
-		}
-		if failoverOnAnyHTTPError(ctx, s.cfg, resp.StatusCode) {
-			// 先读出错误体判断是否为内容审核/用户错误（这类不换号），再重新包装供后续处理读取
-			errBody, _ := s.readUpstreamErrorBodyWithError(resp)
+		if resp.StatusCode >= 400 && isExplicitOpenAICompactRequest(c, body) && openAIUnarySSEAlreadyCommitted(c) {
 			_ = resp.Body.Close()
+			return nil, fmt.Errorf("upstream Compact request failed after response commitment: %d", resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusBadRequest || (resp.StatusCode == http.StatusNotFound &&
+			compactFallbackTarget(c, account, reqModel, body, compactRetried) != "") {
+			errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
+			_ = resp.Body.Close()
+			if readErr == nil && retryCompact(resp, resp.StatusCode, errBody) {
+				continue
+			}
+			if readErr != nil && resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried {
+				return nil, readErr
+			}
 			resp.Body = io.NopCloser(bytes.NewReader(errBody))
-			if !isUserContentRejectionBody(errBody) {
+			if resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried {
+				next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, errBody)
+				if normErr != nil {
+					return nil, normErr
+				}
+				if !changed && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, errBody) {
+					next, changed, normErr = trimOpenAIEncryptedContentRetryBody(body)
+					if normErr != nil {
+						return nil, fmt.Errorf("prepare passthrough invalid encrypted_content retry: %w", normErr)
+					}
+					if changed {
+						if lineageSessionHash == "" {
+							lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
+						}
+						s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, collectOpenAIEncryptedContentDigestsRaw(body))
+					}
+				}
+				if changed {
+					body = next
+					requestRecoveryRetried = true
+					continue
+				}
+			}
+		}
+
+		if resp.StatusCode >= 400 {
+			defer func() { _ = resp.Body.Close() }()
+		}
+		if resp.StatusCode == 400 {
+			errBody, _ := s.readUpstreamErrorBodyWithError(resp)
+			rawMessage := extractUpstreamErrorMessage(errBody)
+			contextWindow := isOpenAIContextWindowErrorLocal(rawMessage, errBody)
+			if contextWindow || (!isOpenAITransientProcessingError(resp.StatusCode, rawMessage, errBody) && !isOpenAIModelUnavailableError(errBody)) {
+				upstreamMsg := sanitizeUpstreamErrorMessage(rawMessage)
+				setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
+				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+					Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+					UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
+					Passthrough: true, Kind: "http_error", Message: upstreamMsg,
+				})
+				if contextWindow && upstreamMsg != "" {
+					writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
+				} else if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
+					writeOpenAIUpstreamClientError(c, resp.StatusCode, errBody, upstreamMsg)
+				}
+				return nil, fmt.Errorf("upstream rejected request: %d", resp.StatusCode)
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(errBody))
+		}
+		if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if resp.StatusCode >= 400 {
+			// 透传模式默认保持原样代理；但 429/529 属于网关必须兜底的
+			// 上游容量类错误，应先触发多账号 failover 以维持基础 SLA。
+			if shouldFailoverOpenAIPassthroughResponse(resp.StatusCode) {
 				return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body)
 			}
+			if failoverOnAnyHTTPError(ctx, s.cfg, resp.StatusCode) {
+				// 先读出错误体判断是否为内容审核/用户错误（这类不换号），再重新包装供后续处理读取
+				errBody, _ := s.readUpstreamErrorBodyWithError(resp)
+				_ = resp.Body.Close()
+				resp.Body = io.NopCloser(bytes.NewReader(errBody))
+				if !isUserContentRejectionBody(errBody) {
+					return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body)
+				}
+			}
+			return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body)
 		}
-		return nil, s.handleErrorResponsePassthrough(ctx, resp, c, account, body)
-	}
-	if mapping, ok := openAIResponsesClientToolMapping(c); ok && clientRequestedStream && reqStream && isEventStreamResponse(resp.Header) {
-		maxLineSize := defaultMaxLineSize
-		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-			maxLineSize = s.cfg.Gateway.MaxLineSize
+		if mapping, ok := openAIResponsesClientToolMapping(c); ok && clientRequestedStream && reqStream && isEventStreamResponse(resp.Header) {
+			maxLineSize := defaultMaxLineSize
+			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+				maxLineSize = s.cfg.Gateway.MaxLineSize
+			}
+			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize)
 		}
-		resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize)
-	}
 
-	serviceTier := extractOpenAIServiceTierFromBody(body)
+		serviceTier := extractOpenAIServiceTierFromBody(body)
 
-	var usage *OpenAIUsage
-	var firstTokenMs *int
-	var upstreamBillingPayload []byte
-	responseID := ""
-	imageCount := 0
-	var imageOutputSizes []string
-	if clientRequestedStream && reqStream {
-		result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
-		if err != nil {
-			return nil, err
+		var usage *OpenAIUsage
+		var firstTokenMs *int
+		var upstreamBillingPayload []byte
+		responseID := ""
+		imageCount := 0
+		var imageOutputSizes []string
+		if clientRequestedStream && reqStream {
+			defer func() { _ = resp.Body.Close() }()
+			result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
+			if err != nil {
+				return nil, err
+			}
+			usage = result.usage
+			firstTokenMs = result.firstTokenMs
+			imageCount = result.imageCount
+			imageOutputSizes = result.imageOutputSizes
+			responseID = result.responseID
+			upstreamBillingPayload = append([]byte(nil), result.billingPayload...)
+		} else {
+			result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, reqModel, upstreamPassthroughModel, account)
+			_ = resp.Body.Close()
+			if signal, ok := asOpenAICompactFallbackSignal(err); ok {
+				if retryCompact(resp, http.StatusBadRequest, signal.payload) {
+					continue
+				}
+				return nil, s.finishOpenAICompactFallbackSignal(c, resp)
+			}
+			if err != nil {
+				return nil, err
+			}
+			usage = result.usage
+			imageCount = result.imageCount
+			imageOutputSizes = result.imageOutputSizes
+			responseID = result.responseID
+			upstreamBillingPayload = append([]byte(nil), result.billingPayload...)
 		}
-		usage = result.usage
-		firstTokenMs = result.firstTokenMs
-		imageCount = result.imageCount
-		imageOutputSizes = result.imageOutputSizes
-		responseID = result.responseID
-		upstreamBillingPayload = append([]byte(nil), result.billingPayload...)
-	} else {
-		result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, reqModel, upstreamPassthroughModel, account)
-		if err != nil {
-			return nil, err
+
+		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
+			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 		}
-		usage = result.usage
-		imageCount = result.imageCount
-		imageOutputSizes = result.imageOutputSizes
-		responseID = result.responseID
-		upstreamBillingPayload = append([]byte(nil), result.billingPayload...)
-	}
 
-	if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-		s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
-	}
+		if usage == nil {
+			usage = &OpenAIUsage{}
+		}
+		s.bindHTTPResponseOwnerForContext(ctx, c, responseID)
 
-	if usage == nil {
-		usage = &OpenAIUsage{}
+		forwardResult := &OpenAIForwardResult{
+			RequestID:              resp.Header.Get("x-request-id"),
+			Usage:                  *usage,
+			Model:                  reqModel,
+			UpstreamModel:          upstreamPassthroughModel,
+			ServiceTier:            serviceTier,
+			ReasoningEffort:        reasoningEffort,
+			Stream:                 clientRequestedStream && reqStream,
+			OpenAIWSMode:           false,
+			Duration:               time.Since(startTime),
+			FirstTokenMs:           firstTokenMs,
+			UpstreamBillingPayload: upstreamBillingPayload,
+		}
+		if imageCount > 0 {
+			forwardResult.ImageCount = imageCount
+			forwardResult.ImageSize = imageSizeTier
+			forwardResult.ImageInputSize = imageInputSize
+			forwardResult.ImageOutputSizes = imageOutputSizes
+			forwardResult.BillingModel = imageBillingModel
+		}
+		return forwardResult, nil
 	}
-	s.bindHTTPResponseOwnerForContext(ctx, c, responseID)
-
-	forwardResult := &OpenAIForwardResult{
-		RequestID:              resp.Header.Get("x-request-id"),
-		Usage:                  *usage,
-		Model:                  reqModel,
-		UpstreamModel:          upstreamPassthroughModel,
-		ServiceTier:            serviceTier,
-		ReasoningEffort:        reasoningEffort,
-		Stream:                 clientRequestedStream && reqStream,
-		OpenAIWSMode:           false,
-		Duration:               time.Since(startTime),
-		FirstTokenMs:           firstTokenMs,
-		UpstreamBillingPayload: upstreamBillingPayload,
-	}
-	if imageCount > 0 {
-		forwardResult.ImageCount = imageCount
-		forwardResult.ImageSize = imageSizeTier
-		forwardResult.ImageInputSize = imageInputSize
-		forwardResult.ImageOutputSizes = imageOutputSizes
-		forwardResult.BillingModel = imageBillingModel
-	}
-	return forwardResult, nil
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(

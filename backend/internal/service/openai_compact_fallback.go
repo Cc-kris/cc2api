@@ -2,15 +2,14 @@ package service
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type openAICompactFallbackSignal struct {
@@ -27,7 +26,8 @@ func (e *openAICompactFallbackSignal) Error() string {
 
 func asOpenAICompactFallbackSignal(err error) (*openAICompactFallbackSignal, bool) {
 	var signal *openAICompactFallbackSignal
-	return signal, errors.As(err, &signal) && signal != nil
+	ok := errors.As(err, &signal)
+	return signal, ok && signal != nil
 }
 
 func isExplicitOpenAICompactContext(c *gin.Context) bool {
@@ -35,8 +35,7 @@ func isExplicitOpenAICompactContext(c *gin.Context) bool {
 }
 
 func newOpenAICompactFallbackSignal(c *gin.Context, payload []byte, message string) error {
-	if !isExplicitOpenAICompactContext(c) ||
-		!isOpenAICompactModelFailure(http.StatusBadRequest, message, payload) {
+	if !isExplicitOpenAICompactContext(c) || !isOpenAICompactModelFailure(http.StatusBadRequest, payload) {
 		return nil
 	}
 	return &openAICompactFallbackSignal{
@@ -49,27 +48,20 @@ func isExplicitOpenAICompactRequest(c *gin.Context, body []byte) bool {
 	return isOpenAIResponsesCompactPath(c) || HasCompactionTriggerInInput(body)
 }
 
-// resolveOpenAICompactFallbackModel prefers the account's compact-only rule
-// for the client-visible model. The process-wide fallback is used only when
-// that account has no matching compact rule.
-func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Account, requestedModel string) string {
-	requestedModel = strings.TrimSpace(requestedModel)
-	if account != nil {
-		if mapped, matched := account.ResolveCompactMappedModel(requestedModel); matched {
-			if mapped = strings.TrimSpace(mapped); mapped != "" {
-				return mapped
-			}
-		}
-	}
-	// This fork resolves compact fallback through account compact mappings; a
-	// process-wide model setting is not present in the local config contract.
-	if account == nil {
+// compactFallbackTarget uses only an explicit mapping on this OpenAI account.
+func compactFallbackTarget(c *gin.Context, account *Account, requestedModel string, body []byte, alreadyRetried bool) string {
+	if alreadyRetried || account == nil || !account.IsOpenAI() || c == nil || c.Writer == nil ||
+		c.Writer.Written() || IsResponseCommitted(c) || !isExplicitOpenAICompactRequest(c, body) {
 		return ""
 	}
-	if mapped, ok := account.ResolveCompactMappedModel(requestedModel); ok {
-		return strings.TrimSpace(mapped)
+	mapped, matched := account.ResolveCompactMappedModel(strings.TrimSpace(requestedModel))
+	mapped = strings.TrimSpace(mapped)
+	current := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	if !matched || mapped == "" || current == "" || strings.EqualFold(mapped, current) ||
+		isRetiredOpenAISubscriptionModel(account, mapped) || isOpenAIImageGenerationModel(mapped) {
+		return ""
 	}
-	return ""
+	return mapped
 }
 
 func isOpenAIContextWindowErrorLocal(message string, body []byte) bool {
@@ -82,47 +74,45 @@ func isOpenAIContextWindowErrorLocal(message string, body []byte) bool {
 	return strings.Contains(text, "context length") || strings.Contains(text, "context window") || strings.Contains(text, "maximum context")
 }
 
-func isOpenAICompactModelFailure(statusCode int, upstreamMsg string, upstreamBody []byte) bool {
-	if isOpenAIContextWindowErrorLocal(upstreamMsg, upstreamBody) {
-		return true
-	}
-	if statusCode != http.StatusBadRequest && statusCode != http.StatusNotFound {
+func isOpenAICompactModelFailure(statusCode int, body []byte) bool {
+	// Do not scan the raw body (which may echo the request), or treat auth,
+	// rate-limit or server errors as evidence that this model is unsuitable.
+	if (statusCode != http.StatusBadRequest && statusCode != http.StatusNotFound) || !gjson.ValidBytes(body) {
 		return false
 	}
-
-	values := []string{
-		extractUpstreamErrorCode(upstreamBody),
-		upstreamMsg,
-		gjson.GetBytes(upstreamBody, "error.type").String(),
-		gjson.GetBytes(upstreamBody, "response.error.code").String(),
-		gjson.GetBytes(upstreamBody, "response.error.type").String(),
+	root := gjson.ParseBytes(body)
+	failure := root.Get("response.error")
+	if !failure.Exists() || failure.Type == gjson.Null {
+		failure = root.Get("error")
 	}
-	for _, value := range values {
-		value = strings.ToLower(strings.TrimSpace(value))
-		switch value {
-		case "model_not_found", "model_not_available", "unsupported_model", "invalid_model":
+	if !failure.Exists() || failure.Type == gjson.Null {
+		// Responses SSE can carry a bare, typed error with no envelope.
+		if root.Get("type").String() == "error" {
+			failure = root
+		} else {
+			return root.Get("response.status").String() == "failed" || root.Get("status").String() == "failed"
+		}
+	}
+	if !failure.IsObject() {
+		return false
+	}
+	// A positive code or type is stronger evidence than free-form text. For
+	// an unknown specific failure, preserve it rather than retrying on a phrase.
+	for _, field := range []string{"code", "type"} {
+		switch strings.ToLower(strings.TrimSpace(failure.Get(field).String())) {
+		case "context_length_exceeded", "model_not_found", "model_not_available", "unsupported_model", "invalid_model":
 			return true
-		}
-		if isExplicitOpenAIModelAvailabilityMessage(value) {
-			return true
+		case "", "null", "invalid_request_error", "bad_request", "error":
+		default:
+			return false
 		}
 	}
-	// Some compact providers return only a failed response shell. It is safe to
-	// retry that shape for an explicit compact request, but a populated error is
-	// left untouched so business and policy failures keep their original wire.
-	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(upstreamBody, "response.status").String()), "failed") ||
-		strings.EqualFold(strings.TrimSpace(gjson.GetBytes(upstreamBody, "status").String()), "failed") {
-		for _, path := range []string{
-			"error.message", "error.code", "error.type",
-			"response.error.message", "response.error.code", "response.error.type",
-		} {
-			if strings.TrimSpace(gjson.GetBytes(upstreamBody, path).String()) != "" {
-				return false
-			}
-		}
-		return strings.TrimSpace(upstreamMsg) == ""
-	}
-	return false
+	message := strings.ToLower(strings.TrimSpace(failure.Get("message").String()))
+	modelSubject := strings.HasPrefix(message, "the model ") || strings.HasPrefix(message, "model ") || strings.HasPrefix(message, "unsupported model")
+	return (modelSubject && isExplicitOpenAIModelAvailabilityMessage(message)) ||
+		strings.HasPrefix(message, "this model's maximum context length is ") ||
+		strings.HasPrefix(message, "the input exceeds the context window") ||
+		strings.HasPrefix(message, "input exceeds the context window")
 }
 
 func isExplicitOpenAIModelAvailabilityMessage(value string) bool {
@@ -157,154 +147,79 @@ func isExplicitOpenAIModelAvailabilityMessage(value string) bool {
 	return false
 }
 
-func openAICompactFallbackErrorResponse(resp *http.Response, signal *openAICompactFallbackSignal) (*http.Response, []byte) {
-	headers := make(http.Header)
-	if resp != nil {
-		headers = resp.Header.Clone()
+// prepareOpenAICompactFallbackRetry changes just the wire model, leaving route,
+// negotiation and billing state alone. Never route to a target that would alter
+// the outcome of the existing channel restrictions or service-tier policy.
+func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
+	ctx context.Context, c *gin.Context, account *Account, requestedModel string,
+	body []byte, status int, payload []byte, retried bool,
+) ([]byte, string) {
+	if ctx.Err() != nil || retried || !isExplicitOpenAICompactRequest(c, body) || !isOpenAICompactModelFailure(status, payload) {
+		return nil, ""
 	}
-	if headers.Get("Content-Type") == "" {
-		headers.Set("Content-Type", "application/json")
+	model := compactFallbackTarget(c, account, requestedModel, body, retried)
+	if model == "" {
+		return nil, ""
 	}
-	payload := normalizeOpenAICompactFallbackHTTPErrorPayload(signal)
-	return &http.Response{
-		StatusCode: http.StatusBadRequest,
-		Header:     headers,
-		Body:       io.NopCloser(bytes.NewReader(payload)),
-	}, payload
+	if key := getAPIKeyFromContext(c); key != nil && s.needsUpstreamChannelRestrictionCheck(ctx, key.GroupID) &&
+		s.channelService.IsModelRestricted(ctx, *key.GroupID, model) {
+		return nil, ""
+	}
+	retryBody, err := sjson.SetBytes(body, "model", model)
+	if err != nil {
+		return nil, ""
+	}
+	if allowed, err := s.applyOpenAIFastPolicyToBody(ctx, account, model, retryBody); err != nil || !bytes.Equal(allowed, retryBody) {
+		return nil, ""
+	}
+	if ctx.Err() != nil || c.Writer.Written() || IsResponseCommitted(c) {
+		return nil, ""
+	}
+	return retryBody, model
 }
 
-func normalizeOpenAICompactFallbackHTTPErrorPayload(signal *openAICompactFallbackSignal) []byte {
-	if signal == nil {
+func recordOpenAICompactFallbackRetry(c *gin.Context, account *Account, resp *http.Response, status int, model string, passthrough bool) {
+	// Upstream diagnostics may echo input or credentials. Keep only attempt
+	// metadata, not the body, error message or request fields.
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		Platform:           account.Platform,
+		AccountID:          account.ID,
+		AccountName:        account.Name,
+		UpstreamStatusCode: status,
+		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		Passthrough:        passthrough,
+		Kind:               "retry",
+		Reason:             "compact_model_fallback",
+	})
+	c.Set("ops_upstream_model", model)
+	beginUpstreamResponseModelObservation(c)
+}
+
+// Recheck immediately before Do: the client may have disconnected or the
+// Compact keepalive may have committed while the request was being rebuilt.
+func checkOpenAICompactReplay(ctx context.Context, c *gin.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !c.Writer.Written() && !IsResponseCommitted(c) {
 		return nil
 	}
-	payload := append([]byte(nil), signal.payload...)
-	var terminal struct {
-		Error    json.RawMessage `json:"error"`
-		Response struct {
-			Error json.RawMessage `json:"error"`
-		} `json:"response"`
+	if !openAIUnarySSEAlreadyCommitted(c) && StopOpenAICompactSSEKeepaliveCommitted(c) {
+		writeOpenAICompactSSEFailureMessage(c, http.StatusBadGateway, "upstream_error", "Upstream compact request failed")
 	}
-	if json.Unmarshal(payload, &terminal) != nil || len(bytes.TrimSpace(terminal.Response.Error)) == 0 ||
-		bytes.Equal(bytes.TrimSpace(terminal.Response.Error), []byte("null")) {
-		return payload
-	}
-	// Standard HTTP error handlers consume error.message/type/code. A streamed
-	// response.failed terminal nests the same object under response.error, so
-	// normalize only that envelope at the stream-to-HTTP boundary.
-	normalized, err := json.Marshal(struct {
-		Error json.RawMessage `json:"error"`
-	}{Error: terminal.Response.Error})
-	if err != nil {
-		return payload
-	}
-	return normalized
+	return errors.New("cannot retry OpenAI Compact after response commitment")
 }
 
-func (s *OpenAIGatewayService) appendOpenAICompactFallbackRetryOps(
-	c *gin.Context,
-	account *Account,
-	resp *http.Response,
-	payload []byte,
-	message string,
-	passthrough bool,
-) {
-	if account == nil {
-		return
+// An exhausted/rejected fallback is a terminal protocol error, not permission
+// to replay on a different account or to write a second response.
+func (s *OpenAIGatewayService) finishOpenAICompactFallbackSignal(c *gin.Context, resp *http.Response) error {
+	const message = "Upstream compact request failed"
+	if openAIUnarySSEAlreadyCommitted(c) {
+		return errors.New(message)
 	}
-	statusCode := http.StatusBadRequest
-	requestID := ""
-	if resp != nil {
-		statusCode = resp.StatusCode
-		requestID = resp.Header.Get("x-request-id")
+	if StopOpenAICompactSSEKeepaliveCommitted(c) {
+		writeOpenAICompactSSEFailureMessage(c, http.StatusBadGateway, "upstream_error", message)
+		return errors.New(message)
 	}
-	detail := ""
-	if s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
-		if maxBytes <= 0 {
-			maxBytes = 2048
-		}
-		detail = truncateString(string(payload), maxBytes)
-	}
-	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-		Platform:             account.Platform,
-		AccountID:            account.ID,
-		AccountName:          account.Name,
-		UpstreamStatusCode:   statusCode,
-		UpstreamRequestID:    requestID,
-		Passthrough:          passthrough,
-		Kind:                 "retry",
-		Reason:               "compact_model_fallback",
-		Message:              sanitizeUpstreamErrorMessage(strings.TrimSpace(message)),
-		Detail:               detail,
-		UpstreamResponseBody: detail,
-	})
-}
-
-// prepareOpenAICompactFallbackRetry returns a body for one safe, same-account
-// retry. Callers invoke it only before any downstream response has been
-// written; it changes the model and deliberately leaves path, trigger, and
-// native-v2 context state untouched.
-func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
-	c *gin.Context,
-	account *Account,
-	requestedModel string,
-	currentBody []byte,
-	statusCode int,
-	upstreamMsg string,
-	upstreamBody []byte,
-	alreadyRetried bool,
-) ([]byte, string, bool) {
-	if alreadyRetried || !isExplicitOpenAICompactRequest(c, currentBody) ||
-		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
-		return currentBody, "", false
-	}
-	fallbackModel := s.resolveOpenAICompactFallbackModel(account, requestedModel)
-	currentModel := strings.TrimSpace(gjson.GetBytes(currentBody, "model").String())
-	if fallbackModel == "" || strings.EqualFold(fallbackModel, currentModel) {
-		return currentBody, "", false
-	}
-	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
-	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(retryBody, "model").String()), currentModel) {
-		return currentBody, "", false
-	}
-	return retryBody, fallbackModel, true
-}
-
-func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(
-	c *gin.Context,
-	account *Account,
-	requestedModel string,
-	body []byte,
-	err error,
-	alreadyRetried bool,
-	resp *http.Response,
-) ([]byte, string, bool) {
-	signal, ok := asOpenAICompactFallbackSignal(err)
-	if !ok {
-		return body, "", false
-	}
-	retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-		c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, alreadyRetried,
-	)
-	if !retry {
-		return body, "", false
-	}
-	s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, true)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
-	accountName := ""
-	if account != nil {
-		accountName = account.Name
-	}
-	if c != nil {
-		c.Set("ops_upstream_model", fallbackModel)
-	}
-	logger.LegacyPrintf(
-		"service.openai_gateway",
-		"[OpenAI passthrough] Retrying explicit compact request once with fallback model (account: %s, from: %s, to: %s, upstream_code: %s)",
-		accountName, fromModel, fallbackModel, extractUpstreamErrorCode(signal.payload),
-	)
-	return retryBody, fallbackModel, true
+	return s.writeOpenAINonStreamingProtocolError(resp, c, message)
 }
