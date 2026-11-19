@@ -31,6 +31,32 @@ async function apiKeyModal() {
  return wrapper
 }
 
+describe('CreateAccountModal upstream request ID header', () => {
+ it('clears an unsaved upstream request ID header when reopened', async () => {
+  createMock.mockClear()
+  const wrapper = mountModal()
+  const selector = '[data-testid="upstream-request-id-header"]'
+  try {
+   const input = wrapper.get<HTMLInputElement>(selector)
+   expect(input.element.value).toBe('')
+   await input.setValue('X-Custom-Request-Id')
+   expect(input.element.value).toBe('X-Custom-Request-Id')
+
+   await wrapper.setProps({ show: false })
+   expect(wrapper.find(selector).exists()).toBe(false)
+   await wrapper.setProps({ show: true })
+   await flushPromises()
+
+   const reopened = wrapper.get<HTMLInputElement>(selector)
+   expect(reopened.element.value).toBe('')
+   expect(reopened.attributes('placeholder')).toBe('x-request-id')
+   expect(createMock).not.toHaveBeenCalled()
+  } finally {
+   wrapper.unmount()
+  }
+ })
+})
+
 describe('CreateAccountModal failover settings', () => {
  it.each(['', '[]'])('preserves missing versus explicit empty retry policy %s', async value => {
   createMock.mockClear()
