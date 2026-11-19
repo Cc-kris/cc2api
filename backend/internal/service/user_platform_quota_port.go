@@ -13,6 +13,7 @@ var ErrUserPlatformQuotaNotFound = errors.New("user platform quota not found")
 
 // UserPlatformQuotaRecord service 层传输结构体（与 repository 层解耦）。
 type UserPlatformQuotaRecord struct {
+	RowID           int64
 	UserID          int64
 	Platform        string
 	DailyLimitUSD   *float64

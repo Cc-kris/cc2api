@@ -343,7 +343,7 @@ func (c *billingCache) GetUserPlatformQuotaCache(ctx context.Context, userID int
 	fields := []string{
 		"daily_usage", "weekly_usage", "monthly_usage", "version", "schema_version",
 		"daily_limit", "weekly_limit", "monthly_limit",
-		"daily_window_start", "weekly_window_start", "monthly_window_start",
+		"daily_window_start", "weekly_window_start", "monthly_window_start", "quota_row_id",
 	}
 	vals, err := c.rdb.HMGet(ctx, key, fields...).Result()
 	if err != nil {
@@ -408,6 +408,7 @@ func (c *billingCache) GetUserPlatformQuotaCache(ctx context.Context, userID int
 		DailyUsageUSD:      parseFloat(vals[0]),
 		WeeklyUsageUSD:     parseFloat(vals[1]),
 		MonthlyUsageUSD:    parseFloat(vals[2]),
+		QuotaRowID:         parseInt64(vals[11]),
 		Version:            parseInt64(vals[3]),
 		SchemaVersion:      parseInt64(vals[4]),
 		DailyLimitUSD:      parseFloatPtr(vals[5]),
@@ -441,7 +442,7 @@ func (c *billingCache) SetUserPlatformQuotaCache(ctx context.Context, userID int
 		return strconv.FormatInt(p.Unix(), 10)
 	}
 
-	pipe.HSet(ctx, key,
+	fields := []any{
 		"daily_usage", entry.DailyUsageUSD,
 		"weekly_usage", entry.WeeklyUsageUSD,
 		"monthly_usage", entry.MonthlyUsageUSD,
@@ -453,7 +454,13 @@ func (c *billingCache) SetUserPlatformQuotaCache(ctx context.Context, userID int
 		"daily_window_start", fmtTimePtr(entry.DailyWindowStart),
 		"weekly_window_start", fmtTimePtr(entry.WeeklyWindowStart),
 		"monthly_window_start", fmtTimePtr(entry.MonthlyWindowStart),
-	)
+		"quota_row_id", entry.QuotaRowID,
+	}
+	if entry.SeedOnly {
+		args := append([]any{int64(ttl / time.Second), entry.SchemaVersion, entry.QuotaRowID}, fields...)
+		return seedQuotaProjection.Run(ctx, c.rdb, []string{key, quotaJournalPendingKey}, args...).Err()
+	}
+	pipe.HSet(ctx, key, fields...)
 	pipe.Expire(ctx, key, ttl)
 	_, err := pipe.Exec(ctx)
 	return err

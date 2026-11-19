@@ -15,6 +15,7 @@ import (
 // UserPlatformQuotaRecord 是 repository 层的传输结构体，
 // 与 ent.UserPlatformQuota 实体解耦，供业务层使用。
 type UserPlatformQuotaRecord struct {
+	RowID              int64
 	UserID             int64
 	Platform           string
 	DailyLimitUSD      *float64
@@ -227,23 +228,19 @@ func (r *userPlatformQuotaRepository) IncrementUsageWithReset(ctx context.Contex
 // 未命中活跃记录时返回 ErrUserPlatformQuotaNotFound。
 func (r *userPlatformQuotaRepository) ResetExpiredWindow(ctx context.Context, userID int64, platform string, window string, newStart time.Time) error {
 	client := clientFromContext(ctx, r.client)
-	upd := client.UserPlatformQuota.Update().
-		Where(
-			userplatformquota.UserIDEQ(userID),
-			userplatformquota.PlatformEQ(platform),
-			userplatformquota.DeletedAtIsNil(),
-		)
+	// The whitelist also protects the column names interpolated into the SQL.
 	switch window {
-	case "daily":
-		upd = upd.SetDailyUsageUsd(0).SetDailyWindowStart(newStart)
-	case "weekly":
-		upd = upd.SetWeeklyUsageUsd(0).SetWeeklyWindowStart(newStart)
-	case "monthly":
-		upd = upd.SetMonthlyUsageUsd(0).SetMonthlyWindowStart(newStart)
+	case "daily", "weekly", "monthly":
 	default:
 		return fmt.Errorf("unknown window %q", window)
 	}
-	n, err := upd.Save(ctx)
+	result, err := client.ExecContext(ctx, fmt.Sprintf(`UPDATE user_platform_quotas
+		SET %[1]s_usage_usd = 0, %[1]s_window_start = $1, %[1]s_reset_at = $1, updated_at = NOW()
+		WHERE user_id = $2 AND platform = $3 AND deleted_at IS NULL`, window), newStart, userID, platform)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
 	if err != nil {
 		return err
 	}
@@ -280,6 +277,7 @@ func (r *userPlatformQuotaRepository) withTx(ctx context.Context, fn func(txCtx 
 // 注意 ent 生成字段名为 DailyLimitUsd（非 DailyLimitUSD）。
 func entQuotaToRecord(e *dbent.UserPlatformQuota) *UserPlatformQuotaRecord {
 	return &UserPlatformQuotaRecord{
+		RowID:              e.ID,
 		UserID:             e.UserID,
 		Platform:           e.Platform,
 		DailyLimitUSD:      e.DailyLimitUsd,
@@ -451,8 +449,7 @@ const batchRows = 6000
 // 注意:snapshots 超过 batchRows 会分多条 SQL 执行且【非单事务】——若某子批失败,
 // 先前子批已写入无法回滚。调用方(flusher)应保证单次 batchSize ≤ batchRows
 // (默认 flush_batch_size=1000 < 6000,安全)。
-// 另注:启用 flusher 后,本绝对值覆盖与 admin 直写 DB(ResetExpiredWindow/UpsertForUser)存在覆盖竞态,
-// 详见 service/user_platform_quota_flusher.go 中 flushOneBatch 的"已知竞态"注释。
+// The journal writer acquires row locks and calls this within its cursor transaction.
 func (r *userPlatformQuotaRepository) BatchSnapshotUsage(ctx context.Context, snapshots []UserPlatformQuotaSnapshot, now time.Time) error {
 	if len(snapshots) == 0 {
 		return nil
@@ -492,7 +489,7 @@ func (r *userPlatformQuotaRepository) BatchSnapshotUsage(ctx context.Context, sn
 			args = append(args,
 				s.UserID, s.Platform,
 				s.DailyUsageUSD, s.WeeklyUsageUSD, s.MonthlyUsageUSD,
-				s.DailyWindowStart, s.WeeklyWindowStart, s.MonthlyWindowStart,
+				nullableQuotaTime(s.DailyWindowStart), nullableQuotaTime(s.WeeklyWindowStart), nullableQuotaTime(s.MonthlyWindowStart),
 			)
 		}
 
@@ -507,6 +504,13 @@ func (r *userPlatformQuotaRepository) BatchSnapshotUsage(ctx context.Context, sn
 		}
 	}
 	return nil
+}
+
+func nullableQuotaTime(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t
 }
 
 // configuredRecords 过滤出至少配置了一档限额的记录；三档全空的记录视为未配置。

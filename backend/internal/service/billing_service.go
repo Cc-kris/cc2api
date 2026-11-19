@@ -32,6 +32,8 @@ type APIKeyRateLimitCacheData struct {
 const UserPlatformQuotaCacheSchemaV1 = int64(1)
 
 type UserPlatformQuotaCacheEntry struct {
+	QuotaRowID      int64
+	SeedOnly        bool // journal cache fill must not overwrite a live projection
 	DailyUsageUSD   float64
 	WeeklyUsageUSD  float64
 	MonthlyUsageUSD float64

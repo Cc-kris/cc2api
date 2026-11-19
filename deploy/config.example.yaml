@@ -1088,6 +1088,12 @@ billing:
   user_platform_quota_cache_ttl_seconds: 86400
   # Cache TTL (seconds) for missing user/platform quota rows; <= 0 falls back to 3600.
   user_platform_quota_sentinel_ttl_seconds: 3600
+  # Optional Redis quota journal. Enable on all instances only after migration
+  # 279 and after configuring persistent Redis with noeviction. Drain before disabling.
+  # See deploy/QUOTA_JOURNAL.md for durability limits and rollback.
+  user_platform_quota_flusher_enabled: false
+  user_platform_quota_flush_interval_ms: 2000
+  user_platform_quota_flush_batch_size: 1000  # maximum 6000
   # In-flight balance reservation (Redis, balance mode only). At admission the
   # gateway estimates the request's maximum cost with the same pricing function
   # used for billing (input ~ body bytes / 4, output = max_tokens) and atomically

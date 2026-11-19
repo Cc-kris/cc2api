@@ -666,7 +666,10 @@ type ProxyProbeConfig struct {
 }
 
 type BillingConfig struct {
-	CircuitBreaker CircuitBreakerConfig `mapstructure:"circuit_breaker"`
+	UserPlatformQuotaFlusherEnabled  bool                 `mapstructure:"user_platform_quota_flusher_enabled"`
+	UserPlatformQuotaFlushIntervalMs int                  `mapstructure:"user_platform_quota_flush_interval_ms"`
+	UserPlatformQuotaFlushBatchSize  int                  `mapstructure:"user_platform_quota_flush_batch_size"`
+	CircuitBreaker                   CircuitBreakerConfig `mapstructure:"circuit_breaker"`
 	// UserPlatformQuotaCacheTTLSeconds 用户 × 平台 quota 缓存 TTL（秒），默认 86400=1天，覆盖典型 daily 窗口。
 	// 消费点：
 	//   - billing_cache_service.cacheWriteWorker 异步累加
@@ -1691,6 +1694,9 @@ func setDefaults() {
 	viper.SetDefault("billing.circuit_breaker.reset_timeout_seconds", 30)
 	viper.SetDefault("billing.circuit_breaker.half_open_requests", 3)
 	viper.SetDefault("billing.user_platform_quota_cache_ttl_seconds", 86400)
+	viper.SetDefault("billing.user_platform_quota_flusher_enabled", false)
+	viper.SetDefault("billing.user_platform_quota_flush_interval_ms", 2000)
+	viper.SetDefault("billing.user_platform_quota_flush_batch_size", 1000)
 	viper.SetDefault("billing.inflight_reservation.enabled", true)
 	viper.SetDefault("billing.inflight_reservation.ttl_seconds", 900)
 	viper.SetDefault("billing.inflight_reservation.default_max_tokens", 8192)

@@ -105,6 +105,7 @@ func provideCleanup(
 	groupUsageRollup *service.CustomGroupUsageRollup,
 	financeRuntime *service.FinanceRuntime,
 	upstreamFinanceSyncRuntime *service.UpstreamFinanceSyncRuntime,
+	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -335,6 +336,8 @@ func provideCleanup(
 		}
 
 		runParallel(parallelSteps)
+		// Flush after producers stop, before closing Redis and PostgreSQL.
+		quotaFlusher.Stop()
 		runSequential(infraSteps)
 
 		// Check if context timed out

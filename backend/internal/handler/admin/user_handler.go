@@ -1032,7 +1032,7 @@ func (h *UserHandler) UpdateUserPlatformQuotas(c *gin.Context) {
 	if h.billingCache != nil {
 		for _, p := range service.AllowedQuotaPlatforms {
 			if err := h.billingCache.DeleteUserPlatformQuotaCache(ctx, userID, p); err != nil {
-				slog.Warn("quota cache invalidation failed", "user_id", userID, "platform", p, "err", err)
+				slog.Error("ALERT: quota cache invalidation failed after UpsertForUser; existing quota cache may remain active until expiry; retry invalidation", "user_id", userID, "platform", p, "err", err)
 			}
 		}
 	}
@@ -1116,7 +1116,7 @@ func (h *UserHandler) ResetUserPlatformQuotaWindow(c *gin.Context) {
 
 	if h.billingCache != nil {
 		if err := h.billingCache.DeleteUserPlatformQuotaCache(ctx, userID, req.Platform); err != nil {
-			slog.Warn("quota cache invalidation failed", "user_id", userID, "platform", req.Platform, "err", err)
+			slog.Error("ALERT: quota cache invalidation failed after ResetExpiredWindow; existing quota cache may remain active until expiry; retry invalidation", "user_id", userID, "platform", req.Platform, "err", err)
 		}
 	}
 

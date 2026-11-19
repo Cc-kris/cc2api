@@ -193,9 +193,14 @@ func (a *genericUserPlatformQuotaAdapter) ResetExpiredWindow(ctx context.Context
 	return err
 }
 
+func (a *userPlatformQuotaServiceAdapter) ApplyQuotaUsage(ctx context.Context, events []service.QuotaUsageEvent) error {
+	return a.inner.ApplyQuotaUsage(ctx, events)
+}
+
 // toServiceRecord 将 repository.UserPlatformQuotaRecord 转换为 service.UserPlatformQuotaRecord。
 func toServiceRecord(rec *UserPlatformQuotaRecord) *service.UserPlatformQuotaRecord {
 	return &service.UserPlatformQuotaRecord{
+		RowID:              rec.RowID,
 		UserID:             rec.UserID,
 		Platform:           rec.Platform,
 		DailyLimitUSD:      rec.DailyLimitUSD,

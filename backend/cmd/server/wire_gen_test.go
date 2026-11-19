@@ -85,6 +85,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // customGroupUsageRollup
 		nil, // financeRuntime
 		nil, // upstreamFinanceSyncRuntime
+		nil, // quotaFlusher
 	)
 
 	require.NotPanics(t, func() {
