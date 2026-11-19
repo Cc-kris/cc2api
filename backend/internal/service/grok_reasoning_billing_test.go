@@ -72,7 +72,7 @@ func TestGrokT27RawChatReasoningBillingPreservesClientUsage(t *testing.T) {
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(payload))}
-			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+			svc := &OpenAIGatewayService{}
 			const model = "grok-4.6"
 			result, err := svc.bufferRawChatCompletions(c, resp, &Account{Platform: PlatformGrok}, model, model, model, nil, nil, time.Now())
 			require.NoError(t, err)
