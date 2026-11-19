@@ -194,10 +194,26 @@ func TestGrokVideoBindingSurvivesCacheLossAndSettlesOnce(t *testing.T) {
 
 	// Even a stale same-scope Redis value can't reroute the task.
 	require.NoError(t, cache.SetSessionAccountID(ctx, group.ID, cacheKey, owner.ID+1, time.Minute))
+	// An approved locator alone is not proof of billable completion. Only
+	// the official xAI terminal status (done) plus a locator can settle.
 	upstream.statusBody.Store(`{"status":"completed","video":{"url":"https://vidgen.x.ai/fixture.mp4?sig=fixture"}}`)
+	nonterminal := request(http.MethodGet, statusPath, "", key)
+	require.Equal(t, http.StatusOK, nonterminal.Code, nonterminal.Body.String())
+	require.JSONEq(t, fmt.Sprintf(`{"status":"completed","video":{"url":%q}}`, "/v1/videos/"+id+"/content"), nonterminal.Body.String())
+	assertNoDebit()
+	require.Zero(t, billing.calls.Load())
+
+	upstream.statusBody.Store(`{"status":"done"}`)
+	withoutLocator := request(http.MethodGet, statusPath, "", key)
+	require.Equal(t, http.StatusOK, withoutLocator.Code, withoutLocator.Body.String())
+	require.JSONEq(t, `{"status":"done"}`, withoutLocator.Body.String())
+	assertNoDebit()
+	require.Zero(t, billing.calls.Load())
+
+	upstream.statusBody.Store(`{"status":"done","video":{"url":"https://vidgen.x.ai/fixture.mp4?sig=fixture"}}`)
 	complete := request(http.MethodGet, statusPath, "", key)
 	require.Equal(t, http.StatusOK, complete.Code, complete.Body.String())
-	require.JSONEq(t, fmt.Sprintf(`{"status":"completed","video":{"url":%q}}`, "/v1/videos/"+id+"/content"), complete.Body.String())
+	require.JSONEq(t, fmt.Sprintf(`{"status":"done","video":{"url":%q}}`, "/v1/videos/"+id+"/content"), complete.Body.String())
 	require.EqualValues(t, 1, billing.calls.Load())
 	require.ErrorIs(t, billing.firstErr, service.ErrAccountNotFound)
 	assertNoDebit()
