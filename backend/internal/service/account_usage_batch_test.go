@@ -130,6 +130,50 @@ func TestGetAccountUsageBatchGrokUsesLoadedAccountWithoutPersisting(t *testing.T
 	}
 }
 
+func TestGetAccountUsageBatchGrokProjectsUpdatedCanonicalSnapshot(t *testing.T) {
+	const id int64 = 31
+	const firstAt = "2026-11-19T12:00:00Z"
+	const nextAt = "2026-11-19T12:05:00Z"
+	snapshot := func(tier, at string, remaining int64) map[string]any {
+		return map[string]any{
+			"subscription_tier": tier,
+			"updated_at":        at,
+			"requests":          map[string]any{"limit": int64(100), "remaining": remaining},
+		}
+	}
+	account := &Account{ID: id, Platform: PlatformGrok, Type: AccountTypeOAuth, Extra: map[string]any{
+		"grok_usage_snapshot": snapshot("supergrok", firstAt, 70),
+		"grok_quota_snapshot": snapshot("free", nextAt, 1), // Stale legacy value despite its later timestamp.
+	}}
+	// Feed only persisted data through a fake repository; there is no probe client or token.
+	repo := &batchUsageAccountRepo{accounts: []*Account{account}}
+	svc := &AccountUsageService{accountRepo: repo, grokQuotaFetcher: NewGrokQuotaFetcher()}
+	project := func() *UsageInfo {
+		usage, failures, err := svc.GetUsageBatch(context.Background(), []int64{id}, false)
+		require.NoError(t, err)
+		require.Empty(t, failures)
+		require.NotNil(t, usage[id])
+		require.NotNil(t, usage[id].GrokRequestQuota)
+		require.NotNil(t, usage[id].GrokRequestQuota.Remaining)
+		return usage[id]
+	}
+	assertProjection := func(usage *UsageInfo, tier, at string, remaining int64) {
+		require.Equal(t, "passive", usage.Source)
+		require.Equal(t, "observed", usage.GrokQuotaSnapshotState)
+		require.Equal(t, tier, usage.SubscriptionTier)
+		require.Equal(t, at, usage.UpdatedAt.Format(time.RFC3339))
+		require.Equal(t, remaining, *usage.GrokRequestQuota.Remaining)
+	}
+
+	first := project()
+	assertProjection(first, "supergrok", firstAt, 70)
+	account.Extra["grok_usage_snapshot"] = snapshot("supergrok_heavy", nextAt, 55)
+	next := project()
+	assertProjection(next, "supergrok_heavy", nextAt, 55)
+	assertProjection(first, "supergrok", firstAt, 70)
+	require.Equal(t, [][]int64{{id}, {id}}, repo.loads)
+}
+
 func TestGetAccountUsageBatchAnthropicRemainsPassive(t *testing.T) {
 	for _, force := range []bool{false, true} {
 		account := &Account{ID: 21, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Extra: map[string]any{
