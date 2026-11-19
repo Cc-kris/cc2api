@@ -1,10 +1,15 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -120,6 +125,47 @@ func TestAliasOpenAIOAuthReservedToolNames_AllowedToolsCollisionIsAtomic(t *test
 	require.False(t, changed)
 	require.Nil(t, reverse)
 	require.Equal(t, original, string(body))
+}
+
+func TestOpenAIGatewayService_ForwardRejectsReservedAliasCollision(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const body = `{
+		"model":"gpt-5.5","instructions":"Local test","input":"Hello",
+		"tools":[
+			{"type":"function","name":"python","parameters":{"type":"object"}},
+			{"type":"function","name":"python__sub2api","parameters":{"type":"object"}}
+		],
+		"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"python"}]}
+	}`
+	for _, tc := range []struct {
+		name        string
+		passthrough bool
+	}{
+		{"transform", false},
+		{"passthrough", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			upstream := &httpUpstreamRecorder{err: errors.New("unexpected upstream dispatch")}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := &Account{
+				ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				Status: StatusActive, Schedulable: true, Concurrency: 1,
+				Credentials: map[string]any{"access_token": "synthetic-test-token"},
+				Extra:       map[string]any{"openai_passthrough": tc.passthrough},
+			}
+
+			result, err := svc.Forward(context.Background(), c, account, []byte(body))
+			require.Empty(t, upstream.requests)
+			require.Nil(t, result)
+			require.ErrorContains(t, err, `both normalize to "python__sub2api"`)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.JSONEq(t, `{"error":{"type":"invalid_request_error","param":"tools","message":"tool names \"python\" and \"python__sub2api\" both normalize to \"python__sub2api\""}}`, rec.Body.String())
+		})
+	}
 }
 
 func TestAliasOpenAIOAuthReservedToolNamesIsAtomic(t *testing.T) {
