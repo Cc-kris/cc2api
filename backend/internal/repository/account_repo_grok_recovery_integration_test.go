@@ -1,0 +1,154 @@
+//go:build integration
+
+package repository
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGrokRepositoryClearRateLimitIfObserved(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	cache := &schedulerCacheRecorder{}
+	repo := newAccountRepositoryWithSQL(client, tx, cache)
+	account := mustCreateGrokCatalogAccount(t, client, "generation-test")
+	old := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	current := old.Add(time.Second)
+	reset := current.Add(time.Hour)
+	overload := reset.Add(time.Hour)
+	_, err := client.Account.UpdateOneID(account.ID).SetRateLimitedAt(current).SetRateLimitResetAt(reset).SetOverloadUntil(overload).Save(ctx)
+	require.NoError(t, err)
+
+	for _, observed := range [][2]time.Time{{old, reset}, {current, reset.Add(time.Second)}} {
+		applied, clearErr := repo.ClearRateLimitIfObserved(ctx, account.ID, observed[0], observed[1])
+		require.NoError(t, clearErr)
+		require.False(t, applied)
+	}
+	require.Equal(t, 0, grokCatalogOutboxCount(t, tx, account.ID))
+	require.Len(t, cache.setAccounts, 2)
+	require.True(t, cache.setAccounts[1].RateLimitedAt.Equal(current))
+
+	applied, err := repo.ClearRateLimitIfObserved(ctx, account.ID, current, reset)
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Equal(t, 1, grokCatalogOutboxCount(t, tx, account.ID))
+	require.Len(t, cache.setAccounts, 3)
+	cached := cache.setAccounts[2]
+	require.Nil(t, cached.RateLimitedAt)
+	require.Nil(t, cached.RateLimitResetAt)
+	require.True(t, cached.OverloadUntil.Equal(overload))
+
+	_, err = client.Account.UpdateOneID(account.ID).SetType(service.AccountTypeAPIKey).SetRateLimitedAt(current).SetRateLimitResetAt(reset).Save(ctx)
+	require.NoError(t, err)
+	applied, err = repo.ClearRateLimitIfObserved(ctx, account.ID, current, reset)
+	require.NoError(t, err)
+	require.False(t, applied)
+	require.Equal(t, 1, grokCatalogOutboxCount(t, tx, account.ID))
+}
+
+func TestGrokRepositoryCredentialCASRequiresCurrentProxyAndCredentials(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	cache := &schedulerCacheRecorder{}
+	repo := newAccountRepositoryWithSQL(client, tx, cache)
+	proxy := mustCreateProxy(t, client, &service.Proxy{Name: "cas-proxy"})
+	credentials := map[string]any{"access_token": "fixture-old", "refresh_token": "fixture-refresh"}
+	rotated := map[string]any{"access_token": "fixture-next", "refresh_token": "fixture-rotated"}
+	account := mustCreateAccount(t, client, &service.Account{Name: "cas-account", Platform: service.PlatformGrok, Credentials: credentials})
+	_, err := client.Account.UpdateOneID(account.ID).SetProxyID(proxy.ID).Save(ctx)
+	require.NoError(t, err)
+
+	applied, err := repo.UpdateGrokOAuthCredentialsIfUnchanged(ctx, account.ID, credentials, nil, rotated)
+	require.NoError(t, err)
+	require.False(t, applied)
+	applied, err = repo.SetGrokOAuthRefreshErrorIfCredentialsUnchanged(ctx, account.ID, credentials, nil, "proxy has changed")
+	require.NoError(t, err)
+	require.False(t, applied)
+	applied, err = repo.SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(ctx, account.ID, credentials, nil, time.Now().Add(time.Hour), "proxy has changed")
+	require.NoError(t, err)
+	require.False(t, applied)
+	require.Zero(t, grokCatalogOutboxCount(t, tx, account.ID))
+	require.Empty(t, cache.setAccounts)
+
+	applied, err = repo.UpdateGrokOAuthCredentialsIfUnchanged(ctx, account.ID, credentials, &proxy.ID, rotated)
+	require.NoError(t, err)
+	require.True(t, applied)
+	applied, err = repo.SetGrokOAuthRefreshErrorIfCredentialsUnchanged(ctx, account.ID, credentials, &proxy.ID, "credentials have changed")
+	require.NoError(t, err)
+	require.False(t, applied)
+	applied, err = repo.SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(ctx, account.ID, credentials, &proxy.ID, time.Now().Add(time.Hour), "credentials have changed")
+	require.NoError(t, err)
+	require.False(t, applied)
+	require.Equal(t, 1, grokCatalogOutboxCount(t, tx, account.ID))
+	require.Len(t, cache.setAccounts, 1)
+	require.Equal(t, rotated, cache.setAccounts[0].Credentials)
+	require.Equal(t, service.StatusActive, cache.setAccounts[0].Status)
+}
+
+func TestGrokRepositoryRefreshCursorExactBoundaryAndFilters(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	repo := newAccountRepositoryWithSQL(client, tx, nil)
+	seed := func(name, refresh string) *service.Account {
+		return mustCreateAccount(t, client, &service.Account{Name: name, Platform: service.PlatformGrok, Credentials: map[string]any{"refresh_token": refresh}})
+	}
+	first := seed("paused-active", "fixture-paused")
+	_, err := client.Account.UpdateOneID(first.ID).SetSchedulable(false).Save(ctx)
+	require.NoError(t, err)
+	seed("blank-refresh-token", "  ")
+	cooldown := seed("retry-cooldown", "fixture-cooldown")
+	_, err = client.Account.UpdateOneID(cooldown.ID).SetTempUnschedulableUntil(time.Now().Add(time.Hour)).SetTempUnschedulableReason("token refresh retry exhausted: test").Save(ctx)
+	require.NoError(t, err)
+	last := seed("eligible-last", "fixture-last")
+
+	options := service.OAuthRefreshPageOptions{Platforms: []string{service.PlatformGrok}, AfterID: first.ID - 1, Limit: 1, ActiveOnly: true, RequireRefreshToken: true, ExcludeRetryCooldown: true}
+	page, err := repo.ListOAuthRefreshCandidatePage(ctx, options)
+	require.NoError(t, err)
+	require.True(t, page.HasMore)
+	require.Equal(t, first.ID, page.NextAfterID)
+	require.Len(t, page.Accounts, 1)
+	require.Equal(t, first.ID, page.Accounts[0].ID)
+	options.AfterID = page.NextAfterID
+	page, err = repo.ListOAuthRefreshCandidatePage(ctx, options)
+	require.NoError(t, err)
+	require.False(t, page.HasMore)
+	require.Len(t, page.Accounts, 1)
+	require.Equal(t, last.ID, page.Accounts[0].ID)
+}
+
+func TestGrokRepositoryObservedClearAndOutboxRollBackTogether(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	repo := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, &schedulerCacheRecorder{})
+	account := mustCreateGrokCatalogAccount(t, client, "clear-outbox-rollback")
+	limited := time.Now().UTC().Truncate(time.Second)
+	reset := limited.Add(time.Hour)
+	_, err := client.Account.UpdateOneID(account.ID).SetRateLimitedAt(limited).SetRateLimitResetAt(reset).Save(ctx)
+	require.NoError(t, err)
+
+	// A rejected outbox insertion must not leave a cleared account behind.
+	_, err = tx.ExecContext(ctx, `ALTER TABLE scheduler_outbox ADD CONSTRAINT test_reject_outbox CHECK (false) NOT VALID`)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `SAVEPOINT before_clear`)
+	require.NoError(t, err)
+	applied, err := repo.ClearRateLimitIfObserved(dbent.NewTxContext(ctx, tx), account.ID, limited, reset)
+	require.Error(t, err)
+	require.False(t, applied)
+	_, err = tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT before_clear`)
+	require.NoError(t, err)
+	stored, err := client.Account.Get(ctx, account.ID)
+	require.NoError(t, err)
+	require.True(t, stored.RateLimitedAt.Equal(limited))
+	require.True(t, stored.RateLimitResetAt.Equal(reset))
+	require.Zero(t, grokCatalogOutboxCount(t, tx, account.ID))
+}
