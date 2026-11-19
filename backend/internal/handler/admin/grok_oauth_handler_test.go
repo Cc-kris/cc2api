@@ -144,7 +144,8 @@ func TestGrokOAuthHandlerQueryQuotaProbesUpstream(t *testing.T) {
 			require.NotContains(t, string(bodies[i]), `"store"`)
 		}
 	}
-	require.NotNil(t, repo.updates[42])
+	require.Contains(t, rec.Body.String(), `"persisted":false`)
+	require.Empty(t, repo.updates, "manual quota diagnostics must not persist scheduling evidence")
 }
 
 func TestGrokOAuthHandlerResetQuotaReturnsUnsupported(t *testing.T) {
