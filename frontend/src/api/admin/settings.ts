@@ -1405,22 +1405,6 @@ export async function resetWebSearchUsage(payload: {
   );
 }
 
-export interface XSearchPriceResponse {
-  price_per_request: string
-}
-
-export async function getXSearchPrice(): Promise<XSearchPriceResponse> {
-  const { data } = await apiClient.get<XSearchPriceResponse>("/admin/settings/x-search-price")
-  return data
-}
-
-export async function updateXSearchPrice(pricePerRequest: string): Promise<XSearchPriceResponse> {
-  const { data } = await apiClient.put<XSearchPriceResponse>("/admin/settings/x-search-price", {
-    price_per_request: pricePerRequest,
-  })
-  return data
-}
-
 export const settingsAPI = {
   getSettings,
   updateSettings,
@@ -1449,8 +1433,6 @@ export const settingsAPI = {
   updateWebSearchEmulationConfig,
   testWebSearchEmulation,
   resetWebSearchUsage,
-  getXSearchPrice,
-  updateXSearchPrice,
 };
 
 export default settingsAPI;

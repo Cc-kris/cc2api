@@ -1480,19 +1480,6 @@
                 </p>
               </div>
 
-              <!-- x_search price -->
-              <div class="border-t border-gray-100 pt-4 dark:border-dark-700">
-                <label class="font-medium text-gray-900 dark:text-white">{{ t("admin.settings.registration.xSearchPrice") }}</label>
-                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t("admin.settings.registration.xSearchPriceHint") }}</p>
-                <p v-if="xSearchPriceLoadError" class="mt-1 text-sm text-amber-700 dark:text-amber-300">{{ t("admin.settings.registration.xSearchPriceLoadError") }}</p>
-                <div class="mt-3 flex max-w-md items-center gap-2">
-                  <label class="sr-only" for="settings-x-search-price">{{ t("admin.settings.registration.xSearchPrice") }}</label>
-                  <input id="settings-x-search-price" v-model="xSearchPricePerRequest" type="text" inputmode="decimal" class="input" placeholder="0.0010000000" :disabled="xSearchPriceLoading || xSearchPriceSaving" />
-                  <span class="whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">USD / request</span>
-                </div>
-                <p v-if="xSearchPriceSaveError" class="mt-1 text-sm text-red-600 dark:text-red-400">{{ t("admin.settings.registration.xSearchPriceSaveError") }}</p>
-              </div>
-
               <!-- Promo Code -->
               <div
                 class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700"
@@ -7549,11 +7536,6 @@ const smtpPasswordManuallyEdited = ref(false);
 const testEmailAddress = ref("");
 const registrationEmailSuffixWhitelistTags = ref<string[]>([]);
 const registrationEmailSuffixWhitelistDraft = ref("");
-const xSearchPricePerRequest = ref("");
-const xSearchPriceLoading = ref(false);
-const xSearchPriceSaving = ref(false);
-const xSearchPriceLoadError = ref(false);
-const xSearchPriceSaveError = ref(false);
 const tablePageSizeOptionsInput = ref("10, 20, 50, 100");
 
 // Admin API Key 状态
@@ -8665,20 +8647,6 @@ async function loadSettings(): Promise<boolean> {
       settings.sales_pricing_resolver_enabled !== false;
     confirmedOpenAITeamLinkedResolverEnabled.value =
       settings.openai_team_linked_resolver_enabled !== false;
-    const getXSearchPrice = (adminAPI.settings as typeof adminAPI.settings & { getXSearchPrice?: () => Promise<{ price_per_request: string }> }).getXSearchPrice;
-    if (getXSearchPrice) {
-      xSearchPriceLoading.value = true;
-      xSearchPriceLoadError.value = false;
-      try {
-        xSearchPricePerRequest.value = (await getXSearchPrice()).price_per_request || "";
-      } catch {
-        // This optional endpoint must not make the legacy settings page fail.
-        xSearchPricePerRequest.value = "";
-        xSearchPriceLoadError.value = true;
-      } finally {
-        xSearchPriceLoading.value = false;
-      }
-    }
     form.balance_low_notify_excluded_user_ids = Array.isArray(settings.balance_low_notify_excluded_user_ids)
       ? [...settings.balance_low_notify_excluded_user_ids]
       : [];
@@ -8892,7 +8860,6 @@ async function saveSettings() {
     return;
   }
   saving.value = true;
-  xSearchPriceSaveError.value = false;
   let settingsUpdateRequested = false;
   const pendingSalesPricingResolverEnabled = form.sales_pricing_resolver_enabled;
   const pendingSalesPricingChangeReason = salesPricingChangeReason.value;
@@ -9426,19 +9393,6 @@ async function saveSettings() {
     schedulerSubscriptionPriority.value = updated.openai_advanced_scheduler_subscription_priority_enabled ?? false;
     form.account_scheduling_thresholds = { openai: 100, anthropic: 100, grok: 100, ...updated.account_scheduling_thresholds };
     form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas);
-    const updateXSearchPrice = (adminAPI.settings as typeof adminAPI.settings & { updateXSearchPrice?: (price: string) => Promise<{ price_per_request: string }> }).updateXSearchPrice;
-    if (updateXSearchPrice) {
-      xSearchPriceSaving.value = true;
-      xSearchPriceSaveError.value = false;
-      try {
-        xSearchPricePerRequest.value = (await updateXSearchPrice(xSearchPricePerRequest.value.trim())).price_per_request;
-      } catch (error: unknown) {
-        xSearchPriceSaveError.value = true;
-        appStore.showError(extractApiErrorMessage(error, t("admin.settings.registration.xSearchPriceSaveError")));
-      } finally {
-        xSearchPriceSaving.value = false;
-      }
-    }
     registrationEmailSuffixWhitelistTags.value =
       normalizeRegistrationEmailSuffixDomains(
         updated.registration_email_suffix_whitelist,
@@ -9500,7 +9454,7 @@ async function saveSettings() {
     // Refresh cached settings so sidebar/header update immediately
     await appStore.fetchPublicSettings(true);
     await adminSettingsStore.fetch(true);
-    if (wsOk && !xSearchPriceSaveError.value) {
+    if (wsOk) {
       salesPricingChangeReason.value = "";
       openAITeamLinkedChangeReason.value = "";
       appStore.showSuccess(t("admin.settings.settingsSaved"));

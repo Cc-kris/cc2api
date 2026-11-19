@@ -820,6 +820,13 @@
           </div>
         </div>
 
+        <GroupSearchPriceField
+          v-if="createForm.platform === 'grok'"
+          id="create-group-search-price"
+          ref="createSearchPriceField"
+          v-model="createSearchPrice"
+        />
+
         <!-- Grok 视频生成计费配置 -->
         <div v-if="createForm.platform === 'grok'" class="border-t pt-4">
           <label class="block mb-2 font-medium text-gray-700 dark:text-gray-300">
@@ -2110,6 +2117,13 @@
           </div>
         </div>
 
+        <GroupSearchPriceField
+          v-if="editForm.platform === 'grok'"
+          id="edit-group-search-price"
+          ref="editSearchPriceField"
+          v-model="editSearchPrice"
+        />
+
         <!-- Grok 视频生成计费配置 -->
         <div v-if="editForm.platform === 'grok'" class="border-t pt-4">
           <label class="block mb-2 font-medium text-gray-700 dark:text-gray-300">
@@ -3071,6 +3085,7 @@ import PlatformIcon from "@/components/common/PlatformIcon.vue";
 import { GROUP_PLATFORM_OPTIONS } from "@/constants/platforms";
 import { platformLabel } from "@/utils/platformColors";
 import Icon from "@/components/icons/Icon.vue";
+import GroupSearchPriceField from "@/components/admin/group/GroupSearchPriceField.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
@@ -3317,6 +3332,11 @@ const sortState = reactive({
 let abortController: AbortController | null = null;
 
 const showCreateModal = ref(false);
+const createSearchPrice = ref("");
+const editSearchPrice = ref("");
+const initialSearchPrice = ref("");
+const createSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
+const editSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
 const showEditModal = ref(false);
 const showDeleteDialog = ref(false);
 const showSortModal = ref(false);
@@ -3893,6 +3913,7 @@ const closeCreateModal = () => {
     accountSearchRunner.clearKey(getCreateRuleSearchKey(rule));
   });
   clearAllAccountSearchState();
+  createSearchPrice.value = "";
   createForm.name = "";
   createForm.description = "";
   createForm.platform = "anthropic";
@@ -3973,11 +3994,16 @@ const handleCreateGroup = async () => {
     appStore.showError(t("admin.groups.nameRequired"));
     return;
   }
+  const saveSearchPrice = createForm.platform === "grok";
+  const searchPrice = saveSearchPrice ? createSearchPriceField.value?.validate(true) : undefined;
+  if (saveSearchPrice && searchPrice === undefined) return;
+
   submitting.value = true;
   try {
     // 构建请求数据，包含模型路由配置
     const requestData = {
       ...createForm,
+      ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
 		model_pricing: parseGroupModelPricing(createForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
         createForm.daily_limit_usd as number | string | null,
@@ -4039,6 +4065,8 @@ const handleCreateGroup = async () => {
 
 const handleEdit = async (group: AdminGroup) => {
   editingGroup.value = group;
+  initialSearchPrice.value = group.search_price_per_1k ?? "";
+  editSearchPrice.value = initialSearchPrice.value;
   editForm.name = group.name;
   editForm.description = group.description || "";
   editForm.platform = group.platform;
@@ -4120,11 +4148,16 @@ const handleUpdateGroup = async () => {
     return;
   }
 
+  const saveSearchPrice = editForm.platform === "grok" && editSearchPrice.value !== initialSearchPrice.value;
+  const searchPrice = saveSearchPrice ? editSearchPriceField.value?.validate(true) : undefined;
+  if (saveSearchPrice && searchPrice === undefined) return;
+
   submitting.value = true;
   try {
     // 转换 fallback_group_id: null -> 0 (后端使用 0 表示清除)
     const payload = {
       ...editForm,
+      ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
 		model_pricing: parseGroupModelPricing(editForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
         editForm.daily_limit_usd as number | string | null,

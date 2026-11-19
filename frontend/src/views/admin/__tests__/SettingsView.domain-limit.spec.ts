@@ -46,6 +46,5 @@ describe('SettingsView registration domain limit', () => {
     expect(wrapper.find('label[for="settings-translation-timeout"]').exists()).toBe(true)
     expect(wrapper.find('label[for="settings-registration-domain-limit"]').exists()).toBe(true)
     expect(wrapper.find('#settings-registration-domain-limit').exists()).toBe(true)
-    expect(wrapper.find('label[for="settings-x-search-price"]').exists()).toBe(true)
   })
 })

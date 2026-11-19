@@ -2568,6 +2568,11 @@ export default {
         finalPricePreview: '最终单张价格预览',
         notConfigured: '未配置'
       },
+      searchPricing: {
+        label: 'Grok 搜索价格（美元／千次）',
+        hint: '留空使用默认价：每千次 5 美元。填写 0 表示免费。',
+        invalid: '请输入非负小数，整数部分最多 12 位，小数部分最多 8 位。'
+      },
       videoPricing: {
         title: 'Grok 视频生成计费',
         description: '按视频分辨率配置每秒基础单价，留空时使用 xAI 官方默认价格',
@@ -7091,10 +7096,6 @@ export default {
         domainLimit: '注册主域名数量限制',
         domainLimitHint: '按邮箱主域名限制账号数量，关闭时不生效。',
         domainLimitUnit: '个账号/主域名',
-        xSearchPrice: 'x_search 按次价格',
-        xSearchPriceHint: '填写正数 USD，最多 10 位小数。留空表示不启用 x_search 计价。',
-        xSearchPriceLoadError: 'x_search 价格暂时不可用，其他设置仍可编辑。',
-        xSearchPriceSaveError: 'x_search 价格保存失败，其他设置已保留。',
         promoCode: '优惠码',
         promoCodeHint: '允许用户在注册时使用优惠码',
         invitationCode: '邀请码注册',

@@ -2483,6 +2483,11 @@ export default {
         finalPricePreview: 'Final per-image price preview',
         notConfigured: 'Not configured'
       },
+      searchPricing: {
+        label: 'Grok search price (USD per 1,000 searches)',
+        hint: 'Leave blank to use the default of $5 per 1,000 searches. Enter 0 to make searches free.',
+        invalid: 'Enter a non-negative decimal with up to 12 digits before and 8 digits after the decimal separator.'
+      },
       videoPricing: {
         title: 'Grok Video Generation Pricing',
         description: 'Configure per-second base prices by resolution. Empty values use the official xAI defaults.',
@@ -6925,10 +6930,6 @@ export default {
         domainLimit: 'Registration domain limit',
         domainLimitHint: 'Limit accounts per email domain; inactive when disabled.',
         domainLimitUnit: 'accounts/domain',
-        xSearchPrice: 'x_search price per request',
-        xSearchPriceHint: 'Positive USD decimal, up to 10 fractional digits. Leave empty to keep x_search unpriced.',
-        xSearchPriceLoadError: 'x_search price is temporarily unavailable; other settings can still be edited.',
-        xSearchPriceSaveError: 'x_search price could not be saved. Your other settings were kept.',
         promoCode: 'Promo Code',
         promoCodeHint: 'Allow users to use promo codes during registration',
         invitationCode: 'Invitation Code Registration',
