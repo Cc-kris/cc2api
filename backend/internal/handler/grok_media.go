@@ -269,13 +269,17 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				return
 			}
 			if lastFailoverErr != nil {
-				h.handleFailoverExhausted(c, lastFailoverErr, false)
+				h.finishGrokMediaFailover(c, lastFailoverErr, false)
 			} else {
 				h.errorResponse(c, http.StatusBadGateway, "api_error", "Upstream request failed")
 			}
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if lastFailoverErr.IsCredentialFailure() {
+				h.finishGrokMediaFailover(c, lastFailoverErr, false)
+				return
+			}
 			if endpoint.IsGenerationRequest() {
 				markOpsRoutingCapacityLimited(c)
 				h.errorResponse(c, http.StatusServiceUnavailable, "grok_media_no_eligible_account", "No eligible Grok media accounts")
@@ -311,6 +315,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					zap.Bool("probe_failed", eligibilityErr != nil),
 				)
 				if switchCount >= maxAccountSwitches {
+					if lastFailoverErr.IsCredentialFailure() {
+						h.finishGrokMediaFailover(c, lastFailoverErr, false)
+						return
+					}
 					markOpsRoutingCapacityLimited(c)
 					h.errorResponse(c, http.StatusServiceUnavailable, "grok_media_no_eligible_account", "No eligible Grok media accounts")
 					return
@@ -374,19 +382,24 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					writeGrokMediaPressure(c, h, failoverErr)
 					return
 				}
+				if failoverErr.IsCredentialFailure() && (grokCredentialStopsFailover(failoverErr) ||
+					endpoint.IsVideoLookupRequest() || pressureRetryErr != nil || c.Writer.Written()) {
+					h.finishGrokMediaFailover(c, failoverErr, c.Writer.Written())
+					return
+				}
 				if failoverErr.ShouldReportAccountScheduleFailure() {
 					h.gatewayService.ReportOpenAIAccountScheduleModelResult(account.ID, grokMediaScheduleModel(account, routingModel, nil), false, nil)
 				}
 				if c.Writer.Size() != writerSizeBeforeForward {
-					h.handleFailoverExhausted(c, failoverErr, true)
+					h.finishGrokMediaFailover(c, failoverErr, true)
 					return
 				}
 				if !failoverErr.ShouldRetryNextAccount() {
-					h.handleFailoverExhausted(c, failoverErr, false)
+					h.finishGrokMediaFailover(c, failoverErr, false)
 					return
 				}
 				if endpoint.IsVideoLookupRequest() {
-					h.handleFailoverExhausted(c, failoverErr, false)
+					h.finishGrokMediaFailover(c, failoverErr, false)
 					return
 				}
 				if retryLimit := sameAccountRetryLimit(c.Request.Context(), h.cfg, account, failoverErr); retryLimit > 0 {
@@ -410,12 +423,12 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				failedAccountIDs[account.ID] = struct{}{}
 				lastFailoverErr = failoverErr
 				if switchCount >= maxAccountSwitches {
-					h.handleFailoverExhausted(c, failoverErr, false)
+					h.finishGrokMediaFailover(c, failoverErr, false)
 					return
 				}
 				switchCount++
 				if shouldRespectOAuth429StormStop(c.Request.Context(), h.cfg) && h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
-					h.handleFailoverExhausted(c, failoverErr, false)
+					h.finishGrokMediaFailover(c, failoverErr, false)
 					return
 				}
 				reqLog.Warn("grok_media.upstream_failover_switching",
@@ -471,6 +484,19 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 		return
 	}
+}
+
+func (h *OpenAIGatewayHandler) finishGrokMediaFailover(c *gin.Context, failure *service.UpstreamFailoverError, committed bool) {
+	if failure.IsCredentialFailure() {
+		writeGrokCredentialFailure(c, committed, func(c *gin.Context, status int, errType, message string, committed bool) {
+			// Media responses are not SSE; never append JSON to a committed body.
+			if !committed {
+				h.errorResponse(c, status, errType, message)
+			}
+		})
+		return
+	}
+	h.handleFailoverExhausted(c, failure, committed)
 }
 
 func writeGrokMediaPressure(c *gin.Context, h *OpenAIGatewayHandler, failure *service.UpstreamFailoverError) {
