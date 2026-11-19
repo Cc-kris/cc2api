@@ -3,9 +3,10 @@ package service
 import (
 	"context"
 	"fmt"
-	"github.com/gin-gonic/gin"
 	"net/http"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 type openAIHighEffortContextKey struct{}
@@ -52,6 +53,11 @@ func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, re
 	r := guardStreamFirstOutputWithKeepalive(ctx, resp, s.openAIFirstOutputTimeout(ctx), false, idle, keepalive, prefixHeartbeat(c, false))
 	if r.status == 0 {
 		return r.err
+	}
+	if r.event == "response.failed" {
+		if err := writeOpenAIResponseFailedRule(c, account, passthrough, resp.Header.Get("x-request-id"), r.payload, writeChatCompletionsError); err != nil {
+			return err
+		}
 	}
 	message := extractOpenAISSEErrorMessage(r.payload)
 	if message == "" {

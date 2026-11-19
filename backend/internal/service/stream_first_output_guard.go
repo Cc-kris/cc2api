@@ -47,6 +47,7 @@ type streamPrefixResult struct {
 	body    io.ReadCloser
 	status  int
 	payload []byte
+	event   string
 	reason  string
 	err     error
 }
@@ -194,10 +195,10 @@ func readStreamPrefix(body io.ReadCloser, anthropic bool) streamPrefixResult {
 			}
 			if kind == "error" || kind == "response.failed" {
 				if status := streamSemanticFailure(payload); status != 0 {
-					return streamPrefixResult{status: status, payload: payload, reason: "upstream capacity or rate-limit failure before output"}
+					return streamPrefixResult{status: status, payload: payload, event: kind, reason: "upstream capacity or rate-limit failure before output"}
 				}
 				if !anthropic && openAIStreamFailedEventShouldFailover(payload, extractUpstreamErrorMessage(payload)) {
-					return streamPrefixResult{status: 502, payload: payload, reason: "upstream stream failed before output"}
+					return streamPrefixResult{status: 502, payload: payload, event: kind, reason: "upstream stream failed before output"}
 				}
 				return replay()
 			}

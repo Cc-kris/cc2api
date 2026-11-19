@@ -660,7 +660,9 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai chat_completions buffered", requestID)
+	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai chat_completions buffered", requestID, func(payload []byte) error {
+		return writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeChatCompletionsError)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -796,6 +798,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 	terminalMissingUsage := false
 	canReleasePrelude := func() bool { return canReleaseChatPrelude(refusalDetector, requireUsage, usage) }
+	var matchedFailure error
 	processDataLine := func(payload string) bool {
 		// 保持大版本更新前的兼容口径：首 token 记录首个可解析的上游事件，
 		// 包括 response.created/response.in_progress 等前置事件。
@@ -826,6 +829,12 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				if requireUsage {
 					usage.CacheCreationInputTokens = event.Response.Usage.CacheCreationInputTokens
 				}
+			}
+		}
+		if event.Type == "response.failed" && !clientDisconnected {
+			matchedFailure = writeOpenAICompatResponseFailedRule(c, account, requestID, []byte(payload), false, writeChatCompletionsError)
+			if matchedFailure != nil {
+				return true
 			}
 		}
 		switch strings.TrimSpace(event.Type) {
@@ -887,6 +896,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 
 	finalizeStream := func() (*OpenAIForwardResult, error) {
+		if matchedFailure != nil {
+			return resultWithUsage(), matchedFailure
+		}
 		if terminalMissingUsage {
 			return nil, missingUsage()
 		}
