@@ -2393,9 +2393,16 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 
 	readTimeout := s.openAIWSReadTimeout()
+	var pendingDocuments [][]byte
 
 	for {
-		message, readErr := lease.ReadMessageWithContextTimeout(ctx, readTimeout)
+		var message []byte
+		var readErr error
+		if len(pendingDocuments) > 0 {
+			message, pendingDocuments = pendingDocuments[0], pendingDocuments[1:]
+		} else {
+			message, readErr = lease.ReadMessageWithContextTimeout(ctx, readTimeout)
+		}
 		if readErr != nil {
 			lease.MarkBroken()
 			closeStatus, closeReason := summarizeOpenAIWSReadCloseError(readErr)
@@ -2426,11 +2433,15 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 
 		if !json.Valid(message) {
-			lease.MarkBroken()
-			if !wroteDownstream {
-				return nil, wrapOpenAIWSFallback("invalid_event_json", errors.New("upstream websocket returned malformed Responses event JSON"))
+			documents, repaired := splitOpenAIConcatenatedJSONDocuments(message)
+			if !repaired {
+				lease.MarkBroken()
+				if !wroteDownstream {
+					return nil, wrapOpenAIWSFallback("invalid_event_json", errors.New("upstream websocket returned malformed Responses event JSON"))
+				}
+				return nil, errors.New("upstream websocket returned malformed Responses event JSON after downstream output")
 			}
-			return nil, errors.New("upstream websocket returned malformed Responses event JSON after downstream output")
+			message, pendingDocuments = documents[0], documents[1:]
 		}
 
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
@@ -2594,7 +2605,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 
 		if isTerminalEvent {
-			cleanExit = true
+			// The completed turn is authoritative, but a trailing event makes
+			// this connection unsafe to hand back to the pool.
+			cleanExit = len(pendingDocuments) == 0
 			break
 		}
 	}
