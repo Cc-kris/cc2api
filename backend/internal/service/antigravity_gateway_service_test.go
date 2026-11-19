@@ -231,25 +231,43 @@ func TestResolveAntigravityProjectID(t *testing.T) {
 	}{
 		{
 			name: "uses onboard project_id first",
-			account: &Account{Credentials: map[string]any{
-				"project_id": " onboard-project ",
-				antigravityProjectIDFallbackCredentialKey: " configured-project ",
-			}},
+			account: &Account{
+				Credentials: map[string]any{
+					"project_id": " onboard-project ",
+					antigravityProjectIDFallbackCredentialKey: " configured-project ",
+				},
+				Extra: map[string]any{antigravityProjectIDFallbackCredentialKey: " legacy-project "},
+			},
 			want: "onboard-project",
 		},
 		{
-			name: "uses configured credentials fallback",
-			account: &Account{Credentials: map[string]any{
-				antigravityProjectIDFallbackCredentialKey: " configured-project ",
-			}},
+			name: "configured credential takes precedence over legacy extra",
+			account: &Account{
+				Credentials: map[string]any{
+					"project_id": " \t ",
+					antigravityProjectIDFallbackCredentialKey: " configured-project ",
+				},
+				Extra: map[string]any{antigravityProjectIDFallbackCredentialKey: " legacy-project "},
+			},
 			want: "configured-project",
 		},
 		{
-			name: "uses configured extra fallback",
+			name: "legacy extra still applies after configured credential is removed",
 			account: &Account{Extra: map[string]any{
-				antigravityProjectIDFallbackCredentialKey: " extra-project ",
+				antigravityProjectIDFallbackCredentialKey: " legacy-project ",
 			}},
-			want: "extra-project",
+			want: "legacy-project",
+		},
+		{
+			name: "whitespace is not a project in any source",
+			account: &Account{
+				Credentials: map[string]any{
+					"project_id": " \t ",
+					antigravityProjectIDFallbackCredentialKey: " \n ",
+				},
+				Extra: map[string]any{antigravityProjectIDFallbackCredentialKey: " \r "},
+			},
+			wantErr: true,
 		},
 		{
 			name:    "missing project",
@@ -272,105 +290,129 @@ func TestResolveAntigravityProjectID(t *testing.T) {
 	}
 }
 
-func TestAntigravityGatewayService_ForwardGemini_UsesConfiguredProjectFallback(t *testing.T) {
+func TestAntigravityGatewayService_ForwardGemini_DispatchesSelectedRoute(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	writer := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(writer)
+	const prodHost, dailyHost = "prod.antigravity.test", "daily.antigravity.test"
+	originalBaseURLs := antigravity.BaseURLs
+	antigravity.BaseURLs = []string{"https://" + prodHost, "https://" + dailyHost}
+	t.Cleanup(func() { antigravity.BaseURLs = originalBaseURLs })
 
-	body, err := json.Marshal(map[string]any{
-		"contents": []map[string]any{
-			{"role": "user", "parts": []map[string]any{{"text": "hello"}}},
-		},
-	})
-	require.NoError(t, err)
-	c.Request = httptest.NewRequest(http.MethodPost, "/antigravity/v1beta/models/gemini-2.5-flash:streamGenerateContent", bytes.NewReader(body))
+	for _, tc := range []struct {
+		name, override, plan, subscriptionStatus, wantHost string
+	}{
+		{name: "default free", plan: "Free", wantHost: prodHost},
+		{name: "default pro", plan: "Pro", wantHost: dailyHost},
+		{name: "default ultra", plan: "Ultra", wantHost: dailyHost},
+		{name: "default abnormal without paid tier", plan: "Abnormal", wantHost: prodHost},
+		{name: "default abnormal with retained paid tier", plan: "Pro", subscriptionStatus: antigravitySubscriptionAbnormal, wantHost: dailyHost},
+		{name: "daily overrides free", override: "daily", plan: "Free", wantHost: dailyHost},
+		{name: "sandbox alias overrides free", override: "  SaNdBoX ", plan: "Free", wantHost: dailyHost},
+		{name: "prod overrides ultra", override: "  PrOd ", plan: "Ultra", wantHost: prodHost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(antigravityForwardBaseURLEnv, tc.override)
+			account := newAntigravityCompatAccount(AccountTypeOAuth)
+			account.Credentials["plan_type"] = tc.plan
+			if tc.subscriptionStatus != "" {
+				account.Extra = map[string]any{"subscription_status": tc.subscriptionStatus}
+			}
+			delete(account.Credentials, "project_id")
+			account.Credentials[antigravityProjectIDFallbackCredentialKey] = " configured-project "
 
-	upstreamBody := []byte("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}}\n\n")
-	upstream := &queuedHTTPUpstreamStub{
-		responses: []*http.Response{
-			{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body:       io.NopCloser(bytes.NewReader(upstreamBody)),
-			},
-		},
+			var hosts []string
+			upstream := &queuedHTTPUpstreamStub{
+				responses: []*http.Response{antigravityCompatSuccessResponse()},
+				onCall: func(req *http.Request, _ *queuedHTTPUpstreamStub) {
+					hosts = append(hosts, req.URL.Host)
+				},
+			}
+			svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+			body := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+			c, writer := newAntigravityGatewayCompatContext(http.MethodPost, "/antigravity/v1beta/models/gemini-3.1-pro-high:streamGenerateContent", body)
+
+			result, err := svc.ForwardGemini(c.Request.Context(), c, account, "gemini-3.1-pro-high", "streamGenerateContent", true, body, false)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, http.StatusOK, writer.Code)
+			require.Equal(t, []string{tc.wantHost}, hosts)
+			require.Len(t, upstream.requestBodies, 1)
+			require.Equal(t, "configured-project", gjson.GetBytes(upstream.requestBodies[0], "project").String())
+		})
 	}
-	svc := &AntigravityGatewayService{
-		settingService: NewSettingService(&antigravitySettingRepoStub{}, &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}),
-		tokenProvider:  &AntigravityTokenProvider{},
-		httpUpstream:   upstream,
-	}
-
-	account := &Account{
-		ID:          101,
-		Name:        "acc-configured-project",
-		Platform:    PlatformAntigravity,
-		Type:        AccountTypeOAuth,
-		Status:      StatusActive,
-		Concurrency: 1,
-		Credentials: map[string]any{
-			"access_token": "token",
-			antigravityProjectIDFallbackCredentialKey: "configured-project",
-			"model_mapping": map[string]any{
-				"gemini-2.5-flash": "gemini-2.5-flash",
-			},
-		},
-	}
-
-	result, err := svc.ForwardGemini(context.Background(), c, account, "gemini-2.5-flash", "streamGenerateContent", true, body, false)
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Len(t, upstream.requestBodies, 1)
-
-	var wrapped map[string]any
-	require.NoError(t, json.Unmarshal(upstream.requestBodies[0], &wrapped))
-	require.Equal(t, "configured-project", wrapped["project"])
 }
 
-func TestAntigravityGatewayService_ForwardGemini_MissingProjectReturnsLocalError(t *testing.T) {
+func TestAntigravityGatewayService_MissingProjectReturnsLocalError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	writer := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(writer)
-
-	body, err := json.Marshal(map[string]any{
-		"contents": []map[string]any{
-			{"role": "user", "parts": []map[string]any{{"text": "hello"}}},
-		},
-	})
-	require.NoError(t, err)
-	c.Request = httptest.NewRequest(http.MethodPost, "/antigravity/v1beta/models/gemini-2.5-flash:streamGenerateContent", bytes.NewReader(body))
-
-	upstream := &queuedHTTPUpstreamStub{}
-	internal500Cache := &recordingInternal500CounterCache{}
-	svc := &AntigravityGatewayService{
-		tokenProvider:    &AntigravityTokenProvider{},
-		httpUpstream:     upstream,
-		internal500Cache: internal500Cache,
-	}
-
-	account := &Account{
-		ID:          102,
-		Name:        "acc-missing-project",
-		Platform:    PlatformAntigravity,
-		Type:        AccountTypeOAuth,
-		Status:      StatusActive,
-		Concurrency: 1,
-		Credentials: map[string]any{
-			"access_token": "token",
-			"model_mapping": map[string]any{
-				"gemini-2.5-flash": "gemini-2.5-flash",
+	const compatError = `{"error":{"type":"invalid_request_error","message":%q,"param":null,"code":null}}`
+	for _, tc := range []struct {
+		name, path, body, wantBody string
+		forward                    func(*AntigravityGatewayService, *gin.Context, *Account, []byte) (*ForwardResult, error)
+	}{
+		{
+			name:     "Gemini",
+			path:     "/antigravity/v1beta/models/gemini-3.1-pro-high:streamGenerateContent",
+			body:     `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`,
+			wantBody: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":%q}}`,
+			forward: func(svc *AntigravityGatewayService, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.ForwardGemini(c.Request.Context(), c, account, "gemini-3.1-pro-high", "streamGenerateContent", true, body, false)
 			},
 		},
-	}
+		{
+			name:     "Messages",
+			path:     "/v1/messages",
+			body:     `{"model":"claude-sonnet-4-5","max_tokens":4,"messages":[{"role":"user","content":"hello"}]}`,
+			wantBody: `{"type":"error","error":{"type":"invalid_request_error","message":%q}}`,
+			forward: func(svc *AntigravityGatewayService, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.Forward(c.Request.Context(), c, account, body, false)
+			},
+		},
+		{
+			name:     "Chat Completions",
+			path:     "/v1/chat/completions",
+			body:     `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"hello"}]}`,
+			wantBody: compatError,
+			forward: func(svc *AntigravityGatewayService, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.ForwardAsChatCompletions(c.Request.Context(), c, account, body, nil)
+			},
+		},
+		{
+			name:     "Responses",
+			path:     "/v1/responses",
+			body:     `{"model":"gemini-3.1-pro-high","input":"hello"}`,
+			wantBody: compatError,
+			forward: func(svc *AntigravityGatewayService, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.ForwardAsResponses(c.Request.Context(), c, account, body, nil)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			c, writer := newAntigravityGatewayCompatContext(http.MethodPost, tc.path, body)
+			upstream := &queuedHTTPUpstreamStub{
+				onCall: func(*http.Request, *queuedHTTPUpstreamStub) { t.Fatal("missing project reached model transport") },
+			}
+			internal500Cache := &recordingInternal500CounterCache{}
+			tokenCache := &antigravityCompatTokenCache{token: "synthetic-guard-token"}
+			svc := &AntigravityGatewayService{
+				tokenProvider:    NewAntigravityTokenProvider(nil, tokenCache, nil),
+				httpUpstream:     upstream,
+				internal500Cache: internal500Cache,
+			}
+			account := newAntigravityCompatAccount(AccountTypeOAuth)
+			delete(account.Credentials, "project_id")
+			delete(account.Credentials, "access_token")
 
-	result, err := svc.ForwardGemini(context.Background(), c, account, "gemini-2.5-flash", "streamGenerateContent", true, body, false)
-	require.Nil(t, result)
-	require.ErrorIs(t, err, errAntigravityProjectIDRequired)
-	require.Equal(t, http.StatusBadRequest, writer.Code)
-	require.Empty(t, upstream.requestBodies)
-	require.Empty(t, internal500Cache.incrementCalls)
-	require.Contains(t, writer.Body.String(), "project_id")
-	require.NotContains(t, writer.Body.String(), `"project":""`)
+			result, err := tc.forward(svc, c, account, body)
+			require.Nil(t, result)
+			require.ErrorIs(t, err, errAntigravityProjectIDRequired)
+			require.Equal(t, http.StatusBadRequest, writer.Code)
+			require.JSONEq(t, fmt.Sprintf(tc.wantBody, errAntigravityProjectIDRequired.Error()), writer.Body.String())
+			// The current guard stops model dispatch, not earlier token-provider work.
+			require.Equal(t, 1, tokenCache.reads)
+			require.Zero(t, upstream.callCount)
+			require.Empty(t, internal500Cache.incrementCalls)
+		})
+	}
 }
 
 func TestAntigravityGatewayService_Forward_PromptTooLong(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 
 type antigravityCompatTokenCache struct {
 	token string
+	reads int
 }
 
 type antigravityCompatErrorReader struct {
@@ -38,6 +39,7 @@ func (r *antigravityCompatErrorReader) Read(p []byte) (int, error) {
 func (r *antigravityCompatErrorReader) Close() error { return nil }
 
 func (c *antigravityCompatTokenCache) GetAccessToken(context.Context, string) (string, error) {
+	c.reads++
 	return c.token, nil
 }
 
