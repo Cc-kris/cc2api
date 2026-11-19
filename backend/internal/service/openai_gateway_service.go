@@ -6016,20 +6016,21 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		}
 		// Extract data from SSE line (supports both "data: " and "data:" formats)
 		if data, ok := extractOpenAISSEDataLine(line); ok {
-			if strings.TrimSpace(data) == "[DONE]" && len(bareErrorPayload) > 0 && !sawFailedEvent {
+			originalData := data
+			originalDone := strings.TrimSpace(data) == "[DONE]"
+			if originalDone && len(bareErrorPayload) > 0 && !sawFailedEvent {
 				deferredDone = true
 				return
 			}
-			eventType := strings.TrimSpace(gjson.Get(data, "type").String())
-			if eventType == "" {
-				eventType = pendingSSEEventType
-			}
-			if strings.TrimSpace(data) != "[DONE]" && openAIStreamEventIsTerminal(data) && len(bareErrorPayload) > 0 {
+			// Keep the original type for terminal detection and model audit. Only
+			// downstream processing uses the trimmed type or SSE event fallback.
+			originalEventType := gjson.Get(data, "type").String()
+			if !originalDone && openAIStreamEventTypeIsTerminal(originalEventType) && len(bareErrorPayload) > 0 {
 				bareErrorPayload = nil
 				failedMessage = ""
 			}
 			// V03-R11 审计：在模型名替换之前观测上游原始响应模型（只读）。
-			observeOpenAIResponseModel(c, []byte(data), gjson.Get(data, "type").String())
+			observeOpenAIResponseModel(c, []byte(data), originalEventType)
 			// Replace model in response if needed.
 			// Fast path: most events do not contain model field values.
 			if needModelReplace && mappedModel != "" && strings.Contains(data, mappedModel) {
@@ -6076,10 +6077,15 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if strings.TrimSpace(data) != "[DONE]" {
 				billingPayload = appendFinanceBillingPayload(billingPayload, []byte("data: "+string(dataBytes)+"\n\n"))
 			}
-			if openAIStreamEventIsTerminal(data) {
-				sawTerminalEvent = true
+			if data == originalData {
+				sawTerminalEvent = sawTerminalEvent || originalDone || openAIStreamEventTypeIsTerminal(originalEventType)
+			} else {
+				// A compatibility transform can reserialize an event. Read the
+				// final wire type anew rather than assuming identical semantics.
+				originalEventType = gjson.GetBytes(dataBytes, "type").String()
+				sawTerminalEvent = sawTerminalEvent || strings.TrimSpace(data) == "[DONE]" || openAIStreamEventTypeIsTerminal(originalEventType)
 			}
-			eventType = strings.TrimSpace(gjson.GetBytes(dataBytes, "type").String())
+			eventType := strings.TrimSpace(originalEventType)
 			if eventType == "" {
 				eventType = pendingSSEEventType
 			}
