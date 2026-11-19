@@ -41,7 +41,26 @@
         </span>
       </div>
 
-      <div class="space-y-1.5">
+      <div v-if="isGrok" class="space-y-3">
+        <div>
+          <label :for="modeId" class="input-label">{{ t(`${mediaNS}.mode`) }}</label>
+          <select :id="modeId" v-model="grokMode" class="input min-h-11" name="mode" :disabled="status === 'connecting'">
+            <option v-for="mode in grokModes" :key="mode" :value="mode">{{ t(`${mediaNS}.modes.${mode}`) }}</option>
+          </select>
+        </div>
+        <div v-if="grokMode !== 'search'">
+          <label :for="modelId" class="input-label">{{ t(`${mediaNS}.optionalModel`) }}</label>
+          <input :id="modelId" v-model="grokModel" class="input min-h-11" name="model_id" :disabled="status === 'connecting'" autocapitalize="none" :spellcheck="false" />
+        </div>
+        <TextArea v-model="testPrompt" :label="t(`${mediaNS}.optionalPrompt`)" :disabled="status === 'connecting'" rows="3" />
+        <AccountTestMediaFields
+          ref="mediaFields"
+          :mode="grokMode === 'image' || grokMode === 'video' ? grokMode : 'other'"
+          :disabled="status === 'connecting'"
+        />
+      </div>
+
+      <div v-else class="space-y-1.5">
         <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
           {{ t('admin.accounts.selectTestModel') }}
         </label>
@@ -120,6 +139,11 @@
         </button>
       </div>
 
+      <div v-if="generatedVideo" class="min-w-0 space-y-2">
+        <div :id="videoId" class="text-xs font-medium text-gray-600 dark:text-gray-300">{{ t(`${mediaNS}.videoPreview`) }}</div>
+        <video :src="generatedVideo" :aria-labelledby="videoId" controls playsinline preload="metadata" class="max-h-80 w-full rounded-lg bg-black" />
+      </div>
+
       <div v-if="generatedImages.length > 0" class="space-y-2">
         <div class="text-xs font-medium text-gray-600 dark:text-gray-300">
           {{ t('admin.accounts.imagePreview') }}
@@ -127,7 +151,7 @@
         <div class="flex flex-wrap justify-center gap-3">
           <div
             v-for="(image, index) in generatedImages"
-            :key="`${image.url}-${index}`"
+            :key="index"
             class="group/img relative cursor-pointer overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm transition hover:border-primary-300 hover:shadow-md dark:border-dark-500 dark:bg-dark-700"
             @click="previewImageUrl = image.url"
           >
@@ -194,10 +218,10 @@
         </button>
         <button
           @click="startTest"
-          :disabled="status === 'connecting' || !selectedModelId"
+          :aria-disabled="!canStart"
           :class="[
             'flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all',
-            status === 'connecting' || !selectedModelId
+            !canStart
               ? 'cursor-not-allowed bg-primary-400 text-white'
               : status === 'success'
                 ? 'bg-green-500 text-white hover:bg-green-600'
@@ -231,11 +255,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, nextTick } from 'vue'
+import { computed, ref, watch, nextTick, onBeforeUnmount, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import TextArea from '@/components/common/TextArea.vue'
+import AccountTestMediaFields from './AccountTestMediaFields.vue'
 import { Icon } from '@/components/icons'
 import { useClipboard } from '@/composables/useClipboard'
 import { adminAPI } from '@/api/admin'
@@ -272,8 +297,20 @@ const availableModels = ref<ClaudeModel[]>([])
 const selectedModelId = ref('')
 const testPrompt = ref('')
 const loadingModels = ref(false)
+const mediaNS = 'admin.accounts.accountTestMedia'
+const grokModes = ['text', 'image', 'video', 'search'] as const
+const grokMode = ref<(typeof grokModes)[number]>('text')
+const grokModel = ref('')
+const isGrok = computed(() => props.account?.platform === 'grok')
+const canStart = computed(() => status.value !== 'connecting' && Boolean(props.account && (isGrok.value || selectedModelId.value)))
+const mediaFields = ref<InstanceType<typeof AccountTestMediaFields> | null>(null)
+const modeId = useId()
+const modelId = useId()
+const videoId = useId()
 let abortController: AbortController | null = null
+let modelGeneration = 0
 const generatedImages = ref<PreviewImage[]>([])
+const generatedVideo = ref('')
 const previewImageUrl = ref('')
 const prioritizedGeminiModels = ['gemini-3.1-flash-image', 'gemini-2.5-flash-image', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-flash-preview', 'gemini-3-pro-preview', 'gemini-2.0-flash']
 const supportsGeminiImageTest = computed(() => {
@@ -302,20 +339,6 @@ const sortTestModels = (models: ClaudeModel[]) => {
   })
 }
 
-// Load available models when modal opens
-watch(
-  () => props.show,
-  async (newVal) => {
-    if (newVal && props.account) {
-      testPrompt.value = ''
-      resetState()
-      await loadAvailableModels()
-    } else {
-      abortStream()
-    }
-  }
-)
-
 watch(selectedModelId, () => {
   if (supportsImageTest.value && !testPrompt.value.trim()) {
     testPrompt.value = t('admin.accounts.imagePromptDefault')
@@ -323,18 +346,21 @@ watch(selectedModelId, () => {
 })
 
 const loadAvailableModels = async () => {
-  if (!props.account) return
+  const account = props.account
+  if (!account) return
+  const generation = ++modelGeneration
 
   loadingModels.value = true
-  selectedModelId.value = '' // Reset selection before loading
+  selectedModelId.value = ''
   try {
-    const models = await adminAPI.accounts.getAvailableModels(props.account.id)
-    availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
+    const models = await adminAPI.accounts.getAvailableModels(account.id)
+    if (generation !== modelGeneration) return
+    availableModels.value = account.platform === 'gemini' || account.platform === 'antigravity'
       ? sortTestModels(models)
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
+      if (account.platform === 'gemini') {
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model
@@ -342,13 +368,12 @@ const loadAvailableModels = async () => {
         selectedModelId.value = sonnetModel?.id || availableModels.value[0].id
       }
     }
-  } catch (error) {
-    console.error('Failed to load available models:', error)
-    // Fallback to empty list
+  } catch {
+    if (generation !== modelGeneration) return
     availableModels.value = []
     selectedModelId.value = ''
   } finally {
-    loadingModels.value = false
+    if (generation === modelGeneration) loadingModels.value = false
   }
 }
 
@@ -358,11 +383,20 @@ const resetState = () => {
   streamingContent.value = ''
   errorMessage.value = ''
   generatedImages.value = []
+  generatedVideo.value = ''
   previewImageUrl.value = ''
 }
 
-const handleClose = () => {
+const resetInputs = () => {
   abortStream()
+  grokModel.value = ''
+  testPrompt.value = ''
+  mediaFields.value?.reset()
+  resetState()
+}
+
+const handleClose = () => {
+  resetInputs()
   emit('close')
 }
 
@@ -386,7 +420,14 @@ const scrollToBottom = async () => {
 }
 
 const startTest = async () => {
-  if (!props.account || !selectedModelId.value) return
+  const account = props.account
+  if (!props.show || !account || !canStart.value) return
+  const mode = isGrok.value ? grokMode.value : undefined
+  const media = mediaFields.value?.collect()
+  if (media === null) return
+  const requestBody = mode
+    ? { mode, model_id: mode === 'search' ? undefined : grokModel.value.trim() || undefined, prompt: testPrompt.value.trim(), ...media }
+    : { model_id: selectedModelId.value, prompt: supportsImageTest.value ? testPrompt.value.trim() : '' }
 
   resetState()
   status.value = 'connecting'
@@ -396,25 +437,23 @@ const startTest = async () => {
 
   abortStream()
 
-  abortController = new AbortController()
+  const request = new AbortController()
+  abortController = request
+  const active = () => abortController === request && !request.signal.aborted
 
   try {
-    // Create EventSource for SSE
-    const url = `/api/v1/admin/accounts/${props.account.id}/test`
-
-    // Use fetch with streaming for SSE since EventSource doesn't support POST
+    // EventSource does not support POST.
+    const url = `/api/v1/admin/accounts/${account.id}/test`
     const response = await fetch(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${localStorage.getItem('auth_token')}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({
-              model_id: selectedModelId.value,
-              prompt: supportsImageTest.value ? testPrompt.value.trim() : ''
-            }),
-      signal: abortController.signal
+      body: JSON.stringify(requestBody),
+      signal: request.signal
     })
+    if (!active()) return
 
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`)
@@ -427,39 +466,49 @@ const startTest = async () => {
 
     const decoder = new TextDecoder()
     let buffer = ''
-
     while (true) {
       const { done, value } = await reader.read()
-      if (done) break
-
-      buffer += decoder.decode(value, { stream: true })
+      if (!active()) return
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
       const lines = buffer.split('\n')
-      buffer = lines.pop() || ''
-
+      buffer = done ? '' : lines.pop() || ''
+      if (mode && buffer.length > 24 * 1024 * 1024) throw new Error(t(`${mediaNS}.invalidStream`))
       for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const jsonStr = line.slice(6).trim()
-          if (jsonStr) {
-            try {
-              const event = JSON.parse(jsonStr)
-              handleEvent(event)
-            } catch (e) {
-              console.error('Failed to parse SSE event:', e)
-            }
+        if (!line.startsWith('data:')) continue
+        if (mode && line.length > 24 * 1024 * 1024) throw new Error(t(`${mediaNS}.invalidStream`))
+        try {
+          const event = JSON.parse(line.slice(5).trim())
+          if (!event || typeof event.type !== 'string') continue
+          handleEvent(event, mode)
+          if (mode && (event.type === 'error' || event.type === 'test_complete')) {
+            request.abort()
+            return
           }
+        } catch {
+          // Do not log malformed data: a frame can hold private media.
         }
       }
+      if (done) break
     }
+    if (mode && status.value === 'connecting') throw new Error(t(`${mediaNS}.invalidStream`))
   } catch (error: unknown) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      status.value = 'idle'
-      return
-    }
+    if (!active()) return
     status.value = 'error'
-    const msg = error instanceof Error ? error.message : 'Unknown error'
+    const msg = error instanceof Error ? error.message : t('common.unknownError')
     errorMessage.value = msg
     addLine(`Error: ${msg}`, 'text-red-400')
+    request.abort()
+  } finally {
+    if (abortController === request) abortController = null
   }
+}
+
+function boundedMediaURL(value: unknown, mime: string, maxBytes: number): value is string {
+  if (typeof value !== 'string') return false
+  const prefix = `data:${mime};base64,`
+  if (!value.startsWith(prefix)) return false
+  const encodedLength = value.length - prefix.length
+  return encodedLength > 0 && encodedLength % 4 === 0 && encodedLength <= Math.ceil(maxBytes / 3) * 4
 }
 
 const handleEvent = (event: {
@@ -469,8 +518,9 @@ const handleEvent = (event: {
   success?: boolean
   error?: string
   image_url?: string
+  video_url?: string
   mime_type?: string
-}) => {
+}, mode?: (typeof grokModes)[number]) => {
   switch (event.type) {
     case 'test_start':
       addLine(t('admin.accounts.connectedToApi'), 'text-green-400')
@@ -494,13 +544,25 @@ const handleEvent = (event: {
       }
       break
 
-    case 'image':
-      if (event.image_url) {
-        generatedImages.value.push({
-          url: event.image_url,
-          mimeType: event.mime_type
-        })
+    case 'status':
+      if (mode && event.text) addLine(event.text, 'text-yellow-400')
+      break
+
+    case 'image': {
+      const mime = event.mime_type
+      const validGrokImage = mode === 'image' && mime && ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime)
+        && boundedMediaURL(event.image_url, mime, 4 * 1024 * 1024)
+      if (event.image_url && (!mode || (validGrokImage && !generatedImages.value.length))) {
+        generatedImages.value.push({ url: event.image_url, mimeType: mime })
         addLine(t('admin.accounts.imageReceived', { count: generatedImages.value.length }), 'text-purple-300')
+      }
+      break
+    }
+
+    case 'video':
+      if (mode === 'video' && event.mime_type === 'video/mp4' && !generatedVideo.value
+        && boundedMediaURL(event.video_url, 'video/mp4', 16 * 1024 * 1024)) {
+        generatedVideo.value = event.video_url
       }
       break
 
@@ -528,6 +590,21 @@ const handleEvent = (event: {
       break
   }
 }
+
+watch(grokMode, resetInputs, { flush: 'sync' })
+watch([() => props.show, () => props.account?.id, () => props.account?.platform], () => {
+  ++modelGeneration
+  availableModels.value = []
+  selectedModelId.value = ''
+  loadingModels.value = false
+  grokMode.value = 'text'
+  resetInputs()
+  if (props.show && props.account && !isGrok.value) void loadAvailableModels()
+}, { immediate: true, flush: 'pre' })
+onBeforeUnmount(() => {
+  ++modelGeneration
+  abortStream()
+})
 
 const copyOutput = () => {
   const text = outputLines.value.map((l) => l.text).join('\n')

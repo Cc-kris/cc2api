@@ -4489,6 +4489,12 @@ export default {
       testModel: 'Test model',
       testPrompt: 'Prompt: "hi"',
       accountTestMedia: {
+        mode: 'Test mode',
+        modes: { text: 'Text', image: 'Image', video: 'Video', search: 'Web search' },
+        optionalModel: 'Model ID (optional)',
+        optionalPrompt: 'Prompt (optional)',
+        invalidStream: 'The test response ended unexpectedly or exceeded the preview limit.',
+        videoPreview: 'Generated video preview',
         imageLabel: 'Reference image (optional)',
         firstFrameLabel: 'First-frame image (optional)',
         imageHint: 'PNG, JPEG, WebP or GIF, up to 4 MiB. Each side must be 8–8192 pixels.',

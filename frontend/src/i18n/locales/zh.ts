@@ -4632,6 +4632,12 @@ export default {
       testModel: '测试模型',
       testPrompt: '提示词："hi"',
       accountTestMedia: {
+        mode: '测试模式',
+        modes: { text: '文本', image: '图片', video: '视频', search: '网页搜索' },
+        optionalModel: '模型 ID（可选）',
+        optionalPrompt: '提示词（可选）',
+        invalidStream: '测试响应提前结束或超出预览大小上限。',
+        videoPreview: '生成视频预览',
         imageLabel: '参考图片（可选）',
         firstFrameLabel: '首帧图片（可选）',
         imageHint: '支持 PNG、JPEG、WebP 或 GIF，最大 4 MiB。每边须为 8–8192 像素。',
