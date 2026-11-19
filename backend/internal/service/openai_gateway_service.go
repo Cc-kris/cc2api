@@ -8812,8 +8812,9 @@ func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Ac
 }
 
 type openAIResponsesCompatibilityOptions struct {
-	ResponsesLite bool
-	Compact       bool
+	ResponsesLite            bool
+	Compact                  bool
+	DeferOrphanOutputCleanup bool // HTTP bridge follow-up can supply missing context from this socket's replay.
 }
 
 func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *Account, opts openAIResponsesCompatibilityOptions) ([]byte, bool, error) {
@@ -8832,12 +8833,14 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			normalized = next
 			changed = true
 		}
-		orphanSafeBody, orphanChanged, orphanErr := sanitizeOpenAIResponsesOrphanToolOutputsBody(normalized)
-		if orphanErr != nil {
-			return body, false, orphanErr
+		if !opts.DeferOrphanOutputCleanup {
+			orphanSafeBody, orphanChanged, orphanErr := sanitizeOpenAIResponsesOrphanToolOutputsBody(normalized)
+			if orphanErr != nil {
+				return body, false, orphanErr
+			}
+			normalized = orphanSafeBody
+			changed = changed || orphanChanged
 		}
-		normalized = orphanSafeBody
-		changed = changed || orphanChanged
 	}
 	if account.IsOpenAIOAuthLike() && !opts.Compact {
 		webSearchBody, webSearchChanged, webSearchErr := ensureOpenAIOAuthWebSearchToolForHistoryBody(normalized, responsesLite)

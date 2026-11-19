@@ -28,6 +28,11 @@ type ToolCallOutputContextCoverage struct {
 func AnalyzeToolCallOutputContextCoverageBytes(body []byte) ToolCallOutputContextCoverage {
 	result := ToolCallOutputContextCoverage{}
 	input := gjson.GetBytes(body, "input")
+	if input.IsObject() {
+		// A single output item cannot include a separate call or reference.
+		result.HasFunctionCallOutput = isCodexToolCallOutputItemType(input.Get("type").String())
+		return result
+	}
 	if !input.IsArray() {
 		return result
 	}

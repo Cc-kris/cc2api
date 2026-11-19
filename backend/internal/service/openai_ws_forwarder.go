@@ -1842,6 +1842,14 @@ func openAIWSRawPayloadHasToolCallOutput(payload []byte) bool {
 	return false
 }
 
+func openAIWSHTTPBridgeNeedsReplay(payload []byte, previousResponseID string) bool {
+	if previousResponseID != "" {
+		return true
+	}
+	coverage := AnalyzeToolCallOutputContextCoverageBytes(payload)
+	return coverage.HasFunctionCallOutput && !coverage.ContextCoversAllCallIDs
+}
+
 func buildOpenAIWSReplayInputSequence(
 	previousFullInput []json.RawMessage,
 	previousFullInputExists bool,
@@ -2841,7 +2849,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return rebuilt, nil
 	}
 
-	parseClientPayload := func(raw []byte, attachHandshakeMetadata bool) (openAIWSClientPayload, error) {
+	parseClientPayload := func(raw []byte, attachHandshakeMetadata, deferOrphanOutputCleanup bool) (openAIWSClientPayload, error) {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "empty websocket request payload", nil)
@@ -2934,8 +2942,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		// 工具 Schema 净化与 HTTP 路径共用同一入口：WS 每轮 response.create
 		// 都会重放 tools，坏 schema 不修就会在会话里每轮触发 400。
-		if compatiblePayload, _, compatErr := normalizeOpenAIResponsesWebSocketCompatibilityBody(
-			normalized, account, isOpenAIResponsesLiteWebSocketPayload(normalized)); compatErr != nil {
+		if compatiblePayload, _, compatErr := normalizeOpenAIResponsesCompatibilityBodyWithOptions(normalized, account, openAIResponsesCompatibilityOptions{
+			ResponsesLite:            isOpenAIResponsesLiteWebSocketPayload(normalized),
+			DeferOrphanOutputCleanup: deferOrphanOutputCleanup,
+		}); compatErr != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", compatErr)
 		} else {
 			normalized = compatiblePayload
@@ -3028,7 +3038,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}, nil
 	}
 
-	firstPayload, err := parseClientPayload(firstClientMessage, true)
+	firstPayload, err := parseClientPayload(firstClientMessage, true, false)
 	if err != nil {
 		return err
 	}
@@ -3137,7 +3147,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 			bridgePayloadRaw := currentBridgePayload.payloadRaw
 			bridgePayloadBytes := currentBridgePayload.payloadBytes
-			needsBridgeReplay := currentBridgePayload.previousResponseID != "" || openAIWSRawPayloadHasToolCallOutput(currentBridgePayload.payloadRaw)
+			needsBridgeReplay := openAIWSHTTPBridgeNeedsReplay(currentBridgePayload.payloadRaw, currentBridgePayload.previousResponseID)
 			turnReplayInput, turnReplayInputExists, replayInputErr := buildOpenAIWSReplayInputSequence(
 				bridgeReplayInput,
 				bridgeReplayInputExists,
@@ -3154,6 +3164,20 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				bridgePayloadRaw = updatedPayload
 				bridgePayloadBytes = len(updatedPayload)
+			}
+
+			if needsBridgeReplay && account.IsOpenAIOAuthLike() {
+				cleaned, changed, cleanupErr := sanitizeOpenAIResponsesOrphanToolOutputsBody(bridgePayloadRaw)
+				if cleanupErr != nil {
+					return fmt.Errorf("sanitize websocket http bridge replay input: %w", cleanupErr)
+				}
+				if changed {
+					bridgePayloadRaw, bridgePayloadBytes = cleaned, len(cleaned)
+					turnReplayInput, turnReplayInputExists, replayInputErr = openAIWSExtractNormalizedInputSequence(cleaned)
+					if replayInputErr != nil {
+						return fmt.Errorf("read sanitized websocket http bridge replay input: %w", replayInputErr)
+					}
+				}
 			}
 
 			grokCacheIdentity := ""
@@ -3207,7 +3231,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				return fmt.Errorf("read client websocket request: %w", readErr)
 			}
-			nextPayload, parseErr := parseClientPayload(nextClientMessage, false)
+			nextPayload, parseErr := parseClientPayload(nextClientMessage, false, true)
 			if parseErr != nil {
 				return parseErr
 			}
@@ -4287,7 +4311,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return fmt.Errorf("read client websocket request: %w", readErr)
 		}
 
-		nextPayload, parseErr := parseClientPayload(nextClientMessage, false)
+		nextPayload, parseErr := parseClientPayload(nextClientMessage, false, false)
 		if parseErr != nil {
 			return parseErr
 		}
