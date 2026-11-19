@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -59,6 +62,7 @@ type billingCacheStub struct {
 	service.BillingCache
 	deleteCalls []deleteCall
 	deleteErr   error
+	onDelete    func()
 }
 
 type deleteCall struct {
@@ -67,6 +71,9 @@ type deleteCall struct {
 }
 
 func (b *billingCacheStub) DeleteUserPlatformQuotaCache(_ context.Context, userID int64, platform string) error {
+	if b.onDelete != nil {
+		b.onDelete()
+	}
 	b.deleteCalls = append(b.deleteCalls, deleteCall{userID, platform})
 	return b.deleteErr
 }
@@ -244,6 +251,79 @@ func TestResetUserPlatformQuotaWindow_Success(t *testing.T) {
 		cache.deleteCalls[0].userID != 42 ||
 		cache.deleteCalls[0].platform != "anthropic" {
 		t.Errorf("expected 1 cache delete for anthropic, got %+v", cache.deleteCalls)
+	}
+}
+
+func TestAdminQuotaCacheInvalidationFailureAlertsWithoutUndoingMutation(t *testing.T) {
+	for _, tc := range []struct {
+		operation string
+		platforms []string
+	}{
+		{operation: "UpsertForUser", platforms: service.AllowedQuotaPlatforms},
+		{operation: "ResetExpiredWindow", platforms: []string{"anthropic"}},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			previousOutput, previousFlags := log.Writer(), log.Flags()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			defer func() {
+				slog.SetDefault(previous)
+				log.SetOutput(previousOutput)
+				log.SetFlags(previousFlags)
+			}()
+
+			repo := &upsertCapturingQuotaRepo{}
+			cache := &billingCacheStub{
+				deleteErr: errors.New("fixture cache delete unavailable"),
+				onDelete: func() {
+					if tc.operation == "UpsertForUser" {
+						require.Len(t, repo.upsertCalls, 1)
+					} else {
+						require.Len(t, repo.resetCalls, 1)
+					}
+				},
+			}
+			h := buildTestHandler(repo, cache)
+			if tc.operation == "UpsertForUser" {
+				c, w := putReq(t, `{"quotas":[{"platform":"anthropic","daily_limit_usd":10}]}`)
+				h.UpdateUserPlatformQuotas(c)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				require.Len(t, repo.upsertCalls, 1)
+			} else {
+				c, w := postReq(t, `{"platform":"anthropic","window":"daily"}`)
+				h.ResetUserPlatformQuotaWindow(c)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				require.Len(t, repo.resetCalls, 1)
+			}
+
+			var alerted []string
+			decoder := json.NewDecoder(&logs)
+			for decoder.More() {
+				var entry struct {
+					Level    string `json:"level"`
+					Message  string `json:"msg"`
+					UserID   int64  `json:"user_id"`
+					Platform string `json:"platform"`
+					Error    string `json:"err"`
+				}
+				require.NoError(t, decoder.Decode(&entry))
+				if !strings.HasPrefix(entry.Message, "ALERT: quota cache invalidation failed") {
+					continue
+				}
+				require.Contains(t, entry.Message, "after "+tc.operation)
+				require.Equal(t, "ERROR", entry.Level)
+				require.EqualValues(t, 42, entry.UserID)
+				require.Equal(t, cache.deleteErr.Error(), entry.Error)
+				alerted = append(alerted, entry.Platform)
+			}
+			wantDeletes := make([]deleteCall, 0, len(tc.platforms))
+			for _, platform := range tc.platforms {
+				wantDeletes = append(wantDeletes, deleteCall{userID: 42, platform: platform})
+			}
+			require.ElementsMatch(t, wantDeletes, cache.deleteCalls)
+			require.ElementsMatch(t, tc.platforms, alerted)
+		})
 	}
 }
 

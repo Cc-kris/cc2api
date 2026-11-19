@@ -5,7 +5,9 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -103,6 +105,73 @@ func TestQuotaFlusherFinalDrainBudgetAndIdempotentStop(t *testing.T) {
 	flusher.Stop()
 	require.Equal(t, 1, writer.calls)
 	require.Equal(t, 1, journal.ack)
+}
+
+func TestQuotaFlusherStopBoundsBlockedWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		periodic bool
+		wantErr  error
+	}{
+		{name: "final drain", wantErr: context.DeadlineExceeded},
+		{name: "in-flight periodic drain", periodic: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := &config.Config{}
+				cfg.Billing.UserPlatformQuotaFlusherEnabled = true
+				cfg.Billing.UserPlatformQuotaFlushIntervalMs = 99_999
+				if tc.periodic {
+					cfg.Billing.UserPlatformQuotaFlushIntervalMs = 1
+				}
+				event := QuotaUsageEvent{ID: "1-0", MS: 1, RowID: 7}
+				journal := &quotaJournalFake{events: []QuotaUsageEvent{event}}
+				entered := make(chan context.Context, 2)
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				writer := &quotaBatchFake{apply: func(ctx context.Context) error {
+					entered <- ctx
+					<-release // simulate an apply that returns success despite cancellation
+					return nil
+				}}
+				f := NewUserPlatformQuotaUsageFlusher(cfg, journal, writer)
+				f.Start()
+
+				var applyCtx context.Context
+				if tc.periodic {
+					select {
+					case applyCtx = <-entered:
+					case <-time.After(time.Second):
+						t.Fatal("periodic writer did not start")
+					}
+				}
+				started := time.Now()
+				stopped := make(chan struct{})
+				go func() { f.Stop(); close(stopped) }()
+				select {
+				case <-stopped:
+				case <-time.After(quotaFlushBudget + time.Second):
+					t.Fatal("Stop waited beyond its budget for a blocked writer")
+				}
+				require.Equal(t, quotaFlushBudget, time.Since(started))
+				if !tc.periodic {
+					select {
+					case applyCtx = <-entered:
+					default:
+						t.Fatal("final writer did not start")
+					}
+				}
+				require.ErrorIs(t, applyCtx.Err(), tc.wantErr)
+				unblock()
+				synctest.Wait()
+				require.Equal(t, 1, writer.calls, "shutdown must not overlap the periodic drain")
+				require.Zero(t, journal.ack, "a late apply must not ACK after cancellation")
+				require.Equal(t, []QuotaUsageEvent{event}, journal.events)
+				require.EqualValues(t, 1, f.Stats()["flush_error"])
+			})
+		})
+	}
 }
 
 type quotaJournalBatchFixture struct {
