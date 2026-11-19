@@ -35,7 +35,7 @@ func TestV06AC126ChatFallbackDiscoveryParity(t *testing.T) {
 			var req ResponsesRequest
 			require.NoError(t, json.Unmarshal(encoded, &req))
 
-			_, nativeErr := promoteResponsesToolSearchDiscoveries(request)
+			nativeMapping, _, nativeErr := AdaptResponsesClientTools(request)
 			fallback, fallbackErr := EffectiveResponsesTools(&req)
 			chat, chatErr := ResponsesToChatCompletionsRequest(&req)
 			if tc.conflict {
@@ -51,7 +51,14 @@ func TestV06AC126ChatFallbackDiscoveryParity(t *testing.T) {
 			require.NoError(t, err)
 			var native []ResponsesTool
 			require.NoError(t, json.Unmarshal(nativeJSON, &native))
-			require.Equal(t, native, fallback)
+			nativeNames := make([]string, 0, len(native))
+			for _, tool := range native {
+				require.Equal(t, "function", tool.Type)
+				nativeNames = append(nativeNames, tool.Name)
+			}
+			require.Equal(t, tc.want, nativeNames)
+			require.Equal(t, HasToolSearchTool(fallback), nativeMapping.ToolSearch)
+			require.Equal(t, CustomToolNames(fallback), nativeMapping.CustomTools)
 			lowered := make([]string, 0, len(chat.Tools))
 			for _, tool := range chat.Tools {
 				lowered = append(lowered, tool.Function.Name)
