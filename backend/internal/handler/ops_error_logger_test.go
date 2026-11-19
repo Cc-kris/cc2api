@@ -948,6 +948,46 @@ func TestOpsErrorLoggerMiddleware_UpstreamInBandFailureStillSingleRow(t *testing
 	require.Equal(t, http.StatusTooManyRequests, *job.entry.UpstreamStatusCode)
 }
 
+func TestOpsErrorLoggerMiddleware_GrokWSCredentialTerminalAndRecovered(t *testing.T) {
+	for _, terminal := range []bool{true, false} {
+		name, wantStatus := "recovered", http.StatusSwitchingProtocols
+		if terminal {
+			name, wantStatus = "terminal", http.StatusServiceUnavailable
+		}
+		t.Run(name, func(t *testing.T) {
+			setupGeminiOpsErrorLogTestQueue(t)
+			ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.Use(OpsErrorLoggerMiddleware(ops))
+			router.GET("/v1/responses", func(c *gin.Context) {
+				c.Header("X-Request-Id", "local-ws")
+				c.Status(http.StatusSwitchingProtocols)
+				service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{UpstreamStatusCode: 429})
+				service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{
+					Platform: service.PlatformGrok, AccountID: 42, Stage: string(service.GatewayFailureStageAccountAuth),
+					Message: service.GrokCredentialUnavailableClientMessage,
+				})
+				if terminal {
+					closeGrokWSCredentialFailure(c, nil)
+				}
+			})
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/responses", nil))
+			require.Equal(t, http.StatusSwitchingProtocols, recorder.Code)
+			require.Equal(t, int64(1), OpsErrorLogQueueLength())
+			job := <-opsErrorLogQueue
+			require.Equal(t, wantStatus, job.entry.StatusCode)
+			require.Equal(t, "local-ws", job.entry.RequestID)
+			require.Len(t, job.entry.UpstreamErrors, 2)
+			require.Equal(t, 429, job.entry.UpstreamErrors[0].UpstreamStatusCode)
+			require.Equal(t, int64(42), job.entry.UpstreamErrors[1].AccountID)
+			if terminal {
+				require.Equal(t, service.GrokCredentialUnavailableClientMessage, job.entry.ErrorMessage)
+			}
+		})
+	}
+}
+
 // Gemini 带内信号登记使用的错误类型必须都在 ops 白名单里，否则会被归一化成 api_error。
 func TestNormalizeOpsErrorType_KeepsGeminiInBandSignalTypes(t *testing.T) {
 	for _, errType := range []string{

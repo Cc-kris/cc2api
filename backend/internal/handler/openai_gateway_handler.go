@@ -2237,7 +2237,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return
 			}
 			if grokCredentialFailurePending {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.GrokCredentialUnavailableClientMessage)
+				closeGrokWSCredentialFailure(c, wsConn)
 				return
 			}
 			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
@@ -2245,7 +2245,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		if selection == nil || selection.Account == nil {
 			if grokCredentialFailurePending {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.GrokCredentialUnavailableClientMessage)
+				closeGrokWSCredentialFailure(c, wsConn)
 				return
 			}
 			if wsTeamBlocked(c) {
@@ -2325,7 +2325,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					excludedAccountIDs[account.ID] = struct{}{}
 					continue
 				}
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, service.GrokCredentialUnavailableClientMessage)
+				closeGrokWSCredentialFailure(c, wsConn)
 				return
 			}
 			reqLog.Warn("openai.websocket_get_access_token_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -2715,6 +2715,13 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 const openAITeamWorkspaceBlockedContextKey = "openai_ws_team_workspace_blocked"
 const openAITeamWorkspacePlatformContextKey = "openai_team_workspace_platform"
 const maxOpenAIWSSilentSwitchAttempts = 3
+
+func closeGrokWSCredentialFailure(c *gin.Context, conn *coderws.Conn) {
+	// The upgrade has already committed the HTTP status. Record the terminal
+	// failure without changing the close frame or counting a recovered retry twice.
+	service.MarkOpsStreamFailure(c, "upstream_error", "account_auth", service.GrokCredentialUnavailableClientMessage, http.StatusServiceUnavailable)
+	closeOpenAIClientWS(conn, coderws.StatusTryAgainLater, service.GrokCredentialUnavailableClientMessage)
+}
 
 func shouldRetryGrokWSCredentialFailure(err error, attempt int, canMove bool) bool {
 	var failure *service.UpstreamFailoverError

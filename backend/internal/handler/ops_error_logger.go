@@ -1032,6 +1032,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	}
 	platform := resolveOpsPlatform(apiKey, guessPlatformFromPath(c.Request.URL.Path))
 	entry := &service.OpsInsertErrorLogInput{
+		RequestID:         c.Writer.Header().Get("X-Request-Id"),
 		ClientRequestID:   clientRequestID,
 		AccountID:         accountID,
 		Platform:          platform,

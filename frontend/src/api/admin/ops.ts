@@ -1136,6 +1136,7 @@ export interface OpsErrorLog {
 
   severity: OpsSeverity
   status_code: number
+  client_status_code?: number
   platform: string
   model: string
 

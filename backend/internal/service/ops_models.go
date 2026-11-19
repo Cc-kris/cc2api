@@ -112,6 +112,7 @@ type OpsErrorLogFilter struct {
 	StatusCodes      []int
 	StatusCodesOther bool
 	Phase            string
+	ProviderHealth   bool // Restricts results to provider stages and includes recovered requests.
 	Owner            string
 	Source           string
 	Resolved         *bool
