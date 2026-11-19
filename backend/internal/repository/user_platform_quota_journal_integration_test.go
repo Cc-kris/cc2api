@@ -137,6 +137,58 @@ func TestQuotaJournalCaptureReplayResetAndRecreation(t *testing.T) {
 	require.EqualValues(t, 0, integrationRedis.XLen(ctx, quotaJournalKey).Val())
 }
 
+func TestQuotaJournalReplaysAcrossConfiguredBatchBoundary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cache := &billingCache{rdb: integrationRedis}
+	repo := &userPlatformQuotaRepository{client: integrationEntClient}
+	const batchSize, remainder, cost = 6000, 3, 0.125
+	platforms := []string{"openai", "gemini", "grok"}
+	users := make([]int64, len(platforms))
+	rows := make([]int64, len(platforms))
+	for i, platform := range platforms {
+		users[i] = mustCreateUserForQuota(t, integrationEntClient)
+		mustSeedQuotaRow(t, ctx, repo, users[i], platform)
+		row, err := repo.GetByUserPlatform(ctx, users[i], platform)
+		require.NoError(t, err)
+		rows[i] = row.RowID
+	}
+
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	captureStart := time.Now()
+	for i := range batchSize + remainder {
+		index := i % len(platforms)
+		ok, err := cache.CaptureQuotaUsageForRow(ctx, users[index], platforms[index], cost, at, time.Hour, rows[index])
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	t.Logf("captured %d local Redis entries in %s", batchSize+remainder, time.Since(captureStart))
+
+	for i, count := range []int{batchSize, remainder} {
+		start := time.Now()
+		events, err := cache.ReadQuotaUsage(ctx, batchSize)
+		require.NoError(t, err)
+		require.Len(t, events, count)
+		require.NoError(t, repo.ApplyQuotaUsage(ctx, events))
+		// Replaying a committed but unacknowledged full batch is idempotent.
+		if i == 0 {
+			require.NoError(t, repo.ApplyQuotaUsage(ctx, events))
+		}
+		require.NoError(t, cache.AckQuotaUsage(ctx, events))
+		t.Logf("read, applied and acknowledged %d entries in %s (replay=%t)", count, time.Since(start), i == 0)
+	}
+	for i, platform := range platforms {
+		row, err := repo.GetByUserPlatform(ctx, users[i], platform)
+		require.NoError(t, err)
+		want := float64((batchSize+remainder)/len(platforms)) * cost
+		require.Equal(t, want, row.DailyUsageUSD, platform)
+		require.Equal(t, want, row.WeeklyUsageUSD, platform)
+		require.Equal(t, want, row.MonthlyUsageUSD, platform)
+	}
+	require.EqualValues(t, 0, integrationRedis.XLen(ctx, quotaJournalKey).Val())
+	require.EqualValues(t, 0, integrationRedis.HLen(ctx, quotaJournalPendingKey).Val())
+}
+
 func TestQuotaJournalConcurrentReplayAndDirectPersistence(t *testing.T) {
 	ctx := context.Background()
 	cache := &billingCache{rdb: integrationRedis}

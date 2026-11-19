@@ -105,6 +105,75 @@ func TestQuotaFlusherFinalDrainBudgetAndIdempotentStop(t *testing.T) {
 	require.Equal(t, 1, journal.ack)
 }
 
+type quotaJournalBatchFixture struct {
+	BillingCache
+	remaining int
+	requests  []int
+	acked     []int
+}
+
+func (j *quotaJournalBatchFixture) ReadQuotaUsage(_ context.Context, batchSize int) ([]QuotaUsageEvent, error) {
+	j.requests = append(j.requests, batchSize)
+	events := make([]QuotaUsageEvent, min(batchSize, j.remaining))
+	for i := range events {
+		events[i].RowID = 7
+	}
+	return events, nil
+}
+
+func (j *quotaJournalBatchFixture) AckQuotaUsage(_ context.Context, events []QuotaUsageEvent) error {
+	j.acked = append(j.acked, len(events))
+	j.remaining -= len(events)
+	return nil
+}
+
+func TestQuotaFlusherActualBatchAndPerDrainBudget(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Billing.UserPlatformQuotaFlushBatchSize = 9000
+	journal := &quotaJournalBatchFixture{remaining: 16*6000 + 3}
+	writer := &quotaBatchFake{}
+	f := NewUserPlatformQuotaUsageFlusher(cfg, journal, writer)
+
+	f.drain(context.Background())
+	require.Equal(t, 3, journal.remaining)
+	require.Len(t, journal.requests, 16)
+	require.Len(t, journal.acked, 16)
+	for i := range journal.requests {
+		require.Equal(t, 6000, journal.requests[i])
+		require.Equal(t, 6000, journal.acked[i])
+	}
+	require.Equal(t, 16, writer.calls)
+	require.EqualValues(t, 1, f.Stats()["flush_backlog"])
+	require.EqualValues(t, 96000, f.Stats()["flush_batch_size"])
+
+	f.drain(context.Background())
+	require.Zero(t, journal.remaining)
+	require.Equal(t, 17, writer.calls)
+	require.Equal(t, 3, journal.acked[16])
+	require.EqualValues(t, 96003, f.Stats()["flush_batch_size"])
+}
+
+func TestQuotaFlusherRetainsUnacknowledgedBatchWhenCanceledAfterApply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	journal := &quotaJournalFake{events: []QuotaUsageEvent{{RowID: 7}}}
+	writer := &quotaBatchFake{apply: func(context.Context) error { cancel(); return nil }}
+	f := NewUserPlatformQuotaUsageFlusher(&config.Config{}, journal, writer)
+
+	f.drain(ctx)
+	require.Equal(t, 1, writer.calls)
+	require.Zero(t, journal.ack)
+	require.Len(t, journal.events, 1)
+	require.EqualValues(t, 1, f.Stats()["flush_error"])
+
+	writer.apply = nil
+	f.drain(context.Background())
+	require.Equal(t, 2, writer.calls)
+	require.Equal(t, 1, journal.ack)
+	require.Empty(t, journal.events)
+	require.EqualValues(t, 1, f.Stats()["flush_success"])
+}
+
 func TestQuotaCaptureOnlySuppressesDirectWriteWhenHandledOrUncertain(t *testing.T) {
 	cfg := &config.Config{}
 	journal := &quotaJournalFake{}
