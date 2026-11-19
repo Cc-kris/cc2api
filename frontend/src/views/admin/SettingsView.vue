@@ -7340,7 +7340,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, watch } from "vue";
-import { listPlatformIds } from "@/constants/platformCatalog";
+import { listQuotaPlatformIds } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
 import {
@@ -7673,7 +7673,7 @@ type SettingsForm = Omit<
 // Only render already-normalized rows: a late catalog update must not create
 // template bindings to platform entries that do not exist yet.
 function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] {
-  return listPlatformIds().filter((platform) => !!map?.[platform]);
+  return listQuotaPlatformIds().filter((platform) => !!map?.[platform]);
 }
 
 const form = reactive<SettingsForm>({

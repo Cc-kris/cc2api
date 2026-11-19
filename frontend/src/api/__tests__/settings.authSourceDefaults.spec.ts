@@ -238,12 +238,12 @@ describe("normalizePlatformQuotasMap", () => {
     expect(result.kimi).toEqual({ daily: null, weekly: null, monthly: null });
     expect(result.zhipu).toEqual({ daily: null, weekly: null, monthly: null });
     expect(result.deepseek).toEqual({ daily: null, weekly: null, monthly: null });
-    expect(result.ollama).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(result).not.toHaveProperty('ollama');
   });
 
   it("无参数时返回全平台全 null", () => {
     const result = normalizePlatformQuotasMap();
-    expect(Object.keys(result)).toHaveLength(10);
+    expect(Object.keys(result)).toHaveLength(9);
     for (const v of Object.values(result)) {
       expect(v).toEqual({ daily: null, weekly: null, monthly: null });
     }
@@ -291,7 +291,7 @@ describe("sanitizePlatformQuotasMap", () => {
 
   it("缺失平台填充为全 null", () => {
     const result = sanitizePlatformQuotasMap({});
-    expect(Object.keys(result)).toHaveLength(10);
+    expect(Object.keys(result)).toHaveLength(9);
     for (const v of Object.values(result)) {
       expect(v).toEqual({ daily: null, weekly: null, monthly: null });
     }

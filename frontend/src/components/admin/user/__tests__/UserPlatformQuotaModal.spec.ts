@@ -89,7 +89,7 @@ describe('UserPlatformQuotaModal', () => {
     const w = await mountAndOpen()
     const rows = w.findAll('tbody tr')
     expect(rows.map((r) => r.find('td').text())).toEqual(platformQuotaPlatforms())
-    expect(w.html()).toContain('ollama')
+    expect(w.html()).not.toContain('ollama')
   })
 
   it('已有数据正确填充 limit input', async () => {
@@ -144,7 +144,10 @@ describe('UserPlatformQuotaModal', () => {
     const builtin = BUILTIN_PLATFORM_CATALOG.platforms
     setPlatformCatalog({
       ...BUILTIN_PLATFORM_CATALOG,
-      platforms: [...builtin, { id: 'testprov', display_name: 'Test Provider' }],
+      platforms: [...builtin, {
+        id: 'testprov', display_name: 'Test Provider', gateway: 'none',
+        cn_provider: false, group_platform: true, quota_platform: true,
+      }],
     })
     try {
       const w = await mountAndOpen()
@@ -162,18 +165,31 @@ describe('UserPlatformQuotaModal', () => {
     }
   })
 
-  it('加载失败仍生成完整清单行且可保存全部平台', async () => {
+  it('加载失败仍显示完整清单，重试成功前不能覆盖已有额度', async () => {
     apiMocks.getPlatformQuotas.mockRejectedValueOnce(new Error('boom'))
     const w = await mountAndOpen()
     const rows = w.findAll('tbody tr')
     expect(rows.map((r) => r.find('td').text())).toEqual(platformQuotaPlatforms())
-    const saveBtn = w.findAll('button')
-      .find((b) => b.text() === 'admin.users.platformQuota.save')
-    await saveBtn!.trigger('click')
+    expect(w.get('[role=alert]').text()).toBe('admin.users.platformQuota.loadFailed')
+    const save = () => w.findAll('button').find((b) => b.text() === 'admin.users.platformQuota.save')!
+    expect(save().attributes('disabled')).toBeDefined()
+    await save().trigger('click')
+    expect(apiMocks.updatePlatformQuotas).not.toHaveBeenCalled()
+
+    apiMocks.getPlatformQuotas.mockResolvedValueOnce({ platform_quotas: [
+      { platform: 'openai', daily_limit_usd: 0, weekly_limit_usd: 20, monthly_limit_usd: null },
+    ] })
+    await w.findAll('button').find((b) => b.text() === 'admin.users.platformQuota.retryLoad')!.trigger('click')
+    await flushPromises()
+    expect(w.find('[role=alert]').exists()).toBe(false)
+    expect(save().attributes('disabled')).toBeUndefined()
+    await save().trigger('click')
     await flushPromises()
     const [, payload] = apiMocks.updatePlatformQuotas.mock.calls[0]
     expect(payload.map((p: any) => p.platform)).toEqual(platformQuotaPlatforms())
-    expect(payload.every((p: any) => p.daily_limit_usd === null)).toBe(true)
+    expect(payload.find((p: any) => p.platform === 'openai')).toEqual({
+      platform: 'openai', daily_limit_usd: 0, weekly_limit_usd: 20, monthly_limit_usd: null,
+    })
   })
 
   it('只改目标窗口：其他平台与其他窗口的值原样提交', async () => {

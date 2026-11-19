@@ -16,7 +16,12 @@
         {{ t('admin.users.platformQuota.subtitle', { email: user.email }) }}
       </p>
       <div v-if="loading" class="py-10 text-center text-gray-500">{{ t('common.loading') }}</div>
-      <div v-else class="overflow-x-auto">
+      <div v-if="loadFailed" class="flex flex-wrap items-center gap-2">
+        <p role="alert" class="text-sm text-amber-700 dark:text-amber-200">{{ t('admin.users.platformQuota.loadFailed') }}</p>
+        <button type="button" class="btn btn-secondary text-sm" @click="load">{{ t('admin.users.platformQuota.retryLoad') }}</button>
+      </div>
+      <fieldset v-if="!loading" :disabled="loadFailed" class="min-w-0 overflow-x-auto">
+        <legend class="sr-only">{{ t('admin.users.platformQuota.title') }}</legend>
         <table class="min-w-full text-sm">
           <thead>
             <tr class="border-b border-gray-200 text-gray-700 dark:border-dark-700 dark:text-gray-300">
@@ -99,14 +104,14 @@
             {{ t('admin.users.platformQuota.clearAll') }}
           </button>
         </div>
-      </div>
+      </fieldset>
     </div>
     <template #footer>
       <div class="flex justify-end gap-3">
         <button type="button" class="btn btn-secondary" @click="$emit('close')">
           {{ t('admin.users.platformQuota.cancel') }}
         </button>
-        <button type="button" class="btn btn-primary" :disabled="submitting || loading" @click="onSave">
+        <button type="button" class="btn btn-primary" :disabled="submitting || loading || loadFailed || !user" @click="onSave">
           {{ submitting ? t('admin.users.platformQuota.saving') : t('admin.users.platformQuota.save') }}
         </button>
       </div>
@@ -144,6 +149,7 @@ const hasActiveSubscription = computed(() =>
 )
 
 const loading = ref(false)
+const loadFailed = ref(false)
 const submitting = ref(false)
 const resetting = reactive<Record<string, boolean>>({})
 const quotas = ref<QuotaRow[]>([])
@@ -183,23 +189,32 @@ function formatUsage(n: number): string {
   return n.toFixed(2)
 }
 
+let loadVersion = 0
+
 async function load() {
-  if (!props.user) return
+  if (!props.show || !props.user) return
+  const version = ++loadVersion
   loading.value = true
+  loadFailed.value = false
   try {
     const data = await adminAPI.users.getPlatformQuotas(props.user.id)
-    quotas.value = normalize(data.platform_quotas || [])
+    if (version === loadVersion) quotas.value = normalize(data.platform_quotas || [])
   } catch {
-    appStore.showError(t('admin.users.platformQuota.loadFailed'))
-    quotas.value = platformQuotaPlatforms().map(emptyRow)
+    if (version !== loadVersion) return
+    loadFailed.value = true
+    quotas.value = normalize([])
   } finally {
-    loading.value = false
+    if (version === loadVersion) loading.value = false
   }
 }
 
 watch(
-  () => props.show,
-  (s) => { if (s && props.user) load() },
+  [() => props.show, () => props.user?.id],
+  ([show, userID]) => {
+    if (show && userID != null) void load()
+    else ++loadVersion
+  },
+  { immediate: true },
 )
 
 function onClearAll() {
@@ -215,7 +230,7 @@ function onClearAll() {
 }
 
 async function onSave() {
-  if (!props.user) return
+  if (!props.user || loading.value || loadFailed.value || submitting.value) return
   // 校验所有 input：v-model.number 在用户输入"0."等中间状态时会写回 NaN，
   // 之前的 normalizeLimit(NaN) 静默返回 null（"无限制"），把"有限额"配置悄悄改成"无限制"。
   // 这里在 save 前显式检测 NaN，提示用户修正后再提交。

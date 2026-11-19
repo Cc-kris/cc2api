@@ -4,7 +4,7 @@
  */
 
 import { apiClient } from "../client";
-import { listPlatformIds } from '@/constants/platformCatalog';
+import { listQuotaPlatformIds } from '@/constants/platformCatalog';
 import type { OpenAISchedulerSettings } from '@/utils/openaiSchedulerSettings';
 import type {
   AccountPlatform,
@@ -20,7 +20,7 @@ export interface DefaultSubscriptionSetting {
 }
 
 // ── 平台限额类型 ──────────────────────────────────────────────────
-// 可设置默认限额的平台：平台清单中的全部具体平台（与后端 AllowedQuotaPlatforms 同源）。
+// 可设置默认限额的平台：清单中 quota_platform=true 的平台（与后端 AllowedQuotaPlatforms 同源）。
 export type PlatformType = AccountPlatform
 export type QuotaWindowType = "daily" | "weekly" | "monthly"
 
@@ -34,7 +34,7 @@ export interface PlatformQuotaLimits {
 /** 全平台默认限额 map（key = 平台 id；显式索引签名以支持动态清单） */
 export type DefaultPlatformQuotasMap = { [platform: string]: PlatformQuotaLimits | undefined }
 
-const PLATFORMS = listPlatformIds
+const PLATFORMS = listQuotaPlatformIds
 
 /** 归一化为全平台 × 3 窗口（缺失填 null），供模板非空绑定 */
 export function normalizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {

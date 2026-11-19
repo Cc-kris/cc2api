@@ -4,7 +4,7 @@
  */
 
 import { apiClient } from '../client'
-import { listPlatformIds } from '@/constants/platformCatalog'
+import { listQuotaPlatformIds } from '@/constants/platformCatalog'
 import type { AccountPlatform, AdminUser, UpdateUserRequest, PaginatedResponse, ApiKey, UserTag } from '@/types'
 
 export interface AdminBindAuthIdentityChannelRequest {
@@ -346,7 +346,7 @@ export async function bindUserAuthIdentity(
  */
 // Derived from the catalog so new quota platforms are included in every payload.
 export function platformQuotaPlatforms(): PlatformQuotaPlatform[] {
-  return listPlatformIds()
+  return listQuotaPlatformIds()
 }
 export type PlatformQuotaPlatform = AccountPlatform
 export type PlatformQuotaWindow = 'daily' | 'weekly' | 'monthly'
