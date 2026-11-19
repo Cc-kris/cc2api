@@ -201,6 +201,12 @@ func TestGrokVideoBindingSurvivesCacheLossAndSettlesOnce(t *testing.T) {
 	require.EqualValues(t, 1, billing.calls.Load())
 	require.ErrorIs(t, billing.firstErr, service.ErrAccountNotFound)
 	assertNoDebit()
+	first, err := bindings.GetGrokVideoTaskBinding(ctx, key.ID, user.ID, key.GroupID, id)
+	require.NoError(t, err)
+	require.False(t, first.FirstCompletedAt.IsZero())
+	later, err := bindings.ObserveGrokVideoTaskCompletion(ctx, key.ID, user.ID, key.GroupID, id, owner.ID, first.FirstCompletedAt.Add(time.Hour))
+	require.NoError(t, err)
+	require.True(t, later.Equal(first.FirstCompletedAt))
 	require.NoError(t, cache.DeleteSessionAccountID(ctx, group.ID, cacheKey))
 
 	// A later wave races fresh status and content requests with unique poll IDs.
@@ -230,10 +236,12 @@ func TestGrokVideoBindingSurvivesCacheLossAndSettlesOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.InDelta(t, 10-price, u.Balance, 1e-9)
 	var dedup, count int
+	var durationMS int64
 	var actual float64
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT count(*) FROM usage_billing_dedup WHERE api_key_id=$1", key.ID).Scan(&dedup))
 	require.Equal(t, 1, dedup)
-	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT count(*), sum(actual_cost) FROM usage_logs WHERE api_key_id=$1 AND video_task_id=$2", key.ID, id).Scan(&count, &actual))
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT count(*), sum(actual_cost), max(duration_ms) FROM usage_logs WHERE api_key_id=$1 AND video_task_id=$2", key.ID, id).Scan(&count, &actual, &durationMS))
+	require.Equal(t, first.FirstCompletedAt.Sub(first.CreatedAt).Milliseconds(), durationMS)
 	require.Equal(t, 1, count)
 	require.InDelta(t, price, actual, 1e-9)
 
@@ -243,6 +251,12 @@ func TestGrokVideoBindingSurvivesCacheLossAndSettlesOnce(t *testing.T) {
 	legacy, err := bindings.GetGrokVideoTaskBinding(ctx, key.ID, user.ID, key.GroupID, legacyID)
 	require.NoError(t, err)
 	require.Nil(t, legacy.Billing)
+	_, err = bindings.ObserveGrokVideoTaskCompletion(ctx, key.ID, user.ID, key.GroupID, legacyID, owner.ID, time.Now())
+	require.ErrorIs(t, err, service.ErrUsageLogNotFound)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = bindings.ObserveGrokVideoTaskCompletion(cancelled, key.ID, user.ID, key.GroupID, id, owner.ID, time.Now())
+	require.ErrorIs(t, err, context.Canceled)
 	before := billing.calls.Load()
 	legacyStatus := request(http.MethodGet, "/v1/videos/generations/"+legacyID, "", key)
 	require.Equal(t, http.StatusOK, legacyStatus.Code, legacyStatus.Body.String())

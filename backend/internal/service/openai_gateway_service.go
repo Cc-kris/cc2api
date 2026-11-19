@@ -388,7 +388,7 @@ type OpenAIForwardResult struct {
 	GrokMediaResponseBody []byte
 	GrokMediaStatusCode   int
 	GrokMediaBuffered     bool
-	grokVideoCompleted    bool
+	grokVideoCompletedAt  time.Time
 
 	wsReplayInput       []json.RawMessage
 	wsReplayInputExists bool

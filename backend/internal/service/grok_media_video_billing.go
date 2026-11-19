@@ -24,14 +24,16 @@ type GrokVideoBillingSnapshot struct {
 }
 
 type GrokVideoTaskBinding struct {
-	AccountID int64
-	CreatedAt time.Time
-	Billing   *GrokVideoBillingSnapshot // nil: legacy, may already have been billed on create
+	AccountID        int64
+	CreatedAt        time.Time
+	FirstCompletedAt time.Time
+	Billing          *GrokVideoBillingSnapshot // nil: legacy, may already have been billed on create
 }
 
 type grokVideoBillingRepository interface {
 	CreateGrokVideoTaskWithBilling(context.Context, int64, int64, *int64, string, int64, GrokVideoBillingSnapshot) error
 	GetGrokVideoTaskBinding(context.Context, int64, int64, *int64, string) (*GrokVideoTaskBinding, error)
+	ObserveGrokVideoTaskCompletion(context.Context, int64, int64, *int64, string, int64, time.Time) (time.Time, error)
 }
 
 func (s *OpenAIGatewayService) BindGrokMediaVideoTask(ctx context.Context, apiKey *APIKey, userID int64, accountID int64, result *OpenAIForwardResult, originalModel string) error {
@@ -135,7 +137,26 @@ func grokVideoTaskCompleted(statusBody []byte, requestID string, deliverable boo
 // NeedsSettlement reports whether a lookup observed deliverable completion for
 // a task created under deferred billing. The database deduplicates attempts.
 func (b *GrokVideoTaskBinding) NeedsSettlement(result *OpenAIForwardResult) bool {
-	return b != nil && b.Billing != nil && result != nil && result.grokVideoCompleted
+	return b != nil && b.Billing != nil && result != nil && !result.grokVideoCompletedAt.IsZero()
+}
+
+// ObserveGrokVideoCompletion persists timing before submitting async usage.
+func (s *OpenAIGatewayService) ObserveGrokVideoCompletion(ctx context.Context, key *APIKey, userID int64, taskID string, binding *GrokVideoTaskBinding, result *OpenAIForwardResult) error {
+	if !binding.NeedsSettlement(result) || !binding.FirstCompletedAt.IsZero() {
+		return nil
+	}
+	repo, ok := s.usageLogRepo.(grokVideoBillingRepository)
+	if !ok || key == nil {
+		return errors.New("grok video completion repository unavailable")
+	}
+	dbCtx, cancel := detachedBillingContext(ctx)
+	defer cancel()
+	first, err := repo.ObserveGrokVideoTaskCompletion(dbCtx, key.ID, userID, key.GroupID, taskID, binding.AccountID, result.grokVideoCompletedAt)
+	if err != nil {
+		return err
+	}
+	binding.FirstCompletedAt = first
+	return nil
 }
 
 // RecordGrokVideoCompletionUsage attempts settlement only for a completed task
@@ -157,12 +178,10 @@ func (s *OpenAIGatewayService) RecordGrokVideoCompletionUsage(ctx context.Contex
 	result.VideoCount, result.VideoResolution, result.VideoDurationSeconds = 1, snapshot.Resolution, snapshot.Duration
 	result.ImageCount = 0
 	result.Usage = OpenAIUsage{}
-	if !binding.CreatedAt.IsZero() {
-		result.Duration = time.Since(binding.CreatedAt)
-		if result.Duration < 0 {
-			result.Duration = 0
-		}
+	if binding.FirstCompletedAt.IsZero() {
+		return errors.New("grok video completion observation was not persisted")
 	}
+	result.Duration = grokVideoSettlementDuration(binding.CreatedAt, binding.FirstCompletedAt, result.Duration)
 	input.Result = &result
 	input.OriginalModel = snapshot.Model
 	input.ChannelMappedModel = snapshot.BillingModel
@@ -172,4 +191,11 @@ func (s *OpenAIGatewayService) RecordGrokVideoCompletionUsage(ctx context.Contex
 	input.grokVideoSettlementID = "grok-video:" + base64.RawURLEncoding.EncodeToString(hash[:])
 	input.RequestPayloadHash = hex.EncodeToString(hash[:])
 	return s.RecordUsage(ctx, &input)
+}
+
+func grokVideoSettlementDuration(createdAt, completedAt time.Time, pollDuration time.Duration) time.Duration {
+	if createdAt.IsZero() || completedAt.IsZero() || completedAt.Before(createdAt) {
+		return pollDuration
+	}
+	return completedAt.Sub(createdAt)
 }

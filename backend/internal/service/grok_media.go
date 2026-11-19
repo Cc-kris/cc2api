@@ -501,7 +501,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 			}
 		}
 	}
-	completed := false
+	var completedAt time.Time
 	if endpoint == GrokMediaEndpointVideoStatus {
 		signedURL, relay, err := validateGrokVideoContentLocator(respBody, requestID, targetURL+"/content")
 		if err != nil {
@@ -509,7 +509,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		}
 		resp.Header.Set("Content-Type", "application/json")
 		if signedURL != "" || relay {
-			completed = resp.StatusCode >= 200 && resp.StatusCode < 300 && grokVideoTaskCompleted(respBody, requestID, true)
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 && grokVideoTaskCompleted(respBody, requestID, true) {
+				completedAt = time.Now()
+			}
 			if localURL := grokMediaContentProxyURL(c, requestID); localURL != "" {
 				respBody, err = sjson.SetBytes(respBody, "video.url", localURL)
 				if err != nil {
@@ -539,7 +541,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		VideoCount:           usage.VideoCount,
 		VideoResolution:      usage.VideoResolution,
 		VideoDurationSeconds: usage.VideoDurationSeconds,
-		grokVideoCompleted:   completed,
+		grokVideoCompletedAt: completedAt,
 	}
 	if endpoint.IsVideoCreationRequest() {
 		result.GrokMediaResponseBody = respBody
@@ -676,6 +678,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	if !signedContent {
 		s.updateGrokUsageFromResponse(ctx, account, contentResp.Header, contentResp.StatusCode)
 	}
+	observedAt := time.Now()
 	written, err := writeGrokMediaContentResponse(c, contentResp)
 	if err != nil {
 		if signedContent && !errors.Is(err, errGrokVideoContentTooLarge) {
@@ -683,19 +686,21 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		}
 		return nil, err
 	}
-	completed := false
+	var completedAt time.Time
 	if written > 0 && statusResp.StatusCode >= 200 && statusResp.StatusCode < 300 &&
 		(contentResp.StatusCode == http.StatusOK || contentResp.StatusCode == http.StatusPartialContent) {
 		upstreamType := contentResp.Header.Get("Content-Type")
 		mediaType, _, _ := mime.ParseMediaType(upstreamType)
 		deliveredVideo := strings.HasPrefix(mediaType, "video/") || mediaType == "application/octet-stream" || mediaType == "multipart/byteranges" || upstreamType == ""
-		completed = deliveredVideo && grokVideoTaskCompleted(statusBody, requestID, true)
+		if deliveredVideo && grokVideoTaskCompleted(statusBody, requestID, true) {
+			completedAt = observedAt
+		}
 	}
 	return &OpenAIForwardResult{
-		RequestID:          contentRequestID,
-		ResponseHeaders:    contentResp.Header.Clone(),
-		Duration:           time.Since(startTime),
-		grokVideoCompleted: completed,
+		RequestID:            contentRequestID,
+		ResponseHeaders:      contentResp.Header.Clone(),
+		Duration:             time.Since(startTime),
+		grokVideoCompletedAt: completedAt,
 	}, nil
 }
 

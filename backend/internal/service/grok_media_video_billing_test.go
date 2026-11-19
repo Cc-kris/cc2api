@@ -2,6 +2,7 @@ package service
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -25,10 +26,22 @@ func TestGrokVideoCompletionRequiresDeliverableMatchingStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(tc.body)
 			url, relay, err := validateGrokVideoContentLocator(body, "task-1", "")
-			result := &OpenAIForwardResult{grokVideoCompleted: grokVideoTaskCompleted(body, "task-1", err == nil && (url != "" || relay))}
+			result := &OpenAIForwardResult{}
+			if grokVideoTaskCompleted(body, "task-1", err == nil && (url != "" || relay)) {
+				result.grokVideoCompletedAt = time.Now()
+			}
 			pending := &GrokVideoTaskBinding{Billing: &GrokVideoBillingSnapshot{}}
 			require.Equal(t, tc.want, pending.NeedsSettlement(result))
 			require.False(t, (&GrokVideoTaskBinding{}).NeedsSettlement(result), "legacy task must not settle")
 		})
 	}
+}
+
+func TestGrokVideoSettlementDurationFallsBackForInvalidTimestamps(t *testing.T) {
+	created := time.Unix(100, 0)
+	poll := 75 * time.Millisecond
+	require.Equal(t, 3*time.Second, grokVideoSettlementDuration(created, created.Add(3*time.Second), poll))
+	require.Equal(t, poll, grokVideoSettlementDuration(time.Time{}, created, poll))
+	require.Equal(t, poll, grokVideoSettlementDuration(created, time.Time{}, poll))
+	require.Equal(t, poll, grokVideoSettlementDuration(created, created.Add(-time.Second), poll))
 }

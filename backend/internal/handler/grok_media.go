@@ -430,6 +430,12 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream response could not be delivered")
 			return
 		}
+		if videoBinding.NeedsSettlement(result) {
+			if err := h.gatewayService.ObserveGrokVideoCompletion(requestCtx, apiKey, subject.UserID, requestID, videoBinding, result); err != nil {
+				reqLog.Error("grok_media.observe_video_completion_failed", zap.Error(err))
+				return
+			}
+		}
 		if videoBinding.NeedsSettlement(result) || shouldRecordGrokMediaUsage(endpoint, requestModel) {
 			recordGrokMediaUsage(c, h, reqLog, apiKey, subject, subscription, account, result, requestModel, body, requestID, videoBinding)
 		}
