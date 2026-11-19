@@ -499,8 +499,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	if err != nil {
 		return nil, err
 	}
+	usage := grokMediaUsageFromResponse(endpoint, requestInfo, respBody)
 	if endpoint == GrokMediaEndpointImagesGenerations || endpoint == GrokMediaEndpointImagesEdits {
-		if countOpenAIResponseImageOutputsFromJSONBytes(respBody) <= 0 {
+		if usage.ImageCount <= 0 {
 			setOpsUpstreamError(c, http.StatusBadGateway, "xAI upstream returned no image output", truncateString(string(respBody), 512))
 			return nil, &UpstreamFailoverError{
 				StatusCode:      http.StatusBadGateway,
@@ -528,7 +529,6 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 			}
 		}
 	}
-	usage := grokMediaUsageFromResponse(endpoint, requestInfo, respBody)
 	if endpoint.IsVideoCreationRequest() && strings.TrimSpace(usage.ResponseID) == "" {
 		setOpsUpstreamError(c, http.StatusBadGateway, "xAI upstream returned no video task id", truncateString(string(respBody), 512))
 		return nil, fmt.Errorf("grok video response is missing task id")
@@ -629,7 +629,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	}
 
 	relayURL := statusURL + "/content"
-	contentURL, _, err := validateGrokVideoContentLocator(statusBody, requestID, relayURL)
+	contentURL, relay, err := validateGrokVideoContentLocator(statusBody, requestID, relayURL)
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		return nil, err
@@ -700,7 +700,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		upstreamType := contentResp.Header.Get("Content-Type")
 		mediaType, _, _ := mime.ParseMediaType(upstreamType)
 		deliveredVideo := strings.HasPrefix(mediaType, "video/") || mediaType == "application/octet-stream" || mediaType == "multipart/byteranges" || upstreamType == ""
-		if deliveredVideo && grokVideoTaskCompleted(statusBody, requestID, true) {
+		if deliveredVideo && grokVideoTaskCompleted(statusBody, requestID, signedContent || relay) {
 			completedAt = observedAt
 		}
 	}
@@ -919,10 +919,9 @@ func grokMediaUsageFromResponse(endpoint GrokMediaEndpoint, requestInfo GrokMedi
 	meta := grokMediaUsageMetadata{Usage: usage}
 	switch endpoint {
 	case GrokMediaEndpointImagesGenerations, GrokMediaEndpointImagesEdits:
-		meta.ImageCount = countOpenAIResponseImageOutputsFromJSONBytes(responseBody)
+		meta.ImageCount, meta.ImageOutputSizes = grokMediaImageOutputs(responseBody)
 		meta.ImageSize = requestInfo.SizeTier
 		meta.ImageInputSize = requestInfo.Size
-		meta.ImageOutputSizes = collectOpenAIResponseImageOutputSizesFromJSONBytes(responseBody)
 	case GrokMediaEndpointVideosGenerations, GrokMediaEndpointVideosEdits, GrokMediaEndpointVideosExtensions:
 		meta.ResponseID = extractGrokMediaVideoRequestID(responseBody)
 		meta.VideoCount = 1
@@ -932,6 +931,38 @@ func grokMediaUsageFromResponse(endpoint GrokMediaEndpoint, requestInfo GrokMedi
 		meta.ImageCount = 1
 	}
 	return meta
+}
+
+// The shared Images counter accepts data entries that only carry metadata.
+// Native Imagine must contain at least one actual image before we report success.
+func grokMediaImageOutputs(body []byte) (int, []string) {
+	if !gjson.ValidBytes(body) {
+		return 0, nil
+	}
+	root := gjson.ParseBytes(body)
+	data := root.Get("data")
+	if !data.IsArray() {
+		counter := newOpenAIImageOutputCounter()
+		counter.addOutputArray(root.Get("output"))
+		counter.addOutputArray(root.Get("response.output"))
+		return counter.Count(), counter.Sizes()
+	}
+	var count int
+	var sizes []string
+	data.ForEach(func(_, item gjson.Result) bool {
+		for _, field := range [...]string{"url", "b64_json"} {
+			value := item.Get(field)
+			if value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
+				count++
+				if size := strings.TrimSpace(item.Get("size").String()); size != "" {
+					sizes = append(sizes, size)
+				}
+				break
+			}
+		}
+		return true
+	})
+	return count, sizes
 }
 
 func extractGrokMediaVideoRequestID(body []byte) string {

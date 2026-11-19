@@ -13,7 +13,8 @@ func TestGrokVideoCompletionRequiresDeliverableMatchingStatus(t *testing.T) {
 		want       bool
 	}{
 		{"done", `{"status":"done","request_id":"task-1","video":{"url":"https://vidgen.x.ai/fixture.mp4"}}`, true},
-		{"completed relay", `{"status":"completed","video":{"url":"/v1/videos/task-1/content"}}`, true},
+		{"completed relay", `{"status":"completed","video":{"url":"/v1/videos/task-1/content"}}`, false},
+		{"done relay", `{"status":"done","video":{"url":"/v1/videos/task-1/content"}}`, true},
 		{"pending", `{"status":"pending","video":{"url":"https://vidgen.x.ai/fixture.mp4"}}`, false},
 		{"failed", `{"status":"failed","video":{"url":"https://vidgen.x.ai/fixture.mp4"}}`, false},
 		{"missing content", `{"status":"done"}`, false},

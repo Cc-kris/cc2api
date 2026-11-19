@@ -124,7 +124,7 @@ func grokVideoTaskCompleted(statusBody []byte, requestID string, deliverable boo
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(statusBody, "status").String())) {
-	case "done", "completed":
+	case "done":
 	default:
 		return false
 	}
@@ -172,6 +172,11 @@ func (s *OpenAIGatewayService) RecordGrokVideoCompletionUsage(ctx context.Contex
 		return errors.New("grok video settlement is missing its owner or durable billing repository")
 	}
 	snapshot := binding.Billing
+	// Do not let the generic video calculator turn an absent duration into
+	// its default or write a durable dedup key for an incomplete settlement.
+	if snapshot.Duration <= 0 {
+		return errors.New("grok video settlement is missing a positive billed duration")
+	}
 	result := *input.Result
 	result.ResponseID = taskID
 	result.Model, result.BillingModel, result.UpstreamModel = snapshot.Model, snapshot.BillingModel, snapshot.UpstreamModel
