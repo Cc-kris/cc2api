@@ -3,11 +3,13 @@
 package service
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -68,6 +70,36 @@ func TestGrokMessagesEncryptedRecoveryWire(t *testing.T) {
 			}
 		})
 	}
+}
+
+type grokMessagesRetryTransportFixture struct{ *httpUpstreamRecorder }
+
+func (u grokMessagesRetryTransportFixture) Do(req *http.Request, proxyURL string, accountID int64, concurrency int) (*http.Response, error) {
+	if len(u.requests) == 1 {
+		u.err = errors.New("synthetic read failure")
+	}
+	return u.httpUpstreamRecorder.Do(req, proxyURL, accountID, concurrency)
+}
+
+func TestGrokMessagesRecoveryTransportFailureCannotRetrySameAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(grokMessagesThinkingWireBody)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body)))
+	account := healthyGrokOAuthGatewayTestAccount(73, "synthetic-token")
+	repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{account.ID: account}}}
+	upstream := &httpUpstreamRecorder{resp: grokCompactWireReply(400, `{"error":{"code":"invalid_encrypted_content","message":"decryption failed"}}`)}
+	cfg := &config.Config{}
+	cfg.Gateway.FailoverOnAnyError = true
+	svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: grokMessagesRetryTransportFixture{upstream}, accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil)}
+	result, err := svc.ForwardAsAnthropic(c.Request.Context(), c, account, body, "fixture-cache", "")
+	var failure *UpstreamFailoverError
+	require.ErrorAs(t, err, &failure)
+	require.True(t, failure.SameAccountRetryBudgetExhausted)
+	require.Nil(t, result)
+	require.False(t, c.Writer.Written())
+	require.Len(t, upstream.bodies, 2)
+	require.NotContains(t, string(upstream.bodies[1]), "fixture-reasoning")
 }
 
 func TestGrokMessagesForwardDoesNotReplayThinkingAcrossAccounts(t *testing.T) {

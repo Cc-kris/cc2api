@@ -399,6 +399,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				Message:            safeErr,
 			})
 			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+				foErr.SameAccountRetryBudgetExhausted = recoveredEncryptedContent
 				return nil, foErr
 			}
 			writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream request failed")
