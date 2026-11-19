@@ -92,9 +92,9 @@ func TestConvertSSOToBuildCompletesDeviceFlow(t *testing.T) {
 	require.Equal(t, 1, client.tokenCalls)
 	require.Contains(t, client.cookieHeaders[0], "sso=sso-token")
 	require.Contains(t, client.cookieHeaders[0], "sso-rw=sso-token")
-	require.Contains(t, client.cookieHeaders[len(client.cookieHeaders)-1], "session=web-session")
 	require.Contains(t, client.cookieHeaders[len(client.cookieHeaders)-1], "csrf=csrf-token")
 	for _, cookie := range client.cookieHeaders {
+		require.NotContains(t, cookie, "session=web-session", "parent-domain response cookies must not be shared")
 		require.NotContains(t, cookie, "consent&token")
 	}
 }
