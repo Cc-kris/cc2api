@@ -35,6 +35,8 @@ func TestValidateHaiku55Sampling(t *testing.T) {
 		{name: "top_p alone not injected temperature", body: `{"top_p":0.99}`},
 		{name: "default temperature accepted", body: `{"temperature":1}`},
 		{name: "nondefault top_p rejected", body: `{"top_p":0.9}`, wantErr: true},
+		{name: "top_p 0.995 rejected", body: `{"top_p":0.995}`, wantErr: true},
+		{name: "top_p 1 rejected", body: `{"top_p":1}`, wantErr: true},
 		{name: "nondefault temperature rejected", body: `{"temperature":0.5}`, wantErr: true},
 		{name: "both rejected", body: `{"temperature":1,"top_p":0.99}`, wantErr: true},
 		{name: "wrong type rejected", body: `{"top_p":"0.99"}`, wantErr: true},
@@ -49,6 +51,11 @@ func TestValidateHaiku55Sampling(t *testing.T) {
 			}
 		})
 	}
+	t.Run("Sonnet 5.5 is not subject to the Haiku top_p check", func(t *testing.T) {
+		for _, body := range []string{`{"top_p":0.99}`, `{"top_p":0.995}`, `{"top_p":1}`} {
+			require.NoError(t, ValidateHaiku55Sampling([]byte(body), "claude-sonnet-5-5"), body)
+		}
+	})
 	require.NoError(t, ValidateHaiku55Sampling([]byte(`{"temperature":0.5,"top_p":0.8}`), "claude-sonnet-4-6"))
 }
 
