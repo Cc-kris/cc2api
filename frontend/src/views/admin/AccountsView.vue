@@ -299,6 +299,7 @@
               :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
               :today-stats-loading="todayStatsLoading"
               :manual-refresh-token="usageManualRefreshToken"
+              :desktop-batch="isDesktopUsage ? desktopUsageBatch : undefined"
             />
           </template>
           <template #cell-proxy="{ row }">
@@ -397,7 +398,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, toRaw, watch } from 'vue'
-import { useIntervalFn } from '@vueuse/core'
+import { useIntervalFn, useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
@@ -442,7 +443,8 @@ import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
-import { buildOpenAIUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import { ACCOUNT_USAGE_DESKTOP_QUERY, buildGrokUsageRefreshKey, buildOpenAIUsageRefreshKey, getGrokAccountPlan } from '@/utils/accountUsageRefresh'
+import { useAccountUsageBatch } from '@/composables/useAccountUsageBatch'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import type { Account, AccountPlatform, AccountType, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel } from '@/types'
 
@@ -744,6 +746,15 @@ const toggleColumn = (key: string) => {
 
 const isColumnVisible = (key: string) => !hiddenColumns.has(key)
 
+function accountQueryKey(page: number, pageSize: number, filters: NonNullable<Parameters<typeof adminAPI.accounts.list>[2]>) {
+  const { platform, type, status, privacy_mode, group, search, sort_by, sort_order } = filters
+  return JSON.stringify([page, pageSize, platform, type, status, privacy_mode, group, search, sort_by, sort_order])
+}
+
+const loadedAccountQuery = ref<string | null>(null)
+const accountListEpoch = ref(0)
+const usageForceLoad = ref<{ epoch: number; query: string } | null>(null)
+
 const {
   items: accounts,
   loading,
@@ -755,7 +766,14 @@ const {
   handlePageChange: baseHandlePageChange,
   handlePageSizeChange: baseHandlePageSizeChange
 } = useTableLoader<Account, any>({
-  fetchFn: adminAPI.accounts.list,
+  async fetchFn(page, pageSize, filters, options) {
+    const query = accountQueryKey(page, pageSize, filters)
+    const epoch = ++accountListEpoch.value
+    const result = await adminAPI.accounts.list(page, pageSize, filters, options)
+    if (options?.signal?.aborted || epoch !== accountListEpoch.value) throw new DOMException('Aborted', 'AbortError')
+    loadedAccountQuery.value = query
+    return result
+  },
   initialParams: {
     include_scheduler_score: true,
     platform: '',
@@ -767,6 +785,18 @@ const {
     sort_by: sortState.sort_by,
     sort_order: sortState.sort_order
   }
+})
+
+const isDesktopUsage = useMediaQuery(ACCOUNT_USAGE_DESKTOP_QUERY)
+const currentAccountQuery = computed(() => accountQueryKey(pagination.page, pagination.page_size, params))
+const accountQueryReady = computed(() => !loading.value && loadedAccountQuery.value === currentAccountQuery.value)
+const desktopUsageBatch = useAccountUsageBatch({
+  accounts: () => accounts.value,
+  scope: () => isDesktopUsage.value && isColumnVisible('usage') && accountQueryReady.value
+    ? `${accountListEpoch.value}:${currentAccountQuery.value}` : null,
+  forceToken: () => usageForceLoad.value?.epoch === accountListEpoch.value &&
+    usageForceLoad.value.query === currentAccountQuery.value ? accountListEpoch.value : 0,
+  fetchBatch: (ids, force, signal) => adminAPI.accounts.getBatchUsage(ids, force, signal)
 })
 
 const {
@@ -912,7 +942,8 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
-    buildOpenAIUsageRefreshKey(current) !== buildOpenAIUsageRefreshKey(next)
+    buildOpenAIUsageRefreshKey(current) !== buildOpenAIUsageRefreshKey(next) ||
+    buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next)
   )
 }
 
@@ -922,6 +953,9 @@ const syncAccountRefs = (nextAccount: Account) => {
   if (tempUnschedAcc.value?.id === nextAccount.id) tempUnschedAcc.value = nextAccount
   if (deletingAcc.value?.id === nextAccount.id) deletingAcc.value = nextAccount
   if (menu.acc?.id === nextAccount.id) menu.acc = nextAccount
+  if (testingAcc.value?.id === nextAccount.id) testingAcc.value = nextAccount
+  if (statsAcc.value?.id === nextAccount.id) statsAcc.value = nextAccount
+  if (scheduleAcc.value?.id === nextAccount.id) scheduleAcc.value = nextAccount
 }
 
 const mergeAccountsIncrementally = (nextRows: Account[]) => {
@@ -955,7 +989,9 @@ const mergeAccountsIncrementally = (nextRows: Account[]) => {
 }
 
 const refreshAccountsIncrementally = async () => {
-  if (autoRefreshFetching.value) return
+  if (autoRefreshFetching.value || !accountQueryReady.value) return
+  const epoch = accountListEpoch.value
+  const query = currentAccountQuery.value
   autoRefreshFetching.value = true
   try {
     const result = await adminAPI.accounts.listWithEtag(
@@ -975,6 +1011,7 @@ const refreshAccountsIncrementally = async () => {
       { etag: autoRefreshETag.value }
     )
 
+    if (epoch !== accountListEpoch.value || query !== currentAccountQuery.value) return
     if (result.etag) {
       autoRefreshETag.value = result.etag
     }
@@ -994,9 +1031,13 @@ const refreshAccountsIncrementally = async () => {
 }
 
 const handleManualRefresh = async () => {
+  const epoch = accountListEpoch.value + 1
+  const query = currentAccountQuery.value
+  usageForceLoad.value = { epoch, query }
   await load()
-  // Force usage cells to refetch /usage on explicit user refresh.
-  usageManualRefreshToken.value += 1
+  if (!isDesktopUsage.value && epoch === accountListEpoch.value && query === currentAccountQuery.value) {
+    usageManualRefreshToken.value += 1
+  }
 }
 
 const closeAccountToolsDropdown = () => {
@@ -1028,12 +1069,7 @@ const openTLSFingerprintProfiles = () => {
   showTLSFingerprintProfiles.value = true
 }
 
-const syncPendingListChanges = async () => {
-  hasPendingListSync.value = false
-  await load()
-  // Keep behavior consistent with manual refresh.
-  usageManualRefreshToken.value += 1
-}
+const syncPendingListChanges = handleManualRefresh
 
 const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
   async () => {
@@ -1065,18 +1101,7 @@ const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
 // Antigravity 订阅等级辅助函数
 function getAccountPlanType(row: any): string | undefined {
   if (!row) return undefined
-  if (row.platform === 'grok') {
-    const extra = (row.extra || {}) as Record<string, any>
-    const billing = extra.grok_billing_snapshot as Record<string, any> | undefined
-    const quota = extra.grok_quota_snapshot as Record<string, any> | undefined
-    return billing?.plan ||
-      quota?.subscription_tier ||
-      row.credentials?.subscription_tier ||
-      extra.subscription_tier ||
-      row.credentials?.plan_type ||
-      row.parent_plan_type ||
-      undefined
-  }
+  if (row.platform === 'grok') return getGrokAccountPlan(row)
   return row.credentials?.plan_type || row.parent_plan_type || undefined
 }
 

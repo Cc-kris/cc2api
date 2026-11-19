@@ -163,6 +163,7 @@
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
       </div>
+      <div v-else-if="error" class="text-xs text-red-500">{{ error }}</div>
       <div v-else class="text-xs text-gray-400">-</div>
     </template>
 
@@ -318,7 +319,10 @@
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
       </div>
-      <div v-else-if="error" class="text-xs text-red-500">{{ error }}</div>
+      <div v-else-if="error" class="space-y-1">
+        <div class="text-xs text-red-500">{{ error }}</div>
+        <GrokQuotaProbeCell v-if="desktopBatch" :account="account" @probed="handleGrokProbed" />
+      </div>
       <div v-else-if="needsReauth" class="space-y-1">
         <span class="inline-block rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-medium text-orange-700 dark:bg-orange-900/40 dark:text-orange-300">
           {{ t('admin.accounts.needsReauth') }}
@@ -585,7 +589,8 @@ import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { GrokQuotaProbeResult } from '@/api/admin/grok'
 import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
-import { buildOpenAIUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import type { AccountUsageBatch } from '@/composables/useAccountUsageBatch'
+import { ACCOUNT_USAGE_CACHE_TTL, ACCOUNT_USAGE_DESKTOP_QUERY, accountUsageIdentity, buildAccountUsageRefreshKey, canLoadAccountUsage } from '@/utils/accountUsageRefresh'
 import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatRelativeTime } from '@/utils/format'
 import UsageProgressBar from './UsageProgressBar.vue'
@@ -593,16 +598,13 @@ import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import OllamaCloudUsageCell from './OllamaCloudUsageCell.vue'
 import GrokQuotaProbeCell from './GrokQuotaProbeCell.vue'
 
-// Module-level cache shared across all AccountUsageCell instances
-const _usageCache = new Map<number, { data: AccountUsageInfo; ts: number }>()
-const USAGE_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
-
 const props = withDefaults(
   defineProps<{
     account: Account
     todayStats?: WindowStats | null
     todayStatsLoading?: boolean
     manualRefreshToken?: number
+    desktopBatch?: AccountUsageBatch
   }>(),
   {
     todayStats: null,
@@ -612,22 +614,27 @@ const props = withDefaults(
 )
 
 const { t } = useI18n()
-const desktopViewportQuery = '(min-width: 768px)'
+let unmounted = false
+let requestSequence = 0
+onBeforeUnmount(() => { unmounted = true })
 
-const unmounted = ref(false)
-onBeforeUnmount(() => { unmounted.value = true })
-
-const loading = ref(false)
+const singleLoading = ref(false)
 const activeQueryLoading = ref(false)
-const error = ref<string | null>(null)
-const usageInfo = ref<AccountUsageInfo | null>(null)
+const singleError = ref<string | null>(null)
+const singleUsage = ref<AccountUsageInfo | null>(null)
+let singleFreshUntil = 0
+const batchState = computed(() => props.desktopBatch?.read(props.account))
+const usageInfo = computed(() => batchState.value ? batchState.value.data : singleUsage.value)
+const loading = computed(() => batchState.value ? batchState.value.pending && !usageInfo.value : singleLoading.value)
+const error = computed(() => batchState.value
+  ? batchState.value.failed && !usageInfo.value ? t('common.error') : null
+  : singleError.value)
 const rootRef = ref<HTMLElement | null>(null)
 const isDesktopViewport = ref(
-  typeof window === 'undefined' ? true : window.matchMedia(desktopViewportQuery).matches
+  typeof window === 'undefined' || !window.matchMedia ? true : window.matchMedia(ACCOUNT_USAGE_DESKTOP_QUERY).matches
 )
 const hasEnteredViewport = ref(false)
-const pendingAutoLoad = ref(false)
-const pendingAutoLoadSource = ref<'passive' | 'active' | undefined>(undefined)
+let pendingAutoLoad = false
 
 let desktopViewportMediaQuery: MediaQueryList | null = null
 let desktopViewportListener: ((event: MediaQueryListEvent) => void) | null = null
@@ -641,26 +648,7 @@ const showUsageWindows = computed(() => {
   return props.account.type === 'oauth' || props.account.type === 'setup-token'
 })
 
-const shouldFetchUsage = computed(() => {
-  const platform = String(props.account.platform)
-  if (platform === 'anthropic') {
-    return props.account.type === 'oauth' || props.account.type === 'setup-token'
-  }
-  if (platform === 'gemini') {
-    return true
-  }
-	if (platform === 'antigravity') {
-    return props.account.type === 'oauth'
-	}
-  if (platform === 'grok') {
-		return props.account.type === 'oauth'
-	}
-	if (platform === 'ollama') return true
-  if (platform === 'openai') {
-    return props.account.type === 'oauth'
-  }
-  return false
-})
+const shouldFetchUsage = computed(() => canLoadAccountUsage(props.account))
 
 const showGeminiTodayStats = computed(() => {
   return props.account.platform === 'gemini' && props.account.type === 'service_account'
@@ -682,15 +670,9 @@ const hasOpenAIUsageFallback = computed(() => {
   return !!usageInfo.value?.five_hour || !!usageInfo.value?.seven_day
 })
 
-const openAIUsageRefreshKey = computed(() => buildOpenAIUsageRefreshKey(props.account))
-
-const shouldAutoLoadUsageOnMount = computed(() => {
-  return shouldFetchUsage.value
-})
-
-const shouldLazyLoadOnMobile = computed(() => {
-  return shouldFetchUsage.value && !isDesktopViewport.value
-})
+const usageIdentity = computed(() => accountUsageIdentity(props.account))
+const usageRefreshKey = computed(() => buildAccountUsageRefreshKey(props.account))
+const shouldLazyLoadOnMobile = computed(() => shouldFetchUsage.value && !props.desktopBatch && !isDesktopViewport.value)
 
 // Antigravity quota types (用于 API 返回的数据)
 interface AntigravityUsageResult {
@@ -1196,61 +1178,64 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
   return props.account.platform === 'anthropic' && (props.account.type === 'oauth' || props.account.type === 'setup-token')
 })
 
-const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?: boolean }) => {
-  if (!shouldFetchUsage.value) return
+const storeSingleUsage = (data: AccountUsageInfo) => {
+  singleUsage.value = data
+  singleFreshUntil = data.error ? 0 : Date.now() + ACCOUNT_USAGE_CACHE_TTL
+}
 
-  // Check cache
-  if (!options?.bypassCache) {
-    const cached = _usageCache.get(props.account.id)
-    if (cached && Date.now() - cached.ts < USAGE_CACHE_TTL) {
-      usageInfo.value = cached.data
-      loading.value = false
-      return
-    }
-  }
-
-  loading.value = true
-  error.value = null
+const loadUsage = async (action?: 'active' | 'afterProbe') => {
+  const batch = props.desktopBatch
+  if (!shouldFetchUsage.value || (!action && (batch || singleFreshUntil > Date.now()))) return
+  const account = props.account
+  const key = usageRefreshKey.value
+  const seq = ++requestSequence
+  const current = () => !unmounted && seq === requestSequence && key === usageRefreshKey.value && batch === props.desktopBatch
+  const finish = action ? batch?.beginRowUpdate(account) : undefined
+  const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
+  const active = action === 'active'
+  singleLoading.value = !active
+  activeQueryLoading.value = active
+  singleError.value = null
 
   try {
-    const fetchFn = () => options?.source
-      ? adminAPI.accounts.getUsage(props.account.id, options.source)
-      : adminAPI.accounts.getUsage(props.account.id)
-    const result = await enqueueUsageRequest(props.account, fetchFn)
-    if (!unmounted.value) {
-      usageInfo.value = result
-      _usageCache.set(props.account.id, { data: result, ts: Date.now() })
+    const fetchFn = () => {
+      if (!current()) return undefined
+      return source ? adminAPI.accounts.getUsage(account.id, source) : adminAPI.accounts.getUsage(account.id)
     }
-  } catch (e: any) {
-    if (!unmounted.value) {
-      error.value = t('common.error')
+    const result = active
+      ? await adminAPI.accounts.getUsage(account.id, 'active', true)
+      : await enqueueUsageRequest(account, async () => fetchFn())
+    if (result && current()) {
+      if (finish) finish(result)
+      else storeSingleUsage(result)
+    }
+  } catch (e) {
+    if (current()) {
+      if (!active) singleError.value = t('common.error')
       console.error('Failed to load usage:', e)
     }
   } finally {
-    if (!unmounted.value) loading.value = false
+    finish?.()
+    if (current()) {
+      singleLoading.value = false
+      activeQueryLoading.value = false
+    }
   }
 }
 
 const flushPendingAutoLoad = () => {
-  if (!pendingAutoLoad.value) return
-  const source = pendingAutoLoadSource.value
-  pendingAutoLoad.value = false
-  pendingAutoLoadSource.value = undefined
-  loadUsage({ source }).catch((e) => {
-    console.error('Failed to load deferred usage:', e)
-  })
+  if (!pendingAutoLoad) return
+  pendingAutoLoad = false
+  void loadUsage()
 }
 
-const requestAutoLoad = (source?: 'passive' | 'active') => {
-  if (!shouldFetchUsage.value) return
+const requestAutoLoad = () => {
+  if (!shouldFetchUsage.value || props.desktopBatch) return
   if (shouldLazyLoadOnMobile.value && !hasEnteredViewport.value) {
-    pendingAutoLoad.value = true
-    pendingAutoLoadSource.value = source
+    pendingAutoLoad = true
     return
   }
-  loadUsage({ source }).catch((e) => {
-    console.error('Failed to auto load usage:', e)
-  })
+  void loadUsage()
 }
 
 const detachVisibilityObserver = () => {
@@ -1268,8 +1253,8 @@ const attachVisibilityObserver = () => {
   }
   if (!rootRef.value) return
 
-  visibilityObserver = new IntersectionObserver((entries) => {
-    if (!entries.some((entry) => entry.isIntersecting)) return
+  const observer = new IntersectionObserver((entries) => {
+    if (visibilityObserver !== observer || !entries.some((entry) => entry.isIntersecting)) return
     hasEnteredViewport.value = true
     detachVisibilityObserver()
     flushPendingAutoLoad()
@@ -1278,24 +1263,16 @@ const attachVisibilityObserver = () => {
     rootMargin: '200px 0px',
     threshold: 0.01
   })
-  visibilityObserver.observe(rootRef.value)
+  visibilityObserver = observer
+  observer.observe(rootRef.value)
 }
 
-const loadActiveUsage = async () => {
-  activeQueryLoading.value = true
-  try {
-    usageInfo.value = await adminAPI.accounts.getUsage(props.account.id, 'active', true)
-  } catch (e: any) {
-    console.error('Failed to load active usage:', e)
-  } finally {
-    activeQueryLoading.value = false
-  }
-}
+const loadActiveUsage = () => loadUsage('active')
 
 const handleGrokProbed = (result: GrokQuotaProbeResult) => {
   const current = usageInfo.value
   if (!current) {
-    loadUsage({ bypassCache: true }).catch((e) => console.error('Failed to refresh Grok usage:', e))
+    void loadUsage('afterProbe')
     return
   }
   const snapshot = result.snapshot
@@ -1336,8 +1313,11 @@ const handleGrokProbed = (result: GrokQuotaProbeResult) => {
     error: result.billing || snapshot ? undefined : current.error,
     error_code: result.billing || snapshot ? undefined : current.error_code
   }
-  usageInfo.value = merged
-  _usageCache.set(props.account.id, { data: merged, ts: Date.now() })
+  requestSequence += 1
+  singleLoading.value = false
+  singleError.value = null
+  if (props.desktopBatch) props.desktopBatch.beginRowUpdate(props.account)(merged)
+  else storeSingleUsage(merged)
 }
 
 // ===== API Key quota progress bars =====
@@ -1428,8 +1408,8 @@ const formatKeyUserCost = computed(() => {
 })
 
 onMounted(() => {
-  if (typeof window !== 'undefined') {
-    desktopViewportMediaQuery = window.matchMedia(desktopViewportQuery)
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    desktopViewportMediaQuery = window.matchMedia(ACCOUNT_USAGE_DESKTOP_QUERY)
     isDesktopViewport.value = desktopViewportMediaQuery.matches
     desktopViewportListener = (event: MediaQueryListEvent) => {
       isDesktopViewport.value = event.matches
@@ -1441,30 +1421,24 @@ onMounted(() => {
     }
   }
 
-  if (!shouldAutoLoadUsageOnMount.value) return
-  const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
-  requestAutoLoad(source)
-})
-
-watch(openAIUsageRefreshKey, (nextKey, prevKey) => {
-  if (!prevKey || nextKey === prevKey) return
-  if (props.account.platform !== 'openai' || props.account.type !== 'oauth') return
-
-  _usageCache.delete(props.account.id)
   requestAutoLoad()
 })
 
-watch(
-  () => props.manualRefreshToken,
-  (nextToken, prevToken) => {
-    if (nextToken === prevToken) return
-    if (!shouldFetchUsage.value) return
-
-    const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
-    _usageCache.delete(props.account.id)
-    loadUsage({ source, bypassCache: true }).catch((e) => {
-      console.error('Failed to refresh usage after manual refresh:', e)
-    })
+watch([usageIdentity, usageRefreshKey, () => props.desktopBatch, () => props.manualRefreshToken],
+  ([identity, , batch], [previousIdentity, , previousBatch]) => {
+    requestSequence += 1
+    singleFreshUntil = 0
+    singleLoading.value = false
+    activeQueryLoading.value = false
+    singleError.value = null
+    pendingAutoLoad = false
+    if (identity !== previousIdentity || batch !== previousBatch) {
+      singleUsage.value = identity === previousIdentity && previousBatch
+        ? previousBatch.read(props.account).data : null
+      hasEnteredViewport.value = false
+      attachVisibilityObserver()
+    }
+    requestAutoLoad()
   }
 )
 

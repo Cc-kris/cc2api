@@ -383,6 +383,23 @@ export async function getUsage(id: number, source?: 'passive' | 'active', force?
   return data
 }
 
+export interface BatchAccountUsageResponse {
+  usage: Partial<Record<number, AccountUsageInfo>>
+  errors: Partial<Record<number, string>>
+}
+
+export async function getBatchUsage(
+  accountIds: number[],
+  force: boolean,
+  signal?: AbortSignal
+): Promise<BatchAccountUsageResponse> {
+  const { data } = await apiClient.post<BatchAccountUsageResponse>('/admin/accounts/usage/batch', {
+    account_ids: accountIds,
+    force
+  }, { signal })
+  return data
+}
+
 /**
  * Clear account rate limit status
  * @param id - Account ID
@@ -832,6 +849,7 @@ export const accountsAPI = {
   getStats,
   clearError,
   getUsage,
+  getBatchUsage,
   getTodayStats,
   getBatchTodayStats,
   clearRateLimit,
