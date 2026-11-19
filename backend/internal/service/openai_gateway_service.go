@@ -1395,16 +1395,31 @@ func isOpenAITransientProcessingError(upstreamStatusCode int, upstreamMsg string
 			strings.Contains(lower, "request id")
 	}
 
-	if match(upstreamMsg) {
-		return true
+	if !gjson.ValidBytes(upstreamBody) {
+		return match(upstreamMsg) || match(string(upstreamBody))
 	}
-	if len(upstreamBody) == 0 {
-		return false
+
+	// Structured errors can echo request content. Match only explicit string
+	// fields, not the entire body or a formatted object from the caller.
+	for _, path := range []string{"error.message", "response.error.message", "message", "detail"} {
+		field := gjson.GetBytes(upstreamBody, path)
+		if field.Type != gjson.String {
+			continue
+		}
+		message := field.Str
+		// Some providers wrap another error envelope in error.message.
+		if inner := strings.TrimSpace(message); path == "error.message" && strings.HasPrefix(inner, "{") && gjson.Valid(inner) {
+			wrapped := gjson.Get(inner, "error.message")
+			if wrapped.Type != gjson.String {
+				continue
+			}
+			message = wrapped.Str
+		}
+		if match(message) {
+			return true
+		}
 	}
-	if match(gjson.GetBytes(upstreamBody, "error.message").String()) {
-		return true
-	}
-	return match(string(upstreamBody))
+	return false
 }
 
 func explicitOpenAIHeaderSessionID(c *gin.Context) string {

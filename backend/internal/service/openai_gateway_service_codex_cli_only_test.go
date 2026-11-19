@@ -241,6 +241,33 @@ func TestIsOpenAITransientProcessingError(t *testing.T) {
 	))
 }
 
+func TestOpenAITransientProcessingErrorStructuredAuthority(t *testing.T) {
+	const transient = "Selected model is at capacity."
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"explicit error", `{"error":{"message":"` + transient + `"}}`, true},
+		{"explicit response error", `{"response":{"error":{"message":"` + transient + `"}}}`, true},
+		{"explicit top-level message", `{"message":"` + transient + `"}`, true},
+		{"explicit detail", `{"detail":"` + transient + `"}`, true},
+		{"wrapped explicit error", `{"error":{"message":"{\"error\":{\"message\":\"` + transient + `\"}}"}}`, true},
+		{"echoed input", `{"error":{"message":"Missing instructions"},"input":[{"text":"` + transient + `"}]}`, false},
+		{"object is not a message", `{"detail":{"input":"` + transient + `"}}`, false},
+		{"wrapped echo", `{"error":{"message":"{\"error\":{\"message\":\"Missing instructions\"},\"input\":\"` + transient + `\"}"}}`, false},
+		{"plain text fallback", transient, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			// Exercise the same extractor and failover decision as HTTP forwarding.
+			svc := &OpenAIGatewayService{}
+			message := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+			require.Equal(t, tc.want, svc.shouldFailoverOpenAIUpstreamResponse(context.Background(), http.StatusBadRequest, message, body))
+		})
+	}
+}
+
 func TestOpenAIGatewayService_Forward_LogsInstructionsRequiredDetails(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logSink, restore := captureStructuredLog(t)
