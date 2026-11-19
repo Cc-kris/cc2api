@@ -132,6 +132,38 @@ func TestOpenAIResponsesBoundaryDeliversTerminalBeforeIdleExit(t *testing.T) {
 	})
 }
 
+func TestOpenAIResponsesFailedFrameOmitsVerboseFields(t *testing.T) {
+	const created = `data: {"type":"response.created","response":{"id":"resp_fixture","created_at":1}}` + "\n\n"
+	const delta = `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
+	const failed = "event: response.failed\ndata: " + `{"type":"response.failed","response":{"id":"resp_fixture","created_at":1,"status":"failed","instructions":"fixture private context","metadata":{"tag":"private"},"output":[{"type":"message"}],"usage":{"input_tokens":123,"output_tokens":1},"error":{"code":"context_length_exceeded","message":"Input exceeds the context window"}}}`
+	for _, mode := range []string{"ordinary", "passthrough"} {
+		t.Run(mode, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(created + delta + failed + "\n\n"))}
+			svc := &OpenAIGatewayService{toolCorrector: NewCodexToolCorrector()}
+			account := &Account{ID: 1, Platform: PlatformOpenAI}
+			if mode == "passthrough" {
+				_, err := svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "fixture-model", "fixture-model")
+				require.ErrorContains(t, err, "context window")
+			} else {
+				_, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "fixture-model", "fixture-model")
+				require.ErrorContains(t, err, "context window")
+			}
+			body := rec.Body.String()
+			require.Contains(t, body, `"delta":"partial"`)
+			require.Equal(t, 1, strings.Count(body, `"type":"response.failed"`))
+			require.Contains(t, body, `"code":"context_length_exceeded"`)
+			require.True(t, ResponsesTerminalEventWritten(c))
+			for _, field := range []string{`"instructions"`, `"metadata"`, `"output"`, `"usage"`, "fixture private context"} {
+				require.NotContains(t, body, field)
+			}
+		})
+	}
+}
+
 func TestOpenAIResponsesBoundaryFlush(t *testing.T) {
 	const prelude = `data: {"type":"response.created","response":{"id":"resp_fixture","created_at":1}}` + "\n\n"
 	const delta = "event: response.output_text.delta\nid: fixture_delta\n" + `data: {"type":"response.output_text.delta","delta":"hello"}`
