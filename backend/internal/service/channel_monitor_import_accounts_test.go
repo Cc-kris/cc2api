@@ -98,18 +98,24 @@ func (r *importAccountsAccountRepo) List(ctx context.Context, params pagination.
 }
 
 func TestChannelMonitorServiceCreateFromAccounts(t *testing.T) {
+	// RFC 5737 literals keep real endpoint validation in this test without DNS.
+	const (
+		openAIOrigin    = "https://192.0.2.10"
+		anthropicOrigin = "https://198.51.100.20"
+		geminiOrigin    = "https://203.0.113.30"
+	)
 	monitorRepo := &importAccountsMonitorRepo{items: []*ChannelMonitor{
-		{ID: 1, Provider: MonitorProviderOpenAI, Endpoint: "https://api.openai.com", APIKey: "enc:sk-existing"},
+		{ID: 1, Provider: MonitorProviderOpenAI, Endpoint: openAIOrigin, APIKey: "enc:sk-existing"},
 	}}
 	accountRepo := &importAccountsAccountRepo{accounts: []Account{
-		{ID: 10, Name: "duplicate", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-existing", "base_url": "https://api.openai.com/v1"}},
-		{ID: 11, Name: "gpt upstream", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-openai", "base_url": "https://api.openai.com/v1/responses"}},
-		{ID: 12, Name: "claude upstream", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-ant", "base_url": "https://api.anthropic.com/v1"}},
-		{ID: 13, Name: "gemini upstream", Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "gem-key", "base_url": "https://generativelanguage.googleapis.com/v1beta"}},
+		{ID: 10, Name: "duplicate", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-existing", "base_url": openAIOrigin + "/v1"}},
+		{ID: 11, Name: "gpt upstream", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-openai", "base_url": openAIOrigin + "/v1/responses"}},
+		{ID: 12, Name: "claude upstream", Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-ant", "base_url": anthropicOrigin + "/v1"}},
+		{ID: 13, Name: "gemini upstream", Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "gem-key", "base_url": geminiOrigin + "/v1beta"}},
 		{ID: 14, Name: "gemini oauth", Platform: PlatformGemini, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "ya29"}},
 		{ID: 15, Name: "unsupported", Platform: PlatformAntigravity, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ag-key"}},
 		{ID: 16, Name: "openai oauth", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "oa-token"}},
-		{ID: 17, Name: "gpt chat", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-chat", "base_url": "https://api.openai.com/v1"}, Extra: map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions)}},
+		{ID: 17, Name: "gpt chat", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-chat", "base_url": openAIOrigin + "/v1"}, Extra: map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions)}},
 	}}
 	svc := NewChannelMonitorService(monitorRepo, importAccountsEncryptor{}, accountRepo)
 
@@ -121,7 +127,7 @@ func TestChannelMonitorServiceCreateFromAccounts(t *testing.T) {
 	require.Equal(t, "gpt upstream", monitorRepo.created[0].Name)
 	require.Equal(t, MonitorProviderOpenAI, monitorRepo.created[0].Provider)
 	require.Equal(t, MonitorAPIModeResponses, monitorRepo.created[0].APIMode)
-	require.Equal(t, "https://api.openai.com", monitorRepo.created[0].Endpoint)
+	require.Equal(t, openAIOrigin, monitorRepo.created[0].Endpoint)
 	require.Equal(t, "enc:sk-openai", monitorRepo.created[0].APIKey)
 	require.Equal(t, "gpt-5.4-mini", monitorRepo.created[0].PrimaryModel)
 	require.Equal(t, monitorImportDefaultIntervalSeconds, monitorRepo.created[0].IntervalSeconds)
@@ -129,18 +135,18 @@ func TestChannelMonitorServiceCreateFromAccounts(t *testing.T) {
 
 	require.Equal(t, "claude upstream", monitorRepo.created[1].Name)
 	require.Equal(t, MonitorProviderAnthropic, monitorRepo.created[1].Provider)
-	require.Equal(t, "https://api.anthropic.com", monitorRepo.created[1].Endpoint)
+	require.Equal(t, anthropicOrigin, monitorRepo.created[1].Endpoint)
 	require.Equal(t, "claude-haiku-4-5", monitorRepo.created[1].PrimaryModel)
 
 	require.Equal(t, "gemini upstream", monitorRepo.created[2].Name)
 	require.Equal(t, MonitorProviderGemini, monitorRepo.created[2].Provider)
-	require.Equal(t, "https://generativelanguage.googleapis.com", monitorRepo.created[2].Endpoint)
+	require.Equal(t, geminiOrigin, monitorRepo.created[2].Endpoint)
 	require.Equal(t, "gemini-3-flash", monitorRepo.created[2].PrimaryModel)
 
 	require.Equal(t, "gpt chat", monitorRepo.created[3].Name)
 	require.Equal(t, MonitorProviderOpenAI, monitorRepo.created[3].Provider)
 	require.Equal(t, MonitorAPIModeChatCompletions, monitorRepo.created[3].APIMode)
-	require.Equal(t, "https://api.openai.com", monitorRepo.created[3].Endpoint)
+	require.Equal(t, openAIOrigin, monitorRepo.created[3].Endpoint)
 	require.Equal(t, "gpt-5.4-mini", monitorRepo.created[3].PrimaryModel)
 }
 
