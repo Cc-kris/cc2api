@@ -276,9 +276,14 @@ func newStreamBillingHarnessWithBillingCache(t *testing.T, anyError bool, accoun
 // serve 以流式请求调用 Messages，返回响应记录器。
 func (h *streamBillingHarness) serve(t *testing.T, model string) *httptest.ResponseRecorder {
 	t.Helper()
+	body := []byte(`{"model":"` + model + `","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`)
+	return h.serveBody(t, body)
+}
+
+func (h *streamBillingHarness) serveBody(t *testing.T, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
-	body := []byte(`{"model":"` + model + `","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	ctx := context.WithValue(req.Context(), ctxkey.Group, h.group)
@@ -288,6 +293,30 @@ func (h *streamBillingHarness) serve(t *testing.T, model string) *httptest.Respo
 	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: h.apiKey.UserID, Concurrency: 10})
 	h.handler.Messages(c)
 	return rec
+}
+
+func TestGatewayHandlerMessages_RejectsHaiku55SamplingBeforeUpstreamCleanup(t *testing.T) {
+	const prefix = `{"model":"claude-haiku-5-5","max_tokens":64,"messages":[{"role":"user","content":"hello"}]`
+	const conflicting = prefix + `,"temperature":1,"top_p":0.99}`
+	for _, tc := range []struct{ name, body, wantMessage string }{
+		{"strict top_p", prefix + `,"top_p":0.995}`, "top_p must be 0.99 for claude-haiku-5-5"},
+		{"conflicting fields", conflicting, "Failed to parse request body"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &service.Account{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1}
+			h := newStreamBillingHarness(t, false, []*service.Account{account}, nil)
+			t.Cleanup(h.cleanup)
+
+			rec := h.serveBody(t, []byte(tc.body))
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.JSONEq(t, `{"type":"error","error":{"type":"invalid_request_error","message":"`+tc.wantMessage+`"}}`, rec.Body.String())
+			require.Empty(t, h.upstream.requests)
+		})
+	}
+	t.Run("outbound cleanup alone would remove the conflict", func(t *testing.T) {
+		cleaned := service.StripClaudeSamplingConflict([]byte(conflicting), "claude-haiku-5-5")
+		require.JSONEq(t, prefix+`,"temperature":1}`, string(cleaned))
+	})
 }
 
 // waitBilling 等待异步计费落库（无 worker 池时同步执行，这里只是兜底）。
