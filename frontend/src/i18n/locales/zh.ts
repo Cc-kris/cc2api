@@ -4338,6 +4338,7 @@ export default {
         },
         grok: {
           title: 'Grok 账号授权',
+          accountLabel: 'Grok 账号',
           followSteps: '按以下步骤授权您的 xAI 账号：',
           step1GenerateUrl: '生成 xAI 授权链接',
           generateAuthUrl: '生成授权链接',

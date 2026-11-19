@@ -4188,6 +4188,7 @@ export default {
         },
         grok: {
           title: 'Grok Account Authorization',
+          accountLabel: 'Grok Account',
           followSteps: 'Follow these steps to authorize your xAI account:',
           step1GenerateUrl: 'Generate the xAI authorization URL',
           generateAuthUrl: 'Generate Auth URL',

@@ -53,7 +53,7 @@ describe('Grok account locale keys', () => {
   it.each([['zh', zh], ['en', en]])('translates the shared Grok authorization form in %s', (_name, locale) => {
     const oauth = locale.admin.accounts.oauth.grok
     for (const key of [
-      'title', 'followSteps', 'step1GenerateUrl', 'generateAuthUrl', 'step2OpenUrl',
+      'title', 'accountLabel', 'followSteps', 'step1GenerateUrl', 'generateAuthUrl', 'step2OpenUrl',
       'openUrlDesc', 'importantNotice', 'step3EnterCode', 'authCodeDesc', 'authCode',
       'authCodePlaceholder', 'authCodeHint', 'refreshTokenAuth', 'refreshTokenDesc',
       'refreshTokenPlaceholder', 'validating', 'validateAndCreate', 'pleaseEnterRefreshToken',
