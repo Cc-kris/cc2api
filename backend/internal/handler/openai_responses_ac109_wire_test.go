@@ -269,9 +269,11 @@ func TestOpenAIResponsesAC109_WireLargeEventWaitsForDelimiter(t *testing.T) {
 	for _, mode := range []struct {
 		name        string
 		passthrough bool
+		keepalive   int
 	}{
-		{"native", false},
-		{"passthrough", true},
+		{name: "native"},
+		{name: "native asynchronous", keepalive: 1},
+		{name: "passthrough", passthrough: true},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			// Ordinary text spanning several HTTP chunks and the SSE scanner's
@@ -306,7 +308,8 @@ func TestOpenAIResponsesAC109_WireLargeEventWaitsForDelimiter(t *testing.T) {
 				}
 			}))
 			t.Cleanup(upstream.Close)
-			server, usage, handled := ac109ResponsesGateway(t, &config.Config{}, mode.passthrough, upstream.URL)
+			cfg := &config.Config{Gateway: config.GatewayConfig{StreamKeepaliveInterval: mode.keepalive}}
+			server, usage, handled := ac109ResponsesGateway(t, cfg, mode.passthrough, upstream.URL)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			body := bufio.NewReader(ac109Request(t, ctx, server).Body)
