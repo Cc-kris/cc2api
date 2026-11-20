@@ -431,6 +431,11 @@ func TestUpdateUserPlatformQuotas_AllUnlimitedClearsRows(t *testing.T) {
 	if len(repo.upsertCalls[0].records) != 0 {
 		t.Errorf("all-unlimited input must upsert zero records, got %+v", repo.upsertCalls[0].records)
 	}
+	// Clearing every limit must still invalidate cache for all allowed platforms,
+	// otherwise the previously cached limits remain enforced until expiry.
+	if len(cache.deleteCalls) != len(service.AllowedQuotaPlatforms) {
+		t.Errorf("expected %d cache delete calls on clear, got %d", len(service.AllowedQuotaPlatforms), len(cache.deleteCalls))
+	}
 
 	repo = &upsertCapturingQuotaRepo{}
 	h = buildTestHandler(repo, &billingCacheStub{})
