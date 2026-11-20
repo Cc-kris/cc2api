@@ -589,3 +589,38 @@ func TestExtractUpstreamModelIDsIgnoresGrokCatalogRules(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"canonical-id"}, got)
 }
+
+func TestGrokObservedSnapshotFreshBoundaryForBackgroundSkip(t *testing.T) {
+	t.Parallel()
+
+	scope, err := NewGrokCatalogScope(25, AccountTypeOAuth, "https://cli-chat-proxy.grok.com/v1/models")
+	require.NoError(t, err)
+	otherScope, err := NewGrokCatalogScope(25, AccountTypeOAuth, "https://cli-chat-proxy.grok.com/v2/models")
+	require.NoError(t, err)
+	now := time.Date(2026, 10, 25, 8, 0, 0, 0, time.UTC)
+	models := []string{"grok-4.6"}
+	snapshotAt := func(fetched time.Time, sc *GrokCatalogScope, m []string) *GrokObservedModelsSnapshot {
+		cloned := *sc
+		return &GrokObservedModelsSnapshot{Models: m, FetchedAt: fetched.UTC().Format(time.RFC3339Nano), Scope: &cloned}
+	}
+
+	cases := []struct {
+		name     string
+		snapshot *GrokObservedModelsSnapshot
+		scope    *GrokCatalogScope
+		want     bool
+	}{
+		{name: "one-nanosecond-inside-ttl", snapshot: snapshotAt(now.Add(-grokObservedModelsTTL+time.Nanosecond), scope, models), scope: scope, want: true},
+		{name: "exactly-ttl", snapshot: snapshotAt(now.Add(-grokObservedModelsTTL), scope, models), scope: scope, want: false},
+		{name: "future-fetch-time", snapshot: snapshotAt(now.Add(time.Minute), scope, models), scope: scope, want: false},
+		{name: "fingerprint-mismatch", snapshot: snapshotAt(now.Add(-time.Minute), otherScope, models), scope: scope, want: false},
+		{name: "no-model-ids", snapshot: snapshotAt(now.Add(-time.Minute), scope, []string{" "}), scope: scope, want: false},
+		{name: "nil-current-scope", snapshot: snapshotAt(now.Add(-time.Minute), scope, models), scope: nil, want: false},
+		{name: "nil-snapshot", snapshot: nil, scope: scope, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, grokObservedSnapshotFresh(tc.snapshot, tc.scope, now))
+		})
+	}
+}
