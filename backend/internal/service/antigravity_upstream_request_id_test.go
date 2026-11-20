@@ -49,6 +49,9 @@ func testAntigravityAC143ForwardUpstreamRequestID(t *testing.T, stream bool) {
 		{"default", "", customID, defaultID},
 		{"custom", customHeader, customID, customID},
 		{"blank_custom_does_not_fall_back", customHeader, "   ", ""},
+		{"long_unicode_custom_id", customHeader, "a" + strings.Repeat("😀", 32), "a" + strings.Repeat("😀", 31)},
+		{"control_character_discards_id", customHeader, "before\x01after", ""},
+		{"invalid_utf8_discards_id", customHeader, "\xff", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
