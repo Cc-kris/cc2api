@@ -653,6 +653,25 @@ func TestCheckUserPlatformQuotaEligibility_NoRow_WritesSentinel(t *testing.T) {
 	}
 }
 
+// TestCheckUserPlatformQuotaEligibility_NoRow_SentinelTTLZeroFallsBackToOneHour 验证:
+// UserPlatformQuotaSentinelTTLSeconds 误配为 0 时,sentinel 以 1h 写入,而不是 0(Redis EXPIRE 0 会删 key,每请求击穿 DB)。
+func TestCheckUserPlatformQuotaEligibility_NoRow_SentinelTTLZeroFallsBackToOneHour(t *testing.T) {
+	repo := &fakeQuotaRepo{rec: nil}
+	cache := &fakeFullCache{}
+	svc := newServiceForPreflight(t, repo, cache)
+	svc.cfg.Billing.UserPlatformQuotaSentinelTTLSeconds = 0
+
+	if err := svc.checkUserPlatformQuotaEligibility(context.Background(), 1, "anthropic"); err != nil {
+		t.Fatalf("expected nil (fail-open), got %v", err)
+	}
+	if cache.getSetCalls() != 1 {
+		t.Fatalf("expected 1 SetUserPlatformQuotaCache call for sentinel, got %d", cache.getSetCalls())
+	}
+	if cache.getLastSetTTL() != time.Hour {
+		t.Errorf("sentinel ttl with config 0 = %v, want 1h fallback", cache.getLastSetTTL())
+	}
+}
+
 // TestCheckUserPlatformQuotaEligibility_RedisGetError_NoSentinelBackfill 验证:
 // Redis GET 故障(cacheErr!=nil)+ DB 无行时,不应回填 sentinel(与 "Redis 故障时不回填" 一致),且 fail-open。
 func TestCheckUserPlatformQuotaEligibility_RedisGetError_NoSentinelBackfill(t *testing.T) {
