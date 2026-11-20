@@ -40,6 +40,7 @@ func TestRectifyThinkingBudgetFinalAnswerReserve(t *testing.T) {
 		want      int64
 		changed   bool
 	}{
+		{1, 64000, true},
 		{1024, 64000, true},
 		{32000, 64000, true},
 		{32001, 32001, false},
