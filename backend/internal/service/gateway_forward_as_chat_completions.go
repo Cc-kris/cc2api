@@ -393,6 +393,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
 	ccState.IncludeUsage = includeUsage
+	ccState.AliasUsage = true
 
 	var usage ClaudeUsage
 	var firstTokenMs *int

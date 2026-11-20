@@ -269,3 +269,62 @@ func TestAliasUsageStream_ResponsesOverflowSaturates(t *testing.T) {
 	require.Equal(t, int64(9223372036854775807), gjson.Get(completed, "response.usage.input_tokens").Int(), "total saturates at MaxInt64")
 	require.Equal(t, int64(9223372036854775807), gjson.Get(completed, "response.usage.total_tokens").Int(), "total_tokens saturates at MaxInt64")
 }
+
+// TestAliasUsageStream_ChatOverflowSaturates checks the streamed Chat total on the
+// alias path. The raw JSON must hold MaxInt64 rather than a wrapped negative value.
+func TestAliasUsageStream_ChatOverflowSaturates(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	resp := &http.Response{
+		Header: http.Header{"x-request-id": []string{"rid_alias_chat_overflow"}},
+		Body: io.NopCloser(strings.NewReader(aliasUsageStream(
+			`{"input_tokens":9223372036854775807,"cache_read_input_tokens":1}`,
+			`{"output_tokens":1}`,
+		))),
+	}
+	reasoningEffort := "medium"
+	svc := &GatewayService{}
+	result, err := svc.handleCCStreamingFromAnthropic(resp, c, "gpt-5", "claude-sonnet-4.5", &reasoningEffort, time.Now(), true)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 1, result.Usage.CacheReadInputTokens)
+
+	var usagePayload string
+	for _, p := range aliasDataPayloads(rec.Body.String()) {
+		if gjson.Get(p, "usage.prompt_tokens").Exists() {
+			usagePayload = p
+		}
+	}
+	require.NotEmpty(t, usagePayload, "chat stream carries a usage chunk")
+	require.Equal(t, "9223372036854775807", gjson.Get(usagePayload, "usage.prompt_tokens").Raw, "prompt_tokens saturates at MaxInt64")
+	require.Equal(t, "9223372036854775807", gjson.Get(usagePayload, "usage.total_tokens").Raw, "total_tokens saturates at MaxInt64")
+}
+
+// TestAliasUsageStream_ChatNormalTotalControl pins the non-overflow Chat total so
+// the saturating path cannot change ordinary counts.
+func TestAliasUsageStream_ChatNormalTotalControl(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	resp := &http.Response{
+		Header: http.Header{"x-request-id": []string{"rid_alias_chat_normal"}},
+		Body: io.NopCloser(strings.NewReader(aliasUsageStream(
+			`{"input_tokens":10,"cache_read_input_tokens":5}`,
+			`{"output_tokens":3}`,
+		))),
+	}
+	reasoningEffort := "medium"
+	svc := &GatewayService{}
+	result, err := svc.handleCCStreamingFromAnthropic(resp, c, "gpt-5", "claude-sonnet-4.5", &reasoningEffort, time.Now(), true)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	var usagePayload string
+	for _, p := range aliasDataPayloads(rec.Body.String()) {
+		if gjson.Get(p, "usage.prompt_tokens").Exists() {
+			usagePayload = p
+		}
+	}
+	require.NotEmpty(t, usagePayload, "chat stream carries a usage chunk")
+	require.Equal(t, "15", gjson.Get(usagePayload, "usage.prompt_tokens").Raw)
+	require.Equal(t, "18", gjson.Get(usagePayload, "usage.total_tokens").Raw)
+}

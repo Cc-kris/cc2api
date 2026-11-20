@@ -42,7 +42,7 @@ func TestUsageConversionsPreserveCacheWriteTokens(t *testing.T) {
 	require.NotNil(t, responsesUsage.InputTokensDetails)
 	require.Equal(t, 200, responsesUsage.InputTokensDetails.CacheWriteTokens)
 
-	chatUsage := chatUsageFromResponsesUsage(&responsesUsage)
+	chatUsage := chatUsageFromResponsesUsage(&responsesUsage, false)
 	require.NotNil(t, chatUsage.PromptTokensDetails)
 	require.Equal(t, 100, chatUsage.PromptTokensDetails.CachedTokens)
 	require.Equal(t, 200, chatUsage.PromptTokensDetails.CacheWriteTokens)

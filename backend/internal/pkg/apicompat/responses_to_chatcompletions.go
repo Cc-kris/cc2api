@@ -82,7 +82,7 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 		FinishReason: finishReason,
 	}}
 
-	out.Usage = chatUsageFromResponsesUsage(resp.Usage)
+	out.Usage = chatUsageFromResponsesUsage(resp.Usage, false)
 
 	return out
 }
@@ -127,6 +127,8 @@ type ResponsesEventToChatState struct {
 	OutputIndexToToolIndex map[int]int // Responses output_index → Chat tool_calls index
 	IncludeUsage           bool
 	Usage                  *ChatUsage
+	// AliasUsage makes the streamed total_tokens saturate at math.MaxInt. It is set only by the Anthropic alias Chat stream.
+	AliasUsage bool
 }
 
 // NewResponsesEventToChatState returns an initialised stream state.
@@ -306,11 +308,11 @@ func resToChatHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 	finishReason := "stop"
 
 	if evt.Usage != nil {
-		state.Usage = chatUsageFromResponsesUsage(evt.Usage)
+		state.Usage = chatUsageFromResponsesUsage(evt.Usage, state.AliasUsage)
 	}
 	if evt.Response != nil {
 		if evt.Response.Usage != nil {
-			state.Usage = chatUsageFromResponsesUsage(evt.Response.Usage)
+			state.Usage = chatUsageFromResponsesUsage(evt.Response.Usage, state.AliasUsage)
 		}
 
 		switch evt.Response.Status {
@@ -349,14 +351,14 @@ func resToChatHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 	return chunks
 }
 
-func chatUsageFromResponsesUsage(u *ResponsesUsage) *ChatUsage {
+func chatUsageFromResponsesUsage(u *ResponsesUsage, saturate bool) *ChatUsage {
 	if u == nil {
 		return nil
 	}
 	usage := &ChatUsage{
 		PromptTokens:     u.InputTokens,
 		CompletionTokens: u.OutputTokens,
-		TotalTokens:      u.InputTokens + u.OutputTokens,
+		TotalTokens:      addTokens(saturate, u.InputTokens, u.OutputTokens),
 	}
 	usage.PromptTokensDetails = promptDetailsFromResponses(u.InputTokensDetails)
 	if u.CacheCreationInputTokens > 0 {
