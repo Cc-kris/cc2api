@@ -189,7 +189,8 @@ func ReadLenientJSONRequestBodyWithPrealloc(req *http.Request, maxNormalizedByte
 }
 
 func NormalizeLenientJSONRequestBody(body []byte, maxNormalizedBytes int64) ([]byte, error) {
-	if maxNormalizedBytes <= 0 {
+	// The route can set a lower limit, but cannot raise the existing hard cap.
+	if maxNormalizedBytes <= 0 || maxNormalizedBytes > maxDecompressedBodySize {
 		maxNormalizedBytes = maxDecompressedBodySize
 	}
 	if len(body) >= jsonUTF8BOMLen && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf {

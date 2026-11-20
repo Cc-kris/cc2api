@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -28,7 +29,7 @@ func readRequestBodyWithDiagnostics(c *gin.Context) ([]byte, error) {
 		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
 		return body, err
 	}
-	body, err = httputil.NormalizeLenientJSONRequestBody(body, 0)
+	body, err = httputil.NormalizeLenientJSONRequestBody(body, middleware.GatewayRequestBodyLimit(c))
 	if err != nil {
 		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
 		return nil, err
