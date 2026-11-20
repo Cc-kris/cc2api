@@ -199,6 +199,17 @@ export function platformTextClass(p: string): string {
   return isPlatform(p) ? TEXT[p] : TEXT_DEFAULT
 }
 
+// Keep the established admin group heading shades; other platforms use the shared palette.
+export function platformGroupHeadingClass(p: string): string {
+  switch (p) {
+    case 'anthropic': return 'text-orange-700 dark:text-orange-400'
+    case 'openai': return 'text-emerald-700 dark:text-emerald-400'
+    case 'antigravity': return 'text-purple-700 dark:text-purple-400'
+    case 'gemini': return 'text-blue-700 dark:text-blue-400'
+    default: return platformTextClass(p)
+  }
+}
+
 export function platformIconClass(p: string): string {
   return isPlatform(p) ? ICON[p] : ICON_DEFAULT
 }
