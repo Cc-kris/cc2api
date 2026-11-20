@@ -12,8 +12,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -57,16 +59,37 @@ func newVertexTokenTestAccount(t *testing.T) *Account {
 	}
 }
 
+const vertexMockTokenURL = "https://vertex-token.invalid/token"
+
+// vertexTokenRoundTripper answers the SA token request in-process, so no socket is opened.
+type vertexTokenRoundTripper struct {
+	status int
+	body   string
+}
+
+func (rt vertexTokenRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodPost || req.URL.String() != vertexMockTokenURL {
+		return nil, errors.New("unexpected Vertex token test request")
+	}
+	return &http.Response{
+		StatusCode: rt.status,
+		Status:     http.StatusText(rt.status),
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(rt.body)),
+		Request:    req,
+	}, nil
+}
+
+// useVertexTokenEndpoint routes the SA token exchange through an in-process RoundTripper.
+// The exchange uses http.DefaultTransport when no proxy is configured, so the default
+// transport is swapped for the duration of the test and restored in cleanup.
 func useVertexTokenEndpoint(t *testing.T, status int, body string) {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(server.Close)
+	originalTransport := http.DefaultTransport
+	http.DefaultTransport = vertexTokenRoundTripper{status: status, body: body}
+	t.Cleanup(func() { http.DefaultTransport = originalTransport })
 	original := vertexServiceAccountTokenURL
-	vertexServiceAccountTokenURL = server.URL
+	vertexServiceAccountTokenURL = vertexMockTokenURL
 	t.Cleanup(func() { vertexServiceAccountTokenURL = original })
 }
 
