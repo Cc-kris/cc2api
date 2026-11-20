@@ -143,6 +143,8 @@ func TestOpenAIChatAC148StreamingStructuredInputRejection(t *testing.T) {
 	}{
 		{"invalid_type_retries_once_before_output", invalid, true},
 		{"partial_output_no_replay", partial, false},
+		{"duplicate_nested_param_no_replay", `{"error":{"code":"invalid_type","param":"input","param":"model","message":"Expected a string, but got an array instead."}}`, false},
+		{"conflicting_root_param_no_replay", `{"param":"model","error":{"code":"invalid_type","param":"input","message":"Expected a string, but got an array instead."}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(original)
