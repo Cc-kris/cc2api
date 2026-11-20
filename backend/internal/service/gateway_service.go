@@ -9659,9 +9659,7 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 		}()
 	}
 
-	// Notification checks run async — all parameters are already captured,
-	// no dependency on the request context or upstream connection.
-	go notifyAccountQuota(p, deps, result)
+	queueAccountQuotaNotification(p, deps.balanceNotifyService, result)
 }
 
 // syncBalanceCacheAfterDeduction 把本次扣费反映到余额缓存（上游 52c123e6f）。
@@ -9682,35 +9680,50 @@ func syncBalanceCacheAfterDeduction(ctx context.Context, p *postUsageBillingPara
 	deps.billingCacheService.QueueDeductBalance(p.User.ID, p.Cost.ActualCost)
 }
 
-// notifyAccountQuota sends account quota threshold notification after increment.
-// When result.QuotaState is available (from DB transaction RETURNING), it is passed directly
-// to avoid a separate DB read that may see stale or concurrently-modified data.
-func notifyAccountQuota(p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
-	defer func() {
-		if r := recover(); r != nil {
-			slog.Error("panic in notifyAccountQuota", "recover", r)
-		}
-	}()
-	if p.Cost.TotalCost <= 0 || p.Account == nil || !p.Account.IsAPIKeyOrBedrock() || deps.balanceNotifyService == nil {
+// queueAccountQuotaNotification projects request-derived values before launching
+// the detached check. A slow settings read must not retain the billing graph.
+func queueAccountQuotaNotification(p *postUsageBillingParams, notifier *BalanceNotifyService, result *UsageBillingApplyResult) {
+	defer recoverAccountQuotaNotification()
+	if snapshot, ok := prepareAccountQuotaNotification(p, notifier, result); ok {
+		go notifyAccountQuota(notifier, snapshot)
+	}
+}
+
+func prepareAccountQuotaNotification(p *postUsageBillingParams, notifier *BalanceNotifyService, result *UsageBillingApplyResult) (accountQuotaNotifySnapshot, bool) {
+	if p == nil || p.Cost == nil {
+		return accountQuotaNotifySnapshot{}, false
+	}
+	if p.Cost.TotalCost <= 0 || p.Account == nil || !p.Account.IsAPIKeyOrBedrock() || notifier == nil {
 		slog.Debug("notifyAccountQuota: skipped",
 			"total_cost", p.Cost.TotalCost,
 			"account_nil", p.Account == nil,
 			"is_apikey_or_bedrock", p.Account != nil && p.Account.IsAPIKeyOrBedrock(),
-			"service_nil", deps.balanceNotifyService == nil,
+			"service_nil", notifier == nil,
 		)
-		return
+		return accountQuotaNotifySnapshot{}, false
 	}
 	accountCost := p.Cost.TotalCost * p.AccountRateMultiplier
 	var quotaState *AccountQuotaState
 	if result != nil {
 		quotaState = result.QuotaState
 	}
-	slog.Debug("notifyAccountQuota: calling CheckAccountQuotaAfterIncrement",
-		"account_id", p.Account.ID,
-		"account_cost", accountCost,
-		"has_quota_state", quotaState != nil,
+	return snapshotAccountQuotaNotify(p.Account, accountCost, quotaState), true
+}
+
+func notifyAccountQuota(notifier *BalanceNotifyService, snapshot accountQuotaNotifySnapshot) {
+	defer recoverAccountQuotaNotification()
+	slog.Debug("notifyAccountQuota: calling quota notification check",
+		"account_id", snapshot.identity.id,
+		"account_cost", snapshot.cost,
+		"has_quota_state", !snapshot.useFresh,
 	)
-	deps.balanceNotifyService.CheckAccountQuotaAfterIncrement(context.Background(), p.Account, accountCost, quotaState)
+	notifier.checkAccountQuotaNotification(context.Background(), snapshot, notifier.asyncSendQuotaAlert)
+}
+
+func recoverAccountQuotaNotification() {
+	if r := recover(); r != nil {
+		slog.Error("panic in notifyAccountQuota", "recover", r)
+	}
 }
 
 func detachedBillingContext(ctx context.Context) (context.Context, context.CancelFunc) {

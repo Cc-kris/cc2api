@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -270,19 +271,158 @@ func TestCrossedDownward_SmallDecrement_NoCrossing(t *testing.T) {
 	require.False(t, crossedDownward(100, 99.99, 10))
 }
 
+type quotaNotifyAccountReaderFunc func(context.Context, int64) (*Account, error)
+
+func (f quotaNotifyAccountReaderFunc) GetByID(ctx context.Context, id int64) (*Account, error) {
+	return f(ctx, id)
+}
+
+func TestAccountQuotaNotificationSnapshotParity(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		state         *AccountQuotaState
+		useRepo       bool
+		repoErr       error
+		disabled      bool
+		wantLookup    bool
+		wantFresh     bool
+		wantDimension string
+		wantTrigger   float64
+	}{
+		{name: "transaction", state: &AccountQuotaState{DailyUsed: 600, DailyLimit: 1000}, useRepo: true, wantDimension: quotaDimDaily, wantTrigger: 600},
+		{name: "present zero state", state: &AccountQuotaState{}, useRepo: true},
+		{name: "fresh account", useRepo: true, wantLookup: true, wantFresh: true, wantDimension: quotaDimTotal, wantTrigger: 300},
+		{name: "read error falls back", useRepo: true, repoErr: errors.New("read failed"), wantLookup: true, wantDimension: quotaDimWeekly, wantTrigger: 750},
+		{name: "no reader falls back", wantDimension: quotaDimWeekly, wantTrigger: 750},
+		{name: "disabled skips even the fresh read", useRepo: true, disabled: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, settings := newBalanceNotifyServiceForTest()
+			settings.data[SettingKeyAccountQuotaNotifyEnabled] = "true"
+			if tt.disabled {
+				settings.data[SettingKeyAccountQuotaNotifyEnabled] = "false"
+			}
+			settings.data[SettingKeyAccountQuotaNotifyEmails] = `[{"email":"ops@example.com","verified":true}]`
+			settings.data[SettingKeySiteName] = "TestSite"
+			account := &Account{ID: 41, Name: "captured", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"unrelated": []byte("fixture")}, Extra: map[string]any{
+					"quota_notify_daily_enabled": true, "quota_notify_daily_threshold": 400.0,
+					"quota_notify_weekly_enabled": true, "quota_notify_weekly_threshold": 25.0,
+					"quota_notify_weekly_threshold_type": thresholdTypePercentage,
+					"quota_weekly_used":                  750.0, "quota_weekly_limit": 1000.0,
+				},
+			}
+			fresh := &Account{ID: 41, Name: "repository", Platform: PlatformOpenAI, Extra: map[string]any{
+				"quota_notify_total_enabled": true, "quota_notify_total_threshold": 100.0,
+				"quota_used": 300.0, "quota_limit": 400.0,
+			}}
+			var lookups []int64
+			if tt.useRepo {
+				s.accountRepo = quotaNotifyAccountReaderFunc(func(_ context.Context, id int64) (*Account, error) {
+					lookups = append(lookups, id)
+					return fresh, tt.repoErr
+				})
+			}
+			p := &postUsageBillingParams{Account: account, Cost: &CostBreakdown{TotalCost: 4}, AccountRateMultiplier: 2.5}
+			result := &UsageBillingApplyResult{QuotaState: tt.state}
+			snapshot, ok := prepareAccountQuotaNotification(p, s, result)
+			require.True(t, ok)
+			require.Equal(t, 10.0, snapshot.cost)
+			account.ID, account.Name, account.Platform = 99, "mutated", "mutated"
+			clear(account.Extra)
+			p.Cost.TotalCost, p.AccountRateMultiplier = 0, 0
+			if result.QuotaState != nil {
+				*result.QuotaState = AccountQuotaState{DailyUsed: 10, DailyLimit: 1000}
+			}
+			result.QuotaState = nil
+
+			var calls int
+			s.checkAccountQuotaNotification(context.Background(), snapshot, func(recipients []string, id int64, name, platform string, dim quotaDim, used, trigger float64, site string) {
+				calls++
+				require.Equal(t, tt.wantDimension, dim.name)
+				require.Equal(t, tt.wantTrigger, trigger)
+				require.Equal(t, tt.wantTrigger, used) // equality with the trigger counts as a crossing
+				thresholdType := thresholdTypeFixed
+				if tt.wantDimension == quotaDimWeekly {
+					thresholdType = thresholdTypePercentage
+				}
+				require.Equal(t, thresholdType, dim.thresholdType)
+				require.Equal(t, int64(41), id)
+				require.Equal(t, []string{"ops@example.com"}, recipients)
+				require.Equal(t, "TestSite", site)
+				if tt.wantFresh {
+					require.Equal(t, fresh.Name, name)
+					require.Equal(t, fresh.Platform, platform)
+				} else {
+					require.Equal(t, "captured", name)
+					require.Equal(t, PlatformAnthropic, platform)
+				}
+			})
+			if tt.wantDimension == "" {
+				require.Zero(t, calls)
+			} else {
+				require.Equal(t, 1, calls)
+			}
+			if tt.wantLookup {
+				require.Equal(t, []int64{41}, lookups)
+			} else {
+				require.Empty(t, lookups)
+			}
+		})
+	}
+}
+
+func TestPrepareAccountQuotaNotificationEligibility(t *testing.T) {
+	notifier, _ := newBalanceNotifyServiceForTest()
+	p := &postUsageBillingParams{Cost: &CostBreakdown{TotalCost: 4}, AccountRateMultiplier: 1}
+	_, ok := prepareAccountQuotaNotification(p, notifier, nil)
+	require.False(t, ok, "missing account")
+	p.Account = &Account{Type: AccountTypeOAuth}
+	_, ok = prepareAccountQuotaNotification(p, notifier, nil)
+	require.False(t, ok, "OAuth account")
+	p.Account.Type = AccountTypeBedrock
+	snapshot, ok := prepareAccountQuotaNotification(p, notifier, nil)
+	require.True(t, ok, "Bedrock account")
+	require.True(t, snapshot.useFresh, "nil result should use the fresh account path")
+	_, ok = prepareAccountQuotaNotification(p, nil, nil)
+	require.False(t, ok, "missing notifier")
+	p.Cost.TotalCost = 0
+	_, ok = prepareAccountQuotaNotification(p, notifier, nil)
+	require.False(t, ok, "nonpositive total cost")
+}
+
+func TestNotifyAccountQuotaRecoversReaderPanic(t *testing.T) {
+	s, settings := newBalanceNotifyServiceForTest()
+	settings.data[SettingKeyAccountQuotaNotifyEnabled] = "true"
+	settings.data[SettingKeyAccountQuotaNotifyEmails] = `[{"email":"ops@example.com","verified":true}]`
+	called := false
+	s.accountRepo = quotaNotifyAccountReaderFunc(func(context.Context, int64) (*Account, error) {
+		called = true
+		panic("quota reader failure")
+	})
+	snapshot := snapshotAccountQuotaNotify(&Account{ID: 41}, 1, nil)
+	require.NotPanics(t, func() { notifyAccountQuota(s, snapshot) })
+	require.True(t, called)
+}
+
+func rejectQuotaAlert(t *testing.T) quotaAlertSender {
+	t.Helper()
+	return func(_ []string, _ int64, _, _ string, dim quotaDim, _, _ float64, _ string) {
+		t.Fatalf("unexpected quota alert for %s", dim.name)
+	}
+}
+
 // ---------- checkQuotaDimCrossings ----------
 
 func TestCheckQuotaDimCrossings_NoDimensions(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	// Empty dims → no crossing, no panic.
-	s.checkQuotaDimCrossings(account, nil, 10, []string{"admin@example.com"}, "TestSite")
-	s.checkQuotaDimCrossings(account, []quotaDim{}, 10, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, nil, 10, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
+	checkQuotaDimCrossings(account, []quotaDim{}, 10, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }
 
 func TestCheckQuotaDimCrossings_DisabledDimension(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	dims := []quotaDim{
 		{
 			name:          quotaDimDaily,
@@ -294,12 +434,11 @@ func TestCheckQuotaDimCrossings_DisabledDimension(t *testing.T) {
 		},
 	}
 	// Disabled dimension should be skipped even if crossing would occur.
-	s.checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }
 
 func TestCheckQuotaDimCrossings_ZeroThresholdSkipped(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	dims := []quotaDim{
 		{
 			name:          quotaDimDaily,
@@ -311,12 +450,11 @@ func TestCheckQuotaDimCrossings_ZeroThresholdSkipped(t *testing.T) {
 		},
 	}
 	// Zero threshold → skipped.
-	s.checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }
 
 func TestCheckQuotaDimCrossings_NoCrossing_BothBelowThreshold(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	// threshold=400 remaining, limit=1000 → effectiveThreshold = 600 (usage trigger)
 	// currentUsed=300 (after), oldUsed=300-50=250 (before). Both < 600, no crossing.
 	dims := []quotaDim{
@@ -329,12 +467,11 @@ func TestCheckQuotaDimCrossings_NoCrossing_BothBelowThreshold(t *testing.T) {
 			limit:         1000,
 		},
 	}
-	s.checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }
 
 func TestCheckQuotaDimCrossings_NoCrossing_BothAboveThreshold(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	// threshold=400 remaining, limit=1000 → effectiveThreshold = 600 (usage trigger)
 	// currentUsed=800 (after), oldUsed=800-50=750 (before). Both >= 600, no crossing.
 	dims := []quotaDim{
@@ -347,12 +484,11 @@ func TestCheckQuotaDimCrossings_NoCrossing_BothAboveThreshold(t *testing.T) {
 			limit:         1000,
 		},
 	}
-	s.checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }
 
 func TestCheckQuotaDimCrossings_NegativeResolvedThreshold_Skipped(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	// threshold=1200 remaining, limit=1000 → effectiveThreshold = 1000-1200 = -200
 	// Negative resolved threshold → skipped.
 	dims := []quotaDim{
@@ -365,12 +501,11 @@ func TestCheckQuotaDimCrossings_NegativeResolvedThreshold_Skipped(t *testing.T) 
 			limit:         1000,
 		},
 	}
-	s.checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }
 
 func TestCheckQuotaDimCrossings_PercentageThreshold_NoCrossing(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	// threshold=30%, limit=1000 → effectiveThreshold = 1000 * (1 - 0.30) = 700
 	// currentUsed=500, oldUsed=500-50=450. Both < 700, no crossing.
 	dims := []quotaDim{
@@ -383,12 +518,11 @@ func TestCheckQuotaDimCrossings_PercentageThreshold_NoCrossing(t *testing.T) {
 			limit:         1000,
 		},
 	}
-	s.checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }
 
 func TestCheckQuotaDimCrossings_ZeroLimit_Skipped(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	// limit=0 → resolvedThreshold returns 0 → skipped.
 	dims := []quotaDim{
 		{
@@ -400,12 +534,11 @@ func TestCheckQuotaDimCrossings_ZeroLimit_Skipped(t *testing.T) {
 			limit:         0,
 		},
 	}
-	s.checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }
 
 func TestCheckQuotaDimCrossings_MultipleDims_MixedResults(t *testing.T) {
-	s, _ := newBalanceNotifyServiceForTest()
-	account := &Account{ID: 1, Name: "test", Platform: PlatformAnthropic}
+	account := accountQuotaNotifyIdentity{id: 1, name: "test", platform: PlatformAnthropic}
 	// dim1: no crossing (both below effective threshold)
 	// dim2: disabled (skipped)
 	// dim3: zero threshold (skipped)
@@ -436,5 +569,5 @@ func TestCheckQuotaDimCrossings_MultipleDims_MixedResults(t *testing.T) {
 		},
 	}
 	// None should trigger. No panic expected.
-	s.checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite")
+	checkQuotaDimCrossings(account, dims, 50, []string{"admin@example.com"}, "TestSite", rejectQuotaAlert(t))
 }

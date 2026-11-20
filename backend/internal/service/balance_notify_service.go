@@ -182,14 +182,57 @@ func buildQuotaDimsFromState(account *Account, state *AccountQuotaState) []quota
 	}
 }
 
+type accountQuotaNotifyIdentity struct {
+	id             int64
+	name, platform string
+}
+
+// accountQuotaNotifySnapshot is the async job's entire request-derived input.
+// No Account, Extra, credentials, billing result or context crosses that boundary.
+type accountQuotaNotifySnapshot struct {
+	identity accountQuotaNotifyIdentity
+	cost     float64
+	dims     [3]quotaDim
+	useFresh bool
+}
+
+func snapshotAccountQuotaNotify(account *Account, cost float64, state *AccountQuotaState) accountQuotaNotifySnapshot {
+	snapshot := accountQuotaNotifySnapshot{
+		identity: accountQuotaNotifyIdentity{account.ID, strings.Clone(account.Name), strings.Clone(account.Platform)},
+		cost:     cost,
+		useFresh: state == nil,
+	}
+	if state != nil {
+		copy(snapshot.dims[:], buildQuotaDimsFromState(account, state))
+	} else {
+		copy(snapshot.dims[:], buildQuotaDims(account))
+	}
+	// Only the percentage sentinel affects threshold calculation and email text.
+	// Use constants rather than retaining arbitrary strings from Extra.
+	for i := range snapshot.dims {
+		if snapshot.dims[i].thresholdType == thresholdTypePercentage {
+			snapshot.dims[i].thresholdType = thresholdTypePercentage
+		} else {
+			snapshot.dims[i].thresholdType = thresholdTypeFixed
+		}
+	}
+	return snapshot
+}
+
+type quotaAlertSender func(adminEmails []string, accountID int64, accountName, platform string, dim quotaDim, newUsed, effectiveThreshold float64, siteName string)
+
 // CheckAccountQuotaAfterIncrement checks if any quota dimension crossed above its notify threshold.
 // When quotaState is non-nil (from DB transaction RETURNING), it is used directly for threshold
 // checking, avoiding a separate DB read. Otherwise it falls back to fetching fresh account data.
 func (s *BalanceNotifyService) CheckAccountQuotaAfterIncrement(ctx context.Context, account *Account, cost float64, quotaState *AccountQuotaState) {
-	if account == nil || s.emailService == nil || s.settingRepo == nil || cost <= 0 {
+	if account == nil || cost <= 0 {
 		return
 	}
-	if !s.isAccountQuotaNotifyEnabled(ctx) {
+	s.checkAccountQuotaNotification(ctx, snapshotAccountQuotaNotify(account, cost, quotaState), s.asyncSendQuotaAlert)
+}
+
+func (s *BalanceNotifyService) checkAccountQuotaNotification(ctx context.Context, snapshot accountQuotaNotifySnapshot, send quotaAlertSender) {
+	if s.emailService == nil || s.settingRepo == nil || snapshot.cost <= 0 || !s.isAccountQuotaNotifyEnabled(ctx) {
 		return
 	}
 	adminEmails := s.getAccountQuotaNotifyEmails(ctx)
@@ -198,34 +241,21 @@ func (s *BalanceNotifyService) CheckAccountQuotaAfterIncrement(ctx context.Conte
 	}
 
 	siteName := s.getSiteName(ctx)
-	var dims []quotaDim
-	if quotaState != nil {
-		dims = buildQuotaDimsFromState(account, quotaState)
-	} else {
-		freshAccount := s.fetchFreshAccount(ctx, account)
-		dims = buildQuotaDims(freshAccount)
-		account = freshAccount // use fresh data for alert metadata
+	if snapshot.useFresh && s.accountRepo != nil {
+		fresh, err := s.accountRepo.GetByID(ctx, snapshot.identity.id)
+		if err != nil {
+			slog.Warn("failed to fetch fresh account for quota notify, using snapshot",
+				"account_id", snapshot.identity.id, "error", err)
+		} else {
+			snapshot = snapshotAccountQuotaNotify(fresh, snapshot.cost, nil)
+		}
 	}
-	s.checkQuotaDimCrossings(account, dims, cost, adminEmails, siteName)
-}
-
-// fetchFreshAccount loads the latest account from DB; falls back to the snapshot on error.
-func (s *BalanceNotifyService) fetchFreshAccount(ctx context.Context, snapshot *Account) *Account {
-	if s.accountRepo == nil {
-		return snapshot
-	}
-	fresh, err := s.accountRepo.GetByID(ctx, snapshot.ID)
-	if err != nil {
-		slog.Warn("failed to fetch fresh account for quota notify, using snapshot",
-			"account_id", snapshot.ID, "error", err)
-		return snapshot
-	}
-	return fresh
+	checkQuotaDimCrossings(snapshot.identity, snapshot.dims[:], snapshot.cost, adminEmails, siteName, send)
 }
 
 // checkQuotaDimCrossings iterates pre-built quota dimensions and sends alerts for threshold crossings.
 // Pre-increment value is reconstructed as currentUsed - cost to detect the crossing moment.
-func (s *BalanceNotifyService) checkQuotaDimCrossings(account *Account, dims []quotaDim, cost float64, adminEmails []string, siteName string) {
+func checkQuotaDimCrossings(account accountQuotaNotifyIdentity, dims []quotaDim, cost float64, adminEmails []string, siteName string, send quotaAlertSender) {
 	for _, dim := range dims {
 		if !dim.enabled || dim.threshold <= 0 {
 			continue
@@ -237,7 +267,7 @@ func (s *BalanceNotifyService) checkQuotaDimCrossings(account *Account, dims []q
 		newUsed := dim.currentUsed
 		oldUsed := dim.currentUsed - cost
 		if oldUsed < effectiveThreshold && newUsed >= effectiveThreshold {
-			s.asyncSendQuotaAlert(adminEmails, account.ID, account.Name, account.Platform, dim, newUsed, effectiveThreshold, siteName)
+			send(adminEmails, account.id, account.name, account.platform, dim, newUsed, effectiveThreshold, siteName)
 		}
 	}
 }
