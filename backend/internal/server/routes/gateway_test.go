@@ -274,3 +274,42 @@ func TestGatewayRoutesCodexModelsPathsAreRegistered(t *testing.T) {
 	require.True(t, registered[http.MethodGet+" /v1/models"])
 	require.True(t, registered[http.MethodGet+" /backend-api/codex/models"])
 }
+
+func TestGatewayRoutesRootModelRetrieveIsRegistered(t *testing.T) {
+	router := newGatewayRoutesTestRouter()
+	registered := make(map[string]bool)
+	for _, route := range router.Routes() {
+		registered[route.Method+" "+route.Path] = true
+	}
+
+	require.True(t, registered[http.MethodGet+" /v1/models/:model"])
+	require.True(t, registered[http.MethodGet+" /models/:model"])
+}
+
+func TestGatewayRoutesRootModelRetrieveRejectsUnauthenticatedLikeV1(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	RegisterGatewayRoutes(
+		router,
+		&handler.Handlers{
+			Gateway:       &handler.GatewayHandler{},
+			OpenAIGateway: &handler.OpenAIGatewayHandler{},
+		},
+		servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "authentication_error"}})
+		}),
+		nil,
+		nil,
+		nil,
+		nil,
+		&config.Config{Gateway: config.GatewayConfig{MaxBodySize: config.DefaultMaxRequestBodySize}},
+	)
+
+	for _, path := range []string{"/v1/models/gpt-4o", "/models/gpt-4o"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusUnauthorized, w.Code, path)
+		require.Empty(t, w.Header().Get("ETag"), path)
+		require.Contains(t, w.Body.String(), "authentication_error", path)
+	}
+}

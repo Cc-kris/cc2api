@@ -110,6 +110,11 @@ func RegisterGatewayRoutes(
 		}
 	}
 
+	// GET /models/:model 与 /v1/models/:model 共用同一中间件链和同一处理器，
+	// 使鉴权、分组策略和最终可见目录完全一致。
+	modelRetrieveAlias := r.Group("", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic)
+	modelRetrieveAlias.GET("/models/:model", h.Gateway.ModelsRetrieve)
+
 	// API网关（Claude API兼容）
 	gateway := r.Group("/v1")
 	gateway.Use(bodyLimit)
