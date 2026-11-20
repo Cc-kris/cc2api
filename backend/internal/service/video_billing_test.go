@@ -110,6 +110,33 @@ func TestAdminGroupVideoModelPricePatch(t *testing.T) {
 	require.Nil(t, updated.VideoModelPrices)
 }
 
+type videoPriceCreateSpyRepo struct {
+	GroupRepository
+	creates int
+}
+
+func (*videoPriceCreateSpyRepo) ExistsByName(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (r *videoPriceCreateSpyRepo) Create(context.Context, *Group) error {
+	r.creates++
+	return nil
+}
+
+func TestAdminCreateGroupRejectsIllegalVideoPricesBeforePersist(t *testing.T) {
+	ctx := context.Background()
+	for _, prices := range []map[string]map[string]float64{
+		{"grok-imagine-video-2": {"720p": -1}},
+		{"grok-imagine-video-2": {"240p": 1}},
+	} {
+		repo := &videoPriceCreateSpyRepo{}
+		svc := &adminServiceImpl{groupRepo: repo}
+		_, err := svc.CreateGroup(ctx, &CreateGroupInput{Name: "bad video prices", RateMultiplier: 1, Platform: PlatformGrok, VideoModelPrices: prices})
+		require.Equal(t, 400, infraerrors.Code(err))
+		require.Zero(t, repo.creates)
+	}
+}
+
 func TestAPIKeyAuthSnapshotVideoModelPrices(t *testing.T) {
 	groupID := int64(42)
 	svc := &APIKeyService{}
