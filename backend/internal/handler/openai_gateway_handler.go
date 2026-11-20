@@ -2753,6 +2753,11 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
+		// Snapshot request-derived values at submit time. The queued task may run
+		// after the gin context or the body buffer has been reused or mutated.
+		usageUserAgent := strings.TrimSpace(c.GetHeader("User-Agent"))
+		usageClientIP := ip.GetClientIP(c)
+		usageRequestPayloadHash := service.HashUsageRequestPayload(body)
 		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(taskCtx context.Context) {
 			if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
 				Result:                 result,
@@ -2762,10 +2767,10 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
 				InboundEndpoint:        inboundEndpoint,
 				UpstreamEndpoint:       upstreamEndpoint,
-				UserAgent:              strings.TrimSpace(c.GetHeader("User-Agent")),
-				IPAddress:              ip.GetClientIP(c),
+				UserAgent:              usageUserAgent,
+				IPAddress:              usageClientIP,
 				SessionID:              usageSessionID,
-				RequestPayloadHash:     service.HashUsageRequestPayload(body),
+				RequestPayloadHash:     usageRequestPayloadHash,
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     usageChannelMapping.ToUsageFields(requestedModel, result.UpstreamModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
