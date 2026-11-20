@@ -2429,15 +2429,14 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		return
 	}
 
-	// Handle Gemini accounts
+	// Handle Gemini accounts. Google One uses the effective account mapping:
+	// explicit aliases win, otherwise the service supplies the legacy defaults.
 	if account.IsGemini() {
-		// For OAuth accounts: return default Gemini models
-		if account.IsOAuth() {
+		if account.IsOAuth() && !account.IsGeminiGoogleOne() {
 			response.Success(c, geminicli.DefaultModels)
 			return
 		}
 
-		// For API Key accounts: return models based on model_mapping
 		mapping := account.GetModelMapping()
 		if len(mapping) == 0 {
 			response.Success(c, geminicli.DefaultModels)

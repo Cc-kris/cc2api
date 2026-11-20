@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -71,4 +72,32 @@ func TestAccountHandlerGetAvailableModels_GeminiAPIKeyMergesExplicitMappingWithM
 	require.True(t, ok)
 	require.Equal(t, "model", custom.Type)
 	require.Equal(t, "custom-gemini-x", custom.DisplayName)
+}
+
+func TestAccountHandlerGetAvailableModels_GeminiGoogleOneMapping(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		credentials map[string]any
+		want        []geminicli.Model
+	}{
+		{"Google One default", map[string]any{"oauth_type": "google_one"}, geminicli.GoogleOneModels},
+		{"Google One explicit mapping", map[string]any{"oauth_type": "google_one", "model_mapping": map[string]any{"fixture-alias": "gemini-2.5-pro"}}, []geminicli.Model{{ID: "fixture-alias", Type: "model", DisplayName: "fixture-alias"}}},
+		{"Code Assist unchanged", map[string]any{"oauth_type": "code_assist"}, geminicli.DefaultModels},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &availableModelsAdminService{
+				stubAdminService: newStubAdminService(),
+				account: service.Account{
+					ID: 43, Platform: service.PlatformGemini, Type: service.AccountTypeOAuth,
+					Credentials: tt.credentials,
+				},
+			}
+			rec := httptest.NewRecorder()
+			setupAvailableModelsRouter(svc).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/43/models", nil))
+			require.Equal(t, http.StatusOK, rec.Code)
+			var resp struct{ Data []geminicli.Model }
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.ElementsMatch(t, tt.want, resp.Data)
+		})
+	}
 }
