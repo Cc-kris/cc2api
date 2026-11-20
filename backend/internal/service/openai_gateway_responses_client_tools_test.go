@@ -155,3 +155,78 @@ func TestOpenAIPassthroughAPIKeyRestoresClientToolsStreaming(t *testing.T) {
 	require.Contains(t, output, `"input":"*** Begin Patch"`)
 	require.NotContains(t, output, `"input":{`)
 }
+
+func deepSeekNativeClientToolsAccount(protocol string) *Account {
+	credentials := map[string]any{
+		"api_key":       "test-key",
+		"api_base_urls": map[string]any{OpenAIAPIProtocolResponses: "https://api.deepseek.com"},
+	}
+	if protocol != "" {
+		credentials["api_protocol"] = protocol
+	}
+	return &Account{ID: 5661, Platform: PlatformDeepSeek, Type: AccountTypeAPIKey, Credentials: credentials}
+}
+
+func TestDeepSeekNativeResponsesRestoresClientToolsStreaming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := openAIClientToolsRequest(true)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+
+	sse := strings.Join([]string{
+		`data: {"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"type":"function_call","id":"i1","call_id":"c1","name":"apply_patch","status":"in_progress"}}`,
+		`data: {"type":"response.function_call_arguments.done","sequence_number":1,"item_id":"i1","call_id":"c1","name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\"}"}`,
+		`data: {"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"type":"function_call","id":"i1","call_id":"c1","name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\"}","status":"completed"}}`,
+		`data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_ds_stream","status":"completed","output":[{"type":"function_call","id":"i1","call_id":"c1","name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\"}"}],"usage":{"input_tokens":1,"output_tokens":1}}}`,
+	}, "\n\n") + "\n\n"
+	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}}
+	svc := openAIClientToolsTestService(upstream)
+
+	result, err := svc.Forward(context.Background(), c, deepSeekNativeClientToolsAccount(OpenAIAPIProtocolResponses), body)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assertOpenAIClientToolsLowered(t, upstream.lastBody)
+	output := recorder.Body.String()
+	require.Contains(t, output, `"type":"custom_tool_call"`)
+	require.Contains(t, output, `"input":"*** Begin Patch"`)
+	require.NotContains(t, output, `"input":{`)
+}
+
+func TestDeepSeekAdaptiveResponsesRestoresClientToolsNonStreaming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := openAIClientToolsRequest(false)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+
+	sse := `data: {"type":"response.completed","response":{"id":"resp_ds_adaptive","status":"completed","output":[{"type":"function_call","id":"i1","call_id":"c1","name":"exec","arguments":"{\"input\":\"first fixture\"}"}],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n"
+	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}}
+	svc := openAIClientToolsTestService(upstream)
+
+	result, err := svc.Forward(context.Background(), c, deepSeekNativeClientToolsAccount(OpenAIAPIProtocolAdaptive), body)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assertOpenAIClientToolsLowered(t, upstream.lastBody)
+	require.Equal(t, "custom_tool_call", gjson.Get(recorder.Body.String(), "output.0.type").String())
+	require.Equal(t, "first fixture", gjson.Get(recorder.Body.String(), "output.0.input").String())
+}
+
+func TestDeepSeekNativeResponsesCompactSkipsClientToolAdaptation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := openAIClientToolsRequest(false)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", bytes.NewReader(body))
+
+	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"resp_ds_compact","object":"response.compaction","output":[]}`))}}
+	svc := openAIClientToolsTestService(upstream)
+
+	_, _ = svc.Forward(context.Background(), c, deepSeekNativeClientToolsAccount(OpenAIAPIProtocolResponses), body)
+
+	require.NotEmpty(t, upstream.lastBody)
+	require.Equal(t, "custom", gjson.GetBytes(upstream.lastBody, "tools.0.type").String())
+	require.Equal(t, "custom", gjson.GetBytes(upstream.lastBody, "tools.1.type").String())
+}

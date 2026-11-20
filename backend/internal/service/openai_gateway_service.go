@@ -2824,6 +2824,25 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
+	// DeepSeek native Responses (API key, HTTP, non-compact, non-Lite) cannot take
+	// custom/tool_search client tools, so lower them to function tools and record
+	// the mapping for response restore.
+	if account.Platform == PlatformDeepSeek && account.Type == AccountTypeAPIKey &&
+		account.UsesNativeResponsesForDomesticProvider() &&
+		wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && clientTransport != OpenAIClientTransportWS &&
+		!compactPath && !responsesLite && needsOpenAIResponsesClientToolAdaptation(body) {
+		adaptedBody, mapping, adaptErr := adaptOpenAIResponsesClientTools(body)
+		if adaptErr != nil {
+			return nil, fmt.Errorf("adapt DeepSeek Responses client tools: %w", adaptErr)
+		}
+		if !bytes.Equal(adaptedBody, body) {
+			// Drop the parse cached for the caller's bytes; the adapted body is a new payload.
+			body = adaptedBody
+			releaseOpenAIParsedRequestBody(c)
+		}
+		setOpenAIResponsesClientToolMapping(c, mapping)
+	}
+
 	requestView := openAIRequestView{body: body}
 	var reqBody map[string]any
 	var deferredInput []byte
@@ -3664,6 +3683,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		reasoningEffort := extractOpenAIReasoningEffort(reqBody, originalModel)
 		serviceTier := extractOpenAIServiceTier(reqBody)
 		releaseOpenAIParsedRequestBody(c)
+
+		if mapping, ok := openAIResponsesClientToolMapping(c); ok && reqStream && isEventStreamResponse(resp.Header) {
+			maxLineSize := defaultMaxLineSize
+			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+				maxLineSize = s.cfg.Gateway.MaxLineSize
+			}
+			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, mapping, maxLineSize)
+		}
 
 		// Handle normal response
 		var usage *OpenAIUsage
@@ -6926,6 +6953,10 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	if err != nil {
 		return nil, fmt.Errorf("restore Grok Responses client tool response: %w", err)
 	}
+	body, err = restoreOpenAIResponsesClientToolPayload(c, body)
+	if err != nil {
+		return nil, fmt.Errorf("restore OpenAI Responses client tool response: %w", err)
+	}
 	body, err = restoreOpenAIResponsesNamespacePayload(c, body)
 	if err != nil {
 		return nil, fmt.Errorf("restore OpenAI namespace response: %w", err)
@@ -7016,6 +7047,10 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		restoredBody, restoreErr := restoreGrokResponsesClientToolPayload(c, body)
 		if restoreErr != nil {
 			return nil, fmt.Errorf("restore Grok Responses client tool response: %w", restoreErr)
+		}
+		restoredBody, restoreErr = restoreOpenAIResponsesClientToolPayload(c, restoredBody)
+		if restoreErr != nil {
+			return nil, fmt.Errorf("restore OpenAI Responses client tool response: %w", restoreErr)
 		}
 		restoredBody, restoreErr = restoreOpenAIResponsesNamespacePayload(c, restoredBody)
 		if restoreErr != nil {
