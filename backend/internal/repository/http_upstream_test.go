@@ -196,6 +196,22 @@ func (s *HTTPUpstreamSuite) TestOpenAIProfileDefaultsToHTTP2AndNoHeaderTimeout()
 	require.Equal(s.T(), upstreamProtocolModeOpenAIH2, entry.protocolMode)
 }
 
+func (s *HTTPUpstreamSuite) TestGrokProfileHeaderTimeout() {
+	for _, tc := range []struct{ configured, want int }{{0, 120}, {17, 17}, {1800, 1800}} {
+		s.cfg.Gateway = config.GatewayConfig{ResponseHeaderTimeout: 600, OpenAIResponseHeaderTimeout: 450, GrokResponseHeaderTimeout: tc.configured}
+		svc := s.newService()
+		entry, err := svc.getClientEntry("", 1, 1, service.HTTPUpstreamProfileGrok, false, false)
+		require.NoError(s.T(), err)
+		require.Equal(s.T(), time.Duration(tc.want)*time.Second, entry.client.Transport.(*http.Transport).ResponseHeaderTimeout)
+		tlsEntry, err := svc.getClientEntryWithTLS("", 1, 1, &tlsfingerprint.Profile{Name: "test"}, service.HTTPUpstreamProfileGrok, false, false)
+		require.NoError(s.T(), err)
+		require.Equal(s.T(), time.Duration(tc.want)*time.Second, tlsEntry.client.Transport.(*http.Transport).ResponseHeaderTimeout)
+		unprofiled, err := svc.getClientEntry("", 1, 1, service.HTTPUpstreamProfileDefault, false, false)
+		require.NoError(s.T(), err)
+		require.Equal(s.T(), 600*time.Second, unprofiled.client.Transport.(*http.Transport).ResponseHeaderTimeout)
+	}
+}
+
 func (s *HTTPUpstreamSuite) TestOpenAIProfileCustomHeaderTimeout() {
 	s.cfg.Gateway = config.GatewayConfig{
 		ResponseHeaderTimeout:       600,

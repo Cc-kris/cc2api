@@ -310,6 +310,32 @@ func TestLoadOpenAIResponseHeaderTimeoutFromEnv(t *testing.T) {
 	require.Equal(t, 1800, cfg.Gateway.OpenAIResponseHeaderTimeout)
 }
 
+func TestLoadGrokResponseHeaderTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		want      int
+		invalid   bool
+	}{
+		{"default", "", 120, false},
+		{"zero uses transport default", "0", 0, false},
+		{"upper limit", "1800", 1800, false},
+		{"too high", "1801", 0, true},
+		{"negative", "-1", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("GATEWAY_GROK_RESPONSE_HEADER_TIMEOUT", tc.env)
+			cfg, err := Load()
+			if tc.invalid {
+				require.ErrorContains(t, err, "gateway.grok_response_header_timeout")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Gateway.GrokResponseHeaderTimeout)
+		})
+	}
+}
+
 func TestLoadOpenAIWSStickyTTLCompatibility(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_OPENAI_WS_STICKY_RESPONSE_ID_TTL_SECONDS", "0")

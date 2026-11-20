@@ -170,6 +170,9 @@ gateway:
   # OpenAI/Codex upstream response header timeout (seconds, default 600; 0=disabled)
   # OpenAI/Codex 等待上游响应头超时时间（秒，默认 600；0=显式禁用）
   openai_response_header_timeout: 600
+  # Grok text response header timeout (seconds, 0–1800; 0 uses the 120s default).
+  # Grok 文本请求等待响应头超时（秒）；不适用于媒体请求。
+  grok_response_header_timeout: 120
   # Max request body size in bytes (default: 512MB)
   # 请求体最大字节数（默认 512MB）
   max_body_size: 512000000
