@@ -29,6 +29,59 @@ func (*geminiModelVisibilityUpstreamStub) Do(req *http.Request, _ string, _ int6
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
 }
 
+type geminiMixedCatalogUpstream struct {
+	service.HTTPUpstream
+	calls int
+}
+
+func (u *geminiMixedCatalogUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.calls++
+	body := `{"models":[{"name":"models/gemini-2.5-pro","displayName":"Native Fixture","inputTokenLimit":12345}],"nextPageToken":"fixture-page"}`
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestGeminiModelVisibility_MixedCatalogRequiresOptIn(t *testing.T) {
+	groupID := int64(44)
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
+		groupID: {
+			{ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture", "base_url": "https://gemini.fixture.invalid"}},
+			{ID: 2, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-2.5-pro": "gemini-2.5-pro", "gemini-fixture-included": "gemini-2.5-pro"}}},
+			{ID: 3, Platform: service.PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"gemini-fixture-excluded": "gemini-2.5-pro"}}},
+		},
+	}}
+	upstream := &geminiMixedCatalogUpstream{}
+	h := newGatewayModelsHandlerForTest(repo)
+	h.geminiCompatService = service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: service.PlatformGemini}})
+	h.GeminiV1BetaListModels(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, 1, upstream.calls)
+	var got struct {
+		Models []struct {
+			Name            string
+			DisplayName     string
+			InputTokenLimit int
+		}
+		NextPageToken string
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Equal(t, "fixture-page", got.NextPageToken)
+	ids := make(map[string]int)
+	for _, model := range got.Models {
+		ids[model.Name]++
+		if model.Name == "models/gemini-2.5-pro" {
+			require.Equal(t, "Native Fixture", model.DisplayName)
+			require.Equal(t, 12345, model.InputTokenLimit)
+		}
+	}
+	require.Equal(t, 1, ids["models/gemini-2.5-pro"])
+	require.Equal(t, 1, ids["models/gemini-fixture-included"])
+	require.Zero(t, ids["models/gemini-fixture-excluded"])
+}
+
 func TestGeminiModelVisibility_ExplicitListMatchesOpenAIList(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	groupID := int64(25)
