@@ -1225,8 +1225,121 @@ func filterCodexInput(input []any, preserveReferences bool) []any {
 	})
 }
 
+// normalizeCodexFilterCallID is the id a tool call item of itemType carries
+// after filtering. Mapped references use the same function, so they agree.
+func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
+	if preserve && len(id) <= codexCallIDMaxLength {
+		return id
+	}
+	return normalizeCodexCallIDForItemType(itemType, id)
+}
+
+// resolveCodexItemReferenceID returns the id an item_reference should carry.
+// A reference to a real item in the input keeps its id. A call_id with one
+// typed mapping takes that mapping. Unmapped and ambiguous references keep
+// their id unchanged.
+func resolveCodexItemReferenceID(id string, realItemIDs map[string]struct{}, mappings map[string]string) string {
+	trimmed := strings.TrimSpace(id)
+	if _, real := realItemIDs[trimmed]; real {
+		return id
+	}
+	if mapped, unique := mappings[trimmed]; unique {
+		return mapped
+	}
+	return id
+}
+
+// codexItemReferenceIDMappings maps each real tool call's call_id to the id it
+// normalizes to under its own item type. A call_id used by several real calls
+// with different normalized ids is ambiguous and is left out of the map.
+func codexItemReferenceIDMappings(input []any, preserveCallIDs bool) map[string]string {
+	mappings := make(map[string]string)
+	ambiguous := make(map[string]struct{})
+	wanted := codexCallReferenceKeys(input)
+	if len(wanted) == 0 {
+		return mappings
+	}
+	for _, rawItem := range input {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemType := strings.TrimSpace(firstNonEmptyString(item["type"]))
+		if !isCodexToolCallItemType(itemType) {
+			continue
+		}
+		callID := codexToolCallFilterCallID(item)
+		key := strings.TrimSpace(callID)
+		if _, used := wanted[key]; !used {
+			continue
+		}
+		normalized := normalizeCodexFilterCallID(itemType, callID, preserveCallIDs)
+		if _, conflict := ambiguous[key]; conflict {
+			continue
+		}
+		if existing, exists := mappings[key]; exists && existing != normalized {
+			delete(mappings, key)
+			ambiguous[key] = struct{}{}
+			continue
+		}
+		mappings[key] = normalized
+	}
+	return mappings
+}
+
+// codexCallReferenceKeys returns the trimmed call_* ids that item_reference
+// entries in input use. Only these need a call item mapping.
+func codexCallReferenceKeys(input []any) map[string]struct{} {
+	keys := make(map[string]struct{})
+	for _, rawItem := range input {
+		item, ok := rawItem.(map[string]any)
+		if !ok || strings.TrimSpace(firstNonEmptyString(item["type"])) != "item_reference" {
+			continue
+		}
+		if id := strings.TrimSpace(firstNonEmptyString(item["id"])); strings.HasPrefix(id, "call_") {
+			keys[id] = struct{}{}
+		}
+	}
+	return keys
+}
+
+// codexToolCallFilterCallID returns the call_id filterCodexInputWithOptions uses
+// for a tool call item: its call_id, or its id when call_id is blank.
+func codexToolCallFilterCallID(item map[string]any) string {
+	if callID, ok := item["call_id"].(string); ok && strings.TrimSpace(callID) != "" {
+		return callID
+	}
+	if id, ok := item["id"].(string); ok && strings.TrimSpace(id) != "" {
+		return id
+	}
+	return ""
+}
+
+// codexInputRealItemIDs returns the ids of non-reference input items. An
+// item_reference whose id equals one of these points at a real item and must
+// not be rewritten.
+func codexInputRealItemIDs(input []any) map[string]struct{} {
+	ids := make(map[string]struct{})
+	for _, rawItem := range input {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemType := strings.TrimSpace(firstNonEmptyString(item["type"]))
+		if itemType == "item_reference" {
+			continue
+		}
+		if id := strings.TrimSpace(firstNonEmptyString(item["id"])); id != "" && !shouldStripOpenAIResponsesInputItemID(itemType, id) {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids
+}
+
 func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []any {
 	filtered := make([]any, 0, len(input))
+	refMappings := codexItemReferenceIDMappings(input, opts.PreserveCallIDs)
+	realItemIDs := codexInputRealItemIDs(input)
 	for _, item := range input {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -1276,13 +1389,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		// 仅修正真正的 tool/function call 标识，避免误改普通 message/reasoning id；
 		// 若 item_reference 指向 legacy call_* 标识，则仅修正该引用本身。
 		fixCallIDPrefix := func(id string) string {
-			if opts.PreserveCallIDs {
-				if len(id) <= codexCallIDMaxLength {
-					return id
-				}
-				return compactCodexCallID(id)
-			}
-			return normalizeCodexCallID(id)
+			return normalizeCodexFilterCallID(typ, id, opts.PreserveCallIDs)
 		}
 
 		if typ == "item_reference" {
@@ -1293,8 +1400,8 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 			for key, value := range m {
 				newItem[key] = value
 			}
-			if id, ok := newItem["id"].(string); ok && strings.HasPrefix(id, "call_") {
-				newItem["id"] = fixCallIDPrefix(id)
+			if id, ok := newItem["id"].(string); ok && strings.HasPrefix(strings.TrimSpace(id), "call_") {
+				newItem["id"] = resolveCodexItemReferenceID(id, realItemIDs, refMappings)
 			}
 			filtered = append(filtered, newItem)
 			continue
@@ -1315,13 +1422,11 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 
 		if isCodexToolCallItemType(typ) {
-			callID, ok := m["call_id"].(string)
-			if !ok || strings.TrimSpace(callID) == "" {
-				if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
-					callID = id
-					ensureCopy()
-					newItem["call_id"] = callID
-				}
+			callID, _ := m["call_id"].(string)
+			if resolved := codexToolCallFilterCallID(m); resolved != "" && resolved != callID {
+				callID = resolved
+				ensureCopy()
+				newItem["call_id"] = callID
 			}
 
 			if callID != "" {
@@ -1355,6 +1460,9 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 
 		if !opts.PreserveReferences {
+			ensureCopy()
+			delete(newItem, "id")
+		} else if id, ok := m["id"].(string); ok && shouldStripOpenAIResponsesInputItemID(typ, id) {
 			ensureCopy()
 			delete(newItem, "id")
 		}
