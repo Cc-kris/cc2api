@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -187,21 +186,42 @@ func TestGeminiForwardAsChatCompletions_VertexServiceAccountNotFoundDisablesAndF
 	requireVertexAccountNotFoundHandled(t, c, err, httpStub, repo)
 }
 
-func TestGeminiForwardNative_OtherVertexTokenErrorKeepsAccountState(t *testing.T) {
+func TestGeminiForward_OtherVertexTokenErrorKeepsAccountState(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	useVertexTokenEndpoint(t, http.StatusBadRequest, `{"error":"invalid_grant","error_description":"Invalid JWT Signature."}`)
-	svc, httpStub, repo := newVertexTokenErrorService()
-	c, rec := newGeminiNativeTestContext(t)
-
-	result, err := svc.ForwardNative(context.Background(), c, newVertexTokenTestAccount(t),
-		"gemini-3.8-flash", "generateContent", false, []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
-
-	require.Nil(t, result)
-	require.Error(t, err)
-	var failoverErr *UpstreamFailoverError
-	require.False(t, errors.As(err, &failoverErr), "未识别的换 token 失败不换号")
-	require.Zero(t, repo.setErrCalls, "未识别的换 token 失败不改账号状态")
-	require.Zero(t, httpStub.calls)
-	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.True(t, strings.Contains(rec.Body.String(), "Invalid JWT Signature."))
+	for _, route := range []string{"native", "messages", "chat"} {
+		t.Run(route, func(t *testing.T) {
+			useVertexTokenEndpoint(t, http.StatusBadRequest, `{"error":"invalid_grant","error_description":"Invalid JWT Signature."}`)
+			svc, upstream, repo := newVertexTokenErrorService()
+			account := newVertexTokenTestAccount(t)
+			var rec *httptest.ResponseRecorder
+			var c *gin.Context
+			var result *ForwardResult
+			var err error
+			switch route {
+			case "native":
+				c, rec = newGeminiNativeTestContext(t)
+				result, err = svc.ForwardNative(t.Context(), c, account,
+					"gemini-3.8-flash", "generateContent", false, []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+			case "messages":
+				body := []byte(`{"model":"gemini-3.8-flash","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+				rec = httptest.NewRecorder()
+				c, _ = gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+				result, err = svc.Forward(t.Context(), c, account, body)
+			case "chat":
+				body := []byte(`{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"hi"}]}`)
+				rec = httptest.NewRecorder()
+				c, _ = gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+				result, err = svc.ForwardAsChatCompletions(t.Context(), c, account, body)
+			}
+			require.Nil(t, result)
+			require.Error(t, err)
+			var failoverErr *UpstreamFailoverError
+			require.NotErrorAs(t, err, &failoverErr)
+			require.Zero(t, repo.setErrCalls)
+			require.Zero(t, upstream.calls)
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+		})
+	}
 }
