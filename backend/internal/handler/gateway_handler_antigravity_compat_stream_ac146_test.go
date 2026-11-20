@@ -143,3 +143,36 @@ func TestV06AC146AntigravityCompatImageInputBoundary(t *testing.T) {
 	_, billingCalls := h.billing.snapshot()
 	require.Equal(t, 1, billingCalls, "image request must bill exactly once")
 }
+
+func TestV06AC146AntigravityCompatResponsesImageInputBoundary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const dataURL = "data:image/png;base64,aVZCT1J3MEtHZ29BQUFBTlNVaEVVZ0FBQUFFQUFBQUJDQVlBQUFBZjhPbkFBQUFBQ2tsRVFWUjQydw=="
+	const imageRequest = `{"model":"` + ac146StreamModel + `","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"describe"},{"type":"input_image","image_url":"` + dataURL + `"}]}]}`
+
+	w, h, upstream := ac146StreamServe(t, "/v1/responses", (*GatewayHandler).Responses,
+		[]streamBillingUpstreamStep{{body: ac146StreamTextChunk + ac146StreamFinalChunk}}, imageRequest)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, []string{"/v1internal:streamGenerateContent"}, upstream.paths)
+
+	// Responses input_image 必须转换为 Gemini inlineData，base64 载荷与客户端一致，
+	// 客户端的 input_image 与 data URL 形式都不得原样透传到上游。
+	require.Len(t, h.upstream.requests, 1)
+	upstreamBody := string(h.upstream.requests[0].body)
+	require.Contains(t, upstreamBody, `"inlineData"`)
+	require.Contains(t, upstreamBody, `"mimeType":"image/png"`)
+	require.Contains(t, upstreamBody, "aVZCT1J3MEtHZ29BQUFBTlNVaEVVZ0FBQUFFQUFBQUJDQVlBQUFBZjhPbkFBQUFBQ2tsRVFWUjQydw==")
+	require.NotContains(t, upstreamBody, "input_image")
+	require.NotContains(t, upstreamBody, "data:image/png;base64")
+
+	blocks := requireExactSSEFrames(t, w.Body.String())
+	for i, block := range blocks {
+		lines := strings.Split(block, "\n")
+		require.Len(t, lines, 2, "block %d must be exactly event and data lines: %q", i, block)
+		require.True(t, strings.HasPrefix(lines[0], "event: "), "block %d must start with event:", i)
+		require.True(t, strings.HasPrefix(lines[1], "data: "), "block %d must carry data:", i)
+	}
+	require.Contains(t, w.Body.String(), "event: response.completed")
+	_, billingCalls := h.billing.snapshot()
+	require.Equal(t, 1, billingCalls, "responses image request must bill exactly once")
+}
