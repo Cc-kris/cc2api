@@ -14,7 +14,8 @@ vi.mock('@/api/admin/groups', () => ({
 
 // platformColors 由平台清单 worker 改为读清单；这里只验证弹窗把 platformLabel
 // 的结果作为 i18n fallback 传入（无 i18n 键的平台也能显示名称）。
-vi.mock('@/utils/platformColors', () => ({
+vi.mock('@/utils/platformColors', async importOriginal => ({
+  ...await importOriginal<typeof import('@/utils/platformColors')>(),
   platformLabel: (p: string) => `catalog-label-${p}`,
 }))
 
