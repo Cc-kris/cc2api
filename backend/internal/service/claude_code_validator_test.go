@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/stretchr/testify/require"
 )
@@ -605,4 +606,19 @@ func TestClaudeCodeValidator_MaxTokensOneProbeStillRequiresClaudeCodeUA(t *testi
 	req.Header.Set("User-Agent", "python-requests/2.32")
 
 	require.False(t, validator.Validate(req, map[string]any{"model": "claude-sonnet-4-5", "max_tokens": 1}))
+}
+
+// The probe must pass with the User-Agent this gateway actually emits upstream,
+// and must still be rejected when that same UA is replaced by a non-CLI client.
+func TestClaudeCodeValidator_MaxTokensOneProbeWithDefaultCLIUserAgent(t *testing.T) {
+	validator := NewClaudeCodeValidator()
+	body := map[string]any{"model": "claude-sonnet-4-5", "max_tokens": 1}
+
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil)
+	req.Header.Set("User-Agent", claude.DefaultUserAgent())
+	require.True(t, validator.Validate(req, body))
+
+	req = httptest.NewRequest(http.MethodPost, "http://example.com/v1/messages", nil)
+	req.Header.Set("User-Agent", "python-requests/2.32")
+	require.False(t, validator.Validate(req, body))
 }

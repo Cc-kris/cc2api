@@ -58,6 +58,8 @@ func budgetRetryJSONResponse(status int, body string) *http.Response {
 func TestGatewayService_Forward_BudgetRetryRewritesMinimalMaxTokens(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const budgetError = `{"type":"error","error":{"type":"invalid_request_error","message":"thinking.budget_tokens must be >= 1024"}}`
+	const basetenReserveError = `{"type":"error","error":{"type":"invalid_request_error","message":"Error from provider (Console Go): Upstream request failed: [invalid_request_error] must be greater than 1024 to reserve tokens for a final answer when Baseten reasoning is enabled"}}`
+	basetenNearMatchError := strings.Replace(basetenReserveError, "greater than 1024", "greater than 2048", 1)
 	const okReply = `{"id":"msg_budget","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":3,"output_tokens":1}}`
 	// Synthetic request: max_tokens 1 with an explicit thinking budget. The retry must
 	// lift max_tokens to the rectifier floor and keep the message content unchanged.
@@ -72,6 +74,8 @@ func TestGatewayService_Forward_BudgetRetryRewritesMinimalMaxTokens(t *testing.T
 	}{
 		{name: "budget_error_with_rectifier_enabled_retries", rectifier: `{"enabled":true,"thinking_signature_enabled":true,"thinking_budget_enabled":true}`, errorBody: budgetError, wantCalls: 2, wantRetryBody: true},
 		{name: "budget_error_with_budget_switch_off_does_not_retry", rectifier: `{"enabled":true,"thinking_signature_enabled":true,"thinking_budget_enabled":false}`, errorBody: budgetError, wantCalls: 1},
+		{name: "baseten_exact_reserve_error_retries", rectifier: `{"enabled":true,"thinking_signature_enabled":true,"thinking_budget_enabled":true}`, errorBody: basetenReserveError, wantCalls: 2, wantRetryBody: true},
+		{name: "baseten_near_match_does_not_retry", rectifier: `{"enabled":true,"thinking_signature_enabled":true,"thinking_budget_enabled":true}`, errorBody: basetenNearMatchError, wantCalls: 1},
 		{name: "non_matching_error_does_not_retry", rectifier: `{"enabled":true,"thinking_signature_enabled":true,"thinking_budget_enabled":true}`, errorBody: `{"type":"error","error":{"type":"invalid_request_error","message":"reasoning quota exceeded: 1024 tokens"}}`, wantCalls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
