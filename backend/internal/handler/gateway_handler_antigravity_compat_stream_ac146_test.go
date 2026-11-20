@@ -27,12 +27,17 @@ const ac146StreamFinalChunk = `data: {"response":{"responseId":"stream-fixture",
 // ac146StreamServe 复用 AC146 handler 夹具的请求构造方式，返回响应记录器与上游桩。
 func ac146StreamServe(t *testing.T, path string, handle func(*GatewayHandler, *gin.Context), steps []streamBillingUpstreamStep, body string) (*httptest.ResponseRecorder, *streamBillingHarness, *ac146AntigravityUpstream) {
 	t.Helper()
+	return ac146ServeWithModelMapping(t, path, handle, steps, body, map[string]any{ac146StreamModel: ac146StreamModel})
+}
+
+func ac146ServeWithModelMapping(t *testing.T, path string, handle func(*GatewayHandler, *gin.Context), steps []streamBillingUpstreamStep, body string, modelMapping map[string]any) (*httptest.ResponseRecorder, *streamBillingHarness, *ac146AntigravityUpstream) {
+	t.Helper()
 	account := newStreamBillingAccount(1471, 0, 1)
 	account.Platform, account.Type = service.PlatformAntigravity, service.AccountTypeOAuth
 	account.Credentials = map[string]any{
 		"access_token":  "synthetic-ac146-access-token",
 		"project_id":    "fixture-project",
-		"model_mapping": map[string]any{ac146StreamModel: ac146StreamModel},
+		"model_mapping": modelMapping,
 	}
 	h := newStreamBillingHarness(t, false, []*service.Account{account}, map[int64][]streamBillingUpstreamStep{
 		account.ID: steps,
@@ -175,4 +180,45 @@ func TestV06AC146AntigravityCompatResponsesImageInputBoundary(t *testing.T) {
 	require.Contains(t, w.Body.String(), "event: response.completed")
 	_, billingCalls := h.billing.snapshot()
 	require.Equal(t, 1, billingCalls, "responses image request must bill exactly once")
+}
+
+func TestV06AC146AntigravityCompatResponsesUsesMappedReasoningPolicy(t *testing.T) {
+	// All cases send the same client model and sampling values. Only the account's
+	// mapping and the presence of mixed declarations change between cases.
+	const clientModel = "gemini-2.5-flash"
+	const request = `{"model":"` + clientModel + `","input":"hello","max_output_tokens":512,"temperature":0.25,"top_p":0.75`
+	const mixedTools = `,"tools":[{"type":"function","name":"fixture_function","parameters":{"type":"object","properties":{}}},{"type":"web_search"}]`
+	for _, tc := range []struct {
+		name, mappedModel, tools, wantGeneration string
+	}{
+		{"reasoning_without_tools", ac146StreamModel, "", `{"maxOutputTokens":512}`},
+		{"reasoning_with_mixed_tools", ac146StreamModel, mixedTools, `{"maxOutputTokens":512}`},
+		{"ordinary_model_retains_sampling", clientModel, "", `{"maxOutputTokens":512,"temperature":0.25,"topP":0.75}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The upstream returns only a text completion; it never executes a tool.
+			steps := []streamBillingUpstreamStep{{body: ac146StreamFinalChunk}}
+			w, h, upstream := ac146ServeWithModelMapping(t, "/v1/responses", (*GatewayHandler).Responses, steps,
+				request+tc.tools+"}", map[string]any{clientModel: tc.mappedModel})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Equal(t, "lo", gjson.GetBytes(w.Body.Bytes(), "output.0.content.0.text").String())
+			require.Equal(t, []string{"/v1internal:streamGenerateContent"}, upstream.paths)
+			require.Len(t, h.upstream.requests, 1)
+			wire := gjson.ParseBytes(h.upstream.requests[0].body)
+			require.Equal(t, tc.mappedModel, wire.Get("model").String())
+			require.JSONEq(t, tc.wantGeneration, wire.Get("request.generationConfig").Raw)
+
+			toolConfig := wire.Get("request.toolConfig")
+			tools := wire.Get("request.tools")
+			if tc.tools == "" {
+				require.False(t, toolConfig.Exists(), "must omit toolConfig rather than send an empty object")
+				require.False(t, tools.Exists())
+				return
+			}
+			require.Equal(t, gjson.True, toolConfig.Get("includeServerSideToolInvocations").Type)
+			require.Len(t, tools.Array(), 2)
+			require.Equal(t, "fixture_function", tools.Get("0.functionDeclarations.0.name").String())
+			require.True(t, tools.Get("1.googleSearch").IsObject())
+		})
+	}
 }
