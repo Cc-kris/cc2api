@@ -34,6 +34,7 @@ func TestCNProbeURLPolicy(t *testing.T) {
 		{"insecure enabled", "http://quota.example.test/probe", false, false, true, true},
 		{"relative rejected", "/probe", false, false, true, false},
 		{"credentials rejected", "https://sentinel-user:sentinel-pass@quota.example.test/probe", true, false, false, false},
+		{"credentials rejected format-only", "https://sentinel-user:sentinel-pass@quota.example.test/probe", false, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg.Security.URLAllowlist.Enabled = tc.allowlist
