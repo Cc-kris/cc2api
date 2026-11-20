@@ -20,6 +20,11 @@ import (
 
 func newOpenAINoAccountTestHandler(t *testing.T, accounts []service.Account, upstream service.HTTPUpstream) *OpenAIGatewayHandler {
 	t.Helper()
+	return newOpenAINoAccountTestHandlerWithCache(t, accounts, upstream, nil)
+}
+
+func newOpenAINoAccountTestHandlerWithCache(t *testing.T, accounts []service.Account, upstream service.HTTPUpstream, cache service.GatewayCache) *OpenAIGatewayHandler {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
@@ -34,7 +39,7 @@ func newOpenAINoAccountTestHandler(t *testing.T, accounts []service.Account, ups
 	}
 	gatewaySvc := service.NewOpenAIGatewayService(
 		&openAIWSSilentRetryAccountRepoStub{accounts: accounts},
-		nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+		nil, nil, nil, nil, nil, cache, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billingCacheSvc, upstream,
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 	)
