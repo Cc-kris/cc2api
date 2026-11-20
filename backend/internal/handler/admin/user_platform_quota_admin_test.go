@@ -433,9 +433,11 @@ func TestUpdateUserPlatformQuotas_AllUnlimitedClearsRows(t *testing.T) {
 	}
 	// Clearing every limit must still invalidate cache for all allowed platforms,
 	// otherwise the previously cached limits remain enforced until expiry.
-	if len(cache.deleteCalls) != len(service.AllowedQuotaPlatforms) {
-		t.Errorf("expected %d cache delete calls on clear, got %d", len(service.AllowedQuotaPlatforms), len(cache.deleteCalls))
+	var wantDeletes []deleteCall
+	for _, platform := range service.AllowedQuotaPlatforms {
+		wantDeletes = append(wantDeletes, deleteCall{userID: 42, platform: platform})
 	}
+	require.ElementsMatch(t, wantDeletes, cache.deleteCalls)
 
 	repo = &upsertCapturingQuotaRepo{}
 	h = buildTestHandler(repo, &billingCacheStub{})
