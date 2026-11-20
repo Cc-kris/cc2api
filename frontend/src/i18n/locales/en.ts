@@ -2490,6 +2490,19 @@ export default {
         finalPricePreview: 'Final per-image price preview',
         notConfigured: 'Not configured'
       },
+      modelsList: {
+        title: 'Custom {endpoint} Model List',
+        hint: 'Only changes the {endpoint} response. Whitelist model calls and account routing are unchanged.',
+        loading: 'Loading model list...',
+        empty: 'No displayable models',
+        selectedSummary: 'Selected {selected} / {total}',
+        selectAll: 'Select all',
+        invertSelection: 'Invert',
+        enableLabel: 'Enable custom model list',
+        selectModel: 'Include {model} in model list',
+        moveUp: 'Move {model} up',
+        moveDown: 'Move {model} down'
+      },
       searchPricing: {
         label: 'Grok search price (USD per 1,000 searches)',
         hint: 'Leave blank to use the default of $5 per 1,000 searches. Enter 0 to make searches free.',

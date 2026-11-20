@@ -560,9 +560,16 @@ export interface Group {
   updated_at: string
 }
 
+export interface ModelsListConfig {
+  enabled: boolean
+  models: string[]
+}
+
 export interface AdminGroup extends Group {
   // 任意错误换号（分组级，默认开启）
   failover_on_any_error?: boolean
+  // 自定义 /v1/models 列表（默认关闭）
+  models_list_config?: ModelsListConfig
   // 模型路由配置（仅管理员可见，内部信息）
   model_routing: Record<string, number[]> | null
   model_routing_enabled: boolean
@@ -692,6 +699,7 @@ export interface CreateGroupRequest {
   require_oauth_only?: boolean
   require_privacy_set?: boolean
   failover_on_any_error?: boolean
+  models_list_config?: ModelsListConfig
   // 从指定分组复制账号
 	copy_accounts_from_group_ids?: number[]
 	long_context_pricing_enabled?: boolean
@@ -731,6 +739,7 @@ export interface UpdateGroupRequest {
   require_oauth_only?: boolean
   require_privacy_set?: boolean
   failover_on_any_error?: boolean
+  models_list_config?: ModelsListConfig
 	copy_accounts_from_group_ids?: number[]
 	long_context_pricing_enabled?: boolean
 	model_pricing?: Record<string, GroupModelPricing>

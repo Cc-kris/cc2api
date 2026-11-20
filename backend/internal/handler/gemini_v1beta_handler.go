@@ -52,6 +52,11 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		platform = forcePlatform
 	}
 	visibility := h.geminiModelVisibility(c, apiKey, platform)
+	// A custom list replaces the native catalog, but forced Antigravity keeps its own catalog.
+	if forcePlatform != service.PlatformAntigravity && apiKey.Group != nil && apiKey.Group.CustomModelsListEnabled() {
+		c.JSON(http.StatusOK, geminiCustomModelsList(apiKey.Group.ModelsListConfig.Models, visibility))
+		return
+	}
 	if visibility.configured && !visibility.hasWildcard() {
 		c.JSON(http.StatusOK, visibility.finiteList())
 		return
@@ -189,6 +194,19 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 	}
 	visibility := h.geminiModelVisibility(c, apiKey, platform)
 	if !visibility.allows(modelName) {
+		googleError(c, http.StatusNotFound, "Model is not available in this group")
+		return
+	}
+	// V06-R75: with a custom native list, the single model comes from that same
+	// final list. Forced Antigravity keeps its own catalog.
+	if forcePlatform != service.PlatformAntigravity && apiKey.Group != nil && apiKey.Group.CustomModelsListEnabled() {
+		want := strings.TrimPrefix(modelName, "models/")
+		for _, model := range geminiCustomModelsList(apiKey.Group.ModelsListConfig.Models, visibility).Models {
+			if strings.TrimPrefix(model.Name, "models/") == want {
+				c.JSON(http.StatusOK, model)
+				return
+			}
+		}
 		googleError(c, http.StatusNotFound, "Model is not available in this group")
 		return
 	}

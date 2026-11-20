@@ -1093,6 +1093,19 @@ func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 	// Get available models from account configurations for the selected group platform.
 	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
 
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.CustomModelsListEnabled() {
+		fallback := defaultModelIDsForPlatform(platform)
+		visible := availableModels
+		// V06-R75: an Anthropic group with an OAuth account lists the default
+		// Claude and Antigravity models together with the mapped ones.
+		if platform == service.PlatformAnthropic && h.gatewayService.HasSchedulableOAuthAccount(c.Request.Context(), groupID, platform) {
+			visible = unionModelIDs(availableModels, defaultModelIDsForPlatform(service.PlatformAnthropic), defaultModelIDsForPlatform(service.PlatformAntigravity))
+		}
+		selected := filterModelsByCustomList(visible, fallback, apiKey.Group.ModelsListConfig.Models)
+		writeCustomCatalog(c, platform, selected, modelID)
+		return
+	}
+
 	if platform == service.PlatformGrok {
 		if len(availableModels) == 0 {
 			availableModels = xai.DefaultModelIDs()
@@ -1141,6 +1154,80 @@ func writeCatalogModels[T any](c *gin.Context, models []T, modelID string, idOf 
 		}
 	}
 	c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "model_not_found", "param": "model", "message": "model is not available"}})
+}
+
+// writeCustomCatalog writes the custom selection in its configured order. Each
+// selected ID takes its typed catalog object (Grok reasoning, OpenAI created and
+// owned_by, and so on). IDs outside the typed catalog get a minimal object.
+// A nil selection is never passed here, so a retired-empty result stays an empty list.
+func writeCustomCatalog(c *gin.Context, platform string, selected []string, modelID string) {
+	switch platform {
+	case service.PlatformGrok:
+		writeGrokModels(c, selected, modelID)
+	case service.PlatformOpenAI:
+		byID := make(map[string]openai.Model, len(openai.DefaultModels))
+		for _, m := range openai.DefaultModels {
+			byID[m.ID] = m
+		}
+		models := make([]openai.Model, 0, len(selected))
+		for _, id := range selected {
+			m, ok := byID[id]
+			if !ok {
+				m = openai.Model{ID: id, Object: "model", OwnedBy: "openai", Type: "model", DisplayName: id}
+			}
+			models = append(models, m)
+		}
+		writeCatalogModels(c, models, modelID, func(m openai.Model) string { return m.ID })
+	case service.PlatformGemini:
+		byID := make(map[string]geminicli.Model, len(geminicli.DefaultModels))
+		for _, m := range geminicli.DefaultModels {
+			byID[m.ID] = m
+		}
+		models := make([]geminicli.Model, 0, len(selected))
+		for _, id := range selected {
+			m, ok := byID[id]
+			if !ok {
+				m = geminicli.Model{ID: id, Type: "model", DisplayName: id}
+			}
+			models = append(models, m)
+		}
+		writeCatalogModels(c, models, modelID, func(m geminicli.Model) string { return m.ID })
+	default:
+		byID := make(map[string]claude.Model, len(claude.DefaultModels))
+		for _, m := range claude.DefaultModels {
+			byID[m.ID] = m
+		}
+		models := make([]claude.Model, 0, len(selected))
+		for _, id := range selected {
+			m, ok := byID[id]
+			if !ok {
+				m = claude.Model{ID: id, Type: "model", DisplayName: id, CreatedAt: "2024-01-01T00:00:00Z"}
+			}
+			models = append(models, m)
+		}
+		writeCatalogModels(c, models, modelID, func(m claude.Model) string { return m.ID })
+	}
+}
+
+// unionModelIDs returns the trimmed, de-duplicated IDs of all lists in order.
+// It is never nil.
+func unionModelIDs(lists ...[]string) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, list := range lists {
+		for _, id := range list {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 type grokReasoningEffortOption struct {

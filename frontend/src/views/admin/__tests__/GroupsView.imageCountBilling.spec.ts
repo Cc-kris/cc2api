@@ -16,6 +16,7 @@ vi.mock('@/api/admin', () => ({
       getAll: vi.fn().mockResolvedValue([]),
       getUsageSummary: vi.fn().mockResolvedValue([]),
       getCapacitySummary: vi.fn().mockResolvedValue([]),
+      getModelsListCandidates: vi.fn().mockResolvedValue([]),
       update,
       create,
     },

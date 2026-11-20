@@ -2575,6 +2575,19 @@ export default {
         finalPricePreview: '最终单张价格预览',
         notConfigured: '未配置'
       },
+      modelsList: {
+        title: '自定义 {endpoint} 模型列表',
+        hint: '仅影响 {endpoint} 展示结果，不影响白名单模型调用和账号调度。',
+        loading: '正在加载模型列表...',
+        empty: '暂无可展示模型',
+        selectedSummary: '已选 {selected} / {total}',
+        selectAll: '全选',
+        invertSelection: '反选',
+        enableLabel: '启用自定义模型列表',
+        selectModel: '将 {model} 加入模型列表',
+        moveUp: '将 {model} 上移',
+        moveDown: '将 {model} 下移'
+      },
       searchPricing: {
         label: 'Grok 搜索价格（美元／千次）',
         hint: '留空使用默认价：每千次 5 美元。填写 0 表示免费。',

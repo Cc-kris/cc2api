@@ -11081,6 +11081,27 @@ func (s *GatewayService) validateUpstreamBaseURL(raw string) (string, error) {
 
 // GetAvailableModels returns the list of models available for a group
 // It aggregates model_mapping keys from all schedulable accounts in the group
+// HasSchedulableOAuthAccount reports whether a schedulable OAuth account of the
+// given platform serves the group (or any group when groupID is nil).
+func (s *GatewayService) HasSchedulableOAuthAccount(ctx context.Context, groupID *int64, platform string) bool {
+	var accounts []Account
+	var err error
+	if groupID != nil {
+		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, *groupID)
+	} else {
+		accounts, err = s.accountRepo.ListSchedulable(ctx)
+	}
+	if err != nil {
+		return false
+	}
+	for i := range accounts {
+		if accounts[i].Platform == platform && accounts[i].Type == AccountTypeOAuth {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
 	cacheKey := modelsListCacheKey(groupID, platform)
 	if s.modelsListCache != nil {
