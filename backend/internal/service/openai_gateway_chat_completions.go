@@ -98,6 +98,34 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
 }
 
+// oauthChatHasUnsupportedSystemContent guards the OpenAI OAuth bridge against
+// silently dropping system content it cannot carry into Responses.
+func oauthChatHasUnsupportedSystemContent(messages []apicompat.ChatMessage) bool {
+	for _, m := range messages {
+		if m.Role != "system" || len(m.Content) == 0 {
+			continue
+		}
+		var text string
+		if json.Unmarshal(m.Content, &text) == nil {
+			continue
+		}
+		var parts []apicompat.ChatContentPart
+		if json.Unmarshal(m.Content, &parts) != nil {
+			return true
+		}
+		for _, part := range parts {
+			switch part.Type {
+			case "text", "image_url", "file":
+			default:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var errOpenAIOAuthChatUnsupportedSystemContent = errors.New("unsupported system message content for OpenAI OAuth chat completions")
+
 func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	ctx context.Context,
 	c *gin.Context,
@@ -164,6 +192,14 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
+	if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth && !isResponsesShape && oauthChatHasUnsupportedSystemContent(chatReq.Messages) {
+		writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{"error": gin.H{
+			"type":    "invalid_request_error",
+			"message": errOpenAIOAuthChatUnsupportedSystemContent.Error(),
+			"param":   "messages",
+		}})
+		return nil, errOpenAIOAuthChatUnsupportedSystemContent
+	}
 
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
 	compatPromptCacheInjected := false
