@@ -574,6 +574,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	request.Model = upstreamModel
+	normalizeGLM53AnthropicRequest(&request, upstreamModel)
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
@@ -630,6 +631,47 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 		return s.forwardNativeAnthropicStream(resp, c, originalModel, billingModel, upstreamModel, startTime)
 	}
 	return s.forwardNativeAnthropicJSON(resp, c, originalModel, billingModel, upstreamModel, startTime)
+}
+
+// isGLM53Model reports whether the upstream model is GLM-5.3.
+func isGLM53Model(model string) bool {
+	return strings.EqualFold(strings.TrimSpace(model), "glm-5.3")
+}
+
+// normalizeGLM53AnthropicRequest maps the explicit client effort onto the
+// GLM-5.3 Anthropic scale (low, high, max) and enables thinking. Requests with
+// no effort or thinking preference are left unchanged.
+func normalizeGLM53AnthropicRequest(req *apicompat.AnthropicRequest, upstreamModel string) bool {
+	if req == nil || !isGLM53Model(upstreamModel) {
+		return false
+	}
+	raw := ""
+	if req.OutputConfig != nil {
+		raw = req.OutputConfig.Effort
+	}
+	if strings.TrimSpace(raw) == "" && req.Thinking != nil {
+		raw = req.Thinking.Type
+	}
+	var effort string
+	switch strings.NewReplacer("-", "", "_", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(raw))) {
+	case "disabled", "off", "none", "minimal", "low":
+		effort = "low"
+	case "enabled", "adaptive", "medium", "high":
+		effort = "high"
+	case "xhigh", "max", "ultra":
+		effort = "max"
+	default:
+		return false
+	}
+	if req.Thinking == nil {
+		req.Thinking = &apicompat.AnthropicThinking{}
+	}
+	req.Thinking.Type = "enabled"
+	if req.OutputConfig == nil {
+		req.OutputConfig = &apicompat.AnthropicOutputConfig{}
+	}
+	req.OutputConfig.Effort = effort
+	return true
 }
 
 func (s *OpenAIGatewayService) forwardNativeAnthropicJSON(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
