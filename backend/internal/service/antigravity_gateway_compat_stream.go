@@ -188,10 +188,10 @@ func (s *antigravityCompatStreamSession) consumeClaudeData(eventType, payload st
 		event.Type = eventType
 	}
 	if event.Usage != nil {
-		mergeAnthropicUsage(s.usage, *event.Usage)
+		mergeAnthropicUsageLegacy(s.usage, *event.Usage)
 	}
 	if event.Message != nil {
-		mergeAnthropicUsage(s.usage, event.Message.Usage)
+		mergeAnthropicUsageLegacy(s.usage, event.Message.Usage)
 	}
 	s.emitOrBuffer(event)
 }

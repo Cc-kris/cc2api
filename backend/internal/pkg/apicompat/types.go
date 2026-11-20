@@ -193,6 +193,21 @@ type AnthropicUsage struct {
 	OutputTokens             int `json:"output_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+
+	// OpenAI-style aliases that some Anthropic-compatible upstreams emit.
+	// PromptTokens is an inclusive total (cached tokens included); the
+	// cache-hit/miss fields split it. Pointer fields distinguish "absent"
+	// from an explicit zero.
+	PromptTokens          int                           `json:"prompt_tokens,omitempty"`
+	CachedTokens          int                           `json:"cached_tokens,omitempty"`
+	PromptTokensDetails   *AnthropicPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	PromptCacheHitTokens  *int                          `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheMissTokens *int                          `json:"prompt_cache_miss_tokens,omitempty"`
+}
+
+// AnthropicPromptTokensDetails carries the OpenAI-style cached token count.
+type AnthropicPromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

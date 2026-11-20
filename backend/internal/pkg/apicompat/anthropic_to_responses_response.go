@@ -171,6 +171,12 @@ type AnthropicEventToResponsesState struct {
 	Created        int64
 	SequenceNumber int
 
+	// AliasUsage opts this stream into OpenAI-style usage alias reconciliation
+	// and saturating totals. It is false by default, which keeps the pre-alias
+	// positive-only merge for every caller that does not set it (Antigravity,
+	// Gemini). Only the Anthropic upstream Chat and Responses handlers set it.
+	AliasUsage bool
+
 	// CreatedSent tracks whether response.created has been emitted.
 	CreatedSent bool
 	// CompletedSent tracks whether the terminal event has been emitted.
@@ -290,15 +296,7 @@ func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEven
 		if state.Model == "" {
 			state.Model = evt.Message.Model
 		}
-		if evt.Message.Usage.InputTokens > 0 {
-			state.InputTokens = evt.Message.Usage.InputTokens
-		}
-		if evt.Message.Usage.CacheReadInputTokens > 0 {
-			state.CacheReadInputTokens = evt.Message.Usage.CacheReadInputTokens
-		}
-		if evt.Message.Usage.CacheCreationInputTokens > 0 {
-			state.CacheCreationInputTokens = evt.Message.Usage.CacheCreationInputTokens
-		}
+		state.applyAnthropicUsagePatch(evt.Message.Usage)
 	}
 
 	if state.CreatedSent {
@@ -515,16 +513,10 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 
 func anthToResHandleMessageDelta(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	if evt.Usage != nil {
-		state.OutputTokens = evt.Usage.OutputTokens
-		if evt.Usage.InputTokens > 0 {
-			state.InputTokens = evt.Usage.InputTokens
+		if !state.AliasUsage {
+			state.OutputTokens = evt.Usage.OutputTokens
 		}
-		if evt.Usage.CacheReadInputTokens > 0 {
-			state.CacheReadInputTokens = evt.Usage.CacheReadInputTokens
-		}
-		if evt.Usage.CacheCreationInputTokens > 0 {
-			state.CacheCreationInputTokens = evt.Usage.CacheCreationInputTokens
-		}
+		state.applyAnthropicUsagePatch(*evt.Usage)
 	}
 	if evt.Delta != nil && evt.Delta.StopReason != "" {
 		state.StopReason = evt.Delta.StopReason
@@ -648,11 +640,11 @@ func makeResponsesCompletedEvent(
 
 	// Anthropic's input_tokens excludes cache_read/cache_creation; add them
 	// back to match OpenAI Responses semantics where input_tokens is the total.
-	totalInputTokens := state.InputTokens + state.CacheReadInputTokens + state.CacheCreationInputTokens
+	totalInputTokens := addTokens(state.AliasUsage, addTokens(state.AliasUsage, state.InputTokens, state.CacheReadInputTokens), state.CacheCreationInputTokens)
 	usage := &ResponsesUsage{
 		InputTokens:              totalInputTokens,
 		OutputTokens:             state.OutputTokens,
-		TotalTokens:              totalInputTokens + state.OutputTokens,
+		TotalTokens:              addTokens(state.AliasUsage, totalInputTokens, state.OutputTokens),
 		CacheCreationInputTokens: state.CacheCreationInputTokens,
 	}
 	if state.CacheReadInputTokens > 0 {

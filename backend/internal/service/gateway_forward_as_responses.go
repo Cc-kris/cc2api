@@ -291,7 +291,29 @@ func ExtractResponsesReasoningEffortFromBody(body []byte) *string {
 	return &normalized
 }
 
+// mergeAnthropicUsage folds one Anthropic usage patch into dst. The presence
+// rules live in apicompat.ReconcileAnthropicUsage, shared with the wire usage
+// so billing and the client-visible usage agree.
 func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
+	if dst == nil {
+		return
+	}
+	merged := apicompat.ReconcileAnthropicUsage(apicompat.AnthropicUsage{
+		InputTokens:              dst.InputTokens,
+		OutputTokens:             dst.OutputTokens,
+		CacheReadInputTokens:     dst.CacheReadInputTokens,
+		CacheCreationInputTokens: dst.CacheCreationInputTokens,
+	}, src)
+	dst.InputTokens = merged.InputTokens
+	dst.OutputTokens = merged.OutputTokens
+	dst.CacheReadInputTokens = merged.CacheReadInputTokens
+	dst.CacheCreationInputTokens = merged.CacheCreationInputTokens
+}
+
+// mergeAnthropicUsageLegacy is the pre-alias merge. It only takes positive
+// Anthropic fields and ignores OpenAI-style aliases. Antigravity keeps it so
+// that its usage accounting does not change with the shared merger.
+func mergeAnthropicUsageLegacy(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 	if dst == nil {
 		return
 	}
@@ -416,14 +438,12 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		return nil, fmt.Errorf("upstream stream ended without response")
 	}
 
-	// Update usage from accumulated delta
-	if usage.InputTokens > 0 || usage.OutputTokens > 0 {
-		finalResp.Usage = apicompat.AnthropicUsage{
-			InputTokens:              usage.InputTokens,
-			OutputTokens:             usage.OutputTokens,
-			CacheCreationInputTokens: usage.CacheCreationInputTokens,
-			CacheReadInputTokens:     usage.CacheReadInputTokens,
-		}
+	// Use the reconciled buckets even for cache-only or authoritative zero usage.
+	finalResp.Usage = apicompat.AnthropicUsage{
+		InputTokens:              usage.InputTokens,
+		OutputTokens:             usage.OutputTokens,
+		CacheCreationInputTokens: usage.CacheCreationInputTokens,
+		CacheReadInputTokens:     usage.CacheReadInputTokens,
 	}
 
 	// Convert to Responses format
@@ -478,6 +498,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	c.Writer.WriteHeader(http.StatusOK)
 
 	state := apicompat.NewAnthropicEventToResponsesState()
+	state.AliasUsage = true
 	state.Model = originalModel
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	var usage ClaudeUsage
