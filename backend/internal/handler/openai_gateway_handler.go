@@ -164,6 +164,29 @@ func NewOpenAIGatewayHandler(
 	}
 }
 
+// normalizeOpenAIResponsesPromptAlias handles only the legacy string alias.
+// Native templates and unknown prompt shapes belong to upstream validation.
+func normalizeOpenAIResponsesPromptAlias(body []byte) ([]byte, error) {
+	if !gjson.GetBytes(body, "prompt").Exists() {
+		return body, nil
+	}
+	// Keep unrelated JSON values lossless and use the same effective field
+	// values as the ordinary request decoder (including repeated keys).
+	var request map[string]json.RawMessage
+	if err := json.Unmarshal(body, &request); err != nil {
+		return body, err
+	}
+	prompt := bytes.TrimSpace(request["prompt"])
+	if len(prompt) == 0 || prompt[0] != '"' {
+		return body, nil
+	}
+	if input := bytes.TrimSpace(request["input"]); len(input) == 0 || bytes.Equal(input, []byte("null")) {
+		request["input"] = prompt
+	}
+	delete(request, "prompt")
+	return json.Marshal(request)
+}
+
 // Responses handles OpenAI Responses API endpoint
 // POST /openai/v1/responses
 func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
@@ -321,6 +344,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
+
+	// Normalize before moderation so a legacy string receives the same checks
+	// as native input. The original session identity and compaction routing stay unchanged.
+	if requestPlatform == service.PlatformOpenAI && !compactionContext.Compact &&
+		strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
+		normalizedBody, promptErr := normalizeOpenAIResponsesPromptAlias(body)
+		if promptErr != nil {
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to normalize Responses prompt")
+			return
+		}
+		body = normalizedBody
+	}
 
 	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body); decision != nil && decision.Blocked {
 		h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
