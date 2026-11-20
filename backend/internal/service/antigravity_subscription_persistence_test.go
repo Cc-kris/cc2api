@@ -62,6 +62,22 @@ func TestAntigravityPaidSubscriptionPersistsAbnormalAndKeepsPaidRoute(t *testing
 	}
 }
 
+func TestAntigravityRefreshKeepsManualRefreshTokenUnlessNewTokenReturned(t *testing.T) {
+	var oauth AntigravityOAuthService
+	old := map[string]any{"access_token": "fixture-old-access", "refresh_token": "fixture-manual-refresh"}
+
+	// A refresh that returns no new refresh token must keep the stored one.
+	withoutNew := &AntigravityTokenInfo{AccessToken: "fixture-renewed-access"}
+	merged := MergeCredentials(old, oauth.BuildAccountCredentials(withoutNew))
+	require.Equal(t, "fixture-renewed-access", merged["access_token"])
+	require.Equal(t, "fixture-manual-refresh", merged["refresh_token"])
+
+	// A newly returned refresh token takes precedence over the stored one.
+	withNew := &AntigravityTokenInfo{AccessToken: "fixture-renewed-access", RefreshToken: "fixture-rotated-refresh"}
+	merged = MergeCredentials(old, oauth.BuildAccountCredentials(withNew))
+	require.Equal(t, "fixture-rotated-refresh", merged["refresh_token"])
+}
+
 func TestAntigravitySubscriptionCredentialsDistinguishNoObservationFromHealthy(t *testing.T) {
 	var oauth AntigravityOAuthService
 	old := map[string]any{"plan_type": "Pro", "subscription_status": "abnormal"}
