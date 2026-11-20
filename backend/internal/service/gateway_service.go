@@ -10955,11 +10955,19 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		accounts = filtered
 	}
 
-	// Collect unique models from all accounts
+	// Collect unique models from all accounts. A passthrough account accepts
+	// models without applying its stored mapping, so that mapping is not a
+	// source of public model IDs.
 	modelSet := make(map[string]struct{})
 	hasAnyMapping := false
+	openAIPassthrough := false
 
-	for _, acc := range accounts {
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.IsOpenAIPassthroughEnabled() {
+			openAIPassthrough = true
+			continue
+		}
 		mapping := acc.GetModelMapping()
 		if len(mapping) > 0 {
 			hasAnyMapping = true
@@ -10969,6 +10977,12 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		}
 	}
 
+	// A selected OpenAI group with a passthrough account uses the default
+	// catalog, even if another account has a mapping. For a cross-platform
+	// listing, keep mappings from the other accounts.
+	if platform == PlatformOpenAI && openAIPassthrough {
+		hasAnyMapping = false
+	}
 	// OpenAI 分组没有任何映射时，回落的默认列表也要去掉对本组已退役的模型（V02-T18，
 	// 上游 26aab6dc0）。过滤结果和默认列表不同才返回，空切片表示「过滤后为空」，调用方
 	// 不能再回落默认列表。这条结果不进缓存（cloneStringSlice 会把空切片变成 nil）。
