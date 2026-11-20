@@ -119,3 +119,40 @@ func TestGatewayHandlerResponses_ConversionErrorRejectedLocally(t *testing.T) {
 	require.Contains(t, rec.Body.String(), `"invalid_request"`)
 	require.Zero(t, h.upstream.callCount(705), "conversion errors must never reach upstream")
 }
+
+// AC149: a read error after the bridge committed output and observed usage
+// must end with one failure, without replay or a second billing attempt.
+func TestGatewayHandlerResponses_AC149CommittedUnexpectedEOFBillsObservedUsageOnce(t *testing.T) {
+	first := newStreamBillingAccount(711, 0, 1)
+	fallback := newStreamBillingAccount(712, 0, 2)
+	upstream := responsesContinuationAttemptSSE("msg_ac149", "partial", false) +
+		sseEvent("message_delta", `{"type":"message_delta","delta":{},"usage":{"output_tokens":300}}`)
+	h := newStreamBillingHarness(t, false, []*service.Account{first, fallback}, map[int64][]streamBillingUpstreamStep{
+		first.ID:    {{body: upstream, readErr: io.ErrUnexpectedEOF}},
+		fallback.ID: {{body: responsesContinuationAttemptSSE("msg_fallback", "must not replay", true)}},
+	})
+	t.Cleanup(h.cleanup)
+
+	rec := h.serveResponses(t)
+	wire := rec.Body.String()
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, wire, `"delta":"partial"`)
+	require.Equal(t, 1, strings.Count(wire, "event: response.failed\n"))
+	require.Contains(t, wire, `"code":"stream_read_error"`)
+	require.NotContains(t, wire, "response.completed")
+	require.NotContains(t, wire, "data: [DONE]")
+	require.Equal(t, 1, h.upstream.callCount(first.ID))
+	require.Zero(t, h.upstream.callCount(fallback.ID))
+
+	cmd := requireSingleBalanceCharge(t, h, 0.0075)
+	require.Equal(t, first.ID, cmd.AccountID)
+	require.Equal(t, 1000, cmd.InputTokens)
+	require.Equal(t, 300, cmd.OutputTokens)
+	_, calls := h.billing.snapshot()
+	require.Equal(t, 1, calls, "count Apply calls before the stub deduplicates them")
+	logs := h.usage.snapshot()
+	require.Len(t, logs, 1)
+	require.Equal(t, cmd.InputTokens, logs[0].InputTokens)
+	require.Equal(t, cmd.OutputTokens, logs[0].OutputTokens)
+	require.InDelta(t, cmd.BalanceCost, logs[0].ActualCost, 1e-12)
+}
