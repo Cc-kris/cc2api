@@ -27,6 +27,18 @@ func isOpenAIDeterministicClientError(statusCode int) bool {
 	return statusCode == http.StatusBadRequest
 }
 
+// hasOpenAIStructuredRequestErrorFields distinguishes errors carrying client
+// diagnostics from message-only provider failures.
+func hasOpenAIStructuredRequestErrorFields(body []byte) bool {
+	for _, key := range [...]string{"error.type", "error.code", "error.param"} {
+		field := gjson.GetBytes(body, key)
+		if field.Type == gjson.String && strings.TrimSpace(field.Str) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // writeOpenAIUpstreamClientError 以 OpenAI 错误体形状回写确定性客户端错误。
 //
 // 保留上游的 type/code/param：客户端靠 param 定位是哪个字段非法（上游会给出形如

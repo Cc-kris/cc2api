@@ -4088,6 +4088,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				})
 				if contextWindow && upstreamMsg != "" {
 					writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
+				} else if !hasOpenAIStructuredRequestErrorFields(errBody) {
+					// Message-only faults (including proxy text) cannot identify a
+					// request field. Use the generic passthrough envelope for them.
+					writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
 				} else if !writeOpenAICompactSSEBridge(c, resp.StatusCode, errBody) {
 					writeOpenAIUpstreamClientError(c, resp.StatusCode, errBody, upstreamMsg)
 				}
