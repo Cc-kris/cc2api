@@ -2447,10 +2447,15 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		var models []geminicli.Model
 		for requestedModel := range mapping {
 			var found bool
-			for _, dm := range geminicli.DefaultModels {
-				if dm.ID == requestedModel {
-					models = append(models, dm)
-					found = true
+			for _, catalog := range [][]geminicli.Model{geminicli.DefaultModels, geminicli.GoogleOneModels} {
+				for _, dm := range catalog {
+					if dm.ID == requestedModel {
+						models = append(models, dm)
+						found = true
+						break
+					}
+				}
+				if found {
 					break
 				}
 			}
