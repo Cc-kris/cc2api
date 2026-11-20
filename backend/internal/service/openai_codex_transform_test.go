@@ -1306,6 +1306,29 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		require.Equal(t, "developer", developer["role"])
 		require.Len(t, developer["content"], 2)
 	})
+
+	t.Run("omit keeps malformed normalized system content as developer", func(t *testing.T) {
+		for name, content := range map[string]any{
+			"object content":  map[string]any{"type": "input_text", "text": "not an array"},
+			"non-string text": []any{map[string]any{"type": "input_text", "text": 17}},
+			"non-object part": []any{"not a part"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				user := map[string]any{"role": "user", "content": "hello"}
+				reqBody := map[string]any{
+					"input": []any{
+						map[string]any{"role": "system", "content": content},
+						user,
+					},
+					"instructions": "existing instructions",
+				}
+
+				require.True(t, extractSystemMessagesFromInput(reqBody, true))
+				require.Equal(t, "existing instructions", reqBody["instructions"])
+				require.Equal(t, []any{map[string]any{"role": "developer", "content": content}, user}, reqBody["input"])
+			})
+		}
+	})
 }
 
 // TestApplyCodexOAuthTransform_StripsPromptCacheRetention is a regression
