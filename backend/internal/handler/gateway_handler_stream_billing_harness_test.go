@@ -41,6 +41,7 @@ type streamBillingUpstream struct {
 
 type streamBillingUpstreamRequest struct {
 	accountID int64
+	path      string
 	body      []byte
 }
 
@@ -51,11 +52,16 @@ func newStreamBillingUpstream(steps map[int64][]streamBillingUpstreamStep) *stre
 func (u *streamBillingUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	var body []byte
-	if req != nil && req.Body != nil {
-		body, _ = io.ReadAll(req.Body)
+	request := streamBillingUpstreamRequest{accountID: accountID}
+	if req != nil {
+		if req.URL != nil {
+			request.path = req.URL.Path
+		}
+		if req.Body != nil {
+			request.body, _ = io.ReadAll(req.Body)
+		}
 	}
-	u.requests = append(u.requests, streamBillingUpstreamRequest{accountID: accountID, body: body})
+	u.requests = append(u.requests, request)
 	idx := u.calls[accountID]
 	u.calls[accountID] = idx + 1
 	steps := u.steps[accountID]
