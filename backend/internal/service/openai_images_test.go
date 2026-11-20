@@ -626,6 +626,9 @@ func TestOpenAIGatewayServiceForwardImages_OAuthNonStreamModerationBlockedReturn
 	require.Equal(t, "moderation_blocked", upstreamErr.Code)
 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
+	// A second write (e.g. stream error plus JSON error) would make the body
+	// two concatenated documents, which gjson.Valid rejects.
+	require.True(t, gjson.Valid(rec.Body.String()), "body must be a single JSON document: %q", rec.Body.String())
 	require.Equal(t, "image_generation_user_error", gjson.Get(rec.Body.String(), "error.type").String())
 	require.Equal(t, "moderation_blocked", gjson.Get(rec.Body.String(), "error.code").String())
 	require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), "safety system")

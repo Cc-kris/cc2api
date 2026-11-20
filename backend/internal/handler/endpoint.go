@@ -53,7 +53,7 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointImagesGenerations
 	case strings.Contains(path, EndpointImagesEdits) || strings.Contains(path, "/images/edits"):
 		return EndpointImagesEdits
-	case strings.Contains(path, EndpointResponses):
+	case hasResponsesSegment(path):
 		return EndpointResponses
 	case strings.Contains(path, EndpointXSearch):
 		return EndpointXSearch
@@ -62,6 +62,24 @@ func NormalizeInboundEndpoint(path string) string {
 	default:
 		return path
 	}
+}
+
+// hasResponsesSegment reports whether path contains EndpointResponses as a
+// complete path segment, so "/v1/responses-fake" does not match while
+// "/v1/responses", "/v1/responses/compact" and "/openai/v1/responses" do.
+func hasResponsesSegment(path string) bool {
+	for offset := 0; offset < len(path); {
+		idx := strings.Index(path[offset:], EndpointResponses)
+		if idx < 0 {
+			return false
+		}
+		end := offset + idx + len(EndpointResponses)
+		if end == len(path) || path[end] == '/' {
+			return true
+		}
+		offset = end
+	}
+	return false
 }
 
 // DeriveUpstreamEndpoint determines the upstream endpoint from the

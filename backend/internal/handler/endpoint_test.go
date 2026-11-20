@@ -41,6 +41,12 @@ func TestNormalizeInboundEndpoint(t *testing.T) {
 		{"/v1beta/models/*modelAction", EndpointGeminiModels},
 		{"/v1/responses/*subpath", EndpointResponses},
 
+		// Responses family: bare root, compact tail, and no false match on
+		// a longer segment that merely starts with "responses".
+		{"/v1/responses/compact", EndpointResponses},
+		{"/v1/responses-fake", "/v1/responses-fake"},
+		{"/openai/v1/responses-fake/compact", "/openai/v1/responses-fake/compact"},
+
 		// Unknown path is returned as-is.
 		{"/v1/embeddings", "/v1/embeddings"},
 		{"", ""},
