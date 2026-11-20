@@ -55,7 +55,7 @@ func TestOpenAIResponsesWebSocket_HTTPFallbackUsageSnapshotAtSubmit(t *testing.T
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)}
 
 	cfg := &config.Config{}
-	cfg.RunMode = config.RunModeSimple
+	cfg.RunMode = config.RunModeStandard
 	cfg.Default.RateMultiplier = 1
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
@@ -67,9 +67,11 @@ func TestOpenAIResponsesWebSocket_HTTPFallbackUsageSnapshotAtSubmit(t *testing.T
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
-	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	billingCacheSvc := service.NewBillingCacheService(nil, snapshotBalanceUserRepo{}, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billingCacheSvc.Stop)
+	billingRepo := &snapshotUsageBillingRepo{applied: make(chan service.UsageBillingCommand, 1)}
 	gatewaySvc := service.NewOpenAIGatewayService(
-		accountRepo, usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil,
+		accountRepo, usageRepo, billingRepo, nil, nil, nil, nil, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billingCacheSvc,
 		repository.NewHTTPUpstream(cfg), &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 	)
@@ -169,6 +171,14 @@ func TestOpenAIResponsesWebSocket_HTTPFallbackUsageSnapshotAtSubmit(t *testing.T
 
 	select {
 	case log := <-usageRepo.created:
+		select {
+		case cmd := <-billingRepo.applied:
+			require.Equal(t, apiKey.ID, cmd.APIKeyID)
+			require.Equal(t, account.ID, cmd.AccountID)
+			require.Equal(t, service.HashUsageRequestPayload([]byte(firstPayload)), cmd.RequestPayloadHash)
+		default:
+			t.Fatal("usage was recorded without a billing command")
+		}
 		require.NotNil(t, log.UserAgent)
 		require.NotNil(t, log.IPAddress)
 		require.Equal(t, originalUA, *log.UserAgent, "UA must be the submission-time value")
@@ -177,4 +187,20 @@ func TestOpenAIResponsesWebSocket_HTTPFallbackUsageSnapshotAtSubmit(t *testing.T
 	case <-time.After(5 * time.Second):
 		t.Fatal("fallback usage record was not written")
 	}
+}
+
+type snapshotBalanceUserRepo struct{ service.UserRepository }
+
+func (snapshotBalanceUserRepo) GetByID(_ context.Context, id int64) (*service.User, error) {
+	return &service.User{ID: id, Balance: 10}, nil
+}
+
+// The in-memory repository captures the command; it does not debit a balance.
+type snapshotUsageBillingRepo struct {
+	applied chan service.UsageBillingCommand
+}
+
+func (r *snapshotUsageBillingRepo) Apply(_ context.Context, cmd *service.UsageBillingCommand) (*service.UsageBillingApplyResult, error) {
+	r.applied <- *cmd
+	return &service.UsageBillingApplyResult{Applied: true}, nil
 }
