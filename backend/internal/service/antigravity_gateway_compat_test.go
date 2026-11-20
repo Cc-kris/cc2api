@@ -256,6 +256,24 @@ func TestAntigravityCompatPreservesChatTokenLimit(t *testing.T) {
 			body: `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"ok"}],"max_tokens":8,"max_completion_tokens":64001}`,
 			want: 64000,
 		},
+		// The shared bridge supplies 8192 when no positive selected limit is
+		// provided. The compat override must preserve that value, not set zero,
+		// forward a negative number, or fall back to a shadowed max_tokens.
+		{
+			name: "omitted limits preserve bridge default",
+			body: `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"ok"}]}`,
+			want: 8192,
+		},
+		{
+			name: "zero completion limit preserves bridge default",
+			body: `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"ok"}],"max_tokens":512,"max_completion_tokens":0}`,
+			want: 8192,
+		},
+		{
+			name: "negative completion limit preserves bridge default",
+			body: `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"ok"}],"max_tokens":512,"max_completion_tokens":-1}`,
+			want: 8192,
+		},
 	}
 
 	for _, tt := range tests {
