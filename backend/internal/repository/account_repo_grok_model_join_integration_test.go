@@ -162,8 +162,10 @@ func TestAccountRepositoryGrokJoinAdminSyncSurvivesStaleAutomaticCAS(t *testing.
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.POST("/api/v1/admin/accounts/:id/models/sync-upstream", handler.SyncUpstreamModels)
+	router.GET("/api/v1/admin/accounts/:id", handler.GetByID)
+	accountPath := fmt.Sprintf("/api/v1/admin/accounts/%d", account.ID)
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/admin/accounts/%d/models/sync-upstream", account.ID), nil).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, accountPath+"/models/sync-upstream", nil).WithContext(ctx)
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.NotContains(t, rec.Body.String(), apiKey)
@@ -206,6 +208,23 @@ func TestAccountRepositoryGrokJoinAdminSyncSurvivesStaleAutomaticCAS(t *testing.
 	require.Equal(t, "success", stored.LastAttempt.Status)
 	require.NotContains(t, string(raw), "grok-stale")
 	require.NotContains(t, string(raw), apiKey)
+
+	// The account detail endpoint used by the panel shows the persisted diagnosis
+	// after the stale attempt, without another upstream fetch.
+	detail := httptest.NewRecorder()
+	router.ServeHTTP(detail, httptest.NewRequest(http.MethodGet, accountPath, nil).WithContext(ctx))
+	require.Equal(t, http.StatusOK, detail.Code, detail.Body.String())
+	diag := joinDiagObject(t, detail.Body.String())
+	require.Equal(t, manual, diag)
+	require.Equal(t, "upstream", diag["source"])
+	require.Equal(t, "https://relay.example.com/v1/models", diag["endpoint"])
+	require.Contains(t, diag["mappings"], map[string]any{
+		"requested": "friendly", "upstream": "grok-4.7", "status": "listed",
+	})
+	encodedDiag, err := json.Marshal(diag)
+	require.NoError(t, err)
+	require.NotContains(t, string(encodedDiag), apiKey)
+	require.Equal(t, int32(1), upstream.calls.Load())
 }
 
 func joinDiagObject(t *testing.T, body string) map[string]any {
