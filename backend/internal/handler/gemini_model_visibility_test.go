@@ -179,3 +179,26 @@ func TestGeminiModelVisibility_MalformedUpstreamFailsClosed(t *testing.T) {
 		require.Equal(t, http.StatusBadGateway, rec.Code, body)
 	}
 }
+
+func TestAppendGeminiMappedModels_PreservesEnvelopeAndNativeMetadata(t *testing.T) {
+	body := []byte(`{"models":[{"name":"models/gemini-2.5-pro","displayName":"Native","inputTokenLimit":1048576},{"name":"models/gemini-3.7-flash"}],"nextPageToken":"next"}`)
+	merged, ok := appendGeminiMappedModels(body, []string{"models/gemini-2.5-pro", "gemini-3.8-flash", "gemini-3.8-flash", ""})
+	require.True(t, ok)
+	var got struct {
+		Models []map[string]any `json:"models"`
+		Token  string           `json:"nextPageToken"`
+	}
+	require.NoError(t, json.Unmarshal(merged, &got))
+	require.Equal(t, "next", got.Token)
+	require.Len(t, got.Models, 3)
+	require.Equal(t, "Native", got.Models[0]["displayName"])
+	require.Equal(t, float64(1048576), got.Models[0]["inputTokenLimit"])
+	require.Equal(t, "models/gemini-3.8-flash", got.Models[2]["name"])
+}
+
+func TestAppendGeminiMappedModels_MalformedNativeBodyIsNotMerged(t *testing.T) {
+	for _, body := range []string{`not json`, `{"models":{}}`, `{"models":[{"name":1}]}`} {
+		_, ok := appendGeminiMappedModels([]byte(body), []string{"gemini-3.8-flash"})
+		require.False(t, ok, body)
+	}
+}
