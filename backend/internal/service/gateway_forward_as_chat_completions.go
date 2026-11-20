@@ -338,8 +338,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	}
 
 	// Chain: Anthropic → Responses → Chat Completions
-	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
-	ccResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
+	responsesResp := apicompat.AnthropicToResponsesResponseAliased(finalResp, true)
+	ccResp := apicompat.ResponsesToChatCompletionsAliased(responsesResp, originalModel, true)
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)

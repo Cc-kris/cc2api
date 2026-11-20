@@ -18,6 +18,12 @@ import (
 // choices[0].message.content, refusal parts into choices[0].message.refusal;
 // function_call items become tool_calls.
 func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatCompletionsResponse {
+	return ResponsesToChatCompletionsAliased(resp, model, false)
+}
+
+// ResponsesToChatCompletionsAliased converts like ResponsesToChatCompletions.
+// When saturate is true, the total_tokens sum saturates at MaxInt.
+func ResponsesToChatCompletionsAliased(resp *ResponsesResponse, model string, saturate bool) *ChatCompletionsResponse {
 	id := resp.ID
 	if id == "" {
 		id = generateChatCmplID()
@@ -82,7 +88,7 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 		FinishReason: finishReason,
 	}}
 
-	out.Usage = chatUsageFromResponsesUsage(resp.Usage, false)
+	out.Usage = chatUsageFromResponsesUsage(resp.Usage, saturate)
 
 	return out
 }

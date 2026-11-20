@@ -34,6 +34,13 @@ func encodeAnthropicThinking(block AnthropicContentBlock) string {
 // Responses API response. This is the reverse of ResponsesToAnthropic and
 // enables Anthropic upstream responses to be returned in OpenAI Responses format.
 func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
+	return AnthropicToResponsesResponseAliased(resp, false)
+}
+
+// AnthropicToResponsesResponseAliased converts like AnthropicToResponsesResponse.
+// When saturate is true (buffered Anthropic alias paths only), the input+cache
+// sum and the total saturate at MaxInt instead of wrapping.
+func AnthropicToResponsesResponseAliased(resp *AnthropicResponse, saturate bool) *ResponsesResponse {
 	id := resp.ID
 	if id == "" {
 		id = generateResponsesID()
@@ -129,13 +136,11 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 	// Anthropic's input_tokens excludes cache_read/cache_creation, while OpenAI
 	// Responses' input_tokens is the total including cached tokens. Add them back
 	// when converting so downstream consumers see OpenAI semantics.
-	totalInputTokens := resp.Usage.InputTokens +
-		resp.Usage.CacheReadInputTokens +
-		resp.Usage.CacheCreationInputTokens
+	totalInputTokens := addTokens(saturate, addTokens(saturate, resp.Usage.InputTokens, resp.Usage.CacheReadInputTokens), resp.Usage.CacheCreationInputTokens)
 	out.Usage = &ResponsesUsage{
 		InputTokens:              totalInputTokens,
 		OutputTokens:             resp.Usage.OutputTokens,
-		TotalTokens:              totalInputTokens + resp.Usage.OutputTokens,
+		TotalTokens:              addTokens(saturate, totalInputTokens, resp.Usage.OutputTokens),
 		CacheCreationInputTokens: resp.Usage.CacheCreationInputTokens,
 	}
 	if resp.Usage.CacheReadInputTokens > 0 {
