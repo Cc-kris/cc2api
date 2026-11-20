@@ -780,13 +780,11 @@ func hasWebSearchTool(tools []ClaudeTool) bool {
 	return false
 }
 
+// isCodeExecutionTool matches only the built-in tool type. A client function
+// named code_execution is a function declaration, not the built-in.
 func isCodeExecutionTool(tool ClaudeTool) bool {
 	toolType := strings.ToLower(strings.TrimSpace(tool.Type))
-	if toolType == "code_execution" || toolType == "code_interpreter" || toolType == "codeexecution" {
-		return true
-	}
-	name := strings.ToLower(strings.TrimSpace(tool.Name))
-	return name == "code_execution" || name == "code_interpreter" || name == "codeexecution"
+	return toolType == "code_execution" || toolType == "code_interpreter" || toolType == "codeexecution"
 }
 
 // hasClientFunctionTools 判断是否存在可转发的客户端 function/custom 工具。

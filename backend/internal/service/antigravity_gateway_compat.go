@@ -73,10 +73,24 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
 
+	// Built-in Chat tools are split out here so the shared Chat-to-Responses
+	// converter stays unchanged; they are re-attached only on this OAuth path.
+	var builtinTools []apicompat.ResponsesTool
+	kept := request.Tools[:0]
+	for _, t := range request.Tools {
+		if builtin, ok := antigravityCompatBuiltinChatTool(t); ok {
+			builtinTools = append(builtinTools, builtin)
+			continue
+		}
+		kept = append(kept, t)
+	}
+	request.Tools = kept
+
 	responsesRequest, err := apicompat.ChatCompletionsToResponses(&request)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
+	responsesRequest.Tools = append(responsesRequest.Tools, builtinTools...)
 	claudeRequest, err := apicompat.ResponsesToAnthropicRequest(responsesRequest)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -268,6 +282,10 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 		if err != nil {
 			return nil, err
 		}
+		body, err = appendAntigravityCompatCodeExecution(body, claudeRequest.Tools)
+		if err != nil {
+			return nil, err
+		}
 		body, err = enableMixedGeminiToolInvocations(body)
 		if err != nil {
 			return nil, err
@@ -286,6 +304,42 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 	options := s.getClaudeTransformOptions(ctx)
 	options.EnableIdentityPatch = true
 	return antigravity.TransformClaudeToGeminiWithOptions(claudeRequest, projectID, mappedModel, options)
+}
+
+// antigravityCompatBuiltinChatTool returns the Responses tool for a Chat built-in
+// (web_search or code_execution). Only the exact built-in type matches; a
+// function tool, including one named code_execution, is never a built-in.
+func antigravityCompatBuiltinChatTool(t apicompat.ChatTool) (apicompat.ResponsesTool, bool) {
+	toolType := strings.ToLower(strings.TrimSpace(t.Type))
+	switch toolType {
+	case "web_search", "code_execution":
+		return apicompat.ResponsesTool{Type: toolType}, true
+	default:
+		return apicompat.ResponsesTool{}, false
+	}
+}
+
+// appendAntigravityCompatCodeExecution adds a codeExecution declaration to the
+// mapped Gemini body when a Claude tool carries the built-in code_execution type.
+// Gemini converters used by other callers keep dropping that type.
+func appendAntigravityCompatCodeExecution(body []byte, tools []antigravity.ClaudeTool) ([]byte, error) {
+	hasBuiltin := false
+	for _, tool := range tools {
+		if strings.ToLower(strings.TrimSpace(tool.Type)) == "code_execution" {
+			hasBuiltin = true
+			break
+		}
+	}
+	if !hasBuiltin {
+		return body, nil
+	}
+	var request map[string]any
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, err
+	}
+	existing, _ := request["tools"].([]any)
+	request["tools"] = append(existing, map[string]any{"codeExecution": map[string]any{}})
+	return json.Marshal(request)
 }
 
 func enableMixedGeminiToolInvocations(body []byte) ([]byte, error) {
