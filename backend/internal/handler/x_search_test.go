@@ -33,7 +33,17 @@ func (s *grokStandaloneFakeUpstream) Do(req *http.Request, _ string, _ int64, _ 
 	if gjson.GetBytes(body, "tools.0.type").String() == "x_search" {
 		callType = "x_search_call"
 	}
-	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"resp_search","object":"response","status":"completed","output":[{"id":"native_search","type":"` + callType + `","status":"completed","action":{"sources":[{"url":"https://example.test/results","title":"Result","snippet":"Matches query"},"https://example.test/another"]}}],"usage":{"input_tokens":300,"output_tokens":20}}`))}, nil
+	result := `{"id":"resp_search","object":"response","status":"completed","output":[{"id":"native_search","type":"` + callType + `","status":"completed","action":{"sources":[{"url":"https://example.test/results","title":"Result","snippet":"Matches query"},"https://example.test/another"]}}],"usage":{"input_tokens":300,"output_tokens":20}}`
+	contentType := "application/json"
+	if gjson.GetBytes(body, "stream").Bool() {
+		contentType = "text/event-stream"
+		result = `event: response.completed` + "\n" + `data: {"type":"response.completed","response":` + result + "}\n\n"
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {contentType}},
+		Body:       io.NopCloser(strings.NewReader(result)),
+	}, nil
 }
 
 func (s *grokStandaloneFakeUpstream) DoWithTLS(req *http.Request, proxy string, id int64, limit int, _ *tlsfingerprint.Profile) (*http.Response, error) {
@@ -154,4 +164,19 @@ func TestGrokXSearchRouteIsolatesStructuredRequestFromOrdinaryResponses(t *testi
 	require.NotContains(t, wire2.Get("input").String(), "Return ONLY")
 	require.False(t, gjson.Get(w2.Body.String(), "provider").Exists(), w2.Body.String())
 	require.False(t, gjson.Get(w2.Body.String(), "query").Exists(), w2.Body.String())
+
+	stream, streamCtx := newCtx("/v1/responses", `{"model":"grok","input":"ordinary stream","stream":true,"tools":[{"type":"x_search"}]}`)
+	h.Responses(streamCtx)
+	require.Equal(t, http.StatusOK, stream.Code, stream.Body.String())
+	require.Contains(t, stream.Header().Get("Content-Type"), "text/event-stream")
+	require.Len(t, upstream.requests, 3)
+	streamWire := gjson.Parse(upstream.requests[2])
+	require.Equal(t, gjson.True, streamWire.Get("stream").Type)
+	require.False(t, streamWire.Get("include").Exists())
+	require.Equal(t, "ordinary stream", streamWire.Get("input").String())
+	streamBody := stream.Body.String()
+	require.Equal(t, 1, strings.Count(streamBody, `"type":"response.completed"`))
+	require.Contains(t, streamBody, `"type":"x_search_call"`)
+	require.NotContains(t, streamBody, `"provider":"grok-native"`)
+	require.NotContains(t, streamBody, `"results":[`)
 }
