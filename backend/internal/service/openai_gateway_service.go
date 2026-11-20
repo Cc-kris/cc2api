@@ -4785,20 +4785,28 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	var createdAtTracker responsesCreatedAtStamper
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	pendingLines := make([]string, 0, 8)
-	flushPending := false
+	maxLineSize := defaultMaxLineSize
+	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+		maxLineSize = s.cfg.Gateway.MaxLineSize
+	}
+	bufferedWriter := newResponsesStreamWriteBuffer(w, maxLineSize)
 	residualEventOpen := false
 	flushPendingOutput := func() {
-		if !clientDisconnected && flushPending {
+		if !clientDisconnected && bufferedWriter.err == nil && bufferedWriter.Buffered() != 0 {
+			s.noteStagedOpenAICodexTurnStateCommitted(c, account, stagedTurnState)
+			if err := bufferedWriter.Flush(); err != nil {
+				clientDisconnected = true
+				return
+			}
 			flusher.Flush()
-			flushPending = false
 		}
 	}
 	defer func() {
 		// On a nonterminal EOF/read error the handler may append response.failed.
 		// Separate it from an already-written residual; never release pendingLines
 		// here, since a staged preamble must remain eligible for failover.
-		if !clientDisconnected && flushPending && residualEventOpen && !sawDone && !sawTerminalEvent && !sawFailedEvent {
-			if _, err := io.WriteString(w, "\n"); err != nil {
+		if !clientDisconnected && residualEventOpen && !sawDone && !sawTerminalEvent && !sawFailedEvent {
+			if err := bufferedWriter.WriteByte('\n'); err != nil {
 				clientDisconnected = true
 				return
 			}
@@ -4806,11 +4814,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		flushPendingOutput()
 	}()
 	writePendingLines := func() bool {
-		s.noteStagedOpenAICodexTurnStateCommitted(c, account, stagedTurnState)
 		for _, pending := range pendingLines {
-			if _, err := fmt.Fprintln(w, pending); err != nil {
-				clientDisconnected = true
-				logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+			if _, err := fmt.Fprintln(bufferedWriter, pending); err != nil {
 				return false
 			}
 		}
@@ -4819,10 +4824,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
-	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	defer putSSEScannerBuf64K(scanBuf)
@@ -5007,26 +5008,20 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			if !clientOutputStarted && len(pendingLines) > 0 {
 				if !writePendingLines() {
-					continue
+					return resultWithUsage(), bufferedWriter.err
 				}
 			}
-			s.noteStagedOpenAICodexTurnStateCommitted(c, account, stagedTurnState)
-			if !writeResponsesDataPayloads(w, beforeContentParts) {
-				clientDisconnected = true
-				continue
+			if !writeResponsesDataPayloads(bufferedWriter, beforeContentParts) {
+				return resultWithUsage(), bufferedWriter.err
 			}
-			if _, err := fmt.Fprintln(w, line); err != nil {
-				clientDisconnected = true
-				logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
-				continue
+			if _, err := fmt.Fprintln(bufferedWriter, line); err != nil {
+				return resultWithUsage(), err
 			}
 			clientOutputStarted = true
-			if !writeResponsesDataPayloads(w, afterContentParts) {
-				clientDisconnected = true
-				continue
+			if !writeResponsesDataPayloads(bufferedWriter, afterContentParts) {
+				return resultWithUsage(), bufferedWriter.err
 			}
 			residualEventOpen = line != "" && len(afterContentParts) == 0
-			flushPending = true
 			if line == "" {
 				flushPendingOutput()
 			}
@@ -5087,27 +5082,24 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		// Responses streams terminate with response.failed rather than a bare
 		// error. Replace the deferred error after draining [DONE], so failover
 		// and account-state decisions above keep their existing semantics.
-		for _, pending := range pendingLines {
-			if _, err := fmt.Fprintln(w, pending); err != nil {
-				clientDisconnected = true
+		if !writePendingLines() {
+			return resultWithUsage(), bufferedWriter.err
+		}
+		if residualEventOpen {
+			if err := bufferedWriter.WriteByte('\n'); err != nil {
 				return resultWithUsage(), err
 			}
 		}
-		pendingLines = pendingLines[:0]
-		s.noteStagedOpenAICodexTurnStateCommitted(c, account, stagedTurnState)
 		payload := buildOpenAIResponseFailedData(responseID, originalModel, createdAtTracker.Value(), bareErrorPayload, failedMessage)
 		payload = streamSequence.RewriteSynthetic(payload)
-		if _, err := fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", payload); err != nil {
-			clientDisconnected = true
+		if _, err := fmt.Fprintf(bufferedWriter, "event: response.failed\ndata: %s\n\n", payload); err != nil {
 			return resultWithUsage(), err
 		}
 		if deferredDone {
-			if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
-				clientDisconnected = true
+			if _, err := bufferedWriter.WriteString("data: [DONE]\n\n"); err != nil {
 				return resultWithUsage(), err
 			}
 		}
-		flushPending = true
 		flushPendingOutput()
 		clientOutputStarted = true
 		sawFailedEvent = true
@@ -5944,7 +5936,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
-	bufferedWriter := bufio.NewWriterSize(w, 4*1024)
+	maxLineSize := defaultMaxLineSize
+	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+		maxLineSize = s.cfg.Gateway.MaxLineSize
+	}
+	bufferedWriter := newResponsesStreamWriteBuffer(w, maxLineSize)
 	flushBuffered := func() error {
 		s.noteStagedOpenAICodexTurnStateCommitted(c, account, stagedTurnState)
 		if err := bufferedWriter.Flush(); err != nil {
@@ -5959,10 +5955,6 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	responseID := ""
 	var firstTokenMs *int
 	scanner := bufio.NewScanner(resp.Body)
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
-	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
@@ -6070,7 +6062,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			return
 		}
 		errorEventSent = true
-		bufferedWriter.Reset(w) // Do not commit an unfinished, output-free upstream event.
+		bufferedWriter.Reset() // Do not commit an unfinished, output-free upstream event.
 		payload := `{"type":"error","sequence_number":0,"error":{"type":"upstream_error","message":` + strconv.Quote(reason) + `,"code":` + strconv.Quote(reason) + `}}`
 		if err := flushBuffered(); err != nil {
 			clientDisconnected = true
@@ -6476,7 +6468,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				clientDisconnected = true
 				logger.LegacyPrintf("service.openai_gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
 			} else if !eventInProgress {
-				if eventShouldFlush || (queueDrained && clientOutputStarted) {
+				if eventShouldFlush || (clientOutputStarted && (queueDrained || bufferedWriter.Buffered() >= 4*1024)) {
 					flushPending()
 				}
 				eventShouldFlush = false
@@ -6507,6 +6499,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		defer putSSEScannerBuf64K(scanBuf)
 		for documentScanner.Scan() {
 			processSSELine(documentScanner.Text(), true)
+			if bufferedWriter.err != nil {
+				return resultWithUsage(), bufferedWriter.err
+			}
 			if streamFailoverErr != nil {
 				return resultWithUsage(), streamFailoverErr
 			}
@@ -6563,6 +6558,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				return result, err
 			}
 			processSSELine(ev.line, len(events) == 0)
+			if bufferedWriter.err != nil {
+				return resultWithUsage(), bufferedWriter.err
+			}
 			if streamFailoverErr != nil {
 				return resultWithUsage(), streamFailoverErr
 			}

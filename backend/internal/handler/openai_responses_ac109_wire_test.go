@@ -265,7 +265,105 @@ func TestOpenAIResponsesAC109_WireIdleRetainsCommittedResidual(t *testing.T) {
 	require.True(t, ac109Wait(ctx, upstreamClosed), "idle exit must close the HTTP upstream")
 }
 
+func TestOpenAIResponsesAC109_WireLargeEventWaitsForDelimiter(t *testing.T) {
+	for _, mode := range []struct {
+		name        string
+		passthrough bool
+	}{
+		{"native", false},
+		{"passthrough", true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			// Ordinary text spanning several HTTP chunks and the SSE scanner's
+			// initial buffer, within the configured line and request limits.
+			text := strings.Repeat("sample text ", 16<<10)
+			line := `data: {"type":"response.output_text.delta","delta":"` + text + `"}` + "\n"
+			startLarge := make(chan struct{})
+			lineFlushed := make(chan struct{})
+			delimit := make(chan struct{})
+			defer func() {
+				select {
+				case <-delimit:
+				default:
+					close(delimit)
+				}
+			}()
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+				defer cancel()
+				w.Header().Set("Content-Type", "text/event-stream")
+				ac109Flush(w, ac109Prelude+ac109Delta)
+				if !ac109Wait(ctx, startLarge) {
+					return
+				}
+				const chunkSize = 16 << 10
+				for offset := 0; offset < len(line); offset += chunkSize {
+					ac109Flush(w, line[offset:min(offset+chunkSize, len(line))])
+				}
+				close(lineFlushed)
+				if ac109Wait(ctx, delimit) {
+					ac109Flush(w, "\n"+ac109Done)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			server, usage, handled := ac109ResponsesGateway(t, &config.Config{}, mode.passthrough, upstream.URL)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			body := bufio.NewReader(ac109Request(t, ctx, server).Body)
+			for {
+				line, err := body.ReadString('\n')
+				require.NoError(t, err)
+				if strings.Contains(line, `"delta":"first piece"`) {
+					blank, err := body.ReadString('\n')
+					require.NoError(t, err)
+					require.Equal(t, "\n", blank)
+					break
+				}
+			}
+			close(startLarge)
+			type readResult struct {
+				out []byte
+				err error
+			}
+			first := make(chan readResult, 1)
+			go func() {
+				out, err := body.Peek(1)
+				first <- readResult{out: append([]byte(nil), out...), err: err}
+			}()
+			require.True(t, ac109Wait(ctx, lineFlushed))
+			select {
+			case got := <-first:
+				t.Fatalf("downstream became readable before the SSE delimiter: %q (%v)", got.out, got.err)
+			case <-time.After(250 * time.Millisecond):
+			}
+			close(delimit)
+			got := <-first
+			require.NoError(t, got.err)
+			// Compatibility processing may add metadata, so compare the actual
+			// delta value and frame delimiter, not the complete serialized line.
+			out, err := io.ReadAll(body)
+			require.NoError(t, err)
+			frames := strings.Split(string(out), "\n\n")
+			require.GreaterOrEqual(t, len(frames), 3)
+			require.True(t, strings.Contains(frames[0], `"delta":"`+text+`"`), "entire large delta must arrive in one frame")
+			require.Equal(t, 1, strings.Count(string(out), `"type":"response.completed"`))
+			require.NotContains(t, string(out), `"type":"response.failed"`)
+			require.True(t, ac109Wait(ctx, handled))
+			logs := usage.snapshot()
+			require.Len(t, logs, 1)
+			require.Equal(t, 13, logs[0].InputTokens)
+			require.Equal(t, 7, logs[0].OutputTokens)
+		})
+	}
+}
+
 func TestOpenAIResponsesAC109_WireCancelDrainsTerminalUsage(t *testing.T) {
+	t.Run("native", func(t *testing.T) { testAC109WireCancelDrainsTerminalUsage(t, false) })
+	t.Run("passthrough", func(t *testing.T) { testAC109WireCancelDrainsTerminalUsage(t, true) })
+}
+
+func testAC109WireCancelDrainsTerminalUsage(t *testing.T, passthrough bool) {
+	t.Helper()
 	finish := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -277,7 +375,7 @@ func TestOpenAIResponsesAC109_WireCancelDrainsTerminalUsage(t *testing.T) {
 		}
 	}))
 	t.Cleanup(upstream.Close)
-	server, usage, handled := ac109ResponsesGateway(t, &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 3}}, false, upstream.URL)
+	server, usage, handled := ac109ResponsesGateway(t, &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 3}}, passthrough, upstream.URL)
 	ctx, stop := context.WithTimeout(context.Background(), 6*time.Second)
 	defer stop()
 	clientCtx, cancel := context.WithCancel(ctx)
