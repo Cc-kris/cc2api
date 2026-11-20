@@ -2,14 +2,16 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/repository" //nolint:depguard // 清单请求需要真实 HTTP 上游打到 httptest 服务器
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -123,25 +125,55 @@ func contains(items []string, want string) bool {
 	return false
 }
 
+type codexManifestFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f codexManifestFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 // AC31：Codex 清单在 OAuth-only 分组过滤 gpt-5.5，ETag 用过滤后内容重算，不透传上游 ETag；
 // 带上游 ETag 的 If-None-Match 不会拿到 304；带新 ETag 的拿到 304。
 func TestOpenAICodexModels_GPT55RetirementFiltersManifestAndRecomputesETag(t *testing.T) {
+	const fixtureURL = "https://codex-manifest-retirement.invalid/backend-api/codex/models"
+	const requestURL = fixtureURL + "?client_version=0.146.0"
+	account := oauthOnlyGPT55Account(9953)
+	proxyID := int64(7331)
+	account.ProxyID = &proxyID
+	// This proxy URL only isolates the shared-client cache key; the fixture transport does not dial it.
+	account.Proxy = &service.Proxy{ID: proxyID, Protocol: "http", Host: "codex-manifest-retirement-proxy.invalid", Port: 8080}
+	client, err := httpclient.GetClient(httpclient.Options{
+		ProxyURL:              account.Proxy.URL(),
+		Timeout:               15 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	})
+	require.NoError(t, err)
+	originalTransport := client.Transport
+	t.Cleanup(func() { client.Transport = originalTransport })
+	t.Cleanup(service.SetChatGPTCodexModelsURLForTest(fixtureURL))
 	var upstreamIfNoneMatch []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client.Transport = codexManifestFixtureTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer func() { _ = r.Body.Close() }()
+		}
+		if r.Method != http.MethodGet || r.URL.String() != requestURL {
+			t.Errorf("unexpected Codex fixture request: %s %s", r.Method, r.URL)
+			return nil, errors.New("unexpected Codex fixture request method or URL")
+		}
+		require.Equal(t, "Bearer oauth-token", r.Header.Get("Authorization"))
+		require.Equal(t, "acct", r.Header.Get("ChatGPT-Account-ID"))
+		require.Equal(t, "chatgpt.com", r.Host)
 		upstreamIfNoneMatch = append(upstreamIfNoneMatch, r.Header.Get("If-None-Match"))
+		w := httptest.NewRecorder()
 		w.Header().Set("ETag", `"upstream-v1"`)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"models":[`+codexManifestTestEntry("gpt-5.5")+`,`+codexManifestTestEntry("gpt-5.4")+`]}`)
-	}))
-	defer server.Close()
-	t.Cleanup(service.SetChatGPTCodexModelsURLForTest(server.URL + "/backend-api/codex/models"))
+		return w.Result(), nil
+	})
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	cfg.Security.URLAllowlist.Enabled = false
-	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	gatewaySvc := service.NewOpenAIGatewayService(
-		&openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{oauthOnlyGPT55Account(9953)}},
-		nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, repository.NewHTTPUpstream(cfg),
+		&openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{account}},
+		nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, nil,
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 	)
 	h := NewOpenAIGatewayHandler(gatewaySvc, service.NewConcurrencyService(nil), nil, nil, nil, nil, nil, cfg)
@@ -179,6 +211,7 @@ func TestOpenAICodexModels_GPT55RetirementFiltersManifestAndRecomputesETag(t *te
 	fresh := request(etag)
 	require.Equal(t, http.StatusNotModified, fresh.Code)
 
+	require.Len(t, upstreamIfNoneMatch, 3)
 	for _, v := range upstreamIfNoneMatch {
 		require.Empty(t, v, "OpenAI 分组不把客户端 If-None-Match 转给上游")
 	}
