@@ -126,9 +126,12 @@ func TestGatewayService_Forward_BudgetRetryRewritesMinimalMaxTokens(t *testing.T
 				require.Equal(t, "enabled", gjson.GetBytes(retry, "thinking.type").String())
 				require.Equal(t, "hi", gjson.GetBytes(retry, "messages.0.content").String())
 			} else {
-				require.Error(t, err)
+				var upstreamErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &upstreamErr)
 				require.Nil(t, result)
-				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Equal(t, http.StatusBadRequest, upstreamErr.StatusCode)
+				require.False(t, c.Writer.Written())
+				require.Empty(t, rec.Body.String())
 			}
 		})
 	}
