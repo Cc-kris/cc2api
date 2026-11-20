@@ -34,14 +34,22 @@ func (r *grokJoinStaleRepo) GetByID(ctx context.Context, id int64) (*service.Acc
 		return account, err
 	}
 	r.gated = true
-	r.readDone <- struct{}{}
-	<-r.resume
-	return account, nil
+	close(r.readDone)
+	select {
+	case <-r.resume:
+		return account, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (r *grokJoinStaleRepo) CompareAndSwapGrokObservedModels(ctx context.Context, id int64, expected, next json.RawMessage) (bool, error) {
 	applied, err := r.grokDiagCatalogRepo.CompareAndSwapGrokObservedModels(ctx, id, expected, next)
-	r.casDone <- applied
+	select {
+	case r.casDone <- applied:
+	default:
+		// Never let additional CAS calls block the persistence path.
+	}
 	return applied, err
 }
 
@@ -76,14 +84,22 @@ func TestAccountHandlerGrokModelJoinManualSyncSurvivesStaleAutomaticPersist(t *t
 		resume:              make(chan struct{}),
 		casDone:             make(chan bool, 1),
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	persistDone := make(chan error, 1)
 	go func() {
-		_, persistErr := service.PersistGrokCatalogObservation(context.Background(), stale, 25, staleObservation)
+		_, persistErr := service.PersistGrokCatalogObservation(ctx, stale, 25, staleObservation)
 		persistDone <- persistErr
 	}()
 
 	// Stale read is complete and the automatic attempt is parked before its CAS.
-	<-stale.readDone
+	select {
+	case <-stale.readDone:
+	case err := <-persistDone:
+		t.Fatalf("automatic persist stopped before reading: %v", err)
+	case <-ctx.Done():
+		t.Fatal("automatic persist did not reach its first read")
+	}
 
 	// Manual path: the admin route syncs a newer upstream observation into the shared fixture.
 	upstream := &grokDiagHandlerUpstream{responses: []*http.Response{
@@ -101,8 +117,18 @@ func TestAccountHandlerGrokModelJoinManualSyncSurvivesStaleAutomaticPersist(t *t
 
 	// Release the stale attempt. Its CAS expects the pre-manual snapshot, so it must be rejected.
 	close(stale.resume)
-	require.False(t, <-stale.casDone, "stale CAS must not overwrite the manual snapshot")
-	require.NoError(t, <-persistDone)
+	select {
+	case err := <-persistDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("automatic persist did not finish")
+	}
+	select {
+	case applied := <-stale.casDone:
+		require.False(t, applied, "stale CAS must not overwrite the manual snapshot")
+	default:
+		t.Fatal("automatic persist did not attempt a CAS")
+	}
 
 	// Final stored snapshot is the manual one; the stale observation never reached it.
 	shared.mu.Lock()
