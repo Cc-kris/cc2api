@@ -83,6 +83,40 @@ func TestV06AC146AntigravityCompatHandler(t *testing.T) {
 				_, billingCalls := h.billing.snapshot()
 				require.Equal(t, 1, billingCalls)
 			})
+			t.Run("streaming usage-only attempt fails over before commit", func(t *testing.T) {
+				const model = "gemini-3.1-pro-high"
+				const usageOnly = `data: {"response":{"responseId":"usage-only-fixture","usageMetadata":{"promptTokenCount":900}}}` + "\n\n"
+				const completed = `data: {"response":{"responseId":"completed-fixture","candidates":[{"content":{"parts":[{"text":"fixture answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3}}}` + "\n\n"
+				account := newStreamBillingAccount(1462, 0, 1)
+				account.Platform, account.Type = service.PlatformAntigravity, service.AccountTypeOAuth
+				account.Credentials = map[string]any{
+					"access_token":  "synthetic-ac146-access-token",
+					"project_id":    "fixture-project",
+					"model_mapping": map[string]any{model: model},
+				}
+				h := newStreamBillingHarness(t, false, []*service.Account{account}, map[int64][]streamBillingUpstreamStep{
+					account.ID: {{body: usageOnly}, {body: completed}},
+				})
+				t.Cleanup(h.cleanup)
+				h.group.Platform = service.PlatformAntigravity
+				provider := service.NewAntigravityTokenProvider(nil, nil, nil)
+				upstream := &ac146AntigravityUpstream{streamBillingUpstream: h.upstream}
+				settings := service.NewSettingService(nil, nil)
+				h.handler.antigravityGatewayService = service.NewAntigravityGatewayService(nil, nil, nil, provider, nil, upstream, settings, nil)
+
+				w := serve(h.handler, h.apiKey, `{"model":"`+model+`","stream":true,`+tc.input+`}`)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				require.Contains(t, w.Body.String(), "fixture answer")
+				require.NotContains(t, w.Body.String(), "usage-only-fixture")
+				require.Equal(t, []string{"/v1internal:streamGenerateContent", "/v1internal:streamGenerateContent"}, upstream.paths)
+				require.Equal(t, 2, h.upstream.callCount(account.ID))
+				logs := h.usage.snapshot()
+				require.Len(t, logs, 1)
+				require.Equal(t, 8, logs[0].InputTokens)
+				require.Equal(t, 3, logs[0].OutputTokens)
+				_, billingCalls := h.billing.snapshot()
+				require.Equal(t, 1, billingCalls)
+			})
 		})
 	}
 }
