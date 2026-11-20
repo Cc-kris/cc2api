@@ -214,6 +214,13 @@ func testEntClient(t *testing.T) *dbent.Client {
 // tests, and deleting shared rows would make shuffled execution order-dependent.
 func isolatedSuiteClient(t *testing.T) *dbent.Client {
 	t.Helper()
+	client, _ := isolatedSuiteDB(t)
+	return client
+}
+
+// isolatedSuiteDB exposes the SQL handle for repositories that mix Ent and SQL.
+func isolatedSuiteDB(t *testing.T) (*dbent.Client, *sql.DB) {
+	t.Helper()
 	ctx := context.Background()
 	name := fmt.Sprintf("isolated_suite_%d", atomic.AddUint64(&databaseSeq, 1))
 	_, err := integrationDB.ExecContext(ctx, "CREATE DATABASE "+name)
@@ -231,7 +238,7 @@ func isolatedSuiteClient(t *testing.T) *dbent.Client {
 	require.NoError(t, ApplyMigrations(ctx, db))
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	t.Cleanup(func() { _ = client.Close() })
-	return client
+	return client, db
 }
 
 func suiteEntTx(t *testing.T, client *dbent.Client) *dbent.Tx {

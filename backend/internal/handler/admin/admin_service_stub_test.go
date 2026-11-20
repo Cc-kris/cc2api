@@ -289,6 +289,14 @@ func (s *stubAdminService) DeleteGroup(ctx context.Context, id int64) error {
 	return nil
 }
 
+func (s *stubAdminService) DuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*service.Group, error) {
+	return nil, service.ErrGroupDuplicateUnsupported
+}
+
+func (s *stubAdminService) RecoverDuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*service.Group, error) {
+	return nil, service.ErrGroupDuplicateUnsupported
+}
+
 func (s *stubAdminService) GetGroupAPIKeys(ctx context.Context, groupID int64, page, pageSize int) ([]service.APIKey, int64, error) {
 	return s.apiKeys, int64(len(s.apiKeys)), nil
 }

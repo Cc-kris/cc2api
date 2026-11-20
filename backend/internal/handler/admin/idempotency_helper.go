@@ -37,10 +37,7 @@ func executeAdminIdempotent(
 		return &service.IdempotencyExecuteResult{Data: data}, nil
 	}
 
-	actorScope := "admin:0"
-	if subject, ok := middleware2.GetAuthSubjectFromContext(c); ok {
-		actorScope = "admin:" + strconv.FormatInt(subject.UserID, 10)
-	}
+	actorScope := adminActorScope(c)
 
 	return coordinator.Execute(c.Request.Context(), service.IdempotencyExecuteOptions{
 		Scope:          scope,
@@ -52,6 +49,15 @@ func executeAdminIdempotent(
 		RequireKey:     true,
 		TTL:            ttl,
 	}, execute)
+}
+
+// adminActorScope returns the idempotency actor scope for the authenticated admin.
+// It falls back to "admin:0" when no auth subject is set on the request.
+func adminActorScope(c *gin.Context) string {
+	if subject, ok := middleware2.GetAuthSubjectFromContext(c); ok {
+		return "admin:" + strconv.FormatInt(subject.UserID, 10)
+	}
+	return "admin:0"
 }
 
 func executeAdminIdempotentJSON(

@@ -126,6 +126,12 @@ func (Group) Fields() []ent.Field {
 			SchemaType(map[string]string{dialect.Postgres: "jsonb"}).
 			Comment("Video USD/second overrides by model family and resolution"),
 
+		// Internal idempotency identity for recovering an already committed duplicate.
+		field.String("duplicate_operation_id").
+			Optional().
+			Nillable().
+			MaxLen(64),
+
 		// Claude Code 客户端限制 (added by migration 029)
 		field.Bool("claude_code_only").
 			Default(false).

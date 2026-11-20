@@ -37,7 +37,17 @@ func newGroupRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor) *groupRep
 }
 
 func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) error {
-	builder := r.client.Group.Create().
+	_, err := createGroupRecord(ctx, r.client, groupIn)
+	if err == nil {
+		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
+			logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group create failed: group=%d err=%v", groupIn.ID, err)
+		}
+	}
+	return translatePersistenceError(err, nil, service.ErrGroupExists)
+}
+
+func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *service.Group) (*dbent.Group, error) {
+	builder := client.Group.Create().
 		SetName(groupIn.Name).
 		SetDescription(groupIn.Description).
 		SetPlatform(groupIn.Platform).
@@ -77,7 +87,8 @@ func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) er
 		SetRpmLimit(groupIn.RPMLimit).
 		SetLongContextPricingEnabled(groupIn.LongContextPricingEnabled).
 		SetModelPricing(groupModelPricingJSON(groupIn.ModelPricing)).
-		SetFailoverOnAnyError(groupIn.FailoverOnAnyError)
+		SetFailoverOnAnyError(groupIn.FailoverOnAnyError).
+		SetNillableDuplicateOperationID(nonEmptyStringPtr(groupIn.DuplicateOperationID))
 
 	if groupIn.VideoModelPrices != nil {
 		builder = builder.SetVideoModelPrices(groupIn.VideoModelPrices)
@@ -92,15 +103,13 @@ func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) er
 	builder = builder.SetSupportedModelScopes(groupIn.SupportedModelScopes)
 
 	created, err := builder.Save(ctx)
-	if err == nil {
-		groupIn.ID = created.ID
-		groupIn.CreatedAt = created.CreatedAt
-		groupIn.UpdatedAt = created.UpdatedAt
-		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
-			logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group create failed: group=%d err=%v", groupIn.ID, err)
-		}
+	if err != nil {
+		return nil, err
 	}
-	return translatePersistenceError(err, nil, service.ErrGroupExists)
+	groupIn.ID = created.ID
+	groupIn.CreatedAt = created.CreatedAt
+	groupIn.UpdatedAt = created.UpdatedAt
+	return created, nil
 }
 
 func (r *groupRepository) GetByID(ctx context.Context, id int64) (*service.Group, error) {

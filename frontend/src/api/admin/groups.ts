@@ -104,6 +104,95 @@ export async function create(groupData: CreateGroupRequest): Promise<AdminGroup>
 }
 
 /**
+ * Duplicate a group as an inactive copy. The Idempotency-Key is kept after
+ * ambiguous failures (network error, 5xx) so a retry replays the committed copy
+ * instead of creating another group. It is cleared after a definitive 4xx.
+ */
+const duplicateOperationKeys = new Map<string, string>()
+
+function getCurrentAdminID(): string | null {
+  try {
+    const rawUser = globalThis.localStorage?.getItem('auth_user')
+    if (!rawUser) return null
+    const user: unknown = JSON.parse(rawUser)
+    if (typeof user !== 'object' || user === null) return null
+    const id = (user as { id?: unknown }).id
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) return null
+    return String(id)
+  } catch {
+    return null
+  }
+}
+
+function duplicateStorageKey(adminID: string, id: number): string {
+  return `sub2api:admin:group-duplicate:${adminID}:${id}`
+}
+
+function readStoredDuplicateKey(storageKey: string): string | null {
+  try {
+    return globalThis.sessionStorage?.getItem(storageKey) ?? null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredDuplicateKey(storageKey: string, key: string | null): void {
+  try {
+    if (key) globalThis.sessionStorage?.setItem(storageKey, key)
+    else globalThis.sessionStorage?.removeItem(storageKey)
+  } catch {
+    // In-memory key reuse still works when session storage is unavailable.
+  }
+}
+
+/**
+ * The response interceptor rejects with a flat object { status, code, reason, message }.
+ * Only a 4xx that the server definitively rejected releases the key. A 409 is
+ * definitive only when its reason is GROUP_EXISTS. An in-progress 409
+ * (IDEMPOTENCY_IN_PROGRESS), a 409 without a parseable reason, and 5xx or network
+ * failures are ambiguous, so the key is kept for the retry.
+ */
+function isDefinitiveDuplicateFailure(error: unknown): boolean {
+  if (typeof error !== 'object' || !error) return false
+  const { status, reason } = error as { status?: unknown; reason?: unknown }
+  return status === 400 || status === 404 || (status === 409 && reason === 'GROUP_EXISTS')
+}
+
+export async function duplicate(id: number): Promise<AdminGroup> {
+  const adminID = getCurrentAdminID()
+  const storageKey = adminID ? duplicateStorageKey(adminID, id) : null
+  let idempotencyKey = storageKey
+    ? duplicateOperationKeys.get(storageKey) ?? readStoredDuplicateKey(storageKey)
+    : null
+  if (!idempotencyKey) {
+    const requestID =
+      globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    idempotencyKey = `group-duplicate-${adminID ?? 'unknown-admin'}-${id}-${requestID}`
+  }
+  if (storageKey) {
+    duplicateOperationKeys.set(storageKey, idempotencyKey)
+    writeStoredDuplicateKey(storageKey, idempotencyKey)
+  }
+
+  const clearKey = () => {
+    if (!storageKey) return
+    duplicateOperationKeys.delete(storageKey)
+    writeStoredDuplicateKey(storageKey, null)
+  }
+
+  try {
+    const { data } = await apiClient.post<AdminGroup>(`/admin/groups/${id}/duplicate`, undefined, {
+      headers: { 'Idempotency-Key': idempotencyKey }
+    })
+    clearKey()
+    return data
+  } catch (error: any) {
+    if (isDefinitiveDuplicateFailure(error)) clearKey()
+    throw error
+  }
+}
+
+/**
  * Update group
  * @param id - Group ID
  * @param updates - Fields to update
@@ -332,6 +421,7 @@ export const groupsAPI = {
   getById,
   getModelsListCandidates,
   create,
+  duplicate,
   update,
   delete: deleteGroup,
   toggleStatus,

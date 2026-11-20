@@ -59,6 +59,8 @@ type AdminService interface {
 	CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error)
 	UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error)
 	DeleteGroup(ctx context.Context, id int64) error
+	DuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error)
+	RecoverDuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error)
 	GetGroupAPIKeys(ctx context.Context, groupID int64, page, pageSize int) ([]APIKey, int64, error)
 	GetGroupRateMultipliers(ctx context.Context, groupID int64) ([]UserGroupRateEntry, error)
 	ClearGroupRateMultipliers(ctx context.Context, groupID int64) error
@@ -2386,6 +2388,16 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 
 	return group, nil
+}
+
+// DuplicateGroup creates an inactive copy of a group. See GroupService.DuplicateGroup.
+func (s *adminServiceImpl) DuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error) {
+	return NewGroupService(s.groupRepo, s.authCacheInvalidator).DuplicateGroup(ctx, sourceID, actorScope, operationKey)
+}
+
+// RecoverDuplicateGroup returns the committed copy for a duplicate operation. See GroupService.RecoverDuplicateGroup.
+func (s *adminServiceImpl) RecoverDuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error) {
+	return NewGroupService(s.groupRepo, s.authCacheInvalidator).RecoverDuplicateGroup(ctx, sourceID, actorScope, operationKey)
 }
 
 func (s *adminServiceImpl) DeleteGroup(ctx context.Context, id int64) error {

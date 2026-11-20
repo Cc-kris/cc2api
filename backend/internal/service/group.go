@@ -46,6 +46,9 @@ type Group struct {
 	VideoPrice1080P      *float64
 	VideoModelPrices     map[string]map[string]float64
 
+	// DuplicateOperationID is internal idempotency state for admin group duplication.
+	DuplicateOperationID string
+
 	// Claude Code 客户端限制
 	ClaudeCodeOnly  bool
 	FallbackGroupID *int64

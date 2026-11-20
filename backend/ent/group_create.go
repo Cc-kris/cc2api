@@ -406,6 +406,20 @@ func (_c *GroupCreate) SetVideoModelPrices(v map[string]map[string]float64) *Gro
 	return _c
 }
 
+// SetDuplicateOperationID sets the "duplicate_operation_id" field.
+func (_c *GroupCreate) SetDuplicateOperationID(v string) *GroupCreate {
+	_c.mutation.SetDuplicateOperationID(v)
+	return _c
+}
+
+// SetNillableDuplicateOperationID sets the "duplicate_operation_id" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableDuplicateOperationID(v *string) *GroupCreate {
+	if v != nil {
+		_c.SetDuplicateOperationID(*v)
+	}
+	return _c
+}
+
 // SetClaudeCodeOnly sets the "claude_code_only" field.
 func (_c *GroupCreate) SetClaudeCodeOnly(v bool) *GroupCreate {
 	_c.mutation.SetClaudeCodeOnly(v)
@@ -953,6 +967,11 @@ func (_c *GroupCreate) check() error {
 	if _, ok := _c.mutation.VideoRateMultiplier(); !ok {
 		return &ValidationError{Name: "video_rate_multiplier", err: errors.New(`ent: missing required field "Group.video_rate_multiplier"`)}
 	}
+	if v, ok := _c.mutation.DuplicateOperationID(); ok {
+		if err := group.DuplicateOperationIDValidator(v); err != nil {
+			return &ValidationError{Name: "duplicate_operation_id", err: fmt.Errorf(`ent: validator failed for field "Group.duplicate_operation_id": %w`, err)}
+		}
+	}
 	if _, ok := _c.mutation.ClaudeCodeOnly(); !ok {
 		return &ValidationError{Name: "claude_code_only", err: errors.New(`ent: missing required field "Group.claude_code_only"`)}
 	}
@@ -1141,6 +1160,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.VideoModelPrices(); ok {
 		_spec.SetField(group.FieldVideoModelPrices, field.TypeJSON, value)
 		_node.VideoModelPrices = value
+	}
+	if value, ok := _c.mutation.DuplicateOperationID(); ok {
+		_spec.SetField(group.FieldDuplicateOperationID, field.TypeString, value)
+		_node.DuplicateOperationID = &value
 	}
 	if value, ok := _c.mutation.ClaudeCodeOnly(); ok {
 		_spec.SetField(group.FieldClaudeCodeOnly, field.TypeBool, value)
@@ -1853,6 +1876,24 @@ func (u *GroupUpsert) UpdateVideoModelPrices() *GroupUpsert {
 // ClearVideoModelPrices clears the value of the "video_model_prices" field.
 func (u *GroupUpsert) ClearVideoModelPrices() *GroupUpsert {
 	u.SetNull(group.FieldVideoModelPrices)
+	return u
+}
+
+// SetDuplicateOperationID sets the "duplicate_operation_id" field.
+func (u *GroupUpsert) SetDuplicateOperationID(v string) *GroupUpsert {
+	u.Set(group.FieldDuplicateOperationID, v)
+	return u
+}
+
+// UpdateDuplicateOperationID sets the "duplicate_operation_id" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateDuplicateOperationID() *GroupUpsert {
+	u.SetExcluded(group.FieldDuplicateOperationID)
+	return u
+}
+
+// ClearDuplicateOperationID clears the value of the "duplicate_operation_id" field.
+func (u *GroupUpsert) ClearDuplicateOperationID() *GroupUpsert {
+	u.SetNull(group.FieldDuplicateOperationID)
 	return u
 }
 
@@ -2723,6 +2764,27 @@ func (u *GroupUpsertOne) UpdateVideoModelPrices() *GroupUpsertOne {
 func (u *GroupUpsertOne) ClearVideoModelPrices() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.ClearVideoModelPrices()
+	})
+}
+
+// SetDuplicateOperationID sets the "duplicate_operation_id" field.
+func (u *GroupUpsertOne) SetDuplicateOperationID(v string) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetDuplicateOperationID(v)
+	})
+}
+
+// UpdateDuplicateOperationID sets the "duplicate_operation_id" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateDuplicateOperationID() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateDuplicateOperationID()
+	})
+}
+
+// ClearDuplicateOperationID clears the value of the "duplicate_operation_id" field.
+func (u *GroupUpsertOne) ClearDuplicateOperationID() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearDuplicateOperationID()
 	})
 }
 
@@ -3802,6 +3864,27 @@ func (u *GroupUpsertBulk) UpdateVideoModelPrices() *GroupUpsertBulk {
 func (u *GroupUpsertBulk) ClearVideoModelPrices() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.ClearVideoModelPrices()
+	})
+}
+
+// SetDuplicateOperationID sets the "duplicate_operation_id" field.
+func (u *GroupUpsertBulk) SetDuplicateOperationID(v string) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetDuplicateOperationID(v)
+	})
+}
+
+// UpdateDuplicateOperationID sets the "duplicate_operation_id" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateDuplicateOperationID() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateDuplicateOperationID()
+	})
+}
+
+// ClearDuplicateOperationID clears the value of the "duplicate_operation_id" field.
+func (u *GroupUpsertBulk) ClearDuplicateOperationID() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.ClearDuplicateOperationID()
 	})
 }
 

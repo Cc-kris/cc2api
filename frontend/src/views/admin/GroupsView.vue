@@ -326,6 +326,21 @@
                 }}</span>
               </button>
               <button
+                data-testid="group-duplicate"
+                :disabled="duplicatingGroupIds.has(row.id)"
+                :aria-label="t('admin.groups.duplicate')"
+                :title="t('admin.groups.duplicate')"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                @click="handleDuplicate(row)"
+              >
+                <Icon name="copy" size="sm" />
+                <span class="text-xs">{{
+                  duplicatingGroupIds.has(row.id)
+                    ? t("admin.groups.duplicating")
+                    : t("admin.groups.duplicate")
+                }}</span>
+              </button>
+              <button
                 @click="handleDelete(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
               >
@@ -3584,6 +3599,7 @@ const initialSearchPrice = ref("");
 const createSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
 const editSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
 const showEditModal = ref(false);
+const duplicatingGroupIds = reactive(new Set<number>());
 const showDeleteDialog = ref(false);
 const showSortModal = ref(false);
 const submitting = ref(false);
@@ -4607,6 +4623,25 @@ const confirmDelete = async () => {
       error.response?.data?.detail || t("admin.groups.failedToDelete"),
     );
     console.error("Error deleting group:", error);
+  }
+};
+
+const handleDuplicate = async (group: AdminGroup) => {
+  if (duplicatingGroupIds.has(group.id)) return;
+  duplicatingGroupIds.add(group.id);
+  try {
+    const copy = await adminAPI.groups.duplicate(group.id);
+    appStore.showSuccess(
+      t("admin.groups.duplicateSuccess", { name: copy.name }),
+    );
+    loadGroups();
+  } catch (error: any) {
+    appStore.showError(
+      extractApiErrorMessage(error, t("admin.groups.duplicateFailed")),
+    );
+    console.error("Error duplicating group:", error);
+  } finally {
+    duplicatingGroupIds.delete(group.id);
   }
 };
 
