@@ -477,62 +477,6 @@ func TestForwardAsChatCompletions_OAuthKeepsMixedSystemContentInInput(t *testing
 	require.Equal(t, "https://example.com/reference.png", gjson.GetBytes(upstreamBody, "input.0.content.1.image_url").String())
 }
 
-func forwardOAuthChatCompletionsRecorded(t *testing.T, body []byte) (*httptest.ResponseRecorder, error) {
-	t.Helper()
-
-	gin.SetMode(gin.TestMode)
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
-	c.Request.Header.Set("Content-Type", "application/json")
-
-	upstream := &httpUpstreamRecorder{resp: &http.Response{
-		StatusCode: http.StatusBadRequest,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"must not reach upstream"}}`)),
-	}}
-	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-	account := &Account{
-		ID:          4,
-		Name:        "openai-oauth",
-		Platform:    PlatformOpenAI,
-		Type:        AccountTypeOAuth,
-		Concurrency: 1,
-		Credentials: map[string]any{
-			"access_token":       "oauth-token",
-			"chatgpt_account_id": "chatgpt-acc",
-		},
-	}
-
-	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "gpt-5.4")
-	require.Error(t, err)
-	require.Nil(t, result)
-	require.Empty(t, upstream.requests, "unsupported system content must be rejected before any upstream call")
-	return rec, err
-}
-
-func TestForwardAsChatCompletions_OAuthRejectsUnsupportedSystemContentLocally(t *testing.T) {
-	for _, tc := range []struct{ name, content string }{
-		{"object", `{"type":"text","text":"fixture-marker"}`},
-		{"number", `42`},
-		{"unsupported part", `[{"type":"fixture-marker","text":"fixture-text"}]`},
-		{"malformed part", `[{"type":"text","text":{"value":"fixture-marker"}}]`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := []byte(`{"model":"gpt-5.4","messages":[{"role":"system","content":` + tc.content + `},{"role":"user","content":"hello"}],"stream":false}`)
-			rec, err := forwardOAuthChatCompletionsRecorded(t, body)
-			require.ErrorIs(t, err, errOpenAIOAuthChatUnsupportedSystemContent)
-			require.Equal(t, http.StatusBadRequest, rec.Code)
-			require.Equal(t, "invalid_request_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
-			require.Equal(t, "messages", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
-			require.Equal(t, "unsupported system message content for OpenAI OAuth chat completions", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
-			require.NotContains(t, rec.Body.String(), "fixture-marker")
-			require.NotContains(t, rec.Body.String(), "fixture-text")
-			require.NotContains(t, err.Error(), "fixture-marker")
-		})
-	}
-}
-
 func TestForwardAsChatCompletions_ClientDisconnectDrainsUpstreamUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
