@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -1079,23 +1078,61 @@ func TestClient_GetUserInfo_ContextCanceled_RealCall(t *testing.T) {
 // Client.LoadCodeAssist - 真正调用方法的测试
 // ---------------------------------------------------------------------------
 
-// withMockBaseURLs 临时替换 BaseURLs，测试结束后恢复
-func withMockBaseURLs(t *testing.T, urls []string) {
+// newAPIFixtureClient sets the candidate bases and verifies the exact POST
+// sequence. A nil handler means only a pre-canceled request may be presented.
+func newAPIFixtureClient(t *testing.T, action string, handlers ...http.HandlerFunc) *Client {
 	t.Helper()
-	origBaseURLs := BaseURLs
-	origBaseURL := BaseURL
-	BaseURLs = urls
-	if len(urls) > 0 {
-		BaseURL = urls[0]
+	bases := make([]string, len(handlers))
+	wantCalls := 0
+	for i, handler := range handlers {
+		bases[i] = fmt.Sprintf("https://antigravity-fixture-%d.invalid", i+1)
+		if handler != nil {
+			wantCalls++
+		}
 	}
+	origBaseURLs, origBaseURL := BaseURLs, BaseURL
+	origAvailability := DefaultURLAvailability
+	BaseURLs, BaseURL = bases, bases[0]
+	DefaultURLAvailability = NewURLAvailability(URLAvailabilityTTL)
+	calls := 0
 	t.Cleanup(func() {
-		BaseURLs = origBaseURLs
-		BaseURL = origBaseURL
+		BaseURLs, BaseURL = origBaseURLs, origBaseURL
+		DefaultURLAvailability = origAvailability
+		if calls != wantCalls {
+			t.Errorf("%s: handled %d fixture requests, want %d", action, calls, wantCalls)
+		}
 	})
+
+	return &Client{httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer func() { _ = req.Body.Close() }()
+		}
+		if calls >= len(bases) {
+			t.Errorf("%s: unexpected request after %d fixture responses", action, calls)
+			return nil, errors.New("unexpected Antigravity fixture request")
+		}
+		wantURL := bases[calls] + "/v1internal:" + action
+		if req.Method != http.MethodPost || req.URL.String() != wantURL {
+			t.Errorf("request %d: got %s %s, want POST %s", calls+1, req.Method, req.URL, wantURL)
+			return nil, errors.New("unexpected Antigravity fixture request method or URL")
+		}
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		handler := handlers[calls]
+		if handler == nil {
+			t.Errorf("%s: non-canceled request reached cancellation fixture", action)
+			return nil, errors.New("unexpected Antigravity fixture dispatch")
+		}
+		calls++
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder.Result(), nil
+	})}}
 }
 
 func TestClient_LoadCodeAssist_Success_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("请求方法不匹配: got %s, want POST", r.Method)
 		}
@@ -1135,12 +1172,7 @@ func TestClient_LoadCodeAssist_Success_RealCall(t *testing.T) {
 			"currentTier": {"id": "free-tier", "name": "Free"},
 			"paidTier": {"id": "g1-pro-tier", "name": "Pro", "description": "Pro plan"}
 		}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	resp, rawResp, err := client.LoadCodeAssist(context.Background(), "test-token")
 	if err != nil {
 		t.Fatalf("LoadCodeAssist 失败: %v", err)
@@ -1167,15 +1199,10 @@ func TestClient_LoadCodeAssist_Success_RealCall(t *testing.T) {
 }
 
 func TestClient_LoadCodeAssist_HTTPError_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"forbidden"}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	_, _, err := client.LoadCodeAssist(context.Background(), "bad-token")
 	if err == nil {
 		t.Fatal("服务器返回 403 时应返回错误")
@@ -1189,16 +1216,11 @@ func TestClient_LoadCodeAssist_HTTPError_RealCall(t *testing.T) {
 }
 
 func TestClient_LoadCodeAssist_InvalidJSON_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{not valid json!!!`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	_, _, err := client.LoadCodeAssist(context.Background(), "token")
 	if err == nil {
 		t.Fatal("无效 JSON 响应应返回错误")
@@ -1209,29 +1231,20 @@ func TestClient_LoadCodeAssist_InvalidJSON_RealCall(t *testing.T) {
 }
 
 func TestClient_LoadCodeAssist_URLFallback_RealCall(t *testing.T) {
-	// 第一个 server 返回 500，第二个 server 返回成功
-	callCount := 0
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"internal"}`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{
-			"cloudaicompanionProject": "fallback-project",
-			"currentTier": {"id": "free-tier", "name": "Free"}
-		}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "loadCodeAssist",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"internal"}`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{
+				"cloudaicompanionProject": "fallback-project",
+				"currentTier": {"id": "free-tier", "name": "Free"}
+			}`))
+		},
+	)
 	resp, _, err := client.LoadCodeAssist(context.Background(), "token")
 	if err != nil {
 		t.Fatalf("LoadCodeAssist 应在 fallback 后成功: %v", err)
@@ -1239,49 +1252,33 @@ func TestClient_LoadCodeAssist_URLFallback_RealCall(t *testing.T) {
 	if resp.CloudAICompanionProject != "fallback-project" {
 		t.Errorf("CloudAICompanionProject 不匹配: got %s", resp.CloudAICompanionProject)
 	}
-	if callCount != 2 {
-		t.Errorf("应该调用了 2 个 server，实际调用 %d 次", callCount)
-	}
 }
 
 func TestClient_LoadCodeAssist_AllURLsFail_RealCall(t *testing.T) {
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"unavailable"}`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte(`{"error":"bad_gateway"}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "loadCodeAssist",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"unavailable"}`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"bad_gateway"}`))
+		},
+	)
 	_, _, err := client.LoadCodeAssist(context.Background(), "token")
-	if err == nil {
-		t.Fatal("所有 URL 都失败时应返回错误")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("expected final HTTP 502 error, got %v", err)
 	}
 }
 
 func TestClient_LoadCodeAssist_ContextCanceled_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(5 * time.Second)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "loadCodeAssist", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	_, _, err := client.LoadCodeAssist(ctx, "token")
-	if err == nil {
-		t.Fatal("context 取消时应返回错误")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
@@ -1290,7 +1287,7 @@ func TestClient_LoadCodeAssist_ContextCanceled_RealCall(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClient_FetchAvailableModels_Success_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("请求方法不匹配: got %s, want POST", r.Method)
 		}
@@ -1334,12 +1331,7 @@ func TestClient_FetchAvailableModels_Success_RealCall(t *testing.T) {
 				}
 			}
 		}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	resp, rawResp, err := client.FetchAvailableModels(context.Background(), "test-token", "project-abc")
 	if err != nil {
 		t.Fatalf("FetchAvailableModels 失败: %v", err)
@@ -1386,15 +1378,10 @@ func TestClient_FetchAvailableModels_Success_RealCall(t *testing.T) {
 }
 
 func TestClient_FetchAvailableModels_HTTPError_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"forbidden"}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	_, _, err := client.FetchAvailableModels(context.Background(), "bad-token", "proj")
 	if err == nil {
 		t.Fatal("服务器返回 403 时应返回错误")
@@ -1405,16 +1392,11 @@ func TestClient_FetchAvailableModels_HTTPError_RealCall(t *testing.T) {
 }
 
 func TestClient_FetchAvailableModels_InvalidJSON_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`<<<not json>>>`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	_, _, err := client.FetchAvailableModels(context.Background(), "token", "proj")
 	if err == nil {
 		t.Fatal("无效 JSON 响应应返回错误")
@@ -1425,26 +1407,17 @@ func TestClient_FetchAvailableModels_InvalidJSON_RealCall(t *testing.T) {
 }
 
 func TestClient_FetchAvailableModels_URLFallback_RealCall(t *testing.T) {
-	callCount := 0
-	// 第一个 server 返回 429，第二个 server 返回成功
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"models": {"model-a": {}}}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "fetchAvailableModels",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"models": {"model-a": {}}}`))
+		},
+	)
 	resp, _, err := client.FetchAvailableModels(context.Background(), "token", "proj")
 	if err != nil {
 		t.Fatalf("FetchAvailableModels 应在 fallback 后成功: %v", err)
@@ -1452,63 +1425,42 @@ func TestClient_FetchAvailableModels_URLFallback_RealCall(t *testing.T) {
 	if _, ok := resp.Models["model-a"]; !ok {
 		t.Error("应返回 fallback server 的模型")
 	}
-	if callCount != 2 {
-		t.Errorf("应该调用了 2 个 server，实际调用 %d 次", callCount)
-	}
 }
 
 func TestClient_FetchAvailableModels_AllURLsFail_RealCall(t *testing.T) {
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`not found`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`internal error`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "fetchAvailableModels",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`not found`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`internal error`))
+		},
+	)
 	_, _, err := client.FetchAvailableModels(context.Background(), "token", "proj")
-	if err == nil {
-		t.Fatal("所有 URL 都失败时应返回错误")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected final HTTP 500 error, got %v", err)
 	}
 }
 
 func TestClient_FetchAvailableModels_ContextCanceled_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(5 * time.Second)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "fetchAvailableModels", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	_, _, err := client.FetchAvailableModels(ctx, "token", "proj")
-	if err == nil {
-		t.Fatal("context 取消时应返回错误")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
 func TestClient_FetchAvailableModels_EmptyModels_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"models": {}}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	resp, rawResp, err := client.FetchAvailableModels(context.Background(), "token", "proj")
 	if err != nil {
 		t.Fatalf("FetchAvailableModels 失败: %v", err)
@@ -1529,22 +1481,17 @@ func TestClient_FetchAvailableModels_EmptyModels_RealCall(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClient_LoadCodeAssist_408Fallback_RealCall(t *testing.T) {
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusRequestTimeout)
-		_, _ = w.Write([]byte(`timeout`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"cloudaicompanionProject":"p2","currentTier":"free-tier"}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "loadCodeAssist",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusRequestTimeout)
+			_, _ = w.Write([]byte(`timeout`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"cloudaicompanionProject":"p2","currentTier":"free-tier"}`))
+		},
+	)
 	resp, _, err := client.LoadCodeAssist(context.Background(), "token")
 	if err != nil {
 		t.Fatalf("LoadCodeAssist 应在 408 fallback 后成功: %v", err)
@@ -1555,22 +1502,17 @@ func TestClient_LoadCodeAssist_408Fallback_RealCall(t *testing.T) {
 }
 
 func TestClient_FetchAvailableModels_404Fallback_RealCall(t *testing.T) {
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`not found`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"models":{"m1":{"quotaInfo":{"remainingFraction":1.0}}}}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "fetchAvailableModels",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`not found`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"models":{"m1":{"quotaInfo":{"remainingFraction":1.0}}}}`))
+		},
+	)
 	resp, _, err := client.FetchAvailableModels(context.Background(), "token", "proj")
 	if err != nil {
 		t.Fatalf("FetchAvailableModels 应在 404 fallback 后成功: %v", err)
