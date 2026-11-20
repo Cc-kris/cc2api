@@ -1478,6 +1478,13 @@ func schedulerSnapshotPlatforms() []string {
 	})
 }
 
+// isSchedulerSnapshotPlatform reports whether platform has a chat gateway and
+// therefore may own scheduler buckets.
+func isSchedulerSnapshotPlatform(platform string) bool {
+	spec, ok := domain.LookupPlatform(platform)
+	return ok && spec.Gateway != domain.PlatformGatewayNone
+}
+
 func schedulerBucketsForGroup(groupID int64) []SchedulerBucket {
 	if groupID <= 0 {
 		return nil
@@ -1501,7 +1508,9 @@ func schedulerCanonicalBuckets(groupID int64) []SchedulerBucket {
 }
 
 func (s *SchedulerSnapshotService) bucketsForPlatform(platform string, groupIDs []int64, seen map[batchSeenKey]struct{}) []SchedulerBucket {
-	if platform == "" {
+	if platform == "" || !isSchedulerSnapshotPlatform(platform) {
+		// Platforms without a chat gateway (seedace, ollama, unknown) never get
+		// scheduler buckets, including when an account-change event names them.
 		return nil
 	}
 	buckets := make([]SchedulerBucket, 0, len(groupIDs)*3)
