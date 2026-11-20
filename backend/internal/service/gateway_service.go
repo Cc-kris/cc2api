@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	mathrand "math/rand"
 	"net"
 	"net/http"
@@ -4090,6 +4091,133 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// claudeCodeNoopDeltaKeepaliveMinVersion 之后的 Claude Code 版本在原生 Anthropic 流中，
+// 用 content_block_delta 空增量替代 ping 作为下游 keepalive。
+const claudeCodeNoopDeltaKeepaliveMinVersion = "2.1.193"
+
+func shouldUseClaudeCodeNoopDeltaKeepalive(userAgent string) bool {
+	version := ExtractCLIVersion(userAgent)
+	if version == "" {
+		return false
+	}
+	return CompareVersions(version, claudeCodeNoopDeltaKeepaliveMinVersion) >= 0
+}
+
+func claudeCodeKeepaliveDeltaTypeForContentBlock(blockType string) string {
+	switch blockType {
+	case "text":
+		return "text_delta"
+	case "tool_use":
+		return "input_json_delta"
+	case "thinking":
+		return "thinking_delta"
+	default:
+		return ""
+	}
+}
+
+func claudeCodeKeepaliveFieldForDeltaType(deltaType string) string {
+	switch deltaType {
+	case "text_delta":
+		return "text"
+	case "input_json_delta":
+		return "partial_json"
+	case "thinking_delta":
+		return "thinking"
+	default:
+		return ""
+	}
+}
+
+func buildClaudeCodeNoopDeltaKeepalive(index int, deltaType string) (string, bool) {
+	fieldName := claudeCodeKeepaliveFieldForDeltaType(deltaType)
+	if fieldName == "" {
+		return "", false
+	}
+	return fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"%s\",\"%s\":\"\"}}\n\n", index, deltaType, fieldName), true
+}
+
+// noopDeltaKeepaliveState 记录已写给下游客户端的活动 content block，仅用于选择保活帧。
+type noopDeltaKeepaliveState struct {
+	index     int
+	deltaType string
+}
+
+func (st noopDeltaKeepaliveState) active() bool { return st.index >= 0 }
+
+// sseStrictIndex 只接受非负整数 index；小数、负数、字符串和缺失均视为无效，不做截断强转。
+func sseStrictIndex(data string) (int, bool) {
+	res := gjson.Get(data, "index")
+	if res.Type != gjson.Number {
+		return 0, false
+	}
+	v := res.Float()
+	if v < 0 || v != math.Trunc(v) || v > math.MaxInt32 {
+		return 0, false
+	}
+	return int(v), true
+}
+
+// afterFrames 按线上顺序逐个处理一次写出的整批完整帧（例如先关闭旧块、再开启新块）。
+func (st noopDeltaKeepaliveState) afterFrames(batch string) noopDeltaKeepaliveState {
+	rest := batch
+	for rest != "" {
+		frame := rest
+		if i := strings.Index(rest, "\n\n"); i >= 0 {
+			frame, rest = rest[:i+2], rest[i+2:]
+		} else {
+			rest = ""
+		}
+		st = st.afterFrame(frame)
+	}
+	return st
+}
+
+// afterFrame 根据已经写给客户端的完整 SSE 帧更新活动块。
+// 只有有效的 content_block_start 才会打开活动块；无法匹配的 delta 只会清除活动块，不会重新打开或改指向。
+func (st noopDeltaKeepaliveState) afterFrame(frame string) noopDeltaKeepaliveState {
+	cleared := noopDeltaKeepaliveState{index: -1}
+	eventName, data := splitSSEBlock(frame)
+	if data == "" || data == "[DONE]" || !gjson.Valid(data) {
+		return st
+	}
+	evType := gjson.Get(data, "type").String()
+	if evType == "" || (eventName != "" && eventName != evType) {
+		return st
+	}
+	switch evType {
+	case "message_start", "message_stop", "error":
+		return cleared
+	case "content_block_start":
+		idx, ok := sseStrictIndex(data)
+		if !ok {
+			return cleared
+		}
+		deltaType := claudeCodeKeepaliveDeltaTypeForContentBlock(gjson.Get(data, "content_block.type").String())
+		if deltaType == "" {
+			return cleared
+		}
+		return noopDeltaKeepaliveState{index: idx, deltaType: deltaType}
+	case "content_block_delta":
+		if !st.active() {
+			return st
+		}
+		idx, ok := sseStrictIndex(data)
+		deltaType := gjson.Get(data, "delta.type").String()
+		if ok && idx == st.index && deltaType == st.deltaType {
+			return st
+		}
+		return cleared
+	case "content_block_stop":
+		idx, ok := sseStrictIndex(data)
+		if ok && st.active() && idx == st.index {
+			return cleared
+		}
+		return st
+	}
+	return st
 }
 
 // isClaudeCodeClient 判断请求是否来自真正的 Claude Code 客户端。
@@ -8447,16 +8575,30 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	if s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
 		keepaliveInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
 	}
-	var keepaliveTicker *time.Ticker
+	// lastDataAt 必须先于 keepalive 计时器初始化，否则首次触发时会因 lastDataAt 晚于计时器起点而被跳过。
+	lastDataAt := time.Now()
+	var keepaliveTimer *time.Timer
 	if keepaliveInterval > 0 {
-		keepaliveTicker = time.NewTicker(keepaliveInterval)
-		defer keepaliveTicker.Stop()
+		keepaliveTimer = time.NewTimer(keepaliveInterval)
+		defer keepaliveTimer.Stop()
 	}
 	var keepaliveCh <-chan time.Time
-	if keepaliveTicker != nil {
-		keepaliveCh = keepaliveTicker.C
+	if keepaliveTimer != nil {
+		keepaliveCh = keepaliveTimer.C
 	}
-	lastDataAt := time.Now()
+	// 每次写出数据后从空闲点重新计时，避免固定 ticker 在数据刚到后立即触发并跳过一轮。
+	resetKeepaliveTimer := func() {
+		if keepaliveTimer == nil {
+			return
+		}
+		if !keepaliveTimer.Stop() {
+			select {
+			case <-keepaliveTimer.C:
+			default:
+			}
+		}
+		keepaliveTimer.Reset(keepaliveInterval)
+	}
 
 	// 仅发送一次错误事件，避免多次写入导致协议混乱（写失败时尽力通知客户端）。
 	// 事件格式遵循 Anthropic SSE 标准：{"type":"error","error":{"type":<reason>,"message":<message>}}
@@ -8489,6 +8631,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	needModelReplace := originalModel != mappedModel
 	clientDisconnected := false // 客户端断开标志，断开后继续读取上游以获取完整usage
 	sawTerminalEvent := false
+	// 版本感知的空增量 keepalive：仅在已知有效的活动内容块上替代 ping。
+	useNoopDeltaKeepalive := keepaliveInterval > 0 && c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
+	noopDeltaKeepalive := noopDeltaKeepaliveState{index: -1}
 	// 流式续写：已推给客户端的内容不撤回，中途断开时换号让新账号接着写
 	streamCont := StreamContinuationFromContext(c)
 	streamCont.BeginAttempt()
@@ -8757,6 +8902,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						}
 						flusher.Flush()
 						lastDataAt = time.Now()
+						resetKeepaliveTimer()
+						if useNoopDeltaKeepalive {
+							noopDeltaKeepalive = noopDeltaKeepalive.afterFrames(block)
+						}
 					}
 					if data != "" {
 						if firstTokenMs == nil && data != "[DONE]" {
@@ -8782,16 +8931,29 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				continue
 			}
 			if time.Since(lastDataAt) < keepaliveInterval {
+				resetKeepaliveTimer()
 				continue
 			}
-			// SSE ping 事件：Anthropic 原生格式，客户端会正确处理，
-			// 同时保持连接活跃防止 Cloudflare Tunnel 等代理断开
-			if _, werr := fmt.Fprint(w, "event: ping\ndata: {\"type\": \"ping\"}\n\n"); werr != nil {
+			// 上游事件只写完整事件之间的间隙，避免在半个 SSE 事件中插入帧破坏分帧。
+			if len(pendingEventLines) > 0 {
+				resetKeepaliveTimer()
+				continue
+			}
+			// Claude Code >=2.1.193 使用当前活动 content block 的空 delta 作为保活帧；
+			// 没有已知活动块或版本较旧时保持原有 SSE ping 事件。
+			keepaliveFrame := "event: ping\ndata: {\"type\": \"ping\"}\n\n"
+			if useNoopDeltaKeepalive && noopDeltaKeepalive.active() {
+				if frame, ok := buildClaudeCodeNoopDeltaKeepalive(noopDeltaKeepalive.index, noopDeltaKeepalive.deltaType); ok {
+					keepaliveFrame = frame
+				}
+			}
+			if _, werr := fmt.Fprint(w, keepaliveFrame); werr != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.gateway", "Client disconnected during keepalive ping, continuing to drain upstream for billing")
 				continue
 			}
 			flusher.Flush()
+			resetKeepaliveTimer()
 		}
 	}
 
