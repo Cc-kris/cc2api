@@ -1854,3 +1854,146 @@ func TestGeminiMessagesHandleStreamingResponse_ClosesToolBlockBeforeText(t *test
 	require.True(t, toolClosedBeforeText, "tool_use block must be closed before the text block starts")
 	require.Equal(t, -1, open, "stream ended with a content block still open")
 }
+
+func TestGeminiMessagesHandleStreamingResponse_ClosesTextAndThinkingBlocksBeforeToolUse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name         string
+		upstream     string
+		wantTokens   []string
+		wantPrevStop string
+	}{
+		{
+			name: "text_then_tool",
+			upstream: `data: {"candidates":[{"content":{"parts":[{"text":"Let me check."}]}}]}` + "\n\n" +
+				`data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_weather","args":{"city":"SF"}}}]},"finishReason":"STOP"}]}` + "\n\n" +
+				"data: [DONE]\n\n",
+			wantTokens: []string{
+				"start:text",
+				"delta:text_delta:Let me check.",
+				"stop:text",
+				"start:tool_use:get_weather",
+				`delta:input_json_delta:{"city":"SF"}`,
+				"stop:tool_use",
+			},
+			wantPrevStop: "stop:text",
+		},
+		{
+			name: "thinking_then_tool",
+			upstream: `data: {"candidates":[{"content":{"parts":[{"text":"Weighing options","thought":true}]}}]}` + "\n\n" +
+				`data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_weather","args":{"city":"SF"}}}]},"finishReason":"STOP"}]}` + "\n\n" +
+				"data: [DONE]\n\n",
+			wantTokens: []string{
+				"start:thinking",
+				"delta:thinking_delta:Weighing options",
+				"stop:thinking",
+				"start:tool_use:get_weather",
+				`delta:input_json_delta:{"city":"SF"}`,
+				"stop:tool_use",
+			},
+			wantPrevStop: "stop:thinking",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(tc.upstream)),
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+
+			svc := &GeminiMessagesCompatService{}
+			result, err := svc.handleStreamingResponse(c, resp, time.Now(), "claude-3-5-sonnet")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+
+			tokens := geminiMessagesStreamLifecycleTokens(t, rec.Body.String())
+			require.Equal(t, tc.wantTokens, tokens)
+
+			// tool_use must start only when the immediately preceding block is closed.
+			for i, tok := range tokens {
+				if tok == "start:tool_use:get_weather" {
+					require.Greater(t, i, 0)
+					require.Equal(t, tc.wantPrevStop, tokens[i-1], "previous block must be closed before tool_use starts")
+				}
+			}
+		})
+	}
+}
+
+// geminiMessagesStreamLifecycleTokens replays an Anthropic SSE stream into an ordered
+// list of "start:<type>", "delta:<delta_type>:<payload>" and "stop:<type>" tokens.
+// It fails the test on overlapping blocks or on a stop that does not match the open block.
+func geminiMessagesStreamLifecycleTokens(t *testing.T, raw string) []string {
+	t.Helper()
+	var tokens []string
+	openIndex := -1
+	openType := ""
+	for _, chunk := range strings.Split(raw, "\n\n") {
+		var eventName, dataLine string
+		for _, line := range strings.Split(chunk, "\n") {
+			switch {
+			case strings.HasPrefix(line, "event:"):
+				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			case strings.HasPrefix(line, "data:"):
+				dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			}
+		}
+		switch eventName {
+		case "content_block_start":
+			var payload struct {
+				Index        int `json:"index"`
+				ContentBlock struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+				} `json:"content_block"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(dataLine), &payload))
+			require.Equalf(t, -1, openIndex, "content block %d opened while block %d was still open", payload.Index, openIndex)
+			openIndex = payload.Index
+			openType = payload.ContentBlock.Type
+			if payload.ContentBlock.Type == "tool_use" {
+				tokens = append(tokens, "start:tool_use:"+payload.ContentBlock.Name)
+			} else {
+				tokens = append(tokens, "start:"+payload.ContentBlock.Type)
+			}
+		case "content_block_delta":
+			var payload struct {
+				Index int `json:"index"`
+				Delta struct {
+					Type        string `json:"type"`
+					Text        string `json:"text"`
+					Thinking    string `json:"thinking"`
+					PartialJSON string `json:"partial_json"`
+				} `json:"delta"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(dataLine), &payload))
+			require.Equal(t, openIndex, payload.Index, "delta must target the open block")
+			switch payload.Delta.Type {
+			case "text_delta":
+				tokens = append(tokens, "delta:text_delta:"+payload.Delta.Text)
+			case "thinking_delta":
+				tokens = append(tokens, "delta:thinking_delta:"+payload.Delta.Thinking)
+			case "input_json_delta":
+				tokens = append(tokens, "delta:input_json_delta:"+payload.Delta.PartialJSON)
+			default:
+				t.Fatalf("unexpected delta type %q", payload.Delta.Type)
+			}
+		case "content_block_stop":
+			var payload struct {
+				Index int `json:"index"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(dataLine), &payload))
+			require.Equal(t, openIndex, payload.Index, "content_block_stop must match the open block")
+			tokens = append(tokens, "stop:"+openType)
+			openIndex = -1
+			openType = ""
+		}
+	}
+	require.Equal(t, -1, openIndex, "stream ended with a content block still open")
+	return tokens
+}
