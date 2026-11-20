@@ -6924,7 +6924,20 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		if bodyHasSSEFraming(body) {
 			return s.handleSSEToJSON(resp, c, body, originalModel, mappedModel, account)
 		}
-		return nil, fmt.Errorf("parse response: invalid json response")
+		if account == nil || account.Platform != PlatformOpenAI || openAIUnarySSEAlreadyCommitted(c) {
+			return nil, fmt.Errorf("parse response: invalid json response")
+		}
+		// A 2xx protocol mismatch is not an account-health signal. Apply the
+		// normal OpenAI protocol-error rule to sanitized evidence before retrying.
+		// Unknown response formats may contain sensitive text; do not retain the
+		// raw body in rule matching or error diagnostics.
+		const message = "Upstream returned an invalid non-streaming response"
+		requestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
+		payload := []byte(`{"error":{"type":"upstream_error","message":"` + message + `"}}`)
+		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeChatCompletionsError); err != nil {
+			return nil, err
+		}
+		return nil, s.newOpenAIStreamFailoverError(c, account, false, requestID, payload, message, resp.Header)
 	}
 	if account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c) {
 		body, err = convertGrokResponseToOpenAICompact(body)
