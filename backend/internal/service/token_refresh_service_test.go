@@ -625,6 +625,38 @@ func TestTokenRefreshService_RefreshWithRetry_AntigravityRefreshFailed(t *testin
 	require.Equal(t, 0, repo.setErrorCalls) // Antigravity 可重试错误不设置错误状态
 }
 
+// TestTokenRefreshService_RefreshWithRetry_AntigravityRetryableFailureKeepsForceRefreshMarker
+// 强制刷新标记只在成功或不可重试终态时清除；可重试失败必须保留标记，供下一轮继续刷新。
+func TestTokenRefreshService_RefreshWithRetry_AntigravityRetryableFailureKeepsForceRefreshMarker(t *testing.T) {
+	repo := &tokenRefreshAccountRepo{}
+	cfg := &config.Config{
+		TokenRefresh: config.TokenRefreshConfig{
+			MaxRetries:          1,
+			RetryBackoffSeconds: 0,
+		},
+	}
+	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, cfg, nil)
+	account := &Account{
+		ID:       3711,
+		Platform: PlatformAntigravity,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			antigravityForceTokenRefreshExtraKey:       true,
+			antigravityForceTokenRefreshReasonExtraKey: "401_invalid",
+		},
+	}
+	refresher := &tokenRefresherStub{
+		err: errors.New("network error"), // 可重试错误
+	}
+
+	err := service.refreshWithRetryWithRateGate(context.Background(), account, refresher, refresher, time.Hour, nil)
+	require.Error(t, err)
+	require.Equal(t, 0, repo.updateExtraCalls, "retryable failure must not clear the force-refresh marker")
+	require.Equal(t, 0, repo.setErrorCalls)
+	require.Equal(t, true, account.Extra[antigravityForceTokenRefreshExtraKey])
+	require.Equal(t, "401_invalid", account.Extra[antigravityForceTokenRefreshReasonExtraKey])
+}
+
 // TestTokenRefreshService_RefreshWithRetry_AntigravityNonRetryableError 测试 Antigravity 不可重试错误
 func TestTokenRefreshService_RefreshWithRetry_AntigravityNonRetryableError(t *testing.T) {
 	repo := &tokenRefreshAccountRepo{}
