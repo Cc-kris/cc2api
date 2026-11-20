@@ -42,7 +42,7 @@ func TestChatCompletionsToResponsesPreservesXSearchTool(t *testing.T) {
 }
 
 func TestResponsesToChatCompletionsPreservesXSearchTool(t *testing.T) {
-	enabled := true
+	enabled, disabled := true, false
 	req := &ResponsesRequest{
 		Model: "grok-4.5",
 		Input: json.RawMessage(`"latest xAI post"`),
@@ -53,7 +53,7 @@ func TestResponsesToChatCompletionsPreservesXSearchTool(t *testing.T) {
 			FromDate:                 "2026-08-01",
 			ToDate:                   "2026-08-10",
 			EnableImageUnderstanding: &enabled,
-			EnableVideoUnderstanding: &enabled,
+			EnableVideoUnderstanding: &disabled,
 		}},
 		ToolChoice: json.RawMessage(`{"type":"x_search"}`),
 	}
@@ -64,6 +64,12 @@ func TestResponsesToChatCompletionsPreservesXSearchTool(t *testing.T) {
 	require.Equal(t, "x_search", chat.Tools[0].Type)
 	require.Equal(t, []string{"xai"}, chat.Tools[0].AllowedXHandles)
 	require.Equal(t, []string{"spam"}, chat.Tools[0].ExcludedXHandles)
+	require.Equal(t, "2026-08-01", chat.Tools[0].FromDate)
+	require.Equal(t, "2026-08-10", chat.Tools[0].ToDate)
+	require.NotNil(t, chat.Tools[0].EnableImageUnderstanding)
+	require.True(t, *chat.Tools[0].EnableImageUnderstanding)
+	require.NotNil(t, chat.Tools[0].EnableVideoUnderstanding)
+	require.False(t, *chat.Tools[0].EnableVideoUnderstanding)
 	require.JSONEq(t, `{"type":"x_search"}`, string(chat.ToolChoice))
 }
 
