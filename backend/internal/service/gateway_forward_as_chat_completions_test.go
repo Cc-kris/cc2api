@@ -30,6 +30,12 @@ func TestExtractCCReasoningEffortFromBody(t *testing.T) {
 		require.Equal(t, "xhigh", *got)
 	})
 
+	t.Run("DeepSeek max effort uses the current xhigh audit value", func(t *testing.T) {
+		got := extractCCReasoningEffortFromBody([]byte(`{"model":"deepseek-v4-pro","reasoning_effort":"max"}`))
+		require.NotNil(t, got)
+		require.Equal(t, "xhigh", *got)
+	})
+
 	t.Run("missing effort", func(t *testing.T) {
 		require.Nil(t, extractCCReasoningEffortFromBody([]byte(`{"model":"gpt-5"}`)))
 	})
