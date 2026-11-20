@@ -51,6 +51,8 @@ func TestAntigravityAC143ForwardAuditPersists(t *testing.T) {
 		stream                    bool
 	}{
 		{"unary default", "X-Request-Id", "fixture-default", "fixture-default", false},
+		{"SSE default", "X-Request-Id", "fixture-default", "fixture-default", true},
+		{"unary custom", "X-Fixture-Id", "fixture-custom", "fixture-custom", false},
 		{"SSE custom Unicode", "X-Fixture-Id", "a" + strings.Repeat("😀", 32), "a" + strings.Repeat("😀", 31), true},
 		{"unary rejects control", "X-Fixture-Id", "before\x01after", "", false},
 		{"SSE blank custom", "X-Fixture-Id", "   ", "", true},
