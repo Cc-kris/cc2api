@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/redis/go-redis/v9"
@@ -226,4 +227,73 @@ func TestQuotaJournalConcurrentReplayAndDirectPersistence(t *testing.T) {
 	require.Equal(t, 15.0, rec.MonthlyUsageUSD)
 	require.EqualValues(t, 0, integrationRedis.XLen(ctx, quotaJournalKey).Val())
 	require.EqualValues(t, 0, integrationRedis.HLen(ctx, quotaJournalPendingKey).Val())
+}
+
+func TestQuotaJournalFlusherStopDrainsRealStorage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client := isolatedSuiteClient(t)
+	rdb := testRedis(t)
+	cache := &billingCache{rdb: rdb}
+	repo := &userPlatformQuotaRepository{client: client}
+
+	platforms := []string{"openai", "gemini"}
+	users := make([]int64, len(platforms))
+	rowIDs := make([]int64, len(platforms))
+	for i, platform := range platforms {
+		users[i] = mustCreateUserForQuota(t, client)
+		mustSeedQuotaRow(t, ctx, repo, users[i], platform)
+		row, err := repo.GetByUserPlatform(ctx, users[i], platform)
+		require.NoError(t, err)
+		rowIDs[i] = row.RowID
+	}
+	assertUsage := func(want ...float64) {
+		t.Helper()
+		for i, platform := range platforms {
+			row, err := repo.GetByUserPlatform(ctx, users[i], platform)
+			require.NoError(t, err)
+			require.Equal(t, want[i], row.DailyUsageUSD, platform)
+			require.Equal(t, want[i], row.WeeklyUsageUSD, platform)
+			require.Equal(t, want[i], row.MonthlyUsageUSD, platform)
+		}
+	}
+
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	for i, cost := range []float64{0.25, 0.5, 1.25} {
+		j := i % len(platforms)
+		ok, err := cache.CaptureQuotaUsageForRow(ctx, users[j], platforms[j], cost, at, time.Hour, rowIDs[j])
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	const batchSize = 2
+	prefix, err := cache.ReadQuotaUsage(ctx, batchSize)
+	require.NoError(t, err)
+	require.Len(t, prefix, batchSize)
+	// Simulate a preceding worker that committed a full batch but never ACKed.
+	require.NoError(t, repo.ApplyQuotaUsage(ctx, prefix))
+	assertUsage(0.25, 0.5)
+	length, err := rdb.XLen(ctx, quotaJournalKey).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, length)
+
+	cfg := &config.Config{}
+	cfg.Billing.UserPlatformQuotaFlusherEnabled = true
+	cfg.Billing.UserPlatformQuotaFlushIntervalMs = int(time.Hour / time.Millisecond)
+	cfg.Billing.UserPlatformQuotaFlushBatchSize = batchSize
+	flusher := service.NewUserPlatformQuotaUsageFlusher(cfg, cache, NewUserPlatformQuotaServiceAdapter(repo))
+	flusher.Start()
+	flusher.Stop() // no periodic tick: only shutdown can drain and ACK the journal
+	flusher.Stop()
+
+	assertUsage(1.5, 0.5)
+	remaining, err := cache.ReadQuotaUsage(ctx, batchSize)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+	pending, err := rdb.HLen(ctx, quotaJournalPendingKey).Result()
+	require.NoError(t, err)
+	require.Zero(t, pending)
+	stats := flusher.Stats()
+	require.EqualValues(t, 2, stats["flush_success"])
+	require.EqualValues(t, 3, stats["flush_batch_size"])
+	require.Zero(t, stats["flush_error"])
 }
