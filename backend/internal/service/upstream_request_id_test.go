@@ -186,3 +186,32 @@ func TestRecordUsage_UpstreamRequestIDDoesNotChangeBilling(t *testing.T) {
 	require.Equal(t, "oneapi-1", *runOpenAI(oneapi, false).UpstreamRequestID)
 	require.Nil(t, runOpenAI(oneapi, true).UpstreamRequestID, "WS turns stay NULL")
 }
+
+func TestUsageUpstreamRequestIDPtr_WSModeStaysNilAcrossHeaderMatrix(t *testing.T) {
+	headers := http.Header{}
+	headers.Set("X-Request-ID", "req_default")
+	headers.Set("X-Oneapi-Request-Id", "oneapi-ws")
+	cases := []struct {
+		name      string
+		account   *Account
+		wantNonWS string
+	}{
+		{"default_header", &Account{Platform: PlatformOpenAI}, "req_default"},
+		{"configured_header", &Account{Platform: PlatformOpenAI, Extra: map[string]any{AccountExtraUpstreamRequestIDHeader: "X-Oneapi-Request-Id"}}, "oneapi-ws"},
+		{"blank_configured_falls_to_default", &Account{Platform: PlatformOpenAI, Extra: map[string]any{AccountExtraUpstreamRequestIDHeader: "   "}}, "req_default"},
+		{"missing_configured_header", &Account{Platform: PlatformOpenAI, Extra: map[string]any{AccountExtraUpstreamRequestIDHeader: "X-Absent"}}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Nil(t, usageUpstreamRequestIDPtr(tc.account, headers, true), "WS turns must not record an upstream request id")
+			require.Nil(t, usageUpstreamRequestIDPtr(tc.account, nil, true), "WS turns with no headers stay NULL")
+			got := usageUpstreamRequestIDPtr(tc.account, headers, false)
+			if tc.wantNonWS == "" {
+				require.Nil(t, got)
+			} else {
+				require.NotNil(t, got)
+				require.Equal(t, tc.wantNonWS, *got, "non-WS control must read the same header")
+			}
+		})
+	}
+}
