@@ -51,3 +51,35 @@ func TestGetAvailableModels_AC151PassthroughIgnoresStaleMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestSupportsOpenAIRequestModel_AC151PassthroughIgnoresStaleMapping(t *testing.T) {
+	const stale = "stale-fixture-alias"
+	passthroughOAuth := &Account{
+		ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"model_mapping": map[string]any{stale: "gpt-5.4"}},
+		Extra:       map[string]any{"openai_passthrough": true},
+	}
+	passthroughAPIKey := &Account{
+		ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"model_mapping": map[string]any{stale: "gpt-5.4"}},
+		Extra:       map[string]any{"openai_passthrough": true},
+	}
+	ordinary := &Account{
+		ID: 3, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"model_mapping": map[string]any{"configured": "gpt-5.4"}},
+	}
+
+	// Passthrough forwards the requested model unchanged, so a stale mapping
+	// must not make it ineligible.
+	require.True(t, supportsOpenAIRequestModel(passthroughOAuth, stale, false))
+	require.True(t, supportsOpenAIRequestModel(passthroughAPIKey, stale, false))
+	// A model absent from the stale mapping must still be accepted by passthrough.
+	require.True(t, supportsOpenAIRequestModel(passthroughOAuth, "gpt-5.4", false))
+	require.True(t, supportsOpenAIRequestModel(passthroughAPIKey, "gpt-5.4", false))
+	// Retirement still applies to passthrough OAuth on the requested model.
+	require.False(t, supportsOpenAIRequestModel(passthroughOAuth, "gpt-5.5", false))
+
+	// Ordinary mapped accounts keep their allowlist.
+	require.True(t, supportsOpenAIRequestModel(ordinary, "configured", false))
+	require.False(t, supportsOpenAIRequestModel(ordinary, stale, false))
+}

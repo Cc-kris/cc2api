@@ -100,6 +100,11 @@ func supportsOpenAIRequestModel(account *Account, requestedModel string, require
 		isRetiredOpenAISubscriptionModel(account, resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)) {
 		return false
 	}
+	// Passthrough forwards the requested model without model_mapping, so the
+	// stored mapping must not gate eligibility. Compact keeps its own mapping.
+	if account.IsOpenAIPassthroughEnabled() && !requireCompact {
+		return true
+	}
 	if account.IsOpenAIOAuth() && !account.IsOpenAIPassthroughEnabled() && len(account.GetModelMapping()) == 0 {
 		// Check before Codex normalization can turn a foreign name into a default model.
 		if requireCompact {
