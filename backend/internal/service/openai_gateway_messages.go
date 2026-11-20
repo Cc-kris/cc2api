@@ -575,6 +575,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	request.Model = upstreamModel
 	normalizeGLM53AnthropicRequest(&request, upstreamModel)
+	reasoningEffort := nativeMessagesReasoningEffort(&request, upstreamModel)
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
@@ -627,10 +628,16 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		return s.handleAnthropicErrorResponse(resp, c, account)
 	}
+	var result *OpenAIForwardResult
 	if request.Stream {
-		return s.forwardNativeAnthropicStream(resp, c, originalModel, billingModel, upstreamModel, startTime)
+		result, err = s.forwardNativeAnthropicStream(resp, c, originalModel, billingModel, upstreamModel, startTime)
+	} else {
+		result, err = s.forwardNativeAnthropicJSON(resp, c, originalModel, billingModel, upstreamModel, startTime)
 	}
-	return s.forwardNativeAnthropicJSON(resp, c, originalModel, billingModel, upstreamModel, startTime)
+	if result != nil {
+		result.ReasoningEffort = reasoningEffort
+	}
+	return result, err
 }
 
 // isGLM53Model reports whether the upstream model is GLM-5.3.
@@ -653,7 +660,7 @@ func normalizeGLM53AnthropicRequest(req *apicompat.AnthropicRequest, upstreamMod
 		raw = req.Thinking.Type
 	}
 	var effort string
-	switch strings.NewReplacer("-", "", "_", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(raw))) {
+	switch normalizeGLMEffortToken(raw) {
 	case "disabled", "off", "none", "minimal", "low":
 		effort = "low"
 	case "enabled", "adaptive", "medium", "high":
@@ -764,6 +771,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	chatReq.Stream = anthropicReq.Stream
 	if chatReq.Stream {
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
+	}
+	if isGLMFamilyModel(upstreamModel) {
+		chatReq.ReasoningEffort = glmChatEffort(chatReq.ReasoningEffort, isGLM53Model(upstreamModel))
 	}
 	chatBody, err := json.Marshal(chatReq)
 	if err != nil {

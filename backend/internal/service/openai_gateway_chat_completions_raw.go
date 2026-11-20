@@ -92,6 +92,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	if upstreamModel != originalModel {
 		upstreamBody = ReplaceModelInBody(body, upstreamModel)
 	}
+	upstreamBody = normalizeGLMChatRequestEffort(upstreamBody, upstreamModel)
 	if account.IsGrok() {
 		var err error
 		upstreamBody, err = normalizeGrokHighReasoningEffort(upstreamBody, upstreamModel, "reasoning_effort", "reasoningEffort")
