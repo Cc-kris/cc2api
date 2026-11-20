@@ -3884,6 +3884,19 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	apiKey := getAPIKeyFromContext(c)
 	imageGenerationAllowed := GroupAllowsImageGeneration(apiKeyGroup(apiKey))
 	imagePermissionIntent, imageBillingIntent := openAIPassthroughImageIntent(reqModel, body, !imageGenerationAllowed)
+	if !imageGenerationAllowed && !imagePermissionIntent {
+		strippedBody, stripped, stripErr := stripOpenAIImageGenerationToolDeclarationsFromBody(body)
+		if stripErr != nil {
+			return nil, stripErr
+		}
+		if stripped {
+			body = strippedBody
+			// Classify the final wire body with permission enabled, so a rewritten
+			// body that still requires image permission is denied below.
+			imagePermissionIntent, imageBillingIntent = openAIPassthroughImageIntent(reqModel, body, true)
+			logger.LegacyPrintf("service.openai_gateway", "[OpenAI 自动透传] Removed /responses image_generation tool declaration for disabled group")
+		}
+	}
 	if imagePermissionIntent {
 		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
@@ -3893,19 +3906,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			},
 		})
 		return nil, errors.New("image generation disabled for group")
-	}
-	if !imageGenerationAllowed {
-		strippedBody, stripped, stripErr := stripOpenAIImageGenerationToolDeclarationsFromBody(body)
-		if stripErr != nil {
-			return nil, stripErr
-		}
-		if stripped {
-			body = strippedBody
-			// The wire body changed; classify billing from what is sent, not
-			// from a passive declaration stripped for a disabled group.
-			_, imageBillingIntent = openAIPassthroughImageIntent(reqModel, body, false)
-			logger.LegacyPrintf("service.openai_gateway", "[OpenAI 自动透传] Removed /responses image_generation tool declaration for disabled group")
-		}
 	}
 
 	imageBillingModel := ""

@@ -89,6 +89,34 @@ func TestOpenAIPassthroughImageIntentPreservesGateAndBilling(t *testing.T) {
 	})
 }
 
+// TestOpenAIPassthroughStripUniqueKeyClassification pins the post-strip billing
+// for bodies with unique keys. The strip path keeps the reparse, so these
+// fixtures document the classification it produces.
+func TestOpenAIPassthroughStripUniqueKeyClassification(t *testing.T) {
+	for _, tt := range []struct{ name, body string }{
+		{"top-level image tool", `{"tools":[{"type":"image_generation"}],"input":"hello"}`},
+		{"image namespace with function tool", `{"tools":[{"type":"namespace","name":"image_gen"},{"type":"function","name":"f"}]}`},
+		{"additional_tools image only", `{"input":[{"type":"additional_tools","tools":[{"type":"image_generation"}]}]}`},
+		{"additional_tools mixed with top-level image", `{"input":[{"type":"additional_tools","tools":[{"type":"image_generation"},{"type":"function","name":"f"}]}],"tools":[{"type":"image_generation"}]}`},
+		{"non-image tool_choice with passive tool", `{"tool_choice":"auto","tools":[{"type":"image_generation"}]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.body)
+			permission, billing := openAIPassthroughImageIntent("gpt-5", body, true)
+			require.False(t, permission)
+			require.True(t, billing)
+
+			stripped, removed, err := stripOpenAIImageGenerationToolDeclarationsFromBody(body)
+			require.NoError(t, err)
+			require.True(t, removed)
+
+			postStripPermission, postStripBilling := openAIPassthroughImageIntent("gpt-5", stripped, true)
+			require.False(t, postStripPermission)
+			require.False(t, postStripBilling)
+		})
+	}
+}
+
 func BenchmarkOpenAIPassthroughImageIntent(b *testing.B) {
 	body := []byte(`{"input":[{"content":"` + strings.Repeat("a", 2<<20) + `"}],"model":"gpt-5","tools":[{"type":"image_generation"}]}`)
 	b.Run("separate", func(b *testing.B) {
