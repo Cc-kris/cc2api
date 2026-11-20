@@ -80,6 +80,37 @@ func TestAntigravityCompatTransformer_MixedGeminiToolFlag(t *testing.T) {
 	}
 }
 
+func TestAntigravityCompatTransformer_MultiTurnToolHistory(t *testing.T) {
+	// A prior tool_use and its tool_result must reach the Gemini body as a matching
+	// functionCall/functionResponse pair, with the name recovered from the tool_use id.
+	body := []byte(`{
+		"model":"fixture-alias",
+		"messages":[
+			{"role":"user","content":"look it up"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"toolu_fixture","name":"fixture_lookup","input":{"q":"fixture-query"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fixture","content":"fixture-result"}]}
+		],
+		"max_tokens":256
+	}`)
+	var request antigravity.ClaudeRequest
+	require.NoError(t, json.Unmarshal(body, &request))
+	svc := &AntigravityGatewayService{}
+	wire, err := svc.buildAntigravityCompatGeminiBody(context.Background(), body, &request, "fixture-project", "gemini-3.1-pro-high")
+	require.NoError(t, err)
+
+	contents := gjson.GetBytes(wire, "request.contents")
+	require.Equal(t, int64(3), contents.Get("#").Int())
+	require.Equal(t, "user", contents.Get("0.role").String())
+	require.Equal(t, "model", contents.Get("1.role").String())
+	require.Equal(t, "fixture_lookup", contents.Get("1.parts.0.functionCall.name").String())
+	require.Equal(t, "fixture-query", contents.Get("1.parts.0.functionCall.args.q").String())
+	require.Equal(t, "user", contents.Get("2.role").String())
+	require.Equal(t, "fixture_lookup", contents.Get("2.parts.0.functionResponse.name").String())
+	require.Contains(t, contents.Get("2.parts.0.functionResponse").Raw, "fixture-result")
+	require.False(t, contents.Get("1.parts.0.functionCall.id").Exists())
+	require.False(t, contents.Get("2.parts.0.functionResponse.id").Exists())
+}
+
 func TestAntigravityCompatTransformer_MappedGeminiGenerationConfig(t *testing.T) {
 	// The compatibility body builder receives the mapped model separately from the client model.
 	body := []byte(`{
