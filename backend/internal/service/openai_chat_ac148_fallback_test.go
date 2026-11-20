@@ -89,6 +89,44 @@ func TestOpenAIChatAC148BoundedStructuredInputFallback(t *testing.T) {
 	}
 }
 
+func TestOpenAIChatAC148CommittedDownstreamSSENoReplay(t *testing.T) {
+	const (
+		base     = "https://compat.fixture.invalid/api/v4"
+		original = `{"model":"fixture-chat","messages":[{"role":"user","content":"hello"}],"stream":true}`
+		invalid  = `{"error":{"type":"invalid_request_error","code":"invalid_type","param":"input","message":"Invalid type for 'input': expected a string, but got an array instead."}}`
+		prefix   = "data: {\"id\":\"chatcmpl_prefix\"}\n\n"
+	)
+	body := []byte(original)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(original))
+	// Commit the downstream SSE stream before the upstream 400 arrives.
+	_, _ = c.Writer.WriteString(prefix)
+	c.Writer.Flush()
+	upstream := &httpUpstreamRecorder{
+		resp: &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(invalid))},
+	}
+	account := rawChatCompletionsTestAccount()
+	account.Credentials["base_url"] = base
+	account.Credentials["model_mapping"] = map[string]any{"fixture-chat": "gpt-5.4"}
+	account.Extra = map[string]any{
+		openai_compat.ExtraKeyResponsesMode:      string(openai_compat.ResponsesSupportModeAuto),
+		openai_compat.ExtraKeyResponsesSupported: true,
+	}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	result, err := svc.ForwardAsChatCompletions(c.Request.Context(), c, account, body, "", "")
+
+	// Committed output must not trigger the chat-completions replay.
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, base+"/responses", upstream.requests[0].URL.String())
+	require.Error(t, err)
+	require.Nil(t, result)
+	require.True(t, strings.HasPrefix(rec.Body.String(), prefix))
+	require.Contains(t, rec.Body.String(), `"invalid_request_error"`)
+	require.NotContains(t, rec.Body.String(), "[DONE]")
+	require.NotContains(t, rec.Body.String(), `"ok"`)
+}
+
 func TestOpenAIChatAC148StreamingStructuredInputRejection(t *testing.T) {
 	const (
 		base     = "https://compat.fixture.invalid/api/v4"
