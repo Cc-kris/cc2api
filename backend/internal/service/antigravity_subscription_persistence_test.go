@@ -97,3 +97,46 @@ func TestAntigravitySubscriptionCredentialsDistinguishNoObservationFromHealthy(t
 	require.Equal(t, "Pro", credentials["plan_type"])
 	require.Equal(t, "", credentials["subscription_status"])
 }
+
+func TestAntigravityUltraAbnormalThenConfirmedHealthyThroughObservationPath(t *testing.T) {
+	ctx := context.Background()
+	var oauth AntigravityOAuthService
+	account := &Account{ID: 77, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"access_token":  "fixture-old-access",
+		"refresh_token": "fixture-manual-refresh",
+	}}
+	repo := &antigravitySubscriptionRepoSpy{}
+
+	// Same sequence as enrichment, token build and persistence; no OAuth exchange or provider call.
+	persistObservation := func(resp *antigravity.LoadCodeAssistResponse) {
+		observation := NormalizeAntigravitySubscription(resp)
+		info := &AntigravityTokenInfo{AccessToken: "fixture-renewed-access"}
+		info.applyCodeAssistResult(&loadCodeAssistResult{ProjectID: "fixture-project", Subscription: &observation})
+		credentials := MergeCredentials(account.Credentials, oauth.BuildAccountCredentials(info))
+		require.NoError(t, persistAccountCredentials(ctx, repo, account, credentials))
+	}
+
+	// Step 1: Ultra tier with an ineligible reason is persisted as abnormal, plan kept.
+	persistObservation(&antigravity.LoadCodeAssistResponse{
+		PaidTier:        &antigravity.PaidTierInfo{ID: "g1-ultra-tier"},
+		IneligibleTiers: []*antigravity.IneligibleTier{{ReasonMessage: " fixture ineligible tier "}},
+	})
+	require.Equal(t, 1, repo.writes)
+	require.Equal(t, "Ultra", repo.stored["plan_type"])
+	require.Equal(t, "abnormal", repo.stored["subscription_status"])
+	require.NotContains(t, repo.stored, "subscription_error")
+	require.Equal(t, "fixture-project", repo.stored["project_id"])
+	require.Equal(t, "fixture-manual-refresh", repo.stored["refresh_token"])
+
+	// Step 2: a confirmed healthy Ultra observation replaces the stored abnormal status with empty.
+	persistObservation(&antigravity.LoadCodeAssistResponse{
+		PaidTier: &antigravity.PaidTierInfo{ID: "g1-ultra-tier"},
+	})
+	require.Equal(t, 2, repo.writes)
+	require.Equal(t, "Ultra", repo.stored["plan_type"])
+	require.Contains(t, repo.stored, "subscription_status")
+	require.Equal(t, "", repo.stored["subscription_status"])
+	require.NotContains(t, repo.stored, "subscription_error")
+	require.Equal(t, "fixture-project", repo.stored["project_id"])
+	require.Equal(t, "fixture-manual-refresh", repo.stored["refresh_token"])
+}
