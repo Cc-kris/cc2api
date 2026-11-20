@@ -27,6 +27,66 @@ func (r *messagesWebSearchRecorder) SearchWithBestProvider(_ context.Context, re
 	return &websearch.SearchResponse{Query: req.Query, Results: []websearch.SearchResult{r.result}}, "fixture-search", nil
 }
 
+func TestGatewayService_Forward_AnthropicAPIKeyWebSearchMixedToolsPassthrough(t *testing.T) {
+	previous, _ := webSearchEmulationCache.Load().(*cachedWebSearchEmulationConfig)
+	t.Cleanup(func() { webSearchEmulationCache.Store(previous) })
+	clearGlobalWebSearchConfig()
+
+	const (
+		model         = "claude-sonnet-4-6"
+		modelBase     = "https://model.example.invalid"
+		fixtureAPIKey = "fixture-anthropic-api-key"
+		body          = `{"model":"` + model + `","max_tokens":256,"messages":[{"role":"user","content":[{"type":"text","text":"fixture search query"}]}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":1},{"name":"get_weather","description":"fixture tool","input_schema":{"type":"object","properties":{}}}]}`
+		modelResponse = `{"id":"fixture-model-message","type":"message","role":"assistant","model":"` + model + `","content":[{"type":"text","text":"fixture model response"}],"stop_reason":"end_turn","usage":{"input_tokens":17,"output_tokens":5}}`
+	)
+
+	groupID := int64(42)
+	channel := &Channel{
+		ID:     10,
+		Status: StatusActive,
+		FeaturesConfig: map[string]any{
+			featureKeyWebSearchEmulation: map[string]any{PlatformAnthropic: true},
+		},
+	}
+	account := &Account{
+		ID: 25, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": fixtureAPIKey, "base_url": modelBase},
+		Extra:       map[string]any{featureKeyWebSearchEmulation: WebSearchModeEnabled},
+	}
+	search := &messagesWebSearchRecorder{result: websearch.SearchResult{URL: "https://result.example.invalid", Title: "t", Snippet: "s"}}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"fixture-model-request"}},
+		Body:       io.NopCloser(strings.NewReader(modelResponse)),
+	}}
+	cfg := &config.Config{}
+	svc := &GatewayService{
+		cfg:                  cfg,
+		responseHeaderFilter: compileResponseHeaderFilter(cfg),
+		settingService:       newSettingServiceForWebSearchTest(true),
+		channelService:       newChannelServiceWithCache(groupID, channel),
+		webSearchSearcher:    search,
+		httpUpstream:         upstream,
+		rateLimitService:     &RateLimitService{},
+	}
+
+	parsed, err := ParseGatewayRequest([]byte(body), PlatformAnthropic)
+	require.NoError(t, err)
+	parsed.GroupID = &groupID
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	c.Request.Header.Set("anthropic-version", "2023-06-01")
+
+	result, err := svc.Forward(c.Request.Context(), c, account, parsed)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Empty(t, search.requests)
+	require.Len(t, upstream.requests, 1)
+	require.JSONEq(t, body, string(upstream.lastBody))
+	require.JSONEq(t, modelResponse, rec.Body.String())
+}
+
 func TestGatewayService_Forward_AnthropicAPIKeyWebSearchEmulation(t *testing.T) {
 	// The settings cache is process-wide; keep the fixture cases serial.
 	previous, _ := webSearchEmulationCache.Load().(*cachedWebSearchEmulationConfig)
