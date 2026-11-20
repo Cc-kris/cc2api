@@ -6245,11 +6245,6 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			if grokSearch != nil {
 				grokSearch.observeEvent(data, firstNonEmpty(originalEventType, pendingSSEEventType))
 			}
-			// Replace model in response if needed.
-			if needModelReplace && mappedModel != "" {
-				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
-			}
-
 			dataBytes := []byte(data)
 			if responseID == "" {
 				responseID = extractOpenAIResponseIDFromJSONBytes(dataBytes)
@@ -6410,6 +6405,11 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 
 			// 写入客户端（客户端断开后继续 drain 上游）
 			if !clientDisconnected {
+				// Restore the public model after compatibility transforms can no
+				// longer rebuild the line. Leave audit and billing data unchanged.
+				if needModelReplace && mappedModel != "" {
+					line = s.replaceModelInSSELine(line, mappedModel, originalModel)
+				}
 				shouldFlush := queueDrained && (clientOutputStarted || startsClientOutput)
 				if firstTokenMs == nil && startsClientOutput {
 					// 保证首个 token 事件尽快出站，避免影响 TTFT。
