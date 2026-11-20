@@ -57,6 +57,7 @@ func TestOpenAIV06AC134EmptyAttachmentPrecheck(t *testing.T) {
 		{"empty attachment", `[{"content":[{"type":"input_image","image_url":"data:image/png;base64,\n"}]}]`, true},
 		{"ordinary text", `[{"content":[{"type":"input_text","text":"input_image data:image/png;base64,"}]}]`, false},
 		{"escaped JSON spelling", `[{"type":"input_image","image_url":"data:image/png;base64,"}]`, true},
+		{"escaped key spelling", `[{"type":"input_image","image_url":"data:image/png;base64,"}]`, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			body := []byte(`{ "model":"test-text", "input":` + tt.input + ` }`)
