@@ -190,3 +190,42 @@ func TestOpenAIResponses_CompactUnauthorizedLogsFailed(t *testing.T) {
 	require.True(t, logSink.ContainsFieldValue("status_code", "401"))
 	require.True(t, logSink.ContainsFieldValue("path", "/v1/responses/compact"))
 }
+
+func TestLogOpenAIRemoteCompactOutcome_RedactsBodyAndCredentials(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logSink, restore := captureHandlerStructuredLog(t)
+	defer restore()
+
+	const canary = "synthetic-canary-compact-7f3a"
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact?key="+canary, strings.NewReader(`{"input":"`+canary+`"}`))
+	c.Request.Header.Set("Authorization", "Bearer "+canary)
+	c.Request.Header.Set("User-Agent", "codex_cli_rs/0.125.0")
+	c.Status(http.StatusBadGateway)
+
+	h := &OpenAIGatewayHandler{}
+	h.logOpenAIRemoteCompactOutcome(c, time.Now())
+
+	require.True(t, logSink.ContainsMessageAtLevel("codex.remote_compact.failed", "warn"))
+	require.False(t, logSink.ContainsAnywhere(canary), "compact outcome log must not carry request body, query or credential values")
+}
+
+func (s *handlerInMemoryLogSink) ContainsAnywhere(substr string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ev := range s.events {
+		if ev == nil {
+			continue
+		}
+		if strings.Contains(ev.Message, substr) {
+			return true
+		}
+		for _, v := range ev.Fields {
+			if strings.Contains(fmt.Sprint(v), substr) {
+				return true
+			}
+		}
+	}
+	return false
+}
