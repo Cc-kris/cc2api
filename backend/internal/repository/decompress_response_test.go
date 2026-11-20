@@ -2,6 +2,7 @@ package repository
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -61,4 +62,47 @@ func TestDecompressResponseBodyZstdInvalidFrameKeepsResponse(t *testing.T) {
 		t.Fatalf("invalid-frame response metadata changed: %#v, length=%d", resp.Header, resp.ContentLength)
 	}
 	_ = resp.Body.Close()
+}
+
+type zstdTrackedSourceBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *zstdTrackedSourceBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestDecompressResponseBodyZstdCloseReleasesDecoderAndSource(t *testing.T) {
+	var encoded bytes.Buffer
+	writer, err := zstd.NewWriter(&encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("small payload")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	source := &zstdTrackedSourceBody{Reader: bytes.NewReader(encoded.Bytes())}
+	resp := &http.Response{
+		Header:        http.Header{"Content-Encoding": []string{"zstd"}},
+		Body:          source,
+		ContentLength: int64(encoded.Len()),
+	}
+	decompressResponseBody(resp)
+
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if !source.closed {
+		t.Fatal("Close() did not close the original response body")
+	}
+	n, err := resp.Body.Read(make([]byte, 16))
+	if n != 0 || !errors.Is(err, zstd.ErrDecoderClosed) {
+		t.Fatalf("Read after Close() = (%d, %v), want (0, zstd.ErrDecoderClosed)", n, err)
+	}
 }

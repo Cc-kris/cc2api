@@ -1479,11 +1479,12 @@ func decompressResponseBody(resp *http.Response) {
 		if readErr != nil || !isZstdFrameMagic(prefix) {
 			return // 解压失败，保持原始 body 和 header
 		}
-		zr, err := zstd.NewReader(resp.Body)
+		zr, err := zstd.NewReader(resp.Body, zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			return
 		}
-		reader = zr
+		// Expose the decoder as an io.ReadCloser so decompressedBody.Close closes it.
+		reader = zr.IOReadCloser()
 	default:
 		return
 	}
