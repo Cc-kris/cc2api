@@ -108,7 +108,8 @@ func isOpenAICompactModelFailure(statusCode int, body []byte) bool {
 		}
 	}
 	message := strings.ToLower(strings.TrimSpace(failure.Get("message").String()))
-	modelSubject := strings.HasPrefix(message, "the model ") || strings.HasPrefix(message, "model ") || strings.HasPrefix(message, "unsupported model")
+	modelSubject := strings.HasPrefix(message, "the model ") || strings.HasPrefix(message, "the requested model ") ||
+		strings.HasPrefix(message, "model ") || strings.HasPrefix(message, "unsupported model")
 	return (modelSubject && isExplicitOpenAIModelAvailabilityMessage(message)) ||
 		strings.HasPrefix(message, "this model's maximum context length is ") ||
 		strings.HasPrefix(message, "the input exceeds the context window") ||
