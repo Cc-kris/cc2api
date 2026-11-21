@@ -38,7 +38,7 @@ func TestV06AC128LoopbackHistoryAndToolsStayOnTheirSocket(t *testing.T) {
 	account := &Account{ID: 128, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
 		Extra: map[string]any{"openai_apikey_responses_websockets_v2_mode": OpenAIWSIngressModeHTTPBridge}}
 	done := make(chan error, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, nil)
 		if err != nil {
 			done <- err
@@ -53,15 +53,13 @@ func TestV06AC128LoopbackHistoryAndToolsStayOnTheirSocket(t *testing.T) {
 			return
 		}
 		done <- svc.ProxyResponsesWebSocketFromClient(r.Context(), c, conn, account, "fixture-token", first, nil)
-	}))
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	})
 	exchange := func(frames ...string) {
 		t.Helper()
-		conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
-		require.NoError(t, err)
+		conn := dialFastPolicyIngress(t, handler)
 		defer conn.CloseNow()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		for _, frame := range frames {
 			require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(frame)))
 			_, event, err := conn.Read(ctx)
