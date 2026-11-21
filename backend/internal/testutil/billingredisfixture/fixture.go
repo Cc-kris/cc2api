@@ -1,5 +1,5 @@
-// Package billingredisfixture runs billing Lua on an unstarted miniredis keyspace.
-// It is for tests only and supports just the commands used by in-flight billing.
+// Package billingredisfixture runs repository Lua on an unstarted miniredis keyspace.
+// It only supports the primitives exercised by the billing, email and session caches.
 package billingredisfixture
 
 import (
@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	luajson "github.com/alicebob/miniredis/v2/gopher-json"
 	"github.com/redis/go-redis/v9"
 	lua "github.com/yuin/gopher-lua"
 )
@@ -77,8 +79,36 @@ func (f *Fixture) DialHook(redis.DialHook) redis.DialHook {
 }
 
 func (f *Fixture) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return func(context.Context, []redis.Cmder) error {
-		return f.reject(errors.New("does not support pipelines"))
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if len(cmds) < 3 || cmds[0].Name() != "multi" || cmds[len(cmds)-1].Name() != "exec" {
+			return f.reject(errors.New("only MULTI/EXEC pipelines are supported"))
+		}
+		queued := cmds[1 : len(cmds)-1]
+		for _, cmd := range queued {
+			switch cmd.Name() {
+			case "set", "del", "hset", "expire":
+			default:
+				return f.reject(fmt.Errorf("unsupported transaction command %q", cmd.Name()))
+			}
+		}
+		// MULTI/EXEC batches and EVAL share the same lock. go-redis returns
+		// the queued commands (not the wrapper replies) to the caller.
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Once EXEC starts, caller cancellation cannot stop it mid-batch.
+		execCtx := context.WithoutCancel(ctx)
+		var firstErr error
+		for _, cmd := range queued {
+			err := f.process(execCtx, cmd)
+			cmd.SetErr(err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
 	}
 }
 
@@ -91,61 +121,84 @@ func (f *Fixture) ProcessHook(redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		switch cmd.Name() {
-		case "evalsha":
-			if f.unavailable {
-				f.attempts++
-				return errors.New("billing Redis fixture connection refused")
-			}
-			return missingScript{} // go-redis then sends the original script text
-		case "eval":
-			reply, ok := cmd.(*redis.Cmd)
-			if !ok || f.unavailable {
-				return f.reject(errors.New("unexpected EVAL"))
-			}
-			value, err := f.eval(ctx, cmd.Args()[1:])
-			if err != nil {
-				return f.reject(err)
-			}
-			reply.SetVal(value)
-			return nil
-		case "get", "set", "zcard":
-		default:
-			return f.reject(fmt.Errorf("unsupported client command %q", cmd.Name()))
-		}
+		return f.process(ctx, cmd)
+	}
+}
+
+// The caller holds mu for the whole command or transaction.
+func (f *Fixture) process(ctx context.Context, cmd redis.Cmder) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch cmd.Name() {
+	case "evalsha":
 		if f.unavailable {
-			return f.reject(fmt.Errorf("unexpected %s during outage", cmd.Name()))
+			f.attempts++
+			return errors.New("billing Redis fixture connection refused")
 		}
-		value, err := f.command(cmd.Name(), stringsOf(cmd.Args()[1:]))
+		return missingScript{} // go-redis then sends the original script text
+	case "eval":
+		reply, ok := cmd.(*redis.Cmd)
+		if !ok || f.unavailable {
+			return f.reject(errors.New("unexpected EVAL"))
+		}
+		value, err := f.eval(ctx, cmd.Args()[1:])
 		if err != nil {
 			return f.reject(err)
 		}
 		if value == nil {
 			return redis.Nil
 		}
-		if reply, ok := cmd.(interface{ SetVal(string) }); ok {
-			if s, ok := value.(string); ok {
-				reply.SetVal(s)
-				return nil
-			}
-		}
-		if reply, ok := cmd.(*redis.IntCmd); ok {
-			if n, ok := value.(int64); ok {
-				reply.SetVal(n)
-				return nil
-			}
-		}
-		return f.reject(fmt.Errorf("unsupported %s reply %T for %T", cmd.Name(), value, cmd))
+		reply.SetVal(value)
+		return nil
+	case "get", "set", "zcard", "del", "hset", "hmget", "expire":
+	default:
+		return f.reject(fmt.Errorf("unsupported client command %q", cmd.Name()))
 	}
+	if f.unavailable {
+		return f.reject(fmt.Errorf("unexpected %s during outage", cmd.Name()))
+	}
+	value, err := f.command(cmd.Name(), stringsOf(cmd.Args()[1:]))
+	if err != nil {
+		return f.reject(err)
+	}
+	if value == nil {
+		return redis.Nil
+	}
+	if reply, ok := cmd.(interface{ SetVal(string) }); ok {
+		if s, ok := value.(string); ok {
+			reply.SetVal(s)
+			return nil
+		}
+	}
+	switch reply := cmd.(type) {
+	case *redis.IntCmd:
+		if n, ok := value.(int64); ok {
+			reply.SetVal(n)
+			return nil
+		}
+	case *redis.BoolCmd:
+		if n, ok := value.(int64); ok {
+			reply.SetVal(n != 0)
+			return nil
+		}
+	case *redis.SliceCmd:
+		if values, ok := value.([]any); ok {
+			reply.SetVal(values)
+			return nil
+		}
+	}
+	return f.reject(fmt.Errorf("unsupported %s reply %T for %T", cmd.Name(), value, cmd))
 }
 
 func stringsOf(values []any) []string {
 	out := make([]string, len(values))
 	for i, v := range values {
-		out[i] = fmt.Sprint(v)
+		if b, ok := v.([]byte); ok {
+			out[i] = string(b)
+		} else {
+			out[i] = fmt.Sprint(v)
+		}
 	}
 	return out
 }
@@ -171,9 +224,20 @@ func (f *Fixture) eval(ctx context.Context, args []any) (any, error) {
 	l.Call(0, 0)
 	// The script environment does not expose base's loaders or _G.
 	env := l.NewTable()
-	for _, name := range []string{"tonumber", "tostring", "unpack"} {
+	for _, name := range []string{"tonumber", "tostring", "unpack", "pcall", "type"} {
 		env.RawSetString(name, l.GetGlobal(name))
 	}
+	cjson := l.NewTable()
+	cjson.RawSetString("decode", l.NewFunction(func(l *lua.LState) int {
+		value, err := luajson.Decode(l, []byte(l.CheckString(1)))
+		if err != nil {
+			l.RaiseError("invalid JSON")
+			return 0
+		}
+		l.Push(value)
+		return 1
+	}))
+	env.RawSetString("cjson", cjson)
 	keys := stringsOf(args[2 : 2+n])
 	for name, values := range map[string][]string{"KEYS": keys, "ARGV": stringsOf(args[2+n:])} {
 		table := l.NewTable()
@@ -188,6 +252,10 @@ func (f *Fixture) eval(ctx context.Context, args []any) (any, error) {
 		name, key := strings.ToLower(l.CheckString(1)), l.CheckString(2)
 		if key != keys[0] && (len(keys) == 1 || key != keys[1]) {
 			l.RaiseError("redis.call used an undeclared key")
+			return 0
+		}
+		if name == "del" && l.GetTop() != 2 {
+			l.RaiseError("Lua DEL supports exactly one declared key")
 			return 0
 		}
 		argv := make([]string, l.GetTop()-1)
@@ -211,6 +279,16 @@ func (f *Fixture) eval(ctx context.Context, args []any) (any, error) {
 			table := l.NewTable()
 			for _, s := range value {
 				table.Append(lua.LString(s))
+			}
+			l.Push(table)
+		case []any: // HMGET preserves the positions of missing fields as false.
+			table := l.NewTable()
+			for _, field := range value {
+				if field == nil {
+					table.Append(lua.LFalse)
+				} else {
+					table.Append(lua.LString(field.(string)))
+				}
 			}
 			l.Push(table)
 		default:
@@ -251,6 +329,11 @@ func scalarReply(v lua.LValue) (any, error) {
 		return int64(v), nil
 	case lua.LString:
 		return string(v), nil
+	case lua.LBool:
+		if v == lua.LFalse {
+			return nil, nil
+		}
+		return int64(1), nil
 	default:
 		return nil, fmt.Errorf("unsupported billing script reply %s", v.Type())
 	}
@@ -312,11 +395,26 @@ func (f *Fixture) command(name string, args []string) (any, error) {
 			}
 			return int64(-1), nil
 		}
+	case "exists", "incr":
+		if len(args) != 0 {
+			break
+		}
+		if name == "exists" {
+			return changed(db.Exists(key)), nil
+		}
+		n, err := db.Incr(key, 1)
+		return int64(n), err
+	case "del":
+		var removed int64
+		for _, k := range append([]string{key}, args...) {
+			removed += changed(db.Del(k))
+		}
+		return removed, nil
 	case "set":
 		var ttl time.Duration
-		if len(args) == 3 && (args[1] == "ex" || args[1] == "px") {
+		if len(args) == 3 && (strings.EqualFold(args[1], "ex") || strings.EqualFold(args[1], "px")) {
 			var err error
-			ttl, err = expires(args[2], args[1] == "px")
+			ttl, err = expires(args[2], strings.EqualFold(args[1], "px"))
 			if err != nil {
 				return nil, err
 			}
@@ -378,11 +476,48 @@ func (f *Fixture) command(name string, args []string) (any, error) {
 		}
 		removed, err := db.ZRem(key, args[0])
 		return changed(removed), emptyKeyOK(err)
-	case "hset", "hdel":
-		if name == "hset" && len(args) != 2 || name == "hdel" && len(args) < 1 {
+	case "hget", "hmget", "hset", "hdel":
+		switch name {
+		case "hget":
+			if len(args) != 1 {
+				break
+			}
+			values, err := f.hashRead(key, args)
+			if err != nil {
+				return nil, err
+			}
+			return values[0], nil
+		case "hmget":
+			if len(args) > 0 {
+				return f.hashRead(key, args)
+			}
+		case "hset":
+			if len(args) > 0 && len(args)%2 == 0 {
+				return f.hashWrite(key, args, true)
+			}
+		case "hdel":
+			if len(args) > 0 {
+				return f.hashWrite(key, args, false)
+			}
+		}
+	case "hincrby", "hincrbyfloat":
+		if len(args) != 2 {
 			break
 		}
-		return f.hashWrite(key, args, name == "hset")
+		if name == "hincrby" {
+			delta, err := strconv.Atoi(args[1])
+			if err != nil {
+				return nil, err
+			}
+			n, err := db.HIncr(key, args[0], delta)
+			return int64(n), err
+		}
+		delta, err := strconv.ParseFloat(args[1], 64)
+		if err != nil {
+			return nil, err
+		}
+		n, err := db.HIncrByFloat(key, args[0], delta)
+		return strconv.FormatFloat(n, 'f', -1, 64), err
 	}
 	return nil, fmt.Errorf("unsupported Redis command or argument shape: %s (%d args)", name, len(args))
 }
@@ -424,19 +559,35 @@ func (f *Fixture) scoreRange(key, max string, remove bool) (any, error) {
 	return int64(len(matches)), nil
 }
 
+func (f *Fixture) hashRead(key string, names []string) ([]any, error) {
+	fields, err := f.data.HKeys(key)
+	if err := emptyKeyOK(err); err != nil {
+		return nil, err
+	}
+	values := make([]any, len(names))
+	for i, name := range names {
+		if slices.Contains(fields, name) {
+			values[i] = f.data.HGet(key, name)
+		}
+	}
+	return values, nil
+}
+
 func (f *Fixture) hashWrite(key string, args []string, set bool) (any, error) {
 	fields, err := f.data.HKeys(key)
 	if err := emptyKeyOK(err); err != nil {
 		return nil, err
 	}
 	if set {
-		f.data.HSet(key, args...)
-		for _, field := range fields {
-			if field == args[0] {
-				return int64(0), nil
+		var added int64
+		for i := 0; i < len(args); i += 2 {
+			if !slices.Contains(fields, args[i]) {
+				added++
+				fields = append(fields, args[i])
 			}
 		}
-		return int64(1), nil
+		f.data.HSet(key, args...)
+		return added, nil
 	}
 	var removed int64
 	for _, field := range fields {

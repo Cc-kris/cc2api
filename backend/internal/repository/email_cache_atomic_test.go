@@ -13,17 +13,18 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/billingredisfixture"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
-func newMiniredisEmailCache(t *testing.T) (service.EmailCache, *miniredis.Miniredis, *redis.Client) {
+func newSocketlessEmailCache(t *testing.T) (service.EmailCache, *miniredis.Miniredis) {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	return NewEmailCache(rdb), mr, rdb
+	fixture, rdb := billingredisfixture.New(t, billingredisfixture.Options{
+		Scripts: []*redis.Script{incrAttemptsScript, consumeResetTokenScript},
+	})
+	return NewEmailCache(rdb), fixture.Keyspace()
 }
 
 func TestEmailCache_ConcurrentWrongCodesCannotExceedAttemptCap(t *testing.T) {
@@ -36,7 +37,7 @@ func TestEmailCache_ConcurrentWrongCodesCannotExceedAttemptCap(t *testing.T) {
 }
 
 func testConcurrentWrongCodesCannotExceedAttemptCap(t *testing.T, workers int) {
-	cache, _, _ := newMiniredisEmailCache(t)
+	cache, _ := newSocketlessEmailCache(t)
 	ctx := context.Background()
 	email := "user@example.com"
 
@@ -79,7 +80,7 @@ func testConcurrentWrongCodesCannotExceedAttemptCap(t *testing.T, workers int) {
 }
 
 func TestEmailCache_AttemptsResetOnNewCodeAndTTLFollowsCode(t *testing.T) {
-	cache, mr, _ := newMiniredisEmailCache(t)
+	cache, mr := newSocketlessEmailCache(t)
 	ctx := context.Background()
 	email := "User@Example.com"
 
@@ -87,7 +88,14 @@ func TestEmailCache_AttemptsResetOnNewCodeAndTTLFollowsCode(t *testing.T) {
 	n, err := cache.IncrVerificationCodeAttempts(ctx, email)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
-	require.Greater(t, mr.TTL(verifyCodeKey(email)+attemptsKeySuffix), time.Duration(0))
+	codeKey := verifyCodeKey(email)
+	attemptsKey := codeKey + attemptsKeySuffix
+	require.Equal(t, time.Minute, mr.TTL(attemptsKey))
+	mr.FastForward(30 * time.Second)
+	_, err = cache.IncrVerificationCodeAttempts(ctx, email)
+	require.NoError(t, err)
+	require.Equal(t, mr.TTL(codeKey), mr.TTL(attemptsKey))
+	require.Equal(t, 30*time.Second, mr.TTL(attemptsKey))
 
 	require.NoError(t, cache.SetVerificationCode(ctx, email, &service.VerificationCodeData{Code: "2"}, time.Minute))
 	data, err := cache.GetVerificationCode(ctx, email)
@@ -101,7 +109,7 @@ func TestEmailCache_AttemptsResetOnNewCodeAndTTLFollowsCode(t *testing.T) {
 }
 
 func TestEmailCache_PasswordResetTokenHashedAndSingleUse(t *testing.T) {
-	cache, mr, _ := newMiniredisEmailCache(t)
+	cache, mr := newSocketlessEmailCache(t)
 	ctx := context.Background()
 	email := "reset@example.com"
 
@@ -140,7 +148,7 @@ func TestEmailCache_PasswordResetTokenHashedAndSingleUse(t *testing.T) {
 }
 
 func TestEmailCache_ConsumePasswordResetTokenMismatchKeepsToken(t *testing.T) {
-	cache, mr, _ := newMiniredisEmailCache(t)
+	cache, mr := newSocketlessEmailCache(t)
 	ctx := context.Background()
 	email := "keep@example.com"
 	require.NoError(t, cache.SetPasswordResetToken(ctx, email, &service.PasswordResetTokenData{Token: "abc"}, time.Minute))

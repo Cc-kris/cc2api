@@ -6,15 +6,13 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/redisfake"
 	"github.com/stretchr/testify/require"
 )
 
 func TestGatewayCacheReasoningContent(t *testing.T) {
-	mr := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	cache := NewGatewayCache(client, nil)
+	redisFixture := redisfake.New(t)
+	cache := NewGatewayCache(redisFixture.NewClient(t), nil)
 	ctx := context.Background()
 
 	// 未命中返回哨兵错误，区别于真实读取失败。
@@ -29,7 +27,7 @@ func TestGatewayCacheReasoningContent(t *testing.T) {
 
 	// ttl<=0 时兜底为默认 7 天。
 	require.NoError(t, cache.SetReasoningContent(ctx, "item_ttl", "x", 0))
-	ttl := mr.TTL(reasoningContentPrefix + "item_ttl")
+	ttl := redisFixture.TTL(reasoningContentPrefix + "item_ttl")
 	require.Greater(t, ttl, 6*24*time.Hour)
 	require.LessOrEqual(t, ttl, reasoningContentDefaultTTL)
 
