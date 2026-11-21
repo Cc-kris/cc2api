@@ -7,16 +7,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/redisfake"
 	"github.com/stretchr/testify/require"
 )
 
 func TestStoreRoundTripAndSingleUse(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	store := New(rdb, "oauth:test", time.Minute)
+	srv := redisfake.New(t)
+	store := New(srv.NewClient(t), "oauth:test", time.Minute)
 	ctx := context.Background()
 
 	require.NoError(t, store.Set(ctx, "sid", map[string]string{"state": "state"}))
@@ -29,6 +26,7 @@ func TestStoreRoundTripAndSingleUse(t *testing.T) {
 	ok, err = store.TryConsume(ctx, "sid")
 	require.NoError(t, err)
 	require.True(t, ok)
+	require.Equal(t, time.Minute, srv.TTL("oauth:test:used:sid"))
 	ok, err = store.TryConsume(ctx, "sid")
 	require.NoError(t, err)
 	require.False(t, ok)

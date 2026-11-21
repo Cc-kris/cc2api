@@ -9,15 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/redisfake"
 	"github.com/stretchr/testify/require"
 )
 
 func TestSessionStoreRedisFallbackIsLimitedToFailedWrites(t *testing.T) {
-	mr := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
-	t.Cleanup(func() { _ = client.Close() })
+	srv := redisfake.New(t)
+	client := srv.NewClient(t)
 	store := NewRedisSessionStore(client)
 	defer store.Stop()
 	session := func(state string) *OAuthSession { return &OAuthSession{State: state, CreatedAt: time.Now()} }
@@ -27,7 +25,7 @@ func TestSessionStoreRedisFallbackIsLimitedToFailedWrites(t *testing.T) {
 	_, ok := store.Get("remote")
 	require.False(t, ok, "a remote miss must not revive the stale local copy")
 
-	mr.Close()
+	srv.SetDown(true)
 	store.Set("local-only", session("local"))
 	got, ok := store.Get("local-only")
 	require.True(t, ok)
@@ -37,11 +35,9 @@ func TestSessionStoreRedisFallbackIsLimitedToFailedWrites(t *testing.T) {
 }
 
 func TestSessionStoreRedisCrossInstanceSingleUse(t *testing.T) {
-	mr := miniredis.RunT(t)
+	srv := redisfake.New(t)
 	newStore := func() *SessionStore {
-		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
-		t.Cleanup(func() { _ = rdb.Close() })
-		store := NewRedisSessionStore(rdb)
+		store := NewRedisSessionStore(srv.NewClient(t))
 		t.Cleanup(store.Stop)
 		return store
 	}
@@ -55,7 +51,7 @@ func TestSessionStoreRedisCrossInstanceSingleUse(t *testing.T) {
 	got, ok := callback.Get("session")
 	require.True(t, ok)
 	require.Equal(t, issued, got)
-	require.Equal(t, SessionTTL, mr.TTL("oauth:session:xai:session"))
+	require.Equal(t, SessionTTL, srv.TTL("oauth:session:xai:session"))
 
 	var claimed atomic.Int32
 	var wg sync.WaitGroup
@@ -69,6 +65,7 @@ func TestSessionStoreRedisCrossInstanceSingleUse(t *testing.T) {
 	}
 	wg.Wait()
 	require.EqualValues(t, 1, claimed.Load())
+	require.Equal(t, SessionTTL, srv.TTL("oauth:session:xai:used:session"))
 
 	callback.Delete("session")
 	_, ok = start.Get("session")
@@ -76,7 +73,7 @@ func TestSessionStoreRedisCrossInstanceSingleUse(t *testing.T) {
 	require.False(t, start.TryConsumeSession("session"))
 
 	start.Set("expired", issued)
-	mr.FastForward(SessionTTL + time.Second)
+	srv.Advance(SessionTTL + time.Second)
 	_, ok = callback.Get("expired")
 	require.False(t, ok)
 	require.False(t, start.TryConsumeSession("expired"))
