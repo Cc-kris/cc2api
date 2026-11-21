@@ -1141,6 +1141,26 @@ func TestOpenAIResponsesWebSocket_OpenAICompatibleGrokWithoutResponsesUsesHTTPCh
 	require.Equal(t, int64(9901), got.log.AccountID)
 }
 
+// channelMappedResponsesUpstream is a nondelegating in-process service.HTTPUpstream
+// used only by TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount.
+type channelMappedResponsesUpstream struct {
+	capture func(r *http.Request)
+}
+
+func (u *channelMappedResponsesUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.capture(req)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"resp_grok_mapping","object":"response","status":"completed","model":"grok-4.5","output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`)),
+		Request:    req,
+	}, nil
+}
+
+func (u *channelMappedResponsesUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
 func TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1151,19 +1171,18 @@ func TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount(t *testing.T) {
 		payload           []byte
 	}
 	upstreamRequest := make(chan capturedRequest, 1)
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		payload, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		upstreamRequest <- capturedRequest{
-			path:              r.URL.Path,
-			authorization:     r.Header.Get("Authorization"),
-			grokClientVersion: r.Header.Get("X-Grok-Client-Version"),
-			payload:           payload,
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"resp_grok_mapping","object":"response","status":"completed","model":"grok-4.5","output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`)
-	}))
-	defer upstreamServer.Close()
+	upstreamClient := &channelMappedResponsesUpstream{
+		capture: func(r *http.Request) {
+			payload, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			upstreamRequest <- capturedRequest{
+				path:              r.URL.Path,
+				authorization:     r.Header.Get("Authorization"),
+				grokClientVersion: r.Header.Get("X-Grok-Client-Version"),
+				payload:           payload,
+			}
+		},
+	}
 
 	groupID := int64(4203)
 	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: service.Account{
@@ -1176,7 +1195,7 @@ func TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount(t *testing.T) {
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":       "sk-test",
-			"base_url":      upstreamServer.URL,
+			"base_url":      "https://channel-mapped.example.test",
 			"model_mapping": map[string]any{"grok-4.5": "grok-4.5"},
 		},
 		Extra: map[string]any{"openai_passthrough": true},
@@ -1200,7 +1219,7 @@ func TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount(t *testing.T) {
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	gatewaySvc := service.NewOpenAIGatewayService(
 		accountRepo, usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), nil, billingCacheSvc, repository.NewHTTPUpstream(cfg),
+		service.NewBillingService(cfg, nil), nil, billingCacheSvc, upstreamClient,
 		&service.DeferredService{}, nil, nil, channelSvc, nil, nil, nil, nil,
 	)
 	cache := &concurrencyCacheMock{
