@@ -169,11 +169,6 @@ func TestComputeRuleMetricNewIndicators(t *testing.T) {
 		},
 	}
 
-	svc := &OpsAlertEvaluatorService{
-		opsService: opsService,
-		opsRepo:    &stubOpsRepo{overview: &OpsDashboardOverview{}},
-	}
-
 	start := time.Now().UTC().Add(-5 * time.Minute)
 	end := time.Now().UTC()
 	ctx := context.Background()
@@ -248,7 +243,10 @@ func TestComputeRuleMetricNewIndicators(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			localSvc := *svc
+			localSvc := &OpsAlertEvaluatorService{
+				opsService: opsService,
+				opsRepo:    &stubOpsRepo{overview: &OpsDashboardOverview{}},
+			}
 			rule := &OpsAlertRule{
 				MetricType: tt.metricType,
 			}
