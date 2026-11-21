@@ -1,0 +1,34 @@
+package service
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestOpenAIParseSSEUsage_ShortTerminalPayload(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	t.Run("short exact usage replaces the previous observation", func(t *testing.T) {
+		usage := OpenAIUsage{InputTokens: 9, OutputTokens: 9, CacheReadInputTokens: 3}
+		svc.parseSSEUsageBytes([]byte(`{"type":"response.done","usage":{"input_tokens":2,"output_tokens":3}}`), &usage)
+		require.Equal(t, OpenAIUsage{InputTokens: 2, OutputTokens: 3}, usage)
+	})
+	t.Run("nested usage on completed is retained", func(t *testing.T) {
+		var usage OpenAIUsage
+		svc.parseSSEUsageBytes([]byte(`{"type":"response.completed","response":{"usage":{"output_tokens":4}}}`), &usage)
+		require.Equal(t, OpenAIUsage{OutputTokens: 4}, usage)
+	})
+	t.Run("nonterminal and malformed events do not overwrite usage", func(t *testing.T) {
+		want := OpenAIUsage{InputTokens: 7, OutputTokens: 11}
+		usage := want
+		for _, payload := range []string{
+			`{"type":"response.in_progress","usage":{"output_tokens":4}}`,
+			`{"type":"response.done","usage":{"output_tokens":4}`, // missing close brace
+			`{"type":"response.done"}`,
+			`[DONE]`,
+		} {
+			svc.parseSSEUsageBytes([]byte(payload), &usage)
+			require.Equal(t, want, usage, "unexpected usage from %q", payload)
+		}
+	})
+}

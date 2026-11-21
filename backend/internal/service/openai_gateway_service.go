@@ -6887,11 +6887,10 @@ func (s *OpenAIGatewayService) parseSSEUsage(data string, usage *OpenAIUsage) {
 }
 
 func (s *OpenAIGatewayService) parseSSEUsageBytes(data []byte, usage *OpenAIUsage) {
-	if usage == nil || len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
-		return
-	}
-	// 选择性解析：仅在数据中包含终止事件标识时才进入字段提取。
-	if len(data) < 72 {
+	// Reject frames shorter than the smallest terminal event with a usage
+	// object (including [DONE]), without dropping valid short token counts.
+	const minTerminalUsageSize = len(`{"type":"response.done","usage":{}}`)
+	if usage == nil || len(data) < minTerminalUsageSize {
 		return
 	}
 	eventType := gjson.GetBytes(data, "type").String()
