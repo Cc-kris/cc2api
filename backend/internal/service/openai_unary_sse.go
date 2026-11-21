@@ -112,6 +112,15 @@ func (s *OpenAIGatewayService) handleOpenAIUnarySSETerminalFailure(c *gin.Contex
 	if compactErr := newOpenAICompactFallbackSignal(c, terminal.payload, message); compactErr != nil {
 		return compactErr
 	}
+	// Only the authoritative typed terminal can change account-wide state.
+	// As on the streaming path, honor an explicit error mapping first.
+	if terminal.kind == "response.failed" && !openAIUnarySSEAlreadyCommitted(c) && isOpenAIStreamAccountAccessState(account, terminal.payload) {
+		requestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
+		if err := writeOpenAIResponseFailedRule(c, account, passthrough, requestID, terminal.payload, writeChatCompletionsError); err != nil {
+			return err
+		}
+		return s.newOpenAIAccountAccessStateFailover(c.Request.Context(), c, account, http.StatusForbidden, requestID, passthrough)
+	}
 	if message == "" {
 		message = "Upstream returned an invalid non-streaming response"
 	}
