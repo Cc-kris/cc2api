@@ -3600,8 +3600,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if isExplicitOpenAICompactRequest(c, body) && openAIUnarySSEAlreadyCommitted(c) {
 				return nil, fmt.Errorf("upstream Compact request failed after response commitment: %d", resp.StatusCode)
 			}
-			if readErr == nil && retryCompact(resp, resp.StatusCode, respBody) {
-				continue
+			if readErr == nil {
+				if retryCompact(resp, resp.StatusCode, respBody) {
+					continue
+				}
+				if accessErr := s.handleOpenAIHTTPAccessState(ctx, c, account, resp, respBody, false); accessErr != nil {
+					return nil, accessErr
+				}
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -4046,6 +4051,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, readErr
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(errBody))
+			if readErr == nil {
+				if accessErr := s.handleOpenAIHTTPAccessState(ctx, c, account, resp, errBody, true); accessErr != nil {
+					_ = resp.Body.Close()
+					return nil, accessErr
+				}
+			}
 			if resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried {
 				next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, errBody)
 				if normErr != nil {
@@ -4069,6 +4080,17 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					continue
 				}
 			}
+		} else if resp.StatusCode >= 400 && account.Platform == PlatformOpenAI {
+			// Inspect access state before pool-mode status retry. Reuse the bounded
+			// error body for existing passthrough policy when no code matched.
+			errBody, readErr := s.readUpstreamErrorBodyWithError(resp)
+			_ = resp.Body.Close()
+			if readErr == nil {
+				if accessErr := s.handleOpenAIHTTPAccessState(ctx, c, account, resp, errBody, true); accessErr != nil {
+					return nil, accessErr
+				}
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(errBody))
 		}
 
 		if resp.StatusCode >= 400 {
