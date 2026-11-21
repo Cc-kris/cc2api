@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -183,23 +182,25 @@ func TestFetchCodexModelsManifestRejectsModelEntryWithoutIdentifier(t *testing.T
 }
 
 func TestFetchCodexModelsManifestOAuthUsesChatGPTEndpoint(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/backend-api/codex/models", r.URL.Path)
-		require.Equal(t, "0.137.0", r.URL.Query().Get("client_version"))
-		require.Equal(t, "Bearer oauth-token", r.Header.Get("Authorization"))
-		require.Equal(t, "chatgpt-account", r.Header.Get("ChatGPT-Account-ID"))
-		require.Equal(t, "codex_cli_rs", r.Header.Get("Originator"))
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		require.NoError(t, req.Context().Err())
+		require.Equal(t, http.MethodGet, req.Method)
+		require.Equal(t, "https://chatgpt.com/backend-api/codex/models?client_version=0.137.0", req.URL.String())
+		require.Equal(t, "chatgpt.com", req.Host)
+		require.Nil(t, req.Body)
+		require.Equal(t, "application/json", req.Header.Get("Accept"))
+		require.Equal(t, "Bearer oauth-token", req.Header.Get("Authorization"))
+		require.Equal(t, "chatgpt-account", req.Header.Get("ChatGPT-Account-ID"))
+		require.Equal(t, "codex_cli_rs", req.Header.Get("Originator"))
 		// client_version 查询参数按客户端原值透传；version 头低于上游门槛 0.144.0 时回退规范版本。
-		require.Equal(t, codexCLIVersion, r.Header.Get("Version"))
-		require.Equal(t, codexCLIUserAgent, r.Header.Get("User-Agent"))
-		w.Header().Set("ETag", `"manifest-v1"`)
-		_, _ = io.WriteString(w, codexModelsNativeTestManifest("gpt-5.6"))
-	}))
-	defer server.Close()
-
-	oldURL := chatgptCodexModelsURL
-	chatgptCodexModelsURL = server.URL + "/backend-api/codex/models"
-	t.Cleanup(func() { chatgptCodexModelsURL = oldURL })
+		require.Equal(t, codexCLIVersion, req.Header.Get("Version"))
+		require.Equal(t, codexCLIUserAgent, req.Header.Get("User-Agent"))
+		resp := codexModelsTestResponse(http.StatusOK, codexModelsNativeTestManifest("gpt-5.6"))
+		resp.Header.Set("ETag", `"manifest-v1"`)
+		return resp, nil
+	})}
 
 	service := &OpenAIGatewayService{}
 	account := &Account{
@@ -210,9 +211,11 @@ func TestFetchCodexModelsManifestOAuthUsesChatGPTEndpoint(t *testing.T) {
 		},
 	}
 
-	manifest, err := service.FetchCodexModelsManifest(context.Background(), account, "0.137.0", "")
+	manifest, err := service.fetchCodexModelsManifest(context.Background(), account, "0.137.0", "", client)
 
 	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.NotNil(t, manifest)
 	require.Equal(t, `"manifest-v1"`, manifest.ETag)
 	require.Equal(t, "gpt-5.6", gjson.GetBytes(manifest.Body, "models.0.slug").String())
 }
