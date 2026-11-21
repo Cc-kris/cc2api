@@ -2828,11 +2828,10 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 	gin.SetMode(gin.TestMode)
 
 	var upstreamHits int32
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&upstreamHits, 1)
 		http.Error(w, "ws image generation should not reach upstream", http.StatusInternalServerError)
 	}))
-	defer upstreamServer.Close()
 
 	groupID := int64(4201)
 	account := service.Account{
@@ -2888,7 +2887,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 	}
 
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gatewaySvc := service.NewOpenAIGatewayService(
+	gatewaySvc := service.NewOpenAIGatewayServiceWithWSHTTPClient(
 		&openAIWSUsageHandlerAccountRepoStub{account: account},
 		&openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)},
 		nil,
@@ -2902,7 +2901,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 		service.NewBillingService(cfg, nil),
 		nil,
 		billingCacheSvc,
-		nil,
+		&openAIWSInMemoryHTTPUpstream{client: upstreamServer.Client},
 		&service.DeferredService{},
 		nil,
 		nil,
@@ -2911,6 +2910,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 		nil,
 		nil,
 		nil,
+		upstreamServer.Client,
 	)
 
 	cache := &concurrencyCacheMock{
@@ -2943,8 +2943,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	handlerServer := httptest.NewServer(router)
-	defer handlerServer.Close()
+	handlerServer := newInMemoryHTTPServerHandle(t, router)
 
 	headers := http.Header{}
 	if tc.userAgent != nil {
@@ -2954,7 +2953,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 	clientConn, _, err := coderws.Dial(
 		dialCtx,
 		"ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{HTTPHeader: headers, CompressionMode: coderws.CompressionContextTakeover},
+		&coderws.DialOptions{HTTPHeader: headers, HTTPClient: handlerServer.Client, CompressionMode: coderws.CompressionContextTakeover},
 	)
 	cancelDial()
 	require.NoError(t, err)
