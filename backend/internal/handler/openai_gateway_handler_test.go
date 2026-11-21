@@ -1350,9 +1350,13 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	var streamProbeReleaseOnce sync.Once
 	releaseStreamProbe := func() { streamProbeReleaseOnce.Do(func() { close(streamProbeRelease) }) }
 	defer releaseStreamProbe()
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
+		if err != nil {
+			t.Errorf("read image bridge upstream request: %v", err)
+			http.Error(w, "could not read upstream request", http.StatusBadRequest)
+			return
+		}
 		upstreamPayload <- payload
 		w.Header().Set("Content-Type", "text/event-stream")
 		if strings.Contains(gjson.GetBytes(payload, "input").String(), "stream-probe") {
@@ -1394,7 +1398,6 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}}\n\n"+
 			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"output_tokens_details\":{\"image_tokens\":1}}}}\n\n")
 	}))
-	defer upstreamServer.Close()
 
 	groupID := int64(4202)
 	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: service.Account{
@@ -1426,7 +1429,7 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	gatewaySvc := service.NewOpenAIGatewayService(
 		accountRepo, usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), nil, billingCacheSvc, repository.NewHTTPUpstream(cfg),
+		service.NewBillingService(cfg, nil), nil, billingCacheSvc, &openAIWSInMemoryHTTPUpstream{client: upstreamServer.Client},
 		&service.DeferredService{}, nil, nil, channelSvc, nil, nil, nil, nil,
 	)
 	cache := &concurrencyCacheMock{
@@ -1729,14 +1732,15 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	// The HTTP fallback must expose upstream SSE incrementally. This guards
 	// against reintroducing the buffered HTTP-to-WebSocket adapter that caused
 	// Codex to sit idle and cancel long-running image requests.
-	handlerServer := httptest.NewServer(router)
-	defer handlerServer.Close()
+	handlerServer := newInMemoryHTTPServerHandle(t, router)
 	streamBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":"stream-probe","tools":[{"type":"image_generation"}]}`)
-	streamReq, err := http.NewRequest(http.MethodPost, handlerServer.URL+"/openai/v1/responses", bytes.NewReader(streamBody))
+	streamCtx, cancelStream := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelStream()
+	streamReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, handlerServer.URL+"/openai/v1/responses", bytes.NewReader(streamBody))
 	require.NoError(t, err)
 	streamReq.Header.Set("Content-Type", "application/json")
 	streamReq.Header.Set("User-Agent", "Codex Desktop/0.144.0-alpha.4 Windows")
-	streamResp, err := handlerServer.Client().Do(streamReq)
+	streamResp, err := handlerServer.Client.Do(streamReq)
 	require.NoError(t, err)
 	defer func() { _ = streamResp.Body.Close() }()
 	require.Equal(t, http.StatusOK, streamResp.StatusCode)
