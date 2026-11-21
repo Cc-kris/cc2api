@@ -2160,30 +2160,36 @@ func TestOpenAIResponsesWebSocket_SilentRetrySwitchesAccountBeforeDownstream(t *
 }
 
 func TestOpenAIImages_5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
+	const firstHost, secondHost = "image-first.invalid", "image-second.invalid"
 	var failedHits int32
-	failedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	failedUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&failedHits, 1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1/images/generations", r.URL.Path)
+		assert.Equal(t, "Bearer sk-first", r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = io.WriteString(w, `{"error":{"message":"synthetic bad gateway"}}`)
 	}))
-	defer failedUpstream.Close()
 
 	var successHits int32
-	successUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	successUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&successHits, 1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1/images/generations", r.URL.Path)
+		assert.Equal(t, "Bearer sk-second", r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Request-Id", "req_second_image_account")
 		_, _ = io.WriteString(w, `{"created":1710000000,"data":[{"b64_json":"aW1hZ2U="}]}`)
 	}))
-	defer successUpstream.Close()
+	upstream := &openAIWSInMemoryHTTPUpstream{client: newOpenAITwoOriginFixtureClient(t, firstHost, secondHost, failedUpstream, successUpstream)}
 
 	accounts := []service.Account{
 		{
 			ID: 9401, Name: "image-first-502", Platform: service.PlatformOpenAI,
 			Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 0,
 			Credentials: map[string]any{
-				"api_key": "sk-first", "base_url": failedUpstream.URL + "/v1",
+				"api_key": "sk-first", "base_url": "http://" + firstHost + "/v1",
 				"model_mapping": map[string]any{"gpt-image-2": "gpt-image-2"},
 			},
 		},
@@ -2191,7 +2197,7 @@ func TestOpenAIImages_5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 			ID: 9402, Name: "image-second-success", Platform: service.PlatformOpenAI,
 			Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 1,
 			Credentials: map[string]any{
-				"api_key": "sk-second", "base_url": successUpstream.URL + "/v1",
+				"api_key": "sk-second", "base_url": "http://" + secondHost + "/v1",
 				"model_mapping": map[string]any{"gpt-image-2": "gpt-image-2"},
 			},
 		},
@@ -2208,7 +2214,7 @@ func TestOpenAIImages_5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 	gatewaySvc := service.NewOpenAIGatewayService(
 		&openAIWSSilentRetryAccountRepoStub{accounts: accounts}, usageRepo,
 		nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), nil, billingCacheSvc, repository.NewHTTPUpstream(cfg),
+		service.NewBillingService(cfg, nil), nil, billingCacheSvc, upstream,
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 	)
 	cache := &concurrencyCacheMock{
@@ -2534,21 +2540,27 @@ const (
 
 func newSocketlessOpenAIWSSilentRetryHandlerTestServer(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, first, second *inMemoryHTTPServer) *inMemoryHTTPServer {
 	t.Helper()
-	upstreamTransport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	client := newOpenAITwoOriginFixtureClient(t, wsRetryFirstHost, wsRetrySecondHost, first, second)
+	router := newOpenAIWSSilentRetryHandlerTestRouter(t, accounts, usageRepo, true, client)
+	return newInMemoryHTTPServerHandle(t, router)
+}
+
+func newOpenAITwoOriginFixtureClient(t *testing.T, firstHost, secondHost string, first, second *inMemoryHTTPServer) *http.Client {
+	t.Helper()
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if network == "tcp" {
 			switch addr {
-			case wsRetryFirstHost + ":80":
+			case firstHost + ":80":
 				return first.ln.dial(ctx)
-			case wsRetrySecondHost + ":80":
+			case secondHost + ":80":
 				return second.ln.dial(ctx)
 			}
 		}
 		t.Errorf("unexpected upstream fixture dial: %s %s", network, addr)
 		return nil, errInMemoryForbiddenAddr
 	}}
-	t.Cleanup(upstreamTransport.CloseIdleConnections)
-	router := newOpenAIWSSilentRetryHandlerTestRouter(t, accounts, usageRepo, true, &http.Client{Transport: upstreamTransport})
-	return newInMemoryHTTPServerHandle(t, router)
+	t.Cleanup(transport.CloseIdleConnections)
+	return &http.Client{Transport: transport}
 }
 
 func newOpenAIWSSilentRetryHandlerTestRouter(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, modeRouterV2Enabled bool, wsHTTPClient *http.Client) *gin.Engine {
