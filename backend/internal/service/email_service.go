@@ -106,6 +106,7 @@ type EmailService struct {
 	settingRepo              SettingRepository
 	cache                    EmailCache
 	notificationEmailService *NotificationEmailService
+	plainSMTPDial            func(network, address string) (net.Conn, error)
 }
 
 // NewEmailService 创建邮件服务实例
@@ -218,8 +219,11 @@ func (s *EmailService) SendEmailWithConfig(config *SMTPConfig, to, subject, body
 
 // sendMailPlain sends mail without TLS using a dialer with timeout.
 func (s *EmailService) sendMailPlain(addr string, auth smtp.Auth, from, to string, msg []byte, host string) error {
-	dialer := &net.Dialer{Timeout: smtpDialTimeout}
-	conn, err := dialer.Dial("tcp", addr)
+	dial := s.plainSMTPDial
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: smtpDialTimeout}).Dial
+	}
+	conn, err := dial("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("smtp dial: %w", err)
 	}
