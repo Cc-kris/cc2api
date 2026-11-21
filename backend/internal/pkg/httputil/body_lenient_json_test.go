@@ -101,7 +101,7 @@ func TestNormalizeLenientJSONRequestBody_keeps_invalid_structure_invalid(t *test
 }
 
 func TestNormalizeLenientJSONRequestBody_allows_http_requests_with_client_control_chars(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Given
 		body, err := ReadLenientJSONRequestBodyWithPrealloc(r, 1024)
 		if err != nil {
@@ -115,8 +115,7 @@ func TestNormalizeLenientJSONRequestBody_allows_http_requests_with_client_contro
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer server.Close()
+	})
 
 	tests := []struct {
 		name string
@@ -147,20 +146,14 @@ func TestNormalizeLenientJSONRequestBody_allows_http_requests_with_client_contro
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions", bytes.NewReader(tt.body))
-			if err != nil {
-				t.Fatalf("NewRequest: %v", err)
-			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tt.body))
 			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
 
-			resp, err := server.Client().Do(req)
-			if err != nil {
-				t.Fatalf("Do: %v", err)
-			}
-			defer func() { _ = resp.Body.Close() }()
+			handler.ServeHTTP(rec, req)
 
-			if resp.StatusCode != tt.want {
-				t.Fatalf("status mismatch: got %d want %d", resp.StatusCode, tt.want)
+			if rec.Code != tt.want {
+				t.Fatalf("status mismatch: got %d want %d", rec.Code, tt.want)
 			}
 		})
 	}

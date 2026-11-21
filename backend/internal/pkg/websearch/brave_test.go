@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -16,7 +15,7 @@ func TestBraveProvider_Name(t *testing.T) {
 }
 
 func TestBraveProvider_Search_Success(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "test-key", r.Header.Get("X-Subscription-Token"))
 		require.Equal(t, "application/json", r.Header.Get("Accept"))
 		require.Equal(t, "golang", r.URL.Query().Get("q"))
@@ -50,7 +49,7 @@ func TestBraveProvider_Search_Success(t *testing.T) {
 
 func TestBraveProvider_Search_DefaultMaxResults(t *testing.T) {
 	var receivedCount string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedCount = r.URL.Query().Get("count")
 		resp := braveResponse{}
 		_ = json.NewEncoder(w).Encode(resp)
@@ -68,7 +67,7 @@ func TestBraveProvider_Search_DefaultMaxResults(t *testing.T) {
 }
 
 func TestBraveProvider_Search_HTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(429)
 		_, _ = w.Write([]byte("rate limited"))
 	}))
@@ -85,7 +84,7 @@ func TestBraveProvider_Search_HTTPError(t *testing.T) {
 }
 
 func TestBraveProvider_Search_InvalidJSON(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("not json"))
 	}))
 	defer srv.Close()
@@ -101,7 +100,7 @@ func TestBraveProvider_Search_InvalidJSON(t *testing.T) {
 }
 
 func TestBraveProvider_Search_EmptyResults(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := braveResponse{}
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
