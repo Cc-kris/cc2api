@@ -1,16 +1,20 @@
-//go:build unit
-
 package service
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -421,6 +425,108 @@ func TestGrokCatalogPersistConcurrentWritersAreRaceSafe(t *testing.T) {
 	require.Equal(t, "token-keep", stored.Credentials["access_token"])
 	require.Equal(t, []string{"newer"}, parseGrokObservedModels(stored.Extra).Models)
 	require.Zero(t, repo.updateExtraCalls)
+}
+
+// The service must retain the observation that started later, not the one whose
+// HTTP response happened to finish last.
+func TestSyncGrokUpstreamCatalogDoesNotReplaceNewerObservation(t *testing.T) {
+	const base = "https://catalog-sync.invalid/v1"
+	account := grokOAuthModelSyncTestAccount(base)
+	account.Extra = map[string]any{"unrelated": "keep"}
+	repo := newGrokCatalogMemoryRepo(account)
+	oldReachedUpstream := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var sends atomic.Int32
+	upstream := grokCatalogSequencedUpstream(func(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != base+"/models" ||
+			req.Header.Get("Authorization") != "Bearer oauth-access-token" ||
+			!HTTPUpstreamRedirectsDisabled(req.Context()) || proxy != "" || id != account.ID || concurrency != account.Concurrency {
+			return nil, errors.New("unexpected catalog fixture request")
+		}
+		var body string
+		switch sends.Add(1) {
+		case 1:
+			close(oldReachedUpstream)
+			select {
+			case <-releaseOld:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+			body = `{"data":[{"id":"old-catalog-model"}]}`
+		case 2:
+			body = `{"data":[{"id":"new-catalog-model"}]}`
+		default:
+			return nil, errors.New("unexpected extra catalog fixture dispatch")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	svc := &AccountTestService{cfg: upstreamModelSyncTestConfig(), httpUpstream: upstream, accountRepo: repo,
+		grokTokenProvider: NewGrokTokenProvider(nil, nil)}
+	oldView, err := repo.GetByID(context.Background(), account.ID)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	type syncResult struct {
+		catalog *UpstreamModelCatalog
+		err     error
+	}
+	oldResult := make(chan syncResult, 1)
+	oldDone := make(chan struct{})
+	go func() {
+		defer close(oldDone)
+		catalog, err := svc.SyncUpstreamModelCatalog(ctx, oldView)
+		oldResult <- syncResult{catalog, err}
+	}()
+	defer func() { cancel(); <-oldDone }()
+	select {
+	case <-oldReachedUpstream:
+	case result := <-oldResult:
+		t.Fatalf("older sync returned before dispatch: %v", result.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	newView, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	newCatalog, err := svc.SyncUpstreamModelCatalog(ctx, newView)
+	require.NoError(t, err)
+	require.Equal(t, &UpstreamModelCatalog{Models: []string{"new-catalog-model"}, DiscoverySource: "upstream"}, newCatalog)
+	stored, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	newSnapshot := parseGrokObservedModels(stored.Extra)
+	require.NotNil(t, newSnapshot)
+	require.Equal(t, newCatalog.Models, newSnapshot.Models)
+	require.NotNil(t, newSnapshot.LastAttempt)
+	require.Equal(t, grokCatalogStatusSuccess, newSnapshot.LastAttempt.Status)
+	require.Equal(t, newSnapshot.SuccessStartedAt, newSnapshot.LastAttempt.StartedAt)
+
+	close(releaseOld)
+	select {
+	case old := <-oldResult:
+		require.NoError(t, old.err)
+		require.Equal(t, &UpstreamModelCatalog{Models: []string{"old-catalog-model"}, DiscoverySource: "upstream"}, old.catalog)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	stored, err = repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, newSnapshot, parseGrokObservedModels(stored.Extra))
+	require.Equal(t, "keep", stored.Extra["unrelated"])
+	require.EqualValues(t, 2, sends.Load())
+	require.Equal(t, 1, repo.casCalls)
+	require.Zero(t, repo.updateExtraCalls)
+}
+
+type grokCatalogSequencedUpstream func(*http.Request, string, int64, int) (*http.Response, error)
+
+func (u grokCatalogSequencedUpstream) Do(*http.Request, string, int64, int) (*http.Response, error) {
+	return nil, errors.New("catalog fixture expected DoWithTLS")
+}
+
+func (u grokCatalogSequencedUpstream) DoWithTLS(req *http.Request, proxy string, id int64, concurrency int, p *tlsfingerprint.Profile) (*http.Response, error) {
+	if p != nil {
+		return nil, errors.New("unexpected catalog fixture TLS fingerprint")
+	}
+	return u(req, proxy, id, concurrency)
 }
 
 func grokCatalogPersistScope(t *testing.T, accountID int64) *GrokCatalogScope {
