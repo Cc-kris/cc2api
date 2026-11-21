@@ -54,19 +54,23 @@ func (u *grokT27BillingUpstream) DoWithTLS(req *http.Request, proxy string, id i
 
 func TestGrokT27ResponsesAliasRecordsCanonicalPricing(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	const unknownTextModel = "grok-9-fixture"
 	for _, tc := range []struct {
 		requested, upstream  string
 		input, cache, output float64
+		explicitIdentity     bool
 	}{
-		{"grok-latest", "grok-4.6", .002, .00025, .0015},
-		{"grok-4.5", "grok-4.5", .002, .00015, .0015},
-		{"grok-3-mini", "grok-3-mini", .0003, .0000375, .000125},
-		{"grok-4.3", "grok-4.3", .00125, .0001, .000625},
-		{"grok-4.20-reasoning", "grok-4.20-0309-reasoning", .00125, .0001, .000625},
-		{"grok-build-latest", "grok-build-0.1", .001, .0001, .0005},
-		{"grok-composer", "grok-composer-2.5-fast", .001, .0001, .0005},
-		{"grok-composer-2.5-fast", "grok-composer-2.5-fast", .001, .0001, .0005},
-		{"composer-2.5", "grok-composer-2.5-fast", .001, .0001, .0005},
+		{"grok-latest", "grok-4.6", .002, .00025, .0015, false},
+		{"grok-4.5", "grok-4.5", .002, .00015, .0015, false},
+		{"grok-3-mini", "grok-3-mini", .0003, .0000375, .000125, false},
+		{"grok-4.3", "grok-4.3", .00125, .0001, .000625, false},
+		{"grok-4.20-reasoning", "grok-4.20-0309-reasoning", .00125, .0001, .000625, false},
+		{"grok-build-latest", "grok-build-0.1", .001, .0001, .0005, false},
+		{"grok-composer", "grok-composer-2.5-fast", .001, .0001, .0005, false},
+		{"grok-composer-2.5-fast", "grok-composer-2.5-fast", .001, .0001, .0005, false},
+		{"composer-2.5", "grok-composer-2.5-fast", .001, .0001, .0005, false},
+		// An explicitly admitted unknown ID keeps its name but uses the 4.6 text rates.
+		{unknownTextModel, unknownTextModel, .002, .00025, .0015, true},
 	} {
 		t.Run(tc.requested, func(t *testing.T) {
 			group := &service.Group{ID: 62700, Hydrated: true, Platform: service.PlatformGrok, Status: service.StatusActive, RateMultiplier: 1}
@@ -74,6 +78,9 @@ func TestGrokT27ResponsesAliasRecordsCanonicalPricing(t *testing.T) {
 				ID: 62701, GroupIDs: []int64{group.ID}, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
 				Status: service.StatusActive, Schedulable: true,
 				Credentials: map[string]any{"api_key": "fixture-t27-api-key", "base_url": grokT27BillingBase},
+			}
+			if tc.explicitIdentity {
+				account.Credentials["model_mapping"] = map[string]any{tc.requested: tc.requested}
 			}
 			upstream := &grokT27BillingUpstream{t: t, accountID: account.ID, model: tc.upstream, responseID: "resp_t27_fixture_" + tc.requested}
 			usage, ledger := &streamBillingUsageLogRepo{}, newStreamBillingRepo()
