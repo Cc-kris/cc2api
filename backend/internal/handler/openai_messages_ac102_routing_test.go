@@ -1,0 +1,161 @@
+package handler
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+// Capture identity and destination without a network transport. The shared
+// harness supplies the deterministic reply and captures the consumed body.
+type ac102RoutingUpstream struct {
+	*streamBillingUpstream
+	method, url, auth string
+}
+
+func (u *ac102RoutingUpstream) Do(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
+	u.method, u.url, u.auth = req.Method, req.URL.String(), req.Header.Get("Authorization")
+	return u.streamBillingUpstream.Do(req, proxy, id, concurrency)
+}
+
+func (u *ac102RoutingUpstream) DoWithTLS(req *http.Request, proxy string, id int64, concurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxy, id, concurrency)
+}
+
+func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		apiOrigin   = "https://ac102-upstream.invalid"
+		chatURL     = apiOrigin + "/v1/chat/completions"
+		responseURL = apiOrigin + "/v1/responses"
+		oauthURL    = "https://chatgpt.com/backend-api/codex/responses"
+		requestBody = `{"model":"gpt-5.4","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"routing prompt"}]}`
+		chatReply   = `{"id":"chatcmpl-routing","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"routing reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":21,"completion_tokens":8,"total_tokens":29}}`
+		responses   = `data: {"type":"response.completed","response":{"id":"resp_routing","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"routing reply"}]}],"usage":{"input_tokens":21,"output_tokens":8}}}` + "\n\n"
+		rejection   = `{"error":{"type":"invalid_request_error","message":"fixture rejects input"}}`
+	)
+	for _, tc := range []struct {
+		name     string
+		mode     openai_compat.ResponsesSupportMode
+		supports bool
+		wantURL  string
+		status   int
+	}{
+		{"auto unsupported", openai_compat.ResponsesSupportModeAuto, false, chatURL, http.StatusOK},
+		{"auto supported", openai_compat.ResponsesSupportModeAuto, true, responseURL, http.StatusOK},
+		{"forced Responses overrides negative probe", openai_compat.ResponsesSupportModeForceResponses, false, responseURL, http.StatusOK},
+		{"OAuth ignores forced Chat", openai_compat.ResponsesSupportModeForceChatCompletions, false, oauthURL, http.StatusOK},
+		{"Responses rejection does not dispatch to Chat", openai_compat.ResponsesSupportModeAuto, true, responseURL, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const primaryID, secondaryID = 10211, 10212
+			account := service.Account{ID: primaryID, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true, Priority: 0, Concurrency: 1,
+				Credentials: map[string]any{"api_key": "fixture-api-credential", "base_url": apiOrigin},
+				Extra: map[string]any{
+					openai_compat.ExtraKeyResponsesMode:      string(tc.mode),
+					openai_compat.ExtraKeyResponsesSupported: tc.supports,
+				},
+			}
+			backup := account
+			backup.ID, backup.Priority = secondaryID, 1
+			backup.Extra = map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions)}
+			wantAuth := "Bearer fixture-api-credential"
+			if tc.wantURL == oauthURL {
+				account.Type = service.AccountTypeOAuth
+				account.Credentials = map[string]any{"access_token": "fixture-oauth-credential"}
+				wantAuth = "Bearer fixture-oauth-credential"
+			}
+			reply := responses
+			if tc.wantURL == chatURL {
+				reply = chatReply
+			}
+			if tc.status != http.StatusOK {
+				reply = rejection
+			}
+			upstream := &ac102RoutingUpstream{streamBillingUpstream: newStreamBillingUpstream(map[int64][]streamBillingUpstreamStep{
+				primaryID: {{body: reply, status: tc.status}},
+			})}
+			usage, billing := &streamBillingUsageLogRepo{}, newStreamBillingRepo()
+			cfg := &config.Config{}
+			cfg.Default.RateMultiplier = 1
+			cfg.Gateway.MaxAccountSwitches = 2
+			cache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil)
+			t.Cleanup(cache.Stop)
+			concurrency := service.NewConcurrencyService(&concurrencyCacheMock{
+				acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+				acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+			})
+			gateway := service.NewOpenAIGatewayService(
+				&openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{account, backup}},
+				usage, billing, nil, nil, nil, nil, cfg, nil, concurrency,
+				service.NewBillingService(cfg, nil), nil, cache, upstream, &service.DeferredService{},
+				nil, nil, nil, nil, nil, nil, nil,
+			)
+			h := NewOpenAIGatewayHandler(gateway, concurrency, cache, &service.APIKeyService{}, nil, nil, nil, cfg)
+			group := &service.Group{ID: 10213, Hydrated: true, Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1, AllowMessagesDispatch: true}
+			user := &service.User{ID: 10214, Balance: 10, Concurrency: 1, Status: service.StatusActive}
+			key := &service.APIKey{ID: 10215, UserID: user.ID, User: user, Group: group, GroupID: &group.ID, Status: service.StatusActive}
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(string(middleware.ContextKeyAPIKey), key)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 1})
+			})
+			router.POST("/v1/messages", h.Messages)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", strings.NewReader(requestBody)))
+
+			require.Len(t, upstream.requests, 1, "neither retry nor reroute this request")
+			require.EqualValues(t, primaryID, upstream.requests[0].accountID)
+			require.Equal(t, http.MethodPost, upstream.method)
+			require.Equal(t, tc.wantURL, upstream.url)
+			require.Equal(t, wantAuth, upstream.auth)
+			body := gjson.ParseBytes(upstream.requests[0].body)
+			require.Equal(t, "gpt-5.4", body.Get("model").String())
+			if tc.wantURL == chatURL {
+				require.False(t, body.Get("input").Exists())
+				require.False(t, body.Get("stream").Bool())
+				require.Equal(t, "routing prompt", body.Get("messages.0.content").String())
+			} else {
+				require.False(t, body.Get("messages").Exists())
+				require.True(t, body.Get("stream").Bool())
+				require.Equal(t, "routing prompt", body.Get(`input.#(role=="user").content.0.text`).String())
+			}
+
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			public := gjson.ParseBytes(rec.Body.Bytes())
+			charges, calls := billing.snapshot()
+			logs := usage.snapshot()
+			if tc.status != http.StatusOK {
+				require.Equal(t, "invalid_request_error", public.Get("error.type").String())
+				require.Zero(t, calls)
+				require.Empty(t, logs)
+				return
+			}
+			require.Equal(t, "gpt-5.4", public.Get("model").String())
+			require.Equal(t, "routing reply", public.Get("content.0.text").String())
+			require.EqualValues(t, 21, public.Get("usage.input_tokens").Int())
+			require.EqualValues(t, 8, public.Get("usage.output_tokens").Int())
+			require.Equal(t, 1, calls)
+			require.Len(t, charges, 1)
+			require.Len(t, logs, 1)
+			require.EqualValues(t, primaryID, logs[0].AccountID)
+			require.Equal(t, 21, logs[0].InputTokens)
+			require.Equal(t, 8, logs[0].OutputTokens)
+		})
+	}
+}
