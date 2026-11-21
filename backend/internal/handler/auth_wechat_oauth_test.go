@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +32,41 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 	_ "modernc.org/sqlite"
 )
+
+const wechatOAuthFixtureOrigin = "https://wechat-fixture.invalid"
+
+// wechatOAuthFixture is an in-process WeChat origin scoped to one test.
+// Assign Transport to the handler under test; nothing is stored in package state.
+type wechatOAuthFixture struct {
+	URL       string
+	Transport http.RoundTripper
+}
+
+func newWeChatOAuthFixtureServer(t *testing.T, handler http.Handler) wechatOAuthFixture {
+	t.Helper()
+	return wechatOAuthFixture{
+		URL:       wechatOAuthFixtureOrigin,
+		Transport: wechatOAuthRoundTripper{origin: wechatOAuthFixtureOrigin, handler: handler},
+	}
+}
+
+// wechatOAuthRoundTripper serves requests in memory. It rejects any request outside the
+// synthetic origin before dispatch and never delegates to a network transport.
+type wechatOAuthRoundTripper struct {
+	origin  string
+	handler http.Handler
+}
+
+func (rt wechatOAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || req.URL.Scheme+"://"+req.URL.Host != rt.origin {
+		return nil, errors.New("wechat fixture rejected request outside synthetic origin")
+	}
+	recorder := httptest.NewRecorder()
+	rt.handler.ServeHTTP(recorder, req)
+	resp := recorder.Result()
+	resp.Request = req
+	return resp, nil
+}
 
 func TestWeChatOAuthStartRedirectsAndSetsPendingCookies(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -103,7 +139,7 @@ func TestWeChatOAuthCallbackCreatesPendingSessionForUnifiedFlow(t *testing.T) {
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -115,11 +151,11 @@ func TestWeChatOAuthCallbackCreatesPendingSessionForUnifiedFlow(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandler(t, false)
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	recorder := httptest.NewRecorder()
@@ -163,7 +199,7 @@ func TestWeChatOAuthCallbackFallsBackToOpenIDWhenUnionIDMissingInSingleChannelMo
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -175,11 +211,11 @@ func TestWeChatOAuthCallbackFallsBackToOpenIDWhenUnionIDMissingInSingleChannelMo
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandlerWithSettings(t, false, wechatOAuthTestSettings("open", "wx-open-app", "wx-open-secret", "https://app.example.com/auth/wechat/callback"))
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	recorder := httptest.NewRecorder()
@@ -222,7 +258,7 @@ func TestWeChatOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUserWit
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -234,11 +270,11 @@ func TestWeChatOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUserWit
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandlerWithSettings(t, false, wechatOAuthTestSettings("open", "wx-open-app", "wx-open-secret", "https://app.example.com/auth/wechat/callback"))
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
@@ -303,7 +339,7 @@ func TestWeChatOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -315,11 +351,11 @@ func TestWeChatOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandler(t, false)
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
@@ -366,7 +402,7 @@ func TestWeChatPaymentOAuthCallbackRedirectsWithOpaqueResumeToken(t *testing.T) 
 		wechatOAuthAccessTokenURL = originalAccessTokenURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/sns/oauth2/access_token") {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"access_token":"wechat-access","openid":"openid-123","scope":"snsapi_base"}`))
@@ -374,10 +410,10 @@ func TestWeChatPaymentOAuthCallbackRedirectsWithOpaqueResumeToken(t *testing.T) 
 		}
 		http.NotFound(w, r)
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 
 	handler, client := newWeChatOAuthTestHandlerWithSettings(t, false, wechatOAuthTestSettings("mp", "wx-mp-app", "wx-mp-secret", "/auth/wechat/callback"))
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 	handler.cfg.Totp.EncryptionKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	handler.cfg.Totp.EncryptionKeyConfigured = true
@@ -424,7 +460,7 @@ func TestWeChatPaymentOAuthCallbackUsesExplicitPaymentResumeSigningKeyWhenMixedK
 		wechatOAuthAccessTokenURL = originalAccessTokenURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/sns/oauth2/access_token") {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"access_token":"wechat-access","openid":"openid-mixed-key","scope":"snsapi_base"}`))
@@ -432,10 +468,10 @@ func TestWeChatPaymentOAuthCallbackUsesExplicitPaymentResumeSigningKeyWhenMixedK
 		}
 		http.NotFound(w, r)
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 
 	handler, client := newWeChatOAuthTestHandlerWithSettings(t, false, wechatOAuthTestSettings("mp", "wx-mp-app", "wx-mp-secret", "/auth/wechat/callback"))
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	legacyKeyHex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -512,7 +548,7 @@ func TestWeChatOAuthCallbackBindUsesUnionCanonicalIdentityAcrossChannels(t *test
 				wechatOAuthUserInfoURL = originalUserInfoURL
 			})
 
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 					w.Header().Set("Content-Type", "application/json")
@@ -524,11 +560,11 @@ func TestWeChatOAuthCallbackBindUsesUnionCanonicalIdentityAcrossChannels(t *test
 					http.NotFound(w, r)
 				}
 			}))
-			defer upstream.Close()
 			wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 			wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 			handler, client := newWeChatOAuthTestHandlerWithSettings(t, false, wechatOAuthTestSettings(tc.mode, tc.appID, tc.appSecret, "/auth/wechat/callback"))
+			handler.wechatOAuthTransport = upstream.Transport
 			defer func() { _ = client.Close() }()
 
 			currentUser, err := client.User.Create().
@@ -593,7 +629,7 @@ func TestWeChatOAuthCallbackBindRejectsCanonicalOwnershipConflict(t *testing.T) 
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -605,11 +641,11 @@ func TestWeChatOAuthCallbackBindRejectsCanonicalOwnershipConflict(t *testing.T) 
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandler(t, false)
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
@@ -671,7 +707,7 @@ func TestWeChatOAuthCallbackBindRejectsChannelOwnershipConflict(t *testing.T) {
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -683,11 +719,11 @@ func TestWeChatOAuthCallbackBindRejectsChannelOwnershipConflict(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandler(t, false)
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
@@ -760,7 +796,7 @@ func TestWeChatOAuthCallbackBindRejectsLegacyProviderKeyOwnershipConflict(t *tes
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -772,11 +808,11 @@ func TestWeChatOAuthCallbackBindRejectsLegacyProviderKeyOwnershipConflict(t *tes
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandler(t, false)
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
@@ -838,7 +874,7 @@ func TestCompleteWeChatOAuthRegistrationAfterInvitationPendingSessionReturnsPend
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -850,11 +886,11 @@ func TestCompleteWeChatOAuthRegistrationAfterInvitationPendingSessionReturnsPend
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandler(t, true)
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
@@ -1024,7 +1060,7 @@ func TestWeChatOAuthCallbackRepairsLegacyOpenIDOnlyIdentity(t *testing.T) {
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -1036,11 +1072,11 @@ func TestWeChatOAuthCallbackRepairsLegacyOpenIDOnlyIdentity(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandler(t, false)
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
@@ -1239,7 +1275,7 @@ func TestWeChatOAuthCallbackRepairsLegacyProviderKeyCanonicalIdentity(t *testing
 		wechatOAuthUserInfoURL = originalUserInfoURL
 	})
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newWeChatOAuthFixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/sns/oauth2/access_token"):
 			w.Header().Set("Content-Type", "application/json")
@@ -1251,11 +1287,11 @@ func TestWeChatOAuthCallbackRepairsLegacyProviderKeyCanonicalIdentity(t *testing
 			http.NotFound(w, r)
 		}
 	}))
-	defer upstream.Close()
 	wechatOAuthAccessTokenURL = upstream.URL + "/sns/oauth2/access_token"
 	wechatOAuthUserInfoURL = upstream.URL + "/sns/userinfo"
 
 	handler, client := newWeChatOAuthTestHandler(t, false)
+	handler.wechatOAuthTransport = upstream.Transport
 	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()

@@ -33,6 +33,8 @@ type AuthHandler struct {
 	linuxDoOAuthTransport http.RoundTripper
 	// nil keeps the normal email OAuth client transport.
 	emailOAuthTransport http.RoundTripper
+	// nil keeps the normal WeChat OAuth client transport.
+	wechatOAuthTransport http.RoundTripper
 
 	dingTalkClientInstance *DingTalkClient
 	dingTalkClientMu       sync.Mutex
