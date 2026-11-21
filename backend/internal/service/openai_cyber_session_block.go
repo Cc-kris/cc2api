@@ -103,11 +103,9 @@ func (s *OpenAIGatewayService) cyberSessionBlockStore() CyberSessionBlockStore {
 	return store
 }
 
-// CyberSessionBlockRuntime 返回 (开关, TTL)。开关默认关。
-// 委托给 SettingService.GetCyberSessionBlockRuntime，进程内缓存避免热路径 DB 往返。
-func (s *OpenAIGatewayService) CyberSessionBlockRuntime(ctx context.Context) (bool, time.Duration) {
-	// V04 owns the persisted cyber switch; this worker keeps the API fail-open
-	// when that optional setting is not available in the current fork.
+// CyberSessionBlockRuntime keeps the feature off until the V04 runtime
+// setting is wired in this branch.
+func (s *OpenAIGatewayService) CyberSessionBlockRuntime(_ context.Context) (bool, time.Duration) {
 	return false, time.Hour
 }
 
@@ -131,7 +129,8 @@ func (s *OpenAIGatewayService) MarkCyberSessionBlocked(ctx context.Context, scop
 }
 
 // FindCyberSessionBlockedForRequest applies explicit-first lookup followed by
-// scope-gated transcript matching. All failures remain fail-open.
+// scope-gated transcript matching. Storage errors fail open; an active scope
+// with a truncated transcript is conservatively blocked.
 func (s *OpenAIGatewayService) FindCyberSessionBlockedForRequest(ctx context.Context, apiKeyID int64, c *gin.Context, body []byte, clientIP, userAgent string) string {
 	enabled, _ := s.CyberSessionBlockRuntime(ctx)
 	if !enabled {
@@ -141,6 +140,10 @@ func (s *OpenAIGatewayService) FindCyberSessionBlockedForRequest(ctx context.Con
 	if store == nil {
 		return ""
 	}
+	return findCyberSessionBlockedForRequest(ctx, store, apiKeyID, c, body, clientIP, userAgent)
+}
+
+func findCyberSessionBlockedForRequest(ctx context.Context, store CyberSessionBlockStore, apiKeyID int64, c *gin.Context, body []byte, clientIP, userAgent string) string {
 	if explicitKey := CyberSessionExplicitBlockKey(apiKeyID, c, body); explicitKey != "" {
 		key, err := store.FindCyberSessionBlocked(ctx, []string{explicitKey})
 		if err != nil {
