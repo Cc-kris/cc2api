@@ -425,7 +425,7 @@ func runTierPathIngress(t *testing.T, svc *OpenAIGatewayService, account *Accoun
 		},
 	}
 	serverErrCh := make(chan error, 1)
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	clientConn := dialFastPolicyIngress(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
 		if err != nil {
 			serverErrCh <- err
@@ -451,13 +451,6 @@ func runTierPathIngress(t *testing.T, svc *OpenAIGatewayService, account *Accoun
 		}
 		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
 	}))
-	defer wsServer.Close()
-
-	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
-	cancelDial()
-	require.NoError(t, err)
-	defer func() { _ = clientConn.CloseNow() }()
 
 	results := make([]*OpenAIForwardResult, 0, len(requests))
 	for _, request := range requests {
