@@ -52,6 +52,10 @@ func IsRetryableCodexModelsManifestError(err error) bool {
 // use the ChatGPT Codex backend; custom API-key accounts use their /v1/models
 // endpoint and standard OpenAI lists are converted to Codex's envelope.
 func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string) (*CodexModelsManifest, error) {
+	return s.fetchCodexModelsManifest(ctx, account, clientVersion, ifNoneMatch, nil)
+}
+
+func (s *OpenAIGatewayService) fetchCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string, oauthClient *http.Client) (*CodexModelsManifest, error) {
 	if account == nil {
 		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
 	}
@@ -166,13 +170,17 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	} else {
-		client, clientErr := httpclient.GetClient(httpclient.Options{
-			ProxyURL:              proxyURL,
-			Timeout:               codexModelsManifestRequestLimit,
-			ResponseHeaderTimeout: 10 * time.Second,
-		})
-		if clientErr != nil {
-			return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_PROXY_INVALID", "invalid proxy configuration: %v", clientErr)
+		client := oauthClient
+		if client == nil {
+			var clientErr error
+			client, clientErr = httpclient.GetClient(httpclient.Options{
+				ProxyURL:              proxyURL,
+				Timeout:               codexModelsManifestRequestLimit,
+				ResponseHeaderTimeout: 10 * time.Second,
+			})
+			if clientErr != nil {
+				return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_PROXY_INVALID", "invalid proxy configuration: %v", clientErr)
+			}
 		}
 		resp, err = client.Do(req)
 	}

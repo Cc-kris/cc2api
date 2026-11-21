@@ -216,28 +216,43 @@ func TestCodexIdentityUsageProbe(t *testing.T) {
 // AC20：模型清单探测。客户端 version 低于门槛时 version 头用生效版本，查询参数原样。
 func TestCodexIdentityModelsManifestProbe(t *testing.T) {
 	withCodexIdentityTestResolver(t)
-	var got http.Header
-	var gotClientVersion string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = r.Header.Clone()
-		gotClientVersion = r.URL.Query().Get("client_version")
-		_, _ = io.WriteString(w, codexModelsNativeTestManifest("gpt-5.6"))
-	}))
-	defer server.Close()
-	oldURL := chatgptCodexModelsURL
-	chatgptCodexModelsURL = server.URL + "/backend-api/codex/models"
-	t.Cleanup(func() { chatgptCodexModelsURL = oldURL })
+	for _, tc := range []struct {
+		name          string
+		clientVersion string
+		wantQuery     string
+	}{
+		{name: "canonical default", wantQuery: codexIdentityTestVersion},
+		{name: "older client", clientVersion: "0.125.0", wantQuery: "0.125.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := codexModelsNativeTestManifest("gpt-5.6")
+			const etag = `"identity-probe"`
+			calls := 0
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				require.NoError(t, req.Context().Err())
+				require.Equal(t, http.MethodGet, req.Method)
+				require.Equal(t, "https://chatgpt.com/backend-api/codex/models?client_version="+tc.wantQuery, req.URL.String())
+				require.Equal(t, "chatgpt.com", req.Host)
+				require.Nil(t, req.Body)
+				require.Equal(t, "Bearer oauth-token", req.Header.Get("Authorization"))
+				require.Equal(t, "chatgpt-acc", req.Header.Get("ChatGPT-Account-ID"))
+				require.Equal(t, "application/json", req.Header.Get("Accept"))
+				requireCodexIdentityTestHeaders(t, req.Header)
+				resp := codexModelsTestResponse(http.StatusOK, body)
+				resp.Header.Set("ETag", etag)
+				return resp, nil
+			})}
 
-	svc := &OpenAIGatewayService{}
-	_, err := svc.FetchCodexModelsManifest(context.Background(), newCodexIdentityTestOAuthAccount(), "", "")
-	require.NoError(t, err)
-	requireCodexIdentityTestHeaders(t, got)
-	require.Equal(t, codexIdentityTestVersion, gotClientVersion)
-
-	_, err = svc.FetchCodexModelsManifest(context.Background(), newCodexIdentityTestOAuthAccount(), "0.125.0", "")
-	require.NoError(t, err)
-	require.Equal(t, codexIdentityTestVersion, got.Get("Version"))
-	require.Equal(t, "0.125.0", gotClientVersion)
+			svc := &OpenAIGatewayService{}
+			manifest, err := svc.fetchCodexModelsManifest(context.Background(), newCodexIdentityTestOAuthAccount(), tc.clientVersion, "", client)
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+			require.NotNil(t, manifest)
+			require.Equal(t, body, string(manifest.Body))
+			require.Equal(t, etag, manifest.ETag)
+		})
+	}
 }
 
 // AC20：账号测试（普通测试和 compact 探测）。
