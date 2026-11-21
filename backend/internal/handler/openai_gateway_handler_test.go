@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -971,19 +972,35 @@ func (r *contentModerationHandlerTestRepo) CleanupExpiredLogs(ctx context.Contex
 	return &service.ContentModerationCleanupResult{}, nil
 }
 
+type moderationWSFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f moderationWSFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	moderationServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/v1/moderations", r.URL.Path)
-		_, _ = w.Write([]byte(`{"results":[{"category_scores":{"sexual":0.9}}]}`))
-	}))
-	defer moderationServer.Close()
+	const moderationHost = "moderation-fixture.invalid"
+	moderationClient := &http.Client{Transport: moderationWSFixtureTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		if r.URL.Scheme != "https" || r.URL.Host != moderationHost || r.Method != http.MethodPost || r.URL.Path != "/v1/moderations" {
+			return nil, fmt.Errorf("unexpected moderation fixture request: %s %s", r.Method, r.URL.Redacted())
+		}
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		rec := httptest.NewRecorder()
+		_, _ = rec.WriteString(`{"results":[{"category_scores":{"sexual":0.9}}]}`)
+		resp := rec.Result()
+		resp.Request = r
+		return resp, nil
+	})}
 
 	cfg := &service.ContentModerationConfig{
 		Enabled:      true,
 		Mode:         service.ContentModerationModePreBlock,
-		BaseURL:      moderationServer.URL,
+		BaseURL:      "https://" + moderationHost,
 		Model:        "omni-moderation-latest",
 		APIKeys:      []string{"sk-test"},
 		SampleRate:   100,
@@ -998,7 +1015,7 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		service.SettingKeyRiskControlEnabled:      "true",
 		service.SettingKeyContentModerationConfig: string(rawCfg),
 	}}
-	moderationSvc := service.NewContentModerationService(
+	moderationSvc := service.NewContentModerationServiceWithHTTPClient(
 		settingRepo,
 		repo,
 		nil,
@@ -1006,6 +1023,7 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		nil,
 		nil,
 		nil,
+		moderationClient,
 	)
 	decision, err := moderationSvc.Check(context.Background(), service.ContentModerationCheckInput{
 		UserID:   1,
@@ -1025,11 +1043,10 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		contentModerationService: moderationSvc,
 		concurrencyHelper:        NewConcurrencyHelper(service.NewConcurrencyService(&concurrencyCacheMock{}), SSEPingFormatNone, time.Second),
 	}
-	wsServer := httptest.NewServer(newOpenAIWSHandlerTestRouter(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1}))
-	defer wsServer.Close()
+	wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{HTTPClient: wsServer.Client})
 	cancelDial()
 	require.NoError(t, err)
 	defer func() {
