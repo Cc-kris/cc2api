@@ -1234,27 +1234,33 @@ func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
 	return normalizeCodexCallIDForItemType(itemType, id)
 }
 
-// resolveCodexItemReferenceID returns the id an item_reference should carry.
-// A reference to a real item in the input keeps its id. A call_id with one
-// typed mapping takes that mapping. Unmapped and ambiguous references keep
-// their id unchanged.
-func resolveCodexItemReferenceID(id string, realItemIDs map[string]struct{}, mappings map[string]string) string {
+// resolveCodexItemReferenceID only receives legacy call_* references. A real
+// retained item id wins over a same-turn mapping. A stripped id does not
+// override a typed match, but it still prevents an unwarranted prior-turn guess.
+// Compatibility replay can explicitly keep upstream raw call ids.
+func resolveCodexItemReferenceID(id string, sameTurnItemIDs map[string]bool, mappings map[string]string, preserveCallIDs bool) string {
 	trimmed := strings.TrimSpace(id)
-	if _, real := realItemIDs[trimmed]; real {
+	retained, sameTurnItem := sameTurnItemIDs[trimmed]
+	if retained {
 		return id
 	}
-	if mapped, unique := mappings[trimmed]; unique {
+	if mapped, sameTurn := mappings[trimmed]; sameTurn {
+		if mapped == "" { // Conflicting typed ids: keep the original reference.
+			return id
+		}
 		return mapped
 	}
-	return id
+	if sameTurnItem || preserveCallIDs {
+		return id
+	}
+	return normalizeCodexCallID(trimmed)
 }
 
 // codexItemReferenceIDMappings maps each real tool call's call_id to the id it
-// normalizes to under its own item type. A call_id used by several real calls
-// with different normalized ids is ambiguous and is left out of the map.
+// normalizes to under its own item type. An empty mapped value marks ambiguity
+// so that a same-turn conflict cannot be mistaken for a prior-turn reference.
 func codexItemReferenceIDMappings(input []any, preserveCallIDs bool) map[string]string {
 	mappings := make(map[string]string)
-	ambiguous := make(map[string]struct{})
 	wanted := codexCallReferenceKeys(input)
 	if len(wanted) == 0 {
 		return mappings
@@ -1274,12 +1280,8 @@ func codexItemReferenceIDMappings(input []any, preserveCallIDs bool) map[string]
 			continue
 		}
 		normalized := normalizeCodexFilterCallID(itemType, callID, preserveCallIDs)
-		if _, conflict := ambiguous[key]; conflict {
-			continue
-		}
 		if existing, exists := mappings[key]; exists && existing != normalized {
-			delete(mappings, key)
-			ambiguous[key] = struct{}{}
+			mappings[key] = ""
 			continue
 		}
 		mappings[key] = normalized
@@ -1315,11 +1317,11 @@ func codexToolCallFilterCallID(item map[string]any) string {
 	return ""
 }
 
-// codexInputRealItemIDs returns the ids of non-reference input items. An
-// item_reference whose id equals one of these points at a real item and must
-// not be rewritten.
-func codexInputRealItemIDs(input []any) map[string]struct{} {
-	ids := make(map[string]struct{})
+// codexInputItemIDs tracks non-reference call_* item ids. The bool records
+// whether at least one item retains that id after filtering; a stripped id is
+// still evidence that the reference might not be an isolated prior-turn call.
+func codexInputItemIDs(input []any) map[string]bool {
+	ids := make(map[string]bool)
 	for _, rawItem := range input {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
@@ -1329,8 +1331,8 @@ func codexInputRealItemIDs(input []any) map[string]struct{} {
 		if itemType == "item_reference" {
 			continue
 		}
-		if id := strings.TrimSpace(firstNonEmptyString(item["id"])); id != "" && !shouldStripOpenAIResponsesInputItemID(itemType, id) {
-			ids[id] = struct{}{}
+		if id := strings.TrimSpace(firstNonEmptyString(item["id"])); strings.HasPrefix(id, "call_") {
+			ids[id] = ids[id] || !shouldStripOpenAIResponsesInputItemID(itemType, id)
 		}
 	}
 	return ids
@@ -1339,7 +1341,7 @@ func codexInputRealItemIDs(input []any) map[string]struct{} {
 func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []any {
 	filtered := make([]any, 0, len(input))
 	refMappings := codexItemReferenceIDMappings(input, opts.PreserveCallIDs)
-	realItemIDs := codexInputRealItemIDs(input)
+	sameTurnItemIDs := codexInputItemIDs(input)
 	for _, item := range input {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -1401,7 +1403,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 				newItem[key] = value
 			}
 			if id, ok := newItem["id"].(string); ok && strings.HasPrefix(strings.TrimSpace(id), "call_") {
-				newItem["id"] = resolveCodexItemReferenceID(id, realItemIDs, refMappings)
+				newItem["id"] = resolveCodexItemReferenceID(id, sameTurnItemIDs, refMappings, opts.PreserveCallIDs)
 			}
 			filtered = append(filtered, newItem)
 			continue

@@ -39,23 +39,51 @@ func TestApplyCodexOAuthTransform_ItemReferenceCrossTypeSharedRawCallIDIsUnchang
 	require.Equal(t, "call_1", ref["id"], "a raw call_id with two typed mappings is ambiguous and must stay unchanged")
 }
 
-func TestApplyCodexOAuthTransform_UnmappedItemReferenceIsUnchanged(t *testing.T) {
-	reqBody := map[string]any{
-		"model": "gpt-5.2",
-		"input": []any{
-			map[string]any{"type": "item_reference", "id": "call_9"},
-		},
-		"tool_choice": "auto",
+func TestV06AC135CodexCrossTurnItemReference(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, want  string
+		preserveCallIDs bool
+	}{
+		{"legacy prior turn", "call_previous_turn", "fc_previous_turn", false},
+		{"padded legacy prior turn", " call_previous_turn ", "fc_previous_turn", false},
+		{"compatibility replay keeps raw ID", "call_previous_turn", "call_previous_turn", true},
+		{"native function", "fc_remote", "fc_remote", false},
+		{"native custom", "ctc_remote", "ctc_remote", false},
+		{"native search", "tsc_remote", "tsc_remote", false},
+		{"remote message", "msg_remote", "msg_remote", false},
+		{"remote reasoning", "rs_remote", "rs_remote", false},
+		{"opaque remote", "vendor_remote", "vendor_remote", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := map[string]any{"type": "item_reference", "id": tc.id}
+			reqBody := map[string]any{"model": "gpt-5.2", "input": []any{original}}
+			opts := codexOAuthTransformOptions{PreserveToolCallIDs: tc.preserveCallIDs}
+			for i := 0; i < 2; i++ {
+				require.NoError(t, applyCodexOAuthTransformWithOptions(reqBody, opts).Error)
+				// The second pass must neither normalize again nor drop the reference.
+				require.Equal(t, []any{map[string]any{"type": "item_reference", "id": tc.want}}, reqBody["input"])
+			}
+			require.Equal(t, tc.id, original["id"], "input shared with another replay attempt must not be mutated")
+		})
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	t.Run("stripped same-turn ID blocks only its matching reference", func(t *testing.T) {
+		input := []any{
+			map[string]any{"type": "message", "id": "call_colliding", "role": "user", "content": "fixture"},
+			map[string]any{"type": "item_reference", "id": "call_colliding"},
+			map[string]any{"type": "item_reference", "id": "call_previous_turn"},
+		}
+		filtered := filterCodexInput(input, true)
+		require.Len(t, filtered, 3)
+		require.NotContains(t, filtered[0], "id")
+		require.Equal(t, input[1], filtered[1])
+		require.Equal(t, map[string]any{"type": "item_reference", "id": "fc_previous_turn"}, filtered[2])
+	})
 
-	input, ok := reqBody["input"].([]any)
-	require.True(t, ok)
-	require.Len(t, input, 1)
-	ref, ok := input[0].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, "call_9", ref["id"])
+	t.Run("non-continuation still drops the reference", func(t *testing.T) {
+		input := []any{map[string]any{"type": "item_reference", "id": "call_previous_turn"}}
+		require.Empty(t, filterCodexInput(input, false))
+	})
 }
 
 func TestForward_OAuthCustomCallItemReferenceUsesTypedPairingUpstream(t *testing.T) {
