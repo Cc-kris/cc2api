@@ -806,11 +806,11 @@ func TestOpenAIResponsesWebSocket_DisablesDownstreamCompressionNegotiation(t *te
 	})
 	h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	server := httptest.NewServer(router)
-	defer server.Close()
+	httpClient, baseURL := newInMemoryHTTPServer(t, router)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	conn, resp, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{
+	conn, resp, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(baseURL, "http")+"/openai/v1/responses", &coderws.DialOptions{
+		HTTPClient:      httpClient,
 		CompressionMode: coderws.CompressionContextTakeover,
 	})
 	cancel()
@@ -828,7 +828,7 @@ func TestOpenAIResponsesWebSocket_RejectsMessageIDAsPreviousResponseID(t *testin
 	defer wsServer.Close()
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{HTTPClient: wsServer.Client})
 	cancelDial()
 	require.NoError(t, err)
 	defer func() {
@@ -865,7 +865,7 @@ func TestOpenAIResponsesWebSocket_PreviousResponseIDKindLoggedBeforeAcquireFailu
 	defer wsServer.Close()
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{HTTPClient: wsServer.Client})
 	cancelDial()
 	require.NoError(t, err)
 	defer func() {
@@ -1025,7 +1025,7 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		contentModerationService: moderationSvc,
 		concurrencyHelper:        NewConcurrencyHelper(service.NewConcurrencyService(&concurrencyCacheMock{}), SSEPingFormatNone, time.Second),
 	}
-	wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
+	wsServer := httptest.NewServer(newOpenAIWSHandlerTestRouter(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1}))
 	defer wsServer.Close()
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1906,7 +1906,12 @@ func newOpenAIHandlerForPreviousResponseIDValidation(t *testing.T, cache *concur
 	}
 }
 
-func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject middleware.AuthSubject) *httptest.Server {
+func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject middleware.AuthSubject) *inMemoryHTTPServer {
+	t.Helper()
+	return newInMemoryHTTPServerHandle(t, newOpenAIWSHandlerTestRouter(t, h, subject))
+}
+
+func newOpenAIWSHandlerTestRouter(t *testing.T, h *OpenAIGatewayHandler, subject middleware.AuthSubject) *gin.Engine {
 	t.Helper()
 	groupID := int64(2)
 	apiKey := &service.APIKey{
@@ -1921,7 +1926,7 @@ func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	return httptest.NewServer(router)
+	return router
 }
 
 type openAIResponsesWSUsageLogCase struct {
