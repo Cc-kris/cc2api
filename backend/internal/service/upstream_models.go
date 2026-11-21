@@ -110,7 +110,7 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 	}
 	observation := buildGrokCatalogObservation(account, req, started, models, err)
 	var syncErr *UpstreamModelSyncError
-	if err != nil && errors.As(err, &syncErr) && (syncErr.StatusCode == 404 || syncErr.StatusCode == 405 || syncErr.StatusCode == 501) {
+	if err != nil && errors.As(err, &syncErr) && (syncErr.StatusCode == http.StatusNotFound || syncErr.StatusCode == http.StatusMethodNotAllowed) {
 		if configured := grokConfiguredCatalogModels(account); len(configured) != 0 {
 			observation.Attempt.Status = grokCatalogStatusConfiguredFallback
 			catalog.Models, catalog.DiscoverySource = configured, "configured_fallback"

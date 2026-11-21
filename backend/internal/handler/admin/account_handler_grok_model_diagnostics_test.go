@@ -175,6 +175,7 @@ func newGrokDiagDetailRouter(adminSvc service.AdminService, upstream *grokDiagHa
 func newGrokDiagSyncRouter(adminSvc service.AdminService, repo service.AccountRepository, upstream *grokDiagHandlerUpstream) *gin.Engine {
 	handler := &AccountHandler{adminService: adminSvc, accountTestService: newGrokDiagTestService(repo, upstream)}
 	router := gin.New()
+	router.GET("/api/v1/admin/accounts/:id", handler.GetByID)
 	router.POST("/api/v1/admin/accounts/:id/models/sync-upstream", handler.SyncUpstreamModels)
 	router.POST("/api/v1/admin/accounts/:id/upstream-models", handler.FetchUpstreamModels)
 	return router
@@ -267,6 +268,125 @@ func TestAccountHandlerGrokModelDiagnosticsConfiguredFallbackPreservesObservatio
 	require.Equal(t, fresh["models"], diag["models"])
 	require.Equal(t, fresh["fetched_at"], diag["fetched_at"])
 	require.Equal(t, "configured_fallback", diag["last_attempt"].(map[string]any)["status"])
+}
+
+func TestAccountHandlerGrokModelCatalogUnusableRefreshPreservesObservation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const accountPath = "/api/v1/admin/accounts/25"
+	const upstreamBase = "https://catalog-refresh.invalid/v1"
+	const apiKey = "fixture-catalog-refresh-key"
+	const privateMarker = "fixture-private-upstream-body"
+	for _, tc := range []struct {
+		name, body, message, errorCode string
+		status                         int
+		fallback                       bool
+	}{
+		{"empty", `{"data":[]}`, "Upstream returned no supported models", "empty_catalog", http.StatusOK, false},
+		{"malformed", `{"data":[{"id":"` + privateMarker + `"}`, "Upstream model list response was not valid JSON", "invalid_response", http.StatusOK, false},
+		{"partial", `{"data":[{"id":"grok-4.6"},{"id":"` + privateMarker + `"}]}`, "Upstream model list request failed with HTTP 206", "http_error", http.StatusPartialContent, false},
+		{"not_implemented_is_failure", `{"error":"` + privateMarker + `"}`, "Upstream model list request failed with HTTP 501", "http_error", http.StatusNotImplemented, false},
+		{"method_not_allowed_is_fallback", `{"error":"` + privateMarker + `"}`, "", "http_error", http.StatusMethodNotAllowed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &service.Account{
+				ID: 25, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey, Status: service.StatusActive,
+				Credentials: map[string]any{
+					"api_key": apiKey, "base_url": upstreamBase,
+					"model_mapping": map[string]any{"observed": "grok-4.7", "configured-only": "grok-4.6"},
+				},
+				Extra: map[string]any{"unrelated": "preserved"},
+			}
+			repo := &grokDiagCatalogRepo{account: cloneGrokDiagAccount(account)}
+			upstream := &grokDiagHandlerUpstream{responses: []*http.Response{
+				{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"grok-4.7"}]}`))},
+				{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))},
+			}}
+			router := newGrokDiagSyncRouter(&grokDiagRepoAdmin{stubAdminService: newStubAdminService(), repo: repo}, repo, upstream)
+			request := func(method, path string) *httptest.ResponseRecorder {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+				require.NotContains(t, rec.Body.String(), privateMarker)
+				require.NotContains(t, rec.Body.String(), apiKey)
+				return rec
+			}
+			readSnapshot := func() service.GrokObservedModelsSnapshot {
+				t.Helper()
+				stored, err := repo.GetByID(t.Context(), account.ID)
+				require.NoError(t, err)
+				require.Equal(t, "preserved", stored.Extra["unrelated"])
+				raw, err := json.Marshal(stored.Extra[service.GrokObservedModelsExtraKey])
+				require.NoError(t, err)
+				var snap service.GrokObservedModelsSnapshot
+				require.NoError(t, json.Unmarshal(raw, &snap))
+				return snap
+			}
+
+			first := request(http.MethodPost, accountPath+"/models/sync-upstream")
+			require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+			before := readSnapshot()
+			require.Equal(t, []string{"grok-4.7"}, before.Models)
+			require.NotEmpty(t, before.FetchedAt)
+			require.NotNil(t, before.Scope)
+			require.NotEmpty(t, before.Scope.Fingerprint)
+			require.NotNil(t, before.LastAttempt)
+			require.Equal(t, "success", before.LastAttempt.Status)
+			fresh := grokDiagResponseObject(t, first.Body.String())
+			require.Equal(t, "fresh", fresh["state"])
+
+			refresh := request(http.MethodPost, accountPath+"/models/sync-upstream")
+			attemptStatus := "failed"
+			if tc.fallback {
+				require.Equal(t, http.StatusOK, refresh.Code, refresh.Body.String())
+				require.Contains(t, refresh.Body.String(), `"discovery_source":"configured_fallback"`)
+				require.Contains(t, refresh.Body.String(), `"code":"grok_model_catalog_configured_fallback"`)
+				attemptStatus = "configured_fallback"
+			} else {
+				require.Equal(t, http.StatusBadGateway, refresh.Code, refresh.Body.String())
+				var errorPayload struct {
+					Message string         `json:"message"`
+					Data    map[string]any `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(refresh.Body.Bytes(), &errorPayload))
+				require.Equal(t, tc.message, errorPayload.Message)
+				require.Empty(t, errorPayload.Data)
+				require.NotContains(t, refresh.Body.String(), upstreamBase)
+			}
+
+			after := readSnapshot()
+			require.NotNil(t, after.LastAttempt)
+			require.Equal(t, attemptStatus, after.LastAttempt.Status)
+			require.Equal(t, tc.errorCode, after.LastAttempt.ErrorCode)
+			require.Equal(t, before.Scope, after.LastAttempt.Scope)
+			started, err := time.Parse(time.RFC3339Nano, after.LastAttempt.StartedAt)
+			require.NoError(t, err)
+			beforeStarted, err := time.Parse(time.RFC3339Nano, before.LastAttempt.StartedAt)
+			require.NoError(t, err)
+			require.True(t, started.After(beforeStarted))
+			after.LastAttempt = before.LastAttempt
+			require.Equal(t, before, after, "a non-observation must not refresh or replace successful catalog state")
+
+			detail := request(http.MethodGet, accountPath)
+			require.Equal(t, http.StatusOK, detail.Code, detail.Body.String())
+			diag := grokDiagResponseObject(t, detail.Body.String())
+			for _, field := range []string{"state", "source", "endpoint", "models", "fetched_at", "expires_at", "mappings"} {
+				require.Equal(t, fresh[field], diag[field], field)
+			}
+			attempt, ok := diag["last_attempt"].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, attemptStatus, attempt["status"])
+			require.Equal(t, tc.errorCode, attempt["error_code"])
+			require.NotContains(t, detail.Body.String(), before.Scope.Fingerprint)
+			require.Equal(t, 2, upstream.calls, "reading diagnostics must not fetch a catalog")
+			require.Len(t, upstream.requests, 2)
+			for _, req := range upstream.requests {
+				require.Equal(t, http.MethodGet, req.Method)
+				require.Equal(t, upstreamBase+"/models", req.URL.String())
+				require.Equal(t, "Bearer "+apiKey, req.Header.Get("Authorization"))
+				require.True(t, service.HTTPUpstreamRedirectsDisabled(req.Context()))
+			}
+		})
+	}
 }
 
 type grokDiagRepoAdmin struct {
@@ -368,13 +488,15 @@ func cloneGrokDiagAccount(src *service.Account) *service.Account {
 type grokDiagHandlerUpstream struct {
 	mu        sync.Mutex
 	calls     int
+	requests  []*http.Request
 	responses []*http.Response
 }
 
-func (u *grokDiagHandlerUpstream) Do(*http.Request, string, int64, int) (*http.Response, error) {
+func (u *grokDiagHandlerUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.calls++
+	u.requests = append(u.requests, req)
 	if len(u.responses) == 0 {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"grok-4.7"}]}`)), Header: make(http.Header)}, nil
 	}
