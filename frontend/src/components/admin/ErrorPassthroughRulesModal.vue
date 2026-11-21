@@ -115,9 +115,10 @@
                   <span
                     v-for="platform in rule.platforms.slice(0, 2)"
                     :key="platform"
-                    class="badge badge-primary text-xs"
+                    class="badge text-xs"
+                    :class="platformBadgeLightClass(platform)"
                   >
-                    {{ platform }}
+                    {{ localizedPlatformLabel(platform) }}
                   </span>
                   <span v-if="rule.platforms.length > 2" class="text-xs text-gray-500">
                     +{{ rule.platforms.length - 2 }}
@@ -435,7 +436,8 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
 import type { ErrorPassthroughRule } from '@/api/admin/errorPassthrough'
-import { listPlatforms } from '@/constants/platformCatalog'
+import { listPlatforms, platformLabel } from '@/constants/platformCatalog'
+import { platformBadgeLightClass } from '@/utils/platformColors'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -486,10 +488,11 @@ const matchModeOptions = computed(() => [
   { value: 'all', label: t('admin.errorPassthrough.matchMode.all'), description: t('admin.errorPassthrough.matchMode.allHint') }
 ])
 
+const localizedPlatformLabel = (platform: string) => t(`admin.groups.platforms.${platform}`, platformLabel(platform))
 const platformOptions = computed(() =>
   listPlatforms()
     .filter(platform => platform.gateway !== 'none')
-    .map(platform => ({ value: platform.id, label: platform.display_name }))
+    .map(platform => ({ value: platform.id, label: localizedPlatformLabel(platform.id) }))
 )
 
 // Load rules when dialog opens
