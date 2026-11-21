@@ -45,7 +45,7 @@ func TestV06AC113HTTPBridgeReplaysOnlyUnanchoredToolOutputs(t *testing.T) {
 			account := &Account{ID: 113, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
 				Extra: map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeHTTPBridge, "responses_websockets_v2_enabled": true}}
 			done := make(chan error, 1)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn := dialFastPolicyIngress(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, err := coderws.Accept(w, r, nil)
 				if err != nil {
 					done <- err
@@ -61,12 +61,8 @@ func TestV06AC113HTTPBridgeReplaysOnlyUnanchoredToolOutputs(t *testing.T) {
 				}
 				done <- svc.ProxyResponsesWebSocketFromClient(r.Context(), c, conn, account, "fixture-token", first, nil)
 			}))
-			defer server.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
-			require.NoError(t, err)
-			defer conn.CloseNow()
 			for _, payload := range []string{`{"type":"response.create","model":"gpt-5.4","input":"earlier question"}`, `{"type":"response.create","model":"gpt-5.4","input":` + tc.input + tc.continuation + `}`} {
 				require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(payload)))
 				_, event, readErr := conn.Read(ctx)
@@ -75,7 +71,7 @@ func TestV06AC113HTTPBridgeReplaysOnlyUnanchoredToolOutputs(t *testing.T) {
 			}
 			require.NoError(t, conn.Close(coderws.StatusNormalClosure, "fixture complete"))
 			select {
-			case err = <-done:
+			case err := <-done:
 				require.NoError(t, err)
 			case <-ctx.Done():
 				t.Fatal("WS bridge did not exit")
