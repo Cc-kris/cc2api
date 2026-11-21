@@ -51,24 +51,35 @@ describe('UserPlatformQuotaCell', () => {
       },
     })
     const html = w.html()
-    expect(html).toContain('Anthropic')
+    expect(w.text()).toContain('Anthropic')
+    expect(w.text()).not.toContain('anthropic')
     expect(html).toContain('30/100')
     expect(html).toContain('0/—')
     expect(html).toContain('90.5/2000')
   })
 
-  it('多平台按清单顺序，未登记历史平台排最后且不丢弃', () => {
+  it('零限额仍显示配置和用量，不视为无限额', () => {
+    const w = mount(UserPlatformQuotaCell, {
+      props: { quotas: [item({ platform: 'openai', daily_limit_usd: 0 })] },
+    })
+    expect(w.text()).toContain('OpenAI')
+    expect(w.text()).toContain('0/0')
+    expect(w.text()).not.toContain('admin.users.platformQuota.cellNotConfigured')
+  })
+
+  it('多平台按清单顺序，未登记历史平台稳定排在最后', () => {
     const w = mount(UserPlatformQuotaCell, {
       props: {
         quotas: [
-          item({ platform: 'legacy-provider', daily_limit_usd: 3 }),
+          item({ platform: 'hist-zeta', daily_limit_usd: 3 }),
           item({ platform: 'gemini', monthly_limit_usd: 50 }),
+          item({ platform: 'hist-alpha', daily_limit_usd: 4 }),
           item({ platform: 'anthropic', daily_limit_usd: 10 }),
           item({ platform: 'openai', daily_usage_usd: 9 }),
         ],
       },
     })
     const labels = Array.from(w.element.children, row => row.firstElementChild?.textContent?.trim())
-    expect(labels).toEqual(['Anthropic', 'Gemini', 'legacy-provider'])
+    expect(labels).toEqual(['Anthropic', 'Gemini', 'hist-zeta', 'hist-alpha'])
   })
 })
