@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -2087,46 +2088,57 @@ func (s *openAIWSUsageHandlerUsageLogRepoStub) Create(ctx context.Context, log *
 
 func TestOpenAIResponsesWebSocket_SilentRetrySwitchesAccountBeforeDownstream(t *testing.T) {
 	var failedHits int32
-	failedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	failedUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&failedHits, 1)
+		assert.Equal(t, "/v1/responses", r.URL.Path)
+		assert.Equal(t, "websocket", r.Header.Get("Upgrade"))
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 	}))
-	defer failedUpstream.Close()
 
 	var successHits int32
-	successUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	successUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&successHits, 1)
+		assert.Equal(t, "/v1/responses", r.URL.Path)
 		conn, err := coderws.Accept(w, r, nil)
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 		defer func() { _ = conn.CloseNow() }()
 
 		readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
-		_, _, err = conn.Read(readCtx)
+		messageType, payload, err := conn.Read(readCtx)
 		cancelRead()
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
+		assert.Equal(t, coderws.MessageText, messageType)
+		assert.Equal(t, "response.create", gjson.GetBytes(payload, "type").String())
+		assert.Equal(t, "gpt-5.4", gjson.GetBytes(payload, "model").String())
+		assert.Equal(t, "hello", gjson.GetBytes(payload, "input").String())
 
 		writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
 		err = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_switched","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}}`))
 		cancelWrite()
-		require.NoError(t, err)
-		_ = conn.Close(coderws.StatusNormalClosure, "done")
+		if assert.NoError(t, err) {
+			_ = conn.Close(coderws.StatusNormalClosure, "done")
+		}
 	}))
-	defer successUpstream.Close()
 
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 2)}
-	server := newOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
-		newOpenAIWSSilentRetryAccount(9101, "ws-first-fails", failedUpstream.URL, 0),
-		newOpenAIWSSilentRetryAccount(9102, "ws-second-succeeds", successUpstream.URL, 1),
-	}, usageRepo)
-	defer server.Close()
+	server := newSocketlessOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
+		newOpenAIWSSilentRetryAccount(9101, "ws-first-fails", wsRetryFirstUpstreamURL, 0),
+		newOpenAIWSSilentRetryAccount(9102, "ws-second-succeeds", wsRetrySecondUpstreamURL, 1),
+	}, usageRepo, failedUpstream, successUpstream)
 
-	clientConn := dialOpenAIWSTestClient(t, server.URL)
+	clientConn := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 	defer func() { _ = clientConn.CloseNow() }()
 	writeOpenAIWSTestPayload(t, clientConn, `{"type":"response.create","model":"gpt-5.4","input":"hello","stream":true}`)
 
-	_, event, err := readOpenAIWSTestMessage(t, clientConn)
+	messageType, event, err := readOpenAIWSTestMessage(t, clientConn)
 	require.NoError(t, err)
-	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+	require.Equal(t, coderws.MessageText, messageType)
+	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String(), "the failed upgrade must not emit a downstream event")
+	require.Equal(t, "resp_switched", gjson.GetBytes(event, "response.id").String())
 	_ = clientConn.Close(coderws.StatusNormalClosure, "done")
 
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&failedHits) == 1 }, time.Second, 10*time.Millisecond)
@@ -2407,69 +2419,68 @@ func TestOpenAIResponsesWebSocket_SilentRetrySwitchesOnUpstreamTemporaryClose(t 
 
 func TestOpenAIResponsesWebSocket_SilentRetryDoesNotSwitchWithPreviousResponseID(t *testing.T) {
 	var failedHits int32
-	failedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	failedUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&failedHits, 1)
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 	}))
-	defer failedUpstream.Close()
 
 	var secondHits int32
-	secondUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	secondUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&secondHits, 1)
 		http.Error(w, "should not be selected", http.StatusInternalServerError)
 	}))
-	defer secondUpstream.Close()
 
-	server := newOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
-		newOpenAIWSSilentRetryAccount(9201, "ws-prev-first-fails", failedUpstream.URL, 0),
-		newOpenAIWSSilentRetryAccount(9202, "ws-prev-second-blocked", secondUpstream.URL, 1),
-	}, &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)})
-	defer server.Close()
+	server := newSocketlessOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
+		newOpenAIWSSilentRetryAccount(9201, "ws-prev-first-fails", wsRetryFirstUpstreamURL, 0),
+		newOpenAIWSSilentRetryAccount(9202, "ws-prev-second-blocked", wsRetrySecondUpstreamURL, 1),
+	}, &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)}, failedUpstream, secondUpstream)
 
-	clientConn := dialOpenAIWSTestClient(t, server.URL)
+	clientConn := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 	defer func() { _ = clientConn.CloseNow() }()
 	writeOpenAIWSTestPayload(t, clientConn, `{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_existing","input":"hello","stream":true}`)
 
 	_, _, err := readOpenAIWSTestMessage(t, clientConn)
 	require.Error(t, err)
+	require.NotErrorIs(t, err, context.DeadlineExceeded, "the gateway must close the connection")
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&failedHits) == 1 }, time.Second, 10*time.Millisecond)
 	require.Equal(t, int32(0), atomic.LoadInt32(&secondHits))
 }
 
 func TestOpenAIResponsesWebSocket_SilentRetryDoesNotSwitchAfterDownstreamWrite(t *testing.T) {
 	var firstHits int32
-	firstUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	firstUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&firstHits, 1)
 		conn, err := coderws.Accept(w, r, nil)
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 		defer func() { _ = conn.CloseNow() }()
 
 		readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
 		_, _, err = conn.Read(readCtx)
 		cancelRead()
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 
 		writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
 		err = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_partial","model":"gpt-5.4"}}`))
 		cancelWrite()
-		require.NoError(t, err)
+		assert.NoError(t, err)
 	}))
-	defer firstUpstream.Close()
 
 	var secondHits int32
-	secondUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	secondUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&secondHits, 1)
 		http.Error(w, "should not be selected", http.StatusInternalServerError)
 	}))
-	defer secondUpstream.Close()
 
-	server := newOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
-		newOpenAIWSSilentRetryAccount(9301, "ws-partial-first", firstUpstream.URL, 0),
-		newOpenAIWSSilentRetryAccount(9302, "ws-partial-second-blocked", secondUpstream.URL, 1),
-	}, &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)})
-	defer server.Close()
+	server := newSocketlessOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
+		newOpenAIWSSilentRetryAccount(9301, "ws-partial-first", wsRetryFirstUpstreamURL, 0),
+		newOpenAIWSSilentRetryAccount(9302, "ws-partial-second-blocked", wsRetrySecondUpstreamURL, 1),
+	}, &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)}, firstUpstream, secondUpstream)
 
-	clientConn := dialOpenAIWSTestClient(t, server.URL)
+	clientConn := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 	defer func() { _ = clientConn.CloseNow() }()
 	writeOpenAIWSTestPayload(t, clientConn, `{"type":"response.create","model":"gpt-5.4","input":"hello","stream":true}`)
 
@@ -2479,6 +2490,7 @@ func TestOpenAIResponsesWebSocket_SilentRetryDoesNotSwitchAfterDownstreamWrite(t
 
 	_, _, err = readOpenAIWSTestMessage(t, clientConn)
 	require.Error(t, err)
+	require.NotErrorIs(t, err, context.DeadlineExceeded, "the gateway must close the connection after partial output")
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&firstHits) == 1 }, time.Second, 10*time.Millisecond)
 	require.Equal(t, int32(0), atomic.LoadInt32(&secondHits))
 }
@@ -2510,6 +2522,37 @@ func newOpenAIWSSilentRetryHandlerTestServer(t *testing.T, accounts []service.Ac
 
 func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, modeRouterV2Enabled bool) *httptest.Server {
 	t.Helper()
+	return httptest.NewServer(newOpenAIWSSilentRetryHandlerTestRouter(t, accounts, usageRepo, modeRouterV2Enabled, nil))
+}
+
+const (
+	wsRetryFirstHost         = "ws-retry-first.invalid"
+	wsRetrySecondHost        = "ws-retry-second.invalid"
+	wsRetryFirstUpstreamURL  = "http://" + wsRetryFirstHost
+	wsRetrySecondUpstreamURL = "http://" + wsRetrySecondHost
+)
+
+func newSocketlessOpenAIWSSilentRetryHandlerTestServer(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, first, second *inMemoryHTTPServer) *inMemoryHTTPServer {
+	t.Helper()
+	upstreamTransport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "tcp" {
+			switch addr {
+			case wsRetryFirstHost + ":80":
+				return first.ln.dial(ctx)
+			case wsRetrySecondHost + ":80":
+				return second.ln.dial(ctx)
+			}
+		}
+		t.Errorf("unexpected upstream fixture dial: %s %s", network, addr)
+		return nil, errInMemoryForbiddenAddr
+	}}
+	t.Cleanup(upstreamTransport.CloseIdleConnections)
+	router := newOpenAIWSSilentRetryHandlerTestRouter(t, accounts, usageRepo, true, &http.Client{Transport: upstreamTransport})
+	return newInMemoryHTTPServerHandle(t, router)
+}
+
+func newOpenAIWSSilentRetryHandlerTestRouter(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, modeRouterV2Enabled bool, wsHTTPClient *http.Client) *gin.Engine {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	cfg := &config.Config{}
@@ -2526,7 +2569,7 @@ func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accou
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gatewaySvc := service.NewOpenAIGatewayService(
+	gatewaySvc := service.NewOpenAIGatewayServiceWithWSHTTPClient(
 		&openAIWSSilentRetryAccountRepoStub{accounts: accounts},
 		usageRepo,
 		nil,
@@ -2549,6 +2592,7 @@ func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accou
 		nil,
 		nil,
 		nil,
+		wsHTTPClient,
 	)
 	cache := &concurrencyCacheMock{
 		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
@@ -2578,16 +2622,21 @@ func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accou
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	return httptest.NewServer(router)
+	return router
 }
 
 func dialOpenAIWSTestClient(t *testing.T, serverURL string) *coderws.Conn {
+	t.Helper()
+	return dialOpenAIWSTestClientWithHTTP(t, serverURL, nil)
+}
+
+func dialOpenAIWSTestClientWithHTTP(t *testing.T, serverURL string, client *http.Client) *coderws.Conn {
 	t.Helper()
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
 	clientConn, _, err := coderws.Dial(
 		dialCtx,
 		"ws"+strings.TrimPrefix(serverURL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{CompressionMode: coderws.CompressionContextTakeover},
+		&coderws.DialOptions{HTTPClient: client, CompressionMode: coderws.CompressionContextTakeover},
 	)
 	cancelDial()
 	require.NoError(t, err)
