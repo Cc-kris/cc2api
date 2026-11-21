@@ -1,0 +1,121 @@
+package handler
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	grokUsageFailoverModel = "grok-4.5"
+	grokUsageFailoverHost  = "grok-usage-fixture.invalid"
+)
+
+// The fixture returns detail-only usage until an account with real aggregate
+// usage is selected. No network transport is used.
+type grokUsageFailoverUpstream struct {
+	t       *testing.T
+	validID int64
+	calls   []int64
+	request *gin.Context
+}
+
+func (u *grokUsageFailoverUpstream) Do(req *http.Request, proxy string, id int64, _ int) (*http.Response, error) {
+	u.t.Helper()
+	u.calls = append(u.calls, id)
+	require.False(u.t, u.request.Writer.Written(), "detail-only frames must not commit the client response before failover")
+	require.Empty(u.t, proxy)
+	require.Equal(u.t, http.MethodPost, req.Method)
+	require.Equal(u.t, "https://"+grokUsageFailoverHost+"/v1/chat/completions", req.URL.String())
+	require.Equal(u.t, "Bearer fixture-"+strconv.FormatInt(id, 10), req.Header.Get("Authorization"))
+	require.Equal(u.t, "text/event-stream", req.Header.Get("Accept"))
+	body, err := io.ReadAll(req.Body)
+	require.NoError(u.t, err)
+	require.NoError(u.t, req.Body.Close())
+	require.True(u.t, gjson.GetBytes(body, "stream_options.include_usage").Bool())
+	require.Equal(u.t, grokUsageFailoverModel, gjson.GetBytes(body, "model").String())
+	response := fmt.Sprintf("data: {\"id\":\"detail-only-%d\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}],\"usage\":{\"prompt_tokens_details\":{\"image_tokens\":99}}}\n\n", id, grokUsageFailoverModel)
+	if id == u.validID {
+		response = fmt.Sprintf("data: {\"id\":\"chatcmpl-good\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"success-text\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n", grokUsageFailoverModel)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(response + "data: [DONE]\n\n"))}, nil
+}
+
+func (u *grokUsageFailoverUpstream) DoWithTLS(req *http.Request, proxy string, id int64, concurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxy, id, concurrency)
+}
+
+func TestGrokChatDetailOnlyUsageNeverCommitsFailedAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const firstID, secondID = 54601, 54602
+	for _, tc := range []struct {
+		name    string
+		validID int64
+	}{
+		{name: "second account completes", validID: secondID},
+		{name: "both accounts lack aggregate usage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			cfg.Default.RateMultiplier = 1
+			cfg.Gateway.MaxAccountSwitches = 1
+			group := &service.Group{ID: 54600, Platform: service.PlatformGrok, Status: service.StatusActive}
+			accounts := make([]service.Account, 0, 2)
+			for priority, id := range []int64{firstID, secondID} {
+				accounts = append(accounts, service.Account{
+					ID: id, GroupIDs: []int64{group.ID}, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, Priority: priority,
+					Credentials: map[string]any{"api_key": "fixture-" + strconv.FormatInt(id, 10), "base_url": "https://" + grokUsageFailoverHost},
+				})
+			}
+			usage := &streamBillingUsageLogRepo{}
+			billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billing.Stop)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+grokUsageFailoverModel+`","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+				ID: 54603, GroupID: &group.ID, Group: group, User: &service.User{ID: 54604, Status: service.StatusActive},
+			})
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 54604})
+			upstream := &grokUsageFailoverUpstream{t: t, validID: tc.validID, request: c}
+			svc := service.NewOpenAIGatewayService(
+				&openAIWSSilentRetryAccountRepoStub{accounts: accounts}, usage, nil, nil, nil, nil, nil, cfg, nil, nil,
+				service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+			)
+			h := NewOpenAIGatewayHandler(svc, service.NewConcurrencyService(nil), billing, service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, cfg)
+			h.ChatCompletions(c)
+
+			require.Equal(t, []int64{firstID, secondID}, upstream.calls)
+			require.NotContains(t, rec.Body.String(), "detail-only-")
+			if tc.validID == 0 {
+				require.Equal(t, http.StatusBadGateway, rec.Code)
+				require.Equal(t, "grok_missing_usage", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+				require.NotContains(t, rec.Body.String(), "[DONE]")
+				require.Empty(t, usage.snapshot())
+				return
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, 1, strings.Count(rec.Body.String(), "success-text"))
+			require.Equal(t, 1, strings.Count(rec.Body.String(), "data: [DONE]"))
+			logs := usage.snapshot()
+			require.Len(t, logs, 1)
+			require.Equal(t, tc.validID, logs[0].AccountID)
+			require.Equal(t, 12, logs[0].InputTokens)
+			require.Equal(t, 3, logs[0].OutputTokens)
+		})
+	}
+}
