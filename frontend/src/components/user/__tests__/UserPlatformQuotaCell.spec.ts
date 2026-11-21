@@ -50,12 +50,12 @@ describe('UserPlatformQuotaCell', () => {
         ],
       },
     })
-    const html = w.html()
-    expect(w.text()).toContain('Anthropic')
-    expect(w.text()).not.toContain('anthropic')
-    expect(html).toContain('30/100')
-    expect(html).toContain('0/—')
-    expect(html).toContain('90.5/2000')
+    const text = w.text()
+    expect(text).toContain('Anthropic')
+    expect(text).not.toContain('anthropic')
+    expect(text).toContain('30/100')
+    expect(text).toContain('0/—')
+    expect(text).toContain('90.5/2000')
   })
 
   it('零限额仍显示配置和用量，不视为无限额', () => {
