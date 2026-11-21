@@ -31,6 +31,8 @@ type AuthHandler struct {
 
 	// nil keeps the normal LinuxDo OAuth client transport.
 	linuxDoOAuthTransport http.RoundTripper
+	// nil keeps the normal email OAuth client transport.
+	emailOAuthTransport http.RoundTripper
 
 	dingTalkClientInstance *DingTalkClient
 	dingTalkClientMu       sync.Mutex
