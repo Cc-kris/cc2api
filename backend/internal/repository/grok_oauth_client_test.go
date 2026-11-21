@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,8 +15,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func newGrokOAuthFakeClient(handler http.Handler) *grokOAuthClient {
+	const tokenURL = "https://grok-oauth-fixture.invalid/oauth2/token"
+	return &grokOAuthClient{
+		tokenURL: tokenURL,
+		transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Body != nil {
+				defer func() { _ = r.Body.Close() }()
+			}
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			if r.Method != http.MethodPost || r.URL.String() != tokenURL {
+				return nil, errors.New("unexpected Grok OAuth fixture request")
+			}
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, r)
+			response := recorder.Result()
+			response.Request = r
+			return response, nil
+		}),
+	}
+}
+
 func TestGrokOAuthClientExchangeAndRefreshUseFormFields(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, http.MethodPost, r.Method)
 		require.NoError(t, r.ParseForm())
 		require.Equal(t, "client-id", r.Form.Get("client_id"))
@@ -45,13 +69,9 @@ func TestGrokOAuthClientExchangeAndRefreshUseFormFields(t *testing.T) {
 		default:
 			http.Error(w, "unexpected grant_type", http.StatusBadRequest)
 		}
-	}))
-	defer server.Close()
-	// Tests inject a loopback token endpoint; allowlist requires unsafe override.
-	t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
-	t.Setenv(xai.EnvTokenURL, server.URL)
+	})
 
-	client := NewGrokOAuthClient()
+	client := newGrokOAuthFakeClient(handler)
 	exchanged, err := client.ExchangeCode(context.Background(), "auth-code", "verifier", "http://127.0.0.1:56121/callback", "", "client-id")
 	require.NoError(t, err)
 	require.Equal(t, "exchange-access", exchanged.AccessToken)
@@ -77,15 +97,12 @@ func TestGrokOAuthClientRefreshForbiddenClassifiesOnlyExplicitEntitlement(t *tes
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(tt.body))
-			}))
-			defer server.Close()
-			t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
-			t.Setenv(xai.EnvTokenURL, server.URL)
+			})
 
-			client := NewGrokOAuthClient()
+			client := newGrokOAuthFakeClient(handler)
 			_, err := client.RefreshToken(context.Background(), "refresh-token", "", "client-id")
 			require.Error(t, err)
 			require.Contains(t, strings.ToUpper(err.Error()), tt.wantReason)
@@ -94,15 +111,12 @@ func TestGrokOAuthClientRefreshForbiddenClassifiesOnlyExplicitEntitlement(t *tes
 }
 
 func TestGrokOAuthClientStatusErrorRedactsSensitiveResponseBody(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_grant","access_token":"access-secret","refresh_token":"refresh-secret","code_verifier":"verifier-secret"}`))
-	}))
-	defer server.Close()
-	t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
-	t.Setenv(xai.EnvTokenURL, server.URL)
+	})
 
-	client := NewGrokOAuthClient()
+	client := newGrokOAuthFakeClient(handler)
 	_, err := client.RefreshToken(context.Background(), "refresh-secret", "", "client-id")
 	require.Error(t, err)
 

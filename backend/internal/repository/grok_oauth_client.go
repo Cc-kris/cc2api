@@ -17,6 +17,21 @@ import (
 
 type grokOAuthClient struct {
 	tokenURL string
+	// transport is a per-instance RoundTripper for tests. Nil in production,
+	// which keeps the shared req client pool.
+	transport http.RoundTripper
+}
+
+// newReqClient returns a fresh client for one token request. When a
+// per-instance transport is set, it bypasses the shared client pool and
+// the global http.DefaultTransport.
+func (c *grokOAuthClient) newReqClient(proxyURL string) (*req.Client, error) {
+	if c.transport == nil {
+		return createGrokReqClient(proxyURL)
+	}
+	client := req.C().SetTimeout(60 * time.Second).SetRedirectPolicy(req.NoRedirectPolicy())
+	client.GetClient().Transport = c.transport
+	return client, nil
 }
 
 func NewGrokOAuthClient() service.GrokOAuthClient {
@@ -29,7 +44,7 @@ func NewGrokOAuthClient() service.GrokOAuthClient {
 }
 
 func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*xai.TokenResponse, error) {
-	client, err := createGrokReqClient(proxyURL)
+	client, err := c.newReqClient(proxyURL)
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "Could not initialize Grok OAuth HTTP client")
 	}
@@ -63,7 +78,7 @@ func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, 
 }
 
 func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyURL, clientID string) (*xai.TokenResponse, error) {
-	client, err := createGrokReqClient(proxyURL)
+	client, err := c.newReqClient(proxyURL)
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "Could not initialize Grok OAuth HTTP client")
 	}
