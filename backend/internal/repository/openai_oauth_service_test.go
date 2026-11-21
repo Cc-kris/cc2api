@@ -2,41 +2,71 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
 type OpenAIOAuthServiceSuite struct {
 	suite.Suite
-	ctx      context.Context
-	srv      *httptest.Server
-	svc      *openaiOAuthService
-	received chan url.Values
+	ctx context.Context
+	svc *openaiOAuthService
 }
 
 func (s *OpenAIOAuthServiceSuite) SetupTest() {
 	s.ctx = context.Background()
-	s.received = make(chan url.Values, 1)
 }
 
-func (s *OpenAIOAuthServiceSuite) TearDownTest() {
-	if s.srv != nil {
-		s.srv.Close()
-		s.srv = nil
+type openAIOAuthMemoryTransport struct {
+	origin string
+	inner  http.RoundTripper
+}
+
+func (tr openAIOAuthMemoryTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodPost || r.URL.Scheme+"://"+r.URL.Host != tr.origin || r.URL.EscapedPath() != "/oauth/token" {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, errors.New("unexpected OpenAI OAuth fixture request")
 	}
+	return tr.inner.RoundTrip(r)
 }
 
 func (s *OpenAIOAuthServiceSuite) setupServer(handler http.HandlerFunc) {
-	s.srv = newLocalTestServer(s.T(), handler)
-	s.svc = &openaiOAuthService{tokenURL: s.srv.URL}
+	// Client initializes the in-memory listeners. Start would bind a TCP socket.
+	s.setupTransport(httptest.NewTestServer(s.T(), handler).Client().Transport)
+}
+
+func (s *OpenAIOAuthServiceSuite) setupClosedTransport() {
+	s.setupTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_ = r.Body.Close()
+		return nil, net.ErrClosed
+	}))
+}
+
+func (s *OpenAIOAuthServiceSuite) setupTransport(transport http.RoundTripper) {
+	const origin = "http://openai-oauth-fixture.invalid"
+	client := newTestReqClient(openAIOAuthMemoryTransport{origin, transport})
+	client.GetClient().Timeout = 5 * time.Second
+	s.svc = &openaiOAuthService{
+		tokenURL: origin + "/oauth/token",
+		clientFactory: func(proxy string) (*req.Client, error) {
+			if proxy != "" {
+				return nil, errors.New("unexpected OpenAI OAuth fixture proxy")
+			}
+			return client, nil
+		},
+	}
 }
 
 func (s *OpenAIOAuthServiceSuite) TestExchangeCode_DefaultRedirectURI() {
@@ -197,8 +227,7 @@ func (s *OpenAIOAuthServiceSuite) TestNonSuccessStatus_IncludesBody() {
 }
 
 func (s *OpenAIOAuthServiceSuite) TestRequestError_ClosedServer() {
-	s.setupServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	s.srv.Close()
+	s.setupClosedTransport()
 
 	_, err := s.svc.ExchangeCode(s.ctx, "code", "ver", openai.DefaultRedirectURI, "", "")
 	require.Error(s.T(), err)
@@ -206,8 +235,7 @@ func (s *OpenAIOAuthServiceSuite) TestRequestError_ClosedServer() {
 }
 
 func (s *OpenAIOAuthServiceSuite) TestExchangeCode_RequestErrorWithoutProxyReturnsProxyHint() {
-	s.setupServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	s.srv.Close()
+	s.setupClosedTransport()
 
 	_, err := s.svc.ExchangeCode(s.ctx, "code", "ver", openai.DefaultRedirectURI, "", "")
 
@@ -217,27 +245,53 @@ func (s *OpenAIOAuthServiceSuite) TestExchangeCode_RequestErrorWithoutProxyRetur
 }
 
 func (s *OpenAIOAuthServiceSuite) TestContextCancel() {
+	watchdog, stop := context.WithTimeout(s.ctx, 5*time.Second)
+	defer stop()
 	started := make(chan struct{})
-	block := make(chan struct{})
+	serverErr := make(chan error, 1)
 	s.setupServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		close(started)
-		<-block
+		select {
+		case <-r.Context().Done():
+			serverErr <- r.Context().Err()
+		case <-watchdog.Done():
+			serverErr <- watchdog.Err()
+		}
 	}))
 
-	ctx, cancel := context.WithCancel(s.ctx)
-
+	ctx, cancel := context.WithCancel(watchdog)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.svc.ExchangeCode(ctx, "code", "ver", openai.DefaultRedirectURI, "", "")
 		done <- err
 	}()
 
-	<-started
-	cancel()
-	close(block)
-
-	err := <-done
-	require.Error(s.T(), err)
+	select {
+	case <-started:
+		cancel()
+	case err := <-done:
+		s.T().Fatalf("exchange returned before reaching the fixture: %v", err)
+	case <-watchdog.Done():
+		s.T().Fatal("exchange did not reach the fixture")
+	}
+	select {
+	case err := <-done:
+		require.Equal(s.T(), "OPENAI_OAUTH_REQUEST_FAILED", infraerrors.Reason(err))
+		require.ErrorContains(s.T(), err, context.Canceled.Error())
+	case <-watchdog.Done():
+		s.T().Fatal("exchange did not finish on cancellation")
+	}
+	select {
+	case err := <-serverErr:
+		require.ErrorIs(s.T(), err, context.Canceled)
+	case <-watchdog.Done():
+		s.T().Fatal("fixture did not observe request cancellation")
+	}
 }
 
 func (s *OpenAIOAuthServiceSuite) TestExchangeCode_UsesProvidedRedirectURI() {
@@ -287,18 +341,19 @@ func (s *OpenAIOAuthServiceSuite) TestExchangeCode_UseProvidedClientID() {
 }
 
 func (s *OpenAIOAuthServiceSuite) TestTokenURL_CanBeOverriddenWithQuery() {
+	received := make(chan string, 1)
 	s.setupServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		s.received <- r.PostForm
+		received <- r.URL.RawQuery
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"access_token":"at","token_type":"bearer","expires_in":1}`)
 	}))
-	s.svc.tokenURL = s.srv.URL + "?x=1"
+	s.svc.tokenURL += "?x=1"
 
 	_, err := s.svc.ExchangeCode(s.ctx, "code", "ver", openai.DefaultRedirectURI, "", "")
 	require.NoError(s.T(), err, "ExchangeCode")
 	select {
-	case <-s.received:
+	case query := <-received:
+		require.Equal(s.T(), "x=1", query)
 	default:
 		require.Fail(s.T(), "expected server to receive request")
 	}

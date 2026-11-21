@@ -20,11 +20,19 @@ func NewOpenAIOAuthClient() service.OpenAIOAuthClient {
 }
 
 type openaiOAuthService struct {
-	tokenURL string
+	tokenURL      string
+	clientFactory func(proxyURL string) (*req.Client, error)
+}
+
+func (s *openaiOAuthService) client(proxyURL string) (*req.Client, error) {
+	if s.clientFactory != nil {
+		return s.clientFactory(proxyURL)
+	}
+	return createOpenAIReqClient(proxyURL)
 }
 
 func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*openai.TokenResponse, error) {
-	client, err := createOpenAIReqClient(proxyURL)
+	client, err := s.client(proxyURL)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
@@ -81,7 +89,7 @@ func (s *openaiOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 }
 
 func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL, clientID string) (*openai.TokenResponse, error) {
-	client, err := createOpenAIReqClient(proxyURL)
+	client, err := s.client(proxyURL)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
