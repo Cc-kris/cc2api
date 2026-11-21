@@ -211,7 +211,7 @@ func TestOpenAICompactFallbackForward(t *testing.T) {
 	const ordinaryInput = `[{"type":"message","role":"user","content":"compaction_trigger"}]`
 	const unavailable = `{"error":{"code":"model_not_found","message":"The model is unavailable","echo":"fixture-secret"},"input":"fixture-private"}`
 	const echo = `{"error":{"code":"invalid_request_error","message":"Invalid input"},"input":[{"message":"maximum context length; model not found","code":"model_not_found"}]}`
-	const terminal = "event: response.failed\ndata: " + `{"type":"response.failed","response":{"status":"failed","model":"rejected-fixture-model","error":{"code":"context_length_exceeded","message":"input exceeds the context window"},"usage":{"input_tokens":999,"output_tokens":999},"echo":"fixture-secret"}}` + "\n\n"
+	const terminal = "event: response.failed\ndata: " + `{"type":"response.failed","response":{"status":"failed","model":"rejected-fixture-model","error":{"code":"context_length_exceeded","message":"input exceeds the context window: fixture-secret","param":"fixture-private"},"usage":{"input_tokens":999,"output_tokens":999},"echo":"fixture-secret"}}` + "\n\n"
 	const success = `{"id":"resp_final","object":"response","status":"completed","model":"` + fallback + `","output":[],"usage":{"input_tokens":23,"output_tokens":4}}`
 	for _, passthrough := range []bool{false, true} {
 		t.Run(fmt.Sprintf("passthrough=%t", passthrough), func(t *testing.T) {
@@ -275,9 +275,14 @@ func TestOpenAICompactFallbackForward(t *testing.T) {
 						finalWire, finalType = terminal, "text/event-stream"
 					}
 					final := &compactFallbackFixtureBody{Reader: strings.NewReader(finalWire)}
+					finalHeaders := http.Header{"Content-Type": {finalType}, "X-Request-Id": {"rid_final"}}
+					if tc.exhausted {
+						finalHeaders.Set("ETag", `"sse-representation"`)
+						finalHeaders.Set("Location", "https://provider-fixture.invalid/private")
+					}
 					upstream := &compactFallbackFixtureUpstream{httpUpstreamRecorder: httpUpstreamRecorder{responses: []*http.Response{
 						{StatusCode: tc.status, Header: http.Header{"Content-Type": {failureType}, "X-Request-Id": {"rid_failed"}}, Body: first},
-						{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {finalType}, "X-Request-Id": {"rid_final"}}, Body: final},
+						{StatusCode: http.StatusOK, Header: finalHeaders, Body: final},
 					}}}
 					upstream.beforeAttempt = func(n int, req *http.Request, proxy string, id int64, concurrency int) {
 						require.Equal(t, account.ID, id)
@@ -340,10 +345,15 @@ func TestOpenAICompactFallbackForward(t *testing.T) {
 					if tc.exhausted {
 						require.Error(t, err)
 						require.Nil(t, result)
-						require.Equal(t, http.StatusBadGateway, rec.Code)
-						require.True(t, gjson.ValidBytes(rec.Body.Bytes()))
+						require.Equal(t, http.StatusBadRequest, rec.Code)
 						require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
-						require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+						require.Equal(t, "rid_final", rec.Header().Get("X-Request-Id"))
+						require.Empty(t, rec.Header().Get("ETag"))
+						require.Empty(t, rec.Header().Get("Location"))
+						require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"The input exceeds the context window"}}`, rec.Body.String())
+						require.NotContains(t, err.Error(), "fixture-secret")
+						_, retryable := asOpenAICompactFallbackSignal(err)
+						require.False(t, retryable, "exhausted fallback is not a retry signal")
 						return
 					}
 					require.NoError(t, err)

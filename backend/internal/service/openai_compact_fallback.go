@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -213,7 +214,7 @@ func checkOpenAICompactReplay(ctx context.Context, c *gin.Context) error {
 
 // An exhausted/rejected fallback is a terminal protocol error, not permission
 // to replay on a different account or to write a second response.
-func (s *OpenAIGatewayService) finishOpenAICompactFallbackSignal(c *gin.Context, resp *http.Response) error {
+func (s *OpenAIGatewayService) finishOpenAICompactFallbackSignal(c *gin.Context, resp *http.Response, signal *openAICompactFallbackSignal) error {
 	const message = "Upstream compact request failed"
 	if openAIUnarySSEAlreadyCommitted(c) {
 		return errors.New(message)
@@ -222,5 +223,40 @@ func (s *OpenAIGatewayService) finishOpenAICompactFallbackSignal(c *gin.Context,
 		writeOpenAICompactSSEFailureMessage(c, http.StatusBadGateway, "upstream_error", message)
 		return errors.New(message)
 	}
-	return s.writeOpenAINonStreamingProtocolError(resp, c, message)
+	code, clientMessage := openAICompactClientFailure(signal.payload)
+	if code == "" {
+		return s.writeOpenAINonStreamingProtocolError(resp, c, message)
+	}
+	// The upstream body is SSE, but this is a new JSON representation. Keep
+	// only the allowed correlation header, not entity headers or error data.
+	if requestID := responseheaders.FilterHeaders(resp.Header, s.responseHeaderFilter).Get("X-Request-Id"); requestID != "" {
+		c.Writer.Header().Set("X-Request-Id", requestID)
+	}
+	setOpsUpstreamError(c, http.StatusBadRequest, clientMessage, "")
+	writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{"error": gin.H{
+		"type": openAIUpstreamClientErrorFallbackType, "code": code, "message": clientMessage,
+	}})
+	return errors.New(clientMessage)
+}
+
+// Use only recognized structured reasons. Do not echo upstream messages, params,
+// or response metadata, which can contain the caller's input or credentials.
+func openAICompactClientFailure(payload []byte) (string, string) {
+	root := gjson.ParseBytes(payload)
+	failure := root.Get("response.error")
+	if !failure.Exists() || failure.Type == gjson.Null {
+		failure = root.Get("error")
+		if (!failure.Exists() || failure.Type == gjson.Null) && root.Get("type").Str == "error" {
+			failure = root
+		}
+	}
+	code := strings.ToLower(strings.TrimSpace(failure.Get("code").Str))
+	switch code {
+	case "context_length_exceeded":
+		return code, "The input exceeds the context window"
+	case "model_not_found", "model_not_available", "unsupported_model", "invalid_model":
+		return code, "The requested model is unavailable for compaction"
+	default:
+		return "", ""
+	}
 }

@@ -3724,7 +3724,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				if retryCompact(resp, http.StatusBadRequest, signal.payload) {
 					continue
 				}
-				return nil, s.finishOpenAICompactFallbackSignal(c, resp)
+				return nil, s.finishOpenAICompactFallbackSignal(c, resp, signal)
 			}
 			if err != nil {
 				return nil, err
@@ -4154,7 +4154,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if retryCompact(resp, http.StatusBadRequest, signal.payload) {
 					continue
 				}
-				return nil, s.finishOpenAICompactFallbackSignal(c, resp)
+				return nil, s.finishOpenAICompactFallbackSignal(c, resp, signal)
 			}
 			if err != nil {
 				return nil, err
