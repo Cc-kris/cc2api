@@ -28,6 +28,15 @@ type CustomEndpoint struct {
 }
 
 // SystemSettings represents the admin settings API response payload.
+// OpenAIAPIKeyHealthBreakerSettings is the admin API shape for the OpenAI pool
+// API-key health breaker. Field names are the published agreement with the frontend.
+type OpenAIAPIKeyHealthBreakerSettings struct {
+	Enabled          bool `json:"enabled"`
+	WindowMinutes    int  `json:"window_minutes"`
+	FailureThreshold int  `json:"failure_threshold"`
+	CooldownMinutes  int  `json:"cooldown_minutes"`
+}
+
 type SystemSettings struct {
 	RegistrationEnabled              bool                     `json:"registration_enabled"`
 	EmailVerifyEnabled               bool                     `json:"email_verify_enabled"`
@@ -265,15 +274,17 @@ type SystemSettings struct {
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
 
 	// Available Channels feature switch (user-facing aggregate view)
-	AvailableChannelsEnabled        bool                        `json:"available_channels_enabled"`
-	ModelSquareEnabled              bool                        `json:"model_square_enabled"`
-	OpenAIRemoteCompactionV2Enabled bool                        `json:"openai_remote_compaction_v2_enabled"`
-	GroupUsageRollupEnabled         bool                        `json:"group_usage_rollup_enabled"`
-	SalesPricingResolverEnabled     bool                        `json:"sales_pricing_resolver_enabled"`
-	OpenAITeamLinkedResolverEnabled bool                        `json:"openai_team_linked_resolver_enabled"`
-	SalesPricingVersion             service.SalesPricingVersion `json:"sales_pricing_version"`
-	SalesPricingShadowStartedAt     *time.Time                  `json:"sales_pricing_shadow_started_at"`
-	SalesPricingV2EnabledAt         *time.Time                  `json:"sales_pricing_v2_enabled_at"`
+	AvailableChannelsEnabled        bool `json:"available_channels_enabled"`
+	ModelSquareEnabled              bool `json:"model_square_enabled"`
+	OpenAIRemoteCompactionV2Enabled bool `json:"openai_remote_compaction_v2_enabled"`
+	// OpenAI pool API-key health breaker (admin-only; defaults disabled, 2/10/5).
+	OpenAIAPIKeyHealthBreakerSettings OpenAIAPIKeyHealthBreakerSettings `json:"openai_apikey_health_breaker_settings"`
+	GroupUsageRollupEnabled           bool                              `json:"group_usage_rollup_enabled"`
+	SalesPricingResolverEnabled       bool                              `json:"sales_pricing_resolver_enabled"`
+	OpenAITeamLinkedResolverEnabled   bool                              `json:"openai_team_linked_resolver_enabled"`
+	SalesPricingVersion               service.SalesPricingVersion       `json:"sales_pricing_version"`
+	SalesPricingShadowStartedAt       *time.Time                        `json:"sales_pricing_shadow_started_at"`
+	SalesPricingV2EnabledAt           *time.Time                        `json:"sales_pricing_v2_enabled_at"`
 
 	// 风控中心功能开关
 	RiskControlEnabled bool `json:"risk_control_enabled"`

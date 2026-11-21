@@ -7916,6 +7916,21 @@ export default {
           testFailed: 'Google Drive 存储测试失败'
         }
       },
+      openaiApiKeyHealthBreaker: {
+        title: 'OpenAI API Key 健康熔断',
+        description: '池模式的 OpenAI API Key 在滚动窗口内累计失败达到阈值后，暂时停止调度。单次成功不会清空失败计数。',
+        enabled: '启用 API Key 健康熔断',
+        enabledHint: '关闭时，失败不会暂停 OpenAI API Key',
+        windowMinutes: '滚动窗口（分钟）',
+        windowMinutesHint: '在该时间窗口内统计失败次数（1-60 分钟）',
+        failureThreshold: '失败阈值',
+        failureThresholdHint: '窗口内达到该失败次数后触发熔断（1-10000）',
+        cooldownMinutes: '冷却时长（分钟）',
+        cooldownMinutesHint: '熔断触发后暂停该 Key 的时长（1-60 分钟）',
+        invalid: '请输入允许范围内的整数',
+        saved: 'API Key 健康熔断设置已保存',
+        saveFailed: '保存 API Key 健康熔断设置失败'
+      },
       overloadCooldown: {
         title: '529 过载冷却',
         description: '配置上游返回 529（过载）时的账号调度暂停策略',

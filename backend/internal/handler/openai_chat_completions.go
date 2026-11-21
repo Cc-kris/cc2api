@@ -286,7 +286,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						return
 					}
 					if failoverErr.ShouldReportAccountScheduleFailure() {
-						h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+						h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, false, nil, failoverErr)
 					}
 					if grokCredentialStopsFailover(failoverErr) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)

@@ -793,7 +793,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						streamStarted = true
 					}
 					if failoverErr.ShouldReportAccountScheduleFailure() {
-						h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+						h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, false, nil, failoverErr)
 					}
 					if grokCredentialStopsFailover(failoverErr) {
 						billLastObservedResponsesAttempt()
@@ -1276,7 +1276,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 					if failoverErr.ShouldReportAccountScheduleFailure() {
-						h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, false, nil)
+						h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, false, nil, failoverErr)
 					}
 					if grokCredentialStopsFailover(failoverErr) {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)

@@ -15,6 +15,10 @@ type TempUnschedState struct {
 	MatchedKeyword  string `json:"matched_keyword"`   // 匹配的关键词
 	RuleIndex       int    `json:"rule_index"`        // 触发的规则索引
 	ErrorMessage    string `json:"error_message"`     // 错误消息
+
+	TriggerCount         int64 `json:"trigger_count,omitempty"`
+	TriggerThreshold     int   `json:"trigger_threshold,omitempty"`
+	TriggerWindowMinutes int   `json:"trigger_window_minutes,omitempty"`
 }
 
 // TempUnschedCache 临时不可调度缓存接口

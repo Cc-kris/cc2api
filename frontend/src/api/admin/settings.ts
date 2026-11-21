@@ -6,6 +6,7 @@
 import { apiClient } from "../client";
 import { listQuotaPlatformIds } from '@/constants/platformCatalog';
 import type { OpenAISchedulerSettings } from '@/utils/openaiSchedulerSettings';
+import type { OpenAIAPIKeyHealthBreakerSettings } from '@/utils/openaiApiKeyHealthBreakerSettings';
 import type {
   AccountPlatform,
   CustomEndpoint,
@@ -614,6 +615,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   payment_visible_method_wxpay_enabled?: boolean;
   openai_advanced_scheduler_enabled?: boolean;
   account_scheduling_thresholds?: Record<string, number>;
+  openai_apikey_health_breaker_settings?: OpenAIAPIKeyHealthBreakerSettings;
 
   // 余额、订阅到期与账号限额通知
   balance_low_notify_enabled: boolean;
@@ -1196,6 +1198,16 @@ export async function updateRateLimit429CooldownSettings(
   return data;
 }
 
+export async function updateOpenAIAPIKeyHealthBreakerSettings(
+  settings: OpenAIAPIKeyHealthBreakerSettings,
+): Promise<OpenAIAPIKeyHealthBreakerSettings> {
+  const { data } = await apiClient.put<OpenAIAPIKeyHealthBreakerSettings>(
+    "/admin/settings/openai-apikey-health-breaker",
+    settings,
+  );
+  return data;
+}
+
 // ==================== Stream Timeout Settings ====================
 
 /**
@@ -1423,6 +1435,7 @@ export const settingsAPI = {
   updateOverloadCooldownSettings,
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
+  updateOpenAIAPIKeyHealthBreakerSettings,
   getStreamTimeoutSettings,
   updateStreamTimeoutSettings,
   getRectifierSettings,

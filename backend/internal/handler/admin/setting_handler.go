@@ -332,15 +332,16 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		ChannelMonitorPublicEnabled:          settings.ChannelMonitorPublicEnabled,
 		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
 
-		AvailableChannelsEnabled:        settings.AvailableChannelsEnabled,
-		ModelSquareEnabled:              settings.ModelSquareEnabled,
-		OpenAIRemoteCompactionV2Enabled: settings.OpenAIRemoteCompactionV2Enabled,
-		GroupUsageRollupEnabled:         settings.GroupUsageRollupEnabled,
-		SalesPricingResolverEnabled:     settings.SalesPricingResolverEnabled,
-		OpenAITeamLinkedResolverEnabled: settings.OpenAITeamLinkedResolverEnabled,
-		SalesPricingVersion:             settings.SalesPricingVersion,
-		SalesPricingShadowStartedAt:     settings.SalesPricingShadowStartedAt,
-		SalesPricingV2EnabledAt:         settings.SalesPricingV2EnabledAt,
+		AvailableChannelsEnabled:          settings.AvailableChannelsEnabled,
+		ModelSquareEnabled:                settings.ModelSquareEnabled,
+		OpenAIRemoteCompactionV2Enabled:   settings.OpenAIRemoteCompactionV2Enabled,
+		OpenAIAPIKeyHealthBreakerSettings: h.breakerSettingsForResponse(c.Request.Context()),
+		GroupUsageRollupEnabled:           settings.GroupUsageRollupEnabled,
+		SalesPricingResolverEnabled:       settings.SalesPricingResolverEnabled,
+		OpenAITeamLinkedResolverEnabled:   settings.OpenAITeamLinkedResolverEnabled,
+		SalesPricingVersion:               settings.SalesPricingVersion,
+		SalesPricingShadowStartedAt:       settings.SalesPricingShadowStartedAt,
+		SalesPricingV2EnabledAt:           settings.SalesPricingV2EnabledAt,
 
 		AffiliateEnabled: settings.AffiliateEnabled,
 	}
@@ -2124,9 +2125,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	// The core settings write is already committed at this point. Record its
-	// actual state before optional Fast Policy or payment side effects so a
-	// later failure cannot hide an applied runtime rollback from the audit log.
+	// The write is committed at this point. Record the actual persisted state before
+	// optional Fast Policy or payment side effects so a later failure cannot hide an
+	// applied change from the audit log.
 	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, req)
 
 	// Update OpenAI fast policy (stored under dedicated key, only when provided).
@@ -2398,15 +2399,16 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ChannelMonitorPublicEnabled:          updatedSettings.ChannelMonitorPublicEnabled,
 		ChannelMonitorDefaultIntervalSeconds: updatedSettings.ChannelMonitorDefaultIntervalSeconds,
 
-		AvailableChannelsEnabled:        updatedSettings.AvailableChannelsEnabled,
-		ModelSquareEnabled:              updatedSettings.ModelSquareEnabled,
-		OpenAIRemoteCompactionV2Enabled: updatedSettings.OpenAIRemoteCompactionV2Enabled,
-		GroupUsageRollupEnabled:         updatedSettings.GroupUsageRollupEnabled,
-		SalesPricingResolverEnabled:     updatedSettings.SalesPricingResolverEnabled,
-		OpenAITeamLinkedResolverEnabled: updatedSettings.OpenAITeamLinkedResolverEnabled,
-		SalesPricingVersion:             updatedSettings.SalesPricingVersion,
-		SalesPricingShadowStartedAt:     updatedSettings.SalesPricingShadowStartedAt,
-		SalesPricingV2EnabledAt:         updatedSettings.SalesPricingV2EnabledAt,
+		AvailableChannelsEnabled:          updatedSettings.AvailableChannelsEnabled,
+		ModelSquareEnabled:                updatedSettings.ModelSquareEnabled,
+		OpenAIRemoteCompactionV2Enabled:   updatedSettings.OpenAIRemoteCompactionV2Enabled,
+		OpenAIAPIKeyHealthBreakerSettings: h.breakerSettingsForResponse(c.Request.Context()),
+		GroupUsageRollupEnabled:           updatedSettings.GroupUsageRollupEnabled,
+		SalesPricingResolverEnabled:       updatedSettings.SalesPricingResolverEnabled,
+		OpenAITeamLinkedResolverEnabled:   updatedSettings.OpenAITeamLinkedResolverEnabled,
+		SalesPricingVersion:               updatedSettings.SalesPricingVersion,
+		SalesPricingShadowStartedAt:       updatedSettings.SalesPricingShadowStartedAt,
+		SalesPricingV2EnabledAt:           updatedSettings.SalesPricingV2EnabledAt,
 
 		AffiliateEnabled: updatedSettings.AffiliateEnabled,
 

@@ -181,30 +181,31 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 
 // SettingService 系统设置服务
 type SettingService struct {
-	settingRepo                SettingRepository
-	grokSettingsMu             sync.Mutex
-	defaultSubGroupReader      DefaultSubscriptionGroupReader
-	proxyRepo                  ProxyRepository // for resolving websearch provider proxy URLs
-	cfg                        *config.Config
-	secretEncryptor            SecretEncryptor
-	onUpdate                   func() // Callback when settings are updated (for cache invalidation)
-	version                    string // Application version
-	webSearchManagerBuilder    WebSearchManagerBuilder
-	antigravityUAVersionCache  atomic.Value // *cachedAntigravityUserAgentVersion
-	antigravityUAVersionSF     singleflight.Group
-	openAICodexUACache         atomic.Value // *cachedOpenAICodexUserAgent
-	openAICodexUASF            singleflight.Group
-	openAICodexVersionCache    atomic.Value // *cachedOpenAICodexClientVersion
-	openAICodexVersionSF       singleflight.Group
-	claudeCodeVersionCache     atomic.Value // *cachedClaudeCodeClientVersion
-	claudeCodeVersionSF        singleflight.Group
-	salesPricingVersionCache   atomic.Value // *cachedSalesPricingVersion
-	salesPricingVersionSF      singleflight.Group
-	salesPricingResolverCache  atomic.Value // *cachedSalesPricingResolver
-	groupUsageRollupRuntime    atomic.Value // *cachedGroupUsageRollupRuntime
-	openAITeamLinkedRuntime    atomic.Value // *cachedOpenAITeamLinkedRuntime
-	groupUsageRollupListenerMu sync.Mutex
-	groupUsageRollupListeners  []func(bool)
+	settingRepo                    SettingRepository
+	grokSettingsMu                 sync.Mutex
+	defaultSubGroupReader          DefaultSubscriptionGroupReader
+	proxyRepo                      ProxyRepository // for resolving websearch provider proxy URLs
+	cfg                            *config.Config
+	secretEncryptor                SecretEncryptor
+	onUpdate                       func() // Callback when settings are updated (for cache invalidation)
+	version                        string // Application version
+	webSearchManagerBuilder        WebSearchManagerBuilder
+	antigravityUAVersionCache      atomic.Value // *cachedAntigravityUserAgentVersion
+	antigravityUAVersionSF         singleflight.Group
+	openAICodexUACache             atomic.Value // *cachedOpenAICodexUserAgent
+	openAIAPIKeyHealthBreakerCache atomic.Value // *cachedOpenAIAPIKeyHealthBreakerSettings
+	openAICodexUASF                singleflight.Group
+	openAICodexVersionCache        atomic.Value // *cachedOpenAICodexClientVersion
+	openAICodexVersionSF           singleflight.Group
+	claudeCodeVersionCache         atomic.Value // *cachedClaudeCodeClientVersion
+	claudeCodeVersionSF            singleflight.Group
+	salesPricingVersionCache       atomic.Value // *cachedSalesPricingVersion
+	salesPricingVersionSF          singleflight.Group
+	salesPricingResolverCache      atomic.Value // *cachedSalesPricingResolver
+	groupUsageRollupRuntime        atomic.Value // *cachedGroupUsageRollupRuntime
+	openAITeamLinkedRuntime        atomic.Value // *cachedOpenAITeamLinkedRuntime
+	groupUsageRollupListenerMu     sync.Mutex
+	groupUsageRollupListeners      []func(bool)
 }
 
 type cachedGroupUsageRollupRuntime struct {

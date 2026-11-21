@@ -879,6 +879,7 @@ func TestAPIContracts(t *testing.T) {
 						"grok": 100,
 						"openai": 100
 					},
+					"openai_apikey_health_breaker_settings": {"enabled":false,"window_minutes":2,"failure_threshold":10,"cooldown_minutes":5},
 					"openai_advanced_scheduler_enabled": true,
 					"openai_advanced_scheduler_lb_top_k": "",
 					"openai_advanced_scheduler_sticky_weighted_enabled": false,
@@ -1162,6 +1163,7 @@ func TestAPIContracts(t *testing.T) {
 						"grok": 100,
 						"openai": 100
 					},
+					"openai_apikey_health_breaker_settings": {"enabled":false,"window_minutes":2,"failure_threshold":10,"cooldown_minutes":5},
 					"openai_advanced_scheduler_enabled": false,
 					"openai_advanced_scheduler_lb_top_k": "",
 					"openai_advanced_scheduler_sticky_weighted_enabled": false,

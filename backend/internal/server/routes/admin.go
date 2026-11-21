@@ -592,6 +592,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		// 429默认回避配置
 		adminSettings.GET("/rate-limit-429-cooldown", h.Admin.Setting.GetRateLimit429CooldownSettings)
 		adminSettings.PUT("/rate-limit-429-cooldown", h.Admin.Setting.UpdateRateLimit429CooldownSettings)
+		// OpenAI pool API-key health breaker (dedicated; no bulk PUT)
+		adminSettings.GET("/openai-apikey-health-breaker", h.Admin.Setting.GetOpenAIAPIKeyHealthBreakerSettings)
+		adminSettings.PUT("/openai-apikey-health-breaker", h.Admin.Setting.UpdateOpenAIAPIKeyHealthBreakerSettings)
 		// 流超时处理配置
 		adminSettings.GET("/stream-timeout", h.Admin.Setting.GetStreamTimeoutSettings)
 		adminSettings.PUT("/stream-timeout", h.Admin.Setting.UpdateStreamTimeoutSettings)

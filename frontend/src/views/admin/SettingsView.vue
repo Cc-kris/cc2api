@@ -218,6 +218,107 @@
 
         <!-- Tab: Gateway -->
         <div v-show="activeTab === 'gateway'" class="space-y-6">
+          <!-- OpenAI API Key health breaker Settings -->
+          <div class="card">
+            <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                {{ t("admin.settings.openaiApiKeyHealthBreaker.title") }}
+              </h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                {{ t("admin.settings.openaiApiKeyHealthBreaker.description") }}
+              </p>
+            </div>
+            <div class="space-y-5 p-6">
+              <div class="flex items-center justify-between">
+                <div>
+                  <label :for="`${apiKeyHealthBreakerId}-enabled`" class="font-medium text-gray-900 dark:text-white">{{
+                    t("admin.settings.openaiApiKeyHealthBreaker.enabled")
+                  }}</label>
+                  <p :id="`${apiKeyHealthBreakerId}-enabled-hint`" class="text-sm text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.enabledHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  :id="`${apiKeyHealthBreakerId}-enabled`"
+                  :aria-label="t('admin.settings.openaiApiKeyHealthBreaker.enabled')"
+                  :aria-describedby="`${apiKeyHealthBreakerId}-enabled-hint`"
+                  v-model="apiKeyHealthBreakerForm.enabled"
+                />
+              </div>
+
+              <div
+                v-if="apiKeyHealthBreakerForm.enabled"
+                class="grid grid-cols-1 gap-4 border-t border-gray-100 pt-4 dark:border-dark-700 sm:grid-cols-3"
+              >
+                <div>
+                  <label :for="`${apiKeyHealthBreakerId}-window`" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.windowMinutes") }}
+                  </label>
+                  <input
+                    :id="`${apiKeyHealthBreakerId}-window`"
+                    :aria-describedby="`${apiKeyHealthBreakerId}-window-hint`"
+                    v-model.number="apiKeyHealthBreakerForm.window_minutes"
+                    type="number"
+                    :min="openAIAPIKeyHealthBreakerRanges.window_minutes.min"
+                    :max="openAIAPIKeyHealthBreakerRanges.window_minutes.max"
+                    step="1"
+                    class="input w-full sm:w-32"
+                  />
+                  <p :id="`${apiKeyHealthBreakerId}-window-hint`" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.windowMinutesHint") }}
+                  </p>
+                </div>
+                <div>
+                  <label :for="`${apiKeyHealthBreakerId}-threshold`" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.failureThreshold") }}
+                  </label>
+                  <input
+                    :id="`${apiKeyHealthBreakerId}-threshold`"
+                    :aria-describedby="`${apiKeyHealthBreakerId}-threshold-hint`"
+                    v-model.number="apiKeyHealthBreakerForm.failure_threshold"
+                    type="number"
+                    :min="openAIAPIKeyHealthBreakerRanges.failure_threshold.min"
+                    :max="openAIAPIKeyHealthBreakerRanges.failure_threshold.max"
+                    step="1"
+                    class="input w-full sm:w-32"
+                  />
+                  <p :id="`${apiKeyHealthBreakerId}-threshold-hint`" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.failureThresholdHint") }}
+                  </p>
+                </div>
+                <div>
+                  <label :for="`${apiKeyHealthBreakerId}-cooldown`" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.cooldownMinutes") }}
+                  </label>
+                  <input
+                    :id="`${apiKeyHealthBreakerId}-cooldown`"
+                    :aria-describedby="`${apiKeyHealthBreakerId}-cooldown-hint`"
+                    v-model.number="apiKeyHealthBreakerForm.cooldown_minutes"
+                    type="number"
+                    :min="openAIAPIKeyHealthBreakerRanges.cooldown_minutes.min"
+                    :max="openAIAPIKeyHealthBreakerRanges.cooldown_minutes.max"
+                    step="1"
+                    class="input w-full sm:w-32"
+                  />
+                  <p :id="`${apiKeyHealthBreakerId}-cooldown-hint`" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.cooldownMinutesHint") }}
+                  </p>
+                </div>
+              </div>
+
+              <div class="flex justify-end border-t border-gray-100 pt-4 dark:border-dark-700">
+                <button
+                  type="button"
+                  @click="saveAPIKeyHealthBreakerSettings"
+                  :disabled="apiKeyHealthBreakerSaving"
+                  class="btn btn-primary btn-sm"
+                >
+                  {{ t("common.save") }}
+                </button>
+              </div>
+            </div>
+          </div>
+
           <!-- Overload Cooldown (529) Settings -->
           <div class="card">
             <div
@@ -7366,7 +7467,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch } from "vue";
+import { ref, reactive, computed, onMounted, useId, watch } from "vue";
 import { listQuotaPlatformIds, platformLabel } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
@@ -7428,6 +7529,13 @@ import {
 } from "@/utils/registrationEmailPolicy";
 
 import { defaultSchedulerOverrides, schedulerOverrideKeys, schedulerOverridesValid } from '@/utils/openaiSchedulerSettings';
+import {
+  defaultOpenAIAPIKeyHealthBreakerSettings,
+  normalizeOpenAIAPIKeyHealthBreakerSettings,
+  openAIAPIKeyHealthBreakerRanges,
+  openAIAPIKeyHealthBreakerSettingsValid,
+  type OpenAIAPIKeyHealthBreakerSettings,
+} from '@/utils/openaiApiKeyHealthBreakerSettings';
 const schedulerOverrides = reactive(defaultSchedulerOverrides());
 const schedulerStickyWeighted = ref(false);
 const schedulerSubscriptionPriority = ref(false);
@@ -7545,6 +7653,13 @@ const adminApiKeyMasked = ref("");
 const adminApiKeyOperating = ref(false);
 const newAdminApiKey = ref("");
 const subscriptionGroups = ref<AdminGroup[]>([]);
+
+// OpenAI API Key health breaker 状态
+const apiKeyHealthBreakerId = useId();
+const apiKeyHealthBreakerSaving = ref(false);
+const apiKeyHealthBreakerForm = reactive<OpenAIAPIKeyHealthBreakerSettings>(
+  defaultOpenAIAPIKeyHealthBreakerSettings(),
+);
 
 // Overload Cooldown (529) 状态
 const overloadCooldownLoading = ref(true);
@@ -8668,6 +8783,7 @@ async function loadSettings(): Promise<boolean> {
     for (const key of schedulerOverrideKeys) schedulerOverrides[key] = String((settings as unknown as Record<string, unknown>)[key] ?? '');
     schedulerStickyWeighted.value = settings.openai_advanced_scheduler_sticky_weighted_enabled ?? false;
     schedulerSubscriptionPriority.value = settings.openai_advanced_scheduler_subscription_priority_enabled ?? false;
+    Object.assign(apiKeyHealthBreakerForm, normalizeOpenAIAPIKeyHealthBreakerSettings(settings.openai_apikey_health_breaker_settings));
     form.account_scheduling_thresholds = { openai: 100, anthropic: 100, grok: 100, ...settings.account_scheduling_thresholds };
     form.default_platform_quotas = normalizePlatformQuotasMap(settings.default_platform_quotas);
     form.backend_mode_enabled = settings.backend_mode_enabled;
@@ -9634,6 +9750,29 @@ async function saveOverloadCooldownSettings() {
     );
   } finally {
     overloadCooldownSaving.value = false;
+  }
+}
+
+// OpenAI API Key health breaker 方法
+async function saveAPIKeyHealthBreakerSettings() {
+  if (!openAIAPIKeyHealthBreakerSettingsValid(apiKeyHealthBreakerForm)) {
+    appStore.showError(t("admin.settings.openaiApiKeyHealthBreaker.invalid"));
+    return;
+  }
+  apiKeyHealthBreakerSaving.value = true;
+  try {
+    const updated = await adminAPI.settings.updateOpenAIAPIKeyHealthBreakerSettings({ ...apiKeyHealthBreakerForm });
+    Object.assign(apiKeyHealthBreakerForm, normalizeOpenAIAPIKeyHealthBreakerSettings(updated));
+    appStore.showSuccess(t("admin.settings.openaiApiKeyHealthBreaker.saved"));
+  } catch (error: unknown) {
+    appStore.showError(
+      extractApiErrorMessage(
+        error,
+        t("admin.settings.openaiApiKeyHealthBreaker.saveFailed"),
+      ),
+    );
+  } finally {
+    apiKeyHealthBreakerSaving.value = false;
   }
 }
 

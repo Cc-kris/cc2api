@@ -7755,6 +7755,21 @@ export default {
           testFailed: 'Google Drive storage test failed'
         }
       },
+      openaiApiKeyHealthBreaker: {
+        title: 'OpenAI API Key Health Breaker',
+        description: 'Temporarily stop scheduling a pool-mode OpenAI API key when failures reach the threshold within a rolling window. A single success does not clear the failure count.',
+        enabled: 'Enable API Key Health Breaker',
+        enabledHint: 'When disabled, failures do not pause OpenAI API keys',
+        windowMinutes: 'Rolling Window (minutes)',
+        windowMinutesHint: 'Failures are counted over this window (1-60 minutes)',
+        failureThreshold: 'Failure Threshold',
+        failureThresholdHint: 'Failures inside the window that trip the breaker (1-10000)',
+        cooldownMinutes: 'Cooldown Duration (minutes)',
+        cooldownMinutesHint: 'Duration to pause the key after the breaker trips (1-60 minutes)',
+        invalid: 'Enter whole numbers within the allowed ranges',
+        saved: 'API key health breaker settings saved',
+        saveFailed: 'Failed to save API key health breaker settings'
+      },
       overloadCooldown: {
         title: '529 Overload Cooldown',
         description: 'Configure account scheduling pause strategy when upstream returns 529 (overloaded)',
