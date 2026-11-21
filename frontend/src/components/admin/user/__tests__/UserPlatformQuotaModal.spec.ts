@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { platformQuotaPlatforms } from '@/api/admin/users'
 import {
   BUILTIN_PLATFORM_CATALOG,
+  listQuotaPlatforms,
   resetPlatformCatalog,
   setPlatformCatalog,
 } from '@/constants/platformCatalog'
@@ -88,8 +89,8 @@ describe('UserPlatformQuotaModal', () => {
   it('空数据渲染清单中的全部 platform 行（顺序同清单）', async () => {
     const w = await mountAndOpen()
     const rows = w.findAll('tbody tr')
-    expect(rows.map((r) => r.find('td').text())).toEqual(platformQuotaPlatforms())
-    expect(w.html()).not.toContain('ollama')
+    expect(rows.map((r) => r.find('td').text())).toEqual(listQuotaPlatforms().map(platform => platform.display_name))
+    expect(rows.map((r) => r.find('td').text())).not.toContain('Ollama')
   })
 
   it('已有数据正确填充 limit input', async () => {
@@ -137,7 +138,7 @@ describe('UserPlatformQuotaModal', () => {
     expect(w.findAll('tbody tr')).toHaveLength(0)
     resolveLoad({ platform_quotas: [] })
     await flushPromises()
-    expect(w.findAll('tbody tr').map((r) => r.find('td').text())).toEqual(platformQuotaPlatforms())
+    expect(w.findAll('tbody tr').map((r) => r.find('td').text())).toEqual(listQuotaPlatforms().map(platform => platform.display_name))
   })
 
   it('清单新增平台时按清单顺序渲染', async () => {
@@ -152,8 +153,8 @@ describe('UserPlatformQuotaModal', () => {
     try {
       const w = await mountAndOpen()
       const platforms = w.findAll('tbody tr').map((r) => r.find('td').text())
-      expect(platforms).toContain('testprov')
-      expect(platforms).toEqual(platformQuotaPlatforms())
+      expect(platforms).toContain('Test Provider')
+      expect(platforms).toEqual(listQuotaPlatforms().map(platform => platform.display_name))
       const saveBtn = w.findAll('button')
         .find((b) => b.text() === 'admin.users.platformQuota.save')
       await saveBtn!.trigger('click')
@@ -169,7 +170,7 @@ describe('UserPlatformQuotaModal', () => {
     apiMocks.getPlatformQuotas.mockRejectedValueOnce(new Error('boom'))
     const w = await mountAndOpen()
     const rows = w.findAll('tbody tr')
-    expect(rows.map((r) => r.find('td').text())).toEqual(platformQuotaPlatforms())
+    expect(rows.map((r) => r.find('td').text())).toEqual(listQuotaPlatforms().map(platform => platform.display_name))
     expect(w.get('[role=alert]').text()).toBe('admin.users.platformQuota.loadFailed')
     const save = () => w.findAll('button').find((b) => b.text() === 'admin.users.platformQuota.save')!
     expect(save().attributes('disabled')).toBeDefined()
@@ -202,7 +203,7 @@ describe('UserPlatformQuotaModal', () => {
       ],
     })
     const w = await mountAndOpen()
-    const openaiRow = w.findAll('tbody tr').find((r) => r.find('td').text() === 'openai')!
+    const openaiRow = w.findAll('tbody tr').find((r) => r.find('td').text() === 'OpenAI')!
     const openaiInputs = openaiRow.findAll('input[type=number]')
     await openaiInputs[1].setValue('9.5') // openai.weekly
     await w.findAll('button')

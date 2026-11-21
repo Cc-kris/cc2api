@@ -51,7 +51,7 @@ describe('UserPlatformQuotaCell', () => {
       },
     })
     const html = w.html()
-    expect(html).toContain('anthropic')
+    expect(html).toContain('Anthropic')
     expect(html).toContain('30/100')
     expect(html).toContain('0/—')
     expect(html).toContain('90.5/2000')
@@ -68,10 +68,7 @@ describe('UserPlatformQuotaCell', () => {
         ],
       },
     })
-    const text = w.text()
-    expect(text.indexOf('anthropic')).toBeLessThan(text.indexOf('gemini'))
-    expect(text.indexOf('gemini')).toBeLessThan(text.indexOf('legacy-provider'))
-    expect(text).toContain('legacy-provider')
-    expect(text).not.toContain('openai')
+    const labels = Array.from(w.element.children, row => row.firstElementChild?.textContent?.trim())
+    expect(labels).toEqual(['Anthropic', 'Gemini', 'legacy-provider'])
   })
 })

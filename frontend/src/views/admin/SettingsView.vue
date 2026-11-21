@@ -3304,7 +3304,7 @@
                     <tbody class="space-y-2">
                       <tr v-for="p in platformQuotaRows(form.default_platform_quotas)" :key="p" class="align-top">
                         <td class="pr-4 py-1">
-                          <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ p }}</span>
+                          <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ platformLabel(p) }}</span>
                         </td>
                         <td class="pr-4 py-1">
                           <input
@@ -3639,7 +3639,7 @@
                           <tbody>
                             <tr v-for="p in platformQuotaRows(authSourceDefaults[authSource.source].platform_quotas)" :key="`${authSource.source}-pq-${p}`" class="align-top">
                               <td class="pr-4 py-1">
-                                <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ p }}</span>
+                                <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ platformLabel(p) }}</span>
                               </td>
                               <td class="pr-4 py-1">
                                 <input
@@ -7367,7 +7367,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, watch } from "vue";
-import { listQuotaPlatformIds } from "@/constants/platformCatalog";
+import { listQuotaPlatformIds, platformLabel } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
 import {

@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
+import { createI18n } from "vue-i18n";
+import { BUILTIN_PLATFORM_CATALOG, resetPlatformCatalog, setPlatformCatalog } from "@/constants/platformCatalog";
+import zh from "@/i18n/locales/zh";
 
 import SettingsView from "../SettingsView.vue";
 
@@ -55,6 +58,7 @@ const {
 }));
 
 const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
+const useRealI18n = vi.hoisted(() => ({ enabled: false }));
 
 vi.mock("@/api", () => ({
   adminAPI: {
@@ -188,7 +192,7 @@ vi.mock("vue-i18n", async () => {
   };
   return {
     ...actual,
-    useI18n: () => ({
+    useI18n: (...args: Parameters<typeof actual.useI18n>) => useRealI18n.enabled ? actual.useI18n(...args) : ({
       t: (key: string, params?: Record<string, string>) =>
         (translations[key] ?? key).replace(/\{(\w+)\}/g, (_, token) => params?.[token] ?? `{${token}}`),
       locale: localeRef,
@@ -451,9 +455,10 @@ const baseSettingsResponse = {
   },
 };
 
-function mountView() {
+function mountView(i18n?: ReturnType<typeof createI18n>) {
   return mount(SettingsView, {
     global: {
+      plugins: i18n ? [i18n] : [],
       stubs: {
         AppLayout: AppLayoutStub,
         Select: SelectStub,
@@ -1543,6 +1548,57 @@ describe("admin SettingsView platform quota matrix", () => {
     getProviders.mockResolvedValue({ data: [] });
   });
 
+  it("AC09: displays the catalog name in both default quota matrices without changing the saved platform ID", async () => {
+    const id = "ac09_quota_fixture";
+    const name = "Catalog Quota Fixture";
+    const windows = { daily: 0, weekly: null, monthly: 31 };
+    setPlatformCatalog({ platforms: [...BUILTIN_PLATFORM_CATALOG.platforms, {
+      id, display_name: name, gateway: "none", cn_provider: false,
+      group_platform: true, quota_platform: true,
+    }] });
+    useRealI18n.enabled = true;
+    const i18n = createI18n({ legacy: false, locale: "zh", messages: { zh }, missingWarn: false });
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      default_platform_quotas: { ...baseSettingsResponse.default_platform_quotas, [id]: windows },
+      auth_source_default_email_grant_on_signup: true,
+      auth_source_default_email_platform_quotas: { [id]: windows },
+    });
+    const wrapper = mountView(i18n);
+    try {
+      await flushPromises();
+      const usersLabel = i18n.global.t("admin.settings.tabs.users");
+      expect(i18n.global.te(`admin.groups.platforms.${id}`)).toBe(false);
+      await wrapper.findAll('button[role="tab"]').find(button => button.text() === usersLabel)!.trigger("click");
+      const globalTable = wrapper.findAll("table").find(table =>
+        table.find("th").exists() && table.get("th").text() === i18n.global.t("admin.settings.platformQuota.platform"))!;
+      const sourceTable = wrapper.get('[data-testid="auth-source-email-panel"] table');
+      const inputs = (row: ReturnType<typeof wrapper.get>) => row.findAll<HTMLInputElement>('input[type="number"]');
+      // Locate by the fixture's loaded value so the test can diagnose a wrong label.
+      const fixtureRow = (table: ReturnType<typeof wrapper.get>) =>
+        table.findAll("tbody tr").find(row => inputs(row)[2]?.element.value === "31")!;
+      const sourceRow = fixtureRow(sourceTable);
+      for (const [scope, row] of [["system defaults", fixtureRow(globalTable)], ["email defaults", sourceRow]] as const) {
+        expect.soft(row.get("td").text(), scope).toContain(name);
+        expect(inputs(row).map(input => input.element.value)).toEqual(["0", "", "31"]);
+      }
+      await inputs(sourceRow)[1].setValue("7.5");
+      await wrapper.get("form").trigger("submit");
+      await flushPromises();
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+        default_platform_quotas: expect.objectContaining({ [id]: windows }),
+        auth_source_default_email_platform_quotas: expect.objectContaining({
+          [id]: { ...windows, weekly: 7.5 },
+        }),
+      }));
+    } finally {
+      wrapper.unmount();
+      useRealI18n.enabled = false;
+      resetPlatformCatalog();
+    }
+  });
+
   it("从 baseSettings 加载默认平台配额数据并在 Users tab 渲染全平台行", async () => {
     const wrapper = mountView();
     await flushPromises();
@@ -1550,17 +1606,11 @@ describe("admin SettingsView platform quota matrix", () => {
 
     expect(getSettings).toHaveBeenCalled();
 
-    const html = wrapper.html();
-    // 表格行的平台字段：font-mono 渲染纯英文 platform key
-    expect(html).toContain("anthropic");
-    expect(html).toContain("openai");
-    expect(html).toContain("gemini");
-    expect(html).toContain("antigravity");
-    expect(html).toContain("seedace");
-    expect(html).toContain("grok");
-    expect(html).toContain("kimi");
-    expect(html).toContain("zhipu");
-    expect(html).toContain("deepseek");
+    const table = wrapper.findAll("table").find(table =>
+      table.find("tbody td").exists() && table.get("tbody td").text() === "Anthropic");
+    expect(table?.findAll("tbody tr").map(row => row.get("td").text())).toEqual(
+      BUILTIN_PLATFORM_CATALOG.platforms.filter(platform => platform.quota_platform).map(platform => platform.display_name),
+    );
   });
 
   it("保存时 updateSettings payload 应包含嵌套 default_platform_quotas 对象（含全平台）", async () => {
@@ -1640,13 +1690,11 @@ describe("admin SettingsView platform quota matrix", () => {
     const inputs = wrapper.findAll('input[type="number"]');
     const anthropicDailyInput = inputs.find((i) => {
       const parent = i.element.closest("tr");
-      return parent?.textContent?.includes("anthropic");
+      return parent?.querySelector("td")?.textContent?.trim() === "Anthropic";
     });
 
-    if (anthropicDailyInput) {
-      // 设置为空字符串，模拟 v-model.number 在清空时产出 ""
-      await anthropicDailyInput.setValue("");
-    }
+    expect(anthropicDailyInput).toBeDefined();
+    await anthropicDailyInput!.setValue("");
 
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
