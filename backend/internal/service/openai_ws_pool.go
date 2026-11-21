@@ -574,9 +574,19 @@ type openAIWSConnPool struct {
 }
 
 func newOpenAIWSConnPool(cfg *config.Config) *openAIWSConnPool {
+	return newOpenAIWSConnPoolWithHTTPClient(cfg, nil)
+}
+
+func newOpenAIWSConnPoolWithHTTPClient(cfg *config.Config, client *http.Client) *openAIWSConnPool {
+	var dialer openAIWSClientDialer
+	if client == nil {
+		dialer = newDefaultOpenAIWSClientDialer()
+	} else {
+		dialer = newOpenAIWSClientDialerWithHTTPClient(client)
+	}
 	pool := &openAIWSConnPool{
 		cfg:          cfg,
-		clientDialer: newDefaultOpenAIWSClientDialer(),
+		clientDialer: dialer,
 		workerStopCh: make(chan struct{}),
 	}
 	pool.startBackgroundWorkers()

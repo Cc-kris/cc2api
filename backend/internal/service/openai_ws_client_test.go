@@ -30,6 +30,52 @@ func TestCoderOpenAIWSClientDialer_CapturesHandshakeErrorBody(t *testing.T) {
 	require.Equal(t, []byte(`{"detail":{"code":"deactivated_workspace"}}`), dialErr.ResponseBody)
 }
 
+func TestOpenAIWSConnPool_OptionalDirectHTTPClient(t *testing.T) {
+	defaultPool := newOpenAIWSConnPool(nil)
+	t.Cleanup(defaultPool.Close)
+	require.Nil(t, defaultPool.clientDialer.(*coderOpenAIWSClientDialer).httpClient)
+
+	const target = "http://ws-pool-client.invalid/v1/responses"
+	const proxyURL = "http://ws-proxy.invalid:8080"
+	var requests int
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		require.Equal(t, http.MethodGet, req.Method)
+		require.Equal(t, target, req.URL.String())
+		require.Equal(t, "websocket", req.Header.Get("Upgrade"))
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{"X-Request-Id": {"req-pool-direct"}},
+			Body:       http.NoBody,
+		}, nil
+	})}
+	pool := newOpenAIWSConnPoolWithHTTPClient(nil, client)
+	t.Cleanup(pool.Close)
+	dialer := pool.clientDialer.(*coderOpenAIWSClientDialer)
+	_, status, headers, err := dialer.Dial(t.Context(), "ws"+strings.TrimPrefix(target, "http"), nil, "")
+	require.Error(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	require.Equal(t, "req-pool-direct", headers.Get("X-Request-ID"))
+
+	_, _, _, err = dialer.Dial(t.Context(), "ws"+strings.TrimPrefix(target, "http"), nil, "://bad")
+	require.ErrorContains(t, err, "invalid proxy url")
+	require.Equal(t, 1, requests, "a configured proxy must not use the direct client")
+
+	proxyClient, err := dialer.proxyHTTPClient(proxyURL)
+	require.NoError(t, err)
+	require.NotSame(t, client, proxyClient)
+	transport := proxyClient.Transport.(*http.Transport)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+	require.NoError(t, err)
+	proxy, err := transport.Proxy(req)
+	require.NoError(t, err)
+	require.Equal(t, proxyURL, proxy.String())
+	passthrough := newOpenAIWSClientDialerWithHTTPClient(client).(*coderOpenAIWSClientDialer)
+	passthroughProxyClient, err := passthrough.proxyHTTPClient(proxyURL)
+	require.NoError(t, err)
+	require.NotSame(t, proxyClient, passthroughProxyClient, "pool and passthrough keep separate proxy caches")
+}
+
 func TestCoderOpenAIWSClientDialer_ProxyHTTPClientReuse(t *testing.T) {
 	dialer := newDefaultOpenAIWSClientDialer()
 	impl, ok := dialer.(*coderOpenAIWSClientDialer)

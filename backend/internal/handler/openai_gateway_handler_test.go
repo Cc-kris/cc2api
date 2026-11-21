@@ -2373,51 +2373,78 @@ func TestOpenAIImages_OAuth5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 func TestOpenAIResponsesWebSocket_SilentRetrySwitchesOnUpstreamTemporaryClose(t *testing.T) {
 	for _, closeCode := range []coderws.StatusCode{coderws.StatusTryAgainLater, coderws.StatusInternalError} {
 		t.Run(strconv.Itoa(int(closeCode)), func(t *testing.T) {
-			var upstreamHits int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				attempt := atomic.AddInt32(&upstreamHits, 1)
-				conn, err := coderws.Accept(w, r, nil)
-				require.NoError(t, err)
-				defer func() { _ = conn.CloseNow() }()
+			var firstHits, secondHits atomic.Int32
+			newUpstream := func(hits *atomic.Int32, key string, fail bool) *inMemoryHTTPServer {
+				return newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hits.Add(1)
+					assert.Equal(t, http.MethodGet, r.Method)
+					assert.Equal(t, "/v1/responses", r.URL.RequestURI())
+					assert.Equal(t, "Bearer "+key, r.Header.Get("Authorization"))
+					conn, err := coderws.Accept(w, r, nil)
+					if !assert.NoError(t, err) {
+						return
+					}
+					defer func() { _ = conn.CloseNow() }()
 
-				readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
-				_, _, err = conn.Read(readCtx)
-				cancelRead()
-				require.NoError(t, err)
-				if attempt <= 2 {
-					require.NoError(t, conn.Close(closeCode, "no available account"))
-					return
-				}
+					readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
+					messageType, payload, err := conn.Read(readCtx)
+					cancelRead()
+					if !assert.NoError(t, err) {
+						return
+					}
+					assert.Equal(t, coderws.MessageText, messageType)
+					assert.Equal(t, "response.create", gjson.GetBytes(payload, "type").String())
+					assert.Equal(t, "gpt-5.4", gjson.GetBytes(payload, "model").String())
+					assert.Equal(t, "hello", gjson.GetBytes(payload, "input").String())
+					if fail {
+						assert.NoError(t, conn.Close(closeCode, "no available account"))
+						return
+					}
 
-				writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
-				err = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_temporary_close_retry","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}}`))
-				cancelWrite()
-				require.NoError(t, err)
-			}))
-			defer upstream.Close()
+					writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
+					err = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_temporary_close_retry","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}}`))
+					cancelWrite()
+					assert.NoError(t, err)
+				}))
+			}
+			first := newOpenAIWSSilentRetryAccount(9401, "ws-temporary-close-first", wsRetryFirstUpstreamURL, 0)
+			second := newOpenAIWSSilentRetryAccount(9402, "ws-temporary-close-second", wsRetrySecondUpstreamURL, 1)
+			first.Credentials["api_key"] = "fixture-temporary-close-first"
+			second.Credentials["api_key"] = "fixture-temporary-close-second"
+			failedUpstream := newUpstream(&firstHits, first.GetOpenAIApiKey(), true)
+			successUpstream := newUpstream(&secondHits, second.GetOpenAIApiKey(), false)
 
 			usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 2)}
-			server := newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t, []service.Account{
-				newOpenAIWSSilentRetryAccount(9401, "ws-temporary-close-first", upstream.URL, 0),
-				newOpenAIWSSilentRetryAccount(9402, "ws-temporary-close-second", upstream.URL, 1),
-			}, usageRepo, false)
-			defer server.Close()
+			upstreamClient := newOpenAITwoOriginFixtureClient(t, wsRetryFirstHost, wsRetrySecondHost, failedUpstream, successUpstream)
+			// Keep the legacy ctx_pool ingress: the V2 mode router would choose passthrough for these accounts.
+			router := newOpenAIWSSilentRetryHandlerTestRouter(t, []service.Account{first, second}, usageRepo, false, upstreamClient)
+			server := newInMemoryHTTPServerHandle(t, router)
 
-			clientConn := dialOpenAIWSTestClient(t, server.URL)
+			clientConn := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 			defer func() { _ = clientConn.CloseNow() }()
 			writeOpenAIWSTestPayload(t, clientConn, `{"type":"response.create","model":"gpt-5.4","input":"hello","stream":true}`)
 
-			_, event, err := readOpenAIWSTestMessage(t, clientConn)
+			messageType, event, err := readOpenAIWSTestMessage(t, clientConn)
 			require.NoError(t, err)
+			require.Equal(t, coderws.MessageText, messageType)
+			require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String(), "the failed attempts must not emit a downstream event")
 			require.Equal(t, "resp_temporary_close_retry", gjson.GetBytes(event, "response.id").String())
 			_ = clientConn.Close(coderws.StatusNormalClosure, "done")
 
-			require.Eventually(t, func() bool { return atomic.LoadInt32(&upstreamHits) == 3 }, time.Second, 10*time.Millisecond)
+			require.Equal(t, int32(2), firstHits.Load(), "ctx_pool should retry the first account once")
+			require.Equal(t, int32(1), secondHits.Load(), "ctx_pool should then switch to the second account")
 			select {
 			case usageLog := <-usageRepo.created:
-				require.Equal(t, int64(9402), usageLog.AccountID)
+				require.Equal(t, second.ID, usageLog.AccountID)
+				require.Equal(t, 2, usageLog.InputTokens)
+				require.Equal(t, 1, usageLog.OutputTokens)
 			case <-time.After(3 * time.Second):
 				t.Fatal("等待 WebSocket usage log 写入超时")
+			}
+			select {
+			case usageLog := <-usageRepo.created:
+				t.Fatalf("unexpected extra usage log for account %d", usageLog.AccountID)
+			default:
 			}
 		})
 	}

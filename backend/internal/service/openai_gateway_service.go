@@ -507,6 +507,7 @@ type OpenAIGatewayService struct {
 	openaiSchedulerOnce           sync.Once
 	openaiWSPassthroughDialerOnce sync.Once
 	openaiWSPool                  *openAIWSConnPool
+	openaiWSPoolHTTPClient        *http.Client
 	openaiWSStateStore            OpenAIWSStateStore
 	openaiScheduler               OpenAIAccountScheduler
 	openaiWSPassthroughDialer     openAIWSClientDialer
@@ -610,8 +611,8 @@ func NewOpenAIGatewayService(
 	)
 }
 
-// NewOpenAIGatewayServiceWithWSHTTPClient 与 NewOpenAIGatewayService 相同，但允许为直连
-// WebSocket 上游建连注入 *http.Client（例如测试用的内存传输）。wsHTTPClient 为 nil 时等同默认行为。
+// NewOpenAIGatewayServiceWithWSHTTPClient 与 NewOpenAIGatewayService 相同，但允许为连接池和透传的
+// 直连 WebSocket 上游建连注入 *http.Client（例如测试用的内存传输）。nil 等同默认行为。
 // 有代理的账号仍使用代理专用客户端，不受该参数影响。
 func NewOpenAIGatewayServiceWithWSHTTPClient(
 	accountRepo AccountRepository,
@@ -686,6 +687,7 @@ func NewOpenAIGatewayServiceWithWSHTTPClient(
 		openAITokenProvider.SetAccountRuntimeBlocker(svc)
 	}
 	if wsHTTPClient != nil {
+		svc.openaiWSPoolHTTPClient = wsHTTPClient
 		svc.openaiWSPassthroughDialer = newOpenAIWSClientDialerWithHTTPClient(wsHTTPClient)
 	}
 	svc.logOpenAIWSModeBootstrap()
