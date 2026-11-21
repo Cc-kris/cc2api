@@ -50,8 +50,19 @@ func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, re
 	if s.cfg != nil {
 		keepalive = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
 	}
-	r := guardStreamFirstOutputWithKeepalive(ctx, resp, s.openAIFirstOutputTimeout(ctx), false, idle, keepalive, prefixHeartbeat(c, false))
+	// Keep the original bytes if a heartbeat already committed the writer.
+	r := guardStreamFirstOutputWithFailureReplay(ctx, resp, s.openAIFirstOutputTimeout(ctx), false, idle, keepalive, prefixHeartbeat(c, false),
+		func(event string, payload []byte) bool {
+			return event == "response.failed" && isOpenAIStreamAccountAccessState(account, payload)
+		})
 	if r.status == 0 {
+		if r.event == "response.failed" && !openAIUnarySSEAlreadyCommitted(c) {
+			requestID := resp.Header.Get("x-request-id")
+			if err := writeOpenAIResponseFailedRule(c, account, passthrough, requestID, r.payload, writeChatCompletionsError); err != nil {
+				return err
+			}
+			return s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, requestID, passthrough)
+		}
 		return r.err
 	}
 	if r.event == "response.failed" {

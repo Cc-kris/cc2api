@@ -152,7 +152,9 @@ func streamDataIsSemanticOutput(payload []byte, event string, anthropic bool) bo
 	}
 }
 
-func readStreamPrefix(body io.ReadCloser, anthropic bool) streamPrefixResult {
+type streamPrefixFailureReplay func(event string, payload []byte) bool
+
+func readStreamPrefix(body io.ReadCloser, anthropic bool, replayFailure streamPrefixFailureReplay) streamPrefixResult {
 	reader := bufio.NewReaderSize(body, 32<<10)
 	var prefix bytes.Buffer
 	var data []string
@@ -194,6 +196,11 @@ func readStreamPrefix(body io.ReadCloser, anthropic bool) streamPrefixResult {
 				kind = event
 			}
 			if kind == "error" || kind == "response.failed" {
+				if replayFailure != nil && replayFailure(kind, payload) {
+					r := replay()
+					r.event, r.payload = kind, payload
+					return r
+				}
 				if status := streamSemanticFailure(payload); status != 0 {
 					return streamPrefixResult{status: status, payload: payload, event: kind, reason: "upstream capacity or rate-limit failure before output"}
 				}
@@ -264,6 +271,10 @@ func guardStreamFirstOutput(ctx context.Context, resp *http.Response, timeout ti
 }
 
 func guardStreamFirstOutputWithKeepalive(ctx context.Context, resp *http.Response, timeout time.Duration, anthropic bool, idle, keepalive time.Duration, ping func() error) streamPrefixResult {
+	return guardStreamFirstOutputWithFailureReplay(ctx, resp, timeout, anthropic, idle, keepalive, ping, nil)
+}
+
+func guardStreamFirstOutputWithFailureReplay(ctx context.Context, resp *http.Response, timeout time.Duration, anthropic bool, idle, keepalive time.Duration, ping func() error, replayFailure streamPrefixFailureReplay) streamPrefixResult {
 	original := resp.Body
 	observed := &prefixActivityBody{ReadCloser: original}
 	observed.lastRead.Store(time.Now().UnixNano())
@@ -282,7 +293,7 @@ func guardStreamFirstOutputWithKeepalive(ctx context.Context, resp *http.Respons
 		defer idleTimer.Stop()
 	}
 	result := make(chan streamPrefixResult, 1)
-	go func() { result <- readStreamPrefix(observed, anthropic) }()
+	go func() { result <- readStreamPrefix(observed, anthropic, replayFailure) }()
 	var deadline <-chan time.Time
 	var timer *time.Timer
 	if timeout > 0 {

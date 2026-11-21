@@ -33,18 +33,30 @@ func hasOpenAIHTTPAccessStateCode(body []byte) bool {
 	return false
 }
 
-// handleOpenAIHTTPAccessState handles only HTTP error responses on the OpenAI
-// Responses forwarding path. In-stream terminals and the team-owned 402 path
-// have separate contracts. Upstream free text is never persisted here.
+func isOpenAIAccountAccessState(account *Account, body []byte) bool {
+	return account != nil && account.Platform == PlatformOpenAI && hasOpenAIHTTPAccessStateCode(body) &&
+		!isUserContentRejectionBody(body) && !isOpenAIContextWindowErrorLocal("", body)
+}
+
+func isOpenAIStreamAccountAccessState(account *Account, body []byte) bool {
+	return isOpenAIAccountAccessState(account, body) && streamSemanticFailure(body) == 0
+}
+
+// handleOpenAIHTTPAccessState handles HTTP error responses on the OpenAI
+// Responses forwarding path, except for the separate team-owned 402 contract.
 func (s *OpenAIGatewayService) handleOpenAIHTTPAccessState(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, body []byte, passthrough bool) error {
-	if account.Platform != PlatformOpenAI || !hasOpenAIHTTPAccessStateCode(body) ||
-		IsOpenAITeamWorkspaceDeactivated(resp.StatusCode, body) || isUserContentRejectionBody(body) ||
-		isOpenAIContextWindowErrorLocal("", body) {
+	if !isOpenAIAccountAccessState(account, body) || IsOpenAITeamWorkspaceDeactivated(resp.StatusCode, body) {
 		return nil
 	}
 	if openAIUnarySSEAlreadyCommitted(c) {
 		return fmt.Errorf("upstream access-state failure after response commitment: %d", resp.StatusCode)
 	}
+	return s.newOpenAIAccountAccessStateFailover(ctx, c, account, resp.StatusCode, resp.Header.Get("x-request-id"), passthrough)
+}
+
+// Callers must verify the structured code and downstream commitment before
+// applying account-wide state. Never persist or return the upstream free text.
+func (s *OpenAIGatewayService) newOpenAIAccountAccessStateFailover(ctx context.Context, c *gin.Context, account *Account, status int, requestID string, passthrough bool) *UpstreamFailoverError {
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	limit := s.rateLimitService
@@ -56,11 +68,11 @@ func (s *OpenAIGatewayService) handleOpenAIHTTPAccessState(ctx context.Context, 
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
-		UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
+		UpstreamStatusCode: status, UpstreamRequestID: requestID,
 		Passthrough: passthrough, Kind: "failover", Message: openAIHTTPAccessStateMessage,
 	})
 	return &UpstreamFailoverError{
-		StatusCode: resp.StatusCode,
+		StatusCode: status,
 		Scope:      GatewayFailureScopeAccount, Reason: openAIHTTPAccessStateReason,
 	}
 }

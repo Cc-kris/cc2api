@@ -5001,10 +5001,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						s.parseSSEUsageBytes(dataBytes, usage)
 						return resultWithUsage(), ruleErr
 					}
-				}
-				if !openAIStreamClientOutputStarted(c, clientOutputStarted) && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
-					return resultWithUsage(),
-						s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, dataBytes, failedMessage, resp.Header)
+					if isOpenAIStreamAccountAccessState(account, dataBytes) {
+						if !openAIUnarySSEAlreadyCommitted(c) {
+							return resultWithUsage(), s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, true)
+						}
+					} else if openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
+						return resultWithUsage(), s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, dataBytes, failedMessage, resp.Header)
+					}
 				}
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
@@ -6436,11 +6439,17 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 						streamFailoverErr = ruleErr
 						return
 					}
-				}
-				if !openAIStreamClientOutputStarted(c, clientOutputStarted) && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
-					sawFailedEvent = true
-					streamFailoverErr = s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, dataBytes, failedMessage, resp.Header)
-					return
+					if isOpenAIStreamAccountAccessState(account, dataBytes) {
+						if !openAIUnarySSEAlreadyCommitted(c) {
+							sawFailedEvent = true
+							streamFailoverErr = s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, false)
+							return
+						}
+					} else if openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
+						sawFailedEvent = true
+						streamFailoverErr = s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, dataBytes, failedMessage, resp.Header)
+						return
+					}
 				}
 				// 已开始输出后上游返回 response.failed：可重试类错误换号续写
 				if openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
