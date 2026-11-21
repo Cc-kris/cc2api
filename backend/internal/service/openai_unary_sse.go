@@ -15,19 +15,30 @@ type openAIUnarySSETerminal struct {
 	response []byte
 }
 
-// inspectOpenAIUnarySSE inspects the already bounded response body. A bare
-// error is provisional until a terminal response or [DONE] arrives. Downstream
-// reconstruction must not see queued events beyond the selected terminal.
+// inspectOpenAIUnarySSE looks for the last typed terminal before [DONE] in an
+// already bounded unary body. A bare error cannot supersede a typed terminal.
+// This does not change live streaming, which has to finish at the first
+// deliverable terminal rather than waiting for later data or EOF.
 func inspectOpenAIUnarySSE(body string) (string, openAIUnarySSETerminal) {
 	var parser openAICompatSSEFrameParser
 	var terminal, bare openAIUnarySSETerminal
-	var done bool
-	observe := func(data []byte, frameEvent string) {
-		if terminal.kind != "" || done {
-			return
+	var terminalID string
+	var frameStart, frameEnd, bodyStart, terminalEnd, doneEnd int
+	selectTerminal := func(next openAIUnarySSETerminal, id string, end int) {
+		// Do not reconstruct or account for output from a prior failed attempt
+		// or a different response. Keep deltas for repeated terminals of one ID.
+		if terminal.kind == "response.failed" || (terminalID != "" && id != "" && terminalID != id) {
+			bodyStart = terminalEnd
+			terminalID = ""
 		}
+		if id != "" {
+			terminalID = id
+		}
+		terminal, terminalEnd = next, end
+	}
+	observe := func(data []byte, frameEvent string, end int) {
 		if string(data) == "[DONE]" {
-			done = true
+			doneEnd = end
 			return
 		}
 		if !gjson.ValidBytes(data) {
@@ -43,42 +54,51 @@ func inspectOpenAIUnarySSE(body string) (string, openAIUnarySSETerminal) {
 				bare = openAIUnarySSETerminal{kind: event, payload: data}
 			}
 		case "response.failed":
-			terminal = openAIUnarySSETerminal{kind: event, payload: data}
+			selectTerminal(openAIUnarySSETerminal{kind: event, payload: data}, gjson.GetBytes(data, "response.id").String(), end)
 		case "response.completed", "response.done", "response.incomplete", "response.cancelled", "response.canceled":
 			if response := gjson.GetBytes(data, "response"); response.IsObject() {
-				terminal = openAIUnarySSETerminal{kind: event, response: []byte(response.Raw)}
+				selectTerminal(openAIUnarySSETerminal{kind: event, response: []byte(response.Raw)}, response.Get("id").String(), end)
 			}
 		}
 	}
 	observeFrame := func(frame openAICompatSSEFrame) {
 		data := strings.TrimSpace(frame.Data)
 		if data == "[DONE]" || gjson.Valid(data) {
-			observe([]byte(data), frame.EventType)
+			observe([]byte(data), frame.EventType, frameEnd)
 			return
 		}
 		// Some upstreams omit the blank separator between JSON data lines.
-		for _, line := range strings.Split(data, "\n") {
-			observe([]byte(strings.TrimSpace(line)), frame.EventType)
+		// Use wire offsets so even a joined frame cannot leak data after [DONE].
+		for remaining := body[frameStart:frameEnd]; remaining != "" && doneEnd == 0; {
+			line, rest, _ := strings.Cut(remaining, "\n")
+			remaining = rest
+			if data, ok := extractOpenAISSEDataLine(strings.TrimSuffix(line, "\r")); ok {
+				observe([]byte(strings.TrimSpace(data)), frame.EventType, frameEnd-len(remaining))
+			}
 		}
 	}
-	for remaining := body; remaining != ""; {
+	for remaining := body; remaining != "" && doneEnd == 0; {
 		line, rest, _ := strings.Cut(remaining, "\n")
 		remaining = rest
-		if frame, ok := parser.AddLine(strings.TrimSuffix(line, "\r")); ok {
+		frameEnd = len(body) - len(remaining)
+		line = strings.TrimSuffix(line, "\r")
+		if frame, ok := parser.AddLine(line); ok {
 			observeFrame(frame)
-			if terminal.kind != "" || done {
-				body = body[:len(body)-len(remaining)]
-				break
-			}
+		}
+		if line == "" {
+			frameStart = frameEnd
 		}
 	}
 	if frame, ok := parser.Finish(); ok {
 		observeFrame(frame)
 	}
-	if terminal.kind == "" {
-		terminal = bare
+	if terminal.kind != "" {
+		return body[bodyStart:terminalEnd], terminal
 	}
-	return body, terminal
+	if doneEnd != 0 {
+		body = body[:doneEnd]
+	}
+	return body, bare
 }
 
 func openAIUnarySSEAlreadyCommitted(c *gin.Context) bool {

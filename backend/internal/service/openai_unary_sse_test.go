@@ -37,8 +37,14 @@ func TestOpenAIUnarySSETerminalClassification(t *testing.T) {
 				{"bare generic conservative", "/v1/responses", bare, "protocol", false},
 				{"bare transient", "/v1/responses", transient, "failover", false},
 				{"failed uses full classifier", "/v1/responses", failed, "failover", false},
-				{"authoritative failed precedes completed", "/v1/responses", bare + failed + completed, "failover", false},
-				{"completed supersedes bare error and stops queued events", "/v1/responses", transient + completed + queued + failed, "completed", false},
+				{"later completion supersedes buffered failure without replaying abandoned output", "/v1/responses", bare + queued + failed + completed, "completed", false},
+				{"last typed failure before done wins", "/v1/responses", transient + completed + queued + failed + done, "failover", false},
+				{"completed supersedes bare error and stops trailers", "/v1/responses", transient + completed + done + queued + failed, "completed", false},
+				{"bare error cannot override typed terminal", "/v1/responses", completed + transient, "completed", false},
+				{"later completion uses fresh terminal usage", "/v1/responses", frame("response.completed", `{"type":"response.completed","response":{"id":"terminal","output":[],"usage":{"input_tokens":99,"output_tokens":77}}}`) + completed + queued, "completed", false},
+				{"queued output before the last terminal is retained", "/v1/responses", completed + queued + completed + done, "completed-queued", false},
+				{"different response does not inherit old output", "/v1/responses", queued + strings.ReplaceAll(completed, `"terminal"`, `"old"`) + completed, "completed", false},
+				{"unseparated done still cuts off queued trailers", "/v1/responses", strings.TrimSuffix(completed, "\r\n") + strings.TrimSuffix(done, "\n") + queued + failed, "completed", false},
 				{"done cuts off queued failure", "/v1/responses", done + failed, "done", false},
 				{"context window no switch", "/v1/responses", contextFailure, "context", false},
 				{"compact signal wins", "/v1/responses/compact", contextFailure, "compact", false},
@@ -98,10 +104,14 @@ func TestOpenAIUnarySSETerminalClassification(t *testing.T) {
 						require.Error(t, err)
 						require.Equal(t, http.StatusAccepted, rec.Code)
 						require.Equal(t, "existing body", rec.Body.String())
-					case "completed":
+					case "completed", "completed-queued":
 						require.NoError(t, err)
 						require.Equal(t, "terminal", gjson.Get(rec.Body.String(), "id").String())
-						require.Empty(t, gjson.Get(rec.Body.String(), "output").Array())
+						if tt.want == "completed-queued" {
+							require.Equal(t, "queued", gjson.Get(rec.Body.String(), "output.0.id").String())
+						} else {
+							require.Empty(t, gjson.Get(rec.Body.String(), "output").Array())
+						}
 						require.Equal(t, 5, usage.InputTokens)
 						require.Equal(t, 2, usage.OutputTokens)
 					case "done":
