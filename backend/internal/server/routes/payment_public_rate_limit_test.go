@@ -5,12 +5,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
-	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -48,9 +46,7 @@ func postPublicOrderVerify(router *gin.Engine, remoteAddr string) *httptest.Resp
 
 // V01-AC17
 func TestPublicOrderVerifyRateLimitedPerIP(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
+	rdb, fixture := newPaymentRateLimitRedis(t, false)
 
 	router := newPaymentRoutesTestRouter(rdb)
 
@@ -66,28 +62,22 @@ func TestPublicOrderVerifyRateLimitedPerIP(t *testing.T) {
 	// A different client IP has its own budget.
 	w = postPublicOrderVerify(router, "198.51.100.21:1234")
 	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, publicOrderVerifyRateLimit+2, fixture.evals)
 }
 
 // V01-AC18
 func TestPublicOrderVerifyRateLimitFailsOpenWhenRedisUnavailable(t *testing.T) {
-	rdb := redis.NewClient(&redis.Options{
-		Addr:         "127.0.0.1:1",
-		DialTimeout:  50 * time.Millisecond,
-		ReadTimeout:  50 * time.Millisecond,
-		WriteTimeout: 50 * time.Millisecond,
-	})
-	t.Cleanup(func() { _ = rdb.Close() })
-
+	rdb, fixture := newPaymentRateLimitRedis(t, true)
 	router := newPaymentRoutesTestRouter(rdb)
 	w := postPublicOrderVerify(router, "203.0.113.30:1234")
 	require.Equal(t, http.StatusBadRequest, w.Code, "users mid-payment must not be blocked by a Redis outage")
+	require.Positive(t, fixture.calls, "the route must attempt to enforce the limit")
+	require.Zero(t, fixture.evals)
 }
 
 // 签名的 resolve 接口不挂限流（PRD V01-R05 边界）。
 func TestPublicOrderResolveNotRateLimited(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
+	rdb, fixture := newPaymentRateLimitRedis(t, false)
 
 	router := newPaymentRoutesTestRouter(rdb)
 	for i := 1; i <= publicOrderVerifyRateLimit+5; i++ {
@@ -98,13 +88,12 @@ func TestPublicOrderResolveNotRateLimited(t *testing.T) {
 		router.ServeHTTP(w, req)
 		require.NotEqual(t, http.StatusTooManyRequests, w.Code, "request %d", i)
 	}
+	require.Zero(t, fixture.calls)
 }
 
 // V01-AC20：用户端 /payment/channels 已下线。
 func TestUserPaymentChannelsRouteRemoved(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
+	rdb, fixture := newPaymentRateLimitRedis(t, false)
 
 	router := newPaymentRoutesTestRouter(rdb)
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/payment/channels", nil)
@@ -115,4 +104,5 @@ func TestUserPaymentChannelsRouteRemoved(t *testing.T) {
 	for _, route := range router.Routes() {
 		require.NotEqual(t, "/api/v1/payment/channels", route.Path)
 	}
+	require.Zero(t, fixture.calls)
 }
