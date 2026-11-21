@@ -576,6 +576,7 @@ func (s *OpenAIGatewayService) IsOpenAITeamLinkedResolverEnabled(ctx context.Con
 }
 
 // NewOpenAIGatewayService creates a new OpenAIGatewayService
+// NewOpenAIGatewayService 使用默认的 WS 直连建连器（不注入 HTTP 客户端）。
 func NewOpenAIGatewayService(
 	accountRepo AccountRepository,
 	usageLogRepo UsageLogRepository,
@@ -599,6 +600,43 @@ func NewOpenAIGatewayService(
 	settingService *SettingService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	idempotencyRepo IdempotencyRepository,
+) *OpenAIGatewayService {
+	return NewOpenAIGatewayServiceWithWSHTTPClient(
+		accountRepo, usageLogRepo, usageBillingRepo, userRepo, userSubRepo, userGroupRateRepo,
+		cache, cfg, schedulerSnapshot, concurrencyService, billingService, rateLimitService,
+		billingCacheService, httpUpstream, deferredService, openAITokenProvider, resolver,
+		channelService, balanceNotifyService, settingService, userPlatformQuotaRepo, idempotencyRepo,
+		nil,
+	)
+}
+
+// NewOpenAIGatewayServiceWithWSHTTPClient 与 NewOpenAIGatewayService 相同，但允许为直连
+// WebSocket 上游建连注入 *http.Client（例如测试用的内存传输）。wsHTTPClient 为 nil 时等同默认行为。
+// 有代理的账号仍使用代理专用客户端，不受该参数影响。
+func NewOpenAIGatewayServiceWithWSHTTPClient(
+	accountRepo AccountRepository,
+	usageLogRepo UsageLogRepository,
+	usageBillingRepo UsageBillingRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	cache GatewayCache,
+	cfg *config.Config,
+	schedulerSnapshot *SchedulerSnapshotService,
+	concurrencyService *ConcurrencyService,
+	billingService *BillingService,
+	rateLimitService *RateLimitService,
+	billingCacheService *BillingCacheService,
+	httpUpstream HTTPUpstream,
+	deferredService *DeferredService,
+	openAITokenProvider *OpenAITokenProvider,
+	resolver *ModelPricingResolver,
+	channelService *ChannelService,
+	balanceNotifyService *BalanceNotifyService,
+	settingService *SettingService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	idempotencyRepo IdempotencyRepository,
+	wsHTTPClient *http.Client,
 ) *OpenAIGatewayService {
 	// enforceCodexIdentityHeaders 是 HTTP / 透传 / WS / 探针等出站路径共用的纯函数收口点，
 	// 拿不到配置，故在此发布进程级开关快照。配置取反义，零值即「强制统一出口开启」。
@@ -646,6 +684,9 @@ func NewOpenAIGatewayService(
 	}
 	if openAITokenProvider != nil {
 		openAITokenProvider.SetAccountRuntimeBlocker(svc)
+	}
+	if wsHTTPClient != nil {
+		svc.openaiWSPassthroughDialer = newOpenAIWSClientDialerWithHTTPClient(wsHTTPClient)
 	}
 	svc.logOpenAIWSModeBootstrap()
 	return svc

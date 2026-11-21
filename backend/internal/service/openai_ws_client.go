@@ -55,11 +55,20 @@ func newDefaultOpenAIWSClientDialer() openAIWSClientDialer {
 	}
 }
 
+func newOpenAIWSClientDialerWithHTTPClient(httpClient *http.Client) openAIWSClientDialer {
+	return &coderOpenAIWSClientDialer{
+		proxyClients: make(map[string]*openAIWSProxyClientEntry),
+		httpClient:   httpClient,
+	}
+}
+
 type coderOpenAIWSClientDialer struct {
 	proxyMu      sync.Mutex
 	proxyClients map[string]*openAIWSProxyClientEntry
 	proxyHits    atomic.Int64
 	proxyMisses  atomic.Int64
+	// httpClient 为 nil 时保持默认行为；非 nil 时仅用于直连（无代理）建连。
+	httpClient *http.Client
 }
 
 type openAIWSProxyClientEntry struct {
@@ -88,6 +97,8 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			return nil, 0, nil, err
 		}
 		opts.HTTPClient = proxyClient
+	} else if d.httpClient != nil {
+		opts.HTTPClient = d.httpClient
 	}
 
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)

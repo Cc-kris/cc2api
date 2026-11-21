@@ -2973,7 +2973,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	upstreamErrCh := make(chan error, 1)
 	var upstreamHTTPHits int32
 	var upstreamWSHits int32
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isOpenAIWSUpgradeRequest(r) {
 			atomic.AddInt32(&upstreamHTTPHits, 1)
 			payload, readErr := io.ReadAll(r.Body)
@@ -3142,7 +3142,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	}
 
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gatewaySvc := service.NewOpenAIGatewayService(
+	gatewaySvc := service.NewOpenAIGatewayServiceWithWSHTTPClient(
 		accountRepo,
 		usageRepo,
 		nil,
@@ -3156,7 +3156,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		service.NewBillingService(cfg, nil),
 		nil,
 		billingCacheSvc,
-		repository.NewHTTPUpstream(cfg),
+		&openAIWSInMemoryHTTPUpstream{client: upstreamServer.Client},
 		&service.DeferredService{},
 		nil,
 		nil,
@@ -3165,6 +3165,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		nil,
 		nil, // userPlatformQuotaRepo
 		nil, // idempotencyRepo
+		upstreamServer.Client,
 	)
 
 	cache := &concurrencyCacheMock{
@@ -3201,7 +3202,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	handlerServer := httptest.NewServer(router)
+	handlerServer := newInMemoryHTTPServerHandle(t, router)
 	defer handlerServer.Close()
 
 	headers := http.Header{}
@@ -3212,7 +3213,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	clientConn, _, err := coderws.Dial(
 		dialCtx,
 		"ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{HTTPHeader: headers, CompressionMode: coderws.CompressionContextTakeover},
+		&coderws.DialOptions{HTTPHeader: headers, HTTPClient: handlerServer.Client, CompressionMode: coderws.CompressionContextTakeover},
 	)
 	cancelDial()
 	require.NoError(t, err)
@@ -3323,6 +3324,20 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		upstreamHTTPHits:      atomic.LoadInt32(&upstreamHTTPHits),
 		upstreamWSHits:        atomic.LoadInt32(&upstreamWSHits),
 	}
+}
+
+// openAIWSInMemoryHTTPUpstream sends upstream HTTP requests through a per-instance
+// in-memory client (net.Pipe), so no TCP socket or http.DefaultTransport is used.
+type openAIWSInMemoryHTTPUpstream struct {
+	client *http.Client
+}
+
+func (u *openAIWSInMemoryHTTPUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.client.Do(req)
+}
+
+func (u *openAIWSInMemoryHTTPUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.client.Do(req)
 }
 
 func testStringPtr(v string) *string {
