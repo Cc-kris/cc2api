@@ -357,23 +357,22 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	// Accumulate the final Anthropic response from streaming events
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
+	toolInputs := make(bufferedAnthropicToolInputs)
 
 	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "event: ") {
+		eventType, ok := extractOpenAISSEEventLine(scanner.Text())
+		if !ok {
 			continue
 		}
-		eventType := strings.TrimPrefix(line, "event: ")
 
 		// Read the data line
 		if !scanner.Scan() {
 			break
 		}
-		dataLine := scanner.Text()
-		if !strings.HasPrefix(dataLine, "data: ") {
+		payload, ok := extractOpenAISSEDataLine(scanner.Text())
+		if !ok {
 			continue
 		}
-		payload := dataLine[6:]
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
@@ -388,6 +387,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		// message_start carries the initial response structure
 		if event.Type == "message_start" && event.Message != nil {
 			finalResp = event.Message
+			clear(toolInputs)
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 
@@ -414,7 +414,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 				case "thinking_delta":
 					finalResp.Content[idx].Thinking += event.Delta.Thinking
 				case "input_json_delta":
-					finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
+					toolInputs.add(idx, &finalResp.Content[idx].Input, event.Delta.PartialJSON)
 				}
 			}
 		}
@@ -694,12 +694,21 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	return finalizeStream()
 }
 
-// appendRawJSON appends a JSON fragment string to existing raw JSON.
-func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
-	if len(existing) == 0 {
-		return json.RawMessage(fragment)
+// bufferedAnthropicToolInputs tracks which content blocks have started
+// receiving streamed tool input instead of using the input from block start.
+type bufferedAnthropicToolInputs map[int]struct{}
+
+func (inputs bufferedAnthropicToolInputs) add(index int, input *json.RawMessage, fragment string) {
+	if fragment == "" {
+		return
 	}
-	return json.RawMessage(string(existing) + fragment)
+	if _, started := inputs[index]; !started {
+		// As in the streaming converter, the first non-empty delta replaces
+		// the initial input (normally {}). Without any such delta, keep it.
+		*input = nil
+		inputs[index] = struct{}{}
+	}
+	*input = append(*input, fragment...)
 }
 
 // writeResponsesError writes an error response in OpenAI Responses API format.
