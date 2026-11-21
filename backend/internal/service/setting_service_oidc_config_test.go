@@ -51,26 +51,38 @@ func (s *settingOIDCRepoStub) Delete(ctx context.Context, key string) error {
 	panic("unexpected Delete call")
 }
 
+type oidcDiscoveryFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f oidcDiscoveryFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestGetOIDCConnectOAuthConfig_ResolvesEndpointsFromIssuerDiscovery(t *testing.T) {
 	var discoveryHits int
-	var baseURL string
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/issuer/.well-known/openid-configuration" {
-			http.NotFound(w, r)
-			return
+	const baseURL = "https://oidc-discovery.invalid"
+	transport := oidcDiscoveryFixtureTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		if r.Method != http.MethodGet || r.URL.String() != baseURL+"/issuer/.well-known/openid-configuration" || r.Header.Get("Accept") != "application/json" {
+			return nil, fmt.Errorf("unexpected fixture discovery request: %s %s", r.Method, r.URL.Redacted())
+		}
+		if err := r.Context().Err(); err != nil {
+			return nil, err
 		}
 		discoveryHits++
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(rec, `{
 			"authorization_endpoint":"%s/issuer/protocol/openid-connect/auth",
 			"token_endpoint":"%s/issuer/protocol/openid-connect/token",
 			"userinfo_endpoint":"%s/issuer/protocol/openid-connect/userinfo",
 			"jwks_uri":"%s/issuer/protocol/openid-connect/certs"
 		}`, baseURL, baseURL, baseURL, baseURL)
-	}))
-	defer srv.Close()
-	baseURL = srv.URL
+		resp := rec.Result()
+		resp.Request = r
+		return resp, nil
+	})
 
 	cfg := &config.Config{
 		OIDC: config.OIDCConnectConfig{
@@ -78,7 +90,7 @@ func TestGetOIDCConnectOAuthConfig_ResolvesEndpointsFromIssuerDiscovery(t *testi
 			ProviderName:        "OIDC",
 			ClientID:            "oidc-client",
 			ClientSecret:        "oidc-secret",
-			IssuerURL:           srv.URL + "/issuer",
+			IssuerURL:           baseURL + "/issuer",
 			RedirectURL:         "https://example.com/api/v1/auth/oauth/oidc/callback",
 			FrontendRedirectURL: "/auth/oidc/callback",
 			Scopes:              "openid email profile",
@@ -91,15 +103,16 @@ func TestGetOIDCConnectOAuthConfig_ResolvesEndpointsFromIssuerDiscovery(t *testi
 
 	repo := &settingOIDCRepoStub{values: map[string]string{}}
 	svc := NewSettingService(repo, cfg)
+	svc.oidcDiscoveryTransport = transport
 
 	got, err := svc.GetOIDCConnectOAuthConfig(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, 1, discoveryHits)
-	require.Equal(t, srv.URL+"/issuer/.well-known/openid-configuration", got.DiscoveryURL)
-	require.Equal(t, srv.URL+"/issuer/protocol/openid-connect/auth", got.AuthorizeURL)
-	require.Equal(t, srv.URL+"/issuer/protocol/openid-connect/token", got.TokenURL)
-	require.Equal(t, srv.URL+"/issuer/protocol/openid-connect/userinfo", got.UserInfoURL)
-	require.Equal(t, srv.URL+"/issuer/protocol/openid-connect/certs", got.JWKSURL)
+	require.Equal(t, baseURL+"/issuer/.well-known/openid-configuration", got.DiscoveryURL)
+	require.Equal(t, baseURL+"/issuer/protocol/openid-connect/auth", got.AuthorizeURL)
+	require.Equal(t, baseURL+"/issuer/protocol/openid-connect/token", got.TokenURL)
+	require.Equal(t, baseURL+"/issuer/protocol/openid-connect/userinfo", got.UserInfoURL)
+	require.Equal(t, baseURL+"/issuer/protocol/openid-connect/certs", got.JWKSURL)
 }
 
 func TestSettingService_ParseSettings_PreservesOptionalOIDCCompatibilityFlags(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -187,8 +188,9 @@ type SettingService struct {
 	proxyRepo                      ProxyRepository // for resolving websearch provider proxy URLs
 	cfg                            *config.Config
 	secretEncryptor                SecretEncryptor
-	onUpdate                       func() // Callback when settings are updated (for cache invalidation)
-	version                        string // Application version
+	oidcDiscoveryTransport         http.RoundTripper // optional per-instance transport
+	onUpdate                       func()            // Callback when settings are updated (for cache invalidation)
+	version                        string            // Application version
 	webSearchManagerBuilder        WebSearchManagerBuilder
 	antigravityUAVersionCache      atomic.Value // *cachedAntigravityUserAgentVersion
 	antigravityUAVersionSF         singleflight.Group
@@ -4854,7 +4856,7 @@ func (s *SettingService) GetOIDCConnectOAuthConfig(ctx context.Context) (config.
 		strings.TrimSpace(effective.TokenURL) == "" ||
 		(effective.ValidateIDToken && strings.TrimSpace(effective.JWKSURL) == "")
 	if needsDiscovery && discoveryURL != "" {
-		metadata, resolveErr := oidcResolveProviderMetadata(ctx, discoveryURL)
+		metadata, resolveErr := s.oidcResolveProviderMetadata(ctx, discoveryURL)
 		if resolveErr != nil {
 			return config.OIDCConnectConfig{}, infraerrors.InternalServer("OAUTH_CONFIG_INVALID", "oauth discovery resolve failed").WithCause(resolveErr)
 		}
@@ -4947,18 +4949,17 @@ func oidcDefaultDiscoveryURL(issuerURL string) string {
 	return strings.TrimRight(issuerURL, "/") + "/.well-known/openid-configuration"
 }
 
-func oidcResolveProviderMetadata(ctx context.Context, discoveryURL string) (*oidcProviderMetadata, error) {
+func (s *SettingService) oidcResolveProviderMetadata(ctx context.Context, discoveryURL string) (*oidcProviderMetadata, error) {
 	discoveryURL = strings.TrimSpace(discoveryURL)
 	if discoveryURL == "" {
 		return nil, fmt.Errorf("discovery url is empty")
 	}
 
-	resp, err := req.C().
-		SetTimeout(15*time.Second).
-		R().
-		SetContext(ctx).
-		SetHeader("Accept", "application/json").
-		Get(discoveryURL)
+	client := req.C().SetTimeout(15 * time.Second)
+	if s.oidcDiscoveryTransport != nil {
+		client.GetClient().Transport = s.oidcDiscoveryTransport
+	}
+	resp, err := client.R().SetContext(ctx).SetHeader("Accept", "application/json").Get(discoveryURL)
 	if err != nil {
 		return nil, fmt.Errorf("request discovery document: %w", err)
 	}
