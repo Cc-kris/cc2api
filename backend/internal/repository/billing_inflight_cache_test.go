@@ -10,16 +10,19 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/billingredisfixture"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
+var inflightFixtureScripts = []*redis.Script{
+	reserveInflightBalanceScript, renewInflightBalanceScript, releaseInflightBalanceScript, deductBalanceScript,
+}
+
 func newInflightTestEnv(t *testing.T, enabled bool, ttlSeconds int) (*miniredis.Miniredis, *billingCache, *service.BillingCacheService) {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
+	fixture, rdb := billingredisfixture.New(t, billingredisfixture.Options{Scripts: inflightFixtureScripts})
 	cache := &billingCache{rdb: rdb}
 	cfg := &config.Config{}
 	cfg.Billing.InflightReservation = config.InflightReservationConfig{
@@ -29,7 +32,7 @@ func newInflightTestEnv(t *testing.T, enabled bool, ttlSeconds int) (*miniredis.
 	}
 	svc := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(svc.Stop)
-	return mr, cache, svc
+	return fixture.Keyspace(), cache, svc
 }
 
 func inflightCount(t *testing.T, cache *billingCache, userID int64) int64 {
@@ -106,7 +109,7 @@ func TestInflightReservation_FirstRequestAlwaysAdmitted(t *testing.T) {
 }
 
 func TestInflightReservation_TTLExpiryFreesLeakedReservation(t *testing.T) {
-	_, cache, svc := newInflightTestEnv(t, true, 1)
+	data, cache, svc := newInflightTestEnv(t, true, 1)
 	ctx := context.Background()
 	user := &service.User{ID: 9}
 	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 1.0))
@@ -116,7 +119,12 @@ func TestInflightReservation_TTLExpiryFreesLeakedReservation(t *testing.T) {
 	_, err = svc.ReserveInflightBalance(ctx, user, nil, nil, 0.8)
 	require.ErrorIs(t, err, service.ErrInsufficientBalance)
 
-	time.Sleep(1100 * time.Millisecond)
+	zkey, hkey := billingInflightKeys(user.ID)
+	require.Equal(t, time.Second, data.TTL(zkey))
+	require.Equal(t, time.Second, data.TTL(hkey))
+	data.FastForward(time.Second)
+	require.False(t, data.Exists(zkey))
+	require.False(t, data.Exists(hkey))
 	release, err := svc.ReserveInflightBalance(ctx, user, nil, nil, 0.8)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), inflightCount(t, cache, user.ID))
@@ -175,16 +183,11 @@ func (d *downReserveCache) ReleaseInflightBalance(ctx context.Context, userID in
 }
 
 func TestInflightReservation_RedisDownFailsOpen(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
+	_, rdb := billingredisfixture.New(t, billingredisfixture.Options{})
 	up := &billingCache{rdb: rdb}
 	require.NoError(t, up.SetUserBalance(context.Background(), 5, 0.01))
 
-	downMR := miniredis.RunT(t)
-	downRDB := redis.NewClient(&redis.Options{Addr: downMR.Addr(), MaxRetries: -1, DialTimeout: 100 * time.Millisecond})
-	t.Cleanup(func() { _ = downRDB.Close() })
-	downMR.Close()
+	down, downRDB := billingredisfixture.New(t, billingredisfixture.Options{Unavailable: true})
 
 	cfg := &config.Config{}
 	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
@@ -197,17 +200,18 @@ func TestInflightReservation_RedisDownFailsOpen(t *testing.T) {
 		require.NoError(t, err)
 		release()
 	}
+	require.Equal(t, 3, down.FailedAttempts(), "fail-open must follow an attempted Redis operation each time")
 }
 
 func TestInflightReservation_ScriptErrorSurfaces(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
-	cache := &billingCache{rdb: rdb}
-	mr.Close()
-	_, _, err := cache.ReserveInflightBalance(context.Background(), 1, "r", 1, 1, time.Second)
-	require.Error(t, err)
-	require.False(t, errors.Is(err, context.Canceled))
-	_ = rdb.Close()
+	fixture, rdb := billingredisfixture.New(t, billingredisfixture.Options{Scripts: inflightFixtureScripts, AllowWrongType: true})
+	data, cache := fixture.Keyspace(), &billingCache{rdb: rdb}
+	zkey, hkey := billingInflightKeys(1)
+	require.NoError(t, data.Set(zkey, "not a sorted set"))
+	allowed, _, err := cache.ReserveInflightBalance(context.Background(), 1, "r", 1, 1, time.Second)
+	require.ErrorIs(t, err, miniredis.ErrWrongType)
+	require.False(t, allowed)
+	require.False(t, data.Exists(hkey), "a script error before admission must not write a reservation")
 }
 
 // 回归：原实现在 handler 返回时即释放预留，而计费（RecordUsage → 余额缓存扣减）是异步的，
@@ -255,6 +259,8 @@ func TestInflightReservation_RenewalKeepsStreamingReservationAlive(t *testing.T)
 
 	res, err := svc.ReserveInflight(ctx, user, nil, nil, 0.8)
 	require.NoError(t, err)
+	require.NotNil(t, res)
+	t.Cleanup(res.HandlerDone)
 	time.Sleep(2500 * time.Millisecond) // streaming well past the 1s TTL
 	_, err = svc.ReserveInflight(ctx, user, nil, nil, 0.8)
 	require.ErrorIs(t, err, service.ErrInsufficientBalance, "renewed reservation must still count")
@@ -268,22 +274,69 @@ func TestInflightReservation_RenewalKeepsStreamingReservationAlive(t *testing.T)
 	require.False(t, ok, "renew must not resurrect a released reservation")
 }
 
+func TestInflightReservation_RenewExtendsOnlyShorterKeyTTL(t *testing.T) {
+	data, cache, _ := newInflightTestEnv(t, true, 60)
+	ctx := context.Background()
+	const userID = 84
+	zkey, hkey := billingInflightKeys(userID)
+	allowed, _, err := cache.ReserveInflightBalance(ctx, userID, "live", 0.5, 1, time.Minute)
+	require.NoError(t, err)
+	require.True(t, allowed)
+
+	for _, keys := range [][2]string{{zkey, hkey}, {hkey, zkey}} {
+		data.SetTTL(keys[0], time.Second)
+		data.SetTTL(keys[1], 2*time.Minute)
+		ok, err := cache.RenewInflightBalance(ctx, userID, "live", time.Minute)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, time.Minute, data.TTL(keys[0]))
+		require.Equal(t, 2*time.Minute, data.TTL(keys[1]))
+	}
+}
+
 func TestInflightReservation_RenewDoesNotResurrectExpiredMember(t *testing.T) {
-	_, cache, _ := newInflightTestEnv(t, true, 60)
+	data, cache, _ := newInflightTestEnv(t, true, 60)
 	ctx := context.Background()
 	userID := int64(79)
 	zkey, hkey := billingInflightKeys(userID)
 	// 已过期但尚未被惰性清理的成员（score 在过去）。
-	require.NoError(t, cache.rdb.ZAdd(ctx, zkey, redis.Z{Score: float64(time.Now().UnixMilli() - 1000), Member: "stale"}).Err())
-	require.NoError(t, cache.rdb.HSet(ctx, hkey, "stale", "0.5").Err())
+	added, err := data.ZAdd(zkey, float64(time.Now().UnixMilli()-1000), "stale")
+	require.NoError(t, err)
+	require.True(t, added)
+	data.HSet(hkey, "stale", "0.5")
 
 	ok, err := cache.RenewInflightBalance(ctx, userID, "stale", time.Minute)
 	require.NoError(t, err)
 	require.False(t, ok, "renew must not resurrect an expired member")
 	require.Equal(t, int64(0), inflightCount(t, cache, userID))
-	exists, err := cache.rdb.HExists(ctx, hkey, "stale").Result()
+	require.False(t, data.Exists(hkey))
+}
+
+func TestInflightReservation_ReservePrunesExpiredMembersWithoutDroppingLiveHold(t *testing.T) {
+	data, cache, _ := newInflightTestEnv(t, true, 60)
+	ctx := context.Background()
+	userID := int64(83)
+	zkey, hkey := billingInflightKeys(userID)
+	now := time.Now()
+	for _, member := range []string{"stale1", "stale2"} {
+		added, err := data.ZAdd(zkey, float64(now.Add(-time.Minute).UnixMilli()), member)
+		require.NoError(t, err)
+		require.True(t, added)
+		data.HSet(hkey, member, "0.5")
+	}
+	added, err := data.ZAdd(zkey, float64(now.Add(time.Minute).UnixMilli()), "live")
 	require.NoError(t, err)
-	require.False(t, exists)
+	require.True(t, added)
+	data.HSet(hkey, "live", "0.4")
+
+	allowed, sum, err := cache.ReserveInflightBalanceCovered(ctx, userID, "new", 0.5, 1, time.Minute)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	require.InDelta(t, 0.4, sum, 1e-9)
+	require.Equal(t, int64(2), inflightCount(t, cache, userID))
+	fields, err := data.HKeys(hkey)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"live", "new"}, fields)
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +384,9 @@ func TestInflightReservation_FixedChargeConcurrentAtomic(t *testing.T) {
 			<-start
 			res, err := svc.ReserveFixedCharge(ctx, user, nil, nil, 0.025)
 			if err != nil {
-				require.ErrorIs(t, err, service.ErrInsufficientBalance)
+				if !errors.Is(err, service.ErrInsufficientBalance) {
+					t.Errorf("unexpected error: %v", err)
+				}
 				rejected.Add(1)
 				return
 			}

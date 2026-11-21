@@ -17,7 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/alicebob/miniredis/v2"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/billingredisfixture"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
@@ -95,7 +95,7 @@ func TestReserveInflightBalance_SkipsWhenDisabledOrSubscription(t *testing.T) {
 
 // AC34（无定价）：默认放行不预占；fail_closed_on_unpriced=true 时拒绝（余额不足错误）。
 func TestReserveInflightBalance_UnpricedFailOpenByDefaultFailClosedOptIn(t *testing.T) {
-	_, _, billing := newHandlerRedisBillingCache(t, 10, nil)
+	_, billing := newHandlerRedisBillingCache(t, 10, nil)
 	apiKey := &service.APIKey{User: &service.User{ID: 1}}
 	est := &countingEstimator{priced: false}
 
@@ -103,13 +103,13 @@ func TestReserveInflightBalance_UnpricedFailOpenByDefaultFailClosedOptIn(t *test
 	require.NoError(t, err)
 	done()
 
-	_, _, billing = newHandlerRedisBillingCache(t, 10, func(c *config.InflightReservationConfig) { c.FailClosedOnUnpriced = true })
+	_, billing = newHandlerRedisBillingCache(t, 10, func(c *config.InflightReservationConfig) { c.FailClosedOnUnpriced = true })
 	_, err = reserveInflightBalance(newInflightTestGinContext(), billing, est, apiKey, nil, tokenInflightEstimate("unknown", nil, ""))
 	require.ErrorIs(t, err, service.ErrInsufficientBalance)
 }
 
 func TestReserveInflightBalance_DoesNotReserveTwiceOnSameRequest(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 10, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 10, nil)
 	apiKey := &service.APIKey{User: &service.User{ID: 4}}
 	c := newInflightTestGinContext()
 	done1, err := reserveInflightBalance(c, billing, &countingEstimator{cost: 0.5, priced: true}, apiKey, nil, tokenInflightEstimate("m", nil, ""))
@@ -123,7 +123,7 @@ func TestReserveInflightBalance_DoesNotReserveTwiceOnSameRequest(t *testing.T) {
 }
 
 func TestWrapUsageRecordTaskInflight_HandsReservationToBillingTask(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 1, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 1, nil)
 	apiKey := &service.APIKey{User: &service.User{ID: 5}}
 
 	c := newInflightTestGinContext()
@@ -153,7 +153,7 @@ func TestWrapUsageRecordTaskInflight_HandsReservationToBillingTask(t *testing.T)
 
 // 池停止 / 溢出丢弃时 submitUsageRecordTask 立即归还引用。
 func TestSubmitUsageRecordTask_DroppedTaskReleasesReservation(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 1, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 1, nil)
 	apiKey := &service.APIKey{User: &service.User{ID: 6}}
 	pool := service.NewUsageRecordWorkerPoolWithOptions(service.UsageRecordWorkerPoolOptions{
 		WorkerCount: 1, QueueSize: 1, TaskTimeout: time.Second, OverflowPolicy: config.UsageRecordOverflowPolicyDrop,
@@ -233,11 +233,9 @@ func (c *countingInflightCache) zcard(t *testing.T, userID int64) int64 {
 	return n
 }
 
-func newHandlerRedisBillingCache(t *testing.T, balance float64, mutate func(*config.InflightReservationConfig)) (*miniredis.Miniredis, *countingInflightCache, *service.BillingCacheService) {
+func newHandlerRedisBillingCache(t *testing.T, balance float64, mutate func(*config.InflightReservationConfig)) (*countingInflightCache, *service.BillingCacheService) {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
+	_, rdb := billingredisfixture.New(t, billingredisfixture.Options{})
 	cache := &countingInflightCache{BillingCache: repository.NewBillingCache(rdb), rdb: rdb}
 	cfg := &config.Config{}
 	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60, DefaultMaxTokens: 8192, MaxOutputTokens: 128000, MaxInputTokens: 200000}
@@ -249,7 +247,7 @@ func newHandlerRedisBillingCache(t *testing.T, balance float64, mutate func(*con
 	for _, uid := range []int64{1, 4, 5, 6, 38, 9001} {
 		require.NoError(t, cache.SetUserBalance(context.Background(), uid, balance))
 	}
-	return mr, cache, billing
+	return cache, billing
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +255,7 @@ func newHandlerRedisBillingCache(t *testing.T, balance float64, mutate func(*con
 // ---------------------------------------------------------------------------
 
 func TestGatewayHandlerMessages_StreamContinuationHoldsSingleReservation(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 10, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 10, nil)
 	accountA := newStreamBillingAccount(251, 0, 1)
 	accountB := newStreamBillingAccount(252, 0, 2)
 	h := newStreamBillingHarnessWithBillingCache(t, true, []*service.Account{accountA, accountB}, map[int64][]streamBillingUpstreamStep{
@@ -283,7 +281,7 @@ func TestGatewayHandlerMessages_StreamContinuationHoldsSingleReservation(t *test
 
 // 续写耗尽（W1 T04：按最后观测尝试收费）同样在计费后释放。
 func TestGatewayHandlerMessages_StreamContinuationExhaustedReleasesAfterBilling(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 10, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 10, nil)
 	failBody := `{"type":"error","error":{"type":"api_error","message":"upstream boom"}}`
 	h := newStreamBillingHarnessWithBillingCache(t, true, []*service.Account{newStreamBillingAccount(351, 0, 1), newStreamBillingAccount(352, 0, 2)}, map[int64][]streamBillingUpstreamStep{
 		351: {{body: continuationInterruptedAttemptSSE(), readErr: io.ErrUnexpectedEOF}},
@@ -303,7 +301,7 @@ func TestGatewayHandlerMessages_StreamContinuationExhaustedReleasesAfterBilling(
 
 // 没有任何计费的失败路径（耗尽且未输出）在 handler 返回时立即释放，不等 TTL。
 func TestGatewayHandlerMessages_UnbilledFailureReleasesImmediately(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 10, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 10, nil)
 	failBody := `{"type":"error","error":{"type":"api_error","message":"upstream boom"}}`
 	h := newStreamBillingHarnessWithBillingCache(t, true, []*service.Account{newStreamBillingAccount(451, 0, 1), newStreamBillingAccount(452, 0, 2)}, map[int64][]streamBillingUpstreamStep{
 		451: {{status: 500, body: failBody}},
@@ -320,7 +318,7 @@ func TestGatewayHandlerMessages_UnbilledFailureReleasesImmediately(t *testing.T)
 
 // 已有在途预占占满余额时，新请求在 Messages 入口被拒绝（余额不足），不残留预占。
 func TestGatewayHandlerMessages_RejectsWhenInflightExceedsBalance(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 0.01, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 0.01, nil)
 	h := newStreamBillingHarnessWithBillingCache(t, true, []*service.Account{newStreamBillingAccount(551, 0, 1)}, map[int64][]streamBillingUpstreamStep{
 		551: {{body: continuationCompletedAttemptSSE()}},
 	}, billing)
@@ -375,7 +373,7 @@ func serveXSearch(h *OpenAIGatewayHandler, userID int64) *httptest.ResponseRecor
 }
 
 func TestXSearch_InflightFixedChargeRejectsSecondConcurrentRequest(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 0.03, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 0.03, nil)
 	h := newXSearchInflightHandler(t, billing)
 
 	// 第一个 x_search 请求正在途（0.025）。
@@ -390,7 +388,7 @@ func TestXSearch_InflightFixedChargeRejectsSecondConcurrentRequest(t *testing.T)
 }
 
 func TestXSearch_ZeroBalanceRejectedByBillingEligibility(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 0, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 0, nil)
 	h := newXSearchInflightHandler(t, billing)
 	rec := serveXSearch(h, 38)
 	require.Equal(t, http.StatusForbidden, rec.Code)
@@ -400,7 +398,7 @@ func TestXSearch_ZeroBalanceRejectedByBillingEligibility(t *testing.T) {
 
 // 并发：两个 x_search 同时进入只放行一个（准入层，真实 Lua）。
 func TestXSearch_FixedChargeConcurrentAdmission(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 0.03, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 0.03, nil)
 	var wg sync.WaitGroup
 	var admitted, rejected atomic.Int32
 	start := make(chan struct{})
@@ -433,7 +431,7 @@ func TestXSearch_FixedChargeConcurrentAdmission(t *testing.T) {
 
 // Seedance 视频创建：余额 0 在 handler 准入被拒绝（不依赖认证缓存）。
 func TestSeedaceVideoCreate_ZeroBalanceRejected(t *testing.T) {
-	_, counting, billing := newHandlerRedisBillingCache(t, 0, nil)
+	counting, billing := newHandlerRedisBillingCache(t, 0, nil)
 	svc := service.NewSeedaceVideoService(nil, nil, nil, nil, nil, nil, nil, nil, nil, billing, nil, nil, nil, nil, &config.Config{})
 	h := NewSeedaceVideoHandler(svc)
 	gin.SetMode(gin.TestMode)
