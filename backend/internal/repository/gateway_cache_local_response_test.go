@@ -2,7 +2,12 @@ package repository
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -10,13 +15,259 @@ import (
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/size"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
+// localResponseCacheRedis provides only the Redis primitives used by the
+// local-response tests. Cache selection and eviction remain in gatewayCache.
+// SCAN is limited to one page; fixtures fail rather than truncate larger scans.
+type localResponseCacheRedis struct {
+	t  *testing.T
+	db *miniredis.Miniredis
+}
+
+func newLocalResponseCacheRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
+	t.Helper()
+	hook := &localResponseCacheRedis{t: t, db: miniredis.NewMiniRedis()}
+	client := redis.NewClient(&redis.Options{Addr: "local-response-cache.invalid:6379", MaxRetries: -1})
+	client.AddHook(hook)
+	t.Cleanup(func() { _ = client.Close() })
+	return hook.db, client
+}
+
+func (h *localResponseCacheRedis) DialHook(redis.DialHook) redis.DialHook {
+	return func(context.Context, string, string) (net.Conn, error) {
+		h.t.Error("local cache fixture refuses to dial")
+		return nil, errors.New("local cache fixture refuses to dial")
+	}
+}
+
+func (h *localResponseCacheRedis) ProcessHook(redis.ProcessHook) redis.ProcessHook {
+	return h.process
+}
+
+func (h *localResponseCacheRedis) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		var firstErr error
+		for _, cmd := range cmds {
+			err := h.process(ctx, cmd)
+			cmd.SetErr(err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
+}
+
+func (h *localResponseCacheRedis) process(ctx context.Context, cmd redis.Cmder) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := h.apply(cmd)
+	if err != nil && !errors.Is(err, redis.Nil) {
+		// Some cache operations ignore Redis errors. Unsupported fixture paths
+		// must still fail the test rather than silently changing its meaning.
+		h.t.Errorf("local cache fixture command %s: %v", cmd.Name(), err)
+	}
+	return err
+}
+
+func (h *localResponseCacheRedis) apply(cmd redis.Cmder) error {
+	a := cmd.Args()
+	if len(a) < 2 {
+		return errors.New("missing command argument")
+	}
+	key := fmt.Sprint(a[1])
+	db := h.db
+	switch cmd.Name() {
+	case "get":
+		if !db.Exists(key) {
+			return redis.Nil
+		}
+		val, err := db.Get(key)
+		cmd.(*redis.StringCmd).SetVal(val)
+		return err
+	case "set":
+		if len(a) != 3 && (len(a) != 5 || a[3] != "ex") {
+			break
+		}
+		value, ok := a[2].([]byte)
+		if !ok {
+			break
+		}
+		var ttl time.Duration
+		if len(a) == 5 {
+			seconds, err := strconv.ParseInt(fmt.Sprint(a[4]), 10, 32)
+			if err != nil || seconds <= 0 {
+				return errors.New("invalid SET TTL")
+			}
+			ttl = time.Duration(seconds) * time.Second
+		}
+		db.Del(key)
+		if err := db.Set(key, string(value)); err != nil {
+			return err
+		}
+		if ttl > 0 {
+			db.SetTTL(key, ttl)
+		}
+		cmd.(*redis.StatusCmd).SetVal("OK")
+		return nil
+	case "ttl":
+		ttl := db.TTL(key).Round(time.Second)
+		if !db.Exists(key) {
+			ttl = -2
+		} else if db.TTL(key) == 0 {
+			ttl = -1
+		}
+		cmd.(*redis.DurationCmd).SetVal(ttl)
+		return nil
+	case "scan":
+		if len(a) != 6 || key != "0" || a[2] != "match" || a[4] != "count" {
+			break
+		}
+		prefix, ok := strings.CutSuffix(fmt.Sprint(a[3]), "*")
+		count, err := strconv.Atoi(fmt.Sprint(a[5]))
+		if !ok || strings.ContainsAny(prefix, `*?[]\`) || err != nil || count <= 0 {
+			break
+		}
+		var keys []string
+		for _, candidate := range db.Keys() {
+			if strings.HasPrefix(candidate, prefix) {
+				keys = append(keys, candidate)
+			}
+		}
+		if len(keys) > count {
+			return errors.New("SCAN fixture requires one page")
+		}
+		cmd.(*redis.ScanCmd).SetVal(keys, 0)
+		return nil
+	case "memory":
+		if len(a) != 3 || key != "usage" {
+			break
+		}
+		value, err := db.Get(fmt.Sprint(a[2]))
+		if err != nil {
+			return err
+		}
+		// Same size function as miniredis MEMORY USAGE for stored strings.
+		cmd.(*redis.IntCmd).SetVal(int64(size.Of(value)))
+		return nil
+	case "del":
+		var deleted int64
+		for _, candidate := range a[1:] {
+			if db.Del(fmt.Sprint(candidate)) {
+				deleted++
+			}
+		}
+		cmd.(*redis.IntCmd).SetVal(deleted)
+		return nil
+	case "hincrby":
+		if len(a) != 4 {
+			break
+		}
+		delta, err := strconv.Atoi(fmt.Sprint(a[3]))
+		if err != nil {
+			return err
+		}
+		val, err := db.HIncrBy(key, fmt.Sprint(a[2]), delta)
+		cmd.(*redis.IntCmd).SetVal(int64(val))
+		return err
+	case "hgetall", "hget", "hset":
+		fields, err := db.HKeys(key)
+		if err != nil && !errors.Is(err, miniredis.ErrKeyNotFound) {
+			return err
+		}
+		switch cmd.Name() {
+		case "hgetall":
+			values := make(map[string]string, len(fields))
+			for _, field := range fields {
+				values[field] = db.HGet(key, field)
+			}
+			cmd.(*redis.MapStringStringCmd).SetVal(values)
+			return nil
+		case "hget":
+			if len(a) != 3 {
+				break
+			}
+			field := fmt.Sprint(a[2])
+			if !slices.Contains(fields, field) {
+				return redis.Nil
+			}
+			cmd.(*redis.StringCmd).SetVal(db.HGet(key, field))
+			return nil
+		case "hset":
+			if len(a) != 4 {
+				break
+			}
+			field := fmt.Sprint(a[2])
+			db.HSet(key, field, fmt.Sprint(a[3]))
+			if !slices.Contains(fields, field) {
+				cmd.(*redis.IntCmd).SetVal(1)
+			}
+			return nil
+		}
+	case "expire":
+		if len(a) != 3 {
+			break
+		}
+		seconds, err := strconv.ParseInt(fmt.Sprint(a[2]), 10, 32)
+		if err != nil || seconds <= 0 {
+			return errors.New("invalid EXPIRE TTL")
+		}
+		if db.Exists(key) {
+			db.SetTTL(key, time.Duration(seconds)*time.Second)
+			cmd.(*redis.BoolCmd).SetVal(true)
+		}
+		return nil
+	case "zincrby":
+		if len(a) != 4 {
+			break
+		}
+		delta, err := strconv.ParseFloat(fmt.Sprint(a[2]), 64)
+		if err != nil {
+			return err
+		}
+		scores, err := db.SortedSet(key)
+		if err != nil && !errors.Is(err, miniredis.ErrKeyNotFound) {
+			return err
+		}
+		member := fmt.Sprint(a[3])
+		score := scores[member] + delta
+		_, err = db.ZAdd(key, score, member)
+		cmd.(*redis.FloatCmd).SetVal(score)
+		return err
+	case "zrevrange":
+		if len(a) != 5 || fmt.Sprint(a[2]) != "0" || a[4] != "withscores" {
+			break
+		}
+		last, err := strconv.Atoi(fmt.Sprint(a[3]))
+		if err != nil || last < 0 {
+			return errors.New("invalid ZREVRANGE stop")
+		}
+		members, err := db.ZMembers(key)
+		if err != nil && !errors.Is(err, miniredis.ErrKeyNotFound) {
+			return err
+		}
+		slices.Reverse(members)
+		var values []redis.Z
+		for _, member := range members[:min(last+1, len(members))] {
+			score, err := db.ZScore(key, member)
+			if err != nil {
+				return err
+			}
+			values = append(values, redis.Z{Member: member, Score: score})
+		}
+		cmd.(*redis.ZSliceCmd).SetVal(values)
+		return nil
+	}
+	return fmt.Errorf("unsupported command or argument shape: %s", cmd.Name())
+}
+
 func TestGatewayCacheLocalResponseSetGet(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	mr, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 
@@ -40,8 +291,7 @@ func TestGatewayCacheLocalResponseSetGet(t *testing.T) {
 }
 
 func TestGatewayCacheLocalResponseStats(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	_, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 
@@ -67,8 +317,7 @@ func TestGatewayCacheRecordLocalResponseCacheMinuteStats(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	_, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb, db: db}
 	groupID := int64(3)
 	apiKeyID := int64(10)
@@ -133,8 +382,7 @@ func TestGatewayCacheRecordLocalResponseCacheMinuteStats(t *testing.T) {
 }
 
 func TestGatewayCacheClearLocalResponseCacheByModelDeletesMatchingAndLegacyOnly(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	mr, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 	entry := &service.LocalResponseCacheEntry{StatusCode: http.StatusOK, ContentType: "application/json", Body: []byte(`{"ok":true}`), CreatedAt: time.Now().UTC()}
@@ -158,8 +406,7 @@ func TestGatewayCacheClearLocalResponseCacheByModelDeletesMatchingAndLegacyOnly(
 }
 
 func TestGatewayCacheClearLocalResponseCacheByTimeUsesEntryCreatedAt(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	mr, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 	start := time.Date(2026, 6, 8, 10, 0, 0, 0, time.UTC)
@@ -305,8 +552,7 @@ func TestGatewayCacheUpdateSemanticCacheAuditReview(t *testing.T) {
 }
 
 func TestGatewayCacheEvictLocalResponseCacheLRUDeletesOldestUntilUnderCapacity(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	mr, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 	base := time.Date(2026, 6, 8, 10, 0, 0, 0, time.UTC)
@@ -335,8 +581,7 @@ func TestGatewayCacheEvictLocalResponseCacheLRUDeletesOldestUntilUnderCapacity(t
 }
 
 func TestGatewayCacheEvictLocalResponseCacheLFUDeletesLowestHitCountFirst(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	mr, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 	base := time.Date(2026, 6, 8, 10, 0, 0, 0, time.UTC)
@@ -358,8 +603,7 @@ func TestGatewayCacheEvictLocalResponseCacheLFUDeletesLowestHitCountFirst(t *tes
 }
 
 func TestGatewayCacheGetLocalResponseUpdatesAccessMetadata(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	_, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 	createdAt := time.Date(2026, 6, 8, 10, 0, 0, 0, time.UTC)
@@ -376,8 +620,7 @@ func TestGatewayCacheGetLocalResponseUpdatesAccessMetadata(t *testing.T) {
 }
 
 func TestGatewayCacheLocalResponseHotspotsRanksAndFilters(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	_, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 	groupID := int64(3)
@@ -409,8 +652,7 @@ func TestGatewayCacheLocalResponseHotspotsRanksAndFilters(t *testing.T) {
 }
 
 func TestGatewayCacheLocalResponseHotspotsLimitAndNoSensitivePayload(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	_, rdb := newLocalResponseCacheRedis(t)
 	cache := &gatewayCache{rdb: rdb}
 	ctx := context.Background()
 
