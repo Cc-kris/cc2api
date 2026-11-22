@@ -1152,6 +1152,27 @@ const (
 	defaultGrokImagineVideo15Price1080P = 0.25
 )
 
+// defaultOpenAIWebSearchPricePerCallUSD is independent of Grok search pricing.
+const defaultOpenAIWebSearchPricePerCallUSD = 0.01
+
+// CalculateWebSearchCost 计算 OpenAI 网页搜索（alpha/search）按次费用。
+// callCount: 显式搜索调用次数（上游 usage 字段不参与计费）。
+// rateMultiplier: 分组费率倍数，与 token 口径一致。
+func (s *BillingService) CalculateWebSearchCost(callCount int, rateMultiplier float64) *CostBreakdown {
+	if callCount <= 0 {
+		return &CostBreakdown{BillingMode: string(BillingModePerRequest)}
+	}
+	if rateMultiplier < 0 {
+		rateMultiplier = 0
+	}
+	listTotal := defaultOpenAIWebSearchPricePerCallUSD * float64(callCount)
+	return &CostBreakdown{
+		TotalCost:   listTotal,
+		ActualCost:  listTotal * rateMultiplier,
+		BillingMode: string(BillingModePerRequest),
+	}
+}
+
 // CalculateImageCost 计算图片生成费用
 // model: 请求的模型名称（用于获取 LiteLLM 默认价格）
 // imageSize: 图片尺寸 "1K", "2K", "4K"

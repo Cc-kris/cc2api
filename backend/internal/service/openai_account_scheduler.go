@@ -1094,6 +1094,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if account == nil {
 		return false, "not_schedulable"
 	}
+	if s != nil && s.service != nil && !s.service.alphaSearchSelectionAllows(ctx, account) {
+		return false, "capability_mismatch"
+	}
 	if s != nil && s.service != nil && req.GroupID != nil && s.service.schedulerSnapshot != nil {
 		group, err := s.service.schedulerSnapshot.GetGroupByID(ctx, *req.GroupID)
 		if err != nil {

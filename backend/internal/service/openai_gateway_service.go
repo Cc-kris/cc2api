@@ -2347,7 +2347,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64) ([]Account, error) {
 	if s.schedulerSnapshot != nil {
 		accounts, _, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, PlatformOpenAI, false)
-		return accounts, err
+		return s.filterAlphaSearchAccounts(ctx, accounts), err
 	}
 	var accounts []Account
 	var err error
@@ -2361,7 +2361,7 @@ func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, grou
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
-	return accounts, nil
+	return s.filterAlphaSearchAccounts(ctx, accounts), nil
 }
 
 func (s *OpenAIGatewayService) tryAcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int) (*AcquireResult, error) {
@@ -2418,7 +2418,7 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDB(ctx context.Co
 	if err != nil || latest == nil {
 		return nil
 	}
-	if (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, latest)) || !isOpenAIAccountEligibleForRequest(latest, requestedModel, requireCompact) {
+	if !s.alphaSearchSelectionAllows(ctx, latest) || (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, latest)) || !isOpenAIAccountEligibleForRequest(latest, requestedModel, requireCompact) {
 		return nil
 	}
 	if s.isOpenAITeamDurablyBlocked(ctx, latest) {
@@ -8106,6 +8106,9 @@ type OpenAIRecordUsageInput struct {
 	UpstreamAttempts       []UsageUpstreamAttempt
 	// StandaloneSearchQuote pins the fixed charge used for admission.
 	StandaloneSearchQuote *GrokSearchQuote
+	// AlphaSearchQuote 固定 alpha/search 网页搜索的倍率与单次金额；非空时结算使用该倍率，
+	// 且 Result.WebSearchCalls 必须与报价次数一致。
+	AlphaSearchQuote      *AlphaSearchQuote
 	grokVideoSettlementID string // minted only from a verified durable task
 	ChannelUsageFields
 }
@@ -8156,6 +8159,12 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	multiplier := 1.0
 	if standaloneSearch {
 		multiplier = input.StandaloneSearchQuote.multiplier
+	} else if input.AlphaSearchQuote != nil {
+		// 使用报价时固定的倍率结算；次数必须与显式 WebSearchCalls 一致，避免按报价计费却记录了不同次数。
+		if result.WebSearchCalls != input.AlphaSearchQuote.count {
+			return fmt.Errorf("alpha search quote count %d does not match web search calls %d", input.AlphaSearchQuote.count, result.WebSearchCalls)
+		}
+		multiplier = input.AlphaSearchQuote.multiplier
 	} else {
 		multiplier = s.usageRateMultiplier(ctx, apiKey, user.ID)
 	}
@@ -8476,6 +8485,29 @@ func (s *OpenAIGatewayService) shouldBillOpenAINonImageResultAsRequestedText(ctx
 	return resolved != nil && resolved.Source == PricingSourceChannel && resolved.Mode == BillingModeImage
 }
 
+// AlphaSearchQuote 是一次 alpha/search 网页搜索的已固定报价（单次价 × 次数 × 倍率）。
+// handler 派发前通过 QuoteAlphaSearch 获取，并通过 OpenAIRecordUsageInput.AlphaSearchQuote
+// 传给 RecordUsage，使结算使用报价时的倍率，而不是结算时重新解析的倍率。
+type AlphaSearchQuote struct {
+	count      int
+	multiplier float64
+	charge     float64
+}
+
+// Charge 返回该报价的用户扣费金额（ActualCost）。
+func (q *AlphaSearchQuote) Charge() float64 { return q.charge }
+
+// QuoteAlphaSearch 按 RecordUsage 非 standalone 路径相同的倍率解析（usageRateMultiplier）
+// 固定一次 alpha/search 搜索的报价。
+func (s *OpenAIGatewayService) QuoteAlphaSearch(ctx context.Context, key *APIKey, userID int64) (*AlphaSearchQuote, error) {
+	if s == nil || s.billingService == nil || key == nil {
+		return nil, errors.New("alpha search quote requires service, billing service and api key")
+	}
+	multiplier := s.usageRateMultiplier(ctx, key, userID)
+	cost := s.billingService.CalculateWebSearchCost(1, multiplier)
+	return &AlphaSearchQuote{count: 1, multiplier: multiplier, charge: cost.ActualCost}, nil
+}
+
 func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	ctx context.Context,
 	result *OpenAIForwardResult,
@@ -8488,6 +8520,11 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	serviceTier string,
 	grokAccount bool,
 ) (*CostBreakdown, error) {
+	if result != nil && result.WebSearchCalls > 0 {
+		// Codex alpha/search 网页搜索按次计费：显式搜索次数 × 单次价 × 分组倍率。
+		// 此分支先于 token/媒体路径返回，不回退到 token 计费（上游 usage 可能缺失或为零）。
+		return s.billingService.CalculateWebSearchCost(result.WebSearchCalls, multiplier), nil
+	}
 	billingModel := firstUsageBillingModel(billingModels)
 	strictMedia := isGrokMediaPricingModel(billingModel) || isGrokVideoUsageResult(result, billingModels) || (result != nil &&
 		(isGrokMediaPricingModel(result.UpstreamModel) || (grokAccount && (result.VideoCount > 0 || result.ImageCount > 0))))

@@ -21,6 +21,7 @@ const (
 	EndpointImagesGenerations          = "/v1/images/generations"
 	EndpointImagesEdits                = "/v1/images/edits"
 	EndpointXSearch                    = "/x_search"
+	EndpointAlphaSearch                = "/v1/alpha/search"
 	EndpointGeminiModels               = "/v1beta/models"
 	EndpointAntigravityGenerateContent = "/v1internal:streamGenerateContent"
 )
@@ -45,6 +46,8 @@ const (
 func NormalizeInboundEndpoint(path string) string {
 	path = strings.TrimSpace(path)
 	switch {
+	case path == "/alpha/search" || path == EndpointAlphaSearch || path == "/backend-api/codex/alpha/search":
+		return EndpointAlphaSearch
 	case strings.Contains(path, EndpointChatCompletions):
 		return EndpointChatCompletions
 	case strings.Contains(path, EndpointMessages):
@@ -98,7 +101,7 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 
 	switch platform {
 	case service.PlatformOpenAI:
-		if inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits {
+		if inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointAlphaSearch {
 			return inbound
 		}
 		// OpenAI forwards everything to the Responses API.
