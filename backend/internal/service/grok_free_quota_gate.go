@@ -16,6 +16,8 @@ const (
 	grokFreeQuotaNegativeTTL     = time.Minute
 	grokFreeQuotaConcurrentLoads = 4
 	grokFreeQuotaSweepInterval   = 5 * time.Minute
+	grokFreeQuotaGateMinRetention = 5 * time.Minute
+	grokFreeQuotaGateMaxDuration  = time.Duration(1<<63 - 1)
 )
 
 type grokFreeQuotaGateEntry struct {
@@ -126,6 +128,26 @@ func (e grokFreeQuotaGateEntry) fresh(now time.Time, ttl time.Duration) bool {
 	return now.Sub(e.checkedAt) < ttl
 }
 
+// sweepGrokFreeQuotaGateEntries evicts entries older than max(20*ttl, 5m), keeping
+// entries whose age equals the retention. Sweeping is disabled when ttl <= 0.
+// Lookup expiry (fresh) is separate and is not affected by this sweep.
+func sweepGrokFreeQuotaGateEntries(entries map[int64]grokFreeQuotaGateEntry, now time.Time, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	retention := grokFreeQuotaGateMinRetention
+	if ttl > grokFreeQuotaGateMaxDuration/20 {
+		retention = grokFreeQuotaGateMaxDuration
+	} else if scaled := 20 * ttl; scaled > retention {
+		retention = scaled
+	}
+	for id, entry := range entries {
+		if now.Sub(entry.checkedAt) > retention {
+			delete(entries, id)
+		}
+	}
+}
+
 func (g *grokFreeQuotaGate) refresh(repo UsageLogRepository, ids []int64, window, ttl time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), grokFreeQuotaQueryTimeout)
 	defer cancel()
@@ -136,11 +158,7 @@ func (g *grokFreeQuotaGate) refresh(repo UsageLogRepository, ids []int64, window
 		g.entries = make(map[int64]grokFreeQuotaGateEntry)
 	}
 	if now.Sub(g.lastSweep) >= grokFreeQuotaSweepInterval {
-		for id, entry := range g.entries {
-			if !entry.fresh(now.Add(-grokFreeQuotaSweepInterval), ttl) {
-				delete(g.entries, id)
-			}
-		}
+		sweepGrokFreeQuotaGateEntries(g.entries, now, ttl)
 		g.lastSweep = now
 	}
 	for _, id := range ids {
