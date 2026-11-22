@@ -3,7 +3,9 @@ package handler
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,9 +28,11 @@ const (
 	ac109Done    = `data: {"type":"response.completed","response":{"id":"resp_ac109","created_at":1,"output":[],"usage":{"input_tokens":13,"output_tokens":7}}}` + "\n\n"
 )
 
-// Both HTTP hops use real loopback connections. Only the upstream response and
-// storage are synthetic; the test does not replace the gateway's SSE writer.
-func ac109ResponsesGateway(t *testing.T, cfg *config.Config, passthrough bool, bases ...string) (*httptest.Server, *streamBillingUsageLogRepo, <-chan struct{}) {
+const ac109DownstreamURL = "http://ac109-downstream.invalid/v1/responses"
+
+// Both hops use HTTP over in-memory connections. The gateway still uses the
+// production repository transport and SSE writer, including HTTP flushes.
+func ac109ResponsesGateway(t *testing.T, cfg *config.Config, passthrough bool, upstreams ...http.HandlerFunc) (*http.Client, *streamBillingUsageLogRepo, <-chan struct{}) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg.RunMode = config.RunModeSimple
@@ -36,21 +40,45 @@ func ac109ResponsesGateway(t *testing.T, cfg *config.Config, passthrough bool, b
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Gateway.MaxAccountSwitches = 2
 	group := &service.Group{ID: 10901, Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1}
-	accounts := make([]service.Account, 0, len(bases))
-	for i, base := range bases {
+	accounts := make([]service.Account, 0, len(upstreams))
+	fixtureTransports := make(map[string]*http.Transport, len(upstreams))
+	for i, upstream := range upstreams {
+		host := fmt.Sprintf("ac109-upstream-%d.invalid", i+1)
+		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Host != host || r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/responses" {
+				t.Errorf("unexpected AC109 upstream request: %s %s%s", r.Method, r.Host, r.URL.RequestURI())
+				http.Error(w, "unexpected AC109 fixture route", http.StatusBadRequest)
+				return
+			}
+			// Fully read the POST before entering fixtures that await cancellation.
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Errorf("read AC109 fixture request: %v", err)
+				http.Error(w, "unreadable AC109 fixture request", http.StatusBadRequest)
+				return
+			}
+			upstream(w, r)
+		}))
+		fixtureTransports[host+":80"] = server.Client().Transport.(*http.Transport)
 		accounts = append(accounts, service.Account{
 			ID: int64(10902 + i), Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
 			Status: service.StatusActive, Schedulable: true, Priority: i, Concurrency: 1,
-			Credentials: map[string]any{"api_key": "synthetic-key", "base_url": base},
+			Credentials: map[string]any{"api_key": "synthetic-key", "base_url": "http://" + host},
 			Extra:       map[string]any{"openai_passthrough": passthrough},
 		})
+	}
+	dialContext := func(ctx context.Context, network, address string) (net.Conn, error) {
+		fixture := fixtureTransports[address]
+		if network != "tcp" || fixture == nil {
+			return nil, fmt.Errorf("unexpected AC109 upstream dial: %s %s", network, address)
+		}
+		return fixture.DialContext(ctx, network, address)
 	}
 	usage := &streamBillingUsageLogRepo{}
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(
 		&openAIWSSilentRetryAccountRepoStub{accounts: accounts}, usage, nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), nil, billing, repository.NewHTTPUpstream(cfg), &service.DeferredService{},
+		service.NewBillingService(cfg, nil), nil, billing, repository.NewHTTPUpstreamWithDirectDialContext(cfg, dialContext), &service.DeferredService{},
 		nil, nil, nil, nil, nil, nil, nil,
 	)
 	h := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing, &service.APIKeyService{}, nil, nil, nil, cfg)
@@ -67,17 +95,17 @@ func ac109ResponsesGateway(t *testing.T, cfg *config.Config, passthrough bool, b
 		default:
 		}
 	})
-	server := httptest.NewServer(router)
-	t.Cleanup(server.Close)
-	return server, usage, handled
+	client := httptest.NewTestServer(t, router).Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client, usage, handled
 }
 
-func ac109Request(t *testing.T, ctx context.Context, server *httptest.Server) *http.Response {
+func ac109Request(t *testing.T, ctx context.Context, client *http.Client) *http.Response {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true,"input":"hello"}`))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ac109DownstreamURL, strings.NewReader(`{"model":"gpt-5.4","stream":true,"input":"hello"}`))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := server.Client().Do(req)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -142,7 +170,7 @@ func TestOpenAIResponsesAC109_WireHeartbeatDoesNotSplitPendingEvent(t *testing.T
 	pendingFlushed := make(chan struct{})
 	finishPending := make(chan struct{})
 	finishStream := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -155,13 +183,12 @@ func TestOpenAIResponsesAC109_WireHeartbeatDoesNotSplitPendingEvent(t *testing.T
 		if ac109Wait(ctx, finishStream) {
 			ac109Flush(w, ac109Done)
 		}
-	}))
-	t.Cleanup(upstream.Close)
-	server, _, _ := ac109ResponsesGateway(t, &config.Config{Gateway: config.GatewayConfig{StreamKeepaliveInterval: 1}}, false, upstream.URL)
+	}
+	client, _, _ := ac109ResponsesGateway(t, &config.Config{Gateway: config.GatewayConfig{StreamKeepaliveInterval: 1}}, false, upstream)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	lines := make(chan string, 32)
-	frames := ac109ReadFrames(ac109Request(t, ctx, server).Body, lines)
+	frames := ac109ReadFrames(ac109Request(t, ctx, client).Body, lines)
 	prefix := ac109ReadFirstDelta(t, frames)
 	for range strings.Count(prefix, "\n") {
 		<-lines
@@ -201,25 +228,23 @@ func TestOpenAIResponsesAC109_WireEOFCommitBoundary(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				var first, second atomic.Int32
-				a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				a := func(w http.ResponseWriter, _ *http.Request) {
 					first.Add(1)
 					w.Header().Set("Content-Type", "text/event-stream")
 					ac109Flush(w, ac109Prelude)
 					if committed {
 						ac109Flush(w, ac109Delta+ac109Pending)
 					}
-				}))
-				t.Cleanup(a.Close)
-				b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				}
+				b := func(w http.ResponseWriter, _ *http.Request) {
 					second.Add(1)
 					w.Header().Set("Content-Type", "text/event-stream")
 					ac109Flush(w, ac109Done)
-				}))
-				t.Cleanup(b.Close)
-				server, _, _ := ac109ResponsesGateway(t, &config.Config{}, passthrough, a.URL, b.URL)
+				}
+				client, _, _ := ac109ResponsesGateway(t, &config.Config{}, passthrough, a, b)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				body, err := io.ReadAll(ac109Request(t, ctx, server).Body)
+				body, err := io.ReadAll(ac109Request(t, ctx, client).Body)
 				require.NoError(t, err)
 				out := string(body)
 				require.EqualValues(t, 1, first.Load())
@@ -243,7 +268,7 @@ func TestOpenAIResponsesAC109_WireEOFCommitBoundary(t *testing.T) {
 
 func TestOpenAIResponsesAC109_WireIdleRetainsCommittedResidual(t *testing.T) {
 	upstreamClosed := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := func(w http.ResponseWriter, r *http.Request) {
 		defer close(upstreamClosed)
 		w.Header().Set("Content-Type", "text/event-stream")
 		ac109Flush(w, ac109Prelude+ac109Delta+ac109Pending+"\n")
@@ -251,13 +276,12 @@ func TestOpenAIResponsesAC109_WireIdleRetainsCommittedResidual(t *testing.T) {
 		case <-r.Context().Done():
 		case <-time.After(7 * time.Second):
 		}
-	}))
-	t.Cleanup(upstream.Close)
+	}
 	cfg := &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 1}}
-	server, _, _ := ac109ResponsesGateway(t, cfg, false, upstream.URL)
+	client, _, _ := ac109ResponsesGateway(t, cfg, false, upstream)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	body, err := io.ReadAll(ac109Request(t, ctx, server).Body)
+	body, err := io.ReadAll(ac109Request(t, ctx, client).Body)
 	require.NoError(t, err)
 	require.Contains(t, string(body), "residual piece\"}\n\n")
 	require.Equal(t, 1, strings.Count(string(body), `"type":"response.failed"`))
@@ -290,7 +314,7 @@ func TestOpenAIResponsesAC109_WireLargeEventWaitsForDelimiter(t *testing.T) {
 					close(delimit)
 				}
 			}()
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := func(w http.ResponseWriter, r *http.Request) {
 				ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 				defer cancel()
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -306,13 +330,12 @@ func TestOpenAIResponsesAC109_WireLargeEventWaitsForDelimiter(t *testing.T) {
 				if ac109Wait(ctx, delimit) {
 					ac109Flush(w, "\n"+ac109Done)
 				}
-			}))
-			t.Cleanup(upstream.Close)
+			}
 			cfg := &config.Config{Gateway: config.GatewayConfig{StreamKeepaliveInterval: mode.keepalive}}
-			server, usage, handled := ac109ResponsesGateway(t, cfg, mode.passthrough, upstream.URL)
+			client, usage, handled := ac109ResponsesGateway(t, cfg, mode.passthrough, upstream)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			body := bufio.NewReader(ac109Request(t, ctx, server).Body)
+			body := bufio.NewReader(ac109Request(t, ctx, client).Body)
 			for {
 				line, err := body.ReadString('\n')
 				require.NoError(t, err)
@@ -368,7 +391,7 @@ func TestOpenAIResponsesAC109_WireCancelDrainsTerminalUsage(t *testing.T) {
 func testAC109WireCancelDrainsTerminalUsage(t *testing.T, passthrough bool) {
 	t.Helper()
 	finish := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		ac109Flush(w, ac109Prelude+ac109Delta)
 		ctx, cancel := context.WithTimeout(r.Context(), 7*time.Second)
@@ -376,18 +399,17 @@ func testAC109WireCancelDrainsTerminalUsage(t *testing.T, passthrough bool) {
 		if ac109Wait(ctx, finish) {
 			ac109Flush(w, ac109Done)
 		}
-	}))
-	t.Cleanup(upstream.Close)
-	server, usage, handled := ac109ResponsesGateway(t, &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 3}}, passthrough, upstream.URL)
+	}
+	client, usage, handled := ac109ResponsesGateway(t, &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 3}}, passthrough, upstream)
 	ctx, stop := context.WithTimeout(context.Background(), 6*time.Second)
 	defer stop()
 	clientCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	frames := ac109ReadFrames(ac109Request(t, clientCtx, server).Body, nil)
+	frames := ac109ReadFrames(ac109Request(t, clientCtx, client).Body, nil)
 	ac109ReadFirstDelta(t, frames)
 	cancel()
-	// Wait for the actual downstream socket to close before releasing the
-	// terminal usage on the independently managed upstream connection.
+	// Wait for the downstream HTTP reader to close before releasing terminal
+	// usage on the independently managed upstream connection.
 	select {
 	case _, ok := <-frames:
 		require.False(t, ok)
