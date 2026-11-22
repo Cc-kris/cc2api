@@ -91,6 +91,34 @@ func TestGrokWSHTTPBridgeInheritsAndClearsNamespaceTools(t *testing.T) {
 	}
 }
 
+func TestGrokWSHTTPBridgePromotesAndDeduplicatesLiteCarrier(t *testing.T) {
+	const complete = `data: {"type":"response.completed","response":{"id":"resp_carrier","status":"completed"}}` + "\n\n"
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{grokWSWireReply(complete), grokWSWireReply(complete)}}
+	_, c, svc, account := setupGrokCompactWire(t, upstream)
+	for i, request := range []string{
+		`{"type":"response.create","model":"grok-4.5","tools":[{"type":"function","name":"lookup","description":"top level"}],"input":[{"type":"additional_tools","tools":[{"type":"function","name":"lookup","description":"carrier duplicate"},{"type":"function","name":"inspect","parameters":{"type":"object"}}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}]}`,
+		`{"type":"response.create","model":"grok-4.5","input":"second"}`,
+	} {
+		payload := []byte(request)
+		_, err := svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, account, "fixture-token", payload, len(payload), "grok-4.5", "", "", "", "", i+1, func([]byte) error { return nil })
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, i+1)
+		wire := gjson.ParseBytes(upstream.lastBody)
+		if i == 0 {
+			require.Len(t, wire.Get("input").Array(), 1, "the private carrier must not reach the upstream")
+			require.Equal(t, "message", wire.Get("input.0.type").String())
+			require.Equal(t, "first", wire.Get("input.0.content.0.text").String())
+		} else {
+			require.Equal(t, "second", wire.Get("input").String())
+		}
+		require.Len(t, wire.Get("tools").Array(), 2)
+		require.Equal(t, "lookup", wire.Get("tools.0.name").String())
+		require.Equal(t, "top level", wire.Get("tools.0.description").String())
+		require.Equal(t, "inspect", wire.Get("tools.1.name").String())
+		require.Equal(t, "object", wire.Get("tools.1.parameters.type").String())
+	}
+}
+
 func grokWSWireReply(wire string) *http.Response {
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(wire))}
 }
