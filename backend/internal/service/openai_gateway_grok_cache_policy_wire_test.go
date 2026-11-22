@@ -15,14 +15,30 @@ import (
 
 func TestGrokGatewayToolFreeCachePolicyWire(t *testing.T) {
 	const model = "grok-4.5"
+	// Probed billing fixtures copied from TestGrokFreeMessagesFunctionToolCacheRouteRequiresKnownFreeTier.
+	probedFree := map[string]any{grokBillingExtraKey: map[string]any{
+		"status_code":        http.StatusOK,
+		"source":             "billing_probe",
+		"monthly_updated_at": "2026-07-15T05:00:00Z",
+	}}
+	probedPaidOverStaleFree := map[string]any{
+		grokBillingExtraKey: map[string]any{"plan": "SuperGrok", "status_code": http.StatusOK},
+		grokQuotaSnapshotExtraKey: map[string]any{
+			"headers_observed": true,
+			"tokens":           map[string]any{"limit": int64(2_000_000)},
+		},
+	}
 	for _, ingress := range []string{"responses", "chat/completions", "messages", "ws"} {
 		t.Run(ingress, func(t *testing.T) {
 			for _, tc := range []struct {
 				name, tier, override string
-				extra                map[string]any
+				extra, probe         map[string]any
 				apiKey, wantTools    bool
 			}{
 				{name: "known Basic", tier: "grok-basic", wantTools: true},
+				{name: "probed Free billing", probe: probedFree, wantTools: true},
+				{name: "probed Free billing against stale paid credential", tier: "supergrok", probe: probedFree},
+				{name: "probed Paid overrides stale Free", tier: "free", probe: probedPaidOverStaleFree},
 				{name: "paid", tier: "supergrok"},
 				{name: "unknown"},
 				{name: "API key remains unchanged", tier: "basic", apiKey: true},
@@ -42,6 +58,12 @@ func TestGrokGatewayToolFreeCachePolicyWire(t *testing.T) {
 					}
 					account.Credentials["subscription_tier"] = tc.tier
 					account.Extra = tc.extra
+					for k, v := range tc.probe {
+						if account.Extra == nil {
+							account.Extra = map[string]any{}
+						}
+						account.Extra[k] = v
+					}
 					c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+ingress, nil)
 					c.Request.Header.Set("session_id", "fixture-cache-session")
 					if tc.override != "" {
