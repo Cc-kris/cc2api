@@ -19,9 +19,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/alicebob/miniredis/v2"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/billingredisfixture"
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -818,9 +817,9 @@ func (s *userHandlerEmailCacheStub) ConsumePasswordResetToken(context.Context, s
 func TestUserHandlerVerifyNotifyEmailConcurrentWrongCodesCannotExceedAttemptCap(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
+	// Use the same socketless Lua engine as the repository email tests. It runs
+	// the cache's production script atomically, without opening a listener.
+	_, rdb := billingredisfixture.New(t, billingredisfixture.Options{})
 	emailCache := repository.NewEmailCache(rdb)
 
 	const email = "notify-extra@example.com"
