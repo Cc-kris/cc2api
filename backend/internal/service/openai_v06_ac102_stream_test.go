@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	ac102Text  = "data: {\"id\":\"chatcmpl-ac102\",\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n"
-	ac102Usage = "data: {\"id\":\"chatcmpl-ac102\",\"choices\":[],\"usage\":{\"prompt_tokens\":21,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n"
-	ac102Done  = "data: [DONE]\n\n"
+	ac102Text       = "data: {\"id\":\"chatcmpl-ac102\",\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n"
+	ac102Usage      = "data: {\"id\":\"chatcmpl-ac102\",\"choices\":[],\"usage\":{\"prompt_tokens\":21,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n"
+	ac102EmptyUsage = "data: {\"id\":\"chatcmpl-ac102\",\"choices\":[],\"usage\":{}}\n\n"
+	ac102Done       = "data: [DONE]\n\n"
 )
 
 func streamMessagesAC102(c *gin.Context, body io.ReadCloser) (*OpenAIForwardResult, error) {
@@ -48,20 +49,21 @@ func TestAnthropicChatFallbackAC102_CommittedFailuresPreservePartialResult(t *te
 	gin.SetMode(gin.TestMode)
 	readErr := errors.New("upstream read failed")
 	for _, tc := range []struct {
-		name string
-		tail io.Reader
-		want string
+		name, suffix string
+		tail         io.Reader
+		want         string
 	}{
-		{"read", ac102ReadError{readErr}, "read chat completions stream"},
-		{"parse", strings.NewReader("data: not-json\n\n"), "parse chat completions stream event"},
+		{"read", "", ac102ReadError{readErr}, "read chat completions stream"},
+		{"read_after_empty_usage", ac102EmptyUsage, ac102ReadError{readErr}, "read chat completions stream"},
+		{"parse", "", strings.NewReader("data: not-json\n\n"), "parse chat completions stream event"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
-			result, err := streamMessagesAC102(c, io.NopCloser(io.MultiReader(strings.NewReader(ac102Text+ac102Usage), tc.tail)))
+			result, err := streamMessagesAC102(c, io.NopCloser(io.MultiReader(strings.NewReader(ac102Text+ac102Usage+tc.suffix), tc.tail)))
 			require.ErrorContains(t, err, "stream usage incomplete")
 			require.ErrorContains(t, err, tc.want)
-			if tc.name == "read" {
+			if strings.HasPrefix(tc.name, "read") {
 				require.ErrorIs(t, err, readErr)
 			}
 			requireMessagesAC102Usage(t, result)
@@ -70,6 +72,23 @@ func TestAnthropicChatFallbackAC102_CommittedFailuresPreservePartialResult(t *te
 			require.NotContains(t, w.Body.String(), "event: message_stop")
 		})
 	}
+}
+
+func TestAnthropicChatFallbackAC102_EmptyTrailingUsageKeepsTerminalUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	result, err := streamMessagesAC102(c, io.NopCloser(strings.NewReader(ac102Text+ac102Usage+ac102EmptyUsage+ac102Done)))
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(w.Body.String(), "event: message_delta\n"))
+	require.Equal(t, 1, strings.Count(w.Body.String(), "event: message_stop\n"))
+	_, terminal, ok := strings.Cut(w.Body.String(), "event: message_delta\n")
+	require.True(t, ok)
+	payload := strings.SplitN(strings.TrimPrefix(terminal, "data: "), "\n", 2)[0]
+	require.EqualValues(t, 17, gjson.Get(payload, "usage.input_tokens").Int())
+	require.EqualValues(t, 8, gjson.Get(payload, "usage.output_tokens").Int())
+	require.EqualValues(t, 4, gjson.Get(payload, "usage.cache_read_input_tokens").Int())
+	requireMessagesAC102Usage(t, result)
 }
 
 func TestAnthropicChatFallbackAC102_WriteFailureDrainsThroughDone(t *testing.T) {

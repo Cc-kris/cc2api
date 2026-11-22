@@ -976,7 +976,13 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 			firstTokenMs = &value
 		}
 		if chunk.Usage != nil {
-			usage = openAIUsageFromChatUsage(chunk.Usage)
+			next := openAIUsageFromChatUsage(chunk.Usage)
+			if !next.hasObservedTokens() && usage.hasObservedTokens() {
+				// Do not let an empty late snapshot erase billing or downstream terminal usage.
+				chunk.Usage = nil
+			} else {
+				usage = next
+			}
 		}
 		if stream.clientDisconnected {
 			// Keep billing metadata, but do not accumulate text or tool arguments
