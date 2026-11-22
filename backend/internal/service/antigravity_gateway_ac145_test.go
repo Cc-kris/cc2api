@@ -185,6 +185,13 @@ func TestAntigravityGatewayService_401ForcesSingleAccountRefreshAndClearsMarker(
 			require.ErrorAs(t, err, &failover)
 			require.Equal(t, http.StatusUnauthorized, failover.StatusCode)
 			require.Equal(t, []string{"Bearer fixture-original-token"}, sentTokens)
+			assertWireProject := func(index int) {
+				var wire antigravity.V1InternalRequest
+				require.NoError(t, json.Unmarshal(upstream.requestBodies[index], &wire))
+				require.Equal(t, "project-3757", wire.Project)
+			}
+			require.Len(t, upstream.requestBodies, 1)
+			assertWireProject(0)
 			require.Equal(t, expiresAt, account.GetCredential("expires_at"), "401 must not rewrite the expiry")
 			require.Equal(t, 1, repo.setTempUnschedCalls)
 			require.Zero(t, repo.setErrorCalls, "401 leaves the account active for the refresh worker")
@@ -197,6 +204,7 @@ func TestAntigravityGatewayService_401ForcesSingleAccountRefreshAndClearsMarker(
 
 			err = refresh.refreshWithRetryWithRateGate(context.Background(), account, exchange, exchange, 0, nil)
 			require.Equal(t, 1, exchange.calls, "one exchange for this account")
+			require.Equal(t, "project-3757", account.GetCredential("project_id"))
 			require.Equal(t, 2, repo.updateExtraCalls)
 			require.Equal(t, map[string]any{
 				antigravityForceTokenRefreshExtraKey:       false,
@@ -221,6 +229,8 @@ func TestAntigravityGatewayService_401ForcesSingleAccountRefreshAndClearsMarker(
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, []string{"Bearer fixture-original-token", "Bearer fixture-renewed-token"}, sentTokens)
+			require.Len(t, upstream.requestBodies, 2)
+			assertWireProject(1)
 		})
 	}
 }
