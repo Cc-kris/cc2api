@@ -30,8 +30,16 @@ func TestGrokRepositoryClearRateLimitIfObserved(t *testing.T) {
 		applied, clearErr := repo.ClearRateLimitIfObserved(ctx, account.ID, observed[0], observed[1])
 		require.NoError(t, clearErr)
 		require.False(t, applied)
+		stored, err := client.Account.Get(ctx, account.ID)
+		require.NoError(t, err)
+		require.NotNil(t, stored.RateLimitedAt)
+		require.NotNil(t, stored.RateLimitResetAt)
+		require.NotNil(t, stored.OverloadUntil)
+		require.True(t, stored.RateLimitedAt.Equal(current), "stale observation must preserve the stored generation")
+		require.True(t, stored.RateLimitResetAt.Equal(reset), "stale observation must preserve the stored reset time")
+		require.True(t, stored.OverloadUntil.Equal(overload))
+		require.Equal(t, 0, grokCatalogOutboxCount(t, tx, account.ID))
 	}
-	require.Equal(t, 0, grokCatalogOutboxCount(t, tx, account.ID))
 	require.Len(t, cache.setAccounts, 2)
 	require.True(t, cache.setAccounts[1].RateLimitedAt.Equal(current))
 

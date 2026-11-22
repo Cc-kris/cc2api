@@ -44,6 +44,38 @@ func (r *grokVideoFailFirstBilling) Apply(ctx context.Context, cmd *service.Usag
 	return r.UsageBillingRepository.Apply(ctx, cmd)
 }
 
+// Holds the first `hold` concurrent wave settlements at the billing repository
+// entry, before any of them enters the real SQL transaction. Only calls made
+// while armed are held, so the forced rollback and the legacy checks are not
+// affected. The hold is released when `hold` attempts have arrived, or after a
+// bounded wait that is recorded as a timeout.
+type grokVideoBarrierBilling struct {
+	service.UsageBillingRepository
+	armed    atomic.Bool
+	hold     int32
+	entries  atomic.Int32
+	arrived  chan struct{}
+	timedOut atomic.Bool
+}
+
+const grokVideoBarrierTimeout = 5 * time.Second
+
+func (r *grokVideoBarrierBilling) Apply(ctx context.Context, cmd *service.UsageBillingCommand) (*service.UsageBillingApplyResult, error) {
+	if r.armed.Load() {
+		if r.entries.Add(1) == r.hold {
+			close(r.arrived)
+		}
+		select {
+		case <-r.arrived:
+		case <-time.After(grokVideoBarrierTimeout):
+			r.timedOut.Store(true)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return r.UsageBillingRepository.Apply(ctx, cmd)
+}
+
 type grokVideoFakeUpstream struct {
 	service.HTTPUpstream
 	ownerID    int64
@@ -105,7 +137,8 @@ func TestGrokVideoBindingSurvivesCacheLossAndSettlesOnce(t *testing.T) {
 	cache := NewGatewayCache(integrationRedis, integrationDB)
 	logs := NewUsageLogRepository(client, integrationDB)
 	billing := &grokVideoFailFirstBilling{UsageBillingRepository: NewUsageBillingRepository(client, integrationDB)}
-	gateway := service.NewOpenAIGatewayService(accountRepo, logs, billing, userRepo, nil, nil, cache, cfg,
+	gate := &grokVideoBarrierBilling{UsageBillingRepository: billing, hold: 2, arrived: make(chan struct{})}
+	gateway := service.NewOpenAIGatewayService(accountRepo, logs, gate, userRepo, nil, nil, cache, cfg,
 		nil, concurrency, service.NewBillingService(cfg, nil), nil, billingCache, upstream, &service.DeferredService{},
 		nil, nil, nil, nil, nil, nil, nil)
 	h := handler.NewOpenAIGatewayHandler(gateway, concurrency, billingCache, &service.APIKeyService{}, nil, nil, nil, cfg)
@@ -237,8 +270,12 @@ func TestGrokVideoBindingSurvivesCacheLossAndSettlesOnce(t *testing.T) {
 		}
 		wg.Go(func() { <-start; responses[i] = request(http.MethodGet, path, "", key) })
 	}
+	gate.armed.Store(true)
 	close(start)
 	wg.Wait()
+	gate.armed.Store(false)
+	require.False(t, gate.timedOut.Load(), "held wave settlements were not released by simultaneous arrival")
+	require.GreaterOrEqual(t, gate.entries.Load(), int32(2), "fewer than two wave settlements reached the billing entry")
 	for i, response := range responses {
 		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 		if i%2 == 1 {
