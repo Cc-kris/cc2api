@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Loopback-only: only result-bearing terminal image calls in text frames are normalized.
+// Only result-bearing terminal image calls in text frames are normalized.
 func TestOpenAIWSClientFrameConn_WriteFrameImageNormalizationBoundary(t *testing.T) {
 	const (
 		withResult    = `{"type":"response.completed","response":{"id":"resp_img","output":[{"id":"ig_img","type":"image_generation_call","status":"in_progress","result":"inert-final"}]}}`
@@ -22,7 +21,7 @@ func TestOpenAIWSClientFrameConn_WriteFrameImageNormalizationBoundary(t *testing
 	)
 
 	accepted := make(chan *coderws.Conn, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	clientConn := dialFastPolicyIngress(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, nil)
 		if err != nil {
 			t.Error(err)
@@ -30,19 +29,16 @@ func TestOpenAIWSClientFrameConn_WriteFrameImageNormalizationBoundary(t *testing
 		}
 		accepted <- conn
 	}))
-	t.Cleanup(srv.Close)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	clientConn, _, err := coderws.Dial(ctx, "ws"+srv.URL[len("http"):]+"/", nil)
-	require.NoError(t, err)
 	defer clientConn.CloseNow()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
 	var serverConn *coderws.Conn
 	select {
 	case serverConn = <-accepted:
 	case <-ctx.Done():
-		t.Fatal("loopback server did not hand off its WebSocket")
+		t.Fatal("fixture did not hand off its WebSocket")
 	}
 	defer serverConn.CloseNow()
 	frameConn := &openAIWSClientFrameConn{conn: serverConn}
