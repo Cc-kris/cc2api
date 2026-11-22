@@ -57,6 +57,7 @@ const (
 	openAIWSStoreDisabledConnModeOff      = "off"
 
 	openAIWSIngressStagePreviousResponseNotFound = "previous_response_not_found"
+	openAIWSIngressStageAccountAccessState       = "account_access_state"
 	openAIWSMaxPrevResponseIDDeletePasses        = 8
 )
 
@@ -153,7 +154,7 @@ func IsOpenAIWSSilentRetrySafe(err error) bool {
 
 func isOpenAIWSSilentRetryStage(stage string) bool {
 	switch strings.TrimSpace(stage) {
-	case "write_upstream", "read_upstream", "acquire_conn", "acquire_timeout", "invalid_event_json":
+	case "write_upstream", "read_upstream", "acquire_conn", "acquire_timeout", "invalid_event_json", openAIWSIngressStageAccountAccessState:
 		return true
 	default:
 		return false
@@ -3513,6 +3514,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+			if eventType == "response.failed" && !wroteDownstream && !clientDisconnected && ctx.Err() == nil &&
+				isOpenAIStreamAccountAccessState(account, upstreamMessage) {
+				// The account is unavailable, not the request. Keep the terminal hidden
+				// while the handler decides whether a different account can be used.
+				failure := s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, lease.HandshakeHeaders().Get("x-request-id"), false)
+				return nil, wrapOpenAIWSIngressTurnError(openAIWSIngressStageAccountAccessState, failure, false)
+			}
 			if eventType == "response.output_item.done" || eventType == "response.completed" || eventType == "response.done" {
 				if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
 					upstreamMessage = normalized
