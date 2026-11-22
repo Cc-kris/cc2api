@@ -2,9 +2,13 @@ package repository
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -341,75 +345,68 @@ func (s *HTTPUpstreamSuite) TestAcquireClient_OverLimitReturnsError() {
 	require.Nil(s.T(), entry2, "expected nil entry when cache limit reached")
 }
 
-// TestDo_WithoutProxy_GoesDirect 测试无代理时直连
-// 验证空代理 URL 时请求直接发送到目标服务器
 func (s *HTTPUpstreamSuite) TestDo_WithoutProxy_GoesDirect() {
-	// 创建模拟上游服务器
-	upstream := newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "direct")
-	}))
-	s.T().Cleanup(upstream.Close)
-
-	up := NewHTTPUpstream(s.cfg)
-
-	req, err := http.NewRequest(http.MethodGet, upstream.URL+"/x", nil)
-	require.NoError(s.T(), err, "NewRequest")
-	resp, err := up.Do(req, "", 1, 1)
-	require.NoError(s.T(), err, "Do")
-	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(resp.Body)
-	require.Equal(s.T(), "direct", string(b), "unexpected body")
+	checkUpstreamHTTPWire(s.T(), s.newService(), "", "http://origin-fixture.invalid/x", "origin-fixture.invalid:80", "/x", "direct")
 }
 
-// TestDo_WithHTTPProxy_UsesProxy 测试 HTTP 代理功能
-// 验证请求通过代理服务器转发，使用绝对 URI 格式
 func (s *HTTPUpstreamSuite) TestDo_WithHTTPProxy_UsesProxy() {
-	// 用于接收代理请求的通道
-	seen := make(chan string, 1)
-	// 创建模拟代理服务器
-	proxySrv := newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- r.RequestURI // 记录请求 URI
-		_, _ = io.WriteString(w, "proxied")
-	}))
-	s.T().Cleanup(proxySrv.Close)
-
-	s.cfg.Gateway = config.GatewayConfig{ResponseHeaderTimeout: 1}
-	up := NewHTTPUpstream(s.cfg)
-
-	// 发送请求到外部地址，应通过代理
-	req, err := http.NewRequest(http.MethodGet, "http://example.com/test", nil)
-	require.NoError(s.T(), err, "NewRequest")
-	resp, err := up.Do(req, proxySrv.URL, 1, 1)
-	require.NoError(s.T(), err, "Do")
-	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(resp.Body)
-	require.Equal(s.T(), "proxied", string(b), "unexpected body")
-
-	// 验证代理收到的是绝对 URI 格式（HTTP 代理规范要求）
-	select {
-	case uri := <-seen:
-		require.Equal(s.T(), "http://example.com/test", uri, "expected absolute-form request URI")
-	default:
-		require.Fail(s.T(), "expected proxy to receive request")
-	}
+	s.cfg.Gateway.ResponseHeaderTimeout = 1
+	const target = "http://origin-fixture.invalid/test"
+	checkUpstreamHTTPWire(s.T(), s.newService(), "http://proxy-fixture.invalid:8080", target, "proxy-fixture.invalid:8080", target, "proxied")
 }
 
-// TestDo_EmptyProxy_UsesDirect 测试空代理字符串
-// 验证空字符串代理等同于直连
 func (s *HTTPUpstreamSuite) TestDo_EmptyProxy_UsesDirect() {
-	upstream := newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "direct-empty")
-	}))
-	s.T().Cleanup(upstream.Close)
+	checkUpstreamHTTPWire(s.T(), s.newService(), "", "http://origin-fixture.invalid/y", "origin-fixture.invalid:80", "/y", "direct-empty")
+}
 
-	up := NewHTTPUpstream(s.cfg)
-	req, err := http.NewRequest(http.MethodGet, upstream.URL+"/y", nil)
-	require.NoError(s.T(), err, "NewRequest")
-	resp, err := up.Do(req, "", 1, 1)
-	require.NoError(s.T(), err, "Do with empty proxy")
+// Prewarm the entry Do will acquire, then replace only its socket dial. The
+// transport still chooses the dial address and serializes the request target;
+// even the fixture's fake listener may only be reached at the expected address.
+func checkUpstreamHTTPWire(t *testing.T, up *httpUpstreamService, proxyURL, target, dialAddr, requestURI, responseBody string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	require.NoError(t, err)
+
+	entry, err := up.getOrCreateClient(proxyURL, 1, 1)
+	require.NoError(t, err)
+	transport, ok := entry.client.Transport.(*http.Transport)
+	require.True(t, ok, "expected the production HTTP transport")
+
+	type requestLine struct{ method, host, uri string }
+	seen := make(chan requestLine, 1)
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case seen <- requestLine{r.Method, r.Host, r.RequestURI}:
+			_, _ = io.WriteString(w, responseBody)
+		default:
+			t.Error("unexpected repeated upstream fixture request")
+			http.Error(w, "unexpected repeated request", http.StatusBadRequest)
+		}
+	}))
+	fixtureDial := server.Client().Transport.(*http.Transport).DialContext
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if network != "tcp" || address != dialAddr {
+			return nil, fmt.Errorf("unexpected fixture dial: %s %s", network, address)
+		}
+		return fixtureDial(ctx, network, address)
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+
+	resp, err := up.Do(req, proxyURL, 1, 1)
+	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(resp.Body)
-	require.Equal(s.T(), "direct-empty", string(b))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, responseBody, string(body))
+	select {
+	case line := <-seen:
+		require.Equal(t, requestLine{http.MethodGet, req.URL.Host, requestURI}, line)
+	default:
+		t.Fatal("expected the transport to write an HTTP request to the fixture")
+	}
 }
 
 // TestAccountIsolation_DifferentAccounts 测试账户隔离模式
