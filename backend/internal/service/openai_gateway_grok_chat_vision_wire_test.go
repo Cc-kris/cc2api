@@ -70,6 +70,8 @@ func TestForwardGrokChatUnsafePartsAndTraeFieldsStayRaw(t *testing.T) {
 		{"assistant image would be flattened", `{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,QQ=="}}]}`, ""},
 		{"unsupported stop", `{"role":"user","content":"hi"}`, `,"stop":"end"`},
 		{"unknown tool field", `{"role":"user","content":"hi"}`, `,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"},"future":true}}]`},
+		{"unknown content part with function tool choice", `{"role":"user","content":[{"type":"text","text":"known"},{"type":"input_audio","input_audio":{"data":"QQ=="}}]}`, `,"tools":[{"type":"function","function":{"name":"lookup","description":"Lookup a value","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},"strict":false}}],"tool_choice":"auto","parallel_tool_calls":true`},
+		{"unknown top-level field with function tool choice", `{"role":"user","content":"hi"}`, `,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"tool_choice":"auto","seed":7`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := `{"model":"grok-4.5","messages":[` + tc.message + `]` + tc.extra + `}`
@@ -83,6 +85,9 @@ func TestForwardGrokChatUnsafePartsAndTraeFieldsStayRaw(t *testing.T) {
 			require.JSONEq(t, original.Get("messages").Raw, wire.Get("messages").Raw)
 			if tools := original.Get("tools"); tools.Exists() {
 				require.JSONEq(t, tools.Raw, wire.Get("tools").Raw)
+			}
+			if choice := original.Get("tool_choice"); choice.Exists() {
+				require.JSONEq(t, choice.Raw, wire.Get("tool_choice").Raw)
 			}
 			if stop := original.Get("stop"); stop.Exists() {
 				require.Equal(t, stop.String(), wire.Get("stop").String())
