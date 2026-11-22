@@ -9,8 +9,10 @@ import (
 	"errors"
 	"regexp"
 	"testing"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 
 	"entgo.io/ent/dialect"
@@ -154,4 +156,48 @@ func (m grokCatalogQueryCapture) Match(expectedSQL, actualSQL string) error {
 
 func jsonRaw(s string) json.RawMessage {
 	return json.RawMessage(s)
+}
+
+func TestGrokClearRateLimitIfObservedScopesGenerationAndOutbox(t *testing.T) {
+	t.Parallel()
+
+	limited := time.Date(2026, 11, 20, 1, 0, 0, 0, time.UTC)
+	reset := limited.Add(time.Hour)
+	clearQueryPattern := regexp.MustCompile(`WHERE\s+a\.id = \$1\s+AND a\.deleted_at IS NULL\s+AND a\.platform = \$2\s+AND a\.type = \$3\s+AND a\.rate_limited_at = \$4\s+AND a\.rate_limit_reset_at = \$5`)
+
+	cases := []struct {
+		name     string
+		affected int64
+		execErr  error
+		want     bool
+		wantErr  string
+	}{
+		{name: "matching generation clears and enqueues", affected: 1, want: true},
+		{name: "stale or other-scope row is a no-op", affected: 0, want: false},
+		{name: "db error is returned without applied", execErr: errors.New("db down"), wantErr: "db down"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo, mock := newGrokCatalogCASRepo(t, nil)
+			expectation := mock.ExpectExec(clearQueryPattern.String()).
+				WithArgs(int64(25), service.PlatformGrok, service.AccountTypeOAuth, limited, reset, service.SchedulerOutboxEventAccountChanged)
+			if tc.execErr != nil {
+				expectation.WillReturnError(tc.execErr)
+			} else {
+				expectation.WillReturnResult(sqlmock.NewResult(0, tc.affected))
+			}
+
+			applied, err := repo.ClearRateLimitIfObserved(context.Background(), 25, limited, reset)
+
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.False(t, applied)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, applied)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
