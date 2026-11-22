@@ -136,4 +136,17 @@ describe('GroupsView image count billing', () => {
     await flushPromises()
     expect(create.mock.calls[0][0]).toMatchObject({ allow_image_generation: false, image_count_billing: false })
   })
+
+  // V06-AC09：生图开关不应出现在非生图平台（如 ollama）的分组编辑表单中。
+  it('hides the image generation controls for a non-image platform in the edit form', async () => {
+    const wrapper = await mountView()
+    await (wrapper.vm as any).handleEdit({ ...openaiGroup, platform: 'kimi', allow_image_generation: false })
+    await flushPromises()
+
+    const form = wrapper.find('#edit-group-form')
+    expect(form.exists()).toBe(true)
+    const labels = form.findAll('label').map((l) => l.text().trim())
+    expect(labels.some((text) => text.startsWith('admin.groups.imagePricing.allowImageGeneration'))).toBe(false)
+    expect(wrapper.find('#edit-image-count-billing-input').exists()).toBe(false)
+  })
 })
