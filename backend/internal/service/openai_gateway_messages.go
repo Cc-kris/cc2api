@@ -805,6 +805,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	} else {
 		upstreamReq.Header.Set("Accept", "application/json")
 	}
+	account.ApplyHeaderOverrides(upstreamReq.Header)
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()

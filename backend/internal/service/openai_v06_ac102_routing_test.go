@@ -53,6 +53,15 @@ func TestAnthropicChatFallbackAC102_RoutingGate(t *testing.T) {
 			}
 			account.Proxy = &Proxy{Protocol: "http", Host: "proxy.example", Port: 8080}
 			chat := tc.path == "/v1/chat/completions"
+			if chat {
+				account.Credentials[credKeyHeaderOverrideEnabled] = true
+				// Deliberately bypass save-time validation to also cover an old stored
+				// override that must not replace the credential-derived header.
+				account.Credentials[credKeyHeaderOverrides] = map[string]any{
+					"x-ac102-route": "fixture-route",
+					"authorization": "not-the-account-credential",
+				}
+			}
 			upstreamBody := `data: {"type":"response.completed","response":{"id":"resp_ac102","object":"response","status":"completed","output":[],"usage":{"input_tokens":21,"output_tokens":8}}}` + "\n\n"
 			if chat {
 				upstreamBody = ac102Text + ac102Usage + ac102Done
@@ -75,6 +84,8 @@ func TestAnthropicChatFallbackAC102_RoutingGate(t *testing.T) {
 			require.Contains(t, w.Body.String(), "event: message_stop")
 			if chat {
 				require.Equal(t, "text/event-stream", upstream.lastReq.Header.Get("Accept"))
+				require.Equal(t, "fixture-route", getHeaderRaw(upstream.lastReq.Header, "x-ac102-route"))
+				require.Equal(t, []string{"Bearer synthetic-key"}, upstream.lastReq.Header.Values("Authorization"))
 				require.Equal(t, "http://proxy.example:8080", upstream.lastProxyURL)
 				require.True(t, gjson.GetBytes(upstream.lastBody, "stream_options.include_usage").Bool())
 				require.Equal(t, "hello", gjson.GetBytes(upstream.lastBody, "messages.0.content").String())
