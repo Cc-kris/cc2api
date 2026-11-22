@@ -169,6 +169,40 @@ describe('AccountUsageCell', () => {
   })
 
   it.each([
+    ['en', 'Estimated from local token usage over the rolling 24-hour window (500.0K limit)'],
+    ['zh', '按 sub2api 近 24 小时本地 Token 用量估算（上限 500.0K）']
+  ] as const)('shows Free Grok rolling usage rather than native or weekly quotas in %s', async (locale, title) => {
+    const usage: AccountUsageInfo = {
+      ...observedUsage,
+      subscription_tier: 'Free',
+      grok_free_token_limit: 500_000,
+      grok_local_usage_24h: { requests: 3, tokens: 475_000, cost: 0, standard_cost: 0 },
+      grok_local_usage_7d: { requests: 99, tokens: 990_000, cost: 0, standard_cost: 0 },
+      grok_request_quota: { limit: 100, remaining: 20 },
+      grok_token_quota: { limit: 2_000_000, remaining: 1_500_000 }
+    }
+    const i18n = createI18n({ legacy: false, locale, fallbackLocale: false, messages: { en, zh } })
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({ id: 4542, platform: 'grok' }),
+        desktopBatch: { read: () => ({ data: usage, pending: false, failed: false }), beginRowUpdate: vi.fn() }
+      },
+      global: { plugins: [i18n], stubs: { GrokQuotaProbeCell: true } }
+    })
+    try {
+      await flushPromises()
+      const bars = wrapper.findAllComponents(UsageProgressBar)
+      expect(bars.map(bar => [bar.props('label'), bar.props('utilization')])).toEqual([['24h', 95]])
+      expect(bars[0].attributes('title')).toBe(title)
+      expect(wrapper.text()).toContain('3 req')
+      expect(wrapper.text()).toContain('475.0K')
+      expect(wrapper.text()).not.toContain('99 req')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([
     ['en', 'Grok request quota remaining', 'Grok token quota remaining'],
     ['zh', 'Grok 剩余请求配额', 'Grok 剩余 Token 配额']
   ] as const)('renders localized Grok meters with clamped values and independent resets in %s', async (locale, requestLabel, tokenLabel) => {

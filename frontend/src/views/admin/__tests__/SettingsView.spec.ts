@@ -920,6 +920,31 @@ describe("admin SettingsView payment visible method controls", () => {
       grok_default_text_model: "grok-4.7",
       grok_cross_client_model_map_enabled: true,
     }));
+    expect(toggle.element.checked).toBe(true);
+    expect(wrapper.get<HTMLInputElement>("#grok-default-text-model").element.value).toBe("grok-4.7");
+    await toggle.setValue(false);
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(2);
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      grok_default_text_model: "grok-4.7",
+      grok_cross_client_model_map_enabled: false,
+    }));
+    expect(toggle.element.checked).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("AC23: does not render the removed global x_search price control", async () => {
+    const wrapper = mountView();
+    try {
+      await flushPromises();
+      await openSecurityTab(wrapper);
+      expect(wrapper.find("#settings-x-search-price").exists()).toBe(false);
+      expect(wrapper.text()).not.toContain("admin.settings.registration.xSearchPrice");
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it("manages balance low notification excluded users", async () => {
