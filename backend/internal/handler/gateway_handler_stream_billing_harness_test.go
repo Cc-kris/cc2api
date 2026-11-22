@@ -30,6 +30,8 @@ type streamBillingUpstreamStep struct {
 	body    string
 	readErr error
 	status  int
+	// stall makes the body block on Read until Close, modelling a silent upstream.
+	stall bool
 }
 
 type streamBillingUpstream struct {
@@ -81,6 +83,9 @@ func (u *streamBillingUpstream) Do(req *http.Request, _ string, accountID int64,
 		header.Set("Content-Type", "application/json")
 	}
 	header.Set("X-Request-Id", "upstream-req")
+	if step.stall {
+		return &http.Response{StatusCode: status, Header: header, Body: newStreamBillingStallBody()}, nil
+	}
 	return &http.Response{
 		StatusCode: status,
 		Header:     header,
@@ -112,6 +117,26 @@ func (b *streamBillingBody) Read(p []byte) (int, error) {
 }
 
 func (b *streamBillingBody) Close() error { return nil }
+
+// streamBillingStallBody blocks Read until Close, so the gateway idle timer is the only way out.
+type streamBillingStallBody struct {
+	release chan struct{}
+	once    sync.Once
+}
+
+func newStreamBillingStallBody() *streamBillingStallBody {
+	return &streamBillingStallBody{release: make(chan struct{})}
+}
+
+func (b *streamBillingStallBody) Read(p []byte) (int, error) {
+	<-b.release
+	return 0, io.EOF
+}
+
+func (b *streamBillingStallBody) Close() error {
+	b.once.Do(func() { close(b.release) })
+	return nil
+}
 
 // streamBillingRepo 记录每一次 UsageBillingRepository.Apply，并按 request_id 去重（模拟 usage_billing_dedup）。
 type streamBillingRepo struct {
@@ -210,7 +235,7 @@ func newStreamBillingHarnessWithBillingCache(t *testing.T, anyError bool, accoun
 	return h
 }
 
-func newStreamBillingHarnessWithRepositories(t *testing.T, anyError bool, accounts []*service.Account, steps map[int64][]streamBillingUpstreamStep, billingCacheSvc *service.BillingCacheService, usageRepo service.UsageLogRepository, billingRepo service.UsageBillingRepository) *streamBillingHarness {
+func newStreamBillingHarnessWithRepositories(t *testing.T, anyError bool, accounts []*service.Account, steps map[int64][]streamBillingUpstreamStep, billingCacheSvc *service.BillingCacheService, usageRepo service.UsageLogRepository, billingRepo service.UsageBillingRepository, cfgOpts ...func(*config.Config)) *streamBillingHarness {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -234,6 +259,9 @@ func newStreamBillingHarnessWithRepositories(t *testing.T, anyError bool, accoun
 	cfg.Gateway.MaxLineSize = 1 << 20
 	cfg.Gateway.FailoverOnAnyError = anyError
 	cfg.Gateway.FailoverSameAccountRetries = 0
+	for _, opt := range cfgOpts {
+		opt(cfg)
+	}
 
 	upstream := newStreamBillingUpstream(steps)
 

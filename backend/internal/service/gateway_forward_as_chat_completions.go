@@ -313,7 +313,13 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
+			// The JSON error is the whole response when nothing was written before it.
+			// Commit it so the handler's SSE fallback cannot append an error event after it.
+			wasWritten := c.Writer.Written()
 			writeGatewayCCError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
+			if !wasWritten {
+				MarkResponseCommitted(c)
+			}
 			return nil, err
 		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
