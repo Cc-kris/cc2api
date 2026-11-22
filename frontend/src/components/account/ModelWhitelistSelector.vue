@@ -136,7 +136,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, useId } from 'vue'
+import { ref, computed, useId, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { accountsAPI } from '@/api/admin/accounts'
@@ -263,12 +263,33 @@ const fillRelated = () => {
   emit('update:modelValue', newModels)
 }
 
+// Generation counter: any account switch or unmount invalidates pending sync replies.
+let upstreamSyncVersion = 0
+
+watch(
+  () => props.accountId,
+  () => {
+    upstreamSyncVersion += 1
+    isSyncingUpstream.value = false
+  }
+)
+
+onUnmounted(() => {
+  upstreamSyncVersion += 1
+})
+
 const syncUpstreamModels = async () => {
   if (!props.accountId || isSyncingUpstream.value) return
 
+  const syncVersion = upstreamSyncVersion
+  const isCurrentSync = () => syncVersion === upstreamSyncVersion
+  const requestedAccountId = props.accountId
   isSyncingUpstream.value = true
   try {
-    const result = await accountsAPI.syncUpstreamModels(props.accountId)
+    const result = await accountsAPI.syncUpstreamModels(requestedAccountId)
+    // The modal may have switched to another account while the sync was pending.
+    // Drop that reply so the previous account's upstream models never enter the current draft.
+    if (!isCurrentSync()) return
     const upstreamModels = result.models.map(model => model.trim()).filter(Boolean)
     if (upstreamModels.length === 0) {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsEmpty'))
@@ -291,10 +312,11 @@ const syncUpstreamModels = async () => {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsNoChanges', { count: upstreamModels.length }))
     }
   } catch (error) {
+    if (!isCurrentSync()) return
     const message = error instanceof Error ? error.message : t('admin.accounts.syncUpstreamModelsFailed')
     appStore.showError(t('admin.accounts.syncUpstreamModelsError', { message }))
   } finally {
-    isSyncingUpstream.value = false
+    if (isCurrentSync()) isSyncingUpstream.value = false
   }
 }
 
