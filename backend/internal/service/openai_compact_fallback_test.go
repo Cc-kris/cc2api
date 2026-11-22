@@ -226,6 +226,7 @@ func TestOpenAICompactFallbackForward(t *testing.T) {
 				{"buffered SSE exhausted", nativePath, nativeInput, fallback, terminal, "", 200, true, true},
 				{"legacy already mapped", legacyPath, ordinaryInput, fallback, terminal, "", 200, false, false},
 				{"ordinary request", nativePath, ordinaryInput, fallback, unavailable, "", 400, false, false},
+				{"ordinary request terminal context error", nativePath, ordinaryInput, fallback, terminal, "", 200, false, false},
 				{"no mapping", nativePath, nativeInput, "", terminal, "", 200, false, false},
 				{"same target", nativePath, nativeInput, requested, terminal, "", 200, false, false},
 				{"echoed input", nativePath, nativeInput, fallback, echo, "", 400, false, false},
