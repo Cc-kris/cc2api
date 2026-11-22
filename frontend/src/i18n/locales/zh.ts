@@ -4060,6 +4060,8 @@ export default {
         forceEnableWarning: '强制启用会跳过计费资格检查，上游仍可能拒绝媒体生成。',
         loadFailed: '无法读取媒体生成资格，请重新打开编辑窗口后重试。',
         partialSave: '账号设置已保存，但媒体资格更新未能确认。请核对当前模式后再重试。',
+        partialSaveToast: '账号「{name}」已保存，但媒体资格变更未生效。请重新打开该账号核对当前模式。',
+        partialSaveUnconfirmedToast: '账号「{name}」已保存，媒体资格更新已发出，但结果未能确认。请重新打开该账号核对当前模式。',
         reasons: {
           override_enabled: '手动启用',
           override_disabled: '手动禁用',

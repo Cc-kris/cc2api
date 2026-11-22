@@ -3901,6 +3901,8 @@ export default {
         forceEnableWarning: 'Force enable bypasses the billing check. The provider may still deny media generation.',
         loadFailed: 'Could not load media eligibility. Reopen the editor to retry.',
         partialSave: 'Account settings were saved, but the media eligibility update could not be confirmed. Review the current mode before retrying.',
+        partialSaveToast: 'Account "{name}" was saved, but its media eligibility change was not applied. Reopen the account to review the current mode.',
+        partialSaveUnconfirmedToast: 'Account "{name}" was saved, and the media eligibility update was sent, but its result could not be confirmed. Reopen the account to check the current mode.',
         reasons: {
           override_enabled: 'Manually enabled',
           override_disabled: 'Manually disabled',

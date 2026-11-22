@@ -3935,10 +3935,16 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
   const version = grokMediaVersion
   const desiredMediaMode = grokMediaMode.value
   const mediaChanged = grokMediaState.value?.account_id === accountID && grokMediaState.value.mode !== desiredMediaMode
+  const originalAccountName = props.account?.name ?? ''
   submitting.value = true
   try {
     const updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
     if (!currentGrokMediaView(accountID, version)) {
+      // The user switched accounts during the primary save, so the old account's media PUT is skipped.
+      // Report that once, naming the original account, instead of silently dropping the requested change.
+      if (mediaChanged) {
+        appStore.showWarning(t('admin.accounts.grokMediaEligibility.partialSaveToast', { name: originalAccountName }))
+      }
       emit('updated', updatedAccount)
       return
     }
@@ -3961,6 +3967,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
           if (currentGrokMediaView(accountID, version)) {
             grokMediaError.value = t('admin.accounts.grokMediaEligibility.partialSave')
           }
+        } else {
+          // The PUT was already dispatched and then failed after the user switched accounts.
+          // Its outcome is unconfirmed, so the warning must not say the change was definitely unapplied.
+          appStore.showWarning(t('admin.accounts.grokMediaEligibility.partialSaveUnconfirmedToast', { name: originalAccountName }))
         }
         emit('updated', updatedAccount)
         return
