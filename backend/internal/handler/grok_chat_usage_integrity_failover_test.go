@@ -27,11 +27,12 @@ const (
 // The fixture returns detail-only usage until an account with real aggregate
 // usage is selected. No network transport is used.
 type grokUsageFailoverUpstream struct {
-	t         *testing.T
-	validID   int64
-	wireModel string
-	calls     []int64
-	request   *gin.Context
+	t          *testing.T
+	validID    int64
+	wireModel  string
+	commitText bool
+	calls      []int64
+	request    *gin.Context
 }
 
 func (u *grokUsageFailoverUpstream) Do(req *http.Request, proxy string, id int64, _ int) (*http.Response, error) {
@@ -51,6 +52,8 @@ func (u *grokUsageFailoverUpstream) Do(req *http.Request, proxy string, id int64
 	response := fmt.Sprintf("data: {\"id\":\"detail-only-%d\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}],\"usage\":{\"prompt_tokens_details\":{\"image_tokens\":99}}}\n\n", id, u.wireModel)
 	if id == u.validID {
 		response = fmt.Sprintf("data: {\"id\":\"chatcmpl-good\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"success-text\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n", u.wireModel)
+	} else if u.commitText {
+		response = fmt.Sprintf("data: {\"id\":\"chatcmpl-partial\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"live content\"}}]}\n\n", u.wireModel) + response
 	}
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(response + "data: [DONE]\n\n"))}, nil
 }
@@ -59,7 +62,7 @@ func (u *grokUsageFailoverUpstream) DoWithTLS(req *http.Request, proxy string, i
 	return u.Do(req, proxy, id, concurrency)
 }
 
-func TestGrokChatDetailOnlyUsageNeverCommitsFailedAccount(t *testing.T) {
+func TestGrokChatDetailOnlyUsageRespectsCommitBoundary(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const firstID, secondID = 54601, 54602
 	for _, tc := range []struct {
@@ -67,9 +70,11 @@ func TestGrokChatDetailOnlyUsageNeverCommitsFailedAccount(t *testing.T) {
 		validID    int64
 		compatible bool
 		channel    bool
+		commitText bool
 	}{
 		{name: "second account completes", validID: secondID},
 		{name: "both accounts lack aggregate usage"},
+		{name: "live content prevents replay to a valid backup", validID: secondID, commitText: true},
 		{name: "compatible mapped alias fails over", validID: secondID, compatible: true},
 		{name: "compatible mapped alias fails closed", compatible: true},
 		{name: "channel mapped alias fails closed", compatible: true, channel: true},
@@ -110,7 +115,7 @@ func TestGrokChatDetailOnlyUsageNeverCommitsFailedAccount(t *testing.T) {
 				ID: 54603, GroupID: &group.ID, Group: group, User: &service.User{ID: 54604, Status: service.StatusActive},
 			})
 			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 54604})
-			upstream := &grokUsageFailoverUpstream{t: t, validID: tc.validID, wireModel: wireModel, request: c}
+			upstream := &grokUsageFailoverUpstream{t: t, validID: tc.validID, wireModel: wireModel, commitText: tc.commitText, request: c}
 			var channelSvc *service.ChannelService
 			if tc.channel {
 				channelSvc = service.NewChannelService(&openAIWSUsageHandlerChannelRepoStub{
@@ -128,6 +133,15 @@ func TestGrokChatDetailOnlyUsageNeverCommitsFailedAccount(t *testing.T) {
 			h := NewOpenAIGatewayHandler(svc, service.NewConcurrencyService(nil), billing, service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, cfg)
 			h.ChatCompletions(c)
 
+			if tc.commitText {
+				require.Equal(t, []int64{firstID}, upstream.calls)
+				require.Equal(t, http.StatusOK, rec.Code, "status was already committed with live content")
+				require.Equal(t, 1, strings.Count(rec.Body.String(), "live content"))
+				require.NotContains(t, rec.Body.String(), "success-text")
+				require.NotContains(t, rec.Body.String(), "[DONE]")
+				require.Empty(t, usage.snapshot())
+				return
+			}
 			require.Equal(t, []int64{firstID, secondID}, upstream.calls)
 			require.NotContains(t, rec.Body.String(), "detail-only-")
 			if tc.validID == 0 {
