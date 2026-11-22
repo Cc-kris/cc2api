@@ -21,7 +21,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func newCompactionWireRouter(t *testing.T, upstreamURL string, enabled bool) *gin.Engine {
+func newCompactionWireRouter(t *testing.T, upstream *inMemoryHTTPServer, enabled bool) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{}
@@ -37,12 +37,15 @@ func newCompactionWireRouter(t *testing.T, upstreamURL string, enabled bool) *gi
 	accounts := &openAIWSUsageHandlerAccountRepoStub{account: service.Account{
 		ID: 701, Name: "compaction-wire", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
 		Status: service.StatusActive, Schedulable: true, Concurrency: 2,
-		Credentials: map[string]any{"api_key": "test-key", "base_url": upstreamURL, "compact_model_mapping": map[string]any{"gpt-5.4": "legacy-compact"}},
+		Credentials: map[string]any{"api_key": "test-key", "base_url": upstream.URL, "compact_model_mapping": map[string]any{"gpt-5.4": "legacy-compact"}},
 		// A known legacy-compact-negative account must still serve native v2.
 		Extra: map[string]any{"openai_passthrough": true, "openai_compact_supported": false},
 	}}
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gateway := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, repository.NewHTTPUpstream(cfg), &service.DeferredService{}, nil, nil, nil, nil, settings, nil, nil)
+	t.Cleanup(billing.Stop)
+	transport, ok := upstream.Client.Transport.(*http.Transport)
+	require.True(t, ok)
+	gateway := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, billing, repository.NewHTTPUpstreamWithDirectDialContext(cfg, transport.DialContext), &service.DeferredService{}, nil, nil, nil, nil, settings, nil, nil)
 	cache := &concurrencyCacheMock{
 		acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
 		acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
@@ -64,22 +67,20 @@ func newCompactionWireRouter(t *testing.T, upstreamURL string, enabled bool) *gi
 
 func TestRemoteCompactionV2Disabled_HTTPAndWSWire(t *testing.T) {
 	var calls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
-	defer upstream.Close()
-	router := newCompactionWireRouter(t, upstream.URL, false)
+	router := newCompactionWireRouter(t, upstream, false)
 	payload := `{"model":"gpt-5.4","stream":true,"input":[{"type":"compaction_trigger"}]}`
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(payload)))
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
 	require.Equal(t, "remote_compaction_v2_disabled", gjson.Get(recorder.Body.String(), "error.type").String())
-	server := httptest.NewServer(router)
-	defer server.Close()
+	server := newInMemoryHTTPServerHandle(t, router)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+	conn, _, err := coderws.Dial(ctx, server.URL+"/v1/responses", &coderws.DialOptions{HTTPClient: server.Client})
 	require.NoError(t, err)
 	defer conn.CloseNow()
 	// WS response.create is implicitly streaming; omission must not bypass switch.
@@ -99,15 +100,14 @@ func TestNativeCompactionV2_ResponsesWireAndBetaWithoutLegacyCapability(t *testi
 		trigger           string
 	}
 	observed := make(chan outbound, 1)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		observed <- outbound{r.URL.Path, r.Header.Get("x-codex-beta-features"), gjson.GetBytes(body, "model").String(), gjson.GetBytes(body, "stream").Bool(), gjson.GetBytes(body, "input.0.type").String()}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("x-codex-turn-state", "state-native")
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_native\",\"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n")
 	}))
-	defer upstream.Close()
-	router := newCompactionWireRouter(t, upstream.URL, true)
+	router := newCompactionWireRouter(t, upstream, true)
 	request := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(`{"model":"gpt-5.4","stream":true,"input":[{"type":"compaction_trigger"}]}`))
 	request.Header.Set("session-id", "native-session")
 	recorder := httptest.NewRecorder()
