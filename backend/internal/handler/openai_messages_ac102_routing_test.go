@@ -22,11 +22,15 @@ import (
 // harness supplies the deterministic reply and captures the consumed body.
 type ac102RoutingUpstream struct {
 	*streamBillingUpstream
-	method, url, auth string
+	method, url, proxy string
+	header             http.Header
+	profile            service.HTTPUpstreamProfile
 }
 
 func (u *ac102RoutingUpstream) Do(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
-	u.method, u.url, u.auth = req.Method, req.URL.String(), req.Header.Get("Authorization")
+	u.method, u.url, u.proxy = req.Method, req.URL.String(), proxy
+	u.header = req.Header.Clone()
+	u.profile = service.HTTPUpstreamProfileFromContext(req.Context())
 	return u.streamBillingUpstream.Do(req, proxy, id, concurrency)
 }
 
@@ -34,10 +38,25 @@ func (u *ac102RoutingUpstream) DoWithTLS(req *http.Request, proxy string, id int
 	return u.Do(req, proxy, id, concurrency)
 }
 
+type ac102BlockingFastPolicyRepo struct {
+	service.SettingRepository
+	policyReads int
+}
+
+func (r *ac102BlockingFastPolicyRepo) GetValue(_ context.Context, key string) (string, error) {
+	if key != service.SettingKeyOpenAIFastPolicySettings {
+		return "", service.ErrSettingNotFound
+	}
+	r.policyReads++
+	return `{"rules":[{"service_tier":"priority","action":"block","scope":"all"}]}`, nil
+}
+
 func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const (
 		apiOrigin   = "https://ac102-upstream.invalid"
+		proxyURL    = "http://ac102-proxy.invalid:3128"
+		fastBeta    = "fast-mode-2026-02-01"
 		chatURL     = apiOrigin + "/v1/chat/completions"
 		responseURL = apiOrigin + "/v1/responses"
 		oauthURL    = "https://chatgpt.com/backend-api/codex/responses"
@@ -54,6 +73,7 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 		status   int
 	}{
 		{"auto unsupported", openai_compat.ResponsesSupportModeAuto, false, chatURL, http.StatusOK},
+		{"forced Chat with proxy and Fast beta", openai_compat.ResponsesSupportModeForceChatCompletions, true, chatURL, http.StatusOK},
 		{"auto supported", openai_compat.ResponsesSupportModeAuto, true, responseURL, http.StatusOK},
 		{"forced Responses overrides negative probe", openai_compat.ResponsesSupportModeForceResponses, false, responseURL, http.StatusOK},
 		{"OAuth ignores forced Chat", openai_compat.ResponsesSupportModeForceChatCompletions, false, oauthURL, http.StatusOK},
@@ -90,6 +110,14 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			})}
 			usage, billing := &streamBillingUsageLogRepo{}, newStreamBillingRepo()
 			cfg := &config.Config{}
+			forcedChat := tc.mode == openai_compat.ResponsesSupportModeForceChatCompletions && tc.wantURL == chatURL
+			var settings *service.SettingService
+			policyRepo := &ac102BlockingFastPolicyRepo{}
+			if forcedChat {
+				account.Proxy = &service.Proxy{ID: 10216, Protocol: "http", Host: "ac102-proxy.invalid", Port: 3128, Status: service.StatusActive}
+				account.ProxyID = &account.Proxy.ID
+				settings = service.NewSettingService(policyRepo, cfg)
+			}
 			cfg.Default.RateMultiplier = 1
 			cfg.Gateway.MaxAccountSwitches = 2
 			cache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil)
@@ -102,7 +130,7 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 				&openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{account, backup}},
 				usage, billing, nil, nil, nil, nil, cfg, nil, concurrency,
 				service.NewBillingService(cfg, nil), nil, cache, upstream, &service.DeferredService{},
-				nil, nil, nil, nil, nil, nil, nil,
+				nil, nil, nil, nil, settings, nil, nil,
 			)
 			h := NewOpenAIGatewayHandler(gateway, concurrency, cache, &service.APIKeyService{}, nil, nil, nil, cfg)
 			group := &service.Group{ID: 10213, Hydrated: true, Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1, AllowMessagesDispatch: true}
@@ -117,15 +145,28 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", strings.NewReader(requestBody)))
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", strings.NewReader(requestBody))
+			if forcedChat {
+				req.Header.Set("anthropic-beta", fastBeta)
+			}
+			router.ServeHTTP(rec, req)
 
 			require.Len(t, upstream.requests, 1, "neither retry nor reroute this request")
 			require.EqualValues(t, primaryID, upstream.requests[0].accountID)
 			require.Equal(t, http.MethodPost, upstream.method)
 			require.Equal(t, tc.wantURL, upstream.url)
-			require.Equal(t, wantAuth, upstream.auth)
+			require.Equal(t, wantAuth, upstream.header.Get("Authorization"))
 			body := gjson.ParseBytes(upstream.requests[0].body)
 			require.Equal(t, "gpt-5.4", body.Get("model").String())
+			if forcedChat {
+				require.Equal(t, proxyURL, upstream.proxy)
+				require.Equal(t, service.HTTPUpstreamProfileOpenAI, upstream.profile)
+				require.Equal(t, "application/json", upstream.header.Get("Content-Type"))
+				require.Equal(t, "application/json", upstream.header.Get("Accept"))
+				require.Empty(t, upstream.header.Get("anthropic-beta"))
+				require.False(t, body.Get("service_tier").Exists(), "Chat-only Messages must not promote the Fast beta to priority")
+				require.Zero(t, policyRepo.policyReads, "Chat-only Messages must not consult OpenAI Fast policy")
+			}
 			if tc.wantURL == chatURL {
 				require.False(t, body.Get("input").Exists())
 				require.False(t, body.Get("stream").Bool())
