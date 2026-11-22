@@ -35,7 +35,6 @@ func TestLargeRequestLimiter_QueuesLargeRequests(t *testing.T) {
 		if current == 1 {
 			close(firstStarted)
 			<-releaseFirst
-			close(firstDone)
 		}
 		c.Status(http.StatusOK)
 	})
@@ -43,7 +42,15 @@ func TestLargeRequestLimiter_QueuesLargeRequests(t *testing.T) {
 	req1 := httptest.NewRequest(http.MethodPost, "/t", nil)
 	req1.ContentLength = 16
 	rec1 := httptest.NewRecorder()
-	go r.ServeHTTP(rec1, req1)
+	go func() {
+		defer close(firstDone)
+		r.ServeHTTP(rec1, req1)
+	}()
+	release := sync.OnceFunc(func() { close(releaseFirst) })
+	t.Cleanup(func() {
+		release()
+		<-firstDone
+	})
 	<-firstStarted
 
 	req2 := httptest.NewRequest(http.MethodPost, "/t", nil)
@@ -61,7 +68,7 @@ func TestLargeRequestLimiter_QueuesLargeRequests(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	close(releaseFirst)
+	release()
 	<-firstDone
 	<-done2
 
