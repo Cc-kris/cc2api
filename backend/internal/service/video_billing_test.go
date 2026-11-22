@@ -143,7 +143,7 @@ func TestAPIKeyAuthSnapshotVideoModelPrices(t *testing.T) {
 	prices := map[string]map[string]float64{"grok-imagine-video-2": {"720p": 0}}
 	apiKey := &APIKey{GroupID: &groupID, Group: &Group{ID: groupID, VideoModelPrices: prices}, User: &User{ID: 11}}
 	snapshot := svc.snapshotFromAPIKey(context.Background(), apiKey)
-	require.Equal(t, 15, snapshot.Version)
+	require.Equal(t, apiKeyAuthSnapshotVersion, snapshot.Version)
 	prices["grok-imagine-video-2"]["720p"] = 1
 	restored := svc.snapshotToAPIKey("test", snapshot)
 	require.Equal(t, 0.0, restored.Group.VideoModelPrices["grok-imagine-video-2"]["720p"])
@@ -157,7 +157,7 @@ func TestAPIKeyAuthSnapshotModelsListConfigRoundTrip(t *testing.T) {
 	cfg := GroupModelsListConfig{Enabled: true, Models: []string{"gemini-2.5-pro", "gpt-5.1"}}
 	apiKey := &APIKey{GroupID: &groupID, Group: &Group{ID: groupID, ModelsListConfig: cfg}, User: &User{ID: 12}}
 	snapshot := svc.snapshotFromAPIKey(context.Background(), apiKey)
-	require.Equal(t, 15, snapshot.Version)
+	require.Equal(t, apiKeyAuthSnapshotVersion, snapshot.Version)
 	restored := svc.snapshotToAPIKey("test", snapshot)
 	require.Equal(t, cfg, restored.Group.ModelsListConfig)
 	require.True(t, restored.Group.CustomModelsListEnabled())
