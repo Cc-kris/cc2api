@@ -66,11 +66,14 @@ func TestGrokChatDetailOnlyUsageNeverCommitsFailedAccount(t *testing.T) {
 		name       string
 		validID    int64
 		compatible bool
+		channel    bool
 	}{
 		{name: "second account completes", validID: secondID},
 		{name: "both accounts lack aggregate usage"},
 		{name: "compatible mapped alias fails over", validID: secondID, compatible: true},
 		{name: "compatible mapped alias fails closed", compatible: true},
+		{name: "channel mapped alias fails closed", compatible: true, channel: true},
+		{name: "channel mapped alias fails over", validID: secondID, compatible: true, channel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{RunMode: config.RunModeSimple}
@@ -89,7 +92,9 @@ func TestGrokChatDetailOnlyUsageNeverCommitsFailedAccount(t *testing.T) {
 					Credentials: map[string]any{"api_key": "fixture-" + strconv.FormatInt(id, 10), "base_url": "https://" + grokUsageFailoverHost},
 				}
 				if tc.compatible {
-					account.Credentials["model_mapping"] = map[string]any{clientModel: wireModel}
+					if !tc.channel {
+						account.Credentials["model_mapping"] = map[string]any{clientModel: wireModel}
+					}
 					account.Extra = map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions)}
 				}
 				accounts = append(accounts, account)
@@ -106,9 +111,19 @@ func TestGrokChatDetailOnlyUsageNeverCommitsFailedAccount(t *testing.T) {
 			})
 			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 54604})
 			upstream := &grokUsageFailoverUpstream{t: t, validID: tc.validID, wireModel: wireModel, request: c}
+			var channelSvc *service.ChannelService
+			if tc.channel {
+				channelSvc = service.NewChannelService(&openAIWSUsageHandlerChannelRepoStub{
+					channels: []service.Channel{{
+						ID: 54610, Name: "grok-alias-channel", Status: service.StatusActive, GroupIDs: []int64{group.ID},
+						ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {clientModel: wireModel}},
+					}},
+					groupPlatforms: map[int64]string{group.ID: service.PlatformOpenAI},
+				}, nil, nil, nil)
+			}
 			svc := service.NewOpenAIGatewayService(
 				&openAIWSSilentRetryAccountRepoStub{accounts: accounts}, usage, nil, nil, nil, nil, nil, cfg, nil, nil,
-				service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+				service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, channelSvc, nil, nil, nil, nil,
 			)
 			h := NewOpenAIGatewayHandler(svc, service.NewConcurrencyService(nil), billing, service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, cfg)
 			h.ChatCompletions(c)

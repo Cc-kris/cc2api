@@ -1,11 +1,28 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 )
+
+type channelRequestedModelContextKey struct{}
+
+// WithChannelRequestedModel records the client-requested model when a channel
+// mapping rewrote the body model. It feeds only the Grok usage classifier.
+func WithChannelRequestedModel(ctx context.Context, requestedModel string) context.Context {
+	return context.WithValue(ctx, channelRequestedModelContextKey{}, requestedModel)
+}
+
+func channelRequestedModelFromGin(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	requested, _ := c.Request.Context().Value(channelRequestedModelContextKey{}).(string)
+	return requested
+}
 
 const (
 	GrokMissingUsageReason  GatewayFailureReason = "grok_missing_usage"

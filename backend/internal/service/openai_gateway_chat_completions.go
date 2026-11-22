@@ -685,7 +685,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
 
-	if requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, finalResponse.Model) {
+	if requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, finalResponse.Model, channelRequestedModelFromGin(c)) {
 		if finalResponse.Usage != nil {
 			usage.CacheCreationInputTokens = finalResponse.Usage.CacheCreationInputTokens
 		}
@@ -805,7 +805,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 	}
 
-	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel)
+	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, channelRequestedModelFromGin(c))
 	missingUsage := func() error {
 		return newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
 	}
