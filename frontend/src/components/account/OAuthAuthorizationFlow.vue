@@ -1059,6 +1059,8 @@ const handleImportCodexSession = () => {
 }
 
 const handleImportCodexPAT = () => {
+  // Block repeat submits while the parent is still awaiting the previous request.
+  if (props.loading) return
   if (codexPATInput.value.trim()) {
     emit('import-codex-pat', codexPATInput.value.trim())
   }

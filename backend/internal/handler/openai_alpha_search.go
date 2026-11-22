@@ -147,9 +147,12 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, time.Since(attemptStarted).Milliseconds())
 		h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, err == nil && result != nil, nil)
 		if err == nil && result != nil {
-			upstreamEndpoint := EndpointAlphaSearch
-			if account.Type == service.AccountTypeOAuth {
-				upstreamEndpoint = "/backend-api/codex/alpha/search"
+			upstreamEndpoint := result.UpstreamEndpoint
+			if upstreamEndpoint == "" {
+				upstreamEndpoint = EndpointAlphaSearch
+				if account.Type == service.AccountTypeOAuth {
+					upstreamEndpoint = "/backend-api/codex/alpha/search"
+				}
 			}
 			input := &service.OpenAIRecordUsageInput{
 				Result: result, APIKey: apiKey, User: apiKey.User, Account: account, Subscription: subscription,

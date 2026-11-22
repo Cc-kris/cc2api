@@ -9,6 +9,7 @@ import (
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
@@ -18,6 +19,15 @@ type OpenAIOAuthService struct {
 	proxyRepo            ProxyRepository
 	oauthClient          OpenAIOAuthClient
 	privacyClientFactory PrivacyClientFactory // 用于调用 chatgpt.com/backend-api（ImpersonateChrome）
+	// codexPATRoundTripper, when set, replaces the proxy-aware HTTP client for
+	// PAT validation. It is nil in production, so validation keeps the default path.
+	codexPATRoundTripper http.RoundTripper
+}
+
+// SetCodexPATRoundTripper injects the transport used to validate Codex PATs.
+// Production code never calls it; tests use it to keep validation in-process.
+func (s *OpenAIOAuthService) SetCodexPATRoundTripper(rt http.RoundTripper) {
+	s.codexPATRoundTripper = rt
 }
 
 // NewOpenAIOAuthService creates a new OpenAI OAuth service
@@ -291,6 +301,11 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	if account.Type != AccountTypeOAuth {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
 	}
+	// PAT accounts have no OAuth refresh session. They are re-validated through
+	// the PAT identity path instead.
+	if account.IsOpenAIPersonalAccessToken() {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_CODEX_PAT_NO_REFRESH", "Codex personal access token accounts are validated, not refreshed")
+	}
 
 	refreshToken := account.GetCredential("refresh_token")
 	if refreshToken == "" {
@@ -366,6 +381,54 @@ func (s *OpenAIOAuthService) BuildAccountCredentials(tokenInfo *OpenAITokenInfo)
 		creds["client_id"] = strings.TrimSpace(tokenInfo.ClientID)
 	}
 
+	return creds
+}
+
+// ValidateCodexPersonalAccessToken validates a Codex at-* PAT against the fixed
+// official whoami endpoint through the validated HTTP client for proxyURL. An
+// invalid proxy fails the call instead of falling back to a direct connection.
+func (s *OpenAIOAuthService) ValidateCodexPersonalAccessToken(ctx context.Context, accessToken, proxyURL string) (*CodexPATWhoami, error) {
+	if s.codexPATRoundTripper != nil {
+		validator, err := NewCodexPATValidator(s.codexPATRoundTripper)
+		if err != nil {
+			return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_PAT_VALIDATOR_UNAVAILABLE", "codex PAT validator is unavailable")
+		}
+		return validator.Validate(ctx, accessToken)
+	}
+	client, err := httpclient.GetClient(httpclient.Options{
+		ProxyURL:              proxyURL,
+		Timeout:               openAICodexPATTimeout,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ValidateResolvedIP:    true,
+	})
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_CODEX_PAT_PROXY_INVALID", "invalid proxy configuration")
+	}
+	validator, err := NewCodexPATValidator(client.Transport)
+	if err != nil {
+		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_PAT_VALIDATOR_UNAVAILABLE", "codex PAT validator is unavailable")
+	}
+	return validator.Validate(ctx, accessToken)
+}
+
+// BuildCodexPATAccountCredentials builds the credentials for a PAT account from
+// the validated identity. A PAT has no refresh token and no expiry from the
+// OAuth flow, so only the access token and identity fields are stored, along
+// with the server-owned PAT markers.
+func (s *OpenAIOAuthService) BuildCodexPATAccountCredentials(accessToken string, whoami *CodexPATWhoami) map[string]any {
+	creds := map[string]any{
+		"access_token":                    accessToken,
+		"token_type":                      "Bearer",
+		openAIAuthModeCredentialKey:       OpenAIAuthModePersonalAccessToken,
+		openAIAuthModeLegacyCredentialKey: "personal_access_token",
+	}
+	if whoami != nil {
+		creds["email"] = whoami.Email
+		creds["chatgpt_account_id"] = whoami.ChatGPTAccountID
+		creds["chatgpt_user_id"] = whoami.ChatGPTUserID
+		creds["plan_type"] = whoami.PlanType
+		creds["chatgpt_account_is_fedramp"] = whoami.ChatGPTAccountFedRAMP
+	}
 	return creds
 }
 

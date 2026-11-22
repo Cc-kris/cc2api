@@ -166,12 +166,13 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 		return nil, fmt.Errorf("sanitize alpha search body: %w", err)
 	}
 
-	token, _, err := s.GetAccessToken(ctx, account)
-	if err != nil {
-		return nil, err
+	// A PAT account with a proxy ID but no loaded proxy must not dispatch direct.
+	// Fail over before any credential lookup. Ordinary accounts are unchanged.
+	if account.IsOpenAIPersonalAccessToken() && account.ProxyID != nil && account.Proxy == nil {
+		return nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway}
 	}
 
-	req, err := s.buildOpenAIAlphaSearchRequest(ctx, c, account, sanitized, token)
+	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +181,17 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	// Codex PAT accounts cannot use standalone alpha/search (no_matching_rule),
+	// so they take the hosted web_search Responses path instead.
+	if account.IsOpenAIPersonalAccessToken() {
+		return s.forwardAlphaSearchPATViaResponses(ctx, c, account, sanitized, token, proxyURL, requestedModel, upstreamModel)
+	}
+
+	req, err := s.buildOpenAIAlphaSearchRequest(ctx, c, account, sanitized, token)
+	if err != nil {
+		return nil, err
+	}
+
 	upstreamStart := time.Now()
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())

@@ -12,6 +12,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -24,14 +25,23 @@ func TestOpenAIAlphaSearchDispatchAndBilling(t *testing.T) {
 		name, groupPlatform                 string
 		firstStatus, lastStatus, wantStatus int
 		wantCalls                           []int64
+		firstPAT, searchCompleted           bool
 	}{
 		{name: "unsupported endpoint switches and bills only success", groupPlatform: service.PlatformOpenAI, firstStatus: 405, lastStatus: 200, wantStatus: 200, wantCalls: []int64{3, 4}},
 		{name: "terminal error is never billed", groupPlatform: service.PlatformOpenAI, firstStatus: 400, wantStatus: 400, wantCalls: []int64{3}},
 		{name: "non OpenAI group never dispatches", groupPlatform: service.PlatformGrok, wantStatus: 404},
 		{name: "invalid success JSON fails without billing", groupPlatform: service.PlatformOpenAI, firstStatus: 200, lastStatus: 200, wantStatus: 502, wantCalls: []int64{3, 4}},
+		{name: "completed PAT search bills the admitted quote", groupPlatform: service.PlatformOpenAI, firstPAT: true, searchCompleted: true, wantStatus: 200, wantCalls: []int64{3}},
+		{name: "PAT response without completed search fails over before billing", groupPlatform: service.PlatformOpenAI, firstPAT: true, lastStatus: 200, wantStatus: 200, wantCalls: []int64{3, 4}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			group := &service.Group{ID: 901, Platform: tc.groupPlatform, Status: service.StatusActive, RateMultiplier: 2}
+			wantCost := 0.02
+			if tc.firstPAT {
+				price := decimal.RequireFromString("0.01234567")
+				group.WebSearchPricePerCall = &price
+				wantCost = 0.02469134
+			}
 			user := &service.User{ID: 903, Status: service.StatusActive, Balance: 10}
 			accounts := &openAIWSSilentRetryAccountRepoStub{}
 			for _, id := range []int64{1, 2, 3, 4} {
@@ -46,18 +56,40 @@ func TestOpenAIAlphaSearchDispatchAndBilling(t *testing.T) {
 				if id == 2 {
 					account.GroupIDs = []int64{902}
 				}
+				if id == 3 && tc.firstPAT {
+					account.Type = service.AccountTypeOAuth
+					account.Credentials = map[string]any{
+						"auth_mode": service.OpenAIAuthModePersonalAccessToken, "access_token": "at-fixture-pat",
+						"chatgpt_account_id": "fixture-account",
+					}
+				}
 				accounts.accounts = append(accounts.accounts, account)
 			}
 			var dispatched []int64
 			upstream := ac57VideoUpstream(func(req *http.Request, proxy string, accountID int64, _ int) (*http.Response, error) {
 				dispatched = append(dispatched, accountID)
 				require.Empty(t, proxy)
-				require.Equal(t, origin+EndpointAlphaSearch, req.URL.String())
 				require.Equal(t, http.MethodPost, req.Method)
-				require.Equal(t, "Bearer fixture-"+strconv.FormatInt(accountID, 10), req.Header.Get("Authorization"))
 				body, err := io.ReadAll(req.Body)
 				require.NoError(t, err)
 				require.NoError(t, req.Body.Close())
+				if tc.firstPAT && accountID == 3 {
+					require.Equal(t, "https://chatgpt.com/backend-api/codex/responses", req.URL.String())
+					require.Equal(t, "Bearer at-fixture-pat", req.Header.Get("Authorization"))
+					require.Equal(t, "web_search", gjson.GetBytes(body, "tools.0.type").String())
+					require.Contains(t, gjson.GetBytes(body, "input.0.content.0.text").String(), "fixture query")
+					// Admission already captured the quote. A later change cannot reprice either attempt.
+					changedPrice := decimal.NewFromInt(10)
+					group.WebSearchPricePerCall = &changedPrice
+					searchStatus := "in_progress"
+					if tc.searchCompleted {
+						searchStatus = "completed"
+					}
+					payload := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","status":"` + searchStatus + `"},{"type":"message","content":[{"type":"output_text","text":"fixture result"}]}]}}` + "\n\n"
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"fixture-pat-search"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
+				}
+				require.Equal(t, origin+EndpointAlphaSearch, req.URL.String())
+				require.Equal(t, "Bearer fixture-"+strconv.FormatInt(accountID, 10), req.Header.Get("Authorization"))
 				require.False(t, gjson.GetBytes(body, "store").Exists())
 				require.False(t, gjson.GetBytes(body, "prompt_cache_key").Exists())
 				require.Equal(t, "9007199254740993", gjson.GetBytes(body, "opaque").Raw)
@@ -101,17 +133,24 @@ func TestOpenAIAlphaSearchDispatchAndBilling(t *testing.T) {
 				require.Zero(t, applies)
 				return
 			}
-			require.JSONEq(t, `{"results":[]}`, rec.Body.String())
 			require.Len(t, rows, 1)
-			require.Equal(t, int64(4), rows[0].AccountID)
+			require.NotNil(t, rows[0].UpstreamEndpoint)
+			if tc.searchCompleted {
+				require.JSONEq(t, `{"output":"fixture result"}`, rec.Body.String())
+				require.Equal(t, "/v1/responses", *rows[0].UpstreamEndpoint)
+			} else {
+				require.JSONEq(t, `{"results":[]}`, rec.Body.String())
+				require.Equal(t, EndpointAlphaSearch, *rows[0].UpstreamEndpoint)
+			}
+			require.Equal(t, tc.wantCalls[len(tc.wantCalls)-1], rows[0].AccountID)
 			require.Zero(t, rows[0].InputTokens)
 			require.Zero(t, rows[0].OutputTokens)
 			require.Equal(t, "per_request", *rows[0].BillingMode)
-			require.InDelta(t, 0.02, rows[0].ActualCost, 1e-10)
+			require.InDelta(t, wantCost, rows[0].ActualCost, 1e-10)
 			require.Equal(t, 1, applies)
 			require.Len(t, charges, 1)
 			require.Equal(t, rows[0].AccountID, charges[0].AccountID)
-			require.InDelta(t, 0.02, charges[0].BalanceCost, 1e-10)
+			require.InDelta(t, wantCost, charges[0].BalanceCost, 1e-10)
 		})
 	}
 }

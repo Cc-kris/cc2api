@@ -3163,6 +3163,7 @@
         :show-session-token-option="false"
         :show-access-token-option="false"
         :show-codex-session-import-option="form.platform === 'openai'"
+        :show-codex-pat-option="form.platform === 'openai'"
         :show-sso-option="form.platform === 'grok'"
         :platform="form.platform"
         :show-project-id="geminiOAuthType === 'code_assist'"
@@ -3172,6 +3173,7 @@
         @validate-mobile-refresh-token="handleOpenAIValidateMobileRT"
         @validate-session-token="handleValidateSessionToken"
         @import-codex-session="handleOpenAIImportCodexSession"
+        @import-codex-pat="handleOpenAIImportCodexPAT"
         @import-sso="handleGrokImportSSO"
       />
 
@@ -3522,6 +3524,7 @@ import type {
   AccountPlatform,
   AccountType,
   CheckMixedChannelResponse,
+  OpenAICodexPATCreateRequest,
   CreateAccountRequest,
   CodexSessionImportMessage,
   OpenAICompactMode,
@@ -5602,6 +5605,75 @@ const handleOpenAIImportCodexSession = async (content: string) => {
       error.message ||
       t('admin.accounts.oauth.openai.codexSessionImportFailed')
     appStore.showError(oauthClient.error.value)
+  } finally {
+    oauthClient.loading.value = false
+  }
+}
+
+const CODEX_PAT_MIXED_CHANNEL_REASON = 'mixed_channel_warning'
+
+const handleOpenAIImportCodexPAT = async (accessToken: string) => {
+  const oauthClient = openaiOAuth
+  const trimmed = accessToken.trim()
+  if (!trimmed) {
+    oauthClient.error.value = t('admin.accounts.oauth.openai.codexPatEmpty')
+    return
+  }
+
+  const credentialExtras = buildOpenAICodexImportCredentialExtras()
+  if (credentialExtras === null) {
+    return
+  }
+
+  const payload: OpenAICodexPATCreateRequest = {
+    access_token: trimmed,
+    name: form.name,
+    notes: form.notes || null,
+    proxy_id: form.proxy_id,
+    concurrency: form.concurrency,
+    load_factor: form.load_factor ?? undefined,
+    priority: form.priority,
+    rate_multiplier: form.rate_multiplier,
+    group_ids: form.group_ids,
+    expires_at: form.expires_at,
+    auto_pause_on_expired: autoPauseOnExpired.value,
+    credential_extras: Object.keys(credentialExtras).length > 0 ? credentialExtras : undefined,
+    extra: buildOpenAIExtra()
+  }
+  await submitOpenAICodexPAT(payload)
+}
+
+const submitOpenAICodexPAT = async (payload: OpenAICodexPATCreateRequest) => {
+  const oauthClient = openaiOAuth
+  oauthClient.loading.value = true
+  oauthClient.error.value = ''
+
+  try {
+    await adminAPI.accounts.createOpenAICodexPAT(payload)
+    // Drop the PAT from the flow's local input once the account exists.
+    oauthFlowRef.value?.reset()
+    appStore.showSuccess(t('admin.accounts.accountCreated'))
+    emit('created')
+    handleClose()
+  } catch (error: any) {
+    // Only a known structured reason reaches the mixed-channel dialog. The backend message is never shown.
+    // The dialog resubmits only after the user confirms it, with the same payload plus the risk flag.
+    // The axios interceptor in api/client.ts rejects with {status, code, reason, error, message, metadata}.
+    // Accept the known conflict from either top-level field. Never reopen the dialog after confirmation.
+    const isMixedChannelConflict =
+      error?.status === 409 &&
+      (error?.error === CODEX_PAT_MIXED_CHANNEL_REASON || error?.reason === CODEX_PAT_MIXED_CHANNEL_REASON)
+    if (isMixedChannelConflict && payload.confirm_mixed_channel_risk !== true) {
+      openMixedChannelDialog({
+        message: t('admin.accounts.oauth.openai.codexPatMixedChannelConfirm'),
+        onConfirm: async () => {
+          await submitOpenAICodexPAT({ ...payload, confirm_mixed_channel_risk: true })
+        }
+      })
+      return
+    }
+    oauthClient.error.value = t('admin.accounts.oauth.openai.codexPatImportFailed')
+    appStore.showError(t('admin.accounts.oauth.openai.codexPatImportFailed'))
   } finally {
     oauthClient.loading.value = false
   }
