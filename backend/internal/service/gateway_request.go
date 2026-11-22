@@ -1095,7 +1095,7 @@ func filterThinkingBlocksDecoded(body []byte) []byte {
 	}
 
 	filtered := false
-	for _, msg := range messages {
+	for i, msg := range messages {
 		msgMap, ok := msg.(map[string]any)
 		if !ok {
 			continue
@@ -1147,6 +1147,11 @@ func filterThinkingBlocksDecoded(body []byte) []byte {
 		}
 
 		if filteredThisMessage {
+			// Preserve an emptied historical assistant turn without fabricating
+			// text in a final assistant prefill.
+			if len(newContent) == 0 && role == "assistant" && i < len(messages)-1 {
+				newContent = append(newContent, map[string]any{"type": "text", "text": "(assistant content removed)"})
+			}
 			msgMap["content"] = newContent
 		}
 	}
