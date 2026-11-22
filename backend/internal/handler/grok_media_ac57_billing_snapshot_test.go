@@ -25,7 +25,6 @@ func TestGrokVideoCreate_AC57PreservesBillingModelInTaskBinding(t *testing.T) {
 		mappedModel    = "fixture-vendor-video"
 		origin         = "https://video-forward-fixture.invalid"
 		inputVideo     = `,"video":{"url":"https://input-fixture.invalid/clip.mp4"}`
-		reply          = `{"request_id":"fixture-video-task","status":"pending"}`
 		groupID        = int64(5700)
 		keyID          = int64(5701)
 		userID         = int64(5702)
@@ -33,11 +32,15 @@ func TestGrokVideoCreate_AC57PreservesBillingModelInTaskBinding(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, path, billingModel, extra string
+		reply, taskID                   string
 		handler                         func(*OpenAIGatewayHandler, *gin.Context)
 	}{
-		{"text_generation", "/v1/videos/generations", baseModel, "", (*OpenAIGatewayHandler).GrokVideoGeneration},
-		{"edit", "/v1/videos/edits", requestedModel, inputVideo, (*OpenAIGatewayHandler).GrokVideoEdit},
-		{"extension", "/v1/videos/extensions", requestedModel, inputVideo, (*OpenAIGatewayHandler).GrokVideoExtension},
+		{"text_generation", "/v1/videos/generations", baseModel, "",
+			`{"request_id":123456789,"id":"not-the-task","status":"pending"}`, "123456789", (*OpenAIGatewayHandler).GrokVideoGeneration},
+		{"edit", "/v1/videos/edits", requestedModel, inputVideo,
+			`{"request_id":"fixture-video-task","status":"pending"}`, "fixture-video-task", (*OpenAIGatewayHandler).GrokVideoEdit},
+		{"extension", "/v1/videos/extensions", requestedModel, inputVideo,
+			`{"data":{"request_id":"nested-task"},"video":{"id":"not-the-task"},"status":"pending"}`, "nested-task", (*OpenAIGatewayHandler).GrokVideoExtension},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gid := groupID
@@ -66,7 +69,7 @@ func TestGrokVideoCreate_AC57PreservesBillingModelInTaskBinding(t *testing.T) {
 				require.Equal(t, userID, user)
 				require.NotNil(t, group)
 				require.Equal(t, groupID, *group)
-				require.Equal(t, "fixture-video-task", task)
+				require.Equal(t, tc.taskID, task)
 				require.Equal(t, accountID, account)
 				require.Equal(t, service.GrokVideoBillingSnapshot{
 					Model: requestedModel, BillingModel: tc.billingModel, UpstreamModel: mappedModel, Resolution: "720p", Duration: 6,
@@ -85,7 +88,7 @@ func TestGrokVideoCreate_AC57PreservesBillingModelInTaskBinding(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, req.Body.Close())
 				require.JSONEq(t, `{"model":"`+mappedModel+`","prompt":"fixture","resolution":"720p","duration":6`+tc.extra+`}`, string(body))
-				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(reply))}, nil
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(tc.reply))}, nil
 			})
 			cfg := &config.Config{RunMode: config.RunModeSimple}
 			billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
@@ -113,7 +116,7 @@ func TestGrokVideoCreate_AC57PreservesBillingModelInTaskBinding(t *testing.T) {
 			router.ServeHTTP(rec, req)
 
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-			require.JSONEq(t, reply, rec.Body.String())
+			require.JSONEq(t, tc.reply, rec.Body.String())
 			require.Equal(t, 1, dispatches)
 			require.Equal(t, 1, repo.binds)
 			require.Empty(t, repo.snapshot(), "pending video creation must not record usage")
