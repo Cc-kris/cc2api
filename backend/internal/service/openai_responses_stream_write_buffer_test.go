@@ -29,3 +29,27 @@ func TestResponsesStreamWriteBufferDiscardsUncommittedOutput(t *testing.T) {
 	require.NoError(t, staged.Flush())
 	require.Equal(t, "data: sample\n\n", downstream.String())
 }
+
+func TestResponsesStreamWriteBufferBoundaryIsExactAndOverflowIsSticky(t *testing.T) {
+	var downstream bytes.Buffer
+	staged := newResponsesStreamWriteBuffer(&downstream, 0)
+	require.Equal(t, responsesStreamWriteSlack, staged.limit)
+
+	// A batch of exactly the remaining capacity is accepted.
+	exact := strings.Repeat("x", staged.limit)
+	_, err := staged.WriteString(exact)
+	require.NoError(t, err)
+	require.Equal(t, staged.limit, staged.Buffered())
+
+	// One more byte overflows, and every later write or flush keeps the error.
+	require.ErrorIs(t, staged.WriteByte('y'), errResponsesStreamOutputBufferFull)
+	_, err = staged.Write([]byte("z"))
+	require.ErrorIs(t, err, errResponsesStreamOutputBufferFull)
+	require.ErrorIs(t, staged.Flush(), errResponsesStreamOutputBufferFull)
+	require.Empty(t, downstream.String())
+
+	// Reset clears the error. An empty flush then writes nothing downstream.
+	staged.Reset()
+	require.NoError(t, staged.Flush())
+	require.Empty(t, downstream.String())
+}
