@@ -70,7 +70,7 @@ func (u *anthropicHTTPUpstreamRecorder) DoWithTLS(req *http.Request, proxyURL st
 func TestAnthropicAC153ForwardRetainsRetryStateAndReleasesAcceptedGraph(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const originalModel = "claude-sonnet-4-20250514"
-	const failedModel = "claude-3-haiku-20240307"
+	const firstMappedModel = "claude-3-haiku-20240307"
 	const mappedModel = "claude-sonnet-4-5-20250929"
 	const original = `{"model": "` + originalModel + `", "max_tokens":64,"stream":false,` +
 		`"system":[{"type":"text","text":"Fixture system 说明"}],` +
@@ -79,12 +79,15 @@ func TestAnthropicAC153ForwardRetainsRetryStateAndReleasesAcceptedGraph(t *testi
 
 	for _, tc := range []struct {
 		name          string
+		failedModel   string
 		acceptedModel string
 		passthrough   bool
 	}{
-		{name: "mapped_passthrough_to_unmapped_passthrough", acceptedModel: originalModel, passthrough: true},
-		{name: "mapped_passthrough_to_mapped_standard", acceptedModel: mappedModel},
-		{name: "mapped_passthrough_to_unmapped_standard", acceptedModel: originalModel},
+		{name: "mapped_passthrough_to_unmapped_passthrough", failedModel: firstMappedModel, acceptedModel: originalModel, passthrough: true},
+		{name: "mapped_passthrough_to_mapped_standard", failedModel: firstMappedModel, acceptedModel: mappedModel},
+		{name: "mapped_passthrough_to_unmapped_standard", failedModel: firstMappedModel, acceptedModel: originalModel},
+		{name: "unmapped_passthrough_to_mapped_standard", failedModel: originalModel, acceptedModel: mappedModel},
+		{name: "same_mapping_passthrough_to_standard", failedModel: mappedModel, acceptedModel: mappedModel},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			makeAccount := func(id int64, wireModel string, passthrough bool) *Account {
@@ -133,13 +136,13 @@ func TestAnthropicAC153ForwardRetainsRetryStateAndReleasesAcceptedGraph(t *testi
 				}
 			}
 
-			result, err := svc.Forward(ctx, c, makeAccount(201, failedModel, true), parsed)
+			result, err := svc.Forward(ctx, c, makeAccount(201, tc.failedModel, true), parsed)
 			require.Nil(t, result)
 			var failover *UpstreamFailoverError
 			require.ErrorAs(t, err, &failover)
 			require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
 			require.Equal(t, 1, upstream.calls)
-			require.Equal(t, strings.Replace(original, originalModel, failedModel, 1), string(upstream.lastBody))
+			require.Equal(t, strings.Replace(original, originalModel, tc.failedModel, 1), string(upstream.lastBody))
 			require.Zero(t, rec.Body.Len())
 			require.Zero(t, callbackCalls)
 			require.Equal(t, original, string(parsed.Body))
