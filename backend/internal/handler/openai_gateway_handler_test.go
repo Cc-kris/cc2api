@@ -2002,10 +2002,11 @@ type openAIResponsesWSUnsupportedImageCase struct {
 }
 
 type openAIResponsesWSFollowupUnsupportedImageResult struct {
-	event        []byte
-	readErr      error
-	closeErr     *coderws.CloseError
-	upstreamHits int32
+	event                    []byte
+	readErr                  error
+	closeErr                 *coderws.CloseError
+	upstreamHits             int32
+	upstreamReceivedFollowup bool
 }
 
 type openAIWSUsageHandlerAccountRepoStub struct {
@@ -2723,6 +2724,7 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 	gin.SetMode(gin.TestMode)
 
 	var upstreamHits int32
+	upstreamFollowup := make(chan bool, 1)
 	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&upstreamHits, 1)
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
@@ -2743,8 +2745,9 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 		))
 		cancelWrite()
 		readCtx, cancelRead = context.WithTimeout(r.Context(), 600*time.Millisecond)
-		_, _, _ = conn.Read(readCtx)
+		_, _, followupErr := conn.Read(readCtx)
 		cancelRead()
+		upstreamFollowup <- followupErr == nil
 	}))
 
 	groupID := int64(4201)
@@ -2901,12 +2904,18 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 		}
 	}
 
-	require.Eventually(t, func() bool { return atomic.LoadInt32(&upstreamHits) == 1 }, time.Second, 10*time.Millisecond)
+	var upstreamReceivedFollowup bool
+	select {
+	case upstreamReceivedFollowup = <-upstreamFollowup:
+	case <-time.After(time.Second):
+		t.Fatal("upstream fixture did not finish its second read")
+	}
 	return openAIResponsesWSFollowupUnsupportedImageResult{
-		event:        event,
-		readErr:      err,
-		closeErr:     closeErrPtr,
-		upstreamHits: atomic.LoadInt32(&upstreamHits),
+		event:                    event,
+		readErr:                  err,
+		closeErr:                 closeErrPtr,
+		upstreamHits:             atomic.LoadInt32(&upstreamHits),
+		upstreamReceivedFollowup: upstreamReceivedFollowup,
 	}
 }
 
