@@ -63,6 +63,21 @@ func (r *ac149ObservedBilling) Apply(ctx context.Context, command *service.Usage
 // Exercise the production handler, usage conversion and both SQL repositories.
 // Authentication and provider traffic are deliberately not part of this test.
 func TestGatewayHandlerResponses_AC149CommittedFailureSQLBilling(t *testing.T) {
+	exerciseAC149CommittedFailureSQLBilling(t,
+		"/v1/responses", `{"model":"claude-sonnet-4-6","max_output_tokens":1024,"stream":true,"input":"hello"}`,
+		(*GatewayHandler).Responses, `"delta":"partial"`, "response.completed",
+	)
+}
+
+func TestGatewayHandlerChat_AC149CommittedFailureSQLBilling(t *testing.T) {
+	exerciseAC149CommittedFailureSQLBilling(t,
+		"/v1/chat/completions", `{"model":"claude-sonnet-4-6","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"hello"}]}`,
+		(*GatewayHandler).ChatCompletions, `"content":"partial"`, `"finish_reason":"stop"`,
+	)
+}
+
+func exerciseAC149CommittedFailureSQLBilling(t *testing.T, path, body string, serve func(*GatewayHandler, *gin.Context), delta, successTerminal string) {
+	t.Helper()
 	db := openAC149BillingPostgres(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
@@ -110,21 +125,26 @@ func TestGatewayHandlerResponses_AC149CommittedFailureSQLBilling(t *testing.T) {
 	} {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
-		body := bytes.NewBufferString(`{"model":"claude-sonnet-4-6","max_output_tokens":1024,"stream":true,"input":"hello"}`)
 		requestCtx := context.WithValue(ctx, ctxkey.Group, h.group)
 		requestCtx = context.WithValue(requestCtx, ctxkey.RequestID, tc.id)
-		c.Request = httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/v1/responses", body)
+		c.Request = httptest.NewRequestWithContext(requestCtx, http.MethodPost, path, bytes.NewBufferString(body))
 		c.Request.Header.Set("Content-Type", "application/json")
 		c.Set(string(middleware.ContextKeyAPIKey), h.apiKey)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: userID, Concurrency: 10})
-		h.handler.Responses(c)
+		serve(h.handler, c)
 
 		require.Equal(t, http.StatusOK, rec.Code)
 		out := rec.Body.String()
-		require.Contains(t, out, `"delta":"partial"`)
-		require.Equal(t, 1, strings.Count(out, "event: response.failed\n"))
-		require.Contains(t, out, `"code":"`+tc.code+`"`)
-		require.NotContains(t, out, "response.completed")
+		require.Contains(t, out, delta)
+		if path == "/v1/responses" {
+			require.Equal(t, 1, strings.Count(out, "event: response.failed\n"))
+			require.Contains(t, out, `"code":"`+tc.code+`"`)
+		} else {
+			require.Equal(t, 1, strings.Count(out, `"error":{`))
+			require.Contains(t, out, `"type":"`+tc.code+`"`)
+		}
+		require.NotContains(t, out, successTerminal)
+		require.NotContains(t, out, "data: [DONE]")
 		require.Equal(t, i+1, h.upstream.callCount(first.ID))
 		require.Zero(t, h.upstream.callCount(fallback.ID))
 		if i == 0 {
