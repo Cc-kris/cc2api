@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -145,11 +146,27 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			group := &service.Group{ID: 10213, Hydrated: true, Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1, AllowMessagesDispatch: true}
 			user := &service.User{ID: 10214, Balance: 10, Concurrency: 1, Status: service.StatusActive}
 			key := &service.APIKey{ID: 10215, UserID: user.ID, User: user, Group: group, GroupID: &group.ID, Status: service.StatusActive}
+			opsRow := tc.wantURL == chatURL && tc.status != http.StatusOK
+			var opsCaptured chan *service.OpsInsertErrorLogInput
 			router := gin.New()
 			router.Use(func(c *gin.Context) {
 				c.Set(string(middleware.ContextKeyAPIKey), key)
 				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID, Concurrency: 1})
 			})
+			if opsRow {
+				resetOpsErrorLoggerStateForTest(t)
+				t.Cleanup(func() { resetOpsErrorLoggerStateForTest(t) })
+				opsCaptured = make(chan *service.OpsInsertErrorLogInput, 4)
+				opsCfg := &config.Config{}
+				opsCfg.Ops.Enabled = true
+				ops := service.NewOpsService(&opsErrorLoggerRepoStub{
+					insertErrorLogFn: func(_ context.Context, in *service.OpsInsertErrorLogInput) (int64, error) {
+						opsCaptured <- in
+						return 1, nil
+					},
+				}, nil, opsCfg, nil, nil, nil, nil, nil, nil, nil, nil)
+				router.Use(OpsErrorLoggerMiddleware(ops))
+			}
 			router.POST("/v1/messages", h.Messages)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -198,11 +215,43 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			}
 
 			require.Equal(t, wantStatus, rec.Code, rec.Body.String())
+			if opsRow {
+				require.True(t, StopOpsErrorLogWorkers())
+				require.Len(t, opsCaptured, 1, "exactly one Ops record")
+				entry := <-opsCaptured
+				require.Equal(t, wantStatus, entry.StatusCode)
+				require.Equal(t, service.PlatformOpenAI, entry.Platform)
+				require.Equal(t, "/v1/messages", entry.RequestPath)
+				require.NotNil(t, entry.AccountID)
+				require.EqualValues(t, primaryID, *entry.AccountID, "Ops record attributes the failed primary account, not the successful fallback")
+				for _, got := range []string{entry.ErrorBody, entry.ErrorMessage, rec.Body.String()} {
+					require.NotContains(t, got, "routing prompt")
+					require.NotContains(t, got, "fixture-api-credential")
+				}
+				if wantSwitch {
+					require.NotNil(t, entry.UpstreamStatusCode)
+					require.Equal(t, tc.status, *entry.UpstreamStatusCode)
+					require.Contains(t, entry.ErrorMessage, "Recovered upstream error")
+					require.NotNil(t, entry.UpstreamErrorsJSON)
+					events := gjson.Parse(*entry.UpstreamErrorsJSON)
+					require.Len(t, events.Array(), 1, "one failed attempt recorded")
+					require.EqualValues(t, primaryID, events.Array()[0].Get("account_id").Int())
+					require.EqualValues(t, tc.status, events.Array()[0].Get("upstream_status_code").Int())
+					require.Equal(t, "failover", events.Array()[0].Get("kind").String())
+				} else {
+					require.NotNil(t, entry.UpstreamStatusCode)
+					require.Equal(t, http.StatusBadRequest, *entry.UpstreamStatusCode)
+				}
+			}
 			public := gjson.ParseBytes(rec.Body.Bytes())
 			charges, calls := billing.snapshot()
 			logs := usage.snapshot()
 			if wantStatus != http.StatusOK {
+				require.True(t, json.Valid(rec.Body.Bytes()), "expected one JSON error, not JSON followed by SSE: %q", rec.Body.String())
+				require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+				require.Equal(t, "error", public.Get("type").String())
 				require.Equal(t, "invalid_request_error", public.Get("error.type").String())
+				require.Equal(t, "fixture rejects input", public.Get("error.message").String())
 				require.Zero(t, calls)
 				require.Empty(t, logs)
 				return
