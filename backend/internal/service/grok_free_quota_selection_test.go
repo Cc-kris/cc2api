@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
@@ -99,4 +100,39 @@ func TestGrokFreeQuotaGateSelectionReturnsNoAccountWhenOnlyFreeBlocked(t *testin
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func TestGrokFreeQuotaGateSelectionReadmitsFreeAccountAfterWindowDrops(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		free := grokFreeQuotaSelectionAccount(1, 1, "free")
+		paid := grokFreeQuotaSelectionAccount(2, 2, "super")
+		repo := &mockAccountRepoForPlatform{
+			accounts:     []Account{free, paid},
+			accountsByID: map[int64]*Account{1: &free, 2: &paid},
+		}
+		usage := grokFreeQuotaStatsFixture{load: func(_ context.Context, _ []int64, _ time.Time) (map[int64]*usagestats.AccountStats, error) {
+			return map[int64]*usagestats.AccountStats{1: {Tokens: 1_000}}, nil
+		}}
+		gateway := &OpenAIGatewayService{accountRepo: repo, usageLogRepo: usage, cfg: grokFreeQuotaTestConfig(60)}
+		gateway.grokFreeQuota.entries = map[int64]grokFreeQuotaGateEntry{
+			free.ID: {tokens: 475_000, known: true, checkedAt: time.Now()},
+		}
+
+		id, err := selectGrokFreeQuotaTestAccount(t, gateway)
+		require.NoError(t, err)
+		require.Equal(t, paid.ID, id, "a fresh entry at the threshold must block Free")
+
+		time.Sleep(61 * time.Second) // Advance only the bubble's clock beyond the cache TTL.
+		id, err = selectGrokFreeQuotaTestAccount(t, gateway)
+		require.NoError(t, err)
+		require.Equal(t, free.ID, id, "the stale blocked entry must fail open")
+
+		synctest.Wait()
+		entry, ok := gateway.grokFreeQuota.entries[free.ID]
+		require.True(t, ok && entry.known)
+		require.EqualValues(t, 1_000, entry.tokens, "refresh must observe the lower rolling usage")
+		id, err = selectGrokFreeQuotaTestAccount(t, gateway)
+		require.NoError(t, err)
+		require.Equal(t, free.ID, id, "Free must remain eligible after the refresh")
+	})
 }
