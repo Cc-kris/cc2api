@@ -216,6 +216,10 @@ func newVertexServiceAccountHTTPClient(proxyURL string) (*http.Client, error) {
 }
 
 func exchangeVertexServiceAccountToken(ctx context.Context, key *vertexServiceAccountKey, proxyURL string) (string, time.Duration, error) {
+	return exchangeVertexServiceAccountTokenWithClientFactory(ctx, key, proxyURL, newVertexServiceAccountHTTPClient)
+}
+
+func exchangeVertexServiceAccountTokenWithClientFactory(ctx context.Context, key *vertexServiceAccountKey, proxyURL string, newClient func(string) (*http.Client, error)) (string, time.Duration, error) {
 	now := time.Now()
 	claims := jwt.MapClaims{
 		"iss":   key.ClientEmail,
@@ -247,7 +251,7 @@ func exchangeVertexServiceAccountToken(ctx context.Context, key *vertexServiceAc
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client, err := newVertexServiceAccountHTTPClient(proxyURL)
+	client, err := newClient(proxyURL)
 	if err != nil {
 		return "", 0, fmt.Errorf("configure service account token proxy: %w", err)
 	}
