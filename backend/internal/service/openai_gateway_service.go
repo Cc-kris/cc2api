@@ -2653,6 +2653,9 @@ func applyCodexClientMetadataToBody(body []byte, account *Account) ([]byte, bool
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	// Keep the decoded graph available within this attempt, including same-account
+	// retries, but never retain it while the handler selects another account.
+	defer releaseOpenAIParsedRequestBody(c)
 	startTime := time.Now()
 	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测
 	// failover 会在同一个 *gin.Context 上重试下一个账号，先清掉上一次请求的工具映射。

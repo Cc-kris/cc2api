@@ -83,6 +83,8 @@ func TestOpenAIGatewayService_ForwardRebuildsBodyAcrossAccountFailover(t *testin
 					require.Equal(t, bodyForModel(tc.wantFirst), upstream.bodies[0])
 					require.Equal(t, original, body, "the failed attempt must not mutate caller bytes")
 					require.Equal(t, map[string]any{"model": "fixture-wrong-model", "stream": true, "input": "fixture unrelated input"}, staleFirst)
+					_, retained := c.Get(OpenAIParsedRequestBodyKey)
+					require.False(t, retained, "the rejected attempt must release its decoded graph before account selection resumes")
 
 					// Simulate a retained map from an earlier attempt under the current Gin key.
 					staleNext := map[string]any{"model": tc.wantFirst, "stream": true, "input": "fixture previous attempt input"}
