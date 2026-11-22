@@ -140,3 +140,43 @@ func TestAntigravityUltraAbnormalThenConfirmedHealthyThroughObservationPath(t *t
 	require.Equal(t, "fixture-project", repo.stored["project_id"])
 	require.Equal(t, "fixture-manual-refresh", repo.stored["refresh_token"])
 }
+
+func TestAntigravityNonPaidIneligibleObservationPersistsAbnormalAndKeepsProdRoute(t *testing.T) {
+	t.Setenv(antigravityForwardBaseURLEnv, "")
+	for _, tc := range []struct {
+		name, storedPlan string
+		tier             *antigravity.PaidTierInfo
+	}{
+		{name: "confirmed free", storedPlan: "Free", tier: &antigravity.PaidTierInfo{ID: "free-tier"}},
+		{name: "no tier observed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observation := NormalizeAntigravitySubscription(&antigravity.LoadCodeAssistResponse{
+				PaidTier:        tc.tier,
+				IneligibleTiers: []*antigravity.IneligibleTier{{ReasonMessage: " fixture-only reason "}},
+			})
+			require.Equal(t, "fixture-only reason", observation.SubscriptionError)
+			account := &Account{ID: 91, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{
+				"plan_type":     tc.storedPlan,
+				"refresh_token": "fixture-manual-refresh",
+				"project_id":    "fixture-project",
+			}}
+			info := &AntigravityTokenInfo{AccessToken: "fixture-renewed-access"}
+			info.applyCodeAssistResult(&loadCodeAssistResult{Subscription: &observation})
+			var oauth AntigravityOAuthService
+			credentials := MergeCredentials(account.Credentials, oauth.BuildAccountCredentials(info))
+			repo := &antigravitySubscriptionRepoSpy{}
+			require.NoError(t, persistAccountCredentials(t.Context(), repo, account, credentials))
+			require.Equal(t, 1, repo.writes)
+			require.Equal(t, account.ID, repo.id)
+			require.Equal(t, "Abnormal", repo.stored["plan_type"])
+			require.Equal(t, "abnormal", repo.stored["subscription_status"])
+			require.NotContains(t, repo.stored, "subscription_error")
+			require.Equal(t, "fixture-project", repo.stored["project_id"])
+			require.Equal(t, "fixture-manual-refresh", repo.stored["refresh_token"])
+			require.Equal(t, "fixture-renewed-access", repo.stored["access_token"])
+			reloaded := &Account{ID: repo.id, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: repo.stored}
+			require.Equal(t, "https://cloudcode-pa.googleapis.com", resolveAntigravityForwardBaseURL(reloaded))
+		})
+	}
+}
