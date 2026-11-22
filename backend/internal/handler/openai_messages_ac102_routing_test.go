@@ -78,6 +78,9 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 		{"forced Responses overrides negative probe", openai_compat.ResponsesSupportModeForceResponses, false, responseURL, http.StatusOK},
 		{"OAuth ignores forced Chat", openai_compat.ResponsesSupportModeForceChatCompletions, false, oauthURL, http.StatusOK},
 		{"Responses rejection does not dispatch to Chat", openai_compat.ResponsesSupportModeAuto, true, responseURL, http.StatusBadRequest},
+		{"Chat rejection does not switch accounts", openai_compat.ResponsesSupportModeAuto, false, chatURL, http.StatusBadRequest},
+		{"Chat 429 switches to a Responses account", openai_compat.ResponsesSupportModeAuto, false, chatURL, http.StatusTooManyRequests},
+		{"Chat 503 switches to a Responses account", openai_compat.ResponsesSupportModeAuto, false, chatURL, http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const primaryID, secondaryID = 10211, 10212
@@ -105,9 +108,15 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			if tc.status != http.StatusOK {
 				reply = rejection
 			}
-			upstream := &ac102RoutingUpstream{streamBillingUpstream: newStreamBillingUpstream(map[int64][]streamBillingUpstreamStep{
-				primaryID: {{body: reply, status: tc.status}},
-			})}
+			steps := map[int64][]streamBillingUpstreamStep{primaryID: {{body: reply, status: tc.status}}}
+			wantStatus, wantURL, wantAccountID := tc.status, tc.wantURL, int64(primaryID)
+			wantSwitch := tc.status == http.StatusTooManyRequests || tc.status == http.StatusServiceUnavailable
+			if wantSwitch {
+				backup.Extra[openai_compat.ExtraKeyResponsesMode] = string(openai_compat.ResponsesSupportModeForceResponses)
+				steps[secondaryID] = []streamBillingUpstreamStep{{body: responses}}
+				wantStatus, wantURL, wantAccountID = http.StatusOK, responseURL, secondaryID
+			}
+			upstream := &ac102RoutingUpstream{streamBillingUpstream: newStreamBillingUpstream(steps)}
 			usage, billing := &streamBillingUsageLogRepo{}, newStreamBillingRepo()
 			cfg := &config.Config{}
 			forcedChat := tc.mode == openai_compat.ResponsesSupportModeForceChatCompletions && tc.wantURL == chatURL
@@ -151,12 +160,23 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			}
 			router.ServeHTTP(rec, req)
 
-			require.Len(t, upstream.requests, 1, "neither retry nor reroute this request")
-			require.EqualValues(t, primaryID, upstream.requests[0].accountID)
+			require.Equal(t, 1, upstream.callCount(primaryID), "no same-account replay")
+			if wantSwitch {
+				require.Len(t, upstream.requests, 2, "one pre-output account switch")
+				require.Equal(t, int64(primaryID), upstream.requests[0].accountID)
+				require.Equal(t, "/v1/chat/completions", upstream.requests[0].path)
+				firstBody := gjson.ParseBytes(upstream.requests[0].body)
+				require.Equal(t, "routing prompt", firstBody.Get("messages.0.content").String())
+				require.False(t, firstBody.Get("input").Exists())
+			} else {
+				require.Len(t, upstream.requests, 1, "neither retry nor reroute this request")
+			}
+			last := upstream.requests[len(upstream.requests)-1]
+			require.Equal(t, wantAccountID, last.accountID)
 			require.Equal(t, http.MethodPost, upstream.method)
-			require.Equal(t, tc.wantURL, upstream.url)
+			require.Equal(t, wantURL, upstream.url)
 			require.Equal(t, wantAuth, upstream.header.Get("Authorization"))
-			body := gjson.ParseBytes(upstream.requests[0].body)
+			body := gjson.ParseBytes(last.body)
 			require.Equal(t, "gpt-5.4", body.Get("model").String())
 			if forcedChat {
 				require.Equal(t, proxyURL, upstream.proxy)
@@ -167,7 +187,7 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 				require.False(t, body.Get("service_tier").Exists(), "Chat-only Messages must not promote the Fast beta to priority")
 				require.Zero(t, policyRepo.policyReads, "Chat-only Messages must not consult OpenAI Fast policy")
 			}
-			if tc.wantURL == chatURL {
+			if wantURL == chatURL {
 				require.False(t, body.Get("input").Exists())
 				require.False(t, body.Get("stream").Bool())
 				require.Equal(t, "routing prompt", body.Get("messages.0.content").String())
@@ -177,11 +197,11 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 				require.Equal(t, "routing prompt", body.Get(`input.#(role=="user").content.0.text`).String())
 			}
 
-			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			require.Equal(t, wantStatus, rec.Code, rec.Body.String())
 			public := gjson.ParseBytes(rec.Body.Bytes())
 			charges, calls := billing.snapshot()
 			logs := usage.snapshot()
-			if tc.status != http.StatusOK {
+			if wantStatus != http.StatusOK {
 				require.Equal(t, "invalid_request_error", public.Get("error.type").String())
 				require.Zero(t, calls)
 				require.Empty(t, logs)
@@ -194,7 +214,13 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			require.Equal(t, 1, calls)
 			require.Len(t, charges, 1)
 			require.Len(t, logs, 1)
-			require.EqualValues(t, primaryID, logs[0].AccountID)
+			require.Equal(t, wantAccountID, logs[0].AccountID)
+			if wantSwitch {
+				require.NotContains(t, rec.Body.String(), "fixture rejects input")
+				require.Equal(t, wantAccountID, charges[0].AccountID)
+				require.Len(t, logs[0].UpstreamAttempts, 1, "failed attempt observed no billable usage")
+				require.Equal(t, wantAccountID, logs[0].UpstreamAttempts[0].AccountID)
+			}
 			require.Equal(t, 21, logs[0].InputTokens)
 			require.Equal(t, 8, logs[0].OutputTokens)
 		})
