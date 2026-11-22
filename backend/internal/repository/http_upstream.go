@@ -140,9 +140,10 @@ type openAIHTTP2FallbackState struct {
 // 7. 代理变更时清空旧连接池，避免复用错误代理
 // 8. 账号并发数与连接池上限对应（账号隔离策略下）
 type httpUpstreamService struct {
-	cfg     *config.Config                  // 全局配置
-	mu      sync.RWMutex                    // 保护 clients map 的读写锁
-	clients map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
+	cfg               *config.Config                  // 全局配置
+	mu                sync.RWMutex                    // 保护 clients map 的读写锁
+	clients           map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
+	directDialContext func(context.Context, string, string) (net.Conn, error)
 	// OpenAI 走 HTTP/HTTPS 代理时的 H2->H1 回退状态（key=标准化 proxyKey）
 	openAIHTTP2Fallbacks sync.Map
 }
@@ -156,9 +157,16 @@ type httpUpstreamService struct {
 // 返回:
 //   - service.HTTPUpstream 接口实现
 func NewHTTPUpstream(cfg *config.Config) service.HTTPUpstream {
+	return NewHTTPUpstreamWithDirectDialContext(cfg, nil)
+}
+
+// NewHTTPUpstreamWithDirectDialContext uses the supplied dialer for direct,
+// non-fingerprinted connections. Proxy and TLS fingerprint dialers are unchanged.
+func NewHTTPUpstreamWithDirectDialContext(cfg *config.Config, dialContext func(context.Context, string, string) (net.Conn, error)) service.HTTPUpstream {
 	return &httpUpstreamService{
-		cfg:     cfg,
-		clients: make(map[string]*upstreamClientEntry),
+		cfg:               cfg,
+		clients:           make(map[string]*upstreamClientEntry),
+		directDialContext: dialContext,
 	}
 }
 
@@ -732,6 +740,9 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 	if err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("build transport: %w", err)
+	}
+	if parsedProxy == nil && s.directDialContext != nil {
+		transport.DialContext = s.directDialContext
 	}
 	client := &http.Client{Transport: transport}
 	if s.shouldValidateResolvedIP() {

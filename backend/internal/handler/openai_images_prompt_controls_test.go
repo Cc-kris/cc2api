@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,20 +29,38 @@ func TestOpenAIGatewayHandlerImages_CodexPromptControlsApplyOnlyToBridge(t *test
 	gin.SetMode(gin.TestMode)
 	upstreamImage := solidPNGBase64(t, 1254, 1254)
 	upstreamPayloads := make(chan []byte, 4)
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const fixtureHost = "codex-images-fixture.invalid"
+	upstreamServer := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != fixtureHost || r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/images/edits" {
+			t.Errorf("unexpected fixture route: %s %s%s", r.Method, r.Host, r.URL.RequestURI())
+			http.Error(w, "unexpected fixture route", http.StatusBadRequest)
+			return
+		}
 		payload, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
+		if err != nil {
+			t.Errorf("read fixture request: %v", err)
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
 		upstreamPayloads <- payload
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"data":[{"b64_json":"`+upstreamImage+`"}]}`)
 	}))
-	defer upstreamServer.Close()
+	// An in-memory server accepts any address by default. Limit the dialer to
+	// the synthetic upstream while keeping repository Do and its HTTP transport.
+	fixtureDial := upstreamServer.Client().Transport.(*http.Transport).DialContext
+	dialContext := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if network != "tcp" || address != fixtureHost+":80" {
+			return nil, fmt.Errorf("unexpected image fixture dial: %s %s", network, address)
+		}
+		return fixtureDial(ctx, network, address)
+	}
 
 	groupID := int64(4270)
 	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: service.Account{
 		ID: 124, Name: "codex-prompt-controls-image-account", Platform: service.PlatformOpenAI,
 		Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1,
-		Credentials: map[string]any{"api_key": "sk-test", "base_url": upstreamServer.URL},
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "http://" + fixtureHost},
 		Extra:       map[string]any{"openai_passthrough": true},
 	}}
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 4)}
@@ -65,7 +85,7 @@ func TestOpenAIGatewayHandlerImages_CodexPromptControlsApplyOnlyToBridge(t *test
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	gatewaySvc := service.NewOpenAIGatewayService(
 		accountRepo, usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), nil, billingCacheSvc, repository.NewHTTPUpstream(cfg),
+		service.NewBillingService(cfg, nil), nil, billingCacheSvc, repository.NewHTTPUpstreamWithDirectDialContext(cfg, dialContext),
 		&service.DeferredService{}, nil, nil, channelSvc, nil, nil, nil, nil,
 	)
 	cache := &concurrencyCacheMock{
