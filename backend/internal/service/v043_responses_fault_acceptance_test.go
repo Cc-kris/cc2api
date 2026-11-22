@@ -98,7 +98,7 @@ func v043RunForwardFaultScriptWithConfig(t *testing.T, passthrough bool, cfg *co
 	cfg.Gateway.FailoverOnAnyError = true
 	hits := make([]int, len(steps))
 	var mu sync.Mutex
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, err := strconv.Atoi(r.Header.Get("X-V043-Test-Account"))
 		if err != nil || id < 1 || id > len(steps) {
 			http.Error(w, "bad test account", 500)
@@ -127,10 +127,10 @@ func v043RunForwardFaultScriptWithConfig(t *testing.T, passthrough bool, cfg *co
 		}
 		_, _ = io.WriteString(w, step.body)
 	}))
-	defer upstream.Close()
-	target, err := url.Parse(upstream.URL)
-	require.NoError(t, err)
-	transport := &v043LoopbackUpstream{target: target, client: upstream.Client()}
+	client := upstream.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	target := &url.URL{Scheme: "http", Host: "v043-responses-fixture.invalid"}
+	transport := &v043LoopbackUpstream{target: target, client: client}
 	svc := service.NewOpenAIGatewayService(nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, transport, nil, nil, nil, nil, nil, nil, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -215,7 +215,7 @@ func TestV043ResponsesNativeInterruptedContinuationAcceptance(t *testing.T) {
 	var mu sync.Mutex
 	hits := make([]int, 2)
 	var secondRequest []byte
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, err := strconv.Atoi(r.Header.Get("X-V043-Test-Account"))
 		if err != nil || id < 1 || id > 2 {
 			http.Error(w, "bad test account", 500)
@@ -242,12 +242,12 @@ func TestV043ResponsesNativeInterruptedContinuationAcceptance(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, v043SSE(fmt.Sprintf(`{"type":"response.completed","sequence_number":3,"response":{"id":"resp_2","status":"completed","output":[{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":4,"output_tokens":2}}}`, suffix)))
 	}))
-	defer upstream.Close()
-	target, err := url.Parse(upstream.URL)
-	require.NoError(t, err)
+	client := upstream.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	target := &url.URL{Scheme: "http", Host: "v043-responses-fixture.invalid"}
 	cfg := &config.Config{}
 	cfg.Gateway.FailoverOnAnyError = true
-	transport := &v043LoopbackUpstream{target: target, client: upstream.Client()}
+	transport := &v043LoopbackUpstream{target: target, client: client}
 	svc := service.NewOpenAIGatewayService(nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, transport, nil, nil, nil, nil, nil, nil, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
