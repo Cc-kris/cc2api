@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
@@ -23,6 +23,7 @@ vi.mock('vue-i18n', async () => {
 })
 
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
+import { accountsAPI } from '@/api/admin/accounts'
 import {
   BUILTIN_PLATFORM_CATALOG,
   resetPlatformCatalog,
@@ -57,11 +58,29 @@ describe('ModelWhitelistSelector upstream sync availability', () => {
     expect(hasSyncButton({ platform: 'openai' })).toBe(false)
   })
 
-  it('follows catalog updates for newly registered platforms', () => {
-    setPlatformCatalog({
-      ...BUILTIN_PLATFORM_CATALOG,
-      platforms: [...BUILTIN_PLATFORM_CATALOG.platforms, { id: 'testprov', display_name: 'Test Provider' }],
+  it('enables the sync action on the mounted selector when its platform is registered', async () => {
+    const sync = vi.mocked(accountsAPI.syncUpstreamModels)
+    sync.mockResolvedValueOnce({ models: [' fixture-model ', 'existing-draft', 'fixture-model', ' '] })
+    const wrapper = mount(ModelWhitelistSelector, {
+      props: { accountId: 47, platform: 'testprov', modelValue: ['existing-draft'] },
+      global: { stubs: { ModelIcon: true } },
     })
-    expect(hasSyncButton({ accountId: 1, platform: 'testprov' })).toBe(true)
+    const findSync = () => wrapper.findAll('button').find(b => b.text() === 'admin.accounts.syncUpstreamModels')
+    try {
+      expect(findSync()).toBeUndefined()
+      expect(sync).not.toHaveBeenCalled()
+      setPlatformCatalog({
+        ...BUILTIN_PLATFORM_CATALOG,
+        platforms: [...BUILTIN_PLATFORM_CATALOG.platforms, { id: 'testprov', display_name: 'Test Provider' }],
+      })
+      await wrapper.vm.$nextTick()
+      await findSync()!.trigger('click')
+      await flushPromises()
+      expect(sync.mock.calls).toEqual([[47]])
+      expect(wrapper.emitted('update:modelValue')).toEqual([[['existing-draft', 'fixture-model']]])
+    } finally {
+      wrapper.unmount()
+      sync.mockReset()
+    }
   })
 })
