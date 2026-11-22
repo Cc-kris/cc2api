@@ -97,6 +97,21 @@ func TestForwardGrokChatUnsafePartsAndTraeFieldsStayRaw(t *testing.T) {
 	}
 }
 
+func TestForwardGrokChatEmptyContentArrayWithImageWithoutCacheIdentityStaysRaw(t *testing.T) {
+	const body = `{"model":"grok-4.5","messages":[{"role":"user","content":[]},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,QQ==","detail":"high"}}]}]}`
+	resp := grokCompactWireReply(http.StatusOK, `{"model":"grok-4.5","choices":[{"message":{"role":"assistant","content":"raw reply"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`)
+	rec, c, svc, account, upstream := setupGrokChatVisionWire(body, resp)
+	require.Empty(t, resolveGrokCacheIdentity(c, []byte(body), "", "grok-4.5"))
+	result, err := svc.ForwardAsChatCompletions(c.Request.Context(), c, account, []byte(body), "", "")
+	require.NoError(t, err)
+	require.Equal(t, grokChatRawEndpoint, result.UpstreamEndpoint)
+	require.Equal(t, xai.DefaultCLIBaseURL+"/chat/completions", upstream.lastReq.URL.String())
+	wire := gjson.ParseBytes(upstream.lastBody)
+	require.False(t, wire.Get("prompt_cache_key").Exists())
+	require.JSONEq(t, gjson.Get(body, "messages").Raw, wire.Get("messages").Raw)
+	require.Contains(t, rec.Body.String(), "raw reply")
+}
+
 func setupGrokChatVisionWire(body string, resp *http.Response) (*httptest.ResponseRecorder, *gin.Context, *OpenAIGatewayService, *Account, *httpUpstreamRecorder) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
