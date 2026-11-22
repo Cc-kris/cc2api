@@ -20,6 +20,7 @@ import (
 const ac102PartialTextSSE = `data: {"id":"chatcmpl-billing","choices":[{"delta":{"content":"visible text"}}]}` + "\n\n" +
 	`data: {"id":"chatcmpl-billing","choices":[{"delta":{"content":"more text"}}]}` + "\n\n"
 const ac102PartialUsageSSE = `data: {"id":"chatcmpl-billing","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":300,"prompt_tokens_details":{"cached_tokens":100}}}` + "\n\n"
+const ac102EmptyUsageSSE = `data: {"id":"chatcmpl-billing","choices":[],"usage":{}}` + "\n\n"
 
 const ac102ToolStreamRequest = `{"model":"gpt-5.4","max_tokens":300,"stream":true,` +
 	`"messages":[{"role":"user","content":"hello"}],` +
@@ -81,6 +82,7 @@ func TestOpenAIMessagesAC102_BillsOnlyObservedChatStreamUsage(t *testing.T) {
 	}{
 		{"online read error", ac102PartialTextSSE + ac102PartialUsageSSE, io.ErrUnexpectedEOF, "online", true, true, false},
 		{"canceled client then read error", ac102PartialTextSSE + ac102PartialUsageSSE, io.ErrUnexpectedEOF, "cancel", true, true, false},
+		{"canceled client with empty usage before read error", ac102PartialTextSSE + ac102PartialUsageSSE + ac102EmptyUsageSSE, io.ErrUnexpectedEOF, "cancel", true, true, false},
 		{"failed client write then read error", ac102PartialTextSSE + ac102PartialUsageSSE, io.ErrUnexpectedEOF, "write", true, true, false},
 		{"online parse error", ac102PartialTextSSE + ac102PartialUsageSSE + "data: not-json\n\n", nil, "online", true, true, false},
 		{"read error without usage", ac102PartialTextSSE, io.ErrUnexpectedEOF, "online", true, false, false},
