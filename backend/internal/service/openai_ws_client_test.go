@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,16 +13,26 @@ import (
 )
 
 func TestCoderOpenAIWSClientDialer_CapturesHandshakeErrorBody(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const host = "ws-handshake-fixture.invalid"
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "websocket" || r.Header.Get("Sec-WebSocket-Key") == "" {
+			http.Error(w, "expected WebSocket handshake", http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("X-Request-ID", "req-team-402")
 		w.WriteHeader(http.StatusPaymentRequired)
 		_, _ = w.Write([]byte(`{"detail":{"code":"deactivated_workspace"}}`))
 	}))
-	defer server.Close()
-
-	dialer, ok := newDefaultOpenAIWSClientDialer().(*coderOpenAIWSClientDialer)
-	require.True(t, ok, "default dialer should be *coderOpenAIWSClientDialer")
-	_, status, headers, err := dialer.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil, "")
+	transport := server.Client().Transport
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != "http://"+host+"/" || req.Host != host {
+			return nil, errors.New("unexpected WS handshake fixture target")
+		}
+		return transport.RoundTrip(req)
+	})}
+	dialer := newOpenAIWSClientDialerWithHTTPClient(client)
+	conn, status, headers, err := dialer.Dial(t.Context(), "ws://"+host+"/", nil, "")
+	require.Nil(t, conn)
 	require.Error(t, err)
 	require.Equal(t, http.StatusPaymentRequired, status)
 	require.Equal(t, "req-team-402", headers.Get("X-Request-ID"))

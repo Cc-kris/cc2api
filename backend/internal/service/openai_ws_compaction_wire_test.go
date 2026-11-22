@@ -2,10 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,33 +18,45 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Only redirect the upstream address: the real coder transport and HTTP client
-// still exchange frames/requests over loopback through the production proxy.
+const (
+	compactionWireUpstreamHost = "compaction-upstream.invalid"
+	compactionWireIngressHost  = "compaction-ingress.invalid"
+)
+
+// Exchange real HTTP and WebSocket frames without dialing any network socket.
+func newCompactionWireClient(t *testing.T, host string, paths map[string]string, handler http.Handler) *http.Client {
+	t.Helper()
+	transport := httptest.NewTestServer(t, handler).Client().Transport
+	return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		path, ok := paths[req.Method]
+		if !ok || req.URL.String() != "http://"+host+path || req.Host != host {
+			return nil, errors.New("unexpected compaction wire fixture target")
+		}
+		return transport.RoundTrip(req)
+	})}
+}
+
 type compactionWireDialer struct {
-	target string
-	calls  atomic.Int32
+	openAIWSClientDialer
+	calls atomic.Int32
 }
 
 func (d *compactionWireDialer) Dial(ctx context.Context, _ string, headers http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
 	d.calls.Add(1)
-	return newDefaultOpenAIWSClientDialer().Dial(ctx, d.target, headers, "")
+	return d.openAIWSClientDialer.Dial(ctx, "ws://"+compactionWireUpstreamHost+"/", headers, "")
 }
 
 type compactionWireHTTP struct {
 	httpUpstreamRecorder
-	target string
+	client *http.Client
 }
 
 func (u *compactionWireHTTP) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	target, err := url.Parse(u.target)
-	if err != nil {
-		return nil, err
-	}
-	target.Path = req.URL.Path
-	clone.URL = target
-	clone.Host = target.Host
-	return http.DefaultClient.Do(clone)
+	clone.URL.Scheme = "http"
+	clone.URL.Host = compactionWireUpstreamHost
+	clone.Host = compactionWireUpstreamHost
+	return u.client.Do(clone)
 }
 
 func TestOpenAIWSIngressWire_ExplicitHTTPBridgeAndOAuthFactorOne(t *testing.T) {
@@ -69,7 +81,7 @@ func TestOpenAIWSIngressWire_ExplicitHTTPBridgeAndOAuthFactorOne(t *testing.T) {
 			arrived := make(chan string, 4)
 			release := make(chan struct{})
 			upstreamErrors := make(chan error, 4)
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := newCompactionWireClient(t, compactionWireUpstreamHost, map[string]string{http.MethodGet: "/", http.MethodPost: "/backend-api/codex/responses"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var payload []byte
 				var conn *coderws.Conn
 				if coderwsIsUpgrade := strings.EqualFold(r.Header.Get("Upgrade"), "websocket"); coderwsIsUpgrade {
@@ -116,7 +128,6 @@ func TestOpenAIWSIngressWire_ExplicitHTTPBridgeAndOAuthFactorOne(t *testing.T) {
 					_, _ = io.WriteString(w, "data: "+string(event)+"\n\n")
 				}
 			}))
-			defer upstream.Close()
 			defer func() {
 				select {
 				case <-release:
@@ -124,13 +135,14 @@ func TestOpenAIWSIngressWire_ExplicitHTTPBridgeAndOAuthFactorOne(t *testing.T) {
 					close(release)
 				}
 			}()
-			dialer := &compactionWireDialer{target: "ws" + strings.TrimPrefix(upstream.URL, "http")}
+			dialer := &compactionWireDialer{openAIWSClientDialer: newOpenAIWSClientDialerWithHTTPClient(upstream)}
 			pool := newOpenAIWSConnPool(cfg)
+			t.Cleanup(pool.Close)
 			pool.setClientDialerForTest(dialer)
-			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: &compactionWireHTTP{target: upstream.URL}, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector(), openaiWSPool: pool}
+			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: &compactionWireHTTP{client: upstream}, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector(), openaiWSPool: pool}
 			account := &Account{ID: 851, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 2, Credentials: map[string]any{"access_token": "test"}, Extra: map[string]any{"openai_oauth_responses_websockets_v2_mode": mode, "responses_websockets_v2_enabled": true}}
 			serverErrors := make(chan error, 4)
-			ingress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ingress := newCompactionWireClient(t, compactionWireIngressHost, map[string]string{http.MethodGet: "/"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, err := coderws.Accept(w, r, nil)
 				if err != nil {
 					serverErrors <- err
@@ -148,12 +160,11 @@ func TestOpenAIWSIngressWire_ExplicitHTTPBridgeAndOAuthFactorOne(t *testing.T) {
 				}
 				serverErrors <- svc.ProxyResponsesWebSocketFromClient(r.Context(), c, conn, account, "test", first, nil)
 			}))
-			defer ingress.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			connect := func(thread string) *coderws.Conn {
 				headers := http.Header{"Session-Id": []string{"shared-session"}, "Thread-Id": []string{thread}}
-				conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(ingress.URL, "http"), &coderws.DialOptions{HTTPHeader: headers})
+				conn, _, err := coderws.Dial(ctx, "ws://"+compactionWireIngressHost+"/", &coderws.DialOptions{HTTPHeader: headers, HTTPClient: ingress})
 				require.NoError(t, err)
 				t.Cleanup(func() { conn.CloseNow() })
 				require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":[{"role":"user","content":"hi"}]}`)))
