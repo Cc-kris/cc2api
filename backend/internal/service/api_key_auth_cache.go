@@ -60,6 +60,7 @@ type APIKeyAuthUserSnapshot struct {
 // APIKeyAuthGroupSnapshot 分组快照
 type APIKeyAuthGroupSnapshot struct {
 	SearchPricePer1K                *decimal.Decimal              `json:"search_price_per_1k,omitempty"`
+	WebSearchPricePerCall           *decimal.Decimal              `json:"web_search_price_per_call,omitempty"`
 	ID                              int64                         `json:"id"`
 	Name                            string                        `json:"name"`
 	Platform                        string                        `json:"platform"`

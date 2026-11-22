@@ -194,15 +194,17 @@ type AdminBoundAuthIdentityChannel struct {
 
 type CreateGroupInput struct {
 	SearchPricePer1K *decimal.Decimal
-	Name             string
-	Description      string
-	Platform         string
-	RateMultiplier   float64
-	IsExclusive      bool
-	SubscriptionType string   // standard/subscription
-	DailyLimitUSD    *float64 // 日限额 (USD)
-	WeeklyLimitUSD   *float64 // 周限额 (USD)
-	MonthlyLimitUSD  *float64 // 月限额 (USD)
+	// WebSearchPricePerCall is the per-call alpha/search price. nil uses the default.
+	WebSearchPricePerCall *decimal.Decimal
+	Name                  string
+	Description           string
+	Platform              string
+	RateMultiplier        float64
+	IsExclusive           bool
+	SubscriptionType      string   // standard/subscription
+	DailyLimitUSD         *float64 // 日限额 (USD)
+	WeeklyLimitUSD        *float64 // 周限额 (USD)
+	MonthlyLimitUSD       *float64 // 月限额 (USD)
 	// 图片生成计费配置（仅 antigravity 平台使用）
 	AllowImageGeneration bool
 	ImageCountBilling    bool
@@ -248,16 +250,19 @@ type CreateGroupInput struct {
 type UpdateGroupInput struct {
 	SearchPricePer1K    *decimal.Decimal
 	SearchPriceProvided bool
-	Name                string
-	Description         string
-	Platform            string
-	RateMultiplier      *float64 // 使用指针以支持设置为0
-	IsExclusive         *bool
-	Status              string
-	SubscriptionType    string   // standard/subscription
-	DailyLimitUSD       *float64 // 日限额 (USD)
-	WeeklyLimitUSD      *float64 // 周限额 (USD)
-	MonthlyLimitUSD     *float64 // 月限额 (USD)
+	// WebSearchPricePerCall is the per-call alpha/search price. Provided with nil clears it.
+	WebSearchPricePerCall  *decimal.Decimal
+	WebSearchPriceProvided bool
+	Name                   string
+	Description            string
+	Platform               string
+	RateMultiplier         *float64 // 使用指针以支持设置为0
+	IsExclusive            *bool
+	Status                 string
+	SubscriptionType       string   // standard/subscription
+	DailyLimitUSD          *float64 // 日限额 (USD)
+	WeeklyLimitUSD         *float64 // 周限额 (USD)
+	MonthlyLimitUSD        *float64 // 月限额 (USD)
 	// 图片生成计费配置（仅 antigravity 平台使用）
 	AllowImageGeneration *bool
 	ImageCountBilling    *bool
@@ -1855,6 +1860,9 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
 		return nil, err
 	}
+	if err := ValidateWebSearchPricePerCall(input.WebSearchPricePerCall); err != nil {
+		return nil, err
+	}
 	videoModelPrices, err := NormalizeVideoModelPrices(input.VideoModelPrices)
 	if err != nil {
 		return nil, err
@@ -1982,6 +1990,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		VideoRateIndependent:            input.VideoRateIndependent,
 		VideoRateMultiplier:             videoRateMultiplier,
 		SearchPricePer1K:                CloneDecimalSnapshot(input.SearchPricePer1K),
+		WebSearchPricePerCall:           CloneDecimalSnapshot(input.WebSearchPricePerCall),
 		VideoPrice480P:                  videoPrice480P,
 		VideoPrice720P:                  videoPrice720P,
 		VideoPrice1080P:                 videoPrice1080P,
@@ -2129,6 +2138,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
 		return nil, err
 	}
+	if err := ValidateWebSearchPricePerCall(input.WebSearchPricePerCall); err != nil {
+		return nil, err
+	}
 	videoModelPrices, err := NormalizeVideoModelPrices(input.VideoModelPrices)
 	if err != nil {
 		return nil, err
@@ -2213,6 +2225,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.SearchPriceProvided || input.SearchPricePer1K != nil {
 		group.SearchPricePer1K = CloneDecimalSnapshot(input.SearchPricePer1K)
+	}
+	if input.WebSearchPriceProvided || input.WebSearchPricePerCall != nil {
+		group.WebSearchPricePerCall = CloneDecimalSnapshot(input.WebSearchPricePerCall)
 	}
 	if input.VideoPrice480P != nil {
 		group.VideoPrice480P = normalizePrice(input.VideoPrice480P)

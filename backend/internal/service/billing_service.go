@@ -1159,13 +1159,18 @@ const defaultOpenAIWebSearchPricePerCallUSD = 0.01
 // callCount: 显式搜索调用次数（上游 usage 字段不参与计费）。
 // rateMultiplier: 分组费率倍数，与 token 口径一致。
 func (s *BillingService) CalculateWebSearchCost(callCount int, rateMultiplier float64) *CostBreakdown {
+	return s.CalculateWebSearchCostAtPrice(callCount, defaultOpenAIWebSearchPricePerCallUSD, rateMultiplier)
+}
+
+// CalculateWebSearchCostAtPrice bills callCount calls at pricePerCall USD each, then applies rateMultiplier.
+func (s *BillingService) CalculateWebSearchCostAtPrice(callCount int, pricePerCall float64, rateMultiplier float64) *CostBreakdown {
 	if callCount <= 0 {
 		return &CostBreakdown{BillingMode: string(BillingModePerRequest)}
 	}
 	if rateMultiplier < 0 {
 		rateMultiplier = 0
 	}
-	listTotal := defaultOpenAIWebSearchPricePerCallUSD * float64(callCount)
+	listTotal := pricePerCall * float64(callCount)
 	return &CostBreakdown{
 		TotalCost:   listTotal,
 		ActualCost:  listTotal * rateMultiplier,

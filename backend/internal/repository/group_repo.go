@@ -69,6 +69,7 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetVideoRateIndependent(groupIn.VideoRateIndependent).
 		SetVideoRateMultiplier(groupIn.VideoRateMultiplier).
 		SetNillableSearchPricePer1k(groupIn.SearchPricePer1K).
+		SetNillableWebSearchPricePerCall(groupIn.WebSearchPricePerCall).
 		SetNillableVideoPrice480p(groupIn.VideoPrice480P).
 		SetNillableVideoPrice720p(groupIn.VideoPrice720P).
 		SetNillableVideoPrice1080p(groupIn.VideoPrice1080P).
@@ -160,6 +161,7 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetVideoRateIndependent(groupIn.VideoRateIndependent).
 		SetVideoRateMultiplier(groupIn.VideoRateMultiplier).
 		SetNillableSearchPricePer1k(groupIn.SearchPricePer1K).
+		SetNillableWebSearchPricePerCall(groupIn.WebSearchPricePerCall).
 		SetNillableVideoPrice480p(groupIn.VideoPrice480P).
 		SetNillableVideoPrice720p(groupIn.VideoPrice720P).
 		SetNillableVideoPrice1080p(groupIn.VideoPrice1080P).
@@ -211,6 +213,9 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 	}
 	if groupIn.SearchPricePer1K == nil {
 		builder.ClearSearchPricePer1k()
+	}
+	if groupIn.WebSearchPricePerCall == nil {
+		builder.ClearWebSearchPricePerCall()
 	}
 	if groupIn.VideoPrice480P != nil {
 		builder = builder.SetVideoPrice480p(*groupIn.VideoPrice480P)

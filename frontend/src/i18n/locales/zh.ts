@@ -2593,6 +2593,8 @@ export default {
         moveDown: '将 {model} 下移'
       },
       searchPricing: {
+        perCallLabel: 'OpenAI 网页搜索价格（美元／次）',
+        perCallHint: '留空使用默认价：每次 0.01 美元。填写 0 表示免费。',
         label: 'Grok 搜索价格（美元／千次）',
         hint: '留空使用默认价：每千次 5 美元。填写 0 表示免费。',
         invalid: '请输入非负小数，整数部分最多 12 位，小数部分最多 8 位。'

@@ -64,6 +64,8 @@ const (
 	FieldVideoRateMultiplier = "video_rate_multiplier"
 	// FieldSearchPricePer1k holds the string denoting the search_price_per_1k field in the database.
 	FieldSearchPricePer1k = "search_price_per_1k"
+	// FieldWebSearchPricePerCall holds the string denoting the web_search_price_per_call field in the database.
+	FieldWebSearchPricePerCall = "web_search_price_per_call"
 	// FieldVideoPrice480p holds the string denoting the video_price_480p field in the database.
 	FieldVideoPrice480p = "video_price_480p"
 	// FieldVideoPrice720p holds the string denoting the video_price_720p field in the database.
@@ -209,6 +211,7 @@ var Columns = []string{
 	FieldVideoRateIndependent,
 	FieldVideoRateMultiplier,
 	FieldSearchPricePer1k,
+	FieldWebSearchPricePerCall,
 	FieldVideoPrice480p,
 	FieldVideoPrice720p,
 	FieldVideoPrice1080p,
@@ -461,6 +464,11 @@ func ByVideoRateMultiplier(opts ...sql.OrderTermOption) OrderOption {
 // BySearchPricePer1k orders the results by the search_price_per_1k field.
 func BySearchPricePer1k(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSearchPricePer1k, opts...).ToFunc()
+}
+
+// ByWebSearchPricePerCall orders the results by the web_search_price_per_call field.
+func ByWebSearchPricePerCall(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldWebSearchPricePerCall, opts...).ToFunc()
 }
 
 // ByVideoPrice480p orders the results by the video_price_480p field.

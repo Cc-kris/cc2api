@@ -2508,6 +2508,8 @@ export default {
         moveDown: 'Move {model} down'
       },
       searchPricing: {
+        perCallLabel: 'OpenAI web search price (USD per search)',
+        perCallHint: 'Leave blank to use the default of $0.01 per search. Enter 0 to make searches free.',
         label: 'Grok search price (USD per 1,000 searches)',
         hint: 'Leave blank to use the default of $5 per 1,000 searches. Enter 0 to make searches free.',
         invalid: 'Enter a non-negative decimal with up to 12 digits before and 8 digits after the decimal separator.'

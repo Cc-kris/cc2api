@@ -8208,6 +8208,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	nativeSearch := account.IsGrok() && result.GrokNativeSearchCount > 0 && !standaloneSearch
 	if standaloneSearch {
 		cost = &CostBreakdown{BillingMode: string(BillingModePerRequest)}
+	} else if input.AlphaSearchQuote != nil {
+		// Copy the admitted quote: a later group price change must not change settlement.
+		quotedCost := input.AlphaSearchQuote.cost
+		cost = &quotedCost
 	} else {
 		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier, account.IsGrok())
 		if err != nil {
@@ -8359,9 +8363,15 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		result.UpstreamModel,
 	)
 	if !standaloneSearch {
+		pricingResolver, pricingSettings := s.resolver, s.settingService
+		if input.AlphaSearchQuote != nil {
+			// Snapshot the realized per-call price. Model/channel pricing, including v2,
+			// must not replace a charge that was already admitted.
+			pricingResolver, pricingSettings = nil, nil
+		}
 		pricingContext, pricingErr := ResolveLegacySalesPricingContext(
 			ctx,
-			s.resolver,
+			pricingResolver,
 			s.billingService,
 			requestedModel,
 			billingModel,
@@ -8372,13 +8382,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			intSnapshotValue(usageLog.VideoDurationSeconds),
 			cost,
 			decimal.NewFromFloat(usageLog.RateMultiplier),
-			s.settingService,
+			pricingSettings,
 		)
 		if pricingErr != nil {
 			logger.L().With(zap.String("component", "service.openai_gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(pricingErr))
 		} else {
 			appliedCost, applyErr := ApplyConfiguredSalesPricing(
-				ctx, s.settingService, s.resolver, s.channelService, s.billingService,
+				ctx, pricingSettings, pricingResolver, s.channelService, s.billingService,
 				apiKey.GroupID, requestedModel, usageLog, pricingContext, cost,
 				decimal.NewFromFloat(multiplier),
 			)
@@ -8487,15 +8497,15 @@ func (s *OpenAIGatewayService) shouldBillOpenAINonImageResultAsRequestedText(ctx
 
 // AlphaSearchQuote 是一次 alpha/search 网页搜索的已固定报价（单次价 × 次数 × 倍率）。
 // handler 派发前通过 QuoteAlphaSearch 获取，并通过 OpenAIRecordUsageInput.AlphaSearchQuote
-// 传给 RecordUsage，使结算使用报价时的倍率，而不是结算时重新解析的倍率。
+// 传给 RecordUsage，使结算使用报价时的单价和倍率。
 type AlphaSearchQuote struct {
 	count      int
 	multiplier float64
-	charge     float64
+	cost       CostBreakdown
 }
 
 // Charge 返回该报价的用户扣费金额（ActualCost）。
-func (q *AlphaSearchQuote) Charge() float64 { return q.charge }
+func (q *AlphaSearchQuote) Charge() float64 { return q.cost.ActualCost }
 
 // QuoteAlphaSearch 按 RecordUsage 非 standalone 路径相同的倍率解析（usageRateMultiplier）
 // 固定一次 alpha/search 搜索的报价。
@@ -8503,9 +8513,13 @@ func (s *OpenAIGatewayService) QuoteAlphaSearch(ctx context.Context, key *APIKey
 	if s == nil || s.billingService == nil || key == nil {
 		return nil, errors.New("alpha search quote requires service, billing service and api key")
 	}
+	price, err := webSearchPricePerCallForGroup(key.Group)
+	if err != nil {
+		return nil, err
+	}
 	multiplier := s.usageRateMultiplier(ctx, key, userID)
-	cost := s.billingService.CalculateWebSearchCost(1, multiplier)
-	return &AlphaSearchQuote{count: 1, multiplier: multiplier, charge: cost.ActualCost}, nil
+	cost := s.billingService.CalculateWebSearchCostAtPrice(1, price, multiplier)
+	return &AlphaSearchQuote{count: 1, multiplier: multiplier, cost: *cost}, nil
 }
 
 func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
@@ -8523,7 +8537,15 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	if result != nil && result.WebSearchCalls > 0 {
 		// Codex alpha/search 网页搜索按次计费：显式搜索次数 × 单次价 × 分组倍率。
 		// 此分支先于 token/媒体路径返回，不回退到 token 计费（上游 usage 可能缺失或为零）。
-		return s.billingService.CalculateWebSearchCost(result.WebSearchCalls, multiplier), nil
+		var searchGroup *Group
+		if apiKey != nil {
+			searchGroup = apiKey.Group
+		}
+		price, err := webSearchPricePerCallForGroup(searchGroup)
+		if err != nil {
+			return nil, err
+		}
+		return s.billingService.CalculateWebSearchCostAtPrice(result.WebSearchCalls, price, multiplier), nil
 	}
 	billingModel := firstUsageBillingModel(billingModels)
 	strictMedia := isGrokMediaPricingModel(billingModel) || isGrokVideoUsageResult(result, billingModels) || (result != nil &&

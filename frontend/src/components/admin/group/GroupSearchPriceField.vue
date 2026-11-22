@@ -1,14 +1,14 @@
 <template>
   <div class="border-t pt-4">
-    <label :for="id" class="input-label">{{ t('admin.groups.searchPricing.label') }}</label>
+    <label :for="id" class="input-label">{{ t(perCall ? 'admin.groups.searchPricing.perCallLabel' : 'admin.groups.searchPricing.label') }}</label>
     <p :id="`${id}-hint`" class="mb-2 text-xs text-gray-500 dark:text-gray-400">
-      {{ t('admin.groups.searchPricing.hint') }}
+      {{ t(perCall ? 'admin.groups.searchPricing.perCallHint' : 'admin.groups.searchPricing.hint') }}
     </p>
     <input
       :id="id"
       ref="input"
       v-model="price"
-      name="search_price_per_1k"
+      :name="perCall ? 'web_search_price_per_call' : 'search_price_per_1k'"
       type="text"
       inputmode="decimal"
       autocomplete="off"
@@ -32,7 +32,7 @@ import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { parseGroupSearchPrice } from './groupSearchPrice'
 
-defineProps<{ id: string }>()
+defineProps<{ id: string; perCall?: boolean }>()
 const price = defineModel<string>({ required: true })
 const { t } = useI18n()
 const input = ref<HTMLInputElement>()

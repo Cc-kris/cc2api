@@ -68,6 +68,8 @@ type Group struct {
 	VideoRateMultiplier float64 `json:"video_rate_multiplier,omitempty"`
 	// SearchPricePer1k holds the value of the "search_price_per_1k" field.
 	SearchPricePer1k *decimal.Decimal `json:"search_price_per_1k,omitempty"`
+	// WebSearchPricePerCall holds the value of the "web_search_price_per_call" field.
+	WebSearchPricePerCall *decimal.Decimal `json:"web_search_price_per_call,omitempty"`
 	// VideoPrice480p holds the value of the "video_price_480p" field.
 	VideoPrice480p *float64 `json:"video_price_480p,omitempty"`
 	// VideoPrice720p holds the value of the "video_price_720p" field.
@@ -220,7 +222,7 @@ func (*Group) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case group.FieldSearchPricePer1k:
+		case group.FieldSearchPricePer1k, group.FieldWebSearchPricePerCall:
 			values[i] = &sql.NullScanner{S: new(decimal.Decimal)}
 		case group.FieldVideoModelPrices, group.FieldModelRouting, group.FieldSupportedModelScopes, group.FieldMessagesDispatchModelConfig, group.FieldModelsListConfig, group.FieldModelPricing:
 			values[i] = new([]byte)
@@ -407,6 +409,13 @@ func (_m *Group) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.SearchPricePer1k = new(decimal.Decimal)
 				*_m.SearchPricePer1k = *value.S.(*decimal.Decimal)
+			}
+		case group.FieldWebSearchPricePerCall:
+			if value, ok := values[i].(*sql.NullScanner); !ok {
+				return fmt.Errorf("unexpected type %T for field web_search_price_per_call", values[i])
+			} else if value.Valid {
+				_m.WebSearchPricePerCall = new(decimal.Decimal)
+				*_m.WebSearchPricePerCall = *value.S.(*decimal.Decimal)
 			}
 		case group.FieldVideoPrice480p:
 			if value, ok := values[i].(*sql.NullFloat64); !ok {
@@ -727,6 +736,11 @@ func (_m *Group) String() string {
 	builder.WriteString(", ")
 	if v := _m.SearchPricePer1k; v != nil {
 		builder.WriteString("search_price_per_1k=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.WebSearchPricePerCall; v != nil {
+		builder.WriteString("web_search_price_per_call=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
 	builder.WriteString(", ")

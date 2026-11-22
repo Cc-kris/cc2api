@@ -95,7 +95,6 @@ const mountView = () =>
         Icon: true,
         GroupCapacityBadge: true,
         GroupVideoModelPrices: true,
-        GroupSearchPriceField: true,
         GroupRateMultipliersModal: true,
         GroupRPMOverridesModal: true,
         VueDraggable: { template: '<div><slot /></div>' },
@@ -145,6 +144,69 @@ describe('GroupsView models list lifecycle', () => {
     await flushPromises()
 
     expect(apiMocks.getModelsListCandidates).not.toHaveBeenCalled()
+  })
+
+  it('sends an exact OpenAI per-search price on create without sending a Grok price', async () => {
+    const wrapper = mountView()
+    const vm = wrapper.vm as VM
+    vm.openCreateModal()
+    vm.createForm.name = 'Search group'
+    vm.createForm.platform = 'openai'
+    await flushPromises()
+
+    const input = wrapper.get('#create-group-web-search-price')
+    expect(wrapper.get('label[for="create-group-web-search-price"]').text()).toContain('USD per search')
+    expect(input.attributes('aria-describedby')).toBe('create-group-web-search-price-hint')
+    await input.setValue('0.12345678')
+    await vm.handleCreateGroup()
+
+    expect(apiMocks.create).toHaveBeenCalledTimes(1)
+    const [payload] = apiMocks.create.mock.calls[0]
+    expect(payload.web_search_price_per_call).toBe('0.12345678')
+    expect(payload).not.toHaveProperty('search_price_per_1k')
+    wrapper.unmount()
+  })
+
+  it('shows the localized per-search unit and default only for OpenAI groups', async () => {
+    await loadLocaleMessages('zh')
+    i18n.global.locale.value = 'zh'
+    const wrapper = mountView()
+    const vm = wrapper.vm as VM
+    await vm.handleEdit(savedGroup())
+    await flushPromises()
+
+    expect(wrapper.get('label[for="edit-group-web-search-price"]').text()).toContain('美元／次')
+    expect(wrapper.get('#edit-group-web-search-price-hint').text()).toContain('每次 0.01 美元')
+    expect(wrapper.find('#edit-group-search-price').exists()).toBe(false)
+
+    await vm.handleEdit(savedGroup({ platform: 'grok' }))
+    await flushPromises()
+    expect(wrapper.get('label[for="edit-group-search-price"]').text()).toContain('美元／千次')
+    expect(wrapper.find('#edit-group-web-search-price').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['0.25', '0', '0'],
+    ['0', '', null],
+    ['0.25', '0.25', undefined],
+  ])('edits an OpenAI per-search price from %s to %s', async (stored, value, sent) => {
+    const wrapper = mountView()
+    const vm = wrapper.vm as VM
+    await vm.handleEdit(savedGroup({ web_search_price_per_call: stored }))
+    await flushPromises()
+
+    const input = wrapper.get<HTMLInputElement>('#edit-group-web-search-price')
+    expect(input.element.value).toBe(stored)
+    await input.setValue(value)
+    await vm.handleUpdateGroup()
+
+    expect(apiMocks.update).toHaveBeenCalledTimes(1)
+    const [, payload] = apiMocks.update.mock.calls[0]
+    if (sent === undefined) expect(payload).not.toHaveProperty('web_search_price_per_call')
+    else expect(payload.web_search_price_per_call).toBe(sent)
+    expect(payload).not.toHaveProperty('search_price_per_1k')
+    wrapper.unmount()
   })
 
   it('name-only edit keeps a disabled saved list in saved order', async () => {

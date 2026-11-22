@@ -16,14 +16,16 @@ type GroupModelsListConfig = domain.GroupModelsListConfig
 
 type Group struct {
 	SearchPricePer1K *decimal.Decimal
-	ID               int64
-	Name             string
-	Description      string
-	Platform         string
-	RateMultiplier   float64
-	IsExclusive      bool
-	Status           string
-	Hydrated         bool // indicates the group was loaded from a trusted repository source
+	// WebSearchPricePerCall is the USD charge per OpenAI alpha/search call. nil uses the default.
+	WebSearchPricePerCall *decimal.Decimal
+	ID                    int64
+	Name                  string
+	Description           string
+	Platform              string
+	RateMultiplier        float64
+	IsExclusive           bool
+	Status                string
+	Hydrated              bool // indicates the group was loaded from a trusted repository source
 
 	SubscriptionType    string
 	DailyLimitUSD       *float64

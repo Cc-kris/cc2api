@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,10 +50,11 @@ func TestOpenAIRecordUsageBillsWebSearchCallsPerRequest(t *testing.T) {
 	require.InDelta(t, 0.022, billingRepo.lastCmd.BalanceCost, 1e-12)
 }
 
-func TestOpenAIRecordUsageAlphaSearchQuotePinsRateAcrossUserRateChange(t *testing.T) {
+func TestOpenAIRecordUsageAlphaSearchQuotePinsPriceAndRate(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(9)
-	key := &APIKey{ID: 501, GroupID: &groupID, Group: &Group{ID: groupID, Platform: PlatformOpenAI, RateMultiplier: 1}}
+	price := decimal.RequireFromString("0.25")
+	key := &APIKey{ID: 501, GroupID: &groupID, Group: &Group{ID: groupID, Platform: PlatformOpenAI, RateMultiplier: 1, WebSearchPricePerCall: &price}}
 	rates := &alphaSearchRateRepoStub{rate: alphaSearchTestFloat(2.0)}
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
@@ -60,9 +62,11 @@ func TestOpenAIRecordUsageAlphaSearchQuotePinsRateAcrossUserRateChange(t *testin
 
 	quote, err := svc.QuoteAlphaSearch(ctx, key, 601)
 	require.NoError(t, err)
-	require.InDelta(t, 0.02, quote.Charge(), 1e-12) // 0.01 per call × 1 call × rate 2.0
+	require.InDelta(t, 0.50, quote.Charge(), 1e-12) // 0.25 per call × 1 call × rate 2.0
 
-	// The user rate changes after pre-dispatch. Clear the resolver cache so settlement re-resolves the new rate.
+	// Both inputs change after admission; settlement must use neither new value.
+	newPrice := decimal.RequireFromString("0.75")
+	key.Group.WebSearchPricePerCall = &newPrice
 	rates.rate = alphaSearchTestFloat(3.0)
 	svc.userGroupRateResolver.cache.Delete("601:9")
 
@@ -74,8 +78,8 @@ func TestOpenAIRecordUsageAlphaSearchQuotePinsRateAcrossUserRateChange(t *testin
 		AlphaSearchQuote: quote,
 	})
 	require.NoError(t, err)
-	require.InDelta(t, 0.01, usageRepo.lastLog.TotalCost, 1e-12)
-	require.InDelta(t, 0.02, usageRepo.lastLog.ActualCost, 1e-12)
+	require.InDelta(t, 0.25, usageRepo.lastLog.TotalCost, 1e-12)
+	require.InDelta(t, 0.50, usageRepo.lastLog.ActualCost, 1e-12)
 	require.InDelta(t, 2.0, usageRepo.lastLog.RateMultiplier, 1e-12)
 	require.InDelta(t, quote.Charge(), billingRepo.lastCmd.BalanceCost, 1e-12)
 }

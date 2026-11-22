@@ -108,6 +108,7 @@ func (Group) Fields() []ent.Field {
 			Default(1.0).
 			Comment("视频生成独立倍率，仅 video_rate_independent=true 时生效"),
 		field.Float("search_price_per_1k").GoType(decimal.Decimal{}).Optional().Nillable().SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}),
+		field.Float("web_search_price_per_call").GoType(decimal.Decimal{}).Optional().Nillable().SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}),
 		field.Float("video_price_480p").
 			Optional().
 			Nillable().

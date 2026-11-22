@@ -542,6 +542,7 @@ export interface Group {
   video_rate_independent: boolean
   video_rate_multiplier: number
   video_model_prices?: VideoModelPrices
+  web_search_price_per_call?: string | null
   search_price_per_1k?: string | null // Exact USD decimal; null inherits the default.
   video_price_480p: number | null
   video_price_720p: number | null
@@ -687,6 +688,7 @@ export interface CreateGroupRequest {
   video_rate_independent?: boolean
   video_rate_multiplier?: number
   video_model_prices?: VideoModelPrices
+  web_search_price_per_call?: string | null
   search_price_per_1k?: string | null
   video_price_480p?: number | null
   video_price_720p?: number | null
@@ -727,6 +729,7 @@ export interface UpdateGroupRequest {
   video_rate_independent?: boolean
   video_rate_multiplier?: number
   video_model_prices?: VideoModelPrices
+  web_search_price_per_call?: string | null
   search_price_per_1k?: string | null
   video_price_480p?: number | null
   video_price_720p?: number | null

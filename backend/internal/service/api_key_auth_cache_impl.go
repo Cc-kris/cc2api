@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 15 // includes group models_list_config
+const apiKeyAuthSnapshotVersion = 16 // includes group web_search_price_per_call
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -266,6 +266,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			VideoRateIndependent:            apiKey.Group.VideoRateIndependent,
 			VideoRateMultiplier:             apiKey.Group.VideoRateMultiplier,
 			SearchPricePer1K:                CloneDecimalSnapshot(apiKey.Group.SearchPricePer1K),
+			WebSearchPricePerCall:           CloneDecimalSnapshot(apiKey.Group.WebSearchPricePerCall),
 			VideoPrice480P:                  apiKey.Group.VideoPrice480P,
 			VideoPrice720P:                  apiKey.Group.VideoPrice720P,
 			VideoPrice1080P:                 apiKey.Group.VideoPrice1080P,
@@ -347,6 +348,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			VideoRateIndependent:            snapshot.Group.VideoRateIndependent,
 			VideoRateMultiplier:             snapshot.Group.VideoRateMultiplier,
 			SearchPricePer1K:                CloneDecimalSnapshot(snapshot.Group.SearchPricePer1K),
+			WebSearchPricePerCall:           CloneDecimalSnapshot(snapshot.Group.WebSearchPricePerCall),
 			VideoPrice480P:                  snapshot.Group.VideoPrice480P,
 			VideoPrice720P:                  snapshot.Group.VideoPrice720P,
 			VideoPrice1080P:                 snapshot.Group.VideoPrice1080P,

@@ -952,6 +952,13 @@
           ref="createSearchPriceField"
           v-model="createSearchPrice"
         />
+        <GroupSearchPriceField
+          v-if="createForm.platform === 'openai'"
+          id="create-group-web-search-price"
+          ref="createWebSearchPriceField"
+          v-model="createWebSearchPrice"
+          per-call
+        />
 
         <!-- Grok 视频生成计费配置 -->
         <div v-if="createForm.platform === 'grok'" class="border-t pt-4">
@@ -2363,6 +2370,13 @@
           ref="editSearchPriceField"
           v-model="editSearchPrice"
         />
+        <GroupSearchPriceField
+          v-if="editForm.platform === 'openai'"
+          id="edit-group-web-search-price"
+          ref="editWebSearchPriceField"
+          v-model="editWebSearchPrice"
+          per-call
+        />
 
         <!-- Grok 视频生成计费配置 -->
         <div v-if="editForm.platform === 'grok'" class="border-t pt-4">
@@ -3600,6 +3614,11 @@ const editVideoModelPriceFields = ref<InstanceType<typeof GroupVideoModelPrices>
 const createSearchPrice = ref("");
 const editSearchPrice = ref("");
 const initialSearchPrice = ref("");
+const createWebSearchPrice = ref("");
+const editWebSearchPrice = ref("");
+const initialWebSearchPrice = ref("");
+const createWebSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
+const editWebSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
 const createSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
 const editSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
 const showEditModal = ref(false);
@@ -4247,6 +4266,7 @@ const closeCreateModal = () => {
   });
   clearAllAccountSearchState();
   createSearchPrice.value = "";
+  createWebSearchPrice.value = "";
   createVideoModelPrices.value = videoModelPricesToDraft();
   createForm.name = "";
   createForm.description = "";
@@ -4329,6 +4349,10 @@ const handleCreateGroup = async () => {
     appStore.showError(t("admin.groups.nameRequired"));
     return;
   }
+  const saveWebSearchPrice = createForm.platform === "openai";
+  const webSearchPrice = saveWebSearchPrice ? createWebSearchPriceField.value?.validate(true) : undefined;
+  if (saveWebSearchPrice && webSearchPrice === undefined) return;
+
   const saveSearchPrice = createForm.platform === "grok";
   const searchPrice = saveSearchPrice ? createSearchPriceField.value?.validate(true) : undefined;
   if (saveSearchPrice && searchPrice === undefined) return;
@@ -4344,6 +4368,7 @@ const handleCreateGroup = async () => {
       ...createForm,
       ...(videoModelPrices && Object.keys(videoModelPrices).length && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
+      ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
 		model_pricing: parseGroupModelPricing(createForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
         createForm.daily_limit_usd as number | string | null,
@@ -4408,6 +4433,8 @@ const handleEdit = async (group: AdminGroup) => {
   editingGroup.value = group;
   initialSearchPrice.value = group.search_price_per_1k ?? "";
   editSearchPrice.value = initialSearchPrice.value;
+  initialWebSearchPrice.value = group.web_search_price_per_call ?? "";
+  editWebSearchPrice.value = initialWebSearchPrice.value;
   editVideoModelPrices.value = videoModelPricesToDraft(group.video_model_prices);
   initialVideoPriceDraft.value = JSON.stringify(editVideoModelPrices.value);
   editForm.name = group.name;
@@ -4496,6 +4523,10 @@ const handleUpdateGroup = async () => {
     return;
   }
 
+  const saveWebSearchPrice = editForm.platform === "openai" && editWebSearchPrice.value !== initialWebSearchPrice.value;
+  const webSearchPrice = saveWebSearchPrice ? editWebSearchPriceField.value?.validate(true) : undefined;
+  if (saveWebSearchPrice && webSearchPrice === undefined) return;
+
   const saveSearchPrice = editForm.platform === "grok" && editSearchPrice.value !== initialSearchPrice.value;
   const searchPrice = saveSearchPrice ? editSearchPriceField.value?.validate(true) : undefined;
   if (saveSearchPrice && searchPrice === undefined) return;
@@ -4512,6 +4543,7 @@ const handleUpdateGroup = async () => {
       ...editForm,
       ...(videoModelPrices && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
+      ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
 		model_pricing: parseGroupModelPricing(editForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
         editForm.daily_limit_usd as number | string | null,
