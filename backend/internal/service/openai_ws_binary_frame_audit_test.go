@@ -14,10 +14,11 @@ import (
 // Only result-bearing terminal image calls in text frames are normalized.
 func TestOpenAIWSClientFrameConn_WriteFrameImageNormalizationBoundary(t *testing.T) {
 	const (
-		withResult    = `{"type":"response.completed","response":{"id":"resp_img","output":[{"id":"ig_img","type":"image_generation_call","status":"in_progress","result":"inert-final"}]}}`
-		partial       = `{"type":"response.image_generation_call.partial_image","partial_image_b64":"inert-partial","partial_image_index":0}`
-		withoutResult = `{"type":"response.completed","response":{"output":[{"type":"image_generation_call","status":"in_progress"}]}}`
-		message       = `{"type":"response.completed","response":{"output":[{"type":"message","status":"in_progress","content":[]}]}}`
+		withResult     = `{"type":"response.completed","response":{"id":"resp_img","output":[{"id":"ig_img","type":"image_generation_call","status":"in_progress","result":"inert-final"}]}}`
+		doneWithResult = `{"type":"response.done","response":{"id":"resp_done","output":[{"id":"ig_done","type":"image_generation_call","status":"in_progress","result":"inert-done"}]}}`
+		partial        = `{"type":"response.image_generation_call.partial_image","partial_image_b64":"inert-partial","partial_image_index":0}`
+		withoutResult  = `{"type":"response.completed","response":{"output":[{"type":"image_generation_call","status":"in_progress"}]}}`
+		message        = `{"type":"response.completed","response":{"output":[{"type":"message","status":"in_progress","content":[]}]}}`
 	)
 
 	accepted := make(chan *coderws.Conn, 1)
@@ -44,6 +45,7 @@ func TestOpenAIWSClientFrameConn_WriteFrameImageNormalizationBoundary(t *testing
 	frameConn := &openAIWSClientFrameConn{conn: serverConn}
 
 	completed := strings.Replace(withResult, `"status":"in_progress"`, `"status":"completed"`, 1)
+	doneCompleted := strings.Replace(doneWithResult, `"status":"in_progress"`, `"status":"completed"`, 1)
 	for _, tc := range []struct {
 		name        string
 		kind        coderws.MessageType
@@ -51,6 +53,7 @@ func TestOpenAIWSClientFrameConn_WriteFrameImageNormalizationBoundary(t *testing
 	}{
 		{"binary unchanged", coderws.MessageBinary, withResult, withResult},
 		{"result-bearing terminal normalized", coderws.MessageText, withResult, completed},
+		{"result-bearing response.done normalized", coderws.MessageText, doneWithResult, doneCompleted},
 		{"partial unchanged", coderws.MessageText, partial, partial},
 		{"no result unchanged", coderws.MessageText, withoutResult, withoutResult},
 		{"non-image unchanged", coderws.MessageText, message, message},

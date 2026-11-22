@@ -311,9 +311,11 @@ func TestResolveGrokCacheIdentityPrefersClaudeCodeSession(t *testing.T) {
 
 	// metadata.user_id JSON form used by Claude Code clients
 	metaBody := []byte(`{"model":"grok","metadata":{"user_id":"{\"session_id\":\"meta-session-xyz\"}"},"input":"hi"}`)
-	metaOnly := newGrokCacheTestContext(702)
+	metaOnly := newGrokCacheTestContext(701)
 	metaID := resolveGrokCacheIdentity(metaOnly, metaBody, "", "grok-4.5")
 	require.NotEmpty(t, metaID)
+	require.NotEqual(t, first, metaID, "distinct sessions on the same API key must yield distinct identities")
+	require.Equal(t, first, resolveGrokCacheIdentity(c, metaBody, "", "grok-4.5"), "Claude Code header outranks metadata.user_id in the same request")
 	metaBody2 := []byte(`{"model":"grok","metadata":{"user_id":"{\"session_id\":\"meta-session-xyz\"}"},"input":"later turn"}`)
 	require.Equal(t, metaID, resolveGrokCacheIdentity(metaOnly, metaBody2, "", "grok-4.5"))
 }
