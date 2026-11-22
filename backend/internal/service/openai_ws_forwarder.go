@@ -451,7 +451,26 @@ func openAIWSEventMayContainToolCalls(eventType string) bool {
 }
 
 func openAIWSEventShouldParseUsage(eventType string) bool {
-	return eventType == "response.completed" || strings.TrimSpace(eventType) == "response.completed"
+	switch strings.TrimSpace(eventType) {
+	case "response.completed", "response.done":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseOpenAIWSEventUsage is the single usage dispatch for WS read loops.
+// Terminal success events (completed, done) replace usage, including explicit
+// zeros. Other non-terminal events merge positive interim counters. Failed,
+// incomplete, cancelled and error events are left to their own handlers.
+func parseOpenAIWSEventUsage(eventType string, message []byte, usage *OpenAIUsage) {
+	if openAIWSEventShouldParseUsage(eventType) {
+		parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
+		return
+	}
+	if eventType != "" && eventType != "error" && !isOpenAIWSTerminalEvent(eventType) {
+		parseOpenAIWSProgressiveUsageEvent(message, usage)
+	}
 }
 
 func parseOpenAIWSEventEnvelope(message []byte) (eventType string, responseID string, response gjson.Result) {
@@ -608,6 +627,20 @@ func parseOpenAIWSResponseUsageFromCompletedEvent(message []byte, usage *OpenAIU
 	}
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(message); ok {
 		*usage = parsedUsage
+	}
+}
+
+// parseOpenAIWSProgressiveUsageEvent keeps positive usage counters carried by a
+// non-terminal WS event. It shares the HTTP path's merge rule, so zero fields
+// never clear counters already seen. Terminal usage still replaces them through
+// parseOpenAIWSResponseUsageFromCompletedEvent. The bytes.Contains guard skips
+// JSON parsing for delta frames that have no usage key.
+func parseOpenAIWSProgressiveUsageEvent(message []byte, usage *OpenAIUsage) {
+	if usage == nil || len(message) == 0 || !bytes.Contains(message, []byte(`"usage"`)) {
+		return
+	}
+	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(message); ok {
+		mergeOpenAIUsageNonZero(usage, parsedUsage)
 	}
 }
 
@@ -2521,9 +2554,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 				}
 			}
 		}
-		if openAIWSEventShouldParseUsage(eventType) {
-			parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
-		}
+		parseOpenAIWSEventUsage(eventType, message, usage)
 		imageCounter.AddSSEData(message)
 
 		if eventType == "error" {
@@ -3630,9 +3661,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				ms := int(time.Since(turnStart).Milliseconds())
 				firstTokenMs = &ms
 			}
-			if openAIWSEventShouldParseUsage(eventType) {
-				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
-			}
+			parseOpenAIWSEventUsage(eventType, upstreamMessage, &usage)
 			imageCounter.AddSSEData(upstreamMessage)
 
 			if !clientDisconnected {
