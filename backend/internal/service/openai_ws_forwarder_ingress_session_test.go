@@ -1,13 +1,18 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -3186,7 +3191,50 @@ func (c *openAIWSWriteFailAfterFirstTurnConn) Close() error {
 	return nil
 }
 
+// wsIngressResetResponseWriter injects a wrapped reset errno at the upgraded
+// connection's I/O boundary; HTTP upgrade and client framing remain real.
+type wsIngressResetResponseWriter struct {
+	http.ResponseWriter
+	resetWrites *atomic.Int32
+}
+
+func (w wsIngressResetResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	resetConn := wsIngressResetConn{Conn: conn, resetWrites: w.resetWrites}
+	rw.Writer.Reset(resetConn)
+	return resetConn, rw, nil
+}
+
+type wsIngressResetConn struct {
+	net.Conn
+	resetWrites *atomic.Int32
+}
+
+func (c wsIngressResetConn) Read(p []byte) (int, error) {
+	if c.resetWrites.Load() != 0 {
+		return 0, wsIngressResetError("read")
+	}
+	return c.Conn.Read(p)
+}
+
+func (c wsIngressResetConn) Write(_ []byte) (int, error) {
+	c.resetWrites.Add(1)
+	return 0, wsIngressResetError("write")
+}
+
+func wsIngressResetError(op string) error {
+	return &net.OpError{Op: op, Net: "tcp", Err: os.NewSyscallError(op, syscall.ECONNRESET)}
+}
+
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnectStillDrainsUpstream(t *testing.T) {
+	testOpenAIWSIngressClientDisconnectStillDrainsUpstream(t, false)
+}
+
+func testOpenAIWSIngressClientDisconnectStillDrainsUpstream(t *testing.T, realTCP bool) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	cfg := &config.Config{}
@@ -3204,18 +3252,20 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
-	// 多个上游事件：前几个为非 terminal 事件，最后一个为 terminal。
-	// 第一个事件延迟 250ms 让客户端 RST 有时间传播，使 writeClientMessage 可靠失败。
 	captureConn := &openAIWSCaptureConn{
-		readDelays: []time.Duration{250 * time.Millisecond, 0, 0},
 		events: [][]byte{
 			[]byte(`{"type":"response.created","response":{"id":"resp_ingress_disconnect","model":"gpt-5.1"}}`),
 			[]byte(`{"type":"response.output_item.added","response":{"id":"resp_ingress_disconnect"}}`),
 			[]byte(`{"type":"response.completed","response":{"id":"resp_ingress_disconnect","model":"gpt-5.1","usage":{"input_tokens":2,"output_tokens":1}}}`),
 		},
 	}
+	if realTCP {
+		// Give the operating system time to deliver the client close.
+		captureConn.readDelays = []time.Duration{250 * time.Millisecond}
+	}
 	captureDialer := &openAIWSCaptureDialer{conn: captureConn}
 	pool := newOpenAIWSConnPool(cfg)
+	t.Cleanup(pool.Close)
 	pool.setClientDialerForTest(captureDialer)
 
 	svc := &OpenAIGatewayService{
@@ -3255,8 +3305,11 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 			}
 		},
 	}
-	// Keep a real socket for the OS-specific close/reset behavior asserted here.
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var resetWrites atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !realTCP {
+			w = wsIngressResetResponseWriter{w, &resetWrites}
+		}
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{
 			CompressionMode: coderws.CompressionContextTakeover,
 		})
@@ -3288,20 +3341,31 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 		}
 
 		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
-	}))
-	defer wsServer.Close()
+	})
 
+	var target string
+	var opts *coderws.DialOptions
+	if realTCP {
+		wsServer := httptest.NewServer(handler)
+		t.Cleanup(wsServer.Close)
+		target = wsServer.URL
+	} else {
+		target = wsSessionIngressURL
+		opts = &coderws.DialOptions{HTTPClient: newWSSessionIngressClient(t, handler)}
+	}
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(target, "http"), opts)
 	cancelDial()
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientConn.CloseNow() })
 
 	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
 	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"custom-original-model","stream":false,"service_tier":"flex"}`))
 	cancelWrite()
 	require.NoError(t, err)
-	// 立即关闭客户端，模拟客户端在 relay 期间断连。
-	require.NoError(t, clientConn.CloseNow(), "模拟 ingress 客户端提前断连")
+	if realTCP {
+		require.NoError(t, clientConn.CloseNow(), "simulate ingress client disconnect during relay")
+	}
 
 	select {
 	case serverErr := <-serverErrCh:
@@ -3319,5 +3383,14 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 		require.Equal(t, "flex", *result.ServiceTier)
 	case <-time.After(2 * time.Second):
 		t.Fatal("未收到断连后的 turn 结果回调")
+	}
+
+	if !realTCP {
+		require.EqualValues(t, 1, resetWrites.Load(), "the first relayed frame must hit the injected reset")
+		captureConn.mu.Lock()
+		closed, remaining := captureConn.closed, len(captureConn.events)
+		captureConn.mu.Unlock()
+		require.Zero(t, remaining, "drain must reach the terminal event")
+		require.True(t, closed, "a disconnected turn must not return its upstream connection to the pool")
 	}
 }
