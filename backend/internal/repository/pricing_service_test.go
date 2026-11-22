@@ -32,7 +32,9 @@ func (s *PricingServiceSuite) TearDownTest() {
 }
 
 func (s *PricingServiceSuite) setupServer(handler http.HandlerFunc) {
-	s.srv = newLocalTestServer(s.T(), handler)
+	// Use the in-memory HTTP wire without starting a socket listener.
+	s.srv = httptest.NewTestServer(s.T(), handler)
+	s.client.httpClient = s.srv.Client()
 }
 
 func (s *PricingServiceSuite) TestFetchPricingJSON_Success() {

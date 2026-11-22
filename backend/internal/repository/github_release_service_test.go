@@ -24,6 +24,8 @@ type GitHubReleaseServiceSuite struct {
 // testTransport redirects requests to the test server
 type testTransport struct {
 	testServerURL string
+	// base carries the rewritten request. It must be the in-memory server transport, not the default network transport.
+	base http.RoundTripper
 }
 
 func (t *testTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -34,13 +36,21 @@ func (t *testTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	newReq.Header = req.Header
-	return http.DefaultTransport.RoundTrip(newReq)
+	return t.base.RoundTrip(newReq)
 }
 
 func newTestGitHubReleaseClient() *githubReleaseClient {
 	return &githubReleaseClient{
 		httpClient:         &http.Client{},
 		downloadHTTPClient: &http.Client{},
+	}
+}
+
+// newInMemoryGitHubReleaseClient routes both clients through the in-memory httptest server transport.
+func newInMemoryGitHubReleaseClient(srv *httptest.Server) *githubReleaseClient {
+	return &githubReleaseClient{
+		httpClient:         srv.Client(),
+		downloadHTTPClient: srv.Client(),
 	}
 }
 
@@ -56,13 +66,13 @@ func (s *GitHubReleaseServiceSuite) TearDownTest() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestDownloadFile_EnforcesMaxSize_ContentLength() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(bytes.Repeat([]byte("a"), 100))
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	dest := filepath.Join(s.tempDir, "file1.bin")
 	err := s.client.DownloadFile(context.Background(), s.srv.URL, dest, 10)
@@ -73,7 +83,7 @@ func (s *GitHubReleaseServiceSuite) TestDownloadFile_EnforcesMaxSize_ContentLeng
 }
 
 func (s *GitHubReleaseServiceSuite) TestDownloadFile_EnforcesMaxSize_Chunked() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Force chunked encoding (unknown Content-Length) by flushing headers before writing.
 		w.WriteHeader(http.StatusOK)
 		if fl, ok := w.(http.Flusher); ok {
@@ -87,7 +97,7 @@ func (s *GitHubReleaseServiceSuite) TestDownloadFile_EnforcesMaxSize_Chunked() {
 		}
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	dest := filepath.Join(s.tempDir, "file2.bin")
 	err := s.client.DownloadFile(context.Background(), s.srv.URL, dest, 10)
@@ -98,7 +108,7 @@ func (s *GitHubReleaseServiceSuite) TestDownloadFile_EnforcesMaxSize_Chunked() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestDownloadFile_Success() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
@@ -111,7 +121,7 @@ func (s *GitHubReleaseServiceSuite) TestDownloadFile_Success() {
 		}
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	dest := filepath.Join(s.tempDir, "file3.bin")
 	err := s.client.DownloadFile(context.Background(), s.srv.URL, dest, 200)
@@ -124,11 +134,11 @@ func (s *GitHubReleaseServiceSuite) TestDownloadFile_Success() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestDownloadFile_404() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	dest := filepath.Join(s.tempDir, "notfound.bin")
 	err := s.client.DownloadFile(context.Background(), s.srv.URL, dest, 100)
@@ -139,12 +149,12 @@ func (s *GitHubReleaseServiceSuite) TestDownloadFile_404() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestFetchChecksumFile_Success() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("sum"))
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	body, err := s.client.FetchChecksumFile(context.Background(), s.srv.URL)
 	require.NoError(s.T(), err, "FetchChecksumFile")
@@ -152,22 +162,22 @@ func (s *GitHubReleaseServiceSuite) TestFetchChecksumFile_Success() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestFetchChecksumFile_Non200() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	_, err := s.client.FetchChecksumFile(context.Background(), s.srv.URL)
 	require.Error(s.T(), err, "expected error for non-200")
 }
 
 func (s *GitHubReleaseServiceSuite) TestDownloadFile_ContextCancel() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -186,12 +196,12 @@ func (s *GitHubReleaseServiceSuite) TestDownloadFile_InvalidURL() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestDownloadFile_InvalidDestPath() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("content"))
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	// Use a path that cannot be created (directory doesn't exist)
 	dest := filepath.Join(s.tempDir, "nonexistent", "subdir", "file.bin")
@@ -220,7 +230,7 @@ func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_Success() {
 		]
 	}`
 
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(s.T(), "/repos/test/repo/releases/latest", r.URL.Path)
 		require.Equal(s.T(), "application/vnd.github.v3+json", r.Header.Get("Accept"))
 		require.Equal(s.T(), "Sub2API-Updater", r.Header.Get("User-Agent"))
@@ -232,7 +242,7 @@ func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_Success() {
 	// Use custom transport to redirect requests to test server
 	s.client = &githubReleaseClient{
 		httpClient: &http.Client{
-			Transport: &testTransport{testServerURL: s.srv.URL},
+			Transport: &testTransport{testServerURL: s.srv.URL, base: s.srv.Client().Transport},
 		},
 		downloadHTTPClient: &http.Client{},
 	}
@@ -246,13 +256,13 @@ func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_Success() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_Non200() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 
 	s.client = &githubReleaseClient{
 		httpClient: &http.Client{
-			Transport: &testTransport{testServerURL: s.srv.URL},
+			Transport: &testTransport{testServerURL: s.srv.URL, base: s.srv.Client().Transport},
 		},
 		downloadHTTPClient: &http.Client{},
 	}
@@ -263,14 +273,14 @@ func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_Non200() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_InvalidJSON() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("not valid json"))
 	}))
 
 	s.client = &githubReleaseClient{
 		httpClient: &http.Client{
-			Transport: &testTransport{testServerURL: s.srv.URL},
+			Transport: &testTransport{testServerURL: s.srv.URL, base: s.srv.Client().Transport},
 		},
 		downloadHTTPClient: &http.Client{},
 	}
@@ -280,13 +290,13 @@ func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_InvalidJSON() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_ContextCancel() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
 
 	s.client = &githubReleaseClient{
 		httpClient: &http.Client{
-			Transport: &testTransport{testServerURL: s.srv.URL},
+			Transport: &testTransport{testServerURL: s.srv.URL, base: s.srv.Client().Transport},
 		},
 		downloadHTTPClient: &http.Client{},
 	}
@@ -299,11 +309,11 @@ func (s *GitHubReleaseServiceSuite) TestFetchLatestRelease_ContextCancel() {
 }
 
 func (s *GitHubReleaseServiceSuite) TestFetchChecksumFile_ContextCancel() {
-	s.srv = newLocalTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.srv = httptest.NewTestServer(s.T(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
 
-	s.client = newTestGitHubReleaseClient()
+	s.client = newInMemoryGitHubReleaseClient(s.srv)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
