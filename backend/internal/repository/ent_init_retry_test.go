@@ -128,19 +128,34 @@ func TestInitializeDatabaseWithRetryAllowsIdempotentMigrationRetry(t *testing.T)
 	require.True(t, applied["001_init.sql"])
 }
 
-// 真实拨号一个没有监听的端口，确认 lib/pq 返回的错误能被识别为可重试。
-func TestIsTransientDatabaseInitializationErrorRealConnectionRefused(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr, ok := ln.Addr().(*net.TCPAddr)
-	require.True(t, ok, "listener address should be *net.TCPAddr")
-	require.NoError(t, ln.Close())
+type refusedPostgresDialer struct {
+	calls int
+}
 
-	db, err := sql.Open("postgres", fmt.Sprintf("host=127.0.0.1 port=%d user=x dbname=x sslmode=disable connect_timeout=2", addr.Port))
-	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
+func (d *refusedPostgresDialer) Dial(network, address string) (net.Conn, error) {
+	d.calls++
+	if network != "tcp" || address != "127.0.0.1:5432" {
+		return nil, fmt.Errorf("unexpected PostgreSQL dial: %s %s", network, address)
+	}
+	return nil, &net.OpError{Op: "dial", Net: network, Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+}
 
-	pingErr := db.PingContext(context.Background())
-	require.Error(t, pingErr)
-	require.True(t, isTransientDatabaseInitializationError(fmt.Errorf("acquire migrations lock: %w", pingErr)), "err=%v", pingErr)
+func (d *refusedPostgresDialer) DialTimeout(network, address string, _ time.Duration) (net.Conn, error) {
+	return d.Dial(network, address)
+}
+
+func TestIsTransientDatabaseInitializationErrorPostgresConnectorRefusal(t *testing.T) {
+	// Keep database/sql and lib/pq's connector in the path without using an
+	// actual socket. The integration test exercises the OS-generated error.
+	connector, err := pq.NewConnector("host=127.0.0.1 port=5432 user=x dbname=x sslmode=disable connect_timeout=2")
+	require.NoError(t, err)
+	dialer := &refusedPostgresDialer{}
+	connector.Dialer(dialer)
+	db := sql.OpenDB(connector)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	pingErr := db.PingContext(t.Context())
+	require.ErrorIs(t, pingErr, syscall.ECONNREFUSED)
+	require.Equal(t, 1, dialer.calls)
+	require.True(t, isTransientDatabaseInitializationError(fmt.Errorf("acquire migrations lock: %w", pingErr)))
 }
