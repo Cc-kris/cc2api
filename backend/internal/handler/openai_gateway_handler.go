@@ -345,16 +345,25 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
 
-	// Normalize before moderation so a legacy string receives the same checks
-	// as native input. The original session identity and compaction routing stay unchanged.
-	if requestPlatform == service.PlatformOpenAI && !compactionContext.Compact &&
-		strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
-		normalizedBody, promptErr := normalizeOpenAIResponsesPromptAlias(body)
-		if promptErr != nil {
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to normalize Responses prompt")
-			return
+	if requestPlatform == service.PlatformOpenAI && strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
+		if compactionContext.CompactionTrigger != "" {
+			// Keep the original session identity and compaction routing. Only
+			// normalize the wire body that moderation and forwarding will see.
+			normalizedBody, triggerErr := service.NormalizeOpenAICompactionTriggerOrder(body)
+			if triggerErr != nil {
+				reqLog.Warn("codex.remote_compact.trigger_order_normalization_failed")
+			} else {
+				body = normalizedBody
+			}
+		} else if !compactionContext.Compact {
+			// A legacy string should receive the same moderation as native input.
+			normalizedBody, promptErr := normalizeOpenAIResponsesPromptAlias(body)
+			if promptErr != nil {
+				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to normalize Responses prompt")
+				return
+			}
+			body = normalizedBody
 		}
-		body = normalizedBody
 	}
 
 	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body); decision != nil && decision.Blocked {

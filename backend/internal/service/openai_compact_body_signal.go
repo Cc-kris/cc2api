@@ -2,11 +2,13 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // HasCompactionTriggerInInput detects the native Responses compaction signal.
@@ -23,6 +25,53 @@ func HasCompactionTriggerInInput(body []byte) bool {
 		return true
 	})
 	return found
+}
+
+// NormalizeOpenAICompactionTriggerOrder retains the first trigger and moves it
+// after the conversation history. Keep other items raw: decoding them would
+// lose precision or change unrelated tool payloads.
+func NormalizeOpenAICompactionTriggerOrder(body []byte) ([]byte, error) {
+	if !gjson.ValidBytes(body) {
+		return body, errors.New("invalid Responses request JSON")
+	}
+	input := gjson.GetBytes(body, "input")
+	if !input.IsArray() {
+		return body, nil
+	}
+	var first gjson.Result
+	count := 0
+	lastIsTrigger := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		lastIsTrigger = item.Get("type").String() == "compaction_trigger"
+		if lastIsTrigger {
+			if count == 0 {
+				first = item
+			}
+			count++
+		}
+		return true
+	})
+	if count == 0 || (count == 1 && lastIsTrigger) {
+		return body, nil
+	}
+
+	var replacement strings.Builder
+	replacement.Grow(len(input.Raw))
+	replacement.WriteByte('[')
+	input.ForEach(func(_, item gjson.Result) bool {
+		if item.Get("type").String() != "compaction_trigger" {
+			replacement.WriteString(item.Raw)
+			replacement.WriteByte(',')
+		}
+		return true
+	})
+	replacement.WriteString(first.Raw)
+	replacement.WriteByte(']')
+	next, err := sjson.SetRawBytes(body, "input", []byte(replacement.String()))
+	if err != nil {
+		return body, err
+	}
+	return next, nil
 }
 
 // forEachInputItem avoids exposing a JSON representation in the context API.
