@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -12,9 +13,13 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestGatewayHandlerCompat_AC149ExplicitErrorDoesNotReplayOrBill(t *testing.T) {
+	const secret = "fixture-ac149-private-query-value"
+	const safeMessage = "synthetic upstream overload at https://compat.invalid/messages?key=***"
+	const upstreamMessage = "synthetic upstream overload at https://compat.invalid/messages?key=" + secret
 	for _, tt := range []struct {
 		name       string
 		path       string
@@ -31,7 +36,7 @@ func TestGatewayHandlerCompat_AC149ExplicitErrorDoesNotReplayOrBill(t *testing.T
 			fallback := newStreamBillingAccount(722, 0, 2)
 			wire := responsesContinuationAttemptSSE("msg_ac149_explicit", "partial", false) +
 				sseEvent("message_delta", `{"type":"message_delta","delta":{},"usage":{"output_tokens":300}}`) +
-				sseEvent("error", `{"type":"error","error":{"type":"overloaded_error","message":"synthetic upstream overload"}}`)
+				sseEvent("error", `{"type":"error","error":{"type":"overloaded_error","message":"`+upstreamMessage+`"}}`)
 			h := newStreamBillingHarness(t, false, []*service.Account{first, fallback}, map[int64][]streamBillingUpstreamStep{
 				first.ID:    {{body: wire}},
 				fallback.ID: {{body: responsesContinuationAttemptSSE("msg_fallback", "must not replay", true)}},
@@ -50,8 +55,61 @@ func TestGatewayHandlerCompat_AC149ExplicitErrorDoesNotReplayOrBill(t *testing.T
 			tt.serve(h.handler, c)
 
 			require.Equal(t, http.StatusOK, rec.Code)
-			require.Contains(t, rec.Body.String(), tt.delta)
-			require.NotContains(t, rec.Body.String(), tt.completion)
+			out := rec.Body.String()
+			require.Contains(t, out, tt.delta)
+			require.NotContains(t, out, secret, "stream failure exposed the fixture query value")
+			var failures []string
+			if tt.name == "chat" {
+				for _, line := range strings.Split(out, "\n") {
+					data, ok := strings.CutPrefix(line, "data: ")
+					if ok && gjson.Get(data, "error").Exists() {
+						failures = append(failures, data)
+					}
+				}
+				require.Len(t, failures, 1, "the compatibility handler must not append another error")
+				require.Equal(t, "overloaded_error", gjson.Get(failures[0], "error.type").String())
+				require.Equal(t, safeMessage, gjson.Get(failures[0], "error.message").String())
+			} else {
+				var responseID, lastEventType string
+				var previousSequence int64 = -1
+				for _, line := range strings.Split(out, "\n") {
+					data, ok := strings.CutPrefix(line, "data: ")
+					if !ok {
+						continue
+					}
+					require.True(t, gjson.Valid(data), "Responses data must be a JSON event")
+					sequence := gjson.Get(data, "sequence_number")
+					require.True(t, sequence.Exists())
+					require.Equal(t, previousSequence+1, sequence.Int())
+					previousSequence = sequence.Int()
+					lastEventType = gjson.Get(data, "type").String()
+					switch lastEventType {
+					case "response.created":
+						responseID = gjson.Get(data, "response.id").String()
+					case "response.failed":
+						failures = append(failures, data)
+					case "error", "response.done", "response.incomplete", "response.cancelled", "response.canceled":
+						t.Fatal("unexpected terminal event")
+					}
+				}
+				require.Len(t, failures, 1, "exactly one protocol failure must reach the client")
+				require.Equal(t, "response.failed", lastEventType)
+				require.Equal(t, 1, strings.Count(out, "event: response.failed\n"))
+				require.NotEmpty(t, responseID)
+				require.Equal(t, responseID, gjson.Get(failures[0], "response.id").String())
+				require.Equal(t, "failed", gjson.Get(failures[0], "response.status").String())
+				require.Equal(t, "overloaded_error", gjson.Get(failures[0], "response.error.code").String())
+				require.Equal(t, safeMessage, gjson.Get(failures[0], "response.error.message").String())
+			}
+			rawOps, ok := c.Get(service.OpsStreamErrorKey)
+			require.True(t, ok, "the same committed failure must reach Ops context")
+			ops, ok := rawOps.(service.OpsStreamError)
+			require.True(t, ok)
+			require.False(t, strings.Contains(ops.Message, secret), "Ops stream failure exposed the fixture query value")
+			require.Equal(t, safeMessage, ops.Message)
+			require.Equal(t, "overloaded_error", ops.Code)
+			require.Equal(t, http.StatusBadGateway, ops.IntendedStatus)
+			require.NotContains(t, out, tt.completion)
 			require.NotContains(t, rec.Body.String(), "data: [DONE]")
 			require.Equal(t, 1, h.upstream.callCount(first.ID))
 			require.Zero(t, h.upstream.callCount(fallback.ID))

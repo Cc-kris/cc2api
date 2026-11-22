@@ -194,11 +194,7 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 	}
 	switch {
 	case st.upstreamErrType != "":
-		return &anthropicCompatStreamFailure{
-			err:     &sseStreamErrorEventError{RawData: st.upstreamErrPayload},
-			errType: st.upstreamErrType,
-			message: st.upstreamErrMessage,
-		}
+		return st.explicitErrorFailure()
 	case errors.Is(st.readErr, ErrAnthropicNativeStreamIdle):
 		return &anthropicCompatStreamFailure{
 			err:     ErrAnthropicNativeStreamIdle,
@@ -225,6 +221,14 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 		}
 	default:
 		return nil
+	}
+}
+
+func (st *anthropicCompatStream) explicitErrorFailure() *anthropicCompatStreamFailure {
+	return &anthropicCompatStreamFailure{
+		err:     &sseStreamErrorEventError{RawData: st.upstreamErrPayload},
+		errType: st.upstreamErrType,
+		message: st.upstreamErrMessage,
 	}
 }
 
@@ -261,9 +265,9 @@ func writeAnthropicCompatCCStreamFailure(c *gin.Context, failure *anthropicCompa
 }
 
 // writeAnthropicCompatResponsesStreamFailure 向 Responses 流写出 response.failed
-// 终止事件，沿用流内的 response id；sequence_number 经 restorer 与已写出的事件
-// 保持连续。写出后标记响应已提交。
-func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat.AnthropicEventToResponsesState, restorer *apicompat.ResponsesClientToolStreamRestorer, failure *anthropicCompatStreamFailure) {
+// 终止事件，沿用流内的 response id；restorer 和续写状态保证 sequence_number
+// 与客户端已收到的事件连续。写出后标记响应已提交。
+func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat.AnthropicEventToResponsesState, restorer *apicompat.ResponsesClientToolStreamRestorer, streamCont *StreamContinuation, failure *anthropicCompatStreamFailure) {
 	responseID := state.ResponseID
 	if responseID == "" {
 		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
@@ -292,7 +296,11 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 	}
 	var frames strings.Builder
 	for _, restored := range payloads {
-		fmt.Fprintf(&frames, "event: %s\ndata: %s\n\n", gjson.GetBytes(restored, "type").String(), restored)
+		eventType := gjson.GetBytes(restored, "type").String()
+		data, keep := streamCont.RewriteResponsesData(string(restored), true)
+		if keep {
+			fmt.Fprintf(&frames, "event: %s\ndata: %s\n\n", eventType, data)
+		}
 	}
 	commitAnthropicCompatStreamFailure(c, failure, frames.String())
 }

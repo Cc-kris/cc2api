@@ -597,7 +597,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	finalizeStream := func() (*ForwardResult, error) {
 		if failure := stream.failure(); failure != nil {
 			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
-				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, nil, failure)
 			})
 		}
 		if stream.clientDisconnected {
@@ -657,16 +657,29 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			continue
 		}
 		if eventType == "error" || event.Type == "error" {
-			foErr := &UpstreamFailoverError{
-				StatusCode:   http.StatusBadGateway,
-				ResponseBody: []byte(payload),
-			}
-			if s.shouldFailoverUpstreamError(c.Request.Context(), http.StatusBadGateway) {
+			if !state.CompletedSent && streamCont.Active() && s.shouldFailoverUpstreamError(c.Request.Context(), http.StatusBadGateway) {
 				if continuationErr := interruptForContinuation("upstream sent error event mid-stream"); continuationErr != nil {
 					return nil, continuationErr
 				}
 			}
-			return nil, foErr
+			if !c.Writer.Written() {
+				return nil, &UpstreamFailoverError{
+					StatusCode:   http.StatusBadGateway,
+					ResponseBody: []byte(payload),
+				}
+			}
+			// Ordinary failover cannot recover a committed stream. Emit its own
+			// terminal failure rather than leaving the client at EOF. A stop_reason
+			// patch alone has not sent a Responses terminal event.
+			event.Type = "error"
+			stream.observe(&event, payload)
+			failure := stream.explicitErrorFailure()
+			if !stream.clientDisconnected && !state.CompletedSent {
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, streamCont, failure)
+			} else {
+				MarkResponseCommitted(c) // do not append another terminal or write on a closed stream
+			}
+			return nil, failure.err // an explicit event:error is not billable EOF
 		}
 		if event.Type == "message_stop" {
 			sawMessageStop = true
