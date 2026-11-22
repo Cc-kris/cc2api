@@ -23,8 +23,9 @@ func TestNativeMessagesForwardEffortAudit(t *testing.T) {
 			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	)
 	for _, tc := range []struct {
-		name, platform, actualModel, effort, thinking, wantEffort, wantThinking, audit string
+		name, platform, clientModel, actualModel, effort, thinking, wantEffort, wantThinking, audit string
 	}{
+		{name: "Kimi 1m client alias remains mappable", platform: PlatformKimi, clientModel: "claude-sonnet-4-6[1m]", actualModel: "k3", effort: "low", thinking: "enabled", wantEffort: "low", wantThinking: "enabled", audit: "low"},
 		{name: "Kimi explicit wins", platform: PlatformKimi, actualModel: "k3", effort: "low", thinking: "enabled", wantEffort: "low", wantThinking: "enabled", audit: "low"},
 		{name: "Kimi k3 enabled fallback", platform: PlatformKimi, actualModel: "k3", thinking: "enabled", wantThinking: "enabled", audit: "high"},
 		{name: "Kimi k3-256k adaptive fallback", platform: PlatformKimi, actualModel: "k3-256k", thinking: "adaptive", wantThinking: "adaptive", audit: "high"},
@@ -45,7 +46,8 @@ func TestNativeMessagesForwardEffortAudit(t *testing.T) {
 				{"streamed", "true", "text/event-stream", streamed},
 			} {
 				t.Run(mode.name, func(t *testing.T) {
-					body := `{"model":"local-alias","max_tokens":64,"messages":[{"role":"user","content":"hello"}],"stream":` + mode.stream
+					clientModel := firstNonEmpty(tc.clientModel, "local-alias")
+					body := `{"model":"` + clientModel + `","max_tokens":64,"messages":[{"role":"user","content":"hello"}],"stream":` + mode.stream
 					if tc.effort != "" {
 						body += `,"output_config":{"effort":"` + tc.effort + `"}`
 					}
@@ -62,7 +64,7 @@ func TestNativeMessagesForwardEffortAudit(t *testing.T) {
 					account := &Account{ID: 31, Platform: tc.platform, Type: AccountTypeAPIKey, Credentials: map[string]any{
 						"api_key": "inert-effort-key", "api_protocol": OpenAIAPIProtocolAnthropic,
 						"api_base_urls": map[string]any{OpenAIAPIProtocolAnthropic: "https://native.invalid"},
-						"model_mapping": map[string]any{"local-alias": tc.actualModel},
+						"model_mapping": map[string]any{clientModel: tc.actualModel},
 					}}
 					rec := httptest.NewRecorder()
 					c, _ := gin.CreateTestContext(rec)
@@ -73,7 +75,7 @@ func TestNativeMessagesForwardEffortAudit(t *testing.T) {
 					require.Equal(t, mode.stream == "true", result.Stream)
 					require.Equal(t, "msg_effort", result.ResponseID)
 					require.Equal(t, OpenAIUsage{InputTokens: 9, OutputTokens: 2}, result.Usage)
-					require.Equal(t, "local-alias", result.Model)
+					require.Equal(t, clientModel, result.Model)
 					require.Equal(t, tc.actualModel, result.UpstreamModel)
 					require.NotNil(t, upstream.lastReq)
 					require.Equal(t, "/v1/messages", upstream.lastReq.URL.Path)
