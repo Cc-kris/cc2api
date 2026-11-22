@@ -10,8 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/redisfake"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,12 +51,10 @@ func TestGrokOAuthServiceRefreshTokenPreservesOriginalRefreshTokenWhenNotRotated
 }
 
 func TestGrokOAuthServiceCrossInstanceValidatesBeforeConsumingSession(t *testing.T) {
-	mr := miniredis.RunT(t)
+	srv := redisfake.New(t)
 	client := &grokOAuthClientStub{}
 	newInstance := func() *GrokOAuthService {
-		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
-		t.Cleanup(func() { _ = rdb.Close() })
-		svc := ProvideGrokOAuthService(nil, client, rdb)
+		svc := ProvideGrokOAuthService(nil, client, srv.NewClient(t))
 		t.Cleanup(svc.Stop)
 		return svc
 	}
