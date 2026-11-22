@@ -377,7 +377,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	clientOutputStarted := false
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector()
-	requireUsage := requiresBillableGrokChatUsage(account, billingModel, upstreamModel)
+	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel)
 
 	writeLine := func(line string) {
 		if clientDisconnected {
@@ -574,7 +574,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 
 	var ccResp apicompat.ChatCompletionsResponse
 	var usage OpenAIUsage
-	requireUsage := requiresBillableGrokChatUsage(account, billingModel, upstreamModel, gjson.GetBytes(respBody, "model").String())
+	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, gjson.GetBytes(respBody, "model").String())
 	if err := json.Unmarshal(respBody, &ccResp); err == nil {
 		if !requireUsage && isOpenAIChatCompletionsSilentRefusal(&ccResp) {
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)

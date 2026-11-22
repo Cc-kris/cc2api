@@ -31,8 +31,10 @@ func TestGrokChatUsageIntegrity(t *testing.T) {
 		{name: "native bridge stream detail only", platform: PlatformGrok, bridge: true, stream: true},
 		{name: "native bridge stream aggregate", platform: PlatformGrok, bridge: true, stream: true, billable: true},
 		{name: "native bridge stream content before missing usage", platform: PlatformGrok, bridge: true, stream: true, content: true},
-		{name: "compatible raw mapped alias", model: "vendor/grok-4.5", wireModel: "private-alias", stream: true},
-		{name: "compatible bridge mapped alias", model: "vendor/grok-4.5", wireModel: "private-alias", bridge: true},
+		{name: "compatible raw mapped alias buffered", model: "vendor/grok-4.5", wireModel: "private-alias"},
+		{name: "compatible raw mapped alias stream", model: "vendor/grok-4.5", wireModel: "private-alias", stream: true},
+		{name: "compatible bridge mapped alias buffered", model: "vendor/grok-4.5", wireModel: "private-alias", bridge: true},
+		{name: "compatible bridge mapped alias stream", model: "vendor/grok-4.5", wireModel: "private-alias", bridge: true, stream: true},
 		{name: "compatible raw response alias", model: "vendor-model", wireModel: "vendor/grok-4.5", stream: true},
 		{name: "compatible bridge response alias", model: "vendor-model", wireModel: "vendor/grok-4.5", bridge: true, stream: true},
 		{name: "non Grok raw detail only", model: "vendor/gpt-5.4", stream: true},
@@ -62,6 +64,8 @@ func TestGrokChatUsageIntegrity(t *testing.T) {
 				repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{account.ID: account}}}
 				svc.accountRepo = repo
 				svc.grokTokenProvider = NewGrokTokenProvider(repo, nil)
+			} else if tc.wireModel == "private-alias" {
+				account.Credentials["model_mapping"] = map[string]any{model: wireModel}
 			}
 			contentType, responseBody := grokChatUsageFixture(wireModel, tc.bridge, tc.stream, tc.billable, tc.content, tc.trailingEmpty)
 			upstream := &httpUpstreamRecorder{resp: &http.Response{
@@ -79,6 +83,9 @@ func TestGrokChatUsageIntegrity(t *testing.T) {
 				assertGrokChatUsage(t, c, rec, result, err, (native || tc.wireModel != "") && !tc.billable, tc.stream, tc.content, tc.billable)
 			}
 			require.NotNil(t, upstream.lastReq)
+			if tc.wireModel == "private-alias" {
+				require.Equal(t, wireModel, gjson.GetBytes(upstream.lastBody, "model").String())
+			}
 			if tc.bridge {
 				require.True(t, strings.HasSuffix(upstream.lastReq.URL.Path, "/responses"), upstream.lastReq.URL.Path)
 			} else {
