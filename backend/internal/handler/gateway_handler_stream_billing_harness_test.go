@@ -202,6 +202,16 @@ func newStreamBillingHarness(t *testing.T, anyError bool, accounts []*service.Ac
 // 在途预占和计费后的余额缓存扣减都走它（在途预占用例使用）。
 func newStreamBillingHarnessWithBillingCache(t *testing.T, anyError bool, accounts []*service.Account, steps map[int64][]streamBillingUpstreamStep, billingCacheSvc *service.BillingCacheService) *streamBillingHarness {
 	t.Helper()
+	billingRepo := newStreamBillingRepo()
+	usageRepo := &streamBillingUsageLogRepo{}
+	h := newStreamBillingHarnessWithRepositories(t, anyError, accounts, steps, billingCacheSvc, usageRepo, billingRepo)
+	h.billing = billingRepo
+	h.usage = usageRepo
+	return h
+}
+
+func newStreamBillingHarnessWithRepositories(t *testing.T, anyError bool, accounts []*service.Account, steps map[int64][]streamBillingUpstreamStep, billingCacheSvc *service.BillingCacheService, usageRepo service.UsageLogRepository, billingRepo service.UsageBillingRepository) *streamBillingHarness {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	groupID := int64(7001)
@@ -226,8 +236,6 @@ func newStreamBillingHarnessWithBillingCache(t *testing.T, anyError bool, accoun
 	cfg.Gateway.FailoverSameAccountRetries = 0
 
 	upstream := newStreamBillingUpstream(steps)
-	billingRepo := newStreamBillingRepo()
-	usageRepo := &streamBillingUsageLogRepo{}
 
 	schedulerSnapshot := service.NewSchedulerSnapshotService(&streamBillingSchedulerCache{accounts: accounts}, nil, nil, nil, nil)
 	// 准入检查不在本夹具的验证范围：给 BillingCacheService 单独一份简易模式配置跳过余额检查；
@@ -270,8 +278,6 @@ func newStreamBillingHarnessWithBillingCache(t *testing.T, anyError bool, accoun
 	return &streamBillingHarness{
 		handler:  h,
 		upstream: upstream,
-		billing:  billingRepo,
-		usage:    usageRepo,
 		group:    group,
 		apiKey:   apiKey,
 		accounts: accounts,
