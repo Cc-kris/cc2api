@@ -84,6 +84,7 @@ func TestAnthropicAC153ForwardRetainsRetryStateAndReleasesAcceptedGraph(t *testi
 	}{
 		{name: "mapped_passthrough_to_unmapped_passthrough", acceptedModel: originalModel, passthrough: true},
 		{name: "mapped_passthrough_to_mapped_standard", acceptedModel: mappedModel},
+		{name: "mapped_passthrough_to_unmapped_standard", acceptedModel: originalModel},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			makeAccount := func(id int64, wireModel string, passthrough bool) *Account {
