@@ -68,9 +68,25 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 		require.Contains(t, []string{origin + statusPath, origin + contentPath}, req.URL.String())
 		dispatched = append(dispatched, req.URL.Path)
 		if req.URL.Path == contentPath {
-			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"video/mp4"}},
-				Body: io.NopCloser(strings.NewReader(content))}, nil
+			headers := http.Header{
+				"Accept-Ranges": {"bytes"}, "Set-Cookie": {"fixture-private=upstream"},
+			}
+			switch rangeHeader := req.Header.Get("Range"); rangeHeader {
+			case "bytes=0-18":
+				headers.Set("Content-Type", "video/mp4")
+				headers.Set("Content-Range", "bytes 0-18/100")
+				return &http.Response{StatusCode: http.StatusPartialContent, Header: headers,
+					Body: io.NopCloser(strings.NewReader(content))}, nil
+			case "bytes=500-600":
+				headers.Set("Content-Type", "text/plain")
+				headers.Set("Content-Range", "bytes */100")
+				return &http.Response{StatusCode: http.StatusRequestedRangeNotSatisfiable, Header: headers,
+					Body: io.NopCloser(strings.NewReader("fixture-invalid-range"))}, nil
+			default:
+				t.Fatalf("unexpected content Range header: %q", rangeHeader)
+			}
 		}
+		require.Empty(t, req.Header.Get("Range"), "the locator lookup is not a content request")
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
 			Body: io.NopCloser(strings.NewReader(statusOK))}, nil
 	})
@@ -92,22 +108,22 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 		service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
 	h := NewOpenAIGatewayHandler(gateway, concurrency, billing, &service.APIKeyService{}, nil, nil, nil, cfg)
 
-	group := &service.Group{ID: groupID, Platform: service.PlatformGrok, Status: service.StatusActive, AllowImageGeneration: true}
-	newRouter := func(callerKeyID int64) *gin.Engine {
+	newRouter := func(callerKeyID, callerUserID, callerGroupID int64) *gin.Engine {
+		group := &service.Group{ID: callerGroupID, Platform: service.PlatformGrok, Status: service.StatusActive, AllowImageGeneration: true}
 		router := gin.New()
 		router.Use(func(c *gin.Context) {
 			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
 				ID: callerKeyID, GroupID: &group.ID, Group: group,
-				User: &service.User{ID: userID, Status: service.StatusActive},
+				User: &service.User{ID: callerUserID, Status: service.StatusActive},
 			})
-			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: userID, Concurrency: 1})
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: callerUserID, Concurrency: 1})
 			c.Next()
 		})
 		router.GET("/v1/videos/:request_id", h.GrokVideoStatus)
 		router.GET("/v1/videos/:request_id/content", h.GrokVideoContent)
 		return router
 	}
-	router := newRouter(keyID)
+	router := newRouter(keyID, userID, groupID)
 
 	// Status: forged forwarded headers must not control the rewritten local URL.
 	statusReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, statusPath, nil)
@@ -120,23 +136,45 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 	require.Equal(t, "fixture-model", gjson.Get(statusRec.Body.String(), "model").String())
 	require.Equal(t, contentPath, gjson.Get(statusRec.Body.String(), "video.url").String())
 
-	// Content: relayed through the same persisted owner with the bearer key.
-	contentReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, contentPath, nil)
-	contentRec := httptest.NewRecorder()
-	router.ServeHTTP(contentRec, contentReq)
-	require.Equal(t, http.StatusOK, contentRec.Code, contentRec.Body.String())
-	require.Equal(t, "video/mp4", contentRec.Header().Get("Content-Type"))
-	require.Equal(t, content, contentRec.Body.String())
-	// Status request, then the content request re-reads status for its locator before GET /content.
-	wantDispatches := []string{statusPath, statusPath, contentPath}
-	require.Equal(t, wantDispatches, dispatched)
+	// Both partial and unsatisfiable ranges go through the same persisted owner.
+	for _, tc := range []struct {
+		rangeHeader, contentRange, contentType, body string
+		status                                       int
+	}{
+		{"bytes=0-18", "bytes 0-18/100", "video/mp4", content, http.StatusPartialContent},
+		{"bytes=500-600", "bytes */100", "text/plain; charset=utf-8", "fixture-invalid-range", http.StatusRequestedRangeNotSatisfiable},
+	} {
+		contentReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, contentPath, nil)
+		contentReq.Header.Set("Range", tc.rangeHeader)
+		contentRec := httptest.NewRecorder()
+		router.ServeHTTP(contentRec, contentReq)
+		require.Equal(t, tc.status, contentRec.Code, contentRec.Body.String())
+		require.Equal(t, tc.contentType, contentRec.Header().Get("Content-Type"))
+		require.Equal(t, tc.contentRange, contentRec.Header().Get("Content-Range"))
+		require.Equal(t, "bytes", contentRec.Header().Get("Accept-Ranges"))
+		require.Empty(t, contentRec.Header().Get("Set-Cookie"))
+		require.Equal(t, tc.body, contentRec.Body.String())
+	}
+	wantDispatches := []string{statusPath, statusPath, contentPath, statusPath, contentPath}
+	require.Equal(t, wantDispatches, dispatched, "each content request re-reads status for the locator")
 	require.Empty(t, usage.snapshot(), "legacy status and content reads must not record new usage")
 
-	otherKey := newRouter(keyID + 1)
-	for _, path := range []string{statusPath, contentPath} {
-		rec := httptest.NewRecorder()
-		otherKey.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
-		require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	for _, tc := range []struct {
+		name                   string
+		keyID, userID, groupID int64
+	}{
+		{"other key", keyID + 1, userID, groupID},
+		{"other user", keyID, userID + 1, groupID},
+		{"other group", keyID, userID, groupID + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unauthorized := newRouter(tc.keyID, tc.userID, tc.groupID)
+			for _, path := range []string{statusPath, contentPath} {
+				rec := httptest.NewRecorder()
+				unauthorized.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+				require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			}
+			require.Equal(t, wantDispatches, dispatched, "owner mismatch must be denied before upstream dispatch")
+		})
 	}
-	require.Equal(t, wantDispatches, dispatched, "another key must be denied before any upstream request")
 }
