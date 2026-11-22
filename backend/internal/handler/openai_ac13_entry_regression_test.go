@@ -149,7 +149,7 @@ func TestAC13EntryCompactEarly400PureDetailedSSE(t *testing.T) {
 
 func TestAC13EntryBareErrorBeforeDoneAndAuthoritativeTerminalControls(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
-		for _, terminal := range []string{"", "response.completed", "response.failed", "response.incomplete"} {
+		for _, terminal := range []string{"", "response.completed", "response.done", "response.failed", "response.incomplete"} {
 			for _, done := range []bool{false, true} {
 				t.Run(fmt.Sprintf("passthrough_%t_terminal_%s_done_%t", passthrough, terminal, done), func(t *testing.T) {
 					body := ac13Created(40, "resp_original") + ac13Frame(`{"type":"error","sequence_number":41,"error":{"code":"content_policy","type":"invalid_request_error","message":"exact bare rejection detail"}}`)
