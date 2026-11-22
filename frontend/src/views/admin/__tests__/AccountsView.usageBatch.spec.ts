@@ -221,6 +221,30 @@ describe('desktop account usage batches', () => {
     expect(getBatchUsage).toHaveBeenCalledTimes(2)
   })
 
+  it('refreshes a legacy-only Grok quota snapshot change when no canonical tier exists', async () => {
+    const row = { ...account(1, 'grok'), extra: { grok_quota_snapshot: { requests: { limit: 10, remaining: 5 } } } }
+    const response = (remaining: number) => ({ notModified: false, data: page([{
+      ...row, extra: { grok_quota_snapshot: { requests: { limit: 10, remaining } } }
+    }]) })
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    list.mockResolvedValue(page([row]))
+    listWithEtag.mockResolvedValueOnce(response(5)).mockResolvedValueOnce(response(4))
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const wrapper = mountView()
+    await flushPromises()
+    const cell = wrapper.getComponent(AccountUsageCell)
+    const initialRow = cell.props('account')
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(listWithEtag).toHaveBeenCalledTimes(1)
+    expect(cell.props('account')).toBe(initialRow)
+    expect(getBatchUsage).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(cell.props('account')).not.toBe(initialRow)
+    expect(getBatchUsage).toHaveBeenCalledTimes(2)
+  })
+
   it('lets an explicit row query supersede just that row in a pending batch', async () => {
     const refresh = deferred<BatchAccountUsageResponse>()
     getBatchUsage.mockResolvedValueOnce({ usage: { 1: usage(11), 2: usage(22) }, errors: {} })
