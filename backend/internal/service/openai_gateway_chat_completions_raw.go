@@ -215,7 +215,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		}
 	}
 	if account.Platform == PlatformGrok {
-		if account.IsGrokOAuth() {
+		if account.IsGrokOAuth() && isGrokCLIProxyTarget(targetURL) {
 			applyGrokCLIHeaders(upstreamReq.Header)
 		}
 		applyGrokCacheHeaders(upstreamReq.Header, grokCacheIdentity)
