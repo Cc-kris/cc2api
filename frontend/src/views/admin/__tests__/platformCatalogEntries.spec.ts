@@ -27,10 +27,13 @@ vi.mock('@/api/admin', () => ({
       getCapacitySummary: vi.fn().mockResolvedValue([]),
       getGroupRPMOverrides: vi.fn().mockResolvedValue([]),
       getGroupRateMultipliers: vi.fn().mockResolvedValue([]),
+      batchSetGroupRPMOverrides: vi.fn().mockResolvedValue({ message: 'ok' }),
+      batchSetGroupRateMultipliers: vi.fn().mockResolvedValue({ message: 'ok' }),
     },
   },
 }))
-vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError: vi.fn() }) }))
+const toast = vi.hoisted(() => ({ showError: vi.fn(), showSuccess: vi.fn() }))
+vi.mock('@/stores/app', () => ({ useAppStore: () => toast }))
 vi.mock('@/stores/onboarding', () => ({ useOnboardingStore: () => ({ isCurrentStep: () => false }) }))
 
 enableAutoUnmount(afterEach)
@@ -118,5 +121,74 @@ describe.each(['en', 'zh'] as const)('AC09 admin platform catalog (%s)', locale 
 
     await wrapper.setProps({ group: { ...group, platform: 'gemini' } })
     expect([...badge().classList]).toEqual(expect.arrayContaining(['text-blue-700', 'dark:text-blue-400']))
+  })
+
+  it('loads synthetic P RPM rows and saves the edited override through the mounted dialog', async () => {
+    registerProvider()
+    const i18n = makeI18n()
+    vi.mocked(adminAPI.groups.getGroupRPMOverrides).mockResolvedValueOnce([
+      { user_id: 11, user_email: 'p-zero@example.test', user_name: 'P zero', user_notes: '', user_status: 'active', rpm_override: 0 },
+      { user_id: 12, user_email: 'p-set@example.test', user_name: 'P set', user_notes: '', user_status: 'active', rpm_override: 42 },
+    ])
+    const group = { id: 7, name: 'AC09 group', platform: provider.id, rate_multiplier: 1, rpm_limit: 0 } as AdminGroup
+    const wrapper = mount(GroupRPMOverridesModal, {
+      props: { show: false, group },
+      global: { plugins: [i18n], stubs: { BaseDialog: dialogStub } },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(adminAPI.groups.getGroupRPMOverrides).toHaveBeenCalledWith(7)
+    expect(wrapper.text()).toContain(provider.display_name)
+    const inputs = wrapper.findAll<HTMLInputElement>('tbody input[type="number"]')
+    expect(inputs.map(input => input.element.value)).toEqual(['0', '42'])
+
+    await inputs[1].setValue('5')
+    const save = wrapper.findAll('button').find(button => button.text() === i18n.global.t('common.save'))!
+    await save.trigger('click')
+    await flushPromises()
+
+    expect(adminAPI.groups.batchSetGroupRPMOverrides).toHaveBeenCalledWith(7, [
+      { user_id: 11, rpm_override: 0 },
+      { user_id: 12, rpm_override: 5 },
+    ])
+    expect(toast.showSuccess).toHaveBeenCalledWith(i18n.global.t('admin.groups.rpmSaved'))
+    expect(toast.showError).not.toHaveBeenCalled()
+    expect(wrapper.emitted('success')).toHaveLength(1)
+  })
+
+  it('loads only set synthetic P rate rows and omits a cleared row from the rate save', async () => {
+    registerProvider()
+    const i18n = makeI18n()
+    vi.mocked(adminAPI.groups.getGroupRateMultipliers).mockResolvedValueOnce([
+      { user_id: 21, user_email: 'p-half@example.test', user_name: 'P half', user_notes: '', user_status: 'active', rate_multiplier: 0.5, rpm_override: null },
+      { user_id: 22, user_email: 'p-unset@example.test', user_name: 'P unset', user_notes: '', user_status: 'active', rate_multiplier: null, rpm_override: 9 },
+      { user_id: 23, user_email: 'p-two@example.test', user_name: 'P two', user_notes: '', user_status: 'active', rate_multiplier: 2, rpm_override: null },
+    ])
+    const group = { id: 7, name: 'AC09 group', platform: provider.id, rate_multiplier: 1, rpm_limit: 0 } as AdminGroup
+    const wrapper = mount(GroupRateMultipliersModal, {
+      props: { show: false, group },
+      global: { plugins: [i18n], stubs: { BaseDialog: dialogStub } },
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(adminAPI.groups.getGroupRateMultipliers).toHaveBeenCalledWith(7)
+    expect(wrapper.text()).toContain(provider.display_name)
+    const inputs = wrapper.findAll<HTMLInputElement>('tbody input[type="number"]')
+    expect(inputs.map(input => input.element.value)).toEqual(['0.5', '2'])
+
+    await inputs[0].setValue('')
+    await inputs[1].setValue('3')
+    const save = wrapper.findAll('button').find(button => button.text() === i18n.global.t('common.save'))!
+    await save.trigger('click')
+    await flushPromises()
+
+    expect(adminAPI.groups.batchSetGroupRateMultipliers).toHaveBeenCalledWith(7, [
+      { user_id: 23, rate_multiplier: 3 },
+    ])
+    expect(toast.showSuccess).toHaveBeenCalledWith(i18n.global.t('admin.groups.rateSaved'))
+    expect(toast.showError).not.toHaveBeenCalled()
+    expect(wrapper.emitted('success')).toHaveLength(1)
   })
 })
