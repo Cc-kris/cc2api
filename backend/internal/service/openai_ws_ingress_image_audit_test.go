@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +14,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Loopback-only: ctx_pool ingress (ProxyResponsesWebSocketFromClient, sendAndRelay)
+// With an in-memory client wire, ctx_pool ingress (ProxyResponsesWebSocketFromClient, sendAndRelay)
 // relays upstream text frames to the client. Partial image and terminal image frames
 // are realistic inert fixtures. A non-image delta is the control.
 func TestIngressCtxPoolImageFramesRelayBoundary(t *testing.T) {
@@ -35,7 +34,8 @@ func TestIngressCtxPoolImageFramesRelayBoundary(t *testing.T) {
 		}
 	}}
 	serverErrCh := make(chan error, 1)
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const ingressOrigin = "ws-image-ingress.invalid"
+	wsClient := newWSSuccessWireClient(t, "http://"+ingressOrigin+"/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
 		if err != nil {
 			serverErrCh <- err
@@ -61,10 +61,9 @@ func TestIngressCtxPoolImageFramesRelayBoundary(t *testing.T) {
 		}
 		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
 	}))
-	defer wsServer.Close()
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws://"+ingressOrigin+"/", &coderws.DialOptions{HTTPClient: wsClient})
 	cancelDial()
 	require.NoError(t, err)
 	defer func() { _ = clientConn.CloseNow() }()
