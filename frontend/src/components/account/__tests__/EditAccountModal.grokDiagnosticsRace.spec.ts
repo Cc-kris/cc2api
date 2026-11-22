@@ -234,4 +234,15 @@ describe('AC67 synthetic: diagnostics generation vs sync, mapping draft (mounted
     expect(mappingTargetInput(wrapper).element.value).toBe('newer-unsaved-draft')
     expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).toContain('kept-model')
   })
+
+  it('sends no diagnostics, sync, eligibility or upstream fetch request for a non-Grok account in the mounted editor', async () => {
+    const openai = { ...makeAccount(7, {}, '2026-11-19T12:00:00Z'), platform: 'openai' as const, type: 'oauth' as const }
+    const wrapper = mountModal(openai)
+    await flushPromises()
+    expect(wrapper.find('[data-testid=grok-model-diagnostics]').exists()).toBe(false)
+    expect(api.getById).not.toHaveBeenCalled()
+    expect(api.syncUpstreamModels).not.toHaveBeenCalled()
+    expect(api.fetchUpstreamModels).not.toHaveBeenCalled()
+    expect(api.getGrokMediaEligibility).not.toHaveBeenCalled()
+  })
 })
