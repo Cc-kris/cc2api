@@ -69,17 +69,21 @@ func TestQuotaFlusherDisabledAndBatchDefaults(t *testing.T) {
 }
 
 func TestQuotaFlusherRetainsUntilCommitAndAck(t *testing.T) {
+	sink, restore := captureStructuredLog(t)
+	t.Cleanup(restore)
 	journal := &quotaJournalFake{events: []QuotaUsageEvent{{RowID: 1}, {}}}
 	writer := &quotaBatchFake{apply: func(context.Context) error { return errors.New("unavailable") }}
 	flusher := NewUserPlatformQuotaUsageFlusher(&config.Config{}, journal, writer)
 	flusher.drain(context.Background())
 	require.Zero(t, journal.ack)
 	require.Len(t, journal.events, 2)
+	require.True(t, sink.ContainsMessage("ALERT: quota batch retained for retry: unavailable"), "missing apply failure alert")
 	writer.apply = nil
 	journal.ackErr = errors.New("lost acknowledgement")
 	flusher.drain(context.Background())
 	require.Equal(t, 1, journal.ack)
 	require.Len(t, journal.events, 2)
+	require.True(t, sink.ContainsMessage("ALERT: quota batch retained for retry: lost acknowledgement"), "missing ACK failure alert")
 	journal.ackErr = nil
 	flusher.drain(context.Background())
 	require.Equal(t, int64(2), flusher.Stats()["flush_error"])
@@ -109,14 +113,17 @@ func TestQuotaFlusherFinalDrainBudgetAndIdempotentStop(t *testing.T) {
 
 func TestQuotaFlusherStopBoundsBlockedWriter(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		periodic bool
-		wantErr  error
+		name      string
+		periodic  bool
+		wantErr   error
+		wantAlert string
 	}{
-		{name: "final drain", wantErr: context.DeadlineExceeded},
-		{name: "in-flight periodic drain", periodic: true, wantErr: context.Canceled},
+		{name: "final drain", wantErr: context.DeadlineExceeded, wantAlert: "ALERT: final flush deadline; unacknowledged journal retained for restart"},
+		{name: "in-flight periodic drain", periodic: true, wantErr: context.Canceled, wantAlert: "ALERT: final flush deadline; journal retained for restart"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			sink, restore := captureStructuredLog(t)
+			t.Cleanup(restore)
 			synctest.Test(t, func(t *testing.T) {
 				cfg := &config.Config{}
 				cfg.Billing.UserPlatformQuotaFlusherEnabled = true
@@ -155,6 +162,7 @@ func TestQuotaFlusherStopBoundsBlockedWriter(t *testing.T) {
 					t.Fatal("Stop waited beyond its budget for a blocked writer")
 				}
 				require.Equal(t, quotaFlushBudget, time.Since(started))
+				require.True(t, sink.ContainsMessage(tc.wantAlert), "missing shutdown retention alert")
 				if !tc.periodic {
 					select {
 					case applyCtx = <-entered:
