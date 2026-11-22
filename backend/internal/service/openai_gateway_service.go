@@ -6908,13 +6908,46 @@ func (s *OpenAIGatewayService) parseSSEUsageBytes(data []byte, usage *OpenAIUsag
 		return
 	}
 	eventType := gjson.GetBytes(data, "type").String()
-	if eventType != "response.completed" && eventType != "response.done" &&
-		eventType != "response.incomplete" && eventType != "response.cancelled" && eventType != "response.canceled" {
+	switch eventType {
+	case "response.completed", "response.done", "response.incomplete", "response.cancelled", "response.canceled":
+		// Valid terminal usage is authoritative, including zero fields.
+		if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data); ok {
+			*usage = parsedUsage
+		}
+	case "", "response.failed":
+		return
+	default:
+		// Compatible upstreams may report usage before the terminal event.
+		// Keep only positive fields as fallback; the terminal event replaces them.
+		if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data); ok {
+			mergeOpenAIUsageNonZero(usage, parsedUsage)
+		}
+	}
+}
+
+// mergeOpenAIUsageNonZero copies positive token fields from src into dst.
+// Zero fields in src never clear fields already in dst.
+func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
+	if dst == nil {
 		return
 	}
-
-	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data); ok {
-		*usage = parsedUsage
+	if src.InputTokens > 0 {
+		dst.InputTokens = src.InputTokens
+	}
+	if src.ImageInputTokens > 0 {
+		dst.ImageInputTokens = src.ImageInputTokens
+	}
+	if src.OutputTokens > 0 {
+		dst.OutputTokens = src.OutputTokens
+	}
+	if src.CacheCreationInputTokens > 0 {
+		dst.CacheCreationInputTokens = src.CacheCreationInputTokens
+	}
+	if src.CacheReadInputTokens > 0 {
+		dst.CacheReadInputTokens = src.CacheReadInputTokens
+	}
+	if src.ImageOutputTokens > 0 {
+		dst.ImageOutputTokens = src.ImageOutputTokens
 	}
 }
 

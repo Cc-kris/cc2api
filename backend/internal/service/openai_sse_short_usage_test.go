@@ -18,11 +18,13 @@ func TestOpenAIParseSSEUsage_ShortTerminalPayload(t *testing.T) {
 		svc.parseSSEUsageBytes([]byte(`{"type":"response.completed","response":{"usage":{"output_tokens":4}}}`), &usage)
 		require.Equal(t, OpenAIUsage{OutputTokens: 4}, usage)
 	})
-	t.Run("nonterminal and malformed events do not overwrite usage", func(t *testing.T) {
-		want := OpenAIUsage{InputTokens: 7, OutputTokens: 11}
-		usage := want
+	t.Run("nonterminal positive usage merges and malformed events do not overwrite usage", func(t *testing.T) {
+		usage := OpenAIUsage{InputTokens: 7, OutputTokens: 11}
+		svc.parseSSEUsageBytes([]byte(`{"type":"response.in_progress","usage":{"output_tokens":4}}`), &usage)
+		require.Equal(t, OpenAIUsage{InputTokens: 7, OutputTokens: 4}, usage)
+
+		want := usage
 		for _, payload := range []string{
-			`{"type":"response.in_progress","usage":{"output_tokens":4}}`,
 			`{"type":"response.done","usage":{"output_tokens":4}`, // missing close brace
 			`{"type":"response.done"}`,
 			`[DONE]`,
