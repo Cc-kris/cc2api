@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -212,6 +213,14 @@ func (h *v043RedisCounter) add(cmd redis.Cmder) {
 		}
 	case "mget":
 		keys = args[1:]
+	case "eval", "evalsha":
+		// Redis sends the key count before KEYS and then ARGV. The current
+		// snapshot reader uses Lua for its atomic control and last-used read.
+		if len(args) >= 3 {
+			if count, err := strconv.Atoi(fmt.Sprint(args[2])); err == nil && count >= 0 && count <= len(args)-3 {
+				keys = args[3 : 3+count]
+			}
+		}
 	}
 	seen := make(map[string]bool)
 	for _, arg := range keys {
