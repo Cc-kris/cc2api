@@ -3,6 +3,7 @@ import { defineComponent, h } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 import { createI18n } from "vue-i18n";
 import { BUILTIN_PLATFORM_CATALOG, resetPlatformCatalog, setPlatformCatalog } from "@/constants/platformCatalog";
+import en from "@/i18n/locales/en";
 import zh from "@/i18n/locales/zh";
 
 import SettingsView from "../SettingsView.vue";
@@ -1548,7 +1549,11 @@ describe("admin SettingsView platform quota matrix", () => {
     getProviders.mockResolvedValue({ data: [] });
   });
 
-  it("AC09: displays the catalog name in both default quota matrices without changing the saved platform ID", async () => {
+  it.each(
+    ["email", "linuxdo", "oidc", "wechat"].flatMap(source =>
+      ["en", "zh"].map(locale => ({ source, locale })),
+    ),
+  )("AC09: keeps the catalog quota name and platform ID for $source ($locale)", async ({ source, locale }) => {
     const id = "ac09_quota_fixture";
     const name = "Catalog Quota Fixture";
     const windows = { daily: 0, weekly: null, monthly: 31 };
@@ -1557,12 +1562,13 @@ describe("admin SettingsView platform quota matrix", () => {
       group_platform: true, quota_platform: true,
     }] });
     useRealI18n.enabled = true;
-    const i18n = createI18n({ legacy: false, locale: "zh", messages: { zh }, missingWarn: false });
+    const i18n = createI18n({ legacy: false, locale, messages: { en, zh }, missingWarn: false });
+    const sourceQuotaKey = `auth_source_default_${source}_platform_quotas`;
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,
       default_platform_quotas: { ...baseSettingsResponse.default_platform_quotas, [id]: windows },
-      auth_source_default_email_grant_on_signup: true,
-      auth_source_default_email_platform_quotas: { [id]: windows },
+      [`auth_source_default_${source}_grant_on_signup`]: true,
+      [sourceQuotaKey]: { [id]: windows },
     });
     const wrapper = mountView(i18n);
     try {
@@ -1572,13 +1578,13 @@ describe("admin SettingsView platform quota matrix", () => {
       await wrapper.findAll('button[role="tab"]').find(button => button.text() === usersLabel)!.trigger("click");
       const globalTable = wrapper.findAll("table").find(table =>
         table.find("th").exists() && table.get("th").text() === i18n.global.t("admin.settings.platformQuota.platform"))!;
-      const sourceTable = wrapper.get('[data-testid="auth-source-email-panel"] table');
+      const sourceTable = wrapper.get(`[data-testid="auth-source-${source}-panel"] table`);
       const inputs = (row: ReturnType<typeof wrapper.get>) => row.findAll<HTMLInputElement>('input[type="number"]');
       // Locate by the fixture's loaded value so the test can diagnose a wrong label.
       const fixtureRow = (table: ReturnType<typeof wrapper.get>) =>
         table.findAll("tbody tr").find(row => inputs(row)[2]?.element.value === "31")!;
       const sourceRow = fixtureRow(sourceTable);
-      for (const [scope, row] of [["system defaults", fixtureRow(globalTable)], ["email defaults", sourceRow]] as const) {
+      for (const [scope, row] of [["system defaults", fixtureRow(globalTable)], [`${source} defaults`, sourceRow]] as const) {
         expect.soft(row.get("td").text(), scope).toContain(name);
         expect(inputs(row).map(input => input.element.value)).toEqual(["0", "", "31"]);
       }
@@ -1588,7 +1594,7 @@ describe("admin SettingsView platform quota matrix", () => {
       expect(updateSettings).toHaveBeenCalledTimes(1);
       expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
         default_platform_quotas: expect.objectContaining({ [id]: windows }),
-        auth_source_default_email_platform_quotas: expect.objectContaining({
+        [sourceQuotaKey]: expect.objectContaining({
           [id]: { ...windows, weekly: 7.5 },
         }),
       }));
