@@ -234,6 +234,41 @@ func TestGrokContentPolicySSEErrorDoesNotMutateOrFailover(t *testing.T) {
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
 }
 
+func TestForwardGrokResponses405FailsOverWithoutAccountCooldown(t *testing.T) {
+	const model = "grok-4.5"
+	const payload = `{"model":"grok-4.5","input":"fixture"}`
+	for _, status := range []int{http.StatusMethodNotAllowed, http.StatusBadRequest} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			account := healthyGrokOAuthGatewayTestAccount(40591, "fixture-405-access")
+			repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{account.ID: account}}}
+			upstream := &httpUpstreamRecorder{resp: grokCompactWireReply(status, `{"error":{"message":"fixture endpoint error"}}`)}
+			svc := &OpenAIGatewayService{httpUpstream: upstream, accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil)}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(payload))
+			c.Set("api_key", &APIKey{ID: 40592})
+
+			result, err := svc.forwardGrokResponses(t.Context(), c, account, []byte(payload), model, false, time.Now())
+			require.Nil(t, result)
+			require.Error(t, err)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, "/v1/responses", upstream.requests[0].URL.Path)
+			require.Zero(t, repo.tempUnschedCalls)
+			require.Zero(t, repo.rateLimitedCalls)
+			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+			var failover *UpstreamFailoverError
+			if status == http.StatusMethodNotAllowed {
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, status, failover.StatusCode)
+				require.False(t, c.Writer.Written(), "the handler must still be able to switch accounts")
+				require.False(t, svc.shouldFailoverUpstreamError(t.Context(), status), "unrelated OpenAI paths keep their current policy")
+			} else {
+				require.False(t, errors.As(err, &failover), "ordinary unrelated 400 remains terminal")
+			}
+		})
+	}
+}
+
 func TestHandleGrokAccountUpstreamErrorEntitlement403KeepsDefaultCooldown(t *testing.T) {
 	repo := &grokQuotaAccountRepo{}
 	svc := &OpenAIGatewayService{accountRepo: repo}

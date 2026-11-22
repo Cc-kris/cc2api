@@ -195,7 +195,9 @@ func (s *OpenAIGatewayService) shouldFailoverGrokUpstreamError(ctx context.Conte
 	if isGrokContentPolicyRejection(statusCode, responseBody) {
 		return false
 	}
-	return s.shouldFailoverUpstreamError(ctx, statusCode)
+	// An endpoint can reject the method even when another account supports it.
+	// Switch accounts for this request without imposing an account-wide cooldown.
+	return statusCode == http.StatusMethodNotAllowed || s.shouldFailoverUpstreamError(ctx, statusCode)
 }
 
 // applyGrokForbiddenPolicy applies an administrator's existing temporary
