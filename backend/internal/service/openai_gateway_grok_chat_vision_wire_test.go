@@ -38,6 +38,29 @@ func TestForwardGrokChatVisionConservesWireWithoutCacheIdentity(t *testing.T) {
 	}
 }
 
+func TestForwardGrokChatVisionIndependentRequestsKeepPartsWithoutCacheIdentity(t *testing.T) {
+	const body = `{"model":"grok-4.5","messages":[{"role":"user","content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q,"detail":"auto"}}]}]}`
+	_, _, svc, account, upstream := setupGrokChatVisionWire("", nil)
+	for i, imageURL := range []string{"data:image/png;base64,QQ==", "data:image/png;base64,Qg=="} {
+		turn := fmt.Sprintf("vision turn %d", i+1)
+		request := fmt.Sprintf(body, turn, imageURL)
+		upstream.resp = grokChatBridgeCompletedResponse(fmt.Sprintf("resp_vision_%d", i+1), 0)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, grokChatRawEndpoint, strings.NewReader(request))
+		require.Empty(t, resolveGrokCacheIdentity(c, []byte(request), "", "grok-4.5"))
+		result, err := svc.ForwardAsChatCompletions(c.Request.Context(), c, account, []byte(request), "", "")
+		require.NoError(t, err)
+		require.Equal(t, grokChatResponsesEndpoint, result.UpstreamEndpoint)
+		require.Equal(t, xai.DefaultCLIBaseURL+"/responses", upstream.lastReq.URL.String())
+		wire := gjson.ParseBytes(upstream.lastBody)
+		require.False(t, wire.Get("prompt_cache_key").Exists())
+		require.Empty(t, upstream.lastReq.Header.Get("X-Grok-Conv-Id"))
+		require.JSONEq(t, fmt.Sprintf(`[{"type":"input_text","text":%q},{"type":"input_image","image_url":%q,"detail":"auto"}]`, turn, imageURL), wire.Get("input.0.content").Raw)
+		require.Contains(t, rec.Body.String(), "cached ok")
+	}
+}
+
 func TestForwardGrokChatUnsafePartsAndTraeFieldsStayRaw(t *testing.T) {
 	for _, tc := range []struct{ name, message, extra string }{
 		{"unknown content part", `{"role":"user","content":[{"type":"text","text":"known"},{"type":"input_audio","input_audio":{"data":"QQ=="}}]}`, ""},
