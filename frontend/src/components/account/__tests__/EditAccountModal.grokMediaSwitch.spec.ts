@@ -44,7 +44,9 @@ function mountModal(value = account(12)) {
     props: { show: true, account: value, proxies: [], groups: [] },
     global: { stubs: {
       BaseDialog: defineComponent({ template: '<div><slot /><slot name="footer" /></div>' }),
-      Select: true, Icon: true, ProxySelector: true, GroupSelector: true, ModelWhitelistSelector: true
+      Select: true, Icon: true, ProxySelector: true, GroupSelector: true, ModelWhitelistSelector: true,
+      // The catalog viewer fetches account details on mount; these cases exercise media eligibility only.
+      GrokModelDiagnosticsPanel: true
     } }
   })
 }
