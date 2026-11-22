@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
@@ -16,10 +17,13 @@ import (
 type batchUsageAccountRepo struct {
 	AccountRepository
 	accounts []*Account
+	mu       sync.Mutex
 	loads    [][]int64
 }
 
 func (r *batchUsageAccountRepo) GetByIDs(_ context.Context, ids []int64) ([]*Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.loads = append(r.loads, append([]int64(nil), ids...))
 	return r.accounts, nil
 }
@@ -102,6 +106,65 @@ func TestGetAccountUsageBatchBoundedAndPartial(t *testing.T) {
 	require.Equal(t, 1, local.calls[2])
 	require.NotContains(t, local.calls, int64(9))
 	require.NotContains(t, local.calls, int64(10))
+}
+
+func TestGetAccountUsageBatchSharesWorkerCapAcrossCalls(t *testing.T) {
+	const wantCap = 6
+	originalSlots := accountUsageBatchSlots
+	require.Equal(t, wantCap, cap(originalSlots))
+	t.Cleanup(func() { accountUsageBatchSlots = originalSlots })
+
+	synctest.Test(t, func(t *testing.T) {
+		// Keep the same process-wide semaphore, allocated in the bubble so
+		// waiting for a slot is visible to synctest. Do not parallelize this test.
+		accountUsageBatchSlots = make(chan struct{}, cap(originalSlots))
+		first := []int64{1, 2, 3, 4, 5, 6}
+		second := []int64{11, 12, 13, 14, 15, 16}
+		accounts := &batchUsageAccountRepo{}
+		for _, ids := range [][]int64{first, second} {
+			for _, id := range ids {
+				accounts.accounts = append(accounts.accounts, &Account{ID: id, Platform: PlatformOllama})
+			}
+		}
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		local := &batchUsageWindowRepo{start: make(chan int64, len(accounts.accounts)), release: release, calls: make(map[int64]int)}
+		svc := &AccountUsageService{accountRepo: accounts, usageLogRepo: local}
+		type result struct {
+			usage    map[int64]*UsageInfo
+			failures map[int64]string
+			err      error
+		}
+		startBatch := func(ids []int64) <-chan result {
+			out := make(chan result, 1)
+			go func() {
+				usage, failures, err := svc.GetUsageBatch(t.Context(), ids, false)
+				out <- result{usage, failures, err}
+			}()
+			return out
+		}
+		firstDone := startBatch(first)
+		synctest.Wait()
+		require.Len(t, local.start, wantCap)
+		secondDone := startBatch(second)
+		synctest.Wait()
+		require.Equal(t, [][]int64{first, second}, accounts.loads, "both batches reached the repository")
+		require.Len(t, local.start, wantCap, "a second batch must wait for the first batch's slots")
+
+		unblock()
+		for i, out := range []<-chan result{firstDone, secondDone} {
+			got := <-out
+			require.NoError(t, got.err)
+			require.Empty(t, got.failures)
+			ids := [][]int64{first, second}[i]
+			require.Len(t, got.usage, len(ids))
+			for _, id := range ids {
+				require.Contains(t, got.usage, id)
+			}
+		}
+		require.Equal(t, wantCap, local.maxActive)
+	})
 }
 
 func TestGetAccountUsageBatchGrokUsesLoadedAccountWithoutPersisting(t *testing.T) {
