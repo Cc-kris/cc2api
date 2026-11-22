@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
@@ -58,19 +60,40 @@ func (u *t28AC69Upstream) DoWithTLS(req *http.Request, proxy string, id int64, c
 	return u.Do(req, proxy, id, concurrency)
 }
 
+type t28AC69CooldownRepo struct {
+	ac91GrokAccountRepo
+	until time.Time
+}
+
+func (r *t28AC69CooldownRepo) SetTempUnschedulable(ctx context.Context, id int64, until time.Time, reason string) error {
+	r.until = until
+	return r.ac91GrokAccountRepo.SetTempUnschedulable(ctx, id, until, reason)
+}
+
 func TestV06T28AC69GrokEntitlementSwitchesOnceContentPolicyDoesNot(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
-		name       string
-		body       string
-		wantStatus int
-		wantSwitch bool
+		name         string
+		body         string
+		wantStatus   int
+		wantSwitch   bool
+		explicitRule bool
+		cooldown     time.Duration
 	}{
 		{
 			name:       "entitlement 403 switches away from first account",
 			body:       `{"error":{"message":"subscription required fixture"}}`,
 			wantStatus: http.StatusOK,
 			wantSwitch: true,
+			cooldown:   30 * time.Minute,
+		},
+		{
+			name:         "explicit 403 rule takes precedence over entitlement fallback",
+			body:         `{"error":{"message":"subscription required fixture"}}`,
+			wantStatus:   http.StatusOK,
+			wantSwitch:   true,
+			explicitRule: true,
+			cooldown:     5 * time.Minute,
 		},
 		{
 			name:       "content policy 403 does not switch",
@@ -84,12 +107,20 @@ func TestV06T28AC69GrokEntitlementSwitchesOnceContentPolicyDoesNot(t *testing.T)
 			cfg.Default.RateMultiplier = 1
 			cfg.Gateway.MaxAccountSwitches = 2
 			group := &service.Group{ID: 56600, Platform: service.PlatformGrok, Status: service.StatusActive}
-			repo := &ac91GrokAccountRepo{}
+			repo := &t28AC69CooldownRepo{}
 			for priority, id := range []int64{t28AC69FirstID, t28AC69SecondID} {
+				credentials := map[string]any{"api_key": "fixture-" + strconv.FormatInt(id, 10), "base_url": "https://" + t28AC69Host}
+				if tc.explicitRule && id == t28AC69FirstID {
+					credentials["temp_unschedulable_enabled"] = true
+					credentials["temp_unschedulable_rules"] = []any{map[string]any{
+						"error_code":       403,
+						"keywords":         []any{"subscription required"},
+						"duration_minutes": 5,
+					}}
+				}
 				repo.accounts = append(repo.accounts, service.Account{
 					ID: id, GroupIDs: []int64{group.ID}, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
-					Status: service.StatusActive, Schedulable: true, Priority: priority,
-					Credentials: map[string]any{"api_key": "fixture-" + strconv.FormatInt(id, 10), "base_url": "https://" + t28AC69Host},
+					Status: service.StatusActive, Schedulable: true, Priority: priority, Credentials: credentials,
 				})
 			}
 			billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
@@ -104,24 +135,30 @@ func TestV06T28AC69GrokEntitlementSwitchesOnceContentPolicyDoesNot(t *testing.T)
 			})
 			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 56604})
 			usage := &streamBillingUsageLogRepo{}
+			rateLimit := service.NewRateLimitService(repo, usage, cfg, nil, nil)
 			svc := service.NewOpenAIGatewayService(
 				repo, usage, nil, nil, nil, nil, nil, cfg, nil, nil,
-				service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+				service.NewBillingService(cfg, nil), rateLimit, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 			)
 			h := NewOpenAIGatewayHandler(svc, service.NewConcurrencyService(nil), billing, service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, cfg)
+			started := time.Now()
 			h.ChatCompletions(c)
+			finished := time.Now()
 
 			t.Logf("raw attempt order: %v", upstream.calls)
 			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			if !tc.wantSwitch {
 				require.Equal(t, []int64{t28AC69FirstID}, upstream.calls)
 				require.Empty(t, repo.cooldowns)
+				require.True(t, repo.until.IsZero())
 				require.Empty(t, usage.snapshot())
 				require.NotContains(t, rec.Body.String(), "t28-success")
 				return
 			}
 			require.Equal(t, []int64{t28AC69FirstID, t28AC69SecondID}, upstream.calls)
 			require.Equal(t, []int64{t28AC69FirstID}, repo.cooldowns)
+			require.False(t, repo.until.Before(started.Add(tc.cooldown)), "cooldown ended too early: %s", repo.until)
+			require.False(t, repo.until.After(finished.Add(tc.cooldown)), "cooldown ended too late: %s", repo.until)
 			require.Equal(t, 1, strings.Count(rec.Body.String(), "t28-success"))
 			require.Equal(t, 1, strings.Count(rec.Body.String(), "data: [DONE]"))
 			logs := usage.snapshot()
