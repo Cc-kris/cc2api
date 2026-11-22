@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,8 +28,8 @@ func TestResponsesNativeWSMalformedUpstreamEventBoundary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var firstHits, alternateHits atomic.Int32
-			upstream := func(hits *atomic.Int32, messages []string) *httptest.Server {
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := func(hits *atomic.Int32, messages []string) *inMemoryHTTPServer {
+				return newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					hits.Add(1)
 					conn, err := coderws.Accept(w, r, nil)
 					if err != nil {
@@ -51,21 +50,18 @@ func TestResponsesNativeWSMalformedUpstreamEventBoundary(t *testing.T) {
 						}
 					}
 				}))
-				t.Cleanup(srv.Close)
-				return srv
 			}
 			first := upstream(&firstHits, tc.first)
 			alternate := upstream(&alternateHits, []string{completion})
 			accounts := []service.Account{
-				newOpenAIWSSilentRetryAccount(9801, "fixture-first", first.URL, 0),
-				newOpenAIWSSilentRetryAccount(9802, "fixture-alternate", alternate.URL, 1),
+				newOpenAIWSSilentRetryAccount(9801, "fixture-first", wsRetryFirstUpstreamURL, 0),
+				newOpenAIWSSilentRetryAccount(9802, "fixture-alternate", wsRetrySecondUpstreamURL, 1),
 			}
 			for i := range accounts {
 				accounts[i].Extra["openai_apikey_responses_websockets_v2_mode"] = service.OpenAIWSIngressModeCtxPool
 			}
-			server := newOpenAIWSSilentRetryHandlerTestServer(t, accounts, &openAIWSUsageHandlerUsageLogRepoStub{})
-			defer server.Close()
-			client := dialOpenAIWSTestClient(t, server.URL)
+			server := newSocketlessOpenAIWSSilentRetryHandlerTestServer(t, accounts, &openAIWSUsageHandlerUsageLogRepoStub{}, first, alternate)
+			client := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 			defer client.CloseNow()
 			writeOpenAIWSTestPayload(t, client, `{"type":"response.create","model":"gpt-5.4","input":"hello","stream":true}`)
 			for _, want := range tc.want {

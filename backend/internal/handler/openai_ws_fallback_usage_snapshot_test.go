@@ -3,8 +3,6 @@ package handler
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,19 +25,25 @@ func TestOpenAIResponsesWebSocket_HTTPFallbackUsageSnapshotAtSubmit(t *testing.T
 	gin.SetMode(gin.TestMode)
 
 	const originalUA = "fallback-snapshot-ua/1.0"
+	const originalIP = "192.0.2.42"
 	const mutatedUA = "mutated-after-submit/9.9"
+	const mutatedIP = "203.0.113.77"
 	const firstPayload = `{"type":"response.create","model":"gpt-5.4","stream":true,"input":"snapshot probe"}`
 
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isOpenAIWSUpgradeRequest(r) {
 			// Reject the upgrade so the handler takes the HTTP fallback path.
 			w.WriteHeader(http.StatusUpgradeRequired)
 			return
 		}
+		if r.Method != http.MethodPost || r.Host != "in-memory.invalid" || r.URL.RequestURI() != "/v1/responses" {
+			t.Errorf("unexpected fallback fixture request: %s %s%s", r.Method, r.Host, r.URL.RequestURI())
+			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_snapshot\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n"))
 	}))
-	defer upstreamServer.Close()
 
 	groupID := int64(4301)
 	account := service.Account{
@@ -70,10 +74,12 @@ func TestOpenAIResponsesWebSocket_HTTPFallbackUsageSnapshotAtSubmit(t *testing.T
 	billingCacheSvc := service.NewBillingCacheService(nil, snapshotBalanceUserRepo{}, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
 	billingRepo := &snapshotUsageBillingRepo{applied: make(chan service.UsageBillingCommand, 1)}
-	gatewaySvc := service.NewOpenAIGatewayService(
+	dialUpstream := upstreamServer.Client.Transport.(*http.Transport).DialContext
+	gatewaySvc := service.NewOpenAIGatewayServiceWithWSHTTPClient(
 		accountRepo, usageRepo, billingRepo, nil, nil, nil, nil, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billingCacheSvc,
-		repository.NewHTTPUpstream(cfg), &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		repository.NewHTTPUpstreamWithDirectDialContext(cfg, dialUpstream), &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		upstreamServer.Client,
 	)
 
 	// One worker, held by a gate task, so the fallback usage task stays queued.
@@ -118,6 +124,9 @@ func TestOpenAIResponsesWebSocket_HTTPFallbackUsageSnapshotAtSubmit(t *testing.T
 	snapshotted := make(chan struct{})
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
+		// The in-memory HTTP connection has no IP address. Give the request a
+		// synthetic peer so the production snapshot still exercises IP parsing.
+		c.Request.RemoteAddr = "192.0.2.14:5555"
 		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
 		c.Next()
@@ -132,16 +141,15 @@ func TestOpenAIResponsesWebSocket_HTTPFallbackUsageSnapshotAtSubmit(t *testing.T
 		submitIP = ip.GetClientIP(c)
 		h.ResponsesWebSocket(c)
 	})
-	handlerServer := httptest.NewServer(router)
-	defer handlerServer.Close()
+	handlerServer := newInMemoryHTTPServerHandle(t, router)
 
 	headers := http.Header{}
 	headers.Set("User-Agent", originalUA)
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
 	clientConn, _, err := coderws.Dial(
 		dialCtx,
-		"ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{HTTPHeader: headers, CompressionMode: coderws.CompressionContextTakeover},
+		handlerServer.URL+"/openai/v1/responses",
+		&coderws.DialOptions{HTTPHeader: headers, HTTPClient: handlerServer.Client, CompressionMode: coderws.CompressionContextTakeover},
 	)
 	cancelDial()
 	require.NoError(t, err)
