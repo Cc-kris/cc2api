@@ -46,8 +46,15 @@ function mountView() {
     DataTable: {
       props: ['columns', 'data'],
       template: `<div v-if="columns.some(column => column.key === 'usage')">
-        <div v-for="row in data.slice(0, 20)" :key="row.id" :data-test="'row-' + row.id"><slot name="cell-usage" :row="row" /></div>
+        <div v-for="row in data.slice(0, 20)" :key="row.id" :data-test="'row-' + row.id">
+          <slot name="cell-platform_type" :row="row" />
+          <slot name="cell-usage" :row="row" />
+        </div>
       </div>`
+    },
+    PlatformTypeBadge: {
+      props: ['platform', 'type', 'planType'],
+      template: '<span data-test="plan-badge" :data-plan-type="planType || \'\'">{{ planType || "" }}</span>'
     },
     Pagination: { emits: ['update:page'], template: `<div><button data-test="p1" @click="$emit('update:page', 1)">one</button>
       <button data-test="p2" @click="$emit('update:page', 2)">two</button></div>` },
@@ -57,7 +64,12 @@ function mountView() {
     ConfirmDialog: true, AccountBulkActionsBar: true, AccountActionMenu: true, ImportDataModal: true,
     ReAuthAccountModal: true, AccountTestModal: true, AccountStatsModal: true, ScheduledTestsPanel: true,
     SyncFromCrsModal: true, TempUnschedStatusModal: true, ErrorPassthroughRulesModal: true,
-    TLSFingerprintProfilesModal: true, CreateAccountModal: true, EditAccountModal: true, BulkEditAccountModal: true,
+    TLSFingerprintProfilesModal: true, CreateAccountModal: true,
+    EditAccountModal: {
+      props: ['show', 'account'],
+      template: '<div v-if="show" data-test="edit-modal-stub" :data-account-updated="account?.extra?.grok_billing_snapshot?.usage_percent ?? \'\'" />'
+    },
+    BulkEditAccountModal: true,
     GrokQuotaProbeCell: true, Icon: true
   } } })
 }
@@ -260,5 +272,140 @@ describe('desktop account usage batches', () => {
     await flushPromises()
     expect(wrapper.get('[data-test="row-1"] output').text()).toBe('45')
     expect(wrapper.get('[data-test="row-2"] output').text()).toBe('60')
+  })
+
+  it('replaces row, updates plan badge, and syncs bound modal account on Grok billing snapshot change while ignoring key order and legacy drift', async () => {
+    const freshAt = new Date().toISOString()
+    const baseRow = {
+      ...account(1, 'grok'),
+      credentials: { subscription_tier: 'SuperGrokPro' },
+      extra: {
+        grok_billing_snapshot: { plan: 'SuperGrok', usage_percent: 20 },
+        grok_usage_snapshot: { subscription_tier: 'SuperGrok', model: 'grok-4.5', requests: { limit: 1000, remaining: 500 }, last_headers_seen_at: freshAt },
+        grok_quota_snapshot: { subscription_tier: 'Free', requests: { limit: 10, remaining: 5 } },
+        unrelated_note: 'v1',
+      },
+    }
+    const reorderedAndLegacyMutated = {
+      ...baseRow,
+      extra: {
+        grok_billing_snapshot: { usage_percent: 20, plan: 'SuperGrok' },
+        grok_usage_snapshot: { last_headers_seen_at: freshAt, requests: { remaining: 500, limit: 1000 }, model: 'grok-4.5', subscription_tier: 'SuperGrok' },
+        // Canonical tier is nonblank, so legacy quota drift and unrelated extra fields must not trigger a replacement.
+        grok_quota_snapshot: { subscription_tier: 'Premium', requests: { limit: 10, remaining: 1 } },
+        unrelated_note: 'v2',
+      },
+    }
+    const upgradedBilling = {
+      ...baseRow,
+      extra: {
+        grok_billing_snapshot: { plan: 'SuperGrok', usage_percent: 55 },
+        grok_usage_snapshot: { subscription_tier: 'SuperGrok', model: 'grok-4.5', requests: { limit: 8300, remaining: 8000 }, last_headers_seen_at: freshAt },
+      },
+    }
+    const inFlightRefresh = deferred<{ notModified: boolean; data: ReturnType<typeof page> }>()
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    list.mockResolvedValue(page([baseRow]))
+    listWithEtag
+      .mockResolvedValueOnce({ notModified: false, data: page([reorderedAndLegacyMutated]) })
+      .mockReturnValueOnce(inFlightRefresh.promise)
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const wrapper = mountView()
+    await flushPromises()
+
+    const cell = wrapper.getComponent(AccountUsageCell)
+    const initialRow = cell.props('account')
+    expect(wrapper.get('[data-test="row-1"] [data-test="plan-badge"]').attributes('data-plan-type')).toBe('SuperGrok')
+
+    // Tick 1: reordered keys + legacy quota drift + unrelated field -> keep exact row identity, no extra batch.
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(listWithEtag).toHaveBeenCalledTimes(1)
+    expect(cell.props('account')).toBe(initialRow)
+    expect(getBatchUsage).toHaveBeenCalledTimes(1)
+
+    // Tick 2: start incremental refresh, then open EditAccountModal while it is in flight.
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(listWithEtag).toHaveBeenCalledTimes(2)
+    ;(wrapper.vm as any).handleEdit(initialRow)
+    await nextTick()
+    expect(wrapper.get('[data-test="edit-modal-stub"]').attributes('data-account-updated')).toBe('20')
+
+    inFlightRefresh.resolve({ notModified: false, data: page([upgradedBilling]) })
+    await flushPromises()
+    expect(cell.props('account')).not.toBe(initialRow)
+    expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-test="row-1"] [data-test="plan-badge"]').attributes('data-plan-type')).toBe('SuperGrok Heavy')
+    expect(wrapper.get('[data-test="edit-modal-stub"]').attributes('data-account-updated')).toBe('55')
+  })
+
+  it('keeps OpenAI incremental auto-refresh stable when unchanged and refreshes when codex usage changes', async () => {
+    const baseRow = {
+      ...account(1, 'openai', 'oauth'),
+      updated_at: '2026-11-19T10:00:00Z',
+      last_used_at: '2026-11-19T10:00:00Z',
+      extra: { codex_usage_updated_at: '2026-11-19T10:00:00Z', codex_5h_used_percent: 15, unrelated: 'a' },
+    }
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    list.mockResolvedValue(page([baseRow]))
+    listWithEtag
+      .mockResolvedValueOnce({ notModified: false, data: page([{ ...baseRow, extra: { ...baseRow.extra, unrelated: 'b' } }]) })
+      .mockResolvedValueOnce({ notModified: false, data: page([{ ...baseRow, extra: { ...baseRow.extra, codex_5h_used_percent: 40 } }]) })
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const wrapper = mountView()
+    await flushPromises()
+    const cell = wrapper.getComponent(AccountUsageCell)
+    const initialRow = cell.props('account')
+
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(cell.props('account')).toBe(initialRow)
+    expect(getBatchUsage).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(cell.props('account')).not.toBe(initialRow)
+    expect(getBatchUsage).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps mobile Grok single-row lazy loading stable on key-order refresh and reloads on snapshot change', async () => {
+    setDesktop(false)
+    const baseRow = {
+      ...account(1, 'grok', 'oauth'),
+      extra: { grok_usage_snapshot: { subscription_tier: 'SuperGrok', requests: { limit: 100, remaining: 50 } } },
+    }
+    const reordered = {
+      ...baseRow,
+      extra: { grok_usage_snapshot: { requests: { remaining: 50, limit: 100 }, subscription_tier: 'SuperGrok' } },
+    }
+    const changed = {
+      ...baseRow,
+      extra: { grok_usage_snapshot: { requests: { remaining: 49, limit: 100 }, subscription_tier: 'SuperGrok' } },
+    }
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    list.mockResolvedValue(page([baseRow]))
+    listWithEtag
+      .mockResolvedValueOnce({ notModified: false, data: page([reordered]) })
+      .mockResolvedValueOnce({ notModified: false, data: page([changed]) })
+    getUsage.mockResolvedValue({ grok_quota_snapshot_state: 'observed', grok_entitlement_status: 'active' })
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+
+    const wrapper = mountView()
+    await flushPromises()
+    expect(getBatchUsage).not.toHaveBeenCalled()
+    expect(getUsage).not.toHaveBeenCalled()
+    intersect.forEach(enter => enter())
+    await flushPromises()
+    expect(getUsage).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(getUsage).toHaveBeenCalledTimes(1)
+    expect(getBatchUsage).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(getUsage).toHaveBeenCalledTimes(2)
+    expect(getBatchUsage).not.toHaveBeenCalled()
   })
 })

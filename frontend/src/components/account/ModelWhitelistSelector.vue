@@ -139,7 +139,7 @@
 import { ref, computed, useId, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
-import { accountsAPI } from '@/api/admin/accounts'
+import { accountsAPI, type SyncUpstreamModelsResult } from '@/api/admin/accounts'
 import ModelIcon from '@/components/common/ModelIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { allModels, getModelsByPlatform } from '@/composables/useModelWhitelist'
@@ -156,6 +156,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:modelValue': [value: string[]]
+  'synced': [payload: { accountId: number; result: SyncUpstreamModelsResult }]
 }>()
 
 const appStore = useAppStore()
@@ -271,7 +272,8 @@ watch(
   () => {
     upstreamSyncVersion += 1
     isSyncingUpstream.value = false
-  }
+  },
+  { flush: 'sync' }
 )
 
 onUnmounted(() => {
@@ -290,6 +292,7 @@ const syncUpstreamModels = async () => {
     // The modal may have switched to another account while the sync was pending.
     // Drop that reply so the previous account's upstream models never enter the current draft.
     if (!isCurrentSync()) return
+    emit('synced', { accountId: requestedAccountId, result })
     const upstreamModels = result.models.map(model => model.trim()).filter(Boolean)
     if (upstreamModels.length === 0) {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsEmpty'))

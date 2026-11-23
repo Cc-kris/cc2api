@@ -43,7 +43,10 @@ vi.mock('@/api/admin/accounts', () => ({
   getById: api.getById,
   syncUpstreamModels: api.syncUpstreamModels,
   getAntigravityDefaultModelMapping: api.getAntigravityDefaultModelMapping,
-  accountsAPI: { fetchUpstreamModels: api.fetchUpstreamModels },
+  accountsAPI: {
+    fetchUpstreamModels: api.fetchUpstreamModels,
+    syncUpstreamModels: api.syncUpstreamModels,
+  },
 }))
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -117,19 +120,19 @@ function makeAccount(id: number, mapping: Record<string, string>, updatedAt: str
 
 const wrappers: Array<VueWrapper<unknown>> = []
 
-function mountModal(account: Account) {
+function mountModal(account: Account, stubWhitelistSelector = true) {
+  const stubs: Record<string, unknown> = {
+    BaseDialog: BaseDialogStub,
+    Select: true,
+    Icon: true,
+    ProxySelector: true,
+    GroupSelector: true,
+    ModelIcon: true,
+  }
+  if (stubWhitelistSelector) stubs.ModelWhitelistSelector = true
   const wrapper = mount(EditAccountModal, {
     props: { show: true, account, proxies: [], groups: [] },
-    global: {
-      stubs: {
-        BaseDialog: BaseDialogStub,
-        Select: true,
-        Icon: true,
-        ProxySelector: true,
-        GroupSelector: true,
-        ModelWhitelistSelector: true,
-      },
-    },
+    global: { stubs },
   }) as unknown as VueWrapper<unknown>
   wrappers.push(wrapper)
   return wrapper
@@ -244,5 +247,92 @@ describe('AC67 synthetic: diagnostics generation vs sync, mapping draft (mounted
     expect(api.syncUpstreamModels).not.toHaveBeenCalled()
     expect(api.fetchUpstreamModels).not.toHaveBeenCalled()
     expect(api.getGrokMediaEligibility).not.toHaveBeenCalled()
+  })
+
+  it('keeps Grok ModelWhitelistSelector mounted across mode switches, deduplicates sync, and refreshes diagnostics', async () => {
+    const sync = deferred<SyncUpstreamModelsResult>()
+    api.getById.mockResolvedValue({ grok_model_diagnostics: diag(['initial-model']) })
+    api.syncUpstreamModels.mockReturnValueOnce(sync.promise)
+    const wrapper = mountModal(makeAccount(1, { 'grok-4.6': 'grok-4.6' }, '2026-11-19T12:00:00Z'), false)
+    await flushPromises()
+
+    const whitelistPanel = wrapper.get('[data-testid=grok-whitelist-panel]')
+    const syncBtn = whitelistPanel.findAll('button').find(b => b.text() === 'admin.accounts.syncUpstreamModels')
+    expect(syncBtn, 'Grok whitelist selector should expose upstream sync for persisted accounts').toBeTruthy()
+
+    await syncBtn!.trigger('click')
+    await syncBtn!.trigger('click')
+    expect(api.syncUpstreamModels).toHaveBeenCalledTimes(1)
+    expect(api.syncUpstreamModels).toHaveBeenCalledWith(1)
+
+    // Switch to mapping and back while whitelist sync is pending: selector stays mounted.
+    await wrapper.get('[data-testid=grok-mode-mapping]').trigger('click')
+    await wrapper.get('[data-testid=grok-mode-whitelist]').trigger('click')
+
+    sync.resolve({
+      discovery_source: 'upstream',
+      models: ['grok-4.7-wl'],
+      grok_model_diagnostics: diag(['grok-4.7-wl']),
+    })
+    await flushPromises()
+
+    expect(whitelistPanel.text()).toContain('grok-4.7-wl')
+    expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).toContain('grok-4.7-wl')
+  })
+
+  it('keeps sync version separate from diagnostics generation across same-account save and drops stale whitelist sync after account switch', async () => {
+    const sync1 = deferred<SyncUpstreamModelsResult>()
+    const syncA = deferred<SyncUpstreamModelsResult>()
+    api.getById.mockImplementation(async (id: number) => ({
+      grok_model_diagnostics: diag([id === 2 ? 'read-B' : 'read-A']),
+    }))
+    api.syncUpstreamModels
+      .mockReturnValueOnce(sync1.promise)
+      .mockReturnValueOnce(syncA.promise)
+
+    const account1 = makeAccount(1, { 'grok-4.6': 'grok-4.6' }, '2026-11-19T12:00:00Z')
+    const wrapper = mountModal(account1, false)
+    await flushPromises()
+
+    const whitelistPanel = wrapper.get('[data-testid=grok-whitelist-panel]')
+    const findWlSync = () => whitelistPanel.findAll('button').find(b =>
+      ['admin.accounts.syncUpstreamModels', 'admin.accounts.syncUpstreamModelsLoading'].includes(b.text())
+    )!
+
+    // Start whitelist sync on account 1, then refresh same account (bumps grokMappingRequestVersion).
+    await findWlSync().trigger('click')
+    await wrapper.setProps({ account: makeAccount(1, { 'grok-4.6': 'grok-4.6' }, '2026-11-23T12:00:00Z') })
+    await flushPromises()
+
+    sync1.resolve({ discovery_source: 'upstream', models: ['grok-after-save'], grok_model_diagnostics: diag(['grok-after-save']) })
+    await flushPromises()
+    expect(whitelistPanel.text()).toContain('grok-after-save')
+    expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).toContain('grok-after-save')
+
+    // Now start another whitelist sync on account 1, then switch to account 2 before it settles.
+    await findWlSync().trigger('click')
+    await wrapper.setProps({ account: makeAccount(2, { 'grok-b': 'grok-b' }, '2026-11-23T12:00:00Z') })
+    await flushPromises()
+    expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).toContain('read-B')
+
+    syncA.resolve({ discovery_source: 'upstream', models: ['stale-from-1'], grok_model_diagnostics: diag(['stale-from-1']) })
+    await flushPromises()
+    expect(wrapper.get('[data-testid=grok-whitelist-panel]').text()).not.toContain('stale-from-1')
+    expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).toContain('read-B')
+    expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).not.toContain('stale-from-1')
+  })
+
+  it('sends no requests and hides sync controls for a preview/unsaved Grok account (id 0)', async () => {
+    const preview = makeAccount(0, {}, '2026-11-19T12:00:00Z')
+    const wrapper = mountModal(preview, false)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid=grok-model-diagnostics]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid=grok-add-upstream-mappings]').exists()).toBe(false)
+    const whitelistButtons = wrapper.get('[data-testid=grok-whitelist-panel]').findAll('button').map(b => b.text())
+    expect(whitelistButtons).not.toContain('admin.accounts.syncUpstreamModels')
+    expect(api.getById).not.toHaveBeenCalled()
+    expect(api.syncUpstreamModels).not.toHaveBeenCalled()
+    expect(api.fetchUpstreamModels).not.toHaveBeenCalled()
   })
 })

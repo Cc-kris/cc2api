@@ -916,4 +916,90 @@ describe('AccountUsageCell', () => {
 		expect(wrapper.text()).toContain('A $0.00')
 		expect(wrapper.text()).toContain('U $0.00')
   })
+
+  it('hides native Grok request/token bars when weekly billing is present and falls back to monthly local usage', async () => {
+    const usage: AccountUsageInfo = {
+      ...observedUsage,
+      subscription_tier: 'SuperGrok',
+      grok_billing: {
+        plan: 'SuperGrok',
+        period_type: 'weekly',
+        usage_percent: 62,
+        period_end: '2026-11-30T00:00:00Z'
+      },
+      grok_request_quota: { limit: 100, remaining: 50, reset_at: '2026-11-24T00:00:00Z' },
+      grok_token_quota: { limit: 10000, remaining: 4000, reset_at: '2026-11-24T00:00:00Z' },
+      grok_local_usage_monthly: { requests: 14, tokens: 8200, cost: 3.4, standard_cost: 3.4 }
+    }
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({ id: 4550, platform: 'grok', type: 'oauth' }),
+        desktopBatch: { read: () => ({ data: usage, pending: false, failed: false }), beginRowUpdate: vi.fn() }
+      },
+      global: {
+        stubs: {
+          UsageProgressBar: {
+            props: ['label', 'utilization'],
+            template: '<div class="usage-bar">{{ label }}|{{ utilization }}</div>'
+          },
+          GrokQuotaProbeCell: true
+        }
+      }
+    })
+    await flushPromises()
+    const bars = wrapper.findAll('.usage-bar').map(node => node.text())
+    expect(bars).toEqual(['7d|62'])
+    expect(wrapper.text()).toContain('14 req')
+    expect(wrapper.text()).toContain('8.2K')
+    expect(wrapper.text()).toContain('A $3.40')
+    wrapper.unmount()
+  })
+
+  it('renders Grok no_headers/unknown states, retry-after rounding, and hides probe controls on needs_reauth', async () => {
+    const baseAccount = makeAccount({ id: 4551, platform: 'grok', type: 'oauth' })
+    const mountWithUsage = (usage: AccountUsageInfo) => mount(AccountUsageCell, {
+      props: {
+        account: baseAccount,
+        desktopBatch: { read: () => ({ data: usage, pending: false, failed: false }), beginRowUpdate: vi.fn() }
+      },
+      global: {
+        stubs: {
+          GrokQuotaProbeCell: {
+            props: ['showControls'],
+            template: '<div data-test="probe-controls" :data-show="String(showControls)" />'
+          }
+        }
+      }
+    })
+
+    const noHeaders = mountWithUsage({
+      ...observedUsage,
+      grok_quota_snapshot_state: 'no_headers',
+      grok_retry_after_seconds: 61
+    })
+    await flushPromises()
+    expect(noHeaders.text()).toContain('admin.accounts.usageWindow.grokNoHeaders')
+    expect(noHeaders.text()).toContain('admin.accounts.usageWindow.grokRetryAfter')
+    expect(noHeaders.get('[data-test="probe-controls"]').attributes('data-show')).toBe('true')
+    noHeaders.unmount()
+
+    const unknownState = mountWithUsage({
+      ...observedUsage,
+      grok_quota_snapshot_state: 'unknown',
+      grok_retry_after_seconds: 0
+    })
+    await flushPromises()
+    expect(unknownState.text()).toContain('admin.accounts.usageWindow.grokUnknown')
+    expect(unknownState.text()).not.toContain('admin.accounts.usageWindow.grokRetryAfter')
+    unknownState.unmount()
+
+    const reauth = mountWithUsage({
+      ...observedUsage,
+      needs_reauth: true
+    })
+    await flushPromises()
+    expect(reauth.text()).toContain('admin.accounts.needsReauth')
+    expect(reauth.get('[data-test="probe-controls"]').attributes('data-show')).toBe('false')
+    reauth.unmount()
+  })
 })

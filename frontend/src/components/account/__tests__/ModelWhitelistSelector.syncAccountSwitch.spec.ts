@@ -93,8 +93,36 @@ describe('ModelWhitelistSelector sync across an account switch', () => {
       await flushPromises()
 
       expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+      expect(wrapper.emitted('synced')).toBeUndefined()
       expect(showSuccess).not.toHaveBeenCalled()
       expect(showInfo).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('deduplicates rapid sync clicks while a request is already in flight', async () => {
+    const sync = vi.mocked(accountsAPI.syncUpstreamModels)
+    let resolveSync!: (value: { models: string[] }) => void
+    sync.mockImplementationOnce(() => new Promise(resolve => { resolveSync = resolve }))
+
+    const wrapper = mount(ModelWhitelistSelector, {
+      props: { accountId: 47, platform: 'grok', modelValue: ['draft-47'] },
+      global: { stubs: { ModelIcon: true } },
+    })
+    try {
+      const btn = findSyncButton(wrapper)
+      await btn.trigger('click')
+      await btn.trigger('click')
+      expect(sync.mock.calls).toEqual([[47]])
+      expect(findSyncButton(wrapper).attributes('disabled')).toBeDefined()
+
+      resolveSync({ models: ['grok-4.7'] })
+      await flushPromises()
+
+      expect(wrapper.emitted('update:modelValue')).toEqual([[['draft-47', 'grok-4.7']]])
+      expect(wrapper.emitted('synced')).toHaveLength(1)
+      expect(findSyncButton(wrapper).attributes('disabled')).toBeUndefined()
     } finally {
       wrapper.unmount()
     }

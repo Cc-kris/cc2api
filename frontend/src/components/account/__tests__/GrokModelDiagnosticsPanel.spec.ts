@@ -236,4 +236,21 @@ describe('Grok model diagnostics', () => {
     expect(panel.text()).toContain('grok-4.7')
     expect(panel.text()).not.toContain('secret sync error')
   })
+
+  it.each([
+    ['impossible February day', { fetched_at: '2026-02-31T12:00:00Z', expires_at: date(3600_000) }, false],
+    ['impossible April day', { fetched_at: '2026-04-31T12:00:00Z', expires_at: date(3600_000) }, false],
+    ['24:00 hour overflow', { fetched_at: date(-120_000), expires_at: '2026-11-19T24:00:00Z' }, true],
+    ['invalid timezone offset', { fetched_at: '2026-11-19T11:00:00+25:00', expires_at: date(3600_000) }, false],
+  ])('rejects %s instead of rolling over invalid calendar timestamps', async (_label, overrides, expectLastObserved) => {
+    getById.mockResolvedValueOnce(response(diagnostic({ ...overrides, last_attempt: { status: 'success', started_at: '2026-02-31T12:00:00Z', finished_at: '2026-02-31T12:00:00Z' } })))
+    const panel = render()
+    await flushPromises()
+    const headline = panel.get('[data-testid=grok-catalog-state]').text()
+    expect(headline).toContain('Not verified')
+    if (expectLastObserved) expect(headline).toContain('Last observed')
+    else expect(headline).not.toContain('Last observed')
+    expect(panel.find('[data-testid=grok-catalog-missing]').exists()).toBe(false)
+    expect(panel.text()).not.toContain('Last sync attempt')
+  })
 })

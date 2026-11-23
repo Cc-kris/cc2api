@@ -85,6 +85,7 @@
 
       <GrokModelDiagnosticsPanel
         v-if="show && account.platform === 'grok' && account.id > 0"
+        ref="grokDiagnosticsPanelRef"
         :account-id="account.id"
       />
 
@@ -97,6 +98,7 @@
         :account-id="account.id"
         :request-version="grokMappingRequestVersion"
         :presets="presetMappings"
+        @synced="handleGrokWhitelistSynced"
       />
 
       <!-- API Key fields (only for apikey type) -->
@@ -2674,6 +2676,10 @@ const isBedrockAPIKeyMode = computed(() =>
 const modelMappings = ref<ModelMapping[]>([])
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
+const grokDiagnosticsPanelRef = ref<InstanceType<typeof GrokModelDiagnosticsPanel> | null>(null)
+const handleGrokWhitelistSynced = (payload: { accountId: number; result: unknown }) => {
+  grokDiagnosticsPanelRef.value?.applyExternalSync(payload.accountId, payload.result)
+}
 const grokMappingRequestVersion = ref(0)
 let grokMappingBaseline = ''
 let grokMappingUpdatedAt = NaN

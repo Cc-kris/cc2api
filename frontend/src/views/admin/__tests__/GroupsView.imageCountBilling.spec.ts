@@ -137,7 +137,7 @@ describe('GroupsView image count billing', () => {
     expect(create.mock.calls[0][0]).toMatchObject({ allow_image_generation: false, image_count_billing: false })
   })
 
-  // V06-AC09：生图开关不应出现在非生图平台（如 ollama）的分组编辑表单中。
+  // V06-AC09：生图开关不应出现在非生图平台（如 kimi）的分组编辑表单中。
   it('hides the image generation controls for a non-image platform in the edit form', async () => {
     const wrapper = await mountView()
     await (wrapper.vm as any).handleEdit({ ...openaiGroup, platform: 'kimi', allow_image_generation: false })
@@ -148,5 +148,77 @@ describe('GroupsView image count billing', () => {
     const labels = form.findAll('label').map((l) => l.text().trim())
     expect(labels.some((text) => text.startsWith('admin.groups.imagePricing.allowImageGeneration'))).toBe(false)
     expect(wrapper.find('#edit-image-count-billing-input').exists()).toBe(false)
+  })
+
+  // V06-AC09：全量受支持分组平台矩阵——区分「图片生成/按张计费」与「账号 OAuth/隐私过滤」两组显式能力门禁。
+  it.each([
+    { platform: 'openai', hasImageControls: true, hasCountBilling: true, hasAccountFilter: true },
+    { platform: 'antigravity', hasImageControls: true, hasCountBilling: false, hasAccountFilter: true },
+    { platform: 'gemini', hasImageControls: true, hasCountBilling: false, hasAccountFilter: true },
+    { platform: 'grok', hasImageControls: true, hasCountBilling: false, hasAccountFilter: false },
+    { platform: 'anthropic', hasImageControls: false, hasCountBilling: false, hasAccountFilter: true },
+    { platform: 'seedace', hasImageControls: false, hasCountBilling: false, hasAccountFilter: true },
+    { platform: 'kimi', hasImageControls: false, hasCountBilling: false, hasAccountFilter: false },
+    { platform: 'zhipu', hasImageControls: false, hasCountBilling: false, hasAccountFilter: false },
+    { platform: 'deepseek', hasImageControls: false, hasCountBilling: false, hasAccountFilter: false },
+  ])('enforces image pricing, count billing, and OAuth filter gates for $platform in create & edit forms', async ({
+    platform,
+    hasImageControls,
+    hasCountBilling,
+    hasAccountFilter,
+  }) => {
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+
+    // Create form
+    vm.showCreateModal = true
+    vm.createForm.platform = platform
+    vm.createForm.allow_image_generation = true
+    await flushPromises()
+
+    const createForm = wrapper.find('#create-group-form')
+    expect(createForm.exists()).toBe(true)
+    const createLabels = createForm.findAll('label').map((l) => l.text().trim())
+    expect(createLabels.some((text) => text.startsWith('admin.groups.imagePricing.allowImageGeneration'))).toBe(hasImageControls)
+    expect(wrapper.find('#create-image-count-billing-input').exists()).toBe(hasCountBilling)
+    expect(createForm.text().includes('账号过滤控制')).toBe(hasAccountFilter)
+    vm.showCreateModal = false
+    await flushPromises()
+
+    // Edit form (also verify stale image_count_billing=true is normalized to false on non-openai platforms)
+    await vm.handleEdit({ ...openaiGroup, platform, allow_image_generation: true, image_count_billing: true })
+    await flushPromises()
+
+    const editForm = wrapper.find('#edit-group-form')
+    expect(editForm.exists()).toBe(true)
+    const editLabels = editForm.findAll('label').map((l) => l.text().trim())
+    expect(editLabels.some((text) => text.startsWith('admin.groups.imagePricing.allowImageGeneration'))).toBe(hasImageControls)
+    expect(wrapper.find('#edit-image-count-billing-input').exists()).toBe(hasCountBilling)
+    expect(editForm.text().includes('账号过滤控制')).toBe(hasAccountFilter)
+
+    await editForm.trigger('submit.prevent')
+    await flushPromises()
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(update.mock.calls[0][1]).toMatchObject({ image_count_billing: hasCountBilling })
+  })
+
+  it('clears image_count_billing and OAuth/privacy filters when switching from openai to grok', async () => {
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    vm.showCreateModal = true
+    vm.createForm.platform = 'openai'
+    vm.createForm.allow_image_generation = true
+    vm.createForm.image_count_billing = true
+    vm.createForm.require_oauth_only = true
+    vm.createForm.require_privacy_set = true
+    await flushPromises()
+
+    vm.createForm.platform = 'grok'
+    await flushPromises()
+
+    expect(vm.createForm.image_count_billing).toBe(false)
+    expect(vm.createForm.require_oauth_only).toBe(false)
+    expect(vm.createForm.require_privacy_set).toBe(false)
+    expect(wrapper.find('#create-image-count-billing-input').exists()).toBe(false)
   })
 })

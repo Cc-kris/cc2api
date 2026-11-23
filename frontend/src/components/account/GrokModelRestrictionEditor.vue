@@ -12,7 +12,12 @@
     </div>
 
     <div v-show="mode === 'whitelist'" :id="`${id}-whitelist`" class="min-w-0" data-testid="grok-whitelist-panel">
-      <ModelWhitelistSelector v-model="allowed" platform="grok" />
+      <ModelWhitelistSelector
+        v-model="allowed"
+        platform="grok"
+        :account-id="accountId > 0 ? accountId : undefined"
+        @synced="emit('synced', $event)"
+      />
       <p class="text-xs text-gray-600 dark:text-gray-300">
         {{ t(`${ns}.selectedModels`, { count: allowed.length }) }}
         <span v-if="!allowed.length && !rows.length">{{ t(`${ns}.supportsAllModels`) }}</span>
@@ -55,12 +60,16 @@
 import { nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
+import type { SyncUpstreamModelsResult } from '@/api/admin/accounts'
 import Icon from '@/components/icons/Icon.vue'
 import ModelWhitelistSelector from './ModelWhitelistSelector.vue'
 
 interface Mapping { from: string; to: string }
 interface Preset extends Mapping { label: string; color: string }
 const props = defineProps<{ accountId: number; requestVersion: number; presets: Preset[] }>()
+const emit = defineEmits<{
+  synced: [payload: { accountId: number; result: SyncUpstreamModelsResult }]
+}>()
 const modes = ['whitelist', 'mapping'] as const
 const mode = defineModel<(typeof modes)[number]>('mode', { required: true })
 const allowed = defineModel<string[]>('allowed', { required: true })

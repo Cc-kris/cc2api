@@ -53,8 +53,19 @@ func TestImageCountBillingApplies(t *testing.T) {
 func TestImageCountBillingAllowed(t *testing.T) {
 	require.True(t, imageCountBillingAllowed(PlatformOpenAI, true))
 	require.False(t, imageCountBillingAllowed(PlatformOpenAI, false), "依赖允许图片生成")
-	require.False(t, imageCountBillingAllowed(PlatformGemini, true), "只支持 openai 分组")
-	require.False(t, imageCountBillingAllowed(PlatformAnthropic, true))
+	for _, platform := range []string{
+		PlatformGemini,
+		PlatformAnthropic,
+		PlatformAntigravity,
+		PlatformGrok,
+		PlatformSeedace,
+		PlatformKimi,
+		PlatformZhipu,
+		PlatformDeepSeek,
+		PlatformOllama,
+	} {
+		require.False(t, imageCountBillingAllowed(platform, true), "只支持 openai 分组: %s", platform)
+	}
 }
 
 // ---------------- AC27 through RecordUsage ----------------

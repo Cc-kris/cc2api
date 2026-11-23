@@ -116,7 +116,23 @@ function modelId(value: unknown): string {
 }
 
 function timestamp(value: unknown): number | null {
-  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return null
+  if (typeof value !== 'string') return null
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/.exec(value)
+  if (!match) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6])
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null
+  const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  if (day < 1 || day > maxDay) return null
+  if (match[7]) {
+    const offsetHour = Number(match[8])
+    const offsetMinute = Number(match[9])
+    if (offsetHour > 23 || offsetMinute > 59) return null
+  }
   const milliseconds = Date.parse(value)
   return Number.isFinite(milliseconds) ? milliseconds : null
 }
@@ -298,4 +314,28 @@ onBeforeUnmount(() => {
   window.removeEventListener('focus', updateClock)
   document.removeEventListener('visibilitychange', updateClock)
 })
+
+function applyExternalSync(accountId: number, reply: unknown) {
+  if (accountId !== props.accountId || !validAccount.value || busy.value === 'sync') return
+  const configuredFallback = own(reply, 'discovery_source') === 'configured_fallback'
+  const raw = own(reply, 'grok_model_diagnostics')
+  ++generation
+  controller?.abort()
+  controller = null
+  busy.value = null
+  failure.value = null
+  if (raw === undefined) {
+    if (configuredFallback) fallback.value = true
+    void load(false)
+    return
+  }
+  const next = normalize(raw)
+  fallback.value = configuredFallback || next.attempt === 'configured_fallback'
+  invalidateCopy()
+  catalog.value = next
+  updateClock()
+  announcement.value = fallback.value ? 'fallback' : 'synced'
+}
+
+defineExpose({ applyExternalSync })
 </script>

@@ -82,7 +82,7 @@ export function getGrokAccountPlan(account: GrokPlanEvidence, now = Date.now()):
   if (quota && (credentialKey === 'supergrokpro' || ['supergrok', 'supergrokpro'].includes(grokPlanKey(billingPlan) ?? ''))) {
     const model = nonblankString(quota.model)?.toLowerCase().replace(/^(x-ai|xai)\//, '') ?? ''
     const fromResponses = (model === 'grok-4.5' || model.startsWith('grok-4.5-')) &&
-      isFreshQuotaSignal(quota.last_headers_seen_at || quota.updated_at, now) &&
+      isFreshQuotaSignal(nonblankString(quota.last_headers_seen_at) ?? quota.updated_at, now) &&
       (Number(snapshot(quota.requests)?.limit) >= 8300 || Number(snapshot(quota.tokens)?.limit) >= 53_000_000)
     const carriedHint = grokPlanKey(quota.plan_from_45_responses) === 'supergrokheavy' &&
       isFreshQuotaSignal(quota.plan_from_45_responses_at, now)
