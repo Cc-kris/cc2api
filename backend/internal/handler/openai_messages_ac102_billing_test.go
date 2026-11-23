@@ -187,6 +187,8 @@ func TestOpenAIMessagesAC102_BillsOnlyObservedChatStreamUsage(t *testing.T) {
 			require.Len(t, charges, 1)
 			require.Len(t, logs, 1)
 			require.Equal(t, primaryID, logs[0].AccountID)
+			require.Equal(t, EndpointMessages, requireAC102Endpoint(t, logs[0].InboundEndpoint))
+			require.Equal(t, EndpointChatCompletions, requireAC102Endpoint(t, logs[0].UpstreamEndpoint))
 			require.Equal(t, 900, logs[0].InputTokens)
 			require.Equal(t, 300, logs[0].OutputTokens)
 			require.Equal(t, 100, logs[0].CacheReadTokens)

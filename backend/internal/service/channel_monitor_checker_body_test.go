@@ -5,22 +5,35 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
-// swapMonitorHTTPClient 临时替换 monitorHTTPClient 为不带 SSRF 校验的普通 client，
-// 让 httptest (127.0.0.1) 能连通。测试结束后恢复。
-func swapMonitorHTTPClient(t *testing.T) {
+// setupMonitorFixture replaces only the transport; the checker still builds,
+// sends, and parses its requests through the usual http.Client path.
+func setupMonitorFixture(t *testing.T, handler http.Handler) string {
 	t.Helper()
+	const host = "channel-monitor.invalid"
 	orig := monitorHTTPClient
-	monitorHTTPClient = &http.Client{Timeout: 5 * time.Second}
+	monitorHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer func() { _ = req.Body.Close() }()
+		}
+		if req.URL.Scheme != "https" || req.URL.Host != host {
+			t.Error("monitor request did not target the fixture origin")
+			return nil, errors.New("unexpected monitor fixture origin")
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder.Result(), nil
+	})}
 	t.Cleanup(func() { monitorHTTPClient = orig })
+	return "https://" + host
 }
 
 // captureHandler 把每次收到的请求 body 和 headers 存起来，测试断言用。
@@ -33,7 +46,6 @@ type captureHandler struct {
 
 func (h *captureHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.lastHeaders = r.Header.Clone()
-	defer func() { _ = r.Body.Close() }()
 	var parsed map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&parsed)
 	h.lastBody = parsed
@@ -51,14 +63,6 @@ func (h *captureHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func setupFakeAnthropic(t *testing.T, handler *captureHandler) string {
-	t.Helper()
-	swapMonitorHTTPClient(t)
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	return srv.URL
-}
-
 type openAICaptureHandler struct {
 	lastBody                  map[string]any
 	lastHeaders               http.Header
@@ -70,7 +74,6 @@ type openAICaptureHandler struct {
 func (h *openAICaptureHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.lastHeaders = r.Header.Clone()
 	h.lastPath = r.URL.Path
-	defer func() { _ = r.Body.Close() }()
 	var parsed map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&parsed)
 	h.lastBody = parsed
@@ -108,14 +111,6 @@ func (h *openAICaptureHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-func setupFakeOpenAI(t *testing.T, handler *openAICaptureHandler) string {
-	t.Helper()
-	swapMonitorHTTPClient(t)
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	return srv.URL
-}
-
 func answerFromOpenAIRequest(body map[string]any) string {
 	prompt, _ := body["input"].(string)
 	if prompt == "" {
@@ -145,7 +140,7 @@ func answerFromChallengePrompt(prompt string) string {
 
 func TestRunCheckForModel_OffMode_PreservesDefaultBody(t *testing.T) {
 	h := &captureHandler{respondText: "the answer is 42"}
-	endpoint := setupFakeAnthropic(t, h)
+	endpoint := setupMonitorFixture(t, h)
 
 	// 跑一次 off 模式（opts=nil），确认默认 body 行为未变
 	_ = runCheckForModel(context.Background(), MonitorProviderAnthropic, endpoint, "sk-fake", "claude-x", nil)
@@ -163,7 +158,7 @@ func TestRunCheckForModel_OffMode_PreservesDefaultBody(t *testing.T) {
 
 func TestRunCheckForModel_OpenAI_DefaultChatRequest(t *testing.T) {
 	h := &openAICaptureHandler{}
-	endpoint := setupFakeOpenAI(t, h)
+	endpoint := setupMonitorFixture(t, h)
 
 	res := runCheckForModel(context.Background(), MonitorProviderOpenAI, endpoint, "sk-openai", "gpt-test", nil)
 
@@ -192,7 +187,7 @@ func TestRunCheckForModel_OpenAI_DefaultChatRequest(t *testing.T) {
 
 func TestRunCheckForModel_OpenAIResponses_DefaultRequest(t *testing.T) {
 	h := &openAICaptureHandler{}
-	endpoint := setupFakeOpenAI(t, h)
+	endpoint := setupMonitorFixture(t, h)
 
 	res := runCheckForModel(context.Background(), MonitorProviderOpenAI, endpoint, "sk-openai", "gpt-test", &CheckOptions{
 		APIMode: MonitorAPIModeResponses,
@@ -228,7 +223,7 @@ func TestRunCheckForModel_OpenAIResponses_DefaultRequest(t *testing.T) {
 
 func TestRunCheckForModel_OpenAIResponses_SkipsLeadingReasoningItem(t *testing.T) {
 	h := &openAICaptureHandler{responsesLeadingReasoning: true}
-	endpoint := setupFakeOpenAI(t, h)
+	endpoint := setupMonitorFixture(t, h)
 
 	res := runCheckForModel(context.Background(), MonitorProviderOpenAI, endpoint, "sk-openai", "gpt-5.5", &CheckOptions{
 		APIMode: MonitorAPIModeResponses,
@@ -244,7 +239,7 @@ func TestRunCheckForModel_OpenAIResponses_SkipsLeadingReasoningItem(t *testing.T
 
 func TestRunCheckForModel_OpenAIResponsesReplaceMissingInstructionsFailsLocally(t *testing.T) {
 	h := &openAICaptureHandler{}
-	endpoint := setupFakeOpenAI(t, h)
+	endpoint := setupMonitorFixture(t, h)
 
 	res := runCheckForModel(context.Background(), MonitorProviderOpenAI, endpoint, "sk-openai", "gpt-test", &CheckOptions{
 		APIMode:          MonitorAPIModeResponses,
@@ -268,7 +263,7 @@ func TestRunCheckForModel_OpenAIResponsesReplaceMissingInstructionsFailsLocally(
 
 func TestRunCheckForModel_MergeMode_UserFieldsWinButDenyListProtects(t *testing.T) {
 	h := &captureHandler{respondText: "the answer is 42"}
-	endpoint := setupFakeAnthropic(t, h)
+	endpoint := setupMonitorFixture(t, h)
 
 	opts := &CheckOptions{
 		BodyOverrideMode: MonitorBodyOverrideModeMerge,
@@ -309,15 +304,16 @@ func TestRunCheckForModel_MergeMode_UserFieldsWinButDenyListProtects(t *testing.
 	if h.lastHeaders.Get("x-custom") != "ok" {
 		t.Errorf("extra custom header should be present, got %q", h.lastHeaders.Get("x-custom"))
 	}
-	// Content-Length 黑名单：会被 net/http 自动重算，但不应由用户的 "999" 决定。
-	// 我们无法直接断言丢弃（http.Client 总会填上），只断言请求成功即可。
+	if got := h.lastHeaders.Get("Content-Length"); got != "" {
+		t.Errorf("extra Content-Length should be discarded before transport serialization, got %q", got)
+	}
 }
 
 func TestRunCheckForModel_ReplaceMode_FullBodyUsedAndChallengeSkipped(t *testing.T) {
 	// replace 模式下我们的 body 完全自定义，challenge 数学题不会出现在请求里，
 	// 上游也不会回正确答案 — 但只要 2xx + 响应文本非空，就算 operational
 	h := &captureHandler{respondText: "any non-empty text"}
-	endpoint := setupFakeAnthropic(t, h)
+	endpoint := setupMonitorFixture(t, h)
 
 	userBody := map[string]any{
 		"model":      "user-forced-model",
@@ -347,7 +343,7 @@ func TestRunCheckForModel_ReplaceMode_FullBodyUsedAndChallengeSkipped(t *testing
 
 func TestRunCheckForModel_ReplaceMode_EmptyResponseIsFailed(t *testing.T) {
 	h := &captureHandler{respondText: ""} // 上游 200 但 content[0].text 为空
-	endpoint := setupFakeAnthropic(t, h)
+	endpoint := setupMonitorFixture(t, h)
 
 	opts := &CheckOptions{
 		BodyOverrideMode: MonitorBodyOverrideModeReplace,

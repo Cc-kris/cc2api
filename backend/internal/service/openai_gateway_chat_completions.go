@@ -669,7 +669,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai chat_completions buffered", requestID, func(payload []byte) error {
+	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai chat_completions buffered", requestID, func(payload []byte) error {
 		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeChatCompletionsError); err != nil {
 			return err
 		}
@@ -680,11 +680,14 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		return nil, err
 	}
 
-	if finalResponse == nil {
+	if terminal == nil {
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
+	finalResponse := terminal.Response
 
+	// Carry the selected terminal usage into the buffered Chat response as well.
+	finalResponse.Usage = openAICompatTerminalUsage(terminal)
 	if requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, finalResponse.Model, channelRequestedModelFromGin(c)) {
 		if finalResponse.Usage != nil {
 			usage.CacheCreationInputTokens = finalResponse.Usage.CacheCreationInputTokens
@@ -837,11 +840,15 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 		if event.Response != nil {
 			requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, event.Response.Model)
-			if isTerminalEvent && event.Response.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+		}
+		if isTerminalEvent {
+			if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
 				if requireUsage {
-					usage.CacheCreationInputTokens = event.Response.Usage.CacheCreationInputTokens
+					usage.CacheCreationInputTokens = terminalUsage.CacheCreationInputTokens
 				}
+				// Cascaded gateways need observed usage even without client opt-in.
+				state.IncludeUsage = true
 			}
 		}
 		if event.Type == "response.failed" && !clientDisconnected {

@@ -1200,21 +1200,60 @@ func codexImageToolChoiceSelected(choice any) bool {
 }
 
 func stripOpenAIImageGenerationToolDeclarationsFromBody(body []byte) ([]byte, bool, error) {
+	updated, stripped, err := stripOpenAIImageGenerationToolDeclarationsWithMap(body)
+	return updated, stripped != nil, err
+}
+
+// stripOpenAIImageGenerationToolDeclarationsWithMap returns the fields used to
+// encode the outgoing body only when it successfully rewrites the request.
+func stripOpenAIImageGenerationToolDeclarationsWithMap(body []byte) ([]byte, map[string]any, error) {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
-		return body, false, nil
+		return body, nil, nil
 	}
 	var reqBody map[string]any
 	if err := json.Unmarshal(body, &reqBody); err != nil {
-		return body, false, err
+		return body, nil, err
 	}
 	if !stripOpenAIImageGenerationToolDeclarations(reqBody) {
-		return body, false, nil
+		return body, nil, nil
 	}
 	updated, err := json.Marshal(reqBody)
 	if err != nil {
-		return body, false, err
+		return body, nil, err
 	}
-	return updated, true, nil
+	return updated, reqBody, nil
+}
+
+// openAIImageIntentAfterStrip matches the permission and billing decisions for
+// the rewritten body: after passive declarations are gone, only the model and
+// tool choice can indicate image generation.
+func openAIImageIntentAfterStrip(model string, stripped map[string]any) bool {
+	return isOpenAIImageGenerationModel(model) ||
+		isOpenAIImageGenerationModel(firstNonEmptyString(stripped["model"])) ||
+		openAIDecodedToolChoiceSelectsImageGeneration(stripped["tool_choice"])
+}
+
+// This is the decoded counterpart of openAIJSONToolChoiceSelectsImageGeneration.
+// The older openAIAnyToolChoiceSelectsImageGeneration uses narrower rules.
+func openAIDecodedToolChoiceSelectsImageGeneration(choice any) bool {
+	switch value := choice.(type) {
+	case string:
+		return isOpenAIImageGenerationType(value)
+	case map[string]any:
+		choiceType := firstNonEmptyString(value["type"])
+		if isOpenAIImageGenerationType(choiceType) || choiceType == "namespace" &&
+			(isOpenAIImageGenNamespaceName(firstNonEmptyString(value["name"])) ||
+				isOpenAIImageGenNamespaceName(firstNonEmptyString(value["namespace"]))) {
+			return true
+		}
+		if tool, ok := value["tool"].(map[string]any); ok && openAIDecodedToolChoiceSelectsImageGeneration(tool) {
+			return true
+		}
+		fn, _ := value["function"].(map[string]any)
+		return isOpenAIImageGenerationType(firstNonEmptyString(fn["name"]))
+	default:
+		return false
+	}
 }
 
 func getAPIKeyFromContext(c interface{ Get(string) (any, bool) }) *APIKey {

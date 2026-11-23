@@ -3936,15 +3936,14 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	imageGenerationAllowed := GroupAllowsImageGeneration(apiKeyGroup(apiKey))
 	imagePermissionIntent, imageBillingIntent := openAIPassthroughImageIntent(reqModel, body, !imageGenerationAllowed)
 	if !imageGenerationAllowed && !imagePermissionIntent {
-		strippedBody, stripped, stripErr := stripOpenAIImageGenerationToolDeclarationsFromBody(body)
+		strippedBody, stripped, stripErr := stripOpenAIImageGenerationToolDeclarationsWithMap(body)
 		if stripErr != nil {
 			return nil, stripErr
 		}
-		if stripped {
+		if stripped != nil {
 			body = strippedBody
-			// Classify the final wire body with permission enabled, so a rewritten
-			// body that still requires image permission is denied below.
-			imagePermissionIntent, imageBillingIntent = openAIPassthroughImageIntent(reqModel, body, true)
+			imagePermissionIntent = openAIImageIntentAfterStrip(reqModel, stripped)
+			imageBillingIntent = imagePermissionIntent
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI 自动透传] Removed /responses image_generation tool declaration for disabled group")
 		}
 	}

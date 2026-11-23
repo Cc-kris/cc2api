@@ -264,6 +264,12 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			require.Len(t, charges, 1)
 			require.Len(t, logs, 1)
 			require.Equal(t, wantAccountID, logs[0].AccountID)
+			wantUpstreamEndpoint := EndpointResponses
+			if wantURL == chatURL {
+				wantUpstreamEndpoint = EndpointChatCompletions
+			}
+			require.Equal(t, EndpointMessages, requireAC102Endpoint(t, logs[0].InboundEndpoint))
+			require.Equal(t, wantUpstreamEndpoint, requireAC102Endpoint(t, logs[0].UpstreamEndpoint))
 			if wantSwitch {
 				require.NotContains(t, rec.Body.String(), "fixture rejects input")
 				require.Equal(t, wantAccountID, charges[0].AccountID)
@@ -274,4 +280,10 @@ func TestOpenAIMessagesAC102_HandlerProtocolDispatch(t *testing.T) {
 			require.Equal(t, 8, logs[0].OutputTokens)
 		})
 	}
+}
+
+func requireAC102Endpoint(t *testing.T, endpoint *string) string {
+	t.Helper()
+	require.NotNil(t, endpoint)
+	return *endpoint
 }

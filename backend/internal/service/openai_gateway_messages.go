@@ -741,6 +741,8 @@ func (s *OpenAIGatewayService) forwardNativeAnthropicStream(resp *http.Response,
 	return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: responseID, Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: true, Duration: time.Since(startTime), FirstTokenMs: firstTokenMs}, nil
 }
 
+const messagesRawChatEndpoint = "/v1/chat/completions"
+
 // forwardAnthropicViaRawChatCompletions is the native Chat Completions path for
 // Kimi, Zhipu and DeepSeek. It avoids routing Anthropic Messages through an
 // unsupported Responses endpoint while preserving Anthropic responses for the
@@ -858,7 +860,13 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsJSON(resp *h
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
 	c.JSON(http.StatusOK, apicompat.ChatCompletionsResponseToAnthropic(&chatResp, originalModel))
-	return &OpenAIForwardResult{RequestID: requestID, ResponseID: chatResp.ID, Usage: openAIUsageFromChatUsage(chatResp.Usage), Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: false, Duration: time.Since(startTime)}, nil
+	return &OpenAIForwardResult{
+		RequestID: requestID, ResponseID: chatResp.ID,
+		Usage: openAIUsageFromChatUsage(chatResp.Usage),
+		Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+		UpstreamEndpoint: messagesRawChatEndpoint,
+		Duration:         time.Since(startTime),
+	}, nil
 }
 
 // MessagesChatStreamIncompleteError ends a Chat-backed Messages attempt without
@@ -891,15 +899,16 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 	startSize := c.Writer.Size()
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
-			RequestID:     requestID,
-			ResponseID:    state.ResponseID,
-			Usage:         usage,
-			Model:         originalModel,
-			BillingModel:  billingModel,
-			UpstreamModel: upstreamModel,
-			Stream:        true,
-			Duration:      time.Since(startTime),
-			FirstTokenMs:  firstTokenMs,
+			RequestID:        requestID,
+			ResponseID:       state.ResponseID,
+			Usage:            usage,
+			Model:            originalModel,
+			BillingModel:     billingModel,
+			UpstreamModel:    upstreamModel,
+			UpstreamEndpoint: messagesRawChatEndpoint,
+			Stream:           true,
+			Duration:         time.Since(startTime),
+			FirstTokenMs:     firstTokenMs,
 		}
 	}
 	clientConnected := func() bool {
@@ -1074,17 +1083,18 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai messages buffered", requestID, func(payload []byte) error {
+	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai messages buffered", requestID, func(payload []byte) error {
 		return writeOpenAIResponseFailedRule(c, firstOpenAIResponseAccount(accounts), false, requestID, payload, writeAnthropicError)
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	if finalResponse == nil {
+	if terminal == nil {
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
+	finalResponse := terminal.Response
 
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
@@ -1146,7 +1156,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	logPrefix string,
 	requestID string,
 	onFailed func([]byte) error,
-) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, error) {
+) (*apicompat.ResponsesStreamEvent, OpenAIUsage, *apicompat.BufferedResponseAccumulator, error) {
 	acc := apicompat.NewBufferedResponseAccumulator()
 	var usage OpenAIUsage
 	if resp == nil || resp.Body == nil {
@@ -1241,7 +1251,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 								usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
 							}
 							usage.ResponseServiceTier = openAICompatTerminalServiceTier(payload, event.Type)
-							return event.Response, usage, acc, nil
+							return &event, usage, acc, nil
 						}
 					}
 				}
@@ -1288,7 +1298,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
 				}
 				usage.ResponseServiceTier = openAICompatTerminalServiceTier(payload, event.Type)
-				return event.Response, usage, acc, nil
+				return &event, usage, acc, nil
 			}
 
 		case <-timeoutCh:

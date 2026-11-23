@@ -1362,7 +1362,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		clientIP := ip.GetClientIP(c)
 		requestPayloadHash := service.HashUsageRequestPayload(body)
 		inboundEndpoint := GetInboundEndpoint(c)
+		// Use the endpoint from this attempt; another account may use a
+		// different protocol after failover on the same Messages request.
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
+		if result != nil && result.UpstreamEndpoint != "" {
+			upstreamEndpoint = result.UpstreamEndpoint
+		}
 
 		upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
 		// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
