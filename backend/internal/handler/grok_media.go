@@ -300,8 +300,25 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 
 		account := selection.Account
+		releaseSelectedSlot := func() {
+			if selection != nil && selection.Acquired && selection.ReleaseFunc != nil {
+				release := selection.ReleaseFunc
+				selection.ReleaseFunc = nil
+				release()
+			}
+		}
 		if endpoint.IsGenerationRequest() {
-			eligible, eligibilityReason, eligibilityErr := h.ensureGrokMediaAccountEligibility(requestCtx, account)
+			eligible, eligibilityReason, eligibilityErr := func() (bool, string, error) {
+				keepSlot := false
+				defer func() {
+					if !keepSlot {
+						releaseSelectedSlot()
+					}
+				}()
+				eligible, reason, err := h.ensureGrokMediaAccountEligibility(requestCtx, account)
+				keepSlot = eligible
+				return eligible, reason, err
+			}()
 			if !eligible {
 				if pressureRetryErr != nil {
 					writeGrokMediaPressure(c, h, pressureRetryErr)
