@@ -110,21 +110,28 @@ func TestV06MigrationRehearsal(t *testing.T) {
 
 	require.NoError(t, ApplyMigrations(ctx, db))
 	upgradedLedger := ledger()
-	require.Len(t, upgradedLedger, len(baselineLedger)+10)
 	for file, checksum := range baselineLedger {
 		require.Equal(t, checksum, upgradedLedger[file], file)
 	}
+	expectedRows := len(baselineLedger)
 	for _, file := range files {
 		if file < "260_" {
 			continue
 		}
 		body, err := migrations.FS.ReadFile(file)
 		require.NoError(t, err)
+		content := strings.TrimSpace(string(body))
+		if content == "" {
+			require.NotContains(t, upgradedLedger, file)
+			continue
+		}
+		expectedRows++
 		raw := sha256.Sum256(body)
-		recorded := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(string(body)))))
+		recorded := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
 		require.Equal(t, recorded, upgradedLedger[file], file)
 		t.Logf("%s raw=%x ledger=%s", file, raw, recorded)
 	}
+	require.Len(t, upgradedLedger, expectedRows)
 	t.Logf("migration ledger: %d -> %d", len(baselineLedger), len(upgradedLedger))
 
 	require.Equal(t, sql.NullString{String: "12.00000000", Valid: true}, price("reh-grok-1"))
