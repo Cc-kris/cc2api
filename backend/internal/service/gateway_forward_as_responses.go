@@ -422,7 +422,11 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
+			wasWritten := c.Writer.Written()
 			writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
+			if !wasWritten {
+				MarkResponseCommitted(c)
+			}
 			return nil, err
 		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -434,7 +438,11 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 
 	if finalResp == nil {
+		wasWritten := c.Writer.Written()
 		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream stream ended without response")
 	}
 

@@ -105,3 +105,77 @@ func TestOpenAINonStreamingInvalidBodyPolicyAndScope(t *testing.T) {
 		})
 	}
 }
+
+// Passthrough non-stream 2xx bodies that are neither JSON nor SSE must follow
+// the same typed 502 failover and rule-precedence contract as standard Responses
+// on both OAuth and API Key OpenAI accounts (V06-T66 / AC150).
+func TestOpenAINonStreamingPassthroughInvalidBodyTypedFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const raw = "raw passthrough upstream plain text secret-marker"
+	for _, auth := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+		for _, tt := range []struct{ name, body string }{
+			{"text plain", raw},
+			{"empty", ""},
+		} {
+			t.Run(auth+"/"+tt.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(tt.body)),
+					Header:     http.Header{"Content-Type": {"text/plain"}, "X-Request-Id": {"req-pt-fixture"}, "Retry-After": {"45"}},
+				}
+				svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{LogUpstreamErrorBody: true}}}
+				account := &Account{ID: 15071, Platform: PlatformOpenAI, Type: auth}
+
+				result, err := svc.handleNonStreamingResponsePassthrough(c.Request.Context(), resp, c, "gpt-5.4", "gpt-5.4", account)
+
+				require.Nil(t, result)
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, http.StatusBadGateway, failover.StatusCode)
+				require.False(t, c.Writer.Written(), "no client write before failover")
+				require.Empty(t, rec.Body.String())
+				require.Equal(t, "upstream_error", gjson.GetBytes(failover.ResponseBody, "error.type").String())
+				require.NotContains(t, string(failover.ResponseBody), raw)
+				require.Equal(t, "req-pt-fixture", failover.ResponseHeaders.Get("X-Request-Id"))
+				require.Equal(t, "45", failover.ResponseHeaders.Get("Retry-After"))
+				detail := c.GetString(OpsUpstreamErrorDetailKey)
+				require.Equal(t, "Upstream returned an invalid non-streaming response", gjson.Get(detail, "error.message").String())
+				require.NotContains(t, detail, raw)
+				events, ok := c.Get(OpsUpstreamErrorsKey)
+				require.True(t, ok)
+				opsEvents, ok := events.([]*OpsUpstreamErrorEvent)
+				require.True(t, ok)
+				require.Len(t, opsEvents, 1)
+				require.True(t, opsEvents[0].Passthrough)
+				require.Equal(t, detail, opsEvents[0].Detail)
+				require.Empty(t, opsEvents[0].UpstreamResponseBody)
+			})
+		}
+	}
+
+	t.Run("matching rule precedes passthrough failover", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		rule := newNonFailoverPassthroughRule(http.StatusBadGateway, "invalid non-streaming response", http.StatusServiceUnavailable, "mapped passthrough protocol error")
+		rule.Platforms = []string{PlatformOpenAI}
+		rules := &ErrorPassthroughService{}
+		rules.setLocalCache([]*model.ErrorPassthroughRule{rule})
+		BindErrorPassthroughService(c, rules)
+		resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(raw))}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}}
+		account := &Account{ID: 15072, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+		result, err := svc.handleNonStreamingResponsePassthrough(c.Request.Context(), resp, c, "gpt-5.4", "gpt-5.4", account)
+		require.Nil(t, result)
+		require.Error(t, err)
+		var failover *UpstreamFailoverError
+		require.NotErrorAs(t, err, &failover)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Equal(t, "mapped passthrough protocol error", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+		require.NotContains(t, rec.Body.String(), raw)
+	})
+}

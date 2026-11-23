@@ -331,7 +331,11 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	}
 
 	if finalResp == nil {
+		wasWritten := c.Writer.Written()
 		writeGatewayCCError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream stream ended without response")
 	}
 

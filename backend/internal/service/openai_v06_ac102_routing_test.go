@@ -138,3 +138,53 @@ func TestAnthropicChatFallbackAC102_SharedHTTPErrorBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestAnthropicChatFallbackAC102_ModelNormalizationAndAllowedHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := ac102APIKeyAccount(openai_compat.ResponsesSupportModeForceChatCompletions, false)
+	account.Credentials["model_mapping"] = map[string]any{"gpt-5.4": "upstream-gpt-5.4"}
+	account.Credentials[credKeyHeaderOverrideEnabled] = true
+	account.Credentials[credKeyHeaderOverrides] = map[string]any{
+		"x-ac102-override": "account-header-value",
+	}
+
+	const chatReply = `{"id":"chatcmpl-norm","object":"chat.completion","model":"upstream-gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"normalized reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":19,"completion_tokens":6,"total_tokens":25}}`
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req-ac102-norm"}},
+		Body:       io.NopCloser(strings.NewReader(chatReply)),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("User-Agent", "claude-cli/2.1.200")
+	c.Request.Header.Set("Accept-Language", "en-US")
+	c.Request.Header.Set("OpenAI-Beta", "must-not-forward")
+	c.Request.Header.Set("X-Client-Secret", "must-not-forward")
+
+	reqBody := []byte(`{"model":"gpt-5.4-high","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"hello"}]}`)
+	result, err := svc.ForwardAsAnthropic(c.Request.Context(), c, account, reqBody, "", "")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
+
+	// Model normalization derives reasoning effort and maps normalized model while
+	// keeping the public requested model separate from billing/upstream models.
+	require.Equal(t, "upstream-gpt-5.4", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Equal(t, "high", gjson.GetBytes(upstream.lastBody, "reasoning_effort").String())
+	require.False(t, gjson.GetBytes(upstream.lastBody, "stream_options").Exists(), "non-stream Chat fallback must not set stream_options")
+	require.Equal(t, "gpt-5.4-high", result.Model)
+	require.Equal(t, "upstream-gpt-5.4", result.BillingModel)
+	require.Equal(t, "upstream-gpt-5.4", result.UpstreamModel)
+	require.Equal(t, "gpt-5.4-high", gjson.Get(w.Body.String(), "model").String())
+
+	// Allowed client headers and account overrides are forwarded; disallowed headers are dropped.
+	require.Equal(t, "claude-cli/2.1.200", upstream.lastReq.Header.Get("User-Agent"))
+	require.Equal(t, "en-US", upstream.lastReq.Header.Get("Accept-Language"))
+	require.Equal(t, "account-header-value", getHeaderRaw(upstream.lastReq.Header, "x-ac102-override"))
+	require.Empty(t, upstream.lastReq.Header.Get("OpenAI-Beta"))
+	require.Empty(t, upstream.lastReq.Header.Get("X-Client-Secret"))
+	require.Equal(t, []string{"Bearer synthetic-key"}, upstream.lastReq.Header.Values("Authorization"))
+}

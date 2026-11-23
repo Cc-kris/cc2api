@@ -5214,22 +5214,35 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	}
 	observeOpenAIResponseBody(c, body) // V03-R11 审计：只读观测
 	validJSON := gjson.ValidBytes(body)
-	if !validJSON && bodyHasSSEFraming(body) {
-		// Restore SSE tool events only after classifying the actual body, not
-		// from a header that might describe valid JSON as an event stream.
-		if mapping, ok := openAIResponsesClientToolMapping(c); ok {
-			maxLineSize := defaultMaxLineSize
-			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-				maxLineSize = s.cfg.Gateway.MaxLineSize
+	if !validJSON {
+		if bodyHasSSEFraming(body) {
+			// Restore SSE tool events only after classifying the actual body, not
+			// from a header that might describe valid JSON as an event stream.
+			if mapping, ok := openAIResponsesClientToolMapping(c); ok {
+				maxLineSize := defaultMaxLineSize
+				if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+					maxLineSize = s.cfg.Gateway.MaxLineSize
+				}
+				stream := newGrokResponsesClientToolStreamBody(io.NopCloser(bytes.NewReader(body)), mapping, maxLineSize)
+				defer stream.Close()
+				body, err = ReadUpstreamResponseBody(stream, s.cfg, c, openAITooLargeError)
+				if err != nil {
+					return nil, err
+				}
 			}
-			stream := newGrokResponsesClientToolStreamBody(io.NopCloser(bytes.NewReader(body)), mapping, maxLineSize)
-			defer stream.Close()
-			body, err = ReadUpstreamResponseBody(stream, s.cfg, c, openAITooLargeError)
-			if err != nil {
-				return nil, err
-			}
+			return s.handlePassthroughSSEToJSON(resp, c, body, originalModel, mappedModel, accounts...)
 		}
-		return s.handlePassthroughSSEToJSON(resp, c, body, originalModel, mappedModel, accounts...)
+		account := firstOpenAIResponseAccount(accounts)
+		if account == nil || account.Platform != PlatformOpenAI || openAIUnarySSEAlreadyCommitted(c) {
+			return nil, fmt.Errorf("parse response: invalid json response")
+		}
+		const message = "Upstream returned an invalid non-streaming response"
+		requestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
+		payload := []byte(`{"error":{"type":"upstream_error","message":"` + message + `"}}`)
+		if err := writeOpenAIResponseFailedRule(c, account, true, requestID, payload, writeChatCompletionsError); err != nil {
+			return nil, err
+		}
+		return nil, s.newOpenAIStreamFailoverError(c, account, true, requestID, payload, message, resp.Header)
 	}
 	usageValue, _ := extractOpenAIUsageFromJSONBytes(body)
 	usage := &usageValue

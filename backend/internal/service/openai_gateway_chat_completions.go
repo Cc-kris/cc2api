@@ -681,7 +681,11 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	}
 
 	if terminal == nil {
+		wasWritten := c.Writer.Written()
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
 	finalResponse := terminal.Response

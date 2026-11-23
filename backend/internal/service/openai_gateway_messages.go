@@ -763,11 +763,13 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if originalModel == "" {
 		return nil, errors.New("model is required")
 	}
+	applyOpenAICompatModelNormalization(&anthropicReq)
+	normalizedModel := strings.TrimSpace(anthropicReq.Model)
 	chatReq, err := apicompat.AnthropicToChatCompletionsRequest(&anthropicReq)
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic to chat completions: %w", err)
 	}
-	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
+	billingModel := resolveOpenAIForwardModel(account, normalizedModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	chatReq.Model = upstreamModel
 	chatReq.Stream = anthropicReq.Stream
@@ -800,6 +802,16 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 	upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileOpenAI))
+	if c != nil && c.Request != nil {
+		for k, vals := range c.Request.Header {
+			if !openaiCCRawAllowedHeaders[strings.ToLower(k)] {
+				continue
+			}
+			for _, v := range vals {
+				upstreamReq.Header.Add(k, v)
+			}
+		}
+	}
 	upstreamReq.Header.Set("Content-Type", "application/json")
 	upstreamReq.Header.Set("Authorization", "Bearer "+token)
 	if chatReq.Stream {
@@ -1082,16 +1094,25 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	accounts ...*Account,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
+	account := firstOpenAIResponseAccount(accounts)
 
 	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai messages buffered", requestID, func(payload []byte) error {
-		return writeOpenAIResponseFailedRule(c, firstOpenAIResponseAccount(accounts), false, requestID, payload, writeAnthropicError)
+		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeAnthropicError); err != nil {
+			return err
+		}
+		// No custom rule matched: an ordinary failed terminal must not become an Anthropic success.
+		return s.chatTerminalFailedFailover(c, account, requestID, payload, resp.Header)
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	if terminal == nil {
+		wasWritten := c.Writer.Written()
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
 	finalResponse := terminal.Response
@@ -1327,15 +1348,23 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	accounts ...*Account,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
+	account := firstOpenAIResponseAccount(accounts)
 
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	headersWritten := false
+	writeStreamHeaders := func() {
+		if headersWritten {
+			return
+		}
+		headersWritten = true
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Header().Set("X-Accel-Buffering", "no")
+		c.Writer.WriteHeader(http.StatusOK)
 	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer.WriteHeader(http.StatusOK)
 
 	state := apicompat.NewResponsesEventToAnthropicState()
 	state.Model = originalModel
@@ -1345,6 +1374,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
+	clientOutputStarted := false
+	pendingSSE := make([]string, 0, 2)
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -1414,10 +1445,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		tierObserver.ObservePayload([]byte(payload), event.Type)
 
 		if event.Type == "response.failed" && !clientDisconnected {
-			matchedFailure = writeOpenAICompatResponseFailedRule(c, firstOpenAIResponseAccount(accounts), requestID, []byte(payload), true, writeAnthropicError)
+			matchedFailure = writeOpenAICompatResponseFailedRule(c, account, requestID, []byte(payload), true, writeAnthropicError)
 			if matchedFailure != nil {
 				return true
 			}
+			// No custom rule matched: stop before converting the failed terminal
+			// into Anthropic events, so it can never be emitted as a Messages success.
+			matchedFailure = s.chatTerminalFailedFailover(c, account, requestID, []byte(payload), resp.Header)
+			return true
 		}
 
 		// Convert to Anthropic events
@@ -1432,6 +1467,29 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					)
 					continue
 				}
+				// Hold the initial message_start prelude until actual content or a
+				// normal terminal arrives so pre-output response.failed can fail over.
+				if !clientOutputStarted && evt.Type == "message_start" {
+					pendingSSE = append(pendingSSE, sse)
+					continue
+				}
+				if !clientOutputStarted {
+					writeStreamHeaders()
+					for _, pending := range pendingSSE {
+						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
+							clientDisconnected = true
+							logger.L().Info("openai messages stream: client disconnected while flushing pending events",
+								zap.String("request_id", requestID),
+							)
+							break
+						}
+					}
+					pendingSSE = pendingSSE[:0]
+					clientOutputStarted = !clientDisconnected
+					if clientDisconnected {
+						break
+					}
+				}
 				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected, continuing to drain upstream for billing",
@@ -1441,7 +1499,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				}
 			}
 		}
-		if len(events) > 0 && !clientDisconnected {
+		if len(events) > 0 && !clientDisconnected && clientOutputStarted {
 			c.Writer.Flush()
 		}
 		return isTerminalEvent
@@ -1450,6 +1508,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// finalizeStream sends any remaining Anthropic events and returns the result.
 	finalizeStream := func() (*OpenAIForwardResult, error) {
 		if matchedFailure != nil {
+			if !c.Writer.Written() {
+				return nil, matchedFailure
+			}
 			return resultWithUsage(), matchedFailure
 		}
 		if finalEvents := apicompat.FinalizeResponsesAnthropicStream(state); len(finalEvents) > 0 && !clientDisconnected {
@@ -1457,6 +1518,23 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
 				if err != nil {
 					continue
+				}
+				if !clientOutputStarted {
+					writeStreamHeaders()
+					for _, pending := range pendingSSE {
+						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
+							clientDisconnected = true
+							logger.L().Info("openai messages stream: client disconnected during pending final flush",
+								zap.String("request_id", requestID),
+							)
+							break
+						}
+					}
+					pendingSSE = pendingSSE[:0]
+					clientOutputStarted = !clientDisconnected
+					if clientDisconnected {
+						break
+					}
 				}
 				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 					clientDisconnected = true
@@ -1466,9 +1544,23 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					break
 				}
 			}
-			if !clientDisconnected {
-				c.Writer.Flush()
+		}
+		if !clientDisconnected && !clientOutputStarted && len(pendingSSE) > 0 {
+			writeStreamHeaders()
+			for _, pending := range pendingSSE {
+				if _, err := fmt.Fprint(c.Writer, pending); err != nil {
+					clientDisconnected = true
+					logger.L().Info("openai messages stream: client disconnected during final pending flush",
+						zap.String("request_id", requestID),
+					)
+					break
+				}
 			}
+			pendingSSE = pendingSSE[:0]
+			clientOutputStarted = !clientDisconnected
+		}
+		if !clientDisconnected && clientOutputStarted {
+			c.Writer.Flush()
 		}
 		return resultWithUsage(), nil
 	}
@@ -1625,6 +1717,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				continue
 			}
 			// Send Anthropic-format ping event
+			writeStreamHeaders()
 			if _, err := fmt.Fprint(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n"); err != nil {
 				// Client disconnected
 				logger.L().Info("openai messages stream: client disconnected during keepalive",

@@ -6638,6 +6638,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		return nil, nil, "", err
 	}
 	observeAnthropicResponseModel(c, body) // V03-R11 审计：只读观测
+	if !gjson.ValidBytes(body) {
+		return nil, nil, "", s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, true)
+	}
 
 	usage := parseClaudeUsageFromResponseBody(body)
 
@@ -9210,6 +9213,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	observeAnthropicResponseModel(c, body) // V03-R11 审计：只读观测
 
 	// 解析usage
+	if !gjson.ValidBytes(body) {
+		return nil, nil, s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, false)
+	}
 	var response struct {
 		Usage ClaudeUsage `json:"usage"`
 	}
@@ -9270,6 +9276,55 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	c.Data(resp.StatusCode, contentType, body)
 
 	return &response.Usage, append([]byte(nil), body...), nil
+}
+
+// handleNonStreamingNonJSONFailover turns a 2xx non-streaming non-JSON response
+// into a typed 502 failover error after executing the unified upstream error
+// policy, preserving body/headers and writing nothing to the client.
+func (s *GatewayService) handleNonStreamingNonJSONFailover(
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	passthrough bool,
+) error {
+	const message = "Upstream returned an invalid non-streaming response"
+	if s.rateLimitService != nil && account != nil {
+		s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusBadGateway, resp.Header, body)
+	}
+	upstreamDetail := ""
+	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+		if maxBytes <= 0 {
+			maxBytes = 2048
+		}
+		upstreamDetail = truncateString(string(body), maxBytes)
+	}
+	var platform string
+	var accountID int64
+	var accountName string
+	if account != nil {
+		platform = account.Platform
+		accountID = account.ID
+		accountName = account.Name
+	}
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		Platform:           platform,
+		AccountID:          accountID,
+		AccountName:        accountName,
+		UpstreamStatusCode: http.StatusBadGateway,
+		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		Passthrough:        passthrough,
+		Kind:               "failover",
+		Message:            message,
+		Detail:             upstreamDetail,
+	})
+	return &UpstreamFailoverError{
+		StatusCode:      http.StatusBadGateway,
+		ResponseBody:    append([]byte(nil), body...),
+		ResponseHeaders: resp.Header.Clone(),
+	}
 }
 
 // replaceModelInResponseBody 替换响应体中的model字段
