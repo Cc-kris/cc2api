@@ -1160,6 +1160,8 @@
                           ? 'https://open.bigmodel.cn/api/paas'
                           : form.platform === 'deepseek'
                             ? 'https://api.deepseek.com'
+                            : form.platform === 'ollama'
+                              ? 'https://ollama.com'
                       : 'https://api.anthropic.com'
             "
           />
@@ -3708,6 +3710,8 @@ const defaultAPIKeyBaseURL = (platform: AccountPlatform): string => {
       return 'https://open.bigmodel.cn/api/paas'
     case 'deepseek':
       return 'https://api.deepseek.com'
+    case 'ollama':
+      return 'https://ollama.com'
     default:
       return 'https://api.anthropic.com'
   }
@@ -4052,6 +4056,10 @@ const isOAuthFlow = computed(() => {
   if (form.platform === 'anthropic' && accountCategory.value === 'bedrock') {
     return false
   }
+  // Ollama Cloud 仅支持 API Key，不能进入 OAuth 流程
+  if (form.platform === 'ollama') {
+    return false
+  }
   return accountCategory.value === 'oauth-based'
 })
 
@@ -4130,7 +4138,7 @@ watch(
 watch(
   [accountCategory, addMethod, antigravityAccountType, () => form.platform],
   ([category, method, agType]) => {
-    if (form.platform === 'seedace') {
+    if (form.platform === 'seedace' || form.platform === 'ollama') {
       form.type = 'apikey'
       return
     }
@@ -4177,7 +4185,7 @@ watch(
       antigravityWhitelistModels.value = []
       accountCategory.value = 'oauth-based'
       antigravityAccountType.value = 'oauth'
-    } else if (newPlatform === 'seedace') {
+    } else if (newPlatform === 'seedace' || newPlatform === 'ollama') {
       accountCategory.value = 'apikey'
       addMethod.value = 'oauth'
       allowOverages.value = false
@@ -4901,7 +4909,7 @@ const handleSubmit = async () => {
 
   // 平台切换与提交可能发生在同一个事件循环内，显式锁定国产上游为 API Key，
   // 避免提交 payload 仍带有上一个平台遗留的 OAuth 类型。
-  if (isDomesticOpenAICompatiblePlatform(form.platform)) {
+  if (form.platform === 'seedace' || form.platform === 'ollama' || isDomesticOpenAICompatiblePlatform(form.platform)) {
     accountCategory.value = 'apikey'
     form.type = 'apikey'
   }
