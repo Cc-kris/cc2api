@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
@@ -771,6 +772,32 @@ func TestIdempotencyCoordinator_MarkAndMarshalBranches(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Equal(t, "plain failure", err.Error())
+}
+
+func TestIdempotencyCoordinator_TruncatesStoredResponseAtUTF8Boundary(t *testing.T) {
+	const prefix = `{"value":"`
+	const suffix = "...(truncated)"
+	const full = prefix + `é你🙂z"}`
+	for _, tc := range []struct {
+		name string
+		max  int
+		want string
+	}{
+		{"inside two-byte rune", len(prefix) + 1, prefix + suffix},
+		{"exact two-byte boundary", len(prefix) + len("é"), prefix + "é" + suffix},
+		{"inside three-byte rune", len(prefix) + len("é") + 2, prefix + "é" + suffix},
+		{"inside four-byte rune", len(prefix) + len("é你") + 3, prefix + "é你" + suffix},
+		{"exact four-byte boundary", len(prefix) + len("é你🙂"), prefix + "é你🙂" + suffix},
+		{"not truncated at full length", len(full), full},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewIdempotencyCoordinator(newInMemoryIdempotencyRepo(), IdempotencyConfig{MaxStoredResponseLen: tc.max})
+			body, err := c.marshalStoredResponse(map[string]any{"value": "é你🙂z"})
+			require.NoError(t, err)
+			require.True(t, utf8.ValidString(body), "stored response must remain valid UTF-8")
+			require.Equal(t, tc.want, body)
+		})
+	}
 }
 
 func TestIdempotencyCoordinator_HelperBranches(t *testing.T) {

@@ -9,13 +9,9 @@ import {
   type DefaultPlatformQuotasMap,
 } from "@/api/admin/settings";
 
-/** 全 null 的全平台 map，用于断言归一化默认值 */
-const allNullQuotas: DefaultPlatformQuotasMap = {
-  anthropic: { daily: null, weekly: null, monthly: null },
-  openai:    { daily: null, weekly: null, monthly: null },
-  gemini:    { daily: null, weekly: null, monthly: null },
-  antigravity: { daily: null, weekly: null, monthly: null },
-  seedace: { daily: null, weekly: null, monthly: null },
+/** 全 null 的全平台 map，用于断言归一化默认值（由清单派生，新增平台自动纳入） */
+function allNullQuotasFor(): DefaultPlatformQuotasMap {
+  return normalizePlatformQuotasMap()
 }
 
 describe("admin settings auth source defaults helpers", () => {
@@ -43,7 +39,7 @@ describe("admin settings auth source defaults helpers", () => {
       subscriptions: [{ group_id: 1, validity_days: 30 }],
       grant_on_signup: false,
       grant_on_first_bind: true,
-      platform_quotas: allNullQuotas,
+      platform_quotas: allNullQuotasFor(),
     });
     expect(state.linuxdo).toEqual({
       balance: 6,
@@ -51,7 +47,7 @@ describe("admin settings auth source defaults helpers", () => {
       subscriptions: [{ group_id: 2, validity_days: 60 }],
       grant_on_signup: true,
       grant_on_first_bind: false,
-      platform_quotas: allNullQuotas,
+      platform_quotas: allNullQuotasFor(),
     });
     expect(state.oidc).toEqual({
       balance: 0,
@@ -59,7 +55,7 @@ describe("admin settings auth source defaults helpers", () => {
       subscriptions: [],
       grant_on_signup: false,
       grant_on_first_bind: false,
-      platform_quotas: allNullQuotas,
+      platform_quotas: allNullQuotasFor(),
     });
     expect(state.wechat).toEqual({
       balance: 0,
@@ -67,7 +63,7 @@ describe("admin settings auth source defaults helpers", () => {
       subscriptions: [],
       grant_on_signup: false,
       grant_on_first_bind: false,
-      platform_quotas: allNullQuotas,
+      platform_quotas: allNullQuotasFor(),
     });
   });
 
@@ -188,13 +184,13 @@ describe("admin settings auth source defaults helpers", () => {
       auth_source_default_wechat_grant_on_signup: false,
       auth_source_default_wechat_grant_on_first_bind: false,
       // 嵌套 platform_quotas 字段
-      auth_source_default_email_platform_quotas: allNullQuotas,
-      auth_source_default_linuxdo_platform_quotas: allNullQuotas,
-      auth_source_default_oidc_platform_quotas: allNullQuotas,
-      auth_source_default_wechat_platform_quotas: allNullQuotas,
-      auth_source_default_github_platform_quotas: allNullQuotas,
-      auth_source_default_google_platform_quotas: allNullQuotas,
-      auth_source_default_dingtalk_platform_quotas: allNullQuotas,
+      auth_source_default_email_platform_quotas: allNullQuotasFor(),
+      auth_source_default_linuxdo_platform_quotas: allNullQuotasFor(),
+      auth_source_default_oidc_platform_quotas: allNullQuotasFor(),
+      auth_source_default_wechat_platform_quotas: allNullQuotasFor(),
+      auth_source_default_github_platform_quotas: allNullQuotasFor(),
+      auth_source_default_google_platform_quotas: allNullQuotasFor(),
+      auth_source_default_dingtalk_platform_quotas: allNullQuotasFor(),
     });
   });
 
@@ -238,11 +234,16 @@ describe("normalizePlatformQuotasMap", () => {
     expect(result.gemini).toEqual({ daily: null, weekly: null, monthly: null });
     expect(result.antigravity).toEqual({ daily: null, weekly: null, monthly: null });
     expect(result.seedace).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(result.grok).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(result.kimi).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(result.zhipu).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(result.deepseek).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(result).not.toHaveProperty('ollama');
   });
 
   it("无参数时返回全平台全 null", () => {
     const result = normalizePlatformQuotasMap();
-    expect(Object.keys(result)).toHaveLength(5);
+    expect(Object.keys(result)).toHaveLength(9);
     for (const v of Object.values(result)) {
       expect(v).toEqual({ daily: null, weekly: null, monthly: null });
     }
@@ -290,7 +291,7 @@ describe("sanitizePlatformQuotasMap", () => {
 
   it("缺失平台填充为全 null", () => {
     const result = sanitizePlatformQuotasMap({});
-    expect(Object.keys(result)).toHaveLength(5);
+    expect(Object.keys(result)).toHaveLength(9);
     for (const v of Object.values(result)) {
       expect(v).toEqual({ daily: null, weekly: null, monthly: null });
     }

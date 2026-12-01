@@ -47,9 +47,7 @@ func parseResponsesFailedSSE(t *testing.T, body string) (map[string]any, map[str
 	require.NoError(t, json.Unmarshal([]byte(jsonStr), &parsed), "data must be valid JSON: %s", jsonStr)
 
 	assert.Equal(t, "response.failed", parsed["type"])
-	// 故意不发 sequence_number，避免与后续真实事件的序号冲突。
-	_, hasSeq := parsed["sequence_number"]
-	assert.False(t, hasSeq, "synthetic event must not emit sequence_number")
+	assert.Equal(t, float64(0), parsed["sequence_number"], "unknown sequence must be emitted as numeric zero")
 
 	resp, ok := parsed["response"].(map[string]any)
 	require.True(t, ok, "response object missing")
@@ -60,6 +58,24 @@ func parseResponsesFailedSSE(t *testing.T, body string) (map[string]any, map[str
 	require.True(t, ok, "error object missing")
 
 	return resp, errObj
+}
+
+func TestCodexImageContinuationCompletedSSE_SequenceNumberZero(t *testing.T) {
+	c, w := newGinContextForEndpoint(t, EndpointResponses)
+	writeCodexImageContinuationCompleted(c, true)
+
+	require.True(t, w.Flushed)
+	frame := w.Body.String()
+	require.True(t, strings.HasPrefix(frame, "event: response.completed\ndata: "))
+	require.True(t, strings.HasSuffix(frame, "\n\n"))
+	var event struct {
+		Type           string `json:"type"`
+		SequenceNumber *int   `json:"sequence_number"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(frame, "event: response.completed\ndata: ")), &event))
+	require.Equal(t, "response.completed", event.Type)
+	require.NotNil(t, event.SequenceNumber)
+	require.Zero(t, *event.SequenceNumber)
 }
 
 // OpenAI handler: /v1/responses streaming, after stream started, must emit response.failed.
@@ -227,6 +243,22 @@ func TestOpenAIHandleStreamingAwareError_BareResponsesRouteEmitsResponseFailed(t
 }
 
 // Synthesized response.failed id falls back to uuid when no request_id is present.
+// issue #5601：严格的 Responses 客户端把 created_at 当必填字段，缺失即
+// `missing field 'created_at'`。合成的终止事件若解析不了，本文件存在的意义
+// （给客户端一个可识别的终止事件而不是盲重连）就落空了。
+func TestOpenAIHandleStreamingAwareError_ResponsesStreamingCarriesCreatedAt(t *testing.T) {
+	c, w := newGinContextForEndpoint(t, EndpointResponses)
+	h := &OpenAIGatewayHandler{}
+	h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "boom", true)
+
+	resp, _ := parseResponsesFailedSSE(t, w.Body.String())
+	raw, ok := resp["created_at"]
+	assert.True(t, ok, "response.failed 必须带 created_at")
+	createdAt, ok := raw.(float64)
+	assert.True(t, ok, "created_at 必须是数字，得到 %T", raw)
+	assert.Greater(t, int64(createdAt), int64(0), "created_at 必须是有效的 unix 时间戳")
+}
+
 func TestSynthesizeResponseID_FallbackUUID(t *testing.T) {
 	c, _ := newGinContextForEndpoint(t, EndpointResponses)
 	id := synthesizeResponseID(c)

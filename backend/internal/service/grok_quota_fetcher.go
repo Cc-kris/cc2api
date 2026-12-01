@@ -31,9 +31,25 @@ func (f *GrokQuotaFetcher) BuildUsageInfo(account *Account) *UsageInfo {
 		return usage
 	}
 
+	// Older accounts may still carry a spending-limit reauthorization marker.
+	if accountGrokNeedsReauth(account) {
+		usage.NeedsReauth = true
+		usage.ErrorCode = "spending_limit"
+	}
+
 	billing, _ := grokBillingSnapshotFromExtra(account.Extra)
 	snapshot, err := grokQuotaSnapshotFromExtra(account.Extra)
-	activeProbeClearsForbidden := newerSuccessfulGrokActiveProbeClearsBillingForbidden(billing, snapshot)
+	state, ordered := grokQuotaObservationFromExtra(account.Extra)
+	if ordered {
+		// Passive headers can convey a denial, but never successful recovery.
+		if denial := grokQuotaDenial(snapshot); denial != "" && snapshot.ObservationSource != "active_probe" {
+			if observedAt, ok := grokQuotaObservationTime(snapshot); ok {
+				state.recordDenial(observedAt, denial)
+			}
+		}
+		defer state.applyUsage(usage)
+	}
+	activeProbeClearsForbidden := !ordered && newerSuccessfulGrokActiveProbeClearsBillingForbidden(billing, snapshot)
 	if billing != nil {
 		usage.GrokBilling = billing
 		if billing.Plan != "" {
@@ -63,7 +79,7 @@ func (f *GrokQuotaFetcher) BuildUsageInfo(account *Account) *UsageInfo {
 
 	if err != nil || snapshot == nil {
 		applyGrokCredentialUsageFallback(usage, account)
-		if billing == nil {
+		if billing == nil && usage.ErrorCode == "" {
 			usage.ErrorCode = "quota_unknown"
 			usage.Error = "Grok quota is unknown until billing is probed or an upstream response includes xAI rate-limit headers"
 		}
@@ -104,8 +120,12 @@ func (f *GrokQuotaFetcher) BuildUsageInfo(account *Account) *UsageInfo {
 		}
 	} else if billing == nil {
 		usage.GrokQuotaSnapshotState = "no_headers"
-		usage.ErrorCode = "quota_unknown"
-		usage.Error = "No xAI quota headers observed on the latest Grok probe"
+		// A spending-limit reauth marker outranks "quota unknown": the account
+		// needs the reauthorize entry point, not another probe.
+		if !usage.NeedsReauth {
+			usage.ErrorCode = "quota_unknown"
+			usage.Error = "No xAI quota headers observed on the latest Grok probe"
+		}
 	}
 
 	if usage.ErrorCode == "" {
@@ -157,6 +177,14 @@ func firstGrokObservationTime(values ...string) (time.Time, bool) {
 
 func applyGrokCredentialUsageFallback(usage *UsageInfo, account *Account) {
 	if usage == nil || account == nil {
+		return
+	}
+	// The OAuth access token is the authoritative tier signal when present.
+	// Decode only the payload claim; authentication and signature validation
+	// remain the responsibility of the OAuth provider.
+	if jwtTier := xai.SubscriptionTierFromJWT(account.GetCredential("access_token")); jwtTier != "" {
+		usage.SubscriptionTier = jwtTier
+		usage.SubscriptionTierRaw = jwtTier
 		return
 	}
 	if usage.SubscriptionTier == "" {

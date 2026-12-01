@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -42,7 +41,7 @@ func TestEasyPayRefundNormalizesAPIBaseAndSendsOutTradeNoOnly(t *testing.T) {
 	var gotPath string
 	var gotQuery url.Values
 	var gotForm url.Values
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotQuery = r.URL.Query()
 		if err := r.ParseForm(); err != nil {
@@ -54,7 +53,7 @@ func TestEasyPayRefundNormalizesAPIBaseAndSendsOutTradeNoOnly(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := newTestEasyPay(t, server.URL+"/mapi.php")
+	provider := newTestEasyPayServer(t, server, server.URL+"/mapi.php")
 	resp, err := provider.Refund(context.Background(), payment.RefundRequest{
 		TradeNo: "trade-123",
 		OrderID: "out-456",
@@ -91,7 +90,7 @@ func TestEasyPayRefundRetriesWithTradeNoWhenOutTradeNoNotFound(t *testing.T) {
 	t.Parallel()
 
 	var gotForms []url.Values
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api.php" {
 			t.Errorf("refund path = %q, want /api.php", r.URL.Path)
 		}
@@ -111,7 +110,7 @@ func TestEasyPayRefundRetriesWithTradeNoWhenOutTradeNoNotFound(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := newTestEasyPay(t, server.URL+"/mapi.php")
+	provider := newTestEasyPayServer(t, server, server.URL+"/mapi.php")
 	resp, err := provider.Refund(context.Background(), payment.RefundRequest{
 		TradeNo: "trade-123",
 		OrderID: "out-456",
@@ -158,13 +157,13 @@ func TestEasyPayRefundResponseErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(tt.statusCode)
 				_, _ = w.Write([]byte(tt.body))
 			}))
 			defer server.Close()
 
-			provider := newTestEasyPay(t, server.URL)
+			provider := newTestEasyPayServer(t, server, server.URL)
 			_, err := provider.Refund(context.Background(), payment.RefundRequest{
 				OrderID: "out-456",
 				Amount:  "1.50",
@@ -201,7 +200,7 @@ func TestEasyPayQueryOrderUsesGET(t *testing.T) {
 	var gotMethod string
 	var gotPath string
 	var gotQuery url.Values
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		gotQuery = r.URL.Query()
@@ -210,7 +209,7 @@ func TestEasyPayQueryOrderUsesGET(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := newTestEasyPay(t, server.URL+"/submit.php")
+	provider := newTestEasyPayServer(t, server, server.URL+"/submit.php")
 	resp, err := provider.QueryOrder(context.Background(), "out-456")
 	if err != nil {
 		t.Fatalf("QueryOrder returned error: %v", err)
@@ -240,7 +239,7 @@ func TestEasyPayCreatePaymentStripsReturnURLQuery(t *testing.T) {
 	t.Parallel()
 
 	var gotForm url.Values
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			t.Errorf("ParseForm: %v", err)
 		}
@@ -250,7 +249,7 @@ func TestEasyPayCreatePaymentStripsReturnURLQuery(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := newTestEasyPay(t, server.URL+"/mapi.php")
+	provider := newTestEasyPayServer(t, server, server.URL+"/mapi.php")
 	_, err := provider.CreatePayment(context.Background(), payment.CreatePaymentRequest{
 		OrderID:     "out-456",
 		Amount:      "10.00",

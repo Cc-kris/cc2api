@@ -2,7 +2,6 @@ package admin
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -87,6 +86,7 @@ func (h *GrokOAuthHandler) ExchangeCode(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	c.Header("Cache-Control", "no-store")
 	response.Success(c, tokenInfo)
 }
 
@@ -112,18 +112,12 @@ func (h *GrokOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	var proxyURL string
-	if req.ProxyID != nil {
-		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
-	}
-	tokenInfo, err := h.grokOAuthService.RefreshToken(c.Request.Context(), refreshToken, proxyURL, req.ClientID)
+	tokenInfo, err := h.grokOAuthService.RefreshTokenWithProxy(c.Request.Context(), refreshToken, req.ProxyID, req.ClientID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
+	c.Header("Cache-Control", "no-store")
 	response.Success(c, tokenInfo)
 }
 
@@ -314,6 +308,25 @@ func (h *GrokOAuthHandler) CreateAccountsFromSSO(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	req.Credentials = service.SanitizeStoredCredentials(req.Credentials)
+	req.Extra = service.SanitizeStoredCredentials(req.Extra)
+	if err := service.NormalizeHeaderOverrideCredentials(req.Credentials); err != nil {
+		response.BadRequest(c, "Invalid header overrides")
+		return
+	}
+	if baseURL, present := req.Credentials["base_url"]; present && baseURL != nil {
+		value, ok := baseURL.(string)
+		if !ok {
+			response.BadRequest(c, "Invalid Grok upstream base URL")
+			return
+		}
+		if strings.TrimSpace(value) != "" {
+			if _, err := xai.ValidateBaseURL(value); err != nil {
+				response.BadRequest(c, "Invalid Grok upstream base URL")
+				return
+			}
+		}
+	}
 	tokens := normalizeSSOImportTokens(req.SSOTokens, req.SSOToken)
 	if len(tokens) == 0 {
 		response.BadRequest(c, "sso_tokens is required")
@@ -369,11 +382,11 @@ func (h *GrokOAuthHandler) CreateAccountsFromSSO(c *gin.Context) {
 func (h *GrokOAuthHandler) safeCreateAccountFromSSOToken(ctx context.Context, req GrokSSOToOAuthRequest, token string, index, total int) (result grokSSOImportWorkerResult) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.Error("grok_sso_import_worker_panic", "index", index, "recover", recovered)
+			slog.Error("grok_sso_import_worker_panic", "index", index)
 			result = grokSSOImportWorkerResult{
 				item: GrokSSOToOAuthItemResult{
 					Index: index,
-					Error: fmt.Sprintf("internal worker panic: %v", recovered),
+					Error: "internal worker panic",
 				},
 			}
 		}
@@ -423,12 +436,34 @@ func (h *GrokOAuthHandler) createAccountFromSSOToken(ctx context.Context, req Gr
 	}
 }
 
-// grokSSOImportCredentials 合并 SSO 兑换出的凭据与导入请求携带的运营侧配置。
-// token 字段以 BuildAccountCredentials 为准（请求不可覆盖）；但 base_url 是运营侧
-// 配置且 Build 恒写官方地址，会吞掉导入时指定的自定义转发地址——与
-// RefreshAccountToken 的保留逻辑对齐，请求显式提供时以请求为准。
+// grokSSOImportCredentials combines issued credentials with allowed operator
+// settings. An explicit operator base URL takes precedence over the built-in URL.
 func grokSSOImportCredentials(built map[string]any, reqCredentials map[string]any) map[string]any {
-	credentials := service.MergeCredentials(cloneGrokSSOMap(reqCredentials), built)
+	operator := make(map[string]any)
+	for _, key := range []string{"model_mapping", "header_override_enabled", "header_override", "header_overrides", "custom_headers"} {
+		if value, ok := reqCredentials[key]; ok {
+			operator[key] = cloneGrokSSOValue(value)
+		}
+	}
+	// The local creation form also sends scheduling rules. Persist only the
+	// fields consumed by the scheduler, rather than raw rule objects.
+	if enabled, ok := reqCredentials["temp_unschedulable_enabled"].(bool); ok {
+		operator["temp_unschedulable_enabled"] = enabled
+		if enabled {
+			account := service.Account{Credentials: reqCredentials}
+			var rules []any
+			for _, rule := range account.GetTempUnschedulableRules() {
+				rules = append(rules, map[string]any{
+					"error_code": rule.ErrorCode, "keywords": rule.Keywords,
+					"duration_minutes": rule.DurationMinutes, "description": rule.Description, "scope": rule.Scope,
+				})
+			}
+			if len(rules) != 0 {
+				operator["temp_unschedulable_rules"] = rules
+			}
+		}
+	}
+	credentials := service.MergeCredentials(operator, built)
 	if reqBaseURL, ok := reqCredentials["base_url"].(string); ok && strings.TrimSpace(reqBaseURL) != "" {
 		credentials["base_url"] = strings.TrimSpace(reqBaseURL)
 	}
@@ -533,7 +568,7 @@ func (h *GrokOAuthHandler) QueryQuota(c *gin.Context) {
 		response.BadRequest(c, "grok quota service is not enabled")
 		return
 	}
-	result, err := h.quotaService.QueryQuota(c.Request.Context(), accountID)
+	result, err := h.quotaService.QueryQuotaReadOnly(c.Request.Context(), accountID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -557,6 +592,12 @@ func (h *GrokOAuthHandler) ResetQuota(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
+}
+
+// Capabilities exposes no password authorization route, even if the caller
+// explicitly checks for one. The UI does not render such an option.
+func (h *GrokOAuthHandler) Capabilities(c *gin.Context) {
+	response.Success(c, gin.H{"password_enabled": false})
 }
 
 func (h *GrokOAuthHandler) RuntimeSanity(c *gin.Context) {

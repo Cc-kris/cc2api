@@ -50,4 +50,21 @@ describe('Grok account locale keys', () => {
     expect(grokCustomBaseUrl.presets.official).toEqual(expect.any(String))
   })
 
+  it.each([['zh', zh], ['en', en]])('translates the shared Grok authorization form in %s', (_name, locale) => {
+    const oauth = locale.admin.accounts.oauth.grok
+    for (const key of [
+      'title', 'accountLabel', 'followSteps', 'step1GenerateUrl', 'generateAuthUrl', 'step2OpenUrl',
+      'openUrlDesc', 'importantNotice', 'step3EnterCode', 'authCodeDesc', 'authCode',
+      'authCodePlaceholder', 'authCodeHint', 'refreshTokenAuth', 'refreshTokenDesc',
+      'refreshTokenPlaceholder', 'validating', 'validateAndCreate', 'pleaseEnterRefreshToken',
+      'failedToGenerateUrl', 'missingExchangeParams', 'failedToExchangeCode', 'failedToValidateRT',
+      'ssoCookieAuth', 'ssoCookieDesc', 'ssoCookieLabel', 'ssoCookiePlaceholder', 'ssoCookieHint',
+      'convertingSSO', 'convertSSOAndCreate', 'failedToConvertSSO'
+    ] as const) {
+      expect(oauth[key].trim()).not.toBe('')
+    }
+    expect(oauth.authCodePlaceholder).toContain('state')
+    expect(oauth.errors.GROK_OAUTH_INVALID_STATE.trim()).not.toBe('')
+    expect(Object.keys(en.admin.accounts.oauth.grok).sort()).toEqual(Object.keys(zh.admin.accounts.oauth.grok).sort())
+  })
 })

@@ -8,6 +8,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -34,6 +35,7 @@ func newGatewayRoutesTestRouterForPlatform(platform string) *gin.Engine {
 				GroupID: &groupID,
 				Group:   &service.Group{Platform: platform},
 			})
+			c.Set(string(servermiddleware.ContextKeyUser), servermiddleware.AuthSubject{UserID: 1})
 			c.Next()
 		}),
 		nil,
@@ -44,6 +46,62 @@ func newGatewayRoutesTestRouterForPlatform(platform string) *gin.Engine {
 	)
 
 	return router
+}
+
+func TestGatewayRoutesSeedaceUsesVideoOnly(t *testing.T) {
+	router := newGatewayRoutesTestRouterForPlatform(service.PlatformSeedace)
+	for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+		// The generic gateway validates the request body. The empty OpenAI handler
+		// would instead return Service Unavailable for missing dependencies.
+		require.Equal(t, http.StatusBadRequest, w.Code, path)
+		require.Contains(t, w.Body.String(), "Request body is empty", path)
+	}
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/video/generations", nil))
+	// No video service is configured here, but the Seedace handler is reached.
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Contains(t, w.Body.String(), "Seedace video service is unavailable")
+}
+
+func TestGatewayRoutesGrokStandaloneSearch(t *testing.T) {
+	for _, platform := range []string{service.PlatformGrok, service.PlatformOpenAI, service.PlatformSeedace} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		for _, path := range []string{"/v1/x_search", "/v1/web_search", "/x_search"} {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(w, req)
+			if platform == service.PlatformGrok {
+				require.Equal(t, http.StatusBadRequest, w.Code, path)
+				require.Contains(t, w.Body.String(), "query is required")
+			} else {
+				require.Equal(t, http.StatusNotFound, w.Code, path)
+			}
+		}
+	}
+}
+
+func TestAdminLegacyXSearchPriceRoutesAreRemoved(t *testing.T) {
+	router := gin.New()
+	registerSettingsRoutes(router.Group("/api/v1/admin"), &handler.Handlers{
+		Admin: &handler.AdminHandlers{Setting: &admin.SettingHandler{}},
+	})
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(method, "/api/v1/admin/settings/x-search-price", nil))
+		require.Equal(t, http.StatusNotFound, w.Code)
+	}
+}
+
+func TestGatewayRoutesOpenAICountTokensUsesMessagesDispatchGuard(t *testing.T) {
+	router := newGatewayRoutesTestRouterForPlatform(service.PlatformOpenAI)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil))
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "This group does not allow /v1/messages dispatch")
 }
 
 func TestGatewayRoutesGrokCountTokensEstimatesLocally(t *testing.T) {
@@ -76,6 +134,70 @@ func TestGatewayRoutesOpenAIResponsesCompactPathIsRegistered(t *testing.T) {
 	}
 }
 
+// TestGatewayRoutesResponsesSubpathRejectsNonConformingSubpaths 端到端锁定不变式：
+// /responses/*subpath 的子路径会被转发到上游同名端点之后，因此不合规的子路径必须
+// 在入口就被拒绝，不得进入调度与转发流程。三个入口（/v1、裸 /responses、
+// Codex 直连 /backend-api/codex）行为一致。
+func TestGatewayRoutesResponsesSubpathRejectsNonConformingSubpaths(t *testing.T) {
+	router := newGatewayRoutesTestRouter()
+
+	longSegment := strings.Repeat("a", 129)
+	deepSuffix := strings.Repeat("/a", 9)
+	subpaths := []string{
+		"/../../x/y",
+		"/..%2f..%2fx/y",
+		"/%2e%2e/%2e%2e/x",
+		"/%2e%2e%2fx",
+		`/..\..\x`,
+		"/%3fa=b",
+		"/x%23frag",
+		"/compact%2f..",
+		"/x%2f..%2fy",
+		"/%00x",
+		"//double",
+		"/compact//detail",
+		"/" + longSegment,
+		deepSuffix,
+		// 不合规片段放在后面那个 /responses 之前：只看最后一个 /responses 之后的后缀会漏掉这些。
+		"/%2e%2e/responses/compact",
+		"/x%0d%0a/responses/compact",
+		"/%2e%2e/responses/resp_x/cancel",
+		"//responses/compact",
+	}
+	for _, prefix := range []string{"/v1/responses", "/responses", "/backend-api/codex/responses"} {
+		for _, subpath := range subpaths {
+			path := prefix + subpath
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-5"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusNotFound, w.Code, "path=%s must be rejected at the edge", path)
+			require.Contains(t, w.Body.String(), "not_found_error", "path=%s", path)
+			require.Contains(t, w.Body.String(), "Unsupported responses subpath", "path=%s", path)
+		}
+	}
+}
+
+// TestGatewayRoutesResponsesSubpathAllowsConformingSubpaths 锁定正向行为：
+// compact、compact/detail、{id}/cancel 不被守卫拦截。
+func TestGatewayRoutesResponsesSubpathAllowsConformingSubpaths(t *testing.T) {
+	router := newGatewayRoutesTestRouter()
+
+	for _, prefix := range []string{"/v1/responses", "/responses", "/backend-api/codex/responses"} {
+		// 业务层看到的是解码后的 URL.Path，编码后的 `/` 解码成合规的多段路径时照常放行。
+		for _, subpath := range []string{"/compact", "/compact/detail", "/compact%2fdetail", "/resp_abc123/cancel", "/" + strings.Repeat("a", 128), strings.Repeat("/a", 8)} {
+			path := prefix + subpath
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-5"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+
+			router.ServeHTTP(w, req)
+			require.NotContains(t, w.Body.String(), "Unsupported responses subpath", "path=%s must pass the guard", path)
+		}
+	}
+}
+
 func TestGatewayRoutesOpenAIImagesPathsAreRegistered(t *testing.T) {
 	router := newGatewayRoutesTestRouter()
 
@@ -94,6 +216,53 @@ func TestGatewayRoutesOpenAIImagesPathsAreRegistered(t *testing.T) {
 	}
 }
 
+func TestGatewayRoutesOpenAIVideoCreationPathsAreRegistered(t *testing.T) {
+	router := newGatewayRoutesTestRouterForPlatform(service.PlatformOpenAI)
+	routes := router.Routes()
+	registered := make(map[string]bool, len(routes))
+	for _, route := range routes {
+		registered[route.Method+" "+route.Path] = true
+	}
+
+	require.True(t, registered[http.MethodPost+" /v1/videos"])
+	require.True(t, registered[http.MethodPost+" /videos"])
+
+	// 别名必须落到 videoGenerationHandler，而不是 gin 默认 404：
+	// 非 Grok 分组会得到平台不支持的业务错误体，据此区分路由是否命中。
+	for _, path := range []string{"/v1/videos", "/videos"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"MiniMax-H3","prompt":"a cat"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNotFound, w.Code, "path=%s", path)
+		require.Contains(t, w.Body.String(), "Videos API is not supported for this platform", "path=%s should hit videoGenerationHandler", path)
+	}
+}
+
+func TestGatewayRoutesGrokVideoLookupAliases(t *testing.T) {
+	grok := newGatewayRoutesTestRouterForPlatform(service.PlatformGrok)
+	openAI := newGatewayRoutesTestRouterForPlatform(service.PlatformOpenAI)
+	for _, path := range []string{
+		"/v1/videos/task-1",
+		"/v1/videos/task-1/content",
+		"/v1/videos/generations/task-1",
+		"/v1/videos/edits/task-1/content",
+	} {
+		t.Run(path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			openAI.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusNotFound, w.Code)
+			require.Contains(t, w.Body.String(), "Videos API is not supported for this platform")
+
+			w = httptest.NewRecorder()
+			grok.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			// The empty Grok handler reaches its dependency check without any upstream request.
+			require.Equal(t, http.StatusServiceUnavailable, w.Code)
+		})
+	}
+}
+
 func TestGatewayRoutesCodexModelsPathsAreRegistered(t *testing.T) {
 	router := newGatewayRoutesTestRouter()
 	routes := router.Routes()
@@ -104,4 +273,43 @@ func TestGatewayRoutesCodexModelsPathsAreRegistered(t *testing.T) {
 
 	require.True(t, registered[http.MethodGet+" /v1/models"])
 	require.True(t, registered[http.MethodGet+" /backend-api/codex/models"])
+}
+
+func TestGatewayRoutesRootModelRetrieveIsRegistered(t *testing.T) {
+	router := newGatewayRoutesTestRouter()
+	registered := make(map[string]bool)
+	for _, route := range router.Routes() {
+		registered[route.Method+" "+route.Path] = true
+	}
+
+	require.True(t, registered[http.MethodGet+" /v1/models/:model"])
+	require.True(t, registered[http.MethodGet+" /models/:model"])
+}
+
+func TestGatewayRoutesRootModelRetrieveRejectsUnauthenticatedLikeV1(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	RegisterGatewayRoutes(
+		router,
+		&handler.Handlers{
+			Gateway:       &handler.GatewayHandler{},
+			OpenAIGateway: &handler.OpenAIGatewayHandler{},
+		},
+		servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "authentication_error"}})
+		}),
+		nil,
+		nil,
+		nil,
+		nil,
+		&config.Config{Gateway: config.GatewayConfig{MaxBodySize: config.DefaultMaxRequestBodySize}},
+	)
+
+	for _, path := range []string{"/v1/models/gpt-4o", "/models/gpt-4o"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusUnauthorized, w.Code, path)
+		require.Empty(t, w.Header().Get("ETag"), path)
+		require.Contains(t, w.Body.String(), "authentication_error", path)
+	}
 }

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -18,7 +20,6 @@ type requestBodyDiagnostics struct {
 	BytesRead      int64  `json:"bytes_read"`
 	ReadDurationMs int64  `json:"read_duration_ms"`
 	Encoding       string `json:"encoding,omitempty"`
-	Cause          string `json:"cause,omitempty"`
 }
 
 func readRequestBodyWithDiagnostics(c *gin.Context) ([]byte, error) {
@@ -26,7 +27,15 @@ func readRequestBodyWithDiagnostics(c *gin.Context) ([]byte, error) {
 	body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
 		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
+		return body, err
 	}
+	body, err = httputil.NormalizeLenientJSONRequestBody(body, middleware.GatewayRequestBodyLimit(c))
+	if err != nil {
+		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
+		return nil, err
+	}
+	// V03-R11 审计：在任何改写之前记下客户端请求的推理强度（只读）。
+	service.CaptureRequestedReasoningEffort(c, body)
 	return body, err
 }
 
@@ -69,36 +78,19 @@ func setOpsRequestBodyDiagnostics(c *gin.Context, err error, readDuration time.D
 	if c.Request != nil {
 		diagnostics.ContentLength = c.Request.ContentLength
 	}
-	if maxErr, ok := extractMaxBytesError(err); ok && maxErr != nil {
+	// These diagnostics are persisted to Ops. Store error and encoding
+	// categories instead of raw decoder errors or header values.
+	if _, ok := extractMaxBytesError(err); ok {
 		diagnostics.Kind = "too_large"
-		diagnostics.Cause = sanitizeRequestBodyDiagnosticCause(err.Error())
-		c.Set(opsRequestBodyDiagnosticsKey, diagnostics)
-		return
-	}
-	if info, ok := httputil.RequestBodyReadErrorInfo(err); ok && info != nil {
+	} else if info, ok := httputil.RequestBodyReadErrorInfo(err); ok {
 		diagnostics.Kind = string(info.Kind)
 		diagnostics.BytesRead = info.BytesRead
 		diagnostics.ContentLength = info.ContentLength
-		diagnostics.Encoding = strings.TrimSpace(info.Encoding)
-		if info.Err != nil {
-			diagnostics.Cause = sanitizeRequestBodyDiagnosticCause(info.Err.Error())
+		if strings.TrimSpace(info.Encoding) != "" {
+			diagnostics.Encoding = requestContentEncodingCategory(info.Encoding)
 		}
-	} else {
-		diagnostics.Cause = sanitizeRequestBodyDiagnosticCause(err.Error())
 	}
 	c.Set(opsRequestBodyDiagnosticsKey, diagnostics)
-}
-
-func sanitizeRequestBodyDiagnosticCause(cause string) string {
-	cause = strings.TrimSpace(cause)
-	if cause == "" {
-		return ""
-	}
-	const maxLen = 512
-	if len(cause) > maxLen {
-		cause = cause[:maxLen]
-	}
-	return cause
 }
 
 func requestBodyDiagnosticsErrorBody(responseBody string, diagnostics any) string {

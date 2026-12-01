@@ -54,13 +54,52 @@ func TestChannel_IsBedrockCCCompatEnabled_WrongType(t *testing.T) {
 	require.False(t, c.IsBedrockCCCompatEnabled("bedrock"))
 }
 
-func TestChannel_IsBedrockCCCompatEnabled_OldMapFormat(t *testing.T) {
+func TestChannel_IsBedrockCCCompatEnabled_PerPlatformMapEnabledForMatchingPlatform(t *testing.T) {
 	c := &Channel{
 		FeaturesConfig: map[string]any{
-			featureKeyBedrockCCCompat: map[string]any{"bedrock": true},
+			featureKeyBedrockCCCompat: map[string]any{"anthropic": true},
 		},
 	}
-	require.False(t, c.IsBedrockCCCompatEnabled("bedrock"))
+	require.True(t, c.IsBedrockCCCompatEnabled("anthropic"))
+}
+
+func TestChannel_IsBedrockCCCompatEnabled_PerPlatformMapDoesNotLeakToOtherPlatforms(t *testing.T) {
+	c := &Channel{
+		FeaturesConfig: map[string]any{
+			featureKeyBedrockCCCompat: map[string]any{"anthropic": true},
+		},
+	}
+	require.False(t, c.IsBedrockCCCompatEnabled("openai"))
+	require.False(t, c.IsBedrockCCCompatEnabled("gemini"))
+	require.False(t, c.IsBedrockCCCompatEnabled(""))
+}
+
+func TestChannel_IsBedrockCCCompatEnabled_PerPlatformMapFalseValueDisabled(t *testing.T) {
+	c := &Channel{
+		FeaturesConfig: map[string]any{
+			featureKeyBedrockCCCompat: map[string]any{"anthropic": false},
+		},
+	}
+	require.False(t, c.IsBedrockCCCompatEnabled("anthropic"))
+}
+
+func TestChannel_IsBedrockCCCompatEnabled_PerPlatformMapNonBoolValueDisabled(t *testing.T) {
+	c := &Channel{
+		FeaturesConfig: map[string]any{
+			featureKeyBedrockCCCompat: map[string]any{"anthropic": "true"},
+		},
+	}
+	require.False(t, c.IsBedrockCCCompatEnabled("anthropic"))
+}
+
+func TestChannel_IsBedrockCCCompatEnabled_LegacyBoolStillAppliesToAnyPlatform(t *testing.T) {
+	c := &Channel{
+		FeaturesConfig: map[string]any{
+			featureKeyBedrockCCCompat: true,
+		},
+	}
+	require.True(t, c.IsBedrockCCCompatEnabled("anthropic"))
+	require.True(t, c.IsBedrockCCCompatEnabled("openai"))
 }
 
 func TestChannel_IsBedrockCCCompatEnabled_MissingKey(t *testing.T) {

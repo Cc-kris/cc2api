@@ -16,7 +16,12 @@
         {{ t('admin.users.platformQuota.subtitle', { email: user.email }) }}
       </p>
       <div v-if="loading" class="py-10 text-center text-gray-500">{{ t('common.loading') }}</div>
-      <div v-else class="overflow-x-auto">
+      <div v-if="loadFailed" class="flex flex-wrap items-center gap-2">
+        <p role="alert" class="text-sm text-amber-700 dark:text-amber-200">{{ t('admin.users.platformQuota.loadFailed') }}</p>
+        <button type="button" class="btn btn-secondary text-sm" @click="load">{{ t('admin.users.platformQuota.retryLoad') }}</button>
+      </div>
+      <fieldset v-if="!loading" :disabled="loadFailed" class="min-w-0 overflow-x-auto">
+        <legend class="sr-only">{{ t('admin.users.platformQuota.title') }}</legend>
         <table class="min-w-full text-sm">
           <thead>
             <tr class="border-b border-gray-200 text-gray-700 dark:border-dark-700 dark:text-gray-300">
@@ -29,7 +34,7 @@
           </thead>
           <tbody>
             <tr v-for="row in quotas" :key="row.platform" class="border-b border-gray-100 dark:border-dark-800">
-              <td class="px-3 py-2 font-mono text-gray-900 dark:text-white">{{ row.platform }}</td>
+              <td class="px-3 py-2 font-mono text-gray-900 dark:text-white">{{ platformLabel(row.platform) }}</td>
               <td class="px-3 py-2">
                 <div class="flex items-center gap-1">
                   <input
@@ -42,9 +47,9 @@
                   />
                   <button
                     type="button"
-                    class="text-xs text-gray-400 hover:text-amber-500 disabled:opacity-50"
-                    :disabled="!!resetting[`${row.platform}.daily`]"
-                    :title="t('admin.users.platformQuota.reset.button')"
+                    class="text-xs text-gray-700 enabled:hover:text-amber-700 disabled:cursor-not-allowed disabled:text-gray-500 dark:text-gray-200 dark:enabled:hover:text-amber-300 dark:disabled:text-gray-400"
+                    :disabled="!!resetting[`${row.platform}.daily`] || !savedConfigured.has(row.platform)"
+                    :title="t(savedConfigured.has(row.platform) ? 'admin.users.platformQuota.reset.button' : 'admin.users.platformQuota.reset.unavailable')"
                     @click="onReset(row.platform, 'daily')"
                   >↻</button>
                 </div>
@@ -61,9 +66,9 @@
                   />
                   <button
                     type="button"
-                    class="text-xs text-gray-400 hover:text-amber-500 disabled:opacity-50"
-                    :disabled="!!resetting[`${row.platform}.weekly`]"
-                    :title="t('admin.users.platformQuota.reset.button')"
+                    class="text-xs text-gray-700 enabled:hover:text-amber-700 disabled:cursor-not-allowed disabled:text-gray-500 dark:text-gray-200 dark:enabled:hover:text-amber-300 dark:disabled:text-gray-400"
+                    :disabled="!!resetting[`${row.platform}.weekly`] || !savedConfigured.has(row.platform)"
+                    :title="t(savedConfigured.has(row.platform) ? 'admin.users.platformQuota.reset.button' : 'admin.users.platformQuota.reset.unavailable')"
                     @click="onReset(row.platform, 'weekly')"
                   >↻</button>
                 </div>
@@ -80,9 +85,9 @@
                   />
                   <button
                     type="button"
-                    class="text-xs text-gray-400 hover:text-amber-500 disabled:opacity-50"
-                    :disabled="!!resetting[`${row.platform}.monthly`]"
-                    :title="t('admin.users.platformQuota.reset.button')"
+                    class="text-xs text-gray-700 enabled:hover:text-amber-700 disabled:cursor-not-allowed disabled:text-gray-500 dark:text-gray-200 dark:enabled:hover:text-amber-300 dark:disabled:text-gray-400"
+                    :disabled="!!resetting[`${row.platform}.monthly`] || !savedConfigured.has(row.platform)"
+                    :title="t(savedConfigured.has(row.platform) ? 'admin.users.platformQuota.reset.button' : 'admin.users.platformQuota.reset.unavailable')"
                     @click="onReset(row.platform, 'monthly')"
                   >↻</button>
                 </div>
@@ -99,14 +104,14 @@
             {{ t('admin.users.platformQuota.clearAll') }}
           </button>
         </div>
-      </div>
+      </fieldset>
     </div>
     <template #footer>
       <div class="flex justify-end gap-3">
         <button type="button" class="btn btn-secondary" @click="$emit('close')">
           {{ t('admin.users.platformQuota.cancel') }}
         </button>
-        <button type="button" class="btn btn-primary" :disabled="submitting || loading" @click="onSave">
+        <button type="button" class="btn btn-primary" :disabled="submitting || loading || loadFailed || !user" @click="onSave">
           {{ submitting ? t('admin.users.platformQuota.saving') : t('admin.users.platformQuota.save') }}
         </button>
       </div>
@@ -119,6 +124,8 @@ import { ref, reactive, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
+import { platformQuotaPlatforms } from '@/api/admin/users'
+import { platformLabel } from '@/constants/platformCatalog'
 import type { AdminUser, PlatformQuotaItem, PlatformQuotaPlatform, PlatformQuotaWindow } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 
@@ -127,8 +134,6 @@ const emit = defineEmits(['close', 'success'])
 
 const { t } = useI18n()
 const appStore = useAppStore()
-
-const PLATFORMS: PlatformQuotaPlatform[] = ['anthropic', 'openai', 'gemini', 'antigravity', 'seedace']
 
 interface QuotaRow {
   platform: PlatformQuotaPlatform
@@ -145,9 +150,22 @@ const hasActiveSubscription = computed(() =>
 )
 
 const loading = ref(false)
+const loadFailed = ref(false)
 const submitting = ref(false)
 const resetting = reactive<Record<string, boolean>>({})
 const quotas = ref<QuotaRow[]>([])
+// 已保存且至少配置了一档限额的平台。只有这些平台在后端有配额记录，重置用量窗口才有对象。
+const savedConfigured = ref<Set<PlatformQuotaPlatform>>(new Set())
+
+function configuredPlatforms(items: PlatformQuotaItem[]): Set<PlatformQuotaPlatform> {
+  const out = new Set<PlatformQuotaPlatform>()
+  for (const it of items) {
+    if (it.daily_limit_usd != null || it.weekly_limit_usd != null || it.monthly_limit_usd != null) {
+      out.add(it.platform)
+    }
+  }
+  return out
+}
 
 function emptyRow(p: PlatformQuotaPlatform): QuotaRow {
   return {
@@ -164,7 +182,7 @@ function emptyRow(p: PlatformQuotaPlatform): QuotaRow {
 function normalize(items: PlatformQuotaItem[]): QuotaRow[] {
   const byPlatform = new Map<PlatformQuotaPlatform, PlatformQuotaItem>()
   for (const it of items) byPlatform.set(it.platform, it)
-  return PLATFORMS.map((p) => {
+  return platformQuotaPlatforms().map((p) => {
     const it = byPlatform.get(p)
     if (!it) return emptyRow(p)
     return {
@@ -184,23 +202,35 @@ function formatUsage(n: number): string {
   return n.toFixed(2)
 }
 
+let loadVersion = 0
+
 async function load() {
-  if (!props.user) return
+  if (!props.show || !props.user) return
+  const version = ++loadVersion
   loading.value = true
+  loadFailed.value = false
   try {
     const data = await adminAPI.users.getPlatformQuotas(props.user.id)
+    if (version !== loadVersion) return
     quotas.value = normalize(data.platform_quotas || [])
+    savedConfigured.value = configuredPlatforms(data.platform_quotas || [])
   } catch {
-    appStore.showError(t('admin.users.platformQuota.loadFailed'))
-    quotas.value = PLATFORMS.map(emptyRow)
+    if (version !== loadVersion) return
+    loadFailed.value = true
+    quotas.value = normalize([])
+    savedConfigured.value = new Set()
   } finally {
-    loading.value = false
+    if (version === loadVersion) loading.value = false
   }
 }
 
 watch(
-  () => props.show,
-  (s) => { if (s && props.user) load() },
+  [() => props.show, () => props.user?.id],
+  ([show, userID]) => {
+    if (show && userID != null) void load()
+    else ++loadVersion
+  },
+  { immediate: true },
 )
 
 function onClearAll() {
@@ -216,7 +246,7 @@ function onClearAll() {
 }
 
 async function onSave() {
-  if (!props.user) return
+  if (!props.user || loading.value || loadFailed.value || submitting.value) return
   // 校验所有 input：v-model.number 在用户输入"0."等中间状态时会写回 NaN，
   // 之前的 normalizeLimit(NaN) 静默返回 null（"无限制"），把"有限额"配置悄悄改成"无限制"。
   // 这里在 save 前显式检测 NaN，提示用户修正后再提交。
@@ -273,6 +303,7 @@ async function onReset(platform: PlatformQuotaPlatform, quotaWindow: PlatformQuo
   try {
     const data = await adminAPI.users.resetPlatformQuotaWindow(props.user.id, platform, quotaWindow)
     quotas.value = normalize(data.platform_quotas || [])
+    savedConfigured.value = configuredPlatforms(data.platform_quotas || [])
     appStore.showSuccess(t('admin.users.platformQuota.reset.success', { platform, window: windowLabel }))
   } catch (e: any) {
     appStore.showError(e?.response?.data?.message || t('admin.users.platformQuota.reset.failed'))

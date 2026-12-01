@@ -126,7 +126,7 @@ func NewAccountHandler(
 type CreateAccountRequest struct {
 	Name                    string         `json:"name" binding:"required"`
 	Notes                   *string        `json:"notes"`
-	Platform                string         `json:"platform" binding:"required"`
+	Platform                string         `json:"platform" binding:"required,concrete_platform"`
 	Type                    string         `json:"type" binding:"required,oneof=oauth setup-token apikey upstream bedrock service_account"`
 	Credentials             map[string]any `json:"credentials" binding:"required"`
 	Extra                   map[string]any `json:"extra"`
@@ -212,13 +212,14 @@ type accountUpstreamMultiplierHistoryService interface {
 
 // CheckMixedChannelRequest represents check mixed channel risk request
 type CheckMixedChannelRequest struct {
-	Platform  string  `json:"platform" binding:"required"`
+	Platform  string  `json:"platform" binding:"required,concrete_platform"`
 	GroupIDs  []int64 `json:"group_ids"`
 	AccountID *int64  `json:"account_id"`
 }
 
 // AccountWithConcurrency extends Account with real-time concurrency info
 type AccountWithConcurrency struct {
+	SchedulerScores []service.AccountSchedulerGroupScore `json:"scheduler_scores,omitempty"`
 	*dto.Account
 	CurrentConcurrency int    `json:"current_concurrency"`
 	TestStatus         string `json:"test_status,omitempty"`
@@ -401,6 +402,10 @@ func (h *AccountHandler) List(c *gin.Context) {
 		_ = g.Wait()
 	}
 
+	var schedulerScores map[int64][]service.AccountSchedulerGroupScore
+	if c.Query("include_scheduler_score") == "true" && h.rateLimitService != nil {
+		schedulerScores = h.rateLimitService.PreviewOpenAISchedulerScores(c.Request.Context(), accounts, h.concurrencyService)
+	}
 	// Build response with concurrency info
 	result := make([]AccountWithConcurrency, len(accounts))
 	for i := range accounts {
@@ -408,6 +413,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		item := AccountWithConcurrency{
 			Account:            dto.AccountFromService(acc),
 			CurrentConcurrency: concurrencyCounts[acc.ID],
+			SchedulerScores:    schedulerScores[acc.ID],
 		}
 
 		// 添加窗口费用（仅当启用时）
@@ -517,7 +523,11 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+	result := h.buildAccountResponseWithRuntime(c.Request.Context(), account)
+	if account != nil && account.IsGrok() {
+		result.GrokModelDiagnostics = h.accountTestService.GetGrokModelDiagnostics(c.Request.Context(), account)
+	}
+	response.Success(c, result)
 }
 
 // CheckMixedChannel handles checking mixed channel risk for account-group binding.
@@ -576,6 +586,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "rate_multiplier must be >= 0")
 		return
 	}
+	if err := service.ValidateDomesticOpenAIAccountCredentials(req.Platform, req.Type, req.Credentials); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": gin.H{"type": "invalid_account_configuration", "message": err.Error()}})
+		return
+	}
 	upstreamCostMultiplier, err := parseUpstreamCostMultiplier(req.UpstreamCostMultiplier, true)
 	if err != nil {
 		response.BadRequest(c, err.Error())
@@ -587,6 +601,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
+	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
@@ -683,9 +701,30 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
+	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
+	existingAccount, err := h.adminService.GetAccount(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	effectiveType := req.Type
+	if effectiveType == "" {
+		effectiveType = existingAccount.Type
+	}
+	effectiveCredentials := req.Credentials
+	if len(effectiveCredentials) == 0 {
+		effectiveCredentials = existingAccount.Credentials
+	}
+	if err := service.ValidateDomesticOpenAIAccountCredentials(existingAccount.Platform, effectiveType, effectiveCredentials); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": gin.H{"type": "invalid_account_configuration", "message": err.Error()}})
+		return
+	}
 
 	account, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
 		Name:                               req.Name,
@@ -835,6 +874,7 @@ type TestAccountRequest struct {
 	ModelID string `json:"model_id"`
 	Prompt  string `json:"prompt"`
 	Mode    string `json:"mode"`
+	service.AccountTestOptions
 }
 
 type SyncFromCRSRequest struct {
@@ -861,20 +901,99 @@ func (h *AccountHandler) Test(c *gin.Context) {
 	}
 
 	var req TestAccountRequest
-	// Allow empty body, model_id is optional
-	_ = c.ShouldBindJSON(&req)
+	// Leave room for a 4 MiB source image after base64 encoding; empty bodies remain valid.
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 6<<20)
+	decoder := json.NewDecoder(c.Request.Body)
+	decodeErr := decoder.Decode(&req)
+	if decodeErr == nil {
+		var extra json.RawMessage
+		decodeErr = decoder.Decode(&extra)
+		if decodeErr == nil {
+			decodeErr = errors.New("unexpected trailing JSON")
+		}
+	}
+	if decodeErr != io.EOF {
+		var tooLarge *http.MaxBytesError
+		if errors.As(decodeErr, &tooLarge) {
+			response.Error(c, http.StatusRequestEntityTooLarge, "Account test request is too large")
+		} else {
+			response.BadRequest(c, "Invalid account test request")
+		}
+		return
+	}
 
 	// Use AccountTestService to test the account with SSE streaming
-	if err := h.accountTestService.TestAccountConnection(c, accountID, req.ModelID, req.Prompt, req.Mode); err != nil {
+	var teamProbe *service.OpenAITeamProbeLease
+	if h.rateLimitService != nil {
+		teamProbe, err = h.rateLimitService.ClaimOpenAITeamProbeNow(c.Request.Context(), accountID, "admin")
+		if err != nil {
+			_ = c.Error(err)
+			return
+		}
+		if teamProbe == nil {
+			active, checkErr := h.rateLimitService.HasActiveOpenAITeamBlock(c.Request.Context(), accountID)
+			if checkErr != nil {
+				_ = c.Error(checkErr)
+				return
+			}
+			if active {
+				response.Error(c, http.StatusConflict, "Team workspace recovery probe is already in progress")
+				return
+			}
+		}
+	}
+	skipRecovery, err := h.accountTestService.TestAccountConnectionWithOptions(c, accountID, req.ModelID, req.Prompt, req.Mode, req.AccountTestOptions)
+	if err != nil {
+		if teamProbe != nil {
+			_ = h.rateLimitService.CompleteOpenAITeamProbe(c.Request.Context(), teamProbe, false)
+		}
 		// Error already sent via SSE, just log
 		return
 	}
 
-	if h.rateLimitService != nil {
-		if _, err := h.rateLimitService.RecoverAccountAfterSuccessfulTest(c.Request.Context(), accountID); err != nil {
+	if h.rateLimitService != nil && (!skipRecovery || teamProbe != nil) {
+		var err error
+		if teamProbe != nil {
+			err = h.rateLimitService.CompleteOpenAITeamProbe(c.Request.Context(), teamProbe, true)
+		} else {
+			_, err = h.rateLimitService.RecoverAccountAfterSuccessfulTest(c.Request.Context(), accountID)
+		}
+		if err != nil {
 			_ = c.Error(err)
 		}
 	}
+}
+
+// GetTeamWorkspaceBlock returns the active Team circuit-breaker state for an
+// account, including its affected account IDs and next automatic recovery time.
+// GET /api/v1/admin/accounts/:id/team-workspace
+func (h *AccountHandler) GetTeamWorkspaceBlock(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	if h.rateLimitService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Rate limit service unavailable")
+		return
+	}
+	status, err := h.rateLimitService.GetOpenAITeamBlockStatus(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if status == nil {
+		response.Success(c, gin.H{"active": false})
+		return
+	}
+	response.Success(c, gin.H{
+		"active":               true,
+		"team_id":              status.TeamID,
+		"state":                status.State,
+		"block_until":          status.BlockUntil,
+		"affected_account_ids": status.AffectedAccountIDs,
+		"recovery_action":      "POST /api/v1/admin/accounts/:id/test",
+	})
 }
 
 type BatchAccountTestItem struct {
@@ -1043,6 +1162,15 @@ func (h *AccountHandler) RecoverState(c *gin.Context) {
 
 	if h.rateLimitService == nil {
 		response.Error(c, http.StatusServiceUnavailable, "Rate limit service unavailable")
+		return
+	}
+	teamBlocked, err := h.rateLimitService.HasActiveOpenAITeamBlock(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if teamBlocked {
+		response.Error(c, http.StatusConflict, "Team workspace is blocked; complete a Team probe before recovering an individual account")
 		return
 	}
 
@@ -1328,6 +1456,9 @@ func (h *AccountHandler) ClearError(c *gin.Context) {
 		return
 	}
 
+	if h.rejectActiveOpenAITeamBlock(c, accountID) {
+		return
+	}
 	account, err := h.adminService.ClearAccountError(c.Request.Context(), accountID)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -1374,6 +1505,20 @@ func (h *AccountHandler) BatchClearError(c *gin.Context) {
 	for _, id := range req.AccountIDs {
 		accountID := id // 闭包捕获
 		g.Go(func() error {
+			if h.rateLimitService != nil {
+				active, teamErr := h.rateLimitService.HasActiveOpenAITeamBlock(gctx, accountID)
+				if teamErr != nil || active {
+					message := "Team workspace is blocked; complete a Team probe before clearing an individual account"
+					if teamErr != nil {
+						message = teamErr.Error()
+					}
+					mu.Lock()
+					failedCount++
+					errors = append(errors, gin.H{"account_id": accountID, "error": message})
+					mu.Unlock()
+					return nil
+				}
+			}
 			account, err := h.adminService.ClearAccountError(gctx, accountID)
 			if err != nil {
 				mu.Lock()
@@ -1757,6 +1902,10 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
+	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	// 确定是否跳过混合渠道检查
 	skipCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
@@ -2026,6 +2175,9 @@ func (h *AccountHandler) ClearRateLimit(c *gin.Context) {
 		return
 	}
 
+	if h.rejectActiveOpenAITeamBlock(c, accountID) {
+		return
+	}
 	err = h.rateLimitService.ClearRateLimit(c.Request.Context(), accountID)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -2099,12 +2251,31 @@ func (h *AccountHandler) ClearTempUnschedulable(c *gin.Context) {
 		return
 	}
 
+	if h.rejectActiveOpenAITeamBlock(c, accountID) {
+		return
+	}
 	if err := h.rateLimitService.ClearTempUnschedulable(c.Request.Context(), accountID); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
 	response.Success(c, gin.H{"message": "Temp unschedulable cleared successfully"})
+}
+
+func (h *AccountHandler) rejectActiveOpenAITeamBlock(c *gin.Context, accountID int64) bool {
+	if h.rateLimitService == nil {
+		return false
+	}
+	active, err := h.rateLimitService.HasActiveOpenAITeamBlock(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return true
+	}
+	if active {
+		response.Error(c, http.StatusConflict, "Team workspace is blocked; complete a Team probe before clearing an individual account")
+		return true
+	}
+	return false
 }
 
 // GetTodayStats handles getting account today statistics
@@ -2258,15 +2429,14 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		return
 	}
 
-	// Handle Gemini accounts
+	// Handle Gemini accounts. Google One uses the effective account mapping:
+	// explicit aliases win, otherwise the service supplies the legacy defaults.
 	if account.IsGemini() {
-		// For OAuth accounts: return default Gemini models
-		if account.IsOAuth() {
+		if account.IsOAuth() && !account.IsGeminiGoogleOne() {
 			response.Success(c, geminicli.DefaultModels)
 			return
 		}
 
-		// For API Key accounts: return models based on model_mapping
 		mapping := account.GetModelMapping()
 		if len(mapping) == 0 {
 			response.Success(c, geminicli.DefaultModels)
@@ -2276,10 +2446,15 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		var models []geminicli.Model
 		for requestedModel := range mapping {
 			var found bool
-			for _, dm := range geminicli.DefaultModels {
-				if dm.ID == requestedModel {
-					models = append(models, dm)
-					found = true
+			for _, catalog := range [][]geminicli.Model{geminicli.DefaultModels, geminicli.GoogleOneModels} {
+				for _, dm := range catalog {
+					if dm.ID == requestedModel {
+						models = append(models, dm)
+						found = true
+						break
+					}
+				}
+				if found {
 					break
 				}
 			}
@@ -2454,7 +2629,16 @@ func (h *AccountHandler) FetchUpstreamModels(c *gin.Context) {
 
 	models, err := h.fetchUpstreamModels(c.Request.Context(), account)
 	if err != nil {
-		response.Error(c, http.StatusBadGateway, err.Error())
+		if account != nil && account.IsGrok() {
+			var syncErr *service.UpstreamModelSyncError
+			if errors.As(err, &syncErr) {
+				response.Error(c, http.StatusBadGateway, syncErr.SafeMessage())
+			} else {
+				response.Error(c, http.StatusBadGateway, "Failed to fetch upstream models")
+			}
+		} else {
+			response.Error(c, http.StatusBadGateway, err.Error())
+		}
 		return
 	}
 	if len(models) == 0 {
@@ -3005,11 +3189,13 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	models, err := h.accountTestService.FetchUpstreamSupportedModels(c.Request.Context(), account)
+	catalog, err := h.accountTestService.SyncUpstreamModelCatalog(c.Request.Context(), account)
 	if err != nil {
 		var syncErr *service.UpstreamModelSyncError
 		if errors.As(err, &syncErr) {
 			switch syncErr.Kind {
+			case service.UpstreamModelSyncErrorInternal:
+				response.InternalError(c, syncErr.SafeMessage())
 			case service.UpstreamModelSyncErrorConfiguration, service.UpstreamModelSyncErrorUnsupported:
 				response.BadRequest(c, syncErr.SafeMessage())
 			default:
@@ -3024,7 +3210,12 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, gin.H{"models": models})
+	if account != nil && account.IsGrok() {
+		if latest, readErr := h.adminService.GetAccount(c.Request.Context(), account.ID); readErr == nil {
+			catalog.GrokModelDiagnostics = h.accountTestService.GetGrokModelDiagnostics(c.Request.Context(), latest)
+		}
+	}
+	response.Success(c, catalog)
 }
 
 // SetPrivacy handles setting privacy for a single OpenAI/Antigravity OAuth account

@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/shopspring/decimal"
@@ -13,6 +15,12 @@ import (
 var (
 	ErrAccountNotFound = infraerrors.NotFound("ACCOUNT_NOT_FOUND", "account not found")
 	ErrAccountNilInput = infraerrors.BadRequest("ACCOUNT_NIL_INPUT", "account input cannot be nil")
+	// ErrBulkUpdateTargetInvalid is returned when the target set changed while
+	// the request was being prepared (missing/deleted account or type change).
+	ErrBulkUpdateTargetInvalid = infraerrors.New(http.StatusUnprocessableEntity, "account_bulk_update_target_invalid", "bulk update targets changed; no accounts were updated")
+	// ErrBulkUpdateFieldNotApplicable is returned when a request contains a
+	// platform/type-specific field that cannot be applied to every target.
+	ErrBulkUpdateFieldNotApplicable = infraerrors.New(http.StatusUnprocessableEntity, "account_field_not_applicable", "bulk update field is not applicable to one or more target accounts")
 )
 
 const AccountListGroupUngrouped int64 = -1
@@ -97,8 +105,46 @@ type AccountRepository interface {
 	BulkUpdate(ctx context.Context, ids []int64, updates AccountBulkUpdate) (int64, error)
 	// IncrementQuotaUsed 原子递增 API Key 账号的配额用量（总/日/周）
 	IncrementQuotaUsed(ctx context.Context, id int64, amount float64) error
-	// ResetQuotaUsed 重置 API Key 账号所有维度的配额用量为 0
-	ResetQuotaUsed(ctx context.Context, id int64) error
+	// ResetQuotaUsedAndClearRateLimitCooldown 原子重置 API Key 账号所有维度的配额用量为 0，
+	// 并仅清除账号级限流冷却（保留过载与临时不可调度等其他调度阻塞状态）。
+	ResetQuotaUsedAndClearRateLimitCooldown(ctx context.Context, id int64) error
+}
+
+// OpenAITeamBlockStore persists cross-account Team circuit-breaker state.
+type OpenAITeamBlockStore interface {
+	BlockTeamAtomically(ctx context.Context, teamID, requestID string, triggerAccountID int64, until time.Time) (bool, error)
+	ListDueProbeTargets(ctx context.Context, limit int) ([]OpenAITeamProbeTarget, error)
+	HasActiveBlock(ctx context.Context, teamID string) (bool, error)
+	GetActiveBlockStatus(ctx context.Context, teamID string) (*OpenAITeamBlockStatus, error)
+	ClaimDueProbe(ctx context.Context, teamID, owner string, probeUntil time.Time) (*OpenAITeamProbeLease, error)
+	ClaimProbeNow(ctx context.Context, teamID, owner string, probeUntil time.Time) (*OpenAITeamProbeLease, error)
+	ClearTeamAfterProbe(ctx context.Context, lease OpenAITeamProbeLease) (bool, error)
+	ReblockTeamAfterProbe(ctx context.Context, lease OpenAITeamProbeLease, until time.Time) (bool, error)
+}
+
+// OpenAITeamProbeTarget identifies one linked account that can verify a due
+// Team workspace recovery without depending on an operator-created test plan.
+type OpenAITeamProbeTarget struct {
+	TeamID    string
+	AccountID int64
+}
+
+// OpenAITeamBlockStatus exposes only operational recovery state; credentials
+// and upstream request contents never leave the repository.
+type OpenAITeamBlockStatus struct {
+	TeamID             string
+	State              string
+	BlockUntil         time.Time
+	AffectedAccountIDs []int64
+}
+
+// OpenAITeamProbeLease identifies the one event a probe worker owns. EventID
+// prevents an older successful probe from clearing a newly received 402 block.
+type OpenAITeamProbeLease struct {
+	EventID    int64
+	MaxEventID int64
+	TeamID     string
+	Owner      string
 }
 
 // AccountUpstreamMultiplierAuditRepository atomically persists a procurement
@@ -142,6 +188,15 @@ type AccountBulkUpdate struct {
 	Schedulable    *bool
 	Credentials    map[string]any
 	Extra          map[string]any
+}
+
+// AccountBulkUpdateTarget is the platform/type snapshot captured before the
+// repository locks the target rows. The repository re-checks it in the same
+// transaction to close the TOCTOU window.
+type AccountBulkUpdateTarget struct {
+	ID       int64
+	Platform string
+	Type     string
 }
 
 // CreateAccountRequest 创建账号请求
@@ -469,6 +524,9 @@ func (s *AccountService) TestCredentials(ctx context.Context, id int64) error {
 	case PlatformOpenAI:
 		// TODO: 测试OpenAI API凭证
 		return nil
+	case PlatformKimi, PlatformZhipu, PlatformDeepSeek:
+		// OpenAI-compatible domestic providers use the same API-key contract.
+		return nil
 	case PlatformGrok:
 		return nil
 	case PlatformGemini:
@@ -477,6 +535,11 @@ func (s *AccountService) TestCredentials(ctx context.Context, id int64) error {
 	case PlatformSeedace:
 		return nil
 	default:
+		// 已登记但无专用测试逻辑的平台（如 grok）走 OpenAI 兼容检查，视为通过；
+		// ollama 虽已登记，但不在此处放行，仍报 unsupported，避免误以为可以测试连接。
+		if domain.IsConcretePlatform(account.Platform) && account.Platform != PlatformOllama {
+			return nil
+		}
 		return fmt.Errorf("unsupported platform: %s", account.Platform)
 	}
 }

@@ -10,16 +10,19 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/imroc/req/v3"
 	"github.com/shirou/gopsutil/v4/mem"
 	"golang.org/x/sync/singleflight"
@@ -106,6 +109,10 @@ type cachedSalesPricingVersion struct {
 	value     SalesPricingVersion
 	expiresAt int64
 }
+type cachedSalesPricingResolver struct {
+	enabled   bool
+	expiresAt int64
+}
 
 const salesPricingVersionCacheTTL = 60 * time.Second
 const salesPricingVersionErrorTTL = 5 * time.Second
@@ -117,6 +124,7 @@ type cachedGatewayForwardingSettings struct {
 	cchSigning                   bool
 	anthropicCacheTTL1hInjection bool
 	rewriteMessageCacheControl   bool
+	clientDatelineNormalization  bool
 	localResponseCache           bool
 	expiresAt                    int64 // unix nano
 }
@@ -138,8 +146,9 @@ const antigravityUserAgentVersionCacheTTL = 60 * time.Second
 const antigravityUserAgentVersionErrorTTL = 5 * time.Second
 const antigravityUserAgentVersionDBTimeout = 5 * time.Second
 
-// DefaultOpenAICodexUserAgent OpenAI Codex 默认 User-Agent（用于规避 Cloudflare 对浏览器 UA 的质询）
-const DefaultOpenAICodexUserAgent = "codex-tui/0.125.0 (Ubuntu 22.4.0; x86_64) xterm-256color (codex-tui; 0.125.0)"
+// DefaultOpenAICodexUserAgent OpenAI Codex 默认 User-Agent（用于规避 Cloudflare 对浏览器 UA 的质询）。
+// 默认采用 codex_cli_rs 身份，避免历史 codex-tui 出口触发上游身份风控（上游 setting_gateway_runtime.go:102）。
+const DefaultOpenAICodexUserAgent = codexCLIUserAgent
 
 // cachedOpenAICodexUserAgent 缓存 OpenAI Codex UA（进程内缓存，60s TTL）
 type cachedOpenAICodexUserAgent struct {
@@ -150,6 +159,17 @@ type cachedOpenAICodexUserAgent struct {
 const openAICodexUserAgentCacheTTL = 60 * time.Second
 const openAICodexUserAgentErrorTTL = 5 * time.Second
 const openAICodexUserAgentDBTimeout = 5 * time.Second
+
+// cachedOpenAICodexClientVersion 缓存出站 Codex 客户端版本号（进程内缓存，60s TTL）。
+type cachedOpenAICodexClientVersion struct {
+	version   string
+	expiresAt int64 // unix nano
+}
+
+const openAICodexClientVersionCacheTTL = 60 * time.Second
+const openAICodexClientVersionErrorTTL = 5 * time.Second
+const openAICodexClientVersionDBTimeout = 5 * time.Second
+const openAICodexClientVersionSFKey = "openai_codex_client_version"
 
 // DefaultSubscriptionGroupReader validates group references used by default subscriptions.
 type DefaultSubscriptionGroupReader interface {
@@ -162,20 +182,72 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 
 // SettingService 系统设置服务
 type SettingService struct {
-	settingRepo               SettingRepository
-	defaultSubGroupReader     DefaultSubscriptionGroupReader
-	proxyRepo                 ProxyRepository // for resolving websearch provider proxy URLs
-	cfg                       *config.Config
-	secretEncryptor           SecretEncryptor
-	onUpdate                  func() // Callback when settings are updated (for cache invalidation)
-	version                   string // Application version
-	webSearchManagerBuilder   WebSearchManagerBuilder
-	antigravityUAVersionCache atomic.Value // *cachedAntigravityUserAgentVersion
-	antigravityUAVersionSF    singleflight.Group
-	openAICodexUACache        atomic.Value // *cachedOpenAICodexUserAgent
-	openAICodexUASF           singleflight.Group
-	salesPricingVersionCache  atomic.Value // *cachedSalesPricingVersion
-	salesPricingVersionSF     singleflight.Group
+	settingRepo                    SettingRepository
+	grokSettingsMu                 sync.Mutex
+	defaultSubGroupReader          DefaultSubscriptionGroupReader
+	proxyRepo                      ProxyRepository // for resolving websearch provider proxy URLs
+	cfg                            *config.Config
+	secretEncryptor                SecretEncryptor
+	oidcDiscoveryTransport         http.RoundTripper // optional per-instance transport
+	onUpdate                       func()            // Callback when settings are updated (for cache invalidation)
+	version                        string            // Application version
+	webSearchManagerBuilder        WebSearchManagerBuilder
+	antigravityUAVersionCache      atomic.Value // *cachedAntigravityUserAgentVersion
+	antigravityUAVersionSF         singleflight.Group
+	openAICodexUACache             atomic.Value // *cachedOpenAICodexUserAgent
+	openAIAPIKeyHealthBreakerCache atomic.Value // *cachedOpenAIAPIKeyHealthBreakerSettings
+	openAICodexUASF                singleflight.Group
+	openAICodexVersionCache        atomic.Value // *cachedOpenAICodexClientVersion
+	openAICodexVersionSF           singleflight.Group
+	claudeCodeVersionCache         atomic.Value // *cachedClaudeCodeClientVersion
+	claudeCodeVersionSF            singleflight.Group
+	salesPricingVersionCache       atomic.Value // *cachedSalesPricingVersion
+	salesPricingVersionSF          singleflight.Group
+	salesPricingResolverCache      atomic.Value // *cachedSalesPricingResolver
+	groupUsageRollupRuntime        atomic.Value // *cachedGroupUsageRollupRuntime
+	openAITeamLinkedRuntime        atomic.Value // *cachedOpenAITeamLinkedRuntime
+	groupUsageRollupListenerMu     sync.Mutex
+	groupUsageRollupListeners      []func(bool)
+}
+
+type cachedGroupUsageRollupRuntime struct {
+	enabled bool
+}
+type cachedOpenAITeamLinkedRuntime struct{ enabled bool }
+
+// IsOpenAITeamLinkedResolverEnabled reads the Team linkage switch. Missing
+// values default to enabled; unreadable values retain the last confirmed state
+// and fail closed before the first successful read.
+func (s *SettingService) IsOpenAITeamLinkedResolverEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return true
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAITeamLinkedResolverEnabled)
+	if err != nil {
+		if errors.Is(err, ErrSettingNotFound) {
+			s.openAITeamLinkedRuntime.Store(&cachedOpenAITeamLinkedRuntime{enabled: true})
+			return true
+		}
+		if cached, ok := s.openAITeamLinkedRuntime.Load().(*cachedOpenAITeamLinkedRuntime); ok && cached != nil {
+			return cached.enabled
+		}
+		return false
+	}
+	if strings.TrimSpace(value) == "" {
+		s.openAITeamLinkedRuntime.Store(&cachedOpenAITeamLinkedRuntime{enabled: true})
+		return true
+	}
+	enabled := !isFalseSettingValue(value)
+	s.openAITeamLinkedRuntime.Store(&cachedOpenAITeamLinkedRuntime{enabled: enabled})
+	return enabled
+}
+
+// GroupUsageRollupRuntime distinguishes an explicit enabled state from an
+// unreadable control plane. Unknown pauses aggregation and uses realtime data,
+// avoiding a write after an administrator has already disabled the feature.
+type GroupUsageRollupRuntime struct {
+	Enabled bool
+	Known   bool
 }
 
 // DefaultPlatformQuotaSetting 单 platform 三档限额（nil = 沿用上层；0 = 显式禁用；>0 = 上限）
@@ -183,6 +255,11 @@ type DefaultPlatformQuotaSetting struct {
 	DailyLimitUSD   *float64 `json:"daily"`
 	WeeklyLimitUSD  *float64 `json:"weekly"`
 	MonthlyLimitUSD *float64 `json:"monthly"`
+}
+
+// HasAnyLimit 报告是否至少配置了一档限额（0 也算配置）。nil receiver 视为未配置。
+func (q *DefaultPlatformQuotaSetting) HasAnyLimit() bool {
+	return q != nil && (q.DailyLimitUSD != nil || q.WeeklyLimitUSD != nil || q.MonthlyLimitUSD != nil)
 }
 
 type ProviderDefaultGrantSettings struct {
@@ -704,6 +781,8 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyEmailVerifyEnabled,
 		SettingKeyForceEmailOnThirdPartySignup,
 		SettingKeyRegistrationEmailSuffixWhitelist,
+		SettingKeyRegistrationDomainLimitEnabled,
+		SettingKeyRegistrationDomainLimitPerDomain,
 		SettingKeyPromoCodeEnabled,
 		SettingKeyPasswordResetEnabled,
 		SettingKeyInvitationCodeEnabled,
@@ -831,47 +910,55 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		EmailVerifyEnabled:               emailVerifyEnabled,
 		ForceEmailOnThirdPartySignup:     settings[SettingKeyForceEmailOnThirdPartySignup] == "true",
 		RegistrationEmailSuffixWhitelist: registrationEmailSuffixWhitelist,
-		PromoCodeEnabled:                 settings[SettingKeyPromoCodeEnabled] != "false", // 默认启用
-		PasswordResetEnabled:             passwordResetEnabled,
-		InvitationCodeEnabled:            settings[SettingKeyInvitationCodeEnabled] == "true",
-		TotpEnabled:                      settings[SettingKeyTotpEnabled] == "true",
-		LoginAgreementEnabled:            settings[SettingKeyLoginAgreementEnabled] == "true" && len(loginAgreementDocuments) > 0,
-		LoginAgreementMode:               normalizeLoginAgreementMode(settings[SettingKeyLoginAgreementMode]),
-		LoginAgreementUpdatedAt:          loginAgreementUpdatedAt,
-		LoginAgreementRevision:           buildLoginAgreementRevision(loginAgreementUpdatedAt, loginAgreementDocuments),
-		LoginAgreementDocuments:          loginAgreementDocuments,
-		TurnstileEnabled:                 settings[SettingKeyTurnstileEnabled] == "true",
-		TurnstileSiteKey:                 settings[SettingKeyTurnstileSiteKey],
-		SiteName:                         s.getStringOrDefault(settings, SettingKeySiteName, "Sub2API"),
-		SiteLogo:                         settings[SettingKeySiteLogo],
-		SiteSubtitle:                     s.getStringOrDefault(settings, SettingKeySiteSubtitle, "Subscription to API Conversion Platform"),
-		APIBaseURL:                       settings[SettingKeyAPIBaseURL],
-		ContactInfo:                      settings[SettingKeyContactInfo],
-		DocURL:                           settings[SettingKeyDocURL],
-		HomeContent:                      settings[SettingKeyHomeContent],
-		HideCcsImportButton:              settings[SettingKeyHideCcsImportButton] == "true",
-		PurchaseSubscriptionEnabled:      settings[SettingKeyPurchaseSubscriptionEnabled] == "true",
-		PurchaseSubscriptionURL:          strings.TrimSpace(settings[SettingKeyPurchaseSubscriptionURL]),
-		TableDefaultPageSize:             tableDefaultPageSize,
-		TablePageSizeOptions:             tablePageSizeOptions,
-		CustomMenuItems:                  settings[SettingKeyCustomMenuItems],
-		CustomEndpoints:                  settings[SettingKeyCustomEndpoints],
-		LinuxDoOAuthEnabled:              linuxDoEnabled,
-		DingTalkOAuthEnabled:             dingTalkEnabled,
-		WeChatOAuthEnabled:               weChatEnabled,
-		WeChatOAuthOpenEnabled:           weChatOpenEnabled,
-		WeChatOAuthMPEnabled:             weChatMPEnabled,
-		WeChatOAuthMobileEnabled:         weChatMobileEnabled,
-		BackendModeEnabled:               settings[SettingKeyBackendModeEnabled] == "true",
-		PaymentEnabled:                   settings[SettingPaymentEnabled] == "true",
-		OIDCOAuthEnabled:                 oidcEnabled,
-		OIDCOAuthProviderName:            oidcProviderName,
-		GitHubOAuthEnabled:               gitHubEnabled,
-		GoogleOAuthEnabled:               googleEnabled,
-		BalanceLowNotifyEnabled:          settings[SettingKeyBalanceLowNotifyEnabled] == "true",
-		AccountQuotaNotifyEnabled:        settings[SettingKeyAccountQuotaNotifyEnabled] == "true",
-		BalanceLowNotifyThreshold:        balanceLowNotifyThreshold,
-		BalanceLowNotifyRechargeURL:      settings[SettingKeyBalanceLowNotifyRechargeURL],
+		RegistrationDomainLimitEnabled:   settings[SettingKeyRegistrationDomainLimitEnabled] == "true",
+		RegistrationDomainLimitPerDomain: func() int {
+			n, _ := strconv.Atoi(settings[SettingKeyRegistrationDomainLimitPerDomain])
+			if n > 0 {
+				return n
+			}
+			return 3
+		}(),
+		PromoCodeEnabled:            settings[SettingKeyPromoCodeEnabled] != "false", // 默认启用
+		PasswordResetEnabled:        passwordResetEnabled,
+		InvitationCodeEnabled:       settings[SettingKeyInvitationCodeEnabled] == "true",
+		TotpEnabled:                 settings[SettingKeyTotpEnabled] == "true",
+		LoginAgreementEnabled:       settings[SettingKeyLoginAgreementEnabled] == "true" && len(loginAgreementDocuments) > 0,
+		LoginAgreementMode:          normalizeLoginAgreementMode(settings[SettingKeyLoginAgreementMode]),
+		LoginAgreementUpdatedAt:     loginAgreementUpdatedAt,
+		LoginAgreementRevision:      buildLoginAgreementRevision(loginAgreementUpdatedAt, loginAgreementDocuments),
+		LoginAgreementDocuments:     loginAgreementDocuments,
+		TurnstileEnabled:            settings[SettingKeyTurnstileEnabled] == "true",
+		TurnstileSiteKey:            settings[SettingKeyTurnstileSiteKey],
+		SiteName:                    s.getStringOrDefault(settings, SettingKeySiteName, "Sub2API"),
+		SiteLogo:                    settings[SettingKeySiteLogo],
+		SiteSubtitle:                s.getStringOrDefault(settings, SettingKeySiteSubtitle, "Subscription to API Conversion Platform"),
+		APIBaseURL:                  settings[SettingKeyAPIBaseURL],
+		ContactInfo:                 settings[SettingKeyContactInfo],
+		DocURL:                      settings[SettingKeyDocURL],
+		HomeContent:                 settings[SettingKeyHomeContent],
+		HideCcsImportButton:         settings[SettingKeyHideCcsImportButton] == "true",
+		PurchaseSubscriptionEnabled: settings[SettingKeyPurchaseSubscriptionEnabled] == "true",
+		PurchaseSubscriptionURL:     strings.TrimSpace(settings[SettingKeyPurchaseSubscriptionURL]),
+		TableDefaultPageSize:        tableDefaultPageSize,
+		TablePageSizeOptions:        tablePageSizeOptions,
+		CustomMenuItems:             settings[SettingKeyCustomMenuItems],
+		CustomEndpoints:             settings[SettingKeyCustomEndpoints],
+		LinuxDoOAuthEnabled:         linuxDoEnabled,
+		DingTalkOAuthEnabled:        dingTalkEnabled,
+		WeChatOAuthEnabled:          weChatEnabled,
+		WeChatOAuthOpenEnabled:      weChatOpenEnabled,
+		WeChatOAuthMPEnabled:        weChatMPEnabled,
+		WeChatOAuthMobileEnabled:    weChatMobileEnabled,
+		BackendModeEnabled:          settings[SettingKeyBackendModeEnabled] == "true",
+		PaymentEnabled:              settings[SettingPaymentEnabled] == "true",
+		OIDCOAuthEnabled:            oidcEnabled,
+		OIDCOAuthProviderName:       oidcProviderName,
+		GitHubOAuthEnabled:          gitHubEnabled,
+		GoogleOAuthEnabled:          googleEnabled,
+		BalanceLowNotifyEnabled:     settings[SettingKeyBalanceLowNotifyEnabled] == "true",
+		AccountQuotaNotifyEnabled:   settings[SettingKeyAccountQuotaNotifyEnabled] == "true",
+		BalanceLowNotifyThreshold:   balanceLowNotifyThreshold,
+		BalanceLowNotifyRechargeURL: settings[SettingKeyBalanceLowNotifyRechargeURL],
 
 		ChannelMonitorEnabled:                !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled]),
 		ChannelMonitorPublicEnabled:          settings[SettingKeyChannelMonitorPublicEnabled] == "true",
@@ -929,6 +1016,115 @@ type ChannelMonitorRuntime struct {
 // monitor switch consumed by public handlers.
 type ChannelMonitorPublicRuntime struct {
 	Enabled bool
+}
+
+// IsOpenAIRemoteCompactionV2Enabled reads the native remote compaction V2
+// switch. Missing or unreadable values fail open to preserve upgrade
+// compatibility; callers fall back to the legacy compact protocol when false.
+func (s *SettingService) IsOpenAIRemoteCompactionV2Enabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return true
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAIRemoteCompactionV2Enabled)
+	if err != nil {
+		return true
+	}
+	return !isFalseSettingValue(value)
+}
+
+// IsSalesPricingResolverEnabled reads the independent unified pricing
+// resolver switch. Missing or unreadable values fail open so existing
+// installations keep their configured sales_pricing_version behavior.
+func (s *SettingService) IsSalesPricingResolverEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return true
+	}
+	now := time.Now().UnixNano()
+	if cached, ok := s.salesPricingResolverCache.Load().(*cachedSalesPricingResolver); ok && cached != nil && now < cached.expiresAt {
+		return cached.enabled
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeySalesPricingResolverEnabled)
+	if err != nil {
+		if cached, ok := s.salesPricingResolverCache.Load().(*cachedSalesPricingResolver); ok && cached != nil {
+			return cached.enabled
+		}
+		return true
+	}
+	enabled := !isFalseSettingValue(value)
+	s.salesPricingResolverCache.Store(&cachedSalesPricingResolver{enabled: enabled, expiresAt: time.Now().Add(salesPricingVersionCacheTTL).UnixNano()})
+	return enabled
+}
+
+// IsGroupUsageRollupEnabled reads the group usage rollup switch. A missing or
+// empty value keeps upgraded installs enabled. For a transient settings-store
+// failure, an explicit locally observed disabled state remains disabled so a
+// rollback never restarts aggregation merely because its control plane blipped.
+func (s *SettingService) IsGroupUsageRollupEnabled(ctx context.Context) bool {
+	return s.GetGroupUsageRollupRuntime(ctx).Enabled
+}
+
+// GetGroupUsageRollupRuntime reads the rollup control plane. Only a missing or
+// empty value receives the upgrade-compatible enabled default. Any other
+// first-read error is unknown and therefore paused until the setting can be
+// read; a locally confirmed value remains sticky across transient failures.
+func (s *SettingService) GetGroupUsageRollupRuntime(ctx context.Context) GroupUsageRollupRuntime {
+	if s == nil || s.settingRepo == nil {
+		return GroupUsageRollupRuntime{Enabled: true, Known: true}
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyGroupUsageRollupEnabled)
+	if err != nil {
+		if errors.Is(err, ErrSettingNotFound) {
+			s.setGroupUsageRollupRuntime(true, false)
+			return GroupUsageRollupRuntime{Enabled: true, Known: true}
+		}
+		if cached, ok := s.groupUsageRollupRuntime.Load().(*cachedGroupUsageRollupRuntime); ok && cached != nil {
+			slog.Warn("group usage rollup setting unavailable; retaining last known state", "error", err)
+			return GroupUsageRollupRuntime{Enabled: cached.enabled, Known: true}
+		}
+		slog.Warn("group usage rollup setting unavailable before first read; pausing rollup", "error", err)
+		return GroupUsageRollupRuntime{Known: false}
+	}
+	if strings.TrimSpace(value) == "" {
+		s.setGroupUsageRollupRuntime(true, false)
+		return GroupUsageRollupRuntime{Enabled: true, Known: true}
+	}
+	enabled := !isFalseSettingValue(value)
+	s.setGroupUsageRollupRuntime(enabled, false)
+	return GroupUsageRollupRuntime{Enabled: enabled, Known: true}
+}
+
+// RegisterGroupUsageRollupListener receives local setting writes immediately.
+// The worker also polls the database during a refresh, so other instances
+// converge without depending on an in-memory notification.
+func (s *SettingService) RegisterGroupUsageRollupListener(listener func(bool)) {
+	if s == nil || listener == nil {
+		return
+	}
+	s.groupUsageRollupListenerMu.Lock()
+	s.groupUsageRollupListeners = append(s.groupUsageRollupListeners, listener)
+	cached, _ := s.groupUsageRollupRuntime.Load().(*cachedGroupUsageRollupRuntime)
+	s.groupUsageRollupListenerMu.Unlock()
+	if cached != nil {
+		listener(cached.enabled)
+	}
+}
+
+func (s *SettingService) setGroupUsageRollupRuntime(enabled bool, notify bool) {
+	if s == nil {
+		return
+	}
+	previous, _ := s.groupUsageRollupRuntime.Load().(*cachedGroupUsageRollupRuntime)
+	changed := previous == nil || previous.enabled != enabled
+	s.groupUsageRollupRuntime.Store(&cachedGroupUsageRollupRuntime{enabled: enabled})
+	if !notify || !changed {
+		return
+	}
+	s.groupUsageRollupListenerMu.Lock()
+	listeners := append([]func(bool){}, s.groupUsageRollupListeners...)
+	s.groupUsageRollupListenerMu.Unlock()
+	for _, listener := range listeners {
+		listener(enabled)
+	}
 }
 
 // GetChannelMonitorRuntime reads the channel monitor feature flags directly from
@@ -1139,10 +1335,99 @@ func (s *SettingService) GetOpenAICodexUserAgent(ctx context.Context) string {
 	return fallback
 }
 
+// GetOpenAICodexClientVersion 返回出站声明的 Codex 客户端版本号。
+// 优先级：管理员面板覆写 → 自动同步的官方最新稳定版 → 内置常量。
+func (s *SettingService) GetOpenAICodexClientVersion(ctx context.Context) string {
+	fallback := codexCLIVersion
+	if s == nil || s.settingRepo == nil {
+		return fallback
+	}
+	if cached, ok := s.openAICodexVersionCache.Load().(*cachedOpenAICodexClientVersion); ok && cached != nil {
+		if time.Now().UnixNano() < cached.expiresAt {
+			return cached.version
+		}
+	}
+
+	result, _, _ := s.openAICodexVersionSF.Do(openAICodexClientVersionSFKey, func() (any, error) {
+		if cached, ok := s.openAICodexVersionCache.Load().(*cachedOpenAICodexClientVersion); ok && cached != nil {
+			if time.Now().UnixNano() < cached.expiresAt {
+				return cached.version, nil
+			}
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAICodexClientVersionDBTimeout)
+		defer cancel()
+		values, err := s.settingRepo.GetMultiple(dbCtx, []string{
+			SettingKeyOpenAICodexClientVersion,
+			SettingKeyOpenAICodexClientVersionSynced,
+		})
+		if err != nil {
+			slog.Warn("failed to get openai codex client version setting", "error", err)
+			s.openAICodexVersionCache.Store(&cachedOpenAICodexClientVersion{
+				version:   fallback,
+				expiresAt: time.Now().Add(openAICodexClientVersionErrorTTL).UnixNano(),
+			})
+			return fallback, nil
+		}
+		version := NormalizeCodexClientVersion(values[SettingKeyOpenAICodexClientVersion])
+		if version == "" {
+			version = NormalizeCodexClientVersion(values[SettingKeyOpenAICodexClientVersionSynced])
+		}
+		if version == "" {
+			version = fallback
+		}
+		s.openAICodexVersionCache.Store(&cachedOpenAICodexClientVersion{
+			version:   version,
+			expiresAt: time.Now().Add(openAICodexClientVersionCacheTTL).UnixNano(),
+		})
+		return version, nil
+	})
+	if version, ok := result.(string); ok && version != "" {
+		return version
+	}
+	return fallback
+}
+
+// InvalidateOpenAICodexClientVersionCache 丢弃版本号缓存，下次读取回源。
+// 面板保存与自动同步写入后调用。
+func (s *SettingService) InvalidateOpenAICodexClientVersionCache() {
+	if s == nil {
+		return
+	}
+	s.openAICodexVersionSF.Forget(openAICodexClientVersionSFKey)
+	s.openAICodexVersionCache.Store((*cachedOpenAICodexClientVersion)(nil))
+}
+
+// GetOpenAICodexCanonicalUserAgent 返回出站规范 Codex User-Agent。
+// 面板 UA 只贡献客户端名与 OS / 架构 / 终端指纹，版本段一律用生效版本重建。
+func (s *SettingService) GetOpenAICodexCanonicalUserAgent(ctx context.Context) string {
+	if s == nil {
+		return codexCLIUserAgent
+	}
+	version := s.GetOpenAICodexClientVersion(ctx)
+	ua := s.GetOpenAICodexUserAgent(ctx)
+	if _, pairedUA, ok := openai.PairCodexClientIdentity(ua); ok {
+		if rebuilt := openai.SetCodexUserAgentVersion(pairedUA, version); rebuilt != "" {
+			return rebuilt
+		}
+	}
+	return buildCodexCLIUserAgent(version)
+}
+
 // SetOnUpdateCallback sets a callback function to be called when settings are updated
 // This is used for cache invalidation (e.g., HTML cache in frontend server)
 func (s *SettingService) SetOnUpdateCallback(callback func()) {
 	s.onUpdate = callback
+}
+
+// NotifySettingsUpdated lets services that share the settings repository trigger
+// the same cache invalidation as a direct SettingService update.
+func (s *SettingService) NotifySettingsUpdated() {
+	if s != nil && s.onUpdate != nil {
+		s.onUpdate()
+	}
 }
 
 // SetVersion sets the application version for injection into public settings
@@ -1167,6 +1452,8 @@ type PublicSettingsInjectionPayload struct {
 	RegistrationEnabled              bool                     `json:"registration_enabled"`
 	EmailVerifyEnabled               bool                     `json:"email_verify_enabled"`
 	RegistrationEmailSuffixWhitelist []string                 `json:"registration_email_suffix_whitelist"`
+	RegistrationDomainLimitEnabled   bool                     `json:"registration_domain_limit_enabled"`
+	RegistrationDomainLimitPerDomain int                      `json:"registration_domain_limit_per_domain"`
 	PromoCodeEnabled                 bool                     `json:"promo_code_enabled"`
 	PasswordResetEnabled             bool                     `json:"password_reset_enabled"`
 	InvitationCodeEnabled            bool                     `json:"invitation_code_enabled"`
@@ -1234,6 +1521,8 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		RegistrationEnabled:              settings.RegistrationEnabled,
 		EmailVerifyEnabled:               settings.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist: settings.RegistrationEmailSuffixWhitelist,
+		RegistrationDomainLimitEnabled:   settings.RegistrationDomainLimitEnabled,
+		RegistrationDomainLimitPerDomain: settings.RegistrationDomainLimitPerDomain,
 		PromoCodeEnabled:                 settings.PromoCodeEnabled,
 		PasswordResetEnabled:             settings.PasswordResetEnabled,
 		InvitationCodeEnabled:            settings.InvitationCodeEnabled,
@@ -1590,11 +1879,7 @@ func (s *SettingService) UpdateSettings(ctx context.Context, settings *SystemSet
 		return err
 	}
 
-	err = s.settingRepo.SetMultiple(ctx, updates)
-	if err == nil {
-		s.refreshCachedSettings(settings)
-	}
-	return err
+	return s.persistSystemSettings(ctx, updates, settings)
 }
 
 func (s *SettingService) OIDCSecurityWriteDefaults(ctx context.Context) (bool, bool, error) {
@@ -1634,11 +1919,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaults(ctx context.Contex
 		updates[key] = value
 	}
 
-	err = s.settingRepo.SetMultiple(ctx, updates)
-	if err == nil {
-		s.refreshCachedSettings(settings)
-	}
-	return err
+	return s.persistSystemSettings(ctx, updates, settings)
 }
 
 func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, settings *SystemSettings) (map[string]string, error) {
@@ -1704,6 +1985,18 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 		return nil, fmt.Errorf("marshal registration email suffix whitelist: %w", err)
 	}
 	updates[SettingKeyRegistrationEmailSuffixWhitelist] = string(registrationEmailSuffixWhitelistJSON)
+	// Older internal callers may not populate the newly introduced field. Keep
+	// their existing settings payload compatible by applying the documented
+	// default; the HTTP handler preserves an explicitly supplied zero so that
+	// user input is still rejected there.
+	if settings.RegistrationDomainLimitPerDomain == 0 {
+		settings.RegistrationDomainLimitPerDomain = 3
+	}
+	if settings.RegistrationDomainLimitPerDomain < 1 || settings.RegistrationDomainLimitPerDomain > 1000 {
+		return nil, infraerrors.BadRequest("INVALID_REGISTRATION_DOMAIN_LIMIT", "registration domain limit per domain must be between 1 and 1000")
+	}
+	updates[SettingKeyRegistrationDomainLimitEnabled] = strconv.FormatBool(settings.RegistrationDomainLimitEnabled)
+	updates[SettingKeyRegistrationDomainLimitPerDomain] = strconv.Itoa(settings.RegistrationDomainLimitPerDomain)
 	updates[SettingKeyPromoCodeEnabled] = strconv.FormatBool(settings.PromoCodeEnabled)
 	updates[SettingKeyPasswordResetEnabled] = strconv.FormatBool(settings.PasswordResetEnabled)
 	updates[SettingKeyFrontendURL] = settings.FrontendURL
@@ -1933,6 +2226,22 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// Available channels feature switch
 	updates[SettingKeyAvailableChannelsEnabled] = strconv.FormatBool(settings.AvailableChannelsEnabled)
 	updates[SettingKeyModelSquareEnabled] = strconv.FormatBool(settings.ModelSquareEnabled)
+	updates[SettingKeyOpenAIRemoteCompactionV2Enabled] = strconv.FormatBool(settings.OpenAIRemoteCompactionV2Enabled)
+	updates[SettingKeyGroupUsageRollupEnabled] = strconv.FormatBool(settings.GroupUsageRollupEnabled)
+	updates[SettingKeySalesPricingResolverEnabled] = strconv.FormatBool(settings.SalesPricingResolverEnabled)
+	updates[SettingKeyOpenAITeamLinkedResolverEnabled] = strconv.FormatBool(settings.OpenAITeamLinkedResolverEnabled)
+	if settings.CurrentSalesPricingResolverEnabled != nil && *settings.CurrentSalesPricingResolverEnabled != settings.SalesPricingResolverEnabled {
+		reason := strings.TrimSpace(settings.SalesPricingChangeReason)
+		if len([]rune(reason)) < 5 || len([]rune(reason)) > 500 {
+			return nil, infraerrors.BadRequest("INVALID_SALES_PRICING_CHANGE_REASON", "sales_pricing_change_reason must be 5 to 500 characters when resolver setting changes")
+		}
+	}
+	if settings.CurrentOpenAITeamLinkedResolverEnabled != nil && *settings.CurrentOpenAITeamLinkedResolverEnabled != settings.OpenAITeamLinkedResolverEnabled {
+		reason := strings.TrimSpace(settings.OpenAITeamLinkedChangeReason)
+		if len([]rune(reason)) < 5 || len([]rune(reason)) > 500 {
+			return nil, infraerrors.BadRequest("INVALID_OPENAI_TEAM_LINKED_CHANGE_REASON", "openai_team_linked_change_reason must be 5 to 500 characters when resolver setting changes")
+		}
+	}
 
 	nextSalesPricingVersion := settings.SalesPricingVersion
 	if strings.TrimSpace(string(nextSalesPricingVersion)) != "" {
@@ -1986,14 +2295,50 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyEnableCCHSigning] = strconv.FormatBool(settings.EnableCCHSigning)
 	updates[SettingKeyEnableAnthropicCacheTTL1hInjection] = strconv.FormatBool(settings.EnableAnthropicCacheTTL1hInjection)
 	updates[SettingKeyRewriteMessageCacheControl] = strconv.FormatBool(settings.RewriteMessageCacheControl)
+	updates[SettingKeyEnableClientDatelineNormalization] = strconv.FormatBool(settings.EnableClientDatelineNormalization)
 	updates[SettingKeyLocalResponseCacheEnabled] = strconv.FormatBool(settings.LocalResponseCacheEnabled)
 	updates[SettingKeyAntigravityUserAgentVersion] = antigravity.NormalizeUserAgentVersion(settings.AntigravityUserAgentVersion)
 	updates[SettingKeyOpenAICodexUserAgent] = strings.TrimSpace(settings.OpenAICodexUserAgent)
+	updates[SettingKeyOpenAICodexClientVersion] = NormalizeCodexClientVersion(settings.OpenAICodexClientVersion)
+	if err := buildGrokMappingSettingsUpdates(updates, settings); err != nil {
+		return nil, err
+	}
+	updates[SettingKeyOpenAICodexVersionAutoSyncEnabled] = strconv.FormatBool(settings.OpenAICodexVersionAutoSyncEnabled)
+	// SettingKeyOpenAICodexClientVersionSynced 由自动同步任务独占写入，此处不得覆盖。
+	updates[SettingKeyClaudeCodeClientVersion] = NormalizeClaudeCodeClientVersion(settings.ClaudeCodeClientVersion)
+	updates[SettingKeyClaudeCodeVersionAutoSyncEnabled] = strconv.FormatBool(settings.ClaudeCodeVersionAutoSyncEnabled)
+	// SettingKeyClaudeCodeClientVersionSynced 由自动同步任务独占写入，此处不得覆盖，
+	// 否则面板保存会把同步结果清空。
+	updates[SettingKeyEnableClaudeOAuthSystemPromptInjection] = strconv.FormatBool(settings.EnableClaudeOAuthSystemPromptInjection)
+	updates[SettingKeyClaudeOAuthSystemPrompt] = settings.ClaudeOAuthSystemPrompt
+	updates[SettingKeyClaudeOAuthSystemPromptBlocks] = settings.ClaudeOAuthSystemPromptBlocks
 	updates[SettingPaymentVisibleMethodAlipaySource] = settings.PaymentVisibleMethodAlipaySource
 	updates[SettingPaymentVisibleMethodWxpaySource] = settings.PaymentVisibleMethodWxpaySource
 	updates[SettingPaymentVisibleMethodAlipayEnabled] = strconv.FormatBool(settings.PaymentVisibleMethodAlipayEnabled)
 	updates[SettingPaymentVisibleMethodWxpayEnabled] = strconv.FormatBool(settings.PaymentVisibleMethodWxpayEnabled)
 	updates[openAIAdvancedSchedulerSettingKey] = strconv.FormatBool(settings.OpenAIAdvancedSchedulerEnabled)
+	effectiveWeights := settings.OpenAISchedulerSettings.weights((&OpenAIGatewayService{cfg: s.cfg}).openAIWSSchedulerWeights())
+	if strings.Join([]string{settings.Priority, settings.Load, settings.Queue, settings.ErrorRate, settings.TTFT, settings.Reset}, "") != "" && effectiveWeights.Priority+effectiveWeights.Load+effectiveWeights.Queue+effectiveWeights.ErrorRate+effectiveWeights.TTFT+effectiveWeights.Reset+effectiveWeights.QuotaHeadroom <= 0 {
+		return nil, infraerrors.BadRequest("INVALID_SCHEDULER_OVERRIDE", "effective scheduler weights must not all be zero")
+	}
+	controls, controlErr := settings.OpenAISchedulerSettings.settingValues()
+	if controlErr != nil {
+		return nil, controlErr
+	}
+	for k, v := range controls {
+		updates[k] = v
+	}
+	if settings.AccountSchedulingThresholds != nil {
+		thresholds, err := validateAndNormalizeAccountSchedulingThresholds(settings.AccountSchedulingThresholds)
+		if err != nil {
+			return nil, err
+		}
+		blob, err := json.Marshal(thresholds)
+		if err != nil {
+			return nil, err
+		}
+		updates[SettingKeyAccountSchedulingThresholds] = string(blob)
+	}
 
 	// 余额、订阅到期与账号限额通知
 	updates[SettingKeyBalanceLowNotifyEnabled] = strconv.FormatBool(settings.BalanceLowNotifyEnabled)
@@ -2094,6 +2439,9 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 	if settings == nil {
 		return
 	}
+	s.setGroupUsageRollupRuntime(settings.GroupUsageRollupEnabled, true)
+	s.openAITeamLinkedRuntime.Store(&cachedOpenAITeamLinkedRuntime{enabled: settings.OpenAITeamLinkedResolverEnabled})
+	s.salesPricingResolverCache.Store(&cachedSalesPricingResolver{enabled: settings.SalesPricingResolverEnabled, expiresAt: time.Now().Add(salesPricingVersionCacheTTL).UnixNano()})
 	if settings.SalesPricingVersion != "" {
 		version := SalesPricingVersion(strings.ToLower(strings.TrimSpace(string(settings.SalesPricingVersion))))
 		if !version.IsValid() {
@@ -2124,6 +2472,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		cchSigning:                   settings.EnableCCHSigning,
 		anthropicCacheTTL1hInjection: settings.EnableAnthropicCacheTTL1hInjection,
 		rewriteMessageCacheControl:   settings.RewriteMessageCacheControl,
+		clientDatelineNormalization:  settings.EnableClientDatelineNormalization,
 		localResponseCache:           settings.LocalResponseCacheEnabled,
 		expiresAt:                    time.Now().Add(gatewayForwardingCacheTTL).UnixNano(),
 	})
@@ -2145,6 +2494,11 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		value:     codexUA,
 		expiresAt: time.Now().Add(openAICodexUserAgentCacheTTL).UnixNano(),
 	})
+	// 版本号还取决于自动同步写入的 synced 键，此处只失效缓存，不回填陈旧值。
+	s.InvalidateOpenAICodexClientVersionCache()
+	// V04：调度阈值与 OpenAI 调度开关缓存一并失效，避免旧值跨保存泄漏。
+	accountSchedulingThresholdsCache.Store(&cachedAccountSchedulingThresholds{})
+	openAISchedulerControlsCache.Store(nil)
 	openAIAdvancedSchedulerSettingSF.Forget(openAIAdvancedSchedulerSettingKey)
 	openAIAdvancedSchedulerSettingCache.Store(&cachedOpenAIAdvancedSchedulerSetting{
 		enabled:   settings.OpenAIAdvancedSchedulerEnabled,
@@ -2313,19 +2667,20 @@ func (s *SettingService) IsBackendModeEnabled(ctx context.Context) bool {
 }
 
 type gatewayForwardingSettingsResult struct {
-	fp, mp, cch, cacheTTL1h, rewriteMessageCacheControl, localResponseCache bool
+	fp, mp, cch, cacheTTL1h, rewriteMessageCacheControl, localResponseCache, clientDatelineNormalization bool
 }
 
 func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context) gatewayForwardingSettingsResult {
 	if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil {
 		if time.Now().UnixNano() < cached.expiresAt {
 			return gatewayForwardingSettingsResult{
-				fp:                         cached.fingerprintUnification,
-				mp:                         cached.metadataPassthrough,
-				cch:                        cached.cchSigning,
-				cacheTTL1h:                 cached.anthropicCacheTTL1hInjection,
-				rewriteMessageCacheControl: cached.rewriteMessageCacheControl,
-				localResponseCache:         cached.localResponseCache,
+				fp:                          cached.fingerprintUnification,
+				mp:                          cached.metadataPassthrough,
+				cch:                         cached.cchSigning,
+				cacheTTL1h:                  cached.anthropicCacheTTL1hInjection,
+				rewriteMessageCacheControl:  cached.rewriteMessageCacheControl,
+				clientDatelineNormalization: cached.clientDatelineNormalization,
+				localResponseCache:          cached.localResponseCache,
 			}
 		}
 	}
@@ -2333,12 +2688,13 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil {
 			if time.Now().UnixNano() < cached.expiresAt {
 				return gatewayForwardingSettingsResult{
-					fp:                         cached.fingerprintUnification,
-					mp:                         cached.metadataPassthrough,
-					cch:                        cached.cchSigning,
-					cacheTTL1h:                 cached.anthropicCacheTTL1hInjection,
-					rewriteMessageCacheControl: cached.rewriteMessageCacheControl,
-					localResponseCache:         cached.localResponseCache,
+					fp:                          cached.fingerprintUnification,
+					mp:                          cached.metadataPassthrough,
+					cch:                         cached.cchSigning,
+					cacheTTL1h:                  cached.anthropicCacheTTL1hInjection,
+					rewriteMessageCacheControl:  cached.rewriteMessageCacheControl,
+					clientDatelineNormalization: cached.clientDatelineNormalization,
+					localResponseCache:          cached.localResponseCache,
 				}, nil
 			}
 		}
@@ -2350,6 +2706,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 			SettingKeyEnableCCHSigning,
 			SettingKeyEnableAnthropicCacheTTL1hInjection,
 			SettingKeyRewriteMessageCacheControl,
+			SettingKeyEnableClientDatelineNormalization,
 			SettingKeyLocalResponseCacheEnabled,
 		})
 		if err != nil {
@@ -2359,11 +2716,12 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 				metadataPassthrough:          false,
 				cchSigning:                   false,
 				anthropicCacheTTL1hInjection: false,
+				clientDatelineNormalization:  true,
 				rewriteMessageCacheControl:   s.defaultRewriteMessageCacheControl(),
 				localResponseCache:           false,
 				expiresAt:                    time.Now().Add(gatewayForwardingErrorTTL).UnixNano(),
 			})
-			return gatewayForwardingSettingsResult{fp: true, rewriteMessageCacheControl: s.defaultRewriteMessageCacheControl(), localResponseCache: false}, nil
+			return gatewayForwardingSettingsResult{fp: true, rewriteMessageCacheControl: s.defaultRewriteMessageCacheControl(), localResponseCache: false, clientDatelineNormalization: true}, nil
 		}
 		fp := true
 		if v, ok := values[SettingKeyEnableFingerprintUnification]; ok && v != "" {
@@ -2376,6 +2734,10 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		if v, ok := values[SettingKeyRewriteMessageCacheControl]; ok && v != "" {
 			rewriteMessageCacheControl = v == "true"
 		}
+		clientDatelineNormalization := true
+		if v, ok := values[SettingKeyEnableClientDatelineNormalization]; ok && v != "" {
+			clientDatelineNormalization = v == "true"
+		}
 		localResponseCache := values[SettingKeyLocalResponseCacheEnabled] == "true"
 		gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
 			fingerprintUnification:       fp,
@@ -2383,22 +2745,24 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 			cchSigning:                   cch,
 			anthropicCacheTTL1hInjection: cacheTTL1h,
 			rewriteMessageCacheControl:   rewriteMessageCacheControl,
+			clientDatelineNormalization:  clientDatelineNormalization,
 			localResponseCache:           localResponseCache,
 			expiresAt:                    time.Now().Add(gatewayForwardingCacheTTL).UnixNano(),
 		})
 		return gatewayForwardingSettingsResult{
-			fp:                         fp,
-			mp:                         mp,
-			cch:                        cch,
-			cacheTTL1h:                 cacheTTL1h,
-			rewriteMessageCacheControl: rewriteMessageCacheControl,
-			localResponseCache:         localResponseCache,
+			fp:                          fp,
+			mp:                          mp,
+			cch:                         cch,
+			cacheTTL1h:                  cacheTTL1h,
+			rewriteMessageCacheControl:  rewriteMessageCacheControl,
+			clientDatelineNormalization: clientDatelineNormalization,
+			localResponseCache:          localResponseCache,
 		}, nil
 	})
 	if r, ok := val.(gatewayForwardingSettingsResult); ok {
 		return r
 	}
-	return gatewayForwardingSettingsResult{fp: true}
+	return gatewayForwardingSettingsResult{fp: true, clientDatelineNormalization: true}
 }
 
 // GetGatewayForwardingSettings returns cached gateway forwarding settings.
@@ -2419,6 +2783,11 @@ func (s *SettingService) IsRewriteMessageCacheControlEnabled(ctx context.Context
 	return s.getGatewayForwardingSettingsCached(ctx).rewriteMessageCacheControl
 }
 
+// IsClientDatelineNormalizationEnabled 检查是否归一化 Anthropic OAuth/SetupToken 的客户端 dateline，默认开启。
+func (s *SettingService) IsClientDatelineNormalizationEnabled(ctx context.Context) bool {
+	return s.getGatewayForwardingSettingsCached(ctx).clientDatelineNormalization
+}
+
 // IsEmailVerifyEnabled 检查是否开启邮件验证
 func (s *SettingService) IsEmailVerifyEnabled(ctx context.Context) bool {
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyEmailVerifyEnabled)
@@ -2435,6 +2804,21 @@ func (s *SettingService) GetRegistrationEmailSuffixWhitelist(ctx context.Context
 		return []string{}
 	}
 	return ParseRegistrationEmailSuffixWhitelist(value)
+}
+
+func (s *SettingService) IsRegistrationDomainLimitEnabled(ctx context.Context) bool {
+	v, err := s.settingRepo.GetValue(ctx, SettingKeyRegistrationDomainLimitEnabled)
+	return err == nil && v == "true"
+}
+
+func (s *SettingService) GetRegistrationDomainLimitPerDomain(ctx context.Context) int {
+	v, err := s.settingRepo.GetValue(ctx, SettingKeyRegistrationDomainLimitPerDomain)
+	if err == nil {
+		if n, e := strconv.Atoi(v); e == nil && n > 0 {
+			return n
+		}
+	}
+	return 3
 }
 
 // IsPromoCodeEnabled 检查是否启用优惠码功能
@@ -2757,7 +3141,21 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 	defaults := map[string]string{
 		SettingKeyRegistrationEnabled:                       "true",
 		SettingKeyEmailVerifyEnabled:                        "false",
+		SettingKeyClaudeCodeClientVersion:                   "",
+		SettingKeyClaudeCodeClientVersionSynced:             "",
+		SettingKeyClaudeCodeVersionAutoSyncEnabled:          "true",
+		SettingKeyOpenAICodexClientVersion:                  "",
+		SettingKeyOpenAICodexClientVersionSynced:            "",
+		SettingKeyOpenAICodexVersionAutoSyncEnabled:         "true",
+		SettingKeyGrokDefaultTextModel:                      defaultGrokMappingTextModel,
+		SettingKeyGrokCrossClientModelMapEnabled:            "false",
+		SettingKeyGrokDefaultBaseURLMode:                    GrokDefaultBaseURLModeCLI,
+		SettingKeyEnableClaudeOAuthSystemPromptInjection:    "true",
+		SettingKeyClaudeOAuthSystemPrompt:                   "",
+		SettingKeyClaudeOAuthSystemPromptBlocks:             "",
 		SettingKeyRegistrationEmailSuffixWhitelist:          "[]",
+		SettingKeyRegistrationDomainLimitEnabled:            "false",
+		SettingKeyRegistrationDomainLimitPerDomain:          "3",
 		SettingKeyPromoCodeEnabled:                          "true", // 默认启用优惠码功能
 		SettingKeyLoginAgreementEnabled:                     "false",
 		SettingKeyLoginAgreementMode:                        defaultLoginAgreementMode,
@@ -2888,11 +3286,15 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyChannelMonitorDefaultIntervalSeconds: "60",
 
 		// Available channels feature (default disabled; opt-in)
-		SettingKeyAvailableChannelsEnabled:    "false",
-		SettingKeyModelSquareEnabled:          "false",
-		SettingKeySalesPricingVersion:         string(SalesPricingVersionLegacy),
-		SettingKeySalesPricingShadowStartedAt: "",
-		SettingKeySalesPricingV2EnabledAt:     "",
+		SettingKeyAvailableChannelsEnabled:        "false",
+		SettingKeyModelSquareEnabled:              "false",
+		SettingKeyOpenAIRemoteCompactionV2Enabled: "true",
+		SettingKeyGroupUsageRollupEnabled:         "true",
+		SettingKeySalesPricingResolverEnabled:     "true",
+		SettingKeyOpenAITeamLinkedResolverEnabled: "true",
+		SettingKeySalesPricingVersion:             string(SalesPricingVersionLegacy),
+		SettingKeySalesPricingShadowStartedAt:     "",
+		SettingKeySalesPricingV2EnabledAt:         "",
 
 		// Affiliate (邀请返利) feature (default disabled; opt-in)
 		SettingKeyAffiliateEnabled: "false",
@@ -2908,6 +3310,7 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyAllowUngroupedKeyScheduling:        "false",
 		SettingKeyEnableAnthropicCacheTTL1hInjection: "false",
 		SettingKeyRewriteMessageCacheControl:         strconv.FormatBool(s.defaultRewriteMessageCacheControl()),
+		SettingKeyEnableClientDatelineNormalization:  "true",
 		SettingKeyLocalResponseCacheEnabled:          "false",
 		SettingKeyAntigravityUserAgentVersion:        "",
 		SettingKeyOpenAICodexUserAgent:               "",
@@ -2936,9 +3339,17 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 		apiKeyACLTrustForwardedIP = s.cfg.Security.TrustForwardedIPForAPIKeyACL
 	}
 	result := &SystemSettings{
-		RegistrationEnabled:                   settings[SettingKeyRegistrationEnabled] == "true",
-		EmailVerifyEnabled:                    emailVerifyEnabled,
-		RegistrationEmailSuffixWhitelist:      ParseRegistrationEmailSuffixWhitelist(settings[SettingKeyRegistrationEmailSuffixWhitelist]),
+		RegistrationEnabled:              settings[SettingKeyRegistrationEnabled] == "true",
+		EmailVerifyEnabled:               emailVerifyEnabled,
+		RegistrationEmailSuffixWhitelist: ParseRegistrationEmailSuffixWhitelist(settings[SettingKeyRegistrationEmailSuffixWhitelist]),
+		RegistrationDomainLimitEnabled:   settings[SettingKeyRegistrationDomainLimitEnabled] == "true",
+		RegistrationDomainLimitPerDomain: func() int {
+			n, _ := strconv.Atoi(settings[SettingKeyRegistrationDomainLimitPerDomain])
+			if n > 0 {
+				return n
+			}
+			return 3
+		}(),
 		PromoCodeEnabled:                      settings[SettingKeyPromoCodeEnabled] != "false", // 默认启用
 		PasswordResetEnabled:                  emailVerifyEnabled && settings[SettingKeyPasswordResetEnabled] == "true",
 		FrontendURL:                           settings[SettingKeyFrontendURL],
@@ -3409,6 +3820,10 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	// Available channels feature (default: disabled; strict true)
 	result.AvailableChannelsEnabled = settings[SettingKeyAvailableChannelsEnabled] == "true"
 	result.ModelSquareEnabled = settings[SettingKeyModelSquareEnabled] == "true"
+	result.OpenAIRemoteCompactionV2Enabled = !isFalseSettingValue(settings[SettingKeyOpenAIRemoteCompactionV2Enabled])
+	result.GroupUsageRollupEnabled = !isFalseSettingValue(settings[SettingKeyGroupUsageRollupEnabled])
+	result.SalesPricingResolverEnabled = !isFalseSettingValue(settings[SettingKeySalesPricingResolverEnabled])
+	result.OpenAITeamLinkedResolverEnabled = !isFalseSettingValue(settings[SettingKeyOpenAITeamLinkedResolverEnabled])
 	result.SalesPricingVersion = SalesPricingVersion(strings.ToLower(strings.TrimSpace(settings[SettingKeySalesPricingVersion])))
 	if !result.SalesPricingVersion.IsValid() {
 		result.SalesPricingVersion = SalesPricingVersionLegacy
@@ -3443,9 +3858,37 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	} else {
 		result.RewriteMessageCacheControl = s.defaultRewriteMessageCacheControl()
 	}
+	result.EnableClientDatelineNormalization = true
+	if v, ok := settings[SettingKeyEnableClientDatelineNormalization]; ok && v != "" {
+		result.EnableClientDatelineNormalization = v == "true"
+	}
 	result.LocalResponseCacheEnabled = settings[SettingKeyLocalResponseCacheEnabled] == "true"
 	result.AntigravityUserAgentVersion = antigravity.NormalizeUserAgentVersion(settings[SettingKeyAntigravityUserAgentVersion])
 	result.OpenAICodexUserAgent = strings.TrimSpace(settings[SettingKeyOpenAICodexUserAgent])
+	parseGrokMappingSettings(settings, result)
+	result.OpenAICodexClientVersion = NormalizeCodexClientVersion(settings[SettingKeyOpenAICodexClientVersion])
+	result.OpenAICodexClientVersionSynced = NormalizeCodexClientVersion(settings[SettingKeyOpenAICodexClientVersionSynced])
+	// 自动同步默认开启：缺失/空值一律视为开启。
+	if v, ok := settings[SettingKeyOpenAICodexVersionAutoSyncEnabled]; ok && v != "" {
+		result.OpenAICodexVersionAutoSyncEnabled = v == "true"
+	} else {
+		result.OpenAICodexVersionAutoSyncEnabled = true
+	}
+	result.ClaudeCodeClientVersion = NormalizeClaudeCodeClientVersion(settings[SettingKeyClaudeCodeClientVersion])
+	result.ClaudeCodeClientVersionSynced = NormalizeClaudeCodeClientVersion(settings[SettingKeyClaudeCodeClientVersionSynced])
+	// 自动同步默认开启：缺失/空值一律视为开启。
+	if v, ok := settings[SettingKeyClaudeCodeVersionAutoSyncEnabled]; ok && v != "" {
+		result.ClaudeCodeVersionAutoSyncEnabled = v == "true"
+	} else {
+		result.ClaudeCodeVersionAutoSyncEnabled = true
+	}
+	if v, ok := settings[SettingKeyEnableClaudeOAuthSystemPromptInjection]; ok && v != "" {
+		result.EnableClaudeOAuthSystemPromptInjection = v == "true"
+	} else {
+		result.EnableClaudeOAuthSystemPromptInjection = true
+	}
+	result.ClaudeOAuthSystemPrompt = settings[SettingKeyClaudeOAuthSystemPrompt]
+	result.ClaudeOAuthSystemPromptBlocks = settings[SettingKeyClaudeOAuthSystemPromptBlocks]
 
 	// Web search emulation: quick enabled check from the JSON config
 	if raw := settings[SettingKeyWebSearchEmulationConfig]; raw != "" {
@@ -3459,6 +3902,8 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	result.PaymentVisibleMethodAlipayEnabled = settings[SettingPaymentVisibleMethodAlipayEnabled] == "true"
 	result.PaymentVisibleMethodWxpayEnabled = settings[SettingPaymentVisibleMethodWxpayEnabled] == "true"
 	result.OpenAIAdvancedSchedulerEnabled = settings[openAIAdvancedSchedulerSettingKey] == "true"
+	result.OpenAISchedulerSettings = parseOpenAISchedulerSettings(settings)
+	result.AccountSchedulingThresholds, _ = parseAccountSchedulingThresholdsSetting(settings[SettingKeyAccountSchedulingThresholds])
 
 	// 余额、订阅到期与账号限额通知
 	result.BalanceLowNotifyEnabled = settings[SettingKeyBalanceLowNotifyEnabled] == "true"
@@ -4412,7 +4857,7 @@ func (s *SettingService) GetOIDCConnectOAuthConfig(ctx context.Context) (config.
 		strings.TrimSpace(effective.TokenURL) == "" ||
 		(effective.ValidateIDToken && strings.TrimSpace(effective.JWKSURL) == "")
 	if needsDiscovery && discoveryURL != "" {
-		metadata, resolveErr := oidcResolveProviderMetadata(ctx, discoveryURL)
+		metadata, resolveErr := s.oidcResolveProviderMetadata(ctx, discoveryURL)
 		if resolveErr != nil {
 			return config.OIDCConnectConfig{}, infraerrors.InternalServer("OAUTH_CONFIG_INVALID", "oauth discovery resolve failed").WithCause(resolveErr)
 		}
@@ -4505,18 +4950,17 @@ func oidcDefaultDiscoveryURL(issuerURL string) string {
 	return strings.TrimRight(issuerURL, "/") + "/.well-known/openid-configuration"
 }
 
-func oidcResolveProviderMetadata(ctx context.Context, discoveryURL string) (*oidcProviderMetadata, error) {
+func (s *SettingService) oidcResolveProviderMetadata(ctx context.Context, discoveryURL string) (*oidcProviderMetadata, error) {
 	discoveryURL = strings.TrimSpace(discoveryURL)
 	if discoveryURL == "" {
 		return nil, fmt.Errorf("discovery url is empty")
 	}
 
-	resp, err := req.C().
-		SetTimeout(15*time.Second).
-		R().
-		SetContext(ctx).
-		SetHeader("Accept", "application/json").
-		Get(discoveryURL)
+	client := req.C().SetTimeout(15 * time.Second)
+	if s.oidcDiscoveryTransport != nil {
+		client.GetClient().Transport = s.oidcDiscoveryTransport
+	}
+	resp, err := client.R().SetContext(ctx).SetHeader("Accept", "application/json").Get(discoveryURL)
 	if err != nil {
 		return nil, fmt.Errorf("request discovery document: %w", err)
 	}
@@ -4879,14 +5323,11 @@ func (s *SettingService) SetStreamTimeoutSettings(ctx context.Context, settings 
 // 永远返回包含全部 platform key 的 map（值可能为零值/nil 字段，表示"上层未配置 = 不限制"）。
 //
 // 使用单个 JSON key（default_platform_quotas），一次 DB roundtrip，消除旧 12-KV 格式的 N+1 问题。
-// 容错语义：取值失败或 unmarshal 失败 → 返回补齐 4 key 的空 map（fail-open，注册不被阻断）。
+// 容错语义：取值失败或 unmarshal 失败 → 返回补齐全部额度平台 key 的空 map（fail-open，注册不被阻断）。
 func (s *SettingService) GetDefaultPlatformQuotas(ctx context.Context) (map[string]*DefaultPlatformQuotaSetting, error) {
-	out := map[string]*DefaultPlatformQuotaSetting{
-		"anthropic":   {},
-		"openai":      {},
-		"gemini":      {},
-		"antigravity": {},
-		"seedace":     {},
+	out := make(map[string]*DefaultPlatformQuotaSetting, len(AllowedQuotaPlatforms))
+	for _, platform := range AllowedQuotaPlatforms {
+		out[platform] = &DefaultPlatformQuotaSetting{}
 	}
 	raw, err := s.settingRepo.GetValue(ctx, SettingKeyDefaultPlatformQuotas)
 	if err != nil || raw == "" {

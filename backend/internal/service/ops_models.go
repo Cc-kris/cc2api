@@ -107,10 +107,12 @@ type OpsErrorLogFilter struct {
 	Model     string
 	GroupID   *int64
 	AccountID *int64
+	UserID    *int64
 
 	StatusCodes      []int
 	StatusCodesOther bool
 	Phase            string
+	ProviderHealth   bool // Restricts results to provider stages and includes recovered requests.
 	Owner            string
 	Source           string
 	Resolved         *bool

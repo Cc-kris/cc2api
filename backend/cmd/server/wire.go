@@ -82,6 +82,8 @@ func provideCleanup(
 	tokenRefresh *service.TokenRefreshService,
 	balanceLowNotifyScanner *service.BalanceLowNotifyScanner,
 	accountExpiry *service.AccountExpiryService,
+	claudeCodeVersionSync *service.ClaudeCodeVersionSyncService,
+	codexVersionSync *service.OpenAICodexVersionSyncService,
 	subscriptionExpiry *service.SubscriptionExpiryService,
 	usageCleanup *service.UsageCleanupService,
 	idempotencyCleanup *service.IdempotencyCleanupService,
@@ -100,8 +102,10 @@ func provideCleanup(
 	backupSvc *service.BackupService,
 	paymentOrderExpiry *service.PaymentOrderExpiryService,
 	channelMonitorRunner *service.ChannelMonitorRunner,
+	groupUsageRollup *service.CustomGroupUsageRollup,
 	financeRuntime *service.FinanceRuntime,
 	upstreamFinanceSyncRuntime *service.UpstreamFinanceSyncRuntime,
+	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -114,6 +118,12 @@ func provideCleanup(
 
 		// 应用层清理步骤可并行执行，基础设施资源（Redis/Ent）最后按顺序关闭。
 		parallelSteps := []cleanupStep{
+			{"CustomGroupUsageRollup", func() error {
+				if groupUsageRollup != nil {
+					groupUsageRollup.Stop()
+				}
+				return nil
+			}},
 			{"UpstreamFinanceSyncRuntime", func() error {
 				if upstreamFinanceSyncRuntime != nil {
 					upstreamFinanceSyncRuntime.Stop()
@@ -192,6 +202,14 @@ func provideCleanup(
 			}},
 			{"AccountExpiryService", func() error {
 				accountExpiry.Stop()
+				return nil
+			}},
+			{"ClaudeCodeVersionSyncService", func() error {
+				claudeCodeVersionSync.Stop()
+				return nil
+			}},
+			{"OpenAICodexVersionSyncService", func() error {
+				codexVersionSync.Stop()
 				return nil
 			}},
 			{"SubscriptionExpiryService", func() error {
@@ -318,6 +336,8 @@ func provideCleanup(
 		}
 
 		runParallel(parallelSteps)
+		// Flush after producers stop, before closing Redis and PostgreSQL.
+		quotaFlusher.Stop()
 		runSequential(infraSteps)
 
 		// Check if context timed out

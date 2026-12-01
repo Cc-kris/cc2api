@@ -44,24 +44,6 @@
           </nav>
         </div>
 
-        <div class="rounded-2xl border border-primary-100 bg-primary-50/60 p-4 dark:border-primary-900/40 dark:bg-primary-900/10">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <div class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.cacheManagement.title') }}</div>
-              <p class="mt-1 text-xs text-gray-600 dark:text-gray-300">
-                {{ t('admin.cacheManagement.description') }}
-              </p>
-            </div>
-            <router-link
-              to="/admin/settings/cache"
-              class="inline-flex items-center justify-center gap-2 rounded-xl bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700"
-            >
-              {{ t('admin.settings.cacheManagementEntry.open') }}
-              <span aria-hidden="true">→</span>
-            </router-link>
-          </div>
-        </div>
-
         <!-- Tab: Security — Admin API Key -->
         <div v-show="activeTab === 'security'" class="space-y-6">
           <!-- Admin API Key Settings -->
@@ -90,6 +72,21 @@
                   <p class="ml-3 text-sm text-amber-700 dark:text-amber-300">
                     {{ t("admin.settings.adminApiKey.securityWarning") }}
                   </p>
+                </div>
+              </div>
+
+              <div class="border-t border-gray-100 pt-4 dark:border-dark-700">
+                <div class="flex items-center justify-between">
+                  <div>
+                    <label class="font-medium text-gray-900 dark:text-white">{{ t("admin.settings.registration.domainLimit") }}</label>
+                    <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t("admin.settings.registration.domainLimitHint") }}</p>
+                  </div>
+                  <Toggle v-model="form.registration_domain_limit_enabled" />
+                </div>
+                <div class="mt-3 flex items-center gap-2">
+                  <label class="sr-only" for="settings-registration-domain-limit">{{ t("admin.settings.registration.domainLimit") }}</label>
+                  <input id="settings-registration-domain-limit" v-model.number="form.registration_domain_limit_per_domain" type="number" min="1" max="1000" class="w-28 rounded border border-gray-300 px-2 py-1 text-sm dark:border-dark-500 dark:bg-dark-700" :disabled="!form.registration_domain_limit_enabled" />
+                  <span class="text-sm text-gray-500 dark:text-gray-400">{{ t("admin.settings.registration.domainLimitUnit") }}</span>
                 </div>
               </div>
 
@@ -221,6 +218,107 @@
 
         <!-- Tab: Gateway -->
         <div v-show="activeTab === 'gateway'" class="space-y-6">
+          <!-- OpenAI API Key health breaker Settings -->
+          <div class="card">
+            <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                {{ t("admin.settings.openaiApiKeyHealthBreaker.title") }}
+              </h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                {{ t("admin.settings.openaiApiKeyHealthBreaker.description") }}
+              </p>
+            </div>
+            <div class="space-y-5 p-6">
+              <div class="flex items-center justify-between">
+                <div>
+                  <label :for="`${apiKeyHealthBreakerId}-enabled`" class="font-medium text-gray-900 dark:text-white">{{
+                    t("admin.settings.openaiApiKeyHealthBreaker.enabled")
+                  }}</label>
+                  <p :id="`${apiKeyHealthBreakerId}-enabled-hint`" class="text-sm text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.enabledHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  :id="`${apiKeyHealthBreakerId}-enabled`"
+                  :aria-label="t('admin.settings.openaiApiKeyHealthBreaker.enabled')"
+                  :aria-describedby="`${apiKeyHealthBreakerId}-enabled-hint`"
+                  v-model="apiKeyHealthBreakerForm.enabled"
+                />
+              </div>
+
+              <div
+                v-if="apiKeyHealthBreakerForm.enabled"
+                class="grid grid-cols-1 gap-4 border-t border-gray-100 pt-4 dark:border-dark-700 sm:grid-cols-3"
+              >
+                <div>
+                  <label :for="`${apiKeyHealthBreakerId}-window`" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.windowMinutes") }}
+                  </label>
+                  <input
+                    :id="`${apiKeyHealthBreakerId}-window`"
+                    :aria-describedby="`${apiKeyHealthBreakerId}-window-hint`"
+                    v-model.number="apiKeyHealthBreakerForm.window_minutes"
+                    type="number"
+                    :min="openAIAPIKeyHealthBreakerRanges.window_minutes.min"
+                    :max="openAIAPIKeyHealthBreakerRanges.window_minutes.max"
+                    step="1"
+                    class="input w-full sm:w-32"
+                  />
+                  <p :id="`${apiKeyHealthBreakerId}-window-hint`" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.windowMinutesHint") }}
+                  </p>
+                </div>
+                <div>
+                  <label :for="`${apiKeyHealthBreakerId}-threshold`" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.failureThreshold") }}
+                  </label>
+                  <input
+                    :id="`${apiKeyHealthBreakerId}-threshold`"
+                    :aria-describedby="`${apiKeyHealthBreakerId}-threshold-hint`"
+                    v-model.number="apiKeyHealthBreakerForm.failure_threshold"
+                    type="number"
+                    :min="openAIAPIKeyHealthBreakerRanges.failure_threshold.min"
+                    :max="openAIAPIKeyHealthBreakerRanges.failure_threshold.max"
+                    step="1"
+                    class="input w-full sm:w-32"
+                  />
+                  <p :id="`${apiKeyHealthBreakerId}-threshold-hint`" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.failureThresholdHint") }}
+                  </p>
+                </div>
+                <div>
+                  <label :for="`${apiKeyHealthBreakerId}-cooldown`" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.cooldownMinutes") }}
+                  </label>
+                  <input
+                    :id="`${apiKeyHealthBreakerId}-cooldown`"
+                    :aria-describedby="`${apiKeyHealthBreakerId}-cooldown-hint`"
+                    v-model.number="apiKeyHealthBreakerForm.cooldown_minutes"
+                    type="number"
+                    :min="openAIAPIKeyHealthBreakerRanges.cooldown_minutes.min"
+                    :max="openAIAPIKeyHealthBreakerRanges.cooldown_minutes.max"
+                    step="1"
+                    class="input w-full sm:w-32"
+                  />
+                  <p :id="`${apiKeyHealthBreakerId}-cooldown-hint`" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.openaiApiKeyHealthBreaker.cooldownMinutesHint") }}
+                  </p>
+                </div>
+              </div>
+
+              <div class="flex justify-end border-t border-gray-100 pt-4 dark:border-dark-700">
+                <button
+                  type="button"
+                  @click="saveAPIKeyHealthBreakerSettings"
+                  :disabled="apiKeyHealthBreakerSaving"
+                  class="btn btn-primary btn-sm"
+                >
+                  {{ t("common.save") }}
+                </button>
+              </div>
+            </div>
+          </div>
+
           <!-- Overload Cooldown (529) Settings -->
           <div class="card">
             <div
@@ -1564,7 +1662,7 @@
                   <!-- Warning when encryption key not configured -->
                   <p
                     v-if="!form.totp_encryption_key_configured"
-                    class="mt-2 text-sm text-amber-600 dark:text-amber-400"
+                    class="mt-2 text-sm text-amber-700 dark:text-amber-300"
                   >
                     {{ t("admin.settings.registration.totpKeyNotConfigured") }}
                   </p>
@@ -2576,7 +2674,7 @@
                         <p class="text-sm text-gray-500 dark:text-gray-400">
                           {{ t("admin.settings.dingtalk.syncCorpEmailHint") }}
                         </p>
-                        <p class="text-xs text-amber-600 dark:text-amber-400 mt-1">
+                        <p class="text-xs text-amber-700 dark:text-amber-300 mt-1">
                           {{ t("admin.settings.dingtalk.syncCorpEmailPermissionHint") }}
                         </p>
                       </div>
@@ -2622,7 +2720,7 @@
                         <p class="text-sm text-gray-500 dark:text-gray-400">
                           {{ t("admin.settings.dingtalk.syncDeptHint") }}
                         </p>
-                        <p class="text-xs text-amber-600 dark:text-amber-400 mt-1">
+                        <p class="text-xs text-amber-700 dark:text-amber-300 mt-1">
                           {{ t("admin.settings.dingtalk.syncDeptPermissionHint") }}
                         </p>
                       </div>
@@ -3290,7 +3388,7 @@
                   <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
                     {{ t("admin.settings.defaults.defaultPlatformQuotasHint") }}
                   </p>
-                  <p class="mt-0.5 text-xs text-amber-600 dark:text-amber-400">
+                  <p class="mt-0.5 text-xs text-amber-700 dark:text-amber-300">
                     {{ t("admin.settings.defaults.platformQuotaNotice") }}
                   </p>
                 </div>
@@ -3305,9 +3403,9 @@
                       </tr>
                     </thead>
                     <tbody class="space-y-2">
-                      <tr v-for="p in (['anthropic', 'openai', 'gemini', 'antigravity', 'seedace'] as const)" :key="p" class="align-top">
+                      <tr v-for="p in platformQuotaRows(form.default_platform_quotas)" :key="p" class="align-top">
                         <td class="pr-4 py-1">
-                          <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ p }}</span>
+                          <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ platformLabel(p) }}</span>
                         </td>
                         <td class="pr-4 py-1">
                           <input
@@ -3640,9 +3738,9 @@
                             </tr>
                           </thead>
                           <tbody>
-                            <tr v-for="p in (['anthropic', 'openai', 'gemini', 'antigravity', 'seedace'] as const)" :key="`${authSource.source}-pq-${p}`" class="align-top">
+                            <tr v-for="p in platformQuotaRows(authSourceDefaults[authSource.source].platform_quotas)" :key="`${authSource.source}-pq-${p}`" class="align-top">
                               <td class="pr-4 py-1">
-                                <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ p }}</span>
+                                <span class="font-mono text-xs text-gray-700 dark:text-gray-300">{{ platformLabel(p) }}</span>
                               </td>
                               <td class="pr-4 py-1">
                                 <input
@@ -3784,6 +3882,28 @@
                 </div>
                 <Toggle v-model="form.openai_advanced_scheduler_enabled" />
               </div>
+              <fieldset v-if="form.openai_advanced_scheduler_enabled" class="space-y-4 rounded-lg border border-gray-200 p-4 dark:border-dark-600">
+                <legend class="text-sm font-medium">{{ t('admin.settings.scheduling.schedulerControls') }}</legend>
+                <p class="text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.scheduling.schedulerHint') }}</p>
+                <div class="flex min-h-11 items-center justify-between gap-4"><label for="scheduler-sticky">{{ t('admin.settings.scheduling.stickyWeighted') }}</label><Toggle id="scheduler-sticky" v-model="schedulerStickyWeighted" /></div>
+                <div class="flex min-h-11 items-center justify-between gap-4"><label for="scheduler-subscription">{{ t('admin.settings.scheduling.subscriptionPriority') }}</label><Toggle id="scheduler-subscription" v-model="schedulerSubscriptionPriority" /></div>
+                <div class="grid gap-4 sm:grid-cols-3">
+                  <div v-for="key in schedulerOverrideKeys" :key="key">
+                    <label :for="key" class="mb-1 block text-sm font-medium">{{ t(`admin.settings.scheduling.${key.replace('openai_advanced_scheduler_', '')}`) }}</label>
+                    <input :id="key" v-model="schedulerOverrides[key]" type="number" :min="key.endsWith('lb_top_k') ? 1 : 0" :max="key.endsWith('lb_top_k') ? 100 : undefined" :step="key.endsWith('lb_top_k') ? 1 : 'any'" class="input" :placeholder="t('admin.settings.scheduling.inheritConfig')" />
+                  </div>
+                </div>
+              </fieldset>
+              <fieldset class="space-y-3 border-t border-gray-100 pt-4 dark:border-dark-700">
+                <legend class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.scheduling.thresholdTitle') }}</legend>
+                <p id="scheduling-threshold-hint" class="text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.scheduling.thresholdHint') }}</p>
+                <div class="grid gap-4 sm:grid-cols-3">
+                  <div v-for="platform in ['openai', 'anthropic', 'grok']" :key="platform">
+                    <label :for="`scheduling-threshold-${platform}`" class="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ platform === 'openai' ? 'OpenAI' : platform === 'anthropic' ? 'Anthropic' : 'Grok' }} (%)</label>
+                    <input :id="`scheduling-threshold-${platform}`" v-model.number="form.account_scheduling_thresholds[platform]" type="number" min="1" max="100" step="1" required class="input" aria-describedby="scheduling-threshold-hint" />
+                  </div>
+                </div>
+              </fieldset>
             </div>
           </div>
 
@@ -3844,21 +3964,6 @@
                 <Toggle v-model="form.enable_metadata_passthrough" />
               </div>
 
-              <!-- CCH Signing -->
-              <div class="flex items-center justify-between">
-                <div>
-                  <label
-                    class="text-sm font-medium text-gray-700 dark:text-gray-300"
-                  >
-                    {{ t("admin.settings.gatewayForwarding.cchSigning") }}
-                  </label>
-                  <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-                    {{ t("admin.settings.gatewayForwarding.cchSigningHint") }}
-                  </p>
-                </div>
-                <Toggle v-model="form.enable_cch_signing" />
-              </div>
-
               <!-- Anthropic Cache TTL 1h Injection -->
               <div class="flex items-center justify-between">
                 <div>
@@ -3905,6 +4010,22 @@
                   </p>
                 </div>
                 <Toggle v-model="form.rewrite_message_cache_control" />
+              </div>
+
+              <!-- 客户端 dateline 归一化（仅 Anthropic OAuth/SetupToken） -->
+              <div class="flex items-start justify-between gap-4">
+                <div>
+                  <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.gatewayForwarding.clientDatelineNormalization") }}
+                  </label>
+                  <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.gatewayForwarding.clientDatelineNormalizationHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  class="shrink-0"
+                  v-model="form.enable_client_dateline_normalization"
+                />
               </div>
 
               <!-- Antigravity UA 版本 -->
@@ -3962,6 +4083,261 @@
                   {{
                     t(
                       "admin.settings.gatewayForwarding.openaiCodexUserAgentHint",
+                    )
+                  }}
+                </p>
+              </div>
+
+              <!-- Codex 客户端版本号 -->
+              <div>
+                <label
+                  class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                >
+                  {{
+                    t(
+                      "admin.settings.gatewayForwarding.openaiCodexClientVersion",
+                    )
+                  }}
+                </label>
+                <input
+                  v-model="form.openai_codex_client_version"
+                  type="text"
+                  class="input w-full font-mono text-sm"
+                  :placeholder="
+                    t(
+                      'admin.settings.gatewayForwarding.openaiCodexClientVersionPlaceholder',
+                    )
+                  "
+                />
+                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{
+                    t(
+                      "admin.settings.gatewayForwarding.openaiCodexClientVersionHint",
+                    )
+                  }}
+                </p>
+              </div>
+
+              <!-- Codex 版本号自动同步 -->
+              <div class="flex items-start justify-between gap-4">
+                <div class="min-w-0">
+                  <label
+                    class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                  >
+                    {{
+                      t(
+                        "admin.settings.gatewayForwarding.openaiCodexVersionAutoSync",
+                      )
+                    }}
+                  </label>
+                  <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{
+                      t(
+                        "admin.settings.gatewayForwarding.openaiCodexVersionAutoSyncHint",
+                      )
+                    }}
+                  </p>
+                  <p
+                    v-if="codexSyncedVersionLabel"
+                    class="mt-0.5 text-xs text-gray-500 dark:text-gray-400"
+                  >
+                    {{ codexSyncedVersionLabel }}
+                  </p>
+                </div>
+                <Toggle
+                  v-model="form.openai_codex_version_auto_sync_enabled"
+                  class="shrink-0"
+                />
+              </div>
+
+              <fieldset class="space-y-3 rounded-lg border border-gray-200 p-4 dark:border-dark-600">
+                <legend class="text-sm font-medium">
+                  {{ t('admin.settings.gatewayForwarding.grokModelMappingTitle') }}
+                </legend>
+                <label for="grok-cross-client-model-map" class="flex min-h-11 cursor-pointer items-center gap-3 text-sm font-medium">
+                  <input
+                    id="grok-cross-client-model-map"
+                    v-model="form.grok_cross_client_model_map_enabled"
+                    name="grok_cross_client_model_map_enabled"
+                    type="checkbox"
+                    role="switch"
+                    v-bind="{ switch: '' }"
+                    aria-describedby="grok-cross-client-model-map-hint"
+                    class="h-4 w-4 shrink-0 accent-primary-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-600"
+                  />
+                  {{ t('admin.settings.gatewayForwarding.grokCrossClientModelMapping') }}
+                </label>
+                <p id="grok-cross-client-model-map-hint" class="text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.gatewayForwarding.grokCrossClientModelMappingHint') }}
+                </p>
+                <div>
+                  <label for="grok-default-text-model" class="mb-1 block text-sm font-medium">
+                    {{ t('admin.settings.gatewayForwarding.grokDefaultTextModel') }}
+                  </label>
+                  <input
+                    id="grok-default-text-model"
+                    v-model="form.grok_default_text_model"
+                    name="grok_default_text_model"
+                    type="text"
+                    spellcheck="false"
+                    aria-describedby="grok-default-text-model-hint"
+                    class="input w-full font-mono text-sm"
+                    placeholder="grok-4.6"
+                  />
+                  <p id="grok-default-text-model-hint" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.settings.gatewayForwarding.grokDefaultTextModelHint') }}
+                  </p>
+                </div>
+                <div>
+                  <label for="grok-default-base-url-mode" class="mb-1 block text-sm font-medium">
+                    {{ t('admin.settings.gatewayForwarding.grokDefaultBaseURLMode') }}
+                  </label>
+                  <select
+                    id="grok-default-base-url-mode"
+                    v-model="form.grok_default_base_url_mode"
+                    name="grok_default_base_url_mode"
+                    data-testid="grok-default-base-url-mode"
+                    aria-describedby="grok-default-base-url-mode-hint"
+                    class="input w-full"
+                  >
+                    <option value="cli">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeCLI') }}</option>
+                    <option value="api">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeAPI') }}</option>
+                    <option value="us-east-1">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeUSEast1') }}</option>
+                    <option value="us-west-2">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeUSWest2') }}</option>
+                    <option value="eu-west-1">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeEUWest1') }}</option>
+                  </select>
+                  <p id="grok-default-base-url-mode-hint" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.settings.gatewayForwarding.grokDefaultBaseURLModeHint') }}
+                  </p>
+                </div>
+              </fieldset>
+
+              <!-- Claude Code 客户端版本号 -->
+              <div>
+                <label
+                  class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                >
+                  {{
+                    t(
+                      "admin.settings.gatewayForwarding.claudeCodeClientVersion",
+                    )
+                  }}
+                </label>
+                <input
+                  v-model="form.claude_code_client_version"
+                  type="text"
+                  class="input w-full font-mono text-sm"
+                  placeholder="2.1.258"
+                />
+                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{
+                    t(
+                      "admin.settings.gatewayForwarding.claudeCodeClientVersionHint",
+                    )
+                  }}
+                </p>
+              </div>
+
+              <!-- Claude Code 版本号自动同步 -->
+              <div class="flex items-center justify-between">
+                <div>
+                  <label
+                    class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                  >
+                    {{
+                      t(
+                        "admin.settings.gatewayForwarding.claudeCodeVersionAutoSync",
+                      )
+                    }}
+                  </label>
+                  <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{
+                      t(
+                        "admin.settings.gatewayForwarding.claudeCodeVersionAutoSyncHint",
+                      )
+                    }}
+                  </p>
+                  <p
+                    v-if="claudeSyncedVersionLabel"
+                    class="mt-0.5 text-xs text-gray-500 dark:text-gray-400"
+                  >
+                    {{ claudeSyncedVersionLabel }}
+                  </p>
+                </div>
+                <Toggle v-model="form.claude_code_version_auto_sync_enabled" />
+              </div>
+
+              <!-- Claude OAuth system 注入 -->
+              <div class="flex items-center justify-between">
+                <div>
+                  <label
+                    class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                  >
+                    {{
+                      t(
+                        "admin.settings.gatewayForwarding.claudeOAuthSystemPromptInjection",
+                      )
+                    }}
+                  </label>
+                  <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{
+                      t(
+                        "admin.settings.gatewayForwarding.claudeOAuthSystemPromptInjectionHint",
+                      )
+                    }}
+                  </p>
+                </div>
+                <Toggle
+                  v-model="form.enable_claude_oauth_system_prompt_injection"
+                />
+              </div>
+
+              <!-- 扩充提示词 -->
+              <div v-if="form.enable_claude_oauth_system_prompt_injection">
+                <label
+                  class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                >
+                  {{
+                    t(
+                      "admin.settings.gatewayForwarding.claudeOAuthSystemPrompt",
+                    )
+                  }}
+                </label>
+                <textarea
+                  v-model="form.claude_oauth_system_prompt"
+                  rows="4"
+                  class="input w-full font-mono text-sm"
+                />
+                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{
+                    t(
+                      "admin.settings.gatewayForwarding.claudeOAuthSystemPromptHint",
+                    )
+                  }}
+                </p>
+              </div>
+
+              <!-- blocks JSON -->
+              <div v-if="form.enable_claude_oauth_system_prompt_injection">
+                <label
+                  class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                >
+                  {{
+                    t(
+                      "admin.settings.gatewayForwarding.claudeOAuthSystemPromptBlocks",
+                    )
+                  }}
+                </label>
+                <textarea
+                  v-model="form.claude_oauth_system_prompt_blocks"
+                  rows="6"
+                  class="input w-full font-mono text-sm"
+                  placeholder='[{"type":"text","text":"{billing_header}"}]'
+                />
+                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{
+                    t(
+                      "admin.settings.gatewayForwarding.claudeOAuthSystemPromptBlocksHint",
                     )
                   }}
                 </p>
@@ -4502,11 +4878,13 @@
                 <div class="mt-4 grid grid-cols-1 gap-6 md:grid-cols-2">
                   <div>
                     <label
+                      for="settings-table-default-page-size"
                       class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
                     >
                       {{ t("admin.settings.site.tableDefaultPageSize") }}
                     </label>
                     <input
+                      id="settings-table-default-page-size"
                       v-model.number="form.table_default_page_size"
                       type="number"
                       min="5"
@@ -4740,7 +5118,7 @@
                   {{ t("admin.settings.site.homeContentHint") }}
                 </p>
                 <!-- iframe CSP Warning -->
-                <p class="mt-2 text-xs text-amber-600 dark:text-amber-400">
+                <p class="mt-2 text-xs text-amber-700 dark:text-amber-300">
                   {{ t("admin.settings.site.homeContentIframeWarning") }}
                 </p>
               </div>
@@ -5045,10 +5423,11 @@
                 </div>
 
                 <div>
-                  <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                  <label for="settings-translation-timeout" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
                     {{ localText("请求超时（秒）", "Request timeout (seconds)") }}
                   </label>
                   <input
+                    id="settings-translation-timeout"
                     v-model.number="form.announcement_translation_timeout_seconds"
                     type="number"
                     min="1"
@@ -5358,6 +5737,200 @@
                 </p>
               </div>
               <Toggle v-model="form.channel_monitor_public_enabled" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card" data-testid="openai-team-linked-resolver-settings">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                  {{ t('admin.settings.features.openaiTeamLinkedResolver.title') }}
+                </h2>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.openaiTeamLinkedResolver.description') }}
+                </p>
+              </div>
+              <span
+                class="rounded-full px-2.5 py-1 text-xs font-semibold"
+                :class="confirmedOpenAITeamLinkedResolverEnabled
+                  ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'
+                  : 'bg-gray-100 text-gray-600 dark:bg-dark-700 dark:text-gray-300'"
+                data-testid="openai-team-linked-current-status"
+              >
+                {{ confirmedOpenAITeamLinkedResolverEnabled
+                  ? t('admin.settings.features.openaiTeamLinkedResolver.currentEnabled')
+                  : t('admin.settings.features.openaiTeamLinkedResolver.currentDisabled') }}
+              </span>
+            </div>
+          </div>
+          <div class="space-y-5 p-6">
+            <div
+              class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200"
+              role="alert"
+            >
+              {{ t('admin.settings.features.openaiTeamLinkedResolver.dangerWarning') }}
+            </div>
+
+            <div class="flex items-center justify-between gap-4">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.openaiTeamLinkedResolver.enabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.openaiTeamLinkedResolver.enabledHint') }}
+                </p>
+              </div>
+              <Toggle
+                v-model="form.openai_team_linked_resolver_enabled"
+                data-testid="openai-team-linked-resolver-toggle"
+              />
+            </div>
+
+            <div>
+              <label class="input-label" for="openai-team-linked-change-reason">
+                {{ t('admin.settings.features.openaiTeamLinkedResolver.reason') }}
+                <span v-if="openAITeamLinkedResolverChanged" class="text-red-500">*</span>
+              </label>
+              <textarea
+                id="openai-team-linked-change-reason"
+                v-model="openAITeamLinkedChangeReason"
+                rows="3"
+                minlength="5"
+                maxlength="500"
+                class="input"
+                :aria-invalid="openAITeamLinkedResolverChanged && !isOpenAITeamLinkedChangeReasonValid"
+                :placeholder="t('admin.settings.features.openaiTeamLinkedResolver.reasonPlaceholder')"
+                data-testid="openai-team-linked-change-reason"
+              ></textarea>
+              <div class="mt-1 flex items-start justify-between gap-4 text-xs">
+                <p :class="openAITeamLinkedResolverChanged && !isOpenAITeamLinkedChangeReasonValid ? 'text-red-500' : 'text-gray-400'">
+                  {{ t('admin.settings.features.openaiTeamLinkedResolver.reasonHint') }}
+                </p>
+                <span class="flex-shrink-0 text-gray-400">{{ openAITeamLinkedChangeReason.length }}/500</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.features.groupUsageRollup.title') }}
+            </h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.features.groupUsageRollup.description') }}
+            </p>
+          </div>
+          <div class="space-y-5 p-6">
+            <div class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.groupUsageRollup.enabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.groupUsageRollup.enabledHint') }}
+                </p>
+              </div>
+              <Toggle v-model="form.group_usage_rollup_enabled" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card" data-testid="sales-pricing-resolver-settings">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                  {{ t('admin.settings.features.salesPricingResolver.title') }}
+                </h2>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.salesPricingResolver.description') }}
+                </p>
+              </div>
+              <span
+                class="rounded-full px-2.5 py-1 text-xs font-semibold"
+                :class="confirmedSalesPricingResolverEnabled
+                  ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'
+                  : 'bg-gray-100 text-gray-600 dark:bg-dark-700 dark:text-gray-300'"
+                data-testid="sales-pricing-current-status"
+              >
+                {{ confirmedSalesPricingResolverEnabled
+                  ? t('admin.settings.features.salesPricingResolver.currentEnabled')
+                  : t('admin.settings.features.salesPricingResolver.currentDisabled') }}
+              </span>
+            </div>
+          </div>
+          <div class="space-y-5 p-6">
+            <div
+              class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300"
+              role="alert"
+            >
+              {{ t('admin.settings.features.salesPricingResolver.dangerWarning') }}
+            </div>
+
+            <div class="flex items-center justify-between gap-4">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.salesPricingResolver.enabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.salesPricingResolver.enabledHint') }}
+                </p>
+              </div>
+              <Toggle
+                v-model="form.sales_pricing_resolver_enabled"
+                data-testid="sales-pricing-resolver-toggle"
+              />
+            </div>
+
+            <div>
+              <label class="input-label" for="sales-pricing-change-reason">
+                {{ t('admin.settings.features.salesPricingResolver.reason') }}
+                <span v-if="salesPricingResolverChanged" class="text-red-500">*</span>
+              </label>
+              <textarea
+                id="sales-pricing-change-reason"
+                v-model="salesPricingChangeReason"
+                rows="3"
+                minlength="5"
+                maxlength="500"
+                class="input"
+                :aria-invalid="salesPricingResolverChanged && !isSalesPricingChangeReasonValid"
+                :placeholder="t('admin.settings.features.salesPricingResolver.reasonPlaceholder')"
+                data-testid="sales-pricing-change-reason"
+              ></textarea>
+              <div class="mt-1 flex items-start justify-between gap-4 text-xs">
+                <p :class="salesPricingResolverChanged && !isSalesPricingChangeReasonValid ? 'text-red-500' : 'text-gray-400'">
+                  {{ t('admin.settings.features.salesPricingResolver.reasonHint') }}
+                </p>
+                <span class="flex-shrink-0 text-gray-400">{{ salesPricingChangeReason.length }}/500</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.features.openaiRemoteCompactionV2.title') }}
+            </h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.features.openaiRemoteCompactionV2.description') }}
+            </p>
+          </div>
+          <div class="space-y-5 p-6">
+            <div class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.openaiRemoteCompactionV2.enabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.openaiRemoteCompactionV2.enabledHint') }}
+                </p>
+              </div>
+              <Toggle v-model="form.openai_remote_compaction_v2_enabled" />
             </div>
           </div>
         </div>
@@ -6916,7 +7489,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch } from "vue";
+import { ref, reactive, computed, onMounted, useId, watch } from "vue";
+import { listQuotaPlatformIds, platformLabel } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
 import {
@@ -6976,6 +7550,17 @@ import {
   parseRegistrationEmailSuffixWhitelistInput,
 } from "@/utils/registrationEmailPolicy";
 
+import { defaultSchedulerOverrides, schedulerOverrideKeys, schedulerOverridesValid } from '@/utils/openaiSchedulerSettings';
+import {
+  defaultOpenAIAPIKeyHealthBreakerSettings,
+  normalizeOpenAIAPIKeyHealthBreakerSettings,
+  openAIAPIKeyHealthBreakerRanges,
+  openAIAPIKeyHealthBreakerSettingsValid,
+  type OpenAIAPIKeyHealthBreakerSettings,
+} from '@/utils/openaiApiKeyHealthBreakerSettings';
+const schedulerOverrides = reactive(defaultSchedulerOverrides());
+const schedulerStickyWeighted = ref(false);
+const schedulerSubscriptionPriority = ref(false);
 const { t, locale } = useI18n();
 const appStore = useAppStore();
 const adminSettingsStore = useAdminSettingsStore();
@@ -7090,6 +7675,13 @@ const adminApiKeyMasked = ref("");
 const adminApiKeyOperating = ref(false);
 const newAdminApiKey = ref("");
 const subscriptionGroups = ref<AdminGroup[]>([]);
+
+// OpenAI API Key health breaker 状态
+const apiKeyHealthBreakerId = useId();
+const apiKeyHealthBreakerSaving = ref(false);
+const apiKeyHealthBreakerForm = reactive<OpenAIAPIKeyHealthBreakerSettings>(
+  defaultOpenAIAPIKeyHealthBreakerSettings(),
+);
 
 // Overload Cooldown (529) 状态
 const overloadCooldownLoading = ref(true);
@@ -7232,14 +7824,23 @@ type SettingsForm = Omit<
   google_oauth_client_secret: string;
   force_email_on_third_party_signup: boolean;
   openai_advanced_scheduler_enabled: boolean;
+  account_scheduling_thresholds: Record<string, number>;
   // 系统全局平台限额 map；form 内始终归一化为全平台对象（模板非空绑定依赖此不变量）
   default_platform_quotas: DefaultPlatformQuotasMap;
 };
+
+// Only render already-normalized rows: a late catalog update must not create
+// template bindings to platform entries that do not exist yet.
+function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] {
+  return listQuotaPlatformIds().filter((platform) => !!map?.[platform]);
+}
 
 const form = reactive<SettingsForm>({
   registration_enabled: true,
   email_verify_enabled: false,
   registration_email_suffix_whitelist: [],
+  registration_domain_limit_enabled: false,
+  registration_domain_limit_per_domain: 3,
   promo_code_enabled: true,
   invitation_code_enabled: false,
   password_reset_enabled: false,
@@ -7429,15 +8030,30 @@ const form = reactive<SettingsForm>({
   // 分组隔离
   allow_ungrouped_key_scheduling: false,
   openai_advanced_scheduler_enabled: false,
+  account_scheduling_thresholds: { openai: 100, anthropic: 100, grok: 100 },
   // Gateway forwarding behavior
   enable_fingerprint_unification: true,
   enable_metadata_passthrough: false,
-  enable_cch_signing: false,
   enable_anthropic_cache_ttl_1h_injection: false,
   rewrite_message_cache_control: false,
+  enable_client_dateline_normalization: true,
   local_response_cache_enabled: false,
   antigravity_user_agent_version: "",
   openai_codex_user_agent: "",
+  openai_codex_client_version: "",
+  // 只读展示：自动同步任务写入的官方最新稳定版，不参与提交
+  openai_codex_client_version_synced: "",
+  openai_codex_version_auto_sync_enabled: true,
+  grok_default_text_model: "",
+  grok_cross_client_model_map_enabled: false,
+  grok_default_base_url_mode: "cli",
+  claude_code_client_version: "",
+  // 只读展示：自动同步任务写入的官方最新版本，不参与提交
+  claude_code_client_version_synced: "",
+  claude_code_version_auto_sync_enabled: true,
+  enable_claude_oauth_system_prompt_injection: true,
+  claude_oauth_system_prompt: "",
+  claude_oauth_system_prompt_blocks: "",
   // 余额、订阅到期与账号限额通知
   balance_low_notify_enabled: false,
   balance_low_notify_threshold: 0,
@@ -7453,8 +8069,33 @@ const form = reactive<SettingsForm>({
   // Available Channels feature switch
   available_channels_enabled: false,
   model_square_enabled: false,
+  openai_remote_compaction_v2_enabled: true,
+  group_usage_rollup_enabled: true,
+  sales_pricing_resolver_enabled: true,
+  openai_team_linked_resolver_enabled: true,
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: false,
+});
+
+const confirmedOpenAIRemoteCompactionV2Enabled = ref(true);
+const confirmedGroupUsageRollupEnabled = ref(true);
+const confirmedSalesPricingResolverEnabled = ref(true);
+const confirmedOpenAITeamLinkedResolverEnabled = ref(true);
+const salesPricingChangeReason = ref("");
+const openAITeamLinkedChangeReason = ref("");
+const salesPricingResolverChanged = computed(
+  () => form.sales_pricing_resolver_enabled !== confirmedSalesPricingResolverEnabled.value,
+);
+const isSalesPricingChangeReasonValid = computed(() => {
+  const length = salesPricingChangeReason.value.trim().length;
+  return length >= 5 && length <= 500;
+});
+const openAITeamLinkedResolverChanged = computed(
+  () => form.openai_team_linked_resolver_enabled !== confirmedOpenAITeamLinkedResolverEnabled.value,
+);
+const isOpenAITeamLinkedChangeReasonValid = computed(() => {
+  const length = openAITeamLinkedChangeReason.value.trim().length;
+  return length >= 5 && length <= 500;
 });
 
 const authSourceDefaults = reactive<AuthSourceDefaultsState>(
@@ -8107,7 +8748,23 @@ function removeBalanceNotifyExcludedUser(userId: number) {
   balanceNotifyExcludedUsers.value = balanceNotifyExcludedUsers.value.filter((user) => user.id !== userId);
 }
 
-async function loadSettings() {
+const codexSyncedVersionLabel = computed(() => {
+  const synced = form.openai_codex_client_version_synced?.trim();
+  if (!synced) return "";
+  return t("admin.settings.gatewayForwarding.openaiCodexVersionSyncedValue", {
+    version: synced,
+  });
+});
+
+const claudeSyncedVersionLabel = computed(() => {
+  const synced = form.claude_code_client_version_synced?.trim();
+  if (!synced) return "";
+  return t("admin.settings.gatewayForwarding.claudeCodeVersionSyncedValue", {
+    version: synced,
+  });
+});
+
+async function loadSettings(): Promise<boolean> {
   loading.value = true;
   loadFailed.value = false;
   try {
@@ -8120,6 +8777,14 @@ async function loadSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    confirmedOpenAIRemoteCompactionV2Enabled.value =
+      settings.openai_remote_compaction_v2_enabled !== false;
+    confirmedGroupUsageRollupEnabled.value =
+      settings.group_usage_rollup_enabled !== false;
+    confirmedSalesPricingResolverEnabled.value =
+      settings.sales_pricing_resolver_enabled !== false;
+    confirmedOpenAITeamLinkedResolverEnabled.value =
+      settings.openai_team_linked_resolver_enabled !== false;
     form.balance_low_notify_excluded_user_ids = Array.isArray(settings.balance_low_notify_excluded_user_ids)
       ? [...settings.balance_low_notify_excluded_user_ids]
       : [];
@@ -8138,8 +8803,15 @@ async function loadSettings() {
           }))
         : defaultLoginAgreementDocuments();
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(settings));
+    for (const key of schedulerOverrideKeys) schedulerOverrides[key] = String((settings as unknown as Record<string, unknown>)[key] ?? '');
+    schedulerStickyWeighted.value = settings.openai_advanced_scheduler_sticky_weighted_enabled ?? false;
+    schedulerSubscriptionPriority.value = settings.openai_advanced_scheduler_subscription_priority_enabled ?? false;
+    Object.assign(apiKeyHealthBreakerForm, normalizeOpenAIAPIKeyHealthBreakerSettings(settings.openai_apikey_health_breaker_settings));
+    form.account_scheduling_thresholds = { openai: 100, anthropic: 100, grok: 100, ...settings.account_scheduling_thresholds };
     form.default_platform_quotas = normalizePlatformQuotasMap(settings.default_platform_quotas);
     form.backend_mode_enabled = settings.backend_mode_enabled;
+    form.registration_domain_limit_enabled = settings.registration_domain_limit_enabled ?? false;
+    form.registration_domain_limit_per_domain = settings.registration_domain_limit_per_domain || 3;
     form.default_subscriptions = normalizeDefaultSubscriptionSettings(
       settings.default_subscriptions,
     );
@@ -8237,11 +8909,13 @@ async function loadSettings() {
 
     // Load web search emulation config separately
     await loadWebSearchConfig();
+    return true;
   } catch (error: unknown) {
     loadFailed.value = true;
     appStore.showError(
       extractApiErrorMessage(error, t("admin.settings.failedToLoad")),
     );
+    return false;
   } finally {
     loading.value = false;
   }
@@ -8316,8 +8990,31 @@ function findDuplicateDefaultSubscription(
 }
 
 async function saveSettings() {
+  if (!schedulerOverridesValid(schedulerOverrides)) {
+    appStore.showError(t('admin.settings.scheduling.schedulerInvalid'));
+    return;
+  }
+  if (Object.values(form.account_scheduling_thresholds).some(value => !Number.isInteger(value) || value < 1 || value > 100)) {
+    appStore.showError(t('admin.settings.scheduling.thresholdInvalid'));
+    return;
+  }
   saving.value = true;
+  let settingsUpdateRequested = false;
+  const pendingSalesPricingResolverEnabled = form.sales_pricing_resolver_enabled;
+  const pendingSalesPricingChangeReason = salesPricingChangeReason.value;
+  const pendingOpenAITeamLinkedResolverEnabled = form.openai_team_linked_resolver_enabled;
+  const pendingOpenAITeamLinkedChangeReason = openAITeamLinkedChangeReason.value;
   try {
+    if (salesPricingResolverChanged.value && !isSalesPricingChangeReasonValid.value) {
+      appStore.showError(
+        t("admin.settings.features.salesPricingResolver.reasonValidation"),
+      );
+      return;
+    }
+    if (openAITeamLinkedResolverChanged.value && !isOpenAITeamLinkedChangeReasonValid.value) {
+      appStore.showError(t("admin.settings.features.openaiTeamLinkedResolver.reasonValidation"));
+      return;
+    }
     const normalizedTableDefaultPageSize = Math.floor(
       Number(form.table_default_page_size),
     );
@@ -8530,6 +9227,8 @@ async function saveSettings() {
         registrationEmailSuffixWhitelistTags.value.map((suffix) =>
           suffix.startsWith("*.") ? suffix : `@${suffix}`,
         ),
+      registration_domain_limit_enabled: form.registration_domain_limit_enabled,
+      registration_domain_limit_per_domain: form.registration_domain_limit_per_domain,
       promo_code_enabled: form.promo_code_enabled,
       invitation_code_enabled: form.invitation_code_enabled,
       password_reset_enabled: form.password_reset_enabled,
@@ -8684,15 +9383,31 @@ async function saveSettings() {
       allow_ungrouped_key_scheduling: form.allow_ungrouped_key_scheduling,
       enable_fingerprint_unification: form.enable_fingerprint_unification,
       enable_metadata_passthrough: form.enable_metadata_passthrough,
-      enable_cch_signing: form.enable_cch_signing,
       enable_anthropic_cache_ttl_1h_injection:
         form.enable_anthropic_cache_ttl_1h_injection,
       rewrite_message_cache_control: form.rewrite_message_cache_control,
+      enable_client_dateline_normalization:
+        form.enable_client_dateline_normalization,
       local_response_cache_enabled: form.local_response_cache_enabled,
       antigravity_user_agent_version:
         form.antigravity_user_agent_version?.trim() || "",
       openai_codex_user_agent:
         form.openai_codex_user_agent?.trim() || "",
+      openai_codex_client_version:
+        form.openai_codex_client_version?.trim() || "",
+      openai_codex_version_auto_sync_enabled:
+        form.openai_codex_version_auto_sync_enabled,
+      grok_default_text_model: form.grok_default_text_model.trim(),
+      grok_cross_client_model_map_enabled: form.grok_cross_client_model_map_enabled,
+      grok_default_base_url_mode: form.grok_default_base_url_mode,
+      claude_code_client_version: form.claude_code_client_version?.trim() || "",
+      claude_code_version_auto_sync_enabled:
+        form.claude_code_version_auto_sync_enabled,
+      enable_claude_oauth_system_prompt_injection:
+        form.enable_claude_oauth_system_prompt_injection,
+      claude_oauth_system_prompt: form.claude_oauth_system_prompt || "",
+      claude_oauth_system_prompt_blocks:
+        form.claude_oauth_system_prompt_blocks || "",
       // Payment configuration
       payment_enabled: form.payment_enabled,
       risk_control_enabled: form.risk_control_enabled,
@@ -8722,6 +9437,7 @@ async function saveSettings() {
         form.payment_cancel_rate_limit_window_mode,
       payment_alipay_force_qrcode: form.payment_alipay_force_qrcode,
       openai_advanced_scheduler_enabled: form.openai_advanced_scheduler_enabled,
+      account_scheduling_thresholds: { ...form.account_scheduling_thresholds },
       // 余额、订阅到期与账号限额通知
       balance_low_notify_enabled: form.balance_low_notify_enabled,
       balance_low_notify_threshold:
@@ -8746,6 +9462,8 @@ async function saveSettings() {
       available_channels_enabled: form.available_channels_enabled,
       // Dedicated Model Square feature switch
       model_square_enabled: form.model_square_enabled,
+      openai_remote_compaction_v2_enabled: form.openai_remote_compaction_v2_enabled,
+      group_usage_rollup_enabled: form.group_usage_rollup_enabled,
       // Affiliate (邀请返利) feature switch
       affiliate_enabled: form.affiliate_enabled,
     };
@@ -8780,7 +9498,20 @@ async function saveSettings() {
 
     payload.default_platform_quotas = sanitizePlatformQuotasMap(form.default_platform_quotas);
     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
+    if (salesPricingResolverChanged.value) {
+      payload.sales_pricing_resolver_enabled = form.sales_pricing_resolver_enabled;
+      payload.sales_pricing_change_reason = salesPricingChangeReason.value.trim();
+    }
+    if (openAITeamLinkedResolverChanged.value) {
+      payload.openai_team_linked_resolver_enabled = form.openai_team_linked_resolver_enabled;
+      payload.openai_team_linked_change_reason = openAITeamLinkedChangeReason.value.trim();
+    }
 
+    Object.assign(payload, schedulerOverrides, {
+      openai_advanced_scheduler_sticky_weighted_enabled: schedulerStickyWeighted.value,
+      openai_advanced_scheduler_subscription_priority_enabled: schedulerSubscriptionPriority.value
+    });
+    settingsUpdateRequested = true;
     const updated = await adminAPI.settings.updateSettings(payload);
     for (const [key, value] of Object.entries(updated)) {
       if (key === "openai_fast_policy_settings") continue;
@@ -8788,7 +9519,19 @@ async function saveSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    confirmedOpenAIRemoteCompactionV2Enabled.value =
+      updated.openai_remote_compaction_v2_enabled !== false;
+    confirmedGroupUsageRollupEnabled.value =
+      updated.group_usage_rollup_enabled !== false;
+    confirmedSalesPricingResolverEnabled.value =
+      updated.sales_pricing_resolver_enabled !== false;
+    confirmedOpenAITeamLinkedResolverEnabled.value =
+      updated.openai_team_linked_resolver_enabled !== false;
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(updated));
+    for (const key of schedulerOverrideKeys) schedulerOverrides[key] = String((updated as unknown as Record<string, unknown>)[key] ?? '');
+    schedulerStickyWeighted.value = updated.openai_advanced_scheduler_sticky_weighted_enabled ?? false;
+    schedulerSubscriptionPriority.value = updated.openai_advanced_scheduler_subscription_priority_enabled ?? false;
+    form.account_scheduling_thresholds = { openai: 100, anthropic: 100, grok: 100, ...updated.account_scheduling_thresholds };
     form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas);
     registrationEmailSuffixWhitelistTags.value =
       normalizeRegistrationEmailSuffixDomains(
@@ -8852,9 +9595,26 @@ async function saveSettings() {
     await appStore.fetchPublicSettings(true);
     await adminSettingsStore.fetch(true);
     if (wsOk) {
+      salesPricingChangeReason.value = "";
+      openAITeamLinkedChangeReason.value = "";
       appStore.showSuccess(t("admin.settings.settingsSaved"));
     }
   } catch (error: unknown) {
+    if (settingsUpdateRequested) {
+      // The settings write precedes optional side effects such as payment
+      // provider refresh. Reload the confirmed server state so an error in
+      // a later side effect never makes a runtime rollback look unapplied.
+      const reloaded = await loadSettings();
+      if (!reloaded) {
+        form.openai_remote_compaction_v2_enabled =
+          confirmedOpenAIRemoteCompactionV2Enabled.value;
+        form.group_usage_rollup_enabled = confirmedGroupUsageRollupEnabled.value;
+      }
+      form.sales_pricing_resolver_enabled = pendingSalesPricingResolverEnabled;
+      salesPricingChangeReason.value = pendingSalesPricingChangeReason;
+      form.openai_team_linked_resolver_enabled = pendingOpenAITeamLinkedResolverEnabled;
+      openAITeamLinkedChangeReason.value = pendingOpenAITeamLinkedChangeReason;
+    }
     appStore.showError(
       extractApiErrorMessage(error, t("admin.settings.failedToSave")),
     );
@@ -9014,6 +9774,29 @@ async function saveOverloadCooldownSettings() {
     );
   } finally {
     overloadCooldownSaving.value = false;
+  }
+}
+
+// OpenAI API Key health breaker 方法
+async function saveAPIKeyHealthBreakerSettings() {
+  if (!openAIAPIKeyHealthBreakerSettingsValid(apiKeyHealthBreakerForm)) {
+    appStore.showError(t("admin.settings.openaiApiKeyHealthBreaker.invalid"));
+    return;
+  }
+  apiKeyHealthBreakerSaving.value = true;
+  try {
+    const updated = await adminAPI.settings.updateOpenAIAPIKeyHealthBreakerSettings({ ...apiKeyHealthBreakerForm });
+    Object.assign(apiKeyHealthBreakerForm, normalizeOpenAIAPIKeyHealthBreakerSettings(updated));
+    appStore.showSuccess(t("admin.settings.openaiApiKeyHealthBreaker.saved"));
+  } catch (error: unknown) {
+    appStore.showError(
+      extractApiErrorMessage(
+        error,
+        t("admin.settings.openaiApiKeyHealthBreaker.saveFailed"),
+      ),
+    );
+  } finally {
+    apiKeyHealthBreakerSaving.value = false;
   }
 }
 

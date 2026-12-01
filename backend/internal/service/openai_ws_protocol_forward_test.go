@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,28 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+const protocolForwardWireBaseURL = "http://ws-protocol-forward.invalid"
+
+// Keep the production WebSocket dialer and HTTP upgrade. Only the exact fixture
+// target can reach the in-memory HTTP/1 server; no real transport is installed.
+func useProtocolForwardWire(t *testing.T, svc *OpenAIGatewayService, handler http.HandlerFunc) {
+	t.Helper()
+	transport := httptest.NewTestServer(t, handler).Client().Transport
+	svc.openaiWSPoolHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != protocolForwardWireBaseURL+"/v1/responses" || req.Host != "ws-protocol-forward.invalid" {
+			err := fmt.Errorf("unexpected protocol-forward wire request: %s %s (Host %q)", req.Method, req.URL, req.Host)
+			t.Error(err)
+			return nil, err
+		}
+		return transport.RoundTrip(req)
+	})}
+	t.Cleanup(func() {
+		if pool := svc.openaiWSPool; pool != nil {
+			pool.Close()
+		}
+	})
+}
 
 type httpUpstreamSequenceRecorder struct {
 	mu     sync.Mutex
@@ -124,10 +147,9 @@ func TestOpenAIGatewayService_Forward_HTTPStreamReadErrorRetriesOnceSameAccount(
 
 func TestOpenAIGatewayService_Forward_PreservePreviousResponseIDWhenWSEnabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	wsFallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
-	}))
-	defer wsFallbackServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -158,6 +180,8 @@ func TestOpenAIGatewayService_Forward_PreservePreviousResponseIDWhenWSEnabled(t 
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          1,
 		Name:        "openai-apikey",
@@ -166,7 +190,7 @@ func TestOpenAIGatewayService_Forward_PreservePreviousResponseIDWhenWSEnabled(t 
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsFallbackServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -183,16 +207,16 @@ func TestOpenAIGatewayService_Forward_PreservePreviousResponseIDWhenWSEnabled(t 
 
 func TestOpenAIGatewayService_Forward_HTTPIngressStaysHTTPWhenWSEnabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	wsFallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
-	}))
-	defer wsFallbackServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
 	c.Request.Header.Set("User-Agent", "custom-client/1.0")
 	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	c.Set("api_key", &APIKey{ID: 7001})
 
 	upstream := &httpUpstreamRecorder{
 		resp: &http.Response{
@@ -218,6 +242,8 @@ func TestOpenAIGatewayService_Forward_HTTPIngressStaysHTTPWhenWSEnabled(t *testi
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          101,
 		Name:        "openai-apikey",
@@ -226,20 +252,23 @@ func TestOpenAIGatewayService_Forward_HTTPIngressStaysHTTPWhenWSEnabled(t *testi
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsFallbackServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
 		},
 	}
 
-	body := []byte(`{"model":"gpt-5.1","stream":false,"previous_response_id":"resp_http_keep","input":[{"type":"input_text","text":"hello"}]}`)
+	body := []byte(`{"model":"gpt-5.1","stream":false,"previous_response_id":"resp_http_keep","max_output_tokens":64,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"input":[{"type":"input_text","text":"hello"}]}`)
 	result, err := svc.Forward(context.Background(), c, account, body)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.False(t, result.OpenAIWSMode, "HTTP 入站应保持 HTTP 转发")
 	require.NotNil(t, upstream.lastReq, "HTTP 入站应命中 HTTP 上游")
 	require.False(t, gjson.GetBytes(upstream.lastBody, "previous_response_id").Exists(), "HTTP 路径应沿用原逻辑移除 previous_response_id")
+	require.False(t, gjson.GetBytes(upstream.lastBody, "instructions").Exists(), "API Key 不应注入合成 instructions")
+	require.False(t, gjson.GetBytes(upstream.lastBody, "prompt_cache_key").Exists(), "原生 Responses API Key 不应合成 prompt_cache_key")
+	require.Equal(t, float64(64), gjson.GetBytes(upstream.lastBody, "max_output_tokens").Float(), "API Key 应保留显式输出上限")
 
 	decision, _ := c.Get("openai_ws_transport_decision")
 	reason, _ := c.Get("openai_ws_transport_reason")
@@ -249,10 +278,9 @@ func TestOpenAIGatewayService_Forward_HTTPIngressStaysHTTPWhenWSEnabled(t *testi
 
 func TestOpenAIGatewayService_Forward_HTTPIngressRetriesInvalidEncryptedContentOnce(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	wsFallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
-	}))
-	defer wsFallbackServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -293,6 +321,8 @@ func TestOpenAIGatewayService_Forward_HTTPIngressRetriesInvalidEncryptedContentO
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          102,
 		Name:        "openai-apikey",
@@ -301,7 +331,7 @@ func TestOpenAIGatewayService_Forward_HTTPIngressRetriesInvalidEncryptedContentO
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsFallbackServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -335,10 +365,9 @@ func TestOpenAIGatewayService_Forward_HTTPIngressRetriesInvalidEncryptedContentO
 
 func TestOpenAIGatewayService_Forward_HTTPIngressRetriesWrappedInvalidEncryptedContentOnce(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	wsFallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
-	}))
-	defer wsFallbackServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -382,6 +411,8 @@ func TestOpenAIGatewayService_Forward_HTTPIngressRetriesWrappedInvalidEncryptedC
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          103,
 		Name:        "openai-apikey-wrapped",
@@ -390,7 +421,7 @@ func TestOpenAIGatewayService_Forward_HTTPIngressRetriesWrappedInvalidEncryptedC
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsFallbackServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -419,10 +450,9 @@ func TestOpenAIGatewayService_Forward_HTTPIngressRetriesWrappedInvalidEncryptedC
 
 func TestOpenAIGatewayService_Forward_RemovePreviousResponseIDWhenWSDisabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	wsFallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
-	}))
-	defer wsFallbackServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -451,6 +481,8 @@ func TestOpenAIGatewayService_Forward_RemovePreviousResponseIDWhenWSDisabled(t *
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          1,
 		Name:        "openai-apikey",
@@ -459,7 +491,7 @@ func TestOpenAIGatewayService_Forward_RemovePreviousResponseIDWhenWSDisabled(t *
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsFallbackServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -475,11 +507,10 @@ func TestOpenAIGatewayService_Forward_RemovePreviousResponseIDWhenWSDisabled(t *
 
 func TestOpenAIGatewayService_Forward_WSv2Dial426FallbackHTTP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	ws426Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUpgradeRequired)
 		_, _ = w.Write([]byte(`upgrade required`))
-	}))
-	defer ws426Server.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -511,6 +542,8 @@ func TestOpenAIGatewayService_Forward_WSv2Dial426FallbackHTTP(t *testing.T) {
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          12,
 		Name:        "openai-apikey",
@@ -519,7 +552,7 @@ func TestOpenAIGatewayService_Forward_WSv2Dial426FallbackHTTP(t *testing.T) {
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": ws426Server.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -537,10 +570,9 @@ func TestOpenAIGatewayService_Forward_WSv2Dial426FallbackHTTP(t *testing.T) {
 
 func TestOpenAIGatewayService_Forward_WSv2FallbackCoolingSkipWS(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -572,6 +604,8 @@ func TestOpenAIGatewayService_Forward_WSv2FallbackCoolingSkipWS(t *testing.T) {
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          21,
 		Name:        "openai-apikey",
@@ -580,7 +614,7 @@ func TestOpenAIGatewayService_Forward_WSv2FallbackCoolingSkipWS(t *testing.T) {
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -690,11 +724,10 @@ func TestNewOpenAIGatewayService_InitializesOpenAIWSResolver(t *testing.T) {
 
 func TestOpenAIGatewayService_Forward_WSv2FallbackWhenResponseAlreadyWrittenReturnsWSError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	ws426Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUpgradeRequired)
 		_, _ = w.Write([]byte(`upgrade required`))
-	}))
-	defer ws426Server.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -725,6 +758,8 @@ func TestOpenAIGatewayService_Forward_WSv2FallbackWhenResponseAlreadyWrittenRetu
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          41,
 		Name:        "openai-apikey",
@@ -733,7 +768,7 @@ func TestOpenAIGatewayService_Forward_WSv2FallbackWhenResponseAlreadyWrittenRetu
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": ws426Server.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -752,7 +787,7 @@ func TestOpenAIGatewayService_Forward_WSv2StreamEarlyCloseFallbackHTTP(t *testin
 	gin.SetMode(gin.TestMode)
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			t.Errorf("upgrade websocket failed: %v", err)
@@ -782,8 +817,7 @@ func TestOpenAIGatewayService_Forward_WSv2StreamEarlyCloseFallbackHTTP(t *testin
 		}
 		closePayload := websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "")
 		_ = conn.WriteControl(websocket.CloseMessage, closePayload, time.Now().Add(time.Second))
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -818,6 +852,8 @@ func TestOpenAIGatewayService_Forward_WSv2StreamEarlyCloseFallbackHTTP(t *testin
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          88,
 		Name:        "openai-apikey",
@@ -826,7 +862,7 @@ func TestOpenAIGatewayService_Forward_WSv2StreamEarlyCloseFallbackHTTP(t *testin
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -846,7 +882,7 @@ func TestOpenAIGatewayService_Forward_WSv2RetryFiveTimesThenFallbackHTTP(t *test
 
 	var wsAttempts atomic.Int32
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -864,8 +900,7 @@ func TestOpenAIGatewayService_Forward_WSv2RetryFiveTimesThenFallbackHTTP(t *test
 		}
 		closePayload := websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "")
 		_ = conn.WriteControl(websocket.CloseMessage, closePayload, time.Now().Add(time.Second))
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -900,6 +935,8 @@ func TestOpenAIGatewayService_Forward_WSv2RetryFiveTimesThenFallbackHTTP(t *test
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          89,
 		Name:        "openai-apikey",
@@ -908,7 +945,7 @@ func TestOpenAIGatewayService_Forward_WSv2RetryFiveTimesThenFallbackHTTP(t *test
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -928,7 +965,7 @@ func TestOpenAIGatewayService_Forward_WSv2PolicyViolationFastFallbackHTTP(t *tes
 
 	var wsAttempts atomic.Int32
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -946,8 +983,7 @@ func TestOpenAIGatewayService_Forward_WSv2PolicyViolationFastFallbackHTTP(t *tes
 		}
 		closePayload := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "")
 		_ = conn.WriteControl(websocket.CloseMessage, closePayload, time.Now().Add(time.Second))
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -981,6 +1017,8 @@ func TestOpenAIGatewayService_Forward_WSv2PolicyViolationFastFallbackHTTP(t *tes
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          8901,
 		Name:        "openai-apikey",
@@ -989,7 +1027,7 @@ func TestOpenAIGatewayService_Forward_WSv2PolicyViolationFastFallbackHTTP(t *tes
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1009,7 +1047,7 @@ func TestOpenAIGatewayService_Forward_WSv2ConnectionLimitReachedRetryThenFallbac
 
 	var wsAttempts atomic.Int32
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1033,8 +1071,7 @@ func TestOpenAIGatewayService_Forward_WSv2ConnectionLimitReachedRetryThenFallbac
 				"message": "websocket connection limit reached",
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1065,6 +1102,8 @@ func TestOpenAIGatewayService_Forward_WSv2ConnectionLimitReachedRetryThenFallbac
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          90,
 		Name:        "openai-apikey",
@@ -1073,7 +1112,7 @@ func TestOpenAIGatewayService_Forward_WSv2ConnectionLimitReachedRetryThenFallbac
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1095,7 +1134,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundRecoversByDrop
 	var wsRequestPayloads [][]byte
 	var wsRequestMu sync.Mutex
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempt := wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1140,8 +1179,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundRecoversByDrop
 				},
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1172,6 +1210,8 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundRecoversByDrop
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          91,
 		Name:        "openai-apikey",
@@ -1180,7 +1220,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundRecoversByDrop
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1212,7 +1252,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundSkipsRecoveryF
 	var wsRequestPayloads [][]byte
 	var wsRequestMu sync.Mutex
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1240,8 +1280,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundSkipsRecoveryF
 				"message": "previous response not found",
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1272,6 +1311,8 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundSkipsRecoveryF
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          92,
 		Name:        "openai-apikey",
@@ -1280,7 +1321,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundSkipsRecoveryF
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1310,7 +1351,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundSkipsRecoveryW
 	var wsRequestPayloads [][]byte
 	var wsRequestMu sync.Mutex
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1338,8 +1379,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundSkipsRecoveryW
 				"message": "previous response not found",
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1370,6 +1410,8 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundSkipsRecoveryW
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          93,
 		Name:        "openai-apikey",
@@ -1378,7 +1420,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundSkipsRecoveryW
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1407,7 +1449,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundOnlyRecoversOn
 	var wsRequestPayloads [][]byte
 	var wsRequestMu sync.Mutex
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1435,8 +1477,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundOnlyRecoversOn
 				"message": "previous response not found",
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1467,6 +1508,8 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundOnlyRecoversOn
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          94,
 		Name:        "openai-apikey",
@@ -1475,7 +1518,7 @@ func TestOpenAIGatewayService_Forward_WSv2PreviousResponseNotFoundOnlyRecoversOn
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1505,7 +1548,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversOnce(t 
 	var wsRequestPayloads [][]byte
 	var wsRequestMu sync.Mutex
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempt := wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1550,8 +1593,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversOnce(t 
 				},
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1582,6 +1624,8 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversOnce(t 
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          95,
 		Name:        "openai-apikey",
@@ -1590,14 +1634,14 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversOnce(t 
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
 		},
 	}
 
-	body := []byte(`{"model":"gpt-5.3-codex","stream":false,"previous_response_id":"resp_prev_encrypted","input":[{"type":"reasoning","encrypted_content":"gAAA"},{"type":"input_text","text":"hello"}]}`)
+	body := []byte(`{"model":"gpt-5.3-codex","stream":false,"previous_response_id":"resp_prev_encrypted","input":[{"type":"reasoning","encrypted_content":"gAAA"},{"type":"compaction","encrypted_content":"cAAA"},{"type":"input_text","text":"hello"}]}`)
 	result, err := svc.Forward(context.Background(), c, account, body)
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -1613,6 +1657,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversOnce(t 
 	require.Len(t, requests, 2)
 	require.True(t, gjson.GetBytes(requests[0], "previous_response_id").Exists(), "首轮请求应保留 previous_response_id")
 	require.True(t, gjson.GetBytes(requests[0], `input.0.encrypted_content`).Exists(), "首轮请求应保留 encrypted reasoning")
+	require.True(t, gjson.GetBytes(requests[0], `input.1.encrypted_content`).Exists(), "首轮请求应保留 encrypted compaction")
 	require.False(t, gjson.GetBytes(requests[1], "previous_response_id").Exists(), "恢复重试应移除 previous_response_id")
 	require.False(t, gjson.GetBytes(requests[1], `input.0.encrypted_content`).Exists(), "恢复重试应移除 encrypted reasoning item")
 	require.Equal(t, "input_text", gjson.GetBytes(requests[1], `input.0.type`).String())
@@ -1625,7 +1670,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWi
 	var wsRequestPayloads [][]byte
 	var wsRequestMu sync.Mutex
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1653,8 +1698,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWi
 				"message": "The encrypted content could not be verified.",
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1685,6 +1729,8 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWi
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          96,
 		Name:        "openai-apikey",
@@ -1693,7 +1739,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWi
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1724,7 +1770,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversSingleO
 	var wsRequestPayloads [][]byte
 	var wsRequestMu sync.Mutex
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempt := wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1769,8 +1815,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversSingleO
 				},
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1801,6 +1846,8 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversSingleO
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          97,
 		Name:        "openai-apikey",
@@ -1809,7 +1856,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversSingleO
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1842,7 +1889,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentKeepsPreviousRe
 	var wsRequestPayloads [][]byte
 	var wsRequestMu sync.Mutex
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempt := wsAttempts.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1887,8 +1934,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentKeepsPreviousRe
 				},
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1919,6 +1965,8 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentKeepsPreviousRe
 		toolCorrector:    NewCodexToolCorrector(),
 	}
 
+	useProtocolForwardWire(t, svc, wsHandler)
+
 	account := &Account{
 		ID:          98,
 		Name:        "openai-apikey",
@@ -1927,7 +1975,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentKeepsPreviousRe
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": protocolForwardWireBaseURL,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,8 +15,11 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
+
+var ErrOpenAITeamWorkspaceBlocked = errors.New("openai Team workspace is blocked; use a Team recovery probe")
 
 // RateLimitService 处理限流和过载状态管理
 type RateLimitService struct {
@@ -25,17 +29,28 @@ type RateLimitService struct {
 	geminiQuotaService    *GeminiQuotaService
 	tempUnschedCache      TempUnschedCache
 	timeoutCounterCache   TimeoutCounterCache
+	openAIAPIKeyHealth    OpenAIAPIKeyHealthCache
 	openAI403CounterCache OpenAI403CounterCache
 	settingService        *SettingService
 	tokenCacheInvalidator TokenCacheInvalidator
 	runtimeBlocker        AccountRuntimeBlocker
+	teamBlockStore        OpenAITeamBlockStore
 	usageCacheMu          sync.RWMutex
 	usageCache            map[int64]*geminiUsageCacheEntry
+	// Serialize persistence and remember only successfully persisted Team blocks.
+	teamDedupeMu sync.Mutex
+	teamDedupe   map[string]time.Time
 }
 
 type AccountRuntimeBlocker interface {
 	BlockAccountScheduling(account *Account, until time.Time, reason string)
 	ClearAccountSchedulingBlock(accountID int64)
+}
+
+// OpenAITeamRuntimeBlocker clears the in-process fast-path after the durable
+// Team state has been recovered successfully.
+type OpenAITeamRuntimeBlocker interface {
+	ClearOpenAITeamScheduling(teamID string)
 }
 
 // SuccessfulTestRecoveryResult 表示测试成功后恢复了哪些运行时状态。
@@ -89,6 +104,11 @@ func (s *RateLimitService) SetTimeoutCounterCache(cache TimeoutCounterCache) {
 	s.timeoutCounterCache = cache
 }
 
+// SetOpenAIAPIKeyHealthCache sets the optional rolling-window API-key health store.
+func (s *RateLimitService) SetOpenAIAPIKeyHealthCache(cache OpenAIAPIKeyHealthCache) {
+	s.openAIAPIKeyHealth = cache
+}
+
 // SetOpenAI403CounterCache 设置 OpenAI 403 连续失败计数器（可选依赖）
 func (s *RateLimitService) SetOpenAI403CounterCache(cache OpenAI403CounterCache) {
 	s.openAI403CounterCache = cache
@@ -106,6 +126,11 @@ func (s *RateLimitService) SetTokenCacheInvalidator(invalidator TokenCacheInvali
 
 func (s *RateLimitService) SetAccountRuntimeBlocker(blocker AccountRuntimeBlocker) {
 	s.runtimeBlocker = blocker
+}
+
+// SetOpenAITeamBlockStore injects the persistent Team workspace circuit breaker.
+func (s *RateLimitService) SetOpenAITeamBlockStore(store OpenAITeamBlockStore) {
+	s.teamBlockStore = store
 }
 
 func (s *RateLimitService) notifyAccountSchedulingBlocked(account *Account, until time.Time, reason string) {
@@ -134,7 +159,8 @@ const (
 
 // CheckErrorPolicy 检查自定义错误码和临时不可调度规则。
 // 自定义错误码开启时覆盖后续所有逻辑（包括临时不可调度）。
-func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Account, statusCode int, responseBody []byte) ErrorPolicyResult {
+func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) ErrorPolicyResult {
+	ctx = upstreamErrorModelContext(ctx, requestedModel)
 	if account.IsCustomErrorCodesEnabled() {
 		if account.ShouldHandleErrorCode(statusCode) {
 			return ErrorPolicyMatched
@@ -151,9 +177,23 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 	return ErrorPolicyNone
 }
 
+// upstreamErrorDiagnosticMessageKey overrides persisted and logged text while
+// keeping the original response available to account policy matchers.
+type upstreamErrorDiagnosticMessageKey struct{}
+
 // HandleUpstreamError 处理上游错误响应，标记账号状态
 // 返回是否应该停止该账号的调度
-func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) (shouldDisable bool) {
+func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) (shouldDisable bool) {
+	ctx = upstreamErrorModelContext(ctx, requestedModel)
+	if teamAlreadyHandled, _ := ctx.Value(openAITeamDeactivationHandledContextKey{}).(bool); teamAlreadyHandled {
+		return true
+	}
+	if s.HandleOpenAITeamWorkspaceDeactivation(ctx, account, statusCode, headers, responseBody) {
+		return true
+	}
+	if account.Platform == PlatformOpenAI && (isOpenAIUpstreamCapacityShedEvent(responseBody) || statusCode == 529) {
+		return false
+	}
 	customErrorCodesEnabled := account.IsCustomErrorCodesEnabled()
 
 	// 池模式默认不标记本地账号状态；仅当用户显式配置自定义错误码时按本地策略处理。
@@ -169,6 +209,10 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		return false
 	}
 
+	if s.handleModelScopedUpstreamError(ctx, account, statusCode, responseBody) {
+		return true
+	}
+
 	// 先尝试临时不可调度规则（401除外）
 	// 如果匹配成功，直接返回，不执行后续禁用逻辑
 	if statusCode != 401 {
@@ -177,7 +221,10 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		}
 	}
 
-	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(responseBody))
+	upstreamMsg, overridden := ctx.Value(upstreamErrorDiagnosticMessageKey{}).(string)
+	if !overridden {
+		upstreamMsg = strings.TrimSpace(extractUpstreamErrorMessage(responseBody))
+	}
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 	if upstreamMsg != "" {
 		upstreamMsg = truncateForLog([]byte(upstreamMsg), 512)
@@ -226,7 +273,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		}
 		// OAuth 账号在 401 错误时临时不可调度（给 token 刷新窗口）；非 OAuth 账号保持原有 SetError 行为。
 		// Antigravity 除外：其 401 由 applyErrorPolicy 的 temp_unschedulable_rules 自行控制。
-		if account.Type == AccountTypeOAuth && account.Platform != PlatformAntigravity {
+		if account.Type == AccountTypeOAuth {
 			// 1. 失效缓存
 			if s.tokenCacheInvalidator != nil {
 				if err := s.tokenCacheInvalidator.InvalidateToken(ctx, account); err != nil {
@@ -244,20 +291,37 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 				shouldDisable = true
 				break
 			}
-			// 2. 设置 expires_at 为当前时间，强制下次请求刷新 token
-			if account.Credentials == nil {
-				account.Credentials = make(map[string]any)
-			}
-			account.Credentials["expires_at"] = time.Now().Format(time.RFC3339)
-			if err := persistAccountCredentials(ctx, s.accountRepo, account, account.Credentials); err != nil {
-				slog.Warn("oauth_401_force_refresh_update_failed", "account_id", account.ID, "error", err)
-			} else {
-				slog.Info("oauth_401_force_refresh_set", "account_id", account.ID, "platform", account.Platform)
+			// Antigravity 通过专属 extra 标记强制刷新，其他 OAuth 平台通过 expires_at。
+			if account.Platform != PlatformAntigravity {
+				// 2. 设置 expires_at 为当前时间，强制下次请求刷新 token
+				if account.Credentials == nil {
+					account.Credentials = make(map[string]any)
+				}
+				account.Credentials["expires_at"] = time.Now().Format(time.RFC3339)
+				if err := persistAccountCredentials(ctx, s.accountRepo, account, account.Credentials); err != nil {
+					slog.Warn("oauth_401_force_refresh_update_failed", "account_id", account.ID, "error", err)
+				} else {
+					slog.Info("oauth_401_force_refresh_set", "account_id", account.ID, "platform", account.Platform)
+				}
 			}
 			// 3. 临时不可调度，替代 SetError（保持 status=active 让刷新服务能拾取）
 			msg := "Authentication failed (401): invalid or expired credentials"
 			if upstreamMsg != "" {
 				msg = "OAuth 401: " + upstreamMsg
+			}
+			if account.Platform == PlatformAntigravity {
+				extraUpdates := antigravityForceTokenRefreshExtra("401_invalid")
+				if err := s.accountRepo.UpdateExtra(ctx, account.ID, extraUpdates); err != nil {
+					slog.Warn("antigravity_401_force_refresh_mark_failed", "account_id", account.ID, "error", err)
+				} else {
+					if account.Extra == nil {
+						account.Extra = make(map[string]any, len(extraUpdates))
+					}
+					for k, v := range extraUpdates {
+						account.Extra[k] = v
+					}
+					slog.Info("antigravity_401_force_refresh_marked", "account_id", account.ID)
+				}
 			}
 			cooldownMinutes := s.cfg.RateLimit.OAuth401CooldownMinutes
 			if cooldownMinutes <= 0 {
@@ -279,10 +343,10 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			shouldDisable = true
 		}
 	case 402:
-		// OpenAI: deactivated_workspace 表示工作区已停用，直接标记 error
-		if account.Platform == PlatformOpenAI && gjson.GetBytes(responseBody, "detail.code").String() == "deactivated_workspace" {
-			msg := "Workspace deactivated (402): workspace has been deactivated"
-			s.handleAuthError(ctx, account, msg)
+		// 国产供应商（kimi/zhipu/deepseek）：余额不足是可恢复状态（充值后即可继续用），
+		// 不能走 handleAuthError 永久置 status=error。改为可恢复的临时停调。
+		if account.IsCNProvider() {
+			s.handleCNProviderInsufficientBalance(ctx, account, upstreamMsg)
 			shouldDisable = true
 			break
 		}
@@ -329,6 +393,59 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	}
 
 	return shouldDisable
+}
+
+type openAITeamDeactivationHandledContextKey struct{}
+
+// MarkOpenAITeamWorkspaceDeactivationHandled prevents a passthrough path that
+// already persisted the Team event from performing the same transaction twice.
+func MarkOpenAITeamWorkspaceDeactivationHandled(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openAITeamDeactivationHandledContextKey{}, true)
+}
+
+// HandleOpenAITeamWorkspaceDeactivation persists the Team-wide breaker before
+// an account-local policy can intercept the response. Gateway passthrough
+// paths call it directly because they return before regular error processing.
+func (s *RateLimitService) HandleOpenAITeamWorkspaceDeactivation(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) bool {
+	if s != nil && s.settingService != nil && !s.settingService.IsOpenAITeamLinkedResolverEnabled(ctx) {
+		return false
+	}
+	if s == nil || account == nil || account.Platform != PlatformOpenAI || !IsOpenAITeamWorkspaceDeactivated(statusCode, responseBody) {
+		return false
+	}
+	teamID := strings.TrimSpace(account.GetChatGPTAccountID())
+	if teamID == "" {
+		return false
+	}
+	s.teamDedupeMu.Lock()
+	defer s.teamDedupeMu.Unlock()
+	now := time.Now()
+	if until, ok := s.teamDedupe[teamID]; ok && now.Before(until) {
+		return true
+	}
+	// Expired entries must not accumulate when many Teams deactivate over time.
+	for id, until := range s.teamDedupe {
+		if !now.Before(until) {
+			delete(s.teamDedupe, id)
+		}
+	}
+	requestID := openAITeamBlockRequestID(headers, teamID, account.ID, responseBody)
+	until := now.Add(openAITeamBlockTTL)
+	if s.teamBlockStore == nil {
+		slog.Error("openai_team_workspace_store_unavailable", "account_id", account.ID, "team_id", teamID, "request_id", requestID)
+		return true
+	}
+	created, err := s.teamBlockStore.BlockTeamAtomically(ctx, teamID, requestID, account.ID, until)
+	if err != nil {
+		slog.Error("openai_team_workspace_block_failed", "account_id", account.ID, "team_id", teamID, "request_id", requestID, "error", err)
+		return true
+	}
+	if s.teamDedupe == nil {
+		s.teamDedupe = make(map[string]time.Time)
+	}
+	s.teamDedupe[teamID] = until
+	slog.Warn("openai_team_workspace_deactivated", "account_id", account.ID, "team_id", teamID, "request_id", requestID, "event_created", created, "block_until", until)
+	return true
 }
 
 // PreCheckUsage proactively checks local quota before dispatching a request.
@@ -735,14 +852,43 @@ func buildForbiddenErrorMessage(prefix string, upstreamMsg string, responseBody 
 	return prefix + fallback
 }
 
-// handle403 处理 403 Forbidden 错误
-// Antigravity 平台区分 validation/violation/generic 三种类型，均 SetError 永久禁用；
+// handle403 处理 403 Forbidden 错误。Cloudflare 1010 是请求/边缘级拦截，
+// 不应将其视为账号级故障；其他真实 403 继续按平台策略处理：
+// Antigravity 区分 validation/violation/generic 三种类型，均 SetError 永久禁用；
+// OpenAI 与国产三家（kimi/zhipu/deepseek）走 HTML 豁免 + 累计计数 + 临时冷却；
 // 其他平台保持原有 SetError 行为。
 func (s *RateLimitService) handle403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte) (shouldDisable bool) {
+	if isCloudflareBotBlockResponse(responseBody) {
+		slog.Warn(
+			"403_cloudflare_bot_block_skips_account_penalty",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"upstream_message", upstreamMsg,
+		)
+		return false
+	}
+
 	if account.Platform == PlatformAntigravity {
 		return s.handleAntigravity403(ctx, account, upstreamMsg, responseBody)
 	}
-	if account.Platform == PlatformOpenAI {
+	// Kimi reports its transient per-account concurrency/business limit as a 403.
+	// Keep the normal 403 failover signal (true), but never feed this exact message
+	// into the escalating 403 counter that can permanently mark the account error.
+	if isCNProviderConcurrencyLimit403(account, upstreamMsg) {
+		s.handleCNProviderConcurrencyLimit403(ctx, account)
+		return true
+	}
+	// 国产供应商把配额窗口耗尽打成 403（Kimi：error.type=access_terminated_error），
+	// 这是窗口到期后自动恢复的限流信号而非封禁：按默认时长临时冷却，避免落入
+	// 下方通用 403 升级计数后被永久 SetError。
+	if isCNProviderQuotaExhausted403(account, responseBody, upstreamMsg) {
+		s.handleCNProviderQuotaExhausted403(ctx, account, upstreamMsg)
+		return true
+	}
+	// 国产供应商与 openai 同口径：HTML 403（CDN/代理拦截页）不构成账号失效证据，
+	// 且 403 在 failover 状态集里会被逐账号重放——直接 SetError 会让一个坏请求/
+	// 一层坏代理连环永久禁用整组账号。走 HTML 豁免 + N 次累计 + 临时冷却。
+	if account.Platform == PlatformOpenAI || isDomesticOpenAICompatiblePlatform(account.Platform) {
 		return s.handleOpenAI403(ctx, account, upstreamMsg, responseBody)
 	}
 	// 非 Antigravity 平台：保持原有行为
@@ -757,6 +903,23 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 }
 
 func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte) (shouldDisable bool) {
+	// 上游代理 / CDN 在请求到达 OpenAI API 之前就拦下时，回的是 HTML 403 页面而不是
+	// {"error":{...}} 结构化错误。这类响应描述的是「这条链路 / 这个端点被挡了」，
+	// 不构成账号凭据或权限失效的证据。
+	//
+	// 据此写账号状态会把请求级错误放大成账号级处罚：首次即 temp-unschedulable，
+	// 连续 openAI403DisableThreshold 次直接永久禁用；而 403 又在 failover 状态集里，
+	// 同一个坏请求会被逐个账号重放，足以把整组账号打下线。
+	// 这里只跳过账号处罚（不计数），不改变 failover 行为——换个走不同代理的账号仍有可能成功。
+	if isHTMLResponse(responseBody) {
+		slog.Warn(
+			"openai_403_html_body_skips_account_penalty",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"upstream_message", upstreamMsg,
+		)
+		return false
+	}
 	msg := buildForbiddenErrorMessage(
 		"Access forbidden (403):",
 		upstreamMsg,
@@ -799,6 +962,75 @@ func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account
 		"threshold", openAI403DisableThreshold,
 	)
 	return true
+}
+
+// isCloudflareBotBlockResponse reports Cloudflare's WAF bot-signature response
+// (error code 1010). The upstream never reached the account API, so this is a
+// request/edge-level failure and must not consume the account 403 strike budget.
+func isCloudflareBotBlockResponse(body []byte) bool {
+	normalized := strings.ToLower(strings.TrimSpace(string(body)))
+	var payload any
+	if json.Unmarshal(body, &payload) == nil {
+		return containsCloudflareBotBlockCode(payload)
+	}
+	return strings.Contains(normalized, "error code: 1010")
+}
+
+func containsCloudflareBotBlockCode(value any) bool {
+	switch node := value.(type) {
+	case map[string]any:
+		cloudflareError := false
+		for key, child := range node {
+			if strings.EqualFold(key, "cloudflare_error") {
+				if is, ok := child.(bool); ok && is {
+					cloudflareError = true
+				}
+			}
+		}
+		for key, child := range node {
+			if strings.EqualFold(key, "error_name") {
+				if name, ok := child.(string); ok && strings.EqualFold(strings.TrimSpace(name), "browser_signature_banned") {
+					return true
+				}
+			}
+			if cloudflareError && (strings.EqualFold(key, "code") || strings.EqualFold(key, "error_code")) {
+				if isCloudflareBotBlockCode(child) {
+					return true
+				}
+			}
+			if containsCloudflareBotBlockCode(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range node {
+			if containsCloudflareBotBlockCode(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCloudflareBotBlockCode(value any) bool {
+	switch code := value.(type) {
+	case float64:
+		return code == 1010
+	case json.Number:
+		return code == "1010"
+	case string:
+		return strings.TrimSpace(code) == "1010"
+	default:
+		return false
+	}
+}
+
+// isHTMLResponse 判断响应体是否为 HTML 页面（CDN/代理拦截页），只认
+// <!doctype html 与 <html 前缀。
+func isHTMLResponse(body []byte) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(string(body)))
+	return strings.HasPrefix(trimmed, "<!doctype html") ||
+		strings.HasPrefix(trimmed, "<html")
 }
 
 // handleAntigravity403 处理 Antigravity 平台的 403 错误
@@ -861,6 +1093,11 @@ func (s *RateLimitService) handleCustomErrorCode(ctx context.Context, account *A
 // handle429 处理429限流错误
 // 解析响应头获取重置时间，标记账号为限流状态
 func (s *RateLimitService) handle429(ctx context.Context, account *Account, headers http.Header, responseBody []byte) {
+	// 国产供应商（kimi/zhipu/deepseek）的余额不足 429 走可恢复的临时停调；
+	// 未命中则继续默认 429 逻辑（频率型 429 没有重置头时走秒级回退冷却）。
+	if s.applyCNProviderReactive429(ctx, account, responseBody) {
+		return
+	}
 	// 1. OpenAI 平台：优先尝试解析 x-codex-* 响应头（用于 rate_limit_exceeded）
 	if account.Platform == PlatformOpenAI {
 		persistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
@@ -1046,20 +1283,8 @@ func calculateOpenAI429ResetTime(headers http.Header) *time.Time {
 		return &resetAt
 	}
 
-	// 都未达到100%但收到429，使用较长的重置时间
-	var maxResetSecs int
-	if normalized.Reset7dSeconds != nil && *normalized.Reset7dSeconds > maxResetSecs {
-		maxResetSecs = *normalized.Reset7dSeconds
-	}
-	if normalized.Reset5hSeconds != nil && *normalized.Reset5hSeconds > maxResetSecs {
-		maxResetSecs = *normalized.Reset5hSeconds
-	}
-	if maxResetSecs > 0 {
-		resetAt := now.Add(time.Duration(maxResetSecs) * time.Second)
-		slog.Info("openai_429_using_max_reset", "max_reset_seconds", maxResetSecs, "reset_at", resetAt)
-		return &resetAt
-	}
-
+	// 未达到100%时，reset-after 只代表窗口信息，不能证明账号配额耗尽。
+	// 这类瞬时429必须回到可配置的兜底路径，避免未耗尽账号被长时间排除。
 	return nil
 }
 
@@ -1436,13 +1661,16 @@ func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Acc
 
 // ClearRateLimit 清除账号的限流状态
 func (s *RateLimitService) ClearRateLimit(ctx context.Context, accountID int64) error {
+	if err := s.ensureNoActiveOpenAITeamBlock(ctx, accountID); err != nil {
+		return err
+	}
 	if err := s.accountRepo.ClearRateLimit(ctx, accountID); err != nil {
 		return err
 	}
 	if err := s.accountRepo.ClearAntigravityQuotaScopes(ctx, accountID); err != nil {
 		return err
 	}
-	if err := s.accountRepo.ClearModelRateLimits(ctx, accountID); err != nil {
+	if err := clearAccountModelRateLimits(ctx, s.accountRepo, accountID); err != nil {
 		return err
 	}
 	// 清除限流时一并清理临时不可调度状态，避免周限/窗口重置后仍被本地临时状态阻断。
@@ -1470,6 +1698,9 @@ func (s *RateLimitService) ResetOpenAI403Counter(ctx context.Context, accountID 
 
 // RecoverAccountState 按需恢复账号的可恢复运行时状态。
 func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID int64, options AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
+	if err := s.ensureNoActiveOpenAITeamBlock(ctx, accountID); err != nil {
+		return nil, err
+	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
 		return nil, err
@@ -1510,7 +1741,123 @@ func (s *RateLimitService) RecoverAccountAfterSuccessfulTest(ctx context.Context
 	return s.RecoverAccountState(ctx, accountID, AccountRecoveryOptions{})
 }
 
+// ClaimOpenAITeamProbe grants a due Team block to one probe execution.
+func (s *RateLimitService) ClaimOpenAITeamProbe(ctx context.Context, accountID int64, owner string) (*OpenAITeamProbeLease, error) {
+	if s != nil && s.settingService != nil && !s.settingService.IsOpenAITeamLinkedResolverEnabled(ctx) {
+		return nil, nil
+	}
+	return s.claimOpenAITeamProbe(ctx, accountID, owner, false)
+}
+
+// ClaimOpenAITeamProbeNow starts an administrator-requested recovery probe for
+// an active Team block. Successful completion still uses the normal CAS clear.
+func (s *RateLimitService) ClaimOpenAITeamProbeNow(ctx context.Context, accountID int64, owner string) (*OpenAITeamProbeLease, error) {
+	if s != nil && s.settingService != nil && !s.settingService.IsOpenAITeamLinkedResolverEnabled(ctx) {
+		return nil, nil
+	}
+	return s.claimOpenAITeamProbe(ctx, accountID, owner, true)
+}
+
+func (s *RateLimitService) claimOpenAITeamProbe(ctx context.Context, accountID int64, owner string, force bool) (*OpenAITeamProbeLease, error) {
+	if s == nil || s.teamBlockStore == nil || s.accountRepo == nil {
+		return nil, nil
+	}
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	teamID := strings.TrimSpace(account.GetChatGPTAccountID())
+	if teamID == "" {
+		return nil, nil
+	}
+	owner = strings.TrimSpace(owner) + ":" + uuid.NewString()
+	if force {
+		return s.teamBlockStore.ClaimProbeNow(ctx, teamID, owner, time.Now().Add(2*time.Minute))
+	}
+	return s.teamBlockStore.ClaimDueProbe(ctx, teamID, owner, time.Now().Add(2*time.Minute))
+}
+
+// ListDueOpenAITeamProbeTargets finds expired Team blocks that require an
+// independent recovery probe. It does not depend on an account test plan.
+func (s *RateLimitService) ListDueOpenAITeamProbeTargets(ctx context.Context, limit int) ([]OpenAITeamProbeTarget, error) {
+	if s != nil && s.settingService != nil && !s.settingService.IsOpenAITeamLinkedResolverEnabled(ctx) {
+		return nil, nil
+	}
+	if s == nil || s.teamBlockStore == nil {
+		return nil, nil
+	}
+	return s.teamBlockStore.ListDueProbeTargets(ctx, limit)
+}
+
+// HasActiveOpenAITeamBlock prevents a manual single-account recovery from
+// bypassing the Team-wide probe and transactional recovery protocol.
+func (s *RateLimitService) HasActiveOpenAITeamBlock(ctx context.Context, accountID int64) (bool, error) {
+	if s == nil || s.teamBlockStore == nil || s.accountRepo == nil {
+		return false, nil
+	}
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		return false, err
+	}
+	teamID := strings.TrimSpace(account.GetChatGPTAccountID())
+	if teamID == "" {
+		return false, nil
+	}
+	return s.HasActiveOpenAITeamBlockForTeam(ctx, teamID)
+}
+
+// HasActiveOpenAITeamBlockForTeam reads the durable Team truth used to expire
+// in-process fast-path entries safely across application instances.
+func (s *RateLimitService) HasActiveOpenAITeamBlockForTeam(ctx context.Context, teamID string) (bool, error) {
+	if s == nil || s.teamBlockStore == nil || strings.TrimSpace(teamID) == "" {
+		return false, nil
+	}
+	return s.teamBlockStore.HasActiveBlock(ctx, strings.TrimSpace(teamID))
+}
+
+// GetOpenAITeamBlockStatus returns only operational state for the admin UI.
+func (s *RateLimitService) GetOpenAITeamBlockStatus(ctx context.Context, accountID int64) (*OpenAITeamBlockStatus, error) {
+	if s == nil || s.teamBlockStore == nil || s.accountRepo == nil {
+		return nil, nil
+	}
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	teamID := strings.TrimSpace(account.GetChatGPTAccountID())
+	if teamID == "" {
+		return nil, nil
+	}
+	return s.teamBlockStore.GetActiveBlockStatus(ctx, teamID)
+}
+
+func (s *RateLimitService) CompleteOpenAITeamProbe(ctx context.Context, lease *OpenAITeamProbeLease, succeeded bool) error {
+	if s != nil && s.settingService != nil && !s.settingService.IsOpenAITeamLinkedResolverEnabled(ctx) {
+		return nil
+	}
+	if s == nil || s.teamBlockStore == nil || lease == nil {
+		return nil
+	}
+	if succeeded {
+		cleared, err := s.teamBlockStore.ClearTeamAfterProbe(ctx, *lease)
+		if err == nil && cleared {
+			s.teamDedupeMu.Lock()
+			delete(s.teamDedupe, strings.TrimSpace(lease.TeamID))
+			s.teamDedupeMu.Unlock()
+			if runtimeBlocker, ok := s.runtimeBlocker.(OpenAITeamRuntimeBlocker); ok {
+				runtimeBlocker.ClearOpenAITeamScheduling(lease.TeamID)
+			}
+		}
+		return err
+	}
+	_, err := s.teamBlockStore.ReblockTeamAfterProbe(ctx, *lease, time.Now().Add(openAITeamBlockTTL))
+	return err
+}
+
 func (s *RateLimitService) ClearTempUnschedulable(ctx context.Context, accountID int64) error {
+	if err := s.ensureNoActiveOpenAITeamBlock(ctx, accountID); err != nil {
+		return err
+	}
 	if err := s.accountRepo.ClearTempUnschedulable(ctx, accountID); err != nil {
 		return err
 	}
@@ -1520,10 +1867,21 @@ func (s *RateLimitService) ClearTempUnschedulable(ctx context.Context, accountID
 		}
 	}
 	// 同时清除模型级别限流
-	if err := s.accountRepo.ClearModelRateLimits(ctx, accountID); err != nil {
+	if err := clearAccountModelRateLimits(ctx, s.accountRepo, accountID); err != nil {
 		slog.Warn("clear_model_rate_limits_on_temp_unsched_reset_failed", "account_id", accountID, "error", err)
 	}
 	s.notifyAccountSchedulingBlockCleared(accountID)
+	return nil
+}
+
+func (s *RateLimitService) ensureNoActiveOpenAITeamBlock(ctx context.Context, accountID int64) error {
+	active, err := s.HasActiveOpenAITeamBlock(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if active {
+		return ErrOpenAITeamWorkspaceBlocked
+	}
 	return nil
 }
 
@@ -1606,7 +1964,8 @@ func (s *RateLimitService) GetTempUnschedStatus(ctx context.Context, accountID i
 	return state, nil
 }
 
-func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account *Account, statusCode int, responseBody []byte) bool {
+func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) bool {
+	ctx = upstreamErrorModelContext(ctx, requestedModel)
 	if account == nil {
 		return false
 	}
@@ -1618,6 +1977,35 @@ func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account 
 
 const tempUnschedBodyMaxBytes = 64 << 10
 const tempUnschedMessageMaxBytes = 2048
+
+type tempUnschedulableRuleMatch struct {
+	rule           TempUnschedulableRule
+	ruleIndex      int
+	matchedKeyword string
+}
+
+func matchTempUnschedulableRules(account *Account, statusCode int, responseBody []byte) []tempUnschedulableRuleMatch {
+	if account == nil || !account.IsTempUnschedulableEnabled() || statusCode <= 0 || len(responseBody) == 0 {
+		return nil
+	}
+	rules := account.GetTempUnschedulableRules()
+	body := responseBody
+	if len(body) > tempUnschedBodyMaxBytes {
+		body = body[:tempUnschedBodyMaxBytes]
+	}
+	bodyLower := strings.ToLower(string(body))
+	matches := make([]tempUnschedulableRuleMatch, 0, 1)
+	for idx, rule := range rules {
+		if rule.ErrorCode != statusCode || len(rule.Keywords) == 0 {
+			continue
+		}
+		matchedKeyword := matchTempUnschedKeyword(bodyLower, rule.Keywords)
+		if matchedKeyword != "" {
+			matches = append(matches, tempUnschedulableRuleMatch{rule: rule, ruleIndex: idx, matchedKeyword: matchedKeyword})
+		}
+	}
+	return matches
+}
 
 func (s *RateLimitService) tryTempUnschedulable(ctx context.Context, account *Account, statusCode int, responseBody []byte) bool {
 	if account == nil {
@@ -1716,14 +2104,34 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 
 	now := time.Now()
 	until := now.Add(time.Duration(rule.DurationMinutes) * time.Minute)
+	if normalizeTempUnschedScope(rule.Scope) == TempUnschedScopeModel {
+		model := upstreamErrorModel(ctx, account)
+		if model == "" {
+			return false
+		} // Never turn a model rule into an account-wide pause.
+		if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, model, until); err != nil {
+			slog.Warn("model_temp_unsched_set_failed", "account_id", account.ID, "model", model, "error", err)
+			return false
+		}
+		s.notifyModelCooldownPersisted(ctx, account.ID)
+		if outcome, _ := ctx.Value(upstreamErrorOutcomeKey{}).(*upstreamErrorOutcome); outcome != nil {
+			outcome.modelOnly = true
+		}
+		return true
+	}
 
+	diagnostic, overridden := ctx.Value(upstreamErrorDiagnosticMessageKey{}).(string)
+	if !overridden {
+		diagnostic = truncateTempUnschedMessage(responseBody, tempUnschedMessageMaxBytes)
+	}
 	state := &TempUnschedState{
 		UntilUnix:       until.Unix(),
 		TriggeredAtUnix: now.Unix(),
 		StatusCode:      statusCode,
 		MatchedKeyword:  matchedKeyword,
 		RuleIndex:       ruleIndex,
-		ErrorMessage:    truncateTempUnschedMessage(responseBody, tempUnschedMessageMaxBytes),
+		Scope:           TempUnschedScopeAccount,
+		ErrorMessage:    diagnostic,
 	}
 
 	reason := ""

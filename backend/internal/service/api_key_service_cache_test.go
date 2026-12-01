@@ -119,6 +119,40 @@ func (s *authRepoStub) GetRateLimitData(ctx context.Context, id int64) (*APIKeyR
 	panic("unexpected GetRateLimitData call")
 }
 
+// Keep the last pre-video-pricing schema explicit, not relative to the current version.
+func TestAPIKeyServiceGetByKeyReloadsPreVideoPricingSnapshot(t *testing.T) {
+	groupID := int64(86)
+	price := 0.07
+	currentGroup := &Group{ID: groupID, Platform: PlatformGrok, RateMultiplier: 1,
+		VideoRateIndependent: true, VideoRateMultiplier: 2.5, VideoPrice720P: &price}
+	legacy := &APIKeyAuthCacheEntry{Snapshot: &APIKeyAuthSnapshot{
+		Version: 13, APIKeyID: 1, UserID: 2, GroupID: &groupID, Status: StatusActive,
+		User:  APIKeyAuthUserSnapshot{ID: 2, Status: StatusActive},
+		Group: &APIKeyAuthGroupSnapshot{ID: groupID, Platform: PlatformGrok, RateMultiplier: 1},
+	}}
+	cache := &authCacheStub{
+		getAuthCache: func(context.Context, string) (*APIKeyAuthCacheEntry, error) { return legacy, nil },
+	}
+	var loads int
+	repo := &authRepoStub{getByKeyForAuth: func(_ context.Context, key string) (*APIKey, error) {
+		require.Equal(t, "fixture-pre-video-pricing", key)
+		loads++
+		return &APIKey{ID: 1, UserID: 2, User: &User{ID: 2, Status: StatusActive},
+			GroupID: &groupID, Group: currentGroup, Status: StatusActive}, nil
+	}}
+	svc := NewAPIKeyService(repo, nil, nil, nil, nil, cache,
+		&config.Config{APIKeyAuth: config.APIKeyAuthCacheConfig{L2TTLSeconds: 60}})
+	key, err := svc.GetByKey(t.Context(), "fixture-pre-video-pricing")
+	require.NoError(t, err)
+	require.Equal(t, 1, loads)
+	require.Equal(t, []string{svc.authCacheKey(key.Key)}, cache.setAuthKeys)
+	require.NotNil(t, key.Group)
+	require.True(t, key.Group.VideoRateIndependent)
+	require.Equal(t, 2.5, key.Group.VideoRateMultiplier)
+	require.NotNil(t, key.Group.VideoPrice720P)
+	require.Equal(t, price, *key.Group.VideoPrice720P)
+}
+
 type authCacheStub struct {
 	getAuthCache   func(ctx context.Context, key string) (*APIKeyAuthCacheEntry, error)
 	setAuthKeys    []string

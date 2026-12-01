@@ -22,6 +22,28 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const wsSuccessFixtureOrigin = "http://ws-success-fixture.invalid"
+
+// Use the real HTTP Upgrade and WebSocket frame codecs on httptest's in-memory
+// network. Reject any other destination instead of passing it to a transport.
+func newWSSuccessWireClient(t *testing.T, target string, handler http.Handler) *http.Client {
+	t.Helper()
+	transport := httptest.NewTestServer(t, handler).Client().Transport
+	return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != target || req.Host != req.URL.Host {
+			return nil, errors.New("unexpected WS success fixture target")
+		}
+		return transport.RoundTrip(req)
+	})}
+}
+
+func newWSSuccessWirePool(t *testing.T, cfg *config.Config, client *http.Client) *openAIWSConnPool {
+	t.Helper()
+	pool := newOpenAIWSConnPoolWithHTTPClient(cfg, client)
+	t.Cleanup(pool.Close)
+	return pool
+}
+
 func TestOpenAIGatewayService_Forward_WSv2_SuccessAndBindSticky(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -34,7 +56,7 @@ func TestOpenAIGatewayService_Forward_WSv2_SuccessAndBindSticky(t *testing.T) {
 	receivedCh := make(chan receivedPayload, 1)
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsClient := newWSSuccessWireClient(t, wsSuccessFixtureOrigin+"/v1/responses", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			t.Errorf("upgrade websocket failed: %v", err)
@@ -85,7 +107,6 @@ func TestOpenAIGatewayService_Forward_WSv2_SuccessAndBindSticky(t *testing.T) {
 			return
 		}
 	}))
-	defer wsServer.Close()
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -123,6 +144,7 @@ func TestOpenAIGatewayService_Forward_WSv2_SuccessAndBindSticky(t *testing.T) {
 		cache:            cache,
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     newWSSuccessWirePool(t, cfg, wsClient),
 	}
 
 	account := &Account{
@@ -135,7 +157,7 @@ func TestOpenAIGatewayService_Forward_WSv2_SuccessAndBindSticky(t *testing.T) {
 		Concurrency: 2,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": wsSuccessFixtureOrigin,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -176,7 +198,7 @@ func TestOpenAIGatewayService_Forward_WSv2_ImageGenerationCountsOutputs(t *testi
 
 	receivedCh := make(chan string, 1)
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsClient := newWSSuccessWireClient(t, wsSuccessFixtureOrigin+"/v1/responses", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			t.Errorf("upgrade websocket failed: %v", err)
@@ -213,6 +235,7 @@ func TestOpenAIGatewayService_Forward_WSv2_ImageGenerationCountsOutputs(t *testi
 					map[string]any{
 						"id":     "ig_ws_1",
 						"type":   "image_generation_call",
+						"status": "in_progress",
 						"result": "final-image",
 					},
 				},
@@ -226,7 +249,6 @@ func TestOpenAIGatewayService_Forward_WSv2_ImageGenerationCountsOutputs(t *testi
 			return
 		}
 	}))
-	defer wsServer.Close()
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -261,6 +283,7 @@ func TestOpenAIGatewayService_Forward_WSv2_ImageGenerationCountsOutputs(t *testi
 		cache:            &stubGatewayCache{},
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     newWSSuccessWirePool(t, cfg, wsClient),
 	}
 
 	account := &Account{
@@ -273,7 +296,7 @@ func TestOpenAIGatewayService_Forward_WSv2_ImageGenerationCountsOutputs(t *testi
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": wsSuccessFixtureOrigin,
 			"model_mapping": map[string]any{
 				"gpt-5.4-mini": "gpt-image-2",
 			},
@@ -295,6 +318,8 @@ func TestOpenAIGatewayService_Forward_WSv2_ImageGenerationCountsOutputs(t *testi
 	require.Equal(t, 4, result.Usage.OutputTokens)
 	require.True(t, result.OpenAIWSMode)
 	require.Equal(t, "resp_ws_image_1", gjson.GetBytes(rec.Body.Bytes(), "id").String())
+	require.Equal(t, "completed", gjson.GetBytes(rec.Body.Bytes(), "output.0.status").String())
+	require.Equal(t, "final-image", gjson.GetBytes(rec.Body.Bytes(), "output.0.result").String())
 
 	received := <-receivedCh
 	require.Equal(t, openAIImagesResponsesMainModel, gjson.Get(received, "model").String())
@@ -414,7 +439,7 @@ func TestOpenAIGatewayService_Forward_WSv2_PoolReuseNotOneToOne(t *testing.T) {
 	var upgradeCount atomic.Int64
 	var sequence atomic.Int64
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsClient := newWSSuccessWireClient(t, wsSuccessFixtureOrigin+"/v1/responses", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upgradeCount.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -456,7 +481,6 @@ func TestOpenAIGatewayService_Forward_WSv2_PoolReuseNotOneToOne(t *testing.T) {
 			}
 		}
 	}))
-	defer wsServer.Close()
 
 	cfg := &config.Config{}
 	cfg.Security.URLAllowlist.Enabled = false
@@ -479,6 +503,7 @@ func TestOpenAIGatewayService_Forward_WSv2_PoolReuseNotOneToOne(t *testing.T) {
 		cache:            &stubGatewayCache{},
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     newWSSuccessWirePool(t, cfg, wsClient),
 	}
 	account := &Account{
 		ID:          19,
@@ -490,7 +515,7 @@ func TestOpenAIGatewayService_Forward_WSv2_PoolReuseNotOneToOne(t *testing.T) {
 		Concurrency: 2,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": wsSuccessFixtureOrigin,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -602,8 +627,9 @@ func TestOpenAIGatewayService_Forward_WSv2_OAuthOriginatorCompatibility(t *testi
 		originator     string
 		wantOriginator string
 	}{
-		{name: "desktop originator preserved", originator: "Codex Desktop", wantOriginator: "Codex Desktop"},
-		{name: "vscode originator preserved", originator: "codex_vscode", wantOriginator: "codex_vscode"},
+		// V02-T15：WS 握手与 HTTP 出站共用身份收口，客户端自报 originator 不参与构造。
+		{name: "desktop originator unified", originator: "Codex Desktop", wantOriginator: "codex_cli_rs"},
+		{name: "vscode originator unified", originator: "codex_vscode", wantOriginator: "codex_cli_rs"},
 		{name: "official ua fallback to codex_cli_rs", userAgent: "Codex Desktop/1.2.3", wantOriginator: "codex_cli_rs"},
 	}
 
@@ -669,6 +695,8 @@ func TestOpenAIGatewayService_Forward_WSv2_OAuthOriginatorCompatibility(t *testi
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, tt.wantOriginator, captureDialer.lastHeaders.Get("originator"))
+			require.Equal(t, codexCLIUserAgent, captureDialer.lastHeaders.Get("user-agent"))
+			require.Equal(t, codexCLIVersion, captureDialer.lastHeaders.Get("version"))
 		})
 	}
 }
@@ -804,7 +832,7 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 	var connIndex atomic.Int64
 	headersCh := make(chan http.Header, 4)
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsClient := newWSSuccessWireClient(t, wsSuccessFixtureOrigin+"/v1/responses", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		idx := connIndex.Add(1)
 		headersCh <- cloneHeader(r.Header)
 
@@ -842,7 +870,6 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 			return
 		}
 	}))
-	defer wsServer.Close()
 
 	cfg := &config.Config{}
 	cfg.Security.URLAllowlist.Enabled = false
@@ -861,6 +888,7 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 		cache:            &stubGatewayCache{},
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     newWSSuccessWirePool(t, cfg, wsClient),
 	}
 
 	account := &Account{
@@ -873,7 +901,7 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": wsSuccessFixtureOrigin,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -890,7 +918,7 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 	require.NoError(t, err)
 	require.NotNil(t, result1)
 
-	sessionHash := svc.GenerateSessionHash(c1, reqBody)
+	sessionHash, _ := resolveOpenAIWSExecutionScope(c1, reqBody, getAPIKeyIDFromContext(c1))
 	store := svc.getOpenAIWSStateStore()
 	turnState, ok := store.GetSessionTurnState(0, sessionHash)
 	require.True(t, ok)
@@ -1126,7 +1154,7 @@ func TestOpenAIGatewayService_Forward_WSv2StoreFalseSessionConnIsolation(t *test
 	var upgradeCount atomic.Int64
 	var sequence atomic.Int64
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsClient := newWSSuccessWireClient(t, wsSuccessFixtureOrigin+"/v1/responses", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upgradeCount.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1158,7 +1186,6 @@ func TestOpenAIGatewayService_Forward_WSv2StoreFalseSessionConnIsolation(t *test
 			}
 		}
 	}))
-	defer wsServer.Close()
 
 	cfg := &config.Config{}
 	cfg.Security.URLAllowlist.Enabled = false
@@ -1178,6 +1205,7 @@ func TestOpenAIGatewayService_Forward_WSv2StoreFalseSessionConnIsolation(t *test
 		cache:            &stubGatewayCache{},
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     newWSSuccessWirePool(t, cfg, wsClient),
 	}
 
 	account := &Account{
@@ -1190,7 +1218,7 @@ func TestOpenAIGatewayService_Forward_WSv2StoreFalseSessionConnIsolation(t *test
 		Concurrency: 2,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": wsSuccessFixtureOrigin,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -1233,7 +1261,7 @@ func TestOpenAIGatewayService_Forward_WSv2StoreFalseDisableForceNewConnAllowsReu
 	var upgradeCount atomic.Int64
 	var sequence atomic.Int64
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsClient := newWSSuccessWireClient(t, wsSuccessFixtureOrigin+"/v1/responses", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upgradeCount.Add(1)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -1265,7 +1293,6 @@ func TestOpenAIGatewayService_Forward_WSv2StoreFalseDisableForceNewConnAllowsReu
 			}
 		}
 	}))
-	defer wsServer.Close()
 
 	cfg := &config.Config{}
 	cfg.Security.URLAllowlist.Enabled = false
@@ -1285,6 +1312,7 @@ func TestOpenAIGatewayService_Forward_WSv2StoreFalseDisableForceNewConnAllowsReu
 		cache:            &stubGatewayCache{},
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     newWSSuccessWirePool(t, cfg, wsClient),
 	}
 
 	account := &Account{
@@ -1297,7 +1325,7 @@ func TestOpenAIGatewayService_Forward_WSv2StoreFalseDisableForceNewConnAllowsReu
 		Concurrency: 2,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": wsSuccessFixtureOrigin,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,

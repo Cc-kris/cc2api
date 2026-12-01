@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -197,12 +198,58 @@ func TestLinuxDoOAuthStartOmitsPKCEWhenDisabled(t *testing.T) {
 	require.Nil(t, findCookie(recorder.Result().Cookies(), linuxDoOAuthVerifierCookie))
 }
 
+const linuxDoOAuthFixtureURL = "https://linuxdo-oauth-fixture.invalid"
+
+type linuxDoOAuthFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f linuxDoOAuthFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func newLinuxDoOAuthFixture(t *testing.T, code, verifier string, upstream http.HandlerFunc) http.RoundTripper {
+	t.Helper()
+	targets := []struct{ method, url string }{
+		{http.MethodPost, linuxDoOAuthFixtureURL + "/token"},
+		{http.MethodGet, linuxDoOAuthFixtureURL + "/userinfo"},
+	}
+	calls := 0
+	t.Cleanup(func() { require.Equal(t, len(targets), calls, "token and userinfo requests") })
+	return linuxDoOAuthFixtureTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer func() { _ = r.Body.Close() }()
+		}
+		if calls >= len(targets) || r.Method != targets[calls].method || r.URL.String() != targets[calls].url {
+			t.Errorf("unexpected LinuxDo fixture request at step %d: %s %s", calls+1, r.Method, r.URL)
+			return nil, errors.New("unexpected LinuxDo fixture request")
+		}
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		if calls == 0 {
+			require.NoError(t, r.ParseForm())
+			require.Equal(t, "authorization_code", r.PostForm.Get("grant_type"))
+			require.Equal(t, "linuxdo-client", r.PostForm.Get("client_id"))
+			require.Equal(t, "linuxdo-secret", r.PostForm.Get("client_secret"))
+			require.Equal(t, code, r.PostForm.Get("code"))
+			if verifier == "" {
+				require.False(t, r.PostForm.Has("code_verifier"))
+			} else {
+				require.Equal(t, verifier, r.PostForm.Get("code_verifier"))
+			}
+		} else {
+			require.Equal(t, "Bearer linuxdo-access", r.Header.Get("Authorization"))
+		}
+		calls++
+		w := httptest.NewRecorder()
+		upstream.ServeHTTP(w, r)
+		return w.Result(), nil
+	})
+}
+
 func TestLinuxDoOAuthCallbackAllowsMissingVerifierWhenPKCEDisabled(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := newLinuxDoOAuthFixture(t, "linuxdo-code", "", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
-			require.NoError(t, r.ParseForm())
-			require.Empty(t, r.PostForm.Get("code_verifier"))
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"access_token":"linuxdo-access","token_type":"Bearer","expires_in":3600}`))
 		case "/userinfo":
@@ -211,22 +258,22 @@ func TestLinuxDoOAuthCallbackAllowsMissingVerifierWhenPKCEDisabled(t *testing.T)
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer upstream.Close()
+	})
 
 	handler, client := newLinuxDoOAuthHandlerAndClient(t, false, config.LinuxDoConnectConfig{
 		Enabled:             true,
 		ClientID:            "linuxdo-client",
 		ClientSecret:        "linuxdo-secret",
-		AuthorizeURL:        upstream.URL + "/authorize",
-		TokenURL:            upstream.URL + "/token",
-		UserInfoURL:         upstream.URL + "/userinfo",
+		AuthorizeURL:        linuxDoOAuthFixtureURL + "/authorize",
+		TokenURL:            linuxDoOAuthFixtureURL + "/token",
+		UserInfoURL:         linuxDoOAuthFixtureURL + "/userinfo",
 		Scopes:              "read",
 		RedirectURL:         "https://api.example.com/api/v1/auth/oauth/linuxdo/callback",
 		FrontendRedirectURL: "/auth/linuxdo/callback",
 		TokenAuthMethod:     "client_secret_post",
 		UsePKCE:             false,
 	})
+	handler.linuxDoOAuthTransport = transport
 	t.Cleanup(func() { _ = client.Close() })
 
 	recorder := httptest.NewRecorder()
@@ -323,7 +370,7 @@ func TestPrepareOAuthBindAccessTokenCookieSetsHttpOnlyCookie(t *testing.T) {
 }
 
 func TestLinuxDoOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUser(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := newLinuxDoOAuthFixture(t, "code-123", "verifier-123", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			w.Header().Set("Content-Type", "application/json")
@@ -334,22 +381,22 @@ func TestLinuxDoOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUser(t
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer upstream.Close()
+	})
 
 	handler, client := newLinuxDoOAuthHandlerAndClient(t, false, config.LinuxDoConnectConfig{
 		Enabled:             true,
 		ClientID:            "linuxdo-client",
 		ClientSecret:        "linuxdo-secret",
-		AuthorizeURL:        upstream.URL + "/authorize",
-		TokenURL:            upstream.URL + "/token",
-		UserInfoURL:         upstream.URL + "/userinfo",
+		AuthorizeURL:        linuxDoOAuthFixtureURL + "/authorize",
+		TokenURL:            linuxDoOAuthFixtureURL + "/token",
+		UserInfoURL:         linuxDoOAuthFixtureURL + "/userinfo",
 		Scopes:              "read",
 		RedirectURL:         "https://api.example.com/api/v1/auth/oauth/linuxdo/callback",
 		FrontendRedirectURL: "/auth/linuxdo/callback",
 		TokenAuthMethod:     "client_secret_post",
 		UsePKCE:             true,
 	})
+	handler.linuxDoOAuthTransport = transport
 	t.Cleanup(func() { _ = client.Close() })
 
 	ctx := context.Background()
@@ -409,7 +456,7 @@ func TestLinuxDoOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUser(t
 }
 
 func TestLinuxDoOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := newLinuxDoOAuthFixture(t, "code-disabled", "verifier-disabled", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			w.Header().Set("Content-Type", "application/json")
@@ -420,22 +467,22 @@ func TestLinuxDoOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer upstream.Close()
+	})
 
 	handler, client := newLinuxDoOAuthHandlerAndClient(t, false, config.LinuxDoConnectConfig{
 		Enabled:             true,
 		ClientID:            "linuxdo-client",
 		ClientSecret:        "linuxdo-secret",
-		AuthorizeURL:        upstream.URL + "/authorize",
-		TokenURL:            upstream.URL + "/token",
-		UserInfoURL:         upstream.URL + "/userinfo",
+		AuthorizeURL:        linuxDoOAuthFixtureURL + "/authorize",
+		TokenURL:            linuxDoOAuthFixtureURL + "/token",
+		UserInfoURL:         linuxDoOAuthFixtureURL + "/userinfo",
 		Scopes:              "read",
 		RedirectURL:         "https://api.example.com/api/v1/auth/oauth/linuxdo/callback",
 		FrontendRedirectURL: "/auth/linuxdo/callback",
 		TokenAuthMethod:     "client_secret_post",
 		UsePKCE:             true,
 	})
+	handler.linuxDoOAuthTransport = transport
 	t.Cleanup(func() { _ = client.Close() })
 
 	ctx := context.Background()
@@ -477,7 +524,7 @@ func TestLinuxDoOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
 }
 
 func TestLinuxDoOAuthCallbackCreatesBindPendingSessionForCompatEmailUser(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := newLinuxDoOAuthFixture(t, "code-compat", "verifier-compat", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			w.Header().Set("Content-Type", "application/json")
@@ -488,22 +535,22 @@ func TestLinuxDoOAuthCallbackCreatesBindPendingSessionForCompatEmailUser(t *test
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer upstream.Close()
+	})
 
 	handler, client := newLinuxDoOAuthHandlerAndClient(t, false, config.LinuxDoConnectConfig{
 		Enabled:             true,
 		ClientID:            "linuxdo-client",
 		ClientSecret:        "linuxdo-secret",
-		AuthorizeURL:        upstream.URL + "/authorize",
-		TokenURL:            upstream.URL + "/token",
-		UserInfoURL:         upstream.URL + "/userinfo",
+		AuthorizeURL:        linuxDoOAuthFixtureURL + "/authorize",
+		TokenURL:            linuxDoOAuthFixtureURL + "/token",
+		UserInfoURL:         linuxDoOAuthFixtureURL + "/userinfo",
 		Scopes:              "read",
 		RedirectURL:         "https://api.example.com/api/v1/auth/oauth/linuxdo/callback",
 		FrontendRedirectURL: "/auth/linuxdo/callback",
 		TokenAuthMethod:     "client_secret_post",
 		UsePKCE:             true,
 	})
+	handler.linuxDoOAuthTransport = transport
 	t.Cleanup(func() { _ = client.Close() })
 
 	ctx := context.Background()
@@ -557,7 +604,7 @@ func TestLinuxDoOAuthCallbackCreatesBindPendingSessionForCompatEmailUser(t *test
 }
 
 func TestLinuxDoOAuthCallbackCreatesChoicePendingSessionWhenSignupRequiresInvite(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := newLinuxDoOAuthFixture(t, "code-456", "verifier-456", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			w.Header().Set("Content-Type", "application/json")
@@ -568,22 +615,22 @@ func TestLinuxDoOAuthCallbackCreatesChoicePendingSessionWhenSignupRequiresInvite
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer upstream.Close()
+	})
 
 	handler, client := newLinuxDoOAuthHandlerAndClient(t, true, config.LinuxDoConnectConfig{
 		Enabled:             true,
 		ClientID:            "linuxdo-client",
 		ClientSecret:        "linuxdo-secret",
-		AuthorizeURL:        upstream.URL + "/authorize",
-		TokenURL:            upstream.URL + "/token",
-		UserInfoURL:         upstream.URL + "/userinfo",
+		AuthorizeURL:        linuxDoOAuthFixtureURL + "/authorize",
+		TokenURL:            linuxDoOAuthFixtureURL + "/token",
+		UserInfoURL:         linuxDoOAuthFixtureURL + "/userinfo",
 		Scopes:              "read",
 		RedirectURL:         "https://api.example.com/api/v1/auth/oauth/linuxdo/callback",
 		FrontendRedirectURL: "/auth/linuxdo/callback",
 		TokenAuthMethod:     "client_secret_post",
 		UsePKCE:             true,
 	})
+	handler.linuxDoOAuthTransport = transport
 	t.Cleanup(func() { _ = client.Close() })
 
 	recorder := httptest.NewRecorder()
@@ -620,7 +667,7 @@ func TestLinuxDoOAuthCallbackCreatesChoicePendingSessionWhenSignupRequiresInvite
 }
 
 func TestLinuxDoOAuthCallbackCreatesBindPendingSessionForCurrentUser(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := newLinuxDoOAuthFixture(t, "code-bind", "verifier-bind", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			w.Header().Set("Content-Type", "application/json")
@@ -631,22 +678,22 @@ func TestLinuxDoOAuthCallbackCreatesBindPendingSessionForCurrentUser(t *testing.
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer upstream.Close()
+	})
 
 	handler, client := newLinuxDoOAuthHandlerAndClient(t, false, config.LinuxDoConnectConfig{
 		Enabled:             true,
 		ClientID:            "linuxdo-client",
 		ClientSecret:        "linuxdo-secret",
-		AuthorizeURL:        upstream.URL + "/authorize",
-		TokenURL:            upstream.URL + "/token",
-		UserInfoURL:         upstream.URL + "/userinfo",
+		AuthorizeURL:        linuxDoOAuthFixtureURL + "/authorize",
+		TokenURL:            linuxDoOAuthFixtureURL + "/token",
+		UserInfoURL:         linuxDoOAuthFixtureURL + "/userinfo",
 		Scopes:              "read",
 		RedirectURL:         "https://api.example.com/api/v1/auth/oauth/linuxdo/callback",
 		FrontendRedirectURL: "/auth/linuxdo/callback",
 		TokenAuthMethod:     "client_secret_post",
 		UsePKCE:             true,
 	})
+	handler.linuxDoOAuthTransport = transport
 	t.Cleanup(func() { _ = client.Close() })
 
 	ctx := context.Background()

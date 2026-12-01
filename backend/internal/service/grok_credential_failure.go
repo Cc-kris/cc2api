@@ -140,17 +140,6 @@ func (s *OpenAIGatewayService) getRequestCredential(ctx context.Context, c *gin.
 	}
 
 	token, kind, err := s.GetAccessToken(credentialCtx, account)
-	if err == nil {
-		if s.isOpenAIAccountRuntimeBlocked(account) {
-			return "", "", s.newGrokCredentialFailover(c, account, grokCredentialFailureClass{
-				scope:   GatewayFailureScopeAccount,
-				reason:  GrokCredentialReasonAccountChanged,
-				action:  NextAccountRetry,
-				message: "Grok OAuth account is not currently schedulable",
-			})
-		}
-		return token, kind, nil
-	}
 	if parentErr := ctx.Err(); parentErr != nil {
 		return "", "", parentErr
 	}
@@ -163,6 +152,18 @@ func (s *OpenAIGatewayService) getRequestCredential(ctx context.Context, c *gin.
 		})
 	}
 
+	if err == nil {
+		if s.isOpenAIAccountRuntimeBlocked(account) {
+			return "", "", s.newGrokCredentialFailover(c, account, grokCredentialFailureClass{
+				scope:   GatewayFailureScopeAccount,
+				reason:  GrokCredentialReasonAccountChanged,
+				action:  NextAccountRetry,
+				message: "Grok OAuth account is not currently schedulable",
+			})
+		}
+		return token, kind, nil
+	}
+
 	class := classifyGrokCredentialFailure(account, err)
 	if snapshot, ok := grokCredentialFailureSnapshot(err); ok {
 		class.snapshot = &snapshot
@@ -172,10 +173,7 @@ func (s *OpenAIGatewayService) getRequestCredential(ctx context.Context, c *gin.
 	}
 	if class.permanent || class.transient {
 		freshToken, mutationErr := s.applyGrokCredentialAccountFailure(credentialCtx, account, class)
-		if freshToken != "" {
-			return freshToken, "oauth", nil
-		}
-		if mutationErr != nil {
+		if freshToken != "" || mutationErr != nil {
 			if ctx.Err() != nil {
 				return "", "", ctx.Err()
 			}
@@ -186,6 +184,9 @@ func (s *OpenAIGatewayService) getRequestCredential(ctx context.Context, c *gin.
 					action:  NextAccountStop,
 					message: "Grok OAuth credential failover budget exhausted",
 				})
+			}
+			if freshToken != "" {
+				return freshToken, "oauth", nil
 			}
 			if errors.Is(mutationErr, errOAuthRefreshAccountStateChanged) {
 				class = grokCredentialFailureClass{

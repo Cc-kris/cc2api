@@ -4,7 +4,7 @@
       <section class="rounded-3xl border border-gray-200 bg-white p-5 shadow-sm dark:border-dark-700 dark:bg-dark-900">
         <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
           <div>
-            <h1 class="text-2xl font-semibold text-gray-900 dark:text-white">统一错误列表</h1>
+            <h1 class="text-2xl font-semibold text-gray-900 dark:text-white">{{ t('admin.ops.unifiedErrors.title') }}</h1>
           </div>
           <div class="flex flex-wrap items-center gap-3">
             <button
@@ -108,7 +108,7 @@
           <!-- Row 3: 错误结果 Toggle 组 + 平台 Toggle 组 (同行) -->
           <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div>
-              <label class="filter-label">错误结果</label>
+              <label class="filter-label">{{ t('admin.ops.unifiedErrors.result') }}</label>
               <div class="flex flex-wrap gap-2">
                 <button
                   v-for="option in errorResultOptions"
@@ -226,7 +226,7 @@
               :disabled="loading"
               @click="applyFilters"
             >
-              查询
+              {{ t('admin.ops.unifiedErrors.filter') }}
             </button>
             <button
               type="button"
@@ -319,8 +319,8 @@
                 <th v-if="visibleColumns.has('error_category')" class="table-th">错误分类</th>
                 <th v-if="visibleColumns.has('error_subcategory')" class="table-th">错误子类</th>
                 <th v-if="visibleColumns.has('severity')" class="table-th">严重度</th>
-                <th v-if="visibleColumns.has('summary')" class="table-th">错误摘要</th>
-                <th v-if="visibleColumns.has('error_result')" class="table-th">错误结果</th>
+                <th v-if="visibleColumns.has('summary')" class="table-th">{{ t('admin.ops.unifiedErrors.summary') }}</th>
+                <th v-if="visibleColumns.has('error_result')" class="table-th">{{ t('admin.ops.unifiedErrors.result') }}</th>
                 <th v-if="visibleColumns.has('status_code')" class="table-th">
                   <button type="button" class="sort-button" @click="toggleSort('status_code')">
                     状态码
@@ -520,6 +520,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import { adminAPI } from '@/api'
@@ -535,6 +536,7 @@ type GroupOption = {
 
 const route = useRoute()
 const router = useRouter()
+const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 
@@ -560,12 +562,12 @@ const errorCategoryOptions = [
   { value: 'unknown', label: '未知' }
 ]
 
-const errorResultOptions = [
-  { value: 'final_failed', label: '最终失败' },
-  { value: 'recovered', label: '已恢复' },
-  { value: 'client_aborted', label: '客户端中断' },
-  { value: 'unknown', label: '未知' }
-]
+const errorResultOptions = computed(() => [
+  { value: 'final_failed', label: t('admin.ops.unifiedErrorDetail.results.finalFailed') },
+  { value: 'recovered', label: t('admin.ops.unifiedErrorDetail.results.recovered') },
+  { value: 'client_aborted', label: t('admin.ops.unifiedErrorDetail.results.clientAborted') },
+  { value: 'unknown', label: t('admin.ops.unifiedErrorDetail.results.unknown') }
+])
 
 const severityOptions = [
   { value: 'P0', label: 'P0' },
@@ -607,6 +609,7 @@ const errorSubcategoryLabels: Record<string, string> = {
   upstream_permission_error: '上游权限错误',
   upstream_balance_error: '上游余额或额度不足',
   upstream_timeout: '上游超时',
+  upstream_context_canceled: '上游请求取消/连接中断',
   upstream_unavailable: '上游不可用',
   upstream_error: '上游错误',
   config_model_mapping_error: '配置或模型映射错误',
@@ -764,7 +767,7 @@ const advancedFilterSummaries = computed(() => {
 
   if (modelValue) summaries.push(`模型：${modelValue}`)
   if (aiAnalysis.value !== 'all') summaries.push(`AI 分析：${aiAnalysis.value === 'analyzed' ? '已分析' : '未分析'}`)
-  if (errorResults.value.length) summaries.push(`错误结果：${formatOptionValues(errorResultOptions, errorResults.value)}`)
+  if (errorResults.value.length) summaries.push(`${t('admin.ops.unifiedErrors.result')}: ${formatOptionValues(errorResultOptions.value, errorResults.value)}`)
   if (severities.value.length) summaries.push(`严重度：${formatOptionValues(severityOptions, severities.value)}`)
   if (errorSubcategoryValue) summaries.push(`错误子类：${errorSubcategoryValue}`)
   if (clientErrorSubcategories.value.length) summaries.push(`客户端错误细分：${formatOptionValues(clientErrorSubcategoryOptions, clientErrorSubcategories.value)}`)
@@ -1218,11 +1221,12 @@ function formatCategory(value: string): string {
 
 function formatSubcategory(value: string | null | undefined): string {
   if (!value) return '未细分'
+  if (value === 'account_auth') return t('admin.ops.errorDetails.phase.accountAuth')
   return errorSubcategoryLabels[value] || value
 }
 
 function formatErrorResult(value: string): string {
-  return errorResultOptions.find((item) => item.value === value)?.label || value || '未知'
+  return errorResultOptions.value.find((item) => item.value === value)?.label || value || t('admin.ops.unifiedErrorDetail.results.unknown')
 }
 
 function formatAIStatus(value: string): string {

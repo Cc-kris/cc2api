@@ -111,6 +111,14 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // upstream_multiplier_source
 			sqlmock.AnyArg(), // upstream_multiplier_effective_at
 			sqlmock.AnyArg(), // account_finance_profile_id
+			sqlmock.AnyArg(), // image_input_tokens
+			sqlmock.AnyArg(), // image_input_cost
+			sqlmock.AnyArg(), // upstream_response_model
+			sqlmock.AnyArg(), // upstream_model_mismatch
+			sqlmock.AnyArg(), // session_id
+			sqlmock.AnyArg(), // requested_reasoning_effort
+			sqlmock.AnyArg(), // upstream_request_id
+
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
 
@@ -213,6 +221,14 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // upstream_multiplier_source
 			sqlmock.AnyArg(), // upstream_multiplier_effective_at
 			sqlmock.AnyArg(), // account_finance_profile_id
+			sqlmock.AnyArg(), // image_input_tokens
+			sqlmock.AnyArg(), // image_input_cost
+			sqlmock.AnyArg(), // upstream_response_model
+			sqlmock.AnyArg(), // upstream_model_mismatch
+			sqlmock.AnyArg(), // session_id
+			sqlmock.AnyArg(), // requested_reasoning_effort
+			sqlmock.AnyArg(), // upstream_request_id
+
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
 
@@ -515,6 +531,45 @@ func TestUsageLogRepositoryGetStatsWithFiltersRequestTypePriority(t *testing.T) 
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUsageLogRepositoryVideoFilterUsesExactBillingMode(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db}
+	filters := usagestats.UsageLogFilters{BillingMode: string(service.BillingModePerSecond), ExactTotal: true}
+	mode := filters.BillingMode
+
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM usage_logs WHERE billing_mode = \$1$`).
+		WithArgs(mode).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery(`SELECT .* FROM usage_logs WHERE billing_mode = \$1 ORDER BY id DESC LIMIT \$2 OFFSET \$3$`).
+		WithArgs(mode, 20, 0).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	logs, page, err := repo.ListWithFilters(t.Context(), pagination.PaginationParams{Page: 1, PageSize: 20}, filters)
+	require.NoError(t, err)
+	require.Empty(t, logs)
+	require.Zero(t, page.Total)
+
+	mock.ExpectQuery(`FROM usage_logs\s+WHERE billing_mode = \$1$`).WithArgs(mode).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"total_requests", "total_input_tokens", "total_output_tokens", "total_cache_tokens",
+			"total_cost", "total_actual_cost", "total_account_cost", "avg_duration_ms",
+		}).AddRow(int64(1), int64(0), int64(0), int64(0), 0.12, 0.12, 0.12, 20.0))
+	for _, tc := range []struct{ selectExpr, endpoint string }{
+		{`COALESCE\(NULLIF\(TRIM\(inbound_endpoint\)`, "/v1/videos/generations"},
+		{`COALESCE\(NULLIF\(TRIM\(upstream_endpoint\)`, "/v1/videos"},
+		{`CONCAT\(`, "/v1/videos/generations -> /v1/videos"},
+	} {
+		mock.ExpectQuery(`SELECT `+tc.selectExpr+`.* AND billing_mode = \$3 GROUP BY endpoint ORDER BY requests DESC$`).
+			WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), mode).
+			WillReturnRows(sqlmock.NewRows([]string{"endpoint", "requests", "total_tokens", "cost", "actual_cost"}).
+				AddRow(tc.endpoint, int64(1), int64(0), 0.12, 0.12))
+	}
+
+	stats, err := repo.GetStatsWithFilters(t.Context(), filters)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Len(t, stats.Endpoints, 1)
+	require.Len(t, stats.UpstreamEndpoints, 1)
+	require.Len(t, stats.EndpointPaths, 1)
+}
+
 func TestUsageLogRepositoryGetModelStatsAccountCostColumn(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
@@ -631,6 +686,21 @@ func TestUsageLogRepositoryGetUserSpendingRanking(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUsageLogRepositoryGetUserSpendingRankingUserFilter(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db}
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+	rows := sqlmock.NewRows([]string{"user_id", "email", "actual_cost", "requests", "tokens", "total_actual_cost", "total_requests", "total_tokens"})
+	rows.AddRow(int64(2), "beta@example.com", 12.5, int64(9), int64(900), 12.5, int64(9), int64(900))
+	mock.ExpectQuery("AND u\\.user_id = \\$3").WithArgs(start, end, int64(2), 12).WillReturnRows(rows)
+	got, err := repo.GetUserSpendingRanking(context.Background(), start, end, 12, 2)
+	require.NoError(t, err)
+	require.Len(t, got.Ranking, 1)
+	require.Equal(t, int64(2), got.Ranking[0].UserID)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestBuildRequestTypeFilterConditionLegacyFallback(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -683,7 +753,7 @@ func (s usageLogScannerStub) Scan(dest ...any) error {
 	}
 	for i := range dest {
 		dv := reflect.ValueOf(dest[i])
-		if dv.Kind() != reflect.Ptr {
+		if dv.Kind() != reflect.Pointer {
 			return fmt.Errorf("dest[%d] is not pointer", i)
 		}
 		dv.Elem().Set(reflect.ValueOf(s.values[i]))
@@ -744,6 +814,9 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
 			decimal.NullDecimal{}, decimal.NullDecimal{},
 			sql.NullInt64{}, sql.NullString{}, sql.NullTime{}, sql.NullInt64{},
+			0, 0.0, // image input fields
+			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
+
 		}})
 		require.NoError(t, err)
 		require.Equal(t, 2, log.ImageCount)
@@ -828,6 +901,9 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
 			decimal.NullDecimal{}, decimal.NullDecimal{},
 			sql.NullInt64{}, sql.NullString{}, sql.NullTime{}, sql.NullInt64{},
+			0, 0.0, // image input fields
+			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
+
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)
@@ -889,6 +965,9 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
 			decimal.NullDecimal{}, decimal.NullDecimal{},
 			sql.NullInt64{}, sql.NullString{}, sql.NullTime{}, sql.NullInt64{},
+			0, 0.0, // image input fields
+			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
+
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)
@@ -950,6 +1029,9 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
 			decimal.NullDecimal{}, decimal.NullDecimal{},
 			sql.NullInt64{}, sql.NullString{}, sql.NullTime{}, sql.NullInt64{},
+			0, 0.0, // image input fields
+			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
+
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)

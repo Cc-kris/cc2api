@@ -108,6 +108,36 @@ func TestGrokAPIKeyURLPolicyRedactsMalformedConfiguredURL(t *testing.T) {
 	require.NotContains(t, err.Error(), "secret")
 }
 
+func TestGrokOAuthMediaURLRequiresTrustedRelay(t *testing.T) {
+	const relay = "https://relay.example.test/xai/v1"
+	for _, tc := range []struct {
+		name         string
+		accountType  string
+		baseURL      string
+		enableAllow  bool
+		allowedHosts []string
+		want         string
+	}{
+		{"default OAuth", AccountTypeOAuth, "", false, nil, xai.DefaultBaseURL},
+		{"OAuth CLI", AccountTypeOAuth, xai.DefaultCLIBaseURL, false, nil, xai.DefaultBaseURL},
+		{"OAuth regional API", AccountTypeOAuth, "https://us-west-2.api.x.ai/v1", false, nil, "https://us-west-2.api.x.ai/v1"},
+		{"OAuth relay without explicit trust", AccountTypeOAuth, relay, false, nil, xai.DefaultBaseURL},
+		{"OAuth relay outside allowlist", AccountTypeOAuth, relay, true, []string{"other.example.test"}, xai.DefaultBaseURL},
+		{"OAuth relay in allowlist", AccountTypeOAuth, relay, true, []string{"relay.example.test"}, relay},
+		{"API key relay", AccountTypeAPIKey, relay, false, nil, relay},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{Platform: PlatformGrok, Type: tc.accountType, Credentials: map[string]any{"base_url": tc.baseURL}}
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.Enabled = tc.enableAllow
+			cfg.Security.URLAllowlist.UpstreamHosts = tc.allowedHosts
+			target, err := buildGrokMediaURL(account, cfg, GrokMediaEndpointVideosGenerations, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want+"/videos/generations", target)
+		})
+	}
+}
+
 func TestGrokOAuthURLPolicy(t *testing.T) {
 	t.Run("default CLI gateway always allowed under restrictive allowlist", func(t *testing.T) {
 		account := &Account{

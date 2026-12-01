@@ -49,6 +49,25 @@ func TestCleanGeminiNativeThoughtSignatures_InvalidJSONReturnsOriginal(t *testin
 	require.Equal(t, input, cleaned)
 }
 
+func TestCleanGeminiNativeThoughtSignatures_PreservesNoopBytes(t *testing.T) {
+	for _, body := range []string{
+		` { "contents": [ {"text":"thoughtSignature", "id":9007199254740993} ] } `,
+		`{"thoughtSignature" : "` + antigravity.DummyThoughtSignature + `", "scale" : 1.2300e-4}`,
+		`{"thoughtSignature":"old"} {"trailing":true}`,
+	} {
+		require.Equal(t, body, string(CleanGeminiNativeThoughtSignatures([]byte(body))))
+	}
+}
+
+func TestCleanGeminiNativeThoughtSignatures_EscapedKeyAndExactNumbers(t *testing.T) {
+	// Build the JSON escape explicitly so the fixture does not contain a literal key.
+	body := []byte(`{"parts":[{"thought` + string(byte(92)) + `u0053ignature":"old", "id":9007199254740993, "scale":1.2300e-4}]}`)
+	out := string(CleanGeminiNativeThoughtSignatures(body))
+	require.Contains(t, out, `"thoughtSignature":"`+antigravity.DummyThoughtSignature+`"`)
+	require.Contains(t, out, `"id":9007199254740993`)
+	require.Contains(t, out, `"scale":1.2300e-4`)
+}
+
 func TestReplaceThoughtSignaturesRecursive_OnlyReplacesTargetField(t *testing.T) {
 	input := map[string]any{
 		"thoughtSignature": "sig_root",
@@ -61,12 +80,12 @@ func TestReplaceThoughtSignaturesRecursive_OnlyReplacesTargetField(t *testing.T)
 		},
 	}
 
-	got, ok := replaceThoughtSignaturesRecursive(input).(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, antigravity.DummyThoughtSignature, got["thoughtSignature"])
-	require.Equal(t, "keep_signature", got["signature"])
+	require.True(t, replaceThoughtSignaturesRecursive(input))
+	require.False(t, replaceThoughtSignaturesRecursive(input), "existing marker needs no rewrite")
+	require.Equal(t, antigravity.DummyThoughtSignature, input["thoughtSignature"])
+	require.Equal(t, "keep_signature", input["signature"])
 
-	nested, ok := got["nested"].([]any)
+	nested, ok := input["nested"].([]any)
 	require.True(t, ok)
 	nestedMap, ok := nested[0].(map[string]any)
 	require.True(t, ok)

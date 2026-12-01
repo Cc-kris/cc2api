@@ -3,6 +3,7 @@ package routes
 
 import (
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/moduleflags"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 
 	"github.com/gin-gonic/gin"
@@ -99,13 +100,13 @@ func RegisterAdminRoutes(
 		// 邀请返利（专属用户管理）
 		registerAffiliateRoutes(admin, h)
 
-		// 缓存管理
-		registerCacheManagementRoutes(admin, h)
-
 		// 上游维护与财务统计
 		registerUpstreamRoutes(admin, h)
-		registerFinanceRoutes(admin, h)
-		registerUpstreamFinanceProtocolRoutes(admin, h)
+		// [FINANCE-OFF] 财务板块整体停用：路由不注册，前端请求直接 404。
+		if moduleflags.FinanceEnabled {
+			registerFinanceRoutes(admin, h)
+			registerUpstreamFinanceProtocolRoutes(admin, h)
+		}
 	}
 }
 
@@ -162,27 +163,6 @@ func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		finance.POST("/exports", h.Admin.Finance.ExportCreate)
 		finance.GET("/exports/:job_id", h.Admin.Finance.ExportGet)
 		finance.GET("/exports/:job_id/download", h.Admin.Finance.ExportDownload)
-	}
-}
-
-func registerCacheManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
-	cache := admin.Group("/cache")
-	{
-		cache.GET("/config", h.Admin.CacheConfig.GetConfig)
-		cache.PUT("/config", h.Admin.CacheConfig.UpdateConfig)
-		cache.GET("/advanced-config", h.Admin.CacheConfig.GetAdvancedConfig)
-		cache.PUT("/advanced-config", h.Admin.CacheConfig.UpdateAdvancedConfig)
-		cache.GET("/semantic-config", h.Admin.CacheConfig.GetSemanticConfig)
-		cache.PUT("/semantic-config", h.Admin.CacheConfig.UpdateSemanticConfig)
-		cache.POST("/semantic-config/test", h.Admin.CacheConfig.TestSemanticConfig)
-		cache.GET("/advanced-stats", h.Admin.CacheStats.GetAdvancedStats)
-		cache.GET("/stats", h.Admin.CacheStats.GetStats)
-		cache.GET("/stats/export", h.Admin.CacheStats.Export)
-		cache.POST("/clear", h.Admin.CacheConfig.Clear)
-		cache.GET("/clear-audits", h.Admin.CacheConfig.ListClearAudits)
-		cache.GET("/semantic-audits", h.Admin.CacheConfig.ListSemanticAudits)
-		cache.POST("/semantic-audits/:id/review", h.Admin.CacheConfig.ReviewSemanticAudit)
-		cache.POST("/semantic-audits/:id/feedback", h.Admin.CacheConfig.FeedbackSemanticAudit)
 	}
 }
 
@@ -329,18 +309,23 @@ func registerUpstreamRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		wallets.DELETE("/:id", h.Admin.UpstreamWallet.Delete)
 		wallets.POST("/:id/accounts", h.Admin.UpstreamWallet.AssignAccounts)
 		wallets.POST("/:id/probe", h.Admin.UpstreamWallet.Probe)
-		wallets.POST("/:id/sync-pricing", h.Admin.UpstreamWallet.SyncPricing)
 		wallets.POST("/:id/sync-balance", h.Admin.UpstreamWallet.SyncBalance)
 		wallets.POST("/:id/sync-quota", h.Admin.UpstreamWallet.SyncQuota)
-		wallets.POST("/:id/sync-funding", h.Admin.UpstreamWallet.SyncFunding)
 		wallets.POST("/:id/sync-account-usage", h.Admin.UpstreamWallet.SyncAccountUsage)
-		wallets.GET("/:id/prices", h.Admin.UpstreamWallet.ListPrices)
-		wallets.POST("/:id/prices/import", h.Admin.UpstreamWallet.ImportPrices)
 		wallets.GET("/:id/sync-history", h.Admin.UpstreamWallet.SyncHistory)
-		wallets.GET("/:id/fund-events", h.Admin.UpstreamWallet.ListFundEvents)
-		wallets.POST("/:id/fund-events", h.Admin.UpstreamWallet.CreateFundEvent)
+		// [FINANCE-OFF] 资金流水 / 上游价格 / 汇率同步属于财务板块，整组停用。
+		if moduleflags.FinanceEnabled {
+			wallets.POST("/:id/sync-pricing", h.Admin.UpstreamWallet.SyncPricing)
+			wallets.POST("/:id/sync-funding", h.Admin.UpstreamWallet.SyncFunding)
+			wallets.GET("/:id/prices", h.Admin.UpstreamWallet.ListPrices)
+			wallets.POST("/:id/prices/import", h.Admin.UpstreamWallet.ImportPrices)
+			wallets.GET("/:id/fund-events", h.Admin.UpstreamWallet.ListFundEvents)
+			wallets.POST("/:id/fund-events", h.Admin.UpstreamWallet.CreateFundEvent)
+		}
 	}
-	admin.GET("/finance/stats", h.Admin.Upstream.FinanceStats)
+	if moduleflags.FinanceEnabled {
+		admin.GET("/finance/stats", h.Admin.Upstream.FinanceStats)
+	}
 }
 
 func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
@@ -404,9 +389,11 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		groups.PUT("/sort-order", h.Admin.Group.UpdateSortOrder)
 		groups.GET("/:id", h.Admin.Group.GetByID)
 		groups.POST("", h.Admin.Group.Create)
+		groups.POST("/:id/duplicate", h.Admin.Group.Duplicate)
 		groups.PUT("/:id", h.Admin.Group.Update)
 		groups.DELETE("/:id", h.Admin.Group.Delete)
 		groups.GET("/:id/stats", h.Admin.Group.GetStats)
+		groups.GET("/:id/models-list-candidates", h.Admin.Group.GetModelsListCandidates)
 		groups.GET("/:id/rate-multipliers", h.Admin.Group.GetGroupRateMultipliers)
 		groups.PUT("/:id/rate-multipliers", h.Admin.Group.BatchSetGroupRateMultipliers)
 		groups.DELETE("/:id/rate-multipliers", h.Admin.Group.ClearGroupRateMultipliers)
@@ -428,12 +415,15 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		accounts.POST("/sync/crs", h.Admin.Account.SyncFromCRS)
 		accounts.POST("/sync/crs/preview", h.Admin.Account.PreviewFromCRS)
 		accounts.PUT("/:id", h.Admin.Account.Update)
+		accounts.GET("/:id/grok-media-eligibility", h.Admin.Account.GetGrokMediaEligibility)
+		accounts.PUT("/:id/grok-media-eligibility", h.Admin.Account.UpdateGrokMediaEligibility)
 		accounts.GET("/:id/upstream-multiplier-changes", h.Admin.Account.ListUpstreamMultiplierChanges)
 		accounts.GET("/:id/finance/profile", h.Admin.Finance.AccountProfile)
 		accounts.PUT("/:id/finance/profile", h.Admin.Finance.UpdateAccountProfile)
 		accounts.GET("/:id/finance/readiness", h.Admin.Finance.AccountReadiness)
 		accounts.DELETE("/:id", h.Admin.Account.Delete)
 		accounts.POST("/:id/test", h.Admin.Account.Test)
+		accounts.GET("/:id/team-workspace", h.Admin.Account.GetTeamWorkspaceBlock)
 		accounts.POST("/:id/recover-state", h.Admin.Account.RecoverState)
 		accounts.POST("/:id/refresh", h.Admin.Account.Refresh)
 		accounts.POST("/:id/set-privacy", h.Admin.Account.SetPrivacy)
@@ -441,6 +431,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		accounts.GET("/:id/stats", h.Admin.Account.GetStats)
 		accounts.POST("/:id/clear-error", h.Admin.Account.ClearError)
 		accounts.GET("/:id/usage", h.Admin.Account.GetUsage)
+		accounts.POST("/usage/batch", h.Admin.Account.GetBatchUsage)
 		accounts.GET("/:id/today-stats", h.Admin.Account.GetTodayStats)
 		accounts.POST("/today-stats/batch", h.Admin.Account.GetBatchTodayStats)
 		accounts.POST("/:id/clear-rate-limit", h.Admin.Account.ClearRateLimit)
@@ -493,6 +484,7 @@ func registerOpenAIOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		openai.POST("/refresh-token", h.Admin.OpenAIOAuth.RefreshToken)
 		openai.POST("/accounts/:id/refresh", h.Admin.OpenAIOAuth.RefreshAccountToken)
 		openai.POST("/create-from-oauth", h.Admin.OpenAIOAuth.CreateAccountFromOAuth)
+		openai.POST("/create-from-codex-pat", h.Admin.OpenAIOAuth.CreateAccountFromCodexPAT)
 	}
 }
 
@@ -517,6 +509,7 @@ func registerAntigravityOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers)
 func registerGrokOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	grok := admin.Group("/grok")
 	{
+		grok.GET("/oauth/capabilities", h.Admin.GrokOAuth.Capabilities)
 		grok.POST("/oauth/auth-url", h.Admin.GrokOAuth.GenerateAuthURL)
 		grok.POST("/oauth/exchange-code", h.Admin.GrokOAuth.ExchangeCode)
 		grok.POST("/oauth/refresh-token", h.Admin.GrokOAuth.RefreshToken)
@@ -600,11 +593,12 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		// 429默认回避配置
 		adminSettings.GET("/rate-limit-429-cooldown", h.Admin.Setting.GetRateLimit429CooldownSettings)
 		adminSettings.PUT("/rate-limit-429-cooldown", h.Admin.Setting.UpdateRateLimit429CooldownSettings)
+		// OpenAI pool API-key health breaker (dedicated; no bulk PUT)
+		adminSettings.GET("/openai-apikey-health-breaker", h.Admin.Setting.GetOpenAIAPIKeyHealthBreakerSettings)
+		adminSettings.PUT("/openai-apikey-health-breaker", h.Admin.Setting.UpdateOpenAIAPIKeyHealthBreakerSettings)
 		// 流超时处理配置
 		adminSettings.GET("/stream-timeout", h.Admin.Setting.GetStreamTimeoutSettings)
 		adminSettings.PUT("/stream-timeout", h.Admin.Setting.UpdateStreamTimeoutSettings)
-		// 本地响应缓存统计
-		adminSettings.GET("/local-response-cache/stats", h.OpenAIGateway.LocalResponseCacheStats)
 		// 请求整流器配置
 		adminSettings.GET("/rectifier", h.Admin.Setting.GetRectifierSettings)
 		adminSettings.PUT("/rectifier", h.Admin.Setting.UpdateRectifierSettings)
@@ -774,6 +768,7 @@ func registerChannelMonitorRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	monitors := admin.Group("/channel-monitors")
 	{
 		monitors.GET("", h.Admin.ChannelMonitor.List)
+		monitors.GET("/accounts", h.Admin.ChannelMonitor.SearchAccounts)
 		monitors.POST("", h.Admin.ChannelMonitor.Create)
 		monitors.POST("/import-accounts", h.Admin.ChannelMonitor.CreateFromAccounts)
 		monitors.GET("/:id", h.Admin.ChannelMonitor.Get)

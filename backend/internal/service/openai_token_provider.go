@@ -140,6 +140,17 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		return "", errors.New("not an openai oauth account")
 	}
 
+	// Codex PAT accounts carry a static at-* token with no OAuth refresh session.
+	// They are never refreshed or disabled for a missing refresh_token; the
+	// stored token is returned as-is.
+	if account.IsOpenAIPersonalAccessToken() {
+		token := strings.TrimSpace(account.GetCredential("access_token"))
+		if token == "" {
+			return "", errors.New("access_token not found in credentials")
+		}
+		return token, nil
+	}
+
 	cacheKey := OpenAITokenCacheKey(account)
 
 	// 1) Try cache first.

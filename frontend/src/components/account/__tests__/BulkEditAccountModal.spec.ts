@@ -4,9 +4,11 @@ import BulkEditAccountModal from '../BulkEditAccountModal.vue'
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
 import { adminAPI } from '@/api/admin'
 
+const { showError } = vi.hoisted(() => ({ showError: vi.fn() }))
+
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
+    showError,
     showSuccess: vi.fn(),
     showInfo: vi.fn()
   })
@@ -81,6 +83,7 @@ describe('BulkEditAccountModal', () => {
   beforeEach(() => {
     vi.mocked(adminAPI.accounts.bulkUpdate).mockReset()
     vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockReset()
+    showError.mockReset()
 
     vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValue({
       success: 2,
@@ -123,11 +126,17 @@ describe('BulkEditAccountModal', () => {
     const selector = wrapper.findComponent(ModelWhitelistSelector)
     expect(selector.exists()).toBe(true)
 
-    await selector.find('div.cursor-pointer').trigger('click')
+    const toggle = selector.get('button[aria-expanded="false"][aria-controls]')
+    const listId = toggle.attributes('aria-controls')
+    const list = selector.get<HTMLDivElement>(`[id="${listId}"]`)
+    expect(list.element.style.display).toBe('none')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(list.element.style.display).not.toBe('none')
 
-    expect(wrapper.text()).toContain('gemini-3.1-flash-image')
-    expect(wrapper.text()).toContain('gemini-2.5-flash-image')
-    expect(wrapper.text()).not.toContain('gpt-5.3-codex')
+    expect(list.text()).toContain('gemini-3.1-flash-image')
+    expect(list.text()).toContain('gemini-2.5-flash-image')
+    expect(list.text()).not.toContain('gpt-5.3-codex')
   })
 
   it('antigravity 映射预设包含图片映射并过滤 OpenAI 预设', async () => {
@@ -224,6 +233,38 @@ describe('BulkEditAccountModal', () => {
       extra: {
         codex_cli_only: true
       }
+    })
+  })
+
+  it('OpenAI OAuth 批量编辑应提交 codex_identity_mode 字段', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-openai-codex-identity-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-codex-identity-mode-select"]').setValue('session')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: { codex_identity_mode: 'session' }
+    })
+  })
+
+  it('OpenAI API Key 批量编辑应提交 structured_output_mode 字段', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['apikey']
+    })
+
+    await wrapper.get('#bulk-edit-openai-structured-output-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-structured-output-mode-select"]').setValue('force_non_strict')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: { structured_output_mode: 'force_non_strict' }
     })
   })
 
@@ -359,6 +400,102 @@ describe('BulkEditAccountModal', () => {
         privacy_mode: 'training_set_cf_blocked'
       },
       status: 'active'
+    })
+  })
+
+  it('真实 API 返回 422 时保留已填写字段', async () => {
+    vi.mocked(adminAPI.accounts.bulkUpdate).mockRejectedValueOnce({ status: 422, message: '字段不适用' })
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['apikey']
+    })
+
+    await wrapper.get('#bulk-edit-base-url-enabled').setValue(true)
+    const baseURLInput = wrapper.get('#bulk-edit-base-url')
+    await baseURLInput.setValue('https://retry.example.invalid')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect((baseURLInput.element as HTMLInputElement).value).toBe('https://retry.example.invalid')
+    expect(wrapper.find('#bulk-edit-account-form').exists()).toBe(true)
+  })
+
+  describe('上游请求 ID 头', () => {
+    it('未勾选时输入框禁用，请求体不带该字段', async () => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+      const input = wrapper.get('#bulk-edit-upstream-request-id-header')
+      expect((input.element as HTMLInputElement).disabled).toBe(true)
+
+      await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { status: 'active' })
+    })
+
+    it('勾选并填写后写入 extra.upstream_request_id_header（去掉首尾空白）', async () => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+      await wrapper.get('#bulk-edit-upstream-request-id-header-enabled').setValue(true)
+      const input = wrapper.get('#bulk-edit-upstream-request-id-header')
+      expect((input.element as HTMLInputElement).disabled).toBe(false)
+      await input.setValue('  X-Oneapi-Request-Id ')
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).not.toHaveBeenCalled()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+        extra: { upstream_request_id_header: 'X-Oneapi-Request-Id' }
+      })
+    })
+
+    it('和其他 extra 字段一起提交时合并到同一个 extra', async () => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+      await wrapper.get('#bulk-edit-openai-codex-cli-only-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-upstream-request-id-header-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-upstream-request-id-header').setValue('x-request-id')
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+        extra: { codex_cli_only: false, upstream_request_id_header: 'x-request-id' }
+      })
+    })
+
+    it('头名不合法时提示错误且不提交', async () => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+      await wrapper.get('#bulk-edit-upstream-request-id-header-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-upstream-request-id-header').setValue('bad header:')
+      expect(wrapper.find('[data-testid="upstream-request-id-header-error"]').exists()).toBe(true)
+
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).toHaveBeenCalledWith('admin.accounts.upstreamRequestIdHeaderInvalid')
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+
+    it('勾选后留空时提示批量不能清空且不提交', async () => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+      await wrapper.get('#bulk-edit-upstream-request-id-header-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-upstream-request-id-header').setValue('   ')
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.upstreamRequestIdHeaderRequired')
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+
+    it('不能和上游倍率同时提交', async () => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+      await wrapper.get('#bulk-edit-upstream-multiplier-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-upstream-multiplier-reason"]').setValue('上游供应商统一调价')
+      await wrapper.get('#bulk-edit-upstream-request-id-header-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-upstream-request-id-header').setValue('x-request-id')
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.upstreamSeparateOnly')
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
     })
   })
 })

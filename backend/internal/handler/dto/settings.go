@@ -28,10 +28,21 @@ type CustomEndpoint struct {
 }
 
 // SystemSettings represents the admin settings API response payload.
+// OpenAIAPIKeyHealthBreakerSettings is the admin API shape for the OpenAI pool
+// API-key health breaker. Field names are the published agreement with the frontend.
+type OpenAIAPIKeyHealthBreakerSettings struct {
+	Enabled          bool `json:"enabled"`
+	WindowMinutes    int  `json:"window_minutes"`
+	FailureThreshold int  `json:"failure_threshold"`
+	CooldownMinutes  int  `json:"cooldown_minutes"`
+}
+
 type SystemSettings struct {
 	RegistrationEnabled              bool                     `json:"registration_enabled"`
 	EmailVerifyEnabled               bool                     `json:"email_verify_enabled"`
 	RegistrationEmailSuffixWhitelist []string                 `json:"registration_email_suffix_whitelist"`
+	RegistrationDomainLimitEnabled   bool                     `json:"registration_domain_limit_enabled"`
+	RegistrationDomainLimitPerDomain int                      `json:"registration_domain_limit_per_domain"`
 	PromoCodeEnabled                 bool                     `json:"promo_code_enabled"`
 	PasswordResetEnabled             bool                     `json:"password_reset_enabled"`
 	FrontendURL                      string                   `json:"frontend_url"`
@@ -186,14 +197,27 @@ type SystemSettings struct {
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
 	// Gateway forwarding behavior
-	EnableFingerprintUnification       bool   `json:"enable_fingerprint_unification"`
-	EnableMetadataPassthrough          bool   `json:"enable_metadata_passthrough"`
-	EnableCCHSigning                   bool   `json:"enable_cch_signing"`
-	EnableAnthropicCacheTTL1hInjection bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
-	RewriteMessageCacheControl         bool   `json:"rewrite_message_cache_control"`
-	LocalResponseCacheEnabled          bool   `json:"local_response_cache_enabled"`
-	AntigravityUserAgentVersion        string `json:"antigravity_user_agent_version"`
-	OpenAICodexUserAgent               string `json:"openai_codex_user_agent"`
+	EnableFingerprintUnification           bool   `json:"enable_fingerprint_unification"`
+	EnableMetadataPassthrough              bool   `json:"enable_metadata_passthrough"`
+	EnableCCHSigning                       bool   `json:"enable_cch_signing"`
+	EnableAnthropicCacheTTL1hInjection     bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
+	RewriteMessageCacheControl             bool   `json:"rewrite_message_cache_control"`
+	EnableClientDatelineNormalization      bool   `json:"enable_client_dateline_normalization"`
+	LocalResponseCacheEnabled              bool   `json:"local_response_cache_enabled"`
+	AntigravityUserAgentVersion            string `json:"antigravity_user_agent_version"`
+	OpenAICodexUserAgent                   string `json:"openai_codex_user_agent"`
+	OpenAICodexClientVersion               string `json:"openai_codex_client_version"`
+	OpenAICodexClientVersionSynced         string `json:"openai_codex_client_version_synced"`
+	GrokDefaultTextModel                   string `json:"grok_default_text_model"`
+	GrokCrossClientModelMapEnabled         bool   `json:"grok_cross_client_model_map_enabled"`
+	GrokDefaultBaseURLMode                 string `json:"grok_default_base_url_mode"`
+	OpenAICodexVersionAutoSyncEnabled      bool   `json:"openai_codex_version_auto_sync_enabled"`
+	ClaudeCodeClientVersion                string `json:"claude_code_client_version"`
+	ClaudeCodeClientVersionSynced          string `json:"claude_code_client_version_synced"`
+	ClaudeCodeVersionAutoSyncEnabled       bool   `json:"claude_code_version_auto_sync_enabled"`
+	EnableClaudeOAuthSystemPromptInjection bool   `json:"enable_claude_oauth_system_prompt_injection"`
+	ClaudeOAuthSystemPrompt                string `json:"claude_oauth_system_prompt"`
+	ClaudeOAuthSystemPromptBlocks          string `json:"claude_oauth_system_prompt_blocks"`
 
 	// Web Search Emulation
 	WebSearchEmulationEnabled bool `json:"web_search_emulation_enabled"`
@@ -205,7 +229,9 @@ type SystemSettings struct {
 	PaymentVisibleMethodWxpayEnabled  bool   `json:"payment_visible_method_wxpay_enabled"`
 
 	// OpenAI account scheduling
-	OpenAIAdvancedSchedulerEnabled bool `json:"openai_advanced_scheduler_enabled"`
+	AccountSchedulingThresholds    map[string]int `json:"account_scheduling_thresholds"`
+	OpenAIAdvancedSchedulerEnabled bool           `json:"openai_advanced_scheduler_enabled"`
+	service.OpenAISchedulerSettings
 
 	// Payment configuration
 	PaymentEnabled                   bool     `json:"payment_enabled"`
@@ -249,11 +275,17 @@ type SystemSettings struct {
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
 
 	// Available Channels feature switch (user-facing aggregate view)
-	AvailableChannelsEnabled    bool                        `json:"available_channels_enabled"`
-	ModelSquareEnabled          bool                        `json:"model_square_enabled"`
-	SalesPricingVersion         service.SalesPricingVersion `json:"sales_pricing_version"`
-	SalesPricingShadowStartedAt *time.Time                  `json:"sales_pricing_shadow_started_at"`
-	SalesPricingV2EnabledAt     *time.Time                  `json:"sales_pricing_v2_enabled_at"`
+	AvailableChannelsEnabled        bool `json:"available_channels_enabled"`
+	ModelSquareEnabled              bool `json:"model_square_enabled"`
+	OpenAIRemoteCompactionV2Enabled bool `json:"openai_remote_compaction_v2_enabled"`
+	// OpenAI pool API-key health breaker (admin-only; defaults disabled, 2/10/5).
+	OpenAIAPIKeyHealthBreakerSettings OpenAIAPIKeyHealthBreakerSettings `json:"openai_apikey_health_breaker_settings"`
+	GroupUsageRollupEnabled           bool                              `json:"group_usage_rollup_enabled"`
+	SalesPricingResolverEnabled       bool                              `json:"sales_pricing_resolver_enabled"`
+	OpenAITeamLinkedResolverEnabled   bool                              `json:"openai_team_linked_resolver_enabled"`
+	SalesPricingVersion               service.SalesPricingVersion       `json:"sales_pricing_version"`
+	SalesPricingShadowStartedAt       *time.Time                        `json:"sales_pricing_shadow_started_at"`
+	SalesPricingV2EnabledAt           *time.Time                        `json:"sales_pricing_v2_enabled_at"`
 
 	// 风控中心功能开关
 	RiskControlEnabled bool `json:"risk_control_enabled"`
@@ -278,6 +310,8 @@ type PublicSettings struct {
 	EmailVerifyEnabled               bool                     `json:"email_verify_enabled"`
 	ForceEmailOnThirdPartySignup     bool                     `json:"force_email_on_third_party_signup"`
 	RegistrationEmailSuffixWhitelist []string                 `json:"registration_email_suffix_whitelist"`
+	RegistrationDomainLimitEnabled   bool                     `json:"registration_domain_limit_enabled"`
+	RegistrationDomainLimitPerDomain int                      `json:"registration_domain_limit_per_domain"`
 	PromoCodeEnabled                 bool                     `json:"promo_code_enabled"`
 	PasswordResetEnabled             bool                     `json:"password_reset_enabled"`
 	InvitationCodeEnabled            bool                     `json:"invitation_code_enabled"`

@@ -203,7 +203,7 @@ func (h *AuthHandler) WeChatOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	tokenResp, userInfo, err := fetchWeChatOAuthIdentity(c.Request.Context(), cfg, code)
+	tokenResp, userInfo, err := fetchWeChatOAuthIdentity(c.Request.Context(), cfg, code, h.wechatOAuthTransport)
 	if err != nil {
 		redirectOAuthError(c, frontendCallback, "provider_error", "wechat_identity_fetch_failed", singleLine(err.Error()))
 		return
@@ -435,7 +435,7 @@ func (h *AuthHandler) WeChatPaymentOAuthCallback(c *gin.Context) {
 		return
 	}
 	cfg.redirectURI = h.resolveWeChatPaymentOAuthCallbackURL(c.Request.Context(), c)
-	tokenResp, err := exchangeWeChatOAuthCode(c.Request.Context(), cfg, code)
+	tokenResp, err := exchangeWeChatOAuthCode(c.Request.Context(), cfg, code, h.wechatOAuthTransport)
 	if err != nil {
 		redirectOAuthError(c, frontendCallback, "token_exchange_failed", "failed to exchange oauth code", err.Error())
 		return
@@ -1110,19 +1110,19 @@ func resolveWeChatOAuthAbsoluteURL(apiBaseURL string, c *gin.Context, callbackPa
 	return scheme + "://" + host + callbackPath
 }
 
-func fetchWeChatOAuthIdentity(ctx context.Context, cfg wechatOAuthConfig, code string) (*wechatOAuthTokenResponse, *wechatOAuthUserInfoResponse, error) {
-	tokenResp, err := exchangeWeChatOAuthCode(ctx, cfg, code)
+func fetchWeChatOAuthIdentity(ctx context.Context, cfg wechatOAuthConfig, code string, transport http.RoundTripper) (*wechatOAuthTokenResponse, *wechatOAuthUserInfoResponse, error) {
+	tokenResp, err := exchangeWeChatOAuthCode(ctx, cfg, code, transport)
 	if err != nil {
 		return nil, nil, err
 	}
-	userInfo, err := fetchWeChatUserInfo(ctx, tokenResp)
+	userInfo, err := fetchWeChatUserInfo(ctx, tokenResp, transport)
 	if err != nil {
 		return nil, nil, err
 	}
 	return tokenResp, userInfo, nil
 }
 
-func exchangeWeChatOAuthCode(ctx context.Context, cfg wechatOAuthConfig, code string) (*wechatOAuthTokenResponse, error) {
+func exchangeWeChatOAuthCode(ctx context.Context, cfg wechatOAuthConfig, code string, transport http.RoundTripper) (*wechatOAuthTokenResponse, error) {
 	endpoint, err := url.Parse(wechatOAuthAccessTokenURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse wechat access token url: %w", err)
@@ -1140,7 +1140,7 @@ func exchangeWeChatOAuthCode(ctx context.Context, cfg wechatOAuthConfig, code st
 		return nil, fmt.Errorf("build wechat access token request: %w", err)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request wechat access token: %w", err)
@@ -1168,7 +1168,7 @@ func exchangeWeChatOAuthCode(ctx context.Context, cfg wechatOAuthConfig, code st
 	return &tokenResp, nil
 }
 
-func fetchWeChatUserInfo(ctx context.Context, tokenResp *wechatOAuthTokenResponse) (*wechatOAuthUserInfoResponse, error) {
+func fetchWeChatUserInfo(ctx context.Context, tokenResp *wechatOAuthTokenResponse, transport http.RoundTripper) (*wechatOAuthUserInfoResponse, error) {
 	if tokenResp == nil {
 		return nil, fmt.Errorf("wechat token response is nil")
 	}
@@ -1188,7 +1188,7 @@ func fetchWeChatUserInfo(ctx context.Context, tokenResp *wechatOAuthTokenRespons
 		return nil, fmt.Errorf("build wechat userinfo request: %w", err)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request wechat userinfo: %w", err)

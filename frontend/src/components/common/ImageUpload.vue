@@ -39,39 +39,39 @@
       </div>
     </div>
 
-    <!-- Controls -->
-    <div class="flex-1 space-y-2">
-      <div class="flex items-center gap-2">
-        <label class="btn btn-secondary btn-sm cursor-pointer">
-          <input
-            type="file"
-            :accept="acceptTypes"
-            class="hidden"
-            @change="handleUpload"
-          />
-          <Icon name="upload" size="sm" class="mr-1.5" :stroke-width="2" />
-          {{ uploadLabel }}
-        </label>
+    <LocalFilePicker
+      class="flex-1"
+      :accept="acceptTypes"
+      :choose-label="uploadLabel || t('common.chooseImageFile')"
+      :file-name="selection?.value === modelValue ? selection?.name : undefined"
+      :hint="hint"
+      :error="error"
+      @select="handleUpload"
+      @cancel="cancelRead"
+    >
+      <template #actions>
         <button
           v-if="modelValue"
           type="button"
-          class="btn btn-secondary btn-sm text-red-600 hover:text-red-700 dark:text-red-400"
-          @click="$emit('update:modelValue', '')"
+          class="btn btn-secondary btn-sm min-h-11 text-red-600 hover:text-red-700 dark:text-red-400"
+          @click="removeImage"
         >
-          <Icon name="trash" size="sm" class="mr-1.5" :stroke-width="2" />
-          {{ removeLabel }}
+          <Icon name="trash" size="sm" class="mr-1.5" :stroke-width="2" aria-hidden="true" />
+          {{ removeLabel || t('common.removeFile') }}
         </button>
-      </div>
-      <p v-if="hint" class="text-xs text-gray-500 dark:text-gray-400">{{ hint }}</p>
-      <p v-if="error" class="text-xs text-red-500">{{ error }}</p>
-    </div>
+      </template>
+    </LocalFilePicker>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import LocalFilePicker from '@/components/common/LocalFilePicker.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { sanitizeSvg } from '@/utils/sanitize'
+
+const { t } = useI18n()
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -84,8 +84,6 @@ const props = withDefaults(defineProps<{
 }>(), {
   mode: 'image',
   size: 'md',
-  uploadLabel: 'Upload',
-  removeLabel: 'Remove',
   hint: '',
   maxSize: 300 * 1024,
 })
@@ -106,41 +104,61 @@ const previewSizeClass = computed(() => props.size === 'sm' ? 'h-14 w-14' : 'h-2
 const innerSizeClass = computed(() => props.size === 'sm' ? 'h-7 w-7' : 'h-12 w-12')
 const placeholderSizeClass = computed(() => props.size === 'sm' ? 'h-5 w-5' : 'h-8 w-8')
 
-function handleUpload(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
+const selection = ref<{ name: string; value: string }>()
+let pendingRead: FileReader | undefined
+
+function cancelRead() {
+  const previous = pendingRead
+  pendingRead = undefined
+  previous?.abort()
   error.value = ''
+}
 
-  if (!file) return
+function removeImage() {
+  cancelRead()
+  selection.value = undefined
+  emit('update:modelValue', '')
+}
 
+watch(() => [props.mode, props.modelValue], () => {
+  cancelRead()
+  if (selection.value?.value !== props.modelValue) selection.value = undefined
+})
+onBeforeUnmount(cancelRead)
+
+function handleUpload(file: File) {
+  cancelRead()
   if (props.maxSize && file.size > props.maxSize) {
-    error.value = `File too large (${(file.size / 1024).toFixed(1)} KB), max ${(props.maxSize / 1024).toFixed(0)} KB`
-    input.value = ''
+    error.value = t('common.uploadFileTooLarge', {
+      size: (file.size / 1024).toFixed(1),
+      max: (props.maxSize / 1024).toFixed(0),
+    })
+    return
+  }
+
+  const svg = props.mode === 'svg'
+  if (!svg && !file.type.startsWith('image/')) {
+    error.value = t('common.imageFileRequired')
     return
   }
 
   const reader = new FileReader()
-  if (props.mode === 'svg') {
-    reader.onload = (e) => {
-      const text = e.target?.result as string
-      if (text) emit('update:modelValue', text.trim())
-    }
-    reader.readAsText(file)
-  } else {
-    if (!file.type.startsWith('image/')) {
-      error.value = 'Please select an image file'
-      input.value = ''
-      return
-    }
-    reader.onload = (e) => {
-      emit('update:modelValue', e.target?.result as string)
-    }
-    reader.readAsDataURL(file)
+  pendingRead = reader
+  reader.onload = () => {
+    if (pendingRead !== reader) return
+    pendingRead = undefined
+    if (typeof reader.result !== 'string') return
+    const value = svg ? reader.result.trim() : reader.result
+    if (!value) return
+    selection.value = { name: file.name, value }
+    emit('update:modelValue', value)
   }
-
   reader.onerror = () => {
-    error.value = 'Failed to read file'
+    if (pendingRead !== reader) return
+    pendingRead = undefined
+    error.value = t('common.uploadFileReadFailed')
   }
-  input.value = ''
+  if (svg) reader.readAsText(file)
+  else reader.readAsDataURL(file)
 }
 </script>

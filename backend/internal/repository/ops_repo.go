@@ -155,7 +155,7 @@ func opsInsertErrorLogArgs(input *service.OpsInsertErrorLogInput) []any {
 		opsNullString(input.ErrorBody),
 		opsNullString(input.ErrorSource),
 		opsNullString(input.ErrorOwner),
-		opsNullInt(input.UpstreamStatusCode),
+		opsObservedStatus(input.UpstreamStatusCode),
 		opsNullString(input.UpstreamErrorMessage),
 		opsNullString(input.UpstreamErrorDetail),
 		opsNullString(input.UpstreamErrorsJSON),
@@ -388,7 +388,7 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 		}
 
 		var upstreamStatusCodePtr *int
-		if upstreamStatusCode.Valid && upstreamStatusCode.Int64 > 0 {
+		if upstreamStatusCode.Valid {
 			v := int(upstreamStatusCode.Int64)
 			upstreamStatusCodePtr = &v
 		}
@@ -581,7 +581,7 @@ LIMIT 1`
 		s := clientIP.String
 		out.ClientIP = &s
 	}
-	if upstreamStatusCode.Valid && upstreamStatusCode.Int64 > 0 {
+	if upstreamStatusCode.Valid {
 		v := int(upstreamStatusCode.Int64)
 		out.UpstreamStatusCode = &v
 	}
@@ -941,7 +941,10 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	// Semantic detail filters (SLA/category/client_failed) define their own status scope,
 	// so applying the generic status filter here can make drill-down lists disagree
 	// with the cards that opened them.
-	if phaseFilter != "upstream" && categoryFilter == "" && !hasImpactPlatformSLAFilter && !hasClientFailedFilter {
+	if filter != nil && filter.ProviderHealth {
+		clauses = append(clauses, "e.error_phase IN ('upstream', 'account_auth')")
+	}
+	if (filter == nil || !filter.ProviderHealth) && phaseFilter != "upstream" && categoryFilter == "" && !hasImpactPlatformSLAFilter && !hasClientFailedFilter {
 		clauses = append(clauses, "COALESCE(e.status_code, 0) >= 400")
 	}
 
@@ -970,6 +973,10 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	if filter.AccountID != nil && *filter.AccountID > 0 {
 		args = append(args, *filter.AccountID)
 		clauses = append(clauses, "e.account_id = $"+itoa(len(args)))
+	}
+	if filter.UserID != nil && *filter.UserID > 0 {
+		args = append(args, *filter.UserID)
+		clauses = append(clauses, "COALESCE(e.user_id, (SELECT ak.user_id FROM api_keys ak WHERE ak.id = e.api_key_id)) = $"+itoa(len(args)))
 	}
 	if phase := phaseFilter; phase != "" {
 		args = append(args, phase)
@@ -1212,6 +1219,14 @@ func opsNullInt64(v *int64) any {
 		return sql.NullInt64{}
 	}
 	return sql.NullInt64{Int64: *v, Valid: true}
+}
+
+// Zero means credential acquisition failed before an inference HTTP request.
+func opsObservedStatus(v *int) sql.NullInt64 {
+	if v == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: int64(*v), Valid: true}
 }
 
 func opsNullInt(v any) any {

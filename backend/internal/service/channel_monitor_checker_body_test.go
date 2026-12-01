@@ -14,12 +14,31 @@ import (
 	"time"
 )
 
+// handlerTransport 不经过网络：每个请求直接在当前 goroutine 调用 handler，
+// 用 httptest.ResponseRecorder 收集响应。它不委托 http.DefaultTransport，
+// 也不打开任何 listener/socket。
+type handlerTransport struct {
+	handler http.Handler
+}
+
+func (tr handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	tr.handler.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
 // swapMonitorHTTPClient 临时替换 monitorHTTPClient 为不带 SSRF 校验的普通 client，
-// 让 httptest (127.0.0.1) 能连通。测试结束后恢复。
-func swapMonitorHTTPClient(t *testing.T) {
+// 其 transport 是每个测试独立的 handlerTransport，直接把请求交给 handler。
+// 测试结束后恢复。
+func swapMonitorHTTPClient(t *testing.T, handler http.Handler) {
 	t.Helper()
 	orig := monitorHTTPClient
-	monitorHTTPClient = &http.Client{Timeout: 5 * time.Second}
+	monitorHTTPClient = &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: handlerTransport{handler: handler},
+	}
 	t.Cleanup(func() { monitorHTTPClient = orig })
 }
 
@@ -53,10 +72,8 @@ func (h *captureHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func setupFakeAnthropic(t *testing.T, handler *captureHandler) string {
 	t.Helper()
-	swapMonitorHTTPClient(t)
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	return srv.URL
+	swapMonitorHTTPClient(t, handler)
+	return "http://fake-anthropic.test"
 }
 
 type openAICaptureHandler struct {
@@ -110,10 +127,8 @@ func (h *openAICaptureHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 
 func setupFakeOpenAI(t *testing.T, handler *openAICaptureHandler) string {
 	t.Helper()
-	swapMonitorHTTPClient(t)
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	return srv.URL
+	swapMonitorHTTPClient(t, handler)
+	return "http://fake-openai.test"
 }
 
 func answerFromOpenAIRequest(body map[string]any) string {
@@ -360,5 +375,16 @@ func TestRunCheckForModel_ReplaceMode_EmptyResponseIsFailed(t *testing.T) {
 	}
 	if !strings.Contains(res.Message, "replace-mode") {
 		t.Errorf("failure message should hint replace-mode, got %q", res.Message)
+	}
+}
+
+func TestSanitizeErrorMessage_RedactsGeminiAuthKey(t *testing.T) {
+	authKey := "AQ." + "Ab" + strings.Repeat("Xy9_-z", 8)
+	got := sanitizeErrorMessage(`{"error":{"message":"API key not valid: ` + authKey + `"}}`)
+	if strings.Contains(got, authKey) {
+		t.Fatalf("Gemini auth key leaked: %q", got)
+	}
+	if !strings.Contains(got, "AQ.***REDACTED***") {
+		t.Fatalf("expected redaction marker, got %q", got)
 	}
 }

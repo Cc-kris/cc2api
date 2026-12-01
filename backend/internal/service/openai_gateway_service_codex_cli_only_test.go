@@ -241,6 +241,33 @@ func TestIsOpenAITransientProcessingError(t *testing.T) {
 	))
 }
 
+func TestOpenAITransientProcessingErrorStructuredAuthority(t *testing.T) {
+	const transient = "Selected model is at capacity."
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"explicit error", `{"error":{"message":"` + transient + `"}}`, true},
+		{"explicit response error", `{"response":{"error":{"message":"` + transient + `"}}}`, true},
+		{"explicit top-level message", `{"message":"` + transient + `"}`, true},
+		{"explicit detail", `{"detail":"` + transient + `"}`, true},
+		{"wrapped explicit error", `{"error":{"message":"{\"error\":{\"message\":\"` + transient + `\"}}"}}`, true},
+		{"echoed input", `{"error":{"message":"Missing instructions"},"input":[{"text":"` + transient + `"}]}`, false},
+		{"object is not a message", `{"detail":{"input":"` + transient + `"}}`, false},
+		{"wrapped echo", `{"error":{"message":"{\"error\":{\"message\":\"Missing instructions\"},\"input\":\"` + transient + `\"}"}}`, false},
+		{"plain text fallback", transient, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			// Exercise the same extractor and failover decision as HTTP forwarding.
+			svc := &OpenAIGatewayService{}
+			message := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
+			require.Equal(t, tc.want, svc.shouldFailoverOpenAIUpstreamResponse(context.Background(), http.StatusBadRequest, message, body))
+		})
+	}
+}
+
 func TestOpenAIGatewayService_Forward_LogsInstructionsRequiredDetails(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logSink, restore := captureStructuredLog(t)
@@ -284,8 +311,12 @@ func TestOpenAIGatewayService_Forward_LogsInstructionsRequiredDetails(t *testing
 
 	_, err := svc.Forward(context.Background(), c, account, body)
 	require.Error(t, err)
-	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.Contains(t, err.Error(), "upstream error: 400")
+	// V04-R11 keeps deterministic client errors as 400; diagnostic coverage
+	// remains unchanged and the original structured error must survive.
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), `"code":"missing_required_parameter"`)
+	require.Contains(t, rec.Body.String(), `"param":"instructions"`)
+	require.Contains(t, err.Error(), "upstream rejected request: 400")
 
 	require.True(t, logSink.ContainsMessageAtLevel("OpenAI 上游返回 Instructions are required，已记录请求详情用于排查", "warn"))
 	require.True(t, logSink.ContainsFieldValue("request_user_agent", "codex_cli_rs/0.1.0"))

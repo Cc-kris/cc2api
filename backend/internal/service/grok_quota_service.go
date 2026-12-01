@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -20,11 +21,15 @@ import (
 
 const (
 	grokQuotaUpstreamTimeout = 20 * time.Second
-	grokQuotaProbeInput      = "hi"
-	grokQuotaDefaultModel    = grokDefaultResponsesModel
-	grokBillingExtraKey      = "grok_billing_snapshot"
-	grokBillingMaxAttempts   = 2
-	grokBillingRetryDelay    = 100 * time.Millisecond
+	// Automatic import probes follow the health-check shape (hi + streaming),
+	// while the admin's manual Responses probe uses the fixed synthetic body
+	// required by V06-AC84.
+	grokQuotaProbeInput       = "hi"
+	grokQuotaManualProbeInput = "."
+	grokQuotaDefaultModel     = grokDefaultResponsesModel
+	grokBillingExtraKey       = GrokBillingSnapshotExtraKey
+	grokBillingMaxAttempts    = 2
+	grokBillingRetryDelay     = 100 * time.Millisecond
 )
 
 type GrokQuotaProbeResult struct {
@@ -57,6 +62,18 @@ type GrokQuotaService struct {
 	usageLogRepo  UsageLogRepository
 	cfg           *config.Config
 	probeFlight   singleflight.Group
+	// tlsFPProfileService resolves the TLS profile for catalog /models requests,
+	// matching the manual sync. Nil means no profile, the same as Do.
+	tlsFPProfileService *TLSFingerprintProfileService
+	// settingService resolves the operator default Grok upstream
+	// (grok_default_base_url_mode) for accounts without an explicit base_url.
+	settingService *SettingService
+
+	// Background catalog refresh state, guarded by catalogMu. Zero values are usable.
+	catalogMu       sync.Mutex
+	catalogInFlight map[int64]struct{}
+	catalogSlots    chan struct{}
+	catalogCooldown map[grokCatalogCooldownKey]time.Time
 }
 
 func NewGrokQuotaService(
@@ -81,15 +98,47 @@ func NewGrokQuotaService(
 	}
 }
 
+// SetSettingService wires the operator default Grok upstream resolution into
+// quota/usage probes without expanding the constructor signature.
+func (s *GrokQuotaService) SetSettingService(settingService *SettingService) {
+	if s != nil {
+		s.settingService = settingService
+	}
+}
+
 // QueryQuota combines xAI billing data with an active quota-header probe for
 // Free accounts, whose billing response does not include usage_percent.
 func (s *GrokQuotaService) QueryQuota(ctx context.Context, accountID int64) (*GrokQuotaProbeResult, error) {
-	billingResult, billingErr := s.ProbeBilling(ctx, accountID)
+	return s.queryQuota(ctx, accountID, false)
+}
+
+// QueryQuotaReadOnly returns live diagnostic evidence without persisting
+// quota observations or changing scheduling state. Only an explicitly
+// authorized background probe may persist scheduling evidence.
+func (s *GrokQuotaService) QueryQuotaReadOnly(ctx context.Context, accountID int64) (*GrokQuotaProbeResult, error) {
+	return s.queryQuota(ctx, accountID, true)
+}
+
+func (s *GrokQuotaService) queryQuota(ctx context.Context, accountID int64, readOnly bool) (*GrokQuotaProbeResult, error) {
+	probeBilling, probeUsage := s.ProbeBilling, s.ProbeUsage
+	if readOnly {
+		// Manual requests do not join a background flight that can write state.
+		probeBilling = func(ctx context.Context, id int64) (*GrokQuotaProbeResult, error) {
+			return s.probeBilling(ctx, id, true)
+		}
+		probeUsage = func(ctx context.Context, id int64) (*GrokQuotaProbeResult, error) {
+			return s.probeUsage(ctx, id, true)
+		}
+	}
+	billingResult, billingErr := probeBilling(ctx, accountID)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if billingErr == nil && billingResult != nil && grokBillingHasAuthoritativeQuota(billingResult.Billing) {
 		return billingResult, nil
 	}
 
-	probeResult, probeErr := s.ProbeUsage(ctx, accountID)
+	probeResult, probeErr := probeUsage(ctx, accountID)
 	if probeErr != nil {
 		if billingResult != nil && billingResult.Billing != nil {
 			billingResult.ProbeError = probeErr.Error()
@@ -126,36 +175,37 @@ func grokBillingHasAuthoritativeQuota(billing *xai.BillingSummary) bool {
 
 func (s *GrokQuotaService) ProbeUsage(ctx context.Context, accountID int64) (*GrokQuotaProbeResult, error) {
 	return s.runProbeFlight(ctx, "active:"+strconv.FormatInt(accountID, 10), func(sharedCtx context.Context) (*GrokQuotaProbeResult, error) {
-		return s.probeUsage(sharedCtx, accountID)
+		return s.probeUsage(sharedCtx, accountID, false)
 	})
 }
 
-func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64) (*GrokQuotaProbeResult, error) {
-	account, token, proxyURL, err := s.prepareProbe(ctx, accountID)
+func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64, readOnly bool) (*GrokQuotaProbeResult, error) {
+	started := time.Now()
+	account, token, proxyURL, err := s.prepareProbe(ctx, accountID, readOnly)
 	if err != nil {
 		return nil, err
 	}
 
 	probeModel := grokQuotaProbeModel()
-	body, err := buildGrokQuotaProbeBody(probeModel)
+	body, err := buildGrokQuotaProbeBody(probeModel, readOnly)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadRequest, "GROK_QUOTA_PROBE_BODY_ERROR", "failed to build probe body: %v", err)
 	}
-	targetURL, err := buildGrokResponsesURL(account, s.cfg)
+	targetURL, err := buildGrokResponsesURL(account, s.cfg, s.settingService)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadRequest, "GROK_QUOTA_BASE_URL_INVALID", "invalid Grok base_url: %v", err)
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, grokQuotaUpstreamTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, targetURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(callCtx), http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "GROK_QUOTA_PROBE_REQUEST_BUILD_FAILED", "failed to build upstream request: %v", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if account.IsGrokOAuth() {
+	if account.IsGrokOAuth() && isGrokCLIProxyTarget(targetURL) {
 		applyGrokCLIHeaders(req.Header)
 	}
 	// 探测请求与真实转发保持同一套账号级请求头覆写，避免探测通过但转发失败。
@@ -163,22 +213,26 @@ func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64) (*Gr
 
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, maxInt(account.Concurrency, 1))
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_PROBE_REQUEST_FAILED", "upstream probe failed: %v", err)
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_PROBE_REQUEST_FAILED", "upstream quota probe failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_PROBE_UPSTREAM_ERROR", "upstream quota probe redirect is not allowed")
+	}
 
 	snapshot := xai.ObserveQuotaHeaders(resp.Header, resp.StatusCode, "active_probe")
 	resetAt, limited := grokRateLimitResetAtForAccount(account, snapshot, time.Now())
 	if limited {
 		normalizeGrokExhaustedWindowResets(snapshot, resetAt, time.Now())
 	}
-	persistErr := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
-		grokQuotaSnapshotExtraKey: snapshot,
-	})
-	if limited {
-		persistGrokRateLimit(ctx, s.accountRepo, account, resetAt)
-	} else if isSuccessfulGrokRateLimitRecovery(account, snapshot) {
-		clearGrokRateLimitAfterRecovery(ctx, s.accountRepo, account)
+	persisted := false
+	if !readOnly {
+		persisted = s.recordQuotaObservation(ctx, account.ID, GrokQuotaProbeObservation{StartedAt: started, Active: snapshot})
+		if limited {
+			persistGrokRateLimit(ctx, s.accountRepo, account, resetAt)
+		} else if persisted && snapshot.StatusCode == http.StatusOK && grokQuotaDenial(snapshot) == "" && isSuccessfulGrokRateLimitRecovery(account, snapshot) {
+			clearGrokRateLimitAfterRecovery(ctx, s.accountRepo, account)
+		}
 	}
 
 	result := &GrokQuotaProbeResult{
@@ -189,7 +243,7 @@ func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64) (*Gr
 		HeadersObserved: snapshot.HeadersObserved,
 		ResetSupported:  false,
 		FetchedAt:       time.Now().Unix(),
-		Persisted:       persistErr == nil,
+		Persisted:       persisted,
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return result, nil
@@ -219,7 +273,7 @@ func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64) (*Gr
 // use this method so opening the account list never consumes model quota.
 func (s *GrokQuotaService) ProbeBilling(ctx context.Context, accountID int64) (*GrokQuotaProbeResult, error) {
 	return s.runProbeFlight(ctx, "billing:"+strconv.FormatInt(accountID, 10), func(sharedCtx context.Context) (*GrokQuotaProbeResult, error) {
-		return s.probeBilling(sharedCtx, accountID)
+		return s.probeBilling(sharedCtx, accountID, false)
 	})
 }
 
@@ -240,12 +294,43 @@ func (s *GrokQuotaService) ProbeMediaEligibility(ctx context.Context, accountID 
 	return eligible, reason, nil
 }
 
-func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64) (*GrokQuotaProbeResult, error) {
-	account, token, proxyURL, err := s.prepareProbe(ctx, accountID)
+func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64, readOnly bool) (*GrokQuotaProbeResult, error) {
+	account, token, proxyURL, err := s.prepareProbe(ctx, accountID, readOnly)
 	if err != nil {
 		return nil, err
 	}
+	if !readOnly {
+		// Only the mutable billing refresh schedules a catalog refresh. Read-only
+		// diagnostics, batch billing, and manual catalog sync never reach this path.
+		s.scheduleGrokCatalogRefresh(account, token, proxyURL)
+	}
+	return s.fetchBillingWindows(ctx, account, token, proxyURL, readOnly)
+}
 
+// probeBatchBilling uses the account already selected by the batch lookup. Its
+// evidence is returned to the caller without publishing new scheduler inputs.
+func (s *GrokQuotaService) probeBatchBilling(ctx context.Context, account *Account) (*GrokQuotaProbeResult, error) {
+	probeAccount, token, proxyURL, err := s.prepareLoadedProbe(ctx, account, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.fetchBillingWindows(ctx, probeAccount, token, proxyURL, true)
+}
+
+func (s *GrokQuotaService) recordQuotaObservation(ctx context.Context, id int64, observation GrokQuotaProbeObservation) bool {
+	repo, ok := s.accountRepo.(grokQuotaObservationRepository)
+	if !ok {
+		return false
+	}
+	applied, err := repo.RecordGrokQuotaProbeObservation(ctx, id, observation)
+	if err != nil {
+		slog.Warn("grok_quota_observation_not_saved", "account_id", id)
+	}
+	return applied && err == nil
+}
+
+func (s *GrokQuotaService) fetchBillingWindows(ctx context.Context, account *Account, token, proxyURL string, readOnly bool) (*GrokQuotaProbeResult, error) {
+	started := time.Now()
 	probeCtx, cancel := context.WithTimeout(ctx, grokQuotaUpstreamTimeout)
 	defer cancel()
 	type billingResult struct {
@@ -253,16 +338,19 @@ func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64) (*
 		status  int
 		err     error
 	}
+	// Each request owns the lazy header override cache on its account copy.
+	// The shared credentials and extra maps are read-only during the probe.
+	weeklyAccount, monthlyAccount := *account, *account
 	var weekly, monthly billingResult
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		weekly.summary, weekly.status, weekly.err = s.fetchBilling(probeCtx, account, token, proxyURL, true)
+		weekly.summary, weekly.status, weekly.err = s.fetchBilling(probeCtx, &weeklyAccount, token, proxyURL, true)
 	}()
 	go func() {
 		defer wg.Done()
-		monthly.summary, monthly.status, monthly.err = s.fetchBilling(probeCtx, account, token, proxyURL, false)
+		monthly.summary, monthly.status, monthly.err = s.fetchBilling(probeCtx, &monthlyAccount, token, proxyURL, false)
 	}()
 	wg.Wait()
 
@@ -277,9 +365,9 @@ func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64) (*
 		}
 		billing.WeeklyStatusCode = weekly.status
 		billing.MonthlyStatusCode = monthly.status
-		billing = xai.StampBillingSummary(billing, preferBillingObservationStatus(weekly.status, monthly.status), "billing_probe")
-		if persistErr := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{grokBillingExtraKey: billing}); persistErr != nil {
-			slog.Warn("grok_billing_failure_persist_failed", "account_id", account.ID, "error", persistErr)
+		if !readOnly {
+			billing = xai.StampBillingSummary(billing, preferBillingObservationStatus(weekly.status, monthly.status), "billing_probe")
+			s.recordQuotaObservation(ctx, account.ID, GrokQuotaProbeObservation{StartedAt: started, Billing: billing})
 		}
 		return nil, probeErr
 	}
@@ -288,11 +376,9 @@ func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64) (*
 	billing.WeeklyStatusCode = weekly.status
 	billing.MonthlyStatusCode = monthly.status
 	billing = xai.StampBillingSummary(billing, statusCode, "billing_probe")
-	persistErr := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
-		grokBillingExtraKey: billing,
-	})
-	if persistErr != nil {
-		slog.Warn("grok_billing_persist_failed", "account_id", account.ID, "error", persistErr)
+	persisted := false
+	if !readOnly {
+		persisted = s.recordQuotaObservation(ctx, account.ID, GrokQuotaProbeObservation{StartedAt: started, Billing: billing})
 	}
 	now := time.Now().UTC()
 	localUsage24h, localUsage7d, localUsageMonthly := grokLocalUsageForQuota(ctx, s.usageLogRepo, account.ID, billing, now)
@@ -304,7 +390,7 @@ func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64) (*
 		LocalUsageMonthly: localUsageMonthly,
 		StatusCode:        statusCode,
 		FetchedAt:         now.Unix(),
-		Persisted:         persistErr == nil,
+		Persisted:         persisted,
 	}, nil
 }
 
@@ -359,7 +445,10 @@ func (s *GrokQuotaService) fetchBilling(
 		return nil, 0, infraerrors.Newf(http.StatusBadRequest, "GROK_QUOTA_BASE_URL_INVALID", "invalid Grok base_url: %v", err)
 	}
 	for attempt := 0; attempt < grokBillingMaxAttempts; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, billingURL, nil)
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(ctx), http.MethodGet, billingURL, nil)
 		if err != nil {
 			return nil, 0, infraerrors.Newf(http.StatusInternalServerError, "GROK_QUOTA_PROBE_REQUEST_BUILD_FAILED", "failed to build billing request: %v", err)
 		}
@@ -370,38 +459,52 @@ func (s *GrokQuotaService) fetchBilling(
 
 		statusCode := 0
 		var bodyBytes []byte
-		if requestErr == nil {
+		var readErr error
+		if resp != nil {
 			statusCode = resp.StatusCode
-			bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			_ = resp.Body.Close()
+			if resp.Body != nil {
+				if requestErr == nil && statusCode >= 200 && statusCode < 300 {
+					const maxBillingBody = 1 << 20
+					bodyBytes, readErr = io.ReadAll(io.LimitReader(resp.Body, maxBillingBody+1))
+					if len(bodyBytes) > maxBillingBody {
+						readErr = errors.New("billing response is too large")
+					}
+				}
+				_ = resp.Body.Close()
+			}
 		}
-
-		shouldRetry := requestErr != nil || isRetryableGrokBillingStatus(statusCode)
+		if err := ctx.Err(); err != nil {
+			return nil, statusCode, err
+		}
+		shouldRetry := (requestErr != nil && !errors.Is(requestErr, context.Canceled) &&
+			!errors.Is(requestErr, context.DeadlineExceeded)) || isRetryableGrokBillingStatus(statusCode)
 		if shouldRetry && attempt+1 < grokBillingMaxAttempts {
 			timer := time.NewTimer(grokBillingRetryDelay)
 			select {
 			case <-timer.C:
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, statusCode, infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_PROBE_REQUEST_FAILED", "billing request failed: %v", ctx.Err())
+				return nil, statusCode, ctx.Err()
 			}
 			continue
 		}
 
-		if requestErr != nil {
-			return nil, 0, infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_PROBE_REQUEST_FAILED", "billing request failed: %v", requestErr)
+		if requestErr != nil || resp == nil {
+			return nil, statusCode, infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_PROBE_REQUEST_FAILED", "billing request failed")
 		}
 		if statusCode == http.StatusTooManyRequests {
 			return nil, statusCode, nil
 		}
-		if statusCode >= 400 {
-			bodyText := truncate(strings.TrimSpace(string(bodyBytes)), 240)
-			slog.Warn("grok_quota_billing_failed", "account_id", account.ID, "weekly", weekly, "status", statusCode, "body", bodyText)
-			return nil, statusCode, infraerrors.Newf(mapUpstreamStatus(statusCode), "GROK_QUOTA_PROBE_UPSTREAM_ERROR", "billing returned %d: %s", statusCode, bodyText)
+		if statusCode < 200 || statusCode >= 300 {
+			slog.Warn("grok_quota_billing_failed", "account_id", account.ID, "weekly", weekly, "status", statusCode)
+			return nil, statusCode, infraerrors.Newf(mapUpstreamStatus(statusCode), "GROK_QUOTA_PROBE_UPSTREAM_ERROR", "billing returned %d", statusCode)
+		}
+		if readErr != nil {
+			return nil, statusCode, infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_BILLING_READ_ERROR", "failed to read bounded billing response")
 		}
 		payload, err := xai.ParseBillingPayload(bodyBytes)
 		if err != nil {
-			return nil, statusCode, infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_BILLING_PARSE_ERROR", "failed to parse billing body: %v", err)
+			return nil, statusCode, infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_BILLING_PARSE_ERROR", "failed to parse billing body")
 		}
 		return xai.BuildBillingSummary(payload.Config), statusCode, nil
 	}
@@ -467,7 +570,7 @@ func (s *GrokQuotaService) ResetQuota(ctx context.Context, accountID int64) (*Gr
 	return nil, infraerrors.New(http.StatusNotImplemented, "GROK_QUOTA_RESET_UNSUPPORTED", "xAI does not expose a Grok subscription quota reset endpoint for OAuth accounts")
 }
 
-func (s *GrokQuotaService) prepareProbe(ctx context.Context, accountID int64) (*Account, string, string, error) {
+func (s *GrokQuotaService) prepareProbe(ctx context.Context, accountID int64, readOnly bool) (*Account, string, string, error) {
 	if s == nil || s.tokenProvider == nil || s.httpUpstream == nil {
 		return nil, "", "", infraerrors.New(http.StatusInternalServerError, "GROK_QUOTA_NOT_CONFIGURED", "grok quota service is not configured")
 	}
@@ -475,11 +578,25 @@ func (s *GrokQuotaService) prepareProbe(ctx context.Context, accountID int64) (*
 	if err != nil {
 		return nil, "", "", err
 	}
+	return s.prepareLoadedProbe(ctx, account, readOnly)
+}
+
+func (s *GrokQuotaService) prepareLoadedProbe(ctx context.Context, account *Account, readOnly bool) (*Account, string, string, error) {
+	if s == nil || s.tokenProvider == nil || s.httpUpstream == nil {
+		return nil, "", "", infraerrors.New(http.StatusInternalServerError, "GROK_QUOTA_NOT_CONFIGURED", "grok quota service is not configured")
+	}
+	// Resolving a missing proxy edge must not mutate a shared repository value.
+	probeAccount := *account
+	account = &probeAccount
 	proxyURL := s.resolveProxyURL(ctx, account)
 
-	token, err := s.tokenProvider.GetAccessToken(ctx, account)
+	getToken := s.tokenProvider.GetAccessToken
+	if readOnly {
+		getToken = s.tokenProvider.GetAccessTokenForManualTest
+	}
+	token, err := getToken(ctx, account)
 	if err != nil {
-		return nil, "", "", infraerrors.Newf(http.StatusBadGateway, "GROK_QUOTA_TOKEN_UNAVAILABLE", "failed to acquire access token: %v", err)
+		return nil, "", "", infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_TOKEN_UNAVAILABLE", grokManualCredentialMessage(err))
 	}
 	if strings.TrimSpace(token) == "" {
 		return nil, "", "", infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_TOKEN_UNAVAILABLE", "access token is empty")
@@ -528,10 +645,20 @@ func grokQuotaProbeModel() string {
 	return grokQuotaDefaultModel
 }
 
-func buildGrokQuotaProbeBody(model string) ([]byte, error) {
+func buildGrokQuotaProbeBody(model string, manual bool) ([]byte, error) {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		model = grokQuotaDefaultModel
+	}
+	if manual {
+		// The manual Responses probe is a fixed synthetic request: input ".",
+		// a single output token, and no stored response.
+		return json.Marshal(map[string]any{
+			"model":             model,
+			"input":             grokQuotaManualProbeInput,
+			"max_output_tokens": 1,
+			"store":             false,
+		})
 	}
 	return json.Marshal(map[string]any{
 		"model":  model,

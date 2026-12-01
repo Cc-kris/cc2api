@@ -17,10 +17,10 @@ func TestAdaptResponsesClientTools_LowersDeclarationsHistoryChoiceAndNamespaces(
 		},
 		"tool_choice": map[string]any{"type": "custom", "name": "exec"},
 		"input": []any{
-			map[string]any{"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "dir"},
-			map[string]any{"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"},
-			map[string]any{"type": "tool_search_call", "call_id": "s1", "arguments": map[string]any{"query": "git"}},
-			map[string]any{"type": "tool_search_output", "call_id": "s1", "output": map[string]any{"groups": []string{"git"}}},
+			map[string]any{"type": "custom_tool_call", "id": "ctc_client", "call_id": "c1", "name": "exec", "input": "dir"},
+			map[string]any{"type": "custom_tool_call_output", "id": "ctco_client", "call_id": "c1", "output": "ok"},
+			map[string]any{"type": "tool_search_call", "id": "tsc_client", "call_id": "s1", "arguments": map[string]any{"query": "git"}},
+			map[string]any{"type": "tool_search_output", "id": "tso_client", "call_id": "s1", "output": map[string]any{"groups": []string{"git"}}},
 			map[string]any{"type": "function_call", "call_id": "n1", "namespace": "team", "name": "send", "arguments": "{}"},
 		},
 	}
@@ -48,15 +48,19 @@ func TestAdaptResponsesClientTools_LowersDeclarationsHistoryChoiceAndNamespaces(
 	input := requireResponsesClientToolValue[[]any](t, req["input"])
 	customCall := requireResponsesClientToolValue[map[string]any](t, input[0])
 	require.Equal(t, "function_call", customCall["type"])
+	require.Equal(t, "fc_client", customCall["id"])
 	require.JSONEq(t, `{"input":"dir"}`, requireResponsesClientToolValue[string](t, customCall["arguments"]))
 	customOutput := requireResponsesClientToolValue[map[string]any](t, input[1])
 	require.Equal(t, "function_call_output", customOutput["type"])
+	require.NotContains(t, customOutput, "id")
 	searchCall := requireResponsesClientToolValue[map[string]any](t, input[2])
 	require.Equal(t, "function_call", searchCall["type"])
+	require.Equal(t, "fc_client", searchCall["id"])
 	require.Equal(t, toolSearchProxyName, searchCall["name"])
 	require.JSONEq(t, `{"query":"git"}`, requireResponsesClientToolValue[string](t, searchCall["arguments"]))
 	searchOutput := requireResponsesClientToolValue[map[string]any](t, input[3])
 	require.Equal(t, "function_call_output", searchOutput["type"])
+	require.NotContains(t, searchOutput, "id")
 	require.JSONEq(t, `{"groups":["git"]}`, requireResponsesClientToolValue[string](t, searchOutput["output"]))
 	namespaceCall := requireResponsesClientToolValue[map[string]any](t, input[4])
 	require.Equal(t, "team__send", namespaceCall["name"])
@@ -67,6 +71,66 @@ func requireResponsesClientToolValue[T any](t *testing.T, value any) T {
 	typed, ok := value.(T)
 	require.True(t, ok, "unexpected value type %T", value)
 	return typed
+}
+
+func TestAdaptResponsesClientToolsWithInheritedMapping(t *testing.T) {
+	mapping := ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}}
+	req := map[string]any{
+		"input": []any{
+			map[string]any{"type": "custom_tool_call", "id": "ctc_old", "call_id": "call_1", "name": "exec", "input": "pwd"},
+			map[string]any{"type": "custom_tool_call_output", "id": "ctco_old", "call_id": "call_1", "output": "ok"},
+		},
+	}
+	gotMapping, changed, err := AdaptResponsesClientToolsWithInheritedMapping(req, mapping)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.True(t, gotMapping.CustomTools["exec"])
+	input := requireResponsesClientToolValue[[]any](t, req["input"])
+	call := requireResponsesClientToolValue[map[string]any](t, input[0])
+	require.Equal(t, "function_call", call["type"])
+	require.Equal(t, "fc_old", call["id"])
+	require.Equal(t, "call_1", call["call_id"])
+	output := requireResponsesClientToolValue[map[string]any](t, input[1])
+	require.Equal(t, "function_call_output", output["type"])
+	require.NotContains(t, output, "id")
+	require.Equal(t, "call_1", output["call_id"])
+
+	// An explicit empty declaration replaces session-level tools and mapping.
+	explicit := map[string]any{"tools": []any{}, "input": []any{
+		map[string]any{"type": "custom_tool_call", "call_id": "call_2", "name": "exec", "input": "pwd"},
+	}}
+	gotMapping, changed, err = AdaptResponsesClientToolsWithInheritedMapping(explicit, mapping)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Empty(t, gotMapping.CustomTools)
+	require.Equal(t, "custom_tool_call", requireResponsesClientToolValue[map[string]any](t, requireResponsesClientToolValue[[]any](t, explicit["input"])[0])["type"])
+}
+
+func TestAdaptResponsesClientTools_RemovesDeferredFlagsWhenToolSearchIsLowered(t *testing.T) {
+	req := map[string]any{
+		"tools": []any{
+			map[string]any{"type": "tool_search"},
+			map[string]any{"type": "function", "name": "shell", "defer_loading": true},
+			map[string]any{"type": "function", "name": "apply_patch"},
+		},
+	}
+
+	_, changed, err := AdaptResponsesClientTools(req)
+	require.NoError(t, err)
+	require.True(t, changed)
+	tools := requireResponsesClientToolValue[[]any](t, req["tools"])
+	require.Equal(t, toolSearchProxyName, requireResponsesClientToolValue[map[string]any](t, tools[0])["name"])
+	require.NotContains(t, requireResponsesClientToolValue[map[string]any](t, tools[1]), "defer_loading")
+}
+
+func TestStripResponsesDeferredToolFlags_PreservesFlagsWithBuiltInToolSearch(t *testing.T) {
+	tools := []any{
+		map[string]any{"type": "tool_search"},
+		map[string]any{"type": "function", "name": "shell", "defer_loading": true},
+	}
+
+	require.False(t, stripResponsesDeferredToolFlags(tools))
+	require.Equal(t, true, requireResponsesClientToolValue[map[string]any](t, tools[1])["defer_loading"])
 }
 
 func TestAdaptResponsesClientTools_RejectsAmbiguousNames(t *testing.T) {
@@ -92,6 +156,33 @@ func TestRestoreResponsesClientToolPayload_RestoresClientAndNamespaceCalls(t *te
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.JSONEq(t, `{"id":"resp","output":[{"type":"custom_tool_call","id":"i1","call_id":"c1","name":"exec","input":"dir"},{"type":"tool_search_call","id":"i2","call_id":"s1","execution":"client","arguments":{"query":"git"}},{"type":"function_call","id":"i3","call_id":"n1","name":"send","namespace":"team","arguments":"{}"}]}`, string(restored))
+}
+
+func TestRestoreResponsesClientToolPayload_PreservesUnknownNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		name, wireName, restoredType string
+		mapping                      ResponsesClientToolMapping
+	}{
+		{"custom tool", "exec", "custom_tool_call", ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}}},
+		{"namespace", "team__send", "function_call", ResponsesClientToolMapping{NamespaceTools: map[string]ResponsesNamespaceName{"team__send": {Namespace: "team", Name: "send"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := []byte(`{"future":{"large_id":9007199254740993},"output":[{"type":"function_call","name":"` + tc.wireName + `","arguments":"{}","opaque_id":-9007199254740993}]}`)
+			restored, changed, err := RestoreResponsesClientToolPayload(payload, tc.mapping)
+			require.NoError(t, err)
+			require.True(t, changed)
+			response := gjson.ParseBytes(restored)
+			require.Equal(t, tc.restoredType, response.Get("output.0.type").String())
+			require.Equal(t, "9007199254740993", response.Get("future.large_id").Raw)
+			require.Equal(t, "-9007199254740993", response.Get("output.0.opaque_id").Raw)
+
+			invalid := append(payload, []byte(` {}`)...)
+			restored, changed, err = RestoreResponsesClientToolPayload(invalid, tc.mapping)
+			require.Error(t, err)
+			require.False(t, changed)
+			require.Equal(t, invalid, restored)
+		})
+	}
 }
 
 func TestResponsesClientToolStreamRestorer_CustomToolBuffersWrapperAndSequences(t *testing.T) {
@@ -146,11 +237,32 @@ func TestResponsesClientToolStreamRestorer_RestoresNamespaceLifecycle(t *testing
 	require.Equal(t, "open", gjson.GetBytes(added[0], "item.name").String())
 	require.Equal(t, "browser", gjson.GetBytes(added[0], "item.namespace").String())
 
-	done, changed, err := restorer.RestoreEvent([]byte(`{"type":"response.function_call_arguments.done","sequence_number":5,"output_index":0,"item_id":"i1","name":"browser__open","arguments":"{}"}`))
+	delta, changed, err := restorer.RestoreEvent([]byte(`{"type":"response.function_call_arguments.delta","sequence_number":5,"output_index":0,"item_id":"i1","name":"browser__open","delta":"{\"url\":"}`))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Len(t, delta, 1)
+	require.Equal(t, "open", gjson.GetBytes(delta[0], "name").String())
+
+	done, changed, err := restorer.RestoreEvent([]byte(`{"type":"response.function_call_arguments.done","sequence_number":6,"output_index":0,"item_id":"i1","name":"browser__open","arguments":"{}"}`))
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.Len(t, done, 1)
 	require.Equal(t, "open", gjson.GetBytes(done[0], "name").String())
+}
+
+func TestResponsesClientToolStreamRestorer_ResequencePreservesUnknownNumbers(t *testing.T) {
+	restorer := NewResponsesClientToolStreamRestorer(ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}})
+	_, _, err := restorer.RestoreEvent([]byte(`{"type":"response.created","sequence_number":4}`))
+	require.NoError(t, err)
+	payload := []byte(`{"type":"response.completed","sequence_number":7,"response":{"output":[{"type":"function_call","name":"exec","arguments":"{}"}]},"future":{"large_id":9007199254740993}}`)
+	events, changed, err := restorer.RestoreEvent(payload)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Len(t, events, 1)
+	restored := gjson.ParseBytes(events[0])
+	require.Equal(t, int64(5), restored.Get("sequence_number").Int())
+	require.Equal(t, "custom_tool_call", restored.Get("response.output.0.type").String())
+	require.Equal(t, "9007199254740993", restored.Get("future.large_id").Raw)
 }
 
 func TestResponsesClientToolStreamRestorer_RawEventsPreserveUnknownFieldsAndOutputFallback(t *testing.T) {

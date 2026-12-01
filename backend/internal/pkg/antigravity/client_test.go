@@ -5,6 +5,7 @@ package antigravity
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,7 +13,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -459,7 +459,7 @@ func TestShouldFallbackToNextURL_无错误且200(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Client.ExchangeCode (使用 httptest)
+// Client.ExchangeCode (in-process OAuth fixtures)
 // ---------------------------------------------------------------------------
 
 func TestClient_ExchangeCode_成功(t *testing.T) {
@@ -467,7 +467,7 @@ func TestClient_ExchangeCode_成功(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		// 验证请求方法
 		if r.Method != http.MethodPost {
 			t.Errorf("请求方法不匹配: got %s", r.Method)
@@ -504,50 +504,11 @@ func TestClient_ExchangeCode_成功(t *testing.T) {
 			TokenType:    "Bearer",
 			RefreshToken: "refresh-tok",
 		})
-	}))
-	defer server.Close()
+	})
 
-	// 临时替换 TokenURL（该函数直接使用常量，需要我们通过构建自定义 client 来绕过）
-	// 由于 ExchangeCode 硬编码了 TokenURL，我们需要直接测试 HTTP client 的行为
-	// 这里通过构造一个直接调用 mock server 的测试
-	client := &Client{httpClient: server.Client()}
-
-	// 由于 ExchangeCode 使用硬编码的 TokenURL，我们无法直接注入 mock server URL
-	// 需要使用 httptest 的 Transport 重定向
-	originalTokenURL := TokenURL
-	// 我们改为直接构造请求来测试逻辑
-	_ = originalTokenURL
-	_ = client
-
-	// 改用直接构造请求测试 mock server 响应
-	ctx := context.Background()
-	params := url.Values{}
-	params.Set("client_id", ClientID)
-	params.Set("client_secret", "test-secret")
-	params.Set("code", "auth-code")
-	params.Set("redirect_uri", RedirectURI)
-	params.Set("grant_type", "authorization_code")
-	params.Set("code_verifier", "verifier123")
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader(params.Encode()))
+	tokenResp, err := client.ExchangeCode(context.Background(), "auth-code", "verifier123")
 	if err != nil {
-		t.Fatalf("创建请求失败: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := server.Client().Do(req)
-	if err != nil {
-		t.Fatalf("请求失败: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("状态码不匹配: got %d", resp.StatusCode)
-	}
-
-	var tokenResp TokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
-		t.Fatalf("解码失败: %v", err)
+		t.Fatalf("ExchangeCode 失败: %v", err)
 	}
 	if tokenResp.AccessToken != "access-tok" {
 		t.Errorf("AccessToken 不匹配: got %s", tokenResp.AccessToken)
@@ -562,7 +523,7 @@ func TestClient_ExchangeCode_无ClientSecret(t *testing.T) {
 	defaultClientSecret = ""
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	client := mustNewClient(t, "")
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, nil)
 	_, err := client.ExchangeCode(context.Background(), "code", "verifier")
 	if err == nil {
 		t.Fatal("缺少 client_secret 时应返回错误")
@@ -577,26 +538,19 @@ func TestClient_ExchangeCode_服务器返回错误(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
-	}))
-	defer server.Close()
+	})
 
-	// 直接测试 mock server 的错误响应
-	resp, err := server.Client().Get(server.URL)
-	if err != nil {
-		t.Fatalf("请求失败: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("状态码不匹配: got %d, want 400", resp.StatusCode)
+	_, err := client.ExchangeCode(context.Background(), "expired-code", "verifier")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("expected HTTP 400 error, got %v", err)
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Client.RefreshToken (使用 httptest)
+// Client.RefreshToken (in-process OAuth fixtures)
 // ---------------------------------------------------------------------------
 
 func TestClient_RefreshToken_MockServer(t *testing.T) {
@@ -604,7 +558,7 @@ func TestClient_RefreshToken_MockServer(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("请求方法不匹配: got %s", r.Method)
 		}
@@ -625,35 +579,11 @@ func TestClient_RefreshToken_MockServer(t *testing.T) {
 			ExpiresIn:   3600,
 			TokenType:   "Bearer",
 		})
-	}))
-	defer server.Close()
+	})
 
-	ctx := context.Background()
-	params := url.Values{}
-	params.Set("client_id", ClientID)
-	params.Set("client_secret", "test-secret")
-	params.Set("refresh_token", "old-refresh-tok")
-	params.Set("grant_type", "refresh_token")
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader(params.Encode()))
+	tokenResp, err := client.RefreshToken(context.Background(), "old-refresh-tok")
 	if err != nil {
-		t.Fatalf("创建请求失败: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := server.Client().Do(req)
-	if err != nil {
-		t.Fatalf("请求失败: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("状态码不匹配: got %d", resp.StatusCode)
-	}
-
-	var tokenResp TokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
-		t.Fatalf("解码失败: %v", err)
+		t.Fatalf("RefreshToken 失败: %v", err)
 	}
 	if tokenResp.AccessToken != "new-access-tok" {
 		t.Errorf("AccessToken 不匹配: got %s", tokenResp.AccessToken)
@@ -665,19 +595,22 @@ func TestClient_RefreshToken_无ClientSecret(t *testing.T) {
 	defaultClientSecret = ""
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	client := mustNewClient(t, "")
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, nil)
 	_, err := client.RefreshToken(context.Background(), "refresh-tok")
 	if err == nil {
 		t.Fatal("缺少 client_secret 时应返回错误")
 	}
+	if !strings.Contains(err.Error(), AntigravityOAuthClientSecretEnv) {
+		t.Errorf("错误信息应包含环境变量名: got %s", err.Error())
+	}
 }
 
 // ---------------------------------------------------------------------------
-// Client.GetUserInfo (使用 httptest)
+// Client.GetUserInfo (in-process OAuth fixtures)
 // ---------------------------------------------------------------------------
 
 func TestClient_GetUserInfo_成功(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodGet, UserInfoURL, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			t.Errorf("请求方法不匹配: got %s", r.Method)
 		}
@@ -695,30 +628,11 @@ func TestClient_GetUserInfo_成功(t *testing.T) {
 			FamilyName: "User",
 			Picture:    "https://example.com/photo.jpg",
 		})
-	}))
-	defer server.Close()
+	})
 
-	// 直接通过 mock server 测试 GetUserInfo 的行为逻辑
-	ctx := context.Background()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	userInfo, err := client.GetUserInfo(context.Background(), "test-access-token")
 	if err != nil {
-		t.Fatalf("创建请求失败: %v", err)
-	}
-	req.Header.Set("Authorization", "Bearer test-access-token")
-
-	resp, err := server.Client().Do(req)
-	if err != nil {
-		t.Fatalf("请求失败: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("状态码不匹配: got %d", resp.StatusCode)
-	}
-
-	var userInfo UserInfo
-	if err := json.NewDecoder(resp.Body).Decode(&userInfo); err != nil {
-		t.Fatalf("解码失败: %v", err)
+		t.Fatalf("GetUserInfo 失败: %v", err)
 	}
 	if userInfo.Email != "user@example.com" {
 		t.Errorf("Email 不匹配: got %s", userInfo.Email)
@@ -729,20 +643,14 @@ func TestClient_GetUserInfo_成功(t *testing.T) {
 }
 
 func TestClient_GetUserInfo_服务器返回错误(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodGet, UserInfoURL, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"error":"invalid_token"}`))
-	}))
-	defer server.Close()
+	})
 
-	resp, err := server.Client().Get(server.URL)
-	if err != nil {
-		t.Fatalf("请求失败: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("状态码不匹配: got %d, want 401", resp.StatusCode)
+	_, err := client.GetUserInfo(context.Background(), "bad-token")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("expected HTTP 401 error, got %v", err)
 	}
 }
 
@@ -814,48 +722,31 @@ func TestLoadCodeAssistResponse_完整JSON(t *testing.T) {
 // 以下为新增测试：真正调用 Client 方法，通过 RoundTripper 拦截 HTTP 请求
 // ===========================================================================
 
-// redirectRoundTripper 将请求中特定前缀的 URL 重定向到 httptest server
-type redirectRoundTripper struct {
-	// 原始 URL 前缀 -> 替换目标 URL 的映射
-	redirects map[string]string
-	transport http.RoundTripper
-}
-
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func (rt *redirectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	originalURL := req.URL.String()
-	for prefix, target := range rt.redirects {
-		if strings.HasPrefix(originalURL, prefix) {
-			newURL := target + strings.TrimPrefix(originalURL, prefix)
-			parsed, err := url.Parse(newURL)
-			if err != nil {
-				return nil, err
-			}
-			req.URL = parsed
-			break
+// Match the exact production request without rewriting the URL or opening a socket.
+func newOAuthFixtureClient(method, target string, handler http.HandlerFunc) *Client {
+	return &Client{httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer func() { _ = req.Body.Close() }()
 		}
-	}
-	if rt.transport == nil {
-		return http.DefaultTransport.RoundTrip(req)
-	}
-	return rt.transport.RoundTrip(req)
-}
-
-// newTestClientWithRedirect 创建一个 Client，将指定 URL 前缀的请求重定向到 mock server
-func newTestClientWithRedirect(redirects map[string]string) *Client {
-	return &Client{
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-			Transport: &redirectRoundTripper{
-				redirects: redirects,
-			},
-		},
-	}
+		if req.Method != method || req.URL.String() != target {
+			return nil, errors.New("unexpected OAuth fixture request method or URL")
+		}
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		if handler == nil {
+			return nil, errors.New("unexpected OAuth fixture dispatch")
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder.Result(), nil
+	})}}
 }
 
 // ---------------------------------------------------------------------------
@@ -867,7 +758,7 @@ func TestClient_ExchangeCode_Success_RealCall(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("请求方法不匹配: got %s, want POST", r.Method)
 		}
@@ -905,11 +796,6 @@ func TestClient_ExchangeCode_Success_RealCall(t *testing.T) {
 			Scope:        "openid email",
 			RefreshToken: "new-refresh-token",
 		})
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		TokenURL: server.URL,
 	})
 
 	tokenResp, err := client.ExchangeCode(context.Background(), "test-auth-code", "test-verifier")
@@ -938,14 +824,9 @@ func TestClient_ExchangeCode_ServerError_RealCall(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"code expired"}`))
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		TokenURL: server.URL,
 	})
 
 	_, err := client.ExchangeCode(context.Background(), "expired-code", "verifier")
@@ -965,15 +846,10 @@ func TestClient_ExchangeCode_InvalidJSON_RealCall(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{invalid json`))
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		TokenURL: server.URL,
 	})
 
 	_, err := client.ExchangeCode(context.Background(), "code", "verifier")
@@ -990,22 +866,14 @@ func TestClient_ExchangeCode_ContextCanceled_RealCall(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(5 * time.Second) // 模拟慢响应
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		TokenURL: server.URL,
-	})
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // 立即取消
 
 	_, err := client.ExchangeCode(ctx, "code", "verifier")
-	if err == nil {
-		t.Fatal("context 取消时应返回错误")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
@@ -1018,7 +886,7 @@ func TestClient_RefreshToken_Success_RealCall(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("请求方法不匹配: got %s, want POST", r.Method)
 		}
@@ -1045,11 +913,6 @@ func TestClient_RefreshToken_Success_RealCall(t *testing.T) {
 			ExpiresIn:   3600,
 			TokenType:   "Bearer",
 		})
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		TokenURL: server.URL,
 	})
 
 	tokenResp, err := client.RefreshToken(context.Background(), "my-refresh-token")
@@ -1069,14 +932,9 @@ func TestClient_RefreshToken_ServerError_RealCall(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"token revoked"}`))
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		TokenURL: server.URL,
 	})
 
 	_, err := client.RefreshToken(context.Background(), "revoked-token")
@@ -1093,15 +951,10 @@ func TestClient_RefreshToken_InvalidJSON_RealCall(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`not-json`))
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		TokenURL: server.URL,
 	})
 
 	_, err := client.RefreshToken(context.Background(), "refresh-tok")
@@ -1118,22 +971,14 @@ func TestClient_RefreshToken_ContextCanceled_RealCall(t *testing.T) {
 	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(5 * time.Second)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		TokenURL: server.URL,
-	})
+	client := newOAuthFixtureClient(http.MethodPost, TokenURL, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	_, err := client.RefreshToken(ctx, "refresh-tok")
-	if err == nil {
-		t.Fatal("context 取消时应返回错误")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
@@ -1142,7 +987,7 @@ func TestClient_RefreshToken_ContextCanceled_RealCall(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClient_GetUserInfo_Success_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodGet, UserInfoURL, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			t.Errorf("请求方法不匹配: got %s, want GET", r.Method)
 		}
@@ -1160,11 +1005,6 @@ func TestClient_GetUserInfo_Success_RealCall(t *testing.T) {
 			FamilyName: "User",
 			Picture:    "https://example.com/avatar.jpg",
 		})
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		UserInfoURL: server.URL,
 	})
 
 	userInfo, err := client.GetUserInfo(context.Background(), "user-access-token")
@@ -1189,14 +1029,9 @@ func TestClient_GetUserInfo_Success_RealCall(t *testing.T) {
 }
 
 func TestClient_GetUserInfo_Unauthorized_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodGet, UserInfoURL, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"error":"invalid_token"}`))
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		UserInfoURL: server.URL,
 	})
 
 	_, err := client.GetUserInfo(context.Background(), "bad-token")
@@ -1212,15 +1047,10 @@ func TestClient_GetUserInfo_Unauthorized_RealCall(t *testing.T) {
 }
 
 func TestClient_GetUserInfo_InvalidJSON_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newOAuthFixtureClient(http.MethodGet, UserInfoURL, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{broken`))
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		UserInfoURL: server.URL,
 	})
 
 	_, err := client.GetUserInfo(context.Background(), "token")
@@ -1233,22 +1063,14 @@ func TestClient_GetUserInfo_InvalidJSON_RealCall(t *testing.T) {
 }
 
 func TestClient_GetUserInfo_ContextCanceled_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(5 * time.Second)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	client := newTestClientWithRedirect(map[string]string{
-		UserInfoURL: server.URL,
-	})
+	client := newOAuthFixtureClient(http.MethodGet, UserInfoURL, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	_, err := client.GetUserInfo(ctx, "token")
-	if err == nil {
-		t.Fatal("context 取消时应返回错误")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
@@ -1256,23 +1078,61 @@ func TestClient_GetUserInfo_ContextCanceled_RealCall(t *testing.T) {
 // Client.LoadCodeAssist - 真正调用方法的测试
 // ---------------------------------------------------------------------------
 
-// withMockBaseURLs 临时替换 BaseURLs，测试结束后恢复
-func withMockBaseURLs(t *testing.T, urls []string) {
+// newAPIFixtureClient sets the candidate bases and verifies the exact POST
+// sequence. A nil handler means only a pre-canceled request may be presented.
+func newAPIFixtureClient(t *testing.T, action string, handlers ...http.HandlerFunc) *Client {
 	t.Helper()
-	origBaseURLs := BaseURLs
-	origBaseURL := BaseURL
-	BaseURLs = urls
-	if len(urls) > 0 {
-		BaseURL = urls[0]
+	bases := make([]string, len(handlers))
+	wantCalls := 0
+	for i, handler := range handlers {
+		bases[i] = fmt.Sprintf("https://antigravity-fixture-%d.invalid", i+1)
+		if handler != nil {
+			wantCalls++
+		}
 	}
+	origBaseURLs, origBaseURL := BaseURLs, BaseURL
+	origAvailability := DefaultURLAvailability
+	BaseURLs, BaseURL = bases, bases[0]
+	DefaultURLAvailability = NewURLAvailability(URLAvailabilityTTL)
+	calls := 0
 	t.Cleanup(func() {
-		BaseURLs = origBaseURLs
-		BaseURL = origBaseURL
+		BaseURLs, BaseURL = origBaseURLs, origBaseURL
+		DefaultURLAvailability = origAvailability
+		if calls != wantCalls {
+			t.Errorf("%s: handled %d fixture requests, want %d", action, calls, wantCalls)
+		}
 	})
+
+	return &Client{httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer func() { _ = req.Body.Close() }()
+		}
+		if calls >= len(bases) {
+			t.Errorf("%s: unexpected request after %d fixture responses", action, calls)
+			return nil, errors.New("unexpected Antigravity fixture request")
+		}
+		wantURL := bases[calls] + "/v1internal:" + action
+		if req.Method != http.MethodPost || req.URL.String() != wantURL {
+			t.Errorf("request %d: got %s %s, want POST %s", calls+1, req.Method, req.URL, wantURL)
+			return nil, errors.New("unexpected Antigravity fixture request method or URL")
+		}
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		handler := handlers[calls]
+		if handler == nil {
+			t.Errorf("%s: non-canceled request reached cancellation fixture", action)
+			return nil, errors.New("unexpected Antigravity fixture dispatch")
+		}
+		calls++
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder.Result(), nil
+	})}}
 }
 
 func TestClient_LoadCodeAssist_Success_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("请求方法不匹配: got %s, want POST", r.Method)
 		}
@@ -1312,12 +1172,7 @@ func TestClient_LoadCodeAssist_Success_RealCall(t *testing.T) {
 			"currentTier": {"id": "free-tier", "name": "Free"},
 			"paidTier": {"id": "g1-pro-tier", "name": "Pro", "description": "Pro plan"}
 		}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	resp, rawResp, err := client.LoadCodeAssist(context.Background(), "test-token")
 	if err != nil {
 		t.Fatalf("LoadCodeAssist 失败: %v", err)
@@ -1344,15 +1199,10 @@ func TestClient_LoadCodeAssist_Success_RealCall(t *testing.T) {
 }
 
 func TestClient_LoadCodeAssist_HTTPError_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"forbidden"}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	_, _, err := client.LoadCodeAssist(context.Background(), "bad-token")
 	if err == nil {
 		t.Fatal("服务器返回 403 时应返回错误")
@@ -1366,16 +1216,11 @@ func TestClient_LoadCodeAssist_HTTPError_RealCall(t *testing.T) {
 }
 
 func TestClient_LoadCodeAssist_InvalidJSON_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "loadCodeAssist", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{not valid json!!!`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	_, _, err := client.LoadCodeAssist(context.Background(), "token")
 	if err == nil {
 		t.Fatal("无效 JSON 响应应返回错误")
@@ -1386,29 +1231,20 @@ func TestClient_LoadCodeAssist_InvalidJSON_RealCall(t *testing.T) {
 }
 
 func TestClient_LoadCodeAssist_URLFallback_RealCall(t *testing.T) {
-	// 第一个 server 返回 500，第二个 server 返回成功
-	callCount := 0
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"internal"}`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{
-			"cloudaicompanionProject": "fallback-project",
-			"currentTier": {"id": "free-tier", "name": "Free"}
-		}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "loadCodeAssist",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"internal"}`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{
+				"cloudaicompanionProject": "fallback-project",
+				"currentTier": {"id": "free-tier", "name": "Free"}
+			}`))
+		},
+	)
 	resp, _, err := client.LoadCodeAssist(context.Background(), "token")
 	if err != nil {
 		t.Fatalf("LoadCodeAssist 应在 fallback 后成功: %v", err)
@@ -1416,49 +1252,33 @@ func TestClient_LoadCodeAssist_URLFallback_RealCall(t *testing.T) {
 	if resp.CloudAICompanionProject != "fallback-project" {
 		t.Errorf("CloudAICompanionProject 不匹配: got %s", resp.CloudAICompanionProject)
 	}
-	if callCount != 2 {
-		t.Errorf("应该调用了 2 个 server，实际调用 %d 次", callCount)
-	}
 }
 
 func TestClient_LoadCodeAssist_AllURLsFail_RealCall(t *testing.T) {
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"unavailable"}`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte(`{"error":"bad_gateway"}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "loadCodeAssist",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"unavailable"}`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"bad_gateway"}`))
+		},
+	)
 	_, _, err := client.LoadCodeAssist(context.Background(), "token")
-	if err == nil {
-		t.Fatal("所有 URL 都失败时应返回错误")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("expected final HTTP 502 error, got %v", err)
 	}
 }
 
 func TestClient_LoadCodeAssist_ContextCanceled_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(5 * time.Second)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "loadCodeAssist", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	_, _, err := client.LoadCodeAssist(ctx, "token")
-	if err == nil {
-		t.Fatal("context 取消时应返回错误")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
@@ -1467,7 +1287,7 @@ func TestClient_LoadCodeAssist_ContextCanceled_RealCall(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClient_FetchAvailableModels_Success_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("请求方法不匹配: got %s, want POST", r.Method)
 		}
@@ -1511,12 +1331,7 @@ func TestClient_FetchAvailableModels_Success_RealCall(t *testing.T) {
 				}
 			}
 		}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	resp, rawResp, err := client.FetchAvailableModels(context.Background(), "test-token", "project-abc")
 	if err != nil {
 		t.Fatalf("FetchAvailableModels 失败: %v", err)
@@ -1563,15 +1378,10 @@ func TestClient_FetchAvailableModels_Success_RealCall(t *testing.T) {
 }
 
 func TestClient_FetchAvailableModels_HTTPError_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte(`{"error":"forbidden"}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	_, _, err := client.FetchAvailableModels(context.Background(), "bad-token", "proj")
 	if err == nil {
 		t.Fatal("服务器返回 403 时应返回错误")
@@ -1582,16 +1392,11 @@ func TestClient_FetchAvailableModels_HTTPError_RealCall(t *testing.T) {
 }
 
 func TestClient_FetchAvailableModels_InvalidJSON_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`<<<not json>>>`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	_, _, err := client.FetchAvailableModels(context.Background(), "token", "proj")
 	if err == nil {
 		t.Fatal("无效 JSON 响应应返回错误")
@@ -1602,26 +1407,17 @@ func TestClient_FetchAvailableModels_InvalidJSON_RealCall(t *testing.T) {
 }
 
 func TestClient_FetchAvailableModels_URLFallback_RealCall(t *testing.T) {
-	callCount := 0
-	// 第一个 server 返回 429，第二个 server 返回成功
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"models": {"model-a": {}}}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "fetchAvailableModels",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"models": {"model-a": {}}}`))
+		},
+	)
 	resp, _, err := client.FetchAvailableModels(context.Background(), "token", "proj")
 	if err != nil {
 		t.Fatalf("FetchAvailableModels 应在 fallback 后成功: %v", err)
@@ -1629,63 +1425,42 @@ func TestClient_FetchAvailableModels_URLFallback_RealCall(t *testing.T) {
 	if _, ok := resp.Models["model-a"]; !ok {
 		t.Error("应返回 fallback server 的模型")
 	}
-	if callCount != 2 {
-		t.Errorf("应该调用了 2 个 server，实际调用 %d 次", callCount)
-	}
 }
 
 func TestClient_FetchAvailableModels_AllURLsFail_RealCall(t *testing.T) {
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`not found`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`internal error`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "fetchAvailableModels",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`not found`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`internal error`))
+		},
+	)
 	_, _, err := client.FetchAvailableModels(context.Background(), "token", "proj")
-	if err == nil {
-		t.Fatal("所有 URL 都失败时应返回错误")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected final HTTP 500 error, got %v", err)
 	}
 }
 
 func TestClient_FetchAvailableModels_ContextCanceled_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(5 * time.Second)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "fetchAvailableModels", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	_, _, err := client.FetchAvailableModels(ctx, "token", "proj")
-	if err == nil {
-		t.Fatal("context 取消时应返回错误")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
 func TestClient_FetchAvailableModels_EmptyModels_RealCall(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newAPIFixtureClient(t, "fetchAvailableModels", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"models": {}}`))
-	}))
-	defer server.Close()
-
-	withMockBaseURLs(t, []string{server.URL})
-
-	client := mustNewClient(t, "")
+	})
 	resp, rawResp, err := client.FetchAvailableModels(context.Background(), "token", "proj")
 	if err != nil {
 		t.Fatalf("FetchAvailableModels 失败: %v", err)
@@ -1706,22 +1481,17 @@ func TestClient_FetchAvailableModels_EmptyModels_RealCall(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClient_LoadCodeAssist_408Fallback_RealCall(t *testing.T) {
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusRequestTimeout)
-		_, _ = w.Write([]byte(`timeout`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"cloudaicompanionProject":"p2","currentTier":"free-tier"}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "loadCodeAssist",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusRequestTimeout)
+			_, _ = w.Write([]byte(`timeout`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"cloudaicompanionProject":"p2","currentTier":"free-tier"}`))
+		},
+	)
 	resp, _, err := client.LoadCodeAssist(context.Background(), "token")
 	if err != nil {
 		t.Fatalf("LoadCodeAssist 应在 408 fallback 后成功: %v", err)
@@ -1732,22 +1502,17 @@ func TestClient_LoadCodeAssist_408Fallback_RealCall(t *testing.T) {
 }
 
 func TestClient_FetchAvailableModels_404Fallback_RealCall(t *testing.T) {
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`not found`))
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"models":{"m1":{"quotaInfo":{"remainingFraction":1.0}}}}`))
-	}))
-	defer server2.Close()
-
-	withMockBaseURLs(t, []string{server1.URL, server2.URL})
-
-	client := mustNewClient(t, "")
+	client := newAPIFixtureClient(t, "fetchAvailableModels",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`not found`))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"models":{"m1":{"quotaInfo":{"remainingFraction":1.0}}}}`))
+		},
+	)
 	resp, _, err := client.FetchAvailableModels(context.Background(), "token", "proj")
 	if err != nil {
 		t.Fatalf("FetchAvailableModels 应在 404 fallback 后成功: %v", err)

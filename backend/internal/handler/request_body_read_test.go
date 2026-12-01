@@ -6,11 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSetOpsRequestBodyDiagnostics_IncompleteBody(t *testing.T) {
@@ -40,6 +43,57 @@ func TestSetOpsRequestBodyDiagnostics_IncompleteBody(t *testing.T) {
 	}
 	if diag.Kind != "incomplete_body" || diag.BytesRead != 42 || diag.ContentLength != 128 || diag.ReadDurationMs != 25 {
 		t.Fatalf("unexpected diagnostics: %+v", diag)
+	}
+}
+
+func TestOpsRequestBodyReadDiagnosticsContainOnlyMetadata(t *testing.T) {
+	const (
+		body   = "fixture-payload-marker"
+		cause  = "fixture-read-error-marker"
+		header = "fixture-encoding-marker"
+	)
+	for _, tc := range []struct {
+		name, encoding, kind, encodingCategory string
+		readErr                                error
+	}{
+		{"unsupported encoding", header, "unsupported_encoding", "other", nil},
+		{"read failure", "X-Gzip", "read_failed", "gzip", errors.New(cause)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			c.Request.Header.Set("Content-Encoding", tc.encoding)
+			if tc.readErr != nil {
+				c.Request.Body = io.NopCloser(io.MultiReader(strings.NewReader(body), iotest.ErrReader(tc.readErr)))
+			}
+
+			_, err := readRequestBodyWithDiagnostics(c)
+			require.Error(t, err)
+			if tc.readErr != nil {
+				require.ErrorContains(t, err, cause)
+			} else {
+				require.ErrorContains(t, err, header)
+			}
+			diagnostics, exists := c.Get(opsRequestBodyDiagnosticsKey)
+			require.True(t, exists)
+			response := `{"error":{"message":"` + requestBodyReadClientMessage(err) + `"}}`
+			logged := requestBodyDiagnosticsErrorBody(response, diagnostics)
+			for _, marker := range []string{body, cause, header} {
+				require.NotContains(t, logged, marker)
+			}
+			var payload struct {
+				Response    json.RawMessage `json:"response"`
+				Diagnostics map[string]any  `json:"diagnostics"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(logged), &payload))
+			require.JSONEq(t, response, string(payload.Response))
+			require.IsType(t, float64(0), payload.Diagnostics["read_duration_ms"])
+			require.Equal(t, map[string]any{
+				"kind": tc.kind, "encoding": tc.encodingCategory,
+				"content_length": float64(len(body)), "bytes_read": float64(len(body)),
+				"read_duration_ms": payload.Diagnostics["read_duration_ms"],
+			}, payload.Diagnostics)
+		})
 	}
 }
 

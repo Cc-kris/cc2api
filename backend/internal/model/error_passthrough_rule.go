@@ -1,7 +1,11 @@
 // Package model 定义服务层使用的数据模型。
 package model
 
-import "time"
+import (
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
+)
 
 // ErrorPassthroughRule 全局错误透传规则
 // 用于控制上游错误如何返回给客户端
@@ -38,9 +42,12 @@ const (
 	PlatformAntigravity = "antigravity"
 )
 
-// AllPlatforms 返回所有支持的平台列表
+// AllPlatforms 返回所有支持的错误透传平台列表，由平台清单派生：全部走聊天
+// 网关的具体平台（不含没有聊天网关的 seedace / ollama），按展示顺序。
 func AllPlatforms() []string {
-	return []string{PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity}
+	return domain.PlatformIDsWhere(func(spec domain.PlatformSpec) bool {
+		return spec.Gateway != domain.PlatformGatewayNone
+	})
 }
 
 // Validate 验证规则配置的有效性

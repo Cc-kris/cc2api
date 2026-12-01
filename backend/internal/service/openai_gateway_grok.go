@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -22,8 +23,6 @@ import (
 const (
 	grokComposerImageBridgeVisionModel     = "grok-build-0.1"
 	grokComposerImageBridgeMaxOutputTokens = 512
-	grokUpstreamUserAgent                  = "sub2api-grok/1.0"
-	grokCLIVersion                         = "0.2.93"
 	grokDefaultResponsesModel              = "grok-4.5"
 	grokRateLimitFallbackCooldown          = 2 * time.Minute
 	grokRateLimitRepeatCooldown            = 10 * time.Minute
@@ -50,7 +49,13 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		upstreamModel = grokDefaultResponsesModel
 	}
 	if isGrokImageGenerationModel(upstreamModel) {
-		return nil, fmt.Errorf("model %s is an image model and is not available on the Responses endpoint; use /v1/images/generations instead", upstreamModel)
+		err := fmt.Errorf("model %s is an image model and is not available on the Responses endpoint; use /v1/images/generations instead", upstreamModel)
+		if c != nil && !c.Writer.Written() {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+				"type": "invalid_request_error", "param": "model", "message": err.Error(),
+			}})
+		}
+		return nil, err
 	}
 	patchedBody, clientToolMapping, err := patchGrokResponsesBodyWithClientTools(body, upstreamModel)
 	if err != nil {
@@ -70,17 +75,17 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			return nil, err
 		}
 	}
-	// Derive the identity from the request xAI will actually see. This makes
-	// Codex Responses Lite additional_tools part of the stable tool prefix.
-	cacheIdentity := resolveGrokCacheIdentity(c, patchedBody, "", upstreamModel)
+	// Take explicit session information before egress sanitization. For content
+	// fallbacks, use the normalized tool prefix, including promoted Lite tools.
+	cacheIdentity := resolveGrokCacheIdentityFromSeed(c, patchedBody, explicitGrokCacheSeed(c, body, ""), upstreamModel)
 	mixedCacheIntentBody := append([]byte(nil), patchedBody...)
-	patchedBody, err = applyGrokResponsesCacheIdentity(patchedBody, body, cacheIdentity, account.IsGrokOAuth())
+	patchedBody, err = applyGrokResponsesCacheIdentity(patchedBody, body, cacheIdentity, allowsGrokToolFreeCacheAugmentation(c, account))
 	if err != nil {
 		return nil, fmt.Errorf("apply grok prompt cache identity: %w", err)
 	}
 	// Free OAuth + client function tools: reuse Messages mixed-tools cache route
 	// (append web_search/x_search so xAI does not force non-cacheable build-free).
-	patchedBody, err = applyGrokFreeRequestToolCacheRoute(c, patchedBody, mixedCacheIntentBody, account, cacheIdentity)
+	patchedBody, err = applyGrokFreeResponsesToolCacheRoute(c, patchedBody, body, mixedCacheIntentBody, account, cacheIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", err)
 	}
@@ -90,18 +95,23 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		return nil, err
 	}
 
-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	defer releaseUpstreamCtx()
-
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 
+	targetURL, err := buildGrokResponsesURL(account, s.cfg, s.settingService)
+	if err != nil {
+		return nil, err
+	}
 	upstreamStart := time.Now()
 	var resp *http.Response
 	for attempt := 0; ; attempt++ {
-		upstreamReq, buildErr := buildGrokResponsesRequest(upstreamCtx, c, account, patchedBody, token, cacheIdentity, s.cfg)
+		// The transport cancels the adopted context when the response body closes.
+		// Each attempt must derive its own lifecycle from the client context.
+		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		upstreamReq, buildErr := newGrokResponsesRequest(upstreamCtx, c, account, patchedBody, token, cacheIdentity, targetURL)
+		releaseUpstreamCtx()
 		if buildErr != nil {
 			return nil, buildErr
 		}
@@ -115,7 +125,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		// xAI can reject encrypted reasoning copied from a response produced under
 		// another account or cache identity. Retry once with the same routing and
 		// credential after removing only the rejected encrypted reasoning payload.
-		if attempt > 0 || resp.StatusCode != http.StatusBadRequest {
+		if attempt > 0 || !isGrokEncryptedContentRecoveryStatus(resp.StatusCode) {
 			break
 		}
 		respBody := s.readUpstreamErrorBody(resp)
@@ -127,7 +137,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			break
 		}
 
-		retryBody, changed, trimErr := trimGrokInvalidEncryptedContentRetryBody(patchedBody)
+		retryBody, changed, trimErr := trimOpenAIEncryptedContentRetryBody(patchedBody)
 		if trimErr != nil {
 			return nil, fmt.Errorf("prepare Grok invalid encrypted_content retry: %w", trimErr)
 		}
@@ -143,13 +153,14 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
+		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
 		if upstreamMsg == "" {
 			upstreamMsg = fmt.Sprintf("xAI upstream returned status %d", resp.StatusCode)
 		}
 		kind := "http_error"
-		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+		if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 			kind = "failover"
 		}
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -161,8 +172,11 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			Kind:               kind,
 			Message:            upstreamMsg,
 		})
-		s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+		// Carry the exact mapped upstream model to the error sink so a team+model
+		// cooldown (V06-AC13) is keyed on what xAI actually served.
+		errCtx := withGrokTeamRateLimitModel(ctx, upstreamModel)
+		s.handleGrokAccountUpstreamError(errCtx, account, resp.StatusCode, resp.Header, respBody)
+		if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
@@ -173,17 +187,22 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		return s.handleErrorResponse(ctx, resp, c, account, patchedBody, upstreamModel)
 	}
 
-	s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
+	s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
+
+	searchCounter := newGrokSearchCounter(patchedBody)
+	c.Set(grokSearchCounterKey, searchCounter)
+	defer c.Set(grokSearchCounterKey, nil)
 
 	var usage *OpenAIUsage
 	var firstTokenMs *int
 	responseID := ""
 	if reqStream {
+		maxLineSize := defaultMaxLineSize
+		if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+			maxLineSize = s.cfg.Gateway.MaxLineSize
+		}
+		resp.Body = newGrokResponsesBillingPingFilterBody(resp.Body, account, maxLineSize)
 		if hasGrokResponsesClientToolMapping(clientToolMapping) {
-			maxLineSize := defaultMaxLineSize
-			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-				maxLineSize = s.cfg.Gateway.MaxLineSize
-			}
 			resp.Body = newGrokResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize)
 		}
 		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, upstreamModel)
@@ -207,161 +226,63 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	}
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(patchedBody, originalModel)
 	return &OpenAIForwardResult{
-		RequestID:       firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
-		ResponseID:      responseID,
-		Usage:           *usage,
-		Model:           originalModel,
-		UpstreamModel:   upstreamModel,
-		ReasoningEffort: reasoningEffort,
-		Stream:          reqStream,
-		OpenAIWSMode:    false,
-		ResponseHeaders: resp.Header.Clone(),
-		Duration:        time.Since(startTime),
-		FirstTokenMs:    firstTokenMs,
+		GrokNativeSearchCount: searchCounter.count,
+		RequestID:             firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
+		ResponseID:            responseID,
+		Usage:                 *usage,
+		Model:                 originalModel,
+		UpstreamModel:         upstreamModel,
+		UpstreamResponseModel: ObservedUpstreamResponseModel(c),
+		ReasoningEffort:       reasoningEffort,
+		Stream:                reqStream,
+		OpenAIWSMode:          false,
+		ResponseHeaders:       resp.Header.Clone(),
+		Duration:              time.Since(startTime),
+		FirstTokenMs:          firstTokenMs,
 	}, nil
 }
 
+func isGrokEncryptedContentRecoveryStatus(statusCode int) bool {
+	return statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity
+}
+
 func isGrokInvalidEncryptedContentResponse(statusCode int, body []byte) bool {
-	if statusCode != http.StatusBadRequest {
+	if !isGrokEncryptedContentRecoveryStatus(statusCode) {
 		return false
 	}
 
-	// xAI has used both flat and nested error envelopes:
-	//   {"code":"invalid-argument","error":"Could not decrypt the provided encrypted_content."}
-	//   {"error":{"message":"Could not decrypt the provided encrypted_content."}}
-	code := strings.TrimSpace(gjson.GetBytes(body, "code").String())
-	message := ""
-	errNode := gjson.GetBytes(body, "error")
-	switch {
-	case errNode.Type == gjson.String:
-		message = errNode.String()
-	case errNode.IsObject():
-		message = firstNonEmpty(errNode.Get("message").String(), errNode.Get("error").String())
-		if code == "" {
-			code = strings.TrimSpace(errNode.Get("code").String())
-		}
+	code := strings.ToLower(firstNonEmpty(gjson.GetBytes(body, "code").String(), gjson.GetBytes(body, "error.code").String()))
+	switch code {
+	case "invalid_encrypted_content", "invalid_compaction", "compaction_decode_error":
+		return grokErrorMessageMatches(body, func(message string) bool { return message != "" })
+	case "invalid-argument", "":
+		return grokErrorMessageMatches(body, func(message string) bool {
+			compactionDecode := strings.Contains(message, "compaction") &&
+				(strings.Contains(message, "could not decode") || strings.Contains(message, "failed to decode") || strings.Contains(message, "failed to deserialize"))
+			return compactionDecode || (strings.Contains(message, "encrypted_content") &&
+				(strings.Contains(message, "decrypt") || (code != "" && strings.Contains(message, "unmodified"))))
+		})
 	default:
-		message = gjson.GetBytes(body, "message").String()
-	}
-	normalizedMessage := strings.ToLower(strings.TrimSpace(message))
-	if normalizedMessage == "" {
 		return false
 	}
-
-	if strings.EqualFold(code, "invalid_encrypted_content") {
-		return true
-	}
-	// Keep the official xAI flat-code gate so unrelated 400s are not retried.
-	if !strings.EqualFold(code, "invalid-argument") && code != "" {
-		return false
-	}
-	// Nested OpenAI-style envelopes may omit top-level code; require decrypt text.
-	if code == "" && !strings.Contains(normalizedMessage, "decrypt") {
-		return false
-	}
-	return strings.Contains(normalizedMessage, "encrypted_content") &&
-		(strings.Contains(normalizedMessage, "decrypt") ||
-			strings.Contains(normalizedMessage, "unmodified"))
 }
 
-// requestHasGrokEncryptedReasoning reports whether the outbound Responses body
-// still carries reasoning.encrypted_content that can be stripped for retry.
-func requestHasGrokEncryptedReasoning(body []byte) bool {
-	input := gjson.GetBytes(body, "input")
-	if !input.Exists() {
-		return false
-	}
-	items := input.Array()
-	if input.IsObject() {
-		items = []gjson.Result{input}
-	}
-	for _, item := range items {
-		if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
-			continue
-		}
-		enc := item.Get("encrypted_content")
-		if enc.Exists() && enc.Type != gjson.Null && strings.TrimSpace(enc.String()) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-type grokEncryptedContentStripRetriedKey struct{}
-
-func markGrokEncryptedContentStripRetried(ctx context.Context) context.Context {
-	return context.WithValue(ctx, grokEncryptedContentStripRetriedKey{}, true)
-}
-
-func grokEncryptedContentStripRetried(ctx context.Context) bool {
-	v, _ := ctx.Value(grokEncryptedContentStripRetriedKey{}).(bool)
-	return v
-}
-
-// stripAnthropicThinkingSignatures removes thinking.signature from Claude
-// history so a different Grok OAuth account can accept multi-turn tool
-// continuations after decrypt failures. Returns ok=false when nothing changed.
-func stripAnthropicThinkingSignatures(body []byte) ([]byte, bool) {
-	if len(body) == 0 || !bytes.Contains(body, []byte(`"signature"`)) {
-		return body, false
-	}
-	var req map[string]any
-	if err := json.Unmarshal(body, &req); err != nil {
-		return body, false
-	}
-	messages, ok := req["messages"].([]any)
-	if !ok || len(messages) == 0 {
-		return body, false
-	}
-	changed := false
-	for _, rawMsg := range messages {
-		msg, ok := rawMsg.(map[string]any)
-		if !ok {
-			continue
-		}
-		content, ok := msg["content"].([]any)
-		if !ok {
-			continue
-		}
-		for _, rawBlock := range content {
-			block, ok := rawBlock.(map[string]any)
-			if !ok {
-				continue
-			}
-			if typ, _ := block["type"].(string); typ != "thinking" {
-				continue
-			}
-			if _, has := block["signature"]; has {
-				delete(block, "signature")
-				changed = true
-			}
-		}
-	}
-	if !changed {
-		return body, false
-	}
-	out, err := json.Marshal(req)
-	if err != nil {
-		return body, false
-	}
-	return out, true
-}
-
-func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error) {
+func trimOpenAIEncryptedContentRetryBody(body []byte) ([]byte, bool, error) {
 	input := gjson.GetBytes(body, "input")
 	items := input.Array()
 	if input.IsObject() {
 		items = []gjson.Result{input}
 	}
 
-	hasEncryptedReasoning := false
+	hasEncryptedItem := false
 	for _, item := range items {
-		if strings.TrimSpace(item.Get("type").String()) == "reasoning" && item.Get("encrypted_content").Exists() {
-			hasEncryptedReasoning = true
+		itemType := strings.TrimSpace(item.Get("type").String())
+		if (itemType == "reasoning" || isOpenAICompactionType(itemType)) && item.Get("encrypted_content").Exists() {
+			hasEncryptedItem = true
 			break
 		}
 	}
-	if !hasEncryptedReasoning {
+	if !hasEncryptedItem {
 		return body, false, nil
 	}
 
@@ -382,15 +303,20 @@ func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error)
 	return retryBody, true, nil
 }
 
+// patchGrokResponsesBody patches a Responses request built by a Chat or Messages adapter.
 func patchGrokResponsesBody(body []byte, upstreamModel string) ([]byte, error) {
-	return patchGrokResponsesBodyBase(body, upstreamModel)
+	return patchGrokResponsesBodyBase(body, upstreamModel, false)
 }
 
 func patchGrokResponsesBodyWithClientTools(body []byte, upstreamModel string) ([]byte, apicompat.ResponsesClientToolMapping, error) {
 	if !json.Valid(body) {
 		return nil, apicompat.ResponsesClientToolMapping{}, fmt.Errorf("invalid json request body")
 	}
-	promoted, err := sanitizeGrokResponsesInput(body)
+	promoted, err := prepareGrokNativeResponsesInput(body)
+	if err != nil {
+		return nil, apicompat.ResponsesClientToolMapping{}, err
+	}
+	promoted, err = normalizeGrokReplayCallIDs(promoted)
 	if err != nil {
 		return nil, apicompat.ResponsesClientToolMapping{}, err
 	}
@@ -398,14 +324,19 @@ func patchGrokResponsesBodyWithClientTools(body []byte, upstreamModel string) ([
 	if err != nil {
 		return nil, apicompat.ResponsesClientToolMapping{}, err
 	}
-	patched, err := patchGrokResponsesBodyBase(adapted, upstreamModel)
+	patched, err := patchGrokNativeResponsesBody(adapted, upstreamModel)
 	if err != nil {
 		return nil, apicompat.ResponsesClientToolMapping{}, err
 	}
 	return patched, mapping, nil
 }
 
-func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, error) {
+// Native HTTP and WebSocket clients can replay items from upstream responses.
+func patchGrokNativeResponsesBody(body []byte, upstreamModel string) ([]byte, error) {
+	return patchGrokResponsesBodyBase(body, upstreamModel, true)
+}
+
+func patchGrokResponsesBodyBase(body []byte, upstreamModel string, nativeHistory bool) ([]byte, error) {
 	if !json.Valid(body) {
 		return nil, fmt.Errorf("invalid json request body")
 	}
@@ -423,6 +354,18 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 			if err != nil {
 				return nil, err
 			}
+		}
+	}
+	// Keep unrelated request metadata (including on compact retry), but never
+	// send the client session identifier that is used only for cache routing.
+	if metadata := gjson.GetBytes(out, "metadata"); metadata.Get("user_id").Exists() {
+		if len(metadata.Map()) == 1 {
+			out, err = sjson.DeleteBytes(out, "metadata")
+		} else {
+			out, err = sjson.DeleteBytes(out, "metadata.user_id")
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	if strings.EqualFold(upstreamModel, "grok-4.5") {
@@ -447,7 +390,23 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	out, err = sanitizeGrokReasoningNullContent(out)
+	out, err = normalizeGrokAgentMessages(out)
+	if err != nil {
+		return nil, err
+	}
+	out, err = stripRedundantGrokViewImageTool(out, "input")
+	if err != nil {
+		return nil, err
+	}
+	out, err = liftGrokResponsesToolOutputImages(out)
+	if err != nil {
+		return nil, err
+	}
+	out, err = normalizeGrokModelInputReplay(out, nativeHistory)
+	if err != nil {
+		return nil, err
+	}
+	out, err = sanitizeGrokInputNulls(out)
 	if err != nil {
 		return nil, err
 	}
@@ -455,12 +414,13 @@ func patchGrokResponsesBodyBase(body []byte, upstreamModel string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	out, _, err = sanitizeOpenAIResponsesToolSchemasForPlatform(out, PlatformGrok)
+	return out, err
 }
 
 func sanitizeGrokResponsesModelCapabilities(body []byte, upstreamModel string) ([]byte, error) {
 	if !grokModelRejectsReasoningEffort(upstreamModel) {
-		return body, nil
+		return normalizeGrokHighReasoningEffort(body, upstreamModel, "reasoning.effort", "reasoning_effort", "reasoningEffort")
 	}
 
 	out := body
@@ -500,7 +460,7 @@ func sanitizeGrokResponsesUnsupportedFields(body []byte) ([]byte, error) {
 	}
 
 	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
 		return nil, err
 	}
 	if !deleteJSONFields(payload, grokResponsesUnsupportedRecursiveFields) {
@@ -538,16 +498,46 @@ func deleteJSONFields(value any, fields map[string]struct{}) bool {
 	}
 }
 
+// Wrap a recognized replay item before resolving tool aliases. A private
+// additional_tools carrier is only valid inside an input array (AC52).
+func prepareGrokNativeResponsesInput(body []byte) ([]byte, error) {
+	if input := gjson.GetBytes(body, "input"); input.IsObject() {
+		switch input.Get("type").String() {
+		case "message", "reasoning", "image_generation_call", "agent_message",
+			"text", "input_text", "output_text", "function_call", "function_call_output",
+			"custom_tool_call", "custom_tool_call_output", "tool_search_call", "tool_search_output":
+		case "":
+			switch input.Get("role").String() {
+			case "system", "developer", "user", "assistant", "tool":
+			default:
+				return body, nil
+			}
+		default:
+			return body, nil
+		}
+		return sjson.SetRawBytes(body, "input", []byte("["+input.Raw+"]"))
+	}
+	return sanitizeGrokResponsesInput(body)
+}
+
 // additional_tools is a Codex/Responses Lite private input carrier. xAI's
 // Responses schema rejects the carrier itself, but accepts supported tools at
 // the top level. Preserve top-level order, append newly discovered tools in
 // carrier order, then let sanitizeGrokResponsesTools filter unsupported types.
 func sanitizeGrokResponsesInput(body []byte) ([]byte, error) {
-	if !bytes.Contains(body, []byte(`"additional_tools"`)) {
+	if !bytes.Contains(body, []byte("additional_tools")) && !bytes.Contains(body, []byte(`\u`)) {
 		return body, nil
 	}
 	input := gjson.GetBytes(body, "input")
-	if !input.Exists() || !input.IsArray() {
+	if !input.IsArray() {
+		return body, nil
+	}
+	hasCarrier := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		hasCarrier = strings.TrimSpace(item.Get("type").String()) == "additional_tools"
+		return !hasCarrier
+	})
+	if !hasCarrier {
 		return body, nil
 	}
 
@@ -620,33 +610,64 @@ func grokResponsesToolDedupKey(tool gjson.Result) string {
 	return "json:" + normalizeCompatSeedJSON(json.RawMessage(tool.Raw))
 }
 
-// sanitizeGrokReasoningNullContent 删除 reasoning 项中的 "content": null。
-// xAI 的 untagged enum 反序列化器拒收该字段，返回 422。
-func sanitizeGrokReasoningNullContent(body []byte) ([]byte, error) {
+// sanitizeGrokInputNulls removes explicit nulls from structured Responses
+// input so xAI's untagged ModelInput decoder can accept it. Compaction is
+// opaque, and fields outside input are not rewritten.
+func sanitizeGrokInputNulls(body []byte) ([]byte, error) {
 	input := gjson.GetBytes(body, "input")
-	if !input.Exists() || !input.IsArray() {
+	if !input.IsArray() && !input.IsObject() {
 		return body, nil
 	}
 
-	items := input.Array()
-	changed := false
-	for i := len(items) - 1; i >= 0; i-- {
-		item := items[i]
-		if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
-			continue
-		}
-		contentResult := item.Get("content")
-		if contentResult.Exists() && contentResult.Type == gjson.Null {
-			var err error
-			body, err = sjson.DeleteBytes(body, fmt.Sprintf("input.%d.content", i))
-			if err != nil {
-				return nil, err
-			}
-			changed = true
-		}
+	var decoded any
+	decoder := json.NewDecoder(strings.NewReader(input.Raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, fmt.Errorf("decode Grok Responses input for null normalization: %w", err)
 	}
-	_ = changed
-	return body, nil
+	cleaned, changed := stripGrokInputNulls(decoded)
+	if !changed {
+		return body, nil
+	}
+	out, err := marshalOpenAIUpstreamJSON(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	return sjson.SetRawBytes(body, "input", out)
+}
+
+func stripGrokInputNulls(value any) (any, bool) {
+	changed := false
+	switch node := value.(type) {
+	case map[string]any:
+		if isOpenAICompactionType(stringValue(node["type"])) {
+			return node, false
+		}
+		for key, child := range node {
+			if child == nil {
+				delete(node, key)
+				changed = true
+				continue
+			}
+			if cleaned, ok := stripGrokInputNulls(child); ok {
+				node[key] = cleaned
+				changed = true
+			}
+		}
+	case []any:
+		kept := node[:0]
+		for _, child := range node {
+			if child == nil {
+				changed = true
+				continue
+			}
+			cleaned, childChanged := stripGrokInputNulls(child)
+			kept = append(kept, cleaned)
+			changed = changed || childChanged
+		}
+		return kept, changed
+	}
+	return value, changed
 }
 
 var grokResponsesSupportedToolTypes = map[string]struct{}{
@@ -663,21 +684,44 @@ var grokResponsesSupportedToolTypes = map[string]struct{}{
 
 func sanitizeGrokResponsesTools(body []byte) ([]byte, error) {
 	tools := gjson.GetBytes(body, "tools")
-	if !tools.Exists() || !tools.IsArray() {
-		return body, nil
+	if !tools.IsArray() {
+		var err error
+		if tools.Exists() {
+			body, err = sjson.DeleteBytes(body, "tools")
+			if err != nil {
+				return nil, err
+			}
+		}
+		return sjson.DeleteBytes(body, "tool_choice")
 	}
 
 	rawTools := tools.Array()
 	filteredTools := make([]json.RawMessage, 0, len(rawTools))
+	changed := false
 	for _, tool := range rawTools {
 		toolType := strings.TrimSpace(tool.Get("type").String())
-		if _, ok := grokResponsesSupportedToolTypes[toolType]; ok {
-			filteredTools = append(filteredTools, json.RawMessage(tool.Raw))
+		if _, ok := grokResponsesSupportedToolTypes[toolType]; !ok {
+			changed = true
+			continue
 		}
+		raw := json.RawMessage(tool.Raw)
+		if toolType == "function" && grokFunctionParametersHaveMixedUnionRoot(tool.Get("parameters")) {
+			var err error
+			raw, err = sjson.SetRawBytes(raw, "parameters", []byte(`{"type":"object","properties":{},"additionalProperties":true}`))
+			if err != nil {
+				return nil, err
+			}
+			raw, err = sjson.SetBytes(raw, "strict", false)
+			if err != nil {
+				return nil, err
+			}
+			changed = true
+		}
+		filteredTools = append(filteredTools, raw)
 	}
 
 	var err error
-	if len(filteredTools) != len(rawTools) {
+	if changed {
 		if len(filteredTools) == 0 {
 			body, err = sjson.DeleteBytes(body, "tools")
 		} else {
@@ -704,6 +748,19 @@ func sanitizeGrokResponsesTools(body []byte) ([]byte, error) {
 		}
 	}
 	return body, nil
+}
+
+func grokFunctionParametersHaveMixedUnionRoot(parameters gjson.Result) bool {
+	for _, keyword := range []string{"anyOf", "oneOf"} {
+		if branches := parameters.Get(keyword); branches.IsArray() {
+			for _, branch := range branches.Array() {
+				if branch.Get("type").String() != "object" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func shouldDropGrokToolChoice(toolChoice gjson.Result, tools []json.RawMessage) bool {
@@ -885,7 +942,7 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	// Image-description probes are auxiliary requests, not conversation turns.
 	// Do not bind them to the caller's Grok prompt-cache identity.
-	upstreamReq, err := buildGrokResponsesRequest(upstreamCtx, c, account, body, token, "", s.cfg)
+	upstreamReq, err := buildGrokResponsesRequest(upstreamCtx, c, account, body, token, "", s.cfg, s.settingService)
 	releaseUpstreamCtx()
 	if err != nil {
 		return "", OpenAIUsage{}, fmt.Errorf("build grok composer image bridge request: %w", err)
@@ -909,7 +966,7 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 			upstreamMsg = fmt.Sprintf("xAI image bridge upstream returned status %d", resp.StatusCode)
 		}
 		kind := "http_error"
-		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+		if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 			kind = "failover"
 		}
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -921,8 +978,8 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 			Kind:               kind,
 			Message:            upstreamMsg,
 		})
-		s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+		s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, grokComposerImageBridgeVisionModel), account, resp.StatusCode, resp.Header, respBody)
+		if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 			return "", OpenAIUsage{}, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
@@ -933,7 +990,7 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 		return "", OpenAIUsage{}, fmt.Errorf("grok composer image bridge upstream error: %s", upstreamMsg)
 	}
 
-	s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
+	s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, grokComposerImageBridgeVisionModel), account, resp.Header, resp.StatusCode)
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, nil)
 	if err != nil {
 		return "", OpenAIUsage{}, fmt.Errorf("read grok composer image bridge response: %w", err)
@@ -1055,19 +1112,25 @@ func addOpenAIUsage(dst *OpenAIUsage, usage OpenAIUsage) {
 	dst.ImageOutputTokens += usage.ImageOutputTokens
 }
 
-func buildGrokResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, cacheIdentity string, cfg *config.Config) (*http.Request, error) {
-	targetURL, err := buildGrokResponsesURL(account, cfg)
+func buildGrokResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, cacheIdentity string, cfg *config.Config, settings ...*SettingService) (*http.Request, error) {
+	targetURL, err := buildGrokResponsesURL(account, cfg, settings...)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
+	return newGrokResponsesRequest(ctx, c, account, body, token, cacheIdentity, targetURL)
+}
+
+// newGrokResponsesRequest builds a request for an already validated endpoint.
+// Local replay can reuse that endpoint even if the operator changes the default.
+func newGrokResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, cacheIdentity, targetURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileGrok), http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if account.IsGrokOAuth() {
+	if account.IsGrokOAuth() && isGrokCLIProxyTarget(targetURL) {
 		applyGrokCLIHeaders(req.Header)
 	}
 	applyGrokCacheHeaders(req.Header, cacheIdentity)
@@ -1084,16 +1147,29 @@ func buildGrokResponsesRequest(ctx context.Context, c *gin.Context, account *Acc
 
 // applyGrokCLIHeaders identifies subscription traffic as a supported Grok CLI
 // version. The CLI gateway rejects otherwise valid OAuth requests without it.
+// Identity pins come from package xai so service-layer headers match the final
+// transport rewrite on cli-chat-proxy.grok.com.
 func applyGrokCLIHeaders(headers http.Header) {
 	if headers == nil {
 		return
 	}
-	headers.Set("User-Agent", grokUpstreamUserAgent)
-	headers.Set("X-Grok-Client-Version", grokCLIVersion)
-	headers.Set("X-Grok-Client-Mode", "interactive")
+	version := xai.ResolveCLIVersion()
+	headers.Set("User-Agent", xai.CLIUserAgent(version))
+	headers.Set("X-Grok-Client-Version", version)
+	headers.Set("x-grok-client-identifier", xai.CLIClientIdentifier)
+	// 对齐官方 CLI 交互模式，网关请求与额度探测共用身份。
+	headers.Set("X-Grok-Client-Mode", xai.CLIClientMode)
 }
 
 func (s *OpenAIGatewayService) updateGrokUsageSnapshot(ctx context.Context, account *Account, snapshot *xai.QuotaSnapshot) {
+	s.updateGrokUsageSnapshotWithRateLimit(ctx, account, snapshot, true)
+}
+
+// updateGrokUsageSnapshotWithRateLimit persists the observed quota snapshot and
+// optionally installs account-level rate limiting. Capacity 429s call this with
+// installRateLimit=false: the snapshot stays observable, but model pressure must
+// not be mistaken for account quota exhaustion (V06-AC63).
+func (s *OpenAIGatewayService) updateGrokUsageSnapshotWithRateLimit(ctx context.Context, account *Account, snapshot *xai.QuotaSnapshot, installRateLimit bool) {
 	if s == nil || account == nil || account.ID <= 0 || snapshot == nil {
 		return
 	}
@@ -1118,6 +1194,15 @@ func (s *OpenAIGatewayService) updateGrokUsageSnapshot(ctx context.Context, acco
 		stateCtx, cancel = openAIAccountStateContext(ctx)
 		defer cancel()
 	}
+	// The request owns its Account struct, but scheduler snapshot copies may
+	// share Extra. Replace the map so later reads see this quota without
+	// changing the cache's copy or a previous WebSocket turn's billing snapshot.
+	extra := maps.Clone(account.Extra)
+	if extra == nil {
+		extra = make(map[string]any, 1)
+	}
+	extra[grokQuotaSnapshotExtraKey] = snapshot
+	account.Extra = extra
 	if s.accountRepo != nil {
 		_ = s.accountRepo.UpdateExtra(stateCtx, accountID, map[string]any{
 			grokQuotaSnapshotExtraKey: snapshot,
@@ -1128,9 +1213,13 @@ func (s *OpenAIGatewayService) updateGrokUsageSnapshot(ctx context.Context, acco
 	// responses can still consume the last available request/token, so persist
 	// that exhausted window here as a real rate limit rather than relying only
 	// on the passive snapshot scheduler check.
-	if hasActiveLimit {
+	if installRateLimit && hasActiveLimit && !account.IsPoolMode() {
+		if snapshot.StatusCode < 400 || snapshot.StatusCode == http.StatusTooManyRequests {
+			model := grokTeamRateLimitModelFromContext(ctx)
+			markGrokTeamModelRateLimit(account, model, resolveGrokTeamRateLimitUntil(resetAt, now))
+		}
 		s.rateLimitGrok(stateCtx, account, resetAt)
-	} else if recovery {
+	} else if !hasActiveLimit && recovery {
 		clearGrokRateLimitAfterRecovery(stateCtx, s.accountRepo, account)
 	}
 }
@@ -1185,8 +1274,13 @@ func normalizeGrokExhaustedWindowResets(snapshot *xai.QuotaSnapshot, resetAt, no
 }
 
 func grokRateLimitResetAt(snapshot *xai.QuotaSnapshot, now time.Time) (time.Time, bool) {
+	resetAt, limited, _ := grokRateLimitResetWithAuthority(snapshot, now)
+	return resetAt, limited
+}
+
+func grokRateLimitResetWithAuthority(snapshot *xai.QuotaSnapshot, now time.Time) (reset time.Time, limited, authoritative bool) {
 	if snapshot == nil {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
 
 	// Retry-After is xAI's explicit retry boundary. Use the observation time so
@@ -1223,23 +1317,23 @@ func grokRateLimitResetAt(snapshot *xai.QuotaSnapshot, now time.Time) (time.Time
 		}
 	}
 	if !resetAt.IsZero() {
-		return resetAt, true
+		return resetAt, true, true
 	}
 	// An observed Retry-After is an absolute boundary once combined with the
 	// snapshot timestamp. Do not turn an expired persisted snapshot into a new
 	// rolling fallback cooldown, but still allow a later explicit window reset.
 	if retryAfterExpired {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
 	if exhausted || snapshot.StatusCode == http.StatusTooManyRequests {
-		return now.Add(grokRateLimitFallbackCooldown), true
+		return now.Add(grokRateLimitFallbackCooldown), true, false
 	}
-	return time.Time{}, false
+	return time.Time{}, false, false
 }
 
 func grokRateLimitResetAtForAccount(account *Account, snapshot *xai.QuotaSnapshot, now time.Time) (time.Time, bool) {
-	resetAt, limited := grokRateLimitResetAt(snapshot, now)
-	if !limited || !isGrokOAuthAccount(account) || snapshot == nil || snapshot.StatusCode != http.StatusTooManyRequests {
+	resetAt, limited, authoritative := grokRateLimitResetWithAuthority(snapshot, now)
+	if !limited || authoritative || !isGrokOAuthAccount(account) || snapshot == nil || snapshot.StatusCode != http.StatusTooManyRequests {
 		return resetAt, limited
 	}
 	if account.RateLimitedAt == nil || account.RateLimitResetAt == nil {
@@ -1331,8 +1425,8 @@ func (s *OpenAIGatewayService) rateLimitGrok(ctx context.Context, account *Accou
 	if s == nil || account == nil {
 		return
 	}
-	resetAt = normalizeGrokRateLimitResetAt(account, resetAt, time.Now())
-
+	now := time.Now()
+	resetAt = normalizeGrokRateLimitResetAt(account, resetAt, now)
 	runtimeUntil := resetAt
 	if account.TempUnschedulableUntil != nil && account.TempUnschedulableUntil.After(runtimeUntil) {
 		runtimeUntil = *account.TempUnschedulableUntil
@@ -1349,21 +1443,57 @@ func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Contex
 		return
 	}
 	now := time.Now()
+	// V06-AC13: a plain 429 or a model-scoped Free-usage rejection reflects the
+	// team's shared window for that upstream model, so sibling accounts skip it.
+	// Capacity pressure, billing, entitlement and content errors never mark.
+	if shouldMarkGrokTeamModelRateLimit(statusCode, responseBody) {
+		markGrokTeamModelRateLimit(account, grokTeamRateLimitModel(ctx, statusCode, responseBody), now.Add(grokTeamRateLimitDefaultTTL))
+	}
+	if s.handleGrokModelFreeQuota(ctx, account, statusCode, headers, responseBody, now) {
+		return // Do not turn a model-specific quota response into an account-wide cooldown.
+	}
+	// Capacity pressure describes the upstream model, not this account's quota
+	// window. Keep the snapshot for observability, never install an account-wide
+	// rate limit, and apply only a short bounded cooldown before the request
+	// fails over (V06-AC63). Pool-mode accounts take no default cooldown.
+	if isGrokModelCapacityRejection(statusCode, responseBody) {
+		s.updateGrokUsageSnapshotWithRateLimit(ctx, account, parseGrokQuotaSnapshot(headers, statusCode, now), false)
+		if !account.IsPoolMode() {
+			s.tempUnscheduleGrok(ctx, account, grokModelCapacityCooldown, "grok model capacity")
+		}
+		return
+	}
+	if isGrokSpendingLimitError(responseBody) {
+		s.updateGrokUsageSnapshotWithRateLimit(ctx, account, parseGrokQuotaSnapshot(headers, statusCode, now), false)
+		if statusCode == http.StatusForbidden && s.applyGrokForbiddenPolicy(ctx, account, responseBody) {
+			return
+		}
+		if !account.IsPoolMode() {
+			s.rateLimitGrok(ctx, account, grokSpendingLimitResetAt(account, now))
+		}
+		return
+	}
 	s.updateGrokUsageSnapshot(ctx, account, parseGrokQuotaSnapshot(headers, statusCode, now))
 	switch statusCode {
 	case http.StatusUnauthorized:
-		s.tempUnscheduleGrok(ctx, account, 10*time.Minute, "grok credentials unauthorized")
+		if !account.IsPoolMode() {
+			s.tempUnscheduleGrok(ctx, account, 10*time.Minute, "grok credentials unauthorized")
+		}
 	case http.StatusPaymentRequired:
-		s.tempUnscheduleGrok(ctx, account, 30*time.Minute, "grok payment required")
+		if !account.IsPoolMode() {
+			s.tempUnscheduleGrok(ctx, account, 30*time.Minute, "grok payment required")
+		}
 	case http.StatusForbidden:
 		if s.applyGrokForbiddenPolicy(ctx, account, responseBody) {
 			return
 		}
-		s.tempUnscheduleGrok(ctx, account, 30*time.Minute, "grok access or entitlement denied")
+		if !account.IsPoolMode() {
+			s.tempUnscheduleGrok(ctx, account, 30*time.Minute, "grok access or entitlement denied")
+		}
 	case http.StatusTooManyRequests:
-		// updateGrokUsageSnapshot installs both runtime and durable rate-limit state.
+		// updateGrokUsageSnapshot installs both runtime and durable rate-limit state for non-pool accounts.
 	default:
-		if statusCode >= 500 {
+		if statusCode >= 500 && !account.IsPoolMode() {
 			s.tempUnscheduleGrok(ctx, account, 2*time.Minute, "grok upstream temporary error")
 		}
 	}

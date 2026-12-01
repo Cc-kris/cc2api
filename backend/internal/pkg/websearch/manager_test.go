@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -47,7 +46,7 @@ func TestManager_SearchWithBestProvider_SkipExpired(t *testing.T) {
 }
 
 func TestManager_SearchWithBestProvider_UsesFirstAvailable(t *testing.T) {
-	srvBrave := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srvBrave := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := braveResponse{}
 		resp.Web.Results = []braveResult{{URL: "https://brave.com", Title: "Brave", Description: "from brave"}}
 		_ = json.NewEncoder(w).Encode(resp)
@@ -74,7 +73,7 @@ func TestManager_SearchWithBestProvider_UsesFirstAvailable(t *testing.T) {
 }
 
 func TestManager_SearchWithBestProvider_NilRedis(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := braveResponse{}
 		resp.Web.Results = []braveResult{{URL: "https://test.com", Title: "Test", Description: "result"}}
 		_ = json.NewEncoder(w).Encode(resp)

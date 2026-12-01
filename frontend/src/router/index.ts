@@ -12,7 +12,9 @@ import { resolveModelSquareEnabled } from './modelSquareGuard'
 import { useRoutePrefetch } from '@/composables/useRoutePrefetch'
 import { getSetupStatus } from '@/api/setup'
 import { canAccessAdminPath, resolveAdminHomePath } from '@/utils/adminAccess'
+import { FINANCE_MODULE_ENABLED } from '@/utils/featureFlags'
 import { resolveCompletedSetupRedirectPath } from './setupRedirect'
+import { resolveLoginRedirect } from './loginRedirect'
 import { resolveDocumentTitle } from './title'
 
 /**
@@ -559,12 +561,17 @@ const routes: RouteRecordRaw[] = [
       descriptionKey: 'admin.accounts.description'
     }
   },
-  {
-    path: '/admin/finance',
-    name: 'AdminFinanceStats',
-    component: () => import('@/views/admin/FinanceStatsView.vue'),
-    meta: { requiresAuth: true, requiresAdmin: true, title: 'Business & Finance', titleKey: 'nav.financeStats' }
-  },
+  // [FINANCE-OFF] 财务板块路由（模块开关关闭时不挂载）
+  ...(FINANCE_MODULE_ENABLED
+    ? [
+        {
+          path: '/admin/finance',
+          name: 'AdminFinanceStats',
+          component: () => import('@/views/admin/FinanceStatsView.vue'),
+          meta: { requiresAuth: true, requiresAdmin: true, title: 'Business & Finance', titleKey: 'nav.financeStats' }
+        }
+      ]
+    : []),
   {
     path: '/admin/announcements',
     name: 'AdminAnnouncements',
@@ -623,78 +630,6 @@ const routes: RouteRecordRaw[] = [
       title: 'System Settings',
       titleKey: 'admin.settings.title',
       descriptionKey: 'admin.settings.description'
-    }
-  },
-  {
-    path: '/admin/settings/cache',
-    name: 'AdminCacheManagement',
-    component: () => import('@/views/admin/CacheManagementView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Cache Management',
-      titleKey: 'admin.cacheManagement.title',
-      descriptionKey: 'admin.cacheManagement.description'
-    }
-  },
-  {
-    path: '/admin/settings/cache/stats',
-    name: 'AdminCacheStats',
-    component: () => import('@/views/admin/CacheStatsView.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Cache Stats',
-      titleKey: 'admin.cacheStats.title',
-      descriptionKey: 'admin.cacheStats.description'
-    }
-  },
-  {
-    path: '/admin/settings/cache/clear',
-    name: 'AdminCacheClear',
-    component: () => import('@/views/admin/cache/CacheClearPanel.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Cache Clear',
-      titleKey: 'admin.cacheManagement.clearPage.title',
-      descriptionKey: 'admin.cacheManagement.clearPage.description'
-    }
-  },
-  {
-    path: '/admin/settings/cache/advanced',
-    name: 'AdminCacheAdvanced',
-    component: () => import('@/views/admin/cache/AdvancedCachePanel.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Advanced Cache',
-      titleKey: 'admin.cacheManagement.advancedPage.title',
-      descriptionKey: 'admin.cacheManagement.advancedPage.description'
-    }
-  },
-  {
-    path: '/admin/settings/cache/semantic',
-    name: 'AdminSemanticCache',
-    component: () => import('@/views/admin/cache/SemanticCachePanel.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Semantic Cache',
-      titleKey: 'admin.cacheManagement.nav.semantic',
-      descriptionKey: 'admin.cacheManagement.nav.semantic'
-    }
-  },
-  {
-    path: '/admin/settings/cache/semantic-audits',
-    name: 'AdminSemanticCacheAudits',
-    component: () => import('@/views/admin/cache/SemanticAuditPanel.vue'),
-    meta: {
-      requiresAuth: true,
-      requiresAdmin: true,
-      title: 'Semantic Cache Audits',
-      titleKey: 'admin.cacheManagement.semanticAuditPage.title',
-      descriptionKey: 'admin.cacheManagement.semanticAuditPage.description'
     }
   },
   {
@@ -923,8 +858,10 @@ router.beforeEach(async (to, _from, next) => {
         next()
         return
       }
-      // Admin users go to admin dashboard, regular users go to user dashboard
-      next(authStore.isAdmin ? '/admin/dashboard' : resolveAdminHomePath(authStore.user?.role))
+      // Resume server-redirected deep links; the destination runs through this
+      // guard again, including role, feature and backend-mode restrictions.
+      const fallback = authStore.isAdmin ? '/admin/dashboard' : resolveAdminHomePath(authStore.user?.role)
+      next(resolveLoginRedirect(to.query.redirect, fallback, to.hash))
       return
     }
     // Backend mode: block public pages for unauthenticated users (except login, key-usage, setup)

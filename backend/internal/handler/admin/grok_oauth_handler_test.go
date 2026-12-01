@@ -138,13 +138,14 @@ func TestGrokOAuthHandlerQueryQuotaProbesUpstream(t *testing.T) {
 		if upstreamReq.URL.String() == xai.DefaultCLIBaseURL+"/responses" {
 			require.Equal(t, "application/json, text/event-stream", upstreamReq.Header.Get("Accept"))
 			require.Contains(t, string(bodies[i]), `"model":"grok-4.5"`)
-			require.Contains(t, string(bodies[i]), `"input":"hi"`)
-			require.Contains(t, string(bodies[i]), `"stream":true`)
-			require.NotContains(t, string(bodies[i]), `"max_output_tokens"`)
-			require.NotContains(t, string(bodies[i]), `"store"`)
+			require.Contains(t, string(bodies[i]), `"input":"."`)
+			require.Contains(t, string(bodies[i]), `"max_output_tokens":1`)
+			require.Contains(t, string(bodies[i]), `"store":false`)
+			require.NotContains(t, string(bodies[i]), `"stream"`)
 		}
 	}
-	require.NotNil(t, repo.updates[42])
+	require.Contains(t, rec.Body.String(), `"persisted":false`)
+	require.Empty(t, repo.updates, "manual quota diagnostics must not persist scheduling evidence")
 }
 
 func TestGrokOAuthHandlerResetQuotaReturnsUnsupported(t *testing.T) {
@@ -229,19 +230,33 @@ func TestGrokSSOImportExpiryPreservesRequestSettingsWithRefreshToken(t *testing.
 
 func TestGrokSSOImportCredentialsPreservesRequestedBaseURL(t *testing.T) {
 	built := map[string]any{
-		"access_token": "at-1",
-		"base_url":     xai.DefaultCLIBaseURL,
+		"access_token":  "at-issued",
+		"refresh_token": "rt-issued",
+		"base_url":      xai.DefaultCLIBaseURL,
 	}
 	reqCredentials := map[string]any{
+		"access_token":            "at-request",
+		"refresh_token":           "rt-request",
 		"base_url":                "https://relay.example.com/v1",
 		"header_override_enabled": true,
 		"header_overrides":        map[string]any{"x-relay-key": "k"},
+		"model_mapping":           map[string]any{"grok": "grok-4.7"},
+		"password":                "fixture-password",
+		"sso_token":               "fixture-sso",
+		"id_token":                "unissued-id-token",
+		"team_id":                 "unissued-team",
+		"unrecognized":            true,
 	}
 
 	credentials := grokSSOImportCredentials(built, reqCredentials)
+	for _, key := range []string{"password", "sso_token", "id_token", "team_id", "unrecognized"} {
+		require.NotContains(t, credentials, key)
+	}
+	require.Equal(t, reqCredentials["model_mapping"], credentials["model_mapping"])
 
-	// token 字段以兑换结果为准；base_url 是运营侧配置，必须保留请求里的自定义地址
-	require.Equal(t, "at-1", credentials["access_token"])
+	// Issued tokens are authoritative, while the operator URL and headers are retained.
+	require.Equal(t, "at-issued", credentials["access_token"])
+	require.Equal(t, "rt-issued", credentials["refresh_token"])
 	require.Equal(t, "https://relay.example.com/v1", credentials["base_url"])
 	require.Equal(t, true, credentials["header_override_enabled"])
 	require.Equal(t, map[string]any{"x-relay-key": "k"}, credentials["header_overrides"])
@@ -266,14 +281,21 @@ func TestGrokSSOImportCredentialsDefaultsToOfficialBaseURL(t *testing.T) {
 	require.Equal(t, "at-2", credentials["access_token"])
 }
 
-func TestGrokSSOImportWorkerRecoversPanic(t *testing.T) {
+func TestGrokSSOImportWorkerMissingServiceFailsClosed(t *testing.T) {
 	h := &GrokOAuthHandler{}
-	result := h.safeCreateAccountFromSSOToken(context.Background(), GrokSSOToOAuthRequest{}, "token", 2, 3)
-	// Without a service, createAccountFromSSOToken would panic on nil service access.
-	// Recovery must convert that into a failed item and keep the worker alive.
+	result := h.safeCreateAccountFromSSOToken(context.Background(), GrokSSOToOAuthRequest{}, "fixture-cookie", 2, 3)
 	require.False(t, result.created)
 	require.Equal(t, 2, result.item.Index)
-	require.Contains(t, result.item.Error, "internal worker panic")
+	require.Contains(t, result.item.Error, "GROK_OAUTH_CLIENT_UNAVAILABLE")
+	require.NotContains(t, result.item.Error, "fixture-cookie")
+}
+
+func TestGrokOAuthCapabilitiesDoesNotEnablePassword(t *testing.T) {
+	writer := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(writer)
+	(&GrokOAuthHandler{}).Capabilities(ctx)
+	require.Equal(t, http.StatusOK, writer.Code)
+	require.Contains(t, writer.Body.String(), `"password_enabled":false`)
 }
 
 func TestGrokOAuthHandlerReconcileDefaultsToDryRun(t *testing.T) {

@@ -2,11 +2,15 @@ package service
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"time"
 )
 
-const modelRateLimitsKey = "model_rate_limits"
+const (
+	modelRateLimitsKey                 = "model_rate_limits"
+	antigravityGeminiModelRateLimitKey = "antigravity:gemini"
+)
 
 // isRateLimitActiveForKey 检查指定 key 的限流是否生效
 func (a *Account) isRateLimitActiveForKey(key string) bool {
@@ -40,7 +44,10 @@ func (a *Account) isModelRateLimitedWithContext(ctx context.Context, requestedMo
 	if modelKey == "" {
 		return false
 	}
-	return a.isRateLimitActiveForKey(modelKey)
+	if a.IsGrokOAuth() {
+		return a.grokModelQuotaRemaining(modelKey) > 0
+	}
+	return a.isRateLimitActiveForKey(modelKey) || isAntigravityFamilyRateLimited(a, modelKey)
 }
 
 // GetModelRateLimitRemainingTime 获取模型限流剩余时间
@@ -62,7 +69,16 @@ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context,
 	if modelKey == "" {
 		return 0
 	}
-	return a.getRateLimitRemainingForKey(modelKey)
+	if a.IsGrokOAuth() {
+		return a.grokModelQuotaRemaining(modelKey)
+	}
+	remaining := a.getRateLimitRemainingForKey(modelKey)
+	if isAntigravityFamilyRateLimited(a, modelKey) {
+		if familyRemaining := a.getRateLimitRemainingForKey(antigravityGeminiModelRateLimitKey); familyRemaining > remaining {
+			remaining = familyRemaining
+		}
+	}
+	return remaining
 }
 
 func resolveFinalAntigravityModelKey(ctx context.Context, account *Account, requestedModel string) string {
@@ -75,6 +91,33 @@ func resolveFinalAntigravityModelKey(ctx context.Context, account *Account, requ
 		modelKey = applyThinkingModelSuffix(modelKey, enabled)
 	}
 	return modelKey
+}
+
+func isAntigravityGeminiModel(model string) bool {
+	return strings.HasPrefix(normalizeAntigravityModelName(model), "gemini-")
+}
+
+func isAntigravityGeminiImageModel(model string) bool {
+	normalized := normalizeAntigravityModelName(model)
+	return strings.HasPrefix(normalized, "gemini-") && strings.Contains(normalized, "-image")
+}
+
+func isAntigravityFamilyRateLimited(a *Account, model string) bool {
+	return a.Platform == PlatformAntigravity && isAntigravityGeminiModel(model) &&
+		!isAntigravityGeminiImageModel(model) && model != antigravityGeminiModelRateLimitKey &&
+		a.isRateLimitActiveForKey(antigravityGeminiModelRateLimitKey)
+}
+
+func antigravityModelRateLimitKeys(model string) []string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil
+	}
+	keys := []string{model}
+	if isAntigravityGeminiModel(model) && !isAntigravityGeminiImageModel(model) && model != antigravityGeminiModelRateLimitKey {
+		keys = append(keys, antigravityGeminiModelRateLimitKey)
+	}
+	return keys
 }
 
 func (a *Account) modelRateLimitResetAt(scope string) *time.Time {
@@ -98,4 +141,27 @@ func (a *Account) modelRateLimitResetAt(scope string) *time.Time {
 		return nil
 	}
 	return &resetAt
+}
+
+func setAccountModelRateLimitSnapshot(account *Account, scope string, resetAt time.Time, reason string, now time.Time) {
+	if account == nil || strings.TrimSpace(scope) == "" {
+		return
+	}
+	payload := map[string]any{
+		"rate_limited_at":     now.UTC().Format(time.RFC3339),
+		"rate_limit_reset_at": resetAt.UTC().Format(time.RFC3339),
+	}
+	if reason = strings.TrimSpace(reason); reason != "" {
+		payload["reason"] = reason
+	}
+
+	oldLimits, _ := account.Extra[modelRateLimitsKey].(map[string]any)
+	limits := make(map[string]any, len(oldLimits)+1)
+	maps.Copy(limits, oldLimits)
+	limits[scope] = payload
+
+	extra := make(map[string]any, len(account.Extra)+1)
+	maps.Copy(extra, account.Extra)
+	extra[modelRateLimitsKey] = limits
+	account.Extra = extra
 }

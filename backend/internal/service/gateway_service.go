@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	mathrand "math/rand"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,9 +28,11 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/anthropicfp"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
@@ -53,11 +57,27 @@ const (
 	// to match real Claude CLI traffic as closely as possible. When we need a visual
 	// separator between system blocks, we add "\n\n" at concatenation time.
 	claudeCodeSystemPrompt = "You are Claude Code, Anthropic's official CLI for Claude."
-	maxCacheControlBlocks  = 4 // Anthropic API 允许的最大 cache_control 块数量
+	// claudeCodeSystemPromptExpansion 是真实 Claude Code 主系统提示词中"与具体工具无关"
+	// 的通用段落（身份/用途总述 + 安全声明 + URL 告警 + Tone and style），逐字取自真实
+	// CLI。伪装路径用它把 system 块数从 2 提升到 3、体量贴近真实 CC，同时刻意排除
+	// 工具专属指令，避免污染被代理用户行为。
+	claudeCodeSystemPromptExpansion = `You are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
+
+IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.
+IMPORTANT: You must NEVER generate or guess URLs for the user unless you are confident that the URLs are for helping the user with programming. You may use URLs provided by the user in their messages or local files.
+
+# Tone and style
+ - Only use emojis if the user explicitly requests it. Avoid using emojis in all communication unless asked.
+ - Your responses should be short and concise.
+ - When referencing specific functions or pieces of code include the pattern file_path:line_number to allow the user to easily navigate to the source code location.
+ - When referencing GitHub issues or pull requests, use the owner/repo#123 format (e.g. anthropics/claude-code#100) so they render as clickable links.
+ - Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like "Let me read the file:" followed by a read tool call should just be "Let me read the file." with a period.`
+	maxCacheControlBlocks = 4 // Anthropic API 允许的最大 cache_control 块数量
 
 	defaultUserGroupRateCacheTTL = 30 * time.Second
 	defaultModelsListCacheTTL    = 15 * time.Second
 	postUsageBillingTimeout      = 15 * time.Second
+	detachedUpstreamMaxLifetime  = 30 * time.Minute
 	debugGatewayBodyEnv          = "SUB2API_DEBUG_GATEWAY_BODY"
 )
 
@@ -141,6 +161,9 @@ var (
 	// （applyUsageBilling 在 repo==nil 时 fallback）路径下的失败次数；
 	// 与 DB Incr 失败分开计数，便于区分"主路径暂时故障"vs"基础设施长期未配齐"。
 	userPlatformQuotaDBIncrLegacyErrorTotal atomic.Int64
+	// userPlatformQuotaSentinelSetCacheErrorTotal 统计 checkUserPlatformQuotaEligibility
+	// 在 DB 无行时回填 sentinel cache entry 写 Redis 失败的次数（phase A）。
+	userPlatformQuotaSentinelSetCacheErrorTotal atomic.Int64
 )
 
 func GatewayWindowCostPrefetchStats() (cacheHit, cacheMiss, batchSQL, fallback, errCount int64) {
@@ -163,13 +186,15 @@ func GatewayModelsListCacheStats() (cacheHit, cacheMiss, store int64) {
 	return modelsListCacheHitTotal.Load(), modelsListCacheMissTotal.Load(), modelsListCacheStoreTotal.Load()
 }
 
-// GatewayUserPlatformQuotaIncrStats 返回 (mainPathErr, legacyPathErr)。
+// GatewayUserPlatformQuotaIncrStats 返回 (mainPathErr, legacyPathErr, sentinelSetErr)。
 // mainPathErr：finalizePostUsageBilling 异步 goroutine 写 DB 失败累计次数；
-// legacyPathErr：postUsageBilling fallback 路径写 DB 失败累计次数。
+// legacyPathErr：postUsageBilling fallback 路径写 DB 失败累计次数；
+// sentinelSetErr：DB 无行时回填 sentinel cache entry 写 Redis 失败累计次数。
 // ops 监控面板可以按"持续上升斜率"做告警阈值。
-func GatewayUserPlatformQuotaIncrStats() (mainPathErr, legacyPathErr int64) {
+func GatewayUserPlatformQuotaIncrStats() (mainPathErr, legacyPathErr, sentinelSetErr int64) {
 	return userPlatformQuotaDBIncrErrorTotal.Load(),
-		userPlatformQuotaDBIncrLegacyErrorTotal.Load()
+		userPlatformQuotaDBIncrLegacyErrorTotal.Load(),
+		userPlatformQuotaSentinelSetCacheErrorTotal.Load()
 }
 
 func openAIStreamEventIsTerminal(data string) bool {
@@ -180,7 +205,11 @@ func openAIStreamEventIsTerminal(data string) bool {
 	if trimmed == "[DONE]" {
 		return true
 	}
-	switch gjson.Get(trimmed, "type").String() {
+	return openAIStreamEventTypeIsTerminal(gjson.Get(trimmed, "type").String())
+}
+
+func openAIStreamEventTypeIsTerminal(eventType string) bool {
+	switch eventType {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 		return true
 	default:
@@ -453,7 +482,21 @@ type GatewayCache interface {
 	// DeleteSessionAccountID 删除粘性会话绑定，用于账号不可用时主动清理
 	// Delete sticky session binding, used to proactively clean up when account becomes unavailable
 	DeleteSessionAccountID(ctx context.Context, groupID int64, sessionHash string) error
+
+	// Reasoning content cache (Responses→Chat Completions 桥接）。
+	// SetReasoningContent 按 reasoning item id 缓存 reasoning 全文，供后续请求
+	// 在客户端不回传明文 summary 时回注 reasoning_content（DeepSeek thinking
+	// mode 要求回传，否则 400）。
+	SetReasoningContent(ctx context.Context, itemID string, content string, ttl time.Duration) error
+	// GetReasoningContent 返回缓存的 reasoning 全文；未命中返回
+	// ErrReasoningContentNotFound，使 service 层无需依赖具体缓存实现即可
+	// 区分"未缓存"与真实读取失败。
+	GetReasoningContent(ctx context.Context, itemID string) (string, error)
 }
+
+// ErrReasoningContentNotFound is returned by GatewayCache.GetReasoningContent
+// when no cached reasoning content exists for the reasoning item ID.
+var ErrReasoningContentNotFound = errors.New("reasoning content not found")
 
 // derefGroupID safely dereferences *int64 to int64, returning 0 if nil
 func derefGroupID(groupID *int64) int64 {
@@ -524,10 +567,11 @@ type AccountWaitPlan struct {
 }
 
 type AccountSelectionResult struct {
-	Account     *Account
-	Acquired    bool
-	ReleaseFunc func()
-	WaitPlan    *AccountWaitPlan // nil means no wait allowed
+	stickySessionHit bool
+	Account          *Account
+	Acquired         bool
+	ReleaseFunc      func()
+	WaitPlan         *AccountWaitPlan // nil means no wait allowed
 }
 
 // ClaudeUsage 表示Claude API返回的usage信息
@@ -539,6 +583,9 @@ type ClaudeUsage struct {
 	CacheCreation5mTokens    int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
 	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+	// Speed is Anthropic usage.speed ("fast" / "standard") as declared by the
+	// upstream response; "" when absent. Only used to lower the billed tier.
+	Speed string `json:"speed,omitempty"`
 }
 
 // ForwardResult 转发结果
@@ -555,6 +602,21 @@ type ForwardResult struct {
 	ClientDisconnect       bool // 客户端是否在流式传输过程中断开
 	ReasoningEffort        *string
 	UpstreamBillingPayload []byte
+	// ServiceTier records the tier requested by the client (Anthropic speed=fast
+	// normalized to "fast"). Usage recording lowers it to UpstreamResponseServiceTier
+	// when the upstream reports a cheaper tier (see ResolveBillingServiceTier).
+	ServiceTier *string
+	// UpstreamResponseServiceTier is the tier the upstream reports having used
+	// (Anthropic usage.speed: "fast" / "standard"); "" when not declared.
+	UpstreamResponseServiceTier string
+
+	// V03-R11 用量审计（只读，不参与计费）
+	// UpstreamResponseModel 是上游原始成功响应声明的模型；handler 提交用量前从观测器补齐。
+	UpstreamResponseModel string
+	// RequestedReasoningEffort 是映射前客户端请求的推理强度。
+	RequestedReasoningEffort *string
+	// UpstreamHeaders 是直接上游的响应头快照，记账时按账户配置解析 upstream_request_id。
+	UpstreamHeaders http.Header
 
 	// 图片生成计费字段（图片生成模型使用）
 	ImageCount         int    // 生成的图片数量
@@ -591,6 +653,11 @@ const (
 
 type GatewayFailureReason string
 
+const (
+	GatewayFailureReasonPoolStatus GatewayFailureReason = "pool_status"
+	GatewayFailureReasonPreOutput  GatewayFailureReason = "pre_output_failure"
+)
+
 // UpstreamFailoverError indicates an upstream error that should trigger account failover.
 type UpstreamFailoverError struct {
 	StatusCode               int
@@ -599,12 +666,32 @@ type UpstreamFailoverError struct {
 	ForceCacheBilling        bool        // Antigravity 粘性会话切换时设为 true
 	RetryableOnSameAccount   bool        // 临时性错误（如 Google 间歇性 400、空响应），应在同一账号上重试 N 次再切换
 	SafeToFailoverAfterWrite bool
-	Stage                    GatewayFailureStage
-	Scope                    GatewayFailureScope
-	Reason                   GatewayFailureReason
-	NextAccountAction        NextAccountAction
-	ClientStatusCode         int
-	ClientMessage            string
+	// SameAccountRetryBudgetExhausted prevents a handler retry from starting
+	// another service-level retry loop after that account's budget was consumed.
+	SameAccountRetryBudgetExhausted bool
+	Stage                           GatewayFailureStage
+	Scope                           GatewayFailureScope
+	Reason                          GatewayFailureReason
+	NextAccountAction               NextAccountAction
+	ClientStatusCode                int
+	ClientMessage                   string
+	// RawFailedEvent is the exact upstream response.failed event for Chat terminal
+	// failures. Only typed-error consumers may read it. It is never written to the
+	// client, logs, or passthrough matching, which use the normalized ResponseBody.
+	RawFailedEvent []byte
+	// rawNonJSONResponseBody retains the bounded original passthrough body
+	// internally. ResponseBody stays safe for client and Ops error mapping.
+	rawNonJSONResponseBody []byte
+
+	// 流式续写中断时的已观测用量快照（仅在观测到 token 时非 nil）。
+	// 只用于财务成本证据（上游尝试记录）和「续写耗尽按最后一个有用量的尝试收费」，
+	// 不改变「UpstreamFailoverError 恒配 result=nil」的不变式：handler 绝不能对中断尝试直接 RecordUsage。
+	ObservedUsage         *ClaudeUsage
+	ObservedModel         string // 计费/日志用的原始模型（ForwardResult.Model 口径）
+	ObservedUpstreamModel string // 实际发给上游的模型
+	// ObservedOpenAIUsage 是 OpenAI Responses 续写中断时的原始 OpenAI 用量（input 含缓存读），
+	// 供 OpenAI handler 构造 OpenAIForwardResult 记账；ObservedUsage 是换算后的 Claude 口径。
+	ObservedOpenAIUsage *OpenAIUsage
 }
 
 func (e *UpstreamFailoverError) Error() string {
@@ -613,6 +700,12 @@ func (e *UpstreamFailoverError) Error() string {
 	}
 	return fmt.Sprintf("upstream error: %d (failover)", e.StatusCode)
 }
+
+type sseStreamErrorEventError struct {
+	RawData string
+}
+
+func (e *sseStreamErrorEventError) Error() string { return "have error in stream" }
 
 func (e *UpstreamFailoverError) ShouldRetryNextAccount() bool {
 	return e != nil && e.NextAccountAction != NextAccountStop
@@ -632,7 +725,7 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 // TempUnscheduleRetryableError 对 RetryableOnSameAccount 类型的 failover 错误触发临时封禁。
 // 由 handler 层在同账号重试全部用尽、切换账号时调用。
 func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accountID int64, failoverErr *UpstreamFailoverError) {
-	if failoverErr == nil || !failoverErr.RetryableOnSameAccount {
+	if failoverErr == nil || !failoverErr.RetryableOnSameAccount || failoverErr.Reason == GatewayFailureReasonPoolStatus || failoverErr.Reason == GatewayFailureReasonPreOutput {
 		return
 	}
 	// 根据状态码选择封禁策略
@@ -646,6 +739,7 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 
 // GatewayService handles API gateway operations
 type GatewayService struct {
+	grokFreeQuota         grokFreeQuotaGate
 	accountRepo           AccountRepository
 	groupRepo             GroupRepository
 	usageLogRepo          UsageLogRepository
@@ -662,6 +756,7 @@ type GatewayService struct {
 	billingCacheService   *BillingCacheService
 	identityService       *IdentityService
 	httpUpstream          HTTPUpstream
+	webSearchSearcher     webSearchSearcher // nil uses the live-configured manager
 	deferredService       *DeferredService
 	concurrencyService    *ConcurrencyService
 	claudeTokenProvider   *ClaudeTokenProvider
@@ -832,6 +927,7 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 			_, _ = combined.WriteString(systemText)
 		}
 	}
+	contentStart := combined.Len()
 	for _, msg := range parsed.Messages {
 		if m, ok := msg.(map[string]any); ok {
 			if content, exists := m["content"]; exists {
@@ -850,6 +946,9 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 				}
 			}
 		}
+	}
+	if combined.Len() == contentStart {
+		appendResponsesSessionAnchorFromRaw(&combined, parsed.InputRaw)
 	}
 	if combined.Len() > 0 {
 		hash := s.hashContent(combined.String())
@@ -1028,9 +1127,8 @@ func (s *GatewayService) replaceModelInBody(body []byte, newModel string) []byte
 }
 
 type claudeOAuthNormalizeOptions struct {
-	injectMetadata          bool
-	metadataUserID          string
-	stripSystemCacheControl bool
+	injectMetadata bool
+	metadataUserID string
 }
 
 // sanitizeSystemText rewrites only the fixed OpenCode identity sentence (if present).
@@ -1151,13 +1249,6 @@ func normalizeClaudeOAuthSystemBody(body []byte, opts claudeOAuthNormalizeOption
 				}
 			}
 
-			if opts.stripSystemCacheControl && item.Get("cache_control").Exists() {
-				if next, ok := deleteJSONPathBytes(out, fmt.Sprintf("system.%d.cache_control", index)); ok {
-					out = next
-					modified = true
-				}
-			}
-
 			index++
 			return true
 		})
@@ -1239,8 +1330,20 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 	// temperature：真实 Claude Code CLI 总是发送 temperature（默认 1，客户端可覆盖）。
 	// 之前的实现直接 delete 会导致 payload 缺字段，与真实 CLI 字节级不一致。
 	// 策略：客户端传了什么就透传；没传则补默认 1。
-	if !gjson.GetBytes(out, "temperature").Exists() {
+	// 例外（上游 c4c2e6607、d56f5e787）：opus-5-5 不补；采样锁定的模型
+	// （sonnet-5-5/haiku-5-5）上 temperature+top_p 共存即 400，客户端只传 top_p 时
+	// 不得再补 temperature，否则网关自己制造 400。
+	samplingLocked := isClaudeSamplingLockedModel(modelID)
+	if !gjson.GetBytes(out, "temperature").Exists() && !claude.IsOpus55(modelID) &&
+		(!samplingLocked || !gjson.GetBytes(out, "top_p").Exists()) {
 		if next, ok := setJSONValueBytes(out, "temperature", 1); ok {
+			out = next
+			modified = true
+		}
+	}
+	// 客户端自己同时传了两个参数时，出站只留 temperature（V02-AC46）。
+	if samplingLocked {
+		if next := StripClaudeSamplingConflict(out, modelID); len(next) != len(out) {
 			out = next
 			modified = true
 		}
@@ -1354,13 +1457,13 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 		return body
 	}
 
-	systemRewritten := false
-	if !strings.Contains(strings.ToLower(model), "haiku") {
-		body = rewriteSystemForNonClaudeCode(body, systemRaw)
-		systemRewritten = true
+	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
+	if systemPromptInjectionEnabled {
+		systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(model, systemPromptBlocks)
+		body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(systemRaw), systemPrompt, systemPromptBlocks)
 	}
 
-	normalizeOpts := claudeOAuthNormalizeOptions{stripSystemCacheControl: !systemRewritten}
+	normalizeOpts := claudeOAuthNormalizeOptions{}
 
 	if s.identityService != nil && c != nil && c.Request != nil {
 		if fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header); err == nil && fp != nil {
@@ -2132,6 +2235,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		for len(available) > 0 {
 			// 1. 取优先级最小的集合
 			candidates := filterByMinPriority(available)
+			if cfg.PreferSoonestReset {
+				candidates = filterBySoonestReset(candidates)
+			}
 			// 2. 取负载率最低的集合
 			candidates = filterByMinLoadRate(candidates)
 			// 3. LRU 选择最久未用的账号
@@ -2478,14 +2584,17 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 	if account == nil {
 		return false
 	}
-	return account.IsSchedulable()
+	return account.IsSchedulable() && (s.rateLimitService == nil || !s.rateLimitService.ApplyAccountSchedulingThreshold(context.Background(), account))
 }
 
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {
 	if account == nil {
 		return false
 	}
-	return account.IsSchedulableForModelWithContext(ctx, requestedModel)
+	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) || (s.rateLimitService != nil && (s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account) || s.rateLimitService.ApplyModelSchedulingThreshold(ctx, account, requestedModel))) {
+		return false
+	}
+	return !isExplicitGrokFreeOAuthAccount(account) || len(s.grokFreeQuota.blocked(s.cfg, s.usageLogRepo, []Account{*account})) == 0
 }
 
 // isAccountInGroup checks if the account belongs to the specified group.
@@ -3941,7 +4050,10 @@ func (s *GatewayService) shouldRetryUpstreamError(account *Account, statusCode i
 }
 
 // shouldFailoverUpstreamError determines whether an upstream error should trigger account failover.
-func (s *GatewayService) shouldFailoverUpstreamError(statusCode int) bool {
+func (s *GatewayService) shouldFailoverUpstreamError(ctx context.Context, statusCode int) bool {
+	if failoverOnAnyHTTPError(ctx, s.cfg, statusCode) {
+		return true
+	}
 	switch statusCode {
 	case 400, 401, 403, 429, 529:
 		return true
@@ -3982,6 +4094,133 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// claudeCodeNoopDeltaKeepaliveMinVersion 之后的 Claude Code 版本在原生 Anthropic 流中，
+// 用 content_block_delta 空增量替代 ping 作为下游 keepalive。
+const claudeCodeNoopDeltaKeepaliveMinVersion = "2.1.193"
+
+func shouldUseClaudeCodeNoopDeltaKeepalive(userAgent string) bool {
+	version := ExtractCLIVersion(userAgent)
+	if version == "" {
+		return false
+	}
+	return CompareVersions(version, claudeCodeNoopDeltaKeepaliveMinVersion) >= 0
+}
+
+func claudeCodeKeepaliveDeltaTypeForContentBlock(blockType string) string {
+	switch blockType {
+	case "text":
+		return "text_delta"
+	case "tool_use":
+		return "input_json_delta"
+	case "thinking":
+		return "thinking_delta"
+	default:
+		return ""
+	}
+}
+
+func claudeCodeKeepaliveFieldForDeltaType(deltaType string) string {
+	switch deltaType {
+	case "text_delta":
+		return "text"
+	case "input_json_delta":
+		return "partial_json"
+	case "thinking_delta":
+		return "thinking"
+	default:
+		return ""
+	}
+}
+
+func buildClaudeCodeNoopDeltaKeepalive(index int, deltaType string) (string, bool) {
+	fieldName := claudeCodeKeepaliveFieldForDeltaType(deltaType)
+	if fieldName == "" {
+		return "", false
+	}
+	return fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"%s\",\"%s\":\"\"}}\n\n", index, deltaType, fieldName), true
+}
+
+// noopDeltaKeepaliveState 记录已写给下游客户端的活动 content block，仅用于选择保活帧。
+type noopDeltaKeepaliveState struct {
+	index     int
+	deltaType string
+}
+
+func (st noopDeltaKeepaliveState) active() bool { return st.index >= 0 }
+
+// sseStrictIndex 只接受非负整数 index；小数、负数、字符串和缺失均视为无效，不做截断强转。
+func sseStrictIndex(data string) (int, bool) {
+	res := gjson.Get(data, "index")
+	if res.Type != gjson.Number {
+		return 0, false
+	}
+	v := res.Float()
+	if v < 0 || v != math.Trunc(v) || v > math.MaxInt32 {
+		return 0, false
+	}
+	return int(v), true
+}
+
+// afterFrames 按线上顺序逐个处理一次写出的整批完整帧（例如先关闭旧块、再开启新块）。
+func (st noopDeltaKeepaliveState) afterFrames(batch string) noopDeltaKeepaliveState {
+	rest := batch
+	for rest != "" {
+		frame := rest
+		if i := strings.Index(rest, "\n\n"); i >= 0 {
+			frame, rest = rest[:i+2], rest[i+2:]
+		} else {
+			rest = ""
+		}
+		st = st.afterFrame(frame)
+	}
+	return st
+}
+
+// afterFrame 根据已经写给客户端的完整 SSE 帧更新活动块。
+// 只有有效的 content_block_start 才会打开活动块；无法匹配的 delta 只会清除活动块，不会重新打开或改指向。
+func (st noopDeltaKeepaliveState) afterFrame(frame string) noopDeltaKeepaliveState {
+	cleared := noopDeltaKeepaliveState{index: -1}
+	eventName, data := splitSSEBlock(frame)
+	if data == "" || data == "[DONE]" || !gjson.Valid(data) {
+		return st
+	}
+	evType := gjson.Get(data, "type").String()
+	if evType == "" || (eventName != "" && eventName != evType) {
+		return st
+	}
+	switch evType {
+	case "message_start", "message_stop", "error":
+		return cleared
+	case "content_block_start":
+		idx, ok := sseStrictIndex(data)
+		if !ok {
+			return cleared
+		}
+		deltaType := claudeCodeKeepaliveDeltaTypeForContentBlock(gjson.Get(data, "content_block.type").String())
+		if deltaType == "" {
+			return cleared
+		}
+		return noopDeltaKeepaliveState{index: idx, deltaType: deltaType}
+	case "content_block_delta":
+		if !st.active() {
+			return st
+		}
+		idx, ok := sseStrictIndex(data)
+		deltaType := gjson.Get(data, "delta.type").String()
+		if ok && idx == st.index && deltaType == st.deltaType {
+			return st
+		}
+		return cleared
+	case "content_block_stop":
+		idx, ok := sseStrictIndex(data)
+		if ok && st.active() && idx == st.index {
+			return cleared
+		}
+		return st
+	}
+	return st
 }
 
 // isClaudeCodeClient 判断请求是否来自真正的 Claude Code 客户端。
@@ -4152,43 +4391,264 @@ func injectClaudeCodePrompt(body []byte, system any) []byte {
 
 // rewriteSystemForNonClaudeCode 将非 Claude Code 客户端的 system prompt 迁移至 messages，
 // system 字段仅保留 Claude Code 标识提示词。
+func marshalAnthropicSystemTextBlockWithCacheControl(text string, cacheControl any) ([]byte, error) {
+	block := map[string]any{
+		"type": "text",
+		"text": text,
+	}
+	if cacheControl != nil {
+		block["cache_control"] = cacheControl
+	}
+	return json.Marshal(block)
+}
+
+type claudeOAuthSystemPromptBlockConfig struct {
+	Enabled      *bool           `json:"enabled,omitempty"`
+	Type         string          `json:"type,omitempty"`
+	Text         string          `json:"text,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
+}
+
+type claudeOAuthSystemPromptBlocksEnvelope struct {
+	Blocks []claudeOAuthSystemPromptBlockConfig `json:"blocks"`
+}
+
+// claudeFableOAuthSystemPromptBlocks 保留 OAuth 凭据要求的 Claude Code 身份，去掉通用
+// CLI 扩充块：Fable 5 在上游对该扩充块返回 stop_reason=refusal 且零输出 token，而原生
+// billing + identity 形态被接受。客户端原始 system 指令仍由 rewrite 搬入 messages。
+const claudeFableOAuthSystemPromptBlocks = `[
+	{"type":"text","text":"{billing_header}"},
+	{"type":"text","text":"{claude_code_system_prompt}"}
+]`
+
+// isAnthropicFableModel 判断是否为 Fable 模型家族（claude-fable-5、claude-fable-5[1m] 等变体）
+func isAnthropicFableModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "fable")
+}
+
+func claudeOAuthSystemPromptBlocksForModel(model, configured string) string {
+	if isAnthropicFableModel(model) {
+		return claudeFableOAuthSystemPromptBlocks
+	}
+	return configured
+}
+
+func defaultClaudeOAuthExpansionPrompt(expansionPrompt string) string {
+	expansionPrompt = strings.TrimSpace(expansionPrompt)
+	if expansionPrompt == "" {
+		return claudeCodeSystemPromptExpansion
+	}
+	return expansionPrompt
+}
+
+func parseClaudeOAuthSystemPromptBlocksConfig(raw string) ([]claudeOAuthSystemPromptBlockConfig, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(raw, "[") {
+		var blocks []claudeOAuthSystemPromptBlockConfig
+		if err := json.Unmarshal([]byte(raw), &blocks); err != nil {
+			return nil, err
+		}
+		return blocks, nil
+	}
+	var envelope claudeOAuthSystemPromptBlocksEnvelope
+	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
+		return nil, err
+	}
+	return envelope.Blocks, nil
+}
+
+func decodeClaudeOAuthSystemPromptCacheControl(raw json.RawMessage) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) {
+		return nil, nil
+	}
+	if bytes.Equal(trimmed, []byte("true")) {
+		return map[string]string{
+			"type": "ephemeral",
+			"ttl":  claude.DefaultCacheControlTTL,
+		}, nil
+	}
+	var value any
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return nil, err
+	}
+	if _, ok := value.(map[string]any); !ok {
+		return nil, fmt.Errorf("cache_control must be boolean, null, or object")
+	}
+	return value, nil
+}
+
+func expandClaudeOAuthSystemPromptTextTemplate(body []byte, text string, expansionPrompt string) (string, error) {
+	if text == "" {
+		return "", nil
+	}
+	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
+	billingText, err := buildBillingAttributionText(body, claude.EffectiveCLIVersion())
+	if err != nil {
+		return "", err
+	}
+	fp := computeClaudeCodeFingerprint(body, claude.EffectiveCLIVersion())
+	replacer := strings.NewReplacer(
+		"{billing_header}", billingText,
+		"{cc_version}", claude.EffectiveCLIVersion(),
+		"{fp}", fp,
+		"{claude_code_system_prompt}", claudeCodeSystemPrompt,
+		"{claude_code_expansion_prompt}", expansionPrompt,
+	)
+	return replacer.Replace(text), nil
+}
+
+func defaultClaudeOAuthSystemPromptBlockConfig() []claudeOAuthSystemPromptBlockConfig {
+	enabled := true
+	return []claudeOAuthSystemPromptBlockConfig{
+		{
+			Enabled: &enabled,
+			Type:    "text",
+			Text:    "{billing_header}",
+		},
+		{
+			Enabled: &enabled,
+			Type:    "text",
+			Text:    "{claude_code_system_prompt}",
+		},
+		{
+			Enabled: &enabled,
+			Type:    "text",
+			Text:    "{claude_code_expansion_prompt}",
+			CacheControl: json.RawMessage(
+				fmt.Sprintf(`{"type":"ephemeral","ttl":%q}`, claude.DefaultCacheControlTTL),
+			),
+		},
+	}
+}
+
+func buildClaudeOAuthSystemPromptBlocksJSON(body []byte, expansionPrompt string, blocksConfig string) ([][]byte, error) {
+	blocks, err := parseClaudeOAuthSystemPromptBlocksConfig(blocksConfig)
+	if err != nil {
+		return nil, err
+	}
+	if len(blocks) == 0 {
+		blocks = defaultClaudeOAuthSystemPromptBlockConfig()
+	}
+
+	items := make([][]byte, 0, len(blocks))
+	for i, block := range blocks {
+		if block.Enabled != nil && !*block.Enabled {
+			continue
+		}
+		blockType := strings.TrimSpace(block.Type)
+		if blockType == "" {
+			blockType = "text"
+		}
+		if blockType != "text" {
+			return nil, fmt.Errorf("system block %d type %q is not supported", i, block.Type)
+		}
+		text, err := expandClaudeOAuthSystemPromptTextTemplate(body, block.Text, expansionPrompt)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		cacheControl, err := decodeClaudeOAuthSystemPromptCacheControl(block.CacheControl)
+		if err != nil {
+			return nil, fmt.Errorf("system block %d cache_control: %w", i, err)
+		}
+		raw, err := marshalAnthropicSystemTextBlockWithCacheControl(text, cacheControl)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, raw)
+	}
+	return items, nil
+}
+
+func ValidateClaudeOAuthSystemPromptBlocksConfig(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	blocks, err := parseClaudeOAuthSystemPromptBlocksConfig(raw)
+	if err != nil {
+		return fmt.Errorf("claude oauth system prompt blocks must be valid JSON: %w", err)
+	}
+	for i, block := range blocks {
+		blockType := strings.TrimSpace(block.Type)
+		if blockType == "" {
+			blockType = "text"
+		}
+		if blockType != "text" {
+			return fmt.Errorf("system block %d type must be text", i)
+		}
+		if _, err := decodeClaudeOAuthSystemPromptCacheControl(block.CacheControl); err != nil {
+			return fmt.Errorf("system block %d cache_control is invalid", i)
+		}
+	}
+	return nil
+}
+
+// extractSystemTextAndCacheControl 提取 system 文本与客户端缓存断点。
+// system blocks 随后被折叠成 messages 里的一个 text block，保留最后一个原始断点
+// 作为最接近的等价边界（含客户端选择的 TTL）。
+func extractSystemTextAndCacheControl(system any) (string, any) {
+	switch v := system.(type) {
+	case string:
+		return strings.TrimSpace(v), nil
+	case []any:
+		var parts []string
+		var cacheControl any
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			text, ok := m["text"].(string)
+			if !ok || strings.TrimSpace(text) == "" {
+				continue
+			}
+			parts = append(parts, text)
+			if cc, exists := m["cache_control"]; exists && cc != nil {
+				cacheControl = cc
+			}
+		}
+		return strings.Join(parts, "\n\n"), cacheControl
+	default:
+		return "", nil
+	}
+}
+
 // Anthropic 基于 system 参数内容检测第三方应用，仅前置追加 Claude Code 提示词
 // 无法通过检测，因为后续内容仍为非 Claude Code 格式。
 // 策略：将原始 system prompt 提取并注入为 user/assistant 消息对，system 仅保留 Claude Code 标识。
 func rewriteSystemForNonClaudeCode(body []byte, system any) []byte {
+	return rewriteSystemForNonClaudeCodeWithPromptBlocks(body, system, "", "")
+}
+
+func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expansionPrompt string, blocksConfig string) []byte {
 	system = normalizeSystemParam(system)
+	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
 
-	// 1. 提取原始 system prompt 文本
-	var originalSystemText string
-	switch v := system.(type) {
-	case string:
-		originalSystemText = strings.TrimSpace(v)
-	case []any:
-		var parts []string
-		for _, item := range v {
-			if m, ok := item.(map[string]any); ok {
-				if text, ok := m["text"].(string); ok && strings.TrimSpace(text) != "" {
-					parts = append(parts, text)
-				}
-			}
-		}
-		originalSystemText = strings.Join(parts, "\n\n")
-	}
+	// 1. 提取原始 system prompt 文本及其缓存断点
+	originalSystemText, originalSystemCacheControl := extractSystemTextAndCacheControl(system)
 
-	// 2. 构造 system 数组，对齐真实 Claude Code CLI 的 2-block 形态：
-	//    [0] billing attribution block（cc_version={cliVer}.{fp}; cc_entrypoint=cli; cch=00000;）
-	//    [1] "You are Claude Code..." prompt block（带 cache_control 作为稳定缓存断点）
+	// 2. 构造 system 数组，默认对齐真实 Claude Code CLI 的 3-block 形态：
+	//    [0] billing attribution block
+	//    [1] "You are Claude Code..." 身份前缀 block（默认不带 cache_control）
+	//    [2] 工具无关的通用提示词扩充 block（带 cache_control 作为稳定缓存断点）
 	//
-	//    billing block 的 cch=00000 是占位符，会被 buildUpstreamRequest 里的
-	//    signBillingHeaderCCH 替换成 xxhash64 签名。缺失 billing block 的系统 payload
-	//    是 Anthropic 判定第三方的关键信号之一（真实 CLI 每个请求都带）。
-	billingBlock, billingErr := buildBillingAttributionBlockJSON(body, claude.CLICurrentVersion)
-	ccPromptBlock, ccErr := marshalAnthropicSystemTextBlock(claudeCodeSystemPrompt, true)
-	if billingErr != nil || ccErr != nil {
-		logger.LegacyPrintf("service.gateway", "Warning: failed to build system blocks (billing=%v, cc=%v)", billingErr, ccErr)
+	//    缺失 billing block 的系统 payload 是 Anthropic 判定第三方的关键信号之一。
+	systemBlocks, blockErr := buildClaudeOAuthSystemPromptBlocksJSON(body, expansionPrompt, blocksConfig)
+	if blockErr != nil {
+		logger.LegacyPrintf("service.gateway", "Warning: failed to build configured Claude OAuth system blocks: %v", blockErr)
+		systemBlocks, blockErr = buildClaudeOAuthSystemPromptBlocksJSON(body, expansionPrompt, "")
+	}
+	if blockErr != nil {
+		logger.LegacyPrintf("service.gateway", "Warning: failed to build default Claude OAuth system blocks: %v", blockErr)
 		return body
 	}
-	out, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw([][]byte{billingBlock, ccPromptBlock}))
+	out, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw(systemBlocks))
 	if !ok {
 		logger.LegacyPrintf("service.gateway", "Warning: failed to set Claude Code system prompt")
 		return body
@@ -4198,10 +4658,17 @@ func rewriteSystemForNonClaudeCode(body []byte, system any) []byte {
 	//    模型仍通过 messages 接收完整指令，保留客户端功能
 	ccPromptTrimmed := strings.TrimSpace(claudeCodeSystemPrompt)
 	if originalSystemText != "" && originalSystemText != ccPromptTrimmed && !hasClaudeCodePrefix(originalSystemText) {
+		instructionBlock := map[string]any{
+			"type": "text",
+			"text": "[System Instructions]\n" + originalSystemText,
+		}
+		if originalSystemCacheControl != nil {
+			instructionBlock["cache_control"] = originalSystemCacheControl
+		}
 		instrMsg, err1 := json.Marshal(map[string]any{
 			"role": "user",
 			"content": []map[string]any{
-				{"type": "text", "text": "[System Instructions]\n" + originalSystemText},
+				instructionBlock,
 			},
 		})
 		ackMsg, err2 := json.Marshal(map[string]any{
@@ -4302,9 +4769,15 @@ func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, 
 	return invalidThinking, messagePaths, toolPaths, systemPaths
 }
 
-// enforceCacheControlLimit 强制执行 cache_control 块数量限制（最多 4 个）
-// 超限时优先移除工具断点，再移除 messages 断点，最后才移除 system 断点。
+// enforceCacheControlLimit 让出站 cache_control 满足上游约束：
+// 先执行块数量限制，再修正 TTL 顺序。
 func enforceCacheControlLimit(body []byte) []byte {
+	return normalizeCacheControlTTLOrder(enforceCacheControlBlockLimit(body))
+}
+
+// enforceCacheControlBlockLimit 强制执行 cache_control 块数量限制（最多 4 个）
+// 超限时优先移除工具断点，再移除 messages 断点，最后才移除 system 断点。
+func enforceCacheControlBlockLimit(body []byte) []byte {
 	if len(body) == 0 {
 		return body
 	}
@@ -4385,6 +4858,46 @@ func enforceCacheControlLimit(body []byte) []byte {
 		return out
 	}
 	return body
+}
+
+// normalizeCacheControlTTLOrder raises earlier ephemeral breakpoints to 1h when
+// a later breakpoint uses 1h. Anthropic processes tools, system, then messages,
+// and rejects a ttl=1h breakpoint that follows a 5m one; an omitted ttl means 5m.
+// The mimic path adds its own 5m breakpoints to tools and system, so a client
+// 1h breakpoint in messages would otherwise turn a valid request into a 400.
+//
+// Raising keeps the client's choice. Tokens before a 1h breakpoint are already
+// written at the 1h rate, so the earlier breakpoints add no cache write cost.
+// Requests with a valid order are returned unchanged.
+func normalizeCacheControlTTLOrder(body []byte) []byte {
+	_, messagePaths, toolPaths, systemPaths := collectCacheControlPaths(body)
+	paths := make([]string, 0, len(toolPaths)+len(systemPaths)+len(messagePaths)+1)
+	paths = append(paths, toolPaths...)
+	paths = append(paths, systemPaths...)
+	paths = append(paths, messagePaths...)
+	// A top-level cache_control applies to the last cacheable block.
+	if gjson.GetBytes(body, "cache_control").Exists() {
+		paths = append(paths, "cache_control")
+	}
+
+	last1h := -1
+	for i, path := range paths {
+		if gjson.GetBytes(body, path+".ttl").String() == cacheTTLTarget1h {
+			last1h = i
+		}
+	}
+
+	out := body
+	for _, path := range paths[:last1h+1] {
+		cc := gjson.GetBytes(out, path)
+		if cc.Get("type").String() != "ephemeral" || cc.Get("ttl").String() == cacheTTLTarget1h {
+			continue
+		}
+		if next, err := sjson.SetBytes(out, path+".ttl", cacheTTLTarget1h); err == nil {
+			out = next
+		}
+	}
+	return out
 }
 
 // injectAnthropicCacheControlTTL1h 将已有 ephemeral cache_control 块的 ttl 强制写为 1h。
@@ -4468,20 +4981,91 @@ func (s *GatewayService) shouldInjectAnthropicCacheTTL1h(ctx context.Context, ac
 	return s.settingService.IsAnthropicCacheTTL1hInjectionEnabled(ctx)
 }
 
+func (s *GatewayService) shouldNormalizeClientDateline(ctx context.Context, account *Account) bool {
+	if account == nil || !account.IsAnthropicOAuthOrSetupToken() || s == nil || s.settingService == nil {
+		return false
+	}
+	return s.settingService.IsClientDatelineNormalizationEnabled(ctx)
+}
+
+func (s *GatewayService) normalizeClientDatelineIfEnabled(ctx context.Context, account *Account, body []byte) ([]byte, bool) {
+	if !s.shouldNormalizeClientDateline(ctx, account) {
+		return nil, false
+	}
+	next, _, changed := anthropicfp.NormalizeDateline(body)
+	if !changed {
+		return nil, false
+	}
+	return next, true
+}
+
+func (s *GatewayService) claudeOAuthSystemPromptInjectionSettings(ctx context.Context) (bool, string, string) {
+	if s == nil || s.settingService == nil {
+		return true, "", ""
+	}
+	return s.settingService.GetClaudeOAuthSystemPromptInjectionSettings(ctx)
+}
+
+// systemHasBillingAttributionBlock 检查请求体 system 中是否含真实 Claude Code 客户端注入的
+// billing attribution block。用于识别被上游 API 网关代理的真实 CC 流量（UA 被替换为
+// Go-http-client，body 保留完整客户端特征）：这类请求若走 mimicry 重写 system，会破坏
+// Anthropic prompt cache 的前缀一致性，导致 messages 级缓存永不命中。
+func systemHasBillingAttributionBlock(body []byte) bool {
+	system := gjson.GetBytes(body, "system")
+	if !system.IsArray() {
+		return false
+	}
+	found := false
+	system.ForEach(func(_, item gjson.Result) bool {
+		text := item.Get("text").String()
+		if strings.HasPrefix(text, "x-anthropic-billing-header") &&
+			strings.Contains(text, "cc_entrypoint=") {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 // Forward 转发请求到Claude API
-func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) (*ForwardResult, error) {
+func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) (result *ForwardResult, err error) {
 	startTime := time.Now()
+	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+	defer func() {
+		if result != nil {
+			parsed.ReleaseParsedObjectGraph()
+		}
+	}()
+	// Anthropic Fast 通过 speed=fast 请求（V03-T13，上游 7dae055f2）。在共享出口统一挂上
+	// 计费档位，透传、OAuth 和部分用量结果都走同一套计费与用量记录。
+	defer func() {
+		if result != nil {
+			if tier := anthropicSpeedServiceTier(account, parsed.Speed, anthropicSpeedModel(parsed, result)); tier != nil {
+				result.ServiceTier = tier
+			}
+			if result.UpstreamResponseServiceTier == "" {
+				result.UpstreamResponseServiceTier = normalizeObservedAnthropicSpeed(result.Usage.Speed)
+			}
+		}
+	}()
 
 	// Web Search 模拟：纯 web_search 请求时，直接调用搜索 API 构造响应
 	if account != nil && s.shouldEmulateWebSearch(ctx, account, parsed.GroupID, parsed.Body) {
 		return s.handleWebSearchEmulation(ctx, c, account, parsed)
 	}
 
+	// 流式续写进行中：只有标准 Anthropic 转发路径支持拼接，透传/Bedrock 直接换下一个账号
+	if sc := StreamContinuationFromContext(c); sc.Active() && account != nil &&
+		(account.IsAnthropicAPIKeyPassthroughEnabled() || account.IsBedrock()) {
+		return nil, NewStreamContinuationUnsupportedFailover()
+	}
+
 	if account != nil && account.IsAnthropicAPIKeyPassthroughEnabled() {
-		passthroughBody := parsed.Body
+		passthroughBody := append([]byte(nil), parsed.Body...)
 		passthroughModel := parsed.Model
 		if passthroughModel != "" {
 			if mappedModel := account.GetMappedModel(passthroughModel); mappedModel != passthroughModel {
@@ -4524,10 +5108,14 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		c.Set(betaPolicyFilterSetKey, filterSet)
 	}
 
-	body := parsed.Body
+	body := append([]byte(nil), parsed.Body...)
+	if sc := StreamContinuationFromContext(c); sc.Active() {
+		body = sc.BuildAnthropicContinuationBody(body)
+	}
 	reqModel := parsed.Model
 	reqStream := parsed.Stream
 	originalModel := reqModel
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 
 	// === DEBUG: 打印客户端原始请求（headers + body 摘要）===
 	if c != nil {
@@ -4555,16 +5143,15 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		// Code..." system prompt 但缺少 billing attribution block，导致 Anthropic
 		// 检测到"有 CC prompt 但无 billing block"的不一致而判为 third-party。
 		// Parrot 的 transform_request 从不检查客户端 system 内容，直接覆盖。
-		systemRewritten := false
-		if !strings.Contains(strings.ToLower(reqModel), "haiku") {
-			body = rewriteSystemForNonClaudeCode(body, parsed.System)
-			systemRewritten = true
+		systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
+		if systemPromptInjectionEnabled {
+			systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(reqModel, systemPromptBlocks)
+			body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, parsed.System, systemPrompt, systemPromptBlocks)
 		}
 
-		// system 被重写时保留 CC prompt 的 cache_control: ephemeral（匹配真实 Claude Code 行为）；
-		// 未重写时（haiku / 已含 CC 前缀）剥离客户端 cache_control，与原有行为一致。
-		// 两种情况下 enforceCacheControlLimit 都会兜底处理上限。
-		normalizeOpts := claudeOAuthNormalizeOptions{stripSystemCacheControl: !systemRewritten}
+		// system 的 cache_control 一律保留：注入开启时是我们自己拼的稳定锚点，
+		// 关闭时是客户端的缓存意图。4 块上限由 enforceCacheControlLimit 兜底。
+		normalizeOpts := claudeOAuthNormalizeOptions{}
 		if s.identityService != nil {
 			fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header)
 			if err == nil && fp != nil {
@@ -4591,6 +5178,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		} else {
 			body = applyToolsLastCacheBreakpoint(body)
 		}
+	}
+
+	// Dateline normalization applies to both genuine and mimicked OAuth traffic.
+	if next, ok := s.normalizeClientDatelineIfEnabled(ctx, account, body); ok {
+		body = next
 	}
 
 	// 强制执行 cache_control 块数量限制（最多 4 个）
@@ -4657,23 +5249,30 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 调试日志：记录即将转发的账号信息
 	logger.LegacyPrintf("service.gateway", "[Forward] Using account: ID=%d Name=%s Platform=%s Type=%s TLSFingerprint=%v Proxy=%s",
 		account.ID, account.Name, account.Platform, account.Type, tlsProfile, proxyURL)
-	// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
+	// 采样锁定模型（sonnet-5-5/haiku-5-5）temperature+top_p 同时出现上游会 400，出站只留一个。
+	body = StripClaudeSamplingConflict(body, reqModel)
+	// Pre-filter empty text blocks, unsupported historical web-search blocks, and invalid thinking signatures.
 	body = StripEmptyTextBlocks(body)
+	body = FilterWebSearchHistoryBlocks(body, reqModel)
+	body = FilterThinkingBlocks(body, reqModel)
 
 	// 重试循环
 	var resp *http.Response
+	var acceptedWireBody []byte
 	retryStart := time.Now()
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+		upstreamReq, wireBody, err := s.buildUpstreamRequestWithWireBody(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, err
 		}
 
-		// 发送请求
+		// 发送请求；仅统计网络请求返回响应头前的上游等待，响应体读取另计。
+		upstreamStart := time.Now()
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -4690,6 +5289,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+				return nil, foErr
+			}
 			c.JSON(http.StatusBadGateway, gin.H{
 				"type": "error",
 				"error": gin.H{
@@ -4699,14 +5301,15 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			})
 			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
+		acceptedWireBody = wireBody
 
 		// 优先检测thinking block签名错误（400）并重试一次
 		if resp.StatusCode == 400 {
-			respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			respBody, readErr := s.readGatewayUpstreamErrorBody(resp)
 			if readErr == nil {
 				_ = resp.Body.Close()
 
-				if s.shouldRectifySignatureError(ctx, account, respBody) {
+				if s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						Platform:           account.Platform,
 						AccountID:          account.ID,
@@ -4746,9 +5349,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					// 2) Only if upstream still errors AND error message points to tool/function signature issues:
 					//    also downgrade tool_use/tool_result blocks to text.
 
-					filteredBody := FilterThinkingBlocksForRetry(body)
+					filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
 					retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-					retryReq, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+					retryReq, retryWireBody, buildErr := s.buildUpstreamRequestWithWireBody(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 					releaseRetryCtx()
 					if buildErr == nil {
 						retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
@@ -4756,10 +5359,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 							if retryResp.StatusCode < 400 {
 								logger.LegacyPrintf("service.gateway", "Account %d: thinking block retry succeeded (blocks downgraded)", account.ID)
 								resp = retryResp
+								acceptedWireBody = retryWireBody
 								break
 							}
 
-							retryRespBody, retryReadErr := io.ReadAll(io.LimitReader(retryResp.Body, 2<<20))
+							retryRespBody, retryReadErr := s.readGatewayUpstreamErrorBody(retryResp)
 							_ = retryResp.Body.Close()
 							if retryReadErr == nil && retryResp.StatusCode == 400 && s.isSignatureErrorPattern(ctx, account, retryRespBody) {
 								appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -4781,14 +5385,15 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 								msg2 := extractUpstreamErrorMessage(retryRespBody)
 								if looksLikeToolSignatureError(msg2) && time.Since(retryStart) < maxRetryElapsed {
 									logger.LegacyPrintf("service.gateway", "Account %d: signature retry still failing and looks tool-related, retrying with tool blocks downgraded", account.ID)
-									filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body)
+									filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body, reqModel)
 									retryCtx2, releaseRetryCtx2 := detachStreamUpstreamContext(ctx, reqStream)
-									retryReq2, buildErr2 := s.buildUpstreamRequest(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+									retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequestWithWireBody(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 									releaseRetryCtx2()
 									if buildErr2 == nil {
 										retryResp2, retryErr2 := s.httpUpstream.DoWithTLS(retryReq2, proxyURL, account.ID, account.Concurrency, tlsProfile)
 										if retryErr2 == nil {
 											resp = retryResp2
+											acceptedWireBody = retryWireBody2
 											break
 										}
 										if retryResp2 != nil && retryResp2.Body != nil {
@@ -4854,12 +5459,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					if applied && time.Since(retryStart) < maxRetryElapsed {
 						logger.LegacyPrintf("service.gateway", "Account %d: detected budget_tokens constraint error, retrying with rectified budget (budget_tokens=%d, max_tokens=%d)", account.ID, BudgetRectifyBudgetTokens, BudgetRectifyMaxTokens)
 						budgetRetryCtx, releaseBudgetRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-						budgetRetryReq, buildErr := s.buildUpstreamRequest(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+						budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequestWithWireBody(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 						releaseBudgetRetryCtx()
 						if buildErr == nil {
 							budgetRetryResp, retryErr := s.httpUpstream.DoWithTLS(budgetRetryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 							if retryErr == nil {
 								resp = budgetRetryResp
+								acceptedWireBody = budgetWireBody
 								break
 							}
 							if budgetRetryResp != nil && budgetRetryResp.Body != nil {
@@ -4877,7 +5483,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 
 		// 检查是否需要通用重试；上游 400 已先经过签名/预算整流，仍失败时进入同账号重试与 failover
-		if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) && !peekUserContentRejection(resp) {
 			if attempt < maxRetryAttempts {
 				elapsed := time.Since(retryStart)
 				if elapsed >= maxRetryElapsed {
@@ -4893,7 +5502,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					break
 				}
 
-				respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+				respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 					Platform:           account.Platform,
@@ -4938,9 +5547,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	defer func() { _ = resp.Body.Close() }()
 
 	// 处理重试耗尽的情况
-	if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
-		if s.shouldFailoverUpstreamError(resp.StatusCode) {
-			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
+		return nil, poolModeStatusFailover(resp, account)
+	}
+	if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) && !peekUserContentRejection(resp) {
+		if s.shouldFailoverUpstreamError(ctx, resp.StatusCode) {
+			respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -4974,8 +5586,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// 处理可切换账号的错误
-	if resp.StatusCode >= 400 && s.shouldFailoverUpstreamError(resp.StatusCode) {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 400 && s.shouldFailoverUpstreamError(ctx, resp.StatusCode) && !peekUserContentRejection(resp) {
+		respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -5007,7 +5619,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if resp.StatusCode >= 400 {
 		// 可选：对部分 400 触发 failover（默认关闭以保持语义）
 		if resp.StatusCode == 400 && s.cfg != nil && s.cfg.Gateway.FailoverOn400 {
-			respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			respBody, readErr := s.readGatewayUpstreamErrorBody(resp)
 			if readErr != nil {
 				// ReadAll failed, fall back to normal error handling without consuming the stream
 				return s.handleErrorResponse(ctx, resp, c, account)
@@ -5053,6 +5665,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return s.handleErrorResponse(ctx, resp, c, account)
 	}
 
+	// Commit attempt-local wire bytes only after receiving a successful upstream response.
+	parsed.Body = acceptedWireBody
+
 	// 处理正常响应
 
 	// 触发上游接受回调（提前释放串行锁，不等流完成）
@@ -5067,10 +5682,18 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if reqStream {
 		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, reqModel, shouldMimicClaudeCode)
 		if err != nil {
-			if err.Error() == "have error in stream" {
+			// 「have error in stream」必须先转成 403 失败转移（结果保持 nil），排在 partial 之前。
+			var streamError *sseStreamErrorEventError
+			if errors.As(err, &streamError) {
 				return nil, &UpstreamFailoverError{
-					StatusCode: 403,
+					StatusCode: 403, ResponseBody: []byte(streamError.RawData),
 				}
+			}
+			// 流中断（缺失 terminal 事件、读错误、数据间隔超时等）时保留已观测到的
+			// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
+			// 失败转移错误（含本地流式续写中断）由 partialStreamUsageResult 返回 nil。
+			if partial := partialStreamUsageResult(resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
+				return partial, err
 			}
 			return nil, err
 		}
@@ -5133,6 +5756,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	account *Account,
 	input anthropicPassthroughForwardInput,
 ) (*ForwardResult, error) {
+	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测
 	token, tokenType, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
@@ -5152,12 +5776,11 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	if c != nil {
 		c.Set("anthropic_passthrough", true)
 	}
-	// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
+	// Pre-filter empty text blocks and unsupported historical web-search blocks.
 	input.Body = StripEmptyTextBlocks(input.Body)
+	input.Body = FilterWebSearchHistoryBlocks(input.Body, input.RequestModel)
 
-	var localCacheLookup LocalResponseCacheLookup
-	var localCacheCfg LocalResponseCacheConfig
-	localCacheLookup, localCacheCfg = s.prepareClaudeLocalResponseCache(ctx, c, input.Body, input.RequestModel, input.APIKeyID, input.GroupID)
+	localCacheLookup, localCacheCfg := s.prepareClaudeLocalResponseCache(ctx, c, input.Body, input.RequestModel, input.APIKeyID, input.GroupID)
 	if usage, ok := s.tryWriteClaudeLocalResponseCacheHit(ctx, c, localCacheLookup, input.RequestStream); ok {
 		return &ForwardResult{
 			Usage:         *usage,
@@ -5188,7 +5811,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			return nil, err
 		}
 
+		upstreamStart := time.Now()
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
@@ -5205,6 +5830,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+				return nil, foErr
+			}
 			c.JSON(http.StatusBadGateway, gin.H{
 				"type": "error",
 				"error": gin.H{
@@ -5216,7 +5844,10 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 
 		// 透传分支禁止 400 请求体降级重试（该重试会改写请求体）
-		if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) && !peekUserContentRejection(resp) {
 			if attempt < maxRetryAttempts {
 				elapsed := time.Since(retryStart)
 				if elapsed >= maxRetryElapsed {
@@ -5232,7 +5863,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 					break
 				}
 
-				respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+				respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 					Platform:           account.Platform,
@@ -5268,9 +5899,12 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
-		if s.shouldFailoverUpstreamError(resp.StatusCode) {
-			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
+		return nil, poolModeStatusFailover(resp, account)
+	}
+	if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) && !peekUserContentRejection(resp) {
+		if s.shouldFailoverUpstreamError(ctx, resp.StatusCode) {
+			respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -5303,8 +5937,8 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		return s.handleRetryExhaustedError(ctx, resp, c, account)
 	}
 
-	if resp.StatusCode >= 400 && s.shouldFailoverUpstreamError(resp.StatusCode) {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 400 && s.shouldFailoverUpstreamError(ctx, resp.StatusCode) && !peekUserContentRejection(resp) {
+		respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -5346,6 +5980,10 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	if input.RequestStream {
 		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel, localCacheCfg.MaxBodySize)
 		if err != nil {
+			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求完全漏记漏计费。
+			if partial := partialStreamUsageResult(resp, streamResult, input.OriginalModel, input.RequestModel, input.StartTime, err); partial != nil {
+				return partial, err
+			}
 			return nil, err
 		}
 		usage = streamResult.usage
@@ -5391,6 +6029,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	body []byte,
 	token string,
 ) (*http.Request, error) {
+	body = stripDeferredToolCacheControl(body)
 	targetURL := claudeAPIURL
 	baseURL := account.GetBaseURL()
 	if baseURL != "" {
@@ -5398,7 +6037,20 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 		if err != nil {
 			return nil, err
 		}
-		targetURL = validatedURL + "/v1/messages?beta=true"
+		targetURL = buildAnthropicMessagesURL(validatedURL)
+	}
+
+	// 能力维度 sanitize：API-key 透传路径按客户端 anthropic-beta（再过一遍 BetaPolicy
+	// filter）决定 body 中 beta 专有字段的去留。
+	// 客户端不带 anthropic-beta 时 finalBeta 为空，字段同样必须剥除（上游无条件调用）。
+	finalBeta := ""
+	if c != nil && c.Request != nil {
+		if clientBeta := getHeaderRaw(c.Request.Header, "anthropic-beta"); clientBeta != "" {
+			finalBeta = stripBetaTokensWithSet(clientBeta, mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, "")))
+		}
+	}
+	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBeta); changed {
+		body = sanitized
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
@@ -5424,6 +6076,10 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	req.Header.Del("x-api-key")
 	req.Header.Del("x-goog-api-key")
 	req.Header.Del("cookie")
+	req.Header.Del("anthropic-beta")
+	if finalBeta != "" {
+		setHeaderRaw(req.Header, "anthropic-beta", finalBeta)
+	}
 	setHeaderRaw(req.Header, "x-api-key", token)
 
 	if getHeaderRaw(req.Header, "content-type") == "" {
@@ -5445,6 +6101,11 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	model string,
 	cacheMaxBodySize int,
 ) (*streamingResult, error) {
+	observeUpstreamResponseHeaders(c, resp.Header) // V03-T17：记下直接上游响应头，记账时解析 upstream_request_id
+	// 首输出前非空校验：在语义输出（首个有效事件）之前只做前缀检查，之后的续写/计费仍归原有流处理器（V04）。
+	if err := s.guardAnthropicFirstOutput(ctx, resp, c, account); err != nil {
+		return &streamingResult{usage: &ClaudeUsage{}}, err
+	}
 	if s.rateLimitService != nil {
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
@@ -5491,6 +6152,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		}
 		_, _ = cacheBody.WriteString(line)
 		_ = cacheBody.WriteByte('\n')
+	}
+	completedStreamResult := func() *streamingResult {
+		result := &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected, cacheBodyTooLarge: cacheBodyTooLarge}
+		if !clientDisconnected && !cacheBodyTooLarge && cacheBody.Len() > 0 {
+			result.cacheBody = append([]byte(nil), cacheBody.Bytes()...)
+			result.cacheContentType = contentType
+		}
+		return result
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -5561,6 +6230,16 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	lastDataAt := time.Now()
 	inPartialEvent := false
+	handleIdleTimeout := func() (*streamingResult, error) {
+		if clientDisconnected {
+			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
+		}
+		logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Stream data interval timeout: account=%d model=%s interval=%s", account.ID, model, streamInterval)
+		if s.rateLimitService != nil {
+			s.rateLimitService.HandleStreamTimeout(ctx, account, model)
+		}
+		return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
+	}
 
 	for {
 		select {
@@ -5579,21 +6258,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					}
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
-				result := &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected, cacheBodyTooLarge: cacheBodyTooLarge}
-				if !clientDisconnected && !cacheBodyTooLarge && cacheBody.Len() > 0 {
-					result.cacheBody = append([]byte(nil), cacheBody.Bytes()...)
-					result.cacheContentType = contentType
-				}
-				return result, nil
+				return completedStreamResult(), nil
 			}
 			if ev.err != nil {
 				if sawTerminalEvent {
-					result := &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected, cacheBodyTooLarge: cacheBodyTooLarge}
-					if !clientDisconnected && !cacheBodyTooLarge && cacheBody.Len() > 0 {
-						result.cacheBody = append([]byte(nil), cacheBody.Bytes()...)
-						result.cacheContentType = contentType
-					}
-					return result, nil
+					return completedStreamResult(), nil
+				}
+				if errors.Is(ev.err, errStreamPrefixIdleTimeout) {
+					return handleIdleTimeout()
 				}
 				if clientDisconnected {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after disconnect: %w", ev.err)
@@ -5611,6 +6283,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			line := ev.line
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
+				observeAnthropicResponseModel(c, []byte(trimmed)) // V03-R11 审计：只读观测
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
@@ -5651,14 +6324,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
-			if clientDisconnected {
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
-			}
-			logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Stream data interval timeout: account=%d model=%s interval=%s", account.ID, model, streamInterval)
-			if s.rateLimitService != nil {
-				s.rateLimitService.HandleStreamTimeout(ctx, account, model)
-			}
-			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
+			return handleIdleTimeout()
 
 		case <-keepaliveCh:
 			if clientDisconnected || inPartialEvent {
@@ -5702,6 +6368,9 @@ func (s *GatewayService) parseSSEUsagePassthrough(data string, usage *ClaudeUsag
 	case "message_start":
 		msgUsage := parsed.Get("message.usage")
 		if msgUsage.Exists() {
+			if speed := normalizeObservedAnthropicSpeed(msgUsage.Get("speed").String()); speed != "" {
+				usage.Speed = speed
+			}
 			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
 			usage.CacheCreationInputTokens = int(msgUsage.Get("cache_creation_input_tokens").Int())
 			usage.CacheReadInputTokens = int(msgUsage.Get("cache_read_input_tokens").Int())
@@ -5777,6 +6446,7 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 
 	usage.InputTokens = int(usageNode.Get("input_tokens").Int())
 	usage.OutputTokens = int(usageNode.Get("output_tokens").Int())
+	usage.Speed = normalizeObservedAnthropicSpeed(usageNode.Get("speed").String())
 	usage.CacheCreationInputTokens = int(usageNode.Get("cache_creation_input_tokens").Int())
 	usage.CacheReadInputTokens = int(usageNode.Get("cache_read_input_tokens").Int())
 
@@ -5966,6 +6636,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	c *gin.Context,
 	account *Account,
 ) (*ClaudeUsage, []byte, string, error) {
+	observeUpstreamResponseHeaders(c, resp.Header) // V03-T17：记下直接上游响应头，记账时解析 upstream_request_id
 	if s.rateLimitService != nil {
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
@@ -5973,6 +6644,10 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, nil, "", err
+	}
+	observeAnthropicResponseModel(c, body) // V03-R11 审计：只读观测
+	if !gjson.ValidBytes(body) {
+		return nil, nil, "", s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, true)
 	}
 
 	usage := parseClaudeUsageFromResponseBody(body)
@@ -6003,21 +6678,42 @@ func writeAnthropicPassthroughResponseHeaders(dst http.Header, src http.Header, 
 	}
 }
 
-// ApplyBedrockCCCompat 应用 Bedrock CC 兼容转换（渠道级模型映射后调用）
-// 清理 Anthropic API 专有字段、注入 Bedrock 必需字段、修复 thinking/tool_use ID
-func (s *GatewayService) ApplyBedrockCCCompat(ctx context.Context, body []byte, model string, account *Account, groupID *int64) []byte {
-	if !s.isBedrockCCCompatEnabled(ctx, account, groupID) {
+// ApplyBedrockCCCompat 应用 Bedrock CC 兼容转换（渠道级模型映射后调用）。
+// 清理 body 专有字段、修复 thinking/tool_use ID，并过滤 anthropic-beta header。
+func (s *GatewayService) ApplyBedrockCCCompat(c *gin.Context, body []byte, model string, account *Account, groupID *int64) []byte {
+	if c == nil || c.Request == nil || !s.isBedrockCCCompatEnabled(c.Request.Context(), account, groupID) {
 		return body
 	}
+	contextManagement := gjson.GetBytes(body, "context_management")
+	betaHeader := c.GetHeader("anthropic-beta")
 	body = sanitizeBedrockCCFields(body)
 	body = sanitizeBedrockThinking(body, model)
 	body = sanitizeBedrockToolUseIDs(body)
 	body = sanitizeBedrockCCBetaTokens(body, model)
+	filteredBetas := ResolveBedrockBetaTokens(betaHeader, body, model)
+	if contextManagement.Exists() && containsBedrockBetaToken(filteredBetas, bedrockContextManagementBetaToken) {
+		body, _ = sjson.SetRawBytes(body, "context_management", []byte(contextManagement.Raw))
+	}
+	if betaHeader != "" {
+		if len(filteredBetas) > 0 {
+			c.Request.Header.Set("anthropic-beta", strings.Join(filteredBetas, ", "))
+		} else {
+			c.Request.Header.Del("anthropic-beta")
+		}
+	}
 	return body
 }
 
-// isBedrockCCCompatEnabled 检查渠道是否启用了 Bedrock CC 兼容模式
+// isBedrockCCCompatEnabled 检查本次尝试是否应应用 Bedrock CC 兼容变换。
+//
+// 开关按渠道配置（同组账号共享），但变换内容只对 Bedrock 方言上游成立：它会删除
+// model/stream/metadata/output_config 等原生 Anthropic 必需字段。原生 Anthropic
+// 账号必须保持客户端原文，否则同组换号重试会把 Bedrock 变换带到原生尝试上。
+// 兼容的账号形态：原生 Bedrock 账号，以及指向 Bedrock 中转的 API Key 透传账号。
 func (s *GatewayService) isBedrockCCCompatEnabled(ctx context.Context, account *Account, groupID *int64) bool {
+	if account == nil || !(account.IsBedrock() || account.IsAnthropicAPIKeyPassthroughEnabled()) {
+		return false
+	}
 	if groupID == nil || s.channelService == nil {
 		return false
 	}
@@ -6038,7 +6734,7 @@ func (s *GatewayService) forwardBedrock(
 ) (*ForwardResult, error) {
 	reqModel := parsed.Model
 	reqStream := parsed.Stream
-	body := parsed.Body
+	body := append([]byte(nil), parsed.Body...)
 
 	region := bedrockRuntimeRegion(account)
 	mappedModel, ok := ResolveBedrockModelID(account, reqModel)
@@ -6064,6 +6760,7 @@ func (s *GatewayService) forwardBedrock(
 	if err != nil {
 		return nil, fmt.Errorf("prepare bedrock request body: %w", err)
 	}
+	bedrockBody = StripClaudeSamplingConflict(bedrockBody, mappedModel)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -6185,6 +6882,9 @@ func (s *GatewayService) executeBedrockUpstream(
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+				return nil, foErr
+			}
 			c.JSON(http.StatusBadGateway, gin.H{
 				"type": "error",
 				"error": gin.H{
@@ -6195,7 +6895,10 @@ func (s *GatewayService) executeBedrockUpstream(
 			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
 
-		if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
+		if account.IsPoolMode() && resp.StatusCode >= 400 && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if resp.StatusCode >= 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) && !peekUserContentRejection(resp) {
 			if attempt < maxRetryAttempts {
 				elapsed := time.Since(retryStart)
 				if elapsed >= maxRetryElapsed {
@@ -6211,7 +6914,7 @@ func (s *GatewayService) executeBedrockUpstream(
 					break
 				}
 
-				respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+				respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 					Platform:           account.Platform,
@@ -6255,8 +6958,8 @@ func (s *GatewayService) handleBedrockUpstreamErrors(
 ) (*ForwardResult, error) {
 	// retry exhausted + failover
 	if s.shouldRetryUpstreamError(account, resp.StatusCode) {
-		if s.shouldFailoverUpstreamError(resp.StatusCode) {
-			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		if s.shouldFailoverUpstreamError(ctx, resp.StatusCode) {
+			respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -6282,8 +6985,8 @@ func (s *GatewayService) handleBedrockUpstreamErrors(
 	}
 
 	// non-retryable failover
-	if s.shouldFailoverUpstreamError(resp.StatusCode) {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if s.shouldFailoverUpstreamError(ctx, resp.StatusCode) {
+		respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -6385,8 +7088,14 @@ func (s *GatewayService) handleBedrockNonStreamingResponse(
 }
 
 func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool) (*http.Request, error) {
+	req, _, err := s.buildUpstreamRequestWithWireBody(ctx, c, account, body, token, tokenType, modelID, reqStream, mimicClaudeCode)
+	return req, err
+}
+
+func (s *GatewayService) buildUpstreamRequestWithWireBody(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool) (*http.Request, []byte, error) {
+	body = stripDeferredToolCacheControl(body)
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
-		return s.buildUpstreamRequestAnthropicVertex(ctx, c, account, body, token, modelID, reqStream)
+		return s.buildUpstreamRequestAnthropicVertexWithWireBody(ctx, c, account, body, token, modelID, reqStream)
 	}
 
 	// 确定目标URL
@@ -6396,18 +7105,18 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		if baseURL != "" {
 			validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			targetURL = validatedURL + "/v1/messages?beta=true"
+			targetURL = buildAnthropicMessagesURL(validatedURL)
 		}
 	} else if account.IsCustomBaseURLEnabled() {
 		customURL := account.GetCustomBaseURL()
 		if customURL == "" {
-			return nil, fmt.Errorf("custom_base_url is enabled but not configured for account %d", account.ID)
+			return nil, nil, fmt.Errorf("custom_base_url is enabled but not configured for account %d", account.ID)
 		}
 		validatedURL, err := s.validateUpstreamBaseURL(customURL)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		targetURL = s.buildCustomRelayURL(validatedURL, "/v1/messages", account)
 	}
@@ -6419,9 +7128,9 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 
 	// OAuth账号：应用统一指纹和metadata重写（受设置开关控制）
 	var fingerprint *Fingerprint
-	enableFP, enableMPT, enableCCH := true, false, false
+	enableFP, enableMPT := true, false
 	if s.settingService != nil {
-		enableFP, enableMPT, enableCCH = s.settingService.GetGatewayForwardingSettings(ctx)
+		enableFP, enableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
 	if account.IsOAuth() && s.identityService != nil {
 		// 1. 获取或创建指纹（包含随机生成的ClientID）
@@ -6448,18 +7157,29 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		}
 	}
 
-	// 同步 billing header cc_version 与实际发送的 User-Agent 版本
-	if fingerprint != nil {
-		body = syncBillingHeaderVersion(body, fingerprint.UserAgent)
+	// 一致性铁律：同一次请求内只取一次 mimic UA，出站 User-Agent 头与
+	// 请求体 x-anthropic-billing-header 的 cc_version 都源自这一个字符串，
+	// 避免运行期版本缓存翻转瞬间头/体版本自相矛盾（会被判非正版客户端）。
+	mimicUserAgent := claude.DefaultUserAgent()
+
+	// Mimicry may override the cached User-Agent later, even without a fingerprint.
+	if billingUA := effectiveBillingUserAgent(mimicUserAgent, tokenType, mimicClaudeCode, fingerprint); billingUA != "" {
+		body = syncBillingHeaderVersion(body, billingUA)
 	}
-	// CCH 签名：将 cch=00000 占位符替换为 xxHash64 签名（需在所有 body 修改之后）
-	if enableCCH {
-		body = signBillingHeaderCCH(body)
+
+	// 先计算最终 outgoing beta，再按该值清理 body；不能使用未过滤的客户端 beta。
+	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
+	effectiveDropSet := mergeDropSets(policyFilterSet)
+	finalBetaHeader, finalBetaShouldSet := s.computeFinalAnthropicBeta(
+		tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet,
+	)
+	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
+		body = sanitized
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 设置认证头（保持原始大小写）
@@ -6502,46 +7222,13 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		applyClaudeOAuthHeaderDefaults(req)
 	}
 
-	// Build effective drop set: merge static defaults with dynamic beta policy filter rules
-	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account, modelID)
-	effectiveDropSet := mergeDropSets(policyFilterSet)
-
-	// 处理 anthropic-beta header（OAuth 账号需要包含 oauth beta）
-	if tokenType == "oauth" {
-		if mimicClaudeCode {
-			// 非 Claude Code 客户端：按 opencode 的策略处理：
-			// - 强制 Claude Code 指纹相关请求头（尤其是 user-agent/x-stainless/x-app）
-			// - 保留 incoming beta 的同时，确保 OAuth 所需 beta 存在
-			applyClaudeCodeMimicHeaders(req, reqStream)
-
-			incomingBeta := getHeaderRaw(req.Header, "anthropic-beta")
-			// Claude Code OAuth credentials are scoped to Claude Code.
-			// Non-haiku models MUST include claude-code beta for Anthropic to recognize
-			// this as a legitimate Claude Code request; without it, the request is
-			// rejected as third-party ("out of extra usage").
-			// Haiku models are exempt from third-party detection and don't need it.
-			requiredBetas := []string{claude.BetaOAuth, claude.BetaInterleavedThinking}
-			if !strings.Contains(strings.ToLower(modelID), "haiku") {
-				requiredBetas = claude.FullClaudeCodeMimicryBetas()
-			}
-			setHeaderRaw(req.Header, "anthropic-beta", mergeAnthropicBetaDropping(requiredBetas, incomingBeta, effectiveDropSet))
-		} else {
-			// Claude Code 客户端：尽量透传原始 header，仅补齐 oauth beta
-			clientBetaHeader := getHeaderRaw(req.Header, "anthropic-beta")
-			setHeaderRaw(req.Header, "anthropic-beta", stripBetaTokensWithSet(s.getBetaHeader(modelID, clientBetaHeader), effectiveDropSet))
-		}
-	} else {
-		// API-key accounts: apply beta policy filter to strip controlled tokens
-		if existingBeta := getHeaderRaw(req.Header, "anthropic-beta"); existingBeta != "" {
-			setHeaderRaw(req.Header, "anthropic-beta", stripBetaTokensWithSet(existingBeta, effectiveDropSet))
-		} else if s.cfg != nil && s.cfg.Gateway.InjectBetaForAPIKey {
-			// API-key：仅在请求显式使用 beta 特性且客户端未提供时，按需补齐（默认关闭）
-			if requestNeedsBetaFeatures(body) {
-				if beta := defaultAPIKeyBetaHeader(body); beta != "" {
-					setHeaderRaw(req.Header, "anthropic-beta", beta)
-				}
-			}
-		}
+	// OAuth mimicry 必须强制使用 CLI 指纹 headers；beta 使用预先计算的最终值。
+	if tokenType == "oauth" && mimicClaudeCode {
+		applyClaudeCodeMimicHeaders(req, reqStream, mimicUserAgent)
+	}
+	req.Header.Del("anthropic-beta")
+	if finalBetaShouldSet {
+		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
 	}
 
 	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
@@ -6552,6 +7239,8 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 			}
 		}
 	}
+
+	// 能力维度 sanitize：body 已在创建请求前按最终 beta 清理并完成。
 
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
 	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
@@ -6572,7 +7261,49 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
 	}
 
-	return req, nil
+	return req, body, nil
+}
+
+// vertexSupportedBetaTokens 是 Vertex AI 的 Anthropic 端点接受的 anthropic-beta
+// 白名单。Vertex 对任何未知 token 直接 HTTP 400，故采用白名单（与 Bedrock 的
+// bedrockSupportedBetaTokens 同思路）而非黑名单：未来 Claude Code 新增的、Vertex 尚未
+// 支持的 token 天然被剥离。当 Vertex 新增支持某 beta 时在此补充。
+//
+// 明确排除（issue #3358 中 Vertex 报 400 的 token）：advisor-tool-2026-03-01、
+// prompt-caching-scope-2026-01-05、redact-thinking-2026-02-12、
+// thinking-token-count-2026-05-13；以及 claude-code-20250219 / oauth-2025-04-20 等
+// 客户端身份 beta——Vertex service_account 走 Bearer 鉴权，不需要它们。
+var vertexSupportedBetaTokens = map[string]bool{
+	"context-1m-2025-08-07":                  true,
+	"context-management-2025-06-27":          true,
+	"fine-grained-tool-streaming-2025-05-14": true,
+	"interleaved-thinking-2025-05-14":        true,
+}
+
+// filterVertexBetaTokens 解析 client 的 anthropic-beta header，先剔除 drop 集合中的
+// token（BetaPolicy filter + 默认 drop），再只保留 Vertex 支持的 token，去重后逗号拼接。
+// 返回最终 header（可能为空字符串）。
+func filterVertexBetaTokens(header string, drop map[string]struct{}) string {
+	tokens := parseAnthropicBetaHeader(header)
+	if len(tokens) == 0 {
+		return ""
+	}
+	out := make([]string, 0, len(tokens))
+	seen := make(map[string]bool, len(tokens))
+	for _, t := range tokens {
+		if _, dropped := drop[t]; dropped {
+			continue
+		}
+		if !vertexSupportedBetaTokens[t] {
+			continue
+		}
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return strings.Join(out, ",")
 }
 
 func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
@@ -6584,17 +7315,54 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 	modelID string,
 	reqStream bool,
 ) (*http.Request, error) {
+	req, _, err := s.buildUpstreamRequestAnthropicVertexWithWireBody(ctx, c, account, body, token, modelID, reqStream)
+	return req, err
+}
+
+func (s *GatewayService) buildUpstreamRequestAnthropicVertexWithWireBody(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	token string,
+	modelID string,
+	reqStream bool,
+) (*http.Request, []byte, error) {
 	vertexBody, err := buildVertexAnthropicRequestBody(body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	// 计算最终 outgoing anthropic-beta。Vertex AI 的 Anthropic 端点只接受一小撮
+	// beta token，未知 token 会直接 HTTP 400——近期 Claude Code CLI 透传的
+	// advisor-tool-2026-03-01 / prompt-caching-scope-2026-01-05 /
+	// redact-thinking-2026-02-12 / thinking-token-count-2026-05-13 都不被 Vertex 接受
+	// （issue #3358）。这里复用 BetaPolicy 的 block 检查（与 Bedrock 的
+	// resolveBedrockBetaTokensForRequest 对称），再按 vertexSupportedBetaTokens 白名单
+	// 剥离其余 token，使该路径与 Anthropic 直连 / Bedrock 路径行为一致。
+	clientBeta := ""
+	if c != nil && c.Request != nil {
+		clientBeta = getHeaderRaw(c.Request.Header, "anthropic-beta")
+	}
+	policy := s.evaluateBetaPolicy(ctx, clientBeta, account, modelID)
+	if policy.blockErr != nil {
+		return nil, nil, policy.blockErr
+	}
+	finalBeta := filterVertexBetaTokens(clientBeta, mergeDropSets(policy.filterSet))
+
+	// 能力维度 sanitize：基于最终 beta（而非原始 client 值）决定是否保留 body 中的
+	// beta 专有字段，与 Anthropic 直连 / Bedrock 路径对称。
+	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(vertexBody, finalBeta); changed {
+		vertexBody = sanitized
+	}
+
 	fullURL, err := buildVertexAnthropicURL(account.VertexProjectID(), account.VertexLocation(modelID), modelID, reqStream)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(vertexBody))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if c != nil && c.Request != nil {
@@ -6618,6 +7386,13 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 	setHeaderRaw(req.Header, "authorization", "Bearer "+token)
 	setHeaderRaw(req.Header, "content-type", "application/json")
 
+	// 覆盖上面白名单 loop 写入的原始 client anthropic-beta，使用过滤后的最终值。
+	// finalBeta 为空（全部被剥离）时不下发该 header，与 Vertex 无 beta 请求一致。
+	setHeaderRaw(req.Header, "anthropic-beta", finalBeta)
+	if finalBeta == "" {
+		delete(req.Header, "anthropic-beta")
+	}
+
 	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD_VERTEX_ANTHROPIC", req.Header, vertexBody, map[string]string{
 		"url":        req.URL.String(),
 		"token_type": "service_account",
@@ -6625,7 +7400,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 		"stream":     strconv.FormatBool(reqStream),
 	})
 
-	return req, nil
+	return req, vertexBody, nil
 }
 
 // getBetaHeader 处理anthropic-beta header
@@ -6702,7 +7477,7 @@ func applyClaudeOAuthHeaderDefaults(req *http.Request) {
 	if getHeaderRaw(req.Header, "Accept") == "" {
 		setHeaderRaw(req.Header, "Accept", "application/json")
 	}
-	for key, value := range claude.DefaultHeaders {
+	for key, value := range claude.DefaultHeaders() {
 		if value == "" {
 			continue
 		}
@@ -6754,6 +7529,85 @@ func mergeAnthropicBetaDropping(required []string, incoming string, drop map[str
 		out = append(out, p)
 	}
 	return strings.Join(out, ",")
+}
+
+// computeFinalAnthropicBeta 计算发往上游的最终 anthropic-beta header。
+// 返回 shouldSet=false 表示不主动设置该 header；这与未启用按需注入的
+// API-key 请求保持一致。body 清理必须使用这里返回的最终值，而不是客户端原值。
+func (s *GatewayService) computeFinalAnthropicBeta(
+	tokenType string,
+	mimicClaudeCode bool,
+	modelID string,
+	clientHeaders http.Header,
+	body []byte,
+	effectiveDropSet map[string]struct{},
+) (string, bool) {
+	clientBeta := getHeaderRaw(clientHeaders, "anthropic-beta")
+	if tokenType == "oauth" {
+		if mimicClaudeCode {
+			// 仅保留客户端显式请求且 mimic 支持的兼容性 beta。
+			incomingBeta := ""
+			for _, token := range []string{
+				claude.BetaStructuredOutputs,
+				claude.BetaMidConversationToolChanges,
+				claude.BetaInlineTools,
+			} {
+				if containsBetaToken(clientBeta, token) {
+					if incomingBeta != "" {
+						incomingBeta += ","
+					}
+					incomingBeta += token
+				}
+			}
+			return mergeAnthropicBetaDropping(claude.FullClaudeCodeMimicryBetas(), incomingBeta, effectiveDropSet), true
+		}
+		return stripBetaTokensWithSet(s.getBetaHeader(modelID, clientBeta), effectiveDropSet), true
+	}
+	if clientBeta != "" {
+		return stripBetaTokensWithSet(clientBeta, effectiveDropSet), true
+	}
+	if s.cfg != nil && s.cfg.Gateway.InjectBetaForAPIKey && requestNeedsBetaFeatures(body) {
+		if beta := defaultAPIKeyBetaHeader(body); beta != "" {
+			return beta, true
+		}
+	}
+	return "", false
+}
+
+// computeFinalCountTokensAnthropicBeta 保留 count_tokens 的 token-counting
+// 补齐和 OAuth mimic 合并客户端 beta 语义，并应用相同的最终 drop set。
+func (s *GatewayService) computeFinalCountTokensAnthropicBeta(
+	tokenType string,
+	mimicClaudeCode bool,
+	modelID string,
+	clientHeaders http.Header,
+	body []byte,
+	effectiveDropSet map[string]struct{},
+) (string, bool) {
+	clientBeta := getHeaderRaw(clientHeaders, "anthropic-beta")
+	if tokenType == "oauth" {
+		if mimicClaudeCode {
+			requiredBetas := append(claude.FullClaudeCodeMimicryBetas(), claude.BetaTokenCounting)
+			return mergeAnthropicBetaDropping(requiredBetas, clientBeta, effectiveDropSet), true
+		}
+		if clientBeta == "" {
+			return claude.CountTokensBetaHeader, true
+		}
+		beta := s.getBetaHeader(modelID, clientBeta)
+		if !containsBetaToken(beta, claude.BetaTokenCounting) {
+			beta += "," + claude.BetaTokenCounting
+		}
+		return stripBetaTokensWithSet(beta, effectiveDropSet), true
+	}
+	if clientBeta != "" {
+		return stripBetaTokensWithSet(clientBeta, effectiveDropSet), true
+	}
+	if s.cfg != nil && s.cfg.Gateway.InjectBetaForAPIKey && requestNeedsBetaFeatures(body) {
+		if beta := defaultAPIKeyBetaHeader(body); beta != "" {
+			return beta, true
+		}
+	}
+	return "", false
 }
 
 // stripBetaTokens removes the given beta tokens from a comma-separated header value.
@@ -7028,7 +7882,9 @@ var defaultDroppedBetasSet = buildBetaTokenSet(claude.DroppedBetas)
 // applyClaudeCodeMimicHeaders forces "Claude Code-like" request headers.
 // This mirrors opencode-anthropic-auth behavior: do not trust downstream
 // headers when using Claude Code-scoped OAuth credentials.
-func applyClaudeCodeMimicHeaders(req *http.Request, isStream bool) {
+// mimicUserAgent 由调用方在同一请求内取一次传入，保证出站 User-Agent 头与
+// 请求体 billing attribution 的 cc_version 版本号严格一致。
+func applyClaudeCodeMimicHeaders(req *http.Request, isStream bool, mimicUserAgent string) {
 	if req == nil {
 		return
 	}
@@ -7036,9 +7892,13 @@ func applyClaudeCodeMimicHeaders(req *http.Request, isStream bool) {
 	applyClaudeOAuthHeaderDefaults(req)
 	// Then force key headers to match Claude Code fingerprint regardless of what the client sent.
 	// 使用 resolveWireCasing 确保 key 与真实 wire format 一致（如 "x-app" 而非 "X-App"）
-	for key, value := range claude.DefaultHeaders {
+	for key, value := range claude.DefaultHeaders() {
 		if value == "" {
 			continue
+		}
+		if key == "User-Agent" && mimicUserAgent != "" {
+			// 版本号与 billing 路径共用同一字符串（见 mimicUserAgent 注释）。
+			value = mimicUserAgent
 		}
 		setHeaderRaw(req.Header, resolveWireCasing(key), value)
 	}
@@ -7070,7 +7930,10 @@ func truncateForLog(b []byte, maxBytes int) string {
 
 // shouldRectifySignatureError 统一判断是否应触发签名整流（strip thinking blocks 并重试）。
 // 根据账号类型检查对应的开关和匹配模式。
-func (s *GatewayService) shouldRectifySignatureError(ctx context.Context, account *Account, respBody []byte) bool {
+func (s *GatewayService) shouldRectifySignatureError(ctx context.Context, account *Account, respBody []byte, mappedModel string) bool {
+	if !ShouldRectifyThinkingSignatureError(mappedModel) {
+		return false
+	}
 	if account.Type == AccountTypeAPIKey {
 		// API Key 账号：独立开关，一次读取配置
 		settings, err := s.settingService.GetRectifierSettings(ctx)
@@ -7306,7 +8169,7 @@ func isCountTokensUnsupported404(statusCode int, body []byte) bool {
 }
 
 func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account) (*ForwardResult, error) {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, _ := s.readGatewayUpstreamErrorBody(resp)
 
 	// 调试日志：打印上游错误响应
 	logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (non-retryable): Account=%d(%s) Status=%d RequestID=%s Body=%s",
@@ -7455,7 +8318,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 }
 
 func (s *GatewayService) handleRetryExhaustedSideEffects(ctx context.Context, resp *http.Response, account *Account) {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, _ := s.readGatewayUpstreamErrorBody(resp)
 	statusCode := resp.StatusCode
 
 	// OAuth/Setup Token 账号的 403：标记账号异常
@@ -7469,7 +8332,7 @@ func (s *GatewayService) handleRetryExhaustedSideEffects(ctx context.Context, re
 }
 
 func (s *GatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account) {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, _ := s.readGatewayUpstreamErrorBody(resp)
 	s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
 }
 
@@ -7478,7 +8341,7 @@ func (s *GatewayService) handleFailoverSideEffects(ctx context.Context, resp *ht
 // API Key 未配置错误码：仅返回错误，不标记账号
 func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *http.Response, c *gin.Context, account *Account) (*ForwardResult, error) {
 	// Capture upstream error body before side-effects consume the stream.
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	respBody, _ := s.readGatewayUpstreamErrorBody(resp)
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -7582,7 +8445,86 @@ type streamingResult struct {
 	cacheBodyTooLarge bool
 }
 
+// hasObservedTokens 报告流式过程中是否已观测到任何上游计量的 token。
+func (u *ClaudeUsage) hasObservedTokens() bool {
+	if u == nil {
+		return false
+	}
+	return u.InputTokens > 0 || u.OutputTokens > 0 ||
+		u.CacheCreationInputTokens > 0 || u.CacheReadInputTokens > 0 ||
+		u.CacheCreation5mTokens > 0 || u.CacheCreation1hTokens > 0 ||
+		u.ImageOutputTokens > 0
+}
+
+// attachObservedClaudeUsage 把已观测用量快照挂到续写中断错误上（无观测 token 时不挂）。
+func attachObservedClaudeUsage(foErr *UpstreamFailoverError, usage *ClaudeUsage, model, upstreamModel string) {
+	if foErr == nil || !usage.hasObservedTokens() {
+		return
+	}
+	snapshot := *usage
+	foErr.ObservedUsage = &snapshot
+	foErr.ObservedModel = model
+	foErr.ObservedUpstreamModel = upstreamModel
+}
+
+// ObservedForwardResult 把续写中断错误上的已观测用量构造成 ForwardResult，
+// 仅供 handler 在「续写耗尽且已向客户端输出过内容」时按最后一个有用量的尝试收费。
+// 没有观测用量时返回 nil。
+func (e *UpstreamFailoverError) ObservedForwardResult() *ForwardResult {
+	if e == nil || !e.ObservedUsage.hasObservedTokens() {
+		return nil
+	}
+	model := strings.TrimSpace(e.ObservedModel)
+	upstreamModel := strings.TrimSpace(e.ObservedUpstreamModel)
+	if model == "" {
+		model = upstreamModel
+	}
+	return &ForwardResult{
+		Usage:         *e.ObservedUsage,
+		Model:         model,
+		UpstreamModel: upstreamModel,
+		Stream:        true,
+	}
+}
+
+// partialStreamUsageResult 在流式转发中途出错时，把已观测到 usage 的部分结果包装为
+// ForwardResult（与错误一起返回给 handler 记录）。上游一旦下发过 message_start，
+// input/cache token 就已计量，直接丢弃会让请求完全漏记漏计费（上游 issue #5148）。
+// 无已观测 usage 时返回 nil，不生成零用量记录。
+//
+// 不变式：UpstreamFailoverError 必须保持 result=nil——failover 重试（含本地流式续写）
+// 成功后按成功请求计费，若同时返回部分 usage 会造成双重计费，此处显式拦截兜底。
+func partialStreamUsageResult(resp *http.Response, streamResult *streamingResult, model, upstreamModel string, startTime time.Time, err error) *ForwardResult {
+	if streamResult == nil || !streamResult.usage.hasObservedTokens() {
+		return nil
+	}
+	var failoverErr *UpstreamFailoverError
+	if errors.As(err, &failoverErr) {
+		return nil
+	}
+	requestID := ""
+	if resp != nil {
+		requestID = resp.Header.Get("x-request-id")
+	}
+	return &ForwardResult{
+		RequestID:              requestID,
+		Usage:                  *streamResult.usage,
+		Model:                  model,
+		UpstreamModel:          upstreamModel,
+		Stream:                 true,
+		Duration:               time.Since(startTime),
+		FirstTokenMs:           streamResult.firstTokenMs,
+		ClientDisconnect:       streamResult.clientDisconnect,
+		UpstreamBillingPayload: append([]byte(nil), streamResult.billingPayload...),
+	}
+}
+
 func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string, mimicClaudeCode bool) (*streamingResult, error) {
+	observeUpstreamResponseHeaders(c, resp.Header) // V03-T17：记下直接上游响应头，记账时解析 upstream_request_id
+	// 首输出前非空校验：在语义输出（首个有效事件）之前只做前缀检查，之后的续写/计费仍归原有流处理器（V04）。
+	if err := s.guardAnthropicFirstOutput(ctx, resp, c, account); err != nil {
+		return &streamingResult{usage: &ClaudeUsage{}}, err
+	}
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 
@@ -7670,16 +8612,30 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	if s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
 		keepaliveInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
 	}
-	var keepaliveTicker *time.Ticker
+	// lastDataAt 必须先于 keepalive 计时器初始化，否则首次触发时会因 lastDataAt 晚于计时器起点而被跳过。
+	lastDataAt := time.Now()
+	var keepaliveTimer *time.Timer
 	if keepaliveInterval > 0 {
-		keepaliveTicker = time.NewTicker(keepaliveInterval)
-		defer keepaliveTicker.Stop()
+		keepaliveTimer = time.NewTimer(keepaliveInterval)
+		defer keepaliveTimer.Stop()
 	}
 	var keepaliveCh <-chan time.Time
-	if keepaliveTicker != nil {
-		keepaliveCh = keepaliveTicker.C
+	if keepaliveTimer != nil {
+		keepaliveCh = keepaliveTimer.C
 	}
-	lastDataAt := time.Now()
+	// 每次写出数据后从空闲点重新计时，避免固定 ticker 在数据刚到后立即触发并跳过一轮。
+	resetKeepaliveTimer := func() {
+		if keepaliveTimer == nil {
+			return
+		}
+		if !keepaliveTimer.Stop() {
+			select {
+			case <-keepaliveTimer.C:
+			default:
+			}
+		}
+		keepaliveTimer.Reset(keepaliveInterval)
+	}
 
 	// 仅发送一次错误事件，避免多次写入导致协议混乱（写失败时尽力通知客户端）。
 	// 事件格式遵循 Anthropic SSE 标准：{"type":"error","error":{"type":<reason>,"message":<message>}}
@@ -7705,13 +8661,31 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			// json.Marshal 不可能在已知 string-only 输入上失败，保守 fallback
 			body = []byte(fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, reason, message))
 		}
-		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
+		if _, err := fmt.Fprintf(w, "event: error\ndata: %s\n\n", body); err == nil {
+			MarkResponseCommitted(c)
+		}
 		flusher.Flush()
 	}
 
 	needModelReplace := originalModel != mappedModel
 	clientDisconnected := false // 客户端断开标志，断开后继续读取上游以获取完整usage
 	sawTerminalEvent := false
+	// 版本感知的空增量 keepalive：仅在已知有效的活动内容块上替代 ping。
+	useNoopDeltaKeepalive := keepaliveInterval > 0 && c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
+	noopDeltaKeepalive := noopDeltaKeepaliveState{index: -1}
+	// 流式续写：已推给客户端的内容不撤回，中途断开时换号让新账号接着写
+	streamCont := StreamContinuationFromContext(c)
+	streamCont.BeginAttempt()
+	interruptForContinuation := func(message string) *UpstreamFailoverError {
+		if streamCont == nil || clientDisconnected || !streamCont.Active() || !streamCont.Recoverable() {
+			return nil
+		}
+		logger.LegacyPrintf("service.gateway", "Stream interrupted mid-output (account=%d), failing over with continuation: %s", account.ID, message)
+		foErr := streamCont.NewStreamInterruptedFailover(message)
+		// 带上本次尝试已观测的用量：只进财务成本证据；续写耗尽时作为「最后一个有用量的尝试」收费。
+		attachObservedClaudeUsage(foErr, usage, originalModel, mappedModel)
+		return foErr
+	}
 	var billingPayload []byte
 	resultWithBilling := func(disconnected bool) *streamingResult {
 		return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: disconnected, billingPayload: append([]byte(nil), billingPayload...)}
@@ -7738,7 +8712,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		if eventName == "error" {
-			return nil, dataLine, nil, errors.New("have error in stream")
+			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 
 		if dataLine == "" {
@@ -7767,6 +8741,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		eventType, _ := event["type"].(string)
+		observeAnthropicResponseModel(c, []byte(dataLine)) // V03-R11 审计：只读观测，不影响转发
 		if eventName == "" {
 			eventName = eventType
 		}
@@ -7844,12 +8819,30 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		return []string{block}, string(newData), usagePatch, nil
 	}
 
+	handleIdleTimeout := func() (*streamingResult, error) {
+		if clientDisconnected {
+			return resultWithBilling(true), fmt.Errorf("stream usage incomplete after timeout")
+		}
+		logger.LegacyPrintf("service.gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
+		if s.rateLimitService != nil {
+			s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
+		}
+		if foErr := interruptForContinuation(fmt.Sprintf("upstream stream idle for %s", streamInterval)); foErr != nil {
+			return nil, foErr
+		}
+		sendErrorEvent("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval))
+		return resultWithBilling(false), fmt.Errorf("stream data interval timeout")
+	}
+
 	for {
 		select {
 		case ev, ok := <-events:
 			if !ok {
 				// 上游完成，返回结果
 				if !sawTerminalEvent {
+					if foErr := interruptForContinuation("upstream stream ended without message_stop"); foErr != nil {
+						return nil, foErr
+					}
 					return resultWithBilling(clientDisconnected), fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
 				return resultWithBilling(clientDisconnected), nil
@@ -7857,6 +8850,14 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if ev.err != nil {
 				if sawTerminalEvent {
 					return resultWithBilling(clientDisconnected), nil
+				}
+				if errors.Is(ev.err, errStreamPrefixIdleTimeout) {
+					return handleIdleTimeout()
+				}
+				if !errors.Is(ev.err, context.Canceled) && !errors.Is(ev.err, context.DeadlineExceeded) && !errors.Is(ev.err, bufio.ErrTooLong) {
+					if foErr := interruptForContinuation("upstream stream disconnected: " + sanitizeStreamError(ev.err)); foErr != nil {
+						return nil, foErr
+					}
 				}
 				// 检测 context 取消（客户端断开会导致 context 取消，进而影响上游读取）
 				if errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
@@ -7911,11 +8912,26 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					if clientDisconnected {
 						return resultWithBilling(true), nil
 					}
+					if foErr := interruptForContinuation("upstream sent error event mid-stream"); foErr != nil {
+						return nil, foErr
+					}
 					return nil, err
 				}
 				billingPayload = appendFinanceBillingPayload(billingPayload, []byte(strings.Join(outputBlocks, "")))
 
+				// 用量合并必须独立于「是否写给客户端」：续写尝试的 message_start 会被
+				// RewriteAnthropicBlock 丢弃（客户端只看到一条回复），但其中的 input/cache token
+				// 是本次上游尝试真实计量的用量，跳过会让续写成功的请求少计输入费用。
+				if data != "" && usagePatch != nil {
+					mergeSSEUsagePatch(usage, usagePatch)
+				}
 				for _, block := range outputBlocks {
+					if streamCont != nil {
+						block = streamCont.RewriteAnthropicBlock(block)
+						if block == "" {
+							continue
+						}
+					}
 					if !clientDisconnected {
 						restored := reverseToolNamesIfPresent(c, []byte(block))
 						if _, werr := fmt.Fprint(w, string(restored)); werr != nil {
@@ -7925,14 +8941,15 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						}
 						flusher.Flush()
 						lastDataAt = time.Now()
+						resetKeepaliveTimer()
+						if useNoopDeltaKeepalive {
+							noopDeltaKeepalive = noopDeltaKeepalive.afterFrames(block)
+						}
 					}
 					if data != "" {
 						if firstTokenMs == nil && data != "[DONE]" {
 							ms := int(time.Since(startTime).Milliseconds())
 							firstTokenMs = &ms
-						}
-						if usagePatch != nil {
-							mergeSSEUsagePatch(usage, usagePatch)
 						}
 					}
 				}
@@ -7946,32 +8963,36 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
-			if clientDisconnected {
-				return resultWithBilling(true), fmt.Errorf("stream usage incomplete after timeout")
-			}
-			logger.LegacyPrintf("service.gateway", "Stream data interval timeout: account=%d model=%s interval=%s", account.ID, originalModel, streamInterval)
-			// 处理流超时，可能标记账户为临时不可调度或错误状态
-			if s.rateLimitService != nil {
-				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
-			}
-			sendErrorEvent("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval))
-			return resultWithBilling(false), fmt.Errorf("stream data interval timeout")
+			return handleIdleTimeout()
 
 		case <-keepaliveCh:
 			if clientDisconnected {
 				continue
 			}
 			if time.Since(lastDataAt) < keepaliveInterval {
+				resetKeepaliveTimer()
 				continue
 			}
-			// SSE ping 事件：Anthropic 原生格式，客户端会正确处理，
-			// 同时保持连接活跃防止 Cloudflare Tunnel 等代理断开
-			if _, werr := fmt.Fprint(w, "event: ping\ndata: {\"type\": \"ping\"}\n\n"); werr != nil {
+			// 上游事件只写完整事件之间的间隙，避免在半个 SSE 事件中插入帧破坏分帧。
+			if len(pendingEventLines) > 0 {
+				resetKeepaliveTimer()
+				continue
+			}
+			// Claude Code >=2.1.193 使用当前活动 content block 的空 delta 作为保活帧；
+			// 没有已知活动块或版本较旧时保持原有 SSE ping 事件。
+			keepaliveFrame := "event: ping\ndata: {\"type\": \"ping\"}\n\n"
+			if useNoopDeltaKeepalive && noopDeltaKeepalive.active() {
+				if frame, ok := buildClaudeCodeNoopDeltaKeepalive(noopDeltaKeepalive.index, noopDeltaKeepalive.deltaType); ok {
+					keepaliveFrame = frame
+				}
+			}
+			if _, werr := fmt.Fprint(w, keepaliveFrame); werr != nil {
 				clientDisconnected = true
 				logger.LegacyPrintf("service.gateway", "Client disconnected during keepalive ping, continuing to drain upstream for billing")
 				continue
 			}
 			flusher.Flush()
+			resetKeepaliveTimer()
 		}
 	}
 
@@ -8005,6 +9026,7 @@ type sseUsagePatch struct {
 	hasCacheCreation5m       bool
 	cacheCreation1hTokens    int
 	hasCacheCreation1h       bool
+	speed                    string
 }
 
 func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePatch {
@@ -8022,6 +9044,9 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 		}
 
 		patch := &sseUsagePatch{}
+		if speed, ok := usageObj["speed"].(string); ok {
+			patch.speed = normalizeObservedAnthropicSpeed(speed)
+		}
 		patch.hasInputTokens = true
 		if v, ok := parseSSEUsageInt(usageObj["input_tokens"]); ok {
 			patch.inputTokens = v
@@ -8107,6 +9132,9 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 	}
 	if patch.hasCacheCreation1h {
 		usage.CacheCreation1hTokens = patch.cacheCreation1hTokens
+	}
+	if patch.speed != "" {
+		usage.Speed = patch.speed
 	}
 }
 
@@ -8210,6 +9238,7 @@ func (s *GatewayService) resolveCacheTTLUsageOverrideTarget(ctx context.Context,
 }
 
 func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*ClaudeUsage, []byte, error) {
+	observeUpstreamResponseHeaders(c, resp.Header) // V03-T17：记下直接上游响应头，记账时解析 upstream_request_id
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 
@@ -8217,8 +9246,12 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	if err != nil {
 		return nil, nil, err
 	}
+	observeAnthropicResponseModel(c, body) // V03-R11 审计：只读观测
 
 	// 解析usage
+	if !gjson.ValidBytes(body) {
+		return nil, nil, s.handleNonStreamingNonJSONFailover(ctx, resp, c, account, body, false)
+	}
 	var response struct {
 		Usage ClaudeUsage `json:"usage"`
 	}
@@ -8281,6 +9314,56 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	return &response.Usage, append([]byte(nil), body...), nil
 }
 
+// handleNonStreamingNonJSONFailover turns a 2xx non-streaming non-JSON response
+// into a typed 502 failover error after executing the unified upstream error
+// policy, preserving body/headers and writing nothing to the client.
+func (s *GatewayService) handleNonStreamingNonJSONFailover(
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	passthrough bool,
+) error {
+	const message = "Upstream returned an invalid non-streaming response"
+	if s.rateLimitService != nil && account != nil {
+		s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusBadGateway, resp.Header, body)
+	}
+	upstreamDetail := ""
+	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+		if maxBytes <= 0 {
+			maxBytes = 2048
+		}
+		upstreamDetail = truncateString(string(body), maxBytes)
+	}
+	var platform string
+	var accountID int64
+	var accountName string
+	if account != nil {
+		platform = account.Platform
+		accountID = account.ID
+		accountName = account.Name
+	}
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		Platform:           platform,
+		AccountID:          accountID,
+		AccountName:        accountName,
+		UpstreamStatusCode: http.StatusBadGateway,
+		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		Passthrough:        passthrough,
+		Kind:               "failover",
+		Message:            message,
+		Detail:             upstreamDetail,
+	})
+	return &UpstreamFailoverError{
+		StatusCode:             http.StatusBadGateway,
+		ResponseBody:           append([]byte(nil), body...),
+		ResponseHeaders:        resp.Header.Clone(),
+		RetryableOnSameAccount: account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(http.StatusBadGateway),
+	}
+}
+
 // replaceModelInResponseBody 替换响应体中的model字段
 // 使用 gjson/sjson 精确替换，避免全量 JSON 反序列化
 func (s *GatewayService) replaceModelInResponseBody(body []byte, fromModel, toModel string) []byte {
@@ -8314,7 +9397,6 @@ func (s *GatewayService) getUserGroupRateMultiplier(ctx context.Context, userID,
 // RecordUsageInput 记录使用量的输入参数
 type RecordUsageInput struct {
 	Result                 *ForwardResult
-	ParsedRequest          *ParsedRequest
 	APIKey                 *APIKey
 	User                   *User
 	Account                *Account
@@ -8323,6 +9405,7 @@ type RecordUsageInput struct {
 	UpstreamEndpoint       string             // 上游端点（标准化后的上游路径）
 	UserAgent              string             // 请求的 User-Agent
 	IPAddress              string             // 请求的客户端 IP 地址
+	SessionID              string             // V03-R11：客户端显式会话标识请求头，仅用于审计关联，不含粘性哈希
 	RequestPayloadHash     string             // 请求体语义哈希，用于降低 request_id 误复用时的静默误去重风险
 	ForceCacheBilling      bool               // 强制缓存计费：将 input_tokens 转为 cache_read 计费（用于粘性会话切换）
 	APIKeyService          APIKeyQuotaUpdater // 可选：用于更新API Key配额
@@ -8355,6 +9438,7 @@ type postUsageBillingParams struct {
 	Account               *Account
 	Subscription          *UserSubscription
 	RequestPayloadHash    string
+	RequestFingerprint    string // optional stable identity for an immutable durable task
 	IsSubscriptionBill    bool
 	AccountRateMultiplier float64
 	APIKeyService         APIKeyQuotaUpdater
@@ -8449,7 +9533,8 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 	//
 	// 历史背景：原 legacy path 完全跳过此累加，导致部署中如果 repo 偶然为 nil
 	// 时用户消费可绕过 platform quota，存在静默资金风险。
-	if !p.IsSubscriptionBill && p.Platform != "" && cost.ActualCost > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil {
+	if !p.IsSubscriptionBill && p.Platform != "" && cost.ActualCost > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil &&
+		!deps.billingCacheService.captureQuotaUsage(p.User.ID, p.Platform, cost.ActualCost) {
 		if err := deps.userPlatformQuotaRepo.IncrementUsageWithReset(billingCtx, p.User.ID, p.Platform, cost.ActualCost, time.Now().UTC()); err != nil {
 			userPlatformQuotaDBIncrLegacyErrorTotal.Add(1)
 			logger.LegacyPrintf("service.gateway", "ALERT: legacy incr user platform quota DB failed user=%d platform=%s cost=%f: %v", p.User.ID, p.Platform, cost.ActualCost, err)
@@ -8462,8 +9547,38 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 	// by the caller after recording the usage log.
 }
 
+// forcedUsageBillingRequestIDPrefixes 是服务端生成/绑定的结算事件 ID 命名空间。
+// 这些 ID 每次独立调用/连接一个，不能与客户端 ID 合并（V06-T33 AC95）。
+var forcedUsageBillingRequestIDPrefixes = []string{
+	"web_search:",
+	"grok-video:",
+	"grok_audio:",
+	"grok_realtime:",
+}
+
+func isForcedUsageBillingRequestID(requestID string) bool {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return false
+	}
+	for _, prefix := range forcedUsageBillingRequestIDPrefixes {
+		if strings.HasPrefix(requestID, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
+	// V06-T33 AC95/R07/R15/R17：forced 事件 ID 优先于 client/local context，
+	// 否则两个携带相同 client ID 的独立调用会被 usage_logs 的唯一键合并扣款。
+	if requestID := strings.TrimSpace(upstreamRequestID); isForcedUsageBillingRequestID(requestID) {
+		return requestID
+	}
 	if ctx != nil {
+		if forcedID, _ := ctx.Value(ctxkey.ForcedBillingRequestID).(string); isForcedUsageBillingRequestID(forcedID) {
+			return strings.TrimSpace(forcedID)
+		}
 		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
 			return "client:" + strings.TrimSpace(clientRequestID)
 		}
@@ -8504,6 +9619,7 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 		AccountID:          p.Account.ID,
 		AccountType:        p.Account.Type,
 		RequestPayloadHash: strings.TrimSpace(p.RequestPayloadHash),
+		RequestFingerprint: p.RequestFingerprint,
 	}
 	if usageLog != nil {
 		cmd.Model = usageLog.Model
@@ -8552,13 +9668,37 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 	return cmd
 }
 
+// quantizeUsageBillingUserCost 把用户侧扣费金额（CostBreakdown.ActualCost、
+// usageLog.ActualCost、usageLog.UsageListValue）量化到 UsageBillingMonetaryScale。
+//
+// usage_logs.actual_cost 是 DECIMAL(20,10)，不回写时会出现「用量页 0.000078125、
+// 余额减少 0.00007813」。TotalCost、InputCost 等分项不参与扣款，保持原值；
+// 财务成本侧（finance_cost_calculator 10 位）不受影响。
+func quantizeUsageBillingUserCost(usageLog *UsageLog, p *postUsageBillingParams) {
+	if p != nil && p.Cost != nil {
+		p.Cost.ActualCost = QuantizeUsageBillingAmount(p.Cost.ActualCost)
+	}
+	if usageLog == nil {
+		return
+	}
+	usageLog.ActualCost = QuantizeUsageBillingAmount(usageLog.ActualCost)
+	if usageLog.UsageListValue != nil {
+		rounded := usageLog.UsageListValue.Round(UsageBillingMonetaryScale)
+		usageLog.UsageListValue = &rounded
+	}
+}
+
 func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (bool, error) {
 	if p == nil || deps == nil {
 		return false, nil
 	}
 	EnsureFinalUsageUpstreamAttempt(usageLog)
 
+	// 命令先用原始金额构建：指纹由量化前金额派生（见 UsageBillingCommand.Normalize）。
 	cmd := buildUsageBillingCommand(requestID, usageLog, p)
+	// 再把用户侧扣费金额统一到 8 位刻度，让余额、Key 配额、Redis 缓存扣减、
+	// usage_logs.actual_cost 与财务销售值 usage_list_value 逐笔相等。
+	quantizeUsageBillingUserCost(usageLog, p)
 	if cmd == nil || cmd.RequestID == "" || repo == nil {
 		postUsageBilling(ctx, p, deps)
 		return true, nil
@@ -8603,7 +9743,7 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 			deps.billingCacheService.QueueUpdateSubscriptionUsage(p.User.ID, *p.APIKey.GroupID, p.Cost.ActualCost)
 		}
 	} else if p.Cost.ActualCost > 0 && p.User != nil {
-		deps.billingCacheService.QueueDeductBalance(p.User.ID, p.Cost.ActualCost)
+		syncBalanceCacheAfterDeduction(ctx, p, deps)
 	}
 
 	if p.Cost.ActualCost > 0 && p.APIKey != nil && p.APIKey.HasRateLimits() {
@@ -8617,9 +9757,12 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 	//   - Redis 同步:确保下次 preflight 立即看到最新 usage,把 TOCTOU 超支窗口
 	//     限制在并发 in-flight 请求数量内（旧实现的异步入队会让超支无限累积直到 worker 处理）
 	//   - DB 异步:在独立 goroutine 中走 detached context,失败用 ALERT log 触发 oncall 对账
-	if !p.IsSubscriptionBill && p.Platform != "" && p.Cost.ActualCost > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil {
-		deps.billingCacheService.IncrementUserPlatformQuotaUsage(p.User.ID, p.Platform, p.Cost.ActualCost)
-		dbCtx, dbCancel := detachUpstreamContext(ctx)
+	if !p.IsSubscriptionBill && p.Platform != "" && p.Cost.ActualCost > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil &&
+		!deps.billingCacheService.captureQuotaUsage(p.User.ID, p.Platform, p.Cost.ActualCost) {
+		if deps.billingCacheService != nil {
+			deps.billingCacheService.IncrementUserPlatformQuotaUsage(p.User.ID, p.Platform, p.Cost.ActualCost)
+		}
+		dbCtx, dbCancel := detachedBillingContext(ctx)
 		userID, platform, cost := p.User.ID, p.Platform, p.Cost.ActualCost
 		go func() {
 			defer func() {
@@ -8638,40 +9781,71 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 		}()
 	}
 
-	// Notification checks run async — all parameters are already captured,
-	// no dependency on the request context or upstream connection.
-	go notifyAccountQuota(p, deps, result)
+	queueAccountQuotaNotification(p, deps.balanceNotifyService, result)
 }
 
-// notifyAccountQuota sends account quota threshold notification after increment.
-// When result.QuotaState is available (from DB transaction RETURNING), it is passed directly
-// to avoid a separate DB read that may see stale or concurrently-modified data.
-func notifyAccountQuota(p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
-	defer func() {
-		if r := recover(); r != nil {
-			slog.Error("panic in notifyAccountQuota", "recover", r)
+// syncBalanceCacheAfterDeduction 把本次扣费反映到余额缓存（上游 52c123e6f）。
+// 在途预占开启时同步扣减：计费任务结束后才释放预占，必须保证此时准入读到的缓存余额
+// 已包含本次扣费，否则释放与扣减之间仍有「在途=0 且余额未扣」的窗口。本函数运行在计费
+// worker 中，不在请求热路径。同步扣减失败时退回异步队列。
+func syncBalanceCacheAfterDeduction(ctx context.Context, p *postUsageBillingParams, deps *billingDeps) {
+	if p == nil || p.Cost == nil || p.User == nil || deps == nil || deps.billingCacheService == nil {
+		return
+	}
+	if deps.billingCacheService.InflightReservationEnabled() {
+		err := deps.billingCacheService.DeductBalanceCache(ctx, p.User.ID, p.Cost.ActualCost)
+		if err == nil {
+			return
 		}
-	}()
-	if p.Cost.TotalCost <= 0 || p.Account == nil || !p.Account.IsAPIKeyOrBedrock() || deps.balanceNotifyService == nil {
+		logger.LegacyPrintf("service.gateway", "Warning: sync deduct balance cache failed for user %d, falling back to queue: %v", p.User.ID, err)
+	}
+	deps.billingCacheService.QueueDeductBalance(p.User.ID, p.Cost.ActualCost)
+}
+
+// queueAccountQuotaNotification projects request-derived values before launching
+// the detached check. A slow settings read must not retain the billing graph.
+func queueAccountQuotaNotification(p *postUsageBillingParams, notifier *BalanceNotifyService, result *UsageBillingApplyResult) {
+	defer recoverAccountQuotaNotification()
+	if snapshot, ok := prepareAccountQuotaNotification(p, notifier, result); ok {
+		go notifyAccountQuota(notifier, snapshot)
+	}
+}
+
+func prepareAccountQuotaNotification(p *postUsageBillingParams, notifier *BalanceNotifyService, result *UsageBillingApplyResult) (accountQuotaNotifySnapshot, bool) {
+	if p == nil || p.Cost == nil {
+		return accountQuotaNotifySnapshot{}, false
+	}
+	if p.Cost.TotalCost <= 0 || p.Account == nil || !p.Account.IsAPIKeyOrBedrock() || notifier == nil {
 		slog.Debug("notifyAccountQuota: skipped",
 			"total_cost", p.Cost.TotalCost,
 			"account_nil", p.Account == nil,
 			"is_apikey_or_bedrock", p.Account != nil && p.Account.IsAPIKeyOrBedrock(),
-			"service_nil", deps.balanceNotifyService == nil,
+			"service_nil", notifier == nil,
 		)
-		return
+		return accountQuotaNotifySnapshot{}, false
 	}
 	accountCost := p.Cost.TotalCost * p.AccountRateMultiplier
 	var quotaState *AccountQuotaState
 	if result != nil {
 		quotaState = result.QuotaState
 	}
-	slog.Debug("notifyAccountQuota: calling CheckAccountQuotaAfterIncrement",
-		"account_id", p.Account.ID,
-		"account_cost", accountCost,
-		"has_quota_state", quotaState != nil,
+	return snapshotAccountQuotaNotify(p.Account, accountCost, quotaState), true
+}
+
+func notifyAccountQuota(notifier *BalanceNotifyService, snapshot accountQuotaNotifySnapshot) {
+	defer recoverAccountQuotaNotification()
+	slog.Debug("notifyAccountQuota: calling quota notification check",
+		"account_id", snapshot.identity.id,
+		"account_cost", snapshot.cost,
+		"has_quota_state", !snapshot.useFresh,
 	)
-	deps.balanceNotifyService.CheckAccountQuotaAfterIncrement(context.Background(), p.Account, accountCost, quotaState)
+	notifier.checkAccountQuotaNotification(context.Background(), snapshot, notifier.asyncSendQuotaAlert)
+}
+
+func recoverAccountQuotaNotification() {
+	if r := recover(); r != nil {
+		slog.Error("panic in notifyAccountQuota", "recover", r)
+	}
 }
 
 func detachedBillingContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -8683,20 +9857,111 @@ func detachedBillingContext(ctx context.Context) (context.Context, context.Cance
 }
 
 func detachStreamUpstreamContext(ctx context.Context, stream bool) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		return context.Background(), func() {}
-	}
 	if !stream {
+		if ctx == nil {
+			return context.Background(), func() {}
+		}
 		return ctx, func() {}
 	}
-	return context.WithoutCancel(ctx), func() {}
+	return detachUpstreamContext(ctx)
 }
 
 func detachUpstreamContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return detachUpstreamContextWithTimeout(ctx, detachedUpstreamMaxLifetime)
+}
+
+type detachedUpstreamLifecycle struct {
+	mu               sync.Mutex
+	cancel           context.CancelFunc
+	stopParentCancel func() bool
+	responseStarted  bool
+}
+
+type detachedUpstreamLifecycleKey struct{}
+
+func detachUpstreamContextWithTimeout(ctx context.Context, maxLifetime time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
-		return context.Background(), func() {}
+		ctx = context.Background()
 	}
-	return context.WithoutCancel(ctx), func() {}
+	if maxLifetime <= 0 {
+		maxLifetime = detachedUpstreamMaxLifetime
+	}
+
+	detachedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxLifetime)
+	lifecycle := &detachedUpstreamLifecycle{cancel: cancel}
+	if ctx.Err() != nil {
+		// Before output, a canceled parent (including a request timeout or a
+		// deadline exceeded) must prevent the caller from opening a new
+		// billable upstream request. Propagate synchronously: AfterFunc on an
+		// already-canceled parent is invoked asynchronously and can lose the
+		// race against a fast transport that already started. Once response
+		// bytes have arrived, cancelBeforeResponse deliberately does nothing.
+		cancel()
+	} else {
+		lifecycle.stopParentCancel = context.AfterFunc(ctx, lifecycle.cancelBeforeResponse)
+	}
+
+	trace := &httptrace.ClientTrace{
+		GotFirstResponseByte: lifecycle.markResponseStarted,
+	}
+	detachedCtx = httptrace.WithClientTrace(detachedCtx, trace)
+	detachedCtx = context.WithValue(detachedCtx, detachedUpstreamLifecycleKey{}, lifecycle)
+
+	// Existing call sites invoke the returned function immediately after request
+	// construction. The HTTP upstream owns final cleanup after it adopts the
+	// context; request-context cancellation covers construction failures.
+	return detachedCtx, func() {}
+}
+
+func (l *detachedUpstreamLifecycle) markResponseStarted() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.responseStarted {
+		return
+	}
+	l.responseStarted = true
+	if l.stopParentCancel != nil {
+		l.stopParentCancel()
+	}
+}
+
+// cancelBeforeResponse serializes an already-canceled client's AfterFunc with
+// a synchronous test transport's GotFirstResponseByte notification. A real
+// network response has the same requirement: once response processing starts,
+// draining must remain bounded by the upstream lifetime rather than a late
+// callback canceling the context.
+func (l *detachedUpstreamLifecycle) cancelBeforeResponse() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.responseStarted {
+		return
+	}
+	l.cancel()
+}
+
+func (l *detachedUpstreamLifecycle) release() {
+	if l == nil {
+		return
+	}
+	l.markResponseStarted()
+	l.cancel()
+}
+
+// ReleaseDetachedUpstreamContext releases the bounded lifecycle attached by
+// detachUpstreamContext. HTTP upstream implementations call it when the
+// response body closes or the request fails before a response is available.
+func ReleaseDetachedUpstreamContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	lifecycle, _ := ctx.Value(detachedUpstreamLifecycleKey{}).(*detachedUpstreamLifecycle)
+	lifecycle.release()
 }
 
 // billingDeps 扣费逻辑依赖的服务（由各 gateway service 提供）
@@ -8733,10 +9998,17 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 	if writer, ok := repo.(usageLogBestEffortWriter); ok {
 		if err := writer.CreateBestEffort(usageCtx, usageLog); err != nil {
 			logger.LegacyPrintf(logKey, "Create usage log failed: %v", err)
-			if IsUsageLogCreateDropped(err) {
-				return
+			// 计费已在此前完成，日志必须落库：dropped（批处理队列超时）同样走同步兜底，
+			// 否则会出现“已扣费但无 usage_log”的对账缺口。
+			// 重复写入由 usage_logs 的 ON CONFLICT (request_id, api_key_id) DO NOTHING 防护。
+			fallbackCtx := usageCtx
+			if usageCtx.Err() != nil {
+				// usageCtx 已耗尽（best-effort 入队阻塞到期限）：换新的 detached 窗口，避免兜底必然失败。
+				var fallbackCancel context.CancelFunc
+				fallbackCtx, fallbackCancel = detachedBillingContext(context.Background())
+				defer fallbackCancel()
 			}
-			if _, syncErr := repo.Create(usageCtx, usageLog); syncErr != nil {
+			if _, syncErr := repo.Create(fallbackCtx, usageLog); syncErr != nil {
 				logger.LegacyPrintf(logKey, "Create usage log sync fallback failed: %v", syncErr)
 			}
 		}
@@ -8748,7 +10020,7 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 	}
 }
 
-// recordUsageOpts 内部选项，参数化 RecordUsage 与 RecordUsageWithLongContext 的差异点。
+// recordUsageOpts 内部选项。长上下文阶梯已由目录数据驱动（V03-T11），不再在这里参数化。
 type recordUsageOpts struct {
 	// Claude Max 策略所需的 ParsedRequest（可选，仅 Claude 路径传入）
 	ParsedRequest *ParsedRequest
@@ -8756,10 +10028,6 @@ type recordUsageOpts struct {
 	// EnableClaudePath 启用 Claude 路径特有逻辑：
 	// - Claude Max 缓存计费策略
 	EnableClaudePath bool
-
-	// 长上下文计费（仅 Gemini 路径需要）
-	LongContextThreshold  int
-	LongContextMultiplier float64
 }
 
 // RecordUsage 记录使用量并扣费（或更新订阅用量）
@@ -8777,6 +10045,7 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		UpstreamEndpoint:       input.UpstreamEndpoint,
 		UserAgent:              input.UserAgent,
 		IPAddress:              input.IPAddress,
+		SessionID:              input.SessionID,
 		RequestPayloadHash:     input.RequestPayloadHash,
 		ForceCacheBilling:      input.ForceCacheBilling,
 		APIKeyService:          input.APIKeyService,
@@ -8789,58 +10058,7 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 	})
 }
 
-// RecordUsageLongContextInput 记录使用量的输入参数（支持长上下文双倍计费）
-type RecordUsageLongContextInput struct {
-	Result                 *ForwardResult
-	APIKey                 *APIKey
-	User                   *User
-	Account                *Account
-	Subscription           *UserSubscription  // 可选：订阅信息
-	InboundEndpoint        string             // 入站端点（客户端请求路径）
-	UpstreamEndpoint       string             // 上游端点（标准化后的上游路径）
-	UserAgent              string             // 请求的 User-Agent
-	IPAddress              string             // 请求的客户端 IP 地址
-	RequestPayloadHash     string             // 请求体语义哈希，用于降低 request_id 误复用时的静默误去重风险
-	LongContextThreshold   int                // 长上下文阈值（如 200000）
-	LongContextMultiplier  float64            // 超出阈值部分的倍率（如 2.0）
-	ForceCacheBilling      bool               // 强制缓存计费：将 input_tokens 转为 cache_read 计费（用于粘性会话切换）
-	APIKeyService          APIKeyQuotaUpdater // API Key 配额服务（可选）
-	QuotaPlatform          string             // user×platform 配额计量平台：handler 在请求 ctx 内经 QuotaPlatform() 算定后传入（后扣运行在 worker 池 background ctx 上，取不到 ForcePlatform）
-	UpstreamCostMultiplier *decimal.Decimal   // 账号选中时的上游采购倍率快照
-	UpstreamAttempts       []UsageUpstreamAttempt
-
-	ChannelUsageFields // 渠道映射信息（由 handler 在 Forward 前解析）
-}
-
-// RecordUsageWithLongContext 记录使用量并扣费，支持长上下文双倍计费（用于 Gemini）
-func (s *GatewayService) RecordUsageWithLongContext(ctx context.Context, input *RecordUsageLongContextInput) error {
-	if input != nil && input.User != nil && strings.EqualFold(strings.TrimSpace(input.User.Role), RoleAdmin) {
-		ctx = WithTrustedFinanceExclusion(ctx, "admin_api_usage")
-	}
-	return s.recordUsageCore(ctx, &recordUsageCoreInput{
-		Result:                 input.Result,
-		APIKey:                 input.APIKey,
-		User:                   input.User,
-		Account:                input.Account,
-		Subscription:           input.Subscription,
-		InboundEndpoint:        input.InboundEndpoint,
-		UpstreamEndpoint:       input.UpstreamEndpoint,
-		UserAgent:              input.UserAgent,
-		IPAddress:              input.IPAddress,
-		RequestPayloadHash:     input.RequestPayloadHash,
-		ForceCacheBilling:      input.ForceCacheBilling,
-		APIKeyService:          input.APIKeyService,
-		QuotaPlatform:          input.QuotaPlatform,
-		UpstreamCostMultiplier: input.UpstreamCostMultiplier,
-		UpstreamAttempts:       input.UpstreamAttempts,
-		ChannelUsageFields:     input.ChannelUsageFields,
-	}, &recordUsageOpts{
-		LongContextThreshold:  input.LongContextThreshold,
-		LongContextMultiplier: input.LongContextMultiplier,
-	})
-}
-
-// recordUsageCoreInput 是 recordUsageCore 的公共输入字段，从两种输入结构体中提取。
+// recordUsageCoreInput 是 recordUsageCore 的公共输入字段。
 type recordUsageCoreInput struct {
 	Result                 *ForwardResult
 	APIKey                 *APIKey
@@ -8851,6 +10069,7 @@ type recordUsageCoreInput struct {
 	UpstreamEndpoint       string
 	UserAgent              string
 	IPAddress              string
+	SessionID              string
 	RequestPayloadHash     string
 	ForceCacheBilling      bool
 	APIKeyService          APIKeyQuotaUpdater
@@ -8860,10 +10079,8 @@ type recordUsageCoreInput struct {
 	ChannelUsageFields
 }
 
-// recordUsageCore 是 RecordUsage 和 RecordUsageWithLongContext 的统一实现。
-// opts 中的字段控制两者之间的差异行为：
-// - ParsedRequest != nil → 启用 Claude Max 缓存计费策略
-// - LongContextThreshold > 0 → Token 计费回退走 CalculateCostWithLongContext
+// recordUsageCore 是 RecordUsage 的实现。
+// opts.ParsedRequest != nil → 启用 Claude Max 缓存计费策略。
 func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsageCoreInput, opts *recordUsageOpts) error {
 	result := input.Result
 	apiKey := input.APIKey
@@ -8871,6 +10088,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	account := input.Account
 	subscription := input.Subscription
 	ApplyForwardImageBillingResolution(result)
+	logServiceTierBillingDowngrade("service.gateway", account, result.RequestID, ApplyForwardServiceTierBillingResolution(result))
 
 	// 强制缓存计费：将 input_tokens 转为 cache_read_input_tokens
 	// 用于粘性会话切换时的特殊计费处理
@@ -8949,6 +10167,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		intSnapshotValue(usageLog.VideoDurationSeconds),
 		cost,
 		decimal.NewFromFloat(usageLog.RateMultiplier),
+		s.settingService,
 	)
 	if pricingErr != nil {
 		logger.L().With(zap.String("component", "service.gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(pricingErr))
@@ -8971,11 +10190,13 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
 			// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
 			UsageTokens{
-				InputTokens:         result.Usage.InputTokens,
-				OutputTokens:        result.Usage.OutputTokens,
-				CacheCreationTokens: result.Usage.CacheCreationInputTokens,
-				CacheReadTokens:     result.Usage.CacheReadInputTokens,
-				ImageOutputTokens:   result.Usage.ImageOutputTokens,
+				InputTokens:           result.Usage.InputTokens,
+				OutputTokens:          result.Usage.OutputTokens,
+				CacheCreationTokens:   result.Usage.CacheCreationInputTokens,
+				CacheReadTokens:       result.Usage.CacheReadInputTokens,
+				CacheCreation5mTokens: result.Usage.CacheCreation5mTokens,
+				CacheCreation1hTokens: result.Usage.CacheCreation1hTokens,
+				ImageOutputTokens:     result.Usage.ImageOutputTokens,
 			},
 			cost.TotalCost,
 		)
@@ -9010,6 +10231,8 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	}, s.billingDeps(), s.usageBillingRepo)
 
 	if billingErr != nil {
+		usageLog.ActualCost = 0
+		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 		return billingErr
 	}
 	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
@@ -9038,12 +10261,19 @@ func (s *GatewayService) calculateRecordUsageCost(
 
 // resolveChannelPricing 检查指定模型是否存在渠道级别定价。
 // 返回非 nil 的 ResolvedPricing 表示有渠道定价，nil 表示走默认定价路径。
-func (s *GatewayService) resolveChannelPricing(ctx context.Context, billingModel string, apiKey *APIKey) *ResolvedPricing {
+func (s *GatewayService) resolveChannelPricing(ctx context.Context, billingModel string, apiKey *APIKey, serviceTiers ...string) *ResolvedPricing {
+	if s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
+		return nil
+	}
 	if s.resolver == nil || apiKey.Group == nil {
 		return nil
 	}
 	gid := apiKey.Group.ID
-	resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid})
+	tier := ""
+	if len(serviceTiers) > 0 {
+		tier = serviceTiers[0]
+	}
+	resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid, ServiceTier: tier})
 	if resolved.Source == PricingSourceChannel {
 		return resolved
 	}
@@ -9095,7 +10325,8 @@ func (s *GatewayService) calculateImageCost(
 	return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
 }
 
-// calculateTokenCost 计算 Token 计费：根据 opts 决定走普通/长上下文/渠道统一计费。
+// calculateTokenCost 计算 Token 计费：渠道定价走统一计费，否则走目录价。目录长上下文
+// 阶梯（*_above_XXXk_tokens）按整请求计价，受分组「长上下文定价」开关控制。
 func (s *GatewayService) calculateTokenCost(
 	ctx context.Context,
 	result *ForwardResult,
@@ -9104,6 +10335,22 @@ func (s *GatewayService) calculateTokenCost(
 	multiplier float64,
 	opts *recordUsageOpts,
 ) *CostBreakdown {
+	cost, err := s.calculateTokenCostE(ctx, result, apiKey, billingModel, multiplier)
+	if err != nil {
+		logger.LegacyPrintf("service.gateway", "Calculate cost failed: %v", err)
+		return &CostBreakdown{ActualCost: 0}
+	}
+	return cost
+}
+
+// calculateTokenCostE 是 calculateTokenCost 的计算部分，定价失败时返回错误（在途预占估算据此判断无法定价）。
+func (s *GatewayService) calculateTokenCostE(
+	ctx context.Context,
+	result *ForwardResult,
+	apiKey *APIKey,
+	billingModel string,
+	multiplier float64,
+) (*CostBreakdown, error) {
 	tokens := UsageTokens{
 		InputTokens:           result.Usage.InputTokens,
 		OutputTokens:          result.Usage.OutputTokens,
@@ -9116,10 +10363,16 @@ func (s *GatewayService) calculateTokenCost(
 
 	var cost *CostBreakdown
 	var err error
+	serviceTier := optionalStringValue(result.ServiceTier)
 
 	// 优先尝试渠道定价 → CalculateCostUnified
-	if resolved := s.resolveChannelPricing(ctx, billingModel, apiKey); resolved != nil {
+	if resolved := s.resolveChannelPricing(ctx, billingModel, apiKey, serviceTier); resolved != nil {
 		gid := apiKey.Group.ID
+		costTier := serviceTier
+		if resolved.ExplicitServiceTier {
+			// 渠道显式 Fast/Flex 倍率已乘进 resolved 价格，不再叠加默认档位倍率。
+			costTier = ""
+		}
 		cost, err = s.billingService.CalculateCostUnified(CostInput{
 			Ctx:            ctx,
 			Model:          billingModel,
@@ -9127,23 +10380,17 @@ func (s *GatewayService) calculateTokenCost(
 			Tokens:         tokens,
 			RequestCount:   1,
 			RateMultiplier: multiplier,
+			ServiceTier:    costTier,
 			Resolver:       s.resolver,
 			Resolved:       resolved,
 		})
-	} else if opts.LongContextThreshold > 0 {
-		// 长上下文双倍计费（如 Gemini 200K 阈值）
-		cost, err = s.billingService.CalculateCostWithLongContext(
-			billingModel, tokens, multiplier,
-			opts.LongContextThreshold, opts.LongContextMultiplier,
-		)
 	} else {
-		cost, err = s.billingService.CalculateCost(billingModel, tokens, multiplier)
+		cost, err = s.billingService.CalculateCostForGroup(billingModel, tokens, multiplier, serviceTier, apiKey.Group)
 	}
 	if err != nil {
-		logger.LegacyPrintf("service.gateway", "Calculate cost failed: %v", err)
-		return &CostBreakdown{ActualCost: 0}
+		return nil, err
 	}
-	return cost
+	return cost, nil
 }
 
 // buildRecordUsageLog 构建使用日志并设置计费模式。
@@ -9178,6 +10425,7 @@ func (s *GatewayService) buildRecordUsageLog(
 		Model:                  result.Model,
 		RequestedModel:         requestedModel,
 		UpstreamModel:          optionalNonEqualStringPtr(result.UpstreamModel, result.Model),
+		ServiceTier:            result.ServiceTier,
 		ReasoningEffort:        result.ReasoningEffort,
 		InboundEndpoint:        optionalTrimmedStringPtr(input.InboundEndpoint),
 		UpstreamEndpoint:       optionalTrimmedStringPtr(input.UpstreamEndpoint),
@@ -9213,6 +10461,15 @@ func (s *GatewayService) buildRecordUsageLog(
 		SubscriptionID:         optionalSubscriptionID(subscription),
 		CreatedAt:              time.Now(),
 	}
+	// V03-R11 用量审计字段：只读写入，不参与任何金额计算。
+	usageLog.UsageAuditFields = buildUsageAuditFields(
+		upstreamSentModel(result.Model, result.UpstreamModel),
+		result.UpstreamResponseModel,
+		input.SessionID,
+		result.RequestedReasoningEffort,
+		result.ReasoningEffort,
+	)
+	usageLog.UpstreamRequestID = usageUpstreamRequestIDPtr(account, result.UpstreamHeaders, false)
 	if reason, excluded := trustedFinanceExclusionFromContext(ctx); excluded {
 		usageLog.FinanceExcluded = true
 		usageLog.FinanceExclusionReason = reason
@@ -9229,6 +10486,7 @@ func (s *GatewayService) buildRecordUsageLog(
 	}
 	if cost != nil {
 		usageLog.InputCost = cost.InputCost
+		usageLog.ImageInputCost = cost.ImageInputCost
 		usageLog.OutputCost = cost.OutputCost
 		usageLog.ImageOutputCost = cost.ImageOutputCost
 		usageLog.CacheCreationCost = cost.CacheCreationCost
@@ -9379,9 +10637,10 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return fmt.Errorf("parse request: empty request")
 	}
+	defer parsed.ReleaseParsedObjectGraph()
 
 	if account != nil && account.IsAnthropicAPIKeyPassthroughEnabled() {
-		passthroughBody := parsed.Body
+		passthroughBody := append([]byte(nil), parsed.Body...)
 		if reqModel := parsed.Model; reqModel != "" {
 			if mappedModel := account.GetMappedModel(reqModel); mappedModel != reqModel {
 				passthroughBody = s.replaceModelInBody(passthroughBody, mappedModel)
@@ -9407,8 +10666,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCodeCT
 
 	if shouldMimicClaudeCode {
-		normalizeOpts := claudeOAuthNormalizeOptions{stripSystemCacheControl: true}
-		body, reqModel = normalizeClaudeOAuthRequestBody(body, reqModel, normalizeOpts)
+		body, reqModel = normalizeClaudeOAuthRequestBody(body, reqModel, claudeOAuthNormalizeOptions{})
 
 		body = s.rewriteMessageCacheControlIfEnabled(ctx, body)
 		if rw := buildToolNameRewriteFromBody(body); rw != nil {
@@ -9416,6 +10674,10 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		} else {
 			body = applyToolsLastCacheBreakpoint(body)
 		}
+
+		// 4 块上限兜底：不再剥离客户端 system 断点后，「客户端 system + 客户端
+		// messages + 上面刚注入的 tools[-1]」可以直接顶到 5 块，上游对超限是 400。
+		body = enforceCacheControlLimit(body)
 	}
 
 	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
@@ -9495,10 +10757,10 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	}
 
 	// 检测 thinking block 签名错误（400）并重试一次（过滤 thinking blocks）
-	if resp.StatusCode == 400 && s.shouldRectifySignatureError(ctx, account, respBody) {
+	if resp.StatusCode == 400 && s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
 		logger.LegacyPrintf("service.gateway", "Account %d: detected thinking block signature error on count_tokens, retrying with filtered thinking blocks", account.ID)
 
-		filteredBody := FilterThinkingBlocksForRetry(body)
+		filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
 		retryReq, buildErr := s.buildCountTokensRequest(ctx, c, account, filteredBody, token, tokenType, reqModel, shouldMimicClaudeCode)
 		if buildErr == nil {
 			retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -9687,6 +10949,7 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	body []byte,
 	token string,
 ) (*http.Request, error) {
+	body = stripDeferredToolCacheControl(body)
 	targetURL := claudeAPICountTokensURL
 	baseURL := account.GetBaseURL()
 	if baseURL != "" {
@@ -9695,6 +10958,16 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 			return nil, err
 		}
 		targetURL = validatedURL + "/v1/messages/count_tokens?beta=true"
+	}
+	body = sanitizeCountTokensRequestBody(body)
+	finalBeta := ""
+	if c != nil && c.Request != nil {
+		if clientBeta := getHeaderRaw(c.Request.Header, "anthropic-beta"); clientBeta != "" {
+			finalBeta = stripBetaTokensWithSet(clientBeta, mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, "")))
+		}
+	}
+	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBeta); changed {
+		body = sanitized
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
@@ -9719,6 +10992,10 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	req.Header.Del("x-api-key")
 	req.Header.Del("x-goog-api-key")
 	req.Header.Del("cookie")
+	req.Header.Del("anthropic-beta")
+	if finalBeta != "" {
+		setHeaderRaw(req.Header, "anthropic-beta", finalBeta)
+	}
 	req.Header.Set("x-api-key", token)
 
 	if req.Header.Get("content-type") == "" {
@@ -9733,6 +11010,7 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 
 // buildCountTokensRequest 构建 count_tokens 上游请求
 func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, mimicClaudeCode bool) (*http.Request, error) {
+	body = stripDeferredToolCacheControl(body)
 	// 确定目标 URL
 	targetURL := claudeAPICountTokensURL
 	if account.Type == AccountTypeAPIKey {
@@ -9763,9 +11041,9 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 
 	// OAuth 账号：应用统一指纹和重写 userID（受设置开关控制）
 	// 如果启用了会话ID伪装，会在重写后替换 session 部分为固定值
-	ctEnableFP, ctEnableMPT, ctEnableCCH := true, false, false
+	ctEnableFP, ctEnableMPT := true, false
 	if s.settingService != nil {
-		ctEnableFP, ctEnableMPT, ctEnableCCH = s.settingService.GetGatewayForwardingSettings(ctx)
+		ctEnableFP, ctEnableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
 	var ctFingerprint *Fingerprint
 	if account.IsOAuth() && s.identityService != nil {
@@ -9783,13 +11061,26 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		}
 	}
 
-	// 同步 billing header cc_version 与实际发送的 User-Agent 版本
-	if ctFingerprint != nil && ctEnableFP {
-		body = syncBillingHeaderVersion(body, ctFingerprint.UserAgent)
+	// Disabled fingerprint unification does not disable forced mimicry headers.
+	var billingFingerprint *Fingerprint
+	if ctEnableFP {
+		billingFingerprint = ctFingerprint
 	}
-	if ctEnableCCH {
-		body = signBillingHeaderCCH(body)
+	// 一致性铁律：同一次请求内只取一次 mimic UA，billing cc_version 与出站
+	// User-Agent 头共用这一个字符串（同 buildUpstreamRequest）。
+	ctMimicUserAgent := claude.DefaultUserAgent()
+	if billingUA := effectiveBillingUserAgent(ctMimicUserAgent, tokenType, mimicClaudeCode, billingFingerprint); billingUA != "" {
+		body = syncBillingHeaderVersion(body, billingUA)
 	}
+	// 最终 beta 必须在 body 清理之前确定，且清理发生在创建出站请求之前。
+	ctEffectiveDropSet := mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, modelID))
+	finalBetaHeader, finalBetaShouldSet := s.computeFinalCountTokensAnthropicBeta(
+		tokenType, mimicClaudeCode, modelID, clientHeaders, body, ctEffectiveDropSet,
+	)
+	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
+		body = sanitized
+	}
+	body = sanitizeCountTokensRequestBody(body)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -9830,41 +11121,13 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		applyClaudeOAuthHeaderDefaults(req)
 	}
 
-	// Build effective drop set for count_tokens: merge static defaults with dynamic beta policy filter rules
-	ctEffectiveDropSet := mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, modelID))
-
-	// OAuth 账号：处理 anthropic-beta header
-	if tokenType == "oauth" {
-		if mimicClaudeCode {
-			applyClaudeCodeMimicHeaders(req, false)
-
-			incomingBeta := getHeaderRaw(req.Header, "anthropic-beta")
-			requiredBetas := append(claude.FullClaudeCodeMimicryBetas(), claude.BetaTokenCounting)
-			setHeaderRaw(req.Header, "anthropic-beta", mergeAnthropicBetaDropping(requiredBetas, incomingBeta, ctEffectiveDropSet))
-		} else {
-			clientBetaHeader := getHeaderRaw(req.Header, "anthropic-beta")
-			if clientBetaHeader == "" {
-				setHeaderRaw(req.Header, "anthropic-beta", claude.CountTokensBetaHeader)
-			} else {
-				beta := s.getBetaHeader(modelID, clientBetaHeader)
-				if !strings.Contains(beta, claude.BetaTokenCounting) {
-					beta = beta + "," + claude.BetaTokenCounting
-				}
-				setHeaderRaw(req.Header, "anthropic-beta", stripBetaTokensWithSet(beta, ctEffectiveDropSet))
-			}
-		}
-	} else {
-		// API-key accounts: apply beta policy filter to strip controlled tokens
-		if existingBeta := getHeaderRaw(req.Header, "anthropic-beta"); existingBeta != "" {
-			setHeaderRaw(req.Header, "anthropic-beta", stripBetaTokensWithSet(existingBeta, ctEffectiveDropSet))
-		} else if s.cfg != nil && s.cfg.Gateway.InjectBetaForAPIKey {
-			// API-key：与 messages 同步的按需 beta 注入（默认关闭）
-			if requestNeedsBetaFeatures(body) {
-				if beta := defaultAPIKeyBetaHeader(body); beta != "" {
-					setHeaderRaw(req.Header, "anthropic-beta", beta)
-				}
-			}
-		}
+	// OAuth mimicry 强制使用 CLI 指纹 headers；beta 使用预先计算的最终值。
+	if tokenType == "oauth" && mimicClaudeCode {
+		applyClaudeCodeMimicHeaders(req, false, ctMimicUserAgent)
+	}
+	req.Header.Del("anthropic-beta")
+	if finalBetaShouldSet {
+		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
 	}
 
 	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
@@ -9884,6 +11147,28 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	}
 
 	return req, nil
+}
+
+// sanitizeCountTokensRequestBody 删除 count_tokens 端点不接受的生成参数。
+// count_tokens 只接受输入类字段；包括 max_tokens 在内的生成控制均不转发。
+func sanitizeCountTokensRequestBody(body []byte) []byte {
+	out := body
+	for _, path := range []string{
+		"max_tokens",
+		"temperature",
+		"top_p",
+		"top_k",
+		"stream",
+		"stop_sequences",
+		"stop",
+	} {
+		if gjson.GetBytes(out, path).Exists() {
+			if next, ok := deleteJSONPathBytes(out, path); ok {
+				out = next
+			}
+		}
+	}
+	return out
 }
 
 // countTokensError 返回 count_tokens 错误响应
@@ -9931,6 +11216,27 @@ func (s *GatewayService) validateUpstreamBaseURL(raw string) (string, error) {
 
 // GetAvailableModels returns the list of models available for a group
 // It aggregates model_mapping keys from all schedulable accounts in the group
+// HasSchedulableOAuthAccount reports whether a schedulable OAuth account of the
+// given platform serves the group (or any group when groupID is nil).
+func (s *GatewayService) HasSchedulableOAuthAccount(ctx context.Context, groupID *int64, platform string) bool {
+	var accounts []Account
+	var err error
+	if groupID != nil {
+		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, *groupID)
+	} else {
+		accounts, err = s.accountRepo.ListSchedulable(ctx)
+	}
+	if err != nil {
+		return false
+	}
+	for i := range accounts {
+		if accounts[i].Platform == platform && accounts[i].Type == AccountTypeOAuth {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
 	cacheKey := modelsListCacheKey(groupID, platform)
 	if s.modelsListCache != nil {
@@ -9967,11 +11273,19 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		accounts = filtered
 	}
 
-	// Collect unique models from all accounts
+	// Collect unique models from all accounts. A passthrough account accepts
+	// models without applying its stored mapping, so that mapping is not a
+	// source of public model IDs.
 	modelSet := make(map[string]struct{})
 	hasAnyMapping := false
+	openAIPassthrough := false
 
-	for _, acc := range accounts {
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.IsOpenAIPassthroughEnabled() {
+			openAIPassthrough = true
+			continue
+		}
 		mapping := acc.GetModelMapping()
 		if len(mapping) > 0 {
 			hasAnyMapping = true
@@ -9981,6 +11295,21 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		}
 	}
 
+	// A selected OpenAI group with a passthrough account uses the default
+	// catalog, even if another account has a mapping. For a cross-platform
+	// listing, keep mappings from the other accounts.
+	if platform == PlatformOpenAI && openAIPassthrough {
+		hasAnyMapping = false
+	}
+	// OpenAI 分组没有任何映射时，回落的默认列表也要去掉对本组已退役的模型（V02-T18，
+	// 上游 26aab6dc0）。过滤结果和默认列表不同才返回，空切片表示「过滤后为空」，调用方
+	// 不能再回落默认列表。这条结果不进缓存（cloneStringSlice 会把空切片变成 nil）。
+	if !hasAnyMapping && platform == PlatformOpenAI {
+		models := filterRetiredOpenAIModelIDs(accounts, openai.DefaultModelIDs())
+		if len(models) != len(openai.DefaultModels) {
+			return models
+		}
+	}
 	// If no account has model_mapping, return nil (use default)
 	if !hasAnyMapping {
 		if s.modelsListCache != nil {
@@ -9996,6 +11325,14 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		models = append(models, model)
 	}
 	sort.Strings(models)
+
+	if platform == PlatformOpenAI {
+		models = filterRetiredOpenAIModelIDs(accounts, models)
+		// nil 对调用方表示「用默认列表」；过滤后为空必须保持权威，不能复活退役的默认模型。
+		if len(models) == 0 {
+			return models
+		}
+	}
 
 	if s.modelsListCache != nil {
 		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
@@ -10067,19 +11404,19 @@ func (s *GatewayService) initDebugGatewayBodyFile(path string) {
 	}
 
 	// 如果 path 指向一个已存在的目录，自动追加默认文件名
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
+	if info, err := os.Stat(path); err == nil && info.IsDir() { //nolint:gosec // G703: path comes from the operator-set SUB2API_DEBUG_GATEWAY_BODY env var, a debug-only opt-in, never from request data
 		path = filepath.Join(path, debugGatewayBodyDefaultFilename)
 	}
 
 	// 确保父目录存在
 	if dir := filepath.Dir(path); dir != "." {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := os.MkdirAll(dir, 0755); err != nil { //nolint:gosec // G703: path comes from the operator-set SUB2API_DEBUG_GATEWAY_BODY env var, a debug-only opt-in, never from request data
 			slog.Error("failed to create gateway debug log directory", "dir", dir, "error", err)
 			return
 		}
 	}
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644) //nolint:gosec // G703: path comes from the operator-set SUB2API_DEBUG_GATEWAY_BODY env var, a debug-only opt-in, never from request data
 	if err != nil {
 		slog.Error("failed to open gateway debug log file", "path", path, "error", err)
 		return

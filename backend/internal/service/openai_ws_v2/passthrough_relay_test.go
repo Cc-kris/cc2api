@@ -35,6 +35,13 @@ type closeSpyFrameConn struct {
 	closeCalls atomic.Int32
 }
 
+// eofReplacementFrameConn 把底层 EOF 替换为指定的错误，用来模拟上游
+// 以特定关闭码（例如 1000 正常关闭）结束连接。
+type eofReplacementFrameConn struct {
+	FrameConn
+	err error
+}
+
 func newPassthroughTestFrameConn(frames []passthroughTestFrame, autoClose bool) *passthroughTestFrameConn {
 	c := &passthroughTestFrameConn{
 		readCh: make(chan passthroughTestFrame, len(frames)+1),
@@ -47,6 +54,14 @@ func newPassthroughTestFrameConn(frames []passthroughTestFrame, autoClose bool) 
 		close(c.readCh)
 	}
 	return c
+}
+
+func (c *eofReplacementFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
+	msgType, payload, err := c.FrameConn.ReadFrame(ctx)
+	if errors.Is(err, io.EOF) {
+		return msgType, payload, c.err
+	}
+	return msgType, payload, err
 }
 
 func (c *passthroughTestFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
@@ -167,7 +182,7 @@ func TestRelay_BasicRelayAndUsage(t *testing.T) {
 	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{
 		{
 			msgType: coderws.MessageText,
-			payload: []byte(`{"type":"response.completed","response":{"id":"resp_123","usage":{"input_tokens":7,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`),
+			payload: []byte(`{"type":"response.completed","response":{"id":"resp_123","usage":{"input_tokens":7,"output_tokens":3,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}}}`),
 		},
 	}, true)
 
@@ -183,6 +198,7 @@ func TestRelay_BasicRelayAndUsage(t *testing.T) {
 	require.Equal(t, 7, result.Usage.InputTokens)
 	require.Equal(t, 3, result.Usage.OutputTokens)
 	require.Equal(t, 2, result.Usage.CacheReadInputTokens)
+	require.Equal(t, 4, result.Usage.CacheCreationInputTokens)
 	require.NotNil(t, result.FirstTokenMs)
 	require.Equal(t, int64(1), result.ClientToUpstreamFrames)
 	require.Equal(t, int64(1), result.UpstreamToClientFrames)
@@ -196,7 +212,7 @@ func TestRelay_BasicRelayAndUsage(t *testing.T) {
 	clientWrites := clientConn.Writes()
 	require.Len(t, clientWrites, 1)
 	require.Equal(t, coderws.MessageText, clientWrites[0].msgType)
-	require.JSONEq(t, `{"type":"response.completed","response":{"id":"resp_123","usage":{"input_tokens":7,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`, string(clientWrites[0].payload))
+	require.JSONEq(t, `{"type":"response.completed","response":{"id":"resp_123","usage":{"input_tokens":7,"output_tokens":3,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}}}`, string(clientWrites[0].payload))
 }
 
 func TestRelay_FunctionCallOutputBytesPreserved(t *testing.T) {
@@ -238,6 +254,188 @@ func TestRelay_UpstreamDisconnect(t *testing.T) {
 	// 上游 EOF 属于 disconnect，标记为 graceful
 	require.Nil(t, relayExit, "上游 EOF 应被视为 graceful disconnect")
 	require.Equal(t, "gpt-4o", result.RequestModel)
+}
+
+// TestRelay_UpstreamNormalCloseBeforeTerminalIsFailure 覆盖 V04-AC100：
+// 上游以 1000 正常关闭时，只要 Responses 回合已经开始且尚未读到终止事件，
+// 这次关闭就只是传输层握手，不能算 relay 成功，必须以 read_upstream 失败退出。
+func TestRelay_UpstreamNormalCloseBeforeTerminalIsFailure(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := &eofReplacementFrameConn{
+		FrameConn: newPassthroughTestFrameConn([]passthroughTestFrame{
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.created","response":{"id":"resp_incomplete","status":"in_progress"}}`),
+			},
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.in_progress","response":{"id":"resp_incomplete","status":"in_progress"}}`),
+			},
+		}, true),
+		err: coderws.CloseError{Code: coderws.StatusNormalClosure},
+	}
+
+	firstPayload := []byte(`{"type":"response.create","model":"gpt-5.6-sol","input":[]}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var traceMu sync.Mutex
+	failedGraceful := []bool{}
+	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{
+		OnTrace: func(event RelayTraceEvent) {
+			if event.Stage != "read_upstream_failed" {
+				return
+			}
+			traceMu.Lock()
+			failedGraceful = append(failedGraceful, event.Graceful)
+			traceMu.Unlock()
+		},
+	})
+	require.NotNil(t, relayExit)
+	require.Equal(t, "read_upstream", relayExit.Stage)
+	require.True(t, relayExit.WroteDownstream)
+	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
+	require.Empty(t, result.TerminalEventType)
+	require.Len(t, clientConn.Writes(), 2)
+
+	traceMu.Lock()
+	capturedGraceful := append([]bool(nil), failedGraceful...)
+	traceMu.Unlock()
+	require.Equal(t, []bool{false}, capturedGraceful)
+}
+
+// TestRelay_UpstreamEOFBeforeTerminalIsFailure 覆盖同一规则的 EOF 分支：
+// 上游在读帧时返回 EOF（而非 1000 帧）同样会在回合未终态时被判为失败。
+func TestRelay_UpstreamEOFBeforeTerminalIsFailure(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{
+		{
+			msgType: coderws.MessageText,
+			payload: []byte(`{"type":"response.created","response":{"id":"resp_eof_incomplete","status":"in_progress"}}`),
+		},
+	}, true)
+
+	firstPayload := []byte(`{"type":"response.create","model":"gpt-5.6-sol","input":[]}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
+	require.NotNil(t, relayExit)
+	require.Equal(t, "read_upstream", relayExit.Stage)
+	require.True(t, relayExit.WroteDownstream)
+	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
+	require.Empty(t, result.TerminalEventType)
+	require.Len(t, clientConn.Writes(), 1)
+}
+
+// TestRelay_UpstreamNormalCloseAfterTerminalIsGraceful 防止上面的收窄过度：
+// 回合已经读到终止事件后再收到 1000 正常关闭，仍然是 graceful 完成。
+func TestRelay_UpstreamNormalCloseAfterTerminalIsGraceful(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := &eofReplacementFrameConn{
+		FrameConn: newPassthroughTestFrameConn([]passthroughTestFrame{
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.created","response":{"id":"resp_done","status":"in_progress"}}`),
+			},
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.completed","response":{"id":"resp_done","usage":{"input_tokens":5,"output_tokens":2}}}`),
+			},
+		}, true),
+		err: coderws.CloseError{Code: coderws.StatusNormalClosure},
+	}
+
+	firstPayload := []byte(`{"type":"response.create","model":"gpt-5.6-sol","input":[]}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
+	require.Nil(t, relayExit)
+	require.Equal(t, "resp_done", result.RequestID)
+	require.Equal(t, "response.completed", result.TerminalEventType)
+	require.Equal(t, 5, result.Usage.InputTokens)
+	require.Equal(t, 2, result.Usage.OutputTokens)
+	require.Len(t, clientConn.Writes(), 2)
+}
+
+// TestRelay_UpstreamNormalCloseWithLaterActiveTurnIsFailure 确认判定依据是
+// "当前回合是否已终态"，而不是"是否曾经读到过终止事件"：上一轮已 completed
+// 时，新一轮已开始但未终态的 1000 关闭仍必须判失败。
+func TestRelay_UpstreamNormalCloseWithLaterActiveTurnIsFailure(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := &eofReplacementFrameConn{
+		FrameConn: newPassthroughTestFrameConn([]passthroughTestFrame{
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.created","response":{"id":"resp_first","status":"in_progress"}}`),
+			},
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.completed","response":{"id":"resp_first","usage":{"input_tokens":3,"output_tokens":1}}}`),
+			},
+			{
+				msgType: coderws.MessageText,
+				payload: []byte(`{"type":"response.created","response":{"id":"resp_second","status":"in_progress"}}`),
+			},
+		}, true),
+		err: coderws.CloseError{Code: coderws.StatusNormalClosure},
+	}
+
+	firstPayload := []byte(`{"type":"response.create","model":"gpt-5.6-sol","input":[]}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	result, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
+	require.NotNil(t, relayExit)
+	require.Equal(t, "read_upstream", relayExit.Stage)
+	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
+	// 第一轮的终止事件仍然被保留用于观测，但 relay 整体必须报失败。
+	require.Equal(t, "response.completed", result.TerminalEventType)
+	require.Len(t, clientConn.Writes(), 3)
+}
+
+// TestRelay_ClientDisconnect_DrainStaysBoundedWhenUpstreamClosesMidTurn 覆盖
+// V04-AC99 与 V04-AC100 的交界：客户端取消后的有界 drain 依旧按
+// UpstreamDrainTimeout 结束，不会因为上游 1000 关闭时回合未终态而挂住。
+func TestRelay_ClientDisconnect_DrainStaysBoundedWhenUpstreamClosesMidTurn(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, true)
+	upstreamBase := newPassthroughTestFrameConn([]passthroughTestFrame{
+		{
+			msgType: coderws.MessageText,
+			payload: []byte(`{"type":"response.created","response":{"id":"resp_drain_open","status":"in_progress"}}`),
+		},
+	}, true)
+	upstreamConn := &eofReplacementFrameConn{
+		FrameConn: &delayedReadFrameConn{base: upstreamBase, firstDelay: 80 * time.Millisecond},
+		err:       coderws.CloseError{Code: coderws.StatusNormalClosure},
+	}
+
+	firstPayload := []byte(`{"type":"response.create","model":"gpt-5.6-sol","input":[]}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	drainTimeout := 400 * time.Millisecond
+	startedAt := time.Now()
+	_, relayExit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{
+		UpstreamDrainTimeout: drainTimeout,
+	})
+	elapsed := time.Since(startedAt)
+
+	require.Less(t, elapsed, drainTimeout+2*time.Second, "有界 drain 不应无限等待")
+	require.NotNil(t, relayExit)
+	require.Equal(t, "read_upstream", relayExit.Stage)
+	require.ErrorContains(t, relayExit.Err, "upstream websocket closed before terminal event")
 }
 
 func TestRelay_ClientDisconnect(t *testing.T) {

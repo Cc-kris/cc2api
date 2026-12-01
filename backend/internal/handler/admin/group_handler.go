@@ -2,17 +2,23 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 )
 
 // GroupHandler handles admin group management
@@ -20,6 +26,36 @@ type GroupHandler struct {
 	adminService         service.AdminService
 	dashboardService     *service.DashboardService
 	groupCapacityService *service.GroupCapacityService
+}
+
+// Validate the wire shape before decoding numeric prices: encoding/json
+// otherwise treats a null float as zero, which would silently make a tier free.
+type videoModelPriceField map[string]map[string]float64
+
+func (f *videoModelPriceField) UnmarshalJSON(raw []byte) error {
+	var matrix map[string]map[string]*float64
+	if err := json.Unmarshal(raw, &matrix); err != nil {
+		return err
+	}
+	if matrix == nil {
+		*f = nil
+		return nil
+	}
+	out := make(videoModelPriceField, len(matrix))
+	for family, tiers := range matrix {
+		if tiers == nil {
+			return fmt.Errorf("video_model_prices requires an object for each model family")
+		}
+		out[family] = make(map[string]float64, len(tiers))
+		for tier, price := range tiers {
+			if price == nil {
+				return fmt.Errorf("video_model_prices requires a number for each resolution")
+			}
+			out[family][tier] = *price
+		}
+	}
+	*f = out
+	return nil
 }
 
 type optionalLimitField struct {
@@ -81,31 +117,79 @@ func NewGroupHandler(adminService service.AdminService, dashboardService *servic
 }
 
 // CreateGroupRequest represents create group request
+type optionalSearchPrice struct {
+	set   bool
+	value *decimal.Decimal
+}
+
+func (f *optionalSearchPrice) UnmarshalJSON(raw []byte) error {
+	f.set = true
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		f.value = nil
+		return nil
+	}
+	var value decimal.Decimal
+	if len(raw) > 128 || value.UnmarshalJSON(raw) != nil {
+		return fmt.Errorf("search_price_per_1k must be a decimal or null")
+	}
+	if err := service.ValidateGroupSearchPrice(&value); err != nil {
+		return err
+	}
+	f.value = &value
+	return nil
+}
+
+type optionalWebSearchPrice struct {
+	set   bool
+	value *decimal.Decimal
+}
+
+func (f *optionalWebSearchPrice) UnmarshalJSON(raw []byte) error {
+	f.set = true
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		f.value = nil
+		return nil
+	}
+	var value decimal.Decimal
+	if len(raw) > 128 || value.UnmarshalJSON(raw) != nil {
+		return fmt.Errorf("web_search_price_per_call must be a decimal or null")
+	}
+	if err := service.ValidateWebSearchPricePerCall(&value); err != nil {
+		return err
+	}
+	f.value = &value
+	return nil
+}
+
 type CreateGroupRequest struct {
-	Name             string             `json:"name" binding:"required"`
-	Description      string             `json:"description"`
-	Platform         string             `json:"platform" binding:"omitempty,oneof=anthropic openai gemini antigravity grok seedace"`
-	RateMultiplier   float64            `json:"rate_multiplier"`
-	IsExclusive      bool               `json:"is_exclusive"`
-	SubscriptionType string             `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
-	DailyLimitUSD    optionalLimitField `json:"daily_limit_usd"`
-	WeeklyLimitUSD   optionalLimitField `json:"weekly_limit_usd"`
-	MonthlyLimitUSD  optionalLimitField `json:"monthly_limit_usd"`
+	WebSearchPricePerCall optionalWebSearchPrice `json:"web_search_price_per_call"`
+	SearchPricePer1K      optionalSearchPrice    `json:"search_price_per_1k"`
+	Name                  string                 `json:"name" binding:"required"`
+	Description           string                 `json:"description"`
+	Platform              string                 `json:"platform" binding:"omitempty,group_platform"`
+	RateMultiplier        float64                `json:"rate_multiplier"`
+	IsExclusive           bool                   `json:"is_exclusive"`
+	SubscriptionType      string                 `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
+	DailyLimitUSD         optionalLimitField     `json:"daily_limit_usd"`
+	WeeklyLimitUSD        optionalLimitField     `json:"weekly_limit_usd"`
+	MonthlyLimitUSD       optionalLimitField     `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
-	AllowImageGeneration            bool     `json:"allow_image_generation"`
-	ImageRateIndependent            bool     `json:"image_rate_independent"`
-	ImageRateMultiplier             *float64 `json:"image_rate_multiplier"`
-	ImagePrice1K                    *float64 `json:"image_price_1k"`
-	ImagePrice2K                    *float64 `json:"image_price_2k"`
-	ImagePrice4K                    *float64 `json:"image_price_4k"`
-	VideoRateIndependent            bool     `json:"video_rate_independent"`
-	VideoRateMultiplier             *float64 `json:"video_rate_multiplier"`
-	VideoPrice480P                  *float64 `json:"video_price_480p"`
-	VideoPrice720P                  *float64 `json:"video_price_720p"`
-	VideoPrice1080P                 *float64 `json:"video_price_1080p"`
-	ClaudeCodeOnly                  bool     `json:"claude_code_only"`
-	FallbackGroupID                 *int64   `json:"fallback_group_id"`
-	FallbackGroupIDOnInvalidRequest *int64   `json:"fallback_group_id_on_invalid_request"`
+	AllowImageGeneration            bool                 `json:"allow_image_generation"`
+	ImageCountBilling               bool                 `json:"image_count_billing"`
+	ImageRateIndependent            bool                 `json:"image_rate_independent"`
+	ImageRateMultiplier             *float64             `json:"image_rate_multiplier"`
+	ImagePrice1K                    *float64             `json:"image_price_1k"`
+	ImagePrice2K                    *float64             `json:"image_price_2k"`
+	ImagePrice4K                    *float64             `json:"image_price_4k"`
+	VideoRateIndependent            bool                 `json:"video_rate_independent"`
+	VideoRateMultiplier             *float64             `json:"video_rate_multiplier"`
+	VideoPrice480P                  *float64             `json:"video_price_480p"`
+	VideoPrice720P                  *float64             `json:"video_price_720p"`
+	VideoPrice1080P                 *float64             `json:"video_price_1080p"`
+	VideoModelPrices                videoModelPriceField `json:"video_model_prices"`
+	ClaudeCodeOnly                  bool                 `json:"claude_code_only"`
+	FallbackGroupID                 *int64               `json:"fallback_group_id"`
+	FallbackGroupIDOnInvalidRequest *int64               `json:"fallback_group_id_on_invalid_request"`
 	// 模型路由配置（仅 anthropic 平台使用）
 	ModelRouting        map[string][]int64 `json:"model_routing"`
 	ModelRoutingEnabled bool               `json:"model_routing_enabled"`
@@ -118,39 +202,48 @@ type CreateGroupRequest struct {
 	RequirePrivacySet           bool                                      `json:"require_privacy_set"`
 	DefaultMappedModel          string                                    `json:"default_mapped_model"`
 	MessagesDispatchModelConfig service.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
+	ModelsListConfig            service.GroupModelsListConfig             `json:"models_list_config"`
 	// 分组 RPM 上限（0 = 不限制）
-	RPMLimit int `json:"rpm_limit"`
+	RPMLimit                  int                                  `json:"rpm_limit"`
+	LongContextPricingEnabled *bool                                `json:"long_context_pricing_enabled"`
+	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
+	// 任意错误换号开关；不传默认开启
+	FailoverOnAnyError *bool `json:"failover_on_any_error"`
 	// 从指定分组复制账号（创建后自动绑定）
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }
 
 // UpdateGroupRequest represents update group request
 type UpdateGroupRequest struct {
-	Name             string             `json:"name"`
-	Description      string             `json:"description"`
-	Platform         string             `json:"platform" binding:"omitempty,oneof=anthropic openai gemini antigravity grok seedace"`
-	RateMultiplier   *float64           `json:"rate_multiplier"`
-	IsExclusive      *bool              `json:"is_exclusive"`
-	Status           string             `json:"status" binding:"omitempty,oneof=active inactive"`
-	SubscriptionType string             `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
-	DailyLimitUSD    optionalLimitField `json:"daily_limit_usd"`
-	WeeklyLimitUSD   optionalLimitField `json:"weekly_limit_usd"`
-	MonthlyLimitUSD  optionalLimitField `json:"monthly_limit_usd"`
+	WebSearchPricePerCall optionalWebSearchPrice `json:"web_search_price_per_call"`
+	SearchPricePer1K      optionalSearchPrice    `json:"search_price_per_1k"`
+	Name                  string                 `json:"name"`
+	Description           string                 `json:"description"`
+	Platform              string                 `json:"platform" binding:"omitempty,group_platform"`
+	RateMultiplier        *float64               `json:"rate_multiplier"`
+	IsExclusive           *bool                  `json:"is_exclusive"`
+	Status                string                 `json:"status" binding:"omitempty,oneof=active inactive"`
+	SubscriptionType      string                 `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
+	DailyLimitUSD         optionalLimitField     `json:"daily_limit_usd"`
+	WeeklyLimitUSD        optionalLimitField     `json:"weekly_limit_usd"`
+	MonthlyLimitUSD       optionalLimitField     `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
-	AllowImageGeneration            *bool    `json:"allow_image_generation"`
-	ImageRateIndependent            *bool    `json:"image_rate_independent"`
-	ImageRateMultiplier             *float64 `json:"image_rate_multiplier"`
-	ImagePrice1K                    *float64 `json:"image_price_1k"`
-	ImagePrice2K                    *float64 `json:"image_price_2k"`
-	ImagePrice4K                    *float64 `json:"image_price_4k"`
-	VideoRateIndependent            *bool    `json:"video_rate_independent"`
-	VideoRateMultiplier             *float64 `json:"video_rate_multiplier"`
-	VideoPrice480P                  *float64 `json:"video_price_480p"`
-	VideoPrice720P                  *float64 `json:"video_price_720p"`
-	VideoPrice1080P                 *float64 `json:"video_price_1080p"`
-	ClaudeCodeOnly                  *bool    `json:"claude_code_only"`
-	FallbackGroupID                 *int64   `json:"fallback_group_id"`
-	FallbackGroupIDOnInvalidRequest *int64   `json:"fallback_group_id_on_invalid_request"`
+	AllowImageGeneration            *bool                `json:"allow_image_generation"`
+	ImageCountBilling               *bool                `json:"image_count_billing"`
+	ImageRateIndependent            *bool                `json:"image_rate_independent"`
+	ImageRateMultiplier             *float64             `json:"image_rate_multiplier"`
+	ImagePrice1K                    *float64             `json:"image_price_1k"`
+	ImagePrice2K                    *float64             `json:"image_price_2k"`
+	ImagePrice4K                    *float64             `json:"image_price_4k"`
+	VideoRateIndependent            *bool                `json:"video_rate_independent"`
+	VideoRateMultiplier             *float64             `json:"video_rate_multiplier"`
+	VideoPrice480P                  *float64             `json:"video_price_480p"`
+	VideoPrice720P                  *float64             `json:"video_price_720p"`
+	VideoPrice1080P                 *float64             `json:"video_price_1080p"`
+	VideoModelPrices                videoModelPriceField `json:"video_model_prices"`
+	ClaudeCodeOnly                  *bool                `json:"claude_code_only"`
+	FallbackGroupID                 *int64               `json:"fallback_group_id"`
+	FallbackGroupIDOnInvalidRequest *int64               `json:"fallback_group_id_on_invalid_request"`
 	// 模型路由配置（仅 anthropic 平台使用）
 	ModelRouting        map[string][]int64 `json:"model_routing"`
 	ModelRoutingEnabled *bool              `json:"model_routing_enabled"`
@@ -163,8 +256,13 @@ type UpdateGroupRequest struct {
 	RequirePrivacySet           *bool                                      `json:"require_privacy_set"`
 	DefaultMappedModel          *string                                    `json:"default_mapped_model"`
 	MessagesDispatchModelConfig *service.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
+	ModelsListConfig            *service.GroupModelsListConfig             `json:"models_list_config"`
 	// 分组 RPM 上限（0 = 不限制）；nil 表示未提供不改动
-	RPMLimit *int `json:"rpm_limit"`
+	RPMLimit                  *int                                 `json:"rpm_limit"`
+	LongContextPricingEnabled *bool                                `json:"long_context_pricing_enabled"`
+	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
+	// 任意错误换号开关；nil 表示不改动
+	FailoverOnAnyError *bool `json:"failover_on_any_error"`
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }
@@ -268,6 +366,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		WeeklyLimitUSD:                  req.WeeklyLimitUSD.ToServiceInput(),
 		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),
 		AllowImageGeneration:            req.AllowImageGeneration,
+		ImageCountBilling:               req.ImageCountBilling,
 		ImageRateIndependent:            req.ImageRateIndependent,
 		ImageRateMultiplier:             req.ImageRateMultiplier,
 		ImagePrice1K:                    req.ImagePrice1K,
@@ -275,9 +374,12 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		ImagePrice4K:                    req.ImagePrice4K,
 		VideoRateIndependent:            req.VideoRateIndependent,
 		VideoRateMultiplier:             req.VideoRateMultiplier,
+		SearchPricePer1K:                req.SearchPricePer1K.value,
+		WebSearchPricePerCall:           req.WebSearchPricePerCall.value,
 		VideoPrice480P:                  req.VideoPrice480P,
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,
+		VideoModelPrices:                req.VideoModelPrices,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
@@ -290,7 +392,12 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		RequirePrivacySet:               req.RequirePrivacySet,
 		DefaultMappedModel:              req.DefaultMappedModel,
 		MessagesDispatchModelConfig:     req.MessagesDispatchModelConfig,
+		ModelsListConfig:                req.ModelsListConfig,
 		RPMLimit:                        req.RPMLimit,
+		LongContextPricingEnabled:       req.LongContextPricingEnabled != nil && *req.LongContextPricingEnabled,
+		LongContextPricingProvided:      req.LongContextPricingEnabled != nil,
+		ModelPricing:                    req.ModelPricing,
+		FailoverOnAnyError:              req.FailoverOnAnyError,
 		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {
@@ -328,6 +435,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		WeeklyLimitUSD:                  req.WeeklyLimitUSD.ToServiceInput(),
 		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),
 		AllowImageGeneration:            req.AllowImageGeneration,
+		ImageCountBilling:               req.ImageCountBilling,
 		ImageRateIndependent:            req.ImageRateIndependent,
 		ImageRateMultiplier:             req.ImageRateMultiplier,
 		ImagePrice1K:                    req.ImagePrice1K,
@@ -335,9 +443,14 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		ImagePrice4K:                    req.ImagePrice4K,
 		VideoRateIndependent:            req.VideoRateIndependent,
 		VideoRateMultiplier:             req.VideoRateMultiplier,
+		SearchPricePer1K:                req.SearchPricePer1K.value,
+		SearchPriceProvided:             req.SearchPricePer1K.set,
+		WebSearchPricePerCall:           req.WebSearchPricePerCall.value,
+		WebSearchPriceProvided:          req.WebSearchPricePerCall.set,
 		VideoPrice480P:                  req.VideoPrice480P,
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,
+		VideoModelPrices:                req.VideoModelPrices,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
@@ -350,7 +463,11 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		RequirePrivacySet:               req.RequirePrivacySet,
 		DefaultMappedModel:              req.DefaultMappedModel,
 		MessagesDispatchModelConfig:     req.MessagesDispatchModelConfig,
+		ModelsListConfig:                req.ModelsListConfig,
 		RPMLimit:                        req.RPMLimit,
+		LongContextPricingEnabled:       req.LongContextPricingEnabled,
+		ModelPricing:                    req.ModelPricing,
+		FailoverOnAnyError:              req.FailoverOnAnyError,
 		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {
@@ -379,6 +496,61 @@ func (h *GroupHandler) Delete(c *gin.Context) {
 	response.Success(c, gin.H{"message": "Group deleted successfully"})
 }
 
+// Duplicate creates an inactive copy of a group with its configuration and
+// account bindings.
+// POST /api/v1/admin/groups/:id/duplicate
+// Requires the Idempotency-Key header. Retrying with the same key returns the
+// copy that was already committed.
+func (h *GroupHandler) Duplicate(c *gin.Context) {
+	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || groupID <= 0 {
+		response.BadRequest(c, "Invalid group ID")
+		return
+	}
+	operationKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if operationKey == "" {
+		response.BadRequest(c, "Idempotency-Key header is required")
+		return
+	}
+	actorScope := adminActorScope(c)
+
+	result, err := executeAdminIdempotent(
+		c,
+		"admin.groups.duplicate",
+		struct {
+			GroupID int64 `json:"group_id"`
+		}{GroupID: groupID},
+		service.DefaultWriteIdempotencyTTL(),
+		func(ctx context.Context) (any, error) {
+			group, execErr := h.adminService.DuplicateGroup(ctx, groupID, actorScope, operationKey)
+			if execErr != nil {
+				return nil, execErr
+			}
+			return dto.GroupFromServiceAdmin(group), nil
+		},
+	)
+	if err != nil {
+		reason := infraerrors.Reason(err)
+		if reason == infraerrors.Reason(service.ErrIdempotencyInProgress) || reason == infraerrors.Reason(service.ErrIdempotencyStoreUnavail) {
+			recovered, recoverErr := h.adminService.RecoverDuplicateGroup(c.Request.Context(), groupID, actorScope, operationKey)
+			if recoverErr != nil {
+				logger.LegacyPrintf("handler.group", "[GroupDuplicate] recovery failed: group_id=%d actor_scope=%s reason=%s error=%v", groupID, actorScope, reason, recoverErr)
+			} else if recovered != nil {
+				c.Header("X-Idempotency-Recovered", "true")
+				response.Success(c, dto.GroupFromServiceAdmin(recovered))
+				return
+			}
+		}
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	if result != nil && result.Replayed {
+		c.Header("X-Idempotency-Replayed", "true")
+	}
+	response.Success(c, result.Data)
+}
+
 // GetStats handles getting group statistics
 // GET /api/v1/admin/groups/:id/stats
 func (h *GroupHandler) GetStats(c *gin.Context) {
@@ -402,6 +574,12 @@ func (h *GroupHandler) GetStats(c *gin.Context) {
 // GET /api/v1/admin/groups/usage-summary?timezone=Asia/Shanghai
 func (h *GroupHandler) GetUsageSummary(c *gin.Context) {
 	userTZ := c.Query("timezone")
+	if userTZ != "" {
+		if _, err := time.LoadLocation(userTZ); err != nil {
+			response.Error(c, http.StatusUnprocessableEntity, "invalid timezone")
+			return
+		}
+	}
 	now := timezone.NowInUserLocation(userTZ)
 	todayStart := timezone.StartOfDayInUserLocation(now, userTZ)
 
@@ -591,4 +769,27 @@ func (h *GroupHandler) UpdateSortOrder(c *gin.Context) {
 	}
 
 	response.Success(c, gin.H{"message": "Sort order updated successfully"})
+}
+
+// GetModelsListCandidates handles getting candidate model IDs for a custom /v1/models list.
+// GET /api/v1/admin/groups/:id/models-list-candidates?platform=...
+// id=0 returns platform defaults only, which is used before a group exists.
+func (h *GroupHandler) GetModelsListCandidates(c *gin.Context) {
+	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || groupID < 0 {
+		response.BadRequest(c, "Invalid group ID")
+		return
+	}
+
+	models, err := h.adminService.GetGroupModelsListCandidates(
+		c.Request.Context(),
+		groupID,
+		c.Query("platform"),
+	)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, gin.H{"models": models})
 }

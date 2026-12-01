@@ -821,6 +821,40 @@ func TestSetModelRateLimitByModelName_NotConvertToScope(t *testing.T) {
 	require.NotEqual(t, "claude_sonnet", call.modelKey, "should NOT be scope")
 }
 
+func TestSetAntigravityModelRateLimits_GeminiWritesFamilyScope(t *testing.T) {
+	repo := &stubAntigravityAccountRepo{}
+	svc := &AntigravityGatewayService{}
+	account := &Account{ID: 789, Platform: PlatformAntigravity}
+	resetAt := time.Now().Add(30 * time.Second)
+	require.True(t, svc.setAntigravityModelRateLimits(context.Background(), repo, account, "gemini-3-flash", "[test]", 429, resetAt, false))
+	require.Len(t, repo.modelRateLimitCalls, 2)
+	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
+	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+}
+
+func TestSetAntigravityModelRateLimits_ImageDoesNotWriteFamilyScope(t *testing.T) {
+	repo := &stubAntigravityAccountRepo{}
+	svc := &AntigravityGatewayService{}
+	account := &Account{ID: 789, Platform: PlatformAntigravity}
+	resetAt := time.Now().Add(30 * time.Second)
+	require.True(t, svc.setAntigravityModelRateLimits(context.Background(), repo, account, "gemini-3.1-flash-image-preview", "[test]", 429, resetAt, false))
+	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Equal(t, "gemini-3.1-flash-image-preview", repo.modelRateLimitCalls[0].modelKey)
+}
+
+func TestIsModelRateLimited_AntigravityImageDoesNotInheritGeminiFamilyLimit(t *testing.T) {
+	future := time.Now().Add(10 * time.Minute).Format(time.RFC3339)
+	account := &Account{Platform: PlatformAntigravity, Extra: map[string]any{modelRateLimitsKey: map[string]any{
+		antigravityGeminiModelRateLimitKey: map[string]any{"rate_limit_reset_at": future},
+	}}}
+	for _, model := range []string{"gemini-3.1-flash-image", "gemini-3.1-flash-image-preview", "gemini-3-pro-image"} {
+		require.False(t, account.isModelRateLimitedWithContext(context.Background(), model), model)
+	}
+	require.True(t, account.isModelRateLimitedWithContext(context.Background(), "gemini-3-flash"))
+	setAccountModelRateLimitSnapshot(account, "gemini-3.1-flash-image", time.Now().Add(time.Hour), "test", time.Now())
+	require.True(t, account.isModelRateLimitedWithContext(context.Background(), "gemini-3-pro-image-preview"))
+}
+
 func TestAntigravityRetryLoop_PreCheck_SwitchesWhenRateLimited(t *testing.T) {
 	upstream := &recordingOKUpstream{}
 	account := &Account{
@@ -964,20 +998,32 @@ func TestIsAntigravityAccountSwitchError(t *testing.T) {
 	}
 }
 
-func TestResolveAntigravityForwardBaseURL_DefaultDaily(t *testing.T) {
-	t.Setenv(antigravityForwardBaseURLEnv, "")
-
+func TestResolveAntigravityForwardBaseURL(t *testing.T) {
 	oldBaseURLs := append([]string(nil), antigravity.BaseURLs...)
-	defer func() {
-		antigravity.BaseURLs = oldBaseURLs
-	}()
-
-	prodURL := "https://prod.test"
-	dailyURL := "https://daily.test"
-	antigravity.BaseURLs = []string{dailyURL, prodURL}
-
-	resolved := resolveAntigravityForwardBaseURL()
-	require.Equal(t, dailyURL, resolved)
+	defer func() { antigravity.BaseURLs = oldBaseURLs }()
+	prodURL, dailyURL := "https://prod.test", "https://daily.test"
+	antigravity.BaseURLs = []string{prodURL, dailyURL}
+	tests := []struct {
+		name    string
+		env     string
+		account *Account
+		want    string
+	}{
+		{name: "pro defaults daily", account: &Account{Credentials: map[string]any{"plan_type": " Pro "}}, want: dailyURL},
+		{name: "ultra defaults daily", account: &Account{Credentials: map[string]any{"plan_type": "ULTRA"}}, want: dailyURL},
+		{name: "free defaults prod", account: &Account{Credentials: map[string]any{"plan_type": "free"}}, want: prodURL},
+		{name: "abnormal defaults prod", account: &Account{Credentials: map[string]any{"plan_type": "Abnormal"}}, want: prodURL},
+		{name: "unknown defaults prod", account: &Account{Credentials: map[string]any{"plan_type": "enterprise"}}, want: prodURL},
+		{name: "nil account defaults prod", want: prodURL},
+		{name: "daily override", env: " daily ", want: dailyURL},
+		{name: "prod override wins for paid", env: " PROD ", account: &Account{Credentials: map[string]any{"plan_type": "pro"}}, want: prodURL},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(antigravityForwardBaseURLEnv, tt.env)
+			require.Equal(t, tt.want, resolveAntigravityForwardBaseURL(tt.account))
+		})
+	}
 }
 
 func TestAntigravityAccountSwitchError_Error(t *testing.T) {
@@ -1077,7 +1123,7 @@ func TestUpdateAccountModelRateLimitInCache_PreservesExistingExtra(t *testing.T)
 
 	// 验证已有数据被保留
 	require.Equal(t, "existing_value", account.Extra["existing_key"])
-	limits := account.Extra["model_rate_limits"].(map[string]any)
+	limits := mustAs[map[string]any](t, account.Extra["model_rate_limits"])
 	require.NotNil(t, limits["gemini-3-flash"])
 	require.NotNil(t, limits["claude-sonnet-4-5"])
 }

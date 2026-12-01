@@ -34,6 +34,8 @@
             <button
               v-for="tab in clientTabs"
               :key="tab.id"
+              type="button"
+              :aria-pressed="activeClientTab === tab.id"
               @click="activeClientTab = tab.id"
               :class="[
                 'whitespace-nowrap py-2.5 px-1 border-b-2 font-medium text-sm transition-colors',
@@ -56,6 +58,8 @@
             <button
               v-for="tab in currentTabs"
               :key="tab.id"
+              type="button"
+              :aria-pressed="activeTab === tab.id"
               @click="activeTab = tab.id"
               :class="[
                 'whitespace-nowrap py-2.5 px-1 border-b-2 font-medium text-sm transition-colors',
@@ -73,10 +77,18 @@
         </div>
 
         <!-- Code Blocks (Stacked for multi-file platforms) -->
-        <div class="space-y-4">
+        <component
+          :is="section.title ? 'details' : 'div'"
+          v-for="section in fileSections"
+          :key="section.id"
+          class="space-y-4"
+        >
+          <summary v-if="section.title" class="cursor-pointer text-sm font-medium">
+            {{ section.title }}
+          </summary>
           <div
-            v-for="(file, index) in currentFiles"
-            :key="index"
+            v-for="file in section.files"
+            :key="file.path"
             class="relative"
           >
             <!-- File Hint (if exists) -->
@@ -89,26 +101,32 @@
               <div class="flex items-center justify-between px-4 py-2 bg-gray-800 dark:bg-dark-800 border-b border-gray-700 dark:border-dark-700">
                 <span class="text-xs text-gray-400 font-mono">{{ file.path }}</span>
                 <button
-                  @click="copyContent(file.content, index)"
-                  class="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg transition-colors"
-                  :class="copiedIndex === index
+                  type="button"
+                  @click="copyContent(file, `${section.id}:${file.path}`)"
+                  class="order-2 flex min-h-6 shrink-0 items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg transition-colors"
+                  :class="copyFeedback?.id === `${section.id}:${file.path}` && copyFeedback.success
                     ? 'bg-green-500/20 text-green-400'
                     : 'bg-gray-700 hover:bg-gray-600 text-gray-300 hover:text-white'"
                 >
-                  <svg v-if="copiedIndex === index" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+                  <svg v-if="copyFeedback?.id === `${section.id}:${file.path}` && copyFeedback.success" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
                   </svg>
                   <svg v-else class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.5">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M15.666 3.888A2.25 2.25 0 0013.5 2.25h-3c-1.03 0-1.9.693-2.166 1.638m7.332 0c.055.194.084.4.084.612v0a.75.75 0 01-.75.75H9a.75.75 0 01-.75-.75v0c0-.212.03-.418.084-.612m7.332 0c.646.049 1.288.11 1.927.184 1.1.128 1.907 1.077 1.907 2.185V19.5a2.25 2.25 0 01-2.25 2.25H6.75A2.25 2.25 0 014.5 19.5V6.257c0-1.108.806-2.057 1.907-2.185a48.208 48.208 0 011.927-.184" />
                   </svg>
-                  {{ copiedIndex === index ? t('keys.useKeyModal.copied') : t('keys.useKeyModal.copy') }}
+                  {{ t('keys.useKeyModal.copy') }}
                 </button>
+                <span class="order-1 ml-auto mr-2 text-xs text-gray-200" role="status">{{
+                  copyFeedback?.id === `${section.id}:${file.path}`
+                    ? t(copyFeedback.success ? 'keys.useKeyModal.copied' : 'common.copyFailed')
+                    : ''
+                }}</span>
               </div>
               <!-- Code Content -->
               <pre class="p-4 text-sm font-mono text-gray-100 overflow-x-auto"><code v-if="file.highlighted" v-html="file.highlighted"></code><code v-else v-text="file.content"></code></pre>
             </div>
           </div>
-        </div>
+        </component>
 
         <!-- Usage Note -->
         <div v-if="showPlatformNote" class="flex items-start gap-3 p-3 rounded-lg bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800">
@@ -134,11 +152,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, h, watch, type Component } from 'vue'
+import { ref, computed, h, watch, onBeforeUnmount, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useClipboard } from '@/composables/useClipboard'
+import {
+  GROK_DEFAULT_MODEL, GROK_EXAMPLE_KEY, GROK_OPENCODE_MODELS,
+  grokBuildToml, grokCodexToml, grokEnvCommands, grokV1Endpoint
+} from '@/utils/grokClientConfig'
 import type { GroupPlatform } from '@/types'
 
 interface Props {
@@ -164,6 +186,7 @@ interface FileConfig {
   content: string
   hint?: string  // Optional hint message for this file
   highlighted?: string
+  withKey?: (apiKey: string) => string
 }
 
 const props = defineProps<Props>()
@@ -172,7 +195,9 @@ const emit = defineEmits<Emits>()
 const { t } = useI18n()
 const { copyToClipboard: clipboardCopy } = useClipboard()
 
-const copiedIndex = ref<number | null>(null)
+const copyFeedback = ref<{ id: string; success: boolean } | null>(null)
+let copyFeedbackTimer: ReturnType<typeof setTimeout> | undefined
+let copyAttempt = 0
 const activeTab = ref<string>('unix')
 const activeClientTab = ref<string>('claude')
 
@@ -293,8 +318,6 @@ const clientTabs = computed((): TabConfig[] => {
     case 'grok':
       return [
         { id: 'grok', label: t('keys.useKeyModal.cliTabs.grokCli'), icon: TerminalIcon },
-        { id: 'claude', label: t('keys.useKeyModal.cliTabs.claudeCode'), icon: TerminalIcon },
-        { id: 'codex', label: t('keys.useKeyModal.cliTabs.codexCli'), icon: TerminalIcon },
         { id: 'opencode', label: t('keys.useKeyModal.cliTabs.opencode'), icon: TerminalIcon }
       ]
     default:
@@ -344,8 +367,6 @@ const platformDescription = computed(() => {
     case 'antigravity':
       return t('keys.useKeyModal.antigravity.description')
     case 'grok':
-      if (activeClientTab.value === 'claude') return t('keys.useKeyModal.grok.claudeDescription')
-      if (activeClientTab.value === 'codex') return t('keys.useKeyModal.grok.codexDescription')
       return t('keys.useKeyModal.grok.description')
     default:
       return t('keys.useKeyModal.description')
@@ -369,12 +390,6 @@ const platformNote = computed(() => {
         ? t('keys.useKeyModal.antigravity.claudeNote')
         : t('keys.useKeyModal.antigravity.geminiNote')
     case 'grok':
-      if (activeClientTab.value === 'claude') return t('keys.useKeyModal.grok.claudeNote')
-      if (activeClientTab.value === 'codex') {
-        return activeTab.value === 'windows'
-          ? t('keys.useKeyModal.grok.codexNoteWindows')
-          : t('keys.useKeyModal.grok.codexNote')
-      }
       return activeTab.value === 'windows'
         ? t('keys.useKeyModal.grok.noteWindows')
         : t('keys.useKeyModal.grok.note')
@@ -401,8 +416,9 @@ const operator = (value: string) => wrapToken('text-slate-400', value)
 const string = (value: string) => wrapToken('text-amber-200', value)
 const comment = (value: string) => wrapToken('text-slate-500', value)
 
-// Syntax highlighting helpers
-// Generate file configs based on platform and active tab
+const grokEndpoint = computed(() => grokV1Endpoint(props.baseUrl || window.location.origin))
+
+// Generate file configs based on platform and active tab.
 const currentFiles = computed((): FileConfig[] => {
   const baseUrl = props.baseUrl || window.location.origin
   const apiKey = props.apiKey
@@ -411,7 +427,7 @@ const currentFiles = computed((): FileConfig[] => {
     const trimmed = value.replace(/\/+$/, '')
     return trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`
   }
-  const apiBase = ensureV1(baseRoot)
+  const apiBase = props.platform === 'grok' ? grokEndpoint.value : ensureV1(baseRoot)
   const antigravityBase = ensureV1(`${baseRoot}/antigravity`)
   const antigravityGeminiBase = (() => {
     const trimmed = `${baseRoot}/antigravity`.replace(/\/+$/, '')
@@ -436,7 +452,11 @@ const currentFiles = computed((): FileConfig[] => {
           generateOpenCodeConfig('antigravity-gemini', antigravityGeminiBase, apiKey, 'opencode.json (Gemini)')
         ]
       case 'grok':
-        return [generateOpenCodeConfig('grok', apiBase, apiKey)]
+        return [{
+          ...generateOpenCodeConfig('grok', apiBase, GROK_EXAMPLE_KEY),
+          hint: t('keys.useKeyModal.grok.openCodeHint'),
+          withKey: (key) => generateOpenCodeConfig('grok', apiBase, key).content
+        }]
       default:
         return [generateOpenCodeConfig('openai', apiBase, apiKey)]
     }
@@ -459,9 +479,7 @@ const currentFiles = computed((): FileConfig[] => {
       }
       return generateAnthropicFiles(`${baseUrl}/antigravity`, apiKey)
     case 'grok':
-      if (activeClientTab.value === 'claude') return generateGrokClaudeFiles(baseRoot, apiKey)
-      if (activeClientTab.value === 'codex') return generateGrokCodexFiles(apiBase, apiKey)
-      return generateGrokFiles(apiBase, apiKey)
+      return generateGrokFiles(apiBase)
     default:
       return generateAnthropicFiles(baseUrl, apiKey)
   }
@@ -511,54 +529,6 @@ $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
   return [
     { path, content },
     { path: vscodeSettingsPath, content: vscodeContent, hint: 'VSCode Claude Code' }
-  ]
-}
-
-function generateGrokClaudeFiles(baseUrl: string, apiKey: string): FileConfig[] {
-  const environment = {
-    ANTHROPIC_BASE_URL: baseUrl,
-    ANTHROPIC_AUTH_TOKEN: apiKey,
-    ANTHROPIC_MODEL: 'grok-4.5',
-    ANTHROPIC_DEFAULT_OPUS_MODEL: 'grok-4.5',
-    ANTHROPIC_DEFAULT_SONNET_MODEL: 'grok-4.5',
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'grok-4.5',
-    ANTHROPIC_DEFAULT_FABLE_MODEL: 'grok-4.5',
-    CLAUDE_CODE_SUBAGENT_MODEL: 'grok-4.5',
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-    CLAUDE_CODE_ATTRIBUTION_HEADER: '0'
-  }
-  let path: string
-  let content: string
-  switch (activeTab.value) {
-    case 'unix':
-      path = 'Terminal'
-      content = Object.entries(environment).map(([name, value]) => `export ${name}="${value}"`).join('\n')
-      break
-    case 'cmd':
-      path = 'Command Prompt'
-      content = Object.entries(environment).map(([name, value]) => `set ${name}=${value}`).join('\n')
-      break
-    case 'powershell':
-      path = 'PowerShell'
-      content = Object.entries(environment).map(([name, value]) => `$env:${name}="${value}"`).join('\n')
-      break
-    default:
-      path = 'Terminal'
-      content = ''
-  }
-  const settingsPath = activeTab.value === 'unix'
-    ? '~/.claude/settings.json'
-    : '%USERPROFILE%\\.claude\\settings.json'
-  return [
-    { path, content },
-    {
-      path: settingsPath,
-      content: JSON.stringify({
-        $schema: 'https://json.schemastore.org/claude-code-settings.json',
-        env: environment
-      }, null, 2),
-      hint: t('keys.useKeyModal.claudeSettingsHint')
-    }
   ]
 }
 
@@ -653,52 +623,43 @@ memories = true`
   ]
 }
 
-function generateGrokFiles(baseUrl: string, apiKey: string): FileConfig[] {
-  const isWindows = activeTab.value === 'windows'
-  const configDir = isWindows ? '%userprofile%\\.grok' : '~/.grok'
-  const configContent = `[models]
-default = "grok"
-web_search = "grok"
+const fileSections = computed(() => [
+  { id: 'client', title: '', files: currentFiles.value },
+  ...(props.platform === 'grok' && activeClientTab.value === 'grok'
+    ? [{ id: 'grok-codex', title: t('keys.useKeyModal.grok.codexExample'), files: generateGrokCodexFiles(grokEndpoint.value) }]
+    : [])
+])
 
-[model."grok"]
-model = "grok-4.5"
-base_url = "${baseUrl}"
-name = "Grok 4.5"
-api_key = "${apiKey}"
-api_backend = "responses"
-context_window = 1000000
-supports_backend_search = true`
-  return [{
-    path: `${configDir}/config.toml`,
-    content: configContent,
-    hint: t('keys.useKeyModal.grok.configTomlHint')
-  }]
+function grokEnvironmentFile(vars: (key: string) => Record<string, string>, windows: boolean): FileConfig {
+  const withKey = (key: string) => grokEnvCommands(vars(key), windows)
+  return {
+    path: windows ? 'PowerShell' : 'Terminal',
+    content: withKey(GROK_EXAMPLE_KEY),
+    withKey
+  }
 }
 
-function generateGrokCodexFiles(baseUrl: string, apiKey: string): FileConfig[] {
-  const isWindows = activeTab.value === 'windows'
-  const configPath = isWindows ? '%USERPROFILE%\\.codex\\config.toml' : '~/.codex/config.toml'
-  const configContent = `model_provider = "sub2api_grok"
-model = "grok-4.5"
-review_model = "grok-4.5"
-model_reasoning_effort = "xhigh"
-model_context_window = 1000000
-
-[model_providers.sub2api_grok]
-name = "Sub2API Grok"
-base_url = "${baseUrl}"
-env_key = "SUB2API_API_KEY"
-wire_api = "responses"
-supports_websockets = true
-
-[features]
-responses_websockets_v2 = true`
-  const environmentContent = isWindows
-    ? `$env:SUB2API_API_KEY="${apiKey}"`
-    : `export SUB2API_API_KEY="${apiKey}"`
+function generateGrokFiles(baseUrl: string): FileConfig[] {
+  const windows = activeTab.value === 'windows'
   return [
-    { path: configPath, content: configContent, hint: t('keys.useKeyModal.grok.codexConfigTomlHint') },
-    { path: isWindows ? 'PowerShell' : 'Terminal', content: environmentContent }
+    grokEnvironmentFile(key => ({ GROK_MODELS_BASE_URL: baseUrl, XAI_API_KEY: key }), windows),
+    {
+      path: windows ? '%USERPROFILE%\\.grok\\config.toml' : '~/.grok/config.toml',
+      content: grokBuildToml(baseUrl),
+      hint: t('keys.useKeyModal.grok.configTomlHint')
+    }
+  ]
+}
+
+function generateGrokCodexFiles(baseUrl: string): FileConfig[] {
+  const windows = activeTab.value === 'windows'
+  return [
+    grokEnvironmentFile(key => ({ SUB2API_API_KEY: key }), windows),
+    {
+      path: windows ? '%USERPROFILE%\\.codex\\config.toml' : '~/.codex/config.toml',
+      content: grokCodexToml(baseUrl),
+      hint: t('keys.useKeyModal.grok.codexConfigTomlHint')
+    }
   ]
 }
 
@@ -1100,13 +1061,6 @@ function generateOpenCodeConfig(platform: string, baseUrl: string, apiKey: strin
       }
     }
   }
-  const grokModels = {
-    'grok-4.5': { name: 'Grok 4.5', limit: { context: 1000000, output: 128000 } },
-    'grok-4.3': { name: 'Grok 4.3', limit: { context: 1000000, output: 128000 } },
-    'grok-build-0.1': { name: 'Grok Build 0.1', limit: { context: 256000, output: 128000 } },
-    'grok-composer-2.5-fast': { name: 'Grok Composer 2.5 Fast', limit: { context: 500000, output: 128000 } }
-  }
-
   if (platform === 'gemini') {
     provider[platform].npm = '@ai-sdk/google'
     provider[platform].models = geminiModels
@@ -1127,9 +1081,9 @@ function generateOpenCodeConfig(platform: string, baseUrl: string, apiKey: strin
     }
     provider[platform].models = openaiModels
   } else if (platform === 'grok') {
-    provider[platform].npm = '@ai-sdk/openai'
-    provider[platform].name = 'Grok'
-    provider[platform].models = grokModels
+    provider[platform].npm = '@ai-sdk/openai-compatible'
+    provider[platform].name = 'Grok via Sub2API'
+    provider[platform].models = GROK_OPENCODE_MODELS
   }
 
   const agent =
@@ -1152,6 +1106,7 @@ function generateOpenCodeConfig(platform: string, baseUrl: string, apiKey: strin
     {
       provider,
       ...(platform === 'openai' || platform === 'ccai' ? { model: `${platform}/gpt-5.5` } : {}),
+      ...(platform === 'grok' ? { model: `grok/${GROK_DEFAULT_MODEL}` } : {}),
       ...(agent ? { agent } : {}),
       $schema: 'https://opencode.ai/config.json'
     },
@@ -1166,13 +1121,26 @@ function generateOpenCodeConfig(platform: string, baseUrl: string, apiKey: strin
   }
 }
 
-const copyContent = async (content: string, index: number) => {
-  const success = await clipboardCopy(content, t('keys.copied'))
-  if (success) {
-    copiedIndex.value = index
-    setTimeout(() => {
-      copiedIndex.value = null
-    }, 2000)
+function clearCopyFeedback() {
+  copyAttempt++
+  clearTimeout(copyFeedbackTimer)
+  copyFeedback.value = null
+}
+
+watch([activeClientTab, activeTab, () => props.show, () => props.apiKey], clearCopyFeedback)
+onBeforeUnmount(clearCopyFeedback)
+
+const copyContent = async (file: FileConfig, id: string) => {
+  clearCopyFeedback()
+  const attempt = copyAttempt
+  let success = false
+  try {
+    success = await clipboardCopy(file.withKey?.(props.apiKey) ?? file.content, t('keys.copied'))
+  } catch {
+    // An older browser may reject both clipboard methods; keep the copy control retryable.
   }
+  if (attempt !== copyAttempt) return
+  copyFeedback.value = { id, success }
+  copyFeedbackTimer = setTimeout(clearCopyFeedback, 2000)
 }
 </script>

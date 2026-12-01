@@ -4,16 +4,20 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"log/slog"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/shopspring/decimal"
 )
@@ -76,6 +80,8 @@ type Account struct {
 	modelMappingCacheRawPtr         uintptr
 	modelMappingCacheRawLen         int
 	modelMappingCacheRawSig         uint64
+	modelMappingCacheRuntimeVersion uint64
+	modelMappingCacheShared         bool
 
 	// header_overrides hot-path cache.
 	headerOverrideCache               map[string]string
@@ -86,7 +92,20 @@ type Account struct {
 	headerOverrideCacheRawSig         uint64
 }
 
+const (
+	TempUnschedScopeAccount = "account"
+	TempUnschedScopeModel   = "model"
+)
+
+func normalizeTempUnschedScope(scope string) string {
+	if strings.TrimSpace(scope) == TempUnschedScopeModel {
+		return TempUnschedScopeModel
+	}
+	return TempUnschedScopeAccount // Existing rules must retain their account-wide semantics.
+}
+
 type TempUnschedulableRule struct {
+	Scope           string   `json:"scope,omitempty"`
 	ErrorCode       int      `json:"error_code"`
 	Keywords        []string `json:"keywords"`
 	DurationMinutes int      `json:"duration_minutes"`
@@ -144,7 +163,49 @@ func (a *Account) IsSchedulable() bool {
 	if a.IsAPIKeyOrBedrock() && a.IsQuotaExceeded() {
 		return false
 	}
+	if a.IsCNQuotaExhausted() {
+		return false
+	}
 	return true
+}
+
+// IsCNQuotaExhausted disables domestic OpenAI-compatible accounts only when a
+// fresh, explicit quota snapshot says no balance remains. Unknown, failed and
+// stale snapshots are intentionally schedulable so a transient probe failure
+// cannot turn into a false zero-balance outage.
+func (a *Account) IsCNQuotaExhausted() bool {
+	if a == nil || !isDomesticOpenAICompatiblePlatform(a.Platform) || a.Extra == nil {
+		return false
+	}
+	snapshot := decodeCNQuotaSnapshot(a.Extra[CNQuotaSnapshotExtraKey])
+	return cnProviderSnapshotBlocksScheduling(snapshot, time.Now())
+}
+
+// IsCNProvider 报告账号是否属于国产供应商（kimi/zhipu/deepseek）。
+// 余额不足、配额耗尽等可恢复状态走 ratelimit_cn_providers.go 的临时冷却路径。
+func (a *Account) IsCNProvider() bool {
+	return a != nil && isDomesticOpenAICompatiblePlatform(a.Platform)
+}
+
+func parseQuotaSnapshotNumber(value any) (float64, bool) { //nolint:unused // local-fork helper retained from earlier upstream syncs; re-wiring is out of scope for the lint fix
+	switch n := value.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		v, err := n.Float64()
+		return v, err == nil
+	case string:
+		v, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return v, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func (a *Account) IsRateLimited() bool {
@@ -209,6 +270,10 @@ func (a *Account) IsGeminiCodeAssist() bool {
 		return strings.TrimSpace(a.GetCredential("project_id")) != ""
 	}
 	return oauthType == "code_assist"
+}
+
+func (a *Account) IsGeminiGoogleOne() bool {
+	return a != nil && a.Platform == PlatformGemini && a.Type == AccountTypeOAuth && a.GeminiOAuthType() == "google_one"
 }
 
 func (a *Account) CanGetUsage() bool {
@@ -332,6 +397,7 @@ func (a *Account) GetTempUnschedulableRules() []TempUnschedulableRule {
 			Keywords:        parseTempUnschedStrings(entry["keywords"]),
 			DurationMinutes: parseTempUnschedInt(entry["duration_minutes"]),
 			Description:     parseTempUnschedString(entry["description"]),
+			Scope:           normalizeTempUnschedScope(parseTempUnschedString(entry["scope"])),
 		}
 
 		if rule.ErrorCode <= 0 || rule.DurationMinutes <= 0 || len(rule.Keywords) == 0 {
@@ -463,7 +529,28 @@ func stringMappingFromRaw(raw any) map[string]string {
 	}
 }
 
+// Account snapshots are copied by value, so a mutex cannot live inside Account.
+// Stripe by object identity to protect only lazy model-mapping cache operations;
+// immutable prepared copies retain their existing cached mapping fast path.
+var accountModelMappingLocks [64]sync.Mutex
+
+func (a *Account) modelMappingLock() *sync.Mutex {
+	return &accountModelMappingLocks[(reflect.ValueOf(a).Pointer()>>4)%uintptr(len(accountModelMappingLocks))]
+}
+
 func (a *Account) GetModelMapping() map[string]string {
+	mu := a.modelMappingLock()
+	mu.Lock()
+	defer mu.Unlock()
+	return a.getModelMappingLocked()
+}
+
+func (a *Account) getModelMappingLocked() map[string]string {
+	var runtimeOptions xai.ModelMappingOptions
+	var runtimeVersion uint64
+	if a.Platform == domain.PlatformGrok {
+		runtimeOptions, runtimeVersion = xai.RuntimeModelMappingState()
+	}
 	credentialsPtr := mapPtr(a.Credentials)
 	rawMapping, _ := a.Credentials["model_mapping"].(map[string]any)
 	rawPtr := mapPtr(rawMapping)
@@ -474,7 +561,11 @@ func (a *Account) GetModelMapping() map[string]string {
 	if a.modelMappingCacheReady &&
 		a.modelMappingCacheCredentialsPtr == credentialsPtr &&
 		a.modelMappingCacheRawPtr == rawPtr &&
-		a.modelMappingCacheRawLen == rawLen {
+		a.modelMappingCacheRawLen == rawLen &&
+		a.modelMappingCacheRuntimeVersion == runtimeVersion {
+		if a.modelMappingCacheShared {
+			return a.modelMappingCache
+		}
 		rawSig = modelMappingSignature(rawMapping)
 		rawSigReady = true
 		if a.modelMappingCacheRawSig == rawSig {
@@ -482,7 +573,7 @@ func (a *Account) GetModelMapping() map[string]string {
 		}
 	}
 
-	mapping := a.resolveModelMapping(rawMapping)
+	mapping := a.resolveModelMapping(rawMapping, runtimeOptions)
 	if !rawSigReady {
 		rawSig = modelMappingSignature(rawMapping)
 	}
@@ -493,28 +584,36 @@ func (a *Account) GetModelMapping() map[string]string {
 	a.modelMappingCacheRawPtr = rawPtr
 	a.modelMappingCacheRawLen = rawLen
 	a.modelMappingCacheRawSig = rawSig
+	a.modelMappingCacheRuntimeVersion = runtimeVersion
+	a.modelMappingCacheShared = false
 	return mapping
 }
 
-func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]string {
+func (a *Account) resolveModelMapping(rawMapping map[string]any, runtimeOptions xai.ModelMappingOptions) map[string]string {
 	if a.Credentials == nil {
+		if a.IsGeminiGoogleOne() {
+			return geminicli.GoogleOneModelMapping()
+		}
 		// Antigravity 平台使用默认映射
 		if a.Platform == domain.PlatformAntigravity {
 			return domain.DefaultAntigravityModelMapping
 		}
 		if a.Platform == domain.PlatformGrok {
-			return xai.DefaultModelMapping()
+			return xai.ModelMappingWithOptions(runtimeOptions)
 		}
 		// Bedrock 默认映射由 forwardBedrock 统一处理（需配合 region prefix 调整）
 		return nil
 	}
 	if len(rawMapping) == 0 {
+		if a.IsGeminiGoogleOne() {
+			return geminicli.GoogleOneModelMapping()
+		}
 		// Antigravity 平台使用默认映射
 		if a.Platform == domain.PlatformAntigravity {
 			return domain.DefaultAntigravityModelMapping
 		}
 		if a.Platform == domain.PlatformGrok {
-			return xai.DefaultModelMapping()
+			return xai.ModelMappingWithOptions(runtimeOptions)
 		}
 		return nil
 	}
@@ -527,21 +626,20 @@ func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]stri
 	}
 	if len(result) > 0 {
 		if a.Platform == domain.PlatformAntigravity {
-			ensureAntigravityDefaultPassthroughs(result, []string{
-				"gemini-3-flash",
-				"gemini-3.1-pro-high",
-				"gemini-3.1-pro-low",
-			})
+			ensureAntigravityDefaultPassthroughs(result, antigravityDefaultPassthroughModels)
 		}
 		return result
 	}
 
 	// Antigravity 平台使用默认映射
+	if a.IsGeminiGoogleOne() {
+		return geminicli.GoogleOneModelMapping()
+	}
 	if a.Platform == domain.PlatformAntigravity {
 		return domain.DefaultAntigravityModelMapping
 	}
 	if a.Platform == domain.PlatformGrok {
-		return xai.DefaultModelMapping()
+		return xai.ModelMappingWithOptions(runtimeOptions)
 	}
 	return nil
 }
@@ -575,6 +673,53 @@ func modelMappingSignature(rawMapping map[string]any) uint64 {
 		_, _ = h.Write([]byte{0xff})
 	}
 	return h.Sum64()
+}
+
+// antigravityDefaultPassthroughModels 是 Antigravity 显式 model_mapping 运行时补齐的默认透传条目：
+// 让新模型发布前保存的映射也能调用这些模型（上游 account.go:792-812）。
+// gemini-4-argon 不在这里：它的简称要映射到 -high，由迁移 221 补。
+var antigravityDefaultPassthroughModels = []string{
+	"gemini-3-flash",
+	"gemini-3.1-pro-high",
+	"gemini-3.1-pro-low",
+	"gemini-3.6-flash",
+	"gemini-3.6-flash-high",
+	"gemini-3.6-flash-low",
+	"gemini-3.6-flash-medium",
+	"gemini-3.6-flash-tiered",
+	"gemini-3.7-flash",
+	"gemini-3.7-flash-high",
+	"gemini-3.7-flash-low",
+	"gemini-3.7-flash-medium",
+	"gemini-3.7-flash-tiered",
+	"gemini-3.8-flash",
+	"gemini-3.8-flash-high",
+	"gemini-3.8-flash-low",
+	"gemini-3.8-flash-medium",
+	"gemini-3.8-flash-tiered",
+}
+
+// isAntigravityInjectedDefaultPassthrough 判断 GetModelMapping 中的 key→target 是否仅由
+// resolveModelMapping 运行时补齐（管理员未写入 credentials.model_mapping）。
+// 上游用于模型目录同步时跳过运行时补的条目；CCAI 暂无该调用方，先移植判定（V02-T21）。
+func (a *Account) isAntigravityInjectedDefaultPassthrough(key, target string) bool {
+	if a == nil || a.Platform != domain.PlatformAntigravity || key != target || !slices.Contains(antigravityDefaultPassthroughModels, key) {
+		return false
+	}
+	rawMapping, _ := a.Credentials["model_mapping"].(map[string]any)
+	hasExplicitEntry := false
+	for _, v := range rawMapping {
+		if _, ok := v.(string); ok {
+			hasExplicitEntry = true
+			break
+		}
+	}
+	if !hasExplicitEntry {
+		// 空映射走默认目录，不做运行时补齐。
+		return false
+	}
+	_, configured := rawMapping[key].(string)
+	return !configured
 }
 
 func ensureAntigravityDefaultPassthrough(mapping map[string]string, model string) {
@@ -637,9 +782,16 @@ func resolveRequestedModelInMapping(mapping map[string]string, requestedModel st
 	return matchWildcardMappingResult(mapping, requestedModel)
 }
 
-// IsModelSupported 检查模型是否在 model_mapping 中（支持通配符）
-// 如果未配置 mapping，返回 true（允许所有模型）
+// IsModelSupported 检查账号能否承接该模型：model_mapping（支持通配符，未配置则允许所有）
+// 并且最终上游模型不是 ChatGPT 订阅已退役的模型（V02-T18，上游 26aab6dc0）。
+// 需要 compact 语义的调用点直接用 supportsOpenAIRequestModel(a, m, requireCompact)。
 func (a *Account) IsModelSupported(requestedModel string) bool {
+	return supportsOpenAIRequestModel(a, requestedModel, false)
+}
+
+// isModelMappingSupported 是 CCAI 原来的 IsModelSupported 函数体：只看 model_mapping。
+// 不带上游的 OAuth 可服务模型、DeepSeek 白名单分支（属于别的需求）。
+func (a *Account) isModelMappingSupported(requestedModel string) bool {
 	mapping := a.GetModelMapping()
 	if len(mapping) == 0 {
 		return true // 无映射 = 允许所有
@@ -880,7 +1032,7 @@ const (
 )
 
 // GetPoolModeRetryCount 返回池模式同账号重试次数。
-// 未配置或配置非法时回退为默认值 3；小于 0 按 0 处理；过大则截断到 10。
+// 未配置或配置非法时回退为默认值 2；小于 0 按 0 处理；过大则截断到 10。
 func (a *Account) GetPoolModeRetryCount() int {
 	if a == nil || !a.IsPoolMode() || a.Credentials == nil {
 		return defaultPoolModeRetryCount
@@ -919,18 +1071,100 @@ func parsePoolModeRetryCount(value any) int {
 	return defaultPoolModeRetryCount
 }
 
-// isPoolModeRetryableStatus 池模式下应触发同账号重试的状态码
+// defaultPoolModeRetryableStatusCodes 池模式下默认触发同账号重试的状态码。
+// 未在 Account.Credentials 中显式配置 pool_mode_retry_status_codes 时使用。
+var defaultPoolModeRetryableStatusCodes = []int{400, 401, 403, 429, 502, 503, 504, 529}
+
+// isPoolModeRetryableStatus 池模式下应触发同账号重试的状态码（默认列表）。
 func isPoolModeRetryableStatus(statusCode int) bool {
-	switch statusCode {
-	case 400, 401, 403, 429, 502, 503, 504, 529:
-		return true
-	default:
-		return false
+	for _, c := range defaultPoolModeRetryableStatusCodes {
+		if c == statusCode {
+			return true
+		}
 	}
+	return false
 }
 
+// GetPoolModeRetryStatusCodes 返回账号自定义的池模式同账号重试状态码列表。
+//
+// 返回值语义：
+//   - nil：未配置 → 调用方应回退到本地宽默认状态码列表
+//   - 长度为 0 的切片：管理员显式置空 → 关闭按状态码触发的同账号重试
+//   - 非空切片：去重、过滤为合法 HTTP 状态码（100-599）后的覆盖列表
+func (a *Account) GetPoolModeRetryStatusCodes() []int {
+	if a == nil || a.Credentials == nil {
+		return nil
+	}
+	raw, ok := a.Credentials["pool_mode_retry_status_codes"]
+	if !ok || raw == nil {
+		return nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		if typed, isInts := raw.([]int); isInts {
+			arr = make([]any, len(typed))
+			for i, code := range typed {
+				arr[i] = code
+			}
+		} else {
+			return nil
+		}
+	}
+	seen := make(map[int]struct{}, len(arr))
+	codes := make([]int, 0, len(arr))
+	for _, v := range arr {
+		var code int
+		switch n := v.(type) {
+		case float64:
+			if n < 100 || n > 599 || n != float64(int(n)) {
+				continue
+			}
+			code = int(n)
+		case int:
+			code = n
+		case int64:
+			code = int(n)
+		case json.Number:
+			i, err := n.Int64()
+			if err != nil {
+				continue
+			}
+			code = int(i)
+		case string:
+			i, err := strconv.Atoi(strings.TrimSpace(n))
+			if err != nil {
+				continue
+			}
+			code = i
+		default:
+			continue
+		}
+		if code < 100 || code > 599 {
+			continue
+		}
+		if _, exists := seen[code]; exists {
+			continue
+		}
+		seen[code] = struct{}{}
+		codes = append(codes, code)
+	}
+	sort.Ints(codes)
+	return codes
+}
+
+// IsPoolModeRetryableStatus 在账号上下文中判断给定状态码是否应触发同账号重试。
+// 若账号未配置 pool_mode_retry_status_codes，则回退到默认列表。
 func (a *Account) IsPoolModeRetryableStatus(statusCode int) bool {
-	return isPoolModeRetryableStatus(statusCode)
+	codes := a.GetPoolModeRetryStatusCodes()
+	if codes == nil {
+		return isPoolModeRetryableStatus(statusCode)
+	}
+	for _, c := range codes {
+		if c == statusCode {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Account) GetCustomErrorCodes() []int {
@@ -1010,6 +1244,12 @@ func (a *Account) IsOpenAIOAuth() bool {
 	return a.IsOpenAI() && a.Type == AccountTypeOAuth
 }
 
+// IsOpenAIOAuthLike 判断是否为 OpenAI 的 OAuth 类账号（上游 account.go:1472-1474）。
+// CCAI 的 OpenAI 没有 setup-token 账号，保留该分支只为和上游语义一致。
+func (a *Account) IsOpenAIOAuthLike() bool {
+	return a != nil && a.IsOpenAI() && (a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken)
+}
+
 func (a *Account) IsOpenAIApiKey() bool {
 	return a.IsOpenAI() && a.Type == AccountTypeAPIKey
 }
@@ -1052,16 +1292,121 @@ func (a *Account) IsSeedaceURLRelayEnabled() bool {
 }
 
 func (a *Account) GetOpenAIBaseURL() string {
-	if !a.IsOpenAI() {
+	if a == nil || !a.IsOpenAICompatible() {
 		return ""
 	}
 	if a.Type == AccountTypeAPIKey {
-		baseURL := a.GetCredential("base_url")
-		if baseURL != "" {
+		if baseURL := a.GetOpenAIBaseURLForProtocol(a.GetOpenAIAPIProtocol()); baseURL != "" {
 			return baseURL
 		}
 	}
-	return "https://api.openai.com"
+	switch a.Platform {
+	case PlatformKimi:
+		return "https://api.moonshot.cn"
+	case PlatformZhipu:
+		return "https://open.bigmodel.cn/api/paas"
+	case PlatformDeepSeek:
+		return "https://api.deepseek.com"
+	default:
+		return "https://api.openai.com"
+	}
+}
+
+const (
+	OpenAIAPIProtocolAdaptive   = "adaptive"
+	OpenAIAPIProtocolChat       = "chat_completions"
+	OpenAIAPIProtocolAnthropic  = "anthropic"
+	OpenAIAPIProtocolResponses  = "responses"
+	openAIAPIBaseURLsCredential = "api_base_urls"
+	openAIAPIProtocolCredential = "api_protocol"
+)
+
+func (a *Account) GetOpenAIAPIProtocol() string {
+	if a == nil || !a.IsOpenAICompatibleAPIKey() {
+		return OpenAIAPIProtocolAdaptive
+	}
+	switch strings.ToLower(strings.TrimSpace(a.GetCredential(openAIAPIProtocolCredential))) {
+	case OpenAIAPIProtocolChat, OpenAIAPIProtocolAnthropic, OpenAIAPIProtocolResponses:
+		return strings.ToLower(strings.TrimSpace(a.GetCredential(openAIAPIProtocolCredential)))
+	default:
+		return OpenAIAPIProtocolAdaptive
+	}
+}
+
+func (a *Account) GetOpenAIBaseURLForProtocol(protocol string) string {
+	if a == nil || a.Credentials == nil {
+		return ""
+	}
+	if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
+		if value, ok := raw[protocol].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimRight(strings.TrimSpace(value), "/")
+		}
+	}
+	if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
+		return strings.TrimRight(baseURL, "/")
+	}
+	switch a.Platform {
+	case PlatformKimi:
+		return "https://api.moonshot.cn"
+	case PlatformZhipu:
+		return "https://open.bigmodel.cn/api/paas"
+	case PlatformDeepSeek:
+		return "https://api.deepseek.com"
+	default:
+		return "https://api.openai.com"
+	}
+}
+
+func (a *Account) UsesNativeResponsesForDomesticProvider() bool {
+	if a == nil || a.Platform != PlatformDeepSeek || a.Credentials == nil {
+		return false
+	}
+	protocol := a.GetOpenAIAPIProtocol()
+	return (protocol == OpenAIAPIProtocolAdaptive || protocol == OpenAIAPIProtocolResponses) && hasProtocolBaseURL(a.Credentials, OpenAIAPIProtocolResponses)
+}
+
+func ValidateDomesticOpenAIAccountCredentials(platform, accountType string, credentials map[string]any) error {
+	if !isDomesticOpenAICompatiblePlatform(platform) {
+		return nil
+	}
+	if accountType != AccountTypeAPIKey {
+		return fmt.Errorf("%s accounts must use api key authentication", platform)
+	}
+	protocol := OpenAIAPIProtocolAdaptive
+	if value, ok := credentials[openAIAPIProtocolCredential].(string); ok && strings.TrimSpace(value) != "" {
+		protocol = strings.ToLower(strings.TrimSpace(value))
+	}
+	if protocol != OpenAIAPIProtocolAdaptive && protocol != OpenAIAPIProtocolChat && protocol != OpenAIAPIProtocolAnthropic && protocol != OpenAIAPIProtocolResponses {
+		return fmt.Errorf("unsupported api_protocol %q", protocol)
+	}
+	// A fixed protocol is an explicit contract: its selected endpoint must be
+	// present in api_base_urls. The legacy generic base_url remains valid only
+	// for adaptive accounts, where the gateway chooses a controlled default or
+	// a protocol-specific override.
+	selectedProtocol := protocol
+	// Kimi and Zhipu Responses ingress is a controlled bridge to their native
+	// Chat endpoint; the Responses URL is not used by that bridge.
+	if protocol == OpenAIAPIProtocolResponses && platform != PlatformDeepSeek {
+		selectedProtocol = OpenAIAPIProtocolChat
+	}
+	if protocol != OpenAIAPIProtocolAdaptive && !hasProtocolBaseURL(credentials, selectedProtocol) {
+		return fmt.Errorf("%s endpoint is required for api_protocol=%s", selectedProtocol, protocol)
+	}
+	return nil
+}
+
+func stringCredential(credentials map[string]any, key string) string { //nolint:unused // local-fork helper retained from earlier upstream syncs; re-wiring is out of scope for the lint fix
+	value, _ := credentials[key].(string)
+	return value
+}
+
+func hasProtocolBaseURL(credentials map[string]any, protocol string) bool {
+	raw, ok := credentials[openAIAPIBaseURLsCredential].(map[string]any)
+	if !ok {
+		return false
+	}
+	value, _ := raw[protocol].(string)
+	return strings.TrimSpace(value) != ""
 }
 
 // OpenAIStructuredOutputMode controls compatibility handling for JSON Schema
@@ -1112,10 +1457,10 @@ func (a *Account) GetOpenAIIDToken() string {
 }
 
 func (a *Account) GetOpenAIApiKey() string {
-	if !a.IsOpenAIApiKey() {
+	if !a.IsOpenAICompatibleAPIKey() {
 		return ""
 	}
-	return a.GetCredential("api_key")
+	return strings.TrimSpace(a.GetCredential("api_key"))
 }
 
 func (a *Account) GetOpenAIUserAgent() string {
@@ -1162,6 +1507,12 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 // and the final model produced by account-level mapping. API-key accounts must
 // keep an image model after mapping; OAuth accounts implement Images through
 // the Responses bridge and therefore do not apply this model constraint.
+// SupportsOpenAIImageRequest validates the account transport capability and that
+// account-level mapping yields a non-empty model. API-key accounts forward the
+// mapped model name upstream verbatim, so any model name is accepted: self-hosted
+// and relay upstreams use their own image model names, and requiring a
+// gpt-image-*/grok-imagine prefix here would silently exclude every account for
+// such upstreams.
 func (a *Account) SupportsOpenAIImageRequest(capability OpenAIImagesCapability, requestedModel string) bool {
 	if !a.SupportsOpenAIImageCapability(capability) {
 		return false
@@ -1172,7 +1523,7 @@ func (a *Account) SupportsOpenAIImageRequest(capability OpenAIImagesCapability, 
 	if a.Type != AccountTypeAPIKey {
 		return false
 	}
-	return isOpenAIImageGenerationModel(a.GetMappedModel(requestedModel))
+	return strings.TrimSpace(a.GetMappedModel(requestedModel)) != ""
 }
 
 func (a *Account) GetChatGPTUserID() string {
@@ -1414,6 +1765,21 @@ func (a *Account) IsOpenAIWSForceHTTPEnabled() bool {
 	return ok && enabled
 }
 
+// IsOpenAIResponsesFlattenNamespacesEnabled 返回账号级"摊平 Codex namespace 工具"开关。
+// 字段：accounts.extra.openai_responses_flatten_namespaces，缺省 false（原样保留）。
+//
+// namespace 是 Codex 后端定义的私有扩展，OAuth 出口恒为 chatgpt.com/backend-api/codex
+// （buildUpstreamRequest 只对 API Key 账号取 base_url），即定义方本身，因此默认保留。
+// 该开关只为把流量转发到不认识 namespace 的兼容上游的部署保留退路：打开后恢复
+// 旧版本的摊平行为。仅对 OpenAI OAuth 账号有效。
+func (a *Account) IsOpenAIResponsesFlattenNamespacesEnabled() bool {
+	if a == nil || !a.IsOpenAI() || a.Extra == nil {
+		return false
+	}
+	enabled, ok := a.Extra["openai_responses_flatten_namespaces"].(bool)
+	return ok && enabled
+}
+
 // IsOpenAIWSAllowStoreRecoveryEnabled 返回账号级 store 恢复开关。
 // 字段：accounts.extra.openai_ws_allow_store_recovery。
 func (a *Account) IsOpenAIWSAllowStoreRecoveryEnabled() bool {
@@ -1451,7 +1817,9 @@ const (
 // 三态：default（跟随渠道）/ enabled（强制开启）/ disabled（强制关闭）。
 // 兼容旧 bool 值：true→enabled, false→default（并记录 debug 日志）。
 func (a *Account) GetWebSearchEmulationMode() string {
-	if a == nil || a.Platform != PlatformAnthropic || a.Type != AccountTypeAPIKey || a.Extra == nil {
+	// OpenAI API Key 账号会经 /v1/messages 进来；其上游（如 DeepSeek 的
+	// Chat Completions）没有 web_search 工具。
+	if a == nil || a.Type != AccountTypeAPIKey || a.Extra == nil || (a.Platform != PlatformAnthropic && a.Platform != PlatformOpenAI) {
 		return WebSearchModeDefault
 	}
 	raw := a.Extra[featureKeyWebSearchEmulation]
@@ -2339,4 +2707,15 @@ func parseExtraInt(value any) int {
 		}
 	}
 	return 0
+}
+
+// PrepareSharedSnapshot parses model mappings before publishing an immutable
+// snapshot master. Callers receive top-level copies and must never mutate shared
+// credentials, Extra, or nested collections in place.
+func (a *Account) PrepareSharedSnapshot() {
+	if a == nil {
+		return
+	}
+	a.GetModelMapping()
+	a.modelMappingCacheShared = true
 }

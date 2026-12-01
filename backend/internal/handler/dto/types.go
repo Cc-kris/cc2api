@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/shopspring/decimal"
 )
 
 type User struct {
@@ -90,13 +92,15 @@ type APIKey struct {
 }
 
 type Group struct {
-	ID             int64   `json:"id"`
-	Name           string  `json:"name"`
-	Description    string  `json:"description"`
-	Platform       string  `json:"platform"`
-	RateMultiplier float64 `json:"rate_multiplier"`
-	IsExclusive    bool    `json:"is_exclusive"`
-	Status         string  `json:"status"`
+	SearchPricePer1K      *decimal.Decimal `json:"search_price_per_1k"`
+	WebSearchPricePerCall *decimal.Decimal `json:"web_search_price_per_call"`
+	ID                    int64            `json:"id"`
+	Name                  string           `json:"name"`
+	Description           string           `json:"description"`
+	Platform              string           `json:"platform"`
+	RateMultiplier        float64          `json:"rate_multiplier"`
+	IsExclusive           bool             `json:"is_exclusive"`
+	Status                string           `json:"status"`
 
 	SubscriptionType string   `json:"subscription_type"`
 	DailyLimitUSD    *float64 `json:"daily_limit_usd"`
@@ -104,17 +108,19 @@ type Group struct {
 	MonthlyLimitUSD  *float64 `json:"monthly_limit_usd"`
 
 	// 图片生成计费配置（仅 antigravity 平台使用）
-	AllowImageGeneration bool     `json:"allow_image_generation"`
-	ImageRateIndependent bool     `json:"image_rate_independent"`
-	ImageRateMultiplier  float64  `json:"image_rate_multiplier"`
-	ImagePrice1K         *float64 `json:"image_price_1k"`
-	ImagePrice2K         *float64 `json:"image_price_2k"`
-	ImagePrice4K         *float64 `json:"image_price_4k"`
-	VideoRateIndependent bool     `json:"video_rate_independent"`
-	VideoRateMultiplier  float64  `json:"video_rate_multiplier"`
-	VideoPrice480P       *float64 `json:"video_price_480p"`
-	VideoPrice720P       *float64 `json:"video_price_720p"`
-	VideoPrice1080P      *float64 `json:"video_price_1080p"`
+	AllowImageGeneration bool                          `json:"allow_image_generation"`
+	ImageCountBilling    bool                          `json:"image_count_billing"`
+	ImageRateIndependent bool                          `json:"image_rate_independent"`
+	ImageRateMultiplier  float64                       `json:"image_rate_multiplier"`
+	ImagePrice1K         *float64                      `json:"image_price_1k"`
+	ImagePrice2K         *float64                      `json:"image_price_2k"`
+	ImagePrice4K         *float64                      `json:"image_price_4k"`
+	VideoRateIndependent bool                          `json:"video_rate_independent"`
+	VideoRateMultiplier  float64                       `json:"video_rate_multiplier"`
+	VideoPrice480P       *float64                      `json:"video_price_480p"`
+	VideoPrice720P       *float64                      `json:"video_price_720p"`
+	VideoPrice1080P      *float64                      `json:"video_price_1080p"`
+	VideoModelPrices     map[string]map[string]float64 `json:"video_model_prices,omitempty"`
 
 	// Claude Code 客户端限制
 	ClaudeCodeOnly  bool   `json:"claude_code_only"`
@@ -131,6 +137,9 @@ type Group struct {
 
 	// RPMLimit 分组级每分钟请求数上限（0 = 不限制），设置后覆盖用户级 rpm_limit。
 	RPMLimit int `json:"rpm_limit"`
+
+	// FailoverOnAnyError 任意上游错误都切换分组内其他账号
+	FailoverOnAnyError bool `json:"failover_on_any_error"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -151,6 +160,7 @@ type AdminGroup struct {
 	// OpenAI Messages 调度配置（仅 openai 平台使用）
 	DefaultMappedModel          string                                   `json:"default_mapped_model"`
 	MessagesDispatchModelConfig domain.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
+	ModelsListConfig            domain.GroupModelsListConfig             `json:"models_list_config"`
 
 	// 支持的模型系列（仅 antigravity 平台使用）
 	SupportedModelScopes    []string       `json:"supported_model_scopes"`
@@ -160,7 +170,9 @@ type AdminGroup struct {
 	RateLimitedAccountCount int64          `json:"rate_limited_account_count,omitempty"`
 
 	// 分组排序
-	SortOrder int `json:"sort_order"`
+	SortOrder                 int                                  `json:"sort_order"`
+	LongContextPricingEnabled bool                                 `json:"long_context_pricing_enabled"`
+	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
 }
 
 type Account struct {
@@ -272,6 +284,8 @@ type Account struct {
 
 	GroupIDs []int64  `json:"group_ids,omitempty"`
 	Groups   []*Group `json:"groups,omitempty"`
+	// Only populated on an admin account detail response.
+	GrokModelDiagnostics *service.GrokModelDiagnostics `json:"grok_model_diagnostics,omitempty"`
 }
 
 type AccountGroup struct {
@@ -445,6 +459,8 @@ type UsageLog struct {
 	// ReasoningEffort is the request's reasoning effort level.
 	// OpenAI: "low"/"medium"/"high"/"xhigh"; Claude: "low"/"medium"/"high"/"max".
 	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
+	// RequestedReasoningEffort 是映射前客户端请求的推理强度（V03-R11，用户可见）。
+	RequestedReasoningEffort *string `json:"requested_reasoning_effort,omitempty"`
 	// InboundEndpoint is the client-facing API endpoint path, e.g. /v1/chat/completions.
 	InboundEndpoint *string `json:"inbound_endpoint,omitempty"`
 	// UpstreamEndpoint is the normalized upstream endpoint path, e.g. /v1/responses.
@@ -455,6 +471,7 @@ type UsageLog struct {
 
 	InputTokens         int `json:"input_tokens"`
 	OutputTokens        int `json:"output_tokens"`
+	ImageInputTokens    int `json:"image_input_tokens"` // input_tokens 中图片部分的数量（V03-T14）
 	ImageOutputTokens   int `json:"image_output_tokens"`
 	CacheCreationTokens int `json:"cache_creation_tokens"`
 	CacheReadTokens     int `json:"cache_read_tokens"`
@@ -463,6 +480,7 @@ type UsageLog struct {
 	CacheCreation1hTokens int `json:"cache_creation_1h_tokens"`
 
 	InputCost         float64 `json:"input_cost"`
+	ImageInputCost    float64 `json:"image_input_cost"` // 从 input_cost 中拆出的图片输入费用（V03-T14）
 	OutputCost        float64 `json:"output_cost"`
 	ImageOutputCost   float64 `json:"image_output_cost"`
 	CacheCreationCost float64 `json:"cache_creation_cost"`
@@ -528,6 +546,16 @@ type AdminUsageLog struct {
 
 	// IPAddress 用户请求 IP（仅管理员可见）
 	IPAddress *string `json:"ip_address,omitempty"`
+
+	// V03-R11 用量审计字段（仅管理员可见）
+	// UpstreamResponseModel 是上游响应声明的模型。
+	UpstreamResponseModel *string `json:"upstream_response_model,omitempty"`
+	// UpstreamModelMismatch 为 nil 表示上游没有声明模型。
+	UpstreamModelMismatch *bool `json:"upstream_model_mismatch,omitempty"`
+	// SessionID 是客户端显式会话标识。
+	SessionID *string `json:"session_id,omitempty"`
+	// UpstreamRequestID 是直接上游的请求 ID，和财务上游计费单号 upstream_billing_request_id 不是一个字段。
+	UpstreamRequestID *string `json:"upstream_request_id,omitempty"`
 
 	// Account 最小账号信息（避免泄露敏感字段）
 	Account *AccountSummary `json:"account,omitempty"`

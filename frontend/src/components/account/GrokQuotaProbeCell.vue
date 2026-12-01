@@ -1,6 +1,6 @@
 <template>
-  <div v-if="visible" class="space-y-1">
-    <div class="flex flex-wrap items-center gap-1.5">
+  <div v-if="visible && (showControls || summary || error)" class="space-y-1">
+    <div v-if="showControls" class="flex flex-wrap items-center gap-1.5">
       <button
         type="button"
         class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 transition-colors hover:bg-cyan-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-cyan-300 dark:hover:bg-cyan-900/30"
@@ -36,26 +36,25 @@
     </div>
 
     <div v-if="summary" class="text-[10px] text-gray-600 dark:text-gray-300">
-      {{ summary }}
+      {{ t('admin.accounts.usageWindow.grokProbeResult', { result: summary }) }}
     </div>
     <div v-if="error" class="truncate text-[10px] text-red-600 dark:text-red-400" :title="error">
-      {{ truncatedError }}
+      {{ t('admin.accounts.usageWindow.grokProbeResult', { result: truncatedError }) }}
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { GrokQuotaProbeResult, GrokQuotaWindow } from '@/api/admin/grok'
 import type { Account } from '@/types'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   account: Account
-}>()
-
-const emit = defineEmits<{ probed: [result: GrokQuotaProbeResult] }>()
+  showControls?: boolean
+}>(), { showControls: true })
 
 const { t } = useI18n()
 
@@ -122,24 +121,33 @@ const truncatedError = computed(() => {
   return error.value.length > 80 ? `${error.value.slice(0, 80)}...` : error.value
 })
 
+let probeSequence = 0
+onBeforeUnmount(() => { probeSequence += 1 })
+
 const handleProbe = async () => {
-  if (loading.value) return
+  if (!visible.value || !props.showControls || loading.value) return
+  const accountId = props.account.id
+  const sequence = ++probeSequence
+  const isCurrent = () => sequence === probeSequence && accountId === props.account.id && visible.value
   loading.value = true
+  data.value = null
   error.value = null
   try {
-    data.value = await adminAPI.grok.queryQuota(props.account.id)
-    error.value = data.value.probe_error || null
-    emit('probed', data.value)
+    const result = await adminAPI.grok.queryQuota(accountId)
+    if (!isCurrent()) return
+    data.value = result
+    error.value = result.probe_error || null
   } catch (e) {
-    error.value = extractErrorMessage(e)
+    if (isCurrent()) error.value = extractErrorMessage(e)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
 watch(
-  () => props.account.id,
+  [() => props.account.id, visible],
   () => {
+    probeSequence += 1
     data.value = null
     error.value = null
     loading.value = false

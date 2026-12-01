@@ -75,20 +75,114 @@ type AccountStatsPricingRule struct {
 
 // ChannelModelPricing 渠道模型定价条目
 type ChannelModelPricing struct {
-	ID               int64
-	ChannelID        int64
-	Platform         string            // 所属平台（anthropic/openai/gemini/...）
-	Models           []string          // 绑定的模型列表
-	BillingMode      BillingMode       // 计费模式
-	InputPrice       *float64          // 每 token 输入价格（USD）— 向后兼容 flat 定价
-	OutputPrice      *float64          // 每 token 输出价格（USD）
-	CacheWritePrice  *float64          // 缓存写入价格
-	CacheReadPrice   *float64          // 缓存读取价格
-	ImageOutputPrice *float64          // 图片输出价格（向后兼容）
-	PerRequestPrice  *float64          // 默认按次计费价格（USD）
-	Intervals        []PricingInterval // 区间定价列表
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	ID              int64
+	ChannelID       int64
+	Platform        string      // 所属平台（anthropic/openai/gemini/...）
+	Models          []string    // 绑定的模型列表
+	BillingMode     BillingMode // 计费模式
+	InputPrice      *float64    // 每 token 输入价格（USD）— 向后兼容 flat 定价
+	OutputPrice     *float64    // 每 token 输出价格（USD）
+	CacheWritePrice *float64    // 缓存写入价格（5m；未配置 1h 价时同时作用于 1h）
+	// CacheWrite1hPrice 1h 缓存写入价；nil 时 1h 写入沿用 CacheWritePrice（V03-R07）。
+	CacheWrite1hPrice *float64
+	CacheReadPrice    *float64          // 缓存读取价格
+	ImageInputPrice   *float64          // 图片输入 token 单价；nil 时按 InputPrice 计（V03-T14）
+	ImageOutputPrice  *float64          // 图片输出价格（向后兼容）
+	PerRequestPrice   *float64          // 默认按次计费价格（USD）
+	Intervals         []PricingInterval // 区间定价列表
+	// TimePricing defines optional timezone-aware period multipliers. NULL/empty means 1.
+	TimePricing    *TimePricingConfig
+	FastMultiplier *float64
+	FlexMultiplier *float64
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+type TimePricingConfig struct {
+	Timezone string              `json:"timezone"`
+	Periods  []TimePricingPeriod `json:"periods"`
+}
+
+type TimePricingPeriod struct {
+	StartMinute int     `json:"start_minute"`
+	EndMinute   int     `json:"end_minute"`
+	Multiplier  float64 `json:"multiplier"`
+}
+
+func (c *TimePricingConfig) Validate() error {
+	if c == nil {
+		return nil
+	}
+	if strings.TrimSpace(c.Timezone) == "" {
+		return fmt.Errorf("time pricing timezone is required")
+	}
+	if _, err := time.LoadLocation(c.Timezone); err != nil {
+		return fmt.Errorf("invalid time pricing timezone: %w", err)
+	}
+	last := -1
+	for i, p := range c.Periods {
+		if p.StartMinute < 0 || p.EndMinute > 1440 || p.StartMinute >= p.EndMinute || p.Multiplier <= 0 {
+			return fmt.Errorf("invalid time pricing period %d", i)
+		}
+		if p.StartMinute < last {
+			return fmt.Errorf("overlapping time pricing periods")
+		}
+		last = p.EndMinute
+	}
+	return nil
+}
+
+func (p *ChannelModelPricing) MultiplierAt(at time.Time, tier string) float64 {
+	if p == nil {
+		return 1
+	}
+	m := 1.0
+	if p.TimePricing != nil {
+		if loc, err := time.LoadLocation(p.TimePricing.Timezone); err == nil {
+			minute := at.In(loc).Hour()*60 + at.In(loc).Minute()
+			for _, period := range p.TimePricing.Periods {
+				if minute >= period.StartMinute && minute < period.EndMinute {
+					m = period.Multiplier
+					break
+				}
+			}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "fast", "priority":
+		if p.FastMultiplier != nil && *p.FastMultiplier > 0 {
+			m *= *p.FastMultiplier
+		}
+	case "flex":
+		if p.FlexMultiplier != nil && *p.FlexMultiplier > 0 {
+			m *= *p.FlexMultiplier
+		}
+	}
+	return m
+}
+
+// ValidateModifiers validates time and service-tier modifiers before they are
+// persisted. Reads deliberately remain fail-safe: malformed historical JSON is
+// treated as multiplier 1 by MultiplierAt rather than affecting billing.
+func (p *ChannelModelPricing) ValidateModifiers() error {
+	if p == nil {
+		return nil
+	}
+	if err := p.TimePricing.Validate(); err != nil {
+		return err
+	}
+	for _, modifier := range []struct {
+		name  string
+		value *float64
+	}{
+		{name: "fast_multiplier", value: p.FastMultiplier},
+		{name: "flex_multiplier", value: p.FlexMultiplier},
+	} {
+		if modifier.value != nil && *modifier.value <= 0 {
+			return fmt.Errorf("%s must be > 0", modifier.name)
+		}
+	}
+	return nil
 }
 
 // PricingInterval 定价区间（token 区间 / 按次分层 / 图片分辨率分层）
@@ -101,11 +195,13 @@ type PricingInterval struct {
 	InputPrice      *float64 // token 模式：每 token 输入价
 	OutputPrice     *float64 // token 模式：每 token 输出价
 	CacheWritePrice *float64 // token 模式：缓存写入价
-	CacheReadPrice  *float64 // token 模式：缓存读取价
-	PerRequestPrice *float64 // 按次/图片模式：每次请求价格
-	SortOrder       int
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// CacheWrite1hPrice token 模式：区间 1h 缓存写入价；nil 时沿用 CacheWritePrice。
+	CacheWrite1hPrice *float64
+	CacheReadPrice    *float64 // token 模式：缓存读取价
+	PerRequestPrice   *float64 // 按次/图片模式：每次请求价格
+	SortOrder         int
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 // IsActive 判断渠道是否启用
@@ -182,6 +278,11 @@ func (p ChannelModelPricing) Clone() ChannelModelPricing {
 		cp.Intervals = make([]PricingInterval, len(p.Intervals))
 		copy(cp.Intervals, p.Intervals)
 	}
+	if p.TimePricing != nil {
+		cfg := *p.TimePricing
+		cfg.Periods = append([]TimePricingPeriod(nil), p.TimePricing.Periods...)
+		cp.TimePricing = &cfg
+	}
 	return cp
 }
 
@@ -250,15 +351,24 @@ func (c *Channel) IsWebSearchEmulationEnabled(platform string) bool {
 	return ok && enabled
 }
 
-// IsBedrockCCCompatEnabled 返回该渠道是否启用了 Bedrock CC 兼容模式。
-// 一旦启用，该渠道下所有请求都会应用 CC 兼容转换，不区分账号 platform。
+// IsBedrockCCCompatEnabled 返回该渠道对指定账号 platform 是否启用了 Bedrock CC 兼容模式。
+//
+// 支持两种已保存形态：
+//   - 新形态：per-platform map，如 {"anthropic": true}，只对 map 中值为 true 的平台生效。
+//   - legacy 形态：布尔值 true，对所有平台生效（兼容旧数据）。
 func (c *Channel) IsBedrockCCCompatEnabled(platform string) bool {
 	if c == nil || c.FeaturesConfig == nil {
 		return false
 	}
-	// 直接检查 bedrock_cc_compat 开关，不再检查 platform 子字段
-	enabled, ok := c.FeaturesConfig[featureKeyBedrockCCCompat].(bool)
-	return ok && enabled
+	switch v := c.FeaturesConfig[featureKeyBedrockCCCompat].(type) {
+	case bool:
+		return v
+	case map[string]any:
+		enabled, ok := v[platform].(bool)
+		return ok && enabled
+	default:
+		return false
+	}
 }
 
 // deepCopyFeaturesConfig creates a deep copy of FeaturesConfig to prevent cache pollution.
@@ -334,6 +444,7 @@ func validateIntervalPrices(iv *PricingInterval, idx int) error {
 		{"input_price", iv.InputPrice},
 		{"output_price", iv.OutputPrice},
 		{"cache_write_price", iv.CacheWritePrice},
+		{"cache_write_1h_price", iv.CacheWrite1hPrice},
 		{"cache_read_price", iv.CacheReadPrice},
 		{"per_request_price", iv.PerRequestPrice},
 	}

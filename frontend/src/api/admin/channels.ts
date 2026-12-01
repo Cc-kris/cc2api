@@ -16,9 +16,21 @@ export interface PricingInterval {
   input_price: number | null
   output_price: number | null
   cache_write_price: number | null
+  cache_write_1h_price?: number | null
   cache_read_price: number | null
   per_request_price: number | null
   sort_order: number
+}
+
+export interface TimePricingPeriod {
+  start_minute: number
+  end_minute: number
+  multiplier: number
+}
+
+export interface TimePricingConfig {
+  timezone: string
+  periods: TimePricingPeriod[]
 }
 
 export interface ChannelModelPricing {
@@ -29,10 +41,15 @@ export interface ChannelModelPricing {
   input_price: number | null
   output_price: number | null
   cache_write_price: number | null
+  cache_write_1h_price?: number | null
   cache_read_price: number | null
+  image_input_price?: number | null
   image_output_price: number | null
   per_request_price: number | null
-  intervals: PricingInterval[]
+	intervals: PricingInterval[]
+	time_pricing?: TimePricingConfig | null
+	fast_multiplier?: number | null
+	flex_multiplier?: number | null
 }
 
 export interface AccountStatsPricingRule {
@@ -154,6 +171,7 @@ export interface ModelDefaultPricing {
   output_price?: number
   cache_write_price?: number
   cache_read_price?: number
+  image_input_price?: number
   image_output_price?: number
 }
 

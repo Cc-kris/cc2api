@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -342,6 +343,7 @@ func TestAPIContracts(t *testing.T) {
 						"id": 10,
 						"name": "Group One",
 						"description": "desc",
+						"failover_on_any_error": false,
 						"platform": "anthropic",
 						"rate_multiplier": 1.5,
 						"is_exclusive": false,
@@ -356,6 +358,8 @@ func TestAPIContracts(t *testing.T) {
 						"video_price_480p": null,
 						"video_price_720p": null,
 						"video_price_1080p": null,
+						"search_price_per_1k": null,
+						"web_search_price_per_call": null,
 						"allow_image_generation": false,
 						"image_rate_independent": false,
 						"image_rate_multiplier": 0,
@@ -368,6 +372,8 @@ func TestAPIContracts(t *testing.T) {
 						"require_oauth_only": false,
 						"require_privacy_set": false,
 						"rpm_limit": 0,
+						"failover_on_any_error": false,
+						"image_count_billing": false,
 						"created_at": "2025-01-02T03:04:05Z",
 						"updated_at": "2025-01-02T03:04:05Z"
 					}
@@ -567,12 +573,14 @@ func TestAPIContracts(t *testing.T) {
 								"subscription_id": null,
 							"input_tokens": 10,
 							"output_tokens": 20,
+							"image_input_tokens": 0,
 							"image_output_tokens": 0,
 							"cache_creation_tokens": 1,
 							"cache_read_tokens": 2,
 							"cache_creation_5m_tokens": 0,
 							"cache_creation_1h_tokens": 0,
 							"input_cost": 0,
+							"image_input_cost": 0,
 							"output_cost": 0,
 							"image_output_cost": 0,
 							"cache_creation_cost": 0,
@@ -683,7 +691,12 @@ func TestAPIContracts(t *testing.T) {
 					"email_verify_enabled": false,
 					"registration_email_suffix_whitelist": [],
 					"promo_code_enabled": true,
-					"password_reset_enabled": false,
+						"password_reset_enabled": false,
+						"announcement_translation_api_key_configured": false,
+						"announcement_translation_base_url": "",
+						"announcement_translation_enabled": false,
+						"announcement_translation_model": "",
+						"announcement_translation_timeout_seconds": 90,
 						"frontend_url": "",
 						"local_response_cache_enabled": false,
 						"totp_enabled": false,
@@ -729,6 +742,7 @@ func TestAPIContracts(t *testing.T) {
 						"dingtalk_connect_sync_display_name_attr_name": "钉钉姓名",
 						"oidc_connect_enabled": false,
 						"oidc_connect_provider_name": "OIDC",
+						"group_usage_rollup_enabled": true,
 						"oidc_connect_client_id": "",
 						"oidc_connect_client_secret_configured": false,
 						"oidc_connect_issuer_url": "",
@@ -808,7 +822,7 @@ func TestAPIContracts(t *testing.T) {
 					"force_email_on_third_party_signup": false,
 					"default_concurrency": 5,
 					"default_balance": 1.25,
-					"default_platform_quotas": {"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"seedace":{"daily":null,"weekly":null,"monthly":null}},
+					"default_platform_quotas": {"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"seedace":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
 					"auth_source_default_email_platform_quotas": null,
 					"auth_source_default_github_platform_quotas": null,
 					"auth_source_default_google_platform_quotas": null,
@@ -829,11 +843,13 @@ func TestAPIContracts(t *testing.T) {
 						"fallback_model_openai": "gpt-4o",
 						"enable_identity_patch": true,
 						"identity_patch_prompt": "",
-						"invitation_code_enabled": false,
+					"invitation_code_enabled": false,
 						"home_content": "",
 					"hide_ccs_import_button": false,
 					"purchase_subscription_enabled": false,
 					"purchase_subscription_url": "",
+					"registration_domain_limit_enabled": false,
+					"registration_domain_limit_per_domain": 3,
 					"table_default_page_size": 20,
 						"table_page_size_options": [10, 20, 50, 100],
 					"min_claude_code_version": "",
@@ -843,6 +859,14 @@ func TestAPIContracts(t *testing.T) {
 					"enable_cch_signing": false,
 					"enable_anthropic_cache_ttl_1h_injection": false,
 					"rewrite_message_cache_control": false,
+					"enable_client_dateline_normalization": true,
+					"claude_code_client_version": "",
+					"claude_code_client_version_synced": "",
+					"claude_code_version_auto_sync_enabled": true,
+					"enable_claude_oauth_system_prompt_injection": true,
+					"claude_oauth_system_prompt": "",
+					"claude_oauth_system_prompt_blocks": "",
+					"enable_client_dateline_normalization": true,
 					"antigravity_user_agent_version": "",
 					"enable_fingerprint_unification": true,
 					"enable_metadata_passthrough": false,
@@ -851,11 +875,36 @@ func TestAPIContracts(t *testing.T) {
 					"payment_visible_method_wxpay_source": "official_wxpay",
 					"payment_visible_method_alipay_enabled": true,
 					"payment_visible_method_wxpay_enabled": false,
+					"account_scheduling_thresholds": {
+						"anthropic": 100,
+						"grok": 100,
+						"openai": 100
+					},
+					"openai_apikey_health_breaker_settings": {"enabled":false,"window_minutes":2,"failure_threshold":10,"cooldown_minutes":5},
 					"openai_advanced_scheduler_enabled": true,
+					"openai_advanced_scheduler_lb_top_k": "",
+					"openai_advanced_scheduler_sticky_weighted_enabled": false,
+					"openai_advanced_scheduler_subscription_priority_enabled": false,
+					"openai_advanced_scheduler_weight_error_rate": "",
+					"openai_advanced_scheduler_weight_load": "",
+					"openai_advanced_scheduler_weight_previous_response": "",
+					"openai_advanced_scheduler_weight_priority": "",
+					"openai_advanced_scheduler_weight_queue": "",
+					"openai_advanced_scheduler_weight_reset": "",
+					"openai_advanced_scheduler_weight_session_sticky": "",
+					"openai_advanced_scheduler_weight_ttft": "",
 					"openai_codex_user_agent":           "",
+					"openai_codex_client_version":        "",
+					"openai_codex_client_version_synced": "",
+					"openai_codex_version_auto_sync_enabled": true,
+					"grok_default_text_model": "grok-4.6",
+					"grok_default_base_url_mode": "cli",
+					"grok_cross_client_model_map_enabled": false,
 					"openai_fast_policy_settings": {
 						"rules": []
 					},
+					"openai_remote_compaction_v2_enabled": true,
+					"openai_team_linked_resolver_enabled": true,
 					"custom_menu_items": [],
 					"custom_endpoints": [],
 					"payment_enabled": false,
@@ -894,6 +943,7 @@ func TestAPIContracts(t *testing.T) {
 					"sales_pricing_version":            "legacy",
 					"sales_pricing_shadow_started_at":  null,
 					"sales_pricing_v2_enabled_at":      null,
+					"sales_pricing_resolver_enabled": true,
 					"risk_control_enabled": false,
 					"affiliate_enabled": false,
 					"wechat_connect_enabled": false,
@@ -964,6 +1014,11 @@ func TestAPIContracts(t *testing.T) {
 					"frontend_url": "",
 						"local_response_cache_enabled": false,
 						"invitation_code_enabled": false,
+						"announcement_translation_api_key_configured": false,
+						"announcement_translation_base_url": "",
+						"announcement_translation_enabled": false,
+						"announcement_translation_model": "",
+						"announcement_translation_timeout_seconds": 90,
 						"totp_enabled": false,
 						"totp_encryption_key_configured": false,
 						"login_agreement_enabled": false,
@@ -1007,6 +1062,7 @@ func TestAPIContracts(t *testing.T) {
 					"dingtalk_connect_sync_display_name_attr_name": "钉钉姓名",
 					"oidc_connect_enabled": true,
 					"oidc_connect_provider_name": "ConfigOIDC",
+					"group_usage_rollup_enabled": true,
 					"oidc_connect_client_id": "oidc-config-client",
 					"oidc_connect_client_secret_configured": true,
 					"oidc_connect_issuer_url": "https://issuer.example.com",
@@ -1048,9 +1104,11 @@ func TestAPIContracts(t *testing.T) {
 					"hide_ccs_import_button": false,
 					"purchase_subscription_enabled": false,
 					"purchase_subscription_url": "",
+					"registration_domain_limit_enabled": false,
+					"registration_domain_limit_per_domain": 3,
 					"table_default_page_size": 20,
 					"table_page_size_options": [10, 20, 50],
-					"default_platform_quotas": {"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"seedace":{"daily":null,"weekly":null,"monthly":null}},
+					"default_platform_quotas": {"anthropic":{"daily":null,"weekly":null,"monthly":null},"antigravity":{"daily":null,"weekly":null,"monthly":null},"deepseek":{"daily":null,"weekly":null,"monthly":null},"gemini":{"daily":null,"weekly":null,"monthly":null},"grok":{"daily":null,"weekly":null,"monthly":null},"kimi":{"daily":null,"weekly":null,"monthly":null},"openai":{"daily":null,"weekly":null,"monthly":null},"seedace":{"daily":null,"weekly":null,"monthly":null},"zhipu":{"daily":null,"weekly":null,"monthly":null}},
 					"auth_source_default_email_platform_quotas": null,
 					"auth_source_default_github_platform_quotas": null,
 					"auth_source_default_google_platform_quotas": null,
@@ -1088,17 +1146,50 @@ func TestAPIContracts(t *testing.T) {
 					"enable_cch_signing": false,
 					"enable_anthropic_cache_ttl_1h_injection": false,
 					"rewrite_message_cache_control": false,
+					"enable_client_dateline_normalization": true,
+					"claude_code_client_version": "",
+					"claude_code_client_version_synced": "",
+					"claude_code_version_auto_sync_enabled": true,
+					"enable_claude_oauth_system_prompt_injection": true,
+					"claude_oauth_system_prompt": "",
+					"claude_oauth_system_prompt_blocks": "",
+					"enable_client_dateline_normalization": true,
 					"antigravity_user_agent_version": "",
 					"web_search_emulation_enabled": false,
 					"payment_visible_method_alipay_source": "",
 					"payment_visible_method_wxpay_source": "",
 					"payment_visible_method_alipay_enabled": false,
 					"payment_visible_method_wxpay_enabled": false,
+					"account_scheduling_thresholds": {
+						"anthropic": 100,
+						"grok": 100,
+						"openai": 100
+					},
+					"openai_apikey_health_breaker_settings": {"enabled":false,"window_minutes":2,"failure_threshold":10,"cooldown_minutes":5},
 					"openai_advanced_scheduler_enabled": false,
+					"openai_advanced_scheduler_lb_top_k": "",
+					"openai_advanced_scheduler_sticky_weighted_enabled": false,
+					"openai_advanced_scheduler_subscription_priority_enabled": false,
+					"openai_advanced_scheduler_weight_error_rate": "",
+					"openai_advanced_scheduler_weight_load": "",
+					"openai_advanced_scheduler_weight_previous_response": "",
+					"openai_advanced_scheduler_weight_priority": "",
+					"openai_advanced_scheduler_weight_queue": "",
+					"openai_advanced_scheduler_weight_reset": "",
+					"openai_advanced_scheduler_weight_session_sticky": "",
+					"openai_advanced_scheduler_weight_ttft": "",
 					"openai_codex_user_agent":           "",
+					"openai_codex_client_version":        "",
+					"openai_codex_client_version_synced": "",
+					"openai_codex_version_auto_sync_enabled": true,
+					"grok_default_text_model": "grok-4.6",
+					"grok_default_base_url_mode": "cli",
+					"grok_cross_client_model_map_enabled": false,
 					"openai_fast_policy_settings": {
 						"rules": []
 					},
+					"openai_remote_compaction_v2_enabled": true,
+					"openai_team_linked_resolver_enabled": true,
 					"payment_enabled": false,
 					"payment_min_amount": 0,
 					"payment_max_amount": 0,
@@ -1136,6 +1227,7 @@ func TestAPIContracts(t *testing.T) {
 					"sales_pricing_shadow_started_at":  null,
 					"sales_pricing_v2_enabled_at":      null,
 					"risk_control_enabled": false,
+					"sales_pricing_resolver_enabled": true,
 					"affiliate_enabled": false,
 					"wechat_connect_enabled": true,
 					"wechat_connect_app_id": "wx-open-config",
@@ -1411,6 +1503,16 @@ func (r *stubUserRepo) GetByEmail(ctx context.Context, email string) (*service.U
 		}
 	}
 	return nil, service.ErrUserNotFound
+}
+
+func (r *stubUserRepo) CountByEmailDomain(ctx context.Context, domain string) (int, error) {
+	count := 0
+	for _, user := range r.users {
+		if strings.HasSuffix(strings.ToLower(user.Email), "@"+strings.ToLower(domain)) {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (r *stubUserRepo) GetFirstAdmin(ctx context.Context) (*service.User, error) {
@@ -1795,13 +1897,18 @@ func (s *stubAccountRepo) IncrementQuotaUsed(ctx context.Context, id int64, amou
 	return errors.New("not implemented")
 }
 
-func (s *stubAccountRepo) ResetQuotaUsed(ctx context.Context, id int64) error {
+func (s *stubAccountRepo) ResetQuotaUsedAndClearRateLimitCooldown(ctx context.Context, id int64) error {
 	return errors.New("not implemented")
 }
 
 func (s *stubAccountRepo) BulkUpdate(ctx context.Context, ids []int64, updates service.AccountBulkUpdate) (int64, error) {
 	s.bulkUpdateIDs = append([]int64{}, ids...)
 	return int64(len(ids)), nil
+}
+
+func (s *stubAccountRepo) BulkUpdateWithGroupsValidated(ctx context.Context, ids []int64, updates service.AccountBulkUpdate, groupIDs []int64, expectedTargets []service.AccountBulkUpdateTarget, checkMixedChannel bool) ([]int64, error) {
+	s.bulkUpdateIDs = append([]int64{}, ids...)
+	return append([]int64(nil), ids...), nil
 }
 
 func (s *stubAccountRepo) ListCRSAccountIDs(ctx context.Context) (map[string]int64, error) {
@@ -1956,6 +2063,10 @@ func (stubUserSubscriptionRepo) Create(ctx context.Context, sub *service.UserSub
 }
 func (stubUserSubscriptionRepo) GetByID(ctx context.Context, id int64) (*service.UserSubscription, error) {
 	return nil, errors.New("not implemented")
+}
+
+func (r stubUserSubscriptionRepo) GetByIDForUpdate(ctx context.Context, id int64) (*service.UserSubscription, error) {
+	return r.GetByID(ctx, id)
 }
 func (stubUserSubscriptionRepo) GetByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
 	return nil, errors.New("not implemented")
@@ -2380,7 +2491,7 @@ func (r *stubUsageLogRepo) GetUserUsageTrend(ctx context.Context, startTime, end
 	return nil, errors.New("not implemented")
 }
 
-func (r *stubUsageLogRepo) GetUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int) (*usagestats.UserSpendingRankingResponse, error) {
+func (r *stubUsageLogRepo) GetUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int, userID ...int64) (*usagestats.UserSpendingRankingResponse, error) {
 	return nil, errors.New("not implemented")
 }
 

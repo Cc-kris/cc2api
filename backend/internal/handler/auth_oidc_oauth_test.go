@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -61,10 +62,10 @@ func TestOIDCParseAndValidateIDToken(t *testing.T) {
 
 	kid := "kid-1"
 	jwks := oidcJWKSet{Keys: []oidcJWK{buildRSAJWK(kid, &priv.PublicKey)}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	jwksTransport := oidcFixtureTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/jwks", r.URL.Path)
 		require.NoError(t, json.NewEncoder(w).Encode(jwks))
-	}))
-	defer srv.Close()
+	})}
 
 	now := time.Now()
 	claims := oidcIDTokenClaims{
@@ -87,17 +88,18 @@ func TestOIDCParseAndValidateIDToken(t *testing.T) {
 	cfg := config.OIDCConnectConfig{
 		ClientID:           "client-1",
 		IssuerURL:          "https://issuer.example.com",
-		JWKSURL:            srv.URL,
+		JWKSURL:            oidcFixtureOrigin + "/jwks",
 		AllowedSigningAlgs: "RS256",
 		ClockSkewSeconds:   120,
 	}
+	ctx := withOIDCFixtureTransport(context.Background(), jwksTransport)
 
-	parsed, err := oidcParseAndValidateIDToken(context.Background(), cfg, signed, "nonce-ok")
+	parsed, err := oidcParseAndValidateIDToken(ctx, cfg, signed, "nonce-ok")
 	require.NoError(t, err)
 	require.Equal(t, "subject-1", parsed.Subject)
 	require.Equal(t, "https://issuer.example.com", parsed.Issuer)
 
-	_, err = oidcParseAndValidateIDToken(context.Background(), cfg, signed, "bad-nonce")
+	_, err = oidcParseAndValidateIDToken(ctx, cfg, signed, "bad-nonce")
 	require.Error(t, err)
 }
 
@@ -119,6 +121,32 @@ func TestOIDCParseUserInfoIncludesSuggestedProfile(t *testing.T) {
 	require.Equal(t, "https://cdn.example/avatar.png", claims.AvatarURL)
 	require.NotNil(t, claims.EmailVerified)
 	require.True(t, *claims.EmailVerified)
+}
+
+// oidcFixtureOrigin is the only origin OIDC fixture providers answer for.
+const oidcFixtureOrigin = "https://oidc-fixture.invalid"
+
+// oidcFixtureTransport serves outbound OIDC requests by calling handler directly.
+// It accepts only exact https://oidc-fixture.invalid requests, never opens a socket,
+// and never delegates to http.DefaultTransport.
+type oidcFixtureTransport struct {
+	handler http.Handler
+}
+
+func (t oidcFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" || r.URL.Host != "oidc-fixture.invalid" {
+		return nil, fmt.Errorf("oidc fixture: unexpected origin %q", r.URL.String())
+	}
+	recorder := httptest.NewRecorder()
+	t.handler.ServeHTTP(recorder, r)
+	resp := recorder.Result()
+	resp.Request = r
+	return resp, nil
+}
+
+// withOIDCFixtureTransport attaches the fixture transport to ctx for the OIDC callback under test.
+func withOIDCFixtureTransport(ctx context.Context, rt http.RoundTripper) context.Context {
+	return context.WithValue(ctx, oidcHTTPRoundTripperKey{}, rt)
 }
 
 func buildRSAJWK(kid string, pub *rsa.PublicKey) oidcJWK {
@@ -220,7 +248,7 @@ func TestOIDCOAuthStartOmitsPKCEAndNonceWhenDisabled(t *testing.T) {
 }
 
 func TestOIDCOAuthCallbackAllowsOptionalPKCEAndIDTokenValidation(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := oidcFixtureTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			require.NoError(t, r.ParseForm())
@@ -233,17 +261,16 @@ func TestOIDCOAuthCallbackAllowsOptionalPKCEAndIDTokenValidation(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer upstream.Close()
+	})}
 
 	handler, client := newOIDCOAuthHandlerAndClient(t, false, config.OIDCConnectConfig{
 		Enabled:              true,
 		ClientID:             "oidc-client",
 		ClientSecret:         "oidc-secret",
 		IssuerURL:            "https://issuer.example.com",
-		AuthorizeURL:         upstream.URL + "/authorize",
-		TokenURL:             upstream.URL + "/token",
-		UserInfoURL:          upstream.URL + "/userinfo",
+		AuthorizeURL:         oidcFixtureOrigin + "/authorize",
+		TokenURL:             oidcFixtureOrigin + "/token",
+		UserInfoURL:          oidcFixtureOrigin + "/userinfo",
 		Scopes:               "openid profile email",
 		RedirectURL:          "https://api.example.com/api/v1/auth/oauth/oidc/callback",
 		FrontendRedirectURL:  "/auth/oidc/callback",
@@ -257,6 +284,7 @@ func TestOIDCOAuthCallbackAllowsOptionalPKCEAndIDTokenValidation(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/oidc/callback?code=oidc-code&state=state-123", nil)
+	req = req.WithContext(withOIDCFixtureTransport(req.Context(), upstream))
 	req.AddCookie(encodedCookie(oidcOAuthStateCookieName, "state-123"))
 	req.AddCookie(encodedCookie(oidcOAuthRedirectCookie, "/dashboard"))
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentLogin))
@@ -271,7 +299,7 @@ func TestOIDCOAuthCallbackAllowsOptionalPKCEAndIDTokenValidation(t *testing.T) {
 }
 
 func TestOIDCOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUser(t *testing.T) {
-	cfg, cleanup := newOIDCTestProvider(t, oidcProviderFixture{
+	cfg, fixture := newOIDCTestProvider(t, oidcProviderFixture{
 		Subject:           "oidc-subject-login",
 		PreferredUsername: "oidc_login",
 		DisplayName:       "OIDC Login Display",
@@ -279,7 +307,6 @@ func TestOIDCOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUser(t *t
 		Email:             "oidc-login@example.com",
 		EmailVerified:     true,
 	})
-	defer cleanup()
 
 	handler, client := newOIDCOAuthHandlerAndClient(t, false, cfg)
 	t.Cleanup(func() { _ = client.Close() })
@@ -311,7 +338,7 @@ func TestOIDCOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUser(t *t
 	req.AddCookie(encodedCookie(oidcOAuthNonceCookie, "nonce-oidc-subject-login"))
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentLogin))
 	req.AddCookie(encodedCookie(oauthPendingBrowserCookieName, "browser-123"))
-	c.Request = req
+	c.Request = req.WithContext(withOIDCFixtureTransport(req.Context(), fixture))
 
 	handler.OIDCOAuthCallback(c)
 
@@ -342,12 +369,11 @@ func TestOIDCOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUser(t *t
 }
 
 func TestOIDCOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
-	cfg, cleanup := newOIDCTestProvider(t, oidcProviderFixture{
+	cfg, fixture := newOIDCTestProvider(t, oidcProviderFixture{
 		Subject:           "oidc-disabled-subject",
 		PreferredUsername: "oidc_disabled",
 		DisplayName:       "OIDC Disabled",
 	})
-	defer cleanup()
 
 	handler, client := newOIDCOAuthHandlerAndClient(t, false, cfg)
 	t.Cleanup(func() { _ = client.Close() })
@@ -378,7 +404,7 @@ func TestOIDCOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
 	req.AddCookie(encodedCookie(oidcOAuthNonceCookie, "nonce-oidc-disabled-subject"))
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentLogin))
 	req.AddCookie(encodedCookie(oauthPendingBrowserCookieName, "browser-disabled"))
-	c.Request = req
+	c.Request = req.WithContext(withOIDCFixtureTransport(req.Context(), fixture))
 
 	handler.OIDCOAuthCallback(c)
 
@@ -392,7 +418,7 @@ func TestOIDCOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
 }
 
 func TestOIDCOAuthCallbackCreatesBindPendingSessionForCompatEmailUser(t *testing.T) {
-	cfg, cleanup := newOIDCTestProvider(t, oidcProviderFixture{
+	cfg, fixture := newOIDCTestProvider(t, oidcProviderFixture{
 		Subject:           "oidc-subject-compat",
 		PreferredUsername: "oidc_compat",
 		DisplayName:       "OIDC Compat Display",
@@ -400,7 +426,6 @@ func TestOIDCOAuthCallbackCreatesBindPendingSessionForCompatEmailUser(t *testing
 		Email:             "legacy@example.com",
 		EmailVerified:     true,
 	})
-	defer cleanup()
 
 	handler, client := newOIDCOAuthHandlerAndClient(t, false, cfg)
 	t.Cleanup(func() { _ = client.Close() })
@@ -424,7 +449,7 @@ func TestOIDCOAuthCallbackCreatesBindPendingSessionForCompatEmailUser(t *testing
 	req.AddCookie(encodedCookie(oidcOAuthNonceCookie, "nonce-oidc-subject-compat"))
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentLogin))
 	req.AddCookie(encodedCookie(oauthPendingBrowserCookieName, "browser-compat"))
-	c.Request = req
+	c.Request = req.WithContext(withOIDCFixtureTransport(req.Context(), fixture))
 
 	handler.OIDCOAuthCallback(c)
 
@@ -457,7 +482,7 @@ func TestOIDCOAuthCallbackCreatesBindPendingSessionForCompatEmailUser(t *testing
 }
 
 func TestOIDCOAuthCallbackAllowsCompatEmailBindWhenUpstreamEmailIsUnverified(t *testing.T) {
-	cfg, cleanup := newOIDCTestProvider(t, oidcProviderFixture{
+	cfg, fixture := newOIDCTestProvider(t, oidcProviderFixture{
 		Subject:           "oidc-subject-unverified-compat",
 		PreferredUsername: "oidc_unverified",
 		DisplayName:       "OIDC Unverified Compat Display",
@@ -465,7 +490,6 @@ func TestOIDCOAuthCallbackAllowsCompatEmailBindWhenUpstreamEmailIsUnverified(t *
 		Email:             "owner@example.com",
 		EmailVerified:     false,
 	})
-	defer cleanup()
 	cfg.RequireEmailVerified = true
 
 	handler, client := newOIDCOAuthHandlerAndClient(t, false, cfg)
@@ -490,7 +514,7 @@ func TestOIDCOAuthCallbackAllowsCompatEmailBindWhenUpstreamEmailIsUnverified(t *
 	req.AddCookie(encodedCookie(oidcOAuthNonceCookie, "nonce-oidc-subject-unverified-compat"))
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentLogin))
 	req.AddCookie(encodedCookie(oauthPendingBrowserCookieName, "browser-unverified-compat"))
-	c.Request = req
+	c.Request = req.WithContext(withOIDCFixtureTransport(req.Context(), fixture))
 
 	handler.OIDCOAuthCallback(c)
 
@@ -504,7 +528,7 @@ func TestOIDCOAuthCallbackAllowsCompatEmailBindWhenUpstreamEmailIsUnverified(t *
 }
 
 func TestOIDCOAuthCallbackCreatesChoicePendingSessionWhenSignupRequiresInvite(t *testing.T) {
-	cfg, cleanup := newOIDCTestProvider(t, oidcProviderFixture{
+	cfg, fixture := newOIDCTestProvider(t, oidcProviderFixture{
 		Subject:           "oidc-subject-invite",
 		PreferredUsername: "oidc_invite",
 		DisplayName:       "OIDC Invite Display",
@@ -512,7 +536,6 @@ func TestOIDCOAuthCallbackCreatesChoicePendingSessionWhenSignupRequiresInvite(t 
 		Email:             "oidc-invite@example.com",
 		EmailVerified:     true,
 	})
-	defer cleanup()
 
 	handler, client := newOIDCOAuthHandlerAndClient(t, true, cfg)
 	t.Cleanup(func() { _ = client.Close() })
@@ -526,7 +549,7 @@ func TestOIDCOAuthCallbackCreatesChoicePendingSessionWhenSignupRequiresInvite(t 
 	req.AddCookie(encodedCookie(oidcOAuthNonceCookie, "nonce-oidc-subject-invite"))
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentLogin))
 	req.AddCookie(encodedCookie(oauthPendingBrowserCookieName, "browser-456"))
-	c.Request = req
+	c.Request = req.WithContext(withOIDCFixtureTransport(req.Context(), fixture))
 
 	handler.OIDCOAuthCallback(c)
 
@@ -552,7 +575,7 @@ func TestOIDCOAuthCallbackCreatesChoicePendingSessionWhenSignupRequiresInvite(t 
 }
 
 func TestOIDCOAuthCallbackCreatesBindPendingSessionForCurrentUser(t *testing.T) {
-	cfg, cleanup := newOIDCTestProvider(t, oidcProviderFixture{
+	cfg, fixture := newOIDCTestProvider(t, oidcProviderFixture{
 		Subject:           "oidc-subject-bind",
 		PreferredUsername: "oidc_bind",
 		DisplayName:       "OIDC Bind Display",
@@ -560,7 +583,6 @@ func TestOIDCOAuthCallbackCreatesBindPendingSessionForCurrentUser(t *testing.T) 
 		Email:             "oidc-bind@example.com",
 		EmailVerified:     true,
 	})
-	defer cleanup()
 
 	handler, client := newOIDCOAuthHandlerAndClient(t, false, cfg)
 	t.Cleanup(func() { _ = client.Close() })
@@ -585,7 +607,7 @@ func TestOIDCOAuthCallbackCreatesBindPendingSessionForCurrentUser(t *testing.T) 
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentBindCurrentUser))
 	req.AddCookie(encodedCookie(oidcOAuthBindUserCookieName, buildEncodedOAuthBindUserCookie(t, currentUser.ID, "test-secret")))
 	req.AddCookie(encodedCookie(oauthPendingBrowserCookieName, "browser-bind"))
-	c.Request = req
+	c.Request = req.WithContext(withOIDCFixtureTransport(req.Context(), fixture))
 
 	handler.OIDCOAuthCallback(c)
 
@@ -983,7 +1005,7 @@ func TestTryOIDCVerifiedEmailFastPathCreatesUserAndIdentity(t *testing.T) {
 }
 
 func TestOIDCOAuthCallbackVerifiedEmailFastPathIssuesTokenWithoutPendingSession(t *testing.T) {
-	cfg, cleanup := newOIDCTestProvider(t, oidcProviderFixture{
+	cfg, fixture := newOIDCTestProvider(t, oidcProviderFixture{
 		Subject:           "oidc-fast-callback-subject",
 		PreferredUsername: "oidc_fast_callback",
 		DisplayName:       "OIDC Fast Callback",
@@ -991,7 +1013,6 @@ func TestOIDCOAuthCallbackVerifiedEmailFastPathIssuesTokenWithoutPendingSession(
 		Email:             "oidc-fast-callback@example.com",
 		EmailVerified:     true,
 	})
-	defer cleanup()
 
 	handler, client := newOIDCOAuthHandlerAndClientWithSettings(t, false, cfg, nil)
 	t.Cleanup(func() { _ = client.Close() })
@@ -1005,7 +1026,7 @@ func TestOIDCOAuthCallbackVerifiedEmailFastPathIssuesTokenWithoutPendingSession(
 	req.AddCookie(encodedCookie(oidcOAuthNonceCookie, "nonce-oidc-fast-callback-subject"))
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentLogin))
 	req.AddCookie(encodedCookie(oauthPendingBrowserCookieName, "browser-fast-callback"))
-	c.Request = req
+	c.Request = req.WithContext(withOIDCFixtureTransport(req.Context(), fixture))
 
 	handler.OIDCOAuthCallback(c)
 
@@ -1044,14 +1065,13 @@ func TestOIDCOAuthCallbackVerifiedEmailFastPathIssuesTokenWithoutPendingSession(
 }
 
 func TestOIDCOAuthCallbackVerifiedEmailFastPathBackendModeBlocksBeforeUserCreation(t *testing.T) {
-	cfg, cleanup := newOIDCTestProvider(t, oidcProviderFixture{
+	cfg, fixture := newOIDCTestProvider(t, oidcProviderFixture{
 		Subject:           "oidc-fast-backend-mode-subject",
 		PreferredUsername: "oidc_backend_mode",
 		DisplayName:       "OIDC Backend Mode",
 		Email:             "oidc-backend-mode@example.com",
 		EmailVerified:     true,
 	})
-	defer cleanup()
 
 	handler, client := newOIDCOAuthHandlerAndClientWithSettings(t, false, cfg, map[string]string{
 		service.SettingKeyBackendModeEnabled: "true",
@@ -1067,7 +1087,7 @@ func TestOIDCOAuthCallbackVerifiedEmailFastPathBackendModeBlocksBeforeUserCreati
 	req.AddCookie(encodedCookie(oidcOAuthNonceCookie, "nonce-oidc-fast-backend-mode-subject"))
 	req.AddCookie(encodedCookie(oidcOAuthIntentCookieName, oauthIntentLogin))
 	req.AddCookie(encodedCookie(oauthPendingBrowserCookieName, "browser-backend-mode"))
-	c.Request = req
+	c.Request = req.WithContext(withOIDCFixtureTransport(req.Context(), fixture))
 
 	handler.OIDCOAuthCallback(c)
 
@@ -1227,7 +1247,7 @@ func newOIDCOAuthHandlerAndClientWithSettings(
 	return handler, client
 }
 
-func newOIDCTestProvider(t *testing.T, fixture oidcProviderFixture) (config.OIDCConnectConfig, func()) {
+func newOIDCTestProvider(t *testing.T, fixture oidcProviderFixture) (config.OIDCConnectConfig, oidcFixtureTransport) {
 	t.Helper()
 
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -1250,8 +1270,7 @@ func newOIDCTestProvider(t *testing.T, fixture oidcProviderFixture) (config.OIDC
 		"email_verified":     fixture.EmailVerified,
 	}
 
-	var issuer string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := oidcFixtureTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
 			require.NoError(t, json.NewEncoder(w).Encode(tokenResponse))
@@ -1262,9 +1281,9 @@ func newOIDCTestProvider(t *testing.T, fixture oidcProviderFixture) (config.OIDC
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})}
 
-	issuer = server.URL
+	issuer := oidcFixtureOrigin
 	now := time.Now()
 	claims := oidcIDTokenClaims{
 		Email:             fixture.Email,
@@ -1306,5 +1325,5 @@ func newOIDCTestProvider(t *testing.T, fixture oidcProviderFixture) (config.OIDC
 		ClockSkewSeconds:     120,
 		RequireEmailVerified: false,
 	}
-	return cfg, server.Close
+	return cfg, transport
 }

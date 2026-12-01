@@ -202,6 +202,14 @@ var providerAdapters = map[string]providerAdapter{
 		},
 		textPath: "candidates.0.content.parts.0.text",
 	},
+	MonitorProviderKimi:     providerOpenAICompatibleAdapter,
+	MonitorProviderZhipu:    providerOpenAICompatibleAdapter,
+	MonitorProviderDeepSeek: providerOpenAICompatibleAdapter,
+}
+
+var supportedMonitorProviders = map[string]struct{}{
+	MonitorProviderOpenAI: {}, MonitorProviderAnthropic: {}, MonitorProviderGemini: {}, MonitorProviderGrok: {},
+	MonitorProviderAntigravity: {}, MonitorProviderKimi: {}, MonitorProviderZhipu: {}, MonitorProviderDeepSeek: {},
 }
 
 //nolint:gochecknoglobals // 适配器表是只读静态数据，初始化后不变更。
@@ -228,6 +236,11 @@ var providerGrokChatAdapter = providerAdapter{
 	buildHeaders: providerOpenAIChatAdapter.buildHeaders,
 	textPath:     providerOpenAIChatAdapter.textPath,
 }
+
+// providerOpenAICompatibleAdapter is shared by the Chinese OpenAI-compatible
+// providers. Quota mode never calls this adapter; active mode uses the same
+// chat-completions contract while preserving the configured endpoint.
+var providerOpenAICompatibleAdapter = providerGrokChatAdapter
 
 //nolint:gochecknoglobals // 适配器表是只读静态数据，初始化后不变更。
 var providerOpenAIResponsesAdapter = providerAdapter{
@@ -259,7 +272,7 @@ func providerAdapterFor(provider, apiMode string) (providerAdapter, string, bool
 // isSupportedProvider 校验 provider 字符串是否在 adapter 表中。
 // 供 validate.go 的 validateProvider 复用，避免两份 switch 漂移。
 func isSupportedProvider(p string) bool {
-	_, ok := providerAdapters[p]
+	_, ok := supportedMonitorProviders[p]
 	return ok
 }
 
@@ -285,6 +298,11 @@ func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt
 		return "", "", 0, err
 	}
 	headers := mergeHeaders(adapter.buildHeaders(apiKey), opts)
+	// Gemini 把模型名拼进 URL path（/v1beta/models/{model}:generateContent），
+	// 与网关的 Gemini 构造点一样先过路径片段护栏，见 upstream_path_guard.go。
+	if provider == MonitorProviderGemini && !IsSafeGeminiModelPathSegment(model) {
+		return "", "", 0, errors.New("invalid gemini model for upstream url path")
+	}
 	full := joinURL(endpoint, adapter.buildPath(model))
 	respBytes, status, err := postRawJSON(ctx, full, body, headers)
 	if err != nil {
@@ -539,6 +557,7 @@ var monitorAPIKeyPatterns = []struct {
 	{regexp.MustCompile(`sk-[A-Za-z0-9-]{20,}`), "sk-***REDACTED***"},
 	// Gemini / Google API Key：固定前缀 + 35 位
 	{regexp.MustCompile(`AIza[A-Za-z0-9_-]{35}`), "AIza***REDACTED***"},
+	{regexp.MustCompile(`AQ\.Ab[A-Za-z0-9_-]{40,}`), "AQ.***REDACTED***"},
 	// JWT 三段式（Bearer 后常出现）：eyJxxx.eyJxxx.signature
 	{regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), "eyJ***REDACTED.JWT***"},
 }

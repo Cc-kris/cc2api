@@ -59,7 +59,7 @@ type UsageLogRepository interface {
 	GetAllGroupUsageSummary(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error)
 	GetAPIKeyUsageTrend(ctx context.Context, startTime, endTime time.Time, granularity string, limit int) ([]usagestats.APIKeyUsageTrendPoint, error)
 	GetUserUsageTrend(ctx context.Context, startTime, endTime time.Time, granularity string, limit int) ([]usagestats.UserUsageTrendPoint, error)
-	GetUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int) (*usagestats.UserSpendingRankingResponse, error)
+	GetUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int, userID ...int64) (*usagestats.UserSpendingRankingResponse, error)
 	GetBatchUserUsageStats(ctx context.Context, userIDs []int64, startTime, endTime time.Time) (map[int64]*usagestats.BatchUserUsageStats, error)
 	GetBatchAPIKeyUsageStats(ctx context.Context, apiKeyIDs []int64, startTime, endTime time.Time) (map[int64]*usagestats.BatchAPIKeyUsageStats, error)
 
@@ -83,6 +83,12 @@ type UsageLogRepository interface {
 	GetAccountStatsAggregated(ctx context.Context, accountID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error)
 	GetModelStatsAggregated(ctx context.Context, modelName string, startTime, endTime time.Time) (*usagestats.UsageStats, error)
 	GetDailyStatsAggregated(ctx context.Context, userID int64, startTime, endTime time.Time) ([]map[string]any, error)
+}
+
+// GroupUsageSummaryProvider supplies pre-aggregated group usage. Implementations
+// must return an empty source or "realtime" when the rollup is unavailable.
+type GroupUsageSummaryProvider interface {
+	GetGroupUsageSummary(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error)
 }
 
 type accountWindowStatsBatchReader interface {
@@ -110,15 +116,14 @@ type antigravityUsageCache struct {
 }
 
 const (
-	apiCacheTTL             = 3 * time.Minute
-	apiErrorCacheTTL        = 1 * time.Minute        // 负缓存 TTL：429 等错误缓存 1 分钟
-	antigravityErrorTTL     = 1 * time.Minute        // Antigravity 错误缓存 TTL（可恢复错误）
-	apiQueryMaxJitter       = 800 * time.Millisecond // 用量查询最大随机延迟
-	windowStatsCacheTTL     = 1 * time.Minute
-	openAIProbeCacheTTL     = 10 * time.Minute
-	grokProbeRetryTTL       = 1 * time.Minute
-	grokFreeQuotaWindow     = 24 * time.Hour
-	openAICodexProbeVersion = "0.125.0"
+	apiCacheTTL         = 3 * time.Minute
+	apiErrorCacheTTL    = 1 * time.Minute        // 负缓存 TTL：429 等错误缓存 1 分钟
+	antigravityErrorTTL = 1 * time.Minute        // Antigravity 错误缓存 TTL（可恢复错误）
+	apiQueryMaxJitter   = 800 * time.Millisecond // 用量查询最大随机延迟
+	windowStatsCacheTTL = 1 * time.Minute
+	openAIProbeCacheTTL = 10 * time.Minute
+	grokProbeRetryTTL   = 1 * time.Minute
+	grokFreeQuotaWindow = 24 * time.Hour
 )
 
 // UsageCache 封装账户使用量相关的缓存
@@ -292,6 +297,8 @@ type AccountUsageService struct {
 	cache                   *UsageCache
 	identityCache           IdentityCache
 	tlsFPProfileService     *TLSFingerprintProfileService
+	cnQuotaService          *CNProviderQuotaService
+	cnBalanceService        *CNProviderBalanceService
 }
 
 // NewAccountUsageService 创建AccountUsageService实例
@@ -321,22 +328,46 @@ func NewAccountUsageService(
 	}
 }
 
+// SetCNQuotaService wires the domestic provider quota resolver after service
+// construction, keeping the existing dependency graph backward compatible.
+func (s *AccountUsageService) SetCNQuotaService(quota *CNProviderQuotaService) {
+	if s != nil {
+		s.cnQuotaService = quota
+	}
+}
+
+func (s *AccountUsageService) SetCNBalanceService(balance *CNProviderBalanceService) {
+	if s != nil {
+		s.cnBalanceService = balance
+	}
+}
+
 // GetUsage 获取账号使用量
 // OAuth账号: 调用Anthropic API获取真实数据（需要profile scope），API响应缓存10分钟，窗口统计缓存1分钟
 // Setup Token账号: 根据session_window推算5h窗口，7d数据不可用（没有profile scope）
 // API Key账号: 不支持usage查询
 func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, force ...bool) (*UsageInfo, error) {
-	forceProbe := len(force) > 0 && force[0]
-
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("get account failed: %w", err)
 	}
+	return s.getUsageForAccount(ctx, account, len(force) > 0 && force[0], true)
+}
 
+func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *Account, forceProbe, allowRecovery bool) (*UsageInfo, error) {
+	if account == nil {
+		return nil, ErrAccountNotFound
+	}
+	maybeRecover := func() {
+		if allowRecovery {
+			s.tryClearRecoverableAccountError(ctx, account)
+		}
+	}
+	accountID := account.ID
 	if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth {
 		usage, err := s.getOpenAIUsage(ctx, account, forceProbe)
 		if err == nil {
-			s.tryClearRecoverableAccountError(ctx, account)
+			maybeRecover()
 		}
 		return usage, err
 	}
@@ -344,7 +375,7 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 	if account.Platform == PlatformGemini {
 		usage, err := s.getGeminiUsage(ctx, account)
 		if err == nil {
-			s.tryClearRecoverableAccountError(ctx, account)
+			maybeRecover()
 		}
 		return usage, err
 	}
@@ -353,17 +384,49 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 	if account.Platform == PlatformAntigravity {
 		usage, err := s.getAntigravityUsage(ctx, account)
 		if err == nil {
-			s.tryClearRecoverableAccountError(ctx, account)
+			maybeRecover()
 		}
 		return usage, err
 	}
 
 	if account.Platform == PlatformGrok {
-		usage, err := s.getGrokUsage(ctx, account, forceProbe)
+		usage, err := s.getGrokUsageWithBilling(ctx, account, forceProbe, !allowRecovery)
 		if err == nil && usage != nil && usage.Error == "" {
-			s.tryClearRecoverableAccountError(ctx, account)
+			maybeRecover()
 		}
 		return usage, err
+	}
+
+	if isDomesticOpenAICompatiblePlatform(account.Platform) {
+		if s.cnQuotaService == nil && s.cnBalanceService == nil {
+			return &UsageInfo{Source: "unknown", ErrorCode: "quota_unconfigured", Error: "domestic provider quota resolver is not configured"}, nil
+		}
+		var snapshot *CNProviderQuotaSnapshot
+		var err error
+		if s.cnBalanceService != nil {
+			_, snapshot, err = s.cnBalanceService.GetBalance(ctx, account, forceProbe)
+		} else {
+			snapshot, err = s.cnQuotaService.GetSnapshot(ctx, account, forceProbe)
+		}
+		if snapshot == nil {
+			return &UsageInfo{Source: "failed", Error: "quota snapshot unavailable"}, err
+		}
+		info := &UsageInfo{Source: snapshot.State, UpdatedAt: &snapshot.FetchedAt, Error: snapshot.Error}
+		if snapshot.State == "failed" {
+			info.ErrorCode = "quota_fetch_failed"
+		}
+		if snapshot.Remaining != nil && snapshot.Limit != nil && *snapshot.Limit > 0 {
+			used := 100 - (*snapshot.Remaining / *snapshot.Limit * 100)
+			if used < 0 {
+				used = 0
+			}
+			info.FiveHour = &UsageProgress{Utilization: used, ResetsAt: snapshot.ResetAt}
+		}
+		return info, err
+	}
+
+	if account.Platform == PlatformOllama {
+		return NewOllamaUsageService(s.usageLogRepo).GetUsage(ctx, accountID, time.Now())
 	}
 
 	// 只有oauth类型账号可以通过API获取usage（有profile scope）
@@ -441,7 +504,7 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 		// 5. 将主动查询结果同步到被动缓存，下次 passive 加载即为最新值
 		s.syncActiveToPassive(ctx, account.ID, usage)
 
-		s.tryClearRecoverableAccountError(ctx, account)
+		maybeRecover()
 		return usage, nil
 	}
 
@@ -465,10 +528,13 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
 		return nil, fmt.Errorf("get account failed: %w", err)
 	}
 
-	if !account.IsAnthropicOAuthOrSetupToken() {
+	if account == nil || !account.IsAnthropicOAuthOrSetupToken() {
 		return nil, fmt.Errorf("passive usage only supported for Anthropic OAuth/SetupToken accounts")
 	}
+	return s.getPassiveUsageForAccount(ctx, account), nil
+}
 
+func (s *AccountUsageService) getPassiveUsageForAccount(ctx context.Context, account *Account) *UsageInfo {
 	// 复用 estimateSetupTokenUsage 构建 5h 窗口（OAuth 和 SetupToken 逻辑一致）
 	info := s.estimateSetupTokenUsage(account)
 	info.Source = "passive"
@@ -506,7 +572,7 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
 	// 添加窗口统计
 	s.addWindowStats(ctx, account, info)
 
-	return info, nil
+	return info
 }
 
 // syncActiveToPassive 将主动查询的最新数据回写到 Extra 被动缓存，
@@ -633,6 +699,26 @@ func (s *AccountUsageService) shouldProbeOpenAICodexSnapshot(accountID int64, no
 	return true
 }
 
+// applyOpenAICodexProbeIdentity 写入用量探测请求的 Codex 身份（V02-T15）：规范身份打底，
+// 指纹缓存 UA 只在强制统一被关闭时参与配对；账号级自定义 UA 作为管理员显式配置传入收口
+// （上游 account_usage_service.go:911-921）。
+func (s *AccountUsageService) applyOpenAICodexProbeIdentity(ctx context.Context, h http.Header, account *Account) {
+	canonical := resolveCodexOutboundIdentity("")
+	h.Set("Originator", canonical.originator)
+	h.Set("Version", canonical.version)
+	h.Set("User-Agent", canonical.userAgent)
+	if s != nil && s.identityCache != nil && account != nil {
+		if fp, fpErr := s.identityCache.GetFingerprint(ctx, account.ID); fpErr == nil && fp != nil && strings.TrimSpace(fp.UserAgent) != "" {
+			h.Set("User-Agent", strings.TrimSpace(fp.UserAgent))
+		}
+	}
+	overrideUA := ""
+	if account != nil {
+		overrideUA = account.GetOpenAIUserAgent()
+	}
+	enforceCodexIdentityHeadersWithUA(h, overrideUA)
+}
+
 func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, account *Account) (map[string]any, error) {
 	if account == nil || !account.IsOAuth() {
 		return nil, nil
@@ -659,14 +745,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
-	req.Header.Set("Originator", "codex_cli_rs")
-	req.Header.Set("Version", openAICodexProbeVersion)
-	req.Header.Set("User-Agent", codexCLIUserAgent)
-	if s.identityCache != nil {
-		if fp, fpErr := s.identityCache.GetFingerprint(reqCtx, account.ID); fpErr == nil && fp != nil && strings.TrimSpace(fp.UserAgent) != "" {
-			req.Header.Set("User-Agent", strings.TrimSpace(fp.UserAgent))
-		}
-	}
+	s.applyOpenAICodexProbeIdentity(reqCtx, req.Header, account)
 	if chatgptAccountID := account.GetChatGPTAccountID(); chatgptAccountID != "" {
 		req.Header.Set("chatgpt-account-id", chatgptAccountID)
 	}
@@ -960,13 +1039,23 @@ func enrichUsageWithAccountError(info *UsageInfo, account *Account) {
 // addWindowStats 为 usage 数据添加窗口期统计
 // 使用独立缓存（1 分钟），与 API 缓存分离
 func (s *AccountUsageService) getGrokUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
+	return s.getGrokUsageWithBilling(ctx, account, force, false)
+}
+
+func (s *AccountUsageService) getGrokUsageWithBilling(ctx context.Context, account *Account, force, bulk bool) (*UsageInfo, error) {
 	if s.grokQuotaFetcher == nil {
 		now := time.Now()
 		return &UsageInfo{UpdatedAt: &now}, nil
 	}
 	var billingProbeResult *GrokQuotaProbeResult
 	if account != nil && account.IsGrokOAuth() && s.grokQuotaService != nil && (force || grokBillingSnapshotNeedsRefresh(account, time.Now())) && s.shouldProbeGrokBilling(account.ID, time.Now(), force) {
-		result, err := s.grokQuotaService.ProbeBilling(ctx, account.ID)
+		var result *GrokQuotaProbeResult
+		var err error
+		if bulk {
+			result, err = s.grokQuotaService.probeBatchBilling(ctx, account)
+		} else {
+			result, err = s.grokQuotaService.ProbeBilling(ctx, account.ID)
+		}
 		if err == nil && result != nil && result.Billing != nil {
 			billingProbeResult = result
 			mergeAccountExtra(account, map[string]any{grokBillingExtraKey: result.Billing})

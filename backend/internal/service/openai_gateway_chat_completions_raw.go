@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -91,6 +92,15 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	if upstreamModel != originalModel {
 		upstreamBody = ReplaceModelInBody(body, upstreamModel)
 	}
+	upstreamBody = normalizeGLMChatRequestEffort(upstreamBody, upstreamModel)
+	if account.IsGrok() {
+		var err error
+		upstreamBody, err = normalizeGrokHighReasoningEffort(upstreamBody, upstreamModel, "reasoning_effort", "reasoningEffort")
+		if err != nil {
+			return nil, err
+		}
+		reasoningEffort = extractOpenAIReasoningEffortFromBody(upstreamBody, originalModel)
+	}
 
 	// 4. Apply OpenAI fast policy on the CC body
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, upstreamBody)
@@ -102,6 +112,16 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		return nil, policyErr
 	}
 	upstreamBody = updatedBody
+	if account.Platform == PlatformGrok {
+		// The raw Chat path bypasses the shared Responses sanitizer, so drop
+		// the redundant automatic view_image tool here when the current turn
+		// already carries an inline image.
+		strippedBody, stripErr := stripRedundantGrokChatViewImageTool(upstreamBody)
+		if stripErr != nil {
+			return nil, fmt.Errorf("strip redundant Grok Chat view_image tool: %w", stripErr)
+		}
+		upstreamBody = strippedBody
+	}
 	token, tokenKind, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
 		return nil, err
@@ -136,6 +156,10 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		if err != nil {
 			return nil, fmt.Errorf("remove Responses-only Grok prompt cache key: %w", err)
 		}
+		upstreamBody, err = sanitizeGrokResponsesUnsupportedFields(upstreamBody)
+		if err != nil {
+			return nil, fmt.Errorf("sanitize Grok Chat fields: %w", err)
+		}
 	}
 
 	logger.L().Debug("openai chat_completions raw: forwarding without protocol conversion",
@@ -149,13 +173,13 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	// 5. Build upstream request
 	var targetURL string
 	if account.Platform == PlatformGrok {
-		targetURL, err = buildGrokChatCompletionsURL(account, s.cfg)
+		targetURL, err = buildGrokChatCompletionsURL(account, s.cfg, s.settingService)
 		if err != nil {
 			return nil, fmt.Errorf("invalid grok base_url: %w", err)
 		}
 		SetActualOpenAIUpstreamEndpoint(c, grokChatRawEndpoint)
 	} else {
-		baseURL := account.GetOpenAIBaseURL()
+		baseURL := account.GetOpenAIBaseURLForProtocol(OpenAIAPIProtocolChat)
 		if baseURL == "" {
 			baseURL = "https://api.openai.com"
 		}
@@ -167,13 +191,22 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		targetURL = buildOpenAIChatCompletionsURL(validatedURL)
 	}
 
+	upstreamBody, err = normalizeStrictChatDeveloperRoles(account, targetURL, upstreamBody)
+	if err != nil {
+		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(upstreamBody))
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
-	upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileOpenAI))
+	profile := HTTPUpstreamProfileOpenAI
+	if account.IsGrok() {
+		profile = HTTPUpstreamProfileGrok
+	}
+	upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), profile))
 	upstreamReq.Header.Set("Content-Type", "application/json")
 	upstreamReq.Header.Set("Authorization", "Bearer "+token)
 	if clientStream {
@@ -192,7 +225,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		}
 	}
 	if account.Platform == PlatformGrok {
-		if account.IsGrokOAuth() {
+		if account.IsGrokOAuth() && isGrokCLIProxyTarget(targetURL) {
 			applyGrokCLIHeaders(upstreamReq.Header)
 		}
 		applyGrokCacheHeaders(upstreamReq.Header, grokCacheIdentity)
@@ -200,13 +233,16 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	} else if customUA := account.GetOpenAIUserAgent(); customUA != "" {
 		upstreamReq.Header.Set("user-agent", customUA)
 	}
+	resolveOpenAIAgentIdentity(account).ApplyTo(upstreamReq.Header, nil)
 
 	// 6. Send request
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	upstreamStart := time.Now()
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
@@ -222,7 +258,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		if account.Platform == PlatformGrok {
 			kind := "http_error"
-			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+			if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 				kind = "failover"
 			}
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -234,8 +270,8 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 				Kind:               kind,
 				Message:            upstreamMsg,
 			})
-			s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
+			if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 				return nil, &UpstreamFailoverError{
 					StatusCode:             resp.StatusCode,
 					ResponseBody:           respBody,
@@ -245,7 +281,11 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 			}
 			return s.handleChatCompletionsErrorResponse(resp, c, account)
 		}
-		if s.shouldFailoverOpenAIUpstreamResponse(resp.StatusCode, upstreamMsg, respBody) {
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
 			upstreamDetail := ""
 			if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 				maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -268,13 +308,13 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
-				RetryableOnSameAccount: isPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody),
+				RetryableOnSameAccount: account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody),
 			}
 		}
 		return s.handleChatCompletionsErrorResponse(resp, c, account)
 	}
 	if account.Platform == PlatformGrok {
-		s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
+		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
 	}
 
 	// 8. Forward response
@@ -341,17 +381,19 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
 	var usage OpenAIUsage
+	var tierObserver openAIResponseServiceTierObserver
 	var firstTokenMs *int
 	clientDisconnected := false
 	clientOutputStarted := false
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector()
+	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, channelRequestedModelFromGin(c))
 
 	writeLine := func(line string) {
 		if clientDisconnected {
 			return
 		}
-		if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
+		if !clientOutputStarted && !canReleaseChatPrelude(refusalDetector, requireUsage, usage) {
 			pendingLines = append(pendingLines, line)
 			return
 		}
@@ -379,24 +421,46 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	missingUsage := func() error {
+		return newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
+	}
+	lacksUsage := func() bool {
+		return requireUsage && !refusalDetector.sawError && !hasBillableGrokChatUsage(usage)
+	}
 	for scanner.Scan() {
 		line := scanner.Text()
-		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
-			trimmedPayload := strings.TrimSpace(payload)
-			if trimmedPayload != "[DONE]" {
-				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
-				if u := extractCCStreamUsage(payload); u != nil {
-					usage = *u
+			if strings.TrimSpace(payload) == "[DONE]" {
+				if lacksUsage() {
+					return nil, missingUsage()
 				}
-				if firstTokenMs == nil && !usageOnlyChunk {
+			} else {
+				requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, gjson.Get(payload, "model").String())
+				if u := extractCCStreamUsage(payload); u != nil {
+					if requireUsage {
+						u.CacheCreationInputTokens = int(gjson.Get(payload, "usage.cache_creation_input_tokens").Int())
+					}
+					// An empty trailing usage object cannot erase a billable snapshot.
+					if !requireUsage || !hasBillableGrokChatUsage(usage) || hasBillableGrokChatUsage(*u) {
+						usage = *u
+					}
+				}
+				eventType := gjson.Get(payload, "type").String()
+				tierObserver.ObservePayload([]byte(payload), eventType)
+				// V06-T16：审计观测不再依赖"客户端模型被映射改写"。
+				// 未映射（原样透传）的 Grok 模型同样要记录上游实际返回的模型。
+				if strings.Contains(payload, `"model"`) {
+					observeOpenAIResponseModel(c, []byte(payload), eventType)
+				}
+				if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 				}
 			}
 		}
+		refusalDetector.ObserveSSELine(line)
 
-		writeLine(line)
+		writeLine(s.replaceModelInSSELine(line, upstreamModel, originalModel))
 		if line == "" {
 			if !clientDisconnected && clientOutputStarted {
 				c.Writer.Flush()
@@ -408,6 +472,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	if lacksUsage() && scanner.Err() == nil {
+		return nil, missingUsage()
+	}
 	if err := scanner.Err(); err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai chat_completions raw: stream read error",
@@ -439,16 +506,18 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	return &OpenAIForwardResult{
-		RequestID:       requestID,
-		Usage:           usage,
-		Model:           originalModel,
-		BillingModel:    billingModel,
-		UpstreamModel:   upstreamModel,
-		ReasoningEffort: reasoningEffort,
-		ServiceTier:     serviceTier,
-		Stream:          true,
-		Duration:        time.Since(startTime),
-		FirstTokenMs:    firstTokenMs,
+		RequestID:                   requestID,
+		Usage:                       usage,
+		Model:                       originalModel,
+		BillingModel:                billingModel,
+		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
+		UpstreamResponseServiceTier: tierObserver.ServiceTier(),
+		ReasoningEffort:             reasoningEffort,
+		ServiceTier:                 serviceTier,
+		Stream:                      true,
+		Duration:                    time.Since(startTime),
+		FirstTokenMs:                firstTokenMs,
 	}, nil
 }
 
@@ -481,12 +550,15 @@ func extractCCStreamUsage(payload string) *OpenAIUsage {
 	if !usageResult.Exists() || !usageResult.IsObject() {
 		return nil
 	}
+	input := usageResult.Get("prompt_tokens").Int()
+	output := usageResult.Get("completion_tokens").Int()
+	output = xai.IncludeIndependentReasoningTokens(input, output, usageResult.Get("total_tokens").Int(), usageResult.Get("completion_tokens_details.reasoning_tokens").Int())
 	u := OpenAIUsage{
-		InputTokens:  int(gjson.Get(payload, "usage.prompt_tokens").Int()),
-		OutputTokens: int(gjson.Get(payload, "usage.completion_tokens").Int()),
-	}
-	if cached := gjson.Get(payload, "usage.prompt_tokens_details.cached_tokens"); cached.Exists() {
-		u.CacheReadInputTokens = int(cached.Int())
+		InputTokens:          int(input),
+		OutputTokens:         int(output),
+		CacheReadInputTokens: int(usageResult.Get("prompt_tokens_details.cached_tokens").Int()),
+		// Raw Chat Completions can report image input tokens in the details.
+		ImageInputTokens: max(int(usageResult.Get("prompt_tokens_details.image_tokens").Int()), 0),
 	}
 	return &u
 }
@@ -515,21 +587,27 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 
 	var ccResp apicompat.ChatCompletionsResponse
 	var usage OpenAIUsage
+	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, gjson.GetBytes(respBody, "model").String(), channelRequestedModelFromGin(c))
 	if err := json.Unmarshal(respBody, &ccResp); err == nil {
-		if isOpenAIChatCompletionsSilentRefusal(&ccResp) {
+		if !requireUsage && isOpenAIChatCompletionsSilentRefusal(&ccResp) {
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 		}
 		if ccResp.Usage != nil {
-			usage = OpenAIUsage{
-				InputTokens:  ccResp.Usage.PromptTokens,
-				OutputTokens: ccResp.Usage.CompletionTokens,
-			}
-			if ccResp.Usage.PromptTokensDetails != nil {
-				usage.CacheReadInputTokens = ccResp.Usage.PromptTokensDetails.CachedTokens
-			}
+			usage = openAIUsageFromChatUsage(ccResp.Usage)
+			// ChatTokenDetails intentionally mirrors OpenAI's standard fields and
+			// does not include the extended image_tokens field; parse it directly.
+			usage.ImageInputTokens = max(int(gjson.GetBytes(respBody, "usage.prompt_tokens_details.image_tokens").Int()), 0)
 		}
 	}
 
+	if requireUsage && !gjson.GetBytes(respBody, "error").IsObject() {
+		if ccResp.Usage != nil {
+			usage.CacheCreationInputTokens = int(gjson.GetBytes(respBody, "usage.cache_creation_input_tokens").Int())
+		}
+		if !hasBillableGrokChatUsage(usage) {
+			return nil, newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
+		}
+	}
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
@@ -538,20 +616,30 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	} else {
 		c.Writer.Header().Set("Content-Type", "application/json")
 	}
+	// V06-T16：审计观测与是否发生模型映射无关。
+	observeOpenAIResponseBody(c, respBody)
+	clientBody := s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
+	if len(clientBody) != len(respBody) {
+		c.Writer.Header().Del("Content-Length")
+	}
 	c.Writer.WriteHeader(http.StatusOK)
-	_, _ = c.Writer.Write(respBody)
+	_, _ = c.Writer.Write(clientBody)
 
+	var tierObserver openAIResponseServiceTierObserver
+	tierObserver.ObservePayload(respBody, gjson.GetBytes(respBody, "type").String())
 	return &OpenAIForwardResult{
-		RequestID:              requestID,
-		Usage:                  usage,
-		Model:                  originalModel,
-		BillingModel:           billingModel,
-		UpstreamModel:          upstreamModel,
-		ReasoningEffort:        reasoningEffort,
-		ServiceTier:            serviceTier,
-		Stream:                 false,
-		Duration:               time.Since(startTime),
-		UpstreamBillingPayload: append([]byte(nil), respBody...),
+		RequestID:                   requestID,
+		Usage:                       usage,
+		Model:                       originalModel,
+		BillingModel:                billingModel,
+		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
+		UpstreamResponseServiceTier: tierObserver.ServiceTier(),
+		ReasoningEffort:             reasoningEffort,
+		ServiceTier:                 serviceTier,
+		Stream:                      false,
+		Duration:                    time.Since(startTime),
+		UpstreamBillingPayload:      append([]byte(nil), respBody...),
 	}, nil
 }
 

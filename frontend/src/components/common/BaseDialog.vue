@@ -41,17 +41,101 @@
   </Teleport>
 </template>
 
+<script lang="ts">
+// 模块级共享状态必须放在 <script setup> 之外。写在 <script setup> 里的
+// 顶层变量是"每个实例一份"：多个对话框会各持一个栈，栈顶判断和标题 ID
+// 计数都会失效。
+let dialogIdCounter = 0
+
+function nextDialogTitleId(): string {
+  return `modal-title-${++dialogIdCounter}`
+}
+
+// 打开的对话框栈（按打开顺序）。只有栈顶实例处理 Tab 与 Escape。
+const openDialogStack: symbol[] = []
+
+// 嵌套对话框共享 body 滚动锁：任一对话框打开就锁定，最后一个关闭才解锁。
+let bodyScrollLockCount = 0
+
+function lockBodyScroll(): void {
+  bodyScrollLockCount += 1
+  if (bodyScrollLockCount === 1) document.body.classList.add('modal-open')
+}
+
+function unlockBodyScroll(): void {
+  bodyScrollLockCount = Math.max(0, bodyScrollLockCount - 1)
+  if (bodyScrollLockCount === 0) document.body.classList.remove('modal-open')
+}
+</script>
+
 <script setup lang="ts">
 import { computed, watch, onMounted, onUnmounted, ref, nextTick } from 'vue'
 import Icon from '@/components/icons/Icon.vue'
 
-// 生成唯一ID以避免多个对话框时ID冲突
-let dialogIdCounter = 0
-const dialogId = `modal-title-${++dialogIdCounter}`
+const dialogId = nextDialogTitleId()
+// 每个实例独立的身份，用于在共享栈里标识自己。
+const dialogInstance = Symbol('dialog')
 
 // 焦点管理
 const dialogRef = ref<HTMLElement | null>(null)
 let previousActiveElement: HTMLElement | null = null
+let scrollLocked = false
+let stackRegistered = false
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+// display:none 不会被继承，getComputedStyle(child) 仍返回子元素自己的
+// display；必须沿祖先链逐级检查，才能排除 v-show 隐藏的整个区块。
+function isHiddenWithin(root: HTMLElement, el: HTMLElement): boolean {
+  let node: HTMLElement | null = el
+  while (node) {
+    const style = getComputedStyle(node)
+    if (style.display === 'none' || style.visibility === 'hidden') return true
+    if (node === root) break
+    node = node.parentElement
+  }
+  return false
+}
+
+// 与浏览器一致：一个 name 组有选中项时，Tab 只进入选中项；整组都未选中
+// 时，该组的 radio 仍然是 Tab 站。
+function isTabbableRadio(root: HTMLElement, el: HTMLElement): boolean {
+  const input = el as HTMLInputElement
+  if (input.tagName !== 'INPUT' || input.type !== 'radio') return true
+  if (input.checked || !input.name) return true
+  const group = root.querySelectorAll<HTMLInputElement>('input[type="radio"]')
+  return !Array.from(group).some((radio) => radio.name === input.name && radio.checked)
+}
+
+function isDisabled(el: HTMLElement): boolean {
+  if ((el as HTMLButtonElement).disabled === true) return true
+  return el.matches(':disabled')
+}
+
+// 正 tabindex 在原生的 Tab 序里排在最前（按数值升序），0 / 缺省按文档顺序。
+function inTabOrder(nodes: HTMLElement[]): HTMLElement[] {
+  if (!nodes.some((node) => node.tabIndex > 0)) return nodes
+  const positive = nodes.filter((node) => node.tabIndex > 0).sort((a, b) => a.tabIndex - b.tabIndex)
+  const rest = nodes.filter((node) => node.tabIndex <= 0)
+  return [...positive, ...rest]
+}
+
+function tabbableIn(root: HTMLElement): HTMLElement[] {
+  const candidates = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
+  const visible = candidates.filter((el) => {
+    if (isDisabled(el)) return false
+    if (isHiddenWithin(root, el)) return false
+    return isTabbableRadio(root, el)
+  })
+  return inTabOrder(visible)
+}
 
 type DialogWidth = 'narrow' | 'normal' | 'wide' | 'extra-wide' | 'full'
 
@@ -103,48 +187,109 @@ const handleClose = () => {
 }
 
 const handleEscape = (event: KeyboardEvent) => {
-  if (props.show && props.closeOnEscape && event.key === 'Escape') {
-    emit('close')
+  if (!props.show || props.closeOnEscape !== true || event.key !== 'Escape') return
+  // 嵌套对话框只关闭栈顶，避免一次 Escape 关掉整叠对话框。
+  if (openDialogStack[openDialogStack.length - 1] !== dialogInstance) return
+  emit('close')
+}
+
+// 保持键盘焦点留在对话框内。没有这段逻辑时，Tab 会在最后一个控件后
+// 跳到背景页面，违反 aria-modal 的语义，键盘用户会丢失上下文。
+const handleTab = (event: KeyboardEvent) => {
+  if (!props.show || event.key !== 'Tab') return
+  const root = dialogRef.value
+  if (!root) return
+  // 只有最上层对话框处理 Tab；嵌套对话框（如确认框）各自独立工作。
+  if (openDialogStack[openDialogStack.length - 1] !== dialogInstance) return
+  const active = document.activeElement as HTMLElement | null
+  const focusInside = !!active && active !== document.body && root.contains(active)
+  const nodes = tabbableIn(root)
+  if (!nodes.length) return
+  const first = nodes[0]
+  const last = nodes[nodes.length - 1]
+  // 焦点在对话框外（含步骤切换后落到 body）时，下一次 Tab 直接收回到边界控件。
+  if (!focusInside) {
+    event.preventDefault()
+    ;(event.shiftKey ? last : first).focus()
+    return
+  }
+  if (event.shiftKey) {
+    if (active === first) {
+      event.preventDefault()
+      last.focus()
+    }
+  } else if (active === last) {
+    event.preventDefault()
+    first.focus()
   }
 }
 
-// Prevent body scroll when modal is open and manage focus
+function enterDialog(): void {
+  // 保存触发焦点（可能是 body，表示对话框由程序打开）。
+  previousActiveElement = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  if (!scrollLocked) {
+    lockBodyScroll()
+    scrollLocked = true
+  }
+  if (!stackRegistered) {
+    openDialogStack.push(dialogInstance)
+    stackRegistered = true
+  }
+
+  // 等待 DOM 更新后把焦点放进对话框。
+  void nextTick(() => {
+    if (!props.show) return
+    // 同一 tick 内又打开了更上层对话框时，把首焦点留给它。
+    if (openDialogStack[openDialogStack.length - 1] !== dialogInstance) return
+    const root = dialogRef.value
+    if (root) tabbableIn(root)[0]?.focus()
+  })
+}
+
+function leaveDialog(): void {
+  // 关闭前先判断自己是否栈顶：关闭被覆盖的下层对话框时不应抢走焦点。
+  const wasTopmost = openDialogStack[openDialogStack.length - 1] === dialogInstance
+  if (scrollLocked) {
+    unlockBodyScroll()
+    scrollLocked = false
+  }
+  const stackIndex = openDialogStack.indexOf(dialogInstance)
+  if (stackIndex >= 0) openDialogStack.splice(stackIndex, 1)
+  stackRegistered = false
+
+  const restoreTarget = previousActiveElement
+  previousActiveElement = null
+  // 触发元素可能已经不在文档里（列表刷新、步骤切换）。对脱离文档的节点
+  // 调 focus() 只会把焦点丢到 body，因此先检查 isConnected。
+  if (wasTopmost && restoreTarget && restoreTarget !== document.body && restoreTarget.isConnected) {
+    restoreTarget.focus()
+  }
+}
+
+// 打开时锁定滚动/登记栈并聚焦，关闭时反向恢复。
 watch(
   () => props.show,
-  async (isOpen) => {
-    if (isOpen) {
-      // 保存当前焦点元素
-      previousActiveElement = document.activeElement as HTMLElement
-      // 使用CSS类而不是直接操作style,更易于管理多个对话框
-      document.body.classList.add('modal-open')
-
-      // 等待DOM更新后设置焦点到对话框
-      await nextTick()
-      if (dialogRef.value) {
-        const firstFocusable = dialogRef.value.querySelector<HTMLElement>(
-          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-        )
-        firstFocusable?.focus()
-      }
-    } else {
-      document.body.classList.remove('modal-open')
-      // 恢复之前的焦点
-      if (previousActiveElement && typeof previousActiveElement.focus === 'function') {
-        previousActiveElement.focus()
-      }
-      previousActiveElement = null
-    }
+  (isOpen) => {
+    if (isOpen) enterDialog()
+    else leaveDialog()
   },
   { immediate: true }
 )
 
 onMounted(() => {
   document.addEventListener('keydown', handleEscape)
+  document.addEventListener('keydown', handleTab)
 })
 
 onUnmounted(() => {
   document.removeEventListener('keydown', handleEscape)
-  // 确保组件卸载时移除滚动锁定
-  document.body.classList.remove('modal-open')
+  document.removeEventListener('keydown', handleTab)
+  if (scrollLocked) {
+    unlockBodyScroll()
+    scrollLocked = false
+  }
+  const stackIndex = openDialogStack.indexOf(dialogInstance)
+  if (stackIndex >= 0) openDialogStack.splice(stackIndex, 1)
+  stackRegistered = false
 })
 </script>

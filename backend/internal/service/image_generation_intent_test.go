@@ -378,6 +378,14 @@ func TestResolveOpenAIResponsesImageBillingConfigUsesCurrentBodyModel(t *testing
 	require.Equal(t, "1K", imageSize)
 }
 
+func TestResolveOpenAIResponsesImageBillingConfigFromBodyIgnoresUnrelatedLargeInput(t *testing.T) {
+	body := []byte(`{"model":"mapped-text-model","tools":[{"type":"image_generation","model":"gpt-image-2","size":"2048x1152"}],"input":[{"type":"message","content":[{"type":"input_text","text":"draw","nonce":1e1000000}]}]}`)
+	imageModel, imageSize, err := resolveOpenAIResponsesImageBillingConfigFromBody(body, "requested-model")
+	require.NoError(t, err)
+	require.Equal(t, "gpt-image-2", imageModel)
+	require.Equal(t, "2K", imageSize)
+}
+
 func TestResolveOpenAIResponsesImageBillingConfigToolModelWins(t *testing.T) {
 	imageModel, imageSize, err := resolveOpenAIResponsesImageBillingConfigFromBody(
 		[]byte(`{"model":"mapped-text-model","tools":[{"type":"image_generation","model":"gpt-image-2","size":"1536x1024"}]}`),

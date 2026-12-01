@@ -117,9 +117,10 @@ type EndpointStat struct {
 
 // GroupUsageSummary represents today's and cumulative cost for a single group.
 type GroupUsageSummary struct {
-	GroupID   int64   `json:"group_id"`
-	TodayCost float64 `json:"today_cost"`
-	TotalCost float64 `json:"total_cost"`
+	GroupID          int64   `json:"group_id"`
+	TodayCost        float64 `json:"today_cost"`
+	TotalCost        float64 `json:"total_cost"`
+	GroupUsageSource string  `json:"group_usage_source,omitempty"`
 }
 
 // GroupStat represents usage statistics for a single group
@@ -274,6 +275,9 @@ type UsageLogFilters struct {
 	EndTime     *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
+	// V03-R11 审计筛选（仅管理员）：按直接上游请求 ID 精确查询；按上游响应模型是否不一致筛选（nil 不筛选）。
+	UpstreamRequestID     string
+	UpstreamModelMismatch *bool
 }
 
 // UsageStats represents usage statistics

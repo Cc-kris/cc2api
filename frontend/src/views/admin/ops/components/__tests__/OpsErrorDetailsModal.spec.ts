@@ -144,5 +144,16 @@ describe('OpsErrorDetailsModal', () => {
     const params = vi.mocked(opsAPI.listUpstreamErrors).mock.calls[0][0]
     expect(params).not.toHaveProperty('phase', 'upstream')
     expect(params).not.toHaveProperty('client_failed', '1')
+
+    const phaseSelect = wrapper.findAllComponents(SelectStub).find((select) =>
+      (select.props('options') as Array<{ value: string; label: string }>).some((option) =>
+        option.value === 'account_auth' && option.label === 'admin.ops.errorDetails.phase.accountAuth',
+      ),
+    )
+    expect(phaseSelect).toBeDefined()
+    phaseSelect!.vm.$emit('update:modelValue', 'account_auth')
+    await flushPromises()
+    expect(opsAPI.listUpstreamErrors).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'account_auth' }))
+    wrapper.unmount()
   })
 })

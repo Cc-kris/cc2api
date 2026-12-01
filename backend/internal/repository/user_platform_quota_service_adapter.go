@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -13,6 +14,7 @@ import (
 // 适配为 service.UserPlatformQuotaRepository 接口（返回 *service.UserPlatformQuotaRecord）。
 type userPlatformQuotaServiceAdapter struct {
 	inner *userPlatformQuotaRepository
+	cache service.BillingCache
 }
 
 // NewUserPlatformQuotaServiceAdapter 将 UserPlatformQuotaRepository 实现包装为
@@ -24,6 +26,15 @@ func NewUserPlatformQuotaServiceAdapter(repo UserPlatformQuotaRepository) servic
 		return &genericUserPlatformQuotaAdapter{inner: repo}
 	}
 	return &userPlatformQuotaServiceAdapter{inner: impl}
+}
+
+// ProvideUserPlatformQuotaServiceAdapter wires cache invalidation for signup defaults.
+func ProvideUserPlatformQuotaServiceAdapter(repo UserPlatformQuotaRepository, cache service.BillingCache) service.UserPlatformQuotaRepository {
+	adapter := NewUserPlatformQuotaServiceAdapter(repo)
+	if impl, ok := adapter.(*userPlatformQuotaServiceAdapter); ok {
+		impl.cache = cache
+	}
+	return adapter
 }
 
 func (a *userPlatformQuotaServiceAdapter) GetByUserPlatform(ctx context.Context, userID int64, platform string) (*service.UserPlatformQuotaRecord, error) {
@@ -76,7 +87,22 @@ func (a *userPlatformQuotaServiceAdapter) BulkInsertInitial(ctx context.Context,
 			MonthlyLimitUSD: r.MonthlyLimitUSD,
 		}
 	}
-	return a.inner.BulkInsertInitial(ctx, repoRecords)
+	if err := a.inner.BulkInsertInitial(ctx, repoRecords); err != nil {
+		return err
+	}
+	if a.cache != nil {
+		invalidateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 300*time.Millisecond)
+		defer cancel()
+		for _, rec := range repoRecords {
+			if !rec.HasAnyLimit() {
+				continue
+			}
+			if err := a.cache.DeleteUserPlatformQuotaCache(invalidateCtx, rec.UserID, rec.Platform); err != nil {
+				logger.LegacyPrintf("repository.user_platform_quota", "Warning: invalidate signup quota cache user=%d platform=%s: %v", rec.UserID, rec.Platform, err)
+			}
+		}
+	}
+	return nil
 }
 
 // UpsertForUser 全量替换该用户所有平台限额。
@@ -167,9 +193,14 @@ func (a *genericUserPlatformQuotaAdapter) ResetExpiredWindow(ctx context.Context
 	return err
 }
 
+func (a *userPlatformQuotaServiceAdapter) ApplyQuotaUsage(ctx context.Context, events []service.QuotaUsageEvent) error {
+	return a.inner.ApplyQuotaUsage(ctx, events)
+}
+
 // toServiceRecord 将 repository.UserPlatformQuotaRecord 转换为 service.UserPlatformQuotaRecord。
 func toServiceRecord(rec *UserPlatformQuotaRecord) *service.UserPlatformQuotaRecord {
 	return &service.UserPlatformQuotaRecord{
+		RowID:              rec.RowID,
 		UserID:             rec.UserID,
 		Platform:           rec.Platform,
 		DailyLimitUSD:      rec.DailyLimitUSD,

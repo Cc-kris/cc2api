@@ -1,10 +1,13 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/tidwall/gjson"
 )
 
@@ -78,13 +81,65 @@ type codexTransformResult struct {
 	Modified        bool
 	NormalizedModel string
 	PromptCacheKey  string
+	ToolNameReverse map[string]string
+	Error           error
 }
 
 type codexOAuthTransformOptions struct {
-	IsCodexCLI              bool
-	IsCompact               bool
-	SkipDefaultInstructions bool
-	PreserveToolCallIDs     bool
+	IsCodexCLI                            bool
+	IsCompact                             bool
+	SkipDefaultInstructions               bool
+	PreserveToolCallIDs                   bool
+	ResponsesLite                         bool
+	OmitPromotedSystemMessagesFromInput   bool
+	PreservePromotedSystemMessagesInInput bool
+}
+
+const (
+	codexCallIDMaxLength = 64
+	codexCallIDPrefix    = "fc_"
+)
+
+func normalizeCodexCallID(id string) string {
+	return normalizeCodexCallIDForItemType("function_call", id)
+}
+
+func normalizeCodexCallIDForItemType(itemType, id string) string {
+	prefix := openAIResponsesToolCallIDPrefix(itemType) + "_"
+	candidate := id
+	switch {
+	case id == "":
+		return ""
+	case strings.HasPrefix(id, strings.TrimSuffix(prefix, "_")):
+	case strings.HasPrefix(id, "call_"):
+		candidate = prefix + strings.TrimPrefix(id, "call_")
+	default:
+		candidate = prefix + trimOpenAIResponsesKnownCallIDPrefix(id)
+	}
+	if len(candidate) <= codexCallIDMaxLength {
+		return candidate
+	}
+	return compactCodexCallIDForItemType(itemType, candidate)
+}
+
+func trimOpenAIResponsesKnownCallIDPrefix(id string) string {
+	for _, prefix := range []string{"fc_", "ctc_", "tsc_"} {
+		if strings.HasPrefix(id, prefix) {
+			return strings.TrimPrefix(id, prefix)
+		}
+	}
+	return id
+}
+
+func compactCodexCallID(id string) string {
+	return compactCodexCallIDForItemType("function_call", id)
+}
+
+func compactCodexCallIDForItemType(itemType, id string) string {
+	prefix := openAIResponsesToolCallIDPrefix(itemType) + "_"
+	digest := sha256.Sum256([]byte("sub2api:codex-call-id:v1:" + id))
+	encoded := hex.EncodeToString(digest[:])
+	return prefix + encoded[:codexCallIDMaxLength-len(prefix)]
 }
 
 const (
@@ -118,6 +173,16 @@ func applyCodexOAuthTransform(reqBody map[string]any, isCodexCLI bool, isCompact
 
 func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuthTransformOptions) codexTransformResult {
 	result := codexTransformResult{}
+	if stripOpenAIInternalInputMetadata(reqBody) {
+		result.Modified = true
+	}
+	toolNameReverse, toolNamesChanged, err := aliasOpenAIOAuthReservedToolNames(reqBody)
+	if err != nil {
+		result.Error = err
+		return result
+	}
+	result.ToolNameReverse = toolNameReverse
+	result.Modified = result.Modified || toolNamesChanged
 	// 工具续链需求会影响存储策略与 input 过滤逻辑。
 	needsToolContinuation := NeedsToolContinuation(reqBody)
 
@@ -212,8 +277,10 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		}
 	}
 
-	// 提取 input 中 role:"system" 消息至 instructions（OAuth 上游不支持 system role）。
-	if extractSystemMessagesFromInput(reqBody) {
+	if opts.PreservePromotedSystemMessagesInInput {
+		reqBody["__preserve_promoted_system_messages"] = true
+	}
+	if extractSystemMessagesFromInput(reqBody, opts.OmitPromotedSystemMessagesFromInput) {
 		result.Modified = true
 	}
 
@@ -259,6 +326,11 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		result.Modified = true
 	}
 
+	// Runs after input filtering so it sees the final replayed history. Compact
+	// has a different wire shape and must not receive this synthetic tool.
+	if !opts.IsCompact && ensureOpenAIOAuthWebSearchToolForHistory(reqBody, opts.ResponsesLite) {
+		result.Modified = true
+	}
 	return result
 }
 
@@ -273,6 +345,11 @@ func normalizeCodexToolChoice(reqBody map[string]any) bool {
 	}
 	choiceType := strings.TrimSpace(firstNonEmptyString(choiceMap["type"]))
 	if choiceType == "" {
+		return false
+	}
+	if choiceType == "allowed_tools" {
+		// Selection policy, not a declared tool type; additional_tools references
+		// must survive for upstream validation.
 		return false
 	}
 	modified := false
@@ -301,11 +378,28 @@ func normalizeCodexToolChoice(reqBody map[string]any) bool {
 		}
 		return modified
 	}
-	if codexToolsContainType(reqBody["tools"], choiceType) {
+	if codexToolsContainType(reqBody["tools"], choiceType) || codexInputAdditionalToolsContainType(reqBody["input"], choiceType) {
 		return modified
 	}
 	reqBody["tool_choice"] = "auto"
 	return true
+}
+
+func codexInputAdditionalToolsContainType(rawInput any, toolType string) bool {
+	input, ok := rawInput.([]any)
+	if !ok || strings.TrimSpace(toolType) == "" {
+		return false
+	}
+	for _, rawItem := range input {
+		item, ok := rawItem.(map[string]any)
+		if !ok || strings.TrimSpace(firstNonEmptyString(item["type"])) != "additional_tools" {
+			continue
+		}
+		if codexToolsContainType(item["tools"], toolType) {
+			return true
+		}
+	}
+	return false
 }
 
 func codexToolsContainType(rawTools any, toolType string) bool {
@@ -606,7 +700,12 @@ func hasOpenAIInputImage(reqBody map[string]any) bool {
 	if reqBody == nil {
 		return false
 	}
-	return hasOpenAIInputImageValue(reqBody["input"]) || hasOpenAIInputImageValue(reqBody["messages"])
+	if hasOpenAIInputImageValue(reqBody["input"]) {
+		return true
+	}
+	// The legacy messages field is inspected for the current turn only.
+	messages, _ := reqBody["messages"].([]any)
+	return len(messages) > 0 && hasOpenAIInputImageValue(messages[len(messages)-1])
 }
 
 func hasOpenAIInputImageValue(value any) bool {
@@ -689,6 +788,12 @@ func normalizeOpenAIResponsesImageGenerationToolsForModel(reqBody map[string]any
 			delete(toolMap, "compression")
 			modified = true
 		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(firstNonEmptyString(toolMap["model"]))), "gpt-image-2") {
+			if _, ok := toolMap["input_fidelity"]; ok {
+				delete(toolMap, "input_fidelity")
+				modified = true
+			}
+		}
 	}
 	return modified
 }
@@ -698,7 +803,7 @@ func normalizeOpenAIResponsesImageGenerationToolsInBody(body []byte, mappedImage
 		return body, false, nil
 	}
 	var reqBody map[string]any
-	if err := json.Unmarshal(body, &reqBody); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
 		return body, false, err
 	}
 	if !normalizeOpenAIResponsesImageGenerationToolsForModel(reqBody, mappedImageModel) {
@@ -725,7 +830,7 @@ func NormalizeOpenAIWSImageGenerationChannelMapping(body []byte, requestedModel 
 		return body, false, nil
 	}
 	var reqBody map[string]any
-	if err := json.Unmarshal(body, &reqBody); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
 		return body, false, err
 	}
 	modified := false
@@ -963,46 +1068,92 @@ func extractTextFromContent(content any) string {
 	}
 }
 
-// extractSystemMessagesFromInput scans the input array for items with role=="system",
-// removes them, and merges their content into reqBody["instructions"].
-// If instructions is already non-empty, extracted content is prepended with "\n\n".
-// Returns true if any system messages were extracted.
-func extractSystemMessagesFromInput(reqBody map[string]any) bool {
+func extractSystemMessagesFromInput(reqBody map[string]any, omitPromoted bool) bool {
 	input, ok := reqBody["input"].([]any)
 	if !ok || len(input) == 0 {
 		return false
 	}
-
 	var systemTexts []string
-	remaining := make([]any, 0, len(input))
-
+	filtered := make([]any, 0, len(input))
+	modified := false
+	preserve := false
+	if v, ok := reqBody["__preserve_promoted_system_messages"].(bool); ok {
+		preserve = v
+		delete(reqBody, "__preserve_promoted_system_messages")
+	}
 	for _, item := range input {
 		m, ok := item.(map[string]any)
-		if !ok {
-			remaining = append(remaining, item)
+		if !ok || m["role"] != "system" {
+			filtered = append(filtered, item)
 			continue
 		}
-		if role, _ := m["role"].(string); role != "system" {
-			remaining = append(remaining, item)
+		if preserve {
+			if text := extractTextFromContent(m["content"]); text != "" {
+				systemTexts = append(systemTexts, text)
+			}
+			m["role"] = "developer"
+			filtered = append(filtered, item)
+			modified = true
 			continue
+		}
+		if omitPromoted {
+			if text, lossless := extractLosslessTextFromContent(m["content"]); lossless {
+				if text != "" {
+					systemTexts = append(systemTexts, text)
+				}
+				modified = true
+				continue
+			}
 		}
 		if text := extractTextFromContent(m["content"]); text != "" {
 			systemTexts = append(systemTexts, text)
 		}
+		if omitPromoted {
+			m["role"] = "developer"
+			filtered = append(filtered, item)
+		}
+		modified = true
 	}
-
+	if modified {
+		reqBody["input"] = filtered
+	}
 	if len(systemTexts) == 0 {
-		return false
+		return modified
 	}
-
 	extracted := strings.Join(systemTexts, "\n\n")
 	if existing, ok := reqBody["instructions"].(string); ok && strings.TrimSpace(existing) != "" {
 		reqBody["instructions"] = extracted + "\n\n" + existing
 	} else {
 		reqBody["instructions"] = extracted
 	}
-	reqBody["input"] = remaining
 	return true
+}
+
+func extractLosslessTextFromContent(content any) (string, bool) {
+	switch v := content.(type) {
+	case string:
+		return v, true
+	case []any:
+		var b strings.Builder
+		for _, part := range v {
+			m, ok := part.(map[string]any)
+			if !ok {
+				return "", false
+			}
+			typ, ok := m["type"].(string)
+			if !ok || (typ != "text" && typ != "input_text" && typ != "output_text") {
+				return "", false
+			}
+			text, ok := m["text"].(string)
+			if !ok {
+				return "", false
+			}
+			b.WriteString(text)
+		}
+		return b.String(), true
+	default:
+		return "", false
+	}
 }
 
 func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
@@ -1028,11 +1179,19 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 }
 
 // applyInstructions 处理 instructions 字段：仅在 instructions 为空时填充默认值。
+func defaultCodexSynthInstructions(model string) string {
+	if instructions := strings.TrimSpace(openai.CodexBaseInstructionsForModel(model)); instructions != "" {
+		return instructions
+	}
+	return "You are a helpful coding assistant."
+}
+
 func applyInstructions(reqBody map[string]any, isCodexCLI bool) bool {
 	if !isInstructionsEmpty(reqBody) {
 		return false
 	}
-	reqBody["instructions"] = "You are a helpful coding assistant."
+	model, _ := reqBody["model"].(string)
+	reqBody["instructions"] = defaultCodexSynthInstructions(model)
 	return true
 }
 
@@ -1066,8 +1225,123 @@ func filterCodexInput(input []any, preserveReferences bool) []any {
 	})
 }
 
+// normalizeCodexFilterCallID is the id a tool call item of itemType carries
+// after filtering. Mapped references use the same function, so they agree.
+func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
+	if preserve && len(id) <= codexCallIDMaxLength {
+		return id
+	}
+	return normalizeCodexCallIDForItemType(itemType, id)
+}
+
+// resolveCodexItemReferenceID only receives legacy call_* references. A real
+// retained item id wins over a same-turn mapping. A stripped id does not
+// override a typed match, but it still prevents an unwarranted prior-turn guess.
+// Compatibility replay can explicitly keep upstream raw call ids.
+func resolveCodexItemReferenceID(id string, sameTurnItemIDs map[string]bool, mappings map[string]string, preserveCallIDs bool) string {
+	trimmed := strings.TrimSpace(id)
+	retained, sameTurnItem := sameTurnItemIDs[trimmed]
+	if retained {
+		return id
+	}
+	if mapped, sameTurn := mappings[trimmed]; sameTurn {
+		if mapped == "" { // Conflicting typed ids: keep the original reference.
+			return id
+		}
+		return mapped
+	}
+	if sameTurnItem || preserveCallIDs {
+		return id
+	}
+	return normalizeCodexCallID(trimmed)
+}
+
+// codexItemReferenceIDMappings maps each real tool call's call_id to the id it
+// normalizes to under its own item type. An empty mapped value marks ambiguity
+// so that a same-turn conflict cannot be mistaken for a prior-turn reference.
+func codexItemReferenceIDMappings(input []any, preserveCallIDs bool) map[string]string {
+	mappings := make(map[string]string)
+	wanted := codexCallReferenceKeys(input)
+	if len(wanted) == 0 {
+		return mappings
+	}
+	for _, rawItem := range input {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemType := strings.TrimSpace(firstNonEmptyString(item["type"]))
+		if !isCodexToolCallItemType(itemType) {
+			continue
+		}
+		callID := codexToolCallFilterCallID(item)
+		key := strings.TrimSpace(callID)
+		if _, used := wanted[key]; !used {
+			continue
+		}
+		normalized := normalizeCodexFilterCallID(itemType, callID, preserveCallIDs)
+		if existing, exists := mappings[key]; exists && existing != normalized {
+			mappings[key] = ""
+			continue
+		}
+		mappings[key] = normalized
+	}
+	return mappings
+}
+
+// codexCallReferenceKeys returns the trimmed call_* ids that item_reference
+// entries in input use. Only these need a call item mapping.
+func codexCallReferenceKeys(input []any) map[string]struct{} {
+	keys := make(map[string]struct{})
+	for _, rawItem := range input {
+		item, ok := rawItem.(map[string]any)
+		if !ok || strings.TrimSpace(firstNonEmptyString(item["type"])) != "item_reference" {
+			continue
+		}
+		if id := strings.TrimSpace(firstNonEmptyString(item["id"])); strings.HasPrefix(id, "call_") {
+			keys[id] = struct{}{}
+		}
+	}
+	return keys
+}
+
+// codexToolCallFilterCallID returns the call_id filterCodexInputWithOptions uses
+// for a tool call item: its call_id, or its id when call_id is blank.
+func codexToolCallFilterCallID(item map[string]any) string {
+	if callID, ok := item["call_id"].(string); ok && strings.TrimSpace(callID) != "" {
+		return callID
+	}
+	if id, ok := item["id"].(string); ok && strings.TrimSpace(id) != "" {
+		return id
+	}
+	return ""
+}
+
+// codexInputItemIDs tracks non-reference call_* item ids. The bool records
+// whether at least one item retains that id after filtering; a stripped id is
+// still evidence that the reference might not be an isolated prior-turn call.
+func codexInputItemIDs(input []any) map[string]bool {
+	ids := make(map[string]bool)
+	for _, rawItem := range input {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemType := strings.TrimSpace(firstNonEmptyString(item["type"]))
+		if itemType == "item_reference" {
+			continue
+		}
+		if id := strings.TrimSpace(firstNonEmptyString(item["id"])); strings.HasPrefix(id, "call_") {
+			ids[id] = ids[id] || !shouldStripOpenAIResponsesInputItemID(itemType, id)
+		}
+	}
+	return ids
+}
+
 func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []any {
 	filtered := make([]any, 0, len(input))
+	refMappings := codexItemReferenceIDMappings(input, opts.PreserveCallIDs)
+	sameTurnItemIDs := codexInputItemIDs(input)
 	for _, item := range input {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -1076,27 +1350,48 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 		typ, _ := m["type"].(string)
 
-		// chatgpt.com codex backend (OAuth path) does not persist reasoning
-		// items because applyCodexOAuthTransform forces store=false. Any rs_*
-		// reference replayed in input is guaranteed to 404 upstream
-		// ("Item with id 'rs_...' not found"). Drop reasoning items entirely.
+		// chatgpt.com codex (OAuth path) runs with store=false (forced by
+		// applyCodexOAuthTransform). Replaying a reasoning item with its rs_*
+		// id but no encrypted_content 404s upstream ("Item with id 'rs_...'
+		// not found") — the 404 is triggered by the id lookup, not by the
+		// reasoning item itself. So strip the id (always, independent of
+		// PreserveReferences) yet keep the item: under store=false
+		// encrypted_content is the official channel for carrying reasoning
+		// context across turns, and dropping the whole item silently degrades
+		// multi-turn agent reasoning. Preserve encrypted_content/content/
+		// summary and every other field verbatim. Upstream additionally
+		// requires a summary field — a missing one is rejected with 400
+		// "Missing required parameter 'input[N].summary'" — so backfill an
+		// empty array when it is absent. Contracts verified end-to-end against
+		// chatgpt.com codex (gpt-5.5); see issue #1957.
+		// compaction_summary items (cmp_*) are the other encrypted_content
+		// carrier. Verified against the live backend: they require
+		// encrypted_content (a missing one is rejected with 400), and with it
+		// present the cmp_* id does not 404 whether kept or stripped. Being
+		// neither reasoning nor tool calls, they flow through the generic path
+		// below (id stripped when !PreserveReferences, encrypted_content
+		// preserved either way), which is safe and needs no special-casing.
 		if typ == "reasoning" {
+			newItem := make(map[string]any, len(m))
+			for key, value := range m {
+				if key == "id" {
+					// rs_* id replayed under store=false 404s; strip it.
+					continue
+				}
+				newItem[key] = value
+			}
+			if summary, ok := newItem["summary"]; !ok || summary == nil {
+				// Upstream requires a summary field; an empty array satisfies it.
+				newItem["summary"] = []any{}
+			}
+			filtered = append(filtered, newItem)
 			continue
 		}
 
 		// 仅修正真正的 tool/function call 标识，避免误改普通 message/reasoning id；
 		// 若 item_reference 指向 legacy call_* 标识，则仅修正该引用本身。
 		fixCallIDPrefix := func(id string) string {
-			if opts.PreserveCallIDs {
-				return id
-			}
-			if id == "" || strings.HasPrefix(id, "fc") {
-				return id
-			}
-			if strings.HasPrefix(id, "call_") {
-				return "fc_" + strings.TrimPrefix(id, "call_")
-			}
-			return "fc_" + id
+			return normalizeCodexFilterCallID(typ, id, opts.PreserveCallIDs)
 		}
 
 		if typ == "item_reference" {
@@ -1107,8 +1402,8 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 			for key, value := range m {
 				newItem[key] = value
 			}
-			if id, ok := newItem["id"].(string); ok && strings.HasPrefix(id, "call_") {
-				newItem["id"] = fixCallIDPrefix(id)
+			if id, ok := newItem["id"].(string); ok && strings.HasPrefix(strings.TrimSpace(id), "call_") {
+				newItem["id"] = resolveCodexItemReferenceID(id, sameTurnItemIDs, refMappings, opts.PreserveCallIDs)
 			}
 			filtered = append(filtered, newItem)
 			continue
@@ -1129,13 +1424,11 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 
 		if isCodexToolCallItemType(typ) {
-			callID, ok := m["call_id"].(string)
-			if !ok || strings.TrimSpace(callID) == "" {
-				if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
-					callID = id
-					ensureCopy()
-					newItem["call_id"] = callID
-				}
+			callID, _ := m["call_id"].(string)
+			if resolved := codexToolCallFilterCallID(m); resolved != "" && resolved != callID {
+				callID = resolved
+				ensureCopy()
+				newItem["call_id"] = callID
 			}
 
 			if callID != "" {
@@ -1171,11 +1464,28 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		if !opts.PreserveReferences {
 			ensureCopy()
 			delete(newItem, "id")
+		} else if id, ok := m["id"].(string); ok && shouldStripOpenAIResponsesInputItemID(typ, id) {
+			ensureCopy()
+			delete(newItem, "id")
 		}
 
 		filtered = append(filtered, newItem)
 	}
 	return filtered
+}
+
+func isCodexToolCallInputType(typ string) bool {
+	switch typ {
+	case "function_call",
+		"tool_call",
+		"local_shell_call",
+		"tool_search_call",
+		"custom_tool_call",
+		"mcp_tool_call":
+		return true
+	default:
+		return false
+	}
 }
 
 func isCodexToolCallItemType(typ string) bool {

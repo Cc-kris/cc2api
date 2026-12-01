@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
+	"unsafe"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -12,6 +14,7 @@ const (
 	openAIResponsesEndpoint          = "/v1/responses"
 	openAIResponsesCompactEndpoint   = "/v1/responses/compact"
 	responsesLiteHeader              = "X-OpenAI-Internal-Codex-Responses-Lite"
+	responsesLiteHeaderKey           = "x-openai-internal-codex-responses-lite"
 	responsesLiteWSMetadataKey       = "ws_request_header_x_openai_internal_codex_responses_lite"
 	imageGenerationPermissionMessage = "Image generation is not enabled for this group"
 	codexImageGenNamespace           = "image_gen"
@@ -698,6 +701,77 @@ func CodexImageResponseAdapterEnabled(c *gin.Context) bool {
 	return enabled
 }
 
+// openAIPassthroughImageIntent projects the permission and billing decisions
+// from one body lookup. An advertised image tool can affect billing without
+// justifying a permission rejection, so the two decisions are not equivalent.
+func openAIPassthroughImageIntent(model string, body []byte, checkPermission bool) (permission, billing bool) {
+	if isOpenAIImageGenerationModel(model) {
+		return checkPermission, true
+	}
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return false, false
+	}
+	const (
+		modelField uint8 = 1 << iota
+		toolsField
+		inputField
+		choiceField
+		allFields = modelField | toolsField | inputField | choiceField
+	)
+	object := bytes.TrimLeft(body, " \n\r\t")
+	if len(object) == 0 || object[0] != '{' {
+		return false, false
+	}
+	// gjson.ValidBytes already established the object boundary. Borrow the
+	// immutable bytes just for iteration; only boolean decisions leave it.
+	root := gjson.Result{Type: gjson.JSON, Raw: unsafe.String(unsafe.SliceData(object), len(object))}
+	var seen uint8
+	root.ForEach(func(key, value gjson.Result) bool {
+		var field uint8
+		switch key.Str {
+		case "model":
+			field = modelField
+		case "tools":
+			field = toolsField
+		case "input":
+			field = inputField
+		case "tool_choice":
+			field = choiceField
+		}
+		if field == 0 || seen&field != 0 {
+			return true
+		}
+		seen |= field
+		switch field {
+		case modelField:
+			if isOpenAIImageGenerationModel(strings.TrimSpace(value.String())) {
+				billing, permission = true, checkPermission
+			}
+		case toolsField:
+			if value.IsArray() {
+				value.ForEach(func(_, tool gjson.Result) bool {
+					toolType := openAIJSONString(tool.Get("type"))
+					if isOpenAIImageGenerationType(toolType) {
+						billing = true
+						permission = permission || checkPermission && isOpenAIImageGenerationModel(openAIJSONString(tool.Get("model")))
+					} else if toolType == "namespace" && isOpenAIImageGenNamespaceName(openAIJSONString(tool.Get("name"))) {
+						billing = true
+					}
+					return !billing || checkPermission && !permission
+				})
+			}
+		case inputField:
+			billing = billing || openAIJSONInputContainsImageGenTool(value)
+		case choiceField:
+			if openAIJSONToolChoiceSelectsImageGeneration(value) {
+				billing, permission = true, checkPermission
+			}
+		}
+		return seen != allFields && (!billing || checkPermission && !permission)
+	})
+	return permission, billing
+}
+
 // IsImageGenerationIntent classifies requests that can produce generated images.
 func IsImageGenerationIntent(endpoint string, requestedModel string, body []byte) bool {
 	if IsImageGenerationEndpoint(endpoint) {
@@ -879,6 +953,35 @@ func normalizeImageGenerationEndpoint(endpoint string) string {
 		endpoint = endpoint[:idx]
 	}
 	return strings.TrimRight(endpoint, "/")
+}
+
+func openAIRequestBodyHasImageGenerationTool(body []byte) bool {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return false
+	}
+	return openAIJSONToolsContainImageGeneration(gjson.GetBytes(body, "tools"))
+}
+
+func openAIRequestBodyImageGenerationToolNeedsNormalization(body []byte) bool {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return false
+	}
+	tools := gjson.GetBytes(body, "tools")
+	if !tools.IsArray() {
+		return false
+	}
+	needsNormalization := false
+	tools.ForEach(func(_, item gjson.Result) bool {
+		if openAIJSONString(item.Get("type")) != "image_generation" {
+			return true
+		}
+		if item.Get("format").Exists() || item.Get("compression").Exists() {
+			needsNormalization = true
+			return false
+		}
+		return true
+	})
+	return needsNormalization
 }
 
 func openAIJSONToolsContainImageGeneration(tools gjson.Result) bool {
@@ -1097,21 +1200,60 @@ func codexImageToolChoiceSelected(choice any) bool {
 }
 
 func stripOpenAIImageGenerationToolDeclarationsFromBody(body []byte) ([]byte, bool, error) {
+	updated, stripped, err := stripOpenAIImageGenerationToolDeclarationsWithMap(body)
+	return updated, stripped != nil, err
+}
+
+// stripOpenAIImageGenerationToolDeclarationsWithMap returns the fields used to
+// encode the outgoing body only when it successfully rewrites the request.
+func stripOpenAIImageGenerationToolDeclarationsWithMap(body []byte) ([]byte, map[string]any, error) {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
-		return body, false, nil
+		return body, nil, nil
 	}
 	var reqBody map[string]any
 	if err := json.Unmarshal(body, &reqBody); err != nil {
-		return body, false, err
+		return body, nil, err
 	}
 	if !stripOpenAIImageGenerationToolDeclarations(reqBody) {
-		return body, false, nil
+		return body, nil, nil
 	}
 	updated, err := json.Marshal(reqBody)
 	if err != nil {
-		return body, false, err
+		return body, nil, err
 	}
-	return updated, true, nil
+	return updated, reqBody, nil
+}
+
+// openAIImageIntentAfterStrip matches the permission and billing decisions for
+// the rewritten body: after passive declarations are gone, only the model and
+// tool choice can indicate image generation.
+func openAIImageIntentAfterStrip(model string, stripped map[string]any) bool {
+	return isOpenAIImageGenerationModel(model) ||
+		isOpenAIImageGenerationModel(firstNonEmptyString(stripped["model"])) ||
+		openAIDecodedToolChoiceSelectsImageGeneration(stripped["tool_choice"])
+}
+
+// This is the decoded counterpart of openAIJSONToolChoiceSelectsImageGeneration.
+// The older openAIAnyToolChoiceSelectsImageGeneration uses narrower rules.
+func openAIDecodedToolChoiceSelectsImageGeneration(choice any) bool {
+	switch value := choice.(type) {
+	case string:
+		return isOpenAIImageGenerationType(value)
+	case map[string]any:
+		choiceType := firstNonEmptyString(value["type"])
+		if isOpenAIImageGenerationType(choiceType) || choiceType == "namespace" &&
+			(isOpenAIImageGenNamespaceName(firstNonEmptyString(value["name"])) ||
+				isOpenAIImageGenNamespaceName(firstNonEmptyString(value["namespace"]))) {
+			return true
+		}
+		if tool, ok := value["tool"].(map[string]any); ok && openAIDecodedToolChoiceSelectsImageGeneration(tool) {
+			return true
+		}
+		fn, _ := value["function"].(map[string]any)
+		return isOpenAIImageGenerationType(firstNonEmptyString(fn["name"]))
+	default:
+		return false
+	}
 }
 
 func getAPIKeyFromContext(c interface{ Get(string) (any, bool) }) *APIKey {
@@ -1131,17 +1273,6 @@ func apiKeyGroup(apiKey *APIKey) *Group {
 		return nil
 	}
 	return apiKey.Group
-}
-
-func cloneRequestMapForImageIntent(body []byte) map[string]any {
-	if len(body) == 0 {
-		return nil
-	}
-	var out map[string]any
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil
-	}
-	return out
 }
 
 type OpenAIResponsesImageBillingConfig struct {
@@ -1199,8 +1330,43 @@ func resolveOpenAIResponsesImageBillingConfigFromBody(body []byte, fallbackModel
 }
 
 func resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body []byte, fallbackModel string) (OpenAIResponsesImageBillingConfig, error) {
-	reqBody := cloneRequestMapForImageIntent(body)
-	return resolveOpenAIResponsesImageBillingConfigDetailed(reqBody, fallbackModel)
+	imageModel := ""
+	imageSize := ""
+	hasImageTool := false
+	if len(body) > 0 && gjson.ValidBytes(body) {
+		tools := gjson.GetBytes(body, "tools")
+		if tools.IsArray() {
+			tools.ForEach(func(_, item gjson.Result) bool {
+				if openAIJSONString(item.Get("type")) != "image_generation" {
+					return true
+				}
+				hasImageTool = true
+				imageModel = openAIJSONString(item.Get("model"))
+				imageSize = openAIJSONString(item.Get("size"))
+				return false
+			})
+		}
+		if imageSize == "" {
+			imageSize = openAIJSONString(gjson.GetBytes(body, "size"))
+		}
+		if imageModel == "" {
+			bodyModel := openAIJSONString(gjson.GetBytes(body, "model"))
+			if isOpenAIImageBillingModelAlias(bodyModel) || !hasImageTool {
+				imageModel = bodyModel
+			}
+		}
+	}
+	if imageModel == "" && hasImageTool {
+		imageModel = "gpt-image-2"
+	}
+	if imageModel == "" {
+		imageModel = strings.TrimSpace(fallbackModel)
+	}
+	return OpenAIResponsesImageBillingConfig{
+		Model:     imageModel,
+		SizeTier:  normalizeOpenAIImageSizeTier(imageSize),
+		InputSize: imageSize,
+	}, nil
 }
 
 func ResolveOpenAIResponsesImageBillingConfigDetailedForBridge(body []byte, fallbackModel string) (OpenAIResponsesImageBillingConfig, error) {

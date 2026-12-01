@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
 
 // APIKeyRateLimitCacheData holds rate limit usage data cached in Redis.
@@ -31,6 +32,8 @@ type APIKeyRateLimitCacheData struct {
 const UserPlatformQuotaCacheSchemaV1 = int64(1)
 
 type UserPlatformQuotaCacheEntry struct {
+	QuotaRowID      int64
+	SeedOnly        bool // journal cache fill must not overwrite a live projection
 	DailyUsageUSD   float64
 	WeeklyUsageUSD  float64
 	MonthlyUsageUSD float64
@@ -79,6 +82,7 @@ type BillingCache interface {
 type ModelPricing struct {
 	InputPricePerToken             float64 // 每token输入价格 (USD)
 	InputPricePerTokenPriority     float64 // priority service tier 下每token输入价格 (USD)
+	ImageInputPricePerToken        float64 // 图片输入 token 价格 (USD)；0 时回退到文本输入价（V03-T14）
 	OutputPricePerToken            float64 // 每token输出价格 (USD)
 	OutputPricePerTokenPriority    float64 // priority service tier 下每token输出价格 (USD)
 	CacheCreationPricePerToken     float64 // 缓存创建每token价格 (USD)
@@ -90,49 +94,70 @@ type ModelPricing struct {
 	LongContextInputThreshold      int     // 超过阈值后按整次会话提升输入价格
 	LongContextInputMultiplier     float64 // 长上下文整次会话输入倍率
 	LongContextOutputMultiplier    float64 // 长上下文整次会话输出倍率
-	ImageOutputPricePerToken       float64 // 图片输出 token 价格 (USD)
+	// LongContextCacheReadMultiplier 长上下文缓存读取倍率；≤0 时跟随输入倍率。
+	LongContextCacheReadMultiplier float64
+	// LongContextThresholdInclusive 为 true 时达到阈值即应用（xAI、显式声明的条目）；默认严格大于。
+	LongContextThresholdInclusive bool
+	// FastCostMultiplier 目录 provider_specific_entry.fast 给出的 Fast 档倍率；0 表示用默认 2x。
+	FastCostMultiplier       float64
+	ImageOutputPricePerToken float64 // 图片输出 token 价格 (USD)
 	// Presence preserves the distinction between an absent price and an explicit
 	// zero price. Nil keeps legacy callers compatible by inferring presence from
 	// non-zero values.
 	Presence *ModelPricingPresence
 }
 
-const (
-	openAIGPT54LongContextInputThreshold   = 272000
-	openAIGPT54LongContextInputMultiplier  = 2.0
-	openAIGPT54LongContextOutputMultiplier = 1.5
-)
-
-func withOpenAILongContextPricing(pricing *ModelPricing) *ModelPricing {
-	if pricing == nil {
-		return nil
-	}
-	if pricing.LongContextInputThreshold <= 0 {
-		pricing.LongContextInputThreshold = openAIGPT54LongContextInputThreshold
-	}
-	if pricing.LongContextInputMultiplier <= 0 {
-		pricing.LongContextInputMultiplier = openAIGPT54LongContextInputMultiplier
-	}
-	if pricing.LongContextOutputMultiplier <= 0 {
-		pricing.LongContextOutputMultiplier = openAIGPT54LongContextOutputMultiplier
-	}
-	return pricing
-}
-
 func normalizeBillingServiceTier(serviceTier string) string {
 	return strings.ToLower(strings.TrimSpace(serviceTier))
 }
 
+// isFastServiceTier 报告档位是否属于 Fast：OpenAI priority 与 Anthropic fast 同义（V03-T13）。
+func isFastServiceTier(serviceTier string) bool {
+	switch normalizeBillingServiceTier(serviceTier) {
+	case "priority", "fast":
+		return true
+	default:
+		return false
+	}
+}
+
 func usePriorityServiceTierPricing(serviceTier string, pricing *ModelPricing) bool {
-	if pricing == nil || normalizeBillingServiceTier(serviceTier) != "priority" {
+	if pricing == nil || !isFastServiceTier(serviceTier) {
 		return false
 	}
 	return pricing.InputPricePerTokenPriority > 0 || pricing.OutputPricePerTokenPriority > 0 || pricing.CacheReadPricePerTokenPriority > 0
 }
 
+// pricingWithPriorityMultiplier 复制一份价格，priority 档按标准价乘以 multiplier（上游 billing_service.go:175）。
+// CCAI 的 ModelPricing 没有 cache creation priority 字段，该项不设。
+func pricingWithPriorityMultiplier(base *ModelPricing, multiplier float64) *ModelPricing {
+	if base == nil {
+		return nil
+	}
+	cloned := *base
+	cloned.InputPricePerTokenPriority = cloned.InputPricePerToken * multiplier
+	cloned.OutputPricePerTokenPriority = cloned.OutputPricePerToken * multiplier
+	cloned.CacheReadPricePerTokenPriority = cloned.CacheReadPricePerToken * multiplier
+	return &cloned
+}
+
+// isClaudeFable51Model 识别 Fable 5.1 的各种写法，后面不能紧跟数字（避免 fable-5-10 之类误判）。
+func isClaudeFable51Model(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	for _, marker := range []string{"fable-5-1", "fable-5.1", "fable5.1", "fable51"} {
+		if at := strings.Index(model, marker); at >= 0 {
+			after := at + len(marker)
+			if after == len(model) || model[after] < '0' || model[after] > '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func serviceTierCostMultiplier(serviceTier string) float64 {
 	switch normalizeBillingServiceTier(serviceTier) {
-	case "priority":
+	case "priority", "fast":
 		return 2.0
 	case "flex":
 		return 0.5
@@ -144,6 +169,7 @@ func serviceTierCostMultiplier(serviceTier string) float64 {
 // UsageTokens 使用的token数量
 type UsageTokens struct {
 	InputTokens           int
+	ImageInputTokens      int // InputTokens 中图片部分的数量（子集，不是额外 token）；0 时按原口径计费
 	OutputTokens          int
 	CacheCreationTokens   int
 	CacheReadTokens       int
@@ -154,7 +180,8 @@ type UsageTokens struct {
 
 // CostBreakdown 费用明细
 type CostBreakdown struct {
-	InputCost         float64
+	InputCost         float64 // 文本输入费用（不含图片输入，图片输入单独记入 ImageInputCost）
+	ImageInputCost    float64 // 图片输入 token 费用（V03-T14）
 	OutputCost        float64
 	ImageOutputCost   float64
 	CacheCreationCost float64
@@ -192,6 +219,8 @@ func NewBillingService(cfg *config.Config, pricingService *PricingService) *Bill
 // initFallbackPricing 初始化硬编码回退价格（当动态价格不可用时使用）
 // 价格单位：USD per token（与LiteLLM格式一致）
 func (s *BillingService) initFallbackPricing() {
+	s.initGrokTextFallbackPricing()
+
 	// Claude 4.5 Opus
 	s.fallbackPrices["claude-opus-4.5"] = &ModelPricing{
 		InputPricePerToken:         5e-6,    // $5 per MTok
@@ -252,6 +281,63 @@ func (s *BillingService) initFallbackPricing() {
 	// Claude 4.7 Opus (暂与4.6同价，待官方定价更新)
 	s.fallbackPrices["claude-opus-4.7"] = s.fallbackPrices["claude-opus-4.6"]
 
+	// Claude 4.8 Opus / Claude Opus 5（标准 $5/$25，Fast $10/$50 per MTok）。
+	// 缺少这两条时 getFallbackPricing 会掉到 claude-3-opus（$15/$75），造成 3 倍超收。
+	s.fallbackPrices["claude-opus-4.8"] = pricingWithPriorityMultiplier(s.fallbackPrices["claude-opus-4.7"], 2)
+	s.fallbackPrices["claude-opus-5"] = pricingWithPriorityMultiplier(s.fallbackPrices["claude-opus-4.8"], 2)
+
+	s.fallbackPrices["claude-opus-5-5"] = &ModelPricing{
+		InputPricePerToken:         4e-6,
+		OutputPricePerToken:        20e-6,
+		CacheCreationPricePerToken: 5e-6,
+		CacheReadPricePerToken:     0.2e-6,
+		CacheCreation5mPrice:       5e-6,
+		CacheCreation1hPrice:       8e-6,
+		SupportsCacheBreakdown:     true,
+	}
+	s.fallbackPrices["claude-sonnet-5-5"] = &ModelPricing{
+		InputPricePerToken:         2e-6,
+		OutputPricePerToken:        10e-6,
+		CacheCreationPricePerToken: 2.5e-6,
+		CacheReadPricePerToken:     0.2e-6,
+		CacheCreation5mPrice:       2.5e-6,
+		CacheCreation1hPrice:       4e-6,
+		SupportsCacheBreakdown:     true,
+	}
+	// Claude Haiku 5.5（2026-10-07，$0.10/$0.50，prompt 超 100k tokens 整单 5x）。
+	s.fallbackPrices["claude-haiku-5-5"] = &ModelPricing{
+		InputPricePerToken:          0.1e-6,
+		OutputPricePerToken:         0.5e-6,
+		CacheCreationPricePerToken:  0.125e-6,
+		CacheReadPricePerToken:      0.01e-6,
+		CacheCreation5mPrice:        0.125e-6,
+		CacheCreation1hPrice:        0.2e-6,
+		SupportsCacheBreakdown:      true,
+		LongContextInputThreshold:   100000,
+		LongContextInputMultiplier:  5,
+		LongContextOutputMultiplier: 5,
+	}
+	// Claude Fable 5.x uses the same input/output and cache-write prices, while
+	// Fable 5.1 reduces cache reads from $1 to $0.25 per MTok.
+	s.fallbackPrices["claude-fable-5"] = &ModelPricing{
+		InputPricePerToken:         10e-6,
+		OutputPricePerToken:        50e-6,
+		CacheCreationPricePerToken: 12.5e-6,
+		CacheCreation5mPrice:       12.5e-6,
+		CacheCreation1hPrice:       20e-6,
+		CacheReadPricePerToken:     1e-6,
+		SupportsCacheBreakdown:     true,
+	}
+	s.fallbackPrices["claude-fable-5-1"] = &ModelPricing{
+		InputPricePerToken:         10e-6,
+		OutputPricePerToken:        50e-6,
+		CacheCreationPricePerToken: 12.5e-6,
+		CacheCreation5mPrice:       12.5e-6,
+		CacheCreation1hPrice:       20e-6,
+		CacheReadPricePerToken:     0.25e-6,
+		SupportsCacheBreakdown:     true,
+	}
+
 	// Gemini 3.1 Pro
 	s.fallbackPrices["gemini-3.1-pro"] = &ModelPricing{
 		InputPricePerToken:         2e-6,   // $2 per MTok
@@ -259,6 +345,74 @@ func (s *BillingService) initFallbackPricing() {
 		CacheCreationPricePerToken: 2e-6,   // $2 per MTok
 		CacheReadPricePerToken:     0.2e-6, // $0.20 per MTok
 		SupportsCacheBreakdown:     false,
+	}
+
+	// Gemini 3.6 / 3.7 / 3.8 Flash（Google AI 优惠价：$0.75 输入 / $3.75 输出 /
+	// $0.075 缓存读 per MTok，至 2026-12-31；2027-01-01 起官方价翻倍为 $1.50/$7.50/$0.15）。
+	// Antigravity 的 -high/-low/-medium/-tiered 档位 ID 在 getFallbackPricing 里按子串归到这里，
+	// 远程价格表不可用时也不会记 0 元（上游 4426593e9、8ed57b000、6254aba5e）。
+	s.fallbackPrices["gemini-3.6-flash"] = &ModelPricing{
+		InputPricePerToken:     0.75e-6,
+		OutputPricePerToken:    3.75e-6,
+		CacheReadPricePerToken: 0.075e-6,
+		SupportsCacheBreakdown: false,
+	}
+	s.fallbackPrices["gemini-3.7-flash"] = &ModelPricing{
+		InputPricePerToken:     0.75e-6,
+		OutputPricePerToken:    3.75e-6,
+		CacheReadPricePerToken: 0.075e-6,
+		SupportsCacheBreakdown: false,
+	}
+	s.fallbackPrices["gemini-3.8-flash"] = &ModelPricing{
+		InputPricePerToken:     0.75e-6,
+		OutputPricePerToken:    3.75e-6,
+		CacheReadPricePerToken: 0.075e-6,
+		SupportsCacheBreakdown: false,
+	}
+
+	// Gemini 4 Argon（Google AI 优惠价：$2 输入 / $10 输出 / $0.10 缓存读 per MTok，
+	// 至 2026-11-30；2026-12-01 起官方价翻倍为 $4/$20/$0.20）。不分 prompt 长度。
+	// 远程价格表没有这个模型，生产计费走这里（上游 c6c9935ae）。
+	s.fallbackPrices["gemini-4-argon"] = &ModelPricing{
+		InputPricePerToken:     2e-6,
+		OutputPricePerToken:    10e-6,
+		CacheReadPricePerToken: 0.1e-6,
+		SupportsCacheBreakdown: false,
+	}
+
+	// Gemini 4 Argon Cyber Permissive（Vertex AI：$4 输入 / $20 输出 / $0.20 缓存读 per MTok）。
+	// 不享受 Gemini 4 Argon 的优惠价。
+	s.fallbackPrices["gemini-4-argon-cyber-permissive"] = &ModelPricing{
+		InputPricePerToken:     4e-6,
+		OutputPricePerToken:    20e-6,
+		CacheReadPricePerToken: 0.2e-6,
+		SupportsCacheBreakdown: false,
+	}
+
+	// xAI Grok 4.7：200k 以内 $2 输入 / $0.50 缓存读 / $6 输出 per MTok；超过 200k 整次会话
+	// 输入、输出都按 2 倍（$4 / $12）。远程价格表没有 grok-4.7，生产计费走这里（上游 935db6851）。
+	// CCAI 的长上下文判断是严格大于阈值（shouldApplySessionLongContextPricing），
+	// 正好 200000 token 不涨价；上游 LongContextThresholdInclusive 不移植（V02-T22）。
+	s.fallbackPrices["grok-4.7"] = &ModelPricing{
+		InputPricePerToken:          2e-6,
+		OutputPricePerToken:         6e-6,
+		CacheReadPricePerToken:      0.5e-6,
+		SupportsCacheBreakdown:      false,
+		LongContextInputThreshold:   200000,
+		LongContextInputMultiplier:  2,
+		LongContextOutputMultiplier: 2,
+	}
+
+	// xAI Grok 4.7 Fast（仅 Cursor 和 Grok Build）：同一模型的高速版，200k 以内
+	// $4 输入 / $1 缓存读 / $12 输出 per MTok；超过 200k 按 1.5 倍（上游 1cdecf4a8）。
+	s.fallbackPrices["grok-4.7-fast"] = &ModelPricing{
+		InputPricePerToken:          4e-6,
+		OutputPricePerToken:         12e-6,
+		CacheReadPricePerToken:      1e-6,
+		SupportsCacheBreakdown:      false,
+		LongContextInputThreshold:   200000,
+		LongContextInputMultiplier:  1.5,
+		LongContextOutputMultiplier: 1.5,
 	}
 
 	// OpenAI GPT-5.4（业务指定价格）
@@ -271,9 +425,10 @@ func (s *BillingService) initFallbackPricing() {
 		CacheReadPricePerToken:         0.25e-6, // $0.25 per MTok
 		CacheReadPricePerTokenPriority: 0.5e-6,  // $0.5 per MTok
 		SupportsCacheBreakdown:         false,
-		LongContextInputThreshold:      openAIGPT54LongContextInputThreshold,
-		LongContextInputMultiplier:     openAIGPT54LongContextInputMultiplier,
-		LongContextOutputMultiplier:    openAIGPT54LongContextOutputMultiplier,
+		// 基线 272K 长上下文阶梯：目录未提供阶梯时保持（目录/override 优先）。
+		LongContextInputThreshold:   openAIGPT54BaselineLongContextThreshold,
+		LongContextInputMultiplier:  openAIGPT54BaselineLongContextInputMultiplier,
+		LongContextOutputMultiplier: openAIGPT54BaselineLongContextOutputMultiplier,
 	}
 	// GPT-5.5 与 GPT-5.4 同价，但官方无 cache write 额外费用。
 	s.fallbackPrices["gpt-5.5"] = &ModelPricing{
@@ -284,34 +439,36 @@ func (s *BillingService) initFallbackPricing() {
 		CacheReadPricePerToken:         0.25e-6,
 		CacheReadPricePerTokenPriority: 0.5e-6,
 		SupportsCacheBreakdown:         false,
-		LongContextInputThreshold:      openAIGPT54LongContextInputThreshold,
-		LongContextInputMultiplier:     openAIGPT54LongContextInputMultiplier,
-		LongContextOutputMultiplier:    openAIGPT54LongContextOutputMultiplier,
+		// 基线 272K 长上下文阶梯，同 gpt-5.4。
+		LongContextInputThreshold:   openAIGPT54BaselineLongContextThreshold,
+		LongContextInputMultiplier:  openAIGPT54BaselineLongContextInputMultiplier,
+		LongContextOutputMultiplier: openAIGPT54BaselineLongContextOutputMultiplier,
 	}
 
 	// OpenAI GPT-5.6 三档模型。基础 gpt-5.6 按 sol 档兜底。
-	s.fallbackPrices["gpt-5.6-sol"] = withOpenAILongContextPricing(&ModelPricing{
+	// 静态兜底价不携带长上下文阶梯：阶梯一律由目录数据驱动（V03-T11）。
+	s.fallbackPrices["gpt-5.6-sol"] = &ModelPricing{
 		InputPricePerToken:         5e-6,
 		OutputPricePerToken:        30e-6,
 		CacheCreationPricePerToken: 6.25e-6,
 		CacheReadPricePerToken:     0.5e-6,
 		SupportsCacheBreakdown:     false,
-	})
+	}
 	s.fallbackPrices["gpt-5.6"] = s.fallbackPrices["gpt-5.6-sol"]
-	s.fallbackPrices["gpt-5.6-terra"] = withOpenAILongContextPricing(&ModelPricing{
+	s.fallbackPrices["gpt-5.6-terra"] = &ModelPricing{
 		InputPricePerToken:         2.5e-6,
 		OutputPricePerToken:        15e-6,
 		CacheCreationPricePerToken: 3.125e-6,
 		CacheReadPricePerToken:     0.25e-6,
 		SupportsCacheBreakdown:     false,
-	})
-	s.fallbackPrices["gpt-5.6-luna"] = withOpenAILongContextPricing(&ModelPricing{
+	}
+	s.fallbackPrices["gpt-5.6-luna"] = &ModelPricing{
 		InputPricePerToken:         1e-6,
 		OutputPricePerToken:        6e-6,
 		CacheCreationPricePerToken: 1.25e-6,
 		CacheReadPricePerToken:     0.1e-6,
 		SupportsCacheBreakdown:     false,
-	})
+	}
 
 	s.fallbackPrices["gpt-5.4-mini"] = &ModelPricing{
 		InputPricePerToken:     7.5e-7,
@@ -351,10 +508,40 @@ func (s *BillingService) initFallbackPricing() {
 
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
-	modelLower := strings.ToLower(model)
+	if _, card, grok := grokPricingLookup(grokPricingNativeID(model)); grok {
+		if price := s.fallbackPrices[card]; price != nil {
+			// The resolver mutates prices when applying group/channel overrides.
+			cloned := *price
+			return &cloned
+		}
+		return nil
+	}
+	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
 
 	// 按模型系列匹配
+	if isClaudeFable51Model(modelLower) {
+		return s.fallbackPrices["claude-fable-5-1"]
+	}
+	if strings.Contains(modelLower, "fable-5") || strings.Contains(modelLower, "fable5") {
+		return s.fallbackPrices["claude-fable-5"]
+	}
+	if claude.IsOpus55(modelLower) {
+		return s.fallbackPrices["claude-opus-5-5"]
+	}
+	if claude.IsSonnet55(modelLower) {
+		return s.fallbackPrices["claude-sonnet-5-5"]
+	}
+	if claude.IsHaiku55(modelLower) {
+		return s.fallbackPrices["claude-haiku-5-5"]
+	}
 	if strings.Contains(modelLower, "opus") {
+		// "opus-5" 必须先判：不能用裸 "5" 匹配，否则 claude-opus-4-5 会被误判。
+		if strings.Contains(modelLower, "opus-5") || strings.Contains(modelLower, "opus5") {
+			return s.fallbackPrices["claude-opus-5"]
+		}
+		if strings.Contains(modelLower, "4.8") || strings.Contains(modelLower, "4-8") {
+			return s.fallbackPrices["claude-opus-4.8"]
+		}
 		if strings.Contains(modelLower, "4.7") || strings.Contains(modelLower, "4-7") {
 			return s.fallbackPrices["claude-opus-4.7"]
 		}
@@ -384,6 +571,22 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	}
 	if strings.Contains(modelLower, "gemini-3.1-pro") || strings.Contains(modelLower, "gemini-3-1-pro") {
 		return s.fallbackPrices["gemini-3.1-pro"]
+	}
+	if strings.Contains(modelLower, "gemini-3.6-flash") || strings.Contains(modelLower, "gemini-3-6-flash") {
+		return s.fallbackPrices["gemini-3.6-flash"]
+	}
+	if strings.Contains(modelLower, "gemini-3.7-flash") || strings.Contains(modelLower, "gemini-3-7-flash") {
+		return s.fallbackPrices["gemini-3.7-flash"]
+	}
+	if strings.Contains(modelLower, "gemini-3.8-flash") || strings.Contains(modelLower, "gemini-3-8-flash") {
+		return s.fallbackPrices["gemini-3.8-flash"]
+	}
+	// Cyber 变体不享受 Gemini 4 Argon 的优惠价，必须先于 "gemini-4-argon" 判。
+	if strings.Contains(modelLower, "gemini-4-argon-cyber") {
+		return s.fallbackPrices["gemini-4-argon-cyber-permissive"]
+	}
+	if strings.Contains(modelLower, "gemini-4-argon") {
+		return s.fallbackPrices["gemini-4-argon"]
 	}
 
 	// OpenAI 仅匹配已知 GPT-5/Codex 族，避免未知 OpenAI 型号误计价。
@@ -438,6 +641,9 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 				LongContextInputThreshold:      litellmPricing.LongContextInputTokenThreshold,
 				LongContextInputMultiplier:     litellmPricing.LongContextInputCostMultiplier,
 				LongContextOutputMultiplier:    litellmPricing.LongContextOutputCostMultiplier,
+				LongContextCacheReadMultiplier: litellmPricing.LongContextCacheReadCostMultiplier,
+				LongContextThresholdInclusive:  litellmPricing.LongContextThresholdInclusive,
+				FastCostMultiplier:             litellmPricing.FastCostMultiplier,
 				ImageOutputPricePerToken:       litellmPricing.OutputCostPerImageToken,
 			}), nil
 		}
@@ -467,15 +673,14 @@ func (s *BillingService) GetModelPricingWithChannel(model string, channelPricing
 		pricing.InputPricePerToken = *channelPricing.InputPrice
 		pricing.InputPricePerTokenPriority = *channelPricing.InputPrice
 	}
+	if channelPricing.ImageInputPrice != nil {
+		pricing.ImageInputPricePerToken = *channelPricing.ImageInputPrice
+	}
 	if channelPricing.OutputPrice != nil {
 		pricing.OutputPricePerToken = *channelPricing.OutputPrice
 		pricing.OutputPricePerTokenPriority = *channelPricing.OutputPrice
 	}
-	if channelPricing.CacheWritePrice != nil {
-		pricing.CacheCreationPricePerToken = *channelPricing.CacheWritePrice
-		pricing.CacheCreation5mPrice = *channelPricing.CacheWritePrice
-		pricing.CacheCreation1hPrice = *channelPricing.CacheWritePrice
-	}
+	applyChannelCacheWritePrices(pricing, channelPricing.CacheWritePrice, channelPricing.CacheWrite1hPrice)
 	if channelPricing.CacheReadPrice != nil {
 		pricing.CacheReadPricePerToken = *channelPricing.CacheReadPrice
 		pricing.CacheReadPricePerTokenPriority = *channelPricing.CacheReadPrice
@@ -484,6 +689,34 @@ func (s *BillingService) GetModelPricingWithChannel(model string, channelPricing
 		pricing.ImageOutputPricePerToken = *channelPricing.ImageOutputPrice
 	}
 	return pricing, nil
+}
+
+// applyChannelCacheWritePrices 应用渠道显式缓存写入价（上游 34b8bf1a6 / 062af81fb 口径）：
+// cacheWrite 同时覆盖标准、5m 价；1h 价单独配置时只覆盖 1h 并启用 5m/1h 分档，
+// 未配置时 1h 沿用 cacheWrite（与升级前一致）。渠道显式价不会被目录价覆盖。
+func applyChannelCacheWritePrices(pricing *ModelPricing, cacheWrite, cacheWrite1h *float64) {
+	if pricing == nil {
+		return
+	}
+	if cacheWrite != nil {
+		pricing.CacheCreationPricePerToken = *cacheWrite
+		pricing.CacheCreation5mPrice = *cacheWrite
+		if cacheWrite1h == nil {
+			pricing.CacheCreation1hPrice = *cacheWrite
+		}
+		if pricing.Presence != nil {
+			pricing.Presence.CacheWrite = true
+			pricing.Presence.CacheWrite5m = true
+			pricing.Presence.CacheWrite1h = true
+		}
+	}
+	if cacheWrite1h != nil {
+		pricing.CacheCreation1hPrice = *cacheWrite1h
+		pricing.SupportsCacheBreakdown = true
+		if pricing.Presence != nil {
+			pricing.Presence.CacheWrite1h = true
+		}
+	}
 }
 
 // --- 统一计费入口 ---
@@ -500,6 +733,8 @@ type CostInput struct {
 	ServiceTier    string                // "priority","flex","" 等
 	Resolver       *ModelPricingResolver // 定价解析器
 	Resolved       *ResolvedPricing      // 可选：预解析的定价结果（避免重复 Resolve 调用）
+
+	requireGrokMediaPrice bool
 }
 
 // CalculateCostUnified 统一计费入口，支持三种计费模式。
@@ -546,14 +781,18 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 	totalContext := input.Tokens.InputTokens + input.Tokens.CacheReadTokens
 
 	pricing := input.Resolver.GetIntervalPricing(resolved, totalContext)
+	if input.requireGrokMediaPrice && !hasGrokMediaTokenPrice(pricing) {
+		return nil, fmt.Errorf("%w for token model %s", errGrokMediaPricingUnavailable, input.Model)
+	}
 	if pricing == nil {
 		return nil, fmt.Errorf("no pricing available for model: %s: %w", input.Model, ErrModelPricingUnavailable)
 	}
 
 	pricing = s.applyModelSpecificPricingPolicy(input.Model, pricing)
 
-	// 长上下文定价仅在无区间定价时应用（区间定价已包含上下文分层）
-	applyLongCtx := len(resolved.Intervals) == 0
+	// 目录长上下文阶梯只在无区间定价时应用（区间定价已包含上下文分层），并受分组
+	// 「长上下文定价」开关控制：无分组视为开启（Resolve 中计算，见 longContextPricingEnabled）。
+	applyLongCtx := len(resolved.Intervals) == 0 && resolved.LongContextPricingEnabled()
 
 	return s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongCtx), nil
 }
@@ -587,16 +826,48 @@ func (s *BillingService) computeTokenBreakdown(
 		}
 	} else {
 		tierMultiplier = serviceTierCostMultiplier(serviceTier)
+		// 目录 provider_specific_entry.fast（如 claude-opus-5=2.0）给出模型级 Fast 倍率。
+		if isFastServiceTier(serviceTier) && pricing.FastCostMultiplier > 0 {
+			tierMultiplier = pricing.FastCostMultiplier
+		}
 	}
 
 	appliesLongContext := applyLongCtx && s.shouldApplySessionLongContextPricing(tokens, pricing)
+	longCtxInputMultiplier, longCtxCacheReadMultiplier := 1.0, 1.0
 	if appliesLongContext {
-		inputPrice *= pricing.LongContextInputMultiplier
-		outputPrice *= pricing.LongContextOutputMultiplier
+		// 倍率 ≤0 表示该项未配置（目录/覆写条目可能只写了 input 或 output 一侧），
+		// 按 1 计而不是乘 0：乘 0 会把超阈值请求的对应分项算成免费。
+		longCtxInputMultiplier = longContextMultiplierOrOne(pricing.LongContextInputMultiplier)
+		longCtxCacheReadMultiplier = longCtxInputMultiplier
+		if pricing.LongContextCacheReadMultiplier > 0 {
+			longCtxCacheReadMultiplier = pricing.LongContextCacheReadMultiplier
+		}
+		inputPrice *= longCtxInputMultiplier
+		outputPrice *= longContextMultiplierOrOne(pricing.LongContextOutputMultiplier)
 	}
 
 	bd := &CostBreakdown{}
-	bd.InputCost = float64(tokens.InputTokens) * inputPrice
+	// 分离图片输入 token 与文本输入 token（上游 262fe1230 / 62d57c02d）。InputCost 仅计文本输入，
+	// 图片输入费用单独记入 ImageInputCost；ImageInputTokens 为 0 时（绝大多数流量）走原单价路径。
+	if tokens.ImageInputTokens > 0 {
+		imageInputTokens := tokens.ImageInputTokens
+		textInputTokens := tokens.InputTokens - imageInputTokens
+		if textInputTokens < 0 {
+			textInputTokens = 0
+			imageInputTokens = tokens.InputTokens
+		}
+		imageInputPrice := pricing.ImageInputPricePerToken
+		if imageInputPrice == 0 {
+			// 未配置图片输入价时回退到文本输入价（已含 priority / 长上下文调整），总额与旧口径一致。
+			imageInputPrice = inputPrice
+		} else if appliesLongContext {
+			imageInputPrice *= longCtxInputMultiplier
+		}
+		bd.InputCost = float64(textInputTokens) * inputPrice
+		bd.ImageInputCost = float64(imageInputTokens) * imageInputPrice
+	} else {
+		bd.InputCost = float64(tokens.InputTokens) * inputPrice
+	}
 
 	// 分离图片输出 token 与文本输出 token
 	textOutputTokens := tokens.OutputTokens - tokens.ImageOutputTokens
@@ -618,20 +889,21 @@ func (s *BillingService) computeTokenBreakdown(
 	bd.CacheCreationCost = s.computeCacheCreationCost(pricing, tokens)
 
 	bd.CacheReadCost = float64(tokens.CacheReadTokens) * cacheReadPrice
-	if appliesLongContext && pricing.LongContextInputMultiplier > 0 {
-		bd.CacheCreationCost *= pricing.LongContextInputMultiplier
-		bd.CacheReadCost *= pricing.LongContextInputMultiplier
+	if appliesLongContext {
+		bd.CacheCreationCost *= longCtxInputMultiplier
+		bd.CacheReadCost *= longCtxCacheReadMultiplier
 	}
 
 	if tierMultiplier != 1.0 {
 		bd.InputCost *= tierMultiplier
+		bd.ImageInputCost *= tierMultiplier
 		bd.OutputCost *= tierMultiplier
 		bd.ImageOutputCost *= tierMultiplier
 		bd.CacheCreationCost *= tierMultiplier
 		bd.CacheReadCost *= tierMultiplier
 	}
 
-	bd.TotalCost = bd.InputCost + bd.OutputCost + bd.ImageOutputCost +
+	bd.TotalCost = bd.InputCost + bd.ImageInputCost + bd.OutputCost + bd.ImageOutputCost +
 		bd.CacheCreationCost + bd.CacheReadCost
 	bd.ActualCost = bd.TotalCost * rateMultiplier
 
@@ -656,6 +928,14 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 	count := input.RequestCount
 	if count <= 0 {
 		count = 1
+	}
+
+	if input.requireGrokMediaPrice {
+		unitPrice, ok := grokMediaChannelUnitPrice(resolved, input.SizeTier, input.Tokens)
+		if !ok {
+			return nil, fmt.Errorf("%w for channel model %s", errGrokMediaPricingUnavailable, input.Model)
+		}
+		return grokMediaUnitCost(unitPrice, count, input.RateMultiplier, resolved.Mode), nil
 	}
 
 	var unitPrice float64
@@ -692,7 +972,23 @@ func (s *BillingService) CalculateCostWithServiceTier(model string, tokens Usage
 	return s.calculateCostInternal(model, tokens, rateMultiplier, serviceTier, nil)
 }
 
+// LongContextPricingEnabledForGroup 是售价侧长上下文门控：分组「长上下文定价」开关启用即生效，
+// 无分组（无分组 Key）视为启用。不引入账号级开关（V03-R10）。
+func LongContextPricingEnabledForGroup(group *Group) bool {
+	return group == nil || group.LongContextPricingEnabled
+}
+
+// CalculateCostForGroup 与 CalculateCostWithServiceTier 相同，但目录长上下文阶梯受分组开关控制。
+// 用于不经过 ModelPricingResolver 的计费路径。
+func (s *BillingService) CalculateCostForGroup(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, group *Group) (*CostBreakdown, error) {
+	return s.calculateCostInternalWithPolicy(model, tokens, rateMultiplier, serviceTier, nil, LongContextPricingEnabledForGroup(group))
+}
+
 func (s *BillingService) calculateCostInternal(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, channelPricing *ChannelModelPricing) (*CostBreakdown, error) {
+	return s.calculateCostInternalWithPolicy(model, tokens, rateMultiplier, serviceTier, channelPricing, true)
+}
+
+func (s *BillingService) calculateCostInternalWithPolicy(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, channelPricing *ChannelModelPricing, longContextEnabled bool) (*CostBreakdown, error) {
 	var pricing *ModelPricing
 	var err error
 	if channelPricing != nil {
@@ -704,31 +1000,45 @@ func (s *BillingService) calculateCostInternal(model string, tokens UsageTokens,
 		return nil, err
 	}
 
-	// 旧路径始终检查长上下文定价（无区间定价概念）
-	return s.computeTokenBreakdown(pricing, tokens, rateMultiplier, serviceTier, true), nil
+	// 旧路径无区间定价概念，目录阶梯只受分组开关控制
+	return s.computeTokenBreakdown(pricing, tokens, rateMultiplier, serviceTier, longContextEnabled), nil
+}
+
+// grokLongContextCard 返回 Grok 4.7 族的回退价卡（带 200k 长上下文阶梯），其他模型返回 nil。
+func (s *BillingService) grokLongContextCard(model string) *ModelPricing {
+	_, card, _ := grokPricingLookup(grokPricingNativeID(model))
+	switch card {
+	case "grok-4.7", "grok-4.7-fast":
+		return s.fallbackPrices[card]
+	}
+	return nil
 }
 
 func (s *BillingService) applyModelSpecificPricingPolicy(model string, pricing *ModelPricing) *ModelPricing {
 	if pricing == nil {
 		return nil
 	}
-	if !isOpenAIGPT54Or56Model(model) {
-		return pricing
+	// 保留 v0.3.12 的 Grok 4.7 回退价卡：目录缺少阶梯时补齐，目录已提供的
+	// 阶梯（包括 override）始终优先。GPT-5.4/5.5 的基线 272K 阶梯由静态回退价与目录解析阶段（applyOpenAIGPT54BaselineLongContext）提供。
+	if card := s.grokLongContextCard(model); card != nil {
+		if pricing.LongContextInputThreshold > 0 {
+			return pricing
+		}
+		cloned := *pricing
+		cloned.LongContextInputThreshold = card.LongContextInputThreshold
+		cloned.LongContextInputMultiplier = card.LongContextInputMultiplier
+		cloned.LongContextOutputMultiplier = card.LongContextOutputMultiplier
+		return &cloned
 	}
-	if pricing.LongContextInputThreshold > 0 && pricing.LongContextInputMultiplier > 0 && pricing.LongContextOutputMultiplier > 0 {
-		return pricing
+	return pricing
+}
+
+// longContextMultiplierOrOne 把未配置（≤0）的长上下文倍率归一为 1。
+func longContextMultiplierOrOne(m float64) float64 {
+	if m <= 0 {
+		return 1
 	}
-	cloned := *pricing
-	if cloned.LongContextInputThreshold <= 0 {
-		cloned.LongContextInputThreshold = openAIGPT54LongContextInputThreshold
-	}
-	if cloned.LongContextInputMultiplier <= 0 {
-		cloned.LongContextInputMultiplier = openAIGPT54LongContextInputMultiplier
-	}
-	if cloned.LongContextOutputMultiplier <= 0 {
-		cloned.LongContextOutputMultiplier = openAIGPT54LongContextOutputMultiplier
-	}
-	return &cloned
+	return m
 }
 
 func (s *BillingService) shouldApplySessionLongContextPricing(tokens UsageTokens, pricing *ModelPricing) bool {
@@ -739,17 +1049,10 @@ func (s *BillingService) shouldApplySessionLongContextPricing(tokens UsageTokens
 		return false
 	}
 	totalInputTokens := tokens.InputTokens + tokens.CacheReadTokens
+	if pricing.LongContextThresholdInclusive {
+		return totalInputTokens >= pricing.LongContextInputThreshold
+	}
 	return totalInputTokens > pricing.LongContextInputThreshold
-}
-
-func isOpenAIGPT54Or56Model(model string) bool {
-	// 仅当模型字符串实际属于已知 GPT-5/Codex 族时才做归一判定，避免
-	// normalizeCodexModel 的默认兜底把非 OpenAI 模型（claude-*、gemini-*、gpt-4o）
-	// 误识别为 gpt-5.4。
-	normalized := normalizeKnownOpenAICodexModel(model)
-	return normalized == "gpt-5.4" || normalized == "gpt-5.5" ||
-		normalized == "gpt-5.6" || normalized == "gpt-5.6-luna" ||
-		normalized == "gpt-5.6-sol" || normalized == "gpt-5.6-terra"
 }
 
 // CalculateCostWithConfig 使用配置中的默认倍率计算费用
@@ -759,80 +1062,6 @@ func (s *BillingService) CalculateCostWithConfig(model string, tokens UsageToken
 		multiplier = 1.0
 	}
 	return s.CalculateCost(model, tokens, multiplier)
-}
-
-// CalculateCostWithLongContext 计算费用，支持长上下文双倍计费
-// threshold: 阈值（如 200000），超过此值的部分按 extraMultiplier 倍计费
-// extraMultiplier: 超出部分的倍率（如 2.0 表示双倍）
-//
-// 示例：缓存 210k + 输入 10k = 220k，阈值 200k，倍率 2.0
-// 拆分为：范围内 (200k, 0) + 范围外 (10k, 10k)
-// 范围内正常计费，范围外 × 2 计费
-func (s *BillingService) CalculateCostWithLongContext(model string, tokens UsageTokens, rateMultiplier float64, threshold int, extraMultiplier float64) (*CostBreakdown, error) {
-	// 未启用长上下文计费，直接走正常计费
-	if threshold <= 0 || extraMultiplier <= 1 {
-		return s.CalculateCost(model, tokens, rateMultiplier)
-	}
-
-	// 计算总输入 token（缓存读取 + 新输入）
-	total := tokens.CacheReadTokens + tokens.InputTokens
-	if total <= threshold {
-		return s.CalculateCost(model, tokens, rateMultiplier)
-	}
-
-	// 拆分成范围内和范围外
-	var inRangeCacheTokens, inRangeInputTokens int
-	var outRangeCacheTokens, outRangeInputTokens int
-
-	if tokens.CacheReadTokens >= threshold {
-		// 缓存已超过阈值：范围内只有缓存，范围外是超出的缓存+全部输入
-		inRangeCacheTokens = threshold
-		inRangeInputTokens = 0
-		outRangeCacheTokens = tokens.CacheReadTokens - threshold
-		outRangeInputTokens = tokens.InputTokens
-	} else {
-		// 缓存未超过阈值：范围内是全部缓存+部分输入，范围外是剩余输入
-		inRangeCacheTokens = tokens.CacheReadTokens
-		inRangeInputTokens = threshold - tokens.CacheReadTokens
-		outRangeCacheTokens = 0
-		outRangeInputTokens = tokens.InputTokens - inRangeInputTokens
-	}
-
-	// 范围内部分：正常计费
-	inRangeTokens := UsageTokens{
-		InputTokens:           inRangeInputTokens,
-		OutputTokens:          tokens.OutputTokens, // 输出只算一次
-		CacheCreationTokens:   tokens.CacheCreationTokens,
-		CacheReadTokens:       inRangeCacheTokens,
-		CacheCreation5mTokens: tokens.CacheCreation5mTokens,
-		CacheCreation1hTokens: tokens.CacheCreation1hTokens,
-		ImageOutputTokens:     tokens.ImageOutputTokens,
-	}
-	inRangeCost, err := s.CalculateCost(model, inRangeTokens, rateMultiplier)
-	if err != nil {
-		return nil, err
-	}
-
-	// 范围外部分：× extraMultiplier 计费
-	outRangeTokens := UsageTokens{
-		InputTokens:     outRangeInputTokens,
-		CacheReadTokens: outRangeCacheTokens,
-	}
-	outRangeCost, err := s.CalculateCost(model, outRangeTokens, rateMultiplier*extraMultiplier)
-	if err != nil {
-		return inRangeCost, fmt.Errorf("out-range cost: %w", err)
-	}
-
-	// 合并成本
-	return &CostBreakdown{
-		InputCost:         inRangeCost.InputCost + outRangeCost.InputCost,
-		OutputCost:        inRangeCost.OutputCost,
-		ImageOutputCost:   inRangeCost.ImageOutputCost,
-		CacheCreationCost: inRangeCost.CacheCreationCost,
-		CacheReadCost:     inRangeCost.CacheReadCost + outRangeCost.CacheReadCost,
-		TotalCost:         inRangeCost.TotalCost + outRangeCost.TotalCost,
-		ActualCost:        inRangeCost.ActualCost + outRangeCost.ActualCost,
-	}, nil
 }
 
 // ListSupportedModels 列出所有支持的模型（现在总是返回true，因为有模糊匹配）
@@ -899,9 +1128,10 @@ type ImagePriceConfig struct {
 
 // VideoPriceConfig 视频生成计费配置，价格均为每秒单价（USD/s）。
 type VideoPriceConfig struct {
-	Price480P  *float64
-	Price720P  *float64
-	Price1080P *float64
+	Price480P   *float64
+	Price720P   *float64
+	Price1080P  *float64
+	ModelPrices map[string]map[string]float64
 }
 
 const (
@@ -911,6 +1141,9 @@ const (
 	defaultGrokImagineImagePrice2K        = 0.02
 	defaultGrokImagineImageQualityPrice1K = 0.05
 	defaultGrokImagineImageQualityPrice2K = 0.07
+	// V06-R19 reference 8e92c892b: default Medium quality (USD/image).
+	defaultGrokImagineImage20Price1K = 0.06
+	defaultGrokImagineImage20Price2K = 0.08
 
 	defaultGrokImagineVideoPrice480P    = 0.05
 	defaultGrokImagineVideoPrice720P    = 0.07
@@ -918,6 +1151,32 @@ const (
 	defaultGrokImagineVideo15Price720P  = 0.14
 	defaultGrokImagineVideo15Price1080P = 0.25
 )
+
+// defaultOpenAIWebSearchPricePerCallUSD is independent of Grok search pricing.
+const defaultOpenAIWebSearchPricePerCallUSD = 0.01
+
+// CalculateWebSearchCost 计算 OpenAI 网页搜索（alpha/search）按次费用。
+// callCount: 显式搜索调用次数（上游 usage 字段不参与计费）。
+// rateMultiplier: 分组费率倍数，与 token 口径一致。
+func (s *BillingService) CalculateWebSearchCost(callCount int, rateMultiplier float64) *CostBreakdown {
+	return s.CalculateWebSearchCostAtPrice(callCount, defaultOpenAIWebSearchPricePerCallUSD, rateMultiplier)
+}
+
+// CalculateWebSearchCostAtPrice bills callCount calls at pricePerCall USD each, then applies rateMultiplier.
+func (s *BillingService) CalculateWebSearchCostAtPrice(callCount int, pricePerCall float64, rateMultiplier float64) *CostBreakdown {
+	if callCount <= 0 {
+		return &CostBreakdown{BillingMode: string(BillingModePerRequest)}
+	}
+	if rateMultiplier < 0 {
+		rateMultiplier = 0
+	}
+	listTotal := pricePerCall * float64(callCount)
+	return &CostBreakdown{
+		TotalCost:   listTotal,
+		ActualCost:  listTotal * rateMultiplier,
+		BillingMode: string(BillingModePerRequest),
+	}
+}
 
 // CalculateImageCost 计算图片生成费用
 // model: 请求的模型名称（用于获取 LiteLLM 默认价格）
@@ -955,7 +1214,6 @@ func (s *BillingService) CalculateVideoCost(model, resolution string, videoCount
 	if videoCount <= 0 {
 		return &CostBreakdown{}
 	}
-	resolution = NormalizeVideoBillingResolutionOrDefault(resolution)
 	durationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(durationSeconds)
 	unitPrice := s.getVideoUnitPrice(model, resolution, groupConfig)
 	totalCost := unitPrice * float64(durationSeconds) * float64(videoCount)
@@ -971,44 +1229,29 @@ func (s *BillingService) CalculateVideoCost(model, resolution string, videoCount
 
 // getImageUnitPrice 获取图片单价
 func (s *BillingService) getImageUnitPrice(model string, imageSize string, groupConfig *ImagePriceConfig) float64 {
-	// 优先使用分组配置的价格
-	if groupConfig != nil {
-		switch imageSize {
-		case "1K":
-			if groupConfig.Price1K != nil {
-				return *groupConfig.Price1K
-			}
-		case "2K":
-			if groupConfig.Price2K != nil {
-				return *groupConfig.Price2K
-			}
-		case "4K":
-			if groupConfig.Price4K != nil {
-				return *groupConfig.Price4K
-			}
-		}
+	if price := configuredImageUnitPrice(imageSize, groupConfig); price != nil {
+		return *price
 	}
-
-	// 回退到 LiteLLM 默认价格
 	return s.getDefaultImagePrice(model, imageSize)
 }
 
-func (s *BillingService) getVideoUnitPrice(model, resolution string, groupConfig *VideoPriceConfig) float64 {
-	if groupConfig != nil {
-		switch resolution {
-		case VideoBillingResolution480P:
-			if groupConfig.Price480P != nil {
-				return *groupConfig.Price480P
-			}
-		case VideoBillingResolution720P:
-			if groupConfig.Price720P != nil {
-				return *groupConfig.Price720P
-			}
-		case VideoBillingResolution1080P:
-			if groupConfig.Price1080P != nil {
-				return *groupConfig.Price1080P
-			}
+func configuredImageUnitPrice(imageSize string, group *ImagePriceConfig) *float64 {
+	if group != nil {
+		switch imageSize {
+		case ImageBillingSize1K:
+			return group.Price1K
+		case ImageBillingSize2K:
+			return group.Price2K
+		case ImageBillingSize4K:
+			return group.Price4K
 		}
+	}
+	return nil
+}
+
+func (s *BillingService) getVideoUnitPrice(model, resolution string, groupConfig *VideoPriceConfig) float64 {
+	if price := groupConfig.configuredVideoUnitPrice(model, resolution); price != nil {
+		return *price
 	}
 	if price, ok := getDefaultGrokImagineVideoPrice(model, resolution); ok {
 		return price
@@ -1036,6 +1279,10 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 		basePrice = defaultImageGenerationPrice
 	}
 
+	return scaleImageUnitPrice(basePrice, imageSize)
+}
+
+func scaleImageUnitPrice(basePrice float64, imageSize string) float64 {
 	// 2K 尺寸 1.5 倍，4K 尺寸翻倍
 	if imageSize == "2K" {
 		return basePrice * 1.5
@@ -1048,8 +1295,16 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 }
 
 func getDefaultGrokImagineImagePrice(model, imageSize string) (float64, bool) {
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case "grok-imagine-image-quality":
+	switch grokPricingNativeID(model) {
+	case "grok-imagine-image-2.0":
+		switch NormalizeImageBillingTierOrDefault(imageSize) {
+		case ImageBillingSize1K:
+			return defaultGrokImagineImage20Price1K, true
+		case ImageBillingSize2K:
+			return defaultGrokImagineImage20Price2K, true
+		}
+		return 0, false
+	case "grok-imagine-image-quality", "grok-imagine-1":
 		return getGrokImagineImageTierPrice(imageSize, defaultGrokImagineImageQualityPrice1K, defaultGrokImagineImageQualityPrice2K), true
 	case "grok-imagine", "grok-imagine-image", "grok-imagine-edit":
 		return getGrokImagineImageTierPrice(imageSize, defaultGrokImagineImagePrice1K, defaultGrokImagineImagePrice2K), true
@@ -1066,9 +1321,8 @@ func getGrokImagineImageTierPrice(imageSize string, price1K, price2K float64) fl
 }
 
 func getDefaultGrokImagineVideoPrice(model, resolution string) (float64, bool) {
-	model = strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.HasPrefix(model, "grok-imagine-video-1.5"):
+	switch CanonicalGrokImagineVideoPriceFamily(model) {
+	case VideoPriceFamilyGrokImagineVideo15:
 		switch NormalizeVideoBillingResolutionOrDefault(resolution) {
 		case VideoBillingResolution480P:
 			return defaultGrokImagineVideo15Price480P, true
@@ -1077,7 +1331,7 @@ func getDefaultGrokImagineVideoPrice(model, resolution string) (float64, bool) {
 		case VideoBillingResolution1080P:
 			return defaultGrokImagineVideo15Price1080P, true
 		}
-	case strings.HasPrefix(model, "grok-imagine-video"):
+	case VideoPriceFamilyGrokImagineVideo:
 		if NormalizeVideoBillingResolutionOrDefault(resolution) == VideoBillingResolution480P {
 			return defaultGrokImagineVideoPrice480P, true
 		}

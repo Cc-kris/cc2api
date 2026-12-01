@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -328,6 +329,7 @@ func TestNotificationEmailSendDeduplicatesSubscriptionExpiryReminder(t *testing.
 	require.NoError(t, repo.SetMultiple(ctx, smtpServer.settings()))
 
 	emailSvc := NewEmailService(repo, nil)
+	emailSvc.plainSMTPDial = smtpServer.dial
 	svc := NewNotificationEmailService(repo, emailSvc)
 	input := NotificationEmailSendInput{
 		Event:          NotificationEmailEventSubscriptionExpiryReminder,
@@ -453,31 +455,25 @@ func TestNotificationEmailMemorySettingRepoSatisfiesInterface(t *testing.T) {
 	require.False(t, strings.Contains(notificationEmailPreferenceKey(NotificationEmailEventBalanceLow, "User@Example.com"), "User@Example.com"))
 }
 
+const notificationEmailSMTPFixtureAddr = "localhost:2525"
+
 type notificationEmailTestSMTPServer struct {
-	listener net.Listener
 	wg       sync.WaitGroup
 	messages atomic.Int64
 }
 
 func startNotificationEmailTestSMTPServer(t *testing.T) *notificationEmailTestSMTPServer {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	server := &notificationEmailTestSMTPServer{listener: listener}
-	server.wg.Add(1)
-	go server.serve()
-	t.Cleanup(server.close)
+	server := &notificationEmailTestSMTPServer{}
+	t.Cleanup(server.wg.Wait)
 	return server
 }
 
 func (s *notificationEmailTestSMTPServer) settings() map[string]string {
-	host, port, _ := net.SplitHostPort(s.listener.Addr().String())
+	host, port, _ := net.SplitHostPort(notificationEmailSMTPFixtureAddr)
 	return map[string]string{
 		SettingKeySMTPHost:     host,
 		SettingKeySMTPPort:     port,
-		SettingKeySMTPUsername: "user",
-		SettingKeySMTPPassword: "password",
 		SettingKeySMTPFrom:     "noreply@example.com",
 		SettingKeySMTPFromName: "Sub2API",
 		SettingKeySMTPUseTLS:   "false",
@@ -488,20 +484,20 @@ func (s *notificationEmailTestSMTPServer) messageCount() int64 {
 	return s.messages.Load()
 }
 
-func (s *notificationEmailTestSMTPServer) close() {
-	_ = s.listener.Close()
-	s.wg.Wait()
-}
-
-func (s *notificationEmailTestSMTPServer) serve() {
-	defer s.wg.Done()
-	for {
-		conn, err := s.listener.Accept()
-		if err != nil {
-			return
-		}
-		s.handleConn(conn)
+func (s *notificationEmailTestSMTPServer) dial(network, addr string) (net.Conn, error) {
+	if network != "tcp" || addr != notificationEmailSMTPFixtureAddr {
+		return nil, errors.New("unexpected notification SMTP fixture destination")
 	}
+	// The localhost name lets net/smtp use empty fixture auth over the
+	// in-memory pipe; it is never resolved or dialed on the network.
+	client, server := net.Pipe()
+	_ = server.SetDeadline(time.Now().Add(5 * time.Second))
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.handleConn(server)
+	}()
+	return client, nil
 }
 
 func (s *notificationEmailTestSMTPServer) handleConn(conn net.Conn) {

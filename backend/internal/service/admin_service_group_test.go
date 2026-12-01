@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func ptrString[T ~string](v T) *string {
+func ptrString[T ~string](v T) *string { //nolint:unused // test helper kept for the unit-tagged suite; not referenced by the current tests
 	s := string(v)
 	return &s
 }
@@ -196,6 +196,106 @@ func TestAdminService_CreateGroup_NilImagePricing(t *testing.T) {
 	require.Nil(t, repo.created.ImagePrice1K)
 	require.Nil(t, repo.created.ImagePrice2K)
 	require.Nil(t, repo.created.ImagePrice4K)
+}
+
+// V06-T33 AC95/R04：新建 Grok 分组时，无论客户端传 false 还是 true，
+// 都必须启用共享图片/视频 generation gate；其他平台保留输入。
+func TestAdminService_CreateGroup_GrokDefaultsMediaGenerationEnabled(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		name := "omitted-or-false"
+		if allow {
+			name = "explicit-true"
+		}
+		t.Run(name, func(t *testing.T) {
+			repo := &groupRepoStubForAdmin{}
+			svc := &adminServiceImpl{groupRepo: repo}
+
+			group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+				Name:                 "grok-media",
+				Description:          "Grok media group",
+				Platform:             PlatformGrok,
+				RateMultiplier:       1.0,
+				AllowImageGeneration: allow,
+				ImageCountBilling:    true,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, group)
+			require.NotNil(t, repo.created)
+			require.True(t, repo.created.AllowImageGeneration)
+			require.True(t, group.AllowImageGeneration)
+			// 按张计费仍只适用于 openai 分组，Grok 的 effective allow 不能打开它。
+			require.False(t, repo.created.ImageCountBilling)
+		})
+	}
+}
+
+// V06-T33 AC95/R04：非 Grok 平台保留旧客户端输入，不能顺带打开媒体 gate。
+func TestAdminService_CreateGroup_PreservesNonGrokMediaGenerationInput(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		platform string
+		allow    bool
+	}{
+		{"anthropic-disabled", PlatformAnthropic, false},
+		{"anthropic-enabled", PlatformAnthropic, true},
+		{"openai-disabled", PlatformOpenAI, false},
+		{"openai-enabled", PlatformOpenAI, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &groupRepoStubForAdmin{}
+			svc := &adminServiceImpl{groupRepo: repo}
+
+			group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+				Name:                 "text-group",
+				Platform:             tc.platform,
+				RateMultiplier:       1.0,
+				AllowImageGeneration: tc.allow,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, repo.created)
+			require.Equal(t, tc.allow, repo.created.AllowImageGeneration)
+			require.Equal(t, tc.allow, group.AllowImageGeneration)
+		})
+	}
+}
+
+// V06-T33 AC95/R04：更新允许显式关闭 Grok 媒体 gate，且不会被默认值回填。
+func TestAdminService_UpdateGroup_GrokExplicitDisableIsKept(t *testing.T) {
+	existing := &Group{
+		ID:                   11,
+		Name:                 "grok-media",
+		Platform:             PlatformGrok,
+		Status:               StatusActive,
+		AllowImageGeneration: true,
+	}
+	repo := &groupRepoStubForAdmin{getByID: existing}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	disabled := false
+	group, err := svc.UpdateGroup(context.Background(), 11, &UpdateGroupInput{AllowImageGeneration: &disabled})
+	require.NoError(t, err)
+	require.NotNil(t, repo.updated)
+	require.False(t, repo.updated.AllowImageGeneration)
+	require.False(t, group.AllowImageGeneration)
+}
+
+// V06-T33 AC95/R04：存量 Grok 分组不回填。更新未涉及该字段时保持原值。
+func TestAdminService_UpdateGroup_GrokDoesNotBackfillExistingDisabledGroup(t *testing.T) {
+	existing := &Group{
+		ID:                   12,
+		Name:                 "grok-legacy",
+		Platform:             PlatformGrok,
+		Status:               StatusActive,
+		AllowImageGeneration: false,
+	}
+	repo := &groupRepoStubForAdmin{getByID: existing}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	group, err := svc.UpdateGroup(context.Background(), 12, &UpdateGroupInput{Description: "renamed"})
+	require.NoError(t, err)
+	require.NotNil(t, repo.updated)
+	require.False(t, repo.updated.AllowImageGeneration)
+	require.False(t, group.AllowImageGeneration)
 }
 
 // TestAdminService_UpdateGroup_WithImagePricing 测试更新分组时 ImagePrice 字段正确更新
@@ -443,6 +543,71 @@ func TestAdminService_UpdateGroup_ClearsMessagesDispatchFieldsWhenPlatformChange
 	require.False(t, repo.updated.AllowMessagesDispatch)
 	require.Empty(t, repo.updated.DefaultMappedModel)
 	require.Equal(t, OpenAIMessagesDispatchModelConfig{}, repo.updated.MessagesDispatchModelConfig)
+}
+
+func TestAdminService_CreateGroup_PreservesMessagesDispatchFieldsForDomesticOpenAICompatiblePlatform(t *testing.T) {
+	for _, platform := range []string{PlatformKimi, PlatformZhipu, PlatformDeepSeek} {
+		t.Run(platform, func(t *testing.T) {
+			repo := &groupRepoStubForAdmin{}
+			svc := &adminServiceImpl{groupRepo: repo}
+
+			group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+				Name:                  platform + "-group",
+				Description:           "openai-compatible",
+				Platform:              platform,
+				RateMultiplier:        1.0,
+				AllowMessagesDispatch: true,
+				RequireOAuthOnly:      true,
+				RequirePrivacySet:     true,
+				DefaultMappedModel:    "domestic-chat",
+				MessagesDispatchModelConfig: OpenAIMessagesDispatchModelConfig{
+					SonnetMappedModel: "domestic-chat",
+				},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, group)
+			require.NotNil(t, repo.created)
+			require.True(t, repo.created.AllowMessagesDispatch)
+			require.False(t, repo.created.RequireOAuthOnly)
+			require.False(t, repo.created.RequirePrivacySet)
+			require.Equal(t, "domestic-chat", repo.created.DefaultMappedModel)
+			require.Equal(t, "domestic-chat", repo.created.MessagesDispatchModelConfig.SonnetMappedModel)
+		})
+	}
+}
+
+func TestAdminService_UpdateGroup_PreservesMessagesDispatchFieldsWhenSwitchingToDomesticPlatform(t *testing.T) {
+	existingGroup := &Group{
+		ID:       1,
+		Name:     "existing-openai-group",
+		Platform: PlatformOpenAI,
+		Status:   StatusActive,
+	}
+	repo := &groupRepoStubForAdmin{getByID: existingGroup}
+	svc := &adminServiceImpl{groupRepo: repo}
+	allowMessagesDispatch := true
+	requireOAuthOnly := true
+	requirePrivacySet := true
+	defaultMappedModel := "deepseek-chat"
+
+	group, err := svc.UpdateGroup(context.Background(), 1, &UpdateGroupInput{
+		Platform:              PlatformDeepSeek,
+		AllowMessagesDispatch: &allowMessagesDispatch,
+		RequireOAuthOnly:      &requireOAuthOnly,
+		RequirePrivacySet:     &requirePrivacySet,
+		DefaultMappedModel:    &defaultMappedModel,
+		MessagesDispatchModelConfig: &OpenAIMessagesDispatchModelConfig{
+			SonnetMappedModel: "deepseek-chat",
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, group)
+	require.Equal(t, PlatformDeepSeek, repo.updated.Platform)
+	require.True(t, repo.updated.AllowMessagesDispatch)
+	require.False(t, repo.updated.RequireOAuthOnly)
+	require.False(t, repo.updated.RequirePrivacySet)
+	require.Equal(t, "deepseek-chat", repo.updated.DefaultMappedModel)
+	require.Equal(t, "deepseek-chat", repo.updated.MessagesDispatchModelConfig.SonnetMappedModel)
 }
 
 func TestAdminService_ListGroups_WithSearch(t *testing.T) {
@@ -1026,4 +1191,39 @@ func TestAdminService_UpdateGroup_RejectsNegativeVideoRateMultiplier(t *testing.
 	_, err := svc.UpdateGroup(context.Background(), 1, &UpdateGroupInput{VideoRateMultiplier: &negative})
 
 	require.ErrorContains(t, err, "video_rate_multiplier must be >= 0")
+}
+
+func TestAdminServiceGroupPricingWritesBlockedWhenSalesPricingResolverDisabled(t *testing.T) {
+	settings := NewSettingService(&settingUpdateRepoStub{values: map[string]string{SettingKeySalesPricingResolverEnabled: "false"}}, nil)
+	svc := &adminServiceImpl{groupRepo: &groupRepoStubForAdmin{getByID: &Group{ID: 1, Name: "existing", Platform: PlatformAnthropic}}, settingService: settings}
+
+	_, err := svc.CreateGroup(context.Background(), &CreateGroupInput{Name: "blocked", RateMultiplier: 1, ModelPricing: map[string]GroupModelPricing{"gpt-5": {}}})
+	require.ErrorIs(t, err, ErrSalesPricingResolverDisabled)
+
+	enabled := true
+	_, err = svc.UpdateGroup(context.Background(), 1, &UpdateGroupInput{LongContextPricingEnabled: &enabled})
+	require.ErrorIs(t, err, ErrSalesPricingResolverDisabled)
+	require.Nil(t, mustAs[*groupRepoStubForAdmin](t, svc.groupRepo).updated)
+}
+
+func TestAdminServiceGroupNonPricingUpdateAllowedWhenSalesPricingResolverDisabled(t *testing.T) {
+	settings := NewSettingService(&settingUpdateRepoStub{values: map[string]string{SettingKeySalesPricingResolverEnabled: "false"}}, nil)
+	repo := &groupRepoStubForAdmin{getByID: &Group{ID: 1, Name: "existing", Platform: PlatformAnthropic}}
+	svc := &adminServiceImpl{groupRepo: repo, settingService: settings}
+
+	group, err := svc.UpdateGroup(context.Background(), 1, &UpdateGroupInput{Name: "renamed"})
+	require.NoError(t, err)
+	require.Equal(t, "renamed", group.Name)
+}
+
+func TestCreateGroupLongContextPricingPresenceIsFrozenWhenResolverDisabled(t *testing.T) {
+	require.False(t, createGroupHasSalesPricingMutation(&CreateGroupInput{RateMultiplier: 1}))
+	require.True(t, createGroupHasSalesPricingMutation(&CreateGroupInput{RateMultiplier: 1, LongContextPricingProvided: true, LongContextPricingEnabled: false}))
+	require.True(t, createGroupHasSalesPricingMutation(&CreateGroupInput{RateMultiplier: 1, LongContextPricingProvided: true, LongContextPricingEnabled: true}))
+}
+
+func TestAdminServiceDeleteGroupBlockedWhenSalesPricingResolverDisabled(t *testing.T) {
+	settings := NewSettingService(&settingUpdateRepoStub{values: map[string]string{SettingKeySalesPricingResolverEnabled: "false"}}, nil)
+	svc := &adminServiceImpl{settingService: settings}
+	require.ErrorIs(t, svc.DeleteGroup(context.Background(), 1), ErrSalesPricingResolverDisabled)
 }

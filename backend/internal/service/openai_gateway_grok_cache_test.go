@@ -151,7 +151,6 @@ func TestResolveGrokCacheIdentityIDEHeaderPriority(t *testing.T) {
 		{name: openCodeSessionIDHeader, value: "opencode-session-id"},
 		{name: openCodeNativeSessionHeader, value: "opencode-native-session"},
 		{name: codeBuddyConversationHeader, value: "codebuddy-conversation"},
-		{name: grokConversationIDHeader, value: "grok-conversation"},
 	}
 
 	c := newGrokCacheTestContext(402)
@@ -182,19 +181,58 @@ func TestExplicitGrokCacheSeedPriority(t *testing.T) {
 		{name: openCodeSessionIDHeader, value: "opencode-session-id"},
 		{name: openCodeNativeSessionHeader, value: "opencode-native-session"},
 		{name: codeBuddyConversationHeader, value: "codebuddy-conversation"},
-		{name: grokConversationIDHeader, value: "grok-conversation"},
 	}
 	for _, header := range headers {
 		c.Request.Header.Set(header.name, header.value)
 	}
 
-	body := []byte(`{"model":"grok","prompt_cache_key":"body-key","input":"hi"}`)
+	c.Request.Header.Set(grokConversationIDHeader, "grok-conversation")
+	body := []byte(`{"model":"grok","prompt_cache_key":" body-key ","previous_response_id":"resp_parent","input":"hi"}`)
 	for _, header := range headers {
 		require.Equal(t, header.value, explicitGrokCacheSeed(c, body, "explicit-argument"), header.name)
 		c.Request.Header.Del(header.name)
 	}
 	require.Equal(t, "body-key", explicitGrokCacheSeed(c, body, "explicit-argument"))
-	require.Equal(t, "explicit-argument", explicitGrokCacheSeed(c, []byte(`{"model":"grok"}`), "explicit-argument"))
+	body = []byte(`{"model":"grok","previous_response_id":" resp_parent "}`)
+	require.Equal(t, "grok-conversation", explicitGrokCacheSeed(c, body, "explicit-argument"))
+	c.Request.Header.Del(grokConversationIDHeader)
+	require.Equal(t, "explicit-argument", explicitGrokCacheSeed(c, body, "explicit-argument"))
+	require.Equal(t, "resp_parent", explicitGrokCacheSeed(c, body, ""))
+	require.Empty(t, explicitGrokCacheSeed(c, []byte(`{"prompt_cache_key":42,"previous_response_id":{}}`), ""))
+}
+
+func TestResolveGrokCacheIdentitySideCallsKeepParentKey(t *testing.T) {
+	c := newGrokCacheTestContext(404)
+	c.Request.Header.Set(grokConversationIDHeader, "parent")
+	const model = "grok-4.5"
+	parent := resolveGrokCacheIdentity(c, []byte(`{"input":"Write an outline"}`), "", model)
+	require.NotEmpty(t, parent)
+	for _, side := range []string{"recap", "title"} {
+		t.Run(side, func(t *testing.T) {
+			c.Request.Header.Set(grokConversationIDHeader, side+"-conversation")
+			body := []byte(`{"input":"` + side + `","prompt_cache_key":"parent","previous_response_id":"resp_parent"}`)
+			require.Equal(t, parent, resolveGrokCacheIdentity(c, body, "other-key", model))
+			otherTenant := newGrokCacheTestContext(405)
+			otherTenant.Request.Header.Set(grokConversationIDHeader, side+"-conversation")
+			require.NotEqual(t, parent, resolveGrokCacheIdentity(otherTenant, body, "", model))
+			require.NotEqual(t, parent, resolveGrokCacheIdentity(c, body, "", "grok-4.3"))
+		})
+	}
+}
+
+func TestResolveGrokWSCacheIdentityUsesPreReplaySeed(t *testing.T) {
+	c := newGrokCacheTestContext(406)
+	const model = "grok-4.5"
+	payload := []byte(`{"type":"response.create","model":"grok-4.5","previous_response_id":"resp_parent","input":"continue"}`)
+	identity, err := resolveGrokWSCacheIdentity(c, nil, payload, "")
+	require.NoError(t, err)
+	want := resolveGrokCacheIdentity(c, nil, "resp_parent", model)
+	require.NotEmpty(t, want)
+	require.Equal(t, want, identity)
+
+	prepared, err := prepareOpenAIWSHTTPBridgeBody(payload)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(prepared, "previous_response_id").Exists())
 }
 
 func TestResolveGrokCacheIdentityIDEHeadersAreStableIsolatedAndOpaque(t *testing.T) {
@@ -273,9 +311,11 @@ func TestResolveGrokCacheIdentityPrefersClaudeCodeSession(t *testing.T) {
 
 	// metadata.user_id JSON form used by Claude Code clients
 	metaBody := []byte(`{"model":"grok","metadata":{"user_id":"{\"session_id\":\"meta-session-xyz\"}"},"input":"hi"}`)
-	metaOnly := newGrokCacheTestContext(702)
+	metaOnly := newGrokCacheTestContext(701)
 	metaID := resolveGrokCacheIdentity(metaOnly, metaBody, "", "grok-4.5")
 	require.NotEmpty(t, metaID)
+	require.NotEqual(t, first, metaID, "distinct sessions on the same API key must yield distinct identities")
+	require.Equal(t, first, resolveGrokCacheIdentity(c, metaBody, "", "grok-4.5"), "Claude Code header outranks metadata.user_id in the same request")
 	metaBody2 := []byte(`{"model":"grok","metadata":{"user_id":"{\"session_id\":\"meta-session-xyz\"}"},"input":"later turn"}`)
 	require.Equal(t, metaID, resolveGrokCacheIdentity(metaOnly, metaBody2, "", "grok-4.5"))
 }
@@ -682,7 +722,7 @@ func TestGrokFreeRequestClientSearchFunctionUsesDefaultAccountPolicy(t *testing.
 	require.Equal(t, "x_search", tools[2].Get("type").String())
 }
 
-func TestGrokFreeRequestToolChoiceNoneUsesSafeCacheRoute(t *testing.T) {
+func TestGrokFreeRequestToolChoiceNonePreservesDeclarations(t *testing.T) {
 	account := healthyGrokOAuthGatewayTestAccount(9016, "access-token")
 	account.Credentials["subscription_tier"] = "free"
 	c := newGrokCacheTestContext(9016)
@@ -691,12 +731,7 @@ func TestGrokFreeRequestToolChoiceNoneUsesSafeCacheRoute(t *testing.T) {
 	patched, err := applyGrokFreeRequestToolCacheRoute(c, body, body, account, "isolated-id")
 
 	require.NoError(t, err)
-	tools := gjson.GetBytes(patched, "tools").Array()
-	require.Len(t, tools, 3)
-	require.Equal(t, "view_image", tools[0].Get("name").String())
-	require.Equal(t, "web_search", tools[1].Get("type").String())
-	require.Equal(t, "x_search", tools[2].Get("type").String())
-	require.Equal(t, "none", gjson.GetBytes(patched, "tool_choice").String())
+	require.Equal(t, body, patched)
 }
 
 func TestApplyGrokCacheIdentityRecognizesResponsesLiteAdditionalTools(t *testing.T) {
@@ -859,14 +894,15 @@ func TestGrokFreeMessagesFunctionToolCacheRouteRequiresKnownFreeTier(t *testing.
 			}(),
 		},
 		{
-			name: "partial billing without monthly evidence remains unknown",
+			name: "partial billing with stale monthly timestamp remains unknown",
 			account: func() *Account {
 				a := healthyGrokOAuthGatewayTestAccount(9122, "access-token")
 				a.Extra = map[string]any{grokBillingExtraKey: map[string]any{
-					"status_code":    http.StatusOK,
-					"source":         "billing_probe",
-					"partial":        true,
-					"failed_windows": []string{"monthly"},
+					"status_code":        http.StatusOK,
+					"source":             "billing_probe",
+					"partial":            true,
+					"failed_windows":     []string{"monthly"},
+					"monthly_updated_at": "2026-07-15T05:00:00Z",
 				}}
 				return a
 			}(),

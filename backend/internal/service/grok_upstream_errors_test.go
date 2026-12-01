@@ -110,7 +110,7 @@ func TestGrokContentPolicy403DoesNotMutateOrFailover(t *testing.T) {
 	require.Zero(t, repo.rateLimitedCalls)
 	require.Zero(t, repo.updateCalls)
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
-	require.False(t, svc.shouldFailoverGrokUpstreamError(http.StatusForbidden, body))
+	require.False(t, svc.shouldFailoverGrokUpstreamError(context.Background(), http.StatusForbidden, body))
 
 }
 
@@ -232,6 +232,70 @@ func TestGrokContentPolicySSEErrorDoesNotMutateOrFailover(t *testing.T) {
 	require.Zero(t, repo.rateLimitedCalls)
 	require.Zero(t, repo.updateCalls)
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+}
+
+func TestGrokUpstreamFailoverStatusMatrix(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	for _, tc := range []struct {
+		status int
+		grok   bool
+		openAI bool
+	}{
+		{200, false, false}, {201, false, false},
+		{400, false, false}, {401, true, true}, {402, true, true}, {403, true, true},
+		{404, false, false}, {405, true, false}, {408, false, false}, {422, false, false},
+		{429, true, true}, {500, true, true}, {502, true, true}, {503, true, true},
+		{504, true, true}, {529, true, true},
+	} {
+		require.Equal(t, tc.grok, svc.shouldFailoverGrokUpstreamError(t.Context(), tc.status, nil), "Grok status %d", tc.status)
+		require.Equal(t, tc.openAI, svc.shouldFailoverUpstreamError(t.Context(), tc.status), "OpenAI status %d", tc.status)
+	}
+}
+
+func TestForwardGrokResponsesCompatibilityFailsOverWithoutAccountCooldown(t *testing.T) {
+	const model = "grok-4.5"
+	const payload = `{"model":"grok-4.5","input":"fixture"}`
+	for _, tc := range []struct {
+		name, body   string
+		status       int
+		wantFailover bool
+	}{
+		{"method unsupported", `{"error":{"message":"fixture endpoint error"}}`, http.StatusMethodNotAllowed, true},
+		{"decoder detail", `{"detail":"data did not match any variant of untagged enum ModelInput at input[3]"}`, http.StatusUnprocessableEntity, true},
+		{"decoder top-level message", `{"error":{"type":"invalid_request_error"},"message":"could not decode ModelInput at input.3"}`, http.StatusUnprocessableEntity, true},
+		{"decoder chat content", `{"error":"Failed to deserialize the JSON body into the target type: messages[1]: data did not match any variant of untagged enum Content"}`, http.StatusUnprocessableEntity, true},
+		{"ordinary validation", `{"error":"messages[1].content is required"}`, http.StatusUnprocessableEntity, false},
+		{"bad request", `{"detail":"could not decode ModelInput at input[3]"}`, http.StatusBadRequest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := healthyGrokOAuthGatewayTestAccount(40591, "fixture-compat-access")
+			repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{account.ID: account}}}
+			upstream := &httpUpstreamRecorder{resp: grokCompactWireReply(tc.status, tc.body)}
+			svc := &OpenAIGatewayService{httpUpstream: upstream, accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil)}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(payload))
+			c.Set("api_key", &APIKey{ID: 40592})
+
+			result, err := svc.forwardGrokResponses(t.Context(), c, account, []byte(payload), model, false, time.Now())
+			require.Nil(t, result)
+			require.Error(t, err)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, "/v1/responses", upstream.requests[0].URL.Path)
+			require.Zero(t, repo.tempUnschedCalls)
+			require.Zero(t, repo.rateLimitedCalls)
+			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+			var failover *UpstreamFailoverError
+			if tc.wantFailover {
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, tc.status, failover.StatusCode)
+				require.False(t, c.Writer.Written(), "the handler must still be able to switch accounts")
+				require.False(t, svc.shouldFailoverUpstreamError(t.Context(), tc.status), "unrelated OpenAI paths keep their current policy")
+			} else {
+				require.False(t, errors.As(err, &failover), "ordinary validation errors remain terminal")
+			}
+		})
+	}
 }
 
 func TestHandleGrokAccountUpstreamErrorEntitlement403KeepsDefaultCooldown(t *testing.T) {

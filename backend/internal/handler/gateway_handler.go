@@ -115,6 +115,7 @@ func NewGatewayHandler(
 // Messages handles Claude API compatible messages endpoint
 // POST /v1/messages
 func (h *GatewayHandler) Messages(c *gin.Context) {
+	requestStart := time.Now()
 	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
@@ -154,9 +155,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	parsedReq, err := service.ParseGatewayRequest(body, domain.PlatformAnthropic)
 	if err != nil {
+		logRequestBodyParseFailure(reqLog, body, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
+	body = parsedReq.Body
+	if err := service.ValidateHaiku55Sampling(body, parsedReq.Model); err != nil {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	// AC153：存档客户端原始正文与入站 anthropic-beta 头。换号重试必须从这份逻辑原输入
+	// 逐次重建，不能继承上一个账号的渠道映射、Bedrock CC 变换或已被上游接受过的 wire body。
+	clientRequestBody := body
+	const betaHeaderKey = "Anthropic-Beta"
+	clientBetaValues := append([]string(nil), c.Request.Header.Values(betaHeaderKey)...)
 	reqModel := parsedReq.Model
 	reqStream := parsedReq.Stream
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
@@ -208,6 +220,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// 获取订阅信息（可能为nil）- 提前获取用于后续检查
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
+	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
+	routingStart := time.Now()
 
 	// 0. 检查wait队列是否已满
 	maxWait := service.CalculateMaxWait(subject.Concurrency)
@@ -259,6 +273,22 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.handleStreamingAwareError(c, status, code, message, streamStarted)
 		return
 	}
+
+	// 余额模式在途预占（V03-R12）：用与计费相同的函数估算本次最高费用，计费落库后释放。
+	// 续写换号、普通换号都在下面的循环里，复用这一个预占。
+	inflightEstimate := tokenInflightEstimate(reqModel, body, service.InflightAnthropicSpeedTier(parsedReq.Speed, reqModel, channelMapping.MappedModel))
+	inflightEstimate = withGeminiImageEstimate(inflightEstimate, body, reqModel, channelMapping.MappedModel)
+	inflightDone, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, inflightEstimate)
+	if err != nil {
+		reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))
+		status, code, message, retryAfter := billingErrorDetails(err)
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		}
+		h.handleStreamingAwareError(c, status, code, message, streamStarted)
+		return
+	}
+	defer func() { inflightDone() }()
 
 	// 设置请求所属分组 ID（用于渠道级功能判断，如 WebSearch 模拟）
 	parsedReq.GroupID = apiKey.GroupID
@@ -313,7 +343,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
 
 	if platform == service.PlatformGemini {
-		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession)
+		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession).WithAnyErrorFailover(c.Request.Context(), h.cfg)
 
 		// 单账号分组提前设置 SingleAccountRetry 标记，让 Service 层首次 503 就不设模型限流标记。
 		// 避免单账号分组收到 503 (MODEL_CAPACITY_EXHAUSTED) 时设 29s 限流，导致后续请求连续快速失败。
@@ -333,7 +363,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.String("platform", platform),
 						zap.Error(err),
 					)
-					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts: "+err.Error(), streamStarted)
+					diagnosis := classifySelectionFailureError(err, classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, selectionModel, reqModel, platform))
+					h.handleStreamingAwareError(c, diagnosis.Status, diagnosis.ErrType, diagnosis.Message, streamStarted)
 					return
 				}
 				action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -455,7 +486,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, true)
 						return
 					}
-					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr)
+					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr, account)
 					switch action {
 					case FailoverContinue:
 						continue
@@ -509,12 +540,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
+			// 只捕获计费标记，避免 worker 保活 failover 状态及其上游错误正文。
+			forceCacheBilling := fs.ForceCacheBilling
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 			upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
-			h.submitUsageRecordTask(func(ctx context.Context) {
+			// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
+			stampForwardUsageAudit(c, result)
+			usageSessionID := service.ExtractClientSessionID(c)
+			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 					Result:                 result,
-					ParsedRequest:          parsedReq,
 					QuotaPlatform:          quotaPlatform,
 					APIKey:                 apiKey,
 					User:                   apiKey.User,
@@ -525,8 +560,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					UpstreamEndpoint:       upstreamEndpoint,
 					UserAgent:              userAgent,
 					IPAddress:              clientIP,
+					SessionID:              usageSessionID,
 					RequestPayloadHash:     requestPayloadHash,
-					ForceCacheBilling:      fs.ForceCacheBilling,
+					ForceCacheBilling:      forceCacheBilling,
 					APIKeyService:          h.apiKeyService,
 					ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
 					UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
@@ -561,10 +597,90 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 
 	for {
-		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
+		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession).WithAnyErrorFailover(c.Request.Context(), h.cfg)
 		retryWithFallback := false
 
+		// 提交 usage 记录。成功路径、「流中断但 Forward 已观测到 usage 的部分结果」错误路径、
+		// 「续写耗尽按最后一个有用量的尝试收费」路径共用；每个客户端请求最多调用一次。
+		submitUsageFor := func(account *service.Account, result *service.ForwardResult, forceCacheBilling bool) {
+			// 捕获请求信息（用于异步记录，避免在 goroutine 中访问 gin.Context）
+			userAgent := c.GetHeader("User-Agent")
+			clientIP := ip.GetClientIP(c)
+			// AC153：哈希取逻辑原输入，不随渠道映射/Bedrock CC 变换或换号重试漂移。
+			requestPayloadHash := service.HashUsageRequestPayload(clientRequestBody)
+			inboundEndpoint := GetInboundEndpoint(c)
+			upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
+
+			if result.ReasoningEffort == nil {
+				result.ReasoningEffort = service.NormalizeClaudeOutputEffort(parsedReq.OutputEffort)
+			}
+
+			// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
+			quotaPlatform := service.QuotaPlatform(c.Request.Context(), currentAPIKey)
+			upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
+			// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
+			stampForwardUsageAudit(c, result)
+			usageSessionID := service.ExtractClientSessionID(c)
+			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
+					Result:                 result,
+					QuotaPlatform:          quotaPlatform,
+					APIKey:                 currentAPIKey,
+					User:                   currentAPIKey.User,
+					Account:                account,
+					UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+					Subscription:           currentSubscription,
+					InboundEndpoint:        inboundEndpoint,
+					UpstreamEndpoint:       upstreamEndpoint,
+					UserAgent:              userAgent,
+					IPAddress:              clientIP,
+					SessionID:              usageSessionID,
+					RequestPayloadHash:     requestPayloadHash,
+					ForceCacheBilling:      forceCacheBilling,
+					APIKeyService:          h.apiKeyService,
+					ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+					UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+				}); err != nil {
+					logger.L().With(
+						zap.String("component", "handler.gateway.messages"),
+						zap.Int64("user_id", subject.UserID),
+						zap.Int64("api_key_id", currentAPIKey.ID),
+						zap.Any("group_id", currentAPIKey.GroupID),
+						zap.String("model", reqModel),
+						zap.Int64("account_id", account.ID),
+					).Error("gateway.record_usage_failed", zap.Error(err))
+				}
+			})
+		}
+		// lastObservedAccount 是 fs.LastObservedResult 对应的账号对象（RecordUsage 需要完整账号）。
+		var lastObservedAccount *service.Account
+		// billLastObservedAttempt：续写耗尽 / 放弃续写且已向客户端输出过内容时，
+		// 按最后一个有用量的续写中断尝试收费一次。没有输出过内容或没有观测用量时不收费。
+		billLastObservedAttempt := func() {
+			if !streamStarted || fs.LastObservedResult == nil || lastObservedAccount == nil {
+				return
+			}
+			reqLog.Warn("gateway.stream_continuation_exhausted_bill_last_observed",
+				zap.Int64("account_id", lastObservedAccount.ID),
+				zap.Int("input_tokens", fs.LastObservedResult.Usage.InputTokens),
+				zap.Int("output_tokens", fs.LastObservedResult.Usage.OutputTokens),
+			)
+			submitUsageFor(lastObservedAccount, fs.LastObservedResult, fs.LastObservedForceCacheBilling)
+		}
+
 		for {
+			// AC153：每次尝试都从客户端原始请求重建正文、模型与入站 beta 头。
+			// 渠道映射与 Bedrock CC 变换都是「这一次尝试 + 这个账号」的产物，
+			// 不能被下一次尝试复用（含 2xx 后被接受提交的 wire body）。
+			parsedReq.Body = append([]byte(nil), clientRequestBody...)
+			parsedReq.Model = reqModel
+			if len(clientBetaValues) > 0 {
+				c.Request.Header[betaHeaderKey] = clientBetaValues
+			} else {
+				c.Request.Header.Del(betaHeaderKey)
+			}
+			body = parsedReq.Body
+
 			// 选择支持该模型的账号
 			reqLog.Info("sticky.selecting_account",
 				zap.String("session_key", sessionKey),
@@ -583,7 +699,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Bool("fallback_used", fallbackUsed),
 						zap.Error(err),
 					)
-					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts: "+err.Error(), streamStarted)
+					diagnosis := classifySelectionFailureError(err, classifyNoAccountErrorFromGin(c, h.gatewayService, currentAPIKey, selectionModel, reqModel, platform))
+					h.handleStreamingAwareError(c, diagnosis.Status, diagnosis.ErrType, diagnosis.Message, streamStarted)
 					return
 				}
 				action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -595,6 +712,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				case FailoverCanceled:
 					return
 				default: // FailoverExhausted
+					billLastObservedAttempt()
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
 					} else {
@@ -751,11 +869,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				parsedReq.Model = channelMapping.MappedModel
 				parsedReq.Body = h.gatewayService.ReplaceModelInBody(parsedReq.Body, channelMapping.MappedModel)
 			}
-			// Bedrock CC 兼容：渠道模型映射后，清理 Anthropic API 专有字段、注入 Bedrock 必需字段
-			parsedReq.Body = h.gatewayService.ApplyBedrockCCCompat(c.Request.Context(), parsedReq.Body, parsedReq.Model, account, apiKey.GroupID)
+			// Bedrock CC 兼容：按当前分组与账号清理 Bedrock 方言请求。
+			parsedReq.Body = h.gatewayService.ApplyBedrockCCCompat(c, parsedReq.Body, parsedReq.Model, account, currentAPIKey.GroupID)
 			body = parsedReq.Body
 
 			// 转发请求 - 根据账号平台分流
+			service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
+			forwardStart := time.Now()
 			c.Set("parsed_request", parsedReq)
 			var result *service.ForwardResult
 			requestCtx := c.Request.Context()
@@ -764,10 +884,30 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
+			// 流式 + 任意错误换号：开启续写状态（仅内存、仅本次请求）
+			streamCont := service.StreamContinuationFromContext(c)
+			if streamCont == nil && reqStream && anyErrorFailoverEnabled(c.Request.Context(), h.cfg) {
+				streamCont = service.AttachStreamContinuation(c)
+			}
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
-				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, body, hasBoundSession)
+				if streamCont.Active() {
+					// Antigravity 转发路径不支持流拼接，换下一个账号
+					err = service.NewStreamContinuationUnsupportedFailover()
+				} else {
+					result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, body, hasBoundSession)
+				}
 			} else {
 				result, err = h.gatewayService.Forward(requestCtx, c, account, parsedReq)
+			}
+			forwardDurationMs := time.Since(forwardStart).Milliseconds()
+			upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
+			responseLatencyMs := forwardDurationMs
+			if upstreamLatencyMs > 0 && forwardDurationMs > upstreamLatencyMs {
+				responseLatencyMs = forwardDurationMs - upstreamLatencyMs
+			}
+			service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
+			if err == nil && result != nil && result.FirstTokenMs != nil {
+				service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 			}
 
 			// 兜底释放串行锁（正常情况已通过回调提前释放）
@@ -780,6 +920,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
+
+			submitUsage := func(result *service.ForwardResult) {
+				submitUsageFor(account, result, fs.ForceCacheBilling)
+			}
+
 			if err != nil {
 				// Beta policy block: return 400 immediately, no failover
 				var betaBlockedErr *service.BetaBlockedError
@@ -822,6 +967,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							h.handleStreamingAwareError(c, status, code, message, streamStarted)
 							return
 						}
+						// 兜底分组按余额计费：原分组是订阅分组时还没有预占，这里补登记；已有预占则沿用。
+						fallbackDone, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, fallbackAPIKey, nil, inflightEstimate)
+						if err != nil {
+							status, code, message, retryAfter := billingErrorDetails(err)
+							if retryAfter > 0 {
+								c.Header("Retry-After", strconv.Itoa(retryAfter))
+							}
+							h.handleStreamingAwareError(c, status, code, message, streamStarted)
+							return
+						}
+						prevDone := inflightDone
+						inflightDone = func() { fallbackDone(); prevDone() }
 						// 兜底重试按"直接请求兜底分组"处理：清除强制平台，允许按分组平台调度
 						ctx := context.WithValue(c.Request.Context(), ctxkey.ForcePlatform, "")
 						c.Request = c.Request.WithContext(ctx)
@@ -836,20 +993,32 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
+					// 续写中断尝试的已观测用量只进财务成本证据（上游尝试记录），这里绝不 RecordUsage。
 					appendBillableUsageAttemptFromFailover(c, account, reqModel, failoverErr)
-					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
-					if c.Writer.Size() != writerSizeBeforeForward {
+					// 流式内容已写入客户端：只有支持续写的中断（SafeToFailoverAfterWrite）才能换号接着写
+					wroteDuringForward := c.Writer.Size() != writerSizeBeforeForward
+					if wroteDuringForward && !failoverErr.SafeToFailoverAfterWrite {
+						streamStarted = true
+						billLastObservedAttempt()
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
-					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr)
+					if wroteDuringForward || streamCont.Active() {
+						streamStarted = true
+					}
+					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr, account)
+					if failoverErr.ObservedUsage != nil && fs.LastObservedAccountID == account.ID {
+						lastObservedAccount = account
+					}
 					switch action {
 					case FailoverContinue:
 						continue
 					case FailoverExhausted:
+						billLastObservedAttempt()
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, account.Platform, streamStarted)
 						return
 					case FailoverCanceled:
+						billLastObservedAttempt()
 						return
 					}
 				}
@@ -872,6 +1041,14 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					forwardFailedFields = append(forwardFailedFields, zap.Int64p("proxy_id", account.ProxyID))
 				}
 				reqLog.Error("gateway.forward_failed", forwardFailedFields...)
+				// Forward 与错误一起返回的部分结果：流中断前上游已计量的 usage 照常入账。
+				// 失败转移错误（含续写中断）恒定 result=nil，已在上面的分支处理，不会走到这里重复计费。
+				if result != nil {
+					submitUsage(result)
+				} else {
+					// 续写尝试以普通错误结束且自身没有观测用量：按最后一个有用量的续写中断尝试收费。
+					billLastObservedAttempt()
+				}
 				return
 			}
 
@@ -895,50 +1072,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 
-			// 捕获请求信息（用于异步记录，避免在 goroutine 中访问 gin.Context）
-			userAgent := c.GetHeader("User-Agent")
-			clientIP := ip.GetClientIP(c)
-			requestPayloadHash := service.HashUsageRequestPayload(body)
-			inboundEndpoint := GetInboundEndpoint(c)
-			upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
-
-			if result.ReasoningEffort == nil {
-				result.ReasoningEffort = service.NormalizeClaudeOutputEffort(parsedReq.OutputEffort)
-			}
-
-			// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
-			quotaPlatform := service.QuotaPlatform(c.Request.Context(), currentAPIKey)
-			upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
-			h.submitUsageRecordTask(func(ctx context.Context) {
-				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-					Result:                 result,
-					ParsedRequest:          parsedReq,
-					QuotaPlatform:          quotaPlatform,
-					APIKey:                 currentAPIKey,
-					User:                   currentAPIKey.User,
-					Account:                account,
-					UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
-					Subscription:           currentSubscription,
-					InboundEndpoint:        inboundEndpoint,
-					UpstreamEndpoint:       upstreamEndpoint,
-					UserAgent:              userAgent,
-					IPAddress:              clientIP,
-					RequestPayloadHash:     requestPayloadHash,
-					ForceCacheBilling:      fs.ForceCacheBilling,
-					APIKeyService:          h.apiKeyService,
-					ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-					UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
-				}); err != nil {
-					logger.L().With(
-						zap.String("component", "handler.gateway.messages"),
-						zap.Int64("user_id", subject.UserID),
-						zap.Int64("api_key_id", currentAPIKey.ID),
-						zap.Any("group_id", currentAPIKey.GroupID),
-						zap.String("model", reqModel),
-						zap.Int64("account_id", account.ID),
-					).Error("gateway.record_usage_failed", zap.Error(err))
-				}
-			})
+			submitUsage(result)
 			return
 		}
 		if !retryWithFallback {
@@ -947,11 +1081,22 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 }
 
-// Models handles listing available models
-// GET /v1/models
-// Returns models based on account configurations (model_mapping whitelist)
-// Falls back to default models if no whitelist is configured
+// ModelsRetrieve returns one visible model entry from the same catalogue used by Models.
+func (h *GatewayHandler) ModelsRetrieve(c *gin.Context) {
+	modelID := strings.TrimSpace(c.Param("model"))
+	if modelID == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "model_not_found"}})
+		return
+	}
+	h.writeModelCatalog(c, modelID)
+}
+
+// Models handles GET /v1/models, returning the group whitelist or platform defaults.
 func (h *GatewayHandler) Models(c *gin.Context) {
+	h.writeModelCatalog(c, "")
+}
+
+func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
 
 	var groupID *int64
@@ -968,54 +1113,141 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 	// Get available models from account configurations for the selected group platform.
 	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
 
-	if len(availableModels) > 0 {
-		if platform == service.PlatformGrok {
-			writeGrokModelsList(c, availableModels)
-			return
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.CustomModelsListEnabled() {
+		fallback := defaultModelIDsForPlatform(platform)
+		visible := availableModels
+		// V06-R75: an Anthropic group with an OAuth account lists the default
+		// Claude and Antigravity models together with the mapped ones.
+		if platform == service.PlatformAnthropic && h.gatewayService.HasSchedulableOAuthAccount(c.Request.Context(), groupID, platform) {
+			visible = unionModelIDs(availableModels, defaultModelIDsForPlatform(service.PlatformAnthropic), defaultModelIDsForPlatform(service.PlatformAntigravity))
 		}
-		// Build model list from whitelist
-		models := make([]claude.Model, 0, len(availableModels))
-		for _, modelID := range availableModels {
-			models = append(models, claude.Model{
-				ID:          modelID,
-				Type:        "model",
-				DisplayName: modelID,
-				CreatedAt:   "2024-01-01T00:00:00Z",
-			})
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"object": "list",
-			"data":   models,
-		})
-		return
-	}
-
-	// Fallback to default models
-	if platform == service.PlatformOpenAI {
-		c.JSON(http.StatusOK, gin.H{
-			"object": "list",
-			"data":   openai.DefaultModels,
-		})
-		return
-	}
-
-	if platform == service.PlatformGemini {
-		c.JSON(http.StatusOK, gin.H{
-			"object": "list",
-			"data":   geminicli.DefaultModels,
-		})
+		selected := filterModelsByCustomList(visible, fallback, apiKey.Group.ModelsListConfig.Models)
+		writeCustomCatalog(c, platform, selected, modelID)
 		return
 	}
 
 	if platform == service.PlatformGrok {
-		writeGrokModelsList(c, xai.DefaultModelIDs())
+		if len(availableModels) == 0 {
+			availableModels = xai.DefaultModelIDs()
+		}
+		writeGrokModels(c, availableModels, modelID)
+		return
+	}
+	if len(availableModels) > 0 {
+		models := make([]claude.Model, 0, len(availableModels))
+		for _, id := range availableModels {
+			models = append(models, claude.Model{
+				ID:          id,
+				Type:        "model",
+				DisplayName: id,
+				CreatedAt:   "2024-01-01T00:00:00Z",
+			})
+		}
+		writeCatalogModels(c, models, modelID, func(m claude.Model) string { return m.ID })
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"object": "list",
-		"data":   claude.DefaultModels,
-	})
+	switch platform {
+	case service.PlatformOpenAI:
+		models := openai.DefaultModels
+		// A non-nil empty slice means retirement filtering excluded every model.
+		if availableModels != nil {
+			models = []openai.Model{}
+		}
+		writeCatalogModels(c, models, modelID, func(m openai.Model) string { return m.ID })
+	case service.PlatformGemini:
+		writeCatalogModels(c, geminicli.DefaultModels, modelID, func(m geminicli.Model) string { return m.ID })
+	default:
+		writeCatalogModels(c, claude.DefaultModels, modelID, func(m claude.Model) string { return m.ID })
+	}
+}
+
+func writeCatalogModels[T any](c *gin.Context, models []T, modelID string, idOf func(T) string) {
+	if modelID == "" {
+		c.JSON(http.StatusOK, gin.H{"object": "list", "data": models})
+		return
+	}
+	for _, model := range models {
+		if idOf(model) == modelID {
+			c.JSON(http.StatusOK, model)
+			return
+		}
+	}
+	c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "model_not_found", "param": "model", "message": "model is not available"}})
+}
+
+// writeCustomCatalog writes the custom selection in its configured order. Each
+// selected ID takes its typed catalog object (Grok reasoning, OpenAI created and
+// owned_by, and so on). IDs outside the typed catalog get a minimal object.
+// A nil selection is never passed here, so a retired-empty result stays an empty list.
+func writeCustomCatalog(c *gin.Context, platform string, selected []string, modelID string) {
+	switch platform {
+	case service.PlatformGrok:
+		writeGrokModels(c, selected, modelID)
+	case service.PlatformOpenAI:
+		byID := make(map[string]openai.Model, len(openai.DefaultModels))
+		for _, m := range openai.DefaultModels {
+			byID[m.ID] = m
+		}
+		models := make([]openai.Model, 0, len(selected))
+		for _, id := range selected {
+			m, ok := byID[id]
+			if !ok {
+				m = openai.Model{ID: id, Object: "model", OwnedBy: "openai", Type: "model", DisplayName: id}
+			}
+			models = append(models, m)
+		}
+		writeCatalogModels(c, models, modelID, func(m openai.Model) string { return m.ID })
+	case service.PlatformGemini:
+		byID := make(map[string]geminicli.Model, len(geminicli.DefaultModels))
+		for _, m := range geminicli.DefaultModels {
+			byID[m.ID] = m
+		}
+		models := make([]geminicli.Model, 0, len(selected))
+		for _, id := range selected {
+			m, ok := byID[id]
+			if !ok {
+				m = geminicli.Model{ID: id, Type: "model", DisplayName: id}
+			}
+			models = append(models, m)
+		}
+		writeCatalogModels(c, models, modelID, func(m geminicli.Model) string { return m.ID })
+	default:
+		byID := make(map[string]claude.Model, len(claude.DefaultModels))
+		for _, m := range claude.DefaultModels {
+			byID[m.ID] = m
+		}
+		models := make([]claude.Model, 0, len(selected))
+		for _, id := range selected {
+			m, ok := byID[id]
+			if !ok {
+				m = claude.Model{ID: id, Type: "model", DisplayName: id, CreatedAt: "2024-01-01T00:00:00Z"}
+			}
+			models = append(models, m)
+		}
+		writeCatalogModels(c, models, modelID, func(m claude.Model) string { return m.ID })
+	}
+}
+
+// unionModelIDs returns the trimmed, de-duplicated IDs of all lists in order.
+// It is never nil.
+func unionModelIDs(lists ...[]string) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, list := range lists {
+		for _, id := range list {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 type grokReasoningEffortOption struct {
@@ -1031,7 +1263,7 @@ type grokModelListItem struct {
 	ReasoningEfforts        []grokReasoningEffortOption `json:"reasoningEfforts,omitempty"`
 }
 
-func writeGrokModelsList(c *gin.Context, modelIDs []string) {
+func writeGrokModels(c *gin.Context, modelIDs []string, modelID string) {
 	defaults := xai.DefaultModels()
 	defaultsByID := make(map[string]xai.Model, len(defaults))
 	for _, model := range defaults {
@@ -1050,7 +1282,8 @@ func writeGrokModelsList(c *gin.Context, modelIDs []string) {
 			}
 		}
 		item := grokModelListItem{Model: model}
-		if grokModelSupportsConfigurableReasoning(modelID) {
+		supportsXHigh := service.GrokSupportsXHighReasoningEffort(modelID)
+		if supportsXHigh || grokModelSupportsConfigurableReasoning(modelID) {
 			item.SupportsReasoningEffort = true
 			item.ReasoningEffort = "high"
 			item.ReasoningEfforts = []grokReasoningEffortOption{
@@ -1058,14 +1291,14 @@ func writeGrokModelsList(c *gin.Context, modelIDs []string) {
 				{Value: "medium", Label: "Medium"},
 				{Value: "high", Label: "High", Default: true},
 			}
+			if supportsXHigh {
+				item.ReasoningEfforts = append(item.ReasoningEfforts, grokReasoningEffortOption{Value: "xhigh", Label: "xHigh"})
+			}
 		}
 		models = append(models, item)
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"object": "list",
-		"data":   models,
-	})
+	writeCatalogModels(c, models, modelID, func(m grokModelListItem) string { return m.ID })
 }
 
 func grokModelSupportsConfigurableReasoning(modelID string) bool {
@@ -1530,7 +1763,7 @@ func (h *GatewayHandler) handleStreamingAwareError(c *gin.Context, status int, e
 // 让 handleStreamingAwareError 通过 SSE 发协议合规的终止事件，
 // 否则下游收到的就是 silent EOF。
 func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarted bool) bool {
-	if c == nil || c.Writer == nil {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
 		return false
 	}
 	if c.Writer.Written() {
@@ -1637,7 +1870,13 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	parsedReq, err := service.ParseGatewayRequest(body, domain.PlatformAnthropic)
 	if err != nil {
+		logRequestBodyParseFailure(reqLog, body, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+		return
+	}
+	body = parsedReq.Body
+	if err := service.ValidateHaiku55Sampling(body, parsedReq.Model); err != nil {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 	// count_tokens 走 messages 严格校验时，复用已解析请求，避免二次反序列化。
@@ -1810,17 +2049,17 @@ func sendMockInterceptStream(c *gin.Context, model string, interceptType Interce
 
 	switch interceptType {
 	case InterceptTypeSuggestionMode:
-		msgID = "msg_mock_suggestion"
+		msgID = generateRealisticMsgID()
 		outputTokens = 1
 		textDeltas = []string{""} // 空内容
 	default: // InterceptTypeWarmup
-		msgID = "msg_mock_warmup"
+		msgID = generateRealisticMsgID()
 		outputTokens = 2
 		textDeltas = []string{"New", " Conversation"}
 	}
 
-	// Build message_start event with fixed schema.
-	messageStartJSON := `{"type":"message_start","message":{"id":` + strconv.Quote(msgID) + `,"type":"message","role":"assistant","model":` + strconv.Quote(model) + `,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}`
+	// Build message_start event — field order matches real Anthropic API response.
+	messageStartJSON := `{"type":"message_start","message":{"model":` + strconv.Quote(model) + `,"id":` + strconv.Quote(msgID) + `,"type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}`
 
 	// Build events
 	events := []string{
@@ -1835,7 +2074,7 @@ func sendMockInterceptStream(c *gin.Context, model string, interceptType Interce
 	}
 
 	// Add final events
-	messageDeltaJSON := `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":10,"output_tokens":` + strconv.Itoa(outputTokens) + `}}`
+	messageDeltaJSON := `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null},"usage":{"output_tokens":` + strconv.Itoa(outputTokens) + `}}`
 
 	events = append(events,
 		`event: content_block_stop`+"\n"+`data: {"index":0,"type":"content_block_stop"}`,
@@ -1850,20 +2089,20 @@ func sendMockInterceptStream(c *gin.Context, model string, interceptType Interce
 	}
 }
 
-// generateRealisticMsgID 生成仿真的消息 ID（msg_bdrk_XXXXXXX 格式）
-// 格式与 Claude API 真实响应一致，24 位随机字母数字
+// generateRealisticMsgID 生成仿真的消息 ID（msg_01XXXXXXX 格式）
+// 格式与 Anthropic API 官方响应一致：msg_01 + 22 位 Base62 随机字符
 func generateRealisticMsgID() string {
 	const charset = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	const idLen = 24
+	const idLen = 22
 	randomBytes := make([]byte, idLen)
 	if _, err := rand.Read(randomBytes); err != nil {
-		return fmt.Sprintf("msg_bdrk_%d", time.Now().UnixNano())
+		return fmt.Sprintf("msg_01%d", time.Now().UnixNano())
 	}
 	b := make([]byte, idLen)
 	for i := range b {
 		b[i] = charset[int(randomBytes[i])%len(charset)]
 	}
-	return "msg_bdrk_" + string(b)
+	return "msg_01" + string(b)
 }
 
 // sendMockInterceptResponse 发送非流式 mock 响应（用于请求拦截）
@@ -1873,7 +2112,7 @@ func sendMockInterceptResponse(c *gin.Context, model string, interceptType Inter
 
 	switch interceptType {
 	case InterceptTypeSuggestionMode:
-		msgID = "msg_mock_suggestion"
+		msgID = generateRealisticMsgID()
 		text = ""
 		outputTokens = 1
 		stopReason = "end_turn"
@@ -1883,7 +2122,7 @@ func sendMockInterceptResponse(c *gin.Context, model string, interceptType Inter
 		outputTokens = 1
 		stopReason = "max_tokens" // max_tokens=1 探测请求的 stop_reason 应为 max_tokens
 	default: // InterceptTypeWarmup
-		msgID = "msg_mock_warmup"
+		msgID = generateRealisticMsgID()
 		text = "New Conversation"
 		outputTokens = 2
 		stopReason = "end_turn"
@@ -1898,6 +2137,7 @@ func sendMockInterceptResponse(c *gin.Context, model string, interceptType Inter
 		"content":       []gin.H{{"type": "text", "text": text}},
 		"stop_reason":   stopReason,
 		"stop_sequence": nil,
+		"stop_details":  nil,
 		"usage": gin.H{
 			"input_tokens":                10,
 			"cache_creation_input_tokens": 0,
@@ -1907,7 +2147,6 @@ func sendMockInterceptResponse(c *gin.Context, model string, interceptType Inter
 				"ephemeral_1h_input_tokens": 0,
 			},
 			"output_tokens": outputTokens,
-			"total_tokens":  10 + outputTokens,
 		},
 	}
 
@@ -2014,15 +2253,27 @@ func (h *GatewayHandler) maybeLogCompatibilityFallbackMetrics(reqLog *zap.Logger
 	)
 }
 
-func (h *GatewayHandler) submitUsageRecordTask(task service.UsageRecordTask) {
+// submitUsageRecordTask 提交计费任务。parent 是请求 context：任务接管其上的在途预占引用，
+// 计费落库后归还；任务被丢弃时立即归还（V03-R12）。
+func (h *GatewayHandler) submitUsageRecordTask(parent context.Context, task service.UsageRecordTask) {
 	if task == nil {
 		return
 	}
+	task, abandon := wrapUsageRecordTaskInflight(parent, task)
 	if h.usageRecordWorkerPool != nil {
-		h.usageRecordWorkerPool.Submit(task)
-		return
+		if mode := h.usageRecordWorkerPool.Submit(task); mode != service.UsageRecordSubmitModeDroppedStopped {
+			if mode.Dropped() {
+				abandon()
+			}
+			return
+		}
+		// 池已停止（进程关停窗口）：计费任务不能静默丢失，降级为内联同步执行。
+		// 显式配置的 drop/sample 溢出丢弃仍按配置语义保留。
+		logger.L().With(
+			zap.String("component", "handler.gateway.messages"),
+		).Warn("gateway.usage_record_task_stopped_sync_fallback")
 	}
-	// 回退路径：worker 池未注入时同步执行，避免退回到无界 goroutine 模式。
+	// 回退路径：worker 池未注入或已停止时同步执行，避免退回到无界 goroutine 模式。
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	defer func() {

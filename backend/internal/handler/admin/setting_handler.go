@@ -1,12 +1,14 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -135,6 +137,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		RegistrationEnabled:                     settings.RegistrationEnabled,
 		EmailVerifyEnabled:                      settings.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist:        settings.RegistrationEmailSuffixWhitelist,
+		RegistrationDomainLimitEnabled:          settings.RegistrationDomainLimitEnabled,
+		RegistrationDomainLimitPerDomain:        settings.RegistrationDomainLimitPerDomain,
 		PromoCodeEnabled:                        settings.PromoCodeEnabled,
 		PasswordResetEnabled:                    settings.PasswordResetEnabled,
 		FrontendURL:                             settings.FrontendURL,
@@ -272,15 +276,30 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		EnableCCHSigning:                        settings.EnableCCHSigning,
 		EnableAnthropicCacheTTL1hInjection:      settings.EnableAnthropicCacheTTL1hInjection,
 		RewriteMessageCacheControl:              settings.RewriteMessageCacheControl,
+		EnableClientDatelineNormalization:       settings.EnableClientDatelineNormalization,
 		LocalResponseCacheEnabled:               settings.LocalResponseCacheEnabled,
 		AntigravityUserAgentVersion:             settings.AntigravityUserAgentVersion,
 		OpenAICodexUserAgent:                    settings.OpenAICodexUserAgent,
+		OpenAICodexClientVersion:                settings.OpenAICodexClientVersion,
+		OpenAICodexClientVersionSynced:          settings.OpenAICodexClientVersionSynced,
+		OpenAICodexVersionAutoSyncEnabled:       settings.OpenAICodexVersionAutoSyncEnabled,
+		GrokDefaultTextModel:                    settings.GrokDefaultTextModel,
+		GrokCrossClientModelMapEnabled:          settings.GrokCrossClientModelMapEnabled,
+		GrokDefaultBaseURLMode:                  settings.GrokDefaultBaseURLMode,
+		ClaudeCodeClientVersion:                 settings.ClaudeCodeClientVersion,
+		ClaudeCodeClientVersionSynced:           settings.ClaudeCodeClientVersionSynced,
+		ClaudeCodeVersionAutoSyncEnabled:        settings.ClaudeCodeVersionAutoSyncEnabled,
+		EnableClaudeOAuthSystemPromptInjection:  settings.EnableClaudeOAuthSystemPromptInjection,
+		ClaudeOAuthSystemPrompt:                 settings.ClaudeOAuthSystemPrompt,
+		ClaudeOAuthSystemPromptBlocks:           settings.ClaudeOAuthSystemPromptBlocks,
 		WebSearchEmulationEnabled:               settings.WebSearchEmulationEnabled,
 		PaymentVisibleMethodAlipaySource:        settings.PaymentVisibleMethodAlipaySource,
 		PaymentVisibleMethodWxpaySource:         settings.PaymentVisibleMethodWxpaySource,
 		PaymentVisibleMethodAlipayEnabled:       settings.PaymentVisibleMethodAlipayEnabled,
 		PaymentVisibleMethodWxpayEnabled:        settings.PaymentVisibleMethodWxpayEnabled,
+		AccountSchedulingThresholds:             settings.AccountSchedulingThresholds,
 		OpenAIAdvancedSchedulerEnabled:          settings.OpenAIAdvancedSchedulerEnabled,
+		OpenAISchedulerSettings:                 settings.OpenAISchedulerSettings,
 		BalanceLowNotifyEnabled:                 settings.BalanceLowNotifyEnabled,
 		BalanceLowNotifyThreshold:               settings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:             settings.BalanceLowNotifyRechargeURL,
@@ -314,11 +333,16 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		ChannelMonitorPublicEnabled:          settings.ChannelMonitorPublicEnabled,
 		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
 
-		AvailableChannelsEnabled:    settings.AvailableChannelsEnabled,
-		ModelSquareEnabled:          settings.ModelSquareEnabled,
-		SalesPricingVersion:         settings.SalesPricingVersion,
-		SalesPricingShadowStartedAt: settings.SalesPricingShadowStartedAt,
-		SalesPricingV2EnabledAt:     settings.SalesPricingV2EnabledAt,
+		AvailableChannelsEnabled:          settings.AvailableChannelsEnabled,
+		ModelSquareEnabled:                settings.ModelSquareEnabled,
+		OpenAIRemoteCompactionV2Enabled:   settings.OpenAIRemoteCompactionV2Enabled,
+		OpenAIAPIKeyHealthBreakerSettings: h.breakerSettingsForResponse(c.Request.Context()),
+		GroupUsageRollupEnabled:           settings.GroupUsageRollupEnabled,
+		SalesPricingResolverEnabled:       settings.SalesPricingResolverEnabled,
+		OpenAITeamLinkedResolverEnabled:   settings.OpenAITeamLinkedResolverEnabled,
+		SalesPricingVersion:               settings.SalesPricingVersion,
+		SalesPricingShadowStartedAt:       settings.SalesPricingShadowStartedAt,
+		SalesPricingV2EnabledAt:           settings.SalesPricingV2EnabledAt,
 
 		AffiliateEnabled: settings.AffiliateEnabled,
 	}
@@ -409,6 +433,8 @@ type UpdateSettingsRequest struct {
 	RegistrationEnabled              bool                         `json:"registration_enabled"`
 	EmailVerifyEnabled               bool                         `json:"email_verify_enabled"`
 	RegistrationEmailSuffixWhitelist []string                     `json:"registration_email_suffix_whitelist"`
+	RegistrationDomainLimitEnabled   bool                         `json:"registration_domain_limit_enabled"`
+	RegistrationDomainLimitPerDomain int                          `json:"registration_domain_limit_per_domain"`
 	PromoCodeEnabled                 bool                         `json:"promo_code_enabled"`
 	PasswordResetEnabled             bool                         `json:"password_reset_enabled"`
 	FrontendURL                      string                       `json:"frontend_url"`
@@ -608,14 +634,25 @@ type UpdateSettingsRequest struct {
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
 	// Gateway forwarding behavior
-	EnableFingerprintUnification       *bool   `json:"enable_fingerprint_unification"`
-	EnableMetadataPassthrough          *bool   `json:"enable_metadata_passthrough"`
-	EnableCCHSigning                   *bool   `json:"enable_cch_signing"`
-	EnableAnthropicCacheTTL1hInjection *bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
-	RewriteMessageCacheControl         *bool   `json:"rewrite_message_cache_control"`
-	LocalResponseCacheEnabled          *bool   `json:"local_response_cache_enabled"`
-	AntigravityUserAgentVersion        *string `json:"antigravity_user_agent_version"`
-	OpenAICodexUserAgent               *string `json:"openai_codex_user_agent"`
+	EnableFingerprintUnification           *bool   `json:"enable_fingerprint_unification"`
+	EnableMetadataPassthrough              *bool   `json:"enable_metadata_passthrough"`
+	EnableCCHSigning                       *bool   `json:"enable_cch_signing"`
+	EnableAnthropicCacheTTL1hInjection     *bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
+	RewriteMessageCacheControl             *bool   `json:"rewrite_message_cache_control"`
+	EnableClientDatelineNormalization      *bool   `json:"enable_client_dateline_normalization"`
+	LocalResponseCacheEnabled              *bool   `json:"local_response_cache_enabled"`
+	AntigravityUserAgentVersion            *string `json:"antigravity_user_agent_version"`
+	OpenAICodexUserAgent                   *string `json:"openai_codex_user_agent"`
+	OpenAICodexClientVersion               *string `json:"openai_codex_client_version"`
+	GrokDefaultTextModel                   *string `json:"grok_default_text_model"`
+	GrokCrossClientModelMapEnabled         *bool   `json:"grok_cross_client_model_map_enabled"`
+	GrokDefaultBaseURLMode                 *string `json:"grok_default_base_url_mode"`
+	OpenAICodexVersionAutoSyncEnabled      *bool   `json:"openai_codex_version_auto_sync_enabled"`
+	ClaudeCodeClientVersion                *string `json:"claude_code_client_version"`
+	ClaudeCodeVersionAutoSyncEnabled       *bool   `json:"claude_code_version_auto_sync_enabled"`
+	EnableClaudeOAuthSystemPromptInjection *bool   `json:"enable_claude_oauth_system_prompt_injection"`
+	ClaudeOAuthSystemPrompt                *string `json:"claude_oauth_system_prompt"`
+	ClaudeOAuthSystemPromptBlocks          *string `json:"claude_oauth_system_prompt_blocks"`
 
 	// Payment visible method routing
 	PaymentVisibleMethodAlipaySource  *string `json:"payment_visible_method_alipay_source"`
@@ -624,7 +661,9 @@ type UpdateSettingsRequest struct {
 	PaymentVisibleMethodWxpayEnabled  *bool   `json:"payment_visible_method_wxpay_enabled"`
 
 	// OpenAI account scheduling
-	OpenAIAdvancedSchedulerEnabled *bool `json:"openai_advanced_scheduler_enabled"`
+	AccountSchedulingThresholds    map[string]int `json:"account_scheduling_thresholds"`
+	OpenAIAdvancedSchedulerEnabled *bool          `json:"openai_advanced_scheduler_enabled"`
+	service.OpenAISchedulerSettingsUpdate
 
 	// 余额不足、订阅到期与账号限额提醒
 	BalanceLowNotifyEnabled         *bool                   `json:"balance_low_notify_enabled"`
@@ -668,10 +707,15 @@ type UpdateSettingsRequest struct {
 	ChannelMonitorDefaultIntervalSeconds *int  `json:"channel_monitor_default_interval_seconds"`
 
 	// Available Channels feature switch (user-facing)
-	AvailableChannelsEnabled *bool                        `json:"available_channels_enabled"`
-	ModelSquareEnabled       *bool                        `json:"model_square_enabled"`
-	SalesPricingVersion      *service.SalesPricingVersion `json:"sales_pricing_version"`
-	SalesPricingChangeReason string                       `json:"sales_pricing_change_reason"`
+	AvailableChannelsEnabled        *bool                        `json:"available_channels_enabled"`
+	ModelSquareEnabled              *bool                        `json:"model_square_enabled"`
+	OpenAIRemoteCompactionV2Enabled *bool                        `json:"openai_remote_compaction_v2_enabled"`
+	GroupUsageRollupEnabled         *bool                        `json:"group_usage_rollup_enabled"`
+	SalesPricingResolverEnabled     *bool                        `json:"sales_pricing_resolver_enabled"`
+	OpenAITeamLinkedResolverEnabled *bool                        `json:"openai_team_linked_resolver_enabled"`
+	OpenAITeamLinkedChangeReason    string                       `json:"openai_team_linked_change_reason"`
+	SalesPricingVersion             *service.SalesPricingVersion `json:"sales_pricing_version"`
+	SalesPricingChangeReason        string                       `json:"sales_pricing_change_reason"`
 
 	// Affiliate (邀请返利) feature switch
 	AffiliateEnabled *bool `json:"affiliate_enabled"`
@@ -698,6 +742,10 @@ type UpdateSettingsRequest struct {
 // UpdateSettings 更新系统设置
 // PUT /api/v1/admin/settings
 func (h *SettingHandler) UpdateSettings(c *gin.Context) {
+	rawBody, _ := io.ReadAll(c.Request.Body)
+	c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
+	var supplied map[string]json.RawMessage
+	_ = json.Unmarshal(rawBody, &supplied)
 	var req UpdateSettingsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -1533,12 +1581,50 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			return
 		}
 	}
+	if req.ClaudeOAuthSystemPromptBlocks != nil {
+		if err := service.ValidateClaudeOAuthSystemPromptBlocksConfig(*req.ClaudeOAuthSystemPromptBlocks); err != nil {
+			response.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.OpenAICodexClientVersion != nil {
+		// 该值会被拼进出站 User-Agent 与 version 头；空串表示跟随自动同步。
+		normalized := strings.TrimSpace(*req.OpenAICodexClientVersion)
+		if normalized != "" && service.NormalizeCodexClientVersion(normalized) == "" {
+			response.Error(c, http.StatusBadRequest, "openai_codex_client_version must be empty or a valid version (e.g. 0.146.0)")
+			return
+		}
+		req.OpenAICodexClientVersion = &normalized
+	}
+	if req.ClaudeCodeClientVersion != nil {
+		raw := strings.TrimSpace(*req.ClaudeCodeClientVersion)
+		normalized := service.NormalizeClaudeCodeClientVersion(raw)
+		// 空值表示清除覆写；非空但不合法直接拒绝，避免面板把管理员填的版本静默清空。
+		if raw != "" && normalized == "" {
+			response.Error(c, http.StatusBadRequest, "claude_code_client_version must be empty or a supported semver (e.g. 2.1.258, not older than the built-in baseline)")
+			return
+		}
+		req.ClaudeCodeClientVersion = &normalized
+	}
 
 	// 交叉验证：如果同时设置了最低和最高版本号，最高版本号必须 >= 最低版本号
 	if req.MinClaudeCodeVersion != "" && req.MaxClaudeCodeVersion != "" {
 		if service.CompareVersions(req.MaxClaudeCodeVersion, req.MinClaudeCodeVersion) < 0 {
 			response.Error(c, http.StatusBadRequest, "max_claude_code_version must be greater than or equal to min_claude_code_version")
 			return
+		}
+	}
+
+	if _, ok := supplied["registration_domain_limit_enabled"]; !ok {
+		req.RegistrationDomainLimitEnabled = previousSettings.RegistrationDomainLimitEnabled
+	}
+	if _, ok := supplied["registration_domain_limit_per_domain"]; !ok {
+		// Older clients omit this field. Preserve the stored value when present,
+		// otherwise use the documented default. An explicitly supplied zero is
+		// left untouched and is rejected by service validation.
+		req.RegistrationDomainLimitPerDomain = previousSettings.RegistrationDomainLimitPerDomain
+		if req.RegistrationDomainLimitPerDomain == 0 {
+			req.RegistrationDomainLimitPerDomain = 3
 		}
 	}
 
@@ -1549,6 +1635,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		RegistrationEnabled:                   req.RegistrationEnabled,
 		EmailVerifyEnabled:                    req.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist:      req.RegistrationEmailSuffixWhitelist,
+		RegistrationDomainLimitEnabled:        req.RegistrationDomainLimitEnabled,
+		RegistrationDomainLimitPerDomain:      req.RegistrationDomainLimitPerDomain,
 		PromoCodeEnabled:                      req.PromoCodeEnabled,
 		PasswordResetEnabled:                  req.PasswordResetEnabled,
 		FrontendURL:                           req.FrontendURL,
@@ -1734,6 +1822,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.RewriteMessageCacheControl
 		}(),
+		EnableClientDatelineNormalization: func() bool {
+			if req.EnableClientDatelineNormalization != nil {
+				return *req.EnableClientDatelineNormalization
+			}
+			return previousSettings.EnableClientDatelineNormalization
+		}(),
 		LocalResponseCacheEnabled: func() bool {
 			if req.LocalResponseCacheEnabled != nil {
 				return *req.LocalResponseCacheEnabled
@@ -1751,6 +1845,69 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return *req.OpenAICodexUserAgent
 			}
 			return previousSettings.OpenAICodexUserAgent
+		}(),
+		OpenAICodexClientVersion: func() string {
+			if req.OpenAICodexClientVersion != nil {
+				return *req.OpenAICodexClientVersion
+			}
+			return previousSettings.OpenAICodexClientVersion
+		}(),
+		// 同步值由自动同步任务独占写入，面板保存时原样带回，避免被清空。
+		OpenAICodexClientVersionSynced: previousSettings.OpenAICodexClientVersionSynced,
+		GrokDefaultTextModel: func() string {
+			if req.GrokDefaultTextModel != nil {
+				return *req.GrokDefaultTextModel
+			}
+			return previousSettings.GrokDefaultTextModel
+		}(),
+		GrokCrossClientModelMapEnabled: func() bool {
+			if req.GrokCrossClientModelMapEnabled != nil {
+				return *req.GrokCrossClientModelMapEnabled
+			}
+			return previousSettings.GrokCrossClientModelMapEnabled
+		}(),
+		// Partial update: trim an explicit value, keep the stored one when omitted.
+		GrokDefaultBaseURLMode: func() string {
+			if req.GrokDefaultBaseURLMode != nil {
+				return strings.TrimSpace(*req.GrokDefaultBaseURLMode)
+			}
+			return previousSettings.GrokDefaultBaseURLMode
+		}(),
+		OpenAICodexVersionAutoSyncEnabled: func() bool {
+			if req.OpenAICodexVersionAutoSyncEnabled != nil {
+				return *req.OpenAICodexVersionAutoSyncEnabled
+			}
+			return previousSettings.OpenAICodexVersionAutoSyncEnabled
+		}(),
+		ClaudeCodeClientVersion: func() string {
+			if req.ClaudeCodeClientVersion != nil {
+				return *req.ClaudeCodeClientVersion
+			}
+			return previousSettings.ClaudeCodeClientVersion
+		}(),
+		ClaudeCodeVersionAutoSyncEnabled: func() bool {
+			if req.ClaudeCodeVersionAutoSyncEnabled != nil {
+				return *req.ClaudeCodeVersionAutoSyncEnabled
+			}
+			return previousSettings.ClaudeCodeVersionAutoSyncEnabled
+		}(),
+		EnableClaudeOAuthSystemPromptInjection: func() bool {
+			if req.EnableClaudeOAuthSystemPromptInjection != nil {
+				return *req.EnableClaudeOAuthSystemPromptInjection
+			}
+			return previousSettings.EnableClaudeOAuthSystemPromptInjection
+		}(),
+		ClaudeOAuthSystemPrompt: func() string {
+			if req.ClaudeOAuthSystemPrompt != nil {
+				return *req.ClaudeOAuthSystemPrompt
+			}
+			return previousSettings.ClaudeOAuthSystemPrompt
+		}(),
+		ClaudeOAuthSystemPromptBlocks: func() string {
+			if req.ClaudeOAuthSystemPromptBlocks != nil {
+				return *req.ClaudeOAuthSystemPromptBlocks
+			}
+			return previousSettings.ClaudeOAuthSystemPromptBlocks
 		}(),
 		PaymentVisibleMethodAlipaySource: func() string {
 			if req.PaymentVisibleMethodAlipaySource != nil {
@@ -1776,6 +1933,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.PaymentVisibleMethodWxpayEnabled
 		}(),
+		AccountSchedulingThresholds: func() map[string]int {
+			if req.AccountSchedulingThresholds != nil {
+				return req.AccountSchedulingThresholds
+			}
+			return previousSettings.AccountSchedulingThresholds
+		}(),
+		OpenAISchedulerSettings: req.OpenAISchedulerSettingsUpdate.Merge(previousSettings.OpenAISchedulerSettings),
 		OpenAIAdvancedSchedulerEnabled: func() bool {
 			if req.OpenAIAdvancedSchedulerEnabled != nil {
 				return *req.OpenAIAdvancedSchedulerEnabled
@@ -1854,16 +2018,43 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.ModelSquareEnabled
 		}(),
+		OpenAIRemoteCompactionV2Enabled: func() bool {
+			if req.OpenAIRemoteCompactionV2Enabled != nil {
+				return *req.OpenAIRemoteCompactionV2Enabled
+			}
+			return previousSettings.OpenAIRemoteCompactionV2Enabled
+		}(),
+		GroupUsageRollupEnabled: func() bool {
+			if req.GroupUsageRollupEnabled != nil {
+				return *req.GroupUsageRollupEnabled
+			}
+			return previousSettings.GroupUsageRollupEnabled
+		}(),
+		SalesPricingResolverEnabled: func() bool {
+			if req.SalesPricingResolverEnabled != nil {
+				return *req.SalesPricingResolverEnabled
+			}
+			return previousSettings.SalesPricingResolverEnabled
+		}(),
+		OpenAITeamLinkedResolverEnabled: func() bool {
+			if req.OpenAITeamLinkedResolverEnabled != nil {
+				return *req.OpenAITeamLinkedResolverEnabled
+			}
+			return previousSettings.OpenAITeamLinkedResolverEnabled
+		}(),
+		CurrentSalesPricingResolverEnabled:     func() *bool { v := previousSettings.SalesPricingResolverEnabled; return &v }(),
+		CurrentOpenAITeamLinkedResolverEnabled: func() *bool { v := previousSettings.OpenAITeamLinkedResolverEnabled; return &v }(),
 		SalesPricingVersion: func() service.SalesPricingVersion {
 			if req.SalesPricingVersion != nil {
 				return *req.SalesPricingVersion
 			}
 			return previousSettings.SalesPricingVersion
 		}(),
-		CurrentSalesPricingVersion:  previousSettings.SalesPricingVersion,
-		SalesPricingShadowStartedAt: previousSettings.SalesPricingShadowStartedAt,
-		SalesPricingV2EnabledAt:     previousSettings.SalesPricingV2EnabledAt,
-		SalesPricingChangeReason:    strings.TrimSpace(req.SalesPricingChangeReason),
+		CurrentSalesPricingVersion:   previousSettings.SalesPricingVersion,
+		SalesPricingShadowStartedAt:  previousSettings.SalesPricingShadowStartedAt,
+		SalesPricingV2EnabledAt:      previousSettings.SalesPricingV2EnabledAt,
+		SalesPricingChangeReason:     strings.TrimSpace(req.SalesPricingChangeReason),
+		OpenAITeamLinkedChangeReason: strings.TrimSpace(req.OpenAITeamLinkedChangeReason),
 		AffiliateEnabled: func() bool {
 			if req.AffiliateEnabled != nil {
 				return *req.AffiliateEnabled
@@ -1943,6 +2134,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	// The write is committed at this point. Record the actual persisted state before
+	// optional Fast Policy or payment side effects so a later failure cannot hide an
+	// applied change from the audit log.
+	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, req)
 
 	// Update OpenAI fast policy (stored under dedicated key, only when provided).
 	if req.OpenAIFastPolicySettings != nil {
@@ -1988,8 +2183,6 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
-	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, req)
-
 	// 重新获取设置返回
 	updatedSettings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
@@ -2023,6 +2216,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		RegistrationEnabled:                     updatedSettings.RegistrationEnabled,
 		EmailVerifyEnabled:                      updatedSettings.EmailVerifyEnabled,
 		RegistrationEmailSuffixWhitelist:        updatedSettings.RegistrationEmailSuffixWhitelist,
+		RegistrationDomainLimitEnabled:          updatedSettings.RegistrationDomainLimitEnabled,
+		RegistrationDomainLimitPerDomain:        updatedSettings.RegistrationDomainLimitPerDomain,
 		PromoCodeEnabled:                        updatedSettings.PromoCodeEnabled,
 		PasswordResetEnabled:                    updatedSettings.PasswordResetEnabled,
 		FrontendURL:                             updatedSettings.FrontendURL,
@@ -2159,14 +2354,29 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		EnableCCHSigning:                        updatedSettings.EnableCCHSigning,
 		EnableAnthropicCacheTTL1hInjection:      updatedSettings.EnableAnthropicCacheTTL1hInjection,
 		RewriteMessageCacheControl:              updatedSettings.RewriteMessageCacheControl,
+		EnableClientDatelineNormalization:       updatedSettings.EnableClientDatelineNormalization,
 		LocalResponseCacheEnabled:               updatedSettings.LocalResponseCacheEnabled,
 		AntigravityUserAgentVersion:             updatedSettings.AntigravityUserAgentVersion,
 		OpenAICodexUserAgent:                    updatedSettings.OpenAICodexUserAgent,
+		OpenAICodexClientVersion:                updatedSettings.OpenAICodexClientVersion,
+		OpenAICodexClientVersionSynced:          updatedSettings.OpenAICodexClientVersionSynced,
+		OpenAICodexVersionAutoSyncEnabled:       updatedSettings.OpenAICodexVersionAutoSyncEnabled,
+		GrokDefaultTextModel:                    updatedSettings.GrokDefaultTextModel,
+		GrokCrossClientModelMapEnabled:          updatedSettings.GrokCrossClientModelMapEnabled,
+		GrokDefaultBaseURLMode:                  updatedSettings.GrokDefaultBaseURLMode,
+		ClaudeCodeClientVersion:                 updatedSettings.ClaudeCodeClientVersion,
+		ClaudeCodeClientVersionSynced:           updatedSettings.ClaudeCodeClientVersionSynced,
+		ClaudeCodeVersionAutoSyncEnabled:        updatedSettings.ClaudeCodeVersionAutoSyncEnabled,
+		EnableClaudeOAuthSystemPromptInjection:  updatedSettings.EnableClaudeOAuthSystemPromptInjection,
+		ClaudeOAuthSystemPrompt:                 updatedSettings.ClaudeOAuthSystemPrompt,
+		ClaudeOAuthSystemPromptBlocks:           updatedSettings.ClaudeOAuthSystemPromptBlocks,
 		PaymentVisibleMethodAlipaySource:        updatedSettings.PaymentVisibleMethodAlipaySource,
 		PaymentVisibleMethodWxpaySource:         updatedSettings.PaymentVisibleMethodWxpaySource,
 		PaymentVisibleMethodAlipayEnabled:       updatedSettings.PaymentVisibleMethodAlipayEnabled,
 		PaymentVisibleMethodWxpayEnabled:        updatedSettings.PaymentVisibleMethodWxpayEnabled,
+		AccountSchedulingThresholds:             updatedSettings.AccountSchedulingThresholds,
 		OpenAIAdvancedSchedulerEnabled:          updatedSettings.OpenAIAdvancedSchedulerEnabled,
+		OpenAISchedulerSettings:                 updatedSettings.OpenAISchedulerSettings,
 		BalanceLowNotifyEnabled:                 updatedSettings.BalanceLowNotifyEnabled,
 		BalanceLowNotifyThreshold:               updatedSettings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:             updatedSettings.BalanceLowNotifyRechargeURL,
@@ -2199,11 +2409,16 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ChannelMonitorPublicEnabled:          updatedSettings.ChannelMonitorPublicEnabled,
 		ChannelMonitorDefaultIntervalSeconds: updatedSettings.ChannelMonitorDefaultIntervalSeconds,
 
-		AvailableChannelsEnabled:    updatedSettings.AvailableChannelsEnabled,
-		ModelSquareEnabled:          updatedSettings.ModelSquareEnabled,
-		SalesPricingVersion:         updatedSettings.SalesPricingVersion,
-		SalesPricingShadowStartedAt: updatedSettings.SalesPricingShadowStartedAt,
-		SalesPricingV2EnabledAt:     updatedSettings.SalesPricingV2EnabledAt,
+		AvailableChannelsEnabled:          updatedSettings.AvailableChannelsEnabled,
+		ModelSquareEnabled:                updatedSettings.ModelSquareEnabled,
+		OpenAIRemoteCompactionV2Enabled:   updatedSettings.OpenAIRemoteCompactionV2Enabled,
+		OpenAIAPIKeyHealthBreakerSettings: h.breakerSettingsForResponse(c.Request.Context()),
+		GroupUsageRollupEnabled:           updatedSettings.GroupUsageRollupEnabled,
+		SalesPricingResolverEnabled:       updatedSettings.SalesPricingResolverEnabled,
+		OpenAITeamLinkedResolverEnabled:   updatedSettings.OpenAITeamLinkedResolverEnabled,
+		SalesPricingVersion:               updatedSettings.SalesPricingVersion,
+		SalesPricingShadowStartedAt:       updatedSettings.SalesPricingShadowStartedAt,
+		SalesPricingV2EnabledAt:           updatedSettings.SalesPricingV2EnabledAt,
 
 		AffiliateEnabled: updatedSettings.AffiliateEnabled,
 
@@ -2269,6 +2484,7 @@ func (h *SettingHandler) auditSettingsUpdate(c *gin.Context, before *service.Sys
 		"role", role,
 		"changed", changed,
 		"sales_pricing_change_reason", strings.TrimSpace(req.SalesPricingChangeReason),
+		"openai_team_linked_change_reason", strings.TrimSpace(req.OpenAITeamLinkedChangeReason),
 	)
 }
 
@@ -2282,6 +2498,12 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if !equalStringSlice(before.RegistrationEmailSuffixWhitelist, after.RegistrationEmailSuffixWhitelist) {
 		changed = append(changed, "registration_email_suffix_whitelist")
+	}
+	if before.RegistrationDomainLimitEnabled != after.RegistrationDomainLimitEnabled {
+		changed = append(changed, "registration_domain_limit_enabled")
+	}
+	if before.RegistrationDomainLimitPerDomain != after.RegistrationDomainLimitPerDomain {
+		changed = append(changed, "registration_domain_limit_per_domain")
 	}
 	if before.PromoCodeEnabled != after.PromoCodeEnabled {
 		changed = append(changed, "promo_code_enabled")
@@ -2646,6 +2868,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.RewriteMessageCacheControl != after.RewriteMessageCacheControl {
 		changed = append(changed, "rewrite_message_cache_control")
 	}
+	if before.EnableClientDatelineNormalization != after.EnableClientDatelineNormalization {
+		changed = append(changed, "enable_client_dateline_normalization")
+	}
 	if before.LocalResponseCacheEnabled != after.LocalResponseCacheEnabled {
 		changed = append(changed, "local_response_cache_enabled")
 	}
@@ -2654,6 +2879,36 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.OpenAICodexUserAgent != after.OpenAICodexUserAgent {
 		changed = append(changed, "openai_codex_user_agent")
+	}
+	if before.OpenAICodexClientVersion != after.OpenAICodexClientVersion {
+		changed = append(changed, "openai_codex_client_version")
+	}
+	if before.GrokDefaultTextModel != after.GrokDefaultTextModel {
+		changed = append(changed, "grok_default_text_model")
+	}
+	if before.GrokCrossClientModelMapEnabled != after.GrokCrossClientModelMapEnabled {
+		changed = append(changed, "grok_cross_client_model_map_enabled")
+	}
+	if before.GrokDefaultBaseURLMode != after.GrokDefaultBaseURLMode {
+		changed = append(changed, "grok_default_base_url_mode")
+	}
+	if before.OpenAICodexVersionAutoSyncEnabled != after.OpenAICodexVersionAutoSyncEnabled {
+		changed = append(changed, "openai_codex_version_auto_sync_enabled")
+	}
+	if before.ClaudeCodeClientVersion != after.ClaudeCodeClientVersion {
+		changed = append(changed, "claude_code_client_version")
+	}
+	if before.ClaudeCodeVersionAutoSyncEnabled != after.ClaudeCodeVersionAutoSyncEnabled {
+		changed = append(changed, "claude_code_version_auto_sync_enabled")
+	}
+	if before.EnableClaudeOAuthSystemPromptInjection != after.EnableClaudeOAuthSystemPromptInjection {
+		changed = append(changed, "enable_claude_oauth_system_prompt_injection")
+	}
+	if before.ClaudeOAuthSystemPrompt != after.ClaudeOAuthSystemPrompt {
+		changed = append(changed, "claude_oauth_system_prompt")
+	}
+	if before.ClaudeOAuthSystemPromptBlocks != after.ClaudeOAuthSystemPromptBlocks {
+		changed = append(changed, "claude_oauth_system_prompt_blocks")
 	}
 	if before.PaymentVisibleMethodAlipaySource != after.PaymentVisibleMethodAlipaySource {
 		changed = append(changed, "payment_visible_method_alipay_source")
@@ -2706,6 +2961,18 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.ModelSquareEnabled != after.ModelSquareEnabled {
 		changed = append(changed, "model_square_enabled")
+	}
+	if before.OpenAIRemoteCompactionV2Enabled != after.OpenAIRemoteCompactionV2Enabled {
+		changed = append(changed, "openai_remote_compaction_v2_enabled")
+	}
+	if before.GroupUsageRollupEnabled != after.GroupUsageRollupEnabled {
+		changed = append(changed, "group_usage_rollup_enabled")
+	}
+	if before.SalesPricingResolverEnabled != after.SalesPricingResolverEnabled {
+		changed = append(changed, "sales_pricing_resolver_enabled")
+	}
+	if before.OpenAITeamLinkedResolverEnabled != after.OpenAITeamLinkedResolverEnabled {
+		changed = append(changed, "openai_team_linked_resolver_enabled")
 	}
 	if before.SalesPricingVersion != after.SalesPricingVersion {
 		changed = append(changed, "sales_pricing_version")

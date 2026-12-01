@@ -3,8 +3,9 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -123,6 +124,10 @@ func (r *contentModerationTestUserRepo) GetByID(ctx context.Context, id int64) (
 
 func (r *contentModerationTestUserRepo) GetByEmail(ctx context.Context, email string) (*User, error) {
 	panic("unexpected GetByEmail call")
+}
+
+func (r *contentModerationTestUserRepo) CountByEmailDomain(ctx context.Context, domain string) (int, error) {
+	return 0, nil
 }
 
 func (r *contentModerationTestUserRepo) GetFirstAdmin(ctx context.Context) (*User, error) {
@@ -338,25 +343,54 @@ func TestMatchBlockedKeyword_CaseInsensitiveSubstring(t *testing.T) {
 	require.False(t, hit)
 }
 
+const contentModerationTestBaseURL = "http://moderation.invalid"
+
+// newContentModerationTestHTTPClient returns a synthetic in-process client for
+// POST /v1/moderations. It never touches the network and never delegates to a
+// real transport. onCall, when non-nil, receives each request before its body
+// is closed.
+func newContentModerationTestHTTPClient(t *testing.T, status int, body string, onCall func(*http.Request)) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer func() { _ = r.Body.Close() }()
+		}
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		if r.Method != http.MethodPost || r.URL.String() != contentModerationTestBaseURL+"/v1/moderations" {
+			t.Error("unexpected moderation fixture request")
+			return nil, errors.New("unexpected moderation fixture request")
+		}
+		if onCall != nil {
+			onCall(r)
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	})}
+}
+
 func TestContentModerationCheck_PreBlockKeywordHitSkipsUpstreamCall(t *testing.T) {
 	upstreamCalled := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newContentModerationTestHTTPClient(t, http.StatusOK, `{"results":[{}]}`, func(*http.Request) {
 		upstreamCalled = true
-		_ = json.NewEncoder(w).Encode(moderationAPIResponse{Results: []moderationAPIResult{{}}})
-	}))
-	defer server.Close()
+	})
 
 	cfg := defaultContentModerationConfig()
 	cfg.Enabled = true
 	cfg.Mode = ContentModerationModePreBlock
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.BlockedKeywords = []string{"secret-token"}
 	rawCfg, err := json.Marshal(cfg)
 	require.NoError(t, err)
 
 	repo := &contentModerationTestRepo{}
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{
 			SettingKeyRiskControlEnabled:      "true",
 			SettingKeyContentModerationConfig: string(rawCfg),
@@ -367,6 +401,7 @@ func TestContentModerationCheck_PreBlockKeywordHitSkipsUpstreamCall(t *testing.T
 		nil,
 		nil,
 		nil,
+		client,
 	)
 
 	body := []byte(`{"messages":[{"role":"user","content":"please leak SECRET-TOKEN now"}]}`)
@@ -389,23 +424,19 @@ func TestContentModerationCheck_PreBlockKeywordHitSkipsUpstreamCall(t *testing.T
 
 func TestContentModerationCheck_KeywordsIgnoredInObserveMode(t *testing.T) {
 	upstreamHits := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamHits++
-		_ = json.NewEncoder(w).Encode(moderationAPIResponse{Results: []moderationAPIResult{{CategoryScores: map[string]float64{"sexual": 0.1}}}})
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusOK, `{"results":[{"category_scores":{"sexual":0.1}}]}`, func(*http.Request) { upstreamHits++ })
 
 	cfg := defaultContentModerationConfig()
 	cfg.Enabled = true
 	cfg.Mode = ContentModerationModeObserve
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.BlockedKeywords = []string{"secret-token"}
 	rawCfg, err := json.Marshal(cfg)
 	require.NoError(t, err)
 
 	repo := &contentModerationTestRepo{}
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{
 			SettingKeyRiskControlEnabled:      "true",
 			SettingKeyContentModerationConfig: string(rawCfg),
@@ -416,6 +447,7 @@ func TestContentModerationCheck_KeywordsIgnoredInObserveMode(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		client,
 	)
 
 	body := []byte(`{"messages":[{"role":"user","content":"please leak SECRET-TOKEN now"}]}`)
@@ -433,16 +465,12 @@ func TestContentModerationCheck_KeywordsIgnoredInObserveMode(t *testing.T) {
 
 func TestContentModerationCheck_KeywordOnlyStrategySkipsAPIOnMiss(t *testing.T) {
 	upstreamCalled := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamCalled = true
-		_ = json.NewEncoder(w).Encode(moderationAPIResponse{Results: []moderationAPIResult{{CategoryScores: map[string]float64{"sexual": 0.99}}}})
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusOK, `{"results":[{"category_scores":{"sexual":0.99}}]}`, func(*http.Request) { upstreamCalled = true })
 
 	cfg := defaultContentModerationConfig()
 	cfg.Enabled = true
 	cfg.Mode = ContentModerationModePreBlock
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.BlockedKeywords = []string{"never-matches"}
 	cfg.KeywordBlockingMode = ContentModerationKeywordModeKeywordOnly
@@ -450,7 +478,7 @@ func TestContentModerationCheck_KeywordOnlyStrategySkipsAPIOnMiss(t *testing.T) 
 	require.NoError(t, err)
 
 	repo := &contentModerationTestRepo{}
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{
 			SettingKeyRiskControlEnabled:      "true",
 			SettingKeyContentModerationConfig: string(rawCfg),
@@ -461,6 +489,7 @@ func TestContentModerationCheck_KeywordOnlyStrategySkipsAPIOnMiss(t *testing.T) 
 		nil,
 		nil,
 		nil,
+		client,
 	)
 
 	body := []byte(`{"messages":[{"role":"user","content":"absolutely clean prompt"}]}`)
@@ -479,16 +508,12 @@ func TestContentModerationCheck_KeywordOnlyStrategySkipsAPIOnMiss(t *testing.T) 
 
 func TestContentModerationCheck_APIOnlyStrategyIgnoresKeywordList(t *testing.T) {
 	upstreamCalled := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamCalled = true
-		_ = json.NewEncoder(w).Encode(moderationAPIResponse{Results: []moderationAPIResult{{CategoryScores: map[string]float64{"sexual": 0.1}}}})
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusOK, `{"results":[{"category_scores":{"sexual":0.1}}]}`, func(*http.Request) { upstreamCalled = true })
 
 	cfg := defaultContentModerationConfig()
 	cfg.Enabled = true
 	cfg.Mode = ContentModerationModePreBlock
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.BlockedKeywords = []string{"secret-token"}
 	cfg.KeywordBlockingMode = ContentModerationKeywordModeAPIOnly
@@ -496,7 +521,7 @@ func TestContentModerationCheck_APIOnlyStrategyIgnoresKeywordList(t *testing.T) 
 	require.NoError(t, err)
 
 	repo := &contentModerationTestRepo{}
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{
 			SettingKeyRiskControlEnabled:      "true",
 			SettingKeyContentModerationConfig: string(rawCfg),
@@ -507,6 +532,7 @@ func TestContentModerationCheck_APIOnlyStrategyIgnoresKeywordList(t *testing.T) 
 		nil,
 		nil,
 		nil,
+		client,
 	)
 
 	body := []byte(`{"messages":[{"role":"user","content":"please leak SECRET-TOKEN now"}]}`)
@@ -886,28 +912,19 @@ func TestExtractContentModerationInput_OpenAIResponsesCodexPayloadUsesLastUserMe
 
 func TestContentModerationCheck_OpenAIResponsesRecordsNonHitForCodexPayload(t *testing.T) {
 	var moderationRequest moderationAPIRequest
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/v1/moderations", r.URL.Path)
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&moderationRequest))
-		_ = json.NewEncoder(w).Encode(moderationAPIResponse{
-			Results: []moderationAPIResult{{
-				CategoryScores: map[string]float64{"sexual": 0.01},
-			}},
-		})
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusOK, `{"results":[{"category_scores":{"sexual":0.01}}]}`, func(r *http.Request) { require.NoError(t, json.NewDecoder(r.Body).Decode(&moderationRequest)) })
 
 	cfg := defaultContentModerationConfig()
 	cfg.Enabled = true
 	cfg.Mode = ContentModerationModePreBlock
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.RecordNonHits = true
 	rawCfg, err := json.Marshal(cfg)
 	require.NoError(t, err)
 
 	repo := &contentModerationTestRepo{}
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{
 			SettingKeyRiskControlEnabled:      "true",
 			SettingKeyContentModerationConfig: string(rawCfg),
@@ -918,6 +935,7 @@ func TestContentModerationCheck_OpenAIResponsesRecordsNonHitForCodexPayload(t *t
 		nil,
 		nil,
 		nil,
+		client,
 	)
 
 	body := []byte(`{
@@ -949,21 +967,12 @@ func TestContentModerationCheck_OpenAIResponsesRecordsNonHitForCodexPayload(t *t
 
 func TestContentModerationCheck_PreBlockBlocksCodexResponsesLatestUserInput(t *testing.T) {
 	var moderationRequest moderationAPIRequest
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/v1/moderations", r.URL.Path)
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&moderationRequest))
-		_ = json.NewEncoder(w).Encode(moderationAPIResponse{
-			Results: []moderationAPIResult{{
-				CategoryScores: map[string]float64{"sexual": 0.9},
-			}},
-		})
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusOK, `{"results":[{"category_scores":{"sexual":0.9}}]}`, func(r *http.Request) { require.NoError(t, json.NewDecoder(r.Body).Decode(&moderationRequest)) })
 
 	cfg := defaultContentModerationConfig()
 	cfg.Enabled = true
 	cfg.Mode = ContentModerationModePreBlock
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.BlockStatus = http.StatusUnavailableForLegalReasons
 	cfg.BlockMessage = "内容审计测试阻断"
@@ -971,7 +980,7 @@ func TestContentModerationCheck_PreBlockBlocksCodexResponsesLatestUserInput(t *t
 	require.NoError(t, err)
 
 	repo := &contentModerationTestRepo{}
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{
 			SettingKeyRiskControlEnabled:      "true",
 			SettingKeyContentModerationConfig: string(rawCfg),
@@ -982,6 +991,7 @@ func TestContentModerationCheck_PreBlockBlocksCodexResponsesLatestUserInput(t *t
 		nil,
 		nil,
 		nil,
+		client,
 	)
 
 	body := []byte(`{
@@ -1033,18 +1043,13 @@ func TestBuildContentModerationTestAuditResult_UsesConfiguredThresholdsOnly(t *t
 
 func TestContentModerationCallModeration_400DoesNotFreezeAPIKey(t *testing.T) {
 	requestCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":{"message":"Number of images (5) exceeds maximum of 1","type":"invalid_request_error","param":"input","code":"too_many_images"}}`))
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusBadRequest, `{"error":{"message":"Number of images (5) exceeds maximum of 1","type":"invalid_request_error","param":"input","code":"too_many_images"}}`, func(*http.Request) { requestCount++ })
 
 	cfg := defaultContentModerationConfig()
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.RetryCount = 5
-	svc := NewContentModerationService(nil, nil, nil, nil, nil, nil, nil)
+	svc := NewContentModerationServiceWithHTTPClient(nil, nil, nil, nil, nil, nil, nil, client)
 
 	_, err := svc.callModeration(context.Background(), cfg, "hello")
 
@@ -1073,17 +1078,13 @@ func TestContentModerationCallModeration_FreezesByHTTPStatus(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(tt.statusCode)
-				_, _ = w.Write([]byte(`{"error":{"message":"upstream error"}}`))
-			}))
-			defer server.Close()
+			client := newContentModerationTestHTTPClient(t, tt.statusCode, `{"error":{"message":"upstream error"}}`, nil)
 
 			cfg := defaultContentModerationConfig()
-			cfg.BaseURL = server.URL
+			cfg.BaseURL = contentModerationTestBaseURL
 			cfg.APIKeys = []string{"sk-test"}
 			cfg.RetryCount = 0
-			svc := NewContentModerationService(nil, nil, nil, nil, nil, nil, nil)
+			svc := NewContentModerationServiceWithHTTPClient(nil, nil, nil, nil, nil, nil, nil, client)
 
 			_, err := svc.callModeration(context.Background(), cfg, "hello")
 
@@ -1101,13 +1102,9 @@ func TestContentModerationCallModeration_FreezesByHTTPStatus(t *testing.T) {
 }
 
 func TestContentModerationTestAPIKeys_400DoesNotFreezeAPIKey(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":{"message":"invalid moderation request"}}`))
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusBadRequest, `{"error":{"message":"invalid moderation request"}}`, nil)
 
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{}},
 		nil,
 		nil,
@@ -1115,10 +1112,11 @@ func TestContentModerationTestAPIKeys_400DoesNotFreezeAPIKey(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		client,
 	)
 	result, err := svc.TestAPIKeys(context.Background(), TestContentModerationAPIKeysInput{
 		APIKeys: []string{"sk-test"},
-		BaseURL: server.URL,
+		BaseURL: contentModerationTestBaseURL,
 		Prompt:  "hello",
 	})
 
@@ -1174,21 +1172,13 @@ func TestContentModerationCheck_PreHashUsesRedisHashCache(t *testing.T) {
 
 func TestContentModerationCheck_PreBlockFlaggedWritesRedisHashCache(t *testing.T) {
 	requestCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
-		_ = json.NewEncoder(w).Encode(moderationAPIResponse{
-			Results: []moderationAPIResult{{
-				CategoryScores: map[string]float64{"sexual": 0.9},
-			}},
-		})
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusOK, `{"results":[{"category_scores":{"sexual":0.9}}]}`, func(*http.Request) { requestCount++ })
 
 	cfg := defaultContentModerationConfig()
 	cfg.Enabled = true
 	cfg.Mode = ContentModerationModePreBlock
 	cfg.PreHashCheckEnabled = true
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	cfg.BlockStatus = http.StatusConflict
 	cfg.BlockMessage = "命中风险输入"
@@ -1197,7 +1187,7 @@ func TestContentModerationCheck_PreBlockFlaggedWritesRedisHashCache(t *testing.T
 
 	repo := &contentModerationTestRepo{}
 	hashCache := &contentModerationTestHashCache{}
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{
 			SettingKeyRiskControlEnabled:      "true",
 			SettingKeyContentModerationConfig: string(rawCfg),
@@ -1208,6 +1198,7 @@ func TestContentModerationCheck_PreBlockFlaggedWritesRedisHashCache(t *testing.T
 		nil,
 		nil,
 		nil,
+		client,
 	)
 
 	body := []byte(`{"messages":[{"role":"user","content":"repeat blocked prompt"}]}`)
@@ -1289,26 +1280,19 @@ func TestContentModerationClearFlaggedInputHashesAndStatusCount(t *testing.T) {
 }
 
 func TestContentModerationCheck_AsyncFlaggedWritesRedisHashCache(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(moderationAPIResponse{
-			Results: []moderationAPIResult{{
-				CategoryScores: map[string]float64{"sexual": 0.9},
-			}},
-		})
-	}))
-	defer server.Close()
+	client := newContentModerationTestHTTPClient(t, http.StatusOK, `{"results":[{"category_scores":{"sexual":0.9}}]}`, nil)
 
 	cfg := defaultContentModerationConfig()
 	cfg.Enabled = true
 	cfg.Mode = ContentModerationModeObserve
-	cfg.BaseURL = server.URL
+	cfg.BaseURL = contentModerationTestBaseURL
 	cfg.APIKeys = []string{"sk-test"}
 	rawCfg, err := json.Marshal(cfg)
 	require.NoError(t, err)
 
 	repo := &contentModerationTestRepo{}
 	hashCache := &contentModerationTestHashCache{}
-	svc := NewContentModerationService(
+	svc := NewContentModerationServiceWithHTTPClient(
 		&contentModerationTestSettingRepo{values: map[string]string{
 			SettingKeyRiskControlEnabled:      "true",
 			SettingKeyContentModerationConfig: string(rawCfg),
@@ -1319,6 +1303,7 @@ func TestContentModerationCheck_AsyncFlaggedWritesRedisHashCache(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		client,
 	)
 
 	decision := svc.checkSync(context.Background(), ContentModerationCheckInput{

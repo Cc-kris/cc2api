@@ -26,6 +26,81 @@
         <p class="input-hint">{{ t('admin.accounts.notesHint') }}</p>
       </div>
 
+      <div
+        v-if="account.platform === 'openai' && teamWorkspaceStatus?.active"
+        class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm dark:border-amber-800 dark:bg-amber-900/20"
+      >
+        <div class="flex items-center justify-between gap-3">
+          <p class="font-medium text-amber-800 dark:text-amber-200">{{ t('admin.accounts.teamWorkspace.title') }}</p>
+          <button
+            type="button"
+            :disabled="teamWorkspaceStatusLoading"
+            class="text-xs font-medium text-amber-800 underline disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-200"
+            @click="loadTeamWorkspaceStatus"
+          >
+            {{ teamWorkspaceStatusLoading ? t('admin.accounts.teamWorkspace.refreshing') : t('admin.accounts.teamWorkspace.refresh') }}
+          </button>
+        </div>
+        <p class="mt-2 text-xs text-amber-700 dark:text-amber-300">
+          {{ t('admin.accounts.teamWorkspace.affected', {
+            teamId: teamWorkspaceStatus.team_id,
+            accountIds: teamWorkspaceStatus.affected_account_ids?.join('、') || t('admin.accounts.teamWorkspace.none')
+          }) }}
+        </p>
+        <p v-if="teamWorkspaceStatus.block_until" class="mt-1 text-xs text-amber-700 dark:text-amber-300">
+          {{ t('admin.accounts.teamWorkspace.probeAt', { time: formatDateTime(teamWorkspaceStatus.block_until) }) }}
+        </p>
+        <p class="mt-1 text-xs text-amber-700 dark:text-amber-300">{{ t('admin.accounts.teamWorkspace.recoveryHint') }}</p>
+      </div>
+
+      <div
+        v-if="account?.platform === 'openai' && account?.type === 'oauth'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <label class="input-label">{{ t('admin.accounts.openai.codexIdentityMode') }}</label>
+        <p class="input-hint">{{ t('admin.accounts.openai.codexIdentityModeDesc') }}</p>
+        <Select
+          v-model="codexIdentityMode"
+          :options="codexIdentityModeOptions"
+          data-testid="codex-identity-mode-select"
+        />
+      </div>
+
+      <div
+        v-if="account.platform === 'openai' && teamWorkspaceStatusError"
+        class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm dark:border-red-800 dark:bg-red-900/20"
+      >
+        <div class="flex items-center justify-between gap-3">
+          <p class="text-red-700 dark:text-red-300">{{ t('admin.accounts.teamWorkspace.loadFailed') }}</p>
+          <button
+            type="button"
+            :disabled="teamWorkspaceStatusLoading"
+            class="text-xs font-medium text-red-700 underline disabled:cursor-not-allowed disabled:opacity-60 dark:text-red-300"
+            @click="loadTeamWorkspaceStatus"
+          >
+            {{ t('admin.accounts.teamWorkspace.retry') }}
+          </button>
+        </div>
+      </div>
+
+      <GrokModelDiagnosticsPanel
+        v-if="show && account.platform === 'grok' && account.id > 0"
+        ref="grokDiagnosticsPanelRef"
+        :account-id="account.id"
+      />
+
+      <GrokModelRestrictionEditor
+        v-if="show && account.platform === 'grok' && ['apikey', 'oauth', 'setup-token'].includes(account.type)"
+        :key="`${account.id}-${account.type}`"
+        v-model:mode="modelRestrictionMode"
+        v-model:allowed="allowedModels"
+        v-model:rows="modelMappings"
+        :account-id="account.id"
+        :request-version="grokMappingRequestVersion"
+        :presets="presetMappings"
+        @synced="handleGrokWhitelistSynced"
+      />
+
       <!-- API Key fields (only for apikey type) -->
       <div v-if="account.type === 'apikey'" class="space-y-4">
         <div>
@@ -69,7 +144,7 @@
               account.platform === 'openai'
                 ? 'sk-proj-...'
                 : account.platform === 'gemini'
-                  ? 'AIza...'
+                  ? 'AQ.Ab...'
                   : account.platform === 'antigravity'
                     ? 'sk-...'
                     : account.platform === 'grok'
@@ -80,6 +155,20 @@
             "
           />
           <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
+        </div>
+
+        <div v-if="isDomesticOpenAICompatiblePlatform(account.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
+          <label class="input-label">协议模式</label>
+          <select v-model="apiProtocol" class="input">
+            <option value="adaptive">自适应（推荐）</option>
+            <option value="chat_completions">Chat Completions</option>
+            <option value="anthropic">Anthropic Messages</option>
+            <option value="responses">Responses</option>
+          </select>
+          <p class="input-hint">固定 Anthropic 使用对应 Messages 地址；DeepSeek Responses 使用对应地址；Kimi/智谱 Responses 经 Chat 地址受控桥接。</p>
+          <input v-model.trim="apiBaseUrls.chat_completions" type="url" class="input" placeholder="Chat Completions endpoint base URL" />
+          <input v-model.trim="apiBaseUrls.anthropic" type="url" class="input" placeholder="Anthropic Messages endpoint base URL" />
+          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" placeholder="Responses endpoint base URL（仅 DeepSeek 原生使用）" />
         </div>
 
         <div v-if="account.platform === 'seedace'" class="rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
@@ -107,7 +196,7 @@
         </div>
 
         <!-- Model Restriction Section (不适用于 Antigravity) -->
-        <div v-if="account.platform !== 'antigravity'" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div v-if="account.platform !== 'antigravity' && account.platform !== 'grok'" class="border-t border-gray-200 pt-4 dark:border-dark-600">
           <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
 
           <div
@@ -336,6 +425,13 @@
           </div>
           <div v-if="poolModeEnabled" class="mt-3 space-y-3">
             <div>
+              <label class="input-label">
+                {{ t('admin.accounts.poolModeRetryStatusCodes') }}
+                <input v-model="poolModeRetryStatusCodesInput" type="text" class="input mt-1"
+                  :aria-invalid="poolModeRetryStatusCodesInvalid" :placeholder="DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ')" />
+              </label>
+              <p v-if="poolModeRetryStatusCodesInvalid" role="alert" class="mt-1 text-xs text-red-600 dark:text-red-400">{{ t('admin.accounts.poolModeRetryStatusCodesInvalid') }}</p>
+              <p class="input-hint">{{ t('admin.accounts.poolModeRetryStatusCodesHint', { default: DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ') }) }}</p>
               <label class="input-label">{{ t('admin.accounts.poolModeRetryCount') }}</label>
               <input
                 v-model.number="poolModeRetryCount"
@@ -476,6 +572,37 @@
         </div>
       </div>
 
+      <fieldset
+        v-if="account.platform === 'grok' && account.type === 'oauth'"
+        class="border-t border-gray-200 pt-3 dark:border-dark-600"
+        :disabled="!grokMediaState || grokMediaLoading || submitting"
+        :aria-describedby="`${grokMediaFieldID}-hint ${grokMediaFieldID}-status`"
+        data-testid="grok-media-eligibility-card"
+      >
+        <legend class="input-label mb-0">{{ t('admin.accounts.grokMediaEligibility.title') }}</legend>
+        <p :id="`${grokMediaFieldID}-hint`" class="mb-2 text-sm text-gray-600 dark:text-gray-300">
+          {{ t('admin.accounts.grokMediaEligibility.hint') }}
+        </p>
+        <div class="flex flex-wrap gap-x-4">
+          <label v-for="mode in grokMediaModes" :key="mode" class="inline-flex min-h-12 items-center gap-2 text-sm">
+            <input v-model="grokMediaMode" type="radio" :name="grokMediaFieldID" :value="mode" />
+            {{ t(`admin.accounts.grokMediaEligibility.${mode}`) }}
+          </label>
+        </div>
+        <div :id="`${grokMediaFieldID}-status`" role="status" class="mt-1 text-sm text-gray-600 dark:text-gray-300">
+          <p v-if="grokMediaLoading">{{ t('admin.accounts.grokMediaEligibility.loading') }}</p>
+          <p v-else-if="grokMediaState" data-testid="grok-media-eligibility-status">
+            {{ t('admin.accounts.grokMediaEligibility.current') }}
+            {{ t(`admin.accounts.grokMediaEligibility.${grokMediaState.eligible ? 'eligible' : 'ineligible'}`) }}
+            · {{ t(`admin.accounts.grokMediaEligibility.reasons.${grokMediaState.reason}`, grokMediaState.reason) }}
+          </p>
+          <p v-if="grokMediaMode === 'enabled'" class="mt-1 text-amber-800 dark:text-amber-300">
+            {{ t('admin.accounts.grokMediaEligibility.forceEnableWarning') }}
+          </p>
+        </div>
+        <p v-if="grokMediaError" role="alert" class="mt-1 text-sm text-red-700 dark:text-red-300">{{ grokMediaError }}</p>
+      </fieldset>
+
       <div
         v-if="account.platform === 'grok' && account.type === 'oauth'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -510,6 +637,7 @@
             type="text"
             class="input"
             data-testid="grok-custom-base-url-input"
+            :aria-label="t('admin.accounts.grokCustomBaseUrl.title')"
             :placeholder="t('admin.accounts.grokCustomBaseUrl.placeholder')"
           />
           <GrokBaseUrlPresets @select="grokOAuthBaseUrl = $event" />
@@ -549,7 +677,7 @@
 
       <!-- OAuth/Setup Token Model Mapping (OAuth/SetupToken 类型没有 apikey 容器，需要独立的模型映射区域) -->
       <div
-        v-if="account.platform !== 'antigravity' && (account.type === 'oauth' || account.type === 'setup-token')"
+        v-if="account.platform !== 'antigravity' && account.platform !== 'grok' && (account.type === 'oauth' || account.type === 'setup-token')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
@@ -1128,6 +1256,13 @@
           </div>
           <div v-if="poolModeEnabled" class="mt-3 space-y-3">
             <div>
+              <label class="input-label">
+                {{ t('admin.accounts.poolModeRetryStatusCodes') }}
+                <input v-model="poolModeRetryStatusCodesInput" type="text" class="input mt-1"
+                  :aria-invalid="poolModeRetryStatusCodesInvalid" :placeholder="DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ')" />
+              </label>
+              <p v-if="poolModeRetryStatusCodesInvalid" role="alert" class="mt-1 text-xs text-red-600 dark:text-red-400">{{ t('admin.accounts.poolModeRetryStatusCodesInvalid') }}</p>
+              <p class="input-hint">{{ t('admin.accounts.poolModeRetryStatusCodesHint', { default: DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ') }) }}</p>
               <label class="input-label">{{ t('admin.accounts.poolModeRetryCount') }}</label>
               <input
                 v-model.number="poolModeRetryCount"
@@ -1148,6 +1283,21 @@
             </div>
           </div>
         </div>
+      </div>
+
+      <div
+        v-if="account.platform === 'antigravity' && account.type === 'oauth'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <label class="input-label">{{ t('admin.accounts.antigravityProjectIdLabel') }}</label>
+        <input
+          v-model="antigravityProjectId"
+          data-testid="antigravity-project-id-input"
+          type="text"
+          class="input font-mono"
+          :placeholder="t('admin.accounts.antigravityProjectIdPlaceholder')"
+        />
+        <p class="input-hint">{{ t('admin.accounts.antigravityProjectIdHint') }}</p>
       </div>
 
       <!-- Antigravity model restriction (applies to all antigravity types) -->
@@ -1348,6 +1498,14 @@
 
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
+                  <label class="input-label">
+                    {{ t('admin.accounts.tempUnschedulable.scope') }}
+                    <select v-model="rule.scope" class="input mt-1" :aria-label="t('admin.accounts.tempUnschedulable.scope')">
+                      <option value="account">{{ t('admin.accounts.tempUnschedulable.scopeAccount') }}</option>
+                      <option value="model">{{ t('admin.accounts.tempUnschedulable.scopeModel') }}</option>
+                    </select>
+                  </label>
+                  <p class="input-hint">{{ t('admin.accounts.tempUnschedulable.scopeHint') }}</p>
                   <label class="input-label">{{ t('admin.accounts.tempUnschedulable.errorCode') }}</label>
                   <input
                     v-model.number="rule.error_code"
@@ -1448,6 +1606,12 @@
         </div>
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
       </div>
+
+      <UpstreamRequestIdHeaderField
+        v-model="upstreamRequestIdHeader"
+        :platform="account.platform"
+        :type="account.type"
+      />
 
       <div class="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <div>
@@ -1617,7 +1781,7 @@
 
       <!-- Anthropic API Key 自动透传开关 -->
       <div
-        v-if="account?.platform === 'anthropic' && account?.type === 'apikey'"
+        v-if="(account?.platform === 'anthropic' || account?.platform === 'openai') && account?.type === 'apikey'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -1645,25 +1809,7 @@
         </div>
       </div>
 
-      <!-- Anthropic API Key: Web Search Emulation (hidden when global disabled) -->
-      <div
-        v-if="account?.platform === 'anthropic' && account?.type === 'apikey' && webSearchGlobalEnabled"
-        class="border-t border-gray-200 pt-4 dark:border-dark-600"
-      >
-        <div class="flex items-center justify-between">
-          <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.anthropic.webSearchEmulation') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.anthropic.webSearchEmulationDesc') }}
-            </p>
-          </div>
-          <select v-model="webSearchEmulationMode" class="input w-24 text-sm">
-            <option value="default">{{ t('admin.accounts.anthropic.webSearchDefault') }}</option>
-            <option value="enabled">{{ t('admin.accounts.anthropic.webSearchEnabled') }}</option>
-            <option value="disabled">{{ t('admin.accounts.anthropic.webSearchDisabled') }}</option>
-          </select>
-        </div>
-      </div>
+      <WebSearchEmulationField v-if="showWebSearchEmulation" v-model="webSearchEmulationMode" />
 
       <!-- 配额控制 (Anthropic apikey/bedrock: 配额限制 + 亲和) -->
       <div
@@ -2393,11 +2539,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import WebSearchEmulationField from './WebSearchEmulationField.vue'
+import { readAccountWebSearchEmulation, supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
+import type { GrokMediaEligibilityMode, GrokMediaEligibilityState } from '@/api/admin/accounts'
 import { useQuotaNotifyState } from '@/composables/useQuotaNotifyState'
 import type { Account, Proxy, AdminGroup, CheckMixedChannelResponse, OpenAICompactMode, OpenAIResponsesMode, OpenAIStructuredOutputMode } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -2406,18 +2555,24 @@ import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
+import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import { applyUpstreamRequestIdHeader, isValidUpstreamRequestIdHeader, readUpstreamRequestIdHeader } from '@/utils/upstreamRequestIdHeader'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
+import GrokModelRestrictionEditor from '@/components/account/GrokModelRestrictionEditor.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import AccountUpstreamMultiplierHistory from '@/components/account/AccountUpstreamMultiplierHistory.vue'
 import {
+  applyAntigravityProjectID,
   applyHeaderOverride,
   applyInterceptWarmup,
   isCustomGrokBaseUrl,
   isHeaderOverrideCapable,
+  isValidGrokUpstreamBaseUrl,
   splitHeaderOverridesObject,
   validateHeaderOverrideRows,
   type HeaderOverrideRow
@@ -2478,6 +2633,7 @@ interface ModelMapping {
 }
 
 interface TempUnschedRuleForm {
+  scope?: 'account' | 'model'
   error_code: number | null
   keywords: string
   duration_minutes: number | null
@@ -2487,7 +2643,21 @@ interface TempUnschedRuleForm {
 // State
 const submitting = ref(false)
 const fetchingUpstreamModels = ref(false)
+interface TeamWorkspaceBlockStatus {
+  active: boolean
+  team_id?: string
+  state?: string
+  block_until?: string
+  affected_account_ids?: number[]
+}
+const teamWorkspaceStatus = ref<TeamWorkspaceBlockStatus | null>(null)
+const teamWorkspaceStatusLoading = ref(false)
+const teamWorkspaceStatusError = ref(false)
 const editBaseUrl = ref('https://api.anthropic.com')
+const apiProtocol = ref<'adaptive' | 'chat_completions' | 'anthropic' | 'responses'>('adaptive')
+const apiBaseUrls = reactive({ chat_completions: '', anthropic: '', responses: '' })
+const isDomesticOpenAICompatiblePlatform = (platform: string): boolean =>
+  platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek'
 const editApiKey = ref('')
 // Bedrock credentials
 const editBedrockAccessKeyId = ref('')
@@ -2506,11 +2676,57 @@ const isBedrockAPIKeyMode = computed(() =>
 const modelMappings = ref<ModelMapping[]>([])
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
+const grokDiagnosticsPanelRef = ref<InstanceType<typeof GrokModelDiagnosticsPanel> | null>(null)
+const handleGrokWhitelistSynced = (payload: { accountId: number; result: unknown }) => {
+  grokDiagnosticsPanelRef.value?.applyExternalSync(payload.accountId, payload.result)
+}
+const grokMappingRequestVersion = ref(0)
+let grokMappingBaseline = ''
+let grokMappingUpdatedAt = NaN
+const grokMappingSignature = () => JSON.stringify([modelRestrictionMode.value, allowedModels.value, modelMappings.value])
 const allowedModels = ref<string[]>([])
-const DEFAULT_POOL_MODE_RETRY_COUNT = 3
+const DEFAULT_POOL_MODE_RETRY_COUNT = 2
 const MAX_POOL_MODE_RETRY_COUNT = 10
+const DEFAULT_POOL_MODE_RETRY_STATUS_CODES = [400, 401, 403, 429, 502, 503, 504, 529]
 const poolModeEnabled = ref(false)
 const poolModeRetryCount = ref(DEFAULT_POOL_MODE_RETRY_COUNT)
+const poolModeRetryStatusCodesInput = ref('')
+const poolModeRetryStatusCodesInvalid = computed(() => poolModeEnabled.value && poolModeRetryStatusCodesInput.value.trim() !== '[]' &&
+  poolModeRetryStatusCodesInput.value.split(/[,\s]+/).filter(Boolean).some(token =>
+    !/^\d{3}$/.test(token) || Number(token) < 100 || Number(token) > 599))
+
+function parsePoolModeRetryStatusCodes(input: string): number[] {
+  if (!input || !input.trim()) return []
+  const seen = new Set<number>()
+  const out: number[] = []
+  for (const token of input.split(/[,\s]+/)) {
+    const trimmed = token.trim()
+    if (!trimmed) continue
+    const n = Number(trimmed)
+    if (!Number.isFinite(n) || !Number.isInteger(n)) continue
+    if (n < 100 || n > 599) continue
+    if (seen.has(n)) continue
+    seen.add(n)
+    out.push(n)
+  }
+  return out.sort((a, b) => a - b)
+}
+
+function formatPoolModeRetryStatusCodes(value: unknown): string {
+  if (!Array.isArray(value)) return ''
+  if (value.length === 0) return '[]'
+  const out: number[] = []
+  const seen = new Set<number>()
+  for (const v of value) {
+    const n = typeof v === 'string' ? Number(v.trim()) : Number(v)
+    if (!Number.isFinite(n) || !Number.isInteger(n)) continue
+    if (n < 100 || n > 599) continue
+    if (seen.has(n)) continue
+    seen.add(n)
+    out.push(n)
+  }
+  return out.sort((a, b) => a - b).join(', ')
+}
 const customErrorCodesEnabled = ref(false)
 const selectedErrorCodes = ref<number[]>([])
 const customErrorCodeInput = ref<number | null>(null)
@@ -2523,10 +2739,18 @@ const GROK_CLIENT_TOOL_CACHE_EXTRA_KEY = 'grok_client_tool_cache_enabled'
 const grokOAuthCustomBaseUrlEnabled = ref(false)
 const grokOAuthBaseUrl = ref('')
 const grokClientToolCacheEnabled = ref(true)
+const grokMediaFieldID = useId()
+const grokMediaModes = ['auto', 'enabled', 'disabled'] as const
+const grokMediaMode = ref<GrokMediaEligibilityMode>('auto')
+const grokMediaState = ref<GrokMediaEligibilityState | null>(null)
+const grokMediaLoading = ref(false)
+const grokMediaError = ref('')
+let grokMediaVersion = 0
 const interceptWarmupRequests = ref(false)
 const autoPauseOnExpired = ref(false)
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 const allowOverages = ref(false) // For antigravity accounts: enable AI Credits overages
+const antigravityProjectId = ref('')
 const antigravityModelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const antigravityWhitelistModels = ref<string[]>([])
 const antigravityModelMappings = ref<ModelMapping[]>([])
@@ -2555,6 +2779,8 @@ const maxSessions = ref<number | null>(null)
 const sessionIdleTimeout = ref<number | null>(null)
 const rpmLimitEnabled = ref(false)
 const baseRpm = ref<number | null>(null)
+// V03-R11：账号 extra.upstream_request_id_header，留空表示默认读 x-request-id
+const upstreamRequestIdHeader = ref('')
 const rpmStrategy = ref<'tiered' | 'sticky_exempt'>('tiered')
 const rpmStickyBuffer = ref<number | null>(null)
 const userMsgQueueMode = ref('')
@@ -2580,10 +2806,13 @@ const openAIStructuredOutputMode = ref<OpenAIStructuredOutputMode>('native')
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
+const codexIdentityMode = ref<'disabled' | 'device' | 'session' | 'full'>('disabled')
 const anthropicPassthroughEnabled = ref(false)
 const seedaceUrlRelayEnabled = ref(true)
-const webSearchEmulationMode = ref('default')
+const webSearchEmulationMode = ref<WebSearchEmulationMode>('default')
 const webSearchGlobalEnabled = ref(false)
+const showWebSearchEmulation = computed(() => webSearchGlobalEnabled.value &&
+  supportsAccountWebSearchEmulation(props.account?.platform, props.account?.type))
 const {
   globalEnabled: quotaNotifyGlobalEnabled,
   state: quotaNotifyState,
@@ -2612,6 +2841,12 @@ const openAIWSModeOptions = computed(() => [
   { value: OPENAI_WS_MODE_OFF, label: t('admin.accounts.openai.wsModeOff') },
   { value: OPENAI_WS_MODE_CTX_POOL, label: t('admin.accounts.openai.wsModeCtxPool') },
   { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') }
+])
+const codexIdentityModeOptions = computed(() => [
+  { value: 'disabled', label: t('admin.accounts.openai.codexIdentityModeDisabled') },
+  { value: 'device', label: t('admin.accounts.openai.codexIdentityModeDevice') },
+  { value: 'session', label: t('admin.accounts.openai.codexIdentityModeSession') },
+  { value: 'full', label: t('admin.accounts.openai.codexIdentityModeFull') }
 ])
 const openaiResponsesWebSocketV2Mode = computed({
   get: () => {
@@ -2807,10 +3042,19 @@ const removeUpstreamPrepaidFromExtra = (extra: Record<string, unknown>) => {
   delete extra.upstream_prepaid_amount
 }
 
-const loadModelRestrictionFromMapping = (rawMapping?: Record<string, unknown>) => {
+const loadModelRestrictionFromMapping = (rawMapping?: Record<string, unknown>, platform?: Account['platform']) => {
   const parsed = splitModelMappingObject(rawMapping)
   allowedModels.value = parsed.allowedModels
   modelMappings.value = parsed.modelMappings
+  if (platform === 'grok' && parsed.modelMappings.length > 0) {
+    // Adding upstream models in mapping mode creates identity rows alongside aliases.
+    modelMappings.value = [
+      ...parsed.modelMappings,
+      ...parsed.allowedModels.map(model => ({ from: model, to: model })),
+    ]
+    modelRestrictionMode.value = 'mapping'
+    return
+  }
   modelRestrictionMode.value =
     parsed.modelMappings.length > 0 && parsed.allowedModels.length === 0
       ? 'mapping'
@@ -2832,6 +3076,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.name = newAccount.name
   form.notes = newAccount.notes || ''
   form.proxy_id = newAccount.proxy_id
+  upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(newAccount.extra)
   form.concurrency = newAccount.concurrency
   form.load_factor = newAccount.load_factor ?? null
   form.priority = newAccount.priority
@@ -2851,6 +3096,12 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   editVertexProjectId.value = ''
   editVertexClientEmail.value = ''
   editVertexLocation.value = 'us-central1'
+  antigravityProjectId.value =
+    newAccount.platform === 'antigravity' &&
+    newAccount.type === 'oauth' &&
+    typeof credentials?.antigravity_project_id === 'string'
+      ? credentials.antigravity_project_id.trim()
+      : ''
 
   // Load mixed scheduling setting (only for antigravity accounts)
   mixedScheduling.value = false
@@ -2892,6 +3143,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyEnabled.value = false
+  codexIdentityMode.value = 'disabled'
   anthropicPassthroughEnabled.value = false
   seedaceUrlRelayEnabled.value = extra?.url_relay_enabled !== false
   webSearchEmulationMode.value = 'default'
@@ -2916,6 +3168,10 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     })
     if (newAccount.type === 'oauth') {
       codexCLIOnlyEnabled.value = extra?.codex_cli_only === true
+      const identityMode = extra?.codex_identity_mode
+      codexIdentityMode.value = identityMode === 'device' || identityMode === 'session' || identityMode === 'full'
+        ? identityMode
+        : 'disabled'
     }
     const credentials = newAccount.credentials as Record<string, unknown> | undefined
     const compactMappings = credentials?.compact_model_mapping as Record<string, string> | undefined
@@ -2925,15 +3181,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   }
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
     anthropicPassthroughEnabled.value = extra?.anthropic_passthrough === true
-    // 三态：string "default"/"enabled"/"disabled"，向后兼容旧 bool
-    const wsVal = extra?.web_search_emulation
-    if (wsVal === 'enabled' || wsVal === 'disabled') {
-      webSearchEmulationMode.value = wsVal
-    } else if (wsVal === true) {
-      webSearchEmulationMode.value = 'enabled'
-    } else {
-      webSearchEmulationMode.value = 'default'
-    }
+  }
+  if (supportsAccountWebSearchEmulation(newAccount.platform, newAccount.type)) {
+    webSearchEmulationMode.value = readAccountWebSearchEmulation(extra?.web_search_emulation)
   }
 
   // Load quota limit for apikey/bedrock accounts (bedrock quota is also loaded in its own branch above)
@@ -3015,15 +3265,21 @@ const syncFormFromAccount = (newAccount: Account | null) => {
             ? 'https://ai.silkroadai.io/v1'
           : 'https://api.anthropic.com'
     editBaseUrl.value = (credentials.base_url as string) || platformDefaultUrl
+    apiProtocol.value = (credentials.api_protocol as typeof apiProtocol.value) || 'adaptive'
+    const configuredBaseURLs = (credentials.api_base_urls as Record<string, unknown>) || {}
+    apiBaseUrls.chat_completions = String(configuredBaseURLs.chat_completions || editBaseUrl.value)
+    apiBaseUrls.anthropic = String(configuredBaseURLs.anthropic || editBaseUrl.value)
+    apiBaseUrls.responses = String(configuredBaseURLs.responses || '')
 
     // Load model mappings and detect mode
-    loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined)
+    loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined, newAccount.platform)
 
     // Load pool mode
     poolModeEnabled.value = credentials.pool_mode === true
     poolModeRetryCount.value = normalizePoolModeRetryCount(
       Number(credentials.pool_mode_retry_count ?? DEFAULT_POOL_MODE_RETRY_COUNT)
     )
+    poolModeRetryStatusCodesInput.value = formatPoolModeRetryStatusCodes(credentials.pool_mode_retry_status_codes)
 
     // Load custom error codes
     customErrorCodesEnabled.value = credentials.custom_error_codes_enabled === true
@@ -3052,6 +3308,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     poolModeEnabled.value = bedrockCreds.pool_mode === true
     const retryCount = bedrockCreds.pool_mode_retry_count
     poolModeRetryCount.value = (typeof retryCount === 'number' && retryCount >= 0) ? retryCount : DEFAULT_POOL_MODE_RETRY_COUNT
+    poolModeRetryStatusCodesInput.value = formatPoolModeRetryStatusCodes(bedrockCreds.pool_mode_retry_status_codes)
 
     // Load quota limits for bedrock
     editQuotaLimit.value = typeof bedrockExtra.quota_limit === 'number' ? bedrockExtra.quota_limit : null
@@ -3087,7 +3344,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     // Load model mappings for OAuth/SetupToken accounts
     if (newAccount.platform !== 'antigravity' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token') && newAccount.credentials) {
       const oauthCredentials = newAccount.credentials as Record<string, unknown>
-      loadModelRestrictionFromMapping(oauthCredentials.model_mapping as Record<string, unknown> | undefined)
+      loadModelRestrictionFromMapping(oauthCredentials.model_mapping as Record<string, unknown> | undefined, newAccount.platform)
     } else {
       modelRestrictionMode.value = 'whitelist'
       modelMappings.value = []
@@ -3095,6 +3352,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     }
     poolModeEnabled.value = false
     poolModeRetryCount.value = DEFAULT_POOL_MODE_RETRY_COUNT
+    poolModeRetryStatusCodesInput.value = ''
     customErrorCodesEnabled.value = false
     selectedErrorCodes.value = []
   }
@@ -3110,6 +3368,40 @@ async function loadTLSProfiles() {
   }
 }
 
+const currentGrokMediaView = (accountID: number, version: number) =>
+  props.show && props.account?.id === accountID && grokMediaVersion === version
+
+async function loadGrokMediaState(accountID: number, version: number) {
+  grokMediaLoading.value = true
+  try {
+    const state = await adminAPI.accounts.getGrokMediaEligibility(accountID)
+    if (!currentGrokMediaView(accountID, version) || state.account_id !== accountID) return
+    grokMediaState.value = state
+    grokMediaMode.value = state.mode
+    return state
+  } catch {
+    if (currentGrokMediaView(accountID, version)) {
+      grokMediaState.value = null
+      grokMediaError.value = t('admin.accounts.grokMediaEligibility.loadFailed')
+    }
+  } finally {
+    if (currentGrokMediaView(accountID, version)) grokMediaLoading.value = false
+  }
+}
+
+watch(
+  [() => props.show, () => props.account?.id, () => props.account?.platform, () => props.account?.type],
+  ([show, id, platform, type]) => {
+    const version = ++grokMediaVersion
+    grokMediaState.value = null
+    grokMediaMode.value = 'auto'
+    grokMediaLoading.value = false
+    grokMediaError.value = ''
+    if (show && id && platform === 'grok' && type === 'oauth') void loadGrokMediaState(id, version)
+  },
+  { immediate: true }
+)
+
 watch(
   [() => props.show, () => props.account],
   ([show, newAccount], [wasShow, previousAccount]) => {
@@ -3117,12 +3409,58 @@ watch(
       return
     }
     if (!wasShow || newAccount !== previousAccount) {
+      teamWorkspaceStatus.value = null
+      teamWorkspaceStatusError.value = false
+      const sameGrok = wasShow && newAccount.platform === 'grok' && previousAccount?.platform === 'grok'
+        && newAccount.id === previousAccount.id && newAccount.type === previousAccount.type
+      const draft = sameGrok ? {
+        mode: modelRestrictionMode.value,
+        allowed: allowedModels.value,
+        mappings: modelMappings.value,
+        signature: grokMappingSignature(),
+      } : null
+      // Refresh pristine fields without replacing text the operator has edited.
+      const nameDraft = sameGrok && form.name !== previousAccount.name ? form.name : undefined
+      const notesDraft = sameGrok && form.notes !== (previousAccount.notes || '') ? form.notes : undefined
+      const updatedAt = Date.parse(newAccount.updated_at)
+      const stale = sameGrok && Number.isFinite(updatedAt) && updatedAt < grokMappingUpdatedAt
+      if (newAccount.platform === 'grok') ++grokMappingRequestVersion.value
       syncFormFromAccount(newAccount)
+      if (nameDraft !== undefined) form.name = nameDraft
+      if (notesDraft !== undefined) form.notes = notesDraft
+      if (newAccount.platform === 'grok') {
+        const hydrated = grokMappingSignature()
+        if (draft && (stale || draft.signature === hydrated || draft.signature !== grokMappingBaseline)) {
+          modelRestrictionMode.value = draft.mode
+          allowedModels.value = draft.allowed
+          modelMappings.value = draft.mappings
+        }
+        if (!stale) grokMappingBaseline = hydrated
+        if (!sameGrok || (!stale && Number.isFinite(updatedAt))) grokMappingUpdatedAt = updatedAt
+      }
       loadTLSProfiles()
+      loadTeamWorkspaceStatus()
     }
   },
   { immediate: true }
 )
+
+async function loadTeamWorkspaceStatus() {
+  if (!props.show || props.account?.platform !== 'openai') {
+    teamWorkspaceStatus.value = null
+    teamWorkspaceStatusError.value = false
+    return
+  }
+  teamWorkspaceStatusLoading.value = true
+  teamWorkspaceStatusError.value = false
+  try {
+    teamWorkspaceStatus.value = await adminAPI.accounts.getTeamWorkspaceBlockStatus(props.account.id)
+  } catch {
+    teamWorkspaceStatusError.value = true
+  } finally {
+    teamWorkspaceStatusLoading.value = false
+  }
+}
 
 // Model mapping helpers
 const addModelMapping = () => {
@@ -3312,14 +3650,15 @@ const removeErrorCode = (code: number) => {
 
 const addTempUnschedRule = (preset?: TempUnschedRuleForm) => {
   if (preset) {
-    tempUnschedRules.value.push({ ...preset })
+    tempUnschedRules.value.push({ scope: 'account', ...preset })
     return
   }
   tempUnschedRules.value.push({
     error_code: null,
     keywords: '',
     duration_minutes: 30,
-    description: ''
+    description: '',
+    scope: 'account'
   })
 }
 
@@ -3342,6 +3681,7 @@ const buildTempUnschedRules = (rules: TempUnschedRuleForm[]) => {
     keywords: string[]
     duration_minutes: number
     description: string
+    scope: 'account' | 'model'
   }> = []
 
   for (const rule of rules) {
@@ -3361,7 +3701,8 @@ const buildTempUnschedRules = (rules: TempUnschedRuleForm[]) => {
       error_code: Math.trunc(errorCode),
       keywords,
       duration_minutes: Math.trunc(duration),
-      description: rule.description.trim()
+      description: rule.description.trim(),
+      scope: rule.scope === 'model' ? 'model' : 'account'
     })
   }
 
@@ -3400,7 +3741,8 @@ function loadTempUnschedRules(credentials?: Record<string, unknown>) {
       error_code: toPositiveNumber(entry.error_code),
       keywords: formatTempUnschedKeywords(entry.keywords),
       duration_minutes: toPositiveNumber(entry.duration_minutes),
-      description: typeof entry.description === 'string' ? entry.description : ''
+      description: typeof entry.description === 'string' ? entry.description : '',
+      scope: entry.scope === 'model' ? 'model' : 'account'
     }
   })
 }
@@ -3603,10 +3945,57 @@ const handleClose = () => {
   emit('close')
 }
 
+function applyGrokMediaMode(account: Account, mode: GrokMediaEligibilityMode) {
+  account.extra = { ...account.extra }
+  if (mode === 'auto') delete account.extra.grok_media_eligible
+  else account.extra.grok_media_eligible = mode === 'enabled'
+}
+
 const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
+  const version = grokMediaVersion
+  const desiredMediaMode = grokMediaMode.value
+  const mediaChanged = grokMediaState.value?.account_id === accountID && grokMediaState.value.mode !== desiredMediaMode
+  const originalAccountName = props.account?.name ?? ''
   submitting.value = true
   try {
     const updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
+    if (!currentGrokMediaView(accountID, version)) {
+      // The user switched accounts during the primary save, so the old account's media PUT is skipped.
+      // Report that once, naming the original account, instead of silently dropping the requested change.
+      if (mediaChanged) {
+        appStore.showWarning(t('admin.accounts.grokMediaEligibility.partialSaveToast', { name: originalAccountName }))
+      }
+      emit('updated', updatedAccount)
+      return
+    }
+    if (mediaChanged) {
+      grokMediaError.value = ''
+      try {
+        const media = await adminAPI.accounts.updateGrokMediaEligibility(accountID, desiredMediaMode)
+        if (media.account_id !== accountID) throw new Error('Media eligibility account mismatch')
+        applyGrokMediaMode(updatedAccount, media.mode)
+        if (!currentGrokMediaView(accountID, version)) {
+          emit('updated', updatedAccount)
+          return
+        }
+        grokMediaState.value = media
+        grokMediaMode.value = media.mode
+      } catch {
+        if (currentGrokMediaView(accountID, version)) {
+          const observed = await loadGrokMediaState(accountID, version)
+          if (observed) applyGrokMediaMode(updatedAccount, observed.mode)
+          if (currentGrokMediaView(accountID, version)) {
+            grokMediaError.value = t('admin.accounts.grokMediaEligibility.partialSave')
+          }
+        } else {
+          // The PUT was already dispatched and then failed after the user switched accounts.
+          // Its outcome is unconfirmed, so the warning must not say the change was definitely unapplied.
+          appStore.showWarning(t('admin.accounts.grokMediaEligibility.partialSaveUnconfirmedToast', { name: originalAccountName }))
+        }
+        emit('updated', updatedAccount)
+        return
+      }
+    }
     appStore.showSuccess(t(
       Object.prototype.hasOwnProperty.call(updatePayload, 'upstream_cost_multiplier')
         ? 'admin.accounts.upstreamCostMultiplierUpdated'
@@ -3632,6 +4021,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
 }
 
 const handleSubmit = async () => {
+  if (poolModeRetryStatusCodesInvalid.value) {
+    appStore.showError(t('admin.accounts.poolModeRetryStatusCodesInvalid'))
+    return
+  }
   if (!props.account) return
   const accountID = props.account.id
 
@@ -3650,6 +4043,11 @@ const handleSubmit = async () => {
       appStore.showError(t('admin.accounts.upstreamCostMultiplierChangeReasonHint'))
       return
     }
+  }
+
+  if (!isValidUpstreamRequestIdHeader(upstreamRequestIdHeader.value)) {
+    appStore.showError(t('admin.accounts.upstreamRequestIdHeaderInvalid'))
+    return
   }
 
   const updatePayload: Record<string, unknown> = { ...form }
@@ -3685,6 +4083,15 @@ const handleSubmit = async () => {
       const newCredentials: Record<string, unknown> = {
         ...currentCredentials,
         base_url: newBaseUrl
+      }
+      if (isDomesticOpenAICompatiblePlatform(props.account.platform)) {
+        newCredentials.api_protocol = apiProtocol.value
+        const baseURLs: Record<string, string> = {
+          chat_completions: apiBaseUrls.chat_completions.trim() || newBaseUrl,
+          anthropic: apiBaseUrls.anthropic.trim() || newBaseUrl,
+        }
+        if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
+        newCredentials.api_base_urls = baseURLs
       }
 
       // Handle API key
@@ -3725,9 +4132,16 @@ const handleSubmit = async () => {
       if (poolModeEnabled.value) {
         newCredentials.pool_mode = true
         newCredentials.pool_mode_retry_count = normalizePoolModeRetryCount(poolModeRetryCount.value)
+        const parsedRetryStatusCodes = parsePoolModeRetryStatusCodes(poolModeRetryStatusCodesInput.value)
+        if (parsedRetryStatusCodes.length > 0 || poolModeRetryStatusCodesInput.value.trim() === '[]') {
+          newCredentials.pool_mode_retry_status_codes = parsedRetryStatusCodes
+        } else {
+          delete newCredentials.pool_mode_retry_status_codes
+        }
       } else {
         delete newCredentials.pool_mode
         delete newCredentials.pool_mode_retry_count
+        delete newCredentials.pool_mode_retry_status_codes
       }
 
       // Add custom error codes if enabled
@@ -3859,9 +4273,16 @@ const handleSubmit = async () => {
       if (poolModeEnabled.value) {
         newCredentials.pool_mode = true
         newCredentials.pool_mode_retry_count = normalizePoolModeRetryCount(poolModeRetryCount.value)
+        const parsedRetryStatusCodes = parsePoolModeRetryStatusCodes(poolModeRetryStatusCodesInput.value)
+        if (parsedRetryStatusCodes.length > 0 || poolModeRetryStatusCodesInput.value.trim() === '[]') {
+          newCredentials.pool_mode_retry_status_codes = parsedRetryStatusCodes
+        } else {
+          delete newCredentials.pool_mode_retry_status_codes
+        }
       } else {
         delete newCredentials.pool_mode
         delete newCredentials.pool_mode_retry_count
+        delete newCredentials.pool_mode_retry_status_codes
       }
 
       // Model mapping
@@ -3933,7 +4354,7 @@ const handleSubmit = async () => {
           appStore.showError(t('admin.accounts.grokCustomBaseUrl.required'))
           return
         }
-        if (!/^https?:\/\//i.test(trimmedBaseUrl)) {
+        if (!isValidGrokUpstreamBaseUrl(trimmedBaseUrl)) {
           appStore.showError(t('admin.accounts.grokCustomBaseUrl.invalid'))
           return
         }
@@ -3970,6 +4391,9 @@ const handleSubmit = async () => {
       const currentCredentials = (updatePayload.credentials as Record<string, unknown>) ||
         ((props.account.credentials as Record<string, unknown>) || {})
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
+      if (props.account.type === 'oauth') {
+        applyAntigravityProjectID(newCredentials, antigravityProjectId.value, 'edit')
+      }
 
       // 移除旧字段
       delete newCredentials.model_whitelist
@@ -4095,7 +4519,7 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // For Anthropic API Key accounts, handle passthrough mode + web search emulation in extra
+    // For Anthropic API Key accounts, handle passthrough mode in extra
     if (props.account.platform === 'anthropic' && props.account.type === 'apikey') {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
@@ -4103,11 +4527,6 @@ const handleSubmit = async () => {
         newExtra.anthropic_passthrough = true
       } else {
         delete newExtra.anthropic_passthrough
-      }
-      if (webSearchEmulationMode.value === 'default') {
-        delete newExtra.web_search_emulation
-      } else {
-        newExtra.web_search_emulation = webSearchEmulationMode.value
       }
       updatePayload.extra = newExtra
     }
@@ -4130,6 +4549,15 @@ const handleSubmit = async () => {
       } else if (props.account.type === 'apikey') {
         newExtra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
         newExtra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
+      }
+      if (props.account.type === 'oauth') {
+        if (codexIdentityMode.value === 'disabled') {
+          delete newExtra.codex_identity_mode
+        } else {
+          newExtra.codex_identity_mode = codexIdentityMode.value
+        }
+      } else {
+        delete newExtra.codex_identity_mode
       }
       delete newExtra.responses_websockets_v2_enabled
       delete newExtra.openai_ws_enabled
@@ -4227,6 +4655,20 @@ const handleSubmit = async () => {
       writeQuotaNotifyToExtra(newExtra, 'update')
       removeUpstreamPrepaidFromExtra(newExtra)
       updatePayload.extra = newExtra
+    }
+
+    if (showWebSearchEmulation.value) {
+      // An empty map is a deliberate replacement when the override was the only key.
+      const nextExtra = { ...(updatePayload.extra ?? props.account.extra) }
+      writeAccountWebSearchEmulation(nextExtra, webSearchEmulationMode.value)
+      updatePayload.extra = nextExtra
+    }
+
+    // V03-R11：上游请求 ID 头名。其他分支没动 extra 且头名未变时不发送 extra。
+    const originalUpstreamRequestIdHeader = readUpstreamRequestIdHeader(props.account.extra)
+    if (updatePayload.extra || upstreamRequestIdHeader.value.trim() !== originalUpstreamRequestIdHeader) {
+      const baseExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
+      updatePayload.extra = applyUpstreamRequestIdHeader({ ...baseExtra }, upstreamRequestIdHeader.value)
     }
 
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {

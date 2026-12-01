@@ -55,7 +55,7 @@ func TestBuildParts_ThinkingBlockWithoutSignature(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			toolIDToName := make(map[string]string)
-			parts, _, err := buildParts(json.RawMessage(tt.content), toolIDToName, tt.allowDummyThought)
+			parts, _, err := buildParts(json.RawMessage(tt.content), toolIDToName, tt.allowDummyThought, false)
 
 			if err != nil {
 				t.Fatalf("buildParts() error = %v", err)
@@ -105,7 +105,7 @@ func TestBuildParts_ToolUseSignatureHandling(t *testing.T) {
 
 	t.Run("Gemini preserves provided tool_use signature", func(t *testing.T) {
 		toolIDToName := make(map[string]string)
-		parts, _, err := buildParts(json.RawMessage(content), toolIDToName, true)
+		parts, _, err := buildParts(json.RawMessage(content), toolIDToName, true, false)
 		if err != nil {
 			t.Fatalf("buildParts() error = %v", err)
 		}
@@ -122,7 +122,7 @@ func TestBuildParts_ToolUseSignatureHandling(t *testing.T) {
 			{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}
 		]`
 		toolIDToName := make(map[string]string)
-		parts, _, err := buildParts(json.RawMessage(contentNoSig), toolIDToName, true)
+		parts, _, err := buildParts(json.RawMessage(contentNoSig), toolIDToName, true, false)
 		if err != nil {
 			t.Fatalf("buildParts() error = %v", err)
 		}
@@ -136,7 +136,7 @@ func TestBuildParts_ToolUseSignatureHandling(t *testing.T) {
 
 	t.Run("Claude model - preserve valid signature for tool_use", func(t *testing.T) {
 		toolIDToName := make(map[string]string)
-		parts, _, err := buildParts(json.RawMessage(content), toolIDToName, false)
+		parts, _, err := buildParts(json.RawMessage(content), toolIDToName, false, false)
 		if err != nil {
 			t.Fatalf("buildParts() error = %v", err)
 		}
@@ -263,7 +263,7 @@ func TestBuildTools_CustomTypeTools(t *testing.T) {
 	}
 }
 
-func TestBuildTools_PreservesWebSearchAlongsideFunctions(t *testing.T) {
+func TestBuildTools_PreservesWebSearchWhenClientFunctionsPresent(t *testing.T) {
 	tools := []ClaudeTool{
 		{
 			Name:        "get_weather",
@@ -277,13 +277,27 @@ func TestBuildTools_PreservesWebSearchAlongsideFunctions(t *testing.T) {
 	}
 
 	result := buildTools(tools)
+	// Compatibility mode preserves mixed built-in + function declarations.
 	require.Len(t, result, 2)
 	require.Len(t, result[0].FunctionDeclarations, 1)
 	require.Equal(t, "get_weather", result[0].FunctionDeclarations[0].Name)
 	require.NotNil(t, result[1].GoogleSearch)
-	require.NotNil(t, result[1].GoogleSearch.EnhancedContent)
-	require.NotNil(t, result[1].GoogleSearch.EnhancedContent.ImageSearch)
-	require.Equal(t, 5, result[1].GoogleSearch.EnhancedContent.ImageSearch.MaxResultCount)
+}
+
+func TestBuildTools_KeepsWebSearchWhenNoClientFunctions(t *testing.T) {
+	tools := []ClaudeTool{
+		{
+			Type: "web_search_20250305",
+			Name: "web_search",
+		},
+	}
+
+	result := buildTools(tools)
+	require.Len(t, result, 1)
+	require.NotNil(t, result[0].GoogleSearch)
+	require.NotNil(t, result[0].GoogleSearch.EnhancedContent)
+	require.NotNil(t, result[0].GoogleSearch.EnhancedContent.ImageSearch)
+	require.Equal(t, 5, result[0].GoogleSearch.EnhancedContent.ImageSearch.MaxResultCount)
 }
 
 func TestBuildGenerationConfig_ThinkingDynamicBudget(t *testing.T) {
@@ -424,6 +438,156 @@ func TestTransformClaudeToGeminiWithOptions_PreservesBillingHeaderSystemBlock(t 
 	}
 }
 
+func TestTransformClaudeToGeminiWithOptions_MessageRoles(t *testing.T) {
+	transform := func(t *testing.T, claudeReq *ClaudeRequest) V1InternalRequest {
+		t.Helper()
+
+		body, err := TransformClaudeToGeminiWithOptions(claudeReq, "project-1", "gemini-2.5-flash", DefaultTransformOptions())
+		require.NoError(t, err)
+
+		var req V1InternalRequest
+		require.NoError(t, json.Unmarshal(body, &req))
+		return req
+	}
+
+	systemText := func(content *GeminiContent) string {
+		if content == nil {
+			return ""
+		}
+		var texts []string
+		for _, part := range content.Parts {
+			texts = append(texts, part.Text)
+		}
+		return strings.Join(texts, "\n")
+	}
+
+	t.Run("message system role moves to system instruction", func(t *testing.T) {
+		req := transform(t, &ClaudeRequest{
+			Model: "claude-3-5-sonnet-latest",
+			Messages: []ClaudeMessage{
+				{
+					Role:    "system",
+					Content: json.RawMessage(`[{"type":"text","text":"skills context"}]`),
+				},
+				{
+					Role:    "user",
+					Content: json.RawMessage(`"hello"`),
+				},
+			},
+		})
+
+		require.Len(t, req.Request.Contents, 1)
+		require.Equal(t, "user", req.Request.Contents[0].Role)
+		require.Contains(t, systemText(req.Request.SystemInstruction), "skills context")
+		for _, content := range req.Request.Contents {
+			require.NotEqual(t, "system", content.Role)
+		}
+	})
+
+	t.Run("assistant role still maps to model", func(t *testing.T) {
+		req := transform(t, &ClaudeRequest{
+			Model: "claude-3-5-sonnet-latest",
+			Messages: []ClaudeMessage{
+				{
+					Role:    "assistant",
+					Content: json.RawMessage(`"hello from assistant"`),
+				},
+			},
+		})
+
+		require.Len(t, req.Request.Contents, 1)
+		require.Equal(t, "model", req.Request.Contents[0].Role)
+		require.Equal(t, "hello from assistant", req.Request.Contents[0].Parts[0].Text)
+	})
+
+	t.Run("top level and message system instructions are merged", func(t *testing.T) {
+		req := transform(t, &ClaudeRequest{
+			Model:  "claude-3-5-sonnet-latest",
+			System: json.RawMessage(`"top level system"`),
+			Messages: []ClaudeMessage{
+				{
+					Role:    "system",
+					Content: json.RawMessage(`"message system"`),
+				},
+				{
+					Role:    "user",
+					Content: json.RawMessage(`"hello"`),
+				},
+			},
+		})
+
+		mergedSystem := systemText(req.Request.SystemInstruction)
+		require.Contains(t, mergedSystem, "top level system")
+		require.Contains(t, mergedSystem, "message system")
+		require.Less(t, strings.Index(mergedSystem, "top level system"), strings.Index(mergedSystem, "message system"))
+		require.Len(t, req.Request.Contents, 1)
+		require.Equal(t, "user", req.Request.Contents[0].Role)
+	})
+
+	t.Run("ordinary user assistant conversation is unchanged", func(t *testing.T) {
+		req := transform(t, &ClaudeRequest{
+			Model: "claude-3-5-sonnet-latest",
+			Messages: []ClaudeMessage{
+				{
+					Role:    "user",
+					Content: json.RawMessage(`"question"`),
+				},
+				{
+					Role:    "assistant",
+					Content: json.RawMessage(`"answer"`),
+				},
+			},
+		})
+
+		require.Len(t, req.Request.Contents, 2)
+		require.Equal(t, "user", req.Request.Contents[0].Role)
+		require.Equal(t, "question", req.Request.Contents[0].Parts[0].Text)
+		require.Equal(t, "model", req.Request.Contents[1].Role)
+		require.Equal(t, "answer", req.Request.Contents[1].Parts[0].Text)
+	})
+}
+
+func TestTransformClaudeToGeminiWithOptions_SystemMessagesKeepSourceOrder(t *testing.T) {
+	claudeReq := &ClaudeRequest{
+		Model:  "claude-3-5-sonnet-latest",
+		System: json.RawMessage(`"top level system"`),
+		Messages: []ClaudeMessage{
+			{Role: "user", Content: json.RawMessage(`"first question"`)},
+			{Role: "system", Content: json.RawMessage(`"first message system"`)},
+			{Role: "assistant", Content: json.RawMessage(`"first answer"`)},
+			{Role: "system", Content: json.RawMessage(`[{"type":"text","text":"second message system"}]`)},
+			{Role: "user", Content: json.RawMessage(`"follow up"`)},
+		},
+	}
+
+	body, err := TransformClaudeToGeminiWithOptions(claudeReq, "project-1", "gemini-2.5-flash", DefaultTransformOptions())
+	require.NoError(t, err)
+
+	var req V1InternalRequest
+	require.NoError(t, json.Unmarshal(body, &req))
+
+	require.Len(t, req.Request.Contents, 3)
+	require.Equal(t, "user", req.Request.Contents[0].Role)
+	require.Equal(t, "first question", req.Request.Contents[0].Parts[0].Text)
+	require.Equal(t, "model", req.Request.Contents[1].Role)
+	require.Equal(t, "first answer", req.Request.Contents[1].Parts[0].Text)
+	require.Equal(t, "user", req.Request.Contents[2].Role)
+	require.Equal(t, "follow up", req.Request.Contents[2].Parts[0].Text)
+
+	require.NotNil(t, req.Request.SystemInstruction)
+	var texts []string
+	for _, part := range req.Request.SystemInstruction.Parts {
+		texts = append(texts, part.Text)
+	}
+	merged := strings.Join(texts, "\n")
+	top := strings.Index(merged, "top level system")
+	first := strings.Index(merged, "first message system")
+	second := strings.Index(merged, "second message system")
+	require.GreaterOrEqual(t, top, 0)
+	require.Greater(t, first, top)
+	require.Greater(t, second, first)
+}
+
 func TestTransformClaudeToGeminiWithOptions_PreservesWebSearchAlongsideFunctions(t *testing.T) {
 	claudeReq := &ClaudeRequest{
 		Model: "claude-3-5-sonnet-latest",
@@ -446,13 +610,239 @@ func TestTransformClaudeToGeminiWithOptions_PreservesWebSearchAlongsideFunctions
 		},
 	}
 
-	body, err := TransformClaudeToGeminiWithOptions(claudeReq, "project-1", "gemini-2.5-flash", DefaultTransformOptions())
+	body, err := TransformClaudeToGeminiWithOptions(claudeReq, "project-1", "claude-sonnet-4-6", DefaultTransformOptions())
 	require.NoError(t, err)
 
 	var req V1InternalRequest
 	require.NoError(t, json.Unmarshal(body, &req))
+	require.Equal(t, "agent", req.RequestType)
+	require.Equal(t, "claude-sonnet-4-6", req.Model)
 	require.Len(t, req.Request.Tools, 2)
 	require.Len(t, req.Request.Tools[0].FunctionDeclarations, 1)
 	require.Equal(t, "get_weather", req.Request.Tools[0].FunctionDeclarations[0].Name)
 	require.NotNil(t, req.Request.Tools[1].GoogleSearch)
+	require.NotNil(t, req.Request.ToolConfig.IncludeServerSideToolInvocations)
+	require.True(t, *req.Request.ToolConfig.IncludeServerSideToolInvocations)
+}
+
+func TestGeminiToolConfig_PreservesMixedBuiltinsAndClientFunctions(t *testing.T) {
+	functionTool := ClaudeTool{
+		Name:        "get_weather",
+		Description: "Get weather information",
+		InputSchema: map[string]any{"type": "object"},
+	}
+	webSearchTool := ClaudeTool{
+		Type: "web_search_20250305",
+		Name: "web_search",
+	}
+
+	transform := func(t *testing.T, tools []ClaudeTool, mappedModel string) (V1InternalRequest, string) {
+		t.Helper()
+		body, err := TransformClaudeToGeminiWithOptions(&ClaudeRequest{
+			Model: "claude-3-5-sonnet-latest",
+			Messages: []ClaudeMessage{
+				{
+					Role:    "user",
+					Content: json.RawMessage(`[{"type":"text","text":"hello"}]`),
+				},
+			},
+			Tools: tools,
+		}, "project-1", mappedModel, DefaultTransformOptions())
+		require.NoError(t, err)
+
+		var req V1InternalRequest
+		require.NoError(t, json.Unmarshal(body, &req))
+		return req, string(body)
+	}
+
+	t.Run("mixed builtins and function tools are preserved", func(t *testing.T) {
+		const model = "gemini-3.1-pro-high"
+		req, _ := transform(t, []ClaudeTool{functionTool, webSearchTool, {Type: "code_execution"}}, model)
+
+		require.Equal(t, "agent", req.RequestType)
+		require.Equal(t, model, req.Model)
+		require.Len(t, req.Request.Tools, 3)
+		require.Len(t, req.Request.Tools[0].FunctionDeclarations, 1)
+		require.Equal(t, "get_weather", req.Request.Tools[0].FunctionDeclarations[0].Name)
+		require.NotNil(t, req.Request.Tools[1].GoogleSearch)
+		require.NotNil(t, req.Request.Tools[2].CodeExecution)
+		require.NotNil(t, req.Request.ToolConfig)
+		require.NotNil(t, req.Request.ToolConfig.IncludeServerSideToolInvocations)
+		require.True(t, *req.Request.ToolConfig.IncludeServerSideToolInvocations)
+	})
+
+	t.Run("function tools only leave the flag unset", func(t *testing.T) {
+		req, raw := transform(t, []ClaudeTool{functionTool}, "gemini-2.5-flash")
+
+		require.NotNil(t, req.Request.ToolConfig)
+		require.NotContains(t, raw, "includeServerSideToolInvocations")
+	})
+
+	t.Run("web search only keeps googleSearch and fallback model", func(t *testing.T) {
+		req, raw := transform(t, []ClaudeTool{webSearchTool}, "claude-sonnet-4-6")
+
+		require.Equal(t, "web_search", req.RequestType)
+		require.Equal(t, "gemini-2.5-flash", req.Model)
+		require.Len(t, req.Request.Tools, 1)
+		require.NotNil(t, req.Request.Tools[0].GoogleSearch)
+		require.NotContains(t, raw, "includeServerSideToolInvocations")
+	})
+}
+
+func TestBuildParts_DocumentBecomesInlineData(t *testing.T) {
+	content := `[
+		{"type":"text","text":"read this"},
+		{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}
+	]`
+	parts, stripped, err := buildParts(json.RawMessage(content), map[string]string{}, true, false)
+	require.NoError(t, err)
+	require.False(t, stripped)
+	require.Len(t, parts, 2)
+	require.NotNil(t, parts[1].InlineData)
+	require.Equal(t, "application/pdf", parts[1].InlineData.MimeType)
+	require.Equal(t, "JVBERi0=", parts[1].InlineData.Data)
+}
+
+// TestToolConfigForReasoningModels omits the forced empty tool config for
+// reasoning models, while retaining it when tools or non-reasoning models need it.
+func TestToolConfigForReasoningModels(t *testing.T) {
+	samplingFields := []string{"temperature", "topP", "topK", "stopSequences"}
+	function := ClaudeTool{Name: "fixture_function", InputSchema: map[string]any{"type": "object"}}
+	for _, tc := range []struct {
+		model         string
+		wantReasoning bool
+	}{
+		{"gemini-2.5-flash-thinking", true},
+		{"gemini-3-pro-high", true},
+		{"gemini-3.1-pro-high", true},
+		{"gemini-3-pro-preview", true},
+		{"gemini-3.1-pro", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			for _, tools := range []struct {
+				name string
+				list []ClaudeTool
+			}{{"no tools", nil}, {"client function", []ClaudeTool{function}}} {
+				t.Run(tools.name, func(t *testing.T) {
+					temperature, topP, topK := 0.25, 0.75, 12
+					claudeReq := &ClaudeRequest{
+						Model: "fixture-alias", Messages: []ClaudeMessage{{Role: "user", Content: json.RawMessage(`"Hello"`)}},
+						MaxTokens: 512, Temperature: &temperature, TopP: &topP, TopK: &topK, Tools: tools.list,
+					}
+					body, err := TransformClaudeToGeminiWithOptions(claudeReq, "fixture-project", tc.model, DefaultTransformOptions())
+					require.NoError(t, err)
+
+					var wire struct {
+						Model   string
+						Request struct {
+							GenerationConfig map[string]json.RawMessage
+							Tools            []GeminiToolDeclaration
+							ToolConfig       json.RawMessage
+						}
+					}
+					require.NoError(t, json.Unmarshal(body, &wire))
+					require.Equal(t, tc.model, wire.Model)
+					require.JSONEq(t, `512`, string(wire.Request.GenerationConfig["maxOutputTokens"]))
+					for _, field := range samplingFields {
+						_, present := wire.Request.GenerationConfig[field]
+						require.Equal(t, !tc.wantReasoning, present, field)
+					}
+					if tc.wantReasoning && len(tools.list) == 0 {
+						require.Nil(t, wire.Request.ToolConfig, "toolConfig must be omitted, not null or empty")
+					} else {
+						require.JSONEq(t, `{"functionCallingConfig":{"mode":"VALIDATED"}}`, string(wire.Request.ToolConfig))
+					}
+					require.Len(t, wire.Request.Tools, len(tools.list))
+					if len(tools.list) > 0 {
+						require.Len(t, wire.Request.Tools[0].FunctionDeclarations, 1)
+						require.Equal(t, function.Name, wire.Request.Tools[0].FunctionDeclarations[0].Name)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestTransformClaudeToGemini_ToolResultImagesReachUpstream(t *testing.T) {
+	claudeReq := &ClaudeRequest{
+		Model: "claude-sonnet-4-5",
+		Messages: []ClaudeMessage{
+			{
+				Role: "assistant",
+				Content: json.RawMessage(`[
+					{"type":"tool_use","id":"toolu_img_1","name":"read_image","input":{"path":"colors.png"}}
+				]`),
+			},
+			{
+				Role: "user",
+				Content: json.RawMessage(`[
+					{
+						"type":"tool_result",
+						"tool_use_id":"toolu_img_1",
+						"content":[
+							{"type":"text","text":"loaded colors.png"},
+							{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}
+						]
+					},
+					{
+						"type":"tool_result",
+						"tool_use_id":"toolu_img_1",
+						"content":[
+							{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"d29ybGQ="}}
+						]
+					}
+				]`),
+			},
+		},
+	}
+
+	body, err := TransformClaudeToGeminiWithOptions(claudeReq, "project-1", "claude-sonnet-4-5", DefaultTransformOptions())
+	require.NoError(t, err)
+
+	var req V1InternalRequest
+	require.NoError(t, json.Unmarshal(body, &req))
+	require.Len(t, req.Request.Contents, 2)
+
+	userParts := req.Request.Contents[1].Parts
+	require.Len(t, userParts, 4)
+
+	require.NotNil(t, userParts[0].FunctionResponse)
+	require.Equal(t, "read_image", userParts[0].FunctionResponse.Name)
+	require.Equal(t, "toolu_img_1", userParts[0].FunctionResponse.ID)
+	require.Equal(t, "loaded colors.png", userParts[0].FunctionResponse.Response["result"])
+
+	require.NotNil(t, userParts[1].FunctionResponse)
+	require.Equal(t, "read_image", userParts[1].FunctionResponse.Name)
+	require.Equal(t, "Command executed successfully.", userParts[1].FunctionResponse.Response["result"])
+
+	require.NotNil(t, userParts[2].InlineData)
+	require.Equal(t, "image/png", userParts[2].InlineData.MimeType)
+	require.Equal(t, "aGVsbG8=", userParts[2].InlineData.Data)
+
+	require.NotNil(t, userParts[3].InlineData)
+	require.Equal(t, "image/jpeg", userParts[3].InlineData.MimeType)
+	require.Equal(t, "d29ybGQ=", userParts[3].InlineData.Data)
+}
+
+func TestGeminiToolConfig_IncludeServerSideToolInvocations(t *testing.T) {
+	t.Run("serialize and deserialize toolConfig with includeServerSideToolInvocations", func(t *testing.T) {
+		trueVal := true
+		cfg := GeminiToolConfig{
+			FunctionCallingConfig: &GeminiFunctionCallingConfig{
+				Mode: "VALIDATED",
+			},
+			IncludeServerSideToolInvocations: &trueVal,
+		}
+
+		data, err := json.Marshal(cfg)
+		require.NoError(t, err)
+		require.Contains(t, string(data), `"includeServerSideToolInvocations":true`)
+
+		var decoded GeminiToolConfig
+		err = json.Unmarshal(data, &decoded)
+		require.NoError(t, err)
+		require.NotNil(t, decoded.IncludeServerSideToolInvocations)
+		require.True(t, *decoded.IncludeServerSideToolInvocations)
+		require.Equal(t, "VALIDATED", decoded.FunctionCallingConfig.Mode)
+	})
 }

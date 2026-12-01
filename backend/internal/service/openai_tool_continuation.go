@@ -1,6 +1,78 @@
 package service
 
-import "strings"
+import (
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+	"strings"
+)
+
+func RemovePreviousResponseIDFromBody(body []byte) []byte {
+	coverage := AnalyzeToolCallOutputContextCoverageBytes(body)
+	if coverage.HasFunctionCallOutput && !coverage.ContextCoversAllCallIDs {
+		return body
+	}
+	result, err := sjson.DeleteBytes(body, "previous_response_id")
+	if err != nil {
+		return body
+	}
+	return result
+}
+
+type ToolCallOutputContextCoverage struct {
+	HasFunctionCallOutput   bool
+	ContextCoversAllCallIDs bool
+}
+
+// Each output must have its own context. One matching call does not authorize
+// detaching another output from the account holding previous_response_id.
+func AnalyzeToolCallOutputContextCoverageBytes(body []byte) ToolCallOutputContextCoverage {
+	result := ToolCallOutputContextCoverage{}
+	input := gjson.GetBytes(body, "input")
+	if input.IsObject() {
+		// A single output item cannot include a separate call or reference.
+		result.HasFunctionCallOutput = isCodexToolCallOutputItemType(input.Get("type").String())
+		return result
+	}
+	if !input.IsArray() {
+		return result
+	}
+	outputs, contexts := map[string]struct{}{}, map[string]struct{}{}
+	missing := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		typ := item.Get("type").String()
+		switch {
+		case isCodexToolCallOutputItemType(typ):
+			result.HasFunctionCallOutput = true
+			id := strings.TrimSpace(item.Get("call_id").String())
+			if id == "" {
+				missing = true
+			} else {
+				outputs[id] = struct{}{}
+			}
+		case isCodexToolCallContextItemType(typ):
+			id := strings.TrimSpace(item.Get("call_id").String())
+			if id != "" {
+				contexts[id] = struct{}{}
+			}
+		case typ == "item_reference":
+			id := strings.TrimSpace(item.Get("id").String())
+			if id != "" {
+				contexts[id] = struct{}{}
+			}
+		}
+		return true
+	})
+	if !result.HasFunctionCallOutput || missing {
+		return result
+	}
+	for id := range outputs {
+		if _, ok := contexts[id]; !ok {
+			return result
+		}
+	}
+	result.ContextCoversAllCallIDs = true
+	return result
+}
 
 // ToolContinuationSignals 聚合工具续链相关信号，避免重复遍历 input。
 type ToolContinuationSignals struct {
@@ -217,6 +289,68 @@ func ValidateFunctionCallOutputContext(reqBody map[string]any) FunctionCallOutpu
 	}
 
 	if len(callIDs) == 0 || len(referenceIDs) == 0 {
+		return result
+	}
+	allReferenced := true
+	for callID := range callIDs {
+		if _, ok := referenceIDs[callID]; !ok {
+			allReferenced = false
+			break
+		}
+	}
+	result.HasItemReferenceForAllCallIDs = allReferenced
+	return result
+}
+
+// ValidateFunctionCallOutputContextBytes validates tool-output continuation using
+// raw JSON, avoiding a full decode of large Responses inputs in the handler.
+func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValidation {
+	result := FunctionCallOutputValidation{}
+	if len(body) == 0 {
+		return result
+	}
+	// Only boolean signals escape this scan; borrow the request so stopping
+	// after the necessary signals also avoids copying the unvisited history.
+	input := gjson.Parse(openAIWSPayloadStringView(body)).Get("input")
+	if !input.IsArray() {
+		return result
+	}
+
+	var callIDs map[string]struct{}
+	var referenceIDs map[string]struct{}
+	input.ForEach(func(_, item gjson.Result) bool {
+		if !item.IsObject() {
+			return true
+		}
+		itemType := item.Get("type").String()
+		switch {
+		case isCodexToolCallOutputItemType(itemType):
+			result.HasFunctionCallOutput = true
+			callID := strings.TrimSpace(item.Get("call_id").String())
+			if callID == "" {
+				result.HasFunctionCallOutputMissingCallID = true
+				return true
+			}
+			if callIDs == nil {
+				callIDs = make(map[string]struct{})
+			}
+			callIDs[callID] = struct{}{}
+		case isCodexToolCallContextItemType(itemType):
+			if strings.TrimSpace(item.Get("call_id").String()) != "" {
+				result.HasToolCallContext = true
+			}
+		case itemType == "item_reference":
+			id := strings.TrimSpace(item.Get("id").String())
+			if id != "" {
+				if referenceIDs == nil {
+					referenceIDs = make(map[string]struct{})
+				}
+				referenceIDs[id] = struct{}{}
+			}
+		}
+		return !(result.HasFunctionCallOutput && result.HasToolCallContext)
+	})
+	if !result.HasFunctionCallOutput || result.HasToolCallContext || len(callIDs) == 0 || len(referenceIDs) == 0 {
 		return result
 	}
 	allReferenced := true

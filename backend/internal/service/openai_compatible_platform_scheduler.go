@@ -139,14 +139,30 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 		return nil, decision, err
 	}
 
+	var freeQuotaBlocked map[int64]struct{}
+	if platform == PlatformGrok {
+		freeQuotaBlocked = s.grokFreeQuota.blocked(s.cfg, s.usageLogRepo, accounts)
+		// V06-AC13: when xAI cooled one account of a team for a model, its
+		// siblings skip the same mapped upstream model until the window ends.
+		accounts = filterGrokTeamModelRateLimitedAccounts(accounts, requestedModel, time.Now())
+	}
 	candidates := make([]*Account, 0, len(accounts))
 	for i := range accounts {
 		account := &accounts[i]
+		if _, blocked := freeQuotaBlocked[account.ID]; blocked {
+			continue
+		}
 		if _, excluded := excludedIDs[account.ID]; excluded {
 			continue
 		}
-		if s.isOpenAIAccountRuntimeBlocked(account) || !isOpenAICompatibleAccountEligibleForRequest(ctx, account, platform, requestedModel, false, requiredCapability) {
+		if (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)) || s.isOpenAIAccountRuntimeBlocked(account) || !isOpenAICompatibleAccountEligibleForRequest(ctx, account, platform, requestedModel, false, requiredCapability) {
 			continue
+		}
+		if isDomesticOpenAICompatiblePlatform(platform) && s.cnQuotaService != nil {
+			snapshot, snapshotErr := s.cnQuotaService.GetSnapshot(ctx, account, false)
+			if snapshotErr == nil && cnProviderSnapshotBlocksScheduling(snapshot, time.Now()) {
+				continue
+			}
 		}
 		candidates = append(candidates, account)
 	}
@@ -154,7 +170,15 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 	if len(candidates) == 0 {
 		return nil, decision, ErrNoAvailableAccounts
 	}
+	var stickyAccountID int64
+	if platform == PlatformGrok && sessionHash != "" {
+		// Prefer a pin only after applying this model's normal admission checks.
+		stickyAccountID, _ = s.getStickySessionAccountID(ctx, groupID, sessionHash)
+	}
 	sort.SliceStable(candidates, func(i, j int) bool {
+		if iSticky, jSticky := candidates[i].ID == stickyAccountID, candidates[j].ID == stickyAccountID; iSticky != jSticky {
+			return iSticky
+		}
 		if candidates[i].Priority != candidates[j].Priority {
 			return candidates[i].Priority < candidates[j].Priority
 		}
@@ -178,10 +202,39 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 		}
 		decision.SelectedAccountID = account.ID
 		decision.SelectedAccountType = account.Type
-		if sessionHash != "" {
+		if account.ID == stickyAccountID && stickyAccountID > 0 {
+			selection.stickySessionHit = true
+			decision.StickySessionHit = true
+			decision.Layer = openAIAccountScheduleLayerSessionSticky
+			_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
+		} else if sessionHash != "" {
 			_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, account.ID, openaiStickySessionTTL)
 		}
 		return selection, decision, nil
 	}
 	return nil, decision, ErrNoAvailableAccounts
+}
+
+func cnProviderSnapshotBlocksScheduling(snapshot *CNProviderQuotaSnapshot, now time.Time) bool {
+	if snapshot == nil || snapshot.State != "fresh" {
+		return false
+	}
+	if snapshot.ExpiresAt != nil && !now.Before(*snapshot.ExpiresAt) {
+		return false
+	}
+	if snapshot.Remaining != nil && *snapshot.Remaining <= 0 {
+		if snapshot.ResetAt == nil || now.Before(*snapshot.ResetAt) {
+			return true
+		}
+	}
+	for _, name := range []string{"requests", "tokens"} {
+		window, ok := snapshot.RateLimits[name]
+		if !ok || window.Remaining == nil || *window.Remaining > 0 {
+			continue
+		}
+		if window.ResetAt == nil || now.Before(*window.ResetAt) {
+			return true
+		}
+	}
+	return false
 }

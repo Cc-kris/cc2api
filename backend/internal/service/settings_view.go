@@ -18,6 +18,8 @@ type SystemSettings struct {
 	RegistrationEnabled              bool
 	EmailVerifyEnabled               bool
 	RegistrationEmailSuffixWhitelist []string
+	RegistrationDomainLimitEnabled   bool
+	RegistrationDomainLimitPerDomain int
 	PromoCodeEnabled                 bool
 	PasswordResetEnabled             bool
 	FrontendURL                      string
@@ -187,14 +189,21 @@ type SystemSettings struct {
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
 
 	// Available Channels feature (user-facing aggregate view)
-	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
-	ModelSquareEnabled       bool `json:"model_square_enabled"`
+	AvailableChannelsEnabled               bool  `json:"available_channels_enabled"`
+	ModelSquareEnabled                     bool  `json:"model_square_enabled"`
+	OpenAIRemoteCompactionV2Enabled        bool  `json:"openai_remote_compaction_v2_enabled"`
+	GroupUsageRollupEnabled                bool  `json:"group_usage_rollup_enabled"`
+	SalesPricingResolverEnabled            bool  `json:"sales_pricing_resolver_enabled"`
+	OpenAITeamLinkedResolverEnabled        bool  `json:"openai_team_linked_resolver_enabled"`
+	CurrentSalesPricingResolverEnabled     *bool `json:"-"`
+	CurrentOpenAITeamLinkedResolverEnabled *bool `json:"-"`
 
-	SalesPricingVersion         SalesPricingVersion `json:"sales_pricing_version"`
-	CurrentSalesPricingVersion  SalesPricingVersion `json:"-"`
-	SalesPricingShadowStartedAt *time.Time          `json:"sales_pricing_shadow_started_at"`
-	SalesPricingV2EnabledAt     *time.Time          `json:"sales_pricing_v2_enabled_at"`
-	SalesPricingChangeReason    string              `json:"-"`
+	SalesPricingVersion          SalesPricingVersion `json:"sales_pricing_version"`
+	CurrentSalesPricingVersion   SalesPricingVersion `json:"-"`
+	SalesPricingShadowStartedAt  *time.Time          `json:"sales_pricing_shadow_started_at"`
+	SalesPricingV2EnabledAt      *time.Time          `json:"sales_pricing_v2_enabled_at"`
+	SalesPricingChangeReason     string              `json:"-"`
+	OpenAITeamLinkedChangeReason string              `json:"-"`
 
 	// Claude Code version check
 	MinClaudeCodeVersion string
@@ -207,14 +216,27 @@ type SystemSettings struct {
 	BackendModeEnabled bool
 
 	// Gateway forwarding behavior
-	EnableFingerprintUnification       bool   // 是否统一 OAuth 账号的指纹头（默认 true）
-	EnableMetadataPassthrough          bool   // 是否透传客户端原始 metadata（默认 false）
-	EnableCCHSigning                   bool   // 是否对 billing header cch 进行签名（默认 false）
-	EnableAnthropicCacheTTL1hInjection bool   // 是否对 Anthropic OAuth/SetupToken 请求体注入 1h cache_control ttl（默认 false）
-	RewriteMessageCacheControl         bool   // 是否改写 messages[*].content[*].cache_control（默认 false）
-	LocalResponseCacheEnabled          bool   // 是否启用本地精确响应缓存（默认 false）
-	AntigravityUserAgentVersion        string // Antigravity 上游 User-Agent 版本号；空值使用配置/默认值
-	OpenAICodexUserAgent               string // OpenAI Codex 上游完整 User-Agent；空值使用内置默认
+	EnableFingerprintUnification           bool   // 是否统一 OAuth 账号的指纹头（默认 true）
+	EnableMetadataPassthrough              bool   // 是否透传客户端原始 metadata（默认 false）
+	EnableCCHSigning                       bool   // 是否对 billing header cch 进行签名（默认 false）
+	EnableAnthropicCacheTTL1hInjection     bool   // 是否对 Anthropic OAuth/SetupToken 请求体注入 1h cache_control ttl（默认 false）
+	RewriteMessageCacheControl             bool   // 是否改写 messages[*].content[*].cache_control（默认 false）
+	EnableClientDatelineNormalization      bool   // 是否归一化 Anthropic OAuth/SetupToken 的客户端 dateline（默认 true）
+	LocalResponseCacheEnabled              bool   // 是否启用本地精确响应缓存（默认 false）
+	AntigravityUserAgentVersion            string // Antigravity 上游 User-Agent 版本号；空值使用配置/默认值
+	OpenAICodexUserAgent                   string // OpenAI Codex 上游完整 User-Agent；空值由客户端版本号拼出标准 CLI UA
+	OpenAICodexClientVersion               string // 出站声明的 Codex 客户端版本号（管理员覆写）；空值跟随自动同步值
+	OpenAICodexClientVersionSynced         string // 自动同步到的官方最新稳定版版本号（只读展示）
+	GrokDefaultTextModel                   string
+	GrokCrossClientModelMapEnabled         bool
+	GrokDefaultBaseURLMode                 string // 无显式 base_url 的 Grok 账号默认上游：cli/api/区域
+	OpenAICodexVersionAutoSyncEnabled      bool   // 是否启用 Codex 客户端版本号自动同步（默认 true）
+	ClaudeCodeClientVersion                string // 出站声明的 Claude Code CLI 客户端版本号（管理员覆写）；空值跟随自动同步值
+	ClaudeCodeClientVersionSynced          string // 自动同步到的官方最新版本号（只读展示）
+	ClaudeCodeVersionAutoSyncEnabled       bool   // 是否启用 Claude Code 客户端版本号自动同步（默认 true）
+	EnableClaudeOAuthSystemPromptInjection bool   // 是否对非 CC 客户端的 OAuth 请求注入 CC system（默认 true）
+	ClaudeOAuthSystemPrompt                string // 自定义扩充提示词；空值使用内置
+	ClaudeOAuthSystemPromptBlocks          string // system blocks JSON；空值默认 3 块
 
 	// Web Search Emulation
 	WebSearchEmulationEnabled bool // 是否启用 web search 模拟
@@ -226,7 +248,9 @@ type SystemSettings struct {
 	PaymentVisibleMethodWxpayEnabled  bool
 
 	// OpenAI 账号调度
+	AccountSchedulingThresholds    map[string]int
 	OpenAIAdvancedSchedulerEnabled bool
+	OpenAISchedulerSettings
 
 	// 余额不足提醒
 	BalanceLowNotifyEnabled         bool
@@ -255,6 +279,8 @@ type PublicSettings struct {
 	EmailVerifyEnabled               bool
 	ForceEmailOnThirdPartySignup     bool
 	RegistrationEmailSuffixWhitelist []string
+	RegistrationDomainLimitEnabled   bool
+	RegistrationDomainLimitPerDomain int
 	PromoCodeEnabled                 bool
 	PasswordResetEnabled             bool
 	InvitationCodeEnabled            bool

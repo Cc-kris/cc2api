@@ -114,6 +114,11 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
+	if err := service.ValidateGrokMediaSourceImageLimit(endpoint, requestInfo); err != nil {
+		reqLog.Info("grok_media.source_image_limit_exceeded", zap.Error(err))
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Image edits accept at most 3 source images")
+		return
+	}
 	requestModel := requestInfo.Model
 	routingModel := service.NormalizeGrokMediaModelForEndpoint(endpoint, requestModel, requestInfo.HasInputImage())
 	if endpoint.IsGenerationRequest() && strings.TrimSpace(requestModel) == "" {
@@ -154,6 +159,18 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		service.BindErrorPassthroughService(c, h.errorPassthroughService)
 	}
 
+	var videoBinding *service.GrokVideoTaskBinding
+	if endpoint.IsVideoLookupRequest() {
+		videoBinding, err = h.gatewayService.ResolveGrokMediaVideoTask(
+			c.Request.Context(), apiKey.GroupID, requestID, subject.UserID, apiKey.ID,
+		)
+		if err != nil {
+			reqLog.Info("grok_media.video_lookup_owner_binding_missing", zap.Error(err))
+			h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
+			return
+		}
+	}
+
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
@@ -175,31 +192,36 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		return
 	}
 
-	sessionSeed := body
-	if len(sessionSeed) == 0 && strings.TrimSpace(requestID) != "" {
-		sessionSeed = []byte(requestID)
-	}
-	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, sessionSeed)
-	boundLookupAccountID := int64(0)
-	if endpoint.IsVideoLookupRequest() {
-		sessionHash = service.GrokMediaVideoRequestSessionHash(requestID, subject.UserID, apiKey.ID)
-		boundLookupAccountID, err = h.gatewayService.ResolveGrokMediaVideoRequestAccount(
-			c.Request.Context(), apiKey.GroupID, requestID, subject.UserID, apiKey.ID,
-		)
-		if err != nil || boundLookupAccountID <= 0 {
-			reqLog.Info("grok_media.video_lookup_owner_binding_missing", zap.Error(err))
-			h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
-			return
+	// 余额模式在途预占（V03-R12）：生成请求按张 / 按视频估算；状态与内容查询不预占。
+	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription,
+		grokMediaInflightEstimate(endpoint, requestModel, requestInfo, body))
+	if inflightErr != nil {
+		reqLog.Info("grok_media.inflight_reservation_rejected", zap.Error(inflightErr))
+		status, code, message, retryAfter := billingErrorDetails(inflightErr)
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
+		h.errorResponse(c, status, code, message)
+		return
+	}
+	defer inflightDone()
+
+	// Lookups already have a scoped cache key. Never bind a caller's generic
+	// sticky session to a video task's upstream account.
+	var sessionHash string
+	if videoBinding == nil {
+		sessionHash = h.gatewayService.GenerateGrokMediaSessionHash(c, body, requestModel)
 	}
 	requestCtx := c.Request.Context()
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var pressureRetryAccountID int64
+	var pressureRetryErr *service.UpstreamFailoverError
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	mediaEligibilityRejected := false
 	switchCount := 0
-	maxAccountSwitches := h.maxAccountSwitches
+	maxAccountSwitches := effectiveMaxAccountSwitches(c.Request.Context(), h.cfg, h.maxAccountSwitches)
 	if maxAccountSwitches <= 0 {
 		maxAccountSwitches = 3
 	}
@@ -210,20 +232,27 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		if failoverClientGone(c) {
 			return
 		}
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			requestCtx,
-			apiKey.GroupID,
-			"",
-			sessionHash,
-			routingModel,
-			failedAccountIDs,
-			service.OpenAIUpstreamTransportHTTPSSE,
-			requiredCapability,
-			false,
-			false,
-			false,
-			service.PlatformGrok,
-		)
+		var selection *service.AccountSelectionResult
+		var scheduleDecision service.OpenAIAccountScheduleDecision
+		if pressureRetryAccountID != 0 {
+			selection, scheduleDecision, err = h.gatewayService.SelectGrokMediaVideoTaskAccount(requestCtx, apiKey.GroupID, pressureRetryAccountID)
+			if err != nil || selection == nil || selection.Account == nil {
+				writeGrokMediaPressure(c, h, pressureRetryErr)
+				return
+			}
+		} else if videoBinding != nil {
+			selection, scheduleDecision, err = h.gatewayService.SelectGrokMediaVideoTaskAccount(requestCtx, apiKey.GroupID, videoBinding.AccountID)
+			if err != nil {
+				reqLog.Warn("grok_media.video_lookup_bound_account_unavailable", zap.Error(err))
+				h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
+				return
+			}
+		} else {
+			selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForCapability(
+				requestCtx, apiKey.GroupID, "", sessionHash, routingModel, failedAccountIDs,
+				service.OpenAIUpstreamTransportHTTPSSE, requiredCapability, false, false, false, service.PlatformGrok,
+			)
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("grok_media.account_select_aborted_client_disconnected", zap.Error(err))
@@ -245,13 +274,17 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				return
 			}
 			if lastFailoverErr != nil {
-				h.handleFailoverExhausted(c, lastFailoverErr, false)
+				h.finishGrokMediaFailover(c, lastFailoverErr, false)
 			} else {
 				h.errorResponse(c, http.StatusBadGateway, "api_error", "Upstream request failed")
 			}
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if lastFailoverErr.IsCredentialFailure() {
+				h.finishGrokMediaFailover(c, lastFailoverErr, false)
+				return
+			}
 			if endpoint.IsGenerationRequest() {
 				markOpsRoutingCapacityLimited(c)
 				h.errorResponse(c, http.StatusServiceUnavailable, "grok_media_no_eligible_account", "No eligible Grok media accounts")
@@ -259,14 +292,6 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			}
 			markOpsRoutingCapacityLimited(c)
 			h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "No available compatible Grok accounts")
-			return
-		}
-		if boundLookupAccountID > 0 && selection.Account.ID != boundLookupAccountID {
-			reqLog.Warn("grok_media.video_lookup_bound_account_unavailable",
-				zap.Int64("bound_account_id", boundLookupAccountID),
-				zap.Int64("selected_account_id", selection.Account.ID),
-			)
-			h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
 			return
 		}
 
@@ -280,9 +305,30 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 
 		account := selection.Account
+		releaseSelectedSlot := func() {
+			if selection != nil && selection.Acquired && selection.ReleaseFunc != nil {
+				release := selection.ReleaseFunc
+				selection.ReleaseFunc = nil
+				release()
+			}
+		}
 		if endpoint.IsGenerationRequest() {
-			eligible, eligibilityReason, eligibilityErr := h.ensureGrokMediaAccountEligibility(requestCtx, account)
+			eligible, eligibilityReason, eligibilityErr := func() (bool, string, error) {
+				keepSlot := false
+				defer func() {
+					if !keepSlot {
+						releaseSelectedSlot()
+					}
+				}()
+				eligible, reason, err := h.ensureGrokMediaAccountEligibility(requestCtx, account)
+				keepSlot = eligible
+				return eligible, reason, err
+			}()
 			if !eligible {
+				if pressureRetryErr != nil {
+					writeGrokMediaPressure(c, h, pressureRetryErr)
+					return
+				}
 				mediaEligibilityRejected = true
 				failedAccountIDs[account.ID] = struct{}{}
 				reqLog.Warn("grok_media.account_eligibility_rejected",
@@ -291,6 +337,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					zap.Bool("probe_failed", eligibilityErr != nil),
 				)
 				if switchCount >= maxAccountSwitches {
+					if lastFailoverErr.IsCredentialFailure() {
+						h.finishGrokMediaFailover(c, lastFailoverErr, false)
+						return
+					}
 					markOpsRoutingCapacityLimited(c)
 					h.errorResponse(c, http.StatusServiceUnavailable, "grok_media_no_eligible_account", "No eligible Grok media accounts")
 					return
@@ -299,7 +349,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				continue
 			}
 		}
-		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
+		if videoBinding == nil {
+			sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
+		}
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		accountReleaseFunc, accountAcquired := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, false, &streamStarted, reqLog)
@@ -338,23 +390,41 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					)
 					return
 				}
+				if failoverErr.Reason == service.GatewayFailureReasonGrokMediaPressure {
+					if c.Writer.Size() == writerSizeBeforeForward && sameAccountRetryCount[account.ID] < sameAccountRetryLimit(requestCtx, h.cfg, account, failoverErr) {
+						sameAccountRetryCount[account.ID]++
+						pressureRetryAccountID, pressureRetryErr = account.ID, failoverErr
+						select {
+						case <-requestCtx.Done():
+							return
+						case <-time.After(sameAccountRetryDelay):
+						}
+						continue
+					}
+					writeGrokMediaPressure(c, h, failoverErr)
+					return
+				}
+				if failoverErr.IsCredentialFailure() && (grokCredentialStopsFailover(failoverErr) ||
+					endpoint.IsVideoLookupRequest() || pressureRetryErr != nil || c.Writer.Written()) {
+					h.finishGrokMediaFailover(c, failoverErr, c.Writer.Written())
+					return
+				}
 				if failoverErr.ShouldReportAccountScheduleFailure() {
 					h.gatewayService.ReportOpenAIAccountScheduleModelResult(account.ID, grokMediaScheduleModel(account, routingModel, nil), false, nil)
 				}
 				if c.Writer.Size() != writerSizeBeforeForward {
-					h.handleFailoverExhausted(c, failoverErr, true)
+					h.finishGrokMediaFailover(c, failoverErr, true)
 					return
 				}
 				if !failoverErr.ShouldRetryNextAccount() {
-					h.handleFailoverExhausted(c, failoverErr, false)
+					h.finishGrokMediaFailover(c, failoverErr, false)
 					return
 				}
 				if endpoint.IsVideoLookupRequest() {
-					h.handleFailoverExhausted(c, failoverErr, false)
+					h.finishGrokMediaFailover(c, failoverErr, false)
 					return
 				}
-				if failoverErr.RetryableOnSameAccount {
-					retryLimit := account.GetPoolModeRetryCount()
+				if retryLimit := sameAccountRetryLimit(c.Request.Context(), h.cfg, account, failoverErr); retryLimit > 0 {
 					if sameAccountRetryCount[account.ID] < retryLimit {
 						sameAccountRetryCount[account.ID]++
 						reqLog.Warn("grok_media.pool_mode_same_account_retry",
@@ -375,12 +445,12 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				failedAccountIDs[account.ID] = struct{}{}
 				lastFailoverErr = failoverErr
 				if switchCount >= maxAccountSwitches {
-					h.handleFailoverExhausted(c, failoverErr, false)
+					h.finishGrokMediaFailover(c, failoverErr, false)
 					return
 				}
 				switchCount++
-				if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
-					h.handleFailoverExhausted(c, failoverErr, false)
+				if shouldRespectOAuth429StormStop(c.Request.Context(), h.cfg) && h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+					h.finishGrokMediaFailover(c, failoverErr, false)
 					return
 				}
 				reqLog.Warn("grok_media.upstream_failover_switching",
@@ -403,9 +473,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		}
 
 		h.gatewayService.ReportOpenAIAccountScheduleModelResult(account.ID, grokMediaScheduleModel(account, routingModel, result), true, nil)
-		if endpoint.IsVideoCreationRequest() && strings.TrimSpace(result.ResponseID) != "" {
-			if err := h.gatewayService.BindGrokMediaVideoRequestAccount(
-				requestCtx, apiKey.GroupID, result.ResponseID, subject.UserID, apiKey.ID, account.ID,
+		if endpoint.IsVideoCreationRequest() {
+			if err := h.gatewayService.BindGrokMediaVideoTask(
+				requestCtx, apiKey, subject.UserID, account.ID, result, requestModel,
 			); err != nil {
 				reqLog.Error("grok_media.bind_video_request_account_failed",
 					zap.Int64("account_id", account.ID),
@@ -421,8 +491,14 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream response could not be delivered")
 			return
 		}
-		if shouldRecordGrokMediaUsage(endpoint, requestModel) {
-			recordGrokMediaUsage(c, h, reqLog, apiKey, subject, subscription, account, result, requestModel, body, requestID)
+		if videoBinding.NeedsSettlement(result) {
+			if err := h.gatewayService.ObserveGrokVideoCompletion(requestCtx, apiKey, subject.UserID, requestID, videoBinding, result); err != nil {
+				reqLog.Error("grok_media.observe_video_completion_failed", zap.Error(err))
+				return
+			}
+		}
+		if videoBinding.NeedsSettlement(result) || shouldRecordGrokMediaUsage(endpoint, requestModel) {
+			recordGrokMediaUsage(c, h, reqLog, apiKey, subject, subscription, account, result, requestModel, body, requestID, videoBinding)
 		}
 		reqLog.Debug("grok_media.request_completed",
 			zap.Int64("account_id", account.ID),
@@ -432,12 +508,33 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	}
 }
 
+func (h *OpenAIGatewayHandler) finishGrokMediaFailover(c *gin.Context, failure *service.UpstreamFailoverError, committed bool) {
+	if failure.IsCredentialFailure() {
+		writeGrokCredentialFailure(c, committed, func(c *gin.Context, status int, errType, message string, committed bool) {
+			// Media responses are not SSE; never append JSON to a committed body.
+			if !committed {
+				h.errorResponse(c, status, errType, message)
+			}
+		})
+		return
+	}
+	h.handleFailoverExhausted(c, failure, committed)
+}
+
+func writeGrokMediaPressure(c *gin.Context, h *OpenAIGatewayHandler, failure *service.UpstreamFailoverError) {
+	if c.Writer.Written() || failoverClientGone(c) {
+		return
+	}
+	copyFailoverRetryAfter(c, failure.ResponseHeaders)
+	h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Upstream is temporarily busy; please retry")
+}
+
 func (h *OpenAIGatewayHandler) ensureGrokMediaAccountEligibility(ctx context.Context, account *service.Account) (bool, string, error) {
 	if account == nil {
 		return false, "missing_account", errors.New("grok media account is required")
 	}
 	eligible, reason := account.GrokMediaGenerationEligibility()
-	if eligible || reason != "billing_unobserved" {
+	if eligible || !account.CanProbeGrokMediaEligibility() {
 		return eligible, reason, nil
 	}
 	if h == nil || h.grokMediaEligibilityProber == nil {
@@ -464,7 +561,7 @@ func grokMediaScheduleModel(account *service.Account, routingModel string, resul
 }
 
 func shouldRecordGrokMediaUsage(endpoint service.GrokMediaEndpoint, requestModel string) bool {
-	return endpoint.IsGenerationRequest() && strings.TrimSpace(requestModel) != ""
+	return endpoint.IsGenerationRequest() && !endpoint.IsVideoCreationRequest() && strings.TrimSpace(requestModel) != ""
 }
 
 func recordGrokMediaUsage(
@@ -479,6 +576,7 @@ func recordGrokMediaUsage(
 	requestModel string,
 	body []byte,
 	requestID string,
+	videoBinding *service.GrokVideoTaskBinding,
 ) {
 	userAgent := c.GetHeader("User-Agent")
 	clientIP := ip.GetClientIP(c)
@@ -496,8 +594,11 @@ func recordGrokMediaUsage(
 		ChannelMappedModel: requestModel,
 	}
 	upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
+	// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
+	stampOpenAIUsageAudit(c, result)
+	usageSessionID := service.ExtractClientSessionID(c)
 	recordTask := func(ctx context.Context) {
-		if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
+		input := service.OpenAIRecordUsageInput{
 			Result:                 result,
 			APIKey:                 apiKey,
 			User:                   apiKey.User,
@@ -508,11 +609,19 @@ func recordGrokMediaUsage(
 			UpstreamEndpoint:       upstreamEndpoint,
 			UserAgent:              userAgent,
 			IPAddress:              clientIP,
+			SessionID:              usageSessionID,
 			RequestPayloadHash:     service.HashUsageRequestPayload(payloadForHash),
 			APIKeyService:          h.apiKeyService,
 			ChannelUsageFields:     channelUsageFields,
 			UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
-		}); err != nil {
+		}
+		var err error
+		if videoBinding != nil {
+			err = h.gatewayService.RecordGrokVideoCompletionUsage(ctx, input, videoBinding, requestID)
+		} else {
+			err = h.gatewayService.RecordUsage(ctx, &input)
+		}
+		if err != nil {
 			logger.L().With(
 				zap.String("component", "handler.openai_gateway.grok_media"),
 				zap.Int64("user_id", subject.UserID),
@@ -524,5 +633,9 @@ func recordGrokMediaUsage(
 			reqLog.Debug("grok_media.record_usage_failed", zap.Error(err))
 		}
 	}
-	h.submitOpenAIUsageRecordTask(result, recordTask)
+	if videoBinding != nil {
+		h.submitMandatoryUsageRecordTask(c.Request.Context(), recordTask)
+		return
+	}
+	h.submitOpenAIUsageRecordTask(c.Request.Context(), result, recordTask)
 }

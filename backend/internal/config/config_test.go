@@ -3,10 +3,12 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 )
@@ -14,11 +16,121 @@ import (
 func resetViperWithJWTSecret(t *testing.T) {
 	t.Helper()
 	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("DATA_DIR", "")
 	t.Setenv("JWT_SECRET", strings.Repeat("x", 32))
+}
+
+func TestLoadModelsListReadMaxBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		want        int64
+	}{
+		{name: "default", want: 8 << 20},
+		{name: "configured", value: "32", want: 32},
+		{name: "invalid", value: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("GATEWAY_MODELS_LIST_READ_MAX_BYTES", tc.value)
+			cfg, err := Load()
+			if tc.want == 0 {
+				require.ErrorContains(t, err, "gateway.models_list_read_max_bytes must be positive")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Gateway.ModelsListReadMaxBytes)
+		})
+	}
+}
+
+func TestLoadTokenRefreshPoolSettings(t *testing.T) {
+	keys := [6]string{
+		"TOKEN_REFRESH_CANDIDATE_PAGE_SIZE", "TOKEN_REFRESH_PROVIDER_CONCURRENCY", "TOKEN_REFRESH_PROVIDER_QPS",
+		"TOKEN_REFRESH_PROVIDER_FAILURE_THRESHOLD", "TOKEN_REFRESH_ATTEMPT_TIMEOUT_SECONDS", "TOKEN_REFRESH_CYCLE_TIMEOUT_SECONDS",
+	}
+	for _, tc := range []struct {
+		name     string
+		override bool
+		want     [6]int
+	}{
+		{name: "defaults", want: [6]int{200, 4, 2, 3, 15, 240}},
+		{name: "environment", override: true, want: [6]int{64, 8, 12, 5, 20, 480}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			for i, key := range keys {
+				value := ""
+				if tc.override {
+					value = strconv.Itoa(tc.want[i])
+				}
+				t.Setenv(key, value)
+			}
+			cfg, err := Load()
+			require.NoError(t, err)
+			pool := cfg.TokenRefresh
+			require.Equal(t, tc.want, [6]int{pool.CandidatePageSize, pool.ProviderConcurrency, pool.ProviderQPS,
+				pool.ProviderFailureThreshold, pool.AttemptTimeoutSeconds, pool.CycleTimeoutSeconds})
+		})
+	}
+}
+
+func TestLoadRedisUsernameFromEnvironment(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("REDIS_USERNAME", "app-user")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, "app-user", cfg.Redis.Username)
+}
+
+func TestLoadTrustedProxiesFromConfigFile(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	configFile := filepath.Join(t.TempDir(), "reporter-config.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte(`server:
+  host: 192.0.2.10
+  trusted_proxies:
+    - 127.0.0.1/32
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+`), 0o600))
+	t.Setenv("CONFIG_FILE", configFile)
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, "192.0.2.10", cfg.Server.Host)
+	require.Equal(t, []string{"127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}, cfg.Server.TrustedProxies)
+}
+
+func TestConfigFileTakesPrecedenceOverDataDir(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	dataDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "config.yaml"), []byte("server:\n  host: 192.0.2.20\n"), 0o600))
+	configFile := filepath.Join(t.TempDir(), "explicit.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte("server:\n  host: 192.0.2.30\n"), 0o600))
+	t.Setenv("DATA_DIR", dataDir)
+	t.Setenv("CONFIG_FILE", configFile)
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, "192.0.2.30", cfg.Server.Host)
+}
+
+func TestLoadReturnsErrorForMissingConfigFile(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("CONFIG_FILE", filepath.Join(t.TempDir(), "missing.yaml"))
+
+	_, err := Load()
+	require.ErrorContains(t, err, "read config error")
 }
 
 func TestLoadForBootstrapAllowsMissingJWTSecret(t *testing.T) {
 	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("DATA_DIR", "")
 	t.Setenv("JWT_SECRET", "")
 
 	cfg, err := LoadForBootstrap()
@@ -78,6 +190,38 @@ func TestLoadDefaultSchedulingConfig(t *testing.T) {
 	}
 	if cfg.Gateway.Scheduling.SlotCleanupInterval != 30*time.Second {
 		t.Fatalf("SlotCleanupInterval = %v, want 30s", cfg.Gateway.Scheduling.SlotCleanupInterval)
+	}
+}
+
+func TestLoadGrokFreeQuotaGateDefaults(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, GatewayGrokConfig{
+		FreeQuotaSoftGateEnabled: true, FreeQuotaTokenLimit: 500_000, FreeQuotaSoftGatePercent: 95,
+		FreeQuotaWindowHours: 24, FreeQuotaStatsCacheSeconds: 60,
+	}, cfg.Gateway.Grok)
+}
+
+func TestLoadDefaultUpstreamAllowlistAcceptsDomesticProviderDefaults(t *testing.T) {
+	resetViperWithJWTSecret(t)
+
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	for _, rawURL := range []string{
+		"https://api.moonshot.cn",
+		"https://open.bigmodel.cn/api/paas",
+		"https://api.deepseek.com",
+	} {
+		t.Run(rawURL, func(t *testing.T) {
+			_, err := urlvalidator.ValidateHTTPSURL(rawURL, urlvalidator.ValidationOptions{
+				AllowedHosts:     cfg.Security.URLAllowlist.UpstreamHosts,
+				RequireAllowlist: true,
+				AllowPrivate:     cfg.Security.URLAllowlist.AllowPrivateHosts,
+			})
+			require.NoError(t, err)
+		})
 	}
 }
 
@@ -181,12 +325,12 @@ func TestLoadOpenAIHTTP2DisabledFromEnv(t *testing.T) {
 	require.False(t, cfg.Gateway.OpenAIHTTP2.Enabled)
 }
 
-func TestLoadDefaultOpenAIResponseHeaderTimeoutUnlimited(t *testing.T) {
+func TestLoadDefaultOpenAIResponseHeaderTimeout(t *testing.T) {
 	resetViperWithJWTSecret(t)
 
 	cfg, err := Load()
 	require.NoError(t, err)
-	require.Equal(t, 0, cfg.Gateway.OpenAIResponseHeaderTimeout)
+	require.Equal(t, 600, cfg.Gateway.OpenAIResponseHeaderTimeout)
 }
 
 func TestLoadOpenAIResponseHeaderTimeoutFromEnv(t *testing.T) {
@@ -196,6 +340,32 @@ func TestLoadOpenAIResponseHeaderTimeoutFromEnv(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, 1800, cfg.Gateway.OpenAIResponseHeaderTimeout)
+}
+
+func TestLoadGrokResponseHeaderTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		want      int
+		invalid   bool
+	}{
+		{"default", "", 120, false},
+		{"zero uses transport default", "0", 0, false},
+		{"upper limit", "1800", 1800, false},
+		{"too high", "1801", 0, true},
+		{"negative", "-1", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("GATEWAY_GROK_RESPONSE_HEADER_TIMEOUT", tc.env)
+			cfg, err := Load()
+			if tc.invalid {
+				require.ErrorContains(t, err, "gateway.grok_response_header_timeout")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Gateway.GrokResponseHeaderTimeout)
+		})
+	}
 }
 
 func TestLoadOpenAIWSStickyTTLCompatibility(t *testing.T) {
@@ -795,6 +965,8 @@ func TestNormalizeStringSlice(t *testing.T) {
 }
 
 func TestGetServerAddressFromEnv(t *testing.T) {
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("DATA_DIR", "")
 	t.Setenv("SERVER_HOST", "127.0.0.1")
 	t.Setenv("SERVER_PORT", "9090")
 
@@ -802,6 +974,17 @@ func TestGetServerAddressFromEnv(t *testing.T) {
 	if address != "127.0.0.1:9090" {
 		t.Fatalf("GetServerAddress() = %q", address)
 	}
+}
+
+func TestGetServerAddressFromConfigFile(t *testing.T) {
+	configFile := filepath.Join(t.TempDir(), "setup.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte("server:\n  host: 192.0.2.40\n  port: 9191\n"), 0o600))
+	t.Setenv("CONFIG_FILE", configFile)
+	t.Setenv("DATA_DIR", "")
+	t.Setenv("SERVER_HOST", "")
+	t.Setenv("SERVER_PORT", "")
+
+	require.Equal(t, "192.0.2.40:9191", GetServerAddress())
 }
 
 func TestValidateAbsoluteHTTPURL(t *testing.T) {
@@ -1828,8 +2011,8 @@ func TestLoad_DefaultGatewayUsageRecordConfig(t *testing.T) {
 	if cfg.Gateway.UsageRecord.TaskTimeoutSeconds != 5 {
 		t.Fatalf("task_timeout_seconds = %d, want 5", cfg.Gateway.UsageRecord.TaskTimeoutSeconds)
 	}
-	if cfg.Gateway.UsageRecord.OverflowPolicy != UsageRecordOverflowPolicySample {
-		t.Fatalf("overflow_policy = %s, want %s", cfg.Gateway.UsageRecord.OverflowPolicy, UsageRecordOverflowPolicySample)
+	if cfg.Gateway.UsageRecord.OverflowPolicy != UsageRecordOverflowPolicySync {
+		t.Fatalf("overflow_policy = %s, want %s", cfg.Gateway.UsageRecord.OverflowPolicy, UsageRecordOverflowPolicySync)
 	}
 	if cfg.Gateway.UsageRecord.OverflowSamplePercent != 10 {
 		t.Fatalf("overflow_sample_percent = %d, want 10", cfg.Gateway.UsageRecord.OverflowSamplePercent)
@@ -1861,6 +2044,43 @@ func TestLoad_DefaultGatewayUsageRecordConfig(t *testing.T) {
 	if cfg.Gateway.UsageRecord.AutoScaleCooldownSeconds != 10 {
 		t.Fatalf("auto_scale_cooldown_seconds = %d, want 10", cfg.Gateway.UsageRecord.AutoScaleCooldownSeconds)
 	}
+}
+
+// 默认值改为 sync 后，显式配置 sample/drop 的部署必须保持原样（V01-AC46）。
+func TestLoad_ExplicitGatewayUsageRecordOverflowPolicyPreserved(t *testing.T) {
+	t.Run("config file sample", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		tempDir := t.TempDir()
+		configPath := filepath.Join(tempDir, "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte("gateway:\n  usage_record:\n    overflow_policy: sample\n    overflow_sample_percent: 25\n"), 0o644))
+		t.Setenv("DATA_DIR", tempDir)
+
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, UsageRecordOverflowPolicySample, cfg.Gateway.UsageRecord.OverflowPolicy)
+		require.Equal(t, 25, cfg.Gateway.UsageRecord.OverflowSamplePercent)
+	})
+
+	t.Run("config file drop", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		tempDir := t.TempDir()
+		configPath := filepath.Join(tempDir, "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte("gateway:\n  usage_record:\n    overflow_policy: drop\n"), 0o644))
+		t.Setenv("DATA_DIR", tempDir)
+
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, UsageRecordOverflowPolicyDrop, cfg.Gateway.UsageRecord.OverflowPolicy)
+	})
+
+	t.Run("env sample", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_USAGE_RECORD_OVERFLOW_POLICY", "sample")
+
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, UsageRecordOverflowPolicySample, cfg.Gateway.UsageRecord.OverflowPolicy)
+	})
 }
 
 func TestLoad_DefaultGatewayImageStreamConfig(t *testing.T) {

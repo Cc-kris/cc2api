@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,9 +39,7 @@ func TestCreateGeminiTestPayload_ImageModel(t *testing.T) {
 }
 
 func TestProcessGeminiStream_EmitsImageEvent(t *testing.T) {
-	t.Parallel()
-	gin.SetMode(gin.TestMode)
-
+	// newTestContext sets Gin's process-wide mode, so this test cannot run in parallel.
 	ctx, recorder := newTestContext()
 	svc := &AccountTestService{}
 
@@ -56,4 +54,15 @@ func TestProcessGeminiStream_EmitsImageEvent(t *testing.T) {
 	require.Contains(t, body, "\"type\":\"image\"")
 	require.Contains(t, body, "\"image_url\":\"data:image/png;base64,QUJD\"")
 	require.Contains(t, body, "\"mime_type\":\"image/png\"")
+}
+
+func TestGeminiDefaultTestModel(t *testing.T) {
+	t.Parallel()
+
+	googleOne := &Account{Platform: PlatformGemini, Type: AccountTypeOAuth, Credentials: map[string]any{"oauth_type": "google_one"}}
+	require.Equal(t, geminicli.GoogleOneModels[0].ID, geminiDefaultTestModel(googleOne))
+	require.Contains(t, googleOne.GetModelMapping(), geminiDefaultTestModel(googleOne))
+
+	apiKey := &Account{Platform: PlatformGemini, Type: AccountTypeAPIKey}
+	require.Equal(t, geminicli.DefaultTestModel, geminiDefaultTestModel(apiKey))
 }

@@ -7,7 +7,29 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+func TestOpenAIRequestViewAppliesMultiplePatchesWithoutDecodingNumbers(t *testing.T) {
+	view := newOpenAIRequestView([]byte(`{"model":"gpt-5","reasoning":{"effort":"minimal"},"input":[{"type":"message","nonce":9007199254740993}],"sequence":1e1000000}`))
+	view.MarkPatchSet("model", "gpt-5.5")
+	view.MarkPatchSet("reasoning.effort", "none")
+	view.MarkPatchDelete("sequence")
+	patched, err := view.ApplyPatches()
+	require.NoError(t, err)
+	require.Equal(t, "9007199254740993", gjson.GetBytes(patched, "input.0.nonce").Raw)
+	require.False(t, gjson.GetBytes(patched, "sequence").Exists())
+	require.Equal(t, "none", gjson.GetBytes(patched, "reasoning.effort").String())
+}
+
+func TestOpenAIRequestViewDisablePatches(t *testing.T) {
+	view := newOpenAIRequestView([]byte(`{"model":"gpt-5"}`))
+	view.MarkPatchSet("model", "gpt-5.5")
+	view.DisablePatches()
+	require.False(t, view.HasPatches())
+	_, err := view.ApplyPatches()
+	require.Error(t, err)
+}
 
 func TestExtractOpenAIRequestMetaFromBody(t *testing.T) {
 	tests := []struct {
@@ -48,6 +70,24 @@ func TestExtractOpenAIRequestMetaFromBody(t *testing.T) {
 			require.Equal(t, tt.wantPromptKey, promptKey)
 		})
 	}
+}
+
+func TestOpenAICompatResponsesTerminalEventIncludesCancellationAndError(t *testing.T) {
+	for _, eventType := range []string{
+		"response.completed",
+		"response.done",
+		"response.incomplete",
+		"response.failed",
+		"response.cancelled",
+		"response.canceled",
+		"error",
+	} {
+		t.Run(eventType, func(t *testing.T) {
+			require.True(t, isOpenAICompatResponsesTerminalEvent(eventType))
+		})
+	}
+
+	require.False(t, isOpenAICompatResponsesTerminalEvent("response.output_text.delta"))
 }
 
 func TestExtractOpenAIReasoningEffortFromBody(t *testing.T) {
@@ -136,9 +176,9 @@ func TestGetOpenAIRequestBodyMap_WriteBackContextCache(t *testing.T) {
 
 	cached, ok := c.Get(OpenAIParsedRequestBodyKey)
 	require.True(t, ok)
-	cachedMap, ok := cached.(map[string]any)
+	cache, ok := cached.(openAIParsedRequestBodyCache)
 	require.True(t, ok)
-	require.Equal(t, got, cachedMap)
+	require.Equal(t, got, cache.reqBody)
 }
 
 func TestSanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(t *testing.T) {
@@ -197,4 +237,20 @@ func TestSanitizeEmptyBase64InputImagesInOpenAIBody(t *testing.T) {
 			]}
 		]
 	}`, string(body))
+}
+
+// V06-T69 / AC153 (b1c4be4ac): a body map written back by one parse must not be
+// reused when the same gin.Context later receives different request bytes.
+func TestGetOpenAIRequestBodyMap_WriteBackIgnoresDifferentBodyBytes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+
+	first, err := getOpenAIRequestBodyMap(c, []byte(`{"model":"first-model","stream":true}`))
+	require.NoError(t, err)
+	require.Equal(t, "first-model", first["model"])
+
+	second, err := getOpenAIRequestBodyMap(c, []byte(`{"model":"second-model","stream":true}`))
+	require.NoError(t, err)
+	require.Equal(t, "second-model", second["model"])
 }

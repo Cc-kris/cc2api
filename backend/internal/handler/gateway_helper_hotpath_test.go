@@ -177,8 +177,8 @@ func TestSetClaudeCodeClientContext_FastPathAndStrictPath(t *testing.T) {
 	})
 }
 
-func TestSetClaudeCodeClientContext_ReuseParsedRequestAndContextCache(t *testing.T) {
-	t.Run("reuse parsed request without body unmarshal", func(t *testing.T) {
+func TestSetClaudeCodeClientContext_UsesOnlyCurrentRequest(t *testing.T) {
+	t.Run("reuse parsed request without retaining it", func(t *testing.T) {
 		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
 		c.Request.Header.Set("User-Agent", "claude-cli/1.0.1")
 		c.Request.Header.Set("X-App", "claude-code")
@@ -196,9 +196,13 @@ func TestSetClaudeCodeClientContext_ReuseParsedRequestAndContextCache(t *testing
 		// body 非法 JSON，如果函数复用 parsedReq 成功则仍应判定为 Claude Code。
 		SetClaudeCodeClientContext(c, []byte(`{invalid`), parsedReq)
 		require.True(t, service.IsClaudeCodeClient(c.Request.Context()))
+		require.Empty(t, c.Keys, "client validation must not retain the parsed request graph")
+
+		SetClaudeCodeClientContext(c, []byte(`{invalid`), nil)
+		require.False(t, service.IsClaudeCodeClient(c.Request.Context()), "a later check must not inherit parsed request state")
 	})
 
-	t.Run("reuse context cache without body unmarshal", func(t *testing.T) {
+	t.Run("ignore a Responses map in the same context", func(t *testing.T) {
 		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
 		c.Request.Header.Set("User-Agent", "claude-cli/1.0.1")
 		c.Request.Header.Set("X-App", "claude-code")
@@ -213,7 +217,7 @@ func TestSetClaudeCodeClientContext_ReuseParsedRequestAndContextCache(t *testing
 		})
 
 		SetClaudeCodeClientContext(c, []byte(`{invalid`), nil)
-		require.True(t, service.IsClaudeCodeClient(c.Request.Context()))
+		require.False(t, service.IsClaudeCodeClient(c.Request.Context()))
 	})
 }
 

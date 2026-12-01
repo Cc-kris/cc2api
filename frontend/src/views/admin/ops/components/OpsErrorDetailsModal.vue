@@ -91,6 +91,7 @@ const phaseSelectOptions = computed(() => {
     { value: 'auth', label: t('admin.ops.errorDetails.phase.auth') || 'auth' },
     { value: 'routing', label: t('admin.ops.errorDetails.phase.routing') || 'routing' },
     { value: 'upstream', label: t('admin.ops.errorDetails.phase.upstream') || 'upstream' },
+    { value: 'account_auth', label: t('admin.ops.errorDetails.phase.accountAuth') },
     { value: 'network', label: t('admin.ops.errorDetails.phase.network') || 'network' },
     { value: 'internal', label: t('admin.ops.errorDetails.phase.internal') || 'internal' }
   ]

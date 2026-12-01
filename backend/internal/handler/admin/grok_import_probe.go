@@ -13,6 +13,7 @@ import (
 const (
 	grokImportProbeConcurrency = 3
 	grokImportProbeTimeout     = 25 * time.Second
+	grokImportProbeQueueLimit  = 64
 )
 
 type grokImportProber interface {
@@ -27,6 +28,7 @@ type grokImportProbeTask struct {
 type grokImportProbeScheduler struct {
 	mu          sync.Mutex
 	queue       []grokImportProbeTask
+	outstanding map[int64]struct{} // includes queued and running account IDs
 	concurrency int
 	workers     int
 	maxWorkers  int
@@ -48,6 +50,7 @@ func newGrokImportProbeScheduler(concurrency int, timeout time.Duration) *grokIm
 	return &grokImportProbeScheduler{
 		concurrency: concurrency,
 		timeout:     timeout,
+		outstanding: make(map[int64]struct{}),
 	}
 }
 
@@ -60,6 +63,16 @@ func (s *grokImportProbeScheduler) schedule(prober grokImportProber, account *se
 	}
 
 	s.mu.Lock()
+	if _, exists := s.outstanding[account.ID]; exists {
+		s.mu.Unlock()
+		return
+	}
+	if len(s.queue) >= grokImportProbeQueueLimit {
+		s.mu.Unlock()
+		slog.Debug("grok_import_active_probe_dropped", "account_id", account.ID, "reason", "queue_full")
+		return
+	}
+	s.outstanding[account.ID] = struct{}{}
 	s.queue = append(s.queue, grokImportProbeTask{prober: prober, accountID: account.ID})
 	if s.workers < s.concurrency {
 		s.workers++
@@ -78,6 +91,9 @@ func (s *grokImportProbeScheduler) worker() {
 			return
 		}
 		s.run(task.prober, task.accountID)
+		s.mu.Lock()
+		delete(s.outstanding, task.accountID)
+		s.mu.Unlock()
 	}
 }
 
@@ -108,8 +124,7 @@ func (s *grokImportProbeScheduler) run(prober grokImportProber, accountID int64)
 		}
 	}()
 
-	// Queue time is intentionally excluded: every imported account is probed,
-	// while this timeout only bounds the actual upstream probe execution.
+	// An accepted task's timeout starts when a worker takes it, not while queued.
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 	defer cancel()
 	result, err := prober.QueryQuota(ctx, accountID)

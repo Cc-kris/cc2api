@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +19,104 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
+
+const openAIWSRateLimitWireHost = "ws-ratelimit-fixture.invalid"
+
+// Serve real HTTP handshake bytes and hijacked WebSocket frames over net.Pipe.
+// The transport has no proxy, redirects, or dial path outside the fixture.
+func newOpenAIWSRateLimitWireClient(t *testing.T, handler http.HandlerFunc) *http.Client {
+	t.Helper()
+	ln := &openAIWSRateLimitPipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(ln) }()
+	transport := &http.Transport{DialContext: ln.dialContext}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		closeErr := server.Close()
+		_ = ln.Close()
+		require.NoError(t, closeErr)
+		require.ErrorIs(t, <-served, http.ErrServerClosed)
+	})
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+type openAIWSRateLimitPipeListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	mu    sync.Mutex
+	pipes []net.Conn // close client ends even after the server has hijacked its end
+}
+
+func (l *openAIWSRateLimitPipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (*openAIWSRateLimitPipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func (l *openAIWSRateLimitPipeListener) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	select {
+	case <-l.done:
+		return nil
+	default:
+		close(l.done)
+	}
+	for _, conn := range l.pipes {
+		_ = conn.Close()
+	}
+	return nil
+}
+
+func (l *openAIWSRateLimitPipeListener) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if network != "tcp" || addr != openAIWSRateLimitWireHost+":80" {
+		return nil, fmt.Errorf("unexpected rate-limit fixture dial: %s %s", network, addr)
+	}
+	l.mu.Lock()
+	select {
+	case <-l.done:
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	default:
+	}
+	client, server := net.Pipe()
+	l.pipes = append(l.pipes, client)
+	l.mu.Unlock()
+
+	var err error
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.done:
+		err = net.ErrClosed
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	_ = client.Close()
+	_ = server.Close()
+	return nil, err
+}
+
+type openAIWSRateLimitWireDialer struct{ openAIWSClientDialer }
+
+func (d openAIWSRateLimitWireDialer) Dial(ctx context.Context, target string, headers http.Header, proxy string) (openAIWSClientConn, int, http.Header, error) {
+	// The production dialer uses a different HTTP client when a proxy is set.
+	if target != "ws://"+openAIWSRateLimitWireHost+"/v1/responses" || proxy != "" {
+		return nil, 0, nil, errors.New("unexpected rate-limit fixture websocket target or proxy")
+	}
+	return d.openAIWSClientDialer.Dial(ctx, target, headers, "")
+}
 
 type openAIWSRateLimitSignalRepo struct {
 	stubOpenAIAccountRepo
@@ -88,20 +189,21 @@ func TestOpenAIGatewayService_Forward_WSv2ErrorEventUsageLimitPersistsRateLimit(
 
 	resetAt := time.Now().Add(2 * time.Hour).Unix()
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	peerResult := make(chan error, 1)
+	wsClient := newOpenAIWSRateLimitWireClient(t, func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
-			t.Errorf("upgrade websocket failed: %v", err)
+			peerResult <- err
 			return
 		}
 		defer func() { _ = conn.Close() }()
 
 		var req map[string]any
 		if err := conn.ReadJSON(&req); err != nil {
-			t.Errorf("read ws request failed: %v", err)
+			peerResult <- err
 			return
 		}
-		_ = conn.WriteJSON(map[string]any{
+		peerResult <- conn.WriteJSON(map[string]any{
 			"type": "error",
 			"error": map[string]any{
 				"code":      "rate_limit_exceeded",
@@ -110,8 +212,7 @@ func TestOpenAIGatewayService_Forward_WSv2ErrorEventUsageLimitPersistsRateLimit(
 				"resets_at": resetAt,
 			},
 		})
-	}))
-	defer wsServer.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -140,7 +241,7 @@ func TestOpenAIGatewayService_Forward_WSv2ErrorEventUsageLimitPersistsRateLimit(
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
+			"base_url": "http://" + openAIWSRateLimitWireHost,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -148,6 +249,9 @@ func TestOpenAIGatewayService_Forward_WSv2ErrorEventUsageLimitPersistsRateLimit(
 	}
 	repo := &openAIWSRateLimitSignalRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}}
 	rateSvc := &RateLimitService{accountRepo: repo}
+	pool := newOpenAIWSConnPool(cfg)
+	pool.setClientDialerForTest(openAIWSRateLimitWireDialer{newOpenAIWSClientDialerWithHTTPClient(wsClient)})
+	t.Cleanup(pool.Close)
 	svc := &OpenAIGatewayService{
 		accountRepo:      repo,
 		rateLimitService: rateSvc,
@@ -156,6 +260,7 @@ func TestOpenAIGatewayService_Forward_WSv2ErrorEventUsageLimitPersistsRateLimit(
 		cfg:              cfg,
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     pool,
 	}
 
 	body := []byte(`{"model":"gpt-5.1","stream":false,"input":[{"type":"input_text","text":"hello"}]}`)
@@ -166,12 +271,18 @@ func TestOpenAIGatewayService_Forward_WSv2ErrorEventUsageLimitPersistsRateLimit(
 	require.Nil(t, upstream.lastReq, "WS 限流 error event 不应回退到同账号 HTTP")
 	require.Len(t, repo.rateLimitCalls, 1)
 	require.WithinDuration(t, time.Unix(resetAt, 0), repo.rateLimitCalls[0], 2*time.Second)
+	select {
+	case err := <-peerResult:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("websocket peer did not finish sending the error event")
+	}
 }
 
 func TestOpenAIGatewayService_Forward_WSv2Handshake429PersistsRateLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsClient := newOpenAIWSRateLimitWireClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-codex-primary-used-percent", "100")
 		w.Header().Set("x-codex-primary-reset-after-seconds", "7200")
 		w.Header().Set("x-codex-primary-window-minutes", "10080")
@@ -180,8 +291,7 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake429PersistsRateLimit(t *testi
 		w.Header().Set("x-codex-secondary-window-minutes", "300")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_exceeded","message":"rate limited"}}`))
-	}))
-	defer server.Close()
+	})
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -210,7 +320,7 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake429PersistsRateLimit(t *testi
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": server.URL,
+			"base_url": "http://" + openAIWSRateLimitWireHost,
 		},
 		Extra: map[string]any{
 			"responses_websockets_v2_enabled": true,
@@ -218,6 +328,9 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake429PersistsRateLimit(t *testi
 	}
 	repo := &openAIWSRateLimitSignalRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}}
 	rateSvc := &RateLimitService{accountRepo: repo}
+	pool := newOpenAIWSConnPool(cfg)
+	pool.setClientDialerForTest(openAIWSRateLimitWireDialer{newOpenAIWSClientDialerWithHTTPClient(wsClient)})
+	t.Cleanup(pool.Close)
 	svc := &OpenAIGatewayService{
 		accountRepo:      repo,
 		rateLimitService: rateSvc,
@@ -226,6 +339,7 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake429PersistsRateLimit(t *testi
 		cfg:              cfg,
 		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     pool,
 	}
 
 	body := []byte(`{"model":"gpt-5.1","stream":false,"input":[{"type":"input_text","text":"hello"}]}`)
@@ -254,15 +368,12 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
 	resetAt := time.Now().Add(90 * time.Minute).Unix()
-	captureConn := &openAIWSCaptureConn{
-		events: [][]byte{
-			[]byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":PLACEHOLDER}}`),
-		},
-	}
-	captureConn.events[0] = []byte(strings.ReplaceAll(string(captureConn.events[0]), "PLACEHOLDER", strconv.FormatInt(resetAt, 10)))
+	errorEvent := fmt.Sprintf(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d}}`, resetAt)
+	captureConn := &openAIWSCaptureConn{events: [][]byte{[]byte(errorEvent)}}
 	captureDialer := &openAIWSCaptureDialer{conn: captureConn}
 	pool := newOpenAIWSConnPool(cfg)
 	pool.setClientDialerForTest(captureDialer)
+	t.Cleanup(pool.Close)
 
 	account := Account{
 		ID:          503,
@@ -293,7 +404,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 	}
 
 	serverErrCh := make(chan error, 1)
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	wsClient := newOpenAIWSRateLimitWireClient(t, func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
 		if err != nil {
 			serverErrCh <- err
@@ -321,11 +432,10 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 		}
 
 		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, &account, "sk-test", firstMessage, nil)
-	}))
-	defer wsServer.Close()
+	})
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws://"+openAIWSRateLimitWireHost, &coderws.DialOptions{HTTPClient: wsClient})
 	cancelDial()
 	require.NoError(t, err)
 	defer func() { _ = clientConn.CloseNow() }()
@@ -334,6 +444,15 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","stream":false}`))
 	cancelWrite()
 	require.NoError(t, err)
+
+	// net.Pipe has no kernel buffer: read the relayed frame before waiting for
+	// the server to finish, and verify the client sees the original error.
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+	messageType, payload, err := clientConn.Read(readCtx)
+	cancelRead()
+	require.NoError(t, err)
+	require.Equal(t, coderws.MessageText, messageType)
+	require.JSONEq(t, errorEvent, string(payload))
 
 	select {
 	case serverErr := <-serverErrCh:
@@ -350,7 +469,10 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ExhaustedSnapshotDoesNotS
 		updateExtraCh: make(chan map[string]any, 1),
 		rateLimitCh:   make(chan time.Time, 1),
 	}
-	svc := &OpenAIGatewayService{accountRepo: repo}
+	svc := &OpenAIGatewayService{
+		accountRepo:           repo,
+		codexSnapshotThrottle: newAccountWriteThrottle(openAICodexSnapshotPersistMinInterval),
+	}
 	snapshot := &OpenAICodexUsageSnapshot{
 		PrimaryUsedPercent:         ptrFloat64WS(100),
 		PrimaryResetAfterSeconds:   ptrIntWS(3600),
@@ -380,7 +502,10 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_NonExhaustedSnapshotDoesN
 		updateExtraCh: make(chan map[string]any, 1),
 		rateLimitCh:   make(chan time.Time, 1),
 	}
-	svc := &OpenAIGatewayService{accountRepo: repo}
+	svc := &OpenAIGatewayService{
+		accountRepo:           repo,
+		codexSnapshotThrottle: newAccountWriteThrottle(openAICodexSnapshotPersistMinInterval),
+	}
 	snapshot := &OpenAICodexUsageSnapshot{
 		PrimaryUsedPercent:         ptrFloat64WS(94),
 		PrimaryResetAfterSeconds:   ptrIntWS(3600),

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -64,6 +65,13 @@ func extractClaudeCodeSessionIDFromPayload(body []byte) string {
 // internal probes and incomplete request contexts instead of creating a cache
 // identity that could be shared by unrelated tenants.
 func resolveGrokCacheIdentity(c *gin.Context, body []byte, explicitKey, upstreamModel string) string {
+	return resolveGrokCacheIdentityFromSeed(c, body, explicitGrokCacheSeed(c, body, explicitKey), upstreamModel)
+}
+
+// Adapters may take the explicit seed from the original request before a
+// conversion removes metadata or continuation fields. Derive content-based
+// fallbacks from the converted request so its normalized tool prefix counts.
+func resolveGrokCacheIdentityFromSeed(c *gin.Context, body []byte, seed, upstreamModel string) string {
 	apiKeyID := getAPIKeyIDFromContext(c)
 	if apiKeyID <= 0 {
 		return ""
@@ -80,7 +88,6 @@ func resolveGrokCacheIdentity(c *gin.Context, body []byte, explicitKey, upstream
 		return ""
 	}
 
-	seed := explicitGrokCacheSeed(c, body, explicitKey)
 	if seed == "" {
 		seed = deriveOpenAIStablePrefixSessionSeed(body)
 		if seed == "" {
@@ -109,16 +116,28 @@ func explicitGrokCacheSeed(c *gin.Context, body []byte, explicitKey string) stri
 	if seed == "" {
 		seed = explicitOpenAIHeaderSessionID(c)
 	}
+	if seed == "" {
+		// Clients can give recap/title requests a new conversation header but
+		// retain their parent prompt cache key.
+		seed = grokCacheBodySeed(body, "prompt_cache_key")
+	}
 	if seed == "" && c != nil {
 		seed = strings.TrimSpace(c.GetHeader(grokConversationIDHeader))
-	}
-	if seed == "" && len(body) > 0 {
-		seed = strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
 	}
 	if seed == "" {
 		seed = strings.TrimSpace(explicitKey)
 	}
+	if seed == "" {
+		seed = grokCacheBodySeed(body, "previous_response_id")
+	}
 	return seed
+}
+
+func grokCacheBodySeed(body []byte, field string) string {
+	if value := gjson.GetBytes(body, field); value.Type == gjson.String {
+		return strings.TrimSpace(value.String())
+	}
+	return ""
 }
 
 func isGrokRequestContext(c *gin.Context) bool {
@@ -196,34 +215,73 @@ func hasGrokResponsesToolIntent(body []byte) bool {
 // client-specific opt-in headers. Operators can explicitly disable this per
 // account when native search tools would change the desired behavior (#4486).
 func applyGrokFreeMessagesFunctionToolCacheRoute(body, intentSourceBody []byte, account *Account, cacheIdentity string) ([]byte, error) {
-	allowPureClientTools, _ := grokClientToolCacheAccountPolicy(account)
-	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity, allowPureClientTools, true)
+	allowed, _ := grokClientToolCacheAccountPolicy(account)
+	if !allowed {
+		return body, nil
+	}
+	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity)
 }
 
-// applyGrokFreeRequestToolCacheRoute also accepts a request-scoped opt-in. The
-// sub2api header is consumed locally because buildGrokResponsesRequest only
-// forwards the explicitly supported OpenAI-Beta header from downstream.
-func applyGrokFreeRequestToolCacheRoute(c *gin.Context, body, intentSourceBody []byte, account *Account, cacheIdentity string) ([]byte, error) {
-	allowPureClientTools, accountPolicyExplicit := grokClientToolCacheAccountPolicy(account)
-	requestOptOut := false
-	if c != nil {
-		switch strings.ToLower(strings.TrimSpace(c.GetHeader(grokClientToolCacheOptInHeader))) {
-		case "1", "true", "yes", "on", "prefer-cache":
-			allowPureClientTools = true
-		case "0", "false", "no", "off":
-			allowPureClientTools = false
-			requestOptOut = true
-		}
+// grokClientToolCacheRequestOverride is consumed by the gateway only. Treat
+// an unrecognized nonempty value as an opt-out rather than mutating tools.
+func grokClientToolCacheRequestOverride(c *gin.Context) (enabled, present bool) {
+	if c == nil || c.Request == nil {
+		return false, false
 	}
-	if !allowPureClientTools && !accountPolicyExplicit && !requestOptOut && isGrokClaudeDesktopResponsesCacheRequest(c) {
+	switch strings.ToLower(strings.TrimSpace(c.GetHeader(grokClientToolCacheOptInHeader))) {
+	case "":
+		return false, false
+	case "1", "true", "yes", "on", "prefer-cache":
+		return true, true
+	default:
+		return false, true
+	}
+}
+
+func grokClientToolCachePolicyMalformed(account *Account) bool {
+	if account == nil {
+		return false
+	}
+	value, exists := account.Extra[grokClientToolCacheOptInExtraKey]
+	_, valid := value.(bool)
+	return exists && !valid
+}
+
+// Tool-free requests never need an override to broaden eligibility. Honor
+// local opt-outs without dropping the otherwise independent cache identity.
+func allowsGrokToolFreeCacheAugmentation(c *gin.Context, account *Account) bool {
+	allowed, _ := grokClientToolCacheAccountPolicy(account)
+	enabled, present := grokClientToolCacheRequestOverride(c)
+	return allowed && (!present || enabled)
+}
+
+func applyGrokFreeRequestToolCacheRoute(c *gin.Context, body, intentSourceBody []byte, account *Account, cacheIdentity string) ([]byte, error) {
+	if grokClientToolCachePolicyMalformed(account) {
+		return body, nil
+	}
+	allowPureClientTools, accountPolicyExplicit := grokClientToolCacheAccountPolicy(account)
+	if enabled, present := grokClientToolCacheRequestOverride(c); present {
+		if !enabled {
+			return body, nil
+		}
+		allowPureClientTools = true
+	} else if !allowPureClientTools && !accountPolicyExplicit && isGrokClaudeDesktopResponsesCacheRequest(c) {
+		// The downstream account check still requires positive Free evidence.
 		allowPureClientTools = true
 	}
-	// A function merely named web_search/x_search is still a client function.
-	// Known Free OAuth accounts use the cache route by default; a request-scoped
-	// opt-in may override an account opt-out, while an explicit request opt-out
-	// always wins. The legacy Claude fingerprint remains only as a compatibility
-	// fallback when no account policy has been recorded (#4486).
-	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity, allowPureClientTools, allowPureClientTools)
+	if !allowPureClientTools {
+		return body, nil
+	}
+	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity)
+}
+
+func applyGrokFreeResponsesToolCacheRoute(c *gin.Context, body, original, normalized []byte, account *Account, cacheIdentity string) ([]byte, error) {
+	// Sanitization can remove an unsupported explicit choice. Its absence on
+	// the wire does not grant permission to add callable native search tools.
+	if !grokFreeCacheSupportsChoice(gjson.GetBytes(original, "tool_choice")) {
+		return body, nil
+	}
+	return applyGrokFreeRequestToolCacheRoute(c, body, normalized, account, cacheIdentity)
 }
 
 // grokClientToolCacheAccountPolicy is intentionally strict for configured
@@ -276,7 +334,7 @@ func isGrokClaudeDesktopResponsesCacheRequest(c *gin.Context) bool {
 	return strings.TrimSpace(c.GetHeader("X-Claude-Code-Session-Id")) != ""
 }
 
-func applyGrokFreeToolCacheRoute(body, intentSourceBody []byte, account *Account, cacheIdentity string, allowPureClientTools, allowFunctionSearch bool) ([]byte, error) {
+func applyGrokFreeToolCacheRoute(body, intentSourceBody []byte, account *Account, cacheIdentity string) ([]byte, error) {
 	if strings.TrimSpace(cacheIdentity) == "" || !isKnownGrokFreeAccount(account) {
 		return body, nil
 	}
@@ -285,12 +343,7 @@ func applyGrokFreeToolCacheRoute(body, intentSourceBody []byte, account *Account
 	if !isGrokFreeCacheFunctionToolIntent(intentTools, intentToolChoice) {
 		return body, nil
 	}
-	if intentToolChoice.Type == gjson.String && strings.TrimSpace(intentToolChoice.String()) == grokFreeCacheDisabledToolChoice {
-		// Adding native cache-routing tools cannot change behavior when the
-		// client has explicitly disabled all tool execution.
-		return appendGrokFreeCacheNativeToolsWithPolicy(body, true, false)
-	}
-	return appendGrokFreeCacheNativeToolsWithPolicy(body, allowPureClientTools, allowFunctionSearch)
+	return appendGrokFreeCacheNativeTools(body, true)
 }
 
 func isKnownGrokFreeAccount(account *Account) bool {
@@ -315,10 +368,13 @@ func isKnownGrokFreeAccount(account *Account) bool {
 		// xAI deliberately reports an empty plan for Free accounts; only paid
 		// subscriptions receive a SuperGrok plan/monthly limit. A successful
 		// monthly billing observation with no paid signal is therefore positive
-		// Free evidence, not an unknown tier. Keep partial probes fail-closed.
-		if strings.TrimSpace(billing.MonthlyUpdatedAt) != "" ||
+		// Free evidence, not an unknown tier. A failed monthly refresh can
+		// retain an older MonthlyUpdatedAt; do not infer Free from it.
+		monthlyFailed := slices.Contains(billing.FailedWindows, "monthly") ||
+			(billing.MonthlyStatusCode != 0 && (billing.MonthlyStatusCode < http.StatusOK || billing.MonthlyStatusCode >= http.StatusMultipleChoices))
+		if !monthlyFailed && (strings.TrimSpace(billing.MonthlyUpdatedAt) != "" ||
 			(billing.StatusCode >= http.StatusOK && billing.StatusCode < http.StatusMultipleChoices &&
-				!billing.Partial && len(billing.FailedWindows) == 0) {
+				!billing.Partial && len(billing.FailedWindows) == 0)) {
 			inferredFreeSignal = true
 		}
 	}
@@ -390,6 +446,10 @@ func isGrokFreeCacheFunctionToolIntent(tools, toolChoice gjson.Result) bool {
 			}
 		}
 	}
+	return grokFreeCacheSupportsChoice(toolChoice)
+}
+
+func grokFreeCacheSupportsChoice(toolChoice gjson.Result) bool {
 	if !toolChoice.Exists() {
 		return true
 	}
@@ -397,7 +457,7 @@ func isGrokFreeCacheFunctionToolIntent(tools, toolChoice gjson.Result) bool {
 		return false
 	}
 	switch strings.TrimSpace(toolChoice.String()) {
-	case "auto", grokFreeCacheDisabledToolChoice:
+	case "auto":
 		return true
 	default:
 		return false
@@ -409,10 +469,6 @@ func appendMissingGrokFreeCacheNativeTools(body []byte) ([]byte, error) {
 }
 
 func appendGrokFreeCacheNativeTools(body []byte, allowPureClientTools bool) ([]byte, error) {
-	return appendGrokFreeCacheNativeToolsWithPolicy(body, allowPureClientTools, true)
-}
-
-func appendGrokFreeCacheNativeToolsWithPolicy(body []byte, allowPureClientTools, allowFunctionSearch bool) ([]byte, error) {
 	tools := gjson.GetBytes(body, "tools")
 	if !tools.Exists() || !tools.IsArray() {
 		return body, nil
@@ -420,16 +476,6 @@ func appendGrokFreeCacheNativeToolsWithPolicy(body []byte, allowPureClientTools,
 
 	items := tools.Array()
 	if len(items) == 0 {
-		return body, nil
-	}
-	hasNativeSearch := false
-	for _, tool := range items {
-		switch strings.TrimSpace(tool.Get("type").String()) {
-		case "web_search", "x_search":
-			hasNativeSearch = true
-		}
-	}
-	if !allowPureClientTools && !allowFunctionSearch && !hasNativeSearch {
 		return body, nil
 	}
 	merged := make([]json.RawMessage, 0, len(items)+2)
@@ -445,7 +491,7 @@ func appendGrokFreeCacheNativeToolsWithPolicy(body []byte, allowPureClientTools,
 			}
 			// Grok Build may declare search as function tools. Convert to native
 			// entries so Free OAuth stays cache-capable without duplicate names.
-			if (name == "web_search" || name == "x_search") && allowFunctionSearch {
+			if name == "web_search" || name == "x_search" {
 				if present[name] {
 					continue
 				}
@@ -459,11 +505,6 @@ func appendGrokFreeCacheNativeToolsWithPolicy(body []byte, allowPureClientTools,
 					hasCompanionTool = true
 				}
 				continue
-			}
-			if name == "web_search" || name == "x_search" {
-				// Keep the client function intact and avoid adding a same-named
-				// native tool unless conversion was explicitly enabled.
-				present[name] = true
 			}
 			hasCompanionTool = true
 			merged = append(merged, json.RawMessage(tool.Raw))

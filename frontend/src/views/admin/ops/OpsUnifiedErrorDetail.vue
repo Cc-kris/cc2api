@@ -95,7 +95,7 @@
               <h2 class="detail-card__title">{{ t('admin.ops.unifiedErrorDetail.sections.requestChain') }}</h2>
               <div class="detail-grid">
                 <div class="detail-field">
-                  <div class="detail-field__label">{{ t('admin.ops.unifiedErrorDetail.fields.occurrence_time') }}</div>
+                  <div class="detail-field__label">{{ t('admin.ops.unifiedErrorDetail.fields.occurrenceTime') }}</div>
                   <div class="detail-field__value font-mono">{{ timeFallback(detail.raw_record.error_log?.created_at) }}</div>
                 </div>
                 <div class="detail-field">
@@ -710,6 +710,7 @@ const errorSubcategoryLabels: Record<string, string> = {
   upstream_permission_error: '上游权限错误',
   upstream_balance_error: '上游余额或额度不足',
   upstream_timeout: '上游超时',
+  upstream_context_canceled: '上游请求取消/连接中断',
   upstream_unavailable: '上游不可用',
   upstream_error: '上游错误',
   config_model_mapping_error: '配置或模型映射错误',
@@ -721,6 +722,7 @@ const errorSubcategoryLabels: Record<string, string> = {
 
 function formatSubcategory(value: string | null | undefined): string {
   if (!value) return t('admin.ops.unifiedErrorDetail.unclassified')
+  if (value === 'account_auth') return t('admin.ops.errorDetails.phase.accountAuth')
   return errorSubcategoryLabels[value] || value
 }
 

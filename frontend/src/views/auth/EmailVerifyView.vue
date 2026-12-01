@@ -272,10 +272,11 @@ onMounted(async () => {
       pendingAuthTokenField.value = registerData.pending_auth_token_field || activePendingSession?.token_field || 'pending_auth_token'
       pendingProvider.value = registerData.pending_provider || activePendingSession?.provider || ''
       pendingRedirect.value = registerData.pending_redirect || activePendingSession?.redirect || ''
-      pendingAdoptionDecision.value = registerData.pending_adoption_decision
+      const decision = registerData.pending_adoption_decision
+      pendingAdoptionDecision.value = decision
         ? {
-            adoptDisplayName: registerData.pending_adoption_decision.adopt_display_name === true,
-            adoptAvatar: registerData.pending_adoption_decision.adopt_avatar === true
+            adoptDisplayName: typeof decision.adopt_display_name === 'boolean' ? decision.adopt_display_name : undefined,
+            adoptAvatar: typeof decision.adopt_avatar === 'boolean' ? decision.adopt_avatar : undefined
           }
         : null
       hasRegisterData.value = !!(email.value && password.value)
@@ -500,16 +501,17 @@ async function handleVerify(): Promise<void> {
     }
 
     if (isPendingOAuthFlow()) {
+      const { adoptDisplayName, adoptAvatar } = pendingAdoptionDecision.value ?? {}
       const { data } = await apiClient.post<PendingOAuthCreateAccountResponse>(
         '/auth/oauth/pending/create-account',
         {
           email: email.value,
           password: password.value,
           verify_code: verifyCode.value.trim(),
-          invitation_code: invitationCode.value || undefined,
           ...oauthAffiliatePayload(affCode.value || loadAffiliateReferralCode()),
-          adopt_display_name: pendingAdoptionDecision.value?.adoptDisplayName,
-          adopt_avatar: pendingAdoptionDecision.value?.adoptAvatar
+          ...(invitationCode.value ? { invitation_code: invitationCode.value } : {}),
+          ...(typeof adoptDisplayName === 'boolean' ? { adopt_display_name: adoptDisplayName } : {}),
+          ...(typeof adoptAvatar === 'boolean' ? { adopt_avatar: adoptAvatar } : {})
         }
       )
       if (isPendingOAuthSessionResponse(data)) {

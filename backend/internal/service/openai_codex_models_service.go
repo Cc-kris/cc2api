@@ -21,7 +21,6 @@ import (
 var chatgptCodexModelsURL = "https://chatgpt.com/backend-api/codex/models"
 
 const (
-	codexModelsManifestBodyLimit    int64 = 8 << 20
 	codexModelsManifestErrorLimit   int64 = 2 << 10
 	codexModelsManifestRequestLimit       = 15 * time.Second
 )
@@ -53,13 +52,17 @@ func IsRetryableCodexModelsManifestError(err error) bool {
 // use the ChatGPT Codex backend; custom API-key accounts use their /v1/models
 // endpoint and standard OpenAI lists are converted to Codex's envelope.
 func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string) (*CodexModelsManifest, error) {
+	return s.fetchCodexModelsManifest(ctx, account, clientVersion, ifNoneMatch, nil)
+}
+
+func (s *OpenAIGatewayService) fetchCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string, oauthClient *http.Client) (*CodexModelsManifest, error) {
 	if account == nil {
 		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
 	}
 
 	clientVersion = strings.TrimSpace(clientVersion)
 	if clientVersion == "" {
-		clientVersion = openAICodexProbeVersion
+		clientVersion = CodexCanonicalClientVersion()
 	}
 
 	requestEndpoint := chatgptCodexModelsURL
@@ -130,9 +133,20 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Originator", "codex_cli_rs")
-	req.Header.Set("Version", clientVersion)
-	req.Header.Set("User-Agent", codexCLIUserAgent)
+	overrideUA := ""
+	if !useAPIKeyUpstream {
+		overrideUA = account.GetOpenAIUserAgent()
+	}
+	identity := resolveCodexOutboundIdentity(overrideUA)
+	req.Header.Set("Originator", identity.originator)
+	req.Header.Set("User-Agent", identity.userAgent)
+	// Version 头优先与 client_version 查询参数同源：客户端自报版本合法且不低于上游门槛时
+	// 原样使用；否则回退规范版本，避免陈旧 version 触发上游 404（上游 openai_codex_models_service.go:1772）。
+	headerVersion := NormalizeCodexClientVersion(clientVersion)
+	if headerVersion == "" || CompareVersions(headerVersion, codexUpstreamMinVersion) < 0 {
+		headerVersion = identity.version
+	}
+	req.Header.Set("Version", headerVersion)
 	if etag := strings.TrimSpace(ifNoneMatch); etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
@@ -156,13 +170,17 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 		resp, err = s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	} else {
-		client, clientErr := httpclient.GetClient(httpclient.Options{
-			ProxyURL:              proxyURL,
-			Timeout:               codexModelsManifestRequestLimit,
-			ResponseHeaderTimeout: 10 * time.Second,
-		})
-		if clientErr != nil {
-			return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_PROXY_INVALID", "invalid proxy configuration: %v", clientErr)
+		client := oauthClient
+		if client == nil {
+			var clientErr error
+			client, clientErr = httpclient.GetClient(httpclient.Options{
+				ProxyURL:              proxyURL,
+				Timeout:               codexModelsManifestRequestLimit,
+				ResponseHeaderTimeout: 10 * time.Second,
+			})
+			if clientErr != nil {
+				return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_PROXY_INVALID", "invalid proxy configuration: %v", clientErr)
+			}
 		}
 		resp, err = client.Do(req)
 	}
@@ -190,7 +208,14 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		}
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, codexModelsManifestBodyLimit))
+	bodyLimit := resolveModelsListReadLimit(s.cfg)
+	body, err := readUpstreamResponseBodyLimited(resp.Body, bodyLimit)
+	if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+		return nil, &codexModelsManifestUpstreamError{
+			err:       infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_UPSTREAM_FAILED", "codex models manifest response exceeds %d bytes", bodyLimit),
+			retryable: true,
+		}
+	}
 	if err != nil {
 		return nil, &codexModelsManifestUpstreamError{
 			err:       infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_UPSTREAM_FAILED", "read Codex models manifest response: %v", err),
@@ -403,4 +428,12 @@ func buildCodexModelsManifestURL(endpoint string, appendModelsPath bool, clientV
 	query.Set("client_version", clientVersion)
 	requestURL.RawQuery = query.Encode()
 	return requestURL, nil
+}
+
+// SetChatGPTCodexModelsURLForTest 让 handler 包的测试把 OAuth 清单请求指向 httptest 服务器，
+// 返回恢复函数。只供测试使用。
+func SetChatGPTCodexModelsURLForTest(url string) func() {
+	old := chatgptCodexModelsURL
+	chatgptCodexModelsURL = url
+	return func() { chatgptCodexModelsURL = old }
 }

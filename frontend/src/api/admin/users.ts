@@ -4,7 +4,8 @@
  */
 
 import { apiClient } from '../client'
-import type { AdminUser, UpdateUserRequest, PaginatedResponse, ApiKey, UserTag } from '@/types'
+import { listQuotaPlatformIds } from '@/constants/platformCatalog'
+import type { AccountPlatform, AdminUser, UpdateUserRequest, PaginatedResponse, ApiKey, UserTag } from '@/types'
 
 export interface AdminBindAuthIdentityChannelRequest {
   channel: string
@@ -343,7 +344,11 @@ export async function bindUserAuthIdentity(
 /**
  * Platform quota types
  */
-export type PlatformQuotaPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'seedace'
+// Derived from the catalog so new quota platforms are included in every payload.
+export function platformQuotaPlatforms(): PlatformQuotaPlatform[] {
+  return listQuotaPlatformIds()
+}
+export type PlatformQuotaPlatform = AccountPlatform
 export type PlatformQuotaWindow = 'daily' | 'weekly' | 'monthly'
 
 export interface PlatformQuotaItem {

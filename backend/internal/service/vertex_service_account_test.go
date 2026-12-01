@@ -1,14 +1,16 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -109,38 +111,68 @@ func TestExchangeVertexServiceAccountTokenUsesProxy(t *testing.T) {
 		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
 	})
 
-	seenProxyRequest := make(chan string, 1)
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenProxyRequest <- r.URL.String()
-		require.Equal(t, "oauth2.googleapis.com", r.URL.Host)
-		require.Equal(t, "/token", r.URL.Path)
-		require.NoError(t, r.ParseForm())
-		require.Equal(t, "urn:ietf:params:oauth:grant-type:jwt-bearer", r.PostForm.Get("grant_type"))
-
-		w.Header().Set("Content-Type", "application/json")
-		require.NoError(t, json.NewEncoder(w).Encode(vertexTokenResponse{
-			AccessToken: "proxied-token",
-			TokenType:   "Bearer",
-			ExpiresIn:   3600,
-		}))
-	}))
-	defer proxy.Close()
-
+	const proxyHost = "vertex-proxy.invalid:8080"
+	const tokenURI = "http://vertex-token.invalid/token"
 	key := &vertexServiceAccountKey{
-		ClientEmail: "svc@example.iam.gserviceaccount.com",
+		ClientEmail: "fixture@vertex-token.invalid",
 		PrivateKey:  string(pemBytes),
-		TokenURI:    "http://oauth2.googleapis.com/token",
+		TokenURI:    tokenURI,
+	}
+	type proxyResult struct {
+		request *http.Request
+		err     error
+	}
+	seen := make(chan proxyResult, 1)
+	newClient := func(proxyURL string) (*http.Client, error) {
+		client, err := newVertexServiceAccountHTTPClient(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		transport := client.Transport.(*http.Transport)
+		t.Cleanup(transport.CloseIdleConnections)
+		transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+			if network != "tcp" || addr != proxyHost {
+				return nil, fmt.Errorf("unexpected proxy dial: %s %s", network, addr)
+			}
+			clientConn, proxyConn := net.Pipe()
+			go func() {
+				defer proxyConn.Close()
+				var result proxyResult
+				defer func() { seen <- result }()
+				result.request, result.err = http.ReadRequest(bufio.NewReader(proxyConn))
+				if result.err != nil {
+					return
+				}
+				if result.err = result.request.ParseForm(); result.err != nil {
+					return
+				}
+				const payload = `{"access_token":"proxied-token","token_type":"Bearer","expires_in":3600}`
+				response := &http.Response{
+					StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, Close: true,
+					Header:        http.Header{"Content-Type": {"application/json"}},
+					ContentLength: int64(len(payload)), Body: io.NopCloser(strings.NewReader(payload)),
+				}
+				result.err = response.Write(proxyConn)
+			}()
+			return clientConn, nil
+		}
+		return client, nil
 	}
 
-	token, ttl, err := exchangeVertexServiceAccountToken(contextWithTestTimeout(t), key, proxy.URL)
+	ctx := contextWithTestTimeout(t)
+	token, ttl, err := exchangeVertexServiceAccountTokenWithClientFactory(ctx, key, "http://"+proxyHost, newClient)
 	require.NoError(t, err)
 	require.Equal(t, "proxied-token", token)
 	require.Equal(t, 55*time.Minute, ttl)
 
 	select {
-	case got := <-seenProxyRequest:
-		require.Equal(t, "http://oauth2.googleapis.com/token", got)
-	default:
+	case got := <-seen:
+		require.NoError(t, got.err)
+		require.Equal(t, http.MethodPost, got.request.Method)
+		require.Equal(t, tokenURI, got.request.RequestURI, "a proxy must receive an absolute-form request target")
+		require.Equal(t, "urn:ietf:params:oauth:grant-type:jwt-bearer", got.request.PostForm.Get("grant_type"))
+		require.NotEmpty(t, got.request.PostForm.Get("assertion"))
+	case <-ctx.Done():
 		t.Fatal("token request did not reach proxy")
 	}
 }

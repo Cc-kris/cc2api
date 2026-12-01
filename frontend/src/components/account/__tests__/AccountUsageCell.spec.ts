@@ -1,17 +1,23 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { getCurrentInstance, shallowRef } from 'vue'
+import { createI18n } from 'vue-i18n'
 import AccountUsageCell from '../AccountUsageCell.vue'
-import type { Account } from '@/types'
+import UsageProgressBar from '../UsageProgressBar.vue'
+import en from '@/i18n/locales/en'
+import zh from '@/i18n/locales/zh'
+import type { GrokQuotaProbeResult } from '@/api/admin/grok'
+import type { Account, AccountUsageInfo } from '@/types'
 
-const { getUsage } = vi.hoisted(() => ({
-  getUsage: vi.fn()
+const { getUsage, queryQuota } = vi.hoisted(() => ({
+  getUsage: vi.fn(),
+  queryQuota: vi.fn()
 }))
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
-    accounts: {
-      getUsage
-    }
+    accounts: { getUsage },
+    grok: { queryQuota }
   }
 }))
 
@@ -19,9 +25,10 @@ vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
-    useI18n: () => ({
-      t: (key: string) => key
-    })
+    // Keep key-based assertions for fixtures without an explicit locale plugin.
+    useI18n: () => getCurrentInstance()?.appContext.config.globalProperties.$i18n
+      ? actual.useI18n()
+      : { t: (key: string, params?: { result?: string }) => params?.result ? `${key}: ${params.result}` : key }
   }
 })
 
@@ -54,9 +61,33 @@ function makeAccount(overrides: Partial<Account>): Account {
   }
 }
 
+const manualQuotaResult: GrokQuotaProbeResult = {
+  source: 'active_probe',
+  status_code: 200,
+  snapshot: {
+    requests: { limit: 100, remaining: 71 },
+    entitlement_status: 'active',
+    status_code: 200,
+    headers_observed: true,
+    updated_at: '2026-11-19T00:00:00Z'
+  },
+  headers_observed: true,
+  reset_supported: false,
+  fetched_at: 1
+}
+const probeButton = 'button[title="admin.accounts.usageWindow.grokProbeTooltip"]'
+const observedUsage: AccountUsageInfo = {
+  updated_at: null,
+  five_hour: null,
+  seven_day: null,
+  seven_day_sonnet: null,
+  grok_quota_snapshot_state: 'observed'
+}
+
 describe('AccountUsageCell', () => {
   beforeEach(() => {
     getUsage.mockReset()
+    queryQuota.mockReset()
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
       value: vi.fn().mockImplementation(() => ({
@@ -135,6 +166,171 @@ describe('AccountUsageCell', () => {
     expect(wrapper.text()).toContain('U $1.50')
     expect(wrapper.text()).toContain('7d|35|2026-07-31T00:00:00Z')
     expect(wrapper.find('[data-test="grok-probe"]').exists()).toBe(true)
+  })
+
+  it.each([
+    ['en', 'Estimated from local token usage over the rolling 24-hour window (500.0K limit)'],
+    ['zh', '按 sub2api 近 24 小时本地 Token 用量估算（上限 500.0K）']
+  ] as const)('shows Free Grok rolling usage rather than native or weekly quotas in %s', async (locale, title) => {
+    const usage: AccountUsageInfo = {
+      ...observedUsage,
+      subscription_tier: 'Free',
+      grok_free_token_limit: 500_000,
+      grok_local_usage_24h: { requests: 3, tokens: 475_000, cost: 0, standard_cost: 0 },
+      grok_local_usage_7d: { requests: 99, tokens: 990_000, cost: 0, standard_cost: 0 },
+      grok_request_quota: { limit: 100, remaining: 20 },
+      grok_token_quota: { limit: 2_000_000, remaining: 1_500_000 }
+    }
+    const i18n = createI18n({ legacy: false, locale, fallbackLocale: false, messages: { en, zh } })
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({ id: 4542, platform: 'grok' }),
+        desktopBatch: { read: () => ({ data: usage, pending: false, failed: false }), beginRowUpdate: vi.fn() }
+      },
+      global: { plugins: [i18n], stubs: { GrokQuotaProbeCell: true } }
+    })
+    try {
+      await flushPromises()
+      const bars = wrapper.findAllComponents(UsageProgressBar)
+      expect(bars.map(bar => [bar.props('label'), bar.props('utilization')])).toEqual([['24h', 95]])
+      expect(bars[0].attributes('title')).toBe(title)
+      expect(wrapper.text()).toContain('3 req')
+      expect(wrapper.text()).toContain('475.0K')
+      expect(wrapper.text()).not.toContain('99 req')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([
+    ['en', 'Grok request quota remaining', 'Grok token quota remaining'],
+    ['zh', 'Grok 剩余请求配额', 'Grok 剩余 Token 配额']
+  ] as const)('renders localized Grok meters with clamped values and independent resets in %s', async (locale, requestLabel, tokenLabel) => {
+    const usage: AccountUsageInfo = {
+      ...observedUsage,
+      subscription_tier: 'SuperGrok',
+      grok_request_quota: { limit: 100, remaining: 110, reset_at: '2026-11-20T00:01:00Z' },
+      grok_token_quota: { limit: 1000, remaining: -1, reset_at: '2026-11-20T00:03:00Z' }
+    }
+    const i18n = createI18n({ legacy: false, globalInjection: true, locale, fallbackLocale: false, messages: { en, zh } })
+    const beginRowUpdate = vi.fn()
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-20T00:00:00Z'))
+    try {
+      const wrapper = mount(AccountUsageCell, {
+        props: {
+          account: makeAccount({ id: 4541, platform: 'grok' }),
+          desktopBatch: { read: () => ({ data: usage, pending: false, failed: false }), beginRowUpdate }
+        },
+        global: { plugins: [i18n], stubs: { GrokQuotaProbeCell: true } }
+      })
+      try {
+        const bars = wrapper.findAllComponents(UsageProgressBar)
+        expect(bars).toHaveLength(2)
+        const [requests, tokens] = bars
+        const meters = bars.map(bar => bar.get('[role="meter"]'))
+        expect(meters.map(meter => [meter.attributes('aria-label'), meter.attributes('aria-valuetext')])).toEqual([
+          [requestLabel, '100%'],
+          [tokenLabel, '0%']
+        ])
+        expect(meters[0].get('div').classes()).toContain('bg-green-700')
+        expect(meters[1].get('div').classes()).toContain('bg-red-700')
+        expect(requests.text()).toContain('1m')
+        expect(tokens.text()).toContain('3m')
+        expect(tokens.text()).not.toContain('现在')
+
+        // The request reset has arrived, but the empty token meter still has time left.
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(requests.text()).toContain('现在')
+        expect(tokens.text()).toContain('2m')
+        expect(tokens.text()).not.toContain('现在')
+        expect(getUsage).not.toHaveBeenCalled()
+        expect(queryQuota).not.toHaveBeenCalled()
+        expect(beginRowUpdate).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { forbidden_type: 'validation', needs_verify: true, validation_url: 'https://example.test/verify' },
+    { forbidden_type: 'violation', is_banned: true }
+  ])('keeps a $forbidden_type blocker received during a manual Grok probe', async (flags) => {
+    const probe = Promise.withResolvers<GrokQuotaProbeResult>()
+    queryQuota.mockReturnValue(probe.promise)
+    const account = makeAccount({ id: 4502, platform: 'grok', schedulable: false })
+    const usage = shallowRef(observedUsage)
+    const blocked: AccountUsageInfo = {
+      ...observedUsage,
+      ...flags,
+      is_forbidden: true,
+      grok_entitlement_status: 'forbidden',
+      grok_last_status_code: 403,
+      error: 'Persisted denial',
+      error_code: 'forbidden'
+    }
+    const beginRowUpdate = vi.fn()
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account,
+        desktopBatch: { read: () => ({ data: usage.value, pending: false, failed: false }), beginRowUpdate }
+      }
+    })
+
+    await wrapper.get(probeButton).trigger('click')
+    usage.value = blocked
+    await flushPromises()
+    expect(wrapper.text()).toContain('forbidden')
+    expect(wrapper.find(probeButton).exists()).toBe(false)
+
+    probe.resolve(manualQuotaResult)
+    await flushPromises()
+    expect(queryQuota.mock.calls).toEqual([[account.id]])
+    expect(wrapper.text()).toContain('forbidden')
+    expect(wrapper.text()).toContain('grokProbeResult: admin.accounts.usageWindow.grokRequests 71/100 | active')
+    expect(beginRowUpdate).not.toHaveBeenCalled()
+    expect(getUsage).not.toHaveBeenCalled()
+    expect(account.schedulable).toBe(false)
+    expect(usage.value).toEqual(blocked)
+    wrapper.unmount()
+  })
+
+  it('keeps the single-row usage error when a Grok manual probe succeeds', async () => {
+    getUsage.mockResolvedValue({ ...observedUsage, error: 'Persisted usage error', error_code: 'rate_limited' })
+    queryQuota.mockResolvedValue(manualQuotaResult)
+    const wrapper = mount(AccountUsageCell, { props: { account: makeAccount({ id: 4503, platform: 'grok' }) } })
+    await flushPromises()
+
+    await wrapper.get(probeButton).trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[title="Persisted usage error"]').text()).toBe('admin.accounts.rateLimited')
+    expect(wrapper.text()).toContain('71/100')
+    expect(getUsage).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('does not supersede a failed desktop usage read with a manual Grok result', async () => {
+    queryQuota.mockResolvedValue(manualQuotaResult)
+    const beginRowUpdate = vi.fn()
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({ id: 4504, platform: 'grok' }),
+        desktopBatch: { read: () => ({ data: null, pending: false, failed: true }), beginRowUpdate }
+      }
+    })
+
+    await wrapper.get(probeButton).trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('common.error')
+    expect(wrapper.text()).toContain('71/100')
+    expect(beginRowUpdate).not.toHaveBeenCalled()
+    expect(getUsage).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('Antigravity 图片用量会聚合新旧 image 模型', async () => {
@@ -719,5 +915,91 @@ describe('AccountUsageCell', () => {
 		expect(wrapper.text()).toContain('0')
 		expect(wrapper.text()).toContain('A $0.00')
 		expect(wrapper.text()).toContain('U $0.00')
+  })
+
+  it('hides native Grok request/token bars when weekly billing is present and falls back to monthly local usage', async () => {
+    const usage: AccountUsageInfo = {
+      ...observedUsage,
+      subscription_tier: 'SuperGrok',
+      grok_billing: {
+        plan: 'SuperGrok',
+        period_type: 'weekly',
+        usage_percent: 62,
+        period_end: '2026-11-30T00:00:00Z'
+      },
+      grok_request_quota: { limit: 100, remaining: 50, reset_at: '2026-11-24T00:00:00Z' },
+      grok_token_quota: { limit: 10000, remaining: 4000, reset_at: '2026-11-24T00:00:00Z' },
+      grok_local_usage_monthly: { requests: 14, tokens: 8200, cost: 3.4, standard_cost: 3.4 }
+    }
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({ id: 4550, platform: 'grok', type: 'oauth' }),
+        desktopBatch: { read: () => ({ data: usage, pending: false, failed: false }), beginRowUpdate: vi.fn() }
+      },
+      global: {
+        stubs: {
+          UsageProgressBar: {
+            props: ['label', 'utilization'],
+            template: '<div class="usage-bar">{{ label }}|{{ utilization }}</div>'
+          },
+          GrokQuotaProbeCell: true
+        }
+      }
+    })
+    await flushPromises()
+    const bars = wrapper.findAll('.usage-bar').map(node => node.text())
+    expect(bars).toEqual(['7d|62'])
+    expect(wrapper.text()).toContain('14 req')
+    expect(wrapper.text()).toContain('8.2K')
+    expect(wrapper.text()).toContain('A $3.40')
+    wrapper.unmount()
+  })
+
+  it('renders Grok no_headers/unknown states, retry-after rounding, and hides probe controls on needs_reauth', async () => {
+    const baseAccount = makeAccount({ id: 4551, platform: 'grok', type: 'oauth' })
+    const mountWithUsage = (usage: AccountUsageInfo) => mount(AccountUsageCell, {
+      props: {
+        account: baseAccount,
+        desktopBatch: { read: () => ({ data: usage, pending: false, failed: false }), beginRowUpdate: vi.fn() }
+      },
+      global: {
+        stubs: {
+          GrokQuotaProbeCell: {
+            props: ['showControls'],
+            template: '<div data-test="probe-controls" :data-show="String(showControls)" />'
+          }
+        }
+      }
+    })
+
+    const noHeaders = mountWithUsage({
+      ...observedUsage,
+      grok_quota_snapshot_state: 'no_headers',
+      grok_retry_after_seconds: 61
+    })
+    await flushPromises()
+    expect(noHeaders.text()).toContain('admin.accounts.usageWindow.grokNoHeaders')
+    expect(noHeaders.text()).toContain('admin.accounts.usageWindow.grokRetryAfter')
+    expect(noHeaders.get('[data-test="probe-controls"]').attributes('data-show')).toBe('true')
+    noHeaders.unmount()
+
+    const unknownState = mountWithUsage({
+      ...observedUsage,
+      grok_quota_snapshot_state: 'unknown',
+      grok_retry_after_seconds: 0
+    })
+    await flushPromises()
+    expect(unknownState.text()).toContain('admin.accounts.usageWindow.grokUnknown')
+    expect(unknownState.text()).not.toContain('admin.accounts.usageWindow.grokRetryAfter')
+    unknownState.unmount()
+
+    const reauth = mountWithUsage({
+      ...observedUsage,
+      needs_reauth: true
+    })
+    await flushPromises()
+    expect(reauth.text()).toContain('admin.accounts.needsReauth')
+    expect(reauth.get('[data-test="probe-controls"]').attributes('data-show')).toBe('false')
+    reauth.unmount()
   })
 })

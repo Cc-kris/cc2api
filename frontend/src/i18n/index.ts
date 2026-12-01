@@ -36,6 +36,12 @@ export async function loadLocaleMessages(locale: LocaleCode): Promise<void> {
     return
   }
 
+  // Locales such as de/fr/ru omit admin-only keys. Those keys resolve through
+  // fallbackLocale, so the English messages must be registered before they render.
+  if (locale !== DEFAULT_LOCALE) {
+    await loadLocaleMessages(DEFAULT_LOCALE)
+  }
+
   const module = await getLocaleDefinition(locale).loader()
   i18n.global.setLocaleMessage(locale, module.default as LocaleMessages)
   loadedLocales.add(locale)

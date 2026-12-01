@@ -12,22 +12,41 @@ import (
 	sharedhttp "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/imroc/req/v3"
 )
 
 type grokOAuthClient struct {
 	tokenURL string
+	// transport is a per-instance RoundTripper for tests. Nil in production,
+	// which keeps the shared req client pool.
+	transport http.RoundTripper
+}
+
+// newReqClient returns a fresh client for one token request. When a
+// per-instance transport is set, it bypasses the shared client pool and
+// the global http.DefaultTransport.
+func (c *grokOAuthClient) newReqClient(proxyURL string) (*req.Client, error) {
+	if c.transport == nil {
+		return createGrokReqClient(proxyURL)
+	}
+	client := req.C().SetTimeout(60 * time.Second).SetRedirectPolicy(req.NoRedirectPolicy())
+	client.GetClient().Transport = c.transport
+	return client, nil
 }
 
 func NewGrokOAuthClient() service.GrokOAuthClient {
-	return &grokOAuthClient{tokenURL: xai.EffectiveTokenURL()}
+	tokenURL, err := xai.ValidatedTokenURL()
+	if err != nil || tokenURL == "" {
+		// Never send authorization codes or tokens to a raw, invalid override.
+		tokenURL = xai.DefaultTokenURL
+	}
+	return &grokOAuthClient{tokenURL: tokenURL}
 }
 
 func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*xai.TokenResponse, error) {
-	client, err := createGrokReqClient(proxyURL)
+	client, err := c.newReqClient(proxyURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "Could not initialize Grok OAuth HTTP client")
 	}
 
 	clientID = strings.TrimSpace(clientID)
@@ -50,7 +69,7 @@ func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, 
 		SetSuccessResult(&tokenResp).
 		Post(c.tokenURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_REQUEST_FAILED", "request failed: %v", err)
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_REQUEST_FAILED", "Grok OAuth request failed")
 	}
 	if !resp.IsSuccessState() {
 		return nil, grokOAuthStatusError("GROK_OAUTH_TOKEN_EXCHANGE_FAILED", "token exchange failed", resp)
@@ -59,9 +78,9 @@ func (c *grokOAuthClient) ExchangeCode(ctx context.Context, code, codeVerifier, 
 }
 
 func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyURL, clientID string) (*xai.TokenResponse, error) {
-	client, err := createGrokReqClient(proxyURL)
+	client, err := c.newReqClient(proxyURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_CLIENT_INIT_FAILED", "Could not initialize Grok OAuth HTTP client")
 	}
 
 	clientID = strings.TrimSpace(clientID)
@@ -82,7 +101,7 @@ func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyU
 		SetSuccessResult(&tokenResp).
 		Post(c.tokenURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_OAUTH_REQUEST_FAILED", "request failed: %v", err)
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_OAUTH_REQUEST_FAILED", "Grok OAuth request failed")
 	}
 	if !resp.IsSuccessState() {
 		return nil, grokOAuthStatusError("GROK_OAUTH_TOKEN_REFRESH_FAILED", "token refresh failed", resp)
@@ -91,9 +110,9 @@ func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyU
 }
 
 func (c *grokOAuthClient) ConvertSSOToBuild(ctx context.Context, ssoToken, proxyURL string) (*xai.TokenResponse, error) {
-	client, err := createGrokSSOHTTPClient(proxyURL)
+	client, err := c.newSSOHTTPClient(proxyURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "GROK_SSO_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
+		return nil, infraerrors.New(http.StatusBadGateway, "GROK_SSO_CLIENT_INIT_FAILED", "Could not initialize Grok SSO HTTP client")
 	}
 
 	requestCtx, cancel := context.WithTimeout(ctx, xai.SSOConversionTimeout)
@@ -107,9 +126,25 @@ func (c *grokOAuthClient) ConvertSSOToBuild(ctx context.Context, ssoToken, proxy
 
 func createGrokReqClient(proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
-		ProxyURL: proxyURL,
-		Timeout:  60 * time.Second,
+		ProxyURL:   proxyURL,
+		Timeout:    60 * time.Second,
+		NoRedirect: true,
 	})
+}
+
+// newSSOHTTPClient mirrors createGrokSSOHTTPClient but honors the per-instance
+// transport seam so SSO conversion can be exercised without a real network.
+func (c *grokOAuthClient) newSSOHTTPClient(proxyURL string) (*http.Client, error) {
+	if c.transport == nil {
+		return createGrokSSOHTTPClient(proxyURL)
+	}
+	return &http.Client{
+		Transport: c.transport,
+		Timeout:   xai.SSOConversionTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
 }
 
 func createGrokSSOHTTPClient(proxyURL string) (*http.Client, error) {
@@ -141,12 +176,12 @@ func grokSSOConversionError(err error) error {
 		if statusErr.Status == http.StatusForbidden {
 			statusCode = http.StatusForbidden
 		}
-		return infraerrors.Newf(statusCode, "GROK_SSO_UPSTREAM_FAILED", "xAI SSO conversion failed: %v", err)
+		return infraerrors.Newf(statusCode, "GROK_SSO_UPSTREAM_FAILED", "xAI SSO conversion failed: HTTP %d", statusErr.Status)
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return infraerrors.Newf(http.StatusGatewayTimeout, "GROK_SSO_TIMEOUT", "xAI SSO conversion timed out: %v", err)
+		return infraerrors.New(http.StatusGatewayTimeout, "GROK_SSO_TIMEOUT", "xAI SSO conversion timed out")
 	}
-	return infraerrors.Newf(http.StatusBadGateway, "GROK_SSO_CONVERSION_FAILED", "xAI SSO conversion failed: %v", err)
+	return infraerrors.New(http.StatusBadGateway, "GROK_SSO_CONVERSION_FAILED", "xAI SSO conversion failed")
 }
 
 func grokOAuthStatusError(code, message string, resp *req.Response) error {
@@ -156,17 +191,38 @@ func grokOAuthStatusError(code, message string, resp *req.Response) error {
 	body := ""
 	if resp != nil {
 		upstreamStatus = resp.StatusCode
-		body = logredact.RedactText(resp.String())
+		body = resp.String()
 		if resp.StatusCode == http.StatusForbidden && grokOAuthHasExplicitEntitlementDenial(body) {
 			statusCode = http.StatusForbidden
 			errorCode = "GROK_OAUTH_ENTITLEMENT_DENIED"
 		}
 	}
-	return infraerrors.Newf(statusCode, errorCode, "%s: status %d, body: %s", message, upstreamStatus, body)
+	// Preserve only fixed classifier labels, never provider-controlled text.
+	label := grokOAuthSafeErrorLabel(body)
+	if label != "" {
+		return infraerrors.Newf(statusCode, errorCode, "%s: status %d (%s)", message, upstreamStatus, label)
+	}
+	return infraerrors.Newf(statusCode, errorCode, "%s: status %d", message, upstreamStatus)
+}
+
+func grokOAuthSafeErrorLabel(body string) string {
+	lower := strings.ToLower(body)
+	for _, label := range []string{"invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_reused", "refresh_token_invalidated", "app_session_terminated", "invalid_client", "unauthorized_client", "invalid_scope", "unknown scope"} {
+		if strings.Contains(lower, label) {
+			return label
+		}
+	}
+	return ""
 }
 
 func grokOAuthHasExplicitEntitlementDenial(body string) bool {
 	lower := strings.ToLower(body)
+	// A generic access_denied accompanying a credit-limit response is recoverable.
+	for _, phrase := range []string{"spending limit", "run out of credits", "out of credits", "credits exhausted", "included free usage"} {
+		if strings.Contains(lower, phrase) {
+			return false
+		}
+	}
 	compact := strings.NewReplacer(" ", "", "\n", "", "\r", "", "\t", "").Replace(lower)
 	for _, field := range []string{"error", "code", "reason"} {
 		for _, value := range []string{"access_denied", "entitlement_denied", "subscription_required", "no_active_subscription"} {

@@ -43,19 +43,18 @@ const (
 	PlatformAntigravity = domain.PlatformAntigravity
 	PlatformGrok        = domain.PlatformGrok
 	PlatformSeedace     = domain.PlatformSeedace
+	PlatformOllama      = domain.PlatformOllama
+	PlatformKimi        = domain.PlatformKimi
+	PlatformZhipu       = domain.PlatformZhipu
+	PlatformDeepSeek    = domain.PlatformDeepSeek
 )
 
 // AllowedQuotaPlatforms 是允许设置 user × platform quota 的平台列表（单一权威来源）。
+// 由平台清单（domain/platforms.go）中 QuotaPlatform=true 的条目派生，顺序即展示顺序；
+// 不是分组平台或没有用户额度的平台（如 ollama）不在此列。
 // ent/schema/user_platform_quota.go 的 Validate 函数独立维护（构建期约束），
 // 若新增平台需同步修改该 schema。
-var AllowedQuotaPlatforms = []string{
-	PlatformAnthropic,
-	PlatformOpenAI,
-	PlatformGemini,
-	PlatformAntigravity,
-	PlatformGrok,
-	PlatformSeedace,
-}
+var AllowedQuotaPlatforms = domain.QuotaPlatformIDs()
 
 // IsAllowedQuotaPlatform 报告 s 是否为合法的 quota platform 标识。
 func IsAllowedQuotaPlatform(s string) bool {
@@ -129,21 +128,24 @@ const (
 	SettingKeyRegistrationEnabled              = "registration_enabled"                // 是否开放注册
 	SettingKeyEmailVerifyEnabled               = "email_verify_enabled"                // 是否开启邮件验证
 	SettingKeyRegistrationEmailSuffixWhitelist = "registration_email_suffix_whitelist" // 注册邮箱后缀白名单（JSON 数组）
-	SettingKeyPromoCodeEnabled                 = "promo_code_enabled"                  // 是否启用优惠码功能
-	SettingKeyPasswordResetEnabled             = "password_reset_enabled"              // 是否启用忘记密码功能（需要先开启邮件验证）
-	SettingKeyFrontendURL                      = "frontend_url"                        // 前端基础URL，用于生成邮件中的重置密码链接
-	SettingKeyInvitationCodeEnabled            = "invitation_code_enabled"             // 是否启用邀请码注册
-	SettingKeyAffiliateEnabled                 = "affiliate_enabled"                   // 邀请返利功能总开关
-	SettingKeyAffiliateRebateRate              = "affiliate_rebate_rate"               // 邀请返利比例（百分比，0-100）
-	SettingKeyAffiliateRebateFreezeHours       = "affiliate_rebate_freeze_hours"       // 返利冻结期（小时，0=不冻结）
-	SettingKeyAffiliateRebateDurationDays      = "affiliate_rebate_duration_days"      // 返利有效期（天，0=永久）
-	SettingKeyAffiliateRebatePerInviteeCap     = "affiliate_rebate_per_invitee_cap"    // 单人返利上限（0=无上限）
-	SettingKeyRiskControlEnabled               = "risk_control_enabled"                // 是否启用风控中心入口与审计链路
-	SettingKeyContentModerationConfig          = "content_moderation_config"           // 内容审计配置（JSON）
-	SettingKeyLoginAgreementEnabled            = "login_agreement_enabled"             // 登录前是否要求同意条款
-	SettingKeyLoginAgreementMode               = "login_agreement_mode"                // 条款确认展示模式：modal / checkbox
-	SettingKeyLoginAgreementUpdatedAt          = "login_agreement_updated_at"          // 条款更新日期（展示用）
-	SettingKeyLoginAgreementDocuments          = "login_agreement_documents"           // 条款文档列表（JSON，Markdown 内容）
+	SettingKeyRegistrationDomainLimitEnabled   = "registration_domain_limit_enabled"
+	SettingKeyRegistrationDomainLimitPerDomain = "registration_domain_limit_per_domain"
+	SettingKeyXSearchPricePerRequest           = "x_search_price_per_request"       // Deprecated: migration 263/rollback only; not used by runtime billing.
+	SettingKeyPromoCodeEnabled                 = "promo_code_enabled"               // 是否启用优惠码功能
+	SettingKeyPasswordResetEnabled             = "password_reset_enabled"           // 是否启用忘记密码功能（需要先开启邮件验证）
+	SettingKeyFrontendURL                      = "frontend_url"                     // 前端基础URL，用于生成邮件中的重置密码链接
+	SettingKeyInvitationCodeEnabled            = "invitation_code_enabled"          // 是否启用邀请码注册
+	SettingKeyAffiliateEnabled                 = "affiliate_enabled"                // 邀请返利功能总开关
+	SettingKeyAffiliateRebateRate              = "affiliate_rebate_rate"            // 邀请返利比例（百分比，0-100）
+	SettingKeyAffiliateRebateFreezeHours       = "affiliate_rebate_freeze_hours"    // 返利冻结期（小时，0=不冻结）
+	SettingKeyAffiliateRebateDurationDays      = "affiliate_rebate_duration_days"   // 返利有效期（天，0=永久）
+	SettingKeyAffiliateRebatePerInviteeCap     = "affiliate_rebate_per_invitee_cap" // 单人返利上限（0=无上限）
+	SettingKeyRiskControlEnabled               = "risk_control_enabled"             // 是否启用风控中心入口与审计链路
+	SettingKeyContentModerationConfig          = "content_moderation_config"        // 内容审计配置（JSON）
+	SettingKeyLoginAgreementEnabled            = "login_agreement_enabled"          // 登录前是否要求同意条款
+	SettingKeyLoginAgreementMode               = "login_agreement_mode"             // 条款确认展示模式：modal / checkbox
+	SettingKeyLoginAgreementUpdatedAt          = "login_agreement_updated_at"       // 条款更新日期（展示用）
+	SettingKeyLoginAgreementDocuments          = "login_agreement_documents"        // 条款文档列表（JSON，Markdown 内容）
 
 	// 邮件服务设置
 	SettingKeySMTPHost     = "smtp_host"      // SMTP服务器地址
@@ -384,6 +386,26 @@ const (
 	// view so the two features can be enabled and rolled back independently.
 	SettingKeyModelSquareEnabled = "model_square_enabled"
 
+	// SettingKeyOpenAIRemoteCompactionV2Enabled controls the native Remote
+	// Compaction V2 protocol. The legacy /responses/compact path remains
+	// available when this switch is off. Missing values default to enabled.
+	SettingKeyOpenAIRemoteCompactionV2Enabled = "openai_remote_compaction_v2_enabled"
+
+	// SettingKeyGroupUsageRollupEnabled controls the group-usage rollup reader
+	// and worker. When off, reads use the existing realtime path and the worker
+	// pauses; rollup tables and invalidations remain intact for recovery.
+	SettingKeyGroupUsageRollupEnabled = "group_usage_rollup_enabled"
+
+	// SettingKeySalesPricingResolverEnabled independently controls the unified
+	// sales-pricing resolver. When off, billing uses the legacy pricing path and
+	// does not create new shadow or v2 pricing snapshots. Missing values default
+	// to enabled for upgrade compatibility.
+	SettingKeySalesPricingResolverEnabled = "sales_pricing_resolver_enabled"
+	// SettingKeyOpenAITeamLinkedResolverEnabled controls Team-wide blocking and
+	// cross-account recovery. Missing values default to enabled; a transient
+	// read failure preserves the last confirmed state and fails closed initially.
+	SettingKeyOpenAITeamLinkedResolverEnabled = "openai_team_linked_resolver_enabled"
+
 	// Sales pricing rollout state. The version controls whether customer
 	// billing uses legacy, shadow comparison, or the unified v2 pricing model.
 	SettingKeySalesPricingVersion         = "sales_pricing_version"
@@ -448,12 +470,15 @@ const (
 	SettingKeyEnableFingerprintUnification = "enable_fingerprint_unification"
 	// SettingKeyEnableMetadataPassthrough 是否透传客户端原始 metadata.user_id（默认 false）
 	SettingKeyEnableMetadataPassthrough = "enable_metadata_passthrough"
-	// SettingKeyEnableCCHSigning 是否对 billing header 中的 cch 进行 xxHash64 签名（默认 false）
+	// SettingKeyEnableCCHSigning 已废弃：新版 Claude Code CLI 不再发送 cch 签名字段，
+	// 该开关保留仅为兼容旧配置，不再参与任何请求处理。
 	SettingKeyEnableCCHSigning = "enable_cch_signing"
 	// SettingKeyEnableAnthropicCacheTTL1hInjection 是否对 Anthropic OAuth/SetupToken 请求体注入 1h cache_control ttl（默认 false）
 	SettingKeyEnableAnthropicCacheTTL1hInjection = "enable_anthropic_cache_ttl_1h_injection"
 	// SettingKeyRewriteMessageCacheControl 是否改写 messages[*].content[*].cache_control（默认 false）
 	SettingKeyRewriteMessageCacheControl = "rewrite_message_cache_control"
+	// SettingKeyEnableClientDatelineNormalization 是否归一化 Anthropic OAuth/SetupToken 的客户端 dateline（默认 true）。
+	SettingKeyEnableClientDatelineNormalization = "enable_client_dateline_normalization"
 	// SettingKeyAntigravityUserAgentVersion Antigravity 上游 User-Agent 版本号（空值使用环境变量/默认值）
 	SettingKeyAntigravityUserAgentVersion = "antigravity_user_agent_version"
 	// SettingKeyLocalResponseCacheEnabled 是否启用本地精确响应缓存（默认 false）
@@ -462,6 +487,37 @@ const (
 	// 当客户端 UA 被识别为浏览器（Chrome/Firefox/Safari/Edge 等）时，转发给 OpenAI 上游前会替换为此值，
 	// 用于避免 Cloudflare 对浏览器型 UA 的质询拦截。
 	SettingKeyOpenAICodexUserAgent = "openai_codex_user_agent"
+	// SettingKeyOpenAICodexClientVersion 网关对 ChatGPT 上游声明的 Codex 客户端版本号（管理员覆写）。
+	// 空值表示跟随自动同步值；自动同步也没有结果时回退到内置常量。
+	SettingKeyOpenAICodexClientVersion = "openai_codex_client_version"
+	// SettingKeyOpenAICodexClientVersionSynced 自动同步任务写入的官方 Codex 最新稳定版版本号。
+	// 由 OpenAICodexVersionSyncService 独占写入，面板只读展示。
+	SettingKeyOpenAICodexClientVersionSynced = "openai_codex_client_version_synced"
+	// SettingKeyGrokDefaultTextModel configures the default target of bare Grok aliases.
+	SettingKeyGrokDefaultTextModel = "grok_default_text_model"
+	// SettingKeyGrokCrossClientModelMapEnabled opts in to mapping foreign client model names.
+	SettingKeyGrokCrossClientModelMapEnabled = "grok_cross_client_model_map_enabled"
+	// SettingKeyGrokDefaultBaseURLMode selects the default Grok upstream for accounts
+	// without an explicit base_url. Explicit account values always win.
+	SettingKeyGrokDefaultBaseURLMode = "grok_default_base_url_mode"
+
+	// SettingKeyOpenAICodexVersionAutoSyncEnabled 是否启用 Codex 客户端版本号自动同步（默认 true）。
+	SettingKeyOpenAICodexVersionAutoSyncEnabled = "openai_codex_version_auto_sync_enabled"
+	// SettingKeyClaudeCodeClientVersion 网关对 Anthropic 上游声明的 Claude Code CLI 客户端版本号（管理员覆写）。
+	// 空值表示跟随自动同步值；自动同步也没有结果时回退到 claude.CLIVersion()（环境变量覆盖 + 内置基线）。
+	// 版本太旧会被 Anthropic 拒绝（claude_code_version_too_old），故该值需保持跟随官方发布。
+	SettingKeyClaudeCodeClientVersion = "claude_code_client_version"
+	// SettingKeyClaudeCodeClientVersionSynced 自动同步任务写入的官方 Claude Code CLI 最新版本号。
+	// 由同步任务独占写入，面板只读展示；管理员覆写请用 SettingKeyClaudeCodeClientVersion。
+	SettingKeyClaudeCodeClientVersionSynced = "claude_code_client_version_synced"
+	// SettingKeyClaudeCodeVersionAutoSyncEnabled 是否启用 Claude Code 客户端版本号自动同步（默认 true）。
+	SettingKeyClaudeCodeVersionAutoSyncEnabled = "claude_code_version_auto_sync_enabled"
+	// SettingKeyEnableClaudeOAuthSystemPromptInjection 是否对非 CC 客户端的 OAuth 请求注入 CC system（默认 true）
+	SettingKeyEnableClaudeOAuthSystemPromptInjection = "enable_claude_oauth_system_prompt_injection"
+	// SettingKeyClaudeOAuthSystemPrompt 自定义扩充提示词；空值使用内置 claudeCodeSystemPromptExpansion
+	SettingKeyClaudeOAuthSystemPrompt = "claude_oauth_system_prompt"
+	// SettingKeyClaudeOAuthSystemPromptBlocks system blocks JSON 配置；空值使用默认 3 块
+	SettingKeyClaudeOAuthSystemPromptBlocks = "claude_oauth_system_prompt_blocks"
 
 	// 余额不足提醒
 	SettingKeyBalanceLowNotifyEnabled         = "balance_low_notify_enabled"           // 全局开关

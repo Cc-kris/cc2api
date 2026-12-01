@@ -46,6 +46,26 @@ func newAdminUsageRequestTypeTestRouter(repo *adminUsageRepoCapture) *gin.Engine
 	return router
 }
 
+func TestAdminUsageBillingModeFilter(t *testing.T) {
+	for _, query := range []struct{ suffix, mode string }{
+		{"?billing_mode=per_second", "per_second"},
+		{"?billing_mode=%20image%20", "image"},
+		{"", ""},
+	} {
+		t.Run("mode="+query.mode, func(t *testing.T) {
+			repo := &adminUsageRepoCapture{}
+			router := newAdminUsageRequestTypeTestRouter(repo)
+			for _, path := range []string{"/admin/usage", "/admin/usage/stats"} {
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+query.suffix, nil))
+				require.Equal(t, http.StatusOK, rec.Code, path)
+			}
+			require.Equal(t, query.mode, repo.listFilters.BillingMode)
+			require.Equal(t, query.mode, repo.statsFilters.BillingMode)
+		})
+	}
+}
+
 func TestAdminUsageListRequestTypePriority(t *testing.T) {
 	repo := &adminUsageRepoCapture{}
 	router := newAdminUsageRequestTypeTestRouter(repo)

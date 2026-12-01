@@ -107,7 +107,9 @@ security:
       - "api.openai.com"
       - "api.anthropic.com"
       - "api.kimi.com"
+      - "api.moonshot.cn"
       - "open.bigmodel.cn"
+      - "api.deepseek.com"
       - "api.minimaxi.com"
       - "generativelanguage.googleapis.com"
       - "cloudcode-pa.googleapis.com"
@@ -160,18 +162,26 @@ security:
 # 网关配置
 # =============================================================================
 gateway:
+  # Minimum max_output_tokens for Chat/Anthropic to Responses conversion (default: 128, minimum: 16)
+  min_output_tokens: 128
   # Timeout for waiting upstream response headers (seconds)
   # 等待上游响应头超时时间（秒）
   response_header_timeout: 600
-  # OpenAI/Codex upstream response header timeout (seconds, 0=disabled)
-  # OpenAI/Codex 等待上游响应头超时时间（秒，0=禁用本地响应头超时）
-  openai_response_header_timeout: 0
+  # OpenAI/Codex upstream response header timeout (seconds, default 600; 0=disabled)
+  # OpenAI/Codex 等待上游响应头超时时间（秒，默认 600；0=显式禁用）
+  openai_response_header_timeout: 600
+  # Grok text response header timeout (seconds, 0–1800; 0 uses the 120s default).
+  # Grok 文本请求等待响应头超时（秒）；不适用于媒体请求。
+  grok_response_header_timeout: 120
   # Max request body size in bytes (default: 512MB)
   # 请求体最大字节数（默认 512MB）
   max_body_size: 512000000
   # Max bytes to read for non-stream upstream responses (default: 8MB)
   # 非流式上游响应体读取上限（默认 8MB）
   upstream_response_read_max_bytes: 8388608
+  # Max bytes to read for upstream model-list responses (default: 8MB)
+  # 上游模型列表响应体读取上限（默认 8MB）
+  models_list_read_max_bytes: 8388608
   # Max bytes to read for proxy probe responses (default: 1MB)
   # 代理探测响应体读取上限（默认 1MB）
   proxy_probe_response_read_max_bytes: 1048576
@@ -326,6 +336,9 @@ gateway:
       queue: 0.7
       error_rate: 0.8
       ttft: 0.5
+      # Opt-in reset proximity and quota headroom signals; zero preserves existing scoring.
+      reset: 0.0
+      quota_headroom: 0.0
   # OpenAI HTTP upstream protocol strategy.
   # OpenAI HTTP 上游协议策略（默认 HTTP/2；代理明确不兼容时可临时回退 HTTP/1.1）。
   openai_http2:
@@ -334,6 +347,14 @@ gateway:
     fallback_error_threshold: 2
     fallback_window_seconds: 60
     fallback_ttl_seconds: 600
+  # OpenAI Responses SSE 代理断流熔断；按 proxy_id 跨账号隔离，仅影响下一次调度。
+  # 隔离是偏好而非硬闸：当全部候选账号都在被隔离代理下时自动放行（fail-open），
+  # 不会因熔断而返回"无可用账号"。3 秒内的并发断流合并为一次失败事件。
+  openai_proxy_stream_circuit:
+    disabled: false
+    failure_threshold: 2
+    window_seconds: 60
+    ttl_seconds: 600
   # HTTP upstream connection pool settings (HTTP/2 + multi-proxy scenario defaults)
   # HTTP 上游连接池配置（HTTP/2 + 多代理场景默认值）
   # Max idle connections across all hosts
@@ -362,6 +383,15 @@ gateway:
   # Stream data interval timeout (seconds), 0=disable
   # 流数据间隔超时（秒），0=禁用
   stream_data_interval_timeout: 180
+  # Gemini transient retries on the same account (0-10; 0 means one attempt).
+  # Gemini 同账号瞬态重试次数（0-10；0 表示只请求一次）。
+  max_same_account_retries_gemini: 4
+  # Absolute deadline for first semantic OpenAI output; metadata does not reset it.
+  # 首个有效输出的绝对超时（秒）；0 禁用，但不禁用上面的流数据空闲超时。
+  openai_first_output_timeout_seconds: 0
+  # Override for high/xhigh reasoning; 0 inherits the general deadline.
+  # high/xhigh 推理首输出超时；0 使用通用配置。
+  openai_high_effort_first_output_timeout_seconds: 0
   # Stream keepalive interval (seconds), 0=disable
   # 流式 keepalive 间隔（秒），0=禁用
   stream_keepalive_interval: 10
@@ -419,9 +449,21 @@ gateway:
   # Allow failover on selected 400 errors (default: off)
   # 允许在特定 400 错误时进行故障转移（默认：关闭）
   failover_on_400: false
+  # Local rolling quota guard for explicitly Free Grok OAuth accounts.
+  # 仅对明确标记为 Free 的 Grok OAuth 账号启用本地滚动额度门禁。
+  grok:
+    free_quota_soft_gate_enabled: true
+    free_quota_token_limit: 500000
+    free_quota_soft_gate_percent: 95
+    free_quota_window_hours: 24
+    # Missing stats fail open; 0 keeps known results without expiring them.
+    # 用量统计缺失时放行；0 表示已知结果不过期。
+    free_quota_stats_cache_seconds: 60
   # Scheduling configuration
   # 调度配置
   scheduling:
+    # Prefer the soonest future usage reset among equal-priority accounts (opt-in).
+    prefer_soonest_reset: false
     # Sticky session max waiting queue size
     # 粘性会话最大排队长度
     sticky_session_max_waiting: 3
@@ -642,6 +684,18 @@ token_refresh:
   # Whether OpenAI refresh flow is allowed to sync linked Sora accounts
   # 是否允许 OpenAI 刷新流程同步覆盖 linked_openai_account_id 关联的 Sora 账号 token
   sync_linked_sora_accounts: false
+  # Candidate accounts per cursor page / 每页候选账号数 (max 1000)
+  candidate_page_size: 200
+  # Concurrent refresh attempts per provider / 每个平台并发刷新数 (max 32)
+  provider_concurrency: 4
+  # Refresh requests per second per provider and process / 每进程每平台刷新请求速率 (max 100)
+  provider_qps: 2
+  # Consecutive transient failures that stop a provider for the cycle / 周期内连续临时失败熔断阈值 (max 100)
+  provider_failure_threshold: 3
+  # Upstream attempt timeout in seconds / 单次上游刷新超时秒数 (max 300)
+  attempt_timeout_seconds: 15
+  # Background cycle timeout in seconds / 后台刷新周期超时秒数 (max 3600)
+  cycle_timeout_seconds: 240
 
 # =============================================================================
 # API Key Auth Cache Configuration
@@ -826,6 +880,9 @@ redis:
   # Redis port
   # Redis 端口
   port: 6379
+  # Redis ACL username (leave empty for default user)
+  # Redis ACL 用户名（使用默认用户时留空）
+  username: ""
   # Redis password (leave empty if no password is set)
   # Redis 密码（如果未设置密码则留空）
   password: ""
@@ -1005,14 +1062,35 @@ pricing:
   # Local data directory for caching
   # 本地数据缓存目录
   data_dir: "./data"
-  # Fallback pricing file
-  # 备用定价文件
+  # Fallback pricing file: used as the whole catalog only when neither the remote
+  # catalog nor the local cache can be loaded. While in fallback mode, edits are
+  # detected by content hash at the next hash check and reloaded without restart.
+  # 备用定价文件：远程目录和本地缓存都不可用时整份作为目录使用。处于备用模式时，
+  # 修改后在下一次哈希检查时按内容哈希自动重载，无需重启。
   fallback_file: "./resources/model-pricing/model_prices_and_context_window.json"
+  # Override patch file (optional, highest priority): entries are shallow-merged
+  # field-by-field over the catalog; a null field value removes that field.
+  # Model names must match catalog keys exactly; models absent from the catalog are
+  # added when the entry carries price fields. Edits are detected by content hash at
+  # the next hash check and reloaded without restart. Every effective change creates
+  # a new finance system price version.
+  # 覆盖补丁文件（可选，优先级最高）：条目按字段浅合并覆盖目录数据，字段值为 null
+  # 表示删除该字段。模型名须与目录键完全一致；目录中没有的模型带价格字段时作为新条目
+  # 并入。修改后在下一次哈希检查时按内容哈希自动重载，无需重启；每次生效的修改都会
+  # 让财务新增一版系统价格，不要频繁小改。
+  # 示例 / example: {"gpt-5.5": {"input_cost_per_token": 6e-06}}
+  # override_file: "./data/model_pricing_overrides.json"
+  override_file: ""
   # Update interval in hours
   # 更新间隔（小时）
   update_interval_hours: 24
-  # Hash check interval in minutes
-  # 哈希检查间隔（分钟）
+  # Hash check interval in minutes. Each check compares the remote catalog hash and
+  # the override file contents (and the fallback file while in fallback mode).
+  # Deleting the override file drops its patches at the next check; a present but
+  # non-JSON file keeps the previous data and is retried next check.
+  # 哈希检查间隔（分钟）。每次检查同时比对远程目录哈希与 override 文件内容（备用模式下
+  # 还比对 fallback 文件）；删除 override 文件会在下次检查时撤销补丁，文件存在但不是
+  # JSON 时保留旧数据、下次检查再试。
   hash_check_interval_minutes: 10
 
 # =============================================================================
@@ -1036,6 +1114,45 @@ billing:
   # Cache TTL (seconds) for per-user × per-platform quota records
   # 用户 × 平台 quota 缓存 TTL（秒），默认 86400=1天，覆盖典型 daily 窗口
   user_platform_quota_cache_ttl_seconds: 86400
+  # Cache TTL (seconds) for missing user/platform quota rows; <= 0 falls back to 3600.
+  user_platform_quota_sentinel_ttl_seconds: 3600
+  # Optional Redis quota journal. Enable on all instances only after migration
+  # 279 and after configuring persistent Redis with noeviction. Drain before disabling.
+  # See deploy/QUOTA_JOURNAL.md for durability limits and rollback.
+  user_platform_quota_flusher_enabled: false
+  user_platform_quota_flush_interval_ms: 2000
+  user_platform_quota_flush_batch_size: 1000  # maximum 6000
+  # In-flight balance reservation (Redis, balance mode only). At admission the
+  # gateway estimates the request's maximum cost with the same pricing function
+  # used for billing (input ~ body bytes / 4, output = max_tokens) and atomically
+  # requires cached_balance - other in-flight reservations >= estimate.
+  # A user with no in-flight request is always admitted (same as before).
+  # Reservations are released after the request's billing lands; long streams are
+  # renewed every ttl/3. Subscription groups are not reserved. Redis errors fail open.
+  # 余额模式在途预占：准入时用与计费相同的定价函数估算本次最高费用（输入≈请求体字节/4，
+  # 输出=max_tokens），要求「缓存余额 − 其他在途预占合计 ≥ 本次估算」，否则返回余额不足；
+  # 用户没有在途请求时只要余额 > 0 就放行（与旧行为一致）。计费落库后释放，长流式按 ttl/3 续期。
+  # 订阅分组不预占；Redis 故障放行不预占（日志 fail-open）。
+  inflight_reservation:
+    # Master switch / 总开关
+    enabled: true
+    # Max lifetime of one reservation; leaked reservations expire by themselves
+    # 单条预占最长存活时间（秒），泄漏的预占到期自动失效
+    ttl_seconds: 900
+    # Output tokens assumed when the request has no max_tokens
+    # 请求没带 max_tokens 时假定的输出 token 数
+    default_max_tokens: 8192
+    # Caps for estimated output / input tokens. Input above max_input_tokens is
+    # clamped, so >200k-token long-context tiers are not reflected in the estimate.
+    # 估算输出 / 输入 token 上限；输入被封顶后不会进入 200k/272k 以上的长上下文档
+    max_output_tokens: 128000
+    max_input_tokens: 200000
+    # Cap for a single reservation in USD (0 = no cap)
+    # 单请求预占封顶（USD，0 不封顶）
+    max_reservation_usd: 0
+    # Reject requests whose cost cannot be estimated (no pricing for the model)
+    # 无法定价时拒绝请求（默认 false：放行不预占）
+    fail_closed_on_unpriced: false
 
 # =============================================================================
 # Turnstile Configuration

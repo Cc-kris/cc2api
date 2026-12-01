@@ -523,6 +523,30 @@
         </div>
       </div>
 
+      <!-- Upstream request ID header（V03-R11，所有平台） -->
+      <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <UpstreamRequestIdHeaderField
+          v-model="upstreamRequestIdHeader"
+          :platform="upstreamRequestIdHeaderPlatform"
+          :type="upstreamRequestIdHeaderType"
+          :disabled="!enableUpstreamRequestIdHeader"
+          input-id="bulk-edit-upstream-request-id-header"
+          label-id="bulk-edit-upstream-request-id-header-label"
+          label-for="bulk-edit-upstream-request-id-header-enabled"
+          :hint="t('admin.accounts.bulkEdit.upstreamRequestIdHeaderHint')"
+        >
+          <template #label-action>
+            <input
+              v-model="enableUpstreamRequestIdHeader"
+              id="bulk-edit-upstream-request-id-header-enabled"
+              type="checkbox"
+              aria-controls="bulk-edit-upstream-request-id-header"
+              class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+            />
+          </template>
+        </UpstreamRequestIdHeaderField>
+      </div>
+
       <!-- Concurrency & Priority -->
       <div class="grid grid-cols-2 gap-4 border-t border-gray-200 pt-4 dark:border-dark-600 lg:grid-cols-4">
         <div>
@@ -742,6 +766,26 @@
         </div>
       </div>
 
+      <!-- OpenAI OAuth identity mode -->
+      <div v-if="allOpenAIOAuth" class="border-t border-gray-200 pt-4">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex-1 pr-4">
+            <label id="bulk-edit-openai-codex-identity-label" class="input-label mb-0" for="bulk-edit-openai-codex-identity-enabled">
+              {{ t('admin.accounts.openai.codexIdentityMode') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.codexIdentityModeDesc') }}</p>
+          </div>
+          <input v-model="enableCodexIdentityMode" id="bulk-edit-openai-codex-identity-enabled" type="checkbox" class="rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+        </div>
+        <Select
+          v-model="codexIdentityMode"
+          data-testid="bulk-edit-openai-codex-identity-mode-select"
+          :options="codexIdentityModeOptions"
+          :disabled="!enableCodexIdentityMode"
+          aria-labelledby="bulk-edit-openai-codex-identity-label"
+        />
+      </div>
+
       <!-- OpenAI OAuth Codex CLI only -->
       <div v-if="allOpenAIOAuth" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
@@ -784,6 +828,26 @@
             />
           </button>
         </div>
+      </div>
+
+      <!-- OpenAI API Key structured output mode -->
+      <div v-if="allOpenAIAPIKey" class="border-t border-gray-200 pt-4">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex-1 pr-4">
+            <label id="bulk-edit-openai-structured-output-label" class="input-label mb-0" for="bulk-edit-openai-structured-output-enabled">
+              {{ t('admin.accounts.openai.structuredOutputMode') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.structuredOutputModeDesc') }}</p>
+          </div>
+          <input v-model="enableStructuredOutputMode" id="bulk-edit-openai-structured-output-enabled" type="checkbox" class="rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+        </div>
+        <Select
+          v-model="openAIStructuredOutputMode"
+          data-testid="bulk-edit-openai-structured-output-mode-select"
+          :options="openAIStructuredOutputModeOptions"
+          :disabled="!enableStructuredOutputMode"
+          aria-labelledby="bulk-edit-openai-structured-output-label"
+        />
       </div>
 
       <!-- OpenAI API Key WS mode -->
@@ -1153,6 +1217,8 @@ import Select from '@/components/common/Select.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import { isValidUpstreamRequestIdHeader, UPSTREAM_REQUEST_ID_HEADER_EXTRA_KEY } from '@/utils/upstreamRequestIdHeader'
 import Icon from '@/components/icons/Icon.vue'
 import {
   buildModelMappingObject as buildModelMappingPayload,
@@ -1274,9 +1340,12 @@ const enableOpenAIPassthrough = ref(false)
 const enableOpenAIWSMode = ref(false)
 const enableOpenAIAPIKeyWSMode = ref(false)
 const enableCodexCLIOnly = ref(false)
+const enableCodexIdentityMode = ref(false)
+const enableStructuredOutputMode = ref(false)
 const enableOpenAICompactMode = ref(false)
 const enableOpenAICompactModelMapping = ref(false)
 const enableRpmLimit = ref(false)
+const enableUpstreamRequestIdHeader = ref(false)
 
 // State - field values
 const submitting = ref(false)
@@ -1306,6 +1375,8 @@ const openaiPassthroughEnabled = ref(false)
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
+const codexIdentityMode = ref<'disabled' | 'device' | 'session' | 'full'>('disabled')
+const openAIStructuredOutputMode = ref<'native' | 'force_non_strict'>('native')
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const rpmLimitEnabled = ref(false)
@@ -1313,6 +1384,16 @@ const bulkBaseRpm = ref<number | null>(null)
 const bulkRpmStrategy = ref<'tiered' | 'sticky_exempt'>('tiered')
 const bulkRpmStickyBuffer = ref<number | null>(null)
 const userMsgQueueMode = ref<string | null>(null)
+// V03-R11：批量写入 extra.upstream_request_id_header。后端批量更新按 JSONB 合并且会丢弃空值，
+// 所以批量只能设置头名、不能清空，勾选后必须填写。
+const upstreamRequestIdHeader = ref('')
+// 帮助提示里的头名示例：只有单一平台时给出官方头名；含 API Key 账号时给出中继示例。
+const upstreamRequestIdHeaderPlatform = computed(() =>
+  targetSelectedPlatforms.value.length === 1 ? targetSelectedPlatforms.value[0] : undefined
+)
+const upstreamRequestIdHeaderType = computed(() =>
+  targetSelectedTypes.value.includes('apikey') ? 'apikey' : targetSelectedTypes.value[0]
+)
 
 const upstreamMultiplierText = () => {
   const numeric = Number(upstreamCostMultiplier.value)
@@ -1382,6 +1463,16 @@ const openAICompactModeOptions = computed(() => [
   { value: 'auto', label: t('admin.accounts.openai.compactModeAuto') },
   { value: 'force_on', label: t('admin.accounts.openai.compactModeForceOn') },
   { value: 'force_off', label: t('admin.accounts.openai.compactModeForceOff') }
+])
+const codexIdentityModeOptions = computed(() => [
+  { value: 'disabled', label: t('admin.accounts.openai.codexIdentityModeDisabled') },
+  { value: 'device', label: t('admin.accounts.openai.codexIdentityModeDevice') },
+  { value: 'session', label: t('admin.accounts.openai.codexIdentityModeSession') },
+  { value: 'full', label: t('admin.accounts.openai.codexIdentityModeFull') }
+])
+const openAIStructuredOutputModeOptions = computed(() => [
+  { value: 'native', label: t('admin.accounts.openai.structuredOutputModeNative') },
+  { value: 'force_non_strict', label: t('admin.accounts.openai.structuredOutputModeForceNonStrict') }
 ])
 const openAIWSModeConcurrencyHintKey = computed(() =>
   resolveOpenAIWSModeConcurrencyHintKey(openaiOAuthResponsesWebSocketV2Mode.value)
@@ -1593,6 +1684,16 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     extra.codex_cli_only = codexCLIOnlyEnabled.value
   }
 
+  if (enableCodexIdentityMode.value) {
+    const extra = ensureExtra()
+    extra.codex_identity_mode = codexIdentityMode.value
+  }
+
+  if (enableStructuredOutputMode.value) {
+    const extra = ensureExtra()
+    extra.structured_output_mode = openAIStructuredOutputMode.value
+  }
+
   if (enableOpenAICompactMode.value) {
     const extra = ensureExtra()
     extra.openai_compact_mode = openAICompactMode.value
@@ -1621,6 +1722,11 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
       extra.rpm_sticky_buffer = 0
     }
     updates.extra = extra
+  }
+
+  if (enableUpstreamRequestIdHeader.value) {
+    const extra = ensureExtra()
+    extra[UPSTREAM_REQUEST_ID_HEADER_EXTRA_KEY] = upstreamRequestIdHeader.value.trim()
   }
 
   // UMQ mode（独立于 RPM 保存）
@@ -1700,9 +1806,12 @@ const handleSubmit = async () => {
     enableOpenAIWSMode.value ||
     enableOpenAIAPIKeyWSMode.value ||
     enableCodexCLIOnly.value ||
+    enableCodexIdentityMode.value ||
+    enableStructuredOutputMode.value ||
     enableOpenAICompactMode.value ||
     enableOpenAICompactModelMapping.value ||
     enableRpmLimit.value ||
+    enableUpstreamRequestIdHeader.value ||
     userMsgQueueMode.value !== null
 
   if (!hasAnyFieldEnabled) {
@@ -1727,9 +1836,12 @@ const handleSubmit = async () => {
       enableOpenAIWSMode.value ||
       enableOpenAIAPIKeyWSMode.value ||
       enableCodexCLIOnly.value ||
+      enableCodexIdentityMode.value ||
+      enableStructuredOutputMode.value ||
       enableOpenAICompactMode.value ||
       enableOpenAICompactModelMapping.value ||
       enableRpmLimit.value ||
+      enableUpstreamRequestIdHeader.value ||
       userMsgQueueMode.value !== null
     if (otherFieldEnabled) {
       appStore.showError(t('admin.accounts.bulkEdit.upstreamSeparateOnly'))
@@ -1742,6 +1854,17 @@ const handleSubmit = async () => {
     const reason = upstreamCostMultiplierChangeReason.value.trim()
     if (reason.length < 5 || reason.length > 500) {
       appStore.showError(t('admin.accounts.upstreamCostMultiplierChangeReasonHint'))
+      return
+    }
+  }
+
+  if (enableUpstreamRequestIdHeader.value) {
+    if (!upstreamRequestIdHeader.value.trim()) {
+      appStore.showError(t('admin.accounts.bulkEdit.upstreamRequestIdHeaderRequired'))
+      return
+    }
+    if (!isValidUpstreamRequestIdHeader(upstreamRequestIdHeader.value)) {
+      appStore.showError(t('admin.accounts.upstreamRequestIdHeaderInvalid'))
       return
     }
   }
@@ -1866,9 +1989,12 @@ watch(
       enableOpenAIWSMode.value = false
       enableOpenAIAPIKeyWSMode.value = false
       enableCodexCLIOnly.value = false
+      enableCodexIdentityMode.value = false
+      enableStructuredOutputMode.value = false
       enableOpenAICompactMode.value = false
       enableOpenAICompactModelMapping.value = false
       enableRpmLimit.value = false
+      enableUpstreamRequestIdHeader.value = false
 
       // Reset all values
       baseUrl.value = ''
@@ -1891,6 +2017,8 @@ watch(
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       codexCLIOnlyEnabled.value = false
+      codexIdentityMode.value = 'disabled'
+      openAIStructuredOutputMode.value = 'native'
       openAICompactMode.value = 'auto'
       openAICompactModelMappings.value = []
       rpmLimitEnabled.value = false
@@ -1898,6 +2026,7 @@ watch(
       bulkRpmStrategy.value = 'tiered'
       bulkRpmStickyBuffer.value = null
       userMsgQueueMode.value = null
+      upstreamRequestIdHeader.value = ''
 
       // Reset mixed channel warning state
       showMixedChannelWarning.value = false

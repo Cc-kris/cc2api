@@ -1,5 +1,17 @@
+import { readFileSync } from 'node:fs'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page, type Route } from '@playwright/test'
+
+// 与路由、侧边栏共用 featureFlags.ts 的编译期开关。该模块会 import Vue/Pinia，
+// Playwright 进程解析不了 @ 别名，所以只从同一源文件读取这个常量，不另写一套判断。
+function readFinanceModuleEnabled(): boolean {
+  const source = readFileSync(new URL('../src/utils/featureFlags.ts', import.meta.url), 'utf8')
+  const match = source.match(/^export const FINANCE_MODULE_ENABLED = (true|false)\b/m)
+  if (!match) throw new Error('src/utils/featureFlags.ts 中找不到 FINANCE_MODULE_ENABLED')
+  return match[1] === 'true'
+}
+
+const financeModuleEnabled = readFinanceModuleEnabled()
 
 const admin = { id: 1, username: 'owner', email: 'owner@example.com', role: 'admin', balance: 0, status: 'active' }
 const quality = { status: 'partial', exact_count: 90, estimated_count: 4, missing_profile_count: 1, missing_price_count: 2, missing_multiplier_count: 1, missing_usage_count: 1, unsupported_usage_count: 0, non_billable_count: 0, excluded_count: 2, unpriced_revenue: '12.5', cost_coverage_rate: '0.98' }
@@ -11,6 +23,7 @@ async function mockFinance(page: Page) {
   await page.addInitScript((savedAdmin) => {
     localStorage.setItem('auth_token', 'finance-e2e-token')
     localStorage.setItem('auth_user', JSON.stringify(savedAdmin))
+    localStorage.setItem('sub2api_locale', 'zh')
     localStorage.setItem('admin_guide_1_admin_v4_interactive', 'true')
     ;(window as any).__APP_CONFIG__ = { site_name: 'CCAI', version: 'e2e', model_square_enabled: true, custom_menu_items: [] }
   }, admin)
@@ -36,9 +49,12 @@ async function mockFinance(page: Page) {
 }
 
 test.describe('Finance owner report', () => {
-  test.beforeEach(async ({ page }) => { await mockFinance(page) })
+  test.beforeEach(async ({ page }) => {
+    test.skip(!financeModuleEnabled, 'FINANCE_MODULE_ENABLED=false：财务模块路由未挂载（读取 featureFlags.ts）')
+    await mockFinance(page)
+  })
 
-  test('shows current, historical loss, funds risk and auditable drill-down', async ({ page }) => {
+  test('shows current, historical loss, funds risk and auditable drill-down', async ({ page }, testInfo) => {
     await page.goto('/admin/finance')
     await expect(page.getByRole('main').getByRole('heading', { name: '经营与财务' })).toBeVisible({ timeout: 15_000 })
     await expect(page.locator('p').filter({ hasText: /^客户消费金额$/ })).toBeVisible()
@@ -60,13 +76,15 @@ test.describe('Finance owner report', () => {
 
     const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa']).analyze()
     expect(results.violations.filter(item => ['critical', 'serious'].includes(item.impact || ''))).toEqual([])
+    await testInfo.attach('finance-owner-report', { body: await page.screenshot(), contentType: 'image/png' })
   })
 
-  test('keeps the owner summary usable on mobile', async ({ page, isMobile }) => {
+  test('keeps the owner summary usable on mobile', async ({ page, isMobile }, testInfo) => {
     test.skip(!isMobile, 'mobile report acceptance')
     await page.goto('/admin/finance')
     await expect(page.locator('p').filter({ hasText: /^客户消费金额$/ })).toBeVisible()
     await page.getByRole('button', { name: '上游账号' }).click()
     await expect(page.getByRole('heading', { name: '上游账号采购倍率' })).toBeVisible()
+    await testInfo.attach('finance-owner-mobile', { body: await page.screenshot(), contentType: 'image/png' })
   })
 })

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -120,6 +121,46 @@ func TestForwardAsRawChatCompletions_ForcesStreamUsageUpstreamAndPassesUsageDown
 	require.True(t, gjson.GetBytes(upstream.lastBody, "stream_options.include_usage").Bool())
 	require.Contains(t, rec.Body.String(), `"usage"`)
 	require.Contains(t, rec.Body.String(), "data: [DONE]")
+}
+
+func TestExtractCCStreamUsage_PreservesImageInputTokens(t *testing.T) {
+	t.Parallel()
+
+	usage := extractCCStreamUsage(`{"choices":[],"usage":{"prompt_tokens":1500,"completion_tokens":200,"prompt_tokens_details":{"cached_tokens":100,"image_tokens":1000}}}`)
+	require.NotNil(t, usage)
+	require.Equal(t, 1500, usage.InputTokens)
+	require.Equal(t, 200, usage.OutputTokens)
+	require.Equal(t, 100, usage.CacheReadInputTokens)
+	require.Equal(t, 1000, usage.ImageInputTokens)
+
+	plain := extractCCStreamUsage(`{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}`)
+	require.NotNil(t, plain)
+	require.Zero(t, plain.ImageInputTokens)
+}
+
+func TestForwardAsRawChatCompletions_PreservesImageInputTokensNonStreaming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"hello"}],"stream":false}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(
+			`{"id":"chatcmpl_image","object":"chat.completion","model":"gpt-5.5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1500,"completion_tokens":200,"total_tokens":1700,"prompt_tokens_details":{"cached_tokens":100,"image_tokens":1000}}}`,
+		)),
+	}}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+
+	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), body, "")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 1500, result.Usage.InputTokens)
+	require.Equal(t, 200, result.Usage.OutputTokens)
+	require.Equal(t, 100, result.Usage.CacheReadInputTokens)
+	require.Equal(t, 1000, result.Usage.ImageInputTokens)
 }
 
 func TestForwardAsRawChatCompletions_PreservesDeepSeekReasoningContentNonStreaming(t *testing.T) {
@@ -473,7 +514,7 @@ func TestForwardAsRawChatCompletions_ClientDisconnectDrainsUsage(t *testing.T) {
 	require.True(t, gjson.GetBytes(upstream.lastBody, "stream_options.include_usage").Bool())
 }
 
-func TestForwardAsRawChatCompletions_UpstreamRequestIgnoresClientCancel(t *testing.T) {
+func TestForwardAsRawChatCompletions_UpstreamRequestCancelsBeforeResponseStarts(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	reqCtx, cancel := context.WithCancel(context.Background())
@@ -506,7 +547,7 @@ func TestForwardAsRawChatCompletions_UpstreamRequestIgnoresClientCancel(t *testi
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotNil(t, upstream.lastReq)
-	require.NoError(t, upstream.lastReq.Context().Err())
+	require.ErrorIs(t, upstream.lastReq.Context().Err(), context.Canceled)
 }
 
 func TestForwardAsChatCompletions_UnknownResponsesSupportFallbackUsesVersionedChatURL(t *testing.T) {
@@ -552,6 +593,62 @@ func TestForwardAsChatCompletions_UnknownResponsesSupportFallbackUsesVersionedCh
 	require.Contains(t, rec.Body.String(), `"content":"ok"`)
 }
 
+func TestOpenAIChatAC121VersionedCapabilityFallback(t *testing.T) {
+	const base = "https://compatible.example.test/api/v4"
+	const body = `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"stream":false}`
+	const chatResult = `{"id":"chatcmpl_ac121","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`
+	for _, tc := range []struct {
+		name     string
+		extra    map[string]any
+		status   int
+		wantPath []string
+	}{
+		{"unknown 404", nil, http.StatusNotFound, []string{"/responses", "/chat/completions"}},
+		{"unknown 405", nil, http.StatusMethodNotAllowed, []string{"/responses", "/chat/completions"}},
+		{"unknown 400", nil, http.StatusBadRequest, []string{"/responses"}},
+		{"unknown 403", nil, http.StatusForbidden, []string{"/responses"}},
+		{"known supported 404", map[string]any{openai_compat.ExtraKeyResponsesSupported: true}, http.StatusNotFound, []string{"/responses"}},
+		{"known unsupported", map[string]any{openai_compat.ExtraKeyResponsesSupported: false}, http.StatusOK, []string{"/chat/completions"}},
+		{"forced Responses 405", map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceResponses)}, http.StatusMethodNotAllowed, []string{"/responses"}},
+		{"forced Chat", map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions)}, http.StatusOK, []string{"/chat/completions"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			response := func(status int, payload string) *http.Response {
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}
+			}
+			first := chatResult
+			if tc.status >= 400 {
+				first = `{"error":{"message":"synthetic endpoint response"}}`
+			}
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{response(tc.status, first), response(http.StatusOK, chatResult)}, resp: response(http.StatusTeapot, `{}`)}
+			account := rawChatCompletionsTestAccount()
+			account.Credentials["base_url"] = base
+			account.Extra = tc.extra
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			result, err := svc.ForwardAsChatCompletions(c.Request.Context(), c, account, []byte(body), "", "")
+			require.Len(t, upstream.requests, len(tc.wantPath))
+			for i, suffix := range tc.wantPath {
+				require.Equal(t, base+suffix, upstream.requests[i].URL.String())
+				wire := gjson.ParseBytes(upstream.bodies[i])
+				require.Equal(t, suffix == "/responses", wire.Get("input").Exists())
+				require.Equal(t, suffix == "/chat/completions", wire.Get("messages").Exists())
+			}
+			if tc.wantPath[len(tc.wantPath)-1] == "/chat/completions" {
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, "ok", gjson.Get(w.Body.String(), "choices.0.message.content").String())
+			} else {
+				require.Error(t, err)
+				require.Nil(t, result)
+			}
+		})
+	}
+}
+
 func TestIsOpenAIChatUsageOnlyStreamChunk(t *testing.T) {
 	t.Parallel()
 
@@ -591,6 +688,46 @@ func TestBufferRawChatCompletions_RejectsOversizedResponse(t *testing.T) {
 	require.ErrorIs(t, err, ErrUpstreamResponseBodyTooLarge)
 	require.Nil(t, result)
 	require.Equal(t, http.StatusBadGateway, rec.Code)
+}
+
+func TestForwardAsRawChatCompletions_GrokAccountSelectsGrokHTTPProfile(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"grok-4.3","messages":[{"role":"user","content":"hello"}]}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstreamBody := `{"id":"chatcmpl_grok","object":"chat.completion","model":"grok-4.3","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+	}}
+
+	svc := &OpenAIGatewayService{
+		cfg:          rawChatCompletionsTestConfig(),
+		httpUpstream: upstream,
+	}
+	account := &Account{
+		ID:          102,
+		Name:        "raw-grok-apikey",
+		Platform:    PlatformGrok,
+		Type:        AccountTypeAPIKey,
+		Concurrency: 1,
+		Credentials: map[string]any{
+			"api_key":  "xai-test",
+			"base_url": "https://xai.test/v1/",
+		},
+	}
+
+	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, upstream.lastReq)
+	require.Equal(t, "https://xai.test/v1/chat/completions", upstream.lastReq.URL.String())
+	require.Equal(t, HTTPUpstreamProfileGrok, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
 }
 
 func rawChatCompletionsTestConfig() *config.Config {

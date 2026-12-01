@@ -1,0 +1,104 @@
+{
+  "platforms": [
+    {
+      "id": "anthropic",
+      "display_name": "Anthropic",
+      "gateway": "anthropic",
+      "cn_provider": false,
+      "litellm_provider": "anthropic",
+      "group_platform": true,
+      "quota_platform": true
+    },
+    {
+      "id": "openai",
+      "display_name": "OpenAI",
+      "gateway": "openai",
+      "cn_provider": false,
+      "litellm_provider": "openai",
+      "group_platform": true,
+      "quota_platform": true
+    },
+    {
+      "id": "gemini",
+      "display_name": "Gemini",
+      "gateway": "gemini",
+      "cn_provider": false,
+      "litellm_provider": "gemini",
+      "group_platform": true,
+      "quota_platform": true
+    },
+    {
+      "id": "antigravity",
+      "display_name": "Antigravity",
+      "gateway": "antigravity",
+      "cn_provider": false,
+      "litellm_provider": "anthropic",
+      "group_platform": true,
+      "quota_platform": true
+    },
+    {
+      "id": "grok",
+      "display_name": "Grok",
+      "gateway": "openai",
+      "cn_provider": false,
+      "litellm_provider": "xai",
+      "group_platform": true,
+      "quota_platform": true
+    },
+    {
+      "id": "seedace",
+      "display_name": "Seedace",
+      "gateway": "none",
+      "cn_provider": false,
+      "group_platform": true,
+      "quota_platform": true
+    },
+    {
+      "id": "ollama",
+      "display_name": "Ollama",
+      "gateway": "none",
+      "cn_provider": false,
+      "group_platform": false,
+      "quota_platform": false
+    },
+    {
+      "id": "kimi",
+      "display_name": "Kimi",
+      "gateway": "openai",
+      "cn_provider": true,
+      "litellm_provider": "moonshot",
+      "group_platform": true,
+      "quota_platform": true
+    },
+    {
+      "id": "zhipu",
+      "display_name": "智谱",
+      "gateway": "openai",
+      "cn_provider": true,
+      "litellm_provider": "zhipu",
+      "group_platform": true,
+      "quota_platform": true
+    },
+    {
+      "id": "deepseek",
+      "display_name": "DeepSeek",
+      "gateway": "openai",
+      "cn_provider": true,
+      "litellm_provider": "deepseek",
+      "group_platform": true,
+      "quota_platform": true
+    }
+  ],
+  "composite_precedence": [
+    "anthropic",
+    "openai",
+    "gemini",
+    "antigravity",
+    "grok",
+    "seedace",
+    "ollama",
+    "kimi",
+    "zhipu",
+    "deepseek"
+  ]
+}

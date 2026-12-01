@@ -14,13 +14,15 @@
           <div
             :class="[
               'flex h-10 w-10 items-center justify-center rounded-lg bg-gradient-to-br',
-              isOpenAILike
-                ? 'from-green-500 to-green-600'
-                : isGemini
-                  ? 'from-blue-500 to-blue-600'
-                  : isAntigravity
-                    ? 'from-purple-500 to-purple-600'
-                    : 'from-orange-500 to-orange-600'
+              isGrok
+                ? 'from-zinc-500 to-zinc-700'
+                : isOpenAILike
+                  ? 'from-green-500 to-green-600'
+                  : isGemini
+                    ? 'from-blue-500 to-blue-600'
+                    : isAntigravity
+                      ? 'from-purple-500 to-purple-600'
+                      : 'from-orange-500 to-orange-600'
             ]"
           >
             <Icon name="sparkles" size="md" class="text-white" />
@@ -31,13 +33,15 @@
             }}</span>
             <span class="text-sm text-gray-500 dark:text-gray-400">
               {{
-                isOpenAI
-                  ? t('admin.accounts.openaiAccount')
-                  : isGemini
-                    ? t('admin.accounts.geminiAccount')
-                    : isAntigravity
-                      ? t('admin.accounts.antigravityAccount')
-                      : t('admin.accounts.claudeCodeAccount')
+                isGrok
+                  ? t('admin.accounts.oauth.grok.accountLabel')
+                  : isOpenAI
+                    ? t('admin.accounts.openaiAccount')
+                    : isGemini
+                      ? t('admin.accounts.geminiAccount')
+                      : isAntigravity
+                        ? t('admin.accounts.antigravityAccount')
+                        : t('admin.accounts.claudeCodeAccount')
               }}
             </span>
           </div>
@@ -128,7 +132,7 @@
         :show-cookie-option="isAnthropic"
         :allow-multiple="false"
         :method-label="t('admin.accounts.inputMethod')"
-        :platform="isOpenAI ? 'openai' : isGemini ? 'gemini' : isAntigravity ? 'antigravity' : 'anthropic'"
+        :platform="isGrok ? 'grok' : isOpenAI ? 'openai' : isGemini ? 'gemini' : isAntigravity ? 'antigravity' : 'anthropic'"
         :show-project-id="isGemini && geminiOAuthType === 'code_assist'"
         @generate-url="handleGenerateUrl"
         @cookie-auth="handleCookieAuth"
@@ -190,6 +194,7 @@ import {
   type AuthInputMethod
 } from '@/composables/useAccountOAuth'
 import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
+import { useGrokOAuth } from '@/composables/useGrokOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import type { Account } from '@/types'
@@ -227,6 +232,8 @@ const claudeOAuth = useAccountOAuth()
 const openaiOAuth = useOpenAIOAuth()
 const geminiOAuth = useGeminiOAuth()
 const antigravityOAuth = useAntigravityOAuth()
+const grokOAuth = useGrokOAuth()
+const grokSaving = ref(false)
 
 // Refs
 const oauthFlowRef = ref<OAuthFlowExposed | null>(null)
@@ -236,6 +243,7 @@ const addMethod = ref<AddMethod>('oauth')
 const geminiOAuthType = ref<'code_assist' | 'google_one' | 'ai_studio'>('code_assist')
 
 // Computed - check platform
+const isGrok = computed(() => props.account?.platform === 'grok')
 const isOpenAI = computed(() => props.account?.platform === 'openai')
 const isOpenAILike = computed(() => isOpenAI.value)
 const isGemini = computed(() => props.account?.platform === 'gemini')
@@ -243,35 +251,22 @@ const isAnthropic = computed(() => props.account?.platform === 'anthropic')
 const isAntigravity = computed(() => props.account?.platform === 'antigravity')
 
 // Computed - current OAuth state based on platform
-const currentAuthUrl = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.authUrl.value
-  if (isGemini.value) return geminiOAuth.authUrl.value
-  if (isAntigravity.value) return antigravityOAuth.authUrl.value
-  return claudeOAuth.authUrl.value
+const currentOAuth = computed(() => {
+  if (isGrok.value) return grokOAuth
+  if (isOpenAILike.value) return openaiOAuth
+  if (isGemini.value) return geminiOAuth
+  if (isAntigravity.value) return antigravityOAuth
+  return claudeOAuth
 })
-const currentSessionId = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.sessionId.value
-  if (isGemini.value) return geminiOAuth.sessionId.value
-  if (isAntigravity.value) return antigravityOAuth.sessionId.value
-  return claudeOAuth.sessionId.value
-})
-const currentLoading = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.loading.value
-  if (isGemini.value) return geminiOAuth.loading.value
-  if (isAntigravity.value) return antigravityOAuth.loading.value
-  return claudeOAuth.loading.value
-})
-const currentError = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.error.value
-  if (isGemini.value) return geminiOAuth.error.value
-  if (isAntigravity.value) return antigravityOAuth.error.value
-  return claudeOAuth.error.value
-})
+const currentAuthUrl = computed(() => currentOAuth.value.authUrl.value)
+const currentSessionId = computed(() => currentOAuth.value.sessionId.value)
+const currentLoading = computed(() => currentOAuth.value.loading.value || (isGrok.value && grokSaving.value))
+const currentError = computed(() => currentOAuth.value.error.value)
 
 // Computed
 const isManualInputMethod = computed(() => {
   // OpenAI/Gemini/Antigravity always use manual input (no cookie auth option)
-  return isOpenAILike.value || isGemini.value || isAntigravity.value || oauthFlowRef.value?.inputMethod === 'manual'
+  return isGrok.value || isOpenAILike.value || isGemini.value || isAntigravity.value || oauthFlowRef.value?.inputMethod === 'manual'
 })
 
 const canExchangeCode = computed(() => {
@@ -316,6 +311,7 @@ const resetState = () => {
   openaiOAuth.resetState()
   geminiOAuth.resetState()
   antigravityOAuth.resetState()
+  grokOAuth.resetState()
   oauthFlowRef.value?.reset()
 }
 
@@ -326,7 +322,9 @@ const handleClose = () => {
 const handleGenerateUrl = async () => {
   if (!props.account) return
 
-  if (isOpenAILike.value) {
+  if (isGrok.value) {
+    await grokOAuth.generateAuthUrl(props.account.proxy_id)
+  } else if (isOpenAILike.value) {
     await openaiOAuth.generateAuthUrl(props.account.proxy_id)
   } else if (isGemini.value) {
     const creds = (props.account.credentials || {}) as Record<string, unknown>
@@ -346,7 +344,37 @@ const handleExchangeCode = async () => {
   const authCode = oauthFlowRef.value?.authCode || ''
   if (!authCode.trim()) return
 
-  if (isOpenAILike.value) {
+  if (isGrok.value) {
+    const account = props.account
+    const sessionId = grokOAuth.sessionId.value
+    const state = grokOAuth.state.value
+    if (!sessionId || !state || currentLoading.value) return
+    grokSaving.value = true
+    try {
+      const tokenInfo = await grokOAuth.exchangeAuthCode({ code: authCode, sessionId, state, proxyId: account.proxy_id })
+      if (!tokenInfo || !props.show || props.account?.id !== account.id || grokOAuth.sessionId.value !== sessionId) return
+      // A reauthorization changes tokens, not the account's forwarding configuration.
+      const updated = await adminAPI.accounts.update(account.id, {
+        type: 'oauth',
+        credentials: {
+          ...account.credentials,
+          refresh_token: '',
+          id_token: '',
+          ...grokOAuth.buildCredentials(tokenInfo)
+        },
+        extra: { ...account.extra, ...grokOAuth.buildExtraInfo(tokenInfo) }
+      })
+      const result = updated.status === 'error' ? await adminAPI.accounts.clearError(account.id) : updated
+      appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+      emit('reauthorized', result)
+      handleClose()
+    } catch {
+      grokOAuth.error.value = t('admin.accounts.oauth.authFailed')
+      appStore.showError(grokOAuth.error.value)
+    } finally {
+      grokSaving.value = false
+    }
+  } else if (isOpenAILike.value) {
     // OpenAI OAuth flow
     const oauthClient = openaiOAuth
     const sessionId = oauthClient.sessionId.value

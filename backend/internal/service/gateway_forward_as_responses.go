@@ -35,19 +35,27 @@ func (s *GatewayService) ForwardAsResponses(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
+	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
 	startTime := time.Now()
 
-	// 1. Parse Responses request
+	// 1. Lower Codex client-side tools to function tools understood by Anthropic.
+	adaptedBody, clientToolMapping, err := adaptResponsesClientToolsForAnthropic(body)
+	if err != nil {
+		return nil, fmt.Errorf("adapt responses client tools: %w", err)
+	}
+
+	// 2. Parse Responses request
 	var responsesReq apicompat.ResponsesRequest
-	if err := json.Unmarshal(body, &responsesReq); err != nil {
+	if err := json.Unmarshal(adaptedBody, &responsesReq); err != nil {
 		return nil, fmt.Errorf("parse responses request: %w", err)
 	}
 	originalModel := responsesReq.Model
 	clientStream := responsesReq.Stream
 
-	// 2. Convert Responses → Anthropic
+	// 3. Convert Responses → Anthropic
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
 	if err != nil {
+		writeResponsesError(c, http.StatusBadRequest, "invalid_request", err.Error())
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
 
@@ -86,6 +94,9 @@ func (s *GatewayService) ForwardAsResponses(
 	if err != nil {
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
+	if sc := StreamContinuationFromContext(c); sc.Active() {
+		anthropicBody = sc.BuildAnthropicContinuationBody(anthropicBody)
+	}
 
 	// 6. Apply Claude Code mimicry for OAuth accounts (non-Claude-Code endpoints).
 	// OpenAI Responses 协议进来的请求永远不是 Claude Code 客户端，所以对 OAuth 账号
@@ -114,19 +125,25 @@ func (s *GatewayService) ForwardAsResponses(
 		proxyURL = account.Proxy.URL()
 	}
 
-	// 10. Build upstream request
-	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
-	releaseUpstreamCtx()
-	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
-	}
-
-	// 11. Send request
-	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	// 10–11. Rebuild each attempt with its own upstream context and the native
+	// Messages same-account retry budget; pool retries remain handler-owned.
+	upstreamStart := time.Now()
+	resp, err := s.doAnthropicCompatUpstream(ctx, c, account, func() (*http.Response, error) {
+		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
+		upstreamReq, buildErr := s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
+		releaseUpstreamCtx()
+		if buildErr != nil {
+			return nil, fmt.Errorf("build upstream request: %w", buildErr)
+		}
+		return s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	})
+	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
+		}
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil || c.Request.Context().Err() != nil {
+			return nil, err
 		}
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
@@ -138,10 +155,18 @@ func (s *GatewayService) ForwardAsResponses(
 			Kind:               "request_error",
 			Message:            safeErr,
 		})
+		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+			return nil, foErr
+		}
 		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream request failed")
 		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	// Only configured pool retry statuses bypass service retries, as in /messages.
+	if resp.StatusCode >= 400 && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !peekUserContentRejection(resp) {
+		return nil, poolModeStatusFailover(resp, account)
+	}
 
 	// 12. Handle error response with failover
 	if resp.StatusCode >= 400 {
@@ -152,7 +177,13 @@ func (s *GatewayService) ForwardAsResponses(
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
-		if s.shouldFailoverUpstreamError(resp.StatusCode) {
+		// 与原生 Messages 路径共用账号错误策略；即非默认 failover 状态码也执行一次。
+		shouldDisable := false
+		if s.rateLimitService != nil {
+			shouldDisable = s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, mappedModel)
+		}
+		contentRejected := isUserContentRejectionBody(respBody)
+		if shouldDisable || (s.shouldFailoverUpstreamError(ctx, resp.StatusCode) && !contentRejected) {
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				Platform:           account.Platform,
 				AccountID:          account.ID,
@@ -162,17 +193,32 @@ func (s *GatewayService) ForwardAsResponses(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})
-			if s.rateLimitService != nil {
-				s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-			}
 			return nil, &UpstreamFailoverError{
-				StatusCode:   resp.StatusCode,
-				ResponseBody: respBody,
+				StatusCode:             resp.StatusCode,
+				ResponseBody:           respBody,
+				RetryableOnSameAccount: false,
 			}
 		}
 
-		// Non-failover error: return Responses-formatted error to client
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		if contentRejected && clientStream && c.Writer.Written() {
+			if continuation := StreamContinuationFromContext(c); continuation.Active() {
+				if !IsResponseCommitted(c) {
+					continuation.WriteResponsesExhaustedFailure(c, "Upstream rejected the continuation")
+					MarkResponseCommitted(c) // Also suppress fallback writes after cancellation.
+				}
+				return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+			}
+		}
+
+		// Native Messages uses 502 for a retry-exhausted, non-failover error.
+		statusCode := mapUpstreamStatusCode(resp.StatusCode)
+		if s.shouldRetryUpstreamError(account, resp.StatusCode) && !contentRejected {
+			statusCode = http.StatusBadGateway
+		}
+		writeResponsesError(c, statusCode, "server_error", upstreamMsg)
+		if contentRejected {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -180,12 +226,69 @@ func (s *GatewayService) ForwardAsResponses(
 	var result *ForwardResult
 	var handleErr error
 	if clientStream {
-		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
+		result, handleErr = s.handleResponsesStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
 	} else {
-		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
+		result, handleErr = s.handleResponsesBufferedStreamingResponse(resp, c, originalModel, mappedModel, reasoningEffort, startTime, clientToolMapping)
 	}
 
 	return result, handleErr
+}
+
+func adaptResponsesClientToolsForAnthropic(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var requestBody map[string]any
+	if err := decoder.Decode(&requestBody); err != nil {
+		return body, apicompat.ResponsesClientToolMapping{}, err
+	}
+	additionalToolsChanged, err := liftResponsesAdditionalTools(requestBody)
+	if err != nil {
+		return body, apicompat.ResponsesClientToolMapping{}, err
+	}
+
+	mapping, changed, err := apicompat.AdaptResponsesClientTools(requestBody)
+	if err != nil {
+		return body, apicompat.ResponsesClientToolMapping{}, err
+	}
+	changed = changed || additionalToolsChanged
+	if !changed {
+		return body, mapping, nil
+	}
+	rebuilt, err := json.Marshal(requestBody)
+	if err != nil {
+		return body, apicompat.ResponsesClientToolMapping{}, err
+	}
+	return rebuilt, mapping, nil
+}
+
+func liftResponsesAdditionalTools(requestBody map[string]any) (bool, error) {
+	input, ok := requestBody["input"].([]any)
+	if !ok {
+		return false, nil
+	}
+
+	tools, _ := requestBody["tools"].([]any)
+	kept := make([]any, 0, len(input))
+	changed := false
+	for _, raw := range input {
+		item, ok := raw.(map[string]any)
+		if !ok || strings.TrimSpace(fmt.Sprint(item["type"])) != "additional_tools" {
+			kept = append(kept, raw)
+			continue
+		}
+		additional, ok := item["tools"].([]any)
+		if !ok {
+			return false, fmt.Errorf("additional_tools.tools must be an array")
+		}
+		tools = append(tools, additional...)
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+	requestBody["tools"] = tools
+	requestBody["input"] = kept
+	return true, nil
 }
 
 // ExtractResponsesReasoningEffortFromBody reads Responses API reasoning.effort
@@ -202,7 +305,29 @@ func ExtractResponsesReasoningEffortFromBody(body []byte) *string {
 	return &normalized
 }
 
+// mergeAnthropicUsage folds one Anthropic usage patch into dst. The presence
+// rules live in apicompat.ReconcileAnthropicUsage, shared with the wire usage
+// so billing and the client-visible usage agree.
 func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
+	if dst == nil {
+		return
+	}
+	merged := apicompat.ReconcileAnthropicUsage(apicompat.AnthropicUsage{
+		InputTokens:              dst.InputTokens,
+		OutputTokens:             dst.OutputTokens,
+		CacheReadInputTokens:     dst.CacheReadInputTokens,
+		CacheCreationInputTokens: dst.CacheCreationInputTokens,
+	}, src)
+	dst.InputTokens = merged.InputTokens
+	dst.OutputTokens = merged.OutputTokens
+	dst.CacheReadInputTokens = merged.CacheReadInputTokens
+	dst.CacheCreationInputTokens = merged.CacheCreationInputTokens
+}
+
+// mergeAnthropicUsageLegacy is the pre-alias merge. It only takes positive
+// Anthropic fields and ignores OpenAI-style aliases. Antigravity keeps it so
+// that its usage accounting does not change with the shared merger.
+func mergeAnthropicUsageLegacy(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 	if dst == nil {
 		return
 	}
@@ -230,36 +355,38 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	mappedModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	clientToolMapping apicompat.ResponsesClientToolMapping,
 ) (*ForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	scanner := bufio.NewScanner(resp.Body)
+	rawScanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	rawScanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	scanner := newAnthropicNativeLinePump(rawScanner, resp.Body, s.anthropicNativeStreamInterval())
+	defer scanner.stop()
 
 	// Accumulate the final Anthropic response from streaming events
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
+	toolInputs := make(bufferedAnthropicToolInputs)
 
 	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "event: ") {
+		eventType, ok := extractOpenAISSEEventLine(scanner.Text())
+		if !ok {
 			continue
 		}
-		eventType := strings.TrimPrefix(line, "event: ")
 
 		// Read the data line
 		if !scanner.Scan() {
 			break
 		}
-		dataLine := scanner.Text()
-		if !strings.HasPrefix(dataLine, "data: ") {
+		payload, ok := extractOpenAISSEDataLine(scanner.Text())
+		if !ok {
 			continue
 		}
-		payload := dataLine[6:]
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
@@ -274,6 +401,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		// message_start carries the initial response structure
 		if event.Type == "message_start" && event.Message != nil {
 			finalResp = event.Message
+			clear(toolInputs)
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 
@@ -293,20 +421,41 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		}
 		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
 			idx := *event.Index
-			if idx < len(finalResp.Content) {
+			if idx >= 0 && idx < len(finalResp.Content) {
 				switch event.Delta.Type {
 				case "text_delta":
 					finalResp.Content[idx].Text += event.Delta.Text
 				case "thinking_delta":
 					finalResp.Content[idx].Thinking += event.Delta.Thinking
 				case "input_json_delta":
-					finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
+					toolInputs.add(idx, &finalResp.Content[idx].Input, event.Delta.PartialJSON)
 				}
 			}
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, ErrAnthropicNativeStreamIdle) {
+			wasWritten := c.Writer.Written()
+			writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
+			if !wasWritten {
+				MarkResponseCommitted(c)
+			}
+			// Observed usage is billable even though the buffered response failed.
+			// Without observed tokens, return nil so no zero-usage record is created.
+			if !usage.hasObservedTokens() {
+				return nil, err
+			}
+			return &ForwardResult{
+				RequestID:       requestID,
+				Usage:           usage,
+				Model:           originalModel,
+				UpstreamModel:   mappedModel,
+				ReasoningEffort: reasoningEffort,
+				Stream:          false,
+				Duration:        time.Since(startTime),
+			}, err
+		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_responses buffered: read error",
 				zap.Error(err),
@@ -316,22 +465,24 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 
 	if finalResp == nil {
+		wasWritten := c.Writer.Written()
 		writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without a response")
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream stream ended without response")
 	}
 
-	// Update usage from accumulated delta
-	if usage.InputTokens > 0 || usage.OutputTokens > 0 {
-		finalResp.Usage = apicompat.AnthropicUsage{
-			InputTokens:              usage.InputTokens,
-			OutputTokens:             usage.OutputTokens,
-			CacheCreationInputTokens: usage.CacheCreationInputTokens,
-			CacheReadInputTokens:     usage.CacheReadInputTokens,
-		}
+	// Use the reconciled buckets even for cache-only or authoritative zero usage.
+	finalResp.Usage = apicompat.AnthropicUsage{
+		InputTokens:              usage.InputTokens,
+		OutputTokens:             usage.OutputTokens,
+		CacheCreationInputTokens: usage.CacheCreationInputTokens,
+		CacheReadInputTokens:     usage.CacheReadInputTokens,
 	}
 
 	// Convert to Responses format
-	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
+	responsesResp := apicompat.AnthropicToResponsesResponseAliased(finalResp, true)
 	responsesResp.Model = originalModel // Use original model name
 
 	if s.responseHeaderFilter != nil {
@@ -339,6 +490,10 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 	if respBytes, err := json.Marshal(responsesResp); err == nil {
 		respBytes = reverseToolNamesIfPresent(c, respBytes)
+		respBytes, _, err = apicompat.RestoreResponsesClientToolPayload(respBytes, clientToolMapping)
+		if err != nil {
+			return nil, fmt.Errorf("restore responses client tools: %w", err)
+		}
 		c.Data(http.StatusOK, "application/json; charset=utf-8", respBytes)
 	} else {
 		c.JSON(http.StatusOK, responsesResp)
@@ -364,6 +519,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	mappedModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	clientToolMapping apicompat.ResponsesClientToolMapping,
 ) (*ForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
@@ -377,33 +533,72 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	c.Writer.WriteHeader(http.StatusOK)
 
 	state := apicompat.NewAnthropicEventToResponsesState()
+	state.AliasUsage = true
 	state.Model = originalModel
+	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	var usage ClaudeUsage
 	var firstTokenMs *int
 	firstChunk := true
+	writerSizeBeforeStream := c.Writer.Size()
+	streamCont := StreamContinuationFromContext(c)
+	streamCont.BeginAttempt()
 
-	scanner := bufio.NewScanner(resp.Body)
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
-	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
+	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_responses", requestID)
+	defer stream.stop()
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
-			RequestID:       requestID,
-			Usage:           usage,
-			Model:           originalModel,
-			UpstreamModel:   mappedModel,
-			ReasoningEffort: reasoningEffort,
-			Stream:          true,
-			Duration:        time.Since(startTime),
-			FirstTokenMs:    firstTokenMs,
+			RequestID:        requestID,
+			UpstreamHeaders:  resp.Header,
+			Usage:            usage,
+			Model:            originalModel,
+			UpstreamModel:    mappedModel,
+			ReasoningEffort:  reasoningEffort,
+			Stream:           true,
+			Duration:         time.Since(startTime),
+			FirstTokenMs:     firstTokenMs,
+			ClientDisconnect: stream.clientDisconnected,
 		}
 	}
 
+	writeEvent := func(evt apicompat.ResponsesStreamEvent) bool {
+		payload, err := json.Marshal(evt)
+		if err != nil {
+			logger.L().Warn("forward_as_responses stream: failed to marshal event",
+				zap.Error(err),
+				zap.String("request_id", requestID),
+			)
+			return true
+		}
+		payload = reverseToolNamesIfPresent(c, payload)
+		payloads, _, err := clientToolRestorer.RestoreEvent(payload)
+		if err != nil {
+			logger.L().Warn("forward_as_responses stream: failed to restore client tools",
+				zap.Error(err),
+				zap.String("request_id", requestID),
+			)
+			return true
+		}
+		for _, restored := range payloads {
+			eventType := gjson.GetBytes(restored, "type").String()
+			if streamCont != nil {
+				startsOutput := eventType != "response.created" && eventType != "response.in_progress"
+				rewritten, keep := streamCont.RewriteResponsesData(string(restored), startsOutput)
+				if !keep {
+					continue
+				}
+				restored = []byte(rewritten)
+			}
+			if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
+				stream.markClientDisconnected()
+				return false
+			}
+		}
+		return true
+	}
+
 	// processEvent handles a single parsed Anthropic SSE event.
-	processEvent := func(event *apicompat.AnthropicStreamEvent) bool {
+	processEvent := func(event *apicompat.AnthropicStreamEvent) {
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -418,41 +613,41 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if event.Type == "message_start" && event.Message != nil {
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
+		if stream.clientDisconnected {
+			return
+		}
 
 		// Convert to Responses events
 		events := apicompat.AnthropicEventToResponsesEvents(event, state)
 		for _, evt := range events {
-			sse, err := apicompat.ResponsesEventToSSE(evt)
-			if err != nil {
-				logger.L().Warn("forward_as_responses stream: failed to marshal event",
-					zap.Error(err),
-					zap.String("request_id", requestID),
-				)
-				continue
-			}
-			out := string(reverseToolNamesIfPresent(c, []byte(sse)))
-			if _, err := fmt.Fprint(c.Writer, out); err != nil {
-				logger.L().Info("forward_as_responses stream: client disconnected",
-					zap.String("request_id", requestID),
-				)
-				return true // client disconnected
+			if !writeEvent(evt) {
+				return
 			}
 		}
 		if len(events) > 0 {
 			c.Writer.Flush()
 		}
-		return false
 	}
 
 	finalizeStream := func() (*ForwardResult, error) {
+		if failure := stream.failure(); failure != nil {
+			if failure.canRetryBeforeOutput() {
+				if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream ended before output"); failover != nil {
+					return nil, failover
+				}
+			}
+			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, streamCont, failure)
+			})
+		}
+		if stream.clientDisconnected {
+			return resultWithUsage(), nil
+		}
 		if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 {
 			for _, evt := range finalEvents {
-				sse, err := apicompat.ResponsesEventToSSE(evt)
-				if err != nil {
-					continue
+				if !writeEvent(evt) {
+					return resultWithUsage(), nil
 				}
-				out := string(reverseToolNamesIfPresent(c, []byte(sse)))
-				fmt.Fprint(c.Writer, out) //nolint:errcheck
 			}
 			c.Writer.Flush()
 		}
@@ -460,22 +655,34 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// Read Anthropic SSE events
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "event: ") {
-			continue
+	interruptForContinuation := func(message string) *UpstreamFailoverError {
+		if streamCont == nil || stream.clientDisconnected || !streamCont.Active() || !streamCont.Recoverable() {
+			return nil
 		}
-		eventType := strings.TrimPrefix(line, "event: ")
-
-		// Read data line
-		if !scanner.Scan() {
+		foErr := streamCont.NewStreamInterruptedFailover(message)
+		attachObservedClaudeUsage(foErr, &usage, originalModel, mappedModel)
+		return foErr
+	}
+	sawMessageStop := false
+	for {
+		line, ok := stream.nextLine()
+		if !ok {
 			break
 		}
-		dataLine := scanner.Text()
-		if !strings.HasPrefix(dataLine, "data: ") {
+		eventType, ok := extractOpenAISSEEventLine(line)
+		if !ok {
 			continue
 		}
-		payload := dataLine[6:]
+
+		// Read data line
+		dataLine, ok := stream.nextLine()
+		if !ok {
+			break
+		}
+		payload, ok := extractOpenAISSEDataLine(dataLine)
+		if !ok {
+			continue
+		}
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
@@ -486,30 +693,108 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			)
 			continue
 		}
-
-		if processEvent(&event) {
-			return resultWithUsage(), nil
+		if event.Type == "content_block_delta" && event.Index != nil && *event.Index < 0 {
+			continue
 		}
+		if eventType == "error" || event.Type == "error" {
+			if !state.CompletedSent && streamCont.Active() && s.shouldFailoverUpstreamError(c.Request.Context(), http.StatusBadGateway) {
+				if continuationErr := interruptForContinuation("upstream sent error event mid-stream"); continuationErr != nil {
+					return nil, continuationErr
+				}
+			}
+			if !c.Writer.Written() {
+				return nil, &UpstreamFailoverError{
+					StatusCode:   http.StatusBadGateway,
+					ResponseBody: []byte(payload),
+				}
+			}
+			// Ordinary failover cannot recover a committed stream. Emit its own
+			// terminal failure rather than leaving the client at EOF. A stop_reason
+			// patch alone has not sent a Responses terminal event.
+			event.Type = "error"
+			stream.observe(&event, payload)
+			failure := stream.explicitErrorFailure()
+			if !stream.clientDisconnected && !state.CompletedSent {
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, streamCont, failure)
+			} else {
+				MarkResponseCommitted(c) // do not append another terminal or write on a closed stream
+			}
+			return nil, failure.err // an explicit event:error is not billable EOF
+		}
+		if event.Type == "message_stop" {
+			sawMessageStop = true
+		}
+
+		stream.observe(&event, payload)
+		if stream.upstreamErrType != "" {
+			break
+		}
+		processEvent(&event)
 	}
 
-	if err := scanner.Err(); err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			logger.L().Warn("forward_as_responses stream: read error",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
+	if !sawMessageStop {
+		message := "upstream stream ended without message_stop"
+		if err := stream.readErr; err != nil && !errors.Is(err, io.EOF) {
+			message = "upstream stream disconnected: " + sanitizeStreamError(err)
+		}
+		if foErr := interruptForContinuation(message); foErr != nil {
+			return nil, foErr
 		}
 	}
-
+	if stream.emptyUpstreamEOF() {
+		// Only heartbeats or nothing arrived before EOF: no response.completed success and no billing.
+		if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream ended without events"); failover != nil {
+			return nil, failover
+		}
+		if !c.Writer.Written() {
+			commitUncommittedAnthropicCompatIdle(c, func() {
+				writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without events")
+			})
+		} else {
+			writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, nil, newAnthropicCompatEmptyStreamFailure())
+		}
+		return nil, errAnthropicCompatEmptyStream
+	}
+	if errors.Is(stream.readErr, ErrAnthropicNativeStreamIdle) {
+		if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream data interval timeout"); failover != nil {
+			return nil, failover
+		}
+		if !c.Writer.Written() && !stream.clientDisconnected {
+			// Nothing reached the client yet: commit one JSON 502 instead of an empty 200.
+			commitUncommittedAnthropicCompatIdle(c, func() {
+				writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
+			})
+			if !usage.hasObservedTokens() {
+				return nil, stream.readErr
+			}
+		} else if !stream.clientDisconnected {
+			// R73: the 200 SSE is already committed and the client is still online, so the
+			// idle must end with one response.failed that reuses the stream's response id
+			// and sequence. stream.failure() returns nil after a legitimate terminal.
+			if failure := stream.failure(); failure != nil {
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, streamCont, failure)
+			}
+		}
+		return resultWithUsage(), stream.readErr
+	}
 	return finalizeStream()
 }
 
-// appendRawJSON appends a JSON fragment string to existing raw JSON.
-func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
-	if len(existing) == 0 {
-		return json.RawMessage(fragment)
+// bufferedAnthropicToolInputs tracks which content blocks have started
+// receiving streamed tool input instead of using the input from block start.
+type bufferedAnthropicToolInputs map[int]struct{}
+
+func (inputs bufferedAnthropicToolInputs) add(index int, input *json.RawMessage, fragment string) {
+	if fragment == "" {
+		return
 	}
-	return json.RawMessage(string(existing) + fragment)
+	if _, started := inputs[index]; !started {
+		// As in the streaming converter, the first non-empty delta replaces
+		// the initial input (normally {}). Without any such delta, keep it.
+		*input = nil
+		inputs[index] = struct{}{}
+	}
+	*input = append(*input, fragment...)
 }
 
 // writeResponsesError writes an error response in OpenAI Responses API format.

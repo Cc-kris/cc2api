@@ -61,6 +61,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 	// Validate JSON
 	if !gjson.ValidBytes(body) {
+		logRequestBodyParseFailure(requestLogger(c, "handler.gateway.responses"), body, nil)
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
@@ -72,7 +73,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
-	reqStream := gjson.GetBytes(body, "stream").Bool()
+	reqStream, ok := parseOpenAICompatibleStream(body)
+	if !ok {
+		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
+		return
+	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 
 	setOpsRequestContext(c, reqModel, reqStream)
@@ -107,6 +112,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
+	routingStart := time.Now()
 
 	// 1. Acquire user concurrency slot
 	maxWait := service.CalculateMaxWait(subject.Concurrency)
@@ -153,6 +159,20 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 
+	// 余额模式在途预占（V03-R12），计费落库后释放；换号复用同一个预占。
+	inflightDone, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription,
+		withGeminiImageEstimate(tokenInflightEstimate(reqModel, body, ""), body, reqModel, channelMapping.MappedModel))
+	if err != nil {
+		reqLog.Info("gateway.responses.inflight_reservation_rejected", zap.Error(err))
+		status, code, message, retryAfter := billingErrorDetails(err)
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		}
+		h.responsesErrorResponse(c, status, code, message)
+		return
+	}
+	defer inflightDone()
+
 	// Parse request for session hash
 	parsedReq, _ := service.ParseGatewayRequest(body, "responses")
 	if parsedReq == nil {
@@ -166,14 +186,67 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
 	// 3. Account selection + failover loop
-	fs := NewFailoverState(h.maxAccountSwitches, false)
+	fs := NewFailoverState(h.maxAccountSwitches, false).WithAnyErrorFailover(c.Request.Context(), h.cfg)
+	submitUsageFor := func(account *service.Account, result *service.ForwardResult, upstreamEndpoint string, forceCacheBilling bool) {
+		userAgent := c.GetHeader("User-Agent")
+		clientIP := ip.GetClientIP(c)
+		requestPayloadHash := service.HashUsageRequestPayload(body)
+		inboundEndpoint := GetInboundEndpoint(c)
+		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
+		upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
+		usageSessionID := service.ExtractClientSessionID(c)
+		h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+			if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
+				Result:                 result,
+				QuotaPlatform:          quotaPlatform,
+				APIKey:                 apiKey,
+				User:                   apiKey.User,
+				Account:                account,
+				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
+				Subscription:           subscription,
+				InboundEndpoint:        inboundEndpoint,
+				UpstreamEndpoint:       upstreamEndpoint,
+				UserAgent:              userAgent,
+				IPAddress:              clientIP,
+				SessionID:              usageSessionID,
+				RequestPayloadHash:     requestPayloadHash,
+				ForceCacheBilling:      forceCacheBilling,
+				APIKeyService:          h.apiKeyService,
+				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
+			}); err != nil {
+				reqLog.Error("gateway.responses.record_usage_failed",
+					zap.Int64("account_id", account.ID),
+					zap.Error(err),
+				)
+			}
+		})
+	}
+	var lastObservedAccount *service.Account
+	var lastObservedEndpoint string
+	continuingResponse := false
+	finishExhausted := func(lastErr *service.UpstreamFailoverError) {
+		if !service.IsResponseCommitted(c) {
+			if continuingResponse {
+				// The last attempt may reject the request before writing any SSE.
+				service.StreamContinuationFromContext(c).WriteResponsesExhaustedFailure(c, "All available accounts exhausted")
+			} else {
+				h.handleResponsesFailoverExhausted(c, lastErr, streamStarted)
+			}
+		}
+		// A successful continuation settles through the success path only.
+		if streamStarted && fs.LastObservedResult != nil && lastObservedAccount != nil {
+			submitUsageFor(lastObservedAccount, fs.LastObservedResult, lastObservedEndpoint, fs.LastObservedForceCacheBilling)
+		}
+	}
 
 	for {
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionHash, selectionModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
 			if len(fs.FailedAccountIDs) == 0 {
 				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts: "+err.Error())
+				diagnosis := classifySelectionFailureError(err, classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, selectionModel, reqModel, platformForModelDiagnosis(apiKey, service.PlatformAnthropic)))
+				h.responsesErrorResponse(c, diagnosis.Status, diagnosis.ErrType, diagnosis.Message)
 				return
 			}
 			action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -184,7 +257,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				return
 			default:
 				if fs.LastFailoverErr != nil {
-					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
+					finishExhausted(fs.LastFailoverErr)
 				} else {
 					h.responsesErrorResponse(c, http.StatusBadGateway, "server_error", "All available accounts exhausted")
 				}
@@ -219,38 +292,87 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
 
 		// 5. Forward request
+		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
+		forwardStart := time.Now()
 		writerSizeBeforeForward := c.Writer.Size()
 		forwardBody := body
 		if channelMapping.Mapped {
 			forwardBody = h.gatewayService.ReplaceModelInBody(body, channelMapping.MappedModel)
 		}
-		result, err := h.gatewayService.ForwardAsResponses(c.Request.Context(), c, account, forwardBody, parsedReq)
+		streamCont := service.StreamContinuationFromContext(c)
+		if streamCont == nil && reqStream && anyErrorFailoverEnabled(c.Request.Context(), h.cfg) {
+			streamCont = service.AttachStreamContinuation(c)
+		}
+		var result *service.ForwardResult
+		setActualUpstreamEndpoint(c, "")
+		if shouldUseAntigravityCompat(account) {
+			if h.antigravityGatewayService == nil {
+				h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", "Antigravity compatibility service is not configured")
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				return
+			}
+			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
+			result, err = h.antigravityGatewayService.ForwardAsResponses(c.Request.Context(), c, account, forwardBody, parsedReq)
+		} else {
+			result, err = h.gatewayService.ForwardAsResponses(c.Request.Context(), c, account, forwardBody, parsedReq)
+		}
+		forwardDurationMs := time.Since(forwardStart).Milliseconds()
+		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
+		responseLatencyMs := forwardDurationMs
+		if upstreamLatencyMs > 0 && forwardDurationMs > upstreamLatencyMs {
+			responseLatencyMs = forwardDurationMs - upstreamLatencyMs
+		}
+		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
+		if err == nil && result != nil && result.FirstTokenMs != nil {
+			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+		}
 
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
 		}
 
-		if err != nil {
+		// Persist observed usage if a native read timed out or the bridge already
+		// ended the stream with a protocol error. Never append a second terminal.
+		// A buffered result reaches here only for the idle error after observed usage
+		// (the service returns nil otherwise), and only when the JSON 502 was committed.
+		billPartialStream := result != nil && ((result.Stream && (errors.Is(err, service.ErrAnthropicNativeStreamIdle) || service.IsResponseCommitted(c))) ||
+			(!result.Stream && errors.Is(err, service.ErrAnthropicNativeStreamIdle) && service.IsResponseCommitted(c)))
+		if err != nil && !billPartialStream {
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				appendBillableUsageAttemptFromFailover(c, account, reqModel, failoverErr)
-				// Can't failover if streaming content already sent
-				if c.Writer.Size() != writerSizeBeforeForward {
+				wroteDuringForward := c.Writer.Size() != writerSizeBeforeForward
+				if wroteDuringForward && !failoverErr.SafeToFailoverAfterWrite {
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
 					return
 				}
-				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr)
+				if wroteDuringForward || streamCont.Active() {
+					streamStarted = true
+				}
+				action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, failoverErr, account)
+				if failoverErr.ObservedUsage != nil && fs.LastObservedAccountID == account.ID {
+					lastObservedAccount = account
+					lastObservedEndpoint = GetUpstreamEndpoint(c, account.Platform)
+					stampForwardUsageAudit(c, fs.LastObservedResult)
+				}
 				switch action {
 				case FailoverContinue:
+					if failoverErr.Reason == service.GatewayFailureReasonStreamInterrupted && failoverErr.SafeToFailoverAfterWrite && streamCont.Active() {
+						continuingResponse = true
+					}
 					continue
 				case FailoverExhausted:
-					h.handleResponsesFailoverExhausted(c, fs.LastFailoverErr, streamStarted)
+					finishExhausted(fs.LastFailoverErr)
 					return
 				case FailoverCanceled:
 					return
 				}
 			}
-			h.ensureForwardErrorResponse(c, streamStarted)
+			if !service.IsResponseCommitted(c) {
+				h.ensureForwardErrorResponse(c, streamStarted)
+			}
 			reqLog.Error("gateway.responses.forward_failed",
 				zap.Int64("account_id", account.ID),
 				zap.Error(err),
@@ -259,38 +381,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		// 6. Record usage
-		userAgent := c.GetHeader("User-Agent")
-		clientIP := ip.GetClientIP(c)
-		requestPayloadHash := service.HashUsageRequestPayload(body)
-		inboundEndpoint := GetInboundEndpoint(c)
-		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
-
-		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
-		upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
-		h.submitUsageRecordTask(func(ctx context.Context) {
-			if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
-				Result:                 result,
-				QuotaPlatform:          quotaPlatform,
-				APIKey:                 apiKey,
-				User:                   apiKey.User,
-				Account:                account,
-				UpstreamCostMultiplier: service.CloneDecimalSnapshot(account.UpstreamCostMultiplier),
-				Subscription:           subscription,
-				InboundEndpoint:        inboundEndpoint,
-				UpstreamEndpoint:       upstreamEndpoint,
-				UserAgent:              userAgent,
-				IPAddress:              clientIP,
-				RequestPayloadHash:     requestPayloadHash,
-				APIKeyService:          h.apiKeyService,
-				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
-				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
-			}); err != nil {
-				reqLog.Error("gateway.responses.record_usage_failed",
-					zap.Int64("account_id", account.ID),
-					zap.Error(err),
-				)
-			}
-		})
+		stampForwardUsageAudit(c, result)
+		submitUsageFor(account, result, GetUpstreamEndpoint(c, account.Platform), false)
 		return
 	}
 }
@@ -308,16 +400,35 @@ func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code
 // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	if streamStarted {
-		return // Can't write error after stream started
+		// Only continuation failovers leave an open stream for this handler to end.
+		if lastErr != nil && lastErr.SafeToFailoverAfterWrite {
+			switch lastErr.Reason {
+			case service.GatewayFailureReasonStreamInterrupted, service.GatewayFailureReasonStreamContinuationUnsupported:
+				service.StreamContinuationFromContext(c).WriteResponsesExhaustedFailure(c, "All available accounts exhausted")
+			}
+		}
+		return
 	}
 	statusCode := http.StatusBadGateway
 	if lastErr != nil && lastErr.StatusCode > 0 {
 		statusCode = lastErr.StatusCode
+	}
+	if lastErr != nil && lastErr.Reason == service.AntigravityCredentialRejectedReason && lastErr.ClientMessage != "" {
+		clientStatus := lastErr.ClientStatusCode
+		if clientStatus == 0 {
+			clientStatus = http.StatusBadGateway
+		}
+		service.SetOpsUpstreamError(c, clientStatus, lastErr.ClientMessage, "")
+		h.responsesErrorResponse(c, clientStatus, "authentication_error", lastErr.ClientMessage)
+		return
 	}
 	if lastErr != nil && service.IsOpenAISilentRefusalErrorBody(lastErr.ResponseBody) {
 		service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
 		h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", service.OpenAISilentRefusalClientMessage())
 		return
 	}
+	// Keep the native Messages failover-exhausted HTTP status policy; only the
+	// error envelope is specific to the client protocol.
+	statusCode, _, _ = h.mapUpstreamError(statusCode)
 	h.responsesErrorResponse(c, statusCode, "server_error", "All available accounts exhausted")
 }

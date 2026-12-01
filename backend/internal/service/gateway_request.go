@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -12,9 +13,24 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// DescribeInvalidJSON provides bounded diagnostics without including request content.
+func DescribeInvalidJSON(body []byte) error {
+	var raw json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return fmt.Errorf("invalid json (len=%d, offset=%d): %w", len(body), syntaxErr.Offset, syntaxErr)
+		}
+		return fmt.Errorf("invalid json (len=%d): %w", len(body), err)
+	}
+	return fmt.Errorf("invalid json (len=%d)", len(body))
+}
 
 var (
 	// 这些字节模式用于 fast-path 判断，避免每次 []byte("...") 产生临时分配。
@@ -64,6 +80,7 @@ type SessionContext struct {
 // 3. 避免重复 json.Unmarshal，减少 CPU 和内存开销
 type ParsedRequest struct {
 	Body            []byte          // 原始请求体（保留用于转发）
+	InputRaw        []byte          // Responses input 原始 JSON，用于 session hash 锚定
 	Model           string          // 请求的模型名称
 	Stream          bool            // 是否为流式请求
 	MetadataUserID  string          // metadata.user_id（用于会话亲和）
@@ -72,6 +89,7 @@ type ParsedRequest struct {
 	HasSystem       bool            // 是否包含 system 字段（包含 null 也视为显式传入）
 	ThinkingEnabled bool            // 是否开启 thinking（部分平台会影响最终模型名）
 	OutputEffort    string          // output_config.effort（Claude API 的推理强度控制）
+	Speed           string          // Anthropic speed（当前可计费值为 "fast"）
 	MaxTokens       int             // max_tokens 值（用于探测请求拦截）
 	SessionContext  *SessionContext // 可选：请求上下文区分因子（nil 时行为不变）
 
@@ -81,6 +99,16 @@ type ParsedRequest struct {
 	// OnUpstreamAccepted 上游接受请求后立即调用（用于提前释放串行锁）
 	// 流式请求在收到 2xx 响应头后调用，避免持锁等流完成
 	OnUpstreamAccepted func()
+}
+
+// ReleaseParsedObjectGraph drops decoded request subtrees after synchronous forwarding is complete.
+// The raw request bytes and scalar routing fields remain available to the handler.
+func (p *ParsedRequest) ReleaseParsedObjectGraph() {
+	if p == nil {
+		return
+	}
+	p.System = nil
+	p.Messages = nil
 }
 
 // NormalizeSessionUserAgent reduces UA noise for sticky-session and digest hashing.
@@ -126,6 +154,13 @@ func normalizeSessionUserAgentFallback(raw string) string {
 	return strings.Join(strings.Fields(normalized), " ")
 }
 
+func normalizeClaudeCodeLongContextModel(model string) string {
+	for strings.HasSuffix(model, "[1m]") {
+		model = strings.TrimSuffix(model, "[1m]")
+	}
+	return model
+}
+
 // ParseGatewayRequest 解析网关请求体并返回结构化结果。
 // protocol 指定请求协议格式（domain.PlatformAnthropic / domain.PlatformGemini），
 // 不同协议使用不同的 system/messages 字段名。
@@ -133,7 +168,7 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 	// 保持与旧实现一致：请求体必须是合法 JSON。
 	// 注意：gjson.GetBytes 对非法 JSON 不会报错，因此需要显式校验。
 	if !gjson.ValidBytes(body) {
-		return nil, fmt.Errorf("invalid json")
+		return nil, DescribeInvalidJSON(body)
 	}
 
 	// 性能：
@@ -144,6 +179,11 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 	parsed := &ParsedRequest{
 		Body: body,
 	}
+	if protocol == "responses" {
+		if input := gjson.Get(jsonStr, "input"); input.Exists() {
+			parsed.InputRaw = sliceRawFromBody(body, input)
+		}
+	}
 
 	// --- gjson 提取简单字段（避免完整 Unmarshal） ---
 
@@ -153,7 +193,19 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 		if modelResult.Type != gjson.String {
 			return nil, fmt.Errorf("invalid model field type")
 		}
-		parsed.Model = modelResult.String()
+		// Clone: gjson returns a substring that aliases body, and the usage records keep
+		// Model after the request ends, which would pin the whole request body in memory.
+		parsed.Model = strings.Clone(modelResult.String())
+		if protocol == domain.PlatformAnthropic {
+			normalized := normalizeClaudeCodeLongContextModel(parsed.Model)
+			if normalized != parsed.Model {
+				parsed.Model = normalized
+				parsed.Body, _ = sjson.SetBytes(body, "model", normalized)
+			}
+		}
+	}
+	if err := ValidateHaiku55Request(body, parsed.Model); err != nil {
+		return nil, err
 	}
 
 	// stream: 需要严格类型校验，非 bool 返回错误
@@ -165,8 +217,8 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 		parsed.Stream = streamResult.Bool()
 	}
 
-	// metadata.user_id: 直接路径提取，不需要严格类型校验
-	parsed.MetadataUserID = gjson.Get(jsonStr, "metadata.user_id").String()
+	// Copy the metadata ID before handing it to session selection and logging.
+	parsed.MetadataUserID = strings.Clone(gjson.Get(jsonStr, "metadata.user_id").String())
 
 	// thinking.type: enabled/adaptive 都视为开启
 	thinkingType := gjson.Get(jsonStr, "thinking.type").String()
@@ -176,6 +228,9 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 
 	// output_config.effort: Claude API 的推理强度控制参数
 	parsed.OutputEffort = strings.TrimSpace(gjson.Get(jsonStr, "output_config.effort").String())
+	if protocol == domain.PlatformAnthropic {
+		parsed.Speed = strings.ToLower(strings.TrimSpace(gjson.Get(jsonStr, "speed").String()))
+	}
 
 	// max_tokens: 仅接受整数值
 	maxTokensResult := gjson.Get(jsonStr, "max_tokens")
@@ -368,6 +423,49 @@ func StripEmptyTextBlocks(body []byte) []byte {
 	return out
 }
 
+// ValidateHaiku55Sampling enforces the accepted sampling contract for Claude Haiku 5.5.
+// top_p is allowed only at the documented default; temperature+top_p and non-default
+// temperature are rejected before local conflict stripping can hide the client input.
+func ValidateHaiku55Sampling(body []byte, model string) error {
+	if !claude.IsHaiku55(model) {
+		return nil
+	}
+	temperature := gjson.GetBytes(body, "temperature")
+	topP := gjson.GetBytes(body, "top_p")
+	if temperature.Exists() && topP.Exists() {
+		return fmt.Errorf("temperature and top_p cannot be specified together for claude-haiku-5-5")
+	}
+	if topP.Exists() && (topP.Type != gjson.Number || topP.Float() != 0.99) {
+		return fmt.Errorf("top_p must be 0.99 for claude-haiku-5-5")
+	}
+	if temperature.Exists() && (temperature.Type != gjson.Number || temperature.Float() != 1) {
+		return fmt.Errorf("temperature must be 1 for claude-haiku-5-5")
+	}
+	return nil
+}
+
+// isClaudeSamplingLockedModel 判断采样锁定模型：sonnet-5-5、haiku-5-5 上
+// temperature 和 top_p 同时出现时上游直接 400（上游 d56f5e787、c4bdc4847）。
+func isClaudeSamplingLockedModel(model string) bool {
+	return claude.IsSonnet55(model) || claude.IsHaiku55(model)
+}
+
+// StripClaudeSamplingConflict 给采样锁定模型的出站 body 去掉冲突的采样参数：
+// temperature 和 top_p 同时存在时删 top_p，保留 temperature（真实 Claude Code CLI
+// 总是发 temperature，保留它出站指纹更一致）。其他模型、或只有其中一个参数时原样返回。
+func StripClaudeSamplingConflict(body []byte, model string) []byte {
+	if len(body) == 0 || !isClaudeSamplingLockedModel(model) {
+		return body
+	}
+	if !gjson.GetBytes(body, "temperature").Exists() || !gjson.GetBytes(body, "top_p").Exists() {
+		return body
+	}
+	if next, err := sjson.DeleteBytes(body, "top_p"); err == nil {
+		return next
+	}
+	return body
+}
+
 // FilterThinkingBlocks removes thinking blocks from request body
 // Returns filtered body or original body if filtering fails (fail-safe)
 // This prevents 400 errors from invalid thinking block signatures
@@ -376,7 +474,10 @@ func StripEmptyTextBlocks(body []byte) []byte {
 //   - 当 thinking.type 不是 "enabled"/"adaptive"：移除所有 thinking 相关块
 //   - 当 thinking.type 是 "enabled"/"adaptive"：仅移除缺失/无效 signature 的 thinking 块（避免 400）
 //     (blocks with missing/empty/dummy signatures that would cause 400 errors)
-func FilterThinkingBlocks(body []byte) []byte {
+func FilterThinkingBlocks(body []byte, mappedModels ...string) []byte {
+	if len(mappedModels) > 0 && !ShouldPreFilterThinkingBlocks(mappedModels[0]) {
+		return body
+	}
 	return filterThinkingBlocksInternal(body, false)
 }
 
@@ -394,7 +495,10 @@ func FilterThinkingBlocks(body []byte) []byte {
 //   - Convert `thinking` blocks to `text` blocks (preserve the thinking content).
 //   - Remove `redacted_thinking` blocks (cannot be converted to text).
 //   - Ensure no message ends up with empty content.
-func FilterThinkingBlocksForRetry(body []byte) []byte {
+func FilterThinkingBlocksForRetry(body []byte, mappedModels ...string) []byte {
+	if len(mappedModels) > 0 && !ShouldApplyRetryFilters(mappedModels[0]) {
+		return body
+	}
 	hasThinkingContent := bytes.Contains(body, patternTypeThinking) ||
 		bytes.Contains(body, patternTypeThinkingSpaced) ||
 		bytes.Contains(body, patternTypeRedactedThinking) ||
@@ -674,7 +778,10 @@ func removeThinkingDependentContextStrategies(body []byte) []byte {
 //
 // Use this only when needed: converting tool blocks to text changes model behaviour and can increase the
 // risk of prompt injection (tool output becomes plain conversation text).
-func FilterSignatureSensitiveBlocksForRetry(body []byte) []byte {
+func FilterSignatureSensitiveBlocksForRetry(body []byte, mappedModels ...string) []byte {
+	if len(mappedModels) > 0 && !ShouldApplyRetryFilters(mappedModels[0]) {
+		return body
+	}
 	// Fast path: only run when we see likely relevant constructs.
 	if !bytes.Contains(body, []byte(`"type":"thinking"`)) &&
 		!bytes.Contains(body, []byte(`"type": "thinking"`)) &&
@@ -867,7 +974,110 @@ func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
 		!bytes.Contains(body, []byte(`"thinking" :`)) {
 		return body
 	}
+	// 带顶层 thinking 配置或已签名 thinking 历史的请求会命中上面的子串检查，
+	// 绝大多数 Claude Code 流量如此。先在借用的 gjson 视图上判断是否会丢弃任何块，
+	// 不会丢弃就原样返回，避免把整个 body 解码成 map。
+	if needs, decided := thinkingBlocksNeedFiltering(body); decided && !needs {
+		return body
+	}
+	return filterThinkingBlocksDecoded(body)
+}
 
+// thinkingBlocksNeedFiltering 报告 filterThinkingBlocksDecoded 是否会丢弃某个块，
+// 决策逻辑与它逐条对应，并按 encoding/json 的规则对重复键取最后一个值。
+// body 只在调用期间被借用。根不是对象时交给解码路径（decided=false）。
+// 无效 JSON 不需要单独扫描：解码路径对它原样返回，两种答案得到同样的 body。
+func thinkingBlocksNeedFiltering(body []byte) (needs, decided bool) {
+	view := unsafe.String(unsafe.SliceData(body), len(body))
+	root := gjson.Parse(view)
+	if !root.IsObject() {
+		return false, false
+	}
+	var thinking, messages gjson.Result
+	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.String() {
+		case "thinking":
+			thinking = value
+		case "messages":
+			messages = value
+		}
+		return true
+	})
+
+	thinkingEnabled := false
+	if thinking.IsObject() {
+		var thinkType gjson.Result
+		thinking.ForEach(func(key, value gjson.Result) bool {
+			if key.String() == "type" {
+				thinkType = value
+			}
+			return true
+		})
+		if thinkType.Type == gjson.String && (thinkType.Str == "enabled" || thinkType.Str == "adaptive") {
+			thinkingEnabled = true
+		}
+	}
+	if !messages.IsArray() {
+		return false, true
+	}
+
+	messages.ForEach(func(_, msg gjson.Result) bool {
+		if !msg.IsObject() {
+			return true
+		}
+		var role, content gjson.Result
+		msg.ForEach(func(key, value gjson.Result) bool {
+			switch key.String() {
+			case "role":
+				role = value
+			case "content":
+				content = value
+			}
+			return true
+		})
+		if !content.IsArray() {
+			return true
+		}
+		isAssistant := role.Type == gjson.String && role.Str == "assistant"
+		content.ForEach(func(_, block gjson.Result) bool {
+			if !block.IsObject() {
+				return true
+			}
+			var blockType, signature gjson.Result
+			hasThinking := false
+			block.ForEach(func(key, value gjson.Result) bool {
+				switch key.String() {
+				case "type":
+					blockType = value
+				case "signature":
+					signature = value
+				case "thinking":
+					hasThinking = true
+				}
+				return true
+			})
+			typ := ""
+			if blockType.Type == gjson.String {
+				typ = blockType.Str
+			}
+			switch {
+			case typ == "thinking" || typ == "redacted_thinking":
+				if thinkingEnabled && isAssistant &&
+					signature.Type == gjson.String && signature.Str != "" && signature.Str != antigravity.DummyThoughtSignature {
+					return true
+				}
+				needs = true
+			case typ == "" && hasThinking:
+				needs = true
+			}
+			return !needs
+		})
+		return !needs
+	})
+	return needs, true
+}
+
+func filterThinkingBlocksDecoded(body []byte) []byte {
 	var req map[string]any
 	if err := json.Unmarshal(body, &req); err != nil {
 		return body
@@ -887,7 +1097,7 @@ func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
 	}
 
 	filtered := false
-	for _, msg := range messages {
+	for i, msg := range messages {
 		msgMap, ok := msg.(map[string]any)
 		if !ok {
 			continue
@@ -939,6 +1149,11 @@ func filterThinkingBlocksInternal(body []byte, _ bool) []byte {
 		}
 
 		if filteredThisMessage {
+			// Preserve an emptied historical assistant turn without fabricating
+			// text in a final assistant prefill.
+			if len(newContent) == 0 && role == "assistant" && i < len(messages)-1 {
+				newContent = append(newContent, map[string]any{"type": "text", "text": "(assistant content removed)"})
+			}
 			msgMap["content"] = newContent
 		}
 	}
@@ -984,12 +1199,16 @@ const (
 
 // isThinkingBudgetConstraintError detects whether an upstream error message indicates
 // a budget_tokens constraint violation (e.g. "budget_tokens >= 1024").
-// Matches three conditions (all must be true):
+// Also recognizes Baseten's final-answer reserve constraint.
+// For the original budget constraint, all three conditions must be true:
 //  1. Contains "budget_tokens" or "budget tokens"
 //  2. Contains "thinking"
 //  3. Contains ">= 1024" or "greater than or equal to 1024" or ("1024" + "input should be")
 func isThinkingBudgetConstraintError(errMsg string) bool {
 	m := strings.ToLower(errMsg)
+	if isFinalAnswerReserveError(m) {
+		return true
+	}
 
 	// Condition 1: budget_tokens or budget tokens
 	hasBudget := strings.Contains(m, "budget_tokens") || strings.Contains(m, "budget tokens")
@@ -1011,6 +1230,14 @@ func isThinkingBudgetConstraintError(errMsg string) bool {
 	}
 
 	return false
+}
+
+// isFinalAnswerReserveError matches the specific reserve constraint, rather than
+// treating arbitrary reasoning quota or context-length errors as repairable.
+func isFinalAnswerReserveError(errMsg string) bool {
+	m := strings.ToLower(errMsg)
+	return strings.Contains(m, "must be greater than 1024 to reserve tokens for a final answer") &&
+		strings.Contains(m, "baseten reasoning is enabled")
 }
 
 // RectifyThinkingBudget modifies the request body to fix budget_tokens constraint errors.
@@ -1054,4 +1281,85 @@ func RectifyThinkingBudget(body []byte) ([]byte, bool) {
 	}
 
 	return modified, changed
+}
+
+// sanitizeAnthropicBodyForBetaTokens 按最终发送的 anthropic-beta header 决定
+// body 中 beta 专有字段的去留，与 Bedrock 路径 sanitizeBedrockFieldsForBetaTokens 对称。
+//
+// fallbacks 场景：
+//   - `fallbacks` / `fallback_credit_token` 是 beta Messages API 的
+//     server-side refusal fallback 字段；标准 Messages schema 没有它们，
+//     客户端（Claude Code / SDK / OpenCode 等）会默认透传 `"fallbacks":"default"`。
+//   - 上游接受的前提是 anthropic-beta 含 `server-side-fallback-2026-07-01`
+//     （fallback_credit_token 额外接受 credit beta，见下）。
+//   - 缺 token 时上游 Pydantic extra='forbid' 拒收：
+//     "fallbacks: Extra inputs are not permitted"
+//   - OAuth mimic 用 FullClaudeCodeMimicryBetas 覆盖客户端 beta（该列表不含
+//     fallback beta），若不 strip，body 字段与 header 不对称 → 上游 400。
+//
+// 策略是「剥字段，不注入 beta」：fallback 会换模型、改计费，不能默认打开。
+// 返回 (newBody, deleted)。
+func sanitizeAnthropicBodyForBetaTokens(body []byte, anthropicBetaHeader string) ([]byte, bool) {
+	if len(body) == 0 {
+		return body, false
+	}
+
+	changed := false
+
+	// context_management：仅接受 context-management beta。
+	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
+		body, "context_management", anthropicBetaHeader, claude.BetaContextManagement,
+	); deleted {
+		body, changed = b, true
+	}
+
+	// thinking.block_binding：仅接受 thinking-binding-controls beta。
+	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
+		body, "thinking.block_binding", anthropicBetaHeader, claude.BetaThinkingBindingControls,
+	); deleted {
+		body, changed = b, true
+	}
+
+	// fallbacks：server-side refusal fallback，仅接受 server-side-fallback beta。
+	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
+		body, "fallbacks", anthropicBetaHeader, claude.BetaServerSideFallback,
+	); deleted {
+		body, changed = b, true
+	}
+
+	// fallback_credit_token：server-side-fallback 或（新旧任一）fallback-credit beta
+	// 任意一个即可保留。
+	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
+		body, "fallback_credit_token", anthropicBetaHeader,
+		claude.BetaServerSideFallback, claude.BetaFallbackCredit, claude.BetaFallbackCreditLegacy,
+	); deleted {
+		body, changed = b, true
+	}
+
+	return body, changed
+}
+
+// stripAnthropicBodyFieldUnlessBeta 当 field 存在且 anthropic-beta header 不含
+// requiredTokens 中任何一个 token 时删除该字段（保留条件：含任一 required token）。
+// 单 token 调用即「缺该 beta 则 strip」。返回 (newBody, deleted)。
+func stripAnthropicBodyFieldUnlessBeta(body []byte, field, anthropicBetaHeader string, requiredTokens ...string) ([]byte, bool) {
+	if !gjson.GetBytes(body, field).Exists() {
+		return body, false
+	}
+	for _, token := range requiredTokens {
+		if containsBetaToken(anthropicBetaHeader, token) {
+			return body, false
+		}
+	}
+	b, err := sjson.DeleteBytes(body, field)
+	if err != nil {
+		// 不应发生：gjson 刚验证过字段存在 + body 是合法 JSON。如果 sjson 仍报错，
+		// 调用方会拿到原 body（视为未删除），body 与 header 可能不一致。
+		// 记录 warning 最小限度提醒运维。
+		logger.LegacyPrintf("service.gateway",
+			"[BetaFieldSanitize] sjson.DeleteBytes(%s) failed unexpectedly: %v (body len=%d). "+
+				"body and final anthropic-beta header may be out of sync.", field, err, len(body))
+		return body, false
+	}
+	return b, true
 }

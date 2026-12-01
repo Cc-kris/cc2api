@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -58,6 +59,18 @@ func (r *grokQuotaAccountRepo) UpdateExtra(_ context.Context, id int64, updates 
 		}
 	}
 	return nil
+}
+
+func (r *grokQuotaAccountRepo) RecordGrokQuotaProbeObservation(ctx context.Context, id int64, observation GrokQuotaProbeObservation) (bool, error) {
+	var extra map[string]any
+	if r.mockAccountRepoForPlatform != nil && r.accountsByID[id] != nil {
+		extra = r.accountsByID[id].Extra
+	}
+	patch := MergeGrokQuotaProbeObservation(extra, observation)
+	if len(patch) == 0 {
+		return false, nil
+	}
+	return true, r.UpdateExtra(ctx, id, patch)
 }
 
 func (r *grokQuotaAccountRepo) SetRateLimited(_ context.Context, id int64, resetAt time.Time) error {
@@ -320,7 +333,7 @@ func TestGrokQuotaServiceFetchBillingStopsAfterSingleTransientRetry(t *testing.T
 	require.Nil(t, summary)
 	require.Equal(t, http.StatusBadGateway, status)
 	require.Equal(t, "GROK_QUOTA_PROBE_UPSTREAM_ERROR", infraerrors.Reason(err))
-	require.Contains(t, infraerrors.Message(err), "billing returned 502: cloudflare failure")
+	require.Equal(t, "billing returned 502", infraerrors.Message(err))
 	require.Len(t, upstream.snapshotRequests(), 2)
 }
 
@@ -376,6 +389,46 @@ func TestIsRetryableGrokBillingStatus(t *testing.T) {
 			require.Equal(t, tt.want, isRetryableGrokBillingStatus(tt.status))
 		})
 	}
+}
+
+type grokQuotaDeadlineUpstream struct {
+	HTTPUpstream
+	requests  int
+	deadline  time.Duration
+	cancelErr error
+}
+
+func (u *grokQuotaDeadlineUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.requests++
+	if deadline, ok := req.Context().Deadline(); ok {
+		u.deadline = time.Until(deadline)
+	}
+	<-req.Context().Done()
+	u.cancelErr = req.Context().Err()
+	return nil, u.cancelErr
+}
+
+func TestGrokQuotaServiceProbeUsageCancelsUpstreamAtTwentySeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		account := healthyGrokQuotaOAuthAccount(406)
+		repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
+			accountsByID: map[int64]*Account{account.ID: account},
+		}}
+		upstream := &grokQuotaDeadlineUpstream{}
+		svc := NewGrokQuotaService(repo, nil, NewGrokTokenProvider(repo, nil), upstream, nil)
+		start := time.Now()
+
+		result, err := svc.ProbeUsage(context.Background(), account.ID)
+
+		require.Error(t, err)
+		require.Nil(t, result)
+		require.Equal(t, "GROK_QUOTA_PROBE_REQUEST_FAILED", infraerrors.Reason(err))
+		require.Equal(t, 20*time.Second, time.Since(start))
+		require.Equal(t, 20*time.Second, upstream.deadline)
+		require.ErrorIs(t, upstream.cancelErr, context.DeadlineExceeded)
+		require.Equal(t, 1, upstream.requests)
+		require.Zero(t, repo.updateCalls)
+	})
 }
 
 func TestGrokQuotaServiceProbeUsageDoesNotRetryResponsesPost(t *testing.T) {
@@ -437,7 +490,10 @@ func TestGrokQuotaServiceProbeUsageStoresHeaders(t *testing.T) {
 	require.EqualValues(t, 7, *result.Snapshot.Requests.Remaining)
 	require.Equal(t, "https://cli-chat-proxy.grok.com/v1/responses", upstream.lastReq.URL.String())
 	require.Equal(t, "Bearer access-token", upstream.lastReq.Header.Get("Authorization"))
-	require.Equal(t, grokCLIVersion, upstream.lastReq.Header.Get("X-Grok-Client-Version"))
+	require.Equal(t, xai.CLIClientVersion, upstream.lastReq.Header.Get("X-Grok-Client-Version"))
+	require.Equal(t, xai.CLIUserAgent(xai.CLIClientVersion), upstream.lastReq.Header.Get("User-Agent"))
+	require.Equal(t, xai.CLIClientIdentifier, upstream.lastReq.Header.Get("x-grok-client-identifier"))
+	require.Equal(t, xai.CLIClientMode, upstream.lastReq.Header.Get("X-Grok-Client-Mode"))
 	require.Equal(t, "application/json, text/event-stream", upstream.lastReq.Header.Get("Accept"))
 	require.Equal(t, "grok-4.5", gjson.GetBytes(upstream.lastBody, "model").String())
 	require.Equal(t, grokQuotaProbeInput, gjson.GetBytes(upstream.lastBody, "input").String())
@@ -1013,6 +1069,65 @@ func TestGrokQuotaServicePartialBilling403PersistsMediaEligibilitySignal(t *test
 	eligible, reason := account.GrokMediaGenerationEligibility()
 	require.False(t, eligible)
 	require.Equal(t, "billing_forbidden", reason)
+}
+
+func TestGrokQuotaServiceAC91RefreshesBillingWindowsIndependently(t *testing.T) {
+	oldWeekly, oldMonthly := 99.0, 2900.0
+	newWeekly, newMonthly := 100.0, 3100.0
+	oldTimestamp := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	for _, failed := range []string{"weekly", "monthly"} {
+		t.Run(failed, func(t *testing.T) {
+			account := healthyGrokQuotaOAuthAccount(91)
+			account.Extra = map[string]any{grokBillingExtraKey: &xai.BillingSummary{
+				UsagePercent: &oldWeekly, MonthlyLimitCents: &oldMonthly,
+				WeeklyUpdatedAt: oldTimestamp, MonthlyUpdatedAt: oldTimestamp,
+			}}
+			repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
+				accountsByID: map[int64]*Account{account.ID: account},
+			}}
+			upstream := &grokHybridUpstream{weeklyUsagePercent: &newWeekly, monthlyLimitCents: &newMonthly}
+			if failed == "weekly" {
+				upstream.weeklyBillingStatus = http.StatusTooManyRequests
+			} else {
+				upstream.monthlyBillingStatus = http.StatusTooManyRequests
+			}
+			svc := NewGrokQuotaService(repo, nil, NewGrokTokenProvider(repo, nil), upstream, nil)
+			result, err := svc.ProbeBilling(t.Context(), account.ID)
+			require.NoError(t, err)
+			require.True(t, result.Persisted)
+			require.Equal(t, 1, repo.updateCalls)
+			persisted, err := grokBillingSnapshotFromExtra(account.Extra)
+			require.NoError(t, err)
+			require.Equal(t, result.Billing, persisted)
+			require.True(t, persisted.Partial)
+			require.Equal(t, []string{failed}, persisted.FailedWindows)
+			require.NotNil(t, persisted.UsagePercent)
+			require.NotNil(t, persisted.MonthlyLimitCents)
+			if failed == "weekly" {
+				require.Equal(t, oldWeekly, *persisted.UsagePercent)
+				require.Equal(t, newMonthly, *persisted.MonthlyLimitCents)
+				require.Equal(t, oldTimestamp, persisted.WeeklyUpdatedAt)
+				require.NotEqual(t, oldTimestamp, persisted.MonthlyUpdatedAt)
+			} else {
+				require.Equal(t, newWeekly, *persisted.UsagePercent)
+				require.Equal(t, oldMonthly, *persisted.MonthlyLimitCents)
+				require.NotEqual(t, oldTimestamp, persisted.WeeklyUpdatedAt)
+				require.Equal(t, oldTimestamp, persisted.MonthlyUpdatedAt)
+			}
+			requests, _ := upstream.snapshot()
+			require.Len(t, requests, 2)
+			require.ElementsMatch(t, []string{"format=credits", ""}, []string{requests[0].URL.RawQuery, requests[1].URL.RawQuery})
+			for _, req := range requests {
+				require.Equal(t, http.MethodGet, req.Method)
+				require.Equal(t, "/v1/billing", req.URL.Path)
+				require.Equal(t, xai.CLIUserAgent(xai.CLIClientVersion), req.UserAgent())
+			}
+			paused, _ := shouldAutoPauseGrokAccountByQuota(account)
+			require.False(t, paused)
+			require.Zero(t, repo.rateLimitedCalls)
+			require.Zero(t, repo.tempUnschedCalls)
+		})
+	}
 }
 
 func TestGrokQuotaServiceProbeMediaEligibility(t *testing.T) {

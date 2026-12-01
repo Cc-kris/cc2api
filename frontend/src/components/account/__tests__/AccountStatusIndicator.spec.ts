@@ -43,6 +43,84 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('Grok 账号在额度恢复前显示限流倒计时，过期后才显示独立的临时不可调度状态', async () => {
+    const now = Date.now()
+    const account = makeAccount({
+      platform: 'grok',
+      rate_limited_at: new Date(now - 60_000).toISOString(),
+      rate_limit_reset_at: new Date(now + 60 * 60_000).toISOString(),
+      temp_unschedulable_until: new Date(now + 2 * 60 * 60_000).toISOString(),
+      temp_unschedulable_reason: 'synthetic scheduler rule'
+    })
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account },
+      global: { stubs: { Icon: true } }
+    })
+
+    expect(wrapper.get('.badge-warning').text()).toBe('admin.accounts.status.rateLimited')
+    expect(wrapper.text()).toContain('admin.accounts.status.rateLimitedAutoResume')
+    expect(wrapper.find('button').exists()).toBe(false)
+
+    await wrapper.setProps({ account: { ...account, rate_limit_reset_at: account.rate_limited_at } })
+    expect(wrapper.get('button').text()).toBe('admin.accounts.status.tempUnschedulable')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimitedAutoResume')
+    wrapper.unmount()
+  })
+
+  it('Claude 5 系列模型限流时显示短别名', () => {
+    const limited = { rate_limited_at: '2026-07-28T00:00:00Z', rate_limit_reset_at: '2099-07-28T00:00:00Z' }
+    const wrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          extra: {
+            model_rate_limits: {
+              'claude-opus-5': limited,
+              'claude-sonnet-5': limited,
+              'claude-sonnet-5-5': limited,
+              'claude-opus-5-5': limited,
+              'claude-opus-4-8': limited,
+              'claude-fable-5-1': limited,
+              'claude-fable-5': limited
+            }
+          }
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+
+    const text = wrapper.text()
+    for (const alias of ['COpus5', 'CSon5', 'CSon55', 'COpus55', 'COpus48', 'CFable51', 'CFable5']) {
+      expect(text).toContain(alias)
+    }
+    expect(text).not.toContain('claude-sonnet-5')
+    expect(text).not.toContain('claude-fable-5')
+  })
+
+  it('Gemini 3.6+ 与 4 Argon 模型限流时显示短别名', () => {
+    const limited = { rate_limited_at: '2026-10-13T00:00:00Z', rate_limit_reset_at: '2099-10-13T00:00:00Z' }
+    const wrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          extra: {
+            model_rate_limits: {
+              'gemini-3.6-flash': limited,
+              'gemini-3.8-flash-high': limited,
+              'gemini-4-argon-high': limited,
+              'gemini-4-argon-low': limited
+            }
+          }
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+
+    const text = wrapper.text()
+    for (const alias of ['G36F', 'G38FH', 'G4AH', 'G4AL']) {
+      expect(text).toContain(alias)
+    }
+    expect(text).not.toContain('gemini-4-argon')
+  })
+
   it('模型限流 + overages 启用 + 无 AICredits key → 显示 ⚡ (credits_active)', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {

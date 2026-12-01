@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -235,14 +236,19 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 		entry.ErrorType = "api_error"
 	}
 
+	entry.ErrorMessage = redactGeminiCredentialText(entry.ErrorMessage)
+
 	// Sanitize + truncate error_body to avoid storing sensitive data.
 	if strings.TrimSpace(entry.ErrorBody) != "" {
 		sanitized, _ := sanitizeErrorBodyForStorage(entry.ErrorBody, opsMaxStoredErrorBodyBytes)
 		entry.ErrorBody = sanitized
 	}
 
+	// A credential-stage failure did not send an inference HTTP request. Keep
+	// earlier attempt statuses in the event chain, never in the top-level row.
+	projectOpsAccountAuth(entry)
 	// Sanitize upstream error context if provided by gateway services.
-	if entry.UpstreamStatusCode != nil && *entry.UpstreamStatusCode <= 0 {
+	if entry.UpstreamStatusCode != nil && (*entry.UpstreamStatusCode < 0 || (*entry.UpstreamStatusCode == 0 && entry.ErrorPhase != string(GatewayFailureStageAccountAuth))) {
 		entry.UpstreamStatusCode = nil
 	}
 	if entry.UpstreamErrorMessage != nil {
@@ -276,6 +282,44 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 	return entry, true, nil
 }
 
+func projectOpsAccountAuth(entry *OpsInsertErrorLogInput) {
+	for i := len(entry.UpstreamErrors) - 1; i >= 0; i-- {
+		event := entry.UpstreamErrors[i]
+		if event == nil {
+			continue
+		}
+		if event.Stage == string(GatewayFailureStageAccountAuth) {
+			message := strings.TrimSpace(event.Message)
+			if event.Platform == PlatformGrok {
+				// A prior credential failure must not change an unrelated final response.
+				if entry.StatusCode >= 400 && (entry.StatusCode != http.StatusServiceUnavailable || entry.ErrorMessage != GrokCredentialUnavailableClientMessage) {
+					return
+				}
+				message = GrokCredentialUnavailableClientMessage
+				entry.IsBusinessLimited = false
+			}
+			entry.ErrorPhase = string(GatewayFailureStageAccountAuth)
+			entry.ErrorOwner = "provider"
+			entry.ErrorSource = "gateway"
+			if event.AccountID > 0 {
+				accountID := event.AccountID
+				entry.AccountID = &accountID
+			}
+			zero := 0
+			entry.UpstreamStatusCode = &zero
+			entry.UpstreamErrorMessage = nil
+			entry.UpstreamErrorDetail = nil
+			if message != "" {
+				entry.UpstreamErrorMessage = &message
+			}
+			if entry.StatusCode < 400 {
+				entry.ErrorMessage = "Recovered account authentication failure"
+			}
+		}
+		return
+	}
+}
+
 func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 	if entry == nil || len(entry.UpstreamErrors) == 0 {
 		return nil
@@ -293,6 +337,27 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 			continue
 		}
 		out := *ev
+		if out.Platform == PlatformGrok && out.Stage == string(GatewayFailureStageAccountAuth) {
+			// Store only known categorical metadata; token-endpoint payloads,
+			// headers, URLs and error text are not inference attempt evidence.
+			safe := OpsUpstreamErrorEvent{
+				Platform: PlatformGrok, Stage: string(GatewayFailureStageAccountAuth),
+				Kind: "credential_failover", Message: GrokCredentialUnavailableClientMessage,
+				AccountID: out.AccountID, AtUnixMs: out.AtUnixMs,
+			}
+			switch GatewayFailureScope(out.Scope) {
+			case GatewayFailureScopeAccount, GatewayFailureScopeProvider, GatewayFailureScopeRequest:
+				safe.Scope = out.Scope
+			}
+			switch GatewayFailureReason(out.Reason) {
+			case GrokCredentialReasonRevoked, GrokCredentialReasonMissing, GrokCredentialReasonEntitlement,
+				GrokCredentialReasonProxyInvalid, GrokCredentialReasonRefreshTransient, GrokCredentialReasonProviderConfig,
+				GrokCredentialReasonProviderDown, GrokCredentialReasonAccountChanged, GrokCredentialReasonStateUpdate,
+				GrokCredentialReasonFailoverTimeout:
+				safe.Reason = out.Reason
+			}
+			out = safe
+		}
 
 		out.Platform = strings.TrimSpace(out.Platform)
 		out.UpstreamRequestID = truncateString(strings.TrimSpace(out.UpstreamRequestID), 128)
@@ -380,6 +445,10 @@ func (s *OpsService) GetErrorLogByID(ctx context.Context, id int64) (*OpsErrorLo
 		}
 		return nil, infraerrors.InternalServer("OPS_ERROR_LOAD_FAILED", "Failed to load ops error log").WithCause(err)
 	}
+	if detail == nil {
+		return nil, nil
+	}
+	redactOpsErrorLogDetailCredentials(detail)
 	return detail, nil
 }
 
@@ -616,7 +685,14 @@ func sanitizeAndTrimJSONPayload(raw []byte, maxBytes int) (jsonString string, tr
 	}
 
 	decoded = redactSensitiveJSON(decoded)
-
+	credentialRedacted, err := json.Marshal(redactGeminiCredentialJSON(decoded, 0))
+	if err != nil {
+		return "", false, bytesLen
+	}
+	decoded = nil
+	if err := json.Unmarshal(credentialRedacted, &decoded); err != nil {
+		return "", false, bytesLen
+	}
 	encoded, err := json.Marshal(decoded)
 	if err != nil {
 		return "", false, bytesLen
@@ -907,6 +983,47 @@ func shallowCopyMap(m map[string]any) map[string]any {
 	return out
 }
 
+// redactOpsErrorLogDetailCredentials is a read-time backstop for records written
+// before credential-shaped text was redacted at ingestion. It does not truncate
+// diagnostic payloads; the unified detail endpoint applies its own preview limit.
+func redactOpsErrorLogDetailCredentials(detail *OpsErrorLogDetail) {
+	if detail == nil {
+		return
+	}
+	detail.Message = redactGeminiCredentialText(detail.Message)
+	detail.ErrorBody = redactGeminiCredentialText(detail.ErrorBody)
+	detail.UpstreamErrorMessage = redactGeminiCredentialText(detail.UpstreamErrorMessage)
+	detail.UpstreamErrorDetail = redactGeminiCredentialText(detail.UpstreamErrorDetail)
+	detail.UpstreamErrors = redactGeminiCredentialText(detail.UpstreamErrors)
+	redactOpsErrorLogDetailTextFields(reflect.ValueOf(detail).Elem())
+}
+
+// redactOpsErrorLogDetailTextFields covers classification reasons and other
+// diagnostic strings from legacy rows without touching identity, status, or IDs.
+func redactOpsErrorLogDetailTextFields(value reflect.Value) {
+	switch value.Kind() {
+	case reflect.Pointer:
+		if !value.IsNil() {
+			redactOpsErrorLogDetailTextFields(value.Elem())
+		}
+	case reflect.Struct:
+		for i := 0; i < value.NumField(); i++ {
+			field := value.Field(i)
+			if !field.CanSet() {
+				continue
+			}
+			switch field.Kind() {
+			case reflect.String:
+				if strings.Contains(field.String(), "AQ.Ab") || strings.Contains(field.String(), "AIza") {
+					field.SetString(redactGeminiCredentialText(field.String()))
+				}
+			case reflect.Struct, reflect.Pointer:
+				redactOpsErrorLogDetailTextFields(field)
+			}
+		}
+	}
+}
+
 func sanitizeErrorBodyForStorage(raw string, maxBytes int) (sanitized string, truncated bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -1083,7 +1200,7 @@ func opsUnifiedRecommendedActions(category string, subcategory string) []string 
 	}
 }
 
-func truncateRunes(s string, max int) string {
+func truncateRunes(s string, max int) string { //nolint:unused // local-fork helper retained from earlier upstream syncs; re-wiring is out of scope for the lint fix
 	s = strings.TrimSpace(s)
 	if max <= 0 {
 		return ""

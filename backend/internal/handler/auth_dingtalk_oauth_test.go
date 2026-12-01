@@ -11,14 +11,23 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// TestDingTalkOAuthStart_Disabled は sentinel テスト。
-// TODO(task-1.10): newTestAuthHandlerWithDingTalk helper が追加されたら t.Skip を外す。
 func TestDingTalkOAuthStart_Disabled(t *testing.T) {
-	t.Skip("helper newTestAuthHandlerWithDingTalk added in Task 1.10; sentinel only")
+	h := &AuthHandler{cfg: &config.Config{DingTalk: config.DingTalkConnectConfig{Enabled: false}}}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/dingtalk/start", nil)
+
+	h.DingTalkOAuthStart(c)
+
+	require.Equal(t, http.StatusFound, rec.Code)
+	require.Equal(t, "/auth/dingtalk/callback#error=dingtalk_not_enabled", rec.Header().Get("Location"))
+	require.Empty(t, rec.Header().Values("Set-Cookie"), "a disabled flow must not start a session")
+	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 }
 
 // TestBuildDingTalkSyntheticEmail_UsesUnionID 验证合成邮箱种子使用 unionID。
@@ -265,7 +274,8 @@ func TestResolveDingTalkDeptPath_SingleLevel(t *testing.T) {
 		"42": `{"errcode":0,"result":{"dept_id":42,"name":"研发部","parent_id":1}}`,
 		"1":  `{"errcode":0,"result":{"dept_id":1,"name":"公司","parent_id":0}}`,
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const target = dingTalkTestDeptURL
+	httpClient := newDingTalkTestHTTPClient(http.MethodPost, target, func(w http.ResponseWriter, r *http.Request) {
 		callCount++
 		var req struct {
 			DeptID int64 `json:"dept_id"`
@@ -277,12 +287,11 @@ func TestResolveDingTalkDeptPath_SingleLevel(t *testing.T) {
 		} else {
 			_, _ = w.Write([]byte(`{"errcode":60003,"errmsg":"not found"}`))
 		}
-	}))
-	defer server.Close()
+	})
 
 	cli := &DingTalkClient{
-		cfg:        dingTalkClientConfig{UserInfoURL: server.URL + "/stub"},
-		httpClient: server.Client(),
+		cfg:        dingTalkClientConfig{UserInfoURL: target},
+		httpClient: httpClient,
 	}
 	cli.appToken = "tok"
 	cli.appTokenExp = time.Now().Add(time.Hour)
@@ -362,7 +371,8 @@ func TestResolveDingTalkDeptPath_MultiLevel(t *testing.T) {
 		"10": `{"errcode":0,"result":{"dept_id":10,"name":"研发部","parent_id":1}}`,
 		"1":  `{"errcode":0,"result":{"dept_id":1,"name":"公司","parent_id":0}}`,
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const target = dingTalkTestDeptURL
+	httpClient := newDingTalkTestHTTPClient(http.MethodPost, target, func(w http.ResponseWriter, r *http.Request) {
 		// 解析请求 body 拿到 dept_id
 		var req struct {
 			DeptID int64 `json:"dept_id"`
@@ -375,12 +385,11 @@ func TestResolveDingTalkDeptPath_MultiLevel(t *testing.T) {
 		} else {
 			_, _ = w.Write([]byte(`{"errcode":60003,"errmsg":"not found"}`))
 		}
-	}))
-	defer server.Close()
+	})
 
 	cli := &DingTalkClient{
-		cfg:        dingTalkClientConfig{UserInfoURL: server.URL + "/stub"},
-		httpClient: server.Client(),
+		cfg:        dingTalkClientConfig{UserInfoURL: target},
+		httpClient: httpClient,
 	}
 	cli.appToken = "tok"
 	cli.appTokenExp = time.Now().Add(time.Hour)

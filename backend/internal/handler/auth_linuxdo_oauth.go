@@ -218,7 +218,7 @@ func (h *AuthHandler) LinuxDoOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	tokenResp, err := linuxDoExchangeCode(c.Request.Context(), cfg, code, redirectURI, codeVerifier)
+	tokenResp, err := h.linuxDoExchangeCode(c.Request.Context(), cfg, code, redirectURI, codeVerifier)
 	if err != nil {
 		description := ""
 		var exchangeErr *linuxDoTokenExchangeError
@@ -239,7 +239,7 @@ func (h *AuthHandler) LinuxDoOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	email, username, subject, displayName, avatarURL, err := linuxDoFetchUserInfo(c.Request.Context(), cfg, tokenResp)
+	email, username, subject, displayName, avatarURL, err := h.linuxDoFetchUserInfo(c.Request.Context(), cfg, tokenResp)
 	if err != nil {
 		log.Printf("[LinuxDo OAuth] userinfo fetch failed: %v", err)
 		redirectOAuthError(c, frontendCallback, "userinfo_failed", "failed to fetch user info", "")
@@ -554,14 +554,22 @@ func (h *AuthHandler) getLinuxDoOAuthConfig(ctx context.Context) (config.LinuxDo
 	return h.cfg.LinuxDo, nil
 }
 
-func linuxDoExchangeCode(
+func (h *AuthHandler) newLinuxDoOAuthClient() *req.Client {
+	client := req.C().SetTimeout(30 * time.Second)
+	if h.linuxDoOAuthTransport != nil {
+		client.GetClient().Transport = h.linuxDoOAuthTransport
+	}
+	return client
+}
+
+func (h *AuthHandler) linuxDoExchangeCode(
 	ctx context.Context,
 	cfg config.LinuxDoConnectConfig,
 	code string,
 	redirectURI string,
 	codeVerifier string,
 ) (*linuxDoTokenResponse, error) {
-	client := req.C().SetTimeout(30 * time.Second)
+	client := h.newLinuxDoOAuthClient()
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
@@ -614,12 +622,12 @@ func linuxDoExchangeCode(
 	return tokenResp, nil
 }
 
-func linuxDoFetchUserInfo(
+func (h *AuthHandler) linuxDoFetchUserInfo(
 	ctx context.Context,
 	cfg config.LinuxDoConnectConfig,
 	token *linuxDoTokenResponse,
 ) (email string, username string, subject string, displayName string, avatarURL string, err error) {
-	client := req.C().SetTimeout(30 * time.Second)
+	client := h.newLinuxDoOAuthClient()
 	authorization, err := buildBearerAuthorization(token.TokenType, token.AccessToken)
 	if err != nil {
 		return "", "", "", "", "", fmt.Errorf("invalid token for userinfo request: %w", err)

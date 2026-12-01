@@ -22,6 +22,7 @@ type claudeUsageService struct {
 	usageURL          string
 	allowPrivateHosts bool
 	httpUpstream      service.HTTPUpstream
+	httpClientFactory func(httpclient.Options) (*http.Client, error)
 }
 
 // NewClaudeUsageFetcher 创建 Claude 用量获取服务
@@ -76,7 +77,11 @@ func (s *claudeUsageService) FetchUsageWithOptions(ctx context.Context, opts *se
 		}
 	} else {
 		// 不启用 TLS 指纹，使用普通 HTTP 客户端
-		client, err := httpclient.GetClient(httpclient.Options{
+		clientFactory := s.httpClientFactory
+		if clientFactory == nil {
+			clientFactory = httpclient.GetClient
+		}
+		client, err := clientFactory(httpclient.Options{
 			ProxyURL:           opts.ProxyURL,
 			Timeout:            30 * time.Second,
 			ValidateResolvedIP: true,

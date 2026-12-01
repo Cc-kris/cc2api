@@ -14,6 +14,11 @@ const (
 	// ClientRequestID 客户端请求的唯一标识，用于追踪请求全生命周期（用于 Ops 监控与排障）。
 	ClientRequestID Key = "ctx_client_request_id"
 
+	// ForcedBillingRequestID 是入口在服务端生成/绑定的结算事件 ID（如 web_search:<uuid>）。
+	// 每次独立调用/连接一个 ID，结算时优先于 client/local context，
+	// 避免相同客户端 ID 把独立扣款合并成一次（V06-T33 AC95）。
+	ForcedBillingRequestID Key = "ctx_forced_billing_request_id"
+
 	// Model 请求模型标识（用于统一请求链路日志字段）。
 	Model Key = "ctx_model"
 

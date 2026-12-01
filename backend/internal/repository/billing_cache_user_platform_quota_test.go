@@ -7,21 +7,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/billingredisfixture"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
-
-	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-func newMiniRedisCache(t *testing.T) (*billingCache, *miniredis.Miniredis) {
+func newQuotaRedisFixture(t *testing.T) (*billingCache, *miniredis.Miniredis) {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	return &billingCache{rdb: rdb}, mr
+	fixture, rdb := billingredisfixture.New(t, billingredisfixture.Options{
+		Scripts: []*redis.Script{redis.NewScript(updateUserPlatformQuotaUsageScript)},
+	})
+	return &billingCache{rdb: rdb}, fixture.Keyspace()
 }
 
 func TestUserPlatformQuotaCache_GetMissReturnsNotFound(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c, _ := newQuotaRedisFixture(t)
 	entry, ok, err := c.GetUserPlatformQuotaCache(context.Background(), 1, "anthropic")
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +33,7 @@ func TestUserPlatformQuotaCache_GetMissReturnsNotFound(t *testing.T) {
 }
 
 func TestUserPlatformQuotaCache_SetThenGet(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c, _ := newQuotaRedisFixture(t)
 	ctx := context.Background()
 	dailyLimit := 20.0
 	ts := time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)
@@ -67,7 +68,7 @@ func TestUserPlatformQuotaCache_SetThenGet(t *testing.T) {
 }
 
 func TestUserPlatformQuotaCache_NilLimitSetThenGet(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c, _ := newQuotaRedisFixture(t)
 	ctx := context.Background()
 	in := &service.UserPlatformQuotaCacheEntry{
 		DailyUsageUSD: 1.0,
@@ -87,7 +88,7 @@ func TestUserPlatformQuotaCache_NilLimitSetThenGet(t *testing.T) {
 }
 
 func TestUserPlatformQuotaCache_IncrMissIsNoop(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c, _ := newQuotaRedisFixture(t)
 	if err := c.IncrUserPlatformQuotaUsageCache(context.Background(), 1, "openai", 0.5, time.Minute); err != nil {
 		t.Fatal(err)
 	}
@@ -98,12 +99,14 @@ func TestUserPlatformQuotaCache_IncrMissIsNoop(t *testing.T) {
 }
 
 func TestUserPlatformQuotaCache_IncrHitAccumulates(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c, _ := newQuotaRedisFixture(t)
 	ctx := context.Background()
 	// SchemaVersion 必须显式设为 V1,否则 Lua 脚本会因 schema 不匹配而 return 0,跳过累加。
+	limit := 5.0
 	_ = c.SetUserPlatformQuotaCache(ctx, 1, "openai", &service.UserPlatformQuotaCacheEntry{
 		Version:       1,
 		SchemaVersion: service.UserPlatformQuotaCacheSchemaV1,
+		DailyLimitUSD: &limit,
 	}, time.Minute)
 	if err := c.IncrUserPlatformQuotaUsageCache(ctx, 1, "openai", 0.5, time.Minute); err != nil {
 		t.Fatal(err)
@@ -120,8 +123,32 @@ func TestUserPlatformQuotaCache_IncrHitAccumulates(t *testing.T) {
 	}
 }
 
+func TestUserPlatformQuotaCache_SentinelIsNotIncrementedOrRenewed(t *testing.T) {
+	c, mr := newQuotaRedisFixture(t)
+	ctx := context.Background()
+	const userID = 1
+	const platform = "anthropic"
+	ttl := time.Hour
+	if err := c.SetUserPlatformQuotaCache(ctx, userID, platform, &service.UserPlatformQuotaCacheEntry{
+		SchemaVersion: service.UserPlatformQuotaCacheSchemaV1,
+	}, ttl); err != nil {
+		t.Fatal(err)
+	}
+	mr.FastForward(time.Minute)
+	if err := c.IncrUserPlatformQuotaUsageCache(ctx, userID, platform, 1, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	key := userPlatformQuotaCacheKey(userID, platform)
+	if got := mr.TTL(key); got != ttl-time.Minute {
+		t.Fatalf("sentinel TTL changed to %v; want %v", got, ttl-time.Minute)
+	}
+	if got := mr.HGet(key, "daily_usage"); got != "0" {
+		t.Fatalf("sentinel accumulated usage %q", got)
+	}
+}
+
 func TestUserPlatformQuotaCache_Delete(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c, _ := newQuotaRedisFixture(t)
 	ctx := context.Background()
 	_ = c.SetUserPlatformQuotaCache(ctx, 1, "openai", &service.UserPlatformQuotaCacheEntry{Version: 1}, time.Minute)
 	if err := c.DeleteUserPlatformQuotaCache(ctx, 1, "openai"); err != nil {

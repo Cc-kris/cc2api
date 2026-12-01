@@ -21,6 +21,7 @@
       v-model="importText"
       rows="5"
       class="input font-mono text-xs"
+      :aria-label="t('admin.accounts.headerOverride.importJson')"
       :placeholder="IMPORT_JSON_PLACEHOLDER"
     ></textarea>
     <div class="flex gap-2">
@@ -53,6 +54,7 @@ import { useClipboard } from '@/composables/useClipboard'
 import {
   parseHeaderOverridesJson,
   serializeHeaderOverrideRows,
+  validateHeaderOverrideRows,
   type HeaderOverrideRow
 } from './credentialsBuilder'
 
@@ -100,11 +102,21 @@ const applyImport = () => {
     appStore.showError(t('admin.accounts.headerOverride.importJsonInvalid'))
     return
   }
+  const error = validateHeaderOverrideRows(rows)
+  if (error) {
+    appStore.showError(t(`admin.accounts.headerOverride.${error}`))
+    return
+  }
   emit('update:rows', rows)
   closeImportPanel()
 }
 
 const copyAsJson = () => {
+  const error = validateHeaderOverrideRows(props.rows)
+  if (error) {
+    appStore.showError(t(`admin.accounts.headerOverride.${error}`))
+    return
+  }
   void copyToClipboard(serializeHeaderOverrideRows(props.rows))
 }
 </script>

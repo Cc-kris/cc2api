@@ -503,7 +503,8 @@ export interface PaginationConfig {
 
 // ==================== API Key & Group Types ====================
 
-export type GroupPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace'
+/** A registered platform or the logical composite group. */
+export type GroupPlatform = AccountPlatform | 'composite'
 
 export type SubscriptionType = 'standard' | 'subscription'
 
@@ -513,6 +514,8 @@ export interface OpenAIMessagesDispatchModelConfig {
   haiku_mapped_model?: string
   exact_model_mappings?: Record<string, string>
 }
+
+export type VideoModelPrices = Record<string, Partial<Record<'480p' | '720p' | '1080p', number>>>
 
 export interface Group {
   id: number
@@ -529,6 +532,8 @@ export interface Group {
   monthly_limit_usd: number | null
   // 图片生成计费配置
   allow_image_generation: boolean
+  // 专用图片端点按实际返回张数计费（V03-T15），仅 openai 且允许图片生成时生效
+  image_count_billing?: boolean
   image_rate_independent: boolean
   image_rate_multiplier: number
   image_price_1k: number | null
@@ -536,6 +541,9 @@ export interface Group {
   image_price_4k: number | null
   video_rate_independent: boolean
   video_rate_multiplier: number
+  video_model_prices?: VideoModelPrices
+  web_search_price_per_call?: string | null
+  search_price_per_1k?: string | null // Exact USD decimal; null inherits the default.
   video_price_480p: number | null
   video_price_720p: number | null
   video_price_1080p: number | null
@@ -553,7 +561,16 @@ export interface Group {
   updated_at: string
 }
 
+export interface ModelsListConfig {
+  enabled: boolean
+  models: string[]
+}
+
 export interface AdminGroup extends Group {
+  // 任意错误换号（分组级，默认开启）
+  failover_on_any_error?: boolean
+  // 自定义 /v1/models 列表（默认关闭）
+  models_list_config?: ModelsListConfig
   // 模型路由配置（仅管理员可见，内部信息）
   model_routing: Record<string, number[]> | null
   model_routing_enabled: boolean
@@ -574,7 +591,23 @@ export interface AdminGroup extends Group {
   messages_dispatch_model_config?: OpenAIMessagesDispatchModelConfig
 
   // 分组排序
-  sort_order: number
+	sort_order: number
+	long_context_pricing_enabled: boolean
+	model_pricing: Record<string, GroupModelPricing>
+}
+
+export interface GroupPricingInterval {
+	min_tokens: number
+	max_tokens?: number | null
+	input?: string
+	output?: string
+	cache_read?: string
+}
+export interface GroupModelPricing {
+	input?: string
+	output?: string
+	cache_read?: string
+	intervals?: GroupPricingInterval[]
 }
 
 export interface ApiKey {
@@ -646,6 +679,7 @@ export interface CreateGroupRequest {
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
   allow_image_generation?: boolean
+  image_count_billing?: boolean
   image_rate_independent?: boolean
   image_rate_multiplier?: number
   image_price_1k?: number | null
@@ -653,6 +687,9 @@ export interface CreateGroupRequest {
   image_price_4k?: number | null
   video_rate_independent?: boolean
   video_rate_multiplier?: number
+  video_model_prices?: VideoModelPrices
+  web_search_price_per_call?: string | null
+  search_price_per_1k?: string | null
   video_price_480p?: number | null
   video_price_720p?: number | null
   video_price_1080p?: number | null
@@ -663,8 +700,12 @@ export interface CreateGroupRequest {
   supported_model_scopes?: string[]
   require_oauth_only?: boolean
   require_privacy_set?: boolean
+  failover_on_any_error?: boolean
+  models_list_config?: ModelsListConfig
   // 从指定分组复制账号
-  copy_accounts_from_group_ids?: number[]
+	copy_accounts_from_group_ids?: number[]
+	long_context_pricing_enabled?: boolean
+	model_pricing?: Record<string, GroupModelPricing>
 }
 
 export interface UpdateGroupRequest {
@@ -679,6 +720,7 @@ export interface UpdateGroupRequest {
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
   allow_image_generation?: boolean
+  image_count_billing?: boolean
   image_rate_independent?: boolean
   image_rate_multiplier?: number
   image_price_1k?: number | null
@@ -686,6 +728,9 @@ export interface UpdateGroupRequest {
   image_price_4k?: number | null
   video_rate_independent?: boolean
   video_rate_multiplier?: number
+  video_model_prices?: VideoModelPrices
+  web_search_price_per_call?: string | null
+  search_price_per_1k?: string | null
   video_price_480p?: number | null
   video_price_720p?: number | null
   video_price_1080p?: number | null
@@ -696,12 +741,19 @@ export interface UpdateGroupRequest {
   supported_model_scopes?: string[]
   require_oauth_only?: boolean
   require_privacy_set?: boolean
-  copy_accounts_from_group_ids?: number[]
+  failover_on_any_error?: boolean
+  models_list_config?: ModelsListConfig
+	copy_accounts_from_group_ids?: number[]
+	long_context_pricing_enabled?: boolean
+	model_pricing?: Record<string, GroupModelPricing>
 }
 
 // ==================== Account & Proxy Types ====================
 
-export type AccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace'
+/** Platforms with built-in labels, icons, colors or account forms. */
+export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek'
+/** Keep literal completion for built-ins while accepting newly registered backend platforms. */
+export type AccountPlatform = KnownAccountPlatform | (string & {})
 export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
 export type OAuthAddMethod = 'oauth' | 'setup-token'
 export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'
@@ -804,6 +856,7 @@ export interface GeminiCredentials {
 }
 
 export interface TempUnschedulableRule {
+  scope?: 'account' | 'model'
   error_code: number
   keywords: string[]
   duration_minutes: number
@@ -811,6 +864,8 @@ export interface TempUnschedulableRule {
 }
 
 export interface TempUnschedulableState {
+  scope?: 'account' | 'model'
+  model?: string
   until_unix: number
   triggered_at_unix: number
   status_code: number
@@ -824,7 +879,27 @@ export interface TempUnschedulableStatus {
   state?: TempUnschedulableState
 }
 
+export type GrokCatalogState = 'unknown' | 'fresh' | 'stale' | 'source_changed'
+export type GrokCatalogMappingStatus = 'listed' | 'not_listed' | 'unverifiable' | 'out_of_scope'
+
+export interface GrokModelDiagnostics {
+  state: GrokCatalogState
+  source?: 'upstream'
+  endpoint?: string
+  fetched_at?: string
+  expires_at?: string
+  models: string[]
+  mappings: { requested: string; upstream?: string; status: GrokCatalogMappingStatus }[]
+  last_attempt?: {
+    status: 'success' | 'failed' | 'configured_fallback'
+    started_at: string
+    finished_at: string
+    error_code?: string
+  }
+}
+
 export interface Account {
+  grok_model_diagnostics?: GrokModelDiagnostics
   id: number
   name: string
   notes?: string | null
@@ -867,6 +942,7 @@ export interface Account {
   overload_until: string | null
   temp_unschedulable_until: string | null
   temp_unschedulable_reason: string | null
+  scheduler_scores?: Array<{ group_id: number | null; score: number }>
 
   // Session window fields (5-hour window)
   session_window_start: string | null
@@ -1252,6 +1328,24 @@ export interface CodexSessionImportRequest {
   confirm_mixed_channel_risk?: boolean
 }
 
+export interface OpenAICodexPATCreateRequest {
+  access_token: string
+  name?: string
+  notes?: string | null
+  group_ids?: number[]
+  proxy_id?: number | null
+  concurrency?: number
+  priority?: number
+  rate_multiplier?: number
+  load_factor?: number | null
+  expires_at?: number | null
+  auto_pause_on_expired?: boolean
+  credential_extras?: Record<string, unknown>
+  extra?: Record<string, unknown>
+  skip_default_group_bind?: boolean
+  confirm_mixed_channel_risk?: boolean
+}
+
 export interface CodexSessionImportMessage {
   index: number
   name?: string
@@ -1293,6 +1387,8 @@ export interface UsageLog {
   model: string
   service_tier?: string | null
   reasoning_effort?: string | null
+  // V03-R11：映射前客户端请求的推理强度
+  requested_reasoning_effort?: string | null
   inbound_endpoint?: string | null
   upstream_endpoint?: string | null
 
@@ -1301,6 +1397,8 @@ export interface UsageLog {
 
   input_tokens: number
   output_tokens: number
+  // image_input_tokens 是 input_tokens 中图片部分的数量；image_input_cost 从 input_cost 中拆出（V03-T14）
+  image_input_tokens?: number
   image_output_tokens: number
   cache_creation_tokens: number
   cache_read_tokens: number
@@ -1308,6 +1406,7 @@ export interface UsageLog {
   cache_creation_1h_tokens: number
 
   input_cost: number
+  image_input_cost?: number
   output_cost: number
   image_output_cost: number
   cache_creation_cost: number
@@ -1358,6 +1457,8 @@ export interface UsageLogAccountSummary {
 }
 
 export interface AdminUsageLog extends UsageLog {
+	status_code?: number | null
+	error_message?: string | null
   upstream_model?: string | null
   model_mapping_chain?: string | null
 
@@ -1372,6 +1473,14 @@ export interface AdminUsageLog extends UsageLog {
 
   // 用户请求 IP（仅管理员可见）
   ip_address?: string | null
+
+  // V03-R11 用量审计字段（仅管理员可见）
+  upstream_response_model?: string | null
+  // null/缺失表示上游没有声明模型
+  upstream_model_mismatch?: boolean | null
+  session_id?: string | null
+  // 直接上游的请求 ID；与财务上游计费单号不是一个字段
+  upstream_request_id?: string | null
 
   // 最小账号信息（仅管理员接口返回）
   account?: UsageLogAccountSummary

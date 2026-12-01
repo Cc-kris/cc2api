@@ -44,6 +44,9 @@ func (r *AntigravityTokenRefresher) NeedsRefresh(account *Account, _ time.Durati
 	if !r.CanRefresh(account) {
 		return false
 	}
+	if accountNeedsAntigravityForceTokenRefresh(account) {
+		return true
+	}
 	expiresAt := account.GetCredentialAsTime("expires_at")
 	if expiresAt == nil {
 		return false
@@ -58,7 +61,18 @@ func (r *AntigravityTokenRefresher) NeedsRefresh(account *Account, _ time.Durati
 }
 
 func accountNeedsAntigravityForceTokenRefresh(account *Account) bool {
-	return account != nil && account.Platform == PlatformAntigravity && account.Type == AccountTypeOAuth && account.getExtraBool(antigravityForceTokenRefreshExtraKey)
+	return account != nil &&
+		account.Platform == PlatformAntigravity &&
+		account.Type == AccountTypeOAuth &&
+		account.getExtraBool(antigravityForceTokenRefreshExtraKey)
+}
+
+func antigravityForceTokenRefreshExtra(reason string) map[string]any {
+	return map[string]any{
+		antigravityForceTokenRefreshExtraKey:       true,
+		antigravityForceTokenRefreshReasonExtraKey: reason,
+		antigravityForceTokenRefreshAtExtraKey:     time.Now().UTC().Format(time.RFC3339),
+	}
 }
 
 func clearAntigravityForceTokenRefreshExtra() map[string]any {

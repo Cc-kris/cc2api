@@ -67,6 +67,127 @@ func (u *anthropicHTTPUpstreamRecorder) DoWithTLS(req *http.Request, proxyURL st
 	return u.Do(req, proxyURL, accountID, accountConcurrency)
 }
 
+func TestAnthropicAC153ForwardRetainsRetryStateAndReleasesAcceptedGraph(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const originalModel = "claude-sonnet-4-20250514"
+	const firstMappedModel = "claude-3-haiku-20240307"
+	const mappedModel = "claude-sonnet-4-5-20250929"
+	const original = `{"model": "` + originalModel + `", "max_tokens":64,"stream":false,` +
+		`"system":[{"type":"text","text":"Fixture system 说明"}],` +
+		`"messages":[{"role":"user","content":[{"type":"text","text":"Fixture message é"}]}]}`
+	const acceptedResponse = `{"id":"msg_ac153","type":"message","role":"assistant","content":[{"type":"text","text":"Fixture reply"}],"usage":{"input_tokens":7,"output_tokens":3}}`
+
+	for _, tc := range []struct {
+		name          string
+		failedModel   string
+		acceptedModel string
+		passthrough   bool
+	}{
+		{name: "mapped_passthrough_to_unmapped_passthrough", failedModel: firstMappedModel, acceptedModel: originalModel, passthrough: true},
+		{name: "mapped_passthrough_to_mapped_standard", failedModel: firstMappedModel, acceptedModel: mappedModel},
+		{name: "mapped_passthrough_to_unmapped_standard", failedModel: firstMappedModel, acceptedModel: originalModel},
+		{name: "unmapped_passthrough_to_mapped_standard", failedModel: originalModel, acceptedModel: mappedModel},
+		{name: "same_mapping_passthrough_to_standard", failedModel: mappedModel, acceptedModel: mappedModel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			makeAccount := func(id int64, wireModel string, passthrough bool) *Account {
+				account := newAnthropicAPIKeyAccountForTest()
+				account.ID = id
+				account.Credentials["api_key"] = "fixture-not-a-real-key"
+				account.Credentials["base_url"] = "https://anthropic.fixture.invalid"
+				account.Extra["anthropic_passthrough"] = passthrough
+				if wireModel != originalModel {
+					account.Credentials["model_mapping"] = map[string]any{originalModel: wireModel}
+				}
+				return account
+			}
+			response := func(status int, body io.Reader) *http.Response {
+				return &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(body),
+				}
+			}
+			upstream := &anthropicHTTPUpstreamRecorder{resp: response(http.StatusServiceUnavailable,
+				strings.NewReader(`{"type":"error","error":{"type":"api_error","message":"fixture unavailable"}}`))}
+			cfg := &config.Config{}
+			svc := &GatewayService{cfg: cfg, httpUpstream: upstream, rateLimitService: &RateLimitService{cfg: cfg}}
+			ctx := context.Background()
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			parsed, err := ParseGatewayRequest([]byte(original), PlatformAnthropic)
+			require.NoError(t, err)
+			parsed.SessionContext = &SessionContext{ClientIP: "192.0.2.1", UserAgent: "fixture/1.0", APIKeyID: 123}
+			groupID := int64(456)
+			parsed.GroupID = &groupID
+			wantSystem := []any{map[string]any{"type": "text", "text": "Fixture system 说明"}}
+			wantMessages := []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "Fixture message é"}}}}
+			beforeHash := svc.GenerateSessionHash(parsed)
+			require.NotEmpty(t, beforeHash)
+
+			wantAcceptedWire := strings.Replace(original, originalModel, tc.acceptedModel, 1)
+			callbackCalls, reads := 0, 0
+			if !tc.passthrough {
+				parsed.OnUpstreamAccepted = func() {
+					callbackCalls++
+					require.Zero(t, reads, "release the serialization lock before reading the accepted response body")
+					require.Equal(t, wantAcceptedWire, string(parsed.Body))
+				}
+			}
+
+			result, err := svc.Forward(ctx, c, makeAccount(201, tc.failedModel, true), parsed)
+			require.Nil(t, result)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+			require.Equal(t, 1, upstream.calls)
+			require.Equal(t, strings.Replace(original, originalModel, tc.failedModel, 1), string(upstream.lastBody))
+			require.Zero(t, rec.Body.Len())
+			require.Zero(t, callbackCalls)
+			require.Equal(t, original, string(parsed.Body))
+			require.Equal(t, wantSystem, parsed.System)
+			require.Equal(t, wantMessages, parsed.Messages)
+			require.Equal(t, beforeHash, svc.GenerateSessionHash(parsed))
+
+			reader := strings.NewReader(acceptedResponse)
+			upstream.resp = response(http.StatusOK, ac153ReaderFunc(func(p []byte) (int, error) {
+				reads++
+				if !tc.passthrough {
+					require.Equal(t, 1, callbackCalls)
+				}
+				return reader.Read(p)
+			}))
+			result, err = svc.Forward(ctx, c, makeAccount(202, tc.acceptedModel, tc.passthrough), parsed)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, 2, upstream.calls)
+			require.Equal(t, wantAcceptedWire, string(upstream.lastBody))
+			require.Equal(t, wantAcceptedWire, string(parsed.Body))
+			require.Equal(t, acceptedResponse, rec.Body.String())
+			require.Equal(t, originalModel, result.Model)
+			require.Equal(t, tc.acceptedModel, result.UpstreamModel)
+			require.Equal(t, 7, result.Usage.InputTokens)
+			require.Equal(t, 3, result.Usage.OutputTokens)
+			require.Nil(t, parsed.System)
+			require.Nil(t, parsed.Messages)
+			require.True(t, parsed.HasSystem)
+			require.Equal(t, 64, parsed.MaxTokens)
+			require.Equal(t, originalModel, parsed.Model)
+			require.False(t, parsed.Stream)
+			require.EqualValues(t, 123, parsed.SessionContext.APIKeyID)
+			require.Same(t, &groupID, parsed.GroupID)
+			if !tc.passthrough {
+				require.Equal(t, 1, callbackCalls)
+			}
+		})
+	}
+}
+
+type ac153ReaderFunc func([]byte) (int, error)
+
+func (f ac153ReaderFunc) Read(p []byte) (int, error) { return f(p) }
+
 type streamReadCloser struct {
 	payload []byte
 	sent    bool
@@ -527,7 +648,7 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_ModelMappingPreservesOtherFie
 	require.Equal(t, "hello world", gjson.GetBytes(sentBody, "messages.0.content.0.text").String(), "messages 字段不应被修改")
 	require.Equal(t, "enabled", gjson.GetBytes(sentBody, "thinking.type").String(), "thinking 字段不应被修改")
 	require.Equal(t, int64(5000), gjson.GetBytes(sentBody, "thinking.budget_tokens").Int(), "thinking.budget_tokens 不应被修改")
-	require.Equal(t, int64(1024), gjson.GetBytes(sentBody, "max_tokens").Int(), "max_tokens 不应被修改")
+	require.False(t, gjson.GetBytes(sentBody, "max_tokens").Exists(), "count_tokens 请求不得携带生成参数 max_tokens")
 }
 
 // TestGatewayService_AnthropicAPIKeyPassthrough_EmptyModelSkipsMapping
@@ -711,6 +832,34 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_BuildRequestRejectsInvalidBas
 	require.Error(t, err)
 }
 
+func TestGatewayService_AnthropicAPIKeyPassthrough_StripsDeferredToolCacheControl(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	svc := &GatewayService{cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}}
+	account := &Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey}
+	body := []byte(`{"tools":[{"name":"deferred","custom":{"defer_loading":true},"cache_control":{"type":"ephemeral"}},{"name":"top-level-deferred","defer_loading":true,"cache_control":{"type":"ephemeral"}},{"name":"ordinary","defer_loading":false,"cache_control":{"type":"ephemeral"}},{"name":"malformed","defer_loading":"true","cache_control":{"type":"ephemeral"}}]}`)
+
+	req, err := svc.buildUpstreamRequestAnthropicAPIKeyPassthrough(context.Background(), c, account, body, "k")
+	require.NoError(t, err)
+	wireBody, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(wireBody, "tools.0.cache_control").Exists())
+	require.False(t, gjson.GetBytes(wireBody, "tools.1.cache_control").Exists())
+	require.True(t, gjson.GetBytes(wireBody, "tools.2.cache_control").Exists())
+	require.True(t, gjson.GetBytes(wireBody, "tools.3.cache_control").Exists())
+
+	countReq, err := svc.buildCountTokensRequestAnthropicAPIKeyPassthrough(context.Background(), c, account, body, "k")
+	require.NoError(t, err)
+	countBody, err := io.ReadAll(countReq.Body)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(countBody, "tools.0.cache_control").Exists())
+	require.False(t, gjson.GetBytes(countBody, "tools.1.cache_control").Exists())
+	require.True(t, gjson.GetBytes(countBody, "tools.2.cache_control").Exists())
+	require.True(t, gjson.GetBytes(countBody, "tools.3.cache_control").Exists())
+}
+
 func TestGatewayService_AnthropicOAuth_NotAffectedByAPIKeyPassthroughToggle(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -812,13 +961,14 @@ func TestGatewayService_AnthropicOAuth_ForwardPreservesBillingHeaderSystemBlock(
 			require.True(t, system.Exists())
 			require.True(t, system.IsArray(), "system should be an array")
 			arr := system.Array()
-			require.Len(t, arr, 2, "system array should have billing block + cc prompt block")
+			require.Len(t, arr, 3, "system array should have billing block + cc prompt block + expansion block")
 
 			require.Contains(t, arr[0].Get("text").String(), "x-anthropic-billing-header:")
 			require.Contains(t, arr[0].Get("text").String(), "cc_version=")
 
 			require.Equal(t, claudeCodeSystemPrompt, arr[1].Get("text").String())
-			require.Equal(t, "ephemeral", arr[1].Get("cache_control.type").String())
+			require.False(t, arr[1].Get("cache_control").Exists())
+			require.Equal(t, "ephemeral", arr[2].Get("cache_control.type").String())
 
 			// 原始 system prompt 应迁移至 messages 中
 			messages := gjson.GetBytes(upstream.lastBody, "messages")
@@ -1136,7 +1286,10 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingLocalResponseCacheSk
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "missing terminal event")
-	require.Nil(t, result)
+	// V03-R05：流中断时随错误返回已观测 usage（供 handler 计费），但仍不得写入本地响应缓存。
+	require.NotNil(t, result)
+	require.Equal(t, 12, result.Usage.InputTokens)
+	require.Equal(t, 7, result.Usage.OutputTokens)
 	require.Empty(t, store.entries, "incomplete stream must not be cached")
 }
 

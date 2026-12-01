@@ -284,17 +284,27 @@ func TestAuthService_Register_SnapshotsPlatformQuotaDefaults(t *testing.T) {
 	require.Len(t, quotaRepo.bulkInsertCalls, 1)
 
 	records := quotaRepo.bulkInsertCalls[0]
-	var openaiRecord *UserPlatformQuotaRecord
-	for i := range records {
-		if records[i].Platform == "openai" {
-			openaiRecord = &records[i]
-			break
-		}
-	}
-	require.NotNil(t, openaiRecord, "expected openai platform record")
+	require.Len(t, records, 1, "only platforms with a configured limit get a row")
+	openaiRecord := records[0]
+	require.Equal(t, "openai", openaiRecord.Platform)
 	require.Equal(t, int64(77), openaiRecord.UserID)
 	require.NotNil(t, openaiRecord.WeeklyLimitUSD)
 	require.InDelta(t, 12.34, *openaiRecord.WeeklyLimitUSD, 0.0001)
+}
+
+func TestAuthService_Register_NoDefaultQuotasSkipsSnapshot(t *testing.T) {
+	repo := &userRepoStub{nextID: 78}
+	quotaRepo := &userPlatformQuotaRepoStub{}
+
+	service := newAuthService(repo, map[string]string{
+		SettingKeyRegistrationEnabled: "true",
+	}, nil, quotaRepo)
+
+	_, user, err := service.Register(context.Background(), "newuser2@test.com", "password")
+	require.NoError(t, err)
+	require.NotNil(t, user)
+
+	require.Empty(t, quotaRepo.bulkInsertCalls, "no configured default limit must not create quota rows")
 }
 
 func TestAuthService_Register_DoesNotSnapshotOnDisabled(t *testing.T) {
@@ -447,6 +457,19 @@ func TestAuthService_Register_CreateEmailExistsRace(t *testing.T) {
 	require.ErrorIs(t, err, ErrEmailExists)
 }
 
+func TestAuthService_Register_CreateDomainLimitPreservesRateLimitError(t *testing.T) {
+	repo := &userRepoStub{domainCreateErr: ErrRegistrationDomainLimit}
+	service := newAuthService(repo, map[string]string{
+		SettingKeyRegistrationEnabled:              "true",
+		SettingKeyRegistrationDomainLimitEnabled:   "true",
+		SettingKeyRegistrationDomainLimitPerDomain: "1",
+	}, nil, nil)
+
+	_, _, err := service.Register(context.Background(), "user@example.com", "password")
+	require.ErrorIs(t, err, ErrRegistrationDomainLimit)
+	require.Equal(t, 1, repo.domainCreateCalls)
+}
+
 func TestAuthService_Register_Success(t *testing.T) {
 	repo := &userRepoStub{nextID: 5}
 	service := newAuthService(repo, map[string]string{
@@ -566,7 +589,7 @@ func TestAuthService_GenerateToken_UsesExpireHourWhenMinutesZero(t *testing.T) {
 	require.NotNil(t, claims.IssuedAt)
 	require.NotNil(t, claims.ExpiresAt)
 
-	require.WithinDuration(t, claims.IssuedAt.Time.Add(24*time.Hour), claims.ExpiresAt.Time, 2*time.Second)
+	require.WithinDuration(t, claims.IssuedAt.Add(24*time.Hour), claims.ExpiresAt.Time, 2*time.Second)
 }
 
 func TestAuthService_GenerateToken_UsesMinutesWhenConfigured(t *testing.T) {
@@ -591,7 +614,7 @@ func TestAuthService_GenerateToken_UsesMinutesWhenConfigured(t *testing.T) {
 	require.NotNil(t, claims.IssuedAt)
 	require.NotNil(t, claims.ExpiresAt)
 
-	require.WithinDuration(t, claims.IssuedAt.Time.Add(90*time.Minute), claims.ExpiresAt.Time, 2*time.Second)
+	require.WithinDuration(t, claims.IssuedAt.Add(90*time.Minute), claims.ExpiresAt.Time, 2*time.Second)
 }
 
 func TestAuthService_Register_AssignsDefaultSubscriptions(t *testing.T) {
@@ -744,6 +767,21 @@ func TestAuthService_LoginOrRegisterOAuthWithTokenPair_ExistingUserDoesNotGrantA
 	require.Empty(t, assigner.calls)
 }
 
+func TestAuthService_LoginOrRegisterOAuthWithTokenPair_EnforcesRegistrationDomainLimit(t *testing.T) {
+	repo := &userRepoStub{domainCreateErr: ErrRegistrationDomainLimit}
+	service := newAuthService(repo, map[string]string{
+		SettingKeyRegistrationEnabled:              "true",
+		SettingKeyRegistrationDomainLimitEnabled:   "true",
+		SettingKeyRegistrationDomainLimitPerDomain: "1",
+	}, nil, nil)
+	service.refreshTokenCache = &refreshTokenCacheStub{}
+
+	_, _, err := service.LoginOrRegisterOAuthWithTokenPair(context.Background(), "new@sub.example.com", "new", "", "", "linuxdo")
+	require.ErrorIs(t, err, ErrRegistrationDomainLimit)
+	require.Equal(t, 1, repo.domainCreateCalls)
+	require.Empty(t, repo.created)
+}
+
 // newAuthServiceWithDingTalkCfg 构建一个含完整 DingTalk config 的 AuthService，
 // 用于测试 canBypassRegistrationDisabledForOAuth。
 func newAuthServiceWithDingTalkCfg(settings map[string]string, dtCfg config.DingTalkConnectConfig) *AuthService {
@@ -838,4 +876,20 @@ func TestCanBypassRegistrationDisabledForOAuth(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func (s *emailCacheStub) IncrVerificationCodeAttempts(context.Context, string) (int, error) {
+	if s.data == nil {
+		return 0, errors.New("verification code not found")
+	}
+	s.data.Attempts++
+	return s.data.Attempts, nil
+}
+
+func (s *emailCacheStub) IncrNotifyVerifyCodeAttempts(context.Context, string) (int, error) {
+	return 0, errors.New("notify verification code not found")
+}
+
+func (s *emailCacheStub) ConsumePasswordResetToken(context.Context, string, string) (bool, error) {
+	return false, nil
 }

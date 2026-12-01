@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,26 +18,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+var grokImportFixtureNextID atomic.Int64
+
 type grokImportAdminService struct {
 	*stubAdminService
-	mu     sync.Mutex
-	nextID int64
+	firstID int64
+	nextID  atomic.Int64
 }
 
 func newGrokImportAdminService() *grokImportAdminService {
-	return &grokImportAdminService{
-		stubAdminService: newStubAdminService(),
-		nextID:           500,
-	}
+	// The process-wide scheduler keeps an ID outstanding until the worker
+	// returns from logging, which can be after the test receives prober.done.
+	// Give each independent fixture its own IDs, like persisted accounts.
+	baseID := 500 + grokImportFixtureNextID.Add(10)
+	s := &grokImportAdminService{stubAdminService: newStubAdminService(), firstID: baseID + 1}
+	s.nextID.Store(baseID)
+	return s
 }
 
 func (s *grokImportAdminService) CreateAccount(_ context.Context, input *service.CreateAccountInput) (*service.Account, error) {
-	s.mu.Lock()
-	s.nextID++
-	id := s.nextID
-	s.mu.Unlock()
 	return &service.Account{
-		ID:          id,
+		ID:          s.nextID.Add(1),
 		Name:        input.Name,
 		Platform:    input.Platform,
 		Type:        input.Type,
@@ -72,7 +73,8 @@ func TestGrokSSOBatchImportKeepsCreatedAccountsWhenOneAutomaticProbeFails(t *tes
 	oauthService := service.NewGrokOAuthService(nil, grokImportOAuthClientStub{})
 	defer oauthService.Stop()
 	prober := newGrokImportProbeStub(3)
-	prober.failures[502] = infraerrors.New(502, "GROK_TEST_PROBE_FAILED", "sensitive-upstream-body")
+	first := adminService.firstID
+	prober.failures[first+1] = infraerrors.New(502, "GROK_TEST_PROBE_FAILED", "sensitive-upstream-body")
 	handler := NewGrokOAuthHandler(oauthService, adminService, nil, nil)
 	handler.importProber = prober
 
@@ -94,7 +96,7 @@ func TestGrokSSOBatchImportKeepsCreatedAccountsWhenOneAutomaticProbeFails(t *tes
 		awaitGrokProbeSignal(t, prober.done)
 	}
 	calls, _, _ := prober.snapshot()
-	require.Equal(t, map[int64]int{501: 1, 502: 1, 503: 1}, calls)
+	require.Equal(t, map[int64]int{first: 1, first + 1: 1, first + 2: 1}, calls)
 }
 
 func TestAccountCreateWithoutAutomaticGrokProbeServiceStillSucceeds(t *testing.T) {
@@ -121,8 +123,9 @@ func TestAccountCreateWithoutAutomaticGrokProbeServiceStillSucceeds(t *testing.T
 func TestAccountCreateSchedulesAutomaticGrokProbe(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	prober := newGrokImportProbeStub(1)
+	adminService := newGrokImportAdminService()
 	handler := NewAccountHandler(
-		newGrokImportAdminService(),
+		adminService,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
 	handler.SetGrokServices(nil, prober)
@@ -141,14 +144,15 @@ func TestAccountCreateSchedulesAutomaticGrokProbe(t *testing.T) {
 	require.Equal(t, http.StatusOK, recorder.Code)
 	awaitGrokProbeSignal(t, prober.done)
 	calls, _, _ := prober.snapshot()
-	require.Equal(t, map[int64]int{501: 1}, calls)
+	require.Equal(t, map[int64]int{adminService.firstID: 1}, calls)
 }
 
 func TestBatchCreateSchedulesAutomaticGrokProbes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	prober := newGrokImportProbeStub(2)
+	adminService := newGrokImportAdminService()
 	handler := NewAccountHandler(
-		newGrokImportAdminService(),
+		adminService,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
 	handler.SetGrokServices(nil, prober)
@@ -171,13 +175,14 @@ func TestBatchCreateSchedulesAutomaticGrokProbes(t *testing.T) {
 	awaitGrokProbeSignal(t, prober.done)
 	awaitGrokProbeSignal(t, prober.done)
 	calls, _, _ := prober.snapshot()
-	require.Equal(t, map[int64]int{501: 1, 502: 1}, calls)
+	require.Equal(t, map[int64]int{adminService.firstID: 1, adminService.firstID + 1: 1}, calls)
 }
 
 func TestDataImportSchedulesAutomaticGrokProbe(t *testing.T) {
 	prober := newGrokImportProbeStub(1)
+	adminService := newGrokImportAdminService()
 	handler := NewAccountHandler(
-		newGrokImportAdminService(),
+		adminService,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
 	handler.SetGrokServices(nil, prober)
@@ -195,5 +200,5 @@ func TestDataImportSchedulesAutomaticGrokProbe(t *testing.T) {
 	require.Equal(t, 1, result.AccountCreated)
 	awaitGrokProbeSignal(t, prober.done)
 	calls, _, _ := prober.snapshot()
-	require.Equal(t, map[int64]int{501: 1}, calls)
+	require.Equal(t, map[int64]int{adminService.firstID: 1}, calls)
 }

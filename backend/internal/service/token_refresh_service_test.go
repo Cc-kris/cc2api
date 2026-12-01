@@ -30,6 +30,8 @@ type tokenRefreshAccountRepo struct {
 	beforeConditionalState  func()
 	conditionalSuccessCalls int
 	conditionalSuccessErr   error
+	updateExtraCalls        int
+	lastExtraUpdates        map[string]any
 }
 
 func (r *tokenRefreshAccountRepo) Update(ctx context.Context, account *Account) error {
@@ -154,6 +156,22 @@ func (r *tokenRefreshAccountRepo) UpdateGrokOAuthCredentialsIfUnchanged(
 	account.Credentials = cloneCredentials(credentials)
 	r.lastAccount = account
 	return true, nil
+}
+
+func (r *tokenRefreshAccountRepo) UpdateExtra(ctx context.Context, id int64, updates map[string]any) error {
+	r.updateExtraCalls++
+	r.lastExtraUpdates = shallowCopyMap(updates)
+	if r.accountsByID != nil {
+		if acc, ok := r.accountsByID[id]; ok && acc != nil {
+			if acc.Extra == nil {
+				acc.Extra = make(map[string]any, len(updates))
+			}
+			for k, v := range updates {
+				acc.Extra[k] = v
+			}
+		}
+	}
+	return nil
 }
 
 type tokenCacheInvalidatorStub struct {
@@ -304,6 +322,8 @@ func TestTokenRefreshService_RefreshWithRetry_Antigravity(t *testing.T) {
 		ID:       8,
 		Platform: PlatformAntigravity,
 		Type:     AccountTypeOAuth,
+		// This cache invalidation test must not run the separate privacy HTTP hook.
+		Extra: map[string]any{"privacy_mode": AntigravityPrivacySet},
 	}
 	refresher := &tokenRefresherStub{
 		credentials: map[string]any{
@@ -315,6 +335,121 @@ func TestTokenRefreshService_RefreshWithRetry_Antigravity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, repo.updateCalls)
 	require.Equal(t, 1, invalidator.calls) // Antigravity 也应触发缓存失效
+}
+
+func TestAntigravityTokenRefresher_NeedsRefresh_ForceRefreshMarker(t *testing.T) {
+	refresher := NewAntigravityTokenRefresher(nil)
+	account := &Account{
+		ID:       3675,
+		Platform: PlatformAntigravity,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+		},
+		Extra: map[string]any{
+			antigravityForceTokenRefreshExtraKey: true,
+		},
+	}
+
+	require.True(t, refresher.NeedsRefresh(account, 0), "server-invalidated token must refresh even before expires_at")
+}
+
+func TestAntigravityTokenRefresher_NeedsRefresh_NormalExpiryRulesUnchanged(t *testing.T) {
+	refresher := NewAntigravityTokenRefresher(nil)
+
+	t.Run("normal_unexpired_without_marker_does_not_refresh", func(t *testing.T) {
+		account := &Account{
+			ID:       3707,
+			Platform: PlatformAntigravity,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"expires_at": time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		}
+
+		require.False(t, refresher.NeedsRefresh(account, 0))
+	})
+
+	t.Run("normal_expiring_refreshes", func(t *testing.T) {
+		account := &Account{
+			ID:       3708,
+			Platform: PlatformAntigravity,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"expires_at": time.Now().Add(5 * time.Minute).Format(time.RFC3339),
+			},
+		}
+
+		require.True(t, refresher.NeedsRefresh(account, 0))
+	})
+}
+
+func TestTokenRefreshService_RefreshWithRetry_AntigravityClearsForceRefreshOnSuccess(t *testing.T) {
+	repo := &tokenRefreshAccountRepo{}
+	cfg := &config.Config{
+		TokenRefresh: config.TokenRefreshConfig{
+			MaxRetries:          1,
+			RetryBackoffSeconds: 0,
+		},
+	}
+	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, cfg, nil)
+	until := time.Now().Add(10 * time.Minute)
+	account := &Account{
+		ID:                     3709,
+		Platform:               PlatformAntigravity,
+		Type:                   AccountTypeOAuth,
+		TempUnschedulableUntil: &until,
+		Extra: map[string]any{
+			antigravityForceTokenRefreshExtraKey:       true,
+			antigravityForceTokenRefreshReasonExtraKey: "401_invalid",
+			"privacy_mode": AntigravityPrivacySet,
+		},
+	}
+	refresher := &tokenRefresherStub{
+		credentials: map[string]any{
+			"access_token": "new-ag-token",
+		},
+	}
+
+	err := service.refreshWithRetryWithRateGate(context.Background(), account, refresher, refresher, time.Hour, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.updateCredentialsCalls)
+	require.Equal(t, 1, repo.updateExtraCalls)
+	require.Equal(t, false, repo.lastExtraUpdates[antigravityForceTokenRefreshExtraKey])
+	require.Equal(t, "", repo.lastExtraUpdates[antigravityForceTokenRefreshReasonExtraKey])
+	require.Equal(t, false, account.Extra[antigravityForceTokenRefreshExtraKey])
+	require.Equal(t, 1, repo.clearTempCalls, "successful refresh should restore schedulability")
+}
+
+func TestTokenRefreshService_RefreshWithRetry_AntigravityForceRefreshInvalidGrantSetsError(t *testing.T) {
+	repo := &tokenRefreshAccountRepo{}
+	cfg := &config.Config{
+		TokenRefresh: config.TokenRefreshConfig{
+			MaxRetries:          3,
+			RetryBackoffSeconds: 0,
+		},
+	}
+	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, cfg, nil)
+	account := &Account{
+		ID:       3710,
+		Platform: PlatformAntigravity,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			antigravityForceTokenRefreshExtraKey:       true,
+			antigravityForceTokenRefreshReasonExtraKey: "401_invalid",
+		},
+	}
+	refresher := &tokenRefresherStub{
+		err: errors.New("invalid_grant: token revoked"),
+	}
+
+	err := service.refreshWithRetryWithRateGate(context.Background(), account, refresher, refresher, time.Hour, nil)
+	require.Error(t, err)
+	require.Equal(t, 1, repo.setErrorCalls)
+	require.Equal(t, 0, repo.setTempUnschedCalls)
+	require.Equal(t, 1, repo.updateExtraCalls)
+	require.Equal(t, false, repo.lastExtraUpdates[antigravityForceTokenRefreshExtraKey])
+	require.Contains(t, repo.lastErrorMessage, "non-retryable")
 }
 
 // TestTokenRefreshService_RefreshWithRetry_NonOAuthAccount 测试非 OAuth 账号不触发缓存失效
@@ -490,6 +625,38 @@ func TestTokenRefreshService_RefreshWithRetry_AntigravityRefreshFailed(t *testin
 	require.Equal(t, 0, repo.setErrorCalls) // Antigravity 可重试错误不设置错误状态
 }
 
+// TestTokenRefreshService_RefreshWithRetry_AntigravityRetryableFailureKeepsForceRefreshMarker
+// 强制刷新标记只在成功或不可重试终态时清除；可重试失败必须保留标记，供下一轮继续刷新。
+func TestTokenRefreshService_RefreshWithRetry_AntigravityRetryableFailureKeepsForceRefreshMarker(t *testing.T) {
+	repo := &tokenRefreshAccountRepo{}
+	cfg := &config.Config{
+		TokenRefresh: config.TokenRefreshConfig{
+			MaxRetries:          1,
+			RetryBackoffSeconds: 0,
+		},
+	}
+	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, cfg, nil)
+	account := &Account{
+		ID:       3711,
+		Platform: PlatformAntigravity,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			antigravityForceTokenRefreshExtraKey:       true,
+			antigravityForceTokenRefreshReasonExtraKey: "401_invalid",
+		},
+	}
+	refresher := &tokenRefresherStub{
+		err: errors.New("network error"), // 可重试错误
+	}
+
+	err := service.refreshWithRetryWithRateGate(context.Background(), account, refresher, refresher, time.Hour, nil)
+	require.Error(t, err)
+	require.Equal(t, 0, repo.updateExtraCalls, "retryable failure must not clear the force-refresh marker")
+	require.Equal(t, 0, repo.setErrorCalls)
+	require.Equal(t, true, account.Extra[antigravityForceTokenRefreshExtraKey])
+	require.Equal(t, "401_invalid", account.Extra[antigravityForceTokenRefreshReasonExtraKey])
+}
+
 // TestTokenRefreshService_RefreshWithRetry_AntigravityNonRetryableError 测试 Antigravity 不可重试错误
 func TestTokenRefreshService_RefreshWithRetry_AntigravityNonRetryableError(t *testing.T) {
 	repo := &tokenRefreshAccountRepo{}
@@ -640,8 +807,7 @@ func TestIsNonRetryableRefreshError(t *testing.T) {
 	}
 }
 
-// ========== Path A (refreshAPI) 测试用例 ==========
-
+// ========== Path A (refreshAPI) 测试用例 ===
 // mockTokenCacheForRefreshAPI 用于 Path A 测试的 GeminiTokenCache mock
 type mockTokenCacheForRefreshAPI struct {
 	lockResult   bool

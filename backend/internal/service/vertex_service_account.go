@@ -34,6 +34,7 @@ var (
 	vertexLocationPattern                = regexp.MustCompile(`^[a-z0-9-]+$`)
 	vertexAnthropicDatedModelIDPattern   = regexp.MustCompile(`^(.+)-([0-9]{8})$`)
 	vertexAnthropicAlreadyDatedIDPattern = regexp.MustCompile(`^.+@[0-9]{8}$`)
+	vertexServiceAccountTokenURL         = vertexDefaultTokenURL
 )
 
 type vertexServiceAccountKey struct {
@@ -128,7 +129,7 @@ func parseVertexServiceAccountJSON(raw []byte) (*vertexServiceAccountKey, error)
 		return nil, errors.New("service account json missing project_id")
 	}
 	// Always use the well-known Google token endpoint to prevent SSRF via crafted token_uri.
-	key.TokenURI = vertexDefaultTokenURL
+	key.TokenURI = vertexServiceAccountTokenURL
 	return &key, nil
 }
 
@@ -215,6 +216,10 @@ func newVertexServiceAccountHTTPClient(proxyURL string) (*http.Client, error) {
 }
 
 func exchangeVertexServiceAccountToken(ctx context.Context, key *vertexServiceAccountKey, proxyURL string) (string, time.Duration, error) {
+	return exchangeVertexServiceAccountTokenWithClientFactory(ctx, key, proxyURL, newVertexServiceAccountHTTPClient)
+}
+
+func exchangeVertexServiceAccountTokenWithClientFactory(ctx context.Context, key *vertexServiceAccountKey, proxyURL string, newClient func(string) (*http.Client, error)) (string, time.Duration, error) {
 	now := time.Now()
 	claims := jwt.MapClaims{
 		"iss":   key.ClientEmail,
@@ -246,7 +251,7 @@ func exchangeVertexServiceAccountToken(ctx context.Context, key *vertexServiceAc
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client, err := newVertexServiceAccountHTTPClient(proxyURL)
+	client, err := newClient(proxyURL)
 	if err != nil {
 		return "", 0, fmt.Errorf("configure service account token proxy: %w", err)
 	}
@@ -267,7 +272,7 @@ func exchangeVertexServiceAccountToken(ctx context.Context, key *vertexServiceAc
 		if msg == "" {
 			msg = string(bytes.TrimSpace(body))
 		}
-		return "", 0, fmt.Errorf("service account token request returned %d: %s", resp.StatusCode, msg)
+		return "", 0, &vertexTokenRequestError{StatusCode: resp.StatusCode, Code: strings.TrimSpace(parsed.Error), Description: strings.TrimSpace(parsed.ErrorDesc), Message: msg}
 	}
 	if strings.TrimSpace(parsed.AccessToken) == "" {
 		return "", 0, errors.New("service account token response missing access_token")
@@ -280,6 +285,23 @@ func exchangeVertexServiceAccountToken(ctx context.Context, key *vertexServiceAc
 		ttl -= vertexServiceAccountCacheSkew
 	}
 	return parsed.AccessToken, ttl, nil
+}
+
+// vertexTokenRequestError retains structured token-endpoint failure details for exact classification.
+type vertexTokenRequestError struct {
+	StatusCode                 int
+	Code, Description, Message string
+}
+
+func (e *vertexTokenRequestError) Error() string {
+	return fmt.Sprintf("service account token request returned %d: %s", e.StatusCode, e.Message)
+}
+func vertexServiceAccountNotFoundError(err error) (*vertexTokenRequestError, bool) {
+	var tokenErr *vertexTokenRequestError
+	if !errors.As(err, &tokenErr) || tokenErr.StatusCode != http.StatusBadRequest || tokenErr.Code != "invalid_grant" || !strings.Contains(strings.ToLower(tokenErr.Description), "account not found") {
+		return nil, false
+	}
+	return tokenErr, true
 }
 
 func buildVertexGeminiURL(projectID, location, model, action string, stream bool) (string, error) {

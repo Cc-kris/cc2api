@@ -66,7 +66,9 @@ type schedulerTestConcurrencyCache struct {
 	skipDefaultLoad bool
 }
 
-func TestOpenAIAccountSchedulerRejectsImageRequestMappedToText(t *testing.T) {
+func TestOpenAIAccountSchedulerAcceptsImageRequestWithArbitraryMappedModel(t *testing.T) {
+	// images 端点不再按模型名过滤：映射到文本模型名的图片请求也应被调度到该账号，
+	// 模型是否可用由上游判定，网关不再预先拒绝。
 	scheduler := &defaultOpenAIAccountScheduler{}
 	account := &Account{
 		ID:       75,
@@ -76,16 +78,16 @@ func TestOpenAIAccountSchedulerRejectsImageRequestMappedToText(t *testing.T) {
 			"model_mapping": map[string]any{"gpt-*": "gpt-5.5"},
 		},
 	}
-	require.False(t, scheduler.isAccountRequestCompatible(context.Background(), account, OpenAIAccountScheduleRequest{
+	require.True(t, scheduler.isAccountRequestCompatible(context.Background(), account, OpenAIAccountScheduleRequest{
 		RequestedModel:          "gpt-image-2",
 		RequiredImageCapability: OpenAIImagesCapabilityNative,
 	}))
 
 	account.Credentials = map[string]any{
-		"model_mapping": map[string]any{"gpt-image-2": "gpt-image-2"},
+		"model_mapping": map[string]any{"NovelAI-V4.5": "无限制-NovelAI-V4.5"},
 	}
 	require.True(t, scheduler.isAccountRequestCompatible(context.Background(), account, OpenAIAccountScheduleRequest{
-		RequestedModel:          "gpt-image-2",
+		RequestedModel:          "NovelAI-V4.5",
 		RequiredImageCapability: OpenAIImagesCapabilityNative,
 	}))
 }
@@ -140,6 +142,30 @@ func (c schedulerTestConcurrencyCache) GetAccountWaitingCount(ctx context.Contex
 type schedulerTestGatewayCache struct {
 	sessionBindings map[string]int64
 	deletedSessions map[string]int
+}
+
+// schedulerClaimRaceCache simulates another request winning the Redis SET NX
+// between this scheduler's initial sticky lookup and its first binding claim.
+type schedulerClaimRaceCache struct {
+	schedulerTestGatewayCache
+	firstLookup    bool
+	winningAccount int64
+}
+
+func (c *schedulerClaimRaceCache) GetSessionAccountID(ctx context.Context, groupID int64, sessionHash string) (int64, error) {
+	if !c.firstLookup {
+		c.firstLookup = true
+		return 0, errors.New("not found")
+	}
+	return c.schedulerTestGatewayCache.GetSessionAccountID(ctx, groupID, sessionHash)
+}
+
+func (c *schedulerClaimRaceCache) ClaimSessionAccountID(_ context.Context, _ int64, sessionHash string, _ int64, _ time.Duration) (int64, bool, error) {
+	if c.sessionBindings == nil {
+		c.sessionBindings = make(map[string]int64)
+	}
+	c.sessionBindings[sessionHash] = c.winningAccount
+	return c.winningAccount, false, nil
 }
 
 func (c *schedulerTestGatewayCache) GetSessionAccountID(ctx context.Context, groupID int64, sessionHash string) (int64, error) {
@@ -210,8 +236,14 @@ func (s *openAIAdvancedSchedulerSettingRepoStub) Set(context.Context, string, st
 	panic("unexpected call to Set")
 }
 
-func (s *openAIAdvancedSchedulerSettingRepoStub) GetMultiple(context.Context, []string) (map[string]string, error) {
-	panic("unexpected call to GetMultiple")
+func (s *openAIAdvancedSchedulerSettingRepoStub) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	result := map[string]string{}
+	for _, key := range keys {
+		if value, ok := s.values[key]; ok {
+			result[key] = value
+		}
+	}
+	return result, nil
 }
 
 func (s *openAIAdvancedSchedulerSettingRepoStub) SetMultiple(context.Context, map[string]string) error {
@@ -699,6 +731,36 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionSticky(t *testin
 	require.Equal(t, account.ID, selection.Account.ID)
 	require.Equal(t, openAIAccountScheduleLayerSessionSticky, decision.Layer)
 	require.True(t, decision.StickySessionHit)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+}
+
+func TestOpenAIGatewayService_SelectAccountWithScheduler_FirstBindingRaceUsesWinner(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(10010)
+	accounts := []Account{
+		{ID: 52001, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0},
+		{ID: 52002, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 10},
+	}
+	cache := &schedulerClaimRaceCache{winningAccount: 52002}
+	cfg := &config.Config{}
+	cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
+		cache:              cache,
+		cfg:                cfg,
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
+	}
+
+	selection, decision, err := svc.SelectAccountWithScheduler(ctx, &groupID, "", "concurrent-first-bind", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, int64(52002), selection.Account.ID, "a losing concurrent selector must use the already-bound account")
+	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
+	require.Equal(t, int64(52002), cache.sessionBindings["openai:concurrent-first-bind"])
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}

@@ -472,15 +472,23 @@ func isOpenAIImageGenerationModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-image-") || isGrokImageGenerationModel(model)
 }
 
+func isGrokImageGenerationModel(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return model == "grok-imagine" || model == "grok-imagine-edit" || strings.HasPrefix(model, "grok-imagine-image")
+}
+
+// validateOpenAIImagesModel only rejects an empty model name.
+//
+// Earlier versions required a gpt-image-*/grok-imagine prefix here, which made
+// the images endpoint unusable for self-hosted/relay upstreams whose image
+// models carry arbitrary names (e.g. "无限制-NovelAI-V4.5"). The name is passed
+// upstream verbatim, so whether it exists is the upstream's call; the gateway no
+// longer filters by model name.
 func validateOpenAIImagesModel(model string) error {
-	model = strings.TrimSpace(model)
-	if isOpenAIImageGenerationModel(model) {
-		return nil
+	if strings.TrimSpace(model) == "" {
+		return fmt.Errorf("images endpoint requires a model")
 	}
-	if model == "" {
-		return fmt.Errorf("images endpoint requires an image model")
-	}
-	return fmt.Errorf("images endpoint requires an image model, got %q", model)
+	return nil
 }
 
 func normalizeOpenAIImagesEndpointPath(path string) string {
@@ -557,6 +565,7 @@ func (s *OpenAIGatewayService) ForwardImages(
 	parsed *OpenAIImagesRequest,
 	channelMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
@@ -644,6 +653,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			Kind:               "request_error",
 			Message:            safeErr,
 		})
+		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+			return nil, foErr
+		}
 		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 	}
 	if resp.StatusCode >= 400 {
@@ -652,7 +664,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
-		if s.shouldFailoverOpenAIUpstreamResponse(resp.StatusCode, upstreamMsg, respBody) {
+		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				Platform:           account.Platform,
 				AccountID:          account.ID,
@@ -675,7 +687,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	defer func() { _ = resp.Body.Close() }()
 
 	var usage OpenAIUsage
-	imageCount := parsed.N
+	var imageCount int
 	var firstTokenMs *int
 	if parsed.Stream && isEventStreamResponse(resp.Header) {
 		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime)
@@ -690,6 +702,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 					ResponseHeaders:  resp.Header.Clone(),
 					Duration:         time.Since(startTime),
 					FirstTokenMs:     ttft,
+					ImageEndpoint:    true,
 					ImageCount:       streamCount,
 					ImageSize:        parsed.SizeTier,
 					ImageInputSize:   parsed.Size,
@@ -699,7 +712,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			return nil, err
 		}
 		usage = streamUsage
-		imageCount = streamCount
+		// 流式解析不到张数时：开关开启按 1 张兜底，未开启保持 0 张（上游 aa1a1b11c）。
+		imageCount = resolveBillableImageCount(streamCount, 0, imageCountBillingEnabled(getAPIKeyFromContext(c)))
 		imageOutputSizes := streamSizes
 		firstTokenMs = ttft
 		return &OpenAIForwardResult{
@@ -711,6 +725,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			ResponseHeaders:  resp.Header.Clone(),
 			Duration:         time.Since(startTime),
 			FirstTokenMs:     firstTokenMs,
+			ImageEndpoint:    true,
 			ImageCount:       imageCount,
 			ImageSize:        parsed.SizeTier,
 			ImageInputSize:   parsed.Size,
@@ -734,6 +749,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 				Stream:           parsed.Stream,
 				ResponseHeaders:  resp.Header.Clone(),
 				Duration:         time.Since(startTime),
+				ImageEndpoint:    true,
 				ImageCount:       nonStreamCount,
 				ImageSize:        parsed.SizeTier,
 				ImageInputSize:   parsed.Size,
@@ -741,9 +757,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			}, err
 		}
 		usage = nonStreamUsage
-		if nonStreamCount > 0 {
-			imageCount = nonStreamCount
-		}
+		// 解析不到张数时：开关开启按 1 张兜底，未开启回退请求 n（原口径）。
+		imageCount = resolveBillableImageCount(nonStreamCount, parsed.N, imageCountBillingEnabled(getAPIKeyFromContext(c)))
 		return &OpenAIForwardResult{
 			RequestID:        resp.Header.Get("x-request-id"),
 			Usage:            usage,
@@ -753,6 +768,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			ResponseHeaders:  resp.Header.Clone(),
 			Duration:         time.Since(startTime),
 			FirstTokenMs:     firstTokenMs,
+			ImageEndpoint:    true,
 			ImageCount:       imageCount,
 			ImageSize:        parsed.SizeTier,
 			ImageInputSize:   parsed.Size,
@@ -1199,10 +1215,29 @@ func (s *OpenAIGatewayService) downloadCodexImageResponseURL(
 	if len(imageBytes) > openAIImageMaxDownloadBytes {
 		return nil, fmt.Errorf("image download exceeds %d bytes", openAIImageMaxDownloadBytes)
 	}
-	if contentType := http.DetectContentType(imageBytes); !strings.HasPrefix(contentType, "image/") {
-		return nil, fmt.Errorf("image download returned %s", contentType)
+	// 只信字节嗅探结果，不看响应头的 Content-Type；且只接受 png/jpeg/webp/gif。
+	if !isAllowedCodexImageContent(imageBytes) {
+		return nil, fmt.Errorf("image download returned disallowed content %s", http.DetectContentType(imageBytes))
 	}
 	return imageBytes, nil
+}
+
+// codexImageAllowedContentTypes 是 Codex 生图下载允许的图片格式，以字节嗅探结果为准。
+var codexImageAllowedContentTypes = map[string]struct{}{
+	"image/png":  {},
+	"image/jpeg": {},
+	"image/webp": {},
+	"image/gif":  {},
+}
+
+// isAllowedCodexImageContent 报告 data 的前 512 字节是否嗅探为允许的图片格式。
+func isAllowedCodexImageContent(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	contentType := strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0])
+	_, ok := codexImageAllowedContentTypes[contentType]
+	return ok
 }
 
 func newCodexImageDownloadHTTPClient() *http.Client {

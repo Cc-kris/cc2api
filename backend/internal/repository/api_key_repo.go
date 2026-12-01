@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -168,6 +169,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 				group.FieldWeeklyLimitUsd,
 				group.FieldMonthlyLimitUsd,
 				group.FieldAllowImageGeneration,
+				group.FieldImageCountBilling,
 				group.FieldImageRateIndependent,
 				group.FieldImageRateMultiplier,
 				group.FieldImagePrice1k,
@@ -175,9 +177,12 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 				group.FieldImagePrice4k,
 				group.FieldVideoRateIndependent,
 				group.FieldVideoRateMultiplier,
+				group.FieldSearchPricePer1k,
+				group.FieldWebSearchPricePerCall,
 				group.FieldVideoPrice480p,
 				group.FieldVideoPrice720p,
 				group.FieldVideoPrice1080p,
+				group.FieldVideoModelPrices,
 				group.FieldClaudeCodeOnly,
 				group.FieldFallbackGroupID,
 				group.FieldFallbackGroupIDOnInvalidRequest,
@@ -188,7 +193,10 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 				group.FieldAllowMessagesDispatch,
 				group.FieldDefaultMappedModel,
 				group.FieldMessagesDispatchModelConfig,
+				group.FieldModelsListConfig,
 				group.FieldRpmLimit,
+				group.FieldFailoverOnAnyError,
+				group.FieldLongContextPricingEnabled,
 			)
 		}).
 		Only(ctx)
@@ -709,6 +717,7 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		WeeklyLimitUSD:                  g.WeeklyLimitUsd,
 		MonthlyLimitUSD:                 g.MonthlyLimitUsd,
 		AllowImageGeneration:            g.AllowImageGeneration,
+		ImageCountBilling:               g.ImageCountBilling,
 		ImageRateIndependent:            g.ImageRateIndependent,
 		ImageRateMultiplier:             g.ImageRateMultiplier,
 		ImagePrice1K:                    g.ImagePrice1k,
@@ -716,9 +725,13 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		ImagePrice4K:                    g.ImagePrice4k,
 		VideoRateIndependent:            g.VideoRateIndependent,
 		VideoRateMultiplier:             g.VideoRateMultiplier,
+		SearchPricePer1K:                g.SearchPricePer1k,
+		WebSearchPricePerCall:           g.WebSearchPricePerCall,
 		VideoPrice480P:                  g.VideoPrice480p,
 		VideoPrice720P:                  g.VideoPrice720p,
 		VideoPrice1080P:                 g.VideoPrice1080p,
+		VideoModelPrices:                g.VideoModelPrices,
+		DuplicateOperationID:            derefString(g.DuplicateOperationID),
 		DefaultValidityDays:             g.DefaultValidityDays,
 		ClaudeCodeOnly:                  g.ClaudeCodeOnly,
 		FallbackGroupID:                 g.FallbackGroupID,
@@ -733,10 +746,40 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		RequirePrivacySet:               g.RequirePrivacySet,
 		DefaultMappedModel:              g.DefaultMappedModel,
 		MessagesDispatchModelConfig:     g.MessagesDispatchModelConfig,
+		ModelsListConfig:                g.ModelsListConfig,
 		RPMLimit:                        g.RpmLimit,
+		LongContextPricingEnabled:       g.LongContextPricingEnabled,
+		ModelPricing:                    decodeGroupModelPricing(g.ModelPricing),
+		FailoverOnAnyError:              g.FailoverOnAnyError,
 		CreatedAt:                       g.CreatedAt,
 		UpdatedAt:                       g.UpdatedAt,
 	}
+}
+
+func groupModelPricingJSON(v map[string]service.GroupModelPricing) map[string]any {
+	if v == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(v))
+	for k, p := range v {
+		out[k] = p
+	}
+	return out
+}
+
+func decodeGroupModelPricing(v map[string]any) map[string]service.GroupModelPricing {
+	if len(v) == 0 {
+		return map[string]service.GroupModelPricing{}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return map[string]service.GroupModelPricing{}
+	}
+	out := map[string]service.GroupModelPricing{}
+	if json.Unmarshal(b, &out) != nil {
+		return map[string]service.GroupModelPricing{}
+	}
+	return out
 }
 
 func derefString(s *string) string {

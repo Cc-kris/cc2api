@@ -900,8 +900,8 @@ func (h *UserHandler) UpdateUserPlatformQuotas(c *gin.Context) {
 		return
 	}
 
-	if len(req.Quotas) > 4 {
-		response.BadRequest(c, "quotas length must be <= 4")
+	if maxPlatforms := len(service.AllowedQuotaPlatforms); len(req.Quotas) > maxPlatforms {
+		response.BadRequest(c, fmt.Sprintf("quotas length must be <= %d", maxPlatforms))
 		return
 	}
 	seen := make(map[string]struct{}, len(req.Quotas))
@@ -944,15 +944,21 @@ func (h *UserHandler) UpdateUserPlatformQuotas(c *gin.Context) {
 		}
 	}
 
+	// 三档全空的输入不落库：user_platform_quotas 只保存至少配置了一档限额的记录，
+	// 不存在的行等价于不限额。未进入 records 的平台由 UpsertForUser 软删，审计里记为 removed。
 	records := make([]service.UserPlatformQuotaRecord, 0, len(req.Quotas))
 	for _, q := range req.Quotas {
-		records = append(records, service.UserPlatformQuotaRecord{
+		rec := service.UserPlatformQuotaRecord{
 			UserID:          userID,
 			Platform:        q.Platform,
 			DailyLimitUSD:   q.DailyLimitUSD,
 			WeeklyLimitUSD:  q.WeeklyLimitUSD,
 			MonthlyLimitUSD: q.MonthlyLimitUSD,
-		})
+		}
+		if !rec.HasAnyLimit() {
+			continue
+		}
+		records = append(records, rec)
 	}
 
 	ctx := c.Request.Context()
@@ -1014,6 +1020,7 @@ func (h *UserHandler) UpdateUserPlatformQuotas(c *gin.Context) {
 	slog.Info("admin.quota_updated",
 		"actor_admin_id", getAdminIDFromContext(c),
 		"target_user_id", userID,
+		"submitted_count", len(req.Quotas),
 		"platform_count", len(records),
 		"before_snapshot_available", beforeErr == nil,
 		"changes", changes)
@@ -1025,7 +1032,7 @@ func (h *UserHandler) UpdateUserPlatformQuotas(c *gin.Context) {
 	if h.billingCache != nil {
 		for _, p := range service.AllowedQuotaPlatforms {
 			if err := h.billingCache.DeleteUserPlatformQuotaCache(ctx, userID, p); err != nil {
-				slog.Warn("quota cache invalidation failed", "user_id", userID, "platform", p, "err", err)
+				slog.Error("ALERT: quota cache invalidation failed after UpsertForUser; existing quota cache may remain active until expiry; retry invalidation", "user_id", userID, "platform", p, "err", err)
 			}
 		}
 	}
@@ -1109,7 +1116,7 @@ func (h *UserHandler) ResetUserPlatformQuotaWindow(c *gin.Context) {
 
 	if h.billingCache != nil {
 		if err := h.billingCache.DeleteUserPlatformQuotaCache(ctx, userID, req.Platform); err != nil {
-			slog.Warn("quota cache invalidation failed", "user_id", userID, "platform", req.Platform, "err", err)
+			slog.Error("ALERT: quota cache invalidation failed after ResetExpiredWindow; existing quota cache may remain active until expiry; retry invalidation", "user_id", userID, "platform", req.Platform, "err", err)
 		}
 	}
 

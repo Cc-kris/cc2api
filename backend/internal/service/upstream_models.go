@@ -3,18 +3,19 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
-
-const upstreamModelsBodyLimit int64 = 8 << 20
 
 // UpstreamModelSyncErrorKind classifies model sync failures for safe HTTP mapping.
 type UpstreamModelSyncErrorKind string
@@ -26,23 +27,24 @@ const (
 	UpstreamModelSyncErrorUnsupported UpstreamModelSyncErrorKind = "unsupported"
 	// UpstreamModelSyncErrorUpstream means the configured upstream failed or returned an unusable response.
 	UpstreamModelSyncErrorUpstream UpstreamModelSyncErrorKind = "upstream"
+	UpstreamModelSyncErrorInternal UpstreamModelSyncErrorKind = "internal"
 )
 
 // UpstreamModelSyncError keeps internal failure details wrapped while exposing a safe client message.
 type UpstreamModelSyncError struct {
-	Kind    UpstreamModelSyncErrorKind
-	Message string
-	Err     error
+	Kind       UpstreamModelSyncErrorKind
+	Message    string
+	Err        error
+	StatusCode int
 }
 
 func (e *UpstreamModelSyncError) Error() string {
 	if e == nil {
 		return ""
 	}
-	if e.Err == nil {
-		return e.Message
-	}
-	return e.Message + ": " + e.Err.Error()
+	// Transport and parser errors may contain request URLs or reflected data.
+	// Keep the cause available to errors.Is/As, not to logs or clients.
+	return e.SafeMessage()
 }
 
 func (e *UpstreamModelSyncError) Unwrap() error {
@@ -72,63 +74,133 @@ func newUpstreamModelSyncUpstreamError(message string, err error) error {
 	return &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, Message: message, Err: err}
 }
 
-// FetchUpstreamSupportedModels fetches the live model list from the account's upstream API format.
+// UpstreamModelCatalog preserves the existing models DTO with Grok-only provenance.
+type UpstreamModelCatalog struct {
+	Models               []string                   `json:"models"`
+	DiscoverySource      string                     `json:"discovery_source,omitempty"`
+	Warnings             []UpstreamModelSyncWarning `json:"warnings,omitempty"`
+	GrokModelDiagnostics *GrokModelDiagnostics      `json:"grok_model_diagnostics,omitempty"`
+}
+
+type UpstreamModelSyncWarning struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// FetchUpstreamSupportedModels is the read-only preview; it never writes a catalog.
 func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, account *Account) ([]string, error) {
-	if s == nil {
-		return nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
-	}
-	if account == nil {
-		return nil, newUpstreamModelSyncConfigError("Account is required", nil)
-	}
+	models, _, err := s.fetchUpstreamModelList(ctx, account)
+	return models, err
+}
 
-	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
-		return s.fetchAntigravityOAuthUpstreamModels(ctx, account)
+// SyncUpstreamModelCatalog reuses preview's request/parser and records genuine
+// observations for saved Grok accounts only. A fallback never attests to listing.
+func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
+	started := time.Now().UTC()
+	models, req, err := s.fetchUpstreamModelList(ctx, account)
+	catalog := &UpstreamModelCatalog{Models: models}
+	if s == nil || account == nil || !account.IsGrok() {
+		if err != nil {
+			return nil, err
+		}
+		return catalog, nil
 	}
-
-	if s.httpUpstream == nil {
-		return nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
+	if err == nil {
+		catalog.DiscoverySource = "upstream"
 	}
-
-	req, err := s.buildUpstreamModelsRequest(ctx, account)
+	observation := buildGrokCatalogObservation(account, req, started, models, err)
+	var syncErr *UpstreamModelSyncError
+	if err != nil && errors.As(err, &syncErr) && (syncErr.StatusCode == http.StatusNotFound || syncErr.StatusCode == http.StatusMethodNotAllowed) {
+		if configured := grokConfiguredCatalogModels(account); len(configured) != 0 {
+			observation.Attempt.Status = grokCatalogStatusConfiguredFallback
+			catalog.Models, catalog.DiscoverySource = configured, "configured_fallback"
+			catalog.Warnings = []UpstreamModelSyncWarning{{Code: "grok_model_catalog_configured_fallback", Message: "Upstream model listing is unavailable; these are configured model IDs, not an upstream observation."}}
+			err = nil
+		}
+	}
+	if account.ID > 0 {
+		if _, saveErr := PersistGrokCatalogObservation(ctx, s.accountRepo, account.ID, observation); saveErr != nil {
+			if err == nil {
+				return nil, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorInternal, Message: "Failed to save upstream model catalog", Err: saveErr}
+			}
+			slog.Warn("grok_model_catalog_attempt_not_saved", "account_id", account.ID)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
+	return catalog, nil
+}
 
-	proxyURL := upstreamModelsProxyURL(account)
-	resp, err := s.doUpstreamModelsRequest(req, proxyURL, account)
+func grokConfiguredCatalogModels(account *Account) []string {
+	// Do not turn built-in mapping defaults into configured fallback models.
+	mapping, _ := account.Credentials["model_mapping"].(map[string]any)
+	opts := xai.RuntimeModelMappingOptions()
+	models := make([]string, 0, len(mapping))
+	for _, raw := range mapping {
+		id, ok := raw.(string)
+		if !ok || strings.Contains(id, "*") {
+			continue
+		}
+		id = xai.ResolveGrokTextResponsesModelID(id, opts.DefaultText)
+		if grokCatalogSafeID(account, id) {
+			models = append(models, id)
+		}
+	}
+	return dedupeAndSortModelIDs(models)
+}
+
+func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account *Account) ([]string, *http.Request, error) {
+	if s == nil {
+		return nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
+	}
+	if account == nil {
+		return nil, nil, newUpstreamModelSyncConfigError("Account is required", nil)
+	}
+	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
+		models, err := s.fetchAntigravityOAuthUpstreamModels(ctx, account)
+		return models, nil, err
+	}
+	if s.httpUpstream == nil {
+		return nil, nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
+	}
+	req, err := s.buildUpstreamModelsRequest(ctx, account)
 	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
+		return nil, nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, upstreamModelsBodyLimit+1))
+	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
 	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
+		return nil, req, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
-	if int64(len(body)) > upstreamModelsBodyLimit {
-		return nil, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes", upstreamModelsBodyLimit))
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices ||
+		(account.IsGrok() && resp.StatusCode != http.StatusOK) {
+		return nil, req, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, Message: fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode), StatusCode: resp.StatusCode}
 	}
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, newUpstreamModelSyncUpstreamError(
-			fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode),
-			fmt.Errorf("upstream model list returned HTTP %d", resp.StatusCode),
-		)
+	bodyLimit := resolveModelsListReadLimit(s.cfg)
+	body, err := readUpstreamResponseBodyLimited(resp.Body, bodyLimit)
+	if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+		return nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes: %w", bodyLimit, err))
 	}
-
-	extractModels := extractUpstreamModelIDs
+	if err != nil {
+		return nil, req, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
+	}
+	extract := extractUpstreamModelIDs
 	if account.IsGrok() {
-		extractModels = extractGrokUpstreamModelIDs
+		extract = extractGrokUpstreamModelIDs
 	}
-	models, err := extractModels(body)
-	if err != nil {
-		return nil, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
+	models, err := extract(body)
+	if err != nil && !errors.Is(err, errGrokCatalogEmpty) {
+		return nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
+	}
+	if account.IsGrok() {
+		// Even a successful upstream can reflect the actual request's credentials.
+		models = filteredGrokCatalogIDs(account, models, strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
 	}
 	if len(models) == 0 {
-		return nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
+		return nil, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", errGrokCatalogEmpty)
 	}
-
-	return models, nil
+	return models, req, nil
 }
 
 func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
@@ -155,26 +227,24 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 		return nil, newUpstreamModelSyncConfigError("Account is required", nil)
 	}
 
-	var (
-		authToken         string
-		normalizedBaseURL string
-		isOAuth           = account.IsGrokOAuth()
-	)
+	switch account.Type {
+	case AccountTypeAPIKey, AccountTypeOAuth:
+	default:
+		return nil, newUpstreamModelSyncUnsupportedError("Unsupported Grok account type for upstream model sync", nil)
+	}
+	// Reject invalid destinations before invoking the manual token provider,
+	// which may need to refresh an existing authorized credential.
+	modelsURL, err := s.grokModelDiagnosticsModelsURL(ctx, account)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
+	}
+	var authToken string
 	switch account.Type {
 	case AccountTypeAPIKey:
 		authToken = strings.TrimSpace(account.GetCredential("api_key"))
 		if authToken == "" {
 			return nil, newUpstreamModelSyncConfigError("No Grok API key is available", nil)
 		}
-		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
-		if baseURL == "" {
-			baseURL = "https://api.x.ai"
-		}
-		validatedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
-		if err != nil {
-			return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
-		}
-		normalizedBaseURL = validatedBaseURL
 	case AccountTypeOAuth:
 		if s.grokTokenProvider == nil {
 			return nil, newUpstreamModelSyncConfigError("Grok token provider is not configured", nil)
@@ -187,37 +257,40 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 		if authToken == "" {
 			return nil, newUpstreamModelSyncConfigError("No Grok access token is available", nil)
 		}
-		validator, err := grokBaseURLValidator(account, s.cfg)
-		if err != nil {
-			return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
-		}
-		validatedBaseURL, err := validator(account.GetGrokBaseURL())
-		if err != nil {
-			return nil, newUpstreamModelSyncConfigError("Invalid Grok base URL", err)
-		}
-		normalizedBaseURL = validatedBaseURL
-	default:
-		return nil, newUpstreamModelSyncUnsupportedError(fmt.Sprintf("Unsupported Grok account type for upstream model sync: %s", account.Type), nil)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildOpenAIModelsURL(normalizedBaseURL), nil)
+	return newGrokCatalogModelsRequest(ctx, account, modelsURL, authToken)
+}
+
+// newGrokCatalogModelsRequest builds the Grok catalog GET from a destination
+// that already passed validation. The manual sync and the background refresh
+// share it so header and transport rules stay identical.
+func newGrokCatalogModelsRequest(ctx context.Context, account *Account, modelsURL, authToken string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(ctx), http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid Grok model list URL", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
-	if isOAuth {
-		applyGrokCLIHeaders(req.Header)
-		if isGrokCLIProxyTarget(req.URL.String()) {
-			if userID := strings.TrimSpace(account.GetCredential("sub")); userID != "" {
-				req.Header.Set("X-UserID", userID)
-			}
-			if email := strings.TrimSpace(account.GetCredential("email")); email != "" {
-				req.Header.Set("X-Email", email)
-			}
+	account.ApplyHeaderOverrides(req.Header)
+	trustedCLI := account.IsGrokOAuth() && isGrokCLIProxyTarget(modelsURL)
+	for key := range req.Header {
+		name := strings.ToLower(key)
+		if strings.HasPrefix(name, "x-grok-client-") || name == "x-xai-token-auth" ||
+			name == "x-authenticateresponse" || name == "x-userid" || name == "x-email" ||
+			(trustedCLI && name == "user-agent") {
+			delete(req.Header, key)
 		}
 	}
-	account.ApplyHeaderOverrides(req.Header)
+	if trustedCLI {
+		applyGrokCLIHeaders(req.Header)
+		if userID := strings.TrimSpace(account.GetCredential("sub")); userID != "" {
+			req.Header.Set("X-UserID", userID)
+		}
+		if email := strings.TrimSpace(account.GetCredential("email")); email != "" {
+			req.Header.Set("X-Email", email)
+		}
+	}
 	return req, nil
 }
 
@@ -274,7 +347,7 @@ func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Con
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid Anthropic model list URL", err)
 	}
-	for key, value := range claude.DefaultHeaders {
+	for key, value := range claude.DefaultHeaders() {
 		req.Header.Set(key, value)
 	}
 	req.Header.Set("Accept", "application/json")
@@ -314,7 +387,7 @@ func (s *AccountTestService) buildAntigravityAPIKeyModelsRequest(ctx context.Con
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid Antigravity model list URL", err)
 	}
-	for key, value := range claude.DefaultHeaders {
+	for key, value := range claude.DefaultHeaders() {
 		req.Header.Set(key, value)
 	}
 	req.Header.Set("Accept", "application/json")
@@ -419,7 +492,7 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Failed to configure Antigravity client", err)
 	}
-	modelsResp, _, err := client.FetchAvailableModels(ctx, accessToken, strings.TrimSpace(account.GetCredential("project_id")))
+	modelsResp, _, err := client.FetchAvailableModelsWithLimit(ctx, accessToken, strings.TrimSpace(account.GetCredential("project_id")), resolveModelsListReadLimit(s.cfg))
 	if err != nil {
 		return nil, newUpstreamModelSyncUpstreamError("Failed to fetch Antigravity available models", err)
 	}
@@ -435,10 +508,17 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 }
 
 func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	if s.tlsFPProfileService == nil {
-		return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
+	return doUpstreamModelsTransport(s.httpUpstream, s.tlsFPProfileService, req, proxyURL, account)
+}
+
+// doUpstreamModelsTransport is the single /models transport for manual sync and
+// the background Grok catalog refresh. It resolves the account TLS profile when
+// a profile service is wired, and uses the account concurrency as the slot count.
+func doUpstreamModelsTransport(upstream HTTPUpstream, profiles *TLSFingerprintProfileService, req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if profiles == nil {
+		return upstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
 	}
-	return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	return upstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, profiles.ResolveTLSProfile(account))
 }
 
 func upstreamModelsProxyURL(account *Account) string {
@@ -488,6 +568,7 @@ type upstreamModelEntry struct {
 	ModelIDSnake string          `json:"model_id"`
 	Name         string          `json:"name"`
 	Meta         json.RawMessage `json:"_meta"`
+	Slug         string          `json:"slug"`
 }
 
 type upstreamModelEntryMetadata struct {
@@ -503,7 +584,7 @@ func extractUpstreamModelIDs(body []byte) ([]string, error) {
 }
 
 func extractGrokUpstreamModelIDs(body []byte) ([]string, error) {
-	return extractUpstreamModelIDsWithSelector(body, grokUpstreamModelEntryID)
+	return parseGrokCatalogModelIDs(body)
 }
 
 func extractUpstreamModelIDsWithSelector(body []byte, selectID func(upstreamModelEntry) string) ([]string, error) {
@@ -552,7 +633,7 @@ func grokUpstreamModelEntryID(entry upstreamModelEntry) string {
 			candidates = append(candidates, meta.Model, meta.ModelID, meta.ModelIDSnake, meta.ID, meta.Name)
 		}
 	}
-	candidates = append(candidates, entry.Name)
+	candidates = append(candidates, entry.Slug, entry.Name)
 	for _, candidate := range candidates {
 		if modelID := strings.TrimSpace(candidate); modelID != "" {
 			return strings.TrimPrefix(modelID, "models/")

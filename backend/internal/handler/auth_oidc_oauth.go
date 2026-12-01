@@ -726,7 +726,7 @@ func oidcExchangeCode(
 	redirectURI string,
 	codeVerifier string,
 ) (*oidcTokenResponse, error) {
-	client := req.C().SetTimeout(30 * time.Second)
+	client := oidcRequestClient(ctx)
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
@@ -839,7 +839,7 @@ func oidcFetchUserInfo(
 		return nil, errors.New("missing access_token for userinfo request")
 	}
 
-	client := req.C().SetTimeout(30 * time.Second)
+	client := oidcRequestClient(ctx)
 	authorization, err := buildBearerAuthorization(token.TokenType, token.AccessToken)
 	if err != nil {
 		return nil, fmt.Errorf("invalid token for userinfo request: %w", err)
@@ -1022,13 +1022,25 @@ func oidcAllowedSigningAlgs(raw string) []string {
 	return out
 }
 
+// oidcHTTPRoundTripperKey carries an optional RoundTripper for OIDC outbound calls.
+// Production code never sets it, so requests use the default req client.
+type oidcHTTPRoundTripperKey struct{}
+
+// oidcRequestClient returns a req client with the OIDC timeout and any RoundTripper carried by ctx.
+func oidcRequestClient(ctx context.Context) *req.Client {
+	client := req.C().SetTimeout(30 * time.Second)
+	if rt, ok := ctx.Value(oidcHTTPRoundTripperKey{}).(http.RoundTripper); ok && rt != nil {
+		client.GetClient().Transport = rt
+	}
+	return client
+}
+
 func oidcFetchJWKSet(ctx context.Context, jwksURL string) (*oidcJWKSet, error) {
 	jwksURL = strings.TrimSpace(jwksURL)
 	if jwksURL == "" {
 		return nil, errors.New("missing jwks_url")
 	}
-	resp, err := req.C().
-		SetTimeout(30*time.Second).
+	resp, err := oidcRequestClient(ctx).
 		R().
 		SetContext(ctx).
 		SetHeader("Accept", "application/json").
@@ -1131,10 +1143,20 @@ func (k oidcJWK) publicKey() (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decode ec y: %w", err)
 		}
-		if !curve.IsOnCurve(x, y) {
+		// ParseUncompressedPublicKey rejects points that are not on the curve.
+		size := (curve.Params().BitSize + 7) / 8
+		if x.Sign() < 0 || y.Sign() < 0 || x.BitLen() > size*8 || y.BitLen() > size*8 {
 			return nil, errors.New("ec point is not on curve")
 		}
-		return &ecdsa.PublicKey{Curve: curve, X: x, Y: y}, nil
+		point := make([]byte, 1+2*size)
+		point[0] = 4
+		x.FillBytes(point[1 : 1+size])
+		y.FillBytes(point[1+size:])
+		pub, err := ecdsa.ParseUncompressedPublicKey(curve, point)
+		if err != nil {
+			return nil, errors.New("ec point is not on curve")
+		}
+		return pub, nil
 	default:
 		return nil, fmt.Errorf("unsupported jwk kty: %s", k.Kty)
 	}

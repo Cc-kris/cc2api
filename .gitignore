@@ -116,6 +116,8 @@ backend/.installed
 # 其他
 # ===================
 tests
+!deploy/tests/
+!deploy/tests/**
 CLAUDE.md
 .claude
 scripts
@@ -140,6 +142,10 @@ docs/*
 frontend/coverage/
 frontend/playwright-report/
 frontend/test-results/
+# Isolated V03 acceptance: bootstrap secrets, screenshots, downloads and traces.
+/.e2e-runtime/
+/frontend/e2e/v042-ui/test-results/
+/frontend/e2e/v042-ui/shots/
 aicodex
 output/
 
@@ -153,3 +159,12 @@ output/
 !docs/sub2api-image-bridge-scenario-comparison-20260619.md
 !docs/sub2api-model-square-technical-design-20260722.md
 !docs/sub2api-finance-loss-report-remediation-plan-20260723.md
+
+# V06 发布证据： docs/* 忽略整个 docs 树，只放行 V06 证据目录（见 V06_STAGING_MANIFEST.tsv）
+!docs/upstream-sync/
+!docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/
+docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/*.md
+!docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/tasks.md
+!docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/acceptance.md
+!docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/scope-removals-2026-12-01.md
+!docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/evidence/

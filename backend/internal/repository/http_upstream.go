@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -20,11 +21,14 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
+	"golang.org/x/net/http2"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
@@ -57,9 +61,17 @@ const (
 	defaultOpenAIHTTP2FallbackErrorThreshold = 2
 	defaultOpenAIHTTP2FallbackWindow         = 60 * time.Second
 	defaultOpenAIHTTP2FallbackTTL            = 10 * time.Minute
-	grokCLIProxyHost                         = "cli-chat-proxy.grok.com"
+	grokCLIProxyHost                         = xai.CLIProxyHost
 	grokOfficialAPIHost                      = "api.x.ai"
 	grokFallbackBodyLimit                    = 64 << 10
+
+	// OpenAI HTTP/2 连接健康探测：Codex 上游改走 HTTP/2 后，池化连接被代理/NAT
+	// 静默掐断会成为“死连接”（两端都以为存活），请求落上去会挂到 TCP 重传超时
+	// （分钟级）。Go 的 http2.Transport 默认 ReadIdleTimeout=0（不发健康 PING），
+	// 无法检测。启用主动 PING 探测：连接空闲 ReadIdleTimeout 后发 PING，PingTimeout
+	// 内无响应即判定死连接并关闭，从源头避免请求挂在死连接上。
+	openAIHTTP2ReadIdleTimeout = 15 * time.Second
+	openAIHTTP2PingTimeout     = 15 * time.Second
 )
 
 const (
@@ -125,9 +137,10 @@ type openAIHTTP2FallbackState struct {
 // 7. 代理变更时清空旧连接池，避免复用错误代理
 // 8. 账号并发数与连接池上限对应（账号隔离策略下）
 type httpUpstreamService struct {
-	cfg     *config.Config                  // 全局配置
-	mu      sync.RWMutex                    // 保护 clients map 的读写锁
-	clients map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
+	cfg               *config.Config                  // 全局配置
+	mu                sync.RWMutex                    // 保护 clients map 的读写锁
+	clients           map[string]*upstreamClientEntry // 客户端缓存池，key 由隔离策略决定
+	directDialContext func(context.Context, string, string) (net.Conn, error)
 	// OpenAI 走 HTTP/HTTPS 代理时的 H2->H1 回退状态（key=标准化 proxyKey）
 	openAIHTTP2Fallbacks sync.Map
 }
@@ -141,9 +154,16 @@ type httpUpstreamService struct {
 // 返回:
 //   - service.HTTPUpstream 接口实现
 func NewHTTPUpstream(cfg *config.Config) service.HTTPUpstream {
+	return NewHTTPUpstreamWithDirectDialContext(cfg, nil)
+}
+
+// NewHTTPUpstreamWithDirectDialContext uses the supplied dialer for direct,
+// non-fingerprinted connections. Proxy and TLS fingerprint dialers are unchanged.
+func NewHTTPUpstreamWithDirectDialContext(cfg *config.Config, dialContext func(context.Context, string, string) (net.Conn, error)) service.HTTPUpstream {
 	return &httpUpstreamService{
-		cfg:     cfg,
-		clients: make(map[string]*upstreamClientEntry),
+		cfg:               cfg,
+		clients:           make(map[string]*upstreamClientEntry),
+		directDialContext: dialContext,
 	}
 }
 
@@ -164,6 +184,14 @@ func NewHTTPUpstream(cfg *config.Config) service.HTTPUpstream {
 //   - 调用方必须关闭 resp.Body，否则会导致 inFlight 计数泄漏
 //   - inFlight > 0 的客户端不会被淘汰，确保活跃请求不被中断
 func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	releaseDetached := detachedUpstreamRelease(req)
+	releaseOnReturn := true
+	defer func() {
+		if releaseOnReturn {
+			releaseDetached()
+		}
+	}()
+
 	applyGrokCLIProxyTransportHeaders(req)
 	if err := s.validateRequestHost(req); err != nil {
 		return nil, err
@@ -200,7 +228,12 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	resp.Body = wrapTrackedBody(resp.Body, func() {
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
+		releaseDetached()
 	})
+	if resp.Body == nil {
+		releaseDetached()
+	}
+	releaseOnReturn = false
 
 	return resp, nil
 }
@@ -213,6 +246,14 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	if profile == nil {
 		return s.Do(req, proxyURL, accountID, accountConcurrency)
 	}
+	releaseDetached := detachedUpstreamRelease(req)
+	releaseOnReturn := true
+	defer func() {
+		if releaseOnReturn {
+			releaseDetached()
+		}
+	}()
+
 	applyGrokCLIProxyTransportHeaders(req)
 	upstreamProfile := service.HTTPUpstreamProfileDefault
 	if req != nil {
@@ -223,11 +264,16 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	if req != nil && req.URL != nil {
 		targetHost = req.URL.Host
 	}
-	proxyInfo := "direct"
-	if proxyURL != "" {
-		proxyInfo = proxyURL
+	protectedRequest := req != nil && service.HTTPUpstreamRedirectsDisabled(req.Context())
+	if protectedRequest {
+		slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "proxied", proxyURL != "")
+	} else {
+		proxyInfo := "direct"
+		if proxyURL != "" {
+			proxyInfo = proxyURL
+		}
+		slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "target", targetHost, "proxy", proxyInfo, "profile", profile.Name)
 	}
-	slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "target", targetHost, "proxy", proxyInfo, "profile", profile.Name)
 
 	if err := s.validateRequestHost(req); err != nil {
 		return nil, err
@@ -235,7 +281,11 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 
 	entry, err := s.acquireClientWithTLS(proxyURL, accountID, accountConcurrency, profile, upstreamProfile)
 	if err != nil {
-		slog.Debug("tls_fingerprint_acquire_client_failed", "account_id", accountID, "error", err)
+		if protectedRequest {
+			slog.Debug("tls_fingerprint_acquire_client_failed", "account_id", accountID)
+		} else {
+			slog.Debug("tls_fingerprint_acquire_client_failed", "account_id", accountID, "error", err)
+		}
 		return nil, err
 	}
 
@@ -245,7 +295,11 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	if err != nil {
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
-		slog.Debug("tls_fingerprint_request_failed", "account_id", accountID, "error", err)
+		if protectedRequest {
+			slog.Debug("tls_fingerprint_request_failed", "account_id", accountID)
+		} else {
+			slog.Debug("tls_fingerprint_request_failed", "account_id", accountID, "error", err)
+		}
 		return nil, err
 	}
 
@@ -254,9 +308,23 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	resp.Body = wrapTrackedBody(resp.Body, func() {
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
+		releaseDetached()
 	})
+	if resp.Body == nil {
+		releaseDetached()
+	}
+	releaseOnReturn = false
 
 	return resp, nil
+}
+
+func detachedUpstreamRelease(req *http.Request) func() {
+	if req == nil {
+		return func() {}
+	}
+	return func() {
+		service.ReleaseDetachedUpstreamContext(req.Context())
+	}
 }
 
 func httpClientForUpstreamRequest(client *http.Client, req *http.Request) *http.Client {
@@ -318,14 +386,13 @@ func (t *grokAccessDeniedFallbackTransport) RoundTrip(req *http.Request) (*http.
 	return fallbackResp, nil
 }
 
+// applyGrokCLIProxyTransportHeaders applies the official Grok Build client
+// identity at the final shared transport boundary. Keying this behavior to the
+// exact CLI proxy host keeps direct api.x.ai traffic unchanged and covers
+// Responses, Chat Completions, media, quota probes, and account tests, after
+// account-level header overrides have already run.
 func applyGrokCLIProxyTransportHeaders(req *http.Request) {
-	if req == nil || req.URL == nil || !strings.EqualFold(strings.TrimSpace(req.URL.Hostname()), grokCLIProxyHost) {
-		return
-	}
-	if req.Header == nil {
-		req.Header = make(http.Header)
-	}
-	req.Header.Set("X-XAI-Token-Auth", "xai-grok-cli")
+	xai.ApplyCLIProxyHeaders(req)
 }
 
 func isGrokCLICompatibilityAccessDenied(body []byte) bool {
@@ -372,7 +439,17 @@ func newGrokOfficialAPIFallbackRequest(req *http.Request) (*http.Request, error)
 	fallbackReq.Host = ""
 	fallbackReq.RequestURI = ""
 	fallbackReq.Header = req.Header.Clone()
-	for _, header := range []string{"X-XAI-Token-Auth", "X-Grok-Client-Version", "X-Grok-Client-Surface", "X-Grok-Client-Mode", "X-UserID", "X-Email", "User-Agent"} {
+	for _, header := range []string{
+		"X-XAI-Token-Auth",
+		"X-Grok-Client-Version",
+		"X-Grok-Client-Identifier",
+		"X-Grok-Client-Mode",
+		"X-Authenticateresponse",
+		"X-Grok-Client-Surface",
+		"X-UserID",
+		"X-Email",
+		"User-Agent",
+	} {
 		fallbackReq.Header.Del(header)
 	}
 	return fallbackReq, nil
@@ -633,6 +710,9 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 		s.mu.Unlock()
 		return nil, fmt.Errorf("build transport: %w", err)
 	}
+	if parsedProxy == nil && s.directDialContext != nil {
+		transport.DialContext = s.directDialContext
+	}
 	client := &http.Client{Transport: transport}
 	if s.shouldValidateResolvedIP() {
 		client.CheckRedirect = s.redirectChecker
@@ -826,12 +906,17 @@ func (s *httpUpstreamService) resolvePoolSettings(isolation string, accountConcu
 }
 
 func (s *httpUpstreamService) applyProfilePoolSettings(settings poolSettings, profile service.HTTPUpstreamProfile) poolSettings {
-	if profile != service.HTTPUpstreamProfileOpenAI {
-		return settings
-	}
-	settings.responseHeaderTimeout = 0
-	if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIResponseHeaderTimeout > 0 {
-		settings.responseHeaderTimeout = time.Duration(s.cfg.Gateway.OpenAIResponseHeaderTimeout) * time.Second
+	switch profile {
+	case service.HTTPUpstreamProfileOpenAI:
+		settings.responseHeaderTimeout = 0
+		if s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIResponseHeaderTimeout > 0 {
+			settings.responseHeaderTimeout = time.Duration(s.cfg.Gateway.OpenAIResponseHeaderTimeout) * time.Second
+		}
+	case service.HTTPUpstreamProfileGrok:
+		settings.responseHeaderTimeout = time.Duration(config.DefaultGrokResponseHeaderTimeout) * time.Second
+		if s != nil && s.cfg != nil && s.cfg.Gateway.GrokResponseHeaderTimeout > 0 {
+			settings.responseHeaderTimeout = time.Duration(s.cfg.Gateway.GrokResponseHeaderTimeout) * time.Second
+		}
 	}
 	return settings
 }
@@ -1219,6 +1304,11 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 	switch protocolMode {
 	case upstreamProtocolModeOpenAIH2:
 		transport.ForceAttemptHTTP2 = true
+		// 显式配置 http2 并启用 PING 健康探测，剔除代理/NAT 静默掐断的死连接，
+		// 避免请求挂在死连接上直到 TCP 重传超时（分钟级）。
+		if _, err := enableOpenAIHTTP2KeepAlive(transport); err != nil {
+			return nil, err
+		}
 	case upstreamProtocolModeOpenAIH1:
 		transport.ForceAttemptHTTP2 = false
 		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
@@ -1231,6 +1321,22 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 		return nil, err
 	}
 	return transport, nil
+}
+
+// enableOpenAIHTTP2KeepAlive 在 http.Transport 上显式配置 HTTP/2 并启用连接健康探测。
+// Go 默认惰性配置 http2 且 ReadIdleTimeout=0（不发健康 PING），无法检测被代理/NAT
+// 静默掐断的死连接。此处主动设置 ReadIdleTimeout/PingTimeout，让死连接被提前 PING
+// 出并关闭，请求得以重建连接而非挂到 TCP 重传超时。返回底层 *http2.Transport 便于测试。
+func enableOpenAIHTTP2KeepAlive(transport *http.Transport) (*http2.Transport, error) { //nolint:staticcheck // SA1019: helper returns *http2.Transport so tests can assert the ping settings; moving to http.Transport.HTTP2 changes this helper contract and its tests
+	h2, err := http2.ConfigureTransports(transport) //nolint:staticcheck // SA1019: helper returns *http2.Transport so tests can assert the ping settings; moving to http.Transport.HTTP2 changes this helper contract and its tests
+	if err != nil {
+		return nil, err
+	}
+	if h2 != nil {
+		h2.ReadIdleTimeout = openAIHTTP2ReadIdleTimeout //nolint:staticcheck // SA1019: helper returns *http2.Transport so tests can assert the ping settings; moving to http.Transport.HTTP2 changes this helper contract and its tests
+		h2.PingTimeout = openAIHTTP2PingTimeout         //nolint:staticcheck // SA1019: helper returns *http2.Transport so tests can assert the ping settings; moving to http.Transport.HTTP2 changes this helper contract and its tests
+	}
+	return h2, nil
 }
 
 // buildUpstreamTransportWithTLSFingerprint 构建带 TLS 指纹伪装的 Transport
@@ -1340,15 +1446,40 @@ func decompressResponseBody(resp *http.Response) {
 	var reader io.Reader
 	switch ce {
 	case "gzip":
-		gr, err := gzip.NewReader(resp.Body)
+		// gzip.NewReader consumes bytes from the source while parsing the header. Capture
+		// only those bytes so a header failure can replay them and keep the original body.
+		var prefix bytes.Buffer
+		source := &gzipResponseReader{Reader: io.TeeReader(resp.Body, &prefix)}
+		gr, err := gzip.NewReader(source)
 		if err != nil {
-			return // 解压失败，保持原样
+			original := resp.Body
+			resp.Body = &prefixedReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix.Bytes()), original), Closer: original}
+			return // 解压失败，保持原始 body 和 header
 		}
+		// The gzip reader retains its own read-ahead. Release the capture and
+		// continue reading directly from the original body.
+		source.Reader = resp.Body
 		reader = gr
 	case "br":
 		reader = brotli.NewReader(resp.Body)
 	case "deflate":
 		reader = flate.NewReader(resp.Body)
+	case "zstd":
+		// Validate the full frame header before changing response metadata. Decoder errors
+		// discovered after streaming starts cannot safely fall back to compressed bytes.
+		bufferedBody := bufio.NewReader(resp.Body)
+		resp.Body = &prefixedReadCloser{Reader: bufferedBody, Closer: resp.Body}
+		headerBytes, _ := bufferedBody.Peek(zstd.HeaderMaxSize)
+		var header zstd.Header
+		if err := header.Decode(headerBytes); err != nil {
+			return
+		}
+		zr, err := zstd.NewReader(bufferedBody, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return
+		}
+		// Expose the decoder as an io.ReadCloser so decompressedBody.Close closes it.
+		reader = zr.IOReadCloser()
 	default:
 		return
 	}
@@ -1359,6 +1490,10 @@ func decompressResponseBody(resp *http.Response) {
 	resp.Header.Del("Content-Length") // 解压后长度不确定
 	resp.ContentLength = -1
 }
+
+// gzipResponseReader lets the decoder keep its buffered reads while switching
+// the source from header capture to the original stream.
+type gzipResponseReader struct{ io.Reader }
 
 // decompressedBody 组合解压 reader 和原始 body 的 close。
 type decompressedBody struct {

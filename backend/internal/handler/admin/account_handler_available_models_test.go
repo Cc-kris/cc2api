@@ -87,7 +87,9 @@ func TestAccountHandlerGetAvailableModels_GrokUsesXAIModels(t *testing.T) {
 			Status:   service.StatusActive,
 			Credentials: map[string]any{
 				"model_mapping": map[string]any{
-					"grok-4.3": "grok-4.3",
+					"z-fixture-alias": "grok-4.3",
+					"grok-4.3":        "grok-4.3",
+					"a-fixture-alias": "grok-4.3",
 				},
 			},
 		},
@@ -106,8 +108,10 @@ func TestAccountHandlerGetAvailableModels_GrokUsesXAIModels(t *testing.T) {
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.Len(t, resp.Data, 1)
-	require.Equal(t, "grok-4.3", resp.Data[0].ID)
+	require.Len(t, resp.Data, 3)
+	require.Equal(t, "a-fixture-alias", resp.Data[0].ID)
+	require.Equal(t, "grok-4.3", resp.Data[1].ID)
+	require.Equal(t, "z-fixture-alias", resp.Data[2].ID)
 }
 
 func TestAccountHandlerGetAvailableModels_GrokDefaultsToXAIModelsWithoutMapping(t *testing.T) {

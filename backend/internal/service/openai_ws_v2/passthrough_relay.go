@@ -22,13 +22,17 @@ type FrameConn interface {
 
 type Usage struct {
 	InputTokens              int
+	ImageInputTokens         int // InputTokens 中图片部分的数量（上游 b6a157c19）
 	OutputTokens             int
 	CacheCreationInputTokens int
 	CacheReadInputTokens     int
 }
 
 type RelayResult struct {
-	RequestModel            string
+	RequestModel string
+	// ResponseServiceTier is the raw service_tier declared by the last terminal
+	// response event; "" when that turn never declared one (V03-T13, 75faedda9).
+	ResponseServiceTier     string
 	Usage                   Usage
 	RequestID               string
 	TerminalEventType       string
@@ -40,12 +44,15 @@ type RelayResult struct {
 }
 
 type RelayTurnResult struct {
-	RequestModel      string
-	Usage             Usage
-	RequestID         string
-	TerminalEventType string
-	Duration          time.Duration
-	FirstTokenMs      *int
+	RequestModel string
+	// ResponseServiceTier is the raw service_tier declared by this turn's
+	// terminal event. Non-terminal events echo the requested tier and are ignored.
+	ResponseServiceTier string
+	Usage               Usage
+	RequestID           string
+	TerminalEventType   string
+	Duration            time.Duration
+	FirstTokenMs        *int
 }
 
 type RelayExit struct {
@@ -76,13 +83,14 @@ type RelayTraceEvent struct {
 }
 
 type relayState struct {
-	usage             Usage
-	requestModel      string
-	lastResponseID    string
-	terminalEventType string
-	firstTokenMs      *int
-	turnTimingByID    map[string]*relayTurnTiming
-	activeTurn        *relayTurnTiming
+	usage                   Usage
+	requestModel            string
+	lastResponseID          string
+	lastResponseServiceTier string
+	terminalEventType       string
+	firstTokenMs            *int
+	turnTimingByID          map[string]*relayTurnTiming
+	activeTurn              *relayTurnTiming
 }
 
 type relayExitSignal struct {
@@ -93,12 +101,13 @@ type relayExitSignal struct {
 }
 
 type observedUpstreamEvent struct {
-	terminal   bool
-	eventType  string
-	responseID string
-	usage      Usage
-	duration   time.Duration
-	firstToken *int
+	terminal            bool
+	eventType           string
+	responseID          string
+	responseServiceTier string
+	usage               Usage
+	duration            time.Duration
+	firstToken          *int
 }
 
 type relayTurnTiming struct {
@@ -379,17 +388,25 @@ func runUpstreamToClient(
 	for {
 		msgType, payload, err := upstreamConn.ReadFrame(ctx)
 		if err != nil {
+			graceful := isDisconnectError(err)
+			// 正常关闭/EOF 只描述传输层握手。一旦上游已经开启 Responses 回合，
+			// 成功仍要求读到终止协议事件；回合未终态时的 1000/EOF 必须按 relay
+			// 失败处理，避免 adapter 用活跃回合报告 relay_completed（V04-AC100）。
+			if graceful && state != nil && state.activeTurn != nil {
+				graceful = false
+				err = errors.New("upstream websocket closed before terminal event: " + err.Error())
+			}
 			emitRelayTrace(onTrace, RelayTraceEvent{
 				Stage:           "read_upstream_failed",
 				Direction:       "upstream_to_client",
 				Error:           err.Error(),
-				Graceful:        isDisconnectError(err),
+				Graceful:        graceful,
 				WroteDownstream: wroteDownstream,
 			})
 			exitCh <- relayExitSignal{
 				stage:           "read_upstream",
 				err:             err,
-				graceful:        isDisconnectError(err),
+				graceful:        graceful,
 				wroteDownstream: wroteDownstream,
 			}
 			return
@@ -578,6 +595,9 @@ func observeUpstreamMessage(
 	}
 	observed.terminal = true
 	state.terminalEventType = eventType
+	// 只取终止事件声明的档位；每轮重新赋值，未声明的轮次不继承上一轮。
+	observed.responseServiceTier = terminalRelayResponseServiceTier(message)
+	state.lastResponseServiceTier = observed.responseServiceTier
 	if responseID != "" {
 		state.lastResponseID = responseID
 		if turnTiming, ok := openAIWSRelayDeleteTurnTiming(state, responseID); ok {
@@ -609,13 +629,30 @@ func emitTurnComplete(
 		requestModel = state.requestModel
 	}
 	onTurnComplete(RelayTurnResult{
-		RequestModel:      requestModel,
-		Usage:             observed.usage,
-		RequestID:         responseID,
-		TerminalEventType: observed.eventType,
-		Duration:          observed.duration,
-		FirstTokenMs:      openAIWSRelayCloneIntPtr(observed.firstToken),
+		RequestModel:        requestModel,
+		ResponseServiceTier: observed.responseServiceTier,
+		Usage:               observed.usage,
+		RequestID:           responseID,
+		TerminalEventType:   observed.eventType,
+		Duration:            observed.duration,
+		FirstTokenMs:        openAIWSRelayCloneIntPtr(observed.firstToken),
 	})
+}
+
+func terminalRelayResponseServiceTier(message []byte) string {
+	if len(message) == 0 {
+		return ""
+	}
+	values := gjson.GetManyBytes(message, "response.service_tier", "service_tier")
+	for _, value := range values {
+		if value.Type != gjson.String {
+			continue
+		}
+		if tier := strings.TrimSpace(value.String()); tier != "" {
+			return tier
+		}
+	}
+	return ""
 }
 
 func openAIWSRelayGetOrInitTurnTiming(state *relayState, responseID string, now time.Time) *relayTurnTiming {
@@ -682,12 +719,25 @@ func parseUsageAndAccumulate(
 
 	inputResult := gjson.GetBytes(message, "response.usage.input_tokens")
 	outputResult := gjson.GetBytes(message, "response.usage.output_tokens")
-	cachedResult := gjson.GetBytes(message, "response.usage.input_tokens_details.cached_tokens")
+	cachedResult := firstUsageResult(message,
+		"response.usage.input_tokens_details.cached_tokens",
+		"response.usage.prompt_tokens_details.cached_tokens",
+		"response.usage.cache_read_input_tokens",
+		"response.usage.cache_read_tokens",
+	)
+	cacheCreationResult := firstUsageResult(message,
+		"response.usage.cache_creation_input_tokens",
+		"response.usage.cache_creation_tokens",
+		"response.usage.cache_write_tokens",
+		"response.usage.input_tokens_details.cache_write_tokens",
+		"response.usage.prompt_tokens_details.cache_write_tokens",
+	)
 
 	inputTokens, inputOK := parseUsageIntField(inputResult, true)
 	outputTokens, outputOK := parseUsageIntField(outputResult, true)
 	cachedTokens, cachedOK := parseUsageIntField(cachedResult, false)
-	if !inputOK || !outputOK || !cachedOK {
+	cacheCreationTokens, cacheCreationOK := parseUsageIntField(cacheCreationResult, false)
+	if !inputOK || !outputOK || !cachedOK || !cacheCreationOK {
 		recordUsageParseFailure()
 		if onParseFailure != nil {
 			onParseFailure(eventType, usageRaw)
@@ -695,16 +745,34 @@ func parseUsageAndAccumulate(
 		// 解析失败时不做部分字段累加，避免计费 usage 出现“半有效”状态。
 		return Usage{}
 	}
+	imageInputTokens := gjson.GetBytes(message, "response.usage.input_tokens_details.image_tokens").Int()
+	if imageInputTokens <= 0 {
+		imageInputTokens = gjson.GetBytes(message, "response.usage.prompt_tokens_details.image_tokens").Int()
+	}
 	parsedUsage := Usage{
-		InputTokens:          inputTokens,
-		OutputTokens:         outputTokens,
-		CacheReadInputTokens: cachedTokens,
+		InputTokens:              inputTokens,
+		ImageInputTokens:         int(max(imageInputTokens, 0)),
+		OutputTokens:             outputTokens,
+		CacheCreationInputTokens: cacheCreationTokens,
+		CacheReadInputTokens:     cachedTokens,
 	}
 
 	state.usage.InputTokens += parsedUsage.InputTokens
+	state.usage.ImageInputTokens += parsedUsage.ImageInputTokens
 	state.usage.OutputTokens += parsedUsage.OutputTokens
+	state.usage.CacheCreationInputTokens += parsedUsage.CacheCreationInputTokens
 	state.usage.CacheReadInputTokens += parsedUsage.CacheReadInputTokens
 	return parsedUsage
+}
+
+func firstUsageResult(message []byte, paths ...string) gjson.Result {
+	for _, path := range paths {
+		result := gjson.GetBytes(message, path)
+		if result.Exists() {
+			return result
+		}
+	}
+	return gjson.Result{}
 }
 
 func parseUsageIntField(value gjson.Result, required bool) (int, bool) {
@@ -726,6 +794,7 @@ func enrichResult(result *RelayResult, state *relayState, duration time.Duration
 		return
 	}
 	result.RequestModel = state.requestModel
+	result.ResponseServiceTier = state.lastResponseServiceTier
 	result.Usage = state.usage
 	result.RequestID = state.lastResponseID
 	result.TerminalEventType = state.terminalEventType

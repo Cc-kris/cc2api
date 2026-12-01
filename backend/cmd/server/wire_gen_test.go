@@ -62,6 +62,8 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		tokenRefreshSvc,
 		nil, // balanceLowNotifyScanner
 		accountExpirySvc,
+		service.NewClaudeCodeVersionSyncService(nil, nil, nil, time.Second),
+		service.NewOpenAICodexVersionSyncService(nil, nil, nil, time.Second),
 		subscriptionExpirySvc,
 		&service.UsageCleanupService{},
 		idempotencyCleanupSvc,
@@ -80,8 +82,10 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // backupSvc
 		nil, // paymentOrderExpiry
 		nil, // channelMonitorRunner
+		nil, // customGroupUsageRollup
 		nil, // financeRuntime
 		nil, // upstreamFinanceSyncRuntime
+		nil, // quotaFlusher
 	)
 
 	require.NotPanics(t, func() {

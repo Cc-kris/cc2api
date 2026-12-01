@@ -4,7 +4,11 @@
  */
 
 import { apiClient } from "../client";
+import { listQuotaPlatformIds } from '@/constants/platformCatalog';
+import type { OpenAISchedulerSettings } from '@/utils/openaiSchedulerSettings';
+import type { OpenAIAPIKeyHealthBreakerSettings } from '@/utils/openaiApiKeyHealthBreakerSettings';
 import type {
+  AccountPlatform,
   CustomEndpoint,
   CustomMenuItem,
   LoginAgreementDocument,
@@ -17,7 +21,8 @@ export interface DefaultSubscriptionSetting {
 }
 
 // ── 平台限额类型 ──────────────────────────────────────────────────
-export type PlatformType = "anthropic" | "openai" | "gemini" | "antigravity" | "seedace"
+// 可设置默认限额的平台：清单中 quota_platform=true 的平台（与后端 AllowedQuotaPlatforms 同源）。
+export type PlatformType = AccountPlatform
 export type QuotaWindowType = "daily" | "weekly" | "monthly"
 
 /** 单平台三档限额；null = 不限制，undefined = 未填（等价 null） */
@@ -27,15 +32,15 @@ export interface PlatformQuotaLimits {
   monthly: number | null
 }
 
-/** 全平台默认限额 map（key = PlatformType） */
-export type DefaultPlatformQuotasMap = Partial<Record<PlatformType, PlatformQuotaLimits>>
+/** 全平台默认限额 map（key = 平台 id；显式索引签名以支持动态清单） */
+export type DefaultPlatformQuotasMap = { [platform: string]: PlatformQuotaLimits | undefined }
 
-const PLATFORMS: PlatformType[] = ["anthropic", "openai", "gemini", "antigravity", "seedace"]
+const PLATFORMS = listQuotaPlatformIds
 
 /** 归一化为全平台 × 3 窗口（缺失填 null），供模板非空绑定 */
 export function normalizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {
   const result: DefaultPlatformQuotasMap = {}
-  for (const p of PLATFORMS) {
+  for (const p of PLATFORMS()) {
     const src = input?.[p]
     result[p] = {
       daily:   typeof src?.daily === "number" ? src.daily : null,
@@ -50,7 +55,7 @@ export function normalizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | nu
 export function sanitizePlatformQuotasMap(input?: DefaultPlatformQuotasMap | null): DefaultPlatformQuotasMap {
   const clean = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null)
   const result: DefaultPlatformQuotasMap = {}
-  for (const p of PLATFORMS) {
+  for (const p of PLATFORMS()) {
     const src = input?.[p]
     result[p] = { daily: clean(src?.daily), weekly: clean(src?.weekly), monthly: clean(src?.monthly) }
   }
@@ -355,11 +360,13 @@ export function deriveWeChatConnectStoredMode(
 /**
  * System settings interface
  */
-export interface SystemSettings {
+export interface SystemSettings extends OpenAISchedulerSettings {
   // Registration settings
   registration_enabled: boolean;
   email_verify_enabled: boolean;
   registration_email_suffix_whitelist: string[];
+  registration_domain_limit_enabled: boolean;
+  registration_domain_limit_per_domain: number;
   promo_code_enabled: boolean;
   password_reset_enabled: boolean;
   frontend_url: string;
@@ -560,12 +567,24 @@ export interface SystemSettings {
   // Gateway forwarding behavior
   enable_fingerprint_unification: boolean;
   enable_metadata_passthrough: boolean;
-  enable_cch_signing: boolean;
   enable_anthropic_cache_ttl_1h_injection: boolean;
   rewrite_message_cache_control: boolean;
+  enable_client_dateline_normalization: boolean;
   local_response_cache_enabled: boolean;
   antigravity_user_agent_version: string;
   openai_codex_user_agent: string;
+  openai_codex_client_version: string;
+  openai_codex_client_version_synced: string;
+  openai_codex_version_auto_sync_enabled: boolean;
+  grok_default_text_model: string;
+  grok_cross_client_model_map_enabled: boolean;
+  grok_default_base_url_mode: string;
+  claude_code_client_version: string;
+  claude_code_client_version_synced: string;
+  claude_code_version_auto_sync_enabled: boolean;
+  enable_claude_oauth_system_prompt_injection: boolean;
+  claude_oauth_system_prompt: string;
+  claude_oauth_system_prompt_blocks: string;
   web_search_emulation_enabled?: boolean;
 
   // Payment configuration
@@ -596,6 +615,8 @@ export interface SystemSettings {
   payment_visible_method_alipay_enabled?: boolean;
   payment_visible_method_wxpay_enabled?: boolean;
   openai_advanced_scheduler_enabled?: boolean;
+  account_scheduling_thresholds?: Record<string, number>;
+  openai_apikey_health_breaker_settings?: OpenAIAPIKeyHealthBreakerSettings;
 
   // 余额、订阅到期与账号限额通知
   balance_low_notify_enabled: boolean;
@@ -614,6 +635,10 @@ export interface SystemSettings {
   // Available Channels feature switch
   available_channels_enabled: boolean;
   model_square_enabled: boolean;
+  openai_remote_compaction_v2_enabled: boolean;
+  group_usage_rollup_enabled: boolean;
+  sales_pricing_resolver_enabled: boolean;
+  openai_team_linked_resolver_enabled: boolean;
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: boolean;
@@ -639,10 +664,12 @@ export interface LocalResponseCacheStats {
   counters: Record<string, number>;
 }
 
-export interface UpdateSettingsRequest {
+export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   registration_enabled?: boolean;
   email_verify_enabled?: boolean;
   registration_email_suffix_whitelist?: string[];
+  registration_domain_limit_enabled?: boolean;
+  registration_domain_limit_per_domain?: number;
   promo_code_enabled?: boolean;
   password_reset_enabled?: boolean;
   frontend_url?: string;
@@ -818,12 +845,22 @@ export interface UpdateSettingsRequest {
   allow_ungrouped_key_scheduling?: boolean;
   enable_fingerprint_unification?: boolean;
   enable_metadata_passthrough?: boolean;
-  enable_cch_signing?: boolean;
   enable_anthropic_cache_ttl_1h_injection?: boolean;
   rewrite_message_cache_control?: boolean;
+  enable_client_dateline_normalization?: boolean;
   local_response_cache_enabled?: boolean;
   antigravity_user_agent_version?: string;
   openai_codex_user_agent?: string;
+  openai_codex_client_version?: string;
+  openai_codex_version_auto_sync_enabled?: boolean;
+  grok_default_text_model?: string;
+  grok_cross_client_model_map_enabled?: boolean;
+  grok_default_base_url_mode?: string;
+  claude_code_client_version?: string;
+  claude_code_version_auto_sync_enabled?: boolean;
+  enable_claude_oauth_system_prompt_injection?: boolean;
+  claude_oauth_system_prompt?: string;
+  claude_oauth_system_prompt_blocks?: string;
   // Payment configuration
   payment_enabled?: boolean;
   risk_control_enabled?: boolean;
@@ -852,6 +889,7 @@ export interface UpdateSettingsRequest {
   payment_visible_method_alipay_enabled?: boolean;
   payment_visible_method_wxpay_enabled?: boolean;
   openai_advanced_scheduler_enabled?: boolean;
+  account_scheduling_thresholds?: Record<string, number>;
   // 余额、订阅到期与账号限额通知
   balance_low_notify_enabled?: boolean;
   balance_low_notify_threshold?: number;
@@ -869,6 +907,12 @@ export interface UpdateSettingsRequest {
   // Available Channels feature switch
   available_channels_enabled?: boolean;
   model_square_enabled?: boolean;
+  openai_remote_compaction_v2_enabled?: boolean;
+  group_usage_rollup_enabled?: boolean;
+  sales_pricing_resolver_enabled?: boolean;
+  sales_pricing_change_reason?: string;
+  openai_team_linked_resolver_enabled?: boolean;
+  openai_team_linked_change_reason?: string;
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled?: boolean;
@@ -1156,6 +1200,16 @@ export async function updateRateLimit429CooldownSettings(
   return data;
 }
 
+export async function updateOpenAIAPIKeyHealthBreakerSettings(
+  settings: OpenAIAPIKeyHealthBreakerSettings,
+): Promise<OpenAIAPIKeyHealthBreakerSettings> {
+  const { data } = await apiClient.put<OpenAIAPIKeyHealthBreakerSettings>(
+    "/admin/settings/openai-apikey-health-breaker",
+    settings,
+  );
+  return data;
+}
+
 // ==================== Stream Timeout Settings ====================
 
 /**
@@ -1383,6 +1437,7 @@ export const settingsAPI = {
   updateOverloadCooldownSettings,
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
+  updateOpenAIAPIKeyHealthBreakerSettings,
   getStreamTimeoutSettings,
   updateStreamTimeoutSettings,
   getRectifierSettings,

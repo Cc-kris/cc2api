@@ -69,7 +69,7 @@
               {{ t("admin.groups.sortOrder") }}
             </button>
             <button
-              @click="showCreateModal = true"
+              @click="openCreateModal"
               class="btn btn-primary"
               data-tour="groups-create-btn"
             >
@@ -100,17 +100,27 @@
             <span
               :class="[
                 'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium',
-                value === 'anthropic'
+                groupPlatformKey(value) === 'anthropic'
                   ? 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
-                  : value === 'openai'
+                  : groupPlatformKey(value) === 'openai'
                     ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400'
-                    : value === 'antigravity'
+                    : groupPlatformKey(value) === 'antigravity'
                       ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
-                      : 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400',
+                      : groupPlatformKey(value) === 'grok'
+                        ? 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
+                        : groupPlatformKey(value) === 'kimi'
+                          ? 'bg-pink-100 text-pink-700 dark:bg-pink-900/30 dark:text-pink-400'
+                          : groupPlatformKey(value) === 'zhipu'
+                            ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400'
+                            : groupPlatformKey(value) === 'deepseek'
+                              ? 'bg-teal-100 text-teal-700 dark:bg-teal-900/30 dark:text-teal-400'
+                              : groupPlatformKey(value) === 'gemini'
+                                ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'
+                                : platformBadgeLightClass(groupPlatformKey(value)),
               ]"
             >
-              <PlatformIcon :platform="value" size="xs" />
-              {{ t("admin.groups.platforms." + value) }}
+              <PlatformIcon :platform="groupPlatformValue(value)" size="xs" />
+              {{ groupPlatformLabel(value) }}
             </span>
           </template>
 
@@ -253,6 +263,9 @@
           <template #cell-usage="{ row }">
             <div v-if="usageLoading" class="text-xs text-gray-400">—</div>
             <div v-else class="space-y-0.5 text-xs">
+              <div v-if="usageMap.get(row.id)?.group_usage_source && usageMap.get(row.id)?.group_usage_source !== 'rollup'" class="text-amber-600 dark:text-amber-400" data-testid="group-usage-source">
+                {{ usageSourceLabel(usageMap.get(row.id)?.group_usage_source) }}
+              </div>
               <div class="text-gray-500 dark:text-gray-400">
                 <span class="text-gray-400 dark:text-gray-500">{{
                   t("admin.groups.usageToday")
@@ -315,6 +328,21 @@
                 }}</span>
               </button>
               <button
+                data-testid="group-duplicate"
+                :disabled="duplicatingGroupIds.has(row.id)"
+                :aria-label="t('admin.groups.duplicate')"
+                :title="t('admin.groups.duplicate')"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                @click="handleDuplicate(row)"
+              >
+                <Icon name="copy" size="sm" />
+                <span class="text-xs">{{
+                  duplicatingGroupIds.has(row.id)
+                    ? t("admin.groups.duplicating")
+                    : t("admin.groups.duplicate")
+                }}</span>
+              </button>
+              <button
                 @click="handleDelete(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
               >
@@ -329,7 +357,7 @@
               :title="t('admin.groups.noGroupsYet')"
               :description="t('admin.groups.createFirstGroup')"
               :action-text="t('admin.groups.createGroup')"
-              @action="showCreateModal = true"
+              @action="openCreateModal"
             />
           </template>
         </DataTable>
@@ -509,6 +537,36 @@
           />
           <p class="input-hint">{{ t("admin.groups.form.rpmLimitHint") }}</p>
         </div>
+        <div class="flex items-center justify-between rounded-lg border border-gray-200 p-3 dark:border-dark-600" data-testid="createForm-failover-on-any-error">
+          <div>
+            <label class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t("admin.groups.form.failoverOnAnyError") }}</label>
+            <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+              {{ createForm.failover_on_any_error ? t("admin.groups.form.failoverOnAnyErrorOn") : t("admin.groups.form.failoverOnAnyErrorOff") }}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="createForm.failover_on_any_error"
+            @click="createForm.failover_on_any_error = !createForm.failover_on_any_error"
+            class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+            :class="createForm.failover_on_any_error ? 'bg-primary-500' : 'bg-gray-300 dark:bg-dark-600'"
+          >
+            <span
+              class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+              :class="createForm.failover_on_any_error ? 'translate-x-6' : 'translate-x-1'"
+            />
+          </button>
+        </div>
+        <div class="rounded-lg border border-gray-200 p-3 dark:border-dark-600">
+          <label class="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
+            <input v-model="createForm.long_context_pricing_enabled" type="checkbox" class="rounded border-gray-300 text-primary-600" />
+            {{ t("admin.groups.form.longContextPricing", "启用长上下文阶梯价格") }}
+          </label>
+          <label class="input-label mt-3">{{ t("admin.groups.form.modelPricingJson", "逐模型价格规则 JSON") }}</label>
+          <textarea v-model="createForm.model_pricing_json" rows="5" class="input font-mono text-xs" placeholder='{"gpt-5":{"input":"0.000002","intervals":[{"min_tokens":0,"max_tokens":1000,"input":"0.000003"}]}}' />
+          <p class="input-hint">{{ t("admin.groups.form.modelPricingHint", "区间使用 (min,max]；保存前会检查价格和重叠。") }}</p>
+        </div>
         <div
           v-if="createForm.subscription_type !== 'subscription'"
           data-tour="group-form-exclusive"
@@ -646,6 +704,115 @@
           </div>
         </div>
 
+        <div class="border-t pt-4">
+          <div class="mb-3 flex items-center justify-between gap-3">
+            <div>
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t("admin.groups.modelsList.title", { endpoint: modelsListEndpoint(createForm.platform) }) }}
+              </label>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                {{ t("admin.groups.modelsList.hint", { endpoint: modelsListEndpoint(createForm.platform) }) }}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="createModelsListState.enabled"
+              :aria-label="t('admin.groups.modelsList.enableLabel')"
+              @click="setModelsListEnabled(createModelsListState, !createModelsListState.enabled)"
+              :class="[
+                'relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors',
+                createModelsListState.enabled
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600',
+              ]"
+            >
+              <span
+                :class="[
+                  'inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform',
+                  createModelsListState.enabled ? 'translate-x-6' : 'translate-x-1',
+                ]"
+              />
+            </button>
+          </div>
+          <div
+            v-if="createModelsListState.enabled"
+            class="overflow-hidden rounded-lg border border-gray-200 bg-gray-50/50 dark:border-dark-600 dark:bg-dark-800/40"
+          >
+            <div
+              v-if="!createModelsListLoading && createModelsListState.items.length > 0"
+              class="flex items-center justify-between gap-2 border-b border-gray-200 bg-gray-50 px-3 py-2 text-xs dark:border-dark-600 dark:bg-dark-800"
+            >
+              <span class="text-gray-500 dark:text-gray-400">
+                {{ t("admin.groups.modelsList.selectedSummary", { selected: createModelsListSelectedCount, total: createModelsListState.items.length }) }}
+              </span>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="rounded px-2 py-1 font-medium text-primary-600 transition-colors hover:bg-primary-50 dark:text-primary-400 dark:hover:bg-primary-900/20"
+                  @click="selectAllModelsListItems(createModelsListState)"
+                >
+                  {{ t("admin.groups.modelsList.selectAll") }}
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-2 py-1 font-medium text-gray-600 transition-colors hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
+                  @click="invertModelsListSelection(createModelsListState)"
+                >
+                  {{ t("admin.groups.modelsList.invertSelection") }}
+                </button>
+              </div>
+            </div>
+            <div
+              class="max-h-64 space-y-2 overflow-y-auto p-2"
+            >
+              <p v-if="createModelsListLoading" class="text-xs text-gray-500 dark:text-gray-400">
+                {{ t("admin.groups.modelsList.loading") }}
+              </p>
+              <p
+                v-else-if="createModelsListState.items.length === 0"
+                class="text-xs text-gray-500 dark:text-gray-400"
+              >
+                {{ t("admin.groups.modelsList.empty") }}
+              </p>
+              <div
+                v-for="(item, index) in createModelsListState.items"
+                :key="item.id"
+                class="flex items-center gap-2 rounded border border-gray-200 bg-white px-3 py-2 dark:border-dark-600 dark:bg-dark-800"
+              >
+                <input
+                  type="checkbox"
+                  :checked="item.selected"
+                  :aria-label="t('admin.groups.modelsList.selectModel', { model: item.id })"
+                  @change="toggleModelsListItem(createModelsListState, item.id)"
+                  class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                />
+                <span class="min-w-0 flex-1 break-all text-sm text-gray-700 dark:text-gray-300">
+                  {{ item.id }}
+                </span>
+                <button
+                  type="button"
+                  :disabled="index === 0"
+                  class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40 dark:hover:bg-dark-600 dark:hover:text-gray-200"
+                  :aria-label="t('admin.groups.modelsList.moveUp', { model: item.id })"
+                  @click="moveCreateModelsListItem(index, index - 1)"
+                >
+                  <Icon name="arrowUp" size="sm" />
+                </button>
+                <button
+                  type="button"
+                  :disabled="index === createModelsListState.items.length - 1"
+                  class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40 dark:hover:bg-dark-600 dark:hover:text-gray-200"
+                  :aria-label="t('admin.groups.modelsList.moveDown', { model: item.id })"
+                  @click="moveCreateModelsListItem(index, index + 1)"
+                >
+                  <Icon name="arrowDown" size="sm" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 图片生成计费配置 -->
         <div
           v-if="
@@ -667,9 +834,12 @@
           <div class="mb-4 grid grid-cols-1 gap-3 md:grid-cols-2">
             <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
               <input
-                v-model="createForm.allow_image_generation"
+                v-model="createAllowImageGeneration"
                 type="checkbox"
-                class="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                name="allow_image_generation"
+                :disabled="createForm.platform === 'grok'"
+                :aria-describedby="createForm.platform === 'grok' ? 'create-grok-media-default-hint' : undefined"
+                class="rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
               />
               {{ t("admin.groups.imagePricing.allowImageGeneration") }}
             </label>
@@ -681,6 +851,41 @@
               />
               {{ t("admin.groups.imagePricing.independentMultiplier") }}
             </label>
+            <p
+              v-if="createForm.platform === 'grok'"
+              id="create-grok-media-default-hint"
+              class="text-xs text-gray-500 md:col-span-2 dark:text-gray-400"
+            >
+              {{ t("admin.groups.imagePricing.grokCreateDefault") }}
+            </p>
+            <div
+              v-if="createForm.allow_image_generation && createForm.platform === 'openai'"
+              class="md:col-span-2"
+              data-testid="create-image-count-billing"
+            >
+              <!-- 两列网格：第一行复选框 + 标签，提示在第二行与标签文字对齐，不挤占标签 -->
+              <div class="grid grid-cols-[auto_1fr] items-center gap-x-2">
+                <input
+                  id="create-image-count-billing-input"
+                  v-model="createForm.image_count_billing"
+                  type="checkbox"
+                  aria-describedby="create-image-count-billing-hint"
+                  class="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                />
+                <label
+                  for="create-image-count-billing-input"
+                  class="whitespace-nowrap text-sm text-gray-700 dark:text-gray-300"
+                >
+                  {{ t("admin.groups.imagePricing.imageCountBilling") }}
+                </label>
+                <p
+                  id="create-image-count-billing-hint"
+                  class="col-start-2 mt-1 text-xs text-gray-500 dark:text-gray-400"
+                >
+                  {{ t("admin.groups.imagePricing.imageCountBillingHint") }}
+                </p>
+              </div>
+            </div>
           </div>
           <div
             v-if="createForm.image_rate_independent"
@@ -751,6 +956,20 @@
           </div>
         </div>
 
+        <GroupSearchPriceField
+          v-if="createForm.platform === 'grok'"
+          id="create-group-search-price"
+          ref="createSearchPriceField"
+          v-model="createSearchPrice"
+        />
+        <GroupSearchPriceField
+          v-if="createForm.platform === 'openai'"
+          id="create-group-web-search-price"
+          ref="createWebSearchPriceField"
+          v-model="createWebSearchPrice"
+          per-call
+        />
+
         <!-- Grok 视频生成计费配置 -->
         <div v-if="createForm.platform === 'grok'" class="border-t pt-4">
           <label class="block mb-2 font-medium text-gray-700 dark:text-gray-300">
@@ -792,6 +1011,11 @@
               <input v-model.number="createForm.video_price_1080p" type="number" step="0.001" min="0" class="input" placeholder="0.25" />
             </div>
           </div>
+          <GroupVideoModelPrices
+            id="create-group-video-model-prices"
+            ref="createVideoModelPriceFields"
+            v-model="createVideoModelPrices"
+          />
           <p class="mt-3 text-xs text-gray-500 dark:text-gray-400">
             {{ t("admin.groups.videoPricing.modeHint") }}
           </p>
@@ -1004,9 +1228,9 @@
           </div>
         </div>
 
-        <!-- OpenAI Messages 调度配置（仅 openai 平台） -->
+        <!-- OpenAI 兼容平台的 Messages 调度配置 -->
         <div
-          v-if="createForm.platform === 'openai'"
+          v-if="supportsMessagesDispatchPlatform(createForm.platform)"
           class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4"
         >
           <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
@@ -1231,7 +1455,7 @@
           </div>
         </div>
 
-        <!-- 账号过滤控制 (OpenAI/Antigravity/Anthropic/Gemini/Seedace) -->
+        <!-- 账号过滤控制（仅存在 OAuth/隐私状态的账号平台） -->
         <div
           v-if="
             ['openai', 'antigravity', 'anthropic', 'gemini', 'seedace'].includes(
@@ -1241,20 +1465,20 @@
           class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
         >
           <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-            账号过滤控制
+            {{ t("admin.groups.accountFilter.title") }}
           </h4>
 
           <!-- require_oauth_only toggle -->
           <div class="flex items-center justify-between">
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
-                >仅允许 OAuth 账号</label
+                >{{ t("admin.groups.accountFilter.requireOauthOnly") }}</label
               >
               <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {{
                   createForm.require_oauth_only
-                    ? "已启用 — 排除 API Key 类型账号"
-                    : "未启用"
+                    ? t("admin.groups.accountFilter.requireOauthOnlyEnabled")
+                    : t("admin.groups.accountFilter.disabled")
                 }}
               </p>
             </div>
@@ -1285,13 +1509,13 @@
           <div class="flex items-center justify-between">
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
-                >仅允许隐私保护已设置的账号</label
+                >{{ t("admin.groups.accountFilter.requirePrivacySet") }}</label
               >
               <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {{
                   createForm.require_privacy_set
-                    ? "已启用 — Privacy 未设置的账号将被排除"
-                    : "未启用"
+                    ? t("admin.groups.accountFilter.requirePrivacySetEnabled")
+                    : t("admin.groups.accountFilter.disabled")
                 }}
               </p>
             </div>
@@ -1739,6 +1963,36 @@
           />
           <p class="input-hint">{{ t("admin.groups.form.rpmLimitHint") }}</p>
         </div>
+        <div class="flex items-center justify-between rounded-lg border border-gray-200 p-3 dark:border-dark-600" data-testid="editForm-failover-on-any-error">
+          <div>
+            <label class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t("admin.groups.form.failoverOnAnyError") }}</label>
+            <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+              {{ editForm.failover_on_any_error ? t("admin.groups.form.failoverOnAnyErrorOn") : t("admin.groups.form.failoverOnAnyErrorOff") }}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="editForm.failover_on_any_error"
+            @click="editForm.failover_on_any_error = !editForm.failover_on_any_error"
+            class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+            :class="editForm.failover_on_any_error ? 'bg-primary-500' : 'bg-gray-300 dark:bg-dark-600'"
+          >
+            <span
+              class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+              :class="editForm.failover_on_any_error ? 'translate-x-6' : 'translate-x-1'"
+            />
+          </button>
+        </div>
+        <div class="rounded-lg border border-gray-200 p-3 dark:border-dark-600">
+          <label class="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
+            <input v-model="editForm.long_context_pricing_enabled" type="checkbox" class="rounded border-gray-300 text-primary-600" />
+            {{ t("admin.groups.form.longContextPricing", "启用长上下文阶梯价格") }}
+          </label>
+          <label class="input-label mt-3">{{ t("admin.groups.form.modelPricingJson", "逐模型价格规则 JSON") }}</label>
+          <textarea v-model="editForm.model_pricing_json" rows="5" class="input font-mono text-xs" placeholder='{"gpt-5":{"input":"0.000002"}}' />
+          <p class="input-hint">{{ t("admin.groups.form.modelPricingHint", "区间使用 (min,max]；保存前会检查价格和重叠。") }}</p>
+        </div>
         <div v-if="editForm.subscription_type !== 'subscription'">
           <div class="mb-1.5 flex items-center gap-1">
             <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -1878,6 +2132,115 @@
           </div>
         </div>
 
+        <div class="border-t pt-4">
+          <div class="mb-3 flex items-center justify-between gap-3">
+            <div>
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t("admin.groups.modelsList.title", { endpoint: modelsListEndpoint(editForm.platform) }) }}
+              </label>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                {{ t("admin.groups.modelsList.hint", { endpoint: modelsListEndpoint(editForm.platform) }) }}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="editModelsListState.enabled"
+              :aria-label="t('admin.groups.modelsList.enableLabel')"
+              @click="setModelsListEnabled(editModelsListState, !editModelsListState.enabled)"
+              :class="[
+                'relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors',
+                editModelsListState.enabled
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600',
+              ]"
+            >
+              <span
+                :class="[
+                  'inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform',
+                  editModelsListState.enabled ? 'translate-x-6' : 'translate-x-1',
+                ]"
+              />
+            </button>
+          </div>
+          <div
+            v-if="editModelsListState.enabled"
+            class="overflow-hidden rounded-lg border border-gray-200 bg-gray-50/50 dark:border-dark-600 dark:bg-dark-800/40"
+          >
+            <div
+              v-if="!editModelsListLoading && editModelsListState.items.length > 0"
+              class="flex items-center justify-between gap-2 border-b border-gray-200 bg-gray-50 px-3 py-2 text-xs dark:border-dark-600 dark:bg-dark-800"
+            >
+              <span class="text-gray-500 dark:text-gray-400">
+                {{ t("admin.groups.modelsList.selectedSummary", { selected: editModelsListSelectedCount, total: editModelsListState.items.length }) }}
+              </span>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="rounded px-2 py-1 font-medium text-primary-600 transition-colors hover:bg-primary-50 dark:text-primary-400 dark:hover:bg-primary-900/20"
+                  @click="selectAllModelsListItems(editModelsListState)"
+                >
+                  {{ t("admin.groups.modelsList.selectAll") }}
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-2 py-1 font-medium text-gray-600 transition-colors hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
+                  @click="invertModelsListSelection(editModelsListState)"
+                >
+                  {{ t("admin.groups.modelsList.invertSelection") }}
+                </button>
+              </div>
+            </div>
+            <div
+              class="max-h-64 space-y-2 overflow-y-auto p-2"
+            >
+              <p v-if="editModelsListLoading" class="text-xs text-gray-500 dark:text-gray-400">
+                {{ t("admin.groups.modelsList.loading") }}
+              </p>
+              <p
+                v-else-if="editModelsListState.items.length === 0"
+                class="text-xs text-gray-500 dark:text-gray-400"
+              >
+                {{ t("admin.groups.modelsList.empty") }}
+              </p>
+              <div
+                v-for="(item, index) in editModelsListState.items"
+                :key="item.id"
+                class="flex items-center gap-2 rounded border border-gray-200 bg-white px-3 py-2 dark:border-dark-600 dark:bg-dark-800"
+              >
+                <input
+                  type="checkbox"
+                  :checked="item.selected"
+                  :aria-label="t('admin.groups.modelsList.selectModel', { model: item.id })"
+                  @change="toggleModelsListItem(editModelsListState, item.id)"
+                  class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                />
+                <span class="min-w-0 flex-1 break-all text-sm text-gray-700 dark:text-gray-300">
+                  {{ item.id }}
+                </span>
+                <button
+                  type="button"
+                  :disabled="index === 0"
+                  class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40 dark:hover:bg-dark-600 dark:hover:text-gray-200"
+                  :aria-label="t('admin.groups.modelsList.moveUp', { model: item.id })"
+                  @click="moveEditModelsListItem(index, index - 1)"
+                >
+                  <Icon name="arrowUp" size="sm" />
+                </button>
+                <button
+                  type="button"
+                  :disabled="index === editModelsListState.items.length - 1"
+                  class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-40 dark:hover:bg-dark-600 dark:hover:text-gray-200"
+                  :aria-label="t('admin.groups.modelsList.moveDown', { model: item.id })"
+                  @click="moveEditModelsListItem(index, index + 1)"
+                >
+                  <Icon name="arrowDown" size="sm" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 图片生成计费配置 -->
         <div
           v-if="
@@ -1913,6 +2276,34 @@
               />
               {{ t("admin.groups.imagePricing.independentMultiplier") }}
             </label>
+            <div
+              v-if="editForm.allow_image_generation && editForm.platform === 'openai'"
+              class="md:col-span-2"
+              data-testid="edit-image-count-billing"
+            >
+              <!-- 两列网格：第一行复选框 + 标签，提示在第二行与标签文字对齐，不挤占标签 -->
+              <div class="grid grid-cols-[auto_1fr] items-center gap-x-2">
+                <input
+                  id="edit-image-count-billing-input"
+                  v-model="editForm.image_count_billing"
+                  type="checkbox"
+                  aria-describedby="edit-image-count-billing-hint"
+                  class="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                />
+                <label
+                  for="edit-image-count-billing-input"
+                  class="whitespace-nowrap text-sm text-gray-700 dark:text-gray-300"
+                >
+                  {{ t("admin.groups.imagePricing.imageCountBilling") }}
+                </label>
+                <p
+                  id="edit-image-count-billing-hint"
+                  class="col-start-2 mt-1 text-xs text-gray-500 dark:text-gray-400"
+                >
+                  {{ t("admin.groups.imagePricing.imageCountBillingHint") }}
+                </p>
+              </div>
+            </div>
           </div>
           <div
             v-if="editForm.image_rate_independent"
@@ -1983,6 +2374,20 @@
           </div>
         </div>
 
+        <GroupSearchPriceField
+          v-if="editForm.platform === 'grok'"
+          id="edit-group-search-price"
+          ref="editSearchPriceField"
+          v-model="editSearchPrice"
+        />
+        <GroupSearchPriceField
+          v-if="editForm.platform === 'openai'"
+          id="edit-group-web-search-price"
+          ref="editWebSearchPriceField"
+          v-model="editWebSearchPrice"
+          per-call
+        />
+
         <!-- Grok 视频生成计费配置 -->
         <div v-if="editForm.platform === 'grok'" class="border-t pt-4">
           <label class="block mb-2 font-medium text-gray-700 dark:text-gray-300">
@@ -2024,6 +2429,11 @@
               <input v-model.number="editForm.video_price_1080p" type="number" step="0.001" min="0" class="input" placeholder="0.25" />
             </div>
           </div>
+          <GroupVideoModelPrices
+            id="edit-group-video-model-prices"
+            ref="editVideoModelPriceFields"
+            v-model="editVideoModelPrices"
+          />
           <p class="mt-3 text-xs text-gray-500 dark:text-gray-400">
             {{ t("admin.groups.videoPricing.modeHint") }}
           </p>
@@ -2232,9 +2642,9 @@
           </div>
         </div>
 
-        <!-- OpenAI Messages 调度配置（仅 openai 平台） -->
+        <!-- OpenAI 兼容平台的 Messages 调度配置 -->
         <div
-          v-if="editForm.platform === 'openai'"
+          v-if="supportsMessagesDispatchPlatform(editForm.platform)"
           class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4"
         >
           <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
@@ -2459,7 +2869,7 @@
           </div>
         </div>
 
-        <!-- 账号过滤控制 (OpenAI/Antigravity/Anthropic/Gemini/Seedace) -->
+        <!-- 账号过滤控制（仅存在 OAuth/隐私状态的账号平台） -->
         <div
           v-if="
             ['openai', 'antigravity', 'anthropic', 'gemini', 'seedace'].includes(
@@ -2469,20 +2879,20 @@
           class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
         >
           <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-            账号过滤控制
+            {{ t("admin.groups.accountFilter.title") }}
           </h4>
 
           <!-- require_oauth_only toggle -->
           <div class="flex items-center justify-between">
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
-                >仅允许 OAuth 账号</label
+                >{{ t("admin.groups.accountFilter.requireOauthOnly") }}</label
               >
               <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {{
                   editForm.require_oauth_only
-                    ? "已启用 — 排除 API Key 类型账号"
-                    : "未启用"
+                    ? t("admin.groups.accountFilter.requireOauthOnlyEnabled")
+                    : t("admin.groups.accountFilter.disabled")
                 }}
               </p>
             </div>
@@ -2513,13 +2923,13 @@
           <div class="flex items-center justify-between">
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
-                >仅允许隐私保护已设置的账号</label
+                >{{ t("admin.groups.accountFilter.requirePrivacySet") }}</label
               >
               <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {{
                   editForm.require_privacy_set
-                    ? "已启用 — Privacy 未设置的账号将被排除"
-                    : "未启用"
+                    ? t("admin.groups.accountFilter.requirePrivacySetEnabled")
+                    : t("admin.groups.accountFilter.disabled")
                 }}
               </p>
             </div>
@@ -2854,10 +3264,12 @@
                         ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400'
                         : group.platform === 'antigravity'
                           ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
-                          : 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400',
+                          : group.platform === 'gemini'
+                            ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'
+                            : platformBadgeLightClass(groupPlatformKey(group.platform)),
                   ]"
                 >
-                  {{ t("admin.groups.platforms." + group.platform) }}
+                  {{ groupPlatformLabel(group.platform) }}
                 </span>
               </div>
             </div>
@@ -2930,7 +3342,7 @@ import { useI18n } from "vue-i18n";
 import { useAppStore } from "@/stores/app";
 import { useOnboardingStore } from "@/stores/onboarding";
 import { adminAPI } from "@/api/admin";
-import type { AdminGroup, GroupPlatform, SubscriptionType } from "@/types";
+import type { AdminGroup, GroupPlatform, SubscriptionType, GroupModelPricing } from "@/types";
 import type { Column } from "@/components/common/types";
 import AppLayout from "@/components/layout/AppLayout.vue";
 import TablePageLayout from "@/components/layout/TablePageLayout.vue";
@@ -2941,7 +3353,12 @@ import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
 import Select from "@/components/common/Select.vue";
 import PlatformIcon from "@/components/common/PlatformIcon.vue";
+import { GROUP_PLATFORM_OPTIONS } from "@/constants/platforms";
+import { platformBadgeLightClass, platformLabel } from "@/utils/platformColors";
 import Icon from "@/components/icons/Icon.vue";
+import GroupVideoModelPrices from "@/components/admin/group/GroupVideoModelPrices.vue";
+import { videoModelPricesToDraft } from "@/components/admin/group/groupVideoModelPrices";
+import GroupSearchPriceField from "@/components/admin/group/GroupSearchPriceField.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
@@ -2955,9 +3372,22 @@ import {
   messagesDispatchConfigToFormState,
   messagesDispatchFormStateToConfig,
   resetMessagesDispatchFormState,
+  supportsMessagesDispatchPlatform,
   type MessagesDispatchMappingRow,
 } from "./groupsMessagesDispatch";
+import {
+  buildModelsListConfig,
+  createModelsListState as createInitialModelsListState,
+  invertModelsListSelection,
+  moveModelsListItem,
+  selectAllModelsListItems,
+  setModelsListCandidates,
+  setModelsListEnabled,
+  toggleModelsListItem,
+} from "./groupsModelsList";
+import { createModelsListCandidatesTracker } from "./groupsModelsListCandidates";
 import { normalizeSupportedModelScopesForPlatform } from "./groupsSupportedModelScopes";
+import { normalizeImageCountBilling } from "./groupsImageCountBilling";
 
 const { t } = useI18n();
 const appStore = useAppStore();
@@ -3013,23 +3443,28 @@ const exclusiveOptions = computed(() => [
   { value: "false", label: t("admin.groups.nonExclusive") },
 ]);
 
-const platformOptions = computed(() => [
-  { value: "anthropic", label: "Anthropic" },
-  { value: "openai", label: "OpenAI" },
-  { value: "gemini", label: "Gemini" },
-  { value: "antigravity", label: "Antigravity" },
-  { value: "grok", label: "Grok" },
-  { value: "seedace", label: "Seedace" },
-]);
+const platformOptions = computed(() => GROUP_PLATFORM_OPTIONS);
+
+const groupPlatformValue = (value: unknown): GroupPlatform | undefined => {
+  if (typeof value !== "string") return undefined;
+  const platform = value.trim().toLowerCase();
+  return platformOptions.value.some((option) => option.value === platform)
+    ? (platform as GroupPlatform)
+    : undefined;
+};
+
+const groupPlatformKey = (value: unknown): string => groupPlatformValue(value) || "";
+
+const groupPlatformLabel = (value: unknown): string => {
+  const platform = groupPlatformKey(value);
+  if (!platform) return "—";
+  const translated = t(`admin.groups.platforms.${platform}`, platformLabel(platform));
+  return typeof translated === "string" ? translated : platform;
+};
 
 const platformFilterOptions = computed(() => [
   { value: "", label: t("admin.groups.allPlatforms") },
-  { value: "anthropic", label: "Anthropic" },
-  { value: "openai", label: "OpenAI" },
-  { value: "gemini", label: "Gemini" },
-  { value: "antigravity", label: "Antigravity" },
-  { value: "grok", label: "Grok" },
-  { value: "seedace", label: "Seedace" },
+  ...GROUP_PLATFORM_OPTIONS,
 ]);
 
 const editStatusOptions = computed(() => [
@@ -3144,7 +3579,7 @@ const copyAccountsGroupOptionsForEdit = computed(() => {
 
 const groups = ref<AdminGroup[]>([]);
 const loading = ref(false);
-const usageMap = ref<Map<number, { today_cost: number; total_cost: number }>>(
+const usageMap = ref<Map<number, { today_cost: number; total_cost: number; group_usage_source?: string }>>(
   new Map(),
 );
 const usageLoading = ref(false);
@@ -3181,7 +3616,23 @@ const sortState = reactive({
 let abortController: AbortController | null = null;
 
 const showCreateModal = ref(false);
+const createVideoModelPrices = ref(videoModelPricesToDraft());
+const editVideoModelPrices = ref(videoModelPricesToDraft());
+const initialVideoPriceDraft = ref("");
+const createVideoModelPriceFields = ref<InstanceType<typeof GroupVideoModelPrices>>();
+const editVideoModelPriceFields = ref<InstanceType<typeof GroupVideoModelPrices>>();
+const createSearchPrice = ref("");
+const editSearchPrice = ref("");
+const initialSearchPrice = ref("");
+const createWebSearchPrice = ref("");
+const editWebSearchPrice = ref("");
+const initialWebSearchPrice = ref("");
+const createWebSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
+const editWebSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
+const createSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
+const editSearchPriceField = ref<InstanceType<typeof GroupSearchPriceField>>();
 const showEditModal = ref(false);
+const duplicatingGroupIds = reactive(new Set<number>());
 const showDeleteDialog = ref(false);
 const showSortModal = ref(false);
 const submitting = ref(false);
@@ -3195,6 +3646,19 @@ const rpmOverridesGroup = ref<AdminGroup | null>(null);
 const sortableGroups = ref<AdminGroup[]>([]);
 const createMessagesDispatchDefaults = createDefaultMessagesDispatchFormState();
 const editMessagesDispatchDefaults = createDefaultMessagesDispatchFormState();
+const createModelsListState = reactive(createInitialModelsListState());
+const editModelsListState = reactive(createInitialModelsListState());
+const modelsListEndpoint = (platform: string) =>
+  platform === "gemini" ? "/v1beta/models" : "/v1/models";
+const createModelsListLoading = ref(false);
+const editModelsListLoading = ref(false);
+const modelsListCandidatesTracker = createModelsListCandidatesTracker();
+const createModelsListSelectedCount = computed(
+  () => createModelsListState.items.filter((item) => item.selected).length,
+);
+const editModelsListSelectedCount = computed(
+  () => editModelsListState.items.filter((item) => item.selected).length,
+);
 
 const createForm = reactive({
   name: "",
@@ -3208,6 +3672,7 @@ const createForm = reactive({
   monthly_limit_usd: null as number | null,
   // 图片生成计费配置
   allow_image_generation: false,
+  image_count_billing: false,
   image_rate_independent: false,
   image_rate_multiplier: 1,
   image_price_1k: null as number | null,
@@ -3241,6 +3706,15 @@ const createForm = reactive({
   copy_accounts_from_group_ids: [] as number[],
   // 分组级 RPM 限制（每用户每分钟最大请求数；0 = 不限制）
   rpm_limit: 0 as number,
+  // 任意错误换号（分组级，默认开启）
+  failover_on_any_error: true,
+	long_context_pricing_enabled: true,
+	model_pricing_json: "{}",
+});
+
+const createAllowImageGeneration = computed({
+  get: () => createForm.platform === "grok" || createForm.allow_image_generation,
+  set: (checked: boolean) => { createForm.allow_image_generation = checked; },
 });
 
 // 简单账号类型（用于模型路由选择）
@@ -3439,6 +3913,53 @@ const removeEditRoutingRule = (rule: ModelRoutingRule) => {
   editModelRoutingRules.value.splice(index, 1);
 };
 
+const resetModelsListState = (
+  state: typeof createModelsListState,
+  config?: Parameters<typeof createInitialModelsListState>[0],
+) => {
+  const fresh = createInitialModelsListState(config);
+  state.enabled = fresh.enabled;
+  state.savedModels = fresh.savedModels;
+  state.items = fresh.items;
+  state.dirty = fresh.dirty;
+};
+
+const loadModelsListCandidates = async (
+  mode: "create" | "edit",
+  groupID: number,
+  platform: GroupPlatform,
+) => {
+  const request = { mode, groupID, platform };
+  const requestID = modelsListCandidatesTracker.next(request);
+  const state = mode === "create" ? createModelsListState : editModelsListState;
+  const loadingRef = mode === "create" ? createModelsListLoading : editModelsListLoading;
+  loadingRef.value = true;
+  try {
+    const models = await adminAPI.groups.getModelsListCandidates(groupID, platform);
+    if (!modelsListCandidatesTracker.isCurrent(requestID, request)) {
+      return;
+    }
+    setModelsListCandidates(state, models);
+  } catch (error) {
+    if (!modelsListCandidatesTracker.isCurrent(requestID, request)) {
+      return;
+    }
+    console.error("Error loading group models list candidates:", error);
+  } finally {
+    if (modelsListCandidatesTracker.isCurrent(requestID, request)) {
+      loadingRef.value = false;
+    }
+  }
+};
+
+const moveCreateModelsListItem = (fromIndex: number, toIndex: number) => {
+  moveModelsListItem(createModelsListState, fromIndex, toIndex);
+};
+
+const moveEditModelsListItem = (fromIndex: number, toIndex: number) => {
+  moveModelsListItem(editModelsListState, fromIndex, toIndex);
+};
+
 // 将 UI 格式的路由规则转换为 API 格式
 const convertRoutingRulesToApiFormat = (
   rules: ModelRoutingRule[],
@@ -3498,6 +4019,7 @@ const editForm = reactive({
   monthly_limit_usd: null as number | null,
   // 图片生成计费配置
   allow_image_generation: false,
+  image_count_billing: false,
   image_rate_independent: false,
   image_rate_multiplier: 1,
   image_price_1k: null as number | null,
@@ -3530,8 +4052,12 @@ const editForm = reactive({
   mcp_xml_inject: true,
   // 从分组复制账号
   copy_accounts_from_group_ids: [] as number[],
+	long_context_pricing_enabled: true,
+	model_pricing_json: "{}",
   // 分组级 RPM 限制（每用户每分钟最大请求数；0 = 不限制）
   rpm_limit: 0 as number,
+  // 任意错误换号（分组级，默认开启）
+  failover_on_any_error: true,
 });
 
 type ImagePricingFormState = {
@@ -3656,16 +4182,24 @@ const formatCost = (cost: number): string => {
   return cost.toFixed(2);
 };
 
+const usageSourceLabel = (source?: string): string => {
+  if (source === "realtime_bootstrapping") return "实时回填中"
+  if (source === "degraded") return "实时降级"
+  if (source === "realtime") return "实时数据"
+  return source || ""
+}
+
 const loadUsageSummary = async () => {
   usageLoading.value = true;
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const data = await adminAPI.groups.getUsageSummary(tz);
-    const map = new Map<number, { today_cost: number; total_cost: number }>();
+    const map = new Map<number, { today_cost: number; total_cost: number; group_usage_source?: string }>();
     for (const item of data) {
       map.set(item.group_id, {
         today_cost: item.today_cost,
         total_cost: item.total_cost,
+        group_usage_source: item.group_usage_source,
       });
     }
     usageMap.value = map;
@@ -3733,12 +4267,22 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
   loadGroups();
 };
 
+const openCreateModal = () => {
+  showCreateModal.value = true;
+  loadModelsListCandidates("create", 0, createForm.platform);
+};
+
 const closeCreateModal = () => {
   showCreateModal.value = false;
+  modelsListCandidatesTracker.cancel("create");
+  createModelsListLoading.value = false;
   createModelRoutingRules.value.forEach((rule) => {
     accountSearchRunner.clearKey(getCreateRuleSearchKey(rule));
   });
   clearAllAccountSearchState();
+  createSearchPrice.value = "";
+  createWebSearchPrice.value = "";
+  createVideoModelPrices.value = videoModelPricesToDraft();
   createForm.name = "";
   createForm.description = "";
   createForm.platform = "anthropic";
@@ -3749,6 +4293,7 @@ const closeCreateModal = () => {
   createForm.weekly_limit_usd = null;
   createForm.monthly_limit_usd = null;
   createForm.allow_image_generation = false;
+  createForm.image_count_billing = false;
   createForm.image_rate_independent = false;
   createForm.image_rate_multiplier = 1;
   createForm.image_price_1k = null;
@@ -3767,7 +4312,11 @@ const closeCreateModal = () => {
   createForm.require_privacy_set = false;
   createForm.supported_model_scopes = ["claude", "gemini_text", "gemini_image"];
   createForm.mcp_xml_inject = true;
+	createForm.long_context_pricing_enabled = true;
+  createForm.failover_on_any_error = true;
+	createForm.model_pricing_json = "{}";
   createForm.copy_accounts_from_group_ids = [];
+  resetModelsListState(createModelsListState);
   createModelRoutingRules.value = [];
 };
 
@@ -3790,6 +4339,16 @@ const normalizeOptionalLimit = (
   return Number.isFinite(value) && value > 0 ? value : null;
 };
 
+const parseGroupModelPricing = (raw: string): Record<string, GroupModelPricing> => {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  const parsed: unknown = JSON.parse(trimmed);
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+    throw new Error(t("admin.groups.form.modelPricingInvalid", "逐模型价格必须是 JSON 对象"));
+  }
+  return parsed as Record<string, GroupModelPricing>;
+};
+
 const normalizeImageRateMultiplier = (
   value: number | string | null | undefined,
 ): number => {
@@ -3805,11 +4364,28 @@ const handleCreateGroup = async () => {
     appStore.showError(t("admin.groups.nameRequired"));
     return;
   }
+  const saveWebSearchPrice = createForm.platform === "openai";
+  const webSearchPrice = saveWebSearchPrice ? createWebSearchPriceField.value?.validate(true) : undefined;
+  if (saveWebSearchPrice && webSearchPrice === undefined) return;
+
+  const saveSearchPrice = createForm.platform === "grok";
+  const searchPrice = saveSearchPrice ? createSearchPriceField.value?.validate(true) : undefined;
+  if (saveSearchPrice && searchPrice === undefined) return;
+
+  const validateVideoPrices = createForm.platform === "grok";
+  const videoModelPrices = validateVideoPrices ? createVideoModelPriceFields.value?.validate() : undefined;
+  if (validateVideoPrices && videoModelPrices === undefined) return;
+
   submitting.value = true;
   try {
     // 构建请求数据，包含模型路由配置
     const requestData = {
       ...createForm,
+      allow_image_generation: createAllowImageGeneration.value,
+      ...(videoModelPrices && Object.keys(videoModelPrices).length && { video_model_prices: videoModelPrices }),
+      ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
+      ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
+		model_pricing: parseGroupModelPricing(createForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
         createForm.daily_limit_usd as number | string | null,
       ),
@@ -3822,12 +4398,14 @@ const handleCreateGroup = async () => {
       model_routing: convertRoutingRulesToApiFormat(
         createModelRoutingRules.value,
       ),
+      models_list_config: buildModelsListConfig(createModelsListState),
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         createForm.platform,
         createForm.supported_model_scopes,
       ),
+      image_count_billing: normalizeImageCountBilling(createForm),
       messages_dispatch_model_config:
-        createForm.platform === "openai"
+        supportsMessagesDispatchPlatform(createForm.platform)
           ? messagesDispatchFormStateToConfig({
               allow_messages_dispatch: createForm.allow_messages_dispatch,
               opus_mapped_model: createForm.opus_mapped_model,
@@ -3869,6 +4447,12 @@ const handleCreateGroup = async () => {
 
 const handleEdit = async (group: AdminGroup) => {
   editingGroup.value = group;
+  initialSearchPrice.value = group.search_price_per_1k ?? "";
+  editSearchPrice.value = initialSearchPrice.value;
+  initialWebSearchPrice.value = group.web_search_price_per_call ?? "";
+  editWebSearchPrice.value = initialWebSearchPrice.value;
+  editVideoModelPrices.value = videoModelPricesToDraft(group.video_model_prices);
+  initialVideoPriceDraft.value = JSON.stringify(editVideoModelPrices.value);
   editForm.name = group.name;
   editForm.description = group.description || "";
   editForm.platform = group.platform;
@@ -3880,6 +4464,7 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.weekly_limit_usd = group.weekly_limit_usd;
   editForm.monthly_limit_usd = group.monthly_limit_usd;
   editForm.allow_image_generation = group.allow_image_generation ?? false;
+  editForm.image_count_billing = group.image_count_billing ?? false;
   editForm.image_rate_independent = group.image_rate_independent ?? false;
   editForm.image_rate_multiplier = group.image_rate_multiplier ?? 1;
   editForm.image_price_1k = group.image_price_1k;
@@ -3920,14 +4505,21 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.mcp_xml_inject = group.mcp_xml_inject ?? true;
   editForm.copy_accounts_from_group_ids = []; // 复制账号字段每次编辑时重置为空
   editForm.rpm_limit = group.rpm_limit ?? 0;
+	editForm.long_context_pricing_enabled = group.long_context_pricing_enabled ?? true;
+  editForm.failover_on_any_error = group.failover_on_any_error ?? true;
+	editForm.model_pricing_json = JSON.stringify(group.model_pricing ?? {}, null, 2);
   // 加载模型路由规则（异步加载账号名称）
   editModelRoutingRules.value = await convertApiFormatToRoutingRules(
     group.model_routing,
   );
+  resetModelsListState(editModelsListState, group.models_list_config);
+  loadModelsListCandidates("edit", group.id, group.platform);
   showEditModal.value = true;
 };
 
 const closeEditModal = () => {
+  modelsListCandidatesTracker.cancel("edit");
+  editModelsListLoading.value = false;
   editModelRoutingRules.value.forEach((rule) => {
     accountSearchRunner.clearKey(getEditRuleSearchKey(rule));
   });
@@ -3937,6 +4529,7 @@ const closeEditModal = () => {
   editModelRoutingRules.value = [];
   editForm.copy_accounts_from_group_ids = [];
   resetMessagesDispatchFormState(editForm);
+  resetModelsListState(editModelsListState);
 };
 
 const handleUpdateGroup = async () => {
@@ -3946,11 +4539,28 @@ const handleUpdateGroup = async () => {
     return;
   }
 
+  const saveWebSearchPrice = editForm.platform === "openai" && editWebSearchPrice.value !== initialWebSearchPrice.value;
+  const webSearchPrice = saveWebSearchPrice ? editWebSearchPriceField.value?.validate(true) : undefined;
+  if (saveWebSearchPrice && webSearchPrice === undefined) return;
+
+  const saveSearchPrice = editForm.platform === "grok" && editSearchPrice.value !== initialSearchPrice.value;
+  const searchPrice = saveSearchPrice ? editSearchPriceField.value?.validate(true) : undefined;
+  if (saveSearchPrice && searchPrice === undefined) return;
+
+  const validateVideoPrices = editForm.platform === "grok" &&
+    JSON.stringify(editVideoModelPrices.value) !== initialVideoPriceDraft.value;
+  const videoModelPrices = validateVideoPrices ? editVideoModelPriceFields.value?.validate() : undefined;
+  if (validateVideoPrices && videoModelPrices === undefined) return;
+
   submitting.value = true;
   try {
     // 转换 fallback_group_id: null -> 0 (后端使用 0 表示清除)
     const payload = {
       ...editForm,
+      ...(videoModelPrices && { video_model_prices: videoModelPrices }),
+      ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
+      ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
+		model_pricing: parseGroupModelPricing(editForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
         editForm.daily_limit_usd as number | string | null,
       ),
@@ -3972,12 +4582,14 @@ const handleUpdateGroup = async () => {
       model_routing: convertRoutingRulesToApiFormat(
         editModelRoutingRules.value,
       ),
+      models_list_config: buildModelsListConfig(editModelsListState),
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         editForm.platform,
         editForm.supported_model_scopes,
       ),
+      image_count_billing: normalizeImageCountBilling(editForm),
       messages_dispatch_model_config:
-        editForm.platform === "openai"
+        supportsMessagesDispatchPlatform(editForm.platform)
           ? messagesDispatchFormStateToConfig({
               allow_messages_dispatch: editForm.allow_messages_dispatch,
               opus_mapped_model: editForm.opus_mapped_model,
@@ -4066,6 +4678,25 @@ const confirmDelete = async () => {
   }
 };
 
+const handleDuplicate = async (group: AdminGroup) => {
+  if (duplicatingGroupIds.has(group.id)) return;
+  duplicatingGroupIds.add(group.id);
+  try {
+    const copy = await adminAPI.groups.duplicate(group.id);
+    appStore.showSuccess(
+      t("admin.groups.duplicateSuccess", { name: copy.name }),
+    );
+    loadGroups();
+  } catch (error: any) {
+    appStore.showError(
+      extractApiErrorMessage(error, t("admin.groups.duplicateFailed")),
+    );
+    console.error("Error duplicating group:", error);
+  } finally {
+    duplicatingGroupIds.delete(group.id);
+  }
+};
+
 // 监听 subscription_type 变化，订阅模式时 is_exclusive 默认为 true
 watch(
   () => createForm.subscription_type,
@@ -4083,12 +4714,16 @@ watch(
     if (!["anthropic", "antigravity"].includes(newVal)) {
       createForm.fallback_group_id_on_invalid_request = null;
     }
-    if (newVal !== "openai") {
+    if (!supportsMessagesDispatchPlatform(newVal)) {
       resetMessagesDispatchFormState(createForm);
     }
     if (!["openai", "antigravity", "anthropic", "gemini", "seedace"].includes(newVal)) {
       createForm.require_oauth_only = false;
       createForm.require_privacy_set = false;
+    }
+    resetModelsListState(createModelsListState);
+    if (showCreateModal.value) {
+      loadModelsListCandidates("create", 0, newVal);
     }
   },
 );
@@ -4099,28 +4734,34 @@ watch(
     if (!["anthropic", "antigravity"].includes(newVal)) {
       editForm.fallback_group_id_on_invalid_request = null;
     }
-    if (newVal !== "openai") {
+    if (!supportsMessagesDispatchPlatform(newVal)) {
       resetMessagesDispatchFormState(editForm);
     }
     if (!["openai", "antigravity", "anthropic", "gemini", "seedace"].includes(newVal)) {
       editForm.require_oauth_only = false;
       editForm.require_privacy_set = false;
     }
+    if (editingGroup.value && showEditModal.value) {
+      resetModelsListState(editModelsListState, editForm.platform === editingGroup.value.platform ? editingGroup.value.models_list_config : undefined);
+      loadModelsListCandidates("edit", editingGroup.value.id, newVal);
+    }
+  },
+);
+
+// 「允许生图」关闭或平台不是 openai 时，按张计费不适用，表单同步置为 false。
+watch(
+  () => [createForm.platform, createForm.allow_image_generation],
+  () => {
+    createForm.image_count_billing = normalizeImageCountBilling(createForm);
   },
 );
 
 watch(
-  () => editForm.platform,
-  (newVal) => {
-    if (!['anthropic', 'antigravity'].includes(newVal)) {
-      editForm.fallback_group_id_on_invalid_request = null
-    }
-    if (newVal !== 'openai') {
-      editForm.allow_messages_dispatch = false
-      editForm.default_mapped_model = ''
-    }
-  }
-)
+  () => [editForm.platform, editForm.allow_image_generation],
+  () => {
+    editForm.image_count_billing = normalizeImageCountBilling(editForm);
+  },
+);
 
 // 点击外部关闭账号搜索下拉框
 const handleClickOutside = (event: MouseEvent) => {

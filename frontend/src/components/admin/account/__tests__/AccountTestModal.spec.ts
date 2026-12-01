@@ -33,7 +33,7 @@ vi.mock('vue-i18n', async () => {
         if (key === 'admin.accounts.imageReceived' && params?.count) {
           return `received-${params.count}`
         }
-        return messages[key] || key
+        return (messages[key] || key) + (params?.mode ? `:${params.mode}` : '')
       }
     })
   }
@@ -59,14 +59,14 @@ function createStreamResponse(lines: string[]) {
   } as Response
 }
 
-function mountModal() {
+function mountModal(platform = 'gemini') {
   return mount(AccountTestModal, {
     props: {
       show: false,
       account: {
         id: 42,
         name: 'Gemini Image Test',
-        platform: 'gemini',
+        platform,
         type: 'apikey',
         status: 'active'
       }
@@ -143,5 +143,116 @@ describe('AccountTestModal', () => {
     const preview = wrapper.find('img[alt="test-image-1"]')
     expect(preview.exists()).toBe(true)
     expect(preview.attributes('src')).toBe('data:image/png;base64,QUJD')
+    wrapper.unmount()
+  })
+
+  it.each(['text', 'image', 'video', 'search'])('describes the selected Grok %s request without claiming it sent a fixed prompt', async (mode) => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(createStreamResponse([
+      'data: {"type":"test_start"}\n',
+      'data: {"type":"test_complete","success":true}\n'
+    ]))
+    const wrapper = mountModal('grok')
+    await wrapper.setProps({ show: true })
+    await wrapper.get('select[name=mode]').setValue(mode)
+    const namespace = 'admin.accounts.accountTestMedia'
+    const modeLabel = `${namespace}.modes.${mode}`
+    expect(wrapper.text()).toContain(`${namespace}.modeSummary:${modeLabel}`)
+    expect(wrapper.text()).not.toContain('admin.accounts.testPrompt')
+
+    await wrapper.get('textarea').setValue('custom fixture prompt')
+    await wrapper.findAll('button').find(button => button.text().includes('admin.accounts.startTest'))!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain(`${namespace}.sendingModeRequest:${modeLabel}`)
+    expect(wrapper.text()).not.toContain('admin.accounts.sendingTestMessage')
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ mode, prompt: 'custom fixture prompt' })
+    wrapper.unmount()
+  })
+
+  it('renders every bounded Grok image event and still drops unbounded or non-raster ones', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(createStreamResponse([
+      'data: {"type":"image","image_url":"data:image/png;base64,QUJD","mime_type":"image/png"}\n',
+      'data: {"type":"image","image_url":"https://fixture.invalid/unsafe.png","mime_type":"image/png"}\n',
+      'data: {"type":"image","image_url":"data:image/svg+xml;base64,QUJD","mime_type":"image/svg+xml"}\n',
+      'data: {"type":"image","image_url":"data:image/jpeg;base64,REVG","mime_type":"image/jpeg"}\n',
+      'data: {"type":"test_complete","success":true}\n',
+    ]))
+    const wrapper = mountModal('grok')
+    await wrapper.setProps({ show: true })
+    await wrapper.get('select[name=mode]').setValue('image')
+    await wrapper.findAll('button').find(button => button.text().includes('admin.accounts.startTest'))!.trigger('click')
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ mode: 'image' })
+    const previews = wrapper.findAll('img[alt^="test-image-"]')
+    expect(previews.map((img) => img.attributes('src'))).toEqual([
+      'data:image/png;base64,QUJD',
+      'data:image/jpeg;base64,REVG',
+    ])
+    expect(wrapper.text()).toContain('received-1')
+    expect(wrapper.text()).toContain('received-2')
+    wrapper.unmount()
+  })
+
+  it('sends Grok video mode with the selected first frame and removes the preview on mode changes', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(createStreamResponse([
+      'data: {"type":"video","video_url":"https://fixture.invalid/unsafe.mp4","mime_type":"video/mp4"}\n',
+      'data: {"type":"video","video_url":"data:video/mp4;base64,QUJD","mime_type":"video/mp4"}\n',
+      'data: {"type":"test_complete","success":true}\n',
+    ]))
+    const wrapper = mountModal('grok')
+    await wrapper.setProps({ show: true })
+    const mode = wrapper.get('select[name=mode]')
+    expect(wrapper.get('label[for="' + mode.attributes('id') + '"]').exists()).toBe(true)
+    await mode.setValue('video')
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGMw7liFFTEMLQkAwgZZQeqvPaYAAAAASUVORK5CYII='
+    const file = new File([Uint8Array.from(atob(png), byte => byte.charCodeAt(0))], 'first-frame.png', { type: 'image/png' })
+    const picker = wrapper.get('input[type=file]')
+    Object.defineProperty(picker.element, 'files', { configurable: true, value: [file] })
+    await picker.trigger('change')
+    await expect.poll(() => wrapper.find('img').exists()).toBe(true)
+    await wrapper.get('input[name=model_id]').setValue('  grok-imagine-video  ')
+    await wrapper.get('textarea').setValue(' animate this ')
+    await wrapper.findAll('button').find(button => button.text().includes('admin.accounts.startTest'))!.trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      mode: 'video', model_id: 'grok-imagine-video', prompt: 'animate this', image_data_url: `data:image/png;base64,${png}`,
+    })
+    expect(wrapper.get('video').attributes('src')).toBe('data:video/mp4;base64,QUJD')
+    expect(wrapper.get('video').attributes()).toHaveProperty('controls')
+    expect(wrapper.find('input[type=url]').exists()).toBe(false)
+    await mode.setValue('search')
+    expect(wrapper.find('video').exists()).toBe(false)
+    expect(wrapper.find('input[name=model_id], input[type=file]').exists()).toBe(false)
+    expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('')
+    fetchMock.mockResolvedValueOnce(createStreamResponse(['data: {"type":"test_complete","success":true}']))
+    await wrapper.findAll('button').find(button => button.text().includes('admin.accounts.startTest'))!.trigger('click')
+    await flushPromises()
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ mode: 'search', prompt: '' })
+    wrapper.unmount()
+  })
+
+  it('aborts a replaced account stream and ignores its late preview', async () => {
+    const fetchMock = vi.mocked(fetch)
+    let resolve!: (value: Response) => void
+    fetchMock.mockReturnValueOnce(new Promise<Response>(done => { resolve = done }))
+    const wrapper = mountModal('grok')
+    await wrapper.setProps({ show: true })
+    await wrapper.get('select').setValue('video')
+    await wrapper.findAll('button').find(button => button.text().includes('admin.accounts.startTest'))!.trigger('click')
+    expect(wrapper.get<HTMLSelectElement>('select').element.disabled).toBe(true)
+    await wrapper.setProps({ account: { ...wrapper.props('account')!, id: 43 } })
+    expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    resolve(createStreamResponse(['data: {"type":"video","video_url":"data:video/mp4;base64,QUJD","mime_type":"video/mp4"}\n']))
+    await flushPromises()
+    expect(wrapper.find('video').exists()).toBe(false)
+    expect(wrapper.get<HTMLSelectElement>('select').element.value).toBe('text')
+    expect(wrapper.get<HTMLSelectElement>('select').element.disabled).toBe(false)
+    wrapper.unmount()
   })
 })

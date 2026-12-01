@@ -25,6 +25,59 @@ func TestParseGatewayRequest(t *testing.T) {
 	require.False(t, parsed.ThinkingEnabled)
 }
 
+func TestValidateHaiku55Sampling(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{name: "top_p default accepted", body: `{"top_p":0.99}`},
+		{name: "top_p alone not injected temperature", body: `{"top_p":0.99}`},
+		{name: "default temperature accepted", body: `{"temperature":1}`},
+		{name: "nondefault top_p rejected", body: `{"top_p":0.9}`, wantErr: true},
+		{name: "top_p 0.995 rejected", body: `{"top_p":0.995}`, wantErr: true},
+		{name: "top_p 1 rejected", body: `{"top_p":1}`, wantErr: true},
+		{name: "nondefault temperature rejected", body: `{"temperature":0.5}`, wantErr: true},
+		{name: "both rejected", body: `{"temperature":1,"top_p":0.99}`, wantErr: true},
+		{name: "wrong type rejected", body: `{"top_p":"0.99"}`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateHaiku55Sampling([]byte(tt.body), "claude-haiku-5-5")
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+	t.Run("Sonnet 5.5 is not subject to the Haiku top_p check", func(t *testing.T) {
+		for _, body := range []string{`{"top_p":0.99}`, `{"top_p":0.995}`, `{"top_p":1}`} {
+			require.NoError(t, ValidateHaiku55Sampling([]byte(body), "claude-sonnet-5-5"), body)
+		}
+	})
+	require.NoError(t, ValidateHaiku55Sampling([]byte(`{"temperature":0.5,"top_p":0.8}`), "claude-sonnet-4-6"))
+}
+
+func TestParsedRequestReleaseParsedObjectGraph(t *testing.T) {
+	parsed := &ParsedRequest{System: map[string]any{"prompt": "large"}, Messages: []any{map[string]any{"content": "large"}}}
+	parsed.ReleaseParsedObjectGraph()
+	require.Nil(t, parsed.System)
+	require.Nil(t, parsed.Messages)
+}
+
+func TestParseGatewayRequest_NormalizesClaudeCodeOneMillionSuffix(t *testing.T) {
+	body := []byte(`{"model":"claude-sonnet-4-6[1m][1m]","messages":[]}`)
+	parsed, err := ParseGatewayRequest(body, domain.PlatformAnthropic)
+	require.NoError(t, err)
+	require.Equal(t, "claude-sonnet-4-6", parsed.Model)
+	require.JSONEq(t, `{"model":"claude-sonnet-4-6","messages":[]}`, string(parsed.Body))
+
+	otherProtocol, err := ParseGatewayRequest(body, domain.PlatformOpenAI)
+	require.NoError(t, err)
+	require.Equal(t, "claude-sonnet-4-6[1m][1m]", otherProtocol.Model)
+}
+
 func TestParseGatewayRequest_ThinkingEnabled(t *testing.T) {
 	body := []byte(`{"model":"claude-sonnet-4-5","thinking":{"type":"enabled"},"messages":[{"content":"hi"}]}`)
 	parsed, err := ParseGatewayRequest(body, "")
@@ -402,12 +455,12 @@ func TestFilterThinkingBlocksForRetry_DropsThinkingBlockWithEmptyContent(t *test
 	_, hasThinking := req["thinking"]
 	require.False(t, hasThinking, "top-level thinking should be removed")
 
-	msgs := req["messages"].([]any)
-	assistant := msgs[1].(map[string]any)
-	content := assistant["content"].([]any)
+	msgs := mustAs[[]any](t, req["messages"])
+	assistant := mustAs[map[string]any](t, msgs[1])
+	content := mustAs[[]any](t, assistant["content"])
 	require.Len(t, content, 1, "empty thinking block should be dropped, only text remains")
-	require.Equal(t, "text", content[0].(map[string]any)["type"])
-	require.Equal(t, "Answer", content[0].(map[string]any)["text"])
+	require.Equal(t, "text", mustAs[map[string]any](t, content[0])["type"])
+	require.Equal(t, "Answer", mustAs[map[string]any](t, content[0])["text"])
 }
 
 func TestFilterThinkingBlocksForRetry_EmptyContentGetsPlaceholder(t *testing.T) {
@@ -452,16 +505,16 @@ func TestFilterThinkingBlocksForRetry_StripsEmptyTextBlocks(t *testing.T) {
 	require.True(t, ok)
 
 	// First message: empty text block stripped, "hello" preserved
-	msg0 := msgs[0].(map[string]any)
-	content0 := msg0["content"].([]any)
+	msg0 := mustAs[map[string]any](t, msgs[0])
+	content0 := mustAs[[]any](t, msg0["content"])
 	require.Len(t, content0, 1)
-	require.Equal(t, "hello", content0[0].(map[string]any)["text"])
+	require.Equal(t, "hello", mustAs[map[string]any](t, content0[0])["text"])
 
 	// Second message: only had empty text block → gets placeholder
-	msg1 := msgs[1].(map[string]any)
-	content1 := msg1["content"].([]any)
+	msg1 := mustAs[map[string]any](t, msgs[1])
+	content1 := mustAs[[]any](t, msg1["content"])
 	require.Len(t, content1, 1)
-	block1 := content1[0].(map[string]any)
+	block1 := mustAs[map[string]any](t, content1[0])
 	require.Equal(t, "text", block1["type"])
 	require.NotEmpty(t, block1["text"])
 }
@@ -483,15 +536,15 @@ func TestFilterThinkingBlocksForRetry_StripsNestedEmptyTextInToolResult(t *testi
 
 	var req map[string]any
 	require.NoError(t, json.Unmarshal(out, &req))
-	msgs := req["messages"].([]any)
-	msg0 := msgs[0].(map[string]any)
-	content0 := msg0["content"].([]any)
+	msgs := mustAs[[]any](t, req["messages"])
+	msg0 := mustAs[map[string]any](t, msgs[0])
+	content0 := mustAs[[]any](t, msg0["content"])
 	require.Len(t, content0, 1)
-	toolResult := content0[0].(map[string]any)
+	toolResult := mustAs[map[string]any](t, content0[0])
 	require.Equal(t, "tool_result", toolResult["type"])
-	nestedContent := toolResult["content"].([]any)
+	nestedContent := mustAs[[]any](t, toolResult["content"])
 	require.Len(t, nestedContent, 1)
-	require.Equal(t, "valid result", nestedContent[0].(map[string]any)["text"])
+	require.Equal(t, "valid result", mustAs[map[string]any](t, nestedContent[0])["text"])
 }
 
 func TestFilterThinkingBlocksForRetry_NestedAllEmptyGetsEmptySlice(t *testing.T) {
@@ -511,12 +564,12 @@ func TestFilterThinkingBlocksForRetry_NestedAllEmptyGetsEmptySlice(t *testing.T)
 
 	var req map[string]any
 	require.NoError(t, json.Unmarshal(out, &req))
-	msgs := req["messages"].([]any)
-	msg0 := msgs[0].(map[string]any)
-	content0 := msg0["content"].([]any)
+	msgs := mustAs[[]any](t, req["messages"])
+	msg0 := mustAs[map[string]any](t, msgs[0])
+	content0 := mustAs[[]any](t, msg0["content"])
 	require.Len(t, content0, 2)
-	toolResult := content0[0].(map[string]any)
-	nestedContent := toolResult["content"].([]any)
+	toolResult := mustAs[map[string]any](t, content0[0])
+	nestedContent := mustAs[[]any](t, toolResult["content"])
 	require.Len(t, nestedContent, 0)
 }
 
@@ -526,10 +579,10 @@ func TestStripEmptyTextBlocks(t *testing.T) {
 		out := StripEmptyTextBlocks(input)
 		var req map[string]any
 		require.NoError(t, json.Unmarshal(out, &req))
-		msgs := req["messages"].([]any)
-		content := msgs[0].(map[string]any)["content"].([]any)
+		msgs := mustAs[[]any](t, req["messages"])
+		content := mustAs[[]any](t, mustAs[map[string]any](t, msgs[0])["content"])
 		require.Len(t, content, 1)
-		require.Equal(t, "hello", content[0].(map[string]any)["text"])
+		require.Equal(t, "hello", mustAs[map[string]any](t, content[0])["text"])
 	})
 
 	t.Run("strips nested empty text in tool_result", func(t *testing.T) {
@@ -537,12 +590,12 @@ func TestStripEmptyTextBlocks(t *testing.T) {
 		out := StripEmptyTextBlocks(input)
 		var req map[string]any
 		require.NoError(t, json.Unmarshal(out, &req))
-		msgs := req["messages"].([]any)
-		content := msgs[0].(map[string]any)["content"].([]any)
-		toolResult := content[0].(map[string]any)
-		nestedContent := toolResult["content"].([]any)
+		msgs := mustAs[[]any](t, req["messages"])
+		content := mustAs[[]any](t, mustAs[map[string]any](t, msgs[0])["content"])
+		toolResult := mustAs[map[string]any](t, content[0])
+		nestedContent := mustAs[[]any](t, toolResult["content"])
 		require.Len(t, nestedContent, 1)
-		require.Equal(t, "ok", nestedContent[0].(map[string]any)["text"])
+		require.Equal(t, "ok", mustAs[map[string]any](t, nestedContent[0])["text"])
 	})
 
 	t.Run("no-op when no empty text", func(t *testing.T) {
@@ -557,10 +610,10 @@ func TestStripEmptyTextBlocks(t *testing.T) {
 		out := StripEmptyTextBlocks(input)
 		var req map[string]any
 		require.NoError(t, json.Unmarshal(out, &req))
-		msgs := req["messages"].([]any)
-		content := msgs[0].(map[string]any)["content"].([]any)
+		msgs := mustAs[[]any](t, req["messages"])
+		content := mustAs[[]any](t, mustAs[map[string]any](t, msgs[0])["content"])
 		require.Len(t, content, 1)
-		toolResult := content[0].(map[string]any)
+		toolResult := mustAs[map[string]any](t, content[0])
 		require.Equal(t, "tool_result", toolResult["type"])
 		require.Equal(t, "string content", toolResult["content"])
 	})
@@ -571,14 +624,14 @@ func TestStripEmptyTextBlocks(t *testing.T) {
 		out := StripEmptyTextBlocks(input)
 		var req map[string]any
 		require.NoError(t, json.Unmarshal(out, &req))
-		msgs := req["messages"].([]any)
-		content := msgs[0].(map[string]any)["content"].([]any)
-		outer := content[0].(map[string]any)
-		innerContent := outer["content"].([]any)
-		inner := innerContent[0].(map[string]any)
-		deepContent := inner["content"].([]any)
+		msgs := mustAs[[]any](t, req["messages"])
+		content := mustAs[[]any](t, mustAs[map[string]any](t, msgs[0])["content"])
+		outer := mustAs[map[string]any](t, content[0])
+		innerContent := mustAs[[]any](t, outer["content"])
+		inner := mustAs[map[string]any](t, innerContent[0])
+		deepContent := mustAs[[]any](t, inner["content"])
 		require.Len(t, deepContent, 1)
-		require.Equal(t, "deep", deepContent[0].(map[string]any)["text"])
+		require.Equal(t, "deep", mustAs[map[string]any](t, deepContent[0])["text"])
 	})
 }
 
@@ -1127,9 +1180,9 @@ func buildLargeJSON() []byte {
 			b.WriteByte(',')
 		}
 		if i%2 == 0 {
-			b.WriteString(fmt.Sprintf(`{"role":"user","content":"This is user message number %d with some extra padding text to make the message reasonably long for benchmarking purposes. Lorem ipsum dolor sit amet."}`, i))
+			fmt.Fprintf(&b, `{"role":"user","content":"This is user message number %d with some extra padding text to make the message reasonably long for benchmarking purposes. Lorem ipsum dolor sit amet."}`, i)
 		} else {
-			b.WriteString(fmt.Sprintf(`{"role":"assistant","content":[{"type":"text","text":"This is assistant response number %d. I will provide a detailed answer with multiple sentences to simulate real conversation content for benchmark testing."}]}`, i))
+			fmt.Fprintf(&b, `{"role":"assistant","content":[{"type":"text","text":"This is assistant response number %d. I will provide a detailed answer with multiple sentences to simulate real conversation content for benchmark testing."}]}`, i)
 		}
 	}
 

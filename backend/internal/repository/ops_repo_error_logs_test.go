@@ -10,6 +10,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOpsAccountAuthProviderHealthQuery(t *testing.T) {
+	filter := &service.OpsErrorLogFilter{ProviderHealth: true, Owner: "provider", View: "all"}
+	where, args := buildOpsErrorLogsWhere(filter)
+	require.Contains(t, where, "e.error_phase IN ('upstream', 'account_auth')")
+	require.NotContains(t, where, "COALESCE(e.status_code, 0) >= 400")
+	require.Equal(t, []any{"provider"}, args)
+
+	filter.Phase = "account_auth"
+	where, args = buildOpsErrorLogsWhere(filter)
+	require.Contains(t, where, "e.error_phase = $1")
+	require.Equal(t, []any{"account_auth", "provider"}, args)
+
+	where, _ = buildOpsErrorLogsWhere(&service.OpsErrorLogFilter{View: "all"})
+	require.Contains(t, where, "COALESCE(e.status_code, 0) >= 400")
+	require.NotContains(t, where, "account_auth")
+}
+
+func TestOpsAccountAuthObservedStatusZeroIsNotNull(t *testing.T) {
+	zero := 0
+	value, err := opsObservedStatus(&zero).Value()
+	require.NoError(t, err)
+	require.Equal(t, int64(0), value)
+	value, err = opsObservedStatus(nil).Value()
+	require.NoError(t, err)
+	require.Nil(t, value)
+}
+
 func TestListErrorLogs_PlatformSLADetailsScansRows(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -87,9 +88,10 @@ func (s *grokImportProbeStub) snapshot() (map[int64]int, int, bool) {
 }
 
 type grokImportProbeSchedulerTestSnapshot struct {
-	queued     int
-	workers    int
-	maxWorkers int
+	queued      int
+	outstanding int
+	workers     int
+	maxWorkers  int
 }
 
 func snapshotGrokImportProbeScheduler(s *grokImportProbeScheduler) grokImportProbeSchedulerTestSnapshot {
@@ -99,9 +101,10 @@ func snapshotGrokImportProbeScheduler(s *grokImportProbeScheduler) grokImportPro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return grokImportProbeSchedulerTestSnapshot{
-		queued:     len(s.queue),
-		workers:    s.workers,
-		maxWorkers: s.maxWorkers,
+		queued:      len(s.queue),
+		outstanding: len(s.outstanding),
+		workers:     s.workers,
+		maxWorkers:  s.maxWorkers,
 	}
 }
 
@@ -141,45 +144,90 @@ func TestGrokImportProbeSchedulerProbesSingleAccountOnce(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
-func TestGrokImportProbeSchedulerQueuesBatchWithoutPerTaskGoroutines(t *testing.T) {
-	const taskCount = 100
+func TestGrokImportProbeSchedulerBoundsQueueAndDeduplicates(t *testing.T) {
+	const workerCount, firstID = 3, 101
+	const acceptedCount = workerCount + grokImportProbeQueueLimit
+	const droppedID = firstID + acceptedCount
 	release := make(chan struct{})
-	scheduler := newGrokImportProbeScheduler(3, time.Second)
-	prober := newGrokImportProbeStub(taskCount)
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	scheduler := newGrokImportProbeScheduler(workerCount, 5*time.Second)
+	prober := newGrokImportProbeStub(acceptedCount + 4)
 	prober.block = release
 	prober.failures[150] = infraerrors.New(502, "GROK_TEST_PROBE_FAILED", "sensitive-upstream-body")
 
-	for id := int64(101); id < 101+taskCount; id++ {
+	for id := int64(firstID); id < firstID+workerCount; id++ {
 		scheduler.schedule(prober, newGrokOAuthImportAccount(id))
 	}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < workerCount; i++ {
 		awaitGrokProbeSignal(t, prober.started)
 	}
-	snapshot := snapshotGrokImportProbeScheduler(scheduler)
-	require.Equal(t, 97, snapshot.queued)
-	require.Equal(t, 3, snapshot.workers)
-	require.Equal(t, 3, snapshot.maxWorkers)
-	select {
-	case id := <-prober.started:
-		t.Fatalf("probe %d started before a concurrency slot was released", id)
-	case <-time.After(75 * time.Millisecond):
+	// Duplicate the running account before the queue fills. Then duplicate a
+	// queued account; neither may consume a pending slot.
+	scheduler.schedule(prober, newGrokOAuthImportAccount(firstID))
+	for id := int64(firstID + workerCount); id < droppedID; id++ {
+		scheduler.schedule(prober, newGrokOAuthImportAccount(id))
+		scheduler.schedule(prober, newGrokOAuthImportAccount(id))
 	}
-	close(release)
-	for i := 0; i < taskCount; i++ {
+	scheduler.schedule(prober, newGrokOAuthImportAccount(droppedID))
+	snapshot := snapshotGrokImportProbeScheduler(scheduler)
+	require.Equal(t, grokImportProbeQueueLimit, snapshot.queued)
+	require.Equal(t, acceptedCount, snapshot.outstanding)
+	require.Equal(t, workerCount, snapshot.workers)
+	require.Equal(t, workerCount, snapshot.maxWorkers)
+	unblock()
+	for i := 0; i < acceptedCount; i++ {
 		awaitGrokProbeSignal(t, prober.done)
 	}
-
-	calls, maxActive, _ := prober.snapshot()
-	require.Len(t, calls, taskCount)
-	for id := int64(101); id < 101+taskCount; id++ {
-		require.Equal(t, 1, calls[id])
-	}
-	require.Equal(t, 3, maxActive)
 	require.Eventually(t, func() bool {
 		snapshot = snapshotGrokImportProbeScheduler(scheduler)
-		return snapshot.queued == 0 && snapshot.workers == 0
+		return snapshot.queued == 0 && snapshot.workers == 0 && snapshot.outstanding == 0
 	}, time.Second, 10*time.Millisecond)
-	require.Equal(t, 3, snapshot.maxWorkers)
+	calls, maxActive, _ := prober.snapshot()
+	require.Len(t, calls, acceptedCount)
+	for id := int64(firstID); id < droppedID; id++ {
+		require.Equal(t, 1, calls[id])
+	}
+	require.NotContains(t, calls, int64(droppedID))
+	require.Equal(t, workerCount, maxActive)
+	// A rejected task can be submitted later; a failed task can be resubmitted.
+	for _, id := range []int64{droppedID, 150} {
+		scheduler.schedule(prober, newGrokOAuthImportAccount(id))
+		require.Equal(t, id, awaitGrokProbeSignal(t, prober.done))
+	}
+}
+
+func TestGrokImportProbeSchedulerGivesQueuedAccountAFullDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := newGrokImportProbeScheduler(defaultGrokImportProbeScheduler.concurrency, defaultGrokImportProbeScheduler.timeout)
+		prober := newGrokImportProbeStub(4)
+		prober.block = make(chan struct{})
+		start := time.Now()
+		for id := int64(1); id <= 4; id++ {
+			scheduler.schedule(prober, newGrokOAuthImportAccount(id))
+		}
+		scheduler.schedule(prober, newGrokOAuthImportAccount(4))
+
+		synctest.Wait()
+		require.Len(t, prober.started, 3)
+		require.ElementsMatch(t, []int64{1, 2, 3}, []int64{<-prober.started, <-prober.started, <-prober.started})
+		require.Equal(t, 1, snapshotGrokImportProbeScheduler(scheduler).queued)
+		require.Equal(t, int64(4), <-prober.started)
+		require.Equal(t, 25*time.Second, time.Since(start))
+
+		time.Sleep(24 * time.Second)
+		synctest.Wait()
+		require.Len(t, prober.done, 3)
+		require.ElementsMatch(t, []int64{1, 2, 3}, []int64{<-prober.done, <-prober.done, <-prober.done})
+		require.Equal(t, int64(4), <-prober.done)
+		require.Equal(t, 50*time.Second, time.Since(start))
+
+		synctest.Wait()
+		calls, maxActive, _ := prober.snapshot()
+		require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1, 4: 1}, calls)
+		require.Equal(t, 3, maxActive)
+		require.Zero(t, snapshotGrokImportProbeScheduler(scheduler).outstanding)
+	})
 }
 
 func TestGrokImportProbeSchedulerTimeoutCancelsProbe(t *testing.T) {
@@ -212,8 +260,25 @@ func TestGrokImportProbeSchedulerSkipsMissingServiceAndNonGrokAccounts(t *testin
 	require.Empty(t, calls)
 }
 
+type grokImportProbeLogBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *grokImportProbeLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *grokImportProbeLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
 func TestGrokImportProbeFailureLogDoesNotIncludeErrorMessage(t *testing.T) {
-	var logs bytes.Buffer
+	var logs grokImportProbeLogBuffer
 	previousLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(previousLogger)
@@ -225,8 +290,10 @@ func TestGrokImportProbeFailureLogDoesNotIncludeErrorMessage(t *testing.T) {
 	awaitGrokProbeSignal(t, prober.done)
 
 	require.Eventually(t, func() bool {
-		return bytes.Contains(logs.Bytes(), []byte("grok_import_active_probe_failed"))
+		snapshot := snapshotGrokImportProbeScheduler(scheduler)
+		return snapshot.queued == 0 && snapshot.workers == 0
 	}, time.Second, 10*time.Millisecond)
+	require.Contains(t, logs.String(), "grok_import_active_probe_failed")
 	require.Contains(t, logs.String(), "GROK_TEST_PROBE_FAILED")
 	require.NotContains(t, logs.String(), "refresh-token-secret")
 }

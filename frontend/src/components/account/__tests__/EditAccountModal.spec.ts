@@ -145,6 +145,59 @@ function buildAccount() {
   } as any
 }
 
+function buildVertexAccount() {
+  return {
+    id: 2,
+    name: 'Vertex SA',
+    notes: '',
+    platform: 'gemini',
+    type: 'service_account',
+    credentials: {
+      service_account_json: '{"type":"service_account","client_email":"sa@example.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----\\n"}',
+      project_id: 'demo-project',
+      client_email: 'sa@example.iam.gserviceaccount.com',
+      location: 'us-central1',
+      tier_id: 'vertex'
+    },
+    extra: {},
+    proxy_id: null,
+    concurrency: 1,
+    priority: 1,
+    rate_multiplier: 1,
+    status: 'active',
+    group_ids: [],
+    expires_at: null,
+    auto_pause_on_expired: false
+  } as any
+}
+
+function buildAntigravityAccount(projectId = 'configured-project') {
+  return {
+    id: 3,
+    name: 'Antigravity OAuth',
+    notes: '',
+    platform: 'antigravity',
+    type: 'oauth',
+    credentials: {
+      antigravity_project_id: projectId,
+      project_id: 'synthetic-onboard-project',
+      plan_type: 'pro',
+      model_mapping: {
+        'gemini-2.5-flash': 'gemini-2.5-flash'
+      }
+    },
+    extra: {},
+    proxy_id: null,
+    concurrency: 1,
+    priority: 1,
+    rate_multiplier: 1,
+    status: 'active',
+    group_ids: [],
+    expires_at: null,
+    auto_pause_on_expired: false
+  } as any
+}
+
 function mountModal(account = buildAccount()) {
   return mount(EditAccountModal, {
     props: {
@@ -416,4 +469,133 @@ describe('EditAccountModal', () => {
     expect(fetchUpstreamModelsMock).not.toHaveBeenCalled()
   })
 
+  it('persists and reloads model scope while legacy rules default to account', async () => {
+    const account = buildAccount()
+    account.credentials.temp_unschedulable_enabled = true
+    account.credentials.temp_unschedulable_rules = [{ error_code: 503, keywords: ['busy'], duration_minutes: 5 }]
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const scope = '[aria-label="admin.accounts.tempUnschedulable.scope"]'
+    expect((wrapper.get(scope).element as HTMLSelectElement).value).toBe('account')
+    await wrapper.get(scope).setValue('model')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    const credentials = updateAccountMock.mock.calls[0]?.[1]?.credentials
+    expect(credentials.temp_unschedulable_rules[0].scope).toBe('model')
+    await wrapper.setProps({ account: { ...account, credentials }, show: false })
+    await wrapper.setProps({ show: true })
+    expect((wrapper.get(scope).element as HTMLSelectElement).value).toBe('model')
+  })
+
+  it('validates, normalizes, saves and reloads pool status codes', async () => {
+    const account = buildAccount()
+    account.credentials.pool_mode = true
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const selector = 'input[placeholder="400, 401, 403, 429, 502, 503, 504, 529"]'
+    await wrapper.get(selector).setValue('429.5, 700')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    expect(wrapper.get(selector).attributes('aria-invalid')).toBe('true')
+    await wrapper.get(selector).setValue('529, 429, 429, 502')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    const credentials = updateAccountMock.mock.calls[0]?.[1]?.credentials
+    expect(credentials.pool_mode_retry_status_codes).toEqual([429, 502, 529])
+    expect(credentials.pool_mode_retry_count).toBe(2)
+    await wrapper.setProps({ account: { ...account, credentials }, show: false })
+    await wrapper.setProps({ show: true })
+    expect((wrapper.get(selector).element as HTMLInputElement).value).toBe('429, 502, 529')
+    // Explicit [] must survive edit/reload; blank remains the default policy.
+    await wrapper.get(selector).setValue('[]')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    const emptyCredentials = updateAccountMock.mock.calls[1]?.[1]?.credentials
+    expect(emptyCredentials.pool_mode_retry_status_codes).toEqual([])
+    await wrapper.setProps({ account: { ...account, credentials: emptyCredentials }, show: false })
+    await wrapper.setProps({ show: true })
+    expect((wrapper.get(selector).element as HTMLInputElement).value).toBe('[]')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[2]?.[1]?.credentials.pool_mode_retry_status_codes).toEqual([])
+    await wrapper.get(selector).setValue('')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[3]?.[1]?.credentials).not.toHaveProperty('pool_mode_retry_status_codes')
+  })
+})
+
+// V03-R11：账号 extra.upstream_request_id_header（上游请求 ID 头）
+describe('EditAccountModal upstream request id header', () => {
+  const prepare = (extra: Record<string, unknown> = {}) => {
+    const account = buildAccount()
+    account.extra = extra
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+    return { account, wrapper: mountModal(account) }
+  }
+
+  it('loads the configured header and saves the trimmed value into extra', async () => {
+    const { wrapper } = prepare({ upstream_request_id_header: 'request-id', base_rpm: 5 })
+    const input = wrapper.get('[data-testid="upstream-request-id-header"]')
+    expect((input.element as HTMLInputElement).value).toBe('request-id')
+
+    await input.setValue('  X-Oneapi-Request-Id  ')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra.upstream_request_id_header).toBe('X-Oneapi-Request-Id')
+  })
+
+  it('clearing the field removes the key so the backend default x-request-id applies', async () => {
+    const { wrapper } = prepare({ upstream_request_id_header: 'request-id' })
+    await wrapper.get('[data-testid="upstream-request-id-header"]').setValue('')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('upstream_request_id_header')
+  })
+
+  it('blocks submit for a 65-character or newline header name (AC32)', async () => {
+    for (const bad of ['x'.repeat(65), 'X Request Id']) {
+      const { wrapper } = prepare()
+      await wrapper.get('[data-testid="upstream-request-id-header"]').setValue(bad)
+      expect(wrapper.find('[data-testid="upstream-request-id-header-error"]').exists()).toBe(true)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      expect(updateAccountMock).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each([
+    { name: 'an unchanged fallback', entered: 'configured-project', expected: 'configured-project' },
+    { name: 'a trimmed replacement', entered: '  updated-project  ', expected: 'updated-project' },
+    { name: 'a cleared fallback', entered: '', expected: undefined }
+  ])('submits $name without touching other Antigravity credentials', async ({ entered, expected }) => {
+    const account = buildAntigravityAccount()
+    // Edit receives the redacted admin DTO, not a refresh or access token.
+    const originalCredentials = structuredClone(account.credentials)
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const input = wrapper.get<HTMLInputElement>('[data-testid="antigravity-project-id-input"]')
+    expect(input.element.value).toBe('configured-project')
+    if (entered !== input.element.value) await input.setValue(entered)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const { antigravity_project_id: _originalFallback, ...preserved } = originalCredentials
+    const credentials = updateAccountMock.mock.calls[0][1].credentials
+    expect(credentials).toEqual(expected === undefined ? preserved : {
+      ...preserved, antigravity_project_id: expected
+    })
+    expect(credentials).not.toHaveProperty('refresh_token')
+    expect(credentials).not.toHaveProperty('access_token')
+    expect(account.credentials).toEqual(originalCredentials)
+    wrapper.unmount()
+  })
 })

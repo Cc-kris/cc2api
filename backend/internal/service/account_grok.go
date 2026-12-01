@@ -1,8 +1,11 @@
 package service
 
 import (
+	"net/http"
+	"net/url"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
@@ -30,25 +33,64 @@ func (a *Account) IsGrokOAuth() bool {
 	return a.IsGrok() && a.Type == AccountTypeOAuth
 }
 
+// IsOpenAICompatible reports whether the account's platform uses the OpenAI gateway.
 func (a *Account) IsOpenAICompatible() bool {
-	return a != nil && (a.Platform == PlatformOpenAI || a.Platform == PlatformGrok)
+	return a != nil && domain.UsesOpenAIGateway(a.Platform)
+}
+
+// isDomesticOpenAICompatiblePlatform 报告平台是否为国产单一厂商（kimi/zhipu/deepseek），
+// 由平台清单的 CNProvider 标记派生。
+func isDomesticOpenAICompatiblePlatform(platform string) bool {
+	return domain.IsCNProviderPlatform(platform)
+}
+
+// IsOpenAICompatibleAPIKey identifies API-key accounts that can use the
+// OpenAI-compatible gateway paths (Chat Completions and Responses fallback).
+func (a *Account) IsOpenAICompatibleAPIKey() bool {
+	return a != nil && a.Type == AccountTypeAPIKey && a.IsOpenAICompatible()
 }
 
 func (a *Account) GetGrokBaseURL() string {
-	if !a.IsGrok() {
+	if a.IsGrokOAuth() {
+		return a.GetGrokBaseURLOr(xai.DefaultCLIBaseURL)
+	}
+	return a.GetGrokBaseURLOr(xai.DefaultBaseURL)
+}
+
+// GetGrokBaseURLOr resolves an explicit account endpoint, falling back to the
+// supplied operator default (the grok_default_base_url_mode mapping). Explicit
+// account values always win; custom endpoints are returned verbatim so the
+// request builder's existing operator URL policy can validate them.
+func (a *Account) GetGrokBaseURLOr(defaultBaseURL string) string {
+	if a == nil || !a.IsGrok() {
 		return ""
 	}
-	baseURL := strings.TrimSpace(a.GetCredential("base_url"))
-	if a.IsGrokOAuth() {
-		if baseURL == "" || !xai.IsParseableBaseURL(baseURL) {
-			return xai.DefaultCLIBaseURL
+	defaultBaseURL = strings.TrimRight(strings.TrimSpace(defaultBaseURL), "/")
+	if defaultBaseURL == "" {
+		if a.IsGrokOAuth() {
+			defaultBaseURL = xai.DefaultCLIBaseURL
+		} else {
+			defaultBaseURL = xai.DefaultBaseURL
 		}
+	}
+	baseURL := strings.TrimSpace(a.GetCredential("base_url"))
+	if baseURL == "" {
+		return defaultBaseURL
+	}
+	if !a.IsGrokOAuth() {
 		return baseURL
 	}
-	if baseURL != "" {
-		return baseURL
+	// Explicit regional/API or custom values remain pinned. Custom endpoints are
+	// checked by the operator URL policy at the request builder, which has access
+	// to config.
+	if validated, err := xai.ValidateTrustedBaseURL(baseURL); err == nil {
+		return validated
 	}
-	return xai.DefaultBaseURL
+	if parsed, err := url.Parse(baseURL); err == nil && parsed.Scheme != "" && parsed.Host != "" &&
+		parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == "" {
+		return strings.TrimRight(baseURL, "/")
+	}
+	return defaultBaseURL
 }
 
 func (a *Account) GetGrokMediaBaseURL() string {
@@ -91,8 +133,8 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		case OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityResponses:
 			return true
 		case OpenAIEndpointCapabilityGrokMediaGeneration:
-			eligible, reason := a.GrokMediaGenerationEligibility()
-			return eligible || reason == "billing_unobserved"
+			eligible, _ := a.GrokMediaGenerationEligibility()
+			return eligible || a.CanProbeGrokMediaEligibility()
 		default:
 			return false
 		}
@@ -101,10 +143,17 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	switch capability {
 	case OpenAIEndpointCapabilityChatCompletions:
 	case OpenAIEndpointCapabilityResponses:
-		if a.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(a.Extra) {
-			return false
+		// Domestic OpenAI-compatible API-key providers commonly expose only
+		// /v1/chat/completions. The gateway transparently converts Responses
+		// requests to that endpoint, so both capabilities are schedulable.
+		if isDomesticOpenAICompatiblePlatform(a.Platform) {
+			capability = OpenAIEndpointCapabilityChatCompletions
+		} else {
+			if a.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(a.Extra) {
+				return false
+			}
+			capability = OpenAIEndpointCapabilityChatCompletions
 		}
-		capability = OpenAIEndpointCapabilityChatCompletions
 	case OpenAIEndpointCapabilityAlphaSearch:
 		if a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey {
 			return false
@@ -127,6 +176,19 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	return configured[string(capability)]
 }
 
+// CanProbeGrokMediaEligibility permits a first billing probe only when no
+// observation is stored. A malformed or incomplete observation is not a miss.
+func (a *Account) CanProbeGrokMediaEligibility() bool {
+	if a == nil || !a.IsGrokOAuth() {
+		return false
+	}
+	if _, overridden := grokMediaEligibilityOverride(a.Extra); overridden {
+		return false
+	}
+	_, observed := a.Extra[grokBillingExtraKey]
+	return !observed
+}
+
 func (a *Account) GrokMediaGenerationEligibility() (bool, string) {
 	if a == nil || !a.IsGrok() {
 		return false, "not_grok"
@@ -144,16 +206,24 @@ func (a *Account) GrokMediaGenerationEligibility() (bool, string) {
 	if err != nil || billing == nil {
 		return false, "billing_unobserved"
 	}
-	if billing.StatusCode == 403 || billing.WeeklyStatusCode == 403 || billing.MonthlyStatusCode == 403 {
+	if grokBillingReportsForbidden(billing) {
 		return false, "billing_forbidden"
 	}
-	if isKnownGrokFreeAccount(a) {
+	if isGrokFreeSubscriptionTier(billing.Plan) || isKnownGrokFreeAccount(a) {
 		return false, "billing_free_tier"
 	}
-	if !grokBillingHasAuthoritativeQuota(billing) {
+	// Even HTTP 200 can be unusable when both windows fail to parse. Do not
+	// accept missing/failed current evidence or retained quota on a failed read.
+	if billing.StatusCode < http.StatusOK || billing.StatusCode >= http.StatusMultipleChoices ||
+		billing.WeeklyStatusCode == http.StatusUnauthorized || billing.MonthlyStatusCode == http.StatusUnauthorized ||
+		len(billing.FailedWindows) >= 2 {
 		return false, "billing_inconclusive"
 	}
-	return true, "eligible"
+	if !isGrokUnknownSubscriptionTier(billing.Plan) || billing.UsagePercent != nil || billing.UsedPercent != nil ||
+		(billing.MonthlyLimitCents != nil && *billing.MonthlyLimitCents > 0) {
+		return true, "eligible"
+	}
+	return true, "billing_inconclusive"
 }
 
 func grokMediaEligibilityOverride(extra map[string]any) (bool, bool) {

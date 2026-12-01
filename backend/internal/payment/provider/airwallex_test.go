@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -57,7 +56,7 @@ func TestAirwallexCreatePaymentUsesServerAmountAndStableRequestID(t *testing.T) 
 	t.Parallel()
 
 	var createRequests []airwallexCreatePaymentIntentRequest
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/authentication/login":
 			require.Equal(t, "cid", r.Header.Get("x-client-id"))
@@ -102,7 +101,7 @@ func TestAirwallexCreatePaymentUsesConfiguredCurrency(t *testing.T) {
 	t.Parallel()
 
 	var createRequest airwallexCreatePaymentIntentRequest
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/authentication/login":
 			_, _ = w.Write([]byte(`{"token":"token-1","expires_at":"2099-01-01T00:00:00Z"}`))
@@ -145,7 +144,7 @@ func TestAirwallexRequestsUseConfiguredAccountID(t *testing.T) {
 	t.Parallel()
 
 	paRequestCount := 0
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/authentication/login":
 			require.Equal(t, "acct_123", r.Header.Get("x-login-as"))
@@ -208,7 +207,7 @@ func TestAirwallexRefundRejectsUnsettledStatus(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			t.Parallel()
 
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := newInProcessTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/v1/authentication/login":
 					_, _ = w.Write([]byte(`{"token":"token-1","expires_at":"2099-01-01T00:00:00Z"}`))
@@ -242,7 +241,7 @@ func TestAirwallexRefundRejectsUnsettledStatus(t *testing.T) {
 func TestAirwallexAuthErrorIncludesCredentialGuidance(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/api/v1/authentication/login", r.URL.Path)
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"code":"credentials_invalid","details":["Access Denied"],"message":"UNAUTHORIZED","source":""}`))
@@ -306,7 +305,7 @@ func TestVerifyAirwallexWebhookSignatureRejectsReplay(t *testing.T) {
 func TestAirwallexQueryOrderMapsSucceeded(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newInProcessTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/authentication/login":
 			_, _ = w.Write([]byte(`{"token":"token-1","expires_at":"2099-01-01T00:00:00Z"}`))
@@ -327,7 +326,7 @@ func TestAirwallexQueryOrderMapsSucceeded(t *testing.T) {
 	require.Equal(t, "SUCCEEDED", resp.Metadata["status"])
 }
 
-func mustTestAirwallexProvider(t *testing.T, server *httptest.Server) *Airwallex {
+func mustTestAirwallexProvider(t *testing.T, server *inProcessServer) *Airwallex {
 	t.Helper()
 	prov, err := NewAirwallex("1", map[string]string{
 		"clientId":      "cid",

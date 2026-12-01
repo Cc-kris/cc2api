@@ -6,6 +6,7 @@
 import { apiClient } from '../client'
 import type {
   Account,
+  GrokModelDiagnostics,
   CreateAccountRequest,
   UpdateAccountRequest,
   PaginatedResponse,
@@ -18,6 +19,7 @@ import type {
   AdminDataImportResult,
   CodexSessionImportRequest,
   CodexSessionImportResult,
+  OpenAICodexPATCreateRequest,
   CheckMixedChannelRequest,
   CheckMixedChannelResponse,
   AccountUpstreamMultiplierChange
@@ -40,6 +42,7 @@ export async function list(
     group?: string
     search?: string
     privacy_mode?: string
+    include_scheduler_score?: boolean
     lite?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
@@ -75,6 +78,7 @@ export async function listWithEtag(
     group?: string
     search?: string
     privacy_mode?: string
+    include_scheduler_score?: boolean
     lite?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
@@ -121,8 +125,8 @@ export async function listWithEtag(
  * @param id - Account ID
  * @returns Account details
  */
-export async function getById(id: number): Promise<Account> {
-  const { data } = await apiClient.get<Account>(`/admin/accounts/${id}`)
+export async function getById(id: number, signal?: AbortSignal): Promise<Account> {
+  const { data } = await apiClient.get<Account>(`/admin/accounts/${id}`, signal ? { signal } : undefined)
   return data
 }
 
@@ -144,6 +148,25 @@ export async function create(accountData: CreateAccountRequest): Promise<Account
  */
 export async function update(id: number, updates: UpdateAccountRequest): Promise<Account> {
   const { data } = await apiClient.put<Account>(`/admin/accounts/${id}`, updates)
+  return data
+}
+
+export type GrokMediaEligibilityMode = 'auto' | 'enabled' | 'disabled'
+
+export interface GrokMediaEligibilityState {
+  account_id: number
+  mode: GrokMediaEligibilityMode
+  eligible: boolean
+  reason: string
+}
+
+export async function getGrokMediaEligibility(id: number): Promise<GrokMediaEligibilityState> {
+  const { data } = await apiClient.get<GrokMediaEligibilityState>(`/admin/accounts/${id}/grok-media-eligibility`)
+  return data
+}
+
+export async function updateGrokMediaEligibility(id: number, mode: GrokMediaEligibilityMode): Promise<GrokMediaEligibilityState> {
+  const { data } = await apiClient.put<GrokMediaEligibilityState>(`/admin/accounts/${id}/grok-media-eligibility`, { mode })
   return data
 }
 
@@ -274,6 +297,20 @@ export async function testAccount(id: number): Promise<{
   return data
 }
 
+export interface TeamWorkspaceBlockStatus {
+  active: boolean
+  team_id?: string
+  state?: 'blocked' | 'probe_due' | 'probing'
+  block_until?: string
+  affected_account_ids?: number[]
+  recovery_action?: string
+}
+
+export async function getTeamWorkspaceBlockStatus(id: number): Promise<TeamWorkspaceBlockStatus> {
+  const { data } = await apiClient.get<TeamWorkspaceBlockStatus>(`/admin/accounts/${id}/team-workspace`)
+  return data
+}
+
 
 export interface BatchAccountTestItem {
   account_id: number
@@ -344,6 +381,23 @@ export async function getUsage(id: number, source?: 'passive' | 'active', force?
   const { data } = await apiClient.get<AccountUsageInfo>(`/admin/accounts/${id}/usage`, {
     params: Object.keys(params).length > 0 ? params : undefined
   })
+  return data
+}
+
+export interface BatchAccountUsageResponse {
+  usage: Partial<Record<number, AccountUsageInfo>>
+  errors: Partial<Record<number, string>>
+}
+
+export async function getBatchUsage(
+  accountIds: number[],
+  force: boolean,
+  signal?: AbortSignal
+): Promise<BatchAccountUsageResponse> {
+  const { data } = await apiClient.post<BatchAccountUsageResponse>('/admin/accounts/usage/batch', {
+    account_ids: accountIds,
+    force
+  }, { signal })
   return data
 }
 
@@ -568,6 +622,9 @@ export async function fetchUpstreamModels(id: number): Promise<ClaudeModel[]> {
 
 export interface SyncUpstreamModelsResult {
   models: string[]
+  discovery_source?: 'upstream' | 'configured_fallback'
+  warnings?: { code: string; message: string }[]
+  grok_model_diagnostics?: GrokModelDiagnostics
 }
 
 /**
@@ -575,8 +632,8 @@ export interface SyncUpstreamModelsResult {
  * @param id - Account ID
  * @returns List of model IDs returned by the upstream
  */
-export async function syncUpstreamModels(id: number): Promise<SyncUpstreamModelsResult> {
-  const { data } = await apiClient.post<SyncUpstreamModelsResult>(`/admin/accounts/${id}/models/sync-upstream`)
+export async function syncUpstreamModels(id: number, signal?: AbortSignal): Promise<SyncUpstreamModelsResult> {
+  const { data } = await apiClient.post<SyncUpstreamModelsResult>(`/admin/accounts/${id}/models/sync-upstream`, undefined, signal ? { signal } : undefined)
   return data
 }
 
@@ -688,6 +745,11 @@ export async function importCodexSession(payload: CodexSessionImportRequest): Pr
   return data
 }
 
+export async function createOpenAICodexPAT(payload: OpenAICodexPATCreateRequest): Promise<Account> {
+  const { data } = await apiClient.post<Account>('/admin/openai/create-from-codex-pat', payload)
+  return data
+}
+
 /**
  * Get Antigravity default model mapping from backend
  * @returns Default model mapping (from -> to)
@@ -777,6 +839,8 @@ export const accountsAPI = {
   getById,
   create,
   update,
+  getGrokMediaEligibility,
+  updateGrokMediaEligibility,
   listUpstreamMultiplierChanges,
 	getFinanceProfile,
 	updateFinanceProfile,
@@ -785,11 +849,13 @@ export const accountsAPI = {
   delete: deleteAccount,
   toggleStatus,
   testAccount,
+  getTeamWorkspaceBlockStatus,
   batchTestActive,
   refreshCredentials,
   getStats,
   clearError,
   getUsage,
+  getBatchUsage,
   getTodayStats,
   getBatchTodayStats,
   clearRateLimit,
@@ -812,6 +878,7 @@ export const accountsAPI = {
   exportData,
   importData,
   importCodexSession,
+  createOpenAICodexPAT,
   getAntigravityDefaultModelMapping,
   batchClearError,
   batchRefresh,

@@ -30,6 +30,12 @@ func TestExtractCCReasoningEffortFromBody(t *testing.T) {
 		require.Equal(t, "xhigh", *got)
 	})
 
+	t.Run("DeepSeek max effort uses the current xhigh audit value", func(t *testing.T) {
+		got := extractCCReasoningEffortFromBody([]byte(`{"model":"deepseek-v4-pro","reasoning_effort":"max"}`))
+		require.NotNil(t, got)
+		require.Equal(t, "xhigh", *got)
+	})
+
 	t.Run("missing effort", func(t *testing.T) {
 		require.Nil(t, extractCCReasoningEffortFromBody([]byte(`{"model":"gpt-5"}`)))
 	})
@@ -37,7 +43,6 @@ func TestExtractCCReasoningEffortFromBody(t *testing.T) {
 
 func TestHandleCCBufferedFromAnthropic_PreservesMessageStartCacheUsageAndReasoning(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -72,7 +77,6 @@ func TestHandleCCBufferedFromAnthropic_PreservesMessageStartCacheUsageAndReasoni
 
 func TestHandleCCStreamingFromAnthropic_PreservesMessageStartCacheUsageAndReasoning(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -109,9 +113,44 @@ func TestHandleCCStreamingFromAnthropic_PreservesMessageStartCacheUsageAndReason
 	require.Contains(t, rec.Body.String(), `[DONE]`)
 }
 
+func TestHandleCCStreamingFromAnthropic_LateCacheBucketDoesNotReduceInput(t *testing.T) {
+	t.Parallel()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+
+	reasoningEffort := "medium"
+	resp := &http.Response{
+		Header: http.Header{"x-request-id": []string{"rid_cc_late_cache"}},
+		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_3","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4.5","stop_reason":"","usage":{"input_tokens":20,"cache_read_input_tokens":11,"cache_creation_input_tokens":4}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8,"cache_read_input_tokens":15,"cache_creation_input_tokens":0}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+		}, "\n"))),
+	}
+
+	svc := &GatewayService{}
+	result, err := svc.handleCCStreamingFromAnthropic(resp, c, "gpt-5", "claude-sonnet-4.5", &reasoningEffort, time.Now(), true)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 20, result.Usage.InputTokens, "late cache bucket must not reduce input_tokens")
+	require.Equal(t, 8, result.Usage.OutputTokens)
+	require.Equal(t, 15, result.Usage.CacheReadInputTokens, "valid late cache read replaces message_start value")
+	require.Equal(t, 4, result.Usage.CacheCreationInputTokens, "late zero creation must not clear message_start value")
+	require.Contains(t, rec.Body.String(), `[DONE]`)
+}
+
 func TestHandleCCStreamingFromAnthropic_ToolArgumentDeltaOmitsEmptyName(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -170,10 +209,10 @@ func assertToolCallWireNameAndArguments(t *testing.T, body, expectedName, expect
 			function, _ := toolCall["function"].(map[string]any)
 			if wireName, exists := function["name"]; exists {
 				require.NotEmpty(t, wireName)
-				name = wireName.(string)
+				name = mustAs[string](t, wireName)
 			}
 			if wireArguments, exists := function["arguments"]; exists {
-				arguments += wireArguments.(string)
+				arguments += mustAs[string](t, wireArguments)
 			}
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"entgo.io/ent/schema/edge"
 	"entgo.io/ent/schema/field"
 	"entgo.io/ent/schema/index"
+	"github.com/shopspring/decimal"
 )
 
 // Group holds the schema definition for the Group entity.
@@ -80,6 +81,9 @@ func (Group) Fields() []ent.Field {
 		field.Bool("image_rate_independent").
 			Default(false).
 			Comment("图片生成是否使用独立倍率；false 表示共享分组有效倍率"),
+		field.Bool("image_count_billing").
+			Default(false).
+			Comment("专用图片端点按实际返回张数计费（V03-T15）"),
 		field.Float("image_rate_multiplier").
 			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
 			Default(1.0).
@@ -103,6 +107,8 @@ func (Group) Fields() []ent.Field {
 			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
 			Default(1.0).
 			Comment("视频生成独立倍率，仅 video_rate_independent=true 时生效"),
+		field.Float("search_price_per_1k").GoType(decimal.Decimal{}).Optional().Nillable().SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}),
+		field.Float("web_search_price_per_call").GoType(decimal.Decimal{}).Optional().Nillable().SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}),
 		field.Float("video_price_480p").
 			Optional().
 			Nillable().
@@ -115,6 +121,17 @@ func (Group) Fields() []ent.Field {
 			Optional().
 			Nillable().
 			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}),
+
+		field.JSON("video_model_prices", map[string]map[string]float64{}).
+			Optional().
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}).
+			Comment("Video USD/second overrides by model family and resolution"),
+
+		// Internal idempotency identity for recovering an already committed duplicate.
+		field.String("duplicate_operation_id").
+			Optional().
+			Nillable().
+			MaxLen(64),
 
 		// Claude Code 客户端限制 (added by migration 029)
 		field.Bool("claude_code_only").
@@ -174,11 +191,25 @@ func (Group) Fields() []ent.Field {
 			Default(domain.OpenAIMessagesDispatchModelConfig{}).
 			SchemaType(map[string]string{dialect.Postgres: "jsonb"}).
 			Comment("OpenAI Messages 调度模型配置：按 Claude 系列/精确模型映射到目标 GPT 模型"),
+		field.JSON("models_list_config", domain.GroupModelsListConfig{}).
+			Default(domain.GroupModelsListConfig{}).
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}).
+			Comment("分组自定义 /v1/models 展示列表：仅影响列表展示，不影响账号白名单或调度"),
 
 		// 分组级每分钟请求数上限（0 = 不限制）。设置后优先于用户级兜底生效。
 		field.Int("rpm_limit").
 			Default(0).
 			Comment("分组 RPM 上限，0 表示不限制；设置后接管该分组用户的限流"),
+		field.Bool("long_context_pricing_enabled").
+			Default(true),
+		field.JSON("model_pricing", map[string]any{}).
+			Default(map[string]any{}).
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}),
+
+		// 任意上游错误都切换到分组内其他账号（含流式中途断开续写），直到全部账号尝试完毕。
+		field.Bool("failover_on_any_error").
+			Default(true).
+			Comment("任意上游错误都切换分组内其他账号，直到全部账号失败才返回错误"),
 	}
 }
 

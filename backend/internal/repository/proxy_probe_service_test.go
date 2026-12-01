@@ -2,21 +2,33 @@ package repository
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
+// proxyProbeFixtureSeq gives each test a distinct fake proxy URL so each one
+// gets its own cached httpclient entry and its own transport.
+var proxyProbeFixtureSeq atomic.Int64
+
 type ProxyProbeServiceSuite struct {
 	suite.Suite
-	ctx      context.Context
-	proxySrv *httptest.Server
-	prober   *proxyProbeService
+	ctx       context.Context
+	proxySrv  *httptest.Server
+	proxyURL  string
+	proxyAddr string
+	transport *http.Transport
+	prober    *proxyProbeService
 }
 
 func (s *ProxyProbeServiceSuite) SetupTest() {
@@ -33,8 +45,43 @@ func (s *ProxyProbeServiceSuite) TearDownTest() {
 	}
 }
 
+// setupProxyServer serves the fake proxy from Go's in-memory httptest network.
+// ProbeProxy builds its client through httpclient.GetClient, so this prewarms
+// the cached client for the exact options ProbeProxy will use, then replaces
+// only that transport's DialContext. Each test uses a unique proxy host, so
+// the shared cache entry is never reused across tests.
 func (s *ProxyProbeServiceSuite) setupProxyServer(handler http.HandlerFunc) {
-	s.proxySrv = newLocalTestServer(s.T(), handler)
+	s.proxySrv = httptest.NewTestServer(s.T(), handler)
+	seq := proxyProbeFixtureSeq.Add(1)
+	s.proxyAddr = fmt.Sprintf("probe-proxy-%d.test:8080", seq)
+	s.proxyURL = "http://" + s.proxyAddr
+
+	client, err := httpclient.GetClient(httpclient.Options{
+		ProxyURL:           s.proxyURL,
+		Timeout:            defaultProxyProbeTimeout,
+		InsecureSkipVerify: s.prober.insecureSkipVerify,
+		ValidateResolvedIP: s.prober.validateResolvedIP,
+		AllowPrivateHosts:  s.prober.allowPrivateHosts,
+	})
+	require.NoError(s.T(), err)
+	transport, ok := client.Transport.(*http.Transport)
+	require.True(s.T(), ok, "expected *http.Transport")
+	s.transport = transport
+
+	fixtureDial := s.proxySrv.Client().Transport.(*http.Transport).DialContext
+	s.routeProxyDial(func(ctx context.Context, network, address string) (net.Conn, error) {
+		if network != "tcp" || address != s.proxyAddr {
+			return nil, fmt.Errorf("unexpected proxy dial: %s %s", network, address)
+		}
+		return fixtureDial(ctx, network, address)
+	})
+}
+
+// routeProxyDial replaces the socket dial of the prewarmed transport only.
+func (s *ProxyProbeServiceSuite) routeProxyDial(dial func(context.Context, string, string) (net.Conn, error)) {
+	require.NotNil(s.T(), s.transport, "setupProxyServer must run first")
+	s.transport.DialContext = dial
+	s.T().Cleanup(s.transport.CloseIdleConnections)
 }
 
 func (s *ProxyProbeServiceSuite) TestProbeProxy_InvalidProxyURL() {
@@ -61,7 +108,7 @@ func (s *ProxyProbeServiceSuite) TestProbeProxy_Success_IPAPI() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 
-	info, latencyMs, err := s.prober.ProbeProxy(s.ctx, s.proxySrv.URL)
+	info, latencyMs, err := s.prober.ProbeProxy(s.ctx, s.proxyURL)
 	require.NoError(s.T(), err, "ProbeProxy")
 	require.GreaterOrEqual(s.T(), latencyMs, int64(0), "unexpected latency")
 	require.Equal(s.T(), "1.2.3.4", info.IP)
@@ -87,7 +134,7 @@ func (s *ProxyProbeServiceSuite) TestProbeProxy_Success_HTTPBinFallback() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 
-	info, latencyMs, err := s.prober.ProbeProxy(s.ctx, s.proxySrv.URL)
+	info, latencyMs, err := s.prober.ProbeProxy(s.ctx, s.proxyURL)
 	require.NoError(s.T(), err, "ProbeProxy should fallback to httpbin")
 	require.GreaterOrEqual(s.T(), latencyMs, int64(0), "unexpected latency")
 	require.Equal(s.T(), "5.6.7.8", info.IP)
@@ -98,7 +145,7 @@ func (s *ProxyProbeServiceSuite) TestProbeProxy_AllFailed() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 
-	_, _, err := s.prober.ProbeProxy(s.ctx, s.proxySrv.URL)
+	_, _, err := s.prober.ProbeProxy(s.ctx, s.proxyURL)
 	require.Error(s.T(), err)
 	require.ErrorContains(s.T(), err, "all probe URLs failed")
 }
@@ -119,7 +166,7 @@ func (s *ProxyProbeServiceSuite) TestProbeProxy_InvalidJSON() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 
-	_, _, err := s.prober.ProbeProxy(s.ctx, s.proxySrv.URL)
+	_, _, err := s.prober.ProbeProxy(s.ctx, s.proxyURL)
 	require.Error(s.T(), err)
 	require.ErrorContains(s.T(), err, "all probe URLs failed")
 }
@@ -127,8 +174,12 @@ func (s *ProxyProbeServiceSuite) TestProbeProxy_InvalidJSON() {
 func (s *ProxyProbeServiceSuite) TestProbeProxy_ProxyServerClosed() {
 	s.setupProxyServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	s.proxySrv.Close()
+	// A closed proxy refuses connections; simulate that at the dial boundary.
+	s.routeProxyDial(func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("connection refused: proxy server closed")
+	})
 
-	_, _, err := s.prober.ProbeProxy(s.ctx, s.proxySrv.URL)
+	_, _, err := s.prober.ProbeProxy(s.ctx, s.proxyURL)
 	require.Error(s.T(), err, "expected error when proxy server is closed")
 }
 

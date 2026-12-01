@@ -16,8 +16,11 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -25,6 +28,10 @@ import (
 // to OpenAI Responses API format, forwards to the OpenAI upstream, and converts
 // the response back to Anthropic Messages format. This enables Claude Code
 // clients to access OpenAI models through the standard /v1/messages endpoint.
+func openAIMessagesGroupID(c *gin.Context) *int64 { id := getOpenAIGroupIDFromContext(c); return &id }
+
+type openAIMessagesFullReplayKey struct{}
+
 func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	ctx context.Context,
 	c *gin.Context,
@@ -33,6 +40,54 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	// Account-local thinking credentials cannot follow this request to a different
+	// account. Keep this before all routing branches, including raw Messages.
+	preparedBody, prepareErr := prepareMessagesThinkingForAccount(c, account, body)
+	if prepareErr != nil {
+		return nil, fmt.Errorf("sanitize Messages thinking for account switch: %w", prepareErr)
+	}
+	body = preparedBody
+	// 工具 Schema 清洗必须先于所有分流：每条下游路径都会把 tools 原样带给上游，
+	// 严格校验方会因 input_schema 里的 required:null 或 type:null 直接 400。
+	if sanitizedBody, schemaChanged, schemaErr := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform); schemaErr != nil {
+		return nil, schemaErr
+	} else if schemaChanged {
+		body = sanitizedBody
+	}
+	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
+	// OpenAI API Key Chat upstreams do not understand Anthropic web_search; use
+	// the shared emulation only for an explicitly enabled, search-only request.
+	if account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
+		shouldEmulateWebSearchFor(ctx, s.settingService, s.channelService, account, openAIMessagesGroupID(c), body) {
+		stream := gjson.GetBytes(body, "stream").Bool()
+		res, err := writeEmulatedWebSearch(ctx, c, account, body, gjson.GetBytes(body, "model").String(), stream)
+		if err != nil {
+			return nil, err
+		}
+		return &OpenAIForwardResult{Model: res.Model, Stream: stream, Duration: res.Duration}, nil
+	}
+	// Domestic providers default to the controlled Anthropic↔Chat bridge. A
+	// fixed anthropic protocol is an explicit operator declaration that this
+	// account has a native Messages endpoint, so it must use that selected URL.
+	if account != nil && (account.Platform == PlatformKimi || account.Platform == PlatformZhipu || account.Platform == PlatformDeepSeek) {
+		if account.GetOpenAIAPIProtocol() == OpenAIAPIProtocolAnthropic {
+			return s.forwardAnthropicViaNativeMessages(ctx, c, account, body, defaultMappedModel)
+		}
+		// A key configured for a native Responses endpoint must not be sent to
+		// the implicit vendor Chat host. Require an explicit Chat destination.
+		if account.UsesNativeResponsesForDomesticProvider() &&
+			!hasProtocolBaseURL(account.Credentials, OpenAIAPIProtocolChat) &&
+			strings.TrimSpace(account.GetCredential("base_url")) == "" {
+			return nil, errors.New("DeepSeek Messages requires a configured Chat endpoint for a native Responses account")
+		}
+		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+	}
+	// Generic API-key accounts configured for Chat-only (or detected as
+	// Responses-incompatible) reuse the same local bridge. OAuth, forced
+	// Responses, and auto+supported accounts retain the Responses path.
+	if account != nil && account.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(account.Extra) {
+		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+	}
 	startTime := time.Now()
 
 	// 1. Parse Anthropic request
@@ -42,6 +97,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 	anthropicDigestReq := cloneAnthropicRequestForDigest(&anthropicReq)
 	originalModel := anthropicReq.Model
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	applyOpenAICompatModelNormalization(&anthropicReq)
 	normalizedModel := anthropicReq.Model
 	clientStream := anthropicReq.Stream // client's original stream preference
@@ -83,7 +139,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	compatReplayGuardEnabled := shouldAutoInjectPromptCacheKeyForCompat(upstreamModel)
 	compatContinuationEnabled := openAICompatContinuationEnabled(account, upstreamModel)
 	previousResponseID := ""
-	if compatContinuationEnabled {
+	replayWithoutContinuation, _ := ctx.Value(openAIMessagesFullReplayKey{}).(bool)
+	if compatContinuationEnabled && !replayWithoutContinuation {
 		previousResponseID = s.getOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey)
 	}
 	compatContinuationDisabled := compatContinuationEnabled &&
@@ -97,7 +154,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	// 3. Convert Anthropic → Responses after compatibility-only replay guard.
-	responsesReq, err := apicompat.AnthropicToResponses(&anthropicReq)
+	responsesReq, err := anthropicToResponses(s.cfg, &anthropicReq)
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic to responses: %w", err)
 	}
@@ -156,6 +213,14 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesBody, err := json.Marshal(responsesReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses request: %w", err)
+	}
+	if replayWithoutContinuation {
+		// Results whose calls were available only through previous_response_id
+		// cannot be replayed without that context. Keep complete local pairs.
+		responsesBody, _, err = sanitizeOpenAIResponsesOrphanToolOutputsBody(responsesBody)
+		if err != nil {
+			return nil, fmt.Errorf("sanitize full Responses replay: %w", err)
+		}
 	}
 
 	if account.Type == AccountTypeOAuth && account.Platform != PlatformGrok {
@@ -248,18 +313,21 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	grokCacheIdentity := ""
 	if account.Platform == PlatformGrok {
 		grokIntentBody := responsesBody
-		grokCacheIdentity = resolveGrokCacheIdentity(c, grokIntentBody, promptCacheKey, upstreamModel)
+		grokCacheIdentity = resolveGrokCacheIdentityFromSeed(c, grokIntentBody, explicitGrokCacheSeed(c, body, promptCacheKey), upstreamModel)
 		patchedBody, patchErr := patchGrokResponsesBody(grokIntentBody, upstreamModel)
 		if patchErr != nil {
 			return nil, patchErr
 		}
-		responsesBody, patchErr = applyGrokResponsesCacheIdentity(patchedBody, grokIntentBody, grokCacheIdentity, account.IsGrokOAuth())
+		allowToolCache := allowsGrokToolFreeCacheAugmentation(c, account)
+		responsesBody, patchErr = applyGrokResponsesCacheIdentity(patchedBody, grokIntentBody, grokCacheIdentity, allowToolCache)
 		if patchErr != nil {
 			return nil, fmt.Errorf("apply grok prompt cache identity: %w", patchErr)
 		}
-		responsesBody, patchErr = applyGrokFreeMessagesFunctionToolCacheRoute(responsesBody, grokIntentBody, account, grokCacheIdentity)
-		if patchErr != nil {
-			return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", patchErr)
+		if allowToolCache {
+			responsesBody, patchErr = applyGrokFreeMessagesFunctionToolCacheRoute(responsesBody, grokIntentBody, account, grokCacheIdentity)
+			if patchErr != nil {
+				return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", patchErr)
+			}
 		}
 	}
 
@@ -273,9 +341,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	var upstreamReq *http.Request
 	if account.Platform == PlatformGrok {
-		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg)
+		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg, s.settingService)
 		SetActualOpenAIUpstreamEndpoint(c, grokChatResponsesEndpoint)
 	} else {
+		// Messages 桥保持 CCAI 现状：不发 originator，也不经 Codex 身份收口（V02-T15）。
+		// 显式标记桥接上下文，避免请求体不带桥接标记时 buildUpstreamRequest 先补 originator、
+		// 收口写入 version 后又被下面删掉 originator，留下不配套的身份头。
+		setOpenAICompatMessagesBridgeContext(c, true)
 		upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, isStream, promptCacheKey, false)
 	}
 	releaseUpstreamCtx()
@@ -313,10 +385,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		proxyURL = account.Proxy.URL()
 	}
 	var resp *http.Response
-	for attempt := 0; ; attempt++ {
-		if attempt > 0 {
+	recoveredEncryptedContent := false
+	for {
+		if recoveredEncryptedContent {
 			upstreamCtxRetry, releaseRetry := detachUpstreamContext(ctx)
-			upstreamReq, err = buildGrokResponsesRequest(upstreamCtxRetry, c, account, responsesBody, token, grokCacheIdentity, s.cfg)
+			upstreamReq, err = newGrokResponsesRequest(upstreamCtxRetry, c, account, responsesBody, token, grokCacheIdentity, upstreamReq.URL.String())
 			releaseRetry()
 			if err != nil {
 				return nil, fmt.Errorf("build grok retry request: %w", err)
@@ -335,10 +408,14 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+				foErr.SameAccountRetryBudgetExhausted = recoveredEncryptedContent
+				return nil, foErr
+			}
 			writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream request failed")
 			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
-		if account.Platform != PlatformGrok || attempt > 0 || resp.StatusCode != http.StatusBadRequest {
+		if account.Platform != PlatformGrok || recoveredEncryptedContent || !isGrokEncryptedContentRecoveryStatus(resp.StatusCode) {
 			break
 		}
 
@@ -346,13 +423,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		shouldStrip := isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) ||
-			requestHasGrokEncryptedReasoning(responsesBody)
-		if !shouldStrip {
+		if !isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			break
 		}
-		retryBody, changed, trimErr := trimGrokInvalidEncryptedContentRetryBody(responsesBody)
+		retryBody, changed, trimErr := trimOpenAIEncryptedContentRetryBody(responsesBody)
 		if trimErr != nil {
 			return nil, fmt.Errorf("prepare Grok invalid encrypted_content retry: %w", trimErr)
 		}
@@ -361,10 +436,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			break
 		}
 		responsesBody = retryBody
+		recoveredEncryptedContent = true
 		logger.L().Info("openai messages: retrying after stripping invalid Grok encrypted_content",
 			zap.Int64("account_id", account.ID),
 			zap.Bool("cache_identity_present", strings.TrimSpace(grokCacheIdentity) != ""),
-			zap.String("upstream_error_preview", truncateOpenAIWSLogValue(string(respBody), 240)),
 		)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -378,22 +453,16 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		if account.Platform == PlatformGrok {
-			if isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) &&
-				!grokEncryptedContentStripRetried(ctx) {
-				if strippedBody, ok := stripAnthropicThinkingSignatures(body); ok {
-					logger.L().Info("openai messages: stripping thinking signatures for Grok failover retry",
-						zap.Int64("account_id", account.ID),
-					)
-					return s.ForwardAsAnthropic(markGrokEncryptedContentStripRetried(ctx), c, account, strippedBody, promptCacheKey, defaultMappedModel)
-				}
-			}
-			s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
+			// Request-shape errors are terminal for this Messages attempt. A
+			// decryption rejection has already had its sole local recovery above.
+			if !isGrokEncryptedContentRecoveryStatus(resp.StatusCode) && s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 				return nil, &UpstreamFailoverError{
-					StatusCode:             resp.StatusCode,
-					ResponseBody:           respBody,
-					ResponseHeaders:        resp.Header.Clone(),
-					RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+					StatusCode:                      resp.StatusCode,
+					ResponseBody:                    respBody,
+					ResponseHeaders:                 resp.Header.Clone(),
+					RetryableOnSameAccount:          !recoveredEncryptedContent && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+					SameAccountRetryBudgetExhausted: recoveredEncryptedContent,
 				}
 			}
 			return s.handleAnthropicErrorResponse(resp, c, account)
@@ -409,9 +478,15 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				zap.String("previous_response_id", truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen)),
 				zap.String("upstream_model", upstreamModel),
 			)
-			return s.ForwardAsAnthropic(ctx, c, account, body, promptCacheKey, defaultMappedModel)
+			// Another request may bind a fresh ID for this session. This request
+			// still gets exactly one replay, with no continuation attached.
+			return s.ForwardAsAnthropic(context.WithValue(ctx, openAIMessagesFullReplayKey{}, true), c, account, body, promptCacheKey, defaultMappedModel)
 		}
-		if s.shouldFailoverOpenAIUpstreamResponse(resp.StatusCode, upstreamMsg, respBody) {
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
 			upstreamDetail := ""
 			if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 				maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -434,14 +509,20 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
-				RetryableOnSameAccount: isPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody),
+				RetryableOnSameAccount: account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody),
 			}
 		}
 		// Non-failover error: return Anthropic-formatted error to client
 		return s.handleAnthropicErrorResponse(resp, c, account)
 	}
 	if account.Platform == PlatformGrok {
-		s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
+		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
+		// /v1/messages reaches Grok through the Responses upstream, so the
+		// native search surcharge must be counted here too. Reuse the shared
+		// counter built from the converted Responses request.
+		searchCounter := newGrokSearchCounter(responsesBody)
+		c.Set(grokSearchCounterKey, searchCounter)
+		defer c.Set(grokSearchCounterKey, nil)
 	}
 
 	if account.Type == AccountTypeOAuth && promptCacheKey != "" {
@@ -455,10 +536,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	var result *OpenAIForwardResult
 	var handleErr error
 	if clientStream {
-		result, handleErr = s.handleAnthropicStreamingResponse(resp, c, originalModel, billingModel, upstreamModel, startTime)
+		result, handleErr = s.handleAnthropicStreamingResponse(resp, c, originalModel, billingModel, upstreamModel, startTime, account)
 	} else {
 		// Client wants JSON: buffer the streaming response and assemble a JSON reply.
-		result, handleErr = s.handleAnthropicBufferedStreamingResponse(resp, c, originalModel, billingModel, upstreamModel, startTime)
+		result, handleErr = s.handleAnthropicBufferedStreamingResponse(resp, c, originalModel, billingModel, upstreamModel, startTime, account)
 	}
 
 	// Propagate ServiceTier and ReasoningEffort to result for billing
@@ -487,6 +568,512 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	return result, handleErr
+}
+
+// forwardAnthropicViaNativeMessages forwards an Anthropic Messages payload to
+// an explicitly configured domestic native Messages endpoint. It is selected
+// only for api_protocol=anthropic; adaptive accounts retain the proven Chat
+// bridge as their controlled default.
+func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Context, c *gin.Context, account *Account, body []byte, defaultMappedModel string) (*OpenAIForwardResult, error) {
+	startTime := time.Now()
+	var request apicompat.AnthropicRequest
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, fmt.Errorf("parse anthropic request: %w", err)
+	}
+	originalModel := strings.TrimSpace(request.Model)
+	if originalModel == "" {
+		return nil, errors.New("model is required")
+	}
+	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
+	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	request.Model = upstreamModel
+	normalizeGLM53AnthropicRequest(&request, upstreamModel)
+	reasoningEffort := nativeMessagesReasoningEffort(&request, upstreamModel)
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return nil, fmt.Errorf("marshal anthropic request: %w", err)
+	}
+	token, _, err := s.getRequestCredential(ctx, c, account)
+	if err != nil || strings.TrimSpace(token) == "" {
+		if err == nil {
+			err = errors.New("api_key not found in credentials")
+		}
+		return nil, err
+	}
+	baseURL := account.GetOpenAIBaseURLForProtocol(OpenAIAPIProtocolAnthropic)
+	validatedURL, err := s.validateUpstreamBaseURL(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid anthropic base_url: %w", err)
+	}
+	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, buildOpenAIEndpointURL(validatedURL, "/v1/messages"), bytes.NewReader(payload))
+	releaseUpstreamCtx()
+	if err != nil {
+		return nil, fmt.Errorf("build Anthropic Messages request: %w", err)
+	}
+	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", token)
+	req.Header.Set("anthropic-version", "2023-06-01")
+	if request.Stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	proxyURL := ""
+	if account.Proxy != nil {
+		proxyURL = account.Proxy.URL()
+	}
+	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	if err != nil {
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= http.StatusBadRequest {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
+			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, ResponseHeaders: resp.Header.Clone()}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+		return s.handleAnthropicErrorResponse(resp, c, account)
+	}
+	var result *OpenAIForwardResult
+	if request.Stream {
+		result, err = s.forwardNativeAnthropicStream(resp, c, originalModel, billingModel, upstreamModel, startTime)
+	} else {
+		result, err = s.forwardNativeAnthropicJSON(resp, c, originalModel, billingModel, upstreamModel, startTime)
+	}
+	if result != nil {
+		result.ReasoningEffort = reasoningEffort
+	}
+	return result, err
+}
+
+// isGLM53Model reports whether the upstream model is GLM-5.3.
+func isGLM53Model(model string) bool {
+	return strings.EqualFold(strings.TrimSpace(model), "glm-5.3")
+}
+
+// normalizeGLM53AnthropicRequest maps the explicit client effort onto the
+// GLM-5.3 Anthropic scale (low, high, max) and enables thinking. Requests with
+// no effort or thinking preference are left unchanged.
+func normalizeGLM53AnthropicRequest(req *apicompat.AnthropicRequest, upstreamModel string) bool {
+	if req == nil || !isGLM53Model(upstreamModel) {
+		return false
+	}
+	raw := ""
+	if req.OutputConfig != nil {
+		raw = req.OutputConfig.Effort
+	}
+	if strings.TrimSpace(raw) == "" && req.Thinking != nil {
+		raw = req.Thinking.Type
+	}
+	var effort string
+	switch normalizeGLMEffortToken(raw) {
+	case "disabled", "off", "none", "minimal", "low":
+		effort = "low"
+	case "enabled", "adaptive", "medium", "high":
+		effort = "high"
+	case "xhigh", "max", "ultra":
+		effort = "max"
+	default:
+		return false
+	}
+	if req.Thinking == nil {
+		req.Thinking = &apicompat.AnthropicThinking{}
+	}
+	req.Thinking.Type = "enabled"
+	if req.OutputConfig == nil {
+		req.OutputConfig = &apicompat.AnthropicOutputConfig{}
+	}
+	req.OutputConfig.Effort = effort
+	return true
+}
+
+func (s *OpenAIGatewayService) forwardNativeAnthropicJSON(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
+	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	if err != nil {
+		return nil, fmt.Errorf("read native Anthropic response: %w", err)
+	}
+	var message apicompat.AnthropicResponse
+	if err := json.Unmarshal(body, &message); err != nil {
+		return nil, fmt.Errorf("parse native Anthropic response: %w", err)
+	}
+	if s.responseHeaderFilter != nil {
+		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	}
+	c.Data(http.StatusOK, "application/json", body)
+	return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: message.ID, Usage: OpenAIUsage{InputTokens: message.Usage.InputTokens, OutputTokens: message.Usage.OutputTokens, CacheReadInputTokens: message.Usage.CacheReadInputTokens, CacheCreationInputTokens: message.Usage.CacheCreationInputTokens}, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: false, Duration: time.Since(startTime), UpstreamBillingPayload: append([]byte(nil), body...)}, nil
+}
+
+func (s *OpenAIGatewayService) forwardNativeAnthropicStream(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
+	if s.responseHeaderFilter != nil {
+		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	}
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	c.Writer.Header().Set("Cache-Control", "no-cache")
+	c.Writer.Header().Set("Connection", "keep-alive")
+	// Native Messages events are already the client contract; keep their wire
+	// form while capturing terminal usage for billing.
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), defaultMaxLineSize)
+	var usage OpenAIUsage
+	var responseID string
+	var firstTokenMs *int
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(strings.TrimSpace(line), "data:") {
+			var event apicompat.AnthropicStreamEvent
+			payload := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "data:"))
+			if payload != "" && json.Unmarshal([]byte(payload), &event) == nil {
+				if event.Message != nil {
+					responseID = event.Message.ID
+					usage = OpenAIUsage{InputTokens: event.Message.Usage.InputTokens, OutputTokens: event.Message.Usage.OutputTokens, CacheReadInputTokens: event.Message.Usage.CacheReadInputTokens, CacheCreationInputTokens: event.Message.Usage.CacheCreationInputTokens}
+				}
+				if event.Usage != nil {
+					usage.OutputTokens = event.Usage.OutputTokens
+				}
+				if firstTokenMs == nil {
+					value := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &value
+				}
+			}
+		}
+		if _, err := fmt.Fprintln(c.Writer, line); err != nil {
+			return nil, fmt.Errorf("write native Anthropic stream: %w", err)
+		}
+		c.Writer.Flush()
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
+		return nil, fmt.Errorf("read native Anthropic stream: %w", err)
+	}
+	return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: responseID, Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: true, Duration: time.Since(startTime), FirstTokenMs: firstTokenMs}, nil
+}
+
+const messagesRawChatEndpoint = "/v1/chat/completions"
+
+// forwardAnthropicViaRawChatCompletions is the native Chat Completions path for
+// Kimi, Zhipu and DeepSeek. It avoids routing Anthropic Messages through an
+// unsupported Responses endpoint while preserving Anthropic responses for the
+// caller.
+func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	defaultMappedModel string,
+) (*OpenAIForwardResult, error) {
+	startTime := time.Now()
+	var anthropicReq apicompat.AnthropicRequest
+	if err := json.Unmarshal(body, &anthropicReq); err != nil {
+		return nil, fmt.Errorf("parse anthropic request: %w", err)
+	}
+	originalModel := strings.TrimSpace(anthropicReq.Model)
+	if originalModel == "" {
+		return nil, errors.New("model is required")
+	}
+	applyOpenAICompatModelNormalization(&anthropicReq)
+	normalizedModel := strings.TrimSpace(anthropicReq.Model)
+	chatReq, err := apicompat.AnthropicToChatCompletionsRequest(&anthropicReq)
+	if err != nil {
+		return nil, fmt.Errorf("convert anthropic to chat completions: %w", err)
+	}
+	billingModel := resolveOpenAIForwardModel(account, normalizedModel, defaultMappedModel)
+	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	chatReq.Model = upstreamModel
+	chatReq.Stream = anthropicReq.Stream
+	if chatReq.Stream {
+		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
+	}
+	if isGLMFamilyModel(upstreamModel) {
+		chatReq.ReasoningEffort = glmChatEffort(chatReq.ReasoningEffort, isGLM53Model(upstreamModel))
+	}
+	chatBody, err := json.Marshal(chatReq)
+	if err != nil {
+		return nil, fmt.Errorf("marshal chat completions request: %w", err)
+	}
+	token, _, err := s.getRequestCredential(ctx, c, account)
+	if err != nil || strings.TrimSpace(token) == "" {
+		if err == nil {
+			err = errors.New("api_key not found in credentials")
+		}
+		return nil, err
+	}
+	baseURL := account.GetOpenAIBaseURLForProtocol(OpenAIAPIProtocolChat)
+	validatedURL, err := s.validateUpstreamBaseURL(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid base_url: %w", err)
+	}
+	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, buildOpenAIChatCompletionsURL(validatedURL), bytes.NewReader(chatBody))
+	releaseUpstreamCtx()
+	if err != nil {
+		return nil, fmt.Errorf("build upstream request: %w", err)
+	}
+	upstreamReq = upstreamReq.WithContext(WithHTTPUpstreamProfile(upstreamReq.Context(), HTTPUpstreamProfileOpenAI))
+	if c != nil && c.Request != nil {
+		for k, vals := range c.Request.Header {
+			if !openaiCCRawAllowedHeaders[strings.ToLower(k)] {
+				continue
+			}
+			for _, v := range vals {
+				upstreamReq.Header.Add(k, v)
+			}
+		}
+	}
+	upstreamReq.Header.Set("Content-Type", "application/json")
+	upstreamReq.Header.Set("Authorization", "Bearer "+token)
+	if chatReq.Stream {
+		upstreamReq.Header.Set("Accept", "text/event-stream")
+	} else {
+		upstreamReq.Header.Set("Accept", "application/json")
+	}
+	account.ApplyHeaderOverrides(upstreamReq.Header)
+	proxyURL := ""
+	if account.Proxy != nil {
+		proxyURL = account.Proxy.URL()
+	}
+	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+	if err != nil {
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= http.StatusBadRequest {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				Platform:           account.Platform,
+				AccountID:          account.ID,
+				AccountName:        account.Name,
+				UpstreamStatusCode: resp.StatusCode,
+				UpstreamRequestID:  resp.Header.Get("x-request-id"),
+				Kind:               "failover",
+				Message:            upstreamMsg,
+			})
+			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, ResponseHeaders: resp.Header.Clone()}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+		return s.handleAnthropicErrorResponse(resp, c, account)
+	}
+	var result *OpenAIForwardResult
+	if chatReq.Stream {
+		result, err = s.handleAnthropicFromRawChatCompletionsStream(resp, c, originalModel, billingModel, upstreamModel, startTime)
+	} else {
+		result, err = s.handleAnthropicFromRawChatCompletionsJSON(resp, c, originalModel, billingModel, upstreamModel, startTime)
+	}
+	if result != nil {
+		if effort := normalizeOpenAIReasoningEffort(chatReq.ReasoningEffort); effort != "" {
+			result.ReasoningEffort = &effort
+		}
+	}
+	return result, err
+}
+
+func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsJSON(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
+	requestID := resp.Header.Get("x-request-id")
+	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	if err != nil {
+		return nil, fmt.Errorf("read chat completions response: %w", err)
+	}
+	var chatResp apicompat.ChatCompletionsResponse
+	if err := json.Unmarshal(body, &chatResp); err != nil {
+		return nil, fmt.Errorf("parse chat completions response: %w", err)
+	}
+	if s.responseHeaderFilter != nil {
+		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	}
+	c.JSON(http.StatusOK, apicompat.ChatCompletionsResponseToAnthropic(&chatResp, originalModel))
+	return &OpenAIForwardResult{
+		RequestID: requestID, ResponseID: chatResp.ID,
+		Usage: openAIUsageFromChatUsage(chatResp.Usage),
+		Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+		UpstreamEndpoint: messagesRawChatEndpoint,
+		Duration:         time.Since(startTime),
+	}, nil
+}
+
+// MessagesChatStreamIncompleteError ends a Chat-backed Messages attempt without
+// replay. ObservedUsage means the accompanying result holds metered tokens;
+// ClientDisconnected means the handler must not attempt another write or flush.
+type MessagesChatStreamIncompleteError struct {
+	ObservedUsage      bool
+	ClientDisconnected bool
+	cause              error
+}
+
+func (e *MessagesChatStreamIncompleteError) Error() string {
+	return "stream usage incomplete: " + e.cause.Error()
+}
+
+func (e *MessagesChatStreamIncompleteError) Unwrap() error { return e.cause }
+
+func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
+	requestID := resp.Header.Get("x-request-id")
+	state := apicompat.NewChatCompletionsToAnthropicStreamState(originalModel)
+	stream := newAnthropicCompatStream(s.cfg, c, resp, "openai messages chat fallback", requestID)
+	defer stream.stop()
+	// Bound the whole offline drain, not just the gap between upstream lines.
+	stream.maxDisconnectDrain = anthropicNativeStreamInterval(s.cfg)
+	if stream.maxDisconnectDrain <= 0 {
+		stream.maxDisconnectDrain = anthropicCompatDisconnectDrainInterval
+	}
+	var usage OpenAIUsage
+	var firstTokenMs *int
+	startSize := c.Writer.Size()
+	resultWithUsage := func() *OpenAIForwardResult {
+		return &OpenAIForwardResult{
+			RequestID:        requestID,
+			ResponseID:       state.ResponseID,
+			Usage:            usage,
+			Model:            originalModel,
+			BillingModel:     billingModel,
+			UpstreamModel:    upstreamModel,
+			UpstreamEndpoint: messagesRawChatEndpoint,
+			Stream:           true,
+			Duration:         time.Since(startTime),
+			FirstTokenMs:     firstTokenMs,
+		}
+	}
+	clientConnected := func() bool {
+		select {
+		case <-stream.clientGone:
+			stream.markClientDisconnected()
+		default:
+		}
+		return !stream.clientDisconnected
+	}
+	incomplete := func(err error) (*OpenAIForwardResult, error) {
+		disconnected := !clientConnected()
+		committed := c.Writer.Size() != startSize
+		if !committed && !disconnected {
+			return nil, err
+		}
+		failure := &MessagesChatStreamIncompleteError{
+			ObservedUsage: usage.hasObservedTokens(), ClientDisconnected: disconnected, cause: err,
+		}
+		if committed || failure.ObservedUsage {
+			return resultWithUsage(), failure
+		}
+		return nil, failure
+	}
+	streamHeadersWritten := false
+	writeEvents := func(events []apicompat.AnthropicStreamEvent) error {
+		if len(events) == 0 || !clientConnected() {
+			return nil
+		}
+		encoded := make([]string, 0, len(events))
+		for _, event := range events {
+			sse, err := apicompat.ResponsesAnthropicEventToSSE(event)
+			if err != nil {
+				return fmt.Errorf("marshal anthropic stream event: %w", err)
+			}
+			encoded = append(encoded, sse)
+		}
+		for _, sse := range encoded {
+			if !clientConnected() {
+				return nil
+			}
+			// Stage SSE headers with the first encoded frame so pre-output
+			// failures can still use the handler's normal JSON error response.
+			if !streamHeadersWritten {
+				h := c.Writer.Header()
+				if s.responseHeaderFilter != nil {
+					responseheaders.WriteFilteredHeaders(h, resp.Header, s.responseHeaderFilter)
+				}
+				h.Set("Content-Type", "text/event-stream")
+				h.Set("Cache-Control", "no-cache")
+				h.Set("Connection", "keep-alive")
+				streamHeadersWritten = true
+			}
+			if n, err := c.Writer.WriteString(sse); err != nil || n != len(sse) {
+				stream.markClientDisconnected()
+				return nil
+			}
+		}
+		if clientConnected() {
+			c.Writer.Flush()
+		}
+		return nil
+	}
+	for {
+		clientConnected()
+		line, ok := stream.nextLine()
+		if !ok {
+			break
+		}
+		payload, ok := extractOpenAISSEDataLine(strings.TrimSpace(line))
+		if !ok || payload == "" {
+			continue
+		}
+		if payload == "[DONE]" {
+			stream.sawTerminal = true
+			break
+		}
+		var chunk apicompat.ChatCompletionsChunk
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			return incomplete(fmt.Errorf("parse chat completions stream event: %w", err))
+		}
+		if firstTokenMs == nil && chatChunkStartsResponsesOutput(&chunk) {
+			value := int(time.Since(startTime).Milliseconds())
+			firstTokenMs = &value
+		}
+		if chunk.Usage != nil {
+			next := openAIUsageFromChatUsage(chunk.Usage)
+			if !next.hasObservedTokens() && usage.hasObservedTokens() {
+				// Do not let an empty late snapshot erase billing or downstream terminal usage.
+				chunk.Usage = nil
+			} else {
+				usage = next
+			}
+		}
+		if stream.clientDisconnected {
+			// Keep billing metadata, but do not accumulate text or tool arguments
+			// during a drain when they can no longer be delivered.
+			if chunk.ID != "" {
+				state.ResponseID = chunk.ID
+			}
+			continue
+		}
+		if err := writeEvents(apicompat.ChatCompletionsChunkToAnthropicEvents(&chunk, state)); err != nil {
+			return incomplete(err)
+		}
+	}
+	if err := stream.readErr; err != nil && !errors.Is(err, io.EOF) {
+		return incomplete(fmt.Errorf("read chat completions stream: %w", err))
+	}
+	if !stream.sawTerminal {
+		logger.L().Debug("openai messages chat fallback: upstream stream ended without done sentinel", zap.String("request_id", requestID))
+	}
+	if !stream.clientDisconnected {
+		if err := writeEvents(apicompat.FinalizeChatCompletionsAnthropicStream(state)); err != nil {
+			return incomplete(err)
+		}
+	}
+	return resultWithUsage(), nil
+}
+
+func openAIUsageFromChatUsage(usage *apicompat.ChatUsage) OpenAIUsage {
+	if usage == nil {
+		return OpenAIUsage{}
+	}
+	result := OpenAIUsage{InputTokens: usage.PromptTokens, OutputTokens: usage.CompletionTokens}
+	if details := usage.CompletionTokensDetails; details != nil {
+		result.OutputTokens = int(xai.IncludeIndependentReasoningTokens(int64(usage.PromptTokens), int64(usage.CompletionTokens), int64(usage.TotalTokens), int64(details.ReasoningTokens)))
+	}
+	if usage.PromptTokensDetails != nil {
+		result.CacheReadInputTokens = usage.PromptTokensDetails.CachedTokens
+	}
+	return result
 }
 
 func ensureCodexOAuthInstructionsField(reqBody map[string]any) {
@@ -525,24 +1112,43 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	billingModel string,
 	upstreamModel string,
 	startTime time.Time,
+	accounts ...*Account,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
+	account := firstOpenAIResponseAccount(accounts)
 
-	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai messages buffered", requestID)
+	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID, func(payload []byte) error {
+		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeAnthropicError); err != nil {
+			return err
+		}
+		// No custom rule matched: an ordinary failed terminal must not become an Anthropic success.
+		return s.chatTerminalFailedFailover(c, account, requestID, payload, resp.Header)
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	if finalResponse == nil {
+	if terminal == nil {
+		wasWritten := c.Writer.Written()
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
+	finalResponse := terminal.Response
 
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
 
 	anthropicResp := apicompat.ResponsesToAnthropic(finalResponse, originalModel)
+	// ResponsesToAnthropic reads only response.usage. When the terminal event
+	// carried usage at the top level, the wire usage comes from the same chosen
+	// usage that feeds accounting.
+	if finalResponse.Usage == nil {
+		anthropicResp.Usage = anthropicWireUsageFromOpenAIUsage(usage)
+	}
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -552,25 +1158,39 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	c.JSON(http.StatusOK, anthropicResp)
 
-	return &OpenAIForwardResult{
-		RequestID:     requestID,
-		ResponseID:    finalResponse.ID,
-		Usage:         usage,
-		Model:         originalModel,
-		BillingModel:  billingModel,
-		UpstreamModel: upstreamModel,
-		Stream:        false,
-		Duration:      time.Since(startTime),
-	}, nil
+	result := &OpenAIForwardResult{
+		RequestID:                   requestID,
+		ResponseID:                  finalResponse.ID,
+		Usage:                       usage,
+		Model:                       originalModel,
+		BillingModel:                billingModel,
+		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
+		UpstreamResponseServiceTier: usage.ResponseServiceTier,
+		Stream:                      false,
+		Duration:                    time.Since(startTime),
+	}
+	if counter := grokSearchCounterFromContext(c); counter != nil {
+		result.GrokNativeSearchCount = counter.count
+	}
+	return result, nil
 }
 
 func isOpenAICompatResponsesTerminalEvent(eventType string) bool {
 	switch strings.TrimSpace(eventType) {
-	case "response.completed", "response.done", "response.incomplete", "response.failed":
+	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled", "error":
 		return true
 	default:
 		return false
 	}
+}
+
+// openAICompatTerminalServiceTier returns the processing tier declared by a
+// terminal Responses API event (V03-T13, upstream 75faedda9).
+func openAICompatTerminalServiceTier(payload string, eventType string) string {
+	var observer openAIResponseServiceTierObserver
+	observer.ObservePayload([]byte(payload), eventType)
+	return observer.ServiceTier()
 }
 
 func isOpenAICompatDoneSentinelLine(line string) bool {
@@ -580,9 +1200,12 @@ func isOpenAICompatDoneSentinelLine(line string) bool {
 
 func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	resp *http.Response,
+	c *gin.Context,
+	account *Account,
 	logPrefix string,
 	requestID string,
-) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, error) {
+	onFailed func([]byte) error,
+) (*apicompat.ResponsesStreamEvent, OpenAIUsage, *apicompat.BufferedResponseAccumulator, error) {
 	acc := apicompat.NewBufferedResponseAccumulator()
 	var usage OpenAIUsage
 	if resp == nil || resp.Body == nil {
@@ -596,10 +1219,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var timeoutCh <-chan time.Time
 	var timeoutTimer *time.Timer
 	resetTimeout := func() {
@@ -658,6 +1278,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	defer close(done)
 
 	var parser openAICompatSSEFrameParser
+	searchCounter := grokSearchCounterFromContext(c)
 	for {
 		select {
 		case ev, ok := <-events:
@@ -666,12 +1287,22 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
-						acc.ProcessEvent(&event)
-						if isOpenAICompatResponsesTerminalEvent(event.Type) && event.Response != nil {
-							if event.Response.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+						searchCounter.observeEvent(payload, event.Type)
+						if event.Type == "response.failed" {
+							if err := onFailed([]byte(payload)); err != nil {
+								return nil, usage, acc, err
 							}
-							return event.Response, usage, acc, nil
+						}
+						acc.ProcessEvent(&event)
+						// V06-T16：缓冲聚合读取也按事件顺序观测上游响应模型，
+						// 终止帧无 model 时保留首个声明（与原生 Responses 一致）。
+						observeOpenAIResponseModel(c, []byte(payload), event.Type)
+						if isOpenAICompatResponsesTerminalEvent(event.Type) && event.Response != nil {
+							if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
+								usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
+							}
+							usage.ResponseServiceTier = openAICompatTerminalServiceTier(payload, event.Type)
+							return &event, usage, acc, nil
 						}
 					}
 				}
@@ -706,13 +1337,23 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				continue
 			}
 
+			// The decoded compatibility response omits fields such as execution.
+			searchCounter.observeEvent(payload, event.Type)
+			if event.Type == "response.failed" {
+				if err := onFailed([]byte(payload)); err != nil {
+					return nil, usage, acc, err
+				}
+			}
 			acc.ProcessEvent(&event)
+			// V06-T16：同上，主循环逐事件观测上游响应模型。
+			observeOpenAIResponseModel(c, []byte(payload), event.Type)
 
 			if isOpenAICompatResponsesTerminalEvent(event.Type) && event.Response != nil {
-				if event.Response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+				if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
+					usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
 				}
-				return event.Response, usage, acc, nil
+				usage.ResponseServiceTier = openAICompatTerminalServiceTier(payload, event.Type)
+				return &event, usage, acc, nil
 			}
 
 		case <-timeoutCh:
@@ -721,6 +1362,13 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				zap.String("request_id", requestID),
 				zap.Duration("interval", streamInterval),
 			)
+			// Buffered reads write nothing to the client before the terminal, so a
+			// Grok idle here is always pre-output and fails over with a typed error.
+			if account.IsGrok() {
+				if failure := s.grokPreOutputIdleFailover(c, account, requestID, streamInterval, false); failure != nil {
+					return nil, usage, acc, failure
+				}
+			}
 			return nil, usage, acc, fmt.Errorf("stream data interval timeout")
 		}
 	}
@@ -738,25 +1386,37 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	billingModel string,
 	upstreamModel string,
 	startTime time.Time,
+	accounts ...*Account,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
+	account := firstOpenAIResponseAccount(accounts)
 
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	headersWritten := false
+	writeStreamHeaders := func() {
+		if headersWritten {
+			return
+		}
+		headersWritten = true
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.Header().Set("X-Accel-Buffering", "no")
+		c.Writer.WriteHeader(http.StatusOK)
 	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer.WriteHeader(http.StatusOK)
 
 	state := apicompat.NewResponsesEventToAnthropicState()
 	state.Model = originalModel
 	var usage OpenAIUsage
+	var tierObserver openAIResponseServiceTierObserver
 	responseID := ""
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
+	clientOutputStarted := false
+	pendingSSE := make([]string, 0, 2)
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -765,10 +1425,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var intervalTicker *time.Ticker
 	if streamInterval > 0 {
 		intervalTicker = time.NewTicker(streamInterval)
@@ -779,21 +1436,30 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		intervalCh = intervalTicker.C
 	}
 
+	searchCounter := grokSearchCounterFromContext(c)
+
 	// resultWithUsage builds the final result snapshot.
 	resultWithUsage := func() *OpenAIForwardResult {
-		return &OpenAIForwardResult{
-			RequestID:     requestID,
-			ResponseID:    responseID,
-			Usage:         usage,
-			Model:         originalModel,
-			BillingModel:  billingModel,
-			UpstreamModel: upstreamModel,
-			Stream:        true,
-			Duration:      time.Since(startTime),
-			FirstTokenMs:  firstTokenMs,
+		out := &OpenAIForwardResult{
+			RequestID:                   requestID,
+			ResponseID:                  responseID,
+			Usage:                       usage,
+			Model:                       originalModel,
+			BillingModel:                billingModel,
+			UpstreamModel:               upstreamModel,
+			UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
+			UpstreamResponseServiceTier: tierObserver.ServiceTier(),
+			Stream:                      true,
+			Duration:                    time.Since(startTime),
+			FirstTokenMs:                firstTokenMs,
 		}
+		if searchCounter != nil && searchCounter.count > 0 {
+			out.GrokNativeSearchCount = searchCounter.count
+		}
+		return out
 	}
 
+	var matchedFailure error
 	// processDataLine handles a single "data: ..." SSE line from upstream.
 	processDataLine := func(payload string) bool {
 		if firstChunk {
@@ -813,13 +1479,28 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 		// 仅按兼容转换器支持的终止事件提取 usage，避免无意扩大事件语义。
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
+		// V06-T16：转换后的 Messages SSE 同样观测上游响应模型（只读审计）。
+		observeOpenAIResponseModel(c, []byte(payload), event.Type)
 		if isTerminalEvent && event.Response != nil {
 			if id := strings.TrimSpace(event.Response.ID); id != "" {
 				responseID = id
 			}
-			if event.Response.Usage != nil {
-				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+			if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
 			}
+		}
+		tierObserver.ObservePayload([]byte(payload), event.Type)
+		searchCounter.observeEvent(payload, event.Type)
+
+		if event.Type == "response.failed" && !clientDisconnected {
+			matchedFailure = writeOpenAICompatResponseFailedRule(c, account, requestID, []byte(payload), true, writeAnthropicError)
+			if matchedFailure != nil {
+				return true
+			}
+			// No custom rule matched: stop before converting the failed terminal
+			// into Anthropic events, so it can never be emitted as a Messages success.
+			matchedFailure = s.chatTerminalFailedFailover(c, account, requestID, []byte(payload), resp.Header)
+			return true
 		}
 
 		// Convert to Anthropic events
@@ -834,6 +1515,29 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					)
 					continue
 				}
+				// Hold the initial message_start prelude until actual content or a
+				// normal terminal arrives so pre-output response.failed can fail over.
+				if !clientOutputStarted && evt.Type == "message_start" {
+					pendingSSE = append(pendingSSE, sse)
+					continue
+				}
+				if !clientOutputStarted {
+					writeStreamHeaders()
+					for _, pending := range pendingSSE {
+						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
+							clientDisconnected = true
+							logger.L().Info("openai messages stream: client disconnected while flushing pending events",
+								zap.String("request_id", requestID),
+							)
+							break
+						}
+					}
+					pendingSSE = pendingSSE[:0]
+					clientOutputStarted = !clientDisconnected
+					if clientDisconnected {
+						break
+					}
+				}
 				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected, continuing to drain upstream for billing",
@@ -843,7 +1547,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				}
 			}
 		}
-		if len(events) > 0 && !clientDisconnected {
+		if len(events) > 0 && !clientDisconnected && clientOutputStarted {
 			c.Writer.Flush()
 		}
 		return isTerminalEvent
@@ -851,11 +1555,34 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 	// finalizeStream sends any remaining Anthropic events and returns the result.
 	finalizeStream := func() (*OpenAIForwardResult, error) {
+		if matchedFailure != nil {
+			if !c.Writer.Written() {
+				return nil, matchedFailure
+			}
+			return resultWithUsage(), matchedFailure
+		}
 		if finalEvents := apicompat.FinalizeResponsesAnthropicStream(state); len(finalEvents) > 0 && !clientDisconnected {
 			for _, evt := range finalEvents {
 				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
 				if err != nil {
 					continue
+				}
+				if !clientOutputStarted {
+					writeStreamHeaders()
+					for _, pending := range pendingSSE {
+						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
+							clientDisconnected = true
+							logger.L().Info("openai messages stream: client disconnected during pending final flush",
+								zap.String("request_id", requestID),
+							)
+							break
+						}
+					}
+					pendingSSE = pendingSSE[:0]
+					clientOutputStarted = !clientDisconnected
+					if clientDisconnected {
+						break
+					}
 				}
 				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 					clientDisconnected = true
@@ -865,9 +1592,23 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					break
 				}
 			}
-			if !clientDisconnected {
-				c.Writer.Flush()
+		}
+		if !clientDisconnected && !clientOutputStarted && len(pendingSSE) > 0 {
+			writeStreamHeaders()
+			for _, pending := range pendingSSE {
+				if _, err := fmt.Fprint(c.Writer, pending); err != nil {
+					clientDisconnected = true
+					logger.L().Info("openai messages stream: client disconnected during final pending flush",
+						zap.String("request_id", requestID),
+					)
+					break
+				}
 			}
+			pendingSSE = pendingSSE[:0]
+			clientOutputStarted = !clientDisconnected
+		}
+		if !clientDisconnected && clientOutputStarted {
+			c.Writer.Flush()
 		}
 		return resultWithUsage(), nil
 	}
@@ -1014,6 +1755,12 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
+			if account.IsGrok() {
+				_ = resp.Body.Close()
+				if failure := s.grokPreOutputIdleFailover(c, account, requestID, streamInterval, clientOutputStarted); failure != nil {
+					return nil, failure
+				}
+			}
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:
@@ -1024,6 +1771,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				continue
 			}
 			// Send Anthropic-format ping event
+			writeStreamHeaders()
 			if _, err := fmt.Fprint(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n"); err != nil {
 				// Client disconnected
 				logger.L().Info("openai messages stream: client disconnected during keepalive",
@@ -1039,6 +1787,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 // writeAnthropicError writes an error response in Anthropic Messages API format.
 func writeAnthropicError(c *gin.Context, statusCode int, errType, message string) {
+	// A complete JSON error is the whole HTTP response when nothing was written
+	// before it. Mark it committed so the handler's SSE fallback cannot append an
+	// event after it. If an SSE stream already started, keep the fallback.
+	wasWritten := c.Writer.Written()
 	c.JSON(statusCode, gin.H{
 		"type": "error",
 		"error": gin.H{
@@ -1046,6 +1798,35 @@ func writeAnthropicError(c *gin.Context, statusCode int, errType, message string
 			"message": message,
 		},
 	})
+	if !wasWritten {
+		MarkResponseCommitted(c)
+	}
+}
+
+// openAICompatTerminalUsage returns the usage carried by a terminal Responses
+// event. An explicit response.usage object wins, even when its counts are zero.
+// Top-level usage is used only when response.usage is absent.
+func openAICompatTerminalUsage(event *apicompat.ResponsesStreamEvent) *apicompat.ResponsesUsage {
+	if event.Response != nil && event.Response.Usage != nil {
+		return event.Response.Usage
+	}
+	return event.Usage
+}
+
+// anthropicWireUsageFromOpenAIUsage maps the chosen terminal usage to the
+// Anthropic Messages wire shape. Input excludes cache read and creation tokens,
+// matching apicompat.anthropicUsageFromResponsesUsage.
+func anthropicWireUsageFromOpenAIUsage(usage OpenAIUsage) apicompat.AnthropicUsage {
+	inputTokens := usage.InputTokens - usage.CacheReadInputTokens - usage.CacheCreationInputTokens
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	return apicompat.AnthropicUsage{
+		InputTokens:              inputTokens,
+		OutputTokens:             usage.OutputTokens,
+		CacheReadInputTokens:     usage.CacheReadInputTokens,
+		CacheCreationInputTokens: usage.CacheCreationInputTokens,
+	}
 }
 
 func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUsage {
@@ -1055,6 +1836,9 @@ func copyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) OpenAIUs
 	result := OpenAIUsage{
 		InputTokens:  usage.InputTokens,
 		OutputTokens: usage.OutputTokens,
+	}
+	if details := usage.OutputTokensDetails; details != nil {
+		result.OutputTokens = int(xai.IncludeIndependentReasoningTokens(int64(usage.InputTokens), int64(usage.OutputTokens), int64(usage.TotalTokens), int64(details.ReasoningTokens)))
 	}
 	if usage.InputTokensDetails != nil {
 		result.CacheReadInputTokens = usage.InputTokensDetails.CachedTokens

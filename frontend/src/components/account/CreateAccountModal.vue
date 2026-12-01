@@ -48,6 +48,7 @@
       <div>
         <label class="input-label">{{ t('admin.accounts.accountName') }}</label>
         <input
+          ref="nameInputRef"
           v-model="form.name"
           type="text"
           :required="!isGrokSSOInputMethod"
@@ -172,6 +173,35 @@
           >
             <PlatformIcon platform="grok" size="sm" />
             Grok
+          </button>
+          <button
+            v-for="provider in [
+              { id: 'kimi', label: 'Kimi' },
+              { id: 'zhipu', label: '智谱' },
+              { id: 'deepseek', label: 'DeepSeek' }
+            ]"
+            :key="provider.id"
+            type="button"
+            @click="form.platform = provider.id as AccountPlatform"
+            :class="[
+              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              form.platform === provider.id
+                ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-400'
+                : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
+            ]"
+          >
+            <Icon name="globe" size="sm" />
+            {{ provider.label }}
+          </button>
+          <button
+            type="button"
+            @click="form.platform = 'ollama'"
+            :class="[
+              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              form.platform === 'ollama' ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-600 dark:text-white' : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
+            ]"
+          >
+            Ollama Cloud
           </button>
         </div>
       </div>
@@ -859,6 +889,18 @@
         </div>
       </div>
 
+      <div v-if="form.platform === 'antigravity' && antigravityAccountType === 'oauth'">
+        <label class="input-label">{{ t('admin.accounts.antigravityProjectIdLabel') }}</label>
+        <input
+          v-model="antigravityProjectId"
+          data-testid="antigravity-project-id-input"
+          type="text"
+          class="input font-mono"
+          :placeholder="t('admin.accounts.antigravityProjectIdPlaceholder')"
+        />
+        <p class="input-hint">{{ t('admin.accounts.antigravityProjectIdHint') }}</p>
+      </div>
+
       <!-- Upstream config (only for Antigravity upstream type) -->
       <div v-if="form.platform === 'antigravity' && antigravityAccountType === 'upstream'" class="space-y-4">
         <div>
@@ -1094,7 +1136,10 @@
       </div>
 
       <!-- API Key input (only for apikey type, excluding Antigravity which has its own fields) -->
-      <div v-if="form.type === 'apikey' && form.platform !== 'antigravity'" class="space-y-4">
+      <div
+        v-if="(form.type === 'apikey' || isDomesticOpenAICompatiblePlatform(form.platform)) && form.platform !== 'antigravity'"
+        class="space-y-4"
+      >
         <div>
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
           <input
@@ -1110,6 +1155,14 @@
                     ? 'https://api.x.ai/v1'
                     : form.platform === 'seedace'
                       ? 'https://ai.silkroadai.io/v1'
+                      : form.platform === 'kimi'
+                        ? 'https://api.moonshot.cn'
+                        : form.platform === 'zhipu'
+                          ? 'https://open.bigmodel.cn/api/paas'
+                          : form.platform === 'deepseek'
+                            ? 'https://api.deepseek.com'
+                            : form.platform === 'ollama'
+                              ? 'https://ollama.com'
                       : 'https://api.anthropic.com'
             "
           />
@@ -1131,7 +1184,7 @@
               form.platform === 'openai'
                 ? 'sk-proj-...'
                 : form.platform === 'gemini'
-                  ? 'AIza...'
+                  ? 'AQ.Ab...'
                   : form.platform === 'grok'
                     ? 'xai-...'
                   : form.platform === 'seedace'
@@ -1140,6 +1193,20 @@
             "
           />
           <p class="input-hint">{{ apiKeyHint }}</p>
+        </div>
+
+        <div v-if="isDomesticOpenAICompatiblePlatform(form.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
+          <label class="input-label">协议模式</label>
+          <select v-model="apiProtocol" class="input">
+            <option value="adaptive">自适应（推荐）</option>
+            <option value="chat_completions">Chat Completions</option>
+            <option value="anthropic">Anthropic Messages</option>
+            <option value="responses">Responses</option>
+          </select>
+          <p class="input-hint">固定 Anthropic 使用对应 Messages 地址；DeepSeek Responses 使用对应地址；Kimi/智谱 Responses 经 Chat 地址受控桥接。</p>
+          <input v-model.trim="apiBaseUrls.chat_completions" type="url" class="input" placeholder="Chat Completions endpoint base URL" />
+          <input v-model.trim="apiBaseUrls.anthropic" type="url" class="input" placeholder="Anthropic Messages endpoint base URL" />
+          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" placeholder="Responses endpoint base URL（仅 DeepSeek 原生使用）" />
         </div>
 
         <!-- Gemini API Key tier selection -->
@@ -1411,6 +1478,15 @@
                 })
               }}
             </p>
+          </div>
+          <div v-if="poolModeEnabled" class="mt-3">
+            <label class="input-label">
+                {{ t('admin.accounts.poolModeRetryStatusCodes') }}
+                <input v-model="poolModeRetryStatusCodesInput" type="text" class="input mt-1"
+                  :aria-invalid="poolModeRetryStatusCodesInvalid" :placeholder="DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ')" />
+              </label>
+              <p v-if="poolModeRetryStatusCodesInvalid" role="alert" class="mt-1 text-xs text-red-600 dark:text-red-400">{{ t('admin.accounts.poolModeRetryStatusCodesInvalid') }}</p>
+              <p class="input-hint">{{ t('admin.accounts.poolModeRetryStatusCodesHint', { default: DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ') }) }}</p>
           </div>
         </div>
 
@@ -1791,6 +1867,15 @@
               }}
             </p>
           </div>
+          <div v-if="poolModeEnabled" class="mt-3">
+            <label class="input-label">
+                {{ t('admin.accounts.poolModeRetryStatusCodes') }}
+                <input v-model="poolModeRetryStatusCodesInput" type="text" class="input mt-1"
+                  :aria-invalid="poolModeRetryStatusCodesInvalid" :placeholder="DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ')" />
+              </label>
+              <p v-if="poolModeRetryStatusCodesInvalid" role="alert" class="mt-1 text-xs text-red-600 dark:text-red-400">{{ t('admin.accounts.poolModeRetryStatusCodesInvalid') }}</p>
+              <p class="input-hint">{{ t('admin.accounts.poolModeRetryStatusCodesHint', { default: DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ') }) }}</p>
+          </div>
         </div>
       </div>
 
@@ -1933,6 +2018,7 @@
             type="text"
             class="input"
             data-testid="grok-custom-base-url-input"
+            :aria-label="t('admin.accounts.grokCustomBaseUrl.title')"
             :placeholder="t('admin.accounts.grokCustomBaseUrl.placeholder')"
           />
           <GrokBaseUrlPresets @select="grokOAuthBaseUrl = $event" />
@@ -2206,6 +2292,14 @@
 
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
+                  <label class="input-label">
+                    {{ t('admin.accounts.tempUnschedulable.scope') }}
+                    <select v-model="rule.scope" class="input mt-1" :aria-label="t('admin.accounts.tempUnschedulable.scope')">
+                      <option value="account">{{ t('admin.accounts.tempUnschedulable.scopeAccount') }}</option>
+                      <option value="model">{{ t('admin.accounts.tempUnschedulable.scopeModel') }}</option>
+                    </select>
+                  </label>
+                  <p class="input-hint">{{ t('admin.accounts.tempUnschedulable.scopeHint') }}</p>
                   <label class="input-label">{{ t('admin.accounts.tempUnschedulable.errorCode') }}</label>
                   <input
                     v-model.number="rule.error_code"
@@ -2687,6 +2781,12 @@
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
       </div>
 
+      <UpstreamRequestIdHeaderField
+        v-model="upstreamRequestIdHeader"
+        :platform="form.platform"
+        :type="accountCategory === 'apikey' ? 'apikey' : form.type"
+      />
+
       <div class="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <div>
           <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
@@ -2821,25 +2921,7 @@
         </div>
       </div>
 
-      <!-- Anthropic API Key: Web Search Emulation (hidden when global disabled) -->
-      <div
-        v-if="form.platform === 'anthropic' && accountCategory === 'apikey' && webSearchGlobalEnabled"
-        class="border-t border-gray-200 pt-4 dark:border-dark-600"
-      >
-        <div class="flex items-center justify-between">
-          <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.anthropic.webSearchEmulation') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.anthropic.webSearchEmulationDesc') }}
-            </p>
-          </div>
-          <select v-model="webSearchEmulationMode" class="input w-24 text-sm">
-            <option value="default">{{ t('admin.accounts.anthropic.webSearchDefault') }}</option>
-            <option value="enabled">{{ t('admin.accounts.anthropic.webSearchEnabled') }}</option>
-            <option value="disabled">{{ t('admin.accounts.anthropic.webSearchDisabled') }}</option>
-          </select>
-        </div>
-      </div>
+      <WebSearchEmulationField v-if="showWebSearchEmulation" v-model="webSearchEmulationMode" />
 
       <!-- OpenAI OAuth Codex 官方客户端限制开关 -->
       <div
@@ -2869,6 +2951,19 @@
             />
           </button>
         </div>
+      </div>
+
+      <div
+        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <label class="input-label">{{ t('admin.accounts.openai.codexIdentityMode') }}</label>
+        <p class="input-hint">{{ t('admin.accounts.openai.codexIdentityModeDesc') }}</p>
+        <Select
+          v-model="codexIdentityMode"
+          :options="codexIdentityModeOptions"
+          data-testid="codex-identity-mode-select"
+        />
       </div>
 
       <!-- OpenAI Compact 能力配置 -->
@@ -3054,7 +3149,7 @@
     </form>
 
     <!-- Step 2: OAuth Authorization -->
-    <div v-else class="space-y-5">
+    <div v-else ref="step2Ref" class="space-y-5">
       <OAuthAuthorizationFlow
         ref="oauthFlowRef"
         :add-method="form.platform === 'anthropic' ? addMethod : 'oauth'"
@@ -3071,6 +3166,7 @@
         :show-session-token-option="false"
         :show-access-token-option="false"
         :show-codex-session-import-option="form.platform === 'openai'"
+        :show-codex-pat-option="form.platform === 'openai'"
         :show-sso-option="form.platform === 'grok'"
         :platform="form.platform"
         :show-project-id="geminiOAuthType === 'code_assist'"
@@ -3080,6 +3176,7 @@
         @validate-mobile-refresh-token="handleOpenAIValidateMobileRT"
         @validate-session-token="handleValidateSessionToken"
         @import-codex-session="handleOpenAIImportCodexSession"
+        @import-codex-pat="handleOpenAIImportCodexPAT"
         @import-sso="handleGrokImportSSO"
       />
 
@@ -3172,7 +3269,7 @@
     :show="showGeminiHelpDialog"
     :title="t('admin.accounts.gemini.helpDialog.title')"
     @close="showGeminiHelpDialog = false"
-    max-width="max-w-3xl"
+    width="wide"
   >
     <div class="space-y-6">
       <!-- Setup Guide Section -->
@@ -3398,8 +3495,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
+import WebSearchEmulationField from './WebSearchEmulationField.vue'
+import { supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
 import { useAppStore } from '@/stores/app'
 import {
   claudeModels,
@@ -3428,6 +3527,7 @@ import type {
   AccountPlatform,
   AccountType,
   CheckMixedChannelResponse,
+  OpenAICodexPATCreateRequest,
   CreateAccountRequest,
   CodexSessionImportMessage,
   OpenAICompactMode,
@@ -3440,6 +3540,8 @@ import Select from '@/components/common/Select.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
+import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import { applyUpstreamRequestIdHeader, isValidUpstreamRequestIdHeader } from '@/utils/upstreamRequestIdHeader'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
@@ -3447,9 +3549,11 @@ import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import {
+  applyAntigravityProjectID,
   applyHeaderOverride,
   applyInterceptWarmup,
   isHeaderOverrideCapable,
+  isValidGrokUpstreamBaseUrl,
   validateHeaderOverrideRows,
   type HeaderOverrideRow
 } from '@/components/account/credentialsBuilder'
@@ -3571,6 +3675,7 @@ interface ModelMapping {
 }
 
 interface TempUnschedRuleForm {
+  scope?: 'account' | 'model'
   error_code: number | null
   keywords: string
   duration_minutes: number | null
@@ -3579,11 +3684,57 @@ interface TempUnschedRuleForm {
 
 // State
 const step = ref(1)
+const step2Ref = ref<HTMLElement | null>(null)
+const nameInputRef = ref<HTMLElement | null>(null)
+
+// 步骤切换时把键盘焦点带到新内容，避免提交按钮卸载后焦点落到 body。
+watch(step, async (value) => {
+  await nextTick()
+  // 关闭对话框时 resetForm() 会把 step 归 1；此时内容仍在离场过渡里，
+  // 不能把焦点拉回一个马上要被移除的节点。
+  if (!props.show) return
+  if (value === 2) {
+    const target = step2Ref.value?.querySelector<HTMLElement>(
+      'input[type="radio"]:checked, button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+    )
+    target?.focus()
+  } else if (value === 1) {
+    nameInputRef.value?.focus()
+  }
+})
 const submitting = ref(false)
 const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account'>('oauth-based') // UI selection for account category
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref('https://api.anthropic.com')
 const apiKeyValue = ref('')
+const apiProtocol = ref<'adaptive' | 'chat_completions' | 'anthropic' | 'responses'>('adaptive')
+const apiBaseUrls = reactive({ chat_completions: '', anthropic: '', responses: '' })
+
+const isDomesticOpenAICompatiblePlatform = (platform: AccountPlatform): boolean =>
+  platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek'
+
+const defaultAPIKeyBaseURL = (platform: AccountPlatform): string => {
+  switch (platform) {
+    case 'openai':
+      return 'https://api.openai.com'
+    case 'gemini':
+      return 'https://generativelanguage.googleapis.com'
+    case 'grok':
+      return 'https://api.x.ai/v1'
+    case 'seedace':
+      return 'https://ai.silkroadai.io/v1'
+    case 'kimi':
+      return 'https://api.moonshot.cn'
+    case 'zhipu':
+      return 'https://open.bigmodel.cn/api/paas'
+    case 'deepseek':
+      return 'https://api.deepseek.com'
+    case 'ollama':
+      return 'https://ollama.com'
+    default:
+      return 'https://api.anthropic.com'
+  }
+}
 const editQuotaLimit = ref<number | null>(null)
 const editQuotaDailyLimit = ref<number | null>(null)
 const editQuotaWeeklyLimit = ref<number | null>(null)
@@ -3597,10 +3748,32 @@ const modelMappings = ref<ModelMapping[]>([])
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const allowedModels = ref<string[]>([])
-const DEFAULT_POOL_MODE_RETRY_COUNT = 3
+const DEFAULT_POOL_MODE_RETRY_COUNT = 2
 const MAX_POOL_MODE_RETRY_COUNT = 10
+const DEFAULT_POOL_MODE_RETRY_STATUS_CODES = [400, 401, 403, 429, 502, 503, 504, 529]
 const poolModeEnabled = ref(false)
 const poolModeRetryCount = ref(DEFAULT_POOL_MODE_RETRY_COUNT)
+const poolModeRetryStatusCodesInput = ref('')
+const poolModeRetryStatusCodesInvalid = computed(() => poolModeEnabled.value && poolModeRetryStatusCodesInput.value.trim() !== '[]' &&
+  poolModeRetryStatusCodesInput.value.split(/[,\s]+/).filter(Boolean).some(token =>
+    !/^\d{3}$/.test(token) || Number(token) < 100 || Number(token) > 599))
+
+function parsePoolModeRetryStatusCodes(input: string): number[] {
+  if (!input || !input.trim()) return []
+  const seen = new Set<number>()
+  const out: number[] = []
+  for (const token of input.split(/[,\s]+/)) {
+    const trimmed = token.trim()
+    if (!trimmed) continue
+    const n = Number(trimmed)
+    if (!Number.isFinite(n) || !Number.isInteger(n)) continue
+    if (n < 100 || n > 599) continue
+    if (seen.has(n)) continue
+    seen.add(n)
+    out.push(n)
+  }
+  return out.sort((a, b) => a - b)
+}
 const customErrorCodesEnabled = ref(false)
 const selectedErrorCodes = ref<number[]>([])
 const customErrorCodeInput = ref<number | null>(null)
@@ -3618,7 +3791,7 @@ const validateGrokOAuthUpstreamConfig = (): boolean => {
       appStore.showError(t('admin.accounts.grokCustomBaseUrl.required'))
       return false
     }
-    if (!/^https?:\/\//i.test(trimmed)) {
+    if (!isValidGrokUpstreamBaseUrl(trimmed)) {
       appStore.showError(t('admin.accounts.grokCustomBaseUrl.invalid'))
       return false
     }
@@ -3648,10 +3821,13 @@ const openAIStructuredOutputMode = ref<OpenAIStructuredOutputMode>('native')
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
+const codexIdentityMode = ref<'disabled' | 'device' | 'session' | 'full'>('disabled')
 const anthropicPassthroughEnabled = ref(false)
 const seedaceUrlRelayEnabled = ref(true)
-const webSearchEmulationMode = ref('default')
+const webSearchEmulationMode = ref<WebSearchEmulationMode>('default')
 const webSearchGlobalEnabled = ref(false)
+const showWebSearchEmulation = computed(() => webSearchGlobalEnabled.value &&
+  supportsAccountWebSearchEmulation(form.platform, accountCategory.value))
 const {
   globalEnabled: quotaNotifyGlobalEnabled,
   state: quotaNotifyState,
@@ -3668,6 +3844,7 @@ loadQuotaNotifyGlobal()
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 const allowOverages = ref(false) // For antigravity accounts: enable AI Credits overages
 const antigravityAccountType = ref<'oauth' | 'upstream'>('oauth') // For antigravity: oauth or upstream
+const antigravityProjectId = ref('')
 const upstreamBaseUrl = ref('') // For upstream type: base URL
 const upstreamApiKey = ref('') // For upstream type: API key
 const antigravityModelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
@@ -3707,6 +3884,12 @@ const openAIResponsesModeOptions = computed(() => [
   { value: 'auto', label: t('admin.accounts.openai.responsesModeAuto') },
   { value: 'force_responses', label: t('admin.accounts.openai.responsesModeForceResponses') },
   { value: 'force_chat_completions', label: t('admin.accounts.openai.responsesModeForceChatCompletions') }
+])
+const codexIdentityModeOptions = computed(() => [
+  { value: 'disabled', label: t('admin.accounts.openai.codexIdentityModeDisabled') },
+  { value: 'device', label: t('admin.accounts.openai.codexIdentityModeDevice') },
+  { value: 'session', label: t('admin.accounts.openai.codexIdentityModeSession') },
+  { value: 'full', label: t('admin.accounts.openai.codexIdentityModeFull') }
 ])
 const openAIStructuredOutputModeOptions = computed(() => [
   { value: 'native', label: t('admin.accounts.openai.structuredOutputModeNative') },
@@ -3879,12 +4062,21 @@ const form = reactive({
 
 // Helper to check if current type needs OAuth flow
 const isOAuthFlow = computed(() => {
+  // 国产 OpenAI-compatible 上游只支持 API Key。即使平台切换后的
+  // 响应式同步尚未完成，也不能短暂进入 OAuth 第二步。
+  if (isDomesticOpenAICompatiblePlatform(form.platform)) {
+    return false
+  }
   // Antigravity upstream 类型不需要 OAuth 流程
   if (form.platform === 'antigravity' && antigravityAccountType.value === 'upstream') {
     return false
   }
   // Bedrock 类型不需要 OAuth 流程
   if (form.platform === 'anthropic' && accountCategory.value === 'bedrock') {
+    return false
+  }
+  // Ollama Cloud 仅支持 API Key，不能进入 OAuth 流程
+  if (form.platform === 'ollama') {
     return false
   }
   return accountCategory.value === 'oauth-based'
@@ -3965,7 +4157,7 @@ watch(
 watch(
   [accountCategory, addMethod, antigravityAccountType, () => form.platform],
   ([category, method, agType]) => {
-    if (form.platform === 'seedace') {
+    if (form.platform === 'seedace' || form.platform === 'ollama') {
       form.type = 'apikey'
       return
     }
@@ -3995,16 +4187,11 @@ watch(
   () => form.platform,
   (newPlatform) => {
     // Reset base URL based on platform
-    apiKeyBaseUrl.value =
-      (newPlatform === 'openai')
-        ? 'https://api.openai.com'
-        : newPlatform === 'gemini'
-          ? 'https://generativelanguage.googleapis.com'
-          : newPlatform === 'grok'
-            ? 'https://api.x.ai/v1'
-            : newPlatform === 'seedace'
-              ? 'https://ai.silkroadai.io/v1'
-              : 'https://api.anthropic.com'
+    apiKeyBaseUrl.value = defaultAPIKeyBaseURL(newPlatform)
+    apiProtocol.value = 'adaptive'
+    apiBaseUrls.chat_completions = apiKeyBaseUrl.value
+    apiBaseUrls.anthropic = apiKeyBaseUrl.value
+    apiBaseUrls.responses = ''
     // Clear model-related settings
     allowedModels.value = []
     modelMappings.value = []
@@ -4017,7 +4204,15 @@ watch(
       antigravityWhitelistModels.value = []
       accountCategory.value = 'oauth-based'
       antigravityAccountType.value = 'oauth'
-    } else if (newPlatform === 'seedace') {
+    } else if (newPlatform === 'seedace' || newPlatform === 'ollama') {
+      accountCategory.value = 'apikey'
+      addMethod.value = 'oauth'
+      allowOverages.value = false
+      antigravityWhitelistModels.value = []
+      antigravityModelMappings.value = []
+      antigravityModelRestrictionMode.value = 'mapping'
+    } else if (isDomesticOpenAICompatiblePlatform(newPlatform)) {
+      // 这三个上游仅支持 API Key；避免保留上一个平台的 OAuth 步骤状态。
       accountCategory.value = 'apikey'
       addMethod.value = 'oauth'
       allowOverages.value = false
@@ -4026,6 +4221,7 @@ watch(
       antigravityModelRestrictionMode.value = 'mapping'
     } else {
       allowOverages.value = false
+      antigravityProjectId.value = ''
       antigravityWhitelistModels.value = []
       antigravityModelMappings.value = []
       antigravityModelRestrictionMode.value = 'mapping'
@@ -4064,11 +4260,12 @@ watch(
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       codexCLIOnlyEnabled.value = false
+      codexIdentityMode.value = 'disabled'
     }
     if (newPlatform !== 'anthropic') {
       anthropicPassthroughEnabled.value = false
-      webSearchEmulationMode.value = 'default'
     }
+    webSearchEmulationMode.value = 'default'
     // Reset OAuth states
     oauth.resetState()
     openaiOAuth.resetState()
@@ -4088,8 +4285,8 @@ watch(
     }
     if (platform !== 'anthropic' || category !== 'apikey') {
       anthropicPassthroughEnabled.value = false
-      webSearchEmulationMode.value = 'default'
     }
+    if (!supportsAccountWebSearchEmulation(platform, category)) webSearchEmulationMode.value = 'default'
   }
 )
 
@@ -4232,14 +4429,15 @@ const removeErrorCode = (code: number) => {
 
 const addTempUnschedRule = (preset?: TempUnschedRuleForm) => {
   if (preset) {
-    tempUnschedRules.value.push({ ...preset })
+    tempUnschedRules.value.push({ scope: 'account', ...preset })
     return
   }
   tempUnschedRules.value.push({
     error_code: null,
     keywords: '',
     duration_minutes: 30,
-    description: ''
+    description: '',
+    scope: 'account'
   })
 }
 
@@ -4262,6 +4460,7 @@ const buildTempUnschedRules = (rules: TempUnschedRuleForm[]) => {
     keywords: string[]
     duration_minutes: number
     description: string
+    scope: 'account' | 'model'
   }> = []
 
   for (const rule of rules) {
@@ -4281,7 +4480,8 @@ const buildTempUnschedRules = (rules: TempUnschedRuleForm[]) => {
       error_code: Math.trunc(errorCode),
       keywords,
       duration_minutes: Math.trunc(duration),
-      description: rule.description.trim()
+      description: rule.description.trim(),
+      scope: rule.scope === 'model' ? 'model' : 'account'
     })
   }
 
@@ -4346,6 +4546,21 @@ const openMixedChannelDialog = (opts: {
   showMixedChannelWarning.value = true
 }
 
+// V03-R11：账号 extra.upstream_request_id_header，留空表示默认读 x-request-id
+const upstreamRequestIdHeader = ref('')
+
+// 所有创建入口统一经过这里，把上游请求 ID 头名并入 extra，并在提交前做与后端一致的校验。
+const createAccountWithAudit = (payload: CreateAccountRequest) => {
+  if (!isValidUpstreamRequestIdHeader(upstreamRequestIdHeader.value)) {
+    appStore.showError(t('admin.accounts.upstreamRequestIdHeaderInvalid'))
+    return Promise.reject(new Error(t('admin.accounts.upstreamRequestIdHeaderInvalid')))
+  }
+  return adminAPI.accounts.create({
+    ...payload,
+    extra: applyUpstreamRequestIdHeader(payload.extra as Record<string, unknown> | undefined, upstreamRequestIdHeader.value) as CreateAccountRequest['extra']
+  })
+}
+
 const withAntigravityConfirmFlag = (payload: CreateAccountRequest): CreateAccountRequest => {
   if (needsMixedChannelCheck(payload.platform) && antigravityMixedChannelConfirmed.value) {
     return {
@@ -4391,7 +4606,7 @@ const ensureAntigravityMixedChannelConfirmed = async (onConfirm: () => Promise<v
 const submitCreateAccount = async (payload: CreateAccountRequest) => {
   submitting.value = true
   try {
-    await adminAPI.accounts.create(withAntigravityConfirmFlag({
+    await createAccountWithAudit(withAntigravityConfirmFlag({
       ...payload,
       upstream_cost_multiplier: upstreamMultiplierText()
     }))
@@ -4424,6 +4639,7 @@ const resetForm = () => {
   form.type = 'oauth'
   form.credentials = {}
   form.proxy_id = null
+  upstreamRequestIdHeader.value = ''
   form.concurrency = 10
   form.load_factor = null
   form.priority = 1
@@ -4435,6 +4651,10 @@ const resetForm = () => {
   addMethod.value = 'oauth'
   apiKeyBaseUrl.value = 'https://api.anthropic.com'
   apiKeyValue.value = ''
+  apiProtocol.value = 'adaptive'
+  apiBaseUrls.chat_completions = ''
+  apiBaseUrls.anthropic = ''
+  apiBaseUrls.responses = ''
   editQuotaLimit.value = null
   editQuotaDailyLimit.value = null
   editQuotaWeeklyLimit.value = null
@@ -4456,6 +4676,7 @@ const resetForm = () => {
   })
   poolModeEnabled.value = false
   poolModeRetryCount.value = DEFAULT_POOL_MODE_RETRY_COUNT
+  poolModeRetryStatusCodesInput.value = ''
   customErrorCodesEnabled.value = false
   selectedErrorCodes.value = []
   customErrorCodeInput.value = null
@@ -4492,6 +4713,7 @@ const resetForm = () => {
   customBaseUrl.value = ''
   allowOverages.value = false
   antigravityAccountType.value = 'oauth'
+  antigravityProjectId.value = ''
   upstreamBaseUrl.value = ''
   upstreamApiKey.value = ''
   vertexServiceAccountJson.value = ''
@@ -4548,6 +4770,11 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   } else {
     delete extra.codex_cli_only
   }
+  if (accountCategory.value === 'oauth-based' && codexIdentityMode.value !== 'disabled') {
+    extra.codex_identity_mode = codexIdentityMode.value
+  } else {
+    delete extra.codex_identity_mode
+  }
   if (openAICompactMode.value !== 'auto') {
     extra.openai_compact_mode = openAICompactMode.value
   } else {
@@ -4579,13 +4806,14 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
   } else {
     delete extra.anthropic_passthrough
   }
-  if (webSearchEmulationMode.value === 'default') {
-    delete extra.web_search_emulation
-  } else {
-    extra.web_search_emulation = webSearchEmulationMode.value
-  }
-
   return Object.keys(extra).length > 0 ? extra : undefined
+}
+
+const buildWebSearchExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined => {
+  if (!showWebSearchEmulation.value || webSearchEmulationMode.value === 'default') return base
+  const extra = { ...base }
+  writeAccountWebSearchEmulation(extra, webSearchEmulationMode.value)
+  return extra
 }
 
 const buildSeedaceExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined => {
@@ -4689,9 +4917,20 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
 }
 
 const handleSubmit = async () => {
+  if (poolModeRetryStatusCodesInvalid.value) {
+    appStore.showError(t('admin.accounts.poolModeRetryStatusCodesInvalid'))
+    return
+  }
   if (!isValidUpstreamMultiplier(form.upstream_cost_multiplier)) {
     appStore.showError(t('admin.accounts.upstreamCostMultiplierInvalid'))
     return
+  }
+
+  // 平台切换与提交可能发生在同一个事件循环内，显式锁定国产上游为 API Key，
+  // 避免提交 payload 仍带有上一个平台遗留的 OAuth 类型。
+  if (form.platform === 'seedace' || form.platform === 'ollama' || isDomesticOpenAICompatiblePlatform(form.platform)) {
+    accountCategory.value = 'apikey'
+    form.type = 'apikey'
   }
 
   // For OAuth-based type, handle OAuth flow (goes to step 2)
@@ -4760,6 +4999,10 @@ const handleSubmit = async () => {
     if (poolModeEnabled.value) {
       credentials.pool_mode = true
       credentials.pool_mode_retry_count = normalizePoolModeRetryCount(poolModeRetryCount.value)
+      const parsedRetryStatusCodes = parsePoolModeRetryStatusCodes(poolModeRetryStatusCodesInput.value)
+      if (parsedRetryStatusCodes.length > 0 || poolModeRetryStatusCodesInput.value.trim() === '[]') {
+        credentials.pool_mode_retry_status_codes = parsedRetryStatusCodes
+      }
     }
 
     applyInterceptWarmup(credentials, interceptWarmupRequests.value, 'create')
@@ -4835,22 +5078,21 @@ const handleSubmit = async () => {
     return
   }
 
-  // Determine default base URL based on platform
-  const defaultBaseUrl =
-    form.platform === 'openai'
-      ? 'https://api.openai.com'
-      : form.platform === 'gemini'
-        ? 'https://generativelanguage.googleapis.com'
-        : form.platform === 'grok'
-          ? 'https://api.x.ai/v1'
-          : form.platform === 'seedace'
-            ? 'https://ai.silkroadai.io/v1'
-        : 'https://api.anthropic.com'
+  const defaultBaseUrl = defaultAPIKeyBaseURL(form.platform)
 
   // Build credentials with optional model mapping
   const credentials: Record<string, unknown> = {
     base_url: apiKeyBaseUrl.value.trim() || defaultBaseUrl,
     api_key: apiKeyValue.value.trim()
+  }
+  if (isDomesticOpenAICompatiblePlatform(form.platform)) {
+    credentials.api_protocol = apiProtocol.value
+    const baseURLs: Record<string, string> = {
+      chat_completions: apiBaseUrls.chat_completions.trim() || apiKeyBaseUrl.value.trim(),
+      anthropic: apiBaseUrls.anthropic.trim() || apiKeyBaseUrl.value.trim(),
+    }
+    if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
+    credentials.api_base_urls = baseURLs
   }
   if (form.platform === 'gemini') {
     credentials.tier_id = geminiTierAIStudio.value
@@ -4874,6 +5116,10 @@ const handleSubmit = async () => {
   if (poolModeEnabled.value) {
     credentials.pool_mode = true
     credentials.pool_mode_retry_count = normalizePoolModeRetryCount(poolModeRetryCount.value)
+    const parsedRetryStatusCodes = parsePoolModeRetryStatusCodes(poolModeRetryStatusCodesInput.value)
+    if (parsedRetryStatusCodes.length > 0 || poolModeRetryStatusCodesInput.value.trim() === '[]') {
+      credentials.pool_mode_retry_status_codes = parsedRetryStatusCodes
+    }
   }
 
   // Add custom error codes if enabled
@@ -4899,7 +5145,7 @@ const handleSubmit = async () => {
   }
 
   form.credentials = credentials
-  const extra = buildSeedaceExtra(buildAnthropicExtra(buildOpenAIExtra()))
+  const extra = buildWebSearchExtra(buildSeedaceExtra(buildAnthropicExtra(buildOpenAIExtra())))
 
   await doCreateAccount({
     ...form,
@@ -5006,7 +5252,7 @@ const createAccountAndFinish = async (
     }
   }
   if (platform === 'grok') {
-    if (!credentials.base_url) {
+    if (type === 'apikey' && !credentials.base_url) {
       credentials.base_url = apiKeyBaseUrl.value.trim() || 'https://api.x.ai/v1'
     }
     const modelMapping = buildModelMappingObject(modelRestrictionMode.value, allowedModels.value, modelMappings.value)
@@ -5081,7 +5327,7 @@ const handleGrokValidateRT = async (refreshTokenInput: string) => {
           return
         }
 
-        await adminAPI.accounts.create({
+        await createAccountWithAudit({
           name: accountName,
           notes: form.notes,
           platform: 'grok',
@@ -5249,7 +5495,7 @@ const handleOpenAIExchange = async (authCode: string) => {
     }
 
     if (shouldCreateOpenAI) {
-      await adminAPI.accounts.create({
+      await createAccountWithAudit({
         name: form.name,
         notes: form.notes,
         platform: 'openai',
@@ -5391,6 +5637,75 @@ const handleOpenAIImportCodexSession = async (content: string) => {
   }
 }
 
+const CODEX_PAT_MIXED_CHANNEL_REASON = 'mixed_channel_warning'
+
+const handleOpenAIImportCodexPAT = async (accessToken: string) => {
+  const oauthClient = openaiOAuth
+  const trimmed = accessToken.trim()
+  if (!trimmed) {
+    oauthClient.error.value = t('admin.accounts.oauth.openai.codexPatEmpty')
+    return
+  }
+
+  const credentialExtras = buildOpenAICodexImportCredentialExtras()
+  if (credentialExtras === null) {
+    return
+  }
+
+  const payload: OpenAICodexPATCreateRequest = {
+    access_token: trimmed,
+    name: form.name,
+    notes: form.notes || null,
+    proxy_id: form.proxy_id,
+    concurrency: form.concurrency,
+    load_factor: form.load_factor ?? undefined,
+    priority: form.priority,
+    rate_multiplier: form.rate_multiplier,
+    group_ids: form.group_ids,
+    expires_at: form.expires_at,
+    auto_pause_on_expired: autoPauseOnExpired.value,
+    credential_extras: Object.keys(credentialExtras).length > 0 ? credentialExtras : undefined,
+    extra: buildOpenAIExtra()
+  }
+  await submitOpenAICodexPAT(payload)
+}
+
+const submitOpenAICodexPAT = async (payload: OpenAICodexPATCreateRequest) => {
+  const oauthClient = openaiOAuth
+  oauthClient.loading.value = true
+  oauthClient.error.value = ''
+
+  try {
+    await adminAPI.accounts.createOpenAICodexPAT(payload)
+    // Drop the PAT from the flow's local input once the account exists.
+    oauthFlowRef.value?.reset()
+    appStore.showSuccess(t('admin.accounts.accountCreated'))
+    emit('created')
+    handleClose()
+  } catch (error: any) {
+    // Only a known structured reason reaches the mixed-channel dialog. The backend message is never shown.
+    // The dialog resubmits only after the user confirms it, with the same payload plus the risk flag.
+    // The axios interceptor in api/client.ts rejects with {status, code, reason, error, message, metadata}.
+    // Accept the known conflict from either top-level field. Never reopen the dialog after confirmation.
+    const isMixedChannelConflict =
+      error?.status === 409 &&
+      (error?.error === CODEX_PAT_MIXED_CHANNEL_REASON || error?.reason === CODEX_PAT_MIXED_CHANNEL_REASON)
+    if (isMixedChannelConflict && payload.confirm_mixed_channel_risk !== true) {
+      openMixedChannelDialog({
+        message: t('admin.accounts.oauth.openai.codexPatMixedChannelConfirm'),
+        onConfirm: async () => {
+          await submitOpenAICodexPAT({ ...payload, confirm_mixed_channel_risk: true })
+        }
+      })
+      return
+    }
+    oauthClient.error.value = t('admin.accounts.oauth.openai.codexPatImportFailed')
+    appStore.showError(t('admin.accounts.oauth.openai.codexPatImportFailed'))
+  } finally {
+    oauthClient.loading.value = false
+  }
+}
+
 // OpenAI RT 批量验证和创建（共享逻辑）
 const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string) => {
   const oauthClient = openaiOAuth
@@ -5455,7 +5770,7 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
         const accountName = refreshTokens.length > 1 ? `${baseName} #${i + 1}` : baseName
 
         if (shouldCreateOpenAI) {
-          await adminAPI.accounts.create({
+          await createAccountWithAudit({
             name: accountName,
             notes: form.notes,
             platform: 'openai',
@@ -5548,7 +5863,8 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           continue
         }
 
-        const credentials = antigravityOAuth.buildCredentials(tokenInfo)
+        const credentials = antigravityOAuth.buildCredentials(tokenInfo, refreshTokens[i])
+        applyAntigravityProjectID(credentials, antigravityProjectId.value, 'create')
         
         // Generate account name with index for batch
         const accountName = refreshTokens.length > 1 ? `${form.name} #${i + 1}` : form.name
@@ -5571,7 +5887,7 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           expires_at: form.expires_at,
           auto_pause_on_expired: autoPauseOnExpired.value
         })
-        await adminAPI.accounts.create(createPayload)
+        await createAccountWithAudit(createPayload)
         successCount++
       } catch (error: any) {
         failedCount++
@@ -5666,6 +5982,7 @@ const handleAntigravityExchange = async (authCode: string) => {
 		if (!tokenInfo) return
 
 		const credentials = antigravityOAuth.buildCredentials(tokenInfo)
+		applyAntigravityProjectID(credentials, antigravityProjectId.value, 'create')
 		applyInterceptWarmup(credentials, interceptWarmupRequests.value, 'create')
 		// Antigravity 只使用映射模式
 		const antigravityModelMapping = buildModelMappingObject(
@@ -5935,7 +6252,7 @@ const handleCookieAuth = async (sessionKey: string) => {
           credentials.temp_unschedulable_rules = tempUnschedPayload
         }
 
-        await adminAPI.accounts.create({
+        await createAccountWithAudit({
           name: accountName,
           notes: form.notes,
           platform: form.platform,

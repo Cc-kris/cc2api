@@ -15,17 +15,22 @@ import (
 // ──────────────────────────────────────────────────────────
 
 const (
-	EndpointMessages          = "/v1/messages"
-	EndpointChatCompletions   = "/v1/chat/completions"
-	EndpointResponses         = "/v1/responses"
-	EndpointImagesGenerations = "/v1/images/generations"
-	EndpointImagesEdits       = "/v1/images/edits"
-	EndpointGeminiModels      = "/v1beta/models"
+	EndpointMessages                   = "/v1/messages"
+	EndpointChatCompletions            = "/v1/chat/completions"
+	EndpointResponses                  = "/v1/responses"
+	EndpointResponsesCompact           = EndpointResponses + "/compact"
+	EndpointImagesGenerations          = "/v1/images/generations"
+	EndpointImagesEdits                = "/v1/images/edits"
+	EndpointXSearch                    = "/x_search"
+	EndpointAlphaSearch                = "/v1/alpha/search"
+	EndpointGeminiModels               = "/v1beta/models"
+	EndpointAntigravityGenerateContent = "/v1internal:streamGenerateContent"
 )
 
 // gin.Context keys used by the middleware and helpers below.
 const (
-	ctxKeyInboundEndpoint = "_gateway_inbound_endpoint"
+	ctxKeyInboundEndpoint        = "_gateway_inbound_endpoint"
+	ctxKeyActualUpstreamEndpoint = "_gateway_actual_upstream_endpoint"
 )
 
 // ──────────────────────────────────────────────────────────
@@ -41,7 +46,15 @@ const (
 //	"/v1beta/models/gemini:gen"  → "/v1beta/models"
 func NormalizeInboundEndpoint(path string) string {
 	path = strings.TrimSpace(path)
+	if suffix, ok := responsesInboundSuffix(path); ok {
+		if suffix == "/compact" || strings.HasPrefix(suffix, "/compact/") {
+			return EndpointResponsesCompact
+		}
+		return EndpointResponses
+	}
 	switch {
+	case path == "/alpha/search" || path == EndpointAlphaSearch || path == "/backend-api/codex/alpha/search":
+		return EndpointAlphaSearch
 	case strings.Contains(path, EndpointChatCompletions):
 		return EndpointChatCompletions
 	case strings.Contains(path, EndpointMessages):
@@ -50,12 +63,32 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointImagesGenerations
 	case strings.Contains(path, EndpointImagesEdits) || strings.Contains(path, "/images/edits"):
 		return EndpointImagesEdits
-	case strings.Contains(path, EndpointResponses):
-		return EndpointResponses
+	case strings.Contains(path, EndpointXSearch):
+		return EndpointXSearch
 	case strings.Contains(path, EndpointGeminiModels):
 		return EndpointGeminiModels
 	default:
 		return path
+	}
+}
+
+// responsesInboundSuffix finds the first complete Responses endpoint. The
+// unversioned roots are exact aliases, not arbitrary prefixes or substrings.
+func responsesInboundSuffix(path string) (string, bool) {
+	for _, root := range [...]string{"/responses", "/backend-api/codex/responses"} {
+		if suffix, ok := strings.CutPrefix(path, root); ok && (suffix == "" || suffix[0] == '/') {
+			return suffix, true
+		}
+	}
+	for {
+		_, suffix, found := strings.Cut(path, EndpointResponses)
+		if !found {
+			return "", false
+		}
+		if suffix == "" || suffix[0] == '/' {
+			return suffix, true
+		}
+		path = suffix
 	}
 }
 
@@ -75,13 +108,16 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 
 	switch platform {
 	case service.PlatformOpenAI:
-		if inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits {
+		if inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointAlphaSearch {
 			return inbound
 		}
 		// OpenAI forwards everything to the Responses API.
 		// Preserve subresource suffix (e.g. /v1/responses/compact).
 		if suffix := responsesSubpathSuffix(rawRequestPath); suffix != "" {
 			return EndpointResponses + suffix
+		}
+		if inbound == EndpointResponsesCompact {
+			return EndpointResponsesCompact
 		}
 		return EndpointResponses
 
@@ -133,9 +169,12 @@ func responsesSubpathSuffix(rawPath string) string {
 // Apply this middleware to all gateway route groups.
 func InboundEndpointMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		path := c.FullPath()
-		if path == "" && c.Request != nil && c.Request.URL != nil {
+		path := ""
+		if c.Request != nil && c.Request.URL != nil {
 			path = c.Request.URL.Path
+		}
+		if path == "" {
+			path = c.FullPath()
 		}
 		c.Set(ctxKeyInboundEndpoint, NormalizeInboundEndpoint(path))
 		c.Next()
@@ -144,12 +183,16 @@ func InboundEndpointMiddleware() gin.HandlerFunc {
 
 // ──────────────────────────────────────────────────────────
 // Context helpers — used by handlers before building
-// RecordUsageInput / RecordUsageLongContextInput.
+// RecordUsageInput.
 // ──────────────────────────────────────────────────────────
 
 // GetInboundEndpoint returns the canonical inbound endpoint stored by
 // InboundEndpointMiddleware. If the middleware did not run (e.g. in
-// tests), it falls back to normalizing c.FullPath() on the fly.
+// tests), it falls back to normalizing c.Request.URL.Path on the fly
+// (preferring the raw request path over c.FullPath(), which collapses
+// wildcard route patterns such as "/v1/responses/*subpath" and would
+// otherwise mis-normalize concrete requests like "/v1/responses/compact"
+// to the root Responses endpoint).
 func GetInboundEndpoint(c *gin.Context) string {
 	if v, ok := c.Get(ctxKeyInboundEndpoint); ok {
 		if s, ok := v.(string); ok && s != "" {
@@ -159,9 +202,11 @@ func GetInboundEndpoint(c *gin.Context) string {
 	// Fallback: normalize on the fly.
 	path := ""
 	if c != nil {
-		path = c.FullPath()
-		if path == "" && c.Request != nil && c.Request.URL != nil {
+		if c.Request != nil && c.Request.URL != nil {
 			path = c.Request.URL.Path
+		}
+		if path == "" {
+			path = c.FullPath()
 		}
 	}
 	return NormalizeInboundEndpoint(path)
@@ -171,10 +216,27 @@ func GetInboundEndpoint(c *gin.Context) string {
 // and the account platform. Handlers call this after scheduling an
 // account, passing account.Platform.
 func GetUpstreamEndpoint(c *gin.Context, platform string) string {
+	if c != nil {
+		if value, ok := c.Get(ctxKeyActualUpstreamEndpoint); ok {
+			if endpoint, ok := value.(string); ok && endpoint != "" {
+				return endpoint
+			}
+		}
+	}
 	inbound := GetInboundEndpoint(c)
 	rawPath := ""
 	if c != nil && c.Request != nil && c.Request.URL != nil {
 		rawPath = c.Request.URL.Path
 	}
 	return DeriveUpstreamEndpoint(inbound, rawPath, platform)
+}
+
+func setActualUpstreamEndpoint(c *gin.Context, endpoint string) {
+	if c != nil {
+		c.Set(ctxKeyActualUpstreamEndpoint, strings.TrimSpace(endpoint))
+	}
+}
+
+func shouldUseAntigravityCompat(account *service.Account) bool {
+	return account != nil && account.Platform == service.PlatformAntigravity && account.Type == service.AccountTypeOAuth
 }

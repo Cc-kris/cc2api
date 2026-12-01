@@ -1,0 +1,91 @@
+import { shallowRef } from 'vue'
+import builtinCatalog from './platformCatalog.builtin.json'
+
+/**
+ * Backend-owned platform metadata, generated into platformCatalog.builtin.json.
+ * Selectors derive their options from this catalog; unknown values remain valid
+ * for historical API responses and are handled by the callers' fallbacks.
+ */
+
+export type PlatformGateway = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'none'
+
+export interface PlatformSpec {
+  id: string
+  display_name: string
+  gateway: PlatformGateway
+  cn_provider: boolean
+  litellm_provider?: string
+  group_platform: boolean
+  quota_platform: boolean
+}
+
+export interface PlatformCatalog {
+  platforms: PlatformSpec[]
+}
+
+export const BUILTIN_PLATFORM_CATALOG = builtinCatalog as PlatformCatalog
+
+const catalogState = shallowRef<PlatformCatalog>(BUILTIN_PLATFORM_CATALOG)
+
+/** Replace the catalog in tests, for example to model a newly registered provider. */
+export function setPlatformCatalog(catalog: PlatformCatalog): void {
+  catalogState.value = catalog
+}
+
+export function resetPlatformCatalog(): void {
+  catalogState.value = BUILTIN_PLATFORM_CATALOG
+}
+
+/** All concrete platforms in backend display order. */
+export function listPlatforms(): PlatformSpec[] {
+  return catalogState.value.platforms
+}
+
+export function listPlatformIds(): string[] {
+  return listPlatforms().map(spec => spec.id)
+}
+
+export function listGroupPlatforms(): PlatformSpec[] {
+  return listPlatforms().filter(spec => spec.group_platform)
+}
+
+export function listGroupPlatformIds(): string[] {
+  return listGroupPlatforms().map(spec => spec.id)
+}
+
+export function listQuotaPlatforms(): PlatformSpec[] {
+  return listPlatforms().filter(spec => spec.quota_platform)
+}
+
+export function listQuotaPlatformIds(): string[] {
+  return listQuotaPlatforms().map(spec => spec.id)
+}
+
+export function getPlatformSpec(platform: string | null | undefined): PlatformSpec | undefined {
+  if (!platform) return undefined
+  return listPlatforms().find(spec => spec.id === platform)
+}
+
+export function isKnownPlatform(platform: string | null | undefined): boolean {
+  return getPlatformSpec(platform) !== undefined
+}
+
+export function isGroupPlatform(platform: string | null | undefined): boolean {
+  return getPlatformSpec(platform)?.group_platform === true
+}
+
+export function isQuotaPlatform(platform: string | null | undefined): boolean {
+  return getPlatformSpec(platform)?.quota_platform === true
+}
+
+/** Catalog display name, with the original ID (or API for an empty ID) as fallback. */
+export function platformLabel(platform: string | null | undefined): string {
+  if (platform === 'composite') return 'Composite'
+  return getPlatformSpec(platform)?.display_name ?? (platform || 'API')
+}
+
+export const platformDisplayName = platformLabel
+
+export function platformUsesGateway(platform: string | null | undefined, gateway: PlatformGateway): boolean {
+  return getPlatformSpec(platform)?.gateway === gateway
+}

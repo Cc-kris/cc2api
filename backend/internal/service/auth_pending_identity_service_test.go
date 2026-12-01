@@ -362,10 +362,24 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_IsIdempotentUnderConc
 }
 
 func TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessionReference(t *testing.T) {
-	t.Skip("legacy NULL pending_auth_session_id rows only exist in production PostgreSQL history; sqlite unit schema rejects NULL")
-
 	svc, client := newAuthPendingIdentityServiceTestClient(t)
-	ctx := context.Background()
+	ctx := t.Context()
+
+	// Only this disposable database permits legacy NULL session references.
+	// Keep both foreign keys and the unique session used by the real upsert.
+	_, err := client.ExecContext(ctx, `DROP TABLE identity_adoption_decisions`)
+	require.NoError(t, err)
+	_, err = client.ExecContext(ctx, `CREATE TABLE identity_adoption_decisions (
+		id INTEGER PRIMARY KEY,
+		created_at DATETIME NOT NULL,
+		updated_at DATETIME NOT NULL,
+		adopt_display_name BOOLEAN NOT NULL DEFAULT FALSE,
+		adopt_avatar BOOLEAN NOT NULL DEFAULT FALSE,
+		decided_at DATETIME NOT NULL,
+		identity_id INTEGER REFERENCES auth_identities(id) ON DELETE SET NULL,
+		pending_auth_session_id INTEGER UNIQUE REFERENCES pending_auth_sessions(id) ON DELETE CASCADE
+	)`)
+	require.NoError(t, err)
 
 	user, err := client.User.Create().
 		SetEmail("legacy-null-session@example.com").

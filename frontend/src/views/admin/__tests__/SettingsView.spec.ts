@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
+import { createI18n } from "vue-i18n";
+import { BUILTIN_PLATFORM_CATALOG, resetPlatformCatalog, setPlatformCatalog } from "@/constants/platformCatalog";
+import en from "@/i18n/locales/en";
+import zh from "@/i18n/locales/zh";
 
 import SettingsView from "../SettingsView.vue";
 
@@ -55,6 +59,7 @@ const {
 }));
 
 const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
+const useRealI18n = vi.hoisted(() => ({ enabled: false }));
 
 vi.mock("@/api", () => ({
   adminAPI: {
@@ -188,7 +193,7 @@ vi.mock("vue-i18n", async () => {
   };
   return {
     ...actual,
-    useI18n: () => ({
+    useI18n: (...args: Parameters<typeof actual.useI18n>) => useRealI18n.enabled ? actual.useI18n(...args) : ({
       t: (key: string, params?: Record<string, string>) =>
         (translations[key] ?? key).replace(/\{(\w+)\}/g, (_, token) => params?.[token] ?? `{${token}}`),
       locale: localeRef,
@@ -397,9 +402,13 @@ const baseSettingsResponse = {
   enable_cch_signing: false,
   enable_anthropic_cache_ttl_1h_injection: false,
   rewrite_message_cache_control: false,
+  enable_client_dateline_normalization: true,
   local_response_cache_enabled: false,
   antigravity_user_agent_version: "",
   openai_codex_user_agent: "",
+  openai_codex_client_version: "",
+  openai_codex_client_version_synced: "",
+  openai_codex_version_auto_sync_enabled: true,
   payment_enabled: true,
   payment_min_amount: 1,
   payment_max_amount: 10000,
@@ -432,18 +441,25 @@ const baseSettingsResponse = {
   subscription_expiry_notify_enabled: true,
   account_quota_notify_enabled: false,
   account_quota_notify_emails: [],
+  openai_team_linked_resolver_enabled: true,
   // 平台限额嵌套字段（新后端契约）
   default_platform_quotas: {
     anthropic:   { daily: null, weekly: null, monthly: null },
     openai:      { daily: null, weekly: 12.5, monthly: null },
     gemini:      { daily: null, weekly: null, monthly: 200 },
     antigravity: { daily: null, weekly: null, monthly: null },
+    grok:        { daily: null, weekly: null, monthly: null },
+    seedace:     { daily: null, weekly: null, monthly: null },
+    kimi:        { daily: null, weekly: null, monthly: null },
+    zhipu:       { daily: null, weekly: null, monthly: null },
+    deepseek:    { daily: null, weekly: null, monthly: null },
   },
 };
 
-function mountView() {
+function mountView(i18n?: ReturnType<typeof createI18n>) {
   return mount(SettingsView, {
     global: {
+      plugins: i18n ? [i18n] : [],
       stubs: {
         AppLayout: AppLayoutStub,
         Select: SelectStub,
@@ -677,6 +693,99 @@ describe("admin SettingsView payment visible method controls", () => {
     );
   });
 
+  it("loads and submits the Remote Compaction V2 rollback switch", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_remote_compaction_v2_enabled: false,
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_remote_compaction_v2_enabled: false,
+      }),
+    );
+  });
+
+  it("loads and submits the Group Usage Rollup rollback switch", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      group_usage_rollup_enabled: false,
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        group_usage_rollup_enabled: false,
+      }),
+    );
+  });
+
+  it("reloads the confirmed Group Usage Rollup value when a later save step fails", async () => {
+    getSettings
+      .mockResolvedValueOnce({
+        ...baseSettingsResponse,
+        group_usage_rollup_enabled: false,
+      })
+      .mockResolvedValueOnce({
+        ...baseSettingsResponse,
+        group_usage_rollup_enabled: true,
+      });
+    updateSettings.mockRejectedValueOnce(new Error("payment refresh failed"));
+    const wrapper = mountView();
+
+    await flushPromises();
+    const card = wrapper.findAll(".card").find((node) =>
+      node.text().includes("groupUsageRollup"),
+    );
+    expect(card).toBeDefined();
+    await card?.find(".toggle-stub").setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(getSettings).toHaveBeenCalledTimes(2);
+    const refreshedCard = wrapper.findAll(".card").find((node) =>
+      node.text().includes("groupUsageRollup"),
+    );
+    expect(refreshedCard?.find<HTMLInputElement>(".toggle-stub").element.checked).toBe(true);
+  });
+
+  it("restores the prior Group Usage Rollup value when save and reload both fail", async () => {
+    getSettings
+      .mockResolvedValueOnce({
+        ...baseSettingsResponse,
+        group_usage_rollup_enabled: false,
+      })
+      .mockRejectedValueOnce(new Error("settings reload failed"));
+    updateSettings.mockRejectedValueOnce(new Error("payment refresh failed"));
+    const wrapper = mountView();
+
+    await flushPromises();
+    const card = wrapper.findAll(".card").find((node) =>
+      node.text().includes("groupUsageRollup"),
+    );
+    expect(card).toBeDefined();
+    await card?.find(".toggle-stub").setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(getSettings).toHaveBeenCalledTimes(2);
+    const refreshedCard = wrapper.findAll(".card").find((node) =>
+      node.text().includes("groupUsageRollup"),
+    );
+    expect(refreshedCard?.find<HTMLInputElement>(".toggle-stub").element.checked).toBe(false);
+  });
+
   it("submits message cache_control rewrite and local response cache gateway settings", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,
@@ -765,6 +874,77 @@ describe("admin SettingsView payment visible method controls", () => {
         antigravity_user_agent_version: "1.23.2",
       }),
     );
+  });
+
+  it("loads synced Codex version and submits only writable version settings", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_codex_client_version: "0.150.0",
+      openai_codex_client_version_synced: "0.151.0",
+      openai_codex_version_auto_sync_enabled: false,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    expect(wrapper.text()).toContain(
+      "admin.settings.gatewayForwarding.openaiCodexVersionSyncedValue",
+    );
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_codex_client_version: "0.150.0",
+        openai_codex_version_auto_sync_enabled: false,
+      }),
+    );
+    expect(
+      updateSettings.mock.calls[0]?.[0].openai_codex_client_version_synced,
+    ).toBeUndefined();
+  });
+
+  it("saves Grok mapping only after explicit form submission", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, grok_default_text_model: "grok-4.6" });
+    const wrapper = mountView();
+    await flushPromises();
+    const toggle = wrapper.get<HTMLInputElement>("#grok-cross-client-model-map");
+    expect(toggle.element.checked).toBe(false);
+    await toggle.setValue(true);
+    await wrapper.get("#grok-default-text-model").setValue(" grok-4.7 ");
+    expect(updateSettings).not.toHaveBeenCalled();
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      grok_default_text_model: "grok-4.7",
+      grok_cross_client_model_map_enabled: true,
+    }));
+    expect(toggle.element.checked).toBe(true);
+    expect(wrapper.get<HTMLInputElement>("#grok-default-text-model").element.value).toBe("grok-4.7");
+    await toggle.setValue(false);
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(2);
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      grok_default_text_model: "grok-4.7",
+      grok_cross_client_model_map_enabled: false,
+    }));
+    expect(toggle.element.checked).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("AC23: does not render the removed global x_search price control", async () => {
+    const wrapper = mountView();
+    try {
+      await flushPromises();
+      await openSecurityTab(wrapper);
+      expect(wrapper.find("#settings-x-search-price").exists()).toBe(false);
+      expect(wrapper.text()).not.toContain("admin.settings.registration.xSearchPrice");
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it("manages balance low notification excluded users", async () => {
@@ -918,6 +1098,26 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(getProviders).toHaveBeenCalledTimes(2);
   });
 
+  it('loads, saves and reloads usage thresholds with platform defaults', async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, account_scheduling_thresholds: { openai: 90 } });
+    const wrapper = mountView(); await flushPromises();
+    expect((wrapper.get('#scheduling-threshold-openai').element as HTMLInputElement).value).toBe('90');
+    expect((wrapper.get('#scheduling-threshold-anthropic').element as HTMLInputElement).value).toBe('100');
+    await wrapper.get('#scheduling-threshold-openai').setValue('85');
+    updateSettings.mockResolvedValueOnce({ ...baseSettingsResponse, account_scheduling_thresholds: { openai: 85, anthropic: 100, grok: 100 } });
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ account_scheduling_thresholds: { openai: 85, anthropic: 100, grok: 100 } }));
+    expect((wrapper.get('#scheduling-threshold-openai').element as HTMLInputElement).value).toBe('85');
+  });
+
+  it('rejects invalid thresholds without an API write', async () => {
+    const wrapper = mountView(); await flushPromises();
+    await wrapper.get('#scheduling-threshold-openai').setValue('101');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith('admin.settings.scheduling.thresholdInvalid');
+  });
+
   it("renders advanced scheduler copy as local experimental gateway policy", async () => {
     const wrapper = mountView();
 
@@ -946,6 +1146,137 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(paymentHelpImageUpload).toBeDefined();
     expect(paymentHelpImageUpload?.attributes("data-upload-label")).toBe("上传图片");
     expect(paymentHelpImageUpload?.attributes("data-remove-label")).toBe("移除");
+  });
+
+  it("requires a reason before changing the sales pricing resolver state", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      sales_pricing_resolver_enabled: false,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="sales-pricing-current-status"]').text()).toContain(
+      "admin.settings.features.salesPricingResolver.currentDisabled",
+    );
+    await wrapper.get('[data-testid="sales-pricing-resolver-toggle"]').setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(
+      "admin.settings.features.salesPricingResolver.reasonValidation",
+    );
+  });
+
+  it("does not submit sales pricing fields when the state is unchanged", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      sales_pricing_resolver_enabled: false,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    const payload = updateSettings.mock.calls.at(-1)?.[0];
+    expect(payload).not.toHaveProperty("sales_pricing_resolver_enabled");
+    expect(payload).not.toHaveProperty("sales_pricing_change_reason");
+  });
+
+  it("submits the trimmed reason when sales pricing state changes", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      sales_pricing_resolver_enabled: false,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    await wrapper.get('[data-testid="sales-pricing-resolver-toggle"]').setValue(true);
+    await wrapper.get('[data-testid="sales-pricing-change-reason"]').setValue(
+      "  恢复销售价格解析链路  ",
+    );
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sales_pricing_resolver_enabled: true,
+        sales_pricing_change_reason: "恢复销售价格解析链路",
+      }),
+    );
+  });
+
+  it("keeps the attempted sales pricing state and reason after a save failure", async () => {
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      sales_pricing_resolver_enabled: false,
+    });
+    updateSettings.mockRejectedValueOnce(new Error("save failed"));
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const toggle = wrapper.get('[data-testid="sales-pricing-resolver-toggle"]');
+    const reason = wrapper.get('[data-testid="sales-pricing-change-reason"]');
+    await toggle.setValue(true);
+    await reason.setValue("紧急恢复销售价格解析");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect((toggle.element as HTMLInputElement).checked).toBe(true);
+    expect((reason.element as HTMLTextAreaElement).value).toBe("紧急恢复销售价格解析");
+    expect(showError).toHaveBeenCalledWith("error");
+  });
+
+  it("requires a reason before changing the OpenAI Team resolver state", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_team_linked_resolver_enabled: false,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="openai-team-linked-current-status"]').text()).toContain(
+      "admin.settings.features.openaiTeamLinkedResolver.currentDisabled",
+    );
+    await wrapper.get('[data-testid="openai-team-linked-resolver-toggle"]').setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(
+      "admin.settings.features.openaiTeamLinkedResolver.reasonValidation",
+    );
+  });
+
+  it("submits the trimmed reason when the OpenAI Team resolver state changes", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_team_linked_resolver_enabled: false,
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    await wrapper.get('[data-testid="openai-team-linked-resolver-toggle"]').setValue(true);
+    await wrapper.get('[data-testid="openai-team-linked-change-reason"]').setValue(
+      "  恢复 Team 联动  ",
+    );
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_team_linked_resolver_enabled: true,
+        openai_team_linked_change_reason: "恢复 Team 联动",
+      }),
+    );
   });
 });
 
@@ -1243,6 +1574,68 @@ describe("admin SettingsView platform quota matrix", () => {
     getProviders.mockResolvedValue({ data: [] });
   });
 
+  it.each(
+    ["email", "linuxdo", "oidc", "wechat"].flatMap(source =>
+      ["en", "zh"].map(locale => ({ source, locale })),
+    ),
+  )("AC09: follows catalog order and keeps quota platform IDs for $source ($locale)", async ({ source, locale }) => {
+    const id = "ac09_quota_fixture";
+    const name = "Catalog Quota Fixture";
+    const windows = { daily: 0, weekly: null, monthly: 31 };
+    setPlatformCatalog({ platforms: [{
+      id, display_name: name, gateway: "none", cn_provider: false,
+      group_platform: true, quota_platform: true,
+    }, ...BUILTIN_PLATFORM_CATALOG.platforms] });
+    useRealI18n.enabled = true;
+    const i18n = createI18n({ legacy: false, locale, messages: { en, zh }, missingWarn: false });
+    const sourceQuotaKey = `auth_source_default_${source}_platform_quotas`;
+    const orderedQuotas = BUILTIN_PLATFORM_CATALOG.platforms
+      .filter(platform => platform.quota_platform)
+      .map((platform, index) => [platform.id, { daily: null, weekly: null, monthly: 100 + index }] as const);
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      default_platform_quotas: { ...baseSettingsResponse.default_platform_quotas, [id]: windows },
+      [`auth_source_default_${source}_grant_on_signup`]: true,
+      [sourceQuotaKey]: Object.fromEntries([[id, windows], ...orderedQuotas].reverse()),
+    });
+    const wrapper = mountView(i18n);
+    try {
+      await flushPromises();
+      const usersLabel = i18n.global.t("admin.settings.tabs.users");
+      expect(i18n.global.te(`admin.groups.platforms.${id}`)).toBe(false);
+      await wrapper.findAll('button[role="tab"]').find(button => button.text() === usersLabel)!.trigger("click");
+      const globalTable = wrapper.findAll("table").find(table =>
+        table.find("th").exists() && table.get("th").text() === i18n.global.t("admin.settings.platformQuota.platform"))!;
+      const sourceTable = wrapper.get(`[data-testid="auth-source-${source}-panel"] table`);
+      const inputs = (row: ReturnType<typeof wrapper.get>) => row.findAll<HTMLInputElement>('input[type="number"]');
+      expect(sourceTable.findAll("tbody tr").map(row => inputs(row)[2].element.value)).toEqual(
+        ["31", ...orderedQuotas.map(([, quota]) => String(quota.monthly))],
+      );
+      // Locate by the fixture's loaded value so the test can diagnose a wrong label.
+      const fixtureRow = (table: ReturnType<typeof wrapper.get>) =>
+        table.findAll("tbody tr").find(row => inputs(row)[2]?.element.value === "31")!;
+      const sourceRow = fixtureRow(sourceTable);
+      for (const [scope, row] of [["system defaults", fixtureRow(globalTable)], [`${source} defaults`, sourceRow]] as const) {
+        expect.soft(row.get("td").text(), scope).toContain(name);
+        expect(inputs(row).map(input => input.element.value)).toEqual(["0", "", "31"]);
+      }
+      await inputs(sourceRow)[1].setValue("7.5");
+      await wrapper.get("form").trigger("submit");
+      await flushPromises();
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+        default_platform_quotas: expect.objectContaining({ [id]: windows }),
+        [sourceQuotaKey]: expect.objectContaining({
+          [id]: { ...windows, weekly: 7.5 },
+        }),
+      }));
+    } finally {
+      wrapper.unmount();
+      useRealI18n.enabled = false;
+      resetPlatformCatalog();
+    }
+  });
+
   it("从 baseSettings 加载默认平台配额数据并在 Users tab 渲染全平台行", async () => {
     const wrapper = mountView();
     await flushPromises();
@@ -1250,13 +1643,43 @@ describe("admin SettingsView platform quota matrix", () => {
 
     expect(getSettings).toHaveBeenCalled();
 
-    const html = wrapper.html();
-    // 表格行的平台字段：font-mono 渲染纯英文 platform key
-    expect(html).toContain("anthropic");
-    expect(html).toContain("openai");
-    expect(html).toContain("gemini");
-    expect(html).toContain("antigravity");
-    expect(html).toContain("seedace");
+    const table = wrapper.findAll("table").find(table =>
+      table.find("tbody td").exists() && table.get("tbody td").text() === "Anthropic");
+    expect(table?.findAll("tbody tr").map(row => row.get("td").text())).toEqual(
+      BUILTIN_PLATFORM_CATALOG.platforms.filter(platform => platform.quota_platform).map(platform => platform.display_name),
+    );
+  });
+
+  it("AC09: 系统默认额度表按清单顺序渲染合成平台 P，并排除未登记历史平台", async () => {
+    const id = "ac09_order_fixture";
+    const name = "Catalog Order Fixture";
+    const windows = { daily: 0, weekly: null, monthly: 31 };
+    const quotaPlatforms = BUILTIN_PLATFORM_CATALOG.platforms.filter(platform => platform.quota_platform);
+    setPlatformCatalog({ platforms: [{
+      id, display_name: name, gateway: "none", cn_provider: false,
+      group_platform: true, quota_platform: true,
+    }, ...BUILTIN_PLATFORM_CATALOG.platforms] });
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      default_platform_quotas: {
+        ...baseSettingsResponse.default_platform_quotas,
+        [id]: windows,
+        retired_unregistered_platform: { daily: 1, weekly: null, monthly: null },
+      },
+    });
+    try {
+      const wrapper = mountView();
+      await flushPromises();
+      await openUsersTab(wrapper);
+      const table = wrapper.findAll("table").find(table =>
+        table.find("tbody td").exists() && table.get("tbody td").text() === name);
+      expect(table?.findAll("tbody tr").map(row => row.get("td").text())).toEqual(
+        [name, ...quotaPlatforms.map(platform => platform.display_name)],
+      );
+      expect(wrapper.text()).not.toContain("retired_unregistered_platform");
+    } finally {
+      resetPlatformCatalog();
+    }
   });
 
   it("保存时 updateSettings payload 应包含嵌套 default_platform_quotas 对象（含全平台）", async () => {
@@ -1275,7 +1698,7 @@ describe("admin SettingsView platform quota matrix", () => {
     // 应携带嵌套对象，而非扁平字段
     expect(payload).toHaveProperty("default_platform_quotas");
     const quotas = payload["default_platform_quotas"] as Record<string, unknown>;
-    const platforms = ["anthropic", "openai", "gemini", "antigravity", "seedace"];
+    const platforms = ["anthropic", "openai", "gemini", "antigravity", "grok", "seedace", "kimi", "zhipu", "deepseek"];
     for (const p of platforms) {
       expect(quotas).toHaveProperty(p);
       const pq = quotas[p] as Record<string, unknown>;
@@ -1336,13 +1759,11 @@ describe("admin SettingsView platform quota matrix", () => {
     const inputs = wrapper.findAll('input[type="number"]');
     const anthropicDailyInput = inputs.find((i) => {
       const parent = i.element.closest("tr");
-      return parent?.textContent?.includes("anthropic");
+      return parent?.querySelector("td")?.textContent?.trim() === "Anthropic";
     });
 
-    if (anthropicDailyInput) {
-      // 设置为空字符串，模拟 v-model.number 在清空时产出 ""
-      await anthropicDailyInput.setValue("");
-    }
+    expect(anthropicDailyInput).toBeDefined();
+    await anthropicDailyInput!.setValue("");
 
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();

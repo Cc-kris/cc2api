@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -204,7 +205,6 @@ func TestApplyOpenAIStructuredOutputCompatibility(t *testing.T) {
 
 func TestForwardAsChatCompletions_ForceNonStrictStructuredOutput(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	body := []byte(`{
 		"model":"gpt-5.5",
@@ -261,7 +261,6 @@ func TestForwardAsChatCompletions_ForceNonStrictStructuredOutput(t *testing.T) {
 
 func TestForwardAsChatCompletions_ForceNonStrictStructuredOutputRawChat(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	body := []byte(`{
 		"model":"gpt-5.5",
@@ -310,6 +309,65 @@ func TestForwardAsChatCompletions_ForceNonStrictStructuredOutputRawChat(t *testi
 	require.Equal(t, "false", gjson.GetBytes(upstream.lastBody, "response_format.json_schema.strict").Raw)
 }
 
+func TestForwardAsChatCompletions_APIKeyAutoDerivesStableIsolatedPromptCacheKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	response := func() *http.Response {
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"stop before response parsing"}}`))}
+	}
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{response(), response(), response()}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{ID: 2, Name: "openai-compatible", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1, Credentials: map[string]any{"api_key": "sk-compatible"}, Extra: map[string]any{"openai_responses_supported": true}}
+	firstBody := []byte(`{"model":"gpt-5.4","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"hello"}],"stream":false}`)
+	appendedBody := []byte(`{"model":"gpt-5.4","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"continue"}],"stream":false}`)
+	forward := func(apiKeyID int64, body []byte) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		c.Set("api_key", &APIKey{ID: apiKeyID})
+		result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "gpt-5.4")
+		require.Error(t, err)
+		require.Nil(t, result)
+	}
+	forward(99, firstBody)
+	forward(99, appendedBody)
+	forward(100, appendedBody)
+	firstKey := gjson.GetBytes(upstream.bodies[0], "prompt_cache_key").String()
+	appendedKey := gjson.GetBytes(upstream.bodies[1], "prompt_cache_key").String()
+	otherTenantKey := gjson.GetBytes(upstream.bodies[2], "prompt_cache_key").String()
+	require.NotEmpty(t, firstKey)
+	require.Equal(t, firstKey, appendedKey)
+	require.NotEqual(t, firstKey, otherTenantKey)
+	require.Equal(t, generateSessionUUID(firstKey), upstream.requests[0].Header.Get("session_id"))
+	require.Equal(t, upstream.requests[0].Header.Get("session_id"), upstream.requests[1].Header.Get("session_id"))
+	require.Equal(t, generateSessionUUID(otherTenantKey), upstream.requests[2].Header.Get("session_id"))
+	require.NotEqual(t, upstream.requests[1].Header.Get("session_id"), upstream.requests[2].Header.Get("session_id"))
+}
+
+func TestForwardAsChatCompletions_ResponsesShapeDoesNotAutoDerivePromptCacheKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	response := func() *http.Response {
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"stop before response parsing"}}`))}
+	}
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{response(), response(), response()}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{ID: 2, Name: "openai-compatible", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1, Credentials: map[string]any{"api_key": "sk-compatible"}, Extra: map[string]any{"openai_responses_supported": true}}
+	body := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":[{"type":"input_text","text":"input"}]}],"stream":false}`)
+	forward := func(body []byte, key string) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		c.Set("api_key", &APIKey{ID: 99})
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, key, "gpt-5.4")
+		require.Error(t, err)
+	}
+	forward(body, "")
+	forward(body, "explicit-responses-key")
+	require.False(t, gjson.GetBytes(upstream.bodies[0], "prompt_cache_key").Exists())
+	require.Empty(t, upstream.requests[0].Header.Get("session_id"))
+	require.Equal(t, "explicit-responses-key", gjson.GetBytes(upstream.bodies[1], "prompt_cache_key").String())
+	require.Equal(t, generateSessionUUID(isolateOpenAISessionID(99, "explicit-responses-key")), upstream.requests[1].Header.Get("session_id"))
+}
+
 func TestForwardAsChatCompletions_UnknownModelDoesNotUseDefaultMappedModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -344,6 +402,79 @@ func TestForwardAsChatCompletions_UnknownModelDoesNotUseDefaultMappedModel(t *te
 	require.Equal(t, "gpt6", gjson.GetBytes(upstream.lastBody, "model").String())
 	require.NotEqual(t, "gpt-5.4", gjson.GetBytes(upstream.lastBody, "model").String())
 	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func forwardOAuthChatCompletionsForUpstreamBody(t *testing.T, body []byte) []byte {
+	t.Helper()
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusBadRequest,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"rid_chat_system_promotion"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"stop before response parsing"}}`)),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{
+		ID:          4,
+		Name:        "openai-oauth",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{
+			"access_token":       "oauth-token",
+			"chatgpt_account_id": "chatgpt-acc",
+		},
+	}
+
+	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "gpt-5.4")
+	require.Error(t, err)
+	require.Nil(t, result)
+	require.NotEmpty(t, upstream.lastBody)
+	return upstream.lastBody
+}
+
+func TestForwardAsChatCompletions_OAuthPromotesSystemMessageWithoutDuplication(t *testing.T) {
+	const systemPrompt = "Unique system prefix for token accounting."
+	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}],"stream":false}`)
+
+	upstreamBody := forwardOAuthChatCompletionsForUpstreamBody(t, body)
+
+	require.Equal(t, systemPrompt, gjson.GetBytes(upstreamBody, "instructions").String())
+	require.Equal(t, int64(1), gjson.GetBytes(upstreamBody, "input.#").Int())
+	require.Equal(t, "user", gjson.GetBytes(upstreamBody, "input.0.role").String())
+	require.Equal(t, 1, strings.Count(string(upstreamBody), systemPrompt))
+}
+
+func TestForwardAsChatCompletions_OAuthJsonObjectKeepsSystemMessageInInput(t *testing.T) {
+	const systemPrompt = "Return JSON only."
+	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"symbol data"}],"response_format":{"type":" JSON_OBJECT "},"stream":false}`)
+
+	upstreamBody := forwardOAuthChatCompletionsForUpstreamBody(t, body)
+
+	require.Equal(t, systemPrompt, gjson.GetBytes(upstreamBody, "instructions").String())
+	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.#").Int())
+	require.Equal(t, "developer", gjson.GetBytes(upstreamBody, "input.0.role").String())
+	require.Equal(t, systemPrompt, gjson.GetBytes(upstreamBody, "input.0.content").String())
+	require.Equal(t, 2, strings.Count(string(upstreamBody), systemPrompt))
+}
+
+func TestForwardAsChatCompletions_OAuthKeepsMixedSystemContentInInput(t *testing.T) {
+	const systemPrompt = "Inspect this reference image."
+	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"system","content":[{"type":"text","text":"` + systemPrompt + `"},{"type":"image_url","image_url":{"url":"https://example.com/reference.png"}}]},{"role":"user","content":"hello"}],"stream":false}`)
+
+	upstreamBody := forwardOAuthChatCompletionsForUpstreamBody(t, body)
+
+	require.Equal(t, systemPrompt, gjson.GetBytes(upstreamBody, "instructions").String())
+	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.#").Int())
+	require.Equal(t, "developer", gjson.GetBytes(upstreamBody, "input.0.role").String())
+	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.0.content.#").Int())
+	require.Equal(t, "input_image", gjson.GetBytes(upstreamBody, "input.0.content.1.type").String())
+	require.Equal(t, "https://example.com/reference.png", gjson.GetBytes(upstreamBody, "input.0.content.1.image_url").String())
 }
 
 func TestForwardAsChatCompletions_ClientDisconnectDrainsUpstreamUsage(t *testing.T) {
@@ -665,15 +796,176 @@ func TestHandleAnthropicBufferedStreamingResponseOverridesSSEContentType(t *test
 	require.Equal(t, "ok", gjson.Get(rec.Body.String(), "content.0.text").String())
 }
 
+func TestChatAdapterOrdinaryTerminalFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const model = "gpt-5.4"
+	const requestID = "rid_chat_terminal_fixture"
+	const message = "Upstream could not finish the response."
+	const text = "Visible partial text."
+	const created = `data: {"type":"response.created","response":{"id":"resp_fixture","model":"` + model + `","status":"in_progress"}}` + "\n\n"
+	const delta = `data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"` + text + `"}` + "\n\n"
+	const failed = `{"type":"response.failed","response":{"id":"resp_fixture","object":"response","model":"` + model + `","status":"failed","output":[],"error":{"code":"server_error","message":"` + message + `"},"usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}}}`
+
+	for _, tc := range []struct {
+		name      string
+		stream    bool
+		afterText bool
+	}{
+		{name: "buffered before output"},
+		{name: "stream before output", stream: true},
+		{name: "stream after text delta", stream: true, afterText: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sse := created
+			if tc.afterText {
+				sse += delta
+			}
+			sse += "event: response.failed\ndata: " + failed + "\n\n"
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {requestID}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}
+			defer resp.Body.Close()
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			svc := &OpenAIGatewayService{}
+			account := &Account{ID: 1, Platform: PlatformOpenAI}
+
+			// With no custom error rule, the adapter still must report an ordinary
+			// failed terminal as an error, not convert it to a Chat success.
+			var result *OpenAIForwardResult
+			var err error
+			start := time.Now()
+			if tc.stream {
+				result, err = svc.handleChatStreamingResponse(resp, c, account, model, model, model, true, start)
+			} else {
+				result, err = svc.handleChatBufferedStreamingResponse(resp, c, account, model, model, model, start)
+			}
+
+			var failure *UpstreamFailoverError
+			if assert.ErrorAs(t, err, &failure) {
+				// The shared path may use a normalized error envelope instead of
+				// the original event, but the ordinary upstream message must stay exact.
+				gotMessage := gjson.GetBytes(failure.ResponseBody, "response.error.message")
+				if !gotMessage.Exists() {
+					gotMessage = gjson.GetBytes(failure.ResponseBody, "error.message")
+				}
+				assert.Equal(t, message, gotMessage.String())
+				assert.Equal(t, failed, string(failure.RawFailedEvent))
+			}
+			wire := rec.Body.String()
+			assert.NotContains(t, wire, `"finish_reason":"stop"`)
+			assert.NotContains(t, wire, "data: [DONE]")
+			if tc.afterText {
+				assert.True(t, c.Writer.Written())
+				assert.True(t, rec.Flushed)
+				assert.Equal(t, 1, strings.Count(wire, `"content":"`+text+`"`))
+				if assert.NotNil(t, result) {
+					assert.Equal(t, requestID, result.RequestID)
+					assert.True(t, result.Stream)
+					assert.Equal(t, 7, result.Usage.InputTokens)
+					assert.Equal(t, 2, result.Usage.OutputTokens)
+				}
+			} else {
+				assert.Nil(t, result)
+				assert.False(t, c.Writer.Written())
+				assert.Empty(t, wire)
+			}
+		})
+	}
+}
+
+func TestChatAdapterOrdinaryFailureTypedErrorClassification(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const model = "gpt-5.4"
+	const requestID = "rid_chat_typed_fixture"
+	const message = "Upstream could not finish the response."
+	const text = "Visible partial text."
+	const created = `data: {"type":"response.created","response":{"id":"resp_fixture","model":"` + model + `","status":"in_progress"}}` + "\n\n"
+	const delta = `data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"` + text + `"}` + "\n\n"
+
+	for _, tc := range []struct {
+		name       string
+		code       string
+		wantStatus int
+		stream     bool
+		afterText  bool
+	}{
+		{name: "buffered server_error is 502", code: "server_error", wantStatus: http.StatusBadGateway},
+		{name: "buffered rate limit is 429", code: "rate_limit_exceeded", wantStatus: http.StatusTooManyRequests},
+		{name: "stream rate limit after text is committed", code: "rate_limit_exceeded", wantStatus: http.StatusTooManyRequests, stream: true, afterText: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failed := `{"type":"response.failed","response":{"id":"resp_fixture","object":"response","model":"` + model + `","status":"failed","output":[],"error":{"code":"` + tc.code + `","message":"` + message + `"},"usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}}}`
+			sse := created
+			if tc.afterText {
+				sse += delta
+			}
+			sse += "event: response.failed\ndata: " + failed + "\n\n"
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {requestID}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}
+			defer resp.Body.Close()
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			svc := &OpenAIGatewayService{}
+			account := &Account{ID: 1, Platform: PlatformOpenAI}
+
+			var result *OpenAIForwardResult
+			var err error
+			start := time.Now()
+			if tc.stream {
+				result, err = svc.handleChatStreamingResponse(resp, c, account, model, model, model, true, start)
+			} else {
+				result, err = svc.handleChatBufferedStreamingResponse(resp, c, account, model, model, model, start)
+			}
+
+			var failure *UpstreamFailoverError
+			require.ErrorAs(t, err, &failure)
+			require.NotNil(t, failure)
+			// Classification comes from the event, not a hardcoded 502.
+			assert.Equal(t, tc.wantStatus, failure.StatusCode)
+			// The typed error keeps the exact upstream event bytes.
+			assert.Equal(t, failed, string(failure.RawFailedEvent))
+			assert.Equal(t, message, gjson.GetBytes(failure.ResponseBody, "error.message").String())
+
+			// The raw event and its message must never reach the client wire.
+			wire := rec.Body.String()
+			assert.NotContains(t, wire, "response.failed")
+			assert.NotContains(t, wire, message)
+			assert.NotContains(t, wire, `"finish_reason":"stop"`)
+			assert.NotContains(t, wire, "data: [DONE]")
+
+			if tc.afterText {
+				// Committed use: the caller gets both the result and the failover error.
+				assert.True(t, c.Writer.Written())
+				if assert.NotNil(t, result) {
+					assert.Equal(t, requestID, result.RequestID)
+					assert.True(t, result.Stream)
+				}
+			} else {
+				assert.Nil(t, result)
+				assert.False(t, c.Writer.Written())
+				assert.Empty(t, wire)
+			}
+		})
+	}
+}
+
 func TestHandleChatStreamingResponse_SmallSilentRefusalTriggersRetryableFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	upstreamBody := strings.Join([]string{
-		`data: {"type":"response.created","response":{"id":"resp_silent","model":"grok-4.5"}}`,
+		`data: {"type":"response.created","response":{"id":"resp_silent","model":"gpt-5.4"}}`,
 		``,
-		`data: {"type":"response.completed","response":{"id":"resp_silent","object":"response","model":"grok-4.5","status":"completed","output":[]}}`,
+		`data: {"type":"response.completed","response":{"id":"resp_silent","object":"response","model":"gpt-5.4","status":"completed","output":[]}}`,
 		``,
 	}, "\n")
 	resp := &http.Response{
@@ -684,7 +976,7 @@ func TestHandleChatStreamingResponse_SmallSilentRefusalTriggersRetryableFailover
 	account := &Account{ID: 120, Name: "grok", Platform: PlatformOpenAI}
 	svc := &OpenAIGatewayService{}
 
-	result, err := svc.handleChatStreamingResponse(resp, c, account, "grok-4.5", "grok-4.5", "grok-4.5", false, time.Now())
+	result, err := svc.handleChatStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", false, time.Now())
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.True(t, errors.As(err, &failoverErr))
@@ -698,7 +990,7 @@ func TestHandleChatBufferedStreamingResponse_SilentRefusalTriggersRetryableFailo
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
-	upstreamBody := `data: {"type":"response.completed","response":{"id":"resp_silent_json","object":"response","model":"grok-4.5","status":"completed","output":[]}}` + "\n\n"
+	upstreamBody := `data: {"type":"response.completed","response":{"id":"resp_silent_json","object":"response","model":"gpt-5.4","status":"completed","output":[]}}` + "\n\n"
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_grok_silent_json"}},
@@ -707,7 +999,7 @@ func TestHandleChatBufferedStreamingResponse_SilentRefusalTriggersRetryableFailo
 	account := &Account{ID: 120, Name: "grok", Platform: PlatformOpenAI}
 	svc := &OpenAIGatewayService{}
 
-	result, err := svc.handleChatBufferedStreamingResponse(resp, c, account, "grok-4.5", "grok-4.5", "grok-4.5", time.Now())
+	result, err := svc.handleChatBufferedStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError
 	require.True(t, errors.As(err, &failoverErr))
@@ -753,7 +1045,7 @@ func TestForwardAsChatCompletions_DoneSentinelWithoutTerminalReturnsError(t *tes
 	require.Zero(t, result.Usage.OutputTokens)
 }
 
-func TestForwardAsChatCompletions_UpstreamRequestIgnoresClientCancel(t *testing.T) {
+func TestForwardAsChatCompletions_UpstreamRequestCancelsBeforeResponseStarts(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	rec := httptest.NewRecorder()
@@ -793,5 +1085,5 @@ func TestForwardAsChatCompletions_UpstreamRequestIgnoresClientCancel(t *testing.
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotNil(t, upstream.lastReq)
-	require.NoError(t, upstream.lastReq.Context().Err())
+	require.ErrorIs(t, upstream.lastReq.Context().Err(), context.Canceled)
 }

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,7 +20,78 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestEmailOAuthCallbackRequiresPendingRegistrationWhenInvitationEnabled(t *testing.T) {
+func installGitHubOAuthFixture(t *testing.T, h *AuthHandler, code string, invitationEnabled bool, emailsStatus int, emailsBody string) {
+	t.Helper()
+	const base = "https://github-oauth-fixture.invalid"
+	cfg := config.EmailOAuthProviderConfig{
+		Enabled:             true,
+		ClientID:            "fixture-client",
+		ClientSecret:        "fixture-secret",
+		AuthorizeURL:        base + "/login/oauth/authorize",
+		TokenURL:            base + "/login/oauth/access_token",
+		UserInfoURL:         base + "/user",
+		EmailsURL:           base + "/user/emails",
+		RedirectURL:         "https://app-fixture.invalid/api/v1/auth/oauth/github/callback",
+		FrontendRedirectURL: "/auth/oauth/callback",
+	}
+	// Replace the handler's setting service with the same registration and invitation
+	// flags the pending-flow handler uses, plus the GitHub provider config.
+	settingValues := map[string]string{
+		service.SettingKeyRegistrationEnabled:   "true",
+		service.SettingKeyInvitationCodeEnabled: boolSettingValue(invitationEnabled),
+	}
+	h.settingSvc = service.NewSettingService(&oauthPendingFlowSettingRepoStub{values: settingValues}, &config.Config{GitHubOAuth: cfg})
+	steps := []struct {
+		method string
+		url    string
+		status int
+		body   string
+	}{
+		{http.MethodPost, cfg.TokenURL, http.StatusOK, `{"access_token":"fixture-access","token_type":"Bearer"}`},
+		{http.MethodGet, cfg.UserInfoURL, http.StatusOK, `{"id":"github-123","login":"fresh","name":"Fresh User","email":"public@example.invalid","avatar_url":"https://avatar-fixture.invalid/fresh.png"}`},
+		{http.MethodGet, cfg.EmailsURL, emailsStatus, emailsBody},
+	}
+	calls := 0
+	t.Cleanup(func() { require.Equal(t, len(steps), calls, "token, user, and emails requests") })
+	h.emailOAuthTransport = emailOAuthFixtureTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer func() { _ = r.Body.Close() }()
+		}
+		if calls >= len(steps) || r.Method != steps[calls].method || r.URL.String() != steps[calls].url {
+			t.Errorf("unexpected GitHub OAuth fixture request at step %d: %s %s", calls+1, r.Method, r.URL)
+			return nil, errors.New("unexpected GitHub OAuth fixture request")
+		}
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		require.Equal(t, "application/json", r.Header.Get("Accept"))
+		if calls == 0 {
+			require.NoError(t, r.ParseForm())
+			require.Equal(t, "authorization_code", r.PostForm.Get("grant_type"))
+			require.Equal(t, code, r.PostForm.Get("code"))
+			require.Equal(t, cfg.ClientID, r.PostForm.Get("client_id"))
+			require.Equal(t, cfg.ClientSecret, r.PostForm.Get("client_secret"))
+			require.Equal(t, cfg.RedirectURL, r.PostForm.Get("redirect_uri"))
+		} else {
+			require.Equal(t, "Bearer fixture-access", r.Header.Get("Authorization"))
+		}
+		step := steps[calls]
+		calls++
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(step.status)
+		_, _ = w.Write([]byte(step.body))
+		return w.Result(), nil
+	})
+}
+
+type emailOAuthFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f emailOAuthFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestGitHubOAuthCallbackRequiresPendingRegistrationWhenInvitationEnabled(t *testing.T) {
 	handler, client := newOAuthPendingFlowTestHandler(t, true)
 	ctx := context.Background()
 
@@ -32,24 +104,11 @@ func TestEmailOAuthCallbackRequiresPendingRegistrationWhenInvitationEnabled(t *t
 	req.AddCookie(&http.Cookie{Name: emailOAuthProviderCookie, Value: encodeCookieValue("github")})
 	c.Request = req
 
-	profile := &emailOAuthProfile{
-		Subject:       "github-123",
-		Email:         "fresh@example.com",
-		EmailVerified: true,
-		Username:      "fresh",
-		DisplayName:   "Fresh User",
-		AvatarURL:     "https://cdn.example/fresh.png",
-		Metadata: map[string]any{
-			"login": "fresh",
-		},
-	}
-	handler.emailOAuthCallbackWithProfile(c, "github", config.EmailOAuthProviderConfig{
-		Enabled:             true,
-		ClientID:            "github-client",
-		ClientSecret:        "github-secret",
-		RedirectURL:         "https://app.example/api/v1/auth/oauth/github/callback",
-		FrontendRedirectURL: "/auth/oauth/callback",
-	}, "/auth/oauth/callback", "/dashboard", profile)
+	installGitHubOAuthFixture(t, handler, "code-1", true, http.StatusOK, `[
+		{"email":"not-verified@example.invalid","primary":true,"verified":false},
+		{"email":"fresh@example.com","primary":true,"verified":true}
+	]`)
+	handler.GitHubOAuthCallback(c)
 
 	require.Equal(t, http.StatusFound, recorder.Code)
 	location := recorder.Header().Get("Location")
@@ -300,19 +359,35 @@ func TestCompleteEmailOAuthRegistrationRequiresPassword(t *testing.T) {
 	require.Zero(t, userCount)
 }
 
-func TestParseGitHubOAuthProfileRejectsPublicEmailWhenEmailsEndpointFails(t *testing.T) {
-	emailServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "missing scope", http.StatusForbidden)
-	}))
-	t.Cleanup(emailServer.Close)
+func TestGitHubOAuthCallbackRejectsPublicEmailWhenEmailsEndpointFails(t *testing.T) {
+	handler, client := newOAuthPendingFlowTestHandler(t, false)
+	installGitHubOAuthFixture(t, handler, "code-denied", false, http.StatusForbidden, `{"message":"missing scope"}`)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/github/callback?code=code-denied&state=state-denied", nil)
+	c.Request.AddCookie(encodedCookie(emailOAuthStateCookieName, "state-denied"))
+	c.Request.AddCookie(encodedCookie(emailOAuthProviderCookie, "github"))
 
-	profile, err := parseGitHubOAuthProfile(context.Background(), config.EmailOAuthProviderConfig{
-		EmailsURL: emailServer.URL,
-	}, &emailOAuthTokenResponse{AccessToken: "token"}, `{"id":123,"login":"octo","email":"public@example.com"}`)
+	handler.GitHubOAuthCallback(c)
 
-	require.Error(t, err)
-	require.Nil(t, profile)
-	require.Contains(t, err.Error(), "github emails endpoint status 403")
+	require.Equal(t, http.StatusFound, recorder.Code)
+	location, err := url.Parse(recorder.Header().Get("Location"))
+	require.NoError(t, err)
+	require.Equal(t, "/auth/oauth/callback", location.Path)
+	fragment, err := url.ParseQuery(location.Fragment)
+	require.NoError(t, err)
+	require.Equal(t, "userinfo_failed", fragment.Get("error"))
+	require.Contains(t, fragment.Get("error_description"), "github emails endpoint status 403")
+	require.Empty(t, fragment.Get("access_token"))
+	require.Empty(t, fragment.Get("refresh_token"))
+	require.Empty(t, findSetCookieValue(recorder.Result().Cookies(), oauthPendingSessionCookieName))
+	ctx := c.Request.Context()
+	users, err := client.User.Query().Count(ctx)
+	require.NoError(t, err)
+	require.Zero(t, users)
+	sessions, err := client.PendingAuthSession.Query().Count(ctx)
+	require.NoError(t, err)
+	require.Zero(t, sessions)
 }
 
 type oauthEmailAffiliateBindCall struct {

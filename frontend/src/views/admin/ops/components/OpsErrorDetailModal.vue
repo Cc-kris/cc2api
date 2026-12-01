@@ -111,6 +111,9 @@
             <span :class="['inline-flex items-center rounded-lg px-2 py-1 text-xs font-black ring-1 ring-inset shadow-sm', statusClass]">
               {{ detail.status_code }}
             </span>
+            <p v-if="detail.phase === 'account_auth' && detail.client_status_code" class="mt-1 text-xs text-gray-600 dark:text-gray-300">
+              {{ t('admin.ops.errorDetail.accountAuthAttempt.clientStatus', { status: detail.client_status_code }) }}
+            </p>
           </div>
         </div>
 
@@ -127,6 +130,28 @@
             {{ redactSensitivePreview(detail.message, 500) || '—' }}
           </div>
         </div>
+      </div>
+
+      <div v-if="accountAuthAttempts.length" class="rounded-xl bg-gray-50 p-6 dark:bg-dark-900">
+        <h3 class="text-sm font-bold text-gray-900 dark:text-white">{{ t('admin.ops.errorDetail.accountAuthAttempt.title') }}</h3>
+        <ol class="mt-3 list-decimal space-y-2 pl-5 text-sm text-gray-700 dark:text-gray-200">
+          <li v-for="(attempt, index) in accountAuthAttempts" :key="index">
+            <dl class="flex flex-wrap gap-x-4 gap-y-1">
+              <div>
+                <dt class="font-semibold">{{ t('admin.ops.errorDetail.accountAuthAttempt.stage') }}</dt>
+                <dd>{{ t('admin.ops.errorDetails.phase.accountAuth') }}</dd>
+              </div>
+              <div v-if="attempt.scope">
+                <dt class="font-semibold">{{ t('admin.ops.errorDetail.accountAuthAttempt.scope') }}</dt>
+                <dd>{{ t(`admin.ops.errorDetail.accountAuthAttempt.scopes.${attempt.scope}`) }}</dd>
+              </div>
+              <div v-if="attempt.reason">
+                <dt class="font-semibold">{{ t('admin.ops.errorDetail.accountAuthAttempt.reason') }}</dt>
+                <dd>{{ t(`admin.ops.errorDetail.accountAuthAttempt.reasons.${attempt.reason}`) }}</dd>
+              </div>
+            </dl>
+          </li>
+        </ol>
       </div>
 
       <!-- Response content (client request -> error_body; upstream -> upstream_error_detail/message) -->
@@ -219,6 +244,7 @@ import { opsAPI, type OpsErrorDetail } from '@/api/admin/ops'
 import { formatDateTime } from '@/utils/format'
 import { formatUpstreamAccountForRole, formatUserEmailForRole, normalizeAdminRole, redactSensitivePreview } from '@/utils/adminSensitiveDisplay'
 import { resolvePrimaryResponseBody, resolveUpstreamPayload } from '../utils/errorDetailResponse'
+import { getAccountAuthAttempts } from '../utils/accountAuthAttempts'
 
 interface Props {
   show: boolean
@@ -240,6 +266,7 @@ const viewerRole = computed(() => normalizeAdminRole((authStore.user as { role?:
 
 const loading = ref(false)
 const detail = ref<OpsErrorDetail | null>(null)
+const accountAuthAttempts = computed(() => getAccountAuthAttempts(detail.value?.upstream_errors))
 
 const showUpstreamList = computed(() => props.errorType === 'request')
 
@@ -284,7 +311,7 @@ const impactsPlatformSla = computed(() => {
   const d = detail.value
   if (!d) return false
   const owner = String(d.error_owner || '').toLowerCase()
-  const clientStatus = Number(d.status_code ?? 0)
+  const clientStatus = Number(d.client_status_code ?? d.status_code ?? 0)
   const code = Number(d.upstream_status_code ?? d.status_code ?? 0)
   const msg = `${d.message || ''} ${d.upstream_error_message || ''} ${d.upstream_error_detail || ''}`.toLowerCase()
   const upstreamLimited = owner === 'provider' && (code === 429 || (code < 500 && (msg.includes('insufficient balance') || msg.includes('quota') || msg.includes('usage limit') || msg.includes('subscription') || msg.includes('额度') || msg.includes('余额'))))
@@ -295,6 +322,7 @@ const specificReason = computed(() => {
   const d = detail.value
   if (!d) return ''
   const phase = String(d.phase || '').toLowerCase()
+  if (phase === 'account_auth') return t('admin.ops.errorReasons.accountAuthError')
   const owner = String(d.error_owner || '').toLowerCase()
   const msg = `${d.message || ''} ${d.upstream_error_message || ''} ${d.upstream_error_detail || ''}`.toLowerCase()
   const code = Number(d.upstream_status_code ?? d.status_code ?? 0)

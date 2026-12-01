@@ -1,4 +1,5 @@
 import type { GroupPlatform } from '@/types'
+import { GROK_DEFAULT_MODEL, grokV1Endpoint } from './grokClientConfig'
 
 export const OPENAI_CC_SWITCH_CODEX_MODEL = 'gpt-5.4'
 
@@ -40,6 +41,12 @@ export function resolveCcSwitchImportConfig(
       return {
         app: 'gemini',
         endpoint: baseUrl
+      }
+    case 'grok':
+      return {
+        app: 'grokbuild',
+        endpoint: grokV1Endpoint(baseUrl),
+        model: GROK_DEFAULT_MODEL
       }
     default:
       return {

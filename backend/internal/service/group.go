@@ -1,23 +1,31 @@
 package service
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/shopspring/decimal"
 )
 
 type OpenAIMessagesDispatchModelConfig = domain.OpenAIMessagesDispatchModelConfig
 
+type GroupModelsListConfig = domain.GroupModelsListConfig
+
 type Group struct {
-	ID             int64
-	Name           string
-	Description    string
-	Platform       string
-	RateMultiplier float64
-	IsExclusive    bool
-	Status         string
-	Hydrated       bool // indicates the group was loaded from a trusted repository source
+	SearchPricePer1K *decimal.Decimal
+	// WebSearchPricePerCall is the USD charge per OpenAI alpha/search call. nil uses the default.
+	WebSearchPricePerCall *decimal.Decimal
+	ID                    int64
+	Name                  string
+	Description           string
+	Platform              string
+	RateMultiplier        float64
+	IsExclusive           bool
+	Status                string
+	Hydrated              bool // indicates the group was loaded from a trusted repository source
 
 	SubscriptionType    string
 	DailyLimitUSD       *float64
@@ -27,6 +35,7 @@ type Group struct {
 
 	// 图片生成计费配置（antigravity 和 gemini 平台使用）
 	AllowImageGeneration bool
+	ImageCountBilling    bool // 专用图片端点按实际返回张数计费（V03-T15）；仅 openai 且允许图片生成时有效
 	ImageRateIndependent bool
 	ImageRateMultiplier  float64
 	ImagePrice1K         *float64
@@ -37,6 +46,10 @@ type Group struct {
 	VideoPrice480P       *float64
 	VideoPrice720P       *float64
 	VideoPrice1080P      *float64
+	VideoModelPrices     map[string]map[string]float64
+
+	// DuplicateOperationID is internal idempotency state for admin group duplication.
+	DuplicateOperationID string
 
 	// Claude Code 客户端限制
 	ClaudeCodeOnly  bool
@@ -66,10 +79,16 @@ type Group struct {
 	RequirePrivacySet           bool // 调度时仅允许 privacy 已成功设置的账号（OpenAI/Antigravity/Anthropic/Gemini）
 	DefaultMappedModel          string
 	MessagesDispatchModelConfig OpenAIMessagesDispatchModelConfig
+	ModelsListConfig            GroupModelsListConfig
 
 	// RPMLimit 分组级每分钟请求数上限（0 = 不限制）。
 	// 一旦设置即接管该分组用户的限流（覆盖用户级 rpm_limit），可被 user-group rpm_override 进一步覆盖。
-	RPMLimit int
+	RPMLimit                  int
+	LongContextPricingEnabled bool
+	ModelPricing              map[string]GroupModelPricing
+
+	// FailoverOnAnyError 任意上游错误都切换到分组内其他账号，直到全部账号尝试完才返回错误（默认开启）。
+	FailoverOnAnyError bool
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -78,6 +97,65 @@ type Group struct {
 	AccountCount            int64
 	ActiveAccountCount      int64
 	RateLimitedAccountCount int64
+}
+
+type GroupModelPricing struct {
+	Input     string                 `json:"input,omitempty"`
+	Output    string                 `json:"output,omitempty"`
+	CacheRead string                 `json:"cache_read,omitempty"`
+	Intervals []GroupPricingInterval `json:"intervals,omitempty"`
+}
+type GroupPricingInterval struct {
+	MinTokens int    `json:"min_tokens"`
+	MaxTokens *int   `json:"max_tokens,omitempty"`
+	Input     string `json:"input,omitempty"`
+	Output    string `json:"output,omitempty"`
+	CacheRead string `json:"cache_read,omitempty"`
+}
+
+// ValidateModelPricing keeps group-specific JSON pricing safe before it is
+// persisted. The interval convention is the existing (min,max] convention.
+func ValidateModelPricing(pricing map[string]GroupModelPricing) error {
+	for model, rule := range pricing {
+		if strings.TrimSpace(model) == "" {
+			return fmt.Errorf("model pricing model name is required")
+		}
+		for _, value := range []string{rule.Input, rule.Output, rule.CacheRead} {
+			if value == "" {
+				continue
+			}
+			price, err := strconv.ParseFloat(value, 64)
+			if err != nil || price < 0 {
+				return fmt.Errorf("model pricing for %s contains an invalid price", model)
+			}
+		}
+		intervals := make([]PricingInterval, 0, len(rule.Intervals))
+		for _, interval := range rule.Intervals {
+			item := PricingInterval{MinTokens: interval.MinTokens, MaxTokens: interval.MaxTokens}
+			for _, field := range []struct {
+				value string
+				dest  **float64
+			}{
+				{interval.Input, &item.InputPrice},
+				{interval.Output, &item.OutputPrice},
+				{interval.CacheRead, &item.CacheReadPrice},
+			} {
+				if field.value == "" {
+					continue
+				}
+				value, err := strconv.ParseFloat(field.value, 64)
+				if err != nil || value < 0 {
+					return fmt.Errorf("model pricing interval for %s contains an invalid price", model)
+				}
+				*field.dest = &value
+			}
+			intervals = append(intervals, item)
+		}
+		if err := ValidateIntervals(intervals, BillingModeToken); err != nil {
+			return fmt.Errorf("model pricing intervals for %s: %w", model, err)
+		}
+	}
+	return nil
 }
 
 func (g *Group) IsActive() bool {

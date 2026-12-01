@@ -161,6 +161,9 @@
                   >
                     {{ log.status_code }}
                   </span>
+                  <span v-if="log.phase === 'account_auth' && log.client_status_code" class="text-[10px] text-gray-600 dark:text-gray-300">
+                    {{ t('admin.ops.errorDetail.accountAuthAttempt.clientStatus', { status: log.client_status_code }) }}
+                  </span>
                   <span
                     v-if="log.severity"
                     :class="['rounded px-1.5 py-0.5 text-[10px] font-bold', getSeverityClass(log.severity)]"
@@ -230,7 +233,7 @@ const viewerRole = computed(() => normalizeAdminRole((authStore.user as { role?:
 function isUpstreamRow(log: OpsErrorLog): boolean {
   const phase = String(log.phase || '').toLowerCase()
   const owner = String(log.error_owner || '').toLowerCase()
-  return phase === 'upstream' && owner === 'provider'
+  return (phase === 'upstream' || phase === 'account_auth') && owner === 'provider'
 }
 
 function formatEndpointTooltip(log: OpsErrorLog): string {
@@ -276,7 +279,7 @@ function getTypeBadge(log: OpsErrorLog): { label: string; className: string } {
   const owner = String(log.error_owner || '').toLowerCase()
 
   if (isUpstreamRow(log)) {
-    return { label: t('admin.ops.errorLog.typeUpstream'), className: 'bg-red-50 text-red-700 ring-red-600/20 dark:bg-red-900/30 dark:text-red-400 dark:ring-red-500/30' }
+    return { label: t(phase === 'account_auth' ? 'admin.ops.errorLog.typeAccountAuth' : 'admin.ops.errorLog.typeUpstream'), className: 'bg-red-50 text-red-700 ring-red-600/20 dark:bg-red-900/30 dark:text-red-400 dark:ring-red-500/30' }
   }
   if (phase === 'request' && owner === 'client') {
     return { label: t('admin.ops.errorLog.typeRequest'), className: 'bg-amber-50 text-amber-700 ring-amber-600/20 dark:bg-amber-900/30 dark:text-amber-400 dark:ring-amber-500/30' }
@@ -350,6 +353,7 @@ function formatSpecificReason(log: OpsErrorLog): string {
   const owner = String(log.error_owner || '').toLowerCase()
   const msg = String(log.message || '').toLowerCase()
   const code = Number(log.status_code || 0)
+  if (phase === 'account_auth') return t('admin.ops.errorReasons.accountAuthError')
   if (log.type === 'billing_error' || msg.includes('insufficient balance') || msg.includes('余额')) return t('admin.ops.errorReasons.balanceInsufficient')
   if (msg.includes('subscription')) return t('admin.ops.errorReasons.subscriptionInvalid')
   if (msg.includes('quota') || msg.includes('usage limit') || msg.includes('额度')) return t('admin.ops.errorReasons.quotaExceeded')

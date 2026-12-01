@@ -18,10 +18,15 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/authidentity"
 	"github.com/Wei-Shaw/sub2api/ent/authidentitychannel"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/httputil"
 	"github.com/shopspring/decimal"
 )
@@ -50,9 +55,12 @@ type AdminService interface {
 	GetAllGroups(ctx context.Context) ([]Group, error)
 	GetAllGroupsByPlatform(ctx context.Context, platform string) ([]Group, error)
 	GetGroup(ctx context.Context, id int64) (*Group, error)
+	GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error)
 	CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error)
 	UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error)
 	DeleteGroup(ctx context.Context, id int64) error
+	DuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error)
+	RecoverDuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error)
 	GetGroupAPIKeys(ctx context.Context, groupID int64, page, pageSize int) ([]APIKey, int64, error)
 	GetGroupRateMultipliers(ctx context.Context, groupID int64) ([]UserGroupRateEntry, error)
 	ClearGroupRateMultipliers(ctx context.Context, groupID int64) error
@@ -71,6 +79,7 @@ type AdminService interface {
 	// Account management
 	ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error)
 	GetAccount(ctx context.Context, id int64) (*Account, error)
+	UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*Account, error)
 	GetAccountsByIDs(ctx context.Context, ids []int64) ([]*Account, error)
 	CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error)
 	UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
@@ -184,17 +193,21 @@ type AdminBoundAuthIdentityChannel struct {
 }
 
 type CreateGroupInput struct {
-	Name             string
-	Description      string
-	Platform         string
-	RateMultiplier   float64
-	IsExclusive      bool
-	SubscriptionType string   // standard/subscription
-	DailyLimitUSD    *float64 // 日限额 (USD)
-	WeeklyLimitUSD   *float64 // 周限额 (USD)
-	MonthlyLimitUSD  *float64 // 月限额 (USD)
+	SearchPricePer1K *decimal.Decimal
+	// WebSearchPricePerCall is the per-call alpha/search price. nil uses the default.
+	WebSearchPricePerCall *decimal.Decimal
+	Name                  string
+	Description           string
+	Platform              string
+	RateMultiplier        float64
+	IsExclusive           bool
+	SubscriptionType      string   // standard/subscription
+	DailyLimitUSD         *float64 // 日限额 (USD)
+	WeeklyLimitUSD        *float64 // 周限额 (USD)
+	MonthlyLimitUSD       *float64 // 月限额 (USD)
 	// 图片生成计费配置（仅 antigravity 平台使用）
 	AllowImageGeneration bool
+	ImageCountBilling    bool
 	ImageRateIndependent bool
 	ImageRateMultiplier  *float64
 	ImagePrice1K         *float64
@@ -205,6 +218,7 @@ type CreateGroupInput struct {
 	VideoPrice480P       *float64
 	VideoPrice720P       *float64
 	VideoPrice1080P      *float64
+	VideoModelPrices     map[string]map[string]float64
 	ClaudeCodeOnly       bool   // 仅允许 Claude Code 客户端
 	FallbackGroupID      *int64 // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
@@ -221,25 +235,37 @@ type CreateGroupInput struct {
 	RequireOAuthOnly            bool
 	RequirePrivacySet           bool
 	MessagesDispatchModelConfig OpenAIMessagesDispatchModelConfig
+	ModelsListConfig            GroupModelsListConfig
 	// RPMLimit 分组 RPM 上限（0 = 不限制）
-	RPMLimit int
+	RPMLimit                   int
+	LongContextPricingEnabled  bool
+	LongContextPricingProvided bool
+	ModelPricing               map[string]GroupModelPricing
+	// FailoverOnAnyError 任意错误换号开关；nil 表示使用默认值（开启）
+	FailoverOnAnyError *bool
 	// 从指定分组复制账号（创建分组后在同一事务内绑定）
 	CopyAccountsFromGroupIDs []int64
 }
 
 type UpdateGroupInput struct {
-	Name             string
-	Description      string
-	Platform         string
-	RateMultiplier   *float64 // 使用指针以支持设置为0
-	IsExclusive      *bool
-	Status           string
-	SubscriptionType string   // standard/subscription
-	DailyLimitUSD    *float64 // 日限额 (USD)
-	WeeklyLimitUSD   *float64 // 周限额 (USD)
-	MonthlyLimitUSD  *float64 // 月限额 (USD)
+	SearchPricePer1K    *decimal.Decimal
+	SearchPriceProvided bool
+	// WebSearchPricePerCall is the per-call alpha/search price. Provided with nil clears it.
+	WebSearchPricePerCall  *decimal.Decimal
+	WebSearchPriceProvided bool
+	Name                   string
+	Description            string
+	Platform               string
+	RateMultiplier         *float64 // 使用指针以支持设置为0
+	IsExclusive            *bool
+	Status                 string
+	SubscriptionType       string   // standard/subscription
+	DailyLimitUSD          *float64 // 日限额 (USD)
+	WeeklyLimitUSD         *float64 // 周限额 (USD)
+	MonthlyLimitUSD        *float64 // 月限额 (USD)
 	// 图片生成计费配置（仅 antigravity 平台使用）
 	AllowImageGeneration *bool
+	ImageCountBilling    *bool
 	ImageRateIndependent *bool
 	ImageRateMultiplier  *float64
 	ImagePrice1K         *float64
@@ -250,6 +276,7 @@ type UpdateGroupInput struct {
 	VideoPrice480P       *float64
 	VideoPrice720P       *float64
 	VideoPrice1080P      *float64
+	VideoModelPrices     map[string]map[string]float64
 	ClaudeCodeOnly       *bool  // 仅允许 Claude Code 客户端
 	FallbackGroupID      *int64 // 降级分组 ID
 	// 无效请求兜底分组 ID（仅 anthropic 平台使用）
@@ -266,8 +293,13 @@ type UpdateGroupInput struct {
 	RequireOAuthOnly            *bool
 	RequirePrivacySet           *bool
 	MessagesDispatchModelConfig *OpenAIMessagesDispatchModelConfig
+	ModelsListConfig            *GroupModelsListConfig
 	// RPMLimit 分组 RPM 上限（0 = 不限制），nil 表示未提供不改动。
-	RPMLimit *int
+	RPMLimit                  *int
+	LongContextPricingEnabled *bool
+	ModelPricing              map[string]GroupModelPricing
+	// FailoverOnAnyError 任意错误换号开关，nil 表示未提供不改动。
+	FailoverOnAnyError *bool
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64
 }
@@ -346,6 +378,19 @@ func dropDeprecatedUpstreamWarningExtra(extra map[string]any) {
 	}
 	delete(extra, "upstream_warning_amount")
 	delete(extra, "upstream_notify_enabled")
+}
+
+func platformSpecificBulkUpdateFieldsPresent(credentials, extra map[string]any) bool {
+	for _, key := range []string{
+		"openai_compact_mode", "openai_oauth_responses_websockets_v2_mode", "openai_oauth_responses_websockets_v2_enabled",
+		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_identity_mode", "structured_output_mode",
+	} {
+		if _, ok := extra[key]; ok {
+			return true
+		}
+	}
+	_, ok := credentials["compact_model_mapping"]
+	return ok
 }
 
 type BulkUpdateAccountFilters struct {
@@ -1702,6 +1747,14 @@ func cloneAdminAuthIdentityMetadata(input map[string]any) map[string]any {
 }
 
 // Group management implementations
+func createGroupHasSalesPricingMutation(input *CreateGroupInput) bool {
+	return input != nil && (input.RateMultiplier != 1 || input.ImageRateIndependent || input.ImageRateMultiplier != nil || input.ImagePrice1K != nil || input.ImagePrice2K != nil || input.ImagePrice4K != nil || input.VideoRateIndependent || input.VideoRateMultiplier != nil || input.VideoPrice480P != nil || input.VideoPrice720P != nil || input.VideoPrice1080P != nil || input.VideoModelPrices != nil || input.LongContextPricingProvided || len(input.ModelPricing) > 0)
+}
+
+func updateGroupHasSalesPricingMutation(input *UpdateGroupInput) bool {
+	return input != nil && (input.RateMultiplier != nil || input.ImageRateIndependent != nil || input.ImageRateMultiplier != nil || input.ImagePrice1K != nil || input.ImagePrice2K != nil || input.ImagePrice4K != nil || input.VideoRateIndependent != nil || input.VideoRateMultiplier != nil || input.VideoPrice480P != nil || input.VideoPrice720P != nil || input.VideoPrice1080P != nil || input.VideoModelPrices != nil || input.LongContextPricingEnabled != nil || input.ModelPricing != nil)
+}
+
 func (s *adminServiceImpl) ListGroups(ctx context.Context, page, pageSize int, platform, status, search string, isExclusive *bool, sortBy, sortOrder string) ([]Group, int64, error) {
 	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: sortBy, SortOrder: sortOrder}
 	groups, result, err := s.groupRepo.ListWithFilters(ctx, params, platform, status, search, isExclusive)
@@ -1723,7 +1776,103 @@ func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, erro
 	return s.groupRepo.GetByID(ctx, id)
 }
 
+// GetGroupModelsListCandidates returns the model IDs an admin may pick for a
+// custom /v1/models list: platform defaults plus mapping keys from the group's
+// schedulable accounts. id <= 0 returns defaults only (used when creating).
+func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error) {
+	platform = strings.TrimSpace(platform)
+	if id > 0 {
+		group, err := s.groupRepo.GetByIDLite(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if platform == "" {
+			platform = group.Platform
+		}
+	}
+	if platform == "" {
+		platform = PlatformAnthropic
+	}
+
+	candidates := defaultModelsListCandidateIDs(platform)
+	if id <= 0 || s.accountRepo == nil {
+		return candidates, nil
+	}
+
+	accounts, err := s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]struct{}, len(candidates))
+	for _, model := range candidates {
+		seen[model] = struct{}{}
+	}
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.Platform != platform {
+			continue
+		}
+		for model := range acc.GetModelMapping() {
+			model = strings.TrimSpace(model)
+			if model == "" {
+				continue
+			}
+			if _, ok := seen[model]; ok {
+				continue
+			}
+			seen[model] = struct{}{}
+			candidates = append(candidates, model)
+		}
+	}
+	return candidates, nil
+}
+
+func defaultModelsListCandidateIDs(platform string) []string {
+	switch platform {
+	case PlatformOpenAI:
+		return openaipkg.DefaultModelIDs()
+	case PlatformGemini:
+		ids := make([]string, 0, len(geminicli.DefaultModels))
+		for _, model := range geminicli.DefaultModels {
+			ids = append(ids, model.ID)
+		}
+		return ids
+	case PlatformAntigravity:
+		models := antigravity.DefaultModels()
+		ids := make([]string, 0, len(models))
+		for _, model := range models {
+			ids = append(ids, model.ID)
+		}
+		return ids
+	case PlatformGrok:
+		return xai.DefaultModelIDs()
+	default:
+		ids := make([]string, 0, len(claude.DefaultModels))
+		for _, model := range claude.DefaultModels {
+			ids = append(ids, model.ID)
+		}
+		return ids
+	}
+}
+
 func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error) {
+	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
+		return nil, err
+	}
+	if err := ValidateWebSearchPricePerCall(input.WebSearchPricePerCall); err != nil {
+		return nil, err
+	}
+	videoModelPrices, err := NormalizeVideoModelPrices(input.VideoModelPrices)
+	if err != nil {
+		return nil, err
+	}
+	if createGroupHasSalesPricingMutation(input) && s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
+		return nil, ErrSalesPricingResolverDisabled
+	}
+	if err := ValidateModelPricing(input.ModelPricing); err != nil {
+		return nil, err
+	}
 	if input.RateMultiplier <= 0 {
 		return nil, errors.New("rate_multiplier must be > 0")
 	}
@@ -1820,6 +1969,10 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		}
 	}
 
+	// V06-T33 AC95：Grok 新建分组无论旧客户端传 false 还是省略，都启用共享的
+	// 图片/视频生成 gate；其他平台保留输入。只在创建时应用，不回填存量分组（9934bd25）。
+	allowImageGeneration := defaultAllowImageGenerationForPlatform(platform, input.AllowImageGeneration)
+
 	group := &Group{
 		Name:                            input.Name,
 		Description:                     input.Description,
@@ -1831,7 +1984,8 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		DailyLimitUSD:                   dailyLimit,
 		WeeklyLimitUSD:                  weeklyLimit,
 		MonthlyLimitUSD:                 monthlyLimit,
-		AllowImageGeneration:            input.AllowImageGeneration,
+		AllowImageGeneration:            allowImageGeneration,
+		ImageCountBilling:               imageCountBillingAllowed(platform, allowImageGeneration) && input.ImageCountBilling,
 		ImageRateIndependent:            input.ImageRateIndependent,
 		ImageRateMultiplier:             imageRateMultiplier,
 		ImagePrice1K:                    imagePrice1K,
@@ -1839,9 +1993,12 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		ImagePrice4K:                    imagePrice4K,
 		VideoRateIndependent:            input.VideoRateIndependent,
 		VideoRateMultiplier:             videoRateMultiplier,
+		SearchPricePer1K:                CloneDecimalSnapshot(input.SearchPricePer1K),
+		WebSearchPricePerCall:           CloneDecimalSnapshot(input.WebSearchPricePerCall),
 		VideoPrice480P:                  videoPrice480P,
 		VideoPrice720P:                  videoPrice720P,
 		VideoPrice1080P:                 videoPrice1080P,
+		VideoModelPrices:                videoModelPrices,
 		ClaudeCodeOnly:                  input.ClaudeCodeOnly,
 		FallbackGroupID:                 input.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: fallbackOnInvalidRequest,
@@ -1853,7 +2010,11 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		RequirePrivacySet:               input.RequirePrivacySet,
 		DefaultMappedModel:              input.DefaultMappedModel,
 		MessagesDispatchModelConfig:     normalizeOpenAIMessagesDispatchModelConfig(input.MessagesDispatchModelConfig),
+		ModelsListConfig:                normalizeGroupModelsListConfig(input.ModelsListConfig),
 		RPMLimit:                        input.RPMLimit,
+		LongContextPricingEnabled:       input.LongContextPricingEnabled,
+		ModelPricing:                    input.ModelPricing,
+		FailoverOnAnyError:              input.FailoverOnAnyError == nil || *input.FailoverOnAnyError,
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	if err := s.groupRepo.Create(ctx, group); err != nil {
@@ -1978,6 +2139,24 @@ func (s *adminServiceImpl) validateFallbackGroupOnInvalidRequest(ctx context.Con
 }
 
 func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error) {
+	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
+		return nil, err
+	}
+	if err := ValidateWebSearchPricePerCall(input.WebSearchPricePerCall); err != nil {
+		return nil, err
+	}
+	videoModelPrices, err := NormalizeVideoModelPrices(input.VideoModelPrices)
+	if err != nil {
+		return nil, err
+	}
+	if updateGroupHasSalesPricingMutation(input) && s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
+		return nil, ErrSalesPricingResolverDisabled
+	}
+	if input.ModelPricing != nil {
+		if err := ValidateModelPricing(input.ModelPricing); err != nil {
+			return nil, err
+		}
+	}
 	group, err := s.groupRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -2018,6 +2197,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.AllowImageGeneration != nil {
 		group.AllowImageGeneration = *input.AllowImageGeneration
 	}
+	if input.ImageCountBilling != nil {
+		group.ImageCountBilling = *input.ImageCountBilling
+	}
 	if input.ImageRateIndependent != nil {
 		group.ImageRateIndependent = *input.ImageRateIndependent
 	}
@@ -2045,6 +2227,12 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 		group.VideoRateMultiplier = *input.VideoRateMultiplier
 	}
+	if input.SearchPriceProvided || input.SearchPricePer1K != nil {
+		group.SearchPricePer1K = CloneDecimalSnapshot(input.SearchPricePer1K)
+	}
+	if input.WebSearchPriceProvided || input.WebSearchPricePerCall != nil {
+		group.WebSearchPricePerCall = CloneDecimalSnapshot(input.WebSearchPricePerCall)
+	}
 	if input.VideoPrice480P != nil {
 		group.VideoPrice480P = normalizePrice(input.VideoPrice480P)
 	}
@@ -2053,6 +2241,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.VideoPrice1080P != nil {
 		group.VideoPrice1080P = normalizePrice(input.VideoPrice1080P)
+	}
+	if input.VideoModelPrices != nil {
+		group.VideoModelPrices = videoModelPrices
 	}
 
 	// Claude Code 客户端限制
@@ -2118,8 +2309,24 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.MessagesDispatchModelConfig != nil {
 		group.MessagesDispatchModelConfig = normalizeOpenAIMessagesDispatchModelConfig(*input.MessagesDispatchModelConfig)
 	}
+	if input.ModelsListConfig != nil {
+		group.ModelsListConfig = normalizeGroupModelsListConfig(*input.ModelsListConfig)
+	}
 	if input.RPMLimit != nil {
 		group.RPMLimit = *input.RPMLimit
+	}
+	if input.LongContextPricingEnabled != nil {
+		group.LongContextPricingEnabled = *input.LongContextPricingEnabled
+	}
+	if input.ModelPricing != nil {
+		group.ModelPricing = input.ModelPricing
+	}
+	if input.FailoverOnAnyError != nil {
+		group.FailoverOnAnyError = *input.FailoverOnAnyError
+	}
+	// 平台或图片生成开关改变后，按张计费开关不再适用时自动关闭（上游 fd998129e）。
+	if !imageCountBillingAllowed(group.Platform, group.AllowImageGeneration) {
+		group.ImageCountBilling = false
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 
@@ -2202,7 +2409,20 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	return group, nil
 }
 
+// DuplicateGroup creates an inactive copy of a group. See GroupService.DuplicateGroup.
+func (s *adminServiceImpl) DuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error) {
+	return NewGroupService(s.groupRepo, s.authCacheInvalidator).DuplicateGroup(ctx, sourceID, actorScope, operationKey)
+}
+
+// RecoverDuplicateGroup returns the committed copy for a duplicate operation. See GroupService.RecoverDuplicateGroup.
+func (s *adminServiceImpl) RecoverDuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error) {
+	return NewGroupService(s.groupRepo, s.authCacheInvalidator).RecoverDuplicateGroup(ctx, sourceID, actorScope, operationKey)
+}
+
 func (s *adminServiceImpl) DeleteGroup(ctx context.Context, id int64) error {
+	if s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
+		return ErrSalesPricingResolverDisabled
+	}
 	var groupKeys []string
 	if s.authCacheInvalidator != nil {
 		keys, err := s.apiKeyRepo.ListKeysByGroupID(ctx, id)
@@ -2256,6 +2476,9 @@ func (s *adminServiceImpl) GetGroupRateMultipliers(ctx context.Context, groupID 
 }
 
 func (s *adminServiceImpl) ClearGroupRateMultipliers(ctx context.Context, groupID int64) error {
+	if s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
+		return ErrSalesPricingResolverDisabled
+	}
 	if s.userGroupRateRepo == nil {
 		return nil
 	}
@@ -2263,6 +2486,9 @@ func (s *adminServiceImpl) ClearGroupRateMultipliers(ctx context.Context, groupI
 }
 
 func (s *adminServiceImpl) BatchSetGroupRateMultipliers(ctx context.Context, groupID int64, entries []GroupRateMultiplierInput) error {
+	if s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
+		return ErrSalesPricingResolverDisabled
+	}
 	if s.userGroupRateRepo == nil {
 		return nil
 	}
@@ -2519,6 +2745,25 @@ func (s *adminServiceImpl) GetAccount(ctx context.Context, id int64) (*Account, 
 	return s.accountRepo.GetByID(ctx, id)
 }
 
+type grokMediaEligibilityOverrideRepository interface {
+	UpdateGrokMediaEligibilityOverride(ctx context.Context, id int64, value *bool) (bool, error)
+}
+
+func (s *adminServiceImpl) UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*Account, error) {
+	repo, ok := s.accountRepo.(grokMediaEligibilityOverrideRepository)
+	if !ok {
+		return nil, infraerrors.ServiceUnavailable("GROK_MEDIA_ELIGIBILITY_UNAVAILABLE", "Grok media eligibility storage is unavailable")
+	}
+	updated, err := repo.UpdateGrokMediaEligibilityOverride(ctx, id, override)
+	if err != nil {
+		return nil, err
+	}
+	if !updated {
+		return nil, ErrAccountNotFound
+	}
+	return s.GetAccount(ctx, id)
+}
+
 func (s *adminServiceImpl) GetAccountsByIDs(ctx context.Context, ids []int64) ([]*Account, error) {
 	if len(ids) == 0 {
 		return []*Account{}, nil
@@ -2588,6 +2833,13 @@ func normalizeGrokMediaEligibilityUpdateExtra(account *Account, input *UpdateAcc
 }
 
 func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error) {
+	if err := ValidateUpstreamRequestIDHeaderExtra(input.Extra); err != nil {
+		return nil, err
+	}
+	// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
+	if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
+		return nil, err
+	}
 	accountExtra, err := normalizeGrokMediaEligibilityExtra(input.Platform, input.Extra)
 	if err != nil {
 		return nil, err
@@ -2620,10 +2872,10 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		Notes:       normalizeAccountNotes(input.Notes),
 		Platform:    input.Platform,
 		Type:        input.Type,
-		Credentials: input.Credentials,
+		Credentials: SanitizeStoredCredentials(input.Credentials),
 		Extra:       accountExtra,
 		ProxyID:     input.ProxyID,
-		Concurrency: input.Concurrency,
+		Concurrency: normalizeGrokOAuthAccountConcurrency(input.Platform, input.Type, input.Concurrency),
 		Priority:    input.Priority,
 		Status:      StatusActive,
 		Schedulable: true,
@@ -2711,7 +2963,23 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	return account, nil
 }
 
+func normalizeGrokOAuthAccountConcurrency(platform, accountType string, concurrency int) int {
+	if platform == PlatformGrok && accountType == AccountTypeOAuth && concurrency <= 0 {
+		return 1
+	}
+	return concurrency
+}
+
 func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error) {
+	if input != nil {
+		if err := ValidateUpstreamRequestIDHeaderExtra(input.Extra); err != nil {
+			return nil, err
+		}
+		// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
+		if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
+			return nil, err
+		}
+	}
 	account, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -2752,7 +3020,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if len(input.Credentials) > 0 {
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
-		account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
+		account.Credentials = SanitizeStoredCredentials(MergePreservingSensitiveCreds(account.Credentials, input.Credentials))
 	}
 	// Extra 使用 map：需要区分“未提供(nil)”与“显式清空({})”。
 	// 关闭配额限制时前端会删除 quota_* 键并提交 extra:{}，此时也必须落库。
@@ -2796,9 +3064,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		account.Proxy = nil // 清除关联对象，防止 GORM Save 时根据 Proxy.ID 覆盖 ProxyID
 	}
-	// 只在指针非 nil 时更新 Concurrency（支持设置为 0）
+	// A missing field preserves the stored value. An explicit nonpositive
+	// value selects the default only for Grok OAuth accounts.
 	if input.Concurrency != nil {
-		account.Concurrency = *input.Concurrency
+		account.Concurrency = normalizeGrokOAuthAccountConcurrency(account.Platform, account.Type, *input.Concurrency)
 	}
 	// 只在指针非 nil 时更新 Priority（支持设置为 0）
 	if input.Priority != nil {
@@ -2901,6 +3170,13 @@ func (s *adminServiceImpl) ListAccountUpstreamMultiplierChanges(ctx context.Cont
 // BulkUpdateAccounts updates multiple accounts in one request.
 // It merges credentials/extra keys instead of overwriting the whole object.
 func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUpdateAccountsInput) (*BulkUpdateAccountsResult, error) {
+	if err := ValidateUpstreamRequestIDHeaderExtra(input.Extra); err != nil {
+		return nil, err
+	}
+	// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
+	if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
+		return nil, err
+	}
 	if len(input.AccountIDs) == 0 && input.Filters != nil {
 		accountIDs, err := s.resolveBulkUpdateTargetIDs(ctx, input.Filters)
 		if err != nil {
@@ -2929,33 +3205,22 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	needMixedChannelCheck := input.GroupIDs != nil && !input.SkipMixedChannelCheck
 
-	// 预加载账号平台信息（混合渠道检查需要）。
-	platformByID := map[int64]string{}
-	if needMixedChannelCheck {
+	// 预加载账号平台/类型快照。原子 repository 会在同一事务内重新
+	// FOR UPDATE 校验该快照，读取结果不是写入依据，只用于风险提示和
+	// 并发变更检测。
+	var expectedTargets []AccountBulkUpdateTarget
+	if input.GroupIDs != nil || platformSpecificBulkUpdateFieldsPresent(input.Credentials, input.Extra) {
 		accounts, err := s.accountRepo.GetByIDs(ctx, input.AccountIDs)
 		if err != nil {
 			return nil, err
 		}
+		expectedTargets = make([]AccountBulkUpdateTarget, 0, len(accounts))
 		for _, account := range accounts {
 			if account != nil {
-				platformByID[account.ID] = account.Platform
+				expectedTargets = append(expectedTargets, AccountBulkUpdateTarget{ID: account.ID, Platform: account.Platform, Type: account.Type})
 			}
 		}
 	}
-
-	// 预检查混合渠道风险：在任何写操作之前，若发现风险立即返回错误。
-	if needMixedChannelCheck {
-		for _, accountID := range input.AccountIDs {
-			platform := platformByID[accountID]
-			if platform == "" {
-				continue
-			}
-			if err := s.checkMixedChannelRisk(ctx, accountID, platform, *input.GroupIDs); err != nil {
-				return nil, err
-			}
-		}
-	}
-
 	if input.RateMultiplier != nil {
 		if *input.RateMultiplier < 0 {
 			return nil, errors.New("rate_multiplier must be >= 0")
@@ -2965,7 +3230,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// Prepare bulk updates for columns and JSONB fields.
 	dropDeprecatedUpstreamWarningExtra(input.Extra)
 	repoUpdates := AccountBulkUpdate{
-		Credentials: input.Credentials,
+		Credentials: SanitizeStoredCredentials(input.Credentials),
 		Extra:       input.Extra,
 	}
 	if input.Name != "" {
@@ -2999,32 +3264,24 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		repoUpdates.Schedulable = input.Schedulable
 	}
 
-	// Run bulk update for column/jsonb fields first.
-	if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
+	var groupIDs []int64
+	if input.GroupIDs != nil {
+		groupIDs = append([]int64(nil), (*input.GroupIDs)...)
+	}
+	atomicRepo, ok := s.accountRepo.(interface {
+		BulkUpdateWithGroupsValidated(context.Context, []int64, AccountBulkUpdate, []int64, []AccountBulkUpdateTarget, bool) ([]int64, error)
+	})
+	if !ok {
+		return nil, errors.New("bulk update atomic repository capability is required")
+	}
+	updatedIDs, err := atomicRepo.BulkUpdateWithGroupsValidated(ctx, input.AccountIDs, repoUpdates, groupIDs, expectedTargets, needMixedChannelCheck)
+	if err != nil {
 		return nil, err
 	}
-
-	// Handle group bindings per account (requires individual operations).
-	for _, accountID := range input.AccountIDs {
-		entry := BulkUpdateAccountResult{AccountID: accountID}
-
-		if input.GroupIDs != nil {
-			if err := s.accountRepo.BindGroups(ctx, accountID, *input.GroupIDs); err != nil {
-				entry.Success = false
-				entry.Status = "failed"
-				entry.Error = err.Error()
-				result.Failed++
-				result.FailedIDs = append(result.FailedIDs, accountID)
-				result.Results = append(result.Results, entry)
-				continue
-			}
-		}
-
-		entry.Success = true
-		entry.Status = "success"
+	for _, accountID := range updatedIDs {
 		result.Success++
 		result.SuccessIDs = append(result.SuccessIDs, accountID)
-		result.Results = append(result.Results, entry)
+		result.Results = append(result.Results, BulkUpdateAccountResult{AccountID: accountID, Success: true, Status: "success"})
 	}
 
 	return result, nil
@@ -3150,7 +3407,7 @@ func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Ac
 	if err := s.accountRepo.ClearAntigravityQuotaScopes(ctx, id); err != nil {
 		return nil, err
 	}
-	if err := s.accountRepo.ClearModelRateLimits(ctx, id); err != nil {
+	if err := clearAccountModelRateLimits(ctx, s.accountRepo, id); err != nil {
 		return nil, err
 	}
 	if err := s.accountRepo.ClearTempUnschedulable(ctx, id); err != nil {
@@ -3928,7 +4185,7 @@ func (e *MixedChannelError) Error() string {
 }
 
 func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) error {
-	return s.accountRepo.ResetQuotaUsed(ctx, id)
+	return s.accountRepo.ResetQuotaUsedAndClearRateLimitCooldown(ctx, id)
 }
 
 // EnsureOpenAIPrivacy 检查 OpenAI OAuth 账号是否已设置 privacy_mode，

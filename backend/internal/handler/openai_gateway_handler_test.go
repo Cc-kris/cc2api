@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -186,6 +188,20 @@ func TestOpenAIEnsureForwardErrorResponse_WritesFallbackWhenNotWritten(t *testin
 // 形式追加给客户端（streamStarted 强制 true）。
 // 这是 case B 修复：旧实现遇到 Writer.Written 直接 return false，
 // 客户端只能拿到 silent EOF；Codex CLI 报 "stream closed before response.completed"。
+func TestOpenAIEnsureForwardErrorResponse_LeavesCommittedJSONAlone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, EndpointResponses, nil)
+	c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "invalid_encrypted_content"}})
+	original := w.Body.String()
+
+	h := &OpenAIGatewayHandler{}
+	require.False(t, h.ensureForwardErrorResponse(c, false))
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, original, w.Body.String())
+}
+
 func TestOpenAIEnsureForwardErrorResponse_AppendsSSEAfterWritten(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -224,6 +240,23 @@ func TestOpenAIEnsureForwardErrorResponse_ResponsesRouteAfterWrittenEmitsRespons
 	assert.Contains(t, body, `"type":"response.failed"`)
 	assert.Contains(t, body, `"code":"upstream_error"`)
 	assert.Contains(t, body, "Upstream request failed")
+}
+
+func TestOpenAIEnsureAnthropicErrorResponse_AfterWrittenEmitsSSEError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, EndpointMessages, nil)
+	_, _ = c.Writer.WriteString("event: message_start\ndata: {}\n\n")
+
+	h := &OpenAIGatewayHandler{}
+	wrote := h.ensureAnthropicErrorResponse(c, false)
+
+	require.True(t, wrote)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "event: message_start")
+	assert.Contains(t, w.Body.String(), "event: error\n")
+	assert.Contains(t, w.Body.String(), `"type":"api_error"`)
 }
 
 func TestShouldLogOpenAIForwardFailureAsWarn(t *testing.T) {
@@ -696,11 +729,16 @@ func TestOpenAIResponses_RejectsHTTPContinuationPreviousResponseID(t *testing.T)
 	h.Responses(c)
 
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Responses WebSocket v2")
+	require.Contains(t, w.Body.String(), "previous_response_id is not available for this user")
 	require.Contains(t, w.Body.String(), "previous_response_id")
 }
 
-func TestOpenAIResponses_FunctionCallOutputHTTPGuidanceDoesNotSuggestPreviousResponseReuse(t *testing.T) {
+// v0.3.16: 该用例原断言「缺 call_id 的 function_call_output 返回 400 且提示
+// Responses WebSocket v2」。线上事故（2026-11-17）表明把请求拦在选号之前会
+// 制造不可重试、不计费的 400，因此改为放行给上游裁定。
+// 现在断言的是：请求不再被本地预校验以“WebSocket v2”话术拒绝，而是走到
+// 选号/转发阶段（无可用上游时表现为 502）。
+func TestOpenAIResponses_FunctionCallOutputNotRejectedByLocalPreValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	w := httptest.NewRecorder()
@@ -724,9 +762,9 @@ func TestOpenAIResponses_FunctionCallOutputHTTPGuidanceDoesNotSuggestPreviousRes
 	h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
 	h.Responses(c)
 
-	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Responses WebSocket v2")
-	require.NotContains(t, w.Body.String(), "reuse previous_response_id")
+	require.NotEqual(t, http.StatusBadRequest, w.Code)
+	require.NotContains(t, w.Body.String(), "Responses WebSocket v2")
+	require.NotContains(t, w.Body.String(), "function_call_output requires call_id")
 }
 
 func TestOpenAIResponsesWebSocket_SetsClientTransportWSWhenUpgradeValid(t *testing.T) {
@@ -770,11 +808,11 @@ func TestOpenAIResponsesWebSocket_DisablesDownstreamCompressionNegotiation(t *te
 	})
 	h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	server := httptest.NewServer(router)
-	defer server.Close()
+	httpClient, baseURL := newInMemoryHTTPServer(t, router)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	conn, resp, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{
+	conn, resp, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(baseURL, "http")+"/openai/v1/responses", &coderws.DialOptions{
+		HTTPClient:      httpClient,
 		CompressionMode: coderws.CompressionContextTakeover,
 	})
 	cancel()
@@ -792,7 +830,7 @@ func TestOpenAIResponsesWebSocket_RejectsMessageIDAsPreviousResponseID(t *testin
 	defer wsServer.Close()
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{HTTPClient: wsServer.Client})
 	cancelDial()
 	require.NoError(t, err)
 	defer func() {
@@ -829,7 +867,7 @@ func TestOpenAIResponsesWebSocket_PreviousResponseIDKindLoggedBeforeAcquireFailu
 	defer wsServer.Close()
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{HTTPClient: wsServer.Client})
 	cancelDial()
 	require.NoError(t, err)
 	defer func() {
@@ -935,19 +973,35 @@ func (r *contentModerationHandlerTestRepo) CleanupExpiredLogs(ctx context.Contex
 	return &service.ContentModerationCleanupResult{}, nil
 }
 
+type moderationWSFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f moderationWSFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	moderationServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/v1/moderations", r.URL.Path)
-		_, _ = w.Write([]byte(`{"results":[{"category_scores":{"sexual":0.9}}]}`))
-	}))
-	defer moderationServer.Close()
+	const moderationHost = "moderation-fixture.invalid"
+	moderationClient := &http.Client{Transport: moderationWSFixtureTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		if r.URL.Scheme != "https" || r.URL.Host != moderationHost || r.Method != http.MethodPost || r.URL.Path != "/v1/moderations" {
+			return nil, fmt.Errorf("unexpected moderation fixture request: %s %s", r.Method, r.URL.Redacted())
+		}
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		rec := httptest.NewRecorder()
+		_, _ = rec.WriteString(`{"results":[{"category_scores":{"sexual":0.9}}]}`)
+		resp := rec.Result()
+		resp.Request = r
+		return resp, nil
+	})}
 
 	cfg := &service.ContentModerationConfig{
 		Enabled:      true,
 		Mode:         service.ContentModerationModePreBlock,
-		BaseURL:      moderationServer.URL,
+		BaseURL:      "https://" + moderationHost,
 		Model:        "omni-moderation-latest",
 		APIKeys:      []string{"sk-test"},
 		SampleRate:   100,
@@ -962,7 +1016,7 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		service.SettingKeyRiskControlEnabled:      "true",
 		service.SettingKeyContentModerationConfig: string(rawCfg),
 	}}
-	moderationSvc := service.NewContentModerationService(
+	moderationSvc := service.NewContentModerationServiceWithHTTPClient(
 		settingRepo,
 		repo,
 		nil,
@@ -970,6 +1024,7 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		nil,
 		nil,
 		nil,
+		moderationClient,
 	)
 	decision, err := moderationSvc.Check(context.Background(), service.ContentModerationCheckInput{
 		UserID:   1,
@@ -990,10 +1045,9 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		concurrencyHelper:        NewConcurrencyHelper(service.NewConcurrencyService(&concurrencyCacheMock{}), SSEPingFormatNone, time.Second),
 	}
 	wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
-	defer wsServer.Close()
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{HTTPClient: wsServer.Client})
 	cancelDial()
 	require.NoError(t, err)
 	defer func() {
@@ -1088,6 +1142,26 @@ func TestOpenAIResponsesWebSocket_OpenAICompatibleGrokWithoutResponsesUsesHTTPCh
 	require.Equal(t, int64(9901), got.log.AccountID)
 }
 
+// channelMappedResponsesUpstream is a nondelegating in-process service.HTTPUpstream
+// used only by TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount.
+type channelMappedResponsesUpstream struct {
+	capture func(r *http.Request)
+}
+
+func (u *channelMappedResponsesUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.capture(req)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"resp_grok_mapping","object":"response","status":"completed","model":"grok-4.5","output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`)),
+		Request:    req,
+	}, nil
+}
+
+func (u *channelMappedResponsesUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
 func TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1098,19 +1172,18 @@ func TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount(t *testing.T) {
 		payload           []byte
 	}
 	upstreamRequest := make(chan capturedRequest, 1)
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		payload, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		upstreamRequest <- capturedRequest{
-			path:              r.URL.Path,
-			authorization:     r.Header.Get("Authorization"),
-			grokClientVersion: r.Header.Get("X-Grok-Client-Version"),
-			payload:           payload,
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"resp_grok_mapping","object":"response","status":"completed","model":"grok-4.5","output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`)
-	}))
-	defer upstreamServer.Close()
+	upstreamClient := &channelMappedResponsesUpstream{
+		capture: func(r *http.Request) {
+			payload, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			upstreamRequest <- capturedRequest{
+				path:              r.URL.Path,
+				authorization:     r.Header.Get("Authorization"),
+				grokClientVersion: r.Header.Get("X-Grok-Client-Version"),
+				payload:           payload,
+			}
+		},
+	}
 
 	groupID := int64(4203)
 	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: service.Account{
@@ -1123,7 +1196,7 @@ func TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount(t *testing.T) {
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":       "sk-test",
-			"base_url":      upstreamServer.URL,
+			"base_url":      "https://channel-mapped.example.test",
 			"model_mapping": map[string]any{"grok-4.5": "grok-4.5"},
 		},
 		Extra: map[string]any{"openai_passthrough": true},
@@ -1147,7 +1220,7 @@ func TestOpenAIResponses_ChannelMappedModelSelectsMappedAccount(t *testing.T) {
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	gatewaySvc := service.NewOpenAIGatewayService(
 		accountRepo, usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), nil, billingCacheSvc, repository.NewHTTPUpstream(cfg),
+		service.NewBillingService(cfg, nil), nil, billingCacheSvc, upstreamClient,
 		&service.DeferredService{}, nil, nil, channelSvc, nil, nil, nil, nil,
 	)
 	cache := &concurrencyCacheMock{
@@ -1278,9 +1351,13 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	var streamProbeReleaseOnce sync.Once
 	releaseStreamProbe := func() { streamProbeReleaseOnce.Do(func() { close(streamProbeRelease) }) }
 	defer releaseStreamProbe()
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
+		if err != nil {
+			t.Errorf("read image bridge upstream request: %v", err)
+			http.Error(w, "could not read upstream request", http.StatusBadRequest)
+			return
+		}
 		upstreamPayload <- payload
 		w.Header().Set("Content-Type", "text/event-stream")
 		if strings.Contains(gjson.GetBytes(payload, "input").String(), "stream-probe") {
@@ -1322,7 +1399,6 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}}\n\n"+
 			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"output_tokens_details\":{\"image_tokens\":1}}}}\n\n")
 	}))
-	defer upstreamServer.Close()
 
 	groupID := int64(4202)
 	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: service.Account{
@@ -1354,7 +1430,7 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	gatewaySvc := service.NewOpenAIGatewayService(
 		accountRepo, usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), nil, billingCacheSvc, repository.NewHTTPUpstream(cfg),
+		service.NewBillingService(cfg, nil), nil, billingCacheSvc, &openAIWSInMemoryHTTPUpstream{client: upstreamServer.Client},
 		&service.DeferredService{}, nil, nil, channelSvc, nil, nil, nil, nil,
 	)
 	cache := &concurrencyCacheMock{
@@ -1657,14 +1733,15 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	// The HTTP fallback must expose upstream SSE incrementally. This guards
 	// against reintroducing the buffered HTTP-to-WebSocket adapter that caused
 	// Codex to sit idle and cancel long-running image requests.
-	handlerServer := httptest.NewServer(router)
-	defer handlerServer.Close()
+	handlerServer := newInMemoryHTTPServerHandle(t, router)
 	streamBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":"stream-probe","tools":[{"type":"image_generation"}]}`)
-	streamReq, err := http.NewRequest(http.MethodPost, handlerServer.URL+"/openai/v1/responses", bytes.NewReader(streamBody))
+	streamCtx, cancelStream := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelStream()
+	streamReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, handlerServer.URL+"/openai/v1/responses", bytes.NewReader(streamBody))
 	require.NoError(t, err)
 	streamReq.Header.Set("Content-Type", "application/json")
 	streamReq.Header.Set("User-Agent", "Codex Desktop/0.144.0-alpha.4 Windows")
-	streamResp, err := handlerServer.Client().Do(streamReq)
+	streamResp, err := handlerServer.Client.Do(streamReq)
 	require.NoError(t, err)
 	defer func() { _ = streamResp.Body.Close() }()
 	require.Equal(t, http.StatusOK, streamResp.StatusCode)
@@ -1870,7 +1947,12 @@ func newOpenAIHandlerForPreviousResponseIDValidation(t *testing.T, cache *concur
 	}
 }
 
-func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject middleware.AuthSubject) *httptest.Server {
+func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject middleware.AuthSubject) *inMemoryHTTPServer {
+	t.Helper()
+	return newInMemoryHTTPServerHandle(t, newOpenAIWSHandlerTestRouter(t, h, subject))
+}
+
+func newOpenAIWSHandlerTestRouter(t *testing.T, h *OpenAIGatewayHandler, subject middleware.AuthSubject) *gin.Engine {
 	t.Helper()
 	groupID := int64(2)
 	apiKey := &service.APIKey{
@@ -1885,7 +1967,7 @@ func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	return httptest.NewServer(router)
+	return router
 }
 
 type openAIResponsesWSUsageLogCase struct {
@@ -1920,10 +2002,11 @@ type openAIResponsesWSUnsupportedImageCase struct {
 }
 
 type openAIResponsesWSFollowupUnsupportedImageResult struct {
-	event        []byte
-	readErr      error
-	closeErr     *coderws.CloseError
-	upstreamHits int32
+	event                    []byte
+	readErr                  error
+	closeErr                 *coderws.CloseError
+	upstreamHits             int32
+	upstreamReceivedFollowup bool
 }
 
 type openAIWSUsageHandlerAccountRepoStub struct {
@@ -1953,6 +2036,19 @@ func (s *openAIWSUsageHandlerAccountRepoStub) GetByID(ctx context.Context, id in
 type openAIWSSilentRetryAccountRepoStub struct {
 	service.AccountRepository
 	accounts []service.Account
+}
+
+func (s *openAIWSSilentRetryAccountRepoStub) ListByGroup(ctx context.Context, groupID int64) ([]service.Account, error) {
+	accounts := make([]service.Account, 0, len(s.accounts))
+	for _, account := range s.accounts {
+		for _, id := range account.GroupIDs {
+			if id == groupID {
+				accounts = append(accounts, account)
+				break
+			}
+		}
+	}
+	return accounts, nil
 }
 
 func (s *openAIWSSilentRetryAccountRepoStub) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
@@ -1993,46 +2089,57 @@ func (s *openAIWSUsageHandlerUsageLogRepoStub) Create(ctx context.Context, log *
 
 func TestOpenAIResponsesWebSocket_SilentRetrySwitchesAccountBeforeDownstream(t *testing.T) {
 	var failedHits int32
-	failedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	failedUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&failedHits, 1)
+		assert.Equal(t, "/v1/responses", r.URL.Path)
+		assert.Equal(t, "websocket", r.Header.Get("Upgrade"))
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 	}))
-	defer failedUpstream.Close()
 
 	var successHits int32
-	successUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	successUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&successHits, 1)
+		assert.Equal(t, "/v1/responses", r.URL.Path)
 		conn, err := coderws.Accept(w, r, nil)
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 		defer func() { _ = conn.CloseNow() }()
 
 		readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
-		_, _, err = conn.Read(readCtx)
+		messageType, payload, err := conn.Read(readCtx)
 		cancelRead()
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
+		assert.Equal(t, coderws.MessageText, messageType)
+		assert.Equal(t, "response.create", gjson.GetBytes(payload, "type").String())
+		assert.Equal(t, "gpt-5.4", gjson.GetBytes(payload, "model").String())
+		assert.Equal(t, "hello", gjson.GetBytes(payload, "input").String())
 
 		writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
 		err = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_switched","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}}`))
 		cancelWrite()
-		require.NoError(t, err)
-		_ = conn.Close(coderws.StatusNormalClosure, "done")
+		if assert.NoError(t, err) {
+			_ = conn.Close(coderws.StatusNormalClosure, "done")
+		}
 	}))
-	defer successUpstream.Close()
 
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 2)}
-	server := newOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
-		newOpenAIWSSilentRetryAccount(9101, "ws-first-fails", failedUpstream.URL, 0),
-		newOpenAIWSSilentRetryAccount(9102, "ws-second-succeeds", successUpstream.URL, 1),
-	}, usageRepo)
-	defer server.Close()
+	server := newSocketlessOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
+		newOpenAIWSSilentRetryAccount(9101, "ws-first-fails", wsRetryFirstUpstreamURL, 0),
+		newOpenAIWSSilentRetryAccount(9102, "ws-second-succeeds", wsRetrySecondUpstreamURL, 1),
+	}, usageRepo, failedUpstream, successUpstream)
 
-	clientConn := dialOpenAIWSTestClient(t, server.URL)
+	clientConn := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 	defer func() { _ = clientConn.CloseNow() }()
 	writeOpenAIWSTestPayload(t, clientConn, `{"type":"response.create","model":"gpt-5.4","input":"hello","stream":true}`)
 
-	_, event, err := readOpenAIWSTestMessage(t, clientConn)
+	messageType, event, err := readOpenAIWSTestMessage(t, clientConn)
 	require.NoError(t, err)
-	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+	require.Equal(t, coderws.MessageText, messageType)
+	require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String(), "the failed upgrade must not emit a downstream event")
+	require.Equal(t, "resp_switched", gjson.GetBytes(event, "response.id").String())
 	_ = clientConn.Close(coderws.StatusNormalClosure, "done")
 
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&failedHits) == 1 }, time.Second, 10*time.Millisecond)
@@ -2054,30 +2161,36 @@ func TestOpenAIResponsesWebSocket_SilentRetrySwitchesAccountBeforeDownstream(t *
 }
 
 func TestOpenAIImages_5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
+	const firstHost, secondHost = "image-first.invalid", "image-second.invalid"
 	var failedHits int32
-	failedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	failedUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&failedHits, 1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1/images/generations", r.URL.Path)
+		assert.Equal(t, "Bearer sk-first", r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = io.WriteString(w, `{"error":{"message":"synthetic bad gateway"}}`)
 	}))
-	defer failedUpstream.Close()
 
 	var successHits int32
-	successUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	successUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&successHits, 1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1/images/generations", r.URL.Path)
+		assert.Equal(t, "Bearer sk-second", r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Request-Id", "req_second_image_account")
 		_, _ = io.WriteString(w, `{"created":1710000000,"data":[{"b64_json":"aW1hZ2U="}]}`)
 	}))
-	defer successUpstream.Close()
+	upstream := &openAIWSInMemoryHTTPUpstream{client: newOpenAITwoOriginFixtureClient(t, firstHost, secondHost, failedUpstream, successUpstream)}
 
 	accounts := []service.Account{
 		{
 			ID: 9401, Name: "image-first-502", Platform: service.PlatformOpenAI,
 			Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 0,
 			Credentials: map[string]any{
-				"api_key": "sk-first", "base_url": failedUpstream.URL + "/v1",
+				"api_key": "sk-first", "base_url": "http://" + firstHost + "/v1",
 				"model_mapping": map[string]any{"gpt-image-2": "gpt-image-2"},
 			},
 		},
@@ -2085,7 +2198,7 @@ func TestOpenAIImages_5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 			ID: 9402, Name: "image-second-success", Platform: service.PlatformOpenAI,
 			Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: 1,
 			Credentials: map[string]any{
-				"api_key": "sk-second", "base_url": successUpstream.URL + "/v1",
+				"api_key": "sk-second", "base_url": "http://" + secondHost + "/v1",
 				"model_mapping": map[string]any{"gpt-image-2": "gpt-image-2"},
 			},
 		},
@@ -2102,7 +2215,7 @@ func TestOpenAIImages_5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 	gatewaySvc := service.NewOpenAIGatewayService(
 		&openAIWSSilentRetryAccountRepoStub{accounts: accounts}, usageRepo,
 		nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), nil, billingCacheSvc, repository.NewHTTPUpstream(cfg),
+		service.NewBillingService(cfg, nil), nil, billingCacheSvc, upstream,
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 	)
 	cache := &concurrencyCacheMock{
@@ -2261,51 +2374,78 @@ func TestOpenAIImages_OAuth5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 func TestOpenAIResponsesWebSocket_SilentRetrySwitchesOnUpstreamTemporaryClose(t *testing.T) {
 	for _, closeCode := range []coderws.StatusCode{coderws.StatusTryAgainLater, coderws.StatusInternalError} {
 		t.Run(strconv.Itoa(int(closeCode)), func(t *testing.T) {
-			var upstreamHits int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				attempt := atomic.AddInt32(&upstreamHits, 1)
-				conn, err := coderws.Accept(w, r, nil)
-				require.NoError(t, err)
-				defer func() { _ = conn.CloseNow() }()
+			var firstHits, secondHits atomic.Int32
+			newUpstream := func(hits *atomic.Int32, key string, fail bool) *inMemoryHTTPServer {
+				return newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hits.Add(1)
+					assert.Equal(t, http.MethodGet, r.Method)
+					assert.Equal(t, "/v1/responses", r.URL.RequestURI())
+					assert.Equal(t, "Bearer "+key, r.Header.Get("Authorization"))
+					conn, err := coderws.Accept(w, r, nil)
+					if !assert.NoError(t, err) {
+						return
+					}
+					defer func() { _ = conn.CloseNow() }()
 
-				readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
-				_, _, err = conn.Read(readCtx)
-				cancelRead()
-				require.NoError(t, err)
-				if attempt <= 2 {
-					require.NoError(t, conn.Close(closeCode, "no available account"))
-					return
-				}
+					readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
+					messageType, payload, err := conn.Read(readCtx)
+					cancelRead()
+					if !assert.NoError(t, err) {
+						return
+					}
+					assert.Equal(t, coderws.MessageText, messageType)
+					assert.Equal(t, "response.create", gjson.GetBytes(payload, "type").String())
+					assert.Equal(t, "gpt-5.4", gjson.GetBytes(payload, "model").String())
+					assert.Equal(t, "hello", gjson.GetBytes(payload, "input").String())
+					if fail {
+						assert.NoError(t, conn.Close(closeCode, "no available account"))
+						return
+					}
 
-				writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
-				err = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_temporary_close_retry","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}}`))
-				cancelWrite()
-				require.NoError(t, err)
-			}))
-			defer upstream.Close()
+					writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
+					err = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_temporary_close_retry","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}}`))
+					cancelWrite()
+					assert.NoError(t, err)
+				}))
+			}
+			first := newOpenAIWSSilentRetryAccount(9401, "ws-temporary-close-first", wsRetryFirstUpstreamURL, 0)
+			second := newOpenAIWSSilentRetryAccount(9402, "ws-temporary-close-second", wsRetrySecondUpstreamURL, 1)
+			first.Credentials["api_key"] = "fixture-temporary-close-first"
+			second.Credentials["api_key"] = "fixture-temporary-close-second"
+			failedUpstream := newUpstream(&firstHits, first.GetOpenAIApiKey(), true)
+			successUpstream := newUpstream(&secondHits, second.GetOpenAIApiKey(), false)
 
 			usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 2)}
-			server := newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t, []service.Account{
-				newOpenAIWSSilentRetryAccount(9401, "ws-temporary-close-first", upstream.URL, 0),
-				newOpenAIWSSilentRetryAccount(9402, "ws-temporary-close-second", upstream.URL, 1),
-			}, usageRepo, false)
-			defer server.Close()
+			upstreamClient := newOpenAITwoOriginFixtureClient(t, wsRetryFirstHost, wsRetrySecondHost, failedUpstream, successUpstream)
+			// Keep the legacy ctx_pool ingress: the V2 mode router would choose passthrough for these accounts.
+			router := newOpenAIWSSilentRetryHandlerTestRouter(t, []service.Account{first, second}, usageRepo, false, upstreamClient)
+			server := newInMemoryHTTPServerHandle(t, router)
 
-			clientConn := dialOpenAIWSTestClient(t, server.URL)
+			clientConn := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 			defer func() { _ = clientConn.CloseNow() }()
 			writeOpenAIWSTestPayload(t, clientConn, `{"type":"response.create","model":"gpt-5.4","input":"hello","stream":true}`)
 
-			_, event, err := readOpenAIWSTestMessage(t, clientConn)
+			messageType, event, err := readOpenAIWSTestMessage(t, clientConn)
 			require.NoError(t, err)
+			require.Equal(t, coderws.MessageText, messageType)
+			require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String(), "the failed attempts must not emit a downstream event")
 			require.Equal(t, "resp_temporary_close_retry", gjson.GetBytes(event, "response.id").String())
 			_ = clientConn.Close(coderws.StatusNormalClosure, "done")
 
-			require.Eventually(t, func() bool { return atomic.LoadInt32(&upstreamHits) == 3 }, time.Second, 10*time.Millisecond)
+			require.Equal(t, int32(2), firstHits.Load(), "ctx_pool should retry the first account once")
+			require.Equal(t, int32(1), secondHits.Load(), "ctx_pool should then switch to the second account")
 			select {
 			case usageLog := <-usageRepo.created:
-				require.Equal(t, int64(9402), usageLog.AccountID)
+				require.Equal(t, second.ID, usageLog.AccountID)
+				require.Equal(t, 2, usageLog.InputTokens)
+				require.Equal(t, 1, usageLog.OutputTokens)
 			case <-time.After(3 * time.Second):
 				t.Fatal("等待 WebSocket usage log 写入超时")
+			}
+			select {
+			case usageLog := <-usageRepo.created:
+				t.Fatalf("unexpected extra usage log for account %d", usageLog.AccountID)
+			default:
 			}
 		})
 	}
@@ -2313,69 +2453,68 @@ func TestOpenAIResponsesWebSocket_SilentRetrySwitchesOnUpstreamTemporaryClose(t 
 
 func TestOpenAIResponsesWebSocket_SilentRetryDoesNotSwitchWithPreviousResponseID(t *testing.T) {
 	var failedHits int32
-	failedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	failedUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&failedHits, 1)
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 	}))
-	defer failedUpstream.Close()
 
 	var secondHits int32
-	secondUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	secondUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&secondHits, 1)
 		http.Error(w, "should not be selected", http.StatusInternalServerError)
 	}))
-	defer secondUpstream.Close()
 
-	server := newOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
-		newOpenAIWSSilentRetryAccount(9201, "ws-prev-first-fails", failedUpstream.URL, 0),
-		newOpenAIWSSilentRetryAccount(9202, "ws-prev-second-blocked", secondUpstream.URL, 1),
-	}, &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)})
-	defer server.Close()
+	server := newSocketlessOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
+		newOpenAIWSSilentRetryAccount(9201, "ws-prev-first-fails", wsRetryFirstUpstreamURL, 0),
+		newOpenAIWSSilentRetryAccount(9202, "ws-prev-second-blocked", wsRetrySecondUpstreamURL, 1),
+	}, &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)}, failedUpstream, secondUpstream)
 
-	clientConn := dialOpenAIWSTestClient(t, server.URL)
+	clientConn := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 	defer func() { _ = clientConn.CloseNow() }()
 	writeOpenAIWSTestPayload(t, clientConn, `{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_existing","input":"hello","stream":true}`)
 
 	_, _, err := readOpenAIWSTestMessage(t, clientConn)
 	require.Error(t, err)
+	require.NotErrorIs(t, err, context.DeadlineExceeded, "the gateway must close the connection")
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&failedHits) == 1 }, time.Second, 10*time.Millisecond)
 	require.Equal(t, int32(0), atomic.LoadInt32(&secondHits))
 }
 
 func TestOpenAIResponsesWebSocket_SilentRetryDoesNotSwitchAfterDownstreamWrite(t *testing.T) {
 	var firstHits int32
-	firstUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	firstUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&firstHits, 1)
 		conn, err := coderws.Accept(w, r, nil)
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 		defer func() { _ = conn.CloseNow() }()
 
 		readCtx, cancelRead := context.WithTimeout(r.Context(), 3*time.Second)
 		_, _, err = conn.Read(readCtx)
 		cancelRead()
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 
 		writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
 		err = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.created","response":{"id":"resp_partial","model":"gpt-5.4"}}`))
 		cancelWrite()
-		require.NoError(t, err)
+		assert.NoError(t, err)
 	}))
-	defer firstUpstream.Close()
 
 	var secondHits int32
-	secondUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	secondUpstream := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&secondHits, 1)
 		http.Error(w, "should not be selected", http.StatusInternalServerError)
 	}))
-	defer secondUpstream.Close()
 
-	server := newOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
-		newOpenAIWSSilentRetryAccount(9301, "ws-partial-first", firstUpstream.URL, 0),
-		newOpenAIWSSilentRetryAccount(9302, "ws-partial-second-blocked", secondUpstream.URL, 1),
-	}, &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)})
-	defer server.Close()
+	server := newSocketlessOpenAIWSSilentRetryHandlerTestServer(t, []service.Account{
+		newOpenAIWSSilentRetryAccount(9301, "ws-partial-first", wsRetryFirstUpstreamURL, 0),
+		newOpenAIWSSilentRetryAccount(9302, "ws-partial-second-blocked", wsRetrySecondUpstreamURL, 1),
+	}, &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)}, firstUpstream, secondUpstream)
 
-	clientConn := dialOpenAIWSTestClient(t, server.URL)
+	clientConn := dialOpenAIWSTestClientWithHTTP(t, server.URL, server.Client)
 	defer func() { _ = clientConn.CloseNow() }()
 	writeOpenAIWSTestPayload(t, clientConn, `{"type":"response.create","model":"gpt-5.4","input":"hello","stream":true}`)
 
@@ -2385,6 +2524,7 @@ func TestOpenAIResponsesWebSocket_SilentRetryDoesNotSwitchAfterDownstreamWrite(t
 
 	_, _, err = readOpenAIWSTestMessage(t, clientConn)
 	require.Error(t, err)
+	require.NotErrorIs(t, err, context.DeadlineExceeded, "the gateway must close the connection after partial output")
 	require.Eventually(t, func() bool { return atomic.LoadInt32(&firstHits) == 1 }, time.Second, 10*time.Millisecond)
 	require.Equal(t, int32(0), atomic.LoadInt32(&secondHits))
 }
@@ -2416,7 +2556,54 @@ func newOpenAIWSSilentRetryHandlerTestServer(t *testing.T, accounts []service.Ac
 
 func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, modeRouterV2Enabled bool) *httptest.Server {
 	t.Helper()
+	return httptest.NewServer(newOpenAIWSSilentRetryHandlerTestRouter(t, accounts, usageRepo, modeRouterV2Enabled, nil))
+}
+
+const (
+	wsRetryFirstHost         = "ws-retry-first.invalid"
+	wsRetrySecondHost        = "ws-retry-second.invalid"
+	wsRetryFirstUpstreamURL  = "http://" + wsRetryFirstHost
+	wsRetrySecondUpstreamURL = "http://" + wsRetrySecondHost
+)
+
+func newSocketlessOpenAIWSSilentRetryHandlerTestServer(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, first, second *inMemoryHTTPServer) *inMemoryHTTPServer {
+	t.Helper()
+	client := newOpenAITwoOriginFixtureClient(t, wsRetryFirstHost, wsRetrySecondHost, first, second)
+	router := newOpenAIWSSilentRetryHandlerTestRouter(t, accounts, usageRepo, true, client)
+	return newInMemoryHTTPServerHandle(t, router)
+}
+
+func newOpenAITwoOriginFixtureClient(t *testing.T, firstHost, secondHost string, first, second *inMemoryHTTPServer) *http.Client {
+	t.Helper()
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "tcp" {
+			switch addr {
+			case firstHost + ":80":
+				return first.ln.dial(ctx)
+			case secondHost + ":80":
+				return second.ln.dial(ctx)
+			}
+		}
+		t.Errorf("unexpected upstream fixture dial: %s %s", network, addr)
+		return nil, errInMemoryForbiddenAddr
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	return &http.Client{Transport: transport}
+}
+
+func newOpenAIWSSilentRetryHandlerTestRouter(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, modeRouterV2Enabled bool, wsHTTPClient *http.Client) *gin.Engine {
+	t.Helper()
+	cache := &concurrencyCacheMock{
+		acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+		acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+	}
+	return newOpenAIWSSilentRetryRouterWithConcurrency(t, accounts, usageRepo, modeRouterV2Enabled, wsHTTPClient, cache)
+}
+
+func newOpenAIWSSilentRetryRouterWithConcurrency(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, modeRouterV2Enabled bool, wsHTTPClient *http.Client, cache service.ConcurrencyCache) *gin.Engine {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
+	concurrency := service.NewConcurrencyService(cache)
 
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
@@ -2432,7 +2619,7 @@ func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accou
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gatewaySvc := service.NewOpenAIGatewayService(
+	gatewaySvc := service.NewOpenAIGatewayServiceWithWSHTTPClient(
 		&openAIWSSilentRetryAccountRepoStub{accounts: accounts},
 		usageRepo,
 		nil,
@@ -2442,7 +2629,7 @@ func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accou
 		nil,
 		cfg,
 		nil,
-		nil,
+		concurrency,
 		service.NewBillingService(cfg, nil),
 		nil,
 		billingCacheSvc,
@@ -2455,20 +2642,14 @@ func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accou
 		nil,
 		nil,
 		nil,
+		wsHTTPClient,
 	)
-	cache := &concurrencyCacheMock{
-		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
-			return true, nil
-		},
-		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
-			return true, nil
-		},
-	}
+	t.Cleanup(billingCacheSvc.Stop)
 	h := &OpenAIGatewayHandler{
 		gatewayService:      gatewaySvc,
 		billingCacheService: billingCacheSvc,
 		apiKeyService:       &service.APIKeyService{},
-		concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
+		concurrencyHelper:   NewConcurrencyHelper(concurrency, SSEPingFormatNone, time.Second),
 	}
 
 	groupID := int64(4301)
@@ -2484,16 +2665,21 @@ func newOpenAIWSSilentRetryHandlerTestServerWithModeRouterV2(t *testing.T, accou
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	return httptest.NewServer(router)
+	return router
 }
 
 func dialOpenAIWSTestClient(t *testing.T, serverURL string) *coderws.Conn {
+	t.Helper()
+	return dialOpenAIWSTestClientWithHTTP(t, serverURL, nil)
+}
+
+func dialOpenAIWSTestClientWithHTTP(t *testing.T, serverURL string, client *http.Client) *coderws.Conn {
 	t.Helper()
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
 	clientConn, _, err := coderws.Dial(
 		dialCtx,
 		"ws"+strings.TrimPrefix(serverURL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{CompressionMode: coderws.CompressionContextTakeover},
+		&coderws.DialOptions{HTTPClient: client, CompressionMode: coderws.CompressionContextTakeover},
 	)
 	cancelDial()
 	require.NoError(t, err)
@@ -2541,7 +2727,8 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 	gin.SetMode(gin.TestMode)
 
 	var upstreamHits int32
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamFollowup := make(chan bool, 1)
+	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&upstreamHits, 1)
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
 		if err != nil {
@@ -2561,10 +2748,10 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 		))
 		cancelWrite()
 		readCtx, cancelRead = context.WithTimeout(r.Context(), 600*time.Millisecond)
-		_, _, _ = conn.Read(readCtx)
+		_, _, followupErr := conn.Read(readCtx)
 		cancelRead()
+		upstreamFollowup <- followupErr == nil
 	}))
-	defer upstreamServer.Close()
 
 	groupID := int64(4201)
 	account := service.Account{
@@ -2620,7 +2807,7 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 	}
 
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gatewaySvc := service.NewOpenAIGatewayService(
+	gatewaySvc := service.NewOpenAIGatewayServiceWithWSHTTPClient(
 		&openAIWSUsageHandlerAccountRepoStub{account: account},
 		&openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 2)},
 		nil,
@@ -2643,6 +2830,7 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 		nil,
 		nil,
 		nil,
+		upstreamServer.Client,
 	)
 	cache := &concurrencyCacheMock{
 		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
@@ -2674,8 +2862,7 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	handlerServer := httptest.NewServer(router)
-	defer handlerServer.Close()
+	handlerServer := newInMemoryHTTPServerHandle(t, router)
 
 	headers := http.Header{}
 	if tc.userAgent != nil {
@@ -2688,7 +2875,7 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 	clientConn, _, err := coderws.Dial(
 		dialCtx,
 		"ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{HTTPHeader: headers, CompressionMode: coderws.CompressionContextTakeover},
+		&coderws.DialOptions{HTTPHeader: headers, HTTPClient: handlerServer.Client, CompressionMode: coderws.CompressionContextTakeover},
 	)
 	cancelDial()
 	require.NoError(t, err)
@@ -2720,12 +2907,18 @@ func runOpenAIResponsesWebSocketFollowupUnsupportedImageCase(t *testing.T, tc op
 		}
 	}
 
-	require.Eventually(t, func() bool { return atomic.LoadInt32(&upstreamHits) == 1 }, time.Second, 10*time.Millisecond)
+	var upstreamReceivedFollowup bool
+	select {
+	case upstreamReceivedFollowup = <-upstreamFollowup:
+	case <-time.After(time.Second):
+		t.Fatal("upstream fixture did not finish its second read")
+	}
 	return openAIResponsesWSFollowupUnsupportedImageResult{
-		event:        event,
-		readErr:      err,
-		closeErr:     closeErrPtr,
-		upstreamHits: atomic.LoadInt32(&upstreamHits),
+		event:                    event,
+		readErr:                  err,
+		closeErr:                 closeErrPtr,
+		upstreamHits:             atomic.LoadInt32(&upstreamHits),
+		upstreamReceivedFollowup: upstreamReceivedFollowup,
 	}
 }
 
@@ -2734,11 +2927,10 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 	gin.SetMode(gin.TestMode)
 
 	var upstreamHits int32
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&upstreamHits, 1)
 		http.Error(w, "ws image generation should not reach upstream", http.StatusInternalServerError)
 	}))
-	defer upstreamServer.Close()
 
 	groupID := int64(4201)
 	account := service.Account{
@@ -2794,7 +2986,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 	}
 
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gatewaySvc := service.NewOpenAIGatewayService(
+	gatewaySvc := service.NewOpenAIGatewayServiceWithWSHTTPClient(
 		&openAIWSUsageHandlerAccountRepoStub{account: account},
 		&openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)},
 		nil,
@@ -2808,7 +3000,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 		service.NewBillingService(cfg, nil),
 		nil,
 		billingCacheSvc,
-		nil,
+		&openAIWSInMemoryHTTPUpstream{client: upstreamServer.Client},
 		&service.DeferredService{},
 		nil,
 		nil,
@@ -2817,6 +3009,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 		nil,
 		nil,
 		nil,
+		upstreamServer.Client,
 	)
 
 	cache := &concurrencyCacheMock{
@@ -2849,8 +3042,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	handlerServer := httptest.NewServer(router)
-	defer handlerServer.Close()
+	handlerServer := newInMemoryHTTPServerHandle(t, router)
 
 	headers := http.Header{}
 	if tc.userAgent != nil {
@@ -2860,7 +3052,7 @@ func runOpenAIResponsesWebSocketUnsupportedImageCase(t *testing.T, tc openAIResp
 	clientConn, _, err := coderws.Dial(
 		dialCtx,
 		"ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{HTTPHeader: headers, CompressionMode: coderws.CompressionContextTakeover},
+		&coderws.DialOptions{HTTPHeader: headers, HTTPClient: handlerServer.Client, CompressionMode: coderws.CompressionContextTakeover},
 	)
 	cancelDial()
 	require.NoError(t, err)
@@ -2902,7 +3094,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	upstreamErrCh := make(chan error, 1)
 	var upstreamHTTPHits int32
 	var upstreamWSHits int32
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := newInMemoryHTTPServerHandle(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isOpenAIWSUpgradeRequest(r) {
 			atomic.AddInt32(&upstreamHTTPHits, 1)
 			payload, readErr := io.ReadAll(r.Body)
@@ -3071,7 +3263,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	}
 
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gatewaySvc := service.NewOpenAIGatewayService(
+	gatewaySvc := service.NewOpenAIGatewayServiceWithWSHTTPClient(
 		accountRepo,
 		usageRepo,
 		nil,
@@ -3085,7 +3277,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		service.NewBillingService(cfg, nil),
 		nil,
 		billingCacheSvc,
-		repository.NewHTTPUpstream(cfg),
+		&openAIWSInMemoryHTTPUpstream{client: upstreamServer.Client},
 		&service.DeferredService{},
 		nil,
 		nil,
@@ -3094,6 +3286,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		nil,
 		nil, // userPlatformQuotaRepo
 		nil, // idempotencyRepo
+		upstreamServer.Client,
 	)
 
 	cache := &concurrencyCacheMock{
@@ -3130,7 +3323,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
-	handlerServer := httptest.NewServer(router)
+	handlerServer := newInMemoryHTTPServerHandle(t, router)
 	defer handlerServer.Close()
 
 	headers := http.Header{}
@@ -3141,7 +3334,7 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	clientConn, _, err := coderws.Dial(
 		dialCtx,
 		"ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{HTTPHeader: headers, CompressionMode: coderws.CompressionContextTakeover},
+		&coderws.DialOptions{HTTPHeader: headers, HTTPClient: handlerServer.Client, CompressionMode: coderws.CompressionContextTakeover},
 	)
 	cancelDial()
 	require.NoError(t, err)
@@ -3252,6 +3445,20 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		upstreamHTTPHits:      atomic.LoadInt32(&upstreamHTTPHits),
 		upstreamWSHits:        atomic.LoadInt32(&upstreamWSHits),
 	}
+}
+
+// openAIWSInMemoryHTTPUpstream sends upstream HTTP requests through a per-instance
+// in-memory client (net.Pipe), so no TCP socket or http.DefaultTransport is used.
+type openAIWSInMemoryHTTPUpstream struct {
+	client *http.Client
+}
+
+func (u *openAIWSInMemoryHTTPUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.client.Do(req)
+}
+
+func (u *openAIWSInMemoryHTTPUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.client.Do(req)
 }
 
 func testStringPtr(v string) *string {

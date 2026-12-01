@@ -280,6 +280,34 @@ func TestGetRequestCredentialMapsPermanentGrokOAuthFailureAndRedactsSecrets(t *t
 	require.NotContains(t, events[0].Message, "leaked-refresh")
 }
 
+type grokCancelOnCredentialReadCache struct {
+	grokTokenCacheForProviderTest
+	cancel context.CancelFunc
+}
+
+func (c *grokCancelOnCredentialReadCache) GetAccessToken(context.Context, string) (string, error) {
+	c.cancel()
+	return c.token, nil
+}
+
+func TestGetRequestCredentialDoesNotUseTokenReturnedAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	account := expiredGrokOAuthAccountForCredentialTest(42)
+	account.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+	cache := &grokCancelOnCredentialReadCache{cancel: cancel}
+	cache.token = account.GetGrokAccessToken()
+	require.NotEmpty(t, cache.token)
+	svc := &OpenAIGatewayService{grokTokenProvider: NewGrokTokenProvider(nil, cache)}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+
+	token, _, err := svc.GetRequestCredential(ctx, c, account)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, token)
+	_, logged := c.Get(OpsUpstreamErrorsKey)
+	require.False(t, logged)
+}
+
 func TestGetRequestCredentialPermanentMappingsPersistAndInvalidate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {
@@ -1116,8 +1144,8 @@ func TestGetRequestCredentialLockHeldTimeoutDoesNotQuarantineAccount(t *testing.
 				require.Zero(t, countingRepo.setErrorCalls)
 				require.Zero(t, countingRepo.setTempUnschedCalls)
 			case *grokCredentialRereadFailureRepo:
-				require.Zero(t, countingRepo.tokenRefreshAccountRepo.setErrorCalls)
-				require.Zero(t, countingRepo.tokenRefreshAccountRepo.setTempUnschedCalls)
+				require.Zero(t, countingRepo.setErrorCalls)
+				require.Zero(t, countingRepo.setTempUnschedCalls)
 			}
 			require.Empty(t, cache.deletedKeys)
 			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))

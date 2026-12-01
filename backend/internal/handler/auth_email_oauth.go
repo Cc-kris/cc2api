@@ -136,12 +136,12 @@ func (h *AuthHandler) emailOAuthCallback(c *gin.Context, provider string) {
 		redirectTo = emailOAuthDefaultRedirect
 	}
 
-	tokenResp, err := exchangeEmailOAuthCode(c.Request.Context(), cfg, code)
+	tokenResp, err := h.exchangeEmailOAuthCode(c.Request.Context(), cfg, code)
 	if err != nil {
 		redirectOAuthError(c, frontendCallback, "token_exchange_failed", "failed to exchange oauth code", singleLine(err.Error()))
 		return
 	}
-	profile, err := fetchEmailOAuthProfile(c.Request.Context(), provider, cfg, tokenResp)
+	profile, err := h.fetchEmailOAuthProfile(c.Request.Context(), provider, cfg, tokenResp)
 	if err != nil {
 		redirectOAuthError(c, frontendCallback, "userinfo_failed", "failed to fetch verified email", singleLine(err.Error()))
 		return
@@ -456,8 +456,16 @@ func buildEmailOAuthAuthorizeURL(cfg config.EmailOAuthProviderConfig, state stri
 	return u.String(), nil
 }
 
-func exchangeEmailOAuthCode(ctx context.Context, cfg config.EmailOAuthProviderConfig, code string) (*emailOAuthTokenResponse, error) {
-	resp, err := req.C().
+func (h *AuthHandler) newEmailOAuthClient() *req.Client {
+	client := req.C()
+	if h.emailOAuthTransport != nil {
+		client.GetClient().Transport = h.emailOAuthTransport
+	}
+	return client
+}
+
+func (h *AuthHandler) exchangeEmailOAuthCode(ctx context.Context, cfg config.EmailOAuthProviderConfig, code string) (*emailOAuthTokenResponse, error) {
+	resp, err := h.newEmailOAuthClient().
 		R().
 		SetContext(ctx).
 		SetHeader("Accept", "application/json").
@@ -485,8 +493,8 @@ func exchangeEmailOAuthCode(ctx context.Context, cfg config.EmailOAuthProviderCo
 	return &tokenResp, nil
 }
 
-func fetchEmailOAuthProfile(ctx context.Context, provider string, cfg config.EmailOAuthProviderConfig, token *emailOAuthTokenResponse) (*emailOAuthProfile, error) {
-	resp, err := req.C().
+func (h *AuthHandler) fetchEmailOAuthProfile(ctx context.Context, provider string, cfg config.EmailOAuthProviderConfig, token *emailOAuthTokenResponse) (*emailOAuthProfile, error) {
+	resp, err := h.newEmailOAuthClient().
 		R().
 		SetContext(ctx).
 		SetBearerAuthToken(token.AccessToken).
@@ -500,7 +508,7 @@ func fetchEmailOAuthProfile(ctx context.Context, provider string, cfg config.Ema
 	}
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "github":
-		return parseGitHubOAuthProfile(ctx, cfg, token, resp.String())
+		return h.parseGitHubOAuthProfile(ctx, cfg, token, resp.String())
 	case "google":
 		return parseGoogleOAuthProfile(resp.String())
 	default:
@@ -508,7 +516,7 @@ func fetchEmailOAuthProfile(ctx context.Context, provider string, cfg config.Ema
 	}
 }
 
-func parseGitHubOAuthProfile(ctx context.Context, cfg config.EmailOAuthProviderConfig, token *emailOAuthTokenResponse, body string) (*emailOAuthProfile, error) {
+func (h *AuthHandler) parseGitHubOAuthProfile(ctx context.Context, cfg config.EmailOAuthProviderConfig, token *emailOAuthTokenResponse, body string) (*emailOAuthProfile, error) {
 	subject := strings.TrimSpace(gjson.Get(body, "id").String())
 	if subject == "" {
 		return nil, errors.New("github user id is missing")
@@ -518,7 +526,7 @@ func parseGitHubOAuthProfile(ctx context.Context, cfg config.EmailOAuthProviderC
 	if emailsURL == "" {
 		return nil, errors.New("github verified email is missing")
 	}
-	verifiedEmail, err := fetchGitHubPrimaryVerifiedEmail(ctx, emailsURL, token.AccessToken)
+	verifiedEmail, err := h.fetchGitHubPrimaryVerifiedEmail(ctx, emailsURL, token.AccessToken)
 	if err != nil {
 		return nil, err
 	}
@@ -541,8 +549,8 @@ func parseGitHubOAuthProfile(ctx context.Context, cfg config.EmailOAuthProviderC
 	}, nil
 }
 
-func fetchGitHubPrimaryVerifiedEmail(ctx context.Context, emailsURL string, accessToken string) (string, error) {
-	resp, err := req.C().
+func (h *AuthHandler) fetchGitHubPrimaryVerifiedEmail(ctx context.Context, emailsURL string, accessToken string) (string, error) {
+	resp, err := h.newEmailOAuthClient().
 		R().
 		SetContext(ctx).
 		SetBearerAuthToken(accessToken).

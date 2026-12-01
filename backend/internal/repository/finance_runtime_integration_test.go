@@ -37,6 +37,7 @@ INSERT INTO usage_finance_records(
 		usageID, userID, accountID, createdAt, revenue, cost, status)
 	require.NoError(t, err)
 	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM finance_ledger_retries WHERE usage_log_id=$1`, usageID)
 		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM usage_finance_cost_segments WHERE usage_finance_record_id IN (SELECT id FROM usage_finance_records WHERE usage_log_id=$1)`, usageID)
 		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM usage_finance_records WHERE usage_log_id=$1`, usageID)
 		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM usage_logs WHERE id=$1`, usageID)
@@ -543,6 +544,12 @@ func TestSubscriptionRevenueRecognitionDateLockSerializesInstances(t *testing.T)
 
 func TestFinanceRetryQueueReplaysUsageBehindCursor(t *testing.T) {
 	ctx := context.Background()
+	// Clean up any residual data from previous tests that might have failed to clean up properly.
+	// This handles cross-test data leaks by explicitly deleting in dependency order.
+	_, _ = integrationDB.ExecContext(ctx, `DELETE FROM finance_ledger_retries WHERE status IN ('pending', 'failed')`)
+	_, _ = integrationDB.ExecContext(ctx, `DELETE FROM usage_upstream_attempts WHERE request_id LIKE 'generated:%'`)
+	_, _ = integrationDB.ExecContext(ctx, `DELETE FROM usage_logs WHERE request_id LIKE 'generated:%'`)
+
 	createdAt := time.Date(2026, 7, 20, 3, 0, 0, 0, time.UTC)
 	usageID := insertFinanceFixture(t, "missing_price", "1", nil, createdAt)
 	_, err := integrationDB.ExecContext(ctx, `DELETE FROM usage_finance_records WHERE usage_log_id=$1`, usageID)

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -27,6 +28,13 @@ type AuthHandler struct {
 	redeemService        *service.RedeemService
 	totpService          *service.TotpService
 	userAttributeService *service.UserAttributeService
+
+	// nil keeps the normal LinuxDo OAuth client transport.
+	linuxDoOAuthTransport http.RoundTripper
+	// nil keeps the normal email OAuth client transport.
+	emailOAuthTransport http.RoundTripper
+	// nil keeps the normal WeChat OAuth client transport.
+	wechatOAuthTransport http.RoundTripper
 
 	dingTalkClientInstance *DingTalkClient
 	dingTalkClientMu       sync.Mutex

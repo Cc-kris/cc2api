@@ -657,14 +657,34 @@ func init() {
 			return nil
 		}
 	}()
+	// channelmonitorDescMode is the schema descriptor for mode field.
+	channelmonitorDescMode := channelmonitorFields[2].Descriptor()
+	// channelmonitor.DefaultMode holds the default value on creation for the mode field.
+	channelmonitor.DefaultMode = channelmonitorDescMode.Default.(string)
+	// channelmonitor.ModeValidator is a validator for the "mode" field. It is called by the builders before save.
+	channelmonitor.ModeValidator = func() func(string) error {
+		validators := channelmonitorDescMode.Validators
+		fns := [...]func(string) error{
+			validators[0].(func(string) error),
+			validators[1].(func(string) error),
+		}
+		return func(mode string) error {
+			for _, fn := range fns {
+				if err := fn(mode); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}()
 	// channelmonitorDescAPIMode is the schema descriptor for api_mode field.
-	channelmonitorDescAPIMode := channelmonitorFields[2].Descriptor()
+	channelmonitorDescAPIMode := channelmonitorFields[3].Descriptor()
 	// channelmonitor.DefaultAPIMode holds the default value on creation for the api_mode field.
 	channelmonitor.DefaultAPIMode = channelmonitorDescAPIMode.Default.(string)
 	// channelmonitor.APIModeValidator is a validator for the "api_mode" field. It is called by the builders before save.
 	channelmonitor.APIModeValidator = channelmonitorDescAPIMode.Validators[0].(func(string) error)
 	// channelmonitorDescEndpoint is the schema descriptor for endpoint field.
-	channelmonitorDescEndpoint := channelmonitorFields[3].Descriptor()
+	channelmonitorDescEndpoint := channelmonitorFields[4].Descriptor()
 	// channelmonitor.EndpointValidator is a validator for the "endpoint" field. It is called by the builders before save.
 	channelmonitor.EndpointValidator = func() func(string) error {
 		validators := channelmonitorDescEndpoint.Validators
@@ -682,11 +702,11 @@ func init() {
 		}
 	}()
 	// channelmonitorDescAPIKeyEncrypted is the schema descriptor for api_key_encrypted field.
-	channelmonitorDescAPIKeyEncrypted := channelmonitorFields[4].Descriptor()
+	channelmonitorDescAPIKeyEncrypted := channelmonitorFields[5].Descriptor()
 	// channelmonitor.APIKeyEncryptedValidator is a validator for the "api_key_encrypted" field. It is called by the builders before save.
 	channelmonitor.APIKeyEncryptedValidator = channelmonitorDescAPIKeyEncrypted.Validators[0].(func(string) error)
 	// channelmonitorDescPrimaryModel is the schema descriptor for primary_model field.
-	channelmonitorDescPrimaryModel := channelmonitorFields[5].Descriptor()
+	channelmonitorDescPrimaryModel := channelmonitorFields[6].Descriptor()
 	// channelmonitor.PrimaryModelValidator is a validator for the "primary_model" field. It is called by the builders before save.
 	channelmonitor.PrimaryModelValidator = func() func(string) error {
 		validators := channelmonitorDescPrimaryModel.Validators
@@ -704,29 +724,29 @@ func init() {
 		}
 	}()
 	// channelmonitorDescExtraModels is the schema descriptor for extra_models field.
-	channelmonitorDescExtraModels := channelmonitorFields[6].Descriptor()
+	channelmonitorDescExtraModels := channelmonitorFields[7].Descriptor()
 	// channelmonitor.DefaultExtraModels holds the default value on creation for the extra_models field.
 	channelmonitor.DefaultExtraModels = channelmonitorDescExtraModels.Default.([]string)
 	// channelmonitorDescGroupName is the schema descriptor for group_name field.
-	channelmonitorDescGroupName := channelmonitorFields[7].Descriptor()
+	channelmonitorDescGroupName := channelmonitorFields[8].Descriptor()
 	// channelmonitor.DefaultGroupName holds the default value on creation for the group_name field.
 	channelmonitor.DefaultGroupName = channelmonitorDescGroupName.Default.(string)
 	// channelmonitor.GroupNameValidator is a validator for the "group_name" field. It is called by the builders before save.
 	channelmonitor.GroupNameValidator = channelmonitorDescGroupName.Validators[0].(func(string) error)
 	// channelmonitorDescEnabled is the schema descriptor for enabled field.
-	channelmonitorDescEnabled := channelmonitorFields[8].Descriptor()
+	channelmonitorDescEnabled := channelmonitorFields[9].Descriptor()
 	// channelmonitor.DefaultEnabled holds the default value on creation for the enabled field.
 	channelmonitor.DefaultEnabled = channelmonitorDescEnabled.Default.(bool)
 	// channelmonitorDescIntervalSeconds is the schema descriptor for interval_seconds field.
-	channelmonitorDescIntervalSeconds := channelmonitorFields[9].Descriptor()
+	channelmonitorDescIntervalSeconds := channelmonitorFields[10].Descriptor()
 	// channelmonitor.IntervalSecondsValidator is a validator for the "interval_seconds" field. It is called by the builders before save.
 	channelmonitor.IntervalSecondsValidator = channelmonitorDescIntervalSeconds.Validators[0].(func(int) error)
 	// channelmonitorDescExtraHeaders is the schema descriptor for extra_headers field.
-	channelmonitorDescExtraHeaders := channelmonitorFields[13].Descriptor()
+	channelmonitorDescExtraHeaders := channelmonitorFields[15].Descriptor()
 	// channelmonitor.DefaultExtraHeaders holds the default value on creation for the extra_headers field.
 	channelmonitor.DefaultExtraHeaders = channelmonitorDescExtraHeaders.Default.(map[string]string)
 	// channelmonitorDescBodyOverrideMode is the schema descriptor for body_override_mode field.
-	channelmonitorDescBodyOverrideMode := channelmonitorFields[14].Descriptor()
+	channelmonitorDescBodyOverrideMode := channelmonitorFields[16].Descriptor()
 	// channelmonitor.DefaultBodyOverrideMode holds the default value on creation for the body_override_mode field.
 	channelmonitor.DefaultBodyOverrideMode = channelmonitorDescBodyOverrideMode.Default.(string)
 	// channelmonitor.BodyOverrideModeValidator is a validator for the "body_override_mode" field. It is called by the builders before save.
@@ -1204,64 +1224,88 @@ func init() {
 	groupDescImageRateIndependent := groupFields[12].Descriptor()
 	// group.DefaultImageRateIndependent holds the default value on creation for the image_rate_independent field.
 	group.DefaultImageRateIndependent = groupDescImageRateIndependent.Default.(bool)
+	// groupDescImageCountBilling is the schema descriptor for image_count_billing field.
+	groupDescImageCountBilling := groupFields[13].Descriptor()
+	// group.DefaultImageCountBilling holds the default value on creation for the image_count_billing field.
+	group.DefaultImageCountBilling = groupDescImageCountBilling.Default.(bool)
 	// groupDescImageRateMultiplier is the schema descriptor for image_rate_multiplier field.
-	groupDescImageRateMultiplier := groupFields[13].Descriptor()
+	groupDescImageRateMultiplier := groupFields[14].Descriptor()
 	// group.DefaultImageRateMultiplier holds the default value on creation for the image_rate_multiplier field.
 	group.DefaultImageRateMultiplier = groupDescImageRateMultiplier.Default.(float64)
 	// groupDescVideoRateIndependent is the schema descriptor for video_rate_independent field.
-	groupDescVideoRateIndependent := groupFields[17].Descriptor()
+	groupDescVideoRateIndependent := groupFields[18].Descriptor()
 	// group.DefaultVideoRateIndependent holds the default value on creation for the video_rate_independent field.
 	group.DefaultVideoRateIndependent = groupDescVideoRateIndependent.Default.(bool)
 	// groupDescVideoRateMultiplier is the schema descriptor for video_rate_multiplier field.
-	groupDescVideoRateMultiplier := groupFields[18].Descriptor()
+	groupDescVideoRateMultiplier := groupFields[19].Descriptor()
 	// group.DefaultVideoRateMultiplier holds the default value on creation for the video_rate_multiplier field.
 	group.DefaultVideoRateMultiplier = groupDescVideoRateMultiplier.Default.(float64)
+	// groupDescDuplicateOperationID is the schema descriptor for duplicate_operation_id field.
+	groupDescDuplicateOperationID := groupFields[26].Descriptor()
+	// group.DuplicateOperationIDValidator is a validator for the "duplicate_operation_id" field. It is called by the builders before save.
+	group.DuplicateOperationIDValidator = groupDescDuplicateOperationID.Validators[0].(func(string) error)
 	// groupDescClaudeCodeOnly is the schema descriptor for claude_code_only field.
-	groupDescClaudeCodeOnly := groupFields[22].Descriptor()
+	groupDescClaudeCodeOnly := groupFields[27].Descriptor()
 	// group.DefaultClaudeCodeOnly holds the default value on creation for the claude_code_only field.
 	group.DefaultClaudeCodeOnly = groupDescClaudeCodeOnly.Default.(bool)
 	// groupDescModelRoutingEnabled is the schema descriptor for model_routing_enabled field.
-	groupDescModelRoutingEnabled := groupFields[26].Descriptor()
+	groupDescModelRoutingEnabled := groupFields[31].Descriptor()
 	// group.DefaultModelRoutingEnabled holds the default value on creation for the model_routing_enabled field.
 	group.DefaultModelRoutingEnabled = groupDescModelRoutingEnabled.Default.(bool)
 	// groupDescMcpXMLInject is the schema descriptor for mcp_xml_inject field.
-	groupDescMcpXMLInject := groupFields[27].Descriptor()
+	groupDescMcpXMLInject := groupFields[32].Descriptor()
 	// group.DefaultMcpXMLInject holds the default value on creation for the mcp_xml_inject field.
 	group.DefaultMcpXMLInject = groupDescMcpXMLInject.Default.(bool)
 	// groupDescSupportedModelScopes is the schema descriptor for supported_model_scopes field.
-	groupDescSupportedModelScopes := groupFields[28].Descriptor()
+	groupDescSupportedModelScopes := groupFields[33].Descriptor()
 	// group.DefaultSupportedModelScopes holds the default value on creation for the supported_model_scopes field.
 	group.DefaultSupportedModelScopes = groupDescSupportedModelScopes.Default.([]string)
 	// groupDescSortOrder is the schema descriptor for sort_order field.
-	groupDescSortOrder := groupFields[29].Descriptor()
+	groupDescSortOrder := groupFields[34].Descriptor()
 	// group.DefaultSortOrder holds the default value on creation for the sort_order field.
 	group.DefaultSortOrder = groupDescSortOrder.Default.(int)
 	// groupDescAllowMessagesDispatch is the schema descriptor for allow_messages_dispatch field.
-	groupDescAllowMessagesDispatch := groupFields[30].Descriptor()
+	groupDescAllowMessagesDispatch := groupFields[35].Descriptor()
 	// group.DefaultAllowMessagesDispatch holds the default value on creation for the allow_messages_dispatch field.
 	group.DefaultAllowMessagesDispatch = groupDescAllowMessagesDispatch.Default.(bool)
 	// groupDescRequireOauthOnly is the schema descriptor for require_oauth_only field.
-	groupDescRequireOauthOnly := groupFields[31].Descriptor()
+	groupDescRequireOauthOnly := groupFields[36].Descriptor()
 	// group.DefaultRequireOauthOnly holds the default value on creation for the require_oauth_only field.
 	group.DefaultRequireOauthOnly = groupDescRequireOauthOnly.Default.(bool)
 	// groupDescRequirePrivacySet is the schema descriptor for require_privacy_set field.
-	groupDescRequirePrivacySet := groupFields[32].Descriptor()
+	groupDescRequirePrivacySet := groupFields[37].Descriptor()
 	// group.DefaultRequirePrivacySet holds the default value on creation for the require_privacy_set field.
 	group.DefaultRequirePrivacySet = groupDescRequirePrivacySet.Default.(bool)
 	// groupDescDefaultMappedModel is the schema descriptor for default_mapped_model field.
-	groupDescDefaultMappedModel := groupFields[33].Descriptor()
+	groupDescDefaultMappedModel := groupFields[38].Descriptor()
 	// group.DefaultDefaultMappedModel holds the default value on creation for the default_mapped_model field.
 	group.DefaultDefaultMappedModel = groupDescDefaultMappedModel.Default.(string)
 	// group.DefaultMappedModelValidator is a validator for the "default_mapped_model" field. It is called by the builders before save.
 	group.DefaultMappedModelValidator = groupDescDefaultMappedModel.Validators[0].(func(string) error)
 	// groupDescMessagesDispatchModelConfig is the schema descriptor for messages_dispatch_model_config field.
-	groupDescMessagesDispatchModelConfig := groupFields[34].Descriptor()
+	groupDescMessagesDispatchModelConfig := groupFields[39].Descriptor()
 	// group.DefaultMessagesDispatchModelConfig holds the default value on creation for the messages_dispatch_model_config field.
 	group.DefaultMessagesDispatchModelConfig = groupDescMessagesDispatchModelConfig.Default.(domain.OpenAIMessagesDispatchModelConfig)
+	// groupDescModelsListConfig is the schema descriptor for models_list_config field.
+	groupDescModelsListConfig := groupFields[40].Descriptor()
+	// group.DefaultModelsListConfig holds the default value on creation for the models_list_config field.
+	group.DefaultModelsListConfig = groupDescModelsListConfig.Default.(domain.GroupModelsListConfig)
 	// groupDescRpmLimit is the schema descriptor for rpm_limit field.
-	groupDescRpmLimit := groupFields[35].Descriptor()
+	groupDescRpmLimit := groupFields[41].Descriptor()
 	// group.DefaultRpmLimit holds the default value on creation for the rpm_limit field.
 	group.DefaultRpmLimit = groupDescRpmLimit.Default.(int)
+	// groupDescLongContextPricingEnabled is the schema descriptor for long_context_pricing_enabled field.
+	groupDescLongContextPricingEnabled := groupFields[42].Descriptor()
+	// group.DefaultLongContextPricingEnabled holds the default value on creation for the long_context_pricing_enabled field.
+	group.DefaultLongContextPricingEnabled = groupDescLongContextPricingEnabled.Default.(bool)
+	// groupDescModelPricing is the schema descriptor for model_pricing field.
+	groupDescModelPricing := groupFields[43].Descriptor()
+	// group.DefaultModelPricing holds the default value on creation for the model_pricing field.
+	group.DefaultModelPricing = groupDescModelPricing.Default.(map[string]interface{})
+	// groupDescFailoverOnAnyError is the schema descriptor for failover_on_any_error field.
+	groupDescFailoverOnAnyError := groupFields[44].Descriptor()
+	// group.DefaultFailoverOnAnyError holds the default value on creation for the failover_on_any_error field.
+	group.DefaultFailoverOnAnyError = groupDescFailoverOnAnyError.Default.(bool)
 	idempotencyrecordMixin := schema.IdempotencyRecord{}.Mixin()
 	idempotencyrecordMixinFields0 := idempotencyrecordMixin[0].Fields()
 	_ = idempotencyrecordMixinFields0
@@ -2625,116 +2669,140 @@ func init() {
 	usagelogDescCacheCreation1hTokens := usagelogFields[18].Descriptor()
 	// usagelog.DefaultCacheCreation1hTokens holds the default value on creation for the cache_creation_1h_tokens field.
 	usagelog.DefaultCacheCreation1hTokens = usagelogDescCacheCreation1hTokens.Default.(int)
+	// usagelogDescImageInputTokens is the schema descriptor for image_input_tokens field.
+	usagelogDescImageInputTokens := usagelogFields[19].Descriptor()
+	// usagelog.DefaultImageInputTokens holds the default value on creation for the image_input_tokens field.
+	usagelog.DefaultImageInputTokens = usagelogDescImageInputTokens.Default.(int)
 	// usagelogDescInputCost is the schema descriptor for input_cost field.
-	usagelogDescInputCost := usagelogFields[19].Descriptor()
+	usagelogDescInputCost := usagelogFields[20].Descriptor()
 	// usagelog.DefaultInputCost holds the default value on creation for the input_cost field.
 	usagelog.DefaultInputCost = usagelogDescInputCost.Default.(float64)
 	// usagelogDescOutputCost is the schema descriptor for output_cost field.
-	usagelogDescOutputCost := usagelogFields[20].Descriptor()
+	usagelogDescOutputCost := usagelogFields[21].Descriptor()
 	// usagelog.DefaultOutputCost holds the default value on creation for the output_cost field.
 	usagelog.DefaultOutputCost = usagelogDescOutputCost.Default.(float64)
+	// usagelogDescImageInputCost is the schema descriptor for image_input_cost field.
+	usagelogDescImageInputCost := usagelogFields[22].Descriptor()
+	// usagelog.DefaultImageInputCost holds the default value on creation for the image_input_cost field.
+	usagelog.DefaultImageInputCost = usagelogDescImageInputCost.Default.(float64)
 	// usagelogDescCacheCreationCost is the schema descriptor for cache_creation_cost field.
-	usagelogDescCacheCreationCost := usagelogFields[21].Descriptor()
+	usagelogDescCacheCreationCost := usagelogFields[23].Descriptor()
 	// usagelog.DefaultCacheCreationCost holds the default value on creation for the cache_creation_cost field.
 	usagelog.DefaultCacheCreationCost = usagelogDescCacheCreationCost.Default.(float64)
 	// usagelogDescCacheReadCost is the schema descriptor for cache_read_cost field.
-	usagelogDescCacheReadCost := usagelogFields[22].Descriptor()
+	usagelogDescCacheReadCost := usagelogFields[24].Descriptor()
 	// usagelog.DefaultCacheReadCost holds the default value on creation for the cache_read_cost field.
 	usagelog.DefaultCacheReadCost = usagelogDescCacheReadCost.Default.(float64)
 	// usagelogDescTotalCost is the schema descriptor for total_cost field.
-	usagelogDescTotalCost := usagelogFields[23].Descriptor()
+	usagelogDescTotalCost := usagelogFields[25].Descriptor()
 	// usagelog.DefaultTotalCost holds the default value on creation for the total_cost field.
 	usagelog.DefaultTotalCost = usagelogDescTotalCost.Default.(float64)
 	// usagelogDescActualCost is the schema descriptor for actual_cost field.
-	usagelogDescActualCost := usagelogFields[24].Descriptor()
+	usagelogDescActualCost := usagelogFields[26].Descriptor()
 	// usagelog.DefaultActualCost holds the default value on creation for the actual_cost field.
 	usagelog.DefaultActualCost = usagelogDescActualCost.Default.(float64)
 	// usagelogDescRateMultiplier is the schema descriptor for rate_multiplier field.
-	usagelogDescRateMultiplier := usagelogFields[25].Descriptor()
+	usagelogDescRateMultiplier := usagelogFields[27].Descriptor()
 	// usagelog.DefaultRateMultiplier holds the default value on creation for the rate_multiplier field.
 	usagelog.DefaultRateMultiplier = usagelogDescRateMultiplier.Default.(float64)
 	// usagelogDescUpstreamMultiplierSource is the schema descriptor for upstream_multiplier_source field.
-	usagelogDescUpstreamMultiplierSource := usagelogFields[29].Descriptor()
+	usagelogDescUpstreamMultiplierSource := usagelogFields[31].Descriptor()
 	// usagelog.UpstreamMultiplierSourceValidator is a validator for the "upstream_multiplier_source" field. It is called by the builders before save.
 	usagelog.UpstreamMultiplierSourceValidator = usagelogDescUpstreamMultiplierSource.Validators[0].(func(string) error)
 	// usagelogDescSalesModel is the schema descriptor for sales_model field.
-	usagelogDescSalesModel := usagelogFields[32].Descriptor()
+	usagelogDescSalesModel := usagelogFields[34].Descriptor()
 	// usagelog.SalesModelValidator is a validator for the "sales_model" field. It is called by the builders before save.
 	usagelog.SalesModelValidator = usagelogDescSalesModel.Validators[0].(func(string) error)
 	// usagelogDescSalesPricingEffectiveModel is the schema descriptor for sales_pricing_effective_model field.
-	usagelogDescSalesPricingEffectiveModel := usagelogFields[33].Descriptor()
+	usagelogDescSalesPricingEffectiveModel := usagelogFields[35].Descriptor()
 	// usagelog.SalesPricingEffectiveModelValidator is a validator for the "sales_pricing_effective_model" field. It is called by the builders before save.
 	usagelog.SalesPricingEffectiveModelValidator = usagelogDescSalesPricingEffectiveModel.Validators[0].(func(string) error)
 	// usagelogDescSalesPricingLegacySource is the schema descriptor for sales_pricing_legacy_source field.
-	usagelogDescSalesPricingLegacySource := usagelogFields[34].Descriptor()
+	usagelogDescSalesPricingLegacySource := usagelogFields[36].Descriptor()
 	// usagelog.SalesPricingLegacySourceValidator is a validator for the "sales_pricing_legacy_source" field. It is called by the builders before save.
 	usagelog.SalesPricingLegacySourceValidator = usagelogDescSalesPricingLegacySource.Validators[0].(func(string) error)
 	// usagelogDescSalesPricingVersion is the schema descriptor for sales_pricing_version field.
-	usagelogDescSalesPricingVersion := usagelogFields[35].Descriptor()
+	usagelogDescSalesPricingVersion := usagelogFields[37].Descriptor()
 	// usagelog.SalesPricingVersionValidator is a validator for the "sales_pricing_version" field. It is called by the builders before save.
 	usagelog.SalesPricingVersionValidator = usagelogDescSalesPricingVersion.Validators[0].(func(string) error)
 	// usagelogDescSalesPricingSource is the schema descriptor for sales_pricing_source field.
-	usagelogDescSalesPricingSource := usagelogFields[36].Descriptor()
+	usagelogDescSalesPricingSource := usagelogFields[38].Descriptor()
 	// usagelog.SalesPricingSourceValidator is a validator for the "sales_pricing_source" field. It is called by the builders before save.
 	usagelog.SalesPricingSourceValidator = usagelogDescSalesPricingSource.Validators[0].(func(string) error)
 	// usagelogDescSalesPricingChecksum is the schema descriptor for sales_pricing_checksum field.
-	usagelogDescSalesPricingChecksum := usagelogFields[37].Descriptor()
+	usagelogDescSalesPricingChecksum := usagelogFields[39].Descriptor()
 	// usagelog.SalesPricingChecksumValidator is a validator for the "sales_pricing_checksum" field. It is called by the builders before save.
 	usagelog.SalesPricingChecksumValidator = usagelogDescSalesPricingChecksum.Validators[0].(func(string) error)
 	// usagelogDescBillingType is the schema descriptor for billing_type field.
-	usagelogDescBillingType := usagelogFields[42].Descriptor()
+	usagelogDescBillingType := usagelogFields[44].Descriptor()
 	// usagelog.DefaultBillingType holds the default value on creation for the billing_type field.
 	usagelog.DefaultBillingType = usagelogDescBillingType.Default.(int8)
 	// usagelogDescStream is the schema descriptor for stream field.
-	usagelogDescStream := usagelogFields[43].Descriptor()
+	usagelogDescStream := usagelogFields[45].Descriptor()
 	// usagelog.DefaultStream holds the default value on creation for the stream field.
 	usagelog.DefaultStream = usagelogDescStream.Default.(bool)
 	// usagelogDescUserAgent is the schema descriptor for user_agent field.
-	usagelogDescUserAgent := usagelogFields[46].Descriptor()
+	usagelogDescUserAgent := usagelogFields[48].Descriptor()
 	// usagelog.UserAgentValidator is a validator for the "user_agent" field. It is called by the builders before save.
 	usagelog.UserAgentValidator = usagelogDescUserAgent.Validators[0].(func(string) error)
 	// usagelogDescIPAddress is the schema descriptor for ip_address field.
-	usagelogDescIPAddress := usagelogFields[47].Descriptor()
+	usagelogDescIPAddress := usagelogFields[49].Descriptor()
 	// usagelog.IPAddressValidator is a validator for the "ip_address" field. It is called by the builders before save.
 	usagelog.IPAddressValidator = usagelogDescIPAddress.Validators[0].(func(string) error)
 	// usagelogDescImageCount is the schema descriptor for image_count field.
-	usagelogDescImageCount := usagelogFields[48].Descriptor()
+	usagelogDescImageCount := usagelogFields[50].Descriptor()
 	// usagelog.DefaultImageCount holds the default value on creation for the image_count field.
 	usagelog.DefaultImageCount = usagelogDescImageCount.Default.(int)
 	// usagelogDescImageSize is the schema descriptor for image_size field.
-	usagelogDescImageSize := usagelogFields[49].Descriptor()
+	usagelogDescImageSize := usagelogFields[51].Descriptor()
 	// usagelog.ImageSizeValidator is a validator for the "image_size" field. It is called by the builders before save.
 	usagelog.ImageSizeValidator = usagelogDescImageSize.Validators[0].(func(string) error)
 	// usagelogDescImageInputSize is the schema descriptor for image_input_size field.
-	usagelogDescImageInputSize := usagelogFields[50].Descriptor()
+	usagelogDescImageInputSize := usagelogFields[52].Descriptor()
 	// usagelog.ImageInputSizeValidator is a validator for the "image_input_size" field. It is called by the builders before save.
 	usagelog.ImageInputSizeValidator = usagelogDescImageInputSize.Validators[0].(func(string) error)
 	// usagelogDescImageOutputSize is the schema descriptor for image_output_size field.
-	usagelogDescImageOutputSize := usagelogFields[51].Descriptor()
+	usagelogDescImageOutputSize := usagelogFields[53].Descriptor()
 	// usagelog.ImageOutputSizeValidator is a validator for the "image_output_size" field. It is called by the builders before save.
 	usagelog.ImageOutputSizeValidator = usagelogDescImageOutputSize.Validators[0].(func(string) error)
 	// usagelogDescImageSizeSource is the schema descriptor for image_size_source field.
-	usagelogDescImageSizeSource := usagelogFields[52].Descriptor()
+	usagelogDescImageSizeSource := usagelogFields[54].Descriptor()
 	// usagelog.ImageSizeSourceValidator is a validator for the "image_size_source" field. It is called by the builders before save.
 	usagelog.ImageSizeSourceValidator = usagelogDescImageSizeSource.Validators[0].(func(string) error)
 	// usagelogDescVideoCount is the schema descriptor for video_count field.
-	usagelogDescVideoCount := usagelogFields[55].Descriptor()
+	usagelogDescVideoCount := usagelogFields[57].Descriptor()
 	// usagelog.DefaultVideoCount holds the default value on creation for the video_count field.
 	usagelog.DefaultVideoCount = usagelogDescVideoCount.Default.(int)
 	// usagelogDescVideoResolution is the schema descriptor for video_resolution field.
-	usagelogDescVideoResolution := usagelogFields[56].Descriptor()
+	usagelogDescVideoResolution := usagelogFields[58].Descriptor()
 	// usagelog.VideoResolutionValidator is a validator for the "video_resolution" field. It is called by the builders before save.
 	usagelog.VideoResolutionValidator = usagelogDescVideoResolution.Validators[0].(func(string) error)
 	// usagelogDescVideoTaskID is the schema descriptor for video_task_id field.
-	usagelogDescVideoTaskID := usagelogFields[57].Descriptor()
+	usagelogDescVideoTaskID := usagelogFields[59].Descriptor()
 	// usagelog.VideoTaskIDValidator is a validator for the "video_task_id" field. It is called by the builders before save.
 	usagelog.VideoTaskIDValidator = usagelogDescVideoTaskID.Validators[0].(func(string) error)
 	// usagelogDescCacheTTLOverridden is the schema descriptor for cache_ttl_overridden field.
-	usagelogDescCacheTTLOverridden := usagelogFields[58].Descriptor()
+	usagelogDescCacheTTLOverridden := usagelogFields[60].Descriptor()
 	// usagelog.DefaultCacheTTLOverridden holds the default value on creation for the cache_ttl_overridden field.
 	usagelog.DefaultCacheTTLOverridden = usagelogDescCacheTTLOverridden.Default.(bool)
+	// usagelogDescUpstreamResponseModel is the schema descriptor for upstream_response_model field.
+	usagelogDescUpstreamResponseModel := usagelogFields[61].Descriptor()
+	// usagelog.UpstreamResponseModelValidator is a validator for the "upstream_response_model" field. It is called by the builders before save.
+	usagelog.UpstreamResponseModelValidator = usagelogDescUpstreamResponseModel.Validators[0].(func(string) error)
+	// usagelogDescSessionID is the schema descriptor for session_id field.
+	usagelogDescSessionID := usagelogFields[63].Descriptor()
+	// usagelog.SessionIDValidator is a validator for the "session_id" field. It is called by the builders before save.
+	usagelog.SessionIDValidator = usagelogDescSessionID.Validators[0].(func(string) error)
+	// usagelogDescRequestedReasoningEffort is the schema descriptor for requested_reasoning_effort field.
+	usagelogDescRequestedReasoningEffort := usagelogFields[64].Descriptor()
+	// usagelog.RequestedReasoningEffortValidator is a validator for the "requested_reasoning_effort" field. It is called by the builders before save.
+	usagelog.RequestedReasoningEffortValidator = usagelogDescRequestedReasoningEffort.Validators[0].(func(string) error)
+	// usagelogDescUpstreamRequestID is the schema descriptor for upstream_request_id field.
+	usagelogDescUpstreamRequestID := usagelogFields[65].Descriptor()
+	// usagelog.UpstreamRequestIDValidator is a validator for the "upstream_request_id" field. It is called by the builders before save.
+	usagelog.UpstreamRequestIDValidator = usagelogDescUpstreamRequestID.Validators[0].(func(string) error)
 	// usagelogDescCreatedAt is the schema descriptor for created_at field.
-	usagelogDescCreatedAt := usagelogFields[59].Descriptor()
+	usagelogDescCreatedAt := usagelogFields[66].Descriptor()
 	// usagelog.DefaultCreatedAt holds the default value on creation for the created_at field.
 	usagelog.DefaultCreatedAt = usagelogDescCreatedAt.Default.(func() time.Time)
 	usagerevenueallocationFields := schema.UsageRevenueAllocation{}.Fields()
@@ -2797,62 +2865,68 @@ func init() {
 	usageupstreamattempt.DefaultCacheReadTokens = usageupstreamattemptDescCacheReadTokens.Default.(int64)
 	// usageupstreamattempt.CacheReadTokensValidator is a validator for the "cache_read_tokens" field. It is called by the builders before save.
 	usageupstreamattempt.CacheReadTokensValidator = usageupstreamattemptDescCacheReadTokens.Validators[0].(func(int64) error)
+	// usageupstreamattemptDescCacheCreationTokens is the schema descriptor for cache_creation_tokens field.
+	usageupstreamattemptDescCacheCreationTokens := usageupstreamattemptFields[10].Descriptor()
+	// usageupstreamattempt.DefaultCacheCreationTokens holds the default value on creation for the cache_creation_tokens field.
+	usageupstreamattempt.DefaultCacheCreationTokens = usageupstreamattemptDescCacheCreationTokens.Default.(int64)
+	// usageupstreamattempt.CacheCreationTokensValidator is a validator for the "cache_creation_tokens" field. It is called by the builders before save.
+	usageupstreamattempt.CacheCreationTokensValidator = usageupstreamattemptDescCacheCreationTokens.Validators[0].(func(int64) error)
 	// usageupstreamattemptDescCacheCreation5mTokens is the schema descriptor for cache_creation_5m_tokens field.
-	usageupstreamattemptDescCacheCreation5mTokens := usageupstreamattemptFields[10].Descriptor()
+	usageupstreamattemptDescCacheCreation5mTokens := usageupstreamattemptFields[11].Descriptor()
 	// usageupstreamattempt.DefaultCacheCreation5mTokens holds the default value on creation for the cache_creation_5m_tokens field.
 	usageupstreamattempt.DefaultCacheCreation5mTokens = usageupstreamattemptDescCacheCreation5mTokens.Default.(int64)
 	// usageupstreamattempt.CacheCreation5mTokensValidator is a validator for the "cache_creation_5m_tokens" field. It is called by the builders before save.
 	usageupstreamattempt.CacheCreation5mTokensValidator = usageupstreamattemptDescCacheCreation5mTokens.Validators[0].(func(int64) error)
 	// usageupstreamattemptDescCacheCreation1hTokens is the schema descriptor for cache_creation_1h_tokens field.
-	usageupstreamattemptDescCacheCreation1hTokens := usageupstreamattemptFields[11].Descriptor()
+	usageupstreamattemptDescCacheCreation1hTokens := usageupstreamattemptFields[12].Descriptor()
 	// usageupstreamattempt.DefaultCacheCreation1hTokens holds the default value on creation for the cache_creation_1h_tokens field.
 	usageupstreamattempt.DefaultCacheCreation1hTokens = usageupstreamattemptDescCacheCreation1hTokens.Default.(int64)
 	// usageupstreamattempt.CacheCreation1hTokensValidator is a validator for the "cache_creation_1h_tokens" field. It is called by the builders before save.
 	usageupstreamattempt.CacheCreation1hTokensValidator = usageupstreamattemptDescCacheCreation1hTokens.Validators[0].(func(int64) error)
 	// usageupstreamattemptDescRequestCount is the schema descriptor for request_count field.
-	usageupstreamattemptDescRequestCount := usageupstreamattemptFields[12].Descriptor()
+	usageupstreamattemptDescRequestCount := usageupstreamattemptFields[13].Descriptor()
 	// usageupstreamattempt.DefaultRequestCount holds the default value on creation for the request_count field.
 	usageupstreamattempt.DefaultRequestCount = usageupstreamattemptDescRequestCount.Default.(int64)
 	// usageupstreamattempt.RequestCountValidator is a validator for the "request_count" field. It is called by the builders before save.
 	usageupstreamattempt.RequestCountValidator = usageupstreamattemptDescRequestCount.Validators[0].(func(int64) error)
 	// usageupstreamattemptDescImageCount is the schema descriptor for image_count field.
-	usageupstreamattemptDescImageCount := usageupstreamattemptFields[13].Descriptor()
+	usageupstreamattemptDescImageCount := usageupstreamattemptFields[14].Descriptor()
 	// usageupstreamattempt.DefaultImageCount holds the default value on creation for the image_count field.
 	usageupstreamattempt.DefaultImageCount = usageupstreamattemptDescImageCount.Default.(int64)
 	// usageupstreamattempt.ImageCountValidator is a validator for the "image_count" field. It is called by the builders before save.
 	usageupstreamattempt.ImageCountValidator = usageupstreamattemptDescImageCount.Validators[0].(func(int64) error)
 	// usageupstreamattemptDescVideoSeconds is the schema descriptor for video_seconds field.
-	usageupstreamattemptDescVideoSeconds := usageupstreamattemptFields[14].Descriptor()
+	usageupstreamattemptDescVideoSeconds := usageupstreamattemptFields[15].Descriptor()
 	// usageupstreamattempt.DefaultVideoSeconds holds the default value on creation for the video_seconds field.
 	usageupstreamattempt.DefaultVideoSeconds = usageupstreamattemptDescVideoSeconds.Default.(int64)
 	// usageupstreamattempt.VideoSecondsValidator is a validator for the "video_seconds" field. It is called by the builders before save.
 	usageupstreamattempt.VideoSecondsValidator = usageupstreamattemptDescVideoSeconds.Validators[0].(func(int64) error)
 	// usageupstreamattemptDescUpstreamMultiplierSource is the schema descriptor for upstream_multiplier_source field.
-	usageupstreamattemptDescUpstreamMultiplierSource := usageupstreamattemptFields[17].Descriptor()
+	usageupstreamattemptDescUpstreamMultiplierSource := usageupstreamattemptFields[18].Descriptor()
 	// usageupstreamattempt.UpstreamMultiplierSourceValidator is a validator for the "upstream_multiplier_source" field. It is called by the builders before save.
 	usageupstreamattempt.UpstreamMultiplierSourceValidator = usageupstreamattemptDescUpstreamMultiplierSource.Validators[0].(func(string) error)
 	// usageupstreamattemptDescBillable is the schema descriptor for billable field.
-	usageupstreamattemptDescBillable := usageupstreamattemptFields[20].Descriptor()
+	usageupstreamattemptDescBillable := usageupstreamattemptFields[21].Descriptor()
 	// usageupstreamattempt.DefaultBillable holds the default value on creation for the billable field.
 	usageupstreamattempt.DefaultBillable = usageupstreamattemptDescBillable.Default.(bool)
 	// usageupstreamattemptDescUpstreamChargeCurrency is the schema descriptor for upstream_charge_currency field.
-	usageupstreamattemptDescUpstreamChargeCurrency := usageupstreamattemptFields[25].Descriptor()
+	usageupstreamattemptDescUpstreamChargeCurrency := usageupstreamattemptFields[26].Descriptor()
 	// usageupstreamattempt.UpstreamChargeCurrencyValidator is a validator for the "upstream_charge_currency" field. It is called by the builders before save.
 	usageupstreamattempt.UpstreamChargeCurrencyValidator = usageupstreamattemptDescUpstreamChargeCurrency.Validators[0].(func(string) error)
 	// usageupstreamattemptDescUpstreamChargeUnitSemantics is the schema descriptor for upstream_charge_unit_semantics field.
-	usageupstreamattemptDescUpstreamChargeUnitSemantics := usageupstreamattemptFields[26].Descriptor()
+	usageupstreamattemptDescUpstreamChargeUnitSemantics := usageupstreamattemptFields[27].Descriptor()
 	// usageupstreamattempt.UpstreamChargeUnitSemanticsValidator is a validator for the "upstream_charge_unit_semantics" field. It is called by the builders before save.
 	usageupstreamattempt.UpstreamChargeUnitSemanticsValidator = usageupstreamattemptDescUpstreamChargeUnitSemantics.Validators[0].(func(string) error)
 	// usageupstreamattemptDescUpstreamBillingRequestID is the schema descriptor for upstream_billing_request_id field.
-	usageupstreamattemptDescUpstreamBillingRequestID := usageupstreamattemptFields[27].Descriptor()
+	usageupstreamattemptDescUpstreamBillingRequestID := usageupstreamattemptFields[28].Descriptor()
 	// usageupstreamattempt.UpstreamBillingRequestIDValidator is a validator for the "upstream_billing_request_id" field. It is called by the builders before save.
 	usageupstreamattempt.UpstreamBillingRequestIDValidator = usageupstreamattemptDescUpstreamBillingRequestID.Validators[0].(func(string) error)
 	// usageupstreamattemptDescCompletedAt is the schema descriptor for completed_at field.
-	usageupstreamattemptDescCompletedAt := usageupstreamattemptFields[29].Descriptor()
+	usageupstreamattemptDescCompletedAt := usageupstreamattemptFields[30].Descriptor()
 	// usageupstreamattempt.DefaultCompletedAt holds the default value on creation for the completed_at field.
 	usageupstreamattempt.DefaultCompletedAt = usageupstreamattemptDescCompletedAt.Default.(func() time.Time)
 	// usageupstreamattemptDescCreatedAt is the schema descriptor for created_at field.
-	usageupstreamattemptDescCreatedAt := usageupstreamattemptFields[30].Descriptor()
+	usageupstreamattemptDescCreatedAt := usageupstreamattemptFields[31].Descriptor()
 	// usageupstreamattempt.DefaultCreatedAt holds the default value on creation for the created_at field.
 	usageupstreamattempt.DefaultCreatedAt = usageupstreamattemptDescCreatedAt.Default.(func() time.Time)
 	userMixin := schema.User{}.Mixin()

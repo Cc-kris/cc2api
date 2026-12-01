@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // antigravityFailingWriter 模拟客户端断开连接的 gin.ResponseWriter
@@ -176,6 +177,21 @@ func (s *queuedHTTPUpstreamStub) DoWithTLS(req *http.Request, proxyURL string, a
 	return s.Do(req, proxyURL, accountID, concurrency)
 }
 
+type recordingInternal500CounterCache struct {
+	incrementCalls []int64
+	resetCalls     []int64
+}
+
+func (c *recordingInternal500CounterCache) IncrementInternal500Count(_ context.Context, accountID int64) (int64, error) {
+	c.incrementCalls = append(c.incrementCalls, accountID)
+	return int64(len(c.incrementCalls)), nil
+}
+
+func (c *recordingInternal500CounterCache) ResetInternal500Count(_ context.Context, accountID int64) error {
+	c.resetCalls = append(c.resetCalls, accountID)
+	return nil
+}
+
 type antigravitySettingRepoStub struct{}
 
 func (s *antigravitySettingRepoStub) Get(ctx context.Context, key string) (*Setting, error) {
@@ -204,6 +220,201 @@ func (s *antigravitySettingRepoStub) GetAll(ctx context.Context) (map[string]str
 
 func (s *antigravitySettingRepoStub) Delete(ctx context.Context, key string) error {
 	panic("unexpected Delete call")
+}
+
+func TestResolveAntigravityProjectID(t *testing.T) {
+	tests := []struct {
+		name    string
+		account *Account
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "uses onboard project_id first",
+			account: &Account{
+				Credentials: map[string]any{
+					"project_id": " onboard-project ",
+					antigravityProjectIDFallbackCredentialKey: " configured-project ",
+				},
+				Extra: map[string]any{antigravityProjectIDFallbackCredentialKey: " legacy-project "},
+			},
+			want: "onboard-project",
+		},
+		{
+			name: "configured credential takes precedence over legacy extra",
+			account: &Account{
+				Credentials: map[string]any{
+					"project_id": " \t ",
+					antigravityProjectIDFallbackCredentialKey: " configured-project ",
+				},
+				Extra: map[string]any{antigravityProjectIDFallbackCredentialKey: " legacy-project "},
+			},
+			want: "configured-project",
+		},
+		{
+			name: "legacy extra still applies after configured credential is removed",
+			account: &Account{Extra: map[string]any{
+				antigravityProjectIDFallbackCredentialKey: " legacy-project ",
+			}},
+			want: "legacy-project",
+		},
+		{
+			name: "whitespace is not a project in any source",
+			account: &Account{
+				Credentials: map[string]any{
+					"project_id": " \t ",
+					antigravityProjectIDFallbackCredentialKey: " \n ",
+				},
+				Extra: map[string]any{antigravityProjectIDFallbackCredentialKey: " \r "},
+			},
+			wantErr: true,
+		},
+		{
+			name:    "missing project",
+			account: &Account{Credentials: map[string]any{}},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveAntigravityProjectID(tc.account)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errAntigravityProjectIDRequired)
+				require.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestAntigravityGatewayService_ForwardGemini_DispatchesSelectedRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const prodHost, dailyHost = "prod.antigravity.test", "daily.antigravity.test"
+	originalBaseURLs := antigravity.BaseURLs
+	antigravity.BaseURLs = []string{"https://" + prodHost, "https://" + dailyHost}
+	t.Cleanup(func() { antigravity.BaseURLs = originalBaseURLs })
+
+	for _, tc := range []struct {
+		name, override, plan, subscriptionStatus, wantHost string
+	}{
+		{name: "default free", plan: "Free", wantHost: prodHost},
+		{name: "default standard tier", plan: "standard-tier", wantHost: prodHost},
+		{name: "default pro", plan: "Pro", wantHost: dailyHost},
+		{name: "default ultra", plan: "Ultra", wantHost: dailyHost},
+		{name: "default abnormal without paid tier", plan: "Abnormal", wantHost: prodHost},
+		{name: "default abnormal with retained paid tier", plan: "Pro", subscriptionStatus: antigravitySubscriptionAbnormal, wantHost: dailyHost},
+		{name: "daily overrides free", override: "daily", plan: "Free", wantHost: dailyHost},
+		{name: "daily overrides standard tier", override: "daily", plan: "standard-tier", wantHost: dailyHost},
+		{name: "sandbox alias overrides free", override: "  SaNdBoX ", plan: "Free", wantHost: dailyHost},
+		{name: "prod overrides ultra", override: "  PrOd ", plan: "Ultra", wantHost: prodHost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(antigravityForwardBaseURLEnv, tc.override)
+			account := newAntigravityCompatAccount(AccountTypeOAuth)
+			account.Credentials["plan_type"] = tc.plan
+			if tc.subscriptionStatus != "" {
+				account.Extra = map[string]any{"subscription_status": tc.subscriptionStatus}
+			}
+			delete(account.Credentials, "project_id")
+			account.Credentials[antigravityProjectIDFallbackCredentialKey] = " configured-project "
+
+			var hosts []string
+			upstream := &queuedHTTPUpstreamStub{
+				responses: []*http.Response{antigravityCompatSuccessResponse()},
+				onCall: func(req *http.Request, _ *queuedHTTPUpstreamStub) {
+					hosts = append(hosts, req.URL.Host)
+				},
+			}
+			svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+			body := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+			c, writer := newAntigravityGatewayCompatContext(http.MethodPost, "/antigravity/v1beta/models/gemini-3.1-pro-high:streamGenerateContent", body)
+
+			result, err := svc.ForwardGemini(c.Request.Context(), c, account, "gemini-3.1-pro-high", "streamGenerateContent", true, body, false)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, http.StatusOK, writer.Code)
+			require.Equal(t, []string{tc.wantHost}, hosts)
+			require.Len(t, upstream.requestBodies, 1)
+			require.Equal(t, "configured-project", gjson.GetBytes(upstream.requestBodies[0], "project").String())
+		})
+	}
+}
+
+func TestAntigravityGatewayService_MissingProjectReturnsLocalError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const compatError = `{"error":{"type":"invalid_request_error","message":%q,"param":null,"code":null}}`
+	for _, tc := range []struct {
+		name, path, body, wantBody string
+		forward                    func(*AntigravityGatewayService, *gin.Context, *Account, []byte) (*ForwardResult, error)
+	}{
+		{
+			name:     "Gemini",
+			path:     "/antigravity/v1beta/models/gemini-3.1-pro-high:streamGenerateContent",
+			body:     `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`,
+			wantBody: `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":%q}}`,
+			forward: func(svc *AntigravityGatewayService, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.ForwardGemini(c.Request.Context(), c, account, "gemini-3.1-pro-high", "streamGenerateContent", true, body, false)
+			},
+		},
+		{
+			name:     "Messages",
+			path:     "/v1/messages",
+			body:     `{"model":"claude-sonnet-4-5","max_tokens":4,"messages":[{"role":"user","content":"hello"}]}`,
+			wantBody: `{"type":"error","error":{"type":"invalid_request_error","message":%q}}`,
+			forward: func(svc *AntigravityGatewayService, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.Forward(c.Request.Context(), c, account, body, false)
+			},
+		},
+		{
+			name:     "Chat Completions",
+			path:     "/v1/chat/completions",
+			body:     `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"hello"}]}`,
+			wantBody: compatError,
+			forward: func(svc *AntigravityGatewayService, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.ForwardAsChatCompletions(c.Request.Context(), c, account, body, nil)
+			},
+		},
+		{
+			name:     "Responses",
+			path:     "/v1/responses",
+			body:     `{"model":"gemini-3.1-pro-high","input":"hello"}`,
+			wantBody: compatError,
+			forward: func(svc *AntigravityGatewayService, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+				return svc.ForwardAsResponses(c.Request.Context(), c, account, body, nil)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			c, writer := newAntigravityGatewayCompatContext(http.MethodPost, tc.path, body)
+			upstream := &queuedHTTPUpstreamStub{
+				onCall: func(*http.Request, *queuedHTTPUpstreamStub) { t.Fatal("missing project reached model transport") },
+			}
+			internal500Cache := &recordingInternal500CounterCache{}
+			tokenCache := &antigravityCompatTokenCache{token: "synthetic-guard-token"}
+			svc := &AntigravityGatewayService{
+				tokenProvider:    NewAntigravityTokenProvider(nil, tokenCache, nil),
+				httpUpstream:     upstream,
+				internal500Cache: internal500Cache,
+			}
+			account := newAntigravityCompatAccount(AccountTypeOAuth)
+			delete(account.Credentials, "project_id")
+			delete(account.Credentials, "access_token")
+
+			result, err := tc.forward(svc, c, account, body)
+			require.Nil(t, result)
+			require.ErrorIs(t, err, errAntigravityProjectIDRequired)
+			require.Equal(t, http.StatusBadRequest, writer.Code)
+			require.JSONEq(t, fmt.Sprintf(tc.wantBody, errAntigravityProjectIDRequired.Error()), writer.Body.String())
+			// The current guard stops model dispatch, not earlier token-provider work.
+			require.Equal(t, 1, tokenCache.reads)
+			require.Zero(t, upstream.callCount)
+			require.Empty(t, internal500Cache.incrementCalls)
+		})
+	}
 }
 
 func TestAntigravityGatewayService_Forward_PromptTooLong(t *testing.T) {
@@ -246,6 +457,7 @@ func TestAntigravityGatewayService_Forward_PromptTooLong(t *testing.T) {
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 		},
 	}
 
@@ -304,6 +516,7 @@ func TestAntigravityGatewayService_Forward_ModelRateLimitTriggersFailover(t *tes
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 		},
 		Extra: map[string]any{
 			modelRateLimitsKey: map[string]any{
@@ -360,6 +573,7 @@ func TestAntigravityGatewayService_ForwardGemini_ModelRateLimitTriggersFailover(
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 		},
 		Extra: map[string]any{
 			modelRateLimitsKey: map[string]any{
@@ -414,6 +628,7 @@ func TestAntigravityGatewayService_Forward_StickySessionForceCacheBilling(t *tes
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 		},
 		Extra: map[string]any{
 			modelRateLimitsKey: map[string]any{
@@ -469,6 +684,7 @@ func TestAntigravityGatewayService_ForwardGemini_StickySessionForceCacheBilling(
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 		},
 		Extra: map[string]any{
 			modelRateLimitsKey: map[string]any{
@@ -534,6 +750,7 @@ func TestAntigravityGatewayService_Forward_BillsWithMappedModel(t *testing.T) {
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 			"model_mapping": map[string]any{
 				"claude-sonnet-4-5": mappedModel,
 			},
@@ -587,6 +804,7 @@ func TestAntigravityGatewayService_ForwardGemini_BillsWithMappedModel(t *testing
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 			"model_mapping": map[string]any{
 				"gemini-2.5-flash": mappedModel,
 			},
@@ -658,6 +876,7 @@ func TestAntigravityGatewayService_ForwardGemini_RetriesCorruptedThoughtSignatur
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 			"model_mapping": map[string]any{
 				originalModel: mappedModel,
 			},
@@ -716,6 +935,7 @@ func TestAntigravityGatewayService_ForwardGemini_SignatureRetryPropagatesFailove
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "token",
+			"project_id":   "proj",
 			"model_mapping": map[string]any{
 				originalModel: mappedModel,
 			},
@@ -944,6 +1164,34 @@ func TestHandleClaudeStreamingResponse_NormalComplete(t *testing.T) {
 	require.Contains(t, body, "event: message_stop", "should contain Claude message_stop event")
 	// 不应包含错误事件
 	require.NotContains(t, body, "event: error")
+}
+
+func TestHandleGeminiStreamingResponse_EventSeparatorIsExactlyOneBlankLine(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := newAntigravityTestService(&config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}})
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	pr, pw := io.Pipe()
+	resp := &http.Response{StatusCode: http.StatusOK, Body: pr, Header: http.Header{}}
+	first := `{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3}}`
+	second := `{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"sig","text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,"thoughtsTokenCount":5}}`
+	go func() {
+		defer func() { _ = pw.Close() }()
+		_, _ = fmt.Fprintf(pw, "data: %s\n\n", first)
+		_, _ = fmt.Fprintf(pw, "data: %s\r\n\r\n", second)
+	}()
+	result, err := svc.handleGeminiStreamingResponse(c, resp, time.Now())
+	_ = pr.Close()
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	body := rec.Body.String()
+	require.Equal(t, "data: "+first+"\n\ndata: "+second+"\n\n", body)
+	require.NotContains(t, body, "\n\n\n")
+	for _, token := range strings.Split(strings.TrimSuffix(body, "\n\n"), "\n\n") {
+		prefix, _, _ := strings.Cut(token, ":")
+		require.Equal(t, "data", prefix, "token %q would be rejected by an SSE parser", token)
+	}
 }
 
 // TestHandleGeminiStreamingResponse_ThoughtsTokenCount
@@ -1493,4 +1741,114 @@ func generateLargeUnwrapJSON(minSize int) []byte {
 	outer := map[string]any{"response": inner}
 	b, _ := json.Marshal(outer)
 	return b
+}
+
+func TestAntigravityGatewayService_ForwardGemini_StripsBuiltinsWhenClientFunctionsPresent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"tools":[{"functionDeclarations":[{"name":"get_weather","parameters":{"type":"object","additionalProperties":false}}]},{"googleSearch":{}}],"toolConfig":{"includeServerSideToolInvocations":true}}`)
+	writer := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(writer)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", bytes.NewReader(body))
+
+	upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{}}}\n\n")),
+	}}}
+	svc := &AntigravityGatewayService{
+		settingService: NewSettingService(&antigravitySettingRepoStub{}, &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}),
+		tokenProvider:  &AntigravityTokenProvider{},
+		httpUpstream:   upstream,
+	}
+	account := &Account{
+		ID: 103, Name: "native-gemini", Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusActive, Concurrency: 1,
+		Credentials: map[string]any{"access_token": "token", "project_id": "project-103", "model_mapping": map[string]any{"gemini-2.5-flash": "gemini-2.5-flash"}},
+	}
+
+	result, err := svc.ForwardGemini(context.Background(), c, account, "gemini-2.5-flash", "generateContent", false, body, false)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.requestBodies, 1)
+
+	var wrapped map[string]any
+	require.NoError(t, json.Unmarshal(upstream.requestBodies[0], &wrapped))
+	request, ok := wrapped["request"].(map[string]any)
+	require.True(t, ok)
+	tools, ok := request["tools"].([]any)
+	require.True(t, ok)
+	require.Len(t, tools, 1)
+	tool, ok := tools[0].(map[string]any)
+	require.True(t, ok)
+	require.Contains(t, tool, "functionDeclarations")
+	require.NotContains(t, tool, "googleSearch")
+	if toolConfig, exists := request["toolConfig"].(map[string]any); exists {
+		require.NotContains(t, toolConfig, "includeServerSideToolInvocations")
+	}
+}
+
+func TestInjectAntigravityGeminiSystemIdentity(t *testing.T) {
+	const identity = "You are Codex, based on GPT-6."
+	const mention = "Example: You are GPT-5.6 running in the Codex CLI."
+	for _, existingIdentity := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing identity=%t", existingIdentity), func(t *testing.T) {
+			parts := []map[string]any{
+				{"text": "x-anthropic-billing-header: cc_version=example;"},
+				{"text": identity, "custom": "preserved"},
+				{"text": mention},
+				{"text": `"You are Codex, based on GPT-6."`},
+			}
+			if existingIdentity {
+				parts = append([]map[string]any{{"text": "You are Antigravity."}}, parts...)
+			}
+			body, err := json.Marshal(map[string]any{
+				"systemInstruction": map[string]any{"parts": parts},
+				"contents":          []map[string]any{{"role": "user", "parts": []map[string]string{{"text": identity}}}},
+				"tools":             []map[string]any{{"functionDeclarations": []map[string]string{{"name": "example", "description": identity}}}},
+			})
+			require.NoError(t, err)
+			got, err := injectIdentityPatchToGeminiRequest(body)
+			require.NoError(t, err)
+			require.Equal(t, "You are an AI agent.", gjson.GetBytes(got, "systemInstruction.parts.2.text").String())
+			require.Equal(t, "preserved", gjson.GetBytes(got, "systemInstruction.parts.2.custom").String())
+			require.Equal(t, mention, gjson.GetBytes(got, "systemInstruction.parts.3.text").String())
+			require.Equal(t, `"You are Codex, based on GPT-6."`, gjson.GetBytes(got, "systemInstruction.parts.4.text").String())
+			for _, field := range []string{"contents", "tools"} {
+				require.JSONEq(t, gjson.GetBytes(body, field).Raw, gjson.GetBytes(got, field).Raw)
+			}
+			again, err := injectIdentityPatchToGeminiRequest(got)
+			require.NoError(t, err)
+			require.Equal(t, string(got), string(again))
+		})
+	}
+}
+
+func TestDropBuiltinToolsWhenFunctionDeclarationsPresent(t *testing.T) {
+	t.Run("builtins dropped and server-side flag removed", func(t *testing.T) {
+		body := []byte(`{"tools":[{"functionDeclarations":[{"name":"a"}]},{"googleSearch":{}},{"codeExecution":{}}],"toolConfig":{"includeServerSideToolInvocations":true}}`)
+		got, err := dropBuiltinToolsWhenFunctionDeclarationsPresent(body)
+		require.NoError(t, err)
+		require.Equal(t, 1, len(gjson.GetBytes(got, "tools").Array()))
+		require.NotContains(t, string(got), "googleSearch")
+		require.NotContains(t, string(got), "codeExecution")
+		require.False(t, gjson.GetBytes(got, "toolConfig").Exists())
+	})
+	t.Run("other toolConfig fields preserved", func(t *testing.T) {
+		body := []byte(`{"tools":[{"functionDeclarations":[{"name":"a"}]},{"googleSearch":{}}],"toolConfig":{"includeServerSideToolInvocations":true,"functionCallingConfig":{"mode":"VALIDATED"}}}`)
+		got, err := dropBuiltinToolsWhenFunctionDeclarationsPresent(body)
+		require.NoError(t, err)
+		require.NotContains(t, string(got), "includeServerSideToolInvocations")
+		require.Equal(t, "VALIDATED", gjson.GetBytes(got, "toolConfig.functionCallingConfig.mode").String())
+	})
+	t.Run("builtin only is untouched", func(t *testing.T) {
+		body := []byte(`{"tools":[{"googleSearch":{}}],"toolConfig":{"includeServerSideToolInvocations":true}}`)
+		got, err := dropBuiltinToolsWhenFunctionDeclarationsPresent(body)
+		require.NoError(t, err)
+		require.Equal(t, string(body), string(got))
+	})
+	t.Run("function only is untouched", func(t *testing.T) {
+		body := []byte(`{"tools":[{"functionDeclarations":[{"name":"a"}]}]}`)
+		got, err := dropBuiltinToolsWhenFunctionDeclarationsPresent(body)
+		require.NoError(t, err)
+		require.Equal(t, string(body), string(got))
+	})
 }

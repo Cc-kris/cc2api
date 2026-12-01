@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/http"
 	"strings"
+	"time"
 )
 
 const (
@@ -105,6 +107,49 @@ func (s *openAISSEJSONDocumentScanner) Scan() bool {
 
 func (s *openAISSEJSONDocumentScanner) Text() string {
 	return s.current
+}
+
+func (s *openAISSEJSONDocumentScanner) nextLine() (string, bool) {
+	if !s.Scan() {
+		return "", false
+	}
+	return s.Text(), true
+}
+
+const openAIBareErrorDoneGrace = 100 * time.Millisecond
+
+// readOpenAIBareErrorDoneTrailer preserves an actual [DONE] immediately after
+// the authoritative terminal that superseded a bare error. The terminal is
+// already flushed. Read at most the sentinel and its delimiter, without tying
+// compatibility to the reader's chunk boundaries or waiting for upstream EOF.
+func readOpenAIBareErrorDoneTrailer(resp *http.Response, nextLine func() (string, bool)) string {
+	interrupted := make(chan struct{})
+	timer := time.AfterFunc(openAIBareErrorDoneGrace, func() {
+		defer close(interrupted)
+		if resp.Request != nil {
+			lifecycle, _ := resp.Request.Context().Value(detachedUpstreamLifecycleKey{}).(*detachedUpstreamLifecycle)
+			if lifecycle != nil {
+				// Cancel the transport before closing the body: decoder wrappers
+				// may not allow a concurrent Read and Close.
+				lifecycle.release()
+				return
+			}
+		}
+		_ = resp.Body.Close()
+	})
+	trailer := ""
+	if line, ok := nextLine(); ok {
+		if data, isData := extractOpenAISSEDataLine(line); isData && strings.TrimSpace(data) == "[DONE]" {
+			if blank, ok := nextLine(); ok && blank == "" {
+				trailer = line
+			}
+		}
+	}
+	if !timer.Stop() {
+		<-interrupted // Do not race the caller's own response-body cleanup.
+		return ""
+	}
+	return trailer
 }
 
 func (s *openAISSEJSONDocumentScanner) Err() error {

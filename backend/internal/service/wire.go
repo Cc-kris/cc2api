@@ -9,7 +9,9 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/google/wire"
 	"github.com/redis/go-redis/v9"
 )
@@ -18,6 +20,11 @@ import (
 type BuildInfo struct {
 	Version   string
 	BuildType string
+}
+
+// ProvideGrokOAuthService shares PKCE sessions across server instances.
+func ProvideGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient, redisClient *redis.Client) *GrokOAuthService {
+	return newGrokOAuthService(proxyRepo, oauthClient, xai.NewRedisSessionStore(redisClient))
 }
 
 // ProvidePricingService creates and initializes PricingService
@@ -30,6 +37,18 @@ func ProvidePricingService(cfg *config.Config, remoteClient PricingRemoteClient)
 	return svc, nil
 }
 
+// ProvideCNProviderQuotaService wires the domestic provider quota resolver.
+// It is intentionally optional at runtime: absent quota_url/balance_url values
+// yield an explicit unknown/failed snapshot and never a fabricated zero.
+func ProvideCNProviderQuotaService(accountRepo AccountRepository, httpUpstream HTTPUpstream, cfg *config.Config, tlsProfiles *TLSFingerprintProfileService) *CNProviderQuotaService {
+	fetcher := NewHTTPCNProviderQuotaFetcher(httpUpstream, cfg, tlsProfiles)
+	return NewCNProviderQuotaService(accountRepo, fetcher)
+}
+
+func ProvideCNProviderBalanceService(quota *CNProviderQuotaService) *CNProviderBalanceService {
+	return NewCNProviderBalanceService(quota)
+}
+
 // ProvideUpdateService creates UpdateService with BuildInfo
 func ProvideUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, buildInfo BuildInfo) *UpdateService {
 	return NewUpdateService(cache, githubClient, buildInfo.Version, buildInfo.BuildType)
@@ -37,6 +56,16 @@ func ProvideUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, b
 
 func ProvideCacheStatsService(repo OpsRepository, cache GatewayCache, settingService *SettingService) *CacheStatsService {
 	return NewCacheStatsService(repo).SetAdvancedDependencies(repo, cache, settingService)
+}
+
+func ProvideChannelService(repo ChannelRepository, groupRepo GroupRepository, authCacheInvalidator APIKeyAuthCacheInvalidator, pricingService *PricingService, settingService *SettingService) *ChannelService {
+	svc := NewChannelService(repo, groupRepo, authCacheInvalidator, pricingService)
+	svc.SetSettingService(settingService)
+	return svc
+}
+
+func ProvideSeedaceVideoService(accountRepo AccountRepository, usageLogRepo UsageLogRepository, usageBillingRepo UsageBillingRepository, userRepo UserRepository, userSubRepo UserSubscriptionRepository, channelService *ChannelService, billingService *BillingService, resolver *ModelPricingResolver, apiKeyService *APIKeyService, billingCacheService *BillingCacheService, deferredService *DeferredService, balanceNotifyService *BalanceNotifyService, quotaRepo UserPlatformQuotaRepository, httpUpstream HTTPUpstream, cfg *config.Config, settingService *SettingService) *SeedaceVideoService {
+	return NewSeedaceVideoService(accountRepo, usageLogRepo, usageBillingRepo, userRepo, userSubRepo, channelService, billingService, resolver, apiKeyService, billingCacheService, deferredService, balanceNotifyService, quotaRepo, httpUpstream, cfg, settingService)
 }
 
 func ProvideUpstreamFundService(wallets *UpstreamWalletService, repo UpstreamFundRepository, balances UpstreamFundBalanceRecorder) *UpstreamFundService {
@@ -138,8 +167,13 @@ func ProvideGrokQuotaService(
 	httpUpstream HTTPUpstream,
 	cfg *config.Config,
 	usageLogRepo UsageLogRepository,
+	tlsProfiles *TLSFingerprintProfileService,
+	settingService *SettingService,
 ) *GrokQuotaService {
-	return NewGrokQuotaService(accountRepo, proxyRepo, tokenProvider, httpUpstream, cfg, usageLogRepo)
+	svc := NewGrokQuotaService(accountRepo, proxyRepo, tokenProvider, httpUpstream, cfg, usageLogRepo)
+	svc.tlsFPProfileService = tlsProfiles
+	svc.SetSettingService(settingService)
+	return svc
 }
 
 // ProvideOpenAITokenProvider creates OpenAITokenProvider with OAuthRefreshAPI injection
@@ -203,6 +237,30 @@ func ProvideUsageCleanupService(repo UsageCleanupRepository, timingWheel *Timing
 // ProvideAccountExpiryService creates and starts AccountExpiryService.
 func ProvideAccountExpiryService(accountRepo AccountRepository) *AccountExpiryService {
 	svc := NewAccountExpiryService(accountRepo, time.Minute)
+	svc.Start()
+	return svc
+}
+
+// ProvideClaudeCodeVersionSyncService creates and starts ClaudeCodeVersionSyncService.
+// 出站 Claude Code 身份的版本号靠它跟随官方发布，无需为了跟版本而发新版本；面板可关闭。
+func ProvideClaudeCodeVersionSyncService(
+	settingRepo SettingRepository,
+	settingService *SettingService,
+	githubClient GitHubReleaseClient,
+) *ClaudeCodeVersionSyncService {
+	svc := NewClaudeCodeVersionSyncService(settingRepo, settingService, githubClient, claudeCodeVersionSyncInterval)
+	svc.Start()
+	return svc
+}
+
+// ProvideOpenAICodexVersionSyncService creates and starts OpenAICodexVersionSyncService.
+// 出站 Codex 身份的版本号靠它跟随官方发布，无需为了跟版本而发新版本；面板可关闭。
+func ProvideOpenAICodexVersionSyncService(
+	settingRepo SettingRepository,
+	settingService *SettingService,
+	githubClient GitHubReleaseClient,
+) *OpenAICodexVersionSyncService {
+	svc := NewOpenAICodexVersionSyncService(settingRepo, settingService, githubClient, openAICodexVersionSyncInterval)
 	svc.Start()
 	return svc
 }
@@ -279,12 +337,17 @@ func ProvideRateLimitService(
 	openAI403CounterCache OpenAI403CounterCache,
 	settingService *SettingService,
 	tokenCacheInvalidator TokenCacheInvalidator,
+	teamBlockStore OpenAITeamBlockStore,
 ) *RateLimitService {
 	svc := NewRateLimitService(accountRepo, usageRepo, cfg, geminiQuotaService, tempUnschedCache)
 	svc.SetTimeoutCounterCache(timeoutCounterCache)
 	svc.SetOpenAI403CounterCache(openAI403CounterCache)
 	svc.SetSettingService(settingService)
 	svc.SetTokenCacheInvalidator(tokenCacheInvalidator)
+	svc.SetOpenAITeamBlockStore(teamBlockStore)
+	if healthCache, ok := tempUnschedCache.(OpenAIAPIKeyHealthCache); ok {
+		svc.SetOpenAIAPIKeyHealthCache(healthCache)
+	}
 	return svc
 }
 
@@ -482,11 +545,74 @@ func ProvideOpenAIGatewayService(
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	idempotencyRepo IdempotencyRepository,
 	semanticCacheWriter *SemanticCacheAsyncWriter,
+	cnQuotaService *CNProviderQuotaService,
+	channelMonitorService *ChannelMonitorService,
 ) *OpenAIGatewayService {
 	svc := NewOpenAIGatewayService(accountRepo, usageLogRepo, usageBillingRepo, userRepo, userSubRepo, userGroupRateRepo, cache, cfg, schedulerSnapshot, concurrencyService, billingService, rateLimitService, billingCacheService, httpUpstream, deferredService, openAITokenProvider, resolver, channelService, balanceNotifyService, settingService, userPlatformQuotaRepo, idempotencyRepo)
 	svc.SetGrokTokenProvider(grokTokenProvider)
 	svc.SetSemanticCacheWriter(semanticCacheWriter)
+	svc.SetCNProviderQuotaService(cnQuotaService)
+	svc.SetGatewayTelemetryRecorder(channelMonitorService)
 	return svc
+}
+
+// ProvideAccountUsageService wires domestic quota and balance snapshots into
+// the existing account usage service while preserving the public constructor
+// used by focused tests and integrations.
+func ProvideAccountUsageService(
+	accountRepo AccountRepository,
+	usageLogRepo UsageLogRepository,
+	usageFetcher ClaudeUsageFetcher,
+	geminiQuotaService *GeminiQuotaService,
+	antigravityQuotaFetcher *AntigravityQuotaFetcher,
+	grokQuotaFetcher *GrokQuotaFetcher,
+	grokQuotaService *GrokQuotaService,
+	cache *UsageCache,
+	identityCache IdentityCache,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	cnQuotaService *CNProviderQuotaService,
+	cnBalanceService *CNProviderBalanceService,
+) *AccountUsageService {
+	svc := NewAccountUsageService(accountRepo, usageLogRepo, usageFetcher, geminiQuotaService, antigravityQuotaFetcher, grokQuotaFetcher, grokQuotaService, cache, identityCache, tlsFPProfileService)
+	svc.SetCNQuotaService(cnQuotaService)
+	svc.SetCNBalanceService(cnBalanceService)
+	return svc
+}
+
+func ProvideAccountTestService(
+	accountRepo AccountRepository,
+	geminiTokenProvider *GeminiTokenProvider,
+	claudeTokenProvider *ClaudeTokenProvider,
+	grokTokenProvider *GrokTokenProvider,
+	antigravityGatewayService *AntigravityGatewayService,
+	httpUpstream HTTPUpstream,
+	cfg *config.Config,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	settingService *SettingService,
+) *AccountTestService {
+	svc := NewAccountTestService(accountRepo, geminiTokenProvider, claudeTokenProvider, grokTokenProvider, antigravityGatewayService, httpUpstream, cfg, tlsFPProfileService)
+	svc.SetSettingService(settingService)
+	return svc
+}
+
+func ProvideDashboardService(
+	usageRepo UsageLogRepository,
+	aggRepo DashboardAggregationRepository,
+	cache DashboardStatsCache,
+	cfg *config.Config,
+	providers []GroupUsageSummaryProvider,
+	settingService *SettingService,
+) *DashboardService {
+	svc := NewDashboardService(usageRepo, aggRepo, cache, cfg, providers...)
+	svc.SetSettingService(settingService)
+	return svc
+}
+
+func ProvideCustomGroupUsageRollup(store GroupUsageRollupStore, settingService *SettingService) *CustomGroupUsageRollup {
+	worker := NewCustomGroupUsageRollup(store)
+	worker.SetSettingService(settingService)
+	worker.Start(context.Background())
+	return worker
 }
 
 // ProvideOpsScheduledReportService creates and starts OpsScheduledReportService.
@@ -512,12 +638,13 @@ func ProvideAPIKeyAuthCacheInvalidator(apiKeyService *APIKeyService) APIKeyAuthC
 // ProvideBackupService creates and starts BackupService
 func ProvideBackupService(
 	settingRepo SettingRepository,
+	backupRepo BackupRepository,
 	cfg *config.Config,
 	encryptor SecretEncryptor,
 	storeFactory BackupObjectStoreFactory,
 	dumper DBDumper,
 ) *BackupService {
-	svc := NewBackupService(settingRepo, cfg, encryptor, storeFactory, dumper)
+	svc := NewBackupService(settingRepo, cfg, encryptor, storeFactory, dumper, backupRepo)
 	svc.Start()
 	return svc
 }
@@ -531,7 +658,20 @@ func ProvideSettingService(settingRepo SettingRepository, groupRepo GroupReposit
 	if err := svc.LoadAPIKeyACLTrustForwardedIPSetting(context.Background()); err != nil {
 		logger.LegacyPrintf("service.setting", "Warning: load api key acl forwarded ip setting failed: %v", err)
 	}
+	if err := svc.LoadGrokModelMappingSettings(context.Background()); err != nil {
+		logger.LegacyPrintf("service.setting", "Warning: load Grok model mapping settings failed: %v", err)
+	}
 	antigravity.SetUserAgentVersionResolver(svc.GetAntigravityUserAgentVersion)
+	// Claude CLI 伪装版本号同理：运行期解析（面板手动值 → 后台同步值 → 内置基线），
+	// 解析器内部自带 60s TTL 缓存，热路径不触库。
+	claude.SetCLIVersionResolver(func() string {
+		return svc.GetClaudeCodeClientVersion(context.Background())
+	})
+	// enforceCodexIdentityHeaders 是所有 Codex 出站路径共用的纯函数收口点，拿不到 ctx，
+	// 故注入无参解析器；解析器内部自带 60s TTL 缓存，热路径不触库（上游 service/wire.go:819）。
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return svc.GetOpenAICodexCanonicalUserAgent(context.Background())
+	})
 	return svc
 }
 
@@ -632,7 +772,10 @@ var ProviderSet = wire.NewSet(
 	NewRedeemService,
 	NewPromoService,
 	NewUsageService,
-	NewDashboardService,
+	ProvideDashboardService,
+	ProvideCustomGroupUsageRollup,
+	ProvideCNProviderQuotaService,
+	ProvideCNProviderBalanceService,
 	ProvidePricingService,
 	NewBillingService,
 	ProvideBillingCacheService,
@@ -641,12 +784,12 @@ var ProviderSet = wire.NewSet(
 	ProvideSemanticCacheAsyncWriter,
 	ProvideGatewayService,
 	ProvideOpenAIGatewayService,
-	NewSeedaceVideoService,
+	ProvideSeedaceVideoService,
 	NewSeedaceVideoHistoryService,
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),
 	NewOAuthService,
 	NewOpenAIOAuthService,
-	NewGrokOAuthService,
+	ProvideGrokOAuthService,
 	wire.Bind(new(GrokOAuthTokenService), new(*GrokOAuthService)),
 	NewGeminiOAuthService,
 	NewGeminiQuotaService,
@@ -663,8 +806,8 @@ var ProviderSet = wire.NewSet(
 	ProvideClaudeTokenProvider,
 	NewAntigravityGatewayService,
 	ProvideRateLimitService,
-	NewAccountUsageService,
-	NewAccountTestService,
+	ProvideAccountUsageService,
+	ProvideAccountTestService,
 	ProvideSettingService,
 	NewDataManagementService,
 	ProvideBackupService,
@@ -692,6 +835,8 @@ var ProviderSet = wire.NewSet(
 	ProvideTokenRefreshService,
 	wire.Bind(new(GrokOAuthReconciler), new(*TokenRefreshService)),
 	ProvideAccountExpiryService,
+	ProvideClaudeCodeVersionSyncService,
+	ProvideOpenAICodexVersionSyncService,
 	ProvideSubscriptionExpiryService,
 	ProvideTimingWheelService,
 	ProvideDashboardAggregationService,
@@ -711,7 +856,7 @@ var ProviderSet = wire.NewSet(
 	ProvideScheduledTestService,
 	ProvideScheduledTestRunnerService,
 	NewGroupCapacityService,
-	NewChannelService,
+	ProvideChannelService,
 	NewModelPricingResolver,
 	NewModelSquareService,
 	NewFinanceCostCalculator,
@@ -758,12 +903,22 @@ var ProviderSet = wire.NewSet(
 	ProvideChannelMonitorService,
 	ProvideChannelMonitorRunner,
 	NewChannelMonitorRequestTemplateService,
+	ProvideUserPlatformQuotaUsageFlusher,
 )
+
+// ProvideUserPlatformQuotaUsageFlusher 创建并启动 UserPlatformQuotaUsageFlusher。
+func ProvideUserPlatformQuotaUsageFlusher(cfg *config.Config, cache BillingCache, quotaRepo UserPlatformQuotaRepository) *UserPlatformQuotaUsageFlusher {
+	svc := NewUserPlatformQuotaUsageFlusher(cfg, cache, quotaRepo)
+	svc.Start()
+	return svc
+}
 
 // ProvidePaymentConfigService wraps NewPaymentConfigService to accept the named
 // payment.EncryptionKey type instead of raw []byte, avoiding Wire ambiguity.
-func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, key payment.EncryptionKey) *PaymentConfigService {
-	return NewPaymentConfigService(entClient, settingRepo, []byte(key))
+func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, key payment.EncryptionKey, settingService *SettingService) *PaymentConfigService {
+	svc := NewPaymentConfigService(entClient, settingRepo, []byte(key))
+	svc.SetOnUpdateCallback(settingService.NotifySettingsUpdated)
+	return svc
 }
 
 // ProvideBalanceNotifyService creates BalanceNotifyService.
@@ -800,8 +955,9 @@ func ProvideChannelMonitorService(
 	repo ChannelMonitorRepository,
 	encryptor SecretEncryptor,
 	accountRepo AccountRepository,
+	usageService *AccountUsageService,
 ) *ChannelMonitorService {
-	return NewChannelMonitorService(repo, encryptor, accountRepo)
+	return NewChannelMonitorService(repo, encryptor, accountRepo, usageService)
 }
 
 // ProvideChannelMonitorRunner 创建并启动渠道监控调度器。

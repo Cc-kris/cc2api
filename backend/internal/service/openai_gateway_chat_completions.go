@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -92,6 +94,19 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
+	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
+}
+
+func (s *OpenAIGatewayService) forwardAsChatCompletions(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	promptCacheKey string,
+	defaultMappedModel string,
+	compatPromptCacheTenantIsolated bool,
+) (*OpenAIForwardResult, error) {
 	if account.IsGrok() {
 		if account.IsGrokOAuth() {
 			if eligible, reason := grokChatResponsesBridgeEligibility(body); eligible {
@@ -103,6 +118,11 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 				)
 			}
 		}
+		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+	}
+	// Kimi/Zhipu/DeepSeek are native OpenAI-compatible API-key providers.
+	// They expose Chat Completions rather than the Codex Responses endpoint.
+	if account.Platform == PlatformKimi || account.Platform == PlatformZhipu || account.Platform == PlatformDeepSeek {
 		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
 
@@ -135,6 +155,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		return nil, fmt.Errorf("parse chat completions request: %w", err)
 	}
 	originalModel := chatReq.Model
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	clientStream := chatReq.Stream
 	includeUsage := chatReq.StreamOptions != nil && chatReq.StreamOptions.IncludeUsage
 
@@ -142,12 +163,17 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	// derive a stable seed from the final upstream model family.
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
 
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
 	compatPromptCacheInjected := false
-	if promptCacheKey == "" && account.Type == AccountTypeOAuth && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
+	if promptCacheKey == "" && !isResponsesShape && (account.Type == AccountTypeOAuth || account.IsOpenAIApiKey()) && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
 		promptCacheKey = deriveCompatPromptCacheKey(&chatReq, upstreamModel)
 		compatPromptCacheInjected = promptCacheKey != ""
+		if compatPromptCacheInjected && account.IsOpenAIApiKey() {
+			promptCacheKey = isolateOpenAISessionID(getAPIKeyIDFromContext(c), promptCacheKey)
+			compatPromptCacheTenantIsolated = true
+		}
 	}
 
 	// 3. Build the upstream (Responses API) body.
@@ -162,8 +188,6 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	// Detect that shape and forward the raw body as-is, only rewriting `model`
 	// to the resolved upstream model. The downstream codex OAuth transform will
 	// still normalize store/stream/instructions/etc.
-	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
-
 	var (
 		responsesReq  *apicompat.ResponsesRequest
 		responsesBody []byte
@@ -200,7 +224,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	} else {
 		// Normal path: convert Chat Completions → Responses.
 		// ChatCompletionsToResponses always sets Stream=true (upstream always streams).
-		responsesReq, err = apicompat.ChatCompletionsToResponses(&chatReq)
+		responsesReq, err = chatCompletionsToResponses(s.cfg, &chatReq)
 		if err != nil {
 			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
@@ -233,7 +257,12 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
 		}
-		codexResult := applyCodexOAuthTransform(reqBody, false, false)
+		isJSONObjectFormat := strings.EqualFold(strings.TrimSpace(gjson.GetBytes(responsesBody, "text.format.type").String()), "json_object")
+		codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
+			SkipDefaultInstructions:               !isResponsesShape,
+			OmitPromotedSystemMessagesFromInput:   !isResponsesShape && !isJSONObjectFormat,
+			PreservePromotedSystemMessagesInInput: !isResponsesShape && isJSONObjectFormat,
+		})
 		if codexResult.NormalizedModel != "" {
 			upstreamModel = codexResult.NormalizedModel
 		}
@@ -245,6 +274,21 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		responsesBody, err = json.Marshal(reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("remarshal after codex transform: %w", err)
+		}
+	}
+	if account.Type == AccountTypeAPIKey {
+		if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" {
+			var reqBody map[string]any
+			if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
+				return nil, fmt.Errorf("unmarshal for prompt cache key injection: %w", err)
+			}
+			if existing, ok := reqBody["prompt_cache_key"].(string); !ok || strings.TrimSpace(existing) == "" {
+				reqBody["prompt_cache_key"] = trimmedKey
+				responsesBody, err = json.Marshal(reqBody)
+				if err != nil {
+					return nil, fmt.Errorf("remarshal after prompt cache key injection: %w", err)
+				}
+			}
 		}
 	}
 
@@ -274,7 +318,11 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	}
 
 	if promptCacheKey != "" {
-		upstreamReq.Header.Set("session_id", generateSessionUUID(promptCacheKey))
+		sessionKey := promptCacheKey
+		if !compatPromptCacheTenantIsolated {
+			sessionKey = isolateOpenAISessionID(getAPIKeyIDFromContext(c), promptCacheKey)
+		}
+		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
 	}
 
 	// 7. Send request
@@ -282,7 +330,9 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	upstreamStart := time.Now()
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
@@ -294,6 +344,9 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 			Kind:               "request_error",
 			Message:            safeErr,
 		})
+		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
+			return nil, foErr
+		}
 		writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
 		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 	}
@@ -302,6 +355,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		completeErrorBody := len(respBody) < 2<<20
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
@@ -317,7 +371,28 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 			)
 			return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 		}
-		if s.shouldFailoverOpenAIUpstreamResponse(resp.StatusCode, upstreamMsg, respBody) {
+		responsesMode, _ := account.Extra[openai_compat.ExtraKeyResponsesMode].(string)
+		if account.IsOpenAIApiKey() &&
+			openai_compat.NormalizeResponsesSupportMode(responsesMode) == openai_compat.ResponsesSupportModeAuto &&
+			openai_compat.ResolveResponsesSupport(account.Extra) == openai_compat.ResponsesSupportYes &&
+			!isResponsesShape &&
+			(ctx == nil || ctx.Err() == nil) &&
+			(c.Request == nil || c.Request.Context().Err() == nil) &&
+			!IsResponseCommitted(c) &&
+			!c.Writer.Written() &&
+			completeErrorBody &&
+			isConvertedResponsesInputStringRejection(resp.StatusCode, respBody) {
+			logger.L().Info("openai chat_completions: structured Responses input rejected, falling back to raw chat completions",
+				zap.Int64("account_id", account.ID),
+				zap.Int("upstream_status", resp.StatusCode),
+			)
+			return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+		}
+		if account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode) && !isUserContentRejectionBody(respBody) && !isOpenAIDeterministicRequestError(resp.StatusCode, respBody) {
+			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			return nil, poolModeStatusFailover(resp, account)
+		}
+		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
 			upstreamDetail := ""
 			if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 				maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -340,7 +415,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 			return nil, &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
-				RetryableOnSameAccount: isPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody),
+				RetryableOnSameAccount: account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody),
 			}
 		}
 		return s.handleChatCompletionsErrorResponse(resp, c, account)
@@ -375,6 +450,155 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	}
 
 	return result, handleErr
+}
+
+var responsesInputStringValidationError = regexp.MustCompile(`^['"]loc['"]\s*:\s*\(\s*['"]body['"]\s*,\s*['"]input['"]\s*,\s*['"]str['"]\s*\)$`)
+var responsesStringValidationMessage = regexp.MustCompile(`^['"]msg['"]\s*:\s*['"]Input should be a valid string['"]$`)
+var responsesStringValidationType = regexp.MustCompile(`^['"]type['"]\s*:\s*['"]string_type['"]$`)
+var responsesValidationErrors = regexp.MustCompile(`(?s)^([1-9][0-9]*) validation errors?(?: for [^\r\n:]+)?:\s*(\[.*\])$`)
+var responsesInvalidInputTypeMessage = regexp.MustCompile(`(?i)^(?:Invalid type for ['"]input['"]:\s*)?Expected a string(?: for input)?, but got an (?:array|object) instead\.?$`)
+
+func isResponsesInputStringValidationMessage(message string) bool {
+	match := responsesValidationErrors.FindStringSubmatch(strings.TrimSpace(message))
+	if match == nil {
+		return false
+	}
+	entries, ok := splitResponsesValidationFields(match[2][1 : len(match[2])-1])
+	count, err := strconv.Atoi(match[1])
+	if !ok || err != nil || count != len(entries) {
+		return false
+	}
+	matched := false
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry, "{") || !strings.HasSuffix(entry, "}") {
+			return false
+		}
+		fields, ok := splitResponsesValidationFields(entry[1 : len(entry)-1])
+		if !ok {
+			return false
+		}
+		location, message, stringType := false, false, false
+		keys := make(map[string]bool, len(fields))
+		for _, field := range fields {
+			key, value, found := strings.Cut(field, ":")
+			key = strings.TrimSpace(key)
+			if !found || len(key) < 3 || (key[0] != '\'' && key[0] != '"') || key[len(key)-1] != key[0] || strings.TrimSpace(value) == "" || keys[key[1:len(key)-1]] {
+				return false
+			}
+			keys[key[1:len(key)-1]] = true
+			location = location || responsesInputStringValidationError.MatchString(field)
+			message = message || responsesStringValidationMessage.MatchString(field)
+			stringType = stringType || responsesStringValidationType.MatchString(field)
+		}
+		matched = matched || (location && message && stringType)
+	}
+	return matched
+}
+
+func splitResponsesValidationFields(value string) ([]string, bool) {
+	var fields []string
+	var brackets []byte
+	var quote byte
+	escaped := false
+	start := 0
+	for index := 0; index < len(value); index++ {
+		character := value[index]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+			} else if character == '\\' {
+				escaped = true
+			} else if character == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch character {
+		case '\'', '"':
+			quote = character
+		case '{', '[', '(':
+			brackets = append(brackets, character)
+		case '}', ']', ')':
+			if len(brackets) == 0 {
+				return nil, false
+			}
+			opening := brackets[len(brackets)-1]
+			if (character == '}' && opening != '{') || (character == ']' && opening != '[') || (character == ')' && opening != '(') {
+				return nil, false
+			}
+			brackets = brackets[:len(brackets)-1]
+		case ',':
+			if len(brackets) == 0 {
+				field := strings.TrimSpace(value[start:index])
+				if field == "" {
+					return nil, false
+				}
+				fields = append(fields, field)
+				start = index + 1
+			}
+		}
+	}
+	if quote != 0 || len(brackets) != 0 {
+		return nil, false
+	}
+	if field := strings.TrimSpace(value[start:]); field != "" {
+		fields = append(fields, field)
+	}
+	return fields, len(fields) > 0
+}
+
+func isConvertedResponsesInputStringRejection(status int, responseBody []byte) bool {
+	if status != http.StatusBadRequest || !json.Valid(responseBody) {
+		return false
+	}
+	envelope := gjson.ParseBytes(responseBody)
+	for _, object := range []gjson.Result{envelope, envelope.Get("error")} {
+		if !object.IsObject() {
+			return false
+		}
+		keys := make(map[string]bool)
+		unambiguous := true
+		object.ForEach(func(key, value gjson.Result) bool {
+			name := key.String()
+			if keys[name] {
+				unambiguous = false
+				return false
+			}
+			keys[name] = true
+			switch name {
+			case "usage", "output", "output_text", "choices", "tool_calls", "response", "status", "incomplete_details":
+				unambiguous = false
+			case "code":
+				code := strings.ToLower(strings.TrimSpace(value.String()))
+				unambiguous = code == "" || code == "invalid_type" || code == "invalid_request_error"
+			case "param":
+				param := strings.ToLower(strings.TrimSpace(value.String()))
+				unambiguous = param == "" || param == "input"
+			case "type":
+				errorType := strings.ToLower(strings.TrimSpace(value.String()))
+				unambiguous = errorType == "" || errorType == "invalid_type" || errorType == "invalid_request_error"
+			}
+			return unambiguous
+		})
+		if !unambiguous {
+			return false
+		}
+	}
+	message := gjson.GetBytes(responseBody, "error.message").String()
+	if isResponsesInputStringValidationMessage(message) {
+		return true
+	}
+	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "error.code").String()))
+	typ := strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "error.type").String()))
+	if code != "invalid_type" && typ != "invalid_type" {
+		return false
+	}
+	param := strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "error.param").String()))
+	if param != "input" {
+		return false
+	}
+	message = strings.ToLower(strings.TrimSpace(message))
+	return responsesInvalidInputTypeMessage.MatchString(message)
 }
 
 func normalizeResponsesRequestServiceTier(req *apicompat.ResponsesRequest) {
@@ -422,6 +646,68 @@ func (s *OpenAIGatewayService) handleChatCompletionsErrorResponse(
 	return s.handleCompatErrorResponse(resp, c, account, writeChatCompletionsError)
 }
 
+// chatTerminalFailedFailover builds the typed failover error for an ordinary
+// response.failed terminal on the Chat path. The normalized ResponseBody keeps
+// rule matching working, and RawFailedEvent keeps the exact upstream event.
+func (s *OpenAIGatewayService) chatTerminalFailedFailover(c *gin.Context, account *Account, requestID string, payload []byte, headers http.Header) *UpstreamFailoverError {
+	failure := s.newOpenAIStreamFailoverError(c, account, false, requestID, payload, extractOpenAISSEErrorMessage(payload), headers)
+	failure.RawFailedEvent = append([]byte(nil), payload...)
+	return failure
+}
+
+// chatContentRejectionBody returns the Chat error object for a response.failed
+// terminal that carries a content-policy code (moderation_blocked and similar).
+// It returns nil for every other terminal. Only sanitized upstream fields are kept.
+func chatContentRejectionBody(payload []byte) gin.H {
+	errObj := gjson.GetBytes(payload, "response.error")
+	if !errObj.Exists() {
+		return nil
+	}
+	body := []byte(`{"error":` + errObj.Raw + `}`)
+	if !isUserContentRejectionBody(body) {
+		return nil
+	}
+	errType := sanitizeUpstreamErrorMessage(strings.TrimSpace(gjson.GetBytes(body, "error.type").String()))
+	if errType == "" {
+		errType = "invalid_request_error"
+	}
+	message := sanitizeUpstreamErrorMessage(strings.TrimSpace(gjson.GetBytes(body, "error.message").String()))
+	if message == "" {
+		message = "Upstream rejected the request content"
+	}
+	out := gin.H{"type": errType, "message": message}
+	if code := sanitizeUpstreamErrorMessage(strings.TrimSpace(gjson.GetBytes(body, "error.code").String())); code != "" {
+		out["code"] = code
+	}
+	if param := sanitizeUpstreamErrorMessage(strings.TrimSpace(gjson.GetBytes(body, "error.param").String())); param != "" {
+		out["param"] = param
+	}
+	return out
+}
+
+// chatContentRejectionError is the internal error for a content rejection. It is
+// a plain error, so failover never switches accounts for it.
+func chatContentRejectionError(requestID string, errObj gin.H) error {
+	message, _ := errObj["message"].(string)
+	return fmt.Errorf("upstream content rejection (request_id=%s): %s", requestID, message)
+}
+
+// writeChatContentRejection writes a content rejection to the client and marks the
+// response committed, so the handler's generic 502 fallback stays silent. Before
+// any byte is written it sends a 400 JSON error. After output has started it sends
+// one SSE error frame and nothing else (no finish, no [DONE]).
+func writeChatContentRejection(c *gin.Context, errObj gin.H) {
+	MarkResponseCommitted(c)
+	if !c.Writer.Written() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errObj})
+		return
+	}
+	encoded, _ := json.Marshal(gin.H{"error": errObj})
+	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", encoded); err == nil {
+		c.Writer.Flush()
+	}
+}
+
 // handleChatBufferedStreamingResponse reads all Responses SSE events from the
 // upstream, finds the terminal event, converts to a Chat Completions JSON
 // response, and writes it to the client.
@@ -436,14 +722,40 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai chat_completions buffered", requestID)
+	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID, func(payload []byte) error {
+		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeChatCompletionsError); err != nil {
+			return err
+		}
+		if errObj := chatContentRejectionBody(payload); errObj != nil {
+			writeChatContentRejection(c, errObj)
+			return chatContentRejectionError(requestID, errObj)
+		}
+		// No custom rule matched: an ordinary failed terminal must not become a Chat success.
+		return s.chatTerminalFailedFailover(c, account, requestID, payload, resp.Header)
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	if finalResponse == nil {
+	if terminal == nil {
+		wasWritten := c.Writer.Written()
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
+		if !wasWritten {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
+	}
+	finalResponse := terminal.Response
+
+	// Carry the selected terminal usage into the buffered Chat response as well.
+	finalResponse.Usage = openAICompatTerminalUsage(terminal)
+	if requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, finalResponse.Model, channelRequestedModelFromGin(c)) {
+		if finalResponse.Usage != nil {
+			usage.CacheCreationInputTokens = finalResponse.Usage.CacheCreationInputTokens
+		}
+		if (finalResponse.Status == "" || finalResponse.Status == "completed") && !hasBillableGrokChatUsage(usage) {
+			return nil, newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
+		}
 	}
 
 	// When the terminal event has an empty output array, reconstruct from
@@ -465,14 +777,16 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 
 	billingPayload, _ := json.Marshal(finalResponse)
 	return &OpenAIForwardResult{
-		RequestID:              requestID,
-		Usage:                  usage,
-		Model:                  originalModel,
-		BillingModel:           billingModel,
-		UpstreamModel:          upstreamModel,
-		Stream:                 false,
-		Duration:               time.Since(startTime),
-		UpstreamBillingPayload: billingPayload,
+		RequestID:                   requestID,
+		Usage:                       usage,
+		Model:                       originalModel,
+		BillingModel:                billingModel,
+		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
+		UpstreamResponseServiceTier: usage.ResponseServiceTier,
+		Stream:                      false,
+		Duration:                    time.Since(startTime),
+		UpstreamBillingPayload:      billingPayload,
 	}, nil
 }
 
@@ -511,6 +825,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	state.IncludeUsage = includeUsage
 
 	var usage OpenAIUsage
+	var tierObserver openAIResponseServiceTierObserver
 	var firstTokenMs *int
 	var billingPayload []byte
 	firstChunk := true
@@ -526,10 +841,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var intervalTicker *time.Ticker
 	if streamInterval > 0 {
 		intervalTicker = time.NewTicker(streamInterval)
@@ -542,19 +854,33 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
-			RequestID:              requestID,
-			Usage:                  usage,
-			Model:                  originalModel,
-			BillingModel:           billingModel,
-			UpstreamModel:          upstreamModel,
-			Stream:                 true,
-			Duration:               time.Since(startTime),
-			FirstTokenMs:           firstTokenMs,
-			UpstreamBillingPayload: append([]byte(nil), billingPayload...),
+			RequestID:                   requestID,
+			Usage:                       usage,
+			Model:                       originalModel,
+			BillingModel:                billingModel,
+			UpstreamModel:               upstreamModel,
+			UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
+			UpstreamResponseServiceTier: tierObserver.ServiceTier(),
+			Stream:                      true,
+			Duration:                    time.Since(startTime),
+			FirstTokenMs:                firstTokenMs,
+			UpstreamBillingPayload:      append([]byte(nil), billingPayload...),
 		}
 	}
 
+	requireUsage := requiresBillableGrokChatUsage(account, originalModel, billingModel, upstreamModel, channelRequestedModelFromGin(c))
+	missingUsage := func() error {
+		return newGrokMissingUsageFailoverError(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")))
+	}
+	terminalMissingUsage := false
+	canReleasePrelude := func() bool { return canReleaseChatPrelude(refusalDetector, requireUsage, usage) }
+	var matchedFailure error
+	// contentRejectedBeforeOutput is set when a content rejection was answered with
+	// the 400 JSON body, so no output reached the client and the result stays nil.
+	var contentRejectedBeforeOutput bool
 	processDataLine := func(payload string) bool {
+		// 保持大版本更新前的兼容口径：首 token 记录首个可解析的上游事件，
+		// 包括 response.created/response.in_progress 等前置事件。
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -570,15 +896,52 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			return false
 		}
 		refusalDetector.ObservePayload([]byte(payload))
-
+		// V06-T16：转换后的 Chat SSE 与原生 Responses 一样观测上游响应模型（只读审计）。
+		observeOpenAIResponseModel(c, []byte(payload), event.Type)
 		// 仅按兼容转换器支持的终止事件提取 usage，避免无意扩大事件语义。
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
 			billingPayload = append(billingPayload[:0], []byte(payload)...)
 		}
-		if isTerminalEvent && event.Response != nil && event.Response.Usage != nil {
-			usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
+		if event.Response != nil {
+			requireUsage = requireUsage || requiresBillableGrokChatUsage(nil, event.Response.Model)
 		}
+		if isTerminalEvent {
+			if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
+				if requireUsage {
+					usage.CacheCreationInputTokens = terminalUsage.CacheCreationInputTokens
+				}
+				// Cascaded gateways need observed usage even without client opt-in.
+				state.IncludeUsage = true
+			}
+		}
+		if event.Type == "response.failed" && !clientDisconnected {
+			matchedFailure = writeOpenAICompatResponseFailedRule(c, account, requestID, []byte(payload), false, writeChatCompletionsError)
+			if matchedFailure != nil {
+				return true
+			}
+			// Content-policy rejections are returned to the client, never failed over.
+			if errObj := chatContentRejectionBody([]byte(payload)); errObj != nil {
+				contentRejectedBeforeOutput = !clientOutputStarted
+				writeChatContentRejection(c, errObj)
+				matchedFailure = chatContentRejectionError(requestID, errObj)
+				return true
+			}
+			// No custom rule matched: stop before converting the failed terminal
+			// into chunks, so it can never be emitted as a Chat success.
+			matchedFailure = s.chatTerminalFailedFailover(c, account, requestID, []byte(payload), resp.Header)
+			return true
+		}
+		switch strings.TrimSpace(event.Type) {
+		case "response.completed", "response.done":
+			success := event.Response == nil || event.Response.Status == "" || event.Response.Status == "completed"
+			if success && requireUsage && !hasBillableGrokChatUsage(usage) {
+				terminalMissingUsage = true
+				return true // Finalize with the missing-usage error, not a success frame.
+			}
+		}
+		tierObserver.ObservePayload([]byte(payload), event.Type)
 
 		chunks := apicompat.ResponsesEventToChatChunks(&event, state)
 		if !clientDisconnected {
@@ -592,7 +955,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 					)
 					continue
 				}
-				if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
+				if !clientOutputStarted && !canReleasePrelude() {
 					pendingSSE = append(pendingSSE, sse)
 					continue
 				}
@@ -629,6 +992,15 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 
 	finalizeStream := func() (*OpenAIForwardResult, error) {
+		if matchedFailure != nil {
+			if !c.Writer.Written() || contentRejectedBeforeOutput {
+				return nil, matchedFailure
+			}
+			return resultWithUsage(), matchedFailure
+		}
+		if terminalMissingUsage {
+			return nil, missingUsage()
+		}
 		if finalChunks := apicompat.FinalizeResponsesChatStream(state); len(finalChunks) > 0 && !clientDisconnected {
 			for _, chunk := range finalChunks {
 				refusalDetector.ObserveChatChunk(chunk)
@@ -636,7 +1008,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				if err != nil {
 					continue
 				}
-				if !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
+				if !clientOutputStarted && !canReleasePrelude() {
 					pendingSSE = append(pendingSSE, sse)
 					continue
 				}
@@ -711,6 +1083,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+		if requireUsage && !hasBillableGrokChatUsage(usage) {
+			return nil, missingUsage()
+		}
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
@@ -834,8 +1209,20 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 		case <-intervalCh:
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
-			if time.Since(lastRead) < streamInterval {
+			if firstTokenMs == nil {
+				if time.Since(startTime) < streamInterval {
+					continue
+				}
+			} else if time.Since(lastRead) < streamInterval {
 				continue
+			}
+			if account.IsGrok() {
+				_ = resp.Body.Close()
+				if !clientDisconnected {
+					if failure := s.grokPreOutputIdleFailover(c, account, requestID, streamInterval, clientOutputStarted); failure != nil {
+						return nil, failure
+					}
+				}
 			}
 			if clientDisconnected {
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")

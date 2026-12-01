@@ -33,7 +33,7 @@ If the prior conversation contains a note about files at /tmp/compaction/segment
 
 func buildGrokCompactRequestBody(body []byte) ([]byte, error) {
 	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode compact request: %w", err)
 	}
 
@@ -91,7 +91,7 @@ func normalizeGrokCompactInput(value any) ([]any, error) {
 // under that type. The visible summary is added as conversation context.
 func convertOpenAICompactInputsForGrok(body []byte) ([]byte, error) {
 	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &payload); err != nil {
 		return nil, err
 	}
 	items, ok := payload["input"].([]any)
@@ -139,7 +139,7 @@ func convertOpenAICompactInputsForGrok(body []byte) ([]byte, error) {
 
 func convertGrokResponseToOpenAICompact(body []byte) ([]byte, error) {
 	var response map[string]any
-	if err := json.Unmarshal(body, &response); err != nil {
+	if err := decodeOpenAIJSONUseNumber(body, &response); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 	output, ok := response["output"].([]any)
