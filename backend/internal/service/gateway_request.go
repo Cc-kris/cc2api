@@ -193,7 +193,9 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 		if modelResult.Type != gjson.String {
 			return nil, fmt.Errorf("invalid model field type")
 		}
-		parsed.Model = modelResult.String()
+		// Clone: gjson returns a substring that aliases body, and the usage records keep
+		// Model after the request ends, which would pin the whole request body in memory.
+		parsed.Model = strings.Clone(modelResult.String())
 		if protocol == domain.PlatformAnthropic {
 			normalized := normalizeClaudeCodeLongContextModel(parsed.Model)
 			if normalized != parsed.Model {
@@ -215,8 +217,8 @@ func ParseGatewayRequest(body []byte, protocol string) (*ParsedRequest, error) {
 		parsed.Stream = streamResult.Bool()
 	}
 
-	// metadata.user_id: 直接路径提取，不需要严格类型校验
-	parsed.MetadataUserID = gjson.Get(jsonStr, "metadata.user_id").String()
+	// Copy the metadata ID before handing it to session selection and logging.
+	parsed.MetadataUserID = strings.Clone(gjson.Get(jsonStr, "metadata.user_id").String())
 
 	// thinking.type: enabled/adaptive 都视为开启
 	thinkingType := gjson.Get(jsonStr, "thinking.type").String()

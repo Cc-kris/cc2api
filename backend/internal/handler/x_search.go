@@ -2,14 +2,17 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 const standaloneGrokSearchKey = "standalone_grok_search"
@@ -24,6 +27,11 @@ type xSearchRequest struct {
 // XSearch exposes an independent capability endpoint while reusing the
 // Responses account selection, failover and response streaming path.
 func (h *OpenAIGatewayHandler) XSearch(c *gin.Context) {
+	// V06-T33 AC95：每次独立搜索调用在入口绑定一个服务端结算事件 ID。
+	// 换号重试复用同一个 ID；结算时它优先于 client ID，避免同名 client ID 合并独立扣款。
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(),
+		ctxkey.ForcedBillingRequestID, "web_search:"+uuid.NewString()))
+
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformGrok {
 		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Search is not available for this API key")

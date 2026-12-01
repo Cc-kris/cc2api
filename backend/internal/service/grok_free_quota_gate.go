@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	grokFreeQuotaQueryTimeout    = 5 * time.Second
-	grokFreeQuotaNegativeTTL     = time.Minute
-	grokFreeQuotaConcurrentLoads = 4
-	grokFreeQuotaSweepInterval   = 5 * time.Minute
+	grokFreeQuotaQueryTimeout     = 5 * time.Second
+	grokFreeQuotaNegativeTTL      = time.Minute
+	grokFreeQuotaConcurrentLoads  = 4
+	grokFreeQuotaSweepInterval    = 5 * time.Minute
 	grokFreeQuotaGateMinRetention = 5 * time.Minute
 	grokFreeQuotaGateMaxDuration  = time.Duration(1<<63 - 1)
 )

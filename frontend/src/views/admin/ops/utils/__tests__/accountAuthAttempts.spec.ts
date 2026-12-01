@@ -28,4 +28,13 @@ describe('Ops credential attempt details', () => {
     expect(Object.values(chineseReasons)).toHaveLength(10)
     expect(Object.values(chineseReasons).every(Boolean)).toBe(true)
   })
+
+  it('defines the detail labels and result filter text in English and Chinese', () => {
+    expect(en.admin.ops.errorDetail.apiKey).toBe('API Key')
+    expect(zh.admin.ops.errorDetail.apiKey).toBe('API Key')
+    expect(en.admin.ops.unifiedErrorDetail.fields.occurrenceTime).toBe('Occurrence Time')
+    expect(zh.admin.ops.unifiedErrorDetail.fields.occurrenceTime).toBe('发生时间')
+    expect(en.admin.ops.unifiedErrors.filter).toBe('Query')
+    expect(zh.admin.ops.unifiedErrors.filter).toBe('查询')
+  })
 })

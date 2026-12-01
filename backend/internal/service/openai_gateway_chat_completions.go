@@ -655,6 +655,59 @@ func (s *OpenAIGatewayService) chatTerminalFailedFailover(c *gin.Context, accoun
 	return failure
 }
 
+// chatContentRejectionBody returns the Chat error object for a response.failed
+// terminal that carries a content-policy code (moderation_blocked and similar).
+// It returns nil for every other terminal. Only sanitized upstream fields are kept.
+func chatContentRejectionBody(payload []byte) gin.H {
+	errObj := gjson.GetBytes(payload, "response.error")
+	if !errObj.Exists() {
+		return nil
+	}
+	body := []byte(`{"error":` + errObj.Raw + `}`)
+	if !isUserContentRejectionBody(body) {
+		return nil
+	}
+	errType := sanitizeUpstreamErrorMessage(strings.TrimSpace(gjson.GetBytes(body, "error.type").String()))
+	if errType == "" {
+		errType = "invalid_request_error"
+	}
+	message := sanitizeUpstreamErrorMessage(strings.TrimSpace(gjson.GetBytes(body, "error.message").String()))
+	if message == "" {
+		message = "Upstream rejected the request content"
+	}
+	out := gin.H{"type": errType, "message": message}
+	if code := sanitizeUpstreamErrorMessage(strings.TrimSpace(gjson.GetBytes(body, "error.code").String())); code != "" {
+		out["code"] = code
+	}
+	if param := sanitizeUpstreamErrorMessage(strings.TrimSpace(gjson.GetBytes(body, "error.param").String())); param != "" {
+		out["param"] = param
+	}
+	return out
+}
+
+// chatContentRejectionError is the internal error for a content rejection. It is
+// a plain error, so failover never switches accounts for it.
+func chatContentRejectionError(requestID string, errObj gin.H) error {
+	message, _ := errObj["message"].(string)
+	return fmt.Errorf("upstream content rejection (request_id=%s): %s", requestID, message)
+}
+
+// writeChatContentRejection writes a content rejection to the client and marks the
+// response committed, so the handler's generic 502 fallback stays silent. Before
+// any byte is written it sends a 400 JSON error. After output has started it sends
+// one SSE error frame and nothing else (no finish, no [DONE]).
+func writeChatContentRejection(c *gin.Context, errObj gin.H) {
+	MarkResponseCommitted(c)
+	if !c.Writer.Written() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errObj})
+		return
+	}
+	encoded, _ := json.Marshal(gin.H{"error": errObj})
+	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", encoded); err == nil {
+		c.Writer.Flush()
+	}
+}
+
 // handleChatBufferedStreamingResponse reads all Responses SSE events from the
 // upstream, finds the terminal event, converts to a Chat Completions JSON
 // response, and writes it to the client.
@@ -669,9 +722,13 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai chat_completions buffered", requestID, func(payload []byte) error {
+	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID, func(payload []byte) error {
 		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeChatCompletionsError); err != nil {
 			return err
+		}
+		if errObj := chatContentRejectionBody(payload); errObj != nil {
+			writeChatContentRejection(c, errObj)
+			return chatContentRejectionError(requestID, errObj)
 		}
 		// No custom rule matched: an ordinary failed terminal must not become a Chat success.
 		return s.chatTerminalFailedFailover(c, account, requestID, payload, resp.Header)
@@ -725,6 +782,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
 		UpstreamResponseServiceTier: usage.ResponseServiceTier,
 		Stream:                      false,
 		Duration:                    time.Since(startTime),
@@ -783,10 +841,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var intervalTicker *time.Ticker
 	if streamInterval > 0 {
 		intervalTicker = time.NewTicker(streamInterval)
@@ -804,6 +859,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
+			UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
 			UpstreamResponseServiceTier: tierObserver.ServiceTier(),
 			Stream:                      true,
 			Duration:                    time.Since(startTime),
@@ -819,6 +875,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	terminalMissingUsage := false
 	canReleasePrelude := func() bool { return canReleaseChatPrelude(refusalDetector, requireUsage, usage) }
 	var matchedFailure error
+	// contentRejectedBeforeOutput is set when a content rejection was answered with
+	// the 400 JSON body, so no output reached the client and the result stays nil.
+	var contentRejectedBeforeOutput bool
 	processDataLine := func(payload string) bool {
 		// 保持大版本更新前的兼容口径：首 token 记录首个可解析的上游事件，
 		// 包括 response.created/response.in_progress 等前置事件。
@@ -837,6 +896,8 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			return false
 		}
 		refusalDetector.ObservePayload([]byte(payload))
+		// V06-T16：转换后的 Chat SSE 与原生 Responses 一样观测上游响应模型（只读审计）。
+		observeOpenAIResponseModel(c, []byte(payload), event.Type)
 		// 仅按兼容转换器支持的终止事件提取 usage，避免无意扩大事件语义。
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
@@ -858,6 +919,13 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if event.Type == "response.failed" && !clientDisconnected {
 			matchedFailure = writeOpenAICompatResponseFailedRule(c, account, requestID, []byte(payload), false, writeChatCompletionsError)
 			if matchedFailure != nil {
+				return true
+			}
+			// Content-policy rejections are returned to the client, never failed over.
+			if errObj := chatContentRejectionBody([]byte(payload)); errObj != nil {
+				contentRejectedBeforeOutput = !clientOutputStarted
+				writeChatContentRejection(c, errObj)
+				matchedFailure = chatContentRejectionError(requestID, errObj)
 				return true
 			}
 			// No custom rule matched: stop before converting the failed terminal
@@ -925,7 +993,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	finalizeStream := func() (*OpenAIForwardResult, error) {
 		if matchedFailure != nil {
-			if !c.Writer.Written() {
+			if !c.Writer.Written() || contentRejectedBeforeOutput {
 				return nil, matchedFailure
 			}
 			return resultWithUsage(), matchedFailure
@@ -1147,6 +1215,14 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				}
 			} else if time.Since(lastRead) < streamInterval {
 				continue
+			}
+			if account.IsGrok() {
+				_ = resp.Body.Close()
+				if !clientDisconnected {
+					if failure := s.grokPreOutputIdleFailover(c, account, requestID, streamInterval, clientOutputStarted); failure != nil {
+						return nil, failure
+					}
+				}
 			}
 			if clientDisconnected {
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")

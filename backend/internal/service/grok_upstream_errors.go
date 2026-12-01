@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 // isGrokContentPolicyRejection identifies request-scoped safety refusals from
@@ -197,7 +199,37 @@ func (s *OpenAIGatewayService) shouldFailoverGrokUpstreamError(ctx context.Conte
 	}
 	// An endpoint can reject the method even when another account supports it.
 	// Switch accounts for this request without imposing an account-wide cooldown.
-	return statusCode == http.StatusMethodNotAllowed || s.shouldFailoverUpstreamError(ctx, statusCode)
+	return statusCode == http.StatusMethodNotAllowed || isGrokDecoderCompatibilityError(statusCode, responseBody) ||
+		s.shouldFailoverUpstreamError(ctx, statusCode)
+}
+
+// isGrokDecoderCompatibilityError recognizes provider input-decoder failures.
+// Ordinary request validation errors retain the existing policy.
+func isGrokDecoderCompatibilityError(statusCode int, body []byte) bool {
+	if statusCode != http.StatusUnprocessableEntity || len(body) == 0 {
+		return false
+	}
+	matches := func(message string) bool {
+		decoder := strings.Contains(message, "untagged enum") || strings.Contains(message, "decode") || strings.Contains(message, "deserializ")
+		modelInput := strings.Contains(message, "modelinput") || strings.Contains(message, "model input") ||
+			strings.Contains(message, "input[") || strings.Contains(message, "input.")
+		chatContent := (strings.Contains(message, "messages[") || strings.Contains(message, "messages.")) &&
+			strings.Contains(message, "content") && strings.Contains(message, "did not match any variant")
+		return decoder && (modelInput || chatContent)
+	}
+	if !json.Valid(body) {
+		return matches(strings.ToLower(string(body)))
+	}
+	return grokErrorMessageMatches(body, matches)
+}
+
+func grokErrorMessageMatches(body []byte, matches func(string) bool) bool {
+	for _, path := range []string{"error.message", "error.error", "error", "message", "detail"} {
+		if field := gjson.GetBytes(body, path); field.Type == gjson.String && matches(strings.ToLower(strings.TrimSpace(field.String()))) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyGrokForbiddenPolicy applies an administrator's existing temporary

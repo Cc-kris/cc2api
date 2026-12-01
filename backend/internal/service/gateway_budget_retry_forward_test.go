@@ -129,6 +129,7 @@ func TestGatewayService_Forward_BudgetRetryRewritesMinimalMaxTokens(t *testing.T
 				require.Equal(t, int64(BudgetRectifyBudgetTokens), gjson.GetBytes(retry, "thinking.budget_tokens").Int())
 				require.Equal(t, "enabled", gjson.GetBytes(retry, "thinking.type").String())
 				require.Equal(t, "hi", gjson.GetBytes(retry, "messages.0.content").String())
+				require.Equal(t, retry, parsed.Body, "successful retry must commit the exact sent body")
 			} else {
 				var upstreamErr *UpstreamFailoverError
 				require.ErrorAs(t, err, &upstreamErr)
@@ -136,6 +137,7 @@ func TestGatewayService_Forward_BudgetRetryRewritesMinimalMaxTokens(t *testing.T
 				require.Equal(t, http.StatusBadRequest, upstreamErr.StatusCode)
 				require.False(t, c.Writer.Written())
 				require.Empty(t, rec.Body.String())
+				require.Equal(t, original, string(parsed.Body), "failed attempt must leave the original body unchanged")
 			}
 		})
 	}

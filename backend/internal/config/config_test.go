@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,37 @@ func TestLoadModelsListReadMaxBytes(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want, cfg.Gateway.ModelsListReadMaxBytes)
+		})
+	}
+}
+
+func TestLoadTokenRefreshPoolSettings(t *testing.T) {
+	keys := [6]string{
+		"TOKEN_REFRESH_CANDIDATE_PAGE_SIZE", "TOKEN_REFRESH_PROVIDER_CONCURRENCY", "TOKEN_REFRESH_PROVIDER_QPS",
+		"TOKEN_REFRESH_PROVIDER_FAILURE_THRESHOLD", "TOKEN_REFRESH_ATTEMPT_TIMEOUT_SECONDS", "TOKEN_REFRESH_CYCLE_TIMEOUT_SECONDS",
+	}
+	for _, tc := range []struct {
+		name     string
+		override bool
+		want     [6]int
+	}{
+		{name: "defaults", want: [6]int{200, 4, 2, 3, 15, 240}},
+		{name: "environment", override: true, want: [6]int{64, 8, 12, 5, 20, 480}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			for i, key := range keys {
+				value := ""
+				if tc.override {
+					value = strconv.Itoa(tc.want[i])
+				}
+				t.Setenv(key, value)
+			}
+			cfg, err := Load()
+			require.NoError(t, err)
+			pool := cfg.TokenRefresh
+			require.Equal(t, tc.want, [6]int{pool.CandidatePageSize, pool.ProviderConcurrency, pool.ProviderQPS,
+				pool.ProviderFailureThreshold, pool.AttemptTimeoutSeconds, pool.CycleTimeoutSeconds})
 		})
 	}
 }

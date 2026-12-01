@@ -46,6 +46,16 @@ func (s *OpenAIGatewayService) guardResponsesFirstOutput(ctx context.Context, re
 	if s.cfg != nil {
 		idle = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
 	}
+	// Grok keeps a bounded pre-output watchdog even when the global interval is
+	// unset, so a hung upstream is released instead of pinning the request
+	// forever (V06-AC63).
+	if account != nil && account.Platform == PlatformGrok {
+		configured := 0
+		if s.cfg != nil {
+			configured = s.cfg.Gateway.StreamDataIntervalTimeout
+		}
+		idle = resolveGrokStreamIdleTimeout(configured)
+	}
 	var keepalive time.Duration
 	if s.cfg != nil {
 		keepalive = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second

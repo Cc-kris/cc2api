@@ -210,6 +210,7 @@ type SystemSettings struct {
 	OpenAICodexClientVersionSynced         string `json:"openai_codex_client_version_synced"`
 	GrokDefaultTextModel                   string `json:"grok_default_text_model"`
 	GrokCrossClientModelMapEnabled         bool   `json:"grok_cross_client_model_map_enabled"`
+	GrokDefaultBaseURLMode                 string `json:"grok_default_base_url_mode"`
 	OpenAICodexVersionAutoSyncEnabled      bool   `json:"openai_codex_version_auto_sync_enabled"`
 	ClaudeCodeClientVersion                string `json:"claude_code_client_version"`
 	ClaudeCodeClientVersionSynced          string `json:"claude_code_client_version_synced"`

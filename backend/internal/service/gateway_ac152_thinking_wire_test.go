@@ -105,6 +105,7 @@ func TestGatewayService_AC152SignatureRetryFollowsMappedProtocol(t *testing.T) {
 		name, mappedModel      string
 		responses              []string // Empty entry means success; otherwise an upstream 400 message.
 		disableAPIKeyRectifier bool
+		passthrough            bool
 	}{
 		{name: "strict retries thinking once", mappedModel: strictModel, responses: []string{strictError, ""}},
 		{name: "strict repeated thinking error stops", mappedModel: strictModel, responses: []string{strictError, "Still invalid thinking signature"}},
@@ -113,13 +114,17 @@ func TestGatewayService_AC152SignatureRetryFollowsMappedProtocol(t *testing.T) {
 		{name: "strict API key rectifier off", mappedModel: strictModel, responses: []string{strictError}, disableAPIKeyRectifier: true},
 		{name: "passback required does not rectify", mappedModel: "deepseek-v4-pro", responses: []string{strictError}},
 		{name: "unknown does not rectify", mappedModel: "yi-large", responses: []string{strictError}},
+		{name: "strict passthrough preserves history on success", mappedModel: strictModel, responses: []string{""}, passthrough: true},
+		{name: "strict passthrough does not rectify", mappedModel: strictModel, responses: []string{strictError}, passthrough: true},
+		{name: "passback required passthrough does not rectify", mappedModel: "deepseek-v4-pro", responses: []string{strictError}, passthrough: true},
+		{name: "unknown passthrough does not rectify", mappedModel: "yi-large", responses: []string{strictError}, passthrough: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			account := newAnthropicAPIKeyAccountForTest()
 			account.Credentials["base_url"] = upstreamURL
 			account.Credentials["api_key"] = fixtureKey
 			account.Credentials["model_mapping"] = map[string]any{clientModel: tc.mappedModel}
-			account.Extra["anthropic_passthrough"] = false
+			account.Extra["anthropic_passthrough"] = tc.passthrough
 			mappedRequest := strings.Replace(original, clientModel, tc.mappedModel, 1)
 			var bodies [][]byte
 			upstream := ac152ThinkingSignatureUpstream(func(req *http.Request, proxy string, accountID int64, concurrency int) (*http.Response, error) {
@@ -156,7 +161,7 @@ func TestGatewayService_AC152SignatureRetryFollowsMappedProtocol(t *testing.T) {
 			result, err := svc.Forward(c.Request.Context(), c, account, parsed)
 
 			require.Len(t, bodies, len(tc.responses))
-			if tc.mappedModel == strictModel {
+			if tc.mappedModel == strictModel && !tc.passthrough {
 				require.JSONEq(t, strings.Replace(mappedRequest, redacted, "", 1), string(bodies[0]), "strict prefilter removes the unsigned redacted block, but retains signed thinking")
 			} else {
 				require.Equal(t, mappedRequest, string(bodies[0]), "preserve the full history byte-for-byte after model mapping")
@@ -196,6 +201,7 @@ func TestGatewayService_AC152SignatureRetryFollowsMappedProtocol(t *testing.T) {
 				require.Equal(t, terminal, gjson.GetBytes(failover.ResponseBody, "error.message").String())
 				require.False(t, c.Writer.Written())
 				require.Empty(t, recorder.Body.String())
+				require.Equal(t, original, string(parsed.Body), "failed attempts must not commit their body")
 				return
 			}
 			require.NoError(t, err)
@@ -205,6 +211,9 @@ func TestGatewayService_AC152SignatureRetryFollowsMappedProtocol(t *testing.T) {
 			require.NotContains(t, recorder.Body.String(), strictError)
 			require.Equal(t, 7, result.Usage.InputTokens)
 			require.Equal(t, 3, result.Usage.OutputTokens)
+			if len(bodies) > 1 {
+				require.Equal(t, bodies[len(bodies)-1], parsed.Body, "successful retry must commit the exact sent body")
+			}
 		})
 	}
 }

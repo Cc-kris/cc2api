@@ -27,7 +27,7 @@ func TestHandleStreamingResponsePassthroughBareErrorTerminalWrittenOnce(t *testi
 	svc := &OpenAIGatewayService{cfg: &config.Config{}}
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(upstream))}
 
-	result, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, &Account{ID: 413, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, time.Now(), "gpt-5.5", "gpt-5.5")
+	result, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, &Account{ID: 413, Platform: PlatformOpenAI, Type: AccountTypeOAuth}, time.Now(), "gpt-5.5", "gpt-5.5")
 	require.Error(t, err)
 	require.NotNil(t, result)
 	require.True(t, ResponsesTerminalEventWritten(c))

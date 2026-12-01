@@ -330,6 +330,7 @@ func buildUnifiedErrorClassifiedWhere(filter *service.OpsUnifiedErrorListFilter,
 
 func unifiedErrorCategorySQL() string {
 	return `CASE
+      WHEN LOWER(BTRIM(error_phase)) = 'account_auth' THEN 'upstream'
       WHEN ` + unifiedSQLImageWebSocketHTTPFallbackExpr() + ` THEN 'platform'
 	      WHEN text_blob LIKE '%request body is incomplete%' OR text_blob LIKE '%incomplete_body%' OR (LOWER(error_phase) = 'request' AND text_blob LIKE '%unexpected eof%') OR ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND (LOWER(error_phase) = 'request' AND (LOWER(error_owner) = 'client' OR LOWER(error_source) = 'client_request')) AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%')) THEN 'client'
 	      WHEN ` + unifiedSQLHasUpstreamEvidenceExpr() + ` AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%') THEN 'upstream'
@@ -351,6 +352,7 @@ func unifiedErrorCategorySQL() string {
 
 func unifiedErrorSubcategorySQL() string {
 	return `CASE
+      WHEN LOWER(BTRIM(error_phase)) = 'account_auth' THEN 'account_auth'
       WHEN ` + unifiedSQLImageWebSocketHTTPFallbackExpr() + ` THEN 'platform_internal_error'
 	      WHEN text_blob LIKE '%request body is incomplete%' OR text_blob LIKE '%incomplete_body%' OR (LOWER(error_phase) = 'request' AND text_blob LIKE '%unexpected eof%') OR ((NOT ` + unifiedSQLHasUpstreamEvidenceExpr() + `) AND LOWER(error_phase) = 'request' AND (LOWER(error_owner) = 'client' OR LOWER(error_source) = 'client_request') AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%')) THEN 'client_disconnect_error'
 	      WHEN ` + unifiedSQLHasUpstreamEvidenceExpr() + ` AND (text_blob LIKE '%context canceled%' OR text_blob LIKE '%client canceled%' OR text_blob LIKE '%request canceled%' OR text_blob LIKE '%cancelled%' OR text_blob LIKE '%broken pipe%' OR text_blob LIKE '%connection reset%' OR text_blob LIKE '%client disconnected%') THEN 'upstream_context_canceled'

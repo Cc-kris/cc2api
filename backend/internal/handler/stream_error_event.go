@@ -157,14 +157,8 @@ func writeResponsesFailedSSE(c *gin.Context, errType, message string) bool {
 
 // inboundIsResponses 判断当前请求是否落在任何 /responses 路由上。
 //
-// 不能直接用 GetInboundEndpoint(c) == EndpointResponses 比较，因为
-// NormalizeInboundEndpoint 只识别包含 "/v1/responses" 子串的路径；
-// 项目里实际注册了多组路由（gateway_v1、top-level bare、codex direct），
-// 其中 r.POST("/responses", ...) 和 codexDirect.POST("/responses", ...)
-// 的 c.FullPath() 不含 "/v1/" 前缀，会被归一化为原始路径，
-// 导致协议合规终止事件没法发出去。
-//
-// 这里用 FullPath 的后缀判断，覆盖所有变体：
+// 协议内失败事件适用于整个 Responses 家族，包括独立归类的 Compact。
+// 这里优先使用已匹配的 Gin 路由模式，覆盖所有变体：
 //   - /v1/responses
 //   - /v1/responses/compact
 //   - /responses

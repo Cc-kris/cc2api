@@ -1259,8 +1259,11 @@ function apiToForm(channel: Channel): PlatformSection[] {
     const codexImageOrchestratorGroupID = typeof codexImageGenerationBridge?.orchestrator_group_id === 'number'
       ? codexImageGenerationBridge.orchestrator_group_id
       : null
-    const bedrockCCCompat = fc?.bedrock_cc_compat as Record<string, boolean> | undefined
-    const bedrockCCCompatEnabled = bedrockCCCompat?.[platform] === true
+    const bedrockCCCompat = fc?.bedrock_cc_compat
+    // legacy 形态为布尔值（对所有平台生效），新形态为 per-platform map。
+    const bedrockCCCompatEnabled = typeof bedrockCCCompat === 'boolean'
+      ? bedrockCCCompat
+      : (bedrockCCCompat as Record<string, boolean> | undefined)?.[platform] === true
 
     sections.push({
       platform,

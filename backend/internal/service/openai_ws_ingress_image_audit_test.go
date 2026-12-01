@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,12 +19,22 @@ import (
 // relays upstream text frames to the client. Partial image and terminal image frames
 // are realistic inert fixtures. A non-image delta is the control.
 func TestIngressCtxPoolImageFramesRelayBoundary(t *testing.T) {
+	for _, terminalType := range []string{"response.completed", "response.done"} {
+		t.Run(terminalType, func(t *testing.T) {
+			verifyIngressCtxPoolImageFramesRelay(t, terminalType)
+		})
+	}
+}
+
+func verifyIngressCtxPoolImageFramesRelay(t *testing.T, terminalType string) {
+	t.Helper()
 	const (
-		created = `{"type":"response.created","response":{"id":"resp_ing_img","model":"gpt-5.4"}}`
-		partial = `{"type":"response.image_generation_call.partial_image","partial_image_b64":"inert-partial","partial_image_index":0,"output_format":"png"}`
-		delta   = `{"type":"response.output_text.delta","delta":"inert-text"}`
-		done    = `{"type":"response.completed","response":{"id":"resp_ing_img","model":"gpt-5.4","output":[{"id":"ig_ing_1","type":"image_generation_call","status":"in_progress","result":"inert-final"}],"usage":{"input_tokens":1000,"output_tokens":1000}}}`
+		created  = `{"type":"response.created","response":{"id":"resp_ing_img","model":"gpt-5.4"}}`
+		partial  = `{"type":"response.image_generation_call.partial_image","partial_image_b64":"inert-partial","partial_image_index":0,"output_format":"png"}`
+		delta    = `{"type":"response.output_text.delta","delta":"inert-text"}`
+		terminal = `{"type":"TERMINAL_TYPE","response":{"id":"resp_ing_img","model":"gpt-5.4","output":[{"id":"ig_ing_1","type":"image_generation_call","status":"in_progress","result":"inert-final"},{"id":"ig_ing_2","type":"image_generation_call","status":"in_progress"},{"id":"msg_ing_1","type":"message","status":"in_progress","content":[]}],"usage":{"input_tokens":1000,"output_tokens":1000}}}`
 	)
+	done := strings.Replace(terminal, "TERMINAL_TYPE", terminalType, 1)
 	svc := newTierPathCtxPoolService([][]byte{[]byte(created), []byte(partial), []byte(delta), []byte(done)})
 	account := tierPathAPIKeyAccount(map[string]any{"responses_websockets_v2_enabled": true})
 
@@ -79,12 +90,15 @@ func TestIngressCtxPoolImageFramesRelayBoundary(t *testing.T) {
 		cancelRead()
 		require.NoError(t, readErr)
 		frames = append(frames, append([]byte(nil), event...))
-		if gjson.GetBytes(event, "type").String() == "response.completed" {
+		if gjson.GetBytes(event, "type").String() == terminalType {
 			break
 		}
 	}
 	select {
-	case <-resultCh:
+	case result := <-resultCh:
+		require.Equal(t, "resp_ing_img", result.RequestID)
+		require.Equal(t, 1000, result.Usage.InputTokens)
+		require.Equal(t, 1000, result.Usage.OutputTokens)
 	case <-time.After(3 * time.Second):
 		t.Fatal("no turn result callback")
 	}
@@ -99,6 +113,6 @@ func TestIngressCtxPoolImageFramesRelayBoundary(t *testing.T) {
 	require.Equal(t, created, string(frames[0]))
 	require.Equal(t, partial, string(frames[1]), "partial image frame must be byte-identical")
 	require.Equal(t, delta, string(frames[2]), "non-image control must be byte-identical")
-	require.Equal(t, "completed", gjson.GetBytes(frames[3], "response.output.0.status").String(), "terminal nested status normalized")
-	require.Equal(t, "inert-final", gjson.GetBytes(frames[3], "response.output.0.result").String(), "terminal result retained")
+	wantTerminal := strings.Replace(done, `"status":"in_progress"`, `"status":"completed"`, 1)
+	require.JSONEq(t, wantTerminal, string(frames[3]), "only the nested image status should change")
 }

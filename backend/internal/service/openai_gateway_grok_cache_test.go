@@ -722,7 +722,7 @@ func TestGrokFreeRequestClientSearchFunctionUsesDefaultAccountPolicy(t *testing.
 	require.Equal(t, "x_search", tools[2].Get("type").String())
 }
 
-func TestGrokFreeRequestToolChoiceNoneUsesSafeCacheRoute(t *testing.T) {
+func TestGrokFreeRequestToolChoiceNonePreservesDeclarations(t *testing.T) {
 	account := healthyGrokOAuthGatewayTestAccount(9016, "access-token")
 	account.Credentials["subscription_tier"] = "free"
 	c := newGrokCacheTestContext(9016)
@@ -731,12 +731,7 @@ func TestGrokFreeRequestToolChoiceNoneUsesSafeCacheRoute(t *testing.T) {
 	patched, err := applyGrokFreeRequestToolCacheRoute(c, body, body, account, "isolated-id")
 
 	require.NoError(t, err)
-	tools := gjson.GetBytes(patched, "tools").Array()
-	require.Len(t, tools, 3)
-	require.Equal(t, "view_image", tools[0].Get("name").String())
-	require.Equal(t, "web_search", tools[1].Get("type").String())
-	require.Equal(t, "x_search", tools[2].Get("type").String())
-	require.Equal(t, "none", gjson.GetBytes(patched, "tool_choice").String())
+	require.Equal(t, body, patched)
 }
 
 func TestApplyGrokCacheIdentityRecognizesResponsesLiteAdditionalTools(t *testing.T) {

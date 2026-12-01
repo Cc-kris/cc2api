@@ -66,9 +66,10 @@ func (s *UsageLogRepoSuite) createUsageLog(user *service.User, apiKey *service.A
 
 func (s *UsageLogRepoSuite) resetDashboardUsageFacts() {
 	_, err := s.tx.ExecContext(s.ctx, `
+		DELETE FROM usage_upstream_attempts;
+		DELETE FROM usage_logs;
 		DELETE FROM usage_dashboard_hourly;
 		DELETE FROM usage_dashboard_daily;
-		DELETE FROM usage_logs;
 	`)
 	s.Require().NoError(err, "reset dashboard usage facts")
 }

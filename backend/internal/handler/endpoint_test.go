@@ -32,7 +32,7 @@ func TestNormalizeInboundEndpoint(t *testing.T) {
 		// Prefixed paths (antigravity, openai).
 		{"/antigravity/v1/messages", EndpointMessages},
 		{"/openai/v1/responses", EndpointResponses},
-		{"/openai/v1/responses/compact", EndpointResponses},
+		{"/openai/v1/responses/compact", EndpointResponsesCompact},
 		{"/openai/v1/images/generations", EndpointImagesGenerations},
 		{"/openai/v1/images/edits", EndpointImagesEdits},
 		{"/antigravity/v1beta/models/gemini:generateContent", EndpointGeminiModels},
@@ -43,9 +43,12 @@ func TestNormalizeInboundEndpoint(t *testing.T) {
 
 		// Responses family: bare root, compact tail, and no false match on
 		// a longer segment that merely starts with "responses".
-		{"/v1/responses/compact", EndpointResponses},
+		{"/v1/responses/compact", EndpointResponsesCompact},
 		{"/v1/responses-fake", "/v1/responses-fake"},
+		{"/responses-fake", "/responses-fake"},
+		{"/backend-api/codex/responses-fake/compact", "/backend-api/codex/responses-fake/compact"},
 		{"/openai/v1/responses-fake/compact", "/openai/v1/responses-fake/compact"},
+		{"/unrelated/responses/compact", "/unrelated/responses/compact"},
 
 		// Unknown path is returned as-is.
 		{"/v1/embeddings", "/v1/embeddings"},
@@ -79,8 +82,9 @@ func TestDeriveUpstreamEndpoint(t *testing.T) {
 
 		// OpenAI — always /v1/responses.
 		{"openai responses root", EndpointResponses, "/v1/responses", service.PlatformOpenAI, EndpointResponses},
-		{"openai responses compact", EndpointResponses, "/openai/v1/responses/compact", service.PlatformOpenAI, "/v1/responses/compact"},
-		{"openai responses nested", EndpointResponses, "/openai/v1/responses/compact/detail", service.PlatformOpenAI, "/v1/responses/compact/detail"},
+		{"openai responses compact", EndpointResponsesCompact, "/openai/v1/responses/compact", service.PlatformOpenAI, EndpointResponsesCompact},
+		{"openai responses nested", EndpointResponsesCompact, "/openai/v1/responses/compact/detail", service.PlatformOpenAI, EndpointResponsesCompact + "/detail"},
+		{"openai compact without raw path", EndpointResponsesCompact, "", service.PlatformOpenAI, EndpointResponsesCompact},
 		{"openai from messages", EndpointMessages, "/v1/messages", service.PlatformOpenAI, EndpointResponses},
 		{"openai from completions", EndpointChatCompletions, "/v1/chat/completions", service.PlatformOpenAI, EndpointResponses},
 		{"openai image generations", EndpointImagesGenerations, "/v1/images/generations", service.PlatformOpenAI, EndpointImagesGenerations},
@@ -142,6 +146,50 @@ func TestInboundEndpointMiddleware(t *testing.T) {
 	router.ServeHTTP(rec, req)
 
 	require.Equal(t, EndpointMessages, captured)
+}
+
+func TestAC150InboundEndpointUsesConcreteWildcardPath(t *testing.T) {
+	for _, withMiddleware := range []bool{true, false} {
+		mode := "getter fallback"
+		if withMiddleware {
+			mode = "with middleware"
+		}
+		t.Run(mode, func(t *testing.T) {
+			router := gin.New()
+			if withMiddleware {
+				router.Use(InboundEndpointMiddleware())
+			}
+			capture := func(c *gin.Context) {
+				c.String(http.StatusOK, "%s", GetInboundEndpoint(c))
+			}
+			for _, root := range []string{"/v1/responses", "/responses", "/backend-api/codex/responses"} {
+				router.POST(root, capture)
+				router.POST(root+"/*subpath", capture)
+			}
+			router.POST("/v1beta/models/*modelAction", capture)
+			for _, root := range []string{"/v1/responses", "/responses", "/backend-api/codex/responses"} {
+				for _, tc := range []struct{ suffix, want string }{
+					{"", EndpointResponses},
+					{"/compact", "/v1/responses/compact"},
+					{"/compact/detail", "/v1/responses/compact"},
+					{"/resp_fixture/cancel", EndpointResponses},
+					{"/compact-fake", EndpointResponses},
+				} {
+					path := root + tc.suffix
+					t.Run(path, func(t *testing.T) {
+						rec := httptest.NewRecorder()
+						router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+						require.Equal(t, http.StatusOK, rec.Code)
+						require.Equal(t, tc.want, rec.Body.String())
+					})
+				}
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-fixture:generateContent", nil))
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, EndpointGeminiModels, rec.Body.String())
+		})
+	}
 }
 
 func TestGetInboundEndpoint_FallbackWithoutMiddleware(t *testing.T) {

@@ -76,6 +76,13 @@ func TestGatewayHandlerChat_AC149CommittedFailureSQLBilling(t *testing.T) {
 	)
 }
 
+func TestGatewayHandlerMessages_AC149CommittedFailureSQLBilling(t *testing.T) {
+	exerciseAC149CommittedFailureSQLBilling(t,
+		"/v1/messages", `{"model":"claude-sonnet-4-6","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"hello"}]}`,
+		(*GatewayHandler).Messages, `"text":"partial"`, "message_stop",
+	)
+}
+
 func exerciseAC149CommittedFailureSQLBilling(t *testing.T, path, body string, serve func(*GatewayHandler, *gin.Context), delta, successTerminal string) {
 	t.Helper()
 	db := openAC149BillingPostgres(t)
@@ -141,7 +148,12 @@ func exerciseAC149CommittedFailureSQLBilling(t *testing.T, path, body string, se
 			require.Contains(t, out, `"code":"`+tc.code+`"`)
 		} else {
 			require.Equal(t, 1, strings.Count(out, `"error":{`))
-			require.Contains(t, out, `"type":"`+tc.code+`"`)
+			code := tc.code
+			if path == "/v1/messages" && code == "overloaded_error" {
+				// Native Messages maps explicit upstream error events through the failover policy.
+				code = "upstream_error"
+			}
+			require.Contains(t, out, `"type":"`+code+`"`)
 		}
 		require.NotContains(t, out, successTerminal)
 		require.NotContains(t, out, "data: [DONE]")

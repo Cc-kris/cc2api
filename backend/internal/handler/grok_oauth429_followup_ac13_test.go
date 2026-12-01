@@ -37,11 +37,17 @@ func (r *ac13GrokAccountRepo) SetRateLimited(_ context.Context, _ int64, _ time.
 // follow-up; a 500 on that follow-up stops the request even when more OAuth
 // accounts remain schedulable. Synthetic fixtures only; no network.
 func TestGrokResponsesAC13OAuth429ThenFollowup500StopsWithoutThirdAccount(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { testGrokResponsesAC13OAuth429Followup(t, false) })
+	t.Run("any error failover with same-account retries", func(t *testing.T) { testGrokResponsesAC13OAuth429Followup(t, true) })
+}
+
+func testGrokResponsesAC13OAuth429Followup(t *testing.T, anyError bool) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	const firstID, secondID, thirdID int64 = 13001, 13002, 13003
 	const origin = "https://grok-ac13-fixture.invalid"
 	const path = "/v1/responses"
-	group := &service.Group{ID: 13000, Platform: service.PlatformGrok, Status: service.StatusActive}
+	group := &service.Group{ID: 13000, Platform: service.PlatformGrok, Status: service.StatusActive, FailoverOnAnyError: anyError}
 	repo := &ac13GrokAccountRepo{}
 	for priority, id := range []int64{firstID, secondID, thirdID} {
 		repo.accounts = append(repo.accounts, service.Account{
@@ -57,6 +63,8 @@ func TestGrokResponsesAC13OAuth429ThenFollowup500StopsWithoutThirdAccount(t *tes
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
 	cfg.Gateway.MaxAccountSwitches = 3
+	cfg.Gateway.FailoverOnAnyError = anyError
+	cfg.Gateway.FailoverSameAccountRetries = 2
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	usage := &streamBillingUsageLogRepo{}

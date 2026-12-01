@@ -351,15 +351,24 @@ func (c *Channel) IsWebSearchEmulationEnabled(platform string) bool {
 	return ok && enabled
 }
 
-// IsBedrockCCCompatEnabled 返回该渠道是否启用了 Bedrock CC 兼容模式。
-// 一旦启用，该渠道下所有请求都会应用 CC 兼容转换，不区分账号 platform。
+// IsBedrockCCCompatEnabled 返回该渠道对指定账号 platform 是否启用了 Bedrock CC 兼容模式。
+//
+// 支持两种已保存形态：
+//   - 新形态：per-platform map，如 {"anthropic": true}，只对 map 中值为 true 的平台生效。
+//   - legacy 形态：布尔值 true，对所有平台生效（兼容旧数据）。
 func (c *Channel) IsBedrockCCCompatEnabled(platform string) bool {
 	if c == nil || c.FeaturesConfig == nil {
 		return false
 	}
-	// 直接检查 bedrock_cc_compat 开关，不再检查 platform 子字段
-	enabled, ok := c.FeaturesConfig[featureKeyBedrockCCCompat].(bool)
-	return ok && enabled
+	switch v := c.FeaturesConfig[featureKeyBedrockCCCompat].(type) {
+	case bool:
+		return v
+	case map[string]any:
+		enabled, ok := v[platform].(bool)
+		return ok && enabled
+	default:
+		return false
+	}
 }
 
 // deepCopyFeaturesConfig creates a deep copy of FeaturesConfig to prevent cache pollution.

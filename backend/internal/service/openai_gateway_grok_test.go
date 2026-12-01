@@ -927,7 +927,7 @@ func TestNormalizeGrokMediaModelForEndpoint(t *testing.T) {
 		{name: "image quality passthrough", endpoint: GrokMediaEndpointImagesGenerations, model: "grok-imagine-image-quality", want: "grok-imagine-image-quality"},
 		{name: "image fast passthrough", endpoint: GrokMediaEndpointImagesGenerations, model: "grok-imagine-image", want: "grok-imagine-image"},
 		{name: "video passthrough", endpoint: GrokMediaEndpointVideosGenerations, model: "grok-imagine-video", want: "grok-imagine-video"},
-		{name: "video 1.5 text-only fallback", endpoint: GrokMediaEndpointVideosGenerations, model: "grok-imagine-video-1.5", want: "grok-imagine-video"},
+		{name: "video 1.5 text-only keeps requested model", endpoint: GrokMediaEndpointVideosGenerations, model: "grok-imagine-video-1.5", want: "grok-imagine-video-1.5"},
 		{name: "video 1.5 image-to-video passthrough", endpoint: GrokMediaEndpointVideosGenerations, model: "grok-imagine-video-1.5", hasInputImage: true, want: "grok-imagine-video-1.5"},
 	}
 
@@ -1014,12 +1014,12 @@ func TestForwardGrokMediaAppliesAccountModelMappingAfterEndpointNormalization(t 
 			responseBody:     `{"data":[{"url":"https://images.test/mapped.png"}]}`,
 		},
 		{
-			name:             "video generation maps text-only fallback model",
+			name:             "video generation keeps text-only 1.5 model and maps it",
 			endpoint:         GrokMediaEndpointVideosGenerations,
 			path:             "/v1/videos/generations",
 			body:             `{"model":"grok-imagine-video-1.5","prompt":"waves"}`,
-			modelMapping:     map[string]any{"grok-imagine-video": "grok-image-video"},
-			wantRequestModel: "grok-imagine-video",
+			modelMapping:     map[string]any{"grok-imagine-video-1.5": "grok-image-video"},
+			wantRequestModel: "grok-imagine-video-1.5",
 			wantUpstream:     "grok-image-video",
 			wantBody:         `{"model":"grok-image-video","prompt":"waves"}`,
 			responseBody:     `{"request_id":"video-request-mapped"}`,
@@ -1269,9 +1269,9 @@ func TestForwardGrokMediaVideoGenerationReturnsUsageAndResponseID(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, "https://xai.test/v1/videos/generations", upstream.lastReq.URL.String())
 	require.Equal(t, HTTPUpstreamProfileDefault, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
-	require.JSONEq(t, `{"model":"grok-imagine-video","prompt":"waves","resolution":"720p","duration":10}`, string(upstream.lastBody))
+	require.JSONEq(t, `{"model":"grok-imagine-video-1.5","prompt":"waves","resolution":"720p","duration":10}`, string(upstream.lastBody))
 	require.Equal(t, "video-request-123", result.ResponseID)
-	require.Equal(t, "grok-imagine-video", result.BillingModel)
+	require.Equal(t, "grok-imagine-video-1.5", result.BillingModel)
 	require.Equal(t, 3, result.Usage.InputTokens)
 	require.Equal(t, 4, result.Usage.OutputTokens)
 	require.Equal(t, 1, result.ImageCount)
@@ -1697,6 +1697,9 @@ func TestForwardGrokResponsesStreamingDefaultsEmptyModelTo45AndSnapshots(t *test
 	c.Set("api_key", &APIKey{ID: 5201})
 
 	account := healthyGrokOAuthGatewayTestAccount(52, "access-token")
+	previous := xai.QuotaSnapshot{Requests: &xai.QuotaWindow{Remaining: grokInt64PtrForTest(9)}}
+	account.Extra = map[string]any{grokQuotaSnapshotExtraKey: previous, "untouched": "fixture"}
+	sibling := *account // Scheduler reads may share immutable maps even though the account struct is copied.
 	repo := &grokQuotaAccountRepo{
 		mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
 			accountsByID: map[int64]*Account{52: account},
@@ -1749,7 +1752,15 @@ func TestForwardGrokResponsesStreamingDefaultsEmptyModelTo45AndSnapshots(t *test
 	require.Equal(t, "high", *result.ReasoningEffort)
 	require.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
 	require.Contains(t, recorder.Body.String(), "response.output_text.delta")
-	require.NotNil(t, repo.updates[52][grokQuotaSnapshotExtraKey])
+	persisted, err := grokQuotaSnapshotFromExtra(repo.updates[52])
+	require.NoError(t, err)
+	require.NotNil(t, persisted)
+	require.Equal(t, int64(8), *persisted.Requests.Remaining)
+	local, err := grokQuotaSnapshotFromExtra(account.Extra)
+	require.NoError(t, err)
+	require.Equal(t, persisted, local, "the forwarded account should immediately see the observed quota")
+	require.Equal(t, "fixture", account.Extra["untouched"])
+	require.Equal(t, previous, sibling.Extra[grokQuotaSnapshotExtraKey], "do not mutate another request's shared map")
 }
 
 func TestForwardGrokResponsesAPIKeyUsesXAIResponses(t *testing.T) {

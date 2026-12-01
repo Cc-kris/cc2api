@@ -91,7 +91,9 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloa
 }
 
 func prepareOpenAIWSHTTPBridgeBody(payload []byte) ([]byte, error) {
-	var body map[string]any
+	// Bridge framing only changes top-level keys. Keep tool history and other
+	// JSON values raw so nested numbers do not pass through float64.
+	var body map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &body); err != nil {
 		return nil, err
 	}
@@ -101,7 +103,7 @@ func prepareOpenAIWSHTTPBridgeBody(payload []byte) ([]byte, error) {
 	delete(body, "type")
 	delete(body, "generate")
 	delete(body, "previous_response_id")
-	body["stream"] = true
+	body["stream"] = json.RawMessage("true")
 	return json.Marshal(body)
 }
 
@@ -264,7 +266,11 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	var bridgeToolState openAIWSHTTPBridgeToolState
 	isGrok := account.IsGrok()
 	if isGrok {
-		body, err = sanitizeGrokResponsesInput(body)
+		body, err = prepareGrokNativeResponsesInput(body)
+		if err != nil {
+			return nil, err
+		}
+		body, err = normalizeGrokReplayCallIDs(body)
 		if err != nil {
 			return nil, err
 		}
@@ -301,11 +307,16 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	// cancelRead lets the Grok idle reader abort a blocked upstream read.
+	upstreamCtx, cancelRead := context.WithCancelCause(upstreamCtx)
+	defer cancelRead(nil)
 	var upstreamReq *http.Request
+	grokStateCtx := ctx
 	if account.Platform == PlatformGrok {
 		upstreamModel := resolveGrokWSUpstreamModel(account, body, originalModel)
+		grokStateCtx = withGrokTeamRateLimitModel(ctx, upstreamModel)
 		grokIntentSourceBody := body
-		body, err = patchGrokResponsesBody(body, upstreamModel)
+		body, err = patchGrokNativeResponsesBody(body, upstreamModel)
 		if err != nil {
 			releaseUpstreamCtx()
 			return nil, err
@@ -316,12 +327,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			releaseUpstreamCtx()
 			return nil, fmt.Errorf("apply grok prompt cache identity: %w", err)
 		}
-		body, err = applyGrokFreeRequestToolCacheRoute(c, body, grokMixedCacheIntentBody, account, grokCacheIdentity)
+		body, err = applyGrokFreeResponsesToolCacheRoute(c, body, payload, grokMixedCacheIntentBody, account, grokCacheIdentity)
 		if err != nil {
 			releaseUpstreamCtx()
 			return nil, fmt.Errorf("apply grok Free function-tool cache route: %w", err)
 		}
-		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, body, token, grokCacheIdentity, s.cfg)
+		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, body, token, grokCacheIdentity, s.cfg, s.settingService)
 	} else {
 		upstreamReq, err = s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)
 	}
@@ -370,7 +381,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody)
 		if account.Platform == PlatformGrok {
 			shouldFailover = s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody)
-			s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			s.handleGrokAccountUpstreamError(grokStateCtx, account, resp.StatusCode, resp.Header, respBody)
 			if turn == 1 && shouldFailover {
 				return nil, &UpstreamFailoverError{
 					StatusCode:      resp.StatusCode,
@@ -410,7 +421,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return nil, fmt.Errorf("upstream http bridge error: status=%d message=%s", resp.StatusCode, upstreamMsg)
 	}
 	if account.Platform == PlatformGrok {
-		s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
+		s.updateGrokUsageFromResponse(grokStateCtx, account, resp.Header, resp.StatusCode)
 	}
 
 	responseID := ""
@@ -479,7 +490,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return result
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
+	// Grok bridge reads are bounded per read, so a silent upstream cannot pin
+	// the request or hold the body open past the idle deadline (V06-AC63).
+	var bridgeBody io.Reader = resp.Body
+	if isGrok {
+		bridgeBody = grokReadBodyWithIdleTimeout(upstreamCtx, cancelRead, resp.Body, s.grokWSHTTPBridgeReadInterval(), errGrokBridgeIdleTimeout)
+	}
+	scanner := bufio.NewScanner(bridgeBody)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -574,7 +591,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					shouldFailover = false
 				} else {
 					shouldFailover = s.shouldFailoverGrokUpstreamError(ctx, statusCode, upstreamMessage)
-					s.handleGrokAccountUpstreamError(ctx, account, statusCode, resp.Header, upstreamMessage)
+					s.handleGrokAccountUpstreamError(grokStateCtx, account, statusCode, resp.Header, upstreamMessage)
 				}
 			} else if shouldFailover {
 				accountStatus := statusCode
@@ -677,6 +694,20 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if isGrok && errors.Is(err, errGrokBridgeIdleTimeout) {
+			if clientErr := ctx.Err(); clientErr != nil {
+				return resultWithUsage(), clientErr
+			}
+			if clientDisconnected {
+				return resultWithUsage(), err
+			}
+			if turn == 1 && !wroteDownstream {
+				if failure := s.grokPreOutputIdleFailover(c, account, resp.Header.Get("x-request-id"), s.grokWSHTTPBridgeReadInterval(), false); failure != nil {
+					return nil, wrapOpenAIWSIngressTurnError("read_upstream", failure, false)
+				}
+			}
+			return resultWithUsage(), wrapOpenAIWSIngressTurnError("read_upstream", err, wroteDownstream)
+		}
 		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)
 		if turn == 1 && !wroteDownstream {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, streamErr, true)
@@ -699,7 +730,11 @@ func resolveGrokWSCacheIdentity(c *gin.Context, account *Account, payload []byte
 		return "", err
 	}
 	upstreamModel := resolveGrokWSUpstreamModel(account, body, originalModel)
-	body, err = patchGrokResponsesBody(body, upstreamModel)
+	body, err = prepareGrokNativeResponsesInput(body)
+	if err != nil {
+		return "", err
+	}
+	body, err = patchGrokNativeResponsesBody(body, upstreamModel)
 	if err != nil {
 		return "", err
 	}
@@ -719,4 +754,66 @@ func resolveGrokWSUpstreamModel(account *Account, body []byte, originalModel str
 		upstreamModel = grokDefaultResponsesModel
 	}
 	return upstreamModel
+}
+
+var errGrokBridgeIdleTimeout = fmt.Errorf("grok ws http bridge stream idle timeout: %w", context.DeadlineExceeded)
+
+// grokWSHTTPBridgeReadInterval returns the effective upstream-read idle timeout
+// for the Grok WS HTTP bridge: the global gateway setting when positive,
+// otherwise the Grok-only default (180s). Reuses the same logic as standard
+// Grok streams to maintain consistent idle behavior across bridge and native paths.
+func (s *OpenAIGatewayService) grokWSHTTPBridgeReadInterval() time.Duration {
+	if s == nil || s.cfg == nil {
+		return resolveGrokStreamIdleTimeout(0)
+	}
+	return resolveGrokStreamIdleTimeout(s.cfg.Gateway.StreamDataIntervalTimeout)
+}
+
+// grokReadBodyWithIdleTimeout wraps an HTTP response body in a reader that
+// enforces an idle-read deadline on each blocked Read. When the interval
+// expires, the reader cancels the upstream context and closes the body,
+// letting a stalled SSE stream fail fast instead of pinning the request.
+// The sentinel error is passed to allow the caller to distinguish idle
+// timeouts from other transport failures.
+func grokReadBodyWithIdleTimeout(
+	ctx context.Context,
+	cancel context.CancelCauseFunc,
+	body io.Reader,
+	interval time.Duration,
+	sentinelErr error,
+) io.Reader {
+	if interval <= 0 || sentinelErr == nil {
+		return body
+	}
+	return &grokBridgeIdleReader{ctx: ctx, cancel: cancel, body: body, interval: interval, sentinel: sentinelErr}
+}
+
+type grokBridgeIdleReader struct {
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	body     io.Reader
+	interval time.Duration
+	sentinel error
+}
+
+// Read enforces an idle deadline on each blocked upstream read.
+// If the read takes longer than the interval, the context is canceled with
+// the sentinel error, which propagates to the scanner and signals the caller
+// to handle it (failover on turn 1 pre-output, or terminal error after output).
+func (r *grokBridgeIdleReader) Read(p []byte) (int, error) {
+	if err := context.Cause(r.ctx); err != nil {
+		return 0, err
+	}
+	timer := time.AfterFunc(r.interval, func() {
+		r.cancel(r.sentinel)
+	})
+	n, err := r.body.Read(p)
+	if !timer.Stop() {
+		// Timer fired; the context is already canceled.
+		r.cancel(r.sentinel)
+	}
+	if cause := context.Cause(r.ctx); cause != nil {
+		return n, cause
+	}
+	return n, err
 }

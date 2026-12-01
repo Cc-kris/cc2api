@@ -31,6 +31,57 @@ func (r *grokMappingSettingsRepo) SetMultiple(ctx context.Context, updates map[s
 	return r.settingUpdateRepoStub.SetMultiple(ctx, updates)
 }
 
+type grokMappingMigrationRepo struct {
+	grokMappingSettingsRepo
+	concurrentValue string
+	migrationErr    error
+	writes          int
+}
+
+func (r *grokMappingMigrationRepo) CompareAndSwapValue(_ context.Context, key, oldValue, newValue string) (bool, error) {
+	r.writes++
+	if r.migrationErr != nil {
+		return false, r.migrationErr
+	}
+	if r.concurrentValue != "" {
+		r.values[key] = r.concurrentValue
+	}
+	if r.values[key] != oldValue {
+		return false, nil
+	}
+	r.values[key] = newValue
+	return true, nil
+}
+
+func TestLoadGrokModelMappingSettingsMigratesLegacyDefault(t *testing.T) {
+	prior := xai.RuntimeModelMappingOptions()
+	t.Cleanup(func() { xai.SetRuntimeModelMappingOptions(prior) })
+	for _, tc := range []struct {
+		name, stored, concurrent, wantStored, wantRuntime string
+		failure                                           error
+		writes                                            int
+	}{
+		{name: "legacy", stored: "grok-4.5", wantStored: "grok-4.6", wantRuntime: "grok-4.6", writes: 1},
+		{name: "padded legacy", stored: " grok-4.5 ", wantStored: "grok-4.6", wantRuntime: "grok-4.6", writes: 1},
+		{name: "custom", stored: "grok-4.7", wantStored: "grok-4.7", wantRuntime: "grok-4.7"},
+		{name: "explicit alias", stored: "grok-4.5-latest", wantStored: "grok-4.5-latest", wantRuntime: "grok-4.5"},
+		{name: "blank", wantRuntime: "grok-4.6"},
+		{name: "concurrent save", stored: "grok-4.5", concurrent: "grok-4.7", wantStored: "grok-4.7", wantRuntime: "grok-4.7", writes: 1},
+		{name: "write error", stored: "grok-4.5", wantStored: "grok-4.5", wantRuntime: "grok-4.5", failure: errors.New("fixture write error"), writes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &grokMappingMigrationRepo{concurrentValue: tc.concurrent, migrationErr: tc.failure}
+			repo.values = map[string]string{SettingKeyGrokDefaultTextModel: tc.stored, SettingKeyGrokCrossClientModelMapEnabled: "true"}
+			svc := NewSettingService(repo, &config.Config{})
+			require.NoError(t, svc.LoadGrokModelMappingSettings(context.Background()))
+			require.Equal(t, tc.wantStored, repo.values[SettingKeyGrokDefaultTextModel])
+			require.Equal(t, tc.wantRuntime, xai.RuntimeModelMappingOptions().DefaultText)
+			require.True(t, xai.RuntimeModelMappingOptions().EnableCrossClientMap)
+			require.Equal(t, tc.writes, repo.writes)
+		})
+	}
+}
+
 func TestGrokMappingSettingsUpdatePreparedAccounts(t *testing.T) {
 	prior := xai.RuntimeModelMappingOptions()
 	t.Cleanup(func() { xai.SetRuntimeModelMappingOptions(prior) })

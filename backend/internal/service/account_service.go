@@ -105,8 +105,9 @@ type AccountRepository interface {
 	BulkUpdate(ctx context.Context, ids []int64, updates AccountBulkUpdate) (int64, error)
 	// IncrementQuotaUsed 原子递增 API Key 账号的配额用量（总/日/周）
 	IncrementQuotaUsed(ctx context.Context, id int64, amount float64) error
-	// ResetQuotaUsed 重置 API Key 账号所有维度的配额用量为 0
-	ResetQuotaUsed(ctx context.Context, id int64) error
+	// ResetQuotaUsedAndClearRateLimitCooldown 原子重置 API Key 账号所有维度的配额用量为 0，
+	// 并仅清除账号级限流冷却（保留过载与临时不可调度等其他调度阻塞状态）。
+	ResetQuotaUsedAndClearRateLimitCooldown(ctx context.Context, id int64) error
 }
 
 // OpenAITeamBlockStore persists cross-account Team circuit-breaker state.

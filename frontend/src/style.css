@@ -399,7 +399,7 @@
     @apply border-b border-gray-200 px-4 py-3 dark:border-dark-700;
     @apply sm:px-6 sm:py-4;
     @apply flex items-center justify-between;
-    @apply flex-shrink-0;
+    @apply flex-shrink-0 w-full;
   }
 
   .modal-title {
@@ -409,14 +409,14 @@
   .modal-body {
     @apply px-4 py-3;
     @apply sm:px-6 sm:py-4;
-    @apply min-h-0 min-w-0 flex-1 overflow-auto;
+    @apply min-h-0 min-w-0 w-full flex-1 overflow-auto;
   }
 
   .modal-footer {
     @apply border-t border-gray-200 px-4 py-3 dark:border-dark-700;
     @apply sm:px-6 sm:py-4;
     @apply flex items-center justify-end gap-3;
-    @apply flex-shrink-0;
+    @apply flex-shrink-0 w-full;
   }
 
   /* 防止body滚动的工具类 */

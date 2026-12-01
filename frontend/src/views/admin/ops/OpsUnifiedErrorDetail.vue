@@ -95,7 +95,7 @@
               <h2 class="detail-card__title">{{ t('admin.ops.unifiedErrorDetail.sections.requestChain') }}</h2>
               <div class="detail-grid">
                 <div class="detail-field">
-                  <div class="detail-field__label">{{ t('admin.ops.unifiedErrorDetail.fields.occurrence_time') }}</div>
+                  <div class="detail-field__label">{{ t('admin.ops.unifiedErrorDetail.fields.occurrenceTime') }}</div>
                   <div class="detail-field__value font-mono">{{ timeFallback(detail.raw_record.error_log?.created_at) }}</div>
                 </div>
                 <div class="detail-field">
@@ -722,6 +722,7 @@ const errorSubcategoryLabels: Record<string, string> = {
 
 function formatSubcategory(value: string | null | undefined): string {
   if (!value) return t('admin.ops.unifiedErrorDetail.unclassified')
+  if (value === 'account_auth') return t('admin.ops.errorDetails.phase.accountAuth')
   return errorSubcategoryLabels[value] || value
 }
 

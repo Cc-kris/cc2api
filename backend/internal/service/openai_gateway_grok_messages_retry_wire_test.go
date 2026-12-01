@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -26,6 +27,7 @@ func TestGrokMessagesEncryptedRecoveryWire(t *testing.T) {
 	}{
 		{"flat wrong ciphertext then success", `{"code":"invalid-argument","error":"Could not decrypt encrypted_content."}`, 400, 2, true},
 		{"nested structured rejection twice", `{"error":{"code":"invalid_encrypted_content","message":"decryption failed"}}`, 422, 2, false},
+		{"nested narrow 400 rejection twice", `{"error":{"code":"invalid_encrypted_content","message":"decryption failed"}}`, 400, 2, false},
 		{"ordinary bad request", `{"error":{"code":"invalid-argument","message":"temperature out of range"}}`, 400, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -35,15 +37,23 @@ func TestGrokMessagesEncryptedRecoveryWire(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body)))
 			c.Set("api_key", &APIKey{ID: 71})
 			account := healthyGrokOAuthGatewayTestAccount(71, "fixture-token")
+			delete(account.Credentials, "base_url")
+			settings := NewSettingService(&grokMappingSettingsRepo{settingUpdateRepoStub: settingUpdateRepoStub{values: map[string]string{
+				SettingKeyGrokDefaultBaseURLMode: GrokDefaultBaseURLModeEUWest1,
+			}}}, &config.Config{})
 			repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{account.ID: account}}}
 			last := grokCompactWireReply(tc.status, tc.reply)
 			if tc.success {
 				last = grokMessagesSSECompletedResponse("resp_messages_fixture", 0)
 			}
 			upstream := &httpUpstreamRecorder{responses: []*http.Response{grokCompactWireReply(tc.status, tc.reply), last}}
-			svc := &OpenAIGatewayService{httpUpstream: upstream, accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil)}
+			svc := &OpenAIGatewayService{httpUpstream: upstream, accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil), settingService: settings}
 			result, err := svc.ForwardAsAnthropic(c.Request.Context(), c, account, body, "fixture-cache", "")
 			require.Len(t, upstream.bodies, tc.calls)
+			for _, req := range upstream.requests {
+				require.Equal(t, xai.DefaultEUWest1BaseURL+"/responses", req.URL.String())
+				require.Empty(t, req.Header.Get("X-Grok-Client-Version"))
+			}
 			first := string(upstream.bodies[0])
 			require.Contains(t, first, "fixture-reasoning")
 			require.NotContains(t, first, "gAAAA-foreign")

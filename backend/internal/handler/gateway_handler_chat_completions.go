@@ -302,7 +302,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 
 		// Persist observed usage if a native read timed out or the bridge already
 		// ended the stream with a protocol error. Never append a second terminal.
-		billPartialStream := result != nil && result.Stream && (errors.Is(err, service.ErrAnthropicNativeStreamIdle) || service.IsResponseCommitted(c))
+		// A buffered result reaches here only for the idle error after observed usage
+		// (the service returns nil otherwise), and only when the JSON 502 was committed.
+		billPartialStream := result != nil && ((result.Stream && (errors.Is(err, service.ErrAnthropicNativeStreamIdle) || service.IsResponseCommitted(c))) ||
+			(!result.Stream && errors.Is(err, service.ErrAnthropicNativeStreamIdle) && service.IsResponseCommitted(c)))
 		if err != nil && !billPartialStream {
 			var failoverErr *service.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {

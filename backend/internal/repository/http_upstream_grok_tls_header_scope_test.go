@@ -12,7 +12,7 @@ import (
 
 func TestGrokAC64FingerprintTransportScopesCLIHeaders(t *testing.T) {
 	t.Setenv(xai.CLIVersionEnv, "1.0.20")
-	require.Equal(t, "1.0.20", xai.ResolveCLIVersion(), "the service-layer semver floor is distinct from the final transport floor")
+	require.Equal(t, "1.0.20", xai.ResolveCLIVersion(), "the service-layer semver floor aligns with the final transport floor at 1.0.13")
 
 	for _, tc := range []struct {
 		name, host, path string
@@ -46,13 +46,35 @@ func TestGrokAC64FingerprintTransportScopesCLIHeaders(t *testing.T) {
 			require.NotNil(t, headers)
 			if tc.cli {
 				require.Equal(t, "xai-grok-cli", headers.Get("X-XAI-Token-Auth"))
-				require.Equal(t, "1.0.46", headers.Get("X-Grok-Client-Version"))
-				require.Equal(t, xai.CLIUserAgent("1.0.46"), headers.Get("User-Agent"))
+				require.Equal(t, "1.0.20", headers.Get("X-Grok-Client-Version"))
+				require.Equal(t, xai.CLIUserAgent("1.0.20"), headers.Get("User-Agent"))
 			} else {
 				require.Empty(t, headers.Get("X-XAI-Token-Auth"))
 				require.Empty(t, headers.Get("X-Grok-Client-Version"))
 				require.Equal(t, "fixture-client/1.0", headers.Get("User-Agent"))
 			}
+		})
+	}
+}
+
+func TestGrokAC64TransportVersionFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, envValue, expectedVersion string
+	}{
+		{"valid_above_minimum", "1.0.20", "1.0.20"},
+		{"valid_at_minimum", "1.0.13", "1.0.13"},
+		{"below_minimum", "1.0.12", xai.CLIClientVersion}, // falls back to default
+		{"invalid_semver", "not-a-version", xai.CLIClientVersion},
+		{"empty", "", xai.CLIClientVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envValue != "" {
+				t.Setenv(xai.CLIVersionEnv, tc.envValue)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://cli-chat-proxy.grok.com/v1/responses", nil)
+			require.NoError(t, err)
+			applyGrokCLIProxyTransportHeaders(req)
+			require.Equal(t, tc.expectedVersion, req.Header.Get("x-grok-client-version"))
 		})
 	}
 }

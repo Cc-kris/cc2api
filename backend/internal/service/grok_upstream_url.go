@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -67,30 +68,44 @@ func redactedGrokBaseURLValidator(validator xai.BaseURLValidator) xai.BaseURLVal
 	}
 }
 
-func buildGrokResponsesURL(account *Account, cfg *config.Config) (string, error) {
+func buildGrokResponsesURL(account *Account, cfg *config.Config, settings ...*SettingService) (string, error) {
 	validator, err := grokBaseURLValidator(account, cfg)
 	if err != nil {
 		return "", err
 	}
-	return xai.BuildResponsesURLWithValidator(account.GetGrokBaseURL(), validator)
+	baseURL := account.GetGrokBaseURL()
+	if len(settings) > 0 && settings[0] != nil {
+		baseURL = settings[0].ResolveGrokBaseURL(context.Background(), account)
+	}
+	return xai.BuildResponsesURLWithValidator(baseURL, validator)
 }
 
-func buildGrokChatCompletionsURL(account *Account, cfg *config.Config) (string, error) {
+func buildGrokChatCompletionsURL(account *Account, cfg *config.Config, settings ...*SettingService) (string, error) {
 	validator, err := grokBaseURLValidator(account, cfg)
 	if err != nil {
 		return "", err
 	}
-	return xai.BuildChatCompletionsURLWithValidator(account.GetGrokBaseURL(), validator)
+	baseURL := account.GetGrokBaseURL()
+	if len(settings) > 0 && settings[0] != nil {
+		baseURL = settings[0].ResolveGrokBaseURL(context.Background(), account)
+	}
+	return xai.BuildChatCompletionsURLWithValidator(baseURL, validator)
 }
 
 // buildGrokBillingURL 解析 billing 探测端点：跟随账号的转发 base_url，
-// 未定制的账号仍指向官方 CLI 网关。
+// 未定制的账号仍指向官方 CLI 网关。官方公共/区域 API 主机不暴露 Grok Build
+// billing，因此探测回落到 CLI 网关；自定义 relay 保留配置主机（可能同时代理
+// CLI billing 路径）。
 func buildGrokBillingURL(account *Account, cfg *config.Config, weekly bool) (string, error) {
 	validator, err := grokBaseURLValidator(account, cfg)
 	if err != nil {
 		return "", err
 	}
-	return xai.BuildBillingURLWithValidator(account.GetGrokBaseURL(), weekly, validator)
+	baseURL := account.GetGrokBaseURL()
+	if xai.IsOfficialBaseURL(baseURL) && !isGrokCLIProxyTarget(baseURL) {
+		baseURL = xai.DefaultCLIBaseURL
+	}
+	return xai.BuildBillingURLWithValidator(baseURL, weekly, validator)
 }
 
 func buildGrokMediaURL(account *Account, cfg *config.Config, endpoint GrokMediaEndpoint, requestID string) (string, error) {
@@ -99,6 +114,14 @@ func buildGrokMediaURL(account *Account, cfg *config.Config, endpoint GrokMediaE
 		return "", err
 	}
 	baseURL := account.GetGrokMediaBaseURL()
+	if account.IsGrokOAuth() && !xai.IsOfficialBaseURL(baseURL) {
+		// A custom media relay may receive an OAuth token only when it is in the operator's allowlist.
+		if cfg == nil || !cfg.Security.URLAllowlist.Enabled {
+			baseURL = xai.DefaultBaseURL
+		} else if _, err := validator(baseURL); err != nil {
+			baseURL = xai.DefaultBaseURL
+		}
+	}
 	switch endpoint {
 	case GrokMediaEndpointImagesGenerations:
 		return xai.BuildImagesGenerationsURLWithValidator(baseURL, validator)

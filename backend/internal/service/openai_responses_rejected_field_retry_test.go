@@ -1,6 +1,7 @@
 package service
 
 import (
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,4 +42,93 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyClearsUntypedStatusAtInde
 	require.True(t, changed)
 	require.Equal(t, "keep_a", gjson.GetBytes(retryBody, "input.0.status").String())
 	require.False(t, gjson.GetBytes(retryBody, "input.1.status").Exists())
+}
+
+func TestOpenAIForwardAC136RetriesRejectedCacheHintOnce(t *testing.T) {
+	const body = `{"model":"gpt-4o","input":[{"type":"message","role":"user","content":"keep","prompt_cache_breakpoint":true}],"prompt_cache_breakpoint":true}`
+	const indexedRejection = `{"error":{"code":"invalid_parameter","param":"input[0].prompt_cache_breakpoint"}}`
+	const topLevelRejection = `{"error":{"code":"invalid_parameter","param":"prompt_cache_breakpoint"}}`
+	const success = `{"id":"resp_fixture","output":[],"usage":{"input_tokens":13,"output_tokens":4}}`
+	for _, tc := range []struct {
+		name        string
+		passthrough bool
+	}{
+		{name: "native"},
+		{name: "passthrough", passthrough: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, secondRejects := range []bool{false, true} {
+				name, status, responseBody := "success", http.StatusOK, success
+				if secondRejects {
+					name, status, responseBody = "budget exhausted", http.StatusBadRequest, topLevelRejection
+				}
+				t.Run(name, func(t *testing.T) {
+					response := func(code int, payload string) *http.Response {
+						return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}
+					}
+					upstream := &httpUpstreamRecorder{responses: []*http.Response{
+						response(http.StatusBadRequest, indexedRejection), response(status, responseBody), response(http.StatusOK, success),
+					}}
+					svc := newOpenAIImageGenerationControlTestService(upstream)
+					c, rec := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")
+					account := newOpenAIImageGenerationControlTestAccount()
+					account.Extra = map[string]any{"openai_passthrough": tc.passthrough}
+					result, err := svc.Forward(t.Context(), c, account, []byte(body))
+					require.Len(t, upstream.bodies, 2)
+					require.True(t, gjson.GetBytes(upstream.bodies[0], "input.0.prompt_cache_breakpoint").Bool())
+					require.False(t, gjson.GetBytes(upstream.bodies[1], "input.0.prompt_cache_breakpoint").Exists())
+					require.True(t, gjson.GetBytes(upstream.bodies[1], "prompt_cache_breakpoint").Bool())
+					require.Equal(t, "keep", gjson.GetBytes(upstream.bodies[1], "input.0.content").String())
+					require.Equal(t, status, rec.Code, rec.Body.String())
+					if secondRejects {
+						require.Error(t, err)
+						require.Nil(t, result)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, 13, result.Usage.InputTokens)
+					require.Equal(t, 4, result.Usage.OutputTokens)
+				})
+			}
+		})
+	}
+}
+
+func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyAC136(t *testing.T) {
+	const original = `{"prompt_cache_breakpoint":true,"input":[{"type":"message","content":null,"prompt_cache_breakpoint":true},{"type":"reasoning","content":null,"prompt_cache_breakpoint":true},{"type":"message","content":"keep"}],"sequence":9007199254740993}`
+	for _, tc := range []struct {
+		name, rejected, wirePath, replacement string
+	}{
+		{"top-level cache", `{"error":{"code":"invalid_parameter","param":"prompt_cache_breakpoint"}}`, "prompt_cache_breakpoint", ""},
+		{"indexed cache", `{"error":{"message":"input[1].prompt_cache_breakpoint is not supported on this model"}}`, "input.1.prompt_cache_breakpoint", ""},
+		{"message null", `{"error":{"code":"invalid_type","param":"input[0].content","message":"Invalid type for 'input[0].content': expected a string, but got null."}}`, "input.0.content", `""`},
+		{"reasoning null", `{"error":{"code":"invalid_type","message":"Invalid type for input[1].content: received null"}}`, "input.1.content", ""},
+		{"mismatched cache path", `{"error":{"code":"invalid_parameter","param":"prompt_cache_breakpoint","message":"input[1].prompt_cache_breakpoint is not supported on this model"}}`, "", ""},
+		{"mismatched content path", `{"error":{"code":"invalid_type","param":"input[0].content","message":"Invalid type for input[1].content: got null"}}`, "", ""},
+		{"non-null content", `{"error":{"code":"invalid_type","message":"Invalid type for input[2].content: got null"}}`, "", ""},
+		{"request echo", `{"error":{"code":"invalid_value","message":"Invalid request"},"input":"prompt_cache_breakpoint is not supported on this model"}`, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(original)
+			got, _, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, []byte(tc.rejected))
+			require.NoError(t, err)
+			require.Equal(t, original, string(body))
+			require.Equal(t, tc.wirePath != "", changed)
+			if !changed {
+				require.Nil(t, got)
+				return
+			}
+			require.Equal(t, tc.replacement, gjson.GetBytes(got, tc.wirePath).Raw)
+			require.Equal(t, "9007199254740993", gjson.GetBytes(got, "sequence").Raw)
+			require.Equal(t, "keep", gjson.GetBytes(got, "input.2.content").String())
+			for _, sibling := range []string{"prompt_cache_breakpoint", "input.0.prompt_cache_breakpoint", "input.1.prompt_cache_breakpoint"} {
+				if sibling != tc.wirePath {
+					require.Equal(t, "true", gjson.GetBytes(got, sibling).Raw)
+				}
+			}
+			budget := newOpenAIResponsesRejectedFieldRetryState(body)
+			require.True(t, budget.Allow(got))
+			require.False(t, budget.Allow(append(append([]byte(nil), got...), ' ')))
+		})
+	}
 }

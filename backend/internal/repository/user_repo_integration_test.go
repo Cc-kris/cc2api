@@ -30,11 +30,16 @@ func (s *UserRepoSuite) SetupTest() {
 	s.repo = newUserRepositoryWithSQL(s.client, integrationDB)
 
 	// 清理测试数据，确保每个测试从干净状态开始
-	_, _ = integrationDB.ExecContext(s.ctx, "DELETE FROM auth_identity_channels")
-	_, _ = integrationDB.ExecContext(s.ctx, "DELETE FROM auth_identities")
-	_, _ = integrationDB.ExecContext(s.ctx, "DELETE FROM user_subscriptions")
-	_, _ = integrationDB.ExecContext(s.ctx, "DELETE FROM user_allowed_groups")
-	_, _ = integrationDB.ExecContext(s.ctx, "DELETE FROM users")
+	_, err := integrationDB.ExecContext(s.ctx, `
+		DELETE FROM auth_identity_channels;
+		DELETE FROM auth_identities;
+		DELETE FROM user_subscriptions;
+		DELETE FROM user_allowed_groups;
+		DELETE FROM usage_upstream_attempts WHERE usage_log_id IN (SELECT id FROM usage_logs WHERE user_id IN (SELECT id FROM users));
+		DELETE FROM usage_logs WHERE user_id IN (SELECT id FROM users);
+		DELETE FROM users;
+	`)
+	s.Require().NoError(err, "SetupTest cleanup")
 }
 
 func TestUserRepoSuite(t *testing.T) {

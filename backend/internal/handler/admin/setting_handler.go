@@ -285,6 +285,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		OpenAICodexVersionAutoSyncEnabled:       settings.OpenAICodexVersionAutoSyncEnabled,
 		GrokDefaultTextModel:                    settings.GrokDefaultTextModel,
 		GrokCrossClientModelMapEnabled:          settings.GrokCrossClientModelMapEnabled,
+		GrokDefaultBaseURLMode:                  settings.GrokDefaultBaseURLMode,
 		ClaudeCodeClientVersion:                 settings.ClaudeCodeClientVersion,
 		ClaudeCodeClientVersionSynced:           settings.ClaudeCodeClientVersionSynced,
 		ClaudeCodeVersionAutoSyncEnabled:        settings.ClaudeCodeVersionAutoSyncEnabled,
@@ -645,6 +646,7 @@ type UpdateSettingsRequest struct {
 	OpenAICodexClientVersion               *string `json:"openai_codex_client_version"`
 	GrokDefaultTextModel                   *string `json:"grok_default_text_model"`
 	GrokCrossClientModelMapEnabled         *bool   `json:"grok_cross_client_model_map_enabled"`
+	GrokDefaultBaseURLMode                 *string `json:"grok_default_base_url_mode"`
 	OpenAICodexVersionAutoSyncEnabled      *bool   `json:"openai_codex_version_auto_sync_enabled"`
 	ClaudeCodeClientVersion                *string `json:"claude_code_client_version"`
 	ClaudeCodeVersionAutoSyncEnabled       *bool   `json:"claude_code_version_auto_sync_enabled"`
@@ -1864,6 +1866,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.GrokCrossClientModelMapEnabled
 		}(),
+		// Partial update: trim an explicit value, keep the stored one when omitted.
+		GrokDefaultBaseURLMode: func() string {
+			if req.GrokDefaultBaseURLMode != nil {
+				return strings.TrimSpace(*req.GrokDefaultBaseURLMode)
+			}
+			return previousSettings.GrokDefaultBaseURLMode
+		}(),
 		OpenAICodexVersionAutoSyncEnabled: func() bool {
 			if req.OpenAICodexVersionAutoSyncEnabled != nil {
 				return *req.OpenAICodexVersionAutoSyncEnabled
@@ -2354,6 +2363,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		OpenAICodexVersionAutoSyncEnabled:       updatedSettings.OpenAICodexVersionAutoSyncEnabled,
 		GrokDefaultTextModel:                    updatedSettings.GrokDefaultTextModel,
 		GrokCrossClientModelMapEnabled:          updatedSettings.GrokCrossClientModelMapEnabled,
+		GrokDefaultBaseURLMode:                  updatedSettings.GrokDefaultBaseURLMode,
 		ClaudeCodeClientVersion:                 updatedSettings.ClaudeCodeClientVersion,
 		ClaudeCodeClientVersionSynced:           updatedSettings.ClaudeCodeClientVersionSynced,
 		ClaudeCodeVersionAutoSyncEnabled:        updatedSettings.ClaudeCodeVersionAutoSyncEnabled,
@@ -2878,6 +2888,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.GrokCrossClientModelMapEnabled != after.GrokCrossClientModelMapEnabled {
 		changed = append(changed, "grok_cross_client_model_map_enabled")
+	}
+	if before.GrokDefaultBaseURLMode != after.GrokDefaultBaseURLMode {
+		changed = append(changed, "grok_default_base_url_mode")
 	}
 	if before.OpenAICodexVersionAutoSyncEnabled != after.OpenAICodexVersionAutoSyncEnabled {
 		changed = append(changed, "openai_codex_version_auto_sync_enabled")

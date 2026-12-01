@@ -1,8 +1,8 @@
 <template>
   <div class="flex flex-wrap items-center gap-3">
     <slot name="before"></slot>
-    <button @click="$emit('refresh')" :disabled="loading" class="btn btn-secondary">
-      <Icon name="refresh" size="md" :class="[loading ? 'animate-spin' : '']" />
+    <button type="button" @click="$emit('refresh')" :disabled="loading" :aria-label="t('common.refresh')" :title="t('common.refresh')" class="btn btn-secondary">
+      <Icon name="refresh" size="md" :class="[loading ? 'animate-spin' : '']" aria-hidden="true" />
     </button>
     <slot name="after"></slot>
     <slot name="beforeCreate"></slot>

@@ -142,6 +142,9 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 	var freeQuotaBlocked map[int64]struct{}
 	if platform == PlatformGrok {
 		freeQuotaBlocked = s.grokFreeQuota.blocked(s.cfg, s.usageLogRepo, accounts)
+		// V06-AC13: when xAI cooled one account of a team for a model, its
+		// siblings skip the same mapped upstream model until the window ends.
+		accounts = filterGrokTeamModelRateLimitedAccounts(accounts, requestedModel, time.Now())
 	}
 	candidates := make([]*Account, 0, len(accounts))
 	for i := range accounts {
@@ -167,7 +170,15 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 	if len(candidates) == 0 {
 		return nil, decision, ErrNoAvailableAccounts
 	}
+	var stickyAccountID int64
+	if platform == PlatformGrok && sessionHash != "" {
+		// Prefer a pin only after applying this model's normal admission checks.
+		stickyAccountID, _ = s.getStickySessionAccountID(ctx, groupID, sessionHash)
+	}
 	sort.SliceStable(candidates, func(i, j int) bool {
+		if iSticky, jSticky := candidates[i].ID == stickyAccountID, candidates[j].ID == stickyAccountID; iSticky != jSticky {
+			return iSticky
+		}
 		if candidates[i].Priority != candidates[j].Priority {
 			return candidates[i].Priority < candidates[j].Priority
 		}
@@ -191,7 +202,12 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 		}
 		decision.SelectedAccountID = account.ID
 		decision.SelectedAccountType = account.Type
-		if sessionHash != "" {
+		if account.ID == stickyAccountID && stickyAccountID > 0 {
+			selection.stickySessionHit = true
+			decision.StickySessionHit = true
+			decision.Layer = openAIAccountScheduleLayerSessionSticky
+			_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
+		} else if sessionHash != "" {
 			_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, account.ID, openaiStickySessionTTL)
 		}
 		return selection, decision, nil

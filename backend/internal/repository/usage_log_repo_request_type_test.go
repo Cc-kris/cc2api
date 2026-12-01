@@ -531,6 +531,45 @@ func TestUsageLogRepositoryGetStatsWithFiltersRequestTypePriority(t *testing.T) 
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUsageLogRepositoryVideoFilterUsesExactBillingMode(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db}
+	filters := usagestats.UsageLogFilters{BillingMode: string(service.BillingModePerSecond), ExactTotal: true}
+	mode := filters.BillingMode
+
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM usage_logs WHERE billing_mode = \$1$`).
+		WithArgs(mode).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery(`SELECT .* FROM usage_logs WHERE billing_mode = \$1 ORDER BY id DESC LIMIT \$2 OFFSET \$3$`).
+		WithArgs(mode, 20, 0).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	logs, page, err := repo.ListWithFilters(t.Context(), pagination.PaginationParams{Page: 1, PageSize: 20}, filters)
+	require.NoError(t, err)
+	require.Empty(t, logs)
+	require.Zero(t, page.Total)
+
+	mock.ExpectQuery(`FROM usage_logs\s+WHERE billing_mode = \$1$`).WithArgs(mode).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"total_requests", "total_input_tokens", "total_output_tokens", "total_cache_tokens",
+			"total_cost", "total_actual_cost", "total_account_cost", "avg_duration_ms",
+		}).AddRow(int64(1), int64(0), int64(0), int64(0), 0.12, 0.12, 0.12, 20.0))
+	for _, tc := range []struct{ selectExpr, endpoint string }{
+		{`COALESCE\(NULLIF\(TRIM\(inbound_endpoint\)`, "/v1/videos/generations"},
+		{`COALESCE\(NULLIF\(TRIM\(upstream_endpoint\)`, "/v1/videos"},
+		{`CONCAT\(`, "/v1/videos/generations -> /v1/videos"},
+	} {
+		mock.ExpectQuery(`SELECT `+tc.selectExpr+`.* AND billing_mode = \$3 GROUP BY endpoint ORDER BY requests DESC$`).
+			WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), mode).
+			WillReturnRows(sqlmock.NewRows([]string{"endpoint", "requests", "total_tokens", "cost", "actual_cost"}).
+				AddRow(tc.endpoint, int64(1), int64(0), 0.12, 0.12))
+	}
+
+	stats, err := repo.GetStatsWithFilters(t.Context(), filters)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Len(t, stats.Endpoints, 1)
+	require.Len(t, stats.UpstreamEndpoints, 1)
+	require.Len(t, stats.EndpointPaths, 1)
+}
+
 func TestUsageLogRepositoryGetModelStatsAccountCostColumn(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}

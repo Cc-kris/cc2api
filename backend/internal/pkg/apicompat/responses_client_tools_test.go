@@ -158,6 +158,33 @@ func TestRestoreResponsesClientToolPayload_RestoresClientAndNamespaceCalls(t *te
 	require.JSONEq(t, `{"id":"resp","output":[{"type":"custom_tool_call","id":"i1","call_id":"c1","name":"exec","input":"dir"},{"type":"tool_search_call","id":"i2","call_id":"s1","execution":"client","arguments":{"query":"git"}},{"type":"function_call","id":"i3","call_id":"n1","name":"send","namespace":"team","arguments":"{}"}]}`, string(restored))
 }
 
+func TestRestoreResponsesClientToolPayload_PreservesUnknownNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		name, wireName, restoredType string
+		mapping                      ResponsesClientToolMapping
+	}{
+		{"custom tool", "exec", "custom_tool_call", ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}}},
+		{"namespace", "team__send", "function_call", ResponsesClientToolMapping{NamespaceTools: map[string]ResponsesNamespaceName{"team__send": {Namespace: "team", Name: "send"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := []byte(`{"future":{"large_id":9007199254740993},"output":[{"type":"function_call","name":"` + tc.wireName + `","arguments":"{}","opaque_id":-9007199254740993}]}`)
+			restored, changed, err := RestoreResponsesClientToolPayload(payload, tc.mapping)
+			require.NoError(t, err)
+			require.True(t, changed)
+			response := gjson.ParseBytes(restored)
+			require.Equal(t, tc.restoredType, response.Get("output.0.type").String())
+			require.Equal(t, "9007199254740993", response.Get("future.large_id").Raw)
+			require.Equal(t, "-9007199254740993", response.Get("output.0.opaque_id").Raw)
+
+			invalid := append(payload, []byte(` {}`)...)
+			restored, changed, err = RestoreResponsesClientToolPayload(invalid, tc.mapping)
+			require.Error(t, err)
+			require.False(t, changed)
+			require.Equal(t, invalid, restored)
+		})
+	}
+}
+
 func TestResponsesClientToolStreamRestorer_CustomToolBuffersWrapperAndSequences(t *testing.T) {
 	restorer := NewResponsesClientToolStreamRestorer(ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}})
 	added := restorer.Restore(ResponsesStreamEvent{Type: "response.output_item.added", SequenceNumber: 7, OutputIndex: 0, Item: &ResponsesOutput{Type: "function_call", ID: "i1", CallID: "c1", Name: "exec", Status: "in_progress"}})
@@ -221,6 +248,21 @@ func TestResponsesClientToolStreamRestorer_RestoresNamespaceLifecycle(t *testing
 	require.True(t, changed)
 	require.Len(t, done, 1)
 	require.Equal(t, "open", gjson.GetBytes(done[0], "name").String())
+}
+
+func TestResponsesClientToolStreamRestorer_ResequencePreservesUnknownNumbers(t *testing.T) {
+	restorer := NewResponsesClientToolStreamRestorer(ResponsesClientToolMapping{CustomTools: map[string]bool{"exec": true}})
+	_, _, err := restorer.RestoreEvent([]byte(`{"type":"response.created","sequence_number":4}`))
+	require.NoError(t, err)
+	payload := []byte(`{"type":"response.completed","sequence_number":7,"response":{"output":[{"type":"function_call","name":"exec","arguments":"{}"}]},"future":{"large_id":9007199254740993}}`)
+	events, changed, err := restorer.RestoreEvent(payload)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Len(t, events, 1)
+	restored := gjson.ParseBytes(events[0])
+	require.Equal(t, int64(5), restored.Get("sequence_number").Int())
+	require.Equal(t, "custom_tool_call", restored.Get("response.output.0.type").String())
+	require.Equal(t, "9007199254740993", restored.Get("future.large_id").Raw)
 }
 
 func TestResponsesClientToolStreamRestorer_RawEventsPreserveUnknownFieldsAndOutputFallback(t *testing.T) {

@@ -297,3 +297,122 @@ func TestQuotaJournalFlusherStopDrainsRealStorage(t *testing.T) {
 	require.EqualValues(t, 3, stats["flush_batch_size"])
 	require.Zero(t, stats["flush_error"])
 }
+
+func TestQuotaJournalMidBatchApplyFailureRetainsSuffixRealStorage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, db := isolatedSuiteDB(t)
+	rdb := testRedis(t)
+	cache := &billingCache{rdb: rdb}
+	repo := &userPlatformQuotaRepository{client: client}
+
+	platforms := []string{"openai", "gemini"}
+	users := make([]int64, len(platforms))
+	rowIDs := make([]int64, len(platforms))
+	for i, platform := range platforms {
+		users[i] = mustCreateUserForQuota(t, client)
+		mustSeedQuotaRow(t, ctx, repo, users[i], platform)
+		row, err := repo.GetByUserPlatform(ctx, users[i], platform)
+		require.NoError(t, err)
+		rowIDs[i] = row.RowID
+	}
+	assertUsage := func(want ...float64) {
+		t.Helper()
+		for i, platform := range platforms {
+			row, err := repo.GetByUserPlatform(ctx, users[i], platform)
+			require.NoError(t, err)
+			require.Equal(t, want[i], row.DailyUsageUSD, platform)
+			require.Equal(t, want[i], row.WeeklyUsageUSD, platform)
+			require.Equal(t, want[i], row.MonthlyUsageUSD, platform)
+		}
+	}
+
+	// The injected failure is a PostgreSQL error raised inside the real
+	// ApplyQuotaUsage transaction. A trigger rejects gemini row updates while a
+	// switch table says armed. Only the isolated database is touched.
+	_, err := db.ExecContext(ctx, `CREATE TABLE quota_journal_fail_switch (armed boolean NOT NULL)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO quota_journal_fail_switch VALUES (false)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `CREATE FUNCTION quota_journal_fail_gemini() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.platform = 'gemini' AND (SELECT armed FROM quota_journal_fail_switch) THEN
+		RAISE EXCEPTION 'injected quota apply failure';
+	END IF;
+	RETURN NEW;
+END
+$$`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER quota_journal_fail_gemini BEFORE UPDATE ON user_platform_quotas FOR EACH ROW EXECUTE FUNCTION quota_journal_fail_gemini()`)
+	require.NoError(t, err)
+	setSwitch := func(armed bool) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, `UPDATE quota_journal_fail_switch SET armed=$1`, armed)
+		require.NoError(t, err)
+	}
+
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	for i, cost := range []float64{0.25, 0.5, 1.25, 2.0} {
+		j := i % len(platforms)
+		ok, err := cache.CaptureQuotaUsageForRow(ctx, users[j], platforms[j], cost, at, time.Hour, rowIDs[j])
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	const batchSize = 2
+	// The first batch commits and is ACKed while the switch is off.
+	first, err := cache.ReadQuotaUsage(ctx, batchSize)
+	require.NoError(t, err)
+	require.Len(t, first, batchSize)
+	require.NoError(t, repo.ApplyQuotaUsage(ctx, first))
+	require.NoError(t, cache.AckQuotaUsage(ctx, first))
+	assertUsage(0.25, 0.5)
+
+	// The second batch is read but its real DB transaction fails on the gemini
+	// update. The rollback must leave both quota rows, the cursor and the stream
+	// suffix exactly as they were before the attempt.
+	suffix, err := cache.ReadQuotaUsage(ctx, batchSize)
+	require.NoError(t, err)
+	require.Len(t, suffix, batchSize)
+	newFlusher := func() *service.UserPlatformQuotaUsageFlusher {
+		cfg := &config.Config{}
+		cfg.Billing.UserPlatformQuotaFlusherEnabled = true
+		cfg.Billing.UserPlatformQuotaFlushIntervalMs = int(time.Hour / time.Millisecond)
+		cfg.Billing.UserPlatformQuotaFlushBatchSize = batchSize
+		return service.NewUserPlatformQuotaUsageFlusher(cfg, cache, NewUserPlatformQuotaServiceAdapter(repo))
+	}
+	setSwitch(true)
+	failing := newFlusher()
+	failing.Start()
+	failing.Stop()
+	setSwitch(false)
+	require.EqualValues(t, 1, failing.Stats()["flush_error"])
+	require.Zero(t, failing.Stats()["flush_success"])
+	assertUsage(0.25, 0.5)
+	retained, err := cache.ReadQuotaUsage(ctx, 10)
+	require.NoError(t, err)
+	require.Equal(t, suffix, retained, "unacknowledged suffix must be retained after the rolled-back transaction")
+	pendingBefore, err := rdb.HGetAll(ctx, quotaJournalPendingKey).Result()
+	require.NoError(t, err)
+	require.NotEmpty(t, pendingBefore)
+	length, err := rdb.XLen(ctx, quotaJournalKey).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, batchSize, length)
+
+	// A retry of the same suffix now commits, then ACK removes exactly that suffix.
+	retrier := newFlusher()
+	retrier.Start()
+	retrier.Stop()
+	require.EqualValues(t, 1, retrier.Stats()["flush_success"])
+	require.EqualValues(t, 2, retrier.Stats()["flush_batch_size"])
+	require.Zero(t, retrier.Stats()["flush_error"])
+	assertUsage(1.5, 2.5)
+	remaining, err := cache.ReadQuotaUsage(ctx, batchSize)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+	pending, err := rdb.HLen(ctx, quotaJournalPendingKey).Result()
+	require.NoError(t, err)
+	require.Zero(t, pending)
+	length, err = rdb.XLen(ctx, quotaJournalKey).Result()
+	require.NoError(t, err)
+	require.Zero(t, length)
+}

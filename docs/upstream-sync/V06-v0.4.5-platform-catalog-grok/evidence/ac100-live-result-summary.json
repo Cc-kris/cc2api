@@ -1,0 +1,488 @@
+{
+ "_note": "Redacted digest of .v06-ac100/live/result.json (raw file excluded as temp-artifact).",
+ "blockedRequestCount": 33,
+ "blockedRequestHosts": {
+  "checkout.airwallex.com": 11,
+  "js.stripe.com": 11,
+  "static.airwallex.com": 11
+ },
+ "browserSandbox": "sandbox-exec -p '(version 1)(allow default)(deny network*)' (node + inherit)",
+ "checks": [
+  {
+   "detail": "status=\"Current: Not eligible · No usable billing observation\" auto=true",
+   "id": "AC100-LIVE-en-initial",
+   "ok": true
+  },
+  {
+   "detail": "mode=enabled present=true value=true extraStable=true rowStable=true outbox=1->2 put={\"mode\":\"enabled\"} mainPUT=1 mediaPUT=1 checked=true warn=true before=\"Current: Not eligible · No usable billing observation\"",
+   "id": "AC100-LIVE-en-enabled-save",
+   "ok": true
+  },
+  {
+   "detail": "status=\"Current: Eligible · Manually enabled\" checked=true expect={\"status\":\"Eligible\",\"reason\":\"Manually enabled\"}",
+   "id": "AC100-LIVE-en-enabled-refresh-reopen",
+   "ok": true
+  },
+  {
+   "detail": "present=true value=true extraStable=true rowStable=true",
+   "id": "AC100-LIVE-en-enabled-db-after-reopen",
+   "ok": true
+  },
+  {
+   "detail": "mode=disabled present=true value=false extraStable=true rowStable=true outbox=2->3 put={\"mode\":\"disabled\"} mainPUT=1 mediaPUT=1 checked=true warn=false before=\"Current: Eligible · Manually enabled\"",
+   "id": "AC100-LIVE-en-disabled-save",
+   "ok": true
+  },
+  {
+   "detail": "status=\"Current: Not eligible · Manually disabled\" checked=true expect={\"status\":\"Not eligible\",\"reason\":\"Manually disabled\"}",
+   "id": "AC100-LIVE-en-disabled-refresh-reopen",
+   "ok": true
+  },
+  {
+   "detail": "present=true value=false extraStable=true rowStable=true",
+   "id": "AC100-LIVE-en-disabled-db-after-reopen",
+   "ok": true
+  },
+  {
+   "detail": "mode=auto present=false value=null extraStable=true rowStable=true outbox=3->4 put={\"mode\":\"auto\"} mainPUT=1 mediaPUT=1 checked=true warn=false before=\"Current: Not eligible · Manually disabled\"",
+   "id": "AC100-LIVE-en-auto-save",
+   "ok": true
+  },
+  {
+   "detail": "status=\"Current: Not eligible · No usable billing observation\" checked=true expect={\"status\":\"Not eligible\",\"reason\":\"No usable billing observation\"}",
+   "id": "AC100-LIVE-en-auto-refresh-reopen",
+   "ok": true
+  },
+  {
+   "detail": "present=false value=null extraStable=true rowStable=true",
+   "id": "AC100-LIVE-en-auto-db-after-reopen",
+   "ok": true
+  },
+  {
+   "detail": "mode=enabled present=true value=true extraStable=true rowStable=true outbox=4->5 put={\"mode\":\"enabled\"} mainPUT=1 mediaPUT=1 checked=true warn=true before=\"当前： 不具备资格 · 没有可用的计费观测\"",
+   "id": "AC100-LIVE-zh-enabled-save",
+   "ok": true
+  },
+  {
+   "detail": "status=\"当前： 具备资格 · 手动启用\" checked=true expect={\"status\":\"具备资格\",\"reason\":\"手动启用\"}",
+   "id": "AC100-LIVE-zh-enabled-refresh-reopen",
+   "ok": true
+  },
+  {
+   "detail": "present=true value=true extraStable=true rowStable=true",
+   "id": "AC100-LIVE-zh-enabled-db-after-reopen",
+   "ok": true
+  },
+  {
+   "detail": "mode=disabled present=true value=false extraStable=true rowStable=true outbox=5->6 put={\"mode\":\"disabled\"} mainPUT=1 mediaPUT=1 checked=true warn=false before=\"当前： 具备资格 · 手动启用\"",
+   "id": "AC100-LIVE-zh-disabled-save",
+   "ok": true
+  },
+  {
+   "detail": "status=\"当前： 不具备资格 · 手动禁用\" checked=true expect={\"status\":\"不具备资格\",\"reason\":\"手动禁用\"}",
+   "id": "AC100-LIVE-zh-disabled-refresh-reopen",
+   "ok": true
+  },
+  {
+   "detail": "present=true value=false extraStable=true rowStable=true",
+   "id": "AC100-LIVE-zh-disabled-db-after-reopen",
+   "ok": true
+  },
+  {
+   "detail": "mode=auto present=false value=null extraStable=true rowStable=true outbox=6->7 put={\"mode\":\"auto\"} mainPUT=1 mediaPUT=1 checked=true warn=false before=\"当前： 不具备资格 · 手动禁用\"",
+   "id": "AC100-LIVE-zh-auto-save",
+   "ok": true
+  },
+  {
+   "detail": "status=\"当前： 不具备资格 · 没有可用的计费观测\" checked=true expect={\"status\":\"不具备资格\",\"reason\":\"没有可用的计费观测\"}",
+   "id": "AC100-LIVE-zh-auto-refresh-reopen",
+   "ok": true
+  },
+  {
+   "detail": "present=false value=null extraStable=true rowStable=true",
+   "id": "AC100-LIVE-zh-auto-db-after-reopen",
+   "ok": true
+  },
+  {
+   "detail": "card=false liveRequests=0",
+   "id": "AC100-LIVE-apikey",
+   "ok": true
+  },
+  {
+   "detail": "{\"rows\":0,\"cards\":1,\"width\":390}",
+   "id": "AC100-LIVE-mobile-list",
+   "ok": true
+  },
+  {
+   "detail": "mode=enabled present=true value=true extraStable=true rowStable=true outbox=7->8 put={\"mode\":\"enabled\"} mainPUT=1 mediaPUT=1 checked=true warn=true before=\"当前： 不具备资格 · 没有可用的计费观测\"",
+   "id": "AC100-LIVE-zh-mobile-enabled-save",
+   "ok": true
+  },
+  {
+   "detail": "status=\"当前： 具备资格 · 手动启用\" checked=true expect={\"status\":\"具备资格\",\"reason\":\"手动启用\"}",
+   "id": "AC100-LIVE-zh-mobile-enabled-refresh-reopen",
+   "ok": true
+  },
+  {
+   "detail": "present=true value=true extraStable=true rowStable=true",
+   "id": "AC100-LIVE-zh-mobile-enabled-db-after-reopen",
+   "ok": true
+  },
+  {
+   "detail": "mode=auto present=false value=null extraStable=true rowStable=true outbox=8->9 put={\"mode\":\"auto\"} mainPUT=1 mediaPUT=1 checked=true warn=false before=\"当前： 具备资格 · 手动启用\"",
+   "id": "AC100-LIVE-zh-mobile-auto-save",
+   "ok": true
+  },
+  {
+   "detail": "status=\"当前： 不具备资格 · 没有可用的计费观测\" checked=true expect={\"status\":\"不具备资格\",\"reason\":\"没有可用的计费观测\"}",
+   "id": "AC100-LIVE-zh-mobile-auto-refresh-reopen",
+   "ok": true
+  },
+  {
+   "detail": "present=false value=null extraStable=true rowStable=true",
+   "id": "AC100-LIVE-zh-mobile-auto-db-after-reopen",
+   "ok": true
+  },
+  {
+   "detail": "live=25 unapproved=[]",
+   "id": "AC100-LIVE-live-scope",
+   "ok": true
+  },
+  {
+   "detail": "unknown=[] errors=[]",
+   "id": "AC100-LIVE-no-unknown-api",
+   "ok": true
+  },
+  {
+   "detail": "html=22 assets=678 osDenied=[\"https://static.airwallex.com/widgets/sdk-controller/sdk/v1/index.js?ts=<redacted>\",\"https://checkout.airwallex.com/assets/elements.bundle.min.js?ts=<redacted>\",\"https://js.stripe.com/dahlia/stripe.js\",\"https://static.airwallex.com/widgets/sdk-controller/sdk/v1/index.js?ts=<redacted>\",\"https://checkout.airwallex.com/assets/elements.bundle.min.js?ts=<redacted>",
+   "id": "AC100-LIVE-production-assets",
+   "ok": true
+  },
+  {
+   "detail": "probe={\"external\":\"blocked\",\"loopback\":\"blocked\",\"origin\":\"blocked\"}",
+   "id": "AC100-LIVE-os-deny-net",
+   "ok": true
+  }
+ ],
+ "chromium": "<repo>/.v06-ac100/chromium-deny-net",
+ "clickLogCount": 47,
+ "consoleErrors": [],
+ "dist": "<repo>/backend/internal/web/dist",
+ "finalDb": {
+  "deleted": false,
+  "eligibility_present": false,
+  "eligibility_value": null,
+  "extra": {
+   "codex_5h_used_percent": 12.5,
+   "nested_observation": {
+    "count": 2,
+    "flags": [
+     true,
+     false
+    ]
+   },
+   "passive_usage_2026_1128": {
+    "tokens": 3
+   },
+   "unrelated_marker": "keep-me-live"
+  },
+  "id": 1,
+  "name": "ac100-live-oauth",
+  "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+  "outbox_count": 9,
+  "platform": "grok",
+  "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+  "type": "oauth"
+ },
+ "fixture": {
+  "db": "ac100_live",
+  "seeds": [
+   {
+    "id": 1,
+    "name": "ac100-live-oauth",
+    "platform": "grok",
+    "type": "oauth"
+   },
+   {
+    "id": 2,
+    "name": "ac100-live-apikey",
+    "platform": "grok",
+    "type": "apikey"
+   }
+  ],
+  "socket": "<private-tmp>/v06-t08-pg.<rand>/sock"
+ },
+ "liveRoutes": [
+  "GET /admin/accounts/1/grok-media-eligibility",
+  "PUT /admin/accounts/1/grok-media-eligibility"
+ ],
+ "origin": "https://v06.local",
+ "passed": true,
+ "results": {
+  "en": [
+   {
+    "checked": true,
+    "db": {
+     "deleted": false,
+     "eligibility_present": true,
+     "eligibility_value": true,
+     "extra": {
+      "codex_5h_used_percent": 12.5,
+      "grok_media_eligible": true,
+      "nested_observation": {
+       "count": 2,
+       "flags": [
+        true,
+        false
+       ]
+      },
+      "passive_usage_2026_1128": {
+       "tokens": 3
+      },
+      "unrelated_marker": "keep-me-live"
+     },
+     "id": 1,
+     "name": "ac100-live-oauth",
+     "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+     "outbox_count": 2,
+     "platform": "grok",
+     "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+     "type": "oauth"
+    },
+    "mode": "enabled",
+    "status": "Current: Eligible · Manually enabled"
+   },
+   {
+    "checked": true,
+    "db": {
+     "deleted": false,
+     "eligibility_present": true,
+     "eligibility_value": false,
+     "extra": {
+      "codex_5h_used_percent": 12.5,
+      "grok_media_eligible": false,
+      "nested_observation": {
+       "count": 2,
+       "flags": [
+        true,
+        false
+       ]
+      },
+      "passive_usage_2026_1128": {
+       "tokens": 3
+      },
+      "unrelated_marker": "keep-me-live"
+     },
+     "id": 1,
+     "name": "ac100-live-oauth",
+     "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+     "outbox_count": 3,
+     "platform": "grok",
+     "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+     "type": "oauth"
+    },
+    "mode": "disabled",
+    "status": "Current: Not eligible · Manually disabled"
+   },
+   {
+    "checked": true,
+    "db": {
+     "deleted": false,
+     "eligibility_present": false,
+     "eligibility_value": null,
+     "extra": {
+      "codex_5h_used_percent": 12.5,
+      "nested_observation": {
+       "count": 2,
+       "flags": [
+        true,
+        false
+       ]
+      },
+      "passive_usage_2026_1128": {
+       "tokens": 3
+      },
+      "unrelated_marker": "keep-me-live"
+     },
+     "id": 1,
+     "name": "ac100-live-oauth",
+     "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+     "outbox_count": 4,
+     "platform": "grok",
+     "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+     "type": "oauth"
+    },
+    "mode": "auto",
+    "status": "Current: Not eligible · No usable billing observation"
+   }
+  ],
+  "mobile": [
+   {
+    "checked": true,
+    "db": {
+     "deleted": false,
+     "eligibility_present": true,
+     "eligibility_value": true,
+     "extra": {
+      "codex_5h_used_percent": 12.5,
+      "grok_media_eligible": true,
+      "nested_observation": {
+       "count": 2,
+       "flags": [
+        true,
+        false
+       ]
+      },
+      "passive_usage_2026_1128": {
+       "tokens": 3
+      },
+      "unrelated_marker": "keep-me-live"
+     },
+     "id": 1,
+     "name": "ac100-live-oauth",
+     "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+     "outbox_count": 8,
+     "platform": "grok",
+     "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+     "type": "oauth"
+    },
+    "mode": "enabled",
+    "status": "当前： 具备资格 · 手动启用"
+   },
+   {
+    "checked": true,
+    "db": {
+     "deleted": false,
+     "eligibility_present": false,
+     "eligibility_value": null,
+     "extra": {
+      "codex_5h_used_percent": 12.5,
+      "nested_observation": {
+       "count": 2,
+       "flags": [
+        true,
+        false
+       ]
+      },
+      "passive_usage_2026_1128": {
+       "tokens": 3
+      },
+      "unrelated_marker": "keep-me-live"
+     },
+     "id": 1,
+     "name": "ac100-live-oauth",
+     "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+     "outbox_count": 9,
+     "platform": "grok",
+     "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+     "type": "oauth"
+    },
+    "mode": "auto",
+    "status": "当前： 不具备资格 · 没有可用的计费观测"
+   }
+  ],
+  "zh": [
+   {
+    "checked": true,
+    "db": {
+     "deleted": false,
+     "eligibility_present": true,
+     "eligibility_value": true,
+     "extra": {
+      "codex_5h_used_percent": 12.5,
+      "grok_media_eligible": true,
+      "nested_observation": {
+       "count": 2,
+       "flags": [
+        true,
+        false
+       ]
+      },
+      "passive_usage_2026_1128": {
+       "tokens": 3
+      },
+      "unrelated_marker": "keep-me-live"
+     },
+     "id": 1,
+     "name": "ac100-live-oauth",
+     "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+     "outbox_count": 5,
+     "platform": "grok",
+     "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+     "type": "oauth"
+    },
+    "mode": "enabled",
+    "status": "当前： 具备资格 · 手动启用"
+   },
+   {
+    "checked": true,
+    "db": {
+     "deleted": false,
+     "eligibility_present": true,
+     "eligibility_value": false,
+     "extra": {
+      "codex_5h_used_percent": 12.5,
+      "grok_media_eligible": false,
+      "nested_observation": {
+       "count": 2,
+       "flags": [
+        true,
+        false
+       ]
+      },
+      "passive_usage_2026_1128": {
+       "tokens": 3
+      },
+      "unrelated_marker": "keep-me-live"
+     },
+     "id": 1,
+     "name": "ac100-live-oauth",
+     "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+     "outbox_count": 6,
+     "platform": "grok",
+     "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+     "type": "oauth"
+    },
+    "mode": "disabled",
+    "status": "当前： 不具备资格 · 手动禁用"
+   },
+   {
+    "checked": true,
+    "db": {
+     "deleted": false,
+     "eligibility_present": false,
+     "eligibility_value": null,
+     "extra": {
+      "codex_5h_used_percent": 12.5,
+      "nested_observation": {
+       "count": 2,
+       "flags": [
+        true,
+        false
+       ]
+      },
+      "passive_usage_2026_1128": {
+       "tokens": 3
+      },
+      "unrelated_marker": "keep-me-live"
+     },
+     "id": 1,
+     "name": "ac100-live-oauth",
+     "other_extra_canonical": "{\"unrelated_marker\": \"keep-me-live\", \"nested_observation\": {\"count\": 2, \"flags\": [true, false]}, \"codex_5h_used_percent\": 12.5, \"passive_usage_2026_1128\": {\"tokens\": 3}}",
+     "outbox_count": 7,
+     "platform": "grok",
+     "row_fingerprint": "eceefac9e3b2597a9377b7af4aeb7f0f",
+     "type": "oauth"
+    },
+    "mode": "auto",
+    "status": "当前： 不具备资格 · 没有可用的计费观测"
+   }
+  ]
+ },
+ "servedAssets": 678,
+ "servedHtml": 22,
+ "source": ".v06-ac100/live/result.json",
+ "source_sha256": "283fa8c2bfe949a0daf42debde08f66ef2d76ffdaee00523b3d8ca28d9f26506",
+ "synthesizedRouteCount": 18,
+ "unknownAPIs": []
+}

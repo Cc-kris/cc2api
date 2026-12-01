@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -14,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +22,6 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
-	"golang.org/x/mod/semver"
 	"golang.org/x/net/http2"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -63,8 +62,6 @@ const (
 	defaultOpenAIHTTP2FallbackWindow         = 60 * time.Second
 	defaultOpenAIHTTP2FallbackTTL            = 10 * time.Minute
 	grokCLIProxyHost                         = xai.CLIProxyHost
-	grokCLIStableVersion                     = xai.CLIClientVersion // preferred pin (not the minimum floor)
-	grokCLIVersionOverride                   = xai.CLIVersionEnv
 	grokOfficialAPIHost                      = "api.x.ai"
 	grokFallbackBodyLimit                    = 64 << 10
 
@@ -394,36 +391,8 @@ func (t *grokAccessDeniedFallbackTransport) RoundTrip(req *http.Request) (*http.
 // exact CLI proxy host keeps direct api.x.ai traffic unchanged and covers
 // Responses, Chat Completions, media, quota probes, and account tests, after
 // account-level header overrides have already run.
-//
-// Operator overrides must be >= xai.CLIClientVersion (the preferred pin).
-// xai.IsSupportedCLIVersion uses a lower floor (CLIStableVersion) for general
-// validation; transport is stricter so we never silently advertise an older pin
-// than the binary default.
 func applyGrokCLIProxyTransportHeaders(req *http.Request) {
-	if req == nil || req.URL == nil || !strings.EqualFold(strings.TrimSpace(req.URL.Hostname()), grokCLIProxyHost) {
-		return
-	}
-	if req.Header == nil {
-		req.Header = make(http.Header)
-	}
-	version := strings.TrimSpace(os.Getenv(grokCLIVersionOverride))
-	if !isSupportedGrokCLITransportVersion(version) {
-		version = grokCLIStableVersion
-	}
-	req.Header.Set("X-XAI-Token-Auth", xai.CLITokenAuth)
-	req.Header.Set("x-grok-client-version", version)
-	req.Header.Set("x-grok-client-identifier", xai.CLIClientIdentifier)
-	req.Header.Set("x-grok-client-mode", xai.CLIClientMode)
-	req.Header.Set("x-authenticateresponse", "authenticate-response")
-	req.Header.Set("User-Agent", xai.CLIUserAgent(version))
-}
-
-func isSupportedGrokCLITransportVersion(version string) bool {
-	canonical := "v" + version
-	minimum := "v" + xai.CLIClientVersion
-	return semver.IsValid(canonical) &&
-		semver.Canonical(canonical) == canonical &&
-		semver.Compare(canonical, minimum) >= 0
+	xai.ApplyCLIProxyHeaders(req)
 }
 
 func isGrokCLICompatibilityAccessDenied(body []byte) bool {
@@ -1477,25 +1446,35 @@ func decompressResponseBody(resp *http.Response) {
 	var reader io.Reader
 	switch ce {
 	case "gzip":
-		gr, err := gzip.NewReader(resp.Body)
+		// gzip.NewReader consumes bytes from the source while parsing the header. Capture
+		// only those bytes so a header failure can replay them and keep the original body.
+		var prefix bytes.Buffer
+		source := &gzipResponseReader{Reader: io.TeeReader(resp.Body, &prefix)}
+		gr, err := gzip.NewReader(source)
 		if err != nil {
-			return // 解压失败，保持原样
+			original := resp.Body
+			resp.Body = &prefixedReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix.Bytes()), original), Closer: original}
+			return // 解压失败，保持原始 body 和 header
 		}
+		// The gzip reader retains its own read-ahead. Release the capture and
+		// continue reading directly from the original body.
+		source.Reader = resp.Body
 		reader = gr
 	case "br":
 		reader = brotli.NewReader(resp.Body)
 	case "deflate":
 		reader = flate.NewReader(resp.Body)
 	case "zstd":
-		// Validate the frame magic before changing response metadata. Decoder errors
+		// Validate the full frame header before changing response metadata. Decoder errors
 		// discovered after streaming starts cannot safely fall back to compressed bytes.
-		prefix := make([]byte, 4)
-		n, readErr := io.ReadFull(resp.Body, prefix)
-		resp.Body = &prefixedReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix[:n]), resp.Body), Closer: resp.Body}
-		if readErr != nil || !isZstdFrameMagic(prefix) {
-			return // 解压失败，保持原始 body 和 header
+		bufferedBody := bufio.NewReader(resp.Body)
+		resp.Body = &prefixedReadCloser{Reader: bufferedBody, Closer: resp.Body}
+		headerBytes, _ := bufferedBody.Peek(zstd.HeaderMaxSize)
+		var header zstd.Header
+		if err := header.Decode(headerBytes); err != nil {
+			return
 		}
-		zr, err := zstd.NewReader(resp.Body, zstd.WithDecoderConcurrency(1))
+		zr, err := zstd.NewReader(bufferedBody, zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			return
 		}
@@ -1512,17 +1491,9 @@ func decompressResponseBody(resp *http.Response) {
 	resp.ContentLength = -1
 }
 
-func isZstdFrameMagic(prefix []byte) bool {
-	if len(prefix) != 4 {
-		return false
-	}
-	// Standard frame magic is 0xFD2FB528 in little-endian byte order.
-	if bytes.Equal(prefix, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
-		return true
-	}
-	// Zstandard also permits skippable frames (0x184D2A50 through 0x184D2A5F).
-	return prefix[0] == 0x50 && prefix[1] == 0x2a && prefix[2] == 0x4d && prefix[3]&0xf0 == 0x18
-}
+// gzipResponseReader lets the decoder keep its buffered reads while switching
+// the source from header capture to the original stream.
+type gzipResponseReader struct{ io.Reader }
 
 // decompressedBody 组合解压 reader 和原始 body 的 close。
 type decompressedBody struct {

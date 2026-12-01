@@ -578,6 +578,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   openai_codex_version_auto_sync_enabled: boolean;
   grok_default_text_model: string;
   grok_cross_client_model_map_enabled: boolean;
+  grok_default_base_url_mode: string;
   claude_code_client_version: string;
   claude_code_client_version_synced: string;
   claude_code_version_auto_sync_enabled: boolean;
@@ -854,6 +855,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   openai_codex_version_auto_sync_enabled?: boolean;
   grok_default_text_model?: string;
   grok_cross_client_model_map_enabled?: boolean;
+  grok_default_base_url_mode?: string;
   claude_code_client_version?: string;
   claude_code_version_auto_sync_enabled?: boolean;
   enable_claude_oauth_system_prompt_injection?: boolean;

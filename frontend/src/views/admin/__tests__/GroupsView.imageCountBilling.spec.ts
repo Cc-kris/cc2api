@@ -181,7 +181,7 @@ describe('GroupsView image count billing', () => {
     const createLabels = createForm.findAll('label').map((l) => l.text().trim())
     expect(createLabels.some((text) => text.startsWith('admin.groups.imagePricing.allowImageGeneration'))).toBe(hasImageControls)
     expect(wrapper.find('#create-image-count-billing-input').exists()).toBe(hasCountBilling)
-    expect(createForm.text().includes('账号过滤控制')).toBe(hasAccountFilter)
+    expect(createForm.text().includes('admin.groups.accountFilter.title')).toBe(hasAccountFilter)
     vm.showCreateModal = false
     await flushPromises()
 
@@ -194,7 +194,7 @@ describe('GroupsView image count billing', () => {
     const editLabels = editForm.findAll('label').map((l) => l.text().trim())
     expect(editLabels.some((text) => text.startsWith('admin.groups.imagePricing.allowImageGeneration'))).toBe(hasImageControls)
     expect(wrapper.find('#edit-image-count-billing-input').exists()).toBe(hasCountBilling)
-    expect(editForm.text().includes('账号过滤控制')).toBe(hasAccountFilter)
+    expect(editForm.text().includes('admin.groups.accountFilter.title')).toBe(hasAccountFilter)
 
     await editForm.trigger('submit.prevent')
     await flushPromises()

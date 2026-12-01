@@ -53,6 +53,15 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
+	// Reader child processes of the AC78 cross-process test attach to the
+	// writer's Redis instance (passed through the reader spec) and never touch
+	// PostgreSQL. Starting a fresh container pair per child would be wasted
+	// work and would hide the very cross-process wiring the test verifies.
+	if os.Getenv(ac78XProcReaderEnv) != "" {
+		code := m.Run()
+		os.Exit(code)
+	}
+
 	if !dockerIsAvailable(ctx) {
 		// In CI we expect Docker to be available so integration tests should fail loudly.
 		if os.Getenv("CI") != "" {
@@ -373,9 +382,11 @@ func (h prefixHook) prefixCmd(cmd redisclient.Cmder) {
 
 	switch strings.ToLower(cmd.Name()) {
 	case "get", "set", "setnx", "setex", "psetex", "incr", "decr", "incrby", "expire", "pexpire", "ttl", "pttl",
-		"hgetall", "hget", "hmget", "hset", "hdel", "hlen", "hincrbyfloat", "exists", "smembers", "xrange", "xlen",
+		"hgetall", "hget", "hmget", "hset", "hdel", "hlen", "hincrbyfloat", "exists", "smembers", "xrange", "xlen", "dump", "restore",
 		"zadd", "zcard", "zrange", "zrangebyscore", "zrem", "zremrangebyscore", "zrevrange", "zrevrangebyscore", "zscore":
 		prefixOne(1)
+	case "xinfo":
+		prefixOne(2)
 	case "mget":
 		for i := 1; i < len(args); i++ {
 			prefixOne(i)

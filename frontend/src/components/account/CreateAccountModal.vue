@@ -48,6 +48,7 @@
       <div>
         <label class="input-label">{{ t('admin.accounts.accountName') }}</label>
         <input
+          ref="nameInputRef"
           v-model="form.name"
           type="text"
           :required="!isGrokSSOInputMethod"
@@ -3148,7 +3149,7 @@
     </form>
 
     <!-- Step 2: OAuth Authorization -->
-    <div v-else class="space-y-5">
+    <div v-else ref="step2Ref" class="space-y-5">
       <OAuthAuthorizationFlow
         ref="oauthFlowRef"
         :add-method="form.platform === 'anthropic' ? addMethod : 'oauth'"
@@ -3494,7 +3495,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import WebSearchEmulationField from './WebSearchEmulationField.vue'
 import { supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
@@ -3683,6 +3684,24 @@ interface TempUnschedRuleForm {
 
 // State
 const step = ref(1)
+const step2Ref = ref<HTMLElement | null>(null)
+const nameInputRef = ref<HTMLElement | null>(null)
+
+// 步骤切换时把键盘焦点带到新内容，避免提交按钮卸载后焦点落到 body。
+watch(step, async (value) => {
+  await nextTick()
+  // 关闭对话框时 resetForm() 会把 step 归 1；此时内容仍在离场过渡里，
+  // 不能把焦点拉回一个马上要被移除的节点。
+  if (!props.show) return
+  if (value === 2) {
+    const target = step2Ref.value?.querySelector<HTMLElement>(
+      'input[type="radio"]:checked, button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+    )
+    target?.focus()
+  } else if (value === 1) {
+    nameInputRef.value?.focus()
+  }
+})
 const submitting = ref(false)
 const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account'>('oauth-based') // UI selection for account category
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
@@ -5233,7 +5252,7 @@ const createAccountAndFinish = async (
     }
   }
   if (platform === 'grok') {
-    if (!credentials.base_url) {
+    if (type === 'apikey' && !credentials.base_url) {
       credentials.base_url = apiKeyBaseUrl.value.trim() || 'https://api.x.ai/v1'
     }
     const modelMapping = buildModelMappingObject(modelRestrictionMode.value, allowedModels.value, modelMappings.value)

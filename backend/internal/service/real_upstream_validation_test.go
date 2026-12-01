@@ -39,10 +39,10 @@ func TestRealOpenAIResponsesStream(t *testing.T) {
 	}
 
 	payload, err := json.Marshal(map[string]any{
-		"model":       model,
+		"model":        model,
 		"instructions": "Reply with exactly OK.",
-		"input":       "ping",
-		"stream":      true,
+		"input":        "ping",
+		"stream":       true,
 	})
 	require.NoError(t, err)
 

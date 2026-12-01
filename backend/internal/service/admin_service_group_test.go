@@ -198,6 +198,106 @@ func TestAdminService_CreateGroup_NilImagePricing(t *testing.T) {
 	require.Nil(t, repo.created.ImagePrice4K)
 }
 
+// V06-T33 AC95/R04：新建 Grok 分组时，无论客户端传 false 还是 true，
+// 都必须启用共享图片/视频 generation gate；其他平台保留输入。
+func TestAdminService_CreateGroup_GrokDefaultsMediaGenerationEnabled(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		name := "omitted-or-false"
+		if allow {
+			name = "explicit-true"
+		}
+		t.Run(name, func(t *testing.T) {
+			repo := &groupRepoStubForAdmin{}
+			svc := &adminServiceImpl{groupRepo: repo}
+
+			group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+				Name:                 "grok-media",
+				Description:          "Grok media group",
+				Platform:             PlatformGrok,
+				RateMultiplier:       1.0,
+				AllowImageGeneration: allow,
+				ImageCountBilling:    true,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, group)
+			require.NotNil(t, repo.created)
+			require.True(t, repo.created.AllowImageGeneration)
+			require.True(t, group.AllowImageGeneration)
+			// 按张计费仍只适用于 openai 分组，Grok 的 effective allow 不能打开它。
+			require.False(t, repo.created.ImageCountBilling)
+		})
+	}
+}
+
+// V06-T33 AC95/R04：非 Grok 平台保留旧客户端输入，不能顺带打开媒体 gate。
+func TestAdminService_CreateGroup_PreservesNonGrokMediaGenerationInput(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		platform string
+		allow    bool
+	}{
+		{"anthropic-disabled", PlatformAnthropic, false},
+		{"anthropic-enabled", PlatformAnthropic, true},
+		{"openai-disabled", PlatformOpenAI, false},
+		{"openai-enabled", PlatformOpenAI, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &groupRepoStubForAdmin{}
+			svc := &adminServiceImpl{groupRepo: repo}
+
+			group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+				Name:                 "text-group",
+				Platform:             tc.platform,
+				RateMultiplier:       1.0,
+				AllowImageGeneration: tc.allow,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, repo.created)
+			require.Equal(t, tc.allow, repo.created.AllowImageGeneration)
+			require.Equal(t, tc.allow, group.AllowImageGeneration)
+		})
+	}
+}
+
+// V06-T33 AC95/R04：更新允许显式关闭 Grok 媒体 gate，且不会被默认值回填。
+func TestAdminService_UpdateGroup_GrokExplicitDisableIsKept(t *testing.T) {
+	existing := &Group{
+		ID:                   11,
+		Name:                 "grok-media",
+		Platform:             PlatformGrok,
+		Status:               StatusActive,
+		AllowImageGeneration: true,
+	}
+	repo := &groupRepoStubForAdmin{getByID: existing}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	disabled := false
+	group, err := svc.UpdateGroup(context.Background(), 11, &UpdateGroupInput{AllowImageGeneration: &disabled})
+	require.NoError(t, err)
+	require.NotNil(t, repo.updated)
+	require.False(t, repo.updated.AllowImageGeneration)
+	require.False(t, group.AllowImageGeneration)
+}
+
+// V06-T33 AC95/R04：存量 Grok 分组不回填。更新未涉及该字段时保持原值。
+func TestAdminService_UpdateGroup_GrokDoesNotBackfillExistingDisabledGroup(t *testing.T) {
+	existing := &Group{
+		ID:                   12,
+		Name:                 "grok-legacy",
+		Platform:             PlatformGrok,
+		Status:               StatusActive,
+		AllowImageGeneration: false,
+	}
+	repo := &groupRepoStubForAdmin{getByID: existing}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	group, err := svc.UpdateGroup(context.Background(), 12, &UpdateGroupInput{Description: "renamed"})
+	require.NoError(t, err)
+	require.NotNil(t, repo.updated)
+	require.False(t, repo.updated.AllowImageGeneration)
+	require.False(t, group.AllowImageGeneration)
+}
+
 // TestAdminService_UpdateGroup_WithImagePricing 测试更新分组时 ImagePrice 字段正确更新
 func TestAdminService_UpdateGroup_WithImagePricing(t *testing.T) {
 	existingGroup := &Group{

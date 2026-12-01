@@ -47,6 +47,9 @@ func TestResponsesAuthQuotaPersistsOneOpsRow(t *testing.T) {
 		name, path, platform, envelope string
 	}{
 		{"responses", "/v1/responses", service.PlatformOpenAI, openAIEnvelope},
+		{"responses compact", "/responses/compact", service.PlatformOpenAI, openAIEnvelope},
+		{"codex responses", "/backend-api/codex/responses", service.PlatformOpenAI, openAIEnvelope},
+		{"codex responses compact", "/backend-api/codex/responses/compact", service.PlatformOpenAI, openAIEnvelope},
 		{"messages", "/v1/messages", service.PlatformAnthropic, legacyEnvelope},
 		{"chat", "/v1/chat/completions", service.PlatformOpenAI, legacyEnvelope},
 		{"gemini", "/v1beta/models/gemini-fixture:generateContent", service.PlatformGemini, googleEnvelope},

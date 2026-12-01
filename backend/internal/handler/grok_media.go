@@ -114,6 +114,11 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
+	if err := service.ValidateGrokMediaSourceImageLimit(endpoint, requestInfo); err != nil {
+		reqLog.Info("grok_media.source_image_limit_exceeded", zap.Error(err))
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Image edits accept at most 3 source images")
+		return
+	}
 	requestModel := requestInfo.Model
 	routingModel := service.NormalizeGrokMediaModelForEndpoint(endpoint, requestModel, requestInfo.HasInputImage())
 	if endpoint.IsGenerationRequest() && strings.TrimSpace(requestModel) == "" {
@@ -205,7 +210,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	// sticky session to a video task's upstream account.
 	var sessionHash string
 	if videoBinding == nil {
-		sessionHash = h.gatewayService.GenerateExplicitSessionHash(c, body)
+		sessionHash = h.gatewayService.GenerateGrokMediaSessionHash(c, body, requestModel)
 	}
 	requestCtx := c.Request.Context()
 	failedAccountIDs := make(map[int64]struct{})

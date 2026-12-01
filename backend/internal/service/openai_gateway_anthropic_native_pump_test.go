@@ -173,7 +173,12 @@ func TestAnthropicNativeBridgeTimeoutClosesBody(t *testing.T) {
 						t.Fatal("timed-out upstream read was not released")
 					}
 					if !tc.stream {
-						require.Nil(t, result)
+						// Buffered idle with observed usage returns that usage as a non-stream result,
+						// so the handler can bill it once (AC149). The JSON 502 is still the only write.
+						require.NotNil(t, result)
+						require.False(t, result.Stream)
+						require.Equal(t, 7, result.Usage.InputTokens)
+						require.Equal(t, 3, result.Usage.OutputTokens)
 						require.Equal(t, http.StatusBadGateway, recorder.Code)
 						require.Contains(t, recorder.Body.String(), "interval timeout")
 						return

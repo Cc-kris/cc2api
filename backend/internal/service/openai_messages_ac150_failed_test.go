@@ -6,13 +6,44 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestMessagesAdapterAC150KeepaliveCommitsBeforeFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	synctest.Test(t, func(t *testing.T) {
+		const failed = `{"type":"response.failed","response":{"id":"resp_fixture","status":"failed","error":{"code":"server_error","message":"Synthetic upstream failure"}}}`
+		upstream, feed := io.Pipe()
+		defer upstream.Close()
+		go func() {
+			defer feed.Close()
+			time.Sleep(1500 * time.Millisecond)
+			_, _ = io.WriteString(feed, "data: "+failed+"\n\n")
+		}()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", nil)
+		cfg := &config.Config{}
+		cfg.Gateway.StreamKeepaliveInterval = 1
+		svc := &OpenAIGatewayService{cfg: cfg}
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: upstream}
+		_, err := svc.handleAnthropicStreamingResponse(resp, c, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now(), &Account{ID: 15032, Platform: PlatformOpenAI})
+		var failure *UpstreamFailoverError
+		require.ErrorAs(t, err, &failure)
+		require.False(t, failure.SafeToFailoverAfterWrite)
+		require.Equal(t, failed, string(failure.RawFailedEvent))
+		require.True(t, c.Writer.Written())
+		require.True(t, rec.Flushed)
+		require.Equal(t, "event: ping\ndata: {\"type\":\"ping\"}\n\n", rec.Body.String())
+	})
+}
 
 // TestMessagesAdapterOrdinaryFailureTypedError verifies T66 / AC150 on the
 // Anthropic Messages compatibility path: an ordinary response.failed terminal

@@ -547,6 +547,47 @@ func TestTransformClaudeToGeminiWithOptions_MessageRoles(t *testing.T) {
 	})
 }
 
+func TestTransformClaudeToGeminiWithOptions_SystemMessagesKeepSourceOrder(t *testing.T) {
+	claudeReq := &ClaudeRequest{
+		Model:  "claude-3-5-sonnet-latest",
+		System: json.RawMessage(`"top level system"`),
+		Messages: []ClaudeMessage{
+			{Role: "user", Content: json.RawMessage(`"first question"`)},
+			{Role: "system", Content: json.RawMessage(`"first message system"`)},
+			{Role: "assistant", Content: json.RawMessage(`"first answer"`)},
+			{Role: "system", Content: json.RawMessage(`[{"type":"text","text":"second message system"}]`)},
+			{Role: "user", Content: json.RawMessage(`"follow up"`)},
+		},
+	}
+
+	body, err := TransformClaudeToGeminiWithOptions(claudeReq, "project-1", "gemini-2.5-flash", DefaultTransformOptions())
+	require.NoError(t, err)
+
+	var req V1InternalRequest
+	require.NoError(t, json.Unmarshal(body, &req))
+
+	require.Len(t, req.Request.Contents, 3)
+	require.Equal(t, "user", req.Request.Contents[0].Role)
+	require.Equal(t, "first question", req.Request.Contents[0].Parts[0].Text)
+	require.Equal(t, "model", req.Request.Contents[1].Role)
+	require.Equal(t, "first answer", req.Request.Contents[1].Parts[0].Text)
+	require.Equal(t, "user", req.Request.Contents[2].Role)
+	require.Equal(t, "follow up", req.Request.Contents[2].Parts[0].Text)
+
+	require.NotNil(t, req.Request.SystemInstruction)
+	var texts []string
+	for _, part := range req.Request.SystemInstruction.Parts {
+		texts = append(texts, part.Text)
+	}
+	merged := strings.Join(texts, "\n")
+	top := strings.Index(merged, "top level system")
+	first := strings.Index(merged, "first message system")
+	second := strings.Index(merged, "second message system")
+	require.GreaterOrEqual(t, top, 0)
+	require.Greater(t, first, top)
+	require.Greater(t, second, first)
+}
+
 func TestTransformClaudeToGeminiWithOptions_PreservesWebSearchAlongsideFunctions(t *testing.T) {
 	claudeReq := &ClaudeRequest{
 		Model: "claude-3-5-sonnet-latest",

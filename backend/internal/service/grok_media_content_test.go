@@ -165,10 +165,21 @@ func TestForwardGrokMediaContentFetchesValidatedSignedURLWithoutCredentials(t *t
 }
 
 func TestForwardGrokMediaContentFollowsAuthenticatedSub2APIRelay(t *testing.T) {
-	for _, statusURL := range []string{
-		`/v1/videos/task-1/content`,
-		`https://relay.example/v1/videos/task-1/content`,
+	for _, tc := range []struct {
+		taskID    string
+		escapedID string
+		absolute  bool
+	}{
+		{"task-1", "task-1", false},
+		{"task-1", "task-1", true},
+		{"task/one", "task%2Fone", true},
+		{"task%2Fone", "task%252Fone", false},
 	} {
+		contentPath := "/v1/videos/" + tc.escapedID + "/content"
+		statusURL := contentPath
+		if tc.absolute {
+			statusURL = "https://relay.example" + statusURL
+		}
 		t.Run(statusURL, func(t *testing.T) {
 			upstream := &grokMediaContentUpstreamStub{
 				responses: []*http.Response{
@@ -181,18 +192,19 @@ func TestForwardGrokMediaContentFollowsAuthenticatedSub2APIRelay(t *testing.T) {
 				},
 			}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-			c, recorder := grokMediaContentTestContext(http.MethodGet, "https://api.example/v1/videos/task-1/content", nil)
+			c, recorder := grokMediaContentTestContext(http.MethodGet, "https://api.example"+contentPath, nil)
 
 			_, err := svc.ForwardGrokMedia(
 				context.Background(), c, grokMediaContentTestAccount(),
-				GrokMediaEndpointVideoContent, "task-1", nil, "",
+				GrokMediaEndpointVideoContent, tc.taskID, nil, "",
 			)
 
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, "video-payload", recorder.Body.String())
 			require.Len(t, upstream.requests, 2)
-			require.Equal(t, "https://relay.example/v1/videos/task-1/content", upstream.requests[1].URL.String())
+			require.Equal(t, "https://relay.example/v1/videos/"+tc.escapedID, upstream.requests[0].URL.String())
+			require.Equal(t, "https://relay.example"+contentPath, upstream.requests[1].URL.String())
 			require.Equal(t, "Bearer upstream-key", upstream.requests[1].Header.Get("Authorization"))
 		})
 	}

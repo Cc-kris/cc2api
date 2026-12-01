@@ -898,6 +898,7 @@ func TestAPIContracts(t *testing.T) {
 					"openai_codex_client_version_synced": "",
 					"openai_codex_version_auto_sync_enabled": true,
 					"grok_default_text_model": "grok-4.6",
+					"grok_default_base_url_mode": "cli",
 					"grok_cross_client_model_map_enabled": false,
 					"openai_fast_policy_settings": {
 						"rules": []
@@ -1182,6 +1183,7 @@ func TestAPIContracts(t *testing.T) {
 					"openai_codex_client_version_synced": "",
 					"openai_codex_version_auto_sync_enabled": true,
 					"grok_default_text_model": "grok-4.6",
+					"grok_default_base_url_mode": "cli",
 					"grok_cross_client_model_map_enabled": false,
 					"openai_fast_policy_settings": {
 						"rules": []
@@ -1895,7 +1897,7 @@ func (s *stubAccountRepo) IncrementQuotaUsed(ctx context.Context, id int64, amou
 	return errors.New("not implemented")
 }
 
-func (s *stubAccountRepo) ResetQuotaUsed(ctx context.Context, id int64) error {
+func (s *stubAccountRepo) ResetQuotaUsedAndClearRateLimitCooldown(ctx context.Context, id int64) error {
 	return errors.New("not implemented")
 }
 

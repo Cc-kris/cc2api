@@ -63,6 +63,11 @@ func (s *OpenAIGatewayService) ResolveGrokMediaVideoTask(ctx context.Context, gr
 		return nil, ErrUsageLogNotFound
 	}
 	binding, err := repo.GetGrokVideoTaskBinding(ctx, apiKeyID, userID, groupID, requestID)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrUsageLogNotFound) &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// Retry the same scoped read before the handler can observe completion or bill.
+		binding, err = repo.GetGrokVideoTaskBinding(ctx, apiKeyID, userID, groupID, requestID)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -2486,6 +2486,7 @@ export default {
         title: 'Image Generation Pricing',
         description: 'Configure image generation access and base image prices. Leave empty to use default prices.',
         allowImageGeneration: 'Allow image generation for this group',
+        grokCreateDefault: 'New Grok groups allow image and video generation. You can turn this off after creating the group.',
         imageCountBilling: 'Bill per image',
         imageCountBillingHint: 'Image endpoints bill by the number of images actually returned (1 when the count cannot be read), even if the channel uses token pricing. Chat / Responses requests are not affected.',
         independentMultiplier: 'Use independent image multiplier',
@@ -2567,6 +2568,14 @@ export default {
         selectPlaceholder: 'Select groups to copy accounts from...',
         hint: 'Multiple groups can be selected, accounts will be deduplicated',
         hintEdit: '⚠️ Warning: This will replace all existing account bindings'
+      },
+      accountFilter: {
+        title: 'Account Filter Controls',
+        requireOauthOnly: 'Only allow OAuth accounts',
+        requireOauthOnlyEnabled: 'Enabled — excludes API Key accounts',
+        requirePrivacySet: 'Only allow accounts with privacy set',
+        requirePrivacySetEnabled: 'Enabled — accounts without Privacy set will be excluded',
+        disabled: 'Disabled'
       },
       modelRouting: {
         title: 'Model Routing',
@@ -3931,7 +3940,7 @@ export default {
         importJsonInvalid: 'Invalid JSON: expected a flat object of header name → string value',
         copyJson: 'Copy as JSON',
         emptyValueHint: 'Rows with an empty value are placeholders and do not override anything.',
-        invalidName: 'Invalid header name (only letters, digits and !#$%&\'*+-.^_`|~ are allowed)',
+        invalidName: 'Invalid header name (only letters, digits and !#$%&\'*+-.^_`{\'|\'}~ are allowed)',
         blockedName: 'This header cannot be overridden (auth and connection-control headers are managed by the system)',
         duplicateName: 'Duplicate header name (matching is case-insensitive)',
         invalidValue: 'Invalid header value (control characters are not allowed; max length 8192)',
@@ -4531,6 +4540,8 @@ export default {
       accountTestMedia: {
         mode: 'Test mode',
         modes: { text: 'Text', image: 'Image', video: 'Video', search: 'Web search' },
+        modeSummary: 'Mode: {mode}',
+        sendingModeRequest: 'Sending test request ({mode})...',
         optionalModel: 'Model ID (optional)',
         optionalPrompt: 'Prompt (optional)',
         invalidStream: 'The test response ended unexpectedly or exceeded the preview limit.',
@@ -5485,6 +5496,7 @@ export default {
         group: 'Group',
         user: 'User',
         requestAccount: 'Request User',
+        apiKey: 'API Key',
         account: 'Account',
         upstreamAccount: 'Upstream Account',
         latency: 'Request Duration',
@@ -5785,6 +5797,12 @@ export default {
           endpoint: 'Endpoint: {baseUrl}'
         }
       },
+      unifiedErrors: {
+        title: 'Unified Error List',
+        filter: 'Query',
+        summary: 'Error Summary',
+        result: 'Error Result'
+      },
       unifiedErrorDetail: {
         title: 'Unified Error Detail',
         description: 'Aggregated request chain, classification, impact scope, recovery state, AI analysis, raw record, and same-kind issues.',
@@ -5825,6 +5843,7 @@ export default {
           sameKindErrors: 'Same-kind Issues'
         },
         fields: {
+          occurrenceTime: 'Occurrence Time',
           requestId: 'Request ID',
           clientRequestId: 'Client Request ID',
           user: 'User',
@@ -7240,6 +7259,13 @@ export default {
         grokCrossClientModelMappingHint: 'Off by default. Enable to map GPT, Codex, and Claude model names to the default Grok text model on accounts without an explicit mapping.',
         grokDefaultTextModel: 'Default Grok text model',
         grokDefaultTextModelHint: 'Used for bare Grok aliases and cross-client mapping when enabled. Leave blank to reset to grok-4.6.',
+        grokDefaultBaseURLMode: 'Default Grok upstream',
+        grokDefaultBaseURLModeHint: 'Used only for text requests from Grok accounts without an explicit base URL. Media and voice endpoints keep their official API hosts.',
+        grokBaseURLModeCLI: 'CLI chat proxy',
+        grokBaseURLModeAPI: 'Public API',
+        grokBaseURLModeUSEast1: 'Regional API (us-east-1)',
+        grokBaseURLModeUSWest2: 'Regional API (us-west-2)',
+        grokBaseURLModeEUWest1: 'Regional API (eu-west-1)',
         claudeCodeClientVersion: 'Claude Code client version',
         claudeCodeClientVersionHint: 'The client version this gateway declares upstream when impersonating the official Claude Code CLI. Leave empty to use the auto-synced latest official release; setting a value pins it and stops following auto-sync. The SUB2API_CLAUDE_CLI_VERSION environment variable still acts as a fallback and takes priority over this setting.',
         claudeCodeVersionAutoSync: 'Auto-sync Claude Code version',

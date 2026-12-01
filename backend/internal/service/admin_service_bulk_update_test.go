@@ -64,6 +64,25 @@ func (s *atomicAccountRepoStubForBulkUpdate) BulkUpdateWithGroupsValidated(_ con
 	return append([]int64(nil), s.updatedIDs...), nil
 }
 
+func TestAdminService_BulkUpdateAccounts_StripsTransientCredentialsWithoutPlatformFilter(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{
+		listData:   []Account{{ID: 1, Platform: PlatformGrok}, {ID: 2, Platform: PlatformOpenAI}},
+		listResult: &pagination.PaginationResult{Total: 2},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+	result, err := svc.BulkUpdateAccounts(t.Context(), &BulkUpdateAccountsInput{
+		Filters: &BulkUpdateAccountFilters{},
+		Credentials: map[string]any{
+			"cookie": "fixture-cookie", "clearTextPassword": "fixture-password", "sso_token": "fixture-sso",
+			"api_key": "fixture-key",
+		},
+	})
+	require.NoError(t, err)
+	require.Empty(t, repo.lastListFilters.platform)
+	require.Equal(t, []int64{1, 2}, result.SuccessIDs)
+	require.Equal(t, map[string]any{"api_key": "fixture-key"}, repo.lastBulkUpdate.Credentials)
+}
+
 func TestAdminService_BulkUpdateAccounts_AtomicTargetConflictPropagates422(t *testing.T) {
 	repo := &atomicAccountRepoStubForBulkUpdate{
 		accountRepoStubForBulkUpdate: &accountRepoStubForBulkUpdate{},

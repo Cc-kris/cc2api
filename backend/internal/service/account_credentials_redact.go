@@ -32,7 +32,7 @@ func IsSensitiveCredentialKey(key string) bool {
 // stored as credentials. Access/refresh tokens are not transient inputs.
 func IsTransientLoginCredentialKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "cookie", "cookies", "password", "sso", "sso-rw", "sso_rw", "sso_token", "sso_tokens", "sso_cookie", "raw_sso":
+	case "cookie", "cookies", "password", "cleartextpassword", "sso", "sso-rw", "sso_rw", "sso_token", "sso_tokens", "sso_cookie", "raw_sso":
 		return true
 	default:
 		return false

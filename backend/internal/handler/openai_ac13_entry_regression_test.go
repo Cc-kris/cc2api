@@ -37,6 +37,11 @@ func (u *ac13EntryUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*ht
 
 func runAC13Entry(t *testing.T, path string, passthrough bool, upstream *ac13EntryUpstream) *httptest.ResponseRecorder {
 	t.Helper()
+	return runAC13EntryWithAccountType(t, path, passthrough, upstream, service.AccountTypeAPIKey)
+}
+
+func runAC13EntryWithAccountType(t *testing.T, path string, passthrough bool, upstream *ac13EntryUpstream, accountType string) *httptest.ResponseRecorder {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
@@ -50,6 +55,10 @@ func runAC13Entry(t *testing.T, path string, passthrough bool, upstream *ac13Ent
 	for i := range accounts {
 		accounts[i].Extra["openai_passthrough"] = passthrough
 		accounts[i].Extra["openai_compact_supported"] = true
+		if accountType == service.AccountTypeOAuth {
+			accounts[i].Type = accountType
+			accounts[i].Credentials = map[string]any{"access_token": "synthetic-ac13-access-token", "chatgpt_account_id": "acct-ac13-fixture"}
+		}
 	}
 	billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCache.Stop)
@@ -68,7 +77,16 @@ func runAC13Entry(t *testing.T, path string, passthrough bool, upstream *ac13Ent
 		h.Responses(c)
 	})
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-5.5","stream":true,"input":"AC13 actual entry"}`)))
+	model := "gpt-5.5"
+	if accountType == service.AccountTypeOAuth {
+		model = "gpt-5.4"
+	}
+	body := fmt.Sprintf(`{"model":%q,"stream":true,"instructions":"Answer briefly.","input":"AC13 actual entry"}`, model)
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	if accountType == service.AccountTypeOAuth {
+		req.Header.Set("User-Agent", "codex_cli_rs/0.1.0")
+	}
+	router.ServeHTTP(rec, req)
 	return rec
 }
 
@@ -160,8 +178,8 @@ func TestAC13EntryBareErrorBeforeDoneAndAuthoritativeTerminalControls(t *testing
 						body += ac13Frame("[DONE]")
 					}
 					upstream := &ac13EntryUpstream{status: http.StatusOK, bodies: []string{body}}
-					rec := runAC13Entry(t, "/v1/responses", passthrough, upstream)
-					require.Equal(t, 1, upstream.calls)
+					rec := runAC13EntryWithAccountType(t, "/v1/responses", passthrough, upstream, service.AccountTypeOAuth)
+					require.Equal(t, 1, upstream.calls, rec.Body.String())
 					payloads := ac13Payloads(rec.Body.String())
 					wantLen := 2
 					if done {
@@ -189,6 +207,25 @@ func TestAC13EntryBareErrorBeforeDoneAndAuthoritativeTerminalControls(t *testing
 	}
 }
 
+func TestAC13EntryCompatibleAPIKeyBareErrorStaysOnWire(t *testing.T) {
+	const failureFrame = "event: error\n" + `data: {"type":"error","sequence_number":41,"error":{"code":"content_policy","message":"compatible provider detail"}}` + "\n\n"
+	for _, passthrough := range []bool{false, true} {
+		for _, done := range []bool{false, true} {
+			t.Run(fmt.Sprintf("passthrough_%t_done_%t", passthrough, done), func(t *testing.T) {
+				body := ac13Created(40, "resp_compatible") + failureFrame
+				if done {
+					body += ac13Frame("[DONE]")
+				}
+				upstream := &ac13EntryUpstream{status: http.StatusOK, bodies: []string{body}}
+				rec := runAC13Entry(t, "/v1/responses", passthrough, upstream)
+				require.Equal(t, 1, upstream.calls)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Equal(t, body, rec.Body.String())
+			})
+		}
+	}
+}
+
 func TestAC13EntryBareErrorWithoutSequenceAdvancesTerminal(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
 		for _, origin := range []int{0, 40} {
@@ -201,8 +238,8 @@ func TestAC13EntryBareErrorWithoutSequenceAdvancesTerminal(t *testing.T) {
 							body += ac13Frame("[DONE]")
 						}
 						upstream := &ac13EntryUpstream{status: http.StatusOK, bodies: []string{body}}
-						rec := runAC13Entry(t, "/v1/responses", passthrough, upstream)
-						require.Equal(t, 1, upstream.calls)
+						rec := runAC13EntryWithAccountType(t, "/v1/responses", passthrough, upstream, service.AccountTypeOAuth)
+						require.Equal(t, 1, upstream.calls, rec.Body.String())
 						payloads := ac13Payloads(rec.Body.String())
 						wantLen := 2
 						if done {

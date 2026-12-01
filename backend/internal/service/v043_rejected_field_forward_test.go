@@ -109,9 +109,16 @@ func TestV043Deterministic400NativeAndPassthroughForward(t *testing.T) {
 			require.False(t, errors.As(err, &failover))
 			require.EqualValues(t, 1, hits.Load())
 			require.Equal(t, 400, rec.Code)
-			require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
-			require.Equal(t, "invalid_value", gjson.Get(rec.Body.String(), "error.code").String())
-			require.Equal(t, "temperature", gjson.Get(rec.Body.String(), "error.param").String())
+			if passthrough {
+				// V06-AC116: passthrough 非 failover 400 一律收敛到通用 envelope，
+				// 不再回传上游的 type/code/param。确定性拒绝与不换号的语义不变。
+				require.JSONEq(t, `{"error":{"type":"upstream_error","message":"Upstream request failed"}}`, rec.Body.String())
+			} else {
+				// 非 passthrough 的确定性 400 保持原生结构体。
+				require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+				require.Equal(t, "invalid_value", gjson.Get(rec.Body.String(), "error.code").String())
+				require.Equal(t, "temperature", gjson.Get(rec.Body.String(), "error.param").String())
+			}
 		})
 	}
 }

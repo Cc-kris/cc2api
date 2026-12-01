@@ -11,6 +11,7 @@ import (
 
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestGrokSearchPriceAndQuote(t *testing.T) {
@@ -108,6 +109,95 @@ data: {"type":"response.completed","response":{"id":"resp_test","status":"comple
 		require.Equal(t, billingRepo.lastCmd.BalanceCost, usageRepo.lastLog.ActualCost)
 		require.Equal(t, "token", *usageRepo.lastLog.BillingMode)
 	}
+}
+
+func TestGrokNativeSearchJSONDeduplicatesBeforeBilling(t *testing.T) {
+	const response = `{"id":"resp_ac91","object":"response","model":"grok-4.5","status":"completed","output":[
+		{"type":"x_search_call","id":"item-a","status":"completed"},
+		{"type":"custom_tool_call","id":"item-a","call_id":"call-a","name":"x_search","status":"completed"},
+		{"type":"x_search_call","id":"duplicate-a","call_id":"call-a","status":"completed"},
+		{"type":"web_search_call","id":"item-b","status":"completed"},
+		{"type":"function_call","id":"client-call","name":"lookup","status":"completed"},
+		{"type":"x_search_call","id":"client-execution","execution":"client","status":"completed"},
+		{"type":"web_search_call","id":"failed-call","status":"failed"}
+	],"usage":{"input_tokens":1000,"output_tokens":100}}`
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"ac91-json"}},
+		Body: io.NopCloser(strings.NewReader(response)),
+	}}
+	svc := newOpenAIImageGenerationControlTestService(upstream)
+	c, recorder := newOpenAIImageGenerationControlTestContext(true, "fixture-client")
+	account := newOpenAIImageGenerationControlTestAccount()
+	account.Platform = PlatformGrok
+	ctx := t.Context()
+	result, err := svc.Forward(ctx, c, account, []byte(`{"model":"grok-4.5","stream":false,"input":"Compare","tools":[{"type":"x_search"},{"type":"web_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, 2, result.GrokNativeSearchCount)
+	require.Equal(t, 1000, result.Usage.InputTokens)
+	require.Equal(t, 100, result.Usage.OutputTokens)
+
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	billingSvc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	group := &Group{ID: 9, Platform: PlatformGrok, RateMultiplier: 2.5, SearchPricePer1K: grokSearchTestDecimal("10")}
+	key := &APIKey{ID: 10, GroupID: &group.ID, Group: group}
+	result.BillingModel = "gpt-5.1" // Supported by the isolated token price fixture.
+	baseline := *result
+	baseline.RequestID = "ac91-json-token-baseline"
+	baseline.GrokNativeSearchCount = 0
+	input := &OpenAIRecordUsageInput{Result: &baseline, APIKey: key, User: &User{ID: 20}, Account: account}
+	require.NoError(t, billingSvc.RecordUsage(ctx, input))
+	tokenCost := billingRepo.lastCmd.BalanceCost
+	require.Positive(t, tokenCost)
+	input.Result = result
+	require.NoError(t, billingSvc.RecordUsage(ctx, input))
+	require.InDelta(t, tokenCost+.05, billingRepo.lastCmd.BalanceCost, 1e-9)
+	require.Equal(t, billingRepo.lastCmd.BalanceCost, usageRepo.lastLog.ActualCost)
+}
+
+func TestGrokSearchCounterUsesCanonicalOutput(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"nested array wins", `{"output":[{"type":"web_search_call","id":"mirror"}],"response":{"output":[{"type":"web_search_call","id":"mirror"},{"type":"x_search_call","id":"second"}]}}`, 2},
+		{"nested null falls back", `{"output":[{"type":"web_search_call","id":"first"}],"response":{"output":null}}`, 1},
+		{"nested empty array is authoritative", `{"output":[{"type":"web_search_call","id":"first"}],"response":{"output":[]}}`, 0},
+		{"nested incomplete response is not billed", `{"output":[{"type":"web_search_call","id":"first"}],"response":{"status":"incomplete","output":[{"type":"web_search_call","id":"first"}]}}`, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plain := newGrokSearchCounter(nil)
+			plain.observeOutput(gjson.Parse(tt.body))
+			require.Equal(t, tt.want, plain.count, "JSON")
+
+			stream := newGrokSearchCounter(nil)
+			stream.observeEvent(tt.body, "response.completed")
+			require.Equal(t, tt.want, stream.count, "SSE")
+		})
+	}
+}
+
+func TestGrokSearchCounterCountsAnonymousCallsByOutputPosition(t *testing.T) {
+	counter := newGrokSearchCounter(nil)
+	withoutIndex := `{"item":{"type":"web_search_call"}}`
+	counter.observeEvent(withoutIndex, "response.output_item.done")
+	counter.observeEvent(withoutIndex, "response.output_item.done")
+	require.Zero(t, counter.count)
+
+	first := `{"output_index":0,"item":{"type":"web_search_call"}}`
+	counter.observeEvent(first, "response.output_item.done")
+	counter.observeEvent(first, "response.output_item.done")
+	counter.observeEvent(`{"output_index":1,"item":{"type":"web_search_call"}}`, "response.output_item.done")
+	require.Equal(t, 2, counter.count)
+
+	terminal := `{"response":{"output":[{"type":"web_search_call"},{"type":"web_search_call"},{"type":"x_search_call"}]}}`
+	counter.observeEvent(terminal, "response.completed")
+	counter.observeEvent(terminal, "response.done")
+	require.Equal(t, 3, counter.count)
 }
 
 func TestGrokSearchCounterSkipsClientToolsAndIncompleteCalls(t *testing.T) {

@@ -119,7 +119,7 @@ function mountModal(account: any) {
   })
 }
 
-describe('EditAccountModal Grok OAuth upstream config', () => {
+describe('EditAccountModal Grok upstream config', () => {
   beforeEach(() => {
     authIsSimpleMode.value = true
     updateAccountMock.mockReset()
@@ -241,20 +241,26 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     expect((input.element as HTMLInputElement).value).toBe('https://us-west-2.api.x.ai/v1')
   })
 
-  it('fills the input from an endpoint preset chip', async () => {
-    const account = buildGrokOAuthAccount({ base_url: 'https://cli-chat-proxy.grok.com/v1' })
+  it.each([
+    [0, 'https://cli-chat-proxy.grok.com/v1'],
+    [1, 'https://api.x.ai/v1'],
+    [2, 'https://us-east-1.api.x.ai/v1'],
+    [3, 'https://us-west-2.api.x.ai/v1'],
+    [4, 'https://eu-west-1.api.x.ai/v1']
+  ] as const)('fills and saves OAuth endpoint preset %i as %s', async (index, url) => {
+    const account = buildGrokOAuthAccount({ base_url: 'https://my-relay.example.com' })
     updateAccountMock.mockResolvedValue(account)
-
     const wrapper = mountModal(account)
 
-    await wrapper.get('[data-testid="grok-custom-base-url-toggle"]').trigger('click')
     const presets = wrapper.findAll('[data-testid="grok-base-url-preset"]')
-    expect(presets.length).toBe(5)
+    expect(presets).toHaveLength(5)
+    await presets[index].trigger('click')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="grok-custom-base-url-input"]').element.value).toBe(url)
 
-    // 第二个预设为官方 API (api.x.ai/v1)
-    await presets[1].trigger('click')
-    const input = wrapper.get('[data-testid="grok-custom-base-url-input"]')
-    expect((input.element as HTMLInputElement).value).toBe('https://api.x.ai/v1')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.base_url).toBe(url)
+    wrapper.unmount()
   })
 
   it('loads an existing custom base_url with the toggle on and keeps it on save', async () => {
@@ -351,6 +357,30 @@ describe('EditAccountModal Grok OAuth upstream config', () => {
     const reopened = mountModal(record)
     expect(reopened.get(selector).attributes('aria-checked')).toBe(String(saved))
     reopened.unmount()
+  })
+
+  it('saves the selected Grok API key endpoint and replacement key', async () => {
+    const account = {
+      ...buildGrokOAuthAccount({ base_url: 'https://api.x.ai/v1' }),
+      type: 'apikey',
+      credentials_status: { has_api_key: true }
+    }
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const presets = wrapper.findAll('[data-testid="grok-base-url-preset"]')
+    expect(presets).toHaveLength(5)
+    await presets[2].trigger('click')
+    await wrapper.get('input[type="password"]').setValue('xai-replacement-fixture')
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
+    const credentials = updateAccountMock.mock.calls[0]?.[1]?.credentials
+    expect(credentials).toMatchObject({
+      base_url: 'https://us-east-1.api.x.ai/v1',
+      api_key: 'xai-replacement-fixture'
+    })
+    expect(credentials?.header_override_enabled).toBeUndefined()
+    wrapper.unmount()
   })
 
   it('does not expose the Grok OAuth policy on Grok API key accounts', () => {

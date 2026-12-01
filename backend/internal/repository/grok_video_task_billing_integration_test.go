@@ -336,3 +336,101 @@ func TestGrokVideoBindingConflict(t *testing.T) {
 	require.EqualValues(t, 333, bound.AccountID)
 	require.Equal(t, &snapshot, bound.Billing)
 }
+
+// Two real PostgreSQL transactions race to write the NULL first_completed_at of
+// one binding. Session A holds the row lock; session B must block on it in
+// PostgreSQL (verified through pg_blocking_pids) until A commits. Both must then
+// return A's timestamp, and the stored value must be A's timestamp.
+func TestGrokVideoFirstCompletionRacesOnRowLockAcrossSQLTx(t *testing.T) {
+	const sessionTimeout = 30 * time.Second
+	const blockedWait = 10 * time.Second
+	ctx := context.Background()
+	client := testEntClient(t)
+	bindings := NewUsageLogRepository(client, integrationDB).(*usageLogRepository)
+	id := uuid.NewString()
+	apiKeyID, userID, accountID := int64(111), int64(222), int64(333)
+	group := int64(101)
+	snapshot := service.GrokVideoBillingSnapshot{Model: "grok-imagine-video", BillingModel: "grok-imagine-video", Resolution: "480p", Duration: 1}
+	require.NoError(t, bindings.CreateGrokVideoTaskWithBilling(ctx, apiKeyID, userID, &group, id, accountID, snapshot))
+
+	var initialNull bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx,
+		"SELECT first_completed_at IS NULL FROM grok_video_task_bindings WHERE api_key_id=$1 AND user_id=$2 AND task_id=$3",
+		apiKeyID, userID, id).Scan(&initialNull))
+	require.True(t, initialNull, "fixture must start with NULL first_completed_at")
+
+	ctxA, cancelA := context.WithTimeout(ctx, sessionTimeout)
+	ctxB, cancelB := context.WithTimeout(ctx, sessionTimeout)
+	t.Cleanup(func() { cancelB(); cancelA() })
+
+	txA, err := integrationDB.BeginTx(ctxA, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = txA.Rollback() })
+	var pidA int32
+	require.NoError(t, txA.QueryRowContext(ctxA, "SELECT pg_backend_pid()").Scan(&pidA))
+	t1 := time.Now().UTC().Truncate(time.Microsecond)
+	firstA, err := newUsageLogRepositoryWithSQL(client, txA).ObserveGrokVideoTaskCompletion(ctxA, apiKeyID, userID, &group, id, accountID, t1)
+	require.NoError(t, err)
+	require.True(t, firstA.Equal(t1), "session A must write its own timestamp, got %s", firstA)
+
+	txB, err := integrationDB.BeginTx(ctxB, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = txB.Rollback() })
+	var pidB int32
+	require.NoError(t, txB.QueryRowContext(ctxB, "SELECT pg_backend_pid()").Scan(&pidB))
+	t2 := t1.Add(time.Second)
+	type settlement struct {
+		first time.Time
+		err   error
+	}
+	settled := make(chan settlement, 1)
+	go func() {
+		first, err := newUsageLogRepositoryWithSQL(client, txB).ObserveGrokVideoTaskCompletion(ctxB, apiKeyID, userID, &group, id, accountID, t2)
+		settled <- settlement{first, err}
+	}()
+
+	// Observe session B waiting on session A in PostgreSQL. Use the pool so the
+	// observation does not depend on either session's transaction.
+	deadline := time.Now().Add(blockedWait)
+	var waitType, waitEvent string
+	var blockedByA bool
+	for {
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `
+			SELECT COALESCE(wait_event_type, ''), COALESCE(wait_event, ''), $2::int4 = ANY(pg_blocking_pids(pid))
+			FROM pg_stat_activity WHERE pid = $1`, pidB, pidA).Scan(&waitType, &waitEvent, &blockedByA))
+		if blockedByA {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session B (pid %d) did not block on session A (pid %d) within %s; last wait=%s/%s",
+				pidB, pidA, blockedWait, waitType, waitEvent)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Equal(t, "Lock", waitType, "session B must wait on a PostgreSQL lock")
+	select {
+	case r := <-settled:
+		t.Fatalf("session B returned before session A committed: first=%s err=%v", r.first, r.err)
+	default:
+	}
+	t.Logf("lock evidence: session B pid=%d wait=%s/%s blocked_by_pid=%d", pidB, waitType, waitEvent, pidA)
+
+	require.NoError(t, txA.Commit())
+	var r settlement
+	select {
+	case r = <-settled:
+	case <-time.After(blockedWait):
+		t.Fatalf("session B did not finish within %s after session A committed", blockedWait)
+	}
+	require.NoError(t, r.err)
+	require.True(t, r.first.Equal(t1), "session B must return session A's first_completed_at, got %s want %s", r.first, t1)
+	require.NoError(t, txB.Commit())
+
+	var final time.Time
+	require.NoError(t, integrationDB.QueryRowContext(ctx,
+		"SELECT first_completed_at FROM grok_video_task_bindings WHERE api_key_id=$1 AND user_id=$2 AND task_id=$3",
+		apiKeyID, userID, id).Scan(&final))
+	require.True(t, final.Equal(t1), "stored first_completed_at must be session A's value %s, got %s", t1, final)
+	require.False(t, final.Equal(t2), "session B's later timestamp must not overwrite the first one")
+	t.Logf("settled: A wrote %s, B returned %s, stored %s", t1.Format(time.RFC3339Nano), r.first.Format(time.RFC3339Nano), final.Format(time.RFC3339Nano))
+}

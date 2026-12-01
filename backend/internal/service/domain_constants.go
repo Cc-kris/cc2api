@@ -497,6 +497,9 @@ const (
 	SettingKeyGrokDefaultTextModel = "grok_default_text_model"
 	// SettingKeyGrokCrossClientModelMapEnabled opts in to mapping foreign client model names.
 	SettingKeyGrokCrossClientModelMapEnabled = "grok_cross_client_model_map_enabled"
+	// SettingKeyGrokDefaultBaseURLMode selects the default Grok upstream for accounts
+	// without an explicit base_url. Explicit account values always win.
+	SettingKeyGrokDefaultBaseURLMode = "grok_default_base_url_mode"
 
 	// SettingKeyOpenAICodexVersionAutoSyncEnabled 是否启用 Codex 客户端版本号自动同步（默认 true）。
 	SettingKeyOpenAICodexVersionAutoSyncEnabled = "openai_codex_version_auto_sync_enabled"

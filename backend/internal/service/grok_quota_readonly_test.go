@@ -56,6 +56,37 @@ func TestGrokQuotaReadOnlyBypassesSchedulingWithoutWriting(t *testing.T) {
 	}
 }
 
+func TestGrokQuotaReadOnlyPaidBillingSkipsActiveProbe(t *testing.T) {
+	account := healthyGrokQuotaOAuthAccount(52)
+	repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
+		accountsByID: map[int64]*Account{account.ID: account},
+	}}
+	usagePercent := 25.0
+	upstream := &grokHybridUpstream{weeklyUsagePercent: &usagePercent}
+	svc := NewGrokQuotaService(repo, nil, NewGrokTokenProvider(repo, nil), upstream, nil)
+
+	result, err := svc.QueryQuotaReadOnly(t.Context(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, "billing_probe", result.Source)
+	require.NotNil(t, result.Billing)
+	require.NotNil(t, result.Billing.UsagePercent)
+	require.InDelta(t, usagePercent, *result.Billing.UsagePercent, 1e-9)
+	require.Nil(t, result.Snapshot)
+	require.False(t, result.Persisted)
+	require.Zero(t, repo.updateCalls)
+	require.Zero(t, repo.rateLimitedCalls)
+	require.Zero(t, repo.tempUnschedCalls)
+	require.Zero(t, repo.recoveryClearCalls)
+
+	requests, _ := upstream.snapshot()
+	require.Len(t, requests, 2)
+	for _, req := range requests {
+		require.Equal(t, http.MethodGet, req.Method)
+		require.Equal(t, "/v1/billing", req.URL.Path)
+		require.True(t, HTTPUpstreamRedirectsDisabled(req.Context()))
+	}
+}
+
 func TestGrokQuotaReadOnlyReturns429ObservationWithoutCooldown(t *testing.T) {
 	a := healthyGrokQuotaOAuthAccount(1)
 	repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{a.ID: a}}}

@@ -18,6 +18,7 @@ const (
 	EndpointMessages                   = "/v1/messages"
 	EndpointChatCompletions            = "/v1/chat/completions"
 	EndpointResponses                  = "/v1/responses"
+	EndpointResponsesCompact           = EndpointResponses + "/compact"
 	EndpointImagesGenerations          = "/v1/images/generations"
 	EndpointImagesEdits                = "/v1/images/edits"
 	EndpointXSearch                    = "/x_search"
@@ -45,6 +46,12 @@ const (
 //	"/v1beta/models/gemini:gen"  → "/v1beta/models"
 func NormalizeInboundEndpoint(path string) string {
 	path = strings.TrimSpace(path)
+	if suffix, ok := responsesInboundSuffix(path); ok {
+		if suffix == "/compact" || strings.HasPrefix(suffix, "/compact/") {
+			return EndpointResponsesCompact
+		}
+		return EndpointResponses
+	}
 	switch {
 	case path == "/alpha/search" || path == EndpointAlphaSearch || path == "/backend-api/codex/alpha/search":
 		return EndpointAlphaSearch
@@ -56,8 +63,6 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointImagesGenerations
 	case strings.Contains(path, EndpointImagesEdits) || strings.Contains(path, "/images/edits"):
 		return EndpointImagesEdits
-	case hasResponsesSegment(path):
-		return EndpointResponses
 	case strings.Contains(path, EndpointXSearch):
 		return EndpointXSearch
 	case strings.Contains(path, EndpointGeminiModels):
@@ -67,22 +72,24 @@ func NormalizeInboundEndpoint(path string) string {
 	}
 }
 
-// hasResponsesSegment reports whether path contains EndpointResponses as a
-// complete path segment, so "/v1/responses-fake" does not match while
-// "/v1/responses", "/v1/responses/compact" and "/openai/v1/responses" do.
-func hasResponsesSegment(path string) bool {
-	for offset := 0; offset < len(path); {
-		idx := strings.Index(path[offset:], EndpointResponses)
-		if idx < 0 {
-			return false
+// responsesInboundSuffix finds the first complete Responses endpoint. The
+// unversioned roots are exact aliases, not arbitrary prefixes or substrings.
+func responsesInboundSuffix(path string) (string, bool) {
+	for _, root := range [...]string{"/responses", "/backend-api/codex/responses"} {
+		if suffix, ok := strings.CutPrefix(path, root); ok && (suffix == "" || suffix[0] == '/') {
+			return suffix, true
 		}
-		end := offset + idx + len(EndpointResponses)
-		if end == len(path) || path[end] == '/' {
-			return true
-		}
-		offset = end
 	}
-	return false
+	for {
+		_, suffix, found := strings.Cut(path, EndpointResponses)
+		if !found {
+			return "", false
+		}
+		if suffix == "" || suffix[0] == '/' {
+			return suffix, true
+		}
+		path = suffix
+	}
 }
 
 // DeriveUpstreamEndpoint determines the upstream endpoint from the
@@ -108,6 +115,9 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 		// Preserve subresource suffix (e.g. /v1/responses/compact).
 		if suffix := responsesSubpathSuffix(rawRequestPath); suffix != "" {
 			return EndpointResponses + suffix
+		}
+		if inbound == EndpointResponsesCompact {
+			return EndpointResponsesCompact
 		}
 		return EndpointResponses
 

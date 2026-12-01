@@ -53,6 +53,15 @@ func (r *settingRepository) Set(ctx context.Context, key, value string) error {
 		Exec(ctx)
 }
 
+func (r *settingRepository) CompareAndSwapValue(ctx context.Context, key, oldValue, newValue string) (bool, error) {
+	updated, err := r.client.Setting.Update().
+		Where(setting.KeyEQ(key), setting.ValueEQ(oldValue)).
+		SetValue(newValue).
+		SetUpdatedAt(time.Now()).
+		Save(ctx)
+	return updated == 1, err
+}
+
 func (r *settingRepository) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
 	if len(keys) == 0 {
 		return map[string]string{}, nil

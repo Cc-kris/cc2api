@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -11,12 +12,22 @@ import (
 // Buffered WSv2 returns the normalized final image and does not include the
 // earlier partial image or text delta. The capture dialer opens no sockets.
 func TestOpenAIGatewayService_Forward_WSv2_ImageTerminalAndPartialInMemory(t *testing.T) {
+	for _, terminalType := range []string{"response.completed", "response.done"} {
+		t.Run(terminalType, func(t *testing.T) {
+			verifyWSv2ImageTerminalAndPartial(t, terminalType)
+		})
+	}
+}
+
+func verifyWSv2ImageTerminalAndPartial(t *testing.T, terminalType string) {
+	t.Helper()
 	const (
-		created = `{"type":"response.created","response":{"id":"resp_mem_img","model":"gpt-5.4"}}`
-		partial = `{"type":"response.image_generation_call.partial_image","partial_image_b64":"inert-partial","partial_image_index":0,"output_format":"png"}`
-		delta   = `{"type":"response.output_text.delta","delta":"inert-text"}`
-		done    = `{"type":"response.completed","response":{"id":"resp_mem_img","model":"gpt-5.4","output":[{"id":"ig_mem_1","type":"image_generation_call","status":"in_progress","result":"inert-final"}],"usage":{"input_tokens":9,"output_tokens":4}}}`
+		created  = `{"type":"response.created","response":{"id":"resp_mem_img","model":"gpt-5.4"}}`
+		partial  = `{"type":"response.image_generation_call.partial_image","partial_image_b64":"inert-partial","partial_image_index":0,"output_format":"png"}`
+		delta    = `{"type":"response.output_text.delta","delta":"inert-text"}`
+		terminal = `{"type":"TERMINAL_TYPE","response":{"id":"resp_mem_img","model":"gpt-5.4","output":[{"id":"ig_mem_1","type":"image_generation_call","status":"in_progress","result":"inert-final"}],"usage":{"input_tokens":9,"output_tokens":4}}}`
 	)
+	done := strings.Replace(terminal, "TERMINAL_TYPE", terminalType, 1)
 
 	svc, account, c, rec := newOpenAIWSFirstTokenTestService(t, [][]byte{
 		[]byte(created), []byte(partial), []byte(delta), []byte(done),

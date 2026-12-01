@@ -86,6 +86,38 @@ func TestGrokCatalogDoesNotAttestPartialOrRedirectResponses(t *testing.T) {
 	}
 }
 
+func TestGrokCatalogPreviewDoesNotWriteSuccessfulOrForbiddenObservation(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			account := grokOAuthModelSyncTestAccount("") // token is unexpired; this exercises catalog writes, not refresh writes
+			account.Extra = map[string]any{
+				grokObservedModelsExtraKey: map[string]any{"models": []any{"grok-4.6"}, "fetched_at": "2026-10-25T03:00:00Z"},
+				"unrelated":                "keep",
+			}
+			before := cloneGrokCatalogMemoryAccount(account)
+			repo := newGrokCatalogMemoryRepo(account)
+			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: status,
+				Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"grok-4.7"}]}`)),
+			}}
+			svc := &AccountTestService{cfg: upstreamModelSyncTestConfig(), httpUpstream: upstream, accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil)}
+			models, err := svc.FetchUpstreamSupportedModels(t.Context(), account)
+			if status == http.StatusOK {
+				require.NoError(t, err)
+				require.Equal(t, []string{"grok-4.7"}, models)
+			} else {
+				var syncErr *UpstreamModelSyncError
+				require.ErrorAs(t, err, &syncErr)
+				require.Equal(t, status, syncErr.StatusCode)
+				require.Empty(t, models)
+			}
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, before, account)
+			require.Equal(t, before, repo.account)
+			require.Zero(t, repo.casCalls+repo.guardedCalls+repo.updateExtraCalls)
+		})
+	}
+}
+
 func TestGrokCatalogSyncErrorsKeepCauseOutOfText(t *testing.T) {
 	cause := errors.New("GET https://models.example.invalid/private-fixture: transport failure")
 	upstream := &httpUpstreamRecorder{err: cause}

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,9 +39,7 @@ func TestCreateGeminiTestPayload_ImageModel(t *testing.T) {
 }
 
 func TestProcessGeminiStream_EmitsImageEvent(t *testing.T) {
-	t.Parallel()
-	gin.SetMode(gin.TestMode)
-
+	// newTestContext sets Gin's process-wide mode, so this test cannot run in parallel.
 	ctx, recorder := newTestContext()
 	svc := &AccountTestService{}
 

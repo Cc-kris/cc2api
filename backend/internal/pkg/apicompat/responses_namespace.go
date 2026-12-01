@@ -133,8 +133,8 @@ func RestoreResponsesNamespaceCalls(payload []byte, names map[string]ResponsesNa
 	if len(payload) == 0 || len(names) == 0 {
 		return payload, false, nil
 	}
-	var value any
-	if err := json.Unmarshal(payload, &value); err != nil {
+	value, err := decodeResponsesRestorationPayload(payload)
+	if err != nil {
 		return payload, false, err
 	}
 	changed := restoreResponsesNamespaceValue(value, names)

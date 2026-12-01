@@ -388,17 +388,25 @@ func runUpstreamToClient(
 	for {
 		msgType, payload, err := upstreamConn.ReadFrame(ctx)
 		if err != nil {
+			graceful := isDisconnectError(err)
+			// 正常关闭/EOF 只描述传输层握手。一旦上游已经开启 Responses 回合，
+			// 成功仍要求读到终止协议事件；回合未终态时的 1000/EOF 必须按 relay
+			// 失败处理，避免 adapter 用活跃回合报告 relay_completed（V04-AC100）。
+			if graceful && state != nil && state.activeTurn != nil {
+				graceful = false
+				err = errors.New("upstream websocket closed before terminal event: " + err.Error())
+			}
 			emitRelayTrace(onTrace, RelayTraceEvent{
 				Stage:           "read_upstream_failed",
 				Direction:       "upstream_to_client",
 				Error:           err.Error(),
-				Graceful:        isDisconnectError(err),
+				Graceful:        graceful,
 				WroteDownstream: wroteDownstream,
 			})
 			exitCh <- relayExitSignal{
 				stage:           "read_upstream",
 				err:             err,
-				graceful:        isDisconnectError(err),
+				graceful:        graceful,
 				wroteDownstream: wroteDownstream,
 			}
 			return

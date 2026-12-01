@@ -1578,22 +1578,25 @@ describe("admin SettingsView platform quota matrix", () => {
     ["email", "linuxdo", "oidc", "wechat"].flatMap(source =>
       ["en", "zh"].map(locale => ({ source, locale })),
     ),
-  )("AC09: keeps the catalog quota name and platform ID for $source ($locale)", async ({ source, locale }) => {
+  )("AC09: follows catalog order and keeps quota platform IDs for $source ($locale)", async ({ source, locale }) => {
     const id = "ac09_quota_fixture";
     const name = "Catalog Quota Fixture";
     const windows = { daily: 0, weekly: null, monthly: 31 };
-    setPlatformCatalog({ platforms: [...BUILTIN_PLATFORM_CATALOG.platforms, {
+    setPlatformCatalog({ platforms: [{
       id, display_name: name, gateway: "none", cn_provider: false,
       group_platform: true, quota_platform: true,
-    }] });
+    }, ...BUILTIN_PLATFORM_CATALOG.platforms] });
     useRealI18n.enabled = true;
     const i18n = createI18n({ legacy: false, locale, messages: { en, zh }, missingWarn: false });
     const sourceQuotaKey = `auth_source_default_${source}_platform_quotas`;
+    const orderedQuotas = BUILTIN_PLATFORM_CATALOG.platforms
+      .filter(platform => platform.quota_platform)
+      .map((platform, index) => [platform.id, { daily: null, weekly: null, monthly: 100 + index }] as const);
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,
       default_platform_quotas: { ...baseSettingsResponse.default_platform_quotas, [id]: windows },
       [`auth_source_default_${source}_grant_on_signup`]: true,
-      [sourceQuotaKey]: { [id]: windows },
+      [sourceQuotaKey]: Object.fromEntries([[id, windows], ...orderedQuotas].reverse()),
     });
     const wrapper = mountView(i18n);
     try {
@@ -1605,6 +1608,9 @@ describe("admin SettingsView platform quota matrix", () => {
         table.find("th").exists() && table.get("th").text() === i18n.global.t("admin.settings.platformQuota.platform"))!;
       const sourceTable = wrapper.get(`[data-testid="auth-source-${source}-panel"] table`);
       const inputs = (row: ReturnType<typeof wrapper.get>) => row.findAll<HTMLInputElement>('input[type="number"]');
+      expect(sourceTable.findAll("tbody tr").map(row => inputs(row)[2].element.value)).toEqual(
+        ["31", ...orderedQuotas.map(([, quota]) => String(quota.monthly))],
+      );
       // Locate by the fixture's loaded value so the test can diagnose a wrong label.
       const fixtureRow = (table: ReturnType<typeof wrapper.get>) =>
         table.findAll("tbody tr").find(row => inputs(row)[2]?.element.value === "31")!;
@@ -1642,6 +1648,38 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(table?.findAll("tbody tr").map(row => row.get("td").text())).toEqual(
       BUILTIN_PLATFORM_CATALOG.platforms.filter(platform => platform.quota_platform).map(platform => platform.display_name),
     );
+  });
+
+  it("AC09: 系统默认额度表按清单顺序渲染合成平台 P，并排除未登记历史平台", async () => {
+    const id = "ac09_order_fixture";
+    const name = "Catalog Order Fixture";
+    const windows = { daily: 0, weekly: null, monthly: 31 };
+    const quotaPlatforms = BUILTIN_PLATFORM_CATALOG.platforms.filter(platform => platform.quota_platform);
+    setPlatformCatalog({ platforms: [{
+      id, display_name: name, gateway: "none", cn_provider: false,
+      group_platform: true, quota_platform: true,
+    }, ...BUILTIN_PLATFORM_CATALOG.platforms] });
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      default_platform_quotas: {
+        ...baseSettingsResponse.default_platform_quotas,
+        [id]: windows,
+        retired_unregistered_platform: { daily: 1, weekly: null, monthly: null },
+      },
+    });
+    try {
+      const wrapper = mountView();
+      await flushPromises();
+      await openUsersTab(wrapper);
+      const table = wrapper.findAll("table").find(table =>
+        table.find("tbody td").exists() && table.get("tbody td").text() === name);
+      expect(table?.findAll("tbody tr").map(row => row.get("td").text())).toEqual(
+        [name, ...quotaPlatforms.map(platform => platform.display_name)],
+      );
+      expect(wrapper.text()).not.toContain("retired_unregistered_platform");
+    } finally {
+      resetPlatformCatalog();
+    }
   });
 
   it("保存时 updateSettings payload 应包含嵌套 default_platform_quotas 对象（含全平台）", async () => {

@@ -44,6 +44,9 @@ func (a *Account) isModelRateLimitedWithContext(ctx context.Context, requestedMo
 	if modelKey == "" {
 		return false
 	}
+	if a.IsGrokOAuth() {
+		return a.grokModelQuotaRemaining(modelKey) > 0
+	}
 	return a.isRateLimitActiveForKey(modelKey) || isAntigravityFamilyRateLimited(a, modelKey)
 }
 
@@ -65,6 +68,9 @@ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context,
 	modelKey = strings.TrimSpace(modelKey)
 	if modelKey == "" {
 		return 0
+	}
+	if a.IsGrokOAuth() {
+		return a.grokModelQuotaRemaining(modelKey)
 	}
 	remaining := a.getRateLimitRemainingForKey(modelKey)
 	if isAntigravityFamilyRateLimited(a, modelKey) {

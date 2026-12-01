@@ -26,6 +26,8 @@ func TestV06AC116SanitizedPassthroughError(t *testing.T) {
 		{"plain bad request", "-1", "", 400, 400, `private fixture detail`},
 		{"overflow", "18446744073709551616", "", 429, 429, `{"error":{"message":"private fixture detail"}}`},
 		{"message only bad request", "Wed, 01 Jan 2020 00:00:00 GMT", "", 400, 400, `{"error":{"message":"private fixture detail"}}`},
+		{"structured context window", "17", "17", 400, 400, `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","param":"input","message":"private fixture detail"}}`},
+		{"message only context window", "", "", 400, 400, `{"error":{"message":"maximum context length: private fixture detail"}}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -66,6 +68,9 @@ func TestV06AC116SanitizedPassthroughError(t *testing.T) {
 			require.True(t, gjson.ValidBytes(rec.Body.Bytes()))
 			require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
 			require.NotContains(t, rec.Body.String(), "private fixture detail")
+			if strings.HasSuffix(tt.name, "context window") {
+				require.JSONEq(t, `{"error":{"type":"upstream_error","message":"The input exceeds the context window"}}`, rec.Body.String())
+			}
 		})
 	}
 }

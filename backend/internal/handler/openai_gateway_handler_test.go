@@ -2593,7 +2593,17 @@ func newOpenAITwoOriginFixtureClient(t *testing.T, firstHost, secondHost string,
 
 func newOpenAIWSSilentRetryHandlerTestRouter(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, modeRouterV2Enabled bool, wsHTTPClient *http.Client) *gin.Engine {
 	t.Helper()
+	cache := &concurrencyCacheMock{
+		acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+		acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+	}
+	return newOpenAIWSSilentRetryRouterWithConcurrency(t, accounts, usageRepo, modeRouterV2Enabled, wsHTTPClient, cache)
+}
+
+func newOpenAIWSSilentRetryRouterWithConcurrency(t *testing.T, accounts []service.Account, usageRepo *openAIWSUsageHandlerUsageLogRepoStub, modeRouterV2Enabled bool, wsHTTPClient *http.Client, cache service.ConcurrencyCache) *gin.Engine {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
+	concurrency := service.NewConcurrencyService(cache)
 
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
@@ -2619,7 +2629,7 @@ func newOpenAIWSSilentRetryHandlerTestRouter(t *testing.T, accounts []service.Ac
 		nil,
 		cfg,
 		nil,
-		nil,
+		concurrency,
 		service.NewBillingService(cfg, nil),
 		nil,
 		billingCacheSvc,
@@ -2634,19 +2644,12 @@ func newOpenAIWSSilentRetryHandlerTestRouter(t *testing.T, accounts []service.Ac
 		nil,
 		wsHTTPClient,
 	)
-	cache := &concurrencyCacheMock{
-		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
-			return true, nil
-		},
-		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
-			return true, nil
-		},
-	}
+	t.Cleanup(billingCacheSvc.Stop)
 	h := &OpenAIGatewayHandler{
 		gatewayService:      gatewaySvc,
 		billingCacheService: billingCacheSvc,
 		apiKeyService:       &service.APIKeyService{},
-		concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
+		concurrencyHelper:   NewConcurrencyHelper(concurrency, SSEPingFormatNone, time.Second),
 	}
 
 	groupID := int64(4301)

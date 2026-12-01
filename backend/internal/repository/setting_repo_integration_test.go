@@ -6,6 +6,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/suite"
 )
@@ -31,6 +33,29 @@ func (s *SettingRepoSuite) TestSetAndGetValue() {
 	got, err := s.repo.GetValue(s.ctx, "k1")
 	s.Require().NoError(err, "GetValue")
 	s.Require().Equal("v1", got, "GetValue mismatch")
+}
+
+func (s *SettingRepoSuite) TestGrokLegacyDefaultMigration() {
+	prior := xai.RuntimeModelMappingOptions()
+	s.T().Cleanup(func() { xai.SetRuntimeModelMappingOptions(prior) })
+	key := service.SettingKeyGrokDefaultTextModel
+	s.Require().NoError(s.repo.Set(s.ctx, key, " grok-4.5 "))
+	svc := service.NewSettingService(s.repo, &config.Config{})
+	s.Require().NoError(svc.LoadGrokModelMappingSettings(s.ctx))
+	stored, err := s.repo.GetValue(s.ctx, key)
+	s.Require().NoError(err)
+	s.Require().Equal("grok-4.6", stored)
+	s.Require().Equal("grok-4.6", xai.RuntimeModelMappingOptions().DefaultText)
+
+	s.Require().NoError(s.repo.Set(s.ctx, key, "grok-4.7"))
+	updated, err := s.repo.CompareAndSwapValue(s.ctx, key, " grok-4.5 ", "grok-4.6")
+	s.Require().NoError(err)
+	s.Require().False(updated)
+	s.Require().NoError(svc.LoadGrokModelMappingSettings(s.ctx))
+	stored, err = s.repo.GetValue(s.ctx, key)
+	s.Require().NoError(err)
+	s.Require().Equal("grok-4.7", stored)
+	s.Require().Equal("grok-4.7", xai.RuntimeModelMappingOptions().DefaultText)
 }
 
 func (s *SettingRepoSuite) TestSet_Upsert() {

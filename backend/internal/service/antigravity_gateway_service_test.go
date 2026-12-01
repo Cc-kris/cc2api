@@ -301,11 +301,13 @@ func TestAntigravityGatewayService_ForwardGemini_DispatchesSelectedRoute(t *test
 		name, override, plan, subscriptionStatus, wantHost string
 	}{
 		{name: "default free", plan: "Free", wantHost: prodHost},
+		{name: "default standard tier", plan: "standard-tier", wantHost: prodHost},
 		{name: "default pro", plan: "Pro", wantHost: dailyHost},
 		{name: "default ultra", plan: "Ultra", wantHost: dailyHost},
 		{name: "default abnormal without paid tier", plan: "Abnormal", wantHost: prodHost},
 		{name: "default abnormal with retained paid tier", plan: "Pro", subscriptionStatus: antigravitySubscriptionAbnormal, wantHost: dailyHost},
 		{name: "daily overrides free", override: "daily", plan: "Free", wantHost: dailyHost},
+		{name: "daily overrides standard tier", override: "daily", plan: "standard-tier", wantHost: dailyHost},
 		{name: "sandbox alias overrides free", override: "  SaNdBoX ", plan: "Free", wantHost: dailyHost},
 		{name: "prod overrides ultra", override: "  PrOd ", plan: "Ultra", wantHost: prodHost},
 	} {

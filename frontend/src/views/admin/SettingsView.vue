@@ -4188,6 +4188,28 @@
                     {{ t('admin.settings.gatewayForwarding.grokDefaultTextModelHint') }}
                   </p>
                 </div>
+                <div>
+                  <label for="grok-default-base-url-mode" class="mb-1 block text-sm font-medium">
+                    {{ t('admin.settings.gatewayForwarding.grokDefaultBaseURLMode') }}
+                  </label>
+                  <select
+                    id="grok-default-base-url-mode"
+                    v-model="form.grok_default_base_url_mode"
+                    name="grok_default_base_url_mode"
+                    data-testid="grok-default-base-url-mode"
+                    aria-describedby="grok-default-base-url-mode-hint"
+                    class="input w-full"
+                  >
+                    <option value="cli">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeCLI') }}</option>
+                    <option value="api">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeAPI') }}</option>
+                    <option value="us-east-1">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeUSEast1') }}</option>
+                    <option value="us-west-2">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeUSWest2') }}</option>
+                    <option value="eu-west-1">{{ t('admin.settings.gatewayForwarding.grokBaseURLModeEUWest1') }}</option>
+                  </select>
+                  <p id="grok-default-base-url-mode-hint" class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.settings.gatewayForwarding.grokDefaultBaseURLModeHint') }}
+                  </p>
+                </div>
               </fieldset>
 
               <!-- Claude Code 客户端版本号 -->
@@ -8024,6 +8046,7 @@ const form = reactive<SettingsForm>({
   openai_codex_version_auto_sync_enabled: true,
   grok_default_text_model: "",
   grok_cross_client_model_map_enabled: false,
+  grok_default_base_url_mode: "cli",
   claude_code_client_version: "",
   // 只读展示：自动同步任务写入的官方最新版本，不参与提交
   claude_code_client_version_synced: "",
@@ -9376,6 +9399,7 @@ async function saveSettings() {
         form.openai_codex_version_auto_sync_enabled,
       grok_default_text_model: form.grok_default_text_model.trim(),
       grok_cross_client_model_map_enabled: form.grok_cross_client_model_map_enabled,
+      grok_default_base_url_mode: form.grok_default_base_url_mode,
       claude_code_client_version: form.claude_code_client_version?.trim() || "",
       claude_code_version_auto_sync_enabled:
         form.claude_code_version_auto_sync_enabled,

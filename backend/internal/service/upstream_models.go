@@ -259,6 +259,13 @@ func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context,
 		}
 	}
 
+	return newGrokCatalogModelsRequest(ctx, account, modelsURL, authToken)
+}
+
+// newGrokCatalogModelsRequest builds the Grok catalog GET from a destination
+// that already passed validation. The manual sync and the background refresh
+// share it so header and transport rules stay identical.
+func newGrokCatalogModelsRequest(ctx context.Context, account *Account, modelsURL, authToken string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(WithHTTPUpstreamRedirectsDisabled(ctx), http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid Grok model list URL", err)
@@ -501,10 +508,17 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 }
 
 func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	if s.tlsFPProfileService == nil {
-		return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
+	return doUpstreamModelsTransport(s.httpUpstream, s.tlsFPProfileService, req, proxyURL, account)
+}
+
+// doUpstreamModelsTransport is the single /models transport for manual sync and
+// the background Grok catalog refresh. It resolves the account TLS profile when
+// a profile service is wired, and uses the account concurrency as the slot count.
+func doUpstreamModelsTransport(upstream HTTPUpstream, profiles *TLSFingerprintProfileService, req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if profiles == nil {
+		return upstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, nil)
 	}
-	return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	return upstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, profiles.ResolveTLSProfile(account))
 }
 
 func upstreamModelsProxyURL(account *Account) string {

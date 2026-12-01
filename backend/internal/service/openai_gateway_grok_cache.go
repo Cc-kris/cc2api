@@ -275,6 +275,15 @@ func applyGrokFreeRequestToolCacheRoute(c *gin.Context, body, intentSourceBody [
 	return applyGrokFreeToolCacheRoute(body, intentSourceBody, account, cacheIdentity)
 }
 
+func applyGrokFreeResponsesToolCacheRoute(c *gin.Context, body, original, normalized []byte, account *Account, cacheIdentity string) ([]byte, error) {
+	// Sanitization can remove an unsupported explicit choice. Its absence on
+	// the wire does not grant permission to add callable native search tools.
+	if !grokFreeCacheSupportsChoice(gjson.GetBytes(original, "tool_choice")) {
+		return body, nil
+	}
+	return applyGrokFreeRequestToolCacheRoute(c, body, normalized, account, cacheIdentity)
+}
+
 // grokClientToolCacheAccountPolicy is intentionally strict for configured
 // values: only a JSON boolean is accepted. A missing key defaults on solely for
 // accounts positively identified as Grok Free OAuth; paid, API-key, and unknown
@@ -334,12 +343,7 @@ func applyGrokFreeToolCacheRoute(body, intentSourceBody []byte, account *Account
 	if !isGrokFreeCacheFunctionToolIntent(intentTools, intentToolChoice) {
 		return body, nil
 	}
-	if intentToolChoice.Type == gjson.String && strings.TrimSpace(intentToolChoice.String()) == grokFreeCacheDisabledToolChoice {
-		// Adding native cache-routing tools cannot change behavior when the
-		// client has explicitly disabled all tool execution.
-		return appendGrokFreeCacheNativeToolsWithPolicy(body, true, false)
-	}
-	return appendGrokFreeCacheNativeToolsWithPolicy(body, true, true)
+	return appendGrokFreeCacheNativeTools(body, true)
 }
 
 func isKnownGrokFreeAccount(account *Account) bool {
@@ -442,6 +446,10 @@ func isGrokFreeCacheFunctionToolIntent(tools, toolChoice gjson.Result) bool {
 			}
 		}
 	}
+	return grokFreeCacheSupportsChoice(toolChoice)
+}
+
+func grokFreeCacheSupportsChoice(toolChoice gjson.Result) bool {
 	if !toolChoice.Exists() {
 		return true
 	}
@@ -449,7 +457,7 @@ func isGrokFreeCacheFunctionToolIntent(tools, toolChoice gjson.Result) bool {
 		return false
 	}
 	switch strings.TrimSpace(toolChoice.String()) {
-	case "auto", grokFreeCacheDisabledToolChoice:
+	case "auto":
 		return true
 	default:
 		return false
@@ -461,10 +469,6 @@ func appendMissingGrokFreeCacheNativeTools(body []byte) ([]byte, error) {
 }
 
 func appendGrokFreeCacheNativeTools(body []byte, allowPureClientTools bool) ([]byte, error) {
-	return appendGrokFreeCacheNativeToolsWithPolicy(body, allowPureClientTools, true)
-}
-
-func appendGrokFreeCacheNativeToolsWithPolicy(body []byte, allowPureClientTools, allowFunctionSearch bool) ([]byte, error) {
 	tools := gjson.GetBytes(body, "tools")
 	if !tools.Exists() || !tools.IsArray() {
 		return body, nil
@@ -472,16 +476,6 @@ func appendGrokFreeCacheNativeToolsWithPolicy(body []byte, allowPureClientTools,
 
 	items := tools.Array()
 	if len(items) == 0 {
-		return body, nil
-	}
-	hasNativeSearch := false
-	for _, tool := range items {
-		switch strings.TrimSpace(tool.Get("type").String()) {
-		case "web_search", "x_search":
-			hasNativeSearch = true
-		}
-	}
-	if !allowPureClientTools && !allowFunctionSearch && !hasNativeSearch {
 		return body, nil
 	}
 	merged := make([]json.RawMessage, 0, len(items)+2)
@@ -497,7 +491,7 @@ func appendGrokFreeCacheNativeToolsWithPolicy(body []byte, allowPureClientTools,
 			}
 			// Grok Build may declare search as function tools. Convert to native
 			// entries so Free OAuth stays cache-capable without duplicate names.
-			if (name == "web_search" || name == "x_search") && allowFunctionSearch {
+			if name == "web_search" || name == "x_search" {
 				if present[name] {
 					continue
 				}
@@ -511,11 +505,6 @@ func appendGrokFreeCacheNativeToolsWithPolicy(body []byte, allowPureClientTools,
 					hasCompanionTool = true
 				}
 				continue
-			}
-			if name == "web_search" || name == "x_search" {
-				// Keep the client function intact and avoid adding a same-named
-				// native tool unless conversion was explicitly enabled.
-				present[name] = true
 			}
 			hasCompanionTool = true
 			merged = append(merged, json.RawMessage(tool.Raw))

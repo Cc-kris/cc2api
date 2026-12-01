@@ -33,7 +33,7 @@ vi.mock('vue-i18n', async () => {
         if (key === 'admin.accounts.imageReceived' && params?.count) {
           return `received-${params.count}`
         }
-        return messages[key] || key
+        return (messages[key] || key) + (params?.mode ? `:${params.mode}` : '')
       }
     })
   }
@@ -143,6 +143,57 @@ describe('AccountTestModal', () => {
     const preview = wrapper.find('img[alt="test-image-1"]')
     expect(preview.exists()).toBe(true)
     expect(preview.attributes('src')).toBe('data:image/png;base64,QUJD')
+    wrapper.unmount()
+  })
+
+  it.each(['text', 'image', 'video', 'search'])('describes the selected Grok %s request without claiming it sent a fixed prompt', async (mode) => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(createStreamResponse([
+      'data: {"type":"test_start"}\n',
+      'data: {"type":"test_complete","success":true}\n'
+    ]))
+    const wrapper = mountModal('grok')
+    await wrapper.setProps({ show: true })
+    await wrapper.get('select[name=mode]').setValue(mode)
+    const namespace = 'admin.accounts.accountTestMedia'
+    const modeLabel = `${namespace}.modes.${mode}`
+    expect(wrapper.text()).toContain(`${namespace}.modeSummary:${modeLabel}`)
+    expect(wrapper.text()).not.toContain('admin.accounts.testPrompt')
+
+    await wrapper.get('textarea').setValue('custom fixture prompt')
+    await wrapper.findAll('button').find(button => button.text().includes('admin.accounts.startTest'))!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain(`${namespace}.sendingModeRequest:${modeLabel}`)
+    expect(wrapper.text()).not.toContain('admin.accounts.sendingTestMessage')
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ mode, prompt: 'custom fixture prompt' })
+    wrapper.unmount()
+  })
+
+  it('renders every bounded Grok image event and still drops unbounded or non-raster ones', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(createStreamResponse([
+      'data: {"type":"image","image_url":"data:image/png;base64,QUJD","mime_type":"image/png"}\n',
+      'data: {"type":"image","image_url":"https://fixture.invalid/unsafe.png","mime_type":"image/png"}\n',
+      'data: {"type":"image","image_url":"data:image/svg+xml;base64,QUJD","mime_type":"image/svg+xml"}\n',
+      'data: {"type":"image","image_url":"data:image/jpeg;base64,REVG","mime_type":"image/jpeg"}\n',
+      'data: {"type":"test_complete","success":true}\n',
+    ]))
+    const wrapper = mountModal('grok')
+    await wrapper.setProps({ show: true })
+    await wrapper.get('select[name=mode]').setValue('image')
+    await wrapper.findAll('button').find(button => button.text().includes('admin.accounts.startTest'))!.trigger('click')
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ mode: 'image' })
+    const previews = wrapper.findAll('img[alt^="test-image-"]')
+    expect(previews.map((img) => img.attributes('src'))).toEqual([
+      'data:image/png;base64,QUJD',
+      'data:image/jpeg;base64,REVG',
+    ])
+    expect(wrapper.text()).toContain('received-1')
+    expect(wrapper.text()).toContain('received-2')
     wrapper.unmount()
   })
 

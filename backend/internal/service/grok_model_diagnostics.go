@@ -113,15 +113,7 @@ func (s *AccountTestService) grokModelDiagnosticsBaseURL(_ context.Context, acco
 	case AccountTypeAPIKey:
 		return validateGrokCatalogBaseURL(account.GetGrokBaseURL(), s.validateUpstreamBaseURL)
 	case AccountTypeOAuth:
-		validator, err := grokBaseURLValidator(account, s.cfg)
-		if err != nil {
-			return "", err
-		}
-		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
-		if baseURL == "" {
-			baseURL = xai.DefaultCLIBaseURL
-		}
-		return validateGrokCatalogBaseURL(baseURL, validator)
+		return grokOAuthCatalogBaseURL(account, s.cfg)
 	default:
 		return "", errGrokCatalogInvalidModelsURL
 	}

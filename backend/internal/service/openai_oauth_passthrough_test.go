@@ -744,7 +744,10 @@ func TestOpenAIGatewayService_OAuthPassthrough_UpstreamErrorIncludesPassthroughF
 	require.Error(t, err)
 	require.True(t, c.Writer.Written())
 	require.Equal(t, http.StatusBadRequest, rec.Code)
-	require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"invalid_value","param":"input[0]","message":"Invalid input item"}}`, rec.Body.String())
+	// V06-AC116: 非 failover 的 passthrough 400 统一收敛到通用 envelope，
+	// 上游 type/code/param 与调试字段都不再回传客户端。
+	require.JSONEq(t, `{"error":{"type":"upstream_error","message":"Upstream request failed"}}`, rec.Body.String())
+	require.NotContains(t, rec.Body.String(), "private-fixture")
 
 	// should append an upstream error event with passthrough=true
 	v, ok := c.Get(OpsUpstreamErrorsKey)

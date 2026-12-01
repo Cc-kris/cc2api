@@ -130,6 +130,10 @@ func IsValidOpsClientErrorSubcategory(subcategory string) bool {
 }
 
 func ClassifyOpsError(input OpsErrorClassificationInput) OpsErrorClassification {
+	if strings.EqualFold(strings.TrimSpace(input.ErrorPhase), string(GatewayFailureStageAccountAuth)) {
+		return opsClassification(OpsErrorCategoryUpstream, string(GatewayFailureStageAccountAuth), "上游账号凭据校验失败", OpsClassificationConfidenceHigh)
+	}
+
 	text := strings.ToLower(strings.Join([]string{
 		input.ErrorType,
 		input.ErrorPhase,

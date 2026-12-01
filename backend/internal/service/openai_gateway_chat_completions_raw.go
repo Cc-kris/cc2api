@@ -112,6 +112,16 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		return nil, policyErr
 	}
 	upstreamBody = updatedBody
+	if account.Platform == PlatformGrok {
+		// The raw Chat path bypasses the shared Responses sanitizer, so drop
+		// the redundant automatic view_image tool here when the current turn
+		// already carries an inline image.
+		strippedBody, stripErr := stripRedundantGrokChatViewImageTool(upstreamBody)
+		if stripErr != nil {
+			return nil, fmt.Errorf("strip redundant Grok Chat view_image tool: %w", stripErr)
+		}
+		upstreamBody = strippedBody
+	}
 	token, tokenKind, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
 		return nil, err
@@ -163,7 +173,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	// 5. Build upstream request
 	var targetURL string
 	if account.Platform == PlatformGrok {
-		targetURL, err = buildGrokChatCompletionsURL(account, s.cfg)
+		targetURL, err = buildGrokChatCompletionsURL(account, s.cfg, s.settingService)
 		if err != nil {
 			return nil, fmt.Errorf("invalid grok base_url: %w", err)
 		}
@@ -260,7 +270,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 				Kind:               kind,
 				Message:            upstreamMsg,
 			})
-			s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
 			if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
 				return nil, &UpstreamFailoverError{
 					StatusCode:             resp.StatusCode,
@@ -304,7 +314,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		return s.handleChatCompletionsErrorResponse(resp, c, account)
 	}
 	if account.Platform == PlatformGrok {
-		s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
+		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
 	}
 
 	// 8. Forward response
@@ -437,7 +447,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				}
 				eventType := gjson.Get(payload, "type").String()
 				tierObserver.ObservePayload([]byte(payload), eventType)
-				if originalModel != upstreamModel && strings.Contains(payload, `"model"`) {
+				// V06-T16：审计观测不再依赖"客户端模型被映射改写"。
+				// 未映射（原样透传）的 Grok 模型同样要记录上游实际返回的模型。
+				if strings.Contains(payload, `"model"`) {
 					observeOpenAIResponseModel(c, []byte(payload), eventType)
 				}
 				if firstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) {
@@ -499,6 +511,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
 		UpstreamResponseServiceTier: tierObserver.ServiceTier(),
 		ReasoningEffort:             reasoningEffort,
 		ServiceTier:                 serviceTier,
@@ -603,9 +616,8 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	} else {
 		c.Writer.Header().Set("Content-Type", "application/json")
 	}
-	if originalModel != upstreamModel {
-		observeOpenAIResponseBody(c, respBody)
-	}
+	// V06-T16：审计观测与是否发生模型映射无关。
+	observeOpenAIResponseBody(c, respBody)
 	clientBody := s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
 	if len(clientBody) != len(respBody) {
 		c.Writer.Header().Del("Content-Length")
@@ -621,6 +633,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
 		UpstreamResponseServiceTier: tierObserver.ServiceTier(),
 		ReasoningEffort:             reasoningEffort,
 		ServiceTier:                 serviceTier,

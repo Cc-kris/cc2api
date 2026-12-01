@@ -105,12 +105,14 @@ func (t *grokSearchCounter) observeItem(item gjson.Result, index string) {
 }
 
 func (t *grokSearchCounter) observeOutput(envelope gjson.Result) {
-	if status := envelope.Get("status").String(); status != "" && status != "completed" {
+	response := envelope.Get("response")
+	if status := firstNonEmpty(response.Get("status").String(), envelope.Get("status").String()); status != "" && status != "completed" {
 		return
 	}
-	output := envelope.Get("output")
+	// The nested response is authoritative when it has an output array.
+	output := response.Get("output")
 	if !output.IsArray() {
-		output = envelope.Get("response.output")
+		output = envelope.Get("output")
 	}
 	for index, item := range output.Array() {
 		t.observeItem(item, strconv.Itoa(index))
@@ -137,11 +139,7 @@ func (t *grokSearchCounter) observeEvent(data, eventType string) {
 		if !gjson.Valid(data) {
 			return
 		}
-		payload := gjson.Parse(data)
-		if response := payload.Get("response"); response.IsObject() {
-			payload = response
-		}
-		t.observeOutput(payload)
+		t.observeOutput(gjson.Parse(data))
 	}
 }
 

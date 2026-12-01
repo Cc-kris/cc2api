@@ -13,6 +13,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGatewayService_AC152PreOutputSSEErrorPreservesData(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, data string
+		wantStatus int
+	}{
+		{"JSON overload", `{ "error": { "type": "overloaded_error", "message": "synthetic overload" }, "sequence": 9007199254740993 }`, 529},
+		{"plain text", "synthetic upstream error", http.StatusForbidden},
+		{"empty", "", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", nil)
+			body := []byte(`{"model":"claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+			parsed, err := ParseGatewayRequest(body, PlatformAnthropic)
+			require.NoError(t, err)
+			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("event: error\ndata: " + tc.data + "\n\n")),
+			}}
+			svc := newForwardPartialUsageServiceForTest(upstream)
+			result, err := svc.Forward(t.Context(), c, newAnthropicOAuthAccountForPartialUsageTest(), parsed)
+			require.Nil(t, result)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, tc.wantStatus, failover.StatusCode)
+			require.Equal(t, []byte(tc.data), failover.ResponseBody)
+			require.False(t, failover.SafeToFailoverAfterWrite)
+			require.False(t, c.Writer.Written())
+			require.Empty(t, rec.Body.String())
+		})
+	}
+}
+
 // T68/AC152: an Anthropic SSE event:error after committed text output must use the
 // explicit stream continuation contract (stream_interrupted failover, result=nil),
 // and must not be rewritten into an ordinary 403 failover.

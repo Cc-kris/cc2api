@@ -8,6 +8,16 @@ func imageCountBillingAllowed(platform string, allowImageGeneration bool) bool {
 	return allowImageGeneration && platform == PlatformOpenAI
 }
 
+// defaultAllowImageGenerationForPlatform 返回新建分组落库的共享图片/视频生成 gate 默认值。
+// V06-T33 AC95（9934bd25）：Grok 分组无论旧客户端传 false 还是省略，都必须启用该
+// gate；其他平台保留输入。此默认值只用于创建，更新路径不回填存量分组。
+func defaultAllowImageGenerationForPlatform(platform string, input bool) bool {
+	if platform == PlatformGrok {
+		return true
+	}
+	return input
+}
+
 // imageCountBillingEnabled 表示该分组强制按实际出图张数计费，即使渠道是 token 计费。
 func imageCountBillingEnabled(apiKey *APIKey) bool {
 	return apiKey != nil && apiKey.Group != nil && apiKey.Group.ImageCountBilling

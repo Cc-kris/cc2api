@@ -289,6 +289,11 @@ INSERT INTO account_groups(account_id,group_id) SELECT n,(n-1)/25+1 FROM generat
 	accounts := repository.NewAccountRepository(client, db, rawCache)
 	groups := repository.NewGroupRepository(client, db)
 	cfg := &config.Config{}
+	// This struct is built literally, so viper defaults never apply. Production
+	// defaults db_fallback_enabled to true; without it every cold-bucket read
+	// would fail with ErrSchedulerCacheNotReady instead of falling back to the
+	// database, which is not the behavior this storm gate is meant to measure.
+	cfg.Gateway.Scheduling.DbFallbackEnabled = true
 	cfg.Gateway.Scheduling.OutboxPollIntervalSeconds = 1
 	cfg.Gateway.Scheduling.OutboxLagRebuildSeconds = 5
 	cfg.Gateway.Scheduling.OutboxLagRebuildFailures = 2

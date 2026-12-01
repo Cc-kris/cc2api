@@ -31,6 +31,12 @@ func (f *GrokQuotaFetcher) BuildUsageInfo(account *Account) *UsageInfo {
 		return usage
 	}
 
+	// Older accounts may still carry a spending-limit reauthorization marker.
+	if accountGrokNeedsReauth(account) {
+		usage.NeedsReauth = true
+		usage.ErrorCode = "spending_limit"
+	}
+
 	billing, _ := grokBillingSnapshotFromExtra(account.Extra)
 	snapshot, err := grokQuotaSnapshotFromExtra(account.Extra)
 	state, ordered := grokQuotaObservationFromExtra(account.Extra)
@@ -73,7 +79,7 @@ func (f *GrokQuotaFetcher) BuildUsageInfo(account *Account) *UsageInfo {
 
 	if err != nil || snapshot == nil {
 		applyGrokCredentialUsageFallback(usage, account)
-		if billing == nil {
+		if billing == nil && usage.ErrorCode == "" {
 			usage.ErrorCode = "quota_unknown"
 			usage.Error = "Grok quota is unknown until billing is probed or an upstream response includes xAI rate-limit headers"
 		}
@@ -114,8 +120,12 @@ func (f *GrokQuotaFetcher) BuildUsageInfo(account *Account) *UsageInfo {
 		}
 	} else if billing == nil {
 		usage.GrokQuotaSnapshotState = "no_headers"
-		usage.ErrorCode = "quota_unknown"
-		usage.Error = "No xAI quota headers observed on the latest Grok probe"
+		// A spending-limit reauth marker outranks "quota unknown": the account
+		// needs the reauthorize entry point, not another probe.
+		if !usage.NeedsReauth {
+			usage.ErrorCode = "quota_unknown"
+			usage.Error = "No xAI quota headers observed on the latest Grok probe"
+		}
 	}
 
 	if usage.ErrorCode == "" {

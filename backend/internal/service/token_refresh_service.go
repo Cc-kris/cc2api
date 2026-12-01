@@ -1191,6 +1191,12 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 			}
 		}
 	}
+	// Grok spending-limit reauth marker clears only here, on a successful
+	// credential refresh (V06-AC78). Failure paths never reach this hook, and
+	// accounts without the marker stay write-free.
+	if account.Platform == PlatformGrok && accountGrokReauthMarked(account) {
+		clearGrokNeedsReauthExtra(ctx, s.accountRepo, account.ID)
+	}
 	stateSyncFailed := s.postRefreshStateSync(ctx, account)
 	// OpenAI OAuth: 刷新成功后，检查是否已设置 privacy_mode，未设置则尝试关闭训练数据共享
 	s.ensureOpenAIPrivacy(ctx, account)

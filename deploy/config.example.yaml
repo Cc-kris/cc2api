@@ -684,6 +684,18 @@ token_refresh:
   # Whether OpenAI refresh flow is allowed to sync linked Sora accounts
   # 是否允许 OpenAI 刷新流程同步覆盖 linked_openai_account_id 关联的 Sora 账号 token
   sync_linked_sora_accounts: false
+  # Candidate accounts per cursor page / 每页候选账号数 (max 1000)
+  candidate_page_size: 200
+  # Concurrent refresh attempts per provider / 每个平台并发刷新数 (max 32)
+  provider_concurrency: 4
+  # Refresh requests per second per provider and process / 每进程每平台刷新请求速率 (max 100)
+  provider_qps: 2
+  # Consecutive transient failures that stop a provider for the cycle / 周期内连续临时失败熔断阈值 (max 100)
+  provider_failure_threshold: 3
+  # Upstream attempt timeout in seconds / 单次上游刷新超时秒数 (max 300)
+  attempt_timeout_seconds: 15
+  # Background cycle timeout in seconds / 后台刷新周期超时秒数 (max 3600)
+  cycle_timeout_seconds: 240
 
 # =============================================================================
 # API Key Auth Cache Configuration

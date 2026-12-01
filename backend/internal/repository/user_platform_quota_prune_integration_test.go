@@ -8,6 +8,8 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/userplatformquota"
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	dbmigrations "github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/stretchr/testify/require"
 )
@@ -17,16 +19,30 @@ func TestMigration266PrunesAndRestoresOnlyActiveUnconfiguredQuotas(t *testing.T)
 	tx := testEntTx(t)
 	txCtx := dbent.NewTxContext(ctx, tx)
 	client := tx.Client()
-	userID := mustCreateUserForQuota(t, client)
+	user := mustCreateUser(t, client, &service.User{Balance: 100})
+	userID := user.ID
 	_, err := client.ExecContext(txCtx, `INSERT INTO user_platform_quotas
 		(user_id, platform, daily_limit_usd, daily_usage_usd, deleted_at)
 		VALUES ($1,'anthropic',NULL,3,NULL), ($1,'openai',0,4,NULL), ($1,'gemini',NULL,5,NOW())`, userID)
 	require.NoError(t, err)
+
+	// Read through the production eligibility service without a Redis projection
+	// so that each decision reflects the current state of the migration transaction.
+	quotas := NewUserPlatformQuotaServiceAdapter(NewUserPlatformQuotaRepository(client))
+	users := NewUserRepository(client, integrationDB)
+	billing := service.NewBillingCacheService(nil, users, nil, nil, nil, nil, &config.Config{}, quotas)
+	t.Cleanup(billing.Stop)
+	assertEligibility := func(phase string) {
+		t.Helper()
+		require.NoError(t, billing.CheckBillingEligibility(txCtx, user, nil, nil, nil, service.PlatformAnthropic), phase)
+		require.ErrorIs(t, billing.CheckBillingEligibility(txCtx, user, nil, nil, nil, service.PlatformOpenAI), service.ErrUserPlatformDailyQuotaExhausted, phase)
+	}
+	assertEligibility("before migration")
 	migration, err := dbmigrations.FS.ReadFile("266_prune_unconfigured_user_platform_quotas.sql")
 	require.NoError(t, err)
 	before, err := client.UserPlatformQuota.Query().Where(userplatformquota.UserIDEQ(userID), userplatformquota.DeletedAtIsNil()).Count(txCtx)
 	require.NoError(t, err)
-	for range 2 {
+	for _, phase := range []string{"after migration", "after migration rerun"} {
 		_, err = client.ExecContext(txCtx, string(migration))
 		require.NoError(t, err)
 		count, err := client.UserPlatformQuota.Query().Where(userplatformquota.UserIDEQ(userID), userplatformquota.DeletedAtIsNil()).Count(txCtx)
@@ -36,6 +52,7 @@ func TestMigration266PrunesAndRestoresOnlyActiveUnconfiguredQuotas(t *testing.T)
 		require.NoError(t, err)
 		require.NotNil(t, kept.DailyLimitUsd)
 		require.Zero(t, *kept.DailyLimitUsd)
+		assertEligibility(phase)
 	}
 	// Restore only rows whose active key is still absent, without overwriting any new settings.
 	result, err := client.ExecContext(txCtx, `INSERT INTO user_platform_quotas
@@ -56,4 +73,5 @@ func TestMigration266PrunesAndRestoresOnlyActiveUnconfiguredQuotas(t *testing.T)
 	finalCount, err := client.UserPlatformQuota.Query().Where(userplatformquota.UserIDEQ(userID), userplatformquota.DeletedAtIsNil()).Count(txCtx)
 	require.NoError(t, err)
 	require.Equal(t, before, finalCount)
+	assertEligibility("after restore")
 }

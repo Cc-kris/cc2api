@@ -43,6 +43,30 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('Grok 账号在额度恢复前显示限流倒计时，过期后才显示独立的临时不可调度状态', async () => {
+    const now = Date.now()
+    const account = makeAccount({
+      platform: 'grok',
+      rate_limited_at: new Date(now - 60_000).toISOString(),
+      rate_limit_reset_at: new Date(now + 60 * 60_000).toISOString(),
+      temp_unschedulable_until: new Date(now + 2 * 60 * 60_000).toISOString(),
+      temp_unschedulable_reason: 'synthetic scheduler rule'
+    })
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account },
+      global: { stubs: { Icon: true } }
+    })
+
+    expect(wrapper.get('.badge-warning').text()).toBe('admin.accounts.status.rateLimited')
+    expect(wrapper.text()).toContain('admin.accounts.status.rateLimitedAutoResume')
+    expect(wrapper.find('button').exists()).toBe(false)
+
+    await wrapper.setProps({ account: { ...account, rate_limit_reset_at: account.rate_limited_at } })
+    expect(wrapper.get('button').text()).toBe('admin.accounts.status.tempUnschedulable')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimitedAutoResume')
+    wrapper.unmount()
+  })
+
   it('Claude 5 系列模型限流时显示短别名', () => {
     const limited = { rate_limited_at: '2026-07-28T00:00:00Z', rate_limit_reset_at: '2099-07-28T00:00:00Z' }
     const wrapper = mount(AccountStatusIndicator, {

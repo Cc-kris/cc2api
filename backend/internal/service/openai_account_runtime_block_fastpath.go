@@ -37,6 +37,11 @@ type OpenAIOAuth429FailoverState struct {
 	grokOAuth429FollowupPending bool
 }
 
+// GrokOAuth429FollowupPending reports that the request is on its last eligible account.
+func (s *OpenAIOAuth429FailoverState) GrokOAuth429FollowupPending() bool {
+	return s != nil && s.grokOAuth429FollowupPending
+}
+
 func isOpenAIAccount(account *Account) bool {
 	return account != nil && (account.Platform == PlatformOpenAI || account.Platform == PlatformGrok)
 }
@@ -115,16 +120,22 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 	}
 	s.recordOpenAIOAuth429()
 
-	cooldownUntil := time.Now().Add(openAIOAuth429FallbackCooldown)
+	now := time.Now()
+	cooldownUntil := now.Add(openAIOAuth429FallbackCooldown)
 	if s.rateLimitService != nil {
-		if resetAt := s.rateLimitService.calculateOpenAI429ResetTime(headers); resetAt != nil && resetAt.After(time.Now()) {
+		if resetAt := s.rateLimitService.calculateOpenAI429ResetTime(headers); resetAt != nil && resetAt.After(now) {
 			cooldownUntil = *resetAt
 		} else if resetUnix := parseOpenAIRateLimitResetTime(responseBody); resetUnix != nil {
-			if resetAt := time.Unix(*resetUnix, 0); resetAt.After(time.Now()) {
+			if resetAt := time.Unix(*resetUnix, 0); resetAt.After(now) {
 				cooldownUntil = resetAt
 			}
-		} else if cooldown, ok := s.rateLimitService.get429FallbackCooldown(ctx, account); ok && cooldown > 0 {
-			cooldownUntil = time.Now().Add(cooldown)
+		} else {
+			// 没有配额耗尽信号时只能使用可配置的 429 兜底冷却；兜底被关闭则不阻塞账号。
+			cooldown, ok := s.rateLimitService.get429FallbackCooldown(ctx, account)
+			if !ok || cooldown <= 0 {
+				return
+			}
+			cooldownUntil = now.Add(cooldown)
 		}
 	}
 	s.BlockAccountScheduling(account, cooldownUntil, "429")

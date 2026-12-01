@@ -182,7 +182,8 @@ func (s *GatewayService) ForwardAsResponses(
 		if s.rateLimitService != nil {
 			shouldDisable = s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, mappedModel)
 		}
-		if shouldDisable || (s.shouldFailoverUpstreamError(ctx, resp.StatusCode) && !isUserContentRejectionBody(respBody)) {
+		contentRejected := isUserContentRejectionBody(respBody)
+		if shouldDisable || (s.shouldFailoverUpstreamError(ctx, resp.StatusCode) && !contentRejected) {
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				Platform:           account.Platform,
 				AccountID:          account.ID,
@@ -199,12 +200,25 @@ func (s *GatewayService) ForwardAsResponses(
 			}
 		}
 
+		if contentRejected && clientStream && c.Writer.Written() {
+			if continuation := StreamContinuationFromContext(c); continuation.Active() {
+				if !IsResponseCommitted(c) {
+					continuation.WriteResponsesExhaustedFailure(c, "Upstream rejected the continuation")
+					MarkResponseCommitted(c) // Also suppress fallback writes after cancellation.
+				}
+				return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+			}
+		}
+
 		// Native Messages uses 502 for a retry-exhausted, non-failover error.
 		statusCode := mapUpstreamStatusCode(resp.StatusCode)
-		if s.shouldRetryUpstreamError(account, resp.StatusCode) && !isUserContentRejectionBody(respBody) {
+		if s.shouldRetryUpstreamError(account, resp.StatusCode) && !contentRejected {
 			statusCode = http.StatusBadGateway
 		}
 		writeResponsesError(c, statusCode, "server_error", upstreamMsg)
+		if contentRejected {
+			MarkResponseCommitted(c)
+		}
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -427,7 +441,20 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 			if !wasWritten {
 				MarkResponseCommitted(c)
 			}
-			return nil, err
+			// Observed usage is billable even though the buffered response failed.
+			// Without observed tokens, return nil so no zero-usage record is created.
+			if !usage.hasObservedTokens() {
+				return nil, err
+			}
+			return &ForwardResult{
+				RequestID:       requestID,
+				Usage:           usage,
+				Model:           originalModel,
+				UpstreamModel:   mappedModel,
+				ReasoningEffort: reasoningEffort,
+				Stream:          false,
+				Duration:        time.Since(startTime),
+			}, err
 		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_responses buffered: read error",
@@ -604,8 +631,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	finalizeStream := func() (*ForwardResult, error) {
 		if failure := stream.failure(); failure != nil {
+			if failure.canRetryBeforeOutput() {
+				if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream ended before output"); failover != nil {
+					return nil, failover
+				}
+			}
 			return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
-				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, nil, failure)
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, streamCont, failure)
 			})
 		}
 		if stream.clientDisconnected {
@@ -709,7 +741,40 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			return nil, foErr
 		}
 	}
+	if stream.emptyUpstreamEOF() {
+		// Only heartbeats or nothing arrived before EOF: no response.completed success and no billing.
+		if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream ended without events"); failover != nil {
+			return nil, failover
+		}
+		if !c.Writer.Written() {
+			commitUncommittedAnthropicCompatIdle(c, func() {
+				writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without events")
+			})
+		} else {
+			writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, nil, newAnthropicCompatEmptyStreamFailure())
+		}
+		return nil, errAnthropicCompatEmptyStream
+	}
 	if errors.Is(stream.readErr, ErrAnthropicNativeStreamIdle) {
+		if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream data interval timeout"); failover != nil {
+			return nil, failover
+		}
+		if !c.Writer.Written() && !stream.clientDisconnected {
+			// Nothing reached the client yet: commit one JSON 502 instead of an empty 200.
+			commitUncommittedAnthropicCompatIdle(c, func() {
+				writeResponsesError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
+			})
+			if !usage.hasObservedTokens() {
+				return nil, stream.readErr
+			}
+		} else if !stream.clientDisconnected {
+			// R73: the 200 SSE is already committed and the client is still online, so the
+			// idle must end with one response.failed that reuses the stream's response id
+			// and sequence. stream.failure() returns nil after a legitimate terminal.
+			if failure := stream.failure(); failure != nil {
+				writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, streamCont, failure)
+			}
+		}
 		return resultWithUsage(), stream.readErr
 	}
 	return finalizeStream()

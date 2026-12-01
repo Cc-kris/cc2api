@@ -575,17 +575,60 @@ func TestServiceTierPath_WSHTTPBridge(t *testing.T) {
 	}
 }
 
-func newTierPathPassthroughService(events [][]byte) *OpenAIGatewayService {
+// The simulated upstream publishes each turn only after its request arrives.
+// It returns EOF only after serving all scripted turns.
+type tierPathPassthroughConn struct {
+	openAIWSCaptureConn
+	turns   [][][]byte // written only by the upstream writer
+	ready   chan [][]byte
+	pending [][]byte // read only by the upstream reader
+}
+
+func (c *tierPathPassthroughConn) WriteFrame(ctx context.Context, _ coderws.MessageType, payload []byte) error {
+	if len(c.turns) == 0 || gjson.GetBytes(payload, "type").String() != "response.create" {
+		return errors.New("unexpected passthrough fixture request")
+	}
+	select {
+	case c.ready <- c.turns[0]:
+		c.turns = c.turns[1:]
+		if len(c.turns) == 0 {
+			close(c.ready)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *tierPathPassthroughConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
+	if len(c.pending) == 0 {
+		select {
+		case turn, ok := <-c.ready:
+			if !ok {
+				return coderws.MessageText, nil, io.EOF
+			}
+			c.pending = turn
+		case <-ctx.Done():
+			return coderws.MessageText, nil, ctx.Err()
+		}
+	}
+	event := c.pending[0]
+	c.pending = c.pending[1:]
+	return coderws.MessageText, event, nil
+}
+
+func newTierPathPassthroughService(turns ...[][]byte) *OpenAIGatewayService {
 	cfg := tierPathWSConfig()
 	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
 	cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeCtxPool
+	upstream := &tierPathPassthroughConn{turns: turns, ready: make(chan [][]byte, len(turns))}
 	return &OpenAIGatewayService{
 		cfg:                       cfg,
 		httpUpstream:              &httpUpstreamRecorder{},
 		cache:                     &stubGatewayCache{},
 		openaiWSResolver:          NewOpenAIWSProtocolResolver(cfg),
 		toolCorrector:             NewCodexToolCorrector(),
-		openaiWSPassthroughDialer: &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{events: events}},
+		openaiWSPassthroughDialer: &openAIWSQueueDialer{conns: []openAIWSClientConn{upstream}},
 	}
 }
 
@@ -605,10 +648,10 @@ func TestServiceTierPath_WSIngressPassthroughRelay(t *testing.T) {
 	}
 
 	t.Run("a turn without declaration does not inherit the previous downgrade", func(t *testing.T) {
-		svc := newTierPathPassthroughService([][]byte{
-			tierPathWSCompleted("resp_relay_turn_1", "default"),
-			tierPathWSCompleted("resp_relay_turn_2", ""),
-		})
+		svc := newTierPathPassthroughService(
+			[][]byte{tierPathWSCompleted("resp_relay_turn_1", "default")},
+			[][]byte{tierPathWSCompleted("resp_relay_turn_2", "")},
+		)
 		results := runTierPathIngress(t, svc, account, []string{
 			tierPathCreateRequest("priority", ""),
 			tierPathCreateRequest("priority", "resp_relay_turn_1"),

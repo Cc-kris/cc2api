@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -34,6 +35,13 @@ func stampOpenAIUsageAudit(c *gin.Context, result *service.OpenAIForwardResult) 
 		}
 		if result.UpstreamHeaders == nil {
 			result.UpstreamHeaders = service.ObservedUpstreamResponseHeaders(c)
+		}
+		// V06-T33 AC95：用量记录在 worker 池/同步兜底中以独立 context 执行，请求 context
+		// 已不可用；把入口绑定的 forced 结算事件 ID 随 result 带进记账路径。
+		if result.ForcedBillingRequestID == "" && c.Request != nil {
+			if forcedID, _ := c.Request.Context().Value(ctxkey.ForcedBillingRequestID).(string); forcedID != "" {
+				result.ForcedBillingRequestID = forcedID
+			}
 		}
 	}
 	if result.RequestedReasoningEffort == nil {

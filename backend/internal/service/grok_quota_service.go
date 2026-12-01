@@ -21,11 +21,15 @@ import (
 
 const (
 	grokQuotaUpstreamTimeout = 20 * time.Second
-	grokQuotaProbeInput      = "hi"
-	grokQuotaDefaultModel    = grokDefaultResponsesModel
-	grokBillingExtraKey      = GrokBillingSnapshotExtraKey
-	grokBillingMaxAttempts   = 2
-	grokBillingRetryDelay    = 100 * time.Millisecond
+	// Automatic import probes follow the health-check shape (hi + streaming),
+	// while the admin's manual Responses probe uses the fixed synthetic body
+	// required by V06-AC84.
+	grokQuotaProbeInput       = "hi"
+	grokQuotaManualProbeInput = "."
+	grokQuotaDefaultModel     = grokDefaultResponsesModel
+	grokBillingExtraKey       = GrokBillingSnapshotExtraKey
+	grokBillingMaxAttempts    = 2
+	grokBillingRetryDelay     = 100 * time.Millisecond
 )
 
 type GrokQuotaProbeResult struct {
@@ -58,6 +62,18 @@ type GrokQuotaService struct {
 	usageLogRepo  UsageLogRepository
 	cfg           *config.Config
 	probeFlight   singleflight.Group
+	// tlsFPProfileService resolves the TLS profile for catalog /models requests,
+	// matching the manual sync. Nil means no profile, the same as Do.
+	tlsFPProfileService *TLSFingerprintProfileService
+	// settingService resolves the operator default Grok upstream
+	// (grok_default_base_url_mode) for accounts without an explicit base_url.
+	settingService *SettingService
+
+	// Background catalog refresh state, guarded by catalogMu. Zero values are usable.
+	catalogMu       sync.Mutex
+	catalogInFlight map[int64]struct{}
+	catalogSlots    chan struct{}
+	catalogCooldown map[grokCatalogCooldownKey]time.Time
 }
 
 func NewGrokQuotaService(
@@ -79,6 +95,14 @@ func NewGrokQuotaService(
 		httpUpstream:  httpUpstream,
 		usageLogRepo:  usageLogRepo,
 		cfg:           cfg,
+	}
+}
+
+// SetSettingService wires the operator default Grok upstream resolution into
+// quota/usage probes without expanding the constructor signature.
+func (s *GrokQuotaService) SetSettingService(settingService *SettingService) {
+	if s != nil {
+		s.settingService = settingService
 	}
 }
 
@@ -163,11 +187,11 @@ func (s *GrokQuotaService) probeUsage(ctx context.Context, accountID int64, read
 	}
 
 	probeModel := grokQuotaProbeModel()
-	body, err := buildGrokQuotaProbeBody(probeModel)
+	body, err := buildGrokQuotaProbeBody(probeModel, readOnly)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadRequest, "GROK_QUOTA_PROBE_BODY_ERROR", "failed to build probe body: %v", err)
 	}
-	targetURL, err := buildGrokResponsesURL(account, s.cfg)
+	targetURL, err := buildGrokResponsesURL(account, s.cfg, s.settingService)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadRequest, "GROK_QUOTA_BASE_URL_INVALID", "invalid Grok base_url: %v", err)
 	}
@@ -275,6 +299,11 @@ func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64, re
 	if err != nil {
 		return nil, err
 	}
+	if !readOnly {
+		// Only the mutable billing refresh schedules a catalog refresh. Read-only
+		// diagnostics, batch billing, and manual catalog sync never reach this path.
+		s.scheduleGrokCatalogRefresh(account, token, proxyURL)
+	}
 	return s.fetchBillingWindows(ctx, account, token, proxyURL, readOnly)
 }
 
@@ -309,16 +338,19 @@ func (s *GrokQuotaService) fetchBillingWindows(ctx context.Context, account *Acc
 		status  int
 		err     error
 	}
+	// Each request owns the lazy header override cache on its account copy.
+	// The shared credentials and extra maps are read-only during the probe.
+	weeklyAccount, monthlyAccount := *account, *account
 	var weekly, monthly billingResult
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		weekly.summary, weekly.status, weekly.err = s.fetchBilling(probeCtx, account, token, proxyURL, true)
+		weekly.summary, weekly.status, weekly.err = s.fetchBilling(probeCtx, &weeklyAccount, token, proxyURL, true)
 	}()
 	go func() {
 		defer wg.Done()
-		monthly.summary, monthly.status, monthly.err = s.fetchBilling(probeCtx, account, token, proxyURL, false)
+		monthly.summary, monthly.status, monthly.err = s.fetchBilling(probeCtx, &monthlyAccount, token, proxyURL, false)
 	}()
 	wg.Wait()
 
@@ -613,10 +645,20 @@ func grokQuotaProbeModel() string {
 	return grokQuotaDefaultModel
 }
 
-func buildGrokQuotaProbeBody(model string) ([]byte, error) {
+func buildGrokQuotaProbeBody(model string, manual bool) ([]byte, error) {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		model = grokQuotaDefaultModel
+	}
+	if manual {
+		// The manual Responses probe is a fixed synthetic request: input ".",
+		// a single output token, and no stored response.
+		return json.Marshal(map[string]any{
+			"model":             model,
+			"input":             grokQuotaManualProbeInput,
+			"max_output_tokens": 1,
+			"store":             false,
+		})
 	}
 	return json.Marshal(map[string]any{
 		"model":  model,

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,7 +31,7 @@ func (r *grokT33VideoBindingReader) GetGrokVideoTaskBinding(ctx context.Context,
 	return r.read(ctx, apiKeyID, userID, groupID, taskID)
 }
 
-func TestGrokT33VideoBindingReadFailureDoesNotAuthorizeStickyAndLaterPollRecovers(t *testing.T) {
+func TestGrokT33VideoBindingTransientReadFailureRetriesBeforeSelectingOwner(t *testing.T) {
 	const taskID = "task-fixture"
 	const userID, apiKeyID, ownerID, staleOwnerID int64 = 41, 51, 63, 64
 	groupID := int64(7)
@@ -60,16 +61,97 @@ func TestGrokT33VideoBindingReadFailureDoesNotAuthorizeStickyAndLaterPollRecover
 	require.NoError(t, cache.SetSessionAccountID(ctx, groupID, cacheKey, staleOwnerID, time.Minute))
 
 	binding, err := svc.ResolveGrokMediaVideoTask(ctx, &groupID, taskID, userID, apiKeyID)
-	require.ErrorIs(t, err, readErr)
-	require.Nil(t, binding, "a sticky hint cannot authorize a poll during store failure")
-	require.Equal(t, 1, reads)
-	require.Equal(t, staleOwnerID, cache.sessionBindings[cacheKey])
-
-	binding, err = svc.ResolveGrokMediaVideoTask(ctx, &groupID, taskID, userID, apiKeyID)
 	require.NoError(t, err)
 	require.Equal(t, 2, reads)
 	require.Equal(t, stored, binding)
 	require.Equal(t, ownerID, cache.sessionBindings[cacheKey])
+}
+
+func TestGrokT33VideoBindingReadFailureRemainsClosed(t *testing.T) {
+	storeErr := errors.New("fixture binding store unavailable")
+	for _, tc := range []struct {
+		name  string
+		err   error
+		reads int
+	}{
+		{"unavailable after retry", storeErr, 2},
+		{"missing owner", ErrUsageLogNotFound, 1},
+		{"request canceled", context.Canceled, 1},
+		{"deadline exceeded", context.DeadlineExceeded, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			groupID := int64(7)
+			cache := &stubGatewayCache{}
+			const taskID = "task-fixture"
+			const userID, apiKeyID, hintAccountID int64 = 41, 51, 64
+			reads := 0
+			repo := &grokT33VideoBindingReader{read: func(context.Context, int64, int64, *int64, string) (*GrokVideoTaskBinding, error) {
+				reads++
+				return nil, tc.err
+			}}
+			svc := &OpenAIGatewayService{usageLogRepo: repo, cache: cache}
+			cacheKey := svc.openAISessionCacheKey(GrokMediaVideoRequestSessionHash(taskID, userID, apiKeyID))
+			require.NoError(t, cache.SetSessionAccountID(ctx, groupID, cacheKey, hintAccountID, time.Minute))
+
+			binding, err := svc.ResolveGrokMediaVideoTask(ctx, &groupID, taskID, userID, apiKeyID)
+			require.ErrorIs(t, err, tc.err)
+			require.Nil(t, binding)
+			require.Equal(t, tc.reads, reads)
+			require.Equal(t, hintAccountID, cache.sessionBindings[cacheKey])
+		})
+	}
+}
+
+func TestGrokVideoTaskSelectionNeverSubstitutesAnotherAccount(t *testing.T) {
+	const ownerID, backupID, groupID int64 = 63, 64, 7
+	group := groupID
+	for _, tc := range []struct {
+		name       string
+		ownerGroup int64
+		status     string
+		ownerFull  bool
+		ownerGone  bool
+		wantError  bool
+	}{
+		{name: "owner available", ownerGroup: groupID, status: StatusActive},
+		{name: "owner full", ownerGroup: groupID, status: StatusActive, ownerFull: true},
+		{name: "owner disabled", ownerGroup: groupID, status: StatusError, wantError: true},
+		{name: "owner moved", ownerGroup: 9, status: StatusActive, wantError: true},
+		{name: "owner missing", ownerGone: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts := []Account{{ID: backupID, GroupIDs: []int64{groupID}, Platform: PlatformGrok, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}}
+			if !tc.ownerGone {
+				accounts = append(accounts, Account{ID: ownerID, GroupIDs: []int64{tc.ownerGroup}, Platform: PlatformGrok, Type: AccountTypeAPIKey, Status: tc.status, Schedulable: true, Concurrency: 3})
+			}
+			cfg := &config.Config{}
+			cfg.Gateway.Scheduling.StickySessionWaitTimeout = time.Second
+			cfg.Gateway.Scheduling.StickySessionMaxWaiting = 5
+			svc := &OpenAIGatewayService{
+				accountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts}, cfg: cfg,
+				concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquireResults: map[int64]bool{ownerID: !tc.ownerFull, backupID: true}}),
+			}
+			selection, decision, err := svc.SelectGrokMediaVideoTaskAccount(t.Context(), &group, ownerID)
+			if tc.wantError {
+				require.Error(t, err)
+				require.Nil(t, selection)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, ownerID, decision.SelectedAccountID)
+			require.Equal(t, ownerID, selection.Account.ID)
+			if tc.ownerFull {
+				require.False(t, selection.Acquired)
+				require.Equal(t, &AccountWaitPlan{AccountID: ownerID, MaxConcurrency: 3, Timeout: time.Second, MaxWaiting: 5}, selection.WaitPlan)
+				return
+			}
+			require.True(t, selection.Acquired)
+			require.Nil(t, selection.WaitPlan)
+			require.NotNil(t, selection.ReleaseFunc)
+			selection.ReleaseFunc()
+		})
+	}
 }
 
 func TestGrokT33VideoSettlementRejectsMissingDurationAndRetriesWithStableKey(t *testing.T) {

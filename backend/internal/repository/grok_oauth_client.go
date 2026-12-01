@@ -110,7 +110,7 @@ func (c *grokOAuthClient) RefreshToken(ctx context.Context, refreshToken, proxyU
 }
 
 func (c *grokOAuthClient) ConvertSSOToBuild(ctx context.Context, ssoToken, proxyURL string) (*xai.TokenResponse, error) {
-	client, err := createGrokSSOHTTPClient(proxyURL)
+	client, err := c.newSSOHTTPClient(proxyURL)
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "GROK_SSO_CLIENT_INIT_FAILED", "Could not initialize Grok SSO HTTP client")
 	}
@@ -130,6 +130,21 @@ func createGrokReqClient(proxyURL string) (*req.Client, error) {
 		Timeout:    60 * time.Second,
 		NoRedirect: true,
 	})
+}
+
+// newSSOHTTPClient mirrors createGrokSSOHTTPClient but honors the per-instance
+// transport seam so SSO conversion can be exercised without a real network.
+func (c *grokOAuthClient) newSSOHTTPClient(proxyURL string) (*http.Client, error) {
+	if c.transport == nil {
+		return createGrokSSOHTTPClient(proxyURL)
+	}
+	return &http.Client{
+		Transport: c.transport,
+		Timeout:   xai.SSOConversionTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
 }
 
 func createGrokSSOHTTPClient(proxyURL string) (*http.Client, error) {

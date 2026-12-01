@@ -31,10 +31,12 @@ const (
 )
 
 type t28AC69Upstream struct {
-	t         *testing.T
-	client    *gin.Context
-	firstBody string
-	calls     []int64
+	t          *testing.T
+	client     *gin.Context
+	firstBody  string
+	firstState int
+	firstID    int64
+	calls      []int64
 }
 
 func (u *t28AC69Upstream) Do(req *http.Request, proxy string, id int64, _ int) (*http.Response, error) {
@@ -48,8 +50,12 @@ func (u *t28AC69Upstream) Do(req *http.Request, proxy string, id int64, _ int) (
 	_, err := io.Copy(io.Discard, req.Body)
 	require.NoError(u.t, err)
 	require.NoError(u.t, req.Body.Close())
-	if id == t28AC69FirstID {
-		return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": {"application/json"}},
+	firstID := u.firstID
+	if firstID == 0 {
+		firstID = t28AC69FirstID
+	}
+	if id == firstID {
+		return &http.Response{StatusCode: u.firstState, Header: http.Header{"Content-Type": {"application/json"}},
 			Body: io.NopCloser(strings.NewReader(u.firstBody))}, nil
 	}
 	response := fmt.Sprintf("data: {\"id\":\"chatcmpl-t28\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"t28-success\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n", t28AC69Model)
@@ -74,6 +80,7 @@ func TestV06T28AC69GrokEntitlementSwitchesOnceContentPolicyDoesNot(t *testing.T)
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name         string
+		status       int
 		body         string
 		wantStatus   int
 		wantSwitch   bool
@@ -81,8 +88,23 @@ func TestV06T28AC69GrokEntitlementSwitchesOnceContentPolicyDoesNot(t *testing.T)
 		cooldown     time.Duration
 	}{
 		{
+			name:       "generic credentials 401 switches away with 10 minute cooldown",
+			status:     http.StatusUnauthorized,
+			body:       `{"error":{"message":"invalid credentials fixture"}}`,
+			wantStatus: http.StatusOK,
+			wantSwitch: true,
+			cooldown:   10 * time.Minute,
+		},
+		{
 			name:       "entitlement 403 switches away from first account",
 			body:       `{"error":{"message":"subscription required fixture"}}`,
+			wantStatus: http.StatusOK,
+			wantSwitch: true,
+			cooldown:   30 * time.Minute,
+		},
+		{
+			name:       "account suspended 403 switches away from first account",
+			body:       `{"error":{"code":"account_suspended","message":"account suspended fixture"}}`,
 			wantStatus: http.StatusOK,
 			wantSwitch: true,
 			cooldown:   30 * time.Minute,
@@ -127,7 +149,11 @@ func TestV06T28AC69GrokEntitlementSwitchesOnceContentPolicyDoesNot(t *testing.T)
 			t.Cleanup(billing.Stop)
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
-			upstream := &t28AC69Upstream{t: t, client: c, firstBody: tc.body}
+			firstState := tc.status
+			if firstState == 0 {
+				firstState = http.StatusForbidden
+			}
+			upstream := &t28AC69Upstream{t: t, client: c, firstBody: tc.body, firstState: firstState}
 			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+t28AC69Model+`","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
 			c.Request.Header.Set("Content-Type", "application/json")
 			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{

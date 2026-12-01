@@ -679,6 +679,9 @@ type UpstreamFailoverError struct {
 	// failures. Only typed-error consumers may read it. It is never written to the
 	// client, logs, or passthrough matching, which use the normalized ResponseBody.
 	RawFailedEvent []byte
+	// rawNonJSONResponseBody retains the bounded original passthrough body
+	// internally. ResponseBody stays safe for client and Ops error mapping.
+	rawNonJSONResponseBody []byte
 
 	// 流式续写中断时的已观测用量快照（仅在观测到 token 时非 nil）。
 	// 只用于财务成本证据（上游尝试记录）和「续写耗尽按最后一个有用量的尝试收费」，
@@ -5255,11 +5258,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 	// 重试循环
 	var resp *http.Response
+	var acceptedWireBody []byte
 	retryStart := time.Now()
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
-		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+		upstreamReq, wireBody, err := s.buildUpstreamRequestWithWireBody(upstreamCtx, c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, err
@@ -5297,6 +5301,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			})
 			return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 		}
+		acceptedWireBody = wireBody
 
 		// 优先检测thinking block签名错误（400）并重试一次
 		if resp.StatusCode == 400 {
@@ -5346,7 +5351,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 					filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
 					retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-					retryReq, buildErr := s.buildUpstreamRequest(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+					retryReq, retryWireBody, buildErr := s.buildUpstreamRequestWithWireBody(retryCtx, c, account, filteredBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 					releaseRetryCtx()
 					if buildErr == nil {
 						retryResp, retryErr := s.httpUpstream.DoWithTLS(retryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
@@ -5354,6 +5359,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 							if retryResp.StatusCode < 400 {
 								logger.LegacyPrintf("service.gateway", "Account %d: thinking block retry succeeded (blocks downgraded)", account.ID)
 								resp = retryResp
+								acceptedWireBody = retryWireBody
 								break
 							}
 
@@ -5381,12 +5387,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 									logger.LegacyPrintf("service.gateway", "Account %d: signature retry still failing and looks tool-related, retrying with tool blocks downgraded", account.ID)
 									filteredBody2 := FilterSignatureSensitiveBlocksForRetry(body, reqModel)
 									retryCtx2, releaseRetryCtx2 := detachStreamUpstreamContext(ctx, reqStream)
-									retryReq2, buildErr2 := s.buildUpstreamRequest(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+									retryReq2, retryWireBody2, buildErr2 := s.buildUpstreamRequestWithWireBody(retryCtx2, c, account, filteredBody2, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 									releaseRetryCtx2()
 									if buildErr2 == nil {
 										retryResp2, retryErr2 := s.httpUpstream.DoWithTLS(retryReq2, proxyURL, account.ID, account.Concurrency, tlsProfile)
 										if retryErr2 == nil {
 											resp = retryResp2
+											acceptedWireBody = retryWireBody2
 											break
 										}
 										if retryResp2 != nil && retryResp2.Body != nil {
@@ -5452,12 +5459,13 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					if applied && time.Since(retryStart) < maxRetryElapsed {
 						logger.LegacyPrintf("service.gateway", "Account %d: detected budget_tokens constraint error, retrying with rectified budget (budget_tokens=%d, max_tokens=%d)", account.ID, BudgetRectifyBudgetTokens, BudgetRectifyMaxTokens)
 						budgetRetryCtx, releaseBudgetRetryCtx := detachStreamUpstreamContext(ctx, reqStream)
-						budgetRetryReq, buildErr := s.buildUpstreamRequest(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
+						budgetRetryReq, budgetWireBody, buildErr := s.buildUpstreamRequestWithWireBody(budgetRetryCtx, c, account, rectifiedBody, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 						releaseBudgetRetryCtx()
 						if buildErr == nil {
 							budgetRetryResp, retryErr := s.httpUpstream.DoWithTLS(budgetRetryReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 							if retryErr == nil {
 								resp = budgetRetryResp
+								acceptedWireBody = budgetWireBody
 								break
 							}
 							if budgetRetryResp != nil && budgetRetryResp.Body != nil {
@@ -5658,7 +5666,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// Commit attempt-local wire bytes only after receiving a successful upstream response.
-	parsed.Body = append(parsed.Body[:0], body...)
+	parsed.Body = acceptedWireBody
 
 	// 处理正常响应
 
@@ -6696,8 +6704,16 @@ func (s *GatewayService) ApplyBedrockCCCompat(c *gin.Context, body []byte, model
 	return body
 }
 
-// isBedrockCCCompatEnabled 检查渠道是否启用了 Bedrock CC 兼容模式
+// isBedrockCCCompatEnabled 检查本次尝试是否应应用 Bedrock CC 兼容变换。
+//
+// 开关按渠道配置（同组账号共享），但变换内容只对 Bedrock 方言上游成立：它会删除
+// model/stream/metadata/output_config 等原生 Anthropic 必需字段。原生 Anthropic
+// 账号必须保持客户端原文，否则同组换号重试会把 Bedrock 变换带到原生尝试上。
+// 兼容的账号形态：原生 Bedrock 账号，以及指向 Bedrock 中转的 API Key 透传账号。
 func (s *GatewayService) isBedrockCCCompatEnabled(ctx context.Context, account *Account, groupID *int64) bool {
+	if account == nil || !(account.IsBedrock() || account.IsAnthropicAPIKeyPassthroughEnabled()) {
+		return false
+	}
 	if groupID == nil || s.channelService == nil {
 		return false
 	}
@@ -7072,9 +7088,14 @@ func (s *GatewayService) handleBedrockNonStreamingResponse(
 }
 
 func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool) (*http.Request, error) {
+	req, _, err := s.buildUpstreamRequestWithWireBody(ctx, c, account, body, token, tokenType, modelID, reqStream, mimicClaudeCode)
+	return req, err
+}
+
+func (s *GatewayService) buildUpstreamRequestWithWireBody(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool) (*http.Request, []byte, error) {
 	body = stripDeferredToolCacheControl(body)
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
-		return s.buildUpstreamRequestAnthropicVertex(ctx, c, account, body, token, modelID, reqStream)
+		return s.buildUpstreamRequestAnthropicVertexWithWireBody(ctx, c, account, body, token, modelID, reqStream)
 	}
 
 	// 确定目标URL
@@ -7084,18 +7105,18 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		if baseURL != "" {
 			validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			targetURL = buildAnthropicMessagesURL(validatedURL)
 		}
 	} else if account.IsCustomBaseURLEnabled() {
 		customURL := account.GetCustomBaseURL()
 		if customURL == "" {
-			return nil, fmt.Errorf("custom_base_url is enabled but not configured for account %d", account.ID)
+			return nil, nil, fmt.Errorf("custom_base_url is enabled but not configured for account %d", account.ID)
 		}
 		validatedURL, err := s.validateUpstreamBaseURL(customURL)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		targetURL = s.buildCustomRelayURL(validatedURL, "/v1/messages", account)
 	}
@@ -7158,7 +7179,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 设置认证头（保持原始大小写）
@@ -7240,7 +7261,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
 	}
 
-	return req, nil
+	return req, body, nil
 }
 
 // vertexSupportedBetaTokens 是 Vertex AI 的 Anthropic 端点接受的 anthropic-beta
@@ -7294,9 +7315,22 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 	modelID string,
 	reqStream bool,
 ) (*http.Request, error) {
+	req, _, err := s.buildUpstreamRequestAnthropicVertexWithWireBody(ctx, c, account, body, token, modelID, reqStream)
+	return req, err
+}
+
+func (s *GatewayService) buildUpstreamRequestAnthropicVertexWithWireBody(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	token string,
+	modelID string,
+	reqStream bool,
+) (*http.Request, []byte, error) {
 	vertexBody, err := buildVertexAnthropicRequestBody(body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 计算最终 outgoing anthropic-beta。Vertex AI 的 Anthropic 端点只接受一小撮
@@ -7312,7 +7346,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 	}
 	policy := s.evaluateBetaPolicy(ctx, clientBeta, account, modelID)
 	if policy.blockErr != nil {
-		return nil, policy.blockErr
+		return nil, nil, policy.blockErr
 	}
 	finalBeta := filterVertexBetaTokens(clientBeta, mergeDropSets(policy.filterSet))
 
@@ -7324,11 +7358,11 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 
 	fullURL, err := buildVertexAnthropicURL(account.VertexProjectID(), account.VertexLocation(modelID), modelID, reqStream)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(vertexBody))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if c != nil && c.Request != nil {
@@ -7366,7 +7400,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 		"stream":     strconv.FormatBool(reqStream),
 	})
 
-	return req, nil
+	return req, vertexBody, nil
 }
 
 // getBetaHeader 处理anthropic-beta header
@@ -8627,7 +8661,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			// json.Marshal 不可能在已知 string-only 输入上失败，保守 fallback
 			body = []byte(fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, reason, message))
 		}
-		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
+		if _, err := fmt.Fprintf(w, "event: error\ndata: %s\n\n", body); err == nil {
+			MarkResponseCommitted(c)
+		}
 		flusher.Flush()
 	}
 
@@ -9321,9 +9357,10 @@ func (s *GatewayService) handleNonStreamingNonJSONFailover(
 		Detail:             upstreamDetail,
 	})
 	return &UpstreamFailoverError{
-		StatusCode:      http.StatusBadGateway,
-		ResponseBody:    append([]byte(nil), body...),
-		ResponseHeaders: resp.Header.Clone(),
+		StatusCode:             http.StatusBadGateway,
+		ResponseBody:           append([]byte(nil), body...),
+		ResponseHeaders:        resp.Header.Clone(),
+		RetryableOnSameAccount: account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(http.StatusBadGateway),
 	}
 }
 
@@ -9510,8 +9547,38 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 	// by the caller after recording the usage log.
 }
 
+// forcedUsageBillingRequestIDPrefixes 是服务端生成/绑定的结算事件 ID 命名空间。
+// 这些 ID 每次独立调用/连接一个，不能与客户端 ID 合并（V06-T33 AC95）。
+var forcedUsageBillingRequestIDPrefixes = []string{
+	"web_search:",
+	"grok-video:",
+	"grok_audio:",
+	"grok_realtime:",
+}
+
+func isForcedUsageBillingRequestID(requestID string) bool {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return false
+	}
+	for _, prefix := range forcedUsageBillingRequestIDPrefixes {
+		if strings.HasPrefix(requestID, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {
+	// V06-T33 AC95/R07/R15/R17：forced 事件 ID 优先于 client/local context，
+	// 否则两个携带相同 client ID 的独立调用会被 usage_logs 的唯一键合并扣款。
+	if requestID := strings.TrimSpace(upstreamRequestID); isForcedUsageBillingRequestID(requestID) {
+		return requestID
+	}
 	if ctx != nil {
+		if forcedID, _ := ctx.Value(ctxkey.ForcedBillingRequestID).(string); isForcedUsageBillingRequestID(forcedID) {
+			return strings.TrimSpace(forcedID)
+		}
 		if clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string); strings.TrimSpace(clientRequestID) != "" {
 			return "client:" + strings.TrimSpace(clientRequestID)
 		}

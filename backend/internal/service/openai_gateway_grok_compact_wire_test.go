@@ -33,7 +33,9 @@ func TestForwardGrokCompactWire(t *testing.T) {
 			wire := gjson.ParseBytes(upstream.lastBody)
 			require.Equal(t, gjson.False, wire.Get("stream").Type)
 			require.Equal(t, gjson.False, wire.Get("store").Type)
+			// Compact prohibits tool calls without dropping the declarations in the request.
 			require.Equal(t, "none", wire.Get("tool_choice").String())
+			require.JSONEq(t, gjson.Get(grokCompactWireRequest, "tools").Raw, wire.Get("tools").Raw)
 			require.Equal(t, "reasoning.encrypted_content", wire.Get("include.0").String())
 			require.Equal(t, "reasoning", wire.Get("input.0.type").String())
 			require.Equal(t, "old-opaque", wire.Get("input.0.encrypted_content").String())
@@ -69,6 +71,9 @@ func TestForwardGrokCompactRecoveryWire(t *testing.T) {
 		{"flat encrypted", `{"code":"invalid_encrypted_content","error":"invalid encrypted content"}`, http.StatusBadRequest, 2},
 		{"nested compaction", `{"error":{"code":"invalid_compaction","message":"compaction rejected"}}`, http.StatusUnprocessableEntity, 2},
 		{"flat decode", `{"code":"compaction_decode_error","message":"compaction rejected"}`, http.StatusBadRequest, 2},
+		{"message-only compaction blob", `{"error":{"code":"invalid-argument","message":"Could not decode the compaction blob."}}`, http.StatusBadRequest, 2},
+		{"top-level encrypted message", `{"code":"invalid-argument","error":{"type":"invalid_request_error"},"message":"Could not decrypt encrypted_content because it was modified"}`, http.StatusBadRequest, 2},
+		{"top-level compaction detail", `{"error":{"type":"invalid_request_error"},"detail":"failed to deserialize compaction summary history"}`, http.StatusBadRequest, 2},
 		{"ordinary bad request", `{"error":{"code":"invalid-argument","message":"temperature out of range"}}`, http.StatusBadRequest, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

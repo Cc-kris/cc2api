@@ -834,9 +834,12 @@
           <div class="mb-4 grid grid-cols-1 gap-3 md:grid-cols-2">
             <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
               <input
-                v-model="createForm.allow_image_generation"
+                v-model="createAllowImageGeneration"
                 type="checkbox"
-                class="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                name="allow_image_generation"
+                :disabled="createForm.platform === 'grok'"
+                :aria-describedby="createForm.platform === 'grok' ? 'create-grok-media-default-hint' : undefined"
+                class="rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
               />
               {{ t("admin.groups.imagePricing.allowImageGeneration") }}
             </label>
@@ -848,6 +851,13 @@
               />
               {{ t("admin.groups.imagePricing.independentMultiplier") }}
             </label>
+            <p
+              v-if="createForm.platform === 'grok'"
+              id="create-grok-media-default-hint"
+              class="text-xs text-gray-500 md:col-span-2 dark:text-gray-400"
+            >
+              {{ t("admin.groups.imagePricing.grokCreateDefault") }}
+            </p>
             <div
               v-if="createForm.allow_image_generation && createForm.platform === 'openai'"
               class="md:col-span-2"
@@ -1455,20 +1465,20 @@
           class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
         >
           <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-            账号过滤控制
+            {{ t("admin.groups.accountFilter.title") }}
           </h4>
 
           <!-- require_oauth_only toggle -->
           <div class="flex items-center justify-between">
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
-                >仅允许 OAuth 账号</label
+                >{{ t("admin.groups.accountFilter.requireOauthOnly") }}</label
               >
               <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {{
                   createForm.require_oauth_only
-                    ? "已启用 — 排除 API Key 类型账号"
-                    : "未启用"
+                    ? t("admin.groups.accountFilter.requireOauthOnlyEnabled")
+                    : t("admin.groups.accountFilter.disabled")
                 }}
               </p>
             </div>
@@ -1499,13 +1509,13 @@
           <div class="flex items-center justify-between">
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
-                >仅允许隐私保护已设置的账号</label
+                >{{ t("admin.groups.accountFilter.requirePrivacySet") }}</label
               >
               <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {{
                   createForm.require_privacy_set
-                    ? "已启用 — Privacy 未设置的账号将被排除"
-                    : "未启用"
+                    ? t("admin.groups.accountFilter.requirePrivacySetEnabled")
+                    : t("admin.groups.accountFilter.disabled")
                 }}
               </p>
             </div>
@@ -2869,20 +2879,20 @@
           class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
         >
           <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
-            账号过滤控制
+            {{ t("admin.groups.accountFilter.title") }}
           </h4>
 
           <!-- require_oauth_only toggle -->
           <div class="flex items-center justify-between">
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
-                >仅允许 OAuth 账号</label
+                >{{ t("admin.groups.accountFilter.requireOauthOnly") }}</label
               >
               <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {{
                   editForm.require_oauth_only
-                    ? "已启用 — 排除 API Key 类型账号"
-                    : "未启用"
+                    ? t("admin.groups.accountFilter.requireOauthOnlyEnabled")
+                    : t("admin.groups.accountFilter.disabled")
                 }}
               </p>
             </div>
@@ -2913,13 +2923,13 @@
           <div class="flex items-center justify-between">
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
-                >仅允许隐私保护已设置的账号</label
+                >{{ t("admin.groups.accountFilter.requirePrivacySet") }}</label
               >
               <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
                 {{
                   editForm.require_privacy_set
-                    ? "已启用 — Privacy 未设置的账号将被排除"
-                    : "未启用"
+                    ? t("admin.groups.accountFilter.requirePrivacySetEnabled")
+                    : t("admin.groups.accountFilter.disabled")
                 }}
               </p>
             </div>
@@ -3702,6 +3712,11 @@ const createForm = reactive({
 	model_pricing_json: "{}",
 });
 
+const createAllowImageGeneration = computed({
+  get: () => createForm.platform === "grok" || createForm.allow_image_generation,
+  set: (checked: boolean) => { createForm.allow_image_generation = checked; },
+});
+
 // 简单账号类型（用于模型路由选择）
 interface SimpleAccount {
   id: number;
@@ -4366,6 +4381,7 @@ const handleCreateGroup = async () => {
     // 构建请求数据，包含模型路由配置
     const requestData = {
       ...createForm,
+      allow_image_generation: createAllowImageGeneration.value,
       ...(videoModelPrices && Object.keys(videoModelPrices).length && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
       ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),

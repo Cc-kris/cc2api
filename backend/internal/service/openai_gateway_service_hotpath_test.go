@@ -176,9 +176,9 @@ func TestGetOpenAIRequestBodyMap_WriteBackContextCache(t *testing.T) {
 
 	cached, ok := c.Get(OpenAIParsedRequestBodyKey)
 	require.True(t, ok)
-	cachedMap, ok := cached.(map[string]any)
+	cache, ok := cached.(openAIParsedRequestBodyCache)
 	require.True(t, ok)
-	require.Equal(t, got, cachedMap)
+	require.Equal(t, got, cache.reqBody)
 }
 
 func TestSanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(t *testing.T) {
@@ -237,4 +237,20 @@ func TestSanitizeEmptyBase64InputImagesInOpenAIBody(t *testing.T) {
 			]}
 		]
 	}`, string(body))
+}
+
+// V06-T69 / AC153 (b1c4be4ac): a body map written back by one parse must not be
+// reused when the same gin.Context later receives different request bytes.
+func TestGetOpenAIRequestBodyMap_WriteBackIgnoresDifferentBodyBytes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+
+	first, err := getOpenAIRequestBodyMap(c, []byte(`{"model":"first-model","stream":true}`))
+	require.NoError(t, err)
+	require.Equal(t, "first-model", first["model"])
+
+	second, err := getOpenAIRequestBodyMap(c, []byte(`{"model":"second-model","stream":true}`))
+	require.NoError(t, err)
+	require.Equal(t, "second-model", second["model"])
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -249,7 +250,7 @@ func rewriteClientToolHistory(value any, adapter *ResponsesClientToolMapping) bo
 				if adapter.ToolSearch {
 					typed["type"] = "function_call_output"
 					normalizeLoweredFunctionItemID(typed)
-					normalizeClientToolOutput(typed)
+					normalizeToolSearchOutput(typed)
 					changed = true
 				}
 			}
@@ -364,6 +365,48 @@ func normalizeClientToolOutput(item map[string]any) {
 	item["output"] = string(encoded)
 }
 
+// normalizeToolSearchOutput converts replayed tool-search results into the
+// string output required by function_call_output. Prefer canonical output,
+// then discovered tools, then the legacy results field.
+func normalizeToolSearchOutput(item map[string]any) {
+	if output, hasOutput := item["output"]; hasOutput {
+		switch typed := output.(type) {
+		case string:
+			item["output"] = typed
+		case nil:
+			item["output"] = ""
+		default:
+			encoded, err := json.Marshal(typed)
+			if err != nil {
+				return
+			}
+			item["output"] = string(encoded)
+		}
+		dropToolSearchOutputPrivateFields(item)
+		return
+	}
+	value, exists := item["tools"]
+	if !exists {
+		value, exists = item["results"]
+		if !exists {
+			return
+		}
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return
+	}
+	item["output"] = string(encoded)
+	dropToolSearchOutputPrivateFields(item)
+}
+
+func dropToolSearchOutputPrivateFields(item map[string]any) {
+	delete(item, "tools")
+	delete(item, "results")
+	delete(item, "status")
+	delete(item, "execution")
+}
+
 func isResponsesToolOutputContent(output any) bool {
 	parts, ok := output.([]any)
 	if !ok || len(parts) == 0 {
@@ -423,8 +466,8 @@ func RestoreResponsesClientToolPayload(payload []byte, mapping ResponsesClientTo
 	if len(payload) == 0 {
 		return payload, false, nil
 	}
-	var value any
-	if err := json.Unmarshal(payload, &value); err != nil {
+	value, err := decodeResponsesRestorationPayload(payload)
+	if err != nil {
 		return payload, false, err
 	}
 	changed := restoreClientToolValue(value, &mapping)
@@ -449,6 +492,20 @@ func RestoreResponsesClientToolPayload(payload []byte, mapping ResponsesClientTo
 		return payload, false, err
 	}
 	return restored, true, nil
+}
+
+func decodeResponsesRestorationPayload(payload []byte) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	// Restoring a tool call must not round unrelated numeric fields.
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	if len(bytes.Trim(payload[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return nil, fmt.Errorf("unexpected data after Responses JSON payload")
+	}
+	return value, nil
 }
 
 func restoreClientToolValue(value any, adapter *ResponsesClientToolMapping) bool {
@@ -704,11 +761,11 @@ func (r *ResponsesClientToolStreamRestorer) resequenceRaw(payload []byte, sequen
 		r.nextSeq++
 		return [][]byte{payload}, false, nil
 	}
-	var raw map[string]any
+	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &raw); err != nil {
 		return nil, false, err
 	}
-	raw["sequence_number"] = r.nextSeq
+	raw["sequence_number"] = strconv.AppendInt(nil, int64(r.nextSeq), 10)
 	r.nextSeq++
 	encoded, err := json.Marshal(raw)
 	if err != nil {

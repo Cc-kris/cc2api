@@ -135,6 +135,23 @@ func ParseGrokMediaRequest(contentType string, body []byte) GrokMediaRequestInfo
 
 var ErrGrokMediaUploadPartTooLarge = errors.New("grok media upload part too large")
 var ErrGrokVideoTaskBindingConflict = errors.New("grok video task binding conflicts with an existing owner")
+var ErrGrokMediaTooManySourceImages = errors.New("grok media too many source images")
+
+// grokMediaImageEditMaxSourceImages caps the source images of an image edit.
+// The mask is not a source image and does not count toward this limit.
+const grokMediaImageEditMaxSourceImages = 3
+
+// ValidateGrokMediaSourceImageLimit rejects image edits that carry more than
+// three source images. Callers must run it before any upstream request.
+func ValidateGrokMediaSourceImageLimit(endpoint GrokMediaEndpoint, info GrokMediaRequestInfo) error {
+	if endpoint != GrokMediaEndpointImagesEdits {
+		return nil
+	}
+	if count := len(info.InputImageURLs) + len(info.Uploads); count > grokMediaImageEditMaxSourceImages {
+		return fmt.Errorf("%w: count=%d limit=%d", ErrGrokMediaTooManySourceImages, count, grokMediaImageEditMaxSourceImages)
+	}
+	return nil
+}
 
 // ParseGrokMediaRequestStrict rejects malformed or oversized multipart bodies so
 // moderation always evaluates the same bytes that will be forwarded upstream.
@@ -405,6 +422,11 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	if account.Platform != PlatformGrok {
 		return nil, fmt.Errorf("account platform %s is not supported for grok media", account.Platform)
 	}
+	if endpoint == GrokMediaEndpointImagesEdits {
+		if err := ValidateGrokMediaSourceImageLimit(endpoint, ParseGrokMediaRequest(contentType, body)); err != nil {
+			return nil, err
+		}
+	}
 
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
@@ -493,11 +515,12 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, fmt.Errorf("grok media upstream redirect is not allowed")
 	}
+	stateCtx := withGrokTeamRateLimitModel(ctx, upstreamModel)
 	if resp.StatusCode >= 400 {
-		return s.handleGrokMediaErrorResponse(ctx, resp, c, account, requestIDHeader, requestModel)
+		return s.handleGrokMediaErrorResponse(stateCtx, resp, c, account, requestIDHeader, requestModel)
 	}
 
-	s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
+	s.updateGrokUsageFromResponse(stateCtx, account, resp.Header, resp.StatusCode)
 	reader := grokMediaReadBody(upstreamCtx, cancelRead, resp.Body, s.grokMediaReadInterval(endpoint))
 	respBody, err := ReadUpstreamResponseBody(reader, s.cfg, c, openAITooLargeError)
 	if err != nil {
@@ -899,18 +922,15 @@ func (r GrokMediaRequestInfo) HasInputImage() bool {
 
 // NormalizeGrokMediaModelForEndpoint resolves the built-in upstream model alias
 // for a media endpoint before account-level model mapping and scheduling.
-func NormalizeGrokMediaModelForEndpoint(endpoint GrokMediaEndpoint, model string, hasInputImage bool) string {
+func NormalizeGrokMediaModelForEndpoint(endpoint GrokMediaEndpoint, model string, _ bool) string {
 	model = strings.TrimSpace(model)
 	switch endpoint {
 	case GrokMediaEndpointImagesGenerations, GrokMediaEndpointImagesEdits:
 		if model == "grok-imagine" {
 			return "grok-imagine-image-quality"
 		}
-	case GrokMediaEndpointVideosGenerations:
-		if model == "grok-imagine-video-1.5" && !hasInputImage {
-			return "grok-imagine-video"
-		}
 	}
+	// Keep the requested video model even without an input image.
 	return model
 }
 

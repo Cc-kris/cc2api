@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -146,4 +147,44 @@ func TestIdempotencyRepo_StatusTransition_ToSucceeded(t *testing.T) {
 	require.NotNil(t, got.ResponseBody)
 	require.Equal(t, `{"ok":true}`, *got.ResponseBody)
 	require.Nil(t, got.LockedUntil)
+}
+
+func TestIdempotencyRepo_AC153StoresTruncatedUTF8Response(t *testing.T) {
+	const prefix = `{"value":"é你`
+	const suffix = "...(truncated)"
+	for _, tc := range []struct {
+		name string
+		max  int
+		want string
+	}{
+		{"inside four byte character", len(prefix) + 3, prefix + suffix},
+		{"after four byte character", len(prefix + "🙂"), prefix + "🙂" + suffix},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &idempotencyRepository{sql: testTx(t)}
+			cfg := service.DefaultIdempotencyConfig()
+			cfg.MaxStoredResponseLen = tc.max
+			coordinator := service.NewIdempotencyCoordinator(repo, cfg)
+			opts := service.IdempotencyExecuteOptions{
+				Scope: uniqueTestValue(t, "ac153-idempotency"), ActorScope: "u:1",
+				Method: "POST", Route: "/fixture", IdempotencyKey: "fixture-key",
+				Payload: map[string]any{"fixture": true},
+			}
+			payload := map[string]string{"value": "é你🙂z"}
+			result, err := coordinator.Execute(t.Context(), opts, func(context.Context) (any, error) {
+				return payload, nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, payload, result.Data)
+			require.False(t, result.Replayed)
+
+			stored, err := repo.GetByScopeAndKeyHash(t.Context(), opts.Scope, service.HashIdempotencyKey(opts.IdempotencyKey))
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			require.Equal(t, service.IdempotencyStatusSucceeded, stored.Status)
+			require.NotNil(t, stored.ResponseBody)
+			require.True(t, utf8.ValidString(*stored.ResponseBody))
+			require.Equal(t, tc.want, *stored.ResponseBody)
+		})
+	}
 }

@@ -92,6 +92,11 @@ func shouldRespectOAuth429StormStop(ctx context.Context, cfg *config.Config) boo
 	return !anyErrorFailoverEnabled(ctx, cfg)
 }
 
+// The Grok request budget is independent of the OpenAI storm-stop setting.
+func isGrokOAuth429BudgetFailure(account *service.Account, status int, state *service.OpenAIOAuth429FailoverState) bool {
+	return state.GrokOAuth429FollowupPending() || (account != nil && account.IsGrokOAuth() && status == http.StatusTooManyRequests)
+}
+
 func isDeterministicAccountError(failoverErr *service.UpstreamFailoverError) bool {
 	switch failoverErr.StatusCode {
 	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden,

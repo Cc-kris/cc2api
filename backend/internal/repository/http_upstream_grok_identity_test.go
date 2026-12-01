@@ -195,9 +195,10 @@ func TestApplyGrokCLIProxyTransportHeaders(t *testing.T) {
 		require.Empty(t, req.Header.Get("X-Injected"))
 	})
 
-	// 服务层下限 1.0.13，传输层下限 1.0.46：1.0.20 在服务层可用，到传输层回落 1.0.46。
-	for _, version := range []string{"1.0.5", "1.0.20", "1.0.45", "1.0.46-beta.1", "abc"} {
-		t.Run("rejects an override below the transport minimum "+version, func(t *testing.T) {
+	// Service layer and transport layer minimum both 1.0.13 per AC64:
+	// 1.0.5 is below minimum and falls back; 1.0.13+ pass through; malformed versions fall back.
+	for _, version := range []string{"1.0.5", "1.0.12", "abc"} {
+		t.Run("rejects an override below the minimum or malformed "+version, func(t *testing.T) {
 			t.Setenv(xai.CLIVersionEnv, version)
 			req, err := http.NewRequest(http.MethodPost, "https://cli-chat-proxy.grok.com/v1/responses", nil)
 			require.NoError(t, err)
@@ -206,6 +207,20 @@ func TestApplyGrokCLIProxyTransportHeaders(t *testing.T) {
 
 			require.Equal(t, xai.CLIClientVersion, req.Header.Get("x-grok-client-version"))
 			require.Equal(t, xai.CLIUserAgent(xai.CLIClientVersion), req.Header.Get("User-Agent"))
+		})
+	}
+
+	// Valid versions at or above minimum pass through unchanged.
+	for _, version := range []string{"1.0.13", "1.0.20", "1.0.45", "1.0.46", "1.0.47-alpha.1"} {
+		t.Run("passes through a valid override "+version, func(t *testing.T) {
+			t.Setenv(xai.CLIVersionEnv, version)
+			req, err := http.NewRequest(http.MethodPost, "https://cli-chat-proxy.grok.com/v1/responses", nil)
+			require.NoError(t, err)
+
+			applyGrokCLIProxyTransportHeaders(req)
+
+			require.Equal(t, version, req.Header.Get("x-grok-client-version"))
+			require.Equal(t, xai.CLIUserAgent(version), req.Header.Get("User-Agent"))
 		})
 	}
 

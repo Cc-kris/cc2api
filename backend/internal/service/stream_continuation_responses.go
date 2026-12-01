@@ -1,8 +1,12 @@
 package service
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -373,4 +377,37 @@ func setJSONString(data, path, v string) string {
 		return out
 	}
 	return data
+}
+
+// WriteResponsesExhaustedFailure ends a committed Responses stream when failover has no
+// account left to continue it. The client gets one response.failed that reuses the
+// response id and the next sequence number from the continuation state. It writes
+// nothing when the continuation has not sent content or the client has gone.
+func (sc *StreamContinuation) WriteResponsesExhaustedFailure(c *gin.Context, message string) {
+	if !sc.Active() || c == nil || c.Request == nil || c.Request.Context().Err() != nil {
+		return
+	}
+	st := sc.responses()
+	responseID := st.responseID
+	if responseID == "" {
+		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	}
+	st.lastSeq++
+	payload, err := json.Marshal(map[string]any{
+		"type":            "response.failed",
+		"sequence_number": st.lastSeq,
+		"response": map[string]any{
+			"id":     responseID,
+			"object": "response",
+			"status": "failed",
+			"output": []any{},
+			"error":  map[string]string{"code": "server_error", "message": message},
+		},
+	})
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(c.Writer, "event: response.failed\ndata: %s\n\n", payload)
+	c.Writer.Flush()
+	MarkResponseCommitted(c)
 }

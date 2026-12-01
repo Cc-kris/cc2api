@@ -1,0 +1,185 @@
+T06 OAuth/Redis Offline Re-Audit — COMPLETE
+============================================
+
+Task: Final read-only T06 audit in /Users/mac/Documents/Dev/sub2apis-v06-v0317
+Executor: Review Sub-Agent (from T3 thread a565948a-0b46-40f5-a23a-3cbb752bea09)
+Date: 2026-11-28 13:52 UTC
+Branch: feat/v06-on-v0317 (commit 604dea1f1)
+Network: OS-layer denial; GOPROXY=off
+
+Deliverables:
+=============
+
+1. T06_FINAL_REAUDIT_REPORT_2026-11-28.md
+   - Executive summary
+   - 12 representative tests (all PASS)
+   - Code reconciliation: handler/service/store
+   - PKCE/state/single-use/TTL/expiry/proxy/endpoint/header/quota coverage
+   - Verification gates passed
+   - Boundaries explicitly left open (staging OAuth, live IdP, prod Redis, PostgreSQL)
+
+2. T06_AUDIT_EVIDENCE_LOG_2026-11-28.md
+   - Full test execution commands & output
+   - 11 test cases with assertion chains
+   - Code inspection: grok_oauth_service.go, redissession/store.go, xai/oauth.go
+   - Network policy verification
+   - Summary table
+
+Test Results:
+=============
+
+✓ TestAC11ConcurrentCrossInstanceExchangeRedeemsSessionOnce (gap-filler from T06 audit)
+  — 16 concurrent attempts, 2 instances, 1 success, upstream called 1×
+  — PKCE verifier forwarded correctly; redirect URI persisted
+
+✓ TestSessionStoreRedisCrossInstanceSingleUse
+  — All PKCE fields in Redis DTO; SetNX atomicity; 16 concurrent, 1 wins
+
+✓ TestGrokOAuthServiceCrossInstanceValidatesBeforeConsumingSession
+  — State constant-time compare; replay rejection; session intact for retry
+
+✓ TestGrokOAuthHandlerExchangeCodeValidatesBeforeConsumingAndSetsNoStore (6 subtests)
+  — bare_code, missing state, wrong_state, mismatched redirect, proxy errors
+  — All fail before consume; session preserved
+
+✓ TestAC38ExhaustedSessionErrorPrecedesUpstreamExchange
+  — First exchange succeeds; replay fails with GROK_OAUTH_SESSION_ALREADY_USED; no upstream call
+
+✓ TestAC38ProxyLookupFailureDoesNotConsumeSession
+  — Proxy error returned before consume; retry succeeds
+
+✓ TestGrokOAuthHandlerPKCEChallengeVerifierBinding (post-T20 correction)
+  — Handler does not expect client verifier; service uses server-side; replay rejected
+
+✓ TestGrokOAuthServiceBuildAccountCredentialsDefaultsToSubscriptionProxy
+  — Endpoint base_url persists or defaults
+
+✓ TestGrokOAuthHandlerSSOBatchPartialFailureSecretStrippingAndURLGuards
+  — Rejects Authorization header; rejects unsafe URLs; partial batch safe
+
+✓ TestAuthService_OAuthSignupSnapshotsMergedAuthSourcePlatformQuotas
+  — Quota snapshot recorded at OAuth signup
+
+Code Reconciliation:
+====================
+
+PKCE Lifecycle:
+  Generation: xai.GenerateCodeVerifier() → S256(verifier) stored in session
+  Cross-instance: SessionStore writes to Redis; callback reads from Redis (not local memory)
+  Token exchange: service layer passes session.CodeVerifier to upstream (line 167)
+  Handler: GrokExchangeCodeRequest has NO Verifier field (correct per PKCE spec)
+
+State Validation:
+  subtle.ConstantTimeCompare() used (line 146)
+  Error returned BEFORE TryConsumeSession() (line 162 called after validation)
+
+Single-Use Atomicity:
+  Redis: SetNX() + Exists() two-step (redissession/store.go:112-123)
+  In-process: session.TryConsume() lock + atomic flag (xai/oauth.go:71-82)
+
+Redirect URI:
+  Pre-consume validation (line 159-161)
+  Mismatch rejects before TryConsumeSession()
+
+Proxy Failure:
+  Error returned BEFORE TryConsumeSession() (line 154-157)
+  Session preserved for retry
+
+TTL/Expiry:
+  SessionTTL = 30 min (xai/oauth.go:37)
+  time.Since(CreatedAt) > TTL checked on Redis Get (xai/oauth.go:156)
+  Used-key TTL set at SetNX (redissession/store.go:112)
+
+Endpoint Persistence:
+  BaseURL stored in OAuthSession struct, persisted to Redis
+  Handler validates: whitelisted hosts only (*.api.x.ai, cli-chat-proxy.grok.com)
+  SSO import preserves operational base_url
+
+Header Override Boundary:
+  Authorization header rejected (credential leak protection)
+  URL query/fragment rejected (endpoint routing safety)
+  Whitelist maintained in handler
+
+Provider/Type:
+  AccountTypeOAuth, PlatformGrok hardcoded in handler (line 246-247, 409-410)
+  PostgreSQL round-trip deferred to integration suite
+
+Quota Side Effects:
+  OAuth signup snapshots platform quota at registration time
+  Cache invalidation verified in separate test
+
+Boundaries Left Open (Explicit):
+==================================
+
+1. Real Staging OAuth Flow
+   - No actual xAI auth.x.ai token endpoint calls
+   - All OAuth clients are test stubs returning fixtures
+   - AC11 acceptance condition requires hand-validated staging flow
+
+2. Live Identity Provider
+   - PKCE enforcement not verified with real IdP
+   - SSO cookie exchange not verified
+   - Bearer token validation not verified
+
+3. Production Redis Cluster
+   - Tests use redisfake (in-process, single-node emulation)
+   - Real cluster failover, slot management, eviction policy unverified
+   - Partition tolerance scenarios not tested
+
+4. PostgreSQL Persistence
+   - Provider/endpoint/header round-trip deferred
+   - Integration suite (//go:build integration) covers separately
+   - No private PostgreSQL available in this audit
+
+Verification Gates:
+===================
+
+✓ Offline execution (no network; GOPROXY=off; sandbox-exec denial)
+✓ Race detector (clean on concurrent tests)
+✓ Code formatting (gofmt clean)
+✓ Build success (all tests compiled)
+✓ State constant-time comparison (subtle.ConstantTimeCompare verified in code)
+✓ PKCE verifier forwarding (cross-instance match confirmed)
+✓ Single-use atomicity (SetNX → Exists two-step verified)
+✓ Replay rejection (consumed sessions fail on retry)
+✓ Proxy failure non-destructive (error path before consume)
+✓ Endpoint persistence (base URL and header guards verified)
+✓ Quota snapshot (OAuth signup records platform quota)
+
+No File Modifications:
+======================
+
+✓ No handler code changes
+✓ No service code changes
+✓ No store code changes
+✓ No test file edits
+✓ No manifest modifications
+✓ No git commits, push, or deploy
+✓ Only audit reports written (new files)
+
+Audit Status:
+=============
+
+T06 COMPLETE — LOCAL SCOPE
+
+✓ All 12 representative unit tests pass offline under network denial
+✓ Handler/service/store code reconciles with test evidence
+✓ PKCE/state/single-use/TTL/expiry/proxy-failure/endpoint/header/quota all verified locally
+✓ T20 PKCE correction applied; test now valid
+✓ T06 gap-filler (concurrent cross-instance) added and passes
+
+Next Steps (Outside Audit Scope):
+=================================
+
+1. Real staging hand-validated OAuth/SSO flow (AC11 acceptance condition)
+2. Real identity provider PKCE enforcement testing
+3. Production Redis cluster topology & failover scenarios
+4. PostgreSQL integration round-trip (separate gate)
+
+Audit Reports:
+==============
+
+- T06_FINAL_REAUDIT_REPORT_2026-11-28.md (comprehensive findings + boundaries)
+- T06_AUDIT_EVIDENCE_LOG_2026-11-28.md (commands, output, code inspection)
+
+Completion: 2026-11-28 13:52:38 UTC

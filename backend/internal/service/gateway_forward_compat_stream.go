@@ -42,6 +42,9 @@ type anthropicCompatStream struct {
 	drainDeadline      time.Time
 	clientDisconnected bool
 	sawMessageStart    bool
+	// sawEvent 表示上游至少返回过一个有意义的事件（ping 与 SSE 注释只是心跳，不计）；
+	// 用于识别只有心跳即正常关闭的流。
+	sawEvent bool
 	// sawTerminal 表示上游已发出 message_stop、带 stop_reason 的 message_delta 或 [DONE]。
 	sawTerminal bool
 	// upstreamErr* 记录上游流内的 error 事件；收到后调用方结束读取。
@@ -160,6 +163,9 @@ func (st *anthropicCompatStream) nextLine() (string, bool) {
 // observe 记录决定收尾方式的上游事件。收到上游 error 事件时关闭上游 body，
 // 调用方不再处理该事件并结束读取。
 func (st *anthropicCompatStream) observe(event *apicompat.AnthropicStreamEvent, payload string) {
+	if event.Type != "" && event.Type != "ping" {
+		st.sawEvent = true
+	}
 	switch event.Type {
 	case "message_start":
 		st.sawMessageStart = true
@@ -183,11 +189,10 @@ func (st *anthropicCompatStream) observe(event *apicompat.AnthropicStreamEvent, 
 	}
 }
 
-// failure 返回客户端在线、上游未发出结束事件即中断时的失败原因：上游流内
-// error 事件、读间隔超时、读错误，或 message_start 之后正常关闭。此时调用方不补发
-// 完成事件，而是写出协议内的终止错误。上游已发出结束事件、客户端已断开，或上游
-// 未发出 message_start 即正常关闭时返回 nil，调用方按已累计的 usage 正常收尾。
-// 读间隔超时时 err 为 ErrAnthropicNativeStreamIdle。
+// failure returns the cause of an upstream interruption before the terminal
+// event. A clean EOF after any non-heartbeat event, even a usage-only delta
+// before message_start, must not synthesize successful completion. Callers
+// separately handle an empty or heartbeat-only EOF.
 func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 	if st.clientDisconnected || st.sawTerminal {
 		return nil
@@ -213,7 +218,7 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 			errType: "stream_read_error",
 			message: "upstream stream disconnected: " + sanitizeStreamError(st.readErr),
 		}
-	case st.sawMessageStart:
+	case st.sawMessageStart || (st.sawEvent && errors.Is(st.readErr, io.EOF)):
 		return &anthropicCompatStreamFailure{
 			err:     errors.New("stream usage incomplete: missing terminal event"),
 			errType: "stream_incomplete",
@@ -222,6 +227,26 @@ func (st *anthropicCompatStream) failure() *anthropicCompatStreamFailure {
 	default:
 		return nil
 	}
+}
+
+// errAnthropicCompatEmptyStream 是上游只有心跳或没有任何事件即正常关闭时，返回给调用方的错误。
+var errAnthropicCompatEmptyStream = errors.New("stream usage incomplete: upstream stream ended without events")
+
+// newAnthropicCompatEmptyStreamFailure 返回上游只有心跳（ping 或 SSE 注释）或完全
+// 没有事件即正常关闭时的失败描述。
+func newAnthropicCompatEmptyStreamFailure() *anthropicCompatStreamFailure {
+	return &anthropicCompatStreamFailure{
+		err:     errAnthropicCompatEmptyStream,
+		errType: "stream_incomplete",
+		message: "upstream stream ended without events",
+	}
+}
+
+// emptyUpstreamEOF 表示客户端在线时上游没有任何有意义的事件、也没有终止事件即正常关闭。
+// ping 与 SSE 注释只是心跳，不算事件；仅有心跳的流不得合成 [DONE] 或 response.completed
+// 成功收尾。调用方在尚未写出内容时写单个 JSON 502；已写出心跳注释时写协议内的终止错误帧。
+func (st *anthropicCompatStream) emptyUpstreamEOF() bool {
+	return !st.clientDisconnected && !st.sawEvent && !st.sawTerminal && errors.Is(st.readErr, io.EOF)
 }
 
 func (st *anthropicCompatStream) explicitErrorFailure() *anthropicCompatStreamFailure {
@@ -303,6 +328,56 @@ func writeAnthropicCompatResponsesStreamFailure(c *gin.Context, state *apicompat
 		}
 	}
 	commitAnthropicCompatStreamFailure(c, failure, frames.String())
+}
+
+// commitUncommittedAnthropicCompatIdle writes the JSON error for an idle timeout
+// that happened before any body bytes were sent. The stream path sets SSE headers
+// and a 200 status before reading upstream, so this replaces the content type and
+// drops the SSE-only cache headers. Call only when c.Writer.Written() is false.
+func commitUncommittedAnthropicCompatIdle(c *gin.Context, writeError func()) {
+	resetUncommittedAnthropicCompatJSONHeaders(c)
+	writeError()
+	MarkResponseCommitted(c)
+}
+
+// resetUncommittedAnthropicCompatJSONHeaders replaces the SSE headers set before the
+// upstream read with a JSON content type. gin's JSON renderer keeps an existing
+// Content-Type, so any JSON error written later would otherwise be labeled as an event stream.
+// Call only when c.Writer.Written() is false.
+func resetUncommittedAnthropicCompatJSONHeaders(c *gin.Context) {
+	h := c.Writer.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Del("Cache-Control")
+	h.Del("Connection")
+	h.Del("X-Accel-Buffering")
+}
+
+func (f *anthropicCompatStreamFailure) canRetryBeforeOutput() bool {
+	var upstreamEvent *sseStreamErrorEventError
+	if errors.As(f.err, &upstreamEvent) {
+		return false
+	}
+	return f.errType == "stream_read_error" || f.errType == "stream_incomplete"
+}
+
+// anthropicCompatPreFrameFailover converts an uncommitted transport failure (empty EOF,
+// read error or idle) into a typed failover so the handler can try the next account.
+// It applies only while nothing has been written, the client is still connected, and no
+// usage was observed; observed usage keeps the single-settlement behavior. It returns nil
+// otherwise, and the caller keeps its existing response.
+func anthropicCompatPreFrameFailover(c *gin.Context, stream *anthropicCompatStream, usage *ClaudeUsage, message string) *UpstreamFailoverError {
+	if c.Writer.Written() || stream.clientDisconnected || usage.hasObservedTokens() ||
+		(c.Request != nil && c.Request.Context().Err() != nil) {
+		return nil
+	}
+	// The exhausted writer may emit the JSON 502 from this uncommitted state, so drop the SSE headers now.
+	resetUncommittedAnthropicCompatJSONHeaders(c)
+	body, _ := json.Marshal(gin.H{"error": gin.H{"code": "empty_upstream", "message": message}})
+	return &UpstreamFailoverError{
+		StatusCode:   http.StatusBadGateway,
+		Reason:       GatewayFailureReasonPreOutput,
+		ResponseBody: body,
+	}
 }
 
 func commitAnthropicCompatStreamFailure(c *gin.Context, failure *anthropicCompatStreamFailure, frame string) {

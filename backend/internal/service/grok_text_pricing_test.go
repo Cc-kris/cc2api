@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/stretchr/testify/require"
 )
 
@@ -101,4 +102,78 @@ func TestGrokT27LongContextGroupGate(t *testing.T) {
 	require.InDelta(t, .004, on.OutputCost, 1e-12)
 	require.InDelta(t, .162, cost(2, 150_000).ActualCost, 1e-12)
 	require.InDelta(t, .161999, cost(1, 149_999).ActualCost, 1e-12)
+}
+
+// V06-AC63：Grok 文本价卡长上下文边界（200k，含等号，整会话 2x）与分组长上下文开关，
+// 以及独立 reasoning 用量加入输出后仍按长上下文倍率计费。正向差额才加、total 已含
+// reasoning（total=input+output）时不双计。
+func TestGrokT27LongContextReasoningBoundary(t *testing.T) {
+	billing := NewBillingService(&config.Config{}, nil)
+	enabled := &Group{ID: 1, LongContextPricingEnabled: true}
+	disabled := &Group{ID: 2, LongContextPricingEnabled: false}
+
+	// 回退价卡中带 200k（含）2x 阶梯的 Grok 文本模型。
+	cards := []struct {
+		model         string
+		input, output float64
+	}{
+		{"grok-4.5", 2e-6, 6e-6},
+		{"grok-4.6", 2e-6, 6e-6},
+		{"grok-4.3", 1.25e-6, 2.5e-6},
+		{"grok-4.20", 1.25e-6, 2.5e-6},
+	}
+
+	cost := func(model string, tokens UsageTokens, group *Group) *CostBreakdown {
+		t.Helper()
+		cost, err := billing.CalculateCostForGroup(model, tokens, 1, "", group)
+		require.NoError(t, err)
+		return cost
+	}
+
+	for _, c := range cards {
+		t.Run(c.model+"/below_threshold", func(t *testing.T) {
+			// 199999 未达阈值，不涨价。
+			cost := cost(c.model, UsageTokens{InputTokens: 199_999, OutputTokens: 1_000}, enabled)
+			require.InDelta(t, 199_999*c.input, cost.InputCost, 1e-12)
+			require.InDelta(t, 1_000*c.output, cost.OutputCost, 1e-12)
+		})
+		t.Run(c.model+"/exactly_200k_inclusive", func(t *testing.T) {
+			cost := cost(c.model, UsageTokens{InputTokens: 200_000, OutputTokens: 1_000}, enabled)
+			require.InDelta(t, 200_000*c.input*2, cost.InputCost, 1e-12)
+			require.InDelta(t, 1_000*c.output*2, cost.OutputCost, 1e-12)
+		})
+		t.Run(c.model+"/group_disabled", func(t *testing.T) {
+			cost := cost(c.model, UsageTokens{InputTokens: 200_000, OutputTokens: 1_000}, disabled)
+			require.InDelta(t, 200_000*c.input, cost.InputCost, 1e-12)
+			require.InDelta(t, 1_000*c.output, cost.OutputCost, 1e-12)
+		})
+		t.Run(c.model+"/nil_group_enabled", func(t *testing.T) {
+			cost := cost(c.model, UsageTokens{InputTokens: 200_000, OutputTokens: 1_000}, nil)
+			require.InDelta(t, 200_000*c.input*2, cost.InputCost, 1e-12)
+		})
+		t.Run(c.model+"/reasoning_positive_gap", func(t *testing.T) {
+			// total 证明 reasoning 独立于 output：gap=100，输出 1000→1100，仍按 2x。
+			out := xai.IncludeIndependentReasoningTokens(200_000, 1_000, 201_100, 100)
+			require.EqualValues(t, 1_100, out)
+			cost := cost(c.model, UsageTokens{InputTokens: 200_000, OutputTokens: int(out)}, enabled)
+			require.InDelta(t, float64(out)*c.output*2, cost.OutputCost, 1e-12)
+		})
+		t.Run(c.model+"/reasoning_inclusive_total_not_double_counted", func(t *testing.T) {
+			// OpenAI 口径 total=input+output 已含 reasoning，不再叠加，避免双计。
+			out := xai.IncludeIndependentReasoningTokens(200_000, 1_000, 201_000, 100)
+			require.EqualValues(t, 1_000, out)
+			cost := cost(c.model, UsageTokens{InputTokens: 200_000, OutputTokens: int(out)}, enabled)
+			require.InDelta(t, 1_000*c.output*2, cost.OutputCost, 1e-12)
+		})
+	}
+
+	// 无长上下文阶梯的文本卡：分组开关不改变金额（负向对照）。
+	for _, model := range []string{"grok-3-mini", "grok-3-mini-fast"} {
+		tokens := UsageTokens{InputTokens: 300_000, OutputTokens: 1_000}
+		on := cost(model, tokens, enabled)
+		off := cost(model, tokens, disabled)
+		none := cost(model, tokens, nil)
+		require.InDelta(t, off.ActualCost, on.ActualCost, 1e-12, model)
+		require.InDelta(t, none.ActualCost, on.ActualCost, 1e-12, model)
+	}
 }

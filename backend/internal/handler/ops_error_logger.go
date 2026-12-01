@@ -1,11 +1,14 @@
 package handler
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
+	"net/http"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -438,62 +441,198 @@ func isOpsNoAvailableAccountError(err error) bool {
 }
 
 type opsCaptureWriter struct {
-	gin.ResponseWriter
-	limit int
-	buf   bytes.Buffer
+	// Only state is pooled. A handle always retains its original generation.
+	state      *opsCaptureWriterState
+	generation uint64
+	pool       opsCaptureStatePool
+}
+
+type opsCaptureWriterState struct {
+	mu         sync.Mutex
+	pending    sync.WaitGroup
+	generation uint64
+	delegate   gin.ResponseWriter
+	buf        bytes.Buffer
 }
 
 const opsCaptureWriterLimit = 64 * 1024
 
-var opsCaptureWriterPool = sync.Pool{
-	New: func() any {
-		return &opsCaptureWriter{limit: opsCaptureWriterLimit}
-	},
+type opsCaptureStatePool interface {
+	Get() any
+	Put(any)
 }
 
+var opsCaptureWriterPool sync.Pool
+var errOpsWriterReleased = errors.New("ops response writer released")
+var _ gin.ResponseWriter = (*opsCaptureWriter)(nil)
+
 func acquireOpsCaptureWriter(rw gin.ResponseWriter) *opsCaptureWriter {
-	w, ok := opsCaptureWriterPool.Get().(*opsCaptureWriter)
-	if !ok || w == nil {
-		w = &opsCaptureWriter{}
+	return acquireOpsCaptureWriterFromPool(&opsCaptureWriterPool, rw)
+}
+
+func acquireOpsCaptureWriterFromPool(pool opsCaptureStatePool, rw gin.ResponseWriter) *opsCaptureWriter {
+	state, _ := pool.Get().(*opsCaptureWriterState)
+	if state == nil {
+		state = &opsCaptureWriterState{}
 	}
-	w.ResponseWriter = rw
-	w.limit = opsCaptureWriterLimit
-	w.buf.Reset()
+	state.mu.Lock()
+	state.delegate = rw
+	w := &opsCaptureWriter{state: state, generation: state.generation, pool: pool}
+	state.mu.Unlock()
 	return w
 }
 
 func releaseOpsCaptureWriter(w *opsCaptureWriter) {
-	if w == nil {
+	if w == nil || w.state == nil {
 		return
 	}
-	w.ResponseWriter = nil
-	w.limit = opsCaptureWriterLimit
-	w.buf.Reset()
-	opsCaptureWriterPool.Put(w)
+	s := w.state
+	s.mu.Lock()
+	if s.generation != w.generation || s.delegate == nil {
+		s.mu.Unlock()
+		return
+	}
+	// Invalidate first so no new operation can join the old lease. Wait
+	// without holding mu so blocked delegates and in-flight capture can finish.
+	s.generation++
+	s.delegate = nil
+	s.mu.Unlock()
+	s.pending.Wait()
+	s.mu.Lock()
+	s.buf.Reset()
+	s.mu.Unlock()
+	w.pool.Put(s)
+}
+
+func (w *opsCaptureWriter) begin() (gin.ResponseWriter, *opsCaptureWriterState) {
+	if w == nil || w.state == nil {
+		return nil, nil
+	}
+	s := w.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != w.generation || s.delegate == nil {
+		return nil, nil
+	}
+	s.pending.Add(1)
+	return s.delegate, s
+}
+
+func (w *opsCaptureWriter) capturedBytes() []byte {
+	s := w.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != w.generation || s.delegate == nil {
+		return nil
+	}
+	return bytes.Clone(s.buf.Bytes())
 }
 
 func (w *opsCaptureWriter) Write(b []byte) (int, error) {
-	if w.Status() >= 400 && w.limit > 0 && w.buf.Len() < w.limit {
-		remaining := w.limit - w.buf.Len()
-		if len(b) > remaining {
-			_, _ = w.buf.Write(b[:remaining])
-		} else {
-			_, _ = w.buf.Write(b)
-		}
+	rw, s := w.begin()
+	if rw == nil {
+		return 0, errOpsWriterReleased
 	}
-	return w.ResponseWriter.Write(b)
+	defer s.pending.Done()
+	if rw.Status() >= 400 {
+		s.mu.Lock()
+		_, _ = s.buf.Write(b[:min(len(b), opsCaptureWriterLimit-s.buf.Len())])
+		s.mu.Unlock()
+	}
+	return rw.Write(b)
 }
 
-func (w *opsCaptureWriter) WriteString(s string) (int, error) {
-	if w.Status() >= 400 && w.limit > 0 && w.buf.Len() < w.limit {
-		remaining := w.limit - w.buf.Len()
-		if len(s) > remaining {
-			_, _ = w.buf.WriteString(s[:remaining])
-		} else {
-			_, _ = w.buf.WriteString(s)
-		}
+func (w *opsCaptureWriter) WriteString(text string) (int, error) {
+	rw, s := w.begin()
+	if rw == nil {
+		return 0, errOpsWriterReleased
 	}
-	return w.ResponseWriter.WriteString(s)
+	defer s.pending.Done()
+	if rw.Status() >= 400 {
+		s.mu.Lock()
+		_, _ = s.buf.WriteString(text[:min(len(text), opsCaptureWriterLimit-s.buf.Len())])
+		s.mu.Unlock()
+	}
+	return rw.WriteString(text)
+}
+
+func (w *opsCaptureWriter) Header() http.Header {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		return rw.Header()
+	}
+	return http.Header{}
+}
+
+func (w *opsCaptureWriter) WriteHeader(code int) {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		rw.WriteHeader(code)
+	}
+}
+
+func (w *opsCaptureWriter) WriteHeaderNow() {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		rw.WriteHeaderNow()
+	}
+}
+
+func (w *opsCaptureWriter) Status() int {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		return rw.Status()
+	}
+	return 0
+}
+
+func (w *opsCaptureWriter) Size() int {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		return rw.Size()
+	}
+	return -1
+}
+
+func (w *opsCaptureWriter) Written() bool {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		return rw.Written()
+	}
+	return false
+}
+
+func (w *opsCaptureWriter) Flush() {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		rw.Flush()
+	}
+}
+
+func (w *opsCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		return rw.Hijack()
+	}
+	return nil, nil, errOpsWriterReleased
+}
+
+func (w *opsCaptureWriter) CloseNotify() <-chan bool {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		return rw.CloseNotify()
+	}
+	ch := make(chan bool)
+	close(ch)
+	return ch
+}
+
+func (w *opsCaptureWriter) Pusher() http.Pusher {
+	if rw, s := w.begin(); rw != nil {
+		defer s.pending.Done()
+		return rw.Pusher()
+	}
+	return nil
 }
 
 // OpsErrorLoggerMiddleware records error responses (status >= 400) into ops_error_logs.
@@ -535,7 +674,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			logOpsRecoveredUpstream(c, ops, status)
 			return
 		}
-		logOpsResponseError(c, ops, status, w.buf.Bytes())
+		logOpsResponseError(c, ops, status, w.capturedBytes())
 	}
 }
 

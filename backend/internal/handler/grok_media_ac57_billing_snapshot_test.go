@@ -35,7 +35,7 @@ func TestGrokVideoCreate_AC57PreservesBillingModelInTaskBinding(t *testing.T) {
 		reply, taskID                   string
 		handler                         func(*OpenAIGatewayHandler, *gin.Context)
 	}{
-		{"text_generation", "/v1/videos/generations", baseModel, "",
+		{"text_generation", "/v1/videos/generations", requestedModel, "",
 			`{"request_id":123456789,"id":"not-the-task","status":"pending"}`, "123456789", (*OpenAIGatewayHandler).GrokVideoGeneration},
 		{"edit", "/v1/videos/edits", requestedModel, inputVideo,
 			`{"request_id":"fixture-video-task","status":"pending"}`, "fixture-video-task", (*OpenAIGatewayHandler).GrokVideoEdit},

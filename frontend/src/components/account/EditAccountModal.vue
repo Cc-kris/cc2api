@@ -3042,10 +3042,19 @@ const removeUpstreamPrepaidFromExtra = (extra: Record<string, unknown>) => {
   delete extra.upstream_prepaid_amount
 }
 
-const loadModelRestrictionFromMapping = (rawMapping?: Record<string, unknown>) => {
+const loadModelRestrictionFromMapping = (rawMapping?: Record<string, unknown>, platform?: Account['platform']) => {
   const parsed = splitModelMappingObject(rawMapping)
   allowedModels.value = parsed.allowedModels
   modelMappings.value = parsed.modelMappings
+  if (platform === 'grok' && parsed.modelMappings.length > 0) {
+    // Adding upstream models in mapping mode creates identity rows alongside aliases.
+    modelMappings.value = [
+      ...parsed.modelMappings,
+      ...parsed.allowedModels.map(model => ({ from: model, to: model })),
+    ]
+    modelRestrictionMode.value = 'mapping'
+    return
+  }
   modelRestrictionMode.value =
     parsed.modelMappings.length > 0 && parsed.allowedModels.length === 0
       ? 'mapping'
@@ -3263,7 +3272,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     apiBaseUrls.responses = String(configuredBaseURLs.responses || '')
 
     // Load model mappings and detect mode
-    loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined)
+    loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined, newAccount.platform)
 
     // Load pool mode
     poolModeEnabled.value = credentials.pool_mode === true
@@ -3335,7 +3344,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     // Load model mappings for OAuth/SetupToken accounts
     if (newAccount.platform !== 'antigravity' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token') && newAccount.credentials) {
       const oauthCredentials = newAccount.credentials as Record<string, unknown>
-      loadModelRestrictionFromMapping(oauthCredentials.model_mapping as Record<string, unknown> | undefined)
+      loadModelRestrictionFromMapping(oauthCredentials.model_mapping as Record<string, unknown> | undefined, newAccount.platform)
     } else {
       modelRestrictionMode.value = 'whitelist'
       modelMappings.value = []
@@ -3410,10 +3419,15 @@ watch(
         mappings: modelMappings.value,
         signature: grokMappingSignature(),
       } : null
+      // Refresh pristine fields without replacing text the operator has edited.
+      const nameDraft = sameGrok && form.name !== previousAccount.name ? form.name : undefined
+      const notesDraft = sameGrok && form.notes !== (previousAccount.notes || '') ? form.notes : undefined
       const updatedAt = Date.parse(newAccount.updated_at)
       const stale = sameGrok && Number.isFinite(updatedAt) && updatedAt < grokMappingUpdatedAt
       if (newAccount.platform === 'grok') ++grokMappingRequestVersion.value
       syncFormFromAccount(newAccount)
+      if (nameDraft !== undefined) form.name = nameDraft
+      if (notesDraft !== undefined) form.notes = notesDraft
       if (newAccount.platform === 'grok') {
         const hydrated = grokMappingSignature()
         if (draft && (stale || draft.signature === hydrated || draft.signature !== grokMappingBaseline)) {

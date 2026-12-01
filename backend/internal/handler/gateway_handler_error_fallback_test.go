@@ -71,6 +71,20 @@ func TestGatewayEnsureForwardErrorResponse_AppendsSSEAfterWritten(t *testing.T) 
 	assert.Contains(t, w.Body.String(), `data: {"type":"error"`)
 }
 
+func TestGatewayEnsureForwardErrorResponse_SkipsCommittedTerminal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	const terminal = "event: error\ndata: {\"type\":\"error\"}\n\n"
+	_, err := c.Writer.WriteString(terminal)
+	require.NoError(t, err)
+	service.MarkResponseCommitted(c)
+
+	require.False(t, (&GatewayHandler{}).ensureForwardErrorResponse(c, true))
+	require.Equal(t, terminal, w.Body.String())
+}
+
 // case B 回归：Anthropic-backed /responses，Writer 已被写过时
 // ensureForwardErrorResponse 仍要发 response.failed。
 func TestGatewayEnsureForwardErrorResponse_ResponsesRouteAfterWrittenEmitsResponseFailed(t *testing.T) {

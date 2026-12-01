@@ -251,7 +251,24 @@ func EffectiveTokenURL() string {
 }
 
 func ValidatedTokenURL() (string, error) {
-	return ValidateOAuthEndpointURL(EffectiveTokenURL())
+	validated, err := ValidateOAuthEndpointURL(EffectiveTokenURL())
+	if err != nil {
+		return "", err
+	}
+	parsed, parseErr := url.Parse(validated)
+	if parseErr != nil {
+		return "", errors.New("invalid token URL")
+	}
+	// A query (including a bare trailing "?") or fragment is never part of a
+	// token endpoint; treat it as an invalid override so callers fall back to
+	// xai.DefaultTokenURL instead of posting credentials to a decorated URL.
+	if parsed.ForceQuery || parsed.RawQuery != "" {
+		return "", errors.New("token URL must not include a query")
+	}
+	if parsed.Fragment != "" || parsed.User != nil {
+		return "", errors.New("token URL must not include a fragment or userinfo")
+	}
+	return validated, nil
 }
 
 func EffectiveClientID() string {

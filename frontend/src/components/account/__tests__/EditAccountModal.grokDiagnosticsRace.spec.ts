@@ -156,6 +156,27 @@ describe('AC67 synthetic: diagnostics generation vs sync, mapping draft (mounted
     vi.useRealTimers()
   })
 
+  it('round-trips Grok aliases and identity rows together when saving an unrelated edit', async () => {
+    const mapping = { Alias: 'grok-target', 'grok-direct': 'grok-direct' }
+    const account = makeAccount(1, mapping, '2026-11-19T12:00:00Z')
+    api.getById.mockResolvedValue({ grok_model_diagnostics: diag([]) })
+    api.update.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid=grok-mode-mapping]').attributes('aria-pressed')).toBe('true')
+    const rows = wrapper.findAll('[data-testid=grok-mapping-row]')
+    expect(Object.fromEntries(rows.map(row => row.findAll<HTMLInputElement>('input').map(input => input.element.value)))).toEqual(mapping)
+
+    await wrapper.get('[data-tour=edit-account-form-name]').setValue('Renamed fixture')
+    await wrapper.get('form#edit-account-form').trigger('submit')
+    await flushPromises()
+    expect(api.update).toHaveBeenCalledWith(1, expect.objectContaining({
+      name: 'Renamed fixture',
+      credentials: expect.objectContaining({ model_mapping: mapping }),
+    }))
+  })
+
   it('renders account B after a late sync reply for account A and calls sync once with id 1', async () => {
     const syncA = deferred<SyncUpstreamModelsResult>()
     api.getById.mockImplementation(async (id: number) => ({
@@ -320,6 +341,35 @@ describe('AC67 synthetic: diagnostics generation vs sync, mapping draft (mounted
     expect(wrapper.get('[data-testid=grok-whitelist-panel]').text()).not.toContain('stale-from-1')
     expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).toContain('read-B')
     expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).not.toContain('stale-from-1')
+  })
+
+  it('does not let a diagnostics read started before a whitelist sync overwrite the synced snapshot', async () => {
+    const readOld = deferred<unknown>()
+    api.getById.mockReturnValueOnce(readOld.promise)
+    api.syncUpstreamModels.mockResolvedValueOnce({
+      discovery_source: 'upstream',
+      models: ['synced-model'],
+      grok_model_diagnostics: diag(['synced-model']),
+    })
+    const wrapper = mountModal(makeAccount(1, { 'grok-4.6': 'grok-4.6' }, '2026-11-19T12:00:00Z'), false)
+    await flushPromises()
+    expect(api.getById).toHaveBeenCalledTimes(1)
+
+    const whitelistPanel = wrapper.get('[data-testid=grok-whitelist-panel]')
+    const syncBtn = whitelistPanel.findAll('button').find(b => b.text() === 'admin.accounts.syncUpstreamModels')
+    expect(syncBtn, 'Grok whitelist selector should expose upstream sync for persisted accounts').toBeTruthy()
+    await syncBtn!.trigger('click')
+    await flushPromises()
+    expect(api.syncUpstreamModels).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid=grok-model-diagnostics]').text()).toContain('synced-model')
+
+    // The read that was still in flight for the same account resolves last and must be discarded.
+    readOld.resolve({ grok_model_diagnostics: diag(['stale-read']) })
+    await flushPromises()
+    const text = wrapper.get('[data-testid=grok-model-diagnostics]').text()
+    expect(text).toContain('synced-model')
+    expect(text).not.toContain('stale-read')
+    expect(api.getById).toHaveBeenCalledTimes(1)
   })
 
   it('sends no requests and hides sync controls for a preview/unsaved Grok account (id 0)', async () => {

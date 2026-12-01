@@ -85,6 +85,80 @@ func TestPlatformListGatewayConsumers(t *testing.T) {
 	}
 }
 
+// TestSchedulerRealtimeBucketsTrackGatewayManifest 覆盖 outbox/账号变更实时路径的
+// 平台门（bucketsForPlatform）：只有带聊天网关的平台会得到 single/forced 桶，
+// mixed 桶仍限 Anthropic/Gemini；seedace、ollama、未登记和空平台即使出现在事件里
+// 也不产生任何桶。返回结果必须与同一分组下全量重建的 canonical 子集完全相等，
+// 即实时路径不得引入全量重建看不到的桶（改造前沿用硬编码列表时 Seedace 被索引的
+// 回归就在此处）。
+func TestSchedulerRealtimeBucketsTrackGatewayManifest(t *testing.T) {
+	svc := &SchedulerSnapshotService{}
+	groupIDs := []int64{5, 9}
+
+	// 负向：无聊天网关、未登记与空平台不产生桶。
+	for _, platform := range []string{PlatformSeedace, PlatformOllama, "composite", "unknown", ""} {
+		require.Empty(t, svc.bucketsForPlatform(platform, groupIDs, nil), platform)
+	}
+
+	// 正向：网关平台集合由清单派生，且每个平台都同时产出 single 与 forced。
+	gatewayPlatforms := schedulerSnapshotPlatforms()
+	require.ElementsMatch(t,
+		[]string{
+			PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
+			PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		},
+		gatewayPlatforms,
+	)
+	for _, platform := range gatewayPlatforms {
+		got := svc.bucketsForPlatform(platform, groupIDs, nil)
+		require.Equal(t, canonicalBucketsForPlatform(groupIDs, platform), got, platform)
+	}
+
+	// 派生护栏：实时路径覆盖的平台与全量重建一致，且不含 seedace/ollama。
+	covered := map[string]struct{}{}
+	for _, bucket := range schedulerCanonicalBuckets(groupIDs[0]) {
+		covered[bucket.Platform] = struct{}{}
+	}
+	require.ElementsMatch(t, gatewayPlatforms, mapKeys(covered))
+	require.NotContains(t, covered, PlatformSeedace)
+	require.NotContains(t, covered, PlatformOllama)
+
+	// seen 去重：同一批内同平台同分组只重建一次，不同平台互不影响。
+	seen := map[batchSeenKey]struct{}{}
+	first := svc.bucketsForPlatform(PlatformOpenAI, groupIDs, seen)
+	require.Len(t, first, 2*len(groupIDs))
+	require.Empty(t, svc.bucketsForPlatform(PlatformOpenAI, groupIDs, seen))
+	require.Len(t, svc.bucketsForPlatform(PlatformKimi, groupIDs, seen), 2*len(groupIDs))
+
+	// 非网关平台既不产出桶，也不占用 seen，因此不影响同批后续的真实网关重建。
+	freshSeen := map[batchSeenKey]struct{}{}
+	require.Empty(t, svc.bucketsForPlatform(PlatformSeedace, groupIDs, freshSeen))
+	require.Empty(t, freshSeen)
+	require.Len(t, svc.bucketsForPlatform(PlatformOpenAI, groupIDs, freshSeen), 2*len(groupIDs))
+}
+
+// canonicalBucketsForPlatform 返回全量重建在 groupIDs 上为 platform 生成的桶，
+// 作为实时路径的对照基准。
+func canonicalBucketsForPlatform(groupIDs []int64, platform string) []SchedulerBucket {
+	var out []SchedulerBucket
+	for _, groupID := range groupIDs {
+		for _, bucket := range schedulerCanonicalBuckets(groupID) {
+			if bucket.Platform == platform {
+				out = append(out, bucket)
+			}
+		}
+	}
+	return out
+}
+
+func mapKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
 // TestGetDefaultPlatformQuotas_DerivedKeys 验证默认额度 map 现在包含全部 9 个 key，
 // 新增的 grok、kimi、zhipu、deepseek 为零值（不限制），不改变行为。
 func TestGetDefaultPlatformQuotas_DerivedKeys(t *testing.T) {

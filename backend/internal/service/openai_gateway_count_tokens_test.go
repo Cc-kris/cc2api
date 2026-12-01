@@ -106,7 +106,6 @@ func TestOpenAIGatewayService_ForwardCountTokensAsAnthropic_OAuthFallsBackWhenPl
 	require.Empty(t, upstream.lastReq.Header.Get("Chatgpt-Account-Id"))
 }
 
-
 func TestEstimateGrokCountTokens(t *testing.T) {
 	for _, body := range []string{
 		`{"model":"grok-4","messages":[{"role":"user","content":"hello world"}]}`,

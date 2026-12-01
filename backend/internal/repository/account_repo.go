@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -57,16 +58,17 @@ type accountRepository struct {
 	schedulerCache service.SchedulerCache
 }
 
-var schedulerNeutralExtraKeyPrefixes = []string{
+// These prefixes are reserved for observed Codex quota data, not editable account settings.
+var codexQuotaExtraPrefixes = [...]string{
 	"codex_primary_",
 	"codex_secondary_",
 	"codex_5h_",
 	"codex_7d_",
-	"passive_usage_",
 }
 
+const codexQuotaUpdatedAtKey = "codex_usage_updated_at"
+
 var schedulerNeutralExtraKeys = map[string]struct{}{
-	"codex_usage_updated_at":     {},
 	"grok_billing_snapshot":      {},
 	"session_window_utilization": {},
 }
@@ -423,7 +425,7 @@ func (r *accountRepository) UpdateAccountWithUpstreamMultiplierAudit(
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, current.Extra))).
+		SetExtra(normalizeJSONMap(mergeAccountExtraForUpdate(account.Extra, current.Extra))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -928,7 +930,7 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, current.Extra))).
+		SetExtra(normalizeJSONMap(mergeAccountExtraForUpdate(account.Extra, current.Extra))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -1458,6 +1460,53 @@ func (r *accountRepository) SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnc
 		service.StatusActive, expectedJSON, expectedProxyID, service.SchedulerOutboxEventAccountChanged)
 }
 
+// The request-path mutation must still match a schedulable account when the
+// UPDATE obtains its row lock. This guards changes after the service's reread.
+const grokRequestCredentialCASPredicate = `
+	WHERE a.id = $3
+		AND a.deleted_at IS NULL
+		AND a.status = $4
+		AND a.platform = $5
+		AND a.type = $6
+		AND a.schedulable IS TRUE
+		AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
+		AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= NOW())
+		AND (a.overload_until IS NULL OR a.overload_until <= NOW())
+		AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > NOW())
+		AND a.credentials = $7::jsonb
+		AND a.proxy_id IS NOT DISTINCT FROM $8`
+
+func (r *accountRepository) SetGrokCredentialErrorIfMatch(ctx context.Context, id int64, snapshot service.GrokCredentialMutationSnapshot, errorMsg string) (bool, error) {
+	return r.execGrokCredentialCAS(ctx, id, `
+		WITH updated AS (
+		UPDATE accounts AS a SET status = $1, error_message = $2, schedulable = FALSE, updated_at = NOW()`+
+		grokRequestCredentialCASPredicate+`
+			AND ($2 <> $9 OR (
+				a.proxy_id IS NOT NULL AND NOT EXISTS (
+					SELECT 1 FROM proxies p WHERE p.id = a.proxy_id AND p.deleted_at IS NULL
+				)
+			))
+		RETURNING a.id)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $10, updated.id, NULL, NULL FROM updated`,
+		service.StatusError, errorMsg, id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
+		snapshot.CredentialsJSON, snapshot.ProxyID, string(service.GrokCredentialReasonProxyInvalid), service.SchedulerOutboxEventAccountChanged)
+}
+
+func (r *accountRepository) SetGrokCredentialTempUnschedulableIfMatch(ctx context.Context, id int64, snapshot service.GrokCredentialMutationSnapshot, until time.Time, reason string) (bool, error) {
+	return r.execGrokCredentialCAS(ctx, id, `
+		WITH updated AS (
+		UPDATE accounts AS a
+		SET temp_unschedulable_until = GREATEST(a.temp_unschedulable_until, $1),
+			temp_unschedulable_reason = $2, updated_at = NOW()`+
+		grokRequestCredentialCASPredicate+`
+		RETURNING a.id)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $9, updated.id, NULL, NULL FROM updated`,
+		until, reason, id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
+		snapshot.CredentialsJSON, snapshot.ProxyID, service.SchedulerOutboxEventAccountChanged)
+}
+
 func marshalGrokCredentialsForCAS(r *accountRepository, credentials map[string]any) (string, error) {
 	if r == nil || r.sql == nil {
 		return "", errors.New("account repository SQL executor is not configured")
@@ -1936,6 +1985,15 @@ func (r *accountRepository) SetRateLimited(ctx context.Context, id int64, resetA
 }
 
 func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time) error {
+	return r.setModelRateLimit(ctx, id, scope, resetAt, nil)
+}
+
+func (r *accountRepository) SetGrokModelRateLimitIfGeneration(ctx context.Context, id int64, scope string, resetAt time.Time, generation uint64) error {
+	expected := strconv.FormatUint(generation, 10)
+	return r.setModelRateLimit(ctx, id, scope, resetAt, &expected)
+}
+
+func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, expectedGeneration *string) error {
 	if scope == "" {
 		return nil
 	}
@@ -1950,9 +2008,11 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 	}
 
 	client := clientFromContext(ctx, r.client)
-	result, err := client.ExecContext(
-		ctx,
-		`UPDATE accounts SET 
+	// Compare timestamps in the UPDATE predicate so a stale gateway snapshot
+	// cannot shorten a Grok block. A malformed historical value is replaceable.
+	var updated, exists bool
+	err = scanSingleRow(ctx, client, `WITH updated AS (
+		UPDATE accounts SET
 			extra = jsonb_set(
 				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
 				ARRAY['model_rate_limits', $1]::text[],
@@ -1960,24 +2020,27 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 				true
 			),
 			updated_at = NOW()
-		WHERE id = $3 AND deleted_at IS NULL`,
-		scope,
-		raw,
-		id,
+		WHERE id = $3 AND deleted_at IS NULL
+			AND ($6::text IS NULL OR (platform = $4 AND COALESCE(extra ->> $7::text, '0') = $6))
+			AND NOT COALESCE(platform = $4 AND jsonb_path_match_tz(
+				'null'::jsonb, '$current.datetime() >= $next.datetime()',
+				jsonb_build_object('current', extra #> ARRAY['model_rate_limits', $1, 'rate_limit_reset_at']::text[], 'next', $5::text), true
+			), false)
+		RETURNING id
+	)
+	SELECT EXISTS (SELECT 1 FROM updated), EXISTS (SELECT 1 FROM accounts WHERE id = $3 AND deleted_at IS NULL)`,
+		[]any{scope, raw, id, service.PlatformGrok, payload["rate_limit_reset_at"], expectedGeneration, service.GrokModelQuotaClearGenerationExtraKey}, &updated, &exists,
 	)
 	if err != nil {
 		return err
 	}
-
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
+	if !exists {
 		return service.ErrAccountNotFound
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
-		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue model rate limit failed: account=%d err=%v", id, err)
+	if updated {
+		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue model rate limit failed: account=%d err=%v", id, err)
+		}
 	}
 	return nil
 }
@@ -2123,8 +2186,12 @@ func (r *accountRepository) ClearModelRateLimits(ctx context.Context, id int64) 
 	client := clientFromContext(ctx, r.client)
 	result, err := client.ExecContext(
 		ctx,
-		"UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) - 'model_rate_limits', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
-		id,
+		`UPDATE accounts SET extra = CASE WHEN platform = $2 THEN
+			jsonb_set(COALESCE(extra, '{}'::jsonb) - 'model_rate_limits', ARRAY[$3::text],
+				to_jsonb((COALESCE(extra ->> $3::text, '0')::bigint + 1)::text))
+			ELSE COALESCE(extra, '{}'::jsonb) - 'model_rate_limits' END,
+			updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`,
+		id, service.PlatformGrok, service.GrokModelQuotaClearGenerationExtraKey,
 	)
 	if err != nil {
 		return err
@@ -2282,18 +2349,51 @@ func shouldEnqueueSchedulerOutboxForExtraUpdates(updates map[string]any) bool {
 
 func isSchedulerNeutralExtraKey(key string) bool {
 	key = strings.TrimSpace(key)
-	if key == "" {
-		return false
-	}
-	if _, ok := schedulerNeutralExtraKeys[key]; ok {
+	_, ok := schedulerNeutralExtraKeys[key]
+	return ok || isCodexQuotaExtraKey(key) || strings.HasPrefix(key, "passive_usage_")
+}
+
+func isCodexQuotaExtraKey(key string) bool {
+	if key == codexQuotaUpdatedAtKey {
 		return true
 	}
-	for _, prefix := range schedulerNeutralExtraKeyPrefixes {
+	for _, prefix := range codexQuotaExtraPrefixes {
 		if strings.HasPrefix(key, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+// mergeAccountExtraForUpdate protects observations when a full account edit
+// echoes stale Extra. current must come from the row locked for the update.
+// Incremental observation writes via UpdateExtra do not use this merge.
+func mergeAccountExtraForUpdate(incoming, current map[string]any) map[string]any {
+	incoming = mergeManagedCatalogExtra(incoming, current)
+	var extra map[string]any
+	for key := range incoming {
+		if isCodexQuotaExtraKey(key) {
+			if extra == nil {
+				extra = maps.Clone(incoming)
+			}
+			delete(extra, key)
+		}
+	}
+	for key, value := range current {
+		if isCodexQuotaExtraKey(key) {
+			if extra == nil {
+				extra = maps.Clone(incoming)
+				if extra == nil {
+					extra = make(map[string]any, 1)
+				}
+			}
+			extra[key] = value
+		}
+	}
+	if extra != nil {
+		return extra
+	}
+	return incoming
 }
 
 func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (string, []any, bool, error) {
@@ -3304,22 +3404,34 @@ func (r *accountRepository) IncrementQuotaUsed(ctx context.Context, id int64, am
 	return nil
 }
 
-// ResetQuotaUsed 重置账号所有维度的配额用量为 0
-// 保留固定重置模式的配置字段（quota_daily_reset_mode 等），仅清零用量和窗口起始时间
-func (r *accountRepository) ResetQuotaUsed(ctx context.Context, id int64) error {
-	_, err := r.sql.ExecContext(ctx,
+// ResetQuotaUsedAndClearRateLimitCooldown 重置账号所有维度的配额用量为 0，并在同一条语句内
+// 清除账号级限流冷却，使显式重置后账号可立即重新参与调度。
+// 保留固定重置模式的配置字段（quota_daily_reset_mode 等），仅清零用量和窗口起始时间；
+// 保留过载（overload_until）与临时不可调度（temp_unschedulable_*）等其他调度阻塞状态。
+// 账号不存在（软删除或 id 缺失）时返回 ErrAccountNotFound，且不写入 scheduler_outbox。
+func (r *accountRepository) ResetQuotaUsedAndClearRateLimitCooldown(ctx context.Context, id int64) error {
+	result, err := r.sql.ExecContext(ctx,
 		`UPDATE accounts SET extra = (
 			COALESCE(extra, '{}'::jsonb)
 			|| '{"quota_used": 0, "quota_daily_used": 0, "quota_weekly_used": 0}'::jsonb
-		) - 'quota_daily_start' - 'quota_weekly_start' - 'quota_daily_reset_at' - 'quota_weekly_reset_at', updated_at = NOW()
+		) - 'quota_daily_start' - 'quota_weekly_start' - 'quota_daily_reset_at' - 'quota_weekly_reset_at',
+		rate_limited_at = NULL, rate_limit_reset_at = NULL, updated_at = NOW()
 		WHERE id = $1 AND deleted_at IS NULL`,
 		id)
 	if err != nil {
 		return err
 	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrAccountNotFound
+	}
 	// 重置配额后触发调度快照刷新，使账号重新参与调度
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue quota reset failed: account=%d err=%v", id, err)
 	}
+	r.syncSchedulerAccountSnapshot(ctx, id)
 	return nil
 }

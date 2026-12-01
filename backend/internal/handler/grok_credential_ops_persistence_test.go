@@ -26,9 +26,10 @@ type grokCredentialOpsRoute struct {
 // grokCredentialOpsTransport is sealed: it records only the successful
 // substitute account's inference request and has no network fallback.
 type grokCredentialOpsTransport struct {
-	t     *testing.T
-	route grokCredentialOpsRoute
-	calls []int64
+	t                   *testing.T
+	route               grokCredentialOpsRoute
+	calls               []int64
+	responseContentType string
 }
 
 func (u *grokCredentialOpsTransport) Do(req *http.Request, proxy string, id int64, _ int) (*http.Response, error) {
@@ -43,9 +44,13 @@ func (u *grokCredentialOpsTransport) Do(req *http.Request, proxy string, id int6
 	require.NoError(u.t, req.Body.Close())
 	require.Equal(u.t, "grok-4.5", gjson.GetBytes(body, "model").String())
 	require.Equal(u.t, "hello", gjson.GetBytes(body, u.route.inputField).String())
+	contentType := u.responseContentType
+	if contentType == "" {
+		contentType = "application/json"
+	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": {"application/json"}},
+		Header:     http.Header{"Content-Type": {contentType}},
 		Body:       io.NopCloser(strings.NewReader(u.route.response)),
 	}, nil
 }
@@ -55,18 +60,26 @@ func (u *grokCredentialOpsTransport) DoWithTLS(req *http.Request, proxy string, 
 }
 
 func TestGrokResponsesCredentialAttemptsReachOpsRepository(t *testing.T) {
-	testGrokCredentialAttemptsReachOpsRepository(t, grokCredentialOpsRoute{
+	testGrokCredentialAttemptsReachOpsRepository(t, grokResponsesCredentialOpsRoute())
+}
+
+func grokResponsesCredentialOpsRoute() grokCredentialOpsRoute {
+	return grokCredentialOpsRoute{
 		path:       "/v1/responses",
 		request:    `{"model":"grok-4.5","input":"hello"}`,
 		response:   `{"id":"resp_ops_recovered","object":"response","model":"grok-4.5","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}`,
 		responseID: "resp_ops_recovered",
 		inputField: "input",
 		handle:     (*OpenAIGatewayHandler).Responses,
-	})
+	}
 }
 
 func TestGrokRawChatCredentialAttemptsReachOpsRepository(t *testing.T) {
-	testGrokCredentialAttemptsReachOpsRepository(t, grokCredentialOpsRoute{
+	testGrokCredentialAttemptsReachOpsRepository(t, grokRawChatCredentialOpsRoute())
+}
+
+func grokRawChatCredentialOpsRoute() grokCredentialOpsRoute {
+	return grokCredentialOpsRoute{
 		path: "/v1/chat/completions",
 		// A non-null stop field selects the raw path, not the Responses bridge.
 		request:    `{"model":"grok-4.5","stop":["end"],"messages":[{"role":"user","content":"hello"}]}`,
@@ -74,7 +87,14 @@ func TestGrokRawChatCredentialAttemptsReachOpsRepository(t *testing.T) {
 		responseID: "chat_ops_recovered",
 		inputField: "messages.0.content",
 		handle:     (*OpenAIGatewayHandler).ChatCompletions,
-	})
+	}
+}
+
+func grokCredentialOpsFixtureCredentials() map[string]any {
+	return map[string]any{
+		"access_token": "fixture-ops-access", "refresh_token": "fixture-ops-refresh",
+		"expires_at": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "base_url": "https://credential-ops.invalid",
+	}
 }
 
 func testGrokCredentialAttemptsReachOpsRepository(t *testing.T, route grokCredentialOpsRoute) {
@@ -112,10 +132,7 @@ func testGrokCredentialAttemptsReachOpsRepository(t *testing.T, route grokCreden
 				})
 			}
 			if tc.status == http.StatusOK {
-				repo.accounts[1].Credentials = map[string]any{
-					"access_token": "fixture-ops-access", "refresh_token": "fixture-ops-refresh",
-					"expires_at": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "base_url": "https://credential-ops.invalid",
-				}
+				repo.accounts[1].Credentials = grokCredentialOpsFixtureCredentials()
 			}
 			upstream := &grokCredentialOpsTransport{t: t, route: route}
 			usage := &streamBillingUsageLogRepo{}

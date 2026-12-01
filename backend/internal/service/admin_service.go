@@ -1969,6 +1969,10 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		}
 	}
 
+	// V06-T33 AC95：Grok 新建分组无论旧客户端传 false 还是省略，都启用共享的
+	// 图片/视频生成 gate；其他平台保留输入。只在创建时应用，不回填存量分组（9934bd25）。
+	allowImageGeneration := defaultAllowImageGenerationForPlatform(platform, input.AllowImageGeneration)
+
 	group := &Group{
 		Name:                            input.Name,
 		Description:                     input.Description,
@@ -1980,8 +1984,8 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		DailyLimitUSD:                   dailyLimit,
 		WeeklyLimitUSD:                  weeklyLimit,
 		MonthlyLimitUSD:                 monthlyLimit,
-		AllowImageGeneration:            input.AllowImageGeneration,
-		ImageCountBilling:               imageCountBillingAllowed(platform, input.AllowImageGeneration) && input.ImageCountBilling,
+		AllowImageGeneration:            allowImageGeneration,
+		ImageCountBilling:               imageCountBillingAllowed(platform, allowImageGeneration) && input.ImageCountBilling,
 		ImageRateIndependent:            input.ImageRateIndependent,
 		ImageRateMultiplier:             imageRateMultiplier,
 		ImagePrice1K:                    imagePrice1K,
@@ -3403,7 +3407,7 @@ func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Ac
 	if err := s.accountRepo.ClearAntigravityQuotaScopes(ctx, id); err != nil {
 		return nil, err
 	}
-	if err := s.accountRepo.ClearModelRateLimits(ctx, id); err != nil {
+	if err := clearAccountModelRateLimits(ctx, s.accountRepo, id); err != nil {
 		return nil, err
 	}
 	if err := s.accountRepo.ClearTempUnschedulable(ctx, id); err != nil {
@@ -4181,7 +4185,7 @@ func (e *MixedChannelError) Error() string {
 }
 
 func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) error {
-	return s.accountRepo.ResetQuotaUsed(ctx, id)
+	return s.accountRepo.ResetQuotaUsedAndClearRateLimitCooldown(ctx, id)
 }
 
 // EnsureOpenAIPrivacy 检查 OpenAI OAuth 账号是否已设置 privacy_mode，

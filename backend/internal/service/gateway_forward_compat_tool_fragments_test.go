@@ -144,6 +144,7 @@ func assertAnthropicCompatToolFragmentStream(t *testing.T, wire string, chat boo
 					announced++
 					require.Equal(t, callID, id)
 					require.Equal(t, toolName, call.Get("function.name").String())
+					require.Empty(t, call.Get("function.arguments").String(), "the initial empty Anthropic input must not prefix the JSON fragments")
 				} else {
 					require.Equal(t, 1, announced)
 					require.False(t, call.Get("function.name").Exists())
@@ -159,6 +160,7 @@ func assertAnthropicCompatToolFragmentStream(t *testing.T, wire string, chat boo
 			require.NotEmpty(t, itemID)
 			require.Equal(t, callID, event.Get("item.call_id").String())
 			require.Equal(t, toolName, event.Get("item.name").String())
+			require.Empty(t, event.Get("item.arguments").String(), "the initial empty Anthropic input must not prefix the JSON fragments")
 		case "response.function_call_arguments.delta", "response.function_call_arguments.done":
 			require.Equal(t, 1, announced)
 			require.True(t, event.Get("output_index").Exists())

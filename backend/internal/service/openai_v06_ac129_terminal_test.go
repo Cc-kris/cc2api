@@ -69,7 +69,7 @@ func testAC129StreamTerminal(t *testing.T, mode, prefix, terminal, want string, 
 	}
 	result := make(chan outcome, 1)
 	go func() {
-		account := &Account{ID: 1, Platform: PlatformOpenAI}
+		account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 		if mode == "passthrough" {
 			got, err := svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "fixture", "fixture")
 			result <- outcome{got.usage, err}

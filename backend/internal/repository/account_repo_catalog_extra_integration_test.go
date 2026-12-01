@@ -5,11 +5,15 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -87,4 +91,161 @@ func TestGrokCatalogManagedExtraSurvivesStaleAccountEdits(t *testing.T) {
 	// after ordinary writes and changes to the configured source.
 	require.Equal(t, latest, persist("2026-10-25T03:00:00Z", "older"))
 	assertManaged()
+}
+
+func TestGrokCatalogManagedExtraOrdinaryUpdateSourceCases(t *testing.T) {
+	const modelsKey = service.GrokObservedModelsExtraKey
+	const metadataKey = service.UpstreamModelMetadataExtraKey
+	const oldURL = "https://old.example.invalid/v1"
+	const newURL = "https://new.example.invalid/v1"
+	fresh := map[string]any{"models": []any{"fresh-model"}, "fetched_at": "2026-10-25T12:00:00Z"}
+	failed := map[string]any{
+		"models": []any{"fresh-model"}, "fetched_at": "2026-10-25T12:00:00Z",
+		"last_attempt": map[string]any{
+			"status": "failed", "error_code": "transport",
+			"started_at": "2026-10-25T13:00:00Z", "finished_at": "2026-10-25T13:00:01Z",
+		},
+	}
+	metadata := map[string]any{"models": map[string]any{"fresh-model": map[string]any{"id": "fresh-model"}}}
+	older := map[string]any{
+		modelsKey:   map[string]any{"models": []any{"old-model"}, "fetched_at": "2026-10-24T12:00:00Z"},
+		metadataKey: map[string]any{"models": map[string]any{"old-model": map[string]any{"id": "old-model"}}},
+	}
+	cases := []struct {
+		name       string
+		kind       string
+		stored     map[string]any
+		incoming   map[string]any
+		updatedURL string
+	}{
+		{name: "oauth stale form", kind: service.AccountTypeOAuth, stored: fresh, incoming: older},
+		{name: "api key omits both keys", kind: service.AccountTypeAPIKey, stored: fresh},
+		{name: "form cannot create unobserved keys", kind: service.AccountTypeOAuth, incoming: older},
+		{name: "api key retains failed attempt", kind: service.AccountTypeAPIKey, stored: failed, incoming: older},
+		{name: "changed source retains observation", kind: service.AccountTypeOAuth, stored: fresh, incoming: map[string]any{modelsKey: nil}, updatedURL: newURL},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			tx := testEntTx(t)
+			repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+			credentials := map[string]any{"base_url": oldURL}
+			if tc.kind == service.AccountTypeAPIKey {
+				credentials["api_key"] = "synthetic-key"
+			} else {
+				credentials["access_token"] = "synthetic-token"
+			}
+			storedExtra := map[string]any{"unrelated": "keep"}
+			if tc.stored != nil {
+				storedExtra[modelsKey], storedExtra[metadataKey] = tc.stored, metadata
+			}
+			account := mustCreateAccount(t, tx.Client(), &service.Account{
+				Name: "grok-source-case", Platform: service.PlatformGrok, Type: tc.kind,
+				Credentials: credentials, Extra: storedExtra,
+			})
+			account.Name = "renamed"
+			account.Extra = map[string]any{"unrelated": "keep", "note": "from-form"}
+			for key, value := range tc.incoming {
+				account.Extra[key] = value
+			}
+			wantURL := oldURL
+			if tc.updatedURL != "" {
+				wantURL = tc.updatedURL
+				account.Credentials["base_url"] = tc.updatedURL
+			}
+			require.NoError(t, repo.Update(ctx, account))
+			actual, err := repo.GetByID(ctx, account.ID)
+			require.NoError(t, err)
+			require.Equal(t, "renamed", actual.Name)
+			require.Equal(t, "from-form", actual.Extra["note"])
+			require.Equal(t, "keep", actual.Extra["unrelated"])
+			require.Equal(t, wantURL, actual.GetCredential("base_url"))
+			if tc.stored == nil {
+				require.NotContains(t, actual.Extra, modelsKey)
+				require.NotContains(t, actual.Extra, metadataKey)
+				return
+			}
+			require.Equal(t, tc.stored, actual.Extra[modelsKey])
+			require.Equal(t, metadata, actual.Extra[metadataKey])
+		})
+	}
+}
+
+func TestGrokCatalogConcurrentAccountEditKeepsCommittedProbeData(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	account := mustCreateGrokCatalogAccount(t, client, "grok-catalog-concurrent-edit")
+	t.Cleanup(func() {
+		cleanup := context.Background()
+		_, err := integrationDB.ExecContext(cleanup, `DELETE FROM scheduler_outbox WHERE account_id = $1`, account.ID)
+		require.NoError(t, err)
+		require.NoError(t, client.Account.DeleteOneID(account.ID).Exec(cleanup))
+	})
+
+	stale, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	stale.Credentials["base_url"] = "https://fixture-new.example.invalid/v1"
+	stale.Extra["note"] = "from-form"
+	stale.Extra[service.GrokObservedModelsExtraKey] = map[string]any{"models": []string{"old-model"}}
+	stale.Extra[service.UpstreamModelMetadataExtraKey] = nil
+
+	const freshModels = `{"models":["fresh-model"],"fetched_at":"2026-10-25T12:00:00Z","last_attempt":{"status":"failed","error_code":"transport"}}`
+	const freshMetadata = `{"models":{"fresh-model":{"id":"fresh-model"}}}`
+	probe, err := client.Tx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = probe.Rollback() }()
+	probeClient := probe.Client()
+	probeCtx := dbent.NewTxContext(ctx, probe)
+	idRows, err := probeClient.QueryContext(ctx, `SELECT pg_backend_pid()`)
+	require.NoError(t, err)
+	defer func() { _ = idRows.Close() }()
+	var probePID int
+	require.True(t, idRows.Next())
+	require.NoError(t, idRows.Scan(&probePID))
+	require.NoError(t, idRows.Close())
+	applied, err := repo.CompareAndSwapGrokObservedModels(probeCtx, account.ID, nil, json.RawMessage(freshModels))
+	require.NoError(t, err)
+	require.True(t, applied)
+	_, err = probeClient.ExecContext(ctx, `UPDATE accounts SET extra = jsonb_set(extra, '{upstream_model_metadata}', $2::jsonb) WHERE id = $1`, account.ID, freshMetadata)
+	require.NoError(t, err)
+	observedAt := time.Now().UTC()
+	applied, err = repo.RecordGrokQuotaProbeObservation(probeCtx, account.ID, service.GrokQuotaProbeObservation{
+		StartedAt: observedAt,
+		Billing: &xai.BillingSummary{StatusCode: http.StatusOK, WeeklyStatusCode: http.StatusOK,
+			Source: "billing_probe", UpdatedAt: observedAt.Format(time.RFC3339Nano)},
+	})
+	require.NoError(t, err)
+	require.True(t, applied)
+
+	editDone := make(chan error, 1)
+	go func() { editDone <- repo.Update(ctx, stale) }()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var waiting bool
+		err := integrationDB.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))
+		)`, probePID).Scan(&waiting)
+		require.NoError(c, err)
+		require.True(c, waiting)
+	}, 4*time.Second, 20*time.Millisecond)
+	require.NoError(t, probe.Commit())
+	select {
+	case err := <-editDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	committed, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, "from-form", committed.Extra["note"])
+	require.Equal(t, "keep", committed.Extra["unrelated"])
+	require.Equal(t, "https://fixture-new.example.invalid/v1", committed.GetCredential("base_url"))
+	require.Contains(t, committed.Extra, service.GrokBillingSnapshotExtraKey)
+	for key, expected := range map[string]string{service.GrokObservedModelsExtraKey: freshModels, service.UpstreamModelMetadataExtraKey: freshMetadata} {
+		actual, err := json.Marshal(committed.Extra[key])
+		require.NoError(t, err)
+		require.JSONEq(t, expected, string(actual), key)
+	}
 }

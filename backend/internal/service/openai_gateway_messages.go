@@ -73,6 +73,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if account.GetOpenAIAPIProtocol() == OpenAIAPIProtocolAnthropic {
 			return s.forwardAnthropicViaNativeMessages(ctx, c, account, body, defaultMappedModel)
 		}
+		// A key configured for a native Responses endpoint must not be sent to
+		// the implicit vendor Chat host. Require an explicit Chat destination.
+		if account.UsesNativeResponsesForDomesticProvider() &&
+			!hasProtocolBaseURL(account.Credentials, OpenAIAPIProtocolChat) &&
+			strings.TrimSpace(account.GetCredential("base_url")) == "" {
+			return nil, errors.New("DeepSeek Messages requires a configured Chat endpoint for a native Responses account")
+		}
 		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
 	// Generic API-key accounts configured for Chat-only (or detected as
@@ -334,7 +341,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	var upstreamReq *http.Request
 	if account.Platform == PlatformGrok {
-		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg)
+		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg, s.settingService)
 		SetActualOpenAIUpstreamEndpoint(c, grokChatResponsesEndpoint)
 	} else {
 		// Messages 桥保持 CCAI 现状：不发 originator，也不经 Codex 身份收口（V02-T15）。
@@ -382,7 +389,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	for {
 		if recoveredEncryptedContent {
 			upstreamCtxRetry, releaseRetry := detachUpstreamContext(ctx)
-			upstreamReq, err = buildGrokResponsesRequest(upstreamCtxRetry, c, account, responsesBody, token, grokCacheIdentity, s.cfg)
+			upstreamReq, err = newGrokResponsesRequest(upstreamCtxRetry, c, account, responsesBody, token, grokCacheIdentity, upstreamReq.URL.String())
 			releaseRetry()
 			if err != nil {
 				return nil, fmt.Errorf("build grok retry request: %w", err)
@@ -446,7 +453,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		if account.Platform == PlatformGrok {
-			s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
 			// Request-shape errors are terminal for this Messages attempt. A
 			// decryption rejection has already had its sole local recovery above.
 			if !isGrokEncryptedContentRecoveryStatus(resp.StatusCode) && s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, respBody) {
@@ -509,7 +516,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		return s.handleAnthropicErrorResponse(resp, c, account)
 	}
 	if account.Platform == PlatformGrok {
-		s.updateGrokUsageFromResponse(ctx, account, resp.Header, resp.StatusCode)
+		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
+		// /v1/messages reaches Grok through the Responses upstream, so the
+		// native search surcharge must be counted here too. Reuse the shared
+		// counter built from the converted Responses request.
+		searchCounter := newGrokSearchCounter(responsesBody)
+		c.Set(grokSearchCounterKey, searchCounter)
+		defer c.Set(grokSearchCounterKey, nil)
 	}
 
 	if account.Type == AccountTypeOAuth && promptCacheKey != "" {
@@ -852,10 +865,18 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		return s.handleAnthropicErrorResponse(resp, c, account)
 	}
+	var result *OpenAIForwardResult
 	if chatReq.Stream {
-		return s.handleAnthropicFromRawChatCompletionsStream(resp, c, originalModel, billingModel, upstreamModel, startTime)
+		result, err = s.handleAnthropicFromRawChatCompletionsStream(resp, c, originalModel, billingModel, upstreamModel, startTime)
+	} else {
+		result, err = s.handleAnthropicFromRawChatCompletionsJSON(resp, c, originalModel, billingModel, upstreamModel, startTime)
 	}
-	return s.handleAnthropicFromRawChatCompletionsJSON(resp, c, originalModel, billingModel, upstreamModel, startTime)
+	if result != nil {
+		if effort := normalizeOpenAIReasoningEffort(chatReq.ReasoningEffort); effort != "" {
+			result.ReasoningEffort = &effort
+		}
+	}
+	return result, err
 }
 
 func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsJSON(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
@@ -1096,7 +1117,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	requestID := resp.Header.Get("x-request-id")
 	account := firstOpenAIResponseAccount(accounts)
 
-	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, "openai messages buffered", requestID, func(payload []byte) error {
+	terminal, usage, acc, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID, func(payload []byte) error {
 		if err := writeOpenAIResponseFailedRule(c, account, false, requestID, payload, writeAnthropicError); err != nil {
 			return err
 		}
@@ -1137,17 +1158,22 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	c.JSON(http.StatusOK, anthropicResp)
 
-	return &OpenAIForwardResult{
+	result := &OpenAIForwardResult{
 		RequestID:                   requestID,
 		ResponseID:                  finalResponse.ID,
 		Usage:                       usage,
 		Model:                       originalModel,
 		BillingModel:                billingModel,
 		UpstreamModel:               upstreamModel,
+		UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
 		UpstreamResponseServiceTier: usage.ResponseServiceTier,
 		Stream:                      false,
 		Duration:                    time.Since(startTime),
-	}, nil
+	}
+	if counter := grokSearchCounterFromContext(c); counter != nil {
+		result.GrokNativeSearchCount = counter.count
+	}
+	return result, nil
 }
 
 func isOpenAICompatResponsesTerminalEvent(eventType string) bool {
@@ -1174,6 +1200,8 @@ func isOpenAICompatDoneSentinelLine(line string) bool {
 
 func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	resp *http.Response,
+	c *gin.Context,
+	account *Account,
 	logPrefix string,
 	requestID string,
 	onFailed func([]byte) error,
@@ -1191,10 +1219,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var timeoutCh <-chan time.Time
 	var timeoutTimer *time.Timer
 	resetTimeout := func() {
@@ -1253,6 +1278,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	defer close(done)
 
 	var parser openAICompatSSEFrameParser
+	searchCounter := grokSearchCounterFromContext(c)
 	for {
 		select {
 		case ev, ok := <-events:
@@ -1261,12 +1287,16 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
+						searchCounter.observeEvent(payload, event.Type)
 						if event.Type == "response.failed" {
 							if err := onFailed([]byte(payload)); err != nil {
 								return nil, usage, acc, err
 							}
 						}
 						acc.ProcessEvent(&event)
+						// V06-T16：缓冲聚合读取也按事件顺序观测上游响应模型，
+						// 终止帧无 model 时保留首个声明（与原生 Responses 一致）。
+						observeOpenAIResponseModel(c, []byte(payload), event.Type)
 						if isOpenAICompatResponsesTerminalEvent(event.Type) && event.Response != nil {
 							if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
 								usage = copyOpenAIUsageFromResponsesUsage(terminalUsage)
@@ -1307,12 +1337,16 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				continue
 			}
 
+			// The decoded compatibility response omits fields such as execution.
+			searchCounter.observeEvent(payload, event.Type)
 			if event.Type == "response.failed" {
 				if err := onFailed([]byte(payload)); err != nil {
 					return nil, usage, acc, err
 				}
 			}
 			acc.ProcessEvent(&event)
+			// V06-T16：同上，主循环逐事件观测上游响应模型。
+			observeOpenAIResponseModel(c, []byte(payload), event.Type)
 
 			if isOpenAICompatResponsesTerminalEvent(event.Type) && event.Response != nil {
 				if terminalUsage := openAICompatTerminalUsage(&event); terminalUsage != nil {
@@ -1328,6 +1362,13 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				zap.String("request_id", requestID),
 				zap.Duration("interval", streamInterval),
 			)
+			// Buffered reads write nothing to the client before the terminal, so a
+			// Grok idle here is always pre-output and fails over with a typed error.
+			if account.IsGrok() {
+				if failure := s.grokPreOutputIdleFailover(c, account, requestID, streamInterval, false); failure != nil {
+					return nil, usage, acc, failure
+				}
+			}
 			return nil, usage, acc, fmt.Errorf("stream data interval timeout")
 		}
 	}
@@ -1384,10 +1425,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
-	streamInterval := time.Duration(0)
-	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		streamInterval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-	}
+	streamInterval := s.openAICompatStreamIdleTimeout(account)
 	var intervalTicker *time.Ticker
 	if streamInterval > 0 {
 		intervalTicker = time.NewTicker(streamInterval)
@@ -1398,20 +1436,27 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		intervalCh = intervalTicker.C
 	}
 
+	searchCounter := grokSearchCounterFromContext(c)
+
 	// resultWithUsage builds the final result snapshot.
 	resultWithUsage := func() *OpenAIForwardResult {
-		return &OpenAIForwardResult{
+		out := &OpenAIForwardResult{
 			RequestID:                   requestID,
 			ResponseID:                  responseID,
 			Usage:                       usage,
 			Model:                       originalModel,
 			BillingModel:                billingModel,
 			UpstreamModel:               upstreamModel,
+			UpstreamResponseModel:       ObservedUpstreamResponseModel(c),
 			UpstreamResponseServiceTier: tierObserver.ServiceTier(),
 			Stream:                      true,
 			Duration:                    time.Since(startTime),
 			FirstTokenMs:                firstTokenMs,
 		}
+		if searchCounter != nil && searchCounter.count > 0 {
+			out.GrokNativeSearchCount = searchCounter.count
+		}
+		return out
 	}
 
 	var matchedFailure error
@@ -1434,6 +1479,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 		// 仅按兼容转换器支持的终止事件提取 usage，避免无意扩大事件语义。
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
+		// V06-T16：转换后的 Messages SSE 同样观测上游响应模型（只读审计）。
+		observeOpenAIResponseModel(c, []byte(payload), event.Type)
 		if isTerminalEvent && event.Response != nil {
 			if id := strings.TrimSpace(event.Response.ID); id != "" {
 				responseID = id
@@ -1443,6 +1490,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 		}
 		tierObserver.ObservePayload([]byte(payload), event.Type)
+		searchCounter.observeEvent(payload, event.Type)
 
 		if event.Type == "response.failed" && !clientDisconnected {
 			matchedFailure = writeOpenAICompatResponseFailedRule(c, account, requestID, []byte(payload), true, writeAnthropicError)
@@ -1707,6 +1755,12 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
+			if account.IsGrok() {
+				_ = resp.Body.Close()
+				if failure := s.grokPreOutputIdleFailover(c, account, requestID, streamInterval, clientOutputStarted); failure != nil {
+					return nil, failure
+				}
+			}
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:

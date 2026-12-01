@@ -284,6 +284,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					appendBillableUsageAttemptFromFailover(c, account, reqModel, failoverErr)
+					if c.Request.Context().Err() != nil {
+						// The client is gone, so nothing can receive a replay. Stop without switching accounts.
+						return
+					}
 					if c.Writer.Size() != writerSizeBeforeForward {
 						h.handleChatUsageFailoverExhausted(c, failoverErr, true)
 						return

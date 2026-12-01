@@ -320,7 +320,20 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 			if !wasWritten {
 				MarkResponseCommitted(c)
 			}
-			return nil, err
+			// Observed usage is billable even though the buffered response failed.
+			// Without observed tokens, return nil so no zero-usage record is created.
+			if !usage.hasObservedTokens() {
+				return nil, err
+			}
+			return &ForwardResult{
+				RequestID:       requestID,
+				Usage:           usage,
+				Model:           originalModel,
+				UpstreamModel:   mappedModel,
+				ReasoningEffort: reasoningEffort,
+				Stream:          false,
+				Duration:        time.Since(startTime),
+			}, err
 		}
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_cc buffered: read error",
@@ -477,6 +490,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 		// Chain: Anthropic event → Responses events → CC chunks
 		responsesEvents := apicompat.AnthropicEventToResponsesEvents(event, anthState)
+		wroteChunk := false
 		for _, resEvt := range responsesEvents {
 			ccChunks := apicompat.ResponsesEventToChatChunks(&resEvt, ccState)
 			for _, chunk := range ccChunks {
@@ -484,9 +498,15 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 					stream.markClientDisconnected()
 					return
 				}
+				wroteChunk = true
 			}
 		}
-		c.Writer.Flush()
+		// Flush only after a chunk was written. Flush commits the 200 header, so a
+		// usage-only event (no chunk) must leave the writer uncommitted for a pre-frame
+		// failover or JSON 502, as the Responses path does.
+		if wroteChunk {
+			c.Writer.Flush()
+		}
 	}
 
 	for {
@@ -524,10 +544,49 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		processAnthropicEvent(&event)
 	}
 
+	if stream.emptyUpstreamEOF() {
+		// Only heartbeats or nothing arrived before EOF: no [DONE] success and no billing.
+		if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream ended without events"); failover != nil {
+			return nil, failover
+		}
+		if !c.Writer.Written() {
+			commitUncommittedAnthropicCompatIdle(c, func() {
+				writeGatewayCCError(c, http.StatusBadGateway, "server_error", "Upstream stream ended without events")
+			})
+		} else {
+			// A forwarded ping already committed the 200 SSE response; end it with a Chat error frame.
+			writeAnthropicCompatCCStreamFailure(c, newAnthropicCompatEmptyStreamFailure())
+		}
+		return nil, errAnthropicCompatEmptyStream
+	}
 	if errors.Is(stream.readErr, ErrAnthropicNativeStreamIdle) {
+		if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream data interval timeout"); failover != nil {
+			return nil, failover
+		}
+		if !c.Writer.Written() && !stream.clientDisconnected {
+			// Nothing reached the client yet: commit one JSON 502 instead of an empty 200.
+			commitUncommittedAnthropicCompatIdle(c, func() {
+				writeGatewayCCError(c, http.StatusBadGateway, "server_error", "Upstream stream data interval timeout")
+			})
+			if !usage.hasObservedTokens() {
+				return nil, stream.readErr
+			}
+		} else if !stream.clientDisconnected {
+			// R73: the 200 SSE is already committed and the client is still online, so the
+			// idle must end with one protocol error frame. stream.failure() returns nil
+			// after a legitimate terminal, so no extra terminal is written then.
+			if failure := stream.failure(); failure != nil {
+				writeAnthropicCompatCCStreamFailure(c, failure)
+			}
+		}
 		return resultWithUsage(), stream.readErr
 	}
 	if failure := stream.failure(); failure != nil {
+		if failure.canRetryBeforeOutput() {
+			if failover := anthropicCompatPreFrameFailover(c, stream, &usage, "Upstream stream ended before output"); failover != nil {
+				return nil, failover
+			}
+		}
 		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 			writeAnthropicCompatCCStreamFailure(c, failure)
 		})

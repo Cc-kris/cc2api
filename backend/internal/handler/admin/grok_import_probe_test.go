@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -194,6 +195,39 @@ func TestGrokImportProbeSchedulerBoundsQueueAndDeduplicates(t *testing.T) {
 		scheduler.schedule(prober, newGrokOAuthImportAccount(id))
 		require.Equal(t, id, awaitGrokProbeSignal(t, prober.done))
 	}
+}
+
+func TestGrokImportProbeSchedulerGivesQueuedAccountAFullDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := newGrokImportProbeScheduler(defaultGrokImportProbeScheduler.concurrency, defaultGrokImportProbeScheduler.timeout)
+		prober := newGrokImportProbeStub(4)
+		prober.block = make(chan struct{})
+		start := time.Now()
+		for id := int64(1); id <= 4; id++ {
+			scheduler.schedule(prober, newGrokOAuthImportAccount(id))
+		}
+		scheduler.schedule(prober, newGrokOAuthImportAccount(4))
+
+		synctest.Wait()
+		require.Len(t, prober.started, 3)
+		require.ElementsMatch(t, []int64{1, 2, 3}, []int64{<-prober.started, <-prober.started, <-prober.started})
+		require.Equal(t, 1, snapshotGrokImportProbeScheduler(scheduler).queued)
+		require.Equal(t, int64(4), <-prober.started)
+		require.Equal(t, 25*time.Second, time.Since(start))
+
+		time.Sleep(24 * time.Second)
+		synctest.Wait()
+		require.Len(t, prober.done, 3)
+		require.ElementsMatch(t, []int64{1, 2, 3}, []int64{<-prober.done, <-prober.done, <-prober.done})
+		require.Equal(t, int64(4), <-prober.done)
+		require.Equal(t, 50*time.Second, time.Since(start))
+
+		synctest.Wait()
+		calls, maxActive, _ := prober.snapshot()
+		require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1, 4: 1}, calls)
+		require.Equal(t, 3, maxActive)
+		require.Zero(t, snapshotGrokImportProbeScheduler(scheduler).outstanding)
+	})
 }
 
 func TestGrokImportProbeSchedulerTimeoutCancelsProbe(t *testing.T) {

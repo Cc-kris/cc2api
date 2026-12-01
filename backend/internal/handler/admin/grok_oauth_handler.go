@@ -436,12 +436,34 @@ func (h *GrokOAuthHandler) createAccountFromSSOToken(ctx context.Context, req Gr
 	}
 }
 
-// grokSSOImportCredentials 合并 SSO 兑换出的凭据与导入请求携带的运营侧配置。
-// token 字段以 BuildAccountCredentials 为准（请求不可覆盖）；但 base_url 是运营侧
-// 配置且 Build 恒写官方地址，会吞掉导入时指定的自定义转发地址——与
-// RefreshAccountToken 的保留逻辑对齐，请求显式提供时以请求为准。
+// grokSSOImportCredentials combines issued credentials with allowed operator
+// settings. An explicit operator base URL takes precedence over the built-in URL.
 func grokSSOImportCredentials(built map[string]any, reqCredentials map[string]any) map[string]any {
-	credentials := service.MergeCredentials(cloneGrokSSOMap(reqCredentials), built)
+	operator := make(map[string]any)
+	for _, key := range []string{"model_mapping", "header_override_enabled", "header_override", "header_overrides", "custom_headers"} {
+		if value, ok := reqCredentials[key]; ok {
+			operator[key] = cloneGrokSSOValue(value)
+		}
+	}
+	// The local creation form also sends scheduling rules. Persist only the
+	// fields consumed by the scheduler, rather than raw rule objects.
+	if enabled, ok := reqCredentials["temp_unschedulable_enabled"].(bool); ok {
+		operator["temp_unschedulable_enabled"] = enabled
+		if enabled {
+			account := service.Account{Credentials: reqCredentials}
+			var rules []any
+			for _, rule := range account.GetTempUnschedulableRules() {
+				rules = append(rules, map[string]any{
+					"error_code": rule.ErrorCode, "keywords": rule.Keywords,
+					"duration_minutes": rule.DurationMinutes, "description": rule.Description, "scope": rule.Scope,
+				})
+			}
+			if len(rules) != 0 {
+				operator["temp_unschedulable_rules"] = rules
+			}
+		}
+	}
+	credentials := service.MergeCredentials(operator, built)
 	if reqBaseURL, ok := reqCredentials["base_url"].(string); ok && strings.TrimSpace(reqBaseURL) != "" {
 		credentials["base_url"] = strings.TrimSpace(reqBaseURL)
 	}

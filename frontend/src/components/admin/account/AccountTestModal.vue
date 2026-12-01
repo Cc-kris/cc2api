@@ -200,9 +200,11 @@
         <span class="flex items-center gap-1">
           <Icon name="chat" size="sm" :stroke-width="2" />
           {{
-            supportsImageTest
-              ? t('admin.accounts.imageTestMode')
-              : t('admin.accounts.testPrompt')
+            isGrok
+              ? t(`${mediaNS}.modeSummary`, { mode: t(`${mediaNS}.modes.${grokMode}`) })
+              : supportsImageTest
+                ? t('admin.accounts.imageTestMode')
+                : t('admin.accounts.testPrompt')
           }}
         </span>
       </div>
@@ -528,7 +530,9 @@ const handleEvent = (event: {
         addLine(t('admin.accounts.usingModel', { model: event.model }), 'text-cyan-400')
       }
       addLine(
-        supportsImageTest.value
+        mode
+          ? t(`${mediaNS}.sendingModeRequest`, { mode: t(`${mediaNS}.modes.${mode}`) })
+          : supportsImageTest.value
             ? t('admin.accounts.sendingImageRequest')
             : t('admin.accounts.sendingTestMessage'),
         'text-gray-400'
@@ -552,7 +556,7 @@ const handleEvent = (event: {
       const mime = event.mime_type
       const validGrokImage = mode === 'image' && mime && ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime)
         && boundedMediaURL(event.image_url, mime, 4 * 1024 * 1024)
-      if (event.image_url && (!mode || (validGrokImage && !generatedImages.value.length))) {
+      if (event.image_url && (!mode || validGrokImage)) {
         generatedImages.value.push({ url: event.image_url, mimeType: mime })
         addLine(t('admin.accounts.imageReceived', { count: generatedImages.value.length }), 'text-purple-300')
       }

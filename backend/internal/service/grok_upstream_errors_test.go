@@ -234,14 +234,43 @@ func TestGrokContentPolicySSEErrorDoesNotMutateOrFailover(t *testing.T) {
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
 }
 
-func TestForwardGrokResponses405FailsOverWithoutAccountCooldown(t *testing.T) {
+func TestGrokUpstreamFailoverStatusMatrix(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	for _, tc := range []struct {
+		status int
+		grok   bool
+		openAI bool
+	}{
+		{200, false, false}, {201, false, false},
+		{400, false, false}, {401, true, true}, {402, true, true}, {403, true, true},
+		{404, false, false}, {405, true, false}, {408, false, false}, {422, false, false},
+		{429, true, true}, {500, true, true}, {502, true, true}, {503, true, true},
+		{504, true, true}, {529, true, true},
+	} {
+		require.Equal(t, tc.grok, svc.shouldFailoverGrokUpstreamError(t.Context(), tc.status, nil), "Grok status %d", tc.status)
+		require.Equal(t, tc.openAI, svc.shouldFailoverUpstreamError(t.Context(), tc.status), "OpenAI status %d", tc.status)
+	}
+}
+
+func TestForwardGrokResponsesCompatibilityFailsOverWithoutAccountCooldown(t *testing.T) {
 	const model = "grok-4.5"
 	const payload = `{"model":"grok-4.5","input":"fixture"}`
-	for _, status := range []int{http.StatusMethodNotAllowed, http.StatusBadRequest} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			account := healthyGrokOAuthGatewayTestAccount(40591, "fixture-405-access")
+	for _, tc := range []struct {
+		name, body   string
+		status       int
+		wantFailover bool
+	}{
+		{"method unsupported", `{"error":{"message":"fixture endpoint error"}}`, http.StatusMethodNotAllowed, true},
+		{"decoder detail", `{"detail":"data did not match any variant of untagged enum ModelInput at input[3]"}`, http.StatusUnprocessableEntity, true},
+		{"decoder top-level message", `{"error":{"type":"invalid_request_error"},"message":"could not decode ModelInput at input.3"}`, http.StatusUnprocessableEntity, true},
+		{"decoder chat content", `{"error":"Failed to deserialize the JSON body into the target type: messages[1]: data did not match any variant of untagged enum Content"}`, http.StatusUnprocessableEntity, true},
+		{"ordinary validation", `{"error":"messages[1].content is required"}`, http.StatusUnprocessableEntity, false},
+		{"bad request", `{"detail":"could not decode ModelInput at input[3]"}`, http.StatusBadRequest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := healthyGrokOAuthGatewayTestAccount(40591, "fixture-compat-access")
 			repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{accountsByID: map[int64]*Account{account.ID: account}}}
-			upstream := &httpUpstreamRecorder{resp: grokCompactWireReply(status, `{"error":{"message":"fixture endpoint error"}}`)}
+			upstream := &httpUpstreamRecorder{resp: grokCompactWireReply(tc.status, tc.body)}
 			svc := &OpenAIGatewayService{httpUpstream: upstream, accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil)}
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
@@ -257,13 +286,13 @@ func TestForwardGrokResponses405FailsOverWithoutAccountCooldown(t *testing.T) {
 			require.Zero(t, repo.rateLimitedCalls)
 			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
 			var failover *UpstreamFailoverError
-			if status == http.StatusMethodNotAllowed {
+			if tc.wantFailover {
 				require.ErrorAs(t, err, &failover)
-				require.Equal(t, status, failover.StatusCode)
+				require.Equal(t, tc.status, failover.StatusCode)
 				require.False(t, c.Writer.Written(), "the handler must still be able to switch accounts")
-				require.False(t, svc.shouldFailoverUpstreamError(t.Context(), status), "unrelated OpenAI paths keep their current policy")
+				require.False(t, svc.shouldFailoverUpstreamError(t.Context(), tc.status), "unrelated OpenAI paths keep their current policy")
 			} else {
-				require.False(t, errors.As(err, &failover), "ordinary unrelated 400 remains terminal")
+				require.False(t, errors.As(err, &failover), "ordinary validation errors remain terminal")
 			}
 		})
 	}

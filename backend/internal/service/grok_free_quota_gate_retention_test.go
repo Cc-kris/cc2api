@@ -41,8 +41,8 @@ func TestGrokFreeQuotaGateSweepRetentionPositiveTTL(t *testing.T) {
 		now := time.Now()
 		ttl := 60 * time.Second // retention = max(20*ttl, 5m) = 20m
 		g := &grokFreeQuotaGate{entries: map[int64]grokFreeQuotaGateEntry{
-			1: {tokens: 1, known: true, checkedAt: now.Add(-6 * time.Minute)},             // older than 6m, inside 20m
-			2: {tokens: 1, known: true, checkedAt: now.Add(-20 * time.Minute)},            // equality is kept
+			1: {tokens: 1, known: true, checkedAt: now.Add(-6 * time.Minute)},              // older than 6m, inside 20m
+			2: {tokens: 1, known: true, checkedAt: now.Add(-20 * time.Minute)},             // equality is kept
 			3: {tokens: 1, known: true, checkedAt: now.Add(-20*time.Minute - time.Second)}, // past retention
 		}}
 		kept := sweepOnce(g, ttl)

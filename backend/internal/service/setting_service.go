@@ -3149,6 +3149,7 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyOpenAICodexVersionAutoSyncEnabled:         "true",
 		SettingKeyGrokDefaultTextModel:                      defaultGrokMappingTextModel,
 		SettingKeyGrokCrossClientModelMapEnabled:            "false",
+		SettingKeyGrokDefaultBaseURLMode:                    GrokDefaultBaseURLModeCLI,
 		SettingKeyEnableClaudeOAuthSystemPromptInjection:    "true",
 		SettingKeyClaudeOAuthSystemPrompt:                   "",
 		SettingKeyClaudeOAuthSystemPromptBlocks:             "",

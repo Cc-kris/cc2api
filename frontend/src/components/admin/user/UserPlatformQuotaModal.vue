@@ -47,7 +47,7 @@
                   />
                   <button
                     type="button"
-                    class="text-xs text-gray-400 hover:text-amber-500 disabled:cursor-not-allowed disabled:opacity-70"
+                    class="text-xs text-gray-700 enabled:hover:text-amber-700 disabled:cursor-not-allowed disabled:text-gray-500 dark:text-gray-200 dark:enabled:hover:text-amber-300 dark:disabled:text-gray-400"
                     :disabled="!!resetting[`${row.platform}.daily`] || !savedConfigured.has(row.platform)"
                     :title="t(savedConfigured.has(row.platform) ? 'admin.users.platformQuota.reset.button' : 'admin.users.platformQuota.reset.unavailable')"
                     @click="onReset(row.platform, 'daily')"
@@ -66,7 +66,7 @@
                   />
                   <button
                     type="button"
-                    class="text-xs text-gray-400 hover:text-amber-500 disabled:cursor-not-allowed disabled:opacity-70"
+                    class="text-xs text-gray-700 enabled:hover:text-amber-700 disabled:cursor-not-allowed disabled:text-gray-500 dark:text-gray-200 dark:enabled:hover:text-amber-300 dark:disabled:text-gray-400"
                     :disabled="!!resetting[`${row.platform}.weekly`] || !savedConfigured.has(row.platform)"
                     :title="t(savedConfigured.has(row.platform) ? 'admin.users.platformQuota.reset.button' : 'admin.users.platformQuota.reset.unavailable')"
                     @click="onReset(row.platform, 'weekly')"
@@ -85,7 +85,7 @@
                   />
                   <button
                     type="button"
-                    class="text-xs text-gray-400 hover:text-amber-500 disabled:cursor-not-allowed disabled:opacity-70"
+                    class="text-xs text-gray-700 enabled:hover:text-amber-700 disabled:cursor-not-allowed disabled:text-gray-500 dark:text-gray-200 dark:enabled:hover:text-amber-300 dark:disabled:text-gray-400"
                     :disabled="!!resetting[`${row.platform}.monthly`] || !savedConfigured.has(row.platform)"
                     :title="t(savedConfigured.has(row.platform) ? 'admin.users.platformQuota.reset.button' : 'admin.users.platformQuota.reset.unavailable')"
                     @click="onReset(row.platform, 'monthly')"

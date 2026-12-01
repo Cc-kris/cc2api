@@ -49,7 +49,8 @@ func TestHandleGrokModelFreeQuotaWritesOnlyModelCooldown(t *testing.T) {
 	require.Equal(t, 1, repo.calls)
 	require.Equal(t, account.ID, repo.id)
 	require.Equal(t, "grok-4.5", repo.model)
-	require.WithinDuration(t, started.Add(2*time.Minute), repo.until, time.Second)
+	// AC78: a Retry-After below the 20m legal floor falls back to the 2h default.
+	require.WithinDuration(t, started.Add(2*time.Hour), repo.until, time.Second)
 	require.Nil(t, account.RateLimitResetAt)
 	require.Nil(t, account.Extra)
 

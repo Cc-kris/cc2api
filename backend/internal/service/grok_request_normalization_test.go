@@ -2,7 +2,11 @@ package service
 
 import (
 	"bytes"
+	"encoding/base64"
+	"fmt"
 	"mime/multipart"
+	"net/textproto"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -89,4 +93,130 @@ func TestGrokT27ResponsesInputNullNormalization(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, unchanged, string(out))
 	}
+}
+
+// TestGrokAc63ResponsesNullsSkipOnlyCompaction pins the compaction half of the
+// AC63 input rule: siblings keep losing nulls while a compaction item is
+// forwarded byte-for-byte, and a blank aspect_ratio is still derived from size.
+func TestGrokAc63ResponsesNullsSkipOnlyCompaction(t *testing.T) {
+	const compact = `{"type":"compaction","encrypted_content":"opaque","optional":null}`
+	body := []byte(`{"input":[{"type":"reasoning","content":null,"_note":"sibling-null"},` + compact + `]}`)
+	out, err := sanitizeGrokInputNulls(body)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"input":[{"type":"reasoning","_note":"sibling-null"},`+compact+`]}`, string(out))
+
+	geometry, _, err := sanitizeGrokMediaForwardBody(
+		GrokMediaEndpointImagesGenerations,
+		[]byte(`{"size":"1024x1024","aspect_ratio":"   "}`),
+		"application/json",
+	)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"resolution":"1k","aspect_ratio":"1:1"}`, string(geometry))
+}
+
+// grokAc63ForwardMultipart runs an images/edits multipart body through the same
+// prepare → canonicalize → geometry chain the media forward path uses.
+func grokAc63ForwardMultipart(t *testing.T, endpoint GrokMediaEndpoint, fields [][2]string, imageField string) string {
+	t.Helper()
+	const fixture = "\x89PNG-fixture"
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for _, field := range fields {
+		require.NoError(t, writer.WriteField(field[0], field[1]))
+	}
+	if imageField != "" {
+		header := make(textproto.MIMEHeader)
+		header.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename="source.png"`, imageField))
+		header.Set("Content-Type", "image/png")
+		part, err := writer.CreatePart(header)
+		require.NoError(t, err)
+		_, err = part.Write([]byte(fixture))
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	contentType := writer.FormDataContentType()
+
+	body, outType, err := prepareGrokMediaForwardBody(endpoint, buf.Bytes(), contentType)
+	require.NoError(t, err)
+	body, outType, err = normalizeGrokMediaForwardBody(endpoint, body, outType)
+	require.NoError(t, err)
+	body, outType, err = sanitizeGrokMediaForwardBody(endpoint, body, outType)
+	require.NoError(t, err)
+	require.Equal(t, "application/json", outType)
+
+	// The upload must survive as a real data URL carrying exactly the fixture.
+	imageURL := gjson.Get(string(body), "image.url").String()
+	require.True(t, strings.HasPrefix(imageURL, "data:image/png;base64,"), imageURL)
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(imageURL, "data:image/png;base64,"))
+	require.NoError(t, err)
+	require.Equal(t, fixture, string(decoded))
+	return string(body)
+}
+
+// TestGrokAc63ImagineMultipartGeometry drives AC63's multipart scenario through
+// the forward chain: size must become explicit upstream geometry, and a blank
+// aspect_ratio must behave exactly like an absent one.
+func TestGrokAc63ImagineMultipartGeometry(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		fields   [][2]string
+		wantSize string
+	}{
+		{
+			name: "multipart size becomes geometry",
+			fields: [][2]string{
+				{"model", "grok-imagine"},
+				{"prompt", "edit"},
+				{"size", "2048x1152"},
+			},
+			wantSize: `{"aspect_ratio":"16:9","resolution":"2k"}`,
+		},
+		{
+			name: "multipart explicit aspect stays",
+			fields: [][2]string{
+				{"model", "grok-imagine"},
+				{"prompt", "edit"},
+				{"size", "2048x1152"},
+				{"aspect_ratio", "1:1"},
+			},
+			wantSize: `{"aspect_ratio":"1:1","resolution":"2k"}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out := grokAc63ForwardMultipart(t, GrokMediaEndpointImagesEdits, tt.fields, "image")
+			require.Equal(t, "grok-imagine-image-quality", gjson.Get(out, "model").String())
+			require.Equal(t, "edit", gjson.Get(out, "prompt").String())
+			require.False(t, gjson.Get(out, "size").Exists(), "size must not reach upstream: %s", out)
+
+			// Geometry fields on their own, so the assertion stays focused.
+			geometry := map[string]string{}
+			gjson.Parse(out).ForEach(func(key, value gjson.Result) bool {
+				switch key.String() {
+				case "resolution", "aspect_ratio":
+					geometry[key.String()] = value.String()
+				}
+				return true
+			})
+			want := map[string]string{}
+			gjson.Parse(tt.wantSize).ForEach(func(key, value gjson.Result) bool {
+				want[key.String()] = value.String()
+				return true
+			})
+			require.Equal(t, want, geometry)
+
+			// Re-running geometry over its own output is a no-op.
+			again, err := applyGrokImagineImageGeometry([]byte(out))
+			require.NoError(t, err)
+			require.JSONEq(t, out, string(again))
+		})
+	}
+
+	// JSON and multipart equivalents of the same request must agree upstream.
+	jsonOut, _, err := sanitizeGrokMediaForwardBody(
+		GrokMediaEndpointImagesGenerations,
+		[]byte(`{"size":"2048x1152","aspect_ratio":"   "}`),
+		"application/json",
+	)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"resolution":"2k","aspect_ratio":"16:9"}`, string(jsonOut))
 }

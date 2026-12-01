@@ -138,15 +138,17 @@ func TestOpsCaptureWriterPool_ResetOnRelease(t *testing.T) {
 
 	writer := acquireOpsCaptureWriter(c.Writer)
 	require.NotNil(t, writer)
-	_, err := writer.buf.WriteString("temp-error-body")
+	writer.WriteHeader(http.StatusBadRequest)
+	_, err := writer.WriteString("temp-error-body")
 	require.NoError(t, err)
+	require.Equal(t, "temp-error-body", string(writer.capturedBytes()))
 
 	releaseOpsCaptureWriter(writer)
 
 	reused := acquireOpsCaptureWriter(c.Writer)
 	defer releaseOpsCaptureWriter(reused)
 
-	require.Zero(t, reused.buf.Len(), "writer should be reset before reuse")
+	require.Empty(t, reused.capturedBytes(), "writer should be reset before reuse")
 }
 
 func TestOpsErrorLoggerMiddleware_DoesNotBreakOuterMiddlewares(t *testing.T) {
@@ -946,6 +948,46 @@ func TestOpsErrorLoggerMiddleware_UpstreamInBandFailureStillSingleRow(t *testing
 	require.True(t, job.entry.Stream)
 	require.NotNil(t, job.entry.UpstreamStatusCode)
 	require.Equal(t, http.StatusTooManyRequests, *job.entry.UpstreamStatusCode)
+}
+
+func TestOpsErrorLoggerMiddleware_WebSocketRecordsOneFailurePerTurn(t *testing.T) {
+	setupGeminiOpsErrorLogTestQueue(t)
+	gin.SetMode(gin.TestMode)
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
+	router.GET("/v1/responses", func(c *gin.Context) {
+		setOpsRequestContext(c, "gpt-5.1", true)
+
+		service.BeginOpsStreamTurn(c, 1)
+		service.SetOpsUpstreamError(c, http.StatusBadGateway, "first upstream", "")
+		service.MarkOpsStreamFailure(c, "server_error", "UPSTREAM", "first turn", http.StatusBadGateway)
+		service.MarkOpsStreamFailure(c, "server_error", "UPSTREAM", "duplicate first turn", http.StatusBadGateway)
+
+		service.BeginOpsStreamTurn(c, 2)
+		service.SetOpsUpstreamError(c, http.StatusTooManyRequests, "second upstream", "")
+		service.MarkOpsStreamFailure(c, "rate_limit_error", "CAPACITY", "second turn", http.StatusTooManyRequests)
+		c.Status(http.StatusOK)
+	})
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/responses", nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, int64(2), OpsErrorLogQueueLength())
+
+	first := <-opsErrorLogQueue
+	second := <-opsErrorLogQueue
+	require.Equal(t, "first turn", first.entry.ErrorMessage)
+	require.Equal(t, http.StatusBadGateway, first.entry.StatusCode)
+	require.NotNil(t, first.entry.UpstreamStatusCode)
+	require.Equal(t, http.StatusBadGateway, *first.entry.UpstreamStatusCode)
+	require.Equal(t, "first upstream", *first.entry.UpstreamErrorMessage)
+	require.Equal(t, "second turn", second.entry.ErrorMessage)
+	require.Equal(t, http.StatusTooManyRequests, second.entry.StatusCode)
+	require.NotNil(t, second.entry.UpstreamStatusCode)
+	require.Equal(t, http.StatusTooManyRequests, *second.entry.UpstreamStatusCode)
+	require.Equal(t, "second upstream", *second.entry.UpstreamErrorMessage)
 }
 
 func TestOpsErrorLoggerMiddleware_GrokWSCredentialTerminalAndRecovered(t *testing.T) {

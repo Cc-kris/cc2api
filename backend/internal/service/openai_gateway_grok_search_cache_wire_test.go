@@ -15,17 +15,25 @@ import (
 )
 
 // Check the converted tool declarations on the actual Grok egress. Explicit
-// none must survive conversion and must not turn a client search function into
-// a native search tool; the cache route may still add passive declarations.
+// none preserves the declared tools without cache routing augmentation.
 func TestGrokSearchCacheFunctionConversionAcrossIngress(t *testing.T) {
 	const model = "grok-4.5"
 	for _, ingress := range []string{"responses", "chat/completions", "messages", "ws"} {
-		for _, choice := range []string{"auto", "none"} {
-			t.Run(ingress+"/"+choice, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, choice, tier string
+			withClientSearch   bool
+			wantToolCount      int
+		}{
+			{"auto", "auto", "free", true, 3},
+			{"none", "none", "free", true, 2},
+			{"none_custom_function", "none", "free", false, 1},
+			{"none_custom_function_paid", "none", "supergrok", false, 1},
+		} {
+			t.Run(ingress+"/"+tc.name, func(t *testing.T) {
 				upstream := &httpUpstreamRecorder{resp: grokChatBridgeCompletedResponse("resp_search_cache", 5)}
 				_, c, svc, seed := setupGrokCompactWire(t, upstream)
 				account := grokChatBridgeTestAccount(seed.ID)
-				account.Credentials["subscription_tier"] = "free"
+				account.Credentials["subscription_tier"] = tc.tier
 				repo := &grokQuotaAccountRepo{mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
 					accountsByID: map[int64]*Account{account.ID: account},
 				}}
@@ -35,9 +43,16 @@ func TestGrokSearchCacheFunctionConversionAcrossIngress(t *testing.T) {
 				ctx := c.Request.Context()
 
 				var err error
+				var searchTools string
 				switch ingress {
 				case "responses", "ws":
-					body := []byte(fmt.Sprintf(`{"model":"grok-4.5","input":"hello","stream":true,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}},{"type":"function","name":"web_search","parameters":{"type":"object"}},{"type":"web_search"}],"tool_choice":%q}`, choice))
+					if tc.withClientSearch {
+						searchTools = `,{"type":"function","name":"web_search","parameters":{"type":"object"}}`
+						if tc.choice == "auto" {
+							searchTools += `,{"type":"web_search"}`
+						}
+					}
+					body := []byte(fmt.Sprintf(`{"model":"grok-4.5","input":"hello","stream":true,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}%s],"tool_choice":%q}`, searchTools, tc.choice))
 					if ingress == "responses" {
 						_, err = svc.forwardGrokResponses(ctx, c, account, body, model, true, time.Now())
 					} else {
@@ -48,10 +63,16 @@ func TestGrokSearchCacheFunctionConversionAcrossIngress(t *testing.T) {
 						_, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "fixture-token", body, len(body), model, "", "", "", identity, 1, func([]byte) error { return nil })
 					}
 				case "chat/completions":
-					body := []byte(fmt.Sprintf(`{"model":"grok-4.5","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}},{"type":"function","function":{"name":"web_search","parameters":{"type":"object"}}}],"tool_choice":%q}`, choice))
+					if tc.withClientSearch {
+						searchTools = `,{"type":"function","function":{"name":"web_search","parameters":{"type":"object"}}}`
+					}
+					body := []byte(fmt.Sprintf(`{"model":"grok-4.5","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}%s],"tool_choice":%q}`, searchTools, tc.choice))
 					_, err = svc.ForwardAsChatCompletions(ctx, c, account, body, "", "")
 				case "messages":
-					body := []byte(fmt.Sprintf(`{"model":"grok-4.5","max_tokens":64,"messages":[{"role":"user","content":"hello"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}},{"name":"web_search","input_schema":{"type":"object"}}],"tool_choice":{"type":%q}}`, choice))
+					if tc.withClientSearch {
+						searchTools = `,{"name":"web_search","input_schema":{"type":"object"}}`
+					}
+					body := []byte(fmt.Sprintf(`{"model":"grok-4.5","max_tokens":64,"messages":[{"role":"user","content":"hello"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}%s],"tool_choice":{"type":%q}}`, searchTools, tc.choice))
 					_, err = svc.ForwardAsAnthropic(ctx, c, account, body, "", "")
 				}
 				require.NoError(t, err)
@@ -59,18 +80,22 @@ func TestGrokSearchCacheFunctionConversionAcrossIngress(t *testing.T) {
 				require.True(t, strings.HasSuffix(upstream.lastReq.URL.Path, "/responses"))
 				wire := gjson.ParseBytes(upstream.lastBody)
 				tools := wire.Get("tools").Array()
-				require.Len(t, tools, 3, "the search function/native duplicate must not increase the tool count")
+				require.Len(t, tools, tc.wantToolCount)
 				require.Equal(t, "function", tools[0].Get("type").String())
 				require.Equal(t, "lookup", tools[0].Get("name").String())
 				require.Equal(t, "object", tools[0].Get("parameters.type").String())
-				if choice == "none" {
+				if tc.choice == "none" {
 					require.Equal(t, "none", wire.Get("tool_choice").String())
-					require.Equal(t, "function", tools[1].Get("type").String())
-					require.Equal(t, "web_search", tools[1].Get("name").String())
-				} else {
-					require.Equal(t, "web_search", tools[1].Get("type").String())
-					require.False(t, tools[1].Get("name").Exists())
 				}
+				if tc.choice == "none" {
+					if tc.withClientSearch {
+						require.Equal(t, "function", tools[1].Get("type").String())
+						require.Equal(t, "web_search", tools[1].Get("name").String())
+					}
+					return
+				}
+				require.Equal(t, "web_search", tools[1].Get("type").String())
+				require.False(t, tools[1].Get("name").Exists())
 				require.Equal(t, "x_search", tools[2].Get("type").String())
 			})
 		}

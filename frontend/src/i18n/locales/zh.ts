@@ -2571,6 +2571,7 @@ export default {
         title: '图片生成计费',
         description: '配置图片生成能力和图片基础单价，留空则使用默认价格',
         allowImageGeneration: '允许当前分组生图',
+        grokCreateDefault: '新建 Grok 分组会启用图片和视频生成，创建后可在编辑分组中关闭。',
         imageCountBilling: '按张计费',
         imageCountBillingHint: '图片生成端点按响应实际返回的张数计费，解析不到张数按 1 张；渠道按 token 定价也改按张。对话 / Responses 混合请求不受影响。',
         independentMultiplier: '生图倍率独立',
@@ -2653,6 +2654,14 @@ export default {
         selectPlaceholder: '选择分组以复制其账号...',
         hint: '可选多个分组，账号会自动去重',
         hintEdit: '⚠️ 注意：这会替换当前分组的所有账号绑定'
+      },
+      accountFilter: {
+        title: '账号过滤控制',
+        requireOauthOnly: '仅允许 OAuth 账号',
+        requireOauthOnlyEnabled: '已启用 — 排除 API Key 类型账号',
+        requirePrivacySet: '仅允许隐私保护已设置的账号',
+        requirePrivacySetEnabled: '已启用 — Privacy 未设置的账号将被排除',
+        disabled: '未启用'
       },
       modelRouting: {
         title: '模型路由配置',
@@ -4090,7 +4099,7 @@ export default {
         importJsonInvalid: 'JSON 格式不正确：需要“请求头名 → 字符串值”的扁平对象',
         copyJson: '复制为 JSON',
         emptyValueHint: '值留空的行不会参与覆盖，仅作为待填写的占位。',
-        invalidName: '请求头名称格式不正确（仅允许字母、数字和 !#$%&\'*+-.^_`|~ 字符）',
+        invalidName: '请求头名称格式不正确（仅允许字母、数字和 !#$%&\'*+-.^_`{\'|\'}~ 字符）',
         blockedName: '该请求头不允许覆写（认证头与连接控制头由系统管理）',
         duplicateName: '存在重复的请求头名称（匹配不区分大小写）',
         invalidValue: '请求头值不合法（不允许控制字符，长度不超过 8192）',
@@ -4677,6 +4686,8 @@ export default {
       accountTestMedia: {
         mode: '测试模式',
         modes: { text: '文本', image: '图片', video: '视频', search: '网页搜索' },
+        modeSummary: '模式：{mode}',
+        sendingModeRequest: '正在发送测试请求（{mode}）…',
         optionalModel: '模型 ID（可选）',
         optionalPrompt: '提示词（可选）',
         invalidStream: '测试响应提前结束或超出预览大小上限。',
@@ -5950,6 +5961,12 @@ export default {
           endpoint: '地址：{baseUrl}'
         }
       },
+      unifiedErrors: {
+        title: '统一错误列表',
+        filter: '查询',
+        summary: '错误摘要',
+        result: '错误结果'
+      },
       unifiedErrorDetail: {
         title: '统一错误详情',
         description: '聚合展示请求链路、错误分类、影响范围、恢复状态、AI 分析、原始记录与同类问题。',
@@ -5990,6 +6007,7 @@ export default {
           sameKindErrors: '同类问题'
         },
         fields: {
+          occurrenceTime: '发生时间',
           requestId: 'Request ID',
           clientRequestId: 'Client Request ID',
           user: '用户',
@@ -7400,6 +7418,13 @@ export default {
         grokCrossClientModelMappingHint: '默认关闭。开启后，仅在未配置显式映射的账号上，将 GPT、Codex 和 Claude 的模型名映射到默认 Grok 文本模型。',
         grokDefaultTextModel: '默认 Grok 文本模型',
         grokDefaultTextModelHint: '用于 Grok 通用别名及启用后的跨客户端映射。留空可恢复为 grok-4.6。',
+        grokDefaultBaseURLMode: '默认 Grok 上游',
+        grokDefaultBaseURLModeHint: '仅用于未配置显式 base URL 的 Grok 账号的文本请求；媒体和语音仍使用官方 API 主机。',
+        grokBaseURLModeCLI: 'CLI 聊天代理',
+        grokBaseURLModeAPI: '公共 API',
+        grokBaseURLModeUSEast1: '区域 API（us-east-1）',
+        grokBaseURLModeUSWest2: '区域 API（us-west-2）',
+        grokBaseURLModeEUWest1: '区域 API（eu-west-1）',
         claudeCodeClientVersion: 'Claude Code 客户端版本号',
         claudeCodeClientVersionHint: '网关伪装为官方 Claude Code CLI 时对上游声明的客户端版本号。留空表示使用自动同步到的官方最新版本；填写后固定为该版本，不再跟随同步。环境变量 SUB2API_CLAUDE_CLI_VERSION 仍作为兜底，优先级高于此处配置。',
         claudeCodeVersionAutoSync: '自动同步 Claude Code 版本号',

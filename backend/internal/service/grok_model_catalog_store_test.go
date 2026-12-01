@@ -621,7 +621,9 @@ type grokCatalogMemoryRepo struct {
 	conflictsRemaining        int
 	writesWithoutContextCheck bool
 	onConflict                func(*Account)
+	beforeCAS                 func(*Account)
 	afterCAS                  func()
+	guardedCalls              int
 }
 
 func newGrokCatalogMemoryRepo(account *Account) *grokCatalogMemoryRepo {
@@ -678,6 +680,9 @@ func (r *grokCatalogMemoryRepo) CompareAndSwapGrokObservedModels(ctx context.Con
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.beforeCAS != nil {
+		r.beforeCAS(r.account)
+	}
 	r.casCalls++
 	if r.conflictsRemaining > 0 {
 		r.conflictsRemaining--
@@ -717,6 +722,69 @@ func (r *grokCatalogMemoryRepo) CompareAndSwapGrokObservedModels(ctx context.Con
 		r.afterCAS()
 	}
 	return true, nil
+}
+
+// CompareAndSwapGrokObservedModelsGuarded mirrors the SQL guard: the snapshot
+// write applies only when type, status, schedulable, proxy and base_url still
+// match, all checked under the same lock as the JSON comparison.
+func (r *grokCatalogMemoryRepo) CompareAndSwapGrokObservedModelsGuarded(ctx context.Context, id int64, expected, next json.RawMessage, guard GrokCatalogGuard) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	expectedJSON, err := normalizeGrokCatalogMemoryJSON(expected)
+	if err != nil {
+		return false, err
+	}
+	nextJSON, err := normalizeGrokCatalogMemoryJSON(next)
+	if err != nil {
+		return false, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.guardedCalls++
+	if r.beforeCAS != nil {
+		r.beforeCAS(r.account)
+	}
+	r.casCalls++
+	if r.conflictsRemaining > 0 {
+		r.conflictsRemaining--
+		if r.onConflict != nil {
+			r.onConflict(r.account)
+		}
+		return false, nil
+	}
+	if r.deleted || r.account == nil || r.account.ID != id || r.account.Platform != PlatformGrok {
+		return false, nil
+	}
+	if r.account.Type != guard.Type || r.account.Status != guard.Status || r.account.Schedulable != guard.Schedulable {
+		return false, nil
+	}
+	if !grokCatalogProxyIDEqual(r.account.ProxyID, guard.ProxyID) || r.account.GetCredential("base_url") != guard.BaseURL {
+		return false, nil
+	}
+	current, err := grokCatalogMemoryCurrentJSON(r.account)
+	if err != nil {
+		return false, err
+	}
+	if !grokCatalogMemoryJSONEqual(current, expectedJSON) {
+		return false, nil
+	}
+	var decoded any
+	if err := json.Unmarshal(nextJSON, &decoded); err != nil {
+		return false, err
+	}
+	if r.account.Extra == nil {
+		r.account.Extra = map[string]any{}
+	}
+	r.account.Extra[grokObservedModelsExtraKey] = cloneGrokCatalogMemoryValue(decoded)
+	return true, nil
+}
+
+func grokCatalogProxyIDEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func grokCatalogMemoryCurrentJSON(account *Account) (json.RawMessage, error) {

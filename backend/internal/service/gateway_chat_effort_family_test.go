@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -74,6 +75,55 @@ func TestMessagesChatBridgeGLMEffortUsesMappedFamily(t *testing.T) {
 			require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
 			require.Equal(t, tc.model, gjson.GetBytes(upstream.lastBody, "model").String())
 			require.Equal(t, tc.want, gjson.GetBytes(upstream.lastBody, "reasoning_effort").String())
+		})
+	}
+}
+
+func TestMessagesChatBridgeDeepSeekRecordsReasoningEffort(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const chunks = "data: {\"id\":\"chat_effort\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n"
+	for _, tc := range []struct {
+		name, model, preference, wantWire string
+		stream, incomplete                bool
+	}{
+		{name: "buffered V4", model: "deepseek-v4-pro", preference: `,"output_config":{"effort":"max"}`, wantWire: "xhigh"},
+		{name: "default effort", model: "deepseek-v4-pro", wantWire: "medium"},
+		{name: "completed stream", model: "deepseek-reasoner", preference: `,"output_config":{"effort":"max"}`, wantWire: "xhigh", stream: true},
+		{name: "incomplete stream with usage", model: "deepseek-v4-pro", preference: `,"output_config":{"effort":"max"}`, wantWire: "xhigh", stream: true, incomplete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, c, rec, account, upstream := gatewayChatEffortFixture(t, "/v1/messages", PlatformDeepSeek, tc.model)
+			if tc.stream {
+				end := "data: [DONE]\n\n"
+				if tc.incomplete {
+					end = "data: {\n\n"
+				}
+				upstream.resp.Header.Set("Content-Type", "text/event-stream")
+				upstream.resp.Body = io.NopCloser(strings.NewReader(chunks + end))
+			}
+			body := []byte(`{"model":"local-alias","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"stream":` + fmt.Sprint(tc.stream) + tc.preference + `}`)
+			result, err := svc.ForwardAsAnthropic(c.Request.Context(), c, account, body, "", "")
+			if tc.incomplete {
+				var streamErr *MessagesChatStreamIncompleteError
+				require.ErrorAs(t, err, &streamErr)
+				require.True(t, streamErr.ObservedUsage)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.NotNil(t, result)
+			require.Equal(t, OpenAIUsage{InputTokens: 9, OutputTokens: 2}, result.Usage)
+			require.Equal(t, tc.model, result.UpstreamModel)
+			require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
+			wire := gjson.ParseBytes(upstream.lastBody)
+			require.Equal(t, tc.model, wire.Get("model").String())
+			require.Equal(t, tc.wantWire, wire.Get("reasoning_effort").String())
+			require.False(t, wire.Get("max_tokens").Exists())
+			require.EqualValues(t, 128, wire.Get("max_completion_tokens").Int())
+			require.Equal(t, tc.stream, wire.Get("stream_options.include_usage").Bool())
+			require.NotNil(t, result.ReasoningEffort)
+			require.Equal(t, tc.wantWire, *result.ReasoningEffort)
 		})
 	}
 }

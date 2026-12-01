@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -28,6 +29,25 @@ func (r *wireOwnerBindingRepo) GetGrokVideoTaskBinding(_ context.Context, keyID,
 	}
 	// A legacy binding without a deferred billing snapshot is read-only.
 	return &service.GrokVideoTaskBinding{AccountID: r.accountID}, nil
+}
+
+type wireOwnerQueueCache struct {
+	concurrencyCacheMock
+	canWait      bool
+	admissions   []int64
+	removals     []int64
+	cleanupError error
+}
+
+func (m *wireOwnerQueueCache) IncrementAccountWaitCount(_ context.Context, accountID int64, _ int) (bool, error) {
+	m.admissions = append(m.admissions, accountID)
+	return m.canWait, nil
+}
+
+func (m *wireOwnerQueueCache) DecrementAccountWaitCount(ctx context.Context, accountID int64) error {
+	m.removals = append(m.removals, accountID)
+	m.cleanupError = ctx.Err()
+	return m.cleanupError
 }
 
 func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
@@ -97,18 +117,23 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 		keyID:                          keyID, userID: userID, groupID: groupID, taskID: taskID, accountID: ownerID,
 	}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Gateway.Scheduling.StickySessionWaitTimeout = 5 * time.Second
+	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
-	cache := &concurrencyCacheMock{
-		acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
-		acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+	acquireUserSlot := func(context.Context, int64, int, string) (bool, error) { return true, nil }
+	newHandler := func(cache service.ConcurrencyCache) *OpenAIGatewayHandler {
+		concurrency := service.NewConcurrencyService(cache)
+		gateway := service.NewOpenAIGatewayService(accounts, repo, nil, nil, nil, nil, nil, cfg, nil, concurrency,
+			service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+		return NewOpenAIGatewayHandler(gateway, concurrency, billing, &service.APIKeyService{}, nil, nil, nil, cfg)
 	}
-	concurrency := service.NewConcurrencyService(cache)
-	gateway := service.NewOpenAIGatewayService(accounts, repo, nil, nil, nil, nil, nil, cfg, nil, concurrency,
-		service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
-	h := NewOpenAIGatewayHandler(gateway, concurrency, billing, &service.APIKeyService{}, nil, nil, nil, cfg)
+	h := newHandler(&concurrencyCacheMock{
+		acquireUserSlotFn:    acquireUserSlot,
+		acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+	})
 
-	newRouter := func(callerKeyID, callerUserID, callerGroupID int64) *gin.Engine {
+	newRouter := func(h *OpenAIGatewayHandler, callerKeyID, callerUserID, callerGroupID int64) *gin.Engine {
 		group := &service.Group{ID: callerGroupID, Platform: service.PlatformGrok, Status: service.StatusActive, AllowImageGeneration: true}
 		router := gin.New()
 		router.Use(func(c *gin.Context) {
@@ -123,7 +148,7 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 		router.GET("/v1/videos/:request_id/content", h.GrokVideoContent)
 		return router
 	}
-	router := newRouter(keyID, userID, groupID)
+	router := newRouter(h, keyID, userID, groupID)
 
 	// Status: forged forwarded headers must not control the rewritten local URL.
 	statusReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, statusPath, nil)
@@ -168,7 +193,7 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 		{"other group", keyID, userID, groupID + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			unauthorized := newRouter(tc.keyID, tc.userID, tc.groupID)
+			unauthorized := newRouter(h, tc.keyID, tc.userID, tc.groupID)
 			for _, path := range []string{statusPath, contentPath} {
 				rec := httptest.NewRecorder()
 				unauthorized.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
@@ -176,5 +201,48 @@ func TestGrokVideoStatusAndContentWireRelayUsesPersistedOwner(t *testing.T) {
 			}
 			require.Equal(t, wantDispatches, dispatched, "owner mismatch must be denied before upstream dispatch")
 		})
+	}
+
+	for _, endpoint := range []struct{ name, path string }{{"status", statusPath}, {"content", contentPath}} {
+		for _, tc := range []struct {
+			name, message string
+			canWait       bool
+		}{
+			{"queue full", "Too many pending requests", false},
+			{"wait canceled", "Concurrency limit exceeded for account", true},
+		} {
+			t.Run(endpoint.name+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				cache := &wireOwnerQueueCache{canWait: tc.canWait}
+				cache.acquireUserSlotFn = acquireUserSlot
+				var attemptedAccounts []int64
+				cache.acquireAccountSlotFn = func(_ context.Context, id int64, _ int, _ string) (bool, error) {
+					attemptedAccounts = append(attemptedAccounts, id)
+					if tc.canWait && len(cache.admissions) > 0 {
+						// Cancel during the first slot check after admission, without sleeping.
+						cancel()
+					}
+					return id != ownerID, nil
+				}
+				router := newRouter(newHandler(cache), keyID, userID, groupID)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, endpoint.path, nil))
+				require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+				require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), tc.message)
+				require.Equal(t, []int64{ownerID}, cache.admissions)
+				if tc.canWait {
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+					require.Equal(t, []int64{ownerID}, cache.removals)
+					require.NoError(t, cache.cleanupError, "queue cleanup must survive request cancellation")
+					require.Equal(t, []int64{ownerID, ownerID, ownerID}, attemptedAccounts)
+				} else {
+					require.Empty(t, cache.removals)
+					require.Equal(t, []int64{ownerID, ownerID}, attemptedAccounts)
+				}
+				require.Equal(t, wantDispatches, dispatched, "blocked lookups must never reach any upstream account")
+				require.Empty(t, usage.snapshot())
+			})
+		}
 	}
 }

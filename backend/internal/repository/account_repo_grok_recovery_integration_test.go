@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"sort"
 	"testing"
 	"time"
 
@@ -184,6 +185,99 @@ func TestGrokRepositoryRefreshCursorExactBoundaryAndFilters(t *testing.T) {
 	require.False(t, page.HasMore)
 	require.Len(t, page.Accounts, 1)
 	require.Equal(t, last.ID, page.Accounts[0].ID)
+}
+
+func TestGrokRepositoryRefreshCursorWalksPagesAtLimitBoundaries(t *testing.T) {
+	ctx := context.Background()
+	client, sqlDB := isolatedSuiteDB(t)
+	repo := newAccountRepositoryWithSQL(client, sqlDB, nil)
+
+	seed := func(name string, mutate func(*service.Account)) *service.Account {
+		account := &service.Account{
+			Name:        name,
+			Platform:    service.PlatformGrok,
+			Type:        service.AccountTypeOAuth,
+			Credentials: map[string]any{"refresh_token": "fixture-" + name},
+		}
+		if mutate != nil {
+			mutate(account)
+		}
+		return mustCreateAccount(t, client, account)
+	}
+
+	eligible := make([]int64, 0, 7)
+	eligible = append(eligible, seed("walk-1", func(a *service.Account) {
+		delete(a.Credentials, "refresh_token")
+	}).ID)
+	excludedAPIKey := seed("walk-api-key", func(a *service.Account) {
+		a.Type = service.AccountTypeAPIKey
+	})
+	eligible = append(eligible, seed("walk-2", func(a *service.Account) {
+		a.Credentials["refresh_token"] = "   "
+	}).ID)
+	excludedInactive := seed("walk-inactive", func(a *service.Account) {
+		a.Status = service.StatusError
+		a.Schedulable = false
+	})
+	for name := range map[string]struct{}{"walk-3": {}, "walk-4": {}, "walk-5": {}, "walk-6": {}, "walk-7": {}} {
+		eligible = append(eligible, seed(name, nil).ID)
+	}
+	// ID order drives the cursor, not creation order.
+	sort.Slice(eligible, func(i, j int) bool { return eligible[i] < eligible[j] })
+
+	options := service.OAuthRefreshPageOptions{
+		Platforms:           []string{service.PlatformGrok},
+		AfterID:             eligible[0] - 1,
+		Limit:               2,
+		ActiveOnly:          true,
+		IncludeSetupToken:   false,
+		RequireRefreshToken: false,
+	}
+
+	var walked []int64
+	expectedPageSizes := []int{2, 2, 2, 1}
+	for pageIndex, expectedSize := range expectedPageSizes {
+		page, err := repo.ListOAuthRefreshCandidatePage(ctx, options)
+		require.NoError(t, err)
+		require.Len(t, page.Accounts, expectedSize)
+		require.Equal(t, pageIndex < len(expectedPageSizes)-1, page.HasMore)
+		for index, account := range page.Accounts {
+			require.Equal(t, service.PlatformGrok, account.Platform)
+			require.Equal(t, service.AccountTypeOAuth, account.Type)
+			require.Equal(t, service.StatusActive, account.Status)
+			for _, excluded := range []int64{excludedAPIKey.ID, excludedInactive.ID} {
+				require.NotEqual(t, excluded, account.ID, "pagination must skip rows outside the cursor filters")
+			}
+			if index > 0 {
+				require.Greater(t, account.ID, page.Accounts[index-1].ID, "cursor pages must be strictly increasing")
+			}
+			walked = append(walked, account.ID)
+		}
+		require.Equal(t, page.Accounts[len(page.Accounts)-1].ID, page.NextAfterID)
+		options.AfterID = page.NextAfterID
+	}
+	require.Equal(t, eligible, walked, "multi-page walk must visit every eligible row exactly once")
+
+	// Exact boundary: after_id is exclusive, so resuming at an eligible ID skips it.
+	boundary := options
+	boundary.AfterID = eligible[0]
+	boundary.Limit = 1
+	page, err := repo.ListOAuthRefreshCandidatePage(ctx, boundary)
+	require.NoError(t, err)
+	require.Len(t, page.Accounts, 1)
+	require.Equal(t, eligible[1], page.Accounts[0].ID)
+
+	for _, limit := range []int{0, -1, 1001} {
+		_, err := repo.ListOAuthRefreshCandidatePage(ctx, service.OAuthRefreshPageOptions{
+			Platforms: []string{service.PlatformGrok},
+			Limit:     limit,
+		})
+		require.Error(t, err, "repository page limit %d must be rejected", limit)
+	}
+	_, err = repo.ListOAuthRefreshCandidatePage(ctx, service.OAuthRefreshPageOptions{Platforms: []string{service.PlatformGrok}, Limit: 1, AfterID: -1})
+	require.Error(t, err, "negative cursor must be rejected before SQL")
+	_, err = repo.ListOAuthRefreshCandidatePage(ctx, service.OAuthRefreshPageOptions{Platforms: []string{service.PlatformGrok}, Limit: 1000})
+	require.NoError(t, err, "repository upper bound 1000 is allowed; reconciliation caps at 500 above it")
 }
 
 func TestGrokRepositoryObservedClearAndOutboxRollBackTogether(t *testing.T) {

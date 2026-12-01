@@ -40,7 +40,7 @@ func TestForwardGrokResponsesSanitizationWire(t *testing.T) {
 
 func TestForwardGrokResponsesCompletedDiscoveryWire(t *testing.T) {
 	const original = `{"model":"grok","tools":[{"type":"tool_search"},{"type":"function","name":"inspect","parameters":{"type":"object"}}],"input":[{"type":"tool_search_call","call_id":"search_fixture","arguments":{"query":"fixture"}},{"type":"tool_search_output","call_id":"search_fixture","execution":"client","status":"completed","tools":[{"type":"function","name":"inspect","parameters":{"type":"object"}},{"type":"namespace","name":"observation","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}]}],"tool_choice":{"type":"function","name":"lookup","namespace":"observation"}}`
-	const reply = `{"id":"resp_discovery","object":"response","output":[{"id":"fc_fixture","type":"function_call","name":"observation__lookup","call_id":"call_fixture","arguments":"{}","future":{"keep":true}}],"usage":{"input_tokens":3,"output_tokens":1}}`
+	const reply = `{"id":"resp_discovery","object":"response","output":[{"id":"fc_fixture","type":"function_call","name":"observation__lookup","call_id":"call_fixture","arguments":"{}","future":{"keep":true,"id":-9007199254740993}}],"future":{"id":9007199254740993},"usage":{"input_tokens":3,"output_tokens":1}}`
 	upstream := &httpUpstreamRecorder{resp: grokCompactWireReply(http.StatusOK, reply)}
 	rec, c, svc, account := setupGrokCompactWire(t, upstream)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(original))
@@ -59,6 +59,8 @@ func TestForwardGrokResponsesCompletedDiscoveryWire(t *testing.T) {
 	require.Equal(t, "observation", client.Get("namespace").String())
 	require.Equal(t, "call_fixture", client.Get("call_id").String())
 	require.True(t, client.Get("future.keep").Bool())
+	require.Equal(t, "-9007199254740993", client.Get("future.id").Raw)
+	require.Equal(t, "9007199254740993", gjson.Get(rec.Body.String(), "future.id").Raw)
 }
 
 func TestPatchGrokResponsesDropsMalformedOrOrphanTools(t *testing.T) {

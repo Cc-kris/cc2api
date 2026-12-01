@@ -67,7 +67,7 @@ function mountView() {
     TLSFingerprintProfilesModal: true, CreateAccountModal: true,
     EditAccountModal: {
       props: ['show', 'account'],
-      template: '<div v-if="show" data-test="edit-modal-stub" :data-account-updated="account?.extra?.grok_billing_snapshot?.usage_percent ?? \'\'" />'
+      template: '<div v-if="show" data-test="edit-modal-stub" :data-account-updated="account?.extra?.grok_billing_snapshot?.usage_percent ?? \'\'" :data-codex-5h="account?.extra?.codex_5h_used_percent ?? \'\'" />'
     },
     BulkEditAccountModal: true,
     GrokQuotaProbeCell: true, Icon: true
@@ -366,6 +366,102 @@ describe('desktop account usage batches', () => {
     await flushPromises()
     expect(cell.props('account')).not.toBe(initialRow)
     expect(getBatchUsage).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a non-Grok row and open edit modal stable on unrelated and key-order refreshes, then syncs the modal on a real codex change', async () => {
+    const baseRow = {
+      ...account(1, 'openai', 'oauth'),
+      updated_at: '2026-11-19T10:00:00Z',
+      last_used_at: '2026-11-19T10:00:00Z',
+      extra: { codex_usage_updated_at: '2026-11-19T10:00:00Z', codex_5h_used_percent: 15, codex_7d_used_percent: 30, unrelated: 'a' },
+    }
+    const reorderedUnrelated = {
+      ...baseRow,
+      extra: { unrelated: 'b', codex_7d_used_percent: 30, codex_5h_used_percent: 15, codex_usage_updated_at: '2026-11-19T10:00:00Z' },
+    }
+    const realChange = {
+      ...baseRow,
+      extra: { ...baseRow.extra, codex_5h_used_percent: 40, codex_usage_updated_at: '2026-11-19T10:01:00Z' },
+    }
+    const inFlightRefresh = deferred<{ notModified: boolean; data: ReturnType<typeof page> }>()
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    list.mockResolvedValue(page([baseRow]))
+    listWithEtag
+      .mockResolvedValueOnce({ notModified: false, data: page([reorderedUnrelated]) })
+      .mockReturnValueOnce(inFlightRefresh.promise)
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const wrapper = mountView()
+    await flushPromises()
+    const cell = wrapper.getComponent(AccountUsageCell)
+    const initialRow = cell.props('account')
+
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(listWithEtag).toHaveBeenCalledTimes(1)
+    expect(cell.props('account')).toBe(initialRow)
+    expect(getBatchUsage).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(listWithEtag).toHaveBeenCalledTimes(2)
+    ;(wrapper.vm as any).handleEdit(initialRow)
+    await nextTick()
+    expect(wrapper.get('[data-test="edit-modal-stub"]').attributes('data-codex-5h')).toBe('15')
+
+    inFlightRefresh.resolve({ notModified: false, data: page([realChange]) })
+    await flushPromises()
+    expect(cell.props('account')).not.toBe(initialRow)
+    expect(cell.props('account').extra.codex_5h_used_percent).toBe(40)
+    expect(getBatchUsage).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-test="edit-modal-stub"]').attributes('data-codex-5h')).toBe('40')
+  })
+
+  it('keeps a narrow-screen OpenAI row stable on unrelated and key-order refreshes, and reloads only that row on a real codex change', async () => {
+    setDesktop(false)
+    const baseRow = {
+      ...account(1, 'openai', 'oauth'),
+      updated_at: '2026-11-19T10:00:00Z',
+      last_used_at: '2026-11-19T10:00:00Z',
+      extra: { codex_usage_updated_at: '2026-11-19T10:00:00Z', codex_5h_used_percent: 15, codex_7d_used_percent: 30, unrelated: 'a' },
+    }
+    const reorderedUnrelated = {
+      ...baseRow,
+      extra: { unrelated: 'b', codex_7d_used_percent: 30, codex_5h_used_percent: 15, codex_usage_updated_at: '2026-11-19T10:00:00Z' },
+    }
+    const realChange = {
+      ...baseRow,
+      extra: { ...baseRow.extra, codex_5h_used_percent: 40, codex_usage_updated_at: '2026-11-19T10:01:00Z' },
+    }
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    list.mockResolvedValue(page([baseRow]))
+    listWithEtag
+      .mockResolvedValueOnce({ notModified: false, data: page([reorderedUnrelated]) })
+      .mockResolvedValueOnce({ notModified: false, data: page([realChange]) })
+    getUsage.mockResolvedValue(usage(40))
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(getUsage).not.toHaveBeenCalled()
+    intersect.forEach(enter => enter())
+    await flushPromises()
+    expect(getUsage).toHaveBeenCalledTimes(1)
+    expect(getUsage).toHaveBeenLastCalledWith(1)
+    const cell = wrapper.getComponent(AccountUsageCell)
+    const initialRow = cell.props('account')
+
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(listWithEtag).toHaveBeenCalledTimes(1)
+    expect(cell.props('account')).toBe(initialRow)
+    expect(getUsage).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(6000)
+    await flushPromises()
+    expect(listWithEtag).toHaveBeenCalledTimes(2)
+    expect(cell.props('account')).not.toBe(initialRow)
+    expect(cell.props('account').extra.codex_5h_used_percent).toBe(40)
+    expect(getUsage).toHaveBeenCalledTimes(2)
+    expect(getUsage).toHaveBeenLastCalledWith(1)
+    expect(getBatchUsage).not.toHaveBeenCalled()
   })
 
   it('keeps mobile Grok single-row lazy loading stable on key-order refresh and reloads on snapshot change', async () => {

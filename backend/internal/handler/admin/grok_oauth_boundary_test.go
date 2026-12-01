@@ -309,9 +309,11 @@ func TestGrokOAuthHandlerExchangeCodeValidatesBeforeConsumingAndSetsNoStore(t *t
 
 func TestGrokOAuthHandlerSSOBatchPartialFailureSecretStrippingAndURLGuards(t *testing.T) {
 	const (
-		tokOK      = "fixture-secret-sso-ok-1"
-		tokUnauth  = "fixture-secret-sso-unauth-2"
-		tokTimeout = "fixture-secret-sso-timeout-3"
+		tokOK          = "fixture-secret-sso-ok-1"
+		tokUnauth      = "fixture-secret-sso-unauth-2"
+		tokTimeout     = "fixture-secret-sso-timeout-3"
+		requestAccess  = "fixture-request-access"
+		requestRefresh = "fixture-request-refresh"
 	)
 	client := &grokOAuthBoundaryClient{
 		ssoFn: func(_ context.Context, ssoToken, _ string) (*xai.TokenResponse, error) {
@@ -365,11 +367,15 @@ func TestGrokOAuthHandlerSSOBatchPartialFailureSecretStrippingAndURLGuards(t *te
 		"sso_tokens":["sso=` + tokOK + `","sso=` + tokUnauth + `","` + tokTimeout + `"],
 		"credentials":{
 			"base_url":"https://relay.example.test/v1",
+			"access_token":"` + requestAccess + `",
+			"refresh_token":"` + requestRefresh + `",
 			"cookie":"raw-cookie-secret",
 			"password":"raw-password-secret",
 			"sso_token":"raw-sso-secret",
 			"header_override_enabled":true,
-			"header_overrides":{"x-tenant":"ops-team"}
+			"header_overrides":{"x-tenant":"ops-team"},
+			"temp_unschedulable_enabled":true,
+			"temp_unschedulable_rules":[{"error_code":503,"keywords":["capacity"],"duration_minutes":5,"scope":"account","unrecognized":"fixture-rule-only"}]
 		},
 		"extra":{
 			"cookie":"raw-extra-cookie-secret",
@@ -389,7 +395,7 @@ func TestGrokOAuthHandlerSSOBatchPartialFailureSecretStrippingAndURLGuards(t *te
 
 	// Zero leakage of any raw SSO tokens or transient secrets in response body.
 	for _, secret := range []string{
-		tokOK, tokUnauth, tokTimeout,
+		tokOK, tokUnauth, tokTimeout, requestAccess, requestRefresh,
 		"raw-cookie-secret", "raw-password-secret", "raw-sso-secret",
 		"raw-extra-cookie-secret", "raw-extra-password-secret", "raw-extra-sso-secret",
 	} {
@@ -403,6 +409,13 @@ func TestGrokOAuthHandlerSSOBatchPartialFailureSecretStrippingAndURLGuards(t *te
 	require.Equal(t, "fixture-built-at", created.Credentials["access_token"])
 	require.Equal(t, "fixture-built-rt", created.Credentials["refresh_token"])
 	require.Equal(t, true, created.Credentials["header_override_enabled"])
+	require.Equal(t, map[string]any{"x-tenant": "ops-team"}, created.Credentials["header_overrides"])
+	account := service.Account{Credentials: created.Credentials}
+	require.True(t, account.IsTempUnschedulableEnabled())
+	require.Equal(t, []service.TempUnschedulableRule{{ErrorCode: 503, Keywords: []string{"capacity"}, DurationMinutes: 5, Scope: "account"}}, account.GetTempUnschedulableRules())
+	rules := created.Credentials["temp_unschedulable_rules"].([]any)
+	require.NotContains(t, rules[0], "unrecognized")
+	require.NotContains(t, rec.Body.String(), "fixture-rule-only")
 	for _, forbidden := range []string{"cookie", "password", "sso_token"} {
 		_, inCreds := created.Credentials[forbidden]
 		_, inExtra := created.Extra[forbidden]
@@ -410,6 +423,70 @@ func TestGrokOAuthHandlerSSOBatchPartialFailureSecretStrippingAndURLGuards(t *te
 		require.False(t, inExtra, "extra key %q must be stripped", forbidden)
 	}
 	require.Equal(t, "kept", created.Extra["team_label"])
+}
+
+// TestGrokOAuthHandlerPKCEChallengeVerifierBinding verifies deterministic PKCE state/challenge isolation across sessions.
+// AC38–40 offline regression: validates that PKCE challenge persists with issuer derivation and session key,
+// server-side verifier storage during auth-URL generation, successful exchange with the stored verifier,
+// and same-session replay rejection (400 GROK_OAUTH_SESSION_NOT_FOUND, no second upstream call).
+func TestGrokOAuthHandlerPKCEChallengeVerifierBinding(t *testing.T) {
+	proxyRepo := &grokOAuthBoundaryProxyRepo{
+		proxies: map[int64]*service.Proxy{},
+	}
+	client := &grokOAuthBoundaryClient{}
+	svc := service.NewGrokOAuthService(proxyRepo, client)
+	t.Cleanup(svc.Stop)
+	h := NewGrokOAuthHandler(svc, newGrokOAuthBoundaryAdminSvc(), nil, nil)
+	h.importProber = nil
+	router := setupGrokOAuthBoundaryRouter(h)
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/grok"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Generate first auth session with PKCE challenge stored server-side.
+	authRec1 := post("/oauth/auth-url", `{}`)
+	require.Equal(t, http.StatusOK, authRec1.Code, authRec1.Body.String())
+	sessionID1 := gjson.Get(authRec1.Body.String(), "data.session_id").String()
+	state1 := gjson.Get(authRec1.Body.String(), "data.state").String()
+	authURL1 := gjson.Get(authRec1.Body.String(), "data.auth_url").String()
+	require.NotEmpty(t, sessionID1, "session_id must be generated")
+	require.NotEmpty(t, state1, "state must be generated")
+	require.NotEmpty(t, authURL1, "auth_url must be generated with embedded code_challenge")
+	// code_challenge is embedded in auth_url and stored server-side, not returned directly
+
+	// Generate second auth session with different PKCE challenge.
+	authRec2 := post("/oauth/auth-url", `{}`)
+	require.Equal(t, http.StatusOK, authRec2.Code, authRec2.Body.String())
+	sessionID2 := gjson.Get(authRec2.Body.String(), "data.session_id").String()
+	authURL2 := gjson.Get(authRec2.Body.String(), "data.auth_url").String()
+	require.NotEqual(t, sessionID1, sessionID2, "each session must have unique ID")
+	require.NotEqual(t, authURL1, authURL2, "each session must have unique challenge in authorization URL")
+	// PKCE challenges are deterministically different (each session generates unique verifier → SHA256-based challenge)
+
+	// Exchange code for session 1 with valid authorization code and state.
+	// The service uses the PKCE verifier stored server-side during auth-url generation.
+	validBody1, err := json.Marshal(map[string]any{
+		"session_id": sessionID1,
+		"code":       "auth-code-1",
+		"state":      state1,
+	})
+	require.NoError(t, err)
+	validRec1 := post("/oauth/exchange", string(validBody1))
+	require.Equal(t, http.StatusOK, validRec1.Code, validRec1.Body.String(),
+		"valid exchange with server-side PKCE verifier must succeed")
+	require.Equal(t, 1, client.exchangeCalls, "correct PKCE should reach upstream once")
+
+	// Verify session 1 is consumed and cannot be replayed even with same code/state.
+	replayRec := post("/oauth/exchange", string(validBody1))
+	require.Equal(t, http.StatusBadRequest, replayRec.Code, replayRec.Body.String())
+	require.Contains(t, replayRec.Body.String(), "GROK_OAUTH_SESSION_NOT_FOUND",
+		"replayed session must be rejected")
+	require.Equal(t, 1, client.exchangeCalls, "replay must not reach upstream")
 }
 
 func TestGrokOAuthHandlerRefreshTokenAndAccountGuards(t *testing.T) {

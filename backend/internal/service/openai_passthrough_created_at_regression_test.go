@@ -65,6 +65,9 @@ func TestPassthroughCreatedAtStreamingLifecycle(t *testing.T) {
 				svc := &OpenAIGatewayService{cfg: &config.Config{}, toolCorrector: NewCodexToolCorrector()}
 				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}
 				account := &Account{ID: 8119, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+				if bare {
+					account.Type = AccountTypeOAuth // Only Codex accounts synthesize a response.failed object.
+				}
 				_, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, account, time.Now(), "gpt-5.5", "gpt-5.5")
 				if bare {
 					require.Error(t, err)

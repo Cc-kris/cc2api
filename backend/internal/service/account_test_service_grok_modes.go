@@ -165,8 +165,40 @@ func (s *AccountTestService) doGrokTestRequest(ctx context.Context, account *Acc
 	return resp, nil
 }
 
+// grokTestResponseError inspects a bounded prefix and restores the body for the
+// response owner. Only fixed diagnostic labels reach the account test stream.
+func grokTestResponseError(resp *http.Response, operation string) error {
+	original := resp.Body
+	prefix, err := io.ReadAll(io.LimitReader(original, grokTestTextLimit+1))
+	var remainder io.Reader = original
+	if err != nil {
+		remainder = prefixTerminalErrorReader{err: err}
+	} else if len(prefix) <= grokTestTextLimit {
+		remainder = http.NoBody
+	}
+	resp.Body = &replayStreamBody{
+		Reader: io.MultiReader(bytes.NewReader(prefix), remainder),
+		Closer: original,
+	}
+
+	message := fmt.Sprintf("%s returned %d", operation, resp.StatusCode)
+	if err != nil || len(prefix) > grokTestTextLimit {
+		return errors.New(message)
+	}
+	_, freeExhausted := grokFreeQuotaError(resp.StatusCode, prefix)
+	switch {
+	case isGrokContentPolicyRejection(resp.StatusCode, prefix):
+		message += " (content policy rejected)"
+	case freeExhausted:
+		message += " (free usage exhausted)"
+	case (resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) && isGrokSpendingLimitError(prefix):
+		message += " (billing limit reached)"
+	}
+	return errors.New(message)
+}
+
 func (s *AccountTestService) runGrokTestResponses(c *gin.Context, ctx context.Context, account *Account, token, model, prompt string, search bool) error {
-	target, err := buildGrokResponsesURL(account, s.cfg)
+	target, err := buildGrokResponsesURL(account, s.cfg, s.settingService)
 	if err != nil {
 		return errors.New("Invalid Grok base URL")
 	}
@@ -201,7 +233,7 @@ func (s *AccountTestService) runGrokTestResponses(c *gin.Context, ctx context.Co
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Grok Responses API returned %d", resp.StatusCode)
+		return grokTestResponseError(resp, "Grok Responses API")
 	}
 	if !search {
 		return s.streamGrokTestText(c, resp.Body, token)
@@ -239,8 +271,43 @@ func (s *AccountTestService) runGrokTestResponses(c *gin.Context, ctx context.Co
 	return nil
 }
 
+// errGrokTestStreamTooLarge is returned by grokTestStreamLimitReader when the
+// upstream stream still has data after the total byte cap is consumed.
+var errGrokTestStreamTooLarge = errors.New("Grok test stream exceeds total size limit")
+
+// grokTestStreamLimitReader caps the whole stream like io.LimitReader, but
+// reports an error instead of EOF when bytes remain past the cap. Tracks whether
+// the size limit was hit for truncation detection.
+type grokTestStreamLimitReader struct {
+	r         io.Reader
+	remaining int64
+	limitHit  bool // Set to true when remaining <= 0 is first encountered
+}
+
+func (l *grokTestStreamLimitReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if l.remaining <= 0 {
+		l.limitHit = true // Mark that we reached the size cap
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			return 0, errGrokTestStreamTooLarge
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
 func (s *AccountTestService) streamGrokTestText(c *gin.Context, body io.Reader, token string) error {
-	scan := bufio.NewScanner(io.LimitReader(body, grokTestJSONLimit))
+	limiter := &grokTestStreamLimitReader{r: body, remaining: grokTestJSONLimit}
+	scan := bufio.NewScanner(limiter)
 	scan.Buffer(make([]byte, 4096), grokTestTextLimit)
 	var text strings.Builder
 	for scan.Scan() {
@@ -268,6 +335,20 @@ func (s *AccountTestService) streamGrokTestText(c *gin.Context, body io.Reader, 
 		case "response.failed", "response.incomplete", "error":
 			return errors.New("Grok test response failed")
 		}
+	}
+	// Check for scanner errors (e.g., line too long, reader error) before
+	// assuming the stream ended cleanly. This distinguishes a malformed or
+	// oversized response from an incomplete one.
+	if err := scan.Err(); err != nil {
+		if errors.Is(err, errGrokTestStreamTooLarge) {
+			return errors.New("Grok test stream is too large")
+		}
+		return errors.New("Grok test stream read error")
+	}
+	// If the size limit was hit without a complete response, the stream was
+	// truncated. This is a bounded read-limit error, not an incomplete protocol.
+	if limiter.limitHit {
+		return errors.New("Grok test stream exceeds total size limit")
 	}
 	return errors.New("Grok stream ended before response.completed")
 }
@@ -300,7 +381,7 @@ func (s *AccountTestService) runGrokTestImage(c *gin.Context, ctx context.Contex
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Grok image test returned %d", resp.StatusCode)
+		return grokTestResponseError(resp, "Grok image test")
 	}
 	data, err := readGrokTestResponse(resp, int64(base64.StdEncoding.EncodedLen(grokTestImageLimit)+65536))
 	if err != nil {
@@ -419,7 +500,7 @@ func (s *AccountTestService) grokTestVideoJSON(ctx context.Context, account *Acc
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-		return nil, fmt.Errorf("Grok video test returned %d", resp.StatusCode)
+		return nil, grokTestResponseError(resp, "Grok video test")
 	}
 	return readGrokTestResponse(resp, grokTestJSONLimit)
 }
@@ -431,7 +512,7 @@ func (s *AccountTestService) emitGrokTestVideo(c *gin.Context, ctx context.Conte
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return errors.New("Grok video preview download failed")
+		return grokTestResponseError(resp, "Grok video preview download")
 	}
 	data, err := readGrokTestResponse(resp, grokTestVideoLimit)
 	if err != nil {

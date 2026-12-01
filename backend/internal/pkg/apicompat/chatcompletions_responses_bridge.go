@@ -557,7 +557,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			pendingReasoning = ""
 			continue
 		case "agent_message":
-			text := agentMessageText(item["content"])
+			text := AgentMessageText(item["content"])
 			if text == "" {
 				pendingReasoning = ""
 				continue
@@ -626,9 +626,9 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 	return messages, mediaByCallID, nil
 }
 
-// agentMessageText joins only plaintext text fragments from a Codex agent_message.
-// encrypted_content is used only when the provider exposes its plaintext field.
-func agentMessageText(raw json.RawMessage) string {
+// AgentMessageText joins the text fragments of a Codex agent_message in order.
+// The encrypted_content field is copied as supplied, without decryption.
+func AgentMessageText(raw json.RawMessage) string {
 	raw = bytesTrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
 		return ""
@@ -977,7 +977,11 @@ func responsesContentToChatContent(raw json.RawMessage, role string) (json.RawMe
 
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err == nil {
-		return chatContentFromSingleResponsesPart(rawString(obj["type"]), obj)
+		partType := rawString(obj["type"])
+		if partType == "input_file" {
+			return responsesContentPartsToChatContent([]json.RawMessage{raw}, role)
+		}
+		return chatContentFromSingleResponsesPart(partType, obj)
 	}
 
 	return raw, nil
@@ -1014,6 +1018,21 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 			chatParts = append(chatParts, ChatContentPart{
 				Type:     "image_url",
 				ImageURL: &ChatImageURL{URL: imageURL},
+			})
+		case "input_file":
+			fileData := rawString(part["file_data"])
+			fileID := rawString(part["file_id"])
+			if fileData == "" && fileID == "" {
+				continue
+			}
+			hasNonText = true
+			chatParts = append(chatParts, ChatContentPart{
+				Type: "file",
+				File: &ChatFile{
+					Filename: rawString(part["filename"]),
+					FileData: fileData,
+					FileID:   fileID,
+				},
 			})
 		}
 	}

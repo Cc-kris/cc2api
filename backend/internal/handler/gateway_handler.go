@@ -164,6 +164,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	// AC153：存档客户端原始正文与入站 anthropic-beta 头。换号重试必须从这份逻辑原输入
+	// 逐次重建，不能继承上一个账号的渠道映射、Bedrock CC 变换或已被上游接受过的 wire body。
+	clientRequestBody := body
+	const betaHeaderKey = "Anthropic-Beta"
+	clientBetaValues := append([]string(nil), c.Request.Header.Values(betaHeaderKey)...)
 	reqModel := parsedReq.Model
 	reqStream := parsedReq.Stream
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
@@ -535,6 +540,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
+			// 只捕获计费标记，避免 worker 保活 failover 状态及其上游错误正文。
+			forceCacheBilling := fs.ForceCacheBilling
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
 			upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
 			// V03-R11 审计：在 gin.Context 有效时补齐只读审计字段。
@@ -555,7 +562,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					IPAddress:              clientIP,
 					SessionID:              usageSessionID,
 					RequestPayloadHash:     requestPayloadHash,
-					ForceCacheBilling:      fs.ForceCacheBilling,
+					ForceCacheBilling:      forceCacheBilling,
 					APIKeyService:          h.apiKeyService,
 					ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
 					UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
@@ -599,7 +606,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// 捕获请求信息（用于异步记录，避免在 goroutine 中访问 gin.Context）
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
-			requestPayloadHash := service.HashUsageRequestPayload(body)
+			// AC153：哈希取逻辑原输入，不随渠道映射/Bedrock CC 变换或换号重试漂移。
+			requestPayloadHash := service.HashUsageRequestPayload(clientRequestBody)
 			inboundEndpoint := GetInboundEndpoint(c)
 			upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 
@@ -661,6 +669,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		}
 
 		for {
+			// AC153：每次尝试都从客户端原始请求重建正文、模型与入站 beta 头。
+			// 渠道映射与 Bedrock CC 变换都是「这一次尝试 + 这个账号」的产物，
+			// 不能被下一次尝试复用（含 2xx 后被接受提交的 wire body）。
+			parsedReq.Body = append([]byte(nil), clientRequestBody...)
+			parsedReq.Model = reqModel
+			if len(clientBetaValues) > 0 {
+				c.Request.Header[betaHeaderKey] = clientBetaValues
+			} else {
+				c.Request.Header.Del(betaHeaderKey)
+			}
+			body = parsedReq.Body
+
 			// 选择支持该模型的账号
 			reqLog.Info("sticky.selecting_account",
 				zap.String("session_key", sessionKey),
@@ -849,8 +869,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				parsedReq.Model = channelMapping.MappedModel
 				parsedReq.Body = h.gatewayService.ReplaceModelInBody(parsedReq.Body, channelMapping.MappedModel)
 			}
-			// Bedrock CC 兼容：清理 body 专有字段并过滤 anthropic-beta header，适用于所有转发路径
-			parsedReq.Body = h.gatewayService.ApplyBedrockCCCompat(c, parsedReq.Body, parsedReq.Model, account, apiKey.GroupID)
+			// Bedrock CC 兼容：按当前分组与账号清理 Bedrock 方言请求。
+			parsedReq.Body = h.gatewayService.ApplyBedrockCCCompat(c, parsedReq.Body, parsedReq.Model, account, currentAPIKey.GroupID)
 			body = parsedReq.Body
 
 			// 转发请求 - 根据账号平台分流
@@ -1743,7 +1763,7 @@ func (h *GatewayHandler) handleStreamingAwareError(c *gin.Context, status int, e
 // 让 handleStreamingAwareError 通过 SSE 发协议合规的终止事件，
 // 否则下游收到的就是 silent EOF。
 func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarted bool) bool {
-	if c == nil || c.Writer == nil {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
 		return false
 	}
 	if c.Writer.Written() {
