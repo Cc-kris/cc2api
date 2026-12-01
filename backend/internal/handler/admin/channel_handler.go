@@ -2,6 +2,7 @@ package admin
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -528,19 +529,17 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
 	})
 }
 
-// platformLiteLLMProvider maps a channel platform name to the corresponding
-// LiteLLM provider string used as the key in the pricing catalog (platform list).
-// Gemini 在 CCAI 定价目录里的 provider 名是 google（platformPricingProvider），
-// 与清单登记的 LiteLLMProvider 不同，这里以本地定价 provider 为准。
-func platformLiteLLMProvider(platform string) (string, bool) {
-	if provider, ok := service.PricingProviderForPlatform(platform); ok {
-		return provider, true
+// platformLiteLLMProviders uses the model catalog mapping and falls back
+// to the platform registry for platforms without a catalog override.
+func platformLiteLLMProviders(platform string) ([]string, bool) {
+	if providers, ok := service.PricingProvidersForPlatform(platform); ok {
+		return providers, true
 	}
 	spec, ok := domain.LookupPlatform(platform)
 	if !ok || spec.LiteLLMProvider == "" {
-		return "", false
+		return nil, false
 	}
-	return spec.LiteLLMProvider, true
+	return []string{spec.LiteLLMProvider}, true
 }
 
 // SyncPricingModels 返回 LiteLLM 定价目录中指定平台的最新模型列表
@@ -553,14 +552,29 @@ func (h *ChannelHandler) SyncPricingModels(c *gin.Context) {
 		return
 	}
 
-	provider, ok := platformLiteLLMProvider(platform)
-	if !ok {
+	providers, ok := platformLiteLLMProviders(platform)
+	if !ok || len(providers) == 0 {
 		response.ErrorFrom(c, infraerrors.BadRequest("UNSUPPORTED_PLATFORM",
 			fmt.Sprintf("unsupported platform: %s", platform)).
 			WithMetadata(map[string]string{"param": "platform"}))
 		return
 	}
 
-	models := h.pricingService.ListModelNamesByProvider(provider)
+	models := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, provider := range providers {
+		for _, name := range h.pricingService.ListModelNamesByProvider(provider) {
+			key := strings.ToLower(strings.TrimSpace(name))
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			models = append(models, name)
+		}
+	}
+	sort.Strings(models)
 	response.Success(c, gin.H{"models": models})
 }

@@ -168,3 +168,8 @@ docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/*.md
 !docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/acceptance.md
 !docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/scope-removals-2026-12-01.md
 !docs/upstream-sync/V06-v0.4.5-platform-catalog-grok/evidence/
+
+# E2E: 官方源码镜像（含独立 .git，15M pack）与运行产物不入库
+/e2e/upstream/
+/e2e/**/frames.jsonl
+/e2e/**/server.log

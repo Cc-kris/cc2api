@@ -1351,64 +1351,27 @@ func TestCreate_Success(t *testing.T) {
 	require.Equal(t, createdID, result.ID)
 }
 
-type codexBridgeValidationGroupRepo struct {
-	stubGroupRepoForAvailable
-	group *Group
-}
-
-func (r *codexBridgeValidationGroupRepo) GetByIDLite(_ context.Context, id int64) (*Group, error) {
-	if r.group != nil && r.group.ID == id {
-		return r.group, nil
+func TestCreate_CodexImageBridgeNeedsNoOrchestratorOrModelMapping(t *testing.T) {
+	var saved *Channel
+	repo := &mockChannelRepository{
+		createFn: func(_ context.Context, channel *Channel) error {
+			channel.ID = 1
+			saved = channel
+			return nil
+		},
+		getByIDFn:                  func(_ context.Context, _ int64) (*Channel, error) { return saved, nil },
+		existsByNameFn:             func(_ context.Context, _ string) (bool, error) { return false, nil },
+		getGroupsInOtherChannelsFn: func(_ context.Context, _ int64, _ []int64) ([]int64, error) { return nil, nil },
 	}
-	return nil, ErrGroupNotFound
-}
-
-func TestCreate_ValidatesChannelOwnedCodexImageBridge(t *testing.T) {
-	const orchestratorID int64 = 20
-	baseRepo := func() *mockChannelRepository {
-		return &mockChannelRepository{
-			existsByNameFn:             func(_ context.Context, _ string) (bool, error) { return false, nil },
-			getGroupsInOtherChannelsFn: func(_ context.Context, _ int64, _ []int64) ([]int64, error) { return nil, nil },
-		}
-	}
-	features := map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{
-		PlatformOpenAI: true, "orchestrator_group_id": orchestratorID,
-	}}
-	validGroupRepo := &codexBridgeValidationGroupRepo{group: &Group{
-		ID: orchestratorID, Platform: PlatformOpenAI, Status: StatusActive, AllowImageGeneration: false,
-	}}
-
-	t.Run("requires text to image mapping", func(t *testing.T) {
-		svc := NewChannelService(baseRepo(), validGroupRepo, nil, nil)
-		_, err := svc.Create(context.Background(), &CreateChannelInput{Name: "image", GroupIDs: []int64{14}, FeaturesConfig: features})
-		require.ErrorContains(t, err, "text-to-image model mapping")
+	svc := NewChannelService(repo, nil, nil, nil)
+	channel, err := svc.Create(t.Context(), &CreateChannelInput{
+		Name: "image", GroupIDs: []int64{14},
+		FeaturesConfig: map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{PlatformOpenAI: true}},
 	})
-
-	t.Run("accepts active text orchestrator outside image channel", func(t *testing.T) {
-		repo := baseRepo()
-		repo.createFn = func(_ context.Context, ch *Channel) error { ch.ID = 1; return nil }
-		repo.getByIDFn = func(_ context.Context, id int64) (*Channel, error) {
-			return &Channel{ID: id, Status: StatusActive}, nil
-		}
-		svc := NewChannelService(repo, validGroupRepo, nil, nil)
-		_, err := svc.Create(context.Background(), &CreateChannelInput{
-			Name: "image", GroupIDs: []int64{14}, FeaturesConfig: features,
-			ModelMapping: map[string]map[string]string{PlatformOpenAI: {"gpt-5.6": "gpt-image-2"}},
-		})
-		require.NoError(t, err)
-	})
-
-	t.Run("rejects image-enabled orchestrator", func(t *testing.T) {
-		imageGroupRepo := &codexBridgeValidationGroupRepo{group: &Group{
-			ID: orchestratorID, Platform: PlatformOpenAI, Status: StatusActive, AllowImageGeneration: true,
-		}}
-		svc := NewChannelService(baseRepo(), imageGroupRepo, nil, nil)
-		_, err := svc.Create(context.Background(), &CreateChannelInput{
-			Name: "image", GroupIDs: []int64{14}, FeaturesConfig: features,
-			ModelMapping: map[string]map[string]string{PlatformOpenAI: {"gpt-5.6": "gpt-image-2"}},
-		})
-		require.ErrorContains(t, err, "must be text-only")
-	})
+	require.NoError(t, err)
+	require.NotNil(t, channel)
+	require.Equal(t, boolOverridePtr(true), channel.CodexImageGenerationBridgeOverride(PlatformOpenAI))
+	require.Empty(t, channel.ModelMapping)
 }
 
 func TestCreate_NameExists(t *testing.T) {
@@ -1595,31 +1558,24 @@ func TestUpdate_Success(t *testing.T) {
 	require.NotNil(t, result)
 }
 
-func TestUpdate_ValidatesChannelOwnedCodexImageBridge(t *testing.T) {
-	const orchestratorID int64 = 20
-	features := map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{
-		PlatformOpenAI: true, "orchestrator_group_id": orchestratorID,
-	}}
-	updateCalled := false
+func TestUpdate_CodexImageBridgeNeedsNoOrchestratorOrModelMapping(t *testing.T) {
+	saved := &Channel{ID: 1, Name: "image", Status: StatusActive, GroupIDs: []int64{14}}
+	var updated *Channel
 	repo := &mockChannelRepository{
-		getByIDFn: func(_ context.Context, id int64) (*Channel, error) {
-			return &Channel{ID: id, Name: "image", Status: StatusActive, GroupIDs: []int64{14}}, nil
-		},
-		updateFn: func(_ context.Context, _ *Channel) error {
-			updateCalled = true
+		getByIDFn: func(_ context.Context, _ int64) (*Channel, error) { return saved, nil },
+		updateFn: func(_ context.Context, channel *Channel) error {
+			updated = channel
 			return nil
 		},
 	}
-	svc := NewChannelService(repo, &codexBridgeValidationGroupRepo{group: &Group{
-		ID: orchestratorID, Platform: PlatformOpenAI, Status: StatusActive, AllowImageGeneration: false,
-	}}, nil, nil)
-
-	_, err := svc.Update(context.Background(), 1, &UpdateChannelInput{
-		FeaturesConfig: features,
-		ModelMapping:   map[string]map[string]string{PlatformOpenAI: {"gpt-5.6": "gpt-5.6-sol"}},
+	svc := NewChannelService(repo, nil, nil, nil)
+	_, err := svc.Update(t.Context(), 1, &UpdateChannelInput{
+		FeaturesConfig: map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{PlatformOpenAI: true}},
 	})
-	require.ErrorContains(t, err, "text-to-image model mapping")
-	require.False(t, updateCalled, "invalid bridge config must be rejected before persistence")
+	require.NoError(t, err)
+	require.NotNil(t, updated)
+	require.Equal(t, boolOverridePtr(true), updated.CodexImageGenerationBridgeOverride(PlatformOpenAI))
+	require.Empty(t, updated.ModelMapping)
 }
 
 func TestUpdate_NotFound(t *testing.T) {

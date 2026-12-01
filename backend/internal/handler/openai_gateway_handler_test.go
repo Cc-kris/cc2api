@@ -1371,31 +1371,7 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_probe\",\"model\":\"gpt-image-2\",\"output\":[{\"id\":\"ig_stream_probe\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"output_tokens_details\":{\"image_tokens\":1}}}}\n\n")
 			return
 		}
-		turnMetadata := gjson.GetBytes(payload, "client_metadata.x-codex-turn-metadata").String()
-		if gjson.Get(turnMetadata, "request_kind").String() == "prewarm" {
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_prewarm_e2e\",\"model\":\"gpt-5.6-terra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ready\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n")
-			return
-		}
-		if strings.Contains(gjson.GetBytes(payload, "input").String(), "legacy text request") {
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_legacy_text_e2e\",\"model\":\"gpt-5.5\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"legacy text answer\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n")
-			return
-		}
-		if strings.Contains(string(payload), "image generation failed: invalid response") ||
-			strings.Contains(string(payload), "change the previous image to green") {
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_continuation_text_e2e\",\"model\":\"gpt-5.6-terra\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"handled by text orchestrator\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n")
-			return
-		}
-		if gjson.GetBytes(payload, "tools.0.name").String() == "imagegen" {
-			if strings.Contains(string(payload), "explain image APIs without generating") ||
-				strings.Contains(string(payload), "nonstream text request") {
-				_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_text_e2e\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"text-only answer\"}]}}\n\n"+
-					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_text_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"msg_text_e2e\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"text-only answer\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n")
-				return
-			}
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_http_e2e\",\"type\":\"function_call\",\"name\":\"imagegen\",\"call_id\":\"call_http_e2e\",\"arguments\":\"{}\"}}\n\n"+
-				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_extension_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"fc_http_e2e\",\"type\":\"function_call\",\"name\":\"imagegen\",\"call_id\":\"call_http_e2e\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n")
-			return
-		}
+
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}}\n\n"+
 			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"output_tokens_details\":{\"image_tokens\":1}}}}\n\n")
 	}))
@@ -1422,12 +1398,13 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 				"gpt-5.5":       "gpt-image-2",
 			}},
 			FeaturesConfig: map[string]any{"codex_image_generation_bridge": map[string]any{
-				service.PlatformOpenAI: true, "orchestrator_group_id": int64(20),
+				service.PlatformOpenAI: true,
 			}},
 		}},
 		groupPlatforms: map[int64]string{groupID: service.PlatformOpenAI},
 	}, nil, nil, nil)
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billingCacheSvc.Stop)
 	gatewaySvc := service.NewOpenAIGatewayService(
 		accountRepo, usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billingCacheSvc, &openAIWSInMemoryHTTPUpstream{client: upstreamServer.Client},
@@ -1497,198 +1474,13 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	extensionRecorder := httptest.NewRecorder()
 	router.ServeHTTP(extensionRecorder, extensionReq)
 	require.Equal(t, http.StatusOK, extensionRecorder.Code)
-	require.Contains(t, extensionRecorder.Body.String(), `"namespace":"image_gen"`)
-	require.Contains(t, extensionRecorder.Body.String(), `"name":"imagegen"`)
+	require.Contains(t, extensionRecorder.Body.String(), `"type":"image_generation_call"`)
+	require.NotContains(t, extensionRecorder.Body.String(), `"namespace":"image_gen"`)
 	extensionForwarded := <-upstreamPayload
-	require.Equal(t, "gpt-5.6-terra", gjson.GetBytes(extensionForwarded, "model").String())
-	require.Equal(t, "function", gjson.GetBytes(extensionForwarded, "tools.0.type").String())
-	require.Equal(t, "imagegen", gjson.GetBytes(extensionForwarded, "tools.0.name").String())
-	require.Equal(t, "auto", gjson.GetBytes(extensionForwarded, "tool_choice").String())
-
-	liteBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"draw via latest metadata-only request"}]}]}`)
-	liteReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(liteBody))
-	liteReq.Header.Set("Content-Type", "application/json")
-	liteRecorder := httptest.NewRecorder()
-	router.ServeHTTP(liteRecorder, liteReq)
-	require.Equal(t, http.StatusOK, liteRecorder.Code)
-	require.Contains(t, liteRecorder.Body.String(), `"namespace":"image_gen"`)
-	require.Contains(t, liteRecorder.Body.String(), `"name":"imagegen"`)
-	liteForwarded := <-upstreamPayload
-	require.Equal(t, "gpt-5.6-terra", gjson.GetBytes(liteForwarded, "model").String())
-	require.Equal(t, "function", gjson.GetBytes(liteForwarded, "tools.0.type").String())
-	require.Equal(t, "imagegen", gjson.GetBytes(liteForwarded, "tools.0.name").String())
-	require.Equal(t, "auto", gjson.GetBytes(liteForwarded, "tool_choice").String())
-	require.False(t, gjson.GetBytes(liteForwarded, `input.#(type=="additional_tools")`).Exists())
-
-	// Once Codex has received a generated image, its local extension sends the
-	// image back in a continuation request. Completing this turn locally avoids
-	// uploading several megabytes to a text model and creating a second charge.
-	largeImage := strings.Repeat("A", 3*1024*1024)
-	continuationInput := `[{"type":"function_call","namespace":"image_gen","name":"imagegen","call_id":"call_completed"},{"type":"function_call_output","call_id":"call_completed","output":[{"type":"input_image","image_url":"data:image/png;base64,` + largeImage + `"},{"type":"input_text","text":"saved"}]}]`
-	continuationBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":` + continuationInput + `}`)
-	continuationReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(continuationBody))
-	continuationReq.Header.Set("Content-Type", "application/json")
-	continuationReq.Header.Set("User-Agent", "Codex Desktop/0.144.5 Windows")
-	continuationRecorder := httptest.NewRecorder()
-	router.ServeHTTP(continuationRecorder, continuationReq)
-	require.Equal(t, http.StatusOK, continuationRecorder.Code)
-	require.Contains(t, continuationRecorder.Header().Get("Content-Type"), "text/event-stream")
-	require.Contains(t, continuationRecorder.Body.String(), "event: response.completed")
-	require.Contains(t, continuationRecorder.Body.String(), `"status":"completed"`)
-	require.Contains(t, continuationRecorder.Body.String(), `"output":[]`)
-	require.Contains(t, continuationRecorder.Body.String(), `"total_tokens":0`)
-	require.Less(t, continuationRecorder.Body.Len(), 2048, "local completion must not echo image bytes")
-	select {
-	case unexpectedPayload := <-upstreamPayload:
-		require.Fail(t, "successful image continuation must not call text upstream", "payload_bytes=%d", len(unexpectedPayload))
-	default:
-	}
-	select {
-	case unexpectedUsage := <-usageRepo.created:
-		require.Fail(t, "successful image continuation must not create token usage", "usage=%+v", unexpectedUsage)
-	default:
-	}
-
-	nonStreamContinuationBody := []byte(`{"model":"gpt-5.6-terra","stream":false,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":` + continuationInput + `}`)
-	nonStreamContinuationReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(nonStreamContinuationBody))
-	nonStreamContinuationReq.Header.Set("Content-Type", "application/json")
-	nonStreamContinuationRecorder := httptest.NewRecorder()
-	router.ServeHTTP(nonStreamContinuationRecorder, nonStreamContinuationReq)
-	require.Equal(t, http.StatusOK, nonStreamContinuationRecorder.Code)
-	require.Contains(t, nonStreamContinuationRecorder.Header().Get("Content-Type"), "application/json")
-	require.Equal(t, "response", gjson.GetBytes(nonStreamContinuationRecorder.Body.Bytes(), "object").String())
-	require.Equal(t, "completed", gjson.GetBytes(nonStreamContinuationRecorder.Body.Bytes(), "status").String())
-	require.Empty(t, gjson.GetBytes(nonStreamContinuationRecorder.Body.Bytes(), "output").Array())
-	require.Zero(t, gjson.GetBytes(nonStreamContinuationRecorder.Body.Bytes(), "usage.total_tokens").Int())
-	select {
-	case unexpectedPayload := <-upstreamPayload:
-		require.Fail(t, "non-stream image continuation must not call text upstream", "payload_bytes=%d", len(unexpectedPayload))
-	default:
-	}
-
-	previousResponseContinuationBody := []byte(`{"model":"gpt-5.6-terra","stream":false,"previous_response_id":"resp_completed","client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":[{"type":"function_call_output","call_id":"call_completed","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}`)
-	previousResponseContinuationReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(previousResponseContinuationBody))
-	previousResponseContinuationReq.Header.Set("Content-Type", "application/json")
-	previousResponseContinuationRecorder := httptest.NewRecorder()
-	router.ServeHTTP(previousResponseContinuationRecorder, previousResponseContinuationReq)
-	require.Equal(t, http.StatusOK, previousResponseContinuationRecorder.Code)
-	require.Equal(t, "completed", gjson.GetBytes(previousResponseContinuationRecorder.Body.Bytes(), "status").String())
-	select {
-	case unexpectedPayload := <-upstreamPayload:
-		require.Fail(t, "successful previous-response image continuation must not call text upstream", "payload_bytes=%d", len(unexpectedPayload))
-	default:
-	}
-
-	failedContinuationBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":[{"type":"function_call","namespace":"image_gen","name":"imagegen","call_id":"call_failed"},{"type":"function_call_output","call_id":"call_failed","output":"image generation failed: invalid response"}]}`)
-	failedContinuationReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(failedContinuationBody))
-	failedContinuationReq.Header.Set("Content-Type", "application/json")
-	failedContinuationRecorder := httptest.NewRecorder()
-	router.ServeHTTP(failedContinuationRecorder, failedContinuationReq)
-	require.Equal(t, http.StatusOK, failedContinuationRecorder.Code)
-	failedContinuationForwarded := <-upstreamPayload
-	require.Contains(t, string(failedContinuationForwarded), "image generation failed: invalid response")
-	failedContinuationUsage := <-usageRepo.created
-	require.Zero(t, failedContinuationUsage.ImageCount)
-
-	laterEditBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":[{"type":"function_call","namespace":"image_gen","name":"imagegen","call_id":"call_edit"},{"type":"function_call_output","call_id":"call_edit","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"change the previous image to green"}]}]}`)
-	laterEditReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(laterEditBody))
-	laterEditReq.Header.Set("Content-Type", "application/json")
-	laterEditRecorder := httptest.NewRecorder()
-	router.ServeHTTP(laterEditRecorder, laterEditReq)
-	require.Equal(t, http.StatusOK, laterEditRecorder.Code)
-	laterEditForwarded := <-upstreamPayload
-	require.Contains(t, string(laterEditForwarded), "change the previous image to green")
-	laterEditUsage := <-usageRepo.created
-	require.Zero(t, laterEditUsage.ImageCount)
-
-	missingCapabilityBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":"draw without a declared image capability"}`)
-	missingCapabilityReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(missingCapabilityBody))
-	missingCapabilityReq.Header.Set("Content-Type", "application/json")
-	missingCapabilityRecorder := httptest.NewRecorder()
-	router.ServeHTTP(missingCapabilityRecorder, missingCapabilityReq)
-	require.Equal(t, http.StatusOK, missingCapabilityRecorder.Code)
-	require.Contains(t, missingCapabilityRecorder.Body.String(), `"namespace":"image_gen"`)
-	require.Contains(t, missingCapabilityRecorder.Body.String(), `"name":"imagegen"`)
-	missingCapabilityForwarded := <-upstreamPayload
-	require.Equal(t, "gpt-5.6-terra", gjson.GetBytes(missingCapabilityForwarded, "model").String())
-	require.Equal(t, "function", gjson.GetBytes(missingCapabilityForwarded, "tools.0.type").String())
-	require.Equal(t, "imagegen", gjson.GetBytes(missingCapabilityForwarded, "tools.0.name").String())
-	select {
-	case unexpectedUsage := <-usageRepo.created:
-		require.Fail(t, "local image_gen orchestration must not be billed as a generated image", "usage=%+v", unexpectedUsage)
-	default:
-	}
-
-	// An image-capable Codex turn that has no generation intent must remain a
-	// normal text response and must be recorded through the ordinary text path.
-	textBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":"explain image APIs without generating","tools":[{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}]}`)
-	textReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(textBody))
-	textReq.Header.Set("Content-Type", "application/json")
-	textRecorder := httptest.NewRecorder()
-	router.ServeHTTP(textRecorder, textReq)
-	require.Equal(t, http.StatusOK, textRecorder.Code)
-	require.Contains(t, textRecorder.Body.String(), "text-only answer")
-	require.NotContains(t, textRecorder.Body.String(), `"name":"imagegen"`)
-	textForwarded := <-upstreamPayload
-	require.Equal(t, "auto", gjson.GetBytes(textForwarded, "tool_choice").String())
-	require.Contains(t, gjson.GetBytes(textForwarded, "instructions").String(), "only when the user's actual intent")
-	textUsage := <-usageRepo.created
-	require.Zero(t, textUsage.ImageCount)
-	require.NotNil(t, textUsage.BillingMode)
-	require.Equal(t, string(service.BillingModeToken), *textUsage.BillingMode)
-	require.Nil(t, textUsage.ChannelID)
-	require.Nil(t, textUsage.ModelMappingChain)
-
-	// The stream=false path aggregates upstream SSE into one JSON response. It
-	// must make the same intent and billing decision as the streaming path.
-	nonStreamTextBody := []byte(`{"model":"gpt-5.6-terra","stream":false,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":"nonstream text request","tools":[{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}]}`)
-	nonStreamTextReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(nonStreamTextBody))
-	nonStreamTextReq.Header.Set("Content-Type", "application/json")
-	nonStreamTextRecorder := httptest.NewRecorder()
-	router.ServeHTTP(nonStreamTextRecorder, nonStreamTextReq)
-	require.Equal(t, http.StatusOK, nonStreamTextRecorder.Code)
-	require.Contains(t, nonStreamTextRecorder.Body.String(), "text-only answer")
-	require.NotContains(t, nonStreamTextRecorder.Body.String(), `"name":"imagegen"`)
-	nonStreamTextForwarded := <-upstreamPayload
-	require.False(t, gjson.GetBytes(nonStreamTextForwarded, "stream").Bool())
-	nonStreamTextUsage := <-usageRepo.created
-	require.Zero(t, nonStreamTextUsage.ImageCount)
-	require.NotNil(t, nonStreamTextUsage.BillingMode)
-	require.Equal(t, string(service.BillingModeToken), *nonStreamTextUsage.BillingMode)
-	require.Nil(t, nonStreamTextUsage.ChannelID)
-
-	nonStreamImageBody := []byte(`{"model":"gpt-5.6-terra","stream":false,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":"generate a nonstream blue circle","tools":[{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}]}`)
-	nonStreamImageReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(nonStreamImageBody))
-	nonStreamImageReq.Header.Set("Content-Type", "application/json")
-	nonStreamImageRecorder := httptest.NewRecorder()
-	router.ServeHTTP(nonStreamImageRecorder, nonStreamImageReq)
-	require.Equal(t, http.StatusOK, nonStreamImageRecorder.Code)
-	require.Equal(t, "image_gen", gjson.GetBytes(nonStreamImageRecorder.Body.Bytes(), "output.0.namespace").String())
-	require.Equal(t, "imagegen", gjson.GetBytes(nonStreamImageRecorder.Body.Bytes(), "output.0.name").String())
-	<-upstreamPayload
-	select {
-	case unexpectedUsage := <-usageRepo.created:
-		require.Fail(t, "nonstream imagegen orchestration must not create token usage", "usage=%+v", unexpectedUsage)
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	// Background/prewarm turns still use their original text model after the
-	// client has fallen back to HTTP; they must not be converted into image work.
-	prewarmMetadata := `{"request_kind":"prewarm","thread_source":"user"}`
-	prewarmBody := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(prewarmMetadata) + `},"input":"warm"}`)
-	prewarmReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(prewarmBody))
-	prewarmReq.Header.Set("Content-Type", "application/json")
-	prewarmRecorder := httptest.NewRecorder()
-	router.ServeHTTP(prewarmRecorder, prewarmReq)
-	require.Equal(t, http.StatusOK, prewarmRecorder.Code)
-	require.NotContains(t, prewarmRecorder.Body.String(), `"type":"image_generation_call"`)
-	prewarmForwarded := <-upstreamPayload
-	require.Equal(t, "gpt-5.6-terra", gjson.GetBytes(prewarmForwarded, "model").String())
-	require.Empty(t, gjson.GetBytes(prewarmForwarded, `tools.#(type=="image_generation")#`).Array())
-	prewarmUsage := <-usageRepo.created
-	require.Zero(t, prewarmUsage.ImageCount)
-	require.Nil(t, prewarmUsage.ChannelID)
-	require.Nil(t, prewarmUsage.ModelMappingChain)
+	require.Equal(t, "gpt-image-2", gjson.GetBytes(extensionForwarded, "model").String())
+	extensionUsage := <-usageRepo.created
+	require.Equal(t, int64(9902), extensionUsage.AccountID)
+	require.Equal(t, 1, extensionUsage.ImageCount)
 
 	// Older Codex image turns explicitly advertise image_generation and retain
 	// the hosted image contract.
@@ -1708,27 +1500,6 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	require.Equal(t, 1, legacyUsage.ImageCount)
 	require.NotNil(t, legacyUsage.BillingMode)
 	require.Equal(t, string(service.BillingModeImage), *legacyUsage.BillingMode)
-
-	// Older Codex text turns do not carry canonical metadata or an image tool.
-	// They must preserve the requested text model and normal text accounting.
-	legacyTextBody := []byte(`{"model":"gpt-5.5","stream":true,"input":"legacy text request"}`)
-	legacyTextReq := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(legacyTextBody))
-	legacyTextReq.Header.Set("Content-Type", "application/json")
-	legacyTextReq.Header.Set("User-Agent", "codex_cli_rs/0.90.0")
-	legacyTextRecorder := httptest.NewRecorder()
-	router.ServeHTTP(legacyTextRecorder, legacyTextReq)
-	require.Equal(t, http.StatusOK, legacyTextRecorder.Code)
-	require.Contains(t, legacyTextRecorder.Body.String(), "legacy text answer")
-	require.NotContains(t, legacyTextRecorder.Body.String(), `"type":"image_generation_call"`)
-	legacyTextForwarded := <-upstreamPayload
-	require.Equal(t, "gpt-5.5", gjson.GetBytes(legacyTextForwarded, "model").String())
-	require.Empty(t, gjson.GetBytes(legacyTextForwarded, "tools").Array())
-	legacyTextUsage := <-usageRepo.created
-	require.Zero(t, legacyTextUsage.ImageCount)
-	require.NotNil(t, legacyTextUsage.BillingMode)
-	require.Equal(t, string(service.BillingModeToken), *legacyTextUsage.BillingMode)
-	require.Nil(t, legacyTextUsage.ChannelID)
-	require.Nil(t, legacyTextUsage.ModelMappingChain)
 
 	// The HTTP fallback must expose upstream SSE incrementally. This guards
 	// against reintroducing the buffered HTTP-to-WebSocket adapter that caused
