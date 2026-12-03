@@ -687,7 +687,6 @@ func TestOpenAIGatewayServiceForwardImages_APIKeyGenerationUsesConfiguredV1BaseU
 }
 
 func TestOpenAIGatewayServiceForwardImages_CodexNormalizesURLResponseToBase64(t *testing.T) {
-	t.Skip("V07-T04: L10 Codex url→b64 自动规范化由 V07-T04 接回")
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{"model":"gpt-image-2","prompt":"draw a cat"}`)
 	imageBytes := []byte("\x89PNG\r\n\x1a\nimage-data")
@@ -735,7 +734,6 @@ func TestOpenAIGatewayServiceForwardImages_CodexNormalizesURLResponseToBase64(t 
 }
 
 func TestOpenAIGatewayServiceForwardImages_CodexNormalizesRequestedMultipleImages(t *testing.T) {
-	t.Skip("V07-T04: L10 Codex url→b64 自动规范化由 V07-T04 接回")
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{"model":"gpt-image-2","prompt":"draw two cats","n":2}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(body))
@@ -780,7 +778,6 @@ func TestOpenAIGatewayServiceForwardImages_CodexNormalizesRequestedMultipleImage
 }
 
 func TestOpenAIGatewayServiceForwardImages_CodexNormalizesSingleImageEdit(t *testing.T) {
-	t.Skip("V07-T04: L10 Codex url→b64 自动规范化由 V07-T04 接回")
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{"model":"gpt-image-2","prompt":"make the cat blue","images":[{"image_url":"https://input.example/cat.png"}]}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body))
@@ -864,7 +861,6 @@ func TestOpenAIGatewayServiceForwardImages_NonBridgeClientsKeepURLResponse(t *te
 }
 
 func TestOpenAIGatewayServiceForwardImages_CodexIncompatibleResponseStillReturnsBillableResult(t *testing.T) {
-	t.Skip("V07-T04: L10 Codex 响应适配由 V07-T04 接回")
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{"model":"gpt-image-2","prompt":"draw a cat"}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(body))
