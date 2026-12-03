@@ -4340,12 +4340,9 @@ func (e *MixedChannelError) Error() string {
 }
 
 func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) error {
-	account, err := s.accountRepo.GetByID(ctx, id)
-	if err != nil {
-		return err
-	}
 	// 影子没有独立额度可重置；重置请求若落到母账号，影子会随母账号状态一起恢复。
-	if account.IsShadow() {
+	// 查询失败时不做拦截，保持原子重置的原有错误路径（不额外引入一次必失败的前置读）。
+	if account, err := s.accountRepo.GetByID(ctx, id); err == nil && account.IsShadow() {
 		return infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_QUOTA_RESET_REJECTED",
 			"spark shadow accounts have no quota to reset; reset the parent account instead")
 	}
