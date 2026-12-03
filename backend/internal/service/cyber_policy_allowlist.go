@@ -48,3 +48,19 @@ func (s *SettingService) IsCyberPolicyUserAllowlisted(ctx context.Context, userI
 func (s *OpenAIGatewayService) CyberPolicyLogOnly(ctx context.Context, apiKey *APIKey) bool {
 	return s != nil && apiKey != nil && s.settingService.IsCyberPolicyUserAllowlisted(ctx, apiKey.UserID)
 }
+
+// IsCyberPolicyUserAllowlisted 便捷函数，用于字符串格式的允许名单（用于测试和简化调用）。
+// 格式：逗号分隔的用户 ID 字符串。
+func IsCyberPolicyUserAllowlisted(allowlistStr, userID string) bool {
+	if allowlistStr == "" {
+		return false
+	}
+	// 解析允许名单（逗号分隔）
+	parts := strings.FieldsFunc(allowlistStr, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+	for _, part := range parts {
+		if strings.EqualFold(strings.TrimSpace(part), strings.TrimSpace(userID)) {
+			return true
+		}
+	}
+	return false
+}

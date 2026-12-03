@@ -6148,3 +6148,11 @@ func (s *SettingService) GetCyberSessionBlockRuntime(ctx context.Context) (bool,
 	return enabled, ttl
 }
 
+// GetCyberPolicyUserAllowlist 返回 cyber_policy_user_allowlist 设置值（原始字符串）。
+func (s *SettingService) GetCyberPolicyUserAllowlist(ctx context.Context) string {
+	if s == nil || s.settingRepo == nil {
+		return ""
+	}
+	allowlistStr, _ := s.settingRepo.GetValue(ctx, "cyber_policy_user_allowlist")
+	return strings.TrimSpace(allowlistStr)
+}

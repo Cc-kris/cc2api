@@ -25,8 +25,16 @@ type CyberSessionBlockStore interface {
 const cyberSessionTranscriptLookupOverflowBlockKey = "transcript_lookup_limit_exceeded"
 
 // explicitOpenAISessionID 从请求头或body中提取session ID。
+// 优先本地 Codex/Claude 信号，再叠加标准 OpenAI 信号。
 func explicitOpenAISessionID(c *gin.Context, body []byte) string {
 	if c != nil {
+		// 本地 Codex/Claude 信号优先
+		for _, header := range []string{"x-codex-session-id", "x-claude-code-session-id"} {
+			if value := strings.TrimSpace(c.GetHeader(header)); value != "" {
+				return value
+			}
+		}
+		// 标准 OpenAI 信号
 		for _, header := range []string{"session-id", "session_id", "conversation_id", "X-Session-Affinity"} {
 			if value := strings.TrimSpace(c.GetHeader(header)); value != "" {
 				return value
@@ -82,7 +90,7 @@ func CyberSessionScopeKey(apiKeyID int64, clientIP, userAgent string) string {
 }
 
 func hashCyberSessionBlockKey(apiKeyID int64, raw string) string {
-	if raw == "" {
+	if apiKeyID <= 0 || raw == "" {
 		return ""
 	}
 	isolated := isolateOpenAISessionID(apiKeyID, raw)

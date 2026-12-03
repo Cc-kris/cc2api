@@ -284,6 +284,15 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			return nil, poolModeStatusFailover(resp, account)
 		}
+		// 检测 cyber_policy：标记但不 failover
+		if detected, code, msg := detectOpenAICyberPolicy(respBody); detected {
+			MarkOpsCyberPolicy(c, CyberPolicyMark{
+				Code:           code,
+				Message:        msg,
+				Body:           string(respBody),
+				UpstreamStatus: resp.StatusCode,
+			})
+		}
 		if s.shouldFailoverOpenAIUpstreamResponse(ctx, resp.StatusCode, upstreamMsg, respBody) {
 			upstreamDetail := ""
 			if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
