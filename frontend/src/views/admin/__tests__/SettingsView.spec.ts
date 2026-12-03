@@ -1773,4 +1773,33 @@ describe("admin SettingsView platform quota matrix", () => {
     // 不管输入是什么，提交值应为 null（而非 "" 或 NaN）
     expect(quotas["anthropic"]?.["daily"]).toBe(null);
   });
+
+  it("exposes the OpenAI Fast rule summary with an accessible name from its rule header", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_fast_policy_settings: {
+        rules: [
+          {
+            service_tier: "priority",
+            action: "block",
+            scope: "all",
+            user_ids: [42],
+            model_whitelist: ["gpt-5"],
+            fallback_action: "pass",
+          },
+        ],
+      },
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const title = wrapper.find("#openai-fast-rule-title-0");
+    const summary = wrapper.find("#openai-fast-rule-summary-0");
+    expect(title.exists()).toBe(true);
+    expect(summary.exists()).toBe(true);
+    expect(summary.attributes("aria-labelledby")).toBe("openai-fast-rule-title-0");
+    expect(summary.attributes("role")).toBe("region");
+    expect(summary.text().length).toBeGreaterThan(0);
+  });
 });
