@@ -26,11 +26,12 @@ const (
 )
 
 type DataPayload struct {
-	Type       string        `json:"type,omitempty"`
-	Version    int           `json:"version,omitempty"`
-	ExportedAt string        `json:"exported_at"`
-	Proxies    []DataProxy   `json:"proxies"`
-	Accounts   []DataAccount `json:"accounts"`
+	Type            string        `json:"type,omitempty"`
+	Version         int           `json:"version,omitempty"`
+	ExportedAt      string        `json:"exported_at"`
+	Proxies         []DataProxy   `json:"proxies"`
+	Accounts        []DataAccount `json:"accounts"`
+	SkippedShadows  int           `json:"skipped_shadows,omitempty"`
 }
 
 type DataProxy struct {
@@ -140,8 +141,14 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 	}
 
 	dataAccounts := make([]DataAccount, 0, len(accounts))
+	skippedShadows := 0
 	for i := range accounts {
 		acc := accounts[i]
+		// Skip shadow accounts (AC185)
+		if acc.IsShadow() {
+			skippedShadows++
+			continue
+		}
 		var proxyKey *string
 		if acc.ProxyID != nil {
 			if key, ok := proxyKeyByID[*acc.ProxyID]; ok {
@@ -177,9 +184,10 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 	}
 
 	payload := DataPayload{
-		ExportedAt: time.Now().UTC().Format(time.RFC3339),
-		Proxies:    dataProxies,
-		Accounts:   dataAccounts,
+		ExportedAt:     time.Now().UTC().Format(time.RFC3339),
+		Proxies:        dataProxies,
+		Accounts:       dataAccounts,
+		SkippedShadows: skippedShadows,
 	}
 
 	response.Success(c, payload)
