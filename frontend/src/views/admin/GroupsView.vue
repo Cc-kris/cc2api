@@ -1455,6 +1455,98 @@
           </div>
         </div>
 
+        <!-- OpenAI Fast 分组开关（仅 openai 平台） -->
+        <div
+          v-if="createForm.platform === 'openai'"
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
+        >
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.openaiFast.title") }}
+          </h4>
+
+          <!-- Force OpenAI Fast toggle -->
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiFast.force")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  createForm.force_openai_fast
+                    ? t("admin.groups.openaiFast.forceEnabled")
+                    : t("admin.groups.openaiFast.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              @click="
+                createForm.force_openai_fast = !createForm.force_openai_fast
+              "
+              data-testid="create-force-openai-fast"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+              :class="
+                createForm.force_openai_fast
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  createForm.force_openai_fast
+                    ? 'translate-x-6'
+                    : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.openaiFast.hint") }}
+          </p>
+
+          <!-- Free OpenAI Fast toggle -->
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiFast.free")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  createForm.free_openai_fast
+                    ? t("admin.groups.openaiFast.freeEnabled")
+                    : t("admin.groups.openaiFast.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              @click="
+                createForm.free_openai_fast = !createForm.free_openai_fast
+              "
+              data-testid="create-free-openai-fast"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+              :class="
+                createForm.free_openai_fast
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  createForm.free_openai_fast
+                    ? 'translate-x-6'
+                    : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.openaiFast.freeHint") }}
+          </p>
+        </div>
+
         <!-- 账号过滤控制（仅存在 OAuth/隐私状态的账号平台） -->
         <div
           v-if="
@@ -2869,6 +2961,98 @@
           </div>
         </div>
 
+        <!-- OpenAI Fast 分组开关（仅 openai 平台） -->
+        <div
+          v-if="editForm.platform === 'openai'"
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
+        >
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.openaiFast.title") }}
+          </h4>
+
+          <!-- Force OpenAI Fast toggle -->
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiFast.force")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  editForm.force_openai_fast
+                    ? t("admin.groups.openaiFast.forceEnabled")
+                    : t("admin.groups.openaiFast.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              @click="
+                editForm.force_openai_fast = !editForm.force_openai_fast
+              "
+              data-testid="edit-force-openai-fast"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+              :class="
+                editForm.force_openai_fast
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  editForm.force_openai_fast
+                    ? 'translate-x-6'
+                    : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.openaiFast.hint") }}
+          </p>
+
+          <!-- Free OpenAI Fast toggle -->
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiFast.free")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  editForm.free_openai_fast
+                    ? t("admin.groups.openaiFast.freeEnabled")
+                    : t("admin.groups.openaiFast.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              @click="
+                editForm.free_openai_fast = !editForm.free_openai_fast
+              "
+              data-testid="edit-free-openai-fast"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+              :class="
+                editForm.free_openai_fast
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  editForm.free_openai_fast
+                    ? 'translate-x-6'
+                    : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.openaiFast.freeHint") }}
+          </p>
+        </div>
+
         <!-- 账号过滤控制（仅存在 OAuth/隐私状态的账号平台） -->
         <div
           v-if="
@@ -3710,6 +3894,9 @@ const createForm = reactive({
   failover_on_any_error: true,
 	long_context_pricing_enabled: true,
 	model_pricing_json: "{}",
+  // OpenAI Fast 分组开关（仅 openai 平台）
+  force_openai_fast: false,
+  free_openai_fast: false,
 });
 
 const createAllowImageGeneration = computed({
@@ -4058,6 +4245,9 @@ const editForm = reactive({
   rpm_limit: 0 as number,
   // 任意错误换号（分组级，默认开启）
   failover_on_any_error: true,
+  // OpenAI Fast 分组开关（仅 openai 平台）
+  force_openai_fast: false,
+  free_openai_fast: false,
 });
 
 type ImagePricingFormState = {

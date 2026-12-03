@@ -211,6 +211,9 @@ type CreateGroupRequest struct {
 	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
 	// 任意错误换号开关；不传默认开启
 	FailoverOnAnyError *bool `json:"failover_on_any_error"`
+	// OpenAI Fast flags (V07-T34): force_openai_fast and free_openai_fast
+	ForceOpenAIFast *bool `json:"force_openai_fast"`
+	FreeOpenAIFast  *bool `json:"free_openai_fast"`
 	// 从指定分组复制账号（创建后自动绑定）
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }
@@ -267,6 +270,9 @@ type UpdateGroupRequest struct {
 	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
 	// 任意错误换号开关；nil 表示不改动
 	FailoverOnAnyError *bool `json:"failover_on_any_error"`
+	// OpenAI Fast flags (V07-T34): nil 表示不改动
+	ForceOpenAIFast *bool `json:"force_openai_fast"`
+	FreeOpenAIFast  *bool `json:"free_openai_fast"`
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }
@@ -403,6 +409,8 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		LongContextPricingProvided:      req.LongContextPricingEnabled != nil,
 		ModelPricing:                    req.ModelPricing,
 		FailoverOnAnyError:              req.FailoverOnAnyError,
+		ForceOpenAIFast:                 req.ForceOpenAIFast != nil && *req.ForceOpenAIFast,
+		FreeOpenAIFast:                  req.FreeOpenAIFast != nil && *req.FreeOpenAIFast,
 		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {
@@ -474,6 +482,8 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		LongContextPricingEnabled:       req.LongContextPricingEnabled,
 		ModelPricing:                    req.ModelPricing,
 		FailoverOnAnyError:              req.FailoverOnAnyError,
+		ForceOpenAIFast:                 req.ForceOpenAIFast,
+		FreeOpenAIFast:                  req.FreeOpenAIFast,
 		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {

@@ -111,6 +111,10 @@ type APIKeyAuthGroupSnapshot struct {
 	// FailoverOnAnyError 分组级任意错误换号开关；nil（旧缓存条目）视为开启。
 	FailoverOnAnyError *bool `json:"failover_on_any_error,omitempty"`
 
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast bool `json:"force_openai_fast"`
+	FreeOpenAIFast  bool `json:"free_openai_fast"`
+
 	// LongContextPricingEnabled 分组长上下文定价开关，售价侧目录阶梯门控（V03-R10）。
 	LongContextPricingEnabled bool `json:"long_context_pricing_enabled"`
 }

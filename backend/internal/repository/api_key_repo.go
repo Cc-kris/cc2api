@@ -753,6 +753,8 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		LongContextPricingEnabled:       g.LongContextPricingEnabled,
 		ModelPricing:                    decodeGroupModelPricing(g.ModelPricing),
 		FailoverOnAnyError:              g.FailoverOnAnyError,
+		ForceOpenAIFast:                 g.ForceOpenaiFast,
+		FreeOpenAIFast:                  g.FreeOpenaiFast,
 		CreatedAt:                       g.CreatedAt,
 		UpdatedAt:                       g.UpdatedAt,
 	}

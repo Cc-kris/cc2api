@@ -114,6 +114,10 @@ const (
 	FieldModelPricing = "model_pricing"
 	// FieldFailoverOnAnyError holds the string denoting the failover_on_any_error field in the database.
 	FieldFailoverOnAnyError = "failover_on_any_error"
+	// FieldForceOpenaiFast holds the string denoting the force_openai_fast field in the database.
+	FieldForceOpenaiFast = "force_openai_fast"
+	// FieldFreeOpenaiFast holds the string denoting the free_openai_fast field in the database.
+	FieldFreeOpenaiFast = "free_openai_fast"
 	// EdgeAPIKeys holds the string denoting the api_keys edge name in mutations.
 	EdgeAPIKeys = "api_keys"
 	// EdgeRedeemCodes holds the string denoting the redeem_codes edge name in mutations.
@@ -238,6 +242,8 @@ var Columns = []string{
 	FieldLongContextPricingEnabled,
 	FieldModelPricing,
 	FieldFailoverOnAnyError,
+	FieldForceOpenaiFast,
+	FieldFreeOpenaiFast,
 }
 
 var (
@@ -341,6 +347,10 @@ var (
 	DefaultModelPricing map[string]interface{}
 	// DefaultFailoverOnAnyError holds the default value on creation for the "failover_on_any_error" field.
 	DefaultFailoverOnAnyError bool
+	// DefaultForceOpenaiFast holds the default value on creation for the "force_openai_fast" field.
+	DefaultForceOpenaiFast bool
+	// DefaultFreeOpenaiFast holds the default value on creation for the "free_openai_fast" field.
+	DefaultFreeOpenaiFast bool
 )
 
 // OrderOption defines the ordering options for the Group queries.
@@ -559,6 +569,16 @@ func ByLongContextPricingEnabled(opts ...sql.OrderTermOption) OrderOption {
 // ByFailoverOnAnyError orders the results by the failover_on_any_error field.
 func ByFailoverOnAnyError(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldFailoverOnAnyError, opts...).ToFunc()
+}
+
+// ByForceOpenaiFast orders the results by the force_openai_fast field.
+func ByForceOpenaiFast(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldForceOpenaiFast, opts...).ToFunc()
+}
+
+// ByFreeOpenaiFast orders the results by the free_openai_fast field.
+func ByFreeOpenaiFast(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFreeOpenaiFast, opts...).ToFunc()
 }
 
 // ByAPIKeysCount orders the results by api_keys count.

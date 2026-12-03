@@ -90,6 +90,8 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetLongContextPricingEnabled(groupIn.LongContextPricingEnabled).
 		SetModelPricing(groupModelPricingJSON(groupIn.ModelPricing)).
 		SetFailoverOnAnyError(groupIn.FailoverOnAnyError).
+		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
+		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
 		SetNillableDuplicateOperationID(nonEmptyStringPtr(groupIn.DuplicateOperationID))
 
 	if groupIn.VideoModelPrices != nil {
@@ -180,7 +182,9 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetRpmLimit(groupIn.RPMLimit).
 		SetLongContextPricingEnabled(groupIn.LongContextPricingEnabled).
 		SetModelPricing(groupModelPricingJSON(groupIn.ModelPricing)).
-		SetFailoverOnAnyError(groupIn.FailoverOnAnyError)
+		SetFailoverOnAnyError(groupIn.FailoverOnAnyError).
+		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
+		SetFreeOpenaiFast(groupIn.FreeOpenAIFast)
 
 	// 显式处理可空字段：nil 需要 clear，非 nil 需要 set。
 	if groupIn.DailyLimitUSD != nil {

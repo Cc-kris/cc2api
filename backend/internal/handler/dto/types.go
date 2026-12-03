@@ -175,6 +175,9 @@ type AdminGroup struct {
 	SortOrder                 int                                  `json:"sort_order"`
 	LongContextPricingEnabled bool                                 `json:"long_context_pricing_enabled"`
 	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast bool `json:"force_openai_fast"`
+	FreeOpenAIFast  bool `json:"free_openai_fast"`
 }
 
 type Account struct {

@@ -170,6 +170,8 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 		SortOrder:                   g.SortOrder,
 		LongContextPricingEnabled:   g.LongContextPricingEnabled,
 		ModelPricing:                g.ModelPricing,
+		ForceOpenAIFast:             g.ForceOpenAIFast,
+		FreeOpenAIFast:              g.FreeOpenAIFast,
 	}
 	if len(g.AccountGroups) > 0 {
 		out.AccountGroups = make([]AccountGroup, 0, len(g.AccountGroups))
