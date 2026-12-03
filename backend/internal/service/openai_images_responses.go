@@ -401,6 +401,10 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
 	tool := []byte(`{"type":"image_generation","action":"","model":""}`)
 	tool, _ = sjson.SetBytes(tool, "action", action)
 	tool, _ = sjson.SetBytes(tool, "model", strings.TrimSpace(toolModel))
+	outputFormat := strings.TrimSpace(parsed.OutputFormat)
+	if outputFormat == "" {
+		outputFormat = "png"
+	}
 	if shouldPassOpenAIImagesN(toolModel, parsed.N) {
 		tool, _ = sjson.SetBytes(tool, "n", parsed.N)
 	}
@@ -412,7 +416,7 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
 		{path: "size", value: parsed.Size},
 		{path: "quality", value: parsed.Quality},
 		{path: "background", value: parsed.Background},
-		{path: "output_format", value: parsed.OutputFormat},
+		{path: "output_format", value: outputFormat},
 		{path: "moderation", value: parsed.Moderation},
 		{path: "style", value: parsed.Style},
 	} {
@@ -2063,16 +2067,8 @@ func (s *OpenAIGatewayService) coolOpenAIImagesOAuthTool(ctx context.Context, ac
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
-	cooldown := openAIImagesOAuthUnavailableDefaultCooldown
-	if s.settingService != nil {
-		settings, err := s.settingService.GetOpenAIImagesOAuthUnavailableCooldownSettings(stateCtx)
-		if err != nil {
-			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images OAuth tool cooldown setting read failed error=%v", err)
-		} else {
-			cooldown = time.Duration(settings.CooldownMinutes) * time.Minute
-		}
-	}
-	resetAt := time.Now().Add(cooldown)
+	// 可配置冷却（V07-T64）落地前沿用默认 30 分钟，避免提前引入未接线设置。
+	resetAt := time.Now().Add(openAIImagesOAuthUnavailableDefaultCooldown)
 	if err := s.accountRepo.SetModelRateLimit(stateCtx, account.ID, openAIImageGenerationRateLimitKey, resetAt); err != nil {
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images OAuth tool cooldown write failed account_id=%d error=%v", account.ID, err)
 		return

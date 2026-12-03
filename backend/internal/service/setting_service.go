@@ -6098,14 +6098,3 @@ func validateCacheManagementConfig(cfg CacheManagementConfig) error {
 	}
 	return nil
 }
-
-// OpenAIImagesOAuthUnavailableCooldownSettings 是 OpenAI Images OAuth 不可用时的冷却设置
-type OpenAIImagesOAuthUnavailableCooldownSettings struct {
-	CooldownMinutes int `json:"cooldown_minutes"`
-}
-
-// GetOpenAIImagesOAuthUnavailableCooldownSettings 返回 Images OAuth 不可用时的冷却时间设置
-func (s *SettingService) GetOpenAIImagesOAuthUnavailableCooldownSettings(ctx context.Context) (*OpenAIImagesOAuthUnavailableCooldownSettings, error) {
-	// 本地无实现，返回默认 10 分钟冷却时间
-	return &OpenAIImagesOAuthUnavailableCooldownSettings{CooldownMinutes: 10}, nil
-}

@@ -492,6 +492,9 @@ func applyOpenAIImagesDefaults(req *OpenAIImagesRequest) {
 	if req.N <= 0 {
 		req.N = 1
 	}
+	if strings.TrimSpace(req.OutputFormat) == "" {
+		req.OutputFormat = "png"
+	}
 	if strings.TrimSpace(req.Model) != "" {
 		req.Model = strings.TrimSpace(req.Model)
 		return
@@ -517,14 +520,12 @@ func isGrokImageGenerationModel(model string) bool {
 }
 
 func validateOpenAIImagesModel(model string) error {
-	model = strings.TrimSpace(model)
-	if isOpenAIImageGenerationModel(model) {
-		return nil
+	// 本地 fork 允许把第三方图片模型（如 NovelAI）直接透传给兼容上游；
+	// 上游的严格 image-model 校验只适用于 Gemini 兼容路径。
+	if strings.TrimSpace(model) == "" {
+		return fmt.Errorf("images endpoint requires a model")
 	}
-	if model == "" {
-		return fmt.Errorf("images endpoint requires an image model")
-	}
-	return fmt.Errorf("images endpoint requires an image model, got %q", model)
+	return nil
 }
 
 // Keep this separate from isOpenAIImageGenerationModel: that predicate also
@@ -1552,7 +1553,8 @@ func normalizeOpenAIImageBase64(raw string) string {
 		}
 	}
 	raw = strings.TrimSpace(raw)
-	raw = strings.TrimRight(raw, "=") + strings.Repeat("=", (4-len(raw)%4)%4)
+	raw = strings.TrimRight(raw, "=")
+	raw += strings.Repeat("=", (4-len(raw)%4)%4)
 	if raw == "" {
 		return ""
 	}
