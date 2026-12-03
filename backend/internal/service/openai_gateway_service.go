@@ -245,6 +245,7 @@ type OpenAIUsage struct {
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens,omitempty"`
 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+	ImageCacheReadTokens     int `json:"image_cache_read_tokens,omitempty"`
 	// ResponseServiceTier is the processing tier declared by the response body or
 	// terminal event ("priority" / "default" / "flex" / "scale"); "" when absent.
 	ResponseServiceTier string `json:"-"`
@@ -256,7 +257,8 @@ func (u *OpenAIUsage) hasObservedTokens() bool {
 		return false
 	}
 	return u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheCreationInputTokens > 0 ||
-		u.CacheReadInputTokens > 0 || u.ImageInputTokens > 0 || u.ImageOutputTokens > 0
+		u.CacheReadInputTokens > 0 || u.ImageInputTokens > 0 || u.ImageOutputTokens > 0 ||
+		u.ImageCacheReadTokens > 0
 }
 
 // claudeUsageFromOpenAIUsage 把 OpenAI 用量换算成 Claude 口径（input 不含缓存读），
@@ -354,6 +356,10 @@ type OpenAIForwardResult struct {
 	// Empty when no mapping was applied (requested model was used as-is).
 	UpstreamModel    string
 	UpstreamEndpoint string
+	// UpstreamResponseModel is captured from the raw successful upstream
+	// response before any client-facing rewrite or protocol conversion.
+	UpstreamResponseModel         string
+	UpstreamResponseModelConflict bool
 	// ServiceTier records the OpenAI Responses API service tier requested by the
 	// client, e.g. "priority" / "flex". Nil means the request did not specify a
 	// recognized tier. Usage recording lowers it to UpstreamResponseServiceTier
@@ -372,7 +378,6 @@ type OpenAIForwardResult struct {
 	UpstreamBillingPayload []byte
 	ResponseHeaders        http.Header
 	// V03-R11 用量审计（只读，不参与计费）
-	UpstreamResponseModel    string
 	RequestedReasoningEffort *string
 	// UpstreamHeaders 是直接上游的响应头快照，记账时按账户配置解析 upstream_request_id；WS 轮次为空。
 	UpstreamHeaders       http.Header
