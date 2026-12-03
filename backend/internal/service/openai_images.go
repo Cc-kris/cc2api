@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	openaiutil "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/imroc/req/v3"
@@ -671,7 +672,20 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		parsed.Endpoint,
 		account.Type,
 	)
-	forwardBody, forwardContentType, err := rewriteOpenAIImagesModel(body, parsed.ContentType, upstreamModel)
+	// Codex bridge clients receive inline bytes, so the upstream request asks for
+	// b64_json unless the client chose a format. Explicit client fields are kept.
+	responseFormat := strings.TrimSpace(parsed.ResponseFormat)
+	if responseFormat == "" && CodexImageResponseAdapterEnabled(c) &&
+		openaiutil.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator")) {
+		responseFormat = "b64_json"
+	}
+	forwardBody, forwardContentType, err := rewriteOpenAIImagesRequest(
+		body,
+		parsed.ContentType,
+		upstreamModel,
+		parsed.OutputFormat,
+		responseFormat,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -808,7 +822,27 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	} else {
 		nonStreamUsage, nonStreamCount, nonStreamSizes, err := s.handleOpenAIImagesNonStreamingResponse(upstreamCtx, resp, c, account, parsed)
 		if err != nil {
-			return nil, err
+			if nonStreamCount <= 0 {
+				nonStreamCount = parsed.N
+			}
+			// The provider completed a billable image request even though its
+			// response could not be adapted for the client. Preserve the successful
+			// image count so billing follows upstream completion rather than client
+			// rendering capability.
+			return &OpenAIForwardResult{
+				RequestID:        resp.Header.Get("x-request-id"),
+				Usage:            nonStreamUsage,
+				Model:            requestModel,
+				UpstreamModel:    upstreamModel,
+				Stream:           parsed.Stream,
+				ResponseHeaders:  resp.Header.Clone(),
+				Duration:         time.Since(startTime),
+				ImageEndpoint:    true,
+				ImageCount:       nonStreamCount,
+				ImageSize:        parsed.SizeTier,
+				ImageInputSize:   parsed.Size,
+				ImageOutputSizes: nonStreamSizes,
+			}, err
 		}
 		usage = nonStreamUsage
 		imageCount = resolveBillableImageCount(nonStreamCount, parsed.N, imageCountBillingEnabled(getAPIKeyFromContext(c)))
@@ -984,11 +1018,40 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 	account *Account,
 	parsed *OpenAIImagesRequest,
 ) (OpenAIUsage, int, []string, error) {
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	// The Handler stores the final channel + client decision. Retain the header
+	// check here as defense in depth for direct service callers.
+	isCodexClient := CodexImageResponseAdapterEnabled(c) &&
+		openaiutil.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator"))
+	responseBody := io.Reader(resp.Body)
+	if isCodexClient {
+		responseBody = io.LimitReader(resp.Body, codexImageMaxResponseJSONBytes+1)
+	}
+	body, err := ReadUpstreamResponseBody(io.NopCloser(responseBody), s.cfg, c, openAITooLargeError)
 	if err != nil {
+		if isCodexClient {
+			s.writeCodexImageIncompatibleResponse(c, resp)
+		}
 		return OpenAIUsage{}, 0, nil, err
 	}
+	if isCodexClient && len(body) > codexImageMaxResponseJSONBytes {
+		s.writeCodexImageIncompatibleResponse(c, resp)
+		return OpenAIUsage{}, 0, nil, fmt.Errorf("codex image response exceeds %d bytes", codexImageMaxResponseJSONBytes)
+	}
 	body = s.backfillOpenAIImagesB64JSON(ctx, account, parsed, body)
+	usage, _ := extractOpenAIUsageFromJSONBytes(body)
+	imageCount := extractOpenAIImageCountFromJSONBytes(body)
+	imageSizes := collectOpenAIResponseImageOutputSizesFromJSONBytes(body)
+	if isCodexClient {
+		// Codex only accepts inline b64_json. Normalize URL-only or other
+		// OpenAI-compatible variants after the upstream backfill has run.
+		normalized, normalizeErr := s.normalizeCodexImagesResponse(ctx, body, parsed.N, parsed.Size)
+		if normalizeErr != nil {
+			s.writeCodexImageIncompatibleResponse(c, resp)
+			return usage, imageCount, imageSizes, normalizeErr
+		}
+		body = normalized
+		imageSizes = collectOpenAIResponseImageOutputSizesFromJSONBytes(body)
+	}
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := "application/json"
 	if s.cfg != nil && !s.cfg.Security.ResponseHeaders.Enabled {
@@ -997,9 +1060,23 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 		}
 	}
 	c.Data(resp.StatusCode, contentType, body)
+	return usage, imageCount, imageSizes, nil
+}
 
-	usage, _ := extractOpenAIUsageFromJSONBytes(body)
-	return usage, extractOpenAIImageCountFromJSONBytes(body), collectOpenAIResponseImageOutputSizesFromJSONBytes(body), nil
+func (s *OpenAIGatewayService) writeCodexImageIncompatibleResponse(c *gin.Context, resp *http.Response) {
+	if c == nil || c.Writer == nil || c.Writer.Written() {
+		return
+	}
+	if resp != nil {
+		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	}
+	// The upstream image request already returned 2xx and may already be billed.
+	// Use a non-retryable client status so Codex does not replay the paid image
+	// operation merely because the provider response could not be adapted.
+	c.JSON(http.StatusUnprocessableEntity, gin.H{"error": gin.H{
+		"message": "Image provider returned an incompatible image response",
+		"type":    "image_response_incompatible",
+	}})
 }
 
 func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
