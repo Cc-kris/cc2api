@@ -17,15 +17,24 @@ type codexModelsHTTPUpstreamStub struct {
 	request  *http.Request
 	response *http.Response
 	err      error
+	// do lets a test vary the response per call (e.g. direct endpoint 404 then
+	// Responses fallback). When nil the fixed response/err fields are used.
+	do func(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error)
 }
 
-func (s *codexModelsHTTPUpstreamStub) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+func (s *codexModelsHTTPUpstreamStub) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
 	s.request = req
+	if s.do != nil {
+		return s.do(req, proxyURL, accountID, accountConcurrency)
+	}
 	return s.response, s.err
 }
 
 func (s *codexModelsHTTPUpstreamStub) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
 	s.request = req
+	if s.do != nil {
+		return s.do(req, "", 0, 0)
+	}
 	return s.response, s.err
 }
 
