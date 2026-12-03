@@ -732,7 +732,6 @@ func inputContainsImageGenerationTool(rawInput any) bool {
 	return false
 }
 
-
 func hasOpenAIInputImage(reqBody map[string]any) bool {
 	if reqBody == nil {
 		return false

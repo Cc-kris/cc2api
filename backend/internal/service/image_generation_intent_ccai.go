@@ -132,11 +132,9 @@ func ClassifyCodexImageRequest(requestedModel, mappedModel string, body []byte) 
 		return decision
 	}
 	if decision.Role == CodexRequestRoleUserTurn {
-		// Current Codex Desktop builds can keep image_gen in the local runtime
-		// without serializing the namespace in the request. Canonical user-turn
-		// metadata is therefore the stable signal for restoring the local tool
-		// route, which gives the client a displayable local image result.
-		decision.Execution = CodexImageExecutionExtension
+		// A metadata-only user turn is an image turn for a dedicated image channel:
+		// route it to the hosted image tool on the HTTP upstream.
+		decision.Execution = CodexImageExecutionHostedImage
 		return decision
 	}
 	if decision.HasMetadata {
@@ -152,7 +150,7 @@ func ClassifyCodexImageRequest(requestedModel, mappedModel string, body []byte) 
 	// with no image tool must keep the requested text model instead of inheriting
 	// the channel's image mapping.
 	if !decision.HasMetadata {
-		decision.Execution = CodexImageExecutionTextBypass
+		decision.Execution = CodexImageExecutionHostedImage
 		decision.LegacyFallback = true
 	}
 	return decision

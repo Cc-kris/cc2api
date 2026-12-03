@@ -1439,22 +1439,11 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
 	router.POST("/openai/v1/responses", h.Responses)
 
-	// Codex first attempts WebSocket. A channel-managed image group must reject
-	// the upgrade before accepting it so the client can natively retry over HTTP.
-	upgradeReq := httptest.NewRequest(http.MethodGet, "/openai/v1/responses", nil)
-	upgradeReq.Header.Set("Connection", "Upgrade")
-	upgradeReq.Header.Set("Upgrade", "websocket")
-	upgradeReq.Header.Set("User-Agent", "Codex Desktop/0.144.0-alpha.4 Windows")
-	upgradeRecorder := httptest.NewRecorder()
-	router.ServeHTTP(upgradeRecorder, upgradeReq)
-	require.Equal(t, http.StatusUpgradeRequired, upgradeRecorder.Code)
-	require.Contains(t, upgradeRecorder.Body.String(), "Codex image channels require HTTPS Responses transport")
-	select {
-	case <-upstreamPayload:
-		require.Fail(t, "WebSocket handshake rejection must not call an upstream account")
-	default:
-	}
-
+	// Upstream 9002412fe removes the blanket 426 handshake rejection: Codex may
+	// open a WS for the channel, and a hosted-image first frame falls back to the
+	// HTTP Responses stream inside the accepted connection (covered by the
+	// openai_gateway_handler_codex_ws_t06_test.go cases). This test keeps the
+	// HTTP-side contract for the same channel.
 	metadata := `{"request_kind":"turn","thread_source":"user"}`
 	body := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":"draw a blue paper airplane","tools":[{"type":"image_generation"}]}`)
 	req := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(body))
