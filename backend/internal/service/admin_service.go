@@ -387,7 +387,7 @@ func dropDeprecatedUpstreamWarningExtra(extra map[string]any) {
 func platformSpecificBulkUpdateFieldsPresent(credentials, extra map[string]any) bool {
 	for _, key := range []string{
 		"openai_compact_mode", "openai_oauth_responses_websockets_v2_mode", "openai_oauth_responses_websockets_v2_enabled",
-		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_identity_mode", "structured_output_mode",
+		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_fingerprint_mode", "structured_output_mode",
 	} {
 		if _, ok := extra[key]; ok {
 			return true
@@ -2863,6 +2863,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err != nil {
 		return nil, err
 	}
+	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	// 绑定分组
 	groupIDs := input.GroupIDs
 	// 如果没有指定分组,自动绑定对应平台的默认分组
@@ -3041,7 +3042,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
 		account.Credentials = SanitizeStoredCredentials(MergePreservingSensitiveCreds(account.Credentials, input.Credentials))
 	}
-	// Extra 使用 map：需要区分“未提供(nil)”与“显式清空({})”。
+	// Extra 使用 map：需要区分"未提供(nil)"与"显式清空({})"。
 	// 关闭配额限制时前端会删除 quota_* 键并提交 extra:{}，此时也必须落库。
 	if input.Extra != nil {
 		normalizedExtra, normalizeErr := normalizeGrokMediaEligibilityUpdateExtra(account, input, input.Extra)
@@ -3049,6 +3050,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, normalizeErr
 		}
 		input.Extra = normalizedExtra
+		input.Extra = prepareCodexFingerprintExtraForUpdate(account, input.Extra)
 		dropDeprecatedUpstreamWarningExtra(input.Extra)
 		// 保留配额用量字段，防止编辑账号时意外重置
 		for _, key := range []string{"quota_used", "quota_daily_used", "quota_daily_start", "quota_weekly_used", "quota_weekly_start"} {
@@ -3249,8 +3251,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// Prepare bulk updates for columns and JSONB fields.
 	dropDeprecatedUpstreamWarningExtra(input.Extra)
 	repoUpdates := AccountBulkUpdate{
-		Credentials: SanitizeStoredCredentials(input.Credentials),
-		Extra:       input.Extra,
+		Credentials:              SanitizeStoredCredentials(input.Credentials),
+		Extra:                    input.Extra,
+		EnsureCodexFingerprintSeed: true,
 	}
 	if input.Name != "" {
 		repoUpdates.Name = &input.Name

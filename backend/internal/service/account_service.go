@@ -188,6 +188,7 @@ type AccountBulkUpdate struct {
 	Schedulable    *bool
 	Credentials    map[string]any
 	Extra          map[string]any
+	EnsureCodexFingerprintSeed bool
 }
 
 // AccountBulkUpdateTarget is the platform/type snapshot captured before the

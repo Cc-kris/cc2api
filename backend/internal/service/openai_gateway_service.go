@@ -3184,6 +3184,19 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if codexResult.PromptCacheKey != "" {
 			promptCacheKey = codexResult.PromptCacheKey
 		}
+
+		// 解析和暂存设备指纹收敛 ID，供后续头改写和体改写使用。
+		// 必须在 OAuth transform 之后（以确保 body 的 client_metadata 已规范化），
+		// 且在 buildUpstreamRequest 之前（以确保头改写时能读取）。
+		fingerprintIDs := resolveCodexFingerprintIDsFromRequest(account, c.Request.Header)
+		stageCodexFingerprintIDs(c, fingerprintIDs)
+
+		// 对解析后的 body 应用设备指纹收敛：改写 client_metadata 和 prompt_cache_key。
+		// 使用同一份 IDs 实例确保 turn_id 等随机字段一致。
+		if applyStagedCodexFingerprintClientMetadata(c, account, reqBody) {
+			bodyModified = true
+			disablePatch()
+		}
 	}
 
 	// Handle max_output_tokens based on platform and account type
@@ -4360,6 +4373,27 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 	targetURL = appendOpenAIResponsesRequestPathSuffix(targetURL, openAIResponsesRequestPathSuffix(c))
 
+	// 解析和暂存设备指纹收敛 ID（透传路径）。必须在创建请求前完成，
+	// 以便对 body 应用原始字节版改写。
+	var fingerprintIDs *codexFingerprintIDs
+	var fingerprinted []byte = body
+	if account.Type == AccountTypeOAuth && c != nil {
+		fingerprintIDs = resolveCodexFingerprintIDsFromRequest(account, c.Request.Header)
+		stageCodexFingerprintIDs(c, fingerprintIDs)
+		if fingerprintIDs != nil {
+			// 透传是热路径，使用原始字节版改写避免全量 Unmarshal
+			var modified bool
+			var err error
+			fingerprinted, modified, err = applyCodexFingerprintClientMetadataRaw(body, fingerprintIDs)
+			if err != nil {
+				return nil, err
+			}
+			if modified {
+				body = fingerprinted
+			}
+		}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -4449,6 +4483,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	// 浏览器型 UA 兜底：仅 OAuth（ChatGPT 内部接口）账号生效。带 originator 的请求随后被
 	// 终态收口整体覆盖；保留它只为不带 originator 的路径（Messages 桥）不把浏览器 UA 发到上游。
 	s.overrideBrowserUserAgent(ctx, account, req)
+	// 应用设备指纹收敛头改写（透传路径也支持）。
+	applyStagedCodexFingerprintHeaders(c, account, req.Header)
 	// 终态收口：强制统一 OAuth 出站身份（User-Agent / originator / version 同源自洽）。
 	// 原「非 Codex UA 兜底」已被收口吸收。
 	s.enforceOpenAIOAuthCodexIdentity(c, account, req.Header)
@@ -5689,6 +5725,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// 浏览器型 UA 兜底：仅 OAuth（ChatGPT 内部接口）账号生效。带 originator 的请求随后被
 	// 终态收口整体覆盖；保留它只为不带 originator 的路径（Messages 桥）不把浏览器 UA 发到上游。
 	s.overrideBrowserUserAgent(ctx, account, req)
+	// 应用设备指纹收敛头改写：必须在所有 User-Agent 改写之后，
+	// 但在 enforceOpenAIOAuthCodexIdentity 之前，以确保身份头的最终顺序正确。
+	applyStagedCodexFingerprintHeaders(c, account, req.Header)
 	// 终态收口：强制统一 OAuth 出站身份，必须在所有 User-Agent 改写之后。
 	s.enforceOpenAIOAuthCodexIdentity(c, account, req.Header)
 	// Identity enforcement supplies the legacy beta token for ChatGPT OAuth;
@@ -5753,14 +5792,21 @@ func (s *OpenAIGatewayService) codexIdentityOverrideUA(account *Account) string 
 	return account.GetOpenAIUserAgent()
 }
 
-// codexIdentityPinnedByAccount 判断账号是否用 codex_identity_mode=full 钉住了 UA。
-// full 档的作用是让出站 UA 等于账号 UA（openai_agent_identity_compat.go），收口会重建
-// 版本段并重配 originator，因此 full 档账号跳过收口（V02 审核取舍 5，AC63）。
+// codexIdentityPinnedByAccount 判断账号是否用 codex_fingerprint_mode=full 钉住了 UA。
+// full 档的作用是让出站 UA 等于账号 UA，收口会重建版本段并重配 originator，
+// 因此 full 档账号跳过收口（V02 审核取舍 5，AC63）。
 // 账号没填 UA 时 full 档不写 UA，照常收口。
 func codexIdentityPinnedByAccount(account *Account) bool {
-	return account != nil &&
-		account.GetCodexIdentityMode() == OpenAICodexIdentityModeFull &&
-		strings.TrimSpace(account.GetOpenAIUserAgent()) != ""
+	if account == nil || !account.IsOpenAIOAuth() || account.Extra == nil {
+		return false
+	}
+	mode := codexFingerprintModeFromExtra(account.Extra)
+	if mode != codexFingerprintFull {
+		return false
+	}
+	// full 档但账号没有 user_agent 时，仍需要应用收口规范
+	ua := account.GetOpenAIUserAgent()
+	return ua != ""
 }
 
 // enforceOpenAIOAuthCodexIdentity 是 HTTP 转发、透传、WS 握手共用的终态收口入口（V02-T15）。

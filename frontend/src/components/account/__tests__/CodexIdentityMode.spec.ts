@@ -9,7 +9,7 @@ describe('Codex identity mode controls', () => {
   it('exposes the four OAuth modes on create and edit forms', () => {
     for (const source of [createSource, editSource]) {
       expect(source).toContain('codexIdentityModeOptions')
-      expect(source).toContain("{ value: 'disabled'")
+      expect(source).toContain("{ value: 'off'")
       expect(source).toContain("{ value: 'device'")
       expect(source).toContain("{ value: 'session'")
       expect(source).toContain("{ value: 'full'")
@@ -17,15 +17,15 @@ describe('Codex identity mode controls', () => {
     }
   })
 
-  it('only persists the mode for OpenAI OAuth accounts and removes disabled values', () => {
-    expect(createSource).toContain("accountCategory.value === 'oauth-based' && codexIdentityMode.value !== 'disabled'")
-    expect(createSource).toContain('delete extra.codex_identity_mode')
+  it('only persists the mode for OpenAI OAuth accounts and removes off values', () => {
+    expect(createSource).toContain("accountCategory.value === 'oauth-based' && codexIdentityMode.value !== 'off'")
+    expect(createSource).toContain('delete extra.codex_fingerprint_mode')
     expect(editSource).toContain("props.account.type === 'oauth'")
-    expect(editSource).toContain('delete newExtra.codex_identity_mode')
+    expect(editSource).toContain('delete newExtra.codex_fingerprint_mode')
   })
 
-  it('normalizes unknown stored values to disabled on edit', () => {
+  it('normalizes unknown stored values to off on edit', () => {
     expect(editSource).toContain("identityMode === 'device' || identityMode === 'session' || identityMode === 'full'")
-    expect(editSource).toContain(": 'disabled'")
+    expect(editSource).toContain(": 'off'")
   })
 })

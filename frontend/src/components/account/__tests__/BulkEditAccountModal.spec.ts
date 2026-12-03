@@ -236,7 +236,7 @@ describe('BulkEditAccountModal', () => {
     })
   })
 
-  it('OpenAI OAuth 批量编辑应提交 codex_identity_mode 字段', async () => {
+  it('OpenAI OAuth 批量编辑应提交 codex_fingerprint_mode 字段', async () => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],
       selectedTypes: ['oauth']
@@ -248,7 +248,7 @@ describe('BulkEditAccountModal', () => {
     await flushPromises()
 
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
-      extra: { codex_identity_mode: 'session' }
+      extra: { codex_fingerprint_mode: 'session' }
     })
   })
 
