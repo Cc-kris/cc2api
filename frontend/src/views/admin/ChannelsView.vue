@@ -352,6 +352,19 @@
                 </div>
                 <Toggle v-model="section.codex_image_generation_bridge" />
               </div>
+              <div v-if="section.codex_image_generation_bridge" class="mt-3">
+                <label class="input-label text-xs">
+                  {{ t('admin.channels.form.codexImageOrchestratorGroup', '文本编排分组') }} <span class="text-red-500">*</span>
+                </label>
+                <Select
+                  v-model="section.codex_image_orchestrator_group_id"
+                  :options="getCodexOrchestratorGroupOptions(section)"
+                  :placeholder="t('admin.channels.form.codexImageOrchestratorGroupPlaceholder', '选择仅文本的 OpenAI 分组')"
+                />
+                <p class="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
+                  {{ t('admin.channels.form.codexImageOrchestratorGroupHint', '该分组负责调用 imagegen 工具，不能与生图分组相同，也不能开启图片生成。') }}
+                </p>
+              </div>
             </div>
 
             <!-- Bedrock CC Compatibility (Anthropic only) -->
@@ -690,6 +703,7 @@ interface PlatformSection {
   model_pricing: PricingFormEntry[]
   web_search_emulation: boolean
   codex_image_generation_bridge: boolean
+  codex_image_orchestrator_group_id: number | null
   bedrock_cc_compat: boolean
   account_stats_pricing_rules: FormPricingRule[]
 }
@@ -789,6 +803,7 @@ function addPlatformSection(platform: GroupPlatform) {
     model_pricing: [],
     web_search_emulation: false,
     codex_image_generation_bridge: false,
+    codex_image_orchestrator_group_id: null,
     bedrock_cc_compat: false,
     account_stats_pricing_rules: [],
   })
@@ -808,6 +823,14 @@ function togglePlatform(platform: GroupPlatform) {
 
 function getGroupsForPlatform(platform: GroupPlatform): AdminGroup[] {
   return allGroups.value.filter(g => g.platform === platform)
+}
+
+// Orchestrator candidates are OpenAI groups outside the image channel's own
+// group set. The backend rejects image-capable or cross-channel groups.
+function getCodexOrchestratorGroupOptions(section: PlatformSection) {
+  return getGroupsForPlatform('openai')
+    .filter(g => !section.group_ids.includes(g.id))
+    .map(g => ({ value: g.id, label: g.name }))
 }
 
 // ── Group helpers ──
@@ -1153,6 +1176,9 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
     if (!section.enabled) continue
     if (section.platform === 'openai') {
       codexImageGenerationBridge[section.platform] = !!section.codex_image_generation_bridge
+      if (section.codex_image_generation_bridge && section.codex_image_orchestrator_group_id) {
+        codexImageGenerationBridge.orchestrator_group_id = section.codex_image_orchestrator_group_id
+      }
     }
   }
   if (Object.keys(codexImageGenerationBridge).length > 0) {
@@ -1232,6 +1258,10 @@ function apiToForm(channel: Channel): PlatformSection[] {
     const webSearchEnabled = wsEmulation?.[platform] === true
     const codexImageGenerationBridge = fc?.codex_image_generation_bridge as Record<string, boolean | number> | undefined
     const codexImageGenerationBridgeEnabled = codexImageGenerationBridge?.[platform] === true
+    const rawOrchestratorGroupID = codexImageGenerationBridge?.orchestrator_group_id
+    const codexImageOrchestratorGroupID = typeof rawOrchestratorGroupID === 'number' && rawOrchestratorGroupID > 0
+      ? rawOrchestratorGroupID
+      : null
     const bedrockCCCompat = fc?.bedrock_cc_compat
     // legacy 形态为布尔值（对所有平台生效），新形态为 per-platform map。
     const bedrockCCCompatEnabled = typeof bedrockCCCompat === 'boolean'
@@ -1247,6 +1277,7 @@ function apiToForm(channel: Channel): PlatformSection[] {
       model_pricing: pricing,
       web_search_emulation: webSearchEnabled,
       codex_image_generation_bridge: codexImageGenerationBridgeEnabled,
+      codex_image_orchestrator_group_id: codexImageOrchestratorGroupID,
       bedrock_cc_compat: bedrockCCCompatEnabled,
       account_stats_pricing_rules: [],
     })
@@ -1477,6 +1508,16 @@ async function handleSubmit() {
         activeTab.value = section.platform
         return
       }
+    }
+  }
+
+  for (const section of form.platforms.filter(s => s.enabled)) {
+    if (section.platform !== 'openai' || !section.codex_image_generation_bridge) continue
+    const orchestratorID = section.codex_image_orchestrator_group_id
+    if (!orchestratorID || section.group_ids.includes(orchestratorID)) {
+      appStore.showError(t('admin.channels.form.codexImageOrchestratorGroupRequired', '开启 Codex 生图桥接时，需选择一个不属于本渠道的文本编排分组'))
+      activeTab.value = section.platform
+      return
     }
   }
 

@@ -1372,6 +1372,12 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 			return
 		}
 
+		if gjson.GetBytes(payload, "tools.0.name").String() == "imagegen" {
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_http_e2e\",\"type\":\"function_call\",\"name\":\"imagegen\",\"call_id\":\"call_http_e2e\",\"arguments\":\"{}\"}}\n\n"+
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_extension_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"fc_http_e2e\",\"type\":\"function_call\",\"name\":\"imagegen\",\"call_id\":\"call_http_e2e\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n")
+			return
+		}
+
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}}\n\n"+
 			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"output_tokens_details\":{\"image_tokens\":1}}}}\n\n")
 	}))
@@ -1398,7 +1404,8 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 				"gpt-5.5":       "gpt-image-2",
 			}},
 			FeaturesConfig: map[string]any{"codex_image_generation_bridge": map[string]any{
-				service.PlatformOpenAI: true,
+				service.PlatformOpenAI:  true,
+				"orchestrator_group_id": int64(4302),
 			}},
 		}},
 		groupPlatforms: map[int64]string{groupID: service.PlatformOpenAI},
@@ -1474,13 +1481,16 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	extensionRecorder := httptest.NewRecorder()
 	router.ServeHTTP(extensionRecorder, extensionReq)
 	require.Equal(t, http.StatusOK, extensionRecorder.Code)
-	require.Contains(t, extensionRecorder.Body.String(), `"type":"image_generation_call"`)
-	require.NotContains(t, extensionRecorder.Body.String(), `"namespace":"image_gen"`)
+	require.Contains(t, extensionRecorder.Body.String(), `"namespace":"image_gen"`)
+	require.Contains(t, extensionRecorder.Body.String(), `"name":"imagegen"`)
+	// The extension turn runs on the channel's text orchestrator group, so it
+	// forwards to the text model with the local imagegen function, not to the
+	// image group.
 	extensionForwarded := <-upstreamPayload
-	require.Equal(t, "gpt-image-2", gjson.GetBytes(extensionForwarded, "model").String())
-	extensionUsage := <-usageRepo.created
-	require.Equal(t, int64(9902), extensionUsage.AccountID)
-	require.Equal(t, 1, extensionUsage.ImageCount)
+	require.Equal(t, "gpt-5.6-terra", gjson.GetBytes(extensionForwarded, "model").String())
+	require.Equal(t, "function", gjson.GetBytes(extensionForwarded, "tools.0.type").String())
+	require.Equal(t, "imagegen", gjson.GetBytes(extensionForwarded, "tools.0.name").String())
+	require.Equal(t, "auto", gjson.GetBytes(extensionForwarded, "tool_choice").String())
 
 	// Older Codex image turns explicitly advertise image_generation and retain
 	// the hosted image contract.
