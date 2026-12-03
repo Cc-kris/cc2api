@@ -2185,14 +2185,8 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.Description != "" {
 		group.Description = input.Description
 	}
-	oldPlatform := group.Platform
 	if input.Platform != "" {
 		group.Platform = input.Platform
-	}
-	// V07-T34: Clear OpenAI Fast flags if platform changes to non-OpenAI
-	if input.Platform != "" && oldPlatform != input.Platform && input.Platform != PlatformOpenAI {
-		group.ForceOpenAIFast = false
-		group.FreeOpenAIFast = false
 	}
 	if input.RateMultiplier != nil {
 		if *input.RateMultiplier <= 0 {
@@ -2356,6 +2350,12 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.FreeOpenAIFast != nil && group.Platform == PlatformOpenAI {
 		group.FreeOpenAIFast = *input.FreeOpenAIFast
+	}
+	// V07-T34: only OpenAI groups may carry the Fast flags; clear them whenever
+	// the effective platform is not OpenAI (including platform changes).
+	if group.Platform != PlatformOpenAI {
+		group.ForceOpenAIFast = false
+		group.FreeOpenAIFast = false
 	}
 	// 平台或图片生成开关改变后，按张计费开关不再适用时自动关闭（上游 fd998129e）。
 	if !imageCountBillingAllowed(group.Platform, group.AllowImageGeneration) {

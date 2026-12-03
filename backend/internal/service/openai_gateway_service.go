@@ -9677,16 +9677,28 @@ func (s *OpenAIGatewayService) evaluateOpenAIFastPolicy(ctx context.Context, acc
 // requests that explicitly selected a recognized tier.
 // V07-T34: Also check if the group has ForceOpenAIFast enabled.
 func (s *OpenAIGatewayService) shouldForceOpenAIFastPriorityForMissingTier(ctx context.Context, account *Account, model string) bool {
-	if s == nil || s.settingService == nil || account == nil || account.Platform != PlatformOpenAI {
+	if account == nil || account.Platform != PlatformOpenAI {
 		return false
 	}
-	// V07-T34: Check group Force OpenAI Fast flag
-	group, ok := ctx.Value(ctxkey.Group).(*Group)
-	if ok && group != nil && groupSupportsOpenAIFast(group.Platform) && group.ForceOpenAIFast {
+	if openAIGroupForcesFast(ctx, account) {
 		return true
+	}
+	if s == nil || s.settingService == nil {
+		return false
 	}
 	action, _ := s.evaluateOpenAIFastPolicy(ctx, account, model, OpenAIFastTierMissing)
 	return action == OpenAIFastPolicyActionForcePriority
+}
+
+// openAIGroupForcesFast reports whether the trusted request group forces
+// service_tier=priority. Group force is applied before the global policy; the
+// policy remains authoritative and may still pass, filter, or block.
+func openAIGroupForcesFast(ctx context.Context, account *Account) bool {
+	if ctx == nil || account == nil || account.Platform != PlatformOpenAI {
+		return false
+	}
+	group, _ := ctx.Value(ctxkey.Group).(*Group)
+	return IsGroupContextValid(group) && groupSupportsOpenAIFast(group.Platform) && group.ForceOpenAIFast
 }
 
 // openAIFastPolicyUserID returns the trusted Sub2API user ID set by the API key
@@ -9808,31 +9820,14 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 		return body, nil
 	}
 
-	// V07-T34: Check if group forces OpenAI Fast
-	group, ok := ctx.Value(ctxkey.Group).(*Group)
-	if ok && group != nil && account != nil && account.Platform == PlatformOpenAI &&
-		groupSupportsOpenAIFast(group.Platform) && group.ForceOpenAIFast {
-		// Force priority tier, then apply global policy (can still filter/block)
-		body, err := sjson.SetBytes(body, "service_tier", OpenAIFastTierPriority)
+	// V07-T34: Group force sets priority first; the global policy below remains
+	// authoritative and may still pass, filter, or block the final value.
+	if openAIGroupForcesFast(ctx, account) {
+		updated, err := sjson.SetBytes(body, "service_tier", OpenAIFastTierPriority)
 		if err != nil {
 			return body, fmt.Errorf("force group service_tier priority on body: %w", err)
 		}
-		// Continue to evaluate policy with priority tier
-		action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, model, OpenAIFastTierPriority)
-		switch action {
-		case BetaPolicyActionBlock:
-			msg := errMsg
-			if msg == "" {
-				msg = fmt.Sprintf("openai service_tier=priority is not allowed for model %s", model)
-			}
-			return body, &OpenAIFastBlockedError{Message: msg}
-		case BetaPolicyActionFilter:
-			// Policy wants to filter priority tier away, but group forces it - block
-			return body, &OpenAIFastBlockedError{Message: "group forces priority but policy filters it"}
-		default:
-			// Block or force action - proceed with priority
-			return body, nil
-		}
+		body = updated
 	}
 
 	rawTier := gjson.GetBytes(body, "service_tier").String()
@@ -9949,31 +9944,14 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToWSResponseCreate(
 		return frame, nil, nil
 	}
 
-	// V07-T34: Check if group forces OpenAI Fast
-	group, ok := ctx.Value(ctxkey.Group).(*Group)
-	if ok && group != nil && account != nil && account.Platform == PlatformOpenAI &&
-		groupSupportsOpenAIFast(group.Platform) && group.ForceOpenAIFast {
-		// Force priority tier, then apply global policy (can still filter/block)
-		frame, err := sjson.SetBytes(frame, "service_tier", OpenAIFastTierPriority)
+	// V07-T34: Group force sets priority first; the global policy below remains
+	// authoritative and may still pass, filter, or block the final value.
+	if openAIGroupForcesFast(ctx, account) {
+		updated, err := sjson.SetBytes(frame, "service_tier", OpenAIFastTierPriority)
 		if err != nil {
-			return frame, nil, fmt.Errorf("force group service_tier priority on WS frame: %w", err)
+			return frame, nil, fmt.Errorf("force group service_tier priority in WS frame: %w", err)
 		}
-		// Continue to evaluate policy with priority tier
-		action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, model, OpenAIFastTierPriority)
-		switch action {
-		case BetaPolicyActionBlock:
-			msg := errMsg
-			if msg == "" {
-				msg = fmt.Sprintf("openai service_tier=priority is not allowed for model %s", model)
-			}
-			return frame, &OpenAIFastBlockedError{Message: msg}, nil
-		case BetaPolicyActionFilter:
-			// Policy wants to filter priority tier away, but group forces it - block
-			return frame, &OpenAIFastBlockedError{Message: "group forces priority but policy filters it"}, nil
-		default:
-			// Block or force action - proceed with priority
-			return frame, nil, nil
-		}
+		frame = updated
 	}
 
 	rawTier := gjson.GetBytes(frame, "service_tier").String()
@@ -10324,5 +10302,3 @@ func normalizeOpenAIReasoningEffort(raw string) string {
 		return ""
 	}
 }
-
-// isFastServiceTier checks if the service tier represents a fast/priority tier (V07-T34)

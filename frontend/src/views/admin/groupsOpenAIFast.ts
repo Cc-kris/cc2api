@@ -31,5 +31,9 @@ export function normalizeGroupOpenAIFast(group: Partial<Group>): Partial<Group> 
       free_openai_fast: false
     }
   }
-  return group
+  return {
+    ...group,
+    force_openai_fast: !!group.force_openai_fast,
+    free_openai_fast: !!group.free_openai_fast
+  }
 }
