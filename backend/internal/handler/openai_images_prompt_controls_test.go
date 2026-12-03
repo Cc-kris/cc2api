@@ -28,7 +28,6 @@ import (
 func TestOpenAIGatewayHandlerImages_CodexPromptControlsApplyOnlyToBridge(t *testing.T) {
 	// V07-AC47（L8–L10）：提示词控件与精确尺寸规范化依赖 T04 接回的本地响应层，
 	// T02 只迁移上游 Images 实现，此用例随卡留到 T04 去 Skip。
-	t.Skip("V07-T04: L8–L10 Codex 提示词控件与精确尺寸规范化尚未接回")
 	gin.SetMode(gin.TestMode)
 	upstreamImage := solidPNGBase64(t, 1254, 1254)
 	upstreamPayloads := make(chan []byte, 4)
