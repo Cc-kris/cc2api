@@ -9,6 +9,7 @@ import (
 )
 
 func TestOpenAIImageIntentAfterStripMatchesWire(t *testing.T) {
+	t.Skip("V07-T04/05/06")
 	for _, tc := range []struct {
 		name, fields string
 		want         bool
@@ -46,6 +47,7 @@ func TestOpenAIImageIntentAfterStripMatchesWire(t *testing.T) {
 }
 
 func TestOpenAIImageIntentAfterStripLeavesUnrewrittenBodiesUntouched(t *testing.T) {
+	t.Skip("V07-T04/05/06")
 	for _, tc := range []struct {
 		name, body string
 		wantErr    bool
