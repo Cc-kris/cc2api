@@ -3304,6 +3304,46 @@ export default {
 
     // Accounts
     accounts: {
+      claudeResetCredits: {
+        count: 'Resets',
+        countTooltipLoad: 'Query Claude reset credits',
+        countTooltipRefresh: 'Click to refresh reset credits (read-only, does not redeem)',
+        fetched: 'Fetched {time}',
+        reset: 'Reset',
+        resetTooltipNeedQuery: 'Query reset credits first',
+        resetTooltipNone: 'No redeemable reset credit',
+        resetTooltipReady: 'Use one reset credit',
+        expiresAt: 'Expires {time}',
+        expiresAtFull: 'Expires {time}',
+        clears: 'Clears: {windows}',
+        requiresLimit: 'Only usable while a limit is active',
+        notUsableNow: 'Not usable yet',
+        ineligible: 'Not eligible for reset',
+        cooldown: 'Cooldown until {time}',
+        error: 'Failed to load reset credits',
+        confirmTitle: 'Use a reset credit?',
+        confirmMessage: 'This clears: {windows}. {count} reset(s) remain after this.',
+        windows: {
+          fiveHour: '5h',
+          sevenDay: '7d',
+          sevenDayOverage: '7d overage'
+        },
+        outcome: {
+          reset: 'Reset applied: {windows}',
+          alreadyUsed: 'This credit was already used',
+          cooldown: 'Cooling down, try again later',
+          cooldownUntil: 'Cooldown until {time}',
+          notLimited: 'No active limit to reset',
+          ineligible: 'Account is not eligible for reset',
+          unavailable: 'Upstream is unavailable, try again later',
+          unknown: 'Outcome unknown, query again before retrying',
+          busy: 'Another reset is in progress',
+          notAvailable: 'No redeemable credit',
+          inProgress: 'This reset is already in progress',
+          retryBackoff: 'Retry later',
+          failed: 'Reset failed'
+        }
+      },
       title: 'Account Management',
       description: 'Manage AI platform accounts and credentials',
       createAccount: 'Create Account',

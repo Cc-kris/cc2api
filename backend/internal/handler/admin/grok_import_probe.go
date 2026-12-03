@@ -202,6 +202,7 @@ func ProvideAccountHandler(
 	rpmCache service.RPMCache,
 	tokenCacheInvalidator service.TokenCacheInvalidator,
 	grokQuotaService *service.GrokQuotaService,
+	claudeResetCredits *service.ClaudeResetCreditService,
 ) *AccountHandler {
 	handler := NewAccountHandler(
 		adminService,
@@ -223,5 +224,6 @@ func ProvideAccountHandler(
 		tokenCacheInvalidator,
 	)
 	handler.SetGrokServices(grokOAuthService, grokQuotaService)
+	handler.SetClaudeResetCreditService(claudeResetCredits)
 	return handler
 }

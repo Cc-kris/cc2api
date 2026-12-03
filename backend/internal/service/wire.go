@@ -145,6 +145,14 @@ func ProvideClaudeTokenProvider(
 	return p
 }
 
+// ProvideClaudeResetCreditService wires the Claude reset query and, with the
+// idempotency store and leader locks, the redemption path.
+func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService, idem *IdempotencyCoordinator, locks LeaderLockCache) *ClaudeResetCreditService {
+	s := NewClaudeResetCreditService(accounts, tokens, proxies, settings)
+	s.ConfigureRedemption(idem, locks)
+	return s
+}
+
 func ProvideGrokTokenProvider(
 	accountRepo AccountRepository,
 	tokenCache GeminiTokenCache,
@@ -804,6 +812,7 @@ var ProviderSet = wire.NewSet(
 	ProvideOpenAITokenProvider,
 	ProvideGrokQuotaService,
 	ProvideClaudeTokenProvider,
+	ProvideClaudeResetCreditService,
 	NewAntigravityGatewayService,
 	ProvideRateLimitService,
 	ProvideAccountUsageService,
