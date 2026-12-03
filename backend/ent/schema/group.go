@@ -214,6 +214,14 @@ func (Group) Fields() []ent.Field {
 		field.Bool("failover_on_any_error").
 			Default(true).
 			Comment("任意上游错误都切换分组内其他账号，直到全部账号失败才返回错误"),
+
+		// OpenAI Fast flags (added by migration 289)
+		field.Bool("force_openai_fast").
+			Default(false).
+			Comment("Force OpenAI Fast service tier for group requests"),
+		field.Bool("free_openai_fast").
+			Default(false).
+			Comment("Bill OpenAI Fast/priority tier at Standard tier price for group"),
 	}
 }
 

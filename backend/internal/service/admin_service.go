@@ -245,6 +245,9 @@ type CreateGroupInput struct {
 	ModelPricing               map[string]GroupModelPricing
 	// FailoverOnAnyError 任意错误换号开关；nil 表示使用默认值（开启）
 	FailoverOnAnyError *bool
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast bool // Force OpenAI Fast service tier for group requests
+	FreeOpenAIFast  bool // Bill OpenAI Fast/priority tier at Standard tier price for group
 	// 从指定分组复制账号（创建分组后在同一事务内绑定）
 	CopyAccountsFromGroupIDs []int64
 }
@@ -304,6 +307,9 @@ type UpdateGroupInput struct {
 	ModelPricing              map[string]GroupModelPricing
 	// FailoverOnAnyError 任意错误换号开关，nil 表示未提供不改动。
 	FailoverOnAnyError *bool
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast *bool // Force OpenAI Fast service tier for group requests
+	FreeOpenAIFast  *bool // Bill OpenAI Fast/priority tier at Standard tier price for group
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64
 }
@@ -2024,6 +2030,8 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		LongContextPricingEnabled:       input.LongContextPricingEnabled,
 		ModelPricing:                    input.ModelPricing,
 		FailoverOnAnyError:              input.FailoverOnAnyError == nil || *input.FailoverOnAnyError,
+		ForceOpenAIFast:                 platform == PlatformOpenAI && input.ForceOpenAIFast,
+		FreeOpenAIFast:                  platform == PlatformOpenAI && input.FreeOpenAIFast,
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	if err := s.groupRepo.Create(ctx, group); err != nil {
@@ -2177,8 +2185,14 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.Description != "" {
 		group.Description = input.Description
 	}
+	oldPlatform := group.Platform
 	if input.Platform != "" {
 		group.Platform = input.Platform
+	}
+	// V07-T34: Clear OpenAI Fast flags if platform changes to non-OpenAI
+	if input.Platform != "" && oldPlatform != input.Platform && input.Platform != PlatformOpenAI {
+		group.ForceOpenAIFast = false
+		group.FreeOpenAIFast = false
 	}
 	if input.RateMultiplier != nil {
 		if *input.RateMultiplier <= 0 {
@@ -2335,6 +2349,13 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.FailoverOnAnyError != nil {
 		group.FailoverOnAnyError = *input.FailoverOnAnyError
+	}
+	// OpenAI Fast flags (V07-T34): only for openai platform
+	if input.ForceOpenAIFast != nil && group.Platform == PlatformOpenAI {
+		group.ForceOpenAIFast = *input.ForceOpenAIFast
+	}
+	if input.FreeOpenAIFast != nil && group.Platform == PlatformOpenAI {
+		group.FreeOpenAIFast = *input.FreeOpenAIFast
 	}
 	// 平台或图片生成开关改变后，按张计费开关不再适用时自动关闭（上游 fd998129e）。
 	if !imageCountBillingAllowed(group.Platform, group.AllowImageGeneration) {

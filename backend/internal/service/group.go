@@ -94,6 +94,10 @@ type Group struct {
 	// FailoverOnAnyError 任意上游错误都切换到分组内其他账号，直到全部账号尝试完才返回错误（默认开启）。
 	FailoverOnAnyError bool
 
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast bool // Force OpenAI Fast service tier for group requests
+	FreeOpenAIFast  bool // Bill OpenAI Fast/priority tier at Standard tier price for group
+
 	CreatedAt time.Time
 	UpdatedAt time.Time
 
@@ -265,4 +269,30 @@ func matchModelPattern(pattern, model string) bool {
 	}
 
 	return false
+}
+
+// groupSupportsOpenAIFast returns true if the group platform supports OpenAI Fast service tier flags.
+// V07-T34: Only OpenAI platform supports Force/Free OpenAI Fast flags.
+// V09: Composite platform support will be added.
+func groupSupportsOpenAIFast(platform string) bool {
+	return platform == PlatformOpenAI
+}
+
+// groupBillsOpenAIFastAtStandard reports whether a request should have FreeOpenAIFast billing applied.
+// V07-T34: Bill OpenAI Fast usage at Standard tier rates when group has FreeOpenAIFast enabled.
+func groupBillsOpenAIFastAtStandard(apiKey *APIKey, account *Account, serviceTier string) bool {
+	if apiKey == nil || apiKey.Group == nil || account == nil {
+		return false
+	}
+	if !apiKey.Group.FreeOpenAIFast {
+		return false
+	}
+	if !account.IsOpenAI() {
+		return false
+	}
+	if !groupSupportsOpenAIFast(apiKey.Group.Platform) {
+		return false
+	}
+	// Check if service tier is Fast/Priority
+	return isFastServiceTier(serviceTier)
 }

@@ -159,5 +159,7 @@ func cloneGroupForDuplicate(source *Group) *Group {
 		LongContextPricingEnabled: source.LongContextPricingEnabled,
 		ModelPricing:              cloneGroupModelPricing(source.ModelPricing),
 		FailoverOnAnyError:        source.FailoverOnAnyError,
+		ForceOpenAIFast:           source.ForceOpenAIFast,
+		FreeOpenAIFast:            source.FreeOpenAIFast,
 	}
 }

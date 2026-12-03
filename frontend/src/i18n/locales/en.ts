@@ -2393,6 +2393,16 @@ export default {
         modelPricingJson: 'Per-model pricing rules (JSON)',
         modelPricingHint: 'Ranges use (min, max]; prices and overlapping ranges are checked before saving.',
       },
+      openaiFast: {
+        title: 'OpenAI Fast Service Tier',
+        force: 'Force OpenAI Fast',
+        forceEnabled: 'Enabled — all requests use OpenAI Fast tier',
+        disabled: 'Disabled',
+        hint: 'All requests in this group will use OpenAI Fast service tier (priority) instead of standard',
+        free: 'Free OpenAI Fast',
+        freeEnabled: 'Enabled — customers billed at Standard rates',
+        freeHint: 'Customers using OpenAI Fast will be billed at Standard tier rates (subsidy mode)'
+      },
       enterGroupName: 'Enter group name',
       optionalDescription: 'Optional description',
       platformHint: 'Select the platform this group is associated with',

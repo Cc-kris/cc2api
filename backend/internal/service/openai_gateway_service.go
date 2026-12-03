@@ -8434,6 +8434,30 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		}
 	}
 
+	// V07-T34: Recalculate cost at Standard tier if FreeOpenAIFast is enabled for OpenAI accounts
+	// Only update ActualCost; preserve TotalCost and service_tier from priority pricing
+	if groupBillsOpenAIFastAtStandard(apiKey, account, serviceTier) {
+		standardCost, standardErr := s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, "", account.IsGrok())
+		if standardErr != nil {
+			if !isUsagePricingUnavailableError(standardErr) {
+				// Non-pricing-unavailable error: fail the entire recalculation
+				return standardErr
+			}
+			// Pricing unavailable: preserve zero-cost usage log
+			logger.L().With(
+				zap.String("component", "service.openai_gateway"),
+				zap.Bool("free_openai_fast", apiKey.Group.FreeOpenAIFast),
+				zap.String("original_service_tier", serviceTier),
+				zap.Int64("api_key_id", apiKey.ID),
+				zap.Int64("account_id", account.ID),
+			).Warn("openai_usage.free_fast_standard_pricing_unavailable", zap.Error(standardErr))
+		} else if standardCost != nil && cost != nil {
+			// Apply Free Fast subsidy: use Standard tier's ActualCost
+			cost.ActualCost = standardCost.ActualCost
+			// Keep original TotalCost and service_tier (priority)
+		}
+	}
+
 	// Determine billing type
 	isSubscriptionBilling := subscription != nil && apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
 	billingType := BillingTypeBalance
@@ -9651,9 +9675,15 @@ func (s *OpenAIGatewayService) evaluateOpenAIFastPolicy(ctx context.Context, acc
 // omitted service_tier should be upgraded to priority. This is opt-in through
 // the dedicated "missing" tier matcher; legacy "all" rules apply only to
 // requests that explicitly selected a recognized tier.
+// V07-T34: Also check if the group has ForceOpenAIFast enabled.
 func (s *OpenAIGatewayService) shouldForceOpenAIFastPriorityForMissingTier(ctx context.Context, account *Account, model string) bool {
 	if s == nil || s.settingService == nil || account == nil || account.Platform != PlatformOpenAI {
 		return false
+	}
+	// V07-T34: Check group Force OpenAI Fast flag
+	group, ok := ctx.Value(ctxkey.Group).(*Group)
+	if ok && group != nil && groupSupportsOpenAIFast(group.Platform) && group.ForceOpenAIFast {
+		return true
 	}
 	action, _ := s.evaluateOpenAIFastPolicy(ctx, account, model, OpenAIFastTierMissing)
 	return action == OpenAIFastPolicyActionForcePriority
@@ -9777,6 +9807,34 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 	if len(body) == 0 {
 		return body, nil
 	}
+
+	// V07-T34: Check if group forces OpenAI Fast
+	group, ok := ctx.Value(ctxkey.Group).(*Group)
+	if ok && group != nil && account != nil && account.Platform == PlatformOpenAI &&
+		groupSupportsOpenAIFast(group.Platform) && group.ForceOpenAIFast {
+		// Force priority tier, then apply global policy (can still filter/block)
+		body, err := sjson.SetBytes(body, "service_tier", OpenAIFastTierPriority)
+		if err != nil {
+			return body, fmt.Errorf("force group service_tier priority on body: %w", err)
+		}
+		// Continue to evaluate policy with priority tier
+		action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, model, OpenAIFastTierPriority)
+		switch action {
+		case BetaPolicyActionBlock:
+			msg := errMsg
+			if msg == "" {
+				msg = fmt.Sprintf("openai service_tier=priority is not allowed for model %s", model)
+			}
+			return body, &OpenAIFastBlockedError{Message: msg}
+		case BetaPolicyActionFilter:
+			// Policy wants to filter priority tier away, but group forces it - block
+			return body, &OpenAIFastBlockedError{Message: "group forces priority but policy filters it"}
+		default:
+			// Block or force action - proceed with priority
+			return body, nil
+		}
+	}
+
 	rawTier := gjson.GetBytes(body, "service_tier").String()
 	if rawTier == "" {
 		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
@@ -9890,6 +9948,34 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToWSResponseCreate(
 	if frameType != "response.create" {
 		return frame, nil, nil
 	}
+
+	// V07-T34: Check if group forces OpenAI Fast
+	group, ok := ctx.Value(ctxkey.Group).(*Group)
+	if ok && group != nil && account != nil && account.Platform == PlatformOpenAI &&
+		groupSupportsOpenAIFast(group.Platform) && group.ForceOpenAIFast {
+		// Force priority tier, then apply global policy (can still filter/block)
+		frame, err := sjson.SetBytes(frame, "service_tier", OpenAIFastTierPriority)
+		if err != nil {
+			return frame, nil, fmt.Errorf("force group service_tier priority on WS frame: %w", err)
+		}
+		// Continue to evaluate policy with priority tier
+		action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, model, OpenAIFastTierPriority)
+		switch action {
+		case BetaPolicyActionBlock:
+			msg := errMsg
+			if msg == "" {
+				msg = fmt.Sprintf("openai service_tier=priority is not allowed for model %s", model)
+			}
+			return frame, &OpenAIFastBlockedError{Message: msg}, nil
+		case BetaPolicyActionFilter:
+			// Policy wants to filter priority tier away, but group forces it - block
+			return frame, &OpenAIFastBlockedError{Message: "group forces priority but policy filters it"}, nil
+		default:
+			// Block or force action - proceed with priority
+			return frame, nil, nil
+		}
+	}
+
 	rawTier := gjson.GetBytes(frame, "service_tier").String()
 	if rawTier == "" {
 		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
@@ -10238,3 +10324,5 @@ func normalizeOpenAIReasoningEffort(raw string) string {
 		return ""
 	}
 }
+
+// isFastServiceTier checks if the service tier represents a fast/priority tier (V07-T34)

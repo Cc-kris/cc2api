@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 17 // v17: group codex_models_manifest_config field; includes group web_search_price_per_call
+const apiKeyAuthSnapshotVersion = 18 // v18: group openai_fast flags (force_openai_fast, free_openai_fast)
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -285,6 +285,8 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			CodexModelsManifestConfig:       apiKey.Group.CodexModelsManifestConfig,
 			RPMLimit:                        apiKey.Group.RPMLimit,
 			FailoverOnAnyError:              boolPtr(apiKey.Group.FailoverOnAnyError),
+			ForceOpenAIFast:                 apiKey.Group.ForceOpenAIFast,
+			FreeOpenAIFast:                  apiKey.Group.FreeOpenAIFast,
 			LongContextPricingEnabled:       apiKey.Group.LongContextPricingEnabled,
 		}
 	}
@@ -369,6 +371,8 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			RPMLimit:                        snapshot.Group.RPMLimit,
 			FailoverOnAnyError:              snapshot.Group.FailoverOnAnyError == nil || *snapshot.Group.FailoverOnAnyError,
 			LongContextPricingEnabled:       snapshot.Group.LongContextPricingEnabled,
+			ForceOpenAIFast:                 snapshot.Group.ForceOpenAIFast,
+			FreeOpenAIFast:                  snapshot.Group.FreeOpenAIFast,
 		}
 	}
 	s.compileAPIKeyIPRules(apiKey)

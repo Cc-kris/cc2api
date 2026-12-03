@@ -557,6 +557,9 @@ export interface Group {
   messages_dispatch_model_config?: OpenAIMessagesDispatchModelConfig
   require_oauth_only: boolean
   require_privacy_set: boolean
+  // OpenAI Fast service tier flags (V07-T34)
+  force_openai_fast: boolean
+  free_openai_fast: boolean
   created_at: string
   updated_at: string
 }
@@ -700,6 +703,8 @@ export interface CreateGroupRequest {
   supported_model_scopes?: string[]
   require_oauth_only?: boolean
   require_privacy_set?: boolean
+  force_openai_fast?: boolean
+  free_openai_fast?: boolean
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
   // 从指定分组复制账号
@@ -741,6 +746,8 @@ export interface UpdateGroupRequest {
   supported_model_scopes?: string[]
   require_oauth_only?: boolean
   require_privacy_set?: boolean
+  force_openai_fast?: boolean
+  free_openai_fast?: boolean
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
 	copy_accounts_from_group_ids?: number[]
