@@ -554,6 +554,15 @@ export default {
         "note": "Führen Sie die Terminalbefehle aus und speichern Sie die Datei als ~/.grok/config.toml. Führen Sie danach grok inspect aus und wählen Sie grok-4.5 über /model.",
         "noteWindows": "Führen Sie die PowerShell-Befehle aus und speichern Sie die Datei als %USERPROFILE%\\.grok\\config.toml. Führen Sie danach grok inspect aus und wählen Sie grok-4.5 über /model."
       },
+      "codexModelCatalog": {
+        "title": "Codex-Modellkatalog",
+        "description": "Rufen Sie die Codex-Modellliste dieser Gruppe mit dem aktuellen API-Schlüssel ab und speichern Sie sie unter dem in config.toml angegebenen Pfad.",
+        "fetch": "Katalog abrufen",
+        "retry": "Erneut versuchen",
+        "download": "Katalog herunterladen",
+        "modelsCount": "{count} Modelle zum Herunterladen bereit",
+        "errorDescription": "Der Katalog konnte mit diesem API-Schlüssel nicht abgerufen werden."
+      },
       "opencode": {
         "title": "OpenCode Beispiel",
         "subtitle": "opencode.json",

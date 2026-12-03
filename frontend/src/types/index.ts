@@ -569,11 +569,19 @@ export interface ModelsListConfig {
   models: string[]
 }
 
+// 固定账号获取 Codex Model Manifest 配置（仅 openai 分组）
+export interface CodexModelsManifestConfig {
+  enabled: boolean
+  account_ids: number[]
+  fallback_to_scheduler: boolean
+}
+
 export interface AdminGroup extends Group {
   // 任意错误换号（分组级，默认开启）
   failover_on_any_error?: boolean
   // 自定义 /v1/models 列表（默认关闭）
   models_list_config?: ModelsListConfig
+  codex_models_manifest_config?: CodexModelsManifestConfig
   // 模型路由配置（仅管理员可见，内部信息）
   model_routing: Record<string, number[]> | null
   model_routing_enabled: boolean
@@ -707,6 +715,7 @@ export interface CreateGroupRequest {
   free_openai_fast?: boolean
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
+  codex_models_manifest_config?: CodexModelsManifestConfig
   // 从指定分组复制账号
 	copy_accounts_from_group_ids?: number[]
 	long_context_pricing_enabled?: boolean
@@ -750,6 +759,7 @@ export interface UpdateGroupRequest {
   free_openai_fast?: boolean
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
+  codex_models_manifest_config?: CodexModelsManifestConfig
 	copy_accounts_from_group_ids?: number[]
 	long_context_pricing_enabled?: boolean
 	model_pricing?: Record<string, GroupModelPricing>
