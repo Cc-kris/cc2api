@@ -207,6 +207,10 @@ func (s *accountRepoStub) ResetQuotaUsedAndClearRateLimitCooldown(ctx context.Co
 	return nil
 }
 
+func (s *accountRepoStub) ListShadowsByParent(ctx context.Context, parentID int64) ([]*Account, error) {
+	panic("unexpected ListShadowsByParent call")
+}
+
 // TestAccountService_Delete_NotFound 测试删除不存在的账号时返回正确的错误。
 // 预期行为：
 //   - ExistsByID 返回 false（账号不存在）
