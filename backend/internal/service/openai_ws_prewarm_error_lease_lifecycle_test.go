@@ -142,6 +142,7 @@ func TestOpenAIWSPrewarmErrorEvent_FailedLeaseIsEvictedAndNextAcquireDialsFresh(
 		time.Now(),
 		1,
 		"",
+		nil,
 	)
 
 	require.Error(t, err)
@@ -220,6 +221,7 @@ func TestOpenAIWSPrewarmErrorEvent_HealthyPrewarmedLeaseIsReusedControl(t *testi
 		time.Now(),
 		1,
 		"",
+		nil,
 	)
 	require.NoError(t, err)
 	require.False(t, openAIWSPrewarmLifecycleIsClosed(connA))

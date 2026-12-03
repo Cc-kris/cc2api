@@ -71,6 +71,10 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifest(ctx context.Context, acc
 	appendModelsPath := false
 	switch {
 	case account.IsOpenAIOAuth():
+		if account.IsOpenAIAgentIdentity() {
+			// Agent Identity signs each request instead of carrying a bearer token.
+			break
+		}
 		var tokenErr error
 		authToken, _, tokenErr = s.GetAccessToken(ctx, account)
 		if tokenErr != nil || strings.TrimSpace(authToken) == "" {
@@ -131,7 +135,19 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifest(ctx context.Context, acc
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "create Codex models request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+authToken)
+	if account.IsOpenAIAgentIdentity() && !useAPIKeyUpstream {
+		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(ctx, account, authToken)
+		if authErr != nil {
+			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_AUTH_FAILED", "build Codex models authentication: %v", authErr)
+		}
+		for key, values := range authHeaders {
+			for _, value := range values {
+				req.Header.Add(key, value)
+			}
+		}
+	} else {
+		req.Header.Set("Authorization", "Bearer "+authToken)
+	}
 	req.Header.Set("Accept", "application/json")
 	overrideUA := ""
 	if !useAPIKeyUpstream {

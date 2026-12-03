@@ -20,12 +20,11 @@ import (
 
 // Rate limit constants for image generation
 const (
-	openAIImageGenerationRateLimitKey    = "openai_image_generation"
-	openAIImageRateLimitReason           = "rate_limit_exceeded"
-	openAIImageCapabilityLossReason      = "capability_loss"
-	openAICodexPlanGatedModelPhrase      = "model is not supported when using codex"
+	openAIImageGenerationRateLimitKey = "openai_image_generation"
+	openAIImageRateLimitReason        = "rate_limit_exceeded"
+	openAIImageCapabilityLossReason   = "capability_loss"
+	openAICodexPlanGatedModelPhrase   = "model is not supported when using codex"
 )
-
 
 // isOpenAICodexPlanGatedModelError reports whether the upstream response is the
 // deterministic Codex rejection of a plan-gated model on a ChatGPT account.
@@ -102,12 +101,6 @@ func openAIImagesDetachUpstreamContext(ctx context.Context, timeout time.Duratio
 	return detachUpstreamContextWithTimeout(ctx, timeout)
 }
 
-// 7. redactAgentIdentitySensitiveBody 适配
-// 本地未实现，这里加 no-op 版本（T15 任务后续完成）
-func (s *OpenAIGatewayService) redactAgentIdentitySensitiveBody(ctx context.Context, account *Account, body []byte) []byte {
-	return body
-}
-
 // 8. opsUpstreamProxyID / opsUpstreamProxyName 适配
 // 本地没有，这里提供适配版本
 func opsUpstreamProxyID(account *Account) *int64 {
@@ -144,23 +137,6 @@ func SetOpsUpstreamModel(c *gin.Context, model string) {
 // 12. backfillOpenAIImagesB64JSON stub (上游 b64 回填，本地无实现)
 func (s *OpenAIGatewayService) backfillOpenAIImagesB64JSON(ctx context.Context, account *Account, parsed *OpenAIImagesRequest, body []byte) []byte {
 	return body
-}
-
-// 13. Agent Identity stubs (上游新增，本地无实现)
-func (s *OpenAIGatewayService) isAgentIdentityAccount(ctx context.Context, account *Account) bool {
-	return false
-}
-
-func isAgentIdentityTaskInvalidHTTPResponse(statusCode int, body []byte) bool {
-	return false
-}
-
-func markAgentIdentityTaskRecoveryTried(ctx context.Context) context.Context {
-	return ctx
-}
-
-func agentIdentityTaskRecoveryWasTried(ctx context.Context) bool {
-	return false
 }
 
 func observedUpstreamResponseModel(c *gin.Context) string {
@@ -293,20 +269,6 @@ func (r *boundedSSELineReader) ReadLine() ([]byte, error) {
 		}
 		return line, err
 	}
-}
-
-// 15. buildOpenAIAuthenticationHeaders 适配
-func (s *OpenAIGatewayService) buildOpenAIAuthenticationHeaders(ctx context.Context, account *Account, token string) (http.Header, error) {
-	headers := make(http.Header)
-	if token != "" {
-		headers.Set("Authorization", "Bearer "+token)
-	}
-	return headers, nil
-}
-
-// 16. recoverAgentIdentityTask stub (上游新增，本地无实现)
-func (s *OpenAIGatewayService) recoverAgentIdentityTask(ctx context.Context, account *Account, expectedTaskID string) error {
-	return nil
 }
 
 // 17. normalizeCodexImagesResponse 保留本地 Codex 图片响应规范化：
@@ -491,4 +453,3 @@ func (s *OpenAIGatewayService) downloadCodexImageResponseURL(
 	}
 	return imageBytes, nil
 }
-
