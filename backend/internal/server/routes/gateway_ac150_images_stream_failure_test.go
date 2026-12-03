@@ -152,7 +152,7 @@ func serveAC150ImagesOAuthRoute(t *testing.T, stream bool, upstreamBody string) 
 		cfg,
 	)
 
-	body := fmt.Sprintf(`{"model":"gpt-image-2","prompt":"AC150 routes images synthetic","stream":%t}`, stream)
+	body := fmt.Sprintf(`{"model":"gpt-image-1","prompt":"AC150 routes images synthetic","stream":%t}`, stream)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

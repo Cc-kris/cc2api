@@ -2124,7 +2124,7 @@ func TestOpenAIImages_OAuth5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 	})
 	router.POST("/v1/images/generations", h.Images)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader([]byte(`{"model":"gpt-image-2","prompt":"draw a cat","response_format":"b64_json"}`)))
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader([]byte(`{"model":"gpt-image-1","prompt":"draw a cat","response_format":"b64_json"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
