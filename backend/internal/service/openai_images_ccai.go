@@ -20,12 +20,11 @@ import (
 
 // Rate limit constants for image generation
 const (
-	openAIImageGenerationRateLimitKey    = "openai_image_generation"
-	openAIImageRateLimitReason           = "rate_limit_exceeded"
-	openAIImageCapabilityLossReason      = "capability_loss"
-	openAICodexPlanGatedModelPhrase      = "model is not supported when using codex"
+	openAIImageGenerationRateLimitKey = "openai_image_generation"
+	openAIImageRateLimitReason        = "rate_limit_exceeded"
+	openAIImageCapabilityLossReason   = "capability_loss"
+	openAICodexPlanGatedModelPhrase   = "model is not supported when using codex"
 )
-
 
 // isOpenAICodexPlanGatedModelError reports whether the upstream response is the
 // deterministic Codex rejection of a plan-gated model on a ChatGPT account.
@@ -141,10 +140,7 @@ func SetOpsUpstreamModel(c *gin.Context, model string) {
 // 本地 OpsUpstreamErrorEvent 不支持 ProxyID/ProxyName 字段
 // 在 openai_images.go 的所有调用处删除这两个字段
 
-// 12. backfillOpenAIImagesB64JSON stub (上游 b64 回填，本地无实现)
-func (s *OpenAIGatewayService) backfillOpenAIImagesB64JSON(ctx context.Context, account *Account, parsed *OpenAIImagesRequest, body []byte) []byte {
-	return body
-}
+// 12. Images url→b64_json 回填见 openai_images_b64_backfill.go
 
 // 13. Agent Identity stubs (上游新增，本地无实现)
 func (s *OpenAIGatewayService) isAgentIdentityAccount(ctx context.Context, account *Account) bool {
@@ -409,11 +405,7 @@ func (s *OpenAIGatewayService) normalizeCodexImagesResponse(
 			return nil, fmt.Errorf("codex image response contains more than %d downloadable URLs", codexImageMaxURLDownloads)
 		}
 
-		download := s.downloadCodexImageResponseURL
-		if s.codexImageDownloader != nil {
-			download = s.codexImageDownloader
-		}
-		imageBytes, err := download(normalizeCtx, imageURL)
+		imageBytes, err := s.downloadImageResponseURL(normalizeCtx, imageURL)
 		if err != nil {
 			return nil, fmt.Errorf("download Codex image response data item %d: %w", index, err)
 		}
@@ -449,6 +441,16 @@ func setCodexImageResponseBase64(item map[string]any, encoded string) {
 	delete(item, "base64")
 	delete(item, "image_base64")
 	delete(item, "result")
+}
+
+// downloadImageResponseURL is the single download path for image URLs returned by
+// upstream responses. L10 Codex normalization and the Images url→b64_json backfill
+// share it so one URL is fetched at most once and both apply the same SSRF policy.
+func (s *OpenAIGatewayService) downloadImageResponseURL(ctx context.Context, imageURL string) ([]byte, error) {
+	if s != nil && s.codexImageDownloader != nil {
+		return s.codexImageDownloader(ctx, imageURL)
+	}
+	return s.downloadCodexImageResponseURL(ctx, imageURL)
 }
 
 func (s *OpenAIGatewayService) downloadCodexImageResponseURL(
@@ -491,4 +493,3 @@ func (s *OpenAIGatewayService) downloadCodexImageResponseURL(
 	}
 	return imageBytes, nil
 }
-
