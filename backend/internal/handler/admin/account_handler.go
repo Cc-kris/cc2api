@@ -72,6 +72,7 @@ type AccountHandler struct {
 	sessionLimitCache       service.SessionLimitCache
 	rpmCache                service.RPMCache
 	tokenCacheInvalidator   service.TokenCacheInvalidator
+	claudeResetCredits      claudeResetReader
 }
 
 func (h *AccountHandler) SetGrokServices(oauth service.GrokOAuthTokenService, prober grokImportProber) {

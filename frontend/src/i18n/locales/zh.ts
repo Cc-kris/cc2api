@@ -3382,6 +3382,46 @@ export default {
 
     // Accounts Management
     accounts: {
+      claudeResetCredits: {
+        count: '次数',
+        countTooltipLoad: '查询 Claude 重置次数',
+        countTooltipRefresh: '点击刷新重置次数（只读，不会兑换）',
+        fetched: '查询于 {time}',
+        reset: '重置',
+        resetTooltipNeedQuery: '请先查询重置次数',
+        resetTooltipNone: '当前没有可兑换的重置次数',
+        resetTooltipReady: '使用一次重置次数',
+        expiresAt: '{time} 到期',
+        expiresAtFull: '到期时间 {time}',
+        clears: '清除窗口：{windows}',
+        requiresLimit: '仅在存在限制时可用',
+        notUsableNow: '暂不可用',
+        ineligible: '账号不符合重置条件',
+        cooldown: '冷却至 {time}',
+        error: '重置次数查询失败',
+        confirmTitle: '使用一次重置次数？',
+        confirmMessage: '将清除：{windows}。使用后剩余 {count} 次。',
+        windows: {
+          fiveHour: '5小时',
+          sevenDay: '7天',
+          sevenDayOverage: '7天超额'
+        },
+        outcome: {
+          reset: '已重置：{windows}',
+          alreadyUsed: '该重置次数已被使用',
+          cooldown: '冷却中，请稍后再试',
+          cooldownUntil: '冷却至 {time}',
+          notLimited: '当前没有可重置的限制',
+          ineligible: '账号不符合重置条件',
+          unavailable: '上游暂不可用，请稍后再试',
+          unknown: '结果未知，请先查询后再重试',
+          busy: '另一个重置正在进行中',
+          notAvailable: '没有可兑换的重置次数',
+          inProgress: '该重置已在进行中',
+          retryBackoff: '请稍后重试',
+          failed: '重置失败'
+        }
+      },
       title: '账号管理',
       description: '管理 AI 平台账号和 Cookie',
       createAccount: '添加账号',
