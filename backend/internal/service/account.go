@@ -68,6 +68,9 @@ type Account struct {
 	SessionWindowEnd    *time.Time
 	SessionWindowStatus string
 
+	ParentAccountID *int64
+	QuotaDimension  string
+
 	Proxy         *Proxy
 	AccountGroups []AccountGroup
 	GroupIDs      []int64
@@ -95,6 +98,11 @@ type Account struct {
 const (
 	TempUnschedScopeAccount = "account"
 	TempUnschedScopeModel   = "model"
+)
+
+const (
+	QuotaDimensionGlobal = "global"
+	QuotaDimensionSpark  = "spark"
 )
 
 func normalizeTempUnschedScope(scope string) string {
@@ -141,6 +149,27 @@ func (a *Account) EffectiveLoadFactor() int {
 		return a.Concurrency
 	}
 	return 1
+}
+
+// IsShadow 检查该账户是否为影子账户（有父账户）。
+func (a *Account) IsShadow() bool {
+	return a != nil && a.ParentAccountID != nil
+}
+
+// IsCredentialShadow 检查该账户是否为凭证影子账户。
+// 凭证影子指 quota_dimension 为 'spark' 的影子账户，
+// 其实际凭证来自父账户，仅用于独立配额追踪。
+func (a *Account) IsCredentialShadow() bool {
+	return a != nil && a.ParentAccountID != nil && a.QuotaDimension == QuotaDimensionSpark
+}
+
+// QuotaDimensionOrDefault 返回 quota_dimension 字段的值，
+// 若为空字符串则返回默认值 'global'。
+func (a *Account) QuotaDimensionOrDefault() string {
+	if a == nil || a.QuotaDimension == "" {
+		return QuotaDimensionGlobal
+	}
+	return a.QuotaDimension
 }
 
 func (a *Account) IsSchedulable() bool {

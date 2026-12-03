@@ -142,6 +142,11 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 		builder.SetSessionWindowStatus(account.SessionWindowStatus)
 	}
 
+	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
+	if account.ParentAccountID != nil {
+		builder.SetParentAccountID(*account.ParentAccountID)
+	}
+
 	created, err := builder.Save(ctx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
@@ -876,6 +881,7 @@ func (r *accountRepository) ListCRSAccountIDs(ctx context.Context) (map[string]i
 		SELECT id, extra->>'crs_account_id'
 		FROM accounts
 		WHERE deleted_at IS NULL
+			AND parent_account_id IS NULL
 			AND extra->>'crs_account_id' IS NOT NULL
 			AND extra->>'crs_account_id' != ''
 	`)
@@ -897,6 +903,26 @@ func (r *accountRepository) ListCRSAccountIDs(ctx context.Context) (map[string]i
 		return nil, err
 	}
 	return result, nil
+}
+
+// ListShadowsByParent 返回指定母账号的所有 spark 维度影子账号列表。
+func (r *accountRepository) ListShadowsByParent(ctx context.Context, parentID int64) ([]*service.Account, error) {
+	shadows, err := r.client.Account.Query().
+		Where(
+			dbaccount.ParentAccountIDEQ(parentID),
+			dbaccount.QuotaDimensionEQ(dbaccount.QuotaDimensionSpark),
+			dbaccount.DeletedAtIsNil(),
+		).
+		All(ctx)
+	if err != nil {
+		return nil, translatePersistenceError(err, nil, nil)
+	}
+
+	accounts := make([]*service.Account, len(shadows))
+	for i, shadow := range shadows {
+		accounts[i] = accountEntityToService(shadow)
+	}
+	return accounts, nil
 }
 
 func (r *accountRepository) Update(ctx context.Context, account *service.Account) error {
@@ -1005,6 +1031,9 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 	if account.Notes == nil {
 		builder.ClearNotes()
 	}
+
+	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
+	builder.SetNillableParentAccountID(account.ParentAccountID)
 
 	updated, err := builder.Save(ctx)
 	if err != nil {
@@ -3163,6 +3192,8 @@ func accountEntityToService(m *dbent.Account) *service.Account {
 		SessionWindowStart:              m.SessionWindowStart,
 		SessionWindowEnd:                m.SessionWindowEnd,
 		SessionWindowStatus:             derefString(m.SessionWindowStatus),
+		ParentAccountID:                 m.ParentAccountID,
+		QuotaDimension:                  string(m.QuotaDimension),
 	}
 }
 
