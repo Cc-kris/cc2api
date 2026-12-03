@@ -819,6 +819,15 @@ export default {
         note: 'Run the terminal commands, save as ~/.grok/config.toml, then run grok inspect and select grok-4.5 from /model.',
         noteWindows: 'Run the PowerShell commands, save as %USERPROFILE%\\.grok\\config.toml, then run grok inspect and select grok-4.5 from /model.',
       },
+      codexModelCatalog: {
+        title: 'Codex model catalog',
+        description: 'Fetch this group’s Codex model list with the current API key, then save it at the path referenced by config.toml.',
+        fetch: 'Fetch catalog',
+        retry: 'Retry',
+        download: 'Download catalog',
+        modelsCount: '{count} models ready to download',
+        errorDescription: 'The catalog could not be fetched with this API key.'
+      },
       opencode: {
         title: 'OpenCode Example',
         subtitle: 'opencode.json',
@@ -2518,6 +2527,19 @@ export default {
         moveUp: 'Move {model} up',
         moveDown: 'Move {model} down'
       },
+      codexModelsManifest: {
+        title: 'Pinned Accounts for Codex Model Manifest',
+        hint: 'When enabled, Codex client /models requests for this group are fetched only from the pinned accounts and merged by slug, bypassing the scheduler. Pinned accounts in rate-limit or overload windows are still used.',
+        enable: 'Fetch manifest with specific accounts',
+        enabledHint: 'Accounts are limited to OpenAI accounts bound to this group, at most 10.',
+        disabledHint: 'Not enabled: manifest requests go through scheduler account selection.',
+        accounts: 'Pinned accounts',
+        searchPlaceholder: 'Search accounts (OpenAI accounts in this group)',
+        searchEmpty: 'No matching accounts',
+        fallback: 'Fall back to the scheduler when all pinned accounts are unavailable',
+        fallbackHint: 'Off: return 503 / the upstream error. On: fall back to the existing scheduler path.',
+        selectAtLeastOne: 'Select at least one account after enabling pinned accounts'
+      },
       searchPricing: {
         perCallLabel: 'OpenAI web search price (USD per search)',
         perCallHint: 'Leave blank to use the default of $0.01 per search. Enter 0 to make searches free.',
@@ -2781,6 +2803,10 @@ export default {
         webSearchEmulationGlobalDisabled: 'Please enable the global switch first in Settings → Gateway → Web Search Emulation',
         codexImageGenerationBridge: 'Codex Image Generation Bridge',
         codexImageGenerationBridgeHint: 'When enabled, eligible Codex /responses requests automatically receive the image_generation tool so image-capable groups can route them consistently.',
+        codexImageOrchestratorGroup: 'Text Orchestrator Group',
+        codexImageOrchestratorGroupPlaceholder: 'Select a text-only OpenAI group',
+        codexImageOrchestratorGroupHint: 'This group runs the imagegen tool call. It must differ from the image groups and must not allow image generation.',
+        codexImageOrchestratorGroupRequired: 'When Codex image generation bridge is enabled, select a text orchestrator group that does not belong to this channel',
         bedrockCCCompat: 'Bedrock CC Compatibility',
         bedrockCCCompatHint: '⚠️ When enabled, requests to Bedrock accounts in this channel will be transformed for Claude Code compatibility (thinking type conversion, tool_use ID sanitization).',
         basicSettings: 'Basic Settings',

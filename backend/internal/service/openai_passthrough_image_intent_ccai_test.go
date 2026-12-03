@@ -1,5 +1,3 @@
-//go:build unit
-
 package service
 
 import (
@@ -14,7 +12,6 @@ import (
 )
 
 func TestOpenAIPassthroughImageIntentMatchesSeparateChecks(t *testing.T) {
-	t.Skip("V07-T04/05/06")
 	for _, tt := range []struct{ model, body string }{
 		{"gpt-image-2", `invalid`},
 		{"gpt-5", `{"model":"gpt-image-2"}`},
@@ -38,7 +35,6 @@ func TestOpenAIPassthroughImageIntentMatchesSeparateChecks(t *testing.T) {
 }
 
 func TestOpenAIPassthroughImageIntentPreservesGateAndBilling(t *testing.T) {
-	t.Skip("V07-T04/05/06")
 	body := []byte(`{"model":"gpt-5.4","stream":false,"tools":[{"type":"image_generation","model":"gpt-image-2","size":"2048x1152"}],"input":"draw"}`)
 	newAccount := func() *Account {
 		account := newOpenAIImageGenerationControlTestAccount()
@@ -94,7 +90,6 @@ func TestOpenAIPassthroughImageIntentPreservesGateAndBilling(t *testing.T) {
 // TestOpenAIPassthroughImageIntentUsesFinalRewrite exercises decisions based
 // on the same decoded object used to serialize the upstream request.
 func TestOpenAIPassthroughImageIntentUsesFinalRewrite(t *testing.T) {
-	t.Skip("V07-T04/05/06")
 	for _, tc := range []struct {
 		name   string
 		fields string
@@ -150,7 +145,6 @@ func TestOpenAIPassthroughImageIntentUsesFinalRewrite(t *testing.T) {
 // while the decoded map used to serialize the outgoing body keeps the last one.
 // A disabled image group must decide on the final body, not the pre-rewrite one.
 func TestOpenAIPassthroughImageIntentUsesFinalDecodedModel(t *testing.T) {
-	t.Skip("V07-T04/05/06")
 	body := []byte(`{"model":"gpt-5.4","stream":false,"model":"gpt-image-2","input":"` +
 		strings.Repeat("a", 2<<20) + `","tools":[{"type":"image_generation"},{"type":"function","name":"keep"}]}`)
 
@@ -186,7 +180,6 @@ func TestOpenAIPassthroughImageIntentUsesFinalDecodedModel(t *testing.T) {
 // TestOpenAIPassthroughStripUniqueKeyClassification pins the post-strip billing
 // classification for bodies with unique keys.
 func TestOpenAIPassthroughStripUniqueKeyClassification(t *testing.T) {
-	t.Skip("V07-T04/05/06")
 	for _, tt := range []struct{ name, body string }{
 		{"top-level image tool", `{"tools":[{"type":"image_generation"}],"input":"hello"}`},
 		{"image namespace with function tool", `{"tools":[{"type":"namespace","name":"image_gen"},{"type":"function","name":"f"}]}`},

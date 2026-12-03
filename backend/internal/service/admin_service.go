@@ -82,6 +82,7 @@ type AdminService interface {
 	UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*Account, error)
 	GetAccountsByIDs(ctx context.Context, ids []int64) ([]*Account, error)
 	CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error)
+	CreateShadow(ctx context.Context, parentID int64, opts ShadowOptions) (*Account, error)
 	UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
 	DeleteAccount(ctx context.Context, id int64) error
 	RefreshAccountCredentials(ctx context.Context, id int64) (*Account, error)
@@ -336,6 +337,15 @@ type CreateAccountInput struct {
 	// SkipMixedChannelCheck skips the mixed channel risk check when binding groups.
 	// This should only be set when the caller has explicitly confirmed the risk.
 	SkipMixedChannelCheck bool
+}
+
+// ShadowOptions is the input for CreateShadow.
+// The shadow holds no credentials — the scheduler transparently delegates to the parent account's tokens.
+type ShadowOptions struct {
+	Name        string
+	Priority    int
+	Concurrency int
+	GroupIDs    []int64
 }
 
 type UpdateAccountInput struct {
@@ -3004,6 +3014,108 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	return account, nil
 }
 
+// CreateShadow 为指定 OpenAI OAuth 母账号创建 spark 维度影子账号（一母一影）。
+// 安全不变量：Credentials 恒不含 auth token（仅 model_mapping）。
+func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opts ShadowOptions) (*Account, error) {
+	parent, err := s.accountRepo.GetByID(ctx, parentID)
+	if err != nil {
+		return nil, fmt.Errorf("get parent account: %w", err)
+	}
+	if !parent.IsOpenAIOAuth() {
+		return nil, infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_INVALID_PARENT",
+			"spark shadow requires an OpenAI OAuth parent account")
+	}
+	// 母账号本身不能是影子，否则会建出二级影子——resolveCredentialAccount 只解一层。
+	if parent.IsCredentialShadow() {
+		return nil, infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_PARENT_IS_SHADOW",
+			"spark shadow parent must be a real account, not another spark shadow")
+	}
+
+	shadows, err := s.accountRepo.ListShadowsByParent(ctx, parentID)
+	if err != nil {
+		return nil, fmt.Errorf("check existing spark shadows: %w", err)
+	}
+	if len(shadows) > 0 {
+		return nil, infraerrors.New(http.StatusConflict, "SPARK_SHADOW_ALREADY_EXISTS",
+			"parent account already has a spark shadow account")
+	}
+
+	// 未指定分组时继承母账号分组；母账号无分组再回落 openai-default。
+	groupIDs := opts.GroupIDs
+	if len(groupIDs) > 0 {
+		if s.groupRepo != nil {
+			if err := s.validateGroupIDsExist(ctx, groupIDs); err != nil {
+				return nil, err
+			}
+		}
+	} else if len(parent.GroupIDs) > 0 {
+		groupIDs = append([]int64(nil), parent.GroupIDs...)
+	} else if s.groupRepo != nil {
+		defaultGroupName := PlatformOpenAI + "-default"
+		if groups, gerr := s.groupRepo.ListActiveByPlatform(ctx, PlatformOpenAI); gerr == nil {
+			for _, g := range groups {
+				if g.Name == defaultGroupName {
+					groupIDs = []int64{g.ID}
+					break
+				}
+			}
+		}
+	}
+
+	name := strings.TrimSpace(opts.Name)
+	if name == "" {
+		name = parent.Name + " (Spark)"
+	}
+	if runes := []rune(name); len(runes) > 100 {
+		name = string(runes[:100])
+	}
+	// 并发/优先级未指定（<=0）时继承母账号：0 会被限流器当成"无限并发"，
+	// 且调度比较是"数值越小越优先"，直写 0 会让影子意外抢到最高优先级。
+	concurrency := opts.Concurrency
+	if concurrency <= 0 {
+		concurrency = parent.Concurrency
+	}
+	priority := opts.Priority
+	if priority <= 0 {
+		priority = parent.Priority
+	}
+	shadow := &Account{
+		Name:            name,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		Status:          StatusActive,
+		Credentials:     map[string]any{"model_mapping": defaultSparkShadowModelMapping()},
+		ParentAccountID: &parentID,
+		QuotaDimension:  QuotaDimensionSpark,
+		ProxyID:         parent.ProxyID,
+		Priority:        priority,
+		Concurrency:     concurrency,
+		Schedulable:     true,
+	}
+
+	if err := s.accountRepo.Create(ctx, shadow); err != nil {
+		if existing, qerr := s.accountRepo.ListShadowsByParent(ctx, parentID); qerr == nil && len(existing) > 0 {
+			return nil, infraerrors.New(http.StatusConflict, "SPARK_SHADOW_ALREADY_EXISTS",
+				"parent account already has a spark shadow account")
+		}
+		return nil, fmt.Errorf("create spark shadow: %w", err)
+	}
+
+	// create+bind 非单一事务：绑组失败做 best-effort 补偿删除，避免半成品影子挡住重试。
+	if len(groupIDs) > 0 {
+		if err := s.accountRepo.BindGroups(ctx, shadow.ID, groupIDs); err != nil {
+			if delErr := s.accountRepo.Delete(context.WithoutCancel(ctx), shadow.ID); delErr != nil {
+				slog.Error("spark_shadow_bind_groups_rollback_failed",
+					"shadow_id", shadow.ID, "parent_id", parentID, "delete_err", delErr)
+			}
+			return nil, fmt.Errorf("bind groups for spark shadow: %w", err)
+		}
+		shadow.GroupIDs = groupIDs
+	}
+
+	return shadow, nil
+}
+
 func normalizeGrokOAuthAccountConcurrency(platform, accountType string, concurrency int) int {
 	if platform == PlatformGrok && accountType == AccountTypeOAuth && concurrency <= 0 {
 		return 1
@@ -3272,8 +3384,8 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// Prepare bulk updates for columns and JSONB fields.
 	dropDeprecatedUpstreamWarningExtra(input.Extra)
 	repoUpdates := AccountBulkUpdate{
-		Credentials:              SanitizeStoredCredentials(input.Credentials),
-		Extra:                    input.Extra,
+		Credentials:                SanitizeStoredCredentials(input.Credentials),
+		Extra:                      input.Extra,
 		EnsureCodexFingerprintSeed: true,
 	}
 	if input.Name != "" {
@@ -4228,6 +4340,12 @@ func (e *MixedChannelError) Error() string {
 }
 
 func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) error {
+	// 影子没有独立额度可重置；重置请求若落到母账号，影子会随母账号状态一起恢复。
+	// 查询失败时不做拦截，保持原子重置的原有错误路径（不额外引入一次必失败的前置读）。
+	if account, err := s.accountRepo.GetByID(ctx, id); err == nil && account.IsShadow() {
+		return infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_QUOTA_RESET_REJECTED",
+			"spark shadow accounts have no quota to reset; reset the parent account instead")
+	}
 	return s.accountRepo.ResetQuotaUsedAndClearRateLimitCooldown(ctx, id)
 }
 

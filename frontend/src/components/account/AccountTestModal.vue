@@ -352,7 +352,8 @@ const loadAvailableModels = async () => {
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
+      if (props.account.platform === 'gemini' || props.account.platform === 'openai') {
+        // OpenAI 目录保持后端 API 原序（具体 Sol 在前），不额外排序，默认选中第一项。
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model

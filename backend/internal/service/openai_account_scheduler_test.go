@@ -67,8 +67,8 @@ type schedulerTestConcurrencyCache struct {
 }
 
 func TestOpenAIAccountSchedulerAcceptsImageRequestWithArbitraryMappedModel(t *testing.T) {
-	// images 端点不再按模型名过滤：映射到文本模型名的图片请求也应被调度到该账号，
-	// 模型是否可用由上游判定，网关不再预先拒绝。
+	// 任意第三方图片模型名可以参与调度，但映射到已知 OpenAI 文本模型的账号
+	// 仍不得承接生图请求（V07-AC41 / L2）。
 	scheduler := &defaultOpenAIAccountScheduler{}
 	account := &Account{
 		ID:       75,
@@ -78,7 +78,7 @@ func TestOpenAIAccountSchedulerAcceptsImageRequestWithArbitraryMappedModel(t *te
 			"model_mapping": map[string]any{"gpt-*": "gpt-5.5"},
 		},
 	}
-	require.True(t, scheduler.isAccountRequestCompatible(context.Background(), account, OpenAIAccountScheduleRequest{
+	require.False(t, scheduler.isAccountRequestCompatible(context.Background(), account, OpenAIAccountScheduleRequest{
 		RequestedModel:          "gpt-image-2",
 		RequiredImageCapability: OpenAIImagesCapabilityNative,
 	}))

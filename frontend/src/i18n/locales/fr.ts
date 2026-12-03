@@ -554,6 +554,15 @@ export default {
         "note": "Exécutez les commandes du terminal, enregistrez le fichier sous ~/.grok/config.toml, puis lancez grok inspect et sélectionnez grok-4.5 avec /model.",
         "noteWindows": "Exécutez les commandes PowerShell, enregistrez le fichier sous %USERPROFILE%\\.grok\\config.toml, puis lancez grok inspect et sélectionnez grok-4.5 avec /model."
       },
+      "codexModelCatalog": {
+        "title": "Catalogue de modèles Codex",
+        "description": "Récupérez la liste des modèles Codex de ce groupe avec la clé API actuelle, puis enregistrez-la au chemin référencé dans config.toml.",
+        "fetch": "Récupérer le catalogue",
+        "retry": "Réessayer",
+        "download": "Télécharger le catalogue",
+        "modelsCount": "{count} modèles prêts à être téléchargés",
+        "errorDescription": "Le catalogue n’a pas pu être récupéré avec cette clé API."
+      },
       "opencode": {
         "title": "Exemple de code ouvert",
         "subtitle": "opencode.json",

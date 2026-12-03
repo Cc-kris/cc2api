@@ -195,6 +195,8 @@ type Account struct {
 	Concurrency                     int             `json:"concurrency"`
 	LoadFactor                      *int            `json:"load_factor,omitempty"`
 	Priority                        int             `json:"priority"`
+	ParentAccountID                 *int64          `json:"parent_account_id,omitempty"`
+	QuotaDimension                  string          `json:"quota_dimension,omitempty"`
 	RateMultiplier                  float64         `json:"rate_multiplier"`
 	UpstreamCostMultiplier          *string         `json:"upstream_cost_multiplier"`
 	UpstreamCostMultiplierUpdatedAt *time.Time      `json:"upstream_cost_multiplier_updated_at"`

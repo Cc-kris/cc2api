@@ -824,6 +824,15 @@ export default {
         note: '先运行终端命令，保存为 ~/.grok/config.toml，再运行 grok inspect，并在 /model 中选择 grok-4.5。',
         noteWindows: '先运行 PowerShell 命令，保存为 %USERPROFILE%\\.grok\\config.toml，再运行 grok inspect，并在 /model 中选择 grok-4.5。'
       },
+      codexModelCatalog: {
+        title: 'Codex 模型目录',
+        description: '使用当前 API Key 获取该分组的 Codex 模型清单，并保存到 config.toml 引用的路径。',
+        fetch: '获取目录',
+        retry: '重试',
+        download: '下载目录',
+        modelsCount: '已获取 {count} 个模型',
+        errorDescription: '无法使用当前 API Key 获取模型目录。'
+      },
       opencode: {
         title: 'OpenCode 配置示例',
         subtitle: 'opencode.json',
@@ -2602,6 +2611,19 @@ export default {
         moveUp: '将 {model} 上移',
         moveDown: '将 {model} 下移'
       },
+      codexModelsManifest: {
+        title: '固定账号获取 Codex Model Manifest',
+        hint: '开启后，该分组的 Codex 客户端 /models 请求只用选定账号向上游拉取并按 slug 合并，不经过调度器；限流/过载中的选定账号仍会被使用。',
+        enable: '使用特定账号获取 manifest',
+        enabledHint: '账号来源限定为当前分组内的 OpenAI 账号，最多选择 10 个。',
+        disabledHint: '未启用：manifest 请求经由调度器选账。',
+        accounts: '选定账号',
+        searchPlaceholder: '搜索账号（当前分组内 OpenAI 账号）',
+        searchEmpty: '未找到匹配账号',
+        fallback: '选定账号全部不可用时回退调度器',
+        fallbackHint: '关闭时返回 503 / 上游错误；开启时回退到现有调度器选账路径。',
+        selectAtLeastOne: '开启固定账号后至少选择一个账号'
+      },
       searchPricing: {
         perCallLabel: 'OpenAI 网页搜索价格（美元／次）',
         perCallHint: '留空使用默认价：每次 0.01 美元。填写 0 表示免费。',
@@ -2859,6 +2881,10 @@ export default {
         webSearchEmulationGlobalDisabled: '请先在系统设置 → 网关 → Web Search 模拟中启用全局开关',
         codexImageGenerationBridge: 'Codex 图片生成桥接',
         codexImageGenerationBridgeHint: '开启后，符合条件的 Codex /responses 请求会自动携带 image_generation 工具，便于生图分组统一路由。',
+        codexImageOrchestratorGroup: '文本编排分组',
+        codexImageOrchestratorGroupPlaceholder: '选择仅文本的 OpenAI 分组',
+        codexImageOrchestratorGroupHint: '该分组负责调用 imagegen 工具，不能与生图分组相同，也不能开启图片生成。',
+        codexImageOrchestratorGroupRequired: '开启 Codex 生图桥接时，需选择一个不属于本渠道的文本编排分组',
         bedrockCCCompat: 'Bedrock CC 兼容',
         bedrockCCCompatHint: '⚠️ 开启后，该渠道下 Bedrock 账号的请求将进行 Claude Code 兼容处理（thinking 类型转换、tool_use ID 清理）',
         basicSettings: '基础设置',

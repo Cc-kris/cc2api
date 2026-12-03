@@ -139,35 +139,37 @@ func TestOpenAIGatewayServiceForward_CodexImageBridgeInjectsHostedToolInstructio
 
 func TestOpenAIGatewayService_CodexImageGenerationRouteIsChannelOwned(t *testing.T) {
 	groupID := int64(4242)
+	orchestratorGroupID := int64(4343)
 	channel := &Channel{
 		ID: 1, Status: StatusActive, GroupIDs: []int64{groupID},
 		ModelMapping: map[string]map[string]string{PlatformOpenAI: {"gpt-5.6": "gpt-image-2"}},
 		FeaturesConfig: map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{
-			PlatformOpenAI: true,
+			PlatformOpenAI:          true,
+			"orchestrator_group_id": orchestratorGroupID,
 		}},
 	}
 	svc := newOpenAIImageGenerationControlTestService(&httpUpstreamRecorder{})
 	svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = false
 	svc.channelService = newOpenAIImageGenerationControlChannelService(groupID, channel)
 
-	// 桥接不再改写路由：模型映射照常解析，但路由永不激活生图扩展，
-	// 生图能力改为由客户端自带的 image_generation 工具 + 分组允许开关决定。
+	// 渠道自有桥接在文本→图片映射和文本编排分组齐全时激活局部 imagegen 路由。
 	route := svc.ResolveCodexImageGenerationRoute(context.Background(), &groupID, "gpt-5.6")
-	require.False(t, route.Enabled)
+	require.True(t, route.Enabled)
 	require.Equal(t, "gpt-image-2", route.Mapping.MappedModel)
-	require.Nil(t, route.OrchestratorGroupID)
+	require.NotNil(t, route.OrchestratorGroupID)
+	require.Equal(t, orchestratorGroupID, *route.OrchestratorGroupID)
 
-	// 模型清单始终使用分组自身账号，不再重定向到编排组。
+	// 模型清单重定向到文本编排分组。
 	manifestGroupID, err := svc.ResolveCodexModelsManifestGroupID(context.Background(), &groupID)
 	require.NoError(t, err)
 	require.NotNil(t, manifestGroupID)
-	require.Equal(t, groupID, *manifestGroupID)
+	require.Equal(t, orchestratorGroupID, *manifestGroupID)
 
-	t.Run("bridge flag no longer grants a route", func(t *testing.T) {
+	t.Run("channel bridge does not depend on the global flag", func(t *testing.T) {
 		enabledService := newOpenAIImageGenerationControlTestService(&httpUpstreamRecorder{})
 		enabledService.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
 		enabledService.channelService = newOpenAIImageGenerationControlChannelService(groupID, channel)
-		require.False(t, enabledService.ResolveCodexImageGenerationRoute(context.Background(), &groupID, "gpt-5.6").Enabled)
+		require.True(t, enabledService.ResolveCodexImageGenerationRoute(context.Background(), &groupID, "gpt-5.6").Enabled)
 	})
 
 	t.Run("ordinary groups keep their own manifest group", func(t *testing.T) {
@@ -182,12 +184,25 @@ func TestOpenAIGatewayService_CodexImageGenerationRouteIsChannelOwned(t *testing
 			ID: 2, Status: StatusActive, GroupIDs: []int64{groupID},
 			ModelMapping: map[string]map[string]string{PlatformOpenAI: {"gpt-5.6": "gpt-5.5"}},
 			FeaturesConfig: map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{
-				PlatformOpenAI: true,
+				PlatformOpenAI:          true,
+				"orchestrator_group_id": orchestratorGroupID,
 			}},
 		}
 		plainService.channelService = newOpenAIImageGenerationControlChannelService(groupID, textChannel)
 		require.False(t, plainService.ResolveCodexImageGenerationRoute(context.Background(), &groupID, "gpt-5.6").Enabled)
 		require.False(t, plainService.ResolveCodexImageGenerationRoute(context.Background(), &groupID, "gpt-image-2").Enabled)
+	})
+
+	t.Run("missing orchestrator group surfaces a configuration error", func(t *testing.T) {
+		missing := channel.Clone()
+		missing.FeaturesConfig = map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{
+			PlatformOpenAI: true,
+		}}
+		missingService := newOpenAIImageGenerationControlTestService(&httpUpstreamRecorder{})
+		missingService.channelService = newOpenAIImageGenerationControlChannelService(groupID, missing)
+		missingRoute := missingService.ResolveCodexImageGenerationRoute(context.Background(), &groupID, "gpt-5.6")
+		require.False(t, missingRoute.Enabled)
+		require.NotEmpty(t, missingRoute.ConfigurationError)
 	})
 }
 
