@@ -118,9 +118,7 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchPATRequest(ctx context.Cont
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	req.Host = "chatgpt.com"
-	if accountID := strings.TrimSpace(account.GetChatGPTAccountID()); accountID != "" {
-		req.Header.Set("ChatGPT-Account-Id", accountID)
-	}
+	setOpenAIChatGPTAccountHeaders(req.Header, account)
 	req.Header.Set("Version", codexCLIVersion)
 	req.Header.Set("Originator", "codex_cli_rs")
 	req.Header.Set("User-Agent", codexCLIUserAgent)

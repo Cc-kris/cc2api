@@ -122,9 +122,7 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 	req.Header.Set("Accept", "application/json")
 	if account.Type == AccountTypeOAuth {
 		req.Host = "chatgpt.com"
-		if accountID := strings.TrimSpace(account.GetChatGPTAccountID()); accountID != "" {
-			req.Header.Set("ChatGPT-Account-Id", accountID)
-		}
+		setOpenAIChatGPTAccountHeaders(req.Header, account)
 		if c != nil && c.Request != nil {
 			if metadata := strings.TrimSpace(c.GetHeader("X-Codex-Turn-Metadata")); metadata != "" {
 				req.Header.Set("X-Codex-Turn-Metadata", metadata)

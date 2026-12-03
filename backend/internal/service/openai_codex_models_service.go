@@ -152,9 +152,7 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifest(ctx context.Context, acc
 	}
 	if !useAPIKeyUpstream {
 		req.Host = "chatgpt.com"
-		if accountID := strings.TrimSpace(account.GetChatGPTAccountID()); accountID != "" {
-			req.Header.Set("ChatGPT-Account-ID", accountID)
-		}
+		setOpenAIChatGPTAccountHeaders(req.Header, account)
 	}
 
 	proxyURL := ""
