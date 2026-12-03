@@ -10,7 +10,17 @@ import (
 const (
 	modelRateLimitsKey                 = "model_rate_limits"
 	antigravityGeminiModelRateLimitKey = "antigravity:gemini"
+	// anthropicFableRateLimitKey 是 Anthropic 7d_oi（Fable 专属 7d 窗口）限流的
+	// 家族级 scope：命中后所有 Fable 变体（含 [1m] 等后缀）都不再调度到该账号。
+	anthropicFableRateLimitKey = "claude-fable-5"
 )
+
+// isAnthropicFableFamilyLimited reports whether a Fable model (any variant) is
+// limited by the family-level scope. Non-Fable models are never affected.
+func (a *Account) isAnthropicFableFamilyLimited(model string) bool {
+	return a != nil && a.Platform == PlatformAnthropic && isAnthropicFableModel(model) &&
+		a.isRateLimitActiveForKey(anthropicFableRateLimitKey)
+}
 
 // isRateLimitActiveForKey 检查指定 key 的限流是否生效
 func (a *Account) isRateLimitActiveForKey(key string) bool {
@@ -47,7 +57,7 @@ func (a *Account) isModelRateLimitedWithContext(ctx context.Context, requestedMo
 	if a.IsGrokOAuth() {
 		return a.grokModelQuotaRemaining(modelKey) > 0
 	}
-	return a.isRateLimitActiveForKey(modelKey) || isAntigravityFamilyRateLimited(a, modelKey)
+	return a.isRateLimitActiveForKey(modelKey) || isAntigravityFamilyRateLimited(a, modelKey) || a.isAnthropicFableFamilyLimited(modelKey)
 }
 
 // GetModelRateLimitRemainingTime 获取模型限流剩余时间
@@ -76,6 +86,11 @@ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context,
 	if isAntigravityFamilyRateLimited(a, modelKey) {
 		if familyRemaining := a.getRateLimitRemainingForKey(antigravityGeminiModelRateLimitKey); familyRemaining > remaining {
 			remaining = familyRemaining
+		}
+	}
+	if a.Platform == PlatformAnthropic && isAnthropicFableModel(modelKey) {
+		if fableRemaining := a.getRateLimitRemainingForKey(anthropicFableRateLimitKey); fableRemaining > remaining {
+			remaining = fableRemaining
 		}
 	}
 	return remaining

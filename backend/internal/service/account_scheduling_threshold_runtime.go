@@ -8,7 +8,6 @@ import (
 	"time"
 )
 
-const anthropicFableRateLimitKey = "anthropic_fable"
 const openAICodexAutoPauseStaleAfter = 2 * time.Hour
 
 func openAICodexSnapshotStaleForPause(extra map[string]any, now time.Time) bool {
@@ -44,7 +43,10 @@ func (s *RateLimitService) ApplyModelSchedulingThreshold(ctx context.Context, ac
 	if !decision.ShouldPause || decision.Until == nil {
 		return false
 	}
-	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, model, *decision.Until); err != nil {
+	if account.isRateLimitActiveForKey(anthropicFableRateLimitKey) {
+		return true
+	}
+	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, anthropicFableRateLimitKey, *decision.Until); err != nil {
 		slog.Warn("model_scheduling_threshold_set_failed", "account_id", account.ID, "error", err)
 	}
 	return true
@@ -57,7 +59,11 @@ func (s *RateLimitService) ApplyAccountSchedulingThreshold(ctx context.Context, 
 		return false
 	}
 	now := time.Now().UTC()
-	decision := EvaluateAccountSchedulingThreshold(account, s.settingService.GetAccountSchedulingThresholds(ctx), now)
+	thresholds := s.settingService.GetAccountSchedulingThresholds(ctx)
+	if account.Platform == PlatformAnthropic {
+		s.applyAnthropicFableSchedulingThreshold(ctx, account, thresholds, now)
+	}
+	decision := EvaluateAccountSchedulingThreshold(account, thresholds, now)
 	if !decision.ShouldPause || decision.Until == nil {
 		return false
 	}
@@ -75,4 +81,34 @@ func (s *RateLimitService) ApplyAccountSchedulingThreshold(ctx context.Context, 
 		_ = s.tempUnschedCache.SetTempUnsched(ctx, account.ID, tempUnschedStateFromStoredReason(reason, decision.Until.Unix()))
 	}
 	return true
+}
+
+// applyAnthropicFableSchedulingThreshold pauses only the claude-fable-5 family when the
+// Fable-only 7d_oi window passes the account threshold. Other Claude models stay schedulable.
+func (s *RateLimitService) applyAnthropicFableSchedulingThreshold(ctx context.Context, account *Account, thresholds map[string]int, now time.Time) {
+	decision := evaluateAnthropicFableSchedulingThreshold(account, thresholds, now)
+	if !decision.ShouldPause || decision.Until == nil || !decision.Until.After(now) {
+		return
+	}
+	if account.isRateLimitActiveForKey(anthropicFableRateLimitKey) {
+		return
+	}
+	reason := BuildDetailedAccountSchedulingThresholdReason(AccountSchedulingThresholdReasonInput{
+		Platform:         decision.Platform,
+		Window:           decision.Window,
+		Scope:            decision.Scope,
+		ThresholdPercent: decision.ThresholdPercent,
+		UsedPercent:      decision.UsedPercent,
+		Until:            *decision.Until,
+		Now:              now,
+	})
+	setAccountModelRateLimitSnapshot(account, anthropicFableRateLimitKey, *decision.Until, reason, now)
+	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, anthropicFableRateLimitKey, *decision.Until); err != nil {
+		slog.Warn("anthropic_fable_scheduling_threshold_set_model_limit_failed",
+			"account_id", account.ID,
+			"threshold_percent", decision.ThresholdPercent,
+			"used_percent", decision.UsedPercent,
+			"until", decision.Until.UTC(),
+			"error", err)
+	}
 }
