@@ -226,6 +226,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
 		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
+			if h.writeBodyTooLargePassthrough(c, status, message) {
+				return
+			}
 			h.errorResponse(c, status, errType, message)
 		})
 		return
@@ -1054,6 +1057,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	body, err := readRequestBodyWithDiagnostics(c)
 	if err != nil {
 		writeRequestBodyReadError(c, http.StatusBadRequest, "invalid_request_error", err, func(status int, errType string, message string) {
+			if h.writeBodyTooLargePassthrough(c, status, message) {
+				return
+			}
 			h.anthropicErrorResponse(c, status, errType, message)
 		})
 		return
@@ -1529,6 +1535,9 @@ func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context,
 }
 
 func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
+	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
+		return body, false
+	}
 	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate)
 }
 
@@ -1608,7 +1617,29 @@ func validCodexAutomationLastRun(value string) bool {
 }
 
 func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
+	if !mayContainCodexCallOutputCandidate(body, "create_thread", "send_message_to_thread") {
+		return body, false
+	}
 	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate)
+}
+
+// mayContainCodexCallOutputCandidate is a necessary condition for a bootstrap
+// candidate, checked before the full uniqueness scan and decode. The type and
+// tool name are JSON strings that appear literally unless a \u escape spells
+// their letters. Without either, normalization cannot change the body.
+func mayContainCodexCallOutputCandidate(body []byte, toolNames ...string) bool {
+	if bytes.Contains(body, []byte(`\u`)) {
+		return true
+	}
+	if !bytes.Contains(body, []byte("function_call_output")) {
+		return false
+	}
+	for _, name := range toolNames {
+		if bytes.Contains(body, []byte(name)) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool) ([]byte, bool) {
@@ -3496,6 +3527,36 @@ func shouldLogOpenAIForwardFailureAsWarn(c *gin.Context, wroteFallback bool) boo
 }
 
 // errorResponse returns OpenAI API format error response
+// writeBodyTooLargePassthrough applies the error passthrough rules to the 413
+// produced while reading the request body. It returns false when no rule
+// matches, so the caller keeps the default 413 response.
+func (h *OpenAIGatewayHandler) writeBodyTooLargePassthrough(c *gin.Context, status int, message string) bool {
+	if status != http.StatusRequestEntityTooLarge || h.errorPassthroughService == nil {
+		return false
+	}
+	defaultBody, err := json.Marshal(gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
+	if err != nil {
+		return false
+	}
+	rule := h.errorPassthroughService.MatchRule("openai", status, defaultBody)
+	if rule == nil {
+		return false
+	}
+	respCode := status
+	if !rule.PassthroughCode && rule.ResponseCode != nil {
+		respCode = *rule.ResponseCode
+	}
+	msg := service.ExtractUpstreamErrorMessage(defaultBody)
+	if !rule.PassthroughBody && rule.CustomMessage != nil {
+		msg = *rule.CustomMessage
+	}
+	if rule.SkipMonitoring {
+		c.Set(service.OpsSkipPassthroughKey, true)
+	}
+	h.errorResponse(c, respCode, "upstream_error", msg)
+	return true
+}
+
 func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType, message string) {
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
 		service.WriteOpenAICompactSSEFailureMessage(c, status, errType, message)

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -63,8 +64,21 @@ func ParseOpenAIWSCompactionContext(body []byte, headers http.Header) OpenAIComp
 	return ctx
 }
 
+// compactionSignalMayBeInBody is a necessary condition for the compaction
+// signals below. Their key names appear literally unless a \u escape spells
+// them, so a body without either cannot carry the signal and skips the decode.
+func compactionSignalMayBeInBody(body []byte, key string) bool {
+	return bytes.Contains(body, []byte(key)) || bytes.Contains(body, []byte(`\u`))
+}
+
+// remote_compaction_v2 is matched case-insensitively because encoding/json
+// matches struct field names case-insensitively, so the precheck must not miss
+// an upper-case spelling.
 func remoteCompactionV2FromBody(body []byte) bool {
 	if len(body) == 0 {
+		return false
+	}
+	if !containsASCIIFold(body, []byte("remote_compaction_v2")) && !bytes.Contains(body, []byte(`\u`)) {
 		return false
 	}
 	var envelope struct {
@@ -89,7 +103,7 @@ func OpenAICompactionContextFrom(ctx context.Context) (OpenAICompactionContext, 
 }
 
 func compactionTriggerFromBody(body []byte) string {
-	if len(body) == 0 {
+	if len(body) == 0 || !compactionSignalMayBeInBody(body, "compaction_trigger") {
 		return ""
 	}
 	var trigger string

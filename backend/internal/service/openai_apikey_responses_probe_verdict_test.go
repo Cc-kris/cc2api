@@ -106,3 +106,33 @@ func TestResponsesProbePersistsOnlyConclusiveVerdicts(t *testing.T) {
 		})
 	}
 }
+
+// V07-AC58: 强制路由模式下 ResolveResponsesSupport 优先读 mode，探测不会改变路由，
+// 因此探测不得发出任何上游请求。
+func TestResponsesProbeSkipsForcedModes(t *testing.T) {
+	for _, mode := range []string{"force_responses", "force_chat_completions"} {
+		t.Run(mode, func(t *testing.T) {
+			repo := &responsesProbeVerdictRepo{account: &Account{
+				ID: 43, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{
+					"api_key": "synthetic", "base_url": "https://upstream.example.invalid/v1",
+				},
+				Extra: map[string]any{openai_compat.ExtraKeyResponsesMode: mode},
+			}}
+			calls := 0
+			svc := &AccountTestService{accountRepo: repo, cfg: &config.Config{}, httpUpstream: responsesProbeVerdictTransport{
+				respond: func(*http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"output":[{"type":"function_call"}]}`))}, nil
+				},
+			}}
+
+			svc.ProbeOpenAIAPIKeyResponsesSupport(context.Background(), repo.account.ID)
+
+			require.Equal(t, 0, calls)
+			require.Equal(t, 0, repo.writes)
+			_, present := repo.account.Extra[openai_compat.ExtraKeyResponsesSupported]
+			require.False(t, present)
+		})
+	}
+}
