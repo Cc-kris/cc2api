@@ -3992,6 +3992,10 @@ export default {
         imagesUrlToB64Json: '生图结果 URL 转 base64',
         imagesUrlToB64JsonDesc:
           '仅对 OpenAI API Key 的 Images 非流式响应生效。上游返回的图片缺少 b64_json 但带 url 时，网关下载该 url 并以 base64 回填 b64_json（url 保留），兼容按官方接口实现的客户端；下载失败则原样返回。',
+        imageSizeTiers: '生图尺寸档位',
+        imageSizeTiersDesc:
+          '限定该账号承接的生图尺寸档位，口径与计费一致：最长边 ≤1024 为 1K，≤2048 为 2K，更大为 4K（2560x1440 属于 4K）。带明确 size 的请求只会调度到允许该档位的账号；未传 size 或 auto 时依次偏好不限档位、允许 4K、允许 2K 的账号。三档全选表示不限，生效范围为 Images 接口与 Responses 生图工具。',
+        imageSizeTiersAtLeastOne: '至少保留一个档位',
         responsesStatusAutoSupported: '自动探测：Responses',
         responsesStatusAutoUnsupported: '自动探测：Chat Completions',
         responsesStatusAutoUnknown: '自动探测：未探测',

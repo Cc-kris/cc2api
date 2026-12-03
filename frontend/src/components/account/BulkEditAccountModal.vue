@@ -991,6 +991,43 @@
         </div>
       </div>
 
+      <!-- OpenAI images: size tier routing -->
+      <div
+        v-if="allOpenAIPassthroughCapable"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="mb-3 flex items-center justify-between gap-4">
+          <label
+            id="bulk-edit-openai-image-size-tiers-label"
+            class="input-label mb-0"
+            for="bulk-edit-openai-image-size-tiers-enabled"
+          >
+            {{ t('admin.accounts.openai.imageSizeTiers') }}
+          </label>
+          <input
+            v-model="enableOpenAIImageSizeTiers"
+            id="bulk-edit-openai-image-size-tiers-enabled"
+            data-testid="bulk-edit-openai-image-size-tiers-enabled"
+            type="checkbox"
+            aria-controls="bulk-edit-openai-image-size-tiers-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div
+          id="bulk-edit-openai-image-size-tiers-body"
+          :class="!enableOpenAIImageSizeTiers && 'pointer-events-none opacity-50'"
+          role="group"
+          aria-labelledby="bulk-edit-openai-image-size-tiers-label"
+        >
+          <OpenAIImageSizeTiersField
+            v-model="openAIImageSizeTiers"
+            :disabled="!enableOpenAIImageSizeTiers"
+            hide-label
+            test-id-prefix="bulk-edit-openai-image-size-tier"
+          />
+        </div>
+      </div>
+
       <!-- RPM Limit (仅全部为 Anthropic OAuth/SetupToken 时显示) -->
       <div v-if="allAnthropicOAuthOrSetupToken" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
@@ -1218,6 +1255,13 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
+import {
+  OPENAI_IMAGE_SIZE_TIERS,
+  OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY,
+  openAIImageSizeTiersPayload,
+  type OpenAIImageSizeTier
+} from '@/components/account/openaiImageSizeTiers'
 import { isValidUpstreamRequestIdHeader, UPSTREAM_REQUEST_ID_HEADER_EXTRA_KEY } from '@/utils/upstreamRequestIdHeader'
 import Icon from '@/components/icons/Icon.vue'
 import {
@@ -1344,6 +1388,7 @@ const enableCodexIdentityMode = ref(false)
 const enableStructuredOutputMode = ref(false)
 const enableOpenAICompactMode = ref(false)
 const enableOpenAICompactModelMapping = ref(false)
+const enableOpenAIImageSizeTiers = ref(false)
 const enableRpmLimit = ref(false)
 const enableUpstreamRequestIdHeader = ref(false)
 
@@ -1379,6 +1424,7 @@ const codexIdentityMode = ref<'off' | 'device' | 'session' | 'full'>('off')
 const openAIStructuredOutputMode = ref<'native' | 'force_non_strict'>('native')
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAICompactModelMappings = ref<ModelMapping[]>([])
+const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
 const rpmLimitEnabled = ref(false)
 const bulkBaseRpm = ref<number | null>(null)
 const bulkRpmStrategy = ref<'tiered' | 'sticky_exempt'>('tiered')
@@ -1704,6 +1750,11 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     credentialsChanged = true
   }
 
+  if (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) {
+    // extra 按 JSONB 合并写入，不限档位用空列表覆盖旧值。
+    ensureExtra()[OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY] = openAIImageSizeTiersPayload(openAIImageSizeTiers.value) ?? []
+  }
+
   // RPM limit settings (写入 extra 字段)
   if (enableRpmLimit.value) {
     const extra = ensureExtra()
@@ -1810,6 +1861,7 @@ const handleSubmit = async () => {
     enableStructuredOutputMode.value ||
     enableOpenAICompactMode.value ||
     enableOpenAICompactModelMapping.value ||
+    (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) ||
     enableRpmLimit.value ||
     enableUpstreamRequestIdHeader.value ||
     userMsgQueueMode.value !== null
@@ -1840,6 +1892,7 @@ const handleSubmit = async () => {
       enableStructuredOutputMode.value ||
       enableOpenAICompactMode.value ||
       enableOpenAICompactModelMapping.value ||
+      (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) ||
       enableRpmLimit.value ||
       enableUpstreamRequestIdHeader.value ||
       userMsgQueueMode.value !== null
@@ -1993,6 +2046,7 @@ watch(
       enableStructuredOutputMode.value = false
       enableOpenAICompactMode.value = false
       enableOpenAICompactModelMapping.value = false
+      enableOpenAIImageSizeTiers.value = false
       enableRpmLimit.value = false
       enableUpstreamRequestIdHeader.value = false
 
@@ -2021,6 +2075,7 @@ watch(
       openAIStructuredOutputMode.value = 'native'
       openAICompactMode.value = 'auto'
       openAICompactModelMappings.value = []
+      openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]
       rpmLimitEnabled.value = false
       bulkBaseRpm.value = null
       bulkRpmStrategy.value = 'tiered'
