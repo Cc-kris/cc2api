@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 16 // includes group web_search_price_per_call
+const apiKeyAuthSnapshotVersion = 17 // v17: group codex_models_manifest_config field; includes group web_search_price_per_call
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -282,6 +282,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			DefaultMappedModel:              apiKey.Group.DefaultMappedModel,
 			MessagesDispatchModelConfig:     apiKey.Group.MessagesDispatchModelConfig,
 			ModelsListConfig:                apiKey.Group.ModelsListConfig,
+			CodexModelsManifestConfig:       apiKey.Group.CodexModelsManifestConfig,
 			RPMLimit:                        apiKey.Group.RPMLimit,
 			FailoverOnAnyError:              boolPtr(apiKey.Group.FailoverOnAnyError),
 			LongContextPricingEnabled:       apiKey.Group.LongContextPricingEnabled,
@@ -364,6 +365,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			DefaultMappedModel:              snapshot.Group.DefaultMappedModel,
 			MessagesDispatchModelConfig:     snapshot.Group.MessagesDispatchModelConfig,
 			ModelsListConfig:                snapshot.Group.ModelsListConfig,
+			CodexModelsManifestConfig:       snapshot.Group.CodexModelsManifestConfig,
 			RPMLimit:                        snapshot.Group.RPMLimit,
 			FailoverOnAnyError:              snapshot.Group.FailoverOnAnyError == nil || *snapshot.Group.FailoverOnAnyError,
 			LongContextPricingEnabled:       snapshot.Group.LongContextPricingEnabled,

@@ -1290,20 +1290,24 @@ func init() {
 	groupDescModelsListConfig := groupFields[40].Descriptor()
 	// group.DefaultModelsListConfig holds the default value on creation for the models_list_config field.
 	group.DefaultModelsListConfig = groupDescModelsListConfig.Default.(domain.GroupModelsListConfig)
+	// groupDescCodexModelsManifestConfig is the schema descriptor for codex_models_manifest_config field.
+	groupDescCodexModelsManifestConfig := groupFields[41].Descriptor()
+	// group.DefaultCodexModelsManifestConfig holds the default value on creation for the codex_models_manifest_config field.
+	group.DefaultCodexModelsManifestConfig = groupDescCodexModelsManifestConfig.Default.(domain.GroupCodexModelsManifestConfig)
 	// groupDescRpmLimit is the schema descriptor for rpm_limit field.
-	groupDescRpmLimit := groupFields[41].Descriptor()
+	groupDescRpmLimit := groupFields[42].Descriptor()
 	// group.DefaultRpmLimit holds the default value on creation for the rpm_limit field.
 	group.DefaultRpmLimit = groupDescRpmLimit.Default.(int)
 	// groupDescLongContextPricingEnabled is the schema descriptor for long_context_pricing_enabled field.
-	groupDescLongContextPricingEnabled := groupFields[42].Descriptor()
+	groupDescLongContextPricingEnabled := groupFields[43].Descriptor()
 	// group.DefaultLongContextPricingEnabled holds the default value on creation for the long_context_pricing_enabled field.
 	group.DefaultLongContextPricingEnabled = groupDescLongContextPricingEnabled.Default.(bool)
 	// groupDescModelPricing is the schema descriptor for model_pricing field.
-	groupDescModelPricing := groupFields[43].Descriptor()
+	groupDescModelPricing := groupFields[44].Descriptor()
 	// group.DefaultModelPricing holds the default value on creation for the model_pricing field.
 	group.DefaultModelPricing = groupDescModelPricing.Default.(map[string]interface{})
 	// groupDescFailoverOnAnyError is the schema descriptor for failover_on_any_error field.
-	groupDescFailoverOnAnyError := groupFields[44].Descriptor()
+	groupDescFailoverOnAnyError := groupFields[45].Descriptor()
 	// group.DefaultFailoverOnAnyError holds the default value on creation for the failover_on_any_error field.
 	group.DefaultFailoverOnAnyError = groupDescFailoverOnAnyError.Default.(bool)
 	idempotencyrecordMixin := schema.IdempotencyRecord{}.Mixin()
