@@ -213,6 +213,16 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		return true
 	}
 
+	if account.Platform == PlatformAnthropic && statusCode == http.StatusTooManyRequests {
+		// Fable 专属的 credits_required 与 7d_oi 只限流 claude-fable-5 家族，账号对其他模型仍可调度。
+		// 必须先于本地临时不可调度规则判断，否则关键词规则会把整个账号暂停。
+		fableCreditsLimited := s.persistAnthropicFableCreditsRequired(ctx, account, headers, responseBody)
+		fableWindowLimited := s.persistAnthropicFableWindowLimit(ctx, account, headers)
+		if (fableCreditsLimited || fableWindowLimited) && !anthropicAccountWindowExhausted(headers) {
+			return false
+		}
+	}
+
 	// 先尝试临时不可调度规则（401除外）
 	// 如果匹配成功，直接返回，不执行后续禁用逻辑
 	if statusCode != 401 {
@@ -1113,7 +1123,7 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		}
 	}
 
-	// 2. Anthropic 平台：尝试解析 per-window 头（5h / 7d），选择实际触发的窗口
+	// 2b. Anthropic 平台：尝试解析 per-window 头（5h / 7d），选择实际触发的窗口
 	if result := calculateAnthropic429ResetTime(headers); result != nil {
 		s.notifyAccountSchedulingBlocked(account, result.resetAt, "429")
 		if err := s.accountRepo.SetRateLimited(ctx, account.ID, result.resetAt); err != nil {
@@ -1290,6 +1300,190 @@ func calculateOpenAI429ResetTime(headers http.Header) *time.Time {
 
 func (s *RateLimitService) calculateOpenAI429ResetTime(headers http.Header) *time.Time {
 	return calculateOpenAI429ResetTime(headers)
+}
+
+const anthropicFableWindowReason = "anthropic_7d_oi_window_exhausted"
+
+// anthropicWindowLimit describes one Anthropic window that triggered a 429.
+type anthropicWindowLimit struct {
+	window  string
+	resetAt time.Time
+	reason  string
+}
+
+// anthropicAccountWindowExhausted reports whether the shared 5h or 7d window is exhausted.
+func anthropicAccountWindowExhausted(headers http.Header) bool {
+	for _, window := range []string{"5h", "7d"} {
+		if isAnthropicWindowRejected(headers, window) || isAnthropicWindowExceeded(headers, window) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAnthropicWindowRejected reports whether a window's status header is "rejected".
+func isAnthropicWindowRejected(headers http.Header, window string) bool {
+	return strings.EqualFold(strings.TrimSpace(headers.Get("anthropic-ratelimit-unified-"+window+"-status")), "rejected")
+}
+
+// parseAnthropicWindowReset parses anthropic-ratelimit-unified-<window>-reset.
+func parseAnthropicWindowReset(headers http.Header, window string, now time.Time) (time.Time, bool) {
+	maxAge := 8 * 24 * time.Hour
+	if window == "5h" {
+		maxAge = 6 * time.Hour
+	}
+	return parseAnthropicResetTimestamp(headers.Get("anthropic-ratelimit-unified-"+window+"-reset"), now, maxAge)
+}
+
+// parseAnthropicAggregateReset parses the aggregated anthropic-ratelimit-unified-reset header.
+func parseAnthropicAggregateReset(headers http.Header, now time.Time) (time.Time, bool) {
+	return parseAnthropicResetTimestamp(headers.Get("anthropic-ratelimit-unified-reset"), now, 8*24*time.Hour)
+}
+
+// parseAnthropicResetTimestamp parses a Unix reset timestamp (seconds or milliseconds)
+// and accepts only values inside (now, now+maxAge].
+func parseAnthropicResetTimestamp(raw string, now time.Time, maxAge time.Duration) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	ts, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	if ts > 1e11 {
+		ts = ts / 1000
+	}
+	resetAt := time.Unix(ts, 0)
+	if !resetAt.After(now) || resetAt.After(now.Add(maxAge)) {
+		return time.Time{}, false
+	}
+	return resetAt, true
+}
+
+// selectAnthropicFableWindowLimit parses the Fable-only 7d_oi window. Exhaustion of
+// this window limits only the claude-fable-5 family, so the account stays schedulable
+// for other models. The 7d_oi surpassed-threshold header is a float ("1.0"), so
+// exhaustion is detected by status=rejected or by utilization >= 1.0.
+func selectAnthropicFableWindowLimit(headers http.Header, now time.Time) *anthropicWindowLimit {
+	if !isAnthropicWindowRejected(headers, "7d_oi") && !isAnthropicWindowExceeded(headers, "7d_oi") {
+		return nil
+	}
+	resetAt, ok := parseAnthropicWindowReset(headers, "7d_oi", now)
+	if !ok {
+		resetAt, ok = parseAnthropicAggregateReset(headers, now)
+	}
+	if !ok {
+		return nil
+	}
+	return &anthropicWindowLimit{window: "7d_oi", resetAt: resetAt, reason: anthropicFableWindowReason}
+}
+
+// persistAnthropicFableWindowLimit marks the claude-fable-5 family as rate limited when
+// the 7d_oi window is exhausted. It returns true when 7d_oi triggered this 429, so the
+// caller must not mark the whole account as limited.
+func (s *RateLimitService) persistAnthropicFableWindowLimit(ctx context.Context, account *Account, headers http.Header) bool {
+	if s == nil || s.accountRepo == nil || account == nil {
+		return false
+	}
+	now := time.Now()
+	limit := selectAnthropicFableWindowLimit(headers, now)
+	if limit == nil {
+		return false
+	}
+	// The 429 headers carry the latest 7d_oi usage (utilization=1.0). Sample it here,
+	// otherwise the 7d F usage bar freezes at its pre-limit value until the window resets.
+	s.sampleAnthropicFableUsageFromHeaders(ctx, account, headers)
+	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, anthropicFableRateLimitKey, limit.resetAt); err != nil {
+		slog.Warn("anthropic_fable_window_rate_limit_set_failed",
+			"account_id", account.ID,
+			"scope", anthropicFableRateLimitKey,
+			"reset_at", limit.resetAt,
+			"error", err)
+		return true
+	}
+	slog.Info("anthropic_fable_window_model_rate_limited",
+		"account_id", account.ID,
+		"scope", anthropicFableRateLimitKey,
+		"reset_at", limit.resetAt,
+		"reset_in", time.Until(limit.resetAt).Truncate(time.Second))
+	return true
+}
+
+// sampleAnthropicFableUsageFromHeaders writes the 7d_oi utilization and reset from a 429 response.
+func (s *RateLimitService) sampleAnthropicFableUsageFromHeaders(ctx context.Context, account *Account, headers http.Header) {
+	extra := make(map[string]any, 4)
+	if utilStr := headers.Get("anthropic-ratelimit-unified-5h-utilization"); utilStr != "" {
+		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
+			extra["session_window_utilization"] = util
+		}
+	}
+	if utilStr := headers.Get("anthropic-ratelimit-unified-7d_oi-utilization"); utilStr != "" {
+		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
+			extra["passive_usage_7d_oi_utilization"] = util
+		}
+	}
+	if resetStr := headers.Get("anthropic-ratelimit-unified-7d_oi-reset"); resetStr != "" {
+		if ts, err := strconv.ParseInt(resetStr, 10, 64); err == nil {
+			if ts > 1e11 {
+				ts = ts / 1000
+			}
+			extra["passive_usage_7d_oi_reset"] = ts
+		}
+	}
+	if len(extra) == 0 {
+		return
+	}
+	extra["passive_usage_sampled_at"] = time.Now().UTC().Format(time.RFC3339)
+	if err := s.accountRepo.UpdateExtra(ctx, account.ID, extra); err != nil {
+		slog.Warn("anthropic_fable_passive_usage_update_failed", "account_id", account.ID, "error", err)
+	}
+}
+
+// persistAnthropicFableCreditsRequired handles Fable's credits_required 429. The
+// organization cannot use Fable, which is a model entitlement failure, so only the
+// claude-fable-5 family is limited. Other models stay schedulable.
+func (s *RateLimitService) persistAnthropicFableCreditsRequired(ctx context.Context, account *Account, headers http.Header, responseBody []byte) bool {
+	if s == nil || s.accountRepo == nil || account == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(gjson.GetBytes(responseBody, "error.details.error_code").String()), "credits_required") {
+		return false
+	}
+	model := strings.TrimSpace(gjson.GetBytes(responseBody, "error.details.model").String())
+	if model == "" {
+		model = upstreamErrorModel(ctx, account)
+	}
+	if !isAnthropicFableModel(model) {
+		return false
+	}
+
+	now := time.Now()
+	resetAt, ok := parseAnthropicResetTimestamp(headers.Get("anthropic-ratelimit-unified-reset"), now, 366*24*time.Hour)
+	if !ok {
+		cooldown, enabled := s.get429FallbackCooldown(ctx, account)
+		if !enabled {
+			slog.Info("anthropic_fable_credits_required_cooldown_ignored", "account_id", account.ID)
+			return true
+		}
+		resetAt = now.Add(cooldown)
+	}
+	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, anthropicFableRateLimitKey, resetAt); err != nil {
+		slog.Warn("anthropic_fable_credits_required_rate_limit_set_failed",
+			"account_id", account.ID,
+			"scope", anthropicFableRateLimitKey,
+			"reset_at", resetAt,
+			"error", err)
+		// The 429 is still known to be Fable-specific. Do not widen a persistence
+		// failure into an account-level rate limit.
+		return true
+	}
+	slog.Info("anthropic_fable_credits_required_model_rate_limited",
+		"account_id", account.ID,
+		"scope", anthropicFableRateLimitKey,
+		"reset_at", resetAt,
+		"reset_in", time.Until(resetAt).Truncate(time.Second))
+	return true
 }
 
 // anthropic429Result holds the parsed Anthropic 429 rate-limit information.
@@ -1642,6 +1836,20 @@ func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Acc
 				ts = ts / 1000
 			}
 			extraUpdates["passive_usage_7d_reset"] = ts
+		}
+	}
+	// 7d_oi（Fable 专属 7d 窗口）utilization 与 reset
+	if utilStr := headers.Get("anthropic-ratelimit-unified-7d_oi-utilization"); utilStr != "" {
+		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
+			extraUpdates["passive_usage_7d_oi_utilization"] = util
+		}
+	}
+	if resetStr := headers.Get("anthropic-ratelimit-unified-7d_oi-reset"); resetStr != "" {
+		if ts, err := strconv.ParseInt(resetStr, 10, 64); err == nil {
+			if ts > 1e11 {
+				ts = ts / 1000
+			}
+			extraUpdates["passive_usage_7d_oi_reset"] = ts
 		}
 	}
 	if len(extraUpdates) > 0 {
