@@ -1835,6 +1835,10 @@ func (s *OpenAIGatewayService) shouldRetryOpenAISelectionWithQuarantineBypass(ct
 	if !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts) {
 		return false
 	}
+	// 尺寸档位轮次内的 fail-open 交由 selectAccountWithSchedulerBySize 在整轮层级耗尽后统一触发。
+	if hasOpenAIImageSizePass(ctx) {
+		return false
+	}
 	blocked := s.getOpenAIProxyStreamCircuit().activeBlockCount(time.Now())
 	if blocked == 0 {
 		return false
@@ -1908,6 +1912,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	if _, excluded := excludedIDs[accountID]; excluded {
 		return nil
 	}
+	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
 
 	account, err := s.getSchedulableAccount(ctx, accountID)
 	if err != nil {
@@ -1938,6 +1943,9 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	if groupID != nil && s.needsUpstreamChannelRestrictionCheck(ctx, groupID) &&
 		s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel, requireCompact) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+		return nil
+	}
+	if vetoed, _ := openAIImageSizeVetoReason(ctx, account); vetoed {
 		return nil
 	}
 
@@ -1975,6 +1983,9 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 		}
 		fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, requestedModel, false)
 		if fresh == nil {
+			continue
+		}
+		if vetoed, _ := openAIImageSizeVetoReason(ctx, fresh); vetoed {
 			continue
 		}
 		if countTokensGroup != nil && ((countTokensGroup.RequirePrivacySet && !fresh.IsPrivacySet()) ||
@@ -2073,6 +2084,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			stickyAccountID = accountID
 		}
 	}
+	ctx = withOpenAIImageSizeStickyAccount(ctx, stickyAccountID)
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
 		account, err := s.selectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, nil)
 		if err != nil {
@@ -2141,6 +2153,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel, requireCompact) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+					} else if vetoed, _ := openAIImageSizeVetoReason(ctx, account); vetoed {
+						// 显式尺寸档位与粘性账号不符：不删除绑定，本轮交给负载均衡选允许该档位的账号。
 					} else {
 						result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
 						if err == nil && result != nil && result.Acquired {
@@ -2184,6 +2198,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			continue
 		}
 		if s.isOpenAIAccountRuntimeBlocked(acc) {
+			continue
+		}
+		if vetoed, _ := openAIImageSizeVetoReason(ctx, acc); vetoed {
 			continue
 		}
 		if requestedModel != "" && (!supportsOpenAIRequestModel(acc, requestedModel, requireCompact) || openAIRequestModelRateLimited(acc, requestedModel, requireCompact)) {
@@ -2276,6 +2293,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			if fresh == nil {
 				continue
 			}
+			if vetoed, _ := openAIImageSizeVetoReason(ctx, fresh); vetoed {
+				continue
+			}
 			if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
 				continue
 			}
@@ -2308,6 +2328,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			}
 			fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, requestedModel, requireCompact)
 			if fresh == nil {
+				continue
+			}
+			if vetoed, _ := openAIImageSizeVetoReason(ctx, fresh); vetoed {
 				continue
 			}
 			if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
@@ -2353,6 +2376,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		}
 		fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, requestedModel, requireCompact)
 		if fresh == nil {
+			continue
+		}
+		if vetoed, _ := openAIImageSizeVetoReason(ctx, fresh); vetoed {
 			continue
 		}
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
