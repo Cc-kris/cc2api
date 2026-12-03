@@ -466,6 +466,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		forwardModel = channelMapping.MappedModel
 	}
 	c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(c.Request.Context(), forwardModel, isOpenAIRemoteCompactPath(c)))
+	imageSizeRouted := imageIntent && requestPlatform == service.PlatformOpenAI
+	imageSize := ""
+	if imageSizeRouted {
+		imageSize = service.OpenAIResponsesImageRequestSize(body)
+		c.Request = c.Request.WithContext(service.WithOpenAIImageSizeRouting(c.Request.Context(), imageSize))
+	}
 	c.Set(service.OpenAICodexSystemBackgroundContextKey, codexSystemBackgroundTurn)
 	usageChannelMapping := channelMapping
 	if codexTextBypassTurn {
@@ -647,6 +653,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", "No available OpenAI accounts support /responses/compact", streamStarted)
 					return
+				}
+				if imageSizeRouted {
+					if tier, unsupported := h.gatewayService.OpenAIImageSizeTierUnsupported(c.Request.Context(), selectionGroupID, selectionModel, imageSize, service.OpenAIEndpointCapabilityResponses, ""); unsupported {
+						service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+						h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", service.OpenAIImageSizeTierUnsupportedMessage(imageSize, tier), streamStarted)
+						return
+					}
 				}
 				// 没有账号支持该模型 → 404 model_not_found；其他原因仍 503（V02-T28）。
 				// 永久配置诊断（404）优先于瞬时冷却提示；都未命中时保留 V02 的容量占用标记（V04 AC16）。

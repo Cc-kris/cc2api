@@ -41,7 +41,10 @@ const (
 	OpsClientBusinessLimitedReasonKey               = "ops_client_business_limited_reason"
 	OpsClientBusinessLimitedReasonIPRestriction     = "api_key_ip_restriction"
 	OpsClientBusinessLimitedReasonLocalPolicyDenied = "local_policy_denied"
-	ResponseCommittedKey                            = "response_committed"
+	// OpsClientBusinessLimitedReasonLocalModelConfiguration 表示分组内没有配置可承接
+	// 该生图尺寸档位/能力的账号，属于本地账号配置问题而非上游容量问题。
+	OpsClientBusinessLimitedReasonLocalModelConfiguration = "local_model_configuration"
+	ResponseCommittedKey                                  = "response_committed"
 )
 
 func MarkResponseCommitted(c *gin.Context) {

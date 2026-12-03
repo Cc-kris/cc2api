@@ -50,6 +50,9 @@ type OpenAIAccountScheduleRequest struct {
 	RequiredImageCapability OpenAIImagesCapability
 	RequireCompact          bool
 	ExcludedIDs             map[int64]struct{}
+	// PreserveStickyBinding 表示本轮只是尺寸档位溢出：可以命中或使用会话绑定的账号，
+	// 但不删除也不改写已有绑定。
+	PreserveStickyBinding bool
 }
 
 type OpenAIAccountScheduleDecision struct {
@@ -265,6 +268,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	}()
 
 	req.Controls = s.service.schedulerControls(ctx)
+	ctx = withOpenAIImageSizeStickyAccount(withOpenAIImageSizeStickyAccount(ctx, req.StickyAccountID), req.StickyPreviousAccountID)
 	// Weighted mode skips the hard sticky layer, but stale bindings still need
 	// authorization and cleanup even when the current pool is empty.
 	if req.Controls.StickyWeighted && req.StickyAccountID > 0 {
@@ -291,7 +295,8 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			return nil, decision, err
 		}
 		if selection != nil && selection.Account != nil {
-			if !s.service.openAIAccountMatchesCurrentGroup(ctx, selection.Account, req.GroupID) || !s.isAccountTransportCompatible(selection.Account, req.RequiredTransport) || !s.isAccountRequestCompatible(ctx, selection.Account, req) {
+			selectedCtx := withOpenAIImageSizeStickyAccount(ctx, selection.Account.ID)
+			if !s.service.openAIAccountMatchesCurrentGroup(ctx, selection.Account, req.GroupID) || !s.isAccountTransportCompatible(selection.Account, req.RequiredTransport) || !s.isAccountRequestCompatible(selectedCtx, selection.Account, req) {
 				if selection.ReleaseFunc != nil {
 					selection.ReleaseFunc()
 				}
@@ -353,6 +358,11 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 
 	accountID := req.StickyAccountID
+	clearBinding := func() {
+		if !req.PreserveStickyBinding {
+			_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
+		}
+	}
 	if accountID <= 0 {
 		var err error
 		accountID, err = s.service.getStickySessionAccountID(ctx, req.GroupID, sessionHash)
@@ -368,33 +378,36 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 			return nil, nil
 		}
 	}
+	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
 
 	account, err := s.service.getSchedulableAccount(ctx, accountID)
 	if err != nil || account == nil {
-		_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
+		clearBinding()
 		return nil, nil
 	}
 	if shouldClearStickySession(account, req.RequestedModel) || !account.IsOpenAI() || !account.IsSchedulable() {
-		_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
+		clearBinding()
 		return nil, nil
 	}
 	if !s.service.openAIAccountMatchesCurrentGroup(ctx, account, req.GroupID) || !s.isAccountRequestCompatible(ctx, account, req) {
-		_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
+		clearBinding()
 		return nil, nil
 	}
 	if !s.isAccountTransportCompatible(account, req.RequiredTransport) {
-		_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
+		clearBinding()
 		return nil, nil
 	}
 	account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.RequestedModel, req.RequireCompact)
 	if account == nil || !s.service.openAIAccountMatchesCurrentGroup(ctx, account, req.GroupID) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
-		_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
+		clearBinding()
 		return nil, nil
 	}
 
 	result, acquireErr := s.service.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
 	if acquireErr == nil && result != nil && result.Acquired {
-		_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTL())
+		if !req.PreserveStickyBinding {
+			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTL())
+		}
 		return &AccountSelectionResult{
 			Account:     account,
 			Acquired:    true,
@@ -405,6 +418,16 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	cfg := s.service.schedulingConfig()
 	// WaitPlan.MaxConcurrency 使用 Concurrency（非 EffectiveLoadFactor），因为 WaitPlan 控制的是 Redis 实际并发槽位等待。
 	if s.service.concurrencyService != nil {
+		// 尺寸档位溢出（PreserveStickyBinding）时与 legacy 路径对齐：粘性账号排队已满则本请求溢出，交给负载均衡，且不改写会话绑定。
+		// 普通请求保持原有粘性等待语义（见 SessionStickyBusyKeepsSticky）。
+		// 尺寸档位轮次内与 legacy 溢出语义一致：首轮粘性账号排队已满也溢出到后续层级，
+		// 否则受限账号永远轮不到（PreserveStickyBinding 只在后续轮次才为真）。
+		if req.PreserveStickyBinding || hasOpenAIImageSizePass(ctx) {
+			waitingCount, _ := s.service.concurrencyService.GetAccountWaitingCount(ctx, accountID)
+			if waitingCount >= cfg.StickySessionMaxWaiting {
+				return nil, nil
+			}
+		}
 		return &AccountSelectionResult{
 			Account: account,
 			WaitPlan: &AccountWaitPlan{
@@ -878,7 +901,9 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrder(
 			return nil, compactBlocked, acquireErr
 		}
 		if result != nil && result.Acquired {
-			if req.SessionHash != "" && req.Controls.StickyWeighted {
+			if req.SessionHash != "" && req.PreserveStickyBinding {
+				// 尺寸档位溢出：使用账号但不改写会话已有绑定。
+			} else if req.SessionHash != "" && req.Controls.StickyWeighted {
 				// Opt-in soft affinity must not be turned back into a hard Redis claim.
 				// Keep the existing claim/race protection unchanged for the default mode.
 				if bindErr := s.service.BindStickySession(ctx, req.GroupID, req.SessionHash, fresh.ID); bindErr != nil {
@@ -1131,6 +1156,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if !account.SupportsOpenAIImageRequest(req.RequiredImageCapability, req.RequestedModel) {
 		return false, "capability_mismatch"
 	}
+	if vetoed, reason := openAIImageSizeVetoReason(ctx, account); vetoed {
+		return false, reason
+	}
 	return true, ""
 }
 
@@ -1327,11 +1355,37 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	requireCompact bool,
 	canMove ...bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	selection, decision, err := s.selectAccountWithSchedulerOnce(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredImageCapability, requireCompact, canMove...)
+	selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredImageCapability, requireCompact, canMove...)
 	if !s.shouldRetryOpenAISelectionWithQuarantineBypass(ctx, err, requestedModel) {
 		return selection, decision, err
 	}
-	return s.selectAccountWithSchedulerOnce(withOpenAIProxyStreamQuarantineBypass(ctx), groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredImageCapability, requireCompact, canMove...)
+	return s.selectAccountWithSchedulerBySize(withOpenAIProxyStreamQuarantineBypass(ctx), groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredImageCapability, requireCompact, canMove...)
+}
+
+// selectAccountWithSchedulerBySize 按 WithOpenAIImageSizeRouting 记录的尺寸档位跑一轮或多轮选号；
+// 请求没有尺寸信息时只跑一轮。
+func (s *OpenAIGatewayService) selectAccountWithSchedulerBySize(
+	ctx context.Context,
+	groupID *int64,
+	previousResponseID string,
+	sessionHash string,
+	requestedModel string,
+	excludedIDs map[int64]struct{},
+	requiredTransport OpenAIUpstreamTransport,
+	requiredImageCapability OpenAIImagesCapability,
+	requireCompact bool,
+	canMove ...bool,
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	selectOnce := func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		return s.selectAccountWithSchedulerOnce(passCtx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredImageCapability, requireCompact, canMove...)
+	}
+	selection, decision, err := selectOpenAIAccountByImageSizePasses(ctx, selectOnce)
+	// 隔离代理的 fail-open 只在整轮尺寸层级都没有健康候选后触发：轮次内不得提前旁路，
+	// 否则隔离代理上的不限档位账号会抢在健康代理的受限账号之前（legacy_sequential 回归）。
+	if s.shouldRetryOpenAISelectionWithQuarantineBypass(ctx, err, requestedModel) {
+		return selectOpenAIAccountByImageSizePasses(withOpenAIProxyStreamQuarantineBypass(ctx), selectOnce)
+	}
+	return selection, decision, err
 }
 
 func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
@@ -1347,10 +1401,16 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	canMove ...bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	decision := OpenAIAccountScheduleDecision{}
+	preserveStickyBinding := s.openAIImageSizeSpilloverKeepsStickyBinding(ctx, groupID, sessionHash)
+	legacySessionHash := sessionHash
+	if preserveStickyBinding {
+		// 尺寸档位溢出选中的账号只是临时承接本轮请求，不改写旧调度路径的会话绑定。
+		legacySessionHash = ""
+	}
 	scheduler := s.getOpenAIAccountScheduler(ctx)
 	if scheduler == nil {
 		decision.Layer = openAIAccountScheduleLayerLoadBalance
-		if selection, hit, err := s.selectLegacyAccountByPreviousResponse(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredImageCapability, requireCompact); err != nil {
+		if selection, hit, err := s.selectLegacyAccountByPreviousResponse(ctx, groupID, previousResponseID, legacySessionHash, requestedModel, excludedIDs, requiredTransport, requiredImageCapability, requireCompact); err != nil {
 			return nil, decision, err
 		} else if hit {
 			decision.Layer = openAIAccountScheduleLayerPreviousResponse
@@ -1362,7 +1422,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		if requiredTransport == OpenAIUpstreamTransportAny || requiredTransport == OpenAIUpstreamTransportHTTPSSE {
 			effectiveExcludedIDs := cloneExcludedAccountIDs(excludedIDs)
 			for {
-				selection, err := s.selectAccountWithLoadAwareness(ctx, groupID, sessionHash, requestedModel, effectiveExcludedIDs, requireCompact)
+				selection, err := s.selectAccountWithLoadAwareness(ctx, groupID, legacySessionHash, requestedModel, effectiveExcludedIDs, requireCompact)
 				if err != nil {
 					return nil, decision, err
 				}
@@ -1388,7 +1448,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 
 		effectiveExcludedIDs := cloneExcludedAccountIDs(excludedIDs)
 		for {
-			selection, err := s.selectAccountWithLoadAwareness(ctx, groupID, sessionHash, requestedModel, effectiveExcludedIDs, requireCompact)
+			selection, err := s.selectAccountWithLoadAwareness(ctx, groupID, legacySessionHash, requestedModel, effectiveExcludedIDs, requireCompact)
 			if err != nil {
 				return nil, decision, err
 			}
@@ -1437,6 +1497,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		RequiredImageCapability: requiredImageCapability,
 		RequireCompact:          requireCompact,
 		ExcludedIDs:             excludedIDs,
+		PreserveStickyBinding:   preserveStickyBinding,
 	})
 }
 

@@ -1040,6 +1040,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		// 走网关报 no available accounts"。
 		"openai_passthrough",
 		"openai_oauth_passthrough",
+		// 生图尺寸档位在候选过滤阶段按本投影判定，裁掉后受限账号会接到不允许的档位。
+		service.AccountExtraOpenAIImageSizeTiers,
 		service.OpenAIStructuredOutputModeExtraKey,
 		service.GrokMediaEligibleExtraKey,
 		"grok_billing_snapshot",
