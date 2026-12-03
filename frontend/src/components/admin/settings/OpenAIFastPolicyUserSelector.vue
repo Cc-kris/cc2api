@@ -132,6 +132,10 @@ function labelFor(userId: number): string {
 }
 
 function statusFor(userId: number): string {
+  // A null entry means the lookup failed, which the backend reports for deleted users.
+  if (knownUsers.value[userId] === null) {
+    return t("admin.settings.openaiFastPolicy.userSelectorDeletedUser");
+  }
   const user = knownUsers.value[userId];
   if (!user) return "";
   if (user.status === "disabled") {

@@ -1214,6 +1214,7 @@
               >
                 <div class="mb-3 flex items-center justify-between">
                   <span
+                    :id="`openai-fast-rule-title-${ruleIndex}`"
                     class="text-sm font-medium text-gray-900 dark:text-white"
                   >
                     {{
@@ -1309,7 +1310,9 @@
                 <!-- Rule summary -->
                 <p
                   class="mt-3 text-xs text-gray-600 dark:text-gray-300"
+                  role="region"
                   :id="`openai-fast-rule-summary-${ruleIndex}`"
+                  :aria-labelledby="`openai-fast-rule-title-${ruleIndex}`"
                 >
                   {{ openaiFastPolicyRuleSummary(rule) }}
                 </p>

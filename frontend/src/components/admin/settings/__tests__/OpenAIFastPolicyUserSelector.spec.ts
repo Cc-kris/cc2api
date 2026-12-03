@@ -104,6 +104,18 @@ describe('OpenAIFastPolicyUserSelector', () => {
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
   })
 
+  it('labels a deleted user chip as Deleted and keeps the removal control', async () => {
+    getByIdMock.mockRejectedValue(new Error('not found'))
+    const wrapper = mountSelector([99])
+    await flushPromises()
+
+    const chip = wrapper.find('[data-user-id="99"]')
+    expect(chip.exists()).toBe(true)
+    expect(chip.text()).toContain('User #99')
+    expect(chip.text()).toContain('(Deleted)')
+    expect(chip.find('button[aria-label]').exists()).toBe(true)
+  })
+
   it('deduplicates selections and removes a chip through update:modelValue', async () => {
     listMock.mockResolvedValue({ items: [user(7, 'pick@example.com')], total: 1, page: 1, page_size: 10, pages: 1 })
     const wrapper = mountSelector([7])
