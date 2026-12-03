@@ -283,6 +283,10 @@ func setAPIKeyAuthContext(c *gin.Context, apiKey *service.APIKey) {
 		})
 		c.Set(string(ContextKeyUserRole), apiKey.User.Role)
 	}
+	if apiKey.User != nil {
+		ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
+		c.Request = c.Request.WithContext(ctx)
+	}
 	setGroupContext(c, apiKey.Group)
 }
 
