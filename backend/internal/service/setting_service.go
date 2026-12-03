@@ -208,6 +208,7 @@ type SettingService struct {
 	openAITeamLinkedRuntime        atomic.Value // *cachedOpenAITeamLinkedRuntime
 	groupUsageRollupListenerMu     sync.Mutex
 	groupUsageRollupListeners      []func(bool)
+	cyberSessionBlockRuntimeCache  atomic.Value // *cachedCyberSessionBlockRuntime
 }
 
 type cachedGroupUsageRollupRuntime struct {
@@ -6098,3 +6099,52 @@ func validateCacheManagementConfig(cfg CacheManagementConfig) error {
 	}
 	return nil
 }
+
+// cachedCyberSessionBlockRuntime 缓存 cyber 会话屏蔽开关和允许名单。
+type cachedCyberSessionBlockRuntime struct {
+	enabled            bool
+	ttl                time.Duration
+	allowlistedUsers   map[int64]struct{}
+	lastRefreshTime    time.Time
+	refreshCooldown    time.Duration
+}
+
+// GetCyberSessionBlockRuntime 返回 (开关, TTL) 和允许名单的缓存。
+// 进程内缓存避免热路径 DB 往返。
+func (s *SettingService) GetCyberSessionBlockRuntime(ctx context.Context) (bool, time.Duration) {
+	if s == nil || s.settingRepo == nil {
+		return false, time.Hour
+	}
+
+	cached, ok := s.cyberSessionBlockRuntimeCache.Load().(*cachedCyberSessionBlockRuntime)
+	if ok && cached != nil && time.Since(cached.lastRefreshTime) < cached.refreshCooldown {
+		return cached.enabled, cached.ttl
+	}
+
+	enabledStr, _ := s.settingRepo.GetValue(ctx, "cyber_session_block_enabled")
+	ttlStr, _ := s.settingRepo.GetValue(ctx, "cyber_session_block_ttl_seconds")
+	allowlistStr, _ := s.settingRepo.GetValue(ctx, "cyber_policy_user_allowlist")
+
+	enabled := !isFalseSettingValue(enabledStr) && strings.TrimSpace(enabledStr) != ""
+
+	ttl := time.Hour
+	if seconds, err := strconv.ParseInt(strings.TrimSpace(ttlStr), 10, 64); err == nil && seconds > 0 {
+		ttl = time.Duration(seconds) * time.Second
+	}
+
+	allowlistUsers := make(map[int64]struct{})
+	if allowlist, err := ParseCyberPolicyUserAllowlist(strings.TrimSpace(allowlistStr)); err == nil {
+		allowlistUsers = allowlist
+	}
+
+	newCached := &cachedCyberSessionBlockRuntime{
+		enabled:          enabled,
+		ttl:              ttl,
+		allowlistedUsers: allowlistUsers,
+		lastRefreshTime:  time.Now(),
+		refreshCooldown:  5 * time.Minute,
+	}
+	s.cyberSessionBlockRuntimeCache.Store(newCached)
+	return enabled, ttl
+}
+

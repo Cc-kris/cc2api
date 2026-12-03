@@ -24,26 +24,29 @@ type CyberSessionBlockStore interface {
 
 const cyberSessionTranscriptLookupOverflowBlockKey = "transcript_lookup_limit_exceeded"
 
-// CyberSessionExplicitBlockKey returns an inexpensive exact key when the
-// client supplies a stable session signal.
-func CyberSessionExplicitBlockKey(apiKeyID int64, c *gin.Context, body []byte) string {
-	return hashCyberSessionBlockKey(apiKeyID, explicitOpenAISessionIDLocal(c, body))
-}
-
-func explicitOpenAISessionIDLocal(c *gin.Context, body []byte) string {
+// explicitOpenAISessionID 从请求头或body中提取session ID。
+func explicitOpenAISessionID(c *gin.Context, body []byte) string {
 	if c != nil {
-		for _, header := range []string{"session_id", "x-codex-session-id", "x-claude-code-session-id"} {
+		for _, header := range []string{"session-id", "session_id", "conversation_id", "X-Session-Affinity"} {
 			if value := strings.TrimSpace(c.GetHeader(header)); value != "" {
 				return value
 			}
 		}
 	}
-	for _, path := range []string{"session_id", "conversation_id", "client_metadata.session_id"} {
-		if value := strings.TrimSpace(gjson.GetBytes(body, path).String()); value != "" {
-			return value
+	if len(body) > 0 {
+		for _, path := range []string{"prompt_cache_key", "session_id", "conversation_id", "client_metadata.session_id"} {
+			if value := strings.TrimSpace(gjson.GetBytes(body, path).String()); value != "" {
+				return value
+			}
 		}
 	}
 	return ""
+}
+
+// CyberSessionExplicitBlockKey returns an inexpensive exact key when the
+// client supplies a stable session signal.
+func CyberSessionExplicitBlockKey(apiKeyID int64, c *gin.Context, body []byte) string {
+	return hashCyberSessionBlockKey(apiKeyID, explicitOpenAISessionID(c, body))
 }
 
 // CyberSessionTranscriptBlockKeys returns the exact full-request key followed
@@ -103,10 +106,13 @@ func (s *OpenAIGatewayService) cyberSessionBlockStore() CyberSessionBlockStore {
 	return store
 }
 
-// CyberSessionBlockRuntime keeps the feature off until the V04 runtime
-// setting is wired in this branch.
-func (s *OpenAIGatewayService) CyberSessionBlockRuntime(_ context.Context) (bool, time.Duration) {
-	return false, time.Hour
+// CyberSessionBlockRuntime 返回 (开关, TTL)。开关默认关。
+// 委托给 SettingService.GetCyberSessionBlockRuntime，进程内缓存避免热路径 DB 往返。
+func (s *OpenAIGatewayService) CyberSessionBlockRuntime(ctx context.Context) (bool, time.Duration) {
+	if s == nil || s.settingService == nil {
+		return false, time.Hour
+	}
+	return s.settingService.GetCyberSessionBlockRuntime(ctx)
 }
 
 // MarkCyberSessionBlocked 把会话写入屏蔽表（写入点：cyber 命中后）。
@@ -129,8 +135,7 @@ func (s *OpenAIGatewayService) MarkCyberSessionBlocked(ctx context.Context, scop
 }
 
 // FindCyberSessionBlockedForRequest applies explicit-first lookup followed by
-// scope-gated transcript matching. Storage errors fail open; an active scope
-// with a truncated transcript is conservatively blocked.
+// scope-gated transcript matching. All failures remain fail-open.
 func (s *OpenAIGatewayService) FindCyberSessionBlockedForRequest(ctx context.Context, apiKeyID int64, c *gin.Context, body []byte, clientIP, userAgent string) string {
 	enabled, _ := s.CyberSessionBlockRuntime(ctx)
 	if !enabled {
@@ -140,10 +145,6 @@ func (s *OpenAIGatewayService) FindCyberSessionBlockedForRequest(ctx context.Con
 	if store == nil {
 		return ""
 	}
-	return findCyberSessionBlockedForRequest(ctx, store, apiKeyID, c, body, clientIP, userAgent)
-}
-
-func findCyberSessionBlockedForRequest(ctx context.Context, store CyberSessionBlockStore, apiKeyID int64, c *gin.Context, body []byte, clientIP, userAgent string) string {
 	if explicitKey := CyberSessionExplicitBlockKey(apiKeyID, c, body); explicitKey != "" {
 		key, err := store.FindCyberSessionBlocked(ctx, []string{explicitKey})
 		if err != nil {
