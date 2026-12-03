@@ -507,6 +507,27 @@ func isOpenAIImageGenerationModel(model string) bool {
 	return IsGPTImageGenerationModel(model) || isGrokImageGenerationModel(model)
 }
 
+// isOpenAITextGenerationModelName reports whether an account-level mapped model
+// is a known OpenAI text/chat model. The Images scheduler uses it to keep image
+// requests off accounts that would forward them to a text model, while leaving
+// arbitrary third-party image model names (for example NovelAI-V4.5) schedulable.
+func isOpenAITextGenerationModelName(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	if model == "" || isOpenAIImageGenerationModel(model) {
+		return false
+	}
+	for _, prefix := range []string{
+		"gpt-3", "gpt-4", "gpt-5",
+		"o1", "o3", "o4",
+		"chatgpt-", "codex-",
+	} {
+		if strings.HasPrefix(model, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsGPTImageGenerationModel identifies the GPT native image-generation model family.
 func IsGPTImageGenerationModel(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))

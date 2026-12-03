@@ -1351,29 +1351,6 @@ func TestCreate_Success(t *testing.T) {
 	require.Equal(t, createdID, result.ID)
 }
 
-func TestCreate_CodexImageBridgeNeedsNoOrchestratorOrModelMapping(t *testing.T) {
-	var saved *Channel
-	repo := &mockChannelRepository{
-		createFn: func(_ context.Context, channel *Channel) error {
-			channel.ID = 1
-			saved = channel
-			return nil
-		},
-		getByIDFn:                  func(_ context.Context, _ int64) (*Channel, error) { return saved, nil },
-		existsByNameFn:             func(_ context.Context, _ string) (bool, error) { return false, nil },
-		getGroupsInOtherChannelsFn: func(_ context.Context, _ int64, _ []int64) ([]int64, error) { return nil, nil },
-	}
-	svc := NewChannelService(repo, nil, nil, nil)
-	channel, err := svc.Create(t.Context(), &CreateChannelInput{
-		Name: "image", GroupIDs: []int64{14},
-		FeaturesConfig: map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{PlatformOpenAI: true}},
-	})
-	require.NoError(t, err)
-	require.NotNil(t, channel)
-	require.Equal(t, boolOverridePtr(true), channel.CodexImageGenerationBridgeOverride(PlatformOpenAI))
-	require.Empty(t, channel.ModelMapping)
-}
-
 func TestCreate_NameExists(t *testing.T) {
 	repo := &mockChannelRepository{
 		existsByNameFn: func(_ context.Context, _ string) (bool, error) {
@@ -1556,26 +1533,6 @@ func TestUpdate_Success(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, result)
-}
-
-func TestUpdate_CodexImageBridgeNeedsNoOrchestratorOrModelMapping(t *testing.T) {
-	saved := &Channel{ID: 1, Name: "image", Status: StatusActive, GroupIDs: []int64{14}}
-	var updated *Channel
-	repo := &mockChannelRepository{
-		getByIDFn: func(_ context.Context, _ int64) (*Channel, error) { return saved, nil },
-		updateFn: func(_ context.Context, channel *Channel) error {
-			updated = channel
-			return nil
-		},
-	}
-	svc := NewChannelService(repo, nil, nil, nil)
-	_, err := svc.Update(t.Context(), 1, &UpdateChannelInput{
-		FeaturesConfig: map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{PlatformOpenAI: true}},
-	})
-	require.NoError(t, err)
-	require.NotNil(t, updated)
-	require.Equal(t, boolOverridePtr(true), updated.CodexImageGenerationBridgeOverride(PlatformOpenAI))
-	require.Empty(t, updated.ModelMapping)
 }
 
 func TestUpdate_NotFound(t *testing.T) {

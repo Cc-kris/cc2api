@@ -418,7 +418,8 @@ func TestAccountSupportsOpenAIImageCapability_OAuthSupportsNative(t *testing.T) 
 }
 
 func TestAccountSupportsOpenAIImageRequestAcceptsArbitraryModel(t *testing.T) {
-	// 图片模型名不再参与账号筛选：映射结果非空即可，模型是否存在由上游判定。
+	// 任意第三方图片模型名可以参与调度，但映射到已知 OpenAI 文本模型的账号
+	// 仍不得承接生图请求（V07-AC41 / L2）。
 	apiKeyAccount := &Account{
 		Platform: PlatformOpenAI,
 		Type:     AccountTypeAPIKey,
@@ -426,7 +427,7 @@ func TestAccountSupportsOpenAIImageRequestAcceptsArbitraryModel(t *testing.T) {
 			"model_mapping": map[string]any{"gpt-*": "gpt-5.5"},
 		},
 	}
-	require.True(t, apiKeyAccount.SupportsOpenAIImageRequest(OpenAIImagesCapabilityNative, "gpt-image-2"))
+	require.False(t, apiKeyAccount.SupportsOpenAIImageRequest(OpenAIImagesCapabilityNative, "gpt-image-2"))
 
 	apiKeyAccount.Credentials = map[string]any{
 		"model_mapping": map[string]any{"NovelAI-V4.5": "无限制-NovelAI-V4.5"},
