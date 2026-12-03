@@ -1423,7 +1423,9 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 		}
 		// 复制入站 Codex 标识头用于设备指纹计算（非 off 模式下会被收敛覆盖）
 		if account != nil && account.Type == AccountTypeOAuth {
-			for _, hdr := range []string{"window-id", "x-codex-installation-id", "session-id", "thread-id", "x-client-request-id"} {
+			// 注意：session-id 不在此列。入站原始会话标识只用于本地派生，
+			// 出站只用下面按 apiKey 隔离后的 session_id（AC24）。
+			for _, hdr := range []string{"window-id", "x-codex-installation-id", "thread-id", "x-client-request-id"} {
 				if v := strings.TrimSpace(c.Request.Header.Get(hdr)); v != "" {
 					headers.Set(hdr, v)
 				}
