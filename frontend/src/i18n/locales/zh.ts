@@ -824,6 +824,15 @@ export default {
         note: '先运行终端命令，保存为 ~/.grok/config.toml，再运行 grok inspect，并在 /model 中选择 grok-4.5。',
         noteWindows: '先运行 PowerShell 命令，保存为 %USERPROFILE%\\.grok\\config.toml，再运行 grok inspect，并在 /model 中选择 grok-4.5。'
       },
+      codexModelCatalog: {
+        title: 'Codex 模型目录',
+        description: '使用当前 API Key 获取该分组的 Codex 模型清单，并保存到 config.toml 引用的路径。',
+        fetch: '获取目录',
+        retry: '重试',
+        download: '下载目录',
+        modelsCount: '已获取 {count} 个模型',
+        errorDescription: '无法使用当前 API Key 获取模型目录。'
+      },
       opencode: {
         title: 'OpenCode 配置示例',
         subtitle: 'opencode.json',
@@ -2601,6 +2610,19 @@ export default {
         selectModel: '将 {model} 加入模型列表',
         moveUp: '将 {model} 上移',
         moveDown: '将 {model} 下移'
+      },
+      codexModelsManifest: {
+        title: '固定账号获取 Codex Model Manifest',
+        hint: '开启后，该分组的 Codex 客户端 /models 请求只用选定账号向上游拉取并按 slug 合并，不经过调度器；限流/过载中的选定账号仍会被使用。',
+        enable: '使用特定账号获取 manifest',
+        enabledHint: '账号来源限定为当前分组内的 OpenAI 账号，最多选择 10 个。',
+        disabledHint: '未启用：manifest 请求经由调度器选账。',
+        accounts: '选定账号',
+        searchPlaceholder: '搜索账号（当前分组内 OpenAI 账号）',
+        searchEmpty: '未找到匹配账号',
+        fallback: '选定账号全部不可用时回退调度器',
+        fallbackHint: '关闭时返回 503 / 上游错误；开启时回退到现有调度器选账路径。',
+        selectAtLeastOne: '开启固定账号后至少选择一个账号'
       },
       searchPricing: {
         perCallLabel: 'OpenAI 网页搜索价格（美元／次）',

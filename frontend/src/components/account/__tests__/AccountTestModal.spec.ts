@@ -189,4 +189,45 @@ describe('AccountTestModal', () => {
 
     expect(wrapper.text()).toContain('已通过 /v1/chat/completions 验证')
   })
+
+  // V07-AC79: OpenAI 目录由后端按 Sol 在前的顺序返回，前端保持 API 原序并默认选中第一项（Sol），
+  // 不做额外的字母排序；触发测试的默认模型即具体 Sol。
+  it('keeps the OpenAI model API order and selects the concrete Sol model by default', async () => {
+    getAvailableModelsMock.mockResolvedValue([
+      { id: 'gpt-5.6-sol', display_name: 'GPT-5.6 Sol' },
+      { id: 'gpt-5.6', display_name: 'GPT-5.6' },
+      { id: 'gpt-5.4', display_name: 'GPT-5.4' }
+    ])
+
+    const wrapper = mount(AccountTestModal, {
+      props: {
+        show: false,
+        account: buildAccount()
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: SelectStub,
+          TextArea: TextAreaStub,
+          Icon: true
+        }
+      }
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect((wrapper.vm as any).availableModels.map((model: { id: string }) => model.id))
+      .toEqual(['gpt-5.6-sol', 'gpt-5.6', 'gpt-5.4'])
+    expect((wrapper.vm as any).selectedModelId).toBe('gpt-5.6-sol')
+
+    await (wrapper.vm as any).startTest()
+    await flushPromises()
+
+    const [, options] = (global.fetch as any).mock.calls[0]
+    expect(JSON.parse(options.body)).toMatchObject({
+      model_id: 'gpt-5.6-sol',
+      mode: 'default'
+    })
+  })
 })

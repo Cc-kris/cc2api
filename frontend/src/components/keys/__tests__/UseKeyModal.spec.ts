@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import zh from '@/i18n/locales/zh'
 import en from '@/i18n/locales/en'
@@ -10,9 +10,15 @@ vi.mock('vue-i18n', () => ({
   })
 }))
 
-const { copyToClipboard } = vi.hoisted(() => ({ copyToClipboard: vi.fn() }))
+const { copyToClipboard, saveAsMock } = vi.hoisted(() => ({
+  copyToClipboard: vi.fn(),
+  saveAsMock: vi.fn()
+}))
 vi.mock('@/composables/useClipboard', () => ({
   useClipboard: () => ({ copyToClipboard })
+}))
+vi.mock('file-saver', () => ({
+  saveAs: saveAsMock
 }))
 
 import UseKeyModal from '../UseKeyModal.vue'
@@ -325,6 +331,139 @@ describe('UseKeyModal', () => {
     expect(guidance).not.toContain('auth.json')
     expect(guidance).not.toContain('OPENAI_API_KEY')
     expect(guidance).not.toContain('ANTHROPIC_AUTH_TOKEN')
+  })
+
+  function mountOpenAI(apiKey = 'sk-openai-test', baseUrl = 'https://cc-ai.xyz/v1') {
+    return mount(UseKeyModal, {
+      props: { show: true, apiKey, baseUrl, platform: 'openai' },
+      global: {
+        stubs: {
+          BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+          Icon: { template: '<span />' }
+        }
+      }
+    })
+  }
+
+  function catalogConfig(wrapper: ReturnType<typeof mountOpenAI>) {
+    return wrapper.findAll('pre code')
+      .map((code) => code.text())
+      .find((content) => content.includes('[model_providers.ccai]'))
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    saveAsMock.mockClear()
+  })
+
+  // Scenario: API Key users fetch the group Codex manifest and reference it from config.toml.
+  it('offers a downloadable Codex model catalog for OpenAI groups', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ models: [{ slug: 'gpt-5.6-sol' }, { slug: 'gpt-5.5' }] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mountOpenAI()
+
+    const config = catalogConfig(wrapper)
+    expect(config).toContain('model_catalog_json = "~/.codex/codex-models.json"')
+    expect(wrapper.get('[data-testid="codex-model-catalog"]').text())
+      .toContain('keys.useKeyModal.codexModelCatalog.fetch')
+
+    await wrapper.get('[data-testid="codex-model-catalog-fetch"]').trigger('click')
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://cc-ai.xyz/v1/models?client_version=0.147.0',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer sk-openai-test' })
+      })
+    )
+    expect(wrapper.get('[data-testid="codex-model-catalog"]').text())
+      .toContain('keys.useKeyModal.codexModelCatalog.download')
+
+    const downloadButton = wrapper.findAll('button').find((button) =>
+      button.text().includes('keys.useKeyModal.codexModelCatalog.download')
+    )
+    expect(downloadButton).toBeDefined()
+    await downloadButton!.trigger('click')
+    expect(saveAsMock).toHaveBeenCalledWith(expect.any(Blob), 'codex-models.json')
+
+    const windowsTab = wrapper.findAll('button').find((button) => button.text().trim() === 'Windows')
+    expect(windowsTab).toBeDefined()
+    await windowsTab!.trigger('click')
+    await nextTick()
+
+    const windowsConfig = catalogConfig(wrapper)
+    expect(windowsConfig).toContain(
+      'model_catalog_json = "%userprofile%\\\\.codex\\\\codex-models.json"'
+    )
+  })
+
+  // Scenario: the routed catalog defines the default Codex model when the old default is absent.
+  it('selects the first catalog model when the preferred model is not in the catalog', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ models: [{ slug: 'gpt-5.6-sol' }, { slug: 'gpt-5.6' }] })
+    }))
+
+    const wrapper = mountOpenAI()
+    expect(catalogConfig(wrapper)).toContain('model = "gpt-5.5"')
+
+    await wrapper.get('[data-testid="codex-model-catalog-fetch"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const config = catalogConfig(wrapper)
+    expect(config).toContain('model = "gpt-5.6-sol"')
+    expect(config).toContain('review_model = "gpt-5.6-sol"')
+    expect(config).not.toContain('model = "gpt-5.5"')
+  })
+
+  // Scenario: keep the platform-preferred model when the downloaded catalog contains it.
+  it('keeps the preferred Codex model when it exists in the catalog', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ models: [{ slug: 'gpt-5.6-sol' }, { slug: 'gpt-5.5' }] })
+    }))
+
+    const wrapper = mountOpenAI()
+    await wrapper.get('[data-testid="codex-model-catalog-fetch"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    const config = catalogConfig(wrapper)
+    expect(config).toContain('model = "gpt-5.5"')
+    expect(config).toContain('review_model = "gpt-5.5"')
+  })
+
+  // Scenario: GPT-5.6 aliases are available in the copyable OpenCode configuration.
+  it('includes GPT-5.6 Sol, Terra and Luna in the OpenCode configuration', async () => {
+    const wrapper = mountOpenAI()
+    const openCodeTab = wrapper.findAll('button').find((button) =>
+      button.text().includes('keys.useKeyModal.cliTabs.opencode')
+    )
+    expect(openCodeTab).toBeDefined()
+    await openCodeTab!.trigger('click')
+    await nextTick()
+
+    const content = wrapper.findAll('pre code')
+      .map((code) => code.text())
+      .find((text) => text.includes('"$schema"'))
+    expect(content).toBeDefined()
+    const config = JSON.parse(content!)
+    const models = config.provider.ccai.models
+
+    expect(models['gpt-5.6-sol']).toMatchObject({
+      name: 'GPT-5.6 Sol',
+      limit: { context: 1050000, output: 128000 }
+    })
+    expect(models['gpt-5.6-terra']).toMatchObject({ name: 'GPT-5.6 Terra' })
+    expect(models['gpt-5.6-luna']).toMatchObject({ name: 'GPT-5.6 Luna' })
   })
 
 })
