@@ -1271,6 +1271,8 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account
 					newCredentials[k] = v
 				}
 			}
+			// PAT 账号刷新后不得回填 OAuth 专属字段（V07-AC159）。
+			newCredentials = NormalizeOpenAIPersonalAccessTokenCredentials(account, newCredentials)
 		}
 	case PlatformGemini:
 		if s.geminiOAuthService == nil {

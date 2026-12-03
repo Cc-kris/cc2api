@@ -57,8 +57,8 @@ func TestCodexPATLifecycle(t *testing.T) {
 	}
 
 	// 7. 检查 FedRAMP 凭据读取
-	if !account.GetCredentialAsBool("chatgpt_account_is_fedramp") {
-		t.Fatalf("expected GetCredentialAsBool to return true for FedRAMP")
+	if !account.IsChatGPTAccountFedRAMP() {
+		t.Fatalf("expected IsChatGPTAccountFedRAMP to return true for FedRAMP")
 	}
 
 	// 8. 测试 FedRAMP 头处理
