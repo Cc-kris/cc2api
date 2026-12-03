@@ -2628,6 +2628,10 @@ func (s *OpenAIGatewayService) shouldFailoverUpstreamError(ctx context.Context, 
 }
 
 func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(ctx context.Context, statusCode int, upstreamMsg string, upstreamBody []byte) bool {
+	// cyber_policy：不换号，直接透传给客户端
+	if detected, _, _ := detectOpenAICyberPolicy(upstreamBody); detected {
+		return false
+	}
 	// 内容审核 / 图片用户错误：换号无意义，直接返回给用户（不受任意错误换号开关影响）
 	if statusCode < 500 && isUserContentRejectionBody(upstreamBody) {
 		return false
@@ -4805,6 +4809,10 @@ func openAIStreamFailureStatus(payload []byte, message string) int {
 }
 
 func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool {
+	// cyber_policy：不 failover，直接透传
+	if detected, _, _ := detectOpenAICyberPolicy(payload); detected {
+		return false
+	}
 	// response.failed 承载于 HTTP 200。限流语义优先于 invalid_request 这类通用 type，
 	// 让它和普通 HTTP 429 一样进入 429 重试策略（上游 85a27fae3）。
 	if openAIStreamFailureStatus(payload, message) == http.StatusTooManyRequests {
@@ -4830,7 +4838,6 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 		"content_policy",
 		"policy",
 		"safety",
-		"high-risk cyber",
 		"not allowed",
 		"violat",
 	}
@@ -4910,6 +4917,15 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
 func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(c *gin.Context, resp *http.Response, account *Account, passthrough bool, terminalType string, payload []byte, message string) *UpstreamFailoverError {
 	if account == nil || openAIUnarySSEAlreadyCommitted(c) || isOpenAIContextWindowErrorLocal(message, payload) {
 		return nil
+	}
+	// 检测 cyber_policy 并标记
+	if detected, code, msg := detectOpenAICyberPolicy(payload); detected {
+		MarkOpsCyberPolicy(c, CyberPolicyMark{
+			Code:           code,
+			Message:        msg,
+			Body:           string(payload),
+			UpstreamStatus: 200,
+		})
 	}
 	shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
 	if terminalType == "error" {
