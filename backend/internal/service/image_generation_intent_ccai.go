@@ -807,6 +807,28 @@ func openAIRequestBodyHasImageGenerationTool(body []byte) bool {
 	return openAIJSONToolsContainImageGeneration(gjson.GetBytes(body, "tools"))
 }
 
+// openAIAnyToolChoiceSelectsImageGenerationNarrow is the pre-V07 baseline rule.
+// It recognizes only type "image_generation" and does not treat the
+// image_gen namespace as a tool choice, so the strip path keeps its existing
+// behavior for namespace selections.
+func openAIAnyToolChoiceSelectsImageGenerationNarrow(choice any) bool {
+	switch v := choice.(type) {
+	case string:
+		return strings.TrimSpace(v) == "image_generation"
+	case map[string]any:
+		if strings.TrimSpace(firstNonEmptyString(v["type"])) == "image_generation" {
+			return true
+		}
+		if tool, ok := v["tool"].(map[string]any); ok && strings.TrimSpace(firstNonEmptyString(tool["type"])) == "image_generation" {
+			return true
+		}
+		if fn, ok := v["function"].(map[string]any); ok && strings.TrimSpace(firstNonEmptyString(fn["name"])) == "image_generation" {
+			return true
+		}
+	}
+	return false
+}
+
 func stripOpenAIImageGenerationToolDeclarations(reqBody map[string]any) bool {
 	if reqBody == nil {
 		return false
@@ -856,7 +878,7 @@ func stripOpenAIImageGenerationToolDeclarations(reqBody map[string]any) bool {
 		}
 		reqBody["input"] = filteredInput
 	}
-	if removed && (openAIAnyToolChoiceSelectsImageGeneration(reqBody["tool_choice"]) || codexImageToolChoiceSelected(reqBody["tool_choice"])) {
+	if removed && (openAIAnyToolChoiceSelectsImageGenerationNarrow(reqBody["tool_choice"]) || codexImageToolChoiceSelected(reqBody["tool_choice"])) {
 		reqBody["tool_choice"] = "none"
 	}
 	return removed
