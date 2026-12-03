@@ -120,7 +120,7 @@ func TestCodexIdentityFullModeSkipsEnforcement(t *testing.T) {
 	const pinnedUA = "codex_cli_rs/0.130.0 (Mac OS X 14.0; arm64) iTerm"
 	account := newCodexIdentityTestOAuthAccount()
 	account.Credentials["user_agent"] = pinnedUA
-	account.Extra[CodexIdentityModeExtraKey] = string(OpenAICodexIdentityModeFull)
+	account.Extra[codexFingerprintModeExtraKey] = string(codexFingerprintFull)
 	c := newCodexIdentityTestContext(t, "", "", "")
 
 	req, err := svc.buildUpstreamRequest(context.Background(), c, account, []byte(`{"model":"gpt-5.4"}`), "tok", true, "", true)
@@ -142,12 +142,12 @@ func TestCodexIdentityFullModeSkipsEnforcement(t *testing.T) {
 func TestCodexIdentityNonFullModesEnforce(t *testing.T) {
 	withCodexIdentityTestResolver(t)
 	svc := &OpenAIGatewayService{cfg: &config.Config{}}
-	for _, mode := range []OpenAICodexIdentityMode{OpenAICodexIdentityModeDisabled, OpenAICodexIdentityModeDevice, OpenAICodexIdentityModeSession} {
+	for _, mode := range []codexFingerprintMode{codexFingerprintOff, codexFingerprintDevice, codexFingerprintSession} {
 		t.Run(string(mode), func(t *testing.T) {
 			account := newCodexIdentityTestOAuthAccount()
 			account.Credentials["user_agent"] = "codex_cli_rs/0.130.0 (Mac OS X 14.0; arm64) iTerm"
 			account.Credentials["device_id"] = "dev-1"
-			account.Extra[CodexIdentityModeExtraKey] = string(mode)
+			account.Extra[codexFingerprintModeExtraKey] = string(mode)
 			c := newCodexIdentityTestContext(t, "", "", "")
 			req, err := svc.buildUpstreamRequest(context.Background(), c, account, []byte(`{"model":"gpt-5.4"}`), "tok", true, "", true)
 			require.NoError(t, err)

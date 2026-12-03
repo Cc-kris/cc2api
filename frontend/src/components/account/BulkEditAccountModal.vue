@@ -1375,7 +1375,7 @@ const openaiPassthroughEnabled = ref(false)
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
-const codexIdentityMode = ref<'disabled' | 'device' | 'session' | 'full'>('disabled')
+const codexIdentityMode = ref<'off' | 'device' | 'session' | 'full'>('off')
 const openAIStructuredOutputMode = ref<'native' | 'force_non_strict'>('native')
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAICompactModelMappings = ref<ModelMapping[]>([])
@@ -1465,7 +1465,7 @@ const openAICompactModeOptions = computed(() => [
   { value: 'force_off', label: t('admin.accounts.openai.compactModeForceOff') }
 ])
 const codexIdentityModeOptions = computed(() => [
-  { value: 'disabled', label: t('admin.accounts.openai.codexIdentityModeDisabled') },
+  { value: 'off', label: t('admin.accounts.openai.codexIdentityModeDisabled') },
   { value: 'device', label: t('admin.accounts.openai.codexIdentityModeDevice') },
   { value: 'session', label: t('admin.accounts.openai.codexIdentityModeSession') },
   { value: 'full', label: t('admin.accounts.openai.codexIdentityModeFull') }
@@ -1686,7 +1686,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
 
   if (enableCodexIdentityMode.value) {
     const extra = ensureExtra()
-    extra.codex_identity_mode = codexIdentityMode.value
+    extra.codex_fingerprint_mode = codexIdentityMode.value
   }
 
   if (enableStructuredOutputMode.value) {
@@ -2017,7 +2017,7 @@ watch(
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       codexCLIOnlyEnabled.value = false
-      codexIdentityMode.value = 'disabled'
+      codexIdentityMode.value = 'off'
       openAIStructuredOutputMode.value = 'native'
       openAICompactMode.value = 'auto'
       openAICompactModelMappings.value = []

@@ -2806,7 +2806,7 @@ const openAIStructuredOutputMode = ref<OpenAIStructuredOutputMode>('native')
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
-const codexIdentityMode = ref<'disabled' | 'device' | 'session' | 'full'>('disabled')
+const codexIdentityMode = ref<'off' | 'device' | 'session' | 'full'>('off')
 const anthropicPassthroughEnabled = ref(false)
 const seedaceUrlRelayEnabled = ref(true)
 const webSearchEmulationMode = ref<WebSearchEmulationMode>('default')
@@ -2843,7 +2843,7 @@ const openAIWSModeOptions = computed(() => [
   { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') }
 ])
 const codexIdentityModeOptions = computed(() => [
-  { value: 'disabled', label: t('admin.accounts.openai.codexIdentityModeDisabled') },
+  { value: 'off', label: t('admin.accounts.openai.codexIdentityModeDisabled') },
   { value: 'device', label: t('admin.accounts.openai.codexIdentityModeDevice') },
   { value: 'session', label: t('admin.accounts.openai.codexIdentityModeSession') },
   { value: 'full', label: t('admin.accounts.openai.codexIdentityModeFull') }
@@ -3143,7 +3143,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyEnabled.value = false
-  codexIdentityMode.value = 'disabled'
+  codexIdentityMode.value = 'off'
   anthropicPassthroughEnabled.value = false
   seedaceUrlRelayEnabled.value = extra?.url_relay_enabled !== false
   webSearchEmulationMode.value = 'default'
@@ -3168,10 +3168,10 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     })
     if (newAccount.type === 'oauth') {
       codexCLIOnlyEnabled.value = extra?.codex_cli_only === true
-      const identityMode = extra?.codex_identity_mode
+      const identityMode = extra?.codex_fingerprint_mode
       codexIdentityMode.value = identityMode === 'device' || identityMode === 'session' || identityMode === 'full'
         ? identityMode
-        : 'disabled'
+        : 'off'
     }
     const credentials = newAccount.credentials as Record<string, unknown> | undefined
     const compactMappings = credentials?.compact_model_mapping as Record<string, string> | undefined
@@ -4551,13 +4551,13 @@ const handleSubmit = async () => {
         newExtra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
       }
       if (props.account.type === 'oauth') {
-        if (codexIdentityMode.value === 'disabled') {
-          delete newExtra.codex_identity_mode
+        if (codexIdentityMode.value === 'off') {
+          delete newExtra.codex_fingerprint_mode
         } else {
-          newExtra.codex_identity_mode = codexIdentityMode.value
+          newExtra.codex_fingerprint_mode = codexIdentityMode.value
         }
       } else {
-        delete newExtra.codex_identity_mode
+        delete newExtra.codex_fingerprint_mode
       }
       delete newExtra.responses_websockets_v2_enabled
       delete newExtra.openai_ws_enabled

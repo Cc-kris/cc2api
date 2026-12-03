@@ -233,7 +233,6 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 	} else if customUA := account.GetOpenAIUserAgent(); customUA != "" {
 		upstreamReq.Header.Set("user-agent", customUA)
 	}
-	resolveOpenAIAgentIdentity(account).ApplyTo(upstreamReq.Header, nil)
 
 	// 6. Send request
 	proxyURL := ""

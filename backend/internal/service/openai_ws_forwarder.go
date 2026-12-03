@@ -1421,6 +1421,14 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 				headers.Add("x-codex-beta-features", value)
 			}
 		}
+		// 复制入站 Codex 标识头用于设备指纹计算（非 off 模式下会被收敛覆盖）
+		if account != nil && account.Type == AccountTypeOAuth {
+			for _, hdr := range []string{"window-id", "x-codex-installation-id", "session-id", "thread-id", "x-client-request-id"} {
+				if v := strings.TrimSpace(c.Request.Header.Get(hdr)); v != "" {
+					headers.Set(hdr, v)
+				}
+			}
+		}
 	}
 	// OAuth 账号：将 apiKeyID 混入 session 标识符，防止跨用户会话碰撞。
 	if account != nil && account.Type == AccountTypeOAuth {
@@ -1474,6 +1482,8 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 		headers.Set("user-agent", CodexCanonicalUserAgent())
 	}
 	resolveOpenAIAgentIdentity(account).ApplyTo(headers, nil)
+	// 应用设备指纹收敛头改写（WS 握手也支持）
+	applyStagedCodexFingerprintHeaders(c, account, headers)
 	// 终态收口：WS 握手与 HTTP 出站共用同一套身份语义（含 version 头，V02-T15）。
 	// 原「非 Codex UA 兜底」已被收口吸收。
 	s.enforceOpenAIOAuthCodexIdentity(c, account, headers)
@@ -2196,6 +2206,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
 	setOpenAIWSTurnMetadata(payload, turnMetadata)
+	// 应用设备指纹收敛体改写（WS v2 也支持）
+	applyStagedCodexFingerprintClientMetadata(c, account, payload)
 	payloadEventType := openAIWSPayloadString(payload, "type")
 	if payloadEventType == "" {
 		payloadEventType = "response.create"

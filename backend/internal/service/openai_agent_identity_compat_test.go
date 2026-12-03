@@ -1,10 +1,9 @@
 package service
 
 import (
-	"net/http"
-	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,153 +18,120 @@ func openAIAgentIdentityCompatAccount(mode any) *Account {
 			"refresh_token": "must-not-appear-either",
 		},
 		Extra: map[string]any{
-			CodexIdentityModeExtraKey: mode,
-			"openai_device_id":        "device-account-42",
-			"openai_session_id":       "session-account-42",
+			codexFingerprintModeExtraKey: mode,
+			"openai_device_id":          "device-account-42",
+			"openai_session_id":         "session-account-42",
 		},
 	}
 }
 
-func TestGetCodexIdentityModeDefaultsToDisabled(t *testing.T) {
+// Test backward compatibility: old codex_identity_mode key with disabled value
+func openAIAgentIdentityCompatAccountWithOldKey(mode any) *Account {
+	return &Account{
+		ID:       42,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"user_agent":    "codex_cli_rs/0.125.0",
+			"access_token":  "must-not-appear",
+			"refresh_token": "must-not-appear-either",
+		},
+		Extra: map[string]any{
+			oldCodexIdentityModeExtraKey: mode,
+			"openai_device_id":           "device-account-42",
+			"openai_session_id":          "session-account-42",
+		},
+	}
+}
+
+func TestCodexFingerprintModeDefaultsToOff(t *testing.T) {
 	tests := []struct {
 		name string
 		acct *Account
-		want OpenAICodexIdentityMode
+		want codexFingerprintMode
 	}{
-		{name: "nil account", acct: nil, want: OpenAICodexIdentityModeDisabled},
-		{name: "missing extra", acct: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}, want: OpenAICodexIdentityModeDisabled},
-		{name: "invalid string", acct: openAIAgentIdentityCompatAccount("unknown"), want: OpenAICodexIdentityModeDisabled},
-		{name: "non string", acct: openAIAgentIdentityCompatAccount(true), want: OpenAICodexIdentityModeDisabled},
-		{name: "api key ignores setting", acct: func() *Account {
-			account := openAIAgentIdentityCompatAccount("full")
-			account.Type = AccountTypeAPIKey
-			return account
-		}(), want: OpenAICodexIdentityModeDisabled},
+		{name: "nil account", acct: nil, want: codexFingerprintOff},
+		{name: "missing extra", acct: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}, want: codexFingerprintOff},
+		{name: "invalid string", acct: openAIAgentIdentityCompatAccount("unknown"), want: codexFingerprintOff},
+		{name: "non string", acct: openAIAgentIdentityCompatAccount(true), want: codexFingerprintOff},
+		{name: "backward compat: old key disabled", acct: openAIAgentIdentityCompatAccountWithOldKey("disabled"), want: codexFingerprintOff},
+		{name: "backward compat: old key device", acct: openAIAgentIdentityCompatAccountWithOldKey("device"), want: codexFingerprintDevice},
+		{name: "backward compat: old key session", acct: openAIAgentIdentityCompatAccountWithOldKey("session"), want: codexFingerprintSession},
+		{name: "backward compat: old key full", acct: openAIAgentIdentityCompatAccountWithOldKey("full"), want: codexFingerprintFull},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.acct == nil {
-				require.Equal(t, tt.want, OpenAICodexIdentityModeDisabled)
-				return
+			var extra map[string]any
+			if tt.acct != nil {
+				extra = tt.acct.Extra
 			}
-			require.Equal(t, tt.want, tt.acct.GetCodexIdentityMode())
+			got := codexFingerprintModeFromExtra(extra)
+			require.Equal(t, tt.want, got)
 		})
 	}
 }
 
-func TestResolveOpenAIAgentIdentityCompatModes(t *testing.T) {
+func TestCodexFingerprintModeRequiresSeed(t *testing.T) {
 	tests := []struct {
-		name         string
-		mode         string
-		wantHeaders  map[string]string
-		wantMetadata map[string]any
+		mode string
+		want bool
 	}{
-		{
-			name:         "disabled",
-			mode:         "disabled",
-			wantHeaders:  map[string]string{},
-			wantMetadata: map[string]any{},
-		},
-		{
-			name: "device",
-			mode: "device",
-			wantHeaders: map[string]string{
-				"x-codex-installation-id": "device-account-42",
-			},
-			wantMetadata: map[string]any{
-				"x-codex-installation-id": "device-account-42",
-			},
-		},
-		{
-			name: "session",
-			mode: "session",
-			wantHeaders: map[string]string{
-				"x-codex-installation-id": "device-account-42",
-				"session_id":              "session-account-42",
-			},
-			wantMetadata: map[string]any{
-				"x-codex-installation-id": "device-account-42",
-			},
-		},
-		{
-			name: "full",
-			mode: "full",
-			wantHeaders: map[string]string{
-				"x-codex-installation-id": "device-account-42",
-				"session_id":              "session-account-42",
-				"user-agent":              "codex_cli_rs/0.125.0",
-			},
-			wantMetadata: map[string]any{
-				"x-codex-installation-id": "device-account-42",
-			},
-		},
+		{"off", false},
+		{"device", true},
+		{"session", true},
+		{"full", true},
+		{"unknown", false},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			identity := ResolveOpenAIAgentIdentityCompat(openAIAgentIdentityCompatAccount(tt.mode))
-			require.Equal(t, OpenAICodexIdentityMode(tt.mode), identity.Mode)
-			require.Equal(t, tt.wantHeaders, flattenIdentityHeaders(identity.Headers))
-			require.Equal(t, tt.wantMetadata, identity.Metadata)
-			require.NotContains(t, identity.Headers, "Authorization")
-			require.NotContains(t, identity.Headers, "access_token")
+		t.Run(tt.mode, func(t *testing.T) {
+			got := codexFingerprintModeRequiresSeed(codexFingerprintMode(tt.mode))
+			require.Equal(t, tt.want, got)
 		})
 	}
 }
 
-func TestResolveOpenAIAgentIdentityCompatLeavesUnconfiguredAccountUntouched(t *testing.T) {
-	account := openAIAgentIdentityCompatAccount("full")
-	delete(account.Extra, CodexIdentityModeExtraKey)
+func TestCodexFingerprintSeedGeneration(t *testing.T) {
+	t.Run("new seed generates valid UUID", func(t *testing.T) {
+		seed := newCodexFingerprintSeed()
+		require.NotEmpty(t, seed)
+		// Validate it's a valid UUID by trying to parse it
+		parsed, err := uuid.Parse(seed)
+		require.NoError(t, err)
+		require.NotEqual(t, uuid.Nil, parsed)
+	})
 
-	identity := ResolveOpenAIAgentIdentityCompat(account)
-	require.Equal(t, OpenAICodexIdentityModeDisabled, identity.Mode)
-	require.Empty(t, identity.Headers)
-	require.Empty(t, identity.Metadata)
-}
+	t.Run("canonical seed validates", func(t *testing.T) {
+		validSeed := "550e8400-e29b-41d4-a716-446655440000"
+		got, ok := canonicalCodexFingerprintSeed(validSeed)
+		require.True(t, ok)
+		require.Equal(t, validSeed, got)
+	})
 
-func TestResolveOpenAIAgentIdentityCompatReusesOnlyConfiguredValues(t *testing.T) {
-	account := openAIAgentIdentityCompatAccount("full")
-	account.Extra["openai_device_id"] = ""
-	account.Extra["openai_session_id"] = ""
-	account.Credentials["user_agent"] = ""
-
-	identity := ResolveOpenAIAgentIdentity(account)
-	require.Equal(t, OpenAICodexIdentityModeFull, identity.Mode)
-	require.Empty(t, identity.Headers)
-	require.Empty(t, identity.Metadata)
-
-	account.Extra["openai_device_id"] = "device-only"
-	identity = ResolveOpenAIAgentIdentity(account)
-	require.Equal(t, "device-only", identity.Headers.Get("x-codex-installation-id"))
-	require.Empty(t, identity.Headers.Get("session_id"))
-	require.Empty(t, identity.Headers.Get("User-Agent"))
-}
-
-func TestOpenAIAgentIdentityCompatApplyToPreservesUnrelatedValues(t *testing.T) {
-	identity := ResolveOpenAIAgentIdentityCompat(openAIAgentIdentityCompatAccount("session"))
-	headers := http.Header{
-		"X-Existing":              []string{"keep"},
-		"X-Codex-Installation-Id": []string{"stale-client-value"},
-	}
-	metadata := map[string]any{
-		"trace_id":                "trace-42",
-		"x-codex-installation-id": "stale-client-value",
-	}
-
-	identity.ApplyTo(headers, metadata)
-	require.Equal(t, "keep", headers.Get("X-Existing"))
-	require.Equal(t, "device-account-42", headers.Get("x-codex-installation-id"))
-	require.Equal(t, "session-account-42", headers.Get("session_id"))
-	require.Equal(t, "trace-42", metadata["trace_id"])
-	require.Equal(t, "device-account-42", metadata["x-codex-installation-id"])
-}
-
-func flattenIdentityHeaders(headers http.Header) map[string]string {
-	result := make(map[string]string, len(headers))
-	for key, values := range headers {
-		if len(values) > 0 {
-			result[strings.ToLower(key)] = values[0]
+	t.Run("canonical seed rejects invalid", func(t *testing.T) {
+		tests := []any{
+			"not-a-uuid",
+			"550e8400-e29b-41d4-a716-",
+			123,
+			true,
+			nil,
 		}
+		for _, invalid := range tests {
+			_, ok := canonicalCodexFingerprintSeed(invalid)
+			require.False(t, ok)
+		}
+	})
+}
+
+func TestStripCodexFingerprintSeed(t *testing.T) {
+	extra := map[string]any{
+		"codex_fingerprint_mode": "device",
+		"codex_fingerprint_seed": "550e8400-e29b-41d4-a716-446655440000",
+		"other_key":              "value",
 	}
-	return result
+	stripped := stripCodexFingerprintSeed(extra)
+	require.Equal(t, "device", stripped["codex_fingerprint_mode"])
+	require.Equal(t, "value", stripped["other_key"])
+	require.NotContains(t, stripped, "codex_fingerprint_seed")
+	// Original should be unchanged
+	require.Contains(t, extra, "codex_fingerprint_seed")
 }

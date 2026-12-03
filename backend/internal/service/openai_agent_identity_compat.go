@@ -2,34 +2,6 @@ package service
 
 import (
 	"net/http"
-	"strings"
-)
-
-// CodexIdentityModeExtraKey is the account extra field used to select the
-// Codex OAuth request identity policy.
-const CodexIdentityModeExtraKey = "codex_identity_mode"
-
-// OpenAICodexIdentityMode controls which account-owned Codex identity fields
-// are added to an outbound request. Disabled is the safe default.
-type OpenAICodexIdentityMode string
-
-const (
-	OpenAICodexIdentityModeDisabled OpenAICodexIdentityMode = "disabled"
-	OpenAICodexIdentityModeDevice   OpenAICodexIdentityMode = "device"
-	OpenAICodexIdentityModeSession  OpenAICodexIdentityMode = "session"
-	OpenAICodexIdentityModeFull     OpenAICodexIdentityMode = "full"
-
-	// Short aliases keep call sites that use the account-field terminology
-	// readable without introducing a second enum.
-	CodexIdentityModeDisabled = OpenAICodexIdentityModeDisabled
-	CodexIdentityModeDevice   = OpenAICodexIdentityModeDevice
-	CodexIdentityModeSession  = OpenAICodexIdentityModeSession
-	CodexIdentityModeFull     = OpenAICodexIdentityModeFull
-)
-
-const (
-	codexIdentityInstallationHeader = "x-codex-installation-id"
-	codexIdentitySessionHeader      = "session_id"
 )
 
 // OpenAIAgentIdentityCompat is an account-scoped identity projection shared by
@@ -39,7 +11,6 @@ const (
 // never contain access/refresh/id tokens, API keys, or generated identifiers.
 // Callers receive fresh maps from the resolver and may safely modify them.
 type OpenAIAgentIdentityCompat struct {
-	Mode     OpenAICodexIdentityMode
 	Headers  http.Header
 	Metadata map[string]any
 }
@@ -47,65 +18,16 @@ type OpenAIAgentIdentityCompat struct {
 // OpenAIAgentIdentity is a concise alias for the compatibility projection.
 type OpenAIAgentIdentity = OpenAIAgentIdentityCompat
 
-// GetCodexIdentityMode parses accounts.extra.codex_identity_mode.  Missing,
-// malformed, non-OAuth, and unknown values all resolve to disabled so an
-// account that predates this setting follows the existing request path.
-func (a *Account) GetCodexIdentityMode() OpenAICodexIdentityMode {
-	if a == nil || !a.IsOpenAIOAuth() || a.Extra == nil {
-		return OpenAICodexIdentityModeDisabled
-	}
-	raw, ok := a.Extra[CodexIdentityModeExtraKey].(string)
-	if !ok {
-		return OpenAICodexIdentityModeDisabled
-	}
-	switch OpenAICodexIdentityMode(strings.ToLower(strings.TrimSpace(raw))) {
-	case OpenAICodexIdentityModeDevice:
-		return OpenAICodexIdentityModeDevice
-	case OpenAICodexIdentityModeSession:
-		return OpenAICodexIdentityModeSession
-	case OpenAICodexIdentityModeFull:
-		return OpenAICodexIdentityModeFull
-	case OpenAICodexIdentityModeDisabled:
-		return OpenAICodexIdentityModeDisabled
-	default:
-		return OpenAICodexIdentityModeDisabled
-	}
-}
-
 // ResolveOpenAIAgentIdentityCompat returns the account-owned Codex identity
-// fields for all outbound transports.  The mode is hierarchical:
-// device adds installation identity, session adds account session identity,
-// and full additionally pins the account User-Agent.  Empty account values
-// are omitted; this resolver never invents replacements.
+// fields for all outbound transports. With fingerprint convergence now handling
+// device/session identifiers, this only manages non-fingerprint identity state.
 func ResolveOpenAIAgentIdentityCompat(account *Account) OpenAIAgentIdentityCompat {
 	identity := OpenAIAgentIdentityCompat{
-		Mode:     OpenAICodexIdentityModeDisabled,
 		Headers:  make(http.Header),
 		Metadata: make(map[string]any),
 	}
 	if account == nil {
 		return identity
-	}
-	identity.Mode = account.GetCodexIdentityMode()
-	if identity.Mode == OpenAICodexIdentityModeDisabled {
-		return identity
-	}
-
-	if deviceID := strings.TrimSpace(account.GetOpenAIDeviceID()); deviceID != "" {
-		identity.Headers.Set(codexIdentityInstallationHeader, deviceID)
-		identity.Metadata[codexIdentityInstallationHeader] = deviceID
-	}
-
-	if identity.Mode == OpenAICodexIdentityModeSession || identity.Mode == OpenAICodexIdentityModeFull {
-		if sessionID := strings.TrimSpace(account.GetOpenAISessionID()); sessionID != "" {
-			identity.Headers.Set(codexIdentitySessionHeader, sessionID)
-		}
-	}
-
-	if identity.Mode == OpenAICodexIdentityModeFull {
-		if userAgent := strings.TrimSpace(account.GetOpenAIUserAgent()); userAgent != "" {
-			identity.Headers.Set("User-Agent", userAgent)
-		}
 	}
 	return identity
 }
@@ -150,3 +72,4 @@ func (identity OpenAIAgentIdentityCompat) ApplyTo(headers http.Header, metadata 
 		}
 	}
 }
+
