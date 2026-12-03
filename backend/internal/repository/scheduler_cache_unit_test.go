@@ -770,3 +770,26 @@ func TestBuildSchedulerMetadataAccount_KeepsOpenAIPassthroughForModelGate(t *tes
 		})
 	}
 }
+
+// 尺寸档位在候选过滤阶段按调度投影判定：extra 被裁掉会让受限账号接到不允许的档位，
+// 或让“全组都不支持该档位”的 400 判定失效。
+func TestBuildSchedulerMetadataAccount_KeepsOpenAIImageSizeTiers(t *testing.T) {
+	account := service.Account{
+		ID:       384,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token": "drop-me",
+		},
+		Extra: map[string]any{service.AccountExtraOpenAIImageSizeTiers: []any{"1K", "2K"}},
+	}
+
+	_, metaPayload, err := marshalSchedulerCacheAccount(account)
+	require.NoError(t, err)
+	var restored service.Account
+	require.NoError(t, json.Unmarshal(metaPayload, &restored))
+
+	require.Equal(t, []string{"1K", "2K"}, restored.OpenAIImageSizeTiers())
+	require.True(t, restored.SupportsOpenAIImageSizeTier("2K"))
+	require.False(t, restored.SupportsOpenAIImageSizeTier("4K"))
+}
