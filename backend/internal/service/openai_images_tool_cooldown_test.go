@@ -26,7 +26,7 @@ type countingModelRateLimitRepo struct {
 	scopes []string
 }
 
-func (r *countingModelRateLimitRepo) SetModelRateLimit(_ context.Context, _ int64, scope string, _ time.Time, _ ...string) error {
+func (r *countingModelRateLimitRepo) SetModelRateLimit(_ context.Context, _ int64, scope string, _ time.Time) error {
 	r.calls++
 	r.scopes = append(r.scopes, scope)
 	return nil

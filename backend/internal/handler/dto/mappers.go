@@ -263,6 +263,8 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		Concurrency:                     a.Concurrency,
 		LoadFactor:                      a.LoadFactor,
 		Priority:                        a.Priority,
+		ParentAccountID:                 a.ParentAccountID,
+		QuotaDimension:                  a.QuotaDimension,
 		RateMultiplier:                  a.BillingRateMultiplier(),
 		UpstreamCostMultiplier:          upstreamCostMultiplier,
 		UpstreamCostMultiplierUpdatedAt: a.UpstreamCostMultiplierUpdatedAt,
