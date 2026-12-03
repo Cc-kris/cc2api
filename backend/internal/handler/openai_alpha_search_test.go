@@ -28,6 +28,7 @@ func TestOpenAIAlphaSearchDispatchAndBilling(t *testing.T) {
 		firstPAT, searchCompleted           bool
 	}{
 		{name: "unsupported endpoint switches and bills only success", groupPlatform: service.PlatformOpenAI, firstStatus: 405, lastStatus: 200, wantStatus: 200, wantCalls: []int64{3, 4}},
+		{name: "not found endpoint switches and bills only success", groupPlatform: service.PlatformOpenAI, firstStatus: 404, lastStatus: 200, wantStatus: 200, wantCalls: []int64{3, 4}},
 		{name: "terminal error is never billed", groupPlatform: service.PlatformOpenAI, firstStatus: 400, wantStatus: 400, wantCalls: []int64{3}},
 		{name: "non OpenAI group never dispatches", groupPlatform: service.PlatformGrok, wantStatus: 404},
 		{name: "invalid success JSON fails without billing", groupPlatform: service.PlatformOpenAI, firstStatus: 200, lastStatus: 200, wantStatus: 502, wantCalls: []int64{3, 4}},
