@@ -16,26 +16,44 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// openAIQuotaService is the subset of OpenAIQuotaService the handler uses. It is
+// an interface so tests can inject upstream and cache failures.
+type openAIQuotaService interface {
+	QueryUsage(ctx context.Context, accountID int64) (*service.OpenAIQuotaUsage, error)
+	CacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *service.OpenAIRateLimitResetCredits) error
+	CachePostResetSnapshot(ctx context.Context, accountID int64, usage *service.OpenAIQuotaUsage) error
+	ResetCredit(ctx context.Context, accountID int64) (*service.OpenAIQuotaResetResult, error)
+}
+
+// openAIAccountStateRecoverer recovers account state after a reset credit is consumed.
+type openAIAccountStateRecoverer = service.OpenAIQuotaResetRecoverer
+
 // OpenAIOAuthHandler handles OpenAI OAuth-related operations
 type OpenAIOAuthHandler struct {
 	openaiOAuthService *service.OpenAIOAuthService
 	adminService       service.AdminService
-	quotaService       *service.OpenAIQuotaService
-	rateLimitService   *service.RateLimitService
+	quotaService       openAIQuotaService
+	rateLimitService   openAIAccountStateRecoverer
 }
 
 func oauthPlatformFromPath(c *gin.Context) string {
 	return service.PlatformOpenAI
 }
 
-// NewOpenAIOAuthHandler creates a new OpenAI OAuth handler
+// NewOpenAIOAuthHandler creates a new OpenAI OAuth handler. Nil concrete pointers
+// are left as nil interfaces so the handler's nil checks behave correctly.
 func NewOpenAIOAuthHandler(openaiOAuthService *service.OpenAIOAuthService, adminService service.AdminService, quotaService *service.OpenAIQuotaService, rateLimitService *service.RateLimitService) *OpenAIOAuthHandler {
-	return &OpenAIOAuthHandler{
+	h := &OpenAIOAuthHandler{
 		openaiOAuthService: openaiOAuthService,
 		adminService:       adminService,
-		quotaService:       quotaService,
-		rateLimitService:   rateLimitService,
 	}
+	if quotaService != nil {
+		h.quotaService = quotaService
+	}
+	if rateLimitService != nil {
+		h.rateLimitService = rateLimitService
+	}
+	return h
 }
 
 // OpenAIGenerateAuthURLRequest represents the request for generating OpenAI auth URL
@@ -411,7 +429,7 @@ func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 	}
 
 	resetResponse := openAIQuotaResetResponse{OpenAIQuotaResetResult: *result}
-	postCtx, cancelPost := openAIQuotaResetPostProcessContext()
+	postCtx, cancelPost := openAIQuotaResetPostProcessContext(c.Request.Context())
 	defer cancelPost()
 
 	// Only pass a non-nil recoverer: a typed-nil *RateLimitService inside the
@@ -449,6 +467,8 @@ type openAIQuotaResetResponse struct {
 	WarningCode           string                    `json:"warning_code,omitempty"`
 }
 
-func openAIQuotaResetPostProcessContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), 30*time.Second)
+// openAIQuotaResetPostProcessContext detaches post-reset recovery from the client
+// request: a disconnect must not cancel the work, but the work stays time-boxed.
+func openAIQuotaResetPostProcessContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 8*time.Second)
 }

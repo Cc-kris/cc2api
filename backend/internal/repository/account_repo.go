@@ -64,6 +64,7 @@ var codexQuotaExtraPrefixes = [...]string{
 	"codex_secondary_",
 	"codex_5h_",
 	"codex_7d_",
+	"codex_reset_credit_",
 }
 
 const codexQuotaUpdatedAtKey = "codex_usage_updated_at"
