@@ -1631,6 +1631,68 @@ func TestBuildOpenAIImagesResponsesRequest_StripsInputFidelity(t *testing.T) {
 	require.Equal(t, "edit", gjson.GetBytes(body, "tools.0.action").String())
 }
 
+func TestBuildOpenAIImagesResponsesRequest_RequiresVerbatimUserPrompt(t *testing.T) {
+	prompt := "画一个蓝色马克杯，杯身只写“SkelOT”，保持大小写；白色背景，不要增加其他文字。"
+	parsed := &OpenAIImagesRequest{
+		Endpoint: openAIImagesGenerationsEndpoint,
+		Model:    "gpt-image-2",
+		Prompt:   prompt,
+		N:        1,
+	}
+
+	body, err := buildOpenAIImagesResponsesRequest(parsed, "gpt-image-2")
+	require.NoError(t, err)
+	require.Equal(t, openAIImagesVerbatimPromptInstructions, gjson.GetBytes(body, "instructions").String())
+	require.Equal(t, prompt, gjson.GetBytes(body, "input.0.content.0.text").String())
+}
+
+// TestBuildOpenAIImagesResponsesRequest_PreservesPromptVerbatimWithImageParams
+// pins AC151: the verbatim instruction only ever goes into instructions, the
+// user's prompt is copied into input byte for byte, and image/tool parameters
+// keep flowing unchanged.
+func TestBuildOpenAIImagesResponsesRequest_PreservesPromptVerbatimWithImageParams(t *testing.T) {
+	cases := []struct {
+		name   string
+		prompt string
+	}{
+		{name: "chinese", prompt: "画一只橘猫坐在窗台上，背景是下雨的夜晚。"},
+		{name: "capitalization", prompt: "Paint the word SkElOT across the sign, keep SkElOT exactly as typed."},
+		{name: "quotes", prompt: `Label it "SkelOT" and 'Blue Mug', double and single quotes included.`},
+		{name: "punctuation", prompt: "Draw it now — exactly 1,024 × 768 px; no ellipsis... and keep the emoji 🎨!"},
+		{name: "negative constraints", prompt: "White background only. Do NOT add text, logos, watermarks, shadows, or extra props."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := &OpenAIImagesRequest{
+				Endpoint:       openAIImagesEditsEndpoint,
+				Model:          "gpt-image-2",
+				Prompt:         tc.prompt,
+				N:              2,
+				Size:           "1536x1024",
+				Quality:        "high",
+				OutputFormat:   "webp",
+				InputImageURLs: []string{"https://example.com/source.png"},
+			}
+
+			body, err := buildOpenAIImagesResponsesRequest(parsed, "gpt-image-2")
+			require.NoError(t, err)
+
+			require.Equal(t, openAIImagesVerbatimPromptInstructions, gjson.GetBytes(body, "instructions").String())
+			require.Equal(t, tc.prompt, gjson.GetBytes(body, "input.0.content.0.text").String())
+			require.NotContains(t, gjson.GetBytes(body, "input.0.content.0.text").String(), "image_generation tool")
+
+			require.Equal(t, "edit", gjson.GetBytes(body, "tools.0.action").String())
+			require.Equal(t, "gpt-image-2", gjson.GetBytes(body, "tools.0.model").String())
+			require.Equal(t, "1536x1024", gjson.GetBytes(body, "tools.0.size").String())
+			require.Equal(t, "high", gjson.GetBytes(body, "tools.0.quality").String())
+			require.Equal(t, "webp", gjson.GetBytes(body, "tools.0.output_format").String())
+			require.EqualValues(t, 2, gjson.GetBytes(body, "tools.0.n").Int())
+			require.Equal(t, "https://example.com/source.png", gjson.GetBytes(body, "input.0.content.1.image_url").String())
+		})
+	}
+}
+
 func TestCollectOpenAIImagesFromResponsesBody_FallsBackToOutputItemDone(t *testing.T) {
 	body := []byte(
 		"data: {\"type\":\"response.created\",\"response\":{\"created_at\":1710000004}}\n\n" +
