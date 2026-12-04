@@ -3431,7 +3431,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	if !imageGenerationAllowed && (IsImageGenerationPermissionIntentMap(openAIResponsesEndpoint, reqModel, reqBody) || IsImageGenerationPermissionIntent(openAIResponsesEndpoint, billingModel, body) || IsImageGenerationPermissionIntent(openAIResponsesEndpoint, upstreamModel, body)) {
+	if !imageGenerationAllowed && IsOpenAIImageGenerationPermissionDenied(openAIResponsesEndpoint, body, reqModel, billingModel, upstreamModel) {
 		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{

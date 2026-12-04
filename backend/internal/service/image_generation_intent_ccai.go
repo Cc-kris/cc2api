@@ -771,6 +771,21 @@ func IsImageGenerationPermissionIntent(endpoint string, requestedModel string, b
 	return openAIJSONToolChoiceSelectsImageGeneration(gjson.GetBytes(body, "tool_choice"))
 }
 
+// IsOpenAIImageGenerationPermissionDenied re-evaluates the image permission
+// gate against every model name the request has resolved to: the requested
+// model, the account/channel mapped model and the final upstream-normalized
+// model. Account and channel aliases that only become image-capable after
+// mapping must not slip past a disabled group, and the raw body is still
+// inspected for explicit tools/tool_choice declarations.
+func IsOpenAIImageGenerationPermissionDenied(endpoint string, body []byte, mappedModels ...string) bool {
+	for _, model := range mappedModels {
+		if IsImageGenerationPermissionIntent(endpoint, model, nil) {
+			return true
+		}
+	}
+	return IsImageGenerationPermissionIntent(endpoint, "", body)
+}
+
 // IsImageGenerationPermissionIntentForPlatform keeps Codex capability catalogs
 // passive on OpenAI-compatible groups while treating Grok's native
 // image_generation declaration as an explicit image request.
