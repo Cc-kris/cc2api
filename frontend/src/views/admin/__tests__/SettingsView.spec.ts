@@ -124,6 +124,12 @@ vi.mock("@/utils/apiError", () => ({
 vi.mock("vue-i18n", async () => {
   const actual = await vi.importActual<typeof import("vue-i18n")>("vue-i18n");
   const translations: Record<string, string> = {
+    "admin.settings.openaiFastPolicy.summaryTarget": "目标模型 → {action}；其他模型 → {fallback}",
+    "admin.settings.openaiFastPolicy.summaryAllModels": "全部模型 → {action}",
+    "admin.settings.openaiFastPolicy.summaryNoFallback": "无回退",
+    "admin.settings.openaiFastPolicy.actionFilter": "过滤",
+    "admin.settings.openaiFastPolicy.actionPass": "透传",
+    "admin.settings.openaiFastPolicy.actionBlock": "拦截",
     "admin.settings.wechatConnect.title": "微信登录",
     "admin.settings.wechatConnect.description": "用于微信开放平台或公众号/小程序的第三方登录配置。",
     "admin.settings.wechatConnect.enabledLabel": "启用微信登录",
@@ -1801,5 +1807,41 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(summary.attributes("aria-labelledby")).toBe("openai-fast-rule-title-0");
     expect(summary.attributes("role")).toBe("region");
     expect(summary.text().length).toBeGreaterThan(0);
+  });
+
+  it("summarizes a target rule with its fallback and a blank-target rule as all models", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_fast_policy_settings: {
+        rules: [
+          {
+            service_tier: "all",
+            action: "filter",
+            scope: "all",
+            model_whitelist: ["gpt-5.6-sol"],
+            fallback_action: "pass",
+          },
+          {
+            service_tier: "all",
+            action: "block",
+            scope: "all",
+            model_whitelist: ["   "],
+          },
+        ],
+      },
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const targetSummary = wrapper.find("#openai-fast-rule-summary-0").text();
+    expect(targetSummary).toContain("目标模型");
+    expect(targetSummary).toContain("过滤");
+    expect(targetSummary).toContain("其他模型");
+    expect(targetSummary).toContain("透传");
+
+    const blankSummary = wrapper.find("#openai-fast-rule-summary-1").text();
+    expect(blankSummary).toContain("全部模型");
+    expect(blankSummary).not.toContain("其他模型");
   });
 });
