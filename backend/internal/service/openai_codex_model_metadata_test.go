@@ -93,6 +93,132 @@ func TestBuildCodexModelsManifestForGroupUsesNoneForExplicitNonReasoningMetadata
 	require.Equal(t, []string{"none"}, effortsFromManifestModel(t, models[0]))
 }
 
+// Scenario: only routes fully served by the Chat Completions bridge advertise
+// search, so native Responses routes never get an inferred capability.
+func TestBuildCodexModelsManifestForGroupAdvertisesSearchOnlyForChatBridgeRoutes(t *testing.T) {
+	t.Parallel()
+
+	newAccount := func(id int64, nativeResponses bool) Account {
+		return Account{
+			ID: id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"base_url":      "https://provider.example/v1",
+				"model_mapping": map[string]any{"company-coding-model": "company-coding-model"},
+			},
+			Extra: map[string]any{"openai_responses_supported": nativeResponses},
+		}
+	}
+
+	for _, tc := range []struct {
+		name                     string
+		platform                 string
+		accounts                 []Account
+		routes                   []CompositeModelRoute
+		compositeRoutesAvailable bool
+		want                     bool
+	}{
+		{name: "chat bridge", platform: PlatformOpenAI, accounts: []Account{newAccount(80, false)}, want: true},
+		{name: "native responses", platform: PlatformOpenAI, accounts: []Account{newAccount(81, true)}, want: false},
+		{name: "mixed routes", platform: PlatformOpenAI, accounts: []Account{newAccount(82, false), newAccount(83, true)}, want: false},
+		{
+			name:                     "composite resolves to bridge account",
+			platform:                 PlatformComposite,
+			accounts:                 []Account{newAccount(84, false)},
+			routes:                   []CompositeModelRoute{{PublicModel: "company-coding-model", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformOpenAI, Endpoint: CompositeRouteEndpointResponses}},
+			compositeRoutesAvailable: true,
+			want:                     true,
+		},
+		{
+			name:                     "composite resolution fails",
+			platform:                 PlatformComposite,
+			compositeRoutesAvailable: true,
+			want:                     false,
+		},
+		{
+			name:     "non-openai platform",
+			platform: PlatformAnthropic,
+			accounts: []Account{{ID: 85, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"model_mapping": map[string]any{"company-coding-model": "company-coding-model"}}}},
+			want: false,
+		},
+		{
+			name: "no candidate accounts",
+			platform: PlatformOpenAI,
+			accounts: []Account{{ID: 86, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"model_mapping": map[string]any{"company-coding-model": "company-coding-model"}}}},
+			want: false,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body, err := buildCodexModelsManifestForAccounts(
+				tc.platform, []string{"company-coding-model"}, tc.accounts, tc.routes, tc.compositeRoutesAvailable,
+			)
+			require.NoError(t, err)
+			models := decodeCodexManifestModels(t, body)
+			require.Len(t, models, 1)
+			require.Equal(t, tc.want, models[0]["supports_search_tool"])
+		})
+	}
+}
+
+// Scenario: API key manifest completion only fills a missing search flag; an
+// upstream explicit value always wins, and non-bridge accounts stay false.
+func TestCompleteAPIKeyCodexManifestSearchCapabilityPreservesUpstreamAndFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	nativeAccount := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"base_url": "https://provider.example/v1",
+		},
+		Extra: map[string]any{"openai_responses_supported": true},
+	}
+	body, err := completeAPIKeyCodexModelsManifestMetadata([]byte(`{"models":[
+		{"slug":"explicit","supports_search_tool":true},
+		{"slug":"missing"}
+	]}`), true, nativeAccount)
+	require.NoError(t, err)
+	models := decodeCodexManifestModels(t, body)
+	require.Equal(t, true, models[0]["supports_search_tool"])
+	require.Equal(t, false, models[1]["supports_search_tool"])
+
+	chatAccount := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"base_url": "https://provider.example/v1",
+		},
+		Extra: map[string]any{"openai_responses_supported": false},
+	}
+	body, err = completeAPIKeyCodexModelsManifestMetadata(
+		[]byte(`{"models":[
+			{"slug":"explicit-disabled","supports_search_tool":false},
+			{"slug":"generated"}
+		]}`), true, chatAccount,
+	)
+	require.NoError(t, err)
+	models = decodeCodexManifestModels(t, body)
+	require.Equal(t, false, models[0]["supports_search_tool"])
+	require.Equal(t, true, models[1]["supports_search_tool"])
+
+	oauthAccount := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"base_url": "https://provider.example/v1",
+		},
+	}
+	body, err = completeAPIKeyCodexModelsManifestMetadata(
+		[]byte(`{"models":[{"slug":"gpt-5.5"}]}`), true, oauthAccount,
+	)
+	require.NoError(t, err)
+	models = decodeCodexManifestModels(t, body)
+	require.Equal(t, false, models[0]["supports_search_tool"])
+}
+
 // Scenario: multiple schedulable accounts advertise only their shared capabilities.
 func TestBuildCodexModelsManifestForGroupIntersectsSyncedAccountMetadata(t *testing.T) {
 	t.Parallel()
