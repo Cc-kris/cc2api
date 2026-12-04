@@ -257,6 +257,118 @@ func TestFetchUpstreamSupportedModelsParsesOpenAIResponse(t *testing.T) {
 	require.Equal(t, "Bearer openai-key", upstream.lastReq.Header.Get("Authorization"))
 }
 
+func capabilitySyncOpenAIAccount(id int64) *Account {
+	return &Account{
+		ID:       id,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "openai-key",
+			"base_url": "https://provider.example/v1",
+		},
+	}
+}
+
+func capabilitySyncUpstream(status int, body string) *httpUpstreamRecorder {
+	return &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}}
+}
+
+// AC93: a transport/5xx failure is not evidence of removal; previously synced
+// capability metadata must survive the attempt.
+func TestSyncUpstreamModelCatalogTransientFailureRetainsMetadata(t *testing.T) {
+	account := capabilitySyncOpenAIAccount(91)
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"old-model": {ID: "old-model", ContextWindow: 128000},
+	}})
+	upstream := capabilitySyncUpstream(http.StatusBadGateway, `{"error":"boom"}`)
+	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.Error(t, err)
+	require.NotNil(t, catalog)
+	require.Contains(t, catalog.Metadata, "old-model")
+	require.Equal(t, int64(128000), catalog.Metadata["old-model"].ContextWindow)
+	require.Contains(t, account.GetUpstreamModelMetadataSnapshot().Models, "old-model", "a transient failure must not delete capabilities")
+}
+
+// AC93: a successful listing that no longer contains a model (and that the
+// account does not map) drops that model's metadata.
+func TestSyncUpstreamModelCatalogExplicitRemovalDropsMetadata(t *testing.T) {
+	account := capabilitySyncOpenAIAccount(92)
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"kept-model":    {ID: "kept-model", ContextWindow: 200000},
+		"removed-model": {ID: "removed-model", ContextWindow: 64000},
+	}})
+	upstream := capabilitySyncUpstream(http.StatusOK, `{"data":[{"id":"kept-model"}]}`)
+	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kept-model"}, catalog.Models)
+	require.Contains(t, catalog.Metadata, "kept-model")
+	require.Equal(t, int64(200000), catalog.Metadata["kept-model"].ContextWindow)
+	require.NotContains(t, catalog.Metadata, "removed-model")
+}
+
+// AC93: models newly advertised by a successful listing are added, together
+// with the capability fields the listing exposes.
+func TestSyncUpstreamModelCatalogAddsNewModels(t *testing.T) {
+	account := capabilitySyncOpenAIAccount(93)
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"known-model": {ID: "known-model", ContextWindow: 128000},
+	}})
+	upstream := capabilitySyncUpstream(http.StatusOK, `{"data":[
+		{"id":"known-model"},
+		{"id":"new-model","display_name":"New Model","context_window":200000,"max_output_tokens":8192,
+		 "reasoning":true,"supported_reasoning_levels":["low","high"],"input_modalities":["text","image"]}
+	]}`)
+	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"known-model", "new-model"}, catalog.Models)
+	require.Contains(t, catalog.Metadata, "known-model")
+	require.Equal(t, int64(128000), catalog.Metadata["known-model"].ContextWindow)
+
+	newModel := catalog.Metadata["new-model"]
+	require.Equal(t, "New Model", newModel.DisplayName)
+	require.Equal(t, int64(200000), newModel.ContextWindow)
+	require.Equal(t, int64(8192), newModel.MaxOutputTokens)
+	require.NotNil(t, newModel.Reasoning)
+	require.True(t, *newModel.Reasoning)
+	require.Equal(t, []string{"low", "high"}, newModel.SupportedReasoningLevels)
+	require.Equal(t, []string{"text", "image"}, newModel.InputModalities)
+}
+
+// AC93: an endpoint that does not support model listing (404/405) falls back to
+// configured model IDs while retaining previously known metadata.
+func TestSyncUpstreamModelCatalogConfiguredFallbackRetainsMetadata(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		status := status
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			account := capabilitySyncOpenAIAccount(94)
+			account.Credentials["model_mapping"] = map[string]any{"public-model": "configured-model"}
+			account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+				"old-live-model": {ID: "old-live-model", ContextWindow: 256000},
+			}})
+			upstream := capabilitySyncUpstream(status, `{"error":"unsupported"}`)
+			svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+			catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, []string{"configured-model"}, catalog.Models)
+			require.Equal(t, "configured_fallback", catalog.DiscoverySource)
+			require.Len(t, catalog.Warnings, 1)
+			require.Equal(t, upstreamModelCatalogConfiguredFallbackCode, catalog.Warnings[0].Code)
+			require.Contains(t, catalog.Metadata, "old-live-model", "an unavailable model-list endpoint is not evidence of removal")
+		})
+	}
+}
+
 func TestFetchUpstreamSupportedModelsDoesNotExposeUpstreamBody(t *testing.T) {
 	t.Parallel()
 

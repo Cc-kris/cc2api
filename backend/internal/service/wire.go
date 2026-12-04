@@ -633,9 +633,11 @@ func ProvideAccountTestService(
 	cfg *config.Config,
 	tlsFPProfileService *TLSFingerprintProfileService,
 	settingService *SettingService,
+	openaiGatewayService *OpenAIGatewayService,
 ) *AccountTestService {
 	svc := NewAccountTestService(accountRepo, geminiTokenProvider, claudeTokenProvider, grokTokenProvider, antigravityGatewayService, httpUpstream, cfg, tlsFPProfileService)
 	svc.SetSettingService(settingService)
+	svc.SetOpenAIGatewayService(openaiGatewayService)
 	return svc
 }
 
