@@ -114,15 +114,17 @@ func (s *FailoverState) HandleFailoverError(
 	}
 
 	// 同账号重试：对 RetryableOnSameAccount 的临时性错误，先在同一账号上重试
-	if failoverErr.RetryableOnSameAccount && s.SameAccountRetryCount[accountID] < retryLimit {
+	if failoverErr.RetryableOnSameAccount && s.SameAccountRetryCount[accountID] < retryLimit && sameAccountRetryWindowOpen(failoverErr) {
 		s.SameAccountRetryCount[accountID]++
+		delay := sameAccountRetryDelayFor(failoverErr)
 		logger.FromContext(ctx).Warn("gateway.failover_same_account_retry",
 			zap.Int64("account_id", accountID),
 			zap.Int("upstream_status", failoverErr.StatusCode),
 			zap.Int("same_account_retry_count", s.SameAccountRetryCount[accountID]),
 			zap.Int("same_account_retry_max", retryLimit),
+			zap.Duration("retry_delay", delay),
 		)
-		if !sleepWithContext(ctx, sameAccountRetryDelay) {
+		if !sleepWithContext(ctx, delay) {
 			return FailoverCanceled
 		}
 		return FailoverContinue
@@ -243,7 +245,7 @@ func (s *FailoverState) willRetrySameAccount(accountID int64, failoverErr *servi
 	}
 	retryCount := s.SameAccountRetryCount[accountID]
 	if failoverErr.RetryableOnSameAccount {
-		return retryCount < failoverSameAccountPoolLimit(failoverErr, accounts...)
+		return retryCount < failoverSameAccountPoolLimit(failoverErr, accounts...) && sameAccountRetryWindowOpen(failoverErr)
 	}
 	if s.anyErrorCfg != nil && !isPoolHTTPStatusFailure(firstFailoverAccount(accounts), failoverErr) {
 		return retryCount < anyErrorSameAccountRetryLimitEnabled(s.anyErrorCfg, failoverErr)
@@ -261,6 +263,35 @@ func needForceCacheBilling(hasBoundSession bool, failoverErr *service.UpstreamFa
 // failoverClientGone stops account switching once the downstream request is gone.
 func failoverClientGone(c *gin.Context) bool {
 	return c != nil && c.Request != nil && c.Request.Context().Err() != nil
+}
+
+// sameAccountRetryWindowOpen reports whether the gateway's per-attempt deadline
+// (when set) still permits another same-account retry.
+func sameAccountRetryWindowOpen(failoverErr *service.UpstreamFailoverError) bool {
+	if failoverErr == nil || failoverErr.SameAccountRetryDeadline.IsZero() {
+		return true
+	}
+	return time.Now().Before(failoverErr.SameAccountRetryDeadline)
+}
+
+// sameAccountRetryDelayFor returns the wait before the next same-account retry,
+// honoring the per-attempt delay carried by the failover error and never
+// sleeping past its deadline.
+func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError) time.Duration {
+	delay := sameAccountRetryDelay
+	if failoverErr == nil || failoverErr.SameAccountRetryDelay <= 0 {
+		return delay
+	}
+	delay = failoverErr.SameAccountRetryDelay
+	if !failoverErr.SameAccountRetryDeadline.IsZero() {
+		if remaining := time.Until(failoverErr.SameAccountRetryDeadline); remaining < delay {
+			delay = remaining
+		}
+	}
+	if delay < 0 {
+		return 0
+	}
+	return delay
 }
 
 // sleepWithContext 等待指定时长，返回 false 表示 context 已取消。

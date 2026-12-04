@@ -169,6 +169,12 @@ const (
 // 自定义错误码开启时覆盖后续所有逻辑（包括临时不可调度）。
 func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) ErrorPolicyResult {
 	ctx = upstreamErrorModelContext(ctx, requestedModel)
+	// 529 is governed by the global overload cooldown. Match before
+	// pool-mode/custom-code filters so every caller reaches HandleUpstreamError,
+	// except the V04.3 OpenAI passthrough contract (failover only, no cooldown).
+	if statusCode == 529 && !isOpenAIPassthrough529(account) {
+		return ErrorPolicyMatched
+	}
 	if account.IsCustomErrorCodesEnabled() {
 		if account.ShouldHandleErrorCode(statusCode) {
 			return ErrorPolicyMatched
@@ -199,7 +205,19 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	if s.HandleOpenAITeamWorkspaceDeactivation(ctx, account, statusCode, headers, responseBody) {
 		return true
 	}
-	if account.Platform == PlatformOpenAI && (isOpenAIUpstreamCapacityShedEvent(responseBody) || statusCode == 529) {
+	// The configured 529 cooldown is a global overload policy. Apply it before
+	// pool-mode and custom-code gates so local retry policies cannot leave an
+	// overloaded account eligible for new requests. OpenAI passthrough keeps its
+	// V04.3 contract: failover only, no local cooldown.
+	if statusCode == 529 {
+		if !isOpenAIPassthrough529(account) {
+			s.handle529(ctx, account)
+		}
+		return false
+	}
+	// Request-scoped capacity shed ("server is overloaded") is not an
+	// account-level fault: never park the whole account for it.
+	if account.Platform == PlatformOpenAI && isOpenAIUpstreamCapacityShedEvent(responseBody) {
 		return false
 	}
 	customErrorCodesEnabled := account.IsCustomErrorCodesEnabled()
@@ -392,7 +410,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		s.handle429(ctx, account, headers, responseBody)
 		shouldDisable = false
 	case 529:
-		s.handle529(ctx, account)
+		// Handled before the pool/custom-code policy gates above.
 		shouldDisable = false
 	default:
 		// 自定义错误码启用时：在列表中的错误码都应该停止调度
@@ -1111,6 +1129,16 @@ func (s *RateLimitService) handleCustomErrorCode(ctx context.Context, account *A
 // handle429 处理429限流错误
 // 解析响应头获取重置时间，标记账号为限流状态
 func (s *RateLimitService) handle429(ctx context.Context, account *Account, headers http.Header, responseBody []byte) {
+	// OpenAI OAuth stays on the same account for the gateway's bounded retry
+	// window. Persisting a rate-limit reset on the first 429 would make the next
+	// retry ineligible and silently turn same-account recovery into a switch.
+	if account != nil && isOpenAIOAuthAccount(account) && s.runtimeBlocker != nil {
+		if checker, ok := s.runtimeBlocker.(interface {
+			ShouldRetryOpenAIOAuth429(*Account, http.Header, []byte) bool
+		}); ok && checker.ShouldRetryOpenAIOAuth429(account, headers, responseBody) {
+			return
+		}
+	}
 	// Spark 影子：限流/熔断状态 100% 由 QueryUsage(/wham/usage body 的 codex_bengalfox)驱动。
 	// /responses 的 429 携带的 x-codex-*/usage_limit_reached 是 global codex 道(plan/spec §8),
 	// 套到影子会把 spark 误耦合到 global 窗口——即便 spark 仍有配额也会被冷却到 global reset,
@@ -1320,6 +1348,26 @@ func calculateOpenAI429ResetTime(headers http.Header) *time.Time {
 
 func (s *RateLimitService) calculateOpenAI429ResetTime(headers http.Header) *time.Time {
 	return calculateOpenAI429ResetTime(headers)
+}
+
+// parseRetryAfterResetTime parses a standard Retry-After header (delta seconds
+// or HTTP date) into an absolute reset time.
+func parseRetryAfterResetTime(headers http.Header, now time.Time) *time.Time {
+	if headers == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(headers.Get("Retry-After"))
+	if raw == "" {
+		return nil
+	}
+	if seconds, err := strconv.ParseFloat(raw, 64); err == nil {
+		resetAt := now.Add(time.Duration(seconds * float64(time.Second)))
+		return &resetAt
+	}
+	if parsed, err := http.ParseTime(raw); err == nil {
+		return &parsed
+	}
+	return nil
 }
 
 const anthropicFableWindowReason = "anthropic_7d_oi_window_exhausted"
@@ -1743,6 +1791,12 @@ func persistOpenAI429PlanType(ctx context.Context, repo AccountRepository, accou
 
 // handle529 处理529过载错误
 // 根据配置决定是否暂停账号调度及冷却时长
+// isOpenAIPassthrough529 keeps the V04.3 OpenAI passthrough contract: a 529 is
+// surfaced as a failover error without applying a local overload cooldown.
+func isOpenAIPassthrough529(account *Account) bool {
+	return account != nil && account.Platform == PlatformOpenAI && account.IsOpenAIPassthroughEnabled()
+}
+
 func (s *RateLimitService) handle529(ctx context.Context, account *Account) {
 	var settings *OverloadCooldownSettings
 	if s.settingService != nil {

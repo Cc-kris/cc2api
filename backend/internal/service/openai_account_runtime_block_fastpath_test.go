@@ -22,8 +22,17 @@ func TestOpenAI429FastPath_MarksOAuthAccountCoolingDown(t *testing.T) {
 
 	require.False(t, shouldDisable)
 	require.False(t, apiKeyShouldDisable)
-	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	// AC105: an ordinary OpenAI OAuth 429 opens the bounded same-account retry
+	// window instead of immediately parking the account; API key keeps the old
+	// no-block behavior.
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.True(t, svc.shouldRetryOpenAIOAuth429OnSameAccount(account, http.StatusTooManyRequests, false))
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(apiKeyAccount))
+
+	// Once the retry window expires, the next 429 parks the account as before.
+	svc.openaiOAuth429RetryStartedAt.Store(account.ID, time.Now().Add(-openAIOAuth429RetryWindow-time.Second))
+	_ = svc.handleOpenAIAccountUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{}, nil)
+	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 }
 
 func TestOpenAIRuntimeBlock_AppliesToOpenAIAPIKeyWhenRateLimitServiceStopsScheduling(t *testing.T) {
@@ -207,6 +216,8 @@ func TestOpenAIWSErrorEvent_SparkQuotaUsesHandshakeQuotaHeaders(t *testing.T) {
 	headers.Set("x-codex-primary-window-minutes", "10080")
 	payload := []byte(`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
 
+	// AC105：同号重试窗口内不落持久限流；过期窗口以验证 spark 持久化路径仍保留握手头。
+	svc.openaiOAuth429RetryStartedAt.Store(account.ID, time.Now().Add(-openAIOAuth429RetryWindow-time.Second))
 	svc.persistOpenAIWSRateLimitSignal(context.Background(), account, headers, payload, "rate_limit_exceeded", "rate_limit_error", "quota exhausted", "gpt-5.3-codex-spark")
 
 	// Spark OAuth 保留握手 quota 头，沿用现有账号级 quota 重置时间。
@@ -226,6 +237,9 @@ func TestOpenAIWSDialHTTP429KeepsHandshakeQuotaHeaders(t *testing.T) {
 	headers.Set("x-codex-primary-reset-after-seconds", "604800")
 	headers.Set("x-codex-primary-window-minutes", "10080")
 
+	// AC105：普通 OAuth 429 的同号重试窗口内不落持久限流；耗尽后再按现有
+	// 账号级 quota 重置时间持久化。先过期窗口以验证持久化路径仍保留握手响应头。
+	svc.openaiOAuth429RetryStartedAt.Store(account.ID, time.Now().Add(-openAIOAuth429RetryWindow-time.Second))
 	// 实际拨号 HTTP 429 没有语义错误体（nil responseBody），必须保留握手响应头。
 	svc.persistOpenAIWSRateLimitSignal(context.Background(), account, headers, nil, "rate_limit_exceeded", "rate_limit_error", "rate limit exceeded", "gpt-5.3-codex")
 

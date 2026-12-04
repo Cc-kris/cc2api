@@ -296,3 +296,52 @@ func TestOverloadCooldownSettings_JSONRoundTrip(t *testing.T) {
 	require.True(t, hasEnabled, "JSON must use 'enabled'")
 	require.True(t, hasCooldown, "JSON must use 'cooldown_minutes'")
 }
+
+func TestHandleUpstreamError_529BypassesPoolAndCustomCodeGates(t *testing.T) {
+	tests := []struct {
+		name        string
+		credentials map[string]any
+	}{
+		{
+			name:        "pool mode",
+			credentials: map[string]any{"pool_mode": true},
+		},
+		{
+			name: "custom code filter excludes 529",
+			credentials: map[string]any{
+				"custom_error_codes_enabled": true,
+				"custom_error_codes":         []any{float64(429)},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &overloadAccountRepoStub{}
+			svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+			account := &Account{
+				ID:          101,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Credentials: tt.credentials,
+			}
+
+			shouldDisable := svc.HandleUpstreamError(context.Background(), account, 529, nil, []byte(`{"error":{"message":"overloaded"}}`))
+
+			require.False(t, shouldDisable)
+			require.Equal(t, 1, repo.overloadCalls)
+			require.Equal(t, account.ID, repo.lastOverloadID)
+		})
+	}
+}
+
+func TestHandleUpstreamError_RequestScopedCapacityDoesNotBanAccount(t *testing.T) {
+	repo := &overloadAccountRepoStub{}
+	svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	account := &Account{ID: 102, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+
+	shouldDisable := svc.HandleUpstreamError(context.Background(), account, 503, nil, []byte(`{"error":{"code":"server_is_overloaded","message":"Our servers are overloaded"}}`))
+
+	require.False(t, shouldDisable)
+	require.Zero(t, repo.overloadCalls)
+}
