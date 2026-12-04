@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -29,14 +30,35 @@ func readRequestBodyWithDiagnostics(c *gin.Context) ([]byte, error) {
 		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
 		return body, err
 	}
-	body, err = httputil.NormalizeLenientJSONRequestBody(body, middleware.GatewayRequestBodyLimit(c))
-	if err != nil {
-		setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
-		return nil, err
+	// 仅对 JSON 请求体做宽容规范化；multipart/form-data 等二进制请求体必须原样保留。
+	// 否则文件数据里的引号会打开 JSON 字符串状态，把结尾 boundary 前的 CRLF
+	// 转义成 \u000d\u000a，multipart 解析报 "read multipart field image: unexpected EOF"。
+	if requestHasJSONContentType(c.Request) {
+		body, err = httputil.NormalizeLenientJSONRequestBody(body, middleware.GatewayRequestBodyLimit(c))
+		if err != nil {
+			setOpsRequestBodyDiagnostics(c, err, time.Since(startedAt))
+			return nil, err
+		}
 	}
 	// V03-R11 审计：在任何改写之前记下客户端请求的推理强度（只读）。
 	service.CaptureRequestedReasoningEffort(c, body)
 	return body, err
+}
+
+func requestHasJSONContentType(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	ct := req.Header.Get("Content-Type")
+	if strings.TrimSpace(ct) == "" {
+		// 未声明 Content-Type 时保持旧行为（做规范化），兼容省略头部的 JSON 客户端。
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
 }
 
 func requestBodyReadClientMessage(err error) string {
