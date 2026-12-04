@@ -963,6 +963,10 @@ export interface Account {
       last_result_at?: string
       error_code?: string
     }
+    codex_reset_credit_snapshot?: {
+      available_count?: number
+      credits?: { expires_at?: string }[]
+    }
   } & Record<string, unknown>)
   proxy_id: number | null
   concurrency: number

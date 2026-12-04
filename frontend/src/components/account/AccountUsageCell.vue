@@ -146,7 +146,7 @@
           active-sampling refresh button is rendered via the pre-actions slot so
           the user sees a single row of related buttons.
         -->
-        <OpenAIQuotaResetCell :account="account" @account-updated="emit('account-updated', $event)">
+        <OpenAIQuotaResetCell :account="account" @account-updated="handleQuotaResetAccountUpdated">
           <template #pre-actions>
             <button
               type="button"
@@ -192,7 +192,7 @@
         <OpenAIQuotaResetCell
           :account="account"
           class="mt-1"
-          @account-updated="emit('account-updated', $event)"
+          @account-updated="handleQuotaResetAccountUpdated"
         />
       </div>
     </template>
@@ -647,6 +647,17 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{ 'account-updated': [account: Account] }>()
+
+// A reset-credit response already carries the fresh account. Its updated_at
+// change would otherwise trigger a second usage fetch, so the watcher skips
+// the auto-load for this window.
+const SUPPRESS_USAGE_REFRESH_WINDOW_MS = 5000
+let suppressOpenAIUsageRefreshUntil = 0
+
+const handleQuotaResetAccountUpdated = (account: Account) => {
+  suppressOpenAIUsageRefreshUntil = Date.now() + SUPPRESS_USAGE_REFRESH_WINDOW_MS
+  emit('account-updated', account)
+}
 
 const { t } = useI18n()
 let unmounted = false
@@ -1420,6 +1431,8 @@ watch([usageIdentity, usageRefreshKey, () => props.desktopBatch, () => props.man
         ? previousBatch.read(props.account).data : null
       hasEnteredViewport.value = false
       attachVisibilityObserver()
+    } else if (Date.now() < suppressOpenAIUsageRefreshUntil) {
+      return
     }
     requestAutoLoad()
   }
