@@ -517,6 +517,14 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		return nil
 	}
 	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
+	if modelLower == "gpt-image-2.6-flare" || modelLower == "gpt-image-2.6-sunburst" {
+		p := openAIGPTImage25FallbackPricing
+		return &ModelPricing{
+			InputPricePerToken: p.InputCostPerToken, CacheReadPricePerToken: p.CacheReadInputTokenCost,
+			ImageInputPricePerToken:  p.InputCostPerImageToken,
+			ImageOutputPricePerToken: p.OutputCostPerImageToken,
+		}
+	}
 
 	// 按模型系列匹配
 	if isClaudeFable51Model(modelLower) {
@@ -644,6 +652,7 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 				LongContextCacheReadMultiplier: litellmPricing.LongContextCacheReadCostMultiplier,
 				LongContextThresholdInclusive:  litellmPricing.LongContextThresholdInclusive,
 				FastCostMultiplier:             litellmPricing.FastCostMultiplier,
+				ImageInputPricePerToken:        litellmPricing.InputCostPerImageToken,
 				ImageOutputPricePerToken:       litellmPricing.OutputCostPerImageToken,
 			}), nil
 		}

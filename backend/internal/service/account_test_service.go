@@ -1724,12 +1724,12 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: modelID})
 
+	// GPT Image models return base64 images by default and reject response_format.
 	payload := map[string]any{
-		"model":           modelID,
-		"prompt":          prompt,
-		"n":               1,
-		"response_format": "b64_json",
-		"output_format":   "png",
+		"model":         modelID,
+		"prompt":        prompt,
+		"n":             1,
+		"output_format": "png",
 	}
 	if size := account.OpenAIImageTestSize(); size != "" {
 		payload["size"] = size

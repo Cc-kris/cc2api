@@ -16,6 +16,15 @@ describe('useModelWhitelist', () => {
     expect(models).toContain('codex-auto-review')
   })
 
+  it('openai 模型列表包含 GPT Image 2.5 / 2.6', () => {
+    const models = getModelsByPlatform('openai')
+
+    expect(models).toContain('gpt-image-2.5-flare')
+    expect(models).toContain('gpt-image-2.5-sunburst')
+    expect(models).toContain('gpt-image-2.6-flare')
+    expect(models).toContain('gpt-image-2.6-sunburst')
+  })
+
   it('openai 模型列表不再暴露已下线的 ChatGPT 登录 Codex 模型', () => {
     const models = getModelsByPlatform('openai')
 
