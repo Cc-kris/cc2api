@@ -332,6 +332,72 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.structured_output_mode).toBe('force_non_strict')
   })
 
+  it('disables text generation protocol when only embeddings requests are accepted', async () => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = ['embeddings']
+    account.extra = {
+      openai_responses_mode: 'force_responses',
+      openai_responses_supported: true
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+
+    const responsesModeSelect = wrapper.get<HTMLSelectElement>(
+      '[data-testid="openai-responses-mode-select"]'
+    )
+
+    expect(responsesModeSelect.element.disabled).toBe(true)
+    expect(wrapper.find('[data-testid="openai-responses-mode-not-applicable"]').exists()).toBe(true)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual([
+      'embeddings'
+    ])
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_responses_mode')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_responses_supported).toBe(true)
+  })
+
+  it('labels the text endpoint capability from mode and probe result', async () => {
+    const textCapabilityLabel = (wrapper: ReturnType<typeof mountModal>) => {
+      const checkbox = wrapper.get('[data-testid="openai-endpoint-capability-chat_completions"]')
+      return checkbox.element.closest('label')?.querySelector('span')?.textContent?.trim()
+    }
+
+    const mountWith = (extra: Record<string, unknown>) => {
+      const account = buildAccount()
+      account.extra = extra
+      updateAccountMock.mockReset()
+      checkMixedChannelRiskMock.mockReset()
+      checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+      updateAccountMock.mockResolvedValue(account)
+      return mountModal(account)
+    }
+
+    expect(
+      textCapabilityLabel(
+        mountWith({ openai_responses_mode: 'force_responses', openai_responses_supported: true })
+      )
+    ).toBe('admin.accounts.openai.capabilityResponses')
+    expect(
+      textCapabilityLabel(
+        mountWith({ openai_responses_mode: 'force_chat_completions', openai_responses_supported: false })
+      )
+    ).toBe('admin.accounts.openai.capabilityChatCompletions')
+    expect(
+      textCapabilityLabel(mountWith({ openai_responses_supported: true }))
+    ).toBe('admin.accounts.openai.capabilityResponsesAuto')
+    expect(
+      textCapabilityLabel(mountWith({ openai_responses_supported: false }))
+    ).toBe('admin.accounts.openai.capabilityChatCompletionsAuto')
+    expect(textCapabilityLabel(mountWith({}))).toBe('admin.accounts.openai.capabilityTextAuto')
+  })
+
   it('submits Codex image tool force-inject mode as bridge override', async () => {
     const account = buildAccount()
     account.extra = {
