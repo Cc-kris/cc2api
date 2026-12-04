@@ -8660,7 +8660,11 @@ type OpenAIRecordUsageInput struct {
 	// 且 Result.WebSearchCalls 必须与报价次数一致。
 	AlphaSearchQuote *AlphaSearchQuote
 	// CyberBlocked 为 true 时把该用量行标记为 cyber（request_type=cyber），计费逻辑不变。
-	CyberBlocked          bool
+	CyberBlocked bool
+	// NativeCompactionV2 is an orthogonal semantic flag captured by the Responses
+	// handler from stream=true + compaction_trigger. It never stores the request
+	// payload and does not replace the transport request type.
+	NativeCompactionV2    bool
 	grokVideoSettlementID string // minted only from a verified durable task
 	ChannelUsageFields
 }
@@ -8907,6 +8911,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.RequestType = RequestTypeCyberBlocked
 	}
 	usageLog.OpenAIWSMode = result.OpenAIWSMode
+	usageLog.NativeCompactionV2 = input.NativeCompactionV2
 	usageLog.DurationMs = &durationMs
 	usageLog.FirstTokenMs = result.FirstTokenMs
 	usageLog.CreatedAt = time.Now()

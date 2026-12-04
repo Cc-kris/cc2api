@@ -35,6 +35,7 @@ func (s *dailyUsageRepoStub) GetUsageTrendWithFilters(
 	model string,
 	requestType *int16,
 	stream *bool,
+	nativeCompactionV2 *bool,
 	billingType *int8,
 ) ([]usagestats.TrendDataPoint, error) {
 	s.called = true

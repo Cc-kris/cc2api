@@ -189,10 +189,14 @@ type UsageLog struct {
 	RequestType  RequestType
 	Stream       bool
 	OpenAIWSMode bool
-	DurationMs   *int
-	FirstTokenMs *int
-	UserAgent    *string
-	IPAddress    *string
+	// NativeCompactionV2 marks requests positively identified as native OpenAI
+	// remote compaction v2 at runtime. It is orthogonal to RequestType/Stream
+	// and never participates in billing calculations.
+	NativeCompactionV2 bool
+	DurationMs         *int
+	FirstTokenMs       *int
+	UserAgent          *string
+	IPAddress          *string
 
 	// V03-R11 用量审计字段（只读审计，不参与任何计费金额计算）。
 	UsageAuditFields
