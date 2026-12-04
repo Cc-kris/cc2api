@@ -678,3 +678,203 @@ func newOpenAIImageGenerationControlTestAccount() *Account {
 		},
 	}
 }
+
+// ---- V07-T07: account-level four-state Codex image tool policy ----
+
+func TestNormalizeCodexImageGenerationExplicitToolPolicy(t *testing.T) {
+	for _, tt := range []struct {
+		in   string
+		want string
+	}{
+		{"strip", codexImageGenerationExplicitToolPolicyStrip},
+		{" STRIP ", codexImageGenerationExplicitToolPolicyStrip},
+		{"remove", codexImageGenerationExplicitToolPolicyStrip},
+		{"Remove", codexImageGenerationExplicitToolPolicyStrip},
+		{"drop", codexImageGenerationExplicitToolPolicyStrip},
+		{" DROP ", codexImageGenerationExplicitToolPolicyStrip},
+		{"allow", codexImageGenerationExplicitToolPolicyAllow},
+		{"", codexImageGenerationExplicitToolPolicyAllow},
+		{"keep", codexImageGenerationExplicitToolPolicyAllow},
+	} {
+		t.Run(tt.in, func(t *testing.T) {
+			require.Equal(t, tt.want, normalizeCodexImageGenerationExplicitToolPolicy(tt.in))
+		})
+	}
+}
+
+func TestAccountCodexImageGenerationExplicitToolPolicyKeys(t *testing.T) {
+	account := &Account{Platform: PlatformOpenAI, Extra: map[string]any{
+		featureKeyCodexImageGenerationExplicitToolPolicy: "remove",
+	}}
+	require.Equal(t, codexImageGenerationExplicitToolPolicyStrip, account.CodexImageGenerationExplicitToolPolicy())
+
+	account.Extra = map[string]any{PlatformOpenAI: map[string]any{
+		featureKeyCodexImageGenerationExplicitToolPolicy: "drop",
+	}}
+	require.Equal(t, codexImageGenerationExplicitToolPolicyStrip, account.CodexImageGenerationExplicitToolPolicy())
+
+	account.Extra = map[string]any{featureKeyCodexImageGenerationExplicitToolPolicy: "allow"}
+	require.Equal(t, codexImageGenerationExplicitToolPolicyAllow, account.CodexImageGenerationExplicitToolPolicy())
+
+	account.Extra = nil
+	require.Equal(t, codexImageGenerationExplicitToolPolicyAllow, account.CodexImageGenerationExplicitToolPolicy())
+
+	account.Platform = PlatformAnthropic
+	account.Extra = map[string]any{featureKeyCodexImageGenerationExplicitToolPolicy: "strip"}
+	require.Equal(t, codexImageGenerationExplicitToolPolicyAllow, account.CodexImageGenerationExplicitToolPolicy())
+}
+
+func TestCodexImageGenerationBridgeOverridePriorityAccountChannelGlobal(t *testing.T) {
+	groupID := int64(4242)
+	newAPIKey := func() *APIKey {
+		return &APIKey{ID: 2424, GroupID: &groupID}
+	}
+	channelWith := func(enabled *bool) *Channel {
+		value := true
+		if enabled != nil {
+			value = *enabled
+		}
+		return &Channel{
+			ID: 1, Status: StatusActive, GroupIDs: []int64{groupID},
+			FeaturesConfig: map[string]any{featureKeyCodexImageGenerationBridge: map[string]any{
+				PlatformOpenAI: value,
+			}},
+		}
+	}
+
+	t.Run("account override wins over channel and global", func(t *testing.T) {
+		svc := newOpenAIImageGenerationControlTestService(&httpUpstreamRecorder{})
+		svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+		svc.channelService = newOpenAIImageGenerationControlChannelService(groupID, channelWith(boolOverridePtr(false)))
+		account := newOpenAIImageGenerationControlTestAccount()
+		account.Extra = map[string]any{featureKeyCodexImageGenerationBridge: true}
+		require.True(t, svc.isCodexImageGenerationBridgeEnabled(context.Background(), account, newAPIKey()))
+
+		account.Extra = map[string]any{featureKeyCodexImageGenerationBridge: false}
+		svc.channelService = newOpenAIImageGenerationControlChannelService(groupID, channelWith(boolOverridePtr(true)))
+		require.False(t, svc.isCodexImageGenerationBridgeEnabled(context.Background(), account, newAPIKey()))
+	})
+
+	t.Run("channel override wins over global", func(t *testing.T) {
+		svc := newOpenAIImageGenerationControlTestService(&httpUpstreamRecorder{})
+		svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+		svc.channelService = newOpenAIImageGenerationControlChannelService(groupID, channelWith(boolOverridePtr(false)))
+		require.False(t, svc.isCodexImageGenerationBridgeEnabled(context.Background(), newOpenAIImageGenerationControlTestAccount(), newAPIKey()))
+
+		svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = false
+		svc.channelService = newOpenAIImageGenerationControlChannelService(groupID, channelWith(boolOverridePtr(true)))
+		require.True(t, svc.isCodexImageGenerationBridgeEnabled(context.Background(), newOpenAIImageGenerationControlTestAccount(), newAPIKey()))
+	})
+
+	t.Run("global fallback and legacy account key", func(t *testing.T) {
+		svc := newOpenAIImageGenerationControlTestService(&httpUpstreamRecorder{})
+		svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+		account := newOpenAIImageGenerationControlTestAccount()
+		account.Extra = map[string]any{"codex_image_generation_bridge_enabled": false}
+		require.False(t, svc.isCodexImageGenerationBridgeEnabled(context.Background(), account, newAPIKey()))
+
+		account.Extra = nil
+		require.True(t, svc.isCodexImageGenerationBridgeEnabled(context.Background(), account, newAPIKey()))
+	})
+}
+
+func TestOpenAIGatewayServiceForward_CodexImageToolFourStates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstreamResponse := func() *httpUpstreamRecorder {
+		return &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"resp_four_states","model":"gpt-5.4","usage":{"input_tokens":2,"output_tokens":1}}`)),
+		}}
+	}
+
+	type result struct {
+		imageTool    bool
+		functionTool bool
+		toolChoice   string
+		instructions bool
+	}
+	run := func(t *testing.T, globalBridge bool, extra map[string]any, body string) result {
+		t.Helper()
+		upstream := upstreamResponse()
+		svc := newOpenAIImageGenerationControlTestService(upstream)
+		svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = globalBridge
+		c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+		account := newOpenAIImageGenerationControlTestAccount()
+		account.Extra = extra
+
+		got, err := svc.Forward(context.Background(), c, account, []byte(body))
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.NotNil(t, upstream.lastReq)
+		return result{
+			imageTool:    gjson.GetBytes(upstream.lastBody, `tools.#(type=="image_generation")`).Exists(),
+			functionTool: gjson.GetBytes(upstream.lastBody, `tools.#(type=="function")`).Exists(),
+			toolChoice:   gjson.GetBytes(upstream.lastBody, "tool_choice").String(),
+			instructions: strings.Contains(gjson.GetBytes(upstream.lastBody, "instructions").String(), codexImageGenerationBridgeMarker),
+		}
+	}
+
+	t.Run("follow channel with global on injects", func(t *testing.T) {
+		got := run(t, true, nil, `{"model":"gpt-5.4","input":"draw","stream":false}`)
+		require.True(t, got.imageTool)
+		require.Equal(t, "auto", got.toolChoice)
+		require.True(t, got.instructions)
+	})
+
+	t.Run("follow channel with global off keeps client tool only", func(t *testing.T) {
+		got := run(t, false, nil, `{"model":"gpt-5.4","input":"draw","stream":false,"tools":[{"type":"image_generation","format":"jpeg"},{"type":"function","name":"shell"}]}`)
+		require.True(t, got.imageTool)
+		require.True(t, got.functionTool)
+		require.False(t, got.instructions)
+	})
+
+	t.Run("force inject overrides global off", func(t *testing.T) {
+		got := run(t, false, map[string]any{featureKeyCodexImageGenerationBridge: true}, `{"model":"gpt-5.4","input":"draw","stream":false}`)
+		require.True(t, got.imageTool)
+		require.Equal(t, "auto", got.toolChoice)
+		require.True(t, got.instructions)
+	})
+
+	t.Run("no injection overrides global on and keeps client tool", func(t *testing.T) {
+		got := run(t, true, map[string]any{featureKeyCodexImageGenerationBridge: false}, `{"model":"gpt-5.4","input":"draw","stream":false,"tools":[{"type":"image_generation","format":"jpeg"},{"type":"function","name":"shell"}]}`)
+		require.True(t, got.imageTool)
+		require.True(t, got.functionTool)
+		require.False(t, got.instructions)
+	})
+
+	t.Run("block strips client tool and tool_choice", func(t *testing.T) {
+		got := run(t, true, map[string]any{
+			featureKeyCodexImageGenerationBridge:             true,
+			featureKeyCodexImageGenerationExplicitToolPolicy: "strip",
+		}, `{"model":"gpt-5.4","input":"draw","stream":false,"tools":[{"type":"image_generation","format":"jpeg"},{"type":"function","name":"shell"}],"tool_choice":{"type":"image_generation"}}`)
+		require.False(t, got.imageTool)
+		require.True(t, got.functionTool)
+		require.Empty(t, got.toolChoice)
+		require.False(t, got.instructions)
+	})
+}
+
+func TestStripOpenAIImageGenerationToolDeclarationsForWebSocketPayload(t *testing.T) {
+	payload := []byte(`{
+		"type":"response.create",
+		"model":"gpt-5.4",
+		"tools":[
+			{"type":"function","name":"shell"},
+			{"type":"image_generation","output_format":"png"},
+			{"type":"namespace","name":"image_gen"}
+		],
+		"tool_choice":{"type":"image_generation"}
+	}`)
+
+	updated, changed, err := stripOpenAIImageGenerationToolDeclarationsFromBody(payload)
+
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.False(t, gjson.GetBytes(updated, `tools.#(type=="image_generation")`).Exists())
+	require.False(t, gjson.GetBytes(updated, `tools.#(type=="namespace")`).Exists())
+	require.True(t, gjson.GetBytes(updated, `tools.#(type=="function")`).Exists())
+	require.False(t, gjson.GetBytes(updated, "tool_choice").Exists())
+}

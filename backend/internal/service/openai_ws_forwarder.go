@@ -3141,6 +3141,19 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// 重放注入结果，否则第二轮就退回“本机没有 image_gen”。
 		wsIsCodexCLI := openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator")) ||
 			(s.cfg != nil && s.cfg.Gateway.ForceCodexCLI)
+		// 账号级“全部屏蔽”策略：与 HTTP 路径同源，剥离客户端自带的
+		// image_generation 工具声明及指向它的 tool_choice。官方 f385cdceb 在
+		// WS ingress 也做同样处理；关闭桥接注入由下面的 policy 判断负责。
+		if wsIsCodexCLI && account.CodexImageGenerationExplicitToolPolicy() == codexImageGenerationExplicitToolPolicyStrip {
+			stripped, didStrip, stripErr := stripOpenAIImageGenerationToolDeclarationsFromBody(normalized)
+			if stripErr != nil {
+				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", stripErr)
+			}
+			if didStrip {
+				normalized = stripped
+				logOpenAIWSModeInfo("ingress_ws_codex_image_tool_stripped_by_policy account_id=%d", account.ID)
+			}
+		}
 		if wsIsCodexCLI && groupAllowsImageGeneration &&
 			account.CodexImageGenerationExplicitToolPolicy() != codexImageGenerationExplicitToolPolicyStrip &&
 			!isOpenAIResponsesLiteWebSocketPayload(normalized) &&
