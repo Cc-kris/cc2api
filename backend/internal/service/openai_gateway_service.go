@@ -4992,32 +4992,102 @@ var openAIStreamErrorStatusPaths = []string{
 	"status",
 }
 
-// openAIStreamFailureStatus 决定流内失败事件对应的 failover 状态码。
-// 只把限流提升为 429（进入账号可配置的 429 同号重试 / 换号策略），
-// 其余一律保持原来的 502。上游 openAIStreamFailedEventSemanticStatus 的
-// 401/403/529、access-state、capacity-shed 分支属于别的需求，这里不取。
-func openAIStreamFailureStatus(payload []byte, message string) int {
-	if len(bytes.TrimSpace(payload)) == 0 || !gjson.ValidBytes(payload) {
-		return http.StatusBadGateway
-	}
-	for _, path := range openAIStreamErrorStatusPaths {
-		if int(gjson.GetBytes(payload, path).Int()) == http.StatusTooManyRequests {
-			return http.StatusTooManyRequests
-		}
-	}
+func openAIStreamFailedEventErrorCode(payload []byte) string {
 	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "response.error.code").String()))
 	if code == "" {
 		code = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.code").String()))
 	}
+	return code
+}
+
+// openAIStreamFailedEventSemanticStatus classifies a stream failure from its
+// structured evidence. Account access state (workspace/account deactivated)
+// outranks the generic permission wording so it can reach the account failover
+// path instead of being treated as a request-scoped 403.
+func openAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
+	if isOpenAIContextWindowErrorLocal(message, payload) {
+		return http.StatusBadRequest
+	}
+	code := openAIStreamFailedEventErrorCode(payload)
 	errType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "response.error.type").String()))
 	if errType == "" {
 		errType = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.type").String()))
 	}
-	combined := errType + " " + code + " " + strings.ToLower(strings.TrimSpace(message))
-	if strings.Contains(combined, "rate_limit") {
+	combined := strings.TrimSpace(errType + " " + code + " " + strings.ToLower(strings.TrimSpace(message)))
+	for _, path := range openAIStreamErrorStatusPaths {
+		switch status := int(gjson.GetBytes(payload, path).Int()); status {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, 529:
+			return status
+		}
+	}
+	switch {
+	case strings.Contains(combined, "rate_limit"):
 		return http.StatusTooManyRequests
+	case strings.Contains(errType, "invalid_request"):
+		return http.StatusBadRequest
+	case strings.Contains(combined, "authentication") || strings.Contains(combined, "unauthorized") || strings.Contains(combined, "invalid_api_key"):
+		return http.StatusUnauthorized
+	case strings.Contains(combined, "permission") || strings.Contains(combined, "forbidden") || strings.Contains(combined, "access denied"):
+		return http.StatusForbidden
+	case isOpenAIUpstreamAccessStateError(message, payload):
+		return http.StatusForbidden
+	case isOpenAIUpstreamCapacityShedEvent(payload):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+// openAIStreamFailureStatus 决定流内失败事件对应的 failover 状态码。
+// 401/403/429/529 原样返回（进入账号可配置的同号重试 / 换号策略），
+// 容量降载保留 503；其余一律保持原来的 502。
+func openAIStreamFailureStatus(payload []byte, message string) int {
+	if len(bytes.TrimSpace(payload)) == 0 || !gjson.ValidBytes(payload) {
+		return http.StatusBadGateway
+	}
+	switch semanticStatus := openAIStreamFailedEventSemanticStatus(payload, message); semanticStatus {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, 529:
+		return semanticStatus
+	case http.StatusServiceUnavailable:
+		if isOpenAIUpstreamCapacityShedEvent(payload) {
+			return semanticStatus
+		}
 	}
 	return http.StatusBadGateway
+}
+
+// openAIStreamCredentialAuthFailure distinguishes credential failures from
+// request/content permission denials carried inside an HTTP 200 stream. Do not
+// infer credential health from free-form 403 messages: providers also use
+// permission_error/forbidden/access denied for request-scoped policy failures.
+func openAIStreamCredentialAuthFailure(payload []byte) bool {
+	if len(bytes.TrimSpace(payload)) == 0 || !gjson.ValidBytes(payload) {
+		return false
+	}
+	for _, path := range []string{"response.error.status_code", "error.status_code", "status_code"} {
+		if int(gjson.GetBytes(payload, path).Int()) == http.StatusUnauthorized {
+			return true
+		}
+	}
+	for _, path := range []string{"response.error.type", "error.type", "type"} {
+		switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, path).String())) {
+		case "authentication_error", "authentication_failed", "unauthorized_error":
+			return true
+		}
+	}
+	for _, path := range []string{"response.error.code", "error.code", "code"} {
+		switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, path).String())) {
+		case "invalid_api_key", "api_key_disabled", "unauthorized", "authentication_error",
+			"invalid_token", "access_token_invalid", "token_revoked", "token_invalidated",
+			"invalid_credentials", "credential_invalid":
+			return true
+		}
+	}
+	return false
+}
+
+func openAIStream403AccountFailure(payload []byte, message string) bool {
+	return isOpenAIUpstreamAccessStateError(message, payload) || openAIStreamCredentialAuthFailure(payload)
 }
 
 func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool {
@@ -5059,6 +5129,35 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 		}
 	}
 	return true
+}
+
+// handleOpenAIStreamTerminalAccountSideEffects applies account-wide health
+// updates for a terminal failure that was already delivered (or is about to be
+// synthesized) on a committed stream. Callers invoke it once per turn so a bare
+// error followed by response.failed does not update the account twice.
+func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
+	c *gin.Context,
+	account *Account,
+	payload []byte,
+	message string,
+	headers http.Header,
+) (int, bool) {
+	statusCode := openAIStreamFailureStatus(payload, message)
+	switch statusCode {
+	case http.StatusForbidden:
+		if !openAIStream403AccountFailure(payload, message) {
+			return statusCode, false
+		}
+		fallthrough
+	case http.StatusUnauthorized, http.StatusTooManyRequests, 529:
+		var ctx context.Context = context.Background()
+		if c != nil && c.Request != nil {
+			ctx = c.Request.Context()
+		}
+		return statusCode, s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, headers, payload)
+	default:
+		return statusCode, false
+	}
 }
 
 func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
@@ -5165,6 +5264,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	mappedModel string,
 ) (*openaiStreamingResultPassthrough, error) {
 	observeUpstreamResponseHeaders(c, resp.Header) // V03-T17：记下直接上游响应头，记账时解析 upstream_request_id
+	// Snapshot the effective model for this attempt's Ops attribution.
+	SetOpsUpstreamModel(c, mappedModel)
 	// V04：仅守护首个有效输出之前的空闲/无输出前缀；之后归原有流处理器与计费。
 	if err := s.guardResponsesFirstOutput(ctx, resp, c, account, true); err != nil {
 		return nil, err
@@ -5197,6 +5298,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	clientDisconnected := false
 	sawDone := false
 	sawTerminalEvent := false
+	terminalEventType := ""
 	var billingPayload []byte
 	sawFailedEvent := false
 	failedMessage := ""
@@ -5207,6 +5309,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	var bareErrorPayload []byte
 	deferredDone := false // A synthesized failure must precede the stop sentinel.
 	terminalSupersededBareError := false
+	pendingSSEEventType := ""
 	var createdAtTracker responsesCreatedAtStamper
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	pendingLines := make([]string, 0, 8)
@@ -5284,6 +5387,14 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		lineStartsClientOutput := false
 		forceFlushFailedEvent := false
 		var beforeContentParts, afterContentParts [][]byte
+		if eventType, ok := extractOpenAISSEEventLine(line); ok {
+			pendingSSEEventType = eventType
+			if synthesizeBareError && strings.TrimSpace(eventType) == "error" {
+				// Keep the event header with its bare-error payload; the handler
+				// synthesizes a sole response.failed after draining the stream.
+				continue
+			}
+		}
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
 			trimmedData := strings.TrimSpace(data)
@@ -5333,13 +5444,20 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					line = "data: " + string(restoredData)
 				}
 			}
-			eventType := strings.TrimSpace(gjson.Get(trimmedData, "type").String())
+			eventType := ""
+			if trimmedData != "[DONE]" {
+				eventType = effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			}
 			if openAIStreamEventTypeIsTerminal(eventType) {
+				terminalEventType = eventType
 				compatibleBareError = false
 				if len(bareErrorPayload) > 0 {
 					bareErrorPayload = nil // An authoritative terminal supersedes a bare error.
 					terminalSupersededBareError = true
 				}
+			}
+			if trimmedData == "[DONE]" {
+				terminalEventType = "[DONE]"
 			}
 			if stampedData, changed := createdAtTracker.Stamp(dataBytes, eventType); changed {
 				dataBytes = stampedData
@@ -5355,27 +5473,58 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				trimmedData = strings.TrimSpace(string(restoredData))
 				line = "data: " + string(restoredData)
 			}
+			cyberHit := false
+			if eventType == "response.failed" || eventType == "error" {
+				// Failed events carry the usage already consumed upstream; parse
+				// it before marking cyber so the mark sees the real token counts.
+				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+				if hit, code, msg := detectOpenAICyberPolicy(dataBytes); hit {
+					cyberHit = true
+					MarkOpsCyberPolicy(c, CyberPolicyMark{
+						Code:           code,
+						Message:        msg,
+						Body:           truncateString(string(dataBytes), 4096),
+						UpstreamStatus: http.StatusOK,
+						UpstreamInTok:  usage.InputTokens,
+						UpstreamOutTok: usage.OutputTokens,
+					})
+				}
+			}
 			if eventType == "response.failed" {
+				if sawFailedEvent {
+					// A repeated failed terminal must not be delivered or settle
+					// account health twice for the same turn.
+					continue
+				}
 				failedMessage = extractOpenAISSEErrorMessage(dataBytes)
-				if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
-					if ruleErr := writeOpenAIResponseFailedRule(c, account, true, upstreamRequestID, dataBytes, writeChatCompletionsError); ruleErr != nil {
-						s.parseSSEUsageBytes(dataBytes, usage)
-						return resultWithUsage(), ruleErr
-					}
-					if isOpenAIStreamAccountAccessState(account, dataBytes) {
+				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+				if !outputStarted {
+					// Account access state is an account-level fact and outranks a
+					// client-facing passthrough mapping.
+					if !cyberHit && isOpenAIStreamAccountAccessState(account, dataBytes) {
 						if !openAIUnarySSEAlreadyCommitted(c) {
 							return resultWithUsage(), s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, true)
 						}
-					} else if openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
+					} else if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
 						return resultWithUsage(), s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, dataBytes, failedMessage, resp.Header)
 					}
+					if !cyberHit {
+						if ruleErr := writeOpenAIResponseFailedRule(c, account, true, upstreamRequestID, dataBytes, writeChatCompletionsError); ruleErr != nil {
+							return resultWithUsage(), ruleErr
+						}
+					}
+				} else if !cyberHit && !isOpenAIStreamAccountAccessState(account, dataBytes) {
+					// Output is already on the wire; settle transient account health
+					// once here. Access-state is resolved before any write, so a
+					// committed response must not retroactively block the account.
+					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header)
 				}
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
 			}
 			if eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
-				if !openAIStreamClientOutputStarted(c, clientOutputStarted) && openAIStreamFailedEventShouldFailover(dataBytes, message) {
+				if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
 					return resultWithUsage(), s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, dataBytes, message, resp.Header)
 				}
 				if synthesizeBareError {
@@ -5431,7 +5580,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
 			}
-			s.parseSSEUsageBytes(dataBytes, usage)
+			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 		}
 
 		if !clientDisconnected {
@@ -5517,6 +5666,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	if sawFailedEvent {
 		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 	}
+	if len(bareErrorPayload) > 0 && !isOpenAIStreamAccountAccessState(account, bareErrorPayload) {
+		// The bare error never became an authoritative terminal. Apply the
+		// account-health decision exactly once for this turn, even when the
+		// client already disconnected. A committed stream must not retroactively
+		// block an access-state account.
+		s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header)
+	}
 	if len(bareErrorPayload) > 0 && !clientDisconnected {
 		// Responses streams terminate with response.failed rather than a bare
 		// error. Replace the deferred error after draining [DONE], so failover
@@ -5560,6 +5716,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	if (sawDone || sawTerminalEvent) && !sawFailedEvent {
 		s.clearOpenAIProxyStreamDisconnect(account)
 	}
+	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
 
 	return resultWithUsage(), nil
 }
@@ -6404,6 +6561,8 @@ const GrokWSHTTPMissingTerminalReason GatewayFailureReason = "grok_ws_http_missi
 func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string) (*openaiStreamingResult, error) {
 	requireGrokTerminal := account.IsGrok() && c.GetBool(GrokWSHTTPRequireTerminalKey)
 	observeUpstreamResponseHeaders(c, resp.Header) // V03-T17：记下直接上游响应头，记账时解析 upstream_request_id
+	// Snapshot the effective model for this attempt's Ops attribution.
+	SetOpsUpstreamModel(c, mappedModel)
 	// V04：仅守护首个有效输出之前的空闲/无输出前缀；之后归原有流处理器与计费。
 	if err := s.guardResponsesFirstOutput(ctx, resp, c, account, false); err != nil {
 		return nil, err
@@ -6500,6 +6659,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	errorEventSent := false
 	clientDisconnected := false // 客户端断开后继续 drain 上游以收集 usage
 	sawTerminalEvent := false
+	terminalEventType := ""
 	var billingPayload []byte
 	sawFailedEvent := false
 	failedMessage := ""
@@ -6509,6 +6669,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	var bareErrorPayload []byte
 	deferredDone := false // A synthesized failure must precede the stop sentinel.
 	terminalSupersededBareError := false
+	bareErrorSideEffectsPending := false
 	var pendingSSEEventType string
 	var eventInProgress, eventShouldFlush bool
 	flushPending := func() {
@@ -6605,30 +6766,41 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
 		flushResidual()
-		if len(bareErrorPayload) > 0 && !sawFailedEvent && !clientDisconnected {
-			// Drain first to allow a real terminal to supersede a bare error,
-			// but never expose [DONE] before this synthesized failure.
-			sawTerminalEvent = true
-			sawFailedEvent = true
-			payload := buildOpenAIResponseFailedData(responseID, originalModel, createdAtStamper.Value(), bareErrorPayload, failedMessage)
-			if streamCont == nil || !streamCont.continuing {
-				payload = streamSequence.RewriteSynthetic(payload)
+		if len(bareErrorPayload) > 0 && !sawFailedEvent {
+			// The bare error never became an authoritative terminal. Apply the
+			// account-health decision exactly once for this turn, even when the
+			// client already disconnected.
+			if bareErrorSideEffectsPending {
+				bareErrorSideEffectsPending = false
+				if !isOpenAIStreamAccountAccessState(account, bareErrorPayload) {
+					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header)
+				}
 			}
-			if streamCont != nil {
-				rewritten, _ := streamCont.RewriteResponsesData(string(payload), true)
-				payload = []byte(rewritten)
-			}
-			if err := flushBuffered(); err != nil {
-				clientDisconnected = true
-			} else if _, err := fmt.Fprintf(bufferedWriter, "event: response.failed\ndata: %s\n\n", payload); err != nil {
-				clientDisconnected = true
-			} else if deferredDone && !writeResponsesDataPayloads(bufferedWriter, [][]byte{[]byte("[DONE]")}) {
-				clientDisconnected = true
-			} else if err := flushBuffered(); err != nil {
-				clientDisconnected = true
-			} else {
-				clientOutputStarted = true
-				lastDownstreamWriteAt = time.Now()
+			if !clientDisconnected {
+				// Drain first to allow a real terminal to supersede a bare error,
+				// but never expose [DONE] before this synthesized failure.
+				sawTerminalEvent = true
+				sawFailedEvent = true
+				payload := buildOpenAIResponseFailedData(responseID, originalModel, createdAtStamper.Value(), bareErrorPayload, failedMessage)
+				if streamCont == nil || !streamCont.continuing {
+					payload = streamSequence.RewriteSynthetic(payload)
+				}
+				if streamCont != nil {
+					rewritten, _ := streamCont.RewriteResponsesData(string(payload), true)
+					payload = []byte(rewritten)
+				}
+				if err := flushBuffered(); err != nil {
+					clientDisconnected = true
+				} else if _, err := fmt.Fprintf(bufferedWriter, "event: response.failed\ndata: %s\n\n", payload); err != nil {
+					clientDisconnected = true
+				} else if deferredDone && !writeResponsesDataPayloads(bufferedWriter, [][]byte{[]byte("[DONE]")}) {
+					clientDisconnected = true
+				} else if err := flushBuffered(); err != nil {
+					clientDisconnected = true
+				} else {
+					clientOutputStarted = true
+					lastDownstreamWriteAt = time.Now()
+				}
 			}
 		}
 		if compatibleBareError {
@@ -6671,6 +6843,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 		if sawFailedEvent {
 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 		}
+		logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
 		return resultWithUsage(), nil
 	}
 	handleIdleTimeout := func() (*openaiStreamingResult, error) {
@@ -6790,8 +6963,9 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			}
 			// Keep the original type for terminal detection and model audit. Only
 			// downstream processing uses the trimmed type or SSE event fallback.
-			originalEventType := gjson.Get(data, "type").String()
+			originalEventType := effectiveOpenAISSEEventType([]byte(data), pendingSSEEventType)
 			if openAIStreamEventTypeIsTerminal(originalEventType) {
+				terminalEventType = strings.TrimSpace(originalEventType)
 				compatibleBareError = false
 				if len(bareErrorPayload) > 0 {
 					bareErrorPayload = nil
@@ -6849,12 +7023,17 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			} else {
 				// A compatibility transform can reserialize an event. Read the
 				// final wire type anew rather than assuming identical semantics.
-				originalEventType = gjson.GetBytes(dataBytes, "type").String()
+				originalEventType = effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 				sawTerminalEvent = sawTerminalEvent || strings.TrimSpace(data) == "[DONE]" || openAIStreamEventTypeIsTerminal(originalEventType)
 			}
 			eventType := strings.TrimSpace(originalEventType)
 			if eventType == "" {
 				eventType = pendingSSEEventType
+			}
+			if originalDone {
+				terminalEventType = "[DONE]"
+			} else if openAIStreamEventTypeIsTerminal(eventType) {
+				terminalEventType = eventType
 			}
 			if restored := restoreOpenAIResponsesInstructionsEchoInEvent(c, dataBytes); !bytes.Equal(restored, dataBytes) {
 				dataBytes = restored
@@ -6884,9 +7063,26 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 			beforeContentParts := streamContentParts.Before(dataBytes)
 			afterContentParts := streamContentParts.After(dataBytes)
 			forceFlushFailedEvent := false
+			cyberHit := false
+			if eventType == "response.failed" || eventType == "error" {
+				// Failed events carry the usage already consumed upstream; parse
+				// it before marking cyber so the mark sees the real token counts.
+				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+				if hit, code, msg := detectOpenAICyberPolicy(dataBytes); hit {
+					cyberHit = true
+					MarkOpsCyberPolicy(c, CyberPolicyMark{
+						Code:           code,
+						Message:        msg,
+						Body:           truncateString(string(dataBytes), 4096),
+						UpstreamStatus: http.StatusOK,
+						UpstreamInTok:  usage.InputTokens,
+						UpstreamOutTok: usage.OutputTokens,
+					})
+				}
+			}
 			if eventType == "error" && !sawFailedEvent {
 				message := extractOpenAISSEErrorMessage(dataBytes)
-				if openAIStreamFailedEventShouldFailover(dataBytes, message) {
+				if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, message) {
 					if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
 						streamFailoverErr = s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, dataBytes, message, resp.Header)
 						return
@@ -6899,33 +7095,51 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				if synthesizeBareError {
 					bareErrorPayload = append(bareErrorPayload[:0], dataBytes...)
 					failedMessage = message
-					return // finalizeStream writes response.failed for Codex.
+					// Defer account health until the authoritative response.failed
+					// arrives, or until finalizeStream synthesizes the sole terminal.
+					bareErrorSideEffectsPending = true
+					return
 				}
 				compatibleBareError = account != nil && account.Platform == PlatformOpenAI
 			}
 			if eventType == "response.failed" {
+				if sawFailedEvent {
+					// A repeated failed terminal must not be delivered or settle
+					// account health twice for the same turn.
+					return
+				}
 				bareErrorPayload = nil
+				bareErrorSideEffectsPending = false
 				failedMessage = extractOpenAISSEErrorMessage(dataBytes)
-				if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
-					if ruleErr := writeOpenAIResponseFailedRule(c, account, false, upstreamRequestID, dataBytes, writeChatCompletionsError); ruleErr != nil {
-						s.parseSSEUsageBytes(dataBytes, usage)
-						streamFailoverErr = ruleErr
-						return
-					}
-					if isOpenAIStreamAccountAccessState(account, dataBytes) {
+				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+				if !outputStarted {
+					// Account access state is an account-level fact and outranks a
+					// client-facing passthrough mapping.
+					if !cyberHit && isOpenAIStreamAccountAccessState(account, dataBytes) {
 						if !openAIUnarySSEAlreadyCommitted(c) {
 							sawFailedEvent = true
 							streamFailoverErr = s.newOpenAIAccountAccessStateFailover(ctx, c, account, http.StatusForbidden, upstreamRequestID, false)
 							return
 						}
-					} else if openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
+					} else if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
 						sawFailedEvent = true
 						streamFailoverErr = s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, dataBytes, failedMessage, resp.Header)
 						return
 					}
+					if !cyberHit {
+						if ruleErr := writeOpenAIResponseFailedRule(c, account, false, upstreamRequestID, dataBytes, writeChatCompletionsError); ruleErr != nil {
+							streamFailoverErr = ruleErr
+							return
+						}
+					}
+				} else if !cyberHit && !isOpenAIStreamAccountAccessState(account, dataBytes) {
+					// Output is already on the wire; settle transient account health
+					// once here. Access-state is resolved before any write, so a
+					// committed response must not retroactively block the account.
+					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header)
 				}
 				// 已开始输出后上游返回 response.failed：可重试类错误换号续写
-				if openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
+				if !cyberHit && openAIStreamFailedEventShouldFailover(dataBytes, failedMessage) {
 					if foErr := interruptForContinuation("upstream response failed mid-stream: " + failedMessage); foErr != nil {
 						streamFailoverErr = foErr
 						return
@@ -6946,7 +7160,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				dataBytes = correctedData
 				data = string(correctedData)
 				line = "data: " + data
-				eventType = strings.TrimSpace(gjson.GetBytes(dataBytes, "type").String())
+				eventType = effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			}
 			startsClientOutput := forceFlushFailedEvent || openAIStreamDataStartsClientOutput(data, eventType)
 
@@ -6962,7 +7176,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				beforeContentParts = rewriteSynthesizedResponsesData(streamCont, beforeContentParts, startsClientOutput)
 				rewritten, keep := streamCont.RewriteResponsesData(data, startsClientOutput)
 				if !keep {
-					s.parseSSEUsageBytes(dataBytes, usage)
+					s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 					return
 				}
 				data = rewritten
@@ -7004,7 +7218,7 @@ func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
 			}
-			s.parseSSEUsageBytes(dataBytes, usage)
+			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 			return
 		}
 
@@ -7233,7 +7447,7 @@ func openAICompatPayloadWithEventType(payload, eventType string) string {
 	if eventType == "" || strings.TrimSpace(payload) == "" || strings.TrimSpace(payload) == "[DONE]" {
 		return payload
 	}
-	if gjson.Get(payload, "type").Exists() {
+	if strings.TrimSpace(gjson.Get(payload, "type").String()) != "" {
 		return payload
 	}
 	patched, err := sjson.Set(payload, "type", eventType)
@@ -7369,10 +7583,15 @@ func (s *OpenAIGatewayService) parseSSEUsage(data string, usage *OpenAIUsage) {
 }
 
 func (s *OpenAIGatewayService) parseSSEUsageBytes(data []byte, usage *OpenAIUsage) {
-	// Reject frames shorter than the smallest terminal event with a usage
-	// object (including [DONE]), without dropping valid short token counts.
-	const minTerminalUsageSize = len(`{"type":"response.done","usage":{}}`)
-	if usage == nil || len(data) < minTerminalUsageSize {
+	s.parseSSEUsageBytesWithType(data, "", usage)
+}
+
+// parseSSEUsageBytesWithType applies the per-turn usage rules while allowing a
+// caller's SSE `event:` field to classify frames whose payload omits "type".
+// A terminal usage carrying any billed tokens is authoritative as a whole; an
+// all-zero terminal never erases a non-zero progressive observation.
+func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType string, usage *OpenAIUsage) {
+	if usage == nil || len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		return
 	}
 	// Most deltas carry no usage. A Unicode escape can spell part of a
@@ -7380,22 +7599,21 @@ func (s *OpenAIGatewayService) parseSSEUsageBytes(data []byte, usage *OpenAIUsag
 	if !bytes.Contains(data, []byte(`"usage"`)) && !bytes.Contains(data, []byte(`\u`)) {
 		return
 	}
-	eventType := gjson.GetBytes(data, "type").String()
-	switch eventType {
-	case "response.completed", "response.done", "response.incomplete", "response.cancelled", "response.canceled":
-		// Valid terminal usage is authoritative, including zero fields.
-		if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data); ok {
-			*usage = parsedUsage
-		}
-	case "", "response.failed":
+	parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data)
+	if !ok {
 		return
-	default:
-		// Compatible upstreams may report usage before the terminal event.
-		// Keep only positive fields as fallback; the terminal event replaces them.
-		if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data); ok {
-			mergeOpenAIUsageNonZero(usage, parsedUsage)
-		}
 	}
+	if openAIStreamEventTypeIsTerminal(effectiveOpenAISSEEventType(data, eventType)) {
+		if !openAIUsageHasTokens(&parsedUsage) && openAIUsageHasTokens(usage) {
+			// A zero terminal cannot wipe counters observed earlier in the turn.
+			return
+		}
+		*usage = parsedUsage
+		return
+	}
+	// Compatible upstreams may report usage before the terminal event.
+	// Keep only positive fields as fallback; a billed terminal replaces them.
+	mergeOpenAIUsageNonZero(usage, parsedUsage)
 }
 
 // mergeOpenAIUsageNonZero copies positive token fields from src into dst.
@@ -7422,6 +7640,76 @@ func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
 	if src.ImageOutputTokens > 0 {
 		dst.ImageOutputTokens = src.ImageOutputTokens
 	}
+}
+
+func openAIUsageHasTokens(usage *OpenAIUsage) bool {
+	return usage != nil && (usage.InputTokens > 0 || usage.ImageInputTokens > 0 ||
+		usage.OutputTokens > 0 || usage.CacheCreationInputTokens > 0 ||
+		usage.CacheReadInputTokens > 0 || usage.ImageOutputTokens > 0)
+}
+
+const openAIMissingUsageLogInterval = time.Minute
+
+type openAIMissingUsageLogSampler struct {
+	total      atomic.Uint64
+	suppressed atomic.Uint64
+	lastLog    atomic.Int64
+}
+
+var openAIMissingUsageSampler openAIMissingUsageLogSampler
+
+func (s *openAIMissingUsageLogSampler) sample(now time.Time) (logNow bool, total uint64, suppressed uint64) {
+	total = s.total.Add(1)
+	nowNanos := now.UnixNano()
+	for {
+		last := s.lastLog.Load()
+		if last != 0 && nowNanos-last < int64(openAIMissingUsageLogInterval) {
+			s.suppressed.Add(1)
+			return false, total, 0
+		}
+		if s.lastLog.CompareAndSwap(last, nowNanos) {
+			return true, total, s.suppressed.Swap(0)
+		}
+	}
+}
+
+// logOpenAISuccessMissingUsage samples successful responses whose usage stayed
+// empty. A bounded rate keeps observability without flooding the log; the
+// counters expose how many occurrences the sample suppressed.
+func logOpenAISuccessMissingUsage(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, usage *OpenAIUsage, terminalEvent string, clientDisconnected bool) {
+	if resp == nil || resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || openAIUsageHasTokens(usage) {
+		return
+	}
+	terminalEvent = strings.TrimSpace(terminalEvent)
+	if terminalEvent != "response.completed" && terminalEvent != "response.done" && terminalEvent != "[DONE]" && terminalEvent != "json" {
+		return
+	}
+	logNow, total, suppressed := openAIMissingUsageSampler.sample(time.Now())
+	if !logNow {
+		return
+	}
+	accountID := int64(0)
+	accountType := ""
+	if account != nil {
+		accountID = account.ID
+		accountType = string(account.Type)
+	}
+	inboundEndpoint := ""
+	if c != nil && c.Request != nil && c.Request.URL != nil {
+		inboundEndpoint = c.Request.URL.Path
+	}
+	logger.FromContext(ctx).With(
+		zap.String("component", "service.openai_gateway"),
+		zap.Int64("account_id", accountID),
+		zap.String("account_type", accountType),
+		zap.String("inbound_endpoint", inboundEndpoint),
+		zap.String("upstream_request_id", strings.TrimSpace(resp.Header.Get("x-request-id"))),
+		zap.Int("upstream_status_code", resp.StatusCode),
+		zap.String("terminal_event", terminalEvent),
+		zap.Bool("client_disconnected", clientDisconnected),
+		zap.Uint64("missing_usage_total", total),
+		zap.Uint64("suppressed_since_last", suppressed),
+	).Warn("openai_usage.success_missing_usage")
 }
 
 func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
@@ -7534,6 +7822,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 
 	usageValue, _ := extractOpenAIUsageFromJSONBytes(body)
 	usage := &usageValue
+	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, "json", false)
 	if tracker := grokSearchCounterFromContext(c); tracker != nil {
 		tracker.observeOutput(gjson.ParseBytes(body))
 	}
@@ -7667,6 +7956,11 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	}
 
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	logKind := terminal.kind
+	if logKind == "" && strings.Contains(bodyText, "[DONE]") {
+		logKind = "[DONE]"
+	}
+	logOpenAISuccessMissingUsage(c.Request.Context(), c, firstOpenAIResponseAccount(accounts), resp, usage, logKind, false)
 
 	contentType := "application/json; charset=utf-8"
 	if !ok {
@@ -7725,11 +8019,13 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 
 func extractCodexFinalResponse(body string) ([]byte, bool) {
 	var finalResponse []byte
-	forEachOpenAISSEDataPayload(body, func(data []byte) {
+	forEachOpenAISSEFrame(body, func(eventType string, data []byte) {
 		if finalResponse != nil {
 			return
 		}
-		eventType := gjson.GetBytes(data, "type").String()
+		if normalized, changed := normalizeCompletedImageGenerationStatus(data); changed {
+			data = normalized
+		}
 		if eventType == "response.done" || eventType == "response.completed" {
 			if response := gjson.GetBytes(data, "response"); response.Exists() && response.Type == gjson.JSON && response.Raw != "" {
 				finalResponse = []byte(response.Raw)
@@ -7787,13 +8083,16 @@ func reconstructResponseOutputFromSSE(bodyText string) ([]byte, bool) {
 	acc := apicompat.NewBufferedResponseAccumulator()
 	imageOutputs := make([]json.RawMessage, 0, 1)
 	seenImages := make(map[string]struct{})
-	forEachOpenAISSEDataPayload(bodyText, func(data []byte) {
+	forEachOpenAISSEFrame(bodyText, func(eventType string, data []byte) {
+		data = []byte(openAICompatPayloadWithEventType(string(data), eventType))
 		if imageOutput, ok := extractImageGenerationOutputFromSSEData(data, seenImages); ok {
 			imageOutputs = append(imageOutputs, imageOutput)
 		}
-		var event apicompat.ResponsesStreamEvent
-		if err := json.Unmarshal(data, &event); err == nil {
-			acc.ProcessEvent(&event)
+		if responsesStreamEventMayContributeToOutput(eventType) {
+			var event apicompat.ResponsesStreamEvent
+			if err := json.Unmarshal(data, &event); err == nil {
+				acc.ProcessEvent(&event)
+			}
 		}
 	})
 	if !acc.HasContent() && len(imageOutputs) == 0 {
@@ -8117,8 +8416,8 @@ func normalizeCompletedImageGenerationSSEData(data []byte) ([]byte, bool) {
 
 func (s *OpenAIGatewayService) parseSSEUsageFromBody(body string) *OpenAIUsage {
 	usage := &OpenAIUsage{}
-	forEachOpenAISSEDataPayload(body, func(data []byte) {
-		s.parseSSEUsageBytes(data, usage)
+	forEachOpenAISSEFrame(body, func(eventType string, data []byte) {
+		s.parseSSEUsageBytesWithType(data, eventType, usage)
 	})
 	return usage
 }

@@ -33,6 +33,60 @@ func hasOpenAIHTTPAccessStateCode(body []byte) bool {
 	return false
 }
 
+// isOpenAIUpstreamAccessStateError recognizes provider-side credential state
+// failures from explicit structured fields. Valid JSON is never scanned as a
+// blob because it may contain echoed user input with the same words.
+func isOpenAIUpstreamAccessStateError(upstreamMsg string, body []byte) bool {
+	matchCode := func(value string) bool {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "deactivated_workspace" {
+			return true
+		}
+		for _, subject := range []string{"workspace", "account", "organization", "org"} {
+			for _, state := range []string{"deactivated", "disabled", "suspended"} {
+				if value == subject+"_"+state || value == state+"_"+subject {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	matchMessage := func(value string) bool {
+		value = strings.ToLower(strings.TrimSpace(value))
+		for _, subject := range []string{"workspace", "account", "organization", "org"} {
+			for _, state := range []string{"deactivated", "disabled", "suspended"} {
+				if strings.Contains(value, subject+" is "+state) ||
+					strings.Contains(value, subject+" has been "+state) ||
+					strings.Contains(value, subject+" "+state) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if matchMessage(upstreamMsg) {
+		return true
+	}
+	if len(body) == 0 {
+		return false
+	}
+	if !gjson.ValidBytes(body) {
+		return matchMessage(string(body)) || matchCode(string(body))
+	}
+	for _, path := range []string{"error.code", "response.error.code", "detail.code", "code"} {
+		if matchCode(gjson.GetBytes(body, path).String()) {
+			return true
+		}
+	}
+	for _, path := range []string{"error.message", "response.error.message", "detail.message", "detail", "message"} {
+		if matchMessage(gjson.GetBytes(body, path).String()) {
+			return true
+		}
+	}
+	return false
+}
+
 func isOpenAIAccountAccessState(account *Account, body []byte) bool {
 	return account != nil && account.Platform == PlatformOpenAI && hasOpenAIHTTPAccessStateCode(body) &&
 		!isUserContentRejectionBody(body) && !isOpenAIContextWindowErrorLocal("", body)

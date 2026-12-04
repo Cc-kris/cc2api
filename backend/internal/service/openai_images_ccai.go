@@ -155,10 +155,8 @@ func ResolvedUpstreamModelFromContext(ctx context.Context) (string, bool) {
 	return "", false
 }
 
-// 10. SetOpsUpstreamModel (上游新增，本地无实现)
-func SetOpsUpstreamModel(c *gin.Context, model string) {
-	// no-op: 本地不需要记录上游模型到 ops context
-}
+// 10. SetOpsUpstreamModel 的真实实现在 ops_upstream_context.go（V07-T50）。
+// 原先这里的 no-op 适配已移除，避免同名函数重复定义。
 
 // 11. OpsUpstreamErrorEvent ProxyID/ProxyName 适配
 // 本地 OpsUpstreamErrorEvent 不支持 ProxyID/ProxyName 字段

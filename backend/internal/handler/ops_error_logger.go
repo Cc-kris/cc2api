@@ -1172,10 +1172,19 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 	modelName := c.GetString(opsModelKey)
 	var accountID *int64
-	if value, ok := c.Get(opsAccountIDKey); ok {
+	// A WS connection can switch accounts/models between turns. Prefer the
+	// snapshot captured with this failure over the live (latest) attempt state.
+	if streamErr.AccountID > 0 {
+		id := streamErr.AccountID
+		accountID = &id
+	} else if value, ok := c.Get(opsAccountIDKey); ok {
 		if id, ok := value.(int64); ok && id > 0 {
 			accountID = &id
 		}
+	}
+	upstreamModel := streamErr.UpstreamModel
+	if upstreamModel == "" {
+		upstreamModel = c.GetString(opsUpstreamModelKey)
 	}
 	platform := resolveOpsPlatform(apiKey, guessPlatformFromPath(c.Request.URL.Path))
 	entry := &service.OpsInsertErrorLogInput{
@@ -1189,7 +1198,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		InboundEndpoint:   GetInboundEndpoint(c),
 		UpstreamEndpoint:  GetUpstreamEndpoint(c, platform),
 		RequestedModel:    modelName,
-		UpstreamModel:     c.GetString(opsUpstreamModelKey),
+		UpstreamModel:     upstreamModel,
 		RequestType:       opsRequestTypeFromContextLocal(c),
 		UserAgent:         c.GetHeader("User-Agent"),
 		ErrorPhase:        phase,
