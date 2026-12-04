@@ -822,6 +822,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
+	// 客户端显式写入的 reasoning effort 优先用于审计，并按映射后的上游模型
+	// 区分 GPT-5.6 的 max 与 xhigh。
+	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, firstNonEmpty(upstreamModel, billingModel, originalModel))
 	chatReq.Model = upstreamModel
 	chatReq.Stream = anthropicReq.Stream
 	if chatReq.Stream {
@@ -910,7 +913,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		result, err = s.handleAnthropicFromRawChatCompletionsJSON(resp, c, originalModel, billingModel, upstreamModel, startTime)
 	}
 	if result != nil {
-		if effort := normalizeOpenAIReasoningEffort(chatReq.ReasoningEffort); effort != "" {
+		if reasoningEffort != nil {
+			result.ReasoningEffort = reasoningEffort
+		} else if effort := normalizeOpenAIReasoningEffortForModel(chatReq.ReasoningEffort, upstreamModel); effort != "" {
 			result.ReasoningEffort = &effort
 		}
 	}
