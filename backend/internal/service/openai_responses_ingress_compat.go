@@ -46,12 +46,18 @@ func normalizeOpenAIResponsesLegacyIngress(body []byte) ([]byte, bool, error) {
 		changed = true
 	}
 
-	if prompt, hasPrompt := request["prompt"]; hasPrompt {
-		if input, hasInput := request["input"]; (!hasInput || input == nil) && prompt != nil {
-			request["input"] = prompt
+	if prompt, hasPrompt := request["prompt"]; hasPrompt && !openAIResponsesInputIsNativeCompaction(request["input"]) {
+		// Only the legacy string alias maps to input. Object templates, arrays and
+		// numbers are native `prompt` values and must be forwarded unchanged
+		// (V06-AC135): moving them would silently drop template/version fields.
+		// Native compaction requests keep `prompt` even when it is a plain string.
+		if _, isString := prompt.(string); isString {
+			if input, hasInput := request["input"]; !hasInput || input == nil {
+				request["input"] = prompt
+			}
+			delete(request, "prompt")
+			changed = true
 		}
-		delete(request, "prompt")
-		changed = true
 	}
 	if _, hasCommands := request["commands"]; hasCommands {
 		delete(request, "commands")
@@ -66,6 +72,27 @@ func normalizeOpenAIResponsesLegacyIngress(body []byte) ([]byte, bool, error) {
 		return body, false, fmt.Errorf("serialize legacy Responses ingress: %w", err)
 	}
 	return normalized, true, nil
+}
+
+// openAIResponsesInputIsNativeCompaction reports whether the native input is a
+// remote-compaction request. Those payloads own their own `prompt` semantics and
+// must not go through the legacy string-alias rewrite (V06-AC135).
+func openAIResponsesInputIsNativeCompaction(input any) bool {
+	items, ok := input.([]any)
+	if !ok {
+		return false
+	}
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		if item == nil {
+			continue
+		}
+		switch item["type"] {
+		case "compaction_trigger", "compaction":
+			return true
+		}
+	}
+	return false
 }
 
 type convertedLegacyResponsesMessages struct {
