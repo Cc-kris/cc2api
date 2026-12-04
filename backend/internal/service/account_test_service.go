@@ -74,7 +74,10 @@ type AccountTestService struct {
 	cfg                       *config.Config
 	tlsFPProfileService       *TLSFingerprintProfileService
 	settingService            *SettingService
+	openaiGatewayService      *OpenAIGatewayService
 	agentIdentityTaskMu       sync.Mutex
+	openAIModelsCacheMu       sync.Mutex
+	openAIModelsCache         map[openAIAccountModelsCacheKey]openAIAccountModelsCacheEntry
 }
 
 // SetSettingService wires optional runtime settings without expanding the
@@ -83,6 +86,57 @@ func (s *AccountTestService) SetSettingService(settingService *SettingService) {
 	if s != nil {
 		s.settingService = settingService
 	}
+}
+
+// SetOpenAIGatewayService wires OpenAI model discovery without expanding the
+// account-test constructor used by existing tests.
+func (s *AccountTestService) SetOpenAIGatewayService(gateway *OpenAIGatewayService) {
+	if s != nil {
+		s.openaiGatewayService = gateway
+	}
+}
+
+// FetchOpenAIAccountModels discovers the account's raw upstream catalog once,
+// then projects it through the account model mapping for the admin test picker.
+// The raw catalog is cached per account dimension, so mapping edits re-project
+// without another upstream request and never rewrite the shared raw body.
+func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, account *Account) ([]openai.Model, error) {
+	if s == nil || s.openaiGatewayService == nil {
+		return nil, errors.New("OpenAI model discovery service is unavailable")
+	}
+	if account == nil {
+		return nil, errors.New("OpenAI account is required")
+	}
+	rawBody, err := s.openAIAccountModelsRawCatalog(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	projectedBody, err := projectOpenAIAccountModelEntries(rawBody, account)
+	if err != nil {
+		return nil, fmt.Errorf("project OpenAI account models: %w", err)
+	}
+	var payload struct {
+		Data []openai.Model `json:"data"`
+	}
+	if err := json.Unmarshal(projectedBody, &payload); err != nil {
+		return nil, fmt.Errorf("decode OpenAI account models: %w", err)
+	}
+	for i := range payload.Data {
+		model := &payload.Data[i]
+		if strings.TrimSpace(model.DisplayName) == "" {
+			model.DisplayName = openaiCodexDisplayName(model.ID)
+		}
+		if strings.TrimSpace(model.Type) == "" {
+			model.Type = "model"
+		}
+		if strings.TrimSpace(model.Object) == "" {
+			model.Object = "model"
+		}
+	}
+	if account.IsOpenAIOAuthLike() {
+		appendOAuthOpenAIImageModels(account, &payload.Data)
+	}
+	return payload.Data, nil
 }
 
 // NewAccountTestService creates a new AccountTestService
