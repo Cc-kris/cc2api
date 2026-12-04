@@ -106,6 +106,13 @@ func RegisterGatewayRoutes(
 				})
 				return
 			}
+			// Native Responses input-token preflight: only OpenAI-gateway platforms
+			// (OpenAI/Grok/CN providers) may reach the dedicated handler. Other
+			// platforms fall through to their own Responses handler.
+			if service.IsOpenAIResponsesInputTokensRequestPath(c) && isOpenAICompatiblePlatform(c) {
+				h.OpenAIGateway.ResponsesInputTokens(c)
+				return
+			}
 			next(c)
 		}
 	}

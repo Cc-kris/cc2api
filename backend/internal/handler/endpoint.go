@@ -19,6 +19,7 @@ const (
 	EndpointChatCompletions            = "/v1/chat/completions"
 	EndpointResponses                  = "/v1/responses"
 	EndpointResponsesCompact           = EndpointResponses + "/compact"
+	EndpointResponsesInputTokens       = EndpointResponses + "/input_tokens"
 	EndpointImagesGenerations          = "/v1/images/generations"
 	EndpointImagesEdits                = "/v1/images/edits"
 	EndpointEmbeddings                 = "/v1/embeddings"
@@ -48,6 +49,9 @@ const (
 func NormalizeInboundEndpoint(path string) string {
 	path = strings.TrimSpace(path)
 	if suffix, ok := responsesInboundSuffix(path); ok {
+		if suffix == "/input_tokens" || strings.HasPrefix(suffix, "/input_tokens/") {
+			return EndpointResponsesInputTokens
+		}
 		if suffix == "/compact" || strings.HasPrefix(suffix, "/compact/") {
 			return EndpointResponsesCompact
 		}
@@ -113,6 +117,10 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 	case service.PlatformOpenAI:
 		if inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointAlphaSearch || inbound == EndpointEmbeddings {
 			return inbound
+		}
+		// Responses input-token preflight is a first-class upstream endpoint.
+		if inbound == EndpointResponsesInputTokens {
+			return EndpointResponsesInputTokens
 		}
 		// OpenAI forwards everything to the Responses API.
 		// Preserve subresource suffix (e.g. /v1/responses/compact).

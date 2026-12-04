@@ -25,6 +25,7 @@ func TestNormalizeInboundEndpoint(t *testing.T) {
 		{"/v1/messages", EndpointMessages},
 		{"/v1/chat/completions", EndpointChatCompletions},
 		{"/v1/responses", EndpointResponses},
+		{"/v1/responses/input_tokens", EndpointResponsesInputTokens},
 		{"/v1/images/generations", EndpointImagesGenerations},
 		{"/v1/images/edits", EndpointImagesEdits},
 		{"/v1beta/models", EndpointGeminiModels},
@@ -41,9 +42,13 @@ func TestNormalizeInboundEndpoint(t *testing.T) {
 		{"/v1beta/models/*modelAction", EndpointGeminiModels},
 		{"/v1/responses/*subpath", EndpointResponses},
 
-		// Responses family: bare root, compact tail, and no false match on
-		// a longer segment that merely starts with "responses".
+		// Responses family: bare root, input_tokens / compact tails, and no
+		// false match on a longer segment that merely starts with "responses".
 		{"/v1/responses/compact", EndpointResponsesCompact},
+		{"/v1/responses/input_tokens", EndpointResponsesInputTokens},
+		{"/responses/input_tokens", EndpointResponsesInputTokens},
+		{"/backend-api/codex/responses/input_tokens", EndpointResponsesInputTokens},
+		{"/openai/v1/responses/input_tokens", EndpointResponsesInputTokens},
 		{"/v1/responses-fake", "/v1/responses-fake"},
 		{"/responses-fake", "/responses-fake"},
 		{"/backend-api/codex/responses-fake/compact", "/backend-api/codex/responses-fake/compact"},
@@ -82,6 +87,7 @@ func TestDeriveUpstreamEndpoint(t *testing.T) {
 
 		// OpenAI — always /v1/responses.
 		{"openai responses root", EndpointResponses, "/v1/responses", service.PlatformOpenAI, EndpointResponses},
+		{"openai responses input tokens", EndpointResponsesInputTokens, "/v1/responses/input_tokens", service.PlatformOpenAI, EndpointResponsesInputTokens},
 		{"openai responses compact", EndpointResponsesCompact, "/openai/v1/responses/compact", service.PlatformOpenAI, EndpointResponsesCompact},
 		{"openai responses nested", EndpointResponsesCompact, "/openai/v1/responses/compact/detail", service.PlatformOpenAI, EndpointResponsesCompact + "/detail"},
 		{"openai compact without raw path", EndpointResponsesCompact, "", service.PlatformOpenAI, EndpointResponsesCompact},

@@ -134,6 +134,7 @@ func TestOpenAIResponsesRequestPathSuffixRejectsNonConformingSubpaths(t *testing
 	for path, want := range map[string]string{
 		"/v1/responses":                        "",
 		"/v1/responses/compact":                "/compact",
+		"/v1/responses/input_tokens":           "/input_tokens",
 		"/responses/compact/":                  "/compact",
 		"/backend-api/codex/responses/compact": "/compact",
 	} {
@@ -142,6 +143,17 @@ func TestOpenAIResponsesRequestPathSuffixRejectsNonConformingSubpaths(t *testing
 			require.True(t, IsForwardableOpenAIResponsesRequestPath(c))
 			require.Equal(t, want, openAIResponsesRequestPathSuffix(c))
 		})
+	}
+}
+
+func TestIsOpenAIResponsesInputTokensRequestPath(t *testing.T) {
+	for _, path := range []string{"/v1/responses/input_tokens", "/responses/input_tokens", "/backend-api/codex/responses/input_tokens"} {
+		c := newResponsesSuffixTestContext(t, path)
+		require.True(t, IsOpenAIResponsesInputTokensRequestPath(c), "path=%s", path)
+	}
+	for _, path := range []string{"/v1/responses/compact", "/v1/responses", "/v1/responses/input_tokens_extra"} {
+		c := newResponsesSuffixTestContext(t, path)
+		require.False(t, IsOpenAIResponsesInputTokensRequestPath(c), "path=%s", path)
 	}
 }
 
