@@ -91,14 +91,24 @@ func isOpenAIHTTPUpstreamAccessStateError(_ int, _ string, body []byte) bool {
 }
 
 // 6. detachUpstreamContext 适配
-// 本地: detachUpstreamContext(ctx) 单参版
-// 上游需要: detachUpstreamContext(ctx, maxLifetime)
-// 新增此方法供 images 调用
+// 生图是长耗时、且上游侧一旦开始就可能已产生成本的操作。客户端中途断开（甚至
+// 在请求发出前就已断开）不得取消上游调用，否则会出现「上游已出图并计费、网关
+// 记 502、用户不扣费」。因此这里对齐上游 detachUpstreamContext 的
+// context.WithoutCancel 语义，只用一个有界生命周期兜底，而不复用本地通用
+// detachedUpstreamLifecycle 的「响应前取消」保护——那是给普通请求用的。
 func openAIImagesDetachUpstreamContext(ctx context.Context, timeout time.Duration) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if timeout <= 0 {
 		timeout = 900 * time.Second
 	}
-	return detachUpstreamContextWithTimeout(ctx, timeout)
+	detachedCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	// The timer owns the hard lifetime. The returned release only stops the timer;
+	// it must not cancel detachedCtx, because ForwardImages' defer runs while the
+	// upstream transport (and tests) still observe that request context.
+	timer := time.AfterFunc(timeout, cancel)
+	return detachedCtx, func() { timer.Stop() }
 }
 
 // 8. opsUpstreamProxyID / opsUpstreamProxyName 适配

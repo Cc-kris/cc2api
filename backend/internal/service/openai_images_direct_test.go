@@ -26,8 +26,8 @@ func TestCodexDirectImagesRouting(t *testing.T) {
 			svc := newOpenAIImagesTestService(upstream)
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
-			// 本地 detach 策略：父 ctx 已取消时不会发起新的计费上游请求，
-			// 因此这里用存活 ctx 验证 direct 路由，不复制上游“always detach”语义。
+			// 生图路径已对齐上游“always detach”语义（见
+			// openAIImagesDetachUpstreamContext）；这里用存活 ctx 只验证 direct 路由。
 			ctx := context.Background()
 			result, err := svc.ForwardImages(ctx, c, directImagesTestAccount(), body, parsed, "")
 			require.NoError(t, err)
