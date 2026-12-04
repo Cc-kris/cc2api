@@ -70,6 +70,8 @@ var codexQuotaExtraPrefixes = [...]string{
 const codexQuotaUpdatedAtKey = "codex_usage_updated_at"
 
 var schedulerNeutralExtraKeys = map[string]struct{}{
+	"codex_credits_snapshot":     {},
+	"codex_referral_snapshot":    {},
 	"grok_billing_snapshot":      {},
 	"session_window_utilization": {},
 }
