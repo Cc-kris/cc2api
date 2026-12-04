@@ -2844,7 +2844,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 		}
 	}
-	if account.Platform == PlatformOpenAI && (account.Type == AccountTypeAPIKey || account.IsOpenAIOAuthLike()) {
+	if account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey {
 		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDs(body)
 		if sanitizeErr != nil {
 			return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
@@ -3775,7 +3775,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	httpInvalidEncryptedContentRetryTried := false
 	agentTaskRecoveryTried := false
-	rejectedFieldRetryTried := false
+	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	compactRetried := false
 	retryCompact := func(resp *http.Response, status int, payload []byte) bool {
 		next, model := s.prepareOpenAICompactFallbackRetry(ctx, c, account, originalModel, body, status, payload, compactRetried)
@@ -3867,19 +3867,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
-			if !rejectedFieldRetryTried {
-				if next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); normErr != nil {
-					return nil, normErr
-				} else if changed {
-					rejectedFieldRetryTried = true
-					body = next
-					reqBody, err = (openAIRequestView{body: body}).Decode(c)
-					if err != nil {
-						return nil, err
-					}
-					deferredInput = nil
-					continue
+			if next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); normErr != nil {
+				return nil, normErr
+			} else if changed && rejectedFieldRetryState.Allow(next) {
+				body = next
+				reqBody, err = (openAIRequestView{body: body}).Decode(c)
+				if err != nil {
+					return nil, err
 				}
+				deferredInput = nil
+				continue
 			}
 			if !httpInvalidEncryptedContentRetryTried && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, respBody) {
 				if deferredInput != nil {
@@ -3902,6 +3899,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, invalidDigests)
 					}
 					httpInvalidEncryptedContentRetryTried = true
+					rejectedFieldRetryState.remember(body)
 					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying non-WSv2 request once after invalid_encrypted_content (account: %s)", account.Name)
 					continue
 				}
@@ -4247,6 +4245,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	compactRetried := false
 	requestRecoveryRetried := false
 	agentTaskRecoveryTried := false
+	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	retryCompact := func(resp *http.Response, status int, payload []byte) bool {
 		next, model := s.prepareOpenAICompactFallbackRetry(ctx, c, account, reqModel, body, status, payload, compactRetried)
 		if model == "" {
@@ -4334,12 +4333,18 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					return nil, accessErr
 				}
 			}
-			if resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried {
+			if resp.StatusCode == http.StatusBadRequest {
 				next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, errBody)
 				if normErr != nil {
 					return nil, normErr
 				}
-				if !changed && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, errBody) {
+				if changed {
+					if rejectedFieldRetryState.Allow(next) {
+						body = next
+						requestRecoveryRetried = true
+						continue
+					}
+				} else if !requestRecoveryRetried && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, errBody) {
 					next, changed, normErr = trimOpenAIEncryptedContentRetryBody(body)
 					if normErr != nil {
 						return nil, fmt.Errorf("prepare passthrough invalid encrypted_content retry: %w", normErr)
@@ -4349,12 +4354,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 							lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
 						}
 						s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, collectOpenAIEncryptedContentDigestsRaw(body))
+						body = next
+						requestRecoveryRetried = true
+						rejectedFieldRetryState.remember(body)
+						continue
 					}
-				}
-				if changed {
-					body = next
-					requestRecoveryRetried = true
-					continue
 				}
 			}
 		} else if resp.StatusCode >= 400 && account.Platform == PlatformOpenAI {
@@ -10080,9 +10084,10 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			changed = changed || orphanChanged
 		}
 	}
-	// The full input graph is repaired for both API-key and OAuth accounts:
-	// stripped item IDs must not leave outputs or item_reference nodes dangling,
-	// otherwise the upstream rejects the replayed history it already accepted.
+	// This entry services passthrough and WS payloads that bypass the Codex
+	// transform, so the full input graph is repaired for both API-key and OAuth
+	// accounts here. The HTTP non-passthrough OAuth path keeps using the Codex
+	// transform's item_reference pairing instead.
 	if next, idsChanged, idsErr := sanitizeOpenAIResponsesInputItemIDs(normalized); idsErr != nil {
 		return body, false, fmt.Errorf("sanitize websocket Responses input item IDs: %w", idsErr)
 	} else if idsChanged {
