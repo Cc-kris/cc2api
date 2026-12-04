@@ -305,21 +305,23 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 
 	if resp.StatusCode >= 400 {
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		// OAuth 账号的该端点普遍不可用（scope/代理拦截/端点未开放），这是
-		// 本地能力缺口而非账号健康信号：先回退本地 tiktoken 估算，且必须发生在
-		// 限流/冷却处理之前，避免把账号误判成不健康。
-		if account.Type == AccountTypeOAuth && isOpenAIOAuthInputTokensUnsupported(resp.StatusCode, respBody) {
-			writeOpenAIOAuthInputTokensFallback(c, account, prepared, resp.StatusCode)
+		// OAuth 账号的该端点普遍不可用（scope/代理拦截/端点未开放）。V07-R54/AC144
+		// 要求把它作为协议化“不支持”响应（404）返回，而不是伪造估算值；这类 401/403/404
+		// 是端点能力缺口而非账号健康信号，必须在限流/冷却处置之前返回，避免冷却账号。
+		if account.Type == AccountTypeOAuth && isOpenAIOAuthCountTokensUnsupported(resp.StatusCode) {
+			writeAnthropicCountTokensError(c, http.StatusNotFound, "not_found_error", "Token counting is not supported for this OpenAI account type")
+			return nil
+		}
+
+		// API Key 账号在明确 input_tokens-not-found 时同样是能力缺口：返回协议化 404，
+		// 且不进入限流副作用。其他上游错误继续按真实状态分类。
+		if isOpenAIInputTokensUnsupported(resp.StatusCode, respBody) {
+			writeAnthropicCountTokensError(c, http.StatusNotFound, "not_found_error", "Token counting is not supported by upstream")
 			return nil
 		}
 
 		if s.rateLimitService != nil {
 			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
-		}
-
-		if isOpenAIInputTokensUnsupported(resp.StatusCode, respBody) {
-			writeAnthropicCountTokensError(c, http.StatusNotFound, "not_found_error", "Token counting is not supported by upstream")
-			return nil
 		}
 
 		upstreamDetail := ""
@@ -465,31 +467,17 @@ func isOpenAIInputTokensUnsupported(statusCode int, body []byte) bool {
 	return strings.Contains(msg, "input_tokens") && strings.Contains(msg, "not found")
 }
 
-func writeOpenAIOAuthInputTokensFallback(c *gin.Context, account *Account, prepared *openAIInputTokensCountPrepared, statusCode int) {
-	estimated := openAIInputTokensFallbackMinimum
-	if got, err := estimateOpenAIInputTokens(prepared.Request); err == nil {
-		if got > 0 {
-			estimated = got
-		}
-		logger.L().Info("openai count_tokens: oauth fallback to local tiktoken estimate",
-			zap.Int64("account_id", account.ID),
-			zap.Int("upstream_status", statusCode),
-			zap.Int("estimated_input_tokens", estimated),
-			zap.String("upstream_model", prepared.UpstreamModel),
-		)
-	} else {
-		logger.L().Warn("openai count_tokens: oauth local tiktoken fallback failed, using minimum estimate",
-			zap.Int64("account_id", account.ID),
-			zap.Int("upstream_status", statusCode),
-			zap.Int("estimated_input_tokens", estimated),
-			zap.String("upstream_model", prepared.UpstreamModel),
-			zap.Error(err),
-		)
+// isOpenAIOAuthCountTokensUnsupported treats any 401/403/404 from the platform
+// input_tokens endpoint as a capability gap for OAuth accounts. The bridge must
+// answer with a protocolized 404 instead of synthesizing a count or cooling the
+// account (V07-R54/AC144).
+func isOpenAIOAuthCountTokensUnsupported(statusCode int) bool {
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	default:
+		return false
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"input_tokens": estimated,
-	})
 }
 
 // isOpenAIOAuthInputTokensUnsupported reports whether an OAuth upstream error
