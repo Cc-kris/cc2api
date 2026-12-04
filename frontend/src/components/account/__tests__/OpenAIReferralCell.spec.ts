@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import OpenAIReferralCell from '../OpenAIReferralCell.vue'
+import en from '@/i18n/locales/en'
+import zh from '@/i18n/locales/zh'
 import type { Account } from '@/types'
 import type { OpenAIReferralEligibility, OpenAIReferralRefreshResult } from '@/types/openaiReferrals'
 import { refreshOpenAIReferrals, sendOpenAIReferralInvite } from '@/api/admin/accounts'
@@ -104,6 +106,35 @@ describe('OpenAIReferralCell', () => {
     expect(wrapper.get('[data-testid="referral-count"]').text()).toContain('—')
     await completeForm(wrapper)
     expect(wrapper.get('[data-testid="referral-send"]').attributes('disabled')).toBeDefined()
+    // A manual refresh restores sending once fresh eligibility is available again.
+    await wrapper.get('[data-testid="referral-count"]').trigger('click')
+    await flushPromises()
+    await completeForm(wrapper)
+    expect(wrapper.get('[data-testid="referral-send"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('keeps the confirmed send visible when the post-send cache write fails', async () => {
+    vi.mocked(sendOpenAIReferralInvite).mockResolvedValue({
+      sent: true, email: 'friend@example.com', eligibility: { ...eligibility, available_invites: 0 }, cache_persisted: false, refresh_failed: false,
+    })
+    const wrapper = mountCell()
+    await open(wrapper)
+    await completeForm(wrapper)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.accounts.openaiReferral.sent:friend@example.com')
+    expect(wrapper.text()).toContain('admin.accounts.openaiReferral.cacheFailed')
+    expect(wrapper.get('[data-testid="referral-send"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(sendOpenAIReferralInvite).toHaveBeenCalledTimes(1)
+    // The refreshed live capacity is authoritative; a later manual query restores sending.
+    vi.mocked(refreshOpenAIReferrals).mockResolvedValue({ eligibility: { ...eligibility, available_invites: 1 }, cache_persisted: true })
+    await wrapper.get('[data-testid="referral-count"]').trigger('click')
+    await flushPromises()
+    await completeForm(wrapper)
+    expect(wrapper.get('[data-testid="referral-send"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -137,5 +168,28 @@ describe('OpenAIReferralCell', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="referral-count"]').text()).toContain('—')
     wrapper.unmount()
+  })
+})
+
+describe('openai referral locale parity', () => {
+  const keys = [
+    'available', 'invite', 'fromAccount', 'personal', 'workspace', 'email', 'consent',
+    'send', 'sending', 'sent', 'queryHint', 'checkedAt', 'unavailable', 'invalidEmail',
+    'rejected', 'alreadyInvited', 'rateLimited', 'sendUnknown', 'programChanged',
+    'consentRequired', 'shadowHint', 'cacheFailed', 'refreshFailed',
+  ]
+
+  it.each([['en', en], ['zh', zh]] as const)('%s defines every referral state message', (_name, messages) => {
+    const referral = (messages as any).admin.accounts.openaiReferral as Record<string, string>
+    for (const key of keys) {
+      expect(typeof referral[key], key).toBe('string')
+      expect(referral[key].trim(), key).not.toBe('')
+    }
+  })
+
+  it('keeps the uncertain-send warning localized', () => {
+    const english = (en as any).admin.accounts.openaiReferral.sendUnknown
+    const chinese = (zh as any).admin.accounts.openaiReferral.sendUnknown
+    expect(chinese).not.toBe(english)
   })
 })
