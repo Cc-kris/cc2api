@@ -144,15 +144,19 @@ func TestGPT61TerraAPIKeyManifestFields(t *testing.T) {
 	}
 	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max", "ultra"}, efforts)
 
-	// Non-Terra entries keep the conservative defaults and omit Terra-only fields.
+	// Non-Terra entries keep the conservative fallback values instead of Terra's
+	// published descriptor. T12b restored the complete upstream descriptor
+	// contract, which always carries these (Terra-only) fields.
 	plain := convertOpenAIModelListToCodexManifest([]byte(`{"object":"list","data":[{"id":"gpt-5.4","owned_by":"openai"}]}`))
 	var plainEnvelope struct {
 		Models []map[string]any `json:"models"`
 	}
 	require.NoError(t, json.Unmarshal(plain, &plainEnvelope))
 	require.Len(t, plainEnvelope.Models, 1)
-	require.NotContains(t, plainEnvelope.Models[0], "context_window")
-	require.NotContains(t, plainEnvelope.Models[0], "tool_mode")
+	require.Contains(t, plainEnvelope.Models[0], "context_window")
+	require.EqualValues(t, 272000, plainEnvelope.Models[0]["context_window"])
+	require.Contains(t, plainEnvelope.Models[0], "tool_mode")
+	require.Nil(t, plainEnvelope.Models[0]["tool_mode"])
 }
 
 func newTerraValidationAccount(accountType, mappedModel string) *Account {

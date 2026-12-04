@@ -2,7 +2,6 @@ package handler
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -12,20 +11,48 @@ import (
 )
 
 // CodexModels serves the live capability manifest used by Codex Desktop.
+//
+// Groups with explicit account model mappings are generated locally; otherwise
+// ChatGPT manifests are proxied verbatim and custom API key manifests receive
+// provider-compatibility normalization plus short-lived caching. OpenAI groups
+// additionally apply the fork's retired-model filter and manifest-group
+// redirection; Grok groups keep the passthrough manifest.
 func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	apiKey, ok := servermiddleware.GetAPIKeyFromContext(c)
 	if !ok || apiKey.Group == nil {
 		h.errorResponse(c, http.StatusUnauthorized, "invalid_request_error", "API key group is required")
 		return
 	}
-	if apiKey.Group.Platform != service.PlatformOpenAI && apiKey.Group.Platform != service.PlatformGrok {
+	switch apiKey.Group.Platform {
+	case service.PlatformOpenAI, service.PlatformGrok, service.PlatformComposite:
+	default:
 		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Codex models manifest is only available for OpenAI-compatible groups")
+		return
+	}
+
+	ifNoneMatch := c.GetHeader("If-None-Match")
+	configuredManifest, configured, err := h.gatewayService.BuildGroupConfiguredCodexModelsManifest(
+		c.Request.Context(),
+		apiKey.Group,
+		ifNoneMatch,
+	)
+	if err != nil {
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
+		return
+	}
+	if configured {
+		writeCodexModelsManifestResponse(c, configuredManifest)
 		return
 	}
 
 	manifestGroupID := apiKey.GroupID
 	if apiKey.Group.Platform == service.PlatformOpenAI {
-		var err error
 		manifestGroupID, err = h.gatewayService.ResolveCodexModelsManifestGroupID(c.Request.Context(), apiKey.GroupID)
 		if err != nil {
 			h.errorResponse(c, http.StatusServiceUnavailable, "configuration_error", "Codex models manifest configuration is unavailable")
@@ -38,7 +65,10 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		maxAccountSwitches = 3
 	}
 	failedAccountIDs := make(map[int64]struct{})
-	for switchCount := 0; ; switchCount++ {
+	switchCount := 0
+	var lastUpstreamErr error
+
+	for {
 		var account *service.Account
 		var release func()
 		var selectErr error
@@ -57,15 +87,24 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 			account, selectErr = h.gatewayService.SelectAccountForModelWithExclusions(c.Request.Context(), manifestGroupID, "", "", failedAccountIDs)
 		}
 		if selectErr != nil {
+			if c.Request.Context().Err() != nil {
+				return
+			}
+			if lastUpstreamErr != nil {
+				h.errorResponse(c, infraerrors.Code(lastUpstreamErr), "upstream_error", infraerrors.Message(lastUpstreamErr))
+				return
+			}
 			h.errorResponse(c, http.StatusServiceUnavailable, "upstream_error", "No available compatible accounts")
 			return
 		}
+		// 让 ops 错误日志携带实际选中的上游账号，便于定位失效账号（#4544）。
+		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// OpenAI 分组的清单要按分组账号过滤退役模型并重算 ETag（V02-T18），所以不把客户端的
 		// If-None-Match 转给上游：上游 304 时网关拿不到 body，无法判断过滤后的内容是否变化。
 		// 条件请求改在网关这一侧按最终 ETag 判断。Grok 分组保持原样透传。
-		upstreamIfNoneMatch := c.GetHeader("If-None-Match")
-		if apiKey.Group.Platform == service.PlatformOpenAI {
+		upstreamIfNoneMatch := ifNoneMatch
+		if apiKey.Group.Platform == service.PlatformOpenAI || apiKey.Group.Platform == service.PlatformComposite {
 			upstreamIfNoneMatch = ""
 		}
 		manifest, fetchErr := h.gatewayService.FetchCodexModelsManifest(c.Request.Context(), account, c.Query("client_version"), upstreamIfNoneMatch)
@@ -73,11 +112,39 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 			release()
 		}
 		if fetchErr != nil {
+			if c.Request.Context().Err() != nil {
+				return
+			}
 			if service.IsRetryableCodexModelsManifestError(fetchErr) && switchCount < maxAccountSwitches {
 				failedAccountIDs[account.ID] = struct{}{}
+				switchCount++
+				lastUpstreamErr = fetchErr
 				continue
 			}
 			h.errorResponse(c, infraerrors.Code(fetchErr), "upstream_error", infraerrors.Message(fetchErr))
+			return
+		}
+
+		if err := h.gatewayService.CompleteAPIKeyCodexModelsManifestForClient(manifest, account); err != nil {
+			if c.Request.Context().Err() != nil {
+				return
+			}
+			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to complete Codex models manifest")
+			return
+		}
+		// OpenAI 的 ETag 在退役过滤之后才最终确定，因此这里不让 Merge 提前做 304 判定。
+		mergeIfNoneMatch := ifNoneMatch
+		if apiKey.Group.Platform == service.PlatformOpenAI {
+			mergeIfNoneMatch = ""
+		}
+		if err := h.gatewayService.MergeGroupConfiguredCodexModels(c.Request.Context(), apiKey.Group, manifest, mergeIfNoneMatch); err != nil {
+			if c.Request.Context().Err() != nil {
+				return
+			}
+			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
+			return
+		}
+		if c.Request.Context().Err() != nil {
 			return
 		}
 
@@ -88,37 +155,33 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 				etag = service.CodexModelsManifestETag(body)
 			}
 			c.Header("ETag", etag)
-			if codexManifestETagMatches(c.GetHeader("If-None-Match"), etag) {
+			if service.CodexModelsManifestETagMatches(ifNoneMatch, etag) {
 				c.Status(http.StatusNotModified)
+				c.Writer.WriteHeaderNow()
 				return
 			}
 			c.Data(http.StatusOK, "application/json", body)
 			return
 		}
 
-		if manifest.ETag != "" {
-			c.Header("ETag", manifest.ETag)
-		}
-		if manifest.NotModified {
-			c.Status(http.StatusNotModified)
-			return
-		}
-		c.Data(http.StatusOK, "application/json", manifest.Body)
+		writeCodexModelsManifestResponse(c, manifest)
 		return
 	}
 }
 
-// codexManifestETagMatches 判断客户端 If-None-Match 是否命中当前 ETag（弱比较，支持列表和 *）。
-func codexManifestETagMatches(ifNoneMatch, etag string) bool {
-	etag = strings.TrimPrefix(strings.TrimSpace(etag), "W/")
-	if etag == "" {
-		return false
+func writeCodexModelsManifestResponse(c *gin.Context, manifest *service.CodexModelsManifest) {
+	if manifest == nil {
+		c.Status(http.StatusInternalServerError)
+		c.Writer.WriteHeaderNow()
+		return
 	}
-	for _, candidate := range strings.Split(ifNoneMatch, ",") {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == etag {
-			return true
-		}
+	if manifest.ETag != "" {
+		c.Header("ETag", manifest.ETag)
 	}
-	return false
+	if manifest.NotModified {
+		c.Status(http.StatusNotModified)
+		c.Writer.WriteHeaderNow()
+		return
+	}
+	c.Data(http.StatusOK, "application/json", manifest.Body)
 }

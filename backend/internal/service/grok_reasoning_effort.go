@@ -20,6 +20,22 @@ func GrokSupportsXHighReasoningEffort(model string) bool {
 	}
 }
 
+// grokSupportsReasoningEffort reports whether the upstream model accepts a
+// configurable reasoning effort. Catalog construction and text forwarding share
+// this list so the manifest never advertises an effort the upstream rejects.
+func grokSupportsReasoningEffort(model string) bool {
+	model = strings.ToLower(xai.StripGrokProviderPrefix(strings.TrimSpace(model)))
+	switch model {
+	case "grok-4.5", "grok-4.5-latest", "grok-4.6", "grok-4.6-latest",
+		"grok-4.3", "grok-4.3-latest",
+		"grok-3-mini", "grok-3-mini-fast", "grok-4.20-0309-reasoning",
+		"grok-4.20-reasoning", "grok-4.20-multi-agent-0309":
+		return true
+	default:
+		return false
+	}
+}
+
 // normalizeGrokHighReasoningEffort changes only the higher effort variants.
 // It is applied after routing selects the upstream model, and does not change
 // protocol selection or the other reasoning options accepted by that endpoint.

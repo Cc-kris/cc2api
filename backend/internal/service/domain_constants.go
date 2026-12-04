@@ -47,6 +47,8 @@ const (
 	PlatformKimi        = domain.PlatformKimi
 	PlatformZhipu       = domain.PlatformZhipu
 	PlatformDeepSeek    = domain.PlatformDeepSeek
+	// PlatformComposite 仅为目录/清单子系统保留的组合平台标识，不登记为具体平台。
+	PlatformComposite = domain.PlatformComposite
 )
 
 // AllowedQuotaPlatforms 是允许设置 user × platform quota 的平台列表（单一权威来源）。

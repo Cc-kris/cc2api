@@ -1824,6 +1824,12 @@ func (s *openAIWSSilentRetryAccountRepoStub) ListByGroup(ctx context.Context, gr
 	return accounts, nil
 }
 
+// ListSchedulableByGroupID lets the Codex manifest's configured-model lookup
+// run against this stub without dereferencing the embedded nil repository.
+func (s *openAIWSSilentRetryAccountRepoStub) ListSchedulableByGroupID(ctx context.Context, groupID int64) ([]service.Account, error) {
+	return s.ListByGroup(ctx, groupID)
+}
+
 func (s *openAIWSSilentRetryAccountRepoStub) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
 	accounts := make([]service.Account, 0, len(s.accounts))
 	for _, account := range s.accounts {

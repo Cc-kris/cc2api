@@ -781,6 +781,12 @@ type GatewayService struct {
 	localResponseCacheStatsOnce  sync.Once
 	localResponseCacheStatsQueue chan string
 	semanticCacheWriter          *SemanticCacheAsyncWriter
+
+	// compositeResolver is retained for the Codex directory subsystem, which can
+	// resolve opaque public aliases against composite group routes. The fork does
+	// not expose composite groups in the admin UI, so this is nil in production
+	// and only populated by tests.
+	compositeResolver *CompositeRouteResolver
 }
 
 // NewGatewayService creates a new GatewayService
