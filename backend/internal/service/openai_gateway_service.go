@@ -2801,6 +2801,28 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if account.IsGrok() {
 		return s.forwardGrokResponses(ctx, c, account, body, originalModel, reqStream, startTime)
 	}
+	if account.IsOpenAIApiKey() {
+		// API-key Responses upstreams reject two semantically empty shapes:
+		// parallel_tool_calls without tools, and replayed reasoning history when
+		// the request explicitly disables server-side storage. Both rewrites are
+		// local to the input graph and leave previous_response_id (and every
+		// other byte) untouched so continuation still works.
+		if next, changed, normalizeErr := normalizeOpenAIParallelToolCallsWithoutTools(body); normalizeErr != nil {
+			return nil, normalizeErr
+		} else if changed {
+			body = next
+			originalBody = next
+		}
+		if next, changed, normalizeErr := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body, isOpenAIResponsesCompactPath(c)); normalizeErr != nil {
+			return nil, normalizeErr
+		} else if changed {
+			body = next
+			originalBody = next
+		}
+		reqModel, reqStream, promptCacheKey = extractOpenAIRequestMetaFromBody(body)
+		originalModel = reqModel
+		ctx = upstreamErrorModelContext(ctx, []string{originalModel})
+	}
 	if (account.Platform == PlatformKimi || account.Platform == PlatformZhipu) ||
 		(account.Platform == PlatformDeepSeek && !account.UsesNativeResponsesForDomesticProvider()) {
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
