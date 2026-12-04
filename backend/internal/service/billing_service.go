@@ -83,6 +83,7 @@ type ModelPricing struct {
 	InputPricePerToken             float64 // 每token输入价格 (USD)
 	InputPricePerTokenPriority     float64 // priority service tier 下每token输入价格 (USD)
 	ImageInputPricePerToken        float64 // 图片输入 token 价格 (USD)；0 时回退到文本输入价（V03-T14）
+	ImageCacheReadPricePerToken    float64 // 图片缓存输入价格 (USD)；0 时沿用 CacheReadPricePerToken
 	OutputPricePerToken            float64 // 每token输出价格 (USD)
 	OutputPricePerTokenPriority    float64 // priority service tier 下每token输出价格 (USD)
 	CacheCreationPricePerToken     float64 // 缓存创建每token价格 (USD)
@@ -170,6 +171,7 @@ func serviceTierCostMultiplier(serviceTier string) float64 {
 type UsageTokens struct {
 	InputTokens           int
 	ImageInputTokens      int // InputTokens 中图片部分的数量（子集，不是额外 token）；0 时按原口径计费
+	ImageCacheReadTokens  int // 图片缓存命中 token（CacheReadTokens 中图片部分，子集）
 	OutputTokens          int
 	CacheCreationTokens   int
 	CacheReadTokens       int
@@ -653,6 +655,7 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 				LongContextThresholdInclusive:  litellmPricing.LongContextThresholdInclusive,
 				FastCostMultiplier:             litellmPricing.FastCostMultiplier,
 				ImageInputPricePerToken:        litellmPricing.InputCostPerImageToken,
+				ImageCacheReadPricePerToken:    litellmPricing.CacheReadInputImageTokenCost,
 				ImageOutputPricePerToken:       litellmPricing.OutputCostPerImageToken,
 			}), nil
 		}
@@ -898,6 +901,10 @@ func (s *BillingService) computeTokenBreakdown(
 	bd.CacheCreationCost = s.computeCacheCreationCost(pricing, tokens)
 
 	bd.CacheReadCost = float64(tokens.CacheReadTokens) * cacheReadPrice
+	// 图片缓存命中按独立费率计费；只拆分明确回传的图片缓存明细，且不超过总缓存量。
+	if imageCached := min(max(tokens.ImageCacheReadTokens, 0), max(tokens.CacheReadTokens, 0)); imageCached > 0 && pricing.ImageCacheReadPricePerToken > 0 {
+		bd.CacheReadCost = float64(tokens.CacheReadTokens-imageCached)*cacheReadPrice + float64(imageCached)*pricing.ImageCacheReadPricePerToken
+	}
 	if appliesLongContext {
 		bd.CacheCreationCost *= longCtxInputMultiplier
 		bd.CacheReadCost *= longCtxCacheReadMultiplier

@@ -7410,6 +7410,9 @@ func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
 	if src.ImageInputTokens > 0 {
 		dst.ImageInputTokens = src.ImageInputTokens
 	}
+	if src.ImageCacheReadTokens > 0 {
+		dst.ImageCacheReadTokens = src.ImageCacheReadTokens
+	}
 	if src.OutputTokens > 0 {
 		dst.OutputTokens = src.OutputTokens
 	}
@@ -8695,13 +8698,19 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 
 	// Calculate cost
+	// 图片缓存命中 token 已包含在 image 输入内；非缓存图片输入要扣除图片缓存部分，
+	// 再按 actualInputTokens（已扣缓存）封顶，避免图片输入超过非缓存总输入。
+	imageCacheReadTokens := max(result.Usage.ImageCacheReadTokens, 0)
+	imageInputNonCached := max(result.Usage.ImageInputTokens-imageCacheReadTokens, 0)
+	imageInputNonCached = min(imageInputNonCached, actualInputTokens)
 	tokens := UsageTokens{
-		InputTokens:         actualInputTokens,
-		ImageInputTokens:    min(result.Usage.ImageInputTokens, actualInputTokens),
-		OutputTokens:        result.Usage.OutputTokens,
-		CacheCreationTokens: result.Usage.CacheCreationInputTokens,
-		CacheReadTokens:     result.Usage.CacheReadInputTokens,
-		ImageOutputTokens:   result.Usage.ImageOutputTokens,
+		InputTokens:          actualInputTokens,
+		ImageInputTokens:     imageInputNonCached,
+		ImageCacheReadTokens: imageCacheReadTokens,
+		OutputTokens:         result.Usage.OutputTokens,
+		CacheCreationTokens:  result.Usage.CacheCreationInputTokens,
+		CacheReadTokens:      result.Usage.CacheReadInputTokens,
+		ImageOutputTokens:    result.Usage.ImageOutputTokens,
 	}
 
 	standaloneSearch := input.StandaloneSearchQuote != nil
