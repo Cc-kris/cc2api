@@ -134,7 +134,12 @@ func streamDataIsSemanticOutput(payload []byte, event string, anthropic bool) bo
 	switch event {
 	case "response.completed", "response.incomplete":
 		return true
-	case "response.created", "response.in_progress", "response.queued", "ping", "response.output_item.added", "response.content_part.added":
+	// Queuing and moderation metadata never commit model output; a following
+	// overload must stay safe to retry.
+	case "response.created", "response.in_progress", "response.queued", "response.metadata",
+		"codex.rate_limits", "codex.response.metadata", "ping":
+		return false
+	case "response.output_item.added", "response.content_part.added":
 		item := gjson.GetBytes(payload, "item")
 		switch item.Get("type").String() {
 		case "image_generation_call":
