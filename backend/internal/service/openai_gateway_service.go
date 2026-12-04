@@ -2844,7 +2844,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 		}
 	}
-	if account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey {
+	if account.Platform == PlatformOpenAI && (account.Type == AccountTypeAPIKey || account.IsOpenAIOAuthLike()) {
 		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDs(body)
 		if sanitizeErr != nil {
 			return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
@@ -10059,6 +10059,12 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		return normalized, changed, err
 	}
 	if account.IsOpenAIOAuthLike() {
+		if next, legacyChanged, legacyErr := normalizeOpenAIResponsesLegacyIngress(normalized); legacyErr != nil {
+			return body, false, legacyErr
+		} else if legacyChanged {
+			normalized = next
+			changed = true
+		}
 		if next, metadataChanged, metadataErr := stripOpenAIInternalInputMetadataBytes(normalized); metadataErr != nil {
 			return body, false, metadataErr
 		} else if metadataChanged {
@@ -10073,6 +10079,15 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			normalized = orphanSafeBody
 			changed = changed || orphanChanged
 		}
+	}
+	// The full input graph is repaired for both API-key and OAuth accounts:
+	// stripped item IDs must not leave outputs or item_reference nodes dangling,
+	// otherwise the upstream rejects the replayed history it already accepted.
+	if next, idsChanged, idsErr := sanitizeOpenAIResponsesInputItemIDs(normalized); idsErr != nil {
+		return body, false, fmt.Errorf("sanitize websocket Responses input item IDs: %w", idsErr)
+	} else if idsChanged {
+		normalized = next
+		changed = true
 	}
 	if account.IsOpenAIOAuthLike() && !opts.Compact {
 		webSearchBody, webSearchChanged, webSearchErr := ensureOpenAIOAuthWebSearchToolForHistoryBody(normalized, responsesLite)
