@@ -62,3 +62,9 @@ func (c *tempUnschedCache) RecordOpenAIAPIKeyHealthFailure(ctx context.Context, 
 	}
 	return count, tripped == 1, nil
 }
+
+// ResetOpenAIAPIKeyHealthFailures clears the rolling failure window for an account.
+// Both keys are deleted so a subsequent failure sequence starts counting from zero.
+func (c *tempUnschedCache) ResetOpenAIAPIKeyHealthFailures(ctx context.Context, accountID int64) error {
+	return c.rdb.Del(ctx, c.openAIAPIKeyHealthKeys(accountID)...).Err()
+}

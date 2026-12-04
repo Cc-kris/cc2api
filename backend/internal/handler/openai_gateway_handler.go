@@ -940,9 +940,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if account.Type == service.AccountTypeOAuth {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
 			}
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, result.FirstTokenMs)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
 		} else {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, nil)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, nil)
 		}
 		if result != nil && result.DuplicateSuppressed {
 			reqLog.Info("openai.image_bridge_duplicate_suppressed",
@@ -1423,9 +1423,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		if chatStreamFailure == nil {
 			if result != nil {
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, result.FirstTokenMs)
+				h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
 			} else {
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, nil)
+				h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, nil)
 			}
 		}
 		userAgent := c.GetHeader("User-Agent")
@@ -2867,7 +2867,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if account.Type == service.AccountTypeOAuth {
 					h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, result.ResponseHeaders)
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, result.FirstTokenMs)
+				h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 				upstreamAttempts := usageUpstreamAttemptsSnapshot(c)
@@ -3121,7 +3121,7 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 			zap.String("request_id", result.RequestID),
 		)
 	}
-	h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, true, result.FirstTokenMs)
+	h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, true, result.FirstTokenMs)
 	codexImageExtension, _ := c.Get(service.OpenAICodexImageGenerationExtensionContextKey)
 	codexImageExtensionEnabled, _ := codexImageExtension.(bool)
 	codexSystemBackground, _ := c.Get(service.OpenAICodexSystemBackgroundContextKey)

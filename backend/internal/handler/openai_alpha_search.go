@@ -145,7 +145,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			return h.gatewayService.ForwardAlphaSearch(ctx, c, account, forwardBody)
 		}()
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, time.Since(attemptStarted).Milliseconds())
-		h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, err == nil && result != nil, nil)
+		h.gatewayService.ReportOpenAIAccountScheduleResultForAccount(account, err == nil && result != nil, nil)
 		if err == nil && result != nil {
 			upstreamEndpoint := result.UpstreamEndpoint
 			if upstreamEndpoint == "" {
