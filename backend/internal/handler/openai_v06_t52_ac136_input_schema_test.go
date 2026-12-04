@@ -2,8 +2,10 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -14,15 +16,18 @@ import (
 //   - explicit `instructions` is preserved verbatim; a system-role message in
 //     `input` is promoted in input order ahead of the explicit instructions and
 //     removed from `input`; developer-role messages are left in place.
-//   - empty/whitespace `instructions` gets the OAuth default; promoted system
-//     text precedes that default when both apply.
+//   - empty/whitespace `instructions` gets the OAuth default (the real Codex
+//     base prompt for the model); promoted system text precedes that default
+//     when both apply.
 //   - big integers and high-precision decimals inside function tool `parameters`
 //     survive the schema repair/sanitize pass byte-for-byte.
 //
 // Everything runs against the real handler/service with an in-process synthetic
 // upstream; no network, no login, no real credential.
 
-const ac136DefaultInstructions = "You are a helpful coding assistant."
+// ac136DefaultInstructions mirrors the synthesized default for gpt-5.4: the
+// real Codex base prompt selected by model, not the legacy placeholder.
+var ac136DefaultInstructions = strings.TrimSpace(openai.CodexBaseInstructionsForModel("gpt-5.4"))
 
 func ac136InputSchemaOAuthAccount(id int64) service.Account {
 	return service.Account{

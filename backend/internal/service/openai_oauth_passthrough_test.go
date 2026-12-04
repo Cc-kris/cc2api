@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -111,6 +112,101 @@ func TestOpenAIGatewayService_ResponsesUnknownModelDoesNotFallbackToGPT54(t *tes
 	require.Equal(t, "gpt6", gjson.GetBytes(upstream.lastBody, "model").String())
 	require.NotEqual(t, "gpt-5.4", gjson.GetBytes(upstream.lastBody, "model").String())
 	require.True(t, rec.Code >= http.StatusBadRequest)
+}
+
+// forwardOAuthResponsesForUpstreamBody drives the OAuth /v1/responses path with
+// a synthetic upstream that captures the wire body. Everything is offline.
+func forwardOAuthResponsesForUpstreamBody(t *testing.T, body []byte) []byte {
+	t.Helper()
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &httpUpstreamRecorder{err: errors.New("stop after capture")}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{
+		ID:          124,
+		Name:        "openai-oauth",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{
+			"access_token":       "oauth-token",
+			"chatgpt_account_id": "chatgpt-acc",
+		},
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+	require.Error(t, err)
+	require.Nil(t, result)
+	require.NotEmpty(t, upstream.lastBody)
+	return upstream.lastBody
+}
+
+func TestOpenAIGatewayService_OAuthResponsesPromotesSystemMessageWithoutDuplication(t *testing.T) {
+	const systemPrompt = "Unique system prefix for Responses token accounting."
+	const existingInstructions = "Existing instructions."
+	body := []byte(`{"model":"gpt-5.4","stream":false,"instructions":"` + existingInstructions + `","input":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"hello"}]}`)
+
+	upstreamBody := forwardOAuthResponsesForUpstreamBody(t, body)
+
+	require.Equal(t, systemPrompt+"\n\n"+existingInstructions, gjson.GetBytes(upstreamBody, "instructions").String())
+	require.Equal(t, int64(1), gjson.GetBytes(upstreamBody, "input.#").Int())
+	require.Equal(t, "user", gjson.GetBytes(upstreamBody, "input.0.role").String())
+	require.Equal(t, 1, strings.Count(string(upstreamBody), systemPrompt))
+}
+
+func TestOpenAIGatewayService_OAuthResponsesJsonObjectKeepsSystemMessageInInput(t *testing.T) {
+	const systemPrompt = "Return JSON only."
+	body := []byte(`{"model":"gpt-5.4","stream":false,"instructions":"Existing.","text":{"format":{"type":" JSON_OBJECT "}},"input":[{"role":"system","content":"` + systemPrompt + `"},{"role":"user","content":"symbol data"}]}`)
+
+	upstreamBody := forwardOAuthResponsesForUpstreamBody(t, body)
+
+	require.Equal(t, systemPrompt+"\n\nExisting.", gjson.GetBytes(upstreamBody, "instructions").String())
+	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.#").Int())
+	require.Equal(t, "developer", gjson.GetBytes(upstreamBody, "input.0.role").String())
+	require.Equal(t, systemPrompt, gjson.GetBytes(upstreamBody, "input.0.content").String())
+	require.Equal(t, 2, strings.Count(string(upstreamBody), systemPrompt))
+}
+
+func TestOpenAIGatewayService_OAuthResponsesKeepsMixedSystemContentInInput(t *testing.T) {
+	const systemPrompt = "Inspect this reference image."
+	body := []byte(`{"model":"gpt-5.4","stream":false,"instructions":"Existing.","input":[{"role":"system","content":[{"type":"input_text","text":"` + systemPrompt + `"},{"type":"input_image","image_url":"https://example.com/reference.png"}]},{"role":"user","content":"hello"}]}`)
+
+	upstreamBody := forwardOAuthResponsesForUpstreamBody(t, body)
+
+	require.Equal(t, systemPrompt+"\n\nExisting.", gjson.GetBytes(upstreamBody, "instructions").String())
+	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.#").Int())
+	require.Equal(t, "developer", gjson.GetBytes(upstreamBody, "input.0.role").String())
+	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "input.0.content.#").Int())
+	require.Equal(t, "input_image", gjson.GetBytes(upstreamBody, "input.0.content.1.type").String())
+}
+
+func TestOpenAIGatewayService_OAuthResponsesMissingInstructionsGetsRealCodexDefault(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.1-codex-max","stream":false,"input":"hi"}`)
+
+	upstreamBody := forwardOAuthResponsesForUpstreamBody(t, body)
+
+	instructions := strings.TrimSpace(gjson.GetBytes(upstreamBody, "instructions").String())
+	require.Equal(t, strings.TrimSpace(defaultCodexSynthInstructions("gpt-5.1-codex-max")), instructions)
+	require.NotEqual(t, "You are a helpful coding assistant.", instructions)
+}
+
+func TestOpenAIGatewayService_OAuthResponsesAddsEncryptedReasoningInclude(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","stream":false,"reasoning":{"effort":"high"},"include":["web_search_call.action.sources"],"input":"hi"}`)
+
+	upstreamBody := forwardOAuthResponsesForUpstreamBody(t, body)
+
+	include := gjson.GetBytes(upstreamBody, "include")
+	require.True(t, include.IsArray())
+	require.Len(t, include.Array(), 2)
+	require.Equal(t, "web_search_call.action.sources", include.Array()[0].String())
+	require.Equal(t, "reasoning.encrypted_content", include.Array()[1].String())
 }
 
 func TestOpenAIGatewayService_OAuthMessagesBridgeDoesNotInjectDefaultInstructions(t *testing.T) {
