@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/google/wire"
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 )
 
 // BuildInfo contains build information
@@ -681,6 +682,25 @@ func ProvideAPIKeyAuthCacheInvalidator(apiKeyService *APIKeyService) APIKeyAuthC
 	return apiKeyService
 }
 
+// ProvideImageTaskService 构造异步图片任务服务。
+//
+// 对象存储是异步图片任务的启用前提：仅当 image_storage 开关打开且凭证齐全时，
+// 服务才启用，并挂上把结果转存到对象存储的 uploader；否则功能整体禁用
+// （handler 返回 404，不创建任务、不写 Redis），从而避免大 base64 结果撑爆 Redis。
+func ProvideImageTaskService(store ImageTaskStore, storage ImageStorage, cfg *config.Config) *ImageTaskService {
+	if !cfg.ImageStorage.Active() {
+		if cfg.ImageStorage.Enabled {
+			// 列出具体缺失的键名，不回显任何配置值。若这些键其实已在环境变量里设过，
+			// 说明它们没被读进来（见 config.setDefaults 中为 image_storage 注册的默认值）。
+			logger.L().Warn("image_storage.enabled is true but object storage is not fully configured; async image tasks are disabled",
+				zap.Strings("missing_keys", cfg.ImageStorage.MissingCredentialKeys()))
+		}
+		return NewImageTaskService(store)
+	}
+	uploader := NewImageResultUploader(storage, cfg.ImageStorage.Prefix, cfg.ImageStorage.MaxDownloadByte, nil)
+	return NewImageTaskServiceWithUploader(store, uploader, defaultImageTaskTTL, defaultImageTaskExecutionTimeout)
+}
+
 // ProvideBackupService creates and starts BackupService
 func ProvideBackupService(
 	settingRepo SettingRepository,
@@ -830,6 +850,7 @@ var ProviderSet = wire.NewSet(
 	ProvideSemanticCacheAsyncWriter,
 	ProvideGatewayService,
 	ProvideOpenAIGatewayService,
+	ProvideImageTaskService,
 	ProvideSeedaceVideoService,
 	NewSeedaceVideoHistoryService,
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),
