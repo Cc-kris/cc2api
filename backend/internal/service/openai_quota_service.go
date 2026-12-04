@@ -238,21 +238,32 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 // CachePostResetSnapshot persists the credits and usage windows observed after a reset.
 func (s *OpenAIQuotaService) CachePostResetSnapshot(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage) error {
 	if usage == nil {
-		return s.CacheResetCreditsSnapshot(ctx, accountID, nil)
+		return s.cacheResetCreditsSnapshot(ctx, accountID, nil, nil)
 	}
-	return s.CacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits)
+	return s.cacheResetCreditsSnapshot(
+		ctx,
+		accountID,
+		usage.RateLimitResetCredits,
+		buildOpenAIAutoResetUsageUpdates(usage, time.Now()),
+	)
 }
 
-// CacheResetCreditsSnapshot persists a complete reset-credit snapshot so the
-// admin card can be rehydrated without another upstream round-trip. A rejected
-// snapshot leaves the previous cache intact; callers treat that as a partial
-// success because the upstream read itself is still valid.
+// CacheResetCreditsSnapshot persists a complete reset-credit snapshot after an
+// explicit UI refresh. The snapshot is written to the account that was queried
+// (for a spark shadow that is the shadow row, even though the credits belong to
+// its parent) because it is a per-row display cache: each row caches exactly
+// what its own card renders, and shadows cannot consume credits anyway.
+//
+// Missing expiration details leave the old cache intact: a snapshot claiming
+// N>0 available credits without their expiration timestamps cannot be aged out
+// by readers, so it would keep showing (and offering to consume) credits that
+// already expired. Callers must treat this rejection as a partial success — the
+// upstream read itself is still valid.
 func (s *OpenAIQuotaService) CacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *OpenAIRateLimitResetCredits) error {
-	// Missing expiration details leave the old cache intact: a snapshot claiming
-	// N>0 available credits without their expiration timestamps cannot be aged
-	// out by readers, so it would keep showing (and offering to consume) credits
-	// that already expired. Callers treat this rejection as a partial success —
-	// the upstream read itself is still valid.
+	return s.cacheResetCreditsSnapshot(ctx, accountID, credits, nil)
+}
+
+func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *OpenAIRateLimitResetCredits, updates map[string]any) error {
 	if credits == nil || (credits.AvailableCount > 0 && len(credits.Credits) == 0) {
 		return infraerrors.New(
 			http.StatusBadGateway,
@@ -260,7 +271,10 @@ func (s *OpenAIQuotaService) CacheResetCreditsSnapshot(ctx context.Context, acco
 			"failed to refresh reset-credit expiration details; cached data was preserved",
 		)
 	}
-	updates := map[string]any{openaiQuotaResetCreditsKey: credits}
+	if updates == nil {
+		updates = make(map[string]any, 1)
+	}
+	updates[openaiQuotaResetCreditsKey] = credits
 	if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
 		return infraerrors.New(
 			http.StatusInternalServerError,

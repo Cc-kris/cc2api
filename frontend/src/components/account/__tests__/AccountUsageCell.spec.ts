@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { getCurrentInstance, shallowRef } from 'vue'
 import { createI18n } from 'vue-i18n'
 import AccountUsageCell from '../AccountUsageCell.vue'
+import OpenAIQuotaResetCell from '../OpenAIQuotaResetCell.vue'
 import UsageProgressBar from '../UsageProgressBar.vue'
 import en from '@/i18n/locales/en'
 import zh from '@/i18n/locales/zh'
@@ -1001,5 +1002,69 @@ describe('AccountUsageCell', () => {
     expect(reauth.text()).toContain('admin.accounts.needsReauth')
     expect(reauth.get('[data-test="probe-controls"]').attributes('data-show')).toBe('false')
     reauth.unmount()
+  })
+
+  it('OpenAI 重置成功后 5 秒内不重复拉取 usage，窗口结束后恢复', async () => {
+    getUsage.mockResolvedValue({
+      five_hour: {
+        utilization: 18,
+        resets_at: '2099-03-07T12:00:00Z',
+        remaining_seconds: 3600,
+        window_stats: { requests: 9, tokens: 900, cost: 0.09, standard_cost: 0.09, user_cost: 0.09 }
+      },
+      seven_day: null
+    })
+
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-03-07T10:00:00Z'))
+    try {
+      const baseAccount = makeAccount({
+        id: 2030,
+        platform: 'openai',
+        type: 'oauth',
+        updated_at: '2026-03-07T10:00:00Z',
+        extra: {}
+      })
+      const wrapper = mount(AccountUsageCell, {
+        props: { account: baseAccount },
+        global: {
+          stubs: {
+            UsageProgressBar: {
+              props: ['label', 'utilization', 'resetsAt', 'windowStats', 'color'],
+              template: '<div class="usage-bar">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}</div>'
+            },
+            AccountQuotaInfo: true
+          }
+        }
+      })
+
+      await flushPromises()
+      expect(getUsage).toHaveBeenCalledTimes(1)
+      const resetCell = wrapper.findComponent(OpenAIQuotaResetCell)
+      expect(resetCell.exists()).toBe(true)
+
+      // The reset response already carries the fresh account; its updated_at
+      // change must not trigger a second usage fetch inside the 5s window.
+      resetCell.vm.$emit('account-updated', { ...baseAccount, updated_at: '2026-03-07T10:00:01Z' })
+      await flushPromises()
+
+      await wrapper.setProps({ account: { ...baseAccount, updated_at: '2026-03-07T10:00:03Z' } })
+      await flushPromises()
+      expect(getUsage).toHaveBeenCalledTimes(1)
+
+      // The window is time-based, not a latch: an emitted update that never
+      // produces a handled prop change must not suppress future refreshes
+      // forever. Once the window has elapsed a later update refreshes again.
+      resetCell.vm.$emit('account-updated', { ...baseAccount, updated_at: '2026-03-07T10:00:04Z' })
+      await flushPromises()
+      vi.advanceTimersByTime(5_001)
+      await wrapper.setProps({ account: { ...baseAccount, updated_at: '2026-03-07T10:00:10Z' } })
+      await flushPromises()
+
+      expect(getUsage).toHaveBeenCalledTimes(2)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
