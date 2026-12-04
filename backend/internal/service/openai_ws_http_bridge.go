@@ -523,7 +523,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			Model:                 originalModel,
 			UpstreamModel:         mappedModel,
 			ServiceTier:           extractOpenAIServiceTierFromBody(body),
-			ReasoningEffort:       extractOpenAIReasoningEffortFromBody(body, mappedModel),
+			ReasoningEffort:       extractOpenAIReasoningEffortFromBody(body, firstNonEmpty(mappedModel, originalModel)),
 			Stream:                reqStream,
 			OpenAIWSMode:          true,
 			UpstreamTerminalEvent: upstreamTerminalEvent,
