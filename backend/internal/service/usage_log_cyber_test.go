@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -59,4 +60,25 @@ func TestRequestTypeCyberBlocked_IsDistinctFromOtherTypes(t *testing.T) {
 	require.Equal(t, "cyber_blocked", rt.String())
 	require.NotEqual(t, RequestTypeSync, rt)
 	require.NotEqual(t, RequestTypeStream, rt)
+}
+
+func TestRecordUsage_CyberBlockedSetsRequestType(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID: "cyber_usage_request_type",
+			Model:     "gpt-5.1",
+			Usage:     OpenAIUsage{InputTokens: 10, OutputTokens: 5},
+		},
+		APIKey:       &APIKey{ID: 1, UserID: 2},
+		User:         &User{ID: 2},
+		Account:      &Account{ID: 3, Platform: PlatformOpenAI},
+		CyberBlocked: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Equal(t, RequestTypeCyberBlocked, usageRepo.lastLog.RequestType,
+		"cyber usage rows must carry request_type=4 so ops can separate them")
 }

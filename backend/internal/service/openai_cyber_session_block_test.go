@@ -365,6 +365,63 @@ func TestFindCyberSessionBlockedForRequestMatchesLongHistoriesExactly(t *testing
 		"lookup must only recompute the recorded prefix lengths")
 }
 
+// TestCyberAC63ExplicitDifferentSessionPassesUnrelatedLongHistory is the AC63
+// end-to-end contract: with a source scope active, a different explicit
+// session_id and an unrelated long history must pass; the blocked prefix must
+// still match after arbitrary appended items.
+func TestCyberAC63ExplicitDifferentSessionPassesUnrelatedLongHistory(t *testing.T) {
+	settingSvc := &SettingService{settingRepo: &fakeSettingRepo{vals: map[string]string{
+		"cyber_session_block_enabled":     "true",
+		"cyber_session_block_ttl_seconds": "60",
+	}}}
+	combo := &comboCacheAndStore{}
+	svc := &OpenAIGatewayService{cache: combo, settingService: settingSvc}
+	ctx := context.Background()
+	const apiKeyID = int64(31)
+	const clientIP = "203.0.113.31"
+	const userAgent = "Codex CLI 9.9.9"
+
+	hitBody := []byte(`{"input":[{"role":"user","content":"setup"},{"role":"assistant","content":"ready"},{"role":"user","content":"trigger"}]}`)
+	hitCtx, _ := newCyberBlockTestCtx(map[string]string{"session_id": "sess-hit"}, string(hitBody))
+	block := CyberSessionBlock{
+		APIKeyID: apiKeyID,
+		ScopeKey: CyberSessionScopeKey(apiKeyID, clientIP, userAgent),
+		Keys:     []string{CyberSessionExplicitBlockKey(apiKeyID, hitCtx, hitBody)},
+	}
+	transcripts := CyberSessionTranscriptBlocks(apiKeyID, hitBody)
+	for _, transcript := range transcripts {
+		block.Keys = append(block.Keys, transcript.Key)
+		block.TranscriptLengths = append(block.TranscriptLengths, transcript.Length)
+	}
+	svc.MarkCyberSessionBlocked(ctx, block)
+
+	// Unrelated long history with a different explicit session is not blocked.
+	items := make([]map[string]string, 0, 500)
+	for i := 0; i < 500; i++ {
+		role := "user"
+		if i%2 == 0 {
+			role = "assistant"
+		}
+		items = append(items, map[string]string{"role": role, "content": "unrelated-" + strconv.Itoa(i)})
+	}
+	unrelated, err := json.Marshal(map[string]any{"input": items})
+	require.NoError(t, err)
+	unrelatedCtx, _ := newCyberBlockTestCtx(map[string]string{"session_id": "sess-other"}, string(unrelated))
+	require.Empty(t, svc.FindCyberSessionBlockedForRequest(ctx, apiKeyID, unrelatedCtx, unrelated, clientIP, userAgent))
+
+	// The blocked prefix still matches after appended items, even without an
+	// explicit session signal.
+	padded := append(append([]map[string]string{}, []map[string]string{
+		{"role": "user", "content": "setup"},
+		{"role": "assistant", "content": "ready"},
+		{"role": "user", "content": "trigger"},
+	}...), items[:200]...)
+	paddedBody, err := json.Marshal(map[string]any{"input": padded})
+	require.NoError(t, err)
+	paddedCtx, _ := newCyberBlockTestCtx(nil, string(paddedBody))
+	require.Equal(t, transcripts[1].Key, svc.FindCyberSessionBlockedForRequest(ctx, apiKeyID, paddedCtx, paddedBody, clientIP, userAgent))
+}
+
 func TestCyberSessionScopeKeyNormalizesUserAgentVersion(t *testing.T) {
 	base := CyberSessionScopeKey(7, "203.0.113.10", "Codex CLI 1.2.3")
 	require.NotEmpty(t, base)

@@ -3876,6 +3876,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					RetryableOnSameAccount: account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
 				}
 			}
+			// cyber_policy：标记供 handler 事后审计/计费/会话屏蔽，错误体按上游原样透传。
+			if detected, code, msg := detectOpenAICyberPolicy(respBody); detected {
+				MarkOpsCyberPolicy(c, CyberPolicyMark{
+					Code:           code,
+					Message:        msg,
+					Body:           string(respBody),
+					UpstreamStatus: resp.StatusCode,
+				})
+			}
 			return s.handleErrorResponse(ctx, resp, c, account, body)
 		}
 
@@ -8473,7 +8482,9 @@ type OpenAIRecordUsageInput struct {
 	StandaloneSearchQuote *GrokSearchQuote
 	// AlphaSearchQuote 固定 alpha/search 网页搜索的倍率与单次金额；非空时结算使用该倍率，
 	// 且 Result.WebSearchCalls 必须与报价次数一致。
-	AlphaSearchQuote      *AlphaSearchQuote
+	AlphaSearchQuote *AlphaSearchQuote
+	// CyberBlocked 为 true 时把该用量行标记为 cyber（request_type=cyber），计费逻辑不变。
+	CyberBlocked          bool
 	grokVideoSettlementID string // minted only from a verified durable task
 	ChannelUsageFields
 }
@@ -8710,6 +8721,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	ApplyAccountFinanceEvidenceToUsageLog(usageLog, account)
 	usageLog.BillingType = billingType
 	usageLog.Stream = result.Stream
+	if input.CyberBlocked {
+		usageLog.RequestType = RequestTypeCyberBlocked
+	}
 	usageLog.OpenAIWSMode = result.OpenAIWSMode
 	usageLog.DurationMs = &durationMs
 	usageLog.FirstTokenMs = result.FirstTokenMs

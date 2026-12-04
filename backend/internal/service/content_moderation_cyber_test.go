@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,70 @@ func TestContentModerationCyberLogOnlyMode(t *testing.T) {
 
 	require.Equal(t, "cyber_policy", mark.Code)
 	require.Equal(t, 400, mark.UpstreamStatus)
+}
+
+func newCyberAuditModerationService() (*ContentModerationService, *contentModerationTestRepo) {
+	repo := &contentModerationTestRepo{}
+	svc := &ContentModerationService{
+		repo: repo,
+		settingRepo: &contentModerationTestSettingRepo{values: map[string]string{
+			SettingKeyRiskControlEnabled: "true",
+		}},
+	}
+	return svc, repo
+}
+
+func TestRecordCyberPolicyEventPersistsAudit(t *testing.T) {
+	svc, repo := newCyberAuditModerationService()
+
+	svc.RecordCyberPolicyEvent(context.Background(), CyberPolicyRecordInput{
+		RequestID:       "req-cyber-1",
+		UserID:          7,
+		UserEmail:       "user@example.com",
+		APIKeyID:        11,
+		APIKeyName:      "key",
+		Model:           "gpt-5",
+		Endpoint:        "/v1/responses",
+		UpstreamMessage: "blocked by upstream",
+		UpstreamBody:    `{"error":{"code":"cyber_policy"}}`,
+		UpstreamStatus:  400,
+		UpstreamInTok:   12,
+		UpstreamOutTok:  0,
+	})
+
+	require.Len(t, repo.logs, 1)
+	log := repo.logs[0]
+	require.Equal(t, ContentModerationActionCyberPolicy, log.Action)
+	require.Equal(t, "cyber_policy", log.HighestCategory)
+	require.True(t, log.Flagged)
+	require.Equal(t, "post_upstream", log.Mode)
+	require.Contains(t, log.Error, "upstream_usage=in:12,out:0")
+	require.False(t, log.EmailSent)
+}
+
+func TestRecordCyberPolicyEventLogOnlyMode(t *testing.T) {
+	svc, repo := newCyberAuditModerationService()
+
+	svc.RecordCyberPolicyEvent(context.Background(), CyberPolicyRecordInput{
+		LogOnly:   true,
+		RequestID: "req-cyber-2",
+		UserID:    7,
+		Model:     "gpt-5",
+	})
+
+	require.Len(t, repo.logs, 1)
+	require.Equal(t, ContentModerationModeCyberLogOnly, repo.logs[0].Mode)
+}
+
+func TestRecordCyberPolicyEventRequiresRiskControl(t *testing.T) {
+	repo := &contentModerationTestRepo{}
+	svc := &ContentModerationService{
+		repo:        repo,
+		settingRepo: &contentModerationTestSettingRepo{values: map[string]string{}},
+	}
+
+	svc.RecordCyberPolicyEvent(context.Background(), CyberPolicyRecordInput{RequestID: "req-3", Model: "gpt-5"})
+	require.Empty(t, repo.logs)
 }
 
 func TestContentModerationDoesNotBlockCyberPolicy(t *testing.T) {
