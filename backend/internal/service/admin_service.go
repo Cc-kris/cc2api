@@ -2942,6 +2942,10 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err != nil {
 		return nil, err
 	}
+	accountExtra, err = normalizeOpenAIAutoResetCreditExtra(input.Platform, input.Type, false, accountExtra)
+	if err != nil {
+		return nil, err
+	}
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	// 绑定分组
 	groupIDs := input.GroupIDs
@@ -3230,11 +3234,19 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if normalizeErr != nil {
 			return nil, normalizeErr
 		}
+		effectiveType := account.Type
+		if input.Type != "" {
+			effectiveType = input.Type
+		}
+		normalizedExtra, normalizeErr = normalizeOpenAIAutoResetCreditExtra(account.Platform, effectiveType, account.IsShadow(), normalizedExtra)
+		if normalizeErr != nil {
+			return nil, normalizeErr
+		}
 		input.Extra = normalizedExtra
 		input.Extra = prepareCodexFingerprintExtraForUpdate(account, input.Extra)
 		dropDeprecatedUpstreamWarningExtra(input.Extra)
 		// 保留配额用量字段，防止编辑账号时意外重置
-		for _, key := range []string{"quota_used", "quota_daily_used", "quota_daily_start", "quota_weekly_used", "quota_weekly_start"} {
+		for _, key := range []string{"quota_used", "quota_daily_used", "quota_daily_start", "quota_weekly_used", "quota_weekly_start", OpenAIAutoResetCreditStateExtraKey} {
 			if v, ok := account.Extra[key]; ok {
 				input.Extra[key] = v
 			}
@@ -3375,6 +3387,8 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if err := ValidateUpstreamRequestIDHeaderExtra(input.Extra); err != nil {
 		return nil, err
 	}
+	// 自动用卡的运行态与配置只能经由账号编辑入口校验写入，批量编辑不得伪造。
+	input.Extra = stripOpenAIAutoResetCreditManagedExtra(input.Extra, true)
 	// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
 	if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
 		return nil, err
