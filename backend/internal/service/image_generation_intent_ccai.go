@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	codexImageGenNamespace   = "image_gen"
-	codexImageGenToolName    = "imagegen"
+	codexImageGenNamespace = "image_gen"
+	codexImageGenToolName  = "imagegen"
 	// OpenAICodexImageGenerationExtensionContextKey marks a request whose
 	// imagegen function-call response needs its namespace restored.
 	OpenAICodexImageGenerationExtensionContextKey = "openai_codex_image_generation_extension"
@@ -876,8 +876,10 @@ func stripOpenAIImageGenerationToolDeclarations(reqBody map[string]any) bool {
 		}
 		reqBody["input"] = filteredInput
 	}
+	// 指向图片工具的 tool_choice 与工具声明一起剥离（官方 f385cdceb 语义）。
+	// 其余 tool_choice（auto/none/普通函数）保持不变。
 	if removed && (openAIAnyToolChoiceSelectsImageGenerationNarrow(reqBody["tool_choice"]) || codexImageToolChoiceSelected(reqBody["tool_choice"])) {
-		reqBody["tool_choice"] = "none"
+		delete(reqBody, "tool_choice")
 	}
 	return removed
 }
