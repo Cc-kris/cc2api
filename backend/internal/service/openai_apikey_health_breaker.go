@@ -18,6 +18,7 @@ const openAIAPIKeyHealthBreakerReason = "openai_apikey_health_breaker"
 // OpenAIAPIKeyHealthCache records rolling-window health failures per account.
 type OpenAIAPIKeyHealthCache interface {
 	RecordOpenAIAPIKeyHealthFailure(ctx context.Context, accountID int64, windowMinutes, threshold int) (count int64, tripped bool, err error)
+	ResetOpenAIAPIKeyHealthFailures(ctx context.Context, accountID int64) error
 }
 
 func isOpenAIAPIKeyHealthBreakerAccount(account *Account) bool {
@@ -153,7 +154,19 @@ func (s *RateLimitService) ObserveOpenAIAPIKeyHealthFailure(ctx context.Context,
 	return true
 }
 
-// ObserveOpenAIAPIKeyHealthSuccess intentionally does nothing: successes neither clear
-// the rolling window nor add a Redis round trip to the hot path.
-func (s *RateLimitService) ObserveOpenAIAPIKeyHealthSuccess(context.Context, *Account) {
+// ObserveOpenAIAPIKeyHealthSuccess clears the rolling failure window after a
+// successful attempt so a recovered account cannot trip from stale failures. It
+// only touches Redis when the breaker is enabled and the account is eligible; a
+// Redis error is logged and never reported as a successful reset.
+func (s *RateLimitService) ObserveOpenAIAPIKeyHealthSuccess(ctx context.Context, account *Account) {
+	if s == nil || s.openAIAPIKeyHealth == nil || s.settingService == nil || !isOpenAIAPIKeyHealthBreakerAccount(account) {
+		return
+	}
+	settings, err := s.settingService.GetOpenAIAPIKeyHealthBreakerSettings(ctx)
+	if err != nil || settings == nil || !settings.Enabled {
+		return
+	}
+	if err := s.openAIAPIKeyHealth.ResetOpenAIAPIKeyHealthFailures(ctx, account.ID); err != nil {
+		logger.L().Warn("openai.apikey_health_breaker_reset_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+	}
 }

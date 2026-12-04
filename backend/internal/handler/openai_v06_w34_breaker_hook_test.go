@@ -30,6 +30,10 @@ func (c *v06w34BreakerCache) RecordOpenAIAPIKeyHealthFailure(_ context.Context, 
 	return int64(len(c.records)), false, nil
 }
 
+func (c *v06w34BreakerCache) ResetOpenAIAPIKeyHealthFailures(_ context.Context, _ int64) error {
+	return nil
+}
+
 func (c *v06w34BreakerCache) snapshot() []int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()

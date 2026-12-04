@@ -1535,15 +1535,20 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(accountID int64
 
 // ReportOpenAIAccountScheduleResultForAccount reports one attempt outcome for an
 // account. Pass the classified UpstreamFailoverError on failover failures so the
-// API-key health breaker can count it. Success never queries Redis, and each
-// attempt must call this once.
+// API-key health breaker can count it. Failures count toward the rolling window;
+// successes clear it. The breaker only touches Redis when it is enabled and the
+// account is an eligible pool API-key account. Each attempt must call this once.
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResultForAccount(account *Account, success bool, firstTokenMs *int, observedErr ...error) bool {
 	if account == nil {
 		return false
 	}
 	healthTripped := false
-	if s != nil && s.rateLimitService != nil && !success && len(observedErr) > 0 && observedErr[0] != nil {
-		healthTripped = s.rateLimitService.ObserveOpenAIAPIKeyHealthFailure(context.Background(), account, observedErr[0])
+	if s != nil && s.rateLimitService != nil {
+		if success {
+			s.rateLimitService.ObserveOpenAIAPIKeyHealthSuccess(context.Background(), account)
+		} else if len(observedErr) > 0 && observedErr[0] != nil {
+			healthTripped = s.rateLimitService.ObserveOpenAIAPIKeyHealthFailure(context.Background(), account, observedErr[0])
+		}
 	}
 	s.ReportOpenAIAccountScheduleResult(account.ID, success, firstTokenMs)
 	return healthTripped
