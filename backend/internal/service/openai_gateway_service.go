@@ -2761,6 +2761,19 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, errors.New("codex_cli_only restriction: only codex official clients are allowed")
 	}
 
+	// Legacy Chat Completions-shaped ingress must converge on native Responses
+	// input before schema sanitization: chat-style tools are converted into the
+	// native shape here, so a later pass can repair their schemas too. Native
+	// input is authoritative; only an absent input is converted from messages,
+	// and the legacy aliases are removed either way.
+	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngress(body)
+	if legacyIngressErr != nil {
+		return nil, legacyIngressErr
+	}
+	if legacyIngressChanged {
+		body = legacyIngressBody
+	}
+
 	// 工具 Schema 净化必须先于所有分流：OAuth / API Key / 透传 / CN / Grok / WS
 	// 上游都会把 tools 原样带给上游，坏 schema（type:null、required:null、
 	// 根级联合、lookaround pattern）会在账号池里反复重放出 400。
@@ -2789,6 +2802,28 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	ctx = context.WithValue(ctx, openAIHighEffortContextKey{}, effort == "high" || effort == "xhigh")
 	if account.IsGrok() {
 		return s.forwardGrokResponses(ctx, c, account, body, originalModel, reqStream, startTime)
+	}
+	if account.IsOpenAIApiKey() {
+		// API-key Responses upstreams reject two semantically empty shapes:
+		// parallel_tool_calls without tools, and replayed reasoning history when
+		// the request explicitly disables server-side storage. Both rewrites are
+		// local to the input graph and leave previous_response_id (and every
+		// other byte) untouched so continuation still works.
+		if next, changed, normalizeErr := normalizeOpenAIParallelToolCallsWithoutTools(body); normalizeErr != nil {
+			return nil, normalizeErr
+		} else if changed {
+			body = next
+			originalBody = next
+		}
+		if next, changed, normalizeErr := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body, isOpenAIResponsesCompactPath(c)); normalizeErr != nil {
+			return nil, normalizeErr
+		} else if changed {
+			body = next
+			originalBody = next
+		}
+		reqModel, reqStream, promptCacheKey = extractOpenAIRequestMetaFromBody(body)
+		originalModel = reqModel
+		ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	}
 	if (account.Platform == PlatformKimi || account.Platform == PlatformZhipu) ||
 		(account.Platform == PlatformDeepSeek && !account.UsesNativeResponsesForDomesticProvider()) {
@@ -3742,7 +3777,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	httpInvalidEncryptedContentRetryTried := false
 	agentTaskRecoveryTried := false
-	rejectedFieldRetryTried := false
+	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	compactRetried := false
 	retryCompact := func(resp *http.Response, status int, payload []byte) bool {
 		next, model := s.prepareOpenAICompactFallbackRetry(ctx, c, account, originalModel, body, status, payload, compactRetried)
@@ -3834,19 +3869,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
-			if !rejectedFieldRetryTried {
-				if next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); normErr != nil {
-					return nil, normErr
-				} else if changed {
-					rejectedFieldRetryTried = true
-					body = next
-					reqBody, err = (openAIRequestView{body: body}).Decode(c)
-					if err != nil {
-						return nil, err
-					}
-					deferredInput = nil
-					continue
+			if next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody); normErr != nil {
+				return nil, normErr
+			} else if changed && rejectedFieldRetryState.Allow(next) {
+				body = next
+				reqBody, err = (openAIRequestView{body: body}).Decode(c)
+				if err != nil {
+					return nil, err
 				}
+				deferredInput = nil
+				continue
 			}
 			if !httpInvalidEncryptedContentRetryTried && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, respBody) {
 				if deferredInput != nil {
@@ -3869,6 +3901,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, invalidDigests)
 					}
 					httpInvalidEncryptedContentRetryTried = true
+					rejectedFieldRetryState.remember(body)
 					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying non-WSv2 request once after invalid_encrypted_content (account: %s)", account.Name)
 					continue
 				}
@@ -4214,6 +4247,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	compactRetried := false
 	requestRecoveryRetried := false
 	agentTaskRecoveryTried := false
+	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	retryCompact := func(resp *http.Response, status int, payload []byte) bool {
 		next, model := s.prepareOpenAICompactFallbackRetry(ctx, c, account, reqModel, body, status, payload, compactRetried)
 		if model == "" {
@@ -4301,12 +4335,18 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					return nil, accessErr
 				}
 			}
-			if resp.StatusCode == http.StatusBadRequest && !requestRecoveryRetried {
+			if resp.StatusCode == http.StatusBadRequest {
 				next, _, changed, normErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, errBody)
 				if normErr != nil {
 					return nil, normErr
 				}
-				if !changed && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, errBody) {
+				if changed {
+					if rejectedFieldRetryState.Allow(next) {
+						body = next
+						requestRecoveryRetried = true
+						continue
+					}
+				} else if !requestRecoveryRetried && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, errBody) {
 					next, changed, normErr = trimOpenAIEncryptedContentRetryBody(body)
 					if normErr != nil {
 						return nil, fmt.Errorf("prepare passthrough invalid encrypted_content retry: %w", normErr)
@@ -4316,12 +4356,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 							lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
 						}
 						s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, collectOpenAIEncryptedContentDigestsRaw(body))
+						body = next
+						requestRecoveryRetried = true
+						rejectedFieldRetryState.remember(body)
+						continue
 					}
-				}
-				if changed {
-					body = next
-					requestRecoveryRetried = true
-					continue
 				}
 			}
 		} else if resp.StatusCode >= 400 && account.Platform == PlatformOpenAI {
@@ -10031,6 +10070,12 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		return normalized, changed, err
 	}
 	if account.IsOpenAIOAuthLike() {
+		if next, legacyChanged, legacyErr := normalizeOpenAIResponsesLegacyIngress(normalized); legacyErr != nil {
+			return body, false, legacyErr
+		} else if legacyChanged {
+			normalized = next
+			changed = true
+		}
 		if next, metadataChanged, metadataErr := stripOpenAIInternalInputMetadataBytes(normalized); metadataErr != nil {
 			return body, false, metadataErr
 		} else if metadataChanged {
@@ -10045,6 +10090,16 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			normalized = orphanSafeBody
 			changed = changed || orphanChanged
 		}
+	}
+	// This entry services passthrough and WS payloads that bypass the Codex
+	// transform, so the full input graph is repaired for both API-key and OAuth
+	// accounts here. The HTTP non-passthrough OAuth path keeps using the Codex
+	// transform's item_reference pairing instead.
+	if next, idsChanged, idsErr := sanitizeOpenAIResponsesInputItemIDs(normalized); idsErr != nil {
+		return body, false, fmt.Errorf("sanitize websocket Responses input item IDs: %w", idsErr)
+	} else if idsChanged {
+		normalized = next
+		changed = true
 	}
 	if account.IsOpenAIOAuthLike() && !opts.Compact {
 		webSearchBody, webSearchChanged, webSearchErr := ensureOpenAIOAuthWebSearchToolForHistoryBody(normalized, responsesLite)
