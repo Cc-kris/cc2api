@@ -182,12 +182,13 @@ type UserBreakdownDimension struct {
 	Endpoint     string // filter by endpoint value (non-empty to enable)
 	EndpointType string // "inbound", "upstream", or "path"
 	// Additional filter conditions
-	UserID      int64  // filter by user_id (>0 to enable)
-	APIKeyID    int64  // filter by api_key_id (>0 to enable)
-	AccountID   int64  // filter by account_id (>0 to enable)
-	RequestType *int16 // filter by request_type (non-nil to enable)
-	Stream      *bool  // filter by stream flag (non-nil to enable)
-	BillingType *int8  // filter by billing_type (non-nil to enable)
+	UserID             int64  // filter by user_id (>0 to enable)
+	APIKeyID           int64  // filter by api_key_id (>0 to enable)
+	AccountID          int64  // filter by account_id (>0 to enable)
+	RequestType        *int16 // filter by request_type (non-nil to enable)
+	Stream             *bool  // filter by stream flag (non-nil to enable)
+	NativeCompactionV2 *bool  // filter by native compaction v2 flag (non-nil to enable)
+	BillingType        *int8  // filter by billing_type (non-nil to enable)
 }
 
 // APIKeyUsageTrendPoint represents API key usage trend data point
@@ -269,10 +270,13 @@ type UsageLogFilters struct {
 	Model       string
 	RequestType *int16
 	Stream      *bool
-	BillingType *int8
-	BillingMode string
-	StartTime   *time.Time
-	EndTime     *time.Time
+	// NativeCompactionV2 filters the orthogonal native remote compaction v2
+	// marker. It never replaces RequestType/Stream.
+	NativeCompactionV2 *bool
+	BillingType        *int8
+	BillingMode        string
+	StartTime          *time.Time
+	EndTime            *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
 	// V03-R11 审计筛选（仅管理员）：按直接上游请求 ID 精确查询；按上游响应模型是否不一致筛选（nil 不筛选）。

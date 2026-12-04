@@ -135,6 +135,12 @@ func (h *UsageHandler) List(c *gin.Context) {
 		stream = &val
 	}
 
+	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
+	if err != nil {
+		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
+		return
+	}
+
 	var billingType *int8
 	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
 		val, err := strconv.ParseInt(billingTypeStr, 10, 8)
@@ -176,15 +182,16 @@ func (h *UsageHandler) List(c *gin.Context) {
 		SortOrder: c.DefaultQuery("sort_order", "desc"),
 	}
 	filters := usagestats.UsageLogFilters{
-		UserID:      userID,
-		APIKeyID:    apiKeyID,
-		AccountID:   accountID,
-		GroupID:     groupID,
-		Model:       model,
-		RequestType: requestType,
-		Stream:      stream,
-		BillingType: billingType,
-		BillingMode: billingMode,
+		UserID:             userID,
+		APIKeyID:           apiKeyID,
+		AccountID:          accountID,
+		GroupID:            groupID,
+		Model:              model,
+		RequestType:        requestType,
+		Stream:             stream,
+		NativeCompactionV2: nativeCompactionV2,
+		BillingType:        billingType,
+		BillingMode:        billingMode,
 		// V03-R11 审计筛选
 		UpstreamRequestID:     upstreamRequestID,
 		UpstreamModelMismatch: upstreamModelMismatch,
@@ -273,6 +280,12 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		stream = &val
 	}
 
+	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
+	if err != nil {
+		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
+		return
+	}
+
 	var billingType *int8
 	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
 		val, err := strconv.ParseInt(billingTypeStr, 10, 8)
@@ -323,15 +336,16 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 
 	// Build filters and call GetStatsWithFilters
 	filters := usagestats.UsageLogFilters{
-		UserID:      userID,
-		APIKeyID:    apiKeyID,
-		AccountID:   accountID,
-		GroupID:     groupID,
-		Model:       model,
-		RequestType: requestType,
-		Stream:      stream,
-		BillingType: billingType,
-		BillingMode: billingMode,
+		UserID:             userID,
+		APIKeyID:           apiKeyID,
+		AccountID:          accountID,
+		GroupID:            groupID,
+		Model:              model,
+		RequestType:        requestType,
+		Stream:             stream,
+		NativeCompactionV2: nativeCompactionV2,
+		BillingType:        billingType,
+		BillingMode:        billingMode,
 		// V03-R11 审计筛选
 		UpstreamRequestID:     upstreamRequestID,
 		UpstreamModelMismatch: upstreamModelMismatch,

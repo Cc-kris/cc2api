@@ -606,6 +606,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		stampOpenAIUsageAudit(c, result)
 		usageSessionID := service.ExtractClientSessionID(c)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
+		nativeCompactionV2 := service.IsOpenAINativeCompactionV2(c)
 		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 				Result:                 result,
@@ -625,6 +626,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 				StandaloneSearchQuote:  standaloneSearchQuote,
 				CyberBlocked:           cyberBlocked,
+				NativeCompactionV2:     nativeCompactionV2,
 			}); err != nil {
 				logger.L().With(
 					zap.String("component", "handler.openai_gateway.responses"),
