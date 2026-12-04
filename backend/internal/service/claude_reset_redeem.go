@@ -15,6 +15,7 @@ import (
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/google/uuid"
 )
 
@@ -84,6 +85,24 @@ func (s *ClaudeResetCreditService) ConfigureRedemption(idem *IdempotencyCoordina
 // fresh query shows it redeemable. key identifies one operator confirmation: the
 // same key replays the stored outcome and never sends a second claim.
 func (s *ClaudeResetCreditService) Redeem(ctx context.Context, id int64, key string) (*ClaudeResetOutcome, error) {
+	outcome, err := s.redeem(ctx, id, key)
+	s.auditRedeem(id, outcome, err)
+	return outcome, err
+}
+
+// auditRedeem writes one structured line per redemption attempt, including refusals
+// and replays. The fork has no admin audit middleware, so this line is the audit trail.
+// It carries only the account ID, outcome, reason and replay flag. The confirmation
+// key, grant IDs, organization ID and upstream request IDs never reach the log.
+func (s *ClaudeResetCreditService) auditRedeem(id int64, outcome *ClaudeResetOutcome, err error) {
+	if err != nil {
+		logger.LegacyPrintf("service.claude_reset", "[ClaudeResetAudit] account_id=%d outcome=error reason=%s replayed=false", id, infraerrors.Reason(err))
+		return
+	}
+	logger.LegacyPrintf("service.claude_reset", "[ClaudeResetAudit] account_id=%d outcome=%s reason=%s replayed=%t", id, outcome.Outcome, outcome.Reason, outcome.Replayed)
+}
+
+func (s *ClaudeResetCreditService) redeem(ctx context.Context, id int64, key string) (*ClaudeResetOutcome, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, ErrIdempotencyKeyRequired
 	}

@@ -366,3 +366,37 @@ func TestClaudeResetRedeemNeverEchoesGrantIDs(t *testing.T) {
 	require.Empty(t, out.Reason)
 	require.Equal(t, []string{"five_hour", "seven_day_overage_included"}, out.Cleared)
 }
+
+func TestClaudeResetRedeemWritesAuditLineWithoutSecrets(t *testing.T) {
+	sink, restore := captureStructuredLog(t)
+	defer restore()
+
+	f := &redeemFake{claim: `{"result":"reset","resets_left":1,"cleared":["five_hour"]}`}
+	s, _, _ := newRedeemService(t, f)
+	const key = "audit-confirm-1"
+	_, err := s.Redeem(context.Background(), 7, key)
+	require.NoError(t, err)
+	_, err = s.Redeem(context.Background(), 7, key)
+	require.NoError(t, err)
+	require.Equal(t, 1, f.postCount())
+
+	require.True(t, sink.ContainsMessage("[ClaudeResetAudit] account_id=7 outcome=reset reason= replayed=false"))
+	require.True(t, sink.ContainsMessage("[ClaudeResetAudit] account_id=7 outcome=reset reason= replayed=true"))
+	for _, ev := range sink.events {
+		for _, secret := range []string{key, "grant_next", redeemTestOrg, f.posts[0]["request_id"]} {
+			require.NotContains(t, ev.Message, secret)
+		}
+	}
+}
+
+func TestClaudeResetRedeemAuditRecordsRefusalReason(t *testing.T) {
+	sink, restore := captureStructuredLog(t)
+	defer restore()
+
+	f := &redeemFake{status: `{"cedar_ember":{"eligible":true,"at_limit":false,"next_grant_id":"grant_next","grants":[]}}`}
+	s, _, _ := newRedeemService(t, f)
+	_, err := s.Redeem(context.Background(), 9, "audit-refused-1")
+	require.Error(t, err)
+	require.Equal(t, 0, f.postCount())
+	require.True(t, sink.ContainsMessage("[ClaudeResetAudit] account_id=9 outcome=error reason=CLAUDE_RESET_NOT_AVAILABLE replayed=false"))
+}
