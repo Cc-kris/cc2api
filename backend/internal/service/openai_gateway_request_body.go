@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -67,4 +68,28 @@ func filterOpenAIResponsesNoneReasoningEffortForAccount(account *Account, body [
 		}
 	}
 	return out, changed, nil
+}
+
+// validateGPT61TerraCompatRequest runs after model mapping, before conversion
+// can discard an unsupported explicit effort selection or disabled thinking.
+// GPT-6.1 Terra publishes none through max; minimal is not on its scale.
+func validateGPT61TerraCompatRequest(body []byte, model string) error {
+	if !openai.IsGPT61TerraModelSpelling(model) {
+		return nil
+	}
+	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
+		if err := openai.ValidateGPT61TerraReasoningEffort(model, gjson.GetBytes(body, path).String()); err != nil {
+			return err
+		}
+	}
+	if gjson.GetBytes(body, "thinking.type").String() == "disabled" {
+		return openai.ValidateGPT61TerraReasoningEffort(model, "none")
+	}
+	requestedModel := gjson.GetBytes(body, "model").String()
+	for _, effort := range []string{"none", "minimal"} {
+		if strings.HasSuffix(strings.ToLower(requestedModel), "-"+effort) {
+			return openai.ValidateGPT61TerraReasoningEffort(model, effort)
+		}
+	}
+	return nil
 }

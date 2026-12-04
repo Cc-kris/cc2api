@@ -14,6 +14,7 @@ import (
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
 // chatgptCodexModelsURL is a variable so tests can replace the upstream with a
@@ -327,6 +328,9 @@ type codexModelManifestEntry struct {
 	InputModalities                   []string           `json:"input_modalities"`
 	SupportsSearchTool                bool               `json:"supports_search_tool"`
 	UseResponsesLite                  bool               `json:"use_responses_lite"`
+	ContextWindow                     *int               `json:"context_window,omitempty"`
+	MaxContextWindow                  *int               `json:"max_context_window,omitempty"`
+	ToolMode                          *string            `json:"tool_mode,omitempty"`
 }
 
 type codexReasoning struct {
@@ -344,7 +348,7 @@ type codexTruncation struct {
 }
 
 func newCodexModelManifestEntry(id string, priority int) codexModelManifestEntry {
-	return codexModelManifestEntry{
+	entry := codexModelManifestEntry{
 		Slug:                  id,
 		DisplayName:           id,
 		Description:           nil,
@@ -378,6 +382,37 @@ func newCodexModelManifestEntry(id string, priority int) codexModelManifestEntry
 		SupportsSearchTool:                false,
 		UseResponsesLite:                  false,
 	}
+	if openai.IsGPT61TerraModelSpelling(id) {
+		applyGPT61TerraManifestFields(&entry)
+	}
+	return entry
+}
+
+// applyGPT61TerraManifestFields fills the official Codex descriptor fields that
+// current Codex clients read from /v1/models. The remaining values keep the
+// conservative defaults from newCodexModelManifestEntry.
+func applyGPT61TerraManifestFields(entry *codexModelManifestEntry) {
+	description := "GPT-6.1 Terra Codex model."
+	toolMode := "code_mode_only"
+	contextWindow := 500000
+	maxContextWindow := 872000
+
+	entry.DisplayName = "GPT-6.1 Terra"
+	entry.Description = &description
+	entry.DefaultReasoningLevel = "low"
+	entry.SupportedReasoningLevels = []codexReasoning{
+		{Effort: "low", Description: "Fast responses with lighter reasoning"},
+		{Effort: "medium", Description: "Balances speed and reasoning depth for everyday tasks"},
+		{Effort: "high", Description: "Greater reasoning depth for complex problems"},
+		{Effort: "xhigh", Description: "Extra high reasoning depth for complex problems"},
+		{Effort: "max", Description: "Maximum reasoning depth for the hardest problems"},
+		{Effort: "ultra", Description: "Maximum reasoning with automatic task delegation"},
+	}
+	entry.UseResponsesLite = true
+	entry.ContextWindow = &contextWindow
+	entry.MaxContextWindow = &maxContextWindow
+	entry.ToolMode = &toolMode
+	entry.BaseInstructions = openai.CodexBaseInstructionsForModel("gpt-6.1-terra")
 }
 
 func validateCodexModelsManifestEnvelope(body []byte) error {
