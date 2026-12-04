@@ -66,7 +66,7 @@ func TestResetQuotaAgentIdentityReturns409(t *testing.T) {
 		upstreamCalls++
 		return nil, errors.New("upstream must not be reached")
 	}
-	quota := service.NewOpenAIQuotaService(repo, nil, nil, factory)
+	quota := service.NewOpenAIQuotaService(repo, nil, nil, factory, nil)
 	handler := NewOpenAIOAuthHandler(nil, &stubAdminService{}, quota, nil)
 
 	code, _ := performOpenAIResetQuotaRequest(t, handler)
