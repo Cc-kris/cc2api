@@ -36,6 +36,13 @@ describe('useModelWhitelist', () => {
     expect(models).not.toContain('gpt-5.2-codex')
   })
 
+  it('openai 模型列表包含 GPT-6.1 Sol，预设映射与之一致', () => {
+    expect(getModelsByPlatform('openai')).toContain('gpt-6.1-sol')
+    expect(getPresetMappingsByPlatform('openai')).toContainEqual(
+      expect.objectContaining({ label: 'GPT-6.1 Sol', from: 'gpt-6.1-sol', to: 'gpt-6.1-sol' })
+    )
+  })
+
   it('antigravity 模型列表包含图片模型兼容项', () => {
     const models = getModelsByPlatform('antigravity')
 
