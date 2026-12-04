@@ -71,6 +71,15 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	parsed, err := h.gatewayService.ParseOpenAIImagesRequest(c, body)
 	if err != nil {
+		if errors.Is(err, service.ErrOpenAIImagesUploadPartTooLarge) {
+			// An oversized part is a request-body problem, so it shares the
+			// existing 413 mapping instead of degrading into a generic 400.
+			message := buildBodyTooLargeMessage(0)
+			if !h.writeBodyTooLargePassthrough(c, http.StatusRequestEntityTooLarge, message) {
+				h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", message)
+			}
+			return
+		}
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -114,6 +123,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		zap.Bool("stream", parsed.Stream),
 		zap.Bool("multipart", parsed.Multipart),
 		zap.String("capability", string(parsed.RequiredCapability)),
+		// Requested generation parameters only; never log the prompt.
+		zap.String("img_quality", parsed.Quality),
+		zap.String("img_size", parsed.Size),
 	)
 
 	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIImages, parsed.Model, parsed.ModerationBody()); decision != nil && decision.Blocked {
