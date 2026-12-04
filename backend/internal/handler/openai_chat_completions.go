@@ -86,6 +86,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
 		return
 	}
+	if service.IsGPTImageGenerationModel(reqModel) {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", chatCompletionsImageModelUnsupportedMessage)
+		return
+	}
 	requestPlatform := openAICompatibleRequestPlatform(apiKey)
 	if requestPlatform == service.PlatformOpenAI && shouldFallbackOpenAIClientModel(reqModel) {
 		fallbackModel := ""
@@ -136,6 +140,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		c.Request = c.Request.WithContext(service.WithChannelRequestedModel(c.Request.Context(), reqModel))
 	}
 	selectionModel := resolveChannelMappedAccountSelectionModel(reqModel, channelMapping, true)
+	// A channel may map a text model onto a GPT image model; reject that too
+	// before any account selection or concurrency slot is acquired.
+	if service.IsGPTImageGenerationModel(selectionModel) {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", chatCompletionsImageModelUnsupportedMessage)
+		return
+	}
 
 	if h.errorPassthroughService != nil {
 		service.BindErrorPassthroughService(c, h.errorPassthroughService)
