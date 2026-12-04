@@ -795,3 +795,34 @@ func TestCalculateGrokMediaCostUsesOfficialDefaultRateCard(t *testing.T) {
 	require.InDelta(t, 0.02, image.TotalCost, 1e-10)
 	require.InDelta(t, 2.0, video.TotalCost, 1e-10)
 }
+
+func TestCalculateCost_OpenAIGPT61SolFallbackPricing(t *testing.T) {
+	svc := newTestBillingService()
+
+	pricing, err := svc.GetModelPricing("gpt-6.1-sol")
+	require.NoError(t, err)
+	require.InDelta(t, 2e-6, pricing.InputPricePerToken, 1e-12)
+	require.InDelta(t, 10e-6, pricing.OutputPricePerToken, 1e-12)
+	require.InDelta(t, 2.5e-6, pricing.CacheCreationPricePerToken, 1e-12)
+	require.InDelta(t, 0.1e-6, pricing.CacheReadPricePerToken, 1e-12)
+	require.Equal(t, 272000, pricing.LongContextInputThreshold)
+
+	tokens := UsageTokens{
+		InputTokens:         300000,
+		OutputTokens:        4000,
+		CacheCreationTokens: 10000,
+		CacheReadTokens:     20000,
+	}
+	cost, err := svc.CalculateCost("gpt-6.1-sol-max", tokens, 1.0)
+	require.NoError(t, err)
+	require.InDelta(t, float64(tokens.InputTokens)*2e-6*2.0, cost.InputCost, 1e-10)
+	require.InDelta(t, float64(tokens.OutputTokens)*10e-6*1.5, cost.OutputCost, 1e-10)
+	require.InDelta(t, float64(tokens.CacheCreationTokens)*2.5e-6*2.0, cost.CacheCreationCost, 1e-10)
+	require.InDelta(t, float64(tokens.CacheReadTokens)*0.1e-6*2.0, cost.CacheReadCost, 1e-10)
+}
+
+func TestNormalizeKnownOpenAICodexModel_GPT61Sol(t *testing.T) {
+	for _, spelling := range []string{"gpt-6.1-sol", "openai/gpt-6.1-sol-high", "GPT_6.1_SOL", "gpt-6.1-sol-openai-compact"} {
+		require.Equal(t, "gpt-6.1-sol", normalizeKnownOpenAICodexModel(spelling), spelling)
+	}
+}
