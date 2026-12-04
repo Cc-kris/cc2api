@@ -1148,6 +1148,81 @@ func TestApplyCodexOAuthTransform_StringInputWithToolsField(t *testing.T) {
 	require.Len(t, input, 1)
 }
 
+func TestEnsureCodexReasoningInclude(t *testing.T) {
+	t.Run("adds encrypted reasoning include when absent", func(t *testing.T) {
+		reqBody := map[string]any{
+			"reasoning": map[string]any{"effort": "high"},
+		}
+		require.True(t, ensureCodexReasoningInclude(reqBody))
+		require.Equal(t, []any{"reasoning.encrypted_content"}, reqBody["include"])
+	})
+
+	t.Run("appends without overwriting client includes", func(t *testing.T) {
+		reqBody := map[string]any{
+			"reasoning": map[string]any{"effort": "high"},
+			"include":   []any{"web_search_call.action.sources"},
+		}
+		require.True(t, ensureCodexReasoningInclude(reqBody))
+		require.Equal(t, []any{"web_search_call.action.sources", "reasoning.encrypted_content"}, reqBody["include"])
+	})
+
+	t.Run("idempotent when already present", func(t *testing.T) {
+		reqBody := map[string]any{
+			"reasoning": map[string]any{"effort": "high"},
+			"include":   []any{"reasoning.encrypted_content"},
+		}
+		require.False(t, ensureCodexReasoningInclude(reqBody))
+		require.Equal(t, []any{"reasoning.encrypted_content"}, reqBody["include"])
+	})
+
+	t.Run("no reasoning leaves include untouched", func(t *testing.T) {
+		reqBody := map[string]any{"include": []any{"custom"}}
+		require.False(t, ensureCodexReasoningInclude(reqBody))
+		require.Equal(t, []any{"custom"}, reqBody["include"])
+	})
+
+	t.Run("non-array include is not rewritten", func(t *testing.T) {
+		reqBody := map[string]any{
+			"reasoning": map[string]any{"effort": "high"},
+			"include":   "reasoning.encrypted_content",
+		}
+		require.False(t, ensureCodexReasoningInclude(reqBody))
+		require.Equal(t, "reasoning.encrypted_content", reqBody["include"])
+	})
+}
+
+func TestApplyCodexOAuthTransform_AddsEncryptedReasoningIncludeIdempotently(t *testing.T) {
+	reqBody := map[string]any{
+		"model":     "gpt-5.4",
+		"reasoning": map[string]any{"effort": "high"},
+		"input": []any{
+			map[string]any{"role": "user", "content": "hi"},
+		},
+	}
+
+	applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{})
+	require.Equal(t, []any{"reasoning.encrypted_content"}, reqBody["include"])
+
+	// Re-running the transform must not append the include a second time.
+	applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{})
+	require.Equal(t, []any{"reasoning.encrypted_content"}, reqBody["include"])
+}
+
+func TestApplyCodexOAuthTransform_CompactSkipsReasoningInclude(t *testing.T) {
+	reqBody := map[string]any{
+		"model":     "gpt-5.4",
+		"reasoning": map[string]any{"effort": "high"},
+		"input": []any{
+			map[string]any{"role": "user", "content": "hi"},
+		},
+	}
+
+	applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{IsCompact: true})
+
+	_, hasInclude := reqBody["include"]
+	require.False(t, hasInclude)
+}
+
 func TestExtractSystemMessagesFromInput(t *testing.T) {
 	t.Run("no system messages", func(t *testing.T) {
 		reqBody := map[string]any{
