@@ -52,7 +52,7 @@ func TestCodexPATProxyURLFailsClosedWhenProxyIDIsNotResolved(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/api/v1/admin/openai/create-from-codex-pat", nil)
-	h := NewOpenAIOAuthHandler(nil, nilProxyAdminService{&stubAdminService{}})
+	h := NewOpenAIOAuthHandler(nil, nilProxyAdminService{&stubAdminService{}}, nil, nil)
 
 	got, err := h.codexPATProxyURL(c, nil)
 	require.NoError(t, err)
