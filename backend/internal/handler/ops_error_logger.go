@@ -661,6 +661,14 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		if !ops.IsMonitoringEnabled(c.Request.Context()) {
 			return
 		}
+		// Dedicated entries (cyber hits / local session blocks) own Ops
+		// semantics for this request; skip the generic status-based record.
+		if entries := takeOpsDedicatedErrorEntries(c); len(entries) > 0 {
+			for _, entry := range entries {
+				enqueueOpsErrorLog(ops, entry)
+			}
+			return
+		}
 
 		status := c.Writer.Status()
 		if status < 400 {

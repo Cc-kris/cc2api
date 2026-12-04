@@ -37,6 +37,9 @@ const (
 	ContentModerationActionHashBlock    = "hash_block"
 	ContentModerationActionKeywordBlock = "keyword_block"
 	ContentModerationActionError        = "error"
+	// ContentModerationActionCyberPolicy marks an upstream cyber_policy hard
+	// block. It is excluded from automatic-ban counts by callers that need to.
+	ContentModerationActionCyberPolicy = "cyber_policy"
 
 	contentModerationKeywordCategory = "keyword"
 
@@ -2395,4 +2398,79 @@ func maskSecretTail(secret string) string {
 		return "****"
 	}
 	return strings.Repeat("*", 8) + secret[len(secret)-4:]
+}
+
+// CyberPolicyRecordInput is one upstream cyber_policy hard-block audit record.
+// The request itself has already been forwarded to the client; this only
+// persists evidence after the fact.
+type CyberPolicyRecordInput struct {
+	LogOnly         bool // trusted platform user: retain evidence without penalties
+	RequestID       string
+	UserID          int64
+	UserEmail       string
+	APIKeyID        int64
+	APIKeyName      string
+	GroupID         *int64
+	GroupName       string
+	Endpoint        string
+	Model           string
+	UpstreamMessage string
+	UpstreamBody    string
+	UpstreamStatus  int
+	UpstreamInTok   int
+	UpstreamOutTok  int
+}
+
+// RecordCyberPolicyEvent writes one cyber_policy hard block to the content
+// moderation log. It is gated only by the risk_control_enabled master switch.
+// Email notifications and automatic-ban counting are intentionally not part of
+// this handler-layer closeout; the audit row is the acceptance contract.
+func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, in CyberPolicyRecordInput) {
+	if s == nil || s.repo == nil || s.settingRepo == nil {
+		return
+	}
+	if !s.isRiskControlEnabled(ctx) {
+		return
+	}
+	var userID *int64
+	if in.UserID > 0 {
+		userID = &in.UserID
+	}
+	var apiKeyID *int64
+	if in.APIKeyID > 0 {
+		apiKeyID = &in.APIKeyID
+	}
+	errBody := strings.TrimSpace(in.UpstreamMessage)
+	if b := strings.TrimSpace(in.UpstreamBody); b != "" {
+		errBody = strings.TrimSpace(errBody + "\n" + b)
+	}
+	if in.UpstreamInTok > 0 || in.UpstreamOutTok > 0 {
+		errBody = fmt.Sprintf("%s\nupstream_usage=in:%d,out:%d", errBody, in.UpstreamInTok, in.UpstreamOutTok)
+	}
+	log := &ContentModerationLog{
+		RequestID:       in.RequestID,
+		UserID:          userID,
+		UserEmail:       in.UserEmail,
+		APIKeyID:        apiKeyID,
+		APIKeyName:      in.APIKeyName,
+		GroupID:         cloneInt64Ptr(in.GroupID),
+		GroupName:       in.GroupName,
+		Endpoint:        in.Endpoint,
+		Provider:        "openai",
+		Model:           in.Model,
+		Mode:            "post_upstream",
+		Action:          ContentModerationActionCyberPolicy,
+		Flagged:         true,
+		HighestCategory: "cyber_policy",
+		HighestScore:    1.0,
+		Error:           trimRunes(redactContentModerationSecrets(errBody), maxModerationExcerptRunes*4),
+		EmailSent:       false,
+		CreatedAt:       time.Now(),
+	}
+	if in.LogOnly {
+		log.Mode = ContentModerationModeCyberLogOnly
+	}
+	if err := s.repo.CreateLog(ctx, log); err != nil {
+		slog.Warn("content_moderation.cyber_create_log_failed", "user_id", in.UserID, "error", err)
+	}
 }
