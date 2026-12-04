@@ -26,6 +26,7 @@ func TestOpenAIAlphaSearchDispatchAndBilling(t *testing.T) {
 		firstStatus, lastStatus, wantStatus int
 		wantCalls                           []int64
 		firstPAT, searchCompleted           bool
+		completedWithInProgressSearch       bool
 	}{
 		{name: "unsupported endpoint switches and bills only success", groupPlatform: service.PlatformOpenAI, firstStatus: 405, lastStatus: 200, wantStatus: 200, wantCalls: []int64{3, 4}},
 		{name: "not found endpoint switches and bills only success", groupPlatform: service.PlatformOpenAI, firstStatus: 404, lastStatus: 200, wantStatus: 200, wantCalls: []int64{3, 4}},
@@ -33,7 +34,7 @@ func TestOpenAIAlphaSearchDispatchAndBilling(t *testing.T) {
 		{name: "non OpenAI group never dispatches", groupPlatform: service.PlatformGrok, wantStatus: 404},
 		{name: "invalid success JSON fails without billing", groupPlatform: service.PlatformOpenAI, firstStatus: 200, lastStatus: 200, wantStatus: 502, wantCalls: []int64{3, 4}},
 		{name: "completed PAT search bills the admitted quote", groupPlatform: service.PlatformOpenAI, firstPAT: true, searchCompleted: true, wantStatus: 200, wantCalls: []int64{3}},
-		{name: "PAT response without completed search fails over before billing", groupPlatform: service.PlatformOpenAI, firstPAT: true, lastStatus: 200, wantStatus: 200, wantCalls: []int64{3, 4}},
+		{name: "PAT completed response with in-progress search item still bills", groupPlatform: service.PlatformOpenAI, firstPAT: true, completedWithInProgressSearch: true, wantStatus: 200, wantCalls: []int64{3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			group := &service.Group{ID: 901, Platform: tc.groupPlatform, Status: service.StatusActive, RateMultiplier: 2}
@@ -136,7 +137,7 @@ func TestOpenAIAlphaSearchDispatchAndBilling(t *testing.T) {
 			}
 			require.Len(t, rows, 1)
 			require.NotNil(t, rows[0].UpstreamEndpoint)
-			if tc.searchCompleted {
+			if tc.searchCompleted || tc.completedWithInProgressSearch {
 				require.JSONEq(t, `{"output":"fixture result"}`, rec.Body.String())
 				require.Equal(t, "/v1/responses", *rows[0].UpstreamEndpoint)
 			} else {
