@@ -116,6 +116,42 @@ func TestGatewayRoutesGrokCountTokensEstimatesLocally(t *testing.T) {
 	require.Contains(t, w.Body.String(), `"input_tokens":`)
 }
 
+func TestGatewayRoutesResponsesInputTokensDispatchIsPlatformGuarded(t *testing.T) {
+	// OpenAI-compatible platforms reach the dedicated handler, which reports the
+	// missing dependencies in this test router (no services wired).
+	for _, platform := range []string{service.PlatformOpenAI, service.PlatformGrok, service.PlatformKimi} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		for _, path := range []string{
+			"/v1/responses/input_tokens",
+			"/responses/input_tokens",
+			"/backend-api/codex/responses/input_tokens",
+		} {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-5","input":"hello"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusServiceUnavailable, w.Code, "platform=%s path=%s body=%s", platform, path, w.Body.String())
+		}
+	}
+
+	// Non-OpenAI platforms must not reach the OpenAI official input_tokens
+	// handler; they fall through to their own Responses handler.
+	for _, platform := range []string{service.PlatformAnthropic, service.PlatformSeedace} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		for _, path := range []string{
+			"/v1/responses/input_tokens",
+			"/responses/input_tokens",
+			"/backend-api/codex/responses/input_tokens",
+		} {
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusBadRequest, w.Code, "platform=%s path=%s body=%s", platform, path, w.Body.String())
+			require.Contains(t, w.Body.String(), "Request body is empty", "platform=%s path=%s", platform, path)
+		}
+	}
+}
+
 func TestGatewayRoutesOpenAIResponsesCompactPathIsRegistered(t *testing.T) {
 	router := newGatewayRoutesTestRouter()
 
