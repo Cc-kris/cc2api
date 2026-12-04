@@ -456,27 +456,30 @@ func openAIWSEventMayContainToolCalls(eventType string) bool {
 	}
 }
 
+// openAIWSEventShouldParseUsage covers every response-level frame except text
+// deltas, plus bare error frames: compatible upstreams may attach usage to any
+// of them, and terminal/error frames are where an authoritative snapshot lands.
 func openAIWSEventShouldParseUsage(eventType string) bool {
-	switch strings.TrimSpace(eventType) {
-	case "response.completed", "response.done":
+	eventType = strings.TrimSpace(eventType)
+	if eventType == "error" || openAIStreamEventTypeIsTerminal(eventType) {
 		return true
-	default:
-		return false
 	}
+	return strings.HasPrefix(eventType, "response.") && !strings.HasSuffix(eventType, ".delta")
+}
+
+func openAIWSMessageShouldParseUsage(eventType string, message []byte) bool {
+	return openAIWSEventShouldParseUsage(eventType) && bytes.Contains(message, []byte(`"usage"`))
 }
 
 // parseOpenAIWSEventUsage is the single usage dispatch for WS read loops.
-// Terminal success events (completed, done) replace usage, including explicit
-// zeros. Other non-terminal events merge positive interim counters. Failed,
-// incomplete, cancelled and error events are left to their own handlers.
+// Terminal events replace usage, including explicit zeros, unless the terminal
+// snapshot is all-zero and an earlier observation carried tokens. Other
+// response-level events merge positive interim counters.
 func parseOpenAIWSEventUsage(eventType string, message []byte, usage *OpenAIUsage) {
-	if openAIWSEventShouldParseUsage(eventType) {
-		parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
+	if !openAIWSMessageShouldParseUsage(eventType, message) {
 		return
 	}
-	if eventType != "" && eventType != "error" && !isOpenAIWSTerminalEvent(eventType) {
-		parseOpenAIWSProgressiveUsageEvent(message, usage)
-	}
+	parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
 }
 
 func parseOpenAIWSEventEnvelope(message []byte) (eventType string, responseID string, response gjson.Result) {
@@ -628,11 +631,18 @@ func extractOpenAIWSMissingToolCallID(message string) string {
 }
 
 func parseOpenAIWSResponseUsageFromCompletedEvent(message []byte, usage *OpenAIUsage) {
-	if usage == nil || len(message) == 0 {
+	if usage == nil || len(message) == 0 || !bytes.Contains(message, []byte(`"usage"`)) {
 		return
 	}
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(message); ok {
-		*usage = parsedUsage
+		if openAIStreamEventTypeIsTerminal(effectiveOpenAISSEEventType(message, "")) {
+			if !openAIUsageHasTokens(&parsedUsage) && openAIUsageHasTokens(usage) {
+				return
+			}
+			*usage = parsedUsage
+			return
+		}
+		mergeOpenAIUsageNonZero(usage, parsedUsage)
 	}
 }
 
@@ -661,6 +671,49 @@ func parseOpenAIWSErrorEventFields(message []byte) (code string, errType string,
 		values = gjson.GetManyBytes(message, "response.error.code", "response.error.type", "response.error.message")
 	}
 	return strings.TrimSpace(values[0].String()), strings.TrimSpace(values[1].String()), strings.TrimSpace(values[2].String())
+}
+
+// markOpenAIWSClientVisibleFailure records only terminal/error protocol events
+// that were actually delivered to the client. Callers invoke it after the
+// hidden failover/recovery decision and a successful downstream write.
+func markOpenAIWSClientVisibleFailure(c *gin.Context, eventType string, payload []byte) {
+	eventType = strings.TrimSpace(eventType)
+	if eventType != "error" && eventType != "response.failed" {
+		return
+	}
+	prefix := "error"
+	if eventType == "response.failed" {
+		prefix = "response.error"
+	}
+	code := strings.TrimSpace(gjson.GetBytes(payload, prefix+".code").String())
+	errType := strings.TrimSpace(gjson.GetBytes(payload, prefix+".type").String())
+	message := strings.TrimSpace(gjson.GetBytes(payload, prefix+".message").String())
+	if eventType == "response.failed" && code == "" && errType == "" && message == "" {
+		prefix = "error"
+		code = strings.TrimSpace(gjson.GetBytes(payload, prefix+".code").String())
+		errType = strings.TrimSpace(gjson.GetBytes(payload, prefix+".type").String())
+		message = strings.TrimSpace(gjson.GetBytes(payload, prefix+".message").String())
+	}
+	status := int(gjson.GetBytes(payload, prefix+".status_code").Int())
+	if status == 0 {
+		status = int(gjson.GetBytes(payload, prefix+".status").Int())
+	}
+	if status == 0 && eventType == "error" {
+		status = int(gjson.GetBytes(payload, "status").Int())
+	}
+	if status == 0 {
+		status = openAIWSErrorHTTPStatusFromRaw(code, errType)
+	}
+	if errType == "" {
+		errType = "upstream_error"
+	}
+	if code == "" {
+		code = strings.ReplaceAll(eventType, ".", "_")
+	}
+	if message == "" {
+		message = "upstream websocket request failed"
+	}
+	MarkOpsStreamFailure(c, errType, code, sanitizeUpstreamErrorMessage(message), status)
 }
 
 func markOpenAIWSTurnFailure(c *gin.Context, errType, code, message string, status int) {
@@ -3143,6 +3196,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		upstreamModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(originalModel))
+		SetOpsAccountID(c, account.ID)
+		SetOpsUpstreamModel(c, upstreamModel)
 		if upstreamModel != originalModel {
 			next, setErr := applyPayloadMutation(normalized, "model", upstreamModel)
 			if setErr != nil {
@@ -3759,6 +3814,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				mappedModelBytes = []byte(mappedModel)
 			}
 		}
+		// Per-turn Ops attribution: the same WS connection can switch models
+		// between turns, so refresh the attempt snapshot before reading events.
+		SetOpsAccountID(c, account.ID)
+		SetOpsUpstreamModel(c, mappedModel)
 		for {
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
 			if readErr != nil {
@@ -5079,6 +5138,11 @@ func populateOpenAIUsageFromResponseJSON(body []byte, usage *OpenAIUsage) {
 		return
 	}
 	if parsed, ok := extractOpenAIUsageFromJSONBytes(body); ok {
+		// A terminal snapshot with any tokens is authoritative as a whole; an
+		// all-zero terminal must not erase progressive counters (V07-T50).
+		if !openAIUsageHasTokens(&parsed) && openAIUsageHasTokens(usage) {
+			return
+		}
 		*usage = parsed
 	}
 }

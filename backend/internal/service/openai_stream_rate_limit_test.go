@@ -16,8 +16,8 @@ import (
 
 // V02-T04：流内 response.failed 限流按 429 进入 failover（上游 85a27fae3、37238c098）。
 
-// 拷自上游 37238c098 的 TestOpenAIStreamSemanticStatusHonorsErrorStatusAlias，
-// 只保留限流相关样本（401/403/529 属于别的需求，CCAI 的 openAIStreamFailureStatus 不提升）。
+// 拷自上游 37238c098 的 TestOpenAIStreamSemanticStatusHonorsErrorStatusAlias。
+// V07-T50 起 401/403/429/529 都按语义状态提升，其余保持 502。
 func TestOpenAIStreamSemanticStatusHonorsErrorStatusAlias(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -51,10 +51,9 @@ func TestOpenAIStreamSemanticStatusHonorsErrorStatusAlias(t *testing.T) {
 			wantFailover: true,
 		},
 		{
-			name:   "401 is not promoted",
-			body:   `{"type":"response.failed","response":{"error":{"code":"server_error","status":401,"message":"upstream rejected the key"}}}`,
-			status: http.StatusBadGateway,
-			// 保持 CCAI 原有判定：无 non-retryable 标记即 failover。
+			name:         "401 is promoted",
+			body:         `{"type":"response.failed","response":{"error":{"code":"server_error","status":401,"message":"upstream rejected the key"}}}`,
+			status:       http.StatusUnauthorized,
 			wantFailover: true,
 		},
 	}

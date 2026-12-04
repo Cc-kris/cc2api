@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 )
 
@@ -15,6 +16,10 @@ const (
 	OpsUpstreamErrorMessageKey = "ops_upstream_error_message"
 	OpsUpstreamErrorDetailKey  = "ops_upstream_error_detail"
 	OpsUpstreamErrorsKey       = "ops_upstream_errors"
+	OpsUpstreamModelKey        = "ops_upstream_model"
+	// OpsAccountIDKey mirrors handler/ops_error_logger.go's account attribution
+	// key. Per-turn snapshots prefer it over live request context values.
+	OpsAccountIDKey = "ops_account_id"
 
 	// Optional stage latencies (milliseconds) for troubleshooting and alerting.
 	OpsAuthLatencyMsKey      = "ops_auth_latency_ms"
@@ -72,6 +77,36 @@ func SetOpsLatencyMs(c *gin.Context, key string, value int64) {
 	c.Set(key, value)
 }
 
+// SetOpsUpstreamModel stores only the effective model slug for final Ops
+// attribution. Call it immediately before an upstream attempt is dispatched.
+func SetOpsUpstreamModel(c *gin.Context, model string) {
+	if c == nil {
+		return
+	}
+	if model = strings.TrimSpace(model); model != "" {
+		c.Set(OpsUpstreamModelKey, model)
+	}
+}
+
+// ClearOpsUpstreamModel invalidates attempt-scoped model attribution before a
+// newly selected account starts credential resolution or upstream dispatch.
+func ClearOpsUpstreamModel(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(OpsUpstreamModelKey, "")
+}
+
+// SetOpsAccountID records the account selected for the current attempt. A
+// long-lived WS connection switches accounts between turns, so the value is
+// snapshotted per failure instead of read from the live request context.
+func SetOpsAccountID(c *gin.Context, accountID int64) {
+	if c == nil || accountID <= 0 {
+		return
+	}
+	c.Set(OpsAccountIDKey, accountID)
+}
+
 func MarkOpsClientBusinessLimited(c *gin.Context, reason string) {
 	if c == nil {
 		return
@@ -94,6 +129,10 @@ func HasOpsClientBusinessLimited(c *gin.Context) bool {
 	return marked
 }
 
+// maxOpsStreamErrorsPerRequest bounds the per-request Ops stream error list.
+// Older turns are dropped first so the latest failures stay visible.
+const maxOpsStreamErrorsPerRequest = 64
+
 // OpsStreamError describes an error carried inside an otherwise successful response.
 // RequestScoped results are client policy outcomes and must not inherit stale upstream attribution.
 type OpsStreamError struct {
@@ -106,6 +145,11 @@ type OpsStreamError struct {
 	SkipMonitoring  bool
 	RequestScoped   bool
 	NonStream       bool
+	// AccountID and UpstreamModel snapshot the attempt that produced this
+	// failure. A WS connection may use a different account/model on the next
+	// turn, so the logger must not read them from live context afterwards.
+	AccountID       int64
+	UpstreamModel   string
 	UpstreamStatus  int
 	UpstreamMessage string
 	UpstreamDetail  string
@@ -129,6 +173,8 @@ func BeginOpsStreamTurn(c *gin.Context, turn int) {
 	c.Set(OpsUpstreamStatusCodeKey, 0)
 	c.Set(OpsUpstreamErrorMessageKey, "")
 	c.Set(OpsUpstreamErrorDetailKey, "")
+	c.Set(OpsUpstreamModelKey, "")
+	c.Set(OpsAccountIDKey, int64(0))
 	c.Set(OpsStreamErrorKey, nil)
 }
 
@@ -155,6 +201,7 @@ func MarkOpsStreamErrorValue(c *gin.Context, streamErr OpsStreamError) {
 	}
 	if !streamErr.RequestScoped {
 		streamErr.SkipMonitoring = currentOpsFailureSkipMonitoring(c)
+		snapshotOpsStreamErrorContext(c, &streamErr)
 		if status, ok := c.Get(OpsUpstreamStatusCodeKey); ok {
 			switch value := status.(type) {
 			case int:
@@ -184,7 +231,6 @@ func MarkOpsStreamErrorValue(c *gin.Context, streamErr OpsStreamError) {
 		}
 	}
 	if isWebSocketTurn {
-		const maxOpsStreamErrorsPerRequest = 64
 		var errorsForRequest []OpsStreamError
 		if value, ok := c.Get(OpsStreamErrorsKey); ok {
 			errorsForRequest, _ = value.([]OpsStreamError)
@@ -199,6 +245,41 @@ func MarkOpsStreamErrorValue(c *gin.Context, streamErr OpsStreamError) {
 		c.Set(OpsStreamErrorsKey, errorsForRequest)
 	}
 	c.Set(OpsStreamErrorKey, streamErr)
+}
+
+// snapshotOpsStreamErrorContext freezes the attempt identity and upstream
+// attribution that belong to this failure. Later turns on the same WS
+// connection may switch accounts or models without rewriting earlier entries.
+func snapshotOpsStreamErrorContext(c *gin.Context, streamErr *OpsStreamError) {
+	if c == nil || streamErr == nil {
+		return
+	}
+	if value, ok := c.Get(OpsAccountIDKey); ok {
+		if id, ok := value.(int64); ok && id > 0 {
+			streamErr.AccountID = id
+		}
+	}
+	if streamErr.AccountID <= 0 && c.Request != nil {
+		if accountID, ok := c.Request.Context().Value(ctxkey.AccountID).(int64); ok && accountID > 0 {
+			streamErr.AccountID = accountID
+		}
+	}
+	if value, ok := c.Get(OpsUpstreamModelKey); ok {
+		model, _ := value.(string)
+		streamErr.UpstreamModel = strings.TrimSpace(model)
+	}
+	if streamErr.AccountID <= 0 {
+		if events, ok := c.Get(OpsUpstreamErrorsKey); ok {
+			if values, ok := events.([]*OpsUpstreamErrorEvent); ok {
+				for i := len(values) - 1; i >= 0; i-- {
+					if values[i] != nil && values[i].AccountID > 0 {
+						streamErr.AccountID = values[i].AccountID
+						break
+					}
+				}
+			}
+		}
+	}
 }
 
 func currentOpsFailureSkipMonitoring(c *gin.Context) bool {

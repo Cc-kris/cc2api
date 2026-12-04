@@ -23,24 +23,24 @@ func TestOpenAIAC136WSUsageReconcilesSuccessfulTerminal(t *testing.T) {
 		{
 			name:     "terminal without usage retains interim",
 			terminal: map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp_ws_interim", "model": "gpt-5.1", "status": "completed"}},
-			want:     OpenAIUsage{InputTokens: 17, OutputTokens: 5, CacheReadInputTokens: 4, CacheCreationInputTokens: 3},
+			want:     OpenAIUsage{InputTokens: 17, OutputTokens: 1, CacheReadInputTokens: 4},
 		},
 		{
-			name: "terminal explicit zero usage replaces interim",
+			name: "terminal explicit zero usage keeps interim",
 			terminal: map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp_ws_interim", "model": "gpt-5.1", "status": "completed",
 				"usage": map[string]any{"input_tokens": 0, "output_tokens": 0, "input_tokens_details": map[string]any{"cached_tokens": 0}}}},
-			want: OpenAIUsage{},
+			want: OpenAIUsage{InputTokens: 17, OutputTokens: 1, CacheReadInputTokens: 4},
 		},
 		{
 			name:     "done without usage retains interim",
 			terminal: map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_ws_interim", "model": "gpt-5.1", "status": "completed"}},
-			want:     OpenAIUsage{InputTokens: 17, OutputTokens: 5, CacheReadInputTokens: 4, CacheCreationInputTokens: 3},
+			want:     OpenAIUsage{InputTokens: 17, OutputTokens: 1, CacheReadInputTokens: 4},
 		},
 		{
-			name: "done explicit zero usage replaces interim",
+			name: "done explicit zero usage keeps interim",
 			terminal: map[string]any{"type": "response.done", "response": map[string]any{"id": "resp_ws_interim", "model": "gpt-5.1", "status": "completed",
 				"usage": map[string]any{"input_tokens": 0, "output_tokens": 0, "input_tokens_details": map[string]any{"cached_tokens": 0}}}},
-			want: OpenAIUsage{},
+			want: OpenAIUsage{InputTokens: 17, OutputTokens: 1, CacheReadInputTokens: 4},
 		},
 	}
 	for _, tc := range cases {
@@ -155,15 +155,19 @@ func TestOpenAIAC136WSUsageReconcilesSuccessfulTerminal(t *testing.T) {
 	}
 }
 
-// Dispatch control: response.failed must not change usage, and done/completed
-// replace it through the shared helper.
+// Dispatch control: every terminal carries an authoritative usage snapshot
+// (V07-T50), while an all-zero terminal must not erase an earlier observation.
 func TestParseOpenAIWSEventUsageDispatch(t *testing.T) {
 	failed := []byte(`{"type":"response.failed","response":{"usage":{"input_tokens":99,"output_tokens":99}}}`)
 	usage := &OpenAIUsage{InputTokens: 9}
 	parseOpenAIWSEventUsage("response.failed", failed, usage)
-	require.Equal(t, OpenAIUsage{InputTokens: 9}, *usage)
+	require.Equal(t, OpenAIUsage{InputTokens: 99, OutputTokens: 99}, *usage)
 
 	done := []byte(`{"type":"response.done","response":{"usage":{"input_tokens":0,"output_tokens":0}}}`)
+	parseOpenAIWSEventUsage("response.done", done, usage)
+	require.Equal(t, OpenAIUsage{InputTokens: 99, OutputTokens: 99}, *usage)
+
+	usage = &OpenAIUsage{}
 	parseOpenAIWSEventUsage("response.done", done, usage)
 	require.Equal(t, OpenAIUsage{}, *usage)
 }

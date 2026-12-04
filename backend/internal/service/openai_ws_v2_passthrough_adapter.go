@@ -322,6 +322,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// goroutine）和 OnTurnComplete / final result（runUpstreamToClient
 	// goroutine）之间同步当前 turn 的 usage metadata。
 	usageMeta.initFromFirstFrame(firstClientMessage)
+	initialModel := usageMeta.requestModelForFrame(firstClientMessage)
+	if initialModel == "" {
+		initialModel = initialRequestModel
+	}
+	SetOpsAccountID(c, account.ID)
+	SetOpsUpstreamModel(c, normalizeOpenAIModelForUpstream(account, account.GetMappedModel(initialModel)))
 
 	wsURL, err := s.buildOpenAIResponsesWSURL(account)
 	if err != nil {
@@ -432,6 +438,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if isResponseCreate {
 				responseCreateAt = time.Now()
 			}
+			if isResponseCreate {
+				// Scope Ops first-wins dedup and attempt attribution to this turn.
+				turnNo := int(completedTurns.Load()) + 1
+				if turnNo < 2 {
+					turnNo = 2
+				}
+				BeginOpsStreamTurn(c, turnNo)
+			}
 			if isResponseCreate && hooks != nil && hooks.BeforeRequest != nil {
 				turnNo := int(completedTurns.Load()) + 1
 				if turnNo < 2 {
@@ -494,6 +508,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			//     service_tier 时按 default 处理，billing 应如实反映。
 			if policyErr == nil && blocked == nil && isResponseCreate {
 				usageMeta.updateFromResponseCreate(out, requestModelForThisFrame)
+				SetOpsAccountID(c, account.ID)
+				SetOpsUpstreamModel(c, normalizeOpenAIModelForUpstream(account, account.GetMappedModel(requestModelForThisFrame)))
 				acceptedTurnStartedAtCopy := responseCreateAt
 				acceptedTurnStartedAt.Store(&acceptedTurnStartedAtCopy)
 			}
@@ -512,6 +528,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			cancel()
 		},
 	}
+	BeginOpsStreamTurn(c, 1)
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -572,6 +589,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if hooks != nil && hooks.AfterTurn != nil {
 					hooks.AfterTurn(turnNo, turnResult, nil)
 				}
+			},
+			OnClientWrite: func(msgType coderws.MessageType, payload []byte) {
+				if msgType != coderws.MessageText {
+					return
+				}
+				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+				markOpenAIWSClientVisibleFailure(c, eventType, payload)
 			},
 			OnTrace: func(event openaiwsv2.RelayTraceEvent) {
 				logOpenAIWSV2Passthrough(
