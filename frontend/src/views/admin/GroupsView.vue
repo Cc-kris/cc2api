@@ -1547,6 +1547,26 @@
           </p>
         </div>
 
+        <!-- OpenAI reasoning effort policy（仅 openai 平台，V07-T22） -->
+        <div
+          v-if="createForm.platform === 'openai'"
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4"
+        >
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.form.reasoningEffortPolicyTitle") }}
+          </h4>
+          <ReasoningEffortPolicyFields
+            id-prefix="create-reasoning"
+            :platform="createForm.platform"
+            :max-effort="createForm.max_reasoning_effort"
+            :mappings="createReasoningEffortRows"
+            :over-limit="createForm.max_reasoning_effort_over_limit"
+            @update:max-effort="createForm.max_reasoning_effort = $event"
+            @update:over-limit="createForm.max_reasoning_effort_over_limit = $event"
+            @update:mappings="createReasoningEffortRows = $event"
+          />
+        </div>
+
         <!-- 账号过滤控制（仅存在 OAuth/隐私状态的账号平台） -->
         <div
           v-if="
@@ -3062,6 +3082,26 @@
           </p>
         </div>
 
+        <!-- OpenAI reasoning effort policy（仅 openai 平台，V07-T22） -->
+        <div
+          v-if="editForm.platform === 'openai'"
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4"
+        >
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.form.reasoningEffortPolicyTitle") }}
+          </h4>
+          <ReasoningEffortPolicyFields
+            id-prefix="edit-reasoning"
+            :platform="editForm.platform"
+            :max-effort="editForm.max_reasoning_effort"
+            :mappings="editReasoningEffortRows"
+            :over-limit="editForm.max_reasoning_effort_over_limit"
+            @update:max-effort="editForm.max_reasoning_effort = $event"
+            @update:over-limit="editForm.max_reasoning_effort_over_limit = $event"
+            @update:mappings="editReasoningEffortRows = $event"
+          />
+        </div>
+
         <!-- 账号过滤控制（仅存在 OAuth/隐私状态的账号平台） -->
         <div
           v-if="
@@ -3541,6 +3581,7 @@ import type {
   GroupPlatform,
   SubscriptionType,
   GroupModelPricing,
+  ReasoningEffortMapping,
 } from "@/types";
 import type { Column } from "@/components/common/types";
 import AppLayout from "@/components/layout/AppLayout.vue";
@@ -3558,6 +3599,7 @@ import Icon from "@/components/icons/Icon.vue";
 import GroupVideoModelPrices from "@/components/admin/group/GroupVideoModelPrices.vue";
 import { videoModelPricesToDraft } from "@/components/admin/group/groupVideoModelPrices";
 import GroupSearchPriceField from "@/components/admin/group/GroupSearchPriceField.vue";
+import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
 import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
@@ -3588,6 +3630,12 @@ import {
 import { createModelsListCandidatesTracker } from "./groupsModelsListCandidates";
 import { normalizeSupportedModelScopesForPlatform } from "./groupsSupportedModelScopes";
 import { normalizeImageCountBilling } from "./groupsImageCountBilling";
+import {
+  reasoningEffortMappingsToAPI,
+  reasoningEffortMappingsToRows,
+  validateReasoningEffortMappings,
+  type ReasoningEffortMappingRow,
+} from "./groupsReasoningEffort";
 
 const { t } = useI18n();
 const appStore = useAppStore();
@@ -3927,7 +3975,11 @@ const createForm = reactive({
   // OpenAI Fast 分组开关（仅 openai 平台）
   force_openai_fast: false,
   free_openai_fast: false,
+  // OpenAI reasoning effort policy（仅 openai 平台，V07-T22）
+  max_reasoning_effort: "",
+  max_reasoning_effort_over_limit: "downgrade" as "downgrade" | "deny",
 });
+const createReasoningEffortRows = ref<ReasoningEffortMappingRow[]>([]);
 
 const createAllowImageGeneration = computed({
   get: () => createForm.platform === "grok" || createForm.allow_image_generation,
@@ -4278,7 +4330,11 @@ const editForm = reactive({
   // OpenAI Fast 分组开关（仅 openai 平台）
   force_openai_fast: false,
   free_openai_fast: false,
+  // OpenAI reasoning effort policy（仅 openai 平台，V07-T22）
+  max_reasoning_effort: "",
+  max_reasoning_effort_over_limit: "downgrade" as "downgrade" | "deny",
 });
+const editReasoningEffortRows = ref<ReasoningEffortMappingRow[]>([]);
 
 type ImagePricingFormState = {
   rate_multiplier: number;
@@ -4489,6 +4545,7 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
 
 const openCreateModal = () => {
   showCreateModal.value = true;
+  createReasoningEffortRows.value = [];
   loadModelsListCandidates("create", 0, createForm.platform);
 };
 
@@ -4596,11 +4653,17 @@ const handleCreateGroup = async () => {
   const videoModelPrices = validateVideoPrices ? createVideoModelPriceFields.value?.validate() : undefined;
   if (validateVideoPrices && videoModelPrices === undefined) return;
 
+  if (createForm.platform === "openai" && Object.keys(validateReasoningEffortMappings(createReasoningEffortRows.value, "openai")).length > 0) {
+    appStore.showError(t("admin.groups.form.reasoningEffortInvalid"));
+    return;
+  }
+
   submitting.value = true;
   try {
     // 构建请求数据，包含模型路由配置
     const requestData = {
       ...createForm,
+      reasoning_effort_mappings: undefined as ReasoningEffortMapping[] | undefined,
       allow_image_generation: createAllowImageGeneration.value,
       ...(videoModelPrices && Object.keys(videoModelPrices).length && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
@@ -4648,6 +4711,17 @@ const handleCreateGroup = async () => {
     requestData.video_rate_multiplier = normalizeImageRateMultiplier(
       requestData.video_rate_multiplier,
     );
+    if (createForm.platform === "openai") {
+      requestData.max_reasoning_effort = createForm.max_reasoning_effort;
+      requestData.reasoning_effort_mappings = reasoningEffortMappingsToAPI(
+        createReasoningEffortRows.value,
+      );
+      requestData.max_reasoning_effort_over_limit = createForm.max_reasoning_effort_over_limit;
+    } else {
+      requestData.max_reasoning_effort = "";
+      requestData.reasoning_effort_mappings = [];
+      requestData.max_reasoning_effort_over_limit = "downgrade";
+    }
     await adminAPI.groups.create(requestData);
     appStore.showSuccess(t("admin.groups.groupCreated"));
     closeCreateModal();
@@ -4730,6 +4804,13 @@ const handleEdit = async (group: AdminGroup) => {
 	editForm.long_context_pricing_enabled = group.long_context_pricing_enabled ?? true;
   editForm.failover_on_any_error = group.failover_on_any_error ?? true;
 	editForm.model_pricing_json = JSON.stringify(group.model_pricing ?? {}, null, 2);
+  editForm.max_reasoning_effort = group.max_reasoning_effort ?? "";
+  editForm.max_reasoning_effort_over_limit =
+    group.max_reasoning_effort_over_limit === "deny" ? "deny" : "downgrade";
+  editReasoningEffortRows.value = reasoningEffortMappingsToRows(
+    group.reasoning_effort_mappings,
+    group.platform,
+  );
   // 加载模型路由规则（异步加载账号名称）
   editModelRoutingRules.value = await convertApiFormatToRoutingRules(
     group.model_routing,
@@ -4785,6 +4866,10 @@ const handleUpdateGroup = async () => {
     appStore.showError(t("admin.groups.nameRequired"));
     return;
   }
+  if (editForm.platform === "openai" && Object.keys(validateReasoningEffortMappings(editReasoningEffortRows.value, "openai")).length > 0) {
+    appStore.showError(t("admin.groups.form.reasoningEffortInvalid"));
+    return;
+  }
 
   const saveWebSearchPrice = editForm.platform === "openai" && editWebSearchPrice.value !== initialWebSearchPrice.value;
   const webSearchPrice = saveWebSearchPrice ? editWebSearchPriceField.value?.validate(true) : undefined;
@@ -4815,6 +4900,7 @@ const handleUpdateGroup = async () => {
     // 转换 fallback_group_id: null -> 0 (后端使用 0 表示清除)
     const payload = {
       ...editForm,
+      reasoning_effort_mappings: undefined as ReasoningEffortMapping[] | undefined,
       ...(videoModelPrices && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
       ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
@@ -4877,6 +4963,13 @@ const handleUpdateGroup = async () => {
     payload.video_rate_multiplier = normalizeImageRateMultiplier(
       payload.video_rate_multiplier,
     );
+    if (editForm.platform === "openai") {
+      payload.max_reasoning_effort = editForm.max_reasoning_effort;
+      payload.reasoning_effort_mappings = reasoningEffortMappingsToAPI(
+        editReasoningEffortRows.value,
+      );
+      payload.max_reasoning_effort_over_limit = editForm.max_reasoning_effort_over_limit;
+    }
     await adminAPI.groups.update(editingGroup.value.id, payload);
     appStore.showSuccess(t("admin.groups.groupUpdated"));
     closeEditModal();

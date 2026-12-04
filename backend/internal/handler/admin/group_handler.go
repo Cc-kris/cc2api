@@ -214,6 +214,10 @@ type CreateGroupRequest struct {
 	// OpenAI Fast flags (V07-T34): force_openai_fast and free_openai_fast
 	ForceOpenAIFast *bool `json:"force_openai_fast"`
 	FreeOpenAIFast  *bool `json:"free_openai_fast"`
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string                           `json:"max_reasoning_effort"`
+	ReasoningEffortMappings     []service.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
+	MaxReasoningEffortOverLimit string                           `json:"max_reasoning_effort_over_limit"`
 	// 从指定分组复制账号（创建后自动绑定）
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }
@@ -273,6 +277,10 @@ type UpdateGroupRequest struct {
 	// OpenAI Fast flags (V07-T34): nil 表示不改动
 	ForceOpenAIFast *bool `json:"force_openai_fast"`
 	FreeOpenAIFast  *bool `json:"free_openai_fast"`
+	// OpenAI reasoning effort policy (V07-T22): nil 表示不改动
+	MaxReasoningEffort          *string                           `json:"max_reasoning_effort"`
+	ReasoningEffortMappings     *[]service.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
+	MaxReasoningEffortOverLimit *string                           `json:"max_reasoning_effort_over_limit"`
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }
@@ -411,6 +419,9 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		FailoverOnAnyError:              req.FailoverOnAnyError,
 		ForceOpenAIFast:                 req.ForceOpenAIFast != nil && *req.ForceOpenAIFast,
 		FreeOpenAIFast:                  req.FreeOpenAIFast != nil && *req.FreeOpenAIFast,
+		MaxReasoningEffort:              req.MaxReasoningEffort,
+		ReasoningEffortMappings:         req.ReasoningEffortMappings,
+		MaxReasoningEffortOverLimit:     req.MaxReasoningEffortOverLimit,
 		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {
@@ -484,6 +495,9 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		FailoverOnAnyError:              req.FailoverOnAnyError,
 		ForceOpenAIFast:                 req.ForceOpenAIFast,
 		FreeOpenAIFast:                  req.FreeOpenAIFast,
+		MaxReasoningEffort:              req.MaxReasoningEffort,
+		ReasoningEffortMappings:         req.ReasoningEffortMappings,
+		MaxReasoningEffortOverLimit:     req.MaxReasoningEffortOverLimit,
 		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {

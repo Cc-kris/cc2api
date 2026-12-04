@@ -560,8 +560,22 @@ export interface Group {
   // OpenAI Fast service tier flags (V07-T34)
   force_openai_fast: boolean
   free_openai_fast: boolean
+  // OpenAI reasoning effort policy (V07-T22)
+  max_reasoning_effort?: string
+  reasoning_effort_mappings?: ReasoningEffortMapping[] | null
+  max_reasoning_effort_over_limit?: ReasoningEffortOverLimit
   created_at: string
   updated_at: string
+}
+
+export type ReasoningEffortMatchType = 'exact' | 'prefix' | 'suffix'
+export type ReasoningEffortOverLimit = 'downgrade' | 'deny'
+
+export interface ReasoningEffortMapping {
+  from: string
+  to: string
+  match_type?: ReasoningEffortMatchType
+  model?: string
 }
 
 export interface ModelsListConfig {
@@ -713,6 +727,9 @@ export interface CreateGroupRequest {
   require_privacy_set?: boolean
   force_openai_fast?: boolean
   free_openai_fast?: boolean
+  max_reasoning_effort?: string | null
+  reasoning_effort_mappings?: ReasoningEffortMapping[] | null
+  max_reasoning_effort_over_limit?: ReasoningEffortOverLimit | null
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
   codex_models_manifest_config?: CodexModelsManifestConfig
@@ -757,6 +774,9 @@ export interface UpdateGroupRequest {
   require_privacy_set?: boolean
   force_openai_fast?: boolean
   free_openai_fast?: boolean
+  max_reasoning_effort?: string | null
+  reasoning_effort_mappings?: ReasoningEffortMapping[] | null
+  max_reasoning_effort_over_limit?: ReasoningEffortOverLimit | null
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
   codex_models_manifest_config?: CodexModelsManifestConfig
