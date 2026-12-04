@@ -2780,6 +2780,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		body = normalizedBody
 	}
 
+	// Legacy Chat Completions-shaped ingress must converge on native Responses
+	// input before routing. Native input is authoritative; only an absent input
+	// is converted from messages, and the legacy aliases are removed either way.
+	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngress(body)
+	if legacyIngressErr != nil {
+		return nil, legacyIngressErr
+	}
+	if legacyIngressChanged {
+		body = legacyIngressBody
+	}
+
 	originalBody := body
 	rememberOpenAIResponsesClientInstructions(c, body)
 	reqModel, reqStream, promptCacheKey := extractOpenAIRequestMetaFromBody(body)
