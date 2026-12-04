@@ -174,6 +174,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	responsesReq.Model = upstreamModel
+	if responsesReq.Reasoning != nil {
+		responsesReq.Reasoning.Effort = openAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, responsesReq.Reasoning.Effort)
+	}
 	if previousResponseID != "" {
 		responsesReq.PreviousResponseID = previousResponseID
 		trimAnthropicCompatResponsesInputToLatestTurn(responsesReq)
@@ -826,6 +829,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// 区分 GPT-5.6 的 max 与 xhigh。
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, firstNonEmpty(upstreamModel, billingModel, originalModel))
 	chatReq.Model = upstreamModel
+	// 白名单家族（GPT-5.6、DeepSeek V4、GLM、Kimi/Moonshot、K3）保留 Anthropic
+	// output_config.effort=max，不被转换器统一折叠为 xhigh。
+	chatReq.ReasoningEffort = openAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, chatReq.ReasoningEffort)
 	chatReq.Stream = anthropicReq.Stream
 	if chatReq.Stream {
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}

@@ -101,3 +101,26 @@ func openAIReasoningEffortToClaudeOutputEffort(effort string) string {
 		return ""
 	}
 }
+
+// openAICompatAnthropicReasoningEffort resolves the effort emitted by the
+// Anthropic bridge after the final upstream model is known. Anthropic's max is
+// normally translated to OpenAI xhigh, but model families that publish a max
+// level (GPT-5.6, DeepSeek V4, GLM, Kimi/Moonshot, K3) accept the original max
+// value on Responses and Chat Completions.
+func openAICompatAnthropicReasoningEffort(req *apicompat.AnthropicRequest, upstreamModel, convertedEffort string) string {
+	if req == nil || req.OutputConfig == nil {
+		return convertedEffort
+	}
+	// An explicit thinking disable wins over output_config.effort: the bridge
+	// emits "none" and max must not resurrect reasoning upstream.
+	if req.Thinking != nil && strings.EqualFold(strings.TrimSpace(req.Thinking.Type), "disabled") {
+		return convertedEffort
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.OutputConfig.Effort), "max") {
+		return convertedEffort
+	}
+	if normalized := normalizeOpenAIReasoningEffortForModel(req.OutputConfig.Effort, upstreamModel); normalized != "" {
+		return normalized
+	}
+	return convertedEffort
+}

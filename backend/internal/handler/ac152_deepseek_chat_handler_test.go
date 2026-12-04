@@ -57,13 +57,21 @@ func (u *ac152ChatSpyUpstream) DoWithTLS(req *http.Request, proxyURL string, acc
 	return u.Do(req, proxyURL, accountID, accountConcurrency)
 }
 
-// TestV06AC152ChatHandlerDeepSeekRecordsRequestedMaxAuditXhigh drives the real Chat handler.
+// TestV06AC152ChatHandlerDeepSeekRecordsRequestedMaxAudit drives the real Chat handler.
 // The handler captures the inbound reasoning_effort, forwards it, stamps the audit fields and
 // submits the usage record. The record reaches the in-memory usage-log spy because the handler
 // has no worker pool and runs the record task inline. This test does no SQL.
-func TestV06AC152ChatHandlerDeepSeekRecordsRequestedMaxAuditXhigh(t *testing.T) {
-	for _, upstreamModel := range []string{"deepseek-v4-pro", "deepseek-reasoner"} {
-		t.Run(upstreamModel, func(t *testing.T) {
+// The audit value follows the model's published effort scale: DeepSeek V4 keeps max, while
+// models without a max level (deepseek-reasoner) retain the historical max -> xhigh collapse.
+func TestV06AC152ChatHandlerDeepSeekRecordsRequestedMaxAudit(t *testing.T) {
+	for _, tc := range []struct {
+		upstreamModel string
+		wantAudit     string
+	}{
+		{upstreamModel: "deepseek-v4-pro", wantAudit: "max"},
+		{upstreamModel: "deepseek-reasoner", wantAudit: "xhigh"},
+	} {
+		t.Run(tc.upstreamModel, func(t *testing.T) {
 			const accountID = int64(15201)
 			upstream := &ac152ChatSpyUpstream{}
 			account := service.Account{
@@ -73,7 +81,7 @@ func TestV06AC152ChatHandlerDeepSeekRecordsRequestedMaxAuditXhigh(t *testing.T) 
 					"api_key":       "inert-ac152-key",
 					"api_protocol":  service.OpenAIAPIProtocolChat,
 					"api_base_urls": map[string]any{service.OpenAIAPIProtocolChat: "https://ac152-chat.invalid"},
-					"model_mapping": map[string]any{"local-alias": upstreamModel},
+					"model_mapping": map[string]any{"local-alias": tc.upstreamModel},
 				},
 			}
 			cfg := &config.Config{RunMode: config.RunModeSimple}
@@ -107,7 +115,7 @@ func TestV06AC152ChatHandlerDeepSeekRecordsRequestedMaxAuditXhigh(t *testing.T) 
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 			require.Equal(t, 1, upstream.requests)
 			require.Equal(t, "/v1/chat/completions", upstream.path)
-			require.Equal(t, upstreamModel, gjson.GetBytes(upstream.body, "model").String())
+			require.Equal(t, tc.upstreamModel, gjson.GetBytes(upstream.body, "model").String())
 			require.Equal(t, "max", gjson.GetBytes(upstream.body, "reasoning_effort").String(), "wire must keep max")
 
 			logs := usageRepo.snapshot()
@@ -115,7 +123,7 @@ func TestV06AC152ChatHandlerDeepSeekRecordsRequestedMaxAuditXhigh(t *testing.T) 
 			require.NotNil(t, logs[0].RequestedReasoningEffort)
 			require.Equal(t, "max", *logs[0].RequestedReasoningEffort, "requested value captured from the inbound body")
 			require.NotNil(t, logs[0].ReasoningEffort)
-			require.Equal(t, "xhigh", *logs[0].ReasoningEffort, "forward audit value")
+			require.Equal(t, tc.wantAudit, *logs[0].ReasoningEffort, "forward audit value follows the model effort scale")
 		})
 	}
 }
@@ -159,14 +167,14 @@ func (u *ac152ChatSSESpyUpstream) DoWithTLS(req *http.Request, proxyURL string, 
 	return u.Do(req, proxyURL, accountID, accountConcurrency)
 }
 
-func TestV06AC152ChatHandlerDeepSeekStreamRecordsRequestedMaxAuditXhigh(t *testing.T) {
+func TestV06AC152ChatHandlerDeepSeekStreamRecordsRequestedMaxAudit(t *testing.T) {
 	for _, tc := range []struct {
-		name, upstreamModel string
-		cleanEOF            bool
+		name, upstreamModel, wantAudit string
+		cleanEOF                       bool
 	}{
-		{name: "deepseek-v4-pro", upstreamModel: "deepseek-v4-pro"},
-		{name: "deepseek-reasoner", upstreamModel: "deepseek-reasoner"},
-		{name: "clean-eof-with-usage", upstreamModel: "deepseek-v4-pro", cleanEOF: true},
+		{name: "deepseek-v4-pro", upstreamModel: "deepseek-v4-pro", wantAudit: "max"},
+		{name: "deepseek-reasoner", upstreamModel: "deepseek-reasoner", wantAudit: "xhigh"},
+		{name: "clean-eof-with-usage", upstreamModel: "deepseek-v4-pro", wantAudit: "max", cleanEOF: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const accountID = int64(15211)
@@ -231,12 +239,12 @@ func TestV06AC152ChatHandlerDeepSeekStreamRecordsRequestedMaxAuditXhigh(t *testi
 			require.NotNil(t, logs[0].RequestedReasoningEffort)
 			require.Equal(t, "max", *logs[0].RequestedReasoningEffort, "requested value captured from the inbound body")
 			require.NotNil(t, logs[0].ReasoningEffort)
-			require.Equal(t, "xhigh", *logs[0].ReasoningEffort, "forward audit value")
+			require.Equal(t, tc.wantAudit, *logs[0].ReasoningEffort, "forward audit value follows the model effort scale")
 		})
 	}
 }
 
-func TestV06AC152MessagesChatBridgeRecordsRequestedMaxAuditXhigh(t *testing.T) {
+func TestV06AC152MessagesChatBridgeRecordsRequestedMaxAudit(t *testing.T) {
 	for _, tc := range []struct {
 		name, protocol    string
 		stream, responses bool
@@ -317,7 +325,7 @@ func TestV06AC152MessagesChatBridgeRecordsRequestedMaxAuditXhigh(t *testing.T) {
 			require.Equal(t, 1, upstream.requests)
 			require.Equal(t, "ac152-chat.invalid", upstream.host)
 			require.Equal(t, "/v1/chat/completions", upstream.path)
-			require.Equal(t, "xhigh", gjson.GetBytes(upstream.body, "reasoning_effort").String())
+			require.Equal(t, "max", gjson.GetBytes(upstream.body, "reasoning_effort").String(), "deepseek-v4 keeps max on the wire")
 			if pool != nil {
 				pool.Stop()
 				require.EqualValues(t, 1, pool.Stats().SubmittedTasks)
@@ -331,7 +339,7 @@ func TestV06AC152MessagesChatBridgeRecordsRequestedMaxAuditXhigh(t *testing.T) {
 			require.NotNil(t, logs[0].RequestedReasoningEffort)
 			require.Equal(t, "max", *logs[0].RequestedReasoningEffort)
 			require.NotNil(t, logs[0].ReasoningEffort)
-			require.Equal(t, "xhigh", *logs[0].ReasoningEffort)
+			require.Equal(t, "max", *logs[0].ReasoningEffort)
 		})
 	}
 }
