@@ -30,8 +30,24 @@ func TestExtractCCReasoningEffortFromBody(t *testing.T) {
 		require.Equal(t, "xhigh", *got)
 	})
 
-	t.Run("DeepSeek max effort uses the current xhigh audit value", func(t *testing.T) {
+	t.Run("DeepSeek V4 preserves max", func(t *testing.T) {
 		got := extractCCReasoningEffortFromBody([]byte(`{"model":"deepseek-v4-pro","reasoning_effort":"max"}`))
+		require.NotNil(t, got)
+		require.Equal(t, "max", *got)
+	})
+
+	t.Run("mapped Kimi alias max", func(t *testing.T) {
+		got := extractCCReasoningEffortFromBody(
+			[]byte(`{"model":"public-alias","reasoning_effort":"max"}`),
+			"kimi-k3",
+			"public-alias",
+		)
+		require.NotNil(t, got)
+		require.Equal(t, "max", *got)
+	})
+
+	t.Run("legacy model max", func(t *testing.T) {
+		got := extractCCReasoningEffortFromBody([]byte(`{"model":"gpt-5.5","reasoning_effort":"max"}`))
 		require.NotNil(t, got)
 		require.Equal(t, "xhigh", *got)
 	})
