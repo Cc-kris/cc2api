@@ -284,3 +284,79 @@ func TestImportDataReusesProxyAndSkipsDefaultGroup(t *testing.T) {
 	require.True(t, adminSvc.createdAccounts[0].SkipDefaultGroupBind)
 	require.Nil(t, adminSvc.createdAccounts[0].UpstreamCostMultiplier)
 }
+
+// V07-R48 / V07-AC132：旧导入包（sub2api-bundle）里遗留的空能力容器必须原样落库，
+// 之后按「空容器等同未配置」参与调度；显式能力限制不能被导入链路放宽。
+func TestImportDataLegacyBundlePreservesOpenAICapabilityContainers(t *testing.T) {
+	router, adminSvc := setupAccountDataRouter()
+
+	dataPayload := map[string]any{
+		"data": map[string]any{
+			"type":    legacyDataType,
+			"proxies": []map[string]any{},
+			"accounts": []map[string]any{
+				{
+					"name":        "oauth-empty-map",
+					"platform":    service.PlatformOpenAI,
+					"type":        service.AccountTypeOAuth,
+					"credentials": map[string]any{"access_token": "t", "openai_capabilities": map[string]any{}},
+				},
+				{
+					"name":        "oauth-empty-list",
+					"platform":    service.PlatformOpenAI,
+					"type":        service.AccountTypeOAuth,
+					"credentials": map[string]any{"access_token": "t", "openai_capabilities": []any{}},
+				},
+				{
+					"name":        "apikey-embeddings-only",
+					"platform":    service.PlatformOpenAI,
+					"type":        service.AccountTypeAPIKey,
+					"credentials": map[string]any{"api_key": "sk-test", "openai_capabilities": []any{"embeddings"}},
+				},
+			},
+		},
+		"skip_default_group_bind": true,
+	}
+
+	body, _ := json.Marshal(dataPayload)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var envelope struct {
+		Code int `json:"code"`
+		Data struct {
+			AccountCreated int `json:"account_created"`
+			AccountFailed  int `json:"account_failed"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
+	require.Equal(t, 0, envelope.Code)
+	require.Equal(t, 3, envelope.Data.AccountCreated)
+	require.Equal(t, 0, envelope.Data.AccountFailed)
+	require.Len(t, adminSvc.createdAccounts, 3)
+
+	// 导入链路不改写能力容器：空 {} / [] 原样保留。
+	require.Equal(t, map[string]any{}, adminSvc.createdAccounts[0].Credentials["openai_capabilities"])
+	require.Equal(t, []any{}, adminSvc.createdAccounts[1].Credentials["openai_capabilities"])
+	require.Equal(t, []any{"embeddings"}, adminSvc.createdAccounts[2].Credentials["openai_capabilities"])
+
+	// 与调度读取同一份能力的判定：空容器可选文本；显式 embeddings-only 仍被文本拒绝。
+	emptyOAuth := &service.Account{
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Credentials: adminSvc.createdAccounts[0].Credentials,
+	}
+	require.True(t, emptyOAuth.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityChatCompletions))
+	require.True(t, emptyOAuth.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityResponses))
+
+	embeddingsOnly := &service.Account{
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Credentials: adminSvc.createdAccounts[2].Credentials,
+	}
+	require.False(t, embeddingsOnly.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityChatCompletions))
+	require.True(t, embeddingsOnly.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilityEmbeddings))
+}
