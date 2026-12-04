@@ -148,7 +148,8 @@ describe('UseKeyModal', () => {
 
     const configText = codeBlocks[0].text()
     expect(configText).toContain('model_provider = "ccai"')
-    expect(configText).toContain('model = "gpt-5.5"')
+    expect(configText).toContain('model = "gpt-6.1-sol"')
+    expect(configText).toContain('web_search = "live"')
     expect(configText).toContain('experimental_bearer_token = "sk-test"')
     expect(configText).toContain('base_url = "https://cc-ai.xyz"')
     expect(configText).toContain('supports_websockets = true')
@@ -192,12 +193,42 @@ describe('UseKeyModal', () => {
 
     const configText = codeBlocks[0].text()
     expect(configText).toContain('model_provider = "ccai"')
+    expect(configText).toContain('model = "gpt-6.1-sol"')
+    expect(configText).toContain('web_search = "live"')
     expect(configText).toContain('experimental_bearer_token = "sk-ws-test"')
     expect(configText).toContain('base_url = "https://cc-ai.xyz"')
     expect(configText).toContain('supports_websockets = true')
     expect(configText).toContain('[model_providers.ccai.http_headers]')
     expect(configText).toContain('X-OpenAI-Actor-Authorization = "ccai-image-generation"')
     expect(configText).not.toContain('OPENAI_API_KEY')
+  })
+
+  it('shows the API key restart notice on Codex tabs only', async () => {
+    const wrapper = mount(UseKeyModal, {
+      props: {
+        show: true,
+        apiKey: 'sk-restart',
+        baseUrl: 'https://cc-ai.xyz/v1',
+        platform: 'openai',
+        allowMessagesDispatch: true
+      },
+      global: {
+        stubs: {
+          BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+          Icon: { template: '<span />' }
+        }
+      }
+    })
+
+    const notice = wrapper.get('[data-testid="codex-api-key-restart-notice"]')
+    expect(notice.text()).toContain('keys.useKeyModal.openai.authModeApiKeyRestartNotice')
+
+    await wrapper.findAll('button').find((button) =>
+      button.text().includes('keys.useKeyModal.cliTabs.opencode')
+    )!.trigger('click')
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="codex-api-key-restart-notice"]').exists()).toBe(false)
   })
 
   it('keeps OpenAI Claude Code tab on Claude settings instead of Codex config', async () => {
@@ -411,7 +442,7 @@ describe('UseKeyModal', () => {
     }))
 
     const wrapper = mountOpenAI()
-    expect(catalogConfig(wrapper)).toContain('model = "gpt-5.5"')
+    expect(catalogConfig(wrapper)).toContain('model = "gpt-6.1-sol"')
 
     await wrapper.get('[data-testid="codex-model-catalog-fetch"]').trigger('click')
     await flushPromises()
@@ -420,7 +451,7 @@ describe('UseKeyModal', () => {
     const config = catalogConfig(wrapper)
     expect(config).toContain('model = "gpt-5.6-sol"')
     expect(config).toContain('review_model = "gpt-5.6-sol"')
-    expect(config).not.toContain('model = "gpt-5.5"')
+    expect(config).not.toContain('model = "gpt-6.1-sol"')
   })
 
   // Scenario: keep the platform-preferred model when the downloaded catalog contains it.
@@ -428,7 +459,7 @@ describe('UseKeyModal', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({ models: [{ slug: 'gpt-5.6-sol' }, { slug: 'gpt-5.5' }] })
+      json: async () => ({ models: [{ slug: 'gpt-6.1-sol' }, { slug: 'gpt-5.5' }] })
     }))
 
     const wrapper = mountOpenAI()
@@ -437,8 +468,8 @@ describe('UseKeyModal', () => {
     await nextTick()
 
     const config = catalogConfig(wrapper)
-    expect(config).toContain('model = "gpt-5.5"')
-    expect(config).toContain('review_model = "gpt-5.5"')
+    expect(config).toContain('model = "gpt-6.1-sol"')
+    expect(config).toContain('review_model = "gpt-6.1-sol"')
   })
 
   // Scenario: GPT-5.6 aliases are available in the copyable OpenCode configuration.
