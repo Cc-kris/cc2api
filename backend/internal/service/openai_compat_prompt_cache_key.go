@@ -18,6 +18,10 @@ func shouldAutoInjectPromptCacheKeyForCompat(model string) bool {
 	if openai.IsGPT61TerraModelSpelling(trimmed) {
 		return true
 	}
+	// GPT-6.1 Sol shares the same supported Responses cache identity contract.
+	if openai.IsGPT61SolModelSpelling(trimmed) {
+		return true
+	}
 	// 仅对 Codex OAuth 路径支持的 GPT-5 族开启自动注入，避免 normalizeCodexModel
 	// 的默认兜底把任意模型（如 gpt-4o、claude-*）误判为 gpt-5.4。
 	if !strings.Contains(trimmed, "gpt-5") && !strings.Contains(trimmed, "codex") {
