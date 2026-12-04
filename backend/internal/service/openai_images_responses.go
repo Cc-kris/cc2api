@@ -2062,8 +2062,8 @@ const (
 )
 
 // shouldCoolOpenAIImagesToolForError decides whether an image_generation_unavailable
-// verdict is durable enough to park the account's image tool for
-// openAIImagesOAuthUnavailableCooldown.
+// verdict is durable enough to park the account's image tool for the configured
+// OAuth image-tool cooldown.
 //
 // Only an upstream error frame that names the condition qualifies. A verdict the
 // gateway synthesized from the model's plain-text reply does not: it merely says
@@ -2087,8 +2087,15 @@ func (s *OpenAIGatewayService) coolOpenAIImagesOAuthTool(ctx context.Context, ac
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
-	// 可配置冷却（V07-T64）落地前沿用默认 30 分钟，避免提前引入未接线设置。
-	resetAt := time.Now().Add(openAIImagesOAuthUnavailableDefaultCooldown)
+	cooldown := openAIImagesOAuthUnavailableDefaultCooldown
+	if s.settingService != nil {
+		if settings, err := s.settingService.GetOpenAIImagesOAuthUnavailableCooldownSettings(stateCtx); err != nil {
+			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images OAuth tool cooldown setting read failed error=%v", err)
+		} else if settings != nil && settings.CooldownMinutes > 0 && settings.CooldownMinutes <= openAIImagesOAuthUnavailableMaxCooldownMinutes {
+			cooldown = time.Duration(settings.CooldownMinutes) * time.Minute
+		}
+	}
+	resetAt := time.Now().Add(cooldown)
 	if err := s.accountRepo.SetModelRateLimit(stateCtx, account.ID, openAIImageGenerationRateLimitKey, resetAt); err != nil {
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images OAuth tool cooldown write failed account_id=%d error=%v", account.ID, err)
 		return

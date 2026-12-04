@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -174,8 +175,13 @@ func TestOpenAIGatewayServiceForwardImages_TextFallbackDoesNotCoolImageCapabilit
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = req
 
+	// 即便管理员把冷却配置成 7 分钟，文本推断也不得触发持久能力丢失；配置只改时长，
+	// 不扩大触发来源。
+	settingRepo := newMockSettingRepo()
+	settingRepo.data[SettingKeyOpenAIImagesOAuthUnavailableCooldownSettings] = `{"cooldown_minutes":7}`
 	svc := &OpenAIGatewayService{
-		accountRepo: repo,
+		accountRepo:    repo,
+		settingService: NewSettingService(settingRepo, &config.Config{}),
 		httpUpstream: &httpUpstreamRecorder{
 			resp: &http.Response{
 				StatusCode: http.StatusOK,
@@ -258,4 +264,39 @@ func TestOpenAIGatewayServiceForwardImages_StructuredUnavailableCoolsImageCapabi
 	require.Equal(t, account.ID, call.accountID)
 	require.Equal(t, openAIImageGenerationRateLimitKey, call.scope)
 	require.WithinDuration(t, before.Add(openAIImagesOAuthUnavailableDefaultCooldown), call.resetAt, time.Second)
+}
+
+func TestOpenAIGatewayService_CoolOpenAIImagesOAuthToolUsesConfiguredCooldown(t *testing.T) {
+	accountRepo := &openAIImageRateLimitRepoStub{}
+	settingRepo := newMockSettingRepo()
+	settingRepo.data[SettingKeyOpenAIImagesOAuthUnavailableCooldownSettings] = `{"cooldown_minutes":7}`
+	svc := &OpenAIGatewayService{
+		accountRepo:    accountRepo,
+		settingService: NewSettingService(settingRepo, &config.Config{}),
+	}
+
+	before := time.Now()
+	svc.coolOpenAIImagesOAuthTool(context.Background(), &Account{ID: 206, Platform: PlatformOpenAI, Type: AccountTypeOAuth})
+
+	require.Len(t, accountRepo.modelRateLimitCalls, 1)
+	require.Equal(t, openAIImageGenerationRateLimitKey, accountRepo.modelRateLimitCalls[0].scope)
+	require.WithinDuration(t, before.Add(7*time.Minute), accountRepo.modelRateLimitCalls[0].resetAt, time.Second)
+}
+
+func TestRateLimitServiceHandleOpenAIImageCapabilityLossUsesConfiguredCooldown(t *testing.T) {
+	repo := &openAIImageRateLimitRepoStub{}
+	settingRepo := newMockSettingRepo()
+	settingRepo.data[SettingKeyOpenAIImagesOAuthUnavailableCooldownSettings] = `{"cooldown_minutes":7}`
+	svc := &RateLimitService{accountRepo: repo}
+	svc.SetSettingService(NewSettingService(settingRepo, &config.Config{}))
+	account := &Account{ID: 210, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	body := []byte(`{"error":{"message":"Tool choice 'image_generation' not found in 'tools' parameter.","param":"tool_choice","type":"invalid_request_error"}}`)
+
+	before := time.Now()
+	handled := svc.HandleOpenAIImageCapabilityLoss(context.Background(), account, http.StatusBadRequest, body)
+
+	require.True(t, handled)
+	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Equal(t, openAIImageGenerationRateLimitKey, repo.modelRateLimitCalls[0].scope)
+	require.WithinDuration(t, before.Add(7*time.Minute), repo.modelRateLimitCalls[0].resetAt, time.Second)
 }

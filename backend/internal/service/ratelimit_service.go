@@ -2547,13 +2547,31 @@ func (s *RateLimitService) HandleOpenAIImageCapabilityLoss(ctx context.Context, 
 		return false
 	}
 
-	resetAt := time.Now().Add(openAIImageCapabilityLossCooldown)
+	resetAt := time.Now().Add(s.openAIImageCapabilityLossCooldownDuration(ctx))
 	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, openAIImageGenerationRateLimitKey, resetAt); err != nil {
 		slog.Warn("openai_image_capability_loss_set_model_rate_limit_failed", "account_id", account.ID, "scope", openAIImageGenerationRateLimitKey, "error", err)
 		return true
 	}
 	slog.Info("openai_image_capability_lost", "account_id", account.ID, "scope", openAIImageGenerationRateLimitKey, "reset_at", resetAt, "reset_in", time.Until(resetAt).Truncate(time.Second))
 	return true
+}
+
+// openAIImageCapabilityLossCooldownDuration resolves the configured image
+// capability cooldown, falling back to the built-in default when settings are
+// unavailable or invalid.
+func (s *RateLimitService) openAIImageCapabilityLossCooldownDuration(ctx context.Context) time.Duration {
+	if s == nil || s.settingService == nil {
+		return openAIImageCapabilityLossCooldown
+	}
+	settings, err := s.settingService.GetOpenAIImagesOAuthUnavailableCooldownSettings(ctx)
+	if err != nil {
+		slog.Warn("openai_image_capability_loss_cooldown_setting_read_failed", "error", err)
+		return openAIImageCapabilityLossCooldown
+	}
+	if settings == nil || settings.CooldownMinutes <= 0 || settings.CooldownMinutes > openAIImagesOAuthUnavailableMaxCooldownMinutes {
+		return openAIImageCapabilityLossCooldown
+	}
+	return time.Duration(settings.CooldownMinutes) * time.Minute
 }
 
 // isOpenAIImageCapabilityLossError reports whether upstream rejected the
