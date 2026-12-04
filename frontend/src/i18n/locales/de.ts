@@ -521,6 +521,7 @@ export default {
       "noGroupDescription": "Dieser API-Schlüssel wurde keiner Gruppe zugewiesen. Bitte klicken Sie auf die Gruppenspalte in der Schlüsselliste, um eine zuzuweisen, bevor Sie die Konfiguration anzeigen.",
       "openai": {
         "description": "Schreiben Sie den folgenden Inhalt in die Codex CLI config.toml-Datei, um die API zu verwenden.",
+        "authModeApiKeyRestartNotice": "Diese Konfiguration enthält Ihren API-Schlüssel; teilen Sie sie nicht und committen Sie sie nicht. Speichern Sie sie und testen Sie in einer neuen Unterhaltung; starten Sie Codex neu, falls die Konfiguration noch nicht geladen wurde. Die Bilderzeugung erfordert weiterhin Gruppenberechtigung, verfügbares Guthaben und Upstream-Unterstützung.",
         "configTomlHint": "Es wird nur config.toml benötigt. Setzen Sie den API-Schlüssel in experimental bearer token.",
         "note": "Stellen Sie sicher, dass das Config-Verzeichnis vorhanden ist. macOS/Linux-Benutzer können mkdir -p ~/.codex ausführen und diesen Inhalt dann in ~/.codex/config.toml schreiben.",
         "noteWindows": "Drücken Sie Win+R und geben Sie %userprofile%\\.codex ein, um das Konfigurationsverzeichnis zu öffnen. Erstellen Sie es manuell, wenn es nicht existiert, und schreiben Sie diesen Inhalt an config.toml."

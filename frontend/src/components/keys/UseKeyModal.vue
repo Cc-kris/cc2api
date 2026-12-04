@@ -188,6 +188,16 @@
           </p>
         </section>
 
+        <!-- Codex API Key restart / image generation notice -->
+        <div
+          v-if="showCodexRestartNotice"
+          data-testid="codex-api-key-restart-notice"
+          class="flex items-start gap-2 border-l-2 border-amber-400 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800 dark:border-amber-500 dark:bg-amber-950/30 dark:text-amber-200"
+        >
+          <Icon name="exclamationCircle" size="sm" class="mt-0.5 flex-shrink-0" />
+          <p>{{ t('keys.useKeyModal.openai.authModeApiKeyRestartNotice') }}</p>
+        </div>
+
         <!-- Usage Note -->
         <div v-if="showPlatformNote" class="flex items-start gap-3 p-3 rounded-lg bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800">
           <Icon name="infoCircle" size="md" class="text-blue-500 flex-shrink-0 mt-0.5" />
@@ -496,6 +506,11 @@ const platformNote = computed(() => {
 
 const showPlatformNote = computed(() => activeClientTab.value !== 'opencode')
 
+const showCodexRestartNotice = computed(() =>
+  props.platform === 'openai' &&
+  (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws')
+)
+
 function resetCodexModelManifest() {
   codexModelManifestController?.abort()
   codexModelManifestController = null
@@ -752,7 +767,7 @@ function escapeTomlBasicString(value: string): string {
 function generateOpenAIFiles(apiKey: string): FileConfig[] {
   const isWindows = activeTab.value === 'windows'
   const configPath = isWindows ? '%userprofile%\\.codex\\config.toml' : '~/.codex/config.toml'
-  const model = selectCodexCatalogModel('gpt-5.5')
+  const model = selectCodexCatalogModel('gpt-6.1-sol')
 
   // config.toml content
   const configContent = `model_reasoning_effort = "high"
@@ -760,6 +775,7 @@ function generateOpenAIFiles(apiKey: string): FileConfig[] {
 approval_policy = "never"
 model = "${model}"
 review_model = "${model}"
+web_search = "live"
 model_auto_compact_token_limit = 945000
 model_context_window = 1050000
 model_provider = "ccai"
