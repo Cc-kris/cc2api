@@ -5,8 +5,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -150,11 +148,4 @@ func (s *OpenAIGatewayService) FilterRetiredCodexModelsManifest(ctx context.Cont
 		return body, false
 	}
 	return filtered, true
-}
-
-// CodexModelsManifestETag 给过滤后的清单算一个强 ETag。过滤改了内容就不能再用上游 ETag，
-// 否则客户端拿上游 ETag 发 If-None-Match 会得到 304，继续用缓存里含退役模型的旧列表。
-func CodexModelsManifestETag(body []byte) string {
-	sum := sha256.Sum256(body)
-	return `"sub2api-` + hex.EncodeToString(sum[:16]) + `"`
 }

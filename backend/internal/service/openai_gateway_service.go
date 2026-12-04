@@ -521,6 +521,7 @@ type OpenAIGatewayService struct {
 	openaiWSPoolHTTPClient        *http.Client
 	openaiWSStateStore            OpenAIWSStateStore
 	openaiScheduler               OpenAIAccountScheduler
+	codexModelsManifestCache      codexModelsManifestCache
 	openaiWSPassthroughDialer     openAIWSClientDialer
 	openaiAccountStats            *openAIAccountRuntimeStats
 	openaiModelTransient          *openAIAccountModelTransientState
