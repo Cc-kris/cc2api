@@ -124,3 +124,17 @@ func TestNormalizeOpenAIParallelToolCallsWithoutTools(t *testing.T) {
 	require.True(t, changed)
 	require.False(t, gjson.GetBytes(normalized, "parallel_tool_calls").Exists())
 }
+
+func TestNormalizeOpenAIAPIKeyStoreFalseReasoningReplayKeepsContinuation(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.5","store":false,"previous_response_id":"resp_keep","input":[` +
+		`{"type":"reasoning","id":"rs_drop","summary":[]},` +
+		`{"type":"message","role":"user","content":"continue"}` +
+		`]}`)
+
+	normalized, changed, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body, false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "resp_keep", gjson.GetBytes(normalized, "previous_response_id").String(),
+		"API-key continuation must not lose previous_response_id")
+	require.Equal(t, "continue", gjson.GetBytes(normalized, "input.0.content").String())
+}

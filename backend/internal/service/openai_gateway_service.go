@@ -2761,6 +2761,19 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, errors.New("codex_cli_only restriction: only codex official clients are allowed")
 	}
 
+	// Legacy Chat Completions-shaped ingress must converge on native Responses
+	// input before schema sanitization: chat-style tools are converted into the
+	// native shape here, so a later pass can repair their schemas too. Native
+	// input is authoritative; only an absent input is converted from messages,
+	// and the legacy aliases are removed either way.
+	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngress(body)
+	if legacyIngressErr != nil {
+		return nil, legacyIngressErr
+	}
+	if legacyIngressChanged {
+		body = legacyIngressBody
+	}
+
 	// 工具 Schema 净化必须先于所有分流：OAuth / API Key / 透传 / CN / Grok / WS
 	// 上游都会把 tools 原样带给上游，坏 schema（type:null、required:null、
 	// 根级联合、lookaround pattern）会在账号池里反复重放出 400。
@@ -2778,17 +2791,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	if normalized {
 		body = normalizedBody
-	}
-
-	// Legacy Chat Completions-shaped ingress must converge on native Responses
-	// input before routing. Native input is authoritative; only an absent input
-	// is converted from messages, and the legacy aliases are removed either way.
-	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngress(body)
-	if legacyIngressErr != nil {
-		return nil, legacyIngressErr
-	}
-	if legacyIngressChanged {
-		body = legacyIngressBody
 	}
 
 	originalBody := body
