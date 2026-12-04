@@ -3013,39 +3013,112 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 
 	requestView := openAIRequestView{body: body}
+	bodyModified := false
 	var reqBody map[string]any
-	var deferredInput []byte
-	if account.IsOpenAIApiKey() && wsDecision.Transport == OpenAIUpstreamTransportHTTPSSE && clientTransport != OpenAIClientTransportWS &&
-		!compatMessagesBridge && !compactPath && !responsesLite && !StreamContinuationFromContext(c).Active() {
-		reqBody, deferredInput = requestView.decodeWithDeferredTextInput()
-	}
-	if deferredInput != nil {
-		releaseOpenAIParsedRequestBody(c)
-	} else {
-		var err error
-		reqBody, err = requestView.Decode(c)
-		if err != nil {
-			return nil, err
+	applyQueuedPatchesToMap := func(target map[string]any) {
+		for _, patch := range requestView.patches {
+			if patch.delete {
+				deleteOpenAIRequestMapPath(target, patch.path)
+				continue
+			}
+			setOpenAIRequestMapPath(target, patch.path, patch.value)
 		}
 	}
-	if v, ok := reqBody["model"].(string); ok {
-		reqModel = v
+	// ensureReqBody materialises queued raw patches first and only then decodes
+	// the request map. Requests whose edits all stay on simple scalar paths
+	// never reach this point, so large input items stay on the raw bytes.
+	ensureReqBody := func() (map[string]any, error) {
+		if reqBody != nil {
+			return reqBody, nil
+		}
+		if requestView.HasPatches() {
+			patched, patchErr := requestView.ApplyPatches()
+			if patchErr == nil {
+				body = patched
+				requestView = newOpenAIRequestView(body)
+				bodyModified = false
+				decoded, decodeErr := requestView.Decode(c)
+				if decodeErr != nil {
+					return nil, decodeErr
+				}
+				reqBody = decoded
+				return reqBody, nil
+			}
+			// Ambiguous paths (duplicate keys, escaped spellings) cannot be
+			// patched on raw bytes. Apply them to the decoded map with last-key
+			// semantics and serialize that map instead.
+			decoded, decodeErr := requestView.Decode(c)
+			if decodeErr != nil {
+				return nil, decodeErr
+			}
+			applyQueuedPatchesToMap(decoded)
+			requestView.DisablePatches()
+			reqBody = decoded
+			return reqBody, nil
+		}
+		decoded, decodeErr := requestView.Decode(c)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		reqBody = decoded
+		return reqBody, nil
+	}
+	markPatchSet := func(path string, value any) {
+		bodyModified = true
+		if requestView.patchesDisabled {
+			if reqBody != nil {
+				setOpenAIRequestMapPath(reqBody, path, value)
+			}
+			return
+		}
+		requestView.MarkPatchSet(path, value)
+	}
+	markPatchDelete := func(path string) {
+		bodyModified = true
+		if requestView.patchesDisabled {
+			if reqBody != nil {
+				deleteOpenAIRequestMapPath(reqBody, path)
+			}
+			return
+		}
+		requestView.MarkPatchDelete(path)
+	}
+	markDecodedModified := func() {
+		bodyModified = true
+		requestView.DisablePatches()
+	}
+
+	// One scan for the scalar fields; values are cloned so the view never
+	// retains aliases into the (possibly huge) request buffer.
+	requestView = newOpenAIRequestView(body)
+	if requestView.Model != "" {
+		reqModel = requestView.Model
 		originalModel = reqModel
-	}
-	if v, ok := reqBody["stream"].(bool); ok {
-		reqStream = v
-	}
-	if promptCacheKey == "" {
-		if v, ok := reqBody["prompt_cache_key"].(string); ok {
-			promptCacheKey = strings.TrimSpace(v)
+		// A duplicated model key is ambiguous on the raw wire (gjson returns the
+		// first), while the decoded/mapped body keeps the last one. Only pay for
+		// the extra full scan when a duplicate plausibly exists.
+		if bytes.Count(body, []byte(`"model"`)) > 1 {
+			bodyRoot := parseOpenAIRequestJSON(body)
+			if modelValue := openAIJSONLastField(bodyRoot, "model"); modelValue.Type == gjson.String {
+				reqModel = strings.Clone(strings.TrimSpace(modelValue.String()))
+				originalModel = reqModel
+			}
 		}
+	}
+	reqStream = requestView.Stream
+	if promptCacheKey == "" {
+		promptCacheKey = requestView.PromptCacheKey
 	}
 	apiKey := getAPIKeyFromContext(c)
 	imageGenerationAllowed := GroupAllowsImageGeneration(nil)
 	if apiKey != nil {
 		imageGenerationAllowed = GroupAllowsImageGeneration(apiKey.Group)
 	}
-	if IsImageGenerationPermissionIntentMap(openAIResponsesEndpoint, reqModel, reqBody) && !imageGenerationAllowed {
+	// One body pass decides both the disabled-group permission gate and the
+	// image billing intent; the scan is reused below instead of re-reading the
+	// (possibly multi-megabyte) payload.
+	imagePermissionIntent, imageIntent := openAIPassthroughImageIntent(reqModel, body, !imageGenerationAllowed)
+	if imagePermissionIntent && !imageGenerationAllowed {
 		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
@@ -3055,52 +3128,48 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		})
 		return nil, errors.New("image generation disabled for group")
 	}
-	// Track if body needs re-serialization. Independent scalar edits stay as raw
-	// patches so large input items and numeric spellings are not decoded/re-marshaled.
-	bodyModified := false
-	markPatchSet := func(path string, value any) {
-		bodyModified = true
-		requestView.MarkPatchSet(path, value)
-	}
-	markPatchDelete := func(path string) {
-		bodyModified = true
-		requestView.MarkPatchDelete(path)
-	}
-	disablePatch := func() {
-		requestView.DisablePatches()
-	}
 	if openAIResponsesInputMayNeedTruncation(body) {
-		if truncateOpenAIResponsesInputText(reqBody) {
-			bodyModified = true
-			disablePatch()
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if truncateOpenAIResponsesInputText(decoded) {
+			markDecodedModified()
 		}
 	}
-	if !imageGenerationAllowed && stripOpenAIImageGenerationToolDeclarations(reqBody) {
-		bodyModified = true
-		disablePatch()
-		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Removed /responses image_generation tool declaration for disabled group")
+	if !imageGenerationAllowed && openAIRequestBodyHasImageGenerationDeclaration(body) {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if stripOpenAIImageGenerationToolDeclarations(decoded) {
+			markDecodedModified()
+			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Removed /responses image_generation tool declaration for disabled group")
+		}
 	}
 
 	// 只有 Codex OAuth 协议需要网关补齐默认 instructions。官方 OpenAI
 	// API-key/兼容上游应保留客户端原始请求；额外注入一段系统指令会改变
 	// 上游 prompt-cache 前缀，并可能让上游重新做完整推理。
-	if isInstructionsEmpty(reqBody) && account.IsOpenAIOAuth() && !compatMessagesBridge {
-		// 合成路径缺省时填入真实 Codex base prompt（按模型选择），与 transform /
-		// hotpath 保持一致；显式 instructions 永不被覆盖。
-		defaultInstructions := defaultCodexSynthInstructions(reqModel)
-		reqBody["instructions"] = defaultInstructions
-		bodyModified = true
-		markPatchSet("instructions", defaultInstructions)
+	if account.IsOpenAIOAuth() && !compatMessagesBridge {
+		instructions := gjson.GetBytes(body, "instructions")
+		if !instructions.Exists() || instructions.Type != gjson.String || strings.TrimSpace(instructions.String()) == "" {
+			decoded, decodeErr := ensureReqBody()
+			if decodeErr != nil {
+				return nil, decodeErr
+			}
+			// 合成路径缺省时填入真实 Codex base prompt（按模型选择），与 transform /
+			// hotpath 保持一致；显式 instructions 永不被覆盖。
+			decoded["instructions"] = defaultCodexSynthInstructions(reqModel)
+			markDecodedModified()
+		}
 	}
 
-	if normalizeOpenAIResponsesImageGenerationTools(reqBody) {
-		bodyModified = true
-		disablePatch()
-		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool payload")
-	}
 	// 对所有请求执行模型映射（包含 Codex CLI）。
 	billingModel := account.GetMappedModel(reqModel)
-	if !imageGenerationAllowed && IsImageGenerationPermissionIntent(openAIResponsesEndpoint, billingModel, body) {
+	// The body-based explicit intent was already decided above; after mapping
+	// only the model name can newly become an image model.
+	if !imageGenerationAllowed && IsImageGenerationPermissionIntent(openAIResponsesEndpoint, billingModel, nil) {
 		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{"error": gin.H{
 			"type": "permission_error", "message": ImageGenerationPermissionMessage(),
@@ -3109,75 +3178,104 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	if billingModel != reqModel {
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Model mapping applied: %s -> %s (account: %s, isCodexCLI: %v)", reqModel, billingModel, account.Name, isCodexCLI)
-		reqBody["model"] = billingModel
-		bodyModified = true
 		markPatchSet("model", billingModel)
 	}
 	upstreamModel := billingModel
-	if imageGenerationAllowed && normalizeOpenAIResponsesImageGenerationToolsForModel(reqBody, billingModel) {
-		bodyModified = true
-		disablePatch()
-		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool model")
-	}
-	if imageGenerationAllowed && normalizeOpenAIResponsesImageOnlyModel(reqBody) {
-		bodyModified = true
-		disablePatch()
-		if model, ok := reqBody["model"].(string); ok {
-			upstreamModel = strings.TrimSpace(model)
-		}
-		logger.LegacyPrintf(
-			"service.openai_gateway",
-			"[OpenAI] Normalized /responses image-only model request inbound_model=%s image_model=%s upstream_model=%s",
-			reqModel,
-			billingModel,
-			upstreamModel,
-		)
-	}
-	// Codex 客户端 hosted image_generation 注入（官方 sub2api 语义）。
-	// 账号级显式 strip 策略优先：客户端自带的声明直接剔除。
-	if isCodexCLI && account.CodexImageGenerationExplicitToolPolicy() == codexImageGenerationExplicitToolPolicyStrip {
-		if stripOpenAIImageGenerationToolDeclarations(reqBody) {
-			bodyModified = true
-			disablePatch()
-			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Stripped /responses image_generation tool for Codex client by account policy")
-		}
-	}
+
+	imageWorkNeeded := imageGenerationAllowed && (isOpenAIImageGenerationModel(reqModel) ||
+		isOpenAIImageGenerationModel(billingModel) ||
+		openAIRequestBodyImageGenerationToolNeedsNormalization(body))
 	codexImageGenerationBridgeEnabled := isCodexCLI &&
 		!isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) &&
 		imageGenerationAllowed &&
 		account.CodexImageGenerationExplicitToolPolicy() != codexImageGenerationExplicitToolPolicyStrip &&
 		s.isCodexImageGenerationBridgeEnabled(ctx, account, apiKey)
+	if codexImageGenerationBridgeEnabled {
+		imageWorkNeeded = true
+	}
+	if imageWorkNeeded {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if normalizeOpenAIResponsesImageGenerationTools(decoded) {
+			markDecodedModified()
+			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool payload")
+		}
+		if normalizeOpenAIResponsesImageGenerationToolsForModel(decoded, billingModel) {
+			markDecodedModified()
+			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool model")
+		}
+		if normalizeOpenAIResponsesImageOnlyModel(decoded) {
+			markDecodedModified()
+			if model, ok := decoded["model"].(string); ok {
+				upstreamModel = strings.TrimSpace(model)
+			}
+			logger.LegacyPrintf(
+				"service.openai_gateway",
+				"[OpenAI] Normalized /responses image-only model request inbound_model=%s image_model=%s upstream_model=%s",
+				reqModel,
+				billingModel,
+				upstreamModel,
+			)
+		}
+	}
+	// Codex 客户端 hosted image_generation 注入（官方 sub2api 语义）。
+	// 账号级显式 strip 策略优先：客户端自带的声明直接剔除。
+	if isCodexCLI && account.CodexImageGenerationExplicitToolPolicy() == codexImageGenerationExplicitToolPolicyStrip &&
+		openAIRequestBodyHasImageGenerationDeclaration(body) {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if stripOpenAIImageGenerationToolDeclarations(decoded) {
+			markDecodedModified()
+			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Stripped /responses image_generation tool for Codex client by account policy")
+		}
+	}
 	// /responses/compact 是会话压缩请求：上游不接受 tool_choice，注入 image_generation
 	// 工具也没有意义，整块豁免。
 	if imageGenerationAllowed && !compactPath && codexImageGenerationBridgeEnabled {
-		if ensureOpenAIResponsesImageGenerationTool(reqBody) {
-			bodyModified = true
-			disablePatch()
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if ensureOpenAIResponsesImageGenerationTool(decoded) {
+			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Injected /responses image_generation tool for Codex client")
 		}
-		if ensureOpenAIResponsesImageGenerationToolChoiceAuto(reqBody) {
-			bodyModified = true
-			disablePatch()
+		if ensureOpenAIResponsesImageGenerationToolChoiceAuto(decoded) {
+			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Set /responses image_generation tool_choice=auto for Codex client")
 		}
-		if applyCodexImageGenerationBridgeInstructions(reqBody) {
-			bodyModified = true
-			disablePatch()
+		if applyCodexImageGenerationBridgeInstructions(decoded) {
+			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Added Codex image_generation bridge instructions")
 		}
 	}
-	if err := validateOpenAIResponsesImageModel(reqBody, upstreamModel); err != nil {
-		setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
-		writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{
-			"error": gin.H{
-				"type":    "invalid_request_error",
-				"message": err.Error(),
-				"param":   "model",
-			},
-		})
-		return nil, err
-	}
-	if hasOpenAIImageGenerationTool(reqBody) {
+	if reqBody != nil {
+		if err := validateOpenAIResponsesImageModel(reqBody, upstreamModel); err != nil {
+			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+			writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{
+				"error": gin.H{
+					"type":    "invalid_request_error",
+					"message": err.Error(),
+					"param":   "model",
+				},
+			})
+			return nil, err
+		}
+		if hasOpenAIImageGenerationTool(reqBody) {
+			imageIntent = true
+			logger.LegacyPrintf(
+				"service.openai_gateway",
+				"[OpenAI] /responses image_generation request inbound_model=%s mapped_model=%s account_type=%s",
+				reqModel,
+				upstreamModel,
+				account.Type,
+			)
+		}
+	} else if imageGenerationAllowed && imageIntent && openAIRequestBodyHasImageGenerationTool(body) {
 		logger.LegacyPrintf(
 			"service.openai_gateway",
 			"[OpenAI] /responses image_generation request inbound_model=%s mapped_model=%s account_type=%s",
@@ -3186,16 +3284,22 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			account.Type,
 		)
 	}
-	if err := validateCodexSparkInput(reqBody, upstreamModel); err != nil {
-		setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
-		writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{
-			"error": gin.H{
-				"type":    "invalid_request_error",
-				"message": err.Error(),
-				"param":   "input",
-			},
-		})
-		return nil, err
+	if isCodexSparkModel(upstreamModel) && openAIRequestBodyMayContainImageInput(body) {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if err := validateCodexSparkInput(decoded, upstreamModel); err != nil {
+			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+			writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{
+				"error": gin.H{
+					"type":    "invalid_request_error",
+					"message": err.Error(),
+					"param":   "input",
+				},
+			})
+			return nil, err
+		}
 	}
 
 	// Compact-only model 映射：仅在 /responses/compact 路径生效，且优先级高于
@@ -3207,8 +3311,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if compactMappedModel != "" && compactMappedModel != billingModel {
 			compactMapped = true
 			upstreamModel = compactMappedModel
-			reqBody["model"] = compactMappedModel
-			bodyModified = true
 			markPatchSet("model", compactMappedModel)
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Compact model mapping applied: %s -> %s (account: %s, isCodexCLI: %v)", billingModel, compactMappedModel, account.Name, isCodexCLI)
 		}
@@ -3217,40 +3319,45 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// OpenAI OAuth 账号走 ChatGPT internal Codex endpoint，需要将模型名规范化为
 	// 上游可识别的 Codex/GPT 系列。API Key 账号则应保留原始/映射后的模型名，
 	// 以兼容自定义 base_url 的 OpenAI-compatible 上游。
-	if model, ok := reqBody["model"].(string); ok {
-		if !compactMapped {
-			upstreamModel = normalizeOpenAIModelForUpstream(account, model)
-			if upstreamModel != "" && upstreamModel != model {
-				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Upstream model resolved: %s -> %s (account: %s, type: %s, isCodexCLI: %v)",
-					model, upstreamModel, account.Name, account.Type, isCodexCLI)
-				reqBody["model"] = upstreamModel
-				bodyModified = true
-				markPatchSet("model", upstreamModel)
+	if !compactMapped {
+		// Image-only normalization may already have promoted the model to the
+		// Responses text driver, so normalize whatever the map currently holds.
+		modelForNormalize := billingModel
+		if reqBody != nil {
+			if model := strings.TrimSpace(firstNonEmptyString(reqBody["model"])); model != "" {
+				modelForNormalize = model
 			}
 		}
-
-		// Strip verbosity only when the resolved upstream model does not support it.
-		if !SupportsVerbosity(upstreamModel) {
-			if text, ok := reqBody["text"].(map[string]any); ok {
-				if _, exists := text["verbosity"]; exists {
-					delete(text, "verbosity")
-					markPatchDelete("text.verbosity")
-				}
-			}
+		upstreamModel = normalizeOpenAIModelForUpstream(account, modelForNormalize)
+		if upstreamModel != "" && upstreamModel != modelForNormalize {
+			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Upstream model resolved: %s -> %s (account: %s, type: %s, isCodexCLI: %v)",
+				modelForNormalize, upstreamModel, account.Name, account.Type, isCodexCLI)
+			markPatchSet("model", upstreamModel)
 		}
 	}
 
+	// Strip verbosity only when the resolved upstream model does not support it.
+	if !SupportsVerbosity(upstreamModel) && gjson.GetBytes(body, "text.verbosity").Exists() {
+		markPatchDelete("text.verbosity")
+	}
+
 	// 规范化 reasoning.effort 参数（minimal -> none），与上游允许值对齐。
-	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
-		if effort, ok := reasoning["effort"].(string); ok && effort == "minimal" {
-			reasoning["effort"] = "none"
-			bodyModified = true
+	// Duplicate keys keep the decoded last-key semantics used by the map path.
+	if bytes.Contains(body, []byte("minimal")) {
+		root := gjson.Parse(openAIWSPayloadStringView(body))
+		reasoning := openAIJSONLastField(root, "reasoning")
+		effort := openAIJSONLastField(reasoning, "effort")
+		if effort.Type == gjson.String && strings.TrimSpace(effort.String()) == "minimal" {
 			markPatchSet("reasoning.effort", "none")
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: minimal -> none (account: %s)", account.Name)
 		}
 	}
 
 	if account.UsesOpenAICodexProtocol() {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
 		// Responses OAuth 与 Chat 兼容入口保持一致：纯文本 system 可以无损提升后删除，
 		// JSON object 模式仍需在 input 中保留 JSON 指令供上游兼容校验。
 		omitPromotedSystemMessages := !strings.EqualFold(
@@ -3259,7 +3366,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		)
 		codexResult := codexTransformResult{}
 		if compatMessagesBridge {
-			codexResult = applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
+			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
 				IsCodexCLI:                            isCodexCLI,
 				IsCompact:                             isCompactRequest,
 				SkipDefaultInstructions:               true,
@@ -3268,11 +3375,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				OmitPromotedSystemMessagesFromInput:   omitPromotedSystemMessages,
 				PreservePromotedSystemMessagesInInput: !omitPromotedSystemMessages,
 			})
-			ensureCodexOAuthInstructionsField(reqBody)
-			bodyModified = true
-			disablePatch()
+			ensureCodexOAuthInstructionsField(decoded)
+			markDecodedModified()
 		} else {
-			codexResult = applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
+			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
 				IsCodexCLI:                            isCodexCLI,
 				IsCompact:                             isCompactRequest,
 				ResponsesLite:                         responsesLite,
@@ -3288,8 +3394,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			setCodexToolNameReverse(c, codexResult.ToolNameReverse)
 		}
 		if codexResult.Modified {
-			bodyModified = true
-			disablePatch()
+			markDecodedModified()
 		}
 		if codexResult.NormalizedModel != "" {
 			upstreamModel = codexResult.NormalizedModel
@@ -3306,15 +3411,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 		// 对解析后的 body 应用设备指纹收敛：改写 client_metadata 和 prompt_cache_key。
 		// 使用同一份 IDs 实例确保 turn_id 等随机字段一致。
-		if applyStagedCodexFingerprintClientMetadata(c, account, reqBody) {
-			bodyModified = true
-			disablePatch()
+		if applyStagedCodexFingerprintClientMetadata(c, account, decoded) {
+			markDecodedModified()
 		}
 	}
 
 	// Handle max_output_tokens based on platform and account type
 	if !isCodexCLI {
-		if maxOutputTokens, hasMaxOutputTokens := reqBody["max_output_tokens"]; hasMaxOutputTokens {
+		if maxOutputTokens := gjson.GetBytes(body, "max_output_tokens"); maxOutputTokens.Exists() {
 			switch account.Platform {
 			case PlatformOpenAI:
 				// Responses-native OpenAI upstreams support max_output_tokens for
@@ -3322,42 +3426,34 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				// output bound; removing it lets the upstream select a much larger
 				// default and needlessly extends generation time.
 			case PlatformAnthropic:
-				// For Anthropic (Claude), convert to max_tokens
-				delete(reqBody, "max_output_tokens")
-				markPatchDelete("max_output_tokens")
-				if _, hasMaxTokens := reqBody["max_tokens"]; !hasMaxTokens {
-					reqBody["max_tokens"] = maxOutputTokens
-					disablePatch()
+				// For Anthropic (Claude), convert to max_tokens.
+				decoded, decodeErr := ensureReqBody()
+				if decodeErr != nil {
+					return nil, decodeErr
 				}
-				bodyModified = true
+				delete(decoded, "max_output_tokens")
+				if _, hasMaxTokens := decoded["max_tokens"]; !hasMaxTokens {
+					// Preserve the wire numeric spelling instead of float64.
+					decoded["max_tokens"] = json.Number(maxOutputTokens.Raw)
+				}
+				markDecodedModified()
 			case PlatformGemini:
-				// For Gemini, remove (will be handled by Gemini-specific transform)
-				delete(reqBody, "max_output_tokens")
-				bodyModified = true
 				markPatchDelete("max_output_tokens")
 			default:
-				// For unknown platforms, remove to be safe
-				delete(reqBody, "max_output_tokens")
-				bodyModified = true
+				// For unknown platforms, remove to be safe.
 				markPatchDelete("max_output_tokens")
 			}
 		}
 
 		// Also handle max_completion_tokens (similar logic)
-		if _, hasMaxCompletionTokens := reqBody["max_completion_tokens"]; hasMaxCompletionTokens {
-			if account.Type == AccountTypeAPIKey || account.Platform != PlatformOpenAI {
-				delete(reqBody, "max_completion_tokens")
-				bodyModified = true
-				markPatchDelete("max_completion_tokens")
-			}
+		if gjson.GetBytes(body, "max_completion_tokens").Exists() &&
+			(account.Type == AccountTypeAPIKey || account.Platform != PlatformOpenAI) {
+			markPatchDelete("max_completion_tokens")
 		}
 
 		// Remove unsupported fields (not supported by upstream OpenAI API)
-		unsupportedFields := []string{"prompt_cache_retention", "safety_identifier"}
-		for _, unsupportedField := range unsupportedFields {
-			if _, has := reqBody[unsupportedField]; has {
-				delete(reqBody, unsupportedField)
-				bodyModified = true
+		for _, unsupportedField := range []string{"prompt_cache_retention", "safety_identifier"} {
+			if gjson.GetBytes(body, unsupportedField).Exists() {
 				markPatchDelete(unsupportedField)
 			}
 		}
@@ -3365,17 +3461,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	// 仅在 WSv2 模式保留 previous_response_id，其他模式（HTTP/WSv1）统一过滤。
 	// 注意：该规则同样适用于 Codex CLI 请求，避免 WSv1 向上游透传不支持字段。
-	if wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
-		if _, has := reqBody["previous_response_id"]; has {
-			delete(reqBody, "previous_response_id")
-			bodyModified = true
-			markPatchDelete("previous_response_id")
-		}
+	if wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 && gjson.GetBytes(body, "previous_response_id").Exists() {
+		markPatchDelete("previous_response_id")
 	}
 
-	if sanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(reqBody) {
-		bodyModified = true
-		disablePatch()
+	if openAIRequestBodyMayContainEmptyBase64InputImage(body) {
+		decoded, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if sanitizeEmptyBase64InputImagesInOpenAIRequestBodyMap(decoded) {
+			markDecodedModified()
+		}
 	}
 
 	// Apply OpenAI fast policy (参照 Claude BetaPolicy 的 fast-mode 过滤)：
@@ -3392,12 +3489,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	//      否则 native /responses 入口透传 "fast" 给上游会被拒。chat-
 	//      completions 入口由 normalizeResponsesBodyServiceTier 完成同一
 	//      行为，这里手工实现等效逻辑。
-	if _, hasTier := reqBody["service_tier"].(string); !hasTier && s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, upstreamModel) {
-		reqBody["service_tier"] = OpenAIFastTierPriority
-		bodyModified = true
+	rawTier := requestView.ServiceTier
+	if rawTier == "" && s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, upstreamModel) {
 		markPatchSet("service_tier", OpenAIFastTierPriority)
+		rawTier = OpenAIFastTierPriority
 	}
-	if rawTier, ok := reqBody["service_tier"].(string); ok {
+	if rawTier != "" {
 		if normTier := normalizedOpenAIServiceTierValue(rawTier); normTier != "" {
 			action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, upstreamModel, normTier)
 			switch action {
@@ -3410,28 +3507,27 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				writeOpenAIFastPolicyBlockedResponse(c, blocked)
 				return nil, blocked
 			case BetaPolicyActionFilter:
-				delete(reqBody, "service_tier")
-				bodyModified = true
-				disablePatch()
+				markPatchDelete("service_tier")
 			case OpenAIFastPolicyActionForcePriority:
 				if rawTier != OpenAIFastTierPriority {
-					reqBody["service_tier"] = OpenAIFastTierPriority
-					bodyModified = true
 					markPatchSet("service_tier", OpenAIFastTierPriority)
 				}
 			default:
 				// pass：若客户端传的是别名 "fast"，归一化为 "priority"
 				// 后写回 body，确保上游收到的是其能识别的规范值。
 				if normTier != rawTier {
-					reqBody["service_tier"] = normTier
-					bodyModified = true
 					markPatchSet("service_tier", normTier)
 				}
 			}
 		}
 	}
 
-	if !imageGenerationAllowed && (IsImageGenerationPermissionIntentMap(openAIResponsesEndpoint, reqModel, reqBody) || IsImageGenerationPermissionIntent(openAIResponsesEndpoint, billingModel, body) || IsImageGenerationPermissionIntent(openAIResponsesEndpoint, upstreamModel, body)) {
+	if !imageGenerationAllowed && !imagePermissionIntent {
+		imagePermissionIntent = isOpenAIImageGenerationModel(billingModel) ||
+			isOpenAIImageGenerationModel(upstreamModel) ||
+			(reqBody != nil && IsImageGenerationPermissionIntentMap(openAIResponsesEndpoint, "", reqBody))
+	}
+	if !imageGenerationAllowed && imagePermissionIntent {
 		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
@@ -3441,12 +3537,48 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		})
 		return nil, errors.New("image generation disabled for group")
 	}
+
+	// Re-serialize body only if modified. Raw patches are applied in order;
+	// complex decoded mutations deliberately fall back to the map path.
+	if bodyModified {
+		if requestView.HasPatches() {
+			if patched, patchErr := requestView.ApplyPatches(); patchErr == nil {
+				body = patched
+				requestView = newOpenAIRequestView(body)
+				reqBody = nil
+				bodyModified = false
+			}
+		}
+		if bodyModified {
+			decoded, decodeErr := ensureReqBody()
+			if decodeErr != nil {
+				return nil, decodeErr
+			}
+			var marshalErr error
+			body, marshalErr = marshalOpenAIUpstreamJSON(decoded)
+			if marshalErr != nil {
+				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
+			}
+			requestView = newOpenAIRequestView(body)
+		}
+	}
 	imageBillingModel := ""
 	imageSizeTier := ""
 	imageInputSize := ""
-	if IsImageGenerationIntentMap(openAIResponsesEndpoint, reqModel, reqBody) {
+	imageBillingIntent := imageIntent
+	if reqBody != nil {
+		imageBillingIntent = IsImageGenerationIntentMap(openAIResponsesEndpoint, "", reqBody) ||
+			IsImageGenerationIntent(openAIResponsesEndpoint, billingModel, nil) ||
+			IsImageGenerationIntent(openAIResponsesEndpoint, upstreamModel, nil)
+	}
+	if imageBillingIntent {
 		var imageCfgErr error
-		imageCfg, imageCfgErr := resolveOpenAIResponsesImageBillingConfigDetailed(reqBody, billingModel)
+		var imageCfg OpenAIResponsesImageBillingConfig
+		if reqBody != nil {
+			imageCfg, imageCfgErr = resolveOpenAIResponsesImageBillingConfigDetailed(reqBody, billingModel)
+		} else {
+			imageCfg, imageCfgErr = resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body, billingModel)
+		}
 		if imageCfgErr != nil {
 			setOpsUpstreamError(c, http.StatusBadRequest, imageCfgErr.Error(), "")
 			writeOpenAIJSONResponse(c, http.StatusBadRequest, gin.H{
@@ -3461,43 +3593,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageBillingModel = imageCfg.Model
 		imageSizeTier = imageCfg.SizeTier
 		imageInputSize = imageCfg.InputSize
-	}
-	// Re-serialize body only if modified. Raw patches are applied in order;
-	// complex decoded mutations deliberately fall back to the existing map path.
-	if bodyModified {
-		serializedByPatch := false
-		if requestView.HasPatches() {
-			patched, patchErr := requestView.ApplyPatches()
-			if patchErr == nil {
-				body = patched
-				serializedByPatch = true
-			}
-		}
-		if !serializedByPatch {
-			if deferredInput != nil {
-				var input any
-				if decodeErr := decodeOpenAIJSONUseNumber(deferredInput, &input); decodeErr != nil {
-					return nil, fmt.Errorf("parse deferred request input: %w", decodeErr)
-				}
-				reqBody["input"] = input
-				deferredInput = nil
-				c.Set(OpenAIParsedRequestBodyKey, reqBody)
-			}
-			var marshalErr error
-			body, marshalErr = marshalOpenAIUpstreamJSON(reqBody)
-			if marshalErr != nil {
-				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
-			}
-		}
-		if serializedByPatch && deferredInput == nil {
-			// The decoded path may need the final map for lineage or WS. The
-			// deferred HTTP text path decodes the final bytes only on retry.
-			refreshed, decodeErr := (openAIRequestView{body: body}).Decode(c)
-			if decodeErr != nil {
-				return nil, decodeErr
-			}
-			reqBody = refreshed
-		}
 	}
 	// 剥离本会话已被上游判定失效的加密项（invalid_encrypted_content lineage），
 	// 阻断同一失效密文随客户端历史在每一轮重复触发"被拒→剥离→重试/重连"。
@@ -3535,10 +3630,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	// 命中 WS 时仅走 WebSocket Mode；不再自动回退 HTTP。
 	if wsDecision.Transport == OpenAIUpstreamTransportResponsesWebsocketV2 {
-		wsReqBody := reqBody
-		if len(reqBody) > 0 {
-			wsReqBody = make(map[string]any, len(reqBody))
-			for k, v := range reqBody {
+		// WS 需要结构化 payload 与重连恢复；命中后才展开完整 map。
+		decodedWsBody, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		wsReqBody := decodedWsBody
+		if len(decodedWsBody) > 0 {
+			wsReqBody = make(map[string]any, len(decodedWsBody))
+			for k, v := range decodedWsBody {
 				wsReqBody[k] = v
 			}
 		}
@@ -3786,7 +3886,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		compactRetried = true
 		body, upstreamModel = next, model
-		reqBody["model"] = model
+		if reqBody != nil {
+			reqBody["model"] = model
+		}
 		recordOpenAICompactFallbackRetry(c, account, resp, status, model, false)
 		return true
 	}
@@ -3877,16 +3979,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				if err != nil {
 					return nil, err
 				}
-				deferredInput = nil
 				continue
 			}
 			if !httpInvalidEncryptedContentRetryTried && isOpenAIHTTPInvalidEncryptedContent(resp.StatusCode, respBody) {
-				if deferredInput != nil {
+				if reqBody == nil {
 					reqBody, err = (openAIRequestView{body: body}).Decode(c)
 					if err != nil {
 						return nil, err
 					}
-					deferredInput = nil
 				}
 				invalidDigests := collectOpenAIEncryptedContentDigestsRaw(lineageEntryBody)
 				if trimOpenAIEncryptedReasoningItems(reqBody) {
@@ -3946,8 +4046,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return s.handleErrorResponse(ctx, resp, c, account, body)
 		}
 
-		reasoningEffort := extractOpenAIReasoningEffort(reqBody, firstNonEmpty(upstreamModel, billingModel, originalModel))
-		serviceTier := extractOpenAIServiceTier(reqBody)
+		reasoningEffort := extractOpenAIReasoningEffortFromBody(body, firstNonEmpty(upstreamModel, billingModel, originalModel))
+		serviceTier := extractOpenAIServiceTierFromBody(body)
 		releaseOpenAIParsedRequestBody(c)
 
 		if mapping, ok := openAIResponsesClientToolMapping(c); ok && reqStream && isEventStreamResponse(resp.Header) {
@@ -10287,9 +10387,11 @@ func isOpenAICodexModel(model string) bool {
 }
 
 func extractOpenAIReasoningEffortFromBody(body []byte, requestedModel string) *string {
-	reasoningEffort := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+	// gjson string results may alias the request buffer; clone before storing
+	// them in forwarding results so a queued usage task cannot retain the body.
+	reasoningEffort := strings.Clone(strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()))
 	if reasoningEffort == "" {
-		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
+		reasoningEffort = strings.Clone(strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String()))
 	}
 	if reasoningEffort != "" {
 		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, requestedModel)
@@ -10321,7 +10423,7 @@ func extractOpenAIServiceTierFromBody(body []byte) *string {
 	if len(body) == 0 {
 		return nil
 	}
-	return normalizeOpenAIServiceTier(gjson.GetBytes(body, "service_tier").String())
+	return normalizeOpenAIServiceTier(strings.Clone(gjson.GetBytes(body, "service_tier").String()))
 }
 
 func normalizeOpenAIServiceTier(raw string) *string {
@@ -10775,6 +10877,61 @@ func buildOpenAIFastPolicyBlockedWSEvent(err *OpenAIFastBlockedError) []byte {
 		return []byte(`{"event_id":"` + eventID + `","type":"error","error":{"type":"invalid_request_error","code":"policy_violation","message":"openai fast policy blocked this request"}}`)
 	}
 	return payload
+}
+
+// openAIRequestBodyMayContainImageInput is a cheap raw precheck used to avoid a
+// full decode for Spark validation on every request. Escaped JSON is handled by
+// gjson so input_image / image_url spellings survive unicode escapes.
+func openAIRequestBodyMayContainImageInput(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	input := gjson.GetBytes(body, "input")
+	messages := gjson.GetBytes(body, "messages.#-1")
+	return openAIJSONValueMayContainImageInput(input) || openAIJSONValueMayContainImageInput(messages)
+}
+
+// openAIRequestBodyMayContainEmptyBase64InputImage keeps the empty-base64
+// sanitizer off the hot path: only bodies that may carry an input_image token
+// (including unicode-escaped spellings) are decoded.
+func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
+	if len(body) == 0 || !openAIRequestBodyMayContainInputImageToken(body) {
+		return false
+	}
+	input := openAIJSONLastField(gjson.Parse(openAIWSPayloadStringView(body)), "input")
+	return openAIJSONValueMayContainEmptyBase64InputImage(input)
+}
+
+func openAIRequestBodyMayContainInputImageToken(body []byte) bool {
+	if bytes.Contains(body, []byte("input_image")) {
+		return true
+	}
+	// JSON strings may escape any character; defer to a gjson scan for \u.
+	return bytes.Contains(body, []byte("\\u"))
+}
+
+func openAIJSONValueMayContainEmptyBase64InputImage(value gjson.Result) bool {
+	if !value.Exists() {
+		return false
+	}
+	if value.IsArray() {
+		found := false
+		value.ForEach(func(_, item gjson.Result) bool {
+			if openAIJSONValueMayContainEmptyBase64InputImage(item) {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+	if value.IsObject() {
+		if strings.TrimSpace(value.Get("type").String()) == "input_image" && isEmptyBase64DataURI(value.Get("image_url").String()) {
+			return true
+		}
+		return openAIJSONValueMayContainEmptyBase64InputImage(value.Get("content"))
+	}
+	return false
 }
 
 func sanitizeEmptyBase64InputImagesInOpenAIBody(body []byte) ([]byte, bool, error) {

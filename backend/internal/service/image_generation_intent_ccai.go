@@ -750,10 +750,11 @@ func IsImageGenerationPermissionIntent(endpoint string, requestedModel string, b
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
 	}
-	if model := strings.TrimSpace(gjson.GetBytes(body, "model").String()); isOpenAIImageGenerationModel(model) {
+	root := parseOpenAIRequestJSON(body)
+	if model := strings.TrimSpace(root.Get("model").String()); isOpenAIImageGenerationModel(model) {
 		return true
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := root.Get("tools")
 	if tools.IsArray() {
 		explicitTool := false
 		tools.ForEach(func(_, tool gjson.Result) bool {
@@ -768,7 +769,22 @@ func IsImageGenerationPermissionIntent(endpoint string, requestedModel string, b
 			return true
 		}
 	}
-	return openAIJSONToolChoiceSelectsImageGeneration(gjson.GetBytes(body, "tool_choice"))
+	return openAIJSONToolChoiceSelectsImageGeneration(root.Get("tool_choice"))
+}
+
+// IsOpenAIImageGenerationPermissionDenied re-evaluates the image permission
+// gate against every model name the request has resolved to: the requested
+// model, the account/channel mapped model and the final upstream-normalized
+// model. Account and channel aliases that only become image-capable after
+// mapping must not slip past a disabled group, and the raw body is still
+// inspected for explicit tools/tool_choice declarations.
+func IsOpenAIImageGenerationPermissionDenied(endpoint string, body []byte, mappedModels ...string) bool {
+	for _, model := range mappedModels {
+		if IsImageGenerationPermissionIntent(endpoint, model, nil) {
+			return true
+		}
+	}
+	return IsImageGenerationPermissionIntent(endpoint, "", body)
 }
 
 // IsImageGenerationPermissionIntentForPlatform keeps Codex capability catalogs
@@ -802,7 +818,7 @@ func openAIRequestBodyHasImageGenerationTool(body []byte) bool {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
 	}
-	return openAIJSONToolsContainImageGeneration(gjson.GetBytes(body, "tools"))
+	return openAIJSONToolsContainImageGeneration(parseOpenAIRequestJSON(body).Get("tools"))
 }
 
 // openAIAnyToolChoiceSelectsImageGenerationNarrow is the pre-V07 baseline rule.
