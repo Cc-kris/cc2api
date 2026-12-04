@@ -168,6 +168,21 @@ func ProvideGrokTokenProvider(
 	return provider
 }
 
+// ProvideOpenAIQuotaService wires the OpenAI quota query/reset service. The
+// gateway is injected so Agent Identity read-only queries can invalidate the
+// shared WS pool after a task recovery.
+func ProvideOpenAIQuotaService(
+	accountRepo AccountRepository,
+	proxyRepo ProxyRepository,
+	tokenProvider *OpenAITokenProvider,
+	privacyClientFactory PrivacyClientFactory,
+	openAIGatewayService *OpenAIGatewayService,
+) *OpenAIQuotaService {
+	svc := NewOpenAIQuotaService(accountRepo, proxyRepo, tokenProvider, privacyClientFactory)
+	svc.agentIdentityGateway = openAIGatewayService
+	return svc
+}
+
 func ProvideGrokQuotaService(
 	accountRepo AccountRepository,
 	proxyRepo ProxyRepository,
@@ -810,6 +825,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAntigravityTokenProvider,
 	ProvideGrokTokenProvider,
 	ProvideOpenAITokenProvider,
+	ProvideOpenAIQuotaService,
 	ProvideGrokQuotaService,
 	ProvideClaudeTokenProvider,
 	ProvideClaudeResetCreditService,

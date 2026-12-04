@@ -938,6 +938,8 @@ export interface Account {
   load_factor?: number | null
   current_concurrency?: number // Real-time concurrency count from Redis
   priority: number
+  parent_account_id?: number | null // Spark shadow accounts point at their parent
+  quota_dimension?: string
   rate_multiplier?: number // Account billing multiplier (>=0, 0 means free)
   upstream_cost_multiplier?: string | null // Procurement cost multiplier; decimal text preserves precision
   upstream_cost_multiplier_updated_at?: string | null

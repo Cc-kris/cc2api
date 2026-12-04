@@ -16,7 +16,7 @@ func TestRegisterOpenAIOAuthRoutesExposesCodexPATCreateAsPostOnly(t *testing.T) 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	handlers := &handler.Handlers{Admin: &handler.AdminHandlers{
-		OpenAIOAuth: adminhandler.NewOpenAIOAuthHandler(nil, nil),
+		OpenAIOAuth: adminhandler.NewOpenAIOAuthHandler(nil, nil, nil, nil),
 	}}
 	registerOpenAIOAuthRoutes(router.Group("/api/v1/admin"), handlers)
 
