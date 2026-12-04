@@ -101,6 +101,12 @@
               />
             </div>
 
+            <!-- Native Compaction Filter -->
+            <div class="w-full sm:w-auto sm:min-w-[180px]">
+              <label class="input-label">{{ t('usage.compactionFilter') }}</label>
+              <Select v-model="filters.native_compaction_v2" :options="compactionOptions" @change="applyFilters" />
+            </div>
+
             <!-- Date Range Filter -->
             <div>
               <label class="input-label">{{ t('usage.timeRange') }}</label>
@@ -649,9 +655,15 @@ const endDate = ref(formatLocalDate(now))
 
 const filters = ref<UsageQueryParams>({
   api_key_id: undefined,
+  native_compaction_v2: null,
   start_date: undefined,
   end_date: undefined
 })
+
+const compactionOptions = computed(() => [
+  { value: null, label: t('usage.allCompactionTypes') },
+  { value: true, label: t('usage.compactionOnly') }
+])
 
 // Initialize filters with date range
 filters.value.start_date = startDate.value
@@ -834,6 +846,7 @@ const applyFilters = () => {
 const resetFilters = () => {
   filters.value = {
     api_key_id: undefined,
+    native_compaction_v2: null,
     start_date: undefined,
     end_date: undefined
   }

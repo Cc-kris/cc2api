@@ -42,6 +42,11 @@ const messages: Record<string, string> = {
   'admin.usage.billingModeToken': 'Token',
   'admin.usage.billingModePerRequest': 'Per request',
   'admin.usage.billingModeImage': 'Image',
+  'usage.nativeCompactionV2': 'Compaction',
+  'usage.stream': 'Stream',
+  'usage.ws': 'WS',
+  'usage.sync': 'Sync',
+  'usage.unknown': 'Unknown',
 }
 
 vi.mock('vue-i18n', async () => {
@@ -59,6 +64,7 @@ const DataTableStub = {
   template: `
     <div>
       <div v-for="row in data" :key="row.request_id">
+        <slot name="cell-stream" :row="row" />
         <slot name="cell-model" :row="row" :value="row.model" />
         <slot name="cell-billing_mode" :row="row" />
         <slot name="cell-tokens" :row="row" />
@@ -400,5 +406,40 @@ describe('admin UsageTable 8-decimal display (V03-AC01)', () => {
 
     expect(wrapper.text()).toContain('$0.00007813')
     expect(wrapper.text()).not.toMatch(/\$0\.000078(?!\d)/)
+  })
+})
+
+describe('admin UsageTable native compaction badge', () => {
+  const mountRow = (nativeCompactionV2: boolean) => mount(UsageTable, {
+    props: {
+      data: [{
+        ...baseImageRow,
+        request_id: 'req-native-compaction',
+        request_type: 'stream',
+        stream: true,
+        native_compaction_v2: nativeCompactionV2,
+      }],
+      loading: false,
+      columns: [],
+    },
+    global: {
+      stubs: {
+        DataTable: DataTableStub,
+        EmptyState: true,
+        Icon: true,
+        Teleport: true,
+      },
+    },
+  })
+
+  it('renders the compaction badge independently of the transport request type', () => {
+    const wrapper = mountRow(true)
+    expect(wrapper.find('[data-testid="request-type-badge"]').text()).toBe('Stream')
+    expect(wrapper.find('[data-testid="native-compaction-badge"]').text()).toBe('Compaction')
+  })
+
+  it('omits the compaction badge for ordinary responses', () => {
+    const wrapper = mountRow(false)
+    expect(wrapper.find('[data-testid="native-compaction-badge"]').exists()).toBe(false)
   })
 })

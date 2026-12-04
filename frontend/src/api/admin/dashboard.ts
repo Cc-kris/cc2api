@@ -55,6 +55,7 @@ export interface TrendParams {
   group_id?: number
   request_type?: UsageRequestType
   stream?: boolean
+  native_compaction_v2?: boolean | null
   billing_type?: number | null
 }
 
@@ -86,6 +87,7 @@ export interface ModelStatsParams {
   group_id?: number
   request_type?: UsageRequestType
   stream?: boolean
+  native_compaction_v2?: boolean | null
   billing_type?: number | null
 }
 
@@ -114,6 +116,7 @@ export interface GroupStatsParams {
   group_id?: number
   request_type?: UsageRequestType
   stream?: boolean
+  native_compaction_v2?: boolean | null
   billing_type?: number | null
 }
 
@@ -197,6 +200,7 @@ export interface UserBreakdownParams {
   account_id?: number
   request_type?: number
   stream?: boolean
+  native_compaction_v2?: boolean | null
   billing_type?: number | null
 }
 
