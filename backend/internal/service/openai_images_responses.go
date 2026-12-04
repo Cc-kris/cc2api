@@ -1834,6 +1834,11 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err := validateOpenAIImagesModel(upstreamModel); err != nil {
 		return nil, err
 	}
+	// 兼容平台生图模型只能经 API Key 直通；原生 Responses 链路在发出任何
+	// 上游请求前拒绝（选号阶段已按 API Key 能力围栏过滤，这里兜底直接调用）。
+	if isGeminiCompatibleImageModel(requestModel) || isGeminiCompatibleImageModel(upstreamModel) {
+		return nil, fmt.Errorf("images endpoint requires an API key account for compatible image model %q", upstreamModel)
+	}
 	direct := usesCodexDirectImages(upstreamModel) && !isOpenAIImagesForceResponses(ctx)
 	beginUpstreamResponseModelObservation(c)
 	SetOpsUpstreamModel(c, upstreamModel)

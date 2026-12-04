@@ -1553,6 +1553,10 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 		return false
 	}
 	switch capability {
+	case OpenAIImagesCapabilityAPIKey:
+		// 兼容平台（如 Gemini）生图模型只能经 OpenAI API Key 直通上游；
+		// OAuth/SetupToken 走 Responses 原生链路，无法承载这些模型。
+		return a.Type == AccountTypeAPIKey
 	case OpenAIImagesCapabilityBasic, OpenAIImagesCapabilityNative:
 		return a.Type == AccountTypeOAuth || a.Type == AccountTypeAPIKey
 	default:
@@ -1571,13 +1575,18 @@ func (a *Account) SupportsOpenAIImageRequest(capability OpenAIImagesCapability, 
 	if !a.SupportsOpenAIImageCapability(capability) {
 		return false
 	}
+	mappedModel := strings.TrimSpace(a.GetMappedModel(requestedModel))
+	// 账号级模型映射命中兼容图片模型时同样必须在映射后重算能力：
+	// 原生 OAuth/SetupToken 链路不能承载这类模型，只能由 API Key 直通。
+	if a.Type != AccountTypeAPIKey && isGeminiCompatibleImageModel(mappedModel) {
+		return false
+	}
 	if capability == "" || a.Type == AccountTypeOAuth {
 		return true
 	}
 	if a.Type != AccountTypeAPIKey {
 		return false
 	}
-	mappedModel := strings.TrimSpace(a.GetMappedModel(requestedModel))
 	return mappedModel != "" && !isOpenAITextGenerationModelName(mappedModel)
 }
 
