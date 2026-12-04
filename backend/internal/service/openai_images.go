@@ -53,6 +53,11 @@ const (
 	codexImageDownloadMaxRedirects         = 3
 )
 
+// ErrOpenAIImagesUploadPartTooLarge marks a multipart image part that exceeded
+// openAIImageMaxUploadPartSize. The handler maps it to the existing 413 response
+// so an oversized upload is rejected instead of silently truncated.
+var ErrOpenAIImagesUploadPartTooLarge = errors.New("openai images upload part too large")
+
 // openAIImagesResponsesMainModelValue selects the Responses driver independently
 // of the image_generation tool model. An environment override lets operators
 // recover from upstream model retirement without rebuilding the gateway.
@@ -429,7 +434,7 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 			return fmt.Errorf("read multipart field %s: %w", name, err)
 		}
 		if len(data) > openAIImageMaxUploadPartSize {
-			return fmt.Errorf("multipart field %q exceeds the %d MB per-part limit", name, openAIImageMaxUploadPartSize>>20)
+			return fmt.Errorf("%w: field=%q limit=%d", ErrOpenAIImagesUploadPartTooLarge, name, openAIImageMaxUploadPartSize)
 		}
 
 		fileName := strings.TrimSpace(part.FileName())

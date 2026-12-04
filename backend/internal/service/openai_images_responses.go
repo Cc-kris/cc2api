@@ -1812,6 +1812,16 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	}
 }
 
+// openAIImagesUploadPartDiagnostics renders uploads as content-type:size pairs
+// for the OAuth routing line. It never includes file names or prompt text.
+func openAIImagesUploadPartDiagnostics(uploads []OpenAIImagesUpload) []string {
+	parts := make([]string, 0, len(uploads))
+	for _, upload := range uploads {
+		parts = append(parts, fmt.Sprintf("%s:%d", upload.ContentType, len(upload.Data)))
+	}
+	return parts
+}
+
 func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	ctx context.Context,
 	c *gin.Context,
@@ -1842,10 +1852,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	direct := usesCodexDirectImages(upstreamModel) && !isOpenAIImagesForceResponses(ctx)
 	beginUpstreamResponseModelObservation(c)
 	SetOpsUpstreamModel(c, upstreamModel)
-	uploadParts := make([]string, 0, len(parsed.Uploads))
-	for _, upload := range parsed.Uploads {
-		uploadParts = append(uploadParts, fmt.Sprintf("%s:%d", upload.ContentType, len(upload.Data)))
-	}
+	uploadParts := openAIImagesUploadPartDiagnostics(parsed.Uploads)
 	logger.LegacyPrintf(
 		"service.openai_gateway",
 		"[OpenAI] Images request routing request_model=%s endpoint=%s account_type=%s uploads=%d upload_parts=%v",
