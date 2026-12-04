@@ -249,6 +249,10 @@ type CreateGroupInput struct {
 	// OpenAI Fast flags (V07-T34)
 	ForceOpenAIFast bool // Force OpenAI Fast service tier for group requests
 	FreeOpenAIFast  bool // Bill OpenAI Fast/priority tier at Standard tier price for group
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string
+	ReasoningEffortMappings     []ReasoningEffortMapping
+	MaxReasoningEffortOverLimit string
 	// 从指定分组复制账号（创建分组后在同一事务内绑定）
 	CopyAccountsFromGroupIDs []int64
 }
@@ -311,6 +315,10 @@ type UpdateGroupInput struct {
 	// OpenAI Fast flags (V07-T34)
 	ForceOpenAIFast *bool // Force OpenAI Fast service tier for group requests
 	FreeOpenAIFast  *bool // Bill OpenAI Fast/priority tier at Standard tier price for group
+	// OpenAI reasoning effort policy (V07-T22): nil means leave unchanged.
+	MaxReasoningEffort          *string
+	ReasoningEffortMappings     *[]ReasoningEffortMapping
+	MaxReasoningEffortOverLimit *string
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64
 }
@@ -1906,6 +1914,19 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_CODEX_MODELS_MANIFEST_CONFIG", "codex models manifest config cannot be enabled at group creation; configure it after creation in the group editor")
 	}
 
+	maxReasoningEffort, err := normalizeMaxReasoningEffortForPlatform(platform, input.MaxReasoningEffort)
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_MAX_REASONING_EFFORT", err.Error())
+	}
+	reasoningEffortMappings, err := NormalizeReasoningEffortMappings(platform, input.ReasoningEffortMappings)
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_REASONING_EFFORT_MAPPING", err.Error())
+	}
+	maxReasoningEffortOverLimit, err := normalizeMaxReasoningEffortOverLimitForPlatform(platform, input.MaxReasoningEffortOverLimit)
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_MAX_REASONING_EFFORT_OVER_LIMIT", err.Error())
+	}
+
 	subscriptionType := input.SubscriptionType
 	if subscriptionType == "" {
 		subscriptionType = SubscriptionTypeStandard
@@ -2042,8 +2063,12 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		FailoverOnAnyError:              input.FailoverOnAnyError == nil || *input.FailoverOnAnyError,
 		ForceOpenAIFast:                 platform == PlatformOpenAI && input.ForceOpenAIFast,
 		FreeOpenAIFast:                  platform == PlatformOpenAI && input.FreeOpenAIFast,
+		MaxReasoningEffort:              maxReasoningEffort,
+		ReasoningEffortMappings:         reasoningEffortMappings,
+		MaxReasoningEffortOverLimit:     maxReasoningEffortOverLimit,
 	}
 	sanitizeGroupMessagesDispatchFields(group)
+	sanitizeGroupReasoningEffortPolicy(group)
 	if err := s.groupRepo.Create(ctx, group); err != nil {
 		return nil, err
 	}
@@ -2367,6 +2392,29 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		group.ForceOpenAIFast = false
 		group.FreeOpenAIFast = false
 	}
+	// OpenAI reasoning effort policy (V07-T22): validate against the effective platform.
+	if input.MaxReasoningEffort != nil {
+		maxReasoningEffort, err := normalizeMaxReasoningEffortForPlatform(group.Platform, *input.MaxReasoningEffort)
+		if err != nil {
+			return nil, infraerrors.New(http.StatusBadRequest, "INVALID_MAX_REASONING_EFFORT", err.Error())
+		}
+		group.MaxReasoningEffort = maxReasoningEffort
+	}
+	if input.ReasoningEffortMappings != nil {
+		reasoningEffortMappings, err := NormalizeReasoningEffortMappings(group.Platform, *input.ReasoningEffortMappings)
+		if err != nil {
+			return nil, infraerrors.New(http.StatusBadRequest, "INVALID_REASONING_EFFORT_MAPPING", err.Error())
+		}
+		group.ReasoningEffortMappings = reasoningEffortMappings
+	}
+	if input.MaxReasoningEffortOverLimit != nil {
+		overLimit, err := normalizeMaxReasoningEffortOverLimitForPlatform(group.Platform, *input.MaxReasoningEffortOverLimit)
+		if err != nil {
+			return nil, infraerrors.New(http.StatusBadRequest, "INVALID_MAX_REASONING_EFFORT_OVER_LIMIT", err.Error())
+		}
+		group.MaxReasoningEffortOverLimit = overLimit
+	}
+	sanitizeGroupReasoningEffortPolicy(group)
 	// 平台或图片生成开关改变后，按张计费开关不再适用时自动关闭（上游 fd998129e）。
 	if !imageCountBillingAllowed(group.Platform, group.AllowImageGeneration) {
 		group.ImageCountBilling = false

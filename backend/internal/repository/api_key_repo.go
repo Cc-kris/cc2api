@@ -198,6 +198,11 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 				group.FieldRpmLimit,
 				group.FieldFailoverOnAnyError,
 				group.FieldLongContextPricingEnabled,
+				group.FieldMaxReasoningEffort,
+				group.FieldReasoningEffortMappings,
+				group.FieldMaxReasoningEffortOverLimit,
+				group.FieldForceOpenaiFast,
+				group.FieldFreeOpenaiFast,
 			)
 		}).
 		Only(ctx)
@@ -755,6 +760,9 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		FailoverOnAnyError:              g.FailoverOnAnyError,
 		ForceOpenAIFast:                 g.ForceOpenaiFast,
 		FreeOpenAIFast:                  g.FreeOpenaiFast,
+		MaxReasoningEffort:              g.MaxReasoningEffort,
+		ReasoningEffortMappings:         g.ReasoningEffortMappings,
+		MaxReasoningEffortOverLimit:     g.MaxReasoningEffortOverLimit,
 		CreatedAt:                       g.CreatedAt,
 		UpdatedAt:                       g.UpdatedAt,
 	}

@@ -178,6 +178,10 @@ type AdminGroup struct {
 	// OpenAI Fast flags (V07-T34)
 	ForceOpenAIFast bool `json:"force_openai_fast"`
 	FreeOpenAIFast  bool `json:"free_openai_fast"`
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string                          `json:"max_reasoning_effort"`
+	ReasoningEffortMappings     []domain.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
+	MaxReasoningEffortOverLimit string                          `json:"max_reasoning_effort_over_limit"`
 }
 
 type Account struct {

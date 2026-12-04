@@ -301,9 +301,15 @@ type OpenAIWSIngressHooks struct {
 	// InitialRequestModel 是首帧渠道映射前的请求模型，只用于 usage metadata
 	// 的 reasoning effort 后缀推导，禁止用于上游请求或计费模型。
 	InitialRequestModel string
-	BeforeTurn          func(turn int) error
-	BeforeRequest       func(turn int, payload []byte, originalModel string) ([]byte, error)
-	AfterTurn           func(turn int, result *OpenAIForwardResult, turnErr error)
+	// MaxReasoningEffort 限制本 WS 会话的显式 reasoning effort（空表示不限制）。
+	MaxReasoningEffort string
+	// ReasoningEffortMappings 在应用上限前改写本 WS 会话的显式 reasoning effort。
+	ReasoningEffortMappings []ReasoningEffortMapping
+	// MaxReasoningEffortOverLimit 超过上限时的动作：downgrade（默认）或 deny。
+	MaxReasoningEffortOverLimit string
+	BeforeTurn                  func(turn int) error
+	BeforeRequest               func(turn int, payload []byte, originalModel string) ([]byte, error)
+	AfterTurn                   func(turn int, result *OpenAIForwardResult, turnErr error)
 }
 
 func normalizeOpenAIWSLogValue(value string) string {
@@ -3228,6 +3234,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			imageInputSize:     imageInputSize,
 			payloadBytes:       len(normalized),
 		}, nil
+	}
+
+	firstClientMessage, policyErr := applyOpenAIWSReasoningEffortPolicy(firstClientMessage, hooks)
+	if policyErr != nil {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
 	}
 
 	firstPayload, err := parseClientPayload(firstClientMessage, true, false)

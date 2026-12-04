@@ -92,6 +92,9 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetFailoverOnAnyError(groupIn.FailoverOnAnyError).
 		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
 		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
+		SetMaxReasoningEffort(groupIn.MaxReasoningEffort).
+		SetReasoningEffortMappings(reasoningEffortMappingsForStorage(groupIn.ReasoningEffortMappings)).
+		SetMaxReasoningEffortOverLimit(groupIn.MaxReasoningEffortOverLimit).
 		SetNillableDuplicateOperationID(nonEmptyStringPtr(groupIn.DuplicateOperationID))
 
 	if groupIn.VideoModelPrices != nil {
@@ -184,7 +187,10 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetModelPricing(groupModelPricingJSON(groupIn.ModelPricing)).
 		SetFailoverOnAnyError(groupIn.FailoverOnAnyError).
 		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
-		SetFreeOpenaiFast(groupIn.FreeOpenAIFast)
+		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
+		SetMaxReasoningEffort(groupIn.MaxReasoningEffort).
+		SetReasoningEffortMappings(reasoningEffortMappingsForStorage(groupIn.ReasoningEffortMappings)).
+		SetMaxReasoningEffortOverLimit(groupIn.MaxReasoningEffortOverLimit)
 
 	// 显式处理可空字段：nil 需要 clear，非 nil 需要 set。
 	if groupIn.DailyLimitUSD != nil {
@@ -936,4 +942,13 @@ func (r *groupRepository) UpdateSortOrders(ctx context.Context, updates []servic
 		}
 	}
 	return nil
+}
+
+// reasoningEffortMappingsForStorage keeps the JSONB column non-null. A nil
+// slice would otherwise serialize to JSON null, which the NOT NULL column rejects.
+func reasoningEffortMappingsForStorage(v []service.ReasoningEffortMapping) []service.ReasoningEffortMapping {
+	if v == nil {
+		return []service.ReasoningEffortMapping{}
+	}
+	return v
 }

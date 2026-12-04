@@ -310,6 +310,18 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		return nil, policyErr
 	}
 	responsesBody = updatedBody
+	policyBody, changed, reasoningErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, responsesBody)
+	if reasoningErr != nil {
+		var overLimit *ReasoningEffortOverLimitError
+		if errors.As(reasoningErr, &overLimit) {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", overLimit.Error())
+		}
+		return nil, reasoningErr
+	}
+	if changed {
+		responsesBody = policyBody
+	}
 	grokCacheIdentity := ""
 	if account.Platform == PlatformGrok {
 		grokIntentBody := responsesBody

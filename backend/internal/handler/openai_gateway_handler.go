@@ -280,6 +280,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		body = normalizedBody
 		sessionHashBody = body
 	}
+	if cappedBody, changed, policyErr := applyOpenAIReasoningEffortPolicyForRequest(c, apiKey, body); policyErr != nil {
+		respondOpenAIReasoningEffortPolicyError(c, policyErr, h.errorResponse)
+		return
+	} else if changed {
+		body = cappedBody
+		sessionHashBody = body
+	}
 
 	// Capture the protocol signal once and reuse it across account selection and
 	// forwarding. Native Remote Compaction V2 stays on /responses; legacy
@@ -1256,7 +1263,11 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.ForwardAsAnthropic(c.Request.Context(), c, account, forwardBody, promptCacheKey, defaultMappedModel)
+			forwardCtx := c.Request.Context()
+			if maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(apiKey); ok {
+				forwardCtx = service.WithOpenAIReasoningEffortPolicy(forwardCtx, maxEffort, mappings, overLimit)
+			}
+			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
 
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -2550,8 +2561,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		completedWSTurns := 0
+		maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit, _ := openAIReasoningEffortPolicyForRequest(apiKey)
 		hooks := &service.OpenAIWSIngressHooks{
-			InitialRequestModel: reqModel,
+			InitialRequestModel:         reqModel,
+			MaxReasoningEffort:          maxReasoningEffort,
+			ReasoningEffortMappings:     reasoningEffortMappings,
+			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 			BeforeRequest: func(turn int, payload []byte, originalModel string) ([]byte, error) {
 				if turn == 1 {
 					return payload, nil

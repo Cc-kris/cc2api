@@ -115,6 +115,11 @@ type APIKeyAuthGroupSnapshot struct {
 	ForceOpenAIFast bool `json:"force_openai_fast"`
 	FreeOpenAIFast  bool `json:"free_openai_fast"`
 
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string                   `json:"max_reasoning_effort,omitempty"`
+	ReasoningEffortMappings     []ReasoningEffortMapping `json:"reasoning_effort_mappings"`
+	MaxReasoningEffortOverLimit string                   `json:"max_reasoning_effort_over_limit,omitempty"`
+
 	// LongContextPricingEnabled 分组长上下文定价开关，售价侧目录阶梯门控（V03-R10）。
 	LongContextPricingEnabled bool `json:"long_context_pricing_enabled"`
 }

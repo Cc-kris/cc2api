@@ -14,6 +14,7 @@ type OpenAIMessagesDispatchModelConfig = domain.OpenAIMessagesDispatchModelConfi
 
 type GroupModelsListConfig = domain.GroupModelsListConfig
 type GroupCodexModelsManifestConfig = domain.GroupCodexModelsManifestConfig
+type ReasoningEffortMapping = domain.ReasoningEffortMapping
 
 type Group struct {
 	SearchPricePer1K *decimal.Decimal
@@ -97,6 +98,11 @@ type Group struct {
 	// OpenAI Fast flags (V07-T34)
 	ForceOpenAIFast bool // Force OpenAI Fast service tier for group requests
 	FreeOpenAIFast  bool // Bill OpenAI Fast/priority tier at Standard tier price for group
+
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string                   // 可选上限 minimal/low/medium/high/xhigh/max；空表示不限制
+	ReasoningEffortMappings     []ReasoningEffortMapping // 先映射再应用上限
+	MaxReasoningEffortOverLimit string                   // downgrade（默认）或 deny
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
