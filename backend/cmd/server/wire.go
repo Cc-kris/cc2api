@@ -106,6 +106,7 @@ func provideCleanup(
 	financeRuntime *service.FinanceRuntime,
 	upstreamFinanceSyncRuntime *service.UpstreamFinanceSyncRuntime,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
+	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -118,6 +119,12 @@ func provideCleanup(
 
 		// 应用层清理步骤可并行执行，基础设施资源（Redis/Ent）最后按顺序关闭。
 		parallelSteps := []cleanupStep{
+			{"OpenAIQuotaAutoResetService", func() error {
+				if openAIAutoReset != nil {
+					openAIAutoReset.Stop()
+				}
+				return nil
+			}},
 			{"CustomGroupUsageRollup", func() error {
 				if groupUsageRollup != nil {
 					groupUsageRollup.Stop()

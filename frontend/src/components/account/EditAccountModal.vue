@@ -2041,6 +2041,66 @@
         </div>
       </div>
 
+      <div
+        v-if="account?.platform === 'openai' && account?.type === 'oauth' && !editIsSparkShadow"
+        class="space-y-4 border-t border-gray-200 pt-4 dark:border-dark-600"
+        data-testid="auto-reset-credit-settings"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div class="min-w-0">
+            <label class="input-label mb-0">{{ t('admin.accounts.autoResetCredit.title') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.autoResetCredit.hint') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="auto-reset-credit-enabled"
+            @click="autoResetCreditEnabled = !autoResetCreditEnabled"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              autoResetCreditEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                autoResetCreditEnabled ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+        </div>
+        <div class="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label class="input-label">{{ t('admin.accounts.autoResetCredit.threshold5h') }}</label>
+            <input
+              v-model.number="autoResetCredit5hThreshold"
+              type="number"
+              min="0.1"
+              max="100"
+              step="0.1"
+              class="input"
+              :disabled="!autoResetCreditEnabled"
+              data-testid="auto-reset-credit-5h-threshold"
+            />
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.accounts.autoResetCredit.threshold7d') }}</label>
+            <input
+              v-model.number="autoResetCredit7dThreshold"
+              type="number"
+              min="0.1"
+              max="100"
+              step="0.1"
+              class="input"
+              :disabled="!autoResetCreditEnabled"
+              data-testid="auto-reset-credit-7d-threshold"
+            />
+          </div>
+        </div>
+        <p class="input-hint">{{ t('admin.accounts.autoResetCredit.thresholdHint') }}</p>
+      </div>
+
       <div>
         <div class="flex items-center justify-between">
           <div>
@@ -2794,6 +2854,11 @@ const grokMediaError = ref('')
 let grokMediaVersion = 0
 const interceptWarmupRequests = ref(false)
 const autoPauseOnExpired = ref(false)
+const autoResetCreditEnabled = ref(false)
+const autoResetCredit5hThreshold = ref(100)
+const autoResetCredit7dThreshold = ref(100)
+// 影子账号不支持重置(后端 409),用卡必须在母账号上进行;与 OpenAIQuotaResetCell 判定一致。
+const editIsSparkShadow = computed(() => props.account?.parent_account_id != null)
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 const allowOverages = ref(false) // For antigravity accounts: enable AI Credits overages
 const antigravityProjectId = ref('')
@@ -3142,6 +3207,18 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   const credentials = newAccount.credentials as Record<string, unknown> | undefined
   interceptWarmupRequests.value = credentials?.intercept_warmup_requests === true
   autoPauseOnExpired.value = newAccount.auto_pause_on_expired === true
+  {
+    const resetExtra = newAccount.extra as Record<string, unknown> | undefined
+    autoResetCreditEnabled.value = resetExtra?.auto_reset_credit_enabled === true
+    autoResetCredit5hThreshold.value =
+      typeof resetExtra?.auto_reset_credit_5h_threshold === 'number'
+        ? resetExtra.auto_reset_credit_5h_threshold * 100
+        : 100
+    autoResetCredit7dThreshold.value =
+      typeof resetExtra?.auto_reset_credit_7d_threshold === 'number'
+        ? resetExtra.auto_reset_credit_7d_threshold * 100
+        : 100
+  }
   editVertexProjectId.value = ''
   editVertexClientEmail.value = ''
   editVertexLocation.value = 'us-central1'
@@ -4103,6 +4180,14 @@ const handleSubmit = async () => {
     return
   }
 
+  if (autoResetCreditEnabled.value) {
+    const thresholds = [autoResetCredit5hThreshold.value, autoResetCredit7dThreshold.value]
+    if (thresholds.some((value) => !Number.isFinite(value) || value < 0.1 || value > 100)) {
+      appStore.showError(t('admin.accounts.autoResetCredit.thresholdInvalid'))
+      return
+    }
+  }
+
   const updatePayload: Record<string, unknown> = { ...form }
   try {
     if (!upstreamMultiplierChanged.value) {
@@ -4644,6 +4729,14 @@ const handleSubmit = async () => {
       }
 
       applyOpenAIImageSizeTiersToExtra(newExtra, openAIImageSizeTiers.value)
+
+      if (props.account.type === 'oauth' && !editIsSparkShadow.value) {
+        newExtra.auto_reset_credit_enabled = autoResetCreditEnabled.value
+        newExtra.auto_reset_credit_5h_threshold = autoResetCredit5hThreshold.value / 100
+        newExtra.auto_reset_credit_7d_threshold = autoResetCredit7dThreshold.value / 100
+      }
+      // 运行态只允许后端服务更新，账号编辑不得回写旧状态。
+      delete newExtra.codex_auto_reset_credit_state
 
       delete newExtra.codex_image_generation_bridge_enabled
       delete newExtra.codex_image_generation_bridge
