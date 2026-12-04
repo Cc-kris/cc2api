@@ -536,6 +536,9 @@ type OpenAIGatewayService struct {
 	grokCredentialMutationLocks         sync.Map // key: int64(accountID), value: *oauthRefreshLocalLock
 	openaiOAuth429WindowStartUnixNano   atomic.Int64
 	openaiOAuth429WindowCount           atomic.Int64
+	// openaiOAuth429RetryStartedAt tracks the start of the bounded same-account
+	// retry window for non-shadow OpenAI OAuth/SetupToken 429s.
+	openaiOAuth429RetryStartedAt sync.Map // key: int64(accountID), value: time.Time
 	// 代理断流熔断（V02-T06）：按 proxy_id 隔离，进程内、有上限、重启清空。
 	openaiProxyStreamCircuitOnce   sync.Once
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
@@ -3212,7 +3215,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	if account.Type == AccountTypeOAuth {
+	if account.UsesOpenAICodexProtocol() {
 		// Responses OAuth 与 Chat 兼容入口保持一致：纯文本 system 可以无损提升后删除，
 		// JSON object 模式仍需在 input 中保留 JSON 指令供上游兼容校验。
 		omitPromotedSystemMessages := !strings.EqualFold(
@@ -3895,11 +3898,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				})
 
 				s.handleFailoverSideEffects(ctx, resp, account)
-				return nil, &UpstreamFailoverError{
-					StatusCode:             resp.StatusCode,
-					ResponseBody:           respBody,
-					RetryableOnSameAccount: account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
-				}
+				retryableOnSameAccount := account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody))
+				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, false, retryableOnSameAccount)
 			}
 			// cyber_policy：标记供 handler 事后审计/计费/会话屏蔽，错误体按上游原样透传。
 			if detected, code, msg := detectOpenAICyberPolicy(respBody); detected {
@@ -3969,8 +3969,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamBillingPayload = append([]byte(nil), nonStreamResult.billingPayload...)
 		}
 
-		// Extract and save Codex usage snapshot from response headers (for OAuth accounts)
-		if account.Type == AccountTypeOAuth {
+		// Extract and save Codex usage snapshot from response headers (for OAuth-like accounts)
+		if account.UsesOpenAICodexProtocol() {
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 				s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 			}
@@ -4031,7 +4031,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 	}
 
-	if account != nil && account.Type == AccountTypeOAuth {
+	if account != nil && account.UsesOpenAICodexProtocol() {
 		if isOpenAICodexModel(reqModel) && !gjson.GetBytes(body, "instructions").Exists() {
 			nextBody, setErr := sjson.SetBytes(body, "instructions", defaultCodexSynthInstructions(reqModel))
 			if setErr != nil {
@@ -4483,6 +4483,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	switch account.Type {
 	case AccountTypeOAuth:
 		targetURL = chatgptCodexURL
+	case AccountTypeSetupToken:
+		if account.IsOpenAIOAuthLike() {
+			targetURL = chatgptCodexURL
+		}
 	case AccountTypeAPIKey:
 		baseURL := account.GetOpenAIBaseURLForProtocol(OpenAIAPIProtocolResponses)
 		if baseURL != "" {
@@ -4499,7 +4503,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	// 以便对 body 应用原始字节版改写。
 	var fingerprintIDs *codexFingerprintIDs
 	var fingerprinted []byte = body
-	if account.Type == AccountTypeOAuth && c != nil {
+	if account.UsesOpenAICodexProtocol() && c != nil {
 		fingerprintIDs = resolveCodexFingerprintIDsFromRequest(account, c.Request.Header)
 		stageCodexFingerprintIDs(c, fingerprintIDs)
 		if fingerprintIDs != nil {
@@ -4551,7 +4555,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 
 	// OAuth 透传到 ChatGPT internal API 时补齐必要头。
-	if account.Type == AccountTypeOAuth {
+	if account.UsesOpenAICodexProtocol() {
 		promptCacheKey := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
 		req.Host = "chatgpt.com"
 		setOpenAIChatGPTAccountHeaders(req.Header, account)
@@ -4618,7 +4622,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	s.enforceOpenAIOAuthCodexIdentity(c, account, req.Header)
 	// Identity enforcement supplies the legacy beta token for ChatGPT OAuth;
 	// remove only that token on Responses, after all header normalization.
-	if account.Type == AccountTypeOAuth && isOpenAIResponsesRequestPath(c) {
+	if account.UsesOpenAICodexProtocol() && isOpenAIResponsesRequestPath(c) {
 		stripOpenAILegacyResponsesBetaHeader(req.Header)
 	}
 
@@ -5863,6 +5867,14 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	case AccountTypeOAuth:
 		// OAuth accounts use ChatGPT internal API
 		targetURL = chatgptCodexURL
+	case AccountTypeSetupToken:
+		// OpenAI SetupToken uses the same ChatGPT/Codex protocol as OAuth but is
+		// never refreshed; foreign platforms keep the platform API.
+		if account.IsOpenAIOAuthLike() {
+			targetURL = chatgptCodexURL
+		} else {
+			targetURL = openaiPlatformAPIURL
+		}
 	case AccountTypeAPIKey:
 		// API Key accounts use Platform API or custom base URL
 		baseURL := account.GetOpenAIBaseURLForProtocol(OpenAIAPIProtocolResponses)
@@ -5899,7 +5911,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	}
 
 	// Set headers specific to OAuth accounts (ChatGPT internal API)
-	if account.Type == AccountTypeOAuth {
+	if account.UsesOpenAICodexProtocol() {
 		// Required: set Host for ChatGPT API (must use req.Host, not Header.Set)
 		req.Host = "chatgpt.com"
 		// Required: set chatgpt-account-id and x-openai-fedramp headers
@@ -5917,7 +5929,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 			}
 		}
 	}
-	if account.Type == AccountTypeOAuth {
+	if account.UsesOpenAICodexProtocol() {
 		compatMessagesBridge := isOpenAICompatMessagesBridgeContext(c) || isOpenAICompatMessagesBridgeBody(body)
 		// 清除客户端透传的 session 头，后续用隔离后的值重新设置，防止跨用户会话碰撞。
 		clientConversationID := strings.TrimSpace(req.Header.Get("conversation_id"))
@@ -5979,7 +5991,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	s.enforceOpenAIOAuthCodexIdentity(c, account, req.Header)
 	// Identity enforcement supplies the legacy beta token for ChatGPT OAuth;
 	// remove only that token on Responses, after all header normalization.
-	if account.Type == AccountTypeOAuth && isOpenAIResponsesRequestPath(c) {
+	if account.UsesOpenAICodexProtocol() && isOpenAIResponsesRequestPath(c) {
 		stripOpenAILegacyResponsesBetaHeader(req.Header)
 	}
 
@@ -6010,7 +6022,7 @@ func (s *OpenAIGatewayService) overrideBrowserUserAgent(ctx context.Context, acc
 	if req == nil || account == nil {
 		return
 	}
-	if account.Type != AccountTypeOAuth {
+	if !account.UsesOpenAICodexProtocol() {
 		return
 	}
 	currentUA := req.Header.Get("user-agent")
@@ -6044,7 +6056,7 @@ func (s *OpenAIGatewayService) codexIdentityOverrideUA(account *Account) string 
 // 因此 full 档账号跳过收口（V02 审核取舍 5，AC63）。
 // 账号没填 UA 时 full 档不写 UA，照常收口。
 func codexIdentityPinnedByAccount(account *Account) bool {
-	if account == nil || !account.IsOpenAIOAuth() || account.Extra == nil {
+	if account == nil || !account.IsOpenAIOAuthLike() || account.Extra == nil {
 		return false
 	}
 	mode := codexFingerprintModeFromExtra(account.Extra)
@@ -6059,7 +6071,7 @@ func codexIdentityPinnedByAccount(account *Account) bool {
 // enforceOpenAIOAuthCodexIdentity 是 HTTP 转发、透传、WS 握手共用的终态收口入口（V02-T15）。
 // 只作用于 OpenAI OAuth 账号；Messages 桥不发 originator，收口自然跳过。
 func (s *OpenAIGatewayService) enforceOpenAIOAuthCodexIdentity(c *gin.Context, account *Account, h http.Header) {
-	if account == nil || !account.IsOpenAIOAuth() || codexIdentityPinnedByAccount(account) {
+	if account == nil || !account.IsOpenAIOAuthLike() || codexIdentityPinnedByAccount(account) {
 		return
 	}
 	if isOpenAICompatMessagesBridgeContext(c) {
@@ -8494,7 +8506,7 @@ func normalizeOpenAICompactRequestBody(body []byte) ([]byte, bool, error) {
 // requests, ordinary Responses requests, and other platforms (including Grok
 // OAuth) keep the requested value untouched.
 func normalizeOpenAICodexCompactReasoningEffortForAccount(c *gin.Context, account *Account, body []byte) ([]byte, bool, error) {
-	if account == nil || !account.IsOpenAIOAuth() || !isOpenAIResponsesCompactPath(c) {
+	if account == nil || !account.IsOpenAIOAuthLike() || !isOpenAIResponsesCompactPath(c) {
 		return body, false, nil
 	}
 

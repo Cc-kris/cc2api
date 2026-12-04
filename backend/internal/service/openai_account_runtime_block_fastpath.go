@@ -10,8 +10,15 @@ import (
 )
 
 const (
-	openAIAccountStateUpdateTimeout       = 5 * time.Second
-	openAIOAuth429FallbackCooldown        = 5 * time.Second
+	openAIAccountStateUpdateTimeout = 5 * time.Second
+	openAIOAuth429FallbackCooldown  = 5 * time.Second
+	// Same-account retry window for non-shadow OpenAI OAuth/SetupToken 429s. The
+	// gateway keeps trying the same account for at most this window, with a
+	// bounded per-attempt delay, before switching accounts.
+	openAIOAuth429RetryWindow             = 2 * time.Minute
+	openAIOAuth429RetryDelay              = 500 * time.Millisecond
+	openAIOAuth429MaxRetryDelay           = 8 * time.Second
+	openAIOAuth429MaxAccountAttempts      = 3
 	openAIStopSchedulingBridgeCooldown    = 2 * time.Minute
 	openAIOAuth429StormWindow             = 10 * time.Second
 	openAIOAuth429StormThreshold          = 20
@@ -28,7 +35,7 @@ func openAIAccountStateContext(ctx context.Context) (context.Context, context.Ca
 }
 
 func isOpenAIOAuthAccount(account *Account) bool {
-	return account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth
+	return account != nil && account.IsOpenAIOAuthLike()
 }
 
 // OpenAIOAuth429FailoverState gives a Grok OAuth 429 exactly one follow-up
@@ -130,6 +137,12 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 		return
 	}
 	s.recordOpenAIOAuth429()
+	// While the gateway's same-account retry window is active, do not park the
+	// account: doing so would make the next same-account retry ineligible and
+	// silently turn same-account recovery into an account switch.
+	if s.openAIOAuth429RetryWindowActive(account) {
+		return
+	}
 
 	now := time.Now()
 	cooldownUntil := now.Add(openAIOAuth429FallbackCooldown)
@@ -150,6 +163,97 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 		}
 	}
 	s.BlockAccountScheduling(account, cooldownUntil, "429")
+	// The window is exhausted and the account is parked; a future 429 after the
+	// cooldown must start a fresh retry window.
+	s.openaiOAuth429RetryStartedAt.Delete(account.ID)
+}
+
+// shouldRetryOpenAIOAuth429OnSameAccount reports whether a 429 should keep the
+// request on this OpenAI OAuth-like account instead of switching. Shadow
+// accounts, API-key accounts, disabled-account 429s, and accounts already
+// parked by the runtime blocker never participate.
+func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccount(account *Account, statusCode int, shouldDisable bool) bool {
+	if shouldDisable || statusCode != http.StatusTooManyRequests || !isOpenAIOAuth429RetryEligible(account) {
+		return false
+	}
+	if s.isOpenAIAccountRuntimeBlocked(account) {
+		return false
+	}
+	return s.openAIOAuth429RetryWindowActive(account)
+}
+
+// ShouldRetryOpenAIOAuth429 lets RateLimitService defer persistent account
+// cooldown until the gateway's same-account retry window is exhausted.
+func (s *OpenAIGatewayService) ShouldRetryOpenAIOAuth429(account *Account, _ http.Header, _ []byte) bool {
+	if s == nil || !isOpenAIOAuth429RetryEligible(account) || s.isOpenAIAccountRuntimeBlocked(account) {
+		return false
+	}
+	return s.openAIOAuth429RetryWindowActive(account)
+}
+
+// isOpenAIOAuth429RetryEligible is the shared gate for the same-account 429
+// retry window: only ordinary (non-shadow, non-passthrough) OpenAI
+// OAuth/SetupToken accounts participate. API-key, shadow, runtime-blocked and
+// passthrough accounts keep their existing immediate cooldown behavior.
+func isOpenAIOAuth429RetryEligible(account *Account) bool {
+	if !isOpenAIOAuthAccount(account) || account.IsShadow() {
+		return false
+	}
+	return !account.IsOpenAIPassthroughEnabled()
+}
+
+// openAIOAuth429RetryWindowActive returns true while the current 429 retry
+// window for the account is still open, starting it on first observation.
+func (s *OpenAIGatewayService) openAIOAuth429RetryWindowActive(account *Account) bool {
+	if s == nil || !isOpenAIOAuth429RetryEligible(account) {
+		return false
+	}
+	now := time.Now()
+	value, _ := s.openaiOAuth429RetryStartedAt.LoadOrStore(account.ID, now)
+	startedAt, ok := value.(time.Time)
+	if !ok {
+		s.openaiOAuth429RetryStartedAt.Store(account.ID, now)
+		startedAt = now
+	}
+	return now.Before(startedAt.Add(openAIOAuth429RetryWindow))
+}
+
+// openAIOAuth429RetryDeadline returns the absolute end of the current retry
+// window, or the zero time when no window is active.
+func (s *OpenAIGatewayService) openAIOAuth429RetryDeadline(account *Account) time.Time {
+	if s == nil || !isOpenAIOAuth429RetryEligible(account) {
+		return time.Time{}
+	}
+	value, ok := s.openaiOAuth429RetryStartedAt.Load(account.ID)
+	if !ok {
+		return time.Time{}
+	}
+	startedAt, ok := value.(time.Time)
+	if !ok {
+		return time.Time{}
+	}
+	return startedAt.Add(openAIOAuth429RetryWindow)
+}
+
+// openAIOAuth429SameAccountRetryDelay computes the bounded wait before the next
+// same-account retry: a 500ms floor, honoring Retry-After but capped at 8s and
+// never past the window deadline.
+func openAIOAuth429SameAccountRetryDelay(headers http.Header, deadline time.Time) time.Duration {
+	delay := openAIOAuth429RetryDelay
+	now := time.Now()
+	if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil && resetAt.After(now) {
+		delay = resetAt.Sub(now)
+	}
+	if delay > openAIOAuth429MaxRetryDelay {
+		delay = openAIOAuth429MaxRetryDelay
+	}
+	if remaining := time.Until(deadline); !deadline.IsZero() && delay > remaining {
+		delay = remaining
+	}
+	if delay < 0 {
+		return 0
+	}
+	return delay
 }
 
 func (s *OpenAIGatewayService) openAIAccountRuntimeBlockLock(accountID int64) *sync.Mutex {
@@ -212,6 +316,7 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	mu.Lock()
 	defer mu.Unlock()
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
+	s.openaiOAuth429RetryStartedAt.Delete(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
@@ -357,5 +462,7 @@ func (s *OpenAIGatewayService) ShouldStopOpenAIOAuth429Failover(
 	if statusCode != http.StatusTooManyRequests || !isOpenAIOAuthAccount(account) {
 		return false
 	}
-	return s.isOpenAIOAuth429Storm()
+	// Stop after the bounded next-account budget. A global 429 storm remains an
+	// additional early-stop signal for telemetry-driven protection.
+	return s.isOpenAIOAuth429Storm() || failedSwitches >= openAIOAuth429MaxAccountAttempts
 }

@@ -178,7 +178,7 @@ func isOpenAIResponsesInputTokensUnsupported(account *Account, statusCode int, b
 	if statusCode == http.StatusNotFound {
 		return true
 	}
-	return account != nil && account.Type == AccountTypeOAuth && isOpenAIOAuthInputTokensUnsupported(statusCode, body)
+	return account != nil && account.IsOpenAIOAuthLike() && isOpenAIOAuthInputTokensUnsupported(statusCode, body)
 }
 
 func writeOpenAIResponsesInputTokensFallback(c *gin.Context, account *Account, prepared *openAIInputTokensCountPrepared, statusCode int, reason string) {
@@ -308,7 +308,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		// OAuth 账号的该端点普遍不可用（scope/代理拦截/端点未开放）。V07-R54/AC144
 		// 要求把它作为协议化“不支持”响应（404）返回，而不是伪造估算值；这类 401/403/404
 		// 是端点能力缺口而非账号健康信号，必须在限流/冷却处置之前返回，避免冷却账号。
-		if account.Type == AccountTypeOAuth && isOpenAIOAuthCountTokensUnsupported(resp.StatusCode) {
+		if account.IsOpenAIOAuthLike() && isOpenAIOAuthCountTokensUnsupported(resp.StatusCode) {
 			writeAnthropicCountTokensError(c, http.StatusNotFound, "not_found_error", "Token counting is not supported for this OpenAI account type")
 			return nil
 		}

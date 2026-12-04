@@ -75,14 +75,34 @@ func newOpenAIUpstreamFailoverError(statusCode int, headers http.Header, body []
 		RetryableOnSameAccount: retryable,
 	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, msg, body) {
+		// Provider-side account/workspace/organization state: rotate the
+		// credential and let the durable account state record the disable.
+		err.RetryableOnSameAccount = false
+		err.Stage = GatewayFailureStageAccountAuth
+		err.Scope = GatewayFailureScopeAccount
 		err.Reason = GatewayFailureReason("account_auth_error")
+		err.NextAccountAction = NextAccountRetry
+		err.ClientStatusCode = http.StatusBadGateway
+		err.ClientMessage = openAIUpstreamAccessUnavailableClientMessage
 	}
 	return err
 }
 
+// newOpenAIAccountFailoverError builds the classified failover error for a
+// selected account. Non-shadow OpenAI OAuth/SetupToken 429s keep the request on
+// the same account for the gateway's bounded retry window and carry its
+// deadline/delay to the handler.
 func (s *OpenAIGatewayService) newOpenAIAccountFailoverError(account *Account, statusCode int, headers http.Header, body []byte, msg string, shouldDisable, retryable bool) *UpstreamFailoverError {
-	return newOpenAIUpstreamFailoverError(statusCode, headers, body, msg, retryable)
+	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccount(account, statusCode, shouldDisable)
+	err := newOpenAIUpstreamFailoverError(statusCode, headers, body, msg, retryable || oauth429Retry)
+	if oauth429Retry {
+		err.SameAccountRetryDeadline = s.openAIOAuth429RetryDeadline(account)
+		err.SameAccountRetryDelay = openAIOAuth429SameAccountRetryDelay(headers, err.SameAccountRetryDeadline)
+	}
+	return err
 }
+
+const openAIUpstreamAccessUnavailableClientMessage = "Upstream access is temporarily unavailable, please retry later"
 
 // 5. isOpenAIHTTPUpstreamAccessStateError 适配
 // 本地有 hasOpenAIHTTPAccessStateCode、isUserContentRejectionBody 等

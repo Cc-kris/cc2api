@@ -628,3 +628,60 @@ func TestOpenAIWSErrorHTTPStatusFromRaw_UsageLimitReachedIs429(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, openAIWSErrorHTTPStatusFromRaw("", "usage_limit_reached"))
 	require.Equal(t, http.StatusTooManyRequests, openAIWSErrorHTTPStatusFromRaw("rate_limit_exceeded", ""))
 }
+
+func TestOpenAIWSRateLimitFailoverError_OAuthKeepsSameAccountDeadline(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	headers := http.Header{"Retry-After": []string{"30"}}
+	body := []byte(`{"error":{"type":"rate_limit_error","message":"limited"}}`)
+
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeSetupToken} {
+		t.Run(accountType, func(t *testing.T) {
+			oauthErr := svc.newOpenAIWSRateLimitFailoverError(&Account{
+				ID:       904,
+				Platform: PlatformOpenAI,
+				Type:     accountType,
+			}, headers, body, "limited")
+			require.True(t, oauthErr.RetryableOnSameAccount)
+			require.False(t, oauthErr.SameAccountRetryDeadline.IsZero())
+			require.Positive(t, oauthErr.SameAccountRetryDelay)
+			require.LessOrEqual(t, oauthErr.SameAccountRetryDelay, openAIOAuth429MaxRetryDelay)
+			require.False(t, oauthErr.SameAccountRetryDeadline.After(time.Now().Add(openAIOAuth429RetryWindow)))
+			require.Equal(t, body, oauthErr.ResponseBody)
+			require.Equal(t, "30", oauthErr.ResponseHeaders.Get("Retry-After"))
+		})
+	}
+
+	apiKeyErr := svc.newOpenAIWSRateLimitFailoverError(&Account{
+		ID:       905,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+	}, headers, body, "limited")
+	require.False(t, apiKeyErr.RetryableOnSameAccount)
+	require.True(t, apiKeyErr.SameAccountRetryDeadline.IsZero())
+	require.Zero(t, apiKeyErr.SameAccountRetryDelay)
+
+	shadowParent := int64(900)
+	shadowErr := svc.newOpenAIWSRateLimitFailoverError(&Account{
+		ID:              906,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		ParentAccountID: &shadowParent,
+	}, headers, body, "limited")
+	require.False(t, shadowErr.RetryableOnSameAccount)
+	require.True(t, shadowErr.SameAccountRetryDeadline.IsZero())
+}
+
+func TestOpenAIOAuth429SameAccountRetryDelayBoundedByDeadlineAndMax(t *testing.T) {
+	now := time.Now()
+	deadline := now.Add(openAIOAuth429RetryWindow)
+
+	require.Equal(t, openAIOAuth429RetryDelay,
+		openAIOAuth429SameAccountRetryDelay(nil, deadline))
+	require.Equal(t, openAIOAuth429MaxRetryDelay,
+		openAIOAuth429SameAccountRetryDelay(http.Header{"Retry-After": []string{"30"}}, deadline))
+
+	shortDeadline := now.Add(time.Second)
+	require.LessOrEqual(t,
+		openAIOAuth429SameAccountRetryDelay(http.Header{"Retry-After": []string{"30"}}, shortDeadline),
+		time.Second+50*time.Millisecond)
+}
