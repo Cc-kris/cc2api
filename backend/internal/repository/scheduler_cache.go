@@ -966,7 +966,13 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 	if len(credentials) == 0 {
 		return nil
 	}
-	keys := []string{"model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold", "email", "email_address", "chatgpt_account_id", "account_id", "workspace_id", "chatgpt_workspace_id", "organization_id", "org_id"}
+	keys := []string{"model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold",
+		// OpenAI 端点能力集必须进投影：候选过滤（alpha search / 图片尺寸档位 / 兼容平台）
+		// 按 SupportsOpenAIEndpointCapability 判定，而快照候选只读本投影。裁掉该键后，
+		// 显式限制的账号在快照里表现为「未配置即放行」，与 DB/导入结果不一致（V07-R48）。
+		// 空容器（{} / []）由能力集统一归一为未配置，因此保留亦不改变默认放行语义。
+		"openai_capabilities",
+		"email", "email_address", "chatgpt_account_id", "account_id", "workspace_id", "chatgpt_workspace_id", "organization_id", "org_id"}
 	filtered := make(map[string]any)
 	for _, key := range keys {
 		if value, ok := credentials[key]; ok && value != nil {
