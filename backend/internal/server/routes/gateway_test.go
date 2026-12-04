@@ -116,6 +116,34 @@ func TestGatewayRoutesGrokCountTokensEstimatesLocally(t *testing.T) {
 	require.Contains(t, w.Body.String(), `"input_tokens":`)
 }
 
+// V07-AC145: the OpenAI Messages count_tokens path must reach the OpenAI
+// bridge handler (the Messages-dispatch guard is unique to it), not 404.
+func TestGatewayRoutesOpenAICountTokensPathIsRegistered(t *testing.T) {
+	router := newGatewayRoutesTestRouterForPlatform(service.PlatformOpenAI)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	router.ServeHTTP(w, req)
+
+	require.NotEqual(t, http.StatusNotFound, w.Code)
+	require.Contains(t, w.Body.String(), "This group does not allow /v1/messages dispatch")
+}
+
+// V07-AC145: only OpenAI groups use the Anthropic→Responses input_tokens
+// bridge. Other platforms keep their pre-existing routing and never reach the
+// OpenAI handler (no Messages-dispatch guard response).
+func TestGatewayRoutesMessagesCountTokensOnlyOpenAIUsesBridge(t *testing.T) {
+	for _, platform := range []string{service.PlatformAnthropic, service.PlatformSeedace, service.PlatformKimi} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil))
+		require.Equal(t, http.StatusBadRequest, w.Code, "platform=%s body=%s", platform, w.Body.String())
+		require.Contains(t, w.Body.String(), "Request body is empty", "platform=%s", platform)
+		require.NotContains(t, w.Body.String(), "does not allow /v1/messages dispatch", "platform=%s", platform)
+	}
+}
+
 func TestGatewayRoutesResponsesInputTokensDispatchIsPlatformGuarded(t *testing.T) {
 	// OpenAI-compatible platforms reach the dedicated handler, which reports the
 	// missing dependencies in this test router (no services wired).

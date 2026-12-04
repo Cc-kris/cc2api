@@ -12,7 +12,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/gjson"
 )
 
 type countTokensRuntimeStateRepo struct {
@@ -31,9 +30,10 @@ func (r *countTokensRuntimeStateRepo) SetError(_ context.Context, _ int64, _ str
 	return nil
 }
 
-// OAuth accounts cannot use the platform /v1/responses/input_tokens endpoint
-// (scope / proxy / endpoint availability). count_tokens must degrade to a local
-// tiktoken estimate instead of surfacing an error or cooling the account.
+// V07-AC144: OAuth accounts cannot use the platform /v1/responses/input_tokens
+// endpoint (scope / proxy / endpoint availability). The Anthropic-compatible
+// bridge must answer with a protocolized 404 instead of synthesizing a count,
+// and must not turn this capability gap into an account-health signal.
 func TestOpenAICountTokensOAuthUnsupportedStatusMatrix(t *testing.T) {
 	const body = `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`
 	cases := []struct {
@@ -45,6 +45,11 @@ func TestOpenAICountTokensOAuthUnsupportedStatusMatrix(t *testing.T) {
 			name:       "401_missing_responses_write_scope",
 			statusCode: http.StatusUnauthorized,
 			body:       `{"error":{"type":"invalid_request_error","code":"missing_scope","message":"You have insufficient permissions for this operation. Missing scopes: api.responses.write."}}`,
+		},
+		{
+			name:       "401_bare_unauthorized",
+			statusCode: http.StatusUnauthorized,
+			body:       `{"error":{"type":"invalid_request_error","message":"unauthorized"}}`,
 		},
 		{
 			name:       "403_missing_responses_write_scope",
@@ -76,10 +81,14 @@ func TestOpenAICountTokensOAuthUnsupportedStatusMatrix(t *testing.T) {
 			}
 			a := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"access_token": "synthetic"}}
 			require.NoError(t, s.ForwardCountTokensAsAnthropic(context.Background(), c, a, []byte(body), ""))
-			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-			require.Positive(t, gjson.Get(w.Body.String(), "input_tokens").Int())
+
+			require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+			require.JSONEq(t, `{"type":"error","error":{"type":"not_found_error","message":"Token counting is not supported for this OpenAI account type"}}`, w.Body.String())
+			require.NotContains(t, w.Body.String(), "synthetic")
+			require.NotContains(t, w.Body.String(), "api.responses.write")
 			require.Len(t, upstream.requests, 1)
-			// Fallback is a local capability gap: account health is untouched.
+
+			// Unsupported endpoint is a local capability gap: account health is untouched.
 			require.Equal(t, StatusActive, a.Status)
 			require.True(t, a.Schedulable)
 			require.Zero(t, repo.tempUnschedCalls)
