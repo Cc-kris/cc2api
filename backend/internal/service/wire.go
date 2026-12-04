@@ -830,6 +830,7 @@ var ProviderSet = wire.NewSet(
 	ProvideSemanticCacheAsyncWriter,
 	ProvideGatewayService,
 	ProvideOpenAIGatewayService,
+	NewImageTaskService,
 	ProvideSeedaceVideoService,
 	NewSeedaceVideoHistoryService,
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),

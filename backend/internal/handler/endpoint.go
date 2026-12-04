@@ -22,6 +22,7 @@ const (
 	EndpointResponsesInputTokens       = EndpointResponses + "/input_tokens"
 	EndpointImagesGenerations          = "/v1/images/generations"
 	EndpointImagesEdits                = "/v1/images/edits"
+	EndpointImageTasks                 = "/v1/images/tasks"
 	EndpointEmbeddings                 = "/v1/embeddings"
 	EndpointXSearch                    = "/x_search"
 	EndpointAlphaSearch                = "/v1/alpha/search"
@@ -68,6 +69,8 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointImagesGenerations
 	case strings.Contains(path, EndpointImagesEdits) || strings.Contains(path, "/images/edits"):
 		return EndpointImagesEdits
+	case strings.Contains(path, EndpointImageTasks) || strings.Contains(path, "/images/tasks/"):
+		return EndpointImageTasks
 	case strings.Contains(path, EndpointEmbeddings):
 		return EndpointEmbeddings
 	case strings.Contains(path, EndpointXSearch):
