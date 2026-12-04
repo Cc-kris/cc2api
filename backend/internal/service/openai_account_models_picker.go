@@ -79,13 +79,15 @@ func (s *AccountTestService) fetchOpenAIAccountModelsRaw(ctx context.Context, ac
 	}
 
 	modelIDs, body, _, err := s.fetchUpstreamModelList(ctx, account)
-	if err != nil {
-		return nil, err
-	}
+	// An upstream body makes even an empty catalog authoritative; config and
+	// transport failures carry no body and must surface as errors.
 	if len(body) > 0 {
 		if normalized, normalizeErr := normalizeOpenAIAccountModelsBody(body); normalizeErr == nil {
 			return normalized, nil
 		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	return openAIAccountModelsBodyFromIDs(modelIDs), nil
 }

@@ -2398,12 +2398,12 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		// actually serves and mapping targets are validated. Discovery failures
 		// keep the static fallback below instead of failing the request.
 		if h.accountTestService != nil {
-			if models, err := h.accountTestService.FetchOpenAIAccountModels(c.Request.Context(), account); err == nil {
+			models, err := h.accountTestService.FetchOpenAIAccountModels(c.Request.Context(), account)
+			if err == nil {
 				response.Success(c, models)
 				return
-			} else {
-				slog.Warn("account_available_models_openai_discovery_failed", "account_id", accountID, "error", err)
 			}
+			slog.Warn("account_available_models_openai_discovery_failed", "account_id", accountID, "error", err)
 		}
 
 		// OpenAI 自动透传会绕过常规模型改写，测试/模型列表也应回落到默认模型集。
