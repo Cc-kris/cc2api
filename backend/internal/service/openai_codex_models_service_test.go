@@ -1943,6 +1943,38 @@ func TestCompleteAPIKeyCodexModelsManifestForClientUsesSyncedMetadataForConverte
 	require.EqualValues(t, 999_000, models[0]["max_context_window"])
 }
 
+// Scenario: the full client path advertises search for a converted /models
+// list only when the serving account uses the Chat Completions bridge.
+func TestCompleteAPIKeyCodexModelsManifestForClientAdvertisesSearchForChatBridgeOnly(t *testing.T) {
+	t.Parallel()
+
+	source := []byte(`{"object":"list","data":[{"id":"provider-model","object":"model"}]}`)
+	newManifest := func() *CodexModelsManifest {
+		return &CodexModelsManifest{
+			Body:                         source,
+			upstreamSourceBody:           source,
+			convertedFromOpenAIModelList: true,
+		}
+	}
+	svc := &OpenAIGatewayService{}
+
+	bridge := newCodexModelsAPIKeyTestAccount("https://upstream.example/v1")
+	bridge.Extra = map[string]any{"openai_responses_supported": false}
+	manifest := newManifest()
+	require.NoError(t, svc.CompleteAPIKeyCodexModelsManifestForClient(manifest, bridge))
+	models := decodeCodexManifestModels(t, manifest.Body)
+	require.Len(t, models, 1)
+	require.Equal(t, true, models[0]["supports_search_tool"])
+
+	native := newCodexModelsAPIKeyTestAccount("https://upstream.example/v1")
+	native.Extra = map[string]any{"openai_responses_supported": true}
+	manifest = newManifest()
+	require.NoError(t, svc.CompleteAPIKeyCodexModelsManifestForClient(manifest, native))
+	models = decodeCodexManifestModels(t, manifest.Body)
+	require.Len(t, models, 1)
+	require.Equal(t, false, models[0]["supports_search_tool"])
+}
+
 func TestCompleteAPIKeyCodexModelsManifestForClientFillsMissingProviderFieldsWithoutOverwritingExplicitMetadata(t *testing.T) {
 	t.Parallel()
 
