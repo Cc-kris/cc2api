@@ -21,6 +21,7 @@ type Model struct {
 // DefaultModels OpenAI models list
 var DefaultModels = []Model{
 	{ID: "gpt-6.1-terra", Object: "model", Created: 1792972800, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.1 Terra"},
+	{ID: "gpt-6.1-sol", Object: "model", Created: 1790640000, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.1 Sol"},
 	{ID: "gpt-5.6-sol", Object: "model", Created: 1780876800, OwnedBy: "openai", Type: "model", DisplayName: "GPT-5.6 Sol"},
 	{ID: "gpt-5.6", Object: "model", Created: 1780876800, OwnedBy: "openai", Type: "model", DisplayName: "GPT-5.6 (Sol)"},
 	{ID: "gpt-5.6-terra", Object: "model", Created: 1780876800, OwnedBy: "openai", Type: "model", DisplayName: "GPT-5.6 Terra"},
@@ -93,6 +94,12 @@ func latestCodexInstructions() string {
 //go:embed codex_gpt61_terra.json
 var CodexGPT61TerraMetadata []byte
 
+// CodexGPT61SolMetadata is the complete official descriptor from openai/codex
+// b1e72963c3b71a9265a551e54beff078384efed9, codex-rs/models-manager/models.json.
+//
+//go:embed codex_gpt61_sol.json
+var CodexGPT61SolMetadata []byte
+
 // codexInstructionsTemplate returns the base prompt bundled in an official
 // Codex model descriptor.
 func codexInstructionsTemplate(descriptor []byte) string {
@@ -143,15 +150,57 @@ func ValidateGPT61TerraReasoningEffort(model, effort string) error {
 	return nil
 }
 
+// IsGPT61SolModelSpelling recognizes the published model and local effort/compact
+// spellings. Invalid effort suffixes remain identifiable for request validation.
+func IsGPT61SolModelSpelling(model string) bool {
+	canonical := strings.ToLower(strings.TrimSpace(model))
+	if slash := strings.LastIndexByte(canonical, '/'); slash >= 0 {
+		canonical = strings.TrimSpace(canonical[slash+1:])
+	}
+	canonical = strings.ReplaceAll(canonical, "_", "-")
+	for strings.Contains(canonical, "--") {
+		canonical = strings.ReplaceAll(canonical, "--", "-")
+	}
+	if canonical == "gpt-6.1-sol" {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(canonical, "gpt-6.1-sol-")
+	if !ok {
+		return false
+	}
+	switch suffix {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "openai-compact":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateGPT61SolReasoningEffort rejects disabled reasoning instead of silently
+// increasing the client's requested effort on compatibility paths.
+func ValidateGPT61SolReasoningEffort(model, effort string) error {
+	if IsGPT61SolModelSpelling(model) {
+		switch strings.ToLower(strings.TrimSpace(effort)) {
+		case "none", "minimal":
+			return fmt.Errorf("gpt-6.1-sol does not support reasoning effort %q; use low, medium, high, xhigh or max", effort)
+		}
+	}
+	return nil
+}
+
 // ValidateGPT61ReasoningEffort applies the published effort scale of each
-// GPT-6.1 model. This fork only ships Terra, so it delegates to the Terra check.
+// GPT-6.1 model.
 func ValidateGPT61ReasoningEffort(model, effort string) error {
-	return ValidateGPT61TerraReasoningEffort(model, effort)
+	if err := ValidateGPT61TerraReasoningEffort(model, effort); err != nil {
+		return err
+	}
+	return ValidateGPT61SolReasoningEffort(model, effort)
 }
 
 // CodexBaseInstructionsForModel selects the Codex-compatible base prompt for a model.
 //
 // Selection order:
+//   - GPT-6.1 Sol (explicit published descriptor) → its official template
 //   - GPT-6.1 Terra (explicit published descriptor) → its official template
 //   - any model containing "codex" (gpt-5-codex / gpt-5.x-codex / codex-max / spark…)
 //     → the original Codex prompt, so version prefixes never shadow a Codex model
@@ -166,6 +215,8 @@ func ValidateGPT61ReasoningEffort(model, effort string) error {
 func CodexBaseInstructionsForModel(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	switch {
+	case IsGPT61SolModelSpelling(m):
+		return codexInstructionsTemplate(CodexGPT61SolMetadata)
 	case IsGPT61TerraModelSpelling(m):
 		return codexInstructionsTemplate(CodexGPT61TerraMetadata)
 	case strings.Contains(m, "codex"):

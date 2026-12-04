@@ -495,6 +495,11 @@ describe('UseKeyModal', () => {
     })
     expect(models['gpt-5.6-terra']).toMatchObject({ name: 'GPT-5.6 Terra' })
     expect(models['gpt-5.6-luna']).toMatchObject({ name: 'GPT-5.6 Luna' })
+    expect(models['gpt-6.1-sol']).toMatchObject({
+      name: 'GPT-6.1 Sol',
+      limit: { context: 1050000, output: 128000 }
+    })
+    expect(models['gpt-6.1-sol'].variants).not.toHaveProperty('none')
   })
 
 })

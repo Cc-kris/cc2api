@@ -98,9 +98,9 @@ func TestNonStreamingTerminalFailureFailoverMarksCyber(t *testing.T) {
 
 func TestOpenAIGatewayCyberDetectionCaseInsensitive(t *testing.T) {
 	cases := []struct {
-		name    string
-		code    string
-		want    bool
+		name string
+		code string
+		want bool
 	}{
 		{"lowercase", `{"error":{"code":"cyber_policy"}}`, true},
 		{"uppercase", `{"error":{"code":"CYBER_POLICY"}}`, true},

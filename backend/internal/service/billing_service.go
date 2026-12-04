@@ -447,6 +447,20 @@ func (s *BillingService) initFallbackPricing() {
 		LongContextOutputMultiplier: openAIGPT54BaselineLongContextOutputMultiplier,
 	}
 
+	// GPT-6.1 Sol official rates, 2026-09-22。272K 长上下文阶梯：输入 2x、输出 1.5x。
+	s.fallbackPrices["gpt-6.1-sol"] = &ModelPricing{
+		InputPricePerToken:             2e-6,
+		InputPricePerTokenPriority:     4e-6,
+		OutputPricePerToken:            10e-6,
+		OutputPricePerTokenPriority:    20e-6,
+		CacheCreationPricePerToken:     2.5e-6,
+		CacheReadPricePerToken:         0.1e-6,
+		CacheReadPricePerTokenPriority: 0.2e-6,
+		LongContextInputThreshold:      272_000,
+		LongContextInputMultiplier:     2,
+		LongContextOutputMultiplier:    1.5,
+	}
+
 	// OpenAI GPT-5.6 三档模型。基础 gpt-5.6 按 sol 档兜底。
 	// 静态兜底价不携带长上下文阶梯：阶梯一律由目录数据驱动（V03-T11）。
 	s.fallbackPrices["gpt-5.6-sol"] = &ModelPricing{
@@ -602,6 +616,8 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	// OpenAI 仅匹配已知 GPT-5/Codex 族，避免未知 OpenAI 型号误计价。
 	if normalized := normalizeKnownOpenAICodexModel(modelLower); normalized != "" {
 		switch normalized {
+		case "gpt-6.1-sol":
+			return s.fallbackPrices[normalized]
 		case "gpt-5.6", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra":
 			return s.fallbackPrices[normalized]
 		case "gpt-5.5":
