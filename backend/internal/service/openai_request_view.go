@@ -128,6 +128,17 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 	return view
 }
 
+// parseOpenAIRequestJSON returns a zero-copy gjson view over the immutable
+// request bytes. gjson.ParseBytes copies the whole payload; this view only
+// borrows it for the duration of the call tree.
+func parseOpenAIRequestJSON(body []byte) gjson.Result {
+	object := bytes.TrimLeft(body, " \n\r\t")
+	if len(object) == 0 {
+		return gjson.Result{}
+	}
+	return gjson.Parse(openAIWSPayloadStringView(object))
+}
+
 func readLegacyOpenAIRequestView(body []byte) openAIRequestView {
 	return openAIRequestView{
 		body:               body,

@@ -750,10 +750,11 @@ func IsImageGenerationPermissionIntent(endpoint string, requestedModel string, b
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
 	}
-	if model := strings.TrimSpace(gjson.GetBytes(body, "model").String()); isOpenAIImageGenerationModel(model) {
+	root := parseOpenAIRequestJSON(body)
+	if model := strings.TrimSpace(root.Get("model").String()); isOpenAIImageGenerationModel(model) {
 		return true
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := root.Get("tools")
 	if tools.IsArray() {
 		explicitTool := false
 		tools.ForEach(func(_, tool gjson.Result) bool {
@@ -768,7 +769,7 @@ func IsImageGenerationPermissionIntent(endpoint string, requestedModel string, b
 			return true
 		}
 	}
-	return openAIJSONToolChoiceSelectsImageGeneration(gjson.GetBytes(body, "tool_choice"))
+	return openAIJSONToolChoiceSelectsImageGeneration(root.Get("tool_choice"))
 }
 
 // IsOpenAIImageGenerationPermissionDenied re-evaluates the image permission
@@ -817,7 +818,7 @@ func openAIRequestBodyHasImageGenerationTool(body []byte) bool {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
 	}
-	return openAIJSONToolsContainImageGeneration(gjson.GetBytes(body, "tools"))
+	return openAIJSONToolsContainImageGeneration(parseOpenAIRequestJSON(body).Get("tools"))
 }
 
 // openAIAnyToolChoiceSelectsImageGenerationNarrow is the pre-V07 baseline rule.

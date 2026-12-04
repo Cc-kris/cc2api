@@ -3088,27 +3088,37 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		requestView.DisablePatches()
 	}
 
-	if bodyRoot := gjson.Parse(openAIWSPayloadStringView(body)); bodyRoot.IsObject() {
-		// Duplicate top-level keys keep the decoded last-key semantics.
-		// Clone scalars: gjson string results may alias the (possibly huge)
-		// request buffer through the zero-copy payload view.
-		if modelValue := openAIJSONLastField(bodyRoot, "model"); modelValue.Type == gjson.String {
-			reqModel = strings.Clone(strings.TrimSpace(modelValue.String()))
-			originalModel = reqModel
+	// One scan for the scalar fields; values are cloned so the view never
+	// retains aliases into the (possibly huge) request buffer.
+	requestView = newOpenAIRequestView(body)
+	if requestView.Model != "" {
+		reqModel = requestView.Model
+		originalModel = reqModel
+		// A duplicated model key is ambiguous on the raw wire (gjson returns the
+		// first), while the decoded/mapped body keeps the last one. Only pay for
+		// the extra full scan when a duplicate plausibly exists.
+		if bytes.Count(body, []byte(`"model"`)) > 1 {
+			bodyRoot := parseOpenAIRequestJSON(body)
+			if modelValue := openAIJSONLastField(bodyRoot, "model"); modelValue.Type == gjson.String {
+				reqModel = strings.Clone(strings.TrimSpace(modelValue.String()))
+				originalModel = reqModel
+			}
 		}
-		if streamValue := openAIJSONLastField(bodyRoot, "stream"); streamValue.Type == gjson.True || streamValue.Type == gjson.False {
-			reqStream = streamValue.Bool()
-		}
-		if promptCacheKey == "" {
-			promptCacheKey = strings.Clone(strings.TrimSpace(openAIJSONLastField(bodyRoot, "prompt_cache_key").String()))
-		}
+	}
+	reqStream = requestView.Stream
+	if promptCacheKey == "" {
+		promptCacheKey = requestView.PromptCacheKey
 	}
 	apiKey := getAPIKeyFromContext(c)
 	imageGenerationAllowed := GroupAllowsImageGeneration(nil)
 	if apiKey != nil {
 		imageGenerationAllowed = GroupAllowsImageGeneration(apiKey.Group)
 	}
-	if IsImageGenerationPermissionIntent(openAIResponsesEndpoint, reqModel, body) && !imageGenerationAllowed {
+	// One body pass decides both the disabled-group permission gate and the
+	// image billing intent; the scan is reused below instead of re-reading the
+	// (possibly multi-megabyte) payload.
+	imagePermissionIntent, imageIntent := openAIPassthroughImageIntent(reqModel, body, !imageGenerationAllowed)
+	if imagePermissionIntent && !imageGenerationAllowed {
 		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
@@ -3157,7 +3167,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	// 对所有请求执行模型映射（包含 Codex CLI）。
 	billingModel := account.GetMappedModel(reqModel)
-	if !imageGenerationAllowed && IsImageGenerationPermissionIntent(openAIResponsesEndpoint, billingModel, body) {
+	// The body-based explicit intent was already decided above; after mapping
+	// only the model name can newly become an image model.
+	if !imageGenerationAllowed && IsImageGenerationPermissionIntent(openAIResponsesEndpoint, billingModel, nil) {
 		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{"error": gin.H{
 			"type": "permission_error", "message": ImageGenerationPermissionMessage(),
@@ -3169,9 +3181,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		markPatchSet("model", billingModel)
 	}
 	upstreamModel := billingModel
-	imageIntent := IsImageGenerationIntent(openAIResponsesEndpoint, reqModel, body)
 
-	imageWorkNeeded := imageGenerationAllowed && (isOpenAIImageGenerationModel(requestView.Model) ||
+	imageWorkNeeded := imageGenerationAllowed && (isOpenAIImageGenerationModel(reqModel) ||
 		isOpenAIImageGenerationModel(billingModel) ||
 		openAIRequestBodyImageGenerationToolNeedsNormalization(body))
 	codexImageGenerationBridgeEnabled := isCodexCLI &&
@@ -3511,7 +3522,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	if !imageGenerationAllowed && IsOpenAIImageGenerationPermissionDenied(openAIResponsesEndpoint, body, reqModel, billingModel, upstreamModel) {
+	if !imageGenerationAllowed && !imagePermissionIntent {
+		imagePermissionIntent = isOpenAIImageGenerationModel(billingModel) ||
+			isOpenAIImageGenerationModel(upstreamModel) ||
+			(reqBody != nil && IsImageGenerationPermissionIntentMap(openAIResponsesEndpoint, "", reqBody))
+	}
+	if !imageGenerationAllowed && imagePermissionIntent {
 		setOpsUpstreamError(c, http.StatusForbidden, ImageGenerationPermissionMessage(), "")
 		writeOpenAIJSONResponse(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
