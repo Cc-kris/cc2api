@@ -3090,15 +3090,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	if bodyRoot := gjson.Parse(openAIWSPayloadStringView(body)); bodyRoot.IsObject() {
 		// Duplicate top-level keys keep the decoded last-key semantics.
+		// Clone scalars: gjson string results may alias the (possibly huge)
+		// request buffer through the zero-copy payload view.
 		if modelValue := openAIJSONLastField(bodyRoot, "model"); modelValue.Type == gjson.String {
-			reqModel = strings.TrimSpace(modelValue.String())
+			reqModel = strings.Clone(strings.TrimSpace(modelValue.String()))
 			originalModel = reqModel
 		}
 		if streamValue := openAIJSONLastField(bodyRoot, "stream"); streamValue.Type == gjson.True || streamValue.Type == gjson.False {
 			reqStream = streamValue.Bool()
 		}
 		if promptCacheKey == "" {
-			promptCacheKey = strings.TrimSpace(openAIJSONLastField(bodyRoot, "prompt_cache_key").String())
+			promptCacheKey = strings.Clone(strings.TrimSpace(openAIJSONLastField(bodyRoot, "prompt_cache_key").String()))
 		}
 	}
 	apiKey := getAPIKeyFromContext(c)
@@ -10369,9 +10371,11 @@ func isOpenAICodexModel(model string) bool {
 }
 
 func extractOpenAIReasoningEffortFromBody(body []byte, requestedModel string) *string {
-	reasoningEffort := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+	// gjson string results may alias the request buffer; clone before storing
+	// them in forwarding results so a queued usage task cannot retain the body.
+	reasoningEffort := strings.Clone(strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()))
 	if reasoningEffort == "" {
-		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
+		reasoningEffort = strings.Clone(strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String()))
 	}
 	if reasoningEffort != "" {
 		normalized := normalizeOpenAIReasoningEffortForModel(reasoningEffort, requestedModel)
@@ -10403,7 +10407,7 @@ func extractOpenAIServiceTierFromBody(body []byte) *string {
 	if len(body) == 0 {
 		return nil
 	}
-	return normalizeOpenAIServiceTier(gjson.GetBytes(body, "service_tier").String())
+	return normalizeOpenAIServiceTier(strings.Clone(gjson.GetBytes(body, "service_tier").String()))
 }
 
 func normalizeOpenAIServiceTier(raw string) *string {

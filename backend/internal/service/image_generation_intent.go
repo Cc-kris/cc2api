@@ -484,16 +484,16 @@ func resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body []byte, fallb
 					return true
 				}
 				hasImageTool = true
-				imageModel = openAIJSONString(item.Get("model"))
-				imageSize = openAIJSONString(item.Get("size"))
+				imageModel = strings.Clone(openAIJSONString(item.Get("model")))
+				imageSize = strings.Clone(openAIJSONString(item.Get("size")))
 				return false
 			})
 		}
 		if imageSize == "" {
-			imageSize = openAIJSONString(gjson.GetBytes(body, "size"))
+			imageSize = strings.Clone(openAIJSONString(gjson.GetBytes(body, "size")))
 		}
 		if imageModel == "" {
-			bodyModel := openAIJSONString(gjson.GetBytes(body, "model"))
+			bodyModel := strings.Clone(openAIJSONString(gjson.GetBytes(body, "model")))
 			if isOpenAIImageBillingModelAlias(bodyModel) || !hasImageTool {
 				imageModel = bodyModel
 			}
