@@ -10628,14 +10628,38 @@ func normalizeOpenAIReasoningEffort(raw string) string {
 	}
 }
 
-// normalizeOpenAIReasoningEffortForModel keeps the explicit GPT-5.6 "max"
-// effort distinct from xhigh. Other models retain the historical collapse so
-// upstreams that do not publish max keep receiving a value they accept.
+// normalizeOpenAIReasoningEffortForModel keeps the explicit "max" effort
+// distinct from xhigh for model families whose upstream scale publishes max.
+// Other models retain the historical collapse so upstreams that do not publish
+// max keep receiving a value they accept.
 func normalizeOpenAIReasoningEffortForModel(raw, model string) string {
-	if strings.EqualFold(strings.TrimSpace(raw), "max") && isOpenAIGPT56Model(model) {
+	if strings.EqualFold(strings.TrimSpace(raw), "max") && supportsOpenAIReasoningEffortMax(model) {
 		return "max"
 	}
 	return normalizeOpenAIReasoningEffort(raw)
+}
+
+// supportsOpenAIReasoningEffortMax reports model families whose upstream scale
+// has a distinct max level. Other models keep the legacy max -> xhigh behavior.
+func supportsOpenAIReasoningEffortMax(model string) bool {
+	if isOpenAIGPT56Model(model) {
+		return true
+	}
+
+	normalized := strings.ToLower(lastOpenAIModelSegment(model))
+	normalized = strings.ReplaceAll(normalized, "_", "-")
+	switch {
+	case strings.HasPrefix(normalized, "deepseek-v4"):
+		return true
+	case strings.HasPrefix(normalized, "glm-"):
+		return true
+	case strings.HasPrefix(normalized, "kimi-"), strings.HasPrefix(normalized, "moonshot-"):
+		return true
+	case normalized == "k3" || strings.HasPrefix(normalized, "k3-"):
+		return true
+	default:
+		return false
+	}
 }
 
 // isOpenAIGPT56Model reports whether the model belongs to one of the GPT-5.6
