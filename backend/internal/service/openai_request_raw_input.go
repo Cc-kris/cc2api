@@ -1,6 +1,10 @@
 package service
 
-import "github.com/tidwall/gjson"
+import (
+	"strings"
+
+	"github.com/tidwall/gjson"
+)
 
 // replaceOpenAIRawInput copies unchanged image strings only into the final
 // request, without allocating a second complete input array first.
@@ -45,4 +49,18 @@ func parseRawJSONView(raw []byte) gjson.Result {
 		return gjson.Result{}
 	}
 	return gjson.ParseBytes(raw)
+}
+
+// openAIRequestPayloadView unwraps Responses WebSocket event envelopes while
+// leaving ordinary HTTP objects untouched even when they contain a response
+// field for another purpose.
+func openAIRequestPayloadView(body []byte) gjson.Result {
+	root := parseRawJSONView(body)
+	eventType := strings.ToLower(strings.TrimSpace(root.Get("type").String()))
+	if strings.HasPrefix(eventType, "response.") {
+		if response := root.Get("response"); response.Exists() && response.IsObject() {
+			return response
+		}
+	}
+	return root
 }
