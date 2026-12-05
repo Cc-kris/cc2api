@@ -74,6 +74,22 @@ var (
 		Mode:                            "chat",
 		SupportsPromptCaching:           true,
 	}
+	openAIGPT6AstraFallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:               1e-05,
+		InputCostPerTokenPriority:       2e-05,
+		OutputCostPerToken:              5e-05,
+		OutputCostPerTokenPriority:      1e-04,
+		CacheCreationInputTokenCost:     1.25e-05,
+		CacheReadInputTokenCost:         1e-06,
+		CacheReadInputTokenCostPriority: 2e-06,
+		LongContextInputTokenThreshold:  272_000,
+		LongContextInputCostMultiplier:  2,
+		LongContextOutputCostMultiplier: 1.5,
+		SupportsServiceTier:             true,
+		LiteLLMProvider:                 "openai",
+		Mode:                            "chat",
+		SupportsPromptCaching:           true,
+	}
 	openAIGPT61SolFallbackPricing = &LiteLLMModelPricing{
 		InputCostPerToken:               2e-6,
 		InputCostPerTokenPriority:       4e-6,
@@ -1244,6 +1260,9 @@ func normalizeModelNameForPricing(model string) string {
 
 	model = strings.TrimLeft(model, "/")
 	if canonical := canonicalizeOpenAIModelAliasSpelling(model); canonical != "" {
+		if canonical == "gpt-6" {
+			return "gpt-6-astra"
+		}
 		return canonical
 	}
 	return normalizeAntigravityClaudeTierAlias(normalizeGeminiThinkingTierAlias(model))
@@ -1502,6 +1521,12 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 			return pricing
 		}
 	}
+	if isOpenAIGPT6AstraModel(model) {
+		logger.With(zap.String("component", "service.pricing")).
+			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-6-astra(static)"))
+		return openAIGPT6AstraFallbackPricing
+	}
+
 	if strings.HasPrefix(model, "gpt-5.6-sol") {
 		if pricing, ok := s.pricingData["gpt-5.6-sol"]; ok {
 			return pricing
