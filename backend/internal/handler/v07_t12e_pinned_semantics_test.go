@@ -133,7 +133,8 @@ func TestCodexModelsT12EPinnedHitSkipsManifestGroupRedirect(t *testing.T) {
 	controlRepo := &t12eGroupRecordingRepo{codexModelsFailoverAccountRepo: codexModelsFailoverAccountRepo{accounts: accounts}}
 	controlGroup := &service.Group{ID: groupID, Platform: service.PlatformOpenAI}
 	controlUpstream := &codexModelsPinnedHTTPUpstream{bodies: upstream.bodies}
-	_ = performCodexModelsRequestForGroup(t, newHandler(controlRepo, controlUpstream), controlGroup, "")
+	controlRecorder := performCodexModelsRequestForGroup(t, newHandler(controlRepo, controlUpstream), controlGroup, "")
+	require.Equal(t, http.StatusOK, controlRecorder.Code, controlRecorder.Body.String())
 	require.Contains(t, controlRepo.queriedGroups(), orchestratorGroupID,
 		"对照前置条件：关闭 pinned 时清单应重定向到文本编排分组")
 

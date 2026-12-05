@@ -10,9 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// concurrentIndexCreatePattern 匹配 *_notx.sql 中的 CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS <name>。
+// concurrentIndexCreatePattern 匹配 *_notx.sql 中的 CREATE [UNIQUE] INDEX CONCURRENTLY
+// [IF NOT EXISTS] [schema.]<name>，兼顾带引号的标识符；漏掉任一写法都会让防护空转。
 var concurrentIndexCreatePattern = regexp.MustCompile(
-	`(?i)CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)`,
+	`(?i)CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?`,
 )
 
 // invalidIndexCleanupScanFrom 是需要登记失效索引清理的最低迁移序号（含）。
@@ -57,4 +58,24 @@ func TestUsageLogAuditIndexMigrationsCoverAllConcurrentIndexes(t *testing.T) {
 
 	// 确认扫描范围确实覆盖了 284，避免目录变化后测试空转通过。
 	require.Contains(t, scanned, "284_account_spark_shadow_indexes_notx.sql")
+}
+
+// TestConcurrentIndexCreatePatternMatchesVariants 固化匹配器覆盖面：不能只认
+// IF NOT EXISTS 或未加引号的写法，否则新增迁移可能绕过登记检查。
+func TestConcurrentIndexCreatePatternMatchesVariants(t *testing.T) {
+	cases := map[string][]string{
+		"CREATE INDEX CONCURRENTLY idx_a ON t(x);":                            {"idx_a"},
+		"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_b ON t(x);":        {"uq_b"},
+		"create unique index concurrently if not exists public.uq_c on t(x);": {"uq_c"},
+		`CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "uq_d" ON t(x);`:      {"uq_d"},
+		"CREATE INDEX idx_e ON t(x);":                                         nil,
+		"DROP INDEX CONCURRENTLY IF EXISTS uq_f;":                             nil,
+	}
+	for sql, want := range cases {
+		var got []string
+		for _, m := range concurrentIndexCreatePattern.FindAllStringSubmatch(sql, -1) {
+			got = append(got, m[1])
+		}
+		require.Equal(t, want, got, sql)
+	}
 }
