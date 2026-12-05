@@ -62,8 +62,8 @@ func TestCodexModelsPinnedFallbackExhaustedDialsEachAccountOnce(t *testing.T) {
 	}
 
 	recorder := performCodexModelsRequestForGroup(t, handler, group, "")
-	// 与 TestCodexModelsReturnsLastUpstreamErrorWhenAccountsAreExhausted 一致：耗尽时按上游错误映射为 502。
-	require.Equal(t, http.StatusBadGateway, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), "upstream error 500")
+	// 与上游一致：固定账号的上游错误不作为终态错误透传；调度器耗尽返回 503。
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "No available compatible accounts")
 	require.Equal(t, []int64{1, 2}, upstream.accountIDs())
 }

@@ -79,13 +79,10 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 				return
 			}
 			// 回退开启：跌入下方调度器循环，并排除本次已在固定账号上失败的 ID。
-			// 固定账号的上游错误作为 lastUpstreamErr：调度器耗尽时返回与原先一致的错误映射。
-			// 没有可用固定账号（ErrNoPinnedCodexModelsAccounts）时没有失败 ID，保持原语义。
+			// 与上游一致：固定账号的上游错误不写入 lastUpstreamErr。调度器耗尽时仍返回
+			// 503「No available compatible accounts」，避免客户端可见状态码从 503 变成 502。
 			for _, id := range pinnedFailedIDs {
 				failedAccountIDs[id] = struct{}{}
-			}
-			if len(pinnedFailedIDs) > 0 {
-				lastUpstreamErr = pinnedErr
 			}
 		} else {
 			// 让 ops 错误日志携带实际拉取成功的首个固定账号。
