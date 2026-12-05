@@ -1317,113 +1317,134 @@ export default {
     "apply": "Beantragen",
     "selectDateRange": "Datumsbereich auswählen"
   },
-  "subscriptionProgress": {
-    "title": "Meine Abonnements",
-    "viewDetails": "Details zum Abonnement ansehen",
-    "activeCount": "{count} aktive(s) Abonnement(e)",
-    "daily": "Täglich",
-    "weekly": "wöchentlich",
-    "monthly": "Monatlich",
-    "daysRemaining": "{days} Tage links",
-    "expired": "Abgelaufen",
-    "expiresToday": "Läuft heute ab",
-    "expiresTomorrow": "Verfällt morgen",
-    "viewAll": "Alle Abonnements ansehen",
-    "noSubscriptions": "Keine aktiven Abonnements",
-    "unlimited": "Unbegrenzt"
-  },
-  "version": {
-    "currentVersion": "Aktuelle Fassung",
-    "latestVersion": "Letzte Fassung",
-    "upToDate": "Sie verwenden die neueste Version.",
-    "updateAvailable": "Eine neue Version ist verfügbar!",
-    "releaseNotes": "Release Notes",
-    "noReleaseNotes": "Keine Release Notes",
-    "viewUpdate": "View Update",
-    "viewRelease": "View Release",
-    "viewChangelog": "Ansicht Changelog",
-    "refresh": "Erfrischend",
-    "sourceMode": "Source Build",
-    "sourceModeHint": "Source Build, verwenden Sie git pull zum Update",
-    "updateNow": "Update jetzt",
-    "updating": "Aktualisierung...",
-    "updateComplete": "Update abgeschlossen",
-    "updateFailed": "Update fehlgeschlagen",
-    "restartRequired": "Bitte starten Sie den Dienst neu, um das Update anzuwenden",
-    "restartNow": "Jetzt neu starten",
-    "restarting": "Neustart...",
-    "retry": "Versuch"
-  },
-  "purchase": {
-    "title": "Aufladen/Abonnement",
-    "description": "Recharge Balance oder Kaufabonnement über die eingebettete Seite",
-    "openInNewTab": "Öffnen im neuen Tab",
-    "notEnabledTitle": "Feature nicht aktiviert",
-    "notEnabledDesc": "Der Administrator hat den Recharge/Abonnement-Eintrag nicht aktiviert. Bitte kontaktieren Sie den Admin.",
-    "notConfiguredTitle": "Aufladen / Abonnement-URL nicht konfiguriert",
-    "notConfiguredDesc": "Der Administrator hat den Eintrag aktiviert, aber keine Auflade-/Abonnement-URL konfiguriert. Bitte kontaktieren Sie den Admin."
-  },
-  "customPage": {
-    "title": "Benutzerdefinierte Seite",
-    "tableOfContents": "Inhaltsverzeichnis",
-    "copy": "Kopieren",
-    "copied": "Kopiert",
-    "copyFailed": "Kopieren fehlgeschlagen",
-    "openInNewTab": "Öffnen im neuen Tab",
-    "notFoundTitle": "Seite nicht gefunden",
-    "notFoundDesc": "Diese benutzerdefinierte Seite existiert nicht oder wurde entfernt.",
-    "notConfiguredTitle": "Seiten-URL nicht konfiguriert",
-    "notConfiguredDesc": "Die URL für diese benutzerdefinierte Seite wurde nicht richtig konfiguriert."
-  },
-  "announcements": {
-    "title": "Ankündigungen",
-    "description": "Systemankündigungen anzeigen",
-    "unreadOnly": "Nur ungelesen anzeigen",
-    "markRead": "Kennzeichen gelesen",
-    "markAllRead": "Markieren Sie alles als gelesen",
-    "viewAll": "Alle Ankündigungen ansehen",
-    "markedAsRead": "Als gelesen gekennzeichnet",
-    "allMarkedAsRead": "Alle Ankündigungen als gelesen markiert",
-    "newCount": "{count} neue Ankündigung | {count} neue Ankündigungen",
-    "readAt": "Lesen Sie",
-    "read": "Lesen",
-    "unread": "ungelesen",
-    "startsAt": "Beginnt bei",
-    "endsAt": "Enden am",
-    "empty": "Keine Ankündigungen",
-    "emptyUnread": "Keine ungelesenen Ankündigungen",
-    "total": "Ankündigungen",
-    "emptyDescription": "Es gibt derzeit keine Systemankündigungen",
-    "readStatus": "Sie haben diese Ankündigung gelesen",
-    "markReadHint": "Klicken Sie auf \"Als gelesen markieren\", um diese Ankündigung zu markieren"
-  },
-  "userSubscriptions": {
-    "title": "Meine Abonnements",
-    "description": "Sehen Sie sich Ihre Abonnementpläne und Nutzung an",
-    "noActiveSubscriptions": "Keine aktiven Abonnements",
-    "noActiveSubscriptionsDesc": "Sie haben keine aktiven Abonnements. Kontaktieren Sie den Administrator, um einen zu erhalten.",
-    "failedToLoad": "Nicht zum Laden von Abonnements",
-    "status": {
-      "active": "Aktiv",
-      "expired": "Abgelaufen",
-      "revoked": "widerrufen"
-    },
-    "usage": "Verwendung",
-    "expires": "Abläuft",
-    "noExpiration": "Kein Ablauf",
-    "unlimited": "Unbegrenzt",
-    "unlimitedDesc": "Keine Nutzungsbeschränkungen für dieses Abonnement",
-    "daily": "Täglich",
-    "weekly": "wöchentlich",
-    "monthly": "Monatlich",
-    "daysRemaining": "{days} verbleibende Tage",
-    "expiresOn": "Läuft auf {date} ab",
-    "resetIn": "Resets in {time}",
-    "quotaEndsIn": "Kontingent endet in {time}",
-    "windowNotActive": "Warten auf die erste Verwendung",
-    "usageOf": "{used} von {limit}"
-  },
   "admin": {
+    "backup": {
+      "title": "Datenbank-Backup",
+      "description": "Vollständiges Datenbank-Backup in S3-kompatiblen Speicher mit geplanter Sicherung und Wiederherstellung",
+      "s3": {
+        "title": "S3-Speicherkonfiguration",
+        "description": "S3-kompatiblen Speicher konfigurieren (unterstützt Cloudflare R2)",
+        "descriptionPrefix": "S3-kompatiblen Speicher konfigurieren (unterstützt",
+        "descriptionSuffix": ")",
+        "enabled": "S3-Speicher aktivieren",
+        "endpoint": "Endpunkt",
+        "region": "Region",
+        "bucket": "Bucket",
+        "prefix": "Schlüsselpräfix",
+        "accessKeyId": "Access Key ID",
+        "secretAccessKey": "Secret Access Key",
+        "secretConfigured": "Bereits konfiguriert, leer lassen zum Beibehalten",
+        "forcePathStyle": "Path Style erzwingen",
+        "testConnection": "Verbindung testen",
+        "testSuccess": "S3-Verbindungstest erfolgreich",
+        "testFailed": "S3-Verbindungstest fehlgeschlagen",
+        "saved": "S3-Konfiguration gespeichert"
+      },
+      "imageStorage": {
+        "title": "Asynchroner Bildobjektspeicher",
+        "description": "Aktiviert die asynchronen Bild-Endpunkte und lagert generierte Bilder in Objektspeicher aus, sodass in Redis nur kurze Links verbleiben. Teilt den S3-Client mit den Backups und wird beim Speichern wirksam – kein Neustart erforderlich.",
+        "enabled": "Asynchrone Bildaufgaben aktivieren",
+        "reuseBackupS3": "Die obige Backup-S3-Konfiguration wiederverwenden (nur anderer Bucket/Präfix)",
+        "bucket": "Bucket",
+        "bucketInherited": "Leer lassen, um den Backup-Bucket zu verwenden",
+        "prefix": "Schlüsselpräfix",
+        "publicBaseUrl": "Öffentliche Basis-URL",
+        "publicBaseUrlPlaceholder": "Leer lassen, um signierte Links zurückzugeben",
+        "presignExpiryHours": "Gültigkeit signierter Links (Stunden)",
+        "saved": "Asynchroner Bildobjektspeicher gespeichert"
+      },
+      "schedule": {
+        "title": "Geplantes Backup",
+        "description": "Automatische geplante Backups konfigurieren",
+        "enabled": "Geplantes Backup aktivieren",
+        "cronExpr": "Cron-Ausdruck",
+        "cronHint": "z. B. '0 2 * * *' bedeutet jeden Tag um 2:00 Uhr",
+        "retainDays": "Ablauftage für Backups",
+        "retainDaysHint": "Backup-Dateien werden nach dieser Anzahl Tage automatisch gelöscht, 0 = nie ablaufen",
+        "retainCount": "Maximale Aufbewahrungsanzahl",
+        "retainCountHint": "Maximale Anzahl aufzubewahrender Backups, 0 = unbegrenzt",
+        "saved": "Zeitplan-Konfiguration gespeichert"
+      },
+      "operations": {
+        "title": "Backup-Datensätze",
+        "description": "Manuelle Backups erstellen und vorhandene Backup-Datensätze verwalten",
+        "createBackup": "Backup erstellen",
+        "backing": "Backup wird erstellt...",
+        "backupCreated": "Backup erfolgreich erstellt",
+        "expireDays": "Ablauftage",
+        "alreadyInProgress": "Ein Backup läuft bereits",
+        "backupRunning": "Backup läuft...",
+        "backupFailed": "Backup fehlgeschlagen",
+        "restoreRunning": "Wiederherstellung läuft...",
+        "restoreFailed": "Wiederherstellung fehlgeschlagen"
+      },
+      "columns": {
+        "status": "Status",
+        "fileName": "Dateiname",
+        "size": "Größe",
+        "expiresAt": "Läuft ab am",
+        "triggeredBy": "Ausgelöst von",
+        "startedAt": "Gestartet am",
+        "actions": "Aktionen"
+      },
+      "status": {
+        "pending": "Ausstehend",
+        "running": "Läuft",
+        "completed": "Abgeschlossen",
+        "failed": "Fehlgeschlagen"
+      },
+      "progress": {
+        "pending": "Wird vorbereitet",
+        "dumping": "Datenbank wird exportiert",
+        "uploading": "Wird hochgeladen"
+      },
+      "trigger": {
+        "manual": "Manuell",
+        "scheduled": "Geplant"
+      },
+      "neverExpire": "Nie",
+      "empty": "Keine Backup-Datensätze",
+      "actions": {
+        "download": "Herunterladen",
+        "restore": "Wiederherstellen",
+        "restoreConfirm": "Möchten Sie wirklich aus diesem Backup wiederherstellen? Dies überschreibt die aktuelle Datenbank!",
+        "restorePasswordPrompt": "Bitte geben Sie Ihr Admin-Passwort ein, um die Wiederherstellung zu bestätigen",
+        "restoreSuccess": "Datenbank erfolgreich wiederhergestellt",
+        "deleteConfirm": "Möchten Sie dieses Backup wirklich löschen?",
+        "deleted": "Backup gelöscht"
+      },
+      "r2Guide": {
+        "title": "Cloudflare R2 Einrichtungsanleitung",
+        "intro": "Cloudflare R2 bietet S3-kompatiblen Objektspeicher mit einem kostenlosen Kontingent von 10 GB Speicher + 1 Mio. Klasse-A-Anfragen/Monat, ideal für Datenbank-Backups.",
+        "step1": {
+          "title": "R2-Bucket erstellen",
+          "line1": "Melden Sie sich im Cloudflare-Dashboard (dash.cloudflare.com) an und wählen Sie in der Seitenleiste 'R2 Object Storage'",
+          "line2": "Klicken Sie auf 'Create bucket', geben Sie einen Namen ein (z. B. sub2api-backups) und wählen Sie eine Region",
+          "line3": "Klicken Sie auf Erstellen, um abzuschließen"
+        },
+        "step2": {
+          "title": "API-Token erstellen",
+          "line1": "Klicken Sie auf der R2-Seite oben rechts auf 'Manage R2 API Tokens'",
+          "line2": "Klicken Sie auf 'Create API token' und setzen Sie die Berechtigung auf 'Object Read & Write'",
+          "line3": "Empfohlen: auf einen bestimmten Bucket beschränken für bessere Sicherheit",
+          "line4": "Nach der Erstellung sehen Sie die Access Key ID und den Secret Access Key",
+          "warning": "Der Secret Access Key wird nur einmal angezeigt – sofort kopieren und speichern!"
+        },
+        "step3": {
+          "title": "S3-Endpunkt ermitteln",
+          "desc": "Finden Sie Ihre Account-ID auf der R2-Übersichtsseite (in der URL oder im rechten Bereich). Das Endpunktformat ist:",
+          "accountId": "your_account_id"
+        },
+        "step4": {
+          "title": "Konfiguration ausfüllen",
+          "checkEnabled": "Aktiviert",
+          "bucketValue": "Ihr Bucket-Name",
+          "fromStep2": "Wert aus Schritt 2",
+          "unchecked": "Deaktiviert"
+        },
+        "freeTier": "R2 kostenloses Kontingent: 10 GB Speicher + 1 Mio. Klasse-A- + 10 Mio. Klasse-B-Anfragen pro Monat – mehr als genug für Datenbank-Backups."
+      }
+    },
     "accounts": {
       "openaiReferral": {
         "available": "Verbleibende Einladungen",
@@ -1807,5 +1828,110 @@ export default {
         "revoked": "widerrufen"
       }
     }
-  }
-}
+  },
+  "subscriptionProgress": {
+    "title": "Meine Abonnements",
+    "viewDetails": "Details zum Abonnement ansehen",
+    "activeCount": "{count} aktive(s) Abonnement(e)",
+    "daily": "Täglich",
+    "weekly": "wöchentlich",
+    "monthly": "Monatlich",
+    "daysRemaining": "{days} Tage links",
+    "expired": "Abgelaufen",
+    "expiresToday": "Läuft heute ab",
+    "expiresTomorrow": "Verfällt morgen",
+    "viewAll": "Alle Abonnements ansehen",
+    "noSubscriptions": "Keine aktiven Abonnements",
+    "unlimited": "Unbegrenzt"
+  },
+  "version": {
+    "currentVersion": "Aktuelle Fassung",
+    "latestVersion": "Letzte Fassung",
+    "upToDate": "Sie verwenden die neueste Version.",
+    "updateAvailable": "Eine neue Version ist verfügbar!",
+    "releaseNotes": "Release Notes",
+    "noReleaseNotes": "Keine Release Notes",
+    "viewUpdate": "View Update",
+    "viewRelease": "View Release",
+    "viewChangelog": "Ansicht Changelog",
+    "refresh": "Erfrischend",
+    "sourceMode": "Source Build",
+    "sourceModeHint": "Source Build, verwenden Sie git pull zum Update",
+    "updateNow": "Update jetzt",
+    "updating": "Aktualisierung...",
+    "updateComplete": "Update abgeschlossen",
+    "updateFailed": "Update fehlgeschlagen",
+    "restartRequired": "Bitte starten Sie den Dienst neu, um das Update anzuwenden",
+    "restartNow": "Jetzt neu starten",
+    "restarting": "Neustart...",
+    "retry": "Versuch"
+  },
+  "purchase": {
+    "title": "Aufladen/Abonnement",
+    "description": "Recharge Balance oder Kaufabonnement über die eingebettete Seite",
+    "openInNewTab": "Öffnen im neuen Tab",
+    "notEnabledTitle": "Feature nicht aktiviert",
+    "notEnabledDesc": "Der Administrator hat den Recharge/Abonnement-Eintrag nicht aktiviert. Bitte kontaktieren Sie den Admin.",
+    "notConfiguredTitle": "Aufladen / Abonnement-URL nicht konfiguriert",
+    "notConfiguredDesc": "Der Administrator hat den Eintrag aktiviert, aber keine Auflade-/Abonnement-URL konfiguriert. Bitte kontaktieren Sie den Admin."
+  },
+  "customPage": {
+    "title": "Benutzerdefinierte Seite",
+    "tableOfContents": "Inhaltsverzeichnis",
+    "copy": "Kopieren",
+    "copied": "Kopiert",
+    "copyFailed": "Kopieren fehlgeschlagen",
+    "openInNewTab": "Öffnen im neuen Tab",
+    "notFoundTitle": "Seite nicht gefunden",
+    "notFoundDesc": "Diese benutzerdefinierte Seite existiert nicht oder wurde entfernt.",
+    "notConfiguredTitle": "Seiten-URL nicht konfiguriert",
+    "notConfiguredDesc": "Die URL für diese benutzerdefinierte Seite wurde nicht richtig konfiguriert."
+  },
+  "announcements": {
+    "title": "Ankündigungen",
+    "description": "Systemankündigungen anzeigen",
+    "unreadOnly": "Nur ungelesen anzeigen",
+    "markRead": "Kennzeichen gelesen",
+    "markAllRead": "Markieren Sie alles als gelesen",
+    "viewAll": "Alle Ankündigungen ansehen",
+    "markedAsRead": "Als gelesen gekennzeichnet",
+    "allMarkedAsRead": "Alle Ankündigungen als gelesen markiert",
+    "newCount": "{count} neue Ankündigung | {count} neue Ankündigungen",
+    "readAt": "Lesen Sie",
+    "read": "Lesen",
+    "unread": "ungelesen",
+    "startsAt": "Beginnt bei",
+    "endsAt": "Enden am",
+    "empty": "Keine Ankündigungen",
+    "emptyUnread": "Keine ungelesenen Ankündigungen",
+    "total": "Ankündigungen",
+    "emptyDescription": "Es gibt derzeit keine Systemankündigungen",
+    "readStatus": "Sie haben diese Ankündigung gelesen",
+    "markReadHint": "Klicken Sie auf \"Als gelesen markieren\", um diese Ankündigung zu markieren"
+  },
+  "userSubscriptions": {
+    "title": "Meine Abonnements",
+    "description": "Sehen Sie sich Ihre Abonnementpläne und Nutzung an",
+    "noActiveSubscriptions": "Keine aktiven Abonnements",
+    "noActiveSubscriptionsDesc": "Sie haben keine aktiven Abonnements. Kontaktieren Sie den Administrator, um einen zu erhalten.",
+    "failedToLoad": "Nicht zum Laden von Abonnements",
+    "status": {
+      "active": "Aktiv",
+      "expired": "Abgelaufen",
+      "revoked": "widerrufen"
+    },
+    "usage": "Verwendung",
+    "expires": "Abläuft",
+    "noExpiration": "Kein Ablauf",
+    "unlimited": "Unbegrenzt",
+    "unlimitedDesc": "Keine Nutzungsbeschränkungen für dieses Abonnement",
+    "daily": "Täglich",
+    "weekly": "wöchentlich",
+    "monthly": "Monatlich",
+    "daysRemaining": "{days} verbleibende Tage",
+    "expiresOn": "Läuft auf {date} ab",
+    "resetIn": "Resets in {time}",
+    "quotaEndsIn": "Kontingent endet in {time}",
+    "windowNotActive": "Warten auf die erste Verwendung",
+    "usageOf": "{used} von {limit}"
+  },}
