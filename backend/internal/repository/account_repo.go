@@ -2406,6 +2406,30 @@ func stripCodexFingerprintSeedFromExtraUpdate(updates map[string]any) map[string
 	return updates
 }
 
+// stripCodexFingerprintSeedFromBulkExtra returns a copy of extra without the
+// caller-supplied seed key. Bulk updates share the same ensure fragment as
+// UpdateExtra, so a hand-written seed merged before it would be preserved by
+// the COALESCE branch and bypass the system-managed seed. The caller's map is
+// deliberately left untouched: an in-place delete would be a surprising side
+// effect on request-owned data.
+func stripCodexFingerprintSeedFromBulkExtra(extra map[string]any) map[string]any {
+	if extra == nil {
+		return nil
+	}
+	if _, ok := extra["codex_fingerprint_seed"]; !ok {
+		return extra
+	}
+	stripped := maps.Clone(extra)
+	if stripped == nil {
+		stripped = make(map[string]any, len(extra))
+		for key, value := range extra {
+			stripped[key] = value
+		}
+	}
+	delete(stripped, "codex_fingerprint_seed")
+	return stripped
+}
+
 // ensureCodexFingerprintSeedSQL returns a SQL fragment that ensures the seed exists,
 // generating a new UUID if needed. Used in UPDATE statements with JSONB merge.
 func ensureCodexFingerprintSeedSQL() string {
@@ -2515,7 +2539,9 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 	// "multiple assignments to same column"。调用方 extra 与指纹种子
 	// 同时存在时合并成一个 JSONB 表达式，先合并调用方 extra，再确保种子存在。
 	extraExpr := ""
-	if extra := mergeManagedCatalogExtra(updates.Extra, nil); len(extra) > 0 {
+	// 防御性剥离：批量路径与 UpdateExtra 一样不允许调用方手写种子，
+	// 否则合并 SQL 会先写入该值，ensure 的 COALESCE 随后保留它。
+	if extra := mergeManagedCatalogExtra(stripCodexFingerprintSeedFromBulkExtra(updates.Extra), nil); len(extra) > 0 {
 		payload, err := json.Marshal(extra)
 		if err != nil {
 			return "", nil, false, err
