@@ -377,13 +377,16 @@ type configuredCodexModelDescriptor struct {
 	AutoReviewModelOverride           any                             `json:"auto_review_model_override"`
 	ModelSpecialty                    any                             `json:"model_specialty"`
 	ToolMode                          any                             `json:"tool_mode"`
+	MultiAgentReasoningEffort         *string                         `json:"multi_agent_reasoning_effort,omitempty"`
 	MultiAgentVersion                 any                             `json:"multi_agent_version"`
 }
 
 type codexModelMetadataOverride struct {
 	UpstreamModelMetadata
-	reasoningConflict       bool
-	inputModalitiesConflict bool
+	reasoningConflict         bool
+	inputModalitiesConflict   bool
+	multiAgentEffortConflict  bool
+	multiAgentVersionConflict bool
 }
 
 func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescriptor {
@@ -480,6 +483,11 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 				descriptor.MaxContextWindow = configuredCodexGPT56MaxContext
 			}
 			if isOpenAIGPT6AstraModel(modelID) {
+				// Codex resolves the Ultra workflow to this effort before inference.
+				// openai/codex a9896da3: codex-rs/models-manager/models.json.
+				multiAgentEffort := "xhigh"
+				descriptor.MultiAgentReasoningEffort = &multiAgentEffort
+				descriptor.MultiAgentVersion = "v2"
 				descriptor.ContextWindow = configuredCodexGPT6AstraContext
 				descriptor.MaxContextWindow = configuredCodexGPT6AstraContext
 			}
@@ -607,7 +615,7 @@ func configuredCodexGPTReasoningLevels(modelID string) []configuredCodexReasonin
 			Description: "Maximum reasoning depth for complex tasks",
 		})
 	}
-	if openai.IsGPT61SolModelSpelling(modelID) || normalized == "gpt-5.6-sol" || normalized == "gpt-5.6-terra" {
+	if isOpenAIGPT6AstraModel(modelID) || openai.IsGPT61SolModelSpelling(modelID) || normalized == "gpt-5.6-sol" || normalized == "gpt-5.6-terra" {
 		levels = append(levels, configuredCodexReasoningLevel{
 			Effort:      "ultra",
 			Description: "Maximum reasoning with automatic task delegation",
@@ -934,12 +942,14 @@ func buildCodexModelsManifest(
 		seen[modelID] = struct{}{}
 		descriptor := newConfiguredCodexModelDescriptor(metadataModelID)
 		descriptor.Slug = modelID
-		if imageInputModels[modelID] {
-			descriptor.InputModalities = []string{"text", "image"}
-		}
 		descriptor.SupportsSearchTool = searchToolModels[modelID]
 		if metadata, ok := modelMetadata[modelID]; ok {
 			applyUpstreamModelMetadataToCodexDescriptor(&descriptor, metadata)
+		}
+		if imageInputModels[modelID] {
+			// Apply the capability-derived modality after upstream metadata so
+			// a stale official Astra snapshot cannot downgrade the catalog.
+			descriptor.InputModalities = []string{"text", "image"}
 		}
 		if metadataModelID != modelID {
 			descriptor.DisplayName = modelID
@@ -1239,6 +1249,13 @@ func accountCodexModelSupportsImageInput(account *Account, upstreamModel string)
 	case PlatformOpenAI, PlatformDeepSeek:
 		if metadata, ok := account.GetUpstreamModelMetadata(upstreamModel); ok {
 			if modalities := normalizeCodexInputModalities(metadata.InputModalities); len(modalities) > 0 {
+				// Official GPT-6 Astra metadata briefly shipped with a stale
+				// text-only modality list. Keep explicit provider metadata
+				// authoritative for compatible hosts, but repair that stale
+				// official snapshot at the capability boundary.
+				if isOpenAIGPT6AstraModel(upstreamModel) && isOfficialOpenAICodexAccount(account) {
+					return true
+				}
 				return stringSliceContains(modalities, "image")
 			}
 		}
@@ -1265,6 +1282,16 @@ func accountCodexModelSupportsImageInput(account *Account, upstreamModel string)
 	default:
 		return false
 	}
+}
+
+func isOfficialOpenAICodexAccount(account *Account) bool {
+	if account == nil || account.Platform != PlatformOpenAI {
+		return false
+	}
+	if account.IsOpenAIOAuth() {
+		return true
+	}
+	return account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(account.GetOpenAIBaseURL())
 }
 
 func isGrokCodexImageInputModel(model string) bool {
@@ -2122,18 +2149,31 @@ func convertOpenAIModelListToCodexManifestForAccount(body []byte, account *Accou
 		return body
 	}
 	var entries []struct {
-		ID string `json:"id"`
+		ID                        string          `json:"id"`
+		MultiAgentReasoningEffort json.RawMessage `json:"multi_agent_reasoning_effort"`
+		MultiAgentVersion         json.RawMessage `json:"multi_agent_version"`
 	}
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return body
 	}
 	modelIDs := make([]string, 0, len(entries))
+	workflowFields := make(map[string]map[string]json.RawMessage)
 	for _, entry := range entries {
 		id := strings.TrimSpace(entry.ID)
 		if id == "" {
 			continue
 		}
 		modelIDs = append(modelIDs, id)
+		fields := make(map[string]json.RawMessage, 2)
+		if raw := bytes.TrimSpace(entry.MultiAgentReasoningEffort); len(raw) > 0 {
+			fields["multi_agent_reasoning_effort"] = append(json.RawMessage(nil), raw...)
+		}
+		if raw := bytes.TrimSpace(entry.MultiAgentVersion); len(raw) > 0 {
+			fields["multi_agent_version"] = append(json.RawMessage(nil), raw...)
+		}
+		if len(fields) > 0 {
+			workflowFields[id] = fields
+		}
 	}
 	if len(modelIDs) == 0 {
 		return body
@@ -2148,7 +2188,61 @@ func convertOpenAIModelListToCodexManifestForAccount(body []byte, account *Accou
 	if err != nil {
 		return body
 	}
-	return converted
+	if len(workflowFields) == 0 {
+		return converted
+	}
+	return mergeCodexWorkflowFieldsIntoManifest(converted, workflowFields)
+}
+
+// mergeCodexWorkflowFieldsIntoManifest copies provider-declared Ultra workflow
+// fields from a /models list onto the generated descriptors, preserving an
+// explicit null instead of letting the descriptor default fill it in.
+func mergeCodexWorkflowFieldsIntoManifest(body []byte, workflowFields map[string]map[string]json.RawMessage) []byte {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return body
+	}
+	var models []json.RawMessage
+	if err := json.Unmarshal(envelope["models"], &models); err != nil {
+		return body
+	}
+	changed := false
+	for i, rawModel := range models {
+		var model map[string]json.RawMessage
+		if err := json.Unmarshal(rawModel, &model); err != nil || model == nil {
+			continue
+		}
+		var slug string
+		if err := json.Unmarshal(model["slug"], &slug); err != nil {
+			continue
+		}
+		fields, ok := workflowFields[strings.TrimSpace(slug)]
+		if !ok {
+			continue
+		}
+		for field, value := range fields {
+			model[field] = value
+		}
+		encoded, err := json.Marshal(model)
+		if err != nil {
+			continue
+		}
+		models[i] = encoded
+		changed = true
+	}
+	if !changed {
+		return body
+	}
+	encodedModels, err := json.Marshal(models)
+	if err != nil {
+		return body
+	}
+	envelope["models"] = encodedModels
+	merged, err := json.Marshal(envelope)
+	if err != nil {
+		return body
+	}
+	return merged
 }
 
 // completeAPIKeyCodexModelsManifestMetadata fills fields omitted by standard
@@ -2267,6 +2361,25 @@ func applySyncedAPIKeyCodexModelMetadata(body []byte, account *Account, overwrit
 				continue
 			}
 			model[field] = value
+			modelChanged = true
+		}
+		// Ultra workflow declarations are raw JSON so an explicit null survives.
+		for field, raw := range map[string]json.RawMessage{
+			"multi_agent_reasoning_effort": metadata.MultiAgentReasoningEffort,
+			"multi_agent_version":          metadata.MultiAgentVersion,
+		} {
+			raw = bytes.TrimSpace(raw)
+			if len(raw) == 0 {
+				continue
+			}
+			current := bytes.TrimSpace(model[field])
+			if !overwriteLocalDefaults && len(current) > 0 && !bytes.Equal(current, []byte("null")) {
+				continue
+			}
+			if bytes.Equal(current, raw) {
+				continue
+			}
+			model[field] = append(json.RawMessage(nil), raw...)
 			modelChanged = true
 		}
 		if !modelChanged {
@@ -2409,10 +2522,18 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll bool, ac
 	return completed, nil
 }
 
+// codexWorkflowMetadataFields are provider-owned Codex workflow declarations.
+// An explicit upstream value (including null) always wins over descriptor
+// defaults so an account-scoped Ultra override is never rewritten by sync.
+var codexWorkflowMetadataFields = []string{"multi_agent_reasoning_effort", "multi_agent_version"}
+
 func mergeMissingCodexModelFields(current, defaults map[string]json.RawMessage) (bool, error) {
 	changed := false
 	for key, defaultValue := range defaults {
 		currentValue, exists := current[key]
+		if exists && stringSliceContains(codexWorkflowMetadataFields, key) {
+			continue
+		}
 		if !exists || (bytes.Equal(bytes.TrimSpace(currentValue), []byte("null")) &&
 			!bytes.Equal(bytes.TrimSpace(defaultValue), []byte("null"))) {
 			current[key] = defaultValue
