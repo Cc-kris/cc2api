@@ -2485,12 +2485,16 @@ func TestFetchCodexModelsManifestAPIKeyConcurrentRequestsShareRefresh(t *testing
 	s := newCodexModelsAPIKeyTestService(upstream)
 	account := newCodexModelsAPIKeyTestAccount("https://upstream.example")
 	begin := make(chan struct{})
-	errs := make(chan error, callers)
+	type callerResult struct {
+		manifest *CodexModelsManifest
+		err      error
+	}
+	results := make(chan callerResult, callers)
 	for i := 0; i < callers; i++ {
 		go func() {
 			<-begin
-			_, err := s.FetchCodexModelsManifest(context.Background(), account, "0.144.0", "")
-			errs <- err
+			manifest, err := s.FetchCodexModelsManifest(context.Background(), account, "0.144.0", "")
+			results <- callerResult{manifest: manifest, err: err}
 		}()
 	}
 	close(begin)
@@ -2505,9 +2509,21 @@ func TestFetchCodexModelsManifestAPIKeyConcurrentRequestsShareRefresh(t *testing
 	}
 	close(release)
 	for i := 0; i < callers; i++ {
-		if err := <-errs; err != nil {
-			t.Errorf("caller %d returned error: %v", i, err)
+		select {
+		case result := <-results:
+			if result.err != nil {
+				t.Errorf("caller returned error: %v", result.err)
+				continue
+			}
+			if string(result.manifest.Body) != `{"models":[]}` {
+				t.Errorf("caller body: got %q, want shared refresh body", result.manifest.Body)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("caller did not receive shared refresh result")
 		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("total upstream calls after shared refresh: got %d, want 1", got)
 	}
 }
 
