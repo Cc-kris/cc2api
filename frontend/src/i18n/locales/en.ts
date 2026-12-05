@@ -1049,6 +1049,7 @@ export default {
     ws: 'WS',
     stream: 'Stream',
     sync: 'Sync',
+    cyberBlocked: 'Cyber blocked',
     nativeCompactionV2: 'Compaction',
     compactionFilter: 'Request Kind',
     allCompactionTypes: 'All Requests',

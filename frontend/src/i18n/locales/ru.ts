@@ -780,6 +780,7 @@ export default {
     "ws": "WS",
     "stream": "поток",
     "sync": "синхронизация",
+    "cyberBlocked": "Заблокировано cyber",
     "nativeCompactionV2": "Компакция",
     "compactionFilter": "Тип запроса",
     "allCompactionTypes": "Все запросы",

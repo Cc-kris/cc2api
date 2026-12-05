@@ -780,6 +780,7 @@ export default {
     "ws": "WS",
     "stream": "Flux",
     "sync": "Synchronisation",
+    "cyberBlocked": "Bloqué par cyber",
     "nativeCompactionV2": "Compaction",
     "compactionFilter": "Type de requête",
     "allCompactionTypes": "Toutes les requêtes",

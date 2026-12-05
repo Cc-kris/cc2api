@@ -780,6 +780,7 @@ export default {
     "ws": "WS",
     "stream": "Strom",
     "sync": "Sync",
+    "cyberBlocked": "Cyber blockiert",
     "nativeCompactionV2": "Kompaktierung",
     "compactionFilter": "Anfragetyp",
     "allCompactionTypes": "Alle Anfragen",
