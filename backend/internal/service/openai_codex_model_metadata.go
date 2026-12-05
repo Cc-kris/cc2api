@@ -1,6 +1,10 @@
 package service
 
-import "strings"
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+)
 
 func groupCodexModelMetadata(
 	platform string,
@@ -48,6 +52,7 @@ func groupCodexModelMetadata(
 	explicitTargetsConflict := explicitClaims && codexExplicitModelTargetsConflictForPlatform(accounts, platform, modelID)
 	publicAlias := upstreamModel != modelID
 	candidates := make([]UpstreamModelMetadata, 0)
+	missingMetadata := false
 	for i := range accounts {
 		account := &accounts[i]
 		if account.Platform != platform {
@@ -76,7 +81,10 @@ func groupCodexModelMetadata(
 					inputModalitiesConflict: true,
 				}, true
 			}
-			return codexModelMetadataOverride{}, false
+			// A peer without a synced catalog must not inherit the other
+			// account's declarations; keep its empty candidate so the
+			// intersection can suppress declared-but-unshared fields.
+			missingMetadata = true
 		}
 		candidates = append(candidates, metadata)
 	}
@@ -84,6 +92,12 @@ func groupCodexModelMetadata(
 		return codexModelMetadataOverride{}, false
 	}
 	metadata := intersectUpstreamModelMetadata(modelID, candidates)
+	if missingMetadata {
+		metadata = codexModelMetadataOverride{
+			multiAgentEffortConflict:  metadata.multiAgentEffortConflict,
+			multiAgentVersionConflict: metadata.multiAgentVersionConflict,
+		}
+	}
 	if publicAlias {
 		metadata.DisplayName = modelID
 		metadata.Description = configuredCodexCustomDescription
@@ -208,7 +222,44 @@ func intersectUpstreamModelMetadata(modelID string, candidates []UpstreamModelMe
 	if !contextKnown {
 		result.ContextWindow = 0
 	}
+
+	result.MultiAgentReasoningEffort, result.multiAgentEffortConflict = intersectCodexWorkflowField(candidates, func(candidate *UpstreamModelMetadata) json.RawMessage {
+		return candidate.MultiAgentReasoningEffort
+	})
+	result.MultiAgentVersion, result.multiAgentVersionConflict = intersectCodexWorkflowField(candidates, func(candidate *UpstreamModelMetadata) json.RawMessage {
+		return candidate.MultiAgentVersion
+	})
 	return result
+}
+
+// intersectCodexWorkflowField keeps a declaration only when every routed account
+// advertises the same non-empty raw value. A field declared by some peers but
+// not all is reported as a conflict so the descriptor drops its default instead
+// of advertising one account's Ultra override for the whole group. An explicit
+// null counts as a declaration and is preserved when shared.
+func intersectCodexWorkflowField(
+	candidates []UpstreamModelMetadata,
+	selectRaw func(*UpstreamModelMetadata) json.RawMessage,
+) (json.RawMessage, bool) {
+	first := bytes.TrimSpace(selectRaw(&candidates[0]))
+	declared := len(first) > 0
+	shared := declared
+	for i := 1; i < len(candidates); i++ {
+		value := bytes.TrimSpace(selectRaw(&candidates[i]))
+		if len(value) > 0 {
+			declared = true
+		}
+		if !bytes.Equal(first, value) {
+			shared = false
+		}
+	}
+	if shared && declared {
+		return append(json.RawMessage(nil), first...), false
+	}
+	if declared {
+		return nil, true
+	}
+	return nil, false
 }
 
 func applyUpstreamModelMetadataToCodexDescriptor(
@@ -263,6 +314,43 @@ func applyUpstreamModelMetadataToCodexDescriptor(
 		descriptor.ContextWindow = metadata.ContextWindow
 		descriptor.MaxContextWindow = metadata.ContextWindow
 	}
+	applyCodexWorkflowMetadataToDescriptor(descriptor, metadata)
+}
+
+// applyCodexWorkflowMetadataToDescriptor projects shared Ultra declarations onto
+// the descriptor. Conflicts drop the configured default; an explicit null is a
+// provider decision and clears the value the same way.
+func applyCodexWorkflowMetadataToDescriptor(
+	descriptor *configuredCodexModelDescriptor,
+	metadata codexModelMetadataOverride,
+) {
+	effortRaw := bytes.TrimSpace(metadata.MultiAgentReasoningEffort)
+	switch {
+	case metadata.multiAgentEffortConflict:
+		descriptor.MultiAgentReasoningEffort = nil
+	case len(effortRaw) == 0:
+		// Absent declaration: keep the configured default.
+	case bytes.Equal(effortRaw, []byte("null")):
+		descriptor.MultiAgentReasoningEffort = nil
+	default:
+		var effort string
+		if err := json.Unmarshal(effortRaw, &effort); err == nil && strings.TrimSpace(effort) != "" {
+			descriptor.MultiAgentReasoningEffort = &effort
+		}
+	}
+
+	versionRaw := bytes.TrimSpace(metadata.MultiAgentVersion)
+	switch {
+	case metadata.multiAgentVersionConflict:
+		descriptor.MultiAgentVersion = nil
+	case len(versionRaw) == 0:
+		// Absent declaration: keep the configured default.
+	default:
+		var version any
+		if err := json.Unmarshal(versionRaw, &version); err == nil {
+			descriptor.MultiAgentVersion = version
+		}
+	}
 }
 
 func configuredCodexReasoningLevelDescription(level string) string {
@@ -281,6 +369,8 @@ func configuredCodexReasoningLevelDescription(level string) string {
 		return "Extra-high reasoning depth for difficult tasks"
 	case "max":
 		return "Maximum reasoning depth for complex tasks"
+	case "ultra":
+		return "Maximum reasoning with automatic task delegation"
 	default:
 		return "Reasoning effort supported by the upstream model"
 	}

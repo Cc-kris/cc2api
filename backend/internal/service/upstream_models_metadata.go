@@ -22,6 +22,10 @@ type UpstreamModelMetadata struct {
 	InputModalities          []string `json:"input_modalities,omitempty"`
 	ContextWindow            int64    `json:"context_window,omitempty"`
 	MaxOutputTokens          int64    `json:"max_output_tokens,omitempty"`
+	// Codex Ultra workflow declarations. Raw JSON keeps the distinction between
+	// an absent field, an explicit null and a provider value.
+	MultiAgentReasoningEffort json.RawMessage `json:"multi_agent_reasoning_effort,omitempty"`
+	MultiAgentVersion         json.RawMessage `json:"multi_agent_version,omitempty"`
 }
 
 // UpstreamModelMetadataSnapshot is the persisted per-account capability catalog.

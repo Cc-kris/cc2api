@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -683,6 +684,9 @@ type upstreamModelCapabilityEntry struct {
 	ContextWindow            int64             `json:"context_window"`
 	MaxContextWindow         int64             `json:"max_context_window"`
 	MaxOutputTokens          int64             `json:"max_output_tokens"`
+	// Codex Ultra workflow declarations; raw JSON distinguishes null from absent.
+	MultiAgentReasoningEffort json.RawMessage `json:"multi_agent_reasoning_effort"`
+	MultiAgentVersion         json.RawMessage `json:"multi_agent_version"`
 }
 
 // extractUpstreamModelMetadata recovers the capability fields a listing response
@@ -764,7 +768,20 @@ func upstreamMetadataFromCapabilityEntry(modelID string, entry upstreamModelCapa
 		InputModalities:          normalizeCodexInputModalities(entry.InputModalities),
 		ContextWindow:            contextWindow,
 		MaxOutputTokens:          entry.MaxOutputTokens,
+
+		MultiAgentReasoningEffort: trimCodexWorkflowRaw(entry.MultiAgentReasoningEffort),
+		MultiAgentVersion:         trimCodexWorkflowRaw(entry.MultiAgentVersion),
 	}
+}
+
+// trimCodexWorkflowRaw keeps a provider-declared Codex workflow value (including
+// an explicit null) while collapsing an absent field to nil.
+func trimCodexWorkflowRaw(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), trimmed...)
 }
 
 func reasoningLevelsFromRawEntries(entries []json.RawMessage) []string {
@@ -792,7 +809,9 @@ func upstreamModelMetadataIsUseful(metadata UpstreamModelMetadata) bool {
 		len(metadata.SupportedReasoningLevels) > 0 ||
 		len(metadata.InputModalities) > 0 ||
 		metadata.ContextWindow > 0 ||
-		metadata.MaxOutputTokens > 0
+		metadata.MaxOutputTokens > 0 ||
+		len(metadata.MultiAgentReasoningEffort) > 0 ||
+		len(metadata.MultiAgentVersion) > 0
 }
 
 func extractUpstreamModelIDsWithSelector(body []byte, selectID func(upstreamModelEntry) string) ([]string, error) {
@@ -852,6 +871,10 @@ func grokUpstreamModelEntryID(entry upstreamModelEntry) string {
 
 func upstreamModelEntryID(entry upstreamModelEntry) string {
 	modelID := strings.TrimSpace(entry.ID)
+	if modelID == "" {
+		// Codex model manifests identify entries by slug rather than id.
+		modelID = strings.TrimSpace(entry.Slug)
+	}
 	if modelID == "" {
 		modelID = strings.TrimSpace(entry.Name)
 	}
