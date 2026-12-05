@@ -1317,6 +1317,135 @@ export default {
     "apply": "Appliquer",
     "selectDateRange": "Sélectionner la plage de dates"
   },
+  "admin": {
+    "backup": {
+      "title": "Sauvegarde de la base de données",
+      "description": "Sauvegarde complète de la base de données vers un stockage compatible S3 avec sauvegarde planifiée et restauration",
+      "s3": {
+        "title": "Configuration du stockage S3",
+        "description": "Configurer un stockage compatible S3 (prend en charge Cloudflare R2)",
+        "descriptionPrefix": "Configurer un stockage compatible S3 (prend en charge",
+        "descriptionSuffix": ")",
+        "enabled": "Activer le stockage S3",
+        "endpoint": "Point de terminaison",
+        "region": "Région",
+        "bucket": "Bucket",
+        "prefix": "Préfixe de clé",
+        "accessKeyId": "Access Key ID",
+        "secretAccessKey": "Secret Access Key",
+        "secretConfigured": "Déjà configuré, laisser vide pour conserver",
+        "forcePathStyle": "Forcer le style de chemin",
+        "testConnection": "Tester la connexion",
+        "testSuccess": "Test de connexion S3 réussi",
+        "testFailed": "Échec du test de connexion S3",
+        "saved": "Configuration S3 enregistrée"
+      },
+      "imageStorage": {
+        "title": "Stockage d'objets d'images asynchrone",
+        "description": "Active les points de terminaison d'images asynchrones et décharge les images générées vers un stockage d'objets, en ne conservant que de courts liens dans Redis. Partage le client S3 avec les sauvegardes et prend effet à l'enregistrement — aucun redémarrage nécessaire.",
+        "enabled": "Activer les tâches d'images asynchrones",
+        "reuseBackupS3": "Réutiliser la configuration S3 de sauvegarde ci-dessus (seuls le bucket/le préfixe diffèrent)",
+        "bucket": "Bucket",
+        "bucketInherited": "Laisser vide pour utiliser le bucket de sauvegarde",
+        "prefix": "Préfixe de clé",
+        "publicBaseUrl": "URL de base publique",
+        "publicBaseUrlPlaceholder": "Laisser vide pour renvoyer des liens présignés",
+        "presignExpiryHours": "Durée de vie des liens présignés (heures)",
+        "saved": "Stockage d'objets d'images asynchrone enregistré"
+      },
+      "schedule": {
+        "title": "Sauvegarde planifiée",
+        "description": "Configurer des sauvegardes automatiques planifiées",
+        "enabled": "Activer la sauvegarde planifiée",
+        "cronExpr": "Expression Cron",
+        "cronHint": "p. ex. '0 2 * * *' signifie chaque jour à 2h00",
+        "retainDays": "Jours d'expiration des sauvegardes",
+        "retainDaysHint": "Les fichiers de sauvegarde sont supprimés automatiquement après ce nombre de jours, 0 = jamais expirer",
+        "retainCount": "Nombre maximum à conserver",
+        "retainCountHint": "Nombre maximum de sauvegardes à conserver, 0 = illimité",
+        "saved": "Configuration de la planification enregistrée"
+      },
+      "operations": {
+        "title": "Enregistrements de sauvegarde",
+        "description": "Créer des sauvegardes manuelles et gérer les enregistrements existants",
+        "createBackup": "Créer une sauvegarde",
+        "backing": "Sauvegarde en cours...",
+        "backupCreated": "Sauvegarde créée avec succès",
+        "expireDays": "Jours d'expiration",
+        "alreadyInProgress": "Une sauvegarde est déjà en cours",
+        "backupRunning": "Sauvegarde en cours...",
+        "backupFailed": "Échec de la sauvegarde",
+        "restoreRunning": "Restauration en cours...",
+        "restoreFailed": "Échec de la restauration"
+      },
+      "columns": {
+        "status": "Statut",
+        "fileName": "Nom du fichier",
+        "size": "Taille",
+        "expiresAt": "Expire le",
+        "triggeredBy": "Déclenché par",
+        "startedAt": "Commencé le",
+        "actions": "Actions"
+      },
+      "status": {
+        "pending": "En attente",
+        "running": "En cours",
+        "completed": "Terminé",
+        "failed": "Échoué"
+      },
+      "progress": {
+        "pending": "Préparation",
+        "dumping": "Export de la base de données",
+        "uploading": "Téléversement"
+      },
+      "trigger": {
+        "manual": "Manuelle",
+        "scheduled": "Planifiée"
+      },
+      "neverExpire": "Jamais",
+      "empty": "Aucun enregistrement de sauvegarde",
+      "actions": {
+        "download": "Télécharger",
+        "restore": "Restaurer",
+        "restoreConfirm": "Voulez-vous vraiment restaurer à partir de cette sauvegarde ? Cela écrasera la base de données actuelle !",
+        "restorePasswordPrompt": "Veuillez saisir votre mot de passe administrateur pour confirmer la restauration",
+        "restoreSuccess": "Base de données restaurée avec succès",
+        "deleteConfirm": "Voulez-vous vraiment supprimer cette sauvegarde ?",
+        "deleted": "Sauvegarde supprimée"
+      },
+      "r2Guide": {
+        "title": "Guide de configuration de Cloudflare R2",
+        "intro": "Cloudflare R2 fournit un stockage d'objets compatible S3 avec un palier gratuit de 10 Go de stockage + 1 M de requêtes de classe A/mois, idéal pour les sauvegardes de base de données.",
+        "step1": {
+          "title": "Créer un bucket R2",
+          "line1": "Connectez-vous au tableau de bord Cloudflare (dash.cloudflare.com), sélectionnez 'R2 Object Storage' dans la barre latérale",
+          "line2": "Cliquez sur 'Create bucket', saisissez un nom (p. ex. sub2api-backups), choisissez une région",
+          "line3": "Cliquez sur créer pour terminer"
+        },
+        "step2": {
+          "title": "Créer un jeton d'API",
+          "line1": "Sur la page R2, cliquez sur 'Manage R2 API Tokens' en haut à droite",
+          "line2": "Cliquez sur 'Create API token', définissez la permission sur 'Object Read & Write'",
+          "line3": "Recommandé : restreindre à un bucket spécifique pour une meilleure sécurité",
+          "line4": "Après la création, vous verrez l'Access Key ID et la Secret Access Key",
+          "warning": "La Secret Access Key n'est affichée qu'une seule fois — copiez-la et conservez-la immédiatement !"
+        },
+        "step3": {
+          "title": "Obtenir le point de terminaison S3",
+          "desc": "Trouvez votre Account ID sur la page d'aperçu R2 (dans l'URL ou le panneau de droite). Le format du point de terminaison est :",
+          "accountId": "your_account_id"
+        },
+        "step4": {
+          "title": "Remplir la configuration",
+          "checkEnabled": "Coché",
+          "bucketValue": "Le nom de votre bucket",
+          "fromStep2": "Valeur de l'étape 2",
+          "unchecked": "Non coché"
+        },
+        "freeTier": "Palier gratuit R2 : 10 Go de stockage + 1 M de requêtes de classe A + 10 M de requêtes de classe B par mois — largement suffisant pour les sauvegardes de base de données."
+      }
+    }
+  },
   "subscriptionProgress": {
     "title": "Mes abonnements",
     "viewDetails": "Voir les détails de l'abonnement",
