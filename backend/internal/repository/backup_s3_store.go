@@ -85,23 +85,97 @@ func backupPartObjectKey(key string, partNo int) string {
 	return fmt.Sprintf("%s.part-%05d", key, partNo)
 }
 
+// maxBackupPartBytes bounds the amount of memory a single backup part may
+// occupy when its length cannot be determined upfront. It matches the part
+// size used by the backup service (64MB).
+const maxBackupPartBytes = 64 << 20
+
 func (s *S3BackupStore) UploadPart(ctx context.Context, key string, partNo int, body io.Reader, contentType string) (int64, string, error) {
 	if partNo <= 0 {
 		return 0, "", fmt.Errorf("invalid backup part number: %d", partNo)
 	}
+	payload := body
+	length, known := knownBodyLength(body)
+	if !known {
+		// The length is unknown, so the payload has to be materialized before
+		// it can be uploaded with an explicit Content-Length header. The part
+		// size is bounded, so this stays within the memory budget.
+		data, err := io.ReadAll(io.LimitReader(body, maxBackupPartBytes+1))
+		if err != nil {
+			return 0, "", fmt.Errorf("read backup part %d: %w", partNo, err)
+		}
+		if int64(len(data)) > maxBackupPartBytes {
+			return 0, "", fmt.Errorf("backup part %d exceeds %d bytes", partNo, int64(maxBackupPartBytes))
+		}
+		payload = bytes.NewReader(data)
+		length = int64(len(data))
+	}
 	digest := sha256.New()
-	counting := &countingHashReader{reader: body, hash: digest}
+	counting := &countingHashReader{reader: payload, hash: digest}
 	partKey := backupPartObjectKey(key, partNo)
-	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket:      &s.bucket,
 		Key:         &partKey,
 		Body:        counting,
 		ContentType: &contentType,
-	})
+		// S3-compatible endpoints such as Cloudflare R2 reject payloads that
+		// do not carry an explicit Content-Length header (411
+		// MissingContentLength). The AWS SDK only derives the length from
+		// seekable payloads, so state it explicitly.
+		ContentLength: aws.Int64(length),
+	}
+	_, err := s.client.PutObject(ctx, input)
 	if err != nil {
 		return 0, "", fmt.Errorf("S3 PutObject part %d: %w", partNo, err)
 	}
 	return counting.n, hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// UploadWithLength uploads a payload whose total length is already known.
+// It streams the body instead of buffering it, which keeps the aggregated
+// backup object (~450MB) out of the process heap.
+func (s *S3BackupStore) UploadWithLength(ctx context.Context, key string, body io.Reader, contentType string, length int64) (int64, error) {
+	if length < 0 {
+		return 0, fmt.Errorf("invalid upload length: %d", length)
+	}
+	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        &s.bucket,
+		Key:           &key,
+		Body:          body,
+		ContentType:   &contentType,
+		ContentLength: aws.Int64(length),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("S3 PutObject: %w", err)
+	}
+	return length, nil
+}
+
+// knownBodyLength reports the number of bytes still available in body when it
+// can be determined without consuming or buffering it.
+func knownBodyLength(body io.Reader) (int64, bool) {
+	if body == nil {
+		return 0, false
+	}
+	if l, ok := body.(interface{ Len() int }); ok {
+		return int64(l.Len()), true
+	}
+	seeker, ok := body.(io.Seeker)
+	if !ok {
+		return 0, false
+	}
+	current, err := seeker.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, false
+	}
+	end, err := seeker.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, false
+	}
+	if _, err := seeker.Seek(current, io.SeekStart); err != nil {
+		return 0, false
+	}
+	return end - current, true
 }
 
 func (s *S3BackupStore) DownloadPart(ctx context.Context, key string, partNo int) (io.ReadCloser, error) {
@@ -131,6 +205,18 @@ func (r *countingHashReader) Read(p []byte) (int, error) {
 		r.n += int64(n)
 	}
 	return n, err
+}
+
+// Seek forwards to the wrapped reader so the AWS SDK can still derive the
+// payload length and rewind the body between retry attempts. The hash and
+// byte counter are intentionally untouched: they describe the bytes that were
+// actually streamed to the object store.
+func (r *countingHashReader) Seek(offset int64, whence int) (int64, error) {
+	seeker, ok := r.reader.(io.Seeker)
+	if !ok {
+		return 0, fmt.Errorf("backup part body is not seekable")
+	}
+	return seeker.Seek(offset, whence)
 }
 
 func (s *S3BackupStore) Download(ctx context.Context, key string) (io.ReadCloser, error) {

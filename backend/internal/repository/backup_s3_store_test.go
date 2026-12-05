@@ -100,3 +100,69 @@ func TestS3BackupStorePartRejectsInvalidNumberBeforeRequest(t *testing.T) {
 	_, err = store.DownloadPart(context.Background(), "backup", -1)
 	require.ErrorContains(t, err, "invalid backup part number")
 }
+
+// TestS3BackupStoreUploadPartSendsContentLength guards the R2 regression:
+// Cloudflare R2 rejects payloads without an explicit Content-Length header
+// with 411 MissingContentLength, which broke every scheduled backup.
+func TestS3BackupStoreUploadPartSendsContentLength(t *testing.T) {
+	payload := bytes.Repeat([]byte("backup-part-"), 2048)
+	var gotContentLength int64
+	var uploaded []byte
+	store := newTestS3BackupStore(t, func(w http.ResponseWriter, r *http.Request) {
+		gotContentLength = r.ContentLength
+		var readErr error
+		uploaded, readErr = io.ReadAll(r.Body)
+		require.NoError(t, readErr)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	size, digest, err := store.UploadPart(context.Background(), "daily/database.sql.gz", 1, bytes.NewReader(payload), "application/gzip")
+	require.NoError(t, err)
+	require.Equal(t, int64(len(payload)), size)
+	require.NotEmpty(t, digest)
+	require.Equal(t, int64(len(payload)), gotContentLength)
+	require.Equal(t, payload, uploaded)
+}
+
+// TestS3BackupStoreUploadPartSendsContentLengthForUnknownLength covers callers
+// whose reader neither exposes Len() nor supports Seek.
+func TestS3BackupStoreUploadPartSendsContentLengthForUnknownLength(t *testing.T) {
+	payload := []byte("opaque-reader-payload")
+	var gotContentLength int64
+	var uploaded []byte
+	store := newTestS3BackupStore(t, func(w http.ResponseWriter, r *http.Request) {
+		gotContentLength = r.ContentLength
+		var err error
+		uploaded, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	opaque := struct{ io.Reader }{Reader: bytes.NewReader(payload)}
+	size, _, err := store.UploadPart(context.Background(), "daily/database.sql.gz", 2, opaque, "application/gzip")
+	require.NoError(t, err)
+	require.Equal(t, int64(len(payload)), size)
+	require.Equal(t, int64(len(payload)), gotContentLength)
+	require.Equal(t, payload, uploaded)
+}
+
+// TestS3BackupStoreUploadWithLengthStreamsKnownLength verifies the streaming
+// upload used for the aggregated backup object.
+func TestS3BackupStoreUploadWithLengthStreamsKnownLength(t *testing.T) {
+	payload := bytes.Repeat([]byte("aggregate-"), 1024)
+	var gotContentLength int64
+	var uploaded []byte
+	store := newTestS3BackupStore(t, func(w http.ResponseWriter, r *http.Request) {
+		gotContentLength = r.ContentLength
+		var err error
+		uploaded, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	size, err := store.UploadWithLength(context.Background(), "daily/database.sql.gz", bytes.NewReader(payload), "application/gzip", int64(len(payload)))
+	require.NoError(t, err)
+	require.Equal(t, int64(len(payload)), size)
+	require.Equal(t, int64(len(payload)), gotContentLength)
+	require.Equal(t, payload, uploaded)
+}

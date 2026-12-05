@@ -81,6 +81,13 @@ type BackupObjectStore interface {
 // BackupObjectStoreFactory creates an object store from S3 config
 type BackupObjectStoreFactory func(ctx context.Context, cfg *BackupS3Config) (BackupObjectStore, error)
 
+// sizedBackupObjectStore is an optional extension implemented by object stores
+// that can upload a payload whose total length is already known. It lets the
+// aggregated backup object be streamed instead of being buffered in memory.
+type sizedBackupObjectStore interface {
+	UploadWithLength(ctx context.Context, key string, body io.Reader, contentType string, length int64) (int64, error)
+}
+
 // ─── 数据模型 ───
 
 // BackupS3Config S3 兼容存储配置（支持 Cloudflare R2）
@@ -564,15 +571,29 @@ func (s *BackupService) uploadManifested(ctx context.Context, store BackupObject
 	}
 	readers := make([]io.Reader, 0, len(parts))
 	closers := make([]io.Closer, 0, len(parts))
+	aggregateLength := int64(0)
+	allComplete := true
 	for _, p := range parts {
+		if p.Status != "complete" {
+			allComplete = false
+			continue
+		}
 		partBody, openErr := store.DownloadPart(ctx, key, p.PartNo)
 		if openErr != nil {
 			return total, digest, openErr
 		}
 		readers = append(readers, partBody)
 		closers = append(closers, partBody)
+		aggregateLength += p.SizeBytes
 	}
-	_, uploadErr := store.Upload(ctx, key, io.MultiReader(readers...), "application/gzip")
+	var uploadErr error
+	if sized, ok := store.(sizedBackupObjectStore); ok && allComplete && aggregateLength == total {
+		// Stream the aggregate object with an explicit length so the whole
+		// backup never has to be held in memory.
+		_, uploadErr = sized.UploadWithLength(ctx, key, io.MultiReader(readers...), "application/gzip", aggregateLength)
+	} else {
+		_, uploadErr = store.Upload(ctx, key, io.MultiReader(readers...), "application/gzip")
+	}
 	for _, closer := range closers {
 		_ = closer.Close()
 	}
