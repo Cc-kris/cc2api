@@ -4804,6 +4804,8 @@ const handleEdit = async (group: AdminGroup) => {
 	editForm.long_context_pricing_enabled = group.long_context_pricing_enabled ?? true;
   editForm.failover_on_any_error = group.failover_on_any_error ?? true;
 	editForm.model_pricing_json = JSON.stringify(group.model_pricing ?? {}, null, 2);
+  editForm.force_openai_fast = group.force_openai_fast ?? false;
+  editForm.free_openai_fast = group.free_openai_fast ?? false;
   editForm.max_reasoning_effort = group.max_reasoning_effort ?? "";
   editForm.max_reasoning_effort_over_limit =
     group.max_reasoning_effort_over_limit === "deny" ? "deny" : "downgrade";
