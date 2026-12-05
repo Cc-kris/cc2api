@@ -78,11 +78,21 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		} else {
 			// 让 ops 错误日志携带实际拉取成功的首个固定账号。
 			setOpsSelectedAccount(c, pinnedAccount.ID, pinnedAccount.Platform)
-			if err := h.gatewayService.MergeGroupConfiguredCodexModels(c.Request.Context(), apiKey.Group, pinnedManifest, ifNoneMatch); err != nil {
+			// 与调度分支一致：OpenAI 的 ETag 在退役过滤之后才最终确定，因此不让
+			// Merge 提前按过滤前的 ETag 做 304 判定。
+			mergeIfNoneMatch := ifNoneMatch
+			if apiKey.Group.Platform == service.PlatformOpenAI {
+				mergeIfNoneMatch = ""
+			}
+			if err := h.gatewayService.MergeGroupConfiguredCodexModels(c.Request.Context(), apiKey.Group, pinnedManifest, mergeIfNoneMatch); err != nil {
 				h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
 				return
 			}
 			if c.Request.Context().Err() != nil {
+				return
+			}
+			if apiKey.Group.Platform == service.PlatformOpenAI && !pinnedManifest.NotModified {
+				h.writeRetirementFilteredCodexModelsManifest(c, apiKey.GroupID, pinnedManifest, ifNoneMatch)
 				return
 			}
 			writeCodexModelsManifestResponse(c, pinnedManifest)
@@ -188,24 +198,37 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		}
 
 		if apiKey.Group.Platform == service.PlatformOpenAI && !manifest.NotModified {
-			body, changed := h.gatewayService.FilterRetiredCodexModelsManifest(c.Request.Context(), manifestGroupID, manifest.Body)
-			etag := manifest.ETag
-			if changed || etag == "" {
-				etag = service.CodexModelsManifestETag(body)
-			}
-			c.Header("ETag", etag)
-			if service.CodexModelsManifestETagMatches(ifNoneMatch, etag) {
-				c.Status(http.StatusNotModified)
-				c.Writer.WriteHeaderNow()
-				return
-			}
-			c.Data(http.StatusOK, "application/json", body)
+			h.writeRetirementFilteredCodexModelsManifest(c, manifestGroupID, manifest, ifNoneMatch)
 			return
 		}
 
 		writeCodexModelsManifestResponse(c, manifest)
 		return
 	}
+}
+
+// writeRetirementFilteredCodexModelsManifest writes an OpenAI Codex manifest
+// after removing models retired for the group's current account pool. The ETag
+// is computed from the filtered body, so a client's If-None-Match only yields
+// 304 when it matches the post-filter representation.
+func (h *OpenAIGatewayHandler) writeRetirementFilteredCodexModelsManifest(
+	c *gin.Context,
+	groupID *int64,
+	manifest *service.CodexModelsManifest,
+	ifNoneMatch string,
+) {
+	body, changed := h.gatewayService.FilterRetiredCodexModelsManifest(c.Request.Context(), groupID, manifest.Body)
+	etag := manifest.ETag
+	if changed || etag == "" {
+		etag = service.CodexModelsManifestETag(body)
+	}
+	c.Header("ETag", etag)
+	if service.CodexModelsManifestETagMatches(ifNoneMatch, etag) {
+		c.Status(http.StatusNotModified)
+		c.Writer.WriteHeaderNow()
+		return
+	}
+	c.Data(http.StatusOK, "application/json", body)
 }
 
 func writeCodexModelsManifestResponse(c *gin.Context, manifest *service.CodexModelsManifest) {
