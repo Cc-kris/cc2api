@@ -17,7 +17,8 @@ var concurrentIndexCreatePattern = regexp.MustCompile(
 )
 
 // invalidIndexCleanupScanFrom 是需要登记失效索引清理的最低迁移序号（含）。
-const invalidIndexCleanupScanFrom = 283
+// 设为 1 以覆盖全部 *_notx.sql，包括 062/072/076/078/120 等旧的 CONCURRENTLY 索引迁移。
+const invalidIndexCleanupScanFrom = 1
 
 // TestUsageLogAuditIndexMigrationsCoverAllConcurrentIndexes 防止新增的 CONCURRENTLY 索引迁移漏登记。
 // 漏登记时 CONCURRENTLY 建索引失败留下的 INVALID 索引会被 IF NOT EXISTS 跳过，唯一约束永远不生效。
@@ -56,7 +57,8 @@ func TestUsageLogAuditIndexMigrationsCoverAllConcurrentIndexes(t *testing.T) {
 		}
 	}
 
-	// 确认扫描范围确实覆盖了 284，避免目录变化后测试空转通过。
+	// 确认扫描范围确实覆盖了旧迁移与新迁移，避免目录变化后测试空转通过。
+	require.Contains(t, scanned, "062_add_scheduler_and_usage_composite_indexes_notx.sql")
 	require.Contains(t, scanned, "284_account_spark_shadow_indexes_notx.sql")
 }
 

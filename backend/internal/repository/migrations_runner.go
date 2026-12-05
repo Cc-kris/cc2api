@@ -261,10 +261,21 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 // 对应上游 db0bff82c / de27905e8 在 runner 里登记的失效索引清理。
 // 新增 *_notx.sql 的 CONCURRENTLY 索引时必须登记在这里，TestUsageLogAuditIndexMigrationsCoverAllConcurrentIndexes 会检查漏登记。
 var usageLogAuditIndexMigrations = map[string][]string{
-	"231_usage_log_upstream_request_id_index_notx.sql":     {"idx_usage_logs_upstream_request_id"},
-	"232_usage_log_upstream_model_mismatch_index_notx.sql": {"idx_usage_logs_upstream_model_mismatch_created_at"},
-	"284_account_spark_shadow_indexes_notx.sql":            {"idx_accounts_parent_account_id", "uq_accounts_spark_shadow_per_parent"},
-	"291_account_spark_shadow_unique_fix_notx.sql":         {"uq_accounts_spark_shadow_per_parent"},
+	"062_add_scheduler_and_usage_composite_indexes_notx.sql": {
+		"idx_accounts_schedulable_hot",
+		"idx_accounts_active_schedulable",
+		"idx_user_subscriptions_user_status_expires_active",
+		"idx_usage_logs_group_created_at_not_null",
+	},
+	"072_add_usage_billing_dedup_created_at_brin_notx.sql":    {"idx_usage_billing_dedup_created_at_brin"},
+	"076_add_usage_log_upstream_model_index_notx.sql":         {"idx_usage_logs_created_model_upstream_model"},
+	"078_add_usage_log_requested_model_index_notx.sql":        {"idx_usage_logs_created_requested_model_upstream_model"},
+	"120_enforce_payment_orders_out_trade_no_unique_notx.sql": {paymentOrdersOutTradeNoUniqueIndex},
+	"231_usage_log_upstream_request_id_index_notx.sql":        {"idx_usage_logs_upstream_request_id"},
+	"232_usage_log_upstream_model_mismatch_index_notx.sql":    {"idx_usage_logs_upstream_model_mismatch_created_at"},
+	"246_scheduler_outbox_pending_dedup_key_index_notx.sql":   {schedulerOutboxPendingDedupKeyIndex},
+	"284_account_spark_shadow_indexes_notx.sql":               {"idx_accounts_parent_account_id", "uq_accounts_spark_shadow_per_parent"},
+	"291_account_spark_shadow_unique_fix_notx.sql":            {"uq_accounts_spark_shadow_per_parent"},
 }
 
 func prepareNonTransactionalMigration(ctx context.Context, db *sql.DB, name string) error {
