@@ -16,8 +16,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -103,11 +105,16 @@ func writeSSE(w http.ResponseWriter, id string, raw []byte) {
 	}
 }
 
+// bootNonce 让每个进程产生的响应 id 互不相同。seq 每次启动都从 1 开始，
+// 若不加 nonce，上一次运行留在网关 Redis 里的 response->account 绑定会与新一轮的 id 撞车，
+// 把续写请求错误地粘到旧账号上。
+var bootNonce = strconv.FormatInt(time.Now().UnixNano()%1000000000, 36)
+
 func nextID(prefix string) string {
 	mu.Lock()
 	defer mu.Unlock()
 	seq++
-	return fmt.Sprintf("%s_%d", prefix, seq)
+	return fmt.Sprintf("%s_%s_%d", prefix, bootNonce, seq)
 }
 
 func main() {

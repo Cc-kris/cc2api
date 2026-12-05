@@ -66,11 +66,13 @@ def read_frames(path, retries=10, interval=0.2):
     return []
 
 
-def read_frame_for(path, needle, retries=15, interval=0.2):
-    """按请求体内唯一 needle 精确取帧。
+def read_frame_for(path, needle, retries=15, interval=0.2, kind=None):
+    """按请求体内唯一 needle 精确取帧，并校验帧归属。
 
     mock 以 O_APPEND 常驻持有 fd，清空文件后迟到的旧帧仍可能落盘，
     所以不能只取"第一条非空帧"，必须按本次请求的唯一标记匹配。
+    归属校验：needle 必须出现在 body（用户输入）里，而不是 header 里偶然相同的串；
+    kind（"http"/"ws"）若给出，则帧的传输类型必须一致，否则视为串帧。
     """
     for _ in range(retries):
         if os.path.exists(path):
@@ -79,10 +81,37 @@ def read_frame_for(path, needle, retries=15, interval=0.2):
                     if not line.strip():
                         continue
                     rec = json.loads(line)
-                    if needle in line:
-                        return rec
+                    body = rec.get("body")
+                    if not isinstance(body, (dict, list, str)):
+                        continue
+                    if needle not in json.dumps(body, ensure_ascii=False):
+                        continue
+                    if kind is not None and rec.get("kind") != kind:
+                        continue
+                    return rec
         time.sleep(interval)
     return None
+
+
+def wait_scheduler_ready(args, timeout=60.0):
+    """轮询到网关真正把 bridge-on 分组的请求路由到 mock，代替固定 sleep。
+
+    账号 / 调度器快照由网关异步重建（0~30s）。在快照就绪前发出的请求可能
+    被路由到别的账号（或失败），所以先用一条探测请求轮询，直到 mock 收到它的帧。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        tag = uniq("ready")
+        clear_frames(args.frames)
+        try:
+            post_responses(args.base, args.key_bridge_on,
+                           {"model": MODEL, "stream": False, "input": text_input(tag)}, ua=CODEX_UA)
+        except requests.RequestException:
+            pass
+        if read_frame_for(args.frames, tag, retries=5, kind="http") is not None:
+            return True
+        time.sleep(1.0)
+    sys.exit("调度器快照在 %.0fs 内未就绪：网关未把 bridge-on 分组路由到 mock" % timeout)
 
 
 def uniq(tag):
@@ -442,6 +471,7 @@ def main():
         cases = [(n, f) for n, f in cases if needle in n.lower()]
         if not cases:
             sys.exit(f"--only {args.only} 没有匹配的用例")
+    wait_scheduler_ready(args)
     for name, fn in cases:
         fn(args)
 
