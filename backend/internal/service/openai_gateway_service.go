@@ -3148,23 +3148,6 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	// 只有 Codex OAuth 协议需要网关补齐默认 instructions。官方 OpenAI
-	// API-key/兼容上游应保留客户端原始请求；额外注入一段系统指令会改变
-	// 上游 prompt-cache 前缀，并可能让上游重新做完整推理。
-	if account.IsOpenAIOAuth() && !compatMessagesBridge {
-		instructions := gjson.GetBytes(body, "instructions")
-		if !instructions.Exists() || instructions.Type != gjson.String || strings.TrimSpace(instructions.String()) == "" {
-			decoded, decodeErr := ensureReqBody()
-			if decodeErr != nil {
-				return nil, decodeErr
-			}
-			// 合成路径缺省时填入真实 Codex base prompt（按模型选择），与 transform /
-			// hotpath 保持一致；显式 instructions 永不被覆盖。
-			decoded["instructions"] = defaultCodexSynthInstructions(reqModel)
-			markDecodedModified()
-		}
-	}
-
 	// 对所有请求执行模型映射（包含 Codex CLI）。
 	billingModel := account.GetMappedModel(reqModel)
 	// The body-based explicit intent was already decided above; after mapping
@@ -3313,6 +3296,23 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			upstreamModel = compactMappedModel
 			markPatchSet("model", compactMappedModel)
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Compact model mapping applied: %s -> %s (account: %s, isCodexCLI: %v)", billingModel, compactMappedModel, account.Name, isCodexCLI)
+		}
+	}
+
+	// 只有 Codex OAuth 协议需要网关补齐默认 instructions。官方 OpenAI
+	// API-key/兼容上游应保留客户端原始请求；额外注入一段系统指令会改变
+	// 上游 prompt-cache 前缀，并可能让上游重新做完整推理。
+	// 在模型映射之后按最终上游模型选择 base prompt：别名（如 astra-public ->
+	// gpt-6-astra）必须命中 Astra 指令，显式 instructions 永不被覆盖。
+	if account.UsesOpenAICodexProtocol() && !compatMessagesBridge {
+		instructions := gjson.GetBytes(body, "instructions")
+		if !instructions.Exists() || instructions.Type != gjson.String || strings.TrimSpace(instructions.String()) == "" {
+			decoded, decodeErr := ensureReqBody()
+			if decodeErr != nil {
+				return nil, decodeErr
+			}
+			decoded["instructions"] = defaultCodexSynthInstructions(upstreamModel)
+			markDecodedModified()
 		}
 	}
 
