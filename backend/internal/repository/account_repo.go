@@ -2511,18 +2511,30 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 		args = append(args, payload)
 		idx++
 	}
+	// extra 只允许一条赋值：PostgreSQL 对同一列重复赋值会报
+	// "multiple assignments to same column"。调用方 extra 与指纹种子
+	// 同时存在时合并成一个 JSONB 表达式，先合并调用方 extra，再确保种子存在。
+	extraExpr := ""
 	if extra := mergeManagedCatalogExtra(updates.Extra, nil); len(extra) > 0 {
 		payload, err := json.Marshal(extra)
 		if err != nil {
 			return "", nil, false, err
 		}
-		setClauses = append(setClauses, "extra = COALESCE(extra, '{}'::jsonb) || $"+itoa(idx)+"::jsonb")
+		extraExpr = "COALESCE(extra, '{}'::jsonb) || $" + itoa(idx) + "::jsonb"
 		args = append(args, payload)
 		idx++
 	}
-	// 批量更新时若需要指纹种子，使用 || 操作确保无条件存在
 	if updates.EnsureCodexFingerprintSeed {
-		setClauses = append(setClauses, "extra = COALESCE(extra, '{}'::jsonb) || "+ensureCodexFingerprintSeedSQL())
+		// 使用 || 操作确保种子无条件存在
+		ensure := ensureCodexFingerprintSeedSQL()
+		if extraExpr == "" {
+			extraExpr = "COALESCE(extra, '{}'::jsonb) || " + ensure
+		} else {
+			extraExpr += " || " + ensure
+		}
+	}
+	if extraExpr != "" {
+		setClauses = append(setClauses, "extra = "+extraExpr)
 	}
 
 	if len(setClauses) == 0 {
