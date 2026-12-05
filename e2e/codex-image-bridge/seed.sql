@@ -100,4 +100,12 @@ ON CONFLICT (id) DO UPDATE SET
   updated_at = now();
 SELECT setval(pg_get_serial_sequence('api_keys','id'), GREATEST((SELECT max(id) FROM api_keys),205));
 
+-- 调度器开关：StickyWeighted 依赖 openai_advanced_scheduler_* 两项为 true。
+-- 关闭时网关会在续写时剥离 previous_response_id（WS-03 得到 prev=null），
+-- 因此这两项必须与用例期望一致，由 seed 固定而非依赖手工 DB 状态。
+INSERT INTO settings (key, value, updated_at) VALUES
+ ('openai_advanced_scheduler_enabled', 'true', now()),
+ ('openai_advanced_scheduler_sticky_weighted_enabled', 'true', now())
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
+
 COMMIT;
