@@ -54,10 +54,14 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 
 	// 固定账号分支：开启后只用选定账号拉取 manifest，不经过调度器；
 	// 全部不可用/全部失败时按 FallbackToScheduler 决定回退调度器或返回错误。
+	// 调度器回退前已在固定账号上失败的 ID；回退循环据此排除，同一请求内不重复拉取。
+	failedAccountIDs := make(map[int64]struct{})
+	var lastUpstreamErr error
+	switchCount := 0
 	if apiKey.Group.Platform == service.PlatformOpenAI &&
 		apiKey.Group.CodexModelsManifestConfig.Enabled &&
 		len(apiKey.Group.CodexModelsManifestConfig.AccountIDs) > 0 {
-		pinnedManifest, pinnedAccount, pinnedErr := h.gatewayService.FetchPinnedCodexModelsManifest(
+		pinnedManifest, pinnedAccount, pinnedFailedIDs, pinnedErr := h.gatewayService.FetchPinnedCodexModelsManifestTracked(
 			c.Request.Context(),
 			apiKey.Group,
 			c.Query("client_version"),
@@ -74,7 +78,15 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 				h.errorResponse(c, infraerrors.Code(pinnedErr), "upstream_error", infraerrors.Message(pinnedErr))
 				return
 			}
-			// 回退开启：跌入下方调度器循环。
+			// 回退开启：跌入下方调度器循环，并排除本次已在固定账号上失败的 ID。
+			// 固定账号的上游错误作为 lastUpstreamErr：调度器耗尽时返回与原先一致的错误映射。
+			// 没有可用固定账号（ErrNoPinnedCodexModelsAccounts）时没有失败 ID，保持原语义。
+			for _, id := range pinnedFailedIDs {
+				failedAccountIDs[id] = struct{}{}
+			}
+			if len(pinnedFailedIDs) > 0 {
+				lastUpstreamErr = pinnedErr
+			}
 		} else {
 			// 让 ops 错误日志携带实际拉取成功的首个固定账号。
 			setOpsSelectedAccount(c, pinnedAccount.ID, pinnedAccount.Platform)
@@ -113,10 +125,6 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 	if maxAccountSwitches <= 0 {
 		maxAccountSwitches = 3
 	}
-	failedAccountIDs := make(map[int64]struct{})
-	switchCount := 0
-	var lastUpstreamErr error
-
 	for {
 		var account *service.Account
 		var release func()

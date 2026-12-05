@@ -103,29 +103,40 @@ func mergeCodexModelsManifestBodies(bodies [][]byte) ([]byte, error) {
 	return merged, nil
 }
 
-// FetchPinnedCodexModelsManifest fetches the Codex models manifest using only
+// FetchPinnedCodexModelsManifest is FetchPinnedCodexModelsManifestTracked
+// without the list of failed account IDs.
+func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Context, group *Group, clientVersion string) (*CodexModelsManifest, *Account, error) {
+	manifest, account, _, err := s.FetchPinnedCodexModelsManifestTracked(ctx, group, clientVersion)
+	return manifest, account, err
+}
+
+// FetchPinnedCodexModelsManifestTracked fetches the Codex models manifest using only
 // the accounts pinned on the group's codex_models_manifest_config, ignoring
 // scheduler priorities, load factors and rate-limit/overload windows. All
 // usable accounts are fetched concurrently; successful bodies are merged by
 // slug with config-order precedence. It returns the merged manifest and the
 // first successful account (in config order) for ops attribution.
 //
+// When every fetch fails, failedIDs lists the accounts that were attempted, so
+// a caller that falls back to the scheduler can exclude them and avoid
+// fetching the same account twice in one request.
+//
 //   - no usable account → ErrNoPinnedCodexModelsAccounts
-//   - every fetch failed → the last upstream error
+//   - every fetch failed → the last upstream error plus the failed IDs
 //   - partial failure → successful accounts are still merged and a warning
 //     naming the failed account IDs is logged.
-func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Context, group *Group, clientVersion string) (*CodexModelsManifest, *Account, error) {
+func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifestTracked(ctx context.Context, group *Group, clientVersion string) (manifest *CodexModelsManifest, account *Account, failedIDs []int64, err error) {
 	if s == nil || s.accountRepo == nil || group == nil {
-		return nil, nil, ErrNoPinnedCodexModelsAccounts
+		return nil, nil, nil, ErrNoPinnedCodexModelsAccounts
 	}
 	cfg := group.CodexModelsManifestConfig
 	if group.Platform != PlatformOpenAI || !cfg.Enabled || len(cfg.AccountIDs) == 0 {
-		return nil, nil, ErrNoPinnedCodexModelsAccounts
+		return nil, nil, nil, ErrNoPinnedCodexModelsAccounts
 	}
 
 	members, err := s.accountRepo.ListByGroup(ctx, group.ID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("load pinned codex models manifest accounts: %w", err)
+		return nil, nil, nil, fmt.Errorf("load pinned codex models manifest accounts: %w", err)
 	}
 	memberByID := make(map[int64]Account, len(members))
 	for _, member := range members {
@@ -145,7 +156,7 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Contex
 		usable = append(usable, member)
 	}
 	if len(usable) == 0 {
-		return nil, nil, ErrNoPinnedCodexModelsAccounts
+		return nil, nil, nil, ErrNoPinnedCodexModelsAccounts
 	}
 
 	bodies := make([][]byte, len(usable))
@@ -174,7 +185,7 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Contex
 
 	successBodies := make([][]byte, 0, len(usable))
 	successAccounts := make([]*Account, 0, len(usable))
-	failedIDs := make([]int64, 0)
+	failedIDs = make([]int64, 0)
 	for i := range usable {
 		if fetchErrs[i] != nil || bodies[i] == nil {
 			failedIDs = append(failedIDs, usable[i].ID)
@@ -193,7 +204,7 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Contex
 		if lastErr == nil {
 			lastErr = infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_UPSTREAM_FAILED", "pinned codex models manifest accounts all failed")
 		}
-		return nil, nil, lastErr
+		return nil, nil, failedIDs, lastErr
 	}
 	if len(failedIDs) > 0 {
 		slog.Warn("codex_models_manifest_pinned_partial_failure",
@@ -204,11 +215,11 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifest(ctx context.Contex
 
 	merged, err := mergeCodexModelsManifestBodies(successBodies)
 	if err != nil {
-		return nil, nil, fmt.Errorf("merge pinned codex models manifests: %w", err)
+		return nil, nil, nil, fmt.Errorf("merge pinned codex models manifests: %w", err)
 	}
 	firstAccount := *successAccounts[0]
 	return &CodexModelsManifest{
 		Body: merged,
 		ETag: codexModelsManifestBodyETag(merged),
-	}, &firstAccount, nil
+	}, &firstAccount, failedIDs, nil
 }
