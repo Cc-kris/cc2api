@@ -1631,10 +1631,8 @@ func (s *OpenAIGatewayService) openAIWSLBTopK() int {
 func (s *OpenAIGatewayService) openAIStickyEscapeConfig() openAIStickyEscapeConfig {
 	if s != nil && s.cfg != nil {
 		cfg := s.cfg.Gateway.OpenAIScheduler
+		// 全零且未显式启用的 Config 保持关闭（enabled 不再被零值兜底改写）。
 		enabled := cfg.StickyEscapeEnabled
-		if !enabled && cfg.StickyEscapeTTFTMs == 0 && cfg.StickyEscapeErrorRate == 0 {
-			enabled = true
-		}
 		ttftMs := float64(cfg.StickyEscapeTTFTMs)
 		if ttftMs <= 0 {
 			ttftMs = 15000
@@ -1643,7 +1641,9 @@ func (s *OpenAIGatewayService) openAIStickyEscapeConfig() openAIStickyEscapeConf
 		if errorRate < 0 || errorRate > 1 {
 			errorRate = 0.5
 		}
-		if errorRate == 0 && cfg.StickyEscapeTTFTMs == 0 && cfg.StickyEscapeErrorRate == 0 {
+		// 仅当显式 enabled=true 且两个阈值都缺省（零值）时补默认阈值。
+		// load() 路径下 ttft 已由 setDefaults 保证非零，因此 error_rate 显式 0 仍保持为 0（任何错误即逃逸）。
+		if enabled && errorRate == 0 && cfg.StickyEscapeTTFTMs == 0 {
 			errorRate = 0.5
 		}
 		return openAIStickyEscapeConfig{

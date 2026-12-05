@@ -1546,14 +1546,11 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config error: %w", err)
 	}
+	// sticky escape 默认值已由 setDefaults 提供（enabled=true, ttft=15000, error_rate=0.5）。
+	// 注意：viper.SetDefault 之后 viper.IsSet 对这些键恒为 true，不能用来判断“是否显式配置”。
+	// error_rate 的显式 0 保留为 0，语义为“任何错误即逃逸”；TTFT 0 无效（Validate 要求为正），按缺省处理。
 	if cfg.Gateway.OpenAIScheduler.StickyEscapeTTFTMs == 0 {
 		cfg.Gateway.OpenAIScheduler.StickyEscapeTTFTMs = 15000
-	}
-	if cfg.Gateway.OpenAIScheduler.StickyEscapeErrorRate == 0 {
-		cfg.Gateway.OpenAIScheduler.StickyEscapeErrorRate = 0.5
-	}
-	if !cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled && !viper.IsSet("gateway.openai_scheduler.sticky_escape_enabled") {
-		cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
 	}
 
 	cfg.RunMode = NormalizeRunMode(cfg.RunMode)
