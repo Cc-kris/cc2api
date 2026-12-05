@@ -20,6 +20,11 @@ func TestCodexBaseInstructionsForModel(t *testing.T) {
 		model    string
 		wantHead string
 	}{
+		{"gpt-6-astra", "You are Codex, an agent based on GPT-6"},
+		{"gpt-6", "You are Codex, an agent based on GPT-6"},
+		{"openai/gpt-6-astra", "You are Codex, an agent based on GPT-6"},
+		{"OPENAI/GPT-6_ASTRA", "You are Codex, an agent based on GPT-6"},
+		{"gpt-6-astra-2026-09-01", "You are Codex, an agent based on GPT-6"},
 		{"gpt-5-codex", "You are Codex, based on GPT-5"},
 		{"gpt-5.3-codex", "You are Codex, based on GPT-5"},
 		{"gpt-5.3-codex-spark", "You are Codex, based on GPT-5"},
@@ -51,8 +56,10 @@ func TestCodexBaseInstructionsForModel(t *testing.T) {
 // 任何模型都不得得到空 instructions。
 func TestCodexBaseInstructionsForModelFallsBackWhenPromptFilesBlank(t *testing.T) {
 	orig55, orig52, orig51 := instructionsGPT55, instructionsGPT52, instructionsGPT51
+	origAstra := instructionsGPT6Astra
 	t.Cleanup(func() {
 		instructionsGPT55, instructionsGPT52, instructionsGPT51 = orig55, orig52, orig51
+		instructionsGPT6Astra = origAstra
 	})
 
 	blankAll := func() {
@@ -104,6 +111,13 @@ func TestCodexBaseInstructionsForModelFallsBackWhenPromptFilesBlank(t *testing.T
 			if got := assertNeverEmpty(t, model); got != DefaultInstructions {
 				t.Errorf("model %q: got %q, want the original Codex prompt", model, firstInstructionLine(got))
 			}
+		}
+	})
+
+	t.Run("blank Astra prompt falls through to latest", func(t *testing.T) {
+		instructionsGPT6Astra = "  \n\t"
+		if got := assertNeverEmpty(t, "gpt-6-astra"); got != latestCodexInstructions() {
+			t.Errorf("gpt-6-astra blank prompt: got %q, want latest", firstInstructionLine(got))
 		}
 	})
 }
