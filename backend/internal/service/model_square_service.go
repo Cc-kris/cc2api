@@ -631,7 +631,7 @@ func modelSquareFastAllowed(settings *OpenAIFastPolicySettings, group *Group, ac
 		if !modelSquareAccountRoutable(group, account, model) {
 			continue
 		}
-		action, _ := evaluateOpenAIFastPolicyWithSettings(settings, account, model, OpenAIFastTierPriority)
+		action, _ := evaluateOpenAIFastPolicyWithSettings(settings, 0, account, model, OpenAIFastTierPriority)
 		if action == BetaPolicyActionPass {
 			return true
 		}

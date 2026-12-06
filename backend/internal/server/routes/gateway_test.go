@@ -28,6 +28,7 @@ func newGatewayRoutesTestRouterForPlatform(platform string) *gin.Engine {
 		&handler.Handlers{
 			Gateway:       &handler.GatewayHandler{},
 			OpenAIGateway: &handler.OpenAIGatewayHandler{},
+			AsyncImage:    handler.NewAsyncImageHandler(nil, nil),
 		},
 		servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
 			groupID := int64(1)
@@ -114,6 +115,70 @@ func TestGatewayRoutesGrokCountTokensEstimatesLocally(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Contains(t, w.Body.String(), `"input_tokens":`)
+}
+
+// V07-AC145: the OpenAI Messages count_tokens path must reach the OpenAI
+// bridge handler (the Messages-dispatch guard is unique to it), not 404.
+func TestGatewayRoutesOpenAICountTokensPathIsRegistered(t *testing.T) {
+	router := newGatewayRoutesTestRouterForPlatform(service.PlatformOpenAI)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	router.ServeHTTP(w, req)
+
+	require.NotEqual(t, http.StatusNotFound, w.Code)
+	require.Contains(t, w.Body.String(), "This group does not allow /v1/messages dispatch")
+}
+
+// V07-AC145: only OpenAI groups use the Anthropic→Responses input_tokens
+// bridge. Other platforms keep their pre-existing routing and never reach the
+// OpenAI handler (no Messages-dispatch guard response).
+func TestGatewayRoutesMessagesCountTokensOnlyOpenAIUsesBridge(t *testing.T) {
+	for _, platform := range []string{service.PlatformAnthropic, service.PlatformSeedace, service.PlatformKimi} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil))
+		require.Equal(t, http.StatusBadRequest, w.Code, "platform=%s body=%s", platform, w.Body.String())
+		require.Contains(t, w.Body.String(), "Request body is empty", "platform=%s", platform)
+		require.NotContains(t, w.Body.String(), "does not allow /v1/messages dispatch", "platform=%s", platform)
+	}
+}
+
+func TestGatewayRoutesResponsesInputTokensDispatchIsPlatformGuarded(t *testing.T) {
+	// OpenAI-compatible platforms reach the dedicated handler, which reports the
+	// missing dependencies in this test router (no services wired).
+	for _, platform := range []string{service.PlatformOpenAI, service.PlatformGrok, service.PlatformKimi} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		for _, path := range []string{
+			"/v1/responses/input_tokens",
+			"/responses/input_tokens",
+			"/backend-api/codex/responses/input_tokens",
+		} {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-5","input":"hello"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusServiceUnavailable, w.Code, "platform=%s path=%s body=%s", platform, path, w.Body.String())
+		}
+	}
+
+	// Non-OpenAI platforms must not reach the OpenAI official input_tokens
+	// handler; they fall through to their own Responses handler.
+	for _, platform := range []string{service.PlatformAnthropic, service.PlatformSeedace} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		for _, path := range []string{
+			"/v1/responses/input_tokens",
+			"/responses/input_tokens",
+			"/backend-api/codex/responses/input_tokens",
+		} {
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusBadRequest, w.Code, "platform=%s path=%s body=%s", platform, path, w.Body.String())
+			require.Contains(t, w.Body.String(), "Request body is empty", "platform=%s path=%s", platform, path)
+		}
+	}
 }
 
 func TestGatewayRoutesOpenAIResponsesCompactPathIsRegistered(t *testing.T) {
@@ -216,6 +281,25 @@ func TestGatewayRoutesOpenAIImagesPathsAreRegistered(t *testing.T) {
 	}
 }
 
+func TestGatewayRoutesAsyncImagesPathsAreRegistered(t *testing.T) {
+	router := newGatewayRoutesTestRouter()
+	registered := make(map[string]bool)
+	for _, route := range router.Routes() {
+		registered[route.Method+" "+route.Path] = true
+	}
+
+	for _, route := range []string{
+		"POST /v1/images/generations/async",
+		"POST /v1/images/edits/async",
+		"GET /v1/images/tasks/:task_id",
+		"POST /images/generations/async",
+		"POST /images/edits/async",
+		"GET /images/tasks/:task_id",
+	} {
+		require.True(t, registered[route], "%s should be registered", route)
+	}
+}
+
 func TestGatewayRoutesOpenAIVideoCreationPathsAreRegistered(t *testing.T) {
 	router := newGatewayRoutesTestRouterForPlatform(service.PlatformOpenAI)
 	routes := router.Routes()
@@ -294,6 +378,7 @@ func TestGatewayRoutesRootModelRetrieveRejectsUnauthenticatedLikeV1(t *testing.T
 		&handler.Handlers{
 			Gateway:       &handler.GatewayHandler{},
 			OpenAIGateway: &handler.OpenAIGatewayHandler{},
+			AsyncImage:    handler.NewAsyncImageHandler(nil, nil),
 		},
 		servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"type": "authentication_error"}})

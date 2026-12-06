@@ -661,6 +661,14 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		if !ops.IsMonitoringEnabled(c.Request.Context()) {
 			return
 		}
+		// Dedicated entries (cyber hits / local session blocks) own Ops
+		// semantics for this request; skip the generic status-based record.
+		if entries := takeOpsDedicatedErrorEntries(c); len(entries) > 0 {
+			for _, entry := range entries {
+				enqueueOpsErrorLog(ops, entry)
+			}
+			return
+		}
 
 		status := c.Writer.Status()
 		if status < 400 {
@@ -1164,10 +1172,19 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 	modelName := c.GetString(opsModelKey)
 	var accountID *int64
-	if value, ok := c.Get(opsAccountIDKey); ok {
+	// A WS connection can switch accounts/models between turns. Prefer the
+	// snapshot captured with this failure over the live (latest) attempt state.
+	if streamErr.AccountID > 0 {
+		id := streamErr.AccountID
+		accountID = &id
+	} else if value, ok := c.Get(opsAccountIDKey); ok {
 		if id, ok := value.(int64); ok && id > 0 {
 			accountID = &id
 		}
+	}
+	upstreamModel := streamErr.UpstreamModel
+	if upstreamModel == "" {
+		upstreamModel = c.GetString(opsUpstreamModelKey)
 	}
 	platform := resolveOpsPlatform(apiKey, guessPlatformFromPath(c.Request.URL.Path))
 	entry := &service.OpsInsertErrorLogInput{
@@ -1181,7 +1198,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		InboundEndpoint:   GetInboundEndpoint(c),
 		UpstreamEndpoint:  GetUpstreamEndpoint(c, platform),
 		RequestedModel:    modelName,
-		UpstreamModel:     c.GetString(opsUpstreamModelKey),
+		UpstreamModel:     upstreamModel,
 		RequestType:       opsRequestTypeFromContextLocal(c),
 		UserAgent:         c.GetHeader("User-Agent"),
 		ErrorPhase:        phase,
@@ -1241,12 +1258,18 @@ func opsRequestTypeFromContextLocal(c *gin.Context) *int16 {
 	return nil
 }
 
-// isCountTokensRequest checks if the request is a count_tokens request
+// isCountTokensRequest checks if the request is a token-counting request
 func isCountTokensRequest(c *gin.Context) bool {
 	if c == nil || c.Request == nil || c.Request.URL == nil {
 		return false
 	}
-	return strings.Contains(c.Request.URL.Path, "/count_tokens")
+	return isTokenCountRequestPath(c.Request.URL.Path)
+}
+
+// isTokenCountRequestPath covers both the Anthropic-compatible count_tokens
+// endpoint and the native OpenAI Responses input_tokens preflight.
+func isTokenCountRequestPath(path string) bool {
+	return strings.Contains(path, "/count_tokens") || strings.Contains(path, "/responses/input_tokens")
 }
 
 func applyOpsLatencyFieldsFromContext(c *gin.Context, entry *service.OpsInsertErrorLogInput) {
@@ -1641,7 +1664,7 @@ func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message
 	bodyLower := strings.ToLower(body)
 
 	// Check if count_tokens errors should be ignored
-	if settings.IgnoreCountTokensErrors && strings.Contains(requestPath, "/count_tokens") {
+	if settings.IgnoreCountTokensErrors && isTokenCountRequestPath(requestPath) {
 		return true
 	}
 

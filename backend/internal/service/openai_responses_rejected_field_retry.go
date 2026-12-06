@@ -7,12 +7,17 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
-const maxOpenAIResponsesRejectedFieldRetries = 1 // V04 contract: one compatibility retry, never a second retry budget.
+// V07 contract: the whole inbound request shares one bounded compatibility
+// budget, so multi-account failover cannot replay rejected-field transforms
+// forever. Hashes keep distinct repairs from counting twice.
+const maxOpenAIResponsesRejectedFieldRetries = 6
 
 var (
 	openAIResponsesRejectedNamespaceParamPattern = regexp.MustCompile(`(?i)^input\[(\d+)\]\.namespace$`)
@@ -25,12 +30,45 @@ var (
 )
 
 type openAIResponsesRejectedFieldRetryState struct {
-	attempts       int
+	mu             sync.Mutex
+	budget         *openAIResponsesRejectedFieldRetryBudget
 	seenBodyHashes map[[sha256.Size]byte]struct{}
 }
 
+type openAIResponsesRejectedFieldRetryBudget struct {
+	mu       sync.Mutex
+	attempts int
+}
+
+const openAIResponsesRejectedFieldRetryBudgetContextKey = "openai_responses_rejected_field_retry_budget"
+
+// openAIResponsesRejectedFieldRetryStateForRequest returns a fresh loop guard
+// for one account attempt backed by the inbound request's shared retry budget.
+// A later account may apply the same compatibility transform, while all account
+// attempts together remain bounded.
+func openAIResponsesRejectedFieldRetryStateForRequest(c *gin.Context, initialBody []byte) *openAIResponsesRejectedFieldRetryState {
+	var budget *openAIResponsesRejectedFieldRetryBudget
+	if c != nil {
+		if existing, ok := c.Get(openAIResponsesRejectedFieldRetryBudgetContextKey); ok {
+			budget, _ = existing.(*openAIResponsesRejectedFieldRetryBudget)
+		}
+	}
+	if budget == nil {
+		budget = &openAIResponsesRejectedFieldRetryBudget{}
+		if c != nil {
+			c.Set(openAIResponsesRejectedFieldRetryBudgetContextKey, budget)
+		}
+	}
+	return newOpenAIResponsesRejectedFieldRetryStateWithBudget(initialBody, budget)
+}
+
 func newOpenAIResponsesRejectedFieldRetryState(initialBody []byte) *openAIResponsesRejectedFieldRetryState {
+	return newOpenAIResponsesRejectedFieldRetryStateWithBudget(initialBody, &openAIResponsesRejectedFieldRetryBudget{})
+}
+
+func newOpenAIResponsesRejectedFieldRetryStateWithBudget(initialBody []byte, budget *openAIResponsesRejectedFieldRetryBudget) *openAIResponsesRejectedFieldRetryState {
 	state := &openAIResponsesRejectedFieldRetryState{
+		budget:         budget,
 		seenBodyHashes: make(map[[sha256.Size]byte]struct{}, maxOpenAIResponsesRejectedFieldRetries+1),
 	}
 	state.remember(initialBody)
@@ -38,15 +76,22 @@ func newOpenAIResponsesRejectedFieldRetryState(initialBody []byte) *openAIRespon
 }
 
 func (s *openAIResponsesRejectedFieldRetryState) Allow(nextBody []byte) bool {
-	if s == nil || len(nextBody) == 0 || s.attempts >= maxOpenAIResponsesRejectedFieldRetries {
+	if s == nil || s.budget == nil || len(nextBody) == 0 {
 		return false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	bodyHash := sha256.Sum256(nextBody)
 	if _, seen := s.seenBodyHashes[bodyHash]; seen {
 		return false
 	}
+	s.budget.mu.Lock()
+	defer s.budget.mu.Unlock()
+	if s.budget.attempts >= maxOpenAIResponsesRejectedFieldRetries {
+		return false
+	}
 	s.seenBodyHashes[bodyHash] = struct{}{}
-	s.attempts++
+	s.budget.attempts++
 	return true
 }
 
@@ -54,6 +99,12 @@ func (s *openAIResponsesRejectedFieldRetryState) remember(body []byte) {
 	if s == nil || len(body) == 0 {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rememberLocked(body)
+}
+
+func (s *openAIResponsesRejectedFieldRetryState) rememberLocked(body []byte) {
 	if s.seenBodyHashes == nil {
 		s.seenBodyHashes = make(map[[sha256.Size]byte]struct{}, maxOpenAIResponsesRejectedFieldRetries+1)
 	}

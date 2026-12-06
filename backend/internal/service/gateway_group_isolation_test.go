@@ -166,6 +166,18 @@ func accountBelongsToGroup(acc Account, groupID int64) bool {
 	return false
 }
 
+// ListShadowsByParent returns spark shadow accounts for a parent account
+func (m *groupAwareMockAccountRepo) ListShadowsByParent(_ context.Context, parentID int64) ([]*Account, error) {
+	var result []*Account
+	for _, acc := range m.allAccounts {
+		if acc.ParentAccountID != nil && *acc.ParentAccountID == parentID && acc.QuotaDimension == QuotaDimensionSpark {
+			cp := acc
+			result = append(result, &cp)
+		}
+	}
+	return result, nil
+}
+
 // Verify interface implementation
 var _ AccountRepository = (*groupAwareMockAccountRepo)(nil)
 

@@ -237,7 +237,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		c.Header("x-request-id", requestID)
 	}
 
-	reasoningEffort := extractCCReasoningEffortFromBody(originalChatBody)
+	reasoningEffort := extractCCReasoningEffortFromBody(originalChatBody, mappedModel)
 	if reasoningEffort == nil {
 		reasoningEffort = extractGeminiReasoningEffortFromBody(geminiReq)
 	}

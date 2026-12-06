@@ -66,11 +66,13 @@ def read_frames(path, retries=10, interval=0.2):
     return []
 
 
-def read_frame_for(path, needle, retries=15, interval=0.2):
-    """按请求体内唯一 needle 精确取帧。
+def read_frame_for(path, needle, retries=15, interval=0.2, kind=None):
+    """按请求体内唯一 needle 精确取帧，并校验帧归属。
 
     mock 以 O_APPEND 常驻持有 fd，清空文件后迟到的旧帧仍可能落盘，
     所以不能只取"第一条非空帧"，必须按本次请求的唯一标记匹配。
+    归属校验：needle 必须出现在 body（用户输入）里，而不是 header 里偶然相同的串；
+    kind（"http"/"ws"）若给出，则帧的传输类型必须一致，否则视为串帧。
     """
     for _ in range(retries):
         if os.path.exists(path):
@@ -79,10 +81,37 @@ def read_frame_for(path, needle, retries=15, interval=0.2):
                     if not line.strip():
                         continue
                     rec = json.loads(line)
-                    if needle in line:
-                        return rec
+                    body = rec.get("body")
+                    if not isinstance(body, (dict, list, str)):
+                        continue
+                    if needle not in json.dumps(body, ensure_ascii=False):
+                        continue
+                    if kind is not None and rec.get("kind") != kind:
+                        continue
+                    return rec
         time.sleep(interval)
     return None
+
+
+def wait_scheduler_ready(args, timeout=60.0):
+    """轮询到网关真正把 bridge-on 分组的请求路由到 mock，代替固定 sleep。
+
+    账号 / 调度器快照由网关异步重建（0~30s）。在快照就绪前发出的请求可能
+    被路由到别的账号（或失败），所以先用一条探测请求轮询，直到 mock 收到它的帧。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        tag = uniq("ready")
+        clear_frames(args.frames)
+        try:
+            post_responses(args.base, args.key_bridge_on,
+                           {"model": MODEL, "stream": False, "input": text_input(tag)}, ua=CODEX_UA)
+        except requests.RequestException:
+            pass
+        if read_frame_for(args.frames, tag, retries=5, kind="http") is not None:
+            return True
+        time.sleep(1.0)
+    sys.exit("调度器快照在 %.0fs 内未就绪：网关未把 bridge-on 分组路由到 mock" % timeout)
 
 
 def uniq(tag):
@@ -168,7 +197,7 @@ def case_http_text_injects(args):
     tag = uniq("http01")
     clear_frames(args.frames)
     r = post_responses(args.base, args.key_bridge_on, {"model": MODEL, "stream": False, "input": text_input(tag)})
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     if r.status_code != 200 or rec is None:
         return record("HTTP-01 纯文本(codex)注入", False, f"status={r.status_code} frames=0")
     v = upstream_view(rec)
@@ -180,7 +209,7 @@ def case_http_bridge_off(args):
     tag = uniq("http02")
     clear_frames(args.frames)
     r = post_responses(args.base, args.key_bridge_off, {"model": MODEL, "stream": False, "input": text_input(tag)})
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     if rec is None:
         return record("HTTP-02 渠道关闭桥接不注入", False, f"status={r.status_code} 无上游帧")
     v = upstream_view(rec)
@@ -193,7 +222,7 @@ def case_http_compact_exempt(args):
     clear_frames(args.frames)
     r = post_responses(args.base, args.key_bridge_on, {"model": MODEL, "stream": False, "input": text_input(tag)},
                        path="/v1/responses/compact")
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     if rec is None:
         return record("HTTP-03 /responses/compact 不注入", False, f"status={r.status_code} 无上游帧")
     v = upstream_view(rec)
@@ -206,7 +235,7 @@ def case_http_lite_header(args):
     clear_frames(args.frames)
     r = post_responses(args.base, args.key_bridge_on, {"model": MODEL, "stream": False, "input": text_input(tag)},
                        headers={LITE_HEADER: "true"})
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     if rec is None:
         return record("HTTP-04 responses-lite 不注入", False, f"status={r.status_code} 无上游帧")
     v = upstream_view(rec)
@@ -221,7 +250,7 @@ def case_http_non_codex_ua(args):
          "Content-Type": "application/json"}
     r = requests.post(args.base.rstrip("/") + "/v1/responses", headers=h,
                       data=json.dumps({"model": MODEL, "stream": False, "input": text_input(tag)}), timeout=60)
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     if rec is None:
         return record("HTTP-05 非 Codex 客户端不注入", False, f"status={r.status_code} 无上游帧")
     v = upstream_view(rec)
@@ -248,7 +277,7 @@ def case_http_group_denied(args):
         payload["input"] = text_input(uniq("http06"))
         clear_frames(args.frames)
         r = post_responses(args.base, args.key_img_denied, payload)
-        rec = read_frame_for(args.frames, payload["input"][0]["content"][0]["text"], retries=3)
+        rec = read_frame_for(args.frames, payload["input"][0]["content"][0]["text"], retries=3, kind="http")
         ok = r.status_code == 403 and rec is None
         record(f"HTTP-06 分组禁生图·{label}", ok, f"status={r.status_code} 上游帧={0 if rec is None else 1} body={r.text[:120]}")
 
@@ -258,7 +287,7 @@ def case_http_end_to_end_image(args):
     clear_frames(args.frames)
     payload = {"model": MODEL, "stream": False, "input": text_input("DRAW a red square " + tag)}
     r = post_responses(args.base, args.key_bridge_on, payload)
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     items = []
     if r.status_code == 200:
         try:
@@ -277,7 +306,7 @@ def case_ws_text_injects(args):
     tag = uniq("ws01")
     clear_frames(args.frames)
     events = ws_send(args.ws_base, args.key_bridge_on, {"model": MODEL, "input": text_input(tag)})
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="ws")
     if rec is None:
         return record("WS-01 纯文本轮走 WS 上游并注入", False, f"events={[e.get('type') for e in events]} 无上游帧")
     v = upstream_view(rec)
@@ -297,7 +326,7 @@ def case_ws_image_turn_uses_http(args):
     payload = {"model": MODEL, "input": text_input(tag),
                "tools": [{"type": "image_generation", "model": "gpt-image-1"}]}
     events = ws_send(args.ws_base, args.key_bridge_off, payload)
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     if rec is None:
         return record("WS-02 原生生图轮改走 HTTP 上游", False, f"events={[e.get('type') for e in events]} 无上游帧")
     v = upstream_view(rec)
@@ -309,7 +338,7 @@ def case_ws_previous_response(args):
     tag1, tag2 = uniq("ws03a"), uniq("ws03b")
     clear_frames(args.frames)
     events = ws_send(args.ws_base, args.key_bridge_on, {"model": MODEL, "input": text_input(tag1)})
-    first = read_frame_for(args.frames, tag1)
+    first = read_frame_for(args.frames, tag1, kind="ws")
     if first is None:
         return record("WS-03 带 previous_response_id 续写走 WS 并注入", False, "首轮无上游帧")
     # 取网关回给客户端的 response id，作为续写 id
@@ -325,7 +354,7 @@ def case_ws_previous_response(args):
     clear_frames(args.frames)
     ws_send(args.ws_base, args.key_bridge_on,
             {"model": MODEL, "input": text_input(tag2), "previous_response_id": resp_id})
-    rec = read_frame_for(args.frames, tag2)
+    rec = read_frame_for(args.frames, tag2, kind="ws")
     if rec is None:
         return record("WS-03 带 previous_response_id 续写走 WS 并注入", False, "续写无上游帧")
     v = upstream_view(rec)
@@ -341,7 +370,7 @@ def case_ws_lite(args):
     payload = {"model": MODEL, "input": text_input(tag),
                "client_metadata": {LITE_WS_META_KEY: "true"}}
     ws_send(args.ws_base, args.key_bridge_on, payload)
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="ws")
     if rec is None:
         return record("WS-04 responses-lite(WS 元数据)不注入", False, "无上游帧")
     v = upstream_view(rec)
@@ -354,7 +383,7 @@ def case_ws_non_codex(args):
     clear_frames(args.frames)
     ws_send(args.ws_base, args.key_bridge_on, {"model": MODEL, "input": text_input(tag)},
             ua="python-websocket/1.0", originator="")
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="ws")
     if rec is None:
         return record("WS-05 非 Codex 客户端不注入", False, "无上游帧")
     v = upstream_view(rec)
@@ -373,7 +402,7 @@ def case_account_level_override(args):
     tag = uniq("http08")
     clear_frames(args.frames)
     r = post_responses(args.base, args.key_account_bridge, {"model": MODEL, "stream": False, "input": text_input(tag)})
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     if rec is None:
         return record("HTTP-08 账号级覆盖优先于渠道", False, f"status={r.status_code} 无上游帧")
     v = upstream_view(rec)
@@ -394,7 +423,7 @@ def case_strip_policy(args):
         "input": text_input(tag),
     }
     r = post_responses(args.base, args.key_strip_policy, payload)
-    rec = read_frame_for(args.frames, tag)
+    rec = read_frame_for(args.frames, tag, kind="http")
     if rec is None:
         return record("HTTP-09 strip 策略剥工具声明", False, f"status={r.status_code} 无上游帧")
     v = upstream_view(rec)
@@ -442,6 +471,7 @@ def main():
         cases = [(n, f) for n, f in cases if needle in n.lower()]
         if not cases:
             sys.exit(f"--only {args.only} 没有匹配的用例")
+    wait_scheduler_ready(args)
     for name, fn in cases:
         fn(args)
 

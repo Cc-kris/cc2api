@@ -4,10 +4,12 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -533,4 +535,87 @@ func TestOpenAIWSIngressSessionPreemptionClaimsRemoteOwnerByExecutionScope(t *te
 	_, legacyKeyed := stub.owners[stub.key(7, openAIWSSessionPreemptCacheHash(11, legacy))]
 	require.True(t, scoped, "remote owner must be claimed under the execution scope")
 	require.False(t, legacyKeyed, "remote owner must not be claimed under the legacy session hash")
+}
+
+// openAIWSSessionPreemptErrorCache models a Redis outage: every CAS operation fails.
+type openAIWSSessionPreemptErrorCache struct {
+	GatewayCache
+	claimCalls   atomic.Int64
+	refreshCalls atomic.Int64
+	deleteCalls  atomic.Int64
+}
+
+func (c *openAIWSSessionPreemptErrorCache) ClaimOpenAIResponsesSessionWindow(context.Context, int64, string, []byte, time.Duration) ([]byte, error) {
+	c.claimCalls.Add(1)
+	return nil, errors.New("redis unavailable")
+}
+
+func (c *openAIWSSessionPreemptErrorCache) CompareAndRefreshOpenAIResponsesSessionWindow(context.Context, int64, string, []byte, time.Duration) (bool, error) {
+	c.refreshCalls.Add(1)
+	return false, errors.New("redis unavailable")
+}
+
+func (c *openAIWSSessionPreemptErrorCache) CompareAndDeleteOpenAIResponsesSessionWindow(context.Context, int64, string, []byte) (bool, error) {
+	c.deleteCalls.Add(1)
+	return false, errors.New("redis unavailable")
+}
+
+// TestOpenAIWSIngressSessionPreemptionRedisFailureDoesNotFabricateOwnership asserts AC104:
+// when the distributed owner store is down, a failed claim reports no ownership instead
+// of inventing a previous owner, so cross-instance preemption cannot be fabricated.
+func TestOpenAIWSIngressSessionPreemptionRedisFailureDoesNotFabricateOwnership(t *testing.T) {
+	cache := &openAIWSSessionPreemptErrorCache{}
+	svc := &OpenAIGatewayService{cache: cache}
+	key := openAIWSSessionPreemptKey{groupID: 7, apiKeyID: 11, sessionHash: "sess"}
+
+	previous, claimed := svc.claimOpenAIWSSessionPreemptOwner(context.Background(), key, "owner-a")
+	require.False(t, claimed, "a failed claim must not report ownership")
+	require.Empty(t, previous, "a failed claim must not fabricate a previous owner")
+	require.EqualValues(t, 1, cache.claimCalls.Load())
+}
+
+// TestOpenAIWSIngressSessionPreemptionRedisFailureDegradesToLocalOnly asserts AC104: with
+// the owner store down, preemption still arms locally (same-instance reconnect replaces the
+// old connection) but never claims/watch/releases a distributed owner.
+func TestOpenAIWSIngressSessionPreemptionRedisFailureDegradesToLocalOnly(t *testing.T) {
+	cache := &openAIWSSessionPreemptErrorCache{}
+	svc := &OpenAIGatewayService{cache: cache}
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	firstCtx, firstCleanup, armed, preempted := svc.beginOpenAIWSSessionPreemptContext(context.Background(), account, 7, 11, "sess", false, nil)
+	defer firstCleanup()
+	require.True(t, armed, "local preemption must still arm during a Redis outage")
+	require.False(t, preempted, "no prior owner existed because the claim failed")
+
+	// A same-instance reconnect still replaces the stale local registration.
+	_, secondCleanup, armed, preempted := svc.beginOpenAIWSSessionPreemptContext(context.Background(), account, 7, 11, "sess", false, nil)
+	defer secondCleanup()
+	require.True(t, armed)
+	require.True(t, preempted, "local generation cleanup must still preempt the previous local owner")
+	require.True(t, isOpenAIWSSessionPreempted(firstCtx))
+	require.GreaterOrEqual(t, cache.claimCalls.Load(), int64(2))
+	require.Zero(t, cache.deleteCalls.Load(), "a failed claim must not attempt a distributed release")
+}
+
+// TestOpenAIWSSessionPreemptionWatcherIgnoresRedisErrors asserts AC104: a watch refresh
+// error is treated as "unknown", not as "lost ownership", so it must not preempt the
+// session based on a failed Redis read.
+func TestOpenAIWSSessionPreemptionWatcherIgnoresRedisErrors(t *testing.T) {
+	cache := &openAIWSSessionPreemptErrorCache{}
+	svc := &OpenAIGatewayService{cache: cache}
+	key := openAIWSSessionPreemptKey{groupID: 7, apiKeyID: 11, sessionHash: "sess"}
+
+	lost := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop := svc.watchOpenAIWSSessionPreemptOwner(ctx, key, "owner-a", func() { lost <- struct{}{} })
+	defer stop()
+
+	// Wait past one 2s watch tick; a failed refresh must not fire onLost.
+	select {
+	case <-lost:
+		t.Fatal("a Redis refresh error must not be treated as lost ownership")
+	case <-time.After(openAIWSSessionPreemptWatchInterval + 500*time.Millisecond):
+	}
+	require.GreaterOrEqual(t, cache.refreshCalls.Load(), int64(1), "watcher must have polled the owner store")
 }

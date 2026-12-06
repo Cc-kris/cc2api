@@ -161,6 +161,8 @@ type AdminGroup struct {
 	DefaultMappedModel          string                                   `json:"default_mapped_model"`
 	MessagesDispatchModelConfig domain.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
 	ModelsListConfig            domain.GroupModelsListConfig             `json:"models_list_config"`
+	// 固定账号获取 Codex Model Manifest 配置（仅 openai 平台使用）。
+	CodexModelsManifestConfig domain.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
 
 	// 支持的模型系列（仅 antigravity 平台使用）
 	SupportedModelScopes    []string       `json:"supported_model_scopes"`
@@ -173,6 +175,13 @@ type AdminGroup struct {
 	SortOrder                 int                                  `json:"sort_order"`
 	LongContextPricingEnabled bool                                 `json:"long_context_pricing_enabled"`
 	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast bool `json:"force_openai_fast"`
+	FreeOpenAIFast  bool `json:"free_openai_fast"`
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string                          `json:"max_reasoning_effort"`
+	ReasoningEffortMappings     []domain.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
+	MaxReasoningEffortOverLimit string                          `json:"max_reasoning_effort_over_limit"`
 }
 
 type Account struct {
@@ -190,6 +199,8 @@ type Account struct {
 	Concurrency                     int             `json:"concurrency"`
 	LoadFactor                      *int            `json:"load_factor,omitempty"`
 	Priority                        int             `json:"priority"`
+	ParentAccountID                 *int64          `json:"parent_account_id,omitempty"`
+	QuotaDimension                  string          `json:"quota_dimension,omitempty"`
 	RateMultiplier                  float64         `json:"rate_multiplier"`
 	UpstreamCostMultiplier          *string         `json:"upstream_cost_multiplier"`
 	UpstreamCostMultiplierUpdatedAt *time.Time      `json:"upstream_cost_multiplier_updated_at"`
@@ -493,8 +504,11 @@ type UsageLog struct {
 	RequestType  string `json:"request_type"`
 	Stream       bool   `json:"stream"`
 	OpenAIWSMode bool   `json:"openai_ws_mode"`
-	DurationMs   *int   `json:"duration_ms"`
-	FirstTokenMs *int   `json:"first_token_ms"`
+	// NativeCompactionV2 is true only for requests positively identified at
+	// runtime as the native OpenAI remote compaction v2 wire.
+	NativeCompactionV2 bool `json:"native_compaction_v2"`
+	DurationMs         *int `json:"duration_ms"`
+	FirstTokenMs       *int `json:"first_token_ms"`
 
 	// 图片生成字段
 	ImageCount         int            `json:"image_count"`

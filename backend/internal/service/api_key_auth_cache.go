@@ -101,12 +101,24 @@ type APIKeyAuthGroupSnapshot struct {
 	DefaultMappedModel          string                            `json:"default_mapped_model,omitempty"`
 	MessagesDispatchModelConfig OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config,omitempty"`
 	ModelsListConfig            GroupModelsListConfig             `json:"models_list_config,omitempty"`
+	// CodexModelsManifestConfig 与 ModelsListConfig 一样在认证快照分组里透传，
+	// Codex /models handler 直接读认证分组对象。
+	CodexModelsManifestConfig GroupCodexModelsManifestConfig `json:"codex_models_manifest_config,omitempty"`
 
 	// RPMLimit 分组级每分钟请求数上限（0 = 不限制）；用于 billing_cache_service.checkRPM 级联判断。
 	RPMLimit int `json:"rpm_limit"`
 
 	// FailoverOnAnyError 分组级任意错误换号开关；nil（旧缓存条目）视为开启。
 	FailoverOnAnyError *bool `json:"failover_on_any_error,omitempty"`
+
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast bool `json:"force_openai_fast"`
+	FreeOpenAIFast  bool `json:"free_openai_fast"`
+
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string                   `json:"max_reasoning_effort,omitempty"`
+	ReasoningEffortMappings     []ReasoningEffortMapping `json:"reasoning_effort_mappings"`
+	MaxReasoningEffortOverLimit string                   `json:"max_reasoning_effort_over_limit,omitempty"`
 
 	// LongContextPricingEnabled 分组长上下文定价开关，售价侧目录阶梯门控（V03-R10）。
 	LongContextPricingEnabled bool `json:"long_context_pricing_enabled"`

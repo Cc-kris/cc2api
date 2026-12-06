@@ -98,6 +98,14 @@ func isGrokOAuth429BudgetFailure(account *service.Account, status int, state *se
 }
 
 func isDeterministicAccountError(failoverErr *service.UpstreamFailoverError) bool {
+	if failoverErr == nil {
+		return false
+	}
+	// 余额不足即使被上游包装成 5xx 也是确定性错误：重试同一账号只会继续失败，
+	// 应直接切换账号。
+	if failoverErr.Reason == service.OpenAIImagesInsufficientBalanceReason {
+		return true
+	}
 	switch failoverErr.StatusCode {
 	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden,
 		http.StatusNotFound, http.StatusTooManyRequests:

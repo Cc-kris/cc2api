@@ -82,6 +82,7 @@ type AdminService interface {
 	UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*Account, error)
 	GetAccountsByIDs(ctx context.Context, ids []int64) ([]*Account, error)
 	CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error)
+	CreateShadow(ctx context.Context, parentID int64, opts ShadowOptions) (*Account, error)
 	UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
 	DeleteAccount(ctx context.Context, id int64) error
 	RefreshAccountCredentials(ctx context.Context, id int64) (*Account, error)
@@ -236,6 +237,8 @@ type CreateGroupInput struct {
 	RequirePrivacySet           bool
 	MessagesDispatchModelConfig OpenAIMessagesDispatchModelConfig
 	ModelsListConfig            GroupModelsListConfig
+	// CodexModelsManifestConfig 固定账号 manifest 配置；创建路径禁止开启，仅编辑可配置。
+	CodexModelsManifestConfig GroupCodexModelsManifestConfig
 	// RPMLimit 分组 RPM 上限（0 = 不限制）
 	RPMLimit                   int
 	LongContextPricingEnabled  bool
@@ -243,6 +246,13 @@ type CreateGroupInput struct {
 	ModelPricing               map[string]GroupModelPricing
 	// FailoverOnAnyError 任意错误换号开关；nil 表示使用默认值（开启）
 	FailoverOnAnyError *bool
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast bool // Force OpenAI Fast service tier for group requests
+	FreeOpenAIFast  bool // Bill OpenAI Fast/priority tier at Standard tier price for group
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string
+	ReasoningEffortMappings     []ReasoningEffortMapping
+	MaxReasoningEffortOverLimit string
 	// 从指定分组复制账号（创建分组后在同一事务内绑定）
 	CopyAccountsFromGroupIDs []int64
 }
@@ -294,12 +304,21 @@ type UpdateGroupInput struct {
 	RequirePrivacySet           *bool
 	MessagesDispatchModelConfig *OpenAIMessagesDispatchModelConfig
 	ModelsListConfig            *GroupModelsListConfig
+	// CodexModelsManifestConfig nil 表示不修改；非 openai 平台会被归一化为关闭。
+	CodexModelsManifestConfig *GroupCodexModelsManifestConfig
 	// RPMLimit 分组 RPM 上限（0 = 不限制），nil 表示未提供不改动。
 	RPMLimit                  *int
 	LongContextPricingEnabled *bool
 	ModelPricing              map[string]GroupModelPricing
 	// FailoverOnAnyError 任意错误换号开关，nil 表示未提供不改动。
 	FailoverOnAnyError *bool
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast *bool // Force OpenAI Fast service tier for group requests
+	FreeOpenAIFast  *bool // Bill OpenAI Fast/priority tier at Standard tier price for group
+	// OpenAI reasoning effort policy (V07-T22): nil means leave unchanged.
+	MaxReasoningEffort          *string
+	ReasoningEffortMappings     *[]ReasoningEffortMapping
+	MaxReasoningEffortOverLimit *string
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64
 }
@@ -326,6 +345,15 @@ type CreateAccountInput struct {
 	// SkipMixedChannelCheck skips the mixed channel risk check when binding groups.
 	// This should only be set when the caller has explicitly confirmed the risk.
 	SkipMixedChannelCheck bool
+}
+
+// ShadowOptions is the input for CreateShadow.
+// The shadow holds no credentials — the scheduler transparently delegates to the parent account's tokens.
+type ShadowOptions struct {
+	Name        string
+	Priority    int
+	Concurrency int
+	GroupIDs    []int64
 }
 
 type UpdateAccountInput struct {
@@ -383,7 +411,7 @@ func dropDeprecatedUpstreamWarningExtra(extra map[string]any) {
 func platformSpecificBulkUpdateFieldsPresent(credentials, extra map[string]any) bool {
 	for _, key := range []string{
 		"openai_compact_mode", "openai_oauth_responses_websockets_v2_mode", "openai_oauth_responses_websockets_v2_enabled",
-		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_identity_mode", "structured_output_mode",
+		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_fingerprint_mode", "structured_output_mode",
 	} {
 		if _, ok := extra[key]; ok {
 			return true
@@ -1881,6 +1909,23 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if platform == "" {
 		platform = PlatformAnthropic
 	}
+	// 固定账号 manifest 配置：账号绑定发生在创建之后，创建时无法校验成员关系，拒绝开启。
+	if normalizeCodexModelsManifestConfig(platform, input.CodexModelsManifestConfig).Enabled {
+		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_CODEX_MODELS_MANIFEST_CONFIG", "codex models manifest config cannot be enabled at group creation; configure it after creation in the group editor")
+	}
+
+	maxReasoningEffort, err := normalizeMaxReasoningEffortForPlatform(platform, input.MaxReasoningEffort)
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_MAX_REASONING_EFFORT", err.Error())
+	}
+	reasoningEffortMappings, err := NormalizeReasoningEffortMappings(platform, input.ReasoningEffortMappings)
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_REASONING_EFFORT_MAPPING", err.Error())
+	}
+	maxReasoningEffortOverLimit, err := normalizeMaxReasoningEffortOverLimitForPlatform(platform, input.MaxReasoningEffortOverLimit)
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_MAX_REASONING_EFFORT_OVER_LIMIT", err.Error())
+	}
 
 	subscriptionType := input.SubscriptionType
 	if subscriptionType == "" {
@@ -2011,12 +2056,19 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		DefaultMappedModel:              input.DefaultMappedModel,
 		MessagesDispatchModelConfig:     normalizeOpenAIMessagesDispatchModelConfig(input.MessagesDispatchModelConfig),
 		ModelsListConfig:                normalizeGroupModelsListConfig(input.ModelsListConfig),
+		CodexModelsManifestConfig:       normalizeCodexModelsManifestConfig(platform, input.CodexModelsManifestConfig),
 		RPMLimit:                        input.RPMLimit,
 		LongContextPricingEnabled:       input.LongContextPricingEnabled,
 		ModelPricing:                    input.ModelPricing,
 		FailoverOnAnyError:              input.FailoverOnAnyError == nil || *input.FailoverOnAnyError,
+		ForceOpenAIFast:                 platform == PlatformOpenAI && input.ForceOpenAIFast,
+		FreeOpenAIFast:                  platform == PlatformOpenAI && input.FreeOpenAIFast,
+		MaxReasoningEffort:              maxReasoningEffort,
+		ReasoningEffortMappings:         reasoningEffortMappings,
+		MaxReasoningEffortOverLimit:     maxReasoningEffortOverLimit,
 	}
 	sanitizeGroupMessagesDispatchFields(group)
+	sanitizeGroupReasoningEffortPolicy(group)
 	if err := s.groupRepo.Create(ctx, group); err != nil {
 		return nil, err
 	}
@@ -2312,6 +2364,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.ModelsListConfig != nil {
 		group.ModelsListConfig = normalizeGroupModelsListConfig(*input.ModelsListConfig)
 	}
+	if input.CodexModelsManifestConfig != nil {
+		group.CodexModelsManifestConfig = *input.CodexModelsManifestConfig
+	}
 	if input.RPMLimit != nil {
 		group.RPMLimit = *input.RPMLimit
 	}
@@ -2324,11 +2379,54 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.FailoverOnAnyError != nil {
 		group.FailoverOnAnyError = *input.FailoverOnAnyError
 	}
+	// OpenAI Fast flags (V07-T34): only for openai platform
+	if input.ForceOpenAIFast != nil && group.Platform == PlatformOpenAI {
+		group.ForceOpenAIFast = *input.ForceOpenAIFast
+	}
+	if input.FreeOpenAIFast != nil && group.Platform == PlatformOpenAI {
+		group.FreeOpenAIFast = *input.FreeOpenAIFast
+	}
+	// V07-T34: only OpenAI groups may carry the Fast flags; clear them whenever
+	// the effective platform is not OpenAI (including platform changes).
+	if group.Platform != PlatformOpenAI {
+		group.ForceOpenAIFast = false
+		group.FreeOpenAIFast = false
+	}
+	// OpenAI reasoning effort policy (V07-T22): validate against the effective platform.
+	if input.MaxReasoningEffort != nil {
+		maxReasoningEffort, err := normalizeMaxReasoningEffortForPlatform(group.Platform, *input.MaxReasoningEffort)
+		if err != nil {
+			return nil, infraerrors.New(http.StatusBadRequest, "INVALID_MAX_REASONING_EFFORT", err.Error())
+		}
+		group.MaxReasoningEffort = maxReasoningEffort
+	}
+	if input.ReasoningEffortMappings != nil {
+		reasoningEffortMappings, err := NormalizeReasoningEffortMappings(group.Platform, *input.ReasoningEffortMappings)
+		if err != nil {
+			return nil, infraerrors.New(http.StatusBadRequest, "INVALID_REASONING_EFFORT_MAPPING", err.Error())
+		}
+		group.ReasoningEffortMappings = reasoningEffortMappings
+	}
+	if input.MaxReasoningEffortOverLimit != nil {
+		overLimit, err := normalizeMaxReasoningEffortOverLimitForPlatform(group.Platform, *input.MaxReasoningEffortOverLimit)
+		if err != nil {
+			return nil, infraerrors.New(http.StatusBadRequest, "INVALID_MAX_REASONING_EFFORT_OVER_LIMIT", err.Error())
+		}
+		group.MaxReasoningEffortOverLimit = overLimit
+	}
+	sanitizeGroupReasoningEffortPolicy(group)
 	// 平台或图片生成开关改变后，按张计费开关不再适用时自动关闭（上游 fd998129e）。
 	if !imageCountBillingAllowed(group.Platform, group.AllowImageGeneration) {
 		group.ImageCountBilling = false
 	}
 	sanitizeGroupMessagesDispatchFields(group)
+	// 固定账号 manifest 配置：按最终平台归一化；仅在本次显式携带配置时校验成员关系。
+	group.CodexModelsManifestConfig = normalizeCodexModelsManifestConfig(group.Platform, group.CodexModelsManifestConfig)
+	if input.CodexModelsManifestConfig != nil {
+		if err := s.validateCodexModelsManifestConfig(ctx, id, group.CodexModelsManifestConfig); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := s.groupRepo.Update(ctx, group); err != nil {
 		return nil, err
@@ -2844,6 +2942,11 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err != nil {
 		return nil, err
 	}
+	accountExtra, err = normalizeOpenAIAutoResetCreditExtra(input.Platform, input.Type, false, accountExtra)
+	if err != nil {
+		return nil, err
+	}
+	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	// 绑定分组
 	groupIDs := input.GroupIDs
 	// 如果没有指定分组,自动绑定对应平台的默认分组
@@ -2963,6 +3066,108 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	return account, nil
 }
 
+// CreateShadow 为指定 OpenAI OAuth 母账号创建 spark 维度影子账号（一母一影）。
+// 安全不变量：Credentials 恒不含 auth token（仅 model_mapping）。
+func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opts ShadowOptions) (*Account, error) {
+	parent, err := s.accountRepo.GetByID(ctx, parentID)
+	if err != nil {
+		return nil, fmt.Errorf("get parent account: %w", err)
+	}
+	if !parent.IsOpenAIOAuth() {
+		return nil, infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_INVALID_PARENT",
+			"spark shadow requires an OpenAI OAuth parent account")
+	}
+	// 母账号本身不能是影子，否则会建出二级影子——resolveCredentialAccount 只解一层。
+	if parent.IsCredentialShadow() {
+		return nil, infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_PARENT_IS_SHADOW",
+			"spark shadow parent must be a real account, not another spark shadow")
+	}
+
+	shadows, err := s.accountRepo.ListShadowsByParent(ctx, parentID)
+	if err != nil {
+		return nil, fmt.Errorf("check existing spark shadows: %w", err)
+	}
+	if len(shadows) > 0 {
+		return nil, infraerrors.New(http.StatusConflict, "SPARK_SHADOW_ALREADY_EXISTS",
+			"parent account already has a spark shadow account")
+	}
+
+	// 未指定分组时继承母账号分组；母账号无分组再回落 openai-default。
+	groupIDs := opts.GroupIDs
+	if len(groupIDs) > 0 {
+		if s.groupRepo != nil {
+			if err := s.validateGroupIDsExist(ctx, groupIDs); err != nil {
+				return nil, err
+			}
+		}
+	} else if len(parent.GroupIDs) > 0 {
+		groupIDs = append([]int64(nil), parent.GroupIDs...)
+	} else if s.groupRepo != nil {
+		defaultGroupName := PlatformOpenAI + "-default"
+		if groups, gerr := s.groupRepo.ListActiveByPlatform(ctx, PlatformOpenAI); gerr == nil {
+			for _, g := range groups {
+				if g.Name == defaultGroupName {
+					groupIDs = []int64{g.ID}
+					break
+				}
+			}
+		}
+	}
+
+	name := strings.TrimSpace(opts.Name)
+	if name == "" {
+		name = parent.Name + " (Spark)"
+	}
+	if runes := []rune(name); len(runes) > 100 {
+		name = string(runes[:100])
+	}
+	// 并发/优先级未指定（<=0）时继承母账号：0 会被限流器当成"无限并发"，
+	// 且调度比较是"数值越小越优先"，直写 0 会让影子意外抢到最高优先级。
+	concurrency := opts.Concurrency
+	if concurrency <= 0 {
+		concurrency = parent.Concurrency
+	}
+	priority := opts.Priority
+	if priority <= 0 {
+		priority = parent.Priority
+	}
+	shadow := &Account{
+		Name:            name,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		Status:          StatusActive,
+		Credentials:     map[string]any{"model_mapping": defaultSparkShadowModelMapping()},
+		ParentAccountID: &parentID,
+		QuotaDimension:  QuotaDimensionSpark,
+		ProxyID:         parent.ProxyID,
+		Priority:        priority,
+		Concurrency:     concurrency,
+		Schedulable:     true,
+	}
+
+	if err := s.accountRepo.Create(ctx, shadow); err != nil {
+		if existing, qerr := s.accountRepo.ListShadowsByParent(ctx, parentID); qerr == nil && len(existing) > 0 {
+			return nil, infraerrors.New(http.StatusConflict, "SPARK_SHADOW_ALREADY_EXISTS",
+				"parent account already has a spark shadow account")
+		}
+		return nil, fmt.Errorf("create spark shadow: %w", err)
+	}
+
+	// create+bind 非单一事务：绑组失败做 best-effort 补偿删除，避免半成品影子挡住重试。
+	if len(groupIDs) > 0 {
+		if err := s.accountRepo.BindGroups(ctx, shadow.ID, groupIDs); err != nil {
+			if delErr := s.accountRepo.Delete(context.WithoutCancel(ctx), shadow.ID); delErr != nil {
+				slog.Error("spark_shadow_bind_groups_rollback_failed",
+					"shadow_id", shadow.ID, "parent_id", parentID, "delete_err", delErr)
+			}
+			return nil, fmt.Errorf("bind groups for spark shadow: %w", err)
+		}
+		shadow.GroupIDs = groupIDs
+	}
+
+	return shadow, nil
+}
+
 func normalizeGrokOAuthAccountConcurrency(platform, accountType string, concurrency int) int {
 	if platform == PlatformGrok && accountType == AccountTypeOAuth && concurrency <= 0 {
 		return 1
@@ -3022,17 +3227,26 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
 		account.Credentials = SanitizeStoredCredentials(MergePreservingSensitiveCreds(account.Credentials, input.Credentials))
 	}
-	// Extra 使用 map：需要区分“未提供(nil)”与“显式清空({})”。
+	// Extra 使用 map：需要区分"未提供(nil)"与"显式清空({})"。
 	// 关闭配额限制时前端会删除 quota_* 键并提交 extra:{}，此时也必须落库。
 	if input.Extra != nil {
 		normalizedExtra, normalizeErr := normalizeGrokMediaEligibilityUpdateExtra(account, input, input.Extra)
 		if normalizeErr != nil {
 			return nil, normalizeErr
 		}
+		effectiveType := account.Type
+		if input.Type != "" {
+			effectiveType = input.Type
+		}
+		normalizedExtra, normalizeErr = normalizeOpenAIAutoResetCreditExtra(account.Platform, effectiveType, account.IsShadow(), normalizedExtra)
+		if normalizeErr != nil {
+			return nil, normalizeErr
+		}
 		input.Extra = normalizedExtra
+		input.Extra = prepareCodexFingerprintExtraForUpdate(account, input.Extra)
 		dropDeprecatedUpstreamWarningExtra(input.Extra)
 		// 保留配额用量字段，防止编辑账号时意外重置
-		for _, key := range []string{"quota_used", "quota_daily_used", "quota_daily_start", "quota_weekly_used", "quota_weekly_start"} {
+		for _, key := range []string{"quota_used", "quota_daily_used", "quota_daily_start", "quota_weekly_used", "quota_weekly_start", OpenAIAutoResetCreditStateExtraKey} {
 			if v, ok := account.Extra[key]; ok {
 				input.Extra[key] = v
 			}
@@ -3173,6 +3387,8 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if err := ValidateUpstreamRequestIDHeaderExtra(input.Extra); err != nil {
 		return nil, err
 	}
+	// 自动用卡的运行态与配置只能经由账号编辑入口校验写入，批量编辑不得伪造。
+	input.Extra = stripOpenAIAutoResetCreditManagedExtra(input.Extra, true)
 	// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
 	if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
 		return nil, err
@@ -3230,8 +3446,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// Prepare bulk updates for columns and JSONB fields.
 	dropDeprecatedUpstreamWarningExtra(input.Extra)
 	repoUpdates := AccountBulkUpdate{
-		Credentials: SanitizeStoredCredentials(input.Credentials),
-		Extra:       input.Extra,
+		Credentials:                SanitizeStoredCredentials(input.Credentials),
+		Extra:                      input.Extra,
+		EnsureCodexFingerprintSeed: true,
 	}
 	if input.Name != "" {
 		repoUpdates.Name = &input.Name
@@ -4185,6 +4402,12 @@ func (e *MixedChannelError) Error() string {
 }
 
 func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) error {
+	// 影子没有独立额度可重置；重置请求若落到母账号，影子会随母账号状态一起恢复。
+	// 查询失败时不做拦截，保持原子重置的原有错误路径（不额外引入一次必失败的前置读）。
+	if account, err := s.accountRepo.GetByID(ctx, id); err == nil && account.IsShadow() {
+		return infraerrors.New(http.StatusBadRequest, "SPARK_SHADOW_QUOTA_RESET_REJECTED",
+			"spark shadow accounts have no quota to reset; reset the parent account instead")
+	}
 	return s.accountRepo.ResetQuotaUsedAndClearRateLimitCooldown(ctx, id)
 }
 

@@ -60,21 +60,31 @@ func TestOpenAIForwardAC136RetriesRejectedCacheHintOnce(t *testing.T) {
 			for _, secondRejects := range []bool{false, true} {
 				name, status, responseBody := "success", http.StatusOK, success
 				if secondRejects {
-					name, status, responseBody = "budget exhausted", http.StatusBadRequest, topLevelRejection
+					name, status, responseBody = "rejection repeats", http.StatusBadRequest, topLevelRejection
 				}
 				t.Run(name, func(t *testing.T) {
 					response := func(code int, payload string) *http.Response {
 						return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}
 					}
-					upstream := &httpUpstreamRecorder{responses: []*http.Response{
-						response(http.StatusBadRequest, indexedRejection), response(status, responseBody), response(http.StatusOK, success),
-					}}
+					responses := []*http.Response{
+						response(http.StatusBadRequest, indexedRejection), response(status, responseBody),
+					}
+					if secondRejects {
+						responses = append(responses, response(http.StatusBadRequest, topLevelRejection))
+					} else {
+						responses = append(responses, response(http.StatusOK, success))
+					}
+					upstream := &httpUpstreamRecorder{responses: responses}
 					svc := newOpenAIImageGenerationControlTestService(upstream)
 					c, rec := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")
 					account := newOpenAIImageGenerationControlTestAccount()
 					account.Extra = map[string]any{"openai_passthrough": tc.passthrough}
 					result, err := svc.Forward(t.Context(), c, account, []byte(body))
-					require.Len(t, upstream.bodies, 2)
+					wantBodies := 2
+					if secondRejects {
+						wantBodies = 3
+					}
+					require.Len(t, upstream.bodies, wantBodies)
 					require.True(t, gjson.GetBytes(upstream.bodies[0], "input.0.prompt_cache_breakpoint").Bool())
 					require.False(t, gjson.GetBytes(upstream.bodies[1], "input.0.prompt_cache_breakpoint").Exists())
 					require.True(t, gjson.GetBytes(upstream.bodies[1], "prompt_cache_breakpoint").Bool())
@@ -128,7 +138,50 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyAC136(t *testing.T) {
 			}
 			budget := newOpenAIResponsesRejectedFieldRetryState(body)
 			require.True(t, budget.Allow(got))
-			require.False(t, budget.Allow(append(append([]byte(nil), got...), ' ')))
+			require.False(t, budget.Allow(got), "the same repaired body must not consume a second retry")
 		})
 	}
+}
+
+func TestOpenAIResponsesRejectedFieldRetryStateRejectsDuplicateBodyAndCap(t *testing.T) {
+	state := newOpenAIResponsesRejectedFieldRetryState([]byte(`{"initial":true}`))
+	seen := map[string]struct{}{}
+	for attempt := 0; attempt < maxOpenAIResponsesRejectedFieldRetries; attempt++ {
+		body := []byte(`{"attempt":` + strconv.Itoa(attempt) + `}`)
+		require.True(t, state.Allow(body))
+		seen[string(body)] = struct{}{}
+	}
+	for body := range seen {
+		require.False(t, state.Allow([]byte(body)), "duplicate body must not consume more budget")
+	}
+	require.False(t, state.Allow([]byte(`{"attempt":"overflow"}`)), "budget must cap at maxOpenAIResponsesRejectedFieldRetries")
+}
+
+func TestOpenAIResponsesRejectedFieldRetryStateForRequestSharesBoundedBudgetAcrossAccounts(t *testing.T) {
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")
+	initialBody := []byte(`{"account":0}`)
+	accountA := openAIResponsesRejectedFieldRetryStateForRequest(c, initialBody)
+	accountB := openAIResponsesRejectedFieldRetryStateForRequest(c, initialBody)
+	require.NotSame(t, accountA, accountB)
+
+	for attempt := 1; attempt <= maxOpenAIResponsesRejectedFieldRetries; attempt++ {
+		state := accountA
+		if attempt%2 == 0 {
+			state = accountB
+		}
+		require.True(t, state.Allow([]byte(`{"account":`+strconv.Itoa(attempt)+`}`)), "attempt %d", attempt)
+	}
+	require.False(t, openAIResponsesRejectedFieldRetryStateForRequest(c, initialBody).Allow([]byte(`{"account":"overflow"}`)))
+}
+
+func TestOpenAIResponsesRejectedFieldRetryStateForRequestAllowsSameTransformAcrossAccounts(t *testing.T) {
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")
+	initialBody := []byte(`{"initial":true}`)
+	accountA := openAIResponsesRejectedFieldRetryStateForRequest(c, initialBody)
+	accountB := openAIResponsesRejectedFieldRetryStateForRequest(c, initialBody)
+	transformed := []byte(`{"transformed":true}`)
+
+	require.True(t, accountA.Allow(transformed))
+	require.True(t, accountB.Allow(transformed), "a later account may apply the same transform")
+	require.False(t, accountB.Allow(transformed), "a duplicate body is rejected per guard")
 }

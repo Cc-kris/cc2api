@@ -65,6 +65,11 @@ func (s *OpenAIGatewayService) openAIAlphaSearchURL(account *Account) (string, e
 	switch account.Type {
 	case AccountTypeOAuth:
 		return chatgptCodexAlphaSearchURL, nil
+	case AccountTypeSetupToken:
+		if account.IsOpenAIOAuthLike() {
+			return chatgptCodexAlphaSearchURL, nil
+		}
+		return openaiPlatformAPIURL, nil
 	case AccountTypeAPIKey:
 		baseURL := account.GetOpenAIBaseURL()
 		if baseURL == "" {
@@ -120,11 +125,9 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if account.Type == AccountTypeOAuth {
+	if account.UsesOpenAICodexProtocol() {
 		req.Host = "chatgpt.com"
-		if accountID := strings.TrimSpace(account.GetChatGPTAccountID()); accountID != "" {
-			req.Header.Set("ChatGPT-Account-Id", accountID)
-		}
+		setOpenAIChatGPTAccountHeaders(req.Header, account)
 		if c != nil && c.Request != nil {
 			if metadata := strings.TrimSpace(c.GetHeader("X-Codex-Turn-Metadata")); metadata != "" {
 				req.Header.Set("X-Codex-Turn-Metadata", metadata)

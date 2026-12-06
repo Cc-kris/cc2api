@@ -88,7 +88,7 @@ func TestOpenAIImages_AC150PreservesSingleUpstreamFailure(t *testing.T) {
 				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: key.User.ID, Concurrency: 1})
 				h.Images(c)
 			})
-			body := fmt.Sprintf(`{"model":"gpt-image-2","prompt":"a synthetic picture","stream":%t}`, tc.stream)
+			body := fmt.Sprintf(`{"model":"gpt-image-1","prompt":"a synthetic picture","stream":%t}`, tc.stream)
 			request := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
 			request.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()

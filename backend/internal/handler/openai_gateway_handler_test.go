@@ -20,6 +20,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/repository" //nolint:depguard // integration tests exercise the real upstream adapter
@@ -31,6 +32,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestOpenAIHandleStreamingAwareError_JSONEscaping(t *testing.T) {
@@ -1372,6 +1375,12 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 			return
 		}
 
+		if gjson.GetBytes(payload, "tools.0.name").String() == "imagegen" {
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_http_e2e\",\"type\":\"function_call\",\"name\":\"imagegen\",\"call_id\":\"call_http_e2e\",\"arguments\":\"{}\"}}\n\n"+
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_extension_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"fc_http_e2e\",\"type\":\"function_call\",\"name\":\"imagegen\",\"call_id\":\"call_http_e2e\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n")
+			return
+		}
+
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}}\n\n"+
 			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http_e2e\",\"model\":\"gpt-5.4\",\"output\":[{\"id\":\"ig_http_e2e\",\"type\":\"image_generation_call\",\"result\":\"aW1hZ2U=\",\"size\":\"1024x1024\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"output_tokens_details\":{\"image_tokens\":1}}}}\n\n")
 	}))
@@ -1398,7 +1407,8 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 				"gpt-5.5":       "gpt-image-2",
 			}},
 			FeaturesConfig: map[string]any{"codex_image_generation_bridge": map[string]any{
-				service.PlatformOpenAI: true,
+				service.PlatformOpenAI:  true,
+				"orchestrator_group_id": int64(4302),
 			}},
 		}},
 		groupPlatforms: map[int64]string{groupID: service.PlatformOpenAI},
@@ -1432,22 +1442,11 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
 	router.POST("/openai/v1/responses", h.Responses)
 
-	// Codex first attempts WebSocket. A channel-managed image group must reject
-	// the upgrade before accepting it so the client can natively retry over HTTP.
-	upgradeReq := httptest.NewRequest(http.MethodGet, "/openai/v1/responses", nil)
-	upgradeReq.Header.Set("Connection", "Upgrade")
-	upgradeReq.Header.Set("Upgrade", "websocket")
-	upgradeReq.Header.Set("User-Agent", "Codex Desktop/0.144.0-alpha.4 Windows")
-	upgradeRecorder := httptest.NewRecorder()
-	router.ServeHTTP(upgradeRecorder, upgradeReq)
-	require.Equal(t, http.StatusUpgradeRequired, upgradeRecorder.Code)
-	require.Contains(t, upgradeRecorder.Body.String(), "Codex image channels require HTTPS Responses transport")
-	select {
-	case <-upstreamPayload:
-		require.Fail(t, "WebSocket handshake rejection must not call an upstream account")
-	default:
-	}
-
+	// Upstream 9002412fe removes the blanket 426 handshake rejection: Codex may
+	// open a WS for the channel, and a hosted-image first frame falls back to the
+	// HTTP Responses stream inside the accepted connection (covered by the
+	// openai_gateway_handler_codex_ws_t06_test.go cases). This test keeps the
+	// HTTP-side contract for the same channel.
 	metadata := `{"request_kind":"turn","thread_source":"user"}`
 	body := []byte(`{"model":"gpt-5.6-terra","stream":true,"client_metadata":{"x-codex-turn-metadata":` + strconv.Quote(metadata) + `},"input":"draw a blue paper airplane","tools":[{"type":"image_generation"}]}`)
 	req := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(body))
@@ -1474,13 +1473,16 @@ func TestOpenAIResponses_CodexImageBridgeFallsBackToHTTPAndRoutesRequests(t *tes
 	extensionRecorder := httptest.NewRecorder()
 	router.ServeHTTP(extensionRecorder, extensionReq)
 	require.Equal(t, http.StatusOK, extensionRecorder.Code)
-	require.Contains(t, extensionRecorder.Body.String(), `"type":"image_generation_call"`)
-	require.NotContains(t, extensionRecorder.Body.String(), `"namespace":"image_gen"`)
+	require.Contains(t, extensionRecorder.Body.String(), `"namespace":"image_gen"`)
+	require.Contains(t, extensionRecorder.Body.String(), `"name":"imagegen"`)
+	// The extension turn runs on the channel's text orchestrator group, so it
+	// forwards to the text model with the local imagegen function, not to the
+	// image group.
 	extensionForwarded := <-upstreamPayload
-	require.Equal(t, "gpt-image-2", gjson.GetBytes(extensionForwarded, "model").String())
-	extensionUsage := <-usageRepo.created
-	require.Equal(t, int64(9902), extensionUsage.AccountID)
-	require.Equal(t, 1, extensionUsage.ImageCount)
+	require.Equal(t, "gpt-5.6-terra", gjson.GetBytes(extensionForwarded, "model").String())
+	require.Equal(t, "function", gjson.GetBytes(extensionForwarded, "tools.0.type").String())
+	require.Equal(t, "imagegen", gjson.GetBytes(extensionForwarded, "tools.0.name").String())
+	require.Equal(t, "auto", gjson.GetBytes(extensionForwarded, "tool_choice").String())
 
 	// Older Codex image turns explicitly advertise image_generation and retain
 	// the hosted image contract.
@@ -1822,6 +1824,12 @@ func (s *openAIWSSilentRetryAccountRepoStub) ListByGroup(ctx context.Context, gr
 	return accounts, nil
 }
 
+// ListSchedulableByGroupID lets the Codex manifest's configured-model lookup
+// run against this stub without dereferencing the embedded nil repository.
+func (s *openAIWSSilentRetryAccountRepoStub) ListSchedulableByGroupID(ctx context.Context, groupID int64) ([]service.Account, error) {
+	return s.ListByGroup(ctx, groupID)
+}
+
 func (s *openAIWSSilentRetryAccountRepoStub) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
 	accounts := make([]service.Account, 0, len(s.accounts))
 	for _, account := range s.accounts {
@@ -2015,11 +2023,25 @@ func TestOpenAIImages_5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 	})
 	router.POST("/v1/images/generations", h.Images)
 
-	body := []byte(`{"model":"gpt-image-2","prompt":"draw a cat","response_format":"b64_json"}`)
+	body := []byte(`{"model":"gpt-image-2","prompt":"draw a cat","response_format":"b64_json","quality":"high","size":"1536x1024"}`)
+	core, observedLogs := observer.New(zap.DebugLevel)
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(logger.IntoContext(req.Context(), zap.New(core)))
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
+
+	// V07-T39 / AC73: account selection logs the requested quality and size,
+	// but never the prompt.
+	accountSelectingLogs := observedLogs.FilterMessage("openai.images.account_selecting").All()
+	require.NotEmpty(t, accountSelectingLogs)
+	loggedFields := make(map[string]string)
+	for _, field := range accountSelectingLogs[0].Context {
+		loggedFields[field.Key] = field.String
+	}
+	require.Equal(t, "high", loggedFields["img_quality"])
+	require.Equal(t, "1536x1024", loggedFields["img_size"])
+	require.NotContains(t, loggedFields, "prompt")
 
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.Equal(t, "aW1hZ2U=", gjson.Get(recorder.Body.String(), "data.0.b64_json").String())
@@ -2124,7 +2146,7 @@ func TestOpenAIImages_OAuth5xxSkipsSameAccountReplayAndFailsOver(t *testing.T) {
 	})
 	router.POST("/v1/images/generations", h.Images)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader([]byte(`{"model":"gpt-image-2","prompt":"draw a cat","response_format":"b64_json"}`)))
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader([]byte(`{"model":"gpt-image-1","prompt":"draw a cat","response_format":"b64_json"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)

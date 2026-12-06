@@ -1,0 +1,83 @@
+package repository
+
+import (
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/migrations"
+	"github.com/stretchr/testify/require"
+)
+
+// concurrentIndexCreatePattern 匹配 *_notx.sql 中的 CREATE [UNIQUE] INDEX CONCURRENTLY
+// [IF NOT EXISTS] [schema.]<name>，兼顾带引号的标识符；漏掉任一写法都会让防护空转。
+var concurrentIndexCreatePattern = regexp.MustCompile(
+	`(?i)CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)?"?([A-Za-z_][A-Za-z0-9_]*)"?`,
+)
+
+// invalidIndexCleanupScanFrom 是需要登记失效索引清理的最低迁移序号（含）。
+// 设为 1 以覆盖全部 *_notx.sql，包括 062/072/076/078/120 等旧的 CONCURRENTLY 索引迁移。
+const invalidIndexCleanupScanFrom = 1
+
+// TestUsageLogAuditIndexMigrationsCoverAllConcurrentIndexes 防止新增的 CONCURRENTLY 索引迁移漏登记。
+// 漏登记时 CONCURRENTLY 建索引失败留下的 INVALID 索引会被 IF NOT EXISTS 跳过，唯一约束永远不生效。
+func TestUsageLogAuditIndexMigrationsCoverAllConcurrentIndexes(t *testing.T) {
+	entries, err := migrations.FS.ReadDir(".")
+	require.NoError(t, err)
+
+	var scanned []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, nonTransactionalMigrationSuffix) {
+			continue
+		}
+		seq, err := strconv.Atoi(strings.SplitN(name, "_", 2)[0])
+		if err != nil || seq < invalidIndexCleanupScanFrom {
+			continue
+		}
+		scanned = append(scanned, name)
+
+		body, err := migrations.FS.ReadFile(name)
+		require.NoError(t, err)
+
+		var created []string
+		for _, m := range concurrentIndexCreatePattern.FindAllStringSubmatch(string(body), -1) {
+			created = append(created, m[1])
+		}
+		if len(created) == 0 {
+			continue
+		}
+
+		registered := usageLogAuditIndexMigrations[name]
+		for _, indexName := range created {
+			require.Containsf(t, registered, indexName,
+				"%s creates index %s CONCURRENTLY but migrations_runner.go usageLogAuditIndexMigrations does not register it; "+
+					"a failed build leaves an INVALID index that IF NOT EXISTS will skip", name, indexName)
+		}
+	}
+
+	// 确认扫描范围确实覆盖了旧迁移与新迁移，避免目录变化后测试空转通过。
+	require.Contains(t, scanned, "062_add_scheduler_and_usage_composite_indexes_notx.sql")
+	require.Contains(t, scanned, "284_account_spark_shadow_indexes_notx.sql")
+}
+
+// TestConcurrentIndexCreatePatternMatchesVariants 固化匹配器覆盖面：不能只认
+// IF NOT EXISTS 或未加引号的写法，否则新增迁移可能绕过登记检查。
+func TestConcurrentIndexCreatePatternMatchesVariants(t *testing.T) {
+	cases := map[string][]string{
+		"CREATE INDEX CONCURRENTLY idx_a ON t(x);":                            {"idx_a"},
+		"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_b ON t(x);":        {"uq_b"},
+		"create unique index concurrently if not exists public.uq_c on t(x);": {"uq_c"},
+		`CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "uq_d" ON t(x);`:      {"uq_d"},
+		"CREATE INDEX idx_e ON t(x);":                                         nil,
+		"DROP INDEX CONCURRENTLY IF EXISTS uq_f;":                             nil,
+	}
+	for sql, want := range cases {
+		var got []string
+		for _, m := range concurrentIndexCreatePattern.FindAllStringSubmatch(sql, -1) {
+			got = append(got, m[1])
+		}
+		require.Equal(t, want, got, sql)
+	}
+}

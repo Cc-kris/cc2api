@@ -1214,6 +1214,7 @@
               >
                 <div class="mb-3 flex items-center justify-between">
                   <span
+                    :id="`openai-fast-rule-title-${ruleIndex}`"
                     class="text-sm font-medium text-gray-900 dark:text-white"
                   >
                     {{
@@ -1259,6 +1260,7 @@
                           | 'all'
                           | 'priority'
                           | 'flex'
+                          | 'missing'
                       "
                       :options="openaiFastPolicyTierOptions"
                     />
@@ -1274,7 +1276,11 @@
                     <Select
                       :modelValue="rule.action"
                       @update:modelValue="
-                        rule.action = $event as 'pass' | 'filter' | 'block'
+                        rule.action = $event as
+                          | 'pass'
+                          | 'filter'
+                          | 'block'
+                          | 'force_priority'
                       "
                       :options="openaiFastPolicyActionOptions"
                     />
@@ -1299,6 +1305,36 @@
                       :options="openaiFastPolicyScopeOptions"
                     />
                   </div>
+                </div>
+
+                <!-- Rule summary -->
+                <p
+                  class="mt-3 text-xs text-gray-600 dark:text-gray-300"
+                  role="region"
+                  :id="`openai-fast-rule-summary-${ruleIndex}`"
+                  :aria-labelledby="`openai-fast-rule-title-${ruleIndex}`"
+                >
+                  {{ openaiFastPolicyRuleSummary(rule) }}
+                </p>
+
+                <!-- User scope -->
+                <div class="mt-3">
+                  <label
+                    class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                  >
+                    {{ t("admin.settings.openaiFastPolicy.userScope") }}
+                  </label>
+                  <OpenAIFastPolicyUserSelector
+                    :modelValue="rule.user_ids ?? []"
+                    @update:modelValue="rule.user_ids = $event"
+                  />
+                  <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    {{
+                      rule.user_ids && rule.user_ids.length > 0
+                        ? t("admin.settings.openaiFastPolicy.userScopeHint")
+                        : t("admin.settings.openaiFastPolicy.userScopeAll")
+                    }}
+                  </p>
                 </div>
 
                 <!-- Error Message (only when action=block) -->
@@ -3920,6 +3956,40 @@
               </p>
             </div>
             <div class="space-y-5 p-6">
+              <!-- OpenAI Responses 首 token 统计 -->
+              <div class="border-b border-gray-100 pb-5 dark:border-dark-700">
+                <label
+                  for="openai-ttft-mode"
+                  class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                >
+                  {{ t("admin.settings.gatewayForwarding.openaiTTFTMode") }}
+                </label>
+                <select
+                  id="openai-ttft-mode"
+                  v-model="form.openai_ttft_mode"
+                  class="input mt-2 w-full"
+                  data-testid="openai-ttft-mode"
+                >
+                  <option value="semantic">
+                    {{
+                      t(
+                        "admin.settings.gatewayForwarding.openaiTTFTModeSemantic",
+                      )
+                    }}
+                  </option>
+                  <option value="visible">
+                    {{
+                      t(
+                        "admin.settings.gatewayForwarding.openaiTTFTModeVisible",
+                      )
+                    }}
+                  </option>
+                </select>
+                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t("admin.settings.gatewayForwarding.openaiTTFTModeHint") }}
+                </p>
+              </div>
+
               <!-- Fingerprint Unification -->
               <div class="flex items-center justify-between">
                 <div>
@@ -7534,6 +7604,7 @@ import GroupBadge from "@/components/common/GroupBadge.vue";
 import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
+import OpenAIFastPolicyUserSelector from "@/components/admin/settings/OpenAIFastPolicyUserSelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
@@ -8032,6 +8103,7 @@ const form = reactive<SettingsForm>({
   openai_advanced_scheduler_enabled: false,
   account_scheduling_thresholds: { openai: 100, anthropic: 100, grok: 100 },
   // Gateway forwarding behavior
+  openai_ttft_mode: "semantic",
   enable_fingerprint_unification: true,
   enable_metadata_passthrough: false,
   enable_anthropic_cache_ttl_1h_injection: false,
@@ -8900,6 +8972,7 @@ async function loadSettings(): Promise<boolean> {
       openaiFastPolicyForm.rules =
         settings.openai_fast_policy_settings.rules.map((rule) => ({
           ...rule,
+          user_ids: rule.user_ids ? [...rule.user_ids] : [],
           model_whitelist: rule.model_whitelist
             ? [...rule.model_whitelist]
             : [],
@@ -9381,6 +9454,8 @@ async function saveSettings() {
       min_claude_code_version: form.min_claude_code_version,
       max_claude_code_version: form.max_claude_code_version,
       allow_ungrouped_key_scheduling: form.allow_ungrouped_key_scheduling,
+      openai_ttft_mode:
+        form.openai_ttft_mode === "visible" ? "visible" : "semantic",
       enable_fingerprint_unification: form.enable_fingerprint_unification,
       enable_metadata_passthrough: form.enable_metadata_passthrough,
       enable_anthropic_cache_ttl_1h_injection:
@@ -9481,6 +9556,9 @@ async function saveSettings() {
             service_tier: rule.service_tier,
             action: rule.action,
             scope: rule.scope,
+            user_ids: rule.user_ids?.length
+              ? [...new Set(rule.user_ids)]
+              : undefined,
             error_message:
               rule.action === "block" ? rule.error_message : undefined,
             model_whitelist: hasWhitelist ? whitelist : undefined,
@@ -10011,13 +10089,44 @@ const openaiFastPolicyTierOptions = computed(() => [
     label: t("admin.settings.openaiFastPolicy.tierPriority"),
   },
   { value: "flex", label: t("admin.settings.openaiFastPolicy.tierFlex") },
+  { value: "missing", label: t("admin.settings.openaiFastPolicy.tierMissing") },
 ]);
 
 const openaiFastPolicyActionOptions = computed(() => [
   { value: "pass", label: t("admin.settings.openaiFastPolicy.actionPass") },
   { value: "filter", label: t("admin.settings.openaiFastPolicy.actionFilter") },
   { value: "block", label: t("admin.settings.openaiFastPolicy.actionBlock") },
+  {
+    value: "force_priority",
+    label: t("admin.settings.openaiFastPolicy.actionForcePriority"),
+  },
 ]);
+
+function openaiFastPolicyActionLabel(action: string): string {
+  const option = openaiFastPolicyActionOptions.value.find(
+    (o) => o.value === action,
+  );
+  return option ? String(option.label) : action;
+}
+
+// Summarizes a rule's target and fallback actions. Blank target patterns are
+// dropped first, so a rule whose only patterns are blank applies to all models.
+function openaiFastPolicyRuleSummary(rule: OpenAIFastPolicyRule): string {
+  const patterns = (rule.model_whitelist || [])
+    .map((p) => p.trim())
+    .filter((p) => p !== "");
+  const action = openaiFastPolicyActionLabel(rule.action);
+  if (patterns.length === 0) {
+    return t("admin.settings.openaiFastPolicy.summaryAllModels", { action });
+  }
+  const fallback = rule.fallback_action
+    ? openaiFastPolicyActionLabel(rule.fallback_action)
+    : t("admin.settings.openaiFastPolicy.summaryNoFallback");
+  return t("admin.settings.openaiFastPolicy.summaryTarget", {
+    action,
+    fallback,
+  });
+}
 
 const openaiFastPolicyScopeOptions = computed(() => [
   { value: "all", label: t("admin.settings.openaiFastPolicy.scopeAll") },
@@ -10034,6 +10143,7 @@ function addOpenAIFastPolicyRule() {
     service_tier: "priority",
     action: "filter",
     scope: "all",
+    user_ids: [],
     error_message: "",
     model_whitelist: [],
     fallback_action: "pass",

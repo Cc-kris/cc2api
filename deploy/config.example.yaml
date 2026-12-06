@@ -81,6 +81,32 @@ announcement_translation:
   timeout_seconds: 90
 
 # =============================================================================
+# Image Storage (Optional)
+# 图片存储（可选）：异步图片任务结果上传到 S3 兼容对象存储
+# 凭证请通过环境变量 IMAGE_STORAGE_ACCESS_KEY_ID / IMAGE_STORAGE_SECRET_ACCESS_KEY 注入，不要把真实密钥写入本文件。
+# =============================================================================
+image_storage:
+  # 是否启用异步图片任务；还需 bucket 与凭证齐全，否则异步生图接口整体禁用
+  enabled: false
+  # S3 兼容端点，例如 Cloudflare R2: https://<account_id>.r2.cloudflarestorage.com
+  endpoint: ""
+  # 区域，R2 使用 "auto"
+  region: "auto"
+  bucket: ""
+  access_key_id: ""
+  secret_access_key: ""
+  # 对象 key 前缀
+  prefix: "images/"
+  # 路径风格访问（MinIO 等）
+  force_path_style: false
+  # 配置后返回 public_base_url/key 直链；留空则返回 presigned URL
+  public_base_url: ""
+  # presigned URL 有效期（小时），仅 public_base_url 为空时生效
+  presign_expiry_hours: 24
+  # 下载上游图片 URL 的字节上限
+  max_download_bytes: 33554432
+
+# =============================================================================
 # CORS Configuration
 # 跨域资源共享 (CORS) 配置
 # =============================================================================
@@ -339,6 +365,15 @@ gateway:
       # Opt-in reset proximity and quota headroom signals; zero preserves existing scoring.
       reset: 0.0
       quota_headroom: 0.0
+  # OpenAI 高级调度器补充配置
+  openai_scheduler:
+    # 是否允许 session_hash sticky 在账号健康度恶化时临时逃逸；false 可一键回退旧行为
+    sticky_escape_enabled: true
+    # TTFT EWMA 超过该阈值（毫秒）时跳过 sticky，默认 15s，避免轻微抖动就逃逸
+    sticky_escape_ttft_ms: 15000
+    # 错误率 EWMA 超过该阈值时跳过 sticky，默认 0.5，仅在明显降级时触发；
+    # 显式写 0 表示「任何错误即逃逸」（不再被回填为 0.5），0 是有效配置值
+    sticky_escape_error_rate: 0.5
   # OpenAI HTTP upstream protocol strategy.
   # OpenAI HTTP 上游协议策略（默认 HTTP/2；代理明确不兼容时可临时回退 HTTP/1.1）。
   openai_http2:
@@ -401,6 +436,9 @@ gateway:
   # Image stream keepalive interval (seconds), 0=disable; independent from ordinary text streams
   # 图片流式 keepalive 间隔（秒），0=禁用；独立于普通文本流式
   image_stream_keepalive_interval: 10
+  # Non-streaming Images JSON keepalive interval (seconds), 0=disable; commits HTTP 200 after the first heartbeat
+  # 图片非流式 JSON keepalive 间隔（秒），0=禁用；首个心跳后 HTTP 状态会固化为 200
+  image_nonstream_keepalive_interval: 0
   # Image generation independent concurrency limiter (process-local, default disabled)
   # 图片生成独立并发限制（进程级，默认关闭；多实例总上限约为实例数×该值）
   image_concurrency:

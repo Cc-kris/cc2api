@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,12 +76,17 @@ func newUpstreamModelSyncUpstreamError(message string, err error) error {
 }
 
 // UpstreamModelCatalog preserves the existing models DTO with Grok-only provenance.
+// Metadata carries the capability metadata retained or discovered by this sync;
+// it is computed in-memory because the fork has no models.dev enrichment layer.
 type UpstreamModelCatalog struct {
-	Models               []string                   `json:"models"`
-	DiscoverySource      string                     `json:"discovery_source,omitempty"`
-	Warnings             []UpstreamModelSyncWarning `json:"warnings,omitempty"`
-	GrokModelDiagnostics *GrokModelDiagnostics      `json:"grok_model_diagnostics,omitempty"`
+	Models               []string                         `json:"models"`
+	Metadata             map[string]UpstreamModelMetadata `json:"metadata,omitempty"`
+	DiscoverySource      string                           `json:"discovery_source,omitempty"`
+	Warnings             []UpstreamModelSyncWarning       `json:"warnings,omitempty"`
+	GrokModelDiagnostics *GrokModelDiagnostics            `json:"grok_model_diagnostics,omitempty"`
 }
+
+const upstreamModelCatalogConfiguredFallbackCode = "upstream_model_catalog_configured_fallback"
 
 type UpstreamModelSyncWarning struct {
 	Code    string `json:"code"`
@@ -89,7 +95,7 @@ type UpstreamModelSyncWarning struct {
 
 // FetchUpstreamSupportedModels is the read-only preview; it never writes a catalog.
 func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, account *Account) ([]string, error) {
-	models, _, err := s.fetchUpstreamModelList(ctx, account)
+	models, _, _, err := s.fetchUpstreamModelList(ctx, account)
 	return models, err
 }
 
@@ -97,13 +103,11 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 // observations for saved Grok accounts only. A fallback never attests to listing.
 func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
 	started := time.Now().UTC()
-	models, req, err := s.fetchUpstreamModelList(ctx, account)
+	models, body, req, err := s.fetchUpstreamModelList(ctx, account)
+	liveListAvailable := err == nil
 	catalog := &UpstreamModelCatalog{Models: models}
 	if s == nil || account == nil || !account.IsGrok() {
-		if err != nil {
-			return nil, err
-		}
-		return catalog, nil
+		return syncNonGrokUpstreamModelCatalog(account, catalog, body, liveListAvailable, err)
 	}
 	if err == nil {
 		catalog.DiscoverySource = "upstream"
@@ -132,6 +136,84 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 	return catalog, nil
 }
 
+// syncNonGrokUpstreamModelCatalog adapts the upstream capability-retention
+// contract to the fork, which has no models.dev enrichment or snapshot write
+// path. Configured model IDs stand in when the endpoint is unsupported, and the
+// retained capability metadata is exposed on the returned catalog.
+func syncNonGrokUpstreamModelCatalog(account *Account, catalog *UpstreamModelCatalog, body []byte, liveListAvailable bool, err error) (*UpstreamModelCatalog, error) {
+	if err != nil {
+		if upstreamModelListEndpointUnsupported(err) {
+			if configured := configuredUpstreamModelsForCapabilitySync(account); len(configured) > 0 {
+				catalog.Models = configured
+				catalog.DiscoverySource = "configured_fallback"
+				catalog.Warnings = append(catalog.Warnings, UpstreamModelSyncWarning{
+					Code:    upstreamModelCatalogConfiguredFallbackCode,
+					Message: "Upstream model listing is unavailable; these are configured model IDs, not an upstream observation.",
+				})
+				catalog.Metadata = upstreamModelMetadataAfterSync(account, configured, nil, false)
+				return catalog, nil
+			}
+		}
+		// A transport/5xx failure is not evidence of removal: keep the previous
+		// metadata on the returned catalog instead of yielding an empty result.
+		catalog.Metadata = upstreamModelMetadataAfterSync(account, catalog.Models, nil, false)
+		return catalog, err
+	}
+	catalog.Metadata = upstreamModelMetadataAfterSync(account, catalog.Models, body, liveListAvailable)
+	return catalog, nil
+}
+
+// upstreamModelMetadataAfterSync resolves the capability metadata that survives
+// a sync. A live listing restricts retention to the current capability IDs (the
+// live models plus explicit model_mapping targets); an unavailable listing keeps
+// every known entry because it cannot prove an explicit removal. Live metadata
+// wins over the previous snapshot so newly advertised models are added.
+func upstreamModelMetadataAfterSync(account *Account, models []string, body []byte, liveListAvailable bool) map[string]UpstreamModelMetadata {
+	if account == nil {
+		return nil
+	}
+	var live map[string]UpstreamModelMetadata
+	if liveListAvailable && len(body) > 0 {
+		live = extractUpstreamModelMetadata(body, account.IsGrok())
+	}
+	capabilityIDs := dedupeAndSortModelIDs(append(append([]string{}, models...), configuredUpstreamModelsForCapabilitySync(account)...))
+	return retainedUpstreamModelMetadata(account.GetUpstreamModelMetadataSnapshot(), live, capabilityIDs, liveListAvailable)
+}
+
+func retainedUpstreamModelMetadata(previous *UpstreamModelMetadataSnapshot, live map[string]UpstreamModelMetadata, capabilityIDs []string, liveListAvailable bool) map[string]UpstreamModelMetadata {
+	capabilitySet := make(map[string]struct{}, len(capabilityIDs))
+	for _, modelID := range capabilityIDs {
+		capabilitySet[strings.TrimSpace(modelID)] = struct{}{}
+	}
+	retained := make(map[string]UpstreamModelMetadata)
+	if previous != nil {
+		for modelID, metadata := range previous.Models {
+			if _, ok := capabilitySet[strings.TrimSpace(modelID)]; liveListAvailable && !ok {
+				continue
+			}
+			retained[modelID] = metadata
+		}
+	}
+	for modelID, metadata := range live {
+		if _, ok := capabilitySet[strings.TrimSpace(modelID)]; liveListAvailable && !ok {
+			continue
+		}
+		retained[modelID] = metadata
+	}
+	if len(retained) == 0 {
+		return nil
+	}
+	return retained
+}
+
+func upstreamModelListEndpointUnsupported(err error) bool {
+	var syncErr *UpstreamModelSyncError
+	if !errors.As(err, &syncErr) {
+		return false
+	}
+	return syncErr.StatusCode == http.StatusNotFound || syncErr.StatusCode == http.StatusMethodNotAllowed
+}
+
 func grokConfiguredCatalogModels(account *Account) []string {
 	// Do not turn built-in mapping defaults into configured fallback models.
 	mapping, _ := account.Credentials["model_mapping"].(map[string]any)
@@ -150,40 +232,42 @@ func grokConfiguredCatalogModels(account *Account) []string {
 	return dedupeAndSortModelIDs(models)
 }
 
-func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account *Account) ([]string, *http.Request, error) {
+// fetchUpstreamModelList returns the live model IDs together with the raw
+// response body so callers can also recover capability metadata.
+func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account *Account) ([]string, []byte, *http.Request, error) {
 	if s == nil {
-		return nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
+		return nil, nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
 	}
 	if account == nil {
-		return nil, nil, newUpstreamModelSyncConfigError("Account is required", nil)
+		return nil, nil, nil, newUpstreamModelSyncConfigError("Account is required", nil)
 	}
 	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
 		models, err := s.fetchAntigravityOAuthUpstreamModels(ctx, account)
-		return models, nil, err
+		return models, nil, nil, err
 	}
 	if s.httpUpstream == nil {
-		return nil, nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
+		return nil, nil, nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
 	}
 	req, err := s.buildUpstreamModelsRequest(ctx, account)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
 	if err != nil {
-		return nil, req, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
+		return nil, nil, req, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices ||
 		(account.IsGrok() && resp.StatusCode != http.StatusOK) {
-		return nil, req, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, Message: fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode), StatusCode: resp.StatusCode}
+		return nil, nil, req, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, Message: fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode), StatusCode: resp.StatusCode}
 	}
 	bodyLimit := resolveModelsListReadLimit(s.cfg)
 	body, err := readUpstreamResponseBodyLimited(resp.Body, bodyLimit)
 	if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
-		return nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes: %w", bodyLimit, err))
+		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes: %w", bodyLimit, err))
 	}
 	if err != nil {
-		return nil, req, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
+		return nil, nil, req, newUpstreamModelSyncUpstreamError("Failed to read upstream model list", err)
 	}
 	extract := extractUpstreamModelIDs
 	if account.IsGrok() {
@@ -191,16 +275,16 @@ func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account
 	}
 	models, err := extract(body)
 	if err != nil && !errors.Is(err, errGrokCatalogEmpty) {
-		return nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
+		return nil, body, req, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
 	}
 	if account.IsGrok() {
 		// Even a successful upstream can reflect the actual request's credentials.
 		models = filteredGrokCatalogIDs(account, models, strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
 	}
 	if len(models) == 0 {
-		return nil, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", errGrokCatalogEmpty)
+		return nil, body, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", errGrokCatalogEmpty)
 	}
-	return models, req, nil
+	return models, body, req, nil
 }
 
 func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
@@ -587,6 +671,149 @@ func extractGrokUpstreamModelIDs(body []byte) ([]string, error) {
 	return parseGrokCatalogModelIDs(body)
 }
 
+// upstreamModelCapabilityEntry is the subset of a listing entry the fork can
+// project into UpstreamModelMetadata without the upstream models.dev registry.
+type upstreamModelCapabilityEntry struct {
+	upstreamModelEntry
+	DisplayName              string            `json:"display_name"`
+	Description              string            `json:"description"`
+	Reasoning                *bool             `json:"reasoning"`
+	DefaultReasoningLevel    string            `json:"default_reasoning_level"`
+	SupportedReasoningLevels []json.RawMessage `json:"supported_reasoning_levels"`
+	InputModalities          []string          `json:"input_modalities"`
+	ContextWindow            int64             `json:"context_window"`
+	MaxContextWindow         int64             `json:"max_context_window"`
+	MaxOutputTokens          int64             `json:"max_output_tokens"`
+	// Codex Ultra workflow declarations; raw JSON distinguishes null from absent.
+	MultiAgentReasoningEffort json.RawMessage `json:"multi_agent_reasoning_effort"`
+	MultiAgentVersion         json.RawMessage `json:"multi_agent_version"`
+}
+
+// extractUpstreamModelMetadata recovers the capability fields a listing response
+// advertises. Entries without any usable capability field are omitted.
+func extractUpstreamModelMetadata(body []byte, grok bool) map[string]UpstreamModelMetadata {
+	entries, err := extractUpstreamModelRawEntries(body)
+	if err != nil {
+		return nil
+	}
+	selectID := upstreamModelEntryID
+	if grok {
+		selectID = grokUpstreamModelEntryID
+	}
+	metadata := make(map[string]UpstreamModelMetadata)
+	for _, raw := range entries {
+		var entry upstreamModelCapabilityEntry
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			continue
+		}
+		modelID := strings.TrimSpace(selectID(entry.upstreamModelEntry))
+		if modelID == "" {
+			continue
+		}
+		item := upstreamMetadataFromCapabilityEntry(modelID, entry)
+		if upstreamModelMetadataIsUseful(item) {
+			metadata[modelID] = item
+		}
+	}
+	if len(metadata) == 0 {
+		return nil
+	}
+	return metadata
+}
+
+func extractUpstreamModelRawEntries(body []byte) ([]json.RawMessage, error) {
+	var response struct {
+		Data   []json.RawMessage `json:"data"`
+		Models []json.RawMessage `json:"models"`
+	}
+	if err := json.Unmarshal(body, &response); err == nil && (response.Data != nil || response.Models != nil) {
+		entries := make([]json.RawMessage, 0, len(response.Data)+len(response.Models))
+		entries = append(entries, response.Data...)
+		entries = append(entries, response.Models...)
+		return entries, nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(body, &entries); err != nil {
+		return nil, fmt.Errorf("parse upstream model catalog: %w", err)
+	}
+	return entries, nil
+}
+
+func upstreamMetadataFromCapabilityEntry(modelID string, entry upstreamModelCapabilityEntry) UpstreamModelMetadata {
+	levels := reasoningLevelsFromRawEntries(entry.SupportedReasoningLevels)
+	reasoning := entry.Reasoning
+	if reasoning == nil && len(levels) > 0 {
+		inferred := len(levels) != 1 || levels[0] != "none"
+		reasoning = &inferred
+	}
+	contextWindow := entry.ContextWindow
+	if contextWindow <= 0 {
+		contextWindow = entry.MaxContextWindow
+	}
+	defaultReasoningLevel := normalizeReasoningLevel(entry.DefaultReasoningLevel)
+	if defaultReasoningLevel == "" && len(levels) > 0 {
+		defaultReasoningLevel = levels[0]
+	}
+	displayName := strings.TrimSpace(entry.DisplayName)
+	if displayName == "" && strings.TrimSpace(entry.Name) != "" && strings.TrimSpace(entry.Name) != modelID {
+		displayName = strings.TrimSpace(entry.Name)
+	}
+	return UpstreamModelMetadata{
+		ID:                       modelID,
+		DisplayName:              displayName,
+		Description:              strings.TrimSpace(entry.Description),
+		Reasoning:                reasoning,
+		DefaultReasoningLevel:    defaultReasoningLevel,
+		SupportedReasoningLevels: levels,
+		InputModalities:          normalizeCodexInputModalities(entry.InputModalities),
+		ContextWindow:            contextWindow,
+		MaxOutputTokens:          entry.MaxOutputTokens,
+
+		MultiAgentReasoningEffort: trimCodexWorkflowRaw(entry.MultiAgentReasoningEffort),
+		MultiAgentVersion:         trimCodexWorkflowRaw(entry.MultiAgentVersion),
+	}
+}
+
+// trimCodexWorkflowRaw keeps a provider-declared Codex workflow value (including
+// an explicit null) while collapsing an absent field to nil.
+func trimCodexWorkflowRaw(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), trimmed...)
+}
+
+func reasoningLevelsFromRawEntries(entries []json.RawMessage) []string {
+	levels := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		var effort string
+		if err := json.Unmarshal(raw, &effort); err == nil {
+			levels = append(levels, effort)
+			continue
+		}
+		var level struct {
+			Effort string `json:"effort"`
+		}
+		if err := json.Unmarshal(raw, &level); err == nil {
+			levels = append(levels, level.Effort)
+		}
+	}
+	return normalizeReasoningLevels(levels)
+}
+
+func upstreamModelMetadataIsUseful(metadata UpstreamModelMetadata) bool {
+	return strings.TrimSpace(metadata.DisplayName) != "" ||
+		strings.TrimSpace(metadata.Description) != "" ||
+		metadata.Reasoning != nil ||
+		len(metadata.SupportedReasoningLevels) > 0 ||
+		len(metadata.InputModalities) > 0 ||
+		metadata.ContextWindow > 0 ||
+		metadata.MaxOutputTokens > 0 ||
+		len(metadata.MultiAgentReasoningEffort) > 0 ||
+		len(metadata.MultiAgentVersion) > 0
+}
+
 func extractUpstreamModelIDsWithSelector(body []byte, selectID func(upstreamModelEntry) string) ([]string, error) {
 	var response struct {
 		Data   []upstreamModelEntry `json:"data"`
@@ -644,6 +871,10 @@ func grokUpstreamModelEntryID(entry upstreamModelEntry) string {
 
 func upstreamModelEntryID(entry upstreamModelEntry) string {
 	modelID := strings.TrimSpace(entry.ID)
+	if modelID == "" {
+		// Codex model manifests identify entries by slug rather than id.
+		modelID = strings.TrimSpace(entry.Slug)
+	}
 	if modelID == "" {
 		modelID = strings.TrimSpace(entry.Name)
 	}

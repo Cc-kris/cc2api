@@ -1455,6 +1455,118 @@
           </div>
         </div>
 
+        <!-- OpenAI Fast 分组开关（仅 openai 平台） -->
+        <div
+          v-if="createForm.platform === 'openai'"
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
+        >
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.openaiFast.title") }}
+          </h4>
+
+          <!-- Force OpenAI Fast toggle -->
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiFast.force")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  createForm.force_openai_fast
+                    ? t("admin.groups.openaiFast.forceEnabled")
+                    : t("admin.groups.openaiFast.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              @click="
+                createForm.force_openai_fast = !createForm.force_openai_fast
+              "
+              data-testid="create-force-openai-fast"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+              :class="
+                createForm.force_openai_fast
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  createForm.force_openai_fast
+                    ? 'translate-x-6'
+                    : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.openaiFast.hint") }}
+          </p>
+
+          <!-- Free OpenAI Fast toggle -->
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiFast.free")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  createForm.free_openai_fast
+                    ? t("admin.groups.openaiFast.freeEnabled")
+                    : t("admin.groups.openaiFast.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              @click="
+                createForm.free_openai_fast = !createForm.free_openai_fast
+              "
+              data-testid="create-free-openai-fast"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+              :class="
+                createForm.free_openai_fast
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  createForm.free_openai_fast
+                    ? 'translate-x-6'
+                    : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.openaiFast.freeHint") }}
+          </p>
+        </div>
+
+        <!-- OpenAI reasoning effort policy（仅 openai 平台，V07-T22） -->
+        <div
+          v-if="createForm.platform === 'openai'"
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4"
+        >
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.form.reasoningEffortPolicyTitle") }}
+          </h4>
+          <ReasoningEffortPolicyFields
+            id-prefix="create-reasoning"
+            :platform="createForm.platform"
+            :max-effort="createForm.max_reasoning_effort"
+            :mappings="createReasoningEffortRows"
+            :over-limit="createForm.max_reasoning_effort_over_limit"
+            @update:max-effort="createForm.max_reasoning_effort = $event"
+            @update:over-limit="createForm.max_reasoning_effort_over_limit = $event"
+            @update:mappings="createReasoningEffortRows = $event"
+          />
+        </div>
+
         <!-- 账号过滤控制（仅存在 OAuth/隐私状态的账号平台） -->
         <div
           v-if="
@@ -2241,6 +2353,22 @@
           </div>
         </div>
 
+        <!-- 固定账号获取 Codex Model Manifest（仅 openai 平台，仅编辑对话框） -->
+        <!--
+          Bind explicitly instead of v-model: `editCodexManifestConfig` is a
+          reactive object, and v-model reassigns the binding, which detaches
+          later child updates from the object the save path reads. Mutating the
+          reactive object keeps every update reactive.
+        -->
+        <CodexManifestAccountsField
+          v-if="editForm.platform === 'openai' && editingGroup"
+          ref="editCodexManifestRef"
+          :group-id="editingGroup.id"
+          :model-value="editCodexManifestConfig"
+          :account-names="editCodexManifestAccountNames"
+          @update:model-value="Object.assign(editCodexManifestConfig, $event)"
+        />
+
         <!-- 图片生成计费配置 -->
         <div
           v-if="
@@ -2869,6 +2997,118 @@
           </div>
         </div>
 
+        <!-- OpenAI Fast 分组开关（仅 openai 平台） -->
+        <div
+          v-if="editForm.platform === 'openai'"
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4 space-y-4"
+        >
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.openaiFast.title") }}
+          </h4>
+
+          <!-- Force OpenAI Fast toggle -->
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiFast.force")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  editForm.force_openai_fast
+                    ? t("admin.groups.openaiFast.forceEnabled")
+                    : t("admin.groups.openaiFast.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              @click="
+                editForm.force_openai_fast = !editForm.force_openai_fast
+              "
+              data-testid="edit-force-openai-fast"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+              :class="
+                editForm.force_openai_fast
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  editForm.force_openai_fast
+                    ? 'translate-x-6'
+                    : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.openaiFast.hint") }}
+          </p>
+
+          <!-- Free OpenAI Fast toggle -->
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm text-gray-600 dark:text-gray-400">{{
+                t("admin.groups.openaiFast.free")
+              }}</label>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                {{
+                  editForm.free_openai_fast
+                    ? t("admin.groups.openaiFast.freeEnabled")
+                    : t("admin.groups.openaiFast.disabled")
+                }}
+              </p>
+            </div>
+            <button
+              type="button"
+              @click="
+                editForm.free_openai_fast = !editForm.free_openai_fast
+              "
+              data-testid="edit-free-openai-fast"
+              class="relative inline-flex h-6 w-12 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
+              :class="
+                editForm.free_openai_fast
+                  ? 'bg-primary-500'
+                  : 'bg-gray-300 dark:bg-dark-600'
+              "
+            >
+              <span
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
+                :class="
+                  editForm.free_openai_fast
+                    ? 'translate-x-6'
+                    : 'translate-x-1'
+                "
+              />
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.openaiFast.freeHint") }}
+          </p>
+        </div>
+
+        <!-- OpenAI reasoning effort policy（仅 openai 平台，V07-T22） -->
+        <div
+          v-if="editForm.platform === 'openai'"
+          class="border-t border-gray-200 dark:border-dark-400 pt-4 mt-4"
+        >
+          <h4 class="text-sm font-medium text-gray-700 dark:text-gray-300 mb-3">
+            {{ t("admin.groups.form.reasoningEffortPolicyTitle") }}
+          </h4>
+          <ReasoningEffortPolicyFields
+            id-prefix="edit-reasoning"
+            :platform="editForm.platform"
+            :max-effort="editForm.max_reasoning_effort"
+            :mappings="editReasoningEffortRows"
+            :over-limit="editForm.max_reasoning_effort_over_limit"
+            @update:max-effort="editForm.max_reasoning_effort = $event"
+            @update:over-limit="editForm.max_reasoning_effort_over_limit = $event"
+            @update:mappings="editReasoningEffortRows = $event"
+          />
+        </div>
+
         <!-- 账号过滤控制（仅存在 OAuth/隐私状态的账号平台） -->
         <div
           v-if="
@@ -3342,7 +3582,14 @@ import { useI18n } from "vue-i18n";
 import { useAppStore } from "@/stores/app";
 import { useOnboardingStore } from "@/stores/onboarding";
 import { adminAPI } from "@/api/admin";
-import type { AdminGroup, GroupPlatform, SubscriptionType, GroupModelPricing } from "@/types";
+import type {
+  AdminGroup,
+  CodexModelsManifestConfig,
+  GroupPlatform,
+  SubscriptionType,
+  GroupModelPricing,
+  ReasoningEffortMapping,
+} from "@/types";
 import type { Column } from "@/components/common/types";
 import AppLayout from "@/components/layout/AppLayout.vue";
 import TablePageLayout from "@/components/layout/TablePageLayout.vue";
@@ -3359,8 +3606,10 @@ import Icon from "@/components/icons/Icon.vue";
 import GroupVideoModelPrices from "@/components/admin/group/GroupVideoModelPrices.vue";
 import { videoModelPricesToDraft } from "@/components/admin/group/groupVideoModelPrices";
 import GroupSearchPriceField from "@/components/admin/group/GroupSearchPriceField.vue";
+import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
+import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
 import { VueDraggable } from "vue-draggable-plus";
 import { createStableObjectKeyResolver } from "@/utils/stableObjectKey";
@@ -3388,6 +3637,12 @@ import {
 import { createModelsListCandidatesTracker } from "./groupsModelsListCandidates";
 import { normalizeSupportedModelScopesForPlatform } from "./groupsSupportedModelScopes";
 import { normalizeImageCountBilling } from "./groupsImageCountBilling";
+import {
+  reasoningEffortMappingsToAPI,
+  reasoningEffortMappingsToRows,
+  validateReasoningEffortMappings,
+  type ReasoningEffortMappingRow,
+} from "./groupsReasoningEffort";
 
 const { t } = useI18n();
 const appStore = useAppStore();
@@ -3660,6 +3915,20 @@ const editModelsListSelectedCount = computed(
   () => editModelsListState.items.filter((item) => item.selected).length,
 );
 
+// 固定账号获取 Codex Model Manifest（仅 openai 分组编辑对话框）
+type CodexManifestAccountsFieldExpose = {
+  validate: () => boolean;
+  resetValidation: () => void;
+};
+const editCodexManifestRef = ref<CodexManifestAccountsFieldExpose | null>(null);
+const createCodexManifestDefaults = (): CodexModelsManifestConfig => ({
+  enabled: false,
+  account_ids: [],
+  fallback_to_scheduler: false,
+});
+const editCodexManifestConfig = reactive<CodexModelsManifestConfig>(createCodexManifestDefaults());
+const editCodexManifestAccountNames = ref<Record<number, string>>({});
+
 const createForm = reactive({
   name: "",
   description: "",
@@ -3710,7 +3979,14 @@ const createForm = reactive({
   failover_on_any_error: true,
 	long_context_pricing_enabled: true,
 	model_pricing_json: "{}",
+  // OpenAI Fast 分组开关（仅 openai 平台）
+  force_openai_fast: false,
+  free_openai_fast: false,
+  // OpenAI reasoning effort policy（仅 openai 平台，V07-T22）
+  max_reasoning_effort: "",
+  max_reasoning_effort_over_limit: "downgrade" as "downgrade" | "deny",
 });
+const createReasoningEffortRows = ref<ReasoningEffortMappingRow[]>([]);
 
 const createAllowImageGeneration = computed({
   get: () => createForm.platform === "grok" || createForm.allow_image_generation,
@@ -4058,7 +4334,14 @@ const editForm = reactive({
   rpm_limit: 0 as number,
   // 任意错误换号（分组级，默认开启）
   failover_on_any_error: true,
+  // OpenAI Fast 分组开关（仅 openai 平台）
+  force_openai_fast: false,
+  free_openai_fast: false,
+  // OpenAI reasoning effort policy（仅 openai 平台，V07-T22）
+  max_reasoning_effort: "",
+  max_reasoning_effort_over_limit: "downgrade" as "downgrade" | "deny",
 });
+const editReasoningEffortRows = ref<ReasoningEffortMappingRow[]>([]);
 
 type ImagePricingFormState = {
   rate_multiplier: number;
@@ -4269,6 +4552,7 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
 
 const openCreateModal = () => {
   showCreateModal.value = true;
+  createReasoningEffortRows.value = [];
   loadModelsListCandidates("create", 0, createForm.platform);
 };
 
@@ -4376,11 +4660,17 @@ const handleCreateGroup = async () => {
   const videoModelPrices = validateVideoPrices ? createVideoModelPriceFields.value?.validate() : undefined;
   if (validateVideoPrices && videoModelPrices === undefined) return;
 
+  if (createForm.platform === "openai" && Object.keys(validateReasoningEffortMappings(createReasoningEffortRows.value, "openai")).length > 0) {
+    appStore.showError(t("admin.groups.form.reasoningEffortInvalid"));
+    return;
+  }
+
   submitting.value = true;
   try {
     // 构建请求数据，包含模型路由配置
     const requestData = {
       ...createForm,
+      reasoning_effort_mappings: undefined as ReasoningEffortMapping[] | undefined,
       allow_image_generation: createAllowImageGeneration.value,
       ...(videoModelPrices && Object.keys(videoModelPrices).length && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
@@ -4399,6 +4689,8 @@ const handleCreateGroup = async () => {
         createModelRoutingRules.value,
       ),
       models_list_config: buildModelsListConfig(createModelsListState),
+      // 创建时固定账号 manifest 固定发送关闭状态（后端创建路径禁止开启）
+      codex_models_manifest_config: createCodexManifestDefaults(),
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         createForm.platform,
         createForm.supported_model_scopes,
@@ -4426,6 +4718,17 @@ const handleCreateGroup = async () => {
     requestData.video_rate_multiplier = normalizeImageRateMultiplier(
       requestData.video_rate_multiplier,
     );
+    if (createForm.platform === "openai") {
+      requestData.max_reasoning_effort = createForm.max_reasoning_effort;
+      requestData.reasoning_effort_mappings = reasoningEffortMappingsToAPI(
+        createReasoningEffortRows.value,
+      );
+      requestData.max_reasoning_effort_over_limit = createForm.max_reasoning_effort_over_limit;
+    } else {
+      requestData.max_reasoning_effort = "";
+      requestData.reasoning_effort_mappings = [];
+      requestData.max_reasoning_effort_over_limit = "downgrade";
+    }
     await adminAPI.groups.create(requestData);
     appStore.showSuccess(t("admin.groups.groupCreated"));
     closeCreateModal();
@@ -4508,12 +4811,43 @@ const handleEdit = async (group: AdminGroup) => {
 	editForm.long_context_pricing_enabled = group.long_context_pricing_enabled ?? true;
   editForm.failover_on_any_error = group.failover_on_any_error ?? true;
 	editForm.model_pricing_json = JSON.stringify(group.model_pricing ?? {}, null, 2);
+  editForm.force_openai_fast = group.force_openai_fast ?? false;
+  editForm.free_openai_fast = group.free_openai_fast ?? false;
+  editForm.max_reasoning_effort = group.max_reasoning_effort ?? "";
+  editForm.max_reasoning_effort_over_limit =
+    group.max_reasoning_effort_over_limit === "deny" ? "deny" : "downgrade";
+  editReasoningEffortRows.value = reasoningEffortMappingsToRows(
+    group.reasoning_effort_mappings,
+    group.platform,
+  );
   // 加载模型路由规则（异步加载账号名称）
   editModelRoutingRules.value = await convertApiFormatToRoutingRules(
     group.model_routing,
   );
   resetModelsListState(editModelsListState, group.models_list_config);
   loadModelsListCandidates("edit", group.id, group.platform);
+  // 固定账号 manifest 配置：回显配置并异步解析已存账号名称（失败显示 #<id>）
+  const savedCodexManifestConfig =
+    group.codex_models_manifest_config ?? createCodexManifestDefaults();
+  Object.assign(editCodexManifestConfig, {
+    enabled: savedCodexManifestConfig.enabled ?? false,
+    account_ids: [...(savedCodexManifestConfig.account_ids ?? [])],
+    fallback_to_scheduler: savedCodexManifestConfig.fallback_to_scheduler ?? false,
+  });
+  editCodexManifestAccountNames.value = {};
+  for (const id of editCodexManifestConfig.account_ids) {
+    adminAPI.accounts
+      .getById(id)
+      .then((account) => {
+        editCodexManifestAccountNames.value = {
+          ...editCodexManifestAccountNames.value,
+          [id]: account.name,
+        };
+      })
+      .catch(() => {
+        // 无法解析名称时由组件回退展示 #<id>，提示管理员清理脏 ID。
+      });
+  }
   showEditModal.value = true;
 };
 
@@ -4530,12 +4864,19 @@ const closeEditModal = () => {
   editForm.copy_accounts_from_group_ids = [];
   resetMessagesDispatchFormState(editForm);
   resetModelsListState(editModelsListState);
+  Object.assign(editCodexManifestConfig, createCodexManifestDefaults());
+  editCodexManifestAccountNames.value = {};
+  editCodexManifestRef.value?.resetValidation?.();
 };
 
 const handleUpdateGroup = async () => {
   if (!editingGroup.value) return;
   if (!editForm.name.trim()) {
     appStore.showError(t("admin.groups.nameRequired"));
+    return;
+  }
+  if (editForm.platform === "openai" && Object.keys(validateReasoningEffortMappings(editReasoningEffortRows.value, "openai")).length > 0) {
+    appStore.showError(t("admin.groups.form.reasoningEffortInvalid"));
     return;
   }
 
@@ -4552,11 +4893,23 @@ const handleUpdateGroup = async () => {
   const videoModelPrices = validateVideoPrices ? editVideoModelPriceFields.value?.validate() : undefined;
   if (validateVideoPrices && videoModelPrices === undefined) return;
 
+  // 固定账号 manifest：开启后至少一个账号，前端阻止提交并提示。
+  if (
+    editForm.platform === "openai" &&
+    editCodexManifestConfig.enabled &&
+    editCodexManifestConfig.account_ids.length === 0
+  ) {
+    appStore.showError(t("admin.groups.codexModelsManifest.selectAtLeastOne"));
+    editCodexManifestRef.value?.validate();
+    return;
+  }
+
   submitting.value = true;
   try {
     // 转换 fallback_group_id: null -> 0 (后端使用 0 表示清除)
     const payload = {
       ...editForm,
+      reasoning_effort_mappings: undefined as ReasoningEffortMapping[] | undefined,
       ...(videoModelPrices && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
       ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
@@ -4583,6 +4936,15 @@ const handleUpdateGroup = async () => {
         editModelRoutingRules.value,
       ),
       models_list_config: buildModelsListConfig(editModelsListState),
+      // 非 openai 平台提交关闭状态，与后端归一化一致
+      codex_models_manifest_config:
+        editForm.platform === "openai"
+          ? {
+              enabled: editCodexManifestConfig.enabled,
+              account_ids: [...editCodexManifestConfig.account_ids],
+              fallback_to_scheduler: editCodexManifestConfig.fallback_to_scheduler,
+            }
+          : createCodexManifestDefaults(),
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         editForm.platform,
         editForm.supported_model_scopes,
@@ -4610,6 +4972,13 @@ const handleUpdateGroup = async () => {
     payload.video_rate_multiplier = normalizeImageRateMultiplier(
       payload.video_rate_multiplier,
     );
+    if (editForm.platform === "openai") {
+      payload.max_reasoning_effort = editForm.max_reasoning_effort;
+      payload.reasoning_effort_mappings = reasoningEffortMappingsToAPI(
+        editReasoningEffortRows.value,
+      );
+      payload.max_reasoning_effort_over_limit = editForm.max_reasoning_effort_over_limit;
+    }
     await adminAPI.groups.update(editingGroup.value.id, payload);
     appStore.showSuccess(t("admin.groups.groupUpdated"));
     closeEditModal();

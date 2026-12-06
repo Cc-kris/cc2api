@@ -557,8 +557,25 @@ export interface Group {
   messages_dispatch_model_config?: OpenAIMessagesDispatchModelConfig
   require_oauth_only: boolean
   require_privacy_set: boolean
+  // OpenAI Fast service tier flags (V07-T34)
+  force_openai_fast: boolean
+  free_openai_fast: boolean
+  // OpenAI reasoning effort policy (V07-T22)
+  max_reasoning_effort?: string
+  reasoning_effort_mappings?: ReasoningEffortMapping[] | null
+  max_reasoning_effort_over_limit?: ReasoningEffortOverLimit
   created_at: string
   updated_at: string
+}
+
+export type ReasoningEffortMatchType = 'exact' | 'prefix' | 'suffix'
+export type ReasoningEffortOverLimit = 'downgrade' | 'deny'
+
+export interface ReasoningEffortMapping {
+  from: string
+  to: string
+  match_type?: ReasoningEffortMatchType
+  model?: string
 }
 
 export interface ModelsListConfig {
@@ -566,11 +583,19 @@ export interface ModelsListConfig {
   models: string[]
 }
 
+// 固定账号获取 Codex Model Manifest 配置（仅 openai 分组）
+export interface CodexModelsManifestConfig {
+  enabled: boolean
+  account_ids: number[]
+  fallback_to_scheduler: boolean
+}
+
 export interface AdminGroup extends Group {
   // 任意错误换号（分组级，默认开启）
   failover_on_any_error?: boolean
   // 自定义 /v1/models 列表（默认关闭）
   models_list_config?: ModelsListConfig
+  codex_models_manifest_config?: CodexModelsManifestConfig
   // 模型路由配置（仅管理员可见，内部信息）
   model_routing: Record<string, number[]> | null
   model_routing_enabled: boolean
@@ -700,8 +725,14 @@ export interface CreateGroupRequest {
   supported_model_scopes?: string[]
   require_oauth_only?: boolean
   require_privacy_set?: boolean
+  force_openai_fast?: boolean
+  free_openai_fast?: boolean
+  max_reasoning_effort?: string | null
+  reasoning_effort_mappings?: ReasoningEffortMapping[] | null
+  max_reasoning_effort_over_limit?: ReasoningEffortOverLimit | null
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
+  codex_models_manifest_config?: CodexModelsManifestConfig
   // 从指定分组复制账号
 	copy_accounts_from_group_ids?: number[]
 	long_context_pricing_enabled?: boolean
@@ -741,8 +772,14 @@ export interface UpdateGroupRequest {
   supported_model_scopes?: string[]
   require_oauth_only?: boolean
   require_privacy_set?: boolean
+  force_openai_fast?: boolean
+  free_openai_fast?: boolean
+  max_reasoning_effort?: string | null
+  reasoning_effort_mappings?: ReasoningEffortMapping[] | null
+  max_reasoning_effort_over_limit?: ReasoningEffortOverLimit | null
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
+  codex_models_manifest_config?: CodexModelsManifestConfig
 	copy_accounts_from_group_ids?: number[]
 	long_context_pricing_enabled?: boolean
 	model_pricing?: Record<string, GroupModelPricing>
@@ -915,12 +952,34 @@ export interface Account {
   extra?: (CodexUsageSnapshot & OpenAICompactState & {
     model_rate_limits?: Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
     antigravity_credits_overages?: Record<string, { activated_at: string; active_until: string }>
+    auto_reset_credit_enabled?: boolean
+    auto_reset_credit_5h_threshold?: number
+    auto_reset_credit_7d_threshold?: number
+    codex_auto_reset_credit_state?: {
+      status?: 'checking' | 'available' | 'resetting' | 'success' | 'no_credit' | 'failed'
+      trigger_window?: string
+      available_count?: number
+      checked_at?: string
+      last_result_at?: string
+      error_code?: string
+    }
+    codex_reset_credit_snapshot?: {
+      available_count?: number
+      credits?: { expires_at?: string }[]
+    }
+    codex_credits_snapshot?: {
+      credits: { has_credits: boolean; unlimited: boolean; balance: string | null } | null
+      fetched_at: number
+    }
+    codex_referral_snapshot?: import('./openaiReferrals').OpenAIReferralEligibility | null
   } & Record<string, unknown>)
   proxy_id: number | null
   concurrency: number
   load_factor?: number | null
   current_concurrency?: number // Real-time concurrency count from Redis
   priority: number
+  parent_account_id?: number | null // Spark shadow accounts point at their parent
+  quota_dimension?: string
   rate_multiplier?: number // Account billing multiplier (>=0, 0 means free)
   upstream_cost_multiplier?: string | null // Procurement cost multiplier; decimal text preserves precision
   upstream_cost_multiplier_updated_at?: string | null
@@ -1076,6 +1135,7 @@ export interface AccountUsageInfo {
   five_hour: UsageProgress | null
   seven_day: UsageProgress | null
   seven_day_sonnet: UsageProgress | null
+  seven_day_fable?: UsageProgress | null
   gemini_shared_daily?: UsageProgress | null
   gemini_pro_daily?: UsageProgress | null
   gemini_flash_daily?: UsageProgress | null
@@ -1148,6 +1208,7 @@ export interface CodexUsageSnapshot {
 
 export type OpenAICompactMode = 'auto' | 'force_on' | 'force_off'
 export type OpenAIResponsesMode = 'auto' | 'force_responses' | 'force_chat_completions'
+export type OpenAIEndpointCapability = 'chat_completions' | 'embeddings'
 export type OpenAIStructuredOutputMode = 'native' | 'force_non_strict'
 
 export interface OpenAICompactState {
@@ -1374,7 +1435,7 @@ export interface CodexSessionImportResult {
 // ==================== Usage & Redeem Types ====================
 
 export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation'
-export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2'
+export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber_blocked'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
 
@@ -1419,6 +1480,7 @@ export interface UsageLog {
   request_type?: UsageRequestType
   stream: boolean
   openai_ws_mode?: boolean
+  native_compaction_v2: boolean
   duration_ms: number
   first_token_ms: number | null
 
@@ -1810,6 +1872,7 @@ export interface UsageQueryParams {
   model?: string
   request_type?: UsageRequestType
   stream?: boolean
+  native_compaction_v2?: boolean | null
   billing_type?: number | null
   start_date?: string
   end_date?: string

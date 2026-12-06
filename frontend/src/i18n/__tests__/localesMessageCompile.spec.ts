@@ -8,11 +8,13 @@ import ru from '../locales/ru'
 import zh from '../locales/zh'
 
 // vue-i18n compiles messages at render time. An unescaped brace in a message
-// (for example an inlined JSON sample such as {"user-agent": "..."}) throws
-// "Invalid token in placeholder" when rendered and takes down the whole
-// component tree, while a production build stays completely silent about it.
-// This guard walks every string in every locale and asks the real vue-i18n
-// compiler to translate it, so that class of bug fails here instead.
+// (for example an inlined JSON sample such as {"user-agent": "..."}) produces
+// a "Message compilation error: Invalid token in placeholder" when the message
+// is rendered, while a production build stays completely silent about it.
+// vue-i18n 11 reports that through console.error (9 threw), so this guard
+// walks every string in every locale, asks the real vue-i18n compiler to
+// translate it and captures both thrown errors and compiler diagnostics, so
+// that class of bug fails here instead.
 //
 // Literal braces must be escaped as {'{'} / {'}'}, or the language-neutral
 // sample text (JSON etc.) must live outside i18n.
@@ -51,13 +53,23 @@ function compileErrors(locale: string, messages: Record<string, unknown>): strin
   })
 
   const failures: string[] = []
-  leaves.forEach((leaf, index) => {
-    try {
-      i18n.global.t(`m${index}`)
-    } catch (error) {
-      failures.push(`${locale}.${leaf.path}: ${(error as Error).message.split('\n')[0]}`)
-    }
-  })
+  const originalError = console.error
+  let current = ''
+  console.error = (...args: unknown[]) => {
+    failures.push(`${locale}.${current}: ${String(args[0]).split('\n')[0]}`)
+  }
+  try {
+    leaves.forEach((leaf, index) => {
+      current = leaf.path
+      try {
+        i18n.global.t(`m${index}`)
+      } catch (error) {
+        failures.push(`${locale}.${leaf.path}: ${(error as Error).message.split('\n')[0]}`)
+      }
+    })
+  } finally {
+    console.error = originalError
+  }
   return failures
 }
 
@@ -73,7 +85,10 @@ describe('locale messages compile', () => {
   })
 
   it('detects an unescaped placeholder token (guard self-check)', () => {
-    expect(compileErrors('probe', { bad: '{"user-agent": "x"}' })).toHaveLength(1)
+    const bad = compileErrors('probe', { bad: '{"user-agent": "x"}' })
+    expect(bad.length).toBeGreaterThan(0)
+    expect(bad[0]).toContain('probe.bad')
+    expect(compileErrors('probe', { bad: 'a {"x": 1} c' }).length).toBeGreaterThan(0)
     expect(compileErrors('probe', { good: "literal {'{'} x: 1 {'}'} and {name}" })).toEqual([])
   })
 })

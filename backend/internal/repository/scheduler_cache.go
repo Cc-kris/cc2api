@@ -897,6 +897,8 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		SessionWindowStart:      account.SessionWindowStart,
 		SessionWindowEnd:        account.SessionWindowEnd,
 		SessionWindowStatus:     account.SessionWindowStatus,
+		ParentAccountID:         account.ParentAccountID,
+		QuotaDimension:          account.QuotaDimension,
 		AccountGroups:           filterSchedulerAccountGroups(account.AccountGroups),
 		GroupIDs:                filterSchedulerGroupIDs(account.GroupIDs, account.AccountGroups),
 		Credentials:             filterSchedulerCredentials(account.Credentials),
@@ -964,7 +966,13 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 	if len(credentials) == 0 {
 		return nil
 	}
-	keys := []string{"model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold", "email", "email_address", "chatgpt_account_id", "account_id", "workspace_id", "chatgpt_workspace_id", "organization_id", "org_id"}
+	keys := []string{"model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold",
+		// OpenAI 端点能力集必须进投影：候选过滤（alpha search / 图片尺寸档位 / 兼容平台）
+		// 按 SupportsOpenAIEndpointCapability 判定，而快照候选只读本投影。裁掉该键后，
+		// 显式限制的账号在快照里表现为「未配置即放行」，与 DB/导入结果不一致（V07-R48）。
+		// 空容器（{} / []）由能力集统一归一为未配置，因此保留亦不改变默认放行语义。
+		"openai_capabilities",
+		"email", "email_address", "chatgpt_account_id", "account_id", "workspace_id", "chatgpt_workspace_id", "organization_id", "org_id"}
 	filtered := make(map[string]any)
 	for _, key := range keys {
 		if value, ok := credentials[key]; ok && value != nil {
@@ -999,6 +1007,13 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"auto_pause_7d_threshold",
 		"auto_pause_5h_disabled",
 		"auto_pause_7d_disabled",
+		// 自动用卡：卡可用的 OpenAI 号在暂停阈值与用卡阈值之间继续调度。
+		// 候选过滤读的是本投影，缺这几个键时放行分支永远不会生效，
+		// 账号会在暂停阈值处被一刀切停调，直到窗口自然重置。
+		service.OpenAIAutoResetCreditEnabledExtraKey,
+		service.OpenAIAutoResetCredit5hThresholdExtraKey,
+		service.OpenAIAutoResetCredit7dThresholdExtraKey,
+		service.OpenAIAutoResetCreditStateExtraKey,
 		"mixed_scheduling",
 		"model_rate_limits",
 		service.GrokModelQuotaClearGenerationExtraKey,
@@ -1038,6 +1053,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		// 走网关报 no available accounts"。
 		"openai_passthrough",
 		"openai_oauth_passthrough",
+		// 生图尺寸档位在候选过滤阶段按本投影判定，裁掉后受限账号会接到不允许的档位。
+		service.AccountExtraOpenAIImageSizeTiers,
 		service.OpenAIStructuredOutputModeExtraKey,
 		service.GrokMediaEligibleExtraKey,
 		"grok_billing_snapshot",

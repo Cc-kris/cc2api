@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -48,6 +49,7 @@ func (r *openAIAPIKeyHealthAccountRepo) SetTempUnschedulable(_ context.Context, 
 type openAIAPIKeyHealthCacheStub struct {
 	TempUnschedCache
 	recordCalls int
+	resetCalls  int
 	setCalls    int
 	tripped     bool
 }
@@ -55,6 +57,11 @@ type openAIAPIKeyHealthCacheStub struct {
 func (c *openAIAPIKeyHealthCacheStub) RecordOpenAIAPIKeyHealthFailure(context.Context, int64, int, int) (int64, bool, error) {
 	c.recordCalls++
 	return 3, c.tripped, nil
+}
+
+func (c *openAIAPIKeyHealthCacheStub) ResetOpenAIAPIKeyHealthFailures(context.Context, int64) error {
+	c.resetCalls++
+	return nil
 }
 
 func (c *openAIAPIKeyHealthCacheStub) SetTempUnsched(context.Context, int64, *TempUnschedState) error {
@@ -161,11 +168,13 @@ func TestOpenAIAPIKeyHealthFreshReadBypassesCache(t *testing.T) {
 	require.Equal(t, 1, stillCached.WindowMinutes, "runtime read may keep its cached snapshot")
 }
 
-func TestOpenAIAPIKeyHealthSuccessDoesNotTouchSettingsOrCache(t *testing.T) {
+// TestOpenAIAPIKeyHealthSuccessResetsOnlyEligiblePoolAccount asserts AC103 "成功清零":
+// a success clears the rolling window only when the breaker is enabled and the account
+// is an eligible OpenAI pool API-key account.
+func TestOpenAIAPIKeyHealthSuccessResetsOnlyEligiblePoolAccount(t *testing.T) {
 	encoded, err := json.Marshal(OpenAIAPIKeyHealthBreakerSettings{Enabled: true, WindowMinutes: 1, FailureThreshold: 3, CooldownMinutes: 5})
 	require.NoError(t, err)
-	settingRepo := &openAIAPIKeyHealthSettingRepo{value: string(encoded)}
-	settings := NewSettingService(settingRepo, &config.Config{})
+	settings := NewSettingService(&openAIAPIKeyHealthSettingRepo{value: string(encoded)}, &config.Config{})
 	cache := &openAIAPIKeyHealthCacheStub{}
 	svc := NewRateLimitService(&openAIAPIKeyHealthAccountRepo{}, nil, &config.Config{}, nil, cache)
 	svc.SetSettingService(settings)
@@ -173,8 +182,92 @@ func TestOpenAIAPIKeyHealthSuccessDoesNotTouchSettingsOrCache(t *testing.T) {
 
 	svc.ObserveOpenAIAPIKeyHealthSuccess(context.Background(), openAIHealthPoolAccount())
 	svc.ObserveOpenAIAPIKeyHealthSuccess(context.Background(), &Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeAPIKey})
-	require.Zero(t, settingRepo.getCalls)
+	require.Equal(t, 1, cache.resetCalls, "only the eligible pool API-key account resets the window")
 	require.Zero(t, cache.recordCalls)
+}
+
+// TestOpenAIAPIKeyHealthReportSuccessResetsWindow asserts the gateway schedule reporter
+// routes a successful attempt through the success observer so the rolling window clears.
+func TestOpenAIAPIKeyHealthReportSuccessResetsWindow(t *testing.T) {
+	encoded, err := json.Marshal(OpenAIAPIKeyHealthBreakerSettings{Enabled: true, WindowMinutes: 1, FailureThreshold: 3, CooldownMinutes: 5})
+	require.NoError(t, err)
+	settings := NewSettingService(&openAIAPIKeyHealthSettingRepo{value: string(encoded)}, &config.Config{})
+	cache := &openAIAPIKeyHealthCacheStub{}
+	rl := NewRateLimitService(&openAIAPIKeyHealthAccountRepo{}, nil, &config.Config{}, nil, cache)
+	rl.SetSettingService(settings)
+	rl.SetOpenAIAPIKeyHealthCache(cache)
+	gw := &OpenAIGatewayService{rateLimitService: rl}
+
+	require.False(t, gw.ReportOpenAIAccountScheduleResultForAccount(openAIHealthPoolAccount(), true, nil))
+	require.Equal(t, 1, cache.resetCalls, "successful report must clear the rolling window")
+	require.Zero(t, cache.recordCalls)
+}
+
+// TestOpenAIAPIKeyHealthSuccessDisabledDoesNotTouchRedis asserts that the default-off
+// breaker never issues a Redis reset from the success path.
+func TestOpenAIAPIKeyHealthSuccessDisabledDoesNotTouchRedis(t *testing.T) {
+	cache := &openAIAPIKeyHealthCacheStub{}
+	settings := NewSettingService(&openAIAPIKeyHealthSettingRepo{}, &config.Config{})
+	svc := NewRateLimitService(&openAIAPIKeyHealthAccountRepo{}, nil, &config.Config{}, nil, cache)
+	svc.SetSettingService(settings)
+	svc.SetOpenAIAPIKeyHealthCache(cache)
+
+	svc.ObserveOpenAIAPIKeyHealthSuccess(context.Background(), openAIHealthPoolAccount())
+	require.Zero(t, cache.resetCalls)
+}
+
+// TestOpenAIAPIKeyHealthResetErrorIsNotReportedAsSuccess asserts AC104: a Redis failure
+// on the success path is swallowed (logged) rather than fabricating a cleared breaker.
+func TestOpenAIAPIKeyHealthResetErrorIsNotReportedAsSuccess(t *testing.T) {
+	encoded, err := json.Marshal(OpenAIAPIKeyHealthBreakerSettings{Enabled: true, WindowMinutes: 1, FailureThreshold: 3, CooldownMinutes: 5})
+	require.NoError(t, err)
+	settings := NewSettingService(&openAIAPIKeyHealthSettingRepo{value: string(encoded)}, &config.Config{})
+	cache := &openAIAPIKeyHealthErrorCache{}
+	svc := NewRateLimitService(&openAIAPIKeyHealthAccountRepo{}, nil, &config.Config{}, nil, cache)
+	svc.SetSettingService(settings)
+	svc.SetOpenAIAPIKeyHealthCache(cache)
+
+	require.NotPanics(t, func() {
+		svc.ObserveOpenAIAPIKeyHealthSuccess(context.Background(), openAIHealthPoolAccount())
+	})
+	require.Equal(t, 1, cache.resetCalls)
+}
+
+// TestOpenAIAPIKeyHealthRecordErrorDoesNotTrip asserts AC104: when the rolling-window
+// recorder fails (Redis down), the breaker must not fabricate a trip or persist a block.
+func TestOpenAIAPIKeyHealthRecordErrorDoesNotTrip(t *testing.T) {
+	encoded, err := json.Marshal(OpenAIAPIKeyHealthBreakerSettings{Enabled: true, WindowMinutes: 1, FailureThreshold: 3, CooldownMinutes: 5})
+	require.NoError(t, err)
+	settings := NewSettingService(&openAIAPIKeyHealthSettingRepo{value: string(encoded)}, &config.Config{})
+	cache := &openAIAPIKeyHealthErrorCache{}
+	repo := &openAIAPIKeyHealthAccountRepo{}
+	blocker := &openAIAPIKeyHealthRuntimeBlocker{}
+	svc := NewRateLimitService(repo, nil, &config.Config{}, nil, cache)
+	svc.SetSettingService(settings)
+	svc.SetOpenAIAPIKeyHealthCache(cache)
+	svc.SetAccountRuntimeBlocker(blocker)
+
+	require.False(t, svc.ObserveOpenAIAPIKeyHealthFailure(context.Background(), openAIHealthPoolAccount(), &UpstreamFailoverError{StatusCode: http.StatusBadGateway}))
+	require.Equal(t, 1, cache.recordCalls)
+	require.Zero(t, repo.setCalls, "a failed recorder must not persist a breaker trip")
+	require.Zero(t, blocker.calls, "a failed recorder must not block scheduling")
+}
+
+// openAIAPIKeyHealthErrorCache fails every Redis operation, modeling an outage.
+type openAIAPIKeyHealthErrorCache struct {
+	TempUnschedCache
+	recordCalls int
+	resetCalls  int
+}
+
+func (c *openAIAPIKeyHealthErrorCache) RecordOpenAIAPIKeyHealthFailure(context.Context, int64, int, int) (int64, bool, error) {
+	c.recordCalls++
+	return 0, false, errors.New("redis unavailable")
+}
+
+func (c *openAIAPIKeyHealthErrorCache) ResetOpenAIAPIKeyHealthFailures(context.Context, int64) error {
+	c.resetCalls++
+	return errors.New("redis unavailable")
 }
 
 // racingBreakerAccountRepo models a concurrent longer temp-unschedulable write that lands
@@ -223,6 +316,10 @@ type racingBreakerCache struct {
 
 func (c *racingBreakerCache) RecordOpenAIAPIKeyHealthFailure(context.Context, int64, int, int) (int64, bool, error) {
 	return 3, c.tripped, nil
+}
+
+func (c *racingBreakerCache) ResetOpenAIAPIKeyHealthFailures(context.Context, int64) error {
+	return nil
 }
 
 func (c *racingBreakerCache) SetTempUnsched(_ context.Context, _ int64, state *TempUnschedState) error {

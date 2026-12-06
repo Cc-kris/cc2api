@@ -68,6 +68,9 @@ type Account struct {
 	SessionWindowEnd    *time.Time
 	SessionWindowStatus string
 
+	ParentAccountID *int64
+	QuotaDimension  string
+
 	Proxy         *Proxy
 	AccountGroups []AccountGroup
 	GroupIDs      []int64
@@ -95,6 +98,11 @@ type Account struct {
 const (
 	TempUnschedScopeAccount = "account"
 	TempUnschedScopeModel   = "model"
+)
+
+const (
+	QuotaDimensionGlobal = "global"
+	QuotaDimensionSpark  = "spark"
 )
 
 func normalizeTempUnschedScope(scope string) string {
@@ -141,6 +149,27 @@ func (a *Account) EffectiveLoadFactor() int {
 		return a.Concurrency
 	}
 	return 1
+}
+
+// IsShadow 检查该账户是否为影子账户（有父账户）。
+func (a *Account) IsShadow() bool {
+	return a != nil && a.ParentAccountID != nil
+}
+
+// IsCredentialShadow 检查该账户是否为凭证影子账户。
+// 凭证影子指 quota_dimension 为 'spark' 的影子账户，
+// 其实际凭证来自父账户，仅用于独立配额追踪。
+func (a *Account) IsCredentialShadow() bool {
+	return a != nil && a.ParentAccountID != nil && a.QuotaDimension == QuotaDimensionSpark
+}
+
+// QuotaDimensionOrDefault 返回 quota_dimension 字段的值，
+// 若为空字符串则返回默认值 'global'。
+func (a *Account) QuotaDimensionOrDefault() string {
+	if a == nil || a.QuotaDimension == "" {
+		return QuotaDimensionGlobal
+	}
+	return a.QuotaDimension
 }
 
 func (a *Account) IsSchedulable() bool {
@@ -1245,9 +1274,15 @@ func (a *Account) IsOpenAIOAuth() bool {
 }
 
 // IsOpenAIOAuthLike 判断是否为 OpenAI 的 OAuth 类账号（上游 account.go:1472-1474）。
-// CCAI 的 OpenAI 没有 setup-token 账号，保留该分支只为和上游语义一致。
+// SetupToken 与 OAuth 共用 ChatGPT/Codex 推理协议，但不参与可刷新的 OAuth 凭证生命周期。
 func (a *Account) IsOpenAIOAuthLike() bool {
 	return a != nil && a.IsOpenAI() && (a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken)
+}
+
+// UsesOpenAICodexProtocol 表示该账号在 OpenAI 网关上走 ChatGPT/Codex 推理协议。
+// 保留隐式平台的 OAuth 历史路由，同时把 OpenAI SetupToken 纳入同一协议。
+func (a *Account) UsesOpenAICodexProtocol() bool {
+	return a != nil && (a.Type == AccountTypeOAuth || a.IsOpenAIOAuthLike())
 }
 
 func (a *Account) IsOpenAIApiKey() bool {
@@ -1471,10 +1506,38 @@ func (a *Account) GetOpenAIUserAgent() string {
 }
 
 func (a *Account) GetChatGPTAccountID() string {
-	if !a.IsOpenAIOAuth() {
+	if !a.IsOpenAIOAuthLike() {
 		return ""
 	}
 	return a.GetCredential("chatgpt_account_id")
+}
+
+func (a *Account) IsChatGPTAccountFedRAMP() bool {
+	if !a.IsOpenAIOAuthLike() || a.Credentials == nil {
+		return false
+	}
+	v, ok := a.Credentials["chatgpt_account_is_fedramp"]
+	if !ok || v == nil {
+		return false
+	}
+	switch value := v.(type) {
+	case bool:
+		return value
+	case string:
+		parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+		return err == nil && parsed
+	case json.Number:
+		parsed, err := strconv.ParseBool(value.String())
+		return err == nil && parsed
+	case float64:
+		return value != 0
+	case int:
+		return value != 0
+	case int64:
+		return value != 0
+	default:
+		return false
+	}
 }
 
 func (a *Account) GetOpenAIDeviceID() string {
@@ -1496,8 +1559,12 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 		return false
 	}
 	switch capability {
+	case OpenAIImagesCapabilityAPIKey:
+		// 兼容平台（如 Gemini）生图模型只能经 OpenAI API Key 直通上游；
+		// OAuth/SetupToken 走 Responses 原生链路，无法承载这些模型。
+		return a.Type == AccountTypeAPIKey
 	case OpenAIImagesCapabilityBasic, OpenAIImagesCapabilityNative:
-		return a.Type == AccountTypeOAuth || a.Type == AccountTypeAPIKey
+		return a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken || a.Type == AccountTypeAPIKey
 	default:
 		return true
 	}
@@ -1507,14 +1574,17 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 // and the final model produced by account-level mapping. API-key accounts must
 // keep an image model after mapping; OAuth accounts implement Images through
 // the Responses bridge and therefore do not apply this model constraint.
-// SupportsOpenAIImageRequest validates the account transport capability and that
-// account-level mapping yields a non-empty model. API-key accounts forward the
-// mapped model name upstream verbatim, so any model name is accepted: self-hosted
-// and relay upstreams use their own image model names, and requiring a
-// gpt-image-*/grok-imagine prefix here would silently exclude every account for
-// such upstreams.
+// Arbitrary third-party image model names stay eligible (self-hosted and relay
+// upstreams use their own names), but a mapping that resolves to a known OpenAI
+// text/chat model must not receive image requests.
 func (a *Account) SupportsOpenAIImageRequest(capability OpenAIImagesCapability, requestedModel string) bool {
 	if !a.SupportsOpenAIImageCapability(capability) {
+		return false
+	}
+	mappedModel := strings.TrimSpace(a.GetMappedModel(requestedModel))
+	// 账号级模型映射命中兼容图片模型时同样必须在映射后重算能力：
+	// 原生 OAuth/SetupToken 链路不能承载这类模型，只能由 API Key 直通。
+	if a.Type != AccountTypeAPIKey && isGeminiCompatibleImageModel(mappedModel) {
 		return false
 	}
 	if capability == "" || a.Type == AccountTypeOAuth {
@@ -1523,7 +1593,7 @@ func (a *Account) SupportsOpenAIImageRequest(capability OpenAIImagesCapability, 
 	if a.Type != AccountTypeAPIKey {
 		return false
 	}
-	return strings.TrimSpace(a.GetMappedModel(requestedModel)) != ""
+	return mappedModel != "" && !isOpenAITextGenerationModelName(mappedModel)
 }
 
 func (a *Account) GetChatGPTUserID() string {
@@ -1623,7 +1693,7 @@ func (a *Account) IsOpenAIResponsesWebSocketV2Enabled() bool {
 	if a == nil || !a.IsOpenAI() || a.Extra == nil {
 		return false
 	}
-	if a.IsOpenAIOAuth() {
+	if a.IsOpenAIOAuthLike() {
 		if enabled, ok := a.Extra["openai_oauth_responses_websockets_v2_enabled"].(bool); ok {
 			return enabled
 		}
@@ -1726,7 +1796,7 @@ func (a *Account) ResolveOpenAIResponsesWebSocketV2Mode(defaultMode string) stri
 		return OpenAIWSIngressModeOff, true
 	}
 
-	if a.IsOpenAIOAuth() {
+	if a.IsOpenAIOAuthLike() {
 		if mode, ok := resolveModeString("openai_oauth_responses_websockets_v2_mode"); ok {
 			return mode
 		}

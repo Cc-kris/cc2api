@@ -91,6 +91,8 @@ type AccountRepository interface {
 	ListSchedulableByGroupIDAndPlatforms(ctx context.Context, groupID int64, platforms []string) ([]Account, error)
 	ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]Account, error)
 	ListSchedulableUngroupedByPlatforms(ctx context.Context, platforms []string) ([]Account, error)
+	// ListShadowsByParent 返回指定母账号的所有 spark 维度影子账号列表
+	ListShadowsByParent(ctx context.Context, parentID int64) ([]*Account, error)
 
 	SetRateLimited(ctx context.Context, id int64, resetAt time.Time) error
 	SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time) error
@@ -188,6 +190,7 @@ type AccountBulkUpdate struct {
 	Schedulable    *bool
 	Credentials    map[string]any
 	Extra          map[string]any
+	EnsureCodexFingerprintSeed bool
 }
 
 // AccountBulkUpdateTarget is the platform/type snapshot captured before the

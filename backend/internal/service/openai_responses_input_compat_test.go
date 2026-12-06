@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -131,7 +130,7 @@ func TestWebSocketCompatibilityPreservesNamedDelegation(t *testing.T) {
 	}
 }
 
-func TestTruncateOpenAIResponsesInputText(t *testing.T) {
+func TestOpenAIResponsesInputTextIsNeverSilentlyTruncated(t *testing.T) {
 	atLimit := strings.Repeat("z", openAIResponsesInputTextMaxChars)
 	oversized := strings.Repeat("a", openAIResponsesInputTextMaxChars) + "中"
 	input := []any{
@@ -150,49 +149,25 @@ func TestTruncateOpenAIResponsesInputText(t *testing.T) {
 	}
 	reqBody := map[string]any{"input": input}
 
-	require.True(t, truncateOpenAIResponsesInputText(reqBody))
-	first, ok := input[0].(map[string]any)
-	require.True(t, ok)
-	require.Len(t, first["output"], openAIResponsesInputTextMaxChars)
+	require.False(t, truncateOpenAIResponsesInputText(reqBody))
+	require.Equal(t, atLimit, input[0].(map[string]any)["output"])
 	for _, rawItem := range input[1:5] {
-		item, ok := rawItem.(map[string]any)
-		require.True(t, ok)
-		require.Len(t, item["output"], openAIResponsesInputTextMaxChars)
+		item := rawItem.(map[string]any)
+		require.Equal(t, oversized, item["output"])
 	}
-	last, ok := input[5].(map[string]any)
-	require.True(t, ok)
-	content, ok := last["content"].([]any)
-	require.True(t, ok)
-	require.Len(t, content, 2)
-	shortPart, ok := content[0].(map[string]any)
-	require.True(t, ok)
-	oversizedPart, ok := content[1].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, "short", shortPart["text"])
-	require.Len(t, oversizedPart["text"], openAIResponsesInputTextMaxChars)
+	content := input[5].(map[string]any)["content"].([]any)
+	require.Equal(t, "short", content[0].(map[string]any)["text"])
+	require.Equal(t, oversized, content[1].(map[string]any)["text"])
 }
 
-func TestTruncateOpenAIResponsesInputStringPreservesUTF8Boundary(t *testing.T) {
-	oversized := strings.Repeat("中", openAIResponsesInputTextMaxChars+1)
-	truncated, changed := truncateOpenAIResponsesInputString(oversized)
-	require.True(t, changed)
-	require.Equal(t, openAIResponsesInputTextMaxChars, utf8.RuneCountInString(truncated))
-	require.True(t, utf8.ValidString(truncated))
-
-	atLimit := strings.Repeat("中", openAIResponsesInputTextMaxChars)
-	unchanged, changed := truncateOpenAIResponsesInputString(atLimit)
-	require.False(t, changed)
-	require.Equal(t, atLimit, unchanged)
-}
-
-func TestOpenAIResponsesInputMayNeedTruncation(t *testing.T) {
+func TestOpenAIResponsesInputNeverRequestsPreemptiveTruncation(t *testing.T) {
 	short := []byte(`{"input":[{"type":"function_call_output","output":"ok"}]}`)
 	largeUnrelated := []byte(`{"input":"` + strings.Repeat("x", openAIResponsesInputTextMaxChars+1) + `"}`)
 	largeOutput := []byte(`{"input":[{"type":"function_call_output","output":"` + strings.Repeat("x", openAIResponsesInputTextMaxChars+1) + `"}]}`)
 
 	require.False(t, openAIResponsesInputMayNeedTruncation(short))
 	require.False(t, openAIResponsesInputMayNeedTruncation(largeUnrelated))
-	require.True(t, openAIResponsesInputMayNeedTruncation(largeOutput))
+	require.False(t, openAIResponsesInputMayNeedTruncation(largeOutput))
 }
 
 func TestOpenAIGatewayService_OAuthDropsOrphanAfterDroppingPreviousResponse(t *testing.T) {
@@ -215,7 +190,7 @@ func TestOpenAIGatewayService_OAuthDropsOrphanAfterDroppingPreviousResponse(t *t
 	require.Empty(t, gjson.GetBytes(upstream.bodies[0], "input").Array())
 }
 
-func TestOpenAIGatewayService_TruncatesOversizedToolOutputBeforeForward(t *testing.T) {
+func TestOpenAIGatewayService_PreservesOversizedToolOutputForUpstream(t *testing.T) {
 	oversized := strings.Repeat("x", openAIResponsesInputTextMaxChars) + "中"
 	body := []byte(`{"model":"gpt-5.5","stream":false,"input":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":"` + oversized + `"}]}`)
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
@@ -232,5 +207,5 @@ func TestOpenAIGatewayService_TruncatesOversizedToolOutputBeforeForward(t *testi
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Len(t, upstream.bodies, 1)
-	require.Len(t, gjson.GetBytes(upstream.bodies[0], "input.1.output").String(), openAIResponsesInputTextMaxChars)
+	require.Equal(t, oversized, gjson.GetBytes(upstream.bodies[0], "input.1.output").String())
 }

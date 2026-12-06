@@ -23,8 +23,12 @@ func TestV06AC118ModelInstructions(t *testing.T) {
 		})
 	}
 	require.NotEmpty(t, openai.DefaultInstructions)
-	require.Equal(t, openai.DefaultInstructions, openai.CodexBaseInstructionsForModel(""))
-	require.Equal(t, openai.DefaultInstructions, openai.CodexBaseInstructionsForModel("fixture-unknown"))
+	// Empty and unknown models fall back to the latest maintained prompt
+	// (GPT-5.5), still selected through the model-aware selector.
+	latest := openai.CodexBaseInstructionsForModel("gpt-5.5")
+	require.NotEmpty(t, latest)
+	require.Equal(t, latest, openai.CodexBaseInstructionsForModel(""))
+	require.Equal(t, latest, openai.CodexBaseInstructionsForModel("fixture-unknown"))
 }
 
 func TestV06AC118InstallationMetadataOnOAuthWire(t *testing.T) {

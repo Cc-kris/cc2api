@@ -195,6 +195,10 @@ func (Group) Fields() []ent.Field {
 			Default(domain.GroupModelsListConfig{}).
 			SchemaType(map[string]string{dialect.Postgres: "jsonb"}).
 			Comment("分组自定义 /v1/models 展示列表：仅影响列表展示，不影响账号白名单或调度"),
+		field.JSON("codex_models_manifest_config", domain.GroupCodexModelsManifestConfig{}).
+			Default(domain.GroupCodexModelsManifestConfig{}).
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}).
+			Comment("固定账号获取 Codex Model Manifest 配置；开启后 /models 请求只用选定账号拉取（仅 openai 平台）"),
 
 		// 分组级每分钟请求数上限（0 = 不限制）。设置后优先于用户级兜底生效。
 		field.Int("rpm_limit").
@@ -210,6 +214,28 @@ func (Group) Fields() []ent.Field {
 		field.Bool("failover_on_any_error").
 			Default(true).
 			Comment("任意上游错误都切换分组内其他账号，直到全部账号失败才返回错误"),
+
+		// OpenAI Fast flags (added by migration 289)
+		field.Bool("force_openai_fast").
+			Default(false).
+			Comment("Force OpenAI Fast service tier for group requests"),
+		field.Bool("free_openai_fast").
+			Default(false).
+			Comment("Bill OpenAI Fast/priority tier at Standard tier price for group"),
+
+		// OpenAI reasoning effort policy (added by migration 286)
+		field.String("max_reasoning_effort").
+			MaxLen(20).
+			Default("").
+			Comment("OpenAI reasoning effort 上限；可选 minimal/low/medium/high/xhigh/max"),
+		field.JSON("reasoning_effort_mappings", []domain.ReasoningEffortMapping{}).
+			Default([]domain.ReasoningEffortMapping{}).
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}).
+			Comment("OpenAI reasoning effort 自定义映射；可按模型精确名、前缀或后缀限定，先映射再应用上限"),
+		field.String("max_reasoning_effort_over_limit").
+			MaxLen(20).
+			Default("downgrade").
+			Comment("显式 reasoning effort 超过上限时的行为：downgrade（降级）或 deny（拒绝）"),
 	}
 }
 

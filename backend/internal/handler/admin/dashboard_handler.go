@@ -224,6 +224,7 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 	var model string
 	var requestType *int16
 	var stream *bool
+	var nativeCompactionV2 *bool
 	var billingType *int8
 
 	if userIDStr := c.Query("user_id"); userIDStr != "" {
@@ -265,6 +266,11 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 			return
 		}
 	}
+	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
+	if err != nil {
+		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
+		return
+	}
 	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
 		if v, err := strconv.ParseInt(billingTypeStr, 10, 8); err == nil {
 			bt := int8(v)
@@ -275,7 +281,7 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 		}
 	}
 
-	trend, hit, err := h.getUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, billingType)
+	trend, hit, err := h.getUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, nativeCompactionV2, billingType)
 	if err != nil {
 		response.Error(c, 500, "Failed to get usage trend")
 		return
@@ -301,6 +307,7 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 	modelSource := usagestats.ModelSourceRequested
 	var requestType *int16
 	var stream *bool
+	var nativeCompactionV2 *bool
 	var billingType *int8
 
 	if userIDStr := c.Query("user_id"); userIDStr != "" {
@@ -346,6 +353,11 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 			return
 		}
 	}
+	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
+	if err != nil {
+		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
+		return
+	}
 	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
 		if v, err := strconv.ParseInt(billingTypeStr, 10, 8); err == nil {
 			bt := int8(v)
@@ -356,7 +368,7 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 		}
 	}
 
-	stats, hit, err := h.getModelStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, modelSource, requestType, stream, billingType)
+	stats, hit, err := h.getModelStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, modelSource, requestType, stream, nativeCompactionV2, billingType)
 	if err != nil {
 		response.Error(c, 500, "Failed to get model statistics")
 		return
@@ -379,6 +391,7 @@ func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 	var userID, apiKeyID, accountID, groupID int64
 	var requestType *int16
 	var stream *bool
+	var nativeCompactionV2 *bool
 	var billingType *int8
 
 	if userIDStr := c.Query("user_id"); userIDStr != "" {
@@ -417,6 +430,11 @@ func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 			return
 		}
 	}
+	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
+	if err != nil {
+		response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
+		return
+	}
 	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
 		if v, err := strconv.ParseInt(billingTypeStr, 10, 8); err == nil {
 			bt := int8(v)
@@ -427,7 +445,7 @@ func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 		}
 	}
 
-	stats, hit, err := h.getGroupStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, billingType)
+	stats, hit, err := h.getGroupStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, nativeCompactionV2, billingType)
 	if err != nil {
 		response.Error(c, 500, "Failed to get group statistics")
 		return
@@ -709,6 +727,14 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 			dim.Stream = &s
 		}
 	}
+	if v := strings.TrimSpace(c.Query("native_compaction_v2")); v != "" {
+		value, err := strconv.ParseBool(v)
+		if err != nil {
+			response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
+			return
+		}
+		dim.NativeCompactionV2 = &value
+	}
 	if v := c.Query("billing_type"); v != "" {
 		if bt, err := strconv.ParseInt(v, 10, 8); err == nil {
 			btVal := int8(bt)
@@ -736,4 +762,18 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		"start_date": startTime.Format("2006-01-02"),
 		"end_date":   endTime.Add(-24 * time.Hour).Format("2006-01-02"),
 	})
+}
+
+// parseOptionalBoolDashboardFilter parses an optional boolean dashboard filter.
+// Empty means "no filter" (nil); any other value must be a valid bool.
+func parseOptionalBoolDashboardFilter(c *gin.Context, name string) (*bool, error) {
+	raw := strings.TrimSpace(c.Query(name))
+	if raw == "" {
+		return nil, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
 }

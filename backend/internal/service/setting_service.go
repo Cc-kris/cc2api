@@ -119,6 +119,7 @@ const salesPricingVersionErrorTTL = 5 * time.Second
 
 // cachedGatewayForwardingSettings 缓存网关转发行为设置（进程内缓存，60s TTL）
 type cachedGatewayForwardingSettings struct {
+	openAITTFTMode               string
 	fingerprintUnification       bool
 	metadataPassthrough          bool
 	cchSigning                   bool
@@ -208,6 +209,7 @@ type SettingService struct {
 	openAITeamLinkedRuntime        atomic.Value // *cachedOpenAITeamLinkedRuntime
 	groupUsageRollupListenerMu     sync.Mutex
 	groupUsageRollupListeners      []func(bool)
+	cyberSessionBlockRuntimeCache  atomic.Value // *cachedCyberSessionBlockRuntime
 }
 
 type cachedGroupUsageRollupRuntime struct {
@@ -2290,6 +2292,11 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyBackendModeEnabled] = strconv.FormatBool(settings.BackendModeEnabled)
 
 	// Gateway forwarding behavior
+	mode := normalizeOpenAITTFTMode(settings.OpenAITTFTMode)
+	if trimmed := strings.ToLower(strings.TrimSpace(settings.OpenAITTFTMode)); trimmed != "" && trimmed != OpenAITTFTModeSemantic && trimmed != OpenAITTFTModeVisible {
+		return nil, fmt.Errorf("%s must be one of: %s/%s", SettingKeyOpenAITTFTMode, OpenAITTFTModeSemantic, OpenAITTFTModeVisible)
+	}
+	updates[SettingKeyOpenAITTFTMode] = mode
 	updates[SettingKeyEnableFingerprintUnification] = strconv.FormatBool(settings.EnableFingerprintUnification)
 	updates[SettingKeyEnableMetadataPassthrough] = strconv.FormatBool(settings.EnableMetadataPassthrough)
 	updates[SettingKeyEnableCCHSigning] = strconv.FormatBool(settings.EnableCCHSigning)
@@ -2467,6 +2474,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 	})
 	gatewayForwardingSF.Forget("gateway_forwarding")
 	gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
+		openAITTFTMode:               normalizeOpenAITTFTMode(settings.OpenAITTFTMode),
 		fingerprintUnification:       settings.EnableFingerprintUnification,
 		metadataPassthrough:          settings.EnableMetadataPassthrough,
 		cchSigning:                   settings.EnableCCHSigning,
@@ -2667,6 +2675,7 @@ func (s *SettingService) IsBackendModeEnabled(ctx context.Context) bool {
 }
 
 type gatewayForwardingSettingsResult struct {
+	openAITTFTMode                                                                                       string
 	fp, mp, cch, cacheTTL1h, rewriteMessageCacheControl, localResponseCache, clientDatelineNormalization bool
 }
 
@@ -2674,6 +2683,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 	if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil {
 		if time.Now().UnixNano() < cached.expiresAt {
 			return gatewayForwardingSettingsResult{
+				openAITTFTMode:              cached.openAITTFTMode,
 				fp:                          cached.fingerprintUnification,
 				mp:                          cached.metadataPassthrough,
 				cch:                         cached.cchSigning,
@@ -2688,6 +2698,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil {
 			if time.Now().UnixNano() < cached.expiresAt {
 				return gatewayForwardingSettingsResult{
+					openAITTFTMode:              cached.openAITTFTMode,
 					fp:                          cached.fingerprintUnification,
 					mp:                          cached.metadataPassthrough,
 					cch:                         cached.cchSigning,
@@ -2701,6 +2712,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gatewayForwardingDBTimeout)
 		defer cancel()
 		values, err := s.settingRepo.GetMultiple(dbCtx, []string{
+			SettingKeyOpenAITTFTMode,
 			SettingKeyEnableFingerprintUnification,
 			SettingKeyEnableMetadataPassthrough,
 			SettingKeyEnableCCHSigning,
@@ -2712,6 +2724,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		if err != nil {
 			slog.Warn("failed to get gateway forwarding settings", "error", err)
 			gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
+				openAITTFTMode:               OpenAITTFTModeSemantic,
 				fingerprintUnification:       true,
 				metadataPassthrough:          false,
 				cchSigning:                   false,
@@ -2721,8 +2734,9 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 				localResponseCache:           false,
 				expiresAt:                    time.Now().Add(gatewayForwardingErrorTTL).UnixNano(),
 			})
-			return gatewayForwardingSettingsResult{fp: true, rewriteMessageCacheControl: s.defaultRewriteMessageCacheControl(), localResponseCache: false, clientDatelineNormalization: true}, nil
+			return gatewayForwardingSettingsResult{openAITTFTMode: OpenAITTFTModeSemantic, fp: true, rewriteMessageCacheControl: s.defaultRewriteMessageCacheControl(), localResponseCache: false, clientDatelineNormalization: true}, nil
 		}
+		ttftMode := normalizeOpenAITTFTMode(values[SettingKeyOpenAITTFTMode])
 		fp := true
 		if v, ok := values[SettingKeyEnableFingerprintUnification]; ok && v != "" {
 			fp = v == "true"
@@ -2740,6 +2754,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		}
 		localResponseCache := values[SettingKeyLocalResponseCacheEnabled] == "true"
 		gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
+			openAITTFTMode:               ttftMode,
 			fingerprintUnification:       fp,
 			metadataPassthrough:          mp,
 			cchSigning:                   cch,
@@ -2750,6 +2765,7 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 			expiresAt:                    time.Now().Add(gatewayForwardingCacheTTL).UnixNano(),
 		})
 		return gatewayForwardingSettingsResult{
+			openAITTFTMode:              ttftMode,
 			fp:                          fp,
 			mp:                          mp,
 			cch:                         cch,
@@ -2763,6 +2779,11 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		return r
 	}
 	return gatewayForwardingSettingsResult{fp: true, clientDatelineNormalization: true}
+}
+
+// GetOpenAITTFTMode 返回 Responses first_token_ms 的统计口径。
+func (s *SettingService) GetOpenAITTFTMode(ctx context.Context) string {
+	return s.getGatewayForwardingSettingsCached(ctx).openAITTFTMode
 }
 
 // GetGatewayForwardingSettings returns cached gateway forwarding settings.
@@ -3845,6 +3866,7 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	result.AllowUngroupedKeyScheduling = settings[SettingKeyAllowUngroupedKeyScheduling] == "true"
 
 	// Gateway forwarding behavior (defaults: fingerprint=true, metadata_passthrough=false, cch_signing=false)
+	result.OpenAITTFTMode = normalizeOpenAITTFTMode(settings[SettingKeyOpenAITTFTMode])
 	if v, ok := settings[SettingKeyEnableFingerprintUnification]; ok && v != "" {
 		result.EnableFingerprintUnification = v == "true"
 	} else {
@@ -3957,6 +3979,13 @@ func formatOptionalSettingTime(value *time.Time) string {
 		return ""
 	}
 	return value.UTC().Format(time.RFC3339Nano)
+}
+
+func normalizeOpenAITTFTMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), OpenAITTFTModeVisible) {
+		return OpenAITTFTModeVisible
+	}
+	return OpenAITTFTModeSemantic
 }
 
 func clampAffiliateRebateRate(value float64) float64 {
@@ -4699,6 +4728,43 @@ func (s *SettingService) SetRateLimit429CooldownSettings(ctx context.Context, se
 	return s.settingRepo.Set(ctx, SettingKeyRateLimit429CooldownSettings, string(data))
 }
 
+// GetOpenAIImagesOAuthUnavailableCooldownSettings 获取 OAuth 生图工具不可用的冷却配置。
+// 读取失败或存量值非法时回退默认 30 分钟。
+func (s *SettingService) GetOpenAIImagesOAuthUnavailableCooldownSettings(ctx context.Context) (*OpenAIImagesOAuthUnavailableCooldownSettings, error) {
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyOpenAIImagesOAuthUnavailableCooldownSettings)
+	if err != nil {
+		if errors.Is(err, ErrSettingNotFound) {
+			return DefaultOpenAIImagesOAuthUnavailableCooldownSettings(), nil
+		}
+		return nil, fmt.Errorf("get OpenAI images OAuth unavailable cooldown settings: %w", err)
+	}
+	if value == "" {
+		return DefaultOpenAIImagesOAuthUnavailableCooldownSettings(), nil
+	}
+
+	var settings OpenAIImagesOAuthUnavailableCooldownSettings
+	if err := json.Unmarshal([]byte(value), &settings); err != nil ||
+		settings.CooldownMinutes <= 0 || settings.CooldownMinutes > openAIImagesOAuthUnavailableMaxCooldownMinutes {
+		return DefaultOpenAIImagesOAuthUnavailableCooldownSettings(), nil
+	}
+	return &settings, nil
+}
+
+// SetOpenAIImagesOAuthUnavailableCooldownSettings 设置 OAuth 生图工具不可用的冷却配置。
+func (s *SettingService) SetOpenAIImagesOAuthUnavailableCooldownSettings(ctx context.Context, settings *OpenAIImagesOAuthUnavailableCooldownSettings) error {
+	if settings == nil {
+		return fmt.Errorf("settings cannot be nil")
+	}
+	if settings.CooldownMinutes <= 0 || settings.CooldownMinutes > openAIImagesOAuthUnavailableMaxCooldownMinutes {
+		return fmt.Errorf("cooldown_minutes must be between 1-%d", openAIImagesOAuthUnavailableMaxCooldownMinutes)
+	}
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("marshal OpenAI images OAuth unavailable cooldown settings: %w", err)
+	}
+	return s.settingRepo.Set(ctx, SettingKeyOpenAIImagesOAuthUnavailableCooldownSettings, string(data))
+}
+
 // GetOIDCConnectOAuthConfig 返回用于登录的“最终生效” OIDC 配置。
 //
 // 优先级：
@@ -5244,12 +5310,14 @@ func (s *SettingService) SetOpenAIFastPolicySettings(ctx context.Context, settin
 
 	validActions := map[string]bool{
 		BetaPolicyActionPass: true, BetaPolicyActionFilter: true, BetaPolicyActionBlock: true,
+		OpenAIFastPolicyActionForcePriority: true,
 	}
 	validScopes := map[string]bool{
 		BetaPolicyScopeAll: true, BetaPolicyScopeOAuth: true, BetaPolicyScopeAPIKey: true, BetaPolicyScopeBedrock: true,
 	}
 	validTiers := map[string]bool{
 		OpenAIFastTierAny: true, OpenAIFastTierPriority: true, OpenAIFastTierFlex: true,
+		OpenAIFastTierMissing: true,
 	}
 
 	for i, rule := range settings.Rules {
@@ -5266,6 +5334,16 @@ func (s *SettingService) SetOpenAIFastPolicySettings(ctx context.Context, settin
 		}
 		if !validScopes[rule.Scope] {
 			return fmt.Errorf("rule[%d]: invalid scope %q", i, rule.Scope)
+		}
+		seenUserIDs := make(map[int64]struct{}, len(rule.UserIDs))
+		for j, userID := range rule.UserIDs {
+			if userID <= 0 {
+				return fmt.Errorf("rule[%d]: user_ids[%d] must be positive", i, j)
+			}
+			if _, exists := seenUserIDs[userID]; exists {
+				return fmt.Errorf("rule[%d]: user_ids[%d] duplicates user_id %d", i, j, userID)
+			}
+			seenUserIDs[userID] = struct{}{}
 		}
 		for j, pattern := range rule.ModelWhitelist {
 			trimmed := strings.TrimSpace(pattern)
@@ -6085,4 +6163,61 @@ func validateCacheManagementConfig(cfg CacheManagementConfig) error {
 		}
 	}
 	return nil
+}
+
+// cachedCyberSessionBlockRuntime 缓存 cyber 会话屏蔽开关和允许名单。
+type cachedCyberSessionBlockRuntime struct {
+	enabled            bool
+	ttl                time.Duration
+	allowlistedUsers   map[int64]struct{}
+	lastRefreshTime    time.Time
+	refreshCooldown    time.Duration
+}
+
+// GetCyberSessionBlockRuntime 返回 (开关, TTL) 和允许名单的缓存。
+// 进程内缓存避免热路径 DB 往返。
+func (s *SettingService) GetCyberSessionBlockRuntime(ctx context.Context) (bool, time.Duration) {
+	if s == nil || s.settingRepo == nil {
+		return false, time.Hour
+	}
+
+	cached, ok := s.cyberSessionBlockRuntimeCache.Load().(*cachedCyberSessionBlockRuntime)
+	if ok && cached != nil && time.Since(cached.lastRefreshTime) < cached.refreshCooldown {
+		return cached.enabled, cached.ttl
+	}
+
+	enabledStr, _ := s.settingRepo.GetValue(ctx, "cyber_session_block_enabled")
+	ttlStr, _ := s.settingRepo.GetValue(ctx, "cyber_session_block_ttl_seconds")
+	allowlistStr, _ := s.settingRepo.GetValue(ctx, "cyber_policy_user_allowlist")
+
+	enabled := !isFalseSettingValue(enabledStr) && strings.TrimSpace(enabledStr) != ""
+
+	ttl := time.Hour
+	if seconds, err := strconv.ParseInt(strings.TrimSpace(ttlStr), 10, 64); err == nil && seconds > 0 {
+		ttl = time.Duration(seconds) * time.Second
+	}
+
+	allowlistUsers := make(map[int64]struct{})
+	if allowlist, err := ParseCyberPolicyUserAllowlist(strings.TrimSpace(allowlistStr)); err == nil {
+		allowlistUsers = allowlist
+	}
+
+	newCached := &cachedCyberSessionBlockRuntime{
+		enabled:          enabled,
+		ttl:              ttl,
+		allowlistedUsers: allowlistUsers,
+		lastRefreshTime:  time.Now(),
+		refreshCooldown:  5 * time.Minute,
+	}
+	s.cyberSessionBlockRuntimeCache.Store(newCached)
+	return enabled, ttl
+}
+
+// GetCyberPolicyUserAllowlist 返回 cyber_policy_user_allowlist 设置值（原始字符串）。
+func (s *SettingService) GetCyberPolicyUserAllowlist(ctx context.Context) string {
+	if s == nil || s.settingRepo == nil {
+		return ""
+	}
+	allowlistStr, _ := s.settingRepo.GetValue(ctx, "cyber_policy_user_allowlist")
+	return strings.TrimSpace(allowlistStr)
 }
