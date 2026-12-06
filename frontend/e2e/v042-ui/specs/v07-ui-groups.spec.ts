@@ -100,7 +100,7 @@ test('V07-UI-08 分组页面：复制分组继承推理/定价策略并重置固
 
   // Turn on the pinned-account manifest through the edit dialog so the copy
   // path has something to reset.
-  let dialog = await openGroupEdit(page, s.group.name)
+  const dialog = await openGroupEdit(page, s.group.name)
   await dialog.getByTestId('codex-manifest-toggle').click()
   await dialog.getByTestId('codex-manifest-search').fill(s.account.name)
   const dropdown = dialog.getByTestId('codex-manifest-dropdown')

@@ -49,7 +49,7 @@ test('V07-UI-19 账号编辑：API Key 账号 WS mode 四态切换后保存重�
 
   await page.reload()
   await expect(page.locator('main')).toBeVisible()
-  let reopened = await openAccountEdit(page, s.account.name)
+  const reopened = await openAccountEdit(page, s.account.name)
   await expect(wsModeSelect(reopened)).toContainText('ctx_pool')
   await screenshot(page, testInfo, 'v07-ui-19-ws-ctx-pool-after-reload')
 
