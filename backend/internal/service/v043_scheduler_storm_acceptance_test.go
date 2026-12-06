@@ -204,7 +204,10 @@ func TestV043SchedulerOutboxReadFailureRecoveryAcceptance(t *testing.T) {
 	commands, readCommands, byName := f.commands.snapshot()
 	metrics := v043StormMetrics{Case: "outbox_read_failure_30s_then_recovery", Accounts: 5000, Groups: 200, ElapsedMS: time.Since(failureStarted).Milliseconds(), FullRebuildEntries: after, DuringFailureRebuildEntries: during, FailedPolls: failedPolls, Commands: commands, ReadCommands: readCommands, CommandsByName: byName}
 	v043EmitStormMetrics(t, metrics)
-	require.GreaterOrEqual(t, failedPolls, int64(20), "service must actually experience repeated outbox read failures")
+	// 轮询间隔固定 1s、窗口固定 30s，理论上限 30 次；该断言只证明「故障期内
+	// 确实反复经历了 outbox 读失败」，不是吞吐门禁。共享 CI runner 上 5000 账号
+	// 工程压满 CPU 时实测仅 12 次（v0.3.22 的 CI 即因此误报），故要求 ≥5 次。
+	require.GreaterOrEqual(t, failedPolls, int64(5), "service must actually experience repeated outbox read failures")
 	require.Equal(t, int64(1), during, "AC21 requires exactly one compensation rebuild during the failure period")
 	require.Equal(t, during, after, "recovery must not add a further full rebuild")
 }
