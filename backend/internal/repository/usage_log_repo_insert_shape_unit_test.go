@@ -134,7 +134,7 @@ func TestUsageLogInsertQueries_ListAuditColumns(t *testing.T) {
 	require.Len(t, batchArgs, len(usageLogInsertArgTypes)+1)
 	require.Len(t, bestEffortArgs, len(usageLogInsertArgTypes))
 
-	for _, col := range []string{"upstream_response_model", "upstream_model_mismatch", "session_id", "requested_reasoning_effort", "upstream_request_id"} {
+	for _, col := range []string{"upstream_response_model", "upstream_model_mismatch", "session_id", "requested_reasoning_effort", "upstream_request_id", "native_compaction_v2"} {
 		// 批量：input CTE 列、INSERT 列、SELECT 列各一次；best-effort：input CTE 列、INSERT 列、SELECT 列各一次。
 		require.Equal(t, 3, strings.Count(batchQuery, col+"\n")+strings.Count(batchQuery, col+","), "batch query column %s", col)
 		require.Equal(t, 3, strings.Count(bestEffortQuery, col+"\n")+strings.Count(bestEffortQuery, col+","), "best-effort query column %s", col)
@@ -142,11 +142,12 @@ func TestUsageLogInsertQueries_ListAuditColumns(t *testing.T) {
 	}
 }
 
-// TestPrepareUsageLogInsert_AuditArgWiring 钉住 5 个审计参数在末尾的位置和类型；缺失时落 NULL 而不是空串或 false。
+// TestPrepareUsageLogInsert_AuditArgWiring 钉住 5 个审计参数及 native_compaction_v2 的位置和类型；
+// 缺失时落 NULL / false 而不是空串。
 func TestPrepareUsageLogInsert_AuditArgWiring(t *testing.T) {
 	prepared := prepareUsageLogInsert(auditTestUsageLog())
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	base := len(prepared.args) - 5
+	base := len(prepared.args) - 6
 
 	wantText := map[int]string{0: "claude-sonnet-4-20250514", 2: "sess-abc", 3: "max", 4: "req_abc"}
 	for offset, want := range wantText {
@@ -161,6 +162,8 @@ func TestPrepareUsageLogInsert_AuditArgWiring(t *testing.T) {
 	require.True(t, mismatch.Valid)
 	require.True(t, mismatch.Bool)
 	require.Equal(t, "boolean", usageLogInsertArgTypes[base+1])
+	require.Equal(t, "boolean", usageLogInsertArgTypes[base+5])
+	require.Equal(t, false, prepared.args[base+5])
 
 	absent := prepareUsageLogInsert(&service.UsageLog{UserID: 1, APIKeyID: 2, RequestID: "client:absent", Model: "gpt-5", CreatedAt: time.Now().UTC()})
 	for offset := 0; offset < 5; offset++ {
@@ -173,4 +176,5 @@ func TestPrepareUsageLogInsert_AuditArgWiring(t *testing.T) {
 			t.Fatalf("unexpected arg type %T at offset %d", v, offset)
 		}
 	}
+	require.Equal(t, false, absent.args[base+5], "absent native_compaction_v2 must default to false")
 }

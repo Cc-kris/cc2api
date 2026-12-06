@@ -27,8 +27,8 @@ func TestChatForwardEffortFamilies(t *testing.T) {
 		{"GLM unrecognized value retained", PlatformZhipu, "glm-5.3", `,"reasoning_effort":"turbo"`, "reasoning_effort", "turbo", ""},
 		{"GLM no effort remains absent", PlatformZhipu, "glm-5.3", "", "reasoning_effort", "", ""},
 		{"Kimi medium not remapped", PlatformKimi, "k3", `,"reasoning_effort":"medium"`, "reasoning_effort", "medium", "medium"},
-		{"V06 DeepSeek V4 retains wire max but audits xhigh", PlatformDeepSeek, "deepseek-v4-pro", `,"reasoning_effort":"max"`, "reasoning_effort", "max", "xhigh"},
-		{"old DeepSeek likewise audits xhigh", PlatformDeepSeek, "deepseek-reasoner", `,"reasoning_effort":"max"`, "reasoning_effort", "max", "xhigh"},
+		{"DeepSeek V4 preserves max wire and audit", PlatformDeepSeek, "deepseek-v4-pro", `,"reasoning_effort":"max"`, "reasoning_effort", "max", "max"},
+		{"old DeepSeek still audits xhigh", PlatformDeepSeek, "deepseek-reasoner", `,"reasoning_effort":"max"`, "reasoning_effort", "max", "xhigh"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(`{"model":"local-alias","messages":[{"role":"user","content":"hi"}]` + tc.preference + `}`)
@@ -87,10 +87,10 @@ func TestMessagesChatBridgeDeepSeekRecordsReasoningEffort(t *testing.T) {
 		name, model, preference, wantWire string
 		stream, incomplete                bool
 	}{
-		{name: "buffered V4", model: "deepseek-v4-pro", preference: `,"output_config":{"effort":"max"}`, wantWire: "xhigh"},
+		{name: "buffered V4", model: "deepseek-v4-pro", preference: `,"output_config":{"effort":"max"}`, wantWire: "max"},
 		{name: "default effort", model: "deepseek-v4-pro", wantWire: "medium"},
 		{name: "completed stream", model: "deepseek-reasoner", preference: `,"output_config":{"effort":"max"}`, wantWire: "xhigh", stream: true},
-		{name: "incomplete stream with usage", model: "deepseek-v4-pro", preference: `,"output_config":{"effort":"max"}`, wantWire: "xhigh", stream: true, incomplete: true},
+		{name: "incomplete stream with usage", model: "deepseek-v4-pro", preference: `,"output_config":{"effort":"max"}`, wantWire: "max", stream: true, incomplete: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, c, rec, account, upstream := gatewayChatEffortFixture(t, "/v1/messages", PlatformDeepSeek, tc.model)

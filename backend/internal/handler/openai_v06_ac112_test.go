@@ -69,9 +69,12 @@ func TestV06AC112BootstrapNormalizationPreservesNumericAndAmbiguousInput(t *test
 		name string
 		body []byte
 		fn   func([]byte) ([]byte, bool)
+		// V07-T52 allows delegation to coexist with paired historical call
+		// anchors; automation keeps the bootstrap-only boundary.
+		allowPairedOutput bool
 	}{
-		{"automation", codexAutomationBootstrapBody(t, codexAutomationBootstrap("test-fixture", "never", "Summarize these notes."), ""), normalizeCodexAutomationBootstrap},
-		{"delegation", []byte(`{"model":"gpt-5","input":[{"type":"function_call_output","namespace":"codex_app","name":"create_thread","output":` + mustJSON(t, delegationEnvelope) + `}]}`), normalizeCodexDelegationBootstrap},
+		{name: "automation", body: codexAutomationBootstrapBody(t, codexAutomationBootstrap("test-fixture", "never", "Summarize these notes."), ""), fn: normalizeCodexAutomationBootstrap},
+		{name: "delegation", body: []byte(`{"model":"gpt-5","input":[{"type":"function_call_output","namespace":"codex_app","name":"create_thread","output":` + mustJSON(t, delegationEnvelope) + `}]}`), fn: normalizeCodexDelegationBootstrap, allowPairedOutput: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			valid := []byte(`{"metadata":{"total":9007199254740993,"rate":1.25e-2},` + string(tc.body[1:]))
@@ -80,11 +83,14 @@ func TestV06AC112BootstrapNormalizationPreservesNumericAndAmbiguousInput(t *test
 			require.Equal(t, "9007199254740993", gjson.GetBytes(got, "metadata.total").Raw)
 			require.Equal(t, "1.25e-2", gjson.GetBytes(got, "metadata.rate").Raw)
 			require.Equal(t, "user", gjson.GetBytes(got, "input.0.role").String())
-			for _, ambiguous := range []string{
+			ambiguous := []string{
 				strings.Replace(string(valid), "1.25e-2", "1.25e-", 1),
-				strings.Replace(string(valid), `"input":[`, `"input":[`+ordinary+`,`, 1),
 				`{"input":[` + ordinary + `]}`,
-			} {
+			}
+			if !tc.allowPairedOutput {
+				ambiguous = append(ambiguous, strings.Replace(string(valid), `"input":[`, `"input":[`+ordinary+`,`, 1))
+			}
+			for _, ambiguous := range ambiguous {
 				got, changed := tc.fn([]byte(ambiguous))
 				require.False(t, changed)
 				require.Equal(t, ambiguous, string(got))

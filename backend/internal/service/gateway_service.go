@@ -666,6 +666,12 @@ type UpstreamFailoverError struct {
 	ForceCacheBilling        bool        // Antigravity 粘性会话切换时设为 true
 	RetryableOnSameAccount   bool        // 临时性错误（如 Google 间歇性 400、空响应），应在同一账号上重试 N 次再切换
 	SafeToFailoverAfterWrite bool
+	// SameAccountRetryDeadline is the absolute deadline of the gateway's
+	// same-account retry window. Zero means there is no window (not retryable).
+	SameAccountRetryDeadline time.Time
+	// SameAccountRetryDelay overrides the handler's fixed same-account delay for
+	// this attempt. Zero means the handler default applies.
+	SameAccountRetryDelay time.Duration
 	// SameAccountRetryBudgetExhausted prevents a handler retry from starting
 	// another service-level retry loop after that account's budget was consumed.
 	SameAccountRetryBudgetExhausted bool
@@ -781,6 +787,12 @@ type GatewayService struct {
 	localResponseCacheStatsOnce  sync.Once
 	localResponseCacheStatsQueue chan string
 	semanticCacheWriter          *SemanticCacheAsyncWriter
+
+	// compositeResolver is retained for the Codex directory subsystem, which can
+	// resolve opaque public aliases against composite group routes. The fork does
+	// not expose composite groups in the admin UI, so this is nil in production
+	// and only populated by tests.
+	compositeResolver *CompositeRouteResolver
 }
 
 // NewGatewayService creates a new GatewayService

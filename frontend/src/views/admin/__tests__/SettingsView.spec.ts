@@ -124,6 +124,12 @@ vi.mock("@/utils/apiError", () => ({
 vi.mock("vue-i18n", async () => {
   const actual = await vi.importActual<typeof import("vue-i18n")>("vue-i18n");
   const translations: Record<string, string> = {
+    "admin.settings.openaiFastPolicy.summaryTarget": "目标模型 → {action}；其他模型 → {fallback}",
+    "admin.settings.openaiFastPolicy.summaryAllModels": "全部模型 → {action}",
+    "admin.settings.openaiFastPolicy.summaryNoFallback": "无回退",
+    "admin.settings.openaiFastPolicy.actionFilter": "过滤",
+    "admin.settings.openaiFastPolicy.actionPass": "透传",
+    "admin.settings.openaiFastPolicy.actionBlock": "拦截",
     "admin.settings.wechatConnect.title": "微信登录",
     "admin.settings.wechatConnect.description": "用于微信开放平台或公众号/小程序的第三方登录配置。",
     "admin.settings.wechatConnect.enabledLabel": "启用微信登录",
@@ -397,6 +403,7 @@ const baseSettingsResponse = {
   min_claude_code_version: "",
   max_claude_code_version: "",
   allow_ungrouped_key_scheduling: false,
+  openai_ttft_mode: "semantic",
   enable_fingerprint_unification: true,
   enable_metadata_passthrough: false,
   enable_cch_signing: false,
@@ -515,6 +522,16 @@ async function openUsersTab(wrapper: ReturnType<typeof mountView>) {
 
   expect(usersTabButton).toBeDefined();
   await usersTabButton?.trigger("click");
+  await flushPromises();
+}
+
+async function openGatewayTab(wrapper: ReturnType<typeof mountView>) {
+  const gatewayTabButton = wrapper
+    .findAll("button")
+    .find((node) => node.text().includes("admin.settings.tabs.gateway"));
+
+  expect(gatewayTabButton).toBeDefined();
+  await gatewayTabButton?.trigger("click");
   await flushPromises();
 }
 
@@ -669,6 +686,28 @@ describe("admin SettingsView payment visible method controls", () => {
         enable_anthropic_cache_ttl_1h_injection: true,
       }),
     );
+  });
+
+  it("loads and saves the OpenAI Responses first-token metric mode", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_ttft_mode: "visible",
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openGatewayTab(wrapper);
+
+    const modeSelect = wrapper.get('[data-testid="openai-ttft-mode"]');
+    expect((modeSelect.element as HTMLSelectElement).value).toBe("visible");
+
+    await modeSelect.setValue("semantic");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    const payload = updateSettings.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(payload.openai_ttft_mode).toBe("semantic");
   });
 
   it("loads and submits the dedicated Model Square feature switch", async () => {
@@ -1772,5 +1811,70 @@ describe("admin SettingsView platform quota matrix", () => {
     const quotas = payload["default_platform_quotas"] as Record<string, Record<string, unknown>>;
     // 不管输入是什么，提交值应为 null（而非 "" 或 NaN）
     expect(quotas["anthropic"]?.["daily"]).toBe(null);
+  });
+
+  it("exposes the OpenAI Fast rule summary with an accessible name from its rule header", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_fast_policy_settings: {
+        rules: [
+          {
+            service_tier: "priority",
+            action: "block",
+            scope: "all",
+            user_ids: [42],
+            model_whitelist: ["gpt-5"],
+            fallback_action: "pass",
+          },
+        ],
+      },
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const title = wrapper.find("#openai-fast-rule-title-0");
+    const summary = wrapper.find("#openai-fast-rule-summary-0");
+    expect(title.exists()).toBe(true);
+    expect(summary.exists()).toBe(true);
+    expect(summary.attributes("aria-labelledby")).toBe("openai-fast-rule-title-0");
+    expect(summary.attributes("role")).toBe("region");
+    expect(summary.text().length).toBeGreaterThan(0);
+  });
+
+  it("summarizes a target rule with its fallback and a blank-target rule as all models", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_fast_policy_settings: {
+        rules: [
+          {
+            service_tier: "all",
+            action: "filter",
+            scope: "all",
+            model_whitelist: ["gpt-5.6-sol"],
+            fallback_action: "pass",
+          },
+          {
+            service_tier: "all",
+            action: "block",
+            scope: "all",
+            model_whitelist: ["   "],
+          },
+        ],
+      },
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const targetSummary = wrapper.find("#openai-fast-rule-summary-0").text();
+    expect(targetSummary).toContain("目标模型");
+    expect(targetSummary).toContain("过滤");
+    expect(targetSummary).toContain("其他模型");
+    expect(targetSummary).toContain("透传");
+
+    const blankSummary = wrapper.find("#openai-fast-rule-summary-1").text();
+    expect(blankSummary).toContain("全部模型");
+    expect(blankSummary).not.toContain("其他模型");
   });
 });

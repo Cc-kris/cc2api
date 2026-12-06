@@ -189,7 +189,7 @@ func applyOpenAICodexBetaFeatures(c *gin.Context, account *Account, h http.Heade
 		ensureOpenAIRemoteCompactionV2BetaFeature(h)
 		return
 	}
-	if account == nil || !(account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth) {
+	if account == nil || !account.IsOpenAIOAuthLike() {
 		return
 	}
 	if hasOpenAICodexBetaFeaturesHeader(h) {

@@ -42,6 +42,25 @@ var (
 	// （input_cost_per_token_above_272k_tokens / output_cost_per_token_above_200k_tokens 等）。
 	// 带 _flex/_priority/_batches 服务档后缀的变体与 cache 侧字段不参与阈值/倍率折算。
 	aboveTierPricePattern = regexp.MustCompile(`^(input|output)_cost_per_token_above_(\d+)k_tokens$`)
+	// Official GPT Image 2.5 / 2.6 token rates (verified 2026-11-06):
+	// https://developers.openai.com/api/docs/pricing#image-generation-models
+	openAIGPTImage25FallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:            5e-06,
+		CacheReadInputTokenCost:      1.25e-06,
+		InputCostPerImageToken:       8e-06,
+		CacheReadInputImageTokenCost: 2e-06,
+		OutputCostPerImageToken:      3e-05,
+		LiteLLMProvider:              "openai",
+		Mode:                         "image_generation",
+		SupportsPromptCaching:        true,
+	}
+	// 2.6 复用 2.5 的 token 费率，但不继承 2.5 的图片缓存价（本次只覆盖 2.5 条目，
+	// 保持 T33 已定型的 2.6 计费行为）。
+	openAIGPTImage26FallbackPricing = func() *LiteLLMModelPricing {
+		p := *openAIGPTImage25FallbackPricing
+		p.CacheReadInputImageTokenCost = 0
+		return &p
+	}()
 	// GPT-5.4/5.5 的 272K 长上下文阶梯基线（输入 2x、输出 1.5x，整次会话）：目录没有给出阶梯
 	// （含随包 fallback 文件缺少 above_272k 字段）时保持基线计费；目录或 override 给出的阶梯优先。
 	openAIGPT54FallbackPricing = &LiteLLMModelPricing{
@@ -51,6 +70,38 @@ var (
 		LongContextInputTokenThreshold:  openAIGPT54BaselineLongContextThreshold,
 		LongContextInputCostMultiplier:  openAIGPT54BaselineLongContextInputMultiplier,
 		LongContextOutputCostMultiplier: openAIGPT54BaselineLongContextOutputMultiplier,
+		LiteLLMProvider:                 "openai",
+		Mode:                            "chat",
+		SupportsPromptCaching:           true,
+	}
+	openAIGPT6AstraFallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:               1e-05,
+		InputCostPerTokenPriority:       2e-05,
+		OutputCostPerToken:              5e-05,
+		OutputCostPerTokenPriority:      1e-04,
+		CacheCreationInputTokenCost:     1.25e-05,
+		CacheReadInputTokenCost:         1e-06,
+		CacheReadInputTokenCostPriority: 2e-06,
+		LongContextInputTokenThreshold:  272_000,
+		LongContextInputCostMultiplier:  2,
+		LongContextOutputCostMultiplier: 1.5,
+		SupportsServiceTier:             true,
+		LiteLLMProvider:                 "openai",
+		Mode:                            "chat",
+		SupportsPromptCaching:           true,
+	}
+	openAIGPT61SolFallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:               2e-6,
+		InputCostPerTokenPriority:       4e-6,
+		OutputCostPerToken:              10e-6,
+		OutputCostPerTokenPriority:      20e-6,
+		CacheCreationInputTokenCost:     2.5e-6,
+		CacheReadInputTokenCost:         0.1e-6,
+		CacheReadInputTokenCostPriority: 0.2e-6,
+		LongContextInputTokenThreshold:  272_000,
+		LongContextInputCostMultiplier:  2,
+		LongContextOutputCostMultiplier: 1.5,
+		SupportsServiceTier:             true,
 		LiteLLMProvider:                 "openai",
 		Mode:                            "chat",
 		SupportsPromptCaching:           true,
@@ -118,13 +169,15 @@ type LiteLLMModelPricing struct {
 	// 默认严格大于阈值。
 	LongContextThresholdInclusive bool `json:"long_context_threshold_inclusive,omitempty"`
 	// FastCostMultiplier 来自 provider_specific_entry.fast（Anthropic Fast 档倍率）；0 表示未声明。
-	FastCostMultiplier      float64 `json:"fast_cost_multiplier,omitempty"`
-	SupportsServiceTier     bool    `json:"supports_service_tier"`
-	LiteLLMProvider         string  `json:"litellm_provider"`
-	Mode                    string  `json:"mode"`
-	SupportsPromptCaching   bool    `json:"supports_prompt_caching"`
-	OutputCostPerImage      float64 `json:"output_cost_per_image"`       // 图片生成模型每张图片价格
-	OutputCostPerImageToken float64 `json:"output_cost_per_image_token"` // 图片输出 token 价格
+	FastCostMultiplier           float64 `json:"fast_cost_multiplier,omitempty"`
+	SupportsServiceTier          bool    `json:"supports_service_tier"`
+	LiteLLMProvider              string  `json:"litellm_provider"`
+	Mode                         string  `json:"mode"`
+	SupportsPromptCaching        bool    `json:"supports_prompt_caching"`
+	OutputCostPerImage           float64 `json:"output_cost_per_image"`             // 图片生成模型每张图片价格
+	OutputCostPerImageToken      float64 `json:"output_cost_per_image_token"`       // 图片输出 token 价格
+	InputCostPerImageToken       float64 `json:"input_cost_per_image_token"`        // 图片输入 token 价格（如 gpt-image-2 图片编辑）
+	CacheReadInputImageTokenCost float64 `json:"cache_read_input_image_token_cost"` // 图片缓存输入价格
 }
 
 // PricingRemoteClient 远程价格数据获取接口
@@ -149,6 +202,8 @@ type LiteLLMRawEntry struct {
 	SupportsPromptCaching               bool     `json:"supports_prompt_caching"`
 	OutputCostPerImage                  *float64 `json:"output_cost_per_image"`
 	OutputCostPerImageToken             *float64 `json:"output_cost_per_image_token"`
+	InputCostPerImageToken              *float64 `json:"input_cost_per_image_token"`
+	CacheReadInputImageTokenCost        *float64 `json:"cache_read_input_image_token_cost"`
 	// 显式长上下文字段（如 glm-5）。任一存在即以显式配置为准，不再折算 above_XXXk 字段。
 	LongContextInputTokenThreshold     *int     `json:"long_context_input_token_threshold"`
 	LongContextInputCostMultiplier     *float64 `json:"long_context_input_cost_multiplier"`
@@ -644,6 +699,12 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 		}
 		if entry.OutputCostPerImageToken != nil {
 			pricing.OutputCostPerImageToken = *entry.OutputCostPerImageToken
+		}
+		if entry.InputCostPerImageToken != nil {
+			pricing.InputCostPerImageToken = *entry.InputCostPerImageToken
+		}
+		if entry.CacheReadInputImageTokenCost != nil {
+			pricing.CacheReadInputImageTokenCost = *entry.CacheReadInputImageTokenCost
 		}
 
 		if entry.ProviderSpecificEntry != nil && entry.ProviderSpecificEntry.Fast != nil && *entry.ProviderSpecificEntry.Fast > 0 {
@@ -1199,6 +1260,9 @@ func normalizeModelNameForPricing(model string) string {
 
 	model = strings.TrimLeft(model, "/")
 	if canonical := canonicalizeOpenAIModelAliasSpelling(model); canonical != "" {
+		if canonical == "gpt-6" {
+			return "gpt-6-astra"
+		}
 		return canonical
 	}
 	return normalizeAntigravityClaudeTierAlias(normalizeGeminiThinkingTierAlias(model))
@@ -1446,11 +1510,23 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		}
 	}
 
+	if openai.IsGPT61SolModelSpelling(model) {
+		if pricing, ok := s.pricingData["gpt-6.1-sol"]; ok {
+			return pricing
+		}
+		return openAIGPT61SolFallbackPricing
+	}
 	if strings.HasPrefix(model, "gpt-5.6-luna") {
 		if pricing, ok := s.pricingData["gpt-5.6-luna"]; ok {
 			return pricing
 		}
 	}
+	if isOpenAIGPT6AstraModel(model) {
+		logger.With(zap.String("component", "service.pricing")).
+			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-6-astra(static)"))
+		return openAIGPT6AstraFallbackPricing
+	}
+
 	if strings.HasPrefix(model, "gpt-5.6-sol") {
 		if pricing, ok := s.pricingData["gpt-5.6-sol"]; ok {
 			return pricing
@@ -1490,6 +1566,17 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		logger.With(zap.String("component", "service.pricing")).
 			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.4(static)"))
 		return openAIGPT54FallbackPricing
+	}
+
+	// Remote price mirrors can lag new releases. Never bill GPT Image 2.5 / 2.6
+	// using the older image model's rates when its entry is absent.
+	if model == "gpt-image-2.6-flare" || model == "gpt-image-2.6-sunburst" {
+		return openAIGPTImage26FallbackPricing
+	}
+	for _, imageModel := range []string{"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"} {
+		if model == imageModel || model == imageModel+"-2026-09-08" {
+			return openAIGPTImage25FallbackPricing
+		}
 	}
 
 	if isOpenAIImageGenerationModel(model) {

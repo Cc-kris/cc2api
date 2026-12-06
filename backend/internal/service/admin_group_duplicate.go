@@ -109,7 +109,7 @@ func cloneGroupModelPricing(value map[string]GroupModelPricing) map[string]Group
 // in this fork, with deep copies of all pointers, slices, and maps. Identity,
 // timestamps, account bindings, and computed counts are not copied.
 func cloneGroupForDuplicate(source *Group) *Group {
-	return &Group{
+	cloned := &Group{
 		Name:                            duplicateGroupName(source.Name, 1),
 		Description:                     source.Description,
 		Platform:                        source.Platform,
@@ -153,9 +153,18 @@ func cloneGroupForDuplicate(source *Group) *Group {
 			Enabled: source.ModelsListConfig.Enabled,
 			Models:  cloneGroupStringSlice(source.ModelsListConfig.Models),
 		},
-		RPMLimit:                  source.RPMLimit,
-		LongContextPricingEnabled: source.LongContextPricingEnabled,
-		ModelPricing:              cloneGroupModelPricing(source.ModelPricing),
-		FailoverOnAnyError:        source.FailoverOnAnyError,
+		// 固定账号 manifest 配置指向源分组的账号 ID，复制后成员关系可能变化，重置为关闭且列表为空。
+		CodexModelsManifestConfig:   GroupCodexModelsManifestConfig{},
+		RPMLimit:                    source.RPMLimit,
+		LongContextPricingEnabled:   source.LongContextPricingEnabled,
+		ModelPricing:                cloneGroupModelPricing(source.ModelPricing),
+		FailoverOnAnyError:          source.FailoverOnAnyError,
+		ForceOpenAIFast:             source.ForceOpenAIFast,
+		FreeOpenAIFast:              source.FreeOpenAIFast,
+		MaxReasoningEffort:          source.MaxReasoningEffort,
+		ReasoningEffortMappings:     append([]ReasoningEffortMapping(nil), source.ReasoningEffortMappings...),
+		MaxReasoningEffortOverLimit: source.MaxReasoningEffortOverLimit,
 	}
+	sanitizeGroupReasoningEffortPolicy(cloned)
+	return cloned
 }

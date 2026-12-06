@@ -88,7 +88,7 @@ func newCodexPATRequestRouter(t *testing.T, transport *codexPATRequestTransport,
 	oauthSvc.SetCodexPATRoundTripper(transport)
 
 	handlers := &handler.Handlers{Admin: &handler.AdminHandlers{
-		OpenAIOAuth: adminhandler.NewOpenAIOAuthHandler(oauthSvc, adminSvc),
+		OpenAIOAuth: adminhandler.NewOpenAIOAuthHandler(oauthSvc, adminSvc, nil, nil),
 	}}
 
 	router := gin.New()
@@ -127,7 +127,7 @@ func newCodexPATRealAuthRouter(t *testing.T, transport *codexPATRequestTransport
 	oauthSvc.SetCodexPATRoundTripper(transport)
 
 	handlers := &handler.Handlers{Admin: &handler.AdminHandlers{
-		OpenAIOAuth: adminhandler.NewOpenAIOAuthHandler(oauthSvc, adminSvc),
+		OpenAIOAuth: adminhandler.NewOpenAIOAuthHandler(oauthSvc, adminSvc, nil, nil),
 	}}
 
 	router := gin.New()

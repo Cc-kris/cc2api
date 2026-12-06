@@ -15,6 +15,11 @@ import (
 	"go.uber.org/zap"
 )
 
+// chatCompletionsImageModelUnsupportedMessage is the shared 400 message returned
+// when a GPT image-generation model is sent to a Chat Completions endpoint.
+// Image models must go through the Images/Responses image paths instead.
+const chatCompletionsImageModelUnsupportedMessage = "This model is not supported on the Chat Completions endpoint"
+
 // ChatCompletions handles OpenAI Chat Completions API endpoint for Anthropic platform groups.
 // POST /v1/chat/completions
 // This converts Chat Completions requests to Anthropic format (via Responses format chain),
@@ -78,6 +83,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		h.chatCompletionsErrorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
 		return
 	}
+	if service.IsGPTImageGenerationModel(reqModel) {
+		h.chatCompletionsErrorResponse(c, http.StatusBadRequest, "invalid_request_error", chatCompletionsImageModelUnsupportedMessage)
+		return
+	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 
 	setOpsRequestContext(c, reqModel, reqStream)
@@ -86,6 +95,12 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
 	selectionModel := resolveChannelMappedAccountSelectionModel(reqModel, channelMapping, true)
+	// A channel may map a text model onto a GPT image model; reject that too
+	// before any account selection or concurrency slot is acquired.
+	if service.IsGPTImageGenerationModel(selectionModel) {
+		h.chatCompletionsErrorResponse(c, http.StatusBadRequest, "invalid_request_error", chatCompletionsImageModelUnsupportedMessage)
+		return
+	}
 
 	// Claude Code only restriction
 	if apiKey.Group != nil && apiKey.Group.ClaudeCodeOnly {

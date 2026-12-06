@@ -13,6 +13,8 @@ import (
 type OpenAIMessagesDispatchModelConfig = domain.OpenAIMessagesDispatchModelConfig
 
 type GroupModelsListConfig = domain.GroupModelsListConfig
+type GroupCodexModelsManifestConfig = domain.GroupCodexModelsManifestConfig
+type ReasoningEffortMapping = domain.ReasoningEffortMapping
 
 type Group struct {
 	SearchPricePer1K *decimal.Decimal
@@ -80,6 +82,9 @@ type Group struct {
 	DefaultMappedModel          string
 	MessagesDispatchModelConfig OpenAIMessagesDispatchModelConfig
 	ModelsListConfig            GroupModelsListConfig
+	// CodexModelsManifestConfig 开启后，该分组的 Codex /models manifest 请求只用
+	// 固定账号列表拉取并合并，不经过调度器（仅 openai 平台）。
+	CodexModelsManifestConfig GroupCodexModelsManifestConfig
 
 	// RPMLimit 分组级每分钟请求数上限（0 = 不限制）。
 	// 一旦设置即接管该分组用户的限流（覆盖用户级 rpm_limit），可被 user-group rpm_override 进一步覆盖。
@@ -89,6 +94,15 @@ type Group struct {
 
 	// FailoverOnAnyError 任意上游错误都切换到分组内其他账号，直到全部账号尝试完才返回错误（默认开启）。
 	FailoverOnAnyError bool
+
+	// OpenAI Fast flags (V07-T34)
+	ForceOpenAIFast bool // Force OpenAI Fast service tier for group requests
+	FreeOpenAIFast  bool // Bill OpenAI Fast/priority tier at Standard tier price for group
+
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string                   // 可选上限 minimal/low/medium/high/xhigh/max；空表示不限制
+	ReasoningEffortMappings     []ReasoningEffortMapping // 先映射再应用上限
+	MaxReasoningEffortOverLimit string                   // downgrade（默认）或 deny
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -261,4 +275,30 @@ func matchModelPattern(pattern, model string) bool {
 	}
 
 	return false
+}
+
+// groupSupportsOpenAIFast returns true if the group platform supports OpenAI Fast service tier flags.
+// V07-T34: Only OpenAI platform supports Force/Free OpenAI Fast flags.
+// V09: Composite platform support will be added.
+func groupSupportsOpenAIFast(platform string) bool {
+	return platform == PlatformOpenAI
+}
+
+// groupBillsOpenAIFastAtStandard reports whether a request should have FreeOpenAIFast billing applied.
+// V07-T34: Bill OpenAI Fast usage at Standard tier rates when group has FreeOpenAIFast enabled.
+func groupBillsOpenAIFastAtStandard(apiKey *APIKey, account *Account, serviceTier string) bool {
+	if apiKey == nil || apiKey.Group == nil || account == nil {
+		return false
+	}
+	if !apiKey.Group.FreeOpenAIFast {
+		return false
+	}
+	if !account.IsOpenAI() {
+		return false
+	}
+	if !groupSupportsOpenAIFast(apiKey.Group.Platform) {
+		return false
+	}
+	// Check if service tier is Fast/Priority
+	return isFastServiceTier(serviceTier)
 }

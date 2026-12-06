@@ -19,8 +19,11 @@ const (
 	EndpointChatCompletions            = "/v1/chat/completions"
 	EndpointResponses                  = "/v1/responses"
 	EndpointResponsesCompact           = EndpointResponses + "/compact"
+	EndpointResponsesInputTokens       = EndpointResponses + "/input_tokens"
 	EndpointImagesGenerations          = "/v1/images/generations"
 	EndpointImagesEdits                = "/v1/images/edits"
+	EndpointImageTasks                 = "/v1/images/tasks"
+	EndpointEmbeddings                 = "/v1/embeddings"
 	EndpointXSearch                    = "/x_search"
 	EndpointAlphaSearch                = "/v1/alpha/search"
 	EndpointGeminiModels               = "/v1beta/models"
@@ -47,6 +50,9 @@ const (
 func NormalizeInboundEndpoint(path string) string {
 	path = strings.TrimSpace(path)
 	if suffix, ok := responsesInboundSuffix(path); ok {
+		if suffix == "/input_tokens" || strings.HasPrefix(suffix, "/input_tokens/") {
+			return EndpointResponsesInputTokens
+		}
 		if suffix == "/compact" || strings.HasPrefix(suffix, "/compact/") {
 			return EndpointResponsesCompact
 		}
@@ -63,6 +69,10 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointImagesGenerations
 	case strings.Contains(path, EndpointImagesEdits) || strings.Contains(path, "/images/edits"):
 		return EndpointImagesEdits
+	case strings.Contains(path, EndpointImageTasks) || strings.Contains(path, "/images/tasks/"):
+		return EndpointImageTasks
+	case strings.Contains(path, EndpointEmbeddings):
+		return EndpointEmbeddings
 	case strings.Contains(path, EndpointXSearch):
 		return EndpointXSearch
 	case strings.Contains(path, EndpointGeminiModels):
@@ -108,8 +118,12 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 
 	switch platform {
 	case service.PlatformOpenAI:
-		if inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointAlphaSearch {
+		if inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointAlphaSearch || inbound == EndpointEmbeddings {
 			return inbound
+		}
+		// Responses input-token preflight is a first-class upstream endpoint.
+		if inbound == EndpointResponsesInputTokens {
+			return EndpointResponsesInputTokens
 		}
 		// OpenAI forwards everything to the Responses API.
 		// Preserve subresource suffix (e.g. /v1/responses/compact).

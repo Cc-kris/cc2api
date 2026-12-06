@@ -152,23 +152,6 @@ func collectOpenAIAlphaSearchURLCitations(value any, results *[]any, seen map[st
 	}
 }
 
-// openAIAlphaSearchCompletedWebSearchEvidence reports whether a completed response
-// contains a web_search_call output item that did not fail.
-func openAIAlphaSearchCompletedWebSearchEvidence(response map[string]any) bool {
-	items, _ := response["output"].([]any)
-	for _, item := range items {
-		itemMap, ok := item.(map[string]any)
-		if !ok || itemMap["type"] != "web_search_call" {
-			continue
-		}
-		// Only a completed call counts. A missing, in_progress, failed, or other status does not bill.
-		if status, _ := itemMap["status"].(string); status == "completed" {
-			return true
-		}
-	}
-	return false
-}
-
 // openAIAlphaSearchSafeCitationURL accepts only absolute https URLs with a host.
 // Other schemes (javascript:, data:, file:, http:) and relative values are dropped.
 func openAIAlphaSearchSafeCitationURL(raw string) bool {

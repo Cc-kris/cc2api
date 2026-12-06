@@ -83,6 +83,7 @@ type ModelPricing struct {
 	InputPricePerToken             float64 // 每token输入价格 (USD)
 	InputPricePerTokenPriority     float64 // priority service tier 下每token输入价格 (USD)
 	ImageInputPricePerToken        float64 // 图片输入 token 价格 (USD)；0 时回退到文本输入价（V03-T14）
+	ImageCacheReadPricePerToken    float64 // 图片缓存输入价格 (USD)；0 时沿用 CacheReadPricePerToken
 	OutputPricePerToken            float64 // 每token输出价格 (USD)
 	OutputPricePerTokenPriority    float64 // priority service tier 下每token输出价格 (USD)
 	CacheCreationPricePerToken     float64 // 缓存创建每token价格 (USD)
@@ -170,6 +171,7 @@ func serviceTierCostMultiplier(serviceTier string) float64 {
 type UsageTokens struct {
 	InputTokens           int
 	ImageInputTokens      int // InputTokens 中图片部分的数量（子集，不是额外 token）；0 时按原口径计费
+	ImageCacheReadTokens  int // 图片缓存命中 token（CacheReadTokens 中图片部分，子集）
 	OutputTokens          int
 	CacheCreationTokens   int
 	CacheReadTokens       int
@@ -445,6 +447,33 @@ func (s *BillingService) initFallbackPricing() {
 		LongContextOutputMultiplier: openAIGPT54BaselineLongContextOutputMultiplier,
 	}
 
+	// GPT-6.1 Sol official rates, 2026-09-22。272K 长上下文阶梯：输入 2x、输出 1.5x。
+	s.fallbackPrices["gpt-6.1-sol"] = &ModelPricing{
+		InputPricePerToken:             2e-6,
+		InputPricePerTokenPriority:     4e-6,
+		OutputPricePerToken:            10e-6,
+		OutputPricePerTokenPriority:    20e-6,
+		CacheCreationPricePerToken:     2.5e-6,
+		CacheReadPricePerToken:         0.1e-6,
+		CacheReadPricePerTokenPriority: 0.2e-6,
+		LongContextInputThreshold:      272_000,
+		LongContextInputMultiplier:     2,
+		LongContextOutputMultiplier:    1.5,
+	}
+
+	s.fallbackPrices["gpt-6-astra"] = &ModelPricing{
+		InputPricePerToken:             10e-6,
+		InputPricePerTokenPriority:     20e-6,
+		OutputPricePerToken:            50e-6,
+		OutputPricePerTokenPriority:    100e-6,
+		CacheCreationPricePerToken:     12.5e-6,
+		CacheReadPricePerToken:         1e-6,
+		CacheReadPricePerTokenPriority: 2e-6,
+		LongContextInputThreshold:      272_000,
+		LongContextInputMultiplier:     2,
+		LongContextOutputMultiplier:    1.5,
+	}
+
 	// OpenAI GPT-5.6 三档模型。基础 gpt-5.6 按 sol 档兜底。
 	// 静态兜底价不携带长上下文阶梯：阶梯一律由目录数据驱动（V03-T11）。
 	s.fallbackPrices["gpt-5.6-sol"] = &ModelPricing{
@@ -517,6 +546,14 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		return nil
 	}
 	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
+	if modelLower == "gpt-image-2.6-flare" || modelLower == "gpt-image-2.6-sunburst" {
+		p := openAIGPTImage25FallbackPricing
+		return &ModelPricing{
+			InputPricePerToken: p.InputCostPerToken, CacheReadPricePerToken: p.CacheReadInputTokenCost,
+			ImageInputPricePerToken:  p.InputCostPerImageToken,
+			ImageOutputPricePerToken: p.OutputCostPerImageToken,
+		}
+	}
 
 	// 按模型系列匹配
 	if isClaudeFable51Model(modelLower) {
@@ -592,6 +629,10 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	// OpenAI 仅匹配已知 GPT-5/Codex 族，避免未知 OpenAI 型号误计价。
 	if normalized := normalizeKnownOpenAICodexModel(modelLower); normalized != "" {
 		switch normalized {
+		case "gpt-6-astra":
+			return s.fallbackPrices["gpt-6-astra"]
+		case "gpt-6.1-sol":
+			return s.fallbackPrices[normalized]
 		case "gpt-5.6", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra":
 			return s.fallbackPrices[normalized]
 		case "gpt-5.5":
@@ -644,6 +685,8 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 				LongContextCacheReadMultiplier: litellmPricing.LongContextCacheReadCostMultiplier,
 				LongContextThresholdInclusive:  litellmPricing.LongContextThresholdInclusive,
 				FastCostMultiplier:             litellmPricing.FastCostMultiplier,
+				ImageInputPricePerToken:        litellmPricing.InputCostPerImageToken,
+				ImageCacheReadPricePerToken:    litellmPricing.CacheReadInputImageTokenCost,
 				ImageOutputPricePerToken:       litellmPricing.OutputCostPerImageToken,
 			}), nil
 		}
@@ -889,6 +932,10 @@ func (s *BillingService) computeTokenBreakdown(
 	bd.CacheCreationCost = s.computeCacheCreationCost(pricing, tokens)
 
 	bd.CacheReadCost = float64(tokens.CacheReadTokens) * cacheReadPrice
+	// 图片缓存命中按独立费率计费；只拆分明确回传的图片缓存明细，且不超过总缓存量。
+	if imageCached := min(max(tokens.ImageCacheReadTokens, 0), max(tokens.CacheReadTokens, 0)); imageCached > 0 && pricing.ImageCacheReadPricePerToken > 0 {
+		bd.CacheReadCost = float64(tokens.CacheReadTokens-imageCached)*cacheReadPrice + float64(imageCached)*pricing.ImageCacheReadPricePerToken
+	}
 	if appliesLongContext {
 		bd.CacheCreationCost *= longCtxInputMultiplier
 		bd.CacheReadCost *= longCtxCacheReadMultiplier

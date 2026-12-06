@@ -11,6 +11,11 @@ func persistAccountCredentials(ctx context.Context, repo AccountRepository, acco
 		return nil
 	}
 
+	// Spark 影子不持有凭据：调度时透明解析到母账号 token，任何写入都会让身份漂移。
+	if account.IsShadow() {
+		return nil
+	}
+
 	account.Credentials = cloneCredentials(credentials)
 	if updater, ok := any(repo).(accountCredentialsUpdater); ok {
 		return updater.UpdateCredentials(ctx, account.ID, account.Credentials)

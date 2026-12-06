@@ -103,7 +103,7 @@ func TestOpenAIConcatenatedPooledWSKeepsOnlyCurrentTurn(t *testing.T) {
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			result, err := svc.forwardOpenAIWSV2(context.Background(), c, account, map[string]any{"model": "fixture-model", "stream": true}, "fixture-key",
-				OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2}, false, true, "fixture-model", "fixture-model", time.Now(), 1, "")
+				OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2}, false, true, "fixture-model", "fixture-model", time.Now(), 1, "", nil)
 			require.NoError(t, err)
 			require.Equal(t, 3, result.Usage.InputTokens)
 			require.Equal(t, tc.wantTypes, concatenatedFixtureSSETypes(t, rec.Body.String()))

@@ -64,11 +64,14 @@ var codexQuotaExtraPrefixes = [...]string{
 	"codex_secondary_",
 	"codex_5h_",
 	"codex_7d_",
+	"codex_reset_credit_",
 }
 
 const codexQuotaUpdatedAtKey = "codex_usage_updated_at"
 
 var schedulerNeutralExtraKeys = map[string]struct{}{
+	"codex_credits_snapshot":     {},
+	"codex_referral_snapshot":    {},
 	"grok_billing_snapshot":      {},
 	"session_window_utilization": {},
 }
@@ -140,6 +143,11 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 	}
 	if account.SessionWindowStatus != "" {
 		builder.SetSessionWindowStatus(account.SessionWindowStatus)
+	}
+
+	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
+	if account.ParentAccountID != nil {
+		builder.SetParentAccountID(*account.ParentAccountID)
 	}
 
 	created, err := builder.Save(ctx)
@@ -876,6 +884,7 @@ func (r *accountRepository) ListCRSAccountIDs(ctx context.Context) (map[string]i
 		SELECT id, extra->>'crs_account_id'
 		FROM accounts
 		WHERE deleted_at IS NULL
+			AND parent_account_id IS NULL
 			AND extra->>'crs_account_id' IS NOT NULL
 			AND extra->>'crs_account_id' != ''
 	`)
@@ -897,6 +906,26 @@ func (r *accountRepository) ListCRSAccountIDs(ctx context.Context) (map[string]i
 		return nil, err
 	}
 	return result, nil
+}
+
+// ListShadowsByParent 返回指定母账号的所有 spark 维度影子账号列表。
+func (r *accountRepository) ListShadowsByParent(ctx context.Context, parentID int64) ([]*service.Account, error) {
+	shadows, err := r.client.Account.Query().
+		Where(
+			dbaccount.ParentAccountIDEQ(parentID),
+			dbaccount.QuotaDimensionEQ(dbaccount.QuotaDimensionSpark),
+			dbaccount.DeletedAtIsNil(),
+		).
+		All(ctx)
+	if err != nil {
+		return nil, translatePersistenceError(err, nil, nil)
+	}
+
+	accounts := make([]*service.Account, len(shadows))
+	for i, shadow := range shadows {
+		accounts[i] = accountEntityToService(shadow)
+	}
+	return accounts, nil
 }
 
 func (r *accountRepository) Update(ctx context.Context, account *service.Account) error {
@@ -1005,6 +1034,9 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 	if account.Notes == nil {
 		builder.ClearNotes()
 	}
+
+	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
+	builder.SetNillableParentAccountID(account.ParentAccountID)
 
 	updated, err := builder.Save(ctx)
 	if err != nil {
@@ -2293,11 +2325,13 @@ func (r *accountRepository) AutoPauseExpiredAccounts(ctx context.Context, now ti
 
 func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates map[string]any) error {
 	updates = mergeManagedCatalogExtra(updates, nil)
+	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
 	if len(updates) == 0 {
 		return nil
 	}
 
 	// 使用 JSONB 合并操作实现原子更新，避免读-改-写的并发丢失更新问题
+	// 同时确保指纹种子存在（若不存在则初始化）
 	payload, err := json.Marshal(updates)
 	if err != nil {
 		return err
@@ -2306,7 +2340,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	client := clientFromContext(ctx, r.client)
 	result, err := client.ExecContext(
 		ctx,
-		"UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL",
+		"UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) || "+ensureCodexFingerprintSeedSQL()+" || $1::jsonb, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL",
 		string(payload), id,
 	)
 
@@ -2363,6 +2397,43 @@ func isCodexQuotaExtraKey(key string) bool {
 		}
 	}
 	return false
+}
+
+// stripCodexFingerprintSeedFromExtraUpdate removes the seed key from updates
+// to prevent manual injection; seeds are managed by ensureCodexFingerprintSeedSQL
+func stripCodexFingerprintSeedFromExtraUpdate(updates map[string]any) map[string]any {
+	delete(updates, "codex_fingerprint_seed")
+	return updates
+}
+
+// stripCodexFingerprintSeedFromBulkExtra returns a copy of extra without the
+// caller-supplied seed key. Bulk updates share the same ensure fragment as
+// UpdateExtra, so a hand-written seed merged before it would be preserved by
+// the COALESCE branch and bypass the system-managed seed. The caller's map is
+// deliberately left untouched: an in-place delete would be a surprising side
+// effect on request-owned data.
+func stripCodexFingerprintSeedFromBulkExtra(extra map[string]any) map[string]any {
+	if extra == nil {
+		return nil
+	}
+	if _, ok := extra["codex_fingerprint_seed"]; !ok {
+		return extra
+	}
+	stripped := maps.Clone(extra)
+	if stripped == nil {
+		stripped = make(map[string]any, len(extra))
+		for key, value := range extra {
+			stripped[key] = value
+		}
+	}
+	delete(stripped, "codex_fingerprint_seed")
+	return stripped
+}
+
+// ensureCodexFingerprintSeedSQL returns a SQL fragment that ensures the seed exists,
+// generating a new UUID if needed. Used in UPDATE statements with JSONB merge.
+func ensureCodexFingerprintSeedSQL() string {
+	return "jsonb_build_object('codex_fingerprint_seed', COALESCE((extra->'codex_fingerprint_seed'), to_jsonb(gen_random_uuid()::text)))"
 }
 
 // mergeAccountExtraForUpdate protects observations when a full account edit
@@ -2464,14 +2535,32 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 		args = append(args, payload)
 		idx++
 	}
-	if extra := mergeManagedCatalogExtra(updates.Extra, nil); len(extra) > 0 {
+	// extra 只允许一条赋值：PostgreSQL 对同一列重复赋值会报
+	// "multiple assignments to same column"。调用方 extra 与指纹种子
+	// 同时存在时合并成一个 JSONB 表达式，先合并调用方 extra，再确保种子存在。
+	extraExpr := ""
+	// 防御性剥离：批量路径与 UpdateExtra 一样不允许调用方手写种子，
+	// 否则合并 SQL 会先写入该值，ensure 的 COALESCE 随后保留它。
+	if extra := mergeManagedCatalogExtra(stripCodexFingerprintSeedFromBulkExtra(updates.Extra), nil); len(extra) > 0 {
 		payload, err := json.Marshal(extra)
 		if err != nil {
 			return "", nil, false, err
 		}
-		setClauses = append(setClauses, "extra = COALESCE(extra, '{}'::jsonb) || $"+itoa(idx)+"::jsonb")
+		extraExpr = "COALESCE(extra, '{}'::jsonb) || $" + itoa(idx) + "::jsonb"
 		args = append(args, payload)
 		idx++
+	}
+	if updates.EnsureCodexFingerprintSeed {
+		// 使用 || 操作确保种子无条件存在
+		ensure := ensureCodexFingerprintSeedSQL()
+		if extraExpr == "" {
+			extraExpr = "COALESCE(extra, '{}'::jsonb) || " + ensure
+		} else {
+			extraExpr += " || " + ensure
+		}
+	}
+	if extraExpr != "" {
+		setClauses = append(setClauses, "extra = "+extraExpr)
 	}
 
 	if len(setClauses) == 0 {
@@ -2692,7 +2781,7 @@ func bulkUpdateFieldApplicable(platform, accountType string, updates service.Acc
 			return false
 		}
 	}
-	if hasAnyKey(updates.Extra, "openai_oauth_responses_websockets_v2_mode", "openai_oauth_responses_websockets_v2_enabled", "codex_identity_mode") && !isOAuth {
+	if hasAnyKey(updates.Extra, "openai_oauth_responses_websockets_v2_mode", "openai_oauth_responses_websockets_v2_enabled", "codex_fingerprint_mode") && !isOAuth {
 		return false
 	}
 	if hasAnyKey(updates.Extra, "openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "structured_output_mode") && !isAPIKey {
@@ -2704,7 +2793,7 @@ func bulkUpdateFieldApplicable(platform, accountType string, updates service.Acc
 func platformSpecificBulkFieldsPresent(updates service.AccountBulkUpdate) bool {
 	return hasAnyKey(updates.Extra,
 		"openai_compact_mode", "openai_oauth_responses_websockets_v2_mode", "openai_oauth_responses_websockets_v2_enabled",
-		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_identity_mode", "structured_output_mode") ||
+		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_fingerprint_mode", "structured_output_mode") ||
 		hasAnyKey(updates.Credentials, "compact_model_mapping")
 }
 
@@ -3144,6 +3233,8 @@ func accountEntityToService(m *dbent.Account) *service.Account {
 		SessionWindowStart:              m.SessionWindowStart,
 		SessionWindowEnd:                m.SessionWindowEnd,
 		SessionWindowStatus:             derefString(m.SessionWindowStatus),
+		ParentAccountID:                 m.ParentAccountID,
+		QuotaDimension:                  string(m.QuotaDimension),
 	}
 }
 

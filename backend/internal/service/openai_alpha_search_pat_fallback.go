@@ -118,9 +118,7 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchPATRequest(ctx context.Cont
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	req.Host = "chatgpt.com"
-	if accountID := strings.TrimSpace(account.GetChatGPTAccountID()); accountID != "" {
-		req.Header.Set("ChatGPT-Account-Id", accountID)
-	}
+	setOpenAIChatGPTAccountHeaders(req.Header, account)
 	req.Header.Set("Version", codexCLIVersion)
 	req.Header.Set("Originator", "codex_cli_rs")
 	req.Header.Set("User-Agent", codexCLIUserAgent)
@@ -130,9 +128,9 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchPATRequest(ctx context.Cont
 }
 
 // openAIAlphaSearchResponseFromCompletedSSE converts a Responses SSE stream into
-// the alpha/search response shape. It fails unless the stream contains a
-// response.completed event with status "completed". Any data block that is not
-// valid JSON, and any failed, incomplete, or error event, also fails.
+// the alpha/search response shape. It fails unless the stream contains a valid
+// response.completed event (status absent or "completed"). Any data block that
+// is not valid JSON, and any failed, incomplete, or error event, also fails.
 func openAIAlphaSearchResponseFromCompletedSSE(body []byte) ([]byte, error) {
 	text := strings.ReplaceAll(string(body), "\r\n", "\n")
 	var output strings.Builder
@@ -159,12 +157,12 @@ func openAIAlphaSearchResponseFromCompletedSSE(body []byte) ([]byte, error) {
 			}
 		case "response.completed":
 			response, _ := event["response"].(map[string]any)
-			if response == nil || response["status"] != "completed" || completed != nil {
-				// Missing, non-completed, or duplicate terminal events all fail.
+			if response == nil || completed != nil {
+				// Missing response or a duplicate terminal event both fail.
 				return nil, errOpenAIAlphaSearchPATStreamIncomplete
 			}
-			if !openAIAlphaSearchCompletedWebSearchEvidence(response) {
-				// Without a completed web_search_call, the search was not executed and must not bill.
+			if status, present := response["status"]; present && status != "completed" {
+				// A terminal status other than "completed" is a failure.
 				return nil, errOpenAIAlphaSearchPATStreamIncomplete
 			}
 			completed = response

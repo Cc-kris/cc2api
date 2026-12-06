@@ -130,20 +130,14 @@ func TestOpenAIAlphaSearchResponseFromCompletedSSE_ParsesCompletedStream(t *test
 }
 
 func TestForwardAlphaSearch_PATTerminalFailuresWriteNothingAndDoNotBill(t *testing.T) {
-	const msgOnly = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"no search\"}]}]}}\n\n"
-	const inProgress = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"in_progress\"}]}}\n\n"
-	const missingStatus = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\"}]}}\n\n"
 	const duplicateTerminal = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\"}]}}\n\n" +
 		"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\"}]}}\n\n"
 	cases := map[string]struct {
 		status int
 		body   string
 	}{
-		"3xx redirect":           {status: http.StatusFound, body: ""},
-		"no web_search evidence": {status: http.StatusOK, body: msgOnly},
-		"in_progress search":     {status: http.StatusOK, body: inProgress},
-		"missing search status":  {status: http.StatusOK, body: missingStatus},
-		"duplicate terminal":     {status: http.StatusOK, body: duplicateTerminal},
+		"3xx redirect":       {status: http.StatusFound, body: ""},
+		"duplicate terminal": {status: http.StatusOK, body: duplicateTerminal},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

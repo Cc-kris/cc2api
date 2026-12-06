@@ -58,6 +58,33 @@ func TestAccountFromServiceShallow_RedactsSensitiveCredentials(t *testing.T) {
 	require.Equal(t, "rt-secret", src.Credentials["refresh_token"])
 }
 
+func TestAccountFromServiceShallow_RedactsAgentIdentityPrivateKey(t *testing.T) {
+	src := &service.Account{
+		ID:       44,
+		Name:     "agent-identity",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode":          service.OpenAIAuthModeAgentIdentity,
+			"agent_runtime_id":   "runtime-1",
+			"agent_private_key":  "agent-private-key-secret",
+			"task_id":            "task-1",
+			"chatgpt_account_id": "acct-1",
+			"chatgpt_user_id":    "user-1",
+		},
+	}
+
+	got := AccountFromServiceShallow(src)
+	require.NotNil(t, got)
+	require.NotContains(t, got.Credentials, "agent_private_key")
+	require.True(t, got.CredentialsStatus["has_agent_private_key"])
+	require.Equal(t, service.OpenAIAuthModeAgentIdentity, got.Credentials["auth_mode"])
+
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "agent-private-key-secret")
+}
+
 func TestAccountFromServiceShallow_NilCredentialsOmitsStatus(t *testing.T) {
 	src := &service.Account{ID: 1, Name: "n", Platform: "anthropic", Type: "oauth"}
 	got := AccountFromServiceShallow(src)

@@ -162,6 +162,7 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 		DefaultMappedModel:          g.DefaultMappedModel,
 		MessagesDispatchModelConfig: g.MessagesDispatchModelConfig,
 		ModelsListConfig:            g.ModelsListConfig,
+		CodexModelsManifestConfig:   g.CodexModelsManifestConfig,
 		SupportedModelScopes:        g.SupportedModelScopes,
 		AccountCount:                g.AccountCount,
 		ActiveAccountCount:          g.ActiveAccountCount,
@@ -169,6 +170,11 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 		SortOrder:                   g.SortOrder,
 		LongContextPricingEnabled:   g.LongContextPricingEnabled,
 		ModelPricing:                g.ModelPricing,
+		ForceOpenAIFast:             g.ForceOpenAIFast,
+		FreeOpenAIFast:              g.FreeOpenAIFast,
+		MaxReasoningEffort:          g.MaxReasoningEffort,
+		ReasoningEffortMappings:     g.ReasoningEffortMappings,
+		MaxReasoningEffortOverLimit: g.MaxReasoningEffortOverLimit,
 	}
 	if len(g.AccountGroups) > 0 {
 		out.AccountGroups = make([]AccountGroup, 0, len(g.AccountGroups))
@@ -260,6 +266,8 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		Concurrency:                     a.Concurrency,
 		LoadFactor:                      a.LoadFactor,
 		Priority:                        a.Priority,
+		ParentAccountID:                 a.ParentAccountID,
+		QuotaDimension:                  a.QuotaDimension,
 		RateMultiplier:                  a.BillingRateMultiplier(),
 		UpstreamCostMultiplier:          upstreamCostMultiplier,
 		UpstreamCostMultiplierUpdatedAt: a.UpstreamCostMultiplierUpdatedAt,
@@ -659,6 +667,7 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		RequestType:              requestType.String(),
 		Stream:                   stream,
 		OpenAIWSMode:             openAIWSMode,
+		NativeCompactionV2:       l.NativeCompactionV2,
 		DurationMs:               l.DurationMs,
 		FirstTokenMs:             l.FirstTokenMs,
 		ImageCount:               l.ImageCount,

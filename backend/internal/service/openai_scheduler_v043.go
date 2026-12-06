@@ -92,7 +92,8 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(ctx context
 	}
 	scheduler := &defaultOpenAIAccountScheduler{service: s}
 	request := OpenAIAccountScheduleRequest{GroupID: groupID, RequestedModel: model, RequiredTransport: transport, RequiredImageCapability: image, RequireCompact: compact, ExcludedIDs: excluded}
-	if !s.openAIAccountMatchesCurrentGroup(ctx, selected.Account, groupID) || !scheduler.isAccountRequestCompatible(ctx, selected.Account, request) || !scheduler.isAccountTransportCompatible(selected.Account, transport) {
+	selectedCtx := withOpenAIImageSizeStickyAccount(ctx, selected.Account.ID)
+	if !s.openAIAccountMatchesCurrentGroup(ctx, selected.Account, groupID) || !scheduler.isAccountRequestCompatible(selectedCtx, selected.Account, request) || !scheduler.isAccountTransportCompatible(selected.Account, transport) {
 		if selected.ReleaseFunc != nil {
 			selected.ReleaseFunc()
 		}

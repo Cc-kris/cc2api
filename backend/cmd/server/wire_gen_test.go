@@ -86,6 +86,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // financeRuntime
 		nil, // upstreamFinanceSyncRuntime
 		nil, // quotaFlusher
+		nil, // openAIAutoReset
 	)
 
 	require.NotPanics(t, func() {

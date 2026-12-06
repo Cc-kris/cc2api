@@ -203,12 +203,21 @@ type CreateGroupRequest struct {
 	DefaultMappedModel          string                                    `json:"default_mapped_model"`
 	MessagesDispatchModelConfig service.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
 	ModelsListConfig            service.GroupModelsListConfig             `json:"models_list_config"`
+	// 固定账号 manifest 配置；创建路径禁止开启，仅编辑可配置。
+	CodexModelsManifestConfig service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
 	// 分组 RPM 上限（0 = 不限制）
 	RPMLimit                  int                                  `json:"rpm_limit"`
 	LongContextPricingEnabled *bool                                `json:"long_context_pricing_enabled"`
 	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
 	// 任意错误换号开关；不传默认开启
 	FailoverOnAnyError *bool `json:"failover_on_any_error"`
+	// OpenAI Fast flags (V07-T34): force_openai_fast and free_openai_fast
+	ForceOpenAIFast *bool `json:"force_openai_fast"`
+	FreeOpenAIFast  *bool `json:"free_openai_fast"`
+	// OpenAI reasoning effort policy (V07-T22)
+	MaxReasoningEffort          string                           `json:"max_reasoning_effort"`
+	ReasoningEffortMappings     []service.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
+	MaxReasoningEffortOverLimit string                           `json:"max_reasoning_effort_over_limit"`
 	// 从指定分组复制账号（创建后自动绑定）
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }
@@ -257,12 +266,21 @@ type UpdateGroupRequest struct {
 	DefaultMappedModel          *string                                    `json:"default_mapped_model"`
 	MessagesDispatchModelConfig *service.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
 	ModelsListConfig            *service.GroupModelsListConfig             `json:"models_list_config"`
+	// 固定账号 manifest 配置；nil 表示不修改。
+	CodexModelsManifestConfig *service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
 	// 分组 RPM 上限（0 = 不限制）；nil 表示未提供不改动
 	RPMLimit                  *int                                 `json:"rpm_limit"`
 	LongContextPricingEnabled *bool                                `json:"long_context_pricing_enabled"`
 	ModelPricing              map[string]service.GroupModelPricing `json:"model_pricing"`
 	// 任意错误换号开关；nil 表示不改动
 	FailoverOnAnyError *bool `json:"failover_on_any_error"`
+	// OpenAI Fast flags (V07-T34): nil 表示不改动
+	ForceOpenAIFast *bool `json:"force_openai_fast"`
+	FreeOpenAIFast  *bool `json:"free_openai_fast"`
+	// OpenAI reasoning effort policy (V07-T22): nil 表示不改动
+	MaxReasoningEffort          *string                           `json:"max_reasoning_effort"`
+	ReasoningEffortMappings     *[]service.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
+	MaxReasoningEffortOverLimit *string                           `json:"max_reasoning_effort_over_limit"`
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }
@@ -393,11 +411,17 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		DefaultMappedModel:              req.DefaultMappedModel,
 		MessagesDispatchModelConfig:     req.MessagesDispatchModelConfig,
 		ModelsListConfig:                req.ModelsListConfig,
+		CodexModelsManifestConfig:       req.CodexModelsManifestConfig,
 		RPMLimit:                        req.RPMLimit,
 		LongContextPricingEnabled:       req.LongContextPricingEnabled != nil && *req.LongContextPricingEnabled,
 		LongContextPricingProvided:      req.LongContextPricingEnabled != nil,
 		ModelPricing:                    req.ModelPricing,
 		FailoverOnAnyError:              req.FailoverOnAnyError,
+		ForceOpenAIFast:                 req.ForceOpenAIFast != nil && *req.ForceOpenAIFast,
+		FreeOpenAIFast:                  req.FreeOpenAIFast != nil && *req.FreeOpenAIFast,
+		MaxReasoningEffort:              req.MaxReasoningEffort,
+		ReasoningEffortMappings:         req.ReasoningEffortMappings,
+		MaxReasoningEffortOverLimit:     req.MaxReasoningEffortOverLimit,
 		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {
@@ -464,10 +488,16 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		DefaultMappedModel:              req.DefaultMappedModel,
 		MessagesDispatchModelConfig:     req.MessagesDispatchModelConfig,
 		ModelsListConfig:                req.ModelsListConfig,
+		CodexModelsManifestConfig:       req.CodexModelsManifestConfig,
 		RPMLimit:                        req.RPMLimit,
 		LongContextPricingEnabled:       req.LongContextPricingEnabled,
 		ModelPricing:                    req.ModelPricing,
 		FailoverOnAnyError:              req.FailoverOnAnyError,
+		ForceOpenAIFast:                 req.ForceOpenAIFast,
+		FreeOpenAIFast:                  req.FreeOpenAIFast,
+		MaxReasoningEffort:              req.MaxReasoningEffort,
+		ReasoningEffortMappings:         req.ReasoningEffortMappings,
+		MaxReasoningEffortOverLimit:     req.MaxReasoningEffortOverLimit,
 		CopyAccountsFromGroupIDs:        req.CopyAccountsFromGroupIDs,
 	})
 	if err != nil {

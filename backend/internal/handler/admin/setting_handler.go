@@ -271,6 +271,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		MaxClaudeCodeVersion:                    settings.MaxClaudeCodeVersion,
 		AllowUngroupedKeyScheduling:             settings.AllowUngroupedKeyScheduling,
 		BackendModeEnabled:                      settings.BackendModeEnabled,
+		OpenAITTFTMode:                          settings.OpenAITTFTMode,
 		EnableFingerprintUnification:            settings.EnableFingerprintUnification,
 		EnableMetadataPassthrough:               settings.EnableMetadataPassthrough,
 		EnableCCHSigning:                        settings.EnableCCHSigning,
@@ -634,6 +635,7 @@ type UpdateSettingsRequest struct {
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
 	// Gateway forwarding behavior
+	OpenAITTFTMode                         *string `json:"openai_ttft_mode"`
 	EnableFingerprintUnification           *bool   `json:"enable_fingerprint_unification"`
 	EnableMetadataPassthrough              *bool   `json:"enable_metadata_passthrough"`
 	EnableCCHSigning                       *bool   `json:"enable_cch_signing"`
@@ -1792,6 +1794,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.OpsMetricsIntervalSeconds
 		}(),
+		OpenAITTFTMode: func() string {
+			if req.OpenAITTFTMode != nil {
+				return *req.OpenAITTFTMode
+			}
+			return previousSettings.OpenAITTFTMode
+		}(),
 		EnableFingerprintUnification: func() bool {
 			if req.EnableFingerprintUnification != nil {
 				return *req.EnableFingerprintUnification
@@ -2349,6 +2357,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		MaxClaudeCodeVersion:                    updatedSettings.MaxClaudeCodeVersion,
 		AllowUngroupedKeyScheduling:             updatedSettings.AllowUngroupedKeyScheduling,
 		BackendModeEnabled:                      updatedSettings.BackendModeEnabled,
+		OpenAITTFTMode:                          updatedSettings.OpenAITTFTMode,
 		EnableFingerprintUnification:            updatedSettings.EnableFingerprintUnification,
 		EnableMetadataPassthrough:               updatedSettings.EnableMetadataPassthrough,
 		EnableCCHSigning:                        updatedSettings.EnableCCHSigning,
@@ -2852,6 +2861,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.CustomEndpoints != after.CustomEndpoints {
 		changed = append(changed, "custom_endpoints")
+	}
+	if before.OpenAITTFTMode != after.OpenAITTFTMode {
+		changed = append(changed, "openai_ttft_mode")
 	}
 	if before.EnableFingerprintUnification != after.EnableFingerprintUnification {
 		changed = append(changed, "enable_fingerprint_unification")
@@ -3547,6 +3559,38 @@ func (h *SettingHandler) UpdateRateLimit429CooldownSettings(c *gin.Context) {
 		Enabled:         updatedSettings.Enabled,
 		CooldownSeconds: updatedSettings.CooldownSeconds,
 	})
+}
+
+// GetOpenAIImagesOAuthUnavailableCooldownSettings 获取 OAuth 生图工具不可用冷却配置
+// GET /api/v1/admin/settings/openai-images-oauth-unavailable-cooldown
+func (h *SettingHandler) GetOpenAIImagesOAuthUnavailableCooldownSettings(c *gin.Context) {
+	settings, err := h.settingService.GetOpenAIImagesOAuthUnavailableCooldownSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, dto.OpenAIImagesOAuthUnavailableCooldownSettings{CooldownMinutes: settings.CooldownMinutes})
+}
+
+// UpdateOpenAIImagesOAuthUnavailableCooldownSettingsRequest 更新 OAuth 生图工具不可用冷却配置请求
+type UpdateOpenAIImagesOAuthUnavailableCooldownSettingsRequest struct {
+	CooldownMinutes int `json:"cooldown_minutes"`
+}
+
+// UpdateOpenAIImagesOAuthUnavailableCooldownSettings 更新 OAuth 生图工具不可用冷却配置
+// PUT /api/v1/admin/settings/openai-images-oauth-unavailable-cooldown
+func (h *SettingHandler) UpdateOpenAIImagesOAuthUnavailableCooldownSettings(c *gin.Context) {
+	var req UpdateOpenAIImagesOAuthUnavailableCooldownSettingsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	settings := &service.OpenAIImagesOAuthUnavailableCooldownSettings{CooldownMinutes: req.CooldownMinutes}
+	if err := h.settingService.SetOpenAIImagesOAuthUnavailableCooldownSettings(c.Request.Context(), settings); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	response.Success(c, dto.OpenAIImagesOAuthUnavailableCooldownSettings{CooldownMinutes: settings.CooldownMinutes})
 }
 
 // GetStreamTimeoutSettings 获取流超时处理配置
