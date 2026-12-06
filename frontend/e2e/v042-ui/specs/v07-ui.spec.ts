@@ -224,9 +224,12 @@ test('V07-UI-05 账号页面：额度重置/点数入口与邀请卡片渲染', 
 
   const row = page.locator('tr').filter({ hasText: s.account.name }).first()
   await expect(row).toBeVisible()
+  // The usage cell loads its data asynchronously; with a page full of accounts
+  // that request can outlive the default assertion timeout.
+  await row.scrollIntoViewIfNeeded()
   // Codex points / reset-credit query entry rendered from the real account row.
-  await expect(row.getByText('次数', { exact: false }).first()).toBeVisible()
-  await expect(row.getByText('点数', { exact: false }).first()).toBeVisible()
+  await expect(row.getByText('次数', { exact: false }).first()).toBeVisible({ timeout: 30000 })
+  await expect(row.getByText('点数', { exact: false }).first()).toBeVisible({ timeout: 30000 })
 
   // AC175/AC179 require the referral invite form to be reachable from this page.
   const referralVisible = (await page.locator('main').getByTestId('referral-count').count()) > 0

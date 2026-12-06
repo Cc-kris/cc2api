@@ -82,6 +82,19 @@ function anthropicMessage(sc) {
 }
 function sse(res, event, data) { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n') }
 
+// Standard OpenAI model list. The gateway converts it into a Codex manifest
+// for API-key accounts; the key modal then renders that manifest.
+function serveModels(req, res, sc) {
+  if (sc.status && sc.status >= 400) return sendJSON(res, sc.status, sc.error_body || { error: { message: 'mock models error', type: 'api_error' } })
+  return sendJSON(res, 200, {
+    object: 'list',
+    data: [
+      { id: 'gpt-6-astra', object: 'model', created: 1700000000, owned_by: 'openai' },
+      { id: 'gpt-5.5', object: 'model', created: 1700000000, owned_by: 'openai' },
+    ],
+  })
+}
+
 function serveAnthropic(req, res, sc, body) {
   const mode = sc.mode || 'normal'
   if (mode === 'disconnect_before_start') { res.writeHead(200, commonHeaders(sc)); req.socket.destroy(); return }
@@ -309,6 +322,7 @@ const server = http.createServer(async (req, res) => {
   const sc = scenario || {}
   if (sc.hold) { const target = state.releases + 1; while (state.releases < target) await new Promise((r) => setTimeout(r, 50)) }
   if (sc.delay_ms) await new Promise((r) => setTimeout(r, sc.delay_ms))
+  if (url.pathname.endsWith('/models') || url.pathname.endsWith('/models/')) return serveModels(req, res, sc)
   if (url.pathname.endsWith('/v1/messages') || url.pathname.endsWith('/v1/messages/')) return serveAnthropic(req, res, sc, body)
   if (url.pathname.endsWith('/v1/chat/completions')) return serveOpenAI(req, res, sc, body)
   if (url.pathname.endsWith('/v1/responses')) return serveOpenAIResponses(req, res, sc, body)
