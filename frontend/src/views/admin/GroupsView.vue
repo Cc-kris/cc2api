@@ -2354,12 +2354,19 @@
         </div>
 
         <!-- 固定账号获取 Codex Model Manifest（仅 openai 平台，仅编辑对话框） -->
+        <!--
+          Bind explicitly instead of v-model: `editCodexManifestConfig` is a
+          reactive object, and v-model reassigns the binding, which detaches
+          later child updates from the object the save path reads. Mutating the
+          reactive object keeps every update reactive.
+        -->
         <CodexManifestAccountsField
           v-if="editForm.platform === 'openai' && editingGroup"
           ref="editCodexManifestRef"
           :group-id="editingGroup.id"
-          v-model="editCodexManifestConfig"
+          :model-value="editCodexManifestConfig"
           :account-names="editCodexManifestAccountNames"
+          @update:model-value="Object.assign(editCodexManifestConfig, $event)"
         />
 
         <!-- 图片生成计费配置 -->
