@@ -86,12 +86,13 @@ function sse(res, event, data) { res.write('event: ' + event + '\ndata: ' + JSON
 // for API-key accounts; the key modal then renders that manifest.
 function serveModels(req, res, sc) {
   if (sc.status && sc.status >= 400) return sendJSON(res, sc.status, sc.error_body || { error: { message: 'mock models error', type: 'api_error' } })
+  // Scenarios may narrow/expand the discovery catalog (e.g. adding an image
+  // model so the account test picker exposes the image path). Defaults keep the
+  // manifest fixture stable.
+  const ids = Array.isArray(sc.models) && sc.models.length ? sc.models : ['gpt-6-astra', 'gpt-5.5']
   return sendJSON(res, 200, {
     object: 'list',
-    data: [
-      { id: 'gpt-6-astra', object: 'model', created: 1700000000, owned_by: 'openai' },
-      { id: 'gpt-5.5', object: 'model', created: 1700000000, owned_by: 'openai' },
-    ],
+    data: ids.map((id) => ({ id, object: 'model', created: 1700000000, owned_by: 'openai' })),
   })
 }
 
@@ -185,11 +186,18 @@ function serveGemini(req, res, sc) {
   ] : [{ text: sc.text || 'mock reply' }]
   return sendJSON(res, 200, { candidates: [{ content: { parts, role: 'model' }, finishReason: 'STOP', index: 0 }], usageMetadata, modelVersion: sc.model || 'gemini-2.5-pro' }, commonHeaders(sc))
 }
+// A 1x1 transparent PNG: the account test modal renders whatever the upstream
+// returns, and the API-key test path accepts b64_json (GPT image shape).
+const MOCK_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 function serveImages(req, res, sc) {
   if (sc.status && sc.status >= 400) return sendJSON(res, sc.status, sc.error_body || { error: { message: 'mock image error' } }, commonHeaders(sc))
   if (sc.images === 'unknown') return sendJSON(res, 200, { created: Math.floor(Date.now() / 1000) }, commonHeaders(sc))
   const n = sc.images ?? 1, data = []
-  for (let i = 0; i < n; i++) data.push({ url: 'http://127.0.0.1:' + PORT + '/mock-images/' + i + '.png', revised_prompt: 'mock ' + i })
+  for (let i = 0; i < n; i++) {
+    const item = { url: 'http://127.0.0.1:' + PORT + '/mock-images/' + i + '.png', revised_prompt: 'mock ' + i }
+    if (sc.images_b64) item.b64_json = MOCK_PNG_B64
+    data.push(item)
+  }
   return sendJSON(res, 200, { created: Math.floor(Date.now() / 1000), data }, commonHeaders(sc))
 }
 
