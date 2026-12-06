@@ -197,8 +197,12 @@ func Relay(
 		}
 		return writeUpstream(msgType, payload)
 	}
+	// 客户端写入故意不挂在 relayCtx 上：coder/websocket 把写上下文取消当作
+	// “中止整个连接”，会直接关闭 TCP。收尾阶段 relayCancel() 若恰好撞上一次
+	// 正在进行的客户端写帧，关闭帧（1000/1013 等）就会丢失，客户端只看到 EOF。
+	// 这里只保留写超时，收尾时由调用方关闭连接来中止写入。
 	writeClient := func(msgType coderws.MessageType, payload []byte) error {
-		writeCtx, cancel := context.WithTimeout(relayCtx, writeTimeout)
+		writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 		defer cancel()
 		return clientConn.WriteFrame(writeCtx, msgType, payload)
 	}

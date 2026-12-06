@@ -1012,3 +1012,115 @@ func TestRelay_OnTurnComplete_RealOpenAIStream_FirstTokenMs(t *testing.T) {
 	require.NotNil(t, result.FirstTokenMs)
 	require.Greater(t, *result.FirstTokenMs, 0)
 }
+
+// blockingDownstreamFrameConn 卡住一次客户端写帧，直到测试放行，或写上下文被取消；
+// 同时可以让客户端读 goroutine 以指定错误退出，从而触发 relay 的非优雅收尾。
+type blockingDownstreamFrameConn struct {
+	writeStarted  chan struct{}
+	writeRelease  chan struct{}
+	clientReadErr chan struct{}
+	writeCanceled chan struct{}
+	readErr       error
+
+	startOnce  sync.Once
+	cancelOnce sync.Once
+
+	mu        sync.Mutex
+	cancelErr error
+	wroteOK   bool
+}
+
+func (c *blockingDownstreamFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
+	select {
+	case <-c.clientReadErr:
+		return coderws.MessageText, nil, c.readErr
+	case <-ctx.Done():
+		return coderws.MessageText, nil, ctx.Err()
+	}
+}
+
+func (c *blockingDownstreamFrameConn) WriteFrame(ctx context.Context, _ coderws.MessageType, _ []byte) error {
+	c.startOnce.Do(func() { close(c.writeStarted) })
+	select {
+	case <-ctx.Done():
+		c.mu.Lock()
+		c.cancelErr = ctx.Err()
+		c.mu.Unlock()
+		c.cancelOnce.Do(func() { close(c.writeCanceled) })
+		return ctx.Err()
+	case <-c.writeRelease:
+		c.mu.Lock()
+		c.wroteOK = true
+		c.mu.Unlock()
+		return nil
+	}
+}
+
+func (c *blockingDownstreamFrameConn) Close() error { return nil }
+
+func (c *blockingDownstreamFrameConn) WriteCancelErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cancelErr
+}
+
+func (c *blockingDownstreamFrameConn) WriteSucceeded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wroteOK
+}
+
+// TestRelay_TeardownKeepsInFlightClientWriteAlive 固化一次真实竞态：relay 收尾时
+// 若取消了一个仍在进行的客户端写帧上下文，coder/websocket 会直接关闭连接，
+// 使调用方随后发送的关闭帧（1013 等）丢失。这里要求收尾不得取消在途写，
+// 写帧应正常完成，由调用方关闭连接。
+func TestRelay_TeardownKeepsInFlightClientWriteAlive(t *testing.T) {
+	t.Parallel()
+
+	clientConn := &blockingDownstreamFrameConn{
+		writeStarted:  make(chan struct{}),
+		writeRelease:  make(chan struct{}),
+		clientReadErr: make(chan struct{}),
+		writeCanceled: make(chan struct{}),
+		readErr:       errors.New("client read failed"),
+	}
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{{
+		msgType: coderws.MessageText,
+		payload: []byte(`{"type":"response.completed","response":{"id":"resp_teardown"}}`),
+	}}, false)
+
+	firstPayload := []byte(`{"type":"response.create","model":"gpt-5.6-terra","input":[]}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	relayDone := make(chan *RelayExit, 1)
+	go func() {
+		_, exit := Relay(ctx, clientConn, upstreamConn, firstPayload, RelayOptions{})
+		relayDone <- exit
+	}()
+
+	select {
+	case <-clientConn.writeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("客户端写帧没有开始")
+	}
+	close(clientConn.clientReadErr)
+
+	var relayExit *RelayExit
+	select {
+	case relayExit = <-relayDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay 收尾超时")
+	}
+	require.NotNil(t, relayExit)
+	require.Equal(t, "read_client", relayExit.Stage)
+
+	select {
+	case <-clientConn.writeCanceled:
+		t.Fatalf("relay 收尾不得取消在途客户端写帧（err=%v）", clientConn.WriteCancelErr())
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(clientConn.writeRelease)
+	require.Eventually(t, clientConn.WriteSucceeded, time.Second, 10*time.Millisecond)
+}
