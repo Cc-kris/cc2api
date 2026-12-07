@@ -63,8 +63,7 @@ function mountAccountsView() {
           template: '<div v-if="show" data-test="confirm-dialog"><button data-test="confirm-btn" @click="$emit(\'confirm\')">confirm</button><slot /></div>',
         },
         AccountTableActions: {
-          emits: ['export'],
-          template: '<button data-test="open-export" @click="$emit(\'export\')">export</button>',
+          template: '<div><slot name="after" /></div>',
         },
         AccountTableFilters: { template: '<div />' },
         AccountBulkActionsBar: { template: '<div />' },
@@ -108,7 +107,9 @@ describe('AccountsView export step-up cancellation & retry (V08-AC104)', () => {
 
     exportData.mockRejectedValueOnce({ status: 403, code: 'STEP_UP_REQUIRED' })
 
-    await wrapper.get('[data-test="open-export"]').trigger('click')
+    await wrapper.findAll('button').find(b => b.text().includes('admin.accounts.moreActions'))!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text().includes('admin.accounts.dataExport'))!.trigger('click')
     await flushPromises()
     await wrapper.get('[data-test="confirm-btn"]').trigger('click')
     await flushPromises()
@@ -137,7 +138,9 @@ describe('AccountsView export step-up cancellation & retry (V08-AC104)', () => {
       .mockRejectedValueOnce({ status: 403, code: 'STEP_UP_REQUIRED' })
       .mockResolvedValueOnce({ accounts: [] })
 
-    await wrapper.get('[data-test="open-export"]').trigger('click')
+    await wrapper.findAll('button').find(b => b.text().includes('admin.accounts.moreActions'))!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text().includes('admin.accounts.dataExport'))!.trigger('click')
     await flushPromises()
     await wrapper.get('[data-test="confirm-btn"]').trigger('click')
     await flushPromises()

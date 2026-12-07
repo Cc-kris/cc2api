@@ -300,13 +300,14 @@ describe('PendingOAuthCreateAccountForm', () => {
 
     await wrapper.get('[data-testid="linuxdo-create-account-submit"]').trigger('click')
 
-    // CCAI 的 create-account 载荷不含 turnstileToken（后端该端点不校验 Turnstile），只断言已放行提交
+    // 放行提交时携带已验证的 turnstileToken
     expect(wrapper.emitted('submit')).toEqual([
       [
         {
           email: 'user@example.com',
           password: 'secret-123',
           verifyCode: '',
+          turnstileToken: 'turnstile-token',
           invitationCode: undefined
         }
       ]

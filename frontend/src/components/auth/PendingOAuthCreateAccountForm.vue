@@ -229,7 +229,7 @@ function getRequestErrorMessage(error: unknown, fallback: string): string {
 function resetTurnstile() {
   turnstileToken.value = ''
   tencentCaptchaRandstr.value = ''
-  turnstileRef.value?.reset()
+  turnstileRef.value?.reset?.()
 }
 
 function onTurnstileVerify(token: string, randstr = '') {

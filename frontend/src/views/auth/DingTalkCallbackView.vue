@@ -779,7 +779,7 @@ onMounted(async () => {
 
     if (error) {
       const i18nKey = `auth.dingtalk.error.${error}`
-      errorMessage.value = te(i18nKey) ? t(i18nKey) : (errorDesc || error)
+      errorMessage.value = (te(i18nKey) || te(i18nKey, 'en')) ? t(i18nKey) : (errorDesc || error)
       isProcessing.value = false
       return
     }

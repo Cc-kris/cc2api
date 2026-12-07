@@ -305,6 +305,7 @@ describe('admin RiskControlView', () => {
     await flushPromises()
     expect(updateConfig).toHaveBeenCalledWith(expect.objectContaining({ proxy_id: 7 }))
 
+    await findButtonByText(wrapper, 'admin.riskControl.openSettings').trigger('click')
     await wrapper.get('textarea[autocomplete="new-password"]').setValue('sk-test-proxy')
     await findButtonByText(wrapper, 'admin.riskControl.testInputApiKeys').trigger('click')
     await flushPromises()

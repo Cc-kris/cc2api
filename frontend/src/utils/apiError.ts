@@ -46,7 +46,7 @@ export function extractApiErrorMetadata(err: unknown): Record<string, unknown> |
 }
 
 type TranslateFn = (key: string, params?: Record<string, unknown>) => string
-type TranslateWithExistsFn = TranslateFn & { te?: (key: string) => boolean }
+type TranslateWithExistsFn = TranslateFn & { te?: (key: string, locale?: string) => boolean }
 
 /**
  * Translate a value via i18n if a matching key exists, otherwise return the original.
@@ -56,7 +56,8 @@ function tryTranslate(t: TranslateFn, key: string, fallback: string): string {
   const translated = t(key)
   if (translated === key) return fallback
   const te = (t as TranslateWithExistsFn).te
-  if (te && !te(key)) return fallback
+  // vue-i18n v11 te(key) only checks the active locale, so also check fallback locale 'en'
+  if (te && !te(key) && !te(key, 'en')) return fallback
   return translated
 }
 

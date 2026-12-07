@@ -732,7 +732,7 @@ const loadAdminErrors = async () => {
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally { errLoading.value = false }
 }
-const onErrSort = (sortBy: string, sortOrder: 'asc' | 'desc') => {
+const onErrSort = ({ key: sortBy, order: sortOrder }: { key: string; order: 'asc' | 'desc' }) => {
   if (sortBy === 'created_at' || sortBy === 'status_code') errSortBy.value = sortBy
   errSortOrder.value = sortOrder
   errPage.value = 1

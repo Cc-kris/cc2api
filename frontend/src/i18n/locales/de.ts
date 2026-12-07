@@ -156,7 +156,11 @@ export default {
     "channelPricing": "Channel Pricing",
     "channelMonitor": "Kanalüberwachung",
     "channelStatus": "Kanalstatus",
-    "riskControl": "Risikokontrolle"
+    "riskControl": "Risikokontrolle",
+    "securityAudit": "Sicherheitsaudit",
+    "contentModeration": "Inhaltsmoderation",
+    "promptAudit": "Prompt-Audit",
+    "auditLogs": "Audit-Protokolle"
   },
   "auth": {
     "agreement": {
@@ -180,6 +184,10 @@ export default {
     "signInToAccount": "Melden Sie sich bei Ihrem Konto an, um fortzufahren",
     "signIn": "Anmelden",
     "signingIn": "Anmeldung...",
+    "passkeySignIn": "Mit Passkey anmelden",
+    "passkeySigningIn": "Warte auf Passkey...",
+    "passkeyCancelled": "Passkey-Anmeldung wurde abgebrochen.",
+    "passkeyFailed": "Passkey-Anmeldung fehlgeschlagen. Bitte versuchen Sie es erneut.",
     "createAccount": "Konto erstellen",
     "signUpToStart": "Registrieren Sie sich, um {siteName} zu nutzen",
     "signUp": "Registrieren",
@@ -203,7 +211,8 @@ export default {
     "passwordMinLength": "Passwort muss mindestens 6 Zeichen haben",
     "loginFailed": "Login ist fehlgeschlagen. Bitte überprüfen Sie Ihre Anmeldeinformationen und versuchen Sie es erneut.",
     "errors": {
-      "USER_NOT_ACTIVE": "Der Account wurde deaktiviert."
+      "USER_NOT_ACTIVE": "Der Account wurde deaktiviert.",
+      "EMAIL_BLOCKED": "Diese E-Mail-Adresse ist nicht zulässig. Bitte verwenden Sie eine andere."
     },
     "registrationFailed": "Registrierung fehlgeschlagen. Bitte versuchen Sie es noch einmal.",
     "emailSuffixNotAllowed": "Diese E-Mail-Domain ist nicht zur Registrierung zugelassen.",
@@ -214,6 +223,10 @@ export default {
     "reloginRequired": "Sitzung abgelaufen. Bitte melden Sie sich erneut an.",
     "turnstileExpired": "Verifizierung abgelaufen, bitte versuchen Sie es erneut",
     "turnstileFailed": "Verifizierung fehlgeschlagen, bitte erneut versuchen",
+    "captchaVerified": "Verifizierung abgeschlossen",
+    "captchaLoading": "Verifizierung wird geladen…",
+    "captchaClickToVerify": "Klicken, um die Verifizierung abzuschließen",
+    "captchaVerifying": "Wird verifiziert…",
     "completeVerification": "Bitte die Überprüfung ausfüllen",
     "verifyYourEmail": "Überprüfen Sie Ihre E-Mail",
     "sessionExpired": "Sitzung abgelaufen",
@@ -597,6 +610,8 @@ export default {
     "quotaAmount": "Kontingentsmenge (USD)",
     "quotaAmountPlaceholder": "Quotenbegrenzung in USD",
     "quotaAmountHint": "Legen Sie den maximalen Betrag fest, den dieser Schlüssel ausgeben kann. 0 = unbegrenzt.",
+    "invalidNumericLimit": "Quoten- und Ratenlimits müssen endliche, nicht-negative Zahlen sein",
+    "invalidExpirationDate": "Bitte wählen Sie ein gültiges Ablaufdatum",
     "quotaUsed": "Verwendete Quote",
     "reset": "Zurücksetzen",
     "resetQuotaUsed": "Verwendete Quote auf 0 zurücksetzen",
@@ -1180,6 +1195,31 @@ export default {
       "sendCode": "Sendecode",
       "codeSent": "Verifizierungscode an Ihre E-Mail gesendet",
       "sendCodeFailed": "Versenden des Verifizierungscodes nicht möglich"
+    },
+    "passkey": {
+      "title": "Passkeys",
+      "description": "Nutzen Sie Face ID, Touch ID, Windows Hello oder einen Sicherheitsschlüssel, um sich ohne Passwort anzumelden.",
+      "add": "Passkey hinzufügen",
+      "continue": "Passkey erstellen",
+      "name": "Passkey-Name",
+      "namePlaceholder": "Zum Beispiel MacBook Touch ID",
+      "passwordPlaceholder": "Aktuelles Passwort zur Bestätigung eingeben",
+      "empty": "Es sind noch keine Passkeys registriert.",
+      "synced": "Synchronisiert",
+      "createdAt": "Erstellt am {date}",
+      "lastUsed": "Zuletzt verwendet am {date}",
+      "featureDisabled": "Passkeys wurden vom Administrator nicht konfiguriert.",
+      "unsupported": "Dieser Browser oder dieses Gerät unterstützt keine Passkeys.",
+      "loadFailed": "Passkeys konnten nicht geladen werden.",
+      "added": "Passkey hinzugefügt.",
+      "addFailed": "Passkey konnte nicht hinzugefügt werden.",
+      "renamePrompt": "Neuen Namen für diesen Passkey eingeben",
+      "renamed": "Passkey umbenannt.",
+      "renameFailed": "Passkey konnte nicht umbenannt werden.",
+      "deleteTitle": "Passkey löschen",
+      "deleteConfirm": "„{name}“ löschen? Sie können sich damit nicht mehr anmelden.",
+      "deleted": "Passkey gelöscht.",
+      "deleteFailed": "Passkey konnte nicht gelöscht werden."
     },
     "balanceNotify": {
       "title": "Bilanz Low Notification",
