@@ -35,7 +35,7 @@ func RegisterAdminRoutes(
 		registerGroupRoutes(admin, h)
 
 		// 账号管理
-		registerAccountRoutes(admin, h)
+		registerAccountRoutes(admin, h, stepUpAuth)
 
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)
@@ -51,10 +51,10 @@ func RegisterAdminRoutes(
 		registerGrokOAuthRoutes(admin, h)
 
 		// 代理管理
-		registerProxyRoutes(admin, h)
+		registerProxyRoutes(admin, h, stepUpAuth)
 
 		// 卡密管理
-		registerRedeemCodeRoutes(admin, h)
+		registerRedeemCodeRoutes(admin, h, stepUpAuth)
 
 		// 优惠码管理
 		registerPromoCodeRoutes(admin, h)
@@ -63,13 +63,13 @@ func RegisterAdminRoutes(
 		registerSettingsRoutes(admin, h, stepUpAuth)
 
 		// 数据管理
-		registerDataManagementRoutes(admin, h)
+		registerDataManagementRoutes(admin, h, stepUpAuth)
 
 		// 数据库备份恢复
-		registerBackupRoutes(admin, h)
+		registerBackupRoutes(admin, h, stepUpAuth)
 
 		// 运维监控（Ops）
-		registerOpsRoutes(admin, h)
+		registerOpsRoutes(admin, h, stepUpAuth)
 
 		// 系统管理
 		registerSystemRoutes(admin, h)
@@ -114,7 +114,7 @@ func RegisterAdminRoutes(
 		registerUpstreamRoutes(admin, h)
 		// [FINANCE-OFF] 财务板块整体停用：路由不注册，前端请求直接 404。
 		if moduleflags.FinanceEnabled {
-			registerFinanceRoutes(admin, h)
+			registerFinanceRoutes(admin, h, stepUpAuth)
 			registerUpstreamFinanceProtocolRoutes(admin, h)
 		}
 	}
@@ -149,7 +149,7 @@ func registerUpstreamFinanceProtocolRoutes(admin *gin.RouterGroup, h *handler.Ha
 	}
 }
 
-func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	finance := admin.Group("/finance")
 	{
 		finance.GET("/overview", h.Admin.Finance.Overview)
@@ -160,7 +160,7 @@ func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		finance.GET("/losses", h.Admin.Finance.Losses)
 		finance.GET("/funds", h.Admin.Finance.Funds)
 		finance.GET("/data-quality", h.Admin.Finance.DataQuality)
-		finance.POST("/initialization/apply", h.Admin.Finance.InitializationApply)
+		finance.POST("/initialization/apply", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.InitializationApply)...)
 		finance.GET("/promotion-credit-reconciliations", h.Admin.Finance.PromotionCreditReconciliations)
 		finance.POST("/promotion-credit-reconciliations/:user_id/resolve", h.Admin.Finance.ResolvePromotionCreditReconciliation)
 		finance.GET("/cash-flow", h.Admin.Finance.CashFlow)
@@ -178,13 +178,13 @@ func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		finance.POST("/settlements/:id/retry", h.Admin.Finance.RetrySettlement)
 		finance.POST("/settlements/:id/reallocate", h.Admin.Finance.ReallocateSettlement)
 		finance.POST("/backfill/preview", h.Admin.Finance.BackfillPreview)
-		finance.POST("/backfill/run", h.Admin.Finance.BackfillRun)
+		finance.POST("/backfill/run", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.BackfillRun)...)
 		finance.GET("/backfill/:job_id", h.Admin.Finance.BackfillGet)
 		finance.POST("/backfill/:job_id/pause", h.Admin.Finance.BackfillPause)
 		finance.POST("/backfill/:job_id/resume", h.Admin.Finance.BackfillResume)
-		finance.POST("/exports", h.Admin.Finance.ExportCreate)
+		finance.POST("/exports", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.ExportCreate)...)
 		finance.GET("/exports/:job_id", h.Admin.Finance.ExportGet)
-		finance.GET("/exports/:job_id/download", h.Admin.Finance.ExportDownload)
+		finance.GET("/exports/:job_id/download", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.ExportDownload)...)
 	}
 }
 
@@ -209,7 +209,7 @@ func registerAdminAPIKeyRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	ops := admin.Group("/ops")
 	{
 		// Realtime ops signals
@@ -275,7 +275,7 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 
 		// Unified errors
 		ops.GET("/unified-errors", h.Admin.Ops.GetUnifiedErrors)
-		ops.GET("/unified-errors/export", h.Admin.Ops.ExportUnifiedErrors)
+		ops.GET("/unified-errors/export", wrapAdminStepUp(stepUpAuth, h.Admin.Ops.ExportUnifiedErrors)...)
 		ops.GET("/unified-errors/:id", h.Admin.Ops.GetUnifiedErrorByID)
 
 		// Error logs (legacy)
@@ -426,7 +426,7 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	accounts := admin.Group("/accounts")
 	{
 		accounts.GET("", h.Admin.Account.List)
@@ -468,7 +468,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		accounts.POST("/:id/upstream-models", h.Admin.Account.FetchUpstreamModels)
 		accounts.POST("/:id/models/sync-upstream", h.Admin.Account.SyncUpstreamModels)
 		accounts.POST("/batch", h.Admin.Account.BatchCreate)
-		accounts.GET("/data", h.Admin.Account.ExportData)
+		accounts.GET("/data", wrapAdminStepUp(stepUpAuth, h.Admin.Account.ExportData)...)
 		accounts.POST("/data", h.Admin.Account.ImportData)
 		accounts.POST("/batch-update-credentials", h.Admin.Account.BatchUpdateCredentials)
 		accounts.POST("/batch-refresh-tier", h.Admin.Account.BatchRefreshTier)
@@ -556,12 +556,12 @@ func registerGrokOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	proxies := admin.Group("/proxies")
 	{
 		proxies.GET("", h.Admin.Proxy.List)
 		proxies.GET("/all", h.Admin.Proxy.GetAll)
-		proxies.GET("/data", h.Admin.Proxy.ExportData)
+		proxies.GET("/data", wrapAdminStepUp(stepUpAuth, h.Admin.Proxy.ExportData)...)
 		proxies.POST("/data", h.Admin.Proxy.ImportData)
 		proxies.GET("/:id", h.Admin.Proxy.GetByID)
 		proxies.POST("", h.Admin.Proxy.Create)
@@ -576,12 +576,12 @@ func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerRedeemCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerRedeemCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	codes := admin.Group("/redeem-codes")
 	{
 		codes.GET("", h.Admin.Redeem.List)
 		codes.GET("/stats", h.Admin.Redeem.GetStats)
-		codes.GET("/export", h.Admin.Redeem.Export)
+		codes.GET("/export", wrapAdminStepUp(stepUpAuth, h.Admin.Redeem.Export)...)
 		codes.GET("/:id", h.Admin.Redeem.GetByID)
 		codes.POST("/create-and-redeem", h.Admin.Redeem.CreateAndRedeem)
 		codes.POST("/generate", h.Admin.Redeem.Generate)
@@ -650,7 +650,7 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 	}
 }
 
-func registerDataManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerDataManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	dataManagement := admin.Group("/data-management")
 	{
 		dataManagement.GET("/agent/health", h.Admin.DataManagement.GetAgentHealth)
@@ -663,42 +663,42 @@ func registerDataManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		dataManagement.POST("/sources/:source_type/profiles/:profile_id/activate", h.Admin.DataManagement.SetActiveSourceProfile)
 		dataManagement.POST("/s3/test", h.Admin.DataManagement.TestS3)
 		dataManagement.GET("/s3/profiles", h.Admin.DataManagement.ListS3Profiles)
-		dataManagement.POST("/s3/profiles", h.Admin.DataManagement.CreateS3Profile)
-		dataManagement.PUT("/s3/profiles/:profile_id", h.Admin.DataManagement.UpdateS3Profile)
+		dataManagement.POST("/s3/profiles", wrapAdminStepUp(stepUpAuth, h.Admin.DataManagement.CreateS3Profile)...)
+		dataManagement.PUT("/s3/profiles/:profile_id", wrapAdminStepUp(stepUpAuth, h.Admin.DataManagement.UpdateS3Profile)...)
 		dataManagement.DELETE("/s3/profiles/:profile_id", h.Admin.DataManagement.DeleteS3Profile)
-		dataManagement.POST("/s3/profiles/:profile_id/activate", h.Admin.DataManagement.SetActiveS3Profile)
-		dataManagement.POST("/backups", h.Admin.DataManagement.CreateBackupJob)
+		dataManagement.POST("/s3/profiles/:profile_id/activate", wrapAdminStepUp(stepUpAuth, h.Admin.DataManagement.SetActiveS3Profile)...)
+		dataManagement.POST("/backups", wrapAdminStepUp(stepUpAuth, h.Admin.DataManagement.CreateBackupJob)...)
 		dataManagement.GET("/backups", h.Admin.DataManagement.ListBackupJobs)
 		dataManagement.GET("/backups/:job_id", h.Admin.DataManagement.GetBackupJob)
 	}
 }
 
-func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	backup := admin.Group("/backups")
 	{
 		// S3 存储配置
 		backup.GET("/s3-config", h.Admin.Backup.GetS3Config)
-		backup.PUT("/s3-config", h.Admin.Backup.UpdateS3Config)
+		backup.PUT("/s3-config", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.UpdateS3Config)...)
 		backup.POST("/s3-config/test", h.Admin.Backup.TestS3Connection)
 
 		// 异步生图对象存储配置（与备份共用 S3 客户端，可直接复用备份凭证）
 		backup.GET("/image-storage", h.Admin.Backup.GetImageStorageConfig)
-		backup.PUT("/image-storage", h.Admin.Backup.UpdateImageStorageConfig)
+		backup.PUT("/image-storage", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.UpdateImageStorageConfig)...)
 		backup.POST("/image-storage/test", h.Admin.Backup.TestImageStorageConnection)
 
 		// 定时备份配置
 		backup.GET("/schedule", h.Admin.Backup.GetSchedule)
-		backup.PUT("/schedule", h.Admin.Backup.UpdateSchedule)
+		backup.PUT("/schedule", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.UpdateSchedule)...)
 
 		// 备份操作
-		backup.POST("", h.Admin.Backup.CreateBackup)
+		backup.POST("", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.CreateBackup)...)
 		backup.GET("", h.Admin.Backup.ListBackups)
 		backup.GET("/:id", h.Admin.Backup.GetBackup)
-		backup.DELETE("/:id", h.Admin.Backup.DeleteBackup)
-		backup.GET("/:id/download-url", h.Admin.Backup.GetDownloadURL)
+		backup.DELETE("/:id", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.DeleteBackup)...)
+		backup.GET("/:id/download-url", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.GetDownloadURL)...)
 
 		// 恢复操作
-		backup.POST("/:id/restore", h.Admin.Backup.RestoreBackup)
+		backup.POST("/:id/restore", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.RestoreBackup)...)
 	}
 }
 

@@ -54,6 +54,7 @@ func TestAdminAccountUsageBatchRouteDeduplicatesAndReturnsPartialResults(t *test
 	registerAccountRoutes(
 		router.Group("/api/v1/admin"),
 		&handler.Handlers{Admin: &handler.AdminHandlers{Account: accountHandler}},
+		nil,
 	)
 
 	// Request with duplicates and non-existent IDs: [1, 2, 2, 7, 10, 1]

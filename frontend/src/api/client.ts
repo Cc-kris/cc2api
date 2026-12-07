@@ -119,8 +119,34 @@ apiClient.interceptors.response.use(
       const { status, data } = error.response
       const url = String(error.config?.url || '')
 
+      // Parse JSON error body when request used responseType: 'blob' (e.g. finance export download)
+      let rawData: unknown = data
+      if (typeof Blob !== 'undefined' && data instanceof Blob && typeof data.text === 'function') {
+        try {
+          const text = await data.text()
+          rawData = text ? JSON.parse(text) : {}
+        } catch {
+          rawData = {}
+        }
+      }
+
       // Validate `data` shape to avoid HTML error pages breaking our error handling.
-      const apiData = (typeof data === 'object' && data !== null ? data : {}) as Record<string, any>
+      const apiData = (typeof rawData === 'object' && rawData !== null ? rawData : {}) as Record<string, any>
+
+      // Recognize flat STEP_UP_* error codes before 401 refresh handling so both paths remain isolated.
+      const stepUpMarker = [apiData.code, apiData.reason].find(
+        (v): v is string => typeof v === 'string' && v.startsWith('STEP_UP_')
+      )
+      if (stepUpMarker) {
+        return Promise.reject({
+          status,
+          code: stepUpMarker,
+          reason: apiData.reason || stepUpMarker,
+          error: apiData.error,
+          message: apiData.message || apiData.detail || error.message,
+          metadata: apiData.metadata,
+        })
+      }
 
       // Ops monitoring disabled: treat as feature-flagged 404, and proactively redirect away
       // from ops pages to avoid broken UI states.

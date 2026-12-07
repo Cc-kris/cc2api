@@ -28,6 +28,7 @@ func TestClaudeResetRedeemRouteIsRegisteredPostOnly(t *testing.T) {
 		&handler.Handlers{Admin: &handler.AdminHandlers{Account: adminhandler.NewAccountHandler(
 			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		)}},
+		nil,
 	)
 
 	post := httptest.NewRecorder()
