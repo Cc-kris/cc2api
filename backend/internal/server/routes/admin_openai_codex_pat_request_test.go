@@ -132,7 +132,7 @@ func newCodexPATRealAuthRouter(t *testing.T, transport *codexPATRequestTransport
 
 	router := gin.New()
 	admin := router.Group("/api/v1/admin")
-	admin.Use(gin.HandlerFunc(middleware.NewAdminAuthMiddleware(nil, nil, nil)))
+	admin.Use(gin.HandlerFunc(middleware.NewAdminAuthMiddleware(nil, nil, nil, nil)))
 	registerOpenAIOAuthRoutes(admin, handlers)
 	return router
 }
