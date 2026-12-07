@@ -145,6 +145,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		InvitationCodeEnabled:                   settings.InvitationCodeEnabled,
 		TotpEnabled:                             settings.TotpEnabled,
 		TotpEncryptionKeyConfigured:             h.settingService.IsTotpEncryptionKeyConfigured(),
+		SessionBindingEnabled:                   settings.SessionBindingEnabled,
 		LoginAgreementEnabled:                   settings.LoginAgreementEnabled,
 		LoginAgreementMode:                      settings.LoginAgreementMode,
 		LoginAgreementUpdatedAt:                 settings.LoginAgreementUpdatedAt,
@@ -442,7 +443,8 @@ type UpdateSettingsRequest struct {
 	PasswordResetEnabled             bool                         `json:"password_reset_enabled"`
 	FrontendURL                      string                       `json:"frontend_url"`
 	InvitationCodeEnabled            bool                         `json:"invitation_code_enabled"`
-	TotpEnabled                      bool                         `json:"totp_enabled"` // TOTP 双因素认证
+	TotpEnabled                      bool                         `json:"totp_enabled"`            // TOTP 双因素认证
+	SessionBindingEnabled            bool                         `json:"session_binding_enabled"` // 会话 IP/UA 绑定
 	LoginAgreementEnabled            bool                         `json:"login_agreement_enabled"`
 	LoginAgreementMode               string                       `json:"login_agreement_mode"`
 	LoginAgreementUpdatedAt          string                       `json:"login_agreement_updated_at"`
@@ -1655,6 +1657,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		FrontendURL:                           req.FrontendURL,
 		InvitationCodeEnabled:                 req.InvitationCodeEnabled,
 		TotpEnabled:                           req.TotpEnabled,
+		SessionBindingEnabled:                 req.SessionBindingEnabled,
 		LoginAgreementEnabled:                 req.LoginAgreementEnabled,
 		LoginAgreementMode:                    loginAgreementMode,
 		LoginAgreementUpdatedAt:               loginAgreementUpdatedAt,
@@ -2255,6 +2258,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		InvitationCodeEnabled:                   updatedSettings.InvitationCodeEnabled,
 		TotpEnabled:                             updatedSettings.TotpEnabled,
 		TotpEncryptionKeyConfigured:             h.settingService.IsTotpEncryptionKeyConfigured(),
+		SessionBindingEnabled:                   updatedSettings.SessionBindingEnabled,
 		LoginAgreementEnabled:                   updatedSettings.LoginAgreementEnabled,
 		LoginAgreementMode:                      updatedSettings.LoginAgreementMode,
 		LoginAgreementUpdatedAt:                 updatedSettings.LoginAgreementUpdatedAt,
@@ -2553,6 +2557,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.TotpEnabled != after.TotpEnabled {
 		changed = append(changed, "totp_enabled")
+	}
+	if before.SessionBindingEnabled != after.SessionBindingEnabled {
+		changed = append(changed, "session_binding_enabled")
 	}
 	if before.LoginAgreementEnabled != after.LoginAgreementEnabled {
 		changed = append(changed, "login_agreement_enabled")

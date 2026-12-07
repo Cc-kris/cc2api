@@ -321,6 +321,7 @@ const baseSettingsResponse = {
   password_reset_enabled: false,
   totp_enabled: false,
   totp_encryption_key_configured: false,
+  session_binding_enabled: false,
   default_balance: 0,
   default_concurrency: 1,
   default_subscriptions: [],
