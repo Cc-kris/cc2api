@@ -1531,6 +1531,7 @@ type APIKeyAuthCacheConfig struct {
 	NegativeTTLSeconds int  `mapstructure:"negative_ttl_seconds"`
 	JitterPercent      int  `mapstructure:"jitter_percent"`
 	Singleflight       bool `mapstructure:"singleflight"`
+	LookupConcurrency  int  `mapstructure:"lookup_concurrency"`
 }
 
 // APIKeyCreateConfig 用户创建 API Key 的防滥用限制（0 表示不限制）
@@ -2084,6 +2085,7 @@ func setDefaults() {
 	viper.SetDefault("api_key_auth_cache.negative_ttl_seconds", 30)
 	viper.SetDefault("api_key_auth_cache.jitter_percent", 10)
 	viper.SetDefault("api_key_auth_cache.singleflight", true)
+	viper.SetDefault("api_key_auth_cache.lookup_concurrency", 64)
 	viper.SetDefault("api_key_create.max_active_per_user", 200)
 	viper.SetDefault("api_key_create.max_per_user_per_hour", 60)
 
