@@ -159,6 +159,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		TotpEncryptionKeyConfigured:             h.settingService.IsTotpEncryptionKeyConfigured(),
 		SessionBindingEnabled:                   settings.SessionBindingEnabled,
 		StepUpEnabled:                           settings.StepUpEnabled,
+		AuditLogRetentionDays:                   settings.AuditLogRetentionDays,
 		LoginAgreementEnabled:                   settings.LoginAgreementEnabled,
 		LoginAgreementMode:                      settings.LoginAgreementMode,
 		LoginAgreementUpdatedAt:                 settings.LoginAgreementUpdatedAt,
@@ -465,6 +466,7 @@ type UpdateSettingsRequest struct {
 	TotpEnabled                      bool                         `json:"totp_enabled"`            // TOTP 双因素认证
 	SessionBindingEnabled            *bool                        `json:"session_binding_enabled"` // 会话 IP/UA 绑定（省略=保持现值）
 	StepUpEnabled                    *bool                        `json:"step_up_enabled"`         // 敏感操作 step-up 2FA（省略=保持现值）
+	AuditLogRetentionDays            *int                         `json:"audit_log_retention_days"` // 操作审计日志保留天数（省略=保持现值，0=永久保留）
 	LoginAgreementEnabled            bool                         `json:"login_agreement_enabled"`
 	LoginAgreementMode               string                       `json:"login_agreement_mode"`
 	LoginAgreementUpdatedAt          string                       `json:"login_agreement_updated_at"`
@@ -851,6 +853,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	stepUpEnabled := previousSettings.StepUpEnabled
 	if req.StepUpEnabled != nil {
 		stepUpEnabled = *req.StepUpEnabled
+	}
+	auditLogRetentionDays := previousSettings.AuditLogRetentionDays
+	if req.AuditLogRetentionDays != nil {
+		auditLogRetentionDays = *req.AuditLogRetentionDays
+	}
+	if auditLogRetentionDays < 0 {
+		auditLogRetentionDays = 0
 	}
 
 	// 开启敏感操作 step-up 门控属自锁风险操作：仅允许本人已启用 TOTP 的管理员会话开启，
@@ -1815,6 +1824,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TotpEnabled:                           req.TotpEnabled,
 		SessionBindingEnabled:                 sessionBindingEnabled,
 		StepUpEnabled:                         stepUpEnabled,
+		AuditLogRetentionDays:                 auditLogRetentionDays,
 		LoginAgreementEnabled:                 req.LoginAgreementEnabled,
 		LoginAgreementMode:                    loginAgreementMode,
 		LoginAgreementUpdatedAt:               loginAgreementUpdatedAt,
@@ -2423,6 +2433,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TotpEncryptionKeyConfigured:             h.settingService.IsTotpEncryptionKeyConfigured(),
 		SessionBindingEnabled:                   updatedSettings.SessionBindingEnabled,
 		StepUpEnabled:                           updatedSettings.StepUpEnabled,
+		AuditLogRetentionDays:                   updatedSettings.AuditLogRetentionDays,
 		LoginAgreementEnabled:                   updatedSettings.LoginAgreementEnabled,
 		LoginAgreementMode:                      updatedSettings.LoginAgreementMode,
 		LoginAgreementUpdatedAt:                 updatedSettings.LoginAgreementUpdatedAt,
@@ -2733,6 +2744,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.StepUpEnabled != after.StepUpEnabled {
 		changed = append(changed, "step_up_enabled")
+	}
+	if before.AuditLogRetentionDays != after.AuditLogRetentionDays {
+		changed = append(changed, "audit_log_retention_days")
 	}
 	if before.LoginAgreementEnabled != after.LoginAgreementEnabled {
 		changed = append(changed, "login_agreement_enabled")

@@ -72,6 +72,9 @@ func RegisterAdminRoutes(
 		// 系统管理
 		registerSystemRoutes(admin, h)
 
+		// 操作审计日志
+		registerAuditLogRoutes(admin, h)
+
 		// 订阅管理
 		registerSubscriptionRoutes(admin, h)
 
@@ -112,6 +115,18 @@ func RegisterAdminRoutes(
 			registerFinanceRoutes(admin, h)
 			registerUpstreamFinanceProtocolRoutes(admin, h)
 		}
+	}
+}
+
+func registerAuditLogRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	if h == nil || h.Admin == nil || h.Admin.AuditLog == nil {
+		return
+	}
+	auditLogs := admin.Group("/audit-logs")
+	{
+		auditLogs.GET("", h.Admin.AuditLog.List)
+		auditLogs.GET("/:id", h.Admin.AuditLog.Get)
+		auditLogs.POST("/clear", h.Admin.AuditLog.Clear)
 	}
 }
 

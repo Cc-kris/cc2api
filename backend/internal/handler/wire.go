@@ -62,6 +62,7 @@ func ProvideAdminHandlers(
 	upstreamHandler *admin.UpstreamHandler,
 	upstreamWalletHandler *admin.UpstreamWalletHandler,
 	upstreamFinanceProtocolHandler *admin.UpstreamFinanceProtocolHandler,
+	auditLogHandler *admin.AuditLogHandler,
 ) *AdminHandlers {
 	return &AdminHandlers{
 		Dashboard:               dashboardHandler,
@@ -99,6 +100,7 @@ func ProvideAdminHandlers(
 		Upstream:                upstreamHandler,
 		UpstreamWallet:          upstreamWalletHandler,
 		UpstreamFinanceProtocol: upstreamFinanceProtocolHandler,
+		AuditLog:                auditLogHandler,
 	}
 }
 
@@ -247,6 +249,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewUpstreamHandler,
 	admin.NewUpstreamWalletHandler,
 	admin.NewUpstreamFinanceProtocolHandler,
+	admin.NewAuditLogHandler,
 
 	// AdminHandlers and Handlers constructors
 	ProvideAdminHandlers,
