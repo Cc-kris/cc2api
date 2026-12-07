@@ -34,6 +34,9 @@ func (s *AuthService) BindEmailIdentity(
 	if isReservedEmail(normalizedEmail) {
 		return nil, ErrEmailReserved
 	}
+	if s.settingService != nil && s.settingService.IsRegistrationEmailBlacklisted(ctx, normalizedEmail) {
+		return nil, ErrEmailBlocked
+	}
 	if strings.TrimSpace(password) == "" {
 		return nil, ErrPasswordRequired
 	}
@@ -101,6 +104,9 @@ func (s *AuthService) SendEmailIdentityBindCode(ctx context.Context, userID int6
 	}
 	if isReservedEmail(normalizedEmail) {
 		return ErrEmailReserved
+	}
+	if s.settingService != nil && s.settingService.IsRegistrationEmailBlacklisted(ctx, normalizedEmail) {
+		return ErrEmailBlocked
 	}
 	if s.emailService == nil {
 		return ErrServiceUnavailable
