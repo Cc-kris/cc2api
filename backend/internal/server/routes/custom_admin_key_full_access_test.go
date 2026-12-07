@@ -78,6 +78,7 @@ func TestAdminFullAccessRouteEnforcement(t *testing.T) {
 		auth,
 		middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }),
 		middleware.StepUpAuthMiddleware(func(c *gin.Context) { c.AbortWithStatus(403) }),
+		nil,
 	)
 	// Register /api/v1/admin/payment/config behind the same adminAuth middleware.
 	paymentAdmin := v1.Group("/admin/payment")
@@ -129,6 +130,7 @@ func TestAdminFullAccessCreationRequiresHTTPConfirmation(t *testing.T) {
 			auth,
 			middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }),
 			middleware.StepUpAuthMiddleware(func(c *gin.Context) { c.Next() }),
+			nil,
 		)
 		req := httptest.NewRequest("POST", "/api/v1/admin/settings/admin-api-keys", strings.NewReader(tc.body))
 		req.Header.Set("Content-Type", "application/json")

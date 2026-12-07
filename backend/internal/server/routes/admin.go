@@ -16,9 +16,12 @@ func RegisterAdminRoutes(
 	adminAuth middleware.AdminAuthMiddleware,
 	auditLog middleware.AuditLogMiddleware,
 	stepUpAuth middleware.StepUpAuthMiddleware,
+	panelRateLimiter *middleware.PanelRateLimiter,
 ) {
 	admin := v1.Group("/admin")
 	admin.Use(gin.HandlerFunc(adminAuth))
+	// 面板全局按用户限流（默认管理员豁免，可在系统设置中关闭豁免；受限管理密钥按 Key ID 独立计数）
+	admin.Use(panelRateLimiter.Global())
 	// 审计中间件挂在认证之后：所有管理面变更类操作 + 敏感读取入审计日志
 	if auditLog != nil {
 		admin.Use(gin.HandlerFunc(auditLog))
@@ -26,7 +29,7 @@ func RegisterAdminRoutes(
 	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	{
 		// 仪表盘
-		registerDashboardRoutes(admin, h)
+		registerDashboardRoutes(admin, h, panelRateLimiter)
 
 		// 用户管理
 		registerUserManagementRoutes(admin, h)
@@ -81,7 +84,7 @@ func RegisterAdminRoutes(
 		registerSubscriptionRoutes(admin, h)
 
 		// 使用记录管理
-		registerUsageRoutes(admin, h)
+		registerUsageRoutes(admin, h, panelRateLimiter)
 
 		// 用户属性管理
 		registerUserAttributeRoutes(admin, h)
@@ -117,7 +120,7 @@ func RegisterAdminRoutes(
 		registerUpstreamRoutes(admin, h)
 		// [FINANCE-OFF] 财务板块整体停用：路由不注册，前端请求直接 404。
 		if moduleflags.FinanceEnabled {
-			registerFinanceRoutes(admin, h, stepUpAuth)
+			registerFinanceRoutes(admin, h, stepUpAuth, panelRateLimiter)
 			registerUpstreamFinanceProtocolRoutes(admin, h)
 		}
 	}
@@ -152,13 +155,13 @@ func registerUpstreamFinanceProtocolRoutes(admin *gin.RouterGroup, h *handler.Ha
 	}
 }
 
-func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware, panelRateLimiter *middleware.PanelRateLimiter) {
 	finance := admin.Group("/finance")
 	{
-		finance.GET("/overview", h.Admin.Finance.Overview)
-		finance.GET("/trend", h.Admin.Finance.Trend)
-		finance.GET("/breakdown", h.Admin.Finance.Breakdown)
-		finance.GET("/details", h.Admin.Finance.Details)
+		finance.GET("/overview", panelRateLimiter.Heavy(), h.Admin.Finance.Overview)
+		finance.GET("/trend", panelRateLimiter.Heavy(), h.Admin.Finance.Trend)
+		finance.GET("/breakdown", panelRateLimiter.Heavy(), h.Admin.Finance.Breakdown)
+		finance.GET("/details", panelRateLimiter.Heavy(), h.Admin.Finance.Details)
 		finance.GET("/details/:id", h.Admin.Finance.DetailByUsageID)
 		finance.GET("/losses", h.Admin.Finance.Losses)
 		finance.GET("/funds", h.Admin.Finance.Funds)
@@ -166,7 +169,7 @@ func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		finance.POST("/initialization/apply", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.InitializationApply)...)
 		finance.GET("/promotion-credit-reconciliations", h.Admin.Finance.PromotionCreditReconciliations)
 		finance.POST("/promotion-credit-reconciliations/:user_id/resolve", h.Admin.Finance.ResolvePromotionCreditReconciliation)
-		finance.GET("/cash-flow", h.Admin.Finance.CashFlow)
+		finance.GET("/cash-flow", panelRateLimiter.Heavy(), h.Admin.Finance.CashFlow)
 		finance.GET("/alerts", h.Admin.Finance.Alerts)
 		finance.PUT("/alerts/:id", h.Admin.Finance.UpdateAlert)
 		finance.POST("/payment-fees/import", h.Admin.Finance.ImportPaymentFees)
@@ -372,8 +375,9 @@ func registerUpstreamRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers, panelRateLimiter *middleware.PanelRateLimiter) {
 	dashboard := admin.Group("/dashboard")
+	dashboard.Use(panelRateLimiter.Heavy())
 	{
 		dashboard.GET("/snapshot-v2", h.Admin.Dashboard.GetSnapshotV2)
 		dashboard.GET("/stats", h.Admin.Dashboard.GetStats)
@@ -651,6 +655,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// 429默认回避配置
 		adminSettings.GET("/rate-limit-429-cooldown", h.Admin.Setting.GetRateLimit429CooldownSettings)
 		adminSettings.PUT("/rate-limit-429-cooldown", h.Admin.Setting.UpdateRateLimit429CooldownSettings)
+		// 面板 API 限流配置
+		adminSettings.GET("/panel-rate-limit", h.Admin.Setting.GetPanelRateLimitSettings)
+		adminSettings.PUT("/panel-rate-limit", h.Admin.Setting.UpdatePanelRateLimitSettings)
 		// OpenAI OAuth image-tool unavailable cooldown configuration
 		adminSettings.GET("/openai-images-oauth-unavailable-cooldown", h.Admin.Setting.GetOpenAIImagesOAuthUnavailableCooldownSettings)
 		adminSettings.PUT("/openai-images-oauth-unavailable-cooldown", h.Admin.Setting.UpdateOpenAIImagesOAuthUnavailableCooldownSettings)
@@ -760,8 +767,9 @@ func registerSubscriptionRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	admin.GET("/users/:id/subscriptions", h.Admin.Subscription.ListByUser)
 }
 
-func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers, panelRateLimiter *middleware.PanelRateLimiter) {
 	usage := admin.Group("/usage")
+	usage.Use(panelRateLimiter.Heavy())
 	{
 		usage.GET("", h.Admin.Usage.List)
 		usage.GET("/stats", h.Admin.Usage.Stats)

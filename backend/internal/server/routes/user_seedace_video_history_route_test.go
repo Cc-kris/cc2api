@@ -58,7 +58,7 @@ func TestSeedaceVideoHistoryRoutesScopeWriteAndListToAuthenticatedUser(t *testin
 		require.True(t, ok)
 		c.Set(string(servermiddleware.ContextKeyUser), subject)
 		c.Next()
-	}, nil, nil)
+	}, nil, nil, nil)
 
 	serve := func(userID int64, method, url, body string) *httptest.ResponseRecorder {
 		t.Helper()

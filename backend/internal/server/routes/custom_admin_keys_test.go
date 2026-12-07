@@ -23,6 +23,7 @@ func TestScopedAdminKeyManagementRoutesRequireStepUp(t *testing.T) {
 		middleware.AdminAuthMiddleware(func(c *gin.Context) { c.Set("auth_method", "jwt"); c.Next() }),
 		middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }),
 		stepUp,
+		nil,
 	)
 	for _, test := range []struct{ method, path string }{
 		{"POST", "/api/v1/admin/settings/admin-api-key/regenerate"},
