@@ -584,6 +584,52 @@ func TestClassifyOpsIPRestrictionAccessDeniedExcludedFromSLA(t *testing.T) {
 	require.Equal(t, "client_request", errorSource)
 }
 
+func TestClassifyOpsAPIKeyGroupDenialsExcludedFromSLA(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name    string
+		reason  string
+		code    string
+		message string
+	}{
+		{
+			name:    "standard group disabled",
+			reason:  service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable,
+			code:    "GROUP_DISABLED",
+			message: "API Key 所属分组已停用",
+		},
+		{
+			name:    "google group deleted",
+			reason:  service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable,
+			code:    "PERMISSION_DENIED",
+			message: "API Key 所属分组已删除",
+		},
+		{
+			name:    "ungrouped key denied",
+			reason:  service.OpsClientBusinessLimitedReasonAPIKeyGroupUnassigned,
+			code:    "PERMISSION_DENIED",
+			message: "API Key is not assigned to any group and cannot be used. Please contact the administrator to assign it to a group.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			service.MarkOpsClientBusinessLimited(c, tc.reason)
+
+			errType := normalizeOpsErrorType("api_error", tc.code)
+			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, tc.message, tc.code, http.StatusForbidden)
+
+			require.Equal(t, "auth", phase)
+			require.True(t, isBusinessLimited)
+			require.Equal(t, "client", errorOwner)
+			require.Equal(t, "client_request", errorSource)
+		})
+	}
+}
+
 func TestClassifyOpsOtherErrorsStillCountForSLA(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()

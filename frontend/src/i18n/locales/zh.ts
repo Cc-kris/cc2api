@@ -890,6 +890,8 @@ export default {
     quotaAmount: '额度金额 (USD)',
     quotaAmountPlaceholder: '输入 USD 额度限制',
     quotaAmountHint: '设置此密钥可消费的最大金额。0 = 无限制。',
+    invalidNumericLimit: '额度与速率限制必须为大于等于 0 的有限数字',
+    invalidExpirationDate: '请选择有效的过期时间',
     quotaUsed: '已用额度',
     reset: '重置',
     resetQuotaUsed: '将已用额度重置为 0',
