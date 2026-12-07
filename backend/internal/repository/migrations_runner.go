@@ -279,6 +279,10 @@ var usageLogAuditIndexMigrations = map[string][]string{
 	"284_account_spark_shadow_indexes_notx.sql":               {"idx_accounts_parent_account_id", "uq_accounts_spark_shadow_per_parent"},
 	"291_account_spark_shadow_unique_fix_notx.sql":            {"uq_accounts_spark_shadow_per_parent"},
 	usersEmailAliasDedupIndexMigration:                        {usersEmailAliasDedupIndex},
+	"311_ops_system_log_filter_indexes_notx.sql": {
+		"idx_ops_system_logs_host_created_at",
+		"idx_ops_system_logs_api_key_id_created_at",
+	},
 }
 
 func prepareNonTransactionalMigration(ctx context.Context, db *sql.DB, name string) error {

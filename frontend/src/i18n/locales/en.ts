@@ -5979,7 +5979,12 @@ export default {
         suggestRequest: 'Client request error: ask customer to fix request parameters',
         suggestAuth: 'Auth failed: verify API key/credentials',
         suggestPlatform: 'Platform error: prioritize investigation and fix',
-        suggestGeneric: 'See details for more context'
+        suggestGeneric: 'See details for more context',
+        apiKeyPrefix: 'Key Prefix'
+      },
+      systemLogs: {
+        host: 'Host',
+        keyId: 'KEY ID'
       },
       requestDetails: {
         title: 'Request Details',

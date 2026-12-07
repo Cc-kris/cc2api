@@ -729,7 +729,7 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 		return
 	}
 
-	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	apiKey := getOpsAPIKey(c)
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 
 	model, _ := c.Get(opsModelKey)
@@ -902,19 +902,7 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 	}
 	applyOpsLatencyFieldsFromContext(c, entry)
 
-	if apiKey != nil {
-		entry.APIKeyID = &apiKey.ID
-		if apiKey.User != nil {
-			entry.UserID = &apiKey.User.ID
-		}
-		if apiKey.GroupID != nil {
-			entry.GroupID = apiKey.GroupID
-		}
-		// Prefer group platform if present (more stable than inferring from path).
-		if apiKey.Group != nil && apiKey.Group.Platform != "" {
-			entry.Platform = apiKey.Group.Platform
-		}
-	}
+	applyOpsAPIKeyAttribution(entry, apiKey)
 
 	var clientIP string
 	if ip := strings.TrimSpace(middleware2.SecurityClientIP(c)); ip != "" {
@@ -947,7 +935,7 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 		return
 	}
 
-	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	apiKey := getOpsAPIKey(c)
 
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 
@@ -1108,19 +1096,7 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 		suppressOpsUpstreamAttributionForLocalModelConfiguration(c, entry)
 	}
 
-	if apiKey != nil {
-		entry.APIKeyID = &apiKey.ID
-		if apiKey.User != nil {
-			entry.UserID = &apiKey.User.ID
-		}
-		if apiKey.GroupID != nil {
-			entry.GroupID = apiKey.GroupID
-		}
-		// Prefer group platform if present (more stable than inferring from path).
-		if apiKey.Group != nil && apiKey.Group.Platform != "" {
-			entry.Platform = apiKey.Group.Platform
-		}
-	}
+	applyOpsAPIKeyAttribution(entry, apiKey)
 
 	var clientIP string
 	if ip := strings.TrimSpace(middleware2.SecurityClientIP(c)); ip != "" {
@@ -1188,7 +1164,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 			errorBody = string(payload)
 		}
 	}
-	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	apiKey := getOpsAPIKey(c)
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 	modelName := c.GetString(opsModelKey)
 	var accountID *int64
@@ -1247,16 +1223,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		entry.UpstreamErrors = streamErr.UpstreamErrors
 		fillOpsAccountFromUpstreamEvents(entry, streamErr.UpstreamErrors)
 	}
-	if apiKey != nil {
-		entry.APIKeyID = &apiKey.ID
-		if apiKey.User != nil {
-			entry.UserID = &apiKey.User.ID
-		}
-		entry.GroupID = apiKey.GroupID
-		if apiKey.Group != nil && apiKey.Group.Platform != "" {
-			entry.Platform = apiKey.Group.Platform
-		}
-	}
+	applyOpsAPIKeyAttribution(entry, apiKey)
 	if clientIP := strings.TrimSpace(middleware2.SecurityClientIP(c)); clientIP != "" {
 		entry.ClientIP = &clientIP
 	}
@@ -1384,6 +1351,55 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 	}
 
 	return parsedOpsError{Message: truncateString(string(body), 1024)}
+}
+
+const maxOpsAPIKeyPrefixLen = 8
+
+// keyPrefix 返回脱敏前缀（最多前 n 个字符）；空或不足 n 则原样返回。
+func keyPrefix(key string, n int) string {
+	key = strings.TrimSpace(key)
+	if key == "" || n <= 0 {
+		return ""
+	}
+	runes := []rune(key)
+	if len(runes) <= n {
+		return key
+	}
+	return string(runes[:n])
+}
+
+// getOpsAPIKey 返回用于 Ops 错误日志的 API Key：优先取已鉴权写入的正式 key；
+// 鉴权早退（分组停用/删除、Key 停用/过期/额度、用户停用、IP 限制等）时，
+// 正式 key 尚未写入，回退到 middleware 写入的 ops fallback key
+// （含 User/Group/Platform），从而让日志能展示用户/分组/平台。
+func getOpsAPIKey(c *gin.Context) *service.APIKey {
+	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil {
+		return apiKey
+	}
+	if apiKey, ok := middleware2.GetOpsFallbackAPIKey(c); ok && apiKey != nil {
+		return apiKey
+	}
+	return nil
+}
+
+// applyOpsAPIKeyAttribution attaches API key ID, redacted prefix (at most 8 chars),
+// and user/group/platform ownership to an ops error log entry.
+func applyOpsAPIKeyAttribution(entry *service.OpsInsertErrorLogInput, apiKey *service.APIKey) {
+	if entry == nil || apiKey == nil {
+		return
+	}
+	entry.APIKeyID = &apiKey.ID
+	entry.APIKeyPrefix = keyPrefix(apiKey.Key, maxOpsAPIKeyPrefixLen)
+	if apiKey.User != nil {
+		entry.UserID = &apiKey.User.ID
+	}
+	if apiKey.GroupID != nil {
+		entry.GroupID = apiKey.GroupID
+	}
+	// Prefer group platform if present (more stable than inferring from path).
+	if apiKey.Group != nil && apiKey.Group.Platform != "" {
+		entry.Platform = apiKey.Group.Platform
+	}
 }
 
 func resolveOpsPlatform(apiKey *service.APIKey, fallback string) string {
