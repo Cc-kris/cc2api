@@ -89,7 +89,7 @@ func TestAdminLegacyXSearchPriceRoutesAreRemoved(t *testing.T) {
 	router := gin.New()
 	registerSettingsRoutes(router.Group("/api/v1/admin"), &handler.Handlers{
 		Admin: &handler.AdminHandlers{Setting: &admin.SettingHandler{}},
-	})
+	}, nil)
 	for _, method := range []string{http.MethodGet, http.MethodPut} {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(method, "/api/v1/admin/settings/x-search-price", nil))
