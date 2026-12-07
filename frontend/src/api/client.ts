@@ -8,6 +8,12 @@ import type { ApiResponse } from '@/types'
 import { getLocale } from '@/i18n'
 import { refreshAuthTokens } from './tokenRefresh'
 import { buildApiUrl, getAPIBaseURL } from './url'
+import {
+  ADMIN_UI_REQUEST_HEADER,
+  USER_UI_REQUEST_HEADER,
+  shouldMarkAdminUIRequest,
+  shouldMarkUserUIRequest,
+} from './adminUIRequest'
 
 export { buildApiUrl, getAPIBaseURL }
 
@@ -54,6 +60,16 @@ apiClient.interceptors.request.use(
         config.params = {}
       }
       config.params.timezone = getUserTimezone()
+    }
+
+    if (config.headers) {
+      const requestURL = String(config.url || '')
+      if (shouldMarkAdminUIRequest(requestURL)) {
+        config.headers[ADMIN_UI_REQUEST_HEADER] = '1'
+      }
+      if (shouldMarkUserUIRequest(requestURL)) {
+        config.headers[USER_UI_REQUEST_HEADER] = '1'
+      }
     }
 
     return config
