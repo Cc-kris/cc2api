@@ -33,6 +33,8 @@ const { opsAPI, showError } = vi.hoisted(() => ({
     updateEmailNotificationConfig: vi.fn(),
     updateAdvancedSettings: vi.fn(),
     updateMetricThresholds: vi.fn(),
+    createAlertRule: vi.fn(),
+    updateAlertRule: vi.fn(),
   },
   showError: vi.fn(),
 }))
@@ -56,7 +58,10 @@ describe('ops settings load guard', () => {
     vi.resetAllMocks()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     opsAPI.getAlertRuntimeSettings.mockResolvedValue({ evaluation_interval_seconds: 30 })
-    opsAPI.getEmailNotificationConfig.mockResolvedValue({ alert: { enabled: false }, report: { enabled: false } })
+    opsAPI.getEmailNotificationConfig.mockResolvedValue({
+      alert: { enabled: false, recipients: [], health_score_threshold: 60, health_score_interval_minutes: 30 },
+      report: { enabled: false, recipients: [] },
+    })
     opsAPI.getAdvancedSettings.mockResolvedValue({
       data_retention: { error_log_retention_days: 7, minute_metrics_retention_days: 7, hourly_metrics_retention_days: 7 },
     })
@@ -67,6 +72,8 @@ describe('ops settings load guard', () => {
     opsAPI.updateEmailNotificationConfig.mockResolvedValue({})
     opsAPI.updateAdvancedSettings.mockResolvedValue({})
     opsAPI.updateMetricThresholds.mockResolvedValue(undefined)
+    opsAPI.createAlertRule.mockResolvedValue({ id: 1 })
+    opsAPI.updateAlertRule.mockResolvedValue({ id: 1 })
   })
 
   afterEach(() => {

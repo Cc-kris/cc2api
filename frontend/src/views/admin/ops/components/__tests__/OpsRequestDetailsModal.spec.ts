@@ -13,7 +13,10 @@ const { viewport, listAccounts } = vi.hoisted(() => ({
 }))
 
 vi.mock('@vueuse/core', () => ({ useMediaQuery: () => ref(viewport.desktop) }))
-vi.mock('@/api/admin/accounts', () => ({ accountsAPI: { list: listAccounts } }))
+vi.mock('@/api/admin/accounts', () => {
+  const accountsAPI = { list: listAccounts }
+  return { accountsAPI, default: accountsAPI }
+})
 
 vi.mock('vue-i18n', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-i18n')>()
