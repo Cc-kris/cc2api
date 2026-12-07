@@ -13,6 +13,7 @@ import (
 	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/moduleflags"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -212,6 +213,17 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"POST /api/v1/admin/risk-control/users/:user_id/unban": {},
 	"DELETE /api/v1/admin/risk-control/hashes":    {},
 	"DELETE /api/v1/admin/risk-control/hashes/all": {},
+	// 独立提示词审计（含节点 API Key 与完整提示词，仅全权密钥或 JWT 管理员可访问）
+	"GET /api/v1/admin/prompt-audit/config":                   {},
+	"PUT /api/v1/admin/prompt-audit/config":                   {},
+	"POST /api/v1/admin/prompt-audit/endpoints/probe":         {},
+	"GET /api/v1/admin/prompt-audit/runtime":                  {},
+	"GET /api/v1/admin/prompt-audit/events":                   {},
+	"GET /api/v1/admin/prompt-audit/events/:id":               {},
+	"DELETE /api/v1/admin/prompt-audit/events/:id":            {},
+	"POST /api/v1/admin/prompt-audit/events/batch-delete":     {},
+	"POST /api/v1/admin/prompt-audit/events/delete-preview":   {},
+	"POST /api/v1/admin/prompt-audit/events/delete-by-filter": {},
 	"GET /api/v1/admin/user-attributes":           {},
 	"POST /api/v1/admin/user-attributes":          {},
 	"POST /api/v1/admin/user-attributes/batch":    {},
@@ -253,7 +265,8 @@ func buildAllAdminRoutesForCoverage() map[string]struct{} {
 	v1 := r.Group("/api/v1")
 	h := &handler.Handlers{
 		Admin: &handler.AdminHandlers{
-			AuditLog: &adminhandler.AuditLogHandler{},
+			AuditLog:    &adminhandler.AuditLogHandler{},
+			PromptAudit: securityaudit.NewPromptAdminHandler(nil),
 		},
 	}
 	noopAdminAuth := middleware.AdminAuthMiddleware(func(c *gin.Context) { c.Next() })
