@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
@@ -83,6 +84,7 @@ type SettingHandler struct {
 	notificationEmailService *service.NotificationEmailService
 	totpService              *service.TotpService
 	userService              *service.UserService
+	auditLogService          *service.AuditLogService
 }
 
 // NewSettingHandler 创建系统设置处理器
@@ -117,6 +119,12 @@ func (h *SettingHandler) SetAliyunCaptchaService(aliyunCaptchaService *service.A
 func (h *SettingHandler) SetStepUpDeps(totpService *service.TotpService, userService *service.UserService) {
 	h.totpService = totpService
 	h.userService = userService
+}
+
+// SetAuditLogService attaches the audit log service for legacy admin API key last-used lookup
+// without changing the constructor signature used by existing unit tests.
+func (h *SettingHandler) SetAuditLogService(auditLogService *service.AuditLogService) {
+	h.auditLogService = auditLogService
 }
 
 // GetSettings 获取所有系统设置
@@ -171,6 +179,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PasskeyRPOrigins:                        passkeyRPOrigins,
 		SessionBindingEnabled:                   settings.SessionBindingEnabled,
 		StepUpEnabled:                           settings.StepUpEnabled,
+		AdminAPIKeyLegacyEnabled:                settings.AdminAPIKeyLegacyEnabled,
 		AuditLogRetentionDays:                   settings.AuditLogRetentionDays,
 		LoginAgreementEnabled:                   settings.LoginAgreementEnabled,
 		LoginAgreementMode:                      settings.LoginAgreementMode,
@@ -484,8 +493,9 @@ type UpdateSettingsRequest struct {
 	TotpEnabled                      bool                         `json:"totp_enabled"`            // TOTP 双因素认证
 	PasskeyEnabled                   *bool                        `json:"passkey_enabled"`         // Passkey 登录（省略=保持现值）
 	SessionBindingEnabled            *bool                        `json:"session_binding_enabled"` // 会话 IP/UA 绑定（省略=保持现值）
-	StepUpEnabled                    *bool                        `json:"step_up_enabled"`         // 敏感操作 step-up 2FA（省略=保持现值）
-	AuditLogRetentionDays            *int                         `json:"audit_log_retention_days"` // 操作审计日志保留天数（省略=保持现值，0=永久保留）
+	StepUpEnabled                    *bool                        `json:"step_up_enabled"`              // 敏感操作 step-up 2FA（省略=保持现值）
+	AdminAPIKeyLegacyEnabled         *bool                        `json:"admin_api_key_legacy_enabled"` // 是否启用旧全局管理员 API Key（省略=保持现值）
+	AuditLogRetentionDays            *int                         `json:"audit_log_retention_days"`     // 操作审计日志保留天数（省略=保持现值，0=永久保留）
 	LoginAgreementEnabled            bool                         `json:"login_agreement_enabled"`
 	LoginAgreementMode               string                       `json:"login_agreement_mode"`
 	LoginAgreementUpdatedAt          string                       `json:"login_agreement_updated_at"`
@@ -881,6 +891,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	stepUpEnabled := previousSettings.StepUpEnabled
 	if req.StepUpEnabled != nil {
 		stepUpEnabled = *req.StepUpEnabled
+	}
+	adminAPIKeyLegacyEnabled := previousSettings.AdminAPIKeyLegacyEnabled
+	if req.AdminAPIKeyLegacyEnabled != nil {
+		adminAPIKeyLegacyEnabled = *req.AdminAPIKeyLegacyEnabled
 	}
 	passkeyEnabled := previousSettings.PasskeyEnabled
 	if req.PasskeyEnabled != nil {
@@ -1930,6 +1944,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PasskeyEnabled:                        passkeyEnabled,
 		SessionBindingEnabled:                 sessionBindingEnabled,
 		StepUpEnabled:                         stepUpEnabled,
+		AdminAPIKeyLegacyEnabled:              adminAPIKeyLegacyEnabled,
 		AuditLogRetentionDays:                 auditLogRetentionDays,
 		LoginAgreementEnabled:                 req.LoginAgreementEnabled,
 		LoginAgreementMode:                    loginAgreementMode,
@@ -2550,6 +2565,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PasskeyRPOrigins:                        passkeyRPOrigins,
 		SessionBindingEnabled:                   updatedSettings.SessionBindingEnabled,
 		StepUpEnabled:                           updatedSettings.StepUpEnabled,
+		AdminAPIKeyLegacyEnabled:                updatedSettings.AdminAPIKeyLegacyEnabled,
 		AuditLogRetentionDays:                   updatedSettings.AuditLogRetentionDays,
 		LoginAgreementEnabled:                   updatedSettings.LoginAgreementEnabled,
 		LoginAgreementMode:                      updatedSettings.LoginAgreementMode,
@@ -2870,6 +2886,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.StepUpEnabled != after.StepUpEnabled {
 		changed = append(changed, "step_up_enabled")
+	}
+	if before.AdminAPIKeyLegacyEnabled != after.AdminAPIKeyLegacyEnabled {
+		changed = append(changed, "admin_api_key_legacy_enabled")
 	}
 	if before.AuditLogRetentionDays != after.AuditLogRetentionDays {
 		changed = append(changed, "audit_log_retention_days")
@@ -3824,15 +3843,33 @@ func (h *SettingHandler) GetAdminAPIKey(c *gin.Context) {
 	if !requireAdminKeyJWT(c) {
 		return
 	}
-	maskedKey, exists, err := h.settingService.GetAdminAPIKeyStatus(c.Request.Context())
+	ctx := c.Request.Context()
+	maskedKey, exists, err := h.settingService.GetAdminAPIKeyStatus(ctx)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
+	legacyEnabled := h.settingService.IsAdminAPIKeyLegacyEnabled(ctx)
+	var lastUsedAt *time.Time
+	if h.auditLogService != nil {
+		list, err := h.auditLogService.List(ctx, &service.AuditLogFilter{
+			Page:       1,
+			PageSize:   1,
+			AuthMethod: service.AuditAuthMethodAdminAPIKeyLegacy,
+		})
+		if err != nil {
+			slog.Warn("failed to query legacy admin api key last_used_at", "error", err)
+		} else if list != nil && len(list.Logs) > 0 && list.Logs[0] != nil && !list.Logs[0].CreatedAt.IsZero() {
+			ts := list.Logs[0].CreatedAt.UTC()
+			lastUsedAt = &ts
+		}
+	}
 
 	response.Success(c, gin.H{
-		"exists":     exists,
-		"masked_key": maskedKey,
+		"exists":                       exists,
+		"masked_key":                   maskedKey,
+		"admin_api_key_legacy_enabled": legacyEnabled,
+		"last_used_at":                 lastUsedAt,
 	})
 }
 

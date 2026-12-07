@@ -348,7 +348,8 @@ const (
 	SettingKeyForceEmailOnThirdPartySignup              = "force_email_on_third_party_signup"
 
 	// 管理员 API Key
-	SettingKeyAdminAPIKey = "admin_api_key" // 全局管理员 API Key（用于外部系统集成）
+	SettingKeyAdminAPIKey              = "admin_api_key"                // 全局管理员 API Key（用于外部系统集成）
+	SettingKeyAdminAPIKeyLegacyEnabled = "admin_api_key_legacy_enabled" // 是否启用旧全局管理员 API Key（V08 默认 true，V09 改 false）
 
 	// Gemini 配额策略（JSON）
 	SettingKeyGeminiQuotaPolicy = "gemini_quota_policy"

@@ -57,6 +57,10 @@ func adminAuth(
 				authenticateScopedAdminRequest(c, apiKey, settingService, userService, auditService)
 				return
 			}
+			if settingService != nil && !settingService.IsAdminAPIKeyLegacyEnabled(c.Request.Context()) {
+				AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
+				return
+			}
 			if strings.Contains(c.FullPath(), "/settings/admin-api-key") {
 				c.Set("admin_key_denial_reason", "key_management_forbidden")
 				AbortWithError(c, 403, "FORBIDDEN", "仅 JWT 管理员可管理密钥")
@@ -67,6 +71,8 @@ func adminAuth(
 			if !validateAdminAPIKey(c, apiKey, settingService, userService) {
 				return
 			}
+			SkipAudit(c)
+			defer recordLegacyAdminKeyRequest(c, auditService)
 			c.Next()
 			return
 		}
@@ -139,6 +145,15 @@ func validateAdminAPIKey(
 	settingService *service.SettingService,
 	userService *service.UserService,
 ) bool {
+	if settingService == nil || userService == nil {
+		AbortWithError(c, 500, "INTERNAL_ERROR", "Internal server error")
+		return false
+	}
+	if !settingService.IsAdminAPIKeyLegacyEnabled(c.Request.Context()) {
+		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
+		return false
+	}
+
 	storedKey, err := settingService.GetAdminAPIKey(c.Request.Context())
 	if err != nil {
 		AbortWithError(c, 500, "INTERNAL_ERROR", "Internal server error")
@@ -164,7 +179,7 @@ func validateAdminAPIKey(
 	})
 	c.Set(string(ContextKeyUserRole), admin.Role)
 	c.Set(ContextKeyAuthEmail, admin.Email)
-	c.Set("auth_method", "admin_api_key")
+	c.Set("auth_method", service.AuditAuthMethodAdminAPIKeyLegacy)
 	return true
 }
 
@@ -306,6 +321,37 @@ func recordAdminKeyRequest(c *gin.Context, audit *service.AuditLogService, item 
 		if entry.Extra == nil {
 			entry.Extra = map[string]any{}
 		}
+		entry.Extra["denial_reason"] = reason
+	}
+	audit.Record(entry)
+}
+
+// recordLegacyAdminKeyRequest 记录旧全局管理员 API Key 的每次调用审计，供兼容期迁移排查与最近使用时间查询。
+func recordLegacyAdminKeyRequest(c *gin.Context, audit *service.AuditLogService) {
+	if audit == nil {
+		return
+	}
+	entry := &service.AuditLog{
+		CreatedAt:        time.Now().UTC(),
+		AuthMethod:       service.AuditAuthMethodAdminAPIKeyLegacy,
+		CredentialMasked: MaskedRequestCredential(c),
+		Action:           "admin.api_key.request",
+		Method:           c.Request.Method,
+		Path:             c.Request.URL.Path,
+		StatusCode:       c.Writer.Status(),
+		ClientIP:         SecurityClientIP(c),
+		UserAgent:        c.Request.UserAgent(),
+		Extra:            map[string]any{"legacy": true},
+	}
+	if subject, ok := GetAuthSubjectFromContext(c); ok && subject.UserID > 0 {
+		uid := subject.UserID
+		entry.ActorUserID = &uid
+	}
+	if role, ok := GetUserRoleFromContext(c); ok {
+		entry.ActorRole = role
+	}
+	entry.ActorEmail = c.GetString(ContextKeyAuthEmail)
+	if reason := c.GetString("admin_key_denial_reason"); reason != "" {
 		entry.Extra["denial_reason"] = reason
 	}
 	audit.Record(entry)
