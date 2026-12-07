@@ -165,6 +165,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		TurnstileSiteKey:                        settings.TurnstileSiteKey,
 		TurnstileSecretKeyConfigured:            settings.TurnstileSecretKeyConfigured,
 		APIKeyACLTrustForwardedIP:               settings.APIKeyACLTrustForwardedIP,
+		ForwardedClientIPHeaders:                nonNilStringSlice(settings.ForwardedClientIPHeaders),
 		LinuxDoConnectEnabled:                   settings.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                  settings.LinuxDoConnectClientID,
 		LinuxDoConnectClientSecretConfigured:    settings.LinuxDoConnectClientSecretConfigured,
@@ -467,7 +468,8 @@ type UpdateSettingsRequest struct {
 	TurnstileSecretKey string `json:"turnstile_secret_key"`
 
 	// API Key IP 访问控制设置
-	APIKeyACLTrustForwardedIP *bool `json:"api_key_acl_trust_forwarded_ip"`
+	APIKeyACLTrustForwardedIP *bool     `json:"api_key_acl_trust_forwarded_ip"`
+	ForwardedClientIPHeaders  *[]string `json:"forwarded_client_ip_headers"`
 
 	// LinuxDo Connect OAuth 登录
 	LinuxDoConnectEnabled      bool   `json:"linuxdo_connect_enabled"`
@@ -1669,6 +1671,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.APIKeyACLTrustForwardedIP
 		}(),
+		ForwardedClientIPHeaders: func() []string {
+			if req.ForwardedClientIPHeaders != nil {
+				return append([]string(nil), (*req.ForwardedClientIPHeaders)...)
+			}
+			return append([]string(nil), previousSettings.ForwardedClientIPHeaders...)
+		}(),
 		LinuxDoConnectEnabled:                  req.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                 req.LinuxDoConnectClientID,
 		LinuxDoConnectClientSecret:             req.LinuxDoConnectClientSecret,
@@ -2252,6 +2260,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TurnstileSiteKey:                        updatedSettings.TurnstileSiteKey,
 		TurnstileSecretKeyConfigured:            updatedSettings.TurnstileSecretKeyConfigured,
 		APIKeyACLTrustForwardedIP:               updatedSettings.APIKeyACLTrustForwardedIP,
+		ForwardedClientIPHeaders:                nonNilStringSlice(updatedSettings.ForwardedClientIPHeaders),
 		LinuxDoConnectEnabled:                   updatedSettings.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                  updatedSettings.LinuxDoConnectClientID,
 		LinuxDoConnectClientSecretConfigured:    updatedSettings.LinuxDoConnectClientSecretConfigured,
@@ -2588,6 +2597,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.APIKeyACLTrustForwardedIP != after.APIKeyACLTrustForwardedIP {
 		changed = append(changed, "api_key_acl_trust_forwarded_ip")
+	}
+	if !equalStringSlice(before.ForwardedClientIPHeaders, after.ForwardedClientIPHeaders) {
+		changed = append(changed, "forwarded_client_ip_headers")
 	}
 	if before.LinuxDoConnectEnabled != after.LinuxDoConnectEnabled {
 		changed = append(changed, "linuxdo_connect_enabled")
@@ -3179,6 +3191,13 @@ func systemSettingsResponseData(settings dto.SystemSettings, authSourceDefaults 
 	data["force_email_on_third_party_signup"] = authSourceDefaults.ForceEmailOnThirdPartySignup
 
 	return data
+}
+
+func nonNilStringSlice(values []string) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	return append([]string(nil), values...)
 }
 
 func equalStringSlice(a, b []string) bool {

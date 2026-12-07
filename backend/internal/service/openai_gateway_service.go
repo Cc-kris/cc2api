@@ -1283,12 +1283,18 @@ func appendCodexCLIOnlyRejectedRequestFields(fields []zap.Field, c *gin.Context,
 
 	req := c.Request
 	requestModel, requestStream, promptCacheKey := extractOpenAIRequestMetaFromBody(body)
+	clientIP := ""
+	if binding := SessionBindingFromContext(req.Context()); binding != nil && strings.TrimSpace(binding.IP) != "" {
+		clientIP = binding.IP
+	} else {
+		clientIP = ip.GetSecurityClientIP(c, false)
+	}
 	fields = append(fields,
 		zap.String("request_method", strings.TrimSpace(req.Method)),
 		zap.String("request_path", strings.TrimSpace(req.URL.Path)),
 		zap.String("request_query", strings.TrimSpace(req.URL.RawQuery)),
 		zap.String("request_host", strings.TrimSpace(req.Host)),
-		zap.String("request_client_ip", strings.TrimSpace(ip.GetClientIP(c))),
+		zap.String("request_client_ip", strings.TrimSpace(clientIP)),
 		zap.String("request_remote_addr", strings.TrimSpace(req.RemoteAddr)),
 		zap.String("request_user_agent", strings.TrimSpace(req.Header.Get("User-Agent"))),
 		zap.String("request_content_type", strings.TrimSpace(req.Header.Get("Content-Type"))),

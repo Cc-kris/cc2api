@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -913,7 +912,7 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 	}
 
 	var clientIP string
-	if ip := strings.TrimSpace(ip.GetClientIP(c)); ip != "" {
+	if ip := strings.TrimSpace(middleware2.SecurityClientIP(c)); ip != "" {
 		clientIP = ip
 		entry.ClientIP = &clientIP
 	}
@@ -1110,7 +1109,7 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 	}
 
 	var clientIP string
-	if ip := strings.TrimSpace(ip.GetClientIP(c)); ip != "" {
+	if ip := strings.TrimSpace(middleware2.SecurityClientIP(c)); ip != "" {
 		clientIP = ip
 		entry.ClientIP = &clientIP
 	}
@@ -1237,7 +1236,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 			entry.Platform = apiKey.Group.Platform
 		}
 	}
-	if clientIP := strings.TrimSpace(ip.GetClientIP(c)); clientIP != "" {
+	if clientIP := strings.TrimSpace(middleware2.SecurityClientIP(c)); clientIP != "" {
 		entry.ClientIP = &clientIP
 	}
 	enqueueOpsErrorLog(ops, entry)
