@@ -894,6 +894,7 @@ func ProvideAnnouncementService(
 var ProviderSet = wire.NewSet(
 	// Core services
 	ProvideAuthService,
+	NewPasskeyService,
 	NewUserService,
 	ProvideAPIKeyService,
 	ProvideAPIKeyAuthCacheInvalidator,

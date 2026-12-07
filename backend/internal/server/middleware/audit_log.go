@@ -132,6 +132,7 @@ var auditSensitiveReads = map[string]string{
 var auditActionOverrides = map[string]string{
 	"POST /api/v1/auth/login":                              service.AuditActionLogin,
 	"POST /api/v1/auth/login/2fa":                          service.AuditActionLogin2FA,
+	"POST /api/v1/auth/passkey/login/finish":               service.AuditActionLogin,
 	"POST /api/v1/auth/register":                           service.AuditActionRegister,
 	"POST /api/v1/auth/refresh":                            service.AuditActionTokenRefresh,
 	"POST /api/v1/user/totp/step-up":                       service.AuditActionStepUpVerify,
@@ -153,6 +154,9 @@ var auditActionOverrides = map[string]string{
 // 含 PAT/SSO/OAuth/S3/搜索 API Key 的配置与测试接口）。
 // 这类 body 的凭证内嵌在普通字符串值里，键级脱敏无法覆盖，整体不入库。
 var auditBodyOmittedRoutes = map[string]struct{}{
+	// V08 Passkey 凭证载荷
+	"POST /api/v1/auth/passkey/login/finish":               {},
+	"POST /api/v1/user/passkeys/register/finish":           {},
 	// V06/V07 新增
 	"POST /api/v1/admin/openai/create-from-codex-pat": {},
 	"POST /api/v1/admin/accounts/import/codex-session": {},
