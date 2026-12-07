@@ -12,6 +12,7 @@ vi.mock('@vueuse/core', () => ({ useMediaQuery: () => ref(viewport.desktop) }))
 const mockListSystemLogs = vi.fn()
 const mockCleanupSystemLogs = vi.fn()
 const mockGetSystemLogSinkHealth = vi.fn()
+const mockGetAuthCacheInvalidationHealth = vi.fn()
 const mockGetRuntimeLogConfig = vi.fn()
 const mockUpdateRuntimeLogConfig = vi.fn()
 const mockShowError = vi.fn()
@@ -21,6 +22,7 @@ vi.mock('@/api/admin/ops', () => ({
     listSystemLogs: (...args: any[]) => mockListSystemLogs(...args),
     cleanupSystemLogs: (...args: any[]) => mockCleanupSystemLogs(...args),
     getSystemLogSinkHealth: (...args: any[]) => mockGetSystemLogSinkHealth(...args),
+    getAuthCacheInvalidationHealth: (...args: any[]) => mockGetAuthCacheInvalidationHealth(...args),
     getRuntimeLogConfig: (...args: any[]) => mockGetRuntimeLogConfig(...args),
     updateRuntimeLogConfig: (...args: any[]) => mockUpdateRuntimeLogConfig(...args),
   },
@@ -182,5 +184,64 @@ describe('OpsSystemLogTable host & api_key_id filters', () => {
     await flushPromises()
 
     expect(mockShowError).toHaveBeenCalledWith('admin.ops.systemLogs.cleanupFilterRequired')
+  })
+
+  it('loads and displays auth cache invalidation health summary and locale keys', async () => {
+    mockGetAuthCacheInvalidationHealth.mockResolvedValue({
+      outbox: {
+        running: true,
+        processed: 42,
+        failures: 1,
+        pending: 3,
+        oldest_lag: 5000000000,
+        last_error: 'redis timeout',
+        healthy_sla: 35000000000,
+        recovery_sla: 360000000000,
+        max_attempts: 2,
+      },
+      subscriber: {
+        connected: true,
+        failures: 0,
+      },
+      lookup: {
+        total: 100,
+        rejected: 4,
+        in_flight: 2,
+        capacity: 64,
+      },
+      invalid_abuse: {
+        enabled: true,
+        tracked: 12,
+        capacity: 16384,
+        recorded: 55,
+        blocks: 2,
+        rejected: 9,
+        expired: 3,
+        overflowed: 0,
+        global_blocked: 0,
+      },
+    })
+
+    const wrapper = mount(OpsSystemLogTable, {
+      global: {
+        stubs: {
+          Select: SelectStub,
+          Pagination: PaginationStub,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(mockGetAuthCacheInvalidationHealth).toHaveBeenCalledTimes(1)
+    const strip = wrapper.find('[data-testid="auth-cache-invalidation-health"]')
+    expect(strip.exists()).toBe(true)
+    expect(strip.text()).toContain('admin.ops.systemLogs.authCacheSubscriberConnected')
+    expect(strip.text()).toContain('3')
+    expect(strip.text()).toContain('2/64')
+    expect(strip.text()).toContain('12/16384')
+    expect(strip.text()).toContain('9')
+
+    expect(zhLocale.admin.ops.systemLogs.authCacheHealthTitle).toBeTruthy()
+    expect(enLocale.admin.ops.systemLogs.authCacheHealthTitle).toBeTruthy()
   })
 })

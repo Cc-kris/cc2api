@@ -260,10 +260,7 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 
 // pendingV08Routes 为 V08 后续任务卡新增、已按 tech-design §3.13 提前保留在目录中的路由。
 // 当对应任务卡将路由注册到 admin.go 后，此处可自动兼容或移除。
-var pendingV08Routes = map[string]struct{}{
-	// V08-T50 (R24) 新增，归属 ops.read（V08-AC49）
-	"GET /api/v1/admin/ops/auth-cache-invalidation/health": {},
-}
+var pendingV08Routes = map[string]struct{}{}
 
 func buildAllAdminRoutesForCoverage() map[string]struct{} {
 	gin.SetMode(gin.TestMode)

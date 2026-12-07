@@ -40,9 +40,11 @@ type OpsService struct {
 	gatewayService            *GatewayService
 	openAIGatewayService      *OpenAIGatewayService
 	geminiCompatService       *GeminiMessagesCompatService
-	antigravityGatewayService *AntigravityGatewayService
-	systemLogSink             *OpsSystemLogSink
-	secretEncryptor           SecretEncryptor
+	antigravityGatewayService   *AntigravityGatewayService
+	systemLogSink               *OpsSystemLogSink
+	authCacheInvalidationWorker *AuthCacheInvalidationWorker
+	apiKeyService               *APIKeyService
+	secretEncryptor             SecretEncryptor
 	aiAnalysisHTTPClient      *http.Client
 
 	aiWorkerStartOnce      sync.Once
@@ -57,6 +59,41 @@ type OpsService struct {
 	// cleanupReloader 由 wire 在 OpsCleanupService 构造完成后通过 SetCleanupReloader 注入。
 	// 解耦避免 OpsService -> OpsCleanupService 的硬依赖（cleanup 也读 settings，会循环）。
 	cleanupReloader CleanupReloader
+}
+
+// OpsAuthCacheInvalidationHealth aggregates outbox, subscriber, DB lookup concurrency,
+// and invalid-auth rate limiter health for the Ops dashboard.
+type OpsAuthCacheInvalidationHealth struct {
+	Outbox       AuthCacheInvalidationHealth           `json:"outbox"`
+	Subscriber   AuthCacheInvalidationSubscriberHealth `json:"subscriber"`
+	Lookup       APIKeyAuthLookupMetrics               `json:"lookup"`
+	InvalidAbuse InvalidAuthAbuseHealth                `json:"invalid_abuse"`
+}
+
+// GetAuthCacheInvalidationHealth returns a read-only health summary of API key auth caching and abuse protection.
+func (s *OpsService) GetAuthCacheInvalidationHealth(ctx context.Context) OpsAuthCacheInvalidationHealth {
+	if s == nil {
+		return OpsAuthCacheInvalidationHealth{}
+	}
+	health := OpsAuthCacheInvalidationHealth{}
+	if s.authCacheInvalidationWorker != nil {
+		health.Outbox = s.authCacheInvalidationWorker.Health(ctx)
+	}
+	if s.apiKeyService != nil {
+		health.Subscriber = s.apiKeyService.AuthCacheInvalidationSubscriberHealth()
+		health.Lookup = s.apiKeyService.AuthLookupMetrics()
+		health.InvalidAbuse = s.apiKeyService.InvalidAuthAbuseHealth()
+	}
+	return health
+}
+
+// SetAuthCacheInvalidationHealthDeps binds outbox worker and APIKeyService for health reporting.
+func (s *OpsService) SetAuthCacheInvalidationHealthDeps(worker *AuthCacheInvalidationWorker, apiKeyService *APIKeyService) {
+	if s == nil {
+		return
+	}
+	s.authCacheInvalidationWorker = worker
+	s.apiKeyService = apiKeyService
 }
 
 // CleanupReloader 由 OpsCleanupService 实现。
