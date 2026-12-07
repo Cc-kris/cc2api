@@ -13,7 +13,7 @@ func TestContentModerationEngineProfilesPreserveLegacyAndModelFilter(t *testing.
 	settingRepo := &contentModerationTestSettingRepo{values: map[string]string{
 		SettingKeyContentModerationConfig: `{"enabled":true,"mode":"pre_block","base_url":"http://moderation.invalid","model":"omni-moderation-latest","api_key":"sk-legacy-1234","model_filter":{"type":"include","models":["gpt-5.4"]}}`,
 	}}
-	svc := NewContentModerationService(settingRepo, nil, nil, nil, nil, nil, nil)
+	svc := NewContentModerationService(settingRepo, nil, nil, nil, nil, nil, nil, nil)
 
 	view, err := svc.GetConfig(context.Background())
 	require.NoError(t, err)
@@ -49,7 +49,7 @@ func TestContentModerationEngineProfilesPreserveLegacyAndModelFilter(t *testing.
 }
 
 func TestContentModerationRejectsTypeSafeAndUnknownEngine(t *testing.T) {
-	svc := NewContentModerationService(&contentModerationTestSettingRepo{values: map[string]string{}}, nil, nil, nil, nil, nil, nil)
+	svc := NewContentModerationService(&contentModerationTestSettingRepo{values: map[string]string{}}, nil, nil, nil, nil, nil, nil, nil)
 
 	for _, invalid := range []string{"typesafe", "custom_engine"} {
 		eng := invalid
@@ -74,7 +74,7 @@ func TestContentModerationRejectsTypeSafeAndUnknownEngine(t *testing.T) {
 	// Stored config with unsupported engine is also rejected.
 	badSvc := NewContentModerationService(&contentModerationTestSettingRepo{values: map[string]string{
 		SettingKeyContentModerationConfig: `{"engine":"typesafe"}`,
-	}}, nil, nil, nil, nil, nil, nil)
+	}}, nil, nil, nil, nil, nil, nil, nil)
 	_, err := badSvc.GetConfig(context.Background())
 	require.Error(t, err)
 }
@@ -103,7 +103,7 @@ func TestContentModerationOpenAIEngineMetaRecordedOnSuccessAndError(t *testing.T
 				SettingKeyRiskControlEnabled:      "true",
 				SettingKeyContentModerationConfig: string(rawCfg),
 			}},
-			repo, &contentModerationTestHashCache{}, nil, nil, nil, nil, client,
+			repo, &contentModerationTestHashCache{}, nil, nil, nil, nil, nil, client,
 		)
 		decision, err := svc.Check(context.Background(), ContentModerationCheckInput{
 			RequestID: "req-ok",
@@ -138,7 +138,7 @@ func TestContentModerationOpenAIEngineMetaRecordedOnSuccessAndError(t *testing.T
 				SettingKeyRiskControlEnabled:      "true",
 				SettingKeyContentModerationConfig: string(rawCfg),
 			}},
-			repo, &contentModerationTestHashCache{}, nil, nil, nil, nil, client,
+			repo, &contentModerationTestHashCache{}, nil, nil, nil, nil, nil, client,
 		)
 		decision, err := svc.Check(context.Background(), ContentModerationCheckInput{
 			RequestID: "req-err",
@@ -162,7 +162,7 @@ func TestContentModerationTestAPIKeys_ThresholdsOverrideAndEngineMeta(t *testing
 	settingRepo := &contentModerationTestSettingRepo{values: map[string]string{
 		SettingKeyContentModerationConfig: `{"enabled":true,"mode":"pre_block","base_url":"http://moderation.invalid","api_keys":["sk-test-1"]}`,
 	}}
-	svc := NewContentModerationServiceWithHTTPClient(settingRepo, nil, nil, nil, nil, nil, nil, client)
+	svc := NewContentModerationServiceWithHTTPClient(settingRepo, nil, nil, nil, nil, nil, nil, nil, client)
 
 	override := map[string]float64{"sexual": 0.30}
 	res, err := svc.TestAPIKeys(context.Background(), TestContentModerationAPIKeysInput{

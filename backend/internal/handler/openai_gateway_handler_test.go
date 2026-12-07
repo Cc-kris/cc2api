@@ -1027,6 +1027,7 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		nil,
 		nil,
 		nil,
+		nil,
 		moderationClient,
 	)
 	decision, err := moderationSvc.Check(context.Background(), service.ContentModerationCheckInput{

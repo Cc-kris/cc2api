@@ -196,6 +196,9 @@ func (r *contentModerationRepository) CountFlaggedByUserSince(ctx context.Contex
 	if userID <= 0 {
 		return 0, nil
 	}
+	// 'cyber_log_only' matches service.ContentModerationModeCyberLogOnly and
+	// 'risk_control_log_only' matches service.ContentModerationModeRiskControlLogOnly;
+	// these events remain evidence but never become penalties after allowlist removal.
 	var count int
 	err := r.db.QueryRowContext(ctx, `
 WITH last_auto_ban AS (
@@ -207,6 +210,8 @@ SELECT COUNT(*)
 FROM content_moderation_logs
 WHERE user_id = $1
   AND flagged = TRUE
+  AND mode <> 'cyber_log_only'
+  AND mode <> 'risk_control_log_only'
   AND created_at >= $2
   AND created_at > COALESCE((SELECT at FROM last_auto_ban), '-infinity'::timestamptz)
 `, userID, since).Scan(&count)

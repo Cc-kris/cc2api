@@ -72,7 +72,7 @@ func TestGrokWebSearchAndXSearchContentModerationAndPlatformGate(t *testing.T) {
 		service.SettingKeyContentModerationConfig: string(rawModCfg),
 	}}
 	moderationSvc := service.NewContentModerationServiceWithHTTPClient(
-		settingRepo, modRepo, nil, nil, nil, nil, nil, moderationClient,
+		settingRepo, modRepo, nil, nil, nil, nil, nil, nil, moderationClient,
 	)
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}

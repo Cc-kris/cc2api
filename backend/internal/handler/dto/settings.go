@@ -288,8 +288,9 @@ type SystemSettings struct {
 	SalesPricingShadowStartedAt       *time.Time                        `json:"sales_pricing_shadow_started_at"`
 	SalesPricingV2EnabledAt           *time.Time                        `json:"sales_pricing_v2_enabled_at"`
 
-	// 风控中心功能开关
-	RiskControlEnabled bool `json:"risk_control_enabled"`
+	// 风控中心功能开关与用户白名单
+	RiskControlEnabled       bool   `json:"risk_control_enabled"`
+	CyberPolicyUserAllowlist string `json:"cyber_policy_user_allowlist"`
 
 	// Affiliate (邀请返利) feature switch
 	AffiliateEnabled bool `json:"affiliate_enabled"`

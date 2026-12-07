@@ -591,6 +591,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   // Payment configuration
   payment_enabled: boolean;
   risk_control_enabled: boolean;
+  cyber_policy_user_allowlist: string;
   payment_min_amount: number;
   payment_max_amount: number;
   payment_daily_limit: number;
@@ -866,6 +867,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   // Payment configuration
   payment_enabled?: boolean;
   risk_control_enabled?: boolean;
+  cyber_policy_user_allowlist?: string;
   payment_min_amount?: number;
   payment_max_amount?: number;
   payment_daily_limit?: number;
