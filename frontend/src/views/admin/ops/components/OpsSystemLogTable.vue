@@ -237,8 +237,10 @@ const fetchHealth = async () => {
       // 忽略健康数据读取失败，不影响主流程。
     }),
     typeof opsAPI.getAuthCacheInvalidationHealth === 'function'
-      ? opsAPI.getAuthCacheInvalidationHealth().then((res) => {
-          authCacheHealth.value = res
+      ? Promise.resolve(opsAPI.getAuthCacheInvalidationHealth()).then((res) => {
+          if (res) {
+            authCacheHealth.value = res
+          }
         }).catch(() => {
           // 忽略鉴权缓存健康数据读取失败，不影响主流程。
         })
