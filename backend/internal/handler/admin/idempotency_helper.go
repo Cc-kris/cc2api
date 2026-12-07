@@ -60,10 +60,15 @@ func executeAdminIdempotent(
 // so cross-key or post-policy-change replays cannot hit another key's cached response.
 // It falls back to "admin:0" when no auth subject is set on the request.
 func adminActorScope(c *gin.Context) string {
-	if principal := adminaccess.FromContext(c.Request.Context()); principal != nil {
-		policy, _ := json.Marshal(principal.Policy)
-		digest := sha256.Sum256(policy)
-		return "admin-key:" + principal.KeyID + ":" + hex.EncodeToString(digest[:])
+	if c == nil {
+		return "admin:0"
+	}
+	if c.Request != nil {
+		if principal := adminaccess.FromContext(c.Request.Context()); principal != nil {
+			policy, _ := json.Marshal(principal.Policy)
+			digest := sha256.Sum256(policy)
+			return "admin-key:" + principal.KeyID + ":" + hex.EncodeToString(digest[:])
+		}
 	}
 	if subject, ok := middleware2.GetAuthSubjectFromContext(c); ok {
 		return "admin:" + strconv.FormatInt(subject.UserID, 10)
