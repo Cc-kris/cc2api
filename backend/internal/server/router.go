@@ -50,6 +50,9 @@ func SetupRouter(
 
 	// 应用中间件
 	r.Use(middleware2.RequestLogger())
+	// 将客户端 IP + UA 注入 request context，供会话绑定、审计日志与安全中间件统一读取。
+	// IP 取值与 API Key IP 限制共用转发 IP 开关与自定义请求头设置。
+	r.Use(middleware2.SessionBindingContext(cfg))
 	r.Use(middleware2.Logger())
 	r.Use(middleware2.CORS(cfg.CORS))
 	r.Use(middleware2.SecurityHeaders(cfg.Security.CSP, func() []string {
