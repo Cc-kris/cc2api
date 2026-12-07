@@ -30,7 +30,7 @@ func TestOpsSQLAC102RecoveredChat429BindsPrimaryAttribution(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	const insertArgs = 37
+	const insertArgs = 38
 	captured := make([]driver.Value, insertArgs)
 	matchers := make([]driver.Value, insertArgs)
 	for i := range matchers {
