@@ -11,13 +11,35 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+type dingTalkTestSettingRepo struct{}
+
+func (dingTalkTestSettingRepo) Get(context.Context, string) (*service.Setting, error) {
+	return nil, service.ErrSettingNotFound
+}
+func (dingTalkTestSettingRepo) GetValue(context.Context, string) (string, error) {
+	return "", service.ErrSettingNotFound
+}
+func (dingTalkTestSettingRepo) Set(context.Context, string, string) error { return nil }
+func (dingTalkTestSettingRepo) GetMultiple(context.Context, []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+func (dingTalkTestSettingRepo) SetMultiple(context.Context, map[string]string) error { return nil }
+func (dingTalkTestSettingRepo) GetAll(context.Context) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+func (dingTalkTestSettingRepo) Delete(context.Context, string) error { return nil }
+
 func TestDingTalkOAuthStart_Disabled(t *testing.T) {
-	h := &AuthHandler{cfg: &config.Config{DingTalk: config.DingTalkConnectConfig{Enabled: false}}}
+	cfg := &config.Config{DingTalk: config.DingTalkConnectConfig{Enabled: false}}
+	settings := service.NewSettingService(dingTalkTestSettingRepo{}, cfg)
+	authSvc := service.NewAuthService(nil, nil, nil, nil, cfg, settings, nil, nil, nil, nil, nil, nil, nil)
+	h := &AuthHandler{authService: authSvc, settingSvc: settings, cfg: cfg}
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/dingtalk/start", nil)
