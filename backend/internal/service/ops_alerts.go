@@ -92,7 +92,7 @@ func (s *OpsService) ensureAlertRuleEditable(ctx context.Context, ruleID int64) 
 
 func isLegacyAlertMetricType(metricType string) bool {
 	switch strings.TrimSpace(metricType) {
-	case "", "success_rate", "error_rate", "upstream_error_rate", "p95_latency_ms", "p99_latency_ms", "cpu_usage_percent", "memory_usage_percent", "concurrency_queue_depth", "group_available_accounts", "group_available_ratio", "group_rate_limit_ratio", "account_rate_limited_count", "account_error_count", "account_error_ratio", "overload_account_count":
+	case "", "success_rate", "error_rate", "upstream_error_rate", "p95_latency_ms", "p99_latency_ms", "cpu_usage_percent", "memory_usage_percent", "concurrency_queue_depth", "group_available_accounts", "group_available_ratio", "group_rate_limit_ratio", "account_rate_limited_count", "account_error_count", "account_error_ratio", "account_temp_unscheduled_count", "overload_account_count":
 		return true
 	default:
 		return false
