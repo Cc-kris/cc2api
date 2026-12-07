@@ -145,8 +145,14 @@ var auditActionOverrides = map[string]string{
 	"DELETE /api/v1/admin/settings/admin-api-key":          "admin.admin_api_key.delete",
 	"POST /api/v1/admin/finance/backfill/run":              "admin.finance.backfill.run",
 	"POST /api/v1/admin/finance/initialization/apply":      "admin.finance.initialization.apply",
-	"POST /api/v1/admin/finance/settlements/:id/reallocate": "admin.finance.settlement.reallocate",
-	"POST /api/v1/admin/ops/system-logs/cleanup":           "admin.ops.system_logs.cleanup",
+	"POST /api/v1/admin/finance/settlements/:id/reallocate":  "admin.finance.settlement.reallocate",
+	"POST /api/v1/admin/ops/system-logs/cleanup":            "admin.ops.system_logs.cleanup",
+	"PUT /api/v1/admin/prompt-audit/config":                 "admin.prompt_audit.config.update",
+	"POST /api/v1/admin/prompt-audit/endpoints/probe":       "admin.prompt_audit.endpoint.probe",
+	"DELETE /api/v1/admin/prompt-audit/events/:id":          "admin.prompt_audit.event.delete",
+	"POST /api/v1/admin/prompt-audit/events/batch-delete":   "admin.prompt_audit.events.batch_delete",
+	"POST /api/v1/admin/prompt-audit/events/delete-preview": "admin.prompt_audit.events.delete_preview",
+	"POST /api/v1/admin/prompt-audit/events/delete-by-filter": "admin.prompt_audit.events.filter_delete",
 }
 
 // auditBodyOmittedRoutes 请求体几乎整体由凭证构成的路由（如整块粘贴 auth JSON 的导入接口、
@@ -168,6 +174,13 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	"PUT /api/v1/admin/ops/ai-analysis/config":        {},
 	"PUT /api/v1/admin/ops/email-notification/config": {},
 	"POST /api/v1/admin/upstream-wallets/:id/accounts": {},
+	// 提示词审计（含节点 API Key、确认令牌与筛选载荷）
+	"PUT /api/v1/admin/prompt-audit/config":                   {},
+	"POST /api/v1/admin/prompt-audit/endpoints/probe":         {},
+	"DELETE /api/v1/admin/prompt-audit/events/:id":            {},
+	"POST /api/v1/admin/prompt-audit/events/batch-delete":     {},
+	"POST /api/v1/admin/prompt-audit/events/delete-preview":   {},
+	"POST /api/v1/admin/prompt-audit/events/delete-by-filter": {},
 }
 
 // NewAuditLogMiddleware 创建审计中间件。

@@ -36,6 +36,13 @@ func TestAuditLogCCAI_BodyOmittedRoutes(t *testing.T) {
 		{http.MethodPut, "/api/v1/admin/ops/ai-analysis/config", "/api/v1/admin/ops/ai-analysis/config", `{"api_key":"ops-ai-secret-11"}`},
 		{http.MethodPut, "/api/v1/admin/ops/email-notification/config", "/api/v1/admin/ops/email-notification/config", `{"smtp_password":"smtp-secret-12"}`},
 		{http.MethodPost, "/api/v1/admin/upstream-wallets/:id/accounts", "/api/v1/admin/upstream-wallets/15/accounts", `{"credential":"wallet-cred-secret-13"}`},
+		// 提示词审计（V08-T28）
+		{http.MethodPut, "/api/v1/admin/prompt-audit/config", "/api/v1/admin/prompt-audit/config", `{"endpoints":[{"token":"prompt-audit-secret-14"}]}`},
+		{http.MethodPost, "/api/v1/admin/prompt-audit/endpoints/probe", "/api/v1/admin/prompt-audit/endpoints/probe", `{"endpoint":{"token":"prompt-audit-secret-15"}}`},
+		{http.MethodDelete, "/api/v1/admin/prompt-audit/events/:id", "/api/v1/admin/prompt-audit/events/101", `{}`},
+		{http.MethodPost, "/api/v1/admin/prompt-audit/events/batch-delete", "/api/v1/admin/prompt-audit/events/batch-delete", `{"ids":[1,2]}`},
+		{http.MethodPost, "/api/v1/admin/prompt-audit/events/delete-preview", "/api/v1/admin/prompt-audit/events/delete-preview", `{"keyword":"secret"}`},
+		{http.MethodPost, "/api/v1/admin/prompt-audit/events/delete-by-filter", "/api/v1/admin/prompt-audit/events/delete-by-filter", `{"confirmation_token":"confirm-secret-16","confirm":true}`},
 	}
 
 	// 确保测试表与 auditBodyOmittedRoutes 一一对应，防止漏测或漂移。
@@ -202,14 +209,25 @@ func TestAuditLogCCAI_OrdinaryGetAndGatewayErrorNotAudited(t *testing.T) {
 	}
 }
 
-// TestAuditLogCCAI_NoNonExistentMainRoutes 确认 main 中不存在的上游路由未混入动作表。
+// TestAuditLogCCAI_NoNonExistentMainRoutes 确认 main 中不存在的上游路由未混入动作表，且提示词审计路由已登记。
 func TestAuditLogCCAI_NoNonExistentMainRoutes(t *testing.T) {
 	if _, ok := auditSensitiveReads["GET /api/v1/admin/data-management/s3/config"]; ok {
 		t.Fatal("unexpected non-existent route GET /api/v1/admin/data-management/s3/config in auditSensitiveReads")
 	}
-	for k := range auditBodyOmittedRoutes {
-		if strings.Contains(k, "prompt-audit") {
-			t.Fatalf("prompt-audit route %q should not be added until V08-T28", k)
+	expectedPromptAudit := map[string]string{
+		"PUT /api/v1/admin/prompt-audit/config":                   "admin.prompt_audit.config.update",
+		"POST /api/v1/admin/prompt-audit/endpoints/probe":         "admin.prompt_audit.endpoint.probe",
+		"DELETE /api/v1/admin/prompt-audit/events/:id":            "admin.prompt_audit.event.delete",
+		"POST /api/v1/admin/prompt-audit/events/batch-delete":     "admin.prompt_audit.events.batch_delete",
+		"POST /api/v1/admin/prompt-audit/events/delete-preview":   "admin.prompt_audit.events.delete_preview",
+		"POST /api/v1/admin/prompt-audit/events/delete-by-filter": "admin.prompt_audit.events.filter_delete",
+	}
+	for route, action := range expectedPromptAudit {
+		if got := auditActionOverrides[route]; got != action {
+			t.Fatalf("auditActionOverrides[%q] = %q, want %q", route, got, action)
+		}
+		if _, ok := auditBodyOmittedRoutes[route]; !ok {
+			t.Fatalf("expected %q in auditBodyOmittedRoutes", route)
 		}
 	}
 }

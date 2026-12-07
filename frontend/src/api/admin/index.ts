@@ -32,6 +32,7 @@ import channelMonitorTemplateAPI from './channelMonitorTemplate'
 import adminPaymentAPI from './payment'
 import affiliatesAPI from './affiliates'
 import riskControlAPI from './riskControl'
+import promptAuditAPI from './promptAudit'
 import financeAPI from './finance'
 import auditAPI from './audit'
 
@@ -68,6 +69,7 @@ export const adminAPI = {
   payment: adminPaymentAPI,
   affiliates: affiliatesAPI,
   riskControl: riskControlAPI,
+  promptAudit: promptAuditAPI,
   finance: financeAPI,
   audit: auditAPI
 }
@@ -102,6 +104,7 @@ export {
   adminPaymentAPI,
   affiliatesAPI,
   riskControlAPI,
+  promptAuditAPI,
   financeAPI,
   auditAPI
 }
