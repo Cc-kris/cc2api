@@ -442,7 +442,7 @@
 
           <template #cell-role="{ value }">
             <span :class="['badge', value === 'admin' ? 'badge-purple' : 'badge-gray']">
-              {{ te('admin.users.roles.' + value) ? t('admin.users.roles.' + value) : value }}
+              {{ hasI18nKey(te, 'admin.users.roles.' + value) ? t('admin.users.roles.' + value) : value }}
             </span>
           </template>
 
@@ -977,6 +977,7 @@ import UserAllowedGroupsModal from '@/components/admin/user/UserAllowedGroupsMod
 import UserBalanceModal from '@/components/admin/user/UserBalanceModal.vue'
 import UserBalanceHistoryModal from '@/components/admin/user/UserBalanceHistoryModal.vue'
 import GroupReplaceModal from '@/components/admin/user/GroupReplaceModal.vue'
+import { hasI18nKey } from '@/utils/apiError'
 
 type BalanceFilterType = 'none' | 'gt' | 'gte' | 'lt' | 'lte' | 'between' | 'eq'
 

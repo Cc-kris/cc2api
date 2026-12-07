@@ -243,6 +243,7 @@ import PendingOAuthCreateAccountForm, {
   type PendingOAuthCreateAccountPayload
 } from '@/components/auth/PendingOAuthCreateAccountForm.vue'
 import { apiClient } from '@/api/client'
+import { hasI18nKey } from '@/utils/apiError'
 import { useAuthStore, useAppStore } from '@/stores'
 import {
   exchangePendingOAuthCompletion,
@@ -779,7 +780,7 @@ onMounted(async () => {
 
     if (error) {
       const i18nKey = `auth.dingtalk.error.${error}`
-      errorMessage.value = (te(i18nKey) || te(i18nKey, 'en')) ? t(i18nKey) : (errorDesc || error)
+      errorMessage.value = hasI18nKey(te, i18nKey) ? t(i18nKey) : (errorDesc || error)
       isProcessing.value = false
       return
     }

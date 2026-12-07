@@ -1,5 +1,6 @@
 import { useI18n } from 'vue-i18n'
 import type { AdminAccessPermission } from '@/api/admin/settings'
+import { hasI18nKey } from '@/utils/apiError'
 
 /**
  * Encode a backend permission ID into an i18n lookup key using ES2020-compatible
@@ -14,7 +15,7 @@ export function useAdminAccessKeyPermissions() {
   const { t, te } = useI18n()
 
   function hasKey(key: string): boolean {
-    return typeof te === 'function' && te(key)
+    return hasI18nKey(te, key)
   }
 
   function permissionLabel(permission: AdminAccessPermission): string {

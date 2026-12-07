@@ -127,6 +127,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import { useAdminAccessKeyPermissions } from '@/composables/useAdminAccessKeyPermissions'
 import { isStepUpCancelled, useStepUp } from '@/composables/useStepUp'
+import { hasI18nKey } from '@/utils/apiError'
 
 withDefaults(
   defineProps<{
@@ -146,7 +147,7 @@ const { permissionLabel, permissionCategory } = useAdminAccessKeyPermissions()
 
 function platformLabel(value: string, fallback: string): string {
   const key = `admin.groups.platforms.${value}`
-  return te(key) ? t(key) : fallback
+  return hasI18nKey(te, key) ? t(key) : fallback
 }
 const stepUp = useStepUp()
 const items = ref<AdminAccessKey[]>([])
