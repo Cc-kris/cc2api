@@ -374,3 +374,60 @@ func TestAuditLogMiddleware_ContextOverridesAndSkip(t *testing.T) {
 		t.Fatalf("Action = %q, want auth.login.custom", logs[0].Action)
 	}
 }
+
+func TestAuditLogMiddleware_SetAuditExtraAllowlistAndTruncation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc, repo := newTestAuditService()
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(string(ContextKeyUser), AuthSubject{UserID: 77})
+		c.Set(string(ContextKeyUserRole), service.RoleAdmin)
+		c.Next()
+	})
+	r.Use(gin.HandlerFunc(NewAuditLogMiddleware(svc)))
+	r.PUT("/api/v1/admin/groups/:id", func(c *gin.Context) {
+		SetAuditExtra(nil, map[string]any{"result": "ignored"})
+		SetAuditExtra(c, map[string]any{
+			"result":                   "initial",
+			"config_version":           int64(9),
+			"blocking_latest_turn_only": true,
+			"token":                    "audit-canary-secret",
+			"raw_prompt":               "audit-canary-prompt",
+			"nested":                   map[string]any{"unsafe": true},
+		})
+		SetAuditExtra(c, map[string]any{
+			"result":     "failed",
+			"error_code": "  " + strings.Repeat("a", 160) + "  ",
+		})
+		c.JSON(http.StatusConflict, gin.H{"ok": false})
+	})
+
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/groups/9", strings.NewReader(`{"name":"g"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(httptest.NewRecorder(), req)
+	svc.Stop()
+
+	logs := repo.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 audit log, got %d", len(logs))
+	}
+	extra := logs[0].Extra
+	if extra["result"] != "failed" {
+		t.Fatalf("Extra[result] = %#v, want failed", extra["result"])
+	}
+	if extra["config_version"] != int64(9) {
+		t.Fatalf("Extra[config_version] = %#v, want 9", extra["config_version"])
+	}
+	if extra["blocking_latest_turn_only"] != true {
+		t.Fatalf("Extra[blocking_latest_turn_only] = %#v, want true", extra["blocking_latest_turn_only"])
+	}
+	if code, _ := extra["error_code"].(string); len([]rune(code)) != 128 {
+		t.Fatalf("Extra[error_code] rune len = %d, want 128", len([]rune(code)))
+	}
+	for _, forbidden := range []string{"token", "raw_prompt", "nested"} {
+		if _, exists := extra[forbidden]; exists {
+			t.Fatalf("Extra must not accept non-allowlisted or non-scalar key %q", forbidden)
+		}
+	}
+}
