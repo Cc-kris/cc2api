@@ -217,6 +217,7 @@ function mountView(locale: "en" | "zh") {
           ImageUpload: true,
           BackupSettings: true,
           AdminAccessKeysSettings: true,
+          RegistrationEmailBlacklistEditor: true,
           TotpStepUpDialog: true,
         },
       },
