@@ -21,6 +21,9 @@ func TestAuditLogCCAI_BodyOmittedRoutes(t *testing.T) {
 		target   string
 		payload  string
 	}{
+		// V08 Passkey 凭证载荷
+		{http.MethodPost, "/api/v1/auth/passkey/login/finish", "/api/v1/auth/passkey/login/finish", `{"session_token":"tok","credential":{"id":"passkey-login-secret-14"}}`},
+		{http.MethodPost, "/api/v1/user/passkeys/register/finish", "/api/v1/user/passkeys/register/finish", `{"session_token":"tok","credential":{"id":"passkey-register-secret-15"}}`},
 		// V06/V07 新增
 		{http.MethodPost, "/api/v1/admin/openai/create-from-codex-pat", "/api/v1/admin/openai/create-from-codex-pat", `{"pat":"codex-pat-secret-01"}`},
 		{http.MethodPost, "/api/v1/admin/accounts/import/codex-session", "/api/v1/admin/accounts/import/codex-session", `{"auth_json":"{\"access_token\":\"codex-session-secret-02\"}"}`},

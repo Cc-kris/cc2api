@@ -431,3 +431,62 @@ func TestAuditLogMiddleware_SetAuditExtraAllowlistAndTruncation(t *testing.T) {
 		}
 	}
 }
+
+func TestPasskeyLoginAuditUsesCanonicalLoginActionAndOmitsCredentialBody(t *testing.T) {
+	loginRoute := "POST /api/v1/auth/passkey/login/finish"
+	registerRoute := "POST /api/v1/user/passkeys/register/finish"
+	if auditActionOverrides[loginRoute] != service.AuditActionLogin {
+		t.Fatalf("auditActionOverrides[%q] = %q, want %q", loginRoute, auditActionOverrides[loginRoute], service.AuditActionLogin)
+	}
+	if _, ok := auditBodyOmittedRoutes[loginRoute]; !ok {
+		t.Fatalf("%q must be in auditBodyOmittedRoutes", loginRoute)
+	}
+	if _, ok := auditBodyOmittedRoutes[registerRoute]; !ok {
+		t.Fatalf("%q must be in auditBodyOmittedRoutes", registerRoute)
+	}
+
+	gin.SetMode(gin.TestMode)
+	svc, repo := newTestAuditService()
+
+	r := gin.New()
+	r.Use(gin.HandlerFunc(NewAuditLogMiddleware(svc)))
+	r.POST("/api/v1/auth/passkey/login/finish", func(c *gin.Context) {
+		SetAuditActor(c, 88, "passkey-user@example.com")
+		c.Set("auth_method", service.AuditAuthMethodPasskey)
+		c.Status(http.StatusOK)
+	})
+	r.POST("/api/v1/user/passkeys/register/finish", func(c *gin.Context) {
+		SetAuditActor(c, 88, "passkey-user@example.com")
+		c.Status(http.StatusOK)
+	})
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/passkey/login/finish", strings.NewReader(`{"session_token":"tok","credential":{"id":"secret-cred-assertion"}}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(httptest.NewRecorder(), loginReq)
+
+	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/user/passkeys/register/finish", strings.NewReader(`{"session_token":"tok","credential":{"id":"secret-cred-attestation"}}`))
+	regReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(httptest.NewRecorder(), regReq)
+	svc.Stop()
+
+	logs := repo.snapshot()
+	if len(logs) != 2 {
+		t.Fatalf("expected 2 audit logs, got %d", len(logs))
+	}
+	loginLog := logs[0]
+	if loginLog.Action != service.AuditActionLogin {
+		t.Fatalf("login Action = %q, want %q", loginLog.Action, service.AuditActionLogin)
+	}
+	if loginLog.ActorUserID == nil || *loginLog.ActorUserID != 88 || loginLog.ActorEmail != "passkey-user@example.com" {
+		t.Fatalf("unexpected login actor: id=%v email=%q", loginLog.ActorUserID, loginLog.ActorEmail)
+	}
+	if loginLog.AuthMethod != service.AuditAuthMethodPasskey {
+		t.Fatalf("login AuthMethod = %q, want %q", loginLog.AuthMethod, service.AuditAuthMethodPasskey)
+	}
+	if strings.Contains(loginLog.RequestBody, "secret-cred-assertion") {
+		t.Fatalf("login RequestBody leaked credential payload: %s", loginLog.RequestBody)
+	}
+	if strings.Contains(logs[1].RequestBody, "secret-cred-attestation") {
+		t.Fatalf("register RequestBody leaked credential payload: %s", logs[1].RequestBody)
+	}
+}

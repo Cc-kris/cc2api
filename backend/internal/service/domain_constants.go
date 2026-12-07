@@ -194,6 +194,9 @@ const (
 	// TOTP 双因素认证设置
 	SettingKeyTotpEnabled = "totp_enabled" // 是否启用 TOTP 2FA 功能
 
+	// Passkey 登录设置
+	SettingKeyPasskeyEnabled = "passkey_enabled" // 是否启用 Passkey 无密码登录（需先在配置文件启用 WebAuthn）
+
 	// 会话安全设置
 	SettingKeySessionBindingEnabled = "session_binding_enabled" // 会话 IP/UA 绑定（变更即失效），默认关闭
 
