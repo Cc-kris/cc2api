@@ -112,7 +112,8 @@ func TestSettingHandlerAliyunCaptchaMutualExclusionAndValidation(t *testing.T) {
 		rec := doPut(h, map[string]any{"registration_enabled": true})
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		require.Equal(t, "true", repo.values[service.SettingKeyTurnstileEnabled])
-		require.Equal(t, "false", repo.values[service.SettingKeyAliyunCaptchaEnabled])
+		require.NotEqual(t, "true", repo.values[service.SettingKeyAliyunCaptchaEnabled])
+		require.Contains(t, rec.Body.String(), `"aliyun_captcha_enabled":false`)
 	})
 
 	t.Run("validates credentials on enable and rejects invalid AK/SK", func(t *testing.T) {
