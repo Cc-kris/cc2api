@@ -23,6 +23,7 @@ func RegisterAdminRoutes(
 	if auditLog != nil {
 		admin.Use(gin.HandlerFunc(auditLog))
 	}
+	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	{
 		// 仪表盘
 		registerDashboardRoutes(admin, h)
@@ -402,6 +403,7 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 
 func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	groups := admin.Group("/groups")
+	groups.Use(h.Admin.Group.ScopedAdminKeyGroupModels)
 	{
 		groups.GET("", h.Admin.Group.List)
 		groups.GET("/all", h.Admin.Group.GetAll)

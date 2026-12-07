@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"sync"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
@@ -23,6 +25,16 @@ var (
 // dispatch as a single-account read. Provider-specific refresh preflights still
 // apply. Item failures do not discard the other accounts' successful results.
 func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []int64, force bool) (map[int64]*UsageInfo, map[int64]string, error) {
+	if adminaccess.RestrictedFromContext(ctx) != nil {
+		if len(accountIDs) > MaxAccountUsageBatchIDs {
+			return nil, nil, fmt.Errorf("账户数量超过限制")
+		}
+		for _, id := range accountIDs {
+			if id <= 0 {
+				return nil, nil, fmt.Errorf("账户 ID 无效")
+			}
+		}
+	}
 	if len(accountIDs) > MaxAccountUsageBatchIDs {
 		return nil, nil, errAccountUsageBatchLimit
 	}
@@ -55,6 +67,13 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 	for _, account := range accounts {
 		if account != nil {
 			accountsByID[account.ID] = account
+		}
+	}
+	if adminaccess.RestrictedFromContext(ctx) != nil {
+		for _, id := range ids {
+			if err := scopedAccountAccess(ctx, s.accountRepo, accountsByID[id], "accounts.usage.read", true); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	jobs := make(chan *Account, len(ids))
