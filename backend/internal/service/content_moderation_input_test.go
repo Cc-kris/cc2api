@@ -50,6 +50,52 @@ func TestExtractContentModerationInput_AnthropicMultiTurnExtractsLatestUser(t *t
 	require.Equal(t, "Q2", input.Text)
 }
 
+func TestExtractContentModerationInput_AnthropicTrailingSystemExtractsLatestUser(t *testing.T) {
+	body := []byte(`{
+		"messages": [
+			{"role":"user","content":"Q1"},
+			{"role":"assistant","content":"A1"},
+			{"role":"user","content":"Q2"},
+			{"role":"system","content":"request metadata"}
+		]
+	}`)
+
+	input := ExtractContentModerationInput(ContentModerationProtocolAnthropicMessages, body)
+
+	require.Equal(t, "Q2", input.Text)
+}
+
+func TestExtractContentModerationInput_AnthropicAssistantFollowedByTrailingSystemSkipsAudit(t *testing.T) {
+	body := []byte(`{
+		"messages": [
+			{"role":"user","content":"Q1"},
+			{"role":"assistant","content":"A1"},
+			{"role":"system","content":"request metadata"}
+		]
+	}`)
+
+	input := ExtractContentModerationInput(ContentModerationProtocolAnthropicMessages, body)
+
+	require.Empty(t, input.Text)
+	require.Empty(t, input.Images)
+}
+
+func TestExtractContentModerationInput_AnthropicToolResultFollowedByTrailingSystemSkipsAudit(t *testing.T) {
+	body := []byte(`{
+		"messages": [
+			{"role":"user","content":"调用一下天气工具"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"tool_1","name":"weather","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_1","content":"晴 25 度"}]},
+			{"role":"system","content":"request metadata"}
+		]
+	}`)
+
+	input := ExtractContentModerationInput(ContentModerationProtocolAnthropicMessages, body)
+
+	require.Empty(t, input.Text)
+	require.Empty(t, input.Images)
+}
+
 func TestExtractContentModerationInput_AnthropicStreamResendExtractsResend(t *testing.T) {
 	body := []byte(`{
 		"messages": [
