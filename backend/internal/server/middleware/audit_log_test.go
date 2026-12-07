@@ -1,0 +1,376 @@
+package middleware
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+
+	"github.com/gin-gonic/gin"
+)
+
+type auditLogRepoStub struct {
+	mu   sync.Mutex
+	logs []*service.AuditLog
+}
+
+func (r *auditLogRepoStub) BatchInsert(_ context.Context, logs []*service.AuditLog) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.logs = append(r.logs, logs...)
+	return int64(len(logs)), nil
+}
+
+func (r *auditLogRepoStub) Insert(_ context.Context, log *service.AuditLog) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.logs = append(r.logs, log)
+	return nil
+}
+
+func (r *auditLogRepoStub) List(_ context.Context, _ *service.AuditLogFilter) (*service.AuditLogList, error) {
+	return &service.AuditLogList{}, nil
+}
+
+func (r *auditLogRepoStub) GetByID(_ context.Context, _ int64) (*service.AuditLog, error) {
+	return nil, service.ErrAuditLogNotFound
+}
+
+func (r *auditLogRepoStub) Count(_ context.Context) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return int64(len(r.logs)), nil
+}
+
+func (r *auditLogRepoStub) TruncateAll(_ context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.logs = nil
+	return nil
+}
+
+func (r *auditLogRepoStub) DeleteBefore(_ context.Context, _ time.Time, _ int) (int64, error) {
+	return 0, nil
+}
+
+func (r *auditLogRepoStub) snapshot() []*service.AuditLog {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]*service.AuditLog, len(r.logs))
+	copy(out, r.logs)
+	return out
+}
+
+func newTestAuditService() (*service.AuditLogService, *auditLogRepoStub) {
+	repo := &auditLogRepoStub{}
+	svc := service.NewAuditLogService(repo, nil)
+	svc.Start()
+	return svc, repo
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed bool
+}
+
+func (t *trackingReadCloser) Close() error {
+	t.closed = true
+	return nil
+}
+
+func TestDeriveAuditAction(t *testing.T) {
+	cases := []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{"PUT", "/api/v1/admin/accounts/:id", "admin.accounts.update"},
+		{"POST", "/api/v1/admin/accounts", "admin.accounts.create"},
+		{"DELETE", "/api/v1/admin/backups/:id", "admin.backups.delete"},
+		{"GET", "/api/v1/admin/users/:id/api-keys", "admin.users.api_keys.read"},
+		{"POST", "/api/v1/admin/redeem-codes/batch", "admin.redeem_codes.batch.create"},
+	}
+	for _, tc := range cases {
+		if got := deriveAuditAction(tc.method, tc.path); got != tc.want {
+			t.Fatalf("deriveAuditAction(%q, %q) = %q, want %q", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestAuditLogMiddleware_WriteRequestRecordsActorAuthMethodRequestIDAndRedactedBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc, repo := newTestAuditService()
+
+	r := gin.New()
+	r.Use(RequestLogger())
+	r.Use(func(c *gin.Context) {
+		c.Set(string(ContextKeyUser), AuthSubject{UserID: 42, Concurrency: 5})
+		c.Set(string(ContextKeyUserRole), service.RoleAdmin)
+		c.Set(ContextKeyAuthEmail, "admin@example.com")
+		c.Set("auth_method", service.AuditAuthMethodJWT)
+		c.Next()
+	})
+	r.Use(gin.HandlerFunc(NewAuditLogMiddleware(svc)))
+
+	var handlerSawBody string
+	r.PUT("/api/v1/admin/groups/:id", func(c *gin.Context) {
+		b, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			t.Fatalf("read body in handler: %v", err)
+		}
+		handlerSawBody = string(b)
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	payload := `{"name":"vip-group","api_key":"sk-super-secret-1234567890","provider_key":"stripe"}`
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/groups/99?token=tok_secret&page=1", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456")
+	req.Header.Set("X-Request-ID", "req-ac09-001")
+	req.Header.Set("User-Agent", "audit-test-agent/1.0")
+	rec := httptest.NewRecorder()
+
+	r.ServeHTTP(rec, req)
+	svc.Stop()
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if handlerSawBody != payload {
+		t.Fatalf("handler received body %q, want %q", handlerSawBody, payload)
+	}
+
+	logs := repo.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 audit log, got %d", len(logs))
+	}
+	got := logs[0]
+	if got.ActorUserID == nil || *got.ActorUserID != 42 {
+		t.Fatalf("ActorUserID = %v, want 42", got.ActorUserID)
+	}
+	if got.ActorEmail != "admin@example.com" {
+		t.Fatalf("ActorEmail = %q, want admin@example.com", got.ActorEmail)
+	}
+	if got.ActorRole != service.RoleAdmin {
+		t.Fatalf("ActorRole = %q, want admin", got.ActorRole)
+	}
+	if got.AuthMethod != service.AuditAuthMethodJWT {
+		t.Fatalf("AuthMethod = %q, want jwt", got.AuthMethod)
+	}
+	if got.Action != "admin.groups.update" {
+		t.Fatalf("Action = %q, want admin.groups.update", got.Action)
+	}
+	if got.RequestID != "req-ac09-001" {
+		t.Fatalf("RequestID = %q, want req-ac09-001", got.RequestID)
+	}
+	if got.StatusCode != http.StatusOK {
+		t.Fatalf("StatusCode = %d, want 200", got.StatusCode)
+	}
+	if strings.Contains(got.RequestBody, "sk-super-secret-1234567890") {
+		t.Fatalf("RequestBody leaked api_key: %s", got.RequestBody)
+	}
+	if !strings.Contains(got.RequestBody, `"provider_key":"stripe"`) {
+		t.Fatalf("RequestBody should preserve provider_key: %s", got.RequestBody)
+	}
+	if !strings.HasPrefix(got.CredentialMasked, "Bearer eyJhbG****3456") {
+		t.Fatalf("CredentialMasked = %q, want masked bearer", got.CredentialMasked)
+	}
+	if got.Extra == nil {
+		t.Fatal("expected Extra to contain params and query")
+	}
+	if params, ok := got.Extra["params"].(map[string]string); !ok || params["id"] != "99" {
+		t.Fatalf("Extra[params] = %#v, want id=99", got.Extra["params"])
+	}
+	if q, _ := got.Extra["query"].(string); strings.Contains(q, "tok_secret") {
+		t.Fatalf("Extra[query] leaked token: %q", q)
+	}
+}
+
+func TestAuditLogMiddleware_FallsBackToClientRequestID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc, repo := newTestAuditService()
+
+	r := gin.New()
+	r.Use(ClientRequestID())
+	r.Use(gin.HandlerFunc(NewAuditLogMiddleware(svc)))
+	r.POST("/api/v1/admin/groups", func(c *gin.Context) {
+		c.Status(http.StatusCreated)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/groups", strings.NewReader(`{"name":"g1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(context.WithValue(req.Context(), ctxkey.ClientRequestID, "client-req-123"))
+	r.ServeHTTP(httptest.NewRecorder(), req)
+	svc.Stop()
+
+	logs := repo.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 audit log, got %d", len(logs))
+	}
+	if logs[0].RequestID != "client-req-123" {
+		t.Fatalf("RequestID = %q, want client-req-123", logs[0].RequestID)
+	}
+}
+
+func TestAuditLogMiddleware_BoundedCaptureRestoresFullBodyAndClosesOriginal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("oversized json body restored in full and original closed", func(t *testing.T) {
+		svc, repo := newTestAuditService()
+		r := gin.New()
+		r.Use(gin.HandlerFunc(NewAuditLogMiddleware(svc)))
+
+		var handlerPayload []byte
+		r.POST("/api/v1/admin/accounts/data", func(c *gin.Context) {
+			var err error
+			handlerPayload, err = io.ReadAll(c.Request.Body)
+			if err != nil {
+				t.Fatalf("handler ReadAll failed: %v", err)
+			}
+			if err := c.Request.Body.Close(); err != nil {
+				t.Fatalf("handler Close failed: %v", err)
+			}
+			c.Status(http.StatusOK)
+		})
+
+		big := append([]byte(`{"data":"`), bytes.Repeat([]byte("x"), service.AuditRequestBodyCaptureLimit+1024)...)
+		big = append(big, []byte(`"}`)...)
+		tracker := &trackingReadCloser{Reader: bytes.NewReader(big)}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", nil)
+		req.Body = tracker
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(httptest.NewRecorder(), req)
+		svc.Stop()
+
+		if !bytes.Equal(handlerPayload, big) {
+			t.Fatalf("handler received %d bytes, want full %d bytes", len(handlerPayload), len(big))
+		}
+		if !tracker.closed {
+			t.Fatal("expected original request body Close() to be delegated")
+		}
+		logs := repo.snapshot()
+		if len(logs) != 1 {
+			t.Fatalf("expected 1 audit log, got %d", len(logs))
+		}
+		wantPlaceholder := "<body omitted: exceeds 262144 bytes>"
+		if logs[0].RequestBody != wantPlaceholder {
+			t.Fatalf("RequestBody = %q, want %q", logs[0].RequestBody, wantPlaceholder)
+		}
+	})
+
+	t.Run("non-json body omitted and restored in full", func(t *testing.T) {
+		svc, repo := newTestAuditService()
+		r := gin.New()
+		r.Use(gin.HandlerFunc(NewAuditLogMiddleware(svc)))
+
+		var handlerSaw string
+		r.POST("/api/v1/admin/accounts", func(c *gin.Context) {
+			b, _ := io.ReadAll(c.Request.Body)
+			_ = c.Request.Body.Close()
+			handlerSaw = string(b)
+			c.Status(http.StatusCreated)
+		})
+
+		rawForm := "username=admin&password=super-secret-value"
+		tracker := &trackingReadCloser{Reader: strings.NewReader(rawForm)}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts", nil)
+		req.Body = tracker
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.ServeHTTP(httptest.NewRecorder(), req)
+		svc.Stop()
+
+		if handlerSaw != rawForm {
+			t.Fatalf("handler received %q, want %q", handlerSaw, rawForm)
+		}
+		if !tracker.closed {
+			t.Fatal("expected original request body Close() to be delegated")
+		}
+		logs := repo.snapshot()
+		if len(logs) != 1 {
+			t.Fatalf("expected 1 audit log, got %d", len(logs))
+		}
+		if strings.Contains(logs[0].RequestBody, "super-secret-value") {
+			t.Fatalf("non-json body leaked secret: %q", logs[0].RequestBody)
+		}
+		if !strings.HasPrefix(logs[0].RequestBody, "<non-json body omitted:") {
+			t.Fatalf("RequestBody = %q, want non-json omitted placeholder", logs[0].RequestBody)
+		}
+	})
+}
+
+func TestAuditLogMiddleware_RefreshSuccessSkippedAndFailureRecorded(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc, repo := newTestAuditService()
+
+	r := gin.New()
+	r.Use(gin.HandlerFunc(NewAuditLogMiddleware(svc)))
+	r.POST("/api/v1/auth/refresh", func(c *gin.Context) {
+		if c.GetHeader("X-Fail") == "1" {
+			c.Status(http.StatusUnauthorized)
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", strings.NewReader(`{"refresh_token":"rt-1"}`))
+	reqOK.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(httptest.NewRecorder(), reqOK)
+
+	reqFail := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", strings.NewReader(`{"refresh_token":"rt-bad"}`))
+	reqFail.Header.Set("Content-Type", "application/json")
+	reqFail.Header.Set("X-Fail", "1")
+	r.ServeHTTP(httptest.NewRecorder(), reqFail)
+	svc.Stop()
+
+	logs := repo.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("expected only failed refresh to be audited, got %d logs", len(logs))
+	}
+	if logs[0].Action != service.AuditActionTokenRefresh || logs[0].StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unexpected log: action=%q status=%d", logs[0].Action, logs[0].StatusCode)
+	}
+	if strings.Contains(logs[0].RequestBody, "rt-bad") {
+		t.Fatalf("refresh_token leaked in audit body: %s", logs[0].RequestBody)
+	}
+}
+
+func TestAuditLogMiddleware_ContextOverridesAndSkip(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc, repo := newTestAuditService()
+
+	r := gin.New()
+	r.Use(gin.HandlerFunc(NewAuditLogMiddleware(svc)))
+	r.POST("/api/v1/auth/login", func(c *gin.Context) {
+		SetAuditActor(c, 77, "login-user@example.com")
+		SetAuditAction(c, "auth.login.custom")
+		c.Status(http.StatusOK)
+	})
+	r.POST("/api/v1/admin/skipped", func(c *gin.Context) {
+		SkipAudit(c)
+		c.Status(http.StatusOK)
+	})
+
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil))
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/admin/skipped", nil))
+	svc.Stop()
+
+	logs := repo.snapshot()
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 audit log, got %d", len(logs))
+	}
+	if logs[0].ActorUserID == nil || *logs[0].ActorUserID != 77 || logs[0].ActorEmail != "login-user@example.com" {
+		t.Fatalf("unexpected actor override: id=%v email=%q", logs[0].ActorUserID, logs[0].ActorEmail)
+	}
+	if logs[0].Action != "auth.login.custom" {
+		t.Fatalf("Action = %q, want auth.login.custom", logs[0].Action)
+	}
+}

@@ -14,9 +14,14 @@ func RegisterAdminRoutes(
 	v1 *gin.RouterGroup,
 	h *handler.Handlers,
 	adminAuth middleware.AdminAuthMiddleware,
+	auditLog middleware.AuditLogMiddleware,
 ) {
 	admin := v1.Group("/admin")
 	admin.Use(gin.HandlerFunc(adminAuth))
+	// 审计中间件挂在认证之后：所有管理面变更类操作 + 敏感读取入审计日志
+	if auditLog != nil {
+		admin.Use(gin.HandlerFunc(auditLog))
+	}
 	{
 		// 仪表盘
 		registerDashboardRoutes(admin, h)

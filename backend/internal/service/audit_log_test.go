@@ -425,3 +425,75 @@ func TestSettingService_GetAuditLogRetentionDays(t *testing.T) {
 		t.Fatalf("custom GetAuditLogRetentionDays() = %d, want 90", got)
 	}
 }
+
+// TestRedactAuditBody_AuthoritativeTablesSynced 覆盖曾经漏网的凭证字段：
+// 账号 credentials 敏感子键、支付渠道无分隔符密钥、字符串值内嵌凭证的 proxy_key / custom_key，
+// 以及 camelCase 等命名变体（归一化比对）。
+func TestRedactAuditBody_AuthoritativeTablesSynced(t *testing.T) {
+	raw := []byte(`{
+		"credentials": {
+			"session_key": "sk-session-aaa",
+			"service_account_json": "{\"private_key\":\"pem-body-bbb\"}",
+			"service_account": "sa-blob-ccc"
+		},
+		"proxy_key": "socks5|1.2.3.4|1080|proxyuser|proxypass-ddd",
+		"custom_key": "sk-custom-eee",
+		"config": {
+			"pkey": "easypay-merchant-fff",
+			"privateKey": "alipay-pem-ggg",
+			"apiv3key": "wxpay-v3-hhh",
+			"SecretKey": "stripe-sk-iii",
+			"webhookSecret": "whsec-jjj"
+		},
+		"provider_key": "stripe",
+		"name": "instance-1"
+	}`)
+	out := RedactAuditBody(raw, "application/json")
+
+	for _, secret := range []string{
+		"sk-session-aaa", "pem-body-bbb", "sa-blob-ccc",
+		"proxypass-ddd", "sk-custom-eee",
+		"easypay-merchant-fff", "alipay-pem-ggg", "wxpay-v3-hhh",
+		"stripe-sk-iii", "whsec-jjj",
+	} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("redacted body still contains secret %q: %s", secret, out)
+		}
+	}
+	// provider_key 是渠道标识而非密钥，必须保留以便追责。
+	if !strings.Contains(out, `"provider_key":"stripe"`) {
+		t.Fatalf("provider_key should be preserved for accountability: %s", out)
+	}
+	if !strings.Contains(out, "instance-1") {
+		t.Fatalf("name should be preserved: %s", out)
+	}
+}
+
+// TestAuditSensitiveKeys_CoverCredentialTable 确保 SensitiveCredentialKeys 与
+// providerSensitiveConfigFields 中的每个键都必须被审计脱敏判定命中（防两表漂移的守卫）。
+func TestAuditSensitiveKeys_CoverCredentialTable(t *testing.T) {
+	for _, k := range SensitiveCredentialKeys {
+		if !isAuditSensitiveBodyKey(k) {
+			t.Fatalf("credential key %q is not covered by audit redaction", k)
+		}
+	}
+	for provider, fields := range providerSensitiveConfigFields {
+		for k := range fields {
+			if !isAuditSensitiveBodyKey(k) {
+				t.Fatalf("payment provider %q sensitive field %q is not covered by audit redaction", provider, k)
+			}
+		}
+	}
+}
+
+func TestRedactAuditBody_OversizedOmitted(t *testing.T) {
+	raw := make([]byte, AuditRequestBodyCaptureLimit+1)
+	for i := range raw {
+		raw[i] = 'a'
+	}
+	out := RedactAuditBody(raw, "application/json")
+	want := "<body omitted: exceeds 262144 bytes>"
+	if out != want {
+		t.Fatalf("RedactAuditBody(oversized) = %q, want %q", out, want)
+	}
+}
