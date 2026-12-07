@@ -40,7 +40,43 @@ describe('HelpTooltip', () => {
     wrapper.unmount()
   })
 
-  it('supports click-to-toggle details and closes on outside click', async () => {
+  it('keeps a hover tooltip open while the pointer moves between the trigger and the tooltip', async () => {
+    const wrapper = mount(HelpTooltip, {
+      attachTo: document.body,
+      props: {
+        content: 'copyable details',
+      },
+    })
+
+    const trigger = wrapper.get('.group')
+    const tooltip = getTooltipElement()
+
+    await trigger.trigger('mouseenter')
+    await nextTick()
+    expect(tooltip.style.display).not.toBe('none')
+
+    // Hover bridge (before:top-full before:h-3) and selection styling are present
+    expect(tooltip.className).toContain('before:top-full')
+    expect(tooltip.className).toContain('before:h-3')
+    expect(tooltip.className).toContain('selection:bg-primary-200')
+    expect(tooltip.className).toContain('selection:text-gray-900')
+
+    await trigger.trigger('mouseleave', { relatedTarget: tooltip })
+    await nextTick()
+    expect(tooltip.style.display).not.toBe('none')
+
+    tooltip.dispatchEvent(new MouseEvent('mouseleave', { relatedTarget: trigger.element }))
+    await nextTick()
+    expect(tooltip.style.display).not.toBe('none')
+
+    tooltip.dispatchEvent(new MouseEvent('mouseleave', { relatedTarget: null }))
+    await nextTick()
+    expect(tooltip.style.display).toBe('none')
+
+    wrapper.unmount()
+  })
+
+  it('supports click-to-toggle details and closes on outside click and Escape', async () => {
     const wrapper = mount(HelpTooltip, {
       attachTo: document.body,
       props: {
@@ -72,6 +108,14 @@ describe('HelpTooltip', () => {
     expect(tooltip.style.display).not.toBe('none')
 
     document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    expect(tooltip.style.display).toBe('none')
+
+    await trigger.trigger('click')
+    await nextTick()
+    expect(tooltip.style.display).not.toBe('none')
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await nextTick()
     expect(tooltip.style.display).toBe('none')
 
