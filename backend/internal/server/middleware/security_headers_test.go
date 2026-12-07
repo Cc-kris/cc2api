@@ -363,6 +363,19 @@ func TestEnhanceCSPPolicy(t *testing.T) {
 		assert.Equal(t, 1, countDirectiveValue(enhanced, "worker-src", TencentCaptchaWorkerSource))
 	})
 
+	t.Run("adds_aliyun_captcha_domains_without_duplicating", func(t *testing.T) {
+		policy := "default-src 'self'; script-src 'self' __CSP_NONCE__; style-src 'self'"
+		enhanced := enhanceCSPPolicy(policy)
+
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "script-src", AliyunCaptchaCDNDomain))
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "style-src", AliyunCaptchaCDNDomain))
+
+		// Re-enhancing an already-enhanced policy should not duplicate Aliyun domains
+		reEnhanced := enhanceCSPPolicy(enhanced)
+		assert.Equal(t, 1, countDirectiveValue(reEnhanced, "script-src", AliyunCaptchaCDNDomain))
+		assert.Equal(t, 1, countDirectiveValue(reEnhanced, "style-src", AliyunCaptchaCDNDomain))
+	})
+
 	t.Run("default_policy_already_carries_tencent_captcha_domains", func(t *testing.T) {
 		// 默认策略与中间件强制注入表必须同形，否则 config.example.yaml 会误导自建用户
 		for _, required := range requiredCSPDirectiveValues {
