@@ -107,6 +107,7 @@ func provideCleanup(
 	upstreamFinanceSyncRuntime *service.UpstreamFinanceSyncRuntime,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
+	auditLog *service.AuditLogService,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -158,6 +159,12 @@ func provideCleanup(
 			{"OpsSystemLogSink", func() error {
 				if opsSystemLogSink != nil {
 					opsSystemLogSink.Stop()
+				}
+				return nil
+			}},
+			{"AuditLogService", func() error {
+				if auditLog != nil {
+					auditLog.Stop()
 				}
 				return nil
 			}},
