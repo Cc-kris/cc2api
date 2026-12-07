@@ -19,6 +19,18 @@
 | CSP 检查 | `grep -c 'new Function'` / `grep -c 'eval('` 于 `backend/internal/web/dist/assets/vendor-i18n-DaTJs-al.js` | `new Function` 出现 0 次，`eval(` 出现 0 次 |
 | 后端编译 | `go build ./...`（在 `backend/` 下） | 退出码 0 |
 | 后端测试 | `go test ./internal/server/routes ./internal/server/middleware ./internal/pkg/servertiming -count=1` | 三个包均为 `ok` |
+| 页面级 e2e | `frontend/e2e/v042-ui/run.sh start` 后 `playwright test --config=playwright.v042.config.ts v08-ui` | 12/12 通过（desktop-zh 1440×900 与 mobile-en 390×844，真实迁移 300–311、隔离 PG/Redis 与 mock 上游）；截图见 `frontend/e2e/v042-ui/shots/{desktop-zh,mobile-en}/v08-ui-*.png` |
+
+页面级 e2e（`frontend/e2e/v042-ui/specs/v08-ui.spec.ts`）覆盖：
+
+1. `V08-UI-01` 安全与认证页：管理员访问密钥卡片显式渲染，旧全局 Key 兼容提示存在时展示（T13–T16）。
+2. `V08-UI-02` 安全与认证页：面板接口限流卡片渲染，开关切换 → 保存后 `panel_rate_limit_settings` 落库 → 重载保留（T07）。
+3. `V08-UI-03` 安全与认证页：邮箱黑名单弹窗添加 → 保存 → `registration_email_blacklist` 落库 → 重载仍在（T19–T20）。
+4. `V08-UI-04` 审计日志页：触发 `admin.admin_api_key.read` 敏感读取后，页面列出该记录（`GET /api/v1/admin/settings/admin-api-key`），刷新后仍在（T03–T05）。
+5. `V08-UI-05` 普通读取页（用户/审计/设置）不弹出 step-up 验证弹窗（T08–T09）。
+6. `V08-UI-06` 注册页：通过 UI 加入黑名单的邮箱提交注册时显示「该邮箱不允许注册，请更换其他邮箱。」（T19–T20 端到端）。
+
+隔离栈说明：`run.sh` 检测到残留容器时拒绝启动；本轮先执行 `run.sh stop` 清理 2026-12-06 遗留的 `v042-e2e-pg`/`v042-e2e-redis` 与 `.e2e-runtime`，再重新启动，结束后已 `stop`，未复用本机 3000 端口上的其它服务。
 
 ## 3. 逐卡记录
 
