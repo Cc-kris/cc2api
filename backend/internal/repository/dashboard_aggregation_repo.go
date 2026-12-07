@@ -215,27 +215,37 @@ func (r *dashboardAggregationRepository) CleanupUsageLogs(ctx context.Context, c
 		return err
 	}
 	if isPartitioned {
-		return r.dropUsageLogsPartitions(ctx, cutoff)
+		if err := r.dropUsageLogsPartitions(ctx, cutoff); err != nil {
+			return err
+		}
 	}
+	// Remove the expired part of the boundary partition as well, so a retention
+	// window measured in days does not silently round up to a whole month.
+	return r.cleanupUsageLogsBatches(ctx, cutoff)
+}
+
+func (r *dashboardAggregationRepository) cleanupUsageLogsBatches(ctx context.Context, cutoff time.Time) error {
 	for {
 		// [CLEANUP-FK-FIX] 2026-11-09：usage_logs 上有 4 个 ON DELETE RESTRICT 外键
 		// (usage_finance_records / usage_revenue_allocations /
 		//  usage_cost_settlement_allocations / usage_upstream_attempts)。
 		// 旧实现在 victims 里只按时间取最旧的批量行，其中任何一行被引用就整批回滚，
 		// 于是保留清理每次必然失败、且永远删不动数据。选行阶段直接跳过被引用的行。
+		// tableoid is required alongside ctid because ctid alone can collide across partitions.
 		res, err := r.sql.ExecContext(ctx, `
 			WITH victims AS (
-				SELECT ul.ctid
+				SELECT ul.tableoid, ul.ctid
 				FROM usage_logs ul
 				WHERE ul.created_at < $1
 				  AND NOT EXISTS (SELECT 1 FROM usage_finance_records x WHERE x.usage_log_id = ul.id)
 				  AND NOT EXISTS (SELECT 1 FROM usage_revenue_allocations x WHERE x.usage_log_id = ul.id)
 				  AND NOT EXISTS (SELECT 1 FROM usage_cost_settlement_allocations x WHERE x.usage_log_id = ul.id)
 				  AND NOT EXISTS (SELECT 1 FROM usage_upstream_attempts x WHERE x.usage_log_id = ul.id)
+				ORDER BY ul.created_at ASC, ul.id ASC
 				LIMIT $2
 			)
 			DELETE FROM usage_logs
-			WHERE ctid IN (SELECT ctid FROM victims)
+			WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM victims)
 		`, cutoff.UTC(), usageLogsCleanupBatchSize)
 		if err != nil {
 			return err
