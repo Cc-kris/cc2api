@@ -1072,6 +1072,7 @@ import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import type { Column } from '@/components/common/types'
 import type { BatchApiKeyUsageStats } from '@/api/usage'
 import { formatDateTime } from '@/utils/format'
+import { validateAPIKeyLimits } from '@/utils/apiKeyValidation'
 import { maskApiKey } from '@/utils/maskApiKey'
 import {
   buildCcSwitchImportDeeplink,
@@ -1510,22 +1511,37 @@ const handleSubmit = async () => {
   const ipWhitelist = formData.value.enable_ip_restriction ? parseIPList(formData.value.ip_whitelist) : []
   const ipBlacklist = formData.value.enable_ip_restriction ? parseIPList(formData.value.ip_blacklist) : []
 
-  // Calculate quota value (null/empty/0 = unlimited, stored as 0)
-  const quota = formData.value.quota && formData.value.quota > 0 ? formData.value.quota : 0
+  // Validate quota and rate limit numeric fields (finite and >= 0; 0 = unlimited)
+  const limitValidation = validateAPIKeyLimits({
+    quota: formData.value.quota,
+    enableRateLimit: formData.value.enable_rate_limit,
+    rateLimit5h: formData.value.rate_limit_5h,
+    rateLimit1d: formData.value.rate_limit_1d,
+    rateLimit7d: formData.value.rate_limit_7d
+  })
+  if (!limitValidation.valid) {
+    appStore.showError(t('keys.invalidNumericLimit'))
+    return
+  }
+  const quota = limitValidation.quota
 
   // Calculate expiration
   let expiresInDays: number | undefined
   let expiresAt: string | null | undefined
   if (formData.value.enable_expiration && formData.value.expiration_date) {
+    const expDate = new Date(formData.value.expiration_date)
+    if (Number.isNaN(expDate.getTime())) {
+      appStore.showError(t('keys.invalidExpirationDate'))
+      return
+    }
     if (!showEditModal.value) {
       // Create mode: calculate days from date
-      const expDate = new Date(formData.value.expiration_date)
       const now = new Date()
       const diffDays = Math.ceil((expDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24))
       expiresInDays = diffDays > 0 ? diffDays : 1
     } else {
       // Edit mode: use custom date directly
-      expiresAt = new Date(formData.value.expiration_date).toISOString()
+      expiresAt = expDate.toISOString()
     }
   } else if (showEditModal.value) {
     // Edit mode: if expiration disabled or date cleared, send empty string to clear
@@ -1533,11 +1549,7 @@ const handleSubmit = async () => {
   }
 
   // Calculate rate limit values (send 0 when toggle is off)
-  const rateLimitData = formData.value.enable_rate_limit ? {
-    rate_limit_5h: formData.value.rate_limit_5h && formData.value.rate_limit_5h > 0 ? formData.value.rate_limit_5h : 0,
-    rate_limit_1d: formData.value.rate_limit_1d && formData.value.rate_limit_1d > 0 ? formData.value.rate_limit_1d : 0,
-    rate_limit_7d: formData.value.rate_limit_7d && formData.value.rate_limit_7d > 0 ? formData.value.rate_limit_7d : 0,
-  } : { rate_limit_5h: 0, rate_limit_1d: 0, rate_limit_7d: 0 }
+  const rateLimitData = limitValidation.rateLimitData
 
   submitting.value = true
   try {
@@ -1576,7 +1588,7 @@ const handleSubmit = async () => {
     closeModals()
     loadApiKeys()
   } catch (error: any) {
-    const errorMsg = error.response?.data?.detail || t('keys.failedToSave')
+    const errorMsg = error.response?.data?.message || error.response?.data?.detail || error?.message || t('keys.failedToSave')
     appStore.showError(errorMsg)
     // Don't advance tour on error
   } finally {

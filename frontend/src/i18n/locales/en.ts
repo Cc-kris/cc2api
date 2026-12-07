@@ -884,6 +884,8 @@ export default {
     quotaAmount: 'Quota Amount (USD)',
     quotaAmountPlaceholder: 'Enter quota limit in USD',
     quotaAmountHint: 'Set the maximum amount this key can spend. 0 = unlimited.',
+    invalidNumericLimit: 'Quota and rate limits must be finite non-negative numbers',
+    invalidExpirationDate: 'Please select a valid expiration date',
     quotaUsed: 'Quota Used',
     reset: 'Reset',
     resetQuotaUsed: 'Reset used quota to 0',

@@ -624,8 +624,38 @@ func TestApiKeyAuthWithSubscriptionGoogle_IPRestrictionUsesSecurityClientIP(t *t
 		return r
 	}
 
-	t.Run("trust forwarded disabled rejects spoofed header", func(t *testing.T) {
-		r := newRouter(false, []string{"CF-Connecting-IP"})
+	t.Run("trust forwarded disabled rejects spoofed header with client ip", func(t *testing.T) {
+		var markedBusinessLimited bool
+		var businessLimitedReason string
+		cfg := &config.Config{RunMode: config.RunModeStandard}
+		cfg.SetForwardedClientIPSettings(false, []string{"CF-Connecting-IP"})
+		apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+			getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+				return &service.APIKey{
+					ID:                  1,
+					Key:                 key,
+					Status:              service.StatusActive,
+					IPWhitelist:         []string{"5.6.7.8"},
+					CompiledIPWhitelist: ip.CompileIPRules([]string{"5.6.7.8"}),
+					User: &service.User{
+						ID:      123,
+						Status:  service.StatusActive,
+						Balance: 10,
+					},
+				}, nil
+			},
+		})
+		r := gin.New()
+		require.NoError(t, r.SetTrustedProxies(nil))
+		r.Use(func(c *gin.Context) {
+			c.Next()
+			markedBusinessLimited = service.HasOpsClientBusinessLimited(c)
+			businessLimitedReason = service.OpsClientBusinessLimitedReason(c)
+		})
+		r.Use(SessionBindingContext(cfg))
+		r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, cfg))
+		r.GET("/v1beta/test", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+
 		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
 		req.RemoteAddr = "198.51.100.10:1234"
 		req.Header.Set("x-goog-api-key", "ok")
@@ -633,6 +663,24 @@ func TestApiKeyAuthWithSubscriptionGoogle_IPRestrictionUsesSecurityClientIP(t *t
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusForbidden, rec.Code)
+		var resp googleErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, "Access denied. Your IP is 198.51.100.10", resp.Error.Message)
+		require.True(t, markedBusinessLimited)
+		require.Equal(t, service.OpsClientBusinessLimitedReasonIPRestriction, businessLimitedReason)
+	})
+
+	t.Run("empty client ip falls back to unknown", func(t *testing.T) {
+		r := newRouter(false, nil)
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.RemoteAddr = ""
+		req.Header.Set("x-goog-api-key", "ok")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		var resp googleErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, "Access denied. Your IP is unknown", resp.Error.Message)
 	})
 
 	t.Run("trust forwarded enabled with custom header allows matching IP", func(t *testing.T) {
@@ -646,6 +694,101 @@ func TestApiKeyAuthWithSubscriptionGoogle_IPRestrictionUsesSecurityClientIP(t *t
 		r.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code)
 	})
+}
+
+func TestApiKeyAuthWithSubscriptionGoogle_MarksUnavailableGroupBusinessLimited(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(101)
+	user := &service.User{
+		ID:          7,
+		Role:        service.RoleUser,
+		Status:      service.StatusActive,
+		Balance:     10,
+		Concurrency: 3,
+	}
+
+	tests := []struct {
+		name        string
+		group       *service.Group
+		wantMessage string
+	}{
+		{
+			name: "disabled group",
+			group: &service.Group{
+				ID:       groupID,
+				Name:     "disabled",
+				Status:   service.StatusDisabled,
+				Platform: service.PlatformGemini,
+				Hydrated: true,
+			},
+			wantMessage: "API Key 所属分组已停用",
+		},
+		{
+			name: "deleted group",
+			group: &service.Group{
+				ID:       groupID,
+				Name:     "deleted",
+				Status:   "deleted",
+				Platform: service.PlatformGemini,
+				Hydrated: true,
+			},
+			wantMessage: "API Key 所属分组已删除",
+		},
+		{
+			name:        "missing group edge",
+			group:       nil,
+			wantMessage: "API Key 所属分组已删除",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiKey := &service.APIKey{
+				ID:      100,
+				UserID:  user.ID,
+				GroupID: &groupID,
+				Key:     "google-group-unavailable",
+				Status:  service.StatusActive,
+				User:    user,
+				Group:   tt.group,
+			}
+
+			r := gin.New()
+			var markedBusinessLimited bool
+			var businessLimitedReason string
+			r.Use(func(c *gin.Context) {
+				c.Next()
+				markedBusinessLimited = service.HasOpsClientBusinessLimited(c)
+				if v, ok := c.Get(service.OpsClientBusinessLimitedReasonKey); ok {
+					businessLimitedReason, _ = v.(string)
+				}
+			})
+			apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+				getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+					if key != apiKey.Key {
+						return nil, service.ErrAPIKeyNotFound
+					}
+					clone := *apiKey
+					return &clone, nil
+				},
+			})
+			r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, &config.Config{RunMode: config.RunModeSimple}))
+			r.GET("/v1beta/test", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
+
+			req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+			req.Header.Set("x-goog-api-key", apiKey.Key)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusForbidden, rec.Code)
+			var resp googleErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, tt.wantMessage, resp.Error.Message)
+			require.True(t, markedBusinessLimited)
+			require.Equal(t, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable, businessLimitedReason)
+		})
+	}
 }
 
 

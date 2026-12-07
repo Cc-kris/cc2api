@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -96,15 +97,10 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		}
 
 		// 检查 IP 限制（白名单/黑名单）
-		// 注意：错误信息故意模糊，避免暴露具体的 IP 限制机制
-		if len(apiKey.IPWhitelist) > 0 || len(apiKey.IPBlacklist) > 0 {
-			clientIP := ip.GetSecurityClientIP(c, cfg.TrustForwardedIPForAPIKeyACL())
-			allowed, _ := ip.CheckIPRestrictionWithCompiledRules(clientIP, apiKey.CompiledIPWhitelist, apiKey.CompiledIPBlacklist)
-			if !allowed {
-				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonIPRestriction)
-				AbortWithError(c, 403, "ACCESS_DENIED", "Access denied")
-				return
-			}
+		// 注意：仅回显调用者自身 IP，不暴露白名单/黑名单规则细节
+		if msg, ok := checkAPIKeyIPRestriction(c, apiKey, cfg); !ok {
+			AbortWithError(c, 403, "ACCESS_DENIED", msg)
+			return
 		}
 
 		// 检查关联的用户
@@ -329,8 +325,38 @@ func setAPIKeyAuthContext(c *gin.Context, apiKey *service.APIKey) {
 	setGroupContext(c, apiKey.Group)
 }
 
-func abortIfAPIKeyGroupUnavailable(c *gin.Context, apiKey *service.APIKey) bool {
+// checkAPIKeyIPRestriction validates the caller's IP against the API key's ACL rules.
+// When denied, it marks Ops client business-limited and returns a denial message containing
+// only the caller's own client IP (or "unknown").
+func checkAPIKeyIPRestriction(c *gin.Context, apiKey *service.APIKey, cfg *config.Config) (string, bool) {
+	if len(apiKey.IPWhitelist) == 0 && len(apiKey.IPBlacklist) == 0 {
+		return "", true
+	}
+	clientIP := ip.GetSecurityClientIP(c, cfg.TrustForwardedIPForAPIKeyACL())
+	allowed, _ := ip.CheckIPRestrictionWithCompiledRules(clientIP, apiKey.CompiledIPWhitelist, apiKey.CompiledIPBlacklist)
+	if allowed {
+		return "", true
+	}
+	if clientIP == "" {
+		clientIP = "unknown"
+	}
+	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonIPRestriction)
+	return fmt.Sprintf("Access denied. Your IP is %s", clientIP), false
+}
+
+// checkAPIKeyGroupAvailable checks whether the API key's bound group is active and marks
+// Ops client business-limited on denial so standard and Google auth share identical semantics.
+func checkAPIKeyGroupAvailable(c *gin.Context, apiKey *service.APIKey) (string, string, bool) {
 	code, message, ok := validateAPIKeyGroupAvailable(apiKey)
+	if ok {
+		return "", "", true
+	}
+	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
+	return code, message, false
+}
+
+func abortIfAPIKeyGroupUnavailable(c *gin.Context, apiKey *service.APIKey) bool {
+	code, message, ok := checkAPIKeyGroupAvailable(c, apiKey)
 	if ok {
 		return false
 	}
