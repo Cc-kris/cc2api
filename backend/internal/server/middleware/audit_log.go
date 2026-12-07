@@ -144,6 +144,7 @@ var auditActionOverrides = map[string]string{
 	"PUT /api/v1/admin/backups/s3-config":                  "admin.backups.s3_config.update",
 	"POST /api/v1/admin/settings/admin-api-key/regenerate": "admin.admin_api_key.regenerate",
 	"DELETE /api/v1/admin/settings/admin-api-key":          "admin.admin_api_key.delete",
+	"POST /api/v1/admin/users/batch-disable":                "admin.users.email_blacklist.disable",
 	"POST /api/v1/admin/finance/backfill/run":              "admin.finance.backfill.run",
 	"POST /api/v1/admin/finance/initialization/apply":      "admin.finance.initialization.apply",
 	"POST /api/v1/admin/finance/settlements/:id/reallocate":  "admin.finance.settlement.reallocate",

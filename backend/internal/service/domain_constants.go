@@ -133,6 +133,7 @@ const (
 	SettingKeyRegistrationEnabled              = "registration_enabled"                // 是否开放注册
 	SettingKeyEmailVerifyEnabled               = "email_verify_enabled"                // 是否开启邮件验证
 	SettingKeyRegistrationEmailSuffixWhitelist = "registration_email_suffix_whitelist" // 注册邮箱后缀白名单（JSON 数组）
+	SettingKeyRegistrationEmailBlacklist       = "registration_email_blacklist"        // 注册邮箱精确黑名单（JSON 数组，按收件箱身份匹配；不进 SystemSettings，由专用接口读写）
 	SettingKeyRegistrationDomainLimitEnabled   = "registration_domain_limit_enabled"
 	SettingKeyRegistrationDomainLimitPerDomain = "registration_domain_limit_per_domain"
 	SettingKeyXSearchPricePerRequest           = "x_search_price_per_request"       // Deprecated: migration 263/rollback only; not used by runtime billing.
