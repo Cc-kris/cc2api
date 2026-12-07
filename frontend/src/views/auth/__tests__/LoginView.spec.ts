@@ -6,20 +6,26 @@ import type { PublicSettings } from '@/types'
 const {
   routerPushMock,
   loginMock,
+  loginWithPasskeyMock,
   login2FAMock,
   showWarningMock,
   showErrorMock,
   showSuccessMock,
   getPublicSettingsMock,
+  verifyActionMock,
+  resetCaptchaMock,
   basePublicSettings,
 } = vi.hoisted(() => ({
   routerPushMock: vi.fn(),
   loginMock: vi.fn(),
+  loginWithPasskeyMock: vi.fn(),
   login2FAMock: vi.fn(),
   showWarningMock: vi.fn(),
   showErrorMock: vi.fn(),
   showSuccessMock: vi.fn(),
   getPublicSettingsMock: vi.fn(),
+  verifyActionMock: vi.fn(),
+  resetCaptchaMock: vi.fn(),
   basePublicSettings: {
     registration_enabled: true,
     email_verify_enabled: false,
@@ -101,6 +107,7 @@ vi.mock('vue-i18n', () => ({
 vi.mock('@/stores', () => ({
   useAuthStore: () => ({
     login: (...args: any[]) => loginMock(...args),
+    loginWithPasskey: (...args: any[]) => loginWithPasskeyMock(...args),
     login2FA: (...args: any[]) => login2FAMock(...args),
   }),
   useAppStore: () => ({
@@ -146,7 +153,13 @@ describe('LoginView 登录协议交互', () => {
         stubs: {
           AuthLayout: { template: '<main><slot /><slot name="footer" /></main>' },
           Icon: { template: '<span />' },
-          TurnstileWidget: { template: '<div />' },
+          TurnstileWidget: {
+            template: '<div />',
+            methods: {
+              verifyAction: (...args: any[]) => verifyActionMock(...args),
+              reset: (...args: any[]) => resetCaptchaMock(...args),
+            },
+          },
           TotpLoginModal: { template: '<div />' },
           RouterLink: { template: '<a><slot /></a>' },
           'router-link': { template: '<a><slot /></a>' },
@@ -243,5 +256,115 @@ describe('LoginView 登录协议交互', () => {
     })
     expect(showSuccessMock).toHaveBeenCalledWith('auth.loginSuccess')
     expect(routerPushMock).toHaveBeenCalledWith('/dashboard')
+  })
+
+  it('shows passkey login button only when passkey is enabled and browser supports WebAuthn', async () => {
+    const originalPKC = window.PublicKeyCredential
+    try {
+      Object.defineProperty(window, 'PublicKeyCredential', {
+        configurable: true,
+        value: undefined,
+      })
+      getPublicSettingsMock.mockResolvedValueOnce(publicSettings({ passkey_enabled: true }))
+
+      const unsupportedWrapper = mountLoginView()
+      await flushPromises()
+      expect(unsupportedWrapper.find('[data-testid="passkey-login-btn"]').exists()).toBe(false)
+
+      Object.defineProperty(window, 'PublicKeyCredential', {
+        configurable: true,
+        value: function FakePKC() {},
+      })
+      getPublicSettingsMock.mockResolvedValueOnce(publicSettings({ passkey_enabled: true }))
+
+      const supportedWrapper = mountLoginView()
+      await flushPromises()
+      expect(supportedWrapper.find('[data-testid="passkey-login-btn"]').exists()).toBe(true)
+    } finally {
+      Object.defineProperty(window, 'PublicKeyCredential', {
+        configurable: true,
+        value: originalPKC,
+      })
+    }
+  })
+
+  it('forwards action captcha proof when signing in with passkey', async () => {
+    const originalPKC = window.PublicKeyCredential
+    Object.defineProperty(window, 'PublicKeyCredential', {
+      configurable: true,
+      value: function FakePKC() {},
+    })
+    try {
+      getPublicSettingsMock.mockResolvedValueOnce(
+        publicSettings({
+          passkey_enabled: true,
+          tencent_captcha_enabled: true,
+          tencent_captcha_app_id: '123456',
+        }),
+      )
+      verifyActionMock.mockResolvedValueOnce({ token: 'ticket-abc', randstr: '@rand' })
+      loginWithPasskeyMock.mockResolvedValueOnce({ id: 1 })
+
+      const wrapper = mountLoginView()
+      await flushPromises()
+
+      await wrapper.get('[data-testid="passkey-login-btn"]').trigger('click')
+      await flushPromises()
+
+      expect(verifyActionMock).toHaveBeenCalledTimes(1)
+      expect(loginWithPasskeyMock).toHaveBeenCalledWith({
+        tencent_captcha_ticket: 'ticket-abc',
+        tencent_captcha_randstr: '@rand',
+      })
+      expect(resetCaptchaMock).toHaveBeenCalled()
+      expect(showSuccessMock).toHaveBeenCalledWith('auth.loginSuccess')
+      expect(routerPushMock).toHaveBeenCalledWith('/dashboard')
+    } finally {
+      Object.defineProperty(window, 'PublicKeyCredential', {
+        configurable: true,
+        value: originalPKC,
+      })
+    }
+  })
+
+  it('disables passkey login until login agreement is accepted', async () => {
+    const originalPKC = window.PublicKeyCredential
+    Object.defineProperty(window, 'PublicKeyCredential', {
+      configurable: true,
+      value: function FakePKC() {},
+    })
+    try {
+      getPublicSettingsMock.mockResolvedValueOnce(
+        publicSettings({
+          passkey_enabled: true,
+          login_agreement_enabled: true,
+          login_agreement_mode: 'checkbox',
+          login_agreement_updated_at: '2026-06-04',
+          login_agreement_revision: 'rev-passkey-20260604',
+          login_agreement_documents: [{ id: 'terms', title: '用户协议', content_md: 'terms' }],
+        }),
+      )
+      loginWithPasskeyMock.mockResolvedValueOnce({ id: 1 })
+
+      const wrapper = mountLoginView()
+      await flushPromises()
+
+      const passkeyBtn = wrapper.get('[data-testid="passkey-login-btn"]')
+      expect(passkeyBtn.attributes('disabled')).toBeDefined()
+
+      await wrapper.get('#login-agreement-consent').setValue(true)
+      expect(passkeyBtn.attributes('disabled')).toBeUndefined()
+
+      await passkeyBtn.trigger('click')
+      await flushPromises()
+
+      expect(loginWithPasskeyMock).toHaveBeenCalledWith(undefined)
+      expect(routerPushMock).toHaveBeenCalledWith('/dashboard')
+    } finally {
+      Object.defineProperty(window, 'PublicKeyCredential', {
+        configurable: true,
+        value: originalPKC,
+      })
+    }
   })
 })

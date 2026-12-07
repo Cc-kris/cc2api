@@ -373,6 +373,10 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   invitation_code_enabled: boolean;
   totp_enabled: boolean; // TOTP 双因素认证
   totp_encryption_key_configured: boolean; // TOTP 加密密钥是否已配置
+  passkey_enabled: boolean;
+  passkey_configured: boolean;
+  passkey_rp_id: string;
+  passkey_rp_origins: string[];
   session_binding_enabled: boolean; // 会话 IP/UA 绑定
   audit_log_retention_days: number; // 操作审计日志保留天数（0 表示永久保留）
   login_agreement_enabled: boolean;
@@ -692,6 +696,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   frontend_url?: string;
   invitation_code_enabled?: boolean;
   totp_enabled?: boolean; // TOTP 双因素认证
+  passkey_enabled?: boolean;
   session_binding_enabled?: boolean; // 会话 IP/UA 绑定
   audit_log_retention_days?: number; // 操作审计日志保留天数（0 表示永久保留）
   login_agreement_enabled?: boolean;
