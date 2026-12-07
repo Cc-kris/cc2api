@@ -21,6 +21,6 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 	}
 	synthetic := &http.Response{StatusCode: status, Header: resp.Header.Clone(), Body: io.NopCloser(bytes.NewReader(body))}
 	s.handleFailoverSideEffects(ctx, synthetic, account)
-	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{Platform: account.Platform, AccountID: account.ID, AccountName: account.Name, UpstreamStatusCode: status, UpstreamRequestID: resp.Header.Get("x-request-id"), Kind: "stream_error", Message: sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(body))})
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{Platform: account.Platform, AccountID: account.ID, AccountName: account.Name, ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account), UpstreamStatusCode: status, UpstreamRequestID: resp.Header.Get("x-request-id"), Kind: "stream_error", Message: sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(body))})
 	return &UpstreamFailoverError{StatusCode: status, ResponseBody: body}
 }

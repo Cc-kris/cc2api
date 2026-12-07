@@ -53,7 +53,9 @@ func (s *GatewayService) doAnthropicCompatUpstream(ctx context.Context, c *gin.C
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		_ = resp.Body.Close()
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-			Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+			ProxyID:   opsUpstreamProxyID(account),
+			ProxyName: opsUpstreamProxyName(account),
+			Platform:  account.Platform, AccountID: account.ID, AccountName: account.Name,
 			UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
 			Kind: "retry", Message: sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(body)),
 		})

@@ -148,6 +148,8 @@ func (s *GatewayService) ForwardAsResponses(
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			ProxyID:            opsUpstreamProxyID(account),
+			ProxyName:          opsUpstreamProxyName(account),
 			Platform:           account.Platform,
 			AccountID:          account.ID,
 			AccountName:        account.Name,
@@ -185,6 +187,8 @@ func (s *GatewayService) ForwardAsResponses(
 		contentRejected := isUserContentRejectionBody(respBody)
 		if shouldDisable || (s.shouldFailoverUpstreamError(ctx, resp.StatusCode) && !contentRejected) {
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				ProxyID:            opsUpstreamProxyID(account),
+				ProxyName:          opsUpstreamProxyName(account),
 				Platform:           account.Platform,
 				AccountID:          account.ID,
 				AccountName:        account.Name,

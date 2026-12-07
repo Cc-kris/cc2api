@@ -131,18 +131,8 @@ func openAIImagesDetachUpstreamContext(ctx context.Context, timeout time.Duratio
 	return detachedCtx, func() { timer.Stop() }
 }
 
-// 8. opsUpstreamProxyID / opsUpstreamProxyName 适配
-// 本地没有，这里提供适配版本
-func opsUpstreamProxyID(account *Account) *int64 {
-	if account == nil {
-		return nil
-	}
-	return account.ProxyID
-}
-
-func opsUpstreamProxyName(account *Account) string {
-	return ""
-}
+// 8. opsUpstreamProxyID / opsUpstreamProxyName 的真实实现在 ops_upstream_context.go（V08-T39）。
+// 原先这里的适配桩已移除，避免同名函数重复定义。
 
 // 9. Context helper functions (上游新增，本地没有)
 // ResolvedTargetPlatformFromContext 和 ResolvedUpstreamModelFromContext 本地无实现

@@ -121,7 +121,9 @@ func (s *OpenAIGatewayService) newOpenAIAccountAccessStateFailover(ctx context.C
 		limit.handleAuthError(stateCtx, account, openAIHTTPAccessStateMessage)
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-		Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+		ProxyID:   opsUpstreamProxyID(account),
+		ProxyName: opsUpstreamProxyName(account),
+		Platform:  account.Platform, AccountID: account.ID, AccountName: account.Name,
 		UpstreamStatusCode: status, UpstreamRequestID: requestID,
 		Passthrough: passthrough, Kind: "failover", Message: openAIHTTPAccessStateMessage,
 	})

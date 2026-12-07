@@ -2964,9 +2964,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			// Record WS upstream error so OpsErrorLoggerMiddleware can persist it.
 			// WS requests have HTTP 101 status, which bypasses the normal error path.
 			if closeStatus != "" && closeStatus != "-" {
+				wsProxyID, wsProxyName := service.OpsUpstreamWSProxyAttribution(account)
 				service.AppendOpsUpstreamError(c, service.OpsUpstreamErrorEvent{
 					AccountID: account.ID,
 					Platform:  account.Platform,
+					ProxyID:   wsProxyID,
+					ProxyName: wsProxyName,
 					Kind:      "ws_error",
 					Message:   closeReason,
 					Detail:    closeStatus,
@@ -3712,10 +3715,12 @@ func (h *OpenAIGatewayHandler) mapUpstreamError(statusCode int) (int, string, st
 // handleStreamingAwareError handles errors that may occur after streaming has started
 func (h *OpenAIGatewayHandler) handleStreamingAwareError(c *gin.Context, status int, errType, message string, streamStarted bool) {
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+		service.MarkOpsStreamError(c, errType, message, status)
 		service.WriteOpenAICompactSSEFailureMessage(c, status, errType, message)
 		return
 	}
 	if streamStarted {
+		service.MarkOpsStreamError(c, errType, message, status)
 		// /v1/responses 的严格 SDK（Codex CLI）要求终止事件必须属于
 		// response.completed/failed/incomplete/cancelled 集合。
 		// 通用 `event: error` 帧不被识别为终止事件，会导致
@@ -3747,10 +3752,12 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareError(c *gin.Context, status 
 // 走通用映射会丢失这一语义，客户端只能拿到模糊的 502。
 func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, status int, errType, code, message string, streamStarted bool) {
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+		service.MarkOpsStreamError(c, errType, message, status)
 		service.WriteOpenAICompactSSEFailureMessage(c, status, errType, message)
 		return
 	}
 	if streamStarted {
+		service.MarkOpsStreamError(c, errType, message, status)
 		if inboundIsResponses(c) {
 			if writeResponsesFailedSSE(c, errType, message) {
 				return
