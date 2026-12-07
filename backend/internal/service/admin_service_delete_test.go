@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -754,6 +756,8 @@ func TestAdminService_DeleteUser_AdminGuard(t *testing.T) {
 
 	err := svc.DeleteUser(context.Background(), 1)
 	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+	require.Equal(t, "ADMIN_DELETE_FORBIDDEN", infraerrors.Reason(err))
 	require.ErrorContains(t, err, "cannot delete admin user")
 	require.Empty(t, repo.deletedIDs)
 }

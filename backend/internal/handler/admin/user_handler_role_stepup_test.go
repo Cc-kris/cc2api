@@ -19,11 +19,27 @@ import (
 type roleStepUpAdminServiceStub struct {
 	*stubAdminService
 	lastCreateInput *service.CreateUserInput
+	updateErr       error
+	deleteErr       error
 }
 
 func (s *roleStepUpAdminServiceStub) CreateUser(ctx context.Context, input *service.CreateUserInput) (*service.User, error) {
 	s.lastCreateInput = input
 	return s.stubAdminService.CreateUser(ctx, input)
+}
+
+func (s *roleStepUpAdminServiceStub) UpdateUser(ctx context.Context, id int64, input *service.UpdateUserInput) (*service.User, error) {
+	if s.updateErr != nil {
+		return nil, s.updateErr
+	}
+	return s.stubAdminService.UpdateUser(ctx, id, input)
+}
+
+func (s *roleStepUpAdminServiceStub) DeleteUser(ctx context.Context, id int64) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	return s.stubAdminService.DeleteUser(ctx, id)
 }
 
 // 角色提升为管理员的 step-up 门控条件测试。
@@ -52,6 +68,7 @@ func setupRoleStepUpRouter(t *testing.T, actorAdminID int64) (*gin.Engine, *role
 	h := NewUserHandler(adminSvc, nil, nil, nil, nil, nil, nil)
 	router.POST("/api/v1/admin/users", h.Create)
 	router.PUT("/api/v1/admin/users/:id", h.Update)
+	router.DELETE("/api/v1/admin/users/:id", h.Delete)
 	return router, adminSvc
 }
 
@@ -170,5 +187,57 @@ func TestCreateUserBalancePointerSemantics(t *testing.T) {
 		require.NotNil(t, svc.lastCreateInput)
 		require.NotNil(t, svc.lastCreateInput.Balance)
 		require.Equal(t, 0.0, *svc.lastCreateInput.Balance)
+	})
+}
+
+func TestAdminUserHandler_AdminProtectionReturns400Contract(t *testing.T) {
+	type errorEnvelope struct {
+		Code    int    `json:"code"`
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+	}
+
+	t.Run("disable admin returns 400 ADMIN_DISABLE_FORBIDDEN", func(t *testing.T) {
+		router, svc := setupRoleStepUpRouter(t, 1)
+		svc.updateErr = service.ErrAdminDisableForbidden
+
+		rec := doRoleJSON(t, router, http.MethodPut, "/api/v1/admin/users/2", map[string]any{"status": "disabled"})
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+
+		var body errorEnvelope
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, http.StatusBadRequest, body.Code)
+		require.Equal(t, "ADMIN_DISABLE_FORBIDDEN", body.Reason)
+		require.Contains(t, body.Message, "cannot disable admin user")
+	})
+
+	t.Run("demote last admin returns 400 LAST_ADMIN_DEMOTE_FORBIDDEN", func(t *testing.T) {
+		router, svc := setupRoleStepUpRouter(t, 1)
+		svc.updateErr = service.ErrLastAdminDemoteForbidden
+
+		rec := doRoleJSON(t, router, http.MethodPut, "/api/v1/admin/users/2", map[string]any{"role": "user"})
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+
+		var body errorEnvelope
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, http.StatusBadRequest, body.Code)
+		require.Equal(t, "LAST_ADMIN_DEMOTE_FORBIDDEN", body.Reason)
+		require.Contains(t, body.Message, "cannot demote the last admin user")
+	})
+
+	t.Run("delete admin returns 400 ADMIN_DELETE_FORBIDDEN", func(t *testing.T) {
+		router, svc := setupRoleStepUpRouter(t, 1)
+		svc.deleteErr = service.ErrAdminDeleteForbidden
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/users/2", nil)
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+
+		var body errorEnvelope
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, http.StatusBadRequest, body.Code)
+		require.Equal(t, "ADMIN_DELETE_FORBIDDEN", body.Reason)
+		require.Contains(t, body.Message, "cannot delete admin user")
 	})
 }

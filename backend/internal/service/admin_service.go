@@ -868,6 +868,12 @@ func (s *adminServiceImpl) GetUser(ctx context.Context, id int64) (*User, error)
 // ErrLastAdminDemoteForbidden is returned when attempting to demote the last active admin user.
 var ErrLastAdminDemoteForbidden = infraerrors.BadRequest("LAST_ADMIN_DEMOTE_FORBIDDEN", "cannot demote the last admin user")
 
+// ErrAdminDisableForbidden is returned when attempting to disable an admin user.
+var ErrAdminDisableForbidden = infraerrors.BadRequest("ADMIN_DISABLE_FORBIDDEN", "cannot disable admin user; change the role to user first")
+
+// ErrAdminDeleteForbidden is returned when attempting to delete an admin user.
+var ErrAdminDeleteForbidden = infraerrors.BadRequest("ADMIN_DELETE_FORBIDDEN", "cannot delete admin user; change the role to user first")
+
 // normalizeUserRole 校验并归一化角色输入。
 // 空字符串返回 fallback(未提供时的默认角色);仅接受规范角色值(admin/user/ops/business/support)，
 // 非法值(含旧别名)在写入时返回错误。
@@ -996,7 +1002,7 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 
 	// Protect admin users: cannot disable admin accounts
 	if user.Role == "admin" && input.Status == "disabled" {
-		return nil, errors.New("cannot disable admin user")
+		return nil, ErrAdminDisableForbidden
 	}
 
 	oldConcurrency := user.Concurrency
@@ -1114,7 +1120,7 @@ func (s *adminServiceImpl) DeleteUser(ctx context.Context, id int64) error {
 		return err
 	}
 	if user.Role == "admin" {
-		return errors.New("cannot delete admin user")
+		return ErrAdminDeleteForbidden
 	}
 
 	apiKeys, err := s.listUserAPIKeysForDeletion(ctx, id)
