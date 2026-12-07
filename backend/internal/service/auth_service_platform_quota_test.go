@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 )
 
 // fakeInsertRecorder 记录 BulkInsertInitial 调用，实现 UserPlatformQuotaRepository port。
@@ -85,6 +87,34 @@ func TestSnapshotPlatformQuotaDefaults_PassesToRepoBulkInsert(t *testing.T) {
 		if _, ok := byPlatform[p]; ok {
 			t.Errorf("platform %q has no configured limit and must not get a row", p)
 		}
+	}
+}
+
+// TestSnapshotPlatformQuotaDefaults_DetachesCallerTransaction 锁定事务隔离不变量：
+// 平台配额快照是 best-effort，必须脱离调用方事务执行——这样它失败也不会把
+// 调用方的注册主事务标记为 aborted。
+func TestSnapshotPlatformQuotaDefaults_DetachesCallerTransaction(t *testing.T) {
+	fakeRepo := &fakeInsertRecorder{}
+	s := &AuthService{userPlatformQuotaRepo: fakeRepo}
+
+	five := 5.0
+	plan := &signupGrantPlan{
+		PlatformQuotas: map[string]*DefaultPlatformQuotaSetting{
+			"anthropic": {DailyLimitUSD: &five},
+		},
+	}
+
+	txCtx := dbent.NewTxContext(context.Background(), &dbent.Tx{})
+
+	if err := s.snapshotPlatformQuotaDefaults(txCtx, 999, plan); err != nil {
+		t.Fatalf("snapshot should not error (fail-open): %v", err)
+	}
+
+	if fakeRepo.lastCtx == nil {
+		t.Fatal("expected BulkInsertInitial to be called")
+	}
+	if dbent.TxFromContext(fakeRepo.lastCtx) != nil {
+		t.Error("快照必须脱离调用方事务执行（best-effort，失败不得毒化注册事务），但 repo 收到了仍携带事务的 ctx")
 	}
 }
 
