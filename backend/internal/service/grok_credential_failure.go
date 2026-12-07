@@ -645,6 +645,8 @@ func (s *OpenAIGatewayService) newGrokCredentialFailover(c *gin.Context, account
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		Platform:  PlatformGrok,
 		AccountID: account.ID,
+		ProxyID:   nil,
+		ProxyName: opsProxyNameUnknown,
 		Stage:     string(GatewayFailureStageAccountAuth),
 		Scope:     string(class.scope),
 		Reason:    string(class.reason),

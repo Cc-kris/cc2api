@@ -62,7 +62,9 @@ func canReleaseChatPrelude(detector *openAIChatSilentRefusalDetector, requireUsa
 func newGrokMissingUsageFailoverError(c *gin.Context, account *Account, requestID string) *UpstreamFailoverError {
 	setOpsUpstreamError(c, http.StatusBadGateway, GrokMissingUsageMessage, "")
 	event := OpsUpstreamErrorEvent{
-		Platform: PlatformGrok, UpstreamStatusCode: http.StatusBadGateway,
+		ProxyID:   opsUpstreamProxyID(account),
+		ProxyName: opsUpstreamProxyName(account),
+		Platform:  PlatformGrok, UpstreamStatusCode: http.StatusBadGateway,
 		UpstreamRequestID: requestID, Kind: "failover", Message: GrokMissingUsageMessage,
 	}
 	if account != nil {

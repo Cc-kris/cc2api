@@ -44,6 +44,8 @@ func (s *GeminiMessagesCompatService) handleVertexServiceAccountNotFound(ctx con
 		Platform:    account.Platform,
 		AccountID:   account.ID,
 		AccountName: account.Name,
+		ProxyID:     nil,
+		ProxyName:   opsProxyNameUnknown,
 		Kind:        "failover",
 		Stage:       string(GatewayFailureStageAccountAuth),
 		Scope:       string(GatewayFailureScopeAccount),
