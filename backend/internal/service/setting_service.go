@@ -183,6 +183,7 @@ type WebSearchManagerBuilder func(cfg *WebSearchEmulationConfig, proxyURLs map[i
 
 // SettingService 系统设置服务
 type SettingService struct {
+	scopedAdminKeyRepo             ScopedAdminKeyRepository
 	settingRepo                    SettingRepository
 	grokSettingsMu                 sync.Mutex
 	defaultSubGroupReader          DefaultSubscriptionGroupReader
