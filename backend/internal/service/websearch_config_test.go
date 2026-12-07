@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/websearch"
@@ -16,6 +17,15 @@ type webSearchMissingSettingRepo struct {
 
 func (r *webSearchMissingSettingRepo) GetValue(context.Context, string) (string, error) {
 	return "", ErrSettingNotFound
+}
+
+type webSearchErrorSettingRepo struct {
+	*mockSettingRepo
+	err error
+}
+
+func (r *webSearchErrorSettingRepo) GetValue(context.Context, string) (string, error) {
+	return "", r.err
 }
 
 // --- validateWebSearchConfig ---
@@ -114,6 +124,20 @@ func TestGetWebSearchEmulationConfig_MissingSettingUsesDisabledDefault(t *testin
 	cfg, err := svc.GetWebSearchEmulationConfig(context.Background())
 
 	require.NoError(t, err)
+	require.False(t, cfg.Enabled)
+	require.Empty(t, cfg.Providers)
+}
+
+func TestGetWebSearchEmulationConfig_NonNotFoundErrorReturned(t *testing.T) {
+	clearGlobalWebSearchConfig()
+	defer clearGlobalWebSearchConfig()
+
+	dbErr := errors.New("db connection refused")
+	svc := &SettingService{settingRepo: &webSearchErrorSettingRepo{mockSettingRepo: newMockSettingRepo(), err: dbErr}}
+	cfg, err := svc.GetWebSearchEmulationConfig(context.Background())
+
+	require.ErrorIs(t, err, dbErr)
+	require.NotNil(t, cfg)
 	require.False(t, cfg.Enabled)
 	require.Empty(t, cfg.Providers)
 }
