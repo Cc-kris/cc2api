@@ -16,10 +16,14 @@
       :placeholder="t('auth.passwordPlaceholder')"
       :disabled="isSubmitting"
     />
-    <div v-if="turnstileEnabled && turnstileSiteKey" class="space-y-2">
+    <div v-if="captchaEnabled" class="space-y-2">
       <TurnstileWidget
         ref="turnstileRef"
-        :site-key="turnstileSiteKey"
+        :turnstile-enabled="turnstileEnabled"
+        :turnstile-site-key="turnstileSiteKey"
+        :tencent-enabled="tencentCaptchaEnabled"
+        :tencent-app-id="tencentCaptchaAppId"
+        :tencent-region="tencentCaptchaRegion"
         @verify="onTurnstileVerify"
         @expire="onTurnstileExpire"
         @error="onTurnstileError"
@@ -88,9 +92,9 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import TurnstileWidget from '@/components/TurnstileWidget.vue'
+import TurnstileWidget from '@/components/CaptchaChallenge.vue'
 import { getPublicSettings, sendPendingOAuthVerifyCode } from '@/api/auth'
 import { useAppStore } from '@/stores'
 
@@ -98,6 +102,9 @@ export type PendingOAuthCreateAccountPayload = {
   email: string
   password: string
   verifyCode: string
+  turnstileToken?: string
+  tencentCaptchaTicket?: string
+  tencentCaptchaRandstr?: string
   invitationCode?: string
 }
 
@@ -127,8 +134,17 @@ const countdown = ref(0)
 const invitationCodeEnabled = ref(false)
 const turnstileEnabled = ref(false)
 const turnstileSiteKey = ref('')
+const tencentCaptchaEnabled = ref(false)
+const tencentCaptchaAppId = ref('')
+const tencentCaptchaRegion = ref('cn')
 const turnstileToken = ref('')
+const tencentCaptchaRandstr = ref('')
 const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
+const captchaEnabled = computed(
+  () =>
+    (turnstileEnabled.value && Boolean(turnstileSiteKey.value)) ||
+    (tencentCaptchaEnabled.value && Boolean(tencentCaptchaAppId.value))
+)
 
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 
@@ -151,6 +167,9 @@ watch(
   value => {
     if (value) {
       appStore.showError(value)
+      if (captchaEnabled.value) {
+        resetTurnstile()
+      }
     }
   }
 )
@@ -188,22 +207,37 @@ function getRequestErrorMessage(error: unknown, fallback: string): string {
 
 function resetTurnstile() {
   turnstileToken.value = ''
+  tencentCaptchaRandstr.value = ''
   turnstileRef.value?.reset()
 }
 
-function onTurnstileVerify(token: string) {
+function onTurnstileVerify(token: string, randstr = '') {
   turnstileToken.value = token
+  tencentCaptchaRandstr.value = randstr
   sendCodeError.value = ''
 }
 
 function onTurnstileExpire() {
   turnstileToken.value = ''
+  tencentCaptchaRandstr.value = ''
   sendCodeError.value = t('auth.turnstileExpired')
 }
 
 function onTurnstileError() {
   turnstileToken.value = ''
+  tencentCaptchaRandstr.value = ''
   sendCodeError.value = t('auth.turnstileFailed')
+}
+
+async function acquireTencentProof(): Promise<boolean> {
+  if (!tencentCaptchaEnabled.value) return true
+
+  const proof = await turnstileRef.value?.verifyAction()
+  if (!proof) return false
+
+  turnstileToken.value = proof.token
+  tencentCaptchaRandstr.value = proof.randstr
+  return true
 }
 
 async function handleSendCode() {
@@ -217,6 +251,10 @@ async function handleSendCode() {
     return
   }
 
+  if (!(await acquireTencentProof())) {
+    return
+  }
+
   isSendingCode.value = true
   sendCodeError.value = ''
   sendCodeSuccess.value = false
@@ -224,21 +262,23 @@ async function handleSendCode() {
   try {
     const response = await sendPendingOAuthVerifyCode({
       email: trimmedEmail,
-      turnstile_token: turnstileEnabled.value ? turnstileToken.value : undefined
+      turnstile_token: turnstileEnabled.value ? turnstileToken.value : undefined,
+      tencent_captcha_ticket: tencentCaptchaEnabled.value ? turnstileToken.value : undefined,
+      tencent_captcha_randstr: tencentCaptchaEnabled.value ? tencentCaptchaRandstr.value : undefined
     })
     sendCodeSuccess.value = true
     startCountdown(response.countdown)
-    if (turnstileEnabled.value) {
-      resetTurnstile()
-    }
   } catch (error: unknown) {
     sendCodeError.value = getRequestErrorMessage(error, t('auth.sendCodeFailed'))
   } finally {
+    if (captchaEnabled.value) {
+      resetTurnstile()
+    }
     isSendingCode.value = false
   }
 }
 
-function handleSubmit() {
+async function handleSubmit() {
   const trimmedEmail = email.value.trim()
   if (!trimmedEmail || password.value.length < 6) {
     return
@@ -253,12 +293,27 @@ function handleSubmit() {
     return
   }
 
+  if (!(await acquireTencentProof())) {
+    return
+  }
+
   emit('submit', {
     email: trimmedEmail,
     password: password.value,
     verifyCode: verifyCode.value.trim(),
+    ...(turnstileEnabled.value && turnstileToken.value ? { turnstileToken: turnstileToken.value } : {}),
+    ...(tencentCaptchaEnabled.value && turnstileToken.value
+      ? {
+          tencentCaptchaTicket: turnstileToken.value,
+          tencentCaptchaRandstr: tencentCaptchaRandstr.value
+        }
+      : {}),
     invitationCode: invitationCode.value.trim() || undefined
   })
+
+  if (tencentCaptchaEnabled.value) {
+    resetTurnstile()
+  }
 }
 
 function emitSwitchToBind() {
@@ -271,10 +326,16 @@ onMounted(async () => {
     invitationCodeEnabled.value = settings.invitation_code_enabled === true
     turnstileEnabled.value = settings.turnstile_enabled === true
     turnstileSiteKey.value = settings.turnstile_site_key || ''
+    tencentCaptchaEnabled.value = settings.tencent_captcha_enabled === true
+    tencentCaptchaAppId.value = settings.tencent_captcha_app_id || ''
+    tencentCaptchaRegion.value = settings.tencent_captcha_region || 'cn'
   } catch {
     invitationCodeEnabled.value = false
     turnstileEnabled.value = false
     turnstileSiteKey.value = ''
+    tencentCaptchaEnabled.value = false
+    tencentCaptchaAppId.value = ''
+    tencentCaptchaRegion.value = 'cn'
   }
 })
 

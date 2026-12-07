@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -165,6 +166,12 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		TurnstileEnabled:                        settings.TurnstileEnabled,
 		TurnstileSiteKey:                        settings.TurnstileSiteKey,
 		TurnstileSecretKeyConfigured:            settings.TurnstileSecretKeyConfigured,
+		TencentCaptchaEnabled:                   settings.TencentCaptchaEnabled,
+		TencentCaptchaAppID:                     settings.TencentCaptchaAppID,
+		TencentCaptchaAppSecretKeyConfigured:    settings.TencentCaptchaAppSecretKeyConfigured,
+		TencentCaptchaCloudSecretIDConfigured:   settings.TencentCaptchaCloudSecretIDConfigured,
+		TencentCaptchaCloudSecretKeyConfigured:  settings.TencentCaptchaCloudSecretKeyConfigured,
+		TencentCaptchaRegion:                    settings.TencentCaptchaRegion,
 		APIKeyACLTrustForwardedIP:               settings.APIKeyACLTrustForwardedIP,
 		ForwardedClientIPHeaders:                nonNilStringSlice(settings.ForwardedClientIPHeaders),
 		LinuxDoConnectEnabled:                   settings.LinuxDoConnectEnabled,
@@ -470,6 +477,14 @@ type UpdateSettingsRequest struct {
 	TurnstileSiteKey   string `json:"turnstile_site_key"`
 	TurnstileSecretKey string `json:"turnstile_secret_key"`
 
+	// 腾讯天御验证码设置
+	TencentCaptchaEnabled        bool   `json:"tencent_captcha_enabled"`
+	TencentCaptchaAppID          string `json:"tencent_captcha_app_id"`
+	TencentCaptchaAppSecretKey   string `json:"tencent_captcha_app_secret_key"`
+	TencentCaptchaCloudSecretID  string `json:"tencent_captcha_cloud_secret_id"`
+	TencentCaptchaCloudSecretKey string `json:"tencent_captcha_cloud_secret_key"`
+	TencentCaptchaRegion         string `json:"tencent_captcha_region"`
+
 	// API Key IP 访问控制设置
 	APIKeyACLTrustForwardedIP *bool     `json:"api_key_acl_trust_forwarded_ip"`
 	ForwardedClientIPHeaders  *[]string `json:"forwarded_client_ip_headers"`
@@ -747,6 +762,13 @@ type UpdateSettingsRequest struct {
 	AuthSourceDingTalkPlatformQuotas map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_dingtalk_platform_quotas"`
 }
 
+func settingsAuditRequest(req UpdateSettingsRequest) UpdateSettingsRequest {
+	req.TencentCaptchaAppSecretKey = strings.TrimSpace(req.TencentCaptchaAppSecretKey)
+	req.TencentCaptchaCloudSecretID = strings.TrimSpace(req.TencentCaptchaCloudSecretID)
+	req.TencentCaptchaCloudSecretKey = strings.TrimSpace(req.TencentCaptchaCloudSecretKey)
+	return req
+}
+
 // UpdateSettings 更新系统设置
 // PUT /api/v1/admin/settings
 func (h *SettingHandler) UpdateSettings(c *gin.Context) {
@@ -759,6 +781,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	auditReq := settingsAuditRequest(req)
 
 	previousSettings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
@@ -827,6 +850,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	req.SMTPPassword = strings.TrimSpace(req.SMTPPassword)
 	req.SMTPFrom = strings.TrimSpace(req.SMTPFrom)
 	req.SMTPFromName = strings.TrimSpace(req.SMTPFromName)
+	req.TencentCaptchaAppID = strings.TrimSpace(req.TencentCaptchaAppID)
+	req.TencentCaptchaAppSecretKey = strings.TrimSpace(req.TencentCaptchaAppSecretKey)
+	req.TencentCaptchaCloudSecretID = strings.TrimSpace(req.TencentCaptchaCloudSecretID)
+	req.TencentCaptchaCloudSecretKey = strings.TrimSpace(req.TencentCaptchaCloudSecretKey)
 	if req.SMTPPort <= 0 {
 		req.SMTPPort = 587
 	}
@@ -892,6 +919,30 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
+	if _, sent := supplied["turnstile_enabled"]; !sent {
+		req.TurnstileEnabled = previousSettings.TurnstileEnabled
+	}
+	if _, sent := supplied["turnstile_site_key"]; !sent {
+		req.TurnstileSiteKey = previousSettings.TurnstileSiteKey
+	}
+	if _, sent := supplied["tencent_captcha_enabled"]; !sent {
+		req.TencentCaptchaEnabled = previousSettings.TencentCaptchaEnabled
+	}
+	if _, sent := supplied["tencent_captcha_app_id"]; !sent {
+		req.TencentCaptchaAppID = previousSettings.TencentCaptchaAppID
+	}
+	// 天御站点 normalize：未发送保留已存值，非法值一律按中国站落库
+	if _, sent := supplied["tencent_captcha_region"]; !sent {
+		req.TencentCaptchaRegion = previousSettings.TencentCaptchaRegion
+	}
+	if req.TencentCaptchaRegion != service.TencentCaptchaRegionINTL {
+		req.TencentCaptchaRegion = service.TencentCaptchaRegionCN
+	}
+	if req.TurnstileEnabled && req.TencentCaptchaEnabled {
+		response.BadRequest(c, "Cloudflare Turnstile and Tencent Captcha cannot be enabled at the same time")
+		return
+	}
+
 	// Turnstile 参数验证
 	if req.TurnstileEnabled {
 		// 检查必填字段
@@ -916,6 +967,35 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				response.ErrorFrom(c, err)
 				return
 			}
+		}
+	}
+
+	if req.TencentCaptchaEnabled {
+		appID, err := strconv.ParseUint(req.TencentCaptchaAppID, 10, 64)
+		if err != nil || appID == 0 {
+			response.BadRequest(c, "Tencent Captcha CaptchaAppId must be a positive integer when enabled")
+			return
+		}
+		if req.TencentCaptchaAppSecretKey == "" {
+			req.TencentCaptchaAppSecretKey = previousSettings.TencentCaptchaAppSecretKey
+		}
+		if req.TencentCaptchaCloudSecretID == "" {
+			req.TencentCaptchaCloudSecretID = previousSettings.TencentCaptchaCloudSecretID
+		}
+		if req.TencentCaptchaCloudSecretKey == "" {
+			req.TencentCaptchaCloudSecretKey = previousSettings.TencentCaptchaCloudSecretKey
+		}
+		if req.TencentCaptchaAppSecretKey == "" {
+			response.BadRequest(c, "Tencent Captcha AppSecretKey is required when enabled")
+			return
+		}
+		if req.TencentCaptchaCloudSecretID == "" {
+			response.BadRequest(c, "Tencent Cloud SecretId is required when Tencent Captcha is enabled")
+			return
+		}
+		if req.TencentCaptchaCloudSecretKey == "" {
+			response.BadRequest(c, "Tencent Cloud SecretKey is required when Tencent Captcha is enabled")
+			return
 		}
 	}
 
@@ -1677,6 +1757,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TurnstileEnabled:                      req.TurnstileEnabled,
 		TurnstileSiteKey:                      req.TurnstileSiteKey,
 		TurnstileSecretKey:                    req.TurnstileSecretKey,
+		TencentCaptchaEnabled:                 req.TencentCaptchaEnabled,
+		TencentCaptchaAppID:                   req.TencentCaptchaAppID,
+		TencentCaptchaAppSecretKey:            req.TencentCaptchaAppSecretKey,
+		TencentCaptchaCloudSecretID:           req.TencentCaptchaCloudSecretID,
+		TencentCaptchaCloudSecretKey:          req.TencentCaptchaCloudSecretKey,
+		TencentCaptchaRegion:                  req.TencentCaptchaRegion,
 		APIKeyACLTrustForwardedIP: func() bool {
 			if req.APIKeyACLTrustForwardedIP != nil {
 				return *req.APIKeyACLTrustForwardedIP
@@ -2171,7 +2257,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	// The write is committed at this point. Record the actual persisted state before
 	// optional Fast Policy or payment side effects so a later failure cannot hide an
 	// applied change from the audit log.
-	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, req)
+	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, auditReq)
 
 	// Update OpenAI fast policy (stored under dedicated key, only when provided).
 	if req.OpenAIFastPolicySettings != nil {
@@ -2278,6 +2364,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TurnstileEnabled:                        updatedSettings.TurnstileEnabled,
 		TurnstileSiteKey:                        updatedSettings.TurnstileSiteKey,
 		TurnstileSecretKeyConfigured:            updatedSettings.TurnstileSecretKeyConfigured,
+		TencentCaptchaEnabled:                   updatedSettings.TencentCaptchaEnabled,
+		TencentCaptchaAppID:                     updatedSettings.TencentCaptchaAppID,
+		TencentCaptchaAppSecretKeyConfigured:    updatedSettings.TencentCaptchaAppSecretKeyConfigured,
+		TencentCaptchaCloudSecretIDConfigured:   updatedSettings.TencentCaptchaCloudSecretIDConfigured,
+		TencentCaptchaCloudSecretKeyConfigured:  updatedSettings.TencentCaptchaCloudSecretKeyConfigured,
+		TencentCaptchaRegion:                    updatedSettings.TencentCaptchaRegion,
 		APIKeyACLTrustForwardedIP:               updatedSettings.APIKeyACLTrustForwardedIP,
 		ForwardedClientIPHeaders:                nonNilStringSlice(updatedSettings.ForwardedClientIPHeaders),
 		LinuxDoConnectEnabled:                   updatedSettings.LinuxDoConnectEnabled,
@@ -2617,6 +2709,24 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if req.TurnstileSecretKey != "" {
 		changed = append(changed, "turnstile_secret_key")
+	}
+	if before.TencentCaptchaEnabled != after.TencentCaptchaEnabled {
+		changed = append(changed, "tencent_captcha_enabled")
+	}
+	if before.TencentCaptchaAppID != after.TencentCaptchaAppID {
+		changed = append(changed, "tencent_captcha_app_id")
+	}
+	if req.TencentCaptchaAppSecretKey != "" {
+		changed = append(changed, "tencent_captcha_app_secret_key")
+	}
+	if req.TencentCaptchaCloudSecretID != "" {
+		changed = append(changed, "tencent_captcha_cloud_secret_id")
+	}
+	if req.TencentCaptchaCloudSecretKey != "" {
+		changed = append(changed, "tencent_captcha_cloud_secret_key")
+	}
+	if before.TencentCaptchaRegion != after.TencentCaptchaRegion {
+		changed = append(changed, "tencent_captcha_region")
 	}
 	if before.APIKeyACLTrustForwardedIP != after.APIKeyACLTrustForwardedIP {
 		changed = append(changed, "api_key_acl_trust_forwarded_ip")

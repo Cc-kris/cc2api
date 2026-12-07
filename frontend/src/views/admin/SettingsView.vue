@@ -1836,7 +1836,11 @@
                     {{ t("admin.settings.turnstile.enableTurnstileHint") }}
                   </p>
                 </div>
-                <Toggle v-model="form.turnstile_enabled" />
+                <Toggle
+                  v-model="form.turnstile_enabled"
+                  data-testid="turnstile-enabled-toggle"
+                  @update:model-value="onTurnstileToggle"
+                />
               </div>
 
               <!-- Turnstile Keys - Only show when enabled -->
@@ -1891,6 +1895,187 @@
                       }}
                     </p>
                   </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 腾讯天御验证码设置 -->
+          <div class="card">
+            <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                {{ t("admin.settings.tencentCaptcha.title") }}
+              </h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                {{ t("admin.settings.tencentCaptcha.description") }}
+              </p>
+            </div>
+            <div class="space-y-5 p-6">
+              <div class="flex items-center justify-between gap-6">
+                <div>
+                  <label class="font-medium text-gray-900 dark:text-white">
+                    {{ t("admin.settings.tencentCaptcha.enable") }}
+                  </label>
+                  <p class="text-sm text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.tencentCaptcha.enableHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  v-model="form.tencent_captcha_enabled"
+                  data-testid="tencent-captcha-enabled-toggle"
+                  @update:model-value="onTencentCaptchaToggle"
+                />
+              </div>
+
+              <div
+                v-if="form.tencent_captcha_enabled"
+                class="border-t border-gray-100 pt-4 dark:border-dark-700"
+              >
+                <div class="mb-6 max-w-sm">
+                  <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.tencentCaptcha.region") }}
+                  </label>
+                  <div class="grid grid-cols-2 gap-2 rounded-lg bg-gray-100 p-1 dark:bg-dark-700">
+                    <button
+                      type="button"
+                      data-testid="tencent-captcha-region-cn"
+                      class="inline-flex items-center justify-center rounded-md px-3 py-1.5 text-sm font-medium transition"
+                      :class="
+                        form.tencent_captcha_region !== 'intl'
+                          ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                          : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
+                      "
+                      @click="form.tencent_captcha_region = 'cn'"
+                    >
+                      {{ t("admin.settings.tencentCaptcha.regionCn") }}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="tencent-captcha-region-intl"
+                      class="inline-flex items-center justify-center rounded-md px-3 py-1.5 text-sm font-medium transition"
+                      :class="
+                        form.tencent_captcha_region === 'intl'
+                          ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                          : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
+                      "
+                      @click="form.tencent_captcha_region = 'intl'"
+                    >
+                      {{ t("admin.settings.tencentCaptcha.regionIntl") }}
+                    </button>
+                  </div>
+                  <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.tencentCaptcha.regionHint") }}
+                  </p>
+                </div>
+                <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
+                  <div class="md:col-span-2">
+                    <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+                      {{ t("admin.settings.tencentCaptcha.appCredentialsTitle") }}
+                    </h3>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.tencentCaptcha.appCredentialsHint") }}
+                    </p>
+                  </div>
+                  <div>
+                    <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                      {{ t("admin.settings.tencentCaptcha.appId") }}
+                    </label>
+                    <input
+                      v-model="form.tencent_captcha_app_id"
+                      type="text"
+                      inputmode="numeric"
+                      class="input font-mono text-sm"
+                      placeholder="123456789"
+                    />
+                  </div>
+                  <div>
+                    <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                      {{ t("admin.settings.tencentCaptcha.appSecretKey") }}
+                    </label>
+                    <input
+                      v-model="form.tencent_captcha_app_secret_key"
+                      type="password"
+                      autocomplete="new-password"
+                      class="input font-mono text-sm"
+                      :placeholder="t('admin.settings.tencentCaptcha.keepExisting')"
+                    />
+                    <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                      {{ form.tencent_captcha_app_secret_key_configured ? t("admin.settings.tencentCaptcha.configured") : t("admin.settings.tencentCaptcha.required") }}
+                    </p>
+                  </div>
+                  <div class="border-t border-gray-100 pt-5 md:col-span-2 dark:border-dark-700">
+                    <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+                      {{ t("admin.settings.tencentCaptcha.cloudCredentialsTitle") }}
+                    </h3>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.tencentCaptcha.cloudCredentialsHint") }}
+                    </p>
+                  </div>
+                  <div>
+                    <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                      {{ t("admin.settings.tencentCaptcha.cloudSecretId") }}
+                    </label>
+                    <input
+                      v-model="form.tencent_captcha_cloud_secret_id"
+                      type="password"
+                      autocomplete="new-password"
+                      class="input font-mono text-sm"
+                      :placeholder="t('admin.settings.tencentCaptcha.keepExisting')"
+                    />
+                    <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                      {{ form.tencent_captcha_cloud_secret_id_configured ? t("admin.settings.tencentCaptcha.configured") : t("admin.settings.tencentCaptcha.required") }}
+                    </p>
+                  </div>
+                  <div>
+                    <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                      {{ t("admin.settings.tencentCaptcha.cloudSecretKey") }}
+                    </label>
+                    <input
+                      v-model="form.tencent_captcha_cloud_secret_key"
+                      type="password"
+                      autocomplete="new-password"
+                      class="input font-mono text-sm"
+                      :placeholder="t('admin.settings.tencentCaptcha.keepExisting')"
+                    />
+                    <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                      {{ form.tencent_captcha_cloud_secret_key_configured ? t("admin.settings.tencentCaptcha.configured") : t("admin.settings.tencentCaptcha.required") }}
+                    </p>
+                  </div>
+                </div>
+                <p class="mt-5 text-xs text-amber-600 dark:text-amber-400">
+                  {{ t("admin.settings.tencentCaptcha.mutualExclusion") }}
+                </p>
+                <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t("admin.settings.tencentCaptcha.camPermissionHint") }}
+                </p>
+                <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t("admin.settings.tencentCaptcha.aidEncryptedHint") }}
+                </p>
+                <div class="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-sm">
+                  <a
+                    :href="tencentCaptchaLinks.console"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-primary-600 hover:text-primary-500"
+                  >
+                    {{ t("admin.settings.tencentCaptcha.openCaptchaConsole") }}
+                  </a>
+                  <a
+                    :href="tencentCaptchaLinks.cloudKeys"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-primary-600 hover:text-primary-500"
+                  >
+                    {{ t("admin.settings.tencentCaptcha.createCloudKeys") }}
+                  </a>
+                  <a
+                    :href="tencentCaptchaLinks.webDocs"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-primary-600 hover:text-primary-500"
+                  >
+                    {{ t("admin.settings.tencentCaptcha.openWebDocs") }}
+                  </a>
                 </div>
               </div>
             </div>
@@ -7969,6 +8154,9 @@ type SettingsForm = Omit<
   smtp_password: string;
   announcement_translation_api_key: string;
   turnstile_secret_key: string;
+  tencent_captcha_app_secret_key: string;
+  tencent_captcha_cloud_secret_id: string;
+  tencent_captcha_cloud_secret_key: string;
   linuxdo_connect_client_secret: string;
   dingtalk_connect_client_secret: string;
   wechat_connect_app_secret: string;
@@ -8089,6 +8277,15 @@ const form = reactive<SettingsForm>({
   turnstile_site_key: "",
   turnstile_secret_key: "",
   turnstile_secret_key_configured: false,
+  tencent_captcha_enabled: false,
+  tencent_captcha_app_id: "",
+  tencent_captcha_app_secret_key: "",
+  tencent_captcha_app_secret_key_configured: false,
+  tencent_captcha_cloud_secret_id: "",
+  tencent_captcha_cloud_secret_id_configured: false,
+  tencent_captcha_cloud_secret_key: "",
+  tencent_captcha_cloud_secret_key_configured: false,
+  tencent_captcha_region: "cn",
   api_key_acl_trust_forwarded_ip: false,
   forwarded_client_ip_headers: [],
   // LinuxDo Connect OAuth 登录
@@ -9080,6 +9277,30 @@ const claudeSyncedVersionLabel = computed(() => {
   });
 });
 
+function onTurnstileToggle(enabled: boolean): void {
+  if (enabled) form.tencent_captcha_enabled = false;
+}
+
+function onTencentCaptchaToggle(enabled: boolean): void {
+  if (enabled) form.turnstile_enabled = false;
+}
+
+// 天御中国站与国际站是两套独立账号体系，控制台与文档入口不通用，
+// 按当前选择的站点给出对应链接，避免管理员在错误的控制台里找不到 CaptchaAppId。
+const tencentCaptchaLinks = computed(() =>
+  form.tencent_captcha_region === "intl"
+    ? {
+        console: "https://console.tencentcloud.com/captcha/graphical",
+        cloudKeys: "https://console.tencentcloud.com/cam/capi",
+        webDocs: "https://www.tencentcloud.com/document/product/1159/49680",
+      }
+    : {
+        console: "https://console.cloud.tencent.com/captcha",
+        cloudKeys: "https://console.cloud.tencent.com/cam/capi",
+        webDocs: "https://cloud.tencent.com/document/product/1110/36841",
+      },
+);
+
 async function loadSettings(): Promise<boolean> {
   loading.value = true;
   loadFailed.value = false;
@@ -9149,6 +9370,9 @@ async function loadSettings(): Promise<boolean> {
     smtpPasswordManuallyEdited.value = false;
     form.announcement_translation_api_key = "";
     form.turnstile_secret_key = "";
+    form.tencent_captcha_app_secret_key = "";
+    form.tencent_captcha_cloud_secret_id = "";
+    form.tencent_captcha_cloud_secret_key = "";
     form.linuxdo_connect_client_secret = "";
     form.dingtalk_connect_client_secret = "";
     form.github_oauth_client_secret = "";
@@ -9609,6 +9833,15 @@ async function saveSettings() {
       turnstile_enabled: form.turnstile_enabled,
       turnstile_site_key: form.turnstile_site_key,
       turnstile_secret_key: form.turnstile_secret_key || undefined,
+      tencent_captcha_enabled: form.tencent_captcha_enabled,
+      tencent_captcha_app_id: form.tencent_captcha_app_id,
+      tencent_captcha_app_secret_key:
+        form.tencent_captcha_app_secret_key || undefined,
+      tencent_captcha_cloud_secret_id:
+        form.tencent_captcha_cloud_secret_id || undefined,
+      tencent_captcha_cloud_secret_key:
+        form.tencent_captcha_cloud_secret_key || undefined,
+      tencent_captcha_region: form.tencent_captcha_region,
       api_key_acl_trust_forwarded_ip: form.api_key_acl_trust_forwarded_ip,
       forwarded_client_ip_headers: form.forwarded_client_ip_headers,
       linuxdo_connect_enabled: form.linuxdo_connect_enabled,
@@ -9884,6 +10117,9 @@ async function saveSettings() {
     smtpPasswordManuallyEdited.value = false;
     form.announcement_translation_api_key = "";
     form.turnstile_secret_key = "";
+    form.tencent_captcha_app_secret_key = "";
+    form.tencent_captcha_cloud_secret_id = "";
+    form.tencent_captcha_cloud_secret_key = "";
     form.linuxdo_connect_client_secret = "";
     form.dingtalk_connect_client_secret = "";
     form.github_oauth_client_secret = "";
