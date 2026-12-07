@@ -269,7 +269,7 @@ func buildAllAdminRoutesForCoverage() map[string]struct{} {
 	// 确保目录中的 finance.* / upstream_finance_protocols.* / upstreams.* 路由同样接受双向覆盖校验。
 	if !moduleflags.FinanceEnabled {
 		finAdmin := v1.Group("/admin")
-		registerFinanceRoutes(finAdmin, h)
+		registerFinanceRoutes(finAdmin, h, noopStepUp)
 		registerUpstreamFinanceProtocolRoutes(finAdmin, h)
 		finWallets := finAdmin.Group("/upstream-wallets")
 		finWallets.POST("/:id/sync-pricing", h.Admin.UpstreamWallet.SyncPricing)
