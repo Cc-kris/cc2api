@@ -18,8 +18,11 @@ const (
 
 // Role constants
 const (
-	RoleAdmin = domain.RoleAdmin
-	RoleUser  = domain.RoleUser
+	RoleAdmin    = domain.RoleAdmin
+	RoleUser     = domain.RoleUser
+	RoleOps      = domain.RoleOps
+	RoleBusiness = domain.RoleBusiness
+	RoleSupport  = domain.RoleSupport
 )
 
 // Affiliate rebate settings

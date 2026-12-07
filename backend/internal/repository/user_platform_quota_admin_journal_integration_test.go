@@ -43,7 +43,7 @@ func TestV06AC70AdminResetAndUpsertPreservePendingQuotaJournal(t *testing.T) {
 	billing := service.NewBillingCacheService(cache, users, nil, nil, nil, nil, cfg, quotas)
 	t.Cleanup(billing.Stop)
 	adminSvc := service.NewAdminService(users, nil, nil, nil, nil, nil, nil, nil, billing, nil, nil, nil, client, nil, nil, nil, nil, nil)
-	h := admin.NewUserHandler(adminSvc, nil, quotas, cache)
+	h := admin.NewUserHandler(adminSvc, nil, quotas, cache, nil, nil, nil)
 	router := gin.New()
 	router.PUT("/admin/users/:id/platform-quotas", h.UpdateUserPlatformQuotas)
 	router.POST("/admin/users/:id/platform-quotas/reset", h.ResetUserPlatformQuotaWindow)
