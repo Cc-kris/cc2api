@@ -30,6 +30,17 @@
         <input v-model="form.username" type="text" class="input" />
       </div>
       <div>
+        <label class="input-label">{{ t('admin.users.form.roleLabel') }}</label>
+        <select v-model="form.role" class="input">
+          <option v-if="legacyRoleOption" :value="legacyRoleOption">
+            {{ legacyRoleOption }}
+          </option>
+          <option v-for="role in CANONICAL_ROLES" :key="role" :value="role">
+            {{ t(`admin.users.roles.${role}`) }}
+          </option>
+        </select>
+      </div>
+      <div>
         <label class="input-label">{{ t('admin.users.notes') }}</label>
         <textarea v-model="form.notes" rows="3" class="input"></textarea>
       </div>
@@ -77,54 +88,104 @@
       </div>
     </template>
   </BaseDialog>
+
+  <!-- 角色提升为管理员时后端要求 step-up 2FA，弹出 TOTP 验证后自动重试 -->
+  <TotpStepUpDialog :controller="stepUp" />
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch } from 'vue'
+import { computed, ref, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useClipboard } from '@/composables/useClipboard'
 import { adminAPI } from '@/api/admin'
-import type { AdminUser, UserAttributeValuesMap, UserTag } from '@/types'
+import type { AdminUser, CanonicalUserRole, UserAttributeValuesMap, UserTag } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import UserAttributeForm from '@/components/user/UserAttributeForm.vue'
 import Icon from '@/components/icons/Icon.vue'
+import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockedMessageKey } from '@/composables/useStepUp'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 
-const props = defineProps<{ show: boolean, user: AdminUser | null }>()
+const CANONICAL_ROLES: CanonicalUserRole[] = ['user', 'admin', 'ops', 'business', 'support']
+const CANONICAL_ROLE_SET = new Set<string>(CANONICAL_ROLES)
+
+const props = defineProps<{ show: boolean; user: AdminUser | null }>()
 const emit = defineEmits(['close', 'success'])
-const { t } = useI18n(); const appStore = useAppStore(); const { copyToClipboard } = useClipboard()
+const { t } = useI18n()
+const appStore = useAppStore()
+const { copyToClipboard } = useClipboard()
 
-const submitting = ref(false); const passwordCopied = ref(false)
+const submitting = ref(false)
+const passwordCopied = ref(false)
 const availableTags = ref<UserTag[]>([])
-const form = reactive({ email: '', password: '', username: '', notes: '', tag_ids: [] as number[], concurrency: 1, rpm_limit: 0, customAttributes: {} as UserAttributeValuesMap })
+const form = reactive({
+  email: '',
+  password: '',
+  username: '',
+  notes: '',
+  role: 'user',
+  tag_ids: [] as number[],
+  concurrency: 1,
+  rpm_limit: 0,
+  customAttributes: {} as UserAttributeValuesMap
+})
 
-watch(() => props.user, (u) => {
-  if (u) {
-    Object.assign(form, { email: u.email, password: '', username: u.username || '', notes: u.notes || '', tag_ids: (u.tags || []).map(tag => tag.id), concurrency: u.concurrency, rpm_limit: u.rpm_limit ?? 0, customAttributes: {} })
-    passwordCopied.value = false
-  }
-}, { immediate: true })
+// 老用户若持有旧别名角色（如 operator、客服），在下拉框中原样展示，未修改时不传给后端。
+const legacyRoleOption = computed(() => {
+  const current = (props.user?.role || '').trim()
+  return current && !CANONICAL_ROLE_SET.has(current) ? current : ''
+})
 
-watch(() => props.show, async (show) => {
-  if (!show) return
-  try {
-    availableTags.value = await adminAPI.users.listTags()
-  } catch (error) {
-    console.error('Failed to load user tags:', error)
-    availableTags.value = []
-  }
-}, { immediate: true })
+watch(
+  () => props.user,
+  (u) => {
+    if (u) {
+      Object.assign(form, {
+        email: u.email,
+        password: '',
+        username: u.username || '',
+        notes: u.notes || '',
+        role: u.role || 'user',
+        tag_ids: (u.tags || []).map((tag) => tag.id),
+        concurrency: u.concurrency,
+        rpm_limit: u.rpm_limit ?? 0,
+        customAttributes: {}
+      })
+      passwordCopied.value = false
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => props.show,
+  async (show) => {
+    if (!show) return
+    try {
+      availableTags.value = await adminAPI.users.listTags()
+    } catch (error) {
+      console.error('Failed to load user tags:', error)
+      availableTags.value = []
+    }
+  },
+  { immediate: true }
+)
 
 const generatePassword = () => {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%^&*'
-  let p = ''; for (let i = 0; i < 16; i++) p += chars.charAt(Math.floor(Math.random() * chars.length))
+  let p = ''
+  for (let i = 0; i < 16; i++) p += chars.charAt(Math.floor(Math.random() * chars.length))
   form.password = p
 }
 const copyPassword = async () => {
-  if (form.password && await copyToClipboard(form.password, t('admin.users.passwordCopied'))) {
-    passwordCopied.value = true; setTimeout(() => passwordCopied.value = false, 2000)
+  if (form.password && (await copyToClipboard(form.password, t('admin.users.passwordCopied')))) {
+    passwordCopied.value = true
+    setTimeout(() => (passwordCopied.value = false), 2000)
   }
 }
+
+const stepUp = useStepUp()
+
 const handleUpdateUser = async () => {
   if (!props.user) return
   if (!form.email.trim()) {
@@ -135,16 +196,40 @@ const handleUpdateUser = async () => {
     appStore.showError(t('admin.users.concurrencyMin'))
     return
   }
+  const userId = props.user.id
+  const originalRole = props.user.role || 'user'
   submitting.value = true
   try {
-    const data: any = { email: form.email, username: form.username, notes: form.notes, tag_ids: form.tag_ids, concurrency: form.concurrency, rpm_limit: form.rpm_limit }
+    const data: any = {
+      email: form.email,
+      username: form.username,
+      notes: form.notes,
+      tag_ids: form.tag_ids,
+      concurrency: form.concurrency,
+      rpm_limit: form.rpm_limit
+    }
+    if (form.role !== originalRole) {
+      data.role = form.role
+    }
     if (form.password.trim()) data.password = form.password.trim()
-    await adminAPI.users.update(props.user.id, data)
-    if (Object.keys(form.customAttributes).length > 0) await adminAPI.userAttributes.updateUserAttributeValues(props.user.id, form.customAttributes)
+    // 提升为管理员属敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 验证并重试
+    await stepUp.run(() => adminAPI.users.update(userId, data))
+    if (Object.keys(form.customAttributes).length > 0) {
+      await adminAPI.userAttributes.updateUserAttributeValues(userId, form.customAttributes)
+    }
     appStore.showSuccess(t('admin.users.userUpdated'))
-    emit('success'); emit('close')
+    emit('success')
+    emit('close')
   } catch (e: any) {
-    appStore.showError(e.response?.data?.detail || t('admin.users.failedToUpdate'))
-  } finally { submitting.value = false }
+    if (isStepUpCancelled(e)) {
+      // 用户主动取消二次验证：静默返回，表单保持打开。
+    } else if (isStepUpBlocked(e)) {
+      appStore.showError(t(stepUpBlockedMessageKey(e)))
+    } else {
+      appStore.showError(e?.message || e?.response?.data?.detail || t('admin.users.failedToUpdate'))
+    }
+  } finally {
+    submitting.value = false
+  }
 }
 </script>

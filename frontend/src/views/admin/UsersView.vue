@@ -442,7 +442,7 @@
 
           <template #cell-role="{ value }">
             <span :class="['badge', value === 'admin' ? 'badge-purple' : 'badge-gray']">
-              {{ t('admin.users.roles.' + value) }}
+              {{ te('admin.users.roles.' + value) ? t('admin.users.roles.' + value) : value }}
             </span>
           </template>
 
@@ -948,7 +948,7 @@ import { useTableSelection } from '@/composables/useTableSelection'
 import { formatDateTime } from '@/utils/format'
 import Icon from '@/components/icons/Icon.vue'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 import { adminAPI } from '@/api/admin'
 import type { AdminUser, AdminGroup, UserAttributeDefinition, UserTag } from '@/types'
 import type { BatchUserUsageStats } from '@/api/admin/dashboard'

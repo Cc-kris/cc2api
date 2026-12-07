@@ -290,6 +290,30 @@ func TestAdminAuthAllowsOpsRoleOnlyForAllowedOpsEndpoints(t *testing.T) {
 		opsUser.Role = "ops"
 	})
 
+	t.Run("legacy_operator_alias_can_export_unified_errors", func(t *testing.T) {
+		opsUser.Role = "operator"
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/ops/unified-errors/export", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Contains(t, w.Body.String(), `"role":"operator"`)
+		opsUser.Role = "ops"
+	})
+
+	t.Run("legacy_operator_alias_cannot_access_admin_users", func(t *testing.T) {
+		opsUser.Role = "operator"
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/users", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusForbidden, w.Code)
+		require.Contains(t, w.Body.String(), "FORBIDDEN")
+		opsUser.Role = "ops"
+	})
+
 	t.Run("support_role_cannot_create_manual_ai_task", func(t *testing.T) {
 		opsUser.Role = "customer_service"
 		w := httptest.NewRecorder()

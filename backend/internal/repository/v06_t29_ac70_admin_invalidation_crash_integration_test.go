@@ -153,7 +153,7 @@ func TestV06AC70AdminInvalidationFailureLeavesMutationAndAlerts(t *testing.T) {
 		gin.SetMode(gin.TestMode)
 		billing := newBilling(cache)
 		adminSvc := service.NewAdminService(users, nil, nil, nil, nil, nil, nil, nil, billing, nil, nil, nil, client, nil, nil, nil, nil, nil)
-		handler := admin.NewUserHandler(adminSvc, nil, quotas, cache)
+		handler := admin.NewUserHandler(adminSvc, nil, quotas, cache, nil, nil, nil)
 		router := gin.New()
 		router.PUT("/admin/users/:id/platform-quotas", handler.UpdateUserPlatformQuotas)
 		router.POST("/admin/users/:id/platform-quotas/reset", handler.ResetUserPlatformQuotaWindow)
