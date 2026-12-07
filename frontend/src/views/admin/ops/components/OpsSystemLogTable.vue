@@ -3,7 +3,13 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import LogRetentionSelect from './LogRetentionSelect.vue'
-import { opsAPI, type OpsRuntimeLogConfig, type OpsSystemLog, type OpsSystemLogSinkHealth } from '@/api/admin/ops'
+import {
+  opsAPI,
+  type OpsAuthCacheInvalidationHealth,
+  type OpsRuntimeLogConfig,
+  type OpsSystemLog,
+  type OpsSystemLogSinkHealth
+} from '@/api/admin/ops'
 import Pagination from '@/components/common/Pagination.vue'
 import Select from '@/components/common/Select.vue'
 import { useAppStore } from '@/stores'
@@ -37,6 +43,8 @@ const health = ref<OpsSystemLogSinkHealth>({
   written_count: 0,
   avg_write_delay_ms: 0
 })
+
+const authCacheHealth = ref<OpsAuthCacheInvalidationHealth | null>(null)
 
 const runtimeLoading = ref(false)
 const runtimeConfigLoaded = ref(false)
@@ -222,11 +230,20 @@ const fetchLogs = async () => {
 }
 
 const fetchHealth = async () => {
-  try {
-    health.value = await opsAPI.getSystemLogSinkHealth()
-  } catch {
-    // 忽略健康数据读取失败，不影响主流程。
-  }
+  await Promise.all([
+    opsAPI.getSystemLogSinkHealth().then((res) => {
+      health.value = res
+    }).catch(() => {
+      // 忽略健康数据读取失败，不影响主流程。
+    }),
+    typeof opsAPI.getAuthCacheInvalidationHealth === 'function'
+      ? opsAPI.getAuthCacheInvalidationHealth().then((res) => {
+          authCacheHealth.value = res
+        }).catch(() => {
+          // 忽略鉴权缓存健康数据读取失败，不影响主流程。
+        })
+      : Promise.resolve()
+  ])
 }
 
 const loadRuntimeConfig = async () => {
@@ -412,6 +429,55 @@ onMounted(async () => {
         <span class="rounded-md bg-gray-100 px-2 py-1 text-gray-700 dark:bg-dark-700 dark:text-gray-200">写入 {{ health.written_count }}</span>
         <span class="rounded-md bg-amber-100 px-2 py-1 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">丢弃 {{ health.dropped_count }}</span>
         <span class="rounded-md bg-red-100 px-2 py-1 text-red-700 dark:bg-red-900/30 dark:text-red-300">失败 {{ health.write_failed_count }}</span>
+      </div>
+    </div>
+
+    <div
+      v-if="authCacheHealth"
+      data-testid="auth-cache-invalidation-health"
+      class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-xs dark:border-dark-700 dark:bg-dark-800/70"
+    >
+      <span class="font-semibold text-gray-700 dark:text-gray-200">{{ t('admin.ops.systemLogs.authCacheHealthTitle') }}</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          class="rounded-md px-2 py-1"
+          :class="authCacheHealth.subscriber.connected
+            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+            : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'"
+        >
+          {{ authCacheHealth.subscriber.connected ? t('admin.ops.systemLogs.authCacheSubscriberConnected') : t('admin.ops.systemLogs.authCacheSubscriberDisconnected') }}
+        </span>
+        <span class="rounded-md bg-gray-100 px-2 py-1 text-gray-700 dark:bg-dark-700 dark:text-gray-200">
+          {{ t('admin.ops.systemLogs.authCacheOutboxPending') }} {{ authCacheHealth.outbox.pending }}
+        </span>
+        <span
+          v-if="authCacheHealth.outbox.failures > 0 || authCacheHealth.outbox.last_error"
+          class="rounded-md bg-red-100 px-2 py-1 text-red-700 dark:bg-red-900/30 dark:text-red-300"
+          :title="authCacheHealth.outbox.last_error || authCacheHealth.outbox.stats_error || ''"
+        >
+          {{ t('admin.ops.systemLogs.authCacheOutboxFailures') }} {{ authCacheHealth.outbox.failures }}
+        </span>
+        <span class="rounded-md bg-gray-100 px-2 py-1 text-gray-700 dark:bg-dark-700 dark:text-gray-200">
+          {{ t('admin.ops.systemLogs.authCacheLookup') }} {{ authCacheHealth.lookup.in_flight }}/{{ authCacheHealth.lookup.capacity }}
+        </span>
+        <span
+          v-if="authCacheHealth.lookup.rejected > 0"
+          class="rounded-md bg-amber-100 px-2 py-1 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+        >
+          {{ t('admin.ops.systemLogs.authCacheLookupRejected') }} {{ authCacheHealth.lookup.rejected }}
+        </span>
+        <span
+          v-if="authCacheHealth.invalid_abuse.enabled"
+          class="rounded-md bg-gray-100 px-2 py-1 text-gray-700 dark:bg-dark-700 dark:text-gray-200"
+        >
+          {{ t('admin.ops.systemLogs.authCacheAbuseTracked') }} {{ authCacheHealth.invalid_abuse.tracked }}/{{ authCacheHealth.invalid_abuse.capacity }}
+        </span>
+        <span
+          v-if="authCacheHealth.invalid_abuse.rejected > 0"
+          class="rounded-md bg-amber-100 px-2 py-1 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+        >
+          {{ t('admin.ops.systemLogs.authCacheAbuseRejected') }} {{ authCacheHealth.invalid_abuse.rejected }}
+        </span>
       </div>
     </div>
 

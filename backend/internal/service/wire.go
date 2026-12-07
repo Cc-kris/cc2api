@@ -850,9 +850,12 @@ func ProvideOpsService(
 	antigravityGatewayService *AntigravityGatewayService,
 	systemLogSink *OpsSystemLogSink,
 	encryptor SecretEncryptor,
+	authCacheInvalidationWorker *AuthCacheInvalidationWorker,
+	apiKeyService *APIKeyService,
 ) *OpsService {
 	svc := NewOpsService(opsRepo, settingRepo, cfg, accountRepo, userRepo, concurrencyService, gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService, systemLogSink)
 	svc.SetSecretEncryptor(encryptor)
+	svc.SetAuthCacheInvalidationHealthDeps(authCacheInvalidationWorker, apiKeyService)
 	svc.StartAIAnalysisWorker()
 	return svc
 }

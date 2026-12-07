@@ -1140,6 +1140,42 @@ export interface OpsSystemLogSinkHealth {
   last_error?: string
 }
 
+export interface OpsAuthCacheInvalidationHealth {
+  outbox: {
+    running: boolean
+    processed: number
+    failures: number
+    pending: number
+    oldest_lag: number
+    last_error?: string
+    stats_error?: string
+    healthy_sla: number
+    recovery_sla: number
+    max_attempts: number
+  }
+  subscriber: {
+    connected: boolean
+    failures: number
+  }
+  lookup: {
+    total: number
+    rejected: number
+    in_flight: number
+    capacity: number
+  }
+  invalid_abuse: {
+    enabled: boolean
+    tracked: number
+    capacity: number
+    recorded: number
+    blocks: number
+    rejected: number
+    expired: number
+    overflowed: number
+    global_blocked: number
+  }
+}
+
 export interface OpsErrorLog {
   id: number
   created_at: string
@@ -1793,6 +1829,11 @@ export async function getSystemLogSinkHealth(): Promise<OpsSystemLogSinkHealth> 
   return data
 }
 
+export async function getAuthCacheInvalidationHealth(): Promise<OpsAuthCacheInvalidationHealth> {
+  const { data } = await apiClient.get<OpsAuthCacheInvalidationHealth>('/admin/ops/auth-cache-invalidation/health')
+  return data
+}
+
 // Advanced settings (DB-backed)
 export async function getAdvancedSettings(): Promise<OpsAdvancedSettings> {
   const { data } = await apiClient.get<OpsAdvancedSettings>('/admin/ops/advanced-settings')
@@ -1877,7 +1918,8 @@ export const opsAPI = {
   updateMetricThresholds,
   listSystemLogs,
   cleanupSystemLogs,
-  getSystemLogSinkHealth
+  getSystemLogSinkHealth,
+  getAuthCacheInvalidationHealth
 }
 
 export default opsAPI
