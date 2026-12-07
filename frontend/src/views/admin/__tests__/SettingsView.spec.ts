@@ -81,6 +81,7 @@ vi.mock("@/api", () => ({
       getStreamTimeoutSettings,
       getRectifierSettings,
       getBetaPolicySettings,
+      getRegistrationEmailBlacklist: vi.fn().mockResolvedValue({ emails: [], max: 20000 }),
     },
     groups: {
       getAll: getGroups,
@@ -506,6 +507,7 @@ function mountView(i18n?: ReturnType<typeof createI18n>) {
         ImageUpload: ImageUploadStub,
         BackupSettings: true,
         AdminAccessKeysSettings: true,
+        RegistrationEmailBlacklistEditor: true,
         TotpStepUpDialog: true,
       },
     },
@@ -1162,6 +1164,7 @@ describe("admin SettingsView payment visible method controls", () => {
           ImageUpload: ImageUploadStub,
           BackupSettings: true,
           AdminAccessKeysSettings: true,
+          RegistrationEmailBlacklistEditor: true,
           TotpStepUpDialog: true,
         },
       },

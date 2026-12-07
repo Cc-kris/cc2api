@@ -171,4 +171,27 @@ describe('RegisterView', () => {
     expect(pushMock).toHaveBeenCalledWith('/email-verify')
     expect(registerMock).not.toHaveBeenCalled()
   })
+
+  it('shows localized EMAIL_BLOCKED error message when registration is rejected by blacklist', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      turnstile_enabled: false
+    })
+    registerMock.mockRejectedValueOnce({
+      status: 400,
+      reason: 'EMAIL_BLOCKED',
+      message: 'this email address is not allowed'
+    })
+
+    const wrapper = mountRegister()
+    await flushPromises()
+    await wrapper.get('#email').setValue('blocked@gmail.com')
+    await wrapper.get('#password').setValue('secret-123')
+    await wrapper.get('#confirmPassword').setValue('secret-123')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).toHaveBeenCalledWith('auth.errors.EMAIL_BLOCKED')
+    expect(pushMock).not.toHaveBeenCalled()
+  })
 })

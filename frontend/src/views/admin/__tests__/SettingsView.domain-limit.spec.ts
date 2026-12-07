@@ -20,7 +20,7 @@ vi.mock('@/utils/apiError', () => ({ extractApiErrorMessage: () => 'error' }))
 vi.mock('vue-i18n', async (importOriginal) => ({ ...(await importOriginal()), useI18n: () => ({ t: (key: string) => key, locale: { value: 'zh-CN' } }) }))
 
 const Toggle = defineComponent({ props: { modelValue: Boolean }, emits: ['update:modelValue'], setup(props, { emit, attrs }) { return () => h('input', { ...attrs, type: 'checkbox', checked: props.modelValue, onChange: (e: Event) => emit('update:modelValue', (e.target as HTMLInputElement).checked) }) } })
-const stubs = { AppLayout: { template: '<div><slot /></div>' }, Toggle, Select: true, Icon: true, ConfirmDialog: true, PaymentProviderList: true, PaymentProviderDialog: true, GroupBadge: true, GroupOptionItem: true, ProxySelector: true, ImageUpload: true, BackupSettings: true, AdminAccessKeysSettings: true, TotpStepUpDialog: true }
+const stubs = { AppLayout: { template: '<div><slot /></div>' }, Toggle, Select: true, Icon: true, ConfirmDialog: true, PaymentProviderList: true, PaymentProviderDialog: true, GroupBadge: true, GroupOptionItem: true, ProxySelector: true, ImageUpload: true, BackupSettings: true, AdminAccessKeysSettings: true, RegistrationEmailBlacklistEditor: true, TotpStepUpDialog: true }
 
 describe('SettingsView registration domain limit', () => {
   beforeEach(() => {
