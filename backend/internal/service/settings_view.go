@@ -28,6 +28,7 @@ type SystemSettings struct {
 	PasskeyEnabled                   bool // Passkey 无密码登录
 	SessionBindingEnabled            bool // 会话 IP/UA 绑定（变更即失效）
 	StepUpEnabled                    bool // 敏感操作 step-up 2FA 门控
+	AdminAPIKeyLegacyEnabled         bool // 是否启用旧全局管理员 API Key（V08 默认 true）
 	AuditLogRetentionDays            int  // 审计日志保留天数（<=0 永久保留）
 	LoginAgreementEnabled            bool
 	LoginAgreementMode               string

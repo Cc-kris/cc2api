@@ -132,7 +132,7 @@ func MachineCredentialReason(c *gin.Context) (string, bool) {
 	switch c.GetString("auth_method") {
 	case "", service.AuditAuthMethodJWT:
 		return "", false
-	case service.AuditAuthMethodAdminAPIKey:
+	case service.AuditAuthMethodAdminAPIKey, service.AuditAuthMethodAdminAPIKeyLegacy:
 		return "STEP_UP_ADMIN_API_KEY_FORBIDDEN", true
 	case service.AuditAuthMethodMCPOAuth:
 		return "STEP_UP_MCP_OAUTH_FORBIDDEN", true

@@ -2082,6 +2082,7 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyPasskeyEnabled] = strconv.FormatBool(settings.PasskeyEnabled)
 	updates[SettingKeySessionBindingEnabled] = strconv.FormatBool(settings.SessionBindingEnabled)
 	updates[SettingKeyStepUpEnabled] = strconv.FormatBool(settings.StepUpEnabled)
+	updates[SettingKeyAdminAPIKeyLegacyEnabled] = strconv.FormatBool(settings.AdminAPIKeyLegacyEnabled)
 	updates[SettingKeyAuditLogRetentionDays] = strconv.Itoa(settings.AuditLogRetentionDays)
 	settings.LoginAgreementMode = normalizeLoginAgreementMode(settings.LoginAgreementMode)
 	settings.LoginAgreementUpdatedAt = strings.TrimSpace(settings.LoginAgreementUpdatedAt)
@@ -3624,6 +3625,7 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 		PasskeyEnabled:                        s.passkeySettingEnabled(settings),
 		SessionBindingEnabled:                 settings[SettingKeySessionBindingEnabled] == "true",
 		StepUpEnabled:                         settings[SettingKeyStepUpEnabled] == "true",
+		AdminAPIKeyLegacyEnabled:              settings[SettingKeyAdminAPIKeyLegacyEnabled] != "false", // V08 默认启用（V09 改 false）
 		AuditLogRetentionDays:                 parseAuditLogRetentionDays(settings[SettingKeyAuditLogRetentionDays]),
 		LoginAgreementEnabled:                 settings[SettingKeyLoginAgreementEnabled] == "true",
 		LoginAgreementMode:                    normalizeLoginAgreementMode(settings[SettingKeyLoginAgreementMode]),
@@ -4650,6 +4652,21 @@ func (s *SettingService) GetAdminAPIKeyStatus(ctx context.Context) (maskedKey st
 	}
 
 	return maskedKey, true, nil
+}
+
+// IsAdminAPIKeyLegacyEnabled 检查旧全局管理员 API Key 兼容开关是否开启（V08 默认开启，V09 改 false）。
+func (s *SettingService) IsAdminAPIKeyLegacyEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return true
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyAdminAPIKeyLegacyEnabled)
+	if err != nil {
+		if errors.Is(err, ErrSettingNotFound) {
+			return true // V08 默认启用
+		}
+		return false // 数据库异常时 fail-closed，避免误放行
+	}
+	return strings.TrimSpace(value) != "false"
 }
 
 // GetAdminAPIKey 获取完整的管理员 API Key（仅供内部验证使用）
