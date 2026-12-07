@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"image"
@@ -80,6 +81,11 @@ type UserListFilters struct {
 
 type UserRepository interface {
 	Create(ctx context.Context, user *User) error
+	// CreateWithEmailAliasGuard 创建用户，并在邮箱唯一性锁内复查"收件箱身份"是否已被占用
+	// （+别名 / Gmail 点号 / FQDN 根点变体，见 NormalizeEmailForAliasDedup），
+	// 冲突时返回 ErrEmailExists。仅注册路径使用：同一收件箱的多个别名变体并发注册时，
+	// 服务层的前置查重会同时通过，必须由这里串行化兜底。管理员建号仍走 Create，不受限制。
+	CreateWithEmailAliasGuard(ctx context.Context, user *User) error
 	GetByID(ctx context.Context, id int64) (*User, error)
 	GetByEmail(ctx context.Context, email string) (*User, error)
 	GetFirstAdmin(ctx context.Context) (*User, error)
@@ -101,6 +107,9 @@ type UserRepository interface {
 	BatchSetConcurrency(ctx context.Context, userIDs []int64, value int) (int, error)
 	BatchAddConcurrency(ctx context.Context, userIDs []int64, delta int) (int, error)
 	ExistsByEmail(ctx context.Context, email string) (bool, error)
+	// ExistsByEmailAlias 判断是否已有账号与该邮箱指向同一收件箱（+别名 / Gmail 点号 /
+	// FQDN 根点变体，见 NormalizeEmailForAliasDedup）。用于注册与发送验证码前的查重。
+	ExistsByEmailAlias(ctx context.Context, email string) (bool, error)
 	CountByEmailDomain(ctx context.Context, domain string) (int, error)
 	RemoveGroupFromAllowedGroups(ctx context.Context, groupID int64) (int64, error)
 	// AddGroupToAllowedGroups 将指定分组增量添加到用户的 allowed_groups（幂等，冲突忽略）
@@ -117,7 +126,7 @@ type UserRepository interface {
 }
 
 type RegistrationDomainLimitedUserCreator interface {
-	CreateWithRegistrationDomainLimit(ctx context.Context, user *User, limit int) error
+	CreateWithEmailAliasGuardAndDomainLimit(ctx context.Context, user *User, limit int) error
 }
 
 type UserAuthIdentityRecord struct {
@@ -423,15 +432,30 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 	oldConcurrency := user.Concurrency
 
 	// 更新字段
+	var (
+		emailChanged bool
+		oldEmail     string
+	)
 	if req.Email != nil {
-		// 检查新邮箱是否已被使用
+		// 检查新邮箱是否已被使用（含精确与别名查重）
 		exists, err := s.userRepo.ExistsByEmail(ctx, *req.Email)
 		if err != nil {
 			return nil, oldConcurrency, fmt.Errorf("check email exists: %w", err)
 		}
-		if exists && *req.Email != user.Email {
+		if exists && !strings.EqualFold(strings.TrimSpace(*req.Email), strings.TrimSpace(user.Email)) {
 			return nil, oldConcurrency, ErrEmailExists
 		}
+		if NormalizeEmailForAliasDedup(*req.Email) != NormalizeEmailForAliasDedup(user.Email) {
+			aliasExists, err := s.userRepo.ExistsByEmailAlias(ctx, *req.Email)
+			if err != nil {
+				return nil, oldConcurrency, fmt.Errorf("check email alias exists: %w", err)
+			}
+			if aliasExists {
+				return nil, oldConcurrency, ErrEmailExists
+			}
+		}
+		oldEmail = user.Email
+		emailChanged = !strings.EqualFold(strings.TrimSpace(*req.Email), strings.TrimSpace(user.Email))
 		user.Email = *req.Email
 	}
 
@@ -451,8 +475,30 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 		user.Concurrency = *req.Concurrency
 	}
 
+	// 邮箱变更且处于事务内时，优先通过 UpdateEmailWithAliasGuard 在 email-alias -> normalized-email
+	// 锁序下校验并落库，关闭前置查重与写入之间的并发窗口并拦截存量重复账号的跨别名换绑。
+	guardedEmailUpdate := false
+	if emailChanged {
+		if tx := dbent.TxFromContext(ctx); tx != nil && user.PasswordHash != "" {
+			if guard, ok := s.userRepo.(emailIdentityAliasGuardRepository); ok {
+				if err := guard.UpdateEmailWithAliasGuard(ctx, userID, user.Email, user.PasswordHash); err != nil {
+					return nil, oldConcurrency, err
+				}
+				guardedEmailUpdate = true
+			}
+		}
+	}
+
 	if err := s.userRepo.Update(ctx, user); err != nil {
 		return nil, oldConcurrency, fmt.Errorf("update user: %w", err)
+	}
+
+	if guardedEmailUpdate {
+		if tx := dbent.TxFromContext(ctx); tx != nil {
+			if err := replaceBoundEmailAuthIdentityWithClient(ctx, tx.Client(), userID, oldEmail, user.Email, "user_service_update_profile"); err != nil {
+				return nil, oldConcurrency, err
+			}
+		}
 	}
 
 	return user, oldConcurrency, nil

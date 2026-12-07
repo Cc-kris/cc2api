@@ -186,8 +186,8 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 		}
 	}
 
-	// 检查邮箱是否已存在
-	existsEmail, err := s.userRepo.ExistsByEmail(ctx, email)
+	// 检查邮箱是否已存在（含 +别名 / Gmail 点号 / FQDN 根点变体归一化，防止单个收件箱批量派生注册）
+	existsEmail, err := s.existsByEmailOrAlias(ctx, email)
 	if err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Database error checking email exists: %v", err)
 		return "", nil, ErrServiceUnavailable
@@ -294,8 +294,8 @@ func (s *AuthService) SendVerifyCode(ctx context.Context, email string, locale .
 		return err
 	}
 
-	// 检查邮箱是否已存在
-	existsEmail, err := s.userRepo.ExistsByEmail(ctx, email)
+	// 检查邮箱是否已存在（含 +别名 / Gmail 点号 / FQDN 根点变体归一化，防止单个收件箱批量派生注册）
+	existsEmail, err := s.existsByEmailOrAlias(ctx, email)
 	if err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Database error checking email exists: %v", err)
 		return ErrServiceUnavailable
@@ -335,8 +335,8 @@ func (s *AuthService) SendVerifyCodeAsync(ctx context.Context, email string, loc
 		return nil, err
 	}
 
-	// 检查邮箱是否已存在
-	existsEmail, err := s.userRepo.ExistsByEmail(ctx, email)
+	// 检查邮箱是否已存在（含 +别名 / Gmail 点号 / FQDN 根点变体归一化，防止单个收件箱批量派生注册）
+	existsEmail, err := s.existsByEmailOrAlias(ctx, email)
 	if err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Database error checking email exists: %v", err)
 		return nil, ErrServiceUnavailable
@@ -1087,9 +1087,9 @@ func (s *AuthService) createUserWithRegistrationPolicy(ctx context.Context, user
 		if !ok {
 			return ErrServiceUnavailable
 		}
-		return creator.CreateWithRegistrationDomainLimit(ctx, user, s.settingService.GetRegistrationDomainLimitPerDomain(ctx))
+		return creator.CreateWithEmailAliasGuardAndDomainLimit(ctx, user, s.settingService.GetRegistrationDomainLimitPerDomain(ctx))
 	}
-	return s.userRepo.Create(ctx, user)
+	return s.userRepo.CreateWithEmailAliasGuard(ctx, user)
 }
 
 // createUserAndClaimInvitation 原子完成「建用户 + 占用邀请码」。

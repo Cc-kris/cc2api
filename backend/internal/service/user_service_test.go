@@ -91,6 +91,9 @@ func (m *mockUserSettingRepo) Delete(context.Context, string) error {
 }
 
 func (m *mockUserRepo) Create(context.Context, *User) error { return nil }
+func (m *mockUserRepo) CreateWithEmailAliasGuard(ctx context.Context, user *User) error {
+	return m.Create(ctx, user)
+}
 func (m *mockUserRepo) CountByEmailDomain(context.Context, string) (int, error) {
 	return 0, nil
 }
@@ -205,7 +208,8 @@ func (m *mockUserRepo) DeductAvailableBalance(ctx context.Context, id int64, amo
 	return amount, nil
 }
 func (m *mockUserRepo) UpdateConcurrency(context.Context, int64, int) error { return nil }
-func (m *mockUserRepo) ExistsByEmail(context.Context, string) (bool, error) { return false, nil }
+func (m *mockUserRepo) ExistsByEmail(context.Context, string) (bool, error)      { return false, nil }
+func (m *mockUserRepo) ExistsByEmailAlias(context.Context, string) (bool, error) { return false, nil }
 func (m *mockUserRepo) RemoveGroupFromAllowedGroups(context.Context, int64) (int64, error) {
 	return 0, nil
 }

@@ -49,6 +49,10 @@ func (s *registerQuotaUserRepoStub) Create(_ context.Context, user *service.User
 	return nil
 }
 
+func (s *registerQuotaUserRepoStub) CreateWithEmailAliasGuard(ctx context.Context, user *service.User) error {
+	return s.Create(ctx, user)
+}
+
 func (s *registerQuotaUserRepoStub) GetByEmail(context.Context, string) (*service.User, error) {
 	return nil, service.ErrUserNotFound
 }

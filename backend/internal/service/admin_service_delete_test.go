@@ -19,6 +19,9 @@ type userRepoStub struct {
 	deleteErr         error
 	exists            bool
 	existsErr         error
+	aliasExists       bool
+	aliasErr          error
+	guardedCreates    int
 	nextID            int64
 	created           []*User
 	updated           []*User
@@ -29,10 +32,21 @@ type userRepoStub struct {
 	domainCreateCalls int
 }
 
-func (s *userRepoStub) CreateWithRegistrationDomainLimit(ctx context.Context, user *User, limit int) error {
+func (s *userRepoStub) CreateWithEmailAliasGuardAndDomainLimit(ctx context.Context, user *User, limit int) error {
 	s.domainCreateCalls++
 	if s.domainCreateErr != nil {
 		return s.domainCreateErr
+	}
+	return s.CreateWithEmailAliasGuard(ctx, user)
+}
+
+func (s *userRepoStub) CreateWithEmailAliasGuard(ctx context.Context, user *User) error {
+	s.guardedCreates++
+	if s.aliasErr != nil {
+		return s.aliasErr
+	}
+	if s.aliasExists {
+		return ErrEmailExists
 	}
 	return s.Create(ctx, user)
 }
@@ -151,6 +165,13 @@ func (s *userRepoStub) ExistsByEmail(ctx context.Context, email string) (bool, e
 		return false, s.existsErr
 	}
 	return s.exists, nil
+}
+
+func (s *userRepoStub) ExistsByEmailAlias(ctx context.Context, email string) (bool, error) {
+	if s.aliasErr != nil {
+		return false, s.aliasErr
+	}
+	return s.aliasExists, nil
 }
 
 func (s *userRepoStub) RemoveGroupFromAllowedGroups(ctx context.Context, groupID int64) (int64, error) {

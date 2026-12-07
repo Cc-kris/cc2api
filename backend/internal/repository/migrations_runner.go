@@ -55,6 +55,8 @@ const paymentOrdersOutTradeNoUniqueMigration = "120_enforce_payment_orders_out_t
 const paymentOrdersOutTradeNoUniqueIndex = "paymentorder_out_trade_no_unique"
 const schedulerOutboxPendingDedupKeyMigration = "246_scheduler_outbox_pending_dedup_key_index_notx.sql"
 const schedulerOutboxPendingDedupKeyIndex = "idx_scheduler_outbox_pending_dedup_key"
+const usersEmailAliasDedupIndexMigration = "301_add_users_email_alias_dedup_index_notx.sql"
+const usersEmailAliasDedupIndex = "idx_users_email_dot_stripped"
 
 type migrationChecksumCompatibilityRule struct {
 	fileChecksum       string
@@ -276,6 +278,7 @@ var usageLogAuditIndexMigrations = map[string][]string{
 	"246_scheduler_outbox_pending_dedup_key_index_notx.sql":   {schedulerOutboxPendingDedupKeyIndex},
 	"284_account_spark_shadow_indexes_notx.sql":               {"idx_accounts_parent_account_id", "uq_accounts_spark_shadow_per_parent"},
 	"291_account_spark_shadow_unique_fix_notx.sql":            {"uq_accounts_spark_shadow_per_parent"},
+	usersEmailAliasDedupIndexMigration:                        {usersEmailAliasDedupIndex},
 }
 
 func prepareNonTransactionalMigration(ctx context.Context, db *sql.DB, name string) error {
