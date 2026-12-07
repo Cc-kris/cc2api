@@ -7,10 +7,13 @@ import axios, { AxiosInstance, AxiosError, InternalAxiosRequestConfig, AxiosResp
 import type { ApiResponse } from '@/types'
 import { getLocale } from '@/i18n'
 import { refreshAuthTokens } from './tokenRefresh'
+import { buildApiUrl, getAPIBaseURL } from './url'
+
+export { buildApiUrl, getAPIBaseURL }
 
 // ==================== Axios Instance Configuration ====================
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1'
+const API_BASE_URL = getAPIBaseURL()
 
 export const apiClient: AxiosInstance = axios.create({
   baseURL: API_BASE_URL,

@@ -980,7 +980,11 @@ func (s *AuthService) updateUserSignupSource(ctx context.Context, userID int64, 
 	if strings.TrimSpace(signupSource) == "" {
 		return
 	}
-	if err := s.entClient.User.UpdateOneID(userID).
+	client := s.entClient
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		client = tx.Client()
+	}
+	if err := client.User.UpdateOneID(userID).
 		SetSignupSource(signupSource).
 		Exec(ctx); err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Failed to update signup source: user_id=%d source=%s err=%v", userID, signupSource, err)
@@ -991,8 +995,12 @@ func (s *AuthService) touchUserLogin(ctx context.Context, userID int64) {
 	if s == nil || s.entClient == nil || userID <= 0 {
 		return
 	}
+	client := s.entClient
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		client = tx.Client()
+	}
 	now := time.Now().UTC()
-	if err := s.entClient.User.UpdateOneID(userID).
+	if err := client.User.UpdateOneID(userID).
 		SetLastLoginAt(now).
 		SetLastActiveAt(now).
 		Exec(ctx); err != nil {
@@ -1108,7 +1116,7 @@ func (s *AuthService) ensureEmailAuthIdentity(ctx context.Context, user *User, s
 	}
 
 	if !existed {
-		if err := client.AuthIdentity.Create().
+		if err = client.AuthIdentity.Create().
 			SetUserID(user.ID).
 			SetProviderType("email").
 			SetProviderKey("email").
@@ -1853,6 +1861,10 @@ func (s *AuthService) snapshotPlatformQuotaDefaults(ctx context.Context, userID 
 	if s.userPlatformQuotaRepo == nil || plan == nil || len(plan.PlatformQuotas) == 0 {
 		return nil
 	}
+	// 平台配额快照是 best-effort（fail-open）：必须脱离调用方事务执行。
+	// 否则某平台违反约束或写入失败会让整个调用方事务被 Postgres 标记 aborted，
+	// 把"无关紧要的默认配额快照"放大成"整笔注册失败"。
+	ctx = dbent.WithoutTx(ctx)
 	records := make([]UserPlatformQuotaRecord, 0, len(plan.PlatformQuotas))
 	for platform, q := range plan.PlatformQuotas {
 		if !q.HasAnyLimit() {

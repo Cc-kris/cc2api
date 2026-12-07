@@ -1,5 +1,6 @@
 import axios from 'axios'
 import type { ApiResponse } from '@/types'
+import { getAPIBaseURL } from './url'
 
 const AUTH_TOKEN_KEY = 'auth_token'
 const AUTH_USER_KEY = 'auth_user'
@@ -32,10 +33,6 @@ interface AuthSnapshot {
 }
 
 let inFlightRefresh: Promise<RefreshTokenResponse> | null = null
-
-function getAPIBaseURL(): string {
-  return (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api/v1'
-}
 
 function getRefreshLockName(userID: number | null): string {
   return userID !== null ? `${TOKEN_REFRESH_LOCK_NAME}:${userID}` : TOKEN_REFRESH_LOCK_NAME
