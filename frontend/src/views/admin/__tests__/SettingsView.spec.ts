@@ -505,6 +505,8 @@ function mountView(i18n?: ReturnType<typeof createI18n>) {
         ProxySelector: true,
         ImageUpload: ImageUploadStub,
         BackupSettings: true,
+        AdminAccessKeysSettings: true,
+        TotpStepUpDialog: true,
       },
     },
   });
@@ -1159,6 +1161,8 @@ describe("admin SettingsView payment visible method controls", () => {
           ProxySelector: true,
           ImageUpload: ImageUploadStub,
           BackupSettings: true,
+          AdminAccessKeysSettings: true,
+          TotpStepUpDialog: true,
         },
       },
     });

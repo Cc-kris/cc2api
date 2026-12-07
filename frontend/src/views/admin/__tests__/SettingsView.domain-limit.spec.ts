@@ -20,7 +20,7 @@ vi.mock('@/utils/apiError', () => ({ extractApiErrorMessage: () => 'error' }))
 vi.mock('vue-i18n', async (importOriginal) => ({ ...(await importOriginal()), useI18n: () => ({ t: (key: string) => key, locale: { value: 'zh-CN' } }) }))
 
 const Toggle = defineComponent({ props: { modelValue: Boolean }, emits: ['update:modelValue'], setup(props, { emit, attrs }) { return () => h('input', { ...attrs, type: 'checkbox', checked: props.modelValue, onChange: (e: Event) => emit('update:modelValue', (e.target as HTMLInputElement).checked) }) } })
-const stubs = { AppLayout: { template: '<div><slot /></div>' }, Toggle, Select: true, Icon: true, ConfirmDialog: true, PaymentProviderList: true, PaymentProviderDialog: true, GroupBadge: true, GroupOptionItem: true, ProxySelector: true, ImageUpload: true, BackupSettings: true }
+const stubs = { AppLayout: { template: '<div><slot /></div>' }, Toggle, Select: true, Icon: true, ConfirmDialog: true, PaymentProviderList: true, PaymentProviderDialog: true, GroupBadge: true, GroupOptionItem: true, ProxySelector: true, ImageUpload: true, BackupSettings: true, AdminAccessKeysSettings: true, TotpStepUpDialog: true }
 
 describe('SettingsView registration domain limit', () => {
   beforeEach(() => {
@@ -46,5 +46,23 @@ describe('SettingsView registration domain limit', () => {
     expect(wrapper.find('label[for="settings-translation-timeout"]').exists()).toBe(true)
     expect(wrapper.find('label[for="settings-registration-domain-limit"]').exists()).toBe(true)
     expect(wrapper.find('#settings-registration-domain-limit').exists()).toBe(true)
+  })
+
+  it('renders registration domain limit in its own card alongside AdminAccessKeysSettings and saves updated values', async () => {
+    const wrapper = mount(SettingsView, { global: { stubs } })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(wrapper.find('admin-access-keys-settings-stub').exists()).toBe(true)
+    const card = wrapper.find('[data-test="registration-domain-limit-card"]')
+    expect(card.exists()).toBe(true)
+    const input = card.find('#settings-registration-domain-limit')
+    await input.setValue('12')
+    await wrapper.find('form').trigger('submit')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        registration_domain_limit_enabled: true,
+        registration_domain_limit_per_domain: 12,
+      }),
+    )
   })
 })

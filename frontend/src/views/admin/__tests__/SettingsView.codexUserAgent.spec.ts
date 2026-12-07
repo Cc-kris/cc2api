@@ -216,6 +216,8 @@ function mountView(locale: "en" | "zh") {
           ProxySelector: true,
           ImageUpload: true,
           BackupSettings: true,
+          AdminAccessKeysSettings: true,
+          TotpStepUpDialog: true,
         },
       },
     }),

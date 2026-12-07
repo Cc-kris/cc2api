@@ -46,10 +46,19 @@
 
         <!-- Tab: Security — Admin API Key -->
         <div v-show="activeTab === 'security'" class="space-y-6">
-          <!-- Admin API Key Settings -->
-          <div class="card">
+          <AdminAccessKeysSettings
+            :legacy-key-exists="adminApiKeyExists"
+            :legacy-key-enabled="adminApiKeyLegacyEnabled"
+            :legacy-key-last-used-at="adminApiKeyLastUsedAt"
+          />
+
+          <!-- Legacy Full-Access Admin API Key Compatibility (rotate/delete only) -->
+          <details v-if="adminApiKeyExists" class="card">
+            <summary class="cursor-pointer px-6 py-4 font-medium text-gray-900 dark:text-white">
+              {{ t("adminAccessKeys.legacy") }}
+            </summary>
             <div
-              class="border-b border-gray-100 px-6 py-4 dark:border-dark-700"
+              class="border-b border-t border-gray-100 px-6 py-4 dark:border-dark-700"
             >
               <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
                 {{ t("admin.settings.adminApiKey.title") }}
@@ -75,21 +84,6 @@
                 </div>
               </div>
 
-              <div class="border-t border-gray-100 pt-4 dark:border-dark-700">
-                <div class="flex items-center justify-between">
-                  <div>
-                    <label class="font-medium text-gray-900 dark:text-white">{{ t("admin.settings.registration.domainLimit") }}</label>
-                    <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t("admin.settings.registration.domainLimitHint") }}</p>
-                  </div>
-                  <Toggle v-model="form.registration_domain_limit_enabled" />
-                </div>
-                <div class="mt-3 flex items-center gap-2">
-                  <label class="sr-only" for="settings-registration-domain-limit">{{ t("admin.settings.registration.domainLimit") }}</label>
-                  <input id="settings-registration-domain-limit" v-model.number="form.registration_domain_limit_per_domain" type="number" min="1" max="1000" class="w-28 rounded border border-gray-300 px-2 py-1 text-sm dark:border-dark-500 dark:bg-dark-700" :disabled="!form.registration_domain_limit_enabled" />
-                  <span class="text-sm text-gray-500 dark:text-gray-400">{{ t("admin.settings.registration.domainLimitUnit") }}</span>
-                </div>
-              </div>
-
               <!-- Loading State -->
               <div
                 v-if="adminApiKeyLoading"
@@ -99,48 +93,6 @@
                   class="h-4 w-4 animate-spin rounded-full border-b-2 border-primary-600"
                 ></div>
                 {{ t("common.loading") }}
-              </div>
-
-              <!-- No Key Configured -->
-              <div
-                v-else-if="!adminApiKeyExists"
-                class="flex items-center justify-between"
-              >
-                <span class="text-gray-500 dark:text-gray-400">
-                  {{ t("admin.settings.adminApiKey.notConfigured") }}
-                </span>
-                <button
-                  type="button"
-                  @click="createAdminApiKey"
-                  :disabled="adminApiKeyOperating"
-                  class="btn btn-primary btn-sm"
-                >
-                  <svg
-                    v-if="adminApiKeyOperating"
-                    class="mr-1 h-4 w-4 animate-spin"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                  >
-                    <circle
-                      class="opacity-25"
-                      cx="12"
-                      cy="12"
-                      r="10"
-                      stroke="currentColor"
-                      stroke-width="4"
-                    ></circle>
-                    <path
-                      class="opacity-75"
-                      fill="currentColor"
-                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                    ></path>
-                  </svg>
-                  {{
-                    adminApiKeyOperating
-                      ? t("admin.settings.adminApiKey.creating")
-                      : t("admin.settings.adminApiKey.create")
-                  }}
-                </button>
               </div>
 
               <!-- Key Exists -->
@@ -157,6 +109,15 @@
                     >
                       {{ adminApiKeyMasked }}
                     </code>
+                    <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                      {{
+                        t("adminAccessKeys.legacyLastUsed", {
+                          value:
+                            adminApiKeyLastUsedAt ||
+                            t("adminAccessKeys.neverUsed"),
+                        })
+                      }}
+                    </p>
                   </div>
                   <div class="flex gap-2">
                     <button
@@ -210,6 +171,52 @@
                     {{ t("admin.settings.adminApiKey.usage") }}
                   </p>
                 </div>
+              </div>
+            </div>
+          </details>
+
+          <!-- Registration Domain Limit Settings Card -->
+          <div class="card" data-test="registration-domain-limit-card">
+            <div
+              class="border-b border-gray-100 px-6 py-4 dark:border-dark-700"
+            >
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                {{ t("admin.settings.registration.domainLimit") }}
+              </h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                {{ t("admin.settings.registration.domainLimitHint") }}
+              </p>
+            </div>
+            <div class="space-y-4 p-6">
+              <div class="flex items-center justify-between">
+                <div>
+                  <label class="font-medium text-gray-900 dark:text-white">{{
+                    t("admin.settings.registration.domainLimit")
+                  }}</label>
+                  <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.registration.domainLimitHint") }}
+                  </p>
+                </div>
+                <Toggle v-model="form.registration_domain_limit_enabled" />
+              </div>
+              <div class="flex items-center gap-2">
+                <label
+                  class="sr-only"
+                  for="settings-registration-domain-limit"
+                  >{{ t("admin.settings.registration.domainLimit") }}</label
+                >
+                <input
+                  id="settings-registration-domain-limit"
+                  v-model.number="form.registration_domain_limit_per_domain"
+                  type="number"
+                  min="1"
+                  max="1000"
+                  class="w-28 rounded border border-gray-300 px-2 py-1 text-sm dark:border-dark-500 dark:bg-dark-700"
+                  :disabled="!form.registration_domain_limit_enabled"
+                />
+                <span class="text-sm text-gray-500 dark:text-gray-400">{{
+                  t("admin.settings.registration.domainLimitUnit")
+                }}</span>
               </div>
             </div>
           </div>
@@ -8239,6 +8246,7 @@
         @confirm="handleAffiliateConfirm"
         @cancel="cancelAffiliateConfirm"
       />
+      <TotpStepUpDialog :controller="settingsStepUp" />
     </div>
   </AppLayout>
 </template>
@@ -8290,10 +8298,13 @@ import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import OpenAIFastPolicyUserSelector from "@/components/admin/settings/OpenAIFastPolicyUserSelector.vue";
+import AdminAccessKeysSettings from "@/components/admin/settings/AdminAccessKeysSettings.vue";
+import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import { useClipboard } from "@/composables/useClipboard";
+import { isStepUpCancelled, useStepUp } from "@/composables/useStepUp";
 import { affiliatesAPI, type AffiliateAdminEntry, type SimpleUser as AffiliateSimpleUser } from "@/api/admin/affiliates";
 import { extractApiErrorMessage, extractI18nErrorMessage } from "@/utils/apiError";
 import { useAppStore } from "@/stores";
@@ -8426,9 +8437,12 @@ const forwardedClientIpHeaderDraft = ref("");
 const tablePageSizeOptionsInput = ref("10, 20, 50, 100");
 
 // Admin API Key 状态
+const settingsStepUp = useStepUp();
 const adminApiKeyLoading = ref(true);
 const adminApiKeyExists = ref(false);
 const adminApiKeyMasked = ref("");
+const adminApiKeyLegacyEnabled = ref(true);
+const adminApiKeyLastUsedAt = ref<string | null>(null);
 const adminApiKeyOperating = ref(false);
 const newAdminApiKey = ref("");
 const subscriptionGroups = ref<AdminGroup[]>([]);
@@ -10740,8 +10754,11 @@ async function loadAdminApiKey() {
   adminApiKeyLoading.value = true;
   try {
     const status = await adminAPI.settings.getAdminApiKey();
-    adminApiKeyExists.value = status.exists;
-    adminApiKeyMasked.value = status.masked_key;
+    adminApiKeyExists.value = Boolean(status?.exists);
+    adminApiKeyMasked.value = status?.masked_key || "";
+    adminApiKeyLegacyEnabled.value =
+      status?.admin_api_key_legacy_enabled ?? true;
+    adminApiKeyLastUsedAt.value = status?.last_used_at ?? null;
   } catch (_error: unknown) {
     // Silent fail - admin API key status is non-critical
   } finally {
@@ -10750,15 +10767,19 @@ async function loadAdminApiKey() {
 }
 
 async function createAdminApiKey() {
+  if (!adminApiKeyExists.value) return;
   adminApiKeyOperating.value = true;
   try {
-    const result = await adminAPI.settings.regenerateAdminApiKey();
+    const result = await settingsStepUp.run(() =>
+      adminAPI.settings.regenerateAdminApiKey(),
+    );
     newAdminApiKey.value = result.key;
     adminApiKeyExists.value = true;
     adminApiKeyMasked.value =
       result.key.substring(0, 10) + "..." + result.key.slice(-4);
     appStore.showSuccess(t("admin.settings.adminApiKey.keyGenerated"));
   } catch (error: unknown) {
+    if (isStepUpCancelled(error)) return;
     appStore.showError(extractApiErrorMessage(error, t("common.error")));
   } finally {
     adminApiKeyOperating.value = false;
@@ -10774,12 +10795,14 @@ async function deleteAdminApiKey() {
   if (!confirm(t("admin.settings.adminApiKey.deleteConfirm"))) return;
   adminApiKeyOperating.value = true;
   try {
-    await adminAPI.settings.deleteAdminApiKey();
+    await settingsStepUp.run(() => adminAPI.settings.deleteAdminApiKey());
     adminApiKeyExists.value = false;
     adminApiKeyMasked.value = "";
+    adminApiKeyLastUsedAt.value = null;
     newAdminApiKey.value = "";
     appStore.showSuccess(t("admin.settings.adminApiKey.keyDeleted"));
   } catch (error: unknown) {
+    if (isStepUpCancelled(error)) return;
     appStore.showError(extractApiErrorMessage(error, t("common.error")));
   } finally {
     adminApiKeyOperating.value = false;
