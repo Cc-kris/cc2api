@@ -5,6 +5,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import OpsErrorLogTable from './OpsErrorLogTable.vue'
 import { opsAPI, type OpsErrorLog, type OpsErrorListView } from '@/api/admin/ops'
+import { buildOpsErrorTimeParams } from '../utils/opsErrorParams'
 
 export interface OpsErrorDetailsPreset {
   title?: string
@@ -28,6 +29,7 @@ interface Props {
   customEndTime?: string | null
   errorType: 'request' | 'upstream'
   preset?: OpsErrorDetailsPreset | null
+  resumeState?: boolean
 }
 
 const props = defineProps<Props>()
@@ -108,16 +110,10 @@ async function fetchErrorLogs() {
   loading.value = true
   try {
     const params: Record<string, any> = {
+      ...buildOpsErrorTimeParams(props.timeRange, props.customStartTime, props.customEndTime),
       page: page.value,
       page_size: pageSize.value,
       view: viewMode.value
-    }
-
-    if (props.customStartTime && props.customEndTime) {
-      params.start_time = props.customStartTime
-      params.end_time = props.customEndTime
-    } else {
-      params.time_range = props.timeRange === 'custom' ? '1h' : props.timeRange
     }
 
     const platform = String(props.platform || '').trim()
@@ -174,6 +170,7 @@ watch(
   () => props.show,
   (open) => {
     if (!open) return
+    if (props.resumeState) return
     page.value = 1
     pageSize.value = 10
     resetFilters()
@@ -225,7 +222,7 @@ watch(
     <div class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
       <!-- Filters -->
       <div class="mb-4 flex-shrink-0 border-b border-gray-200 pb-4 dark:border-dark-700">
-        <div class="grid grid-cols-8 gap-2">
+        <div class="grid grid-cols-2 gap-2 md:grid-cols-8">
           <div class="col-span-2 compact-select">
             <div class="relative group">
               <div class="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
@@ -281,6 +278,7 @@ watch(
 
           <OpsErrorLogTable
             class="min-h-0 min-w-0 flex-1"
+            summary-first
             :rows="rows"
             :total="total"
             :loading="loading"

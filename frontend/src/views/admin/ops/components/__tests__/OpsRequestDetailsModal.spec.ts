@@ -1,10 +1,19 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { defineComponent } from 'vue'
+import { defineComponent, ref } from 'vue'
 import OpsRequestDetailsModal from '../OpsRequestDetailsModal.vue'
 import { opsAPI } from '@/api/admin/ops'
 import { useAuthStore } from '@/stores/auth'
+import { resetAccountNameCacheForTests } from '../../utils/accountNameMap'
+
+const { viewport, listAccounts } = vi.hoisted(() => ({
+  viewport: { desktop: true },
+  listAccounts: vi.fn(),
+}))
+
+vi.mock('@vueuse/core', () => ({ useMediaQuery: () => ref(viewport.desktop) }))
+vi.mock('@/api/admin/accounts', () => ({ accountsAPI: { list: listAccounts } }))
 
 vi.mock('vue-i18n', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-i18n')>()
@@ -70,6 +79,16 @@ const PaginationStub = defineComponent({
 
 describe('OpsRequestDetailsModal', () => {
   beforeEach(() => {
+    vi.clearAllMocks()
+    resetAccountNameCacheForTests()
+    viewport.desktop = true
+    listAccounts.mockResolvedValue({
+      items: [
+        { id: 101, name: 'acc-alpha' },
+        { id: 102, name: 'acc-beta' },
+      ],
+      total: 2,
+    })
     setActivePinia(createPinia())
     const authStore = useAuthStore()
     authStore.user = { id: 1, email: 'admin@example.com', role: 'admin' } as any
@@ -133,8 +152,47 @@ describe('OpsRequestDetailsModal', () => {
     expect(row.classes()).toContain('cursor-pointer')
     await row.trigger('click')
 
-    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([false])
     expect(wrapper.emitted('openErrorDetail')?.at(-1)).toEqual([99])
+  })
+
+  it.each([true, false])('shows TTFT rather than total duration when sort is ttft_desc (desktop: %s)', async (desktop) => {
+    viewport.desktop = desktop
+    vi.mocked(opsAPI.listRequestDetails).mockResolvedValueOnce({
+      items: [
+        { kind: 'success', created_at: '2026-09-10T00:00:00Z', duration_ms: 12000, first_token_ms: 800, account_id: 101 },
+        { kind: 'success', created_at: '2026-09-10T00:00:01Z', duration_ms: 9000, first_token_ms: 0, account_id: 102 },
+        { kind: 'success', created_at: '2026-09-10T00:00:02Z', duration_ms: 5000, first_token_ms: null, account_id: 999 },
+      ],
+      total: 3,
+      page: 1,
+      page_size: 10,
+    } as any)
+
+    const wrapper = mount(OpsRequestDetailsModal, {
+      props: {
+        modelValue: false,
+        timeRange: '1h',
+        preset: { title: 'TTFT', kind: 'success', sort: 'ttft_desc' },
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Pagination: PaginationStub,
+        },
+      },
+    })
+
+    await wrapper.setProps({ modelValue: true })
+    await flushPromises()
+
+    expect(opsAPI.listRequestDetails).toHaveBeenCalledWith(expect.objectContaining({ sort: 'ttft_desc', kind: 'success' }))
+    expect(wrapper.text()).toContain('admin.ops.ttftLabel')
+    expect(wrapper.text()).toContain('800 ms')
+    expect(wrapper.text()).toContain('0 ms')
+    expect(wrapper.text()).not.toContain('12000 ms')
+    expect(wrapper.text()).toContain('acc-alpha')
+    expect(wrapper.text()).toContain('acc-beta')
+    expect(listAccounts).toHaveBeenCalledTimes(2)
   })
 
   it('自定义时间范围下使用 start_time/end_time 拉取请求明细', async () => {

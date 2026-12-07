@@ -154,6 +154,11 @@ describe('OpsErrorDetailsModal', () => {
     phaseSelect!.vm.$emit('update:modelValue', 'account_auth')
     await flushPromises()
     expect(opsAPI.listUpstreamErrors).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'account_auth' }))
+
+    await wrapper.setProps({ show: false, resumeState: true })
+    await wrapper.setProps({ show: true, resumeState: true })
+    await flushPromises()
+    expect(opsAPI.listUpstreamErrors).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'account_auth' }))
     wrapper.unmount()
   })
 })
