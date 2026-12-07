@@ -5687,6 +5687,8 @@ export default {
       upstreamRate: 'upstream_rate:',
       latencyDuration: 'Request Duration',
       ttftLabel: 'TTFT (first_token_ms)',
+      outputTps: 'Per-request output TPS',
+      outputTpsSamples: 'Valid samples: {count}',
       p50: 'p50:',
       p90: 'p90:',
       p95: 'p95:',
@@ -5738,15 +5740,15 @@ export default {
         custom: 'Custom'
       },
       openaiTokenStats: {
-        title: 'OpenAI Token Request Stats',
+        title: 'Token Request Stats',
         viewModeTopN: 'TopN',
         viewModePagination: 'Pagination',
         prevPage: 'Previous',
         nextPage: 'Next',
         pageInfo: 'Page {page}/{total}',
         totalModels: 'Total models: {total}',
-        failedToLoad: 'Failed to load OpenAI token stats',
-        empty: 'No OpenAI token stats for the current filters',
+        failedToLoad: 'Failed to load token request stats',
+        empty: 'No token request stats for the current filters',
         table: {
           model: 'Model',
           requestCount: 'Requests',
@@ -5852,6 +5854,8 @@ export default {
         group: 'Group',
         user: 'User',
         requestAccount: 'Request User',
+        apiKey: 'API Key',
+        keyDeletedBadge: 'Key Deleted',
         upstreamAccount: 'Upstream Account',
         userId: 'User ID',
         apiKeyId: 'API Key ID',
@@ -6009,11 +6013,32 @@ export default {
         suggestAuth: 'Auth failed: verify API key/credentials',
         suggestPlatform: 'Platform error: prioritize investigation and fix',
         suggestGeneric: 'See details for more context',
-        apiKeyPrefix: 'Key Prefix'
+        apiKeyPrefix: 'Key Prefix',
+        backToList: 'Back to List',
+        upstreamStatus: 'Upstream Status',
+        rootCause: 'Root Cause',
+        diagnosticPayloads: 'Diagnostic Payloads',
+        payloads: {
+          client: 'Client Response',
+          upstream_message: 'Upstream Message',
+          upstream_detail: 'Upstream Detail',
+          upstream_events: 'Upstream Events'
+        }
       },
       systemLogs: {
         host: 'Host',
-        keyId: 'KEY ID'
+        keyId: 'KEY ID',
+        cleanupFailed: 'Failed to cleanup system logs',
+        cleanupFilterRequired: 'Cleanup requires at least one filter condition (start/end time or another field)',
+        retentionDays: 'Operations log retention days',
+        requestRetentionDays: 'Request log retention days',
+        requestRetentionDaysHint: 'Request usage records are pruned every 6 hours. Changes apply on the next cleanup. Keeping records forever uses increasing storage.',
+        retentionDaysInvalid: 'Keep operations logs for 1–3650 days; keep request logs for 1–3650 days or choose Forever.',
+        retentionDaysOption: '{days} days',
+        retentionDaysCustom: 'Custom days',
+        retentionForever: 'Forever',
+        retentionDaysHint: 'Applied on the data-cleanup schedule when cleanup is enabled in Operations Settings.',
+        runtimeConfigLoadFailed: 'Failed to load log configuration. Refresh and try again.'
       },
       requestDetails: {
         title: 'Request Details',
@@ -6577,6 +6602,8 @@ export default {
           notificationNoneExclusive: 'Notification channel "None" cannot be combined with other channels',
           emailRecipientsRequired: 'Please configure email recipients first',
           silenceMinutesRange: 'Please enter an integer number of minutes between 0 and 1440',
+          sustainedRange: 'Sustained duration must be an integer between 1 and 1440 minutes',
+          cooldownRange: 'Cooldown must be an integer between 0 and 1440 minutes',
           descriptionLength: 'Maximum length is 500 characters'
         },
         emptyFiltered: 'No rules match the current filters'
@@ -6848,8 +6875,8 @@ export default {
         dashboardCards: 'Dashboard Cards',
         displayAlertEvents: 'Display alert events',
         displayAlertEventsHint: 'Show or hide the recent alert events card on the ops dashboard. Enabled by default.',
-        displayOpenAITokenStats: 'Display OpenAI token request stats',
-        displayOpenAITokenStatsHint: 'Show or hide the OpenAI token request stats card on the ops dashboard. Hidden by default.',
+        displayOpenAITokenStats: 'Display token request stats',
+        displayOpenAITokenStatsHint: 'Show token request stats by model across all platforms, with platform and group filters. Hidden by default.',
         autoRefreshCountdown: 'Auto refresh: {seconds}s',
         validation: {
           title: 'Please fix the following issues',
@@ -6918,6 +6945,7 @@ export default {
         userSuccessRate: 'Final user request success rate, including client errors, business limits, and upstream limits as user-visible failures.',
         latency: 'Request duration statistics, including p50, p90, p95, p99 percentiles.',
         ttft: 'Time To First Token, measuring the speed of first token return in streaming responses.',
+        outputTps: 'Percentiles of each valid usage record’s output tokens / total duration, including first-token wait, within the selected time, platform and group. Output may include reasoning tokens; they are not added again. P50 is the median; P5/P10 show slower requests. Higher is faster. Excludes images, Live and records without positive output or duration. Samples come from retained usage logs; — means no samples or temporarily unavailable statistics.',
         health: 'System health score (0-100), considering SLA, error rate, and resource usage.'
       },
       charts: {

@@ -5835,6 +5835,8 @@ export default {
       upstreamRate: '上游错误率：',
       latencyDuration: '请求时长',
       ttftLabel: '首 Token 延迟（毫秒）',
+      outputTps: '单次输出 TPS',
+      outputTpsSamples: '有效样本：{count}',
       p50: 'p50',
       p90: 'p90',
       p95: 'p95',
@@ -5886,15 +5888,15 @@ export default {
         custom: '自定义'
       },
       openaiTokenStats: {
-        title: 'OpenAI Token 请求统计',
+        title: 'Token 请求统计',
         viewModeTopN: 'TopN',
         viewModePagination: '分页',
         prevPage: '上一页',
         nextPage: '下一页',
         pageInfo: '第 {page}/{total} 页',
         totalModels: '模型总数：{total}',
-        failedToLoad: '加载 OpenAI Token 统计失败',
-        empty: '当前筛选条件下暂无 OpenAI Token 请求统计数据',
+        failedToLoad: '加载 Token 请求统计失败',
+        empty: '当前筛选条件下暂无 Token 请求统计数据',
         table: {
           model: '模型',
           requestCount: '请求数',
@@ -6001,6 +6003,7 @@ export default {
         user: '用户',
         requestAccount: '请求用户',
         apiKey: 'API Key',
+        keyDeletedBadge: 'Key 已删除',
         upstreamAccount: '上游账号',
         userId: '用户 ID',
         apiKeyId: '密钥 ID',
@@ -6158,11 +6161,32 @@ export default {
         suggestAuth: '⚠️ 认证失败，建议：检查 API Key 是否有效 / 联系客户更新凭证',
         suggestPlatform: '🚨 平台错误，建议立即排查修复',
         suggestGeneric: '查看详情了解更多信息',
-        apiKeyPrefix: 'Key 前缀'
+        apiKeyPrefix: 'Key 前缀',
+        backToList: '返回列表',
+        upstreamStatus: '上游状态码',
+        rootCause: '根因',
+        diagnosticPayloads: '诊断载荷',
+        payloads: {
+          client: '客户端响应',
+          upstream_message: '上游消息',
+          upstream_detail: '上游详情',
+          upstream_events: '上游事件'
+        }
       },
       systemLogs: {
         host: 'Host',
-        keyId: 'KEY ID'
+        keyId: 'KEY ID',
+        cleanupFailed: '清理系统日志失败',
+        cleanupFilterRequired: '清理需要至少一个筛选条件（起止时间或其他字段）',
+        retentionDays: '运维日志保留天数',
+        requestRetentionDays: '请求日志保留天数',
+        requestRetentionDaysHint: '请求使用明细每 6 小时滚动清理一次，保存后在下次清理生效。永久保留会持续占用存储空间。',
+        retentionDaysInvalid: '运维日志须保留 1–3650 天；请求日志须保留 1–3650 天或选择永久保留。',
+        retentionDaysOption: '{days} 天',
+        retentionDaysCustom: '自定义天数',
+        retentionForever: '永久保留',
+        retentionDaysHint: '按运维设置中启用的数据清理计划执行。',
+        runtimeConfigLoadFailed: '日志配置加载失败，请刷新后重试。'
       },
       requestDetails: {
         title: '请求明细',
@@ -6726,6 +6750,8 @@ export default {
           notificationNoneExclusive: '通知方式选择“无”时不能同时选择其他方式',
           emailRecipientsRequired: '请先配置邮件接收人',
           silenceMinutesRange: '请输入 0～1440 的整数分钟',
+          sustainedRange: '持续时间必须为 1～1440 的整数分钟',
+          cooldownRange: '冷却时间必须为 0～1440 的整数分钟',
           descriptionLength: '最多 500 字'
         },
         emptyFiltered: '当前筛选条件下暂无规则'
@@ -6916,8 +6942,8 @@ export default {
         dashboardCards: '仪表盘卡片',
         displayAlertEvents: '展示告警事件',
         displayAlertEventsHint: '控制运维监控仪表盘中告警事件卡片是否显示，默认开启。',
-        displayOpenAITokenStats: '展示 OpenAI Token 请求统计',
-        displayOpenAITokenStatsHint: '控制运维监控仪表盘中 OpenAI Token 请求统计卡片是否显示，默认关闭。',
+        displayOpenAITokenStats: '展示 Token 请求统计',
+        displayOpenAITokenStatsHint: '按模型统计所有平台的 Token 请求，支持平台和分组筛选，默认关闭。',
         autoRefreshCountdown: '自动刷新：{seconds}s',
         validation: {
           title: '请先修正以下问题',
@@ -6986,6 +7012,7 @@ export default {
         errors: '错误统计，包括总错误数、错误率和上游错误率。',
         latency: '请求时长统计，包括 p50、p90、p95、p99 等百分位数。',
         ttft: '首 Token 延迟（Time To First Token），衡量流式响应的首 Token 返回速度。',
+        outputTps: '每条有效用量记录的输出 Token ÷ 总耗时（含首字等待），再按当前时间、平台和分组计算分位数。输出可含推理 Token，不重复相加。P50 为中位数，P5/P10 反映较慢请求；数值越高越快。排除图片、Live、无有效输出或耗时的记录。样本来自仍保留的使用明细；无样本或统计暂不可用时显示 —。',
         health: '系统健康评分（0-100），综合考虑 SLA、错误率和资源使用情况。'
       },
       charts: {

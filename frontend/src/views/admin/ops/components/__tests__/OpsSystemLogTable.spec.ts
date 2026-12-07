@@ -1,14 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent } from 'vue'
+import { defineComponent, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import OpsSystemLogTable from '../OpsSystemLogTable.vue'
+import LogRetentionSelect from '../LogRetentionSelect.vue'
 import enLocale from '@/i18n/locales/en'
 import zhLocale from '@/i18n/locales/zh'
+
+const viewport = vi.hoisted(() => ({ desktop: true }))
+vi.mock('@vueuse/core', () => ({ useMediaQuery: () => ref(viewport.desktop) }))
 
 const mockListSystemLogs = vi.fn()
 const mockCleanupSystemLogs = vi.fn()
 const mockGetSystemLogSinkHealth = vi.fn()
 const mockGetRuntimeLogConfig = vi.fn()
+const mockUpdateRuntimeLogConfig = vi.fn()
+const mockShowError = vi.fn()
 
 vi.mock('@/api/admin/ops', () => ({
   opsAPI: {
@@ -16,12 +22,13 @@ vi.mock('@/api/admin/ops', () => ({
     cleanupSystemLogs: (...args: any[]) => mockCleanupSystemLogs(...args),
     getSystemLogSinkHealth: (...args: any[]) => mockGetSystemLogSinkHealth(...args),
     getRuntimeLogConfig: (...args: any[]) => mockGetRuntimeLogConfig(...args),
+    updateRuntimeLogConfig: (...args: any[]) => mockUpdateRuntimeLogConfig(...args),
   },
 }))
 
 vi.mock('@/stores', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
+    showError: (...args: any[]) => mockShowError(...args),
     showSuccess: vi.fn(),
   }),
 }))
@@ -59,6 +66,7 @@ const runtimeConfig = {
   caller: true,
   stacktrace_level: 'error',
   retention_days: 30,
+  request_retention_days: 90,
 }
 
 const sinkHealth = {
@@ -93,6 +101,8 @@ describe('OpsSystemLogTable host & api_key_id filters', () => {
     mockCleanupSystemLogs.mockResolvedValue({ deleted: 1 })
     mockGetSystemLogSinkHealth.mockResolvedValue(sinkHealth)
     mockGetRuntimeLogConfig.mockResolvedValue(runtimeConfig)
+    mockUpdateRuntimeLogConfig.mockImplementation(async (cfg: any) => cfg)
+    viewport.desktop = true
   })
 
   it('renders host and api_key_id and sends them in list and cleanup requests', async () => {
@@ -142,6 +152,35 @@ describe('OpsSystemLogTable host & api_key_id filters', () => {
   ])('defines Ops systemLogs and errorDetail.apiKeyPrefix translations for %s', (_name, locale: any) => {
     expect(locale.admin.ops.systemLogs.host).toBe('Host')
     expect(locale.admin.ops.systemLogs.keyId).toBe('KEY ID')
+    expect(locale.admin.ops.systemLogs.cleanupFilterRequired).toBeTruthy()
+    expect(locale.admin.ops.systemLogs.requestRetentionDays).toBeTruthy()
     expect(locale.admin.ops.errorDetail.apiKeyPrefix).toBeTruthy()
+  })
+
+  it('disables saving runtime config when initial load fails and surfaces cleanup filter error', async () => {
+    mockGetRuntimeLogConfig.mockRejectedValueOnce(new Error('load failed'))
+    mockCleanupSystemLogs.mockRejectedValueOnce({
+      response: { data: { code: 'OPS_SYSTEM_LOG_CLEANUP_FILTER_REQUIRED' } },
+    })
+
+    const wrapper = mount(OpsSystemLogTable, {
+      global: {
+        stubs: {
+          Select: SelectStub,
+          Pagination: PaginationStub,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.findAllComponents(LogRetentionSelect)).toHaveLength(2)
+    const saveButton = wrapper.findAll('button').find((button) => button.text() === '保存并生效')
+    expect(saveButton?.attributes('disabled')).toBeDefined()
+
+    const cleanupButton = wrapper.findAll('button').find((button) => button.text() === '按当前筛选清理')
+    await cleanupButton!.trigger('click')
+    await flushPromises()
+
+    expect(mockShowError).toHaveBeenCalledWith('admin.ops.systemLogs.cleanupFilterRequired')
   })
 })

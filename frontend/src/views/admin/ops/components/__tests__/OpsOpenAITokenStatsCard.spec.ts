@@ -1,7 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { defineComponent } from 'vue'
+import { defineComponent, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import OpsOpenAITokenStatsCard from '../OpsOpenAITokenStatsCard.vue'
+
+const viewport = vi.hoisted(() => ({ desktop: true }))
+vi.mock('@vueuse/core', () => ({ useMediaQuery: () => ref(viewport.desktop) }))
 
 const mockGetOpenAITokenStats = vi.fn()
 
@@ -73,6 +76,7 @@ const sampleResponse = {
 describe('OpsOpenAITokenStatsCard', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    viewport.desktop = true
   })
 
   it('默认加载并透传 platform/group 过滤，支持时间窗口切换', async () => {
@@ -228,5 +232,33 @@ describe('OpsOpenAITokenStatsCard', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('加载失败')
+  })
+
+  it('在窄屏下切换为卡片视图展示各平台模型统计', async () => {
+    viewport.desktop = false
+    mockGetOpenAITokenStats.mockResolvedValue({
+      ...sampleResponse,
+      platform: '',
+      items: [
+        { ...sampleResponse.items[0], model: 'claude-sonnet-4-5' },
+        { ...sampleResponse.items[0], model: 'gemini-2.5-pro' },
+      ],
+      total: 2,
+    })
+
+    const wrapper = mount(OpsOpenAITokenStatsCard, {
+      props: { refreshToken: 0 },
+      global: {
+        stubs: {
+          Select: SelectStub,
+          EmptyState: EmptyStateStub,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('table').exists()).toBe(false)
+    expect(wrapper.text()).toContain('claude-sonnet-4-5')
+    expect(wrapper.text()).toContain('gemini-2.5-pro')
   })
 })
