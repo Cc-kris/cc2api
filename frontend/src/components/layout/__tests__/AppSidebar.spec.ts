@@ -77,3 +77,12 @@ describe('AppSidebar model square navigation', () => {
     expect(componentSource).not.toContain("path: '/available-channels'")
   })
 })
+
+describe('AppSidebar security audit navigation', () => {
+  it('keeps the security audit group visible in simple mode', () => {
+    const match = componentSource.match(/\{[\s\S]*?path: '\/admin\/security-audit'[\s\S]*?children: \[[\s\S]*?\],[\s\S]*?\}/)
+    expect(match).not.toBeNull()
+    expect(match?.[0]).toContain('featureFlag: flagRiskControl')
+    expect(match?.[0]).not.toContain('hideInSimpleMode')
+  })
+})
