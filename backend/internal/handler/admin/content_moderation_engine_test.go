@@ -77,7 +77,7 @@ func TestContentModerationEngineHandlerRoundTrip(t *testing.T) {
 	settingRepo := &contentModerationAdminTestSettingRepo{values: map[string]string{
 		service.SettingKeyContentModerationConfig: `{"enabled":true,"mode":"pre_block","base_url":"http://moderation.invalid","model":"omni-moderation-latest","api_key":"sk-legacy-1234","model_filter":{"type":"exclude","models":["gpt-4o-mini"]}}`,
 	}}
-	svc := service.NewContentModerationService(settingRepo, nil, nil, nil, nil, nil, nil)
+	svc := service.NewContentModerationService(settingRepo, nil, nil, nil, nil, nil, nil, nil)
 	h := NewContentModerationHandler(svc)
 
 	r := gin.New()

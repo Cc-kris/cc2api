@@ -162,3 +162,21 @@ func TestContentModerationRepositoryListLogsMatchedKeywordAndEngineMeta(t *testi
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+func TestContentModerationRepositoryCountFlaggedByUserSinceExcludesLogOnlyModes(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	repo := NewContentModerationRepository(db)
+	since := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM content_moderation_logs WHERE user_id = \$1 AND flagged = TRUE AND mode <> 'cyber_log_only' AND mode <> 'risk_control_log_only' AND created_at >= \$2`).
+		WithArgs(int64(12), since).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
+
+	count, err := repo.CountFlaggedByUserSince(context.Background(), 12, since)
+	require.NoError(t, err)
+	require.Equal(t, 3, count)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

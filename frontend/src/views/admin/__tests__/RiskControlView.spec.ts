@@ -4,14 +4,16 @@ import { flushPromises, mount } from '@vue/test-utils'
 import type { DOMWrapper, VueWrapper } from '@vue/test-utils'
 
 import RiskControlView from '../RiskControlView.vue'
-import type { ContentModerationConfig, UpdateContentModerationConfig } from '@/api/admin/riskControl'
+import type { ContentModerationAPIKeyStatus, ContentModerationConfig, UpdateContentModerationConfig } from '@/api/admin/riskControl'
 
 const {
   getConfig,
   updateConfig,
   getStatus,
   listLogs,
+  testAPIKeys,
   getGroups,
+  getProxies,
   showError,
   showSuccess,
 } = vi.hoisted(() => ({
@@ -19,7 +21,9 @@ const {
   updateConfig: vi.fn(),
   getStatus: vi.fn(),
   listLogs: vi.fn(),
+  testAPIKeys: vi.fn(),
   getGroups: vi.fn(),
+  getProxies: vi.fn(),
   showError: vi.fn(),
   showSuccess: vi.fn(),
 }))
@@ -31,13 +35,16 @@ vi.mock('@/api/admin', () => ({
       updateConfig,
       getStatus,
       listLogs,
-      testAPIKeys: vi.fn(),
+      testAPIKeys,
       deleteFlaggedHash: vi.fn(),
       clearFlaggedHashes: vi.fn(),
       unbanUser: vi.fn(),
     },
     groups: {
       getAll: getGroups,
+    },
+    proxies: {
+      getAll: getProxies,
     },
   },
 }))
@@ -67,8 +74,10 @@ vi.mock('vue-i18n', async () => {
 const baseConfig = (): ContentModerationConfig => ({
   enabled: true,
   mode: 'pre_block',
+  engine: 'openai',
   base_url: 'https://api.openai.com',
   model: 'omni-moderation-latest',
+  proxy_id: null,
   api_key_configured: false,
   api_key_masked: '',
   api_key_count: 0,
@@ -107,6 +116,7 @@ const runtimeStatus = () => ({
   enabled: true,
   risk_control_enabled: true,
   mode: 'pre_block',
+  engine: 'openai',
   worker_count: 4,
   max_workers: 32,
   active_workers: 0,
@@ -176,14 +186,18 @@ describe('admin RiskControlView', () => {
     updateConfig.mockReset()
     getStatus.mockReset()
     listLogs.mockReset()
+    testAPIKeys.mockReset()
     getGroups.mockReset()
+    getProxies.mockReset()
     showError.mockReset()
     showSuccess.mockReset()
 
     getConfig.mockResolvedValue(baseConfig())
     getStatus.mockResolvedValue(runtimeStatus())
     listLogs.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+    testAPIKeys.mockResolvedValue({ items: [], image_count: 0 })
     getGroups.mockResolvedValue([])
+    getProxies.mockResolvedValue([])
     updateConfig.mockImplementation(async (payload: UpdateContentModerationConfig) => ({
       ...baseConfig(),
       ...payload,
@@ -207,6 +221,7 @@ describe('admin RiskControlView', () => {
           Toggle: true,
           Pagination: true,
           ModelWhitelistSelector: ModelWhitelistSelectorStub,
+          ProxySelector: true,
         },
       },
     })
@@ -240,6 +255,7 @@ describe('admin RiskControlView', () => {
           Toggle: true,
           Pagination: true,
           ModelWhitelistSelector: ModelWhitelistSelectorStub,
+          ProxySelector: true,
         },
       },
     })
@@ -260,5 +276,93 @@ describe('admin RiskControlView', () => {
       }),
     }))
     expect(showError).not.toHaveBeenCalled()
+  })
+
+  it('loads without blocking when proxy list fails and passes proxy_id on save and test', async () => {
+    getProxies.mockRejectedValueOnce(new Error('proxies unavailable'))
+    getConfig.mockResolvedValueOnce({ ...baseConfig(), proxy_id: 7 })
+
+    const wrapper = mount(RiskControlView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          BaseDialog: BaseDialogStub,
+          Icon: true,
+          Select: true,
+          Toggle: true,
+          Pagination: true,
+          ModelWhitelistSelector: ModelWhitelistSelectorStub,
+          ProxySelector: true,
+        },
+      },
+    })
+
+    await flushPromises()
+    expect(showError).not.toHaveBeenCalled()
+
+    await findButtonByText(wrapper, 'admin.riskControl.openSettings').trigger('click')
+    await findButtonByText(wrapper, 'admin.riskControl.saveConfig').trigger('click')
+    await flushPromises()
+    expect(updateConfig).toHaveBeenCalledWith(expect.objectContaining({ proxy_id: 7 }))
+
+    await wrapper.get('textarea[autocomplete="new-password"]').setValue('sk-test-proxy')
+    await findButtonByText(wrapper, 'admin.riskControl.testInputApiKeys').trigger('click')
+    await flushPromises()
+    expect(testAPIKeys).toHaveBeenCalledWith(expect.objectContaining({
+      api_keys: ['sk-test-proxy'],
+      proxy_id: 7,
+    }))
+    wrapper.unmount()
+  })
+
+  it('restores threshold defaults on reset without replacing saved thresholds on load', async () => {
+    const keyRow: ContentModerationAPIKeyStatus = {
+      index: 1,
+      key_hash: 'openai-hash',
+      masked: '********oa01',
+      status: 'ok',
+      failure_count: 0,
+      success_count: 1,
+      last_error: '',
+      last_latency_ms: 80,
+      last_http_status: 200,
+      last_tested: false,
+      configured: true,
+    }
+    getConfig.mockResolvedValueOnce({
+      ...baseConfig(),
+      api_key_configured: true,
+      api_key_count: 1,
+      api_key_statuses: [keyRow],
+      thresholds: { sexual: 0.8, harassment: 0.8 },
+    })
+    getStatus.mockResolvedValueOnce({ ...runtimeStatus(), api_key_statuses: [keyRow] })
+
+    const wrapper = mount(RiskControlView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          BaseDialog: BaseDialogStub,
+          Icon: true,
+          Select: true,
+          Toggle: true,
+          Pagination: true,
+          ModelWhitelistSelector: ModelWhitelistSelectorStub,
+          ProxySelector: true,
+        },
+      },
+    })
+
+    await flushPromises()
+    await findButtonByText(wrapper, 'admin.riskControl.openSettings').trigger('click')
+    expect(wrapper.get('[data-test="audit-key-statuses"]').text()).toContain('********oa01')
+
+    await findButtonByText(wrapper, 'admin.riskControl.tabs.riskThresholds').trigger('click')
+    expect((wrapper.get('[data-test="risk-threshold-sexual"]').element as HTMLInputElement).value).toBe('80')
+    await findButtonByText(wrapper, 'admin.riskControl.riskThresholdReset').trigger('click')
+    expect((wrapper.get('[data-test="risk-threshold-sexual"]').element as HTMLInputElement).value).toBe('65')
+    expect((wrapper.get('[data-test="risk-threshold-harassment"]').element as HTMLInputElement).value).toBe('98')
+    expect(updateConfig).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })

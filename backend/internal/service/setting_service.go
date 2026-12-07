@@ -2325,8 +2325,12 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// Affiliate (邀请返利) feature switch
 	updates[SettingKeyAffiliateEnabled] = strconv.FormatBool(settings.AffiliateEnabled)
 
-	// 风控中心功能开关
+	// 风控中心功能开关与用户白名单
 	updates[SettingKeyRiskControlEnabled] = strconv.FormatBool(settings.RiskControlEnabled)
+	if _, err := ParseCyberPolicyUserAllowlist(settings.CyberPolicyUserAllowlist); err != nil {
+		return nil, err
+	}
+	updates[SettingKeyCyberPolicyUserAllowlist] = settings.CyberPolicyUserAllowlist
 
 	// Claude Code version check
 	updates[SettingKeyMinClaudeCodeVersion] = settings.MinClaudeCodeVersion
@@ -2494,6 +2498,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		return
 	}
 	s.setGroupUsageRollupRuntime(settings.GroupUsageRollupEnabled, true)
+	s.cyberSessionBlockRuntimeCache.Store(&cachedCyberSessionBlockRuntime{})
 	s.openAITeamLinkedRuntime.Store(&cachedOpenAITeamLinkedRuntime{enabled: settings.OpenAITeamLinkedResolverEnabled})
 	s.salesPricingResolverCache.Store(&cachedSalesPricingResolver{enabled: settings.SalesPricingResolverEnabled, expiresAt: time.Now().Add(salesPricingVersionCacheTTL).UnixNano()})
 	if settings.SalesPricingVersion != "" {
@@ -3377,7 +3382,8 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyAffiliateEnabled: "false",
 
 		// 风控中心功能（默认关闭，显式启用）
-		SettingKeyRiskControlEnabled: "false",
+		SettingKeyRiskControlEnabled:       "false",
+		SettingKeyCyberPolicyUserAllowlist: "",
 
 		// Claude Code version check (default: empty = disabled)
 		SettingKeyMinClaudeCodeVersion: "",
@@ -3943,6 +3949,7 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 
 	// 风控中心功能（默认关闭，严格 true 才启用）
 	result.RiskControlEnabled = settings[SettingKeyRiskControlEnabled] == "true"
+	result.CyberPolicyUserAllowlist = settings[SettingKeyCyberPolicyUserAllowlist]
 
 	// Claude Code version check
 	result.MinClaudeCodeVersion = settings[SettingKeyMinClaudeCodeVersion]
@@ -6272,20 +6279,32 @@ func (s *SettingService) GetCyberSessionBlockRuntime(ctx context.Context) (bool,
 		return cached.enabled, cached.ttl
 	}
 
-	enabledStr, _ := s.settingRepo.GetValue(ctx, "cyber_session_block_enabled")
+	enabledStr, enabledErr := s.settingRepo.GetValue(ctx, "cyber_session_block_enabled")
 	ttlStr, _ := s.settingRepo.GetValue(ctx, "cyber_session_block_ttl_seconds")
-	allowlistStr, _ := s.settingRepo.GetValue(ctx, "cyber_policy_user_allowlist")
+	allowlistStr, allowlistErr := s.settingRepo.GetValue(ctx, SettingKeyCyberPolicyUserAllowlist)
 
-	enabled := !isFalseSettingValue(enabledStr) && strings.TrimSpace(enabledStr) != ""
+	cooldown := 5 * time.Minute
+	if enabledErr != nil && !errors.Is(enabledErr, ErrSettingNotFound) {
+		cooldown = 5 * time.Second
+	}
+
+	enabled := enabledErr == nil && !isFalseSettingValue(enabledStr) && strings.TrimSpace(enabledStr) != ""
 
 	ttl := time.Hour
 	if seconds, err := strconv.ParseInt(strings.TrimSpace(ttlStr), 10, 64); err == nil && seconds > 0 {
 		ttl = time.Duration(seconds) * time.Second
 	}
 
-	allowlistUsers := make(map[int64]struct{})
-	if allowlist, err := ParseCyberPolicyUserAllowlist(strings.TrimSpace(allowlistStr)); err == nil {
-		allowlistUsers = allowlist
+	var allowlistUsers map[int64]struct{}
+	if allowlistErr == nil {
+		allowlistUsers, allowlistErr = ParseCyberPolicyUserAllowlist(strings.TrimSpace(allowlistStr))
+	}
+	if allowlistErr != nil && !errors.Is(allowlistErr, ErrSettingNotFound) {
+		slog.Warn("failed to load risk control user allowlist", "error", allowlistErr)
+		cooldown = 5 * time.Second
+		if cached != nil {
+			allowlistUsers = cached.allowlistedUsers
+		}
 	}
 
 	newCached := &cachedCyberSessionBlockRuntime{
@@ -6293,7 +6312,7 @@ func (s *SettingService) GetCyberSessionBlockRuntime(ctx context.Context) (bool,
 		ttl:              ttl,
 		allowlistedUsers: allowlistUsers,
 		lastRefreshTime:  time.Now(),
-		refreshCooldown:  5 * time.Minute,
+		refreshCooldown:  cooldown,
 	}
 	s.cyberSessionBlockRuntimeCache.Store(newCached)
 	return enabled, ttl
@@ -6304,6 +6323,6 @@ func (s *SettingService) GetCyberPolicyUserAllowlist(ctx context.Context) string
 	if s == nil || s.settingRepo == nil {
 		return ""
 	}
-	allowlistStr, _ := s.settingRepo.GetValue(ctx, "cyber_policy_user_allowlist")
+	allowlistStr, _ := s.settingRepo.GetValue(ctx, SettingKeyCyberPolicyUserAllowlist)
 	return strings.TrimSpace(allowlistStr)
 }
