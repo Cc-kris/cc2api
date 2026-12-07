@@ -216,9 +216,13 @@ func ProvideOpenAIQuotaService(
 	privacyClientFactory PrivacyClientFactory,
 	referralClient OpenAIReferralClient,
 	openAIGatewayService *OpenAIGatewayService,
+	accountUsageService *AccountUsageService,
 ) *OpenAIQuotaService {
 	svc := NewOpenAIQuotaService(accountRepo, proxyRepo, tokenProvider, privacyClientFactory, referralClient)
 	svc.agentIdentityGateway = openAIGatewayService
+	if accountUsageService != nil {
+		accountUsageService.SetOpenAIQuotaService(svc)
+	}
 	return svc
 }
 
