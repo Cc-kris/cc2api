@@ -409,6 +409,16 @@ export default {
     channelMonitor: 'Channel Monitor',
     channelStatus: 'Channel Status',
     riskControl: 'Risk Control',
+    auditLogs: 'Audit Logs',
+  },
+
+  // Step-up 2FA
+  stepUp: {
+    title: 'Security Verification',
+    hint: 'This operation requires verifying your two-factor authentication (TOTP) code.',
+    verifyFailed: 'Invalid or expired verification code, please try again',
+    notEnabled: 'This operation requires two-factor authentication. Please enable TOTP in your profile first.',
+    adminApiKeyForbidden: 'Machine credentials (Admin API Key / MCP OAuth) cannot perform this operation. Please use an interactive admin browser session.',
   },
 
   // Auth
@@ -1616,6 +1626,57 @@ export default {
 
   // Admin
   admin: {
+    // Audit Logs
+    audit: {
+      title: 'Audit Logs',
+      description: 'Inspect management-plane audit records with filtering by actor, action, time range, and outcome',
+      clearAll: 'Clear All',
+      empty: 'No audit log entries found',
+      loadFailed: 'Failed to load audit logs',
+      authMethods: {
+        jwt: 'JWT',
+        admin_api_key: 'Admin API Key',
+        mcp_oauth: 'MCP OAuth'
+      },
+      filters: {
+        all: 'All',
+        q: 'Search',
+        qPlaceholder: 'Search path, action, or email...',
+        actorEmail: 'Actor Email',
+        action: 'Action',
+        clientIp: 'Client IP',
+        method: 'Method',
+        authMethod: 'Auth Method',
+        result: 'Result',
+        resultSuccess: 'Success',
+        resultFailure: 'Failure'
+      },
+      columns: {
+        time: 'Time',
+        actor: 'Actor',
+        action: 'Action',
+        result: 'Result',
+        clientIp: 'Client IP',
+        detail: 'Detail'
+      },
+      detail: {
+        title: 'Audit Log Detail',
+        latency: 'Latency',
+        requestId: 'Request ID',
+        userAgent: 'User-Agent',
+        requestBody: 'Request Body (Redacted)',
+        extra: 'Extra'
+      },
+      clearConfirm: {
+        title: 'Clear All Audit Logs',
+        message: 'This will permanently delete all existing audit logs and synchronously record a clear trace entry. Continue?',
+        totpTitle: 'Two-Factor Verification',
+        totpHint: 'Enter your 6-digit TOTP code to confirm clearing all audit logs.',
+        success: 'Cleared {count} audit log entries',
+        failed: 'Failed to clear audit logs'
+      }
+    },
+
     // Dashboard
     dashboard: {
       title: 'Admin Dashboard',
@@ -5536,7 +5597,8 @@ export default {
         '6h': 'Last 6 hours',
         '24h': 'Last 24 hours',
         '7d': 'Last 7 days',
-        '30d': 'Last 30 days'
+        '30d': 'Last 30 days',
+        custom: 'Custom'
       },
       openaiTokenStats: {
         title: 'OpenAI Token Request Stats',
@@ -5557,6 +5619,10 @@ export default {
           avgDurationMs: 'Avg Duration (ms)',
           requestsWithFirstToken: 'Requests With First Token'
         }
+      },
+      customTimeRange: {
+        startTime: 'Start Time',
+        endTime: 'End Time'
       },
       fullscreen: {
         enter: 'Enter Fullscreen'
@@ -7285,7 +7351,9 @@ export default {
       },
       security: {
         sessionBinding: 'Session IP/UA Binding',
-        sessionBindingHint: 'Bind login sessions to the client IP and User-Agent. Any change immediately invalidates the session and forces re-login, raising the bar for stolen-credential reuse.'
+        sessionBindingHint: 'Bind login sessions to the client IP and User-Agent. Any change immediately invalidates the session and forces re-login, raising the bar for stolen-credential reuse.',
+        auditRetention: 'Audit Log Retention (Days)',
+        auditRetentionHint: 'Automatically purge audit log records older than this many days. Set to 0 to retain indefinitely (default 180 days).'
       },
       turnstile: {
         title: 'Cloudflare Turnstile',

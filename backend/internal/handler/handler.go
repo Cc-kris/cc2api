@@ -41,6 +41,7 @@ type AdminHandlers struct {
 	Upstream                *admin.UpstreamHandler
 	UpstreamWallet          *admin.UpstreamWalletHandler
 	UpstreamFinanceProtocol *admin.UpstreamFinanceProtocolHandler
+	AuditLog                *admin.AuditLogHandler
 }
 
 // Handlers contains all HTTP handlers

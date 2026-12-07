@@ -411,6 +411,16 @@ export default {
     channelMonitor: '渠道监控',
     channelStatus: '渠道状态',
     riskControl: '风控中心',
+    auditLogs: '审计日志',
+  },
+
+  // Step-up 2FA
+  stepUp: {
+    title: '安全验证',
+    hint: '此操作需要验证您的双因素认证 (TOTP) 验证码。',
+    verifyFailed: '验证码错误或已过期，请重试',
+    notEnabled: '此操作需要双因素认证，请先在个人资料中启用 TOTP。',
+    adminApiKeyForbidden: '机器凭证（Admin API Key / MCP OAuth）不可执行此操作，请使用浏览器管理员会话。',
   },
 
   // Auth
@@ -1622,6 +1632,57 @@ export default {
 
   // Admin
   admin: {
+    // Audit Logs
+    audit: {
+      title: '操作审计日志',
+      description: '查看管理面操作审计记录，支持按操作者、动作、时间范围与结果筛选',
+      clearAll: '清空日志',
+      empty: '暂无审计日志记录',
+      loadFailed: '加载审计日志失败',
+      authMethods: {
+        jwt: 'JWT',
+        admin_api_key: 'Admin API Key',
+        mcp_oauth: 'MCP OAuth'
+      },
+      filters: {
+        all: '全部',
+        q: '关键词',
+        qPlaceholder: '搜索路径、动作或邮箱...',
+        actorEmail: '操作者邮箱',
+        action: '操作动作',
+        clientIp: '客户端 IP',
+        method: '请求方法',
+        authMethod: '认证方式',
+        result: '执行结果',
+        resultSuccess: '成功',
+        resultFailure: '失败'
+      },
+      columns: {
+        time: '时间',
+        actor: '操作者',
+        action: '操作',
+        result: '结果',
+        clientIp: '客户端 IP',
+        detail: '详情'
+      },
+      detail: {
+        title: '审计日志详情',
+        latency: '耗时',
+        requestId: '请求 ID',
+        userAgent: 'User-Agent',
+        requestBody: '请求体（已脱敏）',
+        extra: '附加信息'
+      },
+      clearConfirm: {
+        title: '清空所有审计日志',
+        message: '此操作将永久删除当前所有历史审计日志，并同步写入一条清空留痕记录。确认继续吗？',
+        totpTitle: '验证双因素认证码',
+        totpHint: '请输入您的 6 位 TOTP 验证码以确认清空全部审计日志。',
+        success: '已清空 {count} 条审计日志',
+        failed: '清空审计日志失败'
+      }
+    },
+
     // Dashboard
     dashboard: {
       title: '管理控制台',
@@ -7441,7 +7502,9 @@ export default {
       },
       security: {
         sessionBinding: '会话 IP/UA 绑定',
-        sessionBindingHint: '将登录会话与客户端 IP 和 User-Agent 绑定，任一变化即强制该会话失效并需重新登录（提升被盗凭证的利用门槛）。'
+        sessionBindingHint: '将登录会话与客户端 IP 和 User-Agent 绑定，任一变化即强制该会话失效并需重新登录（提升被盗凭证的利用门槛）。',
+        auditRetention: '审计日志保留天数',
+        auditRetentionHint: '自动清理超过该天数的历史操作审计日志，设为 0 表示永久保留（默认 180 天）。'
       },
       turnstile: {
         title: 'Cloudflare Turnstile',

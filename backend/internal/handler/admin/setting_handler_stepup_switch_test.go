@@ -217,3 +217,28 @@ func TestUpdateSettingsOmittedSecuritySwitchesKeepDisabled(t *testing.T) {
 	require.Equal(t, "false", repo.values[service.SettingKeyStepUpEnabled])
 	require.Equal(t, "false", repo.values[service.SettingKeySessionBindingEnabled])
 }
+
+// audit_log_retention_days：省略保持现值，显式更新生效，负值归一化为 0。
+func TestUpdateSettingsAuditLogRetentionDays(t *testing.T) {
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		service.SettingKeyAuditLogRetentionDays: "90",
+	})
+
+	// 省略字段保留原值 90
+	recKeep := doUpdateSettings(t, h, map[string]any{"registration_enabled": true}, nil)
+	require.Equal(t, http.StatusOK, recKeep.Code)
+	require.Equal(t, "90", repo.values[service.SettingKeyAuditLogRetentionDays])
+	require.Contains(t, recKeep.Body.String(), `"audit_log_retention_days":90`)
+
+	// 显式更新为 30
+	recUpdate := doUpdateSettings(t, h, map[string]any{"audit_log_retention_days": 30}, nil)
+	require.Equal(t, http.StatusOK, recUpdate.Code)
+	require.Equal(t, "30", repo.values[service.SettingKeyAuditLogRetentionDays])
+	require.Contains(t, recUpdate.Body.String(), `"audit_log_retention_days":30`)
+
+	// 负值归一化为 0（永久保留）
+	recZero := doUpdateSettings(t, h, map[string]any{"audit_log_retention_days": -5}, nil)
+	require.Equal(t, http.StatusOK, recZero.Code)
+	require.Equal(t, "0", repo.values[service.SettingKeyAuditLogRetentionDays])
+	require.Contains(t, recZero.Body.String(), `"audit_log_retention_days":0`)
+}
