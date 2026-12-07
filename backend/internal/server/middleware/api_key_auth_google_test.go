@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -592,6 +593,61 @@ func TestApiKeyAuthWithSubscriptionGoogle_InsufficientBalance(t *testing.T) {
 	require.Equal(t, "Insufficient account balance", resp.Error.Message)
 	require.Equal(t, "PERMISSION_DENIED", resp.Error.Status)
 }
+
+func TestApiKeyAuthWithSubscriptionGoogle_IPRestrictionUsesSecurityClientIP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newRouter := func(trustForwarded bool, headers []string) *gin.Engine {
+		cfg := &config.Config{RunMode: config.RunModeStandard}
+		cfg.SetForwardedClientIPSettings(trustForwarded, headers)
+		apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+			getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+				return &service.APIKey{
+					ID:                  1,
+					Key:                 key,
+					Status:              service.StatusActive,
+					IPWhitelist:         []string{"5.6.7.8"},
+					CompiledIPWhitelist: ip.CompileIPRules([]string{"5.6.7.8"}),
+					User: &service.User{
+						ID:      123,
+						Status:  service.StatusActive,
+						Balance: 10,
+					},
+				}, nil
+			},
+		})
+		r := gin.New()
+		require.NoError(t, r.SetTrustedProxies(nil))
+		r.Use(SessionBindingContext(cfg))
+		r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, cfg))
+		r.GET("/v1beta/test", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+		return r
+	}
+
+	t.Run("trust forwarded disabled rejects spoofed header", func(t *testing.T) {
+		r := newRouter(false, []string{"CF-Connecting-IP"})
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.RemoteAddr = "198.51.100.10:1234"
+		req.Header.Set("x-goog-api-key", "ok")
+		req.Header.Set("CF-Connecting-IP", "5.6.7.8")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusForbidden, rec.Code)
+	})
+
+	t.Run("trust forwarded enabled with custom header allows matching IP", func(t *testing.T) {
+		r := newRouter(true, []string{"CF-Connecting-IP"})
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("x-goog-api-key", "ok")
+		req.Header.Set("CF-Connecting-IP", "5.6.7.8")
+		req.Header.Set("X-Real-IP", "9.9.9.9")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+	})
+}
+
 
 func TestApiKeyAuthWithSubscriptionGoogle_TouchesLastUsedOnSuccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)

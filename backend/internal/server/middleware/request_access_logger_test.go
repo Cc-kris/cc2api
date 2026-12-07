@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -223,7 +224,11 @@ func TestLogger_AccessLogUsesForwardedClientIP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	sink := initMiddlewareTestLogger(t)
 
+	cfg := &config.Config{}
+	cfg.SetForwardedClientIPSettings(true, nil)
+
 	r := gin.New()
+	r.Use(SessionBindingContext(cfg))
 	r.Use(Logger())
 	r.GET("/api/test", func(c *gin.Context) {
 		c.Status(http.StatusOK)
@@ -244,6 +249,44 @@ func TestLogger_AccessLogUsesForwardedClientIP(t *testing.T) {
 		}
 		if got := event.Fields["client_ip"]; got != "203.0.113.42" {
 			t.Fatalf("client_ip=%q, want real forwarded ip", got)
+		}
+		return
+	}
+	t.Fatalf("access log event not found")
+}
+
+func TestLogger_AccessLogIgnoresForwardedClientIPWhenTrustDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sink := initMiddlewareTestLogger(t)
+
+	cfg := &config.Config{}
+	cfg.SetForwardedClientIPSettings(false, nil)
+
+	r := gin.New()
+	if err := r.SetTrustedProxies(nil); err != nil {
+		t.Fatalf("SetTrustedProxies: %v", err)
+	}
+	r.Use(SessionBindingContext(cfg))
+	r.Use(Logger())
+	r.GET("/api/test", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req.RemoteAddr = "104.23.251.120:443"
+	req.Header.Set("CF-Connecting-IP", "203.0.113.42")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+
+	for _, event := range sink.list() {
+		if event == nil || event.Message != "http request completed" {
+			continue
+		}
+		if got := event.Fields["client_ip"]; got != "104.23.251.120" {
+			t.Fatalf("client_ip=%q, want peer ip 104.23.251.120", got)
 		}
 		return
 	}

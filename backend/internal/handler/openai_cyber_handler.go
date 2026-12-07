@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	coderws "github.com/coder/websocket"
@@ -219,7 +219,7 @@ func findBlockedCyberSessionKey(ctx context.Context, gatewayService *service.Ope
 	}
 	clientIP, userAgent := "", ""
 	if c != nil {
-		clientIP = strings.TrimSpace(ip.GetClientIP(c))
+		clientIP = strings.TrimSpace(middleware.SecurityClientIP(c))
 		userAgent = c.GetHeader("User-Agent")
 	}
 	return gatewayService.FindCyberSessionBlockedForRequest(ctx, apiKeyID, c, body, clientIP, userAgent)
@@ -229,7 +229,7 @@ func cyberSessionScopeKey(apiKeyID int64, c *gin.Context) string {
 	if c == nil {
 		return ""
 	}
-	return service.CyberSessionScopeKey(apiKeyID, strings.TrimSpace(ip.GetClientIP(c)), c.GetHeader("User-Agent"))
+	return service.CyberSessionScopeKey(apiKeyID, strings.TrimSpace(middleware.SecurityClientIP(c)), c.GetHeader("User-Agent"))
 }
 
 // enqueueCyberSessionBlockedOpsEntry captures request meta and queues the
@@ -255,7 +255,7 @@ func (h *OpenAIGatewayHandler) enqueueCyberSessionBlockedOpsEntry(c *gin.Context
 		if c.Request != nil {
 			meta.ClientRequestID, _ = c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 			meta.UserAgent = c.GetHeader("User-Agent")
-			meta.ClientIP = strings.TrimSpace(ip.GetClientIP(c))
+			meta.ClientIP = strings.TrimSpace(middleware.SecurityClientIP(c))
 		}
 	}
 	if apiKey != nil {
@@ -326,7 +326,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 		if c.Request != nil {
 			clientRequestID, _ = c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 			userAgent = c.GetHeader("User-Agent")
-			clientIPStr = strings.TrimSpace(ip.GetClientIP(c))
+			clientIPStr = strings.TrimSpace(middleware.SecurityClientIP(c))
 		}
 	}
 

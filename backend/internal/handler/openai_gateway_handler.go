@@ -19,7 +19,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -595,7 +594,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	submitResponsesUsage := func(account *service.Account, result *service.OpenAIForwardResult, usageChannelMapping service.ChannelMappingResult) {
 		// 捕获请求信息（用于异步记录，避免在 goroutine 中访问 gin.Context）
 		userAgent := c.GetHeader("User-Agent")
-		clientIP := ip.GetClientIP(c)
+		clientIP := middleware2.SecurityClientIP(c)
 		requestPayloadHash := service.HashUsageRequestPayload(body)
 		inboundEndpoint := GetInboundEndpoint(c)
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
@@ -1431,7 +1430,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}
 		}
 		userAgent := c.GetHeader("User-Agent")
-		clientIP := ip.GetClientIP(c)
+		clientIP := middleware2.SecurityClientIP(c)
 		requestPayloadHash := service.HashUsageRequestPayload(body)
 		inboundEndpoint := GetInboundEndpoint(c)
 		// Use the endpoint from this attempt; another account may use a
@@ -2198,7 +2197,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	reqLog.Info("openai.websocket_ingress_started")
-	clientIP := ip.GetClientIP(c)
+	clientIP := middleware2.SecurityClientIP(c)
 	userAgent := strings.TrimSpace(c.GetHeader("User-Agent"))
 
 	// Keep downstream Codex WebSocket frames uncompressed. Some entry proxies and
@@ -3145,7 +3144,7 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 		// Snapshot request-derived values at submit time. The queued task may run
 		// after the gin context or the body buffer has been reused or mutated.
 		usageUserAgent := strings.TrimSpace(c.GetHeader("User-Agent"))
-		usageClientIP := ip.GetClientIP(c)
+		usageClientIP := middleware2.SecurityClientIP(c)
 		usageRequestPayloadHash := service.HashUsageRequestPayload(body)
 		cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(taskCtx context.Context) {
