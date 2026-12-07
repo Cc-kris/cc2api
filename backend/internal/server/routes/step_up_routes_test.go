@@ -37,13 +37,14 @@ func newStepUpRoutesTestEngine(
 		auth,
 		middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }),
 		stepUp,
+		nil,
 	)
 	if includeFinance {
 		// FinanceEnabled is a compile-time constant (false); register finance routes
 		// under the same /api/v1/admin prefix to verify step-up wiring directly.
 		admin := v1.Group("/admin")
 		admin.Use(gin.HandlerFunc(auth))
-		registerFinanceRoutes(admin, h, stepUp)
+		registerFinanceRoutes(admin, h, stepUp, nil)
 	}
 	return r
 }
@@ -201,6 +202,7 @@ func TestAdminStepUpImageStorageTestNotMountedWithStepUp(t *testing.T) {
 		auth,
 		middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }),
 		stepUp,
+		nil,
 	)
 
 	w := httptest.NewRecorder()

@@ -63,6 +63,8 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"PUT /api/v1/admin/settings/overload-cooldown":                           {},
 	"GET /api/v1/admin/settings/rate-limit-429-cooldown":                     {},
 	"PUT /api/v1/admin/settings/rate-limit-429-cooldown":                     {},
+	"GET /api/v1/admin/settings/panel-rate-limit":                            {},
+	"PUT /api/v1/admin/settings/panel-rate-limit":                            {},
 	"GET /api/v1/admin/settings/openai-images-oauth-unavailable-cooldown":    {},
 	"PUT /api/v1/admin/settings/openai-images-oauth-unavailable-cooldown":    {},
 	"GET /api/v1/admin/settings/openai-apikey-health-breaker":                {},
@@ -274,14 +276,14 @@ func buildAllAdminRoutesForCoverage() map[string]struct{} {
 	noopStepUp := middleware.StepUpAuthMiddleware(func(c *gin.Context) { c.Next() })
 	noopJWT := middleware.JWTAuthMiddleware(func(c *gin.Context) { c.Next() })
 
-	RegisterAdminRoutes(v1, h, noopAdminAuth, noopAudit, noopStepUp)
-	RegisterPaymentRoutes(v1, &handler.PaymentHandler{}, &handler.PaymentWebhookHandler{}, &adminhandler.PaymentHandler{}, noopJWT, noopAdminAuth, noopAudit, nil, nil)
+	RegisterAdminRoutes(v1, h, noopAdminAuth, noopAudit, noopStepUp, nil)
+	RegisterPaymentRoutes(v1, &handler.PaymentHandler{}, &handler.PaymentWebhookHandler{}, &adminhandler.PaymentHandler{}, noopJWT, noopAdminAuth, noopAudit, nil, nil, nil)
 
 	// 当编译期开关 moduleflags.FinanceEnabled == false 时，补齐 admin.go 中受该开关门控的财务路由，
 	// 确保目录中的 finance.* / upstream_finance_protocols.* / upstreams.* 路由同样接受双向覆盖校验。
 	if !moduleflags.FinanceEnabled {
 		finAdmin := v1.Group("/admin")
-		registerFinanceRoutes(finAdmin, h, noopStepUp)
+		registerFinanceRoutes(finAdmin, h, noopStepUp, nil)
 		registerUpstreamFinanceProtocolRoutes(finAdmin, h)
 		finWallets := finAdmin.Group("/upstream-wallets")
 		finWallets.POST("/:id/sync-pricing", h.Admin.UpstreamWallet.SyncPricing)

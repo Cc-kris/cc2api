@@ -49,7 +49,7 @@ func TestRegisterUserRoutesIncludesPostVideoDownloadEndpoint(t *testing.T) {
 	router := gin.New()
 	handlers := &handler.Handlers{UserVideo: handler.NewUserVideoGenerationHandler(nil, nil, nil)}
 	v1 := router.Group("/api/v1")
-	RegisterUserRoutes(v1, handlers, func(c *gin.Context) { c.Next() }, nil, nil)
+	RegisterUserRoutes(v1, handlers, func(c *gin.Context) { c.Next() }, nil, nil, nil)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/user/video-generations/task-1/download", strings.NewReader("api_key_id=1&auth_token=form-token"))
@@ -64,7 +64,7 @@ func TestRegisterUserRoutesIncludesVideoHistoryEndpoints(t *testing.T) {
 	router := gin.New()
 	handlers := &handler.Handlers{UserVideo: handler.NewUserVideoGenerationHandler(nil, nil, nil)}
 	v1 := router.Group("/api/v1")
-	RegisterUserRoutes(v1, handlers, func(c *gin.Context) { c.Next() }, nil, nil)
+	RegisterUserRoutes(v1, handlers, func(c *gin.Context) { c.Next() }, nil, nil, nil)
 
 	for _, tc := range []struct {
 		method string
@@ -89,7 +89,7 @@ func TestRegisterUserRoutesIncludesAuthenticatedModelSquareEndpoints(t *testing.
 	router := gin.New()
 	handlers := &handler.Handlers{ModelSquare: handler.NewModelSquareHandler(nil, nil)}
 	v1 := router.Group("/api/v1")
-	RegisterUserRoutes(v1, handlers, func(c *gin.Context) { c.AbortWithStatus(http.StatusUnauthorized) }, nil, nil)
+	RegisterUserRoutes(v1, handlers, func(c *gin.Context) { c.AbortWithStatus(http.StatusUnauthorized) }, nil, nil, nil)
 
 	for _, path := range []string{
 		"/api/v1/model-square/groups",
