@@ -252,7 +252,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 
 	// 6. Send request
 	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
+	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 	upstreamStart := time.Now()

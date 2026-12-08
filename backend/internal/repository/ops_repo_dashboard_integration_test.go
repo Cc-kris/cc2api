@@ -59,8 +59,10 @@ func TestOpsOutputTPSDistribution(t *testing.T) {
 	for _, n := range []int{0, -1} {
 		insert(start, &group.ID, n, &positive, service.RequestTypeSync, 0, 0, "token")
 	}
-	// Exclude unsupported/live request types (e.g. Live = 5, Unknown = 0).
-	for _, kind := range []service.RequestType{service.RequestType(5), service.RequestTypeUnknown} {
+	// Exclude request types outside the TPS whitelist. Only Unknown (0) is
+	// insertable here: the usage_logs_request_type_check constraint (migration
+	// 285) permits just 0-4, so a hypothetical future type cannot be seeded.
+	for _, kind := range []service.RequestType{service.RequestTypeUnknown} {
 		insert(start, &group.ID, 9999, &positive, kind, 0, 0, "token")
 	}
 	insert(start, &group.ID, 9999, &positive, service.RequestTypeSync, 1, 0, "token")

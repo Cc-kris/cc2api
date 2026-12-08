@@ -196,6 +196,10 @@ func digestT69Serve(t *testing.T, h *streamBillingHarness, body []byte) *httptes
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	ctx := context.WithValue(t.Context(), ctxkey.Group, h.group)
+	// V08-T02 起网关改为经 middleware.SecurityClientIP 取客户端 IP，它优先读
+	// SessionBindingContext 注入的会话指纹；这里模拟该中间件，让摘要前缀 hash
+	// 与 digestT69Keys 用同一份客户端 IP 计算。
+	ctx = service.WithSessionBinding(ctx, &service.SessionBinding{IP: digestT69ClientIP, UserAgent: digestT69UserAgent})
 	path := "/v1beta/models/" + digestT69ClientModel + digestT69Action
 	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, path, bytes.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")

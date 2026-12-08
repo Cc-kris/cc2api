@@ -148,7 +148,14 @@ func TestExchangeVertexServiceAccountTokenUsesProxy(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		transport := client.Transport.(*http.Transport)
+		// V08-T44 给该 client 的 transport 套了 servertiming 包装层，这里先解包再注入
+		// 假拨号器；timingRoundTripper 会把 RoundTrip 原样委托给底层 transport。
+		base := client.Transport
+		if unwrapper, ok := base.(interface{ Unwrap() http.RoundTripper }); ok {
+			base = unwrapper.Unwrap()
+		}
+		transport, ok := base.(*http.Transport)
+		require.True(t, ok, "expected *http.Transport, got %T", base)
 		t.Cleanup(transport.CloseIdleConnections)
 		transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
 			if network != "tcp" || addr != proxyHost {

@@ -10,8 +10,9 @@ vi.mock('vue-i18n', async (importOriginal) => ({
   })
 }))
 
+// 组件名不能叫 Select：vue/no-reserved-component-names 会把 <Select> 视为 HTML 保留标签。
 const SelectStub = defineComponent({
-  name: 'Select',
+  name: 'SelectStub',
   props: {
     modelValue: { type: [String, Number], default: '' },
     options: { type: Array, default: () => [] }

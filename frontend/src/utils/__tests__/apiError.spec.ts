@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createI18n } from 'vue-i18n'
-import en from '@/i18n/locales/en'
 import { extractI18nErrorMessage, hasI18nKey } from '@/utils/apiError'
 
 describe('hasI18nKey (V08-T52 unified te fallback)', () => {
