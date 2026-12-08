@@ -3,7 +3,7 @@
 ## 1. 概览
 
 - 基线：`main` v0.3.23（`c24128c34`），最大迁移 `291_account_spark_shadow_unique_fix_notx.sql`。
-- 集成分支：`feat/v0.4.7-admin-security`，HEAD `b484068c4`，相对 `main` 共 102 个提交（`git log main..HEAD --oneline`）。
+- 集成分支：`feat/v0.4.7-admin-security`，HEAD `891baf225`，相对 `main` 共 106 个提交（`git log main..HEAD --oneline`）。
 - 任务卡：53 张，其中 51 张代码卡（V08-T01 至 V08-T16、T18 至 T52），2 张部署卡（V08-T17、V08-T53，无代码，见第 5 节）。
 - 验证时间：2026-12-07。
 - 验证环境：本地 worktree，`pnpm install --frozen-lockfile` 后执行前端门禁，Go 门禁直接执行。
@@ -16,9 +16,13 @@
 | 前端单测 | `pnpm exec vitest run`（在 `frontend/` 下） | Test Files 301 passed (301)，Tests 1901 passed (1901)（合入 `te` 统一回落与 `apiError.spec.ts` 后复跑） |
 | 前端类型检查 | `pnpm typecheck` | 退出码 0，`vue-tsc --noEmit` 无错误 |
 | 前端构建 | `pnpm build` | 退出码 0，`built in 12.40s`，有 chunk 体积告警（非失败） |
-| CSP 检查 | `grep -c 'new Function'` / `grep -c 'eval('` 于 `backend/internal/web/dist/assets/vendor-i18n-DaTJs-al.js` | `new Function` 出现 0 次，`eval(` 出现 0 次 |
+| CSP 检查 | `grep -c 'new Function'` / `grep -c 'eval('` 于 `backend/internal/web/dist/assets/vendor-i18n-56F5En6V.js` | `new Function` 出现 0 次，`eval(` 出现 0 次（升级到 vue-i18n 11.4.26 后重建的产物） |
 | 后端编译 | `go build ./...`（在 `backend/` 下） | 退出码 0 |
-| 后端测试 | `go test ./internal/server/routes ./internal/server/middleware ./internal/pkg/servertiming -count=1` | 三个包均为 `ok` |
+| 后端单测（CI 同口径） | `go test -tags=unit ./... -count=1` | 全量包通过，无 FAIL |
+| 后端集成测试（CI 同口径） | `go test -tags=integration ./... -count=1` | 全量包通过，无 FAIL |
+| 后端静态检查 | `go vet -tags=unit ./...` | 退出码 0 |
+| 前端 lint | `pnpm run lint:check` | 0 error，6 条既有 unused-var 警告 |
+| 依赖漏洞门禁 | `pnpm audit --prod --audit-level=high` + `tools/check_pnpm_audit_exceptions.py` | 无 high/critical 生产依赖漏洞，`Audit exceptions validated.` |
 | 页面级 e2e | `frontend/e2e/v042-ui/run.sh start` 后 `playwright test --config=playwright.v042.config.ts v08-ui` | 12/12 通过（desktop-zh 1440×900 与 mobile-en 390×844，真实迁移 300–311、隔离 PG/Redis 与 mock 上游）；截图见 `frontend/e2e/v042-ui/shots/{desktop-zh,mobile-en}/v08-ui-*.png` |
 
 页面级 e2e（`frontend/e2e/v042-ui/specs/v08-ui.spec.ts`）覆盖：
@@ -31,6 +35,19 @@
 6. `V08-UI-06` 注册页：通过 UI 加入黑名单的邮箱提交注册时显示「该邮箱不允许注册，请更换其他邮箱。」（T19–T20 端到端）。
 
 隔离栈说明：`run.sh` 检测到残留容器时拒绝启动；本轮先执行 `run.sh stop` 清理 2026-12-06 遗留的 `v042-e2e-pg`/`v042-e2e-redis` 与 `.e2e-runtime`，再重新启动，结束后已 `stop`，未复用本机 3000 端口上的其它服务。
+
+### 2.1 首轮全量门禁暴露并已修复的阻塞（`9cc4d6310`）
+
+首轮只跑了 3 个指定包，复跑 CI 同口径的全量 `go test -tags=unit ./...` 与 `-tags=integration ./...` 后暴露 3 处阻塞，均已在 `9cc4d6310` 修复并复跑通过：
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| `TestGeminiV1BetaDigest_T69*` 5 个用例失败（"success must save the digest chain"）；main 上全绿 | T02 把 `gemini_v1beta_handler.go` 里摘要前缀 hash 的客户端 IP 从 `ip.GetClientIP` 换成 `middleware.SecurityClientIP`，后者优先读 `SessionBindingContext` 注入的会话指纹；测试未注入该指纹，导致保存时与查询时的 prefix hash 不一致 | 用例改为先 `service.WithSessionBinding` 注入同一 IP/UA，前缀 hash 两端一致；未改产品代码，T02 的 IP 统一语义保留 |
+| `TestForwardEmbeddings_UsesAccountProxy`、`TestAnthropicChatFallbackAC102_RoutingGate` 失败（`lastProxyURL` 为空） | T39 在 5 个 OpenAI 服务文件里把 `account.Proxy != nil` 收紧为 `account.ProxyID != nil && account.Proxy != nil`，与 main 上既有写法不一致，测试构造的账号只有 Proxy、没有 ProxyID | 恢复原条件。代理归属快照仍由 `opsUpstreamProxyID`/`opsUpstreamProxyName` 独立计算；后者本就要求 `ProxyID`，因此安全语义不变 |
+| `TestOpsOutputTPSDistribution` 失败（违反 `usage_logs_request_type_check`） | T38 的集成测试播种 `request_type=5`，而迁移 285 的 CHECK 只允许 0–4 | 改为只播种 `Unknown(0)` 作为白名单外样本；迁移约束不变 |
+| `TestExchangeVertexServiceAccountTokenUsesProxy` panic（`http.RoundTripper is *servertiming.timingRoundTripper`） | T44 给 vertex token 客户端套了 Server-Timing 包装层，用例直接断言 `Transport.(*http.Transport)` | 用例先 `Unwrap()` 再断言，包装层本身不改 |
+
+同批还修掉了两处前端门禁与依赖问题：`apiError.spec.ts` 未使用的 `en` 导入、`LogRetentionSelect.spec.ts` 的 stub 组件名 `Select` 触发 `vue/no-reserved-component-names`；以及把 `vue-i18n` 升到 11.4.26、`dompurify` 升到 3.5.1，清除 GHSA-9qc3-h48f-7h96（`sanitizeTranslatedHtml` 绕过）与 GHSA-hrxw-jjj6-2g2j（SAFE_FOR_TEMPLATES 绕过）两个 high 级生产依赖告警。
 
 ## 3. 逐卡记录
 
@@ -225,7 +242,9 @@ ORDER BY d.identity, u.created_at, u.id;
 6. **内容审核与提示词审计的热路径**（T31、T35）：审计在 WS 阻断路径上运行，异步日志队列满时丢弃并打错误日志，不阻塞请求。丢弃量需纳入 5.4 的观察项。
 7. **运维角色也要过 step-up**（T09，tasks.md 原文风险项）：上线通知须写明运维账号需启用 TOTP。
 8. **别名查重的禁用须经运营确认**（T17）：SQL 只读，禁用动作需运营签字，且须在审计日志上线后执行（tasks.md 原文风险项）。
+9. **`govulncheck` 未在本机跑通**：本机访问 `proxy.golang.org` 超时，无法安装/运行 `golang.org/x/vuln`。CI 的 `backend-security` job 会在 push 时跑；这是一条未在本地验证的门禁，不要当成已通过。前端 `pnpm audit` 生产依赖已复查为无 high/critical。
+10. **Gemini 摘要前缀 hash 依赖会话指纹**（T02）：前缀 hash 用 `middleware.SecurityClientIP`，该函数优先取 `SessionBindingContext` 注入的 IP；若将来某个入口没挂该中间件，hash 会退化为 `server.trusted_proxies` 链取值，与历史绑定可能不一致，导致一次性的会话回落。上线后观察 `gemini.digest_fallback_matched` 日志比例可发现异常。
 
 ## 7. 本报告的边界
 
-本报告没有 push、没有部署、没有修改任何代码，也没有提交 git。生产仍为 v0.3.20。
+本报告记录的是集成分支 `feat/v0.4.7-admin-security` 在本地 worktree 的验证结果。没有 push、没有部署到生产，生产仍为 v0.3.20。第 2 节的门禁只是本机执行结果；push 后仍以 CI 的 `test`/`frontend`/`golangci-lint`/`security-scan` 四个 job 为准，其中 `govulncheck` 与 `golangci-lint` 本机未执行（见第 6 节第 9 条）。
