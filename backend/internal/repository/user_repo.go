@@ -1057,7 +1057,7 @@ func (r *userRepository) UpdateEmailWithAliasGuard(
 	return nil
 }
 
-// dotStrippedEmailExpr 渲染 REPLACE(LOWER(TRIM(email)), '.', '')：去掉大小写、首尾空白
+// dotStrippedEmailExpr 渲染 REPLACE(LOWER(TRIM(email)), '.', 空串)：去掉大小写、首尾空白
 // （与 userEmailLookupPredicate 的精确匹配口径一致，历史数据存在带空白的行）以及全部点号。
 // 两侧都去点，因此一个域名探针即可同时覆盖 Gmail 点号变体与 FQDN 根点（user@gmail.com.）。
 // migrations/301 为同一表达式建了索引。

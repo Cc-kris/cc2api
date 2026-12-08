@@ -88,7 +88,7 @@ func TestJWTAuth_ValidToken(t *testing.T) {
 	}
 	router, authSvc := newJWTTestEnv(map[int64]*service.User{1: user})
 
-	token, err := authSvc.GenerateToken(context.Background(),user)
+	token, err := authSvc.GenerateToken(context.Background(), user)
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
@@ -115,7 +115,7 @@ func TestJWTAuth_ValidToken_LowercaseBearer(t *testing.T) {
 	}
 	router, authSvc := newJWTTestEnv(map[int64]*service.User{1: user})
 
-	token, err := authSvc.GenerateToken(context.Background(),user)
+	token, err := authSvc.GenerateToken(context.Background(), user)
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
@@ -153,7 +153,7 @@ func TestJWTAuth_ValidToken_TouchesLastActive(t *testing.T) {
 		c.Status(http.StatusOK)
 	})
 
-	token, err := authSvc.GenerateToken(context.Background(),user)
+	token, err := authSvc.GenerateToken(context.Background(), user)
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
@@ -305,7 +305,7 @@ func TestJWTAuth_UserNotFound(t *testing.T) {
 	// 创建环境时不注入此用户，这样 GetByID 会失败
 	router, authSvc := newJWTTestEnv(map[int64]*service.User{})
 
-	token, err := authSvc.GenerateToken(context.Background(),fakeUser)
+	token, err := authSvc.GenerateToken(context.Background(), fakeUser)
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
@@ -329,7 +329,7 @@ func TestJWTAuth_UserInactive(t *testing.T) {
 	}
 	router, authSvc := newJWTTestEnv(map[int64]*service.User{1: user})
 
-	token, err := authSvc.GenerateToken(context.Background(),user)
+	token, err := authSvc.GenerateToken(context.Background(), user)
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
@@ -361,7 +361,7 @@ func TestJWTAuth_TokenVersionMismatch(t *testing.T) {
 	}
 	router, authSvc := newJWTTestEnv(map[int64]*service.User{1: userInDB})
 
-	token, err := authSvc.GenerateToken(context.Background(),userForToken)
+	token, err := authSvc.GenerateToken(context.Background(), userForToken)
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()

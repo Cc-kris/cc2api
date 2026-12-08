@@ -96,8 +96,8 @@ func TestContentModerationEngineHandlerRoundTrip(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "sk-new-5678")
 
 	var putResp struct {
-		Code int                                   `json:"code"`
-		Data service.ContentModerationConfigView   `json:"data"`
+		Code int                                 `json:"code"`
+		Data service.ContentModerationConfigView `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &putResp))
 	require.Equal(t, service.ContentModerationEngineOpenAI, putResp.Data.Engine)

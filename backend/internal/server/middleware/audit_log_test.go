@@ -389,12 +389,12 @@ func TestAuditLogMiddleware_SetAuditExtraAllowlistAndTruncation(t *testing.T) {
 	r.PUT("/api/v1/admin/groups/:id", func(c *gin.Context) {
 		SetAuditExtra(nil, map[string]any{"result": "ignored"})
 		SetAuditExtra(c, map[string]any{
-			"result":                   "initial",
-			"config_version":           int64(9),
+			"result":                    "initial",
+			"config_version":            int64(9),
 			"blocking_latest_turn_only": true,
-			"token":                    "audit-canary-secret",
-			"raw_prompt":               "audit-canary-prompt",
-			"nested":                   map[string]any{"unsafe": true},
+			"token":                     "audit-canary-secret",
+			"raw_prompt":                "audit-canary-prompt",
+			"nested":                    map[string]any{"unsafe": true},
 		})
 		SetAuditExtra(c, map[string]any{
 			"result":     "failed",

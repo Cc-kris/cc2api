@@ -14,10 +14,10 @@ import (
 )
 
 type opsMetricsCaptureDriver struct {
-	mu          sync.Mutex
-	lastQuery   string
-	returnRow   []driver.Value
-	returnCols  []string
+	mu         sync.Mutex
+	lastQuery  string
+	returnRow  []driver.Value
+	returnCols []string
 }
 
 func (d *opsMetricsCaptureDriver) Open(string) (driver.Conn, error) {

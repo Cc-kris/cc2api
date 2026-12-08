@@ -576,6 +576,7 @@ func (h *GrokOAuthHandler) QueryQuota(c *gin.Context) {
 	response.Success(c, result)
 }
 
+//nolint:staticcheck // SA4023: ResetQuota is a permanent-unsupported stub that always returns an error; the success branch is kept for a future implementation.
 func (h *GrokOAuthHandler) ResetQuota(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -586,7 +587,6 @@ func (h *GrokOAuthHandler) ResetQuota(c *gin.Context) {
 		response.BadRequest(c, "grok quota service is not enabled")
 		return
 	}
-	//nolint:staticcheck // SA4023 is reported on the call line: ResetQuota is a permanent-unsupported stub that always returns the error.
 	result, err := h.quotaService.ResetQuota(c.Request.Context(), accountID)
 	if err != nil {
 		response.ErrorFrom(c, err)

@@ -16,14 +16,14 @@ func TestOpsErrorLogger_GoogleLocalErrorClassification(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	tests := []struct {
-		name              string
-		handlerFn         gin.HandlerFunc
-		wantStatus        int
-		wantType          string
-		wantPhase         string
-		wantOwner         string
-		wantSource        string
-		wantBizLimited    bool
+		name           string
+		handlerFn      gin.HandlerFunc
+		wantStatus     int
+		wantType       string
+		wantPhase      string
+		wantOwner      string
+		wantSource     string
+		wantBizLimited bool
 	}{
 		{
 			name: "googleError 400 invalid_request_error",
