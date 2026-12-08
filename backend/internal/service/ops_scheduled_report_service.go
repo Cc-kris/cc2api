@@ -625,11 +625,6 @@ func (s *OpsScheduledReportService) generateReportContent(ctx context.Context, r
 	}
 }
 
-func (s *OpsScheduledReportService) generateReportHTML(ctx context.Context, report *opsScheduledReport, now time.Time) (string, error) {
-	content, err := s.generateReportContent(ctx, report, now)
-	return content.html, err
-}
-
 func buildOpsSummaryEmailHTML(title string, start, end time.Time, overview *OpsDashboardOverview) string {
 	if overview == nil {
 		return fmt.Sprintf("<h2>%s</h2><p>No data.</p>", htmlEscape(title))

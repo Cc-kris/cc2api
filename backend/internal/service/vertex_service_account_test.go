@@ -163,7 +163,7 @@ func TestExchangeVertexServiceAccountTokenUsesProxy(t *testing.T) {
 			}
 			clientConn, proxyConn := net.Pipe()
 			go func() {
-				defer proxyConn.Close()
+				defer func() { _ = proxyConn.Close() }()
 				var result proxyResult
 				defer func() { seen <- result }()
 				result.request, result.err = http.ReadRequest(bufio.NewReader(proxyConn))

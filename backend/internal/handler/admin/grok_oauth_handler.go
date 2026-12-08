@@ -586,7 +586,10 @@ func (h *GrokOAuthHandler) ResetQuota(c *gin.Context) {
 		response.BadRequest(c, "grok quota service is not enabled")
 		return
 	}
+	// ResetQuota 目前恒返回 (nil, err)：xAI 没有 OAuth 账号的配额重置端点。
+	// 保留 err 判断以兼容未来实现，成功后 result 才可能非 nil。
 	result, err := h.quotaService.ResetQuota(c.Request.Context(), accountID)
+	//nolint:staticcheck // SA4023: ResetQuota is currently a permanent-unsupported stub; the branch stays for a future endpoint.
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

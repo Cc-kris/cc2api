@@ -29,9 +29,9 @@ func TestListScopedAdminCapacityGroupIDsScopesInSQL(t *testing.T) {
 	})
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
 	require.NoError(t, err)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 	repo := newGroupRepositoryWithSQL(client, db)
 
 	// 缺少受限身份必须拒绝

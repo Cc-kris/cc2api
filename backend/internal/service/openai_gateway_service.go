@@ -4658,7 +4658,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	// 解析和暂存设备指纹收敛 ID（透传路径）。必须在创建请求前完成，
 	// 以便对 body 应用原始字节版改写。
 	var fingerprintIDs *codexFingerprintIDs
-	var fingerprinted []byte = body
+	fingerprinted := body
 	if account.UsesOpenAICodexProtocol() && c != nil {
 		fingerprintIDs = resolveCodexFingerprintIDsFromRequest(account, c.Request.Header)
 		stageCodexFingerprintIDs(c, fingerprintIDs)
@@ -5858,7 +5858,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 		}
 		flushPendingOutput()
-		clientOutputStarted = true
 		sawFailedEvent = true
 		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 	}
@@ -9187,7 +9186,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 
 	standaloneSearch := input.StandaloneSearchQuote != nil
-	multiplier := 1.0
+	var multiplier float64
 	if standaloneSearch {
 		multiplier = input.StandaloneSearchQuote.multiplier
 	} else if input.AlphaSearchQuote != nil {

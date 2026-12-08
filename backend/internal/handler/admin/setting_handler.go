@@ -490,9 +490,9 @@ type UpdateSettingsRequest struct {
 	PasswordResetEnabled             bool                         `json:"password_reset_enabled"`
 	FrontendURL                      string                       `json:"frontend_url"`
 	InvitationCodeEnabled            bool                         `json:"invitation_code_enabled"`
-	TotpEnabled                      bool                         `json:"totp_enabled"`            // TOTP 双因素认证
-	PasskeyEnabled                   *bool                        `json:"passkey_enabled"`         // Passkey 登录（省略=保持现值）
-	SessionBindingEnabled            *bool                        `json:"session_binding_enabled"` // 会话 IP/UA 绑定（省略=保持现值）
+	TotpEnabled                      bool                         `json:"totp_enabled"`                 // TOTP 双因素认证
+	PasskeyEnabled                   *bool                        `json:"passkey_enabled"`              // Passkey 登录（省略=保持现值）
+	SessionBindingEnabled            *bool                        `json:"session_binding_enabled"`      // 会话 IP/UA 绑定（省略=保持现值）
 	StepUpEnabled                    *bool                        `json:"step_up_enabled"`              // 敏感操作 step-up 2FA（省略=保持现值）
 	AdminAPIKeyLegacyEnabled         *bool                        `json:"admin_api_key_legacy_enabled"` // 是否启用旧全局管理员 API Key（省略=保持现值）
 	AuditLogRetentionDays            *int                         `json:"audit_log_retention_days"`     // 操作审计日志保留天数（省略=保持现值，0=永久保留）
@@ -880,7 +880,7 @@ func buildSettingKeyByJSONName() map[string]string {
 	out := make(map[string]string, t.NumField())
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
-		if field.Type.Kind() == reflect.Ptr {
+		if field.Type.Kind() == reflect.Pointer {
 			continue
 		}
 		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")

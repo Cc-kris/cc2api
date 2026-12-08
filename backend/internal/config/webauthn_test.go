@@ -45,7 +45,7 @@ func TestValidateWebAuthnConfig(t *testing.T) {
 					RPOrigins:     []string{"https://sub2api.example.com"},
 				}
 			},
-		wantError: "webauthn.rp_id",
+			wantError: "webauthn.rp_id",
 		},
 		{
 			name: "relying party id contains scheme",
@@ -57,7 +57,7 @@ func TestValidateWebAuthnConfig(t *testing.T) {
 					RPOrigins:     []string{"https://sub2api.example.com"},
 				}
 			},
-		wantError: "domain without scheme",
+			wantError: "domain without scheme",
 		},
 		{
 			name: "non-local insecure origin",
@@ -69,7 +69,7 @@ func TestValidateWebAuthnConfig(t *testing.T) {
 					RPOrigins:     []string{"http://sub2api.example.com"},
 				}
 			},
-		wantError: "must use HTTPS",
+			wantError: "must use HTTPS",
 		},
 		{
 			name: "origin outside relying party id",
@@ -81,7 +81,7 @@ func TestValidateWebAuthnConfig(t *testing.T) {
 					RPOrigins:     []string{"https://example.net"},
 				}
 			},
-		wantError: "not within relying party ID",
+			wantError: "not within relying party ID",
 		},
 	}
 
