@@ -576,6 +576,7 @@ func (h *GrokOAuthHandler) QueryQuota(c *gin.Context) {
 	response.Success(c, result)
 }
 
+//nolint:staticcheck // SA4023: ResetQuota is a permanent-unsupported stub that always returns an error; the success branch is kept for a future implementation.
 func (h *GrokOAuthHandler) ResetQuota(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -591,6 +592,8 @@ func (h *GrokOAuthHandler) ResetQuota(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	// ResetQuota 目前恒返回 (nil, err)：xAI 没有 OAuth 账号的配额重置端点。
+	// 下面的成功分支保留给未来实现，届时 result 才可能非 nil。
 	response.Success(c, result)
 }
 

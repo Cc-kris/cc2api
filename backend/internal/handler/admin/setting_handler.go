@@ -1,19 +1,20 @@
 package admin
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
@@ -22,6 +23,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 )
 
 // semverPattern 预编译 semver 格式校验正则
@@ -74,11 +76,15 @@ type SettingHandler struct {
 	settingService           *service.SettingService
 	emailService             *service.EmailService
 	turnstileService         *service.TurnstileService
+	aliyunCaptchaService     *service.AliyunCaptchaService
 	opsService               *service.OpsService
 	paymentConfigService     *service.PaymentConfigService
 	paymentService           *service.PaymentService
 	userAttributeService     *service.UserAttributeService
 	notificationEmailService *service.NotificationEmailService
+	totpService              *service.TotpService
+	userService              *service.UserService
+	auditLogService          *service.AuditLogService
 }
 
 // NewSettingHandler 创建系统设置处理器
@@ -98,6 +104,27 @@ func NewSettingHandler(settingService *service.SettingService, emailService *ser
 // the constructor signature used by existing unit tests.
 func (h *SettingHandler) SetNotificationEmailService(notificationEmailService *service.NotificationEmailService) {
 	h.notificationEmailService = notificationEmailService
+}
+
+// SetAliyunCaptchaService attaches the Aliyun captcha credential validator without
+// changing the constructor signature used by existing unit tests.
+func (h *SettingHandler) SetAliyunCaptchaService(aliyunCaptchaService *service.AliyunCaptchaService) {
+	h.aliyunCaptchaService = aliyunCaptchaService
+}
+
+// SetStepUpDeps attaches the services backing the step-up switch preconditions
+// (enable requires the acting admin to have TOTP enabled; disable is itself a
+// step-up gated operation), without changing the constructor signature used by
+// existing unit tests.
+func (h *SettingHandler) SetStepUpDeps(totpService *service.TotpService, userService *service.UserService) {
+	h.totpService = totpService
+	h.userService = userService
+}
+
+// SetAuditLogService attaches the audit log service for legacy admin API key last-used lookup
+// without changing the constructor signature used by existing unit tests.
+func (h *SettingHandler) SetAuditLogService(auditLogService *service.AuditLogService) {
+	h.auditLogService = auditLogService
 }
 
 // GetSettings 获取所有系统设置
@@ -132,6 +159,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 	if paymentCfg == nil {
 		paymentCfg = &service.PaymentConfig{}
 	}
+	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
 
 	payload := dto.SystemSettings{
 		RegistrationEnabled:                     settings.RegistrationEnabled,
@@ -145,6 +173,14 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		InvitationCodeEnabled:                   settings.InvitationCodeEnabled,
 		TotpEnabled:                             settings.TotpEnabled,
 		TotpEncryptionKeyConfigured:             h.settingService.IsTotpEncryptionKeyConfigured(),
+		PasskeyEnabled:                          settings.PasskeyEnabled,
+		PasskeyConfigured:                       passkeyConfigured,
+		PasskeyRPID:                             passkeyRPID,
+		PasskeyRPOrigins:                        passkeyRPOrigins,
+		SessionBindingEnabled:                   settings.SessionBindingEnabled,
+		StepUpEnabled:                           settings.StepUpEnabled,
+		AdminAPIKeyLegacyEnabled:                settings.AdminAPIKeyLegacyEnabled,
+		AuditLogRetentionDays:                   settings.AuditLogRetentionDays,
 		LoginAgreementEnabled:                   settings.LoginAgreementEnabled,
 		LoginAgreementMode:                      settings.LoginAgreementMode,
 		LoginAgreementUpdatedAt:                 settings.LoginAgreementUpdatedAt,
@@ -164,7 +200,20 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		TurnstileEnabled:                        settings.TurnstileEnabled,
 		TurnstileSiteKey:                        settings.TurnstileSiteKey,
 		TurnstileSecretKeyConfigured:            settings.TurnstileSecretKeyConfigured,
+		TencentCaptchaEnabled:                   settings.TencentCaptchaEnabled,
+		TencentCaptchaAppID:                     settings.TencentCaptchaAppID,
+		TencentCaptchaAppSecretKeyConfigured:    settings.TencentCaptchaAppSecretKeyConfigured,
+		TencentCaptchaCloudSecretIDConfigured:   settings.TencentCaptchaCloudSecretIDConfigured,
+		TencentCaptchaCloudSecretKeyConfigured:  settings.TencentCaptchaCloudSecretKeyConfigured,
+		TencentCaptchaRegion:                    settings.TencentCaptchaRegion,
+		AliyunCaptchaEnabled:                    settings.AliyunCaptchaEnabled,
+		AliyunCaptchaAccessKeyID:                settings.AliyunCaptchaAccessKeyID,
+		AliyunCaptchaAccessKeySecretConfigured:  settings.AliyunCaptchaAccessKeySecretConfigured,
+		AliyunCaptchaSceneID:                    settings.AliyunCaptchaSceneID,
+		AliyunCaptchaPrefix:                     settings.AliyunCaptchaPrefix,
+		AliyunCaptchaRegion:                     settings.AliyunCaptchaRegion,
 		APIKeyACLTrustForwardedIP:               settings.APIKeyACLTrustForwardedIP,
+		ForwardedClientIPHeaders:                nonNilStringSlice(settings.ForwardedClientIPHeaders),
 		LinuxDoConnectEnabled:                   settings.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                  settings.LinuxDoConnectClientID,
 		LinuxDoConnectClientSecretConfigured:    settings.LinuxDoConnectClientSecretConfigured,
@@ -250,6 +299,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		DefaultConcurrency:                      settings.DefaultConcurrency,
 		DefaultBalance:                          settings.DefaultBalance,
 		RiskControlEnabled:                      settings.RiskControlEnabled,
+		CyberPolicyUserAllowlist:                settings.CyberPolicyUserAllowlist,
 		AffiliateRebateRate:                     settings.AffiliateRebateRate,
 		AffiliateRebateFreezeHours:              settings.AffiliateRebateFreezeHours,
 		AffiliateRebateDurationDays:             settings.AffiliateRebateDurationDays,
@@ -440,7 +490,12 @@ type UpdateSettingsRequest struct {
 	PasswordResetEnabled             bool                         `json:"password_reset_enabled"`
 	FrontendURL                      string                       `json:"frontend_url"`
 	InvitationCodeEnabled            bool                         `json:"invitation_code_enabled"`
-	TotpEnabled                      bool                         `json:"totp_enabled"` // TOTP 双因素认证
+	TotpEnabled                      bool                         `json:"totp_enabled"`                 // TOTP 双因素认证
+	PasskeyEnabled                   *bool                        `json:"passkey_enabled"`              // Passkey 登录（省略=保持现值）
+	SessionBindingEnabled            *bool                        `json:"session_binding_enabled"`      // 会话 IP/UA 绑定（省略=保持现值）
+	StepUpEnabled                    *bool                        `json:"step_up_enabled"`              // 敏感操作 step-up 2FA（省略=保持现值）
+	AdminAPIKeyLegacyEnabled         *bool                        `json:"admin_api_key_legacy_enabled"` // 是否启用旧全局管理员 API Key（省略=保持现值）
+	AuditLogRetentionDays            *int                         `json:"audit_log_retention_days"`     // 操作审计日志保留天数（省略=保持现值，0=永久保留）
 	LoginAgreementEnabled            bool                         `json:"login_agreement_enabled"`
 	LoginAgreementMode               string                       `json:"login_agreement_mode"`
 	LoginAgreementUpdatedAt          string                       `json:"login_agreement_updated_at"`
@@ -466,8 +521,25 @@ type UpdateSettingsRequest struct {
 	TurnstileSiteKey   string `json:"turnstile_site_key"`
 	TurnstileSecretKey string `json:"turnstile_secret_key"`
 
+	// 腾讯天御验证码设置
+	TencentCaptchaEnabled        bool   `json:"tencent_captcha_enabled"`
+	TencentCaptchaAppID          string `json:"tencent_captcha_app_id"`
+	TencentCaptchaAppSecretKey   string `json:"tencent_captcha_app_secret_key"`
+	TencentCaptchaCloudSecretID  string `json:"tencent_captcha_cloud_secret_id"`
+	TencentCaptchaCloudSecretKey string `json:"tencent_captcha_cloud_secret_key"`
+	TencentCaptchaRegion         string `json:"tencent_captcha_region"`
+
+	// 阿里云验证码 2.0 设置
+	AliyunCaptchaEnabled         bool   `json:"aliyun_captcha_enabled"`
+	AliyunCaptchaAccessKeyID     string `json:"aliyun_captcha_access_key_id"`
+	AliyunCaptchaAccessKeySecret string `json:"aliyun_captcha_access_key_secret"`
+	AliyunCaptchaSceneID         string `json:"aliyun_captcha_scene_id"`
+	AliyunCaptchaPrefix          string `json:"aliyun_captcha_prefix"`
+	AliyunCaptchaRegion          string `json:"aliyun_captcha_region"`
+
 	// API Key IP 访问控制设置
-	APIKeyACLTrustForwardedIP *bool `json:"api_key_acl_trust_forwarded_ip"`
+	APIKeyACLTrustForwardedIP *bool     `json:"api_key_acl_trust_forwarded_ip"`
+	ForwardedClientIPHeaders  *[]string `json:"forwarded_client_ip_headers"`
 
 	// LinuxDo Connect OAuth 登录
 	LinuxDoConnectEnabled      bool   `json:"linuxdo_connect_enabled"`
@@ -722,8 +794,9 @@ type UpdateSettingsRequest struct {
 	// Affiliate (邀请返利) feature switch
 	AffiliateEnabled *bool `json:"affiliate_enabled"`
 
-	// 风控中心功能开关
-	RiskControlEnabled *bool `json:"risk_control_enabled"`
+	// 风控中心功能开关与用户白名单
+	RiskControlEnabled       *bool   `json:"risk_control_enabled"`
+	CyberPolicyUserAllowlist *string `json:"cyber_policy_user_allowlist"`
 
 	// OpenAI fast/flex policy (optional, only updated when provided)
 	OpenAIFastPolicySettings *dto.OpenAIFastPolicySettings `json:"openai_fast_policy_settings,omitempty"`
@@ -741,18 +814,116 @@ type UpdateSettingsRequest struct {
 	AuthSourceDingTalkPlatformQuotas map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_dingtalk_platform_quotas"`
 }
 
+func settingsAuditRequest(req UpdateSettingsRequest) UpdateSettingsRequest {
+	req.TencentCaptchaAppSecretKey = strings.TrimSpace(req.TencentCaptchaAppSecretKey)
+	req.TencentCaptchaCloudSecretID = strings.TrimSpace(req.TencentCaptchaCloudSecretID)
+	req.TencentCaptchaCloudSecretKey = strings.TrimSpace(req.TencentCaptchaCloudSecretKey)
+	req.AliyunCaptchaAccessKeySecret = strings.TrimSpace(req.AliyunCaptchaAccessKeySecret)
+	return req
+}
+
+// ensureActorTotpForStepUp 校验当前操作者具备开启 step-up 门控的条件：
+// 必须是真人管理员会话（机器凭证无法完成 TOTP step-up，拒绝）且本人已启用 TOTP。
+// 校验失败时写入错误响应并返回 false。
+func (h *SettingHandler) ensureActorTotpForStepUp(c *gin.Context) bool {
+	if reason, machine := middleware.MachineCredentialReason(c); machine {
+		response.ErrorWithDetails(c, http.StatusForbidden,
+			"Machine credentials cannot enable step-up verification; use an admin session with TOTP enabled",
+			reason, nil)
+		return false
+	}
+	subject, ok := middleware.GetAuthSubjectFromContext(c)
+	if !ok || subject.UserID <= 0 {
+		response.ErrorWithDetails(c, http.StatusForbidden,
+			"Enabling step-up verification requires an authenticated admin session",
+			"STEP_UP_ENABLE_REQUIRES_TOTP", nil)
+		return false
+	}
+	if h.userService == nil {
+		response.InternalError(c, "Step-up precondition check unavailable")
+		return false
+	}
+	user, err := h.userService.GetByID(c.Request.Context(), subject.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return false
+	}
+	if !user.TotpEnabled {
+		response.ErrorWithDetails(c, http.StatusBadRequest,
+			"Enable two-factor authentication (TOTP) for your account before turning on step-up verification",
+			"STEP_UP_ENABLE_REQUIRES_TOTP", nil)
+		return false
+	}
+	return true
+}
+
+// settingKeyJSONAliases covers the request fields whose JSON name differs from
+// the setting key they persist to. Every other field of UpdateSettingsRequest
+// is named after its setting key.
+var settingKeyJSONAliases = map[string]string{
+	"smtp_from_email": service.SettingKeySMTPFrom,
+}
+
+// settingKeyByJSONName maps the value-typed top-level JSON fields of
+// UpdateSettingsRequest to the setting key each one writes. Resolved once from
+// the struct tags so new fields are covered without touching this file.
+//
+// Pointer-typed fields are deliberately excluded: they already carry their own
+// "omitted = keep the stored value" merge in UpdateSettings, and some of them
+// rely on being rewritten on every save to re-normalize fail-closed security
+// state (see TestSettingHandlerUpdateSettingsMalformedForwardedClientIPHeadersRemainFailClosedWhenOmitted).
+// Only the value-typed fields are indistinguishable from a deliberate clear.
+var settingKeyByJSONName = buildSettingKeyByJSONName()
+
+func buildSettingKeyByJSONName() map[string]string {
+	t := reflect.TypeOf(UpdateSettingsRequest{})
+	out := make(map[string]string, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		if field.Type.Kind() == reflect.Pointer {
+			continue
+		}
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		if alias, ok := settingKeyJSONAliases[name]; ok {
+			out[name] = alias
+			continue
+		}
+		out[name] = name
+	}
+	return out
+}
+
+// omittedSettingKeys reports the setting keys this payload never mentioned.
+// Saving settings is a whole-document PUT, so without this a client that sends
+// only the one field it cares about resets every other field to a zero value.
+func omittedSettingKeys(sentFields map[string]json.RawMessage) service.OmittedSettingKeys {
+	omitted := make(service.OmittedSettingKeys, len(settingKeyByJSONName))
+	for jsonName, settingKey := range settingKeyByJSONName {
+		if _, sent := sentFields[jsonName]; !sent {
+			omitted[settingKey] = struct{}{}
+		}
+	}
+	return omitted
+}
+
 // UpdateSettings 更新系统设置
 // PUT /api/v1/admin/settings
 func (h *SettingHandler) UpdateSettings(c *gin.Context) {
-	rawBody, _ := io.ReadAll(c.Request.Body)
-	c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
 	var supplied map[string]json.RawMessage
-	_ = json.Unmarshal(rawBody, &supplied)
-	var req UpdateSettingsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindBodyWith(&supplied, binding.JSON); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	var req UpdateSettingsRequest
+	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	omitted := omittedSettingKeys(supplied)
+	auditReq := settingsAuditRequest(req)
 
 	previousSettings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
@@ -763,6 +934,56 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+
+	// 两个安全开关的请求字段为指针：省略字段=保持现值，避免旧客户端/脚本
+	// 用不含新字段的全量 payload 保存设置时把安全开关静默重置。
+	sessionBindingEnabled := previousSettings.SessionBindingEnabled
+	if req.SessionBindingEnabled != nil {
+		sessionBindingEnabled = *req.SessionBindingEnabled
+	}
+	stepUpEnabled := previousSettings.StepUpEnabled
+	if req.StepUpEnabled != nil {
+		stepUpEnabled = *req.StepUpEnabled
+	}
+	adminAPIKeyLegacyEnabled := previousSettings.AdminAPIKeyLegacyEnabled
+	if req.AdminAPIKeyLegacyEnabled != nil {
+		adminAPIKeyLegacyEnabled = *req.AdminAPIKeyLegacyEnabled
+	}
+	passkeyEnabled := previousSettings.PasskeyEnabled
+	if req.PasskeyEnabled != nil {
+		passkeyEnabled = *req.PasskeyEnabled
+	}
+	if passkeyEnabled {
+		configured, _, _ := h.settingService.PasskeyConfiguration()
+		if !configured {
+			response.BadRequest(c, "Passkey sign-in requires a valid WebAuthn RP ID and allowed HTTPS origins in the deployment configuration")
+			return
+		}
+	}
+	auditLogRetentionDays := previousSettings.AuditLogRetentionDays
+	if req.AuditLogRetentionDays != nil {
+		auditLogRetentionDays = *req.AuditLogRetentionDays
+	}
+	if auditLogRetentionDays < 0 {
+		auditLogRetentionDays = 0
+	}
+
+	// 开启敏感操作 step-up 门控属自锁风险操作：仅允许本人已启用 TOTP 的管理员会话开启，
+	// 否则开启后操作者立即被挡在所有敏感操作之外。仅在 false→true 的开启瞬间校验，
+	// 保持开启状态的常规设置保存不受影响。
+	if stepUpEnabled && !previousSettings.StepUpEnabled {
+		if !h.ensureActorTotpForStepUp(c) {
+			return
+		}
+	}
+	// 关闭 step-up 门控本身就是敏感操作：防止拿到管理员会话的攻击者先关闸再执行导出/备份。
+	// previousSettings 已证实开关处于开启状态，使用无条件门控变体，
+	// 避免门控内部二次读取开关时因存储故障 fail-open（前端捕获 STEP_UP_REQUIRED 弹码重试）。
+	if !stepUpEnabled && previousSettings.StepUpEnabled {
+		if !middleware.EnforceStepUpAlways(c, h.totpService, h.userService) {
+			return
+		}
 	}
 
 	// 验证参数
@@ -821,6 +1042,15 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	req.SMTPPassword = strings.TrimSpace(req.SMTPPassword)
 	req.SMTPFrom = strings.TrimSpace(req.SMTPFrom)
 	req.SMTPFromName = strings.TrimSpace(req.SMTPFromName)
+	req.TencentCaptchaAppID = strings.TrimSpace(req.TencentCaptchaAppID)
+	req.TencentCaptchaAppSecretKey = strings.TrimSpace(req.TencentCaptchaAppSecretKey)
+	req.TencentCaptchaCloudSecretID = strings.TrimSpace(req.TencentCaptchaCloudSecretID)
+	req.TencentCaptchaCloudSecretKey = strings.TrimSpace(req.TencentCaptchaCloudSecretKey)
+	req.AliyunCaptchaAccessKeyID = strings.TrimSpace(req.AliyunCaptchaAccessKeyID)
+	req.AliyunCaptchaAccessKeySecret = strings.TrimSpace(req.AliyunCaptchaAccessKeySecret)
+	req.AliyunCaptchaSceneID = strings.TrimSpace(req.AliyunCaptchaSceneID)
+	req.AliyunCaptchaPrefix = strings.TrimSpace(req.AliyunCaptchaPrefix)
+	req.AliyunCaptchaRegion = strings.TrimSpace(req.AliyunCaptchaRegion)
 	if req.SMTPPort <= 0 {
 		req.SMTPPort = 587
 	}
@@ -886,6 +1116,55 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
+	if _, sent := supplied["turnstile_enabled"]; !sent {
+		req.TurnstileEnabled = previousSettings.TurnstileEnabled
+	}
+	if _, sent := supplied["turnstile_site_key"]; !sent {
+		req.TurnstileSiteKey = previousSettings.TurnstileSiteKey
+	}
+	if _, sent := supplied["tencent_captcha_enabled"]; !sent {
+		req.TencentCaptchaEnabled = previousSettings.TencentCaptchaEnabled
+	}
+	if _, sent := supplied["tencent_captcha_app_id"]; !sent {
+		req.TencentCaptchaAppID = previousSettings.TencentCaptchaAppID
+	}
+	// 天御站点 normalize：未发送保留已存值，非法值一律按中国站落库
+	if _, sent := supplied["tencent_captcha_region"]; !sent {
+		req.TencentCaptchaRegion = previousSettings.TencentCaptchaRegion
+	}
+	if req.TencentCaptchaRegion != service.TencentCaptchaRegionINTL {
+		req.TencentCaptchaRegion = service.TencentCaptchaRegionCN
+	}
+	if _, sent := supplied["aliyun_captcha_enabled"]; !sent {
+		req.AliyunCaptchaEnabled = previousSettings.AliyunCaptchaEnabled
+	}
+	if _, sent := supplied["aliyun_captcha_access_key_id"]; !sent {
+		req.AliyunCaptchaAccessKeyID = previousSettings.AliyunCaptchaAccessKeyID
+	}
+	if _, sent := supplied["aliyun_captcha_scene_id"]; !sent {
+		req.AliyunCaptchaSceneID = previousSettings.AliyunCaptchaSceneID
+	}
+	if _, sent := supplied["aliyun_captcha_prefix"]; !sent {
+		req.AliyunCaptchaPrefix = previousSettings.AliyunCaptchaPrefix
+	}
+	// 阿里云地域 normalize：未发送保留已存值，非法值一律按中国内地落库
+	if _, sent := supplied["aliyun_captcha_region"]; !sent {
+		req.AliyunCaptchaRegion = previousSettings.AliyunCaptchaRegion
+	}
+	if req.AliyunCaptchaRegion != service.AliyunCaptchaRegionSGP {
+		req.AliyunCaptchaRegion = service.AliyunCaptchaRegionCN
+	}
+	enabledCaptchaProviders := 0
+	for _, enabled := range []bool{req.TurnstileEnabled, req.TencentCaptchaEnabled, req.AliyunCaptchaEnabled} {
+		if enabled {
+			enabledCaptchaProviders++
+		}
+	}
+	if enabledCaptchaProviders > 1 {
+		response.BadRequest(c, "Multiple captcha providers (Cloudflare Turnstile / Tencent Captcha / Aliyun Captcha) cannot be enabled at the same time")
+		return
+	}
+
 	// Turnstile 参数验证
 	if req.TurnstileEnabled {
 		// 检查必填字段
@@ -907,6 +1186,71 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		secretKeyChanged := previousSettings.TurnstileSecretKey != req.TurnstileSecretKey
 		if siteKeyChanged || secretKeyChanged {
 			if err := h.turnstileService.ValidateSecretKey(c.Request.Context(), req.TurnstileSecretKey); err != nil {
+				response.ErrorFrom(c, err)
+				return
+			}
+		}
+	}
+
+	if req.TencentCaptchaEnabled {
+		appID, err := strconv.ParseUint(req.TencentCaptchaAppID, 10, 64)
+		if err != nil || appID == 0 {
+			response.BadRequest(c, "Tencent Captcha CaptchaAppId must be a positive integer when enabled")
+			return
+		}
+		if req.TencentCaptchaAppSecretKey == "" {
+			req.TencentCaptchaAppSecretKey = previousSettings.TencentCaptchaAppSecretKey
+		}
+		if req.TencentCaptchaCloudSecretID == "" {
+			req.TencentCaptchaCloudSecretID = previousSettings.TencentCaptchaCloudSecretID
+		}
+		if req.TencentCaptchaCloudSecretKey == "" {
+			req.TencentCaptchaCloudSecretKey = previousSettings.TencentCaptchaCloudSecretKey
+		}
+		if req.TencentCaptchaAppSecretKey == "" {
+			response.BadRequest(c, "Tencent Captcha AppSecretKey is required when enabled")
+			return
+		}
+		if req.TencentCaptchaCloudSecretID == "" {
+			response.BadRequest(c, "Tencent Cloud SecretId is required when Tencent Captcha is enabled")
+			return
+		}
+		if req.TencentCaptchaCloudSecretKey == "" {
+			response.BadRequest(c, "Tencent Cloud SecretKey is required when Tencent Captcha is enabled")
+			return
+		}
+	}
+
+	// 阿里云验证码 2.0 参数验证
+	if req.AliyunCaptchaEnabled {
+		if req.AliyunCaptchaSceneID == "" {
+			response.BadRequest(c, "Aliyun Captcha Scene ID is required when enabled")
+			return
+		}
+		if req.AliyunCaptchaPrefix == "" {
+			response.BadRequest(c, "Aliyun Captcha Prefix is required when enabled")
+			return
+		}
+		if req.AliyunCaptchaAccessKeyID == "" {
+			response.BadRequest(c, "Aliyun Captcha AccessKey ID is required when enabled")
+			return
+		}
+		// 如果未提供 AccessKey Secret，使用已保存的值（留空保留当前值）
+		if req.AliyunCaptchaAccessKeySecret == "" {
+			if previousSettings.AliyunCaptchaAccessKeySecret == "" {
+				response.BadRequest(c, "Aliyun Captcha AccessKey Secret is required when enabled")
+				return
+			}
+			req.AliyunCaptchaAccessKeySecret = previousSettings.AliyunCaptchaAccessKeySecret
+		}
+
+		// 凭证任一变化时真实调用一次阿里云校验（避免配置错误导致无法登录）
+		credentialsChanged := previousSettings.AliyunCaptchaAccessKeyID != req.AliyunCaptchaAccessKeyID ||
+			previousSettings.AliyunCaptchaAccessKeySecret != req.AliyunCaptchaAccessKeySecret ||
+			previousSettings.AliyunCaptchaSceneID != req.AliyunCaptchaSceneID ||
+			previousSettings.AliyunCaptchaRegion != req.AliyunCaptchaRegion
+		if credentialsChanged {
+			if err := h.aliyunCaptchaService.ValidateCredentials(c.Request.Context(), req.AliyunCaptchaAccessKeyID, req.AliyunCaptchaAccessKeySecret, req.AliyunCaptchaSceneID, req.AliyunCaptchaRegion); err != nil {
 				response.ErrorFrom(c, err)
 				return
 			}
@@ -1630,6 +1974,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
+	if req.CyberPolicyUserAllowlist != nil {
+		if _, err := service.ParseCyberPolicyUserAllowlist(*req.CyberPolicyUserAllowlist); err != nil {
+			response.BadRequest(c, err.Error())
+			return
+		}
+	}
+
 	settings := &service.SystemSettings{
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas: req.DefaultPlatformQuotas,
@@ -1644,6 +1995,11 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		FrontendURL:                           req.FrontendURL,
 		InvitationCodeEnabled:                 req.InvitationCodeEnabled,
 		TotpEnabled:                           req.TotpEnabled,
+		PasskeyEnabled:                        passkeyEnabled,
+		SessionBindingEnabled:                 sessionBindingEnabled,
+		StepUpEnabled:                         stepUpEnabled,
+		AdminAPIKeyLegacyEnabled:              adminAPIKeyLegacyEnabled,
+		AuditLogRetentionDays:                 auditLogRetentionDays,
 		LoginAgreementEnabled:                 req.LoginAgreementEnabled,
 		LoginAgreementMode:                    loginAgreementMode,
 		LoginAgreementUpdatedAt:               loginAgreementUpdatedAt,
@@ -1663,11 +2019,29 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TurnstileEnabled:                      req.TurnstileEnabled,
 		TurnstileSiteKey:                      req.TurnstileSiteKey,
 		TurnstileSecretKey:                    req.TurnstileSecretKey,
+		TencentCaptchaEnabled:                 req.TencentCaptchaEnabled,
+		TencentCaptchaAppID:                   req.TencentCaptchaAppID,
+		TencentCaptchaAppSecretKey:            req.TencentCaptchaAppSecretKey,
+		TencentCaptchaCloudSecretID:           req.TencentCaptchaCloudSecretID,
+		TencentCaptchaCloudSecretKey:          req.TencentCaptchaCloudSecretKey,
+		TencentCaptchaRegion:                  req.TencentCaptchaRegion,
+		AliyunCaptchaEnabled:                  req.AliyunCaptchaEnabled,
+		AliyunCaptchaAccessKeyID:              req.AliyunCaptchaAccessKeyID,
+		AliyunCaptchaAccessKeySecret:          req.AliyunCaptchaAccessKeySecret,
+		AliyunCaptchaSceneID:                  req.AliyunCaptchaSceneID,
+		AliyunCaptchaPrefix:                   req.AliyunCaptchaPrefix,
+		AliyunCaptchaRegion:                   req.AliyunCaptchaRegion,
 		APIKeyACLTrustForwardedIP: func() bool {
 			if req.APIKeyACLTrustForwardedIP != nil {
 				return *req.APIKeyACLTrustForwardedIP
 			}
 			return previousSettings.APIKeyACLTrustForwardedIP
+		}(),
+		ForwardedClientIPHeaders: func() []string {
+			if req.ForwardedClientIPHeaders != nil {
+				return append([]string(nil), (*req.ForwardedClientIPHeaders)...)
+			}
+			return append([]string(nil), previousSettings.ForwardedClientIPHeaders...)
 		}(),
 		LinuxDoConnectEnabled:                  req.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                 req.LinuxDoConnectClientID,
@@ -2075,6 +2449,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.RiskControlEnabled
 		}(),
+		CyberPolicyUserAllowlist: func() string {
+			if req.CyberPolicyUserAllowlist != nil {
+				return *req.CyberPolicyUserAllowlist
+			}
+			return previousSettings.CyberPolicyUserAllowlist
+		}(),
 	}
 
 	// req.AuthSourceXxxPlatformQuotas 为 nil 表示本次请求未包含该 source 的 quota 配置（保留 previousAuthSourceDefaults 中的值）；
@@ -2138,14 +2518,14 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		},
 		ForceEmailOnThirdPartySignup: boolValueOrDefault(req.ForceEmailOnThirdPartySignup, previousAuthSourceDefaults.ForceEmailOnThirdPartySignup),
 	}
-	if err := h.settingService.UpdateSettingsWithAuthSourceDefaults(c.Request.Context(), settings, authSourceDefaults); err != nil {
+	if err := h.settingService.UpdateSettingsWithAuthSourceDefaultsOmitting(c.Request.Context(), settings, authSourceDefaults, omitted); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 	// The write is committed at this point. Record the actual persisted state before
 	// optional Fast Policy or payment side effects so a later failure cannot hide an
 	// applied change from the audit log.
-	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, req)
+	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, auditReq)
 
 	// Update OpenAI fast policy (stored under dedicated key, only when provided).
 	if req.OpenAIFastPolicySettings != nil {
@@ -2219,6 +2599,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if updatedPaymentCfg == nil {
 		updatedPaymentCfg = &service.PaymentConfig{}
 	}
+	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
 
 	payload := dto.SystemSettings{
 		RegistrationEnabled:                     updatedSettings.RegistrationEnabled,
@@ -2232,6 +2613,14 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		InvitationCodeEnabled:                   updatedSettings.InvitationCodeEnabled,
 		TotpEnabled:                             updatedSettings.TotpEnabled,
 		TotpEncryptionKeyConfigured:             h.settingService.IsTotpEncryptionKeyConfigured(),
+		PasskeyEnabled:                          updatedSettings.PasskeyEnabled,
+		PasskeyConfigured:                       passkeyConfigured,
+		PasskeyRPID:                             passkeyRPID,
+		PasskeyRPOrigins:                        passkeyRPOrigins,
+		SessionBindingEnabled:                   updatedSettings.SessionBindingEnabled,
+		StepUpEnabled:                           updatedSettings.StepUpEnabled,
+		AdminAPIKeyLegacyEnabled:                updatedSettings.AdminAPIKeyLegacyEnabled,
+		AuditLogRetentionDays:                   updatedSettings.AuditLogRetentionDays,
 		LoginAgreementEnabled:                   updatedSettings.LoginAgreementEnabled,
 		LoginAgreementMode:                      updatedSettings.LoginAgreementMode,
 		LoginAgreementUpdatedAt:                 updatedSettings.LoginAgreementUpdatedAt,
@@ -2251,7 +2640,20 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TurnstileEnabled:                        updatedSettings.TurnstileEnabled,
 		TurnstileSiteKey:                        updatedSettings.TurnstileSiteKey,
 		TurnstileSecretKeyConfigured:            updatedSettings.TurnstileSecretKeyConfigured,
+		TencentCaptchaEnabled:                   updatedSettings.TencentCaptchaEnabled,
+		TencentCaptchaAppID:                     updatedSettings.TencentCaptchaAppID,
+		TencentCaptchaAppSecretKeyConfigured:    updatedSettings.TencentCaptchaAppSecretKeyConfigured,
+		TencentCaptchaCloudSecretIDConfigured:   updatedSettings.TencentCaptchaCloudSecretIDConfigured,
+		TencentCaptchaCloudSecretKeyConfigured:  updatedSettings.TencentCaptchaCloudSecretKeyConfigured,
+		TencentCaptchaRegion:                    updatedSettings.TencentCaptchaRegion,
+		AliyunCaptchaEnabled:                    updatedSettings.AliyunCaptchaEnabled,
+		AliyunCaptchaAccessKeyID:                updatedSettings.AliyunCaptchaAccessKeyID,
+		AliyunCaptchaAccessKeySecretConfigured:  updatedSettings.AliyunCaptchaAccessKeySecretConfigured,
+		AliyunCaptchaSceneID:                    updatedSettings.AliyunCaptchaSceneID,
+		AliyunCaptchaPrefix:                     updatedSettings.AliyunCaptchaPrefix,
+		AliyunCaptchaRegion:                     updatedSettings.AliyunCaptchaRegion,
 		APIKeyACLTrustForwardedIP:               updatedSettings.APIKeyACLTrustForwardedIP,
+		ForwardedClientIPHeaders:                nonNilStringSlice(updatedSettings.ForwardedClientIPHeaders),
 		LinuxDoConnectEnabled:                   updatedSettings.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                  updatedSettings.LinuxDoConnectClientID,
 		LinuxDoConnectClientSecretConfigured:    updatedSettings.LinuxDoConnectClientSecretConfigured,
@@ -2431,7 +2833,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 
 		AffiliateEnabled: updatedSettings.AffiliateEnabled,
 
-		RiskControlEnabled: updatedSettings.RiskControlEnabled,
+		RiskControlEnabled:       updatedSettings.RiskControlEnabled,
+		CyberPolicyUserAllowlist: updatedSettings.CyberPolicyUserAllowlist,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)
@@ -2529,6 +2932,21 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.TotpEnabled != after.TotpEnabled {
 		changed = append(changed, "totp_enabled")
 	}
+	if before.PasskeyEnabled != after.PasskeyEnabled {
+		changed = append(changed, "passkey_enabled")
+	}
+	if before.SessionBindingEnabled != after.SessionBindingEnabled {
+		changed = append(changed, "session_binding_enabled")
+	}
+	if before.StepUpEnabled != after.StepUpEnabled {
+		changed = append(changed, "step_up_enabled")
+	}
+	if before.AdminAPIKeyLegacyEnabled != after.AdminAPIKeyLegacyEnabled {
+		changed = append(changed, "admin_api_key_legacy_enabled")
+	}
+	if before.AuditLogRetentionDays != after.AuditLogRetentionDays {
+		changed = append(changed, "audit_log_retention_days")
+	}
 	if before.LoginAgreementEnabled != after.LoginAgreementEnabled {
 		changed = append(changed, "login_agreement_enabled")
 	}
@@ -2586,8 +3004,47 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if req.TurnstileSecretKey != "" {
 		changed = append(changed, "turnstile_secret_key")
 	}
+	if before.TencentCaptchaEnabled != after.TencentCaptchaEnabled {
+		changed = append(changed, "tencent_captcha_enabled")
+	}
+	if before.TencentCaptchaAppID != after.TencentCaptchaAppID {
+		changed = append(changed, "tencent_captcha_app_id")
+	}
+	if req.TencentCaptchaAppSecretKey != "" {
+		changed = append(changed, "tencent_captcha_app_secret_key")
+	}
+	if req.TencentCaptchaCloudSecretID != "" {
+		changed = append(changed, "tencent_captcha_cloud_secret_id")
+	}
+	if req.TencentCaptchaCloudSecretKey != "" {
+		changed = append(changed, "tencent_captcha_cloud_secret_key")
+	}
+	if before.TencentCaptchaRegion != after.TencentCaptchaRegion {
+		changed = append(changed, "tencent_captcha_region")
+	}
+	if before.AliyunCaptchaEnabled != after.AliyunCaptchaEnabled {
+		changed = append(changed, "aliyun_captcha_enabled")
+	}
+	if before.AliyunCaptchaAccessKeyID != after.AliyunCaptchaAccessKeyID {
+		changed = append(changed, "aliyun_captcha_access_key_id")
+	}
+	if req.AliyunCaptchaAccessKeySecret != "" {
+		changed = append(changed, "aliyun_captcha_access_key_secret")
+	}
+	if before.AliyunCaptchaSceneID != after.AliyunCaptchaSceneID {
+		changed = append(changed, "aliyun_captcha_scene_id")
+	}
+	if before.AliyunCaptchaPrefix != after.AliyunCaptchaPrefix {
+		changed = append(changed, "aliyun_captcha_prefix")
+	}
+	if before.AliyunCaptchaRegion != after.AliyunCaptchaRegion {
+		changed = append(changed, "aliyun_captcha_region")
+	}
 	if before.APIKeyACLTrustForwardedIP != after.APIKeyACLTrustForwardedIP {
 		changed = append(changed, "api_key_acl_trust_forwarded_ip")
+	}
+	if !equalStringSlice(before.ForwardedClientIPHeaders, after.ForwardedClientIPHeaders) {
+		changed = append(changed, "forwarded_client_ip_headers")
 	}
 	if before.LinuxDoConnectEnabled != after.LinuxDoConnectEnabled {
 		changed = append(changed, "linuxdo_connect_enabled")
@@ -2995,6 +3452,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.RiskControlEnabled != after.RiskControlEnabled {
 		changed = append(changed, "risk_control_enabled")
 	}
+	if before.CyberPolicyUserAllowlist != after.CyberPolicyUserAllowlist {
+		changed = append(changed, "cyber_policy_user_allowlist")
+	}
 	// Default platform quotas（JSON map，整体比较）
 	if !equalPlatformQuotaSettings(before.DefaultPlatformQuotas, after.DefaultPlatformQuotas) {
 		changed = append(changed, service.SettingKeyDefaultPlatformQuotas)
@@ -3181,6 +3641,13 @@ func systemSettingsResponseData(settings dto.SystemSettings, authSourceDefaults 
 	return data
 }
 
+func nonNilStringSlice(values []string) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	return append([]string(nil), values...)
+}
+
 func equalStringSlice(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -3247,7 +3714,14 @@ type TestSMTPRequest struct {
 	SMTPPort     int    `json:"smtp_port"`
 	SMTPUsername string `json:"smtp_username"`
 	SMTPPassword string `json:"smtp_password"`
-	SMTPUseTLS   bool   `json:"smtp_use_tls"`
+	SMTPUseTLS   *bool  `json:"smtp_use_tls"`
+}
+
+func resolveSMTPUseTLS(requested *bool, savedConfig *service.SMTPConfig) bool {
+	if requested != nil {
+		return *requested
+	}
+	return savedConfig != nil && savedConfig.UseTLS
 }
 
 // TestSMTPConnection 测试SMTP连接
@@ -3294,7 +3768,7 @@ func (h *SettingHandler) TestSMTPConnection(c *gin.Context) {
 		Port:     req.SMTPPort,
 		Username: req.SMTPUsername,
 		Password: password,
-		UseTLS:   req.SMTPUseTLS,
+		UseTLS:   resolveSMTPUseTLS(req.SMTPUseTLS, savedConfig),
 	}
 
 	err := h.emailService.TestSMTPConnectionWithConfig(config)
@@ -3315,7 +3789,7 @@ type SendTestEmailRequest struct {
 	SMTPPassword string `json:"smtp_password"`
 	SMTPFrom     string `json:"smtp_from_email"`
 	SMTPFromName string `json:"smtp_from_name"`
-	SMTPUseTLS   bool   `json:"smtp_use_tls"`
+	SMTPUseTLS   *bool  `json:"smtp_use_tls"`
 }
 
 // SendTestEmail 发送测试邮件
@@ -3372,7 +3846,7 @@ func (h *SettingHandler) SendTestEmail(c *gin.Context) {
 		Password: password,
 		From:     req.SMTPFrom,
 		FromName: req.SMTPFromName,
-		UseTLS:   req.SMTPUseTLS,
+		UseTLS:   resolveSMTPUseTLS(req.SMTPUseTLS, savedConfig),
 	}
 
 	siteName := h.settingService.GetSiteName(c.Request.Context())
@@ -3420,21 +3894,45 @@ func (h *SettingHandler) SendTestEmail(c *gin.Context) {
 // GetAdminAPIKey 获取管理员 API Key 状态
 // GET /api/v1/admin/settings/admin-api-key
 func (h *SettingHandler) GetAdminAPIKey(c *gin.Context) {
-	maskedKey, exists, err := h.settingService.GetAdminAPIKeyStatus(c.Request.Context())
+	if !requireAdminKeyJWT(c) {
+		return
+	}
+	ctx := c.Request.Context()
+	maskedKey, exists, err := h.settingService.GetAdminAPIKeyStatus(ctx)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
+	legacyEnabled := h.settingService.IsAdminAPIKeyLegacyEnabled(ctx)
+	var lastUsedAt *time.Time
+	if h.auditLogService != nil {
+		list, err := h.auditLogService.List(ctx, &service.AuditLogFilter{
+			Page:       1,
+			PageSize:   1,
+			AuthMethod: service.AuditAuthMethodAdminAPIKeyLegacy,
+		})
+		if err != nil {
+			slog.Warn("failed to query legacy admin api key last_used_at", "error", err)
+		} else if list != nil && len(list.Logs) > 0 && list.Logs[0] != nil && !list.Logs[0].CreatedAt.IsZero() {
+			ts := list.Logs[0].CreatedAt.UTC()
+			lastUsedAt = &ts
+		}
+	}
 
 	response.Success(c, gin.H{
-		"exists":     exists,
-		"masked_key": maskedKey,
+		"exists":                       exists,
+		"masked_key":                   maskedKey,
+		"admin_api_key_legacy_enabled": legacyEnabled,
+		"last_used_at":                 lastUsedAt,
 	})
 }
 
 // RegenerateAdminAPIKey 生成/重新生成管理员 API Key
 // POST /api/v1/admin/settings/admin-api-key/regenerate
 func (h *SettingHandler) RegenerateAdminAPIKey(c *gin.Context) {
+	if !requireAdminKeyJWT(c) {
+		return
+	}
 	key, err := h.settingService.GenerateAdminAPIKey(c.Request.Context())
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -3449,6 +3947,9 @@ func (h *SettingHandler) RegenerateAdminAPIKey(c *gin.Context) {
 // DeleteAdminAPIKey 删除管理员 API Key
 // DELETE /api/v1/admin/settings/admin-api-key
 func (h *SettingHandler) DeleteAdminAPIKey(c *gin.Context) {
+	if !requireAdminKeyJWT(c) {
+		return
+	}
 	if err := h.settingService.DeleteAdminAPIKey(c.Request.Context()); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -3558,6 +4059,70 @@ func (h *SettingHandler) UpdateRateLimit429CooldownSettings(c *gin.Context) {
 	response.Success(c, dto.RateLimit429CooldownSettings{
 		Enabled:         updatedSettings.Enabled,
 		CooldownSeconds: updatedSettings.CooldownSeconds,
+	})
+}
+
+// GetPanelRateLimitSettings 获取面板 API 限流配置
+// GET /api/v1/admin/settings/panel-rate-limit
+func (h *SettingHandler) GetPanelRateLimitSettings(c *gin.Context) {
+	settings, err := h.settingService.GetPanelRateLimitSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, dto.PanelRateLimitSettings{
+		Enabled:     settings.Enabled,
+		UserRPM:     settings.UserRPM,
+		HeavyRPM:    settings.HeavyRPM,
+		ExemptAdmin: settings.ExemptAdmin,
+		PublicIPRPM: settings.PublicIPRPM,
+	})
+}
+
+// UpdatePanelRateLimitSettingsRequest 更新面板 API 限流配置请求
+type UpdatePanelRateLimitSettingsRequest struct {
+	Enabled     bool `json:"enabled"`
+	UserRPM     int  `json:"user_rpm"`
+	HeavyRPM    int  `json:"heavy_rpm"`
+	ExemptAdmin bool `json:"exempt_admin"`
+	PublicIPRPM int  `json:"public_ip_rpm"`
+}
+
+// UpdatePanelRateLimitSettings 更新面板 API 限流配置
+// PUT /api/v1/admin/settings/panel-rate-limit
+func (h *SettingHandler) UpdatePanelRateLimitSettings(c *gin.Context) {
+	var req UpdatePanelRateLimitSettingsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	settings := &service.PanelRateLimitSettings{
+		Enabled:     req.Enabled,
+		UserRPM:     req.UserRPM,
+		HeavyRPM:    req.HeavyRPM,
+		ExemptAdmin: req.ExemptAdmin,
+		PublicIPRPM: req.PublicIPRPM,
+	}
+
+	if err := h.settingService.SetPanelRateLimitSettings(c.Request.Context(), settings); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	updatedSettings, err := h.settingService.GetPanelRateLimitSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, dto.PanelRateLimitSettings{
+		Enabled:     updatedSettings.Enabled,
+		UserRPM:     updatedSettings.UserRPM,
+		HeavyRPM:    updatedSettings.HeavyRPM,
+		ExemptAdmin: updatedSettings.ExemptAdmin,
+		PublicIPRPM: updatedSettings.PublicIPRPM,
 	})
 }
 

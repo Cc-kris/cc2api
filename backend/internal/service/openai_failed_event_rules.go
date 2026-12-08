@@ -70,7 +70,7 @@ func matchOpenAIResponseFailedRule(c *gin.Context, account *Account, passthrough
 		return openAIResponseFailedRuleMatch{}, false
 	}
 	setOpsUpstreamError(c, semanticStatus, message, "")
-	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{Platform: account.Platform, AccountID: account.ID, AccountName: account.Name, UpstreamStatusCode: semanticStatus, UpstreamRequestID: requestID, Passthrough: passthrough, Kind: "http_error", Message: message})
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{Platform: account.Platform, AccountID: account.ID, AccountName: account.Name, ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account), UpstreamStatusCode: semanticStatus, UpstreamRequestID: requestID, Passthrough: passthrough, Kind: "http_error", Message: message})
 	if clientMessage == "" {
 		clientMessage = message
 	}

@@ -4,12 +4,22 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/enttest"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
+	_ "modernc.org/sqlite"
 )
 
 type userRepoStub struct {
@@ -17,8 +27,12 @@ type userRepoStub struct {
 	getErr            error
 	createErr         error
 	deleteErr         error
+	deleteFn          func(ctx context.Context, id int64) error
 	exists            bool
 	existsErr         error
+	aliasExists       bool
+	aliasErr          error
+	guardedCreates    int
 	nextID            int64
 	created           []*User
 	updated           []*User
@@ -29,10 +43,21 @@ type userRepoStub struct {
 	domainCreateCalls int
 }
 
-func (s *userRepoStub) CreateWithRegistrationDomainLimit(ctx context.Context, user *User, limit int) error {
+func (s *userRepoStub) CreateWithEmailAliasGuardAndDomainLimit(ctx context.Context, user *User, limit int) error {
 	s.domainCreateCalls++
 	if s.domainCreateErr != nil {
 		return s.domainCreateErr
+	}
+	return s.CreateWithEmailAliasGuard(ctx, user)
+}
+
+func (s *userRepoStub) CreateWithEmailAliasGuard(ctx context.Context, user *User) error {
+	s.guardedCreates++
+	if s.aliasErr != nil {
+		return s.aliasErr
+	}
+	if s.aliasExists {
+		return ErrEmailExists
 	}
 	return s.Create(ctx, user)
 }
@@ -96,6 +121,9 @@ func (s *userRepoStub) Update(ctx context.Context, user *User) error {
 
 func (s *userRepoStub) Delete(ctx context.Context, id int64) error {
 	s.deletedIDs = append(s.deletedIDs, id)
+	if s.deleteFn != nil {
+		return s.deleteFn(ctx, id)
+	}
 	return s.deleteErr
 }
 
@@ -151,6 +179,13 @@ func (s *userRepoStub) ExistsByEmail(ctx context.Context, email string) (bool, e
 		return false, s.existsErr
 	}
 	return s.exists, nil
+}
+
+func (s *userRepoStub) ExistsByEmailAlias(ctx context.Context, email string) (bool, error) {
+	if s.aliasErr != nil {
+		return false, s.aliasErr
+	}
+	return s.aliasExists, nil
 }
 
 func (s *userRepoStub) RemoveGroupFromAllowedGroups(ctx context.Context, groupID int64) (int64, error) {
@@ -511,6 +546,201 @@ func TestAdminService_DeleteUser_Success(t *testing.T) {
 	require.Equal(t, []int64{7}, repo.deletedIDs)
 }
 
+func TestAdminService_DeleteUser_DeletesOwnedAPIKeys(t *testing.T) {
+	repo := &userRepoStub{user: &User{ID: 7, Role: RoleUser}}
+	apiKeyRepo := &apiKeyRepoStub{
+		allowListByUserID: true,
+		listByUserIDKeys: []APIKey{
+			{ID: 11, UserID: 7, Key: "sk-user-1"},
+			{ID: 12, UserID: 7, Key: "sk-user-2"},
+		},
+	}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		userRepo:             repo,
+		apiKeyRepo:           apiKeyRepo,
+		authCacheInvalidator: invalidator,
+	}
+
+	err := svc.DeleteUser(context.Background(), 7)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7}, repo.deletedIDs)
+	require.Equal(t, []int64{7}, apiKeyRepo.listByUserIDCalls)
+	require.Len(t, apiKeyRepo.listByUserIDParams, 1)
+	require.Equal(t, pagination.PaginationParams{
+		Page:      1,
+		PageSize:  1000,
+		SortBy:    "id",
+		SortOrder: pagination.SortOrderAsc,
+	}, apiKeyRepo.listByUserIDParams[0])
+	require.Equal(t, []int64{11, 12}, apiKeyRepo.deletedIDs)
+	require.ElementsMatch(t, []string{"sk-user-1", "sk-user-2"}, invalidator.keys)
+	require.Equal(t, []int64{7}, invalidator.userIDs)
+}
+
+func TestAdminService_DeleteUser_PaginatesAllAPIKeys(t *testing.T) {
+	const totalKeys = 1005
+	allKeys := make([]APIKey, totalKeys)
+	expectedIDs := make([]int64, totalKeys)
+	expectedKeyValues := make([]string, totalKeys)
+	for i := 0; i < totalKeys; i++ {
+		id := int64(i + 1)
+		keyVal := fmt.Sprintf("sk-paged-%04d", id)
+		allKeys[i] = APIKey{ID: id, UserID: 7, Key: keyVal}
+		expectedIDs[i] = id
+		expectedKeyValues[i] = keyVal
+	}
+
+	repo := &userRepoStub{user: &User{ID: 7, Role: RoleUser}}
+	apiKeyRepo := &apiKeyRepoStub{
+		allowListByUserID: true,
+		listByUserIDFn: func(ctx context.Context, userID int64, params pagination.PaginationParams, filters APIKeyListFilters) ([]APIKey, *pagination.PaginationResult, error) {
+			start := (params.Page - 1) * params.PageSize
+			if start >= len(allKeys) {
+				return nil, &pagination.PaginationResult{Total: totalKeys, Page: params.Page, PageSize: params.PageSize, Pages: 2}, nil
+			}
+			end := start + params.PageSize
+			if end > len(allKeys) {
+				end = len(allKeys)
+			}
+			return append([]APIKey(nil), allKeys[start:end]...), &pagination.PaginationResult{
+				Total:    totalKeys,
+				Page:     params.Page,
+				PageSize: params.PageSize,
+				Pages:    2,
+			}, nil
+		},
+	}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		userRepo:             repo,
+		apiKeyRepo:           apiKeyRepo,
+		authCacheInvalidator: invalidator,
+	}
+
+	err := svc.DeleteUser(context.Background(), 7)
+	require.NoError(t, err)
+	require.Equal(t, []int64{7, 7}, apiKeyRepo.listByUserIDCalls)
+	require.Equal(t, []pagination.PaginationParams{
+		{Page: 1, PageSize: 1000, SortBy: "id", SortOrder: pagination.SortOrderAsc},
+		{Page: 2, PageSize: 1000, SortBy: "id", SortOrder: pagination.SortOrderAsc},
+	}, apiKeyRepo.listByUserIDParams)
+	require.Equal(t, expectedIDs, apiKeyRepo.deletedIDs)
+	require.Equal(t, []int64{7}, repo.deletedIDs)
+	require.Equal(t, expectedKeyValues, invalidator.keys)
+	require.Equal(t, []int64{7}, invalidator.userIDs)
+}
+
+func TestAdminService_DeleteUser_ListAPIKeysErrorAborts(t *testing.T) {
+	listErr := errors.New("list keys failed")
+	repo := &userRepoStub{user: &User{ID: 7, Role: RoleUser}}
+	apiKeyRepo := &apiKeyRepoStub{
+		allowListByUserID: true,
+		listByUserIDErr:   listErr,
+	}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		userRepo:             repo,
+		apiKeyRepo:           apiKeyRepo,
+		authCacheInvalidator: invalidator,
+	}
+
+	err := svc.DeleteUser(context.Background(), 7)
+	require.ErrorIs(t, err, listErr)
+	require.Empty(t, apiKeyRepo.deletedIDs)
+	require.Empty(t, repo.deletedIDs)
+	require.Empty(t, invalidator.keys)
+	require.Empty(t, invalidator.userIDs)
+}
+
+func TestAdminService_DeleteUser_DeleteAPIKeyErrorAborts(t *testing.T) {
+	keyDeleteErr := errors.New("delete key failed")
+	repo := &userRepoStub{user: &User{ID: 7, Role: RoleUser}}
+	apiKeyRepo := &apiKeyRepoStub{
+		allowListByUserID: true,
+		listByUserIDKeys: []APIKey{
+			{ID: 11, UserID: 7, Key: "sk-user-1"},
+			{ID: 12, UserID: 7, Key: "sk-user-2"},
+		},
+		deleteFn: func(ctx context.Context, id int64) error {
+			if id == 12 {
+				return keyDeleteErr
+			}
+			return nil
+		},
+	}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		userRepo:             repo,
+		apiKeyRepo:           apiKeyRepo,
+		authCacheInvalidator: invalidator,
+	}
+
+	err := svc.DeleteUser(context.Background(), 7)
+	require.ErrorIs(t, err, keyDeleteErr)
+	require.Equal(t, []int64{11, 12}, apiKeyRepo.deletedIDs)
+	require.Empty(t, repo.deletedIDs)
+	require.Empty(t, invalidator.keys)
+	require.Empty(t, invalidator.userIDs)
+}
+
+func TestAdminService_DeleteUser_OuterTxPropagatesAndRollsBackOnFailure(t *testing.T) {
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := sql.Open("sqlite", dsn)
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+
+	_, err = db.Exec("PRAGMA foreign_keys = ON")
+	require.NoError(t, err)
+
+	drv := entsql.OpenDB(dialect.SQLite, db)
+	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
+	t.Cleanup(func() { _ = client.Close() })
+
+	userDeleteErr := errors.New("user delete failed")
+	var keyDeleteSawTx bool
+	var userDeleteSawTx bool
+	var keyDeleteTxPtr, userDeleteTxPtr *dbent.Tx
+
+	repo := &userRepoStub{
+		user: &User{ID: 7, Role: RoleUser},
+		deleteFn: func(ctx context.Context, id int64) error {
+			tx := dbent.TxFromContext(ctx)
+			userDeleteSawTx = tx != nil
+			userDeleteTxPtr = tx
+			return userDeleteErr
+		},
+	}
+	apiKeyRepo := &apiKeyRepoStub{
+		allowListByUserID: true,
+		listByUserIDKeys: []APIKey{
+			{ID: 11, UserID: 7, Key: "sk-user-1"},
+		},
+		deleteFn: func(ctx context.Context, id int64) error {
+			tx := dbent.TxFromContext(ctx)
+			keyDeleteSawTx = tx != nil
+			keyDeleteTxPtr = tx
+			return nil
+		},
+	}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		userRepo:             repo,
+		apiKeyRepo:           apiKeyRepo,
+		entClient:            client,
+		authCacheInvalidator: invalidator,
+	}
+
+	err = svc.DeleteUser(context.Background(), 7)
+	require.ErrorIs(t, err, userDeleteErr)
+	require.True(t, keyDeleteSawTx, "apiKeyRepo.Delete must receive outer tx in context")
+	require.True(t, userDeleteSawTx, "userRepo.Delete must receive outer tx in context")
+	require.Same(t, keyDeleteTxPtr, userDeleteTxPtr, "both deletes must share the exact same outer tx")
+	require.Empty(t, invalidator.keys, "auth cache must not be invalidated when tx rolls back")
+	require.Empty(t, invalidator.userIDs, "auth cache must not be invalidated when tx rolls back")
+}
+
 func TestAdminService_DeleteUser_NotFound(t *testing.T) {
 	repo := &userRepoStub{getErr: ErrUserNotFound}
 	svc := &adminServiceImpl{userRepo: repo}
@@ -526,6 +756,8 @@ func TestAdminService_DeleteUser_AdminGuard(t *testing.T) {
 
 	err := svc.DeleteUser(context.Background(), 1)
 	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+	require.Equal(t, "ADMIN_DELETE_FORBIDDEN", infraerrors.Reason(err))
 	require.ErrorContains(t, err, "cannot delete admin user")
 	require.Empty(t, repo.deletedIDs)
 }

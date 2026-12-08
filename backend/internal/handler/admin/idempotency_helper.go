@@ -2,9 +2,13 @@ package admin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"strconv"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -52,8 +56,20 @@ func executeAdminIdempotent(
 }
 
 // adminActorScope returns the idempotency actor scope for the authenticated admin.
+// For scoped admin API keys, the scope includes both key ID and SHA-256 of the policy
+// so cross-key or post-policy-change replays cannot hit another key's cached response.
 // It falls back to "admin:0" when no auth subject is set on the request.
 func adminActorScope(c *gin.Context) string {
+	if c == nil {
+		return "admin:0"
+	}
+	if c.Request != nil {
+		if principal := adminaccess.FromContext(c.Request.Context()); principal != nil {
+			policy, _ := json.Marshal(principal.Policy)
+			digest := sha256.Sum256(policy)
+			return "admin-key:" + principal.KeyID + ":" + hex.EncodeToString(digest[:])
+		}
+	}
 	if subject, ok := middleware2.GetAuthSubjectFromContext(c); ok {
 		return "admin:" + strconv.FormatInt(subject.UserID, 10)
 	}
@@ -88,6 +104,33 @@ func executeAdminIdempotentJSONWithMode(
 	mode idempotencyStoreUnavailableMode,
 	execute func(context.Context) (any, error),
 ) {
+	executeAdminIdempotentJSONWithProjection(c, scope, payload, ttl, mode, execute, nil)
+}
+
+// executeAdminIdempotentJSONWithResponse 在实际执行及缓存重放之后统一约束响应。
+func executeAdminIdempotentJSONWithResponse(
+	c *gin.Context,
+	scope string,
+	payload any,
+	ttl time.Duration,
+	execute func(context.Context) (any, error),
+	present func(any) any,
+) {
+	executeAdminIdempotentJSONWithProjection(c, scope, payload, ttl, idempotencyStoreUnavailableFailClose, execute, present)
+}
+
+func executeAdminIdempotentJSONWithProjection(
+	c *gin.Context,
+	scope string,
+	payload any,
+	ttl time.Duration,
+	mode idempotencyStoreUnavailableMode,
+	execute func(context.Context) (any, error),
+	present func(any) any,
+) {
+	if present == nil {
+		present = func(data any) any { return data }
+	}
 	result, err := executeAdminIdempotent(c, scope, payload, ttl, execute)
 	if err != nil {
 		if infraerrors.Code(err) == infraerrors.Code(service.ErrIdempotencyStoreUnavail) {
@@ -104,7 +147,7 @@ func executeAdminIdempotentJSONWithMode(
 					return
 				}
 				c.Header("X-Idempotency-Degraded", "store-unavailable")
-				response.Success(c, data)
+				response.Success(c, present(data))
 				return
 			}
 		}
@@ -117,5 +160,5 @@ func executeAdminIdempotentJSONWithMode(
 	if result != nil && result.Replayed {
 		c.Header("X-Idempotency-Replayed", "true")
 	}
-	response.Success(c, result.Data)
+	response.Success(c, present(result.Data))
 }

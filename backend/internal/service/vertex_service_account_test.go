@@ -11,10 +11,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -103,6 +105,24 @@ func TestVertexServiceAccountProxyURL(t *testing.T) {
 	require.Empty(t, vertexServiceAccountProxyURL(&Account{ProxyID: &proxyID}))
 }
 
+func TestVertexServiceAccountHTTPClientRecordsDependency(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client, err := newVertexServiceAccountHTTPClient("")
+	require.NoError(t, err)
+	collector := servertiming.New(time.Now())
+	ctx := servertiming.WithCollector(context.Background(), collector)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	require.NoError(t, err)
+	response, err := client.Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Contains(t, collector.HeaderValue(time.Now(), "bypass"), "dep_http;dur=")
+}
+
 func TestExchangeVertexServiceAccountTokenUsesProxy(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -128,7 +148,14 @@ func TestExchangeVertexServiceAccountTokenUsesProxy(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		transport := client.Transport.(*http.Transport)
+		// V08-T44 给该 client 的 transport 套了 servertiming 包装层，这里先解包再注入
+		// 假拨号器；timingRoundTripper 会把 RoundTrip 原样委托给底层 transport。
+		base := client.Transport
+		if unwrapper, ok := base.(interface{ Unwrap() http.RoundTripper }); ok {
+			base = unwrapper.Unwrap()
+		}
+		transport, ok := base.(*http.Transport)
+		require.True(t, ok, "expected *http.Transport, got %T", base)
 		t.Cleanup(transport.CloseIdleConnections)
 		transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
 			if network != "tcp" || addr != proxyHost {
@@ -136,7 +163,7 @@ func TestExchangeVertexServiceAccountTokenUsesProxy(t *testing.T) {
 			}
 			clientConn, proxyConn := net.Pipe()
 			go func() {
-				defer proxyConn.Close()
+				defer func() { _ = proxyConn.Close() }()
 				var result proxyResult
 				defer func() { seen <- result }()
 				result.request, result.err = http.ReadRequest(bufio.NewReader(proxyConn))

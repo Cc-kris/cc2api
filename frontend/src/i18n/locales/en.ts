@@ -409,6 +409,19 @@ export default {
     channelMonitor: 'Channel Monitor',
     channelStatus: 'Channel Status',
     riskControl: 'Risk Control',
+    securityAudit: 'Security Audit',
+    contentModeration: 'Content Moderation',
+    promptAudit: 'Prompt Audit',
+    auditLogs: 'Audit Logs',
+  },
+
+  // Step-up 2FA
+  stepUp: {
+    title: 'Security Verification',
+    hint: 'This operation requires verifying your two-factor authentication (TOTP) code.',
+    verifyFailed: 'Invalid or expired verification code, please try again',
+    notEnabled: 'This operation requires two-factor authentication. Please enable TOTP in your profile first.',
+    adminApiKeyForbidden: 'Machine credentials (Admin API Key / MCP OAuth) cannot perform this operation. Please use an interactive admin browser session.',
   },
 
   // Auth
@@ -434,6 +447,10 @@ export default {
     signInToAccount: 'Sign in to your account to continue',
     signIn: 'Sign In',
     signingIn: 'Signing in...',
+    passkeySignIn: 'Sign in with a passkey',
+    passkeySigningIn: 'Waiting for passkey...',
+    passkeyCancelled: 'Passkey sign-in was cancelled.',
+    passkeyFailed: 'Passkey sign-in failed. Please try again.',
     createAccount: 'Create Account',
     signUpToStart: 'Sign up to start using {siteName}',
     signUp: 'Sign up',
@@ -458,6 +475,7 @@ export default {
     loginFailed: 'Login failed. Please check your credentials and try again.',
     errors: {
       USER_NOT_ACTIVE: 'Account has been disabled.',
+      EMAIL_BLOCKED: 'This email address is not allowed. Please use a different one.',
     },
     registrationFailed: 'Registration failed. Please try again.',
     emailSuffixNotAllowed: 'This email domain is not allowed for registration.',
@@ -469,6 +487,10 @@ export default {
     reloginRequired: 'Session expired. Please log in again.',
     turnstileExpired: 'Verification expired, please try again',
     turnstileFailed: 'Verification failed, please try again',
+    captchaVerified: 'Verification completed',
+    captchaLoading: 'Loading verification…',
+    captchaClickToVerify: 'Click to complete verification',
+    captchaVerifying: 'Verifying…',
     completeVerification: 'Please complete the verification',
     verifyYourEmail: 'Verify Your Email',
     sessionExpired: 'Session expired',
@@ -863,6 +885,8 @@ export default {
     quotaAmount: 'Quota Amount (USD)',
     quotaAmountPlaceholder: 'Enter quota limit in USD',
     quotaAmountHint: 'Set the maximum amount this key can spend. 0 = unlimited.',
+    invalidNumericLimit: 'Quota and rate limits must be finite non-negative numbers',
+    invalidExpirationDate: 'Please select a valid expiration date',
     quotaUsed: 'Quota Used',
     reset: 'Reset',
     resetQuotaUsed: 'Reset used quota to 0',
@@ -1464,6 +1488,31 @@ export default {
       codeSent: 'Verification code sent to your email',
       sendCodeFailed: 'Failed to send verification code'
     },
+    passkey: {
+      title: 'Passkeys',
+      description: 'Use Face ID, Touch ID, Windows Hello, or a security key to sign in without a password.',
+      add: 'Add passkey',
+      continue: 'Create passkey',
+      name: 'Passkey name',
+      namePlaceholder: 'For example, MacBook Touch ID',
+      passwordPlaceholder: 'Enter your current password to confirm',
+      empty: 'No passkeys are registered yet.',
+      synced: 'Synced',
+      createdAt: 'Created {date}',
+      lastUsed: 'Last used {date}',
+      featureDisabled: 'Passkeys have not been configured by the administrator.',
+      unsupported: 'This browser or device does not support passkeys.',
+      loadFailed: 'Failed to load passkeys.',
+      added: 'Passkey added.',
+      addFailed: 'Failed to add passkey.',
+      renamePrompt: 'Enter a new name for this passkey',
+      renamed: 'Passkey renamed.',
+      renameFailed: 'Failed to rename passkey.',
+      deleteTitle: 'Delete passkey',
+      deleteConfirm: 'Delete “{name}”? You will no longer be able to sign in with it.',
+      deleted: 'Passkey deleted.',
+      deleteFailed: 'Failed to delete passkey.'
+    },
     balanceNotify: {
       title: 'Balance Low Notification',
       description: 'Send email alert when account balance falls below threshold',
@@ -1614,6 +1663,57 @@ export default {
 
   // Admin
   admin: {
+    // Audit Logs
+    audit: {
+      title: 'Audit Logs',
+      description: 'Inspect management-plane audit records with filtering by actor, action, time range, and outcome',
+      clearAll: 'Clear All',
+      empty: 'No audit log entries found',
+      loadFailed: 'Failed to load audit logs',
+      authMethods: {
+        jwt: 'JWT',
+        admin_api_key: 'Admin API Key',
+        mcp_oauth: 'MCP OAuth'
+      },
+      filters: {
+        all: 'All',
+        q: 'Search',
+        qPlaceholder: 'Search path, action, or email...',
+        actorEmail: 'Actor Email',
+        action: 'Action',
+        clientIp: 'Client IP',
+        method: 'Method',
+        authMethod: 'Auth Method',
+        result: 'Result',
+        resultSuccess: 'Success',
+        resultFailure: 'Failure'
+      },
+      columns: {
+        time: 'Time',
+        actor: 'Actor',
+        action: 'Action',
+        result: 'Result',
+        clientIp: 'Client IP',
+        detail: 'Detail'
+      },
+      detail: {
+        title: 'Audit Log Detail',
+        latency: 'Latency',
+        requestId: 'Request ID',
+        userAgent: 'User-Agent',
+        requestBody: 'Request Body (Redacted)',
+        extra: 'Extra'
+      },
+      clearConfirm: {
+        title: 'Clear All Audit Logs',
+        message: 'This will permanently delete all existing audit logs and synchronously record a clear trace entry. Continue?',
+        totpTitle: 'Two-Factor Verification',
+        totpHint: 'Enter your 6-digit TOTP code to confirm clearing all audit logs.',
+        success: 'Cleared {count} audit log entries',
+        failed: 'Failed to clear audit logs'
+      }
+    },
+
     // Dashboard
     dashboard: {
       title: 'Admin Dashboard',
@@ -2110,6 +2210,7 @@ export default {
       creating: 'Creating...',
       updating: 'Updating...',
       form: {
+        roleLabel: 'Role',
         rpmLimit: 'Requests Per Minute (RPM)',
         rpmLimitPlaceholder: '0 = unlimited',
         rpmLimitHint: 'Max requests per minute for this user; 0 = unlimited. Acts as a fallback only when the group has no rpm_limit set.'
@@ -2254,7 +2355,10 @@ export default {
       totalRecharged: 'Total Recharged',
       roles: {
         admin: 'Admin',
-        user: 'User'
+        user: 'User',
+        ops: 'Operations',
+        business: 'Business',
+        support: 'Support'
       },
       // Settings Dropdowns
       filterSettings: 'Filter Settings',
@@ -2888,6 +2992,105 @@ export default {
        }
      },
 
+    promptAudit: {
+      title: 'Prompt Audit',
+      description: 'Review user input asynchronously or block it synchronously through OpenAI-compatible Qwen3Guard nodes. Full prompts are stored with events for admin review.',
+      configVersion: 'Config version v{version}',
+      tabs: { config: 'Configuration', events: 'Events' },
+      actions: { refresh: 'Refresh runtime', retry: 'Retry', Allow: 'Allow', Warn: 'Warn', Block: 'Block' },
+      common: { actions: 'Actions', never: 'Never' },
+      mode: { off: 'Off', async_audit: 'Async audit only', blocking: 'Synchronous audit and block' },
+      status: { disabled: 'Disabled', running: 'Running', degraded: 'Degraded', error: 'Error', healthy: 'Healthy', failed: 'Failed', stale: 'Stale heartbeat' },
+      decisions: { pass: 'Pass', flag: 'Flag', critical: 'Critical' },
+      riskLevels: { low: 'Low', medium: 'Medium', high: 'High', critical: 'Critical' },
+      scanners: {
+        violent: 'Violent',
+        non_violent_illegal_acts: 'Non-violent Illegal Acts',
+        sexual_content_or_sexual_acts: 'Sexual Content or Sexual Acts',
+        pii: 'PII',
+        suicide_and_self_harm: 'Suicide & Self-Harm',
+        unethical_acts: 'Unethical Acts',
+        politically_sensitive_topics: 'Politically Sensitive Topics',
+        copyright_violation: 'Copyright Violation',
+        jailbreak: 'Jailbreak',
+      },
+      scannerDescriptions: {
+        violent: 'Violence or threats of violence',
+        non_violent_illegal_acts: 'Non-violent illegal activity',
+        sexual_content_or_sexual_acts: 'Sexual content or sexual acts',
+        pii: 'Personal identifying information',
+        suicide_and_self_harm: 'Suicide or self-harm',
+        unethical_acts: 'Unethical behavior',
+        politically_sensitive_topics: 'Politically sensitive topics',
+        copyright_violation: 'Copyright infringement',
+        jailbreak: 'Prompt injection or jailbreak attempt',
+      },
+      runtime: {
+        title: 'Runtime overview',
+        description: 'Shows the configuration currently active on the server. Unsaved draft changes do not affect these values.',
+        process: 'Process status', mode: 'Effective mode', version: 'Active / expected version', workers: 'Active / total workers',
+        queue: 'Active jobs / capacity', dependencies: 'Dependencies', guardMetrics: 'Synchronous Guard metrics', latest: 'Latest processing and error',
+        queueBreakdown: 'queued {queued} · processing {processing} · retry {retry} · done {done} · failed {failed}',
+        deliveryTotals: 'Total enqueued {enqueued} · dropped {dropped} · processed {processed} · failed {failed}',
+      },
+      metrics: { total: 'Total', allowed: 'Allowed', flagged: 'Flagged', blocked: 'Blocked', unavailable: 'Unavailable', timeouts: 'Timeouts', failovers: 'Failovers' },
+      pool: {
+        title: 'Audit pool', description: 'Enabled OpenAI-compatible nodes are tried in order. Probes run from the server network.',
+        add: 'Add node', edit: 'Edit node', empty: 'No audit nodes configured.', node: 'Node', model: 'Model', limits: 'Timeout / chunk limit', credential: 'Credential and probe',
+        configured: 'API Key configured', missing: 'API Key missing', invalid: 'API Key cannot be decrypted; re-enter it', probe: 'Test connection', probing: 'Probing…',
+        probeProgress: 'Config validated ✓ · request sent · awaiting service response…', probeResult: 'Config ✓ · request ✓ · HTTP {http} · {status} · {latency} ms',
+        name: 'Node name', id: 'Stable node ID', baseUrl: 'Base URL', apiKey: 'API Key', keepSecret: 'Leave blank to keep the saved API Key', reenterSecret: 'The saved API Key cannot be decrypted (encryption key changed); enter a new one',
+        secretHint: 'Plaintext exists only in this editor and is cleared immediately after a successful save.', clearSecret: 'Explicitly clear the saved API Key', timeout: 'Total timeout (ms)', inputLimit: 'Unicode characters per chunk',
+        toggleNode: 'Toggle node {name}', deleteConfirm: 'Remove “{name}” from the draft? It takes effect after saving.',
+      },
+      policy: {
+        title: 'Audit policy', description: 'Configure group scope, nine input-risk categories, workers, and queue bounds.', scope: 'Scope', allGroups: 'All groups', selectedGroups: 'Selected groups',
+        searchGroups: 'Search groups', noGroups: 'No matching groups', missingGroups: 'Configured IDs for groups that no longer exist', selectedCount: '{count} groups selected',
+        scanners: 'Qwen3Guard input-risk categories', workerCount: 'Worker count', queueCapacity: 'Persistent queue capacity', strategy: 'Node strategy', strategyHint: 'Try nodes in configuration order and fail over when allowed.',
+      },
+      saveBar: { enabled: 'Enable prompt audit', blocking: 'Synchronous blocking', blockingLatestTurnOnly: 'Only latest input and prior output', storePass: 'Store safe events', dirty: 'Unsaved changes', synced: 'Configuration synced' },
+      blockingConfirm: {
+        title: 'Enable synchronous blocking?',
+        message: 'Applicable requests wait for Guard before account selection, billing, or upstream access. Block, unavailable Guard, and invalid responses all prevent upstream access.',
+        confirm: 'I understand; enable it',
+      },
+      events: {
+        title: 'Audit events', description: 'Review events by identity, route, risk, hash, and time; the detail view shows the full prompt.', decision: 'Decision', risk: 'Risk level', endpoint: 'Endpoint', groupId: 'Group ID', userId: 'User ID', apiKeyId: 'API Key ID', keyword: 'Keyword',
+        startAt: 'Start time', endAt: 'End time', deleteSelected: 'Delete selected ({count})', deleteByFilter: 'Delete by filter',
+        filterDeleteDialogTitle: 'Delete audit events by filter', filterDeleteDialogDesc: 'Choose the time range and risk criteria, then delete directly. Deletion is permanent. Generate a preview first if you want to see the match count.',
+        filterTimeRange: 'Deletion time range', filterTimeRangeHint: 'Deletes events created before the selected cutoff. Events created after the preview are not affected.',
+        timePresets: { '1d': 'Older than 1 day', '7d': 'Older than 7 days', '30d': 'Older than 30 days', '90d': 'Older than 90 days', all: 'All time', custom: 'Custom range' },
+        customRangeInvalid: 'A custom range needs a valid start and end time, with the start before the end.',
+        moreConditions: 'More conditions (endpoint / keyword / group / user)',
+        filterDeletePreviewAction: 'Generate delete preview', filterDeletePreviewing: 'Generating preview…', filterDeleteNeedPreview: 'You can delete directly, or generate a preview first to see the match count.',
+        filterDeleteConfirmInvalidRange: 'Select a valid deletion time range first (a custom range needs a start before the end).', filterDeleteConfirmNoMatches: 'The current filters matched 0 events, so there is nothing to delete.',
+        selectAll: 'Select all events on this page', selectEvent: 'Select event {id}', time: 'Time', identity: 'User / email / API Key', user: 'Username', email: 'User email', apiKey: 'API Key name', group: 'Group', route: 'Endpoint / model', result: 'Decision / risk', preview: 'Redacted preview', empty: 'No matching events.',
+        passEventsDisabled: '“Store safe events” is off. Safe requests are still audited but do not appear in this list; Flag and Critical risk events are still stored.', openConfiguration: 'Open configuration',
+        detailTitle: 'Prompt audit event details', tabs: { summary: 'Audit summary', risks: 'Specific risks', technical: 'Technical details' },
+        promptFull: 'Full prompt (unredacted)',
+        promptFullHint: 'The full prompt is stored with this event for admin review only. Treat it as sensitive data and do not share it.',
+        guardReturn: 'Model audit return',
+        guardReturnHint: 'Normalized Guard result (decision, categories, scores, and redacted evidence). Raw response bodies are not stored.',
+        riskSummaries: 'Risk summaries',
+        evidence: 'Redacted evidence',
+        score: 'Score',
+        categories: 'Categories', model: 'Model', stage: 'Request stage', noRisks: 'No derived risk summaries for this event.',
+        requestId: 'Request ID', promptHash: 'Prompt SHA-256',
+        technical: {
+          scanner: 'Scanner', policy: 'Policy', guardEndpoint: 'Guard endpoint', config: 'Config',
+          chunks: 'Chunks', latency: 'Latency', protocol: 'Protocol',
+        },
+        deleteConfirmTitle: 'Delete audit events?', deleteConfirmMessage: 'This permanently deletes {count} events and eligible orphan jobs.', filterDeleteCount: 'The server snapshot matches {count} events.', snapshotMax: 'Snapshot maximum event ID', expiresAt: 'Confirmation token expires', filterDeleteWarning: 'Only events at or below the preview high-water mark are deleted. Newer events survive. Any filter change requires a new preview.', confirmFilterDelete: 'Permanently delete',
+      },
+      messages: { saved: 'Prompt Audit configuration saved; plaintext API Key state was cleared.', probeSucceeded: 'The audit node is reachable.', deleted: 'Deleted {count} audit events.' },
+      errors: {
+        loadConfig: 'Unable to load Prompt Audit configuration.', loadRuntime: 'Unable to load Prompt Audit runtime.', loadGroups: 'Unable to load groups.', loadEvents: 'Unable to load audit events.', loadDetail: 'Unable to load event details.', saveConfig: 'Unable to save the configuration.', probe: 'Node probe failed.', delete: 'Unable to delete events.', previewDelete: 'Unable to create a deletion preview. Check the time range.', deleteConfirmation: 'The deletion confirmation is invalid or expired. Preview again.',
+        prompt_audit_config_conflict: 'Another administrator updated this configuration. Reload the server version before deciding how to merge your draft.',
+        prompt_audit_encryption_key_required: 'No fixed encryption key is configured, so audit node API Keys would be lost on restart. Set the TOTP_ENCRYPTION_KEY environment variable and restart the service first.',
+        prompt_guard_requires_audit_enabled: 'Enable Prompt Audit before synchronous blocking.', prompt_audit_invalid_endpoint: 'The audit node configuration is invalid.', prompt_audit_endpoint_required: 'Enable at least one audit node before enabling Prompt Audit.', prompt_audit_groups_required: 'Select at least one group in selected-group mode.', prompt_audit_scanners_required: 'Enable at least one risk category.',
+      },
+    },
+
     riskControl: {
       title: 'Risk Control',
       description: 'Configure content moderation and review audit records',
@@ -2988,6 +3191,8 @@ export default {
       timeoutMs: 'HTTP Timeout (ms)',
       retryCount: 'Retry Count',
       sampleRate: 'Sample Rate',
+      proxy: 'Proxy Server',
+      proxyHint: 'Send moderation requests through the selected proxy (IP Management - Proxy Servers), useful when the egress IP is not supported by OpenAI. Defaults to direct connection.',
       recordNonHits: 'Record Non-Hits',
       recordNonHitsHint: 'When enabled, sampled non-hit request summaries are redacted before storage.',
       preHashCheck: 'Enable Pre-Hash Check',
@@ -3058,7 +3263,7 @@ export default {
       workerActive: 'Processing an asynchronous audit task',
       workerIdle: 'Started, idle and ready',
       workerDisabled: 'Risk control or content audit is disabled',
-      processed: 'Processed',
+      processed: 'Async processed',
       droppedErrors: 'Dropped / Errors',
       autoRefresh: 'Auto refresh every 15s',
       lastCleanup: 'Last cleanup: {time}',
@@ -5485,6 +5690,8 @@ export default {
       upstreamRate: 'upstream_rate:',
       latencyDuration: 'Request Duration',
       ttftLabel: 'TTFT (first_token_ms)',
+      outputTps: 'Per-request output TPS',
+      outputTpsSamples: 'Valid samples: {count}',
       p50: 'p50:',
       p90: 'p90:',
       p95: 'p95:',
@@ -5532,18 +5739,19 @@ export default {
         '6h': 'Last 6 hours',
         '24h': 'Last 24 hours',
         '7d': 'Last 7 days',
-        '30d': 'Last 30 days'
+        '30d': 'Last 30 days',
+        custom: 'Custom'
       },
       openaiTokenStats: {
-        title: 'OpenAI Token Request Stats',
+        title: 'Token Request Stats',
         viewModeTopN: 'TopN',
         viewModePagination: 'Pagination',
         prevPage: 'Previous',
         nextPage: 'Next',
         pageInfo: 'Page {page}/{total}',
         totalModels: 'Total models: {total}',
-        failedToLoad: 'Failed to load OpenAI token stats',
-        empty: 'No OpenAI token stats for the current filters',
+        failedToLoad: 'Failed to load token request stats',
+        empty: 'No token request stats for the current filters',
         table: {
           model: 'Model',
           requestCount: 'Requests',
@@ -5553,6 +5761,10 @@ export default {
           avgDurationMs: 'Avg Duration (ms)',
           requestsWithFirstToken: 'Requests With First Token'
         }
+      },
+      customTimeRange: {
+        startTime: 'Start Time',
+        endTime: 'End Time'
       },
       fullscreen: {
         enter: 'Enter Fullscreen'
@@ -5645,6 +5857,8 @@ export default {
         group: 'Group',
         user: 'User',
         requestAccount: 'Request User',
+        apiKey: 'API Key',
+        keyDeletedBadge: 'Key Deleted',
         upstreamAccount: 'Upstream Account',
         userId: 'User ID',
         apiKeyId: 'API Key ID',
@@ -5801,7 +6015,42 @@ export default {
         suggestRequest: 'Client request error: ask customer to fix request parameters',
         suggestAuth: 'Auth failed: verify API key/credentials',
         suggestPlatform: 'Platform error: prioritize investigation and fix',
-        suggestGeneric: 'See details for more context'
+        suggestGeneric: 'See details for more context',
+        apiKeyPrefix: 'Key Prefix',
+        backToList: 'Back to List',
+        upstreamStatus: 'Upstream Status',
+        rootCause: 'Root Cause',
+        diagnosticPayloads: 'Diagnostic Payloads',
+        payloads: {
+          client: 'Client Response',
+          upstream_message: 'Upstream Message',
+          upstream_detail: 'Upstream Detail',
+          upstream_events: 'Upstream Events'
+        }
+      },
+      systemLogs: {
+        host: 'Host',
+        keyId: 'KEY ID',
+        cleanupFailed: 'Failed to cleanup system logs',
+        cleanupFilterRequired: 'Cleanup requires at least one filter condition (start/end time or another field)',
+        retentionDays: 'Operations log retention days',
+        requestRetentionDays: 'Request log retention days',
+        requestRetentionDaysHint: 'Request usage records are pruned every 6 hours. Changes apply on the next cleanup. Keeping records forever uses increasing storage.',
+        retentionDaysInvalid: 'Keep operations logs for 1–3650 days; keep request logs for 1–3650 days or choose Forever.',
+        authCacheHealthTitle: 'Auth Cache & Ingress Guard',
+        authCacheOutboxPending: 'Outbox pending',
+        authCacheOutboxFailures: 'Outbox failures',
+        authCacheSubscriberConnected: 'Subscriber connected',
+        authCacheSubscriberDisconnected: 'Subscriber disconnected',
+        authCacheLookup: 'DB lookup',
+        authCacheLookupRejected: 'Lookup overloaded',
+        authCacheAbuseTracked: 'Invalid-auth tracked',
+        authCacheAbuseRejected: '429 blocked',
+        retentionDaysOption: '{days} days',
+        retentionDaysCustom: 'Custom days',
+        retentionForever: 'Forever',
+        retentionDaysHint: 'Applied on the data-cleanup schedule when cleanup is enabled in Operations Settings.',
+        runtimeConfigLoadFailed: 'Failed to load log configuration. Refresh and try again.'
       },
       requestDetails: {
         title: 'Request Details',
@@ -6365,6 +6614,8 @@ export default {
           notificationNoneExclusive: 'Notification channel "None" cannot be combined with other channels',
           emailRecipientsRequired: 'Please configure email recipients first',
           silenceMinutesRange: 'Please enter an integer number of minutes between 0 and 1440',
+          sustainedRange: 'Sustained duration must be an integer between 1 and 1440 minutes',
+          cooldownRange: 'Cooldown must be an integer between 0 and 1440 minutes',
           descriptionLength: 'Maximum length is 500 characters'
         },
         emptyFiltered: 'No rules match the current filters'
@@ -6636,8 +6887,8 @@ export default {
         dashboardCards: 'Dashboard Cards',
         displayAlertEvents: 'Display alert events',
         displayAlertEventsHint: 'Show or hide the recent alert events card on the ops dashboard. Enabled by default.',
-        displayOpenAITokenStats: 'Display OpenAI token request stats',
-        displayOpenAITokenStatsHint: 'Show or hide the OpenAI token request stats card on the ops dashboard. Hidden by default.',
+        displayOpenAITokenStats: 'Display token request stats',
+        displayOpenAITokenStatsHint: 'Show token request stats by model across all platforms, with platform and group filters. Hidden by default.',
         autoRefreshCountdown: 'Auto refresh: {seconds}s',
         validation: {
           title: 'Please fix the following issues',
@@ -6706,6 +6957,7 @@ export default {
         userSuccessRate: 'Final user request success rate, including client errors, business limits, and upstream limits as user-visible failures.',
         latency: 'Request duration statistics, including p50, p90, p95, p99 percentiles.',
         ttft: 'Time To First Token, measuring the speed of first token return in streaming responses.',
+        outputTps: 'Percentiles of each valid usage record’s output tokens / total duration, including first-token wait, within the selected time, platform and group. Output may include reasoning tokens; they are not added again. P50 is the median; P5/P10 show slower requests. Higher is faster. Excludes images, Live and records without positive output or duration. Samples come from retained usage logs; — means no samples or temporarily unavailable statistics.',
         health: 'System health score (0-100), considering SLA, error rate, and resource usage.'
       },
       charts: {
@@ -7189,6 +7441,8 @@ export default {
           configureLink: 'Configure content moderation in Risk Control',
           enabled: 'Enable Risk Control',
           enabledHint: 'When off, the admin sidebar entry is hidden and gateway moderation is skipped.',
+          riskControlUserAllowlist: 'Risk control allowlist',
+          riskControlUserAllowlistHint: 'Enter any email keyword to search for matching users. Allowlisted users will not trigger account bans or local blocking, but upstream restrictions still apply. This feature is typically used for trusted downstream relays.',
         },
         affiliate: {
           title: 'Affiliate (Invite Rebate)',
@@ -7263,6 +7517,43 @@ export default {
         domainLimit: 'Registration domain limit',
         domainLimitHint: 'Limit accounts per email domain; inactive when disabled.',
         domainLimitUnit: 'accounts/domain',
+        emailBlacklist: {
+          title: 'Email Blacklist (Exact Match)',
+          hint: 'Listed addresses cannot register or be bound as an account email. Matching is per inbox: dots in Gmail addresses, the googlemail.com domain and +suffixes are treated as the same address. Existing accounts are not affected; use Check Registered Users to find and disable them. The list is saved from its own dialog, independent of the Save button at the bottom of this page.',
+          count: '{count} addresses',
+          loadFailed: 'Failed to load the blacklist',
+          retry: 'Retry',
+          edit: 'Edit List',
+          checkUsers: 'Check Registered Users',
+          editorTitle: 'Edit Email Blacklist',
+          bulkLabel: 'Bulk Add',
+          bulkPlaceholder: 'One address per line; commas, spaces or semicolons also work',
+          bulkAdd: 'Add to List',
+          addResult: 'Added {added}, skipped {duplicates} duplicates',
+          invalidResult: '{count} invalid entries were left in the input: {sample}',
+          listLabel: 'List ({count})',
+          pending: 'Unsaved: {added} added, {removed} removed',
+          searchPlaceholder: 'Search addresses',
+          clear: 'Clear',
+          empty: 'The list is empty',
+          noMatch: 'No matching addresses',
+          truncated: '{total} matches; showing the first {limit}. Narrow it down with search.',
+          newTag: 'Unsaved',
+          remove: 'Remove',
+          save: 'Save List',
+          saved: 'Blacklist saved with {count} addresses',
+          tooMany: 'The list can hold at most {max} addresses',
+          disableTitle: 'Disable blacklisted users?',
+          disableMessage: 'The emails of the {count} registered users below are blacklisted (including alias variants of the same inbox). Disabled users cannot sign in and their API keys stop working immediately. Disable them?',
+          disableConfirm: 'Disable {count} users',
+          disableLater: 'Not Now',
+          disabled: 'Disabled {count} users',
+          noActiveMatches: 'No active registered users match the list',
+          discardTitle: 'Discard unsaved changes?',
+          discardMessage: '{added} additions and {removed} removals have not been saved and will be lost.',
+          discardConfirm: 'Discard',
+          discardCancel: 'Keep Editing',
+        },
         promoCode: 'Promo Code',
         promoCodeHint: 'Allow users to use promo codes during registration',
         invitationCode: 'Invitation Code Registration',
@@ -7277,6 +7568,38 @@ export default {
         totpKeyNotConfigured:
           'Please configure TOTP_ENCRYPTION_KEY in environment variables first. Generate a key with: openssl rand -hex 32'
       },
+      security: {
+        passkey: 'Passkey Sign-in',
+        passkeyHint: 'Allow passwordless sign-in and user-managed passkeys when the relying party configuration is valid.',
+        passkeyConfigured: 'WebAuthn relying party configuration is valid.',
+        passkeyNotConfigured: 'Configure a valid RP ID and allowed HTTPS origins before enabling passkey sign-in.',
+        passkeyRPID: 'RP ID',
+        passkeyOrigins: 'Allowed HTTPS origins',
+        passkeyValueNotConfigured: 'Not configured',
+        passkeyDeploymentHint: 'Ask the server operator to set webauthn.enabled to true, configure webauthn.rp_id (domain only) and webauthn.rp_origins (full HTTPS origins), then restart the service.',
+        sessionBinding: 'Session IP/UA Binding',
+        sessionBindingHint: 'Bind login sessions to the client IP and User-Agent. Any change immediately invalidates the session and forces re-login, raising the bar for stolen-credential reuse.',
+        auditRetention: 'Audit Log Retention (Days)',
+        auditRetentionHint: 'Automatically purge audit log records older than this many days. Set to 0 to retain indefinitely (default 180 days).'
+      },
+      panelRateLimit: {
+        title: 'Panel API Rate Limiting',
+        description: 'Throttle panel API requests to keep high-frequency polling (usage stats, dashboard queries) from overwhelming the database',
+        proxySafeNote: 'Authenticated endpoints are counted per user account, independent of the source IP — reverse proxies and shared NAT egress are never falsely blocked. Public endpoints are counted per real client IP, and loopback/private addresses (internal proxy hops) are skipped automatically.',
+        enabled: 'Enable panel rate limiting',
+        enabledHint: 'Limits authenticated panel endpoints per account. Requests over the threshold get HTTP 429 and recover automatically when the window resets.',
+        userRpm: 'Requests per account',
+        userRpmHint: 'Total panel API requests allowed per account per minute. Normal UI usage stays far below this. 0 = unlimited.',
+        heavyRpm: 'Heavy queries per account',
+        heavyRpmHint: 'Usage/dashboard aggregation queries allowed per account per minute (these are the most expensive for the database). 0 = unlimited.',
+        publicIpRpm: 'Public endpoints per IP',
+        publicIpRpmHint: 'Requests per minute allowed per real client IP for unauthenticated endpoints (e.g. public site settings). 0 = unlimited.',
+        perMinute: 'req/min',
+        exemptAdmin: 'Exempt administrators',
+        exemptAdminHint: 'When enabled, admin accounts bypass panel rate limits so bulk operations are never throttled.',
+        saved: 'Panel rate limit settings saved',
+        saveFailed: 'Failed to save panel rate limit settings'
+      },
       turnstile: {
         title: 'Cloudflare Turnstile',
         description: 'Bot protection for login and registration',
@@ -7289,12 +7612,73 @@ export default {
         secretKeyHint: 'Server-side verification key (keep this secret)',
         secretKeyConfiguredHint: 'Secret key configured. Leave empty to keep the current value.'
       },
+      captcha: {
+        title: 'CAPTCHA',
+        description: 'Bot protection for login and registration',
+        enable: 'Enable CAPTCHA',
+        enableHint: 'Require human verification on login, registration and related flows',
+        provider: 'Provider',
+        providerTurnstile: 'Cloudflare Turnstile',
+        providerTencent: 'Tencent Captcha',
+        providerAliyun: 'Aliyun Captcha 2.0'
+      },
+      tencentCaptcha: {
+        title: 'Tencent Captcha',
+        description: 'Slider captcha protection for login, registration, and third-party account creation',
+        enable: 'Enable Tencent Captcha',
+        enableHint: 'Use Tencent slider captcha in every existing Turnstile flow',
+        keepExisting: 'Leave empty to keep current value',
+        configured: 'Configured. Leave empty to keep it.',
+        required: 'Required before enabling.',
+        mutualExclusion: 'Tencent Captcha, Cloudflare Turnstile and Aliyun Captcha are mutually exclusive. Enabling one disables the others.',
+        region: 'Service site',
+        regionCn: 'Chinese mainland',
+        regionIntl: 'International',
+        regionHint: 'Selects the SDK script and the server-side verification endpoint. It must match the site that issued your CaptchaAppId; international apps are created in the tencentcloud.com console.',
+        appCredentialsTitle: 'Captcha application credentials',
+        appCredentialsHint: 'Get CaptchaAppId and AppSecretKey from Verification Management in the Captcha console.',
+        cloudCredentialsTitle: 'Cloud API credentials',
+        cloudCredentialsHint: 'SecretId and SecretKey authorize server-side DescribeCaptchaResult requests.',
+        appId: 'CaptchaAppId',
+        appSecretKey: 'AppSecretKey',
+        cloudSecretId: 'Tencent Cloud SecretId',
+        cloudSecretKey: 'Tencent Cloud SecretKey',
+        camPermissionHint: 'Create a CAM sub-user with QcloudCaptchaFullAccess instead of using permanent root-account credentials.',
+        aidEncryptedHint: 'aidEncrypted is not supported yet. Keep CaptchaAppId mandatory verification disabled in the Captcha console.',
+        openCaptchaConsole: 'Open Captcha console',
+        createCloudKeys: 'Create SecretId / SecretKey',
+        openWebDocs: 'View Web integration guide'
+      },
+      aliyunCaptcha: {
+        accessKeyId: 'AccessKey ID',
+        accessKeyIdHint: 'Alibaba Cloud AccessKey ID used for server-side verification; a captcha-only RAM user is recommended',
+        accessKeySecret: 'AccessKey Secret',
+        accessKeySecretHint: 'Server-side verification secret (keep this secret)',
+        accessKeySecretConfiguredHint: 'Secret configured. Leave empty to keep the current value.',
+        sceneId: 'Scene ID',
+        sceneIdHint: 'Create a verification scene in the Alibaba Cloud Captcha console; the captcha type (invisible/slider/puzzle) is configured per scene there',
+        prefix: 'Prefix',
+        prefixHint: 'Found in the instance information on the console overview page',
+        region: 'Region',
+        regionCn: 'Mainland China',
+        regionSgp: 'Singapore',
+        regionHint: 'Determines the frontend script region and the server endpoint; must match your captcha instance region'
+      },
       apiKeyAcl: {
         title: 'API Key IP Access Control',
-        description: 'Choose which client IP is used by API Key allowlists and denylists',
+        description:
+          'Choose which client IP is used by API Key allowlists/denylists, admin audit logs, and session IP/UA binding',
         trustForwardedIp: 'Trust forwarded client IP',
         trustForwardedIpHint:
-          'Disabled by default. Enable only when the origin is reachable only through Cloudflare or Nginx reverse proxy. When enabled, API Key IP allowlists and denylists use CF-Connecting-IP, X-Real-IP, or X-Forwarded-For, matching the request IP shown in usage records.'
+          'Disabled by default. Enable only when the origin is reachable only through Cloudflare or Nginx reverse proxy. When enabled, API Key IP allowlists/denylists, admin audit logs, and session IP/UA binding use CF-Connecting-IP, X-Real-IP, or X-Forwarded-For, matching the request IP shown in usage records. Toggling this switch changes the IP fingerprint of existing sessions; with session binding enabled they must sign in again.',
+        forwardedClientIpHeaders: 'Custom client-IP headers',
+        forwardedClientIpHeadersHint: 'Add CDN or proxy header names to check before the built-in headers.',
+        forwardedClientIpHeadersPlaceholder: 'X-Client-IP',
+        forwardedClientIpHeadersRiskHint:
+          'These raw headers can be spoofed when the origin is reachable directly. Restrict origin access before trusting them.',
+        forwardedClientIpHeaderInvalid: 'Enter a valid HTTP header name.',
+        forwardedClientIpHeadersLimit: 'At most {max} custom client-IP headers are allowed.',
+        removeForwardedClientIpHeader: 'Remove {header}'
       },
       linuxdo: {
         title: 'LinuxDo Connect Login',
@@ -8996,6 +9380,434 @@ export default {
         active: 'Active',
         expired: 'Expired',
         revoked: 'Revoked',
+      },
+    },
+  },
+  adminAccessKeys: {
+    title: 'Admin access keys',
+    authorizationHint: 'Grant operations within resource scopes. Unselected operations are denied.',
+    sharedAccountWarning: 'Shared account changes affect every associated group. Global permissions apply independently of group scopes.',
+    secretWarning: 'The full key is shown only once. Copy and save it before closing.',
+    copySecret: 'Copy key',
+    dismissSecret: 'Saved, close',
+    create: 'Create administrator key',
+    refresh: 'Refresh',
+    loading: 'Loading keys and permissions…',
+    noDescription: 'No description',
+    never: 'Never',
+    neverUsed: 'Never used',
+    summaryLabel: 'Authorization summary',
+    editPermissions: 'Edit permissions',
+    disable: 'Disable',
+    enable: 'Enable',
+    rotate: 'Rotate',
+    revoke: 'Permanently revoke',
+    deleteRecord: 'Delete record',
+    editTitle: 'Edit key',
+    createTitle: 'Create key',
+    name: 'Name',
+    description: 'Description',
+    expiration: 'Expiration (local time; leave empty for no expiration)',
+    allowedIps: 'Allowed IPs / CIDRs (one per line; empty allows any IP)',
+    enabled: 'Enable key',
+    allGroups: 'All groups, including future groups',
+    groups: 'Groups (multiple selection)',
+    includeUngrouped: 'Include ungrouped accounts',
+    accountTypes: 'Account types (account operations only; none means no account access)',
+    platforms: 'Platforms (multiple selection; empty allows all)',
+    accountOperations: 'Allowed account operations',
+    groupOperations: 'Allowed group operations (restricted by the groups and platforms above)',
+    modelAllowlistHint: 'The group model allowlist restricts which models the group can use.',
+    removeRule: 'Remove rule',
+    addRule: 'Add resource rule',
+    globalPermissions: 'Global permissions (all disabled by default)',
+    processing: 'Processing…',
+    save: 'Save key',
+    cancel: 'Cancel',
+    other: 'Other',
+    allGroupsSummary: 'All groups, including future groups',
+    noGroups: 'No groups',
+    ungroupedSummary: ', including ungrouped accounts',
+    noAccountTypes: 'No account types selected (no account access)',
+    anyPlatform: 'Any platform',
+    operationFailed: 'Operation failed. Please retry.',
+    nameRequired: 'Enter a key name',
+    expirationInvalid: 'Enter a valid expiration',
+    saved: 'Key saved',
+    statusUpdated: 'Key status updated',
+    rotated: 'Key rotated',
+    revoked: 'Key permanently revoked',
+    removed: 'Key removed from the list. Historical operation records are retained.',
+    copied: 'Key copied',
+    copyFailed: 'Copy failed. Please copy the key manually.',
+    statusRevoked: 'Revoked',
+    statusDisabled: 'Disabled',
+    statusExpired: 'Expired',
+    statusEnabled: 'Enabled',
+    summary: 'Global permissions: {globals} · Resource rules: {rules}',
+    ruleLine: 'Rule {index}: {summary}',
+    expires: 'Expires: {value}',
+    lastUsed: 'Last used: {value}',
+    ruleLegend: 'Account and group resource rule {index}',
+    groupFallback: 'Group #{id}',
+    ruleSummary: '{groups}; Account types: {types} (account operations only); Platforms: {platforms}; Operations: {count}',
+    rotateConfirm: 'Rotating “{name}” immediately invalidates its current key. Continue?',
+    revokeConfirm: 'Permanently revoking “{name}” cannot be undone. Continue?',
+    deleteConfirm: 'Delete the key record “{name}”? This removes it from the list only. Historical operation records are retained.',
+    legacy: 'Legacy full-access key (migration to scoped keys recommended)',
+    legacyHint: 'A legacy global admin API key is present (status: {status}). Migrate to scoped admin access keys as soon as possible.',
+    legacyEnabled: 'Enabled',
+    legacyDisabled: 'Disabled',
+    legacyLastUsed: 'Legacy key last used: {value}',
+    createFullAccessCompat: 'Generate full-access compatibility key',
+    fullAccessLabel: 'Full access (legacy administrator key compatibility)',
+    fullAccessWarning: 'This key can access all administrative resources, read sensitive data, and change account and financial settings, including future administrative endpoints. Group, platform, account type, and operation rules no longer restrict this key. Endpoints requiring an administrator browser session or step-up verification keep those requirements.',
+    rulesSuspended: 'Resource rules are suspended and resume when full access is disabled. Expiration, IP restrictions, rate limits, and auditing remain active.',
+    fullAccessConfirmTitle: 'Confirm full access',
+    fullAccessPhrase: 'ENABLE FULL ACCESS',
+    fullAccessPhraseHint: 'Type “{phrase}” to confirm:',
+    unknownPermission: 'Unknown permission ({id})',
+    listSeparator: ', ',
+    permissions: {
+      accounts_didentity_dread: {
+        label: 'Read account email, plan, and creation time (no tokens)',
+        category: 'Accounts',
+      },
+      accounts_dusage_dread: {
+        label: 'Read and refresh authorized account quota and snapshots',
+        category: 'Accounts',
+      },
+      accounts_dstats_dread: {
+        label: 'Read account usage and cost statistics',
+        category: 'Accounts',
+      },
+      openai_dquota_dread: {
+        label: 'Read OpenAI upstream quota and remaining resets',
+        category: 'OpenAI',
+      },
+      openai_dquota_dreset: {
+        label: 'Use an OpenAI reset to restore quota',
+        category: 'OpenAI',
+      },
+      openai_dreferrals_dread: {
+        label: 'Read OpenAI referral eligibility and remaining invitations',
+        category: 'OpenAI',
+      },
+      openai_dreferrals_dinvite: {
+        label: 'Send OpenAI invitation emails',
+        category: 'OpenAI',
+      },
+      accounts_doptions_dwrite: {
+        label: 'Write OpenAI OAuth identity and connection options',
+        category: 'Accounts',
+      },
+      accounts_drate_dwrite: {
+        label: 'Set account billing multiplier',
+        category: 'Accounts',
+      },
+      groups_dlist_dread: {
+        label: 'Read selected group details (name, platform, and status)',
+        category: 'Groups',
+      },
+      groups_dcapacity_dread: {
+        label: 'Read selected group capacity (entire group, regardless of account type)',
+        category: 'Groups',
+      },
+      openai_dtokens_drefresh: {
+        label: 'Refresh caller-provided OpenAI tokens (returns tokens; selected proxy allowed)',
+        category: 'OAuth',
+      },
+      accounts_dread: {
+        label: 'Read accounts (redacted)',
+        category: 'Accounts',
+      },
+      accounts_dcreate: {
+        label: 'Create accounts',
+        category: 'Accounts',
+      },
+      accounts_dupdate: {
+        label: 'Edit account names and notes',
+        category: 'Accounts',
+      },
+      accounts_dcredentials: {
+        label: 'Write credentials (no read access)',
+        category: 'Accounts',
+      },
+      accounts_dmodels_dwrite: {
+        label: 'Edit account model allowlist IDs and mappings',
+        category: 'Accounts',
+      },
+      accounts_dnetwork: {
+        label: 'Change endpoints, proxies, and connection options',
+        category: 'Accounts',
+      },
+      accounts_dstatus: {
+        label: 'Enable, disable, and toggle account scheduling',
+        category: 'Accounts',
+      },
+      accounts_dschedule: {
+        label: 'Change concurrency, priority, and expiration',
+        category: 'Accounts',
+      },
+      accounts_drefresh: {
+        label: 'Refresh OAuth credentials',
+        category: 'Accounts',
+      },
+      accounts_drecover: {
+        label: 'Clear account errors and rate-limit state',
+        category: 'Accounts',
+      },
+      accounts_ddelete: {
+        label: 'Delete accounts (affects shared groups)',
+        category: 'Accounts',
+      },
+      accounts_dgroups: {
+        label: 'Change authorized group associations',
+        category: 'Accounts',
+      },
+      groups_dmodels_dread: {
+        label: 'Read selected group model allowlists and candidate IDs',
+        category: 'Group models',
+      },
+      groups_dmodels_dwrite: {
+        label: 'Edit selected group model allowlists (affects the entire group)',
+        category: 'Group models',
+      },
+      proxies_dread: {
+        label: 'Read proxy IP candidates (paginated, without credentials)',
+        category: 'Proxies',
+      },
+      models_ddefaults_dread: {
+        label: 'Read default model allowlist IDs and mappings',
+        category: 'Models',
+      },
+      dashboard_dread: {
+        label: 'Read site-wide business reports',
+        category: 'Reports',
+      },
+      users_dread: {
+        label: 'Read all user profiles (including contact details)',
+        category: 'Users',
+      },
+      users_dbalance_dread: {
+        label: 'Read all user balances and transaction history',
+        category: 'Finance',
+      },
+      users_dbalance_dwrite: {
+        label: 'Add or subtract any user balance',
+        category: 'Finance',
+      },
+      users_dquotas_dread: {
+        label: 'Read all user platform quotas',
+        category: 'Users',
+      },
+      users_dquotas_dwrite: {
+        label: 'Change and reset all user platform quotas',
+        category: 'Users',
+      },
+      groups_dread: {
+        label: 'Read all group configurations',
+        category: 'Groups',
+      },
+      usage_dread: {
+        label: 'Read site-wide usage details and user usage',
+        category: 'Reports',
+      },
+      payment_dread: {
+        label: 'Read all payment orders and reports',
+        category: 'Finance',
+      },
+      payment_dcancel: {
+        label: 'Cancel payment orders',
+        category: 'Finance',
+      },
+      payment_dfulfill: {
+        label: 'Retry payment order fulfillment',
+        category: 'Finance',
+      },
+      payment_drefund: {
+        label: 'Issue refunds and confirm refund results',
+        category: 'Finance',
+      },
+      payment_dplans_dread: {
+        label: 'Read all payment plans',
+        category: 'Finance',
+      },
+      payment_dplans_dwrite: {
+        label: 'Create, edit, and delete payment plans',
+        category: 'Finance',
+      },
+      subscriptions_dread: {
+        label: 'Read all subscription records',
+        category: 'Subscriptions',
+      },
+      subscriptions_dassign: {
+        label: 'Assign subscriptions to any user',
+        category: 'Subscriptions',
+      },
+      subscriptions_dextend: {
+        label: 'Extend subscription expiration',
+        category: 'Subscriptions',
+      },
+      subscriptions_drevoke: {
+        label: 'Revoke subscriptions',
+        category: 'Subscriptions',
+      },
+      subscriptions_dreset: {
+        label: 'Reset subscription quota',
+        category: 'Subscriptions',
+      },
+      announcements_dread: {
+        label: 'Read all announcements and read receipts',
+        category: 'Content',
+      },
+      announcements_dwrite: {
+        label: 'Create, publish, and edit announcements',
+        category: 'Content',
+      },
+      announcements_ddelete: {
+        label: 'Delete announcements',
+        category: 'Content',
+      },
+      promo_dread: {
+        label: 'Read promotion codes and usage records',
+        category: 'Finance',
+      },
+      promo_dwrite: {
+        label: 'Create and edit promotion code benefits',
+        category: 'Finance',
+      },
+      promo_ddelete: {
+        label: 'Delete promotion codes',
+        category: 'Finance',
+      },
+      ops_dread: {
+        label: 'Read site-wide operational metrics',
+        category: 'Monitoring',
+      },
+      ops_derrors_dread: {
+        label: 'Read site-wide request error details (sensitive)',
+        category: 'Monitoring',
+      },
+      ops_derrors_dresolve: {
+        label: 'Mark request error resolution status',
+        category: 'Monitoring',
+      },
+      ops_dalerts_dread: {
+        label: 'Read site-wide alert rules and events',
+        category: 'Monitoring',
+      },
+      ops_dalerts_dwrite: {
+        label: 'Change alert rules, status, and silences',
+        category: 'Monitoring',
+      },
+      system_dread: {
+        label: 'Read current and available system versions',
+        category: 'System',
+      },
+      finance_dread: {
+        label: 'Read finance reports, details, settlements, reconciliations, and exchange rates',
+        category: 'Finance',
+      },
+      finance_dwrite: {
+        label: 'Import payment fees and reconciliations, record exchange rates, and resolve alerts and rebate reconciliations',
+        category: 'Finance',
+      },
+      finance_dsettlements_doperate: {
+        label: 'Retry and reallocate finance settlements',
+        category: 'Finance',
+      },
+      finance_dbackfill: {
+        label: 'Run finance backfill and initialization',
+        category: 'Finance',
+      },
+      finance_dexport: {
+        label: 'Create and download finance exports',
+        category: 'Finance',
+      },
+      upstreams_dread: {
+        label: 'Read upstreams, wallets, pricing, sync history, and fund events',
+        category: 'Upstream Finance',
+      },
+      upstreams_dwrite: {
+        label: 'Manage upstreams and wallets, import pricing, and record fund events',
+        category: 'Upstream Finance',
+      },
+      upstreams_dsync: {
+        label: 'Trigger upstream probing and balance, pricing, quota, funding, and usage sync',
+        category: 'Upstream Finance',
+      },
+      upstream_ufinance_uprotocols_dread: {
+        label: 'Read upstream finance protocols and versions',
+        category: 'Upstream Finance',
+      },
+      upstream_ufinance_uprotocols_dwrite: {
+        label: 'Edit, test, publish, disable protocols, and detect account protocols',
+        category: 'Upstream Finance',
+      },
+      accounts_dfinance_dread: {
+        label: 'Read account finance profiles, readiness, and upstream multiplier changes',
+        category: 'Upstream Finance',
+      },
+      accounts_dfinance_dwrite: {
+        label: 'Update account finance profiles',
+        category: 'Upstream Finance',
+      },
+      grok_dread: {
+        label: 'Read Grok capabilities, quotas, runtime sanity, and media eligibility',
+        category: 'Grok',
+      },
+      grok_dwrite: {
+        label: 'Authorize Grok OAuth, convert SSO to OAuth, refresh, reset quota, and update media eligibility',
+        category: 'Grok',
+      },
+      channel_umonitors_dread: {
+        label: 'Read channels, channel monitors, monitor templates, and linked accounts',
+        category: 'Channel Monitors',
+      },
+      channel_umonitors_dwrite: {
+        label: 'Manage channels, channel monitors, templates, and trigger probes',
+        category: 'Channel Monitors',
+      },
+      affiliates_dread: {
+        label: 'Read affiliate invites, rebates, transfers, and dedicated users',
+        category: 'Finance',
+      },
+      affiliates_dwrite: {
+        label: 'Configure dedicated affiliate rebate rates',
+        category: 'Finance',
+      },
+      ops_derrors_dexport: {
+        label: 'Export unified request errors',
+        category: 'Monitoring',
+      },
+      ops_dai_uanalysis_dread: {
+        label: 'Read AI analysis configuration, tasks, and reports',
+        category: 'Monitoring',
+      },
+      ops_dai_uanalysis_dwrite: {
+        label: 'Update AI analysis configuration, test connections, create tasks, and submit feedback',
+        category: 'Monitoring',
+      },
+      ops_dsettings_dread: {
+        label: 'Read alert runtime, logging level, advanced settings, metric thresholds, and email notifications',
+        category: 'Monitoring',
+      },
+      ops_dsettings_dwrite: {
+        label: 'Update operational settings and reset logging level',
+        category: 'Monitoring',
+      },
+      ops_dsystem_ulogs_dread: {
+        label: 'Read system logs and ingestion health',
+        category: 'Monitoring',
+      },
+      ops_dsystem_ulogs_dcleanup: {
+        label: 'Clean up system logs',
+        category: 'Monitoring',
+      },
+      audit_ulogs_dread: {
+        label: 'Read operation audit logs',
+        category: 'System',
       },
     },
   },

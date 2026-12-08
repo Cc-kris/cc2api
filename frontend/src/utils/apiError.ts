@@ -46,7 +46,19 @@ export function extractApiErrorMetadata(err: unknown): Record<string, unknown> |
 }
 
 type TranslateFn = (key: string, params?: Record<string, unknown>) => string
-type TranslateWithExistsFn = TranslateFn & { te?: (key: string) => boolean }
+type TranslateWithExistsFn = TranslateFn & { te?: (key: string, locale?: string) => boolean }
+
+/**
+ * Check a message key against the active locale and the English fallback locale.
+ *
+ * vue-i18n v11 `te(key)` only inspects the active locale, while de/fr/ru omit
+ * admin-only keys that `fallbackLocale: 'en'` still renders. Every `te` guard in
+ * this app must therefore use this helper (V08-T52 unified fallback policy).
+ */
+export function hasI18nKey(te: TranslateWithExistsFn['te'], key: string): boolean {
+  if (typeof te !== 'function') return false
+  return te(key) || te(key, 'en')
+}
 
 /**
  * Translate a value via i18n if a matching key exists, otherwise return the original.
@@ -56,7 +68,7 @@ function tryTranslate(t: TranslateFn, key: string, fallback: string): string {
   const translated = t(key)
   if (translated === key) return fallback
   const te = (t as TranslateWithExistsFn).te
-  if (te && !te(key)) return fallback
+  if (!hasI18nKey(te, key)) return fallback
   return translated
 }
 
@@ -106,9 +118,9 @@ export function extractI18nErrorMessage(
     const translated = t(key, metadata)
     // Vue i18n returns the key itself when missing; detect that and fall back.
     if (translated !== key) return translated
-    // If the framework exposes `te`, use it to double-check.
+    // If the framework exposes `te`, use it to double-check (active locale + en fallback).
     const te = (t as TranslateWithExistsFn).te
-    if (te && te(key)) return translated
+    if (hasI18nKey(te, key)) return translated
   }
   return extractApiErrorMessage(err, fallback)
 }

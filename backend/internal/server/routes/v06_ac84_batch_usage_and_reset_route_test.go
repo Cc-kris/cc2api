@@ -61,6 +61,7 @@ func ac84NewUsageRouter(usageSvc *service.AccountUsageService) *gin.Engine {
 	registerAccountRoutes(
 		router.Group("/api/v1/admin"),
 		&handler.Handlers{Admin: &handler.AdminHandlers{Account: accountHandler}},
+		nil,
 	)
 	return router
 }

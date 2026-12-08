@@ -459,4 +459,46 @@ describe('EmailVerifyView', () => {
     expect(apiClientPostMock).not.toHaveBeenCalled()
     expect(pushMock).toHaveBeenCalledWith('/dashboard')
   })
+
+  it('shows localized EMAIL_BLOCKED error message when sending verify code or verifying fails with EMAIL_BLOCKED', async () => {
+    sessionStorage.setItem(
+      'register_data',
+      JSON.stringify({
+        email: 'blocked@gmail.com',
+        password: 'secret-456',
+      })
+    )
+    sendVerifyCodeMock.mockRejectedValueOnce({
+      status: 400,
+      reason: 'EMAIL_BLOCKED',
+      message: 'this email address is not allowed',
+    })
+    registerMock.mockRejectedValueOnce({
+      status: 400,
+      reason: 'EMAIL_BLOCKED',
+      message: 'this email address is not allowed',
+    })
+
+    const wrapper = mount(EmailVerifyView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
+          Icon: true,
+          TurnstileWidget: true,
+          transition: false,
+        },
+      },
+    })
+
+    await flushPromises()
+    expect(showErrorMock).toHaveBeenCalledWith('auth.errors.EMAIL_BLOCKED')
+
+    showErrorMock.mockReset()
+    await wrapper.get('#code').setValue('654321')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).toHaveBeenCalledWith('auth.errors.EMAIL_BLOCKED')
+    expect(pushMock).not.toHaveBeenCalled()
+  })
 })

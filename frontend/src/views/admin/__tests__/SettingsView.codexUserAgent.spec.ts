@@ -16,6 +16,8 @@ const {
   getOverloadCooldownSettings,
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
+  getPanelRateLimitSettings,
+  updatePanelRateLimitSettings,
   getStreamTimeoutSettings,
   getRectifierSettings,
   getBetaPolicySettings,
@@ -40,6 +42,8 @@ const {
   getOverloadCooldownSettings: vi.fn(),
   getRateLimit429CooldownSettings: vi.fn(),
   updateRateLimit429CooldownSettings: vi.fn(),
+  getPanelRateLimitSettings: vi.fn(),
+  updatePanelRateLimitSettings: vi.fn(),
   getStreamTimeoutSettings: vi.fn(),
   getRectifierSettings: vi.fn(),
   getBetaPolicySettings: vi.fn(),
@@ -68,6 +72,8 @@ vi.mock("@/api", () => ({
       getOverloadCooldownSettings,
       getRateLimit429CooldownSettings,
       updateRateLimit429CooldownSettings,
+      getPanelRateLimitSettings,
+      updatePanelRateLimitSettings,
       getStreamTimeoutSettings,
       getRectifierSettings,
       getBetaPolicySettings,
@@ -210,6 +216,9 @@ function mountView(locale: "en" | "zh") {
           ProxySelector: true,
           ImageUpload: true,
           BackupSettings: true,
+          AdminAccessKeysSettings: true,
+          RegistrationEmailBlacklistEditor: true,
+          TotpStepUpDialog: true,
         },
       },
     }),
@@ -229,6 +238,8 @@ beforeEach(() => {
   getOverloadCooldownSettings.mockReset();
   getRateLimit429CooldownSettings.mockReset();
   updateRateLimit429CooldownSettings.mockReset();
+  getPanelRateLimitSettings.mockReset();
+  updatePanelRateLimitSettings.mockReset();
   getStreamTimeoutSettings.mockReset();
   getRectifierSettings.mockReset();
   getBetaPolicySettings.mockReset();
@@ -253,6 +264,8 @@ beforeEach(() => {
   getOverloadCooldownSettings.mockResolvedValue({});
   getRateLimit429CooldownSettings.mockResolvedValue({});
   updateRateLimit429CooldownSettings.mockResolvedValue({});
+  getPanelRateLimitSettings.mockResolvedValue({});
+  updatePanelRateLimitSettings.mockResolvedValue({});
   getStreamTimeoutSettings.mockResolvedValue({});
   getRectifierSettings.mockResolvedValue({});
   getBetaPolicySettings.mockResolvedValue({});

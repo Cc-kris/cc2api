@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -56,6 +55,8 @@ const (
 	opsCodeUserNotFound          = "USER_NOT_FOUND"
 	opsCodeAPIKeyQuotaExhausted  = "API_KEY_QUOTA_EXHAUSTED"
 	opsCodeAPIKeyQueryDeprecated = "api_key_in_query_deprecated"
+	opsCodeGroupDeleted          = "GROUP_DELETED"
+	opsCodeGroupDisabled         = "GROUP_DISABLED"
 )
 
 const (
@@ -191,10 +192,19 @@ func flushOpsErrorLogBatch(batch []opsErrorLogJob) {
 	opsErrorLogProcessed.Add(processed)
 }
 
+const (
+	opsErrorLogMaxUserAgentBytes = 512
+)
+
+func normalizeOpsPersistentUserAgent(value string) string {
+	return truncateString(strings.TrimSpace(strings.ToValidUTF8(value, "")), opsErrorLogMaxUserAgentBytes)
+}
+
 func enqueueOpsErrorLog(ops *service.OpsService, entry *service.OpsInsertErrorLogInput) {
 	if ops == nil || entry == nil {
 		return
 	}
+	entry.UserAgent = normalizeOpsPersistentUserAgent(entry.UserAgent)
 	select {
 	case <-opsErrorLogShutdownCh:
 		return
@@ -519,6 +529,9 @@ func (w *opsCaptureWriter) begin() (gin.ResponseWriter, *opsCaptureWriterState) 
 }
 
 func (w *opsCaptureWriter) capturedBytes() []byte {
+	if w == nil || w.state == nil {
+		return nil
+	}
 	s := w.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -725,7 +738,7 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 		return
 	}
 
-	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	apiKey := getOpsAPIKey(c)
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 
 	model, _ := c.Get(opsModelKey)
@@ -898,22 +911,10 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, status int
 	}
 	applyOpsLatencyFieldsFromContext(c, entry)
 
-	if apiKey != nil {
-		entry.APIKeyID = &apiKey.ID
-		if apiKey.User != nil {
-			entry.UserID = &apiKey.User.ID
-		}
-		if apiKey.GroupID != nil {
-			entry.GroupID = apiKey.GroupID
-		}
-		// Prefer group platform if present (more stable than inferring from path).
-		if apiKey.Group != nil && apiKey.Group.Platform != "" {
-			entry.Platform = apiKey.Group.Platform
-		}
-	}
+	applyOpsAPIKeyAttribution(entry, apiKey)
 
 	var clientIP string
-	if ip := strings.TrimSpace(ip.GetClientIP(c)); ip != "" {
+	if ip := strings.TrimSpace(middleware2.SecurityClientIP(c)); ip != "" {
 		clientIP = ip
 		entry.ClientIP = &clientIP
 	}
@@ -943,7 +944,7 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 		return
 	}
 
-	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	apiKey := getOpsAPIKey(c)
 
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 
@@ -972,6 +973,14 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 		requestID = c.Writer.Header().Get("x-request-id")
 	}
 
+	// Google 格式错误体没有 type 字段：按网关回写时登记的错误类型补齐。
+	if errType, code := service.OpsLocalErrorType(c); errType != "" &&
+		(parsed.ErrorType == "" || parsed.ErrorType == "api_error") {
+		parsed.ErrorType = errType
+		if code != "" {
+			parsed.Code = code
+		}
+	}
 	normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
 
 	phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, normalizedType, parsed.Message, parsed.Code, status)
@@ -1093,24 +1102,13 @@ func logOpsResponseError(c *gin.Context, ops *service.OpsService, status int, bo
 				}
 			}
 		}
+		suppressOpsUpstreamAttributionForLocalModelConfiguration(c, entry)
 	}
 
-	if apiKey != nil {
-		entry.APIKeyID = &apiKey.ID
-		if apiKey.User != nil {
-			entry.UserID = &apiKey.User.ID
-		}
-		if apiKey.GroupID != nil {
-			entry.GroupID = apiKey.GroupID
-		}
-		// Prefer group platform if present (more stable than inferring from path).
-		if apiKey.Group != nil && apiKey.Group.Platform != "" {
-			entry.Platform = apiKey.Group.Platform
-		}
-	}
+	applyOpsAPIKeyAttribution(entry, apiKey)
 
 	var clientIP string
-	if ip := strings.TrimSpace(ip.GetClientIP(c)); ip != "" {
+	if ip := strings.TrimSpace(middleware2.SecurityClientIP(c)); ip != "" {
 		clientIP = ip
 		entry.ClientIP = &clientIP
 	}
@@ -1140,6 +1138,13 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	if streamErr.SkipMonitoring {
 		return
 	}
+	if _, isWebSocketTurn := c.Get(service.OpsStreamTurnKey); !isWebSocketTurn && !streamErr.RequestScoped {
+		if v, ok := c.Get(service.OpsSkipPassthroughKey); ok {
+			if skip, _ := v.(bool); skip {
+				return
+			}
+		}
+	}
 	if shouldSkipOpsErrorLog(c.Request.Context(), ops, streamErr.Message, streamErr.Message, c.Request.URL.Path) {
 		return
 	}
@@ -1168,7 +1173,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 			errorBody = string(payload)
 		}
 	}
-	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	apiKey := getOpsAPIKey(c)
 	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
 	modelName := c.GetString(opsModelKey)
 	var accountID *int64
@@ -1227,17 +1232,8 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		entry.UpstreamErrors = streamErr.UpstreamErrors
 		fillOpsAccountFromUpstreamEvents(entry, streamErr.UpstreamErrors)
 	}
-	if apiKey != nil {
-		entry.APIKeyID = &apiKey.ID
-		if apiKey.User != nil {
-			entry.UserID = &apiKey.User.ID
-		}
-		entry.GroupID = apiKey.GroupID
-		if apiKey.Group != nil && apiKey.Group.Platform != "" {
-			entry.Platform = apiKey.Group.Platform
-		}
-	}
-	if clientIP := strings.TrimSpace(ip.GetClientIP(c)); clientIP != "" {
+	applyOpsAPIKeyAttribution(entry, apiKey)
+	if clientIP := strings.TrimSpace(middleware2.SecurityClientIP(c)); clientIP != "" {
 		entry.ClientIP = &clientIP
 	}
 	enqueueOpsErrorLog(ops, entry)
@@ -1345,6 +1341,8 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 		var code string
 		if v, ok := errObj["code"]; ok {
 			switch n := v.(type) {
+			case string:
+				code = strings.TrimSpace(n)
 			case float64:
 				code = strconvItoa(int(n))
 			case int:
@@ -1362,6 +1360,55 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 	}
 
 	return parsedOpsError{Message: truncateString(string(body), 1024)}
+}
+
+const maxOpsAPIKeyPrefixLen = 8
+
+// keyPrefix 返回脱敏前缀（最多前 n 个字符）；空或不足 n 则原样返回。
+func keyPrefix(key string, n int) string {
+	key = strings.TrimSpace(key)
+	if key == "" || n <= 0 {
+		return ""
+	}
+	runes := []rune(key)
+	if len(runes) <= n {
+		return key
+	}
+	return string(runes[:n])
+}
+
+// getOpsAPIKey 返回用于 Ops 错误日志的 API Key：优先取已鉴权写入的正式 key；
+// 鉴权早退（分组停用/删除、Key 停用/过期/额度、用户停用、IP 限制等）时，
+// 正式 key 尚未写入，回退到 middleware 写入的 ops fallback key
+// （含 User/Group/Platform），从而让日志能展示用户/分组/平台。
+func getOpsAPIKey(c *gin.Context) *service.APIKey {
+	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil {
+		return apiKey
+	}
+	if apiKey, ok := middleware2.GetOpsFallbackAPIKey(c); ok && apiKey != nil {
+		return apiKey
+	}
+	return nil
+}
+
+// applyOpsAPIKeyAttribution attaches API key ID, redacted prefix (at most 8 chars),
+// and user/group/platform ownership to an ops error log entry.
+func applyOpsAPIKeyAttribution(entry *service.OpsInsertErrorLogInput, apiKey *service.APIKey) {
+	if entry == nil || apiKey == nil {
+		return
+	}
+	entry.APIKeyID = &apiKey.ID
+	entry.APIKeyPrefix = keyPrefix(apiKey.Key, maxOpsAPIKeyPrefixLen)
+	if apiKey.User != nil {
+		entry.UserID = &apiKey.User.ID
+	}
+	if apiKey.GroupID != nil {
+		entry.GroupID = apiKey.GroupID
+	}
+	// Prefer group platform if present (more stable than inferring from path).
+	if apiKey.Group != nil && apiKey.Group.Platform != "" {
+		entry.Platform = apiKey.Group.Platform
+	}
 }
 
 func resolveOpsPlatform(apiKey *service.APIKey, fallback string) string {
@@ -1473,24 +1520,46 @@ func classifyOpsSeverity(errType string, status int) string {
 	return "P3"
 }
 
+func suppressOpsUpstreamAttributionForLocalModelConfiguration(c *gin.Context, entry *service.OpsInsertErrorLogInput) {
+	if entry == nil || !service.HasOpsClientBusinessLimited(c) || service.OpsClientBusinessLimitedReason(c) != service.OpsClientBusinessLimitedReasonLocalModelConfiguration {
+		return
+	}
+	entry.AccountID = nil
+	entry.UpstreamEndpoint = ""
+	entry.UpstreamModel = ""
+	entry.UpstreamStatusCode = nil
+	entry.UpstreamErrorMessage = nil
+	entry.UpstreamErrorDetail = nil
+	entry.UpstreamErrors = nil
+}
+
 func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status int) (phase string, isBusinessLimited bool, errorOwner string, errorSource string) {
 	phase = classifyOpsPhase(errType, message, code)
+	if service.IsOpsRequestScopedError(c) {
+		// 失败由请求内容决定：只按错误类型分类，上游错误上下文不参与归因。
+		isBusinessLimited = classifyOpsIsBusinessLimited(errType, phase, code, status, message)
+		return phase, isBusinessLimited, classifyOpsErrorOwner(phase, message), classifyOpsErrorSource(phase, message)
+	}
 	routingCapacityLimited := isOpsRoutingCapacityLimited(c)
 	clientBusinessLimited := service.HasOpsClientBusinessLimited(c)
+	localModelConfiguration := clientBusinessLimited && service.OpsClientBusinessLimitedReason(c) == service.OpsClientBusinessLimitedReasonLocalModelConfiguration
 	upstreamError := hasOpsUpstreamErrorContext(c)
-	if upstreamError && !routingCapacityLimited {
+	if localModelConfiguration {
+		phase = "routing"
+	} else if upstreamError && !routingCapacityLimited {
 		phase = "upstream"
 	}
-	if clientBusinessLimited && !upstreamError && !routingCapacityLimited {
+	if clientBusinessLimited && !upstreamError && !routingCapacityLimited && !localModelConfiguration {
 		phase = "auth"
 	}
 	if routingCapacityLimited {
 		phase = "routing"
 	}
 	msg := strings.ToLower(message)
-	localClientAuthError := !upstreamError && phase == "auth" && isOpsClientAuthError(code, msg)
-	localBusinessLimited := !upstreamError && classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
-	isBusinessLimited = routingCapacityLimited || (clientBusinessLimited && !upstreamError) || localBusinessLimited
+	effectiveUpstreamError := upstreamError && !localModelConfiguration
+	localClientAuthError := !effectiveUpstreamError && phase == "auth" && isOpsClientAuthError(code, msg)
+	localBusinessLimited := !effectiveUpstreamError && classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
+	isBusinessLimited = localModelConfiguration || routingCapacityLimited || (clientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
 	errorOwner = classifyOpsErrorOwner(phase, message)
 	errorSource = classifyOpsErrorSource(phase, message)
 	return phase, isBusinessLimited, errorOwner, errorSource
@@ -1522,14 +1591,19 @@ func isOpsClientAuthError(code string, msg string) bool {
 		opsCodeAPIKeyExpired,
 		opsCodeAPIKeyDisabled,
 		opsCodeUserNotFound,
-		opsCodeUserInactive:
+		opsCodeUserInactive,
+		opsCodeGroupDeleted,
+		opsCodeGroupDisabled:
 		return true
 	}
 	return strings.Contains(msg, "invalid api key") ||
 		strings.Contains(msg, "api key is required") ||
 		strings.Contains(msg, "api key is disabled") ||
 		strings.Contains(msg, "user associated with api key not found") ||
-		strings.Contains(msg, "user account is not active")
+		strings.Contains(msg, "user account is not active") ||
+		strings.Contains(msg, "api key 所属分组已删除") ||
+		strings.Contains(msg, "api key 所属分组已停用") ||
+		strings.Contains(msg, "api key is not assigned to any group")
 }
 
 func isOpsLocalBusinessLimitError(code string, msg string) bool {
@@ -1545,6 +1619,7 @@ func isOpsLocalBusinessLimitError(code string, msg string) bool {
 	return strings.Contains(msg, "api key in query parameter is deprecated") ||
 		strings.Contains(msg, "query parameter api_key is deprecated") ||
 		strings.Contains(msg, "no active subscription found for this group") ||
+		strings.Contains(msg, "subscription is invalid or expired") ||
 		strings.Contains(msg, opsErrInsufficientBalance) ||
 		strings.Contains(msg, "insufficient account balance") ||
 		strings.Contains(msg, "api key group platform is not gemini") ||
@@ -1555,7 +1630,22 @@ func isOpsLocalBusinessLimitError(code string, msg string) bool {
 		strings.Contains(msg, "daily usage limit exceeded") ||
 		strings.Contains(msg, "weekly usage limit exceeded") ||
 		strings.Contains(msg, "monthly usage limit exceeded") ||
-		strings.Contains(msg, "requests-per-minute limit exceeded")
+		strings.Contains(msg, "usage quota exhausted for this platform") ||
+		strings.Contains(msg, "requests-per-minute limit exceeded") ||
+		strings.Contains(msg, "too many pending requests") ||
+		strings.Contains(msg, "concurrency limit exceeded") ||
+		strings.Contains(msg, "image generation concurrency limit exceeded") ||
+		strings.Contains(msg, "this group is restricted to claude code clients") ||
+		strings.Contains(msg, "this group does not allow /v1/messages dispatch") ||
+		strings.Contains(msg, "image generation is not enabled for this group") ||
+		strings.Contains(msg, "token counting is not supported for this platform") ||
+		strings.Contains(msg, "images api is not supported for this platform") ||
+		(strings.Contains(msg, "model ") && strings.Contains(msg, " not in whitelist")) ||
+		(strings.Contains(msg, "beta feature ") && strings.Contains(msg, " is not allowed")) ||
+		(strings.Contains(msg, "openai service_tier=") && strings.Contains(msg, " is not allowed for model")) ||
+		strings.Contains(msg, "this account only allows codex official clients") ||
+		strings.Contains(msg, "openai wsv1 is temporarily unsupported") ||
+		strings.Contains(msg, "openai codex passthrough requires a non-empty instructions field")
 }
 
 func hasOpsUpstreamErrorContext(c *gin.Context) bool {

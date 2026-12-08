@@ -64,7 +64,7 @@ func TestAdminGrokCatalogRoutesRequireAdminAndPersistOnlyExplicitSync(t *testing
 	accountHandler := adminhandler.NewAccountHandler(admins, nil, nil, nil, nil, nil, nil, catalog, nil, nil, nil, upstream, nil, nil, nil, nil, nil)
 	router := gin.New()
 	RegisterAdminRoutes(router.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{Account: accountHandler}},
-		middleware.NewAdminAuthMiddleware(auth, service.NewUserService(userRepo, nil, nil, nil), nil))
+		middleware.NewAdminAuthMiddleware(auth, service.NewUserService(userRepo, nil, nil, nil), nil, nil), nil, nil, nil)
 	request := func(method, target, token string, status int, data any) {
 		t.Helper()
 		req := httptest.NewRequest(method, target, nil).WithContext(t.Context())
@@ -139,7 +139,7 @@ func TestAdminGrokCatalogRoutesRequireAdminAndPersistOnlyExplicitSync(t *testing
 
 func grokCatalogRouteToken(t *testing.T, auth *service.AuthService, user service.User) string {
 	t.Helper()
-	token, err := auth.GenerateToken(&user)
+	token, err := auth.GenerateToken(context.Background(), &user)
 	require.NoError(t, err)
 	return token
 }

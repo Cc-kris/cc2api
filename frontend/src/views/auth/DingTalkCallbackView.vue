@@ -243,6 +243,7 @@ import PendingOAuthCreateAccountForm, {
   type PendingOAuthCreateAccountPayload
 } from '@/components/auth/PendingOAuthCreateAccountForm.vue'
 import { apiClient } from '@/api/client'
+import { hasI18nKey } from '@/utils/apiError'
 import { useAuthStore, useAppStore } from '@/stores'
 import {
   exchangePendingOAuthCompletion,
@@ -683,6 +684,13 @@ async function handleCreateAccount(payload: PendingOAuthCreateAccountPayload) {
       email: payload.email,
       password: payload.password,
       verify_code: payload.verifyCode || undefined,
+      ...(payload.turnstileToken ? { turnstile_token: payload.turnstileToken } : {}),
+      ...(payload.tencentCaptchaTicket
+        ? {
+            tencent_captcha_ticket: payload.tencentCaptchaTicket,
+            tencent_captcha_randstr: payload.tencentCaptchaRandstr
+          }
+        : {}),
       invitation_code: payload.invitationCode || undefined,
       ...oauthAffiliatePayload(loadOAuthAffiliateCode()),
       ...serializeAdoptionDecision(currentAdoptionDecision())
@@ -772,7 +780,7 @@ onMounted(async () => {
 
     if (error) {
       const i18nKey = `auth.dingtalk.error.${error}`
-      errorMessage.value = te(i18nKey) ? t(i18nKey) : (errorDesc || error)
+      errorMessage.value = hasI18nKey(te, i18nKey) ? t(i18nKey) : (errorDesc || error)
       isProcessing.value = false
       return
     }

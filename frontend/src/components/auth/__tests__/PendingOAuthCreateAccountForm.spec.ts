@@ -48,6 +48,30 @@ describe('PendingOAuthCreateAccountForm', () => {
     })
   })
 
+  it('does not restart the code cooldown after switching away during a send', async () => {
+    vi.useFakeTimers()
+    let finish!: (value: { countdown: number }) => void
+    sendPendingOAuthVerifyCode.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(PendingOAuthCreateAccountForm, {
+      props: { providerName: 'OIDC', testIdPrefix: 'oidc', initialEmail: 'user@example.com', isSubmitting: false },
+      global: { stubs: { TurnstileWidget: true } },
+    })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="oidc-create-account-send-code"]').trigger('click')
+      await flushPromises()
+      expect(sendPendingOAuthVerifyCode).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+      finish({ countdown: 60 })
+      await flushPromises()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      wrapper.unmount()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
   it('emits trimmed email, password, and verify code on submit', async () => {
     const wrapper = mount(PendingOAuthCreateAccountForm, {
       props: {
@@ -87,9 +111,42 @@ describe('PendingOAuthCreateAccountForm', () => {
     expect(wrapper.text()).toContain('auth.alreadyHaveAccount')
   })
 
+  it('hides email verification controls when public settings disable email verification', async () => {
+    getPublicSettings.mockResolvedValue({
+      email_verify_enabled: false,
+      turnstile_enabled: false,
+      turnstile_site_key: ''
+    })
+
+    const wrapper = mount(PendingOAuthCreateAccountForm, {
+      props: {
+        testIdPrefix: 'linuxdo',
+        initialEmail: 'prefill@example.com',
+        isSubmitting: false
+      }
+    })
+
+    await flushPromises()
+    await wrapper.get('[data-testid="linuxdo-create-account-password"]').setValue('secret-123')
+    await wrapper.get('form').trigger('submit.prevent')
+
+    expect(wrapper.find('[data-testid="linuxdo-create-account-verify-code"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="linuxdo-create-account-send-code"]').exists()).toBe(false)
+    expect(wrapper.emitted('submit')).toEqual([
+      [
+        {
+          email: 'prefill@example.com',
+          password: 'secret-123',
+          verifyCode: ''
+        }
+      ]
+    ])
+  })
+
   it('shows and emits invitation code when invitation-only signup is enabled', async () => {
     getPublicSettings.mockResolvedValue({
       invitation_code_enabled: true,
+      email_verify_enabled: true,
       turnstile_enabled: false,
       turnstile_site_key: ''
     })
@@ -243,13 +300,14 @@ describe('PendingOAuthCreateAccountForm', () => {
 
     await wrapper.get('[data-testid="linuxdo-create-account-submit"]').trigger('click')
 
-    // CCAI 的 create-account 载荷不含 turnstileToken（后端该端点不校验 Turnstile），只断言已放行提交
+    // 放行提交时携带已验证的 turnstileToken
     expect(wrapper.emitted('submit')).toEqual([
       [
         {
           email: 'user@example.com',
           password: 'secret-123',
           verifyCode: '',
+          turnstileToken: 'turnstile-token',
           invitationCode: undefined
         }
       ]

@@ -184,6 +184,8 @@ func recordOpenAICompactFallbackRetry(c *gin.Context, account *Account, resp *ht
 	// Upstream diagnostics may echo input or credentials. Keep only attempt
 	// metadata, not the body, error message or request fields.
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
 		Platform:           account.Platform,
 		AccountID:          account.ID,
 		AccountName:        account.Name,

@@ -5,12 +5,14 @@ import "time"
 type OpsSystemLog struct {
 	ID              int64          `json:"id"`
 	CreatedAt       time.Time      `json:"created_at"`
+	Host            string         `json:"host"`
 	Level           string         `json:"level"`
 	Component       string         `json:"component"`
 	Message         string         `json:"message"`
 	RequestID       string         `json:"request_id"`
 	ClientRequestID string         `json:"client_request_id"`
 	UserID          *int64         `json:"user_id"`
+	APIKeyID        *int64         `json:"api_key_id"`
 	AccountID       *int64         `json:"account_id"`
 	Platform        string         `json:"platform"`
 	Model           string         `json:"model"`
@@ -97,6 +99,9 @@ type OpsErrorLogDetail struct {
 
 	// vNext metric semantics
 	IsBusinessLimited bool `json:"is_business_limited"`
+
+	// Bound (valid) API key prefix (up to 8 chars), snapshotted at error time.
+	APIKeyPrefix string `json:"api_key_prefix,omitempty"`
 }
 
 type OpsErrorLogFilter struct {

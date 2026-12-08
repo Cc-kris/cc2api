@@ -148,8 +148,9 @@ func classifyNoAccountErrorFromGin(
 	}
 	result := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform)
 	if c != nil && result.ModelNotFound {
-		// 404 表示永久配置问题，不当成容量受限上报（V04）。
+		// 404 表示永久配置问题，不当成容量受限上报（V04），且按本地模型配置问题排除出 SLA。
 		c.Set(opsRoutingCapacityLimitedKey, false)
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	}
 	return result
 }

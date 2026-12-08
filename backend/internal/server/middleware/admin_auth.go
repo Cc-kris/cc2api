@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -18,8 +20,9 @@ func NewAdminAuthMiddleware(
 	authService *service.AuthService,
 	userService *service.UserService,
 	settingService *service.SettingService,
+	auditService *service.AuditLogService,
 ) AdminAuthMiddleware {
-	return AdminAuthMiddleware(adminAuth(authService, userService, settingService))
+	return AdminAuthMiddleware(adminAuth(authService, userService, settingService, auditService))
 }
 
 // adminAuth 管理员认证中间件实现
@@ -30,6 +33,7 @@ func adminAuth(
 	authService *service.AuthService,
 	userService *service.UserService,
 	settingService *service.SettingService,
+	auditService *service.AuditLogService,
 ) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// WebSocket upgrade requests cannot set Authorization headers in browsers.
@@ -38,7 +42,7 @@ func adminAuth(
 		//   Sec-WebSocket-Protocol: sub2api-admin, jwt.<token>
 		if isWebSocketUpgradeRequest(c) {
 			if token := extractJWTFromWebSocketSubprotocol(c); token != "" {
-				if !validateJWTForAdmin(c, token, authService, userService) {
+				if !validateJWTForAdmin(c, token, authService, userService, settingService, auditService) {
 					return
 				}
 				c.Next()
@@ -49,9 +53,26 @@ func adminAuth(
 		// 检查 x-api-key header（Admin API Key 认证）
 		apiKey := c.GetHeader("x-api-key")
 		if apiKey != "" {
+			if strings.HasPrefix(apiKey, "adm_sc_") {
+				authenticateScopedAdminRequest(c, apiKey, settingService, userService, auditService)
+				return
+			}
+			if settingService != nil && !settingService.IsAdminAPIKeyLegacyEnabled(c.Request.Context()) {
+				AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
+				return
+			}
+			if strings.Contains(c.FullPath(), "/settings/admin-api-key") {
+				c.Set("admin_key_denial_reason", "key_management_forbidden")
+				AbortWithError(c, 403, "FORBIDDEN", "仅 JWT 管理员可管理密钥")
+				recordAdminKeyRequest(c, auditService, nil)
+				return
+			}
+
 			if !validateAdminAPIKey(c, apiKey, settingService, userService) {
 				return
 			}
+			SkipAudit(c)
+			defer recordLegacyAdminKeyRequest(c, auditService)
 			c.Next()
 			return
 		}
@@ -66,7 +87,7 @@ func adminAuth(
 					AbortWithError(c, 401, "UNAUTHORIZED", "Authorization required")
 					return
 				}
-				if !validateJWTForAdmin(c, token, authService, userService) {
+				if !validateJWTForAdmin(c, token, authService, userService, settingService, auditService) {
 					return
 				}
 				c.Next()
@@ -124,6 +145,15 @@ func validateAdminAPIKey(
 	settingService *service.SettingService,
 	userService *service.UserService,
 ) bool {
+	if settingService == nil || userService == nil {
+		AbortWithError(c, 500, "INTERNAL_ERROR", "Internal server error")
+		return false
+	}
+	if !settingService.IsAdminAPIKeyLegacyEnabled(c.Request.Context()) {
+		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
+		return false
+	}
+
 	storedKey, err := settingService.GetAdminAPIKey(c.Request.Context())
 	if err != nil {
 		AbortWithError(c, 500, "INTERNAL_ERROR", "Internal server error")
@@ -148,7 +178,8 @@ func validateAdminAPIKey(
 		Concurrency: admin.Concurrency,
 	})
 	c.Set(string(ContextKeyUserRole), admin.Role)
-	c.Set("auth_method", "admin_api_key")
+	c.Set(ContextKeyAuthEmail, admin.Email)
+	c.Set("auth_method", service.AuditAuthMethodAdminAPIKeyLegacy)
 	return true
 }
 
@@ -159,6 +190,8 @@ func validateJWTForAdmin(
 	token string,
 	authService *service.AuthService,
 	userService *service.UserService,
+	settingService *service.SettingService,
+	auditService *service.AuditLogService,
 ) bool {
 	// 验证 JWT token
 	claims, err := authService.ValidateToken(token)
@@ -174,7 +207,11 @@ func validateJWTForAdmin(
 	// 从数据库获取用户
 	user, err := userService.GetByID(c.Request.Context(), claims.UserID)
 	if err != nil {
-		AbortWithError(c, 401, "USER_NOT_FOUND", "User not found")
+		if errors.Is(err, service.ErrUserNotFound) {
+			AbortWithError(c, 401, "USER_NOT_FOUND", "User not found")
+		} else {
+			AbortWithError(c, 500, "INTERNAL_ERROR", "Failed to load user")
+		}
 		return false
 	}
 
@@ -190,6 +227,11 @@ func validateJWTForAdmin(
 		return false
 	}
 
+	// 会话绑定校验：IP/UA 任一变化即撤销会话（功能可在系统设置中开启/关闭）
+	if !enforceSessionBinding(c, authService, settingService, auditService, claims) {
+		return false
+	}
+
 	// 检查后台访问权限。除明确放行的运维接口外，其它后台接口仍只允许管理员。
 	if !user.IsAdmin() && !allowOpsRoleForAdminPath(user.Role, c.Request.Method, c.Request.URL.Path) {
 		AbortWithError(c, 403, "FORBIDDEN", "Admin access required")
@@ -201,9 +243,122 @@ func validateJWTForAdmin(
 		Concurrency: user.Concurrency,
 	})
 	c.Set(string(ContextKeyUserRole), user.Role)
+	c.Set(ContextKeyAuthEmail, user.Email)
+	c.Set(ContextKeySessionID, claims.SessionID)
 	c.Set("auth_method", "jwt")
 
 	return true
+}
+
+// 每次请求查库，未登记的管理动作默认拒绝。
+func authenticateScopedAdminRequest(c *gin.Context, key string, settings *service.SettingService, users *service.UserService, audit *service.AuditLogService) {
+	if settings == nil || users == nil {
+		c.Set("admin_key_denial_reason", "service_unavailable")
+		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
+		recordAdminKeyRequest(c, audit, nil)
+		return
+	}
+	item, err := settings.AuthenticateScopedAdminKey(c.Request.Context(), key, SecurityClientIP(c))
+	defer func() { recordAdminKeyRequest(c, audit, item) }()
+	if err != nil {
+		c.Set("admin_key_denial_reason", scopedAdminKeyDenialReason(item))
+		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
+		return
+	}
+	user, err := users.GetByID(c.Request.Context(), item.CreatedBy)
+	if err != nil || user == nil || !user.IsActive() || !user.IsAdmin() {
+		c.Set("admin_key_denial_reason", "creator_invalid")
+		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
+		return
+	}
+	principal := &adminaccess.Principal{KeyID: item.ID, KeyName: item.Name, CreatorID: item.CreatedBy, Policy: item.Policy}
+	c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), principal))
+	c.Set(string(ContextKeyUser), AuthSubject{UserID: user.ID, Concurrency: user.Concurrency})
+	c.Set(string(ContextKeyUserRole), user.Role)
+	c.Set(ContextKeyAuthEmail, user.Email)
+	c.Set("auth_method", service.AuditAuthMethodAdminAPIKey)
+	SkipAudit(c)
+	if strings.Contains(c.FullPath(), "/settings/admin-api-key") || !adminaccess.RouteAllowed(item.Policy, c.Request.Method, c.FullPath()) {
+		c.Set("admin_key_denial_reason", "permission_denied")
+		AbortWithError(c, 403, "FORBIDDEN", "管理密钥未获此操作权限")
+		return
+	}
+	c.Next()
+}
+
+func scopedAdminKeyDenialReason(item *service.ScopedAdminKey) string {
+	if item == nil {
+		return "invalid_key"
+	}
+	if item.RevokedAt != nil {
+		return "key_revoked"
+	}
+	if !item.Enabled {
+		return "key_disabled"
+	}
+	if item.ExpiresAt != nil && !item.ExpiresAt.After(time.Now()) {
+		return "key_expired"
+	}
+	return "ip_not_allowed"
+}
+
+func recordAdminKeyRequest(c *gin.Context, audit *service.AuditLogService, item *service.ScopedAdminKey) {
+	if audit == nil {
+		return
+	}
+	entry := &service.AuditLog{
+		CreatedAt:  time.Now().UTC(),
+		AuthMethod: service.AuditAuthMethodAdminAPIKey,
+		Action:     "admin.api_key.request",
+		Method:     c.Request.Method,
+		Path:       c.Request.URL.Path,
+		StatusCode: c.Writer.Status(),
+		ClientIP:   SecurityClientIP(c),
+		UserAgent:  c.Request.UserAgent(),
+	}
+	if item != nil {
+		entry.Extra = map[string]any{"admin_key_id": item.ID, "admin_key_name": item.Name, "full_access": item.Policy.FullAccess}
+		uid := item.CreatedBy
+		entry.ActorUserID = &uid
+	}
+	if reason := c.GetString("admin_key_denial_reason"); reason != "" {
+		if entry.Extra == nil {
+			entry.Extra = map[string]any{}
+		}
+		entry.Extra["denial_reason"] = reason
+	}
+	audit.Record(entry)
+}
+
+// recordLegacyAdminKeyRequest 记录旧全局管理员 API Key 的每次调用审计，供兼容期迁移排查与最近使用时间查询。
+func recordLegacyAdminKeyRequest(c *gin.Context, audit *service.AuditLogService) {
+	if audit == nil {
+		return
+	}
+	entry := &service.AuditLog{
+		CreatedAt:        time.Now().UTC(),
+		AuthMethod:       service.AuditAuthMethodAdminAPIKeyLegacy,
+		CredentialMasked: MaskedRequestCredential(c),
+		Action:           "admin.api_key.request",
+		Method:           c.Request.Method,
+		Path:             c.Request.URL.Path,
+		StatusCode:       c.Writer.Status(),
+		ClientIP:         SecurityClientIP(c),
+		UserAgent:        c.Request.UserAgent(),
+		Extra:            map[string]any{"legacy": true},
+	}
+	if subject, ok := GetAuthSubjectFromContext(c); ok && subject.UserID > 0 {
+		uid := subject.UserID
+		entry.ActorUserID = &uid
+	}
+	if role, ok := GetUserRoleFromContext(c); ok {
+		entry.ActorRole = role
+	}
+	entry.ActorEmail = c.GetString(ContextKeyAuthEmail)
+	if reason := c.GetString("admin_key_denial_reason"); reason != "" {
+		entry.Extra["denial_reason"] = reason
+	}
+	audit.Record(entry)
 }
 
 func allowOpsRoleForAdminPath(role, method, path string) bool {

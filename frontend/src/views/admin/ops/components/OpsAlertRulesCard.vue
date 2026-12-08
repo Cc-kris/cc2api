@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -13,6 +14,9 @@ import { formatDateTime } from '../utils/opsFormatters'
 
 const { t } = useI18n()
 const appStore = useAppStore()
+
+// 与 DataTable 一致：< 768px 切换为卡片视图，避免宽表在移动端被截断。
+const isDesktopViewport = useMediaQuery('(min-width: 768px)')
 
 const ALL_ERROR_CATEGORIES = [
   'client',
@@ -115,14 +119,14 @@ const syncingDraft = ref(false)
 function parsePositiveInt(value: unknown): number | null {
   if (value == null || value === '') return null
   if (typeof value === 'boolean') return null
-  const n = typeof value === 'number' ? value : Number.parseInt(String(value), 10)
+  const n = typeof value === 'number' ? value : Number(String(value).trim())
   return Number.isInteger(n) && n > 0 ? n : null
 }
 
 function parseNonNegativeInt(value: unknown): number | null {
   if (value == null || value === '') return null
   if (typeof value === 'boolean') return null
-  const n = typeof value === 'number' ? value : Number.parseInt(String(value), 10)
+  const n = typeof value === 'number' ? value : Number(String(value).trim())
   return Number.isInteger(n) && n >= 0 ? n : null
 }
 
@@ -657,8 +661,14 @@ const editorValidation = computed(() => {
   }
 
   const silenceMinutes = parseNonNegativeInt(rule.silence_minutes)
-  if (silenceMinutes == null || silenceMinutes < 0 || silenceMinutes > 1440) {
+  if (silenceMinutes == null || !Number.isInteger(silenceMinutes) || silenceMinutes < 0 || silenceMinutes > 1440) {
     errors.push(t('admin.ops.alertRules.validation.silenceMinutesRange'))
+  }
+  if (rule.sustained_minutes != null && !(typeof rule.sustained_minutes === 'number' && Number.isInteger(rule.sustained_minutes) && rule.sustained_minutes >= 1 && rule.sustained_minutes <= 1440)) {
+    errors.push(t('admin.ops.alertRules.validation.sustainedRange'))
+  }
+  if (rule.cooldown_minutes != null && !(typeof rule.cooldown_minutes === 'number' && Number.isInteger(rule.cooldown_minutes) && rule.cooldown_minutes >= 0 && rule.cooldown_minutes <= 1440)) {
+    errors.push(t('admin.ops.alertRules.validation.cooldownRange'))
   }
 
   if (String(rule.description || '').trim().length > 500) {
@@ -782,7 +792,37 @@ function cancelDelete() {
 
     <div v-else class="overflow-hidden rounded-xl border border-gray-200 dark:border-dark-700">
       <div class="max-h-[560px] overflow-auto">
-        <table class="min-w-[1560px] divide-y divide-gray-200 dark:divide-dark-700">
+        <div v-if="!isDesktopViewport" class="divide-y divide-gray-100 dark:divide-dark-800">
+          <div v-for="row in displayedRules" :key="row.id" class="space-y-2 p-4">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-xs font-bold text-gray-900 dark:text-white">{{ row.name }}</div>
+                <div v-if="row.description" class="mt-0.5 line-clamp-2 text-[11px] text-gray-500 dark:text-gray-400">
+                  {{ row.description }}
+                </div>
+              </div>
+              <span class="shrink-0 text-xs font-bold text-gray-700 dark:text-gray-200">{{ formatTriggerLevel(row.trigger_level || row.severity) }}</span>
+            </div>
+            <div class="text-xs text-gray-700 dark:text-gray-200">
+              <span>{{ formatMetricType(row) }}</span>
+              <span class="mx-1 text-gray-400">·</span>
+              <span>{{ formatRuleCondition(row) }}</span>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs text-gray-700 dark:text-gray-200">
+                {{ row.enabled ? t('common.enabled') : t('common.disabled') }} · {{ row.silence_minutes ?? row.cooldown_minutes ?? 0 }}m
+              </span>
+              <div class="flex items-center gap-2">
+                <button class="btn btn-sm btn-secondary" @click="openEdit(row)">{{ t('common.edit') }}</button>
+                <button class="btn btn-sm btn-danger" @click="requestDelete(row)">{{ t('common.delete') }}</button>
+              </div>
+            </div>
+            <div v-if="row.updated_at || row.created_at" class="text-[10px] text-gray-400">
+              {{ formatDateTime((row.updated_at || row.created_at) as string) }}
+            </div>
+          </div>
+        </div>
+        <table v-else class="min-w-[1560px] divide-y divide-gray-200 dark:divide-dark-700">
           <thead class="sticky top-0 z-10 bg-gray-50 dark:bg-dark-900">
             <tr>
               <th class="px-4 py-3 text-left text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">

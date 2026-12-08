@@ -394,6 +394,7 @@
     </ConfirmDialog>
     <ErrorPassthroughRulesModal :show="showErrorPassthrough" @close="showErrorPassthrough = false" />
     <TLSFingerprintProfilesModal :show="showTLSFingerprintProfiles" @close="showTLSFingerprintProfiles = false" />
+    <TotpStepUpDialog :controller="accountExportStepUp" />
   </AppLayout>
 </template>
 
@@ -407,6 +408,13 @@ import { adminAPI } from '@/api/admin'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
+import {
+  useStepUp,
+  isStepUpBlocked,
+  isStepUpCancelled,
+  stepUpBlockedMessageKey,
+} from '@/composables/useStepUp'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -1642,17 +1650,20 @@ const openExportDataDialog = () => {
   includeProxyOnExport.value = true
   showExportDataDialog.value = true
 }
+const accountExportStepUp = useStepUp()
 const handleExportData = async () => {
   if (exportingData.value) return
   exportingData.value = true
   try {
-    const dataPayload = await adminAPI.accounts.exportData(
-      selIds.value.length > 0
-        ? { ids: selIds.value, includeProxies: includeProxyOnExport.value }
-        : {
-            includeProxies: includeProxyOnExport.value,
-            filters: buildAccountQueryFilters()
-          }
+    const dataPayload = await accountExportStepUp.run(() =>
+      adminAPI.accounts.exportData(
+        selIds.value.length > 0
+          ? { ids: selIds.value, includeProxies: includeProxyOnExport.value }
+          : {
+              includeProxies: includeProxyOnExport.value,
+              filters: buildAccountQueryFilters()
+            }
+      )
     )
     const timestamp = formatExportTimestamp()
     const filename = `sub2api-account-${timestamp}.json`
@@ -1665,7 +1676,13 @@ const handleExportData = async () => {
     URL.revokeObjectURL(url)
     appStore.showSuccess(t('admin.accounts.dataExported'))
   } catch (error: any) {
-    appStore.showError(error?.message || t('admin.accounts.dataExportFailed'))
+    if (isStepUpCancelled(error)) {
+      // 用户主动取消 step-up 验证，静默返回，不弹错误提示。
+    } else if (isStepUpBlocked(error)) {
+      appStore.showError(t(stepUpBlockedMessageKey(error)))
+    } else {
+      appStore.showError(error?.message || t('admin.accounts.dataExportFailed'))
+    }
   } finally {
     exportingData.value = false
     showExportDataDialog.value = false

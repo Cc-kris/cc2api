@@ -62,6 +62,28 @@ type UpdateAPIKeyRequest struct {
 	ResetRateLimitUsage *bool    `json:"reset_rate_limit_usage"` // 重置限速用量
 }
 
+func validateAPIKeyLimitPointers(vals ...*float64) error {
+	for _, v := range vals {
+		if v != nil {
+			if err := service.ValidateAPIKeyLimit(*v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateAPIKeyCreateRequest(req CreateAPIKeyRequest) error {
+	if err := validateAPIKeyLimitPointers(req.Quota, req.RateLimit5h, req.RateLimit1d, req.RateLimit7d); err != nil {
+		return err
+	}
+	return service.ValidateAPIKeyExpiresInDays(req.ExpiresInDays)
+}
+
+func validateAPIKeyUpdateRequest(req UpdateAPIKeyRequest) error {
+	return validateAPIKeyLimitPointers(req.Quota, req.RateLimit5h, req.RateLimit1d, req.RateLimit7d)
+}
+
 // List handles listing user's API keys with pagination
 // GET /api/v1/api-keys
 func (h *APIKeyHandler) List(c *gin.Context) {
@@ -153,6 +175,10 @@ func (h *APIKeyHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	if err := validateAPIKeyCreateRequest(req); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	svcReq := service.CreateAPIKeyRequest{
 		Name:          req.Name,
@@ -202,6 +228,10 @@ func (h *APIKeyHandler) Update(c *gin.Context) {
 	var req UpdateAPIKeyRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if err := validateAPIKeyUpdateRequest(req); err != nil {
+		response.ErrorFrom(c, err)
 		return
 	}
 

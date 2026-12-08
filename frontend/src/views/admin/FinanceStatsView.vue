@@ -152,12 +152,21 @@
       </section>
 
     </div>
+    <TotpStepUpDialog :controller="financeStepUp" />
   </AppLayout>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { useI18n } from "vue-i18n";
 import AppLayout from "@/components/layout/AppLayout.vue";
+import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
+import {
+  useStepUp,
+  isStepUpBlocked,
+  isStepUpCancelled,
+  stepUpBlockedMessageKey,
+} from "@/composables/useStepUp";
 import AccountFinanceSettings from "@/components/finance/AccountFinanceSettings.vue";
 import FinanceAnalysisTable from "@/components/finance/FinanceAnalysisTable.vue";
 import FinanceFundsPanel from "@/components/finance/FinanceFundsPanel.vue";
@@ -430,27 +439,37 @@ function resetFinanceExport() {
   exportError.value = "";
 }
 
+const { t } = useI18n();
+const financeStepUp = useStepUp();
+
 async function startFinanceExport() {
   if (dateError.value || exporting.value) return;
   resetFinanceExport();
   exporting.value = true;
   try {
-    exportJob.value = await adminAPI.finance.createExport({
-      report: "breakdown",
-      format: "csv",
-      filters: {
-        start_date: startDate.value,
-        end_date: endDate.value,
-        dimension: dimension.value,
-        data_scope: "all",
-        sort_by: "profit",
-        sort_order: "asc",
-      },
-      timezone: timezone.value || "Asia/Shanghai",
-    });
+    exportJob.value = await financeStepUp.run(() =>
+      adminAPI.finance.createExport({
+        report: "breakdown",
+        format: "csv",
+        filters: {
+          start_date: startDate.value,
+          end_date: endDate.value,
+          dimension: dimension.value,
+          data_scope: "all",
+          sort_by: "profit",
+          sort_order: "asc",
+        },
+        timezone: timezone.value || "Asia/Shanghai",
+      }),
+    );
     scheduleFinanceExportPoll();
   } catch (error) {
     exporting.value = false;
+    if (isStepUpCancelled(error)) return;
+    if (isStepUpBlocked(error)) {
+      exportError.value = t(stepUpBlockedMessageKey(error));
+      return;
+    }
     exportError.value = rejectMessage(error, "财务报表导出任务创建失败");
   }
 }
@@ -484,9 +503,10 @@ async function pollFinanceExport() {
 
 async function downloadFinanceExport() {
   if (!exportJob.value?.download_url) return;
+  const downloadURL = exportJob.value.download_url;
   try {
-    const blob = await adminAPI.finance.downloadExport(
-      exportJob.value.download_url,
+    const blob = await financeStepUp.run(() =>
+      adminAPI.finance.downloadExport(downloadURL),
     );
     const objectURL = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -496,6 +516,11 @@ async function downloadFinanceExport() {
     URL.revokeObjectURL(objectURL);
     exportJob.value = { ...exportJob.value, download_url: undefined };
   } catch (error) {
+    if (isStepUpCancelled(error)) return;
+    if (isStepUpBlocked(error)) {
+      exportError.value = t(stepUpBlockedMessageKey(error));
+      return;
+    }
     exportError.value = rejectMessage(
       error,
       "财务报表下载失败，请重新生成下载地址",

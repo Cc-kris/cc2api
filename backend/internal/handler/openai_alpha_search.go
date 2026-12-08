@@ -9,7 +9,6 @@ import (
 	"time"
 
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -63,8 +62,8 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	}
 	setOpsRequestContext(c, model, false)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeSync))
-	if decision := h.checkContentModeration(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIAlphaSearch, model, body); decision != nil && decision.Blocked {
-		h.errorResponse(c, contentModerationStatus(decision), contentModerationErrorCode(decision), decision.Message)
+	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIAlphaSearch, model, body); decision != nil && !decision.AllowNextStage {
+		h.openAISecurityAuditError(c, decision)
 		return
 	}
 	mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, model)
@@ -157,7 +156,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			input := &service.OpenAIRecordUsageInput{
 				Result: result, APIKey: apiKey, User: apiKey.User, Account: account, Subscription: subscription,
 				InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: upstreamEndpoint,
-				UserAgent: c.GetHeader("User-Agent"), IPAddress: ip.GetClientIP(c),
+				UserAgent: c.GetHeader("User-Agent"), IPAddress: middleware.SecurityClientIP(c),
 				SessionID: service.ExtractClientSessionID(c), RequestPayloadHash: service.HashUsageRequestPayload(body),
 				APIKeyService: h.apiKeyService, ChannelUsageFields: mapping.ToUsageFields(model, result.UpstreamModel),
 				AlphaSearchQuote: quote,

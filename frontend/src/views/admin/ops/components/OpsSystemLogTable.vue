@@ -1,11 +1,25 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { opsAPI, type OpsRuntimeLogConfig, type OpsSystemLog, type OpsSystemLogSinkHealth } from '@/api/admin/ops'
+import { useMediaQuery } from '@vueuse/core'
+import { useI18n } from 'vue-i18n'
+import LogRetentionSelect from './LogRetentionSelect.vue'
+import {
+  opsAPI,
+  type OpsAuthCacheInvalidationHealth,
+  type OpsRuntimeLogConfig,
+  type OpsSystemLog,
+  type OpsSystemLogSinkHealth
+} from '@/api/admin/ops'
 import Pagination from '@/components/common/Pagination.vue'
 import Select from '@/components/common/Select.vue'
 import { useAppStore } from '@/stores'
+import { extractApiErrorMessage } from '@/utils/apiError'
 
+const { t } = useI18n()
 const appStore = useAppStore()
+
+// 与 DataTable 一致：< 768px 切换为卡片视图，避免宽表在移动端被截断。
+const isDesktopViewport = useMediaQuery('(min-width: 768px)')
 
 const props = withDefaults(defineProps<{
   platformFilter?: string
@@ -30,7 +44,10 @@ const health = ref<OpsSystemLogSinkHealth>({
   avg_write_delay_ms: 0
 })
 
+const authCacheHealth = ref<OpsAuthCacheInvalidationHealth | null>(null)
+
 const runtimeLoading = ref(false)
+const runtimeConfigLoaded = ref(false)
 const runtimeSaving = ref(false)
 const runtimeConfig = reactive<OpsRuntimeLogConfig>({
   level: 'info',
@@ -39,18 +56,21 @@ const runtimeConfig = reactive<OpsRuntimeLogConfig>({
   sampling_thereafter: 100,
   caller: true,
   stacktrace_level: 'error',
-  retention_days: 30
+  retention_days: 30,
+  request_retention_days: 90
 })
 
 const filters = reactive({
   time_range: '1h' as '5m' | '30m' | '1h' | '6h' | '24h' | '7d' | '30d',
   start_time: '',
   end_time: '',
+  host: '',
   level: '',
   component: '',
   request_id: '',
   client_request_id: '',
   user_id: '',
+  api_key_id: '',
   account_id: '',
   platform: '',
   model: '',
@@ -138,6 +158,7 @@ const formatSystemLogDetail = (row: OpsSystemLog) => {
   if (row.request_id) corrParts.push(`req=${row.request_id}`)
   if (row.client_request_id) corrParts.push(`client_req=${row.client_request_id}`)
   if (row.user_id != null) corrParts.push(`user=${row.user_id}`)
+  if (row.api_key_id != null) corrParts.push(`key=${row.api_key_id}`)
   if (row.account_id != null) corrParts.push(`acc=${row.account_id}`)
   if (row.platform) corrParts.push(`platform=${row.platform}`)
   if (row.model) corrParts.push(`model=${row.model}`)
@@ -171,6 +192,7 @@ const buildQuery = () => {
   }
   if (filters.start_time) query.start_time = toRFC3339(filters.start_time)
   if (filters.end_time) query.end_time = toRFC3339(filters.end_time)
+  if (filters.host.trim()) query.host = filters.host.trim()
   if (filters.level.trim()) query.level = filters.level.trim()
   if (filters.component.trim()) query.component = filters.component.trim()
   if (filters.request_id.trim()) query.request_id = filters.request_id.trim()
@@ -178,6 +200,10 @@ const buildQuery = () => {
   if (filters.user_id.trim()) {
     const v = Number.parseInt(filters.user_id.trim(), 10)
     if (Number.isFinite(v) && v > 0) query.user_id = v
+  }
+  if (filters.api_key_id.trim()) {
+    const v = Number.parseInt(filters.api_key_id.trim(), 10)
+    if (Number.isFinite(v) && v > 0) query.api_key_id = v
   }
   if (filters.account_id.trim()) {
     const v = Number.parseInt(filters.account_id.trim(), 10)
@@ -204,15 +230,27 @@ const fetchLogs = async () => {
 }
 
 const fetchHealth = async () => {
-  try {
-    health.value = await opsAPI.getSystemLogSinkHealth()
-  } catch {
-    // 忽略健康数据读取失败，不影响主流程。
-  }
+  await Promise.all([
+    opsAPI.getSystemLogSinkHealth().then((res) => {
+      health.value = res
+    }).catch(() => {
+      // 忽略健康数据读取失败，不影响主流程。
+    }),
+    typeof opsAPI.getAuthCacheInvalidationHealth === 'function'
+      ? Promise.resolve(opsAPI.getAuthCacheInvalidationHealth()).then((res) => {
+          if (res) {
+            authCacheHealth.value = res
+          }
+        }).catch(() => {
+          // 忽略鉴权缓存健康数据读取失败，不影响主流程。
+        })
+      : Promise.resolve()
+  ])
 }
 
 const loadRuntimeConfig = async () => {
   runtimeLoading.value = true
+  runtimeConfigLoaded.value = false
   try {
     const cfg = await opsAPI.getRuntimeLogConfig()
     runtimeConfig.level = cfg.level
@@ -222,14 +260,29 @@ const loadRuntimeConfig = async () => {
     runtimeConfig.caller = cfg.caller
     runtimeConfig.stacktrace_level = cfg.stacktrace_level
     runtimeConfig.retention_days = cfg.retention_days
+    runtimeConfig.request_retention_days = cfg.request_retention_days ?? 90
+    runtimeConfigLoaded.value = true
   } catch (err: any) {
     console.error('[OpsSystemLogTable] Failed to load runtime log config', err)
+    appStore.showError(t('admin.ops.systemLogs.runtimeConfigLoadFailed'))
   } finally {
     runtimeLoading.value = false
   }
 }
 
 const saveRuntimeConfig = async () => {
+  if (!runtimeConfigLoaded.value || runtimeLoading.value) return
+  if (
+    !Number.isInteger(runtimeConfig.retention_days) ||
+    runtimeConfig.retention_days < 1 ||
+    runtimeConfig.retention_days > 3650 ||
+    !Number.isInteger(runtimeConfig.request_retention_days) ||
+    runtimeConfig.request_retention_days < 0 ||
+    runtimeConfig.request_retention_days > 3650
+  ) {
+    appStore.showError(t('admin.ops.systemLogs.retentionDaysInvalid'))
+    return
+  }
   runtimeSaving.value = true
   try {
     const saved = await opsAPI.updateRuntimeLogConfig({ ...runtimeConfig })
@@ -240,6 +293,7 @@ const saveRuntimeConfig = async () => {
     runtimeConfig.caller = saved.caller
     runtimeConfig.stacktrace_level = saved.stacktrace_level
     runtimeConfig.retention_days = saved.retention_days
+    runtimeConfig.request_retention_days = saved.request_retention_days ?? 90
     appStore.showSuccess('日志运行时配置已生效')
   } catch (err: any) {
     console.error('[OpsSystemLogTable] Failed to save runtime log config', err)
@@ -263,6 +317,7 @@ const resetRuntimeConfig = async () => {
     runtimeConfig.caller = saved.caller
     runtimeConfig.stacktrace_level = saved.stacktrace_level
     runtimeConfig.retention_days = saved.retention_days
+    runtimeConfig.request_retention_days = saved.request_retention_days ?? 90
     appStore.showSuccess('已回滚到启动日志配置')
     await fetchHealth()
   } catch (err: any) {
@@ -280,11 +335,13 @@ const cleanupCurrentFilter = async () => {
     const payload = {
       start_time: toRFC3339(filters.start_time),
       end_time: toRFC3339(filters.end_time),
+      host: filters.host.trim() || undefined,
       level: filters.level.trim() || undefined,
       component: filters.component.trim() || undefined,
       request_id: filters.request_id.trim() || undefined,
       client_request_id: filters.client_request_id.trim() || undefined,
       user_id: filters.user_id.trim() ? Number.parseInt(filters.user_id.trim(), 10) : undefined,
+      api_key_id: filters.api_key_id.trim() ? Number.parseInt(filters.api_key_id.trim(), 10) : undefined,
       account_id: filters.account_id.trim() ? Number.parseInt(filters.account_id.trim(), 10) : undefined,
       platform: filters.platform.trim() || undefined,
       model: filters.model.trim() || undefined,
@@ -296,7 +353,11 @@ const cleanupCurrentFilter = async () => {
     await Promise.all([fetchLogs(), fetchHealth()])
   } catch (err: any) {
     console.error('[OpsSystemLogTable] Failed to cleanup logs', err)
-    appStore.showError(err?.response?.data?.detail || '清理系统日志失败')
+    appStore.showError(
+      extractApiErrorMessage(err, t('admin.ops.systemLogs.cleanupFailed'), {
+        OPS_SYSTEM_LOG_CLEANUP_FILTER_REQUIRED: t('admin.ops.systemLogs.cleanupFilterRequired')
+      })
+    )
   }
 }
 
@@ -304,11 +365,13 @@ const resetFilters = () => {
   filters.time_range = '1h'
   filters.start_time = ''
   filters.end_time = ''
+  filters.host = ''
   filters.level = ''
   filters.component = ''
   filters.request_id = ''
   filters.client_request_id = ''
   filters.user_id = ''
+  filters.api_key_id = ''
   filters.account_id = ''
   filters.platform = props.platformFilter || ''
   filters.model = ''
@@ -371,6 +434,55 @@ onMounted(async () => {
       </div>
     </div>
 
+    <div
+      v-if="authCacheHealth"
+      data-testid="auth-cache-invalidation-health"
+      class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-xs dark:border-dark-700 dark:bg-dark-800/70"
+    >
+      <span class="font-semibold text-gray-700 dark:text-gray-200">{{ t('admin.ops.systemLogs.authCacheHealthTitle') }}</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          class="rounded-md px-2 py-1"
+          :class="authCacheHealth.subscriber.connected
+            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+            : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'"
+        >
+          {{ authCacheHealth.subscriber.connected ? t('admin.ops.systemLogs.authCacheSubscriberConnected') : t('admin.ops.systemLogs.authCacheSubscriberDisconnected') }}
+        </span>
+        <span class="rounded-md bg-gray-100 px-2 py-1 text-gray-700 dark:bg-dark-700 dark:text-gray-200">
+          {{ t('admin.ops.systemLogs.authCacheOutboxPending') }} {{ authCacheHealth.outbox.pending }}
+        </span>
+        <span
+          v-if="authCacheHealth.outbox.failures > 0 || authCacheHealth.outbox.last_error"
+          class="rounded-md bg-red-100 px-2 py-1 text-red-700 dark:bg-red-900/30 dark:text-red-300"
+          :title="authCacheHealth.outbox.last_error || authCacheHealth.outbox.stats_error || ''"
+        >
+          {{ t('admin.ops.systemLogs.authCacheOutboxFailures') }} {{ authCacheHealth.outbox.failures }}
+        </span>
+        <span class="rounded-md bg-gray-100 px-2 py-1 text-gray-700 dark:bg-dark-700 dark:text-gray-200">
+          {{ t('admin.ops.systemLogs.authCacheLookup') }} {{ authCacheHealth.lookup.in_flight }}/{{ authCacheHealth.lookup.capacity }}
+        </span>
+        <span
+          v-if="authCacheHealth.lookup.rejected > 0"
+          class="rounded-md bg-amber-100 px-2 py-1 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+        >
+          {{ t('admin.ops.systemLogs.authCacheLookupRejected') }} {{ authCacheHealth.lookup.rejected }}
+        </span>
+        <span
+          v-if="authCacheHealth.invalid_abuse.enabled"
+          class="rounded-md bg-gray-100 px-2 py-1 text-gray-700 dark:bg-dark-700 dark:text-gray-200"
+        >
+          {{ t('admin.ops.systemLogs.authCacheAbuseTracked') }} {{ authCacheHealth.invalid_abuse.tracked }}/{{ authCacheHealth.invalid_abuse.capacity }}
+        </span>
+        <span
+          v-if="authCacheHealth.invalid_abuse.rejected > 0"
+          class="rounded-md bg-amber-100 px-2 py-1 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+        >
+          {{ t('admin.ops.systemLogs.authCacheAbuseRejected') }} {{ authCacheHealth.invalid_abuse.rejected }}
+        </span>
+      </div>
+    </div>
+
     <div class="mb-4 rounded-xl border border-gray-200 bg-gray-50 p-3 dark:border-dark-700 dark:bg-dark-800/70">
       <div class="mb-2 flex items-center justify-between">
         <div class="text-xs font-semibold text-gray-700 dark:text-gray-200">运行时日志配置（实时生效）</div>
@@ -394,8 +506,14 @@ onMounted(async () => {
           <input v-model.number="runtimeConfig.sampling_thereafter" type="number" min="1" class="input mt-1" />
         </label>
         <label class="text-xs text-gray-600 dark:text-gray-300">
-          保留天数
-          <input v-model.number="runtimeConfig.retention_days" type="number" min="1" max="3650" class="input mt-1" />
+          {{ t('admin.ops.systemLogs.retentionDays') }}
+          <LogRetentionSelect v-model="runtimeConfig.retention_days" :label="t('admin.ops.systemLogs.retentionDays')" class="mt-1" />
+          <span class="mt-1 block text-[11px] text-gray-500 dark:text-gray-400">{{ t('admin.ops.systemLogs.retentionDaysHint') }}</span>
+        </label>
+        <label class="text-xs text-gray-600 dark:text-gray-300">
+          {{ t('admin.ops.systemLogs.requestRetentionDays') }}
+          <LogRetentionSelect v-model="runtimeConfig.request_retention_days" :label="t('admin.ops.systemLogs.requestRetentionDays')" allow-forever class="mt-1" />
+          <span class="mt-1 block text-[11px] text-gray-500 dark:text-gray-400">{{ t('admin.ops.systemLogs.requestRetentionDaysHint') }}</span>
         </label>
         <div class="md:col-span-2 xl:col-span-6">
           <div class="grid gap-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
@@ -410,7 +528,7 @@ onMounted(async () => {
               </label>
             </div>
             <div class="flex flex-wrap items-center gap-2 lg:justify-end">
-              <button type="button" class="btn btn-primary btn-sm" :disabled="runtimeSaving" @click="saveRuntimeConfig">
+              <button type="button" class="btn btn-primary btn-sm" :disabled="runtimeSaving || runtimeLoading || !runtimeConfigLoaded" @click="saveRuntimeConfig">
                 {{ runtimeSaving ? '保存中...' : '保存并生效' }}
               </button>
               <button type="button" class="btn btn-secondary btn-sm" :disabled="runtimeSaving" @click="resetRuntimeConfig">
@@ -445,6 +563,10 @@ onMounted(async () => {
         <input v-model="filters.component" type="text" class="input mt-1" placeholder="如 http.access" />
       </label>
       <label class="text-xs text-gray-600 dark:text-gray-300">
+        {{ t('admin.ops.systemLogs.host') }}
+        <input v-model="filters.host" type="text" class="input mt-1" />
+      </label>
+      <label class="text-xs text-gray-600 dark:text-gray-300">
         request_id
         <input v-model="filters.request_id" type="text" class="input mt-1" />
       </label>
@@ -455,6 +577,10 @@ onMounted(async () => {
       <label class="text-xs text-gray-600 dark:text-gray-300">
         user_id
         <input v-model="filters.user_id" type="text" class="input mt-1" />
+      </label>
+      <label class="text-xs text-gray-600 dark:text-gray-300">
+        {{ t('admin.ops.systemLogs.keyId') }}
+        <input v-model="filters.api_key_id" type="text" class="input mt-1" />
       </label>
       <label class="text-xs text-gray-600 dark:text-gray-300">
         account_id
@@ -484,11 +610,28 @@ onMounted(async () => {
     <div class="overflow-hidden rounded-xl border border-gray-200 dark:border-dark-700">
       <div v-if="loading" class="px-4 py-8 text-center text-sm text-gray-500">加载中...</div>
       <div v-else-if="!hasData" class="px-4 py-8 text-center text-sm text-gray-500">暂无系统日志</div>
+      <div v-else-if="!isDesktopViewport" class="divide-y divide-gray-100 dark:divide-dark-800">
+        <div v-for="row in logs" :key="row.id" class="space-y-1.5 p-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="inline-flex rounded-full px-2 py-0.5 text-xs font-semibold" :class="levelBadgeClass(row.level)">
+              {{ row.level }}
+            </span>
+            <span class="text-xs text-gray-500 dark:text-gray-400">{{ formatTime(row.created_at) }}</span>
+          </div>
+          <div v-if="row.host" class="truncate text-xs text-gray-500 dark:text-gray-400" :title="row.host">
+            {{ row.host }}
+          </div>
+          <div class="whitespace-normal break-all text-xs text-gray-700 dark:text-gray-300">
+            {{ formatSystemLogDetail(row) }}
+          </div>
+        </div>
+      </div>
       <div v-else class="overflow-auto">
         <table class="min-w-[1280px] table-fixed divide-y divide-gray-200 dark:divide-dark-700">
           <thead class="bg-gray-50 dark:bg-dark-900">
             <tr>
               <th class="w-[170px] px-3 py-2 text-left text-[11px] font-semibold text-gray-500">时间</th>
+              <th class="w-[160px] px-3 py-2 text-left text-[11px] font-semibold text-gray-500">{{ t('admin.ops.systemLogs.host') }}</th>
               <th class="w-[80px] px-3 py-2 text-left text-[11px] font-semibold text-gray-500">级别</th>
               <th class="px-3 py-2 text-left text-[11px] font-semibold text-gray-500">日志详细信息</th>
             </tr>
@@ -496,6 +639,9 @@ onMounted(async () => {
           <tbody class="divide-y divide-gray-100 dark:divide-dark-800">
             <tr v-for="row in logs" :key="row.id" class="align-top">
               <td class="px-3 py-2 text-xs text-gray-700 dark:text-gray-300">{{ formatTime(row.created_at) }}</td>
+              <td class="px-3 py-2 text-xs text-gray-700 dark:text-gray-300">
+                <span class="block truncate" :title="row.host || '-'">{{ row.host || '-' }}</span>
+              </td>
               <td class="px-3 py-2 text-xs">
                 <span class="inline-flex rounded-full px-2 py-0.5 font-semibold" :class="levelBadgeClass(row.level)">
                   {{ row.level }}

@@ -27,6 +27,8 @@ func newPaymentRoutesTestRouter(redisClient *redis.Client) *gin.Engine {
 		&admin.PaymentHandler{},
 		servermiddleware.JWTAuthMiddleware(noop),
 		servermiddleware.AdminAuthMiddleware(noop),
+		servermiddleware.AuditLogMiddleware(noop),
+		nil,
 		nil,
 		redisClient,
 	)

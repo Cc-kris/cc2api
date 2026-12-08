@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
+import { createPinia } from "pinia";
+import { createI18n } from "vue-i18n";
+import zh from "@/i18n/locales/zh";
+import en from "@/i18n/locales/en";
 
 import FinanceStatsView from "../FinanceStatsView.vue";
 
@@ -239,8 +243,15 @@ function resolvedDefaults() {
 }
 
 function mountPage() {
+  const i18n = createI18n({
+    legacy: false,
+    locale: "zh",
+    fallbackLocale: "en",
+    messages: { zh, en },
+  });
   return mount(FinanceStatsView, {
     global: {
+      plugins: [createPinia(), i18n],
       stubs: {
         AppLayout: { template: "<div><slot /></div>" },
         AccountFinanceSettings: {

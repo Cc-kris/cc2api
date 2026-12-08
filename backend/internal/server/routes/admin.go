@@ -14,12 +14,22 @@ func RegisterAdminRoutes(
 	v1 *gin.RouterGroup,
 	h *handler.Handlers,
 	adminAuth middleware.AdminAuthMiddleware,
+	auditLog middleware.AuditLogMiddleware,
+	stepUpAuth middleware.StepUpAuthMiddleware,
+	panelRateLimiter *middleware.PanelRateLimiter,
 ) {
 	admin := v1.Group("/admin")
 	admin.Use(gin.HandlerFunc(adminAuth))
+	// 面板全局按用户限流（默认管理员豁免，可在系统设置中关闭豁免；受限管理密钥按 Key ID 独立计数）
+	admin.Use(panelRateLimiter.Global())
+	// 审计中间件挂在认证之后：所有管理面变更类操作 + 敏感读取入审计日志
+	if auditLog != nil {
+		admin.Use(gin.HandlerFunc(auditLog))
+	}
+	admin.Use(h.Admin.Account.ScopedAdminKeyAccounts)
 	{
 		// 仪表盘
-		registerDashboardRoutes(admin, h)
+		registerDashboardRoutes(admin, h, panelRateLimiter)
 
 		// 用户管理
 		registerUserManagementRoutes(admin, h)
@@ -28,7 +38,7 @@ func RegisterAdminRoutes(
 		registerGroupRoutes(admin, h)
 
 		// 账号管理
-		registerAccountRoutes(admin, h)
+		registerAccountRoutes(admin, h, stepUpAuth)
 
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)
@@ -44,34 +54,37 @@ func RegisterAdminRoutes(
 		registerGrokOAuthRoutes(admin, h)
 
 		// 代理管理
-		registerProxyRoutes(admin, h)
+		registerProxyRoutes(admin, h, stepUpAuth)
 
 		// 卡密管理
-		registerRedeemCodeRoutes(admin, h)
+		registerRedeemCodeRoutes(admin, h, stepUpAuth)
 
 		// 优惠码管理
 		registerPromoCodeRoutes(admin, h)
 
 		// 系统设置
-		registerSettingsRoutes(admin, h)
+		registerSettingsRoutes(admin, h, stepUpAuth)
 
 		// 数据管理
-		registerDataManagementRoutes(admin, h)
+		registerDataManagementRoutes(admin, h, stepUpAuth)
 
 		// 数据库备份恢复
-		registerBackupRoutes(admin, h)
+		registerBackupRoutes(admin, h, stepUpAuth)
 
 		// 运维监控（Ops）
-		registerOpsRoutes(admin, h)
+		registerOpsRoutes(admin, h, stepUpAuth)
 
 		// 系统管理
 		registerSystemRoutes(admin, h)
+
+		// 操作审计日志
+		registerAuditLogRoutes(admin, h)
 
 		// 订阅管理
 		registerSubscriptionRoutes(admin, h)
 
 		// 使用记录管理
-		registerUsageRoutes(admin, h)
+		registerUsageRoutes(admin, h, panelRateLimiter)
 
 		// 用户属性管理
 		registerUserAttributeRoutes(admin, h)
@@ -97,6 +110,9 @@ func RegisterAdminRoutes(
 		// 风控中心
 		registerContentModerationRoutes(admin, h)
 
+		// 独立提示词输入审计
+		registerPromptAuditRoutes(admin, h, stepUpAuth)
+
 		// 邀请返利（专属用户管理）
 		registerAffiliateRoutes(admin, h)
 
@@ -104,9 +120,21 @@ func RegisterAdminRoutes(
 		registerUpstreamRoutes(admin, h)
 		// [FINANCE-OFF] 财务板块整体停用：路由不注册，前端请求直接 404。
 		if moduleflags.FinanceEnabled {
-			registerFinanceRoutes(admin, h)
+			registerFinanceRoutes(admin, h, stepUpAuth, panelRateLimiter)
 			registerUpstreamFinanceProtocolRoutes(admin, h)
 		}
+	}
+}
+
+func registerAuditLogRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	if h == nil || h.Admin == nil || h.Admin.AuditLog == nil {
+		return
+	}
+	auditLogs := admin.Group("/audit-logs")
+	{
+		auditLogs.GET("", h.Admin.AuditLog.List)
+		auditLogs.GET("/:id", h.Admin.AuditLog.Get)
+		auditLogs.POST("/clear", h.Admin.AuditLog.Clear)
 	}
 }
 
@@ -127,21 +155,21 @@ func registerUpstreamFinanceProtocolRoutes(admin *gin.RouterGroup, h *handler.Ha
 	}
 }
 
-func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware, panelRateLimiter *middleware.PanelRateLimiter) {
 	finance := admin.Group("/finance")
 	{
-		finance.GET("/overview", h.Admin.Finance.Overview)
-		finance.GET("/trend", h.Admin.Finance.Trend)
-		finance.GET("/breakdown", h.Admin.Finance.Breakdown)
-		finance.GET("/details", h.Admin.Finance.Details)
+		finance.GET("/overview", panelRateLimiter.Heavy(), h.Admin.Finance.Overview)
+		finance.GET("/trend", panelRateLimiter.Heavy(), h.Admin.Finance.Trend)
+		finance.GET("/breakdown", panelRateLimiter.Heavy(), h.Admin.Finance.Breakdown)
+		finance.GET("/details", panelRateLimiter.Heavy(), h.Admin.Finance.Details)
 		finance.GET("/details/:id", h.Admin.Finance.DetailByUsageID)
 		finance.GET("/losses", h.Admin.Finance.Losses)
 		finance.GET("/funds", h.Admin.Finance.Funds)
 		finance.GET("/data-quality", h.Admin.Finance.DataQuality)
-		finance.POST("/initialization/apply", h.Admin.Finance.InitializationApply)
+		finance.POST("/initialization/apply", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.InitializationApply)...)
 		finance.GET("/promotion-credit-reconciliations", h.Admin.Finance.PromotionCreditReconciliations)
 		finance.POST("/promotion-credit-reconciliations/:user_id/resolve", h.Admin.Finance.ResolvePromotionCreditReconciliation)
-		finance.GET("/cash-flow", h.Admin.Finance.CashFlow)
+		finance.GET("/cash-flow", panelRateLimiter.Heavy(), h.Admin.Finance.CashFlow)
 		finance.GET("/alerts", h.Admin.Finance.Alerts)
 		finance.PUT("/alerts/:id", h.Admin.Finance.UpdateAlert)
 		finance.POST("/payment-fees/import", h.Admin.Finance.ImportPaymentFees)
@@ -156,13 +184,13 @@ func registerFinanceRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		finance.POST("/settlements/:id/retry", h.Admin.Finance.RetrySettlement)
 		finance.POST("/settlements/:id/reallocate", h.Admin.Finance.ReallocateSettlement)
 		finance.POST("/backfill/preview", h.Admin.Finance.BackfillPreview)
-		finance.POST("/backfill/run", h.Admin.Finance.BackfillRun)
+		finance.POST("/backfill/run", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.BackfillRun)...)
 		finance.GET("/backfill/:job_id", h.Admin.Finance.BackfillGet)
 		finance.POST("/backfill/:job_id/pause", h.Admin.Finance.BackfillPause)
 		finance.POST("/backfill/:job_id/resume", h.Admin.Finance.BackfillResume)
-		finance.POST("/exports", h.Admin.Finance.ExportCreate)
+		finance.POST("/exports", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.ExportCreate)...)
 		finance.GET("/exports/:job_id", h.Admin.Finance.ExportGet)
-		finance.GET("/exports/:job_id/download", h.Admin.Finance.ExportDownload)
+		finance.GET("/exports/:job_id/download", wrapAdminStepUp(stepUpAuth, h.Admin.Finance.ExportDownload)...)
 	}
 }
 
@@ -180,6 +208,25 @@ func registerContentModerationRoutes(admin *gin.RouterGroup, h *handler.Handlers
 	}
 }
 
+func registerPromptAuditRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+	if h == nil || h.Admin == nil || h.Admin.PromptAudit == nil {
+		return
+	}
+	promptAudit := admin.Group("/prompt-audit")
+	{
+		promptAudit.GET("/config", h.Admin.PromptAudit.GetConfig)
+		promptAudit.PUT("/config", h.Admin.PromptAudit.UpdateConfig)
+		promptAudit.POST("/endpoints/probe", h.Admin.PromptAudit.ProbeEndpoint)
+		promptAudit.GET("/runtime", h.Admin.PromptAudit.GetRuntime)
+		promptAudit.GET("/events", h.Admin.PromptAudit.ListEvents)
+		promptAudit.GET("/events/:id", h.Admin.PromptAudit.GetEvent)
+		promptAudit.DELETE("/events/:id", wrapAdminStepUp(stepUpAuth, h.Admin.PromptAudit.DeleteEvent)...)
+		promptAudit.POST("/events/batch-delete", wrapAdminStepUp(stepUpAuth, h.Admin.PromptAudit.BatchDelete)...)
+		promptAudit.POST("/events/delete-preview", h.Admin.PromptAudit.DeletePreview)
+		promptAudit.POST("/events/delete-by-filter", wrapAdminStepUp(stepUpAuth, h.Admin.PromptAudit.DeleteByFilter)...)
+	}
+}
+
 func registerAdminAPIKeyRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	apiKeys := admin.Group("/api-keys")
 	{
@@ -187,7 +234,7 @@ func registerAdminAPIKeyRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	ops := admin.Group("/ops")
 	{
 		// Realtime ops signals
@@ -253,7 +300,7 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 
 		// Unified errors
 		ops.GET("/unified-errors", h.Admin.Ops.GetUnifiedErrors)
-		ops.GET("/unified-errors/export", h.Admin.Ops.ExportUnifiedErrors)
+		ops.GET("/unified-errors/export", wrapAdminStepUp(stepUpAuth, h.Admin.Ops.ExportUnifiedErrors)...)
 		ops.GET("/unified-errors/:id", h.Admin.Ops.GetUnifiedErrorByID)
 
 		// Error logs (legacy)
@@ -279,6 +326,7 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		ops.GET("/system-logs", h.Admin.Ops.ListSystemLogs)
 		ops.POST("/system-logs/cleanup", h.Admin.Ops.CleanupSystemLogs)
 		ops.GET("/system-logs/health", h.Admin.Ops.GetSystemLogIngestionHealth)
+		ops.GET("/auth-cache-invalidation/health", h.Admin.Ops.GetAuthCacheInvalidationHealth)
 
 		// Dashboard (vNext - raw path for MVP)
 		ops.GET("/dashboard/snapshot-v2", h.Admin.Ops.GetDashboardSnapshotV2)
@@ -328,8 +376,9 @@ func registerUpstreamRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers, panelRateLimiter *middleware.PanelRateLimiter) {
 	dashboard := admin.Group("/dashboard")
+	dashboard.Use(panelRateLimiter.Heavy())
 	{
 		dashboard.GET("/snapshot-v2", h.Admin.Dashboard.GetSnapshotV2)
 		dashboard.GET("/stats", h.Admin.Dashboard.GetStats)
@@ -369,6 +418,8 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		users.POST("/:id/replace-group", h.Admin.User.ReplaceGroup)
 		users.GET("/:id/rpm-status", h.Admin.User.GetUserRPMStatus)
 		users.POST("/batch-concurrency", h.Admin.User.BatchUpdateConcurrency)
+		users.POST("/batch-disable", h.Admin.User.BatchDisable)
+		users.POST("/blacklist-matches", h.Admin.User.FindBlacklistedEmailUsers)
 		users.GET("/:id/platform-quotas", h.Admin.User.GetUserPlatformQuotas)
 		users.PUT("/:id/platform-quotas", h.Admin.User.UpdateUserPlatformQuotas)
 		users.POST("/:id/platform-quotas/reset", h.Admin.User.ResetUserPlatformQuotaWindow)
@@ -381,6 +432,7 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 
 func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	groups := admin.Group("/groups")
+	groups.Use(h.Admin.Group.ScopedAdminKeyGroupModels)
 	{
 		groups.GET("", h.Admin.Group.List)
 		groups.GET("/all", h.Admin.Group.GetAll)
@@ -403,7 +455,7 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	accounts := admin.Group("/accounts")
 	{
 		accounts.GET("", h.Admin.Account.List)
@@ -445,7 +497,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		accounts.POST("/:id/upstream-models", h.Admin.Account.FetchUpstreamModels)
 		accounts.POST("/:id/models/sync-upstream", h.Admin.Account.SyncUpstreamModels)
 		accounts.POST("/batch", h.Admin.Account.BatchCreate)
-		accounts.GET("/data", h.Admin.Account.ExportData)
+		accounts.GET("/data", wrapAdminStepUp(stepUpAuth, h.Admin.Account.ExportData)...)
 		accounts.POST("/data", h.Admin.Account.ImportData)
 		accounts.POST("/batch-update-credentials", h.Admin.Account.BatchUpdateCredentials)
 		accounts.POST("/batch-refresh-tier", h.Admin.Account.BatchRefreshTier)
@@ -533,12 +585,12 @@ func registerGrokOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	proxies := admin.Group("/proxies")
 	{
 		proxies.GET("", h.Admin.Proxy.List)
 		proxies.GET("/all", h.Admin.Proxy.GetAll)
-		proxies.GET("/data", h.Admin.Proxy.ExportData)
+		proxies.GET("/data", wrapAdminStepUp(stepUpAuth, h.Admin.Proxy.ExportData)...)
 		proxies.POST("/data", h.Admin.Proxy.ImportData)
 		proxies.GET("/:id", h.Admin.Proxy.GetByID)
 		proxies.POST("", h.Admin.Proxy.Create)
@@ -553,12 +605,12 @@ func registerProxyRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerRedeemCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerRedeemCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	codes := admin.Group("/redeem-codes")
 	{
 		codes.GET("", h.Admin.Redeem.List)
 		codes.GET("/stats", h.Admin.Redeem.GetStats)
-		codes.GET("/export", h.Admin.Redeem.Export)
+		codes.GET("/export", wrapAdminStepUp(stepUpAuth, h.Admin.Redeem.Export)...)
 		codes.GET("/:id", h.Admin.Redeem.GetByID)
 		codes.POST("/create-and-redeem", h.Admin.Redeem.CreateAndRedeem)
 		codes.POST("/generate", h.Admin.Redeem.Generate)
@@ -581,8 +633,9 @@ func registerPromoCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	adminSettings := admin.Group("/settings")
+	registerScopedAdminKeyRoutes(adminSettings, h, stepUpAuth)
 	{
 		adminSettings.GET("", h.Admin.Setting.GetSettings)
 		adminSettings.PUT("", h.Admin.Setting.UpdateSettings)
@@ -595,17 +648,23 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		adminSettings.POST("/email-templates/:event/:locale/restore-official", h.Admin.Setting.RestoreOfficialEmailTemplate)
 		// Admin API Key 管理
 		adminSettings.GET("/admin-api-key", h.Admin.Setting.GetAdminAPIKey)
-		adminSettings.POST("/admin-api-key/regenerate", h.Admin.Setting.RegenerateAdminAPIKey)
-		adminSettings.DELETE("/admin-api-key", h.Admin.Setting.DeleteAdminAPIKey)
+		adminSettings.POST("/admin-api-key/regenerate", wrapAdminStepUp(stepUpAuth, h.Admin.Setting.RegenerateAdminAPIKey)...)
+		adminSettings.DELETE("/admin-api-key", wrapAdminStepUp(stepUpAuth, h.Admin.Setting.DeleteAdminAPIKey)...)
 		// 529过载冷却配置
 		adminSettings.GET("/overload-cooldown", h.Admin.Setting.GetOverloadCooldownSettings)
 		adminSettings.PUT("/overload-cooldown", h.Admin.Setting.UpdateOverloadCooldownSettings)
 		// 429默认回避配置
 		adminSettings.GET("/rate-limit-429-cooldown", h.Admin.Setting.GetRateLimit429CooldownSettings)
 		adminSettings.PUT("/rate-limit-429-cooldown", h.Admin.Setting.UpdateRateLimit429CooldownSettings)
+		// 面板 API 限流配置
+		adminSettings.GET("/panel-rate-limit", h.Admin.Setting.GetPanelRateLimitSettings)
+		adminSettings.PUT("/panel-rate-limit", h.Admin.Setting.UpdatePanelRateLimitSettings)
 		// OpenAI OAuth image-tool unavailable cooldown configuration
 		adminSettings.GET("/openai-images-oauth-unavailable-cooldown", h.Admin.Setting.GetOpenAIImagesOAuthUnavailableCooldownSettings)
 		adminSettings.PUT("/openai-images-oauth-unavailable-cooldown", h.Admin.Setting.UpdateOpenAIImagesOAuthUnavailableCooldownSettings)
+		// 注册邮箱精确黑名单
+		adminSettings.GET("/registration-email-blacklist", h.Admin.Setting.GetRegistrationEmailBlacklist)
+		adminSettings.PUT("/registration-email-blacklist", h.Admin.Setting.UpdateRegistrationEmailBlacklist)
 		// OpenAI pool API-key health breaker (dedicated; no bulk PUT)
 		adminSettings.GET("/openai-apikey-health-breaker", h.Admin.Setting.GetOpenAIAPIKeyHealthBreakerSettings)
 		adminSettings.PUT("/openai-apikey-health-breaker", h.Admin.Setting.UpdateOpenAIAPIKeyHealthBreakerSettings)
@@ -626,7 +685,7 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 }
 
-func registerDataManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerDataManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	dataManagement := admin.Group("/data-management")
 	{
 		dataManagement.GET("/agent/health", h.Admin.DataManagement.GetAgentHealth)
@@ -639,42 +698,42 @@ func registerDataManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		dataManagement.POST("/sources/:source_type/profiles/:profile_id/activate", h.Admin.DataManagement.SetActiveSourceProfile)
 		dataManagement.POST("/s3/test", h.Admin.DataManagement.TestS3)
 		dataManagement.GET("/s3/profiles", h.Admin.DataManagement.ListS3Profiles)
-		dataManagement.POST("/s3/profiles", h.Admin.DataManagement.CreateS3Profile)
-		dataManagement.PUT("/s3/profiles/:profile_id", h.Admin.DataManagement.UpdateS3Profile)
+		dataManagement.POST("/s3/profiles", wrapAdminStepUp(stepUpAuth, h.Admin.DataManagement.CreateS3Profile)...)
+		dataManagement.PUT("/s3/profiles/:profile_id", wrapAdminStepUp(stepUpAuth, h.Admin.DataManagement.UpdateS3Profile)...)
 		dataManagement.DELETE("/s3/profiles/:profile_id", h.Admin.DataManagement.DeleteS3Profile)
-		dataManagement.POST("/s3/profiles/:profile_id/activate", h.Admin.DataManagement.SetActiveS3Profile)
-		dataManagement.POST("/backups", h.Admin.DataManagement.CreateBackupJob)
+		dataManagement.POST("/s3/profiles/:profile_id/activate", wrapAdminStepUp(stepUpAuth, h.Admin.DataManagement.SetActiveS3Profile)...)
+		dataManagement.POST("/backups", wrapAdminStepUp(stepUpAuth, h.Admin.DataManagement.CreateBackupJob)...)
 		dataManagement.GET("/backups", h.Admin.DataManagement.ListBackupJobs)
 		dataManagement.GET("/backups/:job_id", h.Admin.DataManagement.GetBackupJob)
 	}
 }
 
-func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	backup := admin.Group("/backups")
 	{
 		// S3 存储配置
 		backup.GET("/s3-config", h.Admin.Backup.GetS3Config)
-		backup.PUT("/s3-config", h.Admin.Backup.UpdateS3Config)
+		backup.PUT("/s3-config", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.UpdateS3Config)...)
 		backup.POST("/s3-config/test", h.Admin.Backup.TestS3Connection)
 
 		// 异步生图对象存储配置（与备份共用 S3 客户端，可直接复用备份凭证）
 		backup.GET("/image-storage", h.Admin.Backup.GetImageStorageConfig)
-		backup.PUT("/image-storage", h.Admin.Backup.UpdateImageStorageConfig)
+		backup.PUT("/image-storage", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.UpdateImageStorageConfig)...)
 		backup.POST("/image-storage/test", h.Admin.Backup.TestImageStorageConnection)
 
 		// 定时备份配置
 		backup.GET("/schedule", h.Admin.Backup.GetSchedule)
-		backup.PUT("/schedule", h.Admin.Backup.UpdateSchedule)
+		backup.PUT("/schedule", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.UpdateSchedule)...)
 
 		// 备份操作
-		backup.POST("", h.Admin.Backup.CreateBackup)
+		backup.POST("", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.CreateBackup)...)
 		backup.GET("", h.Admin.Backup.ListBackups)
 		backup.GET("/:id", h.Admin.Backup.GetBackup)
-		backup.DELETE("/:id", h.Admin.Backup.DeleteBackup)
-		backup.GET("/:id/download-url", h.Admin.Backup.GetDownloadURL)
+		backup.DELETE("/:id", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.DeleteBackup)...)
+		backup.GET("/:id/download-url", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.GetDownloadURL)...)
 
 		// 恢复操作
-		backup.POST("/:id/restore", h.Admin.Backup.RestoreBackup)
+		backup.POST("/:id/restore", wrapAdminStepUp(stepUpAuth, h.Admin.Backup.RestoreBackup)...)
 	}
 }
 
@@ -709,8 +768,9 @@ func registerSubscriptionRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	admin.GET("/users/:id/subscriptions", h.Admin.Subscription.ListByUser)
 }
 
-func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers, panelRateLimiter *middleware.PanelRateLimiter) {
 	usage := admin.Group("/usage")
+	usage.Use(panelRateLimiter.Heavy())
 	{
 		usage.GET("", h.Admin.Usage.List)
 		usage.GET("/stats", h.Admin.Usage.Stats)

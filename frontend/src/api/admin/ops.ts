@@ -72,6 +72,14 @@ export interface OpsDashboardOverview {
     avg: number
   }
 
+  output_tps?: {
+    p5: number | null
+    p10: number | null
+    p50: number | null
+    avg: number | null
+    sample_count: number
+  } | null
+
   duration: OpsPercentiles
   ttft: OpsPercentiles
 }
@@ -116,7 +124,7 @@ export interface OpsThroughputTrendResponse {
 
 export type OpsRequestKind = 'success' | 'error'
 export type OpsRequestDetailsKind = OpsRequestKind | 'all'
-export type OpsRequestDetailsSort = 'created_at_desc' | 'duration_desc'
+export type OpsRequestDetailsSort = 'created_at_desc' | 'duration_desc' | 'ttft_desc'
 
 export interface OpsRequestDetail {
   kind: OpsRequestKind
@@ -128,6 +136,7 @@ export interface OpsRequestDetail {
   requested_model?: string
   upstream_model?: string
   duration_ms?: number | null
+  first_token_ms?: number | null
   status_code?: number | null
 
   error_id?: number | null
@@ -1061,6 +1070,7 @@ export interface OpsRuntimeLogConfig {
   caller: boolean
   stacktrace_level: 'none' | 'error' | 'fatal'
   retention_days: number
+  request_retention_days: number
   source?: string
   updated_at?: string
   updated_by_user_id?: number
@@ -1069,12 +1079,14 @@ export interface OpsRuntimeLogConfig {
 export interface OpsSystemLog {
   id: number
   created_at: string
+  host?: string
   level: string
   component: string
   message: string
   request_id?: string
   client_request_id?: string
   user_id?: number | null
+  api_key_id?: number | null
   account_id?: number | null
   platform?: string
   model?: string
@@ -1089,11 +1101,13 @@ export interface OpsSystemLogQuery {
   time_range?: '5m' | '30m' | '1h' | '6h' | '24h' | '7d' | '30d'
   start_time?: string
   end_time?: string
+  host?: string
   level?: string
   component?: string
   request_id?: string
   client_request_id?: string
   user_id?: number | null
+  api_key_id?: number | null
   account_id?: number | null
   platform?: string
   model?: string
@@ -1103,11 +1117,13 @@ export interface OpsSystemLogQuery {
 export interface OpsSystemLogCleanupRequest {
   start_time?: string
   end_time?: string
+  host?: string
   level?: string
   component?: string
   request_id?: string
   client_request_id?: string
   user_id?: number | null
+  api_key_id?: number | null
   account_id?: number | null
   platform?: string
   model?: string
@@ -1122,6 +1138,42 @@ export interface OpsSystemLogSinkHealth {
   written_count: number
   avg_write_delay_ms: number
   last_error?: string
+}
+
+export interface OpsAuthCacheInvalidationHealth {
+  outbox: {
+    running: boolean
+    processed: number
+    failures: number
+    pending: number
+    oldest_lag: number
+    last_error?: string
+    stats_error?: string
+    healthy_sla: number
+    recovery_sla: number
+    max_attempts: number
+  }
+  subscriber: {
+    connected: boolean
+    failures: number
+  }
+  lookup: {
+    total: number
+    rejected: number
+    in_flight: number
+    capacity: number
+  }
+  invalid_abuse: {
+    enabled: boolean
+    tracked: number
+    capacity: number
+    recorded: number
+    blocks: number
+    rejected: number
+    expired: number
+    overflowed: number
+    global_blocked: number
+  }
 }
 
 export interface OpsErrorLog {
@@ -1152,6 +1204,9 @@ export interface OpsErrorLog {
   user_email: string
   api_key_id?: number | null
   api_key_last_four?: string
+  // 关联 api_key 名称（后端 LEFT JOIN api_keys；软删保留 name，故已删 key 仍有原名）。
+  api_key_name?: string
+  api_key_deleted?: boolean
   account_id?: number | null
   account_name: string
   group_id?: number | null
@@ -1186,6 +1241,9 @@ export interface OpsErrorDetail extends OpsErrorLog {
   time_to_first_token_ms?: number | null
 
   is_business_limited: boolean
+
+  // Bound (valid) API key prefix (up to 8 chars), snapshotted at error time
+  api_key_prefix?: string | null
 }
 
 export interface OpsUnifiedEntityRef {
@@ -1771,6 +1829,11 @@ export async function getSystemLogSinkHealth(): Promise<OpsSystemLogSinkHealth> 
   return data
 }
 
+export async function getAuthCacheInvalidationHealth(): Promise<OpsAuthCacheInvalidationHealth> {
+  const { data } = await apiClient.get<OpsAuthCacheInvalidationHealth>('/admin/ops/auth-cache-invalidation/health')
+  return data
+}
+
 // Advanced settings (DB-backed)
 export async function getAdvancedSettings(): Promise<OpsAdvancedSettings> {
   const { data } = await apiClient.get<OpsAdvancedSettings>('/admin/ops/advanced-settings')
@@ -1855,7 +1918,8 @@ export const opsAPI = {
   updateMetricThresholds,
   listSystemLogs,
   cleanupSystemLogs,
-  getSystemLogSinkHealth
+  getSystemLogSinkHealth,
+  getAuthCacheInvalidationHealth
 }
 
 export default opsAPI

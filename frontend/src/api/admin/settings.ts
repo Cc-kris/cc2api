@@ -373,6 +373,13 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   invitation_code_enabled: boolean;
   totp_enabled: boolean; // TOTP 双因素认证
   totp_encryption_key_configured: boolean; // TOTP 加密密钥是否已配置
+  passkey_enabled: boolean;
+  passkey_configured: boolean;
+  passkey_rp_id: string;
+  passkey_rp_origins: string[];
+  session_binding_enabled: boolean; // 会话 IP/UA 绑定
+  admin_api_key_legacy_enabled?: boolean; // 是否启用旧全局管理员 API Key
+  audit_log_retention_days: number; // 操作审计日志保留天数（0 表示永久保留）
   login_agreement_enabled: boolean;
   login_agreement_mode: "modal" | "checkbox" | string;
   login_agreement_updated_at: string;
@@ -462,7 +469,20 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   turnstile_enabled: boolean;
   turnstile_site_key: string;
   turnstile_secret_key_configured: boolean;
+  tencent_captcha_enabled: boolean;
+  tencent_captcha_app_id: string;
+  tencent_captcha_app_secret_key_configured: boolean;
+  tencent_captcha_cloud_secret_id_configured: boolean;
+  tencent_captcha_cloud_secret_key_configured: boolean;
+  tencent_captcha_region: string;
+  aliyun_captcha_enabled: boolean;
+  aliyun_captcha_access_key_id: string;
+  aliyun_captcha_access_key_secret_configured: boolean;
+  aliyun_captcha_scene_id: string;
+  aliyun_captcha_prefix: string;
+  aliyun_captcha_region: string;
   api_key_acl_trust_forwarded_ip: boolean;
+  forwarded_client_ip_headers: string[];
 
   // LinuxDo Connect OAuth settings
   linuxdo_connect_enabled: boolean;
@@ -591,6 +611,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   // Payment configuration
   payment_enabled: boolean;
   risk_control_enabled: boolean;
+  cyber_policy_user_allowlist: string;
   payment_min_amount: number;
   payment_max_amount: number;
   payment_daily_limit: number;
@@ -676,6 +697,10 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   frontend_url?: string;
   invitation_code_enabled?: boolean;
   totp_enabled?: boolean; // TOTP 双因素认证
+  passkey_enabled?: boolean;
+  session_binding_enabled?: boolean; // 会话 IP/UA 绑定
+  admin_api_key_legacy_enabled?: boolean; // 是否启用旧全局管理员 API Key
+  audit_log_retention_days?: number; // 操作审计日志保留天数（0 表示永久保留）
   login_agreement_enabled?: boolean;
   login_agreement_mode?: "modal" | "checkbox" | string;
   login_agreement_updated_at?: string;
@@ -761,7 +786,20 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   turnstile_enabled?: boolean;
   turnstile_site_key?: string;
   turnstile_secret_key?: string;
+  tencent_captcha_enabled?: boolean;
+  tencent_captcha_app_id?: string;
+  tencent_captcha_app_secret_key?: string;
+  tencent_captcha_cloud_secret_id?: string;
+  tencent_captcha_cloud_secret_key?: string;
+  tencent_captcha_region?: string;
+  aliyun_captcha_enabled?: boolean;
+  aliyun_captcha_access_key_id?: string;
+  aliyun_captcha_access_key_secret?: string;
+  aliyun_captcha_scene_id?: string;
+  aliyun_captcha_prefix?: string;
+  aliyun_captcha_region?: string;
   api_key_acl_trust_forwarded_ip?: boolean;
+  forwarded_client_ip_headers?: string[];
   linuxdo_connect_enabled?: boolean;
   linuxdo_connect_client_id?: string;
   linuxdo_connect_client_secret?: string;
@@ -866,6 +904,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   // Payment configuration
   payment_enabled?: boolean;
   risk_control_enabled?: boolean;
+  cyber_policy_user_allowlist?: string;
   payment_min_amount?: number;
   payment_max_amount?: number;
   payment_daily_limit?: number;
@@ -1116,6 +1155,8 @@ export async function previewEmailTemplate(
 export interface AdminApiKeyStatus {
   exists: boolean;
   masked_key: string;
+  admin_api_key_legacy_enabled?: boolean;
+  last_used_at?: string | null;
 }
 
 /**
@@ -1147,6 +1188,112 @@ export async function regenerateAdminApiKey(): Promise<{ key: string }> {
 export async function deleteAdminApiKey(): Promise<{ message: string }> {
   const { data } = await apiClient.delete<{ message: string }>(
     "/admin/settings/admin-api-key",
+  );
+  return data;
+}
+
+// ==================== Scoped Admin Access Keys ====================
+
+export interface AdminAccessRule {
+  permissions: string[];
+  group_ids: number[];
+  all_groups: boolean;
+  include_ungrouped: boolean;
+  account_types: string[];
+  platforms: string[];
+}
+
+export interface AdminAccessPolicy {
+  full_access?: boolean;
+  rules: AdminAccessRule[];
+  global_permissions: string[];
+}
+
+export interface AdminAccessPermission {
+  id: string;
+  label: string;
+  category: string;
+  scope: "account" | "group" | "global";
+}
+
+export interface AdminAccessKeyInput {
+  confirm_full_access?: boolean;
+  name: string;
+  description: string;
+  enabled: boolean;
+  expires_at: string | null;
+  allowed_ips: string[];
+  policy: AdminAccessPolicy;
+}
+
+export interface AdminAccessKey extends AdminAccessKeyInput {
+  id: string;
+  key_prefix: string;
+  created_by: number;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
+  last_used_ip: string;
+  revoked_at: string | null;
+}
+
+const SCOPED_ADMIN_KEYS_BASE = "/admin/settings/admin-api-keys";
+
+export async function listAdminAccessKeys(): Promise<{
+  items: AdminAccessKey[];
+  permissions: AdminAccessPermission[];
+}> {
+  const { data } = await apiClient.get<{
+    items: AdminAccessKey[];
+    permissions: AdminAccessPermission[];
+  }>(SCOPED_ADMIN_KEYS_BASE);
+  return data;
+}
+
+export async function createAdminAccessKey(
+  input: AdminAccessKeyInput,
+): Promise<{ key: string; item: AdminAccessKey }> {
+  const { data } = await apiClient.post<{ key: string; item: AdminAccessKey }>(
+    SCOPED_ADMIN_KEYS_BASE,
+    input,
+  );
+  return data;
+}
+
+export async function updateAdminAccessKey(
+  id: string,
+  input: AdminAccessKeyInput,
+): Promise<AdminAccessKey> {
+  const { data } = await apiClient.put<AdminAccessKey>(
+    `${SCOPED_ADMIN_KEYS_BASE}/${encodeURIComponent(id)}`,
+    input,
+  );
+  return data;
+}
+
+export async function rotateAdminAccessKey(
+  id: string,
+): Promise<{ key: string; item: AdminAccessKey }> {
+  const { data } = await apiClient.post<{ key: string; item: AdminAccessKey }>(
+    `${SCOPED_ADMIN_KEYS_BASE}/${encodeURIComponent(id)}/rotate`,
+  );
+  return data;
+}
+
+export async function revokeAdminAccessKey(
+  id: string,
+): Promise<{ message: string }> {
+  const { data } = await apiClient.delete<{ message: string }>(
+    `${SCOPED_ADMIN_KEYS_BASE}/${encodeURIComponent(id)}`,
+  );
+  return data;
+}
+
+export async function deleteAdminAccessKeyRecord(
+  id: string,
+): Promise<{ message: string }> {
+  const { data } = await apiClient.delete<{ message: string }>(
+    `${SCOPED_ADMIN_KEYS_BASE}/${encodeURIComponent(id)}/record`,
   );
   return data;
 }
@@ -1197,6 +1344,67 @@ export async function updateRateLimit429CooldownSettings(
 ): Promise<RateLimit429CooldownSettings> {
   const { data } = await apiClient.put<RateLimit429CooldownSettings>(
     "/admin/settings/rate-limit-429-cooldown",
+    settings,
+  );
+  return data;
+}
+
+// ==================== Panel Rate Limit Settings ====================
+
+/**
+ * Panel API rate limit settings.
+ * Authenticated panel endpoints are limited per user account (reverse-proxy
+ * safe); public endpoints are limited per publicly routable client IP.
+ */
+export interface PanelRateLimitSettings {
+  enabled: boolean;
+  user_rpm: number;
+  heavy_rpm: number;
+  exempt_admin: boolean;
+  public_ip_rpm: number;
+}
+
+/** Exact registration email blacklist (matched by inbox identity). */
+export interface RegistrationEmailBlacklist {
+  emails: string[];
+  max: number;
+}
+
+export interface UpdateRegistrationEmailBlacklistResponse extends RegistrationEmailBlacklist {
+  /** Entries not present in the previously saved list. */
+  added: string[];
+}
+
+export async function getRegistrationEmailBlacklist(): Promise<RegistrationEmailBlacklist> {
+  const { data } = await apiClient.get<RegistrationEmailBlacklist>(
+    "/admin/settings/registration-email-blacklist",
+  );
+  return data;
+}
+
+/** Replace the whole exact email blacklist; an empty array clears it. */
+export async function updateRegistrationEmailBlacklist(
+  emails: string[],
+): Promise<UpdateRegistrationEmailBlacklistResponse> {
+  const { data } = await apiClient.put<UpdateRegistrationEmailBlacklistResponse>(
+    "/admin/settings/registration-email-blacklist",
+    { emails },
+  );
+  return data;
+}
+
+export async function getPanelRateLimitSettings(): Promise<PanelRateLimitSettings> {
+  const { data } = await apiClient.get<PanelRateLimitSettings>(
+    "/admin/settings/panel-rate-limit",
+  );
+  return data;
+}
+
+export async function updatePanelRateLimitSettings(
+  settings: PanelRateLimitSettings,
+): Promise<PanelRateLimitSettings> {
+  const { data } = await apiClient.put<PanelRateLimitSettings>(
+    "/admin/settings/panel-rate-limit",
     settings,
   );
   return data;
@@ -1436,10 +1644,20 @@ export const settingsAPI = {
   getAdminApiKey,
   regenerateAdminApiKey,
   deleteAdminApiKey,
+  listAdminAccessKeys,
+  createAdminAccessKey,
+  updateAdminAccessKey,
+  rotateAdminAccessKey,
+  revokeAdminAccessKey,
+  deleteAdminAccessKeyRecord,
   getOverloadCooldownSettings,
   updateOverloadCooldownSettings,
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
+  getRegistrationEmailBlacklist,
+  updateRegistrationEmailBlacklist,
+  getPanelRateLimitSettings,
+  updatePanelRateLimitSettings,
   updateOpenAIAPIKeyHealthBreakerSettings,
   getStreamTimeoutSettings,
   updateStreamTimeoutSettings,

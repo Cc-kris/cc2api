@@ -27,6 +27,7 @@ type OpsSystemLogSinkHealth struct {
 
 type OpsSystemLogSink struct {
 	opsRepo OpsRepository
+	host    string
 
 	queue chan *logger.LogEvent
 
@@ -41,10 +42,11 @@ type OpsSystemLogSink struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	droppedCount uint64
-	writeFailed  uint64
-	writtenCount uint64
-	totalDelayNs uint64
+	droppedCount      uint64
+	writeFailed       uint64
+	writtenCount      uint64
+	totalDelayNs      uint64
+	persistAccessLogs atomic.Bool
 
 	lastError atomic.Value
 }
@@ -54,12 +56,15 @@ const (
 	defaultOpsSystemLogFlushBackoff = 2 * time.Second
 	// 退避上限。日志是尽力而为的观测数据，不值得为它无限期占用连接池。
 	defaultOpsSystemLogFlushBackoffMax = 60 * time.Second
+	maxSystemLogHostLength             = 255
 )
 
 func NewOpsSystemLogSink(opsRepo OpsRepository) *OpsSystemLogSink {
 	ctx, cancel := context.WithCancel(context.Background())
+	rawHost, err := os.Hostname()
 	s := &OpsSystemLogSink{
 		opsRepo:         opsRepo,
+		host:            normalizeSystemLogHost(rawHost, err),
 		queue:           make(chan *logger.LogEvent, 5000),
 		batchSize:       200,
 		flushInterval:   time.Second,
@@ -70,6 +75,18 @@ func NewOpsSystemLogSink(opsRepo OpsRepository) *OpsSystemLogSink {
 	}
 	s.lastError.Store("")
 	return s
+}
+
+func normalizeSystemLogHost(host string, err error) string {
+	host = strings.TrimSpace(host)
+	if err != nil || host == "" {
+		return "unknown"
+	}
+	runes := []rune(host)
+	if len(runes) > maxSystemLogHostLength {
+		return string(runes[:maxSystemLogHostLength])
+	}
+	return host
 }
 
 // flushBackoffFor 返回第 failures 次连续失败后的退避时长（指数退避，封顶）。
@@ -130,6 +147,15 @@ func (s *OpsSystemLogSink) WriteLogEvent(event *logger.LogEvent) {
 	}
 }
 
+// SetPersistAccessLogs controls whether high-volume request access logs are
+// copied into PostgreSQL. Warning/error and audit events are always retained.
+func (s *OpsSystemLogSink) SetPersistAccessLogs(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.persistAccessLogs.Store(enabled)
+}
+
 func (s *OpsSystemLogSink) shouldIndex(event *logger.LogEvent) bool {
 	level := strings.ToLower(strings.TrimSpace(event.Level))
 	switch level {
@@ -145,7 +171,7 @@ func (s *OpsSystemLogSink) shouldIndex(event *logger.LogEvent) bool {
 		}
 	}
 	if strings.Contains(component, "http.access") {
-		return true
+		return s.persistAccessLogs.Load()
 	}
 	if strings.Contains(component, "audit") {
 		return true
@@ -259,6 +285,7 @@ func (s *OpsSystemLogSink) flushBatch(baseCtx context.Context, batch []*logger.L
 		}
 
 		userID := asInt64Ptr(fields["user_id"])
+		apiKeyID := asInt64Ptr(fields["api_key_id"])
 		accountID := asInt64Ptr(fields["account_id"])
 
 		// 统一脱敏后写入索引。
@@ -272,12 +299,14 @@ func (s *OpsSystemLogSink) flushBatch(baseCtx context.Context, batch []*logger.L
 
 		inputs = append(inputs, &OpsInsertSystemLogInput{
 			CreatedAt:       createdAt,
+			Host:            s.host,
 			Level:           strings.ToLower(strings.TrimSpace(event.Level)),
 			Component:       component,
 			Message:         message,
 			RequestID:       requestID,
 			ClientRequestID: clientRequestID,
 			UserID:          userID,
+			APIKeyID:        apiKeyID,
 			AccountID:       accountID,
 			Platform:        platform,
 			Model:           model,

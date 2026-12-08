@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
 )
 
 func TestGetOpsAdvancedSettings_DefaultHidesOpenAITokenStats(t *testing.T) {
@@ -94,4 +96,37 @@ func TestGetOpsAdvancedSettings_BackfillsNewDisplayFlagsFromDefaults(t *testing.
 	if !cfg.DisplayAlertEvents {
 		t.Fatalf("DisplayAlertEvents = false, want true default backfill")
 	}
+}
+
+func TestGetOpsAdvancedSettings_DefaultCleanupEnabledFollowsConfig(t *testing.T) {
+	t.Run("nil cfg defaults to cleanup enabled", func(t *testing.T) {
+		repo := newRuntimeSettingRepoStub()
+		svc := &OpsService{settingRepo: repo}
+		cfg, err := svc.GetOpsAdvancedSettings(context.Background())
+		if err != nil {
+			t.Fatalf("GetOpsAdvancedSettings() error = %v", err)
+		}
+		if !cfg.DataRetention.CleanupEnabled {
+			t.Fatal("DataRetention.CleanupEnabled = false, want true by default")
+		}
+	})
+
+	t.Run("explicit config disabled is preserved on first read", func(t *testing.T) {
+		repo := newRuntimeSettingRepoStub()
+		svc := &OpsService{
+			settingRepo: repo,
+			cfg: &config.Config{
+				Ops: config.OpsConfig{
+					Cleanup: config.OpsCleanupConfig{Enabled: false},
+				},
+			},
+		}
+		cfg, err := svc.GetOpsAdvancedSettings(context.Background())
+		if err != nil {
+			t.Fatalf("GetOpsAdvancedSettings() error = %v", err)
+		}
+		if cfg.DataRetention.CleanupEnabled {
+			t.Fatal("DataRetention.CleanupEnabled = true, want false from cfg.Ops.Cleanup.Enabled")
+		}
+	})
 }

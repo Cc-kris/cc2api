@@ -9,8 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
@@ -165,4 +167,45 @@ func TestS3BackupStoreUploadWithLengthStreamsKnownLength(t *testing.T) {
 	require.Equal(t, int64(len(payload)), size)
 	require.Equal(t, int64(len(payload)), gotContentLength)
 	require.Equal(t, payload, uploaded)
+}
+
+func TestS3BackupStorePresignURLSetsAttachmentDispositionWithBasename(t *testing.T) {
+	store := newTestS3BackupStore(t, func(http.ResponseWriter, *http.Request) {
+		t.Fatal("presigning must not send HTTP requests")
+	})
+
+	cases := []struct {
+		name string
+		key  string
+		want string
+	}{
+		{
+			name: "nested key uses basename",
+			key:  "daily/2026/sub2api-backup-01.sql.gz",
+			want: `attachment; filename="sub2api-backup-01.sql.gz"`,
+		},
+		{
+			name: "strips header-breaking characters from basename",
+			key:  "backups/evil\"\r\nname.sql.gz",
+			want: `attachment; filename="evilname.sql.gz"`,
+		},
+		{
+			name: "root slash key falls back to safe default filename",
+			key:  "/",
+			want: `attachment; filename="backup"`,
+		},
+	}
+
+	require.Equal(t, "backup", safePresignFilename(""))
+	require.Equal(t, "backup", safePresignFilename("."))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawURL, err := store.PresignURL(context.Background(), tc.key, 5*time.Minute)
+			require.NoError(t, err)
+			parsed, err := url.Parse(rawURL)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, parsed.Query().Get("response-content-disposition"))
+		})
+	}
 }

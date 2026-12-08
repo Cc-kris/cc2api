@@ -21,7 +21,17 @@ func ClientRequestID() gin.HandlerFunc {
 			return
 		}
 
-		if v := c.Request.Context().Value(ctxkey.ClientRequestID); v != nil {
+		if v, ok := c.Request.Context().Value(ctxkey.ClientRequestID).(string); ok && strings.TrimSpace(v) != "" {
+			normalized, valid := normalizeCorrelationID(v)
+			if !valid {
+				normalized = uuid.New().String()
+			}
+			if normalized != v {
+				ctx := context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, normalized)
+				requestLogger := logger.FromContext(ctx).With(zap.String("client_request_id", normalized))
+				ctx = logger.IntoContext(ctx, requestLogger)
+				c.Request = c.Request.WithContext(ctx)
+			}
 			c.Next()
 			return
 		}

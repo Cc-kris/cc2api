@@ -156,7 +156,11 @@ export default {
     "channelPricing": "Prix des canaux",
     "channelMonitor": "Moniteur de canaux",
     "channelStatus": "État du canal",
-    "riskControl": "Contrôle des risques"
+    "riskControl": "Contrôle des risques",
+    "securityAudit": "Audit de sécurité",
+    "contentModeration": "Modération de contenu",
+    "promptAudit": "Audit des prompts",
+    "auditLogs": "Journaux d'audit"
   },
   "auth": {
     "agreement": {
@@ -180,6 +184,10 @@ export default {
     "signInToAccount": "Connectez-vous à votre compte pour continuer",
     "signIn": "Se connecter",
     "signingIn": "Connexion...",
+    "passkeySignIn": "Se connecter avec une clé d'accès",
+    "passkeySigningIn": "En attente de la clé d'accès...",
+    "passkeyCancelled": "La connexion par clé d'accès a été annulée.",
+    "passkeyFailed": "Échec de la connexion par clé d'accès. Veuillez réessayer.",
     "createAccount": "Créer un compte",
     "signUpToStart": "Inscrivez-vous pour commencer à utiliser {siteName}",
     "signUp": "S’inscrire",
@@ -203,7 +211,8 @@ export default {
     "passwordMinLength": "Le mot de passe doit être au moins 6 caractères",
     "loginFailed": "La connexion a échoué. Veuillez vérifier vos références et réessayer.",
     "errors": {
-      "USER_NOT_ACTIVE": "Le compte a été désactivé."
+      "USER_NOT_ACTIVE": "Le compte a été désactivé.",
+      "EMAIL_BLOCKED": "Cette adresse e-mail n'est pas autorisée. Veuillez en utiliser une autre."
     },
     "registrationFailed": "L'enregistrement a échoué. Veuillez réessayer.",
     "emailSuffixNotAllowed": "Ce domaine de messagerie n'est pas autorisé pour l'enregistrement.",
@@ -214,6 +223,10 @@ export default {
     "reloginRequired": "La séance a expiré. Veuillez vous connecter à nouveau.",
     "turnstileExpired": "Vérification expirée, veuillez réessayer",
     "turnstileFailed": "La vérification a échoué, veuillez réessayer",
+    "captchaVerified": "Vérification terminée",
+    "captchaLoading": "Chargement de la vérification…",
+    "captchaClickToVerify": "Cliquez pour terminer la vérification",
+    "captchaVerifying": "Vérification en cours…",
     "completeVerification": "Veuillez compléter la vérification",
     "verifyYourEmail": "Vérifier votre courriel",
     "sessionExpired": "Session expirée",
@@ -597,6 +610,8 @@ export default {
     "quotaAmount": "Montant du contingent (USD)",
     "quotaAmountPlaceholder": "Inscrivez la limite de contingent en USD",
     "quotaAmountHint": "Définissez le montant maximal que cette clé peut dépenser. 0 = illimité.",
+    "invalidNumericLimit": "Les limites de quota et de débit doivent être des nombres finis non négatifs",
+    "invalidExpirationDate": "Veuillez sélectionner une date d'expiration valide",
     "quotaUsed": "Quota utilisé",
     "reset": "Réinitialiser",
     "resetQuotaUsed": "Rétablir le quota utilisé à 0",
@@ -1180,6 +1195,31 @@ export default {
       "sendCode": "Code d'envoi",
       "codeSent": "Code de vérification envoyé à votre courriel",
       "sendCodeFailed": "Impossible d'envoyer le code de vérification"
+    },
+    "passkey": {
+      "title": "Clés d'accès",
+      "description": "Utilisez Face ID, Touch ID, Windows Hello ou une clé de sécurité pour vous connecter sans mot de passe.",
+      "add": "Ajouter une clé d'accès",
+      "continue": "Créer une clé d'accès",
+      "name": "Nom de la clé d'accès",
+      "namePlaceholder": "Par exemple, MacBook Touch ID",
+      "passwordPlaceholder": "Saisissez votre mot de passe actuel pour confirmer",
+      "empty": "Aucune clé d'accès n'est encore enregistrée.",
+      "synced": "Synchronisée",
+      "createdAt": "Créée le {date}",
+      "lastUsed": "Dernière utilisation le {date}",
+      "featureDisabled": "Les clés d'accès n'ont pas été configurées par l'administrateur.",
+      "unsupported": "Ce navigateur ou cet appareil ne prend pas en charge les clés d'accès.",
+      "loadFailed": "Échec du chargement des clés d'accès.",
+      "added": "Clé d'accès ajoutée.",
+      "addFailed": "Échec de l'ajout de la clé d'accès.",
+      "renamePrompt": "Saisissez un nouveau nom pour cette clé d'accès",
+      "renamed": "Clé d'accès renommée.",
+      "renameFailed": "Échec du renommage de la clé d'accès.",
+      "deleteTitle": "Supprimer la clé d'accès",
+      "deleteConfirm": "Supprimer « {name} » ? Vous ne pourrez plus l'utiliser pour vous connecter.",
+      "deleted": "Clé d'accès supprimée.",
+      "deleteFailed": "Échec de la suppression de la clé d'accès."
     },
     "balanceNotify": {
       "title": "Solde Faible notification",

@@ -64,7 +64,15 @@ func (s *ProxyProbeServiceSuite) setupProxyServer(handler http.HandlerFunc) {
 		AllowPrivateHosts:  s.prober.allowPrivateHosts,
 	})
 	require.NoError(s.T(), err)
-	transport, ok := client.Transport.(*http.Transport)
+	rt := client.Transport
+	for {
+		unwrapper, ok := rt.(interface{ Unwrap() http.RoundTripper })
+		if !ok {
+			break
+		}
+		rt = unwrapper.Unwrap()
+	}
+	transport, ok := rt.(*http.Transport)
 	require.True(s.T(), ok, "expected *http.Transport")
 	s.transport = transport
 

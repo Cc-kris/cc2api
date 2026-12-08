@@ -21,7 +21,7 @@ func TestRegisterSettingsRoutesExposesDedicatedBreakerGetAndPut(t *testing.T) {
 	handlers := &handler.Handlers{Admin: &handler.AdminHandlers{
 		Setting: adminhandler.NewSettingHandler(svc, nil, nil, nil, nil, nil, nil),
 	}}
-	registerSettingsRoutes(router.Group("/api/v1/admin"), handlers)
+	registerSettingsRoutes(router.Group("/api/v1/admin"), handlers, nil)
 
 	const path = "/api/v1/admin/settings/openai-apikey-health-breaker"
 	found := map[string]bool{}

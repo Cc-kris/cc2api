@@ -27,7 +27,7 @@
           </div>
 
           <!-- Body -->
-          <div class="modal-body">
+          <div ref="modalBodyRef" class="modal-body">
             <slot></slot>
           </div>
 
@@ -78,6 +78,7 @@ const dialogInstance = Symbol('dialog')
 
 // 焦点管理
 const dialogRef = ref<HTMLElement | null>(null)
+const modalBodyRef = ref<HTMLElement | null>(null)
 let previousActiveElement: HTMLElement | null = null
 let scrollLocked = false
 let stackRegistered = false
@@ -239,6 +240,9 @@ function enterDialog(): void {
   // 等待 DOM 更新后把焦点放进对话框。
   void nextTick(() => {
     if (!props.show) return
+    if (modalBodyRef.value) {
+      modalBodyRef.value.scrollTop = 0
+    }
     // 同一 tick 内又打开了更上层对话框时，把首焦点留给它。
     if (openDialogStack[openDialogStack.length - 1] !== dialogInstance) return
     const root = dialogRef.value

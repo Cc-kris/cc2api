@@ -12,8 +12,11 @@ const (
 
 // Role constants
 const (
-	RoleAdmin = "admin"
-	RoleUser  = "user"
+	RoleAdmin    = "admin"
+	RoleUser     = "user"
+	RoleOps      = "ops"
+	RoleBusiness = "business"
+	RoleSupport  = "support"
 )
 
 // Platform constants
