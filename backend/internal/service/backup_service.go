@@ -569,37 +569,33 @@ func (s *BackupService) uploadManifested(ctx context.Context, store BackupObject
 	if err != nil {
 		return total, digest, err
 	}
-	readers := make([]io.Reader, 0, len(parts))
-	closers := make([]io.Closer, 0, len(parts))
-	aggregateLength := int64(0)
-	allComplete := true
-	for _, p := range parts {
-		if p.Status != "complete" {
-			allComplete = false
-			continue
+	uploadErr := func() error {
+		file, err := materializeBackupAggregate(ctx, store, key, parts, partNo-1, total, digest, newBackupAggregateFile)
+		if err != nil {
+			return err
 		}
-		partBody, openErr := store.DownloadPart(ctx, key, p.PartNo)
-		if openErr != nil {
-			return total, digest, openErr
+		defer removeBackupAggregateFile(file)
+		var uploaded int64
+		if sized, ok := store.(sizedBackupObjectStore); ok {
+			// Preserve *os.File's Seek method: the SDK needs it to rewind
+			// after a retryable transport or object-storage error.
+			uploaded, err = sized.UploadWithLength(ctx, key, file, "application/gzip", total)
+		} else {
+			uploaded, err = store.Upload(ctx, key, file, "application/gzip")
 		}
-		readers = append(readers, partBody)
-		closers = append(closers, partBody)
-		aggregateLength += p.SizeBytes
-	}
-	var uploadErr error
-	if sized, ok := store.(sizedBackupObjectStore); ok && allComplete && aggregateLength == total {
-		// Stream the aggregate object with an explicit length so the whole
-		// backup never has to be held in memory.
-		_, uploadErr = sized.UploadWithLength(ctx, key, io.MultiReader(readers...), "application/gzip", aggregateLength)
-	} else {
-		_, uploadErr = store.Upload(ctx, key, io.MultiReader(readers...), "application/gzip")
-	}
-	for _, closer := range closers {
-		_ = closer.Close()
-	}
+		if err == nil && uploaded != total {
+			err = fmt.Errorf("aggregate upload size mismatch: got %d, want %d", uploaded, total)
+		}
+		return err
+	}()
 	if uploadErr != nil {
 		msg := uploadErr.Error()
-		_ = s.backupRepo.UpdateBackupManifest(ctx, backupID, "failed", total, digest, &msg, nil)
+		// Persist failure even if cancellation ended the upload context.
+		failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.backupRepo.UpdateBackupManifest(failureCtx, backupID, "failed", total, digest, &msg, nil); err != nil {
+			return total, digest, fmt.Errorf("aggregate upload: %w; persist failed manifest: %v", uploadErr, err)
+		}
 		return total, digest, uploadErr
 	}
 	now := time.Now()
