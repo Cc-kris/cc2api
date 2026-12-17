@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
@@ -18,10 +20,25 @@ import (
 const (
 	requestBodyReadInitCap    = 512
 	requestBodyReadMaxInitCap = 1 << 20
-	// maxDecompressedBodySize limits the decompressed request body to 64 MB
-	// to prevent decompression bomb attacks.
-	maxDecompressedBodySize = 64 << 20
 )
+
+// maxDecompressedBodySize limits the decompressed request body to 64 MB
+// to prevent decompression bomb attacks.
+//
+// It can be raised at runtime via SUB2API_MAX_NORMALIZED_BODY_SIZE (bytes)
+// for deployments whose clients legitimately send very large JSON bodies
+// (e.g. base64-encoded screenshots). The runtime value is resolved once at
+// package init; invalid values fall back to the default.
+const defaultMaxDecompressedBodySize = 64 << 20
+
+var maxDecompressedBodySize = func() int64 {
+	if raw := strings.TrimSpace(os.Getenv("SUB2API_MAX_NORMALIZED_BODY_SIZE")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMaxDecompressedBodySize
+}()
 
 const RequestBodyTooLargeClientMessage = "上传的图片太大，请压缩上传的图片"
 
@@ -189,8 +206,13 @@ func ReadLenientJSONRequestBodyWithPrealloc(req *http.Request, maxNormalizedByte
 }
 
 func NormalizeLenientJSONRequestBody(body []byte, maxNormalizedBytes int64) ([]byte, error) {
-	// The route can set a lower limit, but cannot raise the existing hard cap.
-	if maxNormalizedBytes <= 0 || maxNormalizedBytes > maxDecompressedBodySize {
+	// The route limit governs the normalized size; callers that pass zero fall
+	// back to the package default. The clamp to maxDecompressedBodySize used to
+	// cap every JSON route at 64 MB regardless of configuration, which rejected
+	// legitimate large bodies (e.g. multi-image base64 screenshots) on routes
+	// configured for 512 MB. Decompression-bomb protection lives in
+	// decompressRequestBody, which still enforces maxDecompressedBodySize.
+	if maxNormalizedBytes <= 0 {
 		maxNormalizedBytes = maxDecompressedBodySize
 	}
 	if len(body) >= jsonUTF8BOMLen && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf {
