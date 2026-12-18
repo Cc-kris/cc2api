@@ -322,7 +322,7 @@ func TestOpenAIGatewayService_Forward_WSv2_ImageGenerationCountsOutputs(t *testi
 	require.Equal(t, "final-image", gjson.GetBytes(rec.Body.Bytes(), "output.0.result").String())
 
 	received := <-receivedCh
-	require.Equal(t, openAIImagesResponsesMainModel, gjson.Get(received, "model").String())
+	require.Equal(t, "gpt-5.4-mini", gjson.Get(received, "model").String())
 	require.Equal(t, "gpt-image-2", gjson.Get(received, `tools.#(type=="image_generation").model`).String())
 	require.Equal(t, "png", gjson.Get(received, `tools.#(type=="image_generation").output_format`).String())
 	require.False(t, gjson.Get(received, `tools.#(type=="image_generation").format`).Exists())

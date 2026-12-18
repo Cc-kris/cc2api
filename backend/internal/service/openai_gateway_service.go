@@ -3198,7 +3198,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool model")
 		}
-		if normalizeOpenAIResponsesImageOnlyModel(decoded) {
+		if normalizeOpenAIResponsesImageOnlyModel(decoded, reqModel) {
 			markDecodedModified()
 			if model, ok := decoded["model"].(string); ok {
 				upstreamModel = strings.TrimSpace(model)
