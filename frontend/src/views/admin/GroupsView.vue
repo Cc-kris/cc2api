@@ -4963,6 +4963,8 @@ const handleCreateGroup = async () => {
 
 const handleEdit = async (group: SimpleModeGroupResponse) => {
   if (authStore?.runModePending || (isSimpleMode.value && group.platform === "composite")) return;
+  const generation = ++editCodexManifestGeneration.value;
+  const groupId = group.id;
   editingGroup.value = group;
   if (isSimpleMode.value) {
     editForm.name = group.name;
@@ -5049,9 +5051,16 @@ const handleEdit = async (group: SimpleModeGroupResponse) => {
     group.platform,
   );
   // 加载模型路由规则（异步加载账号名称）
-  editModelRoutingRules.value = await convertApiFormatToRoutingRules(
+  const routingRules = await convertApiFormatToRoutingRules(
     group.model_routing,
   );
+  if (
+    editCodexManifestGeneration.value !== generation ||
+    editingGroup.value?.id !== groupId
+  ) {
+    return;
+  }
+  editModelRoutingRules.value = routingRules;
   resetModelsListState(editModelsListState, group.models_list_config);
   loadModelsListCandidates("edit", group.id, group.platform);
   // 固定账号 manifest 配置：回显配置并异步解析已存账号名称（失败显示 #<id>）
@@ -5062,8 +5071,6 @@ const handleEdit = async (group: SimpleModeGroupResponse) => {
     account_ids: [...(savedCodexManifestConfig.account_ids ?? [])],
     fallback_to_scheduler: savedCodexManifestConfig.fallback_to_scheduler ?? false,
   };
-  const generation = ++editCodexManifestGeneration.value;
-  const groupId = group.id;
   editCodexManifestAccountNames.value = {};
   for (const id of editCodexManifestConfig.value.account_ids) {
     adminAPI.accounts
