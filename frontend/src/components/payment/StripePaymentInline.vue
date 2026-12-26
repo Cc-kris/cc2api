@@ -23,11 +23,11 @@
               </div>
               <div v-if="amount > 0" class="flex justify-between">
                 <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.amount') }}</span>
-                <span class="font-medium text-gray-900 dark:text-white">{{ orderType === 'balance' ? '$' : '¥' }}{{ amount.toFixed(2) }}</span>
+                <span class="font-medium text-gray-900 dark:text-white">{{ orderType === 'balance' ? '$' + amount.toFixed(2) : formatGatewayAmount(amount) }}</span>
               </div>
               <div class="flex justify-between">
                 <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.payAmount') }}</span>
-                <span class="font-medium text-gray-900 dark:text-white">¥{{ payAmount.toFixed(2) }}</span>
+                <span class="font-medium text-gray-900 dark:text-white">{{ formatGatewayAmount(payAmount) }}</span>
               </div>
             </div>
           </div>
@@ -40,7 +40,7 @@
       <div class="card overflow-hidden">
         <div class="bg-gradient-to-br from-[#635bff] to-[#4f46e5] px-6 py-5 text-center">
           <p class="text-sm font-medium text-indigo-200">{{ t('payment.actualPay') }}</p>
-          <p class="mt-1 text-3xl font-bold text-white">¥{{ payAmount.toFixed(2) }}</p>
+          <p class="mt-1 text-3xl font-bold text-white">{{ formatGatewayAmount(payAmount) }}</p>
         </div>
       </div>
       <!-- Stripe Payment Element -->
@@ -64,13 +64,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, nextTick } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import { paymentAPI } from '@/api/payment'
 import { useAppStore } from '@/stores'
 import { getPaymentPopupFeatures } from '@/components/payment/providerConfig'
+import { formatPaymentAmount } from '@/components/payment/currency'
 import type { Stripe, StripeElements } from '@stripe/stripe-js'
 import Icon from '@/components/icons/Icon.vue'
 
@@ -84,6 +85,7 @@ const props = defineProps<{
   orderType?: 'balance' | 'subscription'
   publishableKey: string
   payAmount: number
+  currency?: string
 }>()
 
 const emit = defineEmits<{ success: []; done: []; back: []; redirect: [orderId: number, payUrl: string] }>()
@@ -104,17 +106,32 @@ const selectedType = ref('')
 
 let stripeInstance: Stripe | null = null
 let elementsInstance: StripeElements | null = null
+let disposed = false
+let popupReadyListener: ((event: MessageEvent) => void) | null = null
+
+function formatGatewayAmount(value: number): string {
+  return formatPaymentAmount(value, props.currency)
+}
+
+function cleanupPopupListener() {
+  if (popupReadyListener) {
+    window.removeEventListener('message', popupReadyListener)
+    popupReadyListener = null
+  }
+}
 
 onMounted(async () => {
   try {
     const { loadStripe } = await import('@stripe/stripe-js')
+    if (disposed) return
     const stripe = await loadStripe(props.publishableKey)
+    if (disposed) return
     if (!stripe) { initError.value = t('payment.stripeLoadFailed'); return }
 
     stripeInstance = stripe
     loading.value = false
     await nextTick()
-    if (!stripeMount.value) return
+    if (disposed || !stripeMount.value) return
 
     const isDark = document.documentElement.classList.contains('dark')
     const elements = stripe.elements({
@@ -127,15 +144,26 @@ onMounted(async () => {
       paymentMethodOrder: ['alipay', 'wechat_pay', 'card', 'link'],
     } as Record<string, unknown>)
     paymentElement.mount(stripeMount.value)
-    paymentElement.on('ready', () => { ready.value = true })
+    paymentElement.on('ready', () => {
+      if (!disposed) ready.value = true
+    })
     paymentElement.on('change', (event: { value: { type: string } }) => {
-      selectedType.value = event.value.type
+      if (!disposed) selectedType.value = event.value.type
     })
   } catch (err: unknown) {
-    initError.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.stripeLoadFailed'))
+    if (!disposed) {
+      initError.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.stripeLoadFailed'))
+    }
   } finally {
-    loading.value = false
+    if (!disposed) {
+      loading.value = false
+    }
   }
+})
+
+onUnmounted(() => {
+  disposed = true
+  cleanupPopupListener()
 })
 
 async function handlePay() {
@@ -149,19 +177,22 @@ async function handlePay() {
         order_id: String(props.orderId),
         method: selectedType.value,
         amount: String(props.payAmount),
+        currency: props.currency || undefined,
       },
     }).href
     const popup = window.open(popupUrl, 'paymentPopup', getPaymentPopupFeatures())
 
+    cleanupPopupListener()
     const onReady = (event: MessageEvent) => {
       if (event.source !== popup || event.data?.type !== 'STRIPE_POPUP_READY') return
-      window.removeEventListener('message', onReady)
+      cleanupPopupListener()
       popup?.postMessage({
         type: 'STRIPE_POPUP_INIT',
         clientSecret: props.clientSecret,
         publishableKey: props.publishableKey,
       }, window.location.origin)
     }
+    popupReadyListener = onReady
     window.addEventListener('message', onReady)
 
     emit('redirect', props.orderId, popupUrl)
@@ -179,6 +210,7 @@ async function handlePay() {
       },
       redirect: 'if_required',
     })
+    if (disposed) return
     if (stripeError) {
       error.value = stripeError.message || t('payment.result.failed')
     } else {
@@ -186,9 +218,13 @@ async function handlePay() {
       emit('success')
     }
   } catch (err: unknown) {
-    error.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.result.failed'))
+    if (!disposed) {
+      error.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.result.failed'))
+    }
   } finally {
-    submitting.value = false
+    if (!disposed) {
+      submitting.value = false
+    }
   }
 }
 
