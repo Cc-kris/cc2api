@@ -60,4 +60,54 @@ describe('IpGeoCell', () => {
     expect(link.attributes('rel')).toBe('noopener noreferrer')
     expect(wrapper.find('[data-testid="ip-geo-refresh"]').exists()).toBe(true)
   })
+
+  it('ignores in-flight lookup response after ip prop changes to another IP', async () => {
+    let resolveIpA: (value: Response) => void = () => {}
+    fetchMock.mockReturnValueOnce(new Promise((resolve) => { resolveIpA = resolve }))
+
+    const wrapper = mount(IpGeoCell, {
+      props: { ip: '1.1.1.1', enabled: true },
+    })
+
+    await wrapper.get('[data-testid="ip-geo-fetch"]').trigger('click')
+    expect(wrapper.find('[data-testid="ip-geo-loading"]').exists()).toBe(true)
+
+    await wrapper.setProps({ ip: '8.8.4.4' })
+    expect(wrapper.find('[data-testid="ip-geo-fetch"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="ip-geo-loading"]').exists()).toBe(false)
+
+    resolveIpA({
+      ok: true,
+      json: async () => ({ ip: '1.1.1.1', country: 'Australia', city: 'Sydney' }),
+    } as Response)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="ip-geo-label"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Australia')
+    expect(wrapper.text()).not.toContain('Sydney')
+  })
+
+  it('ignores in-flight lookup response after enabled flips to false', async () => {
+    let resolveLookup: (value: Response) => void = () => {}
+    fetchMock.mockReturnValueOnce(new Promise((resolve) => { resolveLookup = resolve }))
+
+    const wrapper = mount(IpGeoCell, {
+      props: { ip: '9.9.9.9', enabled: true },
+    })
+
+    await wrapper.get('[data-testid="ip-geo-fetch"]').trigger('click')
+    expect(wrapper.find('[data-testid="ip-geo-loading"]').exists()).toBe(true)
+
+    await wrapper.setProps({ enabled: false })
+    resolveLookup({
+      ok: true,
+      json: async () => ({ ip: '9.9.9.9', country: 'Switzerland', city: 'Zurich' }),
+    } as Response)
+    await flushPromises()
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    expect(setupState.status).toBe('idle')
+    expect(setupState.geoData).toBeNull()
+    expect(wrapper.find('[data-testid="ip-geo-label"]').exists()).toBe(false)
+  })
 })

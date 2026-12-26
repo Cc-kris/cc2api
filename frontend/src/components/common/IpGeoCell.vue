@@ -64,7 +64,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   getCachedIpGeo,
@@ -126,21 +126,33 @@ function syncFromCache() {
 }
 
 watch(
-  [() => props.enabled, normalizedIp, ipGeoCacheVersion],
+  [() => props.enabled, normalizedIp],
   () => {
+    ++reqSeq
+    status.value = 'idle'
+    geoData.value = null
     syncFromCache()
   },
   { immediate: true },
 )
 
+watch(ipGeoCacheVersion, () => {
+  syncFromCache()
+})
+
+onBeforeUnmount(() => {
+  ++reqSeq
+})
+
 async function fetchGeo(force: boolean) {
-  if (!props.enabled || !normalizedIp.value || isPrivate.value || status.value === 'loading') {
+  const requestedIp = normalizedIp.value
+  if (!props.enabled || !requestedIp || isPrivate.value || status.value === 'loading') {
     return
   }
   const seq = ++reqSeq
   status.value = 'loading'
-  const res = await lookupIpGeo(normalizedIp.value, { force })
-  if (seq !== reqSeq) return
+  const res = await lookupIpGeo(requestedIp, { force })
+  if (seq !== reqSeq || !props.enabled || normalizedIp.value !== requestedIp) return
   if (res.status === 'private') {
     status.value = 'private'
     geoData.value = null
