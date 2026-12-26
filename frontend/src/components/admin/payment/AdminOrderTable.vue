@@ -1,6 +1,6 @@
 <template>
   <div class="space-y-4">
-    <div class="card p-4">
+    <div v-if="!hideFilters" class="card p-4">
       <div class="flex flex-wrap items-center gap-3">
         <div class="flex-1 sm:max-w-64">
           <input
@@ -47,18 +47,39 @@
         <span class="font-mono text-sm">#{{ value }}</span>
       </template>
 
+      <template #cell-out_trade_no="{ value }">
+        <span class="text-sm text-gray-900 dark:text-white">{{ value }}</span>
+      </template>
+
+      <template v-if="showUser" #cell-user_email="{ value, row }">
+        <div class="text-sm">
+          <span class="text-gray-900 dark:text-white">{{ value || row.user_name || '#' + row.user_id }}</span>
+          <span v-if="row.user_notes" class="ml-1 text-xs text-gray-400">({{ row.user_notes }})</span>
+        </div>
+      </template>
+
       <template #cell-user_id="{ value }">
         <span class="text-sm text-gray-600 dark:text-gray-400">#{{ value }}</span>
       </template>
 
       <template #cell-pay_amount="{ value, row }">
         <div class="text-sm">
-          <span class="font-medium text-gray-900 dark:text-white">¥{{ value.toFixed(2) }}</span>
+          <span class="font-medium text-gray-900 dark:text-white">
+            {{ formatPayAmount(value, row.currency) }}
+          </span>
+          <span v-if="row.currency" class="ml-1 text-[11px] text-gray-400">{{ row.currency }}</span>
           <span v-if="row.fee_rate > 0" class="ml-1 text-xs text-gray-400" :title="t('payment.orders.fee') + ': ' + row.fee_rate + '%'">
             ({{ row.fee_rate }}%)
           </span>
           <div v-if="row.amount !== row.pay_amount" class="text-xs text-gray-500">
-            {{ t('payment.orders.creditedAmount') }}: {{ row.order_type === 'balance' ? '$' : '¥' }}{{ row.amount.toFixed(2) }}
+            {{ t('payment.orders.creditedAmount') }}: {{ formatCreditedAmount(row) }}
+          </div>
+          <div v-if="row.bonus_amount && row.bonus_amount > 0" class="text-xs text-emerald-600 dark:text-emerald-400">
+            {{ t('payment.admin.bonusAmount') }}: ${{ Number(row.bonus_amount).toFixed(2) }}
+          </div>
+          <div v-if="row.fx_rate_to_usd != null && row.fx_rate_to_usd !== ''" class="text-[11px] text-gray-400">
+            {{ t('payment.admin.fxRateLabel') }}: {{ row.fx_rate_to_usd }}
+            <span v-if="row.fx_rate_version_id != null">(v{{ row.fx_rate_version_id }})</span>
           </div>
         </div>
       </template>
@@ -86,47 +107,49 @@
       </template>
 
       <template #cell-actions="{ row }">
-        <div class="flex items-center gap-2">
-          <button
-            @click="emit('detail', row)"
-            class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-50 hover:text-gray-700 dark:hover:bg-gray-800/50 dark:hover:text-gray-300"
-          >
-            <Icon name="eye" size="sm" />
-            <span class="text-xs">{{ t('common.view') }}</span>
-          </button>
-          <button
-            v-if="row.status === 'PENDING'"
-            @click="emit('cancel', row)"
-            class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-yellow-50 hover:text-yellow-600 dark:hover:bg-yellow-900/20 dark:hover:text-yellow-400"
-          >
-            <Icon name="x" size="sm" />
-            <span class="text-xs">{{ t('payment.orders.cancel') }}</span>
-          </button>
-          <button
-            v-if="row.status === 'FAILED'"
-            @click="emit('retry', row)"
-            class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-900/20 dark:hover:text-blue-400"
-          >
-            <Icon name="refresh" size="sm" />
-            <span class="text-xs">{{ t('payment.admin.retry') }}</span>
-          </button>
-          <button
-            v-if="canRefundRow(row)"
-            @click="emit('refund', row)"
-            class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
-          >
-            <Icon name="dollar" size="sm" />
-            <span class="text-xs">{{ t('payment.admin.refund') }}</span>
-          </button>
-        </div>
+        <slot name="actions" :row="row">
+          <div class="flex items-center gap-2">
+            <button
+              @click="emit('detail', row)"
+              class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-50 hover:text-gray-700 dark:hover:bg-gray-800/50 dark:hover:text-gray-300"
+            >
+              <Icon name="eye" size="sm" />
+              <span class="text-xs">{{ t('common.view') }}</span>
+            </button>
+            <button
+              v-if="row.status === 'PENDING'"
+              @click="emit('cancel', row)"
+              class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-yellow-50 hover:text-yellow-600 dark:hover:bg-yellow-900/20 dark:hover:text-yellow-400"
+            >
+              <Icon name="x" size="sm" />
+              <span class="text-xs">{{ t('payment.orders.cancel') }}</span>
+            </button>
+            <button
+              v-if="row.status === 'FAILED'"
+              @click="emit('retry', row)"
+              class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-900/20 dark:hover:text-blue-400"
+            >
+              <Icon name="refresh" size="sm" />
+              <span class="text-xs">{{ t('payment.admin.retry') }}</span>
+            </button>
+            <button
+              v-if="canRefundRow(row)"
+              @click="emit('refund', row)"
+              class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
+            >
+              <Icon name="dollar" size="sm" />
+              <span class="text-xs">{{ t('payment.admin.refund') }}</span>
+            </button>
+          </div>
+        </slot>
       </template>
     </DataTable>
 
     <Pagination
-      v-if="total > 0"
-      :page="page"
+      v-if="total && total > 0"
+      :page="page ?? 1"
       :total="total"
-      :page-size="pageSize"
+      :page-size="pageSize ?? 20"
       @update:page="emit('update:page', $event)"
       @update:pageSize="emit('update:pageSize', $event)"
     />
@@ -143,15 +166,18 @@ import Pagination from '@/components/common/Pagination.vue'
 import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { statusBadgeClass, canRefund, formatOrderDateTime } from '@/components/payment/orderUtils'
+import { formatPaymentAmount } from '@/components/payment/currency'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
-defineProps<{
+const props = defineProps<{
   orders: PaymentOrder[]
   loading: boolean
-  page: number
-  pageSize: number
-  total: number
+  page?: number
+  pageSize?: number
+  total?: number
+  showUser?: boolean
+  hideFilters?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -183,16 +209,26 @@ function emitFiltersChanged() {
   })
 }
 
-const columns = computed<Column[]>(() => [
-  { key: 'id', label: t('payment.orders.orderId') },
-  { key: 'user_id', label: t('payment.orders.userId') },
-  { key: 'pay_amount', label: t('payment.orders.payAmount') },
-  { key: 'payment_type', label: t('payment.orders.paymentMethod') },
-  { key: 'status', label: t('payment.orders.status') },
-  { key: 'order_type', label: t('payment.orders.orderType') },
-  { key: 'created_at', label: t('payment.orders.createdAt') },
-  { key: 'actions', label: t('payment.orders.actions') },
-])
+const columns = computed<Column[]>(() => {
+  const cols: Column[] = [
+    { key: 'id', label: t('payment.orders.orderId') },
+    { key: 'out_trade_no', label: t('payment.orders.orderNo') },
+  ]
+  if (props.showUser) {
+    cols.push({ key: 'user_email', label: t('payment.admin.colUser') })
+  } else {
+    cols.push({ key: 'user_id', label: t('payment.orders.userId') })
+  }
+  cols.push(
+    { key: 'pay_amount', label: t('payment.orders.payAmount') },
+    { key: 'payment_type', label: t('payment.orders.paymentMethod') },
+    { key: 'status', label: t('payment.orders.status') },
+    { key: 'order_type', label: t('payment.orders.orderType') },
+    { key: 'created_at', label: t('payment.orders.createdAt') },
+    { key: 'actions', label: t('payment.orders.actions') },
+  )
+  return cols
+})
 
 const statusFilterOptions = computed(() => [
   { value: '', label: t('payment.admin.allStatuses') },
@@ -221,6 +257,16 @@ const orderTypeFilterOptions = computed(() => [
   { value: 'balance', label: t('payment.admin.balanceOrder') },
   { value: 'subscription', label: t('payment.admin.subscriptionOrder') },
 ])
+
+function formatPayAmount(value: number, currency?: string): string {
+  return formatPaymentAmount(value, currency, locale?.value)
+}
+
+function formatCreditedAmount(order: PaymentOrder): string {
+  return order.order_type === 'balance'
+    ? `$${Number(order.amount || 0).toFixed(2)}`
+    : formatPaymentAmount(Number(order.amount || 0), order.currency, locale?.value)
+}
 
 function canRefundRow(order: PaymentOrder): boolean {
   return canRefund(order.status)

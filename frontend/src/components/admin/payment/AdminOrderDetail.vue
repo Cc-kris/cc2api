@@ -19,19 +19,35 @@
         </div>
         <div>
           <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.orders.baseAmount') }}</p>
-          <p class="text-sm font-medium text-gray-900 dark:text-white">¥{{ baseAmount.toFixed(2) }}</p>
+          <p class="text-sm font-medium text-gray-900 dark:text-white">{{ formatPayAmount(baseAmount, order.currency) }}</p>
         </div>
         <div v-if="order.fee_rate > 0">
           <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.orders.fee') }} ({{ order.fee_rate }}%)</p>
-          <p class="text-sm font-medium text-gray-900 dark:text-white">¥{{ feeAmount.toFixed(2) }}</p>
+          <p class="text-sm font-medium text-gray-900 dark:text-white">{{ formatPayAmount(feeAmount, order.currency) }}</p>
         </div>
         <div>
           <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.orders.payAmount') }}</p>
-          <p class="text-sm font-medium text-gray-900 dark:text-white">¥{{ order.pay_amount.toFixed(2) }}</p>
+          <p class="text-sm font-medium text-gray-900 dark:text-white">
+            {{ formatPayAmount(order.pay_amount, order.currency) }}
+            <span v-if="order.currency" class="ml-1 text-xs font-normal text-gray-400">{{ order.currency }}</span>
+          </p>
         </div>
         <div v-if="order.amount !== order.pay_amount">
           <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.orders.creditedAmount') }}</p>
-          <p class="text-sm font-medium text-gray-900 dark:text-white">{{ order.order_type === 'balance' ? '$' : '¥' }}{{ order.amount.toFixed(2) }}</p>
+          <p class="text-sm font-medium text-gray-900 dark:text-white">{{ order.order_type === 'balance' ? '$' + order.amount.toFixed(2) : formatPayAmount(order.amount, order.currency) }}</p>
+        </div>
+        <div v-if="order.bonus_amount && order.bonus_amount > 0">
+          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.bonusAmount') }}</p>
+          <p class="text-sm font-medium text-emerald-600 dark:text-emerald-400">${{ Number(order.bonus_amount).toFixed(2) }}</p>
+        </div>
+        <div v-if="order.fx_rate_to_usd != null && order.fx_rate_to_usd !== ''">
+          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.fxRateLabel') }}</p>
+          <p class="text-sm font-medium text-gray-900 dark:text-white">
+            {{ order.fx_rate_to_usd }}
+            <span v-if="order.fx_rate_version_id != null" class="ml-1 text-xs font-normal text-gray-400">
+              ({{ t('payment.admin.cnyVersionLabel', { id: order.fx_rate_version_id }) }})
+            </span>
+          </p>
         </div>
         <div>
           <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.orders.paymentMethod') }}</p>
@@ -77,7 +93,7 @@
         <div class="grid grid-cols-2 gap-2 text-sm">
           <div>
             <span class="text-red-600 dark:text-red-400">{{ t('payment.admin.refundAmount') }}:</span>
-            <span class="ml-1 font-medium text-red-700 dark:text-red-300">{{ order.order_type === 'balance' ? '$' : '¥' }}{{ order.refund_amount.toFixed(2) }}</span>
+            <span class="ml-1 font-medium text-red-700 dark:text-red-300">{{ order.order_type === 'balance' ? '$' + order.refund_amount.toFixed(2) : formatPayAmount(order.refund_amount, order.currency) }}</span>
           </div>
           <div v-if="order.refund_reason" class="col-span-2">
             <span class="text-red-600 dark:text-red-400">{{ t('payment.admin.refundReason') }}:</span>
@@ -119,8 +135,13 @@ import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import type { PaymentOrder } from '@/types/payment'
 import { statusBadgeClass, canRefund as canRefundStatus, formatOrderDateTime } from '@/components/payment/orderUtils'
+import { formatPaymentAmount } from '@/components/payment/currency'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+
+function formatPayAmount(amount: number, currency?: string): string {
+  return formatPaymentAmount(amount, currency, locale?.value)
+}
 
 const props = defineProps<{
   show: boolean

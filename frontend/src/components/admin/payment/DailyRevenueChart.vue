@@ -1,8 +1,13 @@
 <template>
   <div class="card p-4">
-    <h3 class="mb-4 text-sm font-semibold text-gray-900 dark:text-white">
-      {{ t('payment.admin.dailyRevenue') }}
-    </h3>
+    <div class="mb-4 flex items-center justify-between gap-2">
+      <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+        {{ t('payment.admin.dailyRevenue') }}
+      </h3>
+      <span v-if="currency" class="rounded bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-600 dark:bg-dark-700 dark:text-gray-300">
+        {{ currency }}
+      </span>
+    </div>
     <div class="h-64">
       <div v-if="loading" class="flex h-full items-center justify-center">
         <LoadingSpinner size="md" />
@@ -33,13 +38,16 @@ import {
 } from 'chart.js'
 import { Line } from 'vue-chartjs'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
+import type { DailyStats } from '@/types/payment'
+import { getCurrencyAmount } from './dashboardCurrency'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Tooltip, Legend, Filler)
 
 const { t } = useI18n()
 
 const props = defineProps<{
-  data: { date: string; amount: number; count: number }[]
+  data: DailyStats[]
+  currency: string
   loading?: boolean
 }>()
 
@@ -49,8 +57,10 @@ const chartData = computed(() => {
     labels: props.data.map(d => d.date),
     datasets: [
       {
-        label: t('payment.admin.revenue'),
-        data: props.data.map(d => d.amount),
+        label: props.currency
+          ? `${t('payment.admin.revenue')} (${props.currency})`
+          : t('payment.admin.revenue'),
+        data: props.data.map(d => (props.currency ? getCurrencyAmount(d.amount, props.currency) : 0)),
         borderColor: 'rgb(59, 130, 246)',
         backgroundColor: 'rgba(59, 130, 246, 0.1)',
         fill: true,
@@ -60,7 +70,7 @@ const chartData = computed(() => {
       },
       {
         label: t('payment.admin.orderCount'),
-        data: props.data.map(d => d.count),
+        data: props.data.map(d => Number(d.count) || 0),
         borderColor: 'rgb(16, 185, 129)',
         backgroundColor: 'rgba(16, 185, 129, 0.1)',
         fill: false,
@@ -73,7 +83,7 @@ const chartData = computed(() => {
   }
 })
 
-const chartOptions = {
+const chartOptions = computed(() => ({
   responsive: true,
   maintainAspectRatio: false,
   interaction: { mode: 'index' as const, intersect: false },
@@ -82,7 +92,10 @@ const chartOptions = {
       type: 'linear' as const,
       display: true,
       position: 'left' as const,
-      title: { display: true, text: t('payment.admin.revenue') },
+      title: {
+        display: true,
+        text: props.currency ? `${t('payment.admin.revenue')} (${props.currency})` : t('payment.admin.revenue'),
+      },
     },
     y1: {
       type: 'linear' as const,
@@ -95,5 +108,5 @@ const chartOptions = {
   plugins: {
     legend: { position: 'top' as const },
   }
-}
+}))
 </script>

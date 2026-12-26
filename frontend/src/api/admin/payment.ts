@@ -9,7 +9,10 @@ import type {
   PaymentOrder,
   PaymentChannel,
   SubscriptionPlan,
-  ProviderInstance
+  ProviderInstance,
+  RechargeBonusMode,
+  RechargeBonusTier,
+  SubscriptionCNYPreviewResponse,
 } from '@/types/payment'
 import type { BasePaginationResponse } from '@/types'
 
@@ -24,6 +27,11 @@ export interface AdminPaymentConfig {
   enabled_payment_types: string[]
   balance_disabled: boolean
   balance_recharge_multiplier: number
+  subscription_cny_conversion_enabled?: boolean
+  recharge_bonus_tiers?: RechargeBonusTier[]
+  recharge_bonus_mode?: RechargeBonusMode | string
+  recharge_bonus_notice?: string
+  alipay_mobile_precreate_deep_link?: boolean
   load_balance_strategy: string
   product_name_prefix: string
   product_name_suffix: string
@@ -42,6 +50,11 @@ export interface UpdatePaymentConfigRequest {
   enabled_payment_types?: string[]
   balance_disabled?: boolean
   balance_recharge_multiplier?: number
+  subscription_cny_conversion_enabled?: boolean
+  recharge_bonus_tiers?: RechargeBonusTier[]
+  recharge_bonus_mode?: RechargeBonusMode | string
+  recharge_bonus_notice?: string
+  alipay_mobile_precreate_deep_link?: boolean
   load_balance_strategy?: string
   product_name_prefix?: string
   product_name_suffix?: string
@@ -163,6 +176,13 @@ export const adminPaymentAPI = {
   /** Delete a subscription plan */
   deletePlan(id: number) {
     return apiClient.delete(`/admin/payment/plans/${id}`)
+  },
+
+  /** Preview CNY conversion for a subscription plan USD price */
+  getSubscriptionCNYPreview(priceUsd: number) {
+    return apiClient.get<SubscriptionCNYPreviewResponse>('/admin/payment/subscription-cny-preview', {
+      params: { price_usd: priceUsd },
+    })
   },
 
   // ==================== Provider Instances ====================

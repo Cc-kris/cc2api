@@ -9,6 +9,14 @@
           </div>
           <input v-model="filters.start_at" type="date" class="input w-full sm:w-44" :title="t('admin.affiliates.records.startAt')" @change="reloadFromFirstPage" />
           <input v-model="filters.end_at" type="date" class="input w-full sm:w-44" :title="t('admin.affiliates.records.endAt')" @change="reloadFromFirstPage" />
+          <Select
+            v-if="props.type === 'transfers'"
+            v-model="filters.type"
+            :options="transferTypeOptions"
+            class="w-44"
+            data-testid="transfer-type-filter"
+            @change="reloadFromFirstPage"
+          />
           <button class="btn btn-secondary px-2 md:px-3" :disabled="loading" :title="t('common.refresh')" @click="loadRecords">
             <Icon name="refresh" size="md" :class="loading ? 'animate-spin' : ''" />
           </button>
@@ -40,7 +48,7 @@
               :id="row.invitee_id"
               :email="row.invitee_email"
               :username="row.invitee_username"
-              :clickable="props.type !== 'transfers'"
+              :clickable="props.type !== 'transfers' && row.invitee_id != null"
               @open="openUserOverview"
             />
           </template>
@@ -53,29 +61,56 @@
               @open="openUserOverview"
             />
           </template>
+          <template #cell-action="{ row }">
+            <span
+              class="badge"
+              :class="row.action === 'offline_withdraw' ? 'badge-warning' : 'badge-info'"
+            >
+              {{ row.action === 'offline_withdraw'
+                ? t('admin.affiliates.records.actionOfflineWithdraw')
+                : t('admin.affiliates.records.actionTransfer') }}
+            </span>
+          </template>
+          <template #cell-actions="{ row }">
+            <button
+              v-if="props.type === 'transfers'"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :data-testid="`offline-withdraw-btn-${row.user_id}`"
+              @click="openOfflineWithdraw({ userId: row.user_id, email: row.user_email, username: row.username })"
+            >
+              {{ t('admin.affiliates.offlineWithdraw.actionButton') }}
+            </button>
+          </template>
           <template #cell-aff_code="{ row }">
             <span class="font-mono text-sm text-gray-700 dark:text-gray-300">{{ row.aff_code || '-' }}</span>
           </template>
           <template #cell-order="{ row }">
-            <div class="space-y-0.5">
+            <div v-if="row.order_id != null" class="space-y-0.5">
               <div class="font-mono text-sm text-gray-900 dark:text-white">#{{ row.order_id }}</div>
-              <div class="max-w-56 truncate text-sm text-gray-500 dark:text-dark-400">{{ row.out_trade_no }}</div>
+              <div class="max-w-56 truncate text-sm text-gray-500 dark:text-dark-400">{{ row.out_trade_no || '-' }}</div>
+            </div>
+            <div v-else class="space-y-0.5">
+              <span class="text-xs text-gray-500 dark:text-dark-400">{{ t('admin.affiliates.records.nonOrderSource') }}</span>
+              <div v-if="row.out_trade_no" class="max-w-56 truncate text-xs text-gray-400 dark:text-dark-500">{{ row.out_trade_no }}</div>
             </div>
           </template>
           <template #cell-payment_type="{ row }">
-            {{ t('payment.methods.' + row.payment_type, row.payment_type || '-') }}
+            {{ row.payment_type ? t('payment.methods.' + row.payment_type, row.payment_type) : '-' }}
           </template>
           <template #cell-order_status="{ row }">
-            <OrderStatusBadge :status="row.order_status" />
+            <OrderStatusBadge v-if="row.order_status" :status="row.order_status" />
+            <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
           </template>
           <template #cell-total_rebate="{ row }">
             <AmountText :value="row.total_rebate" />
           </template>
           <template #cell-order_amount="{ row }">
-            <AmountText :value="row.order_amount" />
+            <NullableAmountText :value="row.order_amount" />
           </template>
           <template #cell-pay_amount="{ row }">
-            <span class="text-sm text-gray-900 dark:text-white">¥{{ formatAmount(row.pay_amount) }}</span>
+            <span v-if="row.pay_amount != null" class="text-sm text-gray-900 dark:text-white">¥{{ formatAmount(row.pay_amount) }}</span>
+            <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
           </template>
           <template #cell-rebate_amount="{ row }">
             <AmountText :value="row.rebate_amount" strong />
@@ -136,8 +171,28 @@
           <OverviewStat :label="t('admin.affiliates.overview.availableQuota')" :value="'$' + formatAmount(selectedOverview.available_quota)" />
           <OverviewStat :label="t('admin.affiliates.overview.historyQuota')" :value="'$' + formatAmount(selectedOverview.history_quota)" />
         </div>
+        <div class="flex justify-end border-t border-gray-100 pt-3 dark:border-dark-700">
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            data-testid="overview-offline-withdraw-btn"
+            @click="openOfflineWithdraw({ userId: selectedOverview.user_id, email: selectedOverview.email, username: selectedOverview.username, availableQuota: selectedOverview.available_quota })"
+          >
+            {{ t('admin.affiliates.offlineWithdraw.actionButton') }}
+          </button>
+        </div>
       </div>
     </BaseDialog>
+
+    <AffiliateOfflineWithdrawDialog
+      :show="withdrawDialog.show"
+      :user-id="withdrawDialog.userId"
+      :user-email="withdrawDialog.userEmail"
+      :username="withdrawDialog.username"
+      :available-quota="withdrawDialog.availableQuota"
+      @close="withdrawDialog.show = false"
+      @success="handleWithdrawSuccess"
+    />
   </AppLayout>
 </template>
 
@@ -149,8 +204,10 @@ import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
 import OrderStatusBadge from '@/components/payment/OrderStatusBadge.vue'
+import AffiliateOfflineWithdrawDialog from './AffiliateOfflineWithdrawDialog.vue'
 import type { Column } from '@/components/common/types'
 import { useAppStore } from '@/stores/app'
 import { affiliatesAPI, type AffiliateInviteRecord, type AffiliateRebateRecord, type AffiliateTransferRecord, type AffiliateUserOverview, type ListAffiliateRecordsParams } from '@/api/admin/affiliates'
@@ -169,12 +226,25 @@ const { t } = useI18n()
 const appStore = useAppStore()
 const loading = ref(false)
 const records = ref<AffiliateRecord[]>([])
-const filters = reactive({ search: '', start_at: '', end_at: '' })
+const filters = reactive({ search: '', start_at: '', end_at: '', type: '' })
 const pagination = reactive({ page: 1, page_size: 20, total: 0 })
 const overviewDialog = ref(false)
 const overviewLoading = ref(false)
 const selectedOverview = ref<AffiliateUserOverview | null>(null)
+const withdrawDialog = reactive({
+  show: false,
+  userId: 0,
+  userEmail: '',
+  username: '',
+  availableQuota: null as number | null,
+})
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
+
+const transferTypeOptions = computed(() => [
+  { value: '', label: t('admin.affiliates.records.allTypes') },
+  { value: 'transfer', label: t('admin.affiliates.records.actionTransfer') },
+  { value: 'offline_withdraw', label: t('admin.affiliates.records.actionOfflineWithdraw') },
+])
 
 const columns = computed<Column[]>(() => {
   if (props.type === 'invites') {
@@ -201,12 +271,14 @@ const columns = computed<Column[]>(() => {
   }
   return [
     { key: 'user', label: t('admin.affiliates.records.user'), sortable: true },
+    { key: 'action', label: t('admin.affiliates.records.actionType') },
     { key: 'amount', label: t('admin.affiliates.records.transferAmount'), sortable: true },
     { key: 'balance_after', label: t('admin.affiliates.records.balanceAfter'), sortable: true },
     { key: 'available_quota_after', label: t('admin.affiliates.records.availableQuotaAfter'), sortable: true },
     { key: 'frozen_quota_after', label: t('admin.affiliates.records.frozenQuotaAfter'), sortable: true },
     { key: 'history_quota_after', label: t('admin.affiliates.records.historyQuotaAfter'), sortable: true },
     { key: 'created_at', label: t('admin.affiliates.records.transferredAt'), sortable: true },
+    { key: 'actions', label: t('common.actions') },
   ]
 })
 
@@ -244,6 +316,7 @@ function buildParams(): ListAffiliateRecordsParams {
     page: pagination.page,
     page_size: pagination.page_size,
     search: filters.search.trim() || undefined,
+    type: props.type === 'transfers' ? (filters.type || undefined) : undefined,
     start_at: filters.start_at || undefined,
     end_at: filters.end_at || undefined,
     sort_by: sortState.sort_by,
@@ -316,7 +389,7 @@ function formatDateTime(value: string | null | undefined): string {
   return value ? formatDisplayDateTime(value) : '-'
 }
 
-async function openUserOverview(userId: number) {
+async function openUserOverview(userId: number | null) {
   if (!userId) return
   overviewDialog.value = true
   overviewLoading.value = true
@@ -331,9 +404,22 @@ async function openUserOverview(userId: number) {
   }
 }
 
+function openOfflineWithdraw(target: { userId: number; email?: string; username?: string; availableQuota?: number | null }) {
+  overviewDialog.value = false
+  withdrawDialog.userId = target.userId
+  withdrawDialog.userEmail = target.email || ''
+  withdrawDialog.username = target.username || ''
+  withdrawDialog.availableQuota = target.availableQuota ?? null
+  withdrawDialog.show = true
+}
+
+function handleWithdrawSuccess() {
+  void loadRecords()
+}
+
 const UserCell = defineComponent({
   props: {
-    id: { type: Number, required: true },
+    id: { type: Number as PropType<number | null | undefined>, default: null },
     email: { type: String, default: '' },
     username: { type: String, default: '' },
     clickable: { type: Boolean, default: false },
@@ -341,13 +427,15 @@ const UserCell = defineComponent({
   emits: ['open'],
   setup(cellProps, { emit }) {
     return () => h('div', { class: 'space-y-0.5' }, [
-      h('div', { class: 'font-mono text-sm text-gray-900 dark:text-white' }, `#${cellProps.id}`),
-      h(cellProps.clickable ? 'button' : 'div', {
-        class: cellProps.clickable
+      cellProps.id != null
+        ? h('div', { class: 'font-mono text-sm text-gray-900 dark:text-white' }, `#${cellProps.id}`)
+        : h('div', { class: 'font-mono text-sm text-gray-400 dark:text-dark-500' }, '-'),
+      h(cellProps.clickable && cellProps.id != null ? 'button' : 'div', {
+        class: cellProps.clickable && cellProps.id != null
           ? 'max-w-56 truncate text-left text-sm font-medium text-primary-600 hover:text-primary-700 hover:underline dark:text-primary-400 dark:hover:text-primary-300'
           : 'max-w-56 truncate text-sm text-gray-700 dark:text-gray-300',
-        type: cellProps.clickable ? 'button' : undefined,
-        onClick: cellProps.clickable ? () => emit('open', cellProps.id) : undefined,
+        type: cellProps.clickable && cellProps.id != null ? 'button' : undefined,
+        onClick: cellProps.clickable && cellProps.id != null ? () => emit('open', cellProps.id) : undefined,
       }, cellProps.email || '-'),
       h('div', { class: 'max-w-56 truncate text-sm text-gray-500 dark:text-dark-400' }, cellProps.username || '-'),
     ])

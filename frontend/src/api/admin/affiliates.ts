@@ -27,6 +27,7 @@ export interface ListAffiliateRecordsParams {
   page?: number
   page_size?: number
   search?: string
+  type?: 'transfer' | 'offline_withdraw' | string
   start_at?: string
   end_at?: string
   sort_by?: string
@@ -47,16 +48,16 @@ export interface AffiliateInviteRecord {
 }
 
 export interface AffiliateRebateRecord {
-  order_id: number
+  order_id: number | null
   out_trade_no: string
   inviter_id: number
   inviter_email: string
   inviter_username: string
-  invitee_id: number
+  invitee_id: number | null
   invitee_email: string
   invitee_username: string
-  order_amount: number
-  pay_amount: number
+  order_amount: number | null
+  pay_amount: number | null
   rebate_amount: number
   payment_type: string
   order_status: string
@@ -65,6 +66,7 @@ export interface AffiliateRebateRecord {
 
 export interface AffiliateTransferRecord {
   ledger_id: number
+  action: 'transfer' | 'offline_withdraw' | string
   user_id: number
   user_email: string
   username: string
@@ -75,6 +77,16 @@ export interface AffiliateTransferRecord {
   history_quota_after?: number | null
   snapshot_available: boolean
   created_at: string
+}
+
+export interface AffiliateWithdrawResult {
+  ledger_id: number
+  user_id: number
+  amount: number
+  available_quota_after: number
+  frozen_quota_after: number
+  history_quota_after: number
+  replayed: boolean
 }
 
 export interface AffiliateUserOverview {
@@ -168,6 +180,7 @@ function recordParams(params: ListAffiliateRecordsParams = {}) {
     page: params.page ?? 1,
     page_size: params.page_size ?? 20,
     search: params.search ?? '',
+    type: params.type || undefined,
     start_at: params.start_at || undefined,
     end_at: params.end_at || undefined,
     sort_by: params.sort_by || undefined,
@@ -215,6 +228,40 @@ export async function getUserOverview(
   return data
 }
 
+function readReplayedHeader(headers: unknown): boolean {
+  if (!headers || typeof headers !== 'object') return false
+  const record = headers as { get?: (name: string) => unknown } & Record<string, unknown>
+  if (typeof record.get === 'function') {
+    return String(record.get('x-idempotency-replayed') ?? '').trim().toLowerCase() === 'true'
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (key.toLowerCase() === 'x-idempotency-replayed') {
+      return String(value ?? '').trim().toLowerCase() === 'true'
+    }
+  }
+  return false
+}
+
+export async function offlineWithdraw(
+  userId: number,
+  amount: number,
+  idempotencyKey: string,
+): Promise<AffiliateWithdrawResult> {
+  const response = await apiClient.post<Omit<AffiliateWithdrawResult, 'replayed'>>(
+    `/admin/affiliates/users/${userId}/offline-withdrawals`,
+    { amount },
+    {
+      headers: {
+        'Idempotency-Key': idempotencyKey,
+      },
+    },
+  )
+  return {
+    ...response.data,
+    replayed: readReplayedHeader(response.headers),
+  }
+}
+
 export const affiliatesAPI = {
   listUsers,
   lookupUsers,
@@ -225,6 +272,7 @@ export const affiliatesAPI = {
   listRebateRecords,
   listTransferRecords,
   getUserOverview,
+  offlineWithdraw,
 }
 
 export default affiliatesAPI
