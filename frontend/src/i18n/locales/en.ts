@@ -1080,6 +1080,8 @@ export default {
     duration: 'Duration',
     firstTokenShort: 'First',
     durationTotal: 'Total',
+    outputTps: 'Output TPS',
+    outputTpsHint: 'Output tokens ÷ total request duration',
     time: 'Time',
     ws: 'WS',
     stream: 'Stream',

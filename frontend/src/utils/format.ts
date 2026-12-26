@@ -276,6 +276,16 @@ export function formatCostFixed(amount: number, fractionDigits: number = 4): str
 }
 
 /**
+ * 格式化费用金额（固定小数位，不带货币符号；null/undefined/NaN/Infinity 安全回退为 0）
+ * @param value 金额
+ * @param digits 小数位数，默认 8
+ */
+export function formatCost(value: number | null | undefined, digits: number = 8): string {
+  const numeric = typeof value === 'number' && Number.isFinite(value) && value !== 0 ? value : 0
+  return numeric.toFixed(digits)
+}
+
+/**
  * 格式化 token 数量（>=1M 显示为 M，>=1K 显示为 K，保留 1 位小数）
  * @param tokens token 数量
  * @returns 格式化后的字符串，如 "950", "1.2K", "3.5M"

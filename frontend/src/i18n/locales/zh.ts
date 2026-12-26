@@ -1086,6 +1086,8 @@ export default {
     duration: '耗时',
     firstTokenShort: '首字',
     durationTotal: '总耗时',
+    outputTps: '输出 TPS',
+    outputTpsHint: '输出 token ÷ 完整请求耗时',
     time: '时间',
     ws: 'WS',
     stream: '流式',

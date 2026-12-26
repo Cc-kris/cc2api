@@ -5490,6 +5490,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  clearTimeout(searchTimeout);
   abortController?.abort();
   usageRequestSequence++;
   document.removeEventListener("click", handleClickOutside);

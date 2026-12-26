@@ -303,6 +303,18 @@ describe('user UsageView tooltip', () => {
     expect(hasSortedExportQuery).toBe(true)
     expect(clickSpy).toHaveBeenCalled()
     expect(showSuccess).toHaveBeenCalled()
+    const rawCsv = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(reader.result as ArrayBuffer)
+      reader.onerror = () => reject(reader.error)
+      reader.readAsArrayBuffer(exportedBlob as Blob)
+    })
+    const bytes = new Uint8Array(rawCsv)
+    expect(Array.from(bytes.slice(0, 3))).toEqual([0xef, 0xbb, 0xbf])
+    const csvContent = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes)
+    expect(csvContent.startsWith('\uFEFF')).toBe(true)
+    expect(csvContent).toContain('0.09288300,0.09288300')
+    expect(wrapper.find('[data-testid="output-tps"]').exists()).toBe(false)
 
     window.URL.createObjectURL = originalCreateObjectURL
     window.URL.revokeObjectURL = originalRevokeObjectURL

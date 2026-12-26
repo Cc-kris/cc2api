@@ -38,7 +38,7 @@
             </td>
             <td class="px-4 py-3 text-right text-gray-900 dark:text-white">{{ formatNumber(item.tokens) }}</td>
             <td class="px-4 py-3 text-right text-gray-600 dark:text-gray-300">{{ formatNumber(item.requests) }}</td>
-            <td class="px-4 py-3 text-right text-gray-600 dark:text-gray-300">{{ item.actual_cost.toFixed(6) }}</td>
+            <td class="px-4 py-3 text-right text-gray-600 dark:text-gray-300">{{ formatCost(item.actual_cost) }}</td>
           </tr>
         </tbody>
       </table>
@@ -50,6 +50,7 @@
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getUserSpendingRanking } from '@/api/admin/dashboard'
+import { formatCost } from '@/utils/format'
 import type { UserSpendingRankingItem } from '@/types'
 
 const props = defineProps<{ startDate: string; endDate: string; userId?: number; active?: boolean }>()

@@ -800,6 +800,8 @@ export default {
     "duration": "Durée",
     "firstTokenShort": "Premier",
     "durationTotal": "Total",
+    "outputTps": "TPS de sortie",
+    "outputTpsHint": "Tokens de sortie ÷ durée totale de la requête",
     "time": "Heure",
     "ws": "WS",
     "stream": "Flux",
