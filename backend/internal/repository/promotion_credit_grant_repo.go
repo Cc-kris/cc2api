@@ -96,7 +96,7 @@ RETURNING locked.deducted::text`, userID, requested.String())
 		if err != nil {
 			return 0, fmt.Errorf("parse promotion credit clawback %q: %w", deductedText, err)
 		}
-		return deducted.Round(2).InexactFloat64(), nil
+		return deducted.Round(10).InexactFloat64(), nil
 	}
 
 	// Non-Postgres fallback (SQLite unit tests).
@@ -123,7 +123,7 @@ WHERE user_id = ?`, userID)
 	if !hasRow || remaining <= 0 {
 		return 0, nil
 	}
-	remDec := decimal.NewFromFloat(remaining)
+	remDec := decimal.NewFromFloat(remaining).Round(10)
 	deducted := requested
 	if remDec.LessThan(deducted) {
 		deducted = remDec
@@ -131,14 +131,18 @@ WHERE user_id = ?`, userID)
 	if !deducted.IsPositive() {
 		return 0, nil
 	}
+	nextRemaining := remDec.Sub(deducted).Round(10)
+	if nextRemaining.IsNegative() {
+		nextRemaining = decimal.Zero
+	}
 	if _, err := client.ExecContext(ctx, `
 UPDATE user_promotion_credit_balances
-SET remaining_amount = remaining_amount - ?,
+SET remaining_amount = ?,
     updated_at = CURRENT_TIMESTAMP
-WHERE user_id = ?`, deducted.InexactFloat64(), userID); err != nil {
+WHERE user_id = ?`, nextRemaining.InexactFloat64(), userID); err != nil {
 		return 0, fmt.Errorf("clawback promotion credit: %w", err)
 	}
-	return deducted.Round(2).InexactFloat64(), nil
+	return deducted.Round(10).InexactFloat64(), nil
 }
 
 func (r *promotionCreditGrantRepository) isPostgres(client *dbent.Client) bool {
