@@ -931,7 +931,7 @@ var ProviderSet = wire.NewSet(
 	NewBillingService,
 	ProvideBillingCacheService,
 	ProvideAnnouncementService,
-	NewAdminService,
+	ProvideAdminService,
 	ProvideSemanticCacheAsyncWriter,
 	ProvideGatewayService,
 	NewCompositeRouteResolver,
@@ -1106,10 +1106,76 @@ func ProvideBalanceLowNotifyScanner(balanceNotify *BalanceNotifyService) *Balanc
 	return scanner
 }
 
-// ProvidePaymentService creates PaymentService and attaches notification email delivery.
-func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService) *PaymentService {
+// ProvideAdminService creates AdminService and attaches affiliate rebate accrual for admin balance deposits.
+func ProvideAdminService(
+	userRepo UserRepository,
+	groupRepo GroupRepository,
+	accountRepo AccountRepository,
+	proxyRepo ProxyRepository,
+	apiKeyRepo APIKeyRepository,
+	redeemCodeRepo RedeemCodeRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	userRPMCache UserRPMCache,
+	billingCacheService *BillingCacheService,
+	proxyProber ProxyExitInfoProber,
+	proxyLatencyCache ProxyLatencyCache,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	entClient *dbent.Client,
+	settingService *SettingService,
+	defaultSubAssigner DefaultSubscriptionAssigner,
+	userSubRepo UserSubscriptionRepository,
+	privacyClientFactory PrivacyClientFactory,
+	runtimeBlocker AccountRuntimeBlocker,
+	affiliateService *AffiliateService,
+	channelCacheInvalidators ...ChannelCacheInvalidator,
+) AdminService {
+	svc := NewAdminService(
+		userRepo,
+		groupRepo,
+		accountRepo,
+		proxyRepo,
+		apiKeyRepo,
+		redeemCodeRepo,
+		userGroupRateRepo,
+		userRPMCache,
+		billingCacheService,
+		proxyProber,
+		proxyLatencyCache,
+		authCacheInvalidator,
+		entClient,
+		settingService,
+		defaultSubAssigner,
+		userSubRepo,
+		privacyClientFactory,
+		runtimeBlocker,
+		channelCacheInvalidators...,
+	)
+	if impl, ok := svc.(*adminServiceImpl); ok {
+		impl.setAffiliateService(affiliateService)
+	}
+	return svc
+}
+
+// ProvidePaymentService creates PaymentService and attaches notification email delivery,
+// Finance FX rate selector, and promotion credit grant repository.
+func ProvidePaymentService(
+	entClient *dbent.Client,
+	registry *payment.Registry,
+	loadBalancer payment.LoadBalancer,
+	redeemService *RedeemService,
+	subscriptionSvc *SubscriptionService,
+	configService *PaymentConfigService,
+	userRepo UserRepository,
+	groupRepo GroupRepository,
+	affiliateService *AffiliateService,
+	notificationEmailService *NotificationEmailService,
+	financePriceSelector *FinancePriceSelector,
+	promotionCreditRepo PromotionCreditGrantRepository,
+) *PaymentService {
 	svc := NewPaymentService(entClient, registry, loadBalancer, redeemService, subscriptionSvc, configService, userRepo, groupRepo, affiliateService)
 	svc.SetNotificationEmailService(notificationEmailService)
+	svc.SetFinancePriceSelector(financePriceSelector)
+	svc.SetPromotionCreditGrantRepository(promotionCreditRepo)
 	return svc
 }
 

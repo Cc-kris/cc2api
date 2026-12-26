@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/payment/provider"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
+	"github.com/shopspring/decimal"
 )
 
 // --- Order Creation ---
@@ -52,14 +53,6 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if s.notificationEmailService != nil {
 		s.notificationEmailService.RememberRecipientLocale(ctx, req.UserID, user.Email, req.Locale)
 	}
-	orderAmount := req.Amount
-	limitAmount := req.Amount
-	if plan != nil {
-		orderAmount = plan.Price
-		limitAmount = plan.Price
-	} else if req.OrderType == payment.OrderTypeBalance {
-		orderAmount = calculateCreditedBalance(req.Amount, cfg.BalanceRechargeMultiplier)
-	}
 	feeRate := cfg.RechargeFeeRate
 	methodCurrency := payment.DefaultPaymentCurrency
 	if s.configService != nil {
@@ -68,7 +61,21 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 			return nil, err
 		}
 	}
-	payAmountStr, payAmount, err := calculateCreateOrderPayAmount(limitAmount, feeRate, methodCurrency)
+	orderAmount := req.Amount
+	limitAmount := req.Amount
+	bonusAmount := 0.0
+	if plan != nil {
+		orderAmount = plan.Price
+		limitAmount = plan.Price
+	} else if req.OrderType == payment.OrderTypeBalance {
+		// 阈值按支付金额命中。赠金模式：到账 = 基数 + 赠送；折扣模式：到账 = 基数，实付基数按折扣减少。
+		quote := quoteRechargeBonus(cfg, req.Amount, methodCurrency)
+		limitAmount = quote.PayBase
+		bonusAmount = quote.Bonus
+		orderAmount = quote.Credited
+	}
+	orderNow := time.Now().UTC()
+	payAmountStr, payAmount, fxRateVersionID, fxRateToUSD, err := s.calculateCreateOrderPayAmountForOrderType(ctx, limitAmount, feeRate, methodCurrency, req.OrderType, cfg, orderNow)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +91,13 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		selectedCurrency = paymentProviderConfigCurrency(sel.ProviderKey, sel.Config)
 	}
 	if selectedCurrency != methodCurrency {
-		payAmountStr, payAmount, err = calculateCreateOrderPayAmount(limitAmount, feeRate, selectedCurrency)
+		if req.OrderType == payment.OrderTypeBalance {
+			quote := quoteRechargeBonus(cfg, req.Amount, selectedCurrency)
+			limitAmount = quote.PayBase
+			bonusAmount = quote.Bonus
+			orderAmount = quote.Credited
+		}
+		payAmountStr, payAmount, fxRateVersionID, fxRateToUSD, err = s.calculateCreateOrderPayAmountForOrderType(ctx, limitAmount, feeRate, selectedCurrency, req.OrderType, cfg, orderNow)
 		if err != nil {
 			return nil, err
 		}
@@ -99,7 +112,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if oauthResp != nil {
 		return oauthResp, nil
 	}
-	order, err := s.createOrderInTx(ctx, req, user, plan, cfg, orderAmount, limitAmount, feeRate, payAmount, sel)
+	order, err := s.createOrderInTx(ctx, req, user, plan, cfg, orderAmount, limitAmount, feeRate, payAmount, bonusAmount, fxRateVersionID, fxRateToUSD, sel)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +134,9 @@ func (s *PaymentService) validateOrderInput(ctx context.Context, req CreateOrder
 			return nil, infraerrors.Forbidden("BALANCE_PAYMENT_DISABLED", "balance recharge has been disabled")
 		}
 	case payment.OrderTypeSubscription:
+		if !cfg.SubscriptionEnabled {
+			return nil, infraerrors.Forbidden("SUBSCRIPTION_DISABLED", "subscription purchase is currently disabled")
+		}
 		return s.validateSubOrder(ctx, req)
 	default:
 		return nil, infraerrors.BadRequest("INVALID_ORDER_TYPE", "unsupported order type")
@@ -153,7 +169,7 @@ func (s *PaymentService) validateSubOrder(ctx context.Context, req CreateOrderRe
 	return plan, nil
 }
 
-func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderRequest, user *User, plan *dbent.SubscriptionPlan, cfg *PaymentConfig, orderAmount, limitAmount, feeRate, payAmount float64, sel *payment.InstanceSelection) (*dbent.PaymentOrder, error) {
+func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderRequest, user *User, plan *dbent.SubscriptionPlan, cfg *PaymentConfig, orderAmount, limitAmount, feeRate, payAmount, bonusAmount float64, fxRateVersionID *int64, fxRateToUSD *decimal.Decimal, sel *payment.InstanceSelection) (*dbent.PaymentOrder, error) {
 	tx, err := s.entClient.Tx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin transaction: %w", err)
@@ -189,6 +205,7 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		SetAmount(orderAmount).
 		SetPayAmount(payAmount).
 		SetFeeRate(feeRate).
+		SetBonusAmount(bonusAmount).
 		SetRechargeCode("").
 		SetOutTradeNo(outTradeNo).
 		SetPaymentType(req.PaymentType).
@@ -198,6 +215,12 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		SetExpiresAt(exp).
 		SetClientIP(req.ClientIP).
 		SetSrcHost(req.SrcHost)
+	if fxRateVersionID != nil {
+		b.SetFxRateVersionID(*fxRateVersionID)
+	}
+	if fxRateToUSD != nil {
+		b.SetFxRateToUsd(*fxRateToUSD)
+	}
 	if req.SrcURL != "" {
 		b.SetSrcURL(req.SrcURL)
 	}
@@ -450,6 +473,7 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		IsMobile:    req.IsMobile,
 		ReturnURL:   providerReturnURL,
 	}, sel, outTradeNo, payAmountStr, subject)
+	providerReq.AlipayMobilePrecreate = shouldUseAlipayMobilePrecreate(req, cfg, sel)
 	finishProviderCall := servertiming.ObserveDependency(ctx, "payment")
 	pr, err := prov.CreatePayment(ctx, providerReq)
 	finishProviderCall()
@@ -460,6 +484,7 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		}
 		return nil, classifyCreatePaymentError(req, sel.ProviderKey, err)
 	}
+	sanitizeCreatePaymentResponseDetails(pr)
 	_, err = s.entClient.PaymentOrder.UpdateOneID(order.ID).
 		SetNillablePaymentTradeNo(psNilIfEmpty(pr.TradeNo)).
 		SetNillablePayURL(psNilIfEmpty(pr.PayURL)).
@@ -470,21 +495,60 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 	if err != nil {
 		return nil, fmt.Errorf("update order with payment details: %w", err)
 	}
-	s.writeAuditLog(ctx, order.ID, "ORDER_CREATED", fmt.Sprintf("user:%d", req.UserID), map[string]any{
+	auditDetail := map[string]any{
 		"paymentAmount":  req.Amount,
+		"payBase":        limitAmount,
 		"creditedAmount": order.Amount,
+		"bonusAmount":    order.BonusAmount,
 		"payAmount":      order.PayAmount,
+		"currency":       PaymentOrderCurrency(order),
 		"paymentType":    req.PaymentType,
 		"orderType":      req.OrderType,
 		"paymentSource":  NormalizePaymentSource(req.PaymentSource),
-	})
+	}
+	if req.OrderType == payment.OrderTypeBalance && cfg != nil {
+		mode, _ := NormalizeRechargeBonusMode(cfg.RechargeBonusMode)
+		auditDetail["rechargeBonusMode"] = mode
+	}
+	if order.FxRateVersionID != nil {
+		auditDetail["fxRateVersionId"] = *order.FxRateVersionID
+	}
+	if order.FxRateToUsd != nil {
+		auditDetail["fxRateToUsd"] = order.FxRateToUsd.String()
+	}
+	s.writeAuditLog(ctx, order.ID, "ORDER_CREATED", fmt.Sprintf("user:%d", req.UserID), auditDetail)
 	resultType := pr.ResultType
 	if resultType == "" {
 		resultType = payment.CreatePaymentResultOrderCreated
 	}
 	resp := buildCreateOrderResponse(order, req, payAmount, sel, pr, resultType)
 	resp.ResumeToken = resumeToken
+	resp.AlipayMobilePrecreateDeepLink = providerReq.AlipayMobilePrecreate && strings.TrimSpace(pr.QRCode) != ""
 	return resp, nil
+}
+
+func shouldUseAlipayMobilePrecreate(req CreateOrderRequest, cfg *PaymentConfig, sel *payment.InstanceSelection) bool {
+	return cfg != nil &&
+		cfg.AlipayMobilePrecreateDeepLink &&
+		req.IsMobile &&
+		sel != nil &&
+		strings.EqualFold(strings.TrimSpace(sel.ProviderKey), payment.TypeAlipay)
+}
+
+func sanitizeCreatePaymentResponseDetails(pr *payment.CreatePaymentResponse) {
+	if pr == nil {
+		return
+	}
+	pr.TradeNo = removePostgresTextNUL(pr.TradeNo)
+	pr.PayURL = removePostgresTextNUL(pr.PayURL)
+	pr.QRCode = removePostgresTextNUL(pr.QRCode)
+}
+
+func removePostgresTextNUL(value string) string {
+	if !strings.ContainsRune(value, 0) {
+		return value
+	}
+	return strings.ReplaceAll(value, "\x00", "")
 }
 
 func buildProviderCreatePaymentRequest(req CreateOrderRequest, sel *payment.InstanceSelection, orderID, amount, subject string) payment.CreatePaymentRequest {
@@ -620,6 +684,119 @@ func calculateCreateOrderPayAmount(limitAmount, feeRate float64, currency string
 	return payAmountStr, payAmount, nil
 }
 
+// calculateSubscriptionCNYBase converts a USD subscription price into CNY using
+// rateToUSD (1 CNY = rateToUSD USD, e.g. ~0.14), rounding to currency precision.
+func calculateSubscriptionCNYBase(priceUSD float64, rateToUSD decimal.Decimal, currency string) float64 {
+	return decimal.NewFromFloat(priceUSD).
+		Div(rateToUSD).
+		Round(int32(payment.CurrencyMaxFractionDigits(currency))).
+		InexactFloat64()
+}
+
+func (s *PaymentService) resolveSubscriptionCNYFXRate(ctx context.Context, at time.Time) (*FinanceFXRateVersion, decimal.Decimal, error) {
+	if s == nil || s.financePriceSelector == nil {
+		return nil, decimal.Zero, infraerrors.Conflict("FX_RATE_UNAVAILABLE", "CNY exchange rate is not configured")
+	}
+	fx, err := s.financePriceSelector.ResolveFXRateAt(ctx, payment.DefaultPaymentCurrency, at)
+	if err != nil {
+		return nil, decimal.Zero, fmt.Errorf("resolve CNY fx rate: %w", err)
+	}
+	if fx == nil {
+		return nil, decimal.Zero, infraerrors.Conflict("FX_RATE_UNAVAILABLE", "CNY exchange rate is not configured")
+	}
+	rate, parseErr := decimal.NewFromString(strings.TrimSpace(fx.RateToUSD))
+	if parseErr != nil || !rate.IsPositive() {
+		return nil, decimal.Zero, infraerrors.Conflict("FX_RATE_UNAVAILABLE", "CNY exchange rate is invalid")
+	}
+	return fx, rate, nil
+}
+
+func (s *PaymentService) calculateCreateOrderPayAmountForOrderType(
+	ctx context.Context,
+	limitAmount, feeRate float64,
+	currency, orderType string,
+	cfg *PaymentConfig,
+	at time.Time,
+) (string, float64, *int64, *decimal.Decimal, error) {
+	paymentAmount := limitAmount
+	var fxRateVersionID *int64
+	var fxRateToUSD *decimal.Decimal
+	if orderType == payment.OrderTypeSubscription &&
+		currency == payment.DefaultPaymentCurrency &&
+		cfg != nil &&
+		cfg.SubscriptionCNYConversionEnabled {
+		fx, rate, err := s.resolveSubscriptionCNYFXRate(ctx, at)
+		if err != nil {
+			return "", 0, nil, nil, err
+		}
+		paymentAmount = calculateSubscriptionCNYBase(limitAmount, rate, currency)
+		versionID := fx.ID
+		rateCopy := rate
+		fxRateVersionID = &versionID
+		fxRateToUSD = &rateCopy
+	}
+	payAmountStr, payAmount, err := calculateCreateOrderPayAmount(paymentAmount, feeRate, currency)
+	if err != nil {
+		return "", 0, nil, nil, err
+	}
+	return payAmountStr, payAmount, fxRateVersionID, fxRateToUSD, nil
+}
+
+// GetActiveSubscriptionCNYFXRate returns the currently effective Finance CNY FX
+// rate version (1 CNY = X USD), or nil when unavailable.
+func (s *PaymentService) GetActiveSubscriptionCNYFXRate(ctx context.Context) (*FinanceFXRateVersion, error) {
+	if s == nil || s.financePriceSelector == nil {
+		return nil, nil
+	}
+	return s.financePriceSelector.ResolveFXRateAt(ctx, payment.DefaultPaymentCurrency, time.Now().UTC())
+}
+
+// PreviewSubscriptionCNY computes a live CNY preview for an admin subscription
+// plan price using the active Finance CNY FX rate and configured recharge fee.
+func (s *PaymentService) PreviewSubscriptionCNY(ctx context.Context, priceUSD float64) (*SubscriptionCNYPreviewResponse, error) {
+	if math.IsNaN(priceUSD) || math.IsInf(priceUSD, 0) || priceUSD < 0 {
+		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "price_usd must be a non-negative number")
+	}
+	cfg, err := s.configService.GetPaymentConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get payment config: %w", err)
+	}
+	resp := &SubscriptionCNYPreviewResponse{
+		Enabled:  cfg.SubscriptionCNYConversionEnabled,
+		PriceUSD: priceUSD,
+		FeeRate:  cfg.RechargeFeeRate,
+	}
+	if !cfg.SubscriptionCNYConversionEnabled {
+		return resp, nil
+	}
+	fx, rate, fxErr := s.resolveSubscriptionCNYFXRate(ctx, time.Now().UTC())
+	if fxErr != nil {
+		if appErr := new(infraerrors.ApplicationError); errors.As(fxErr, &appErr) && appErr.Reason == "FX_RATE_UNAVAILABLE" {
+			return resp, nil
+		}
+		return nil, fxErr
+	}
+	versionID := fx.ID
+	effectiveFrom := fx.EffectiveFrom
+	resp.RateAvailable = true
+	resp.FXRateVersionID = &versionID
+	resp.FXRateToUSD = rate.String()
+	resp.USDToCNYRate = decimal.NewFromInt(1).Div(rate).Round(6).InexactFloat64()
+	resp.EffectiveFrom = &effectiveFrom
+	resp.Source = fx.Source
+	if priceUSD > 0 {
+		cnyBase := calculateSubscriptionCNYBase(priceUSD, rate, payment.DefaultPaymentCurrency)
+		_, cnyTotal, calcErr := calculateCreateOrderPayAmount(cnyBase, cfg.RechargeFeeRate, payment.DefaultPaymentCurrency)
+		if calcErr != nil {
+			return nil, calcErr
+		}
+		resp.CNYBase = cnyBase
+		resp.CNYTotal = cnyTotal
+		resp.CNYFee = decimal.NewFromFloat(cnyTotal).Sub(decimal.NewFromFloat(cnyBase)).Round(2).InexactFloat64()
+	}
+	return resp, nil
+}
+
 func validateCreateOrderAmountCurrency(amount float64, currency string) error {
 	amountStr := strconv.FormatFloat(amount, 'f', -1, 64)
 	if _, err := payment.AmountToMinorUnit(amountStr, currency); err != nil {
@@ -690,6 +867,8 @@ func buildCreateOrderResponse(order *dbent.PaymentOrder, req CreateOrderRequest,
 		Amount:       order.Amount,
 		PayAmount:    payAmount,
 		FeeRate:      order.FeeRate,
+		BonusAmount:  order.BonusAmount,
+		FxRateToUSD:  order.FxRateToUsd,
 		Status:       OrderStatusPending,
 		ResultType:   resultType,
 		PaymentType:  req.PaymentType,

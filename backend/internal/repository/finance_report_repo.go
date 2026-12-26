@@ -612,7 +612,7 @@ ORDER BY l.name,l.wallet_id`, service.RoleAdmin)
 	}
 	var payment, refund, fees, topup, upstreamRefund, adjustment, rechargeBonus string
 	err = r.db.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(pay_amount) FILTER (WHERE paid_at >= $1 AND paid_at < $2),0)::text,
+SELECT COALESCE(SUM(CASE WHEN fx_rate_version_id IS NOT NULL AND fx_rate_to_usd IS NOT NULL THEN pay_amount * fx_rate_to_usd ELSE pay_amount END) FILTER (WHERE paid_at >= $1 AND paid_at < $2),0)::text,
        COALESCE(SUM(refund_amount) FILTER (WHERE refund_amount>0 AND refund_at >= $1 AND refund_at < $2),0)::text
 FROM payment_orders po
 WHERE NOT EXISTS (SELECT 1 FROM users finance_admin WHERE finance_admin.id=po.user_id AND finance_admin.role=$3)`, filter.StartAt, filter.EndBefore, service.RoleAdmin).Scan(&payment, &refund)
@@ -703,9 +703,9 @@ func (r *financeReportRepository) GetFinanceCashFlow(ctx context.Context, filter
 	facts := &service.FinanceCashFlowFacts{}
 	var payments, refunds, surcharge, fees, topups, upstreamRefunds, adjustments string
 	err := r.db.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(pay_amount) FILTER (WHERE paid_at >= $1 AND paid_at < $2),0)::text,
+SELECT COALESCE(SUM(CASE WHEN fx_rate_version_id IS NOT NULL AND fx_rate_to_usd IS NOT NULL THEN pay_amount * fx_rate_to_usd ELSE pay_amount END) FILTER (WHERE paid_at >= $1 AND paid_at < $2),0)::text,
        COALESCE(SUM(refund_amount) FILTER (WHERE refund_amount>0 AND refund_at >= $1 AND refund_at < $2),0)::text,
-       COALESCE(SUM(GREATEST(pay_amount-amount,0)) FILTER (WHERE paid_at >= $1 AND paid_at < $2),0)::text
+       COALESCE(SUM(GREATEST((CASE WHEN fx_rate_version_id IS NOT NULL AND fx_rate_to_usd IS NOT NULL THEN pay_amount * fx_rate_to_usd ELSE pay_amount END)-(amount-bonus_amount),0)) FILTER (WHERE paid_at >= $1 AND paid_at < $2),0)::text
 FROM payment_orders po
 WHERE NOT EXISTS (SELECT 1 FROM users finance_admin WHERE finance_admin.id=po.user_id AND finance_admin.role=$3)`, filter.StartAt, filter.EndBefore, service.RoleAdmin).Scan(&payments, &refunds, &surcharge)
 	if err != nil {
@@ -733,7 +733,7 @@ FROM upstream_fund_events WHERE occurred_at >= $1 AND occurred_at < $2`, filter.
 	}
 	rows, err := r.db.QueryContext(ctx, `
 WITH events AS (
- SELECT 'customer_payment'::text event_type,'payment_order'::text source_type,id source_id,pay_amount::text original_amount,'USD'::text currency,'1'::text fx_rate_to_usd,pay_amount::text usd_amount,paid_at occurred_at,out_trade_no reference_no
+ SELECT 'customer_payment'::text event_type,'payment_order'::text source_type,id source_id,pay_amount::text original_amount,(CASE WHEN fx_rate_version_id IS NOT NULL THEN 'CNY' ELSE 'USD' END)::text currency,COALESCE(fx_rate_to_usd,1)::text fx_rate_to_usd,(CASE WHEN fx_rate_version_id IS NOT NULL AND fx_rate_to_usd IS NOT NULL THEN pay_amount * fx_rate_to_usd ELSE pay_amount END)::text usd_amount,paid_at occurred_at,out_trade_no reference_no
  FROM payment_orders po WHERE paid_at >= $1 AND paid_at < $2
    AND NOT EXISTS (SELECT 1 FROM users finance_admin WHERE finance_admin.id=po.user_id AND finance_admin.role=$7)
  UNION ALL
@@ -741,8 +741,8 @@ WITH events AS (
  FROM payment_orders po WHERE refund_amount>0 AND refund_at >= $1 AND refund_at < $2
    AND NOT EXISTS (SELECT 1 FROM users finance_admin WHERE finance_admin.id=po.user_id AND finance_admin.role=$7)
  UNION ALL
-	SELECT 'payment_surcharge','payment_order',id,GREATEST(pay_amount-amount,0)::text,'USD','1',GREATEST(pay_amount-amount,0)::text,paid_at,out_trade_no
-	FROM payment_orders po WHERE pay_amount>amount AND paid_at >= $1 AND paid_at < $2
+	SELECT 'payment_surcharge','payment_order',id,GREATEST((CASE WHEN fx_rate_version_id IS NOT NULL AND fx_rate_to_usd IS NOT NULL THEN pay_amount * fx_rate_to_usd ELSE pay_amount END)-(amount-bonus_amount),0)::text,'USD','1',GREATEST((CASE WHEN fx_rate_version_id IS NOT NULL AND fx_rate_to_usd IS NOT NULL THEN pay_amount * fx_rate_to_usd ELSE pay_amount END)-(amount-bonus_amount),0)::text,paid_at,out_trade_no
+	FROM payment_orders po WHERE (CASE WHEN fx_rate_version_id IS NOT NULL AND fx_rate_to_usd IS NOT NULL THEN pay_amount * fx_rate_to_usd ELSE pay_amount END)>(amount-bonus_amount) AND paid_at >= $1 AND paid_at < $2
 	  AND NOT EXISTS (SELECT 1 FROM users finance_admin WHERE finance_admin.id=po.user_id AND finance_admin.role=$7)
 	UNION ALL
 	SELECT 'payment_fee','payment_fee_event',id,COALESCE(fee_amount,0)::text,currency,COALESCE(fx_rate_to_usd,0)::text,COALESCE(fee_usd_amount,0)::text,occurred_at,bill_event_id
@@ -807,7 +807,7 @@ func (r *financeReportRepository) attachFinanceCashSummary(ctx context.Context, 
 	var paymentCash, upstreamCash, walletCash string
 	err := r.db.QueryRowContext(ctx, `
 SELECT (
-  COALESCE(SUM(pay_amount) FILTER (WHERE paid_at >= $1 AND paid_at < $2),0)
+  COALESCE(SUM(CASE WHEN fx_rate_version_id IS NOT NULL AND fx_rate_to_usd IS NOT NULL THEN pay_amount * fx_rate_to_usd ELSE pay_amount END) FILTER (WHERE paid_at >= $1 AND paid_at < $2),0)
   - COALESCE(SUM(refund_amount) FILTER (WHERE refund_amount>0 AND refund_at >= $1 AND refund_at < $2),0)
 )::text
 FROM payment_orders po

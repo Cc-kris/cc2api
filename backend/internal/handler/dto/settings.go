@@ -188,6 +188,7 @@ type SystemSettings struct {
 	AffiliateRebateFreezeHours   int                          `json:"affiliate_rebate_freeze_hours"`
 	AffiliateRebateDurationDays  int                          `json:"affiliate_rebate_duration_days"`
 	AffiliateRebatePerInviteeCap float64                      `json:"affiliate_rebate_per_invitee_cap"`
+	AdminRechargeRebateEnabled   bool                         `json:"affiliate_admin_recharge_enabled"`
 	DefaultUserRPMLimit          int                          `json:"default_user_rpm_limit"`
 	DefaultSubscriptions         []DefaultSubscriptionSetting `json:"default_subscriptions"`
 
@@ -265,10 +266,14 @@ type SystemSettings struct {
 	PaymentOrderTimeoutMin           int      `json:"payment_order_timeout_minutes"`
 	PaymentMaxPendingOrders          int      `json:"payment_max_pending_orders"`
 	PaymentEnabledTypes              []string `json:"payment_enabled_types"`
-	PaymentBalanceDisabled           bool     `json:"payment_balance_disabled"`
-	PaymentBalanceRechargeMultiplier float64  `json:"payment_balance_recharge_multiplier"`
-	PaymentRechargeFeeRate           float64  `json:"payment_recharge_fee_rate"`
-	PaymentLoadBalanceStrat          string   `json:"payment_load_balance_strategy"`
+	PaymentBalanceDisabled                  bool                `json:"payment_balance_disabled"`
+	PaymentBalanceRechargeMultiplier        float64             `json:"payment_balance_recharge_multiplier"`
+	PaymentSubscriptionCNYConversionEnabled bool                `json:"payment_subscription_cny_conversion_enabled"`
+	PaymentRechargeFeeRate                  float64             `json:"payment_recharge_fee_rate"`
+	PaymentRechargeBonusTiers               []RechargeBonusTier `json:"payment_recharge_bonus_tiers"`
+	PaymentRechargeBonusMode                string              `json:"payment_recharge_bonus_mode"`
+	PaymentRechargeBonusNotice              string              `json:"payment_recharge_bonus_notice"`
+	PaymentLoadBalanceStrat                 string              `json:"payment_load_balance_strategy"`
 	PaymentProductNamePrefix         string   `json:"payment_product_name_prefix"`
 	PaymentProductNameSuffix         string   `json:"payment_product_name_suffix"`
 	PaymentHelpImageURL              string   `json:"payment_help_image_url"`
@@ -282,7 +287,8 @@ type SystemSettings struct {
 	PaymentCancelRateLimitMode    string `json:"payment_cancel_rate_limit_window_mode"`
 
 	// Force Alipay mobile clients to use QR code payment instead of mobile redirect
-	PaymentAlipayForceQRCode bool `json:"payment_alipay_force_qrcode"`
+	PaymentAlipayForceQRCode             bool `json:"payment_alipay_force_qrcode"`
+	PaymentAlipayMobilePrecreateDeepLink bool `json:"payment_alipay_mobile_precreate_deep_link"`
 
 	// 余额、订阅到期与账号限额通知
 	BalanceLowNotifyEnabled         bool               `json:"balance_low_notify_enabled"`
@@ -302,6 +308,7 @@ type SystemSettings struct {
 
 	// Available Channels feature switch (user-facing aggregate view)
 	AvailableChannelsEnabled        bool `json:"available_channels_enabled"`
+	SubscriptionEnabled             bool `json:"subscription_enabled"`
 	ModelSquareEnabled              bool `json:"model_square_enabled"`
 	OpenAIRemoteCompactionV2Enabled bool `json:"openai_remote_compaction_v2_enabled"`
 	// OpenAI pool API-key health breaker (admin-only; defaults disabled, 2/10/5).
@@ -385,6 +392,7 @@ type PublicSettings struct {
 	SoraClientEnabled                bool                     `json:"sora_client_enabled"`
 	BackendModeEnabled               bool                     `json:"backend_mode_enabled"`
 	PaymentEnabled                   bool                     `json:"payment_enabled"`
+	PaymentBalanceDisabled           bool                     `json:"payment_balance_disabled"`
 	Version                          string                   `json:"version"`
 	BalanceLowNotifyEnabled          bool                     `json:"balance_low_notify_enabled"`
 	AccountQuotaNotifyEnabled        bool                     `json:"account_quota_notify_enabled"`
@@ -397,6 +405,7 @@ type PublicSettings struct {
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
 
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
+	SubscriptionEnabled      bool `json:"subscription_enabled"`
 	ModelSquareEnabled       bool `json:"model_square_enabled"`
 
 	AffiliateEnabled bool `json:"affiliate_enabled"`
