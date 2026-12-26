@@ -9,11 +9,15 @@ vi.mock('@/api/admin/dashboard', () => ({
   getUserSpendingRanking,
 }))
 
-vi.mock('vue-i18n', () => ({
-  useI18n: () => ({
-    t: (key: string) => key,
-  }),
-}))
+vi.mock('vue-i18n', async () => {
+  const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
+  return {
+    ...actual,
+    useI18n: () => ({
+      t: (key: string) => key,
+    }),
+  }
+})
 
 describe('UserTokenRanking', () => {
   beforeEach(() => {
@@ -38,6 +42,7 @@ describe('UserTokenRanking', () => {
     const userButton = wrapper.get('tbody button')
     expect(userButton.attributes('type')).toBe('button')
     expect(userButton.text()).toBe('alex@example.com')
+    expect(wrapper.get('tbody tr td:last-child').text()).toBe('0.12000000')
 
     await userButton.trigger('click')
     expect(wrapper.emitted('userClick')).toEqual([[7]])

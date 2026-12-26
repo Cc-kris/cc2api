@@ -800,6 +800,8 @@ export default {
     "duration": "Продолжительность",
     "firstTokenShort": "Первый",
     "durationTotal": "Итого",
+    "outputTps": "TPS вывода",
+    "outputTpsHint": "Выходные токены ÷ общая длительность запроса",
     "time": "Время",
     "ws": "WS",
     "stream": "поток",

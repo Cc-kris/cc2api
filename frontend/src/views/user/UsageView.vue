@@ -292,7 +292,7 @@
           <template #cell-cost="{ row }">
             <div class="flex items-center gap-1.5 text-sm">
               <span class="font-medium text-green-600 dark:text-green-400">
-                ${{ row.actual_cost.toFixed(8) }}
+                ${{ formatCost(row.actual_cost) }}
               </span>
               <!-- Cost Detail Tooltip -->
               <div
@@ -536,12 +536,12 @@
           </div>
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.original') }}</span>
-            <span class="font-medium text-white">${{ tooltipData?.total_cost.toFixed(8) }}</span>
+            <span class="font-medium text-white">${{ formatCost(tooltipData?.total_cost) }}</span>
           </div>
           <div class="flex items-center justify-between gap-6 border-t border-gray-700 pt-1.5">
             <span class="text-gray-400">{{ t('usage.billed') }}</span>
             <span class="font-semibold text-green-400"
-              >${{ tooltipData?.actual_cost.toFixed(8) }}</span
+              >${{ formatCost(tooltipData?.actual_cost) }}</span
             >
           </div>
         </div>
@@ -570,7 +570,7 @@ import Icon from '@/components/icons/Icon.vue'
 import UsageLatencyHealth from '@/components/admin/usage/UsageLatencyHealth.vue'
 import type { UsageLog, ApiKey, UsageQueryParams, UsageStatsResponse } from '@/types'
 import type { Column } from '@/components/common/types'
-import { formatDateTime, formatNumberLocaleString, formatReasoningEffort } from '@/utils/format'
+import { formatCost, formatDateTime, formatNumberLocaleString, formatReasoningEffort } from '@/utils/format'
 import { hasReasoningEffortMapping } from '@/utils/reasoningEffortDisplay'
 import { formatDuration } from '@/utils/duration'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
@@ -959,8 +959,8 @@ const exportToCSV = async () => {
         log.cache_read_tokens,
         log.cache_creation_tokens,
         log.rate_multiplier,
-        log.actual_cost.toFixed(8),
-        log.total_cost.toFixed(8),
+        formatCost(log.actual_cost),
+        formatCost(log.total_cost),
         log.first_token_ms ?? '',
         log.duration_ms
       ].map(escapeCSVValue)
@@ -971,7 +971,7 @@ const exportToCSV = async () => {
       ...rows.map((row) => row.join(','))
     ].join('\n')
 
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
+    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' })
     const url = window.URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url

@@ -172,7 +172,7 @@
         <template #cell-cost="{ row }">
           <div class="text-sm">
             <div class="flex items-center gap-1.5">
-              <span class="font-medium text-green-700 dark:text-green-300">${{ row.actual_cost?.toFixed(8) || '0.00000000' }}</span>
+              <span class="font-medium text-green-700 dark:text-green-300">${{ formatCost(row.actual_cost) }}</span>
               <!-- Cost Detail Tooltip -->
               <div
                 class="group relative"
@@ -185,19 +185,25 @@
               </div>
             </div>
             <div v-if="row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-700 dark:text-orange-300">
-              A ${{ accountBilled(row).toFixed(8) }}
+              A ${{ formatCost(accountBilled(row)) }}
             </div>
           </div>
         </template>
 
         <template #cell-latency_health="{ row }">
-          <UsageLatencyHealth
-            :first-token-ms="row.first_token_ms"
-            :duration-ms="row.duration_ms"
-            :is-error="(row.status_code ?? 200) >= 400 || !!row.error_message"
-            :first-token-label="t('usage.firstTokenShort')"
-            :duration-label="t('usage.durationTotal')"
-          />
+          <div class="space-y-1">
+            <UsageLatencyHealth
+              :first-token-ms="row.first_token_ms"
+              :duration-ms="row.duration_ms"
+              :is-error="(row.status_code ?? 200) >= 400 || !!row.error_message"
+              :first-token-label="t('usage.firstTokenShort')"
+              :duration-label="t('usage.durationTotal')"
+            />
+            <div class="flex items-center gap-2 pl-5 text-xs leading-5">
+              <span class="text-gray-500 dark:text-gray-400" :title="t('usage.outputTpsHint')">{{ t('usage.outputTps') }}</span>
+              <span data-testid="output-tps" class="font-medium tabular-nums text-gray-700 dark:text-gray-300">{{ formatUsageOutputRate(row) }}</span>
+            </div>
+          </div>
         </template>
 
         <template #cell-request_id="{ row }">
@@ -330,15 +336,15 @@
             <div class="text-xs font-semibold text-gray-300 mb-1">{{ t('usage.costDetails') }}</div>
             <div v-if="tooltipData && tooltipData.input_cost > 0" class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('admin.usage.inputCost') }}</span>
-              <span class="font-medium text-white">${{ tooltipData.input_cost.toFixed(8) }}</span>
+              <span class="font-medium text-white">${{ formatCost(tooltipData.input_cost) }}</span>
             </div>
             <div v-if="tooltipData && (tooltipData.image_input_cost ?? 0) > 0" class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('admin.usage.imageInputCost') }}</span>
-              <span class="font-medium text-white">${{ (tooltipData.image_input_cost ?? 0).toFixed(8) }}</span>
+              <span class="font-medium text-white">${{ formatCost(tooltipData.image_input_cost) }}</span>
             </div>
             <div v-if="outputCostForDisplay(tooltipData) > 0" class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('admin.usage.outputCost') }}</span>
-              <span class="font-medium text-white">${{ outputCostForDisplay(tooltipData).toFixed(8) }}</span>
+              <span class="font-medium text-white">${{ formatCost(outputCostForDisplay(tooltipData)) }}</span>
             </div>
             <!-- Per-image billing: show image metadata and unit price -->
             <template v-if="tooltipData && getDisplayBillingMode(tooltipData) === BILLING_MODE_IMAGE">
@@ -368,11 +374,11 @@
               </div>
               <div class="flex items-center justify-between gap-4">
                 <span class="text-gray-400">{{ t('usage.imageUnitPrice') }}</span>
-                <span class="font-medium text-sky-300">${{ imageUnitPrice(tooltipData).toFixed(8) }}</span>
+                <span class="font-medium text-sky-300">${{ formatCost(imageUnitPrice(tooltipData)) }}</span>
               </div>
               <div class="flex items-center justify-between gap-4">
                 <span class="text-gray-400">{{ t('usage.imageTotalPrice') }}</span>
-                <span class="font-medium text-white">${{ tooltipData.total_cost?.toFixed(8) || '0.00000000' }}</span>
+                <span class="font-medium text-white">${{ formatCost(tooltipData.total_cost) }}</span>
               </div>
             </template>
             <template v-else-if="!getDisplayBillingMode(tooltipData) || getDisplayBillingMode(tooltipData) === BILLING_MODE_TOKEN">
@@ -391,15 +397,15 @@
             </template>
             <div v-else class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('usage.unitPrice') }}</span>
-              <span class="font-medium text-sky-300">${{ tooltipData?.total_cost?.toFixed(8) || '0.00000000' }}</span>
+              <span class="font-medium text-sky-300">${{ formatCost(tooltipData?.total_cost) }}</span>
             </div>
             <div v-if="tooltipData && tooltipData.cache_creation_cost > 0" class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('admin.usage.cacheCreationCost') }}</span>
-              <span class="font-medium text-white">${{ tooltipData.cache_creation_cost.toFixed(8) }}</span>
+              <span class="font-medium text-white">${{ formatCost(tooltipData.cache_creation_cost) }}</span>
             </div>
             <div v-if="tooltipData && tooltipData.cache_read_cost > 0" class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('admin.usage.cacheReadCost') }}</span>
-              <span class="font-medium text-white">${{ tooltipData.cache_read_cost.toFixed(8) }}</span>
+              <span class="font-medium text-white">${{ formatCost(tooltipData.cache_read_cost) }}</span>
             </div>
           </div>
           <!-- Rate and Summary -->
@@ -413,11 +419,11 @@
           </div>
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.original') }}</span>
-            <span class="font-medium text-white">${{ tooltipData?.total_cost?.toFixed(8) || '0.00000000' }}</span>
+            <span class="font-medium text-white">${{ formatCost(tooltipData?.total_cost) }}</span>
           </div>
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.userBilled') }}</span>
-            <span class="font-semibold text-green-400">${{ tooltipData?.actual_cost?.toFixed(8) || '0.00000000' }}</span>
+            <span class="font-semibold text-green-400">${{ formatCost(tooltipData?.actual_cost) }}</span>
           </div>
           <!-- Account billing (separated from user billing) -->
           <div class="flex items-center justify-between gap-6 border-t border-gray-700 pt-1.5">
@@ -427,11 +433,11 @@
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.accountBilled') }}</span>
             <span class="font-semibold text-green-400">
-              ${{ accountBilled({
+              ${{ formatCost(accountBilled({
                 total_cost: tooltipData?.total_cost,
                 account_stats_cost: tooltipData?.account_stats_cost,
                 account_rate_multiplier: tooltipData?.account_rate_multiplier,
-              }).toFixed(8) }}
+              })) }}
             </span>
           </div>
         </div>
@@ -444,7 +450,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { formatDateTime, formatReasoningEffort } from '@/utils/format'
+import { formatCost, formatDateTime, formatReasoningEffort } from '@/utils/format'
+import { formatUsageOutputRate } from '@/utils/latencyHealth'
 import { formatCacheTokens, formatMultiplier } from '@/utils/formatters'
 import { formatTokenPricePerMillion } from '@/utils/usagePricing'
 import { getUsageServiceTierLabel } from '@/utils/usageServiceTier'

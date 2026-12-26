@@ -283,6 +283,8 @@ const loadEntries = async () => {
   const generation = lifecycleGeneration
   const isStale = () => requestId !== loadRequestId || generation !== lifecycleGeneration
   loading.value = true
+  serverEntries.value = []
+  localEntries.value = []
   try {
     const raw = await adminAPI.groups.getGroupRPMOverrides(props.group.id)
     if (isStale()) return
@@ -303,7 +305,7 @@ const adjustPage = () => {
   if (currentPage.value > totalPages) currentPage.value = totalPages
 }
 
-watch(() => props.show, (val) => {
+watch([() => props.show, () => props.group?.id], ([val]) => {
   cancelPendingSearch()
   if (!val) {
     // 关闭后作废进行中的加载，避免晚到的响应写入已关闭的弹窗
