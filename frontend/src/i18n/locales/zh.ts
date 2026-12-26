@@ -5044,6 +5044,7 @@ export default {
       expiresAt: '过期时间',
       expiresAtHint: '留空表示不过期',
       expiresAtTimezoneHint: '输入按浏览器本地时区（{timezone}）解释。',
+      expiresAtInvalid: '请输入有效的过期日期和时间。',
       expiresAtPreset1Month: '1 个月',
       expiresAtPreset3Months: '3 个月',
       expiresAtPreset6Months: '6 个月',

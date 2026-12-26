@@ -15,6 +15,8 @@ describe('SearchInput IME composition', () => {
     const wrapper = mountInput()
     const input = wrapper.get('input')
     await input.trigger('compositionstart')
+    input.element.value = 'z'
+    await input.trigger('input')
     input.element.value = 'zhong'
     await input.trigger('input')
     await vi.advanceTimersByTimeAsync(500)
@@ -23,6 +25,7 @@ describe('SearchInput IME composition', () => {
     input.element.value = '中文'
     await input.trigger('compositionend')
     expect(wrapper.emitted('update:modelValue')).toEqual([['中文']])
+    expect(wrapper.emitted('search')).toBeUndefined()
     await vi.advanceTimersByTimeAsync(300)
     expect(wrapper.emitted('search')).toEqual([['中文']])
   })

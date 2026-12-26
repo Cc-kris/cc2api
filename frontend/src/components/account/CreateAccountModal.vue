@@ -3039,7 +3039,22 @@
       </div>
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <label class="input-label">{{ t('admin.accounts.expiresAt') }}</label>
-        <input v-model="expiresAtInput" type="datetime-local" class="input" />
+        <input
+          v-model="expiresAtInput"
+          type="datetime-local"
+          data-testid="expires-at-input"
+          :aria-invalid="expiresAtInvalid"
+          :class="['input', expiresAtInvalid && 'border-red-500 focus:border-red-500 focus:ring-red-500/30']"
+          @input="onExpiresAtNativeInput"
+        />
+        <p
+          v-if="expiresAtInvalid"
+          data-testid="expires-at-error"
+          role="alert"
+          class="mt-1 text-xs text-red-600 dark:text-red-400"
+        >
+          {{ t('admin.accounts.expiresAtInvalid') }}
+        </p>
         <div class="mt-2 flex flex-wrap gap-1.5">
           <button
             v-for="preset in expiryPresets"
@@ -3052,7 +3067,7 @@
             {{ t(preset.labelKey) }}
           </button>
           <button
-            v-if="form.expires_at !== null"
+            v-if="form.expires_at !== null || expiresAtInvalid"
             type="button"
             data-testid="expires-preset-clear"
             class="rounded-md border border-gray-200 px-2.5 py-1 text-xs text-gray-500 transition-colors hover:bg-gray-100 dark:border-dark-500 dark:text-gray-400 dark:hover:bg-dark-600"
@@ -4726,18 +4741,51 @@ const expiryPresets = [
   { months: 12, labelKey: 'admin.accounts.expiresAtPreset1Year' }
 ] as const
 
+const rawExpiresAtInput = ref('')
+const expiresAtInvalid = ref(false)
+
+const setExpiresAtValue = (value: string) => {
+  if (!value.trim()) {
+    rawExpiresAtInput.value = ''
+    expiresAtInvalid.value = false
+    form.expires_at = null
+    return
+  }
+  const parsed = parseDateTimeLocal(value)
+  if (parsed === null) {
+    rawExpiresAtInput.value = value
+    expiresAtInvalid.value = true
+    return
+  }
+  rawExpiresAtInput.value = ''
+  expiresAtInvalid.value = false
+  form.expires_at = parsed
+}
+
+const onExpiresAtNativeInput = (event: Event) => {
+  const input = event.target as HTMLInputElement | null
+  if (input?.validity?.badInput) {
+    rawExpiresAtInput.value = input.value
+    expiresAtInvalid.value = true
+  }
+}
+
 const expiresAtInput = computed({
-  get: () => formatDateTimeLocal(form.expires_at),
+  get: () => (expiresAtInvalid.value ? rawExpiresAtInput.value : formatDateTimeLocal(form.expires_at)),
   set: (value: string) => {
-    form.expires_at = parseDateTimeLocal(value)
+    setExpiresAtValue(value)
   }
 })
 
 const applyExpiryPreset = (months: number) => {
+  rawExpiresAtInput.value = ''
+  expiresAtInvalid.value = false
   form.expires_at = addMonthsToTimestamp(months)
 }
 
 const clearExpiry = () => {
+  rawExpiresAtInput.value = ''
+  expiresAtInvalid.value = false
   form.expires_at = null
 }
 
@@ -5326,6 +5374,8 @@ const resetForm = () => {
   form.upstream_cost_multiplier = '1.0000'
   form.group_ids = []
   form.expires_at = null
+  rawExpiresAtInput.value = ''
+  expiresAtInvalid.value = false
   accountCategory.value = 'oauth-based'
   addMethod.value = 'oauth'
   apiKeyBaseUrl.value = 'https://api.anthropic.com'
@@ -5612,6 +5662,10 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
 }
 
 const handleSubmit = async () => {
+  if (expiresAtInvalid.value) {
+    appStore.showError(t('admin.accounts.expiresAtInvalid'))
+    return
+  }
   if (poolModeRetryStatusCodesInvalid.value) {
     appStore.showError(t('admin.accounts.poolModeRetryStatusCodesInvalid'))
     return

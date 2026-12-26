@@ -4872,6 +4872,7 @@ export default {
       expiresAt: 'Expires At',
       expiresAtHint: 'Leave empty for no expiration',
       expiresAtTimezoneHint: 'Input is interpreted in your browser time zone ({timezone}).',
+      expiresAtInvalid: 'Please enter a valid expiration date and time.',
       expiresAtPreset1Month: '1 Month',
       expiresAtPreset3Months: '3 Months',
       expiresAtPreset6Months: '6 Months',

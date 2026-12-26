@@ -4,16 +4,19 @@
       <Icon name="search" size="md" class="text-gray-400" />
     </div>
     <input
-      v-model="searchValue"
+      :value="modelValue"
       type="text"
       class="input pl-10"
       :placeholder="placeholder"
+      @compositionstart="handleCompositionStart"
+      @compositionend="handleCompositionEnd"
+      @input="handleInput"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { ref } from 'vue'
 import { useDebounceFn } from '@vueuse/core'
 import Icon from '@/components/icons/Icon.vue'
 
@@ -31,15 +34,27 @@ const emit = defineEmits<{
   (e: 'search', value: string): void
 }>()
 
+const isComposing = ref(false)
+
 const debouncedEmitSearch = useDebounceFn((value: string) => {
   emit('search', value)
 }, props.debounceMs)
 
-const searchValue = computed({
-  get: () => props.modelValue,
-  set: (value: string) => {
-    emit('update:modelValue', value)
-    debouncedEmitSearch(value)
-  }
-})
+const handleCompositionStart = () => {
+  isComposing.value = true
+}
+
+const handleCompositionEnd = (event: CompositionEvent) => {
+  isComposing.value = false
+  const value = (event.target as HTMLInputElement).value
+  emit('update:modelValue', value)
+  debouncedEmitSearch(value)
+}
+
+const handleInput = (event: Event) => {
+  if (isComposing.value) return
+  const value = (event.target as HTMLInputElement).value
+  emit('update:modelValue', value)
+  debouncedEmitSearch(value)
+}
 </script>
