@@ -1443,7 +1443,26 @@ export default {
   },
   "admin": {
     "settings": {
+      "site": {
+        "compactHomeEnabled": "Activer la page d'accueil compacte",
+        "compactHomeEnabledHint": "Lorsque cette option est activée et que le contenu d'accueil est vide, affiche une page minimaliste avec l'identité du site, la documentation, le thème et le lien de connexion/tableau de bord."
+      },
+      "customMenu": {
+        "hideOpenButton": "Masquer le bouton « Ouvrir dans un nouvel onglet »",
+        "hideOpenButtonHint": "Masque le bouton flottant de lien externe en mode iframe."
+      },
       "features": {
+        "allowUserViewErrorRequests": {
+          "title": "Requêtes en erreur utilisateur et géolocalisation IP",
+          "description": "Contrôlez si les utilisateurs peuvent consulter leurs requêtes échouées et si les admins peuvent résoudre la région des IP.",
+          "enabled": "Autoriser les utilisateurs à voir les requêtes en erreur",
+          "enabledHint": "Une fois activé, un onglet Requêtes en erreur avec des détails expurgés apparaît sur la page d'utilisation."
+        },
+        "usageIpGeo": {
+          "enabled": "Activer la géolocalisation IP d'utilisation",
+          "enabledHint": "Affiche l'action de recherche de région IP dans le tableau d'utilisation admin.",
+          "privacyHint": "Confidentialité : les requêtes IP sont envoyées directement depuis le navigateur admin vers le service tiers get.geojs.io."
+        },
         "channelMonitor": {
           "title": "Moniteur de canaux",
           "description": "Sonder régulièrement les canaux configurés pour vérifier leur disponibilité et leur latence. La visibilité côté client est contrôlée séparément.",

@@ -201,6 +201,7 @@ export interface CustomMenuItem {
   content_md?: string
   visibility: 'user' | 'admin'
   sort_order: number
+  hide_open_button?: boolean
 }
 
 export interface CustomEndpoint {
@@ -245,6 +246,7 @@ export interface PublicSettings {
   contact_info: string
   doc_url: string
   home_content: string
+  compact_home_enabled?: boolean
   hide_ccs_import_button: boolean
   payment_enabled: boolean
   payment_balance_disabled?: boolean
@@ -276,6 +278,8 @@ export interface PublicSettings {
   available_channels_enabled: boolean
   model_square_enabled: boolean
   affiliate_enabled: boolean
+  allow_user_view_error_requests?: boolean
+  usage_ip_geo_enabled?: boolean
 }
 
 export interface AuthResponse {

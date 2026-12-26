@@ -1,6 +1,112 @@
 <template>
-  <div class="card overflow-hidden">
-    <table class="w-full table-fixed border-collapse text-sm">
+  <div class="space-y-3 md:space-y-0">
+    <!-- Mobile card layout (< 768px) -->
+    <div class="space-y-3 md:hidden" data-testid="available-channels-mobile-cards">
+      <div v-if="loading" class="card py-10 text-center">
+        <Icon name="refresh" size="lg" class="inline-block animate-spin text-gray-400" />
+      </div>
+      <div v-else-if="rows.length === 0" class="card py-12 text-center">
+        <Icon name="inbox" size="xl" class="mx-auto mb-3 h-12 w-12 text-gray-400" />
+        <p class="text-sm text-gray-500 dark:text-gray-400">{{ emptyLabel }}</p>
+      </div>
+      <div
+        v-else
+        v-for="(channel, chIdx) in rows"
+        :key="`m-${channel.name}-${chIdx}`"
+        class="card space-y-3 p-4"
+      >
+        <div>
+          <h3 class="text-sm font-semibold text-gray-900 dark:text-white">{{ channel.name }}</h3>
+          <p v-if="channel.description" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            {{ channel.description }}
+          </p>
+        </div>
+        <div
+          v-for="section in channel.platforms"
+          :key="`m-${channel.name}-${section.platform}`"
+          class="space-y-2 border-t border-gray-100 pt-3 dark:border-dark-700"
+        >
+          <span
+            :class="[
+              'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium uppercase',
+              platformBadgeClass(section.platform),
+            ]"
+          >
+            <PlatformIcon :platform="section.platform as GroupPlatform" size="xs" />
+            {{ section.platform }}
+          </span>
+          <div class="flex flex-col gap-1.5">
+            <div v-if="exclusiveGroups(section).length > 0" class="flex flex-wrap items-center gap-1.5">
+              <span
+                class="inline-flex items-center gap-0.5 text-[10px] font-medium uppercase text-purple-600 dark:text-purple-400"
+                :title="t('availableChannels.exclusiveTooltip')"
+              >
+                <Icon name="shield" size="xs" class="h-3 w-3" />
+                {{ t('availableChannels.exclusive') }}
+              </span>
+              <GroupBadge
+                v-for="g in exclusiveGroups(section)"
+                :key="`m-ex-${g.id}`"
+                :name="g.name"
+                :platform="g.platform as GroupPlatform"
+                :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
+                :rate-multiplier="g.rate_multiplier"
+                :user-rate-multiplier="userGroupRates[g.id] ?? null"
+                always-show-rate
+              />
+            </div>
+            <div v-if="publicGroups(section).length > 0" class="flex flex-wrap items-center gap-1.5">
+              <span
+                class="inline-flex items-center gap-0.5 text-[10px] font-medium uppercase text-gray-500 dark:text-gray-400"
+                :title="t('availableChannels.publicTooltip')"
+              >
+                <Icon name="globe" size="xs" class="h-3 w-3" />
+                {{ t('availableChannels.public') }}
+              </span>
+              <GroupBadge
+                v-for="g in publicGroups(section)"
+                :key="`m-pub-${g.id}`"
+                :name="g.name"
+                :platform="g.platform as GroupPlatform"
+                :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
+                :rate-multiplier="g.rate_multiplier"
+                :user-rate-multiplier="userGroupRates[g.id] ?? null"
+                always-show-rate
+              />
+            </div>
+            <div v-if="sectionPeakWindow(section)" class="flex flex-wrap items-center gap-1.5">
+              <span
+                class="inline-flex items-center gap-0.5 text-[10px] font-medium uppercase text-gray-500 dark:text-gray-400"
+                :title="t('groups.peakRateTimezone')"
+              >
+                <Icon name="clock" size="xs" class="h-3 w-3" />
+                {{ t('availableChannels.peakRate') }}
+              </span>
+              <PeakRatePill :peak-rate="sectionPeakWindow(section)" />
+            </div>
+            <span v-if="section.groups.length === 0" class="text-xs text-gray-400">-</span>
+          </div>
+          <div class="flex flex-wrap gap-1">
+            <SupportedModelChip
+              v-for="m in section.supported_models"
+              :key="`m-${section.platform}-${m.name}`"
+              :model="m"
+              :pricing-key-prefix="pricingKeyPrefix"
+              :no-pricing-label="noPricingLabel"
+              :show-platform="false"
+              :platform-hint="section.platform"
+            />
+            <span v-if="section.supported_models.length === 0" class="text-xs text-gray-400">
+              {{ noModelsLabel }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Desktop/tablet table layout (>= 768px) -->
+    <div class="table-wrapper card hidden overflow-x-auto md:block">
+      <table class="w-full min-w-[720px] table-fixed border-collapse text-sm">
       <thead>
         <tr class="border-b border-gray-100 bg-gray-50/50 text-xs font-medium uppercase tracking-wide text-gray-500 dark:border-dark-700 dark:bg-dark-800/50 dark:text-gray-400">
           <th class="w-[180px] px-4 py-3 text-center">{{ columns.name }}</th>
@@ -153,6 +259,7 @@
         </tr>
       </tbody>
     </table>
+    </div>
   </div>
 </template>
 

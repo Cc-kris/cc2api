@@ -27,11 +27,7 @@
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.form.roleLabel') }}</label>
-        <select v-model="form.role" class="input">
-          <option v-for="role in CANONICAL_ROLES" :key="role" :value="role">
-            {{ t(`admin.users.roles.${role}`) }}
-          </option>
-        </select>
+        <Select v-model="form.role" :options="roleOptions" />
       </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
@@ -71,12 +67,13 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import type { CanonicalUserRole } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockedMessageKey } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
@@ -87,6 +84,13 @@ const props = defineProps<{ show: boolean }>()
 const emit = defineEmits(['close', 'success'])
 const { t } = useI18n()
 const appStore = useAppStore()
+
+const roleOptions = computed(() =>
+  CANONICAL_ROLES.map((role) => ({
+    value: role,
+    label: t(`admin.users.roles.${role}`)
+  }))
+)
 
 const form = reactive({
   email: '',

@@ -31,14 +31,7 @@
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.form.roleLabel') }}</label>
-        <select v-model="form.role" class="input">
-          <option v-if="legacyRoleOption" :value="legacyRoleOption">
-            {{ legacyRoleOption }}
-          </option>
-          <option v-for="role in CANONICAL_ROLES" :key="role" :value="role">
-            {{ t(`admin.users.roles.${role}`) }}
-          </option>
-        </select>
+        <Select v-model="form.role" :options="roleOptions" />
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.notes') }}</label>
@@ -108,6 +101,7 @@ import { useClipboard } from '@/composables/useClipboard'
 import { adminAPI } from '@/api/admin'
 import type { AdminUser, CanonicalUserRole, UserAttributeValuesMap, UserTag } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import Select from '@/components/common/Select.vue'
 import UserAttributeForm from '@/components/user/UserAttributeForm.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockedMessageKey } from '@/composables/useStepUp'
@@ -141,6 +135,17 @@ const form = reactive({
 const legacyRoleOption = computed(() => {
   const current = (props.user?.role || '').trim()
   return current && !CANONICAL_ROLE_SET.has(current) ? current : ''
+})
+
+const roleOptions = computed(() => {
+  const options = CANONICAL_ROLES.map((role) => ({
+    value: role as string,
+    label: t(`admin.users.roles.${role}`)
+  }))
+  if (legacyRoleOption.value) {
+    return [{ value: legacyRoleOption.value, label: legacyRoleOption.value }, ...options]
+  }
+  return options
 })
 
 watch(

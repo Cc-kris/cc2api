@@ -1,6 +1,6 @@
 <template>
   <!-- Custom Home Content: Full Page Mode -->
-  <div v-if="homeContent" class="min-h-screen">
+  <div v-if="hasCustomHomeContent" class="min-h-screen">
     <!-- iframe mode -->
     <iframe
       v-if="isHomeContentUrl"
@@ -10,6 +10,126 @@
     ></iframe>
     <!-- HTML mode - SECURITY: homeContent is admin-only setting, XSS risk is acceptable -->
     <div v-else v-html="homeContent"></div>
+  </div>
+
+  <!-- Compact Built-in Home Page -->
+  <div
+    v-else-if="compactHomeEnabled"
+    data-testid="compact-home"
+    class="relative flex min-h-screen flex-col bg-gray-50 text-gray-900 dark:bg-dark-950 dark:text-gray-100"
+  >
+    <header class="border-b border-gray-200/70 bg-white/80 px-6 py-4 backdrop-blur-sm dark:border-dark-800 dark:bg-dark-900/80">
+      <nav class="mx-auto flex max-w-4xl items-center justify-between gap-4">
+        <router-link to="/home" class="flex min-w-0 items-center gap-3">
+          <div class="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl shadow-sm">
+            <img :src="siteLogo || '/logo.png'" alt="Logo" class="h-full w-full object-contain" />
+          </div>
+          <span class="truncate text-base font-semibold text-gray-900 dark:text-white">{{ siteName }}</span>
+        </router-link>
+
+        <div class="flex shrink-0 items-center gap-2 sm:gap-3">
+          <router-link
+            v-if="modelSquareEnabled"
+            to="/model-square"
+            data-testid="home-model-square-link"
+            class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-dark-300 dark:hover:bg-dark-800 dark:hover:text-white"
+          >
+            <Icon name="grid" size="sm" />
+            <span class="hidden sm:inline">{{ t('nav.modelSquare') }}</span>
+          </router-link>
+
+          <LocaleSwitcher />
+
+          <a
+            v-if="docUrl"
+            :href="docUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-700 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white"
+            :title="t('home.viewDocs')"
+          >
+            <Icon name="book" size="md" />
+          </a>
+
+          <button
+            @click="toggleTheme"
+            class="rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-700 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white"
+            :title="isDark ? t('home.switchToLight') : t('home.switchToDark')"
+          >
+            <Icon v-if="isDark" name="sun" size="md" />
+            <Icon v-else name="moon" size="md" />
+          </button>
+        </div>
+      </nav>
+    </header>
+
+    <main class="flex flex-1 items-center justify-center px-6 py-16">
+      <div class="w-full max-w-xl text-center">
+        <div class="mx-auto mb-6 flex h-16 w-16 items-center justify-center overflow-hidden rounded-2xl shadow-md">
+          <img :src="siteLogo || '/logo.png'" alt="Logo" class="h-full w-full object-contain" />
+        </div>
+        <h1 class="text-3xl font-bold tracking-tight text-gray-900 dark:text-white sm:text-4xl">
+          {{ siteName }}
+        </h1>
+        <p class="mt-3 text-base text-gray-600 dark:text-dark-300">
+          {{ siteSubtitle }}
+        </p>
+        <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+          <router-link
+            :to="isAuthenticated ? dashboardPath : '/login'"
+            class="btn btn-primary px-6 py-2.5 text-sm"
+          >
+            {{ isAuthenticated ? t('home.goToDashboard') : t('home.login') }}
+            <Icon name="arrowRight" size="sm" :stroke-width="2" />
+          </router-link>
+          <router-link
+            v-if="modelSquareEnabled"
+            to="/model-square"
+            class="btn btn-secondary px-5 py-2.5 text-sm"
+          >
+            <Icon name="grid" size="sm" />
+            {{ t('nav.modelSquare') }}
+          </router-link>
+          <a
+            v-if="docUrl"
+            :href="docUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-ghost px-4 py-2.5 text-sm"
+          >
+            <Icon name="book" size="sm" />
+            {{ t('home.docs') }}
+          </a>
+        </div>
+      </div>
+    </main>
+
+    <footer class="border-t border-gray-200/70 px-6 py-6 dark:border-dark-800">
+      <div class="mx-auto flex max-w-4xl flex-col items-center justify-center gap-3 text-center sm:flex-row sm:justify-between">
+        <p class="text-xs text-gray-500 dark:text-dark-400">
+          &copy; {{ currentYear }} {{ siteName }}. {{ t('home.footer.allRightsReserved') }}
+        </p>
+        <div class="flex items-center gap-4">
+          <a
+            v-if="docUrl"
+            :href="docUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-xs text-gray-500 transition-colors hover:text-gray-700 dark:text-dark-400 dark:hover:text-white"
+          >
+            {{ t('home.docs') }}
+          </a>
+          <a
+            :href="githubUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-xs text-gray-500 transition-colors hover:text-gray-700 dark:text-dark-400 dark:hover:text-white"
+          >
+            GitHub
+          </a>
+        </div>
+      </div>
+    </footer>
   </div>
 
   <!-- Default Home Page -->
@@ -48,6 +168,17 @@
 
         <!-- Nav Actions -->
         <div class="flex items-center gap-3">
+          <!-- Model Square Link -->
+          <router-link
+            v-if="modelSquareEnabled"
+            to="/model-square"
+            data-testid="home-model-square-link"
+            class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-dark-300 dark:hover:bg-dark-800 dark:hover:text-white"
+          >
+            <Icon name="grid" size="sm" />
+            <span class="hidden sm:inline">{{ t('nav.modelSquare') }}</span>
+          </router-link>
+
           <!-- Language Switcher -->
           <LocaleSwitcher />
 
@@ -423,6 +554,9 @@ const siteLogo = computed(() => sanitizeSiteLogo(appStore.cachedPublicSettings?.
 const siteSubtitle = computed(() => appStore.cachedPublicSettings?.site_subtitle || 'AI API Gateway Platform')
 const docUrl = computed(() => appStore.cachedPublicSettings?.doc_url || appStore.docUrl || '')
 const homeContent = computed(() => appStore.cachedPublicSettings?.home_content || '')
+const hasCustomHomeContent = computed(() => homeContent.value.trim().length > 0)
+const compactHomeEnabled = computed(() => appStore.cachedPublicSettings?.compact_home_enabled === true)
+const modelSquareEnabled = computed(() => appStore.cachedPublicSettings?.model_square_enabled === true)
 
 // Check if homeContent is a URL (for iframe display)
 const isHomeContentUrl = computed(() => {

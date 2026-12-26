@@ -2335,4 +2335,80 @@ describe("admin SettingsView platform quota matrix", () => {
     });
     expect(showSuccess).toHaveBeenCalled();
   });
+
+  it("renders a sticky bottom save bar outside the backup tab and wires V10 toggles", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      compact_home_enabled: true,
+      allow_user_view_error_requests: true,
+      usage_ip_geo_enabled: true,
+      custom_menu_items: [
+        {
+          id: "docs",
+          label: "Docs",
+          icon_svg: "",
+          url: "https://docs.example.com",
+          visibility: "user",
+          sort_order: 0,
+          hide_open_button: true,
+        },
+      ],
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const saveBar = wrapper.find('[data-testid="settings-sticky-save-bar"]');
+    expect(saveBar.exists()).toBe(true);
+    expect(saveBar.classes()).toContain("sticky");
+    expect(saveBar.classes()).toContain("bottom-4");
+
+    const compactHomeToggle = wrapper.find<HTMLInputElement>('[data-testid="toggle-compact-home"]');
+    const errorReqToggle = wrapper.find<HTMLInputElement>('[data-testid="toggle-allow-user-view-error-requests"]');
+    const ipGeoToggle = wrapper.find<HTMLInputElement>('[data-testid="toggle-usage-ip-geo-enabled"]');
+    const hideOpenCheckbox = wrapper.find<HTMLInputElement>('[data-testid="custom-menu-hide-open-button-0"]');
+
+    expect(compactHomeToggle.element.checked).toBe(true);
+    expect(errorReqToggle.element.checked).toBe(true);
+    expect(ipGeoToggle.element.checked).toBe(true);
+    expect(hideOpenCheckbox.element.checked).toBe(true);
+
+    await compactHomeToggle.setValue(false);
+    await errorReqToggle.setValue(false);
+    await ipGeoToggle.setValue(true);
+    await hideOpenCheckbox.setValue(false);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        compact_home_enabled: false,
+        allow_user_view_error_requests: false,
+        usage_ip_geo_enabled: true,
+        custom_menu_items: [
+          expect.objectContaining({
+            id: "docs",
+            hide_open_button: false,
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("keeps the sticky save bar hidden on the backup tab and defaults V10 switches off", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse });
+    const wrapper = mountView();
+    await flushPromises();
+
+    expect(wrapper.find<HTMLInputElement>('[data-testid="toggle-compact-home"]').element.checked).toBe(false);
+    expect(wrapper.find<HTMLInputElement>('[data-testid="toggle-allow-user-view-error-requests"]').element.checked).toBe(false);
+    expect(wrapper.find<HTMLInputElement>('[data-testid="toggle-usage-ip-geo-enabled"]').element.checked).toBe(false);
+
+    const backupTab = wrapper.find("#settings-tab-backup");
+    await backupTab.trigger("click");
+    await flushPromises();
+
+    const saveBar = wrapper.find('[data-testid="settings-sticky-save-bar"]');
+    expect(saveBar.attributes("style")).toContain("display: none");
+  });
 });

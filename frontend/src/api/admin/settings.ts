@@ -448,6 +448,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   contact_info: string;
   doc_url: string;
   home_content: string;
+  compact_home_enabled?: boolean;
   hide_ccs_import_button: boolean;
   table_default_page_size: number;
   table_page_size_options: number[];
@@ -676,6 +677,10 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: boolean;
 
+  // Usage error visibility & IP geo lookup switches
+  allow_user_view_error_requests?: boolean;
+  usage_ip_geo_enabled?: boolean;
+
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
 }
@@ -777,6 +782,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   contact_info?: string;
   doc_url?: string;
   home_content?: string;
+  compact_home_enabled?: boolean;
   hide_ccs_import_button?: boolean;
   table_default_page_size?: number;
   table_page_size_options?: number[];
@@ -894,6 +900,8 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   min_claude_code_version?: string;
   max_claude_code_version?: string;
   allow_ungrouped_key_scheduling?: boolean;
+  allow_user_view_error_requests?: boolean;
+  usage_ip_geo_enabled?: boolean;
   openai_ttft_mode?: string;
   enable_fingerprint_unification?: boolean;
   enable_metadata_passthrough?: boolean;

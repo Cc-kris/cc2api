@@ -8083,6 +8083,17 @@ export default {
           enabled: '启用分组用量聚合',
           enabledHint: '关闭后分组用量改读实时数据，后台任务暂停；已有聚合和失效标记会保留，重新开启后继续恢复。',
         },
+        allowUserViewErrorRequests: {
+          title: '用户错误请求与 IP 归属地查询',
+          description: '控制是否允许用户查看自己的失败请求，以及是否在管理端用量表启用 IP 归属地查询。',
+          enabled: '允许用户查看错误请求',
+          enabledHint: '开启后，用户可在用量页查看「错误请求」标签页（仅展示脱敏后的失败摘要）。',
+        },
+        usageIpGeo: {
+          enabled: '启用用量 IP 归属地查询',
+          enabledHint: '在管理端用量表中显示 IP 归属地查询按钮。',
+          privacyHint: '隐私提示：归属地查询将由管理员浏览器直连第三方 get.geojs.io 服务。',
+        },
         salesPricingResolver: {
           title: '销售定价解析器',
           description: '控制销售定价是否参与实际请求计费。当前服务端状态会显示在右侧。',
@@ -8686,7 +8697,9 @@ export default {
         homeContentIframeWarning:
           '⚠️ iframe 模式提示：部分网站设置了 X-Frame-Options 或 CSP 安全策略，禁止被嵌入到 iframe 中。如果页面显示空白或报错，请确认目标网站允许被嵌入，或考虑使用 HTML 模式自行构建页面内容。',
         hideCcsImportButton: '隐藏 CCS 导入按钮',
-        hideCcsImportButtonHint: '启用后将在 API Keys 页面隐藏"导入 CCS"按钮'
+        hideCcsImportButtonHint: '启用后将在 API Keys 页面隐藏"导入 CCS"按钮',
+        compactHomeEnabled: '启用简洁首页',
+        compactHomeEnabledHint: '启用且「首页内容」为空时，仅展示站点名称/Logo、文档/主题切换、登录或控制台入口。'
       },
       purchase: {
         title: '充值/订阅页面',
@@ -8727,6 +8740,8 @@ export default {
         visibility: '可见角色',
         visibilityUser: '普通用户',
         visibilityAdmin: '管理员',
+        hideOpenButton: '隐藏「新窗口打开」按钮',
+        hideOpenButtonHint: '在 iframe 嵌入模式下隐藏右上角浮动的外部打开按钮。',
         add: '添加菜单项',
         remove: '删除',
         moveUp: '上移',

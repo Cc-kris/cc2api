@@ -1443,7 +1443,26 @@ export default {
   },
   "admin": {
     "settings": {
+      "site": {
+        "compactHomeEnabled": "Kompakte Startseite aktivieren",
+        "compactHomeEnabledHint": "Zeigt bei leerem Startseiteninhalt eine minimalistische Startseite mit Identität, Dokumentation, Theme-Umschalter und Login/Dashboard-Link."
+      },
+      "customMenu": {
+        "hideOpenButton": "Schaltfläche „In neuem Tab öffnen“ ausblenden",
+        "hideOpenButtonHint": "Blendet die schwebende Schaltfläche für externe Links im iframe-Modus aus."
+      },
       "features": {
+        "allowUserViewErrorRequests": {
+          "title": "Benutzer-Fehleranfragen & IP-Geolokalisierung",
+          "description": "Steuern Sie, ob Benutzer eigene fehlgeschlagene Anfragen einsehen und Admins IP-Regionen abrufen können.",
+          "enabled": "Benutzern Fehleranfragen anzeigen",
+          "enabledHint": "Wenn aktiviert, sehen Benutzer auf ihrer Nutzungsseite einen Tab für bereinigte Fehleranfragen."
+        },
+        "usageIpGeo": {
+          "enabled": "IP-Geolokalisierung für Nutzung aktivieren",
+          "enabledHint": "Zeigt die Regionsabfrage in der Admin-Nutzungstabelle an.",
+          "privacyHint": "Datenschutzhinweis: IP-Abfragen erfolgen direkt aus dem Admin-Browser an den Drittanbieter get.geojs.io."
+        },
         "channelMonitor": {
           "title": "Kanalüberwachung",
           "description": "Konfigurierte Kanäle regelmäßig auf Verfügbarkeit und Latenz prüfen. Die Sichtbarkeit für Kunden wird separat gesteuert.",

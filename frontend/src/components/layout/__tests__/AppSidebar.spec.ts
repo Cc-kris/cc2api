@@ -93,3 +93,26 @@ describe('AppSidebar security audit navigation', () => {
     expect(match?.[0]).not.toContain('hideInSimpleMode')
   })
 })
+
+describe('AppSidebar V10 navigation polish (R35)', () => {
+  it('links the logo and brand title to /home while keeping VersionBadge outside the link', () => {
+    expect(componentSource).toContain('data-testid="sidebar-logo-link"')
+    expect(componentSource).toContain('to="/home"')
+    const logoLinkMatch = componentSource.match(/<router-link[\s\S]*?data-testid="sidebar-logo-link"[\s\S]*?<\/router-link>/)
+    expect(logoLinkMatch).not.toBeNull()
+    expect(logoLinkMatch?.[0]).not.toContain('VersionBadge')
+  })
+
+  it('preserves sidebar scroll position across route transitions', () => {
+    expect(componentSource).toContain('let savedSidebarScrollTop = 0')
+    expect(componentSource).toContain('ref="sidebarNavRef"')
+    expect(componentSource).toContain('@scroll="handleSidebarScroll"')
+    expect(componentSource).toContain('restoreSidebarScroll')
+  })
+
+  it('auto-expands parent groups for active child routes and sub-routes', () => {
+    expect(componentSource).toContain('function expandActiveGroups')
+    expect(componentSource).toContain("route.path.startsWith(child.path + '/')")
+    expect(componentSource).toContain('expandActiveGroups()')
+  })
+})
