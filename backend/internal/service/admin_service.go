@@ -41,6 +41,7 @@ type AdminService interface {
 	DeleteUser(ctx context.Context, id int64) error
 	UpdateUserBalance(ctx context.Context, userID int64, balance float64, operation string, notes string) (*User, error)
 	BatchUpdateConcurrency(ctx context.Context, userIDs []int64, value int, mode string) (int, error)
+	BatchUpdateLimits(ctx context.Context, userIDs []int64, concurrency, rpmLimit *int) (int, error)
 	// FindActiveUsersByBlacklistedEmails 按收件箱身份查找命中给定邮箱的未禁用普通用户。
 	FindActiveUsersByBlacklistedEmails(ctx context.Context, emails []string) ([]User, error)
 	// BatchDisableUsers 批量禁用普通用户，返回实际禁用的人数。
@@ -1328,6 +1329,42 @@ func (s *adminServiceImpl) BatchUpdateConcurrency(ctx context.Context, userIDs [
 		return 0, err
 	}
 
+	if s.authCacheInvalidator != nil {
+		for _, uid := range cleaned {
+			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, uid)
+		}
+	}
+	return affected, nil
+}
+
+func (s *adminServiceImpl) BatchUpdateLimits(ctx context.Context, userIDs []int64, concurrency, rpmLimit *int) (int, error) {
+	if concurrency == nil && rpmLimit == nil {
+		return 0, infraerrors.BadRequest("INVALID_LIMITS", "at least one of concurrency or rpm_limit is required")
+	}
+	if (concurrency != nil && *concurrency < 0) || (rpmLimit != nil && *rpmLimit < 0) {
+		return 0, infraerrors.BadRequest("INVALID_LIMITS", "concurrency and rpm_limit must be >= 0")
+	}
+
+	cleaned := make([]int64, 0, len(userIDs))
+	seen := make(map[int64]struct{}, len(userIDs))
+	for _, uid := range userIDs {
+		if uid <= 0 {
+			continue
+		}
+		if _, ok := seen[uid]; ok {
+			continue
+		}
+		seen[uid] = struct{}{}
+		cleaned = append(cleaned, uid)
+	}
+	if len(cleaned) == 0 {
+		return 0, nil
+	}
+
+	affected, err := s.userRepo.BatchUpdateLimits(ctx, cleaned, concurrency, rpmLimit)
+	if err != nil {
+		return 0, err
+	}
 	if s.authCacheInvalidator != nil {
 		for _, uid := range cleaned {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, uid)

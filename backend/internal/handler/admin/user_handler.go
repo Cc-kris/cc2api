@@ -115,9 +115,11 @@ type UpdateBalanceRequest struct {
 }
 
 type BatchUserActionRequest struct {
-	UserIDs []int64 `json:"user_ids"`
-	Action  string  `json:"action" binding:"required,oneof=delete disable add_tags"`
-	TagIDs  []int64 `json:"tag_ids"`
+	UserIDs     []int64 `json:"user_ids"`
+	Action      string  `json:"action" binding:"required,oneof=delete disable add_tags set_limits"`
+	TagIDs      []int64 `json:"tag_ids"`
+	Concurrency *int    `json:"concurrency"`
+	RPMLimit    *int    `json:"rpm_limit"`
 }
 
 type BatchUserActionError struct {
@@ -576,13 +578,14 @@ func (h *UserHandler) BatchAction(c *gin.Context) {
 		return
 	}
 
+	if len(req.UserIDs) > 1000 {
+		response.BadRequest(c, "user_ids cannot exceed 1000")
+		return
+	}
+
 	userIDs := uniquePositiveInt64(req.UserIDs)
 	if len(userIDs) == 0 {
 		response.BadRequest(c, "user_ids is required")
-		return
-	}
-	if len(userIDs) > 500 {
-		response.BadRequest(c, "user_ids cannot exceed 500")
 		return
 	}
 
@@ -591,12 +594,38 @@ func (h *UserHandler) BatchAction(c *gin.Context) {
 		response.BadRequest(c, "tag_ids is required")
 		return
 	}
+	if req.Action == "set_limits" {
+		if req.Concurrency == nil && req.RPMLimit == nil {
+			response.BadRequest(c, "at least one of concurrency or rpm_limit is required")
+			return
+		}
+		if req.Concurrency != nil && *req.Concurrency < 0 {
+			response.BadRequest(c, "concurrency must be >= 0")
+			return
+		}
+		if req.RPMLimit != nil && *req.RPMLimit < 0 {
+			response.BadRequest(c, "rpm_limit must be >= 0")
+			return
+		}
+		affected, err := h.adminService.BatchUpdateLimits(c.Request.Context(), userIDs, req.Concurrency, req.RPMLimit)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		success := min(max(affected, 0), len(userIDs))
+		response.Success(c, BatchUserActionResponse{
+			Total:   len(userIDs),
+			Success: success,
+			Failed:  len(userIDs) - success,
+		})
+		return
+	}
 
 	result := BatchUserActionResponse{
 		Total: len(userIDs),
 	}
 	for _, userID := range userIDs {
-		if err := h.applyBatchUserAction(c.Request.Context(), userID, req.Action, tagIDs); err != nil {
+		if err := h.applyBatchUserAction(c.Request.Context(), userID, req, tagIDs); err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, BatchUserActionError{
 				UserID:  userID,
@@ -609,8 +638,8 @@ func (h *UserHandler) BatchAction(c *gin.Context) {
 	response.Success(c, result)
 }
 
-func (h *UserHandler) applyBatchUserAction(ctx context.Context, userID int64, action string, tagIDs []int64) error {
-	switch action {
+func (h *UserHandler) applyBatchUserAction(ctx context.Context, userID int64, req BatchUserActionRequest, tagIDs []int64) error {
+	switch req.Action {
 	case "delete":
 		return h.adminService.DeleteUser(ctx, userID)
 	case "disable":
@@ -620,6 +649,15 @@ func (h *UserHandler) applyBatchUserAction(ctx context.Context, userID int64, ac
 		return err
 	case "add_tags":
 		return h.addTagsToUser(ctx, userID, tagIDs)
+	case "set_limits":
+		affected, err := h.adminService.BatchUpdateLimits(ctx, []int64{userID}, req.Concurrency, req.RPMLimit)
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return service.ErrUserNotFound
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported batch user action")
 	}
