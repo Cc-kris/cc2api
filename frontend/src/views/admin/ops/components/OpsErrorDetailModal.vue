@@ -456,7 +456,9 @@ function toggleUpstreamDetail(id: number) {
   expandedUpstreamDetailIds.value = next
 }
 
-async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
+let requestVersion = 0
+
+async function fetchCorrelatedUpstreamErrors(requestErrorId: number, version: number) {
   correlatedUpstreamLoading.value = true
   try {
     const res = await opsAPI.listRequestErrorUpstreamErrors(
@@ -464,12 +466,17 @@ async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
       { page: 1, page_size: 100, view: 'all' },
       { include_detail: true }
     )
-    correlatedUpstream.value = res.items || []
+    if (version === requestVersion) {
+      correlatedUpstream.value = res.items || []
+    }
   } catch (err) {
+    if (version !== requestVersion) return
     console.error('[OpsErrorDetailModal] Failed to load correlated upstream errors', err)
     correlatedUpstream.value = []
   } finally {
-    correlatedUpstreamLoading.value = false
+    if (version === requestVersion) {
+      correlatedUpstreamLoading.value = false
+    }
   }
 }
 
@@ -491,35 +498,51 @@ function prettyJSON(raw?: string): string {
   }
 }
 
-async function fetchDetail(id: number) {
+async function fetchDetail(id: number, version: number) {
   loading.value = true
+  detail.value = null
   try {
-    const kind = props.errorType || (detail.value?.phase === 'upstream' ? 'upstream' : 'request')
+    const kind = props.errorType || 'request'
     const d = kind === 'upstream' ? await opsAPI.getUpstreamErrorDetail(id) : await opsAPI.getRequestErrorDetail(id)
-    detail.value = d
+    if (version === requestVersion) {
+      detail.value = d
+    }
   } catch (err: any) {
+    if (version !== requestVersion) return
     detail.value = null
     appStore.showError(err?.message || t('admin.ops.failedToLoadErrorDetail'))
   } finally {
-    loading.value = false
+    if (version === requestVersion) {
+      loading.value = false
+    }
   }
 }
 
 watch(
   () => [props.show, props.errorId] as const,
-  ([show, id]) => {
+  ([show, id], _, onCleanup) => {
+    onCleanup(() => { requestVersion++ })
+    const version = ++requestVersion
     if (!show) {
       detail.value = null
+      correlatedUpstream.value = []
+      correlatedUpstreamLoading.value = false
+      loading.value = false
       return
     }
+    expandedUpstreamDetailIds.value = new Set()
+    detail.value = null
+    correlatedUpstream.value = []
     if (typeof id === 'number' && id > 0) {
-      expandedUpstreamDetailIds.value = new Set()
-      fetchDetail(id)
+      fetchDetail(id, version)
       if (props.errorType === 'request') {
-        fetchCorrelatedUpstreamErrors(id)
+        fetchCorrelatedUpstreamErrors(id, version)
       } else {
-        correlatedUpstream.value = []
+        correlatedUpstreamLoading.value = false
       }
+    } else {
+      loading.value = false
+      correlatedUpstreamLoading.value = false
     }
   },
   { immediate: true }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { addMonthsToTimestamp } from '../format'
+import { formatMultiplier } from '../formatters'
 
 describe('addMonthsToTimestamp', () => {
   it('clamps January 31 + 1 month to February 28 in a non-leap year', () => {
@@ -30,5 +31,18 @@ describe('addMonthsToTimestamp', () => {
     const now = new Date(2025, 2, 31, 9, 45, 10, 0)
     const expected = Math.floor(new Date(2025, 3, 30, 9, 45, 0, 0).getTime() / 1000)
     expect(addMonthsToTimestamp(1, now)).toBe(expected)
+  })
+})
+
+describe('formatMultiplier', () => {
+  it('keeps significant decimals up to 4 places while padding to at least 2', () => {
+    expect(formatMultiplier(0.035)).toBe('0.035')
+    expect(formatMultiplier(0.125)).toBe('0.125')
+    expect(formatMultiplier(0.0625)).toBe('0.0625')
+    expect(formatMultiplier(0.3)).toBe('0.30')
+    expect(formatMultiplier(1)).toBe('1.00')
+    expect(formatMultiplier(0.001)).toBe('0.001')
+    expect(formatMultiplier(0.0001)).toBe('0.0001')
+    expect(formatMultiplier(0.00005)).toBe('0.000050')
   })
 })

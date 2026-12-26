@@ -8,6 +8,26 @@
         ></div>
       </div>
 
+      <!-- Load Error State -->
+      <div
+        v-else-if="loadFailed"
+        class="card flex flex-col items-center justify-center gap-4 p-8 text-center"
+        role="alert"
+        data-testid="settings-load-error"
+      >
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+          {{ t('admin.settings.failedToLoad') }}
+        </p>
+        <button
+          type="button"
+          class="btn btn-primary"
+          data-testid="settings-retry-btn"
+          @click="loadSettings"
+        >
+          {{ t('common.retry') }}
+        </button>
+      </div>
+
       <!-- Settings Form -->
       <form v-else @submit.prevent="saveSettings" class="space-y-6" novalidate>
         <!-- Tab Navigation -->

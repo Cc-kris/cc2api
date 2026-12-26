@@ -47,13 +47,13 @@
               {{ column.label }}
             </span>
             <div class="text-right text-sm text-gray-900 dark:text-gray-100">
-              <slot :name="`cell-${column.key}`" :row="row" :value="row[column.key]" :expanded="actionsExpanded">
-                {{ column.formatter ? column.formatter(row[column.key], row) : row[column.key] }}
+              <slot :name="`cell-${column.key}`" :row="row" :value="row?.[column.key]" :expanded="actionsExpanded">
+                {{ column.formatter ? column.formatter(row?.[column.key], row) : row?.[column.key] }}
               </slot>
             </div>
           </div>
           <div v-if="hasActionsColumn" class="border-t border-gray-200 pt-3 dark:border-dark-700">
-            <slot name="cell-actions" :row="row" :value="row['actions']" :expanded="actionsExpanded"></slot>
+            <slot name="cell-actions" :row="row" :value="row?.['actions']" :expanded="actionsExpanded"></slot>
           </div>
         </div>
       </div>
@@ -182,11 +182,11 @@
             >
               <slot :name="`cell-${column.key}`"
                     :row="item.row"
-                    :value="item.row[column.key]"
+                    :value="item.row?.[column.key]"
                     :expanded="actionsExpanded">
                 {{ column.formatter
-                   ? column.formatter(item.row[column.key], item.row)
-                   : item.row[column.key] }}
+                   ? column.formatter(item.row?.[column.key], item.row)
+                   : item.row?.[column.key] }}
               </slot>
             </td>
           </tr>
@@ -203,7 +203,7 @@
 
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
-import { useVirtualizer } from '@tanstack/vue-virtual'
+import { useVirtualizer, observeElementRect as observeElementRectDefault } from '@tanstack/vue-virtual'
 import { useI18n } from 'vue-i18n'
 import type { Column } from './types'
 import Icon from '@/components/icons/Icon.vue'
@@ -223,6 +223,20 @@ const emit = defineEmits<{
 const tableWrapperRef = ref<HTMLElement | null>(null)
 const isScrollable = ref(false)
 const actionsColumnNeedsExpanding = ref(false)
+
+// --- 虚拟滚动「整表空白」兜底 ---
+const estimatedViewportHeight = () => {
+  if (typeof window === 'undefined') return 600
+  return Math.max(window.innerHeight - 320, 400)
+}
+
+// 过滤掉 0 高度读数，避免 scrollRect 被钉成 0 导致整表空白
+const observeElementRectNonZero = (
+  instance: any,
+  cb: (rect: { width: number; height: number }) => void
+) => observeElementRectDefault(instance, (rect) => {
+  if (rect.height > 0) cb(rect)
+})
 
 // 检查是否可滚动
 const checkScrollable = () => {
@@ -605,6 +619,9 @@ const rowVirtualizer = useVirtualizer(computed(() => ({
   },
   estimateSize: () => props.estimateRowHeight ?? 56,
   overscan: props.overscan ?? 5,
+  initialRect: { width: 0, height: estimatedViewportHeight() },
+  observeElementRect: observeElementRectNonZero,
+  useAnimationFrameWithResizeObserver: true,
 })))
 
 const virtualItems = computed(() => rowVirtualizer.value.getVirtualItems())
