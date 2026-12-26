@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/migrations"
@@ -125,14 +127,14 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 	}
 
 	// 获取分布式锁，确保多实例部署时只有一个实例执行迁移。
-	// 这是 PostgreSQL 特有的 Advisory Lock 机制。
-	if err := pgAdvisoryLock(ctx, db); err != nil {
+	// 使用独立 *sql.Conn 固定在同一 PostgreSQL 会话上加锁与解锁，避免连接池漂移。
+	releaseLock, err := AcquireMigrationAdvisoryLock(ctx, db)
+	if err != nil {
 		return err
 	}
 	defer func() {
-		// 无论迁移是否成功，都要释放锁。
-		// 使用 context.Background() 确保即使原 ctx 已取消也能释放锁。
-		_ = pgAdvisoryUnlock(context.Background(), db)
+		// 无论迁移是否成功，都要在同一连接上释放锁并关闭连接。
+		_ = releaseLock()
 	}()
 
 	// 创建迁移记录表（如果不存在）。
@@ -285,6 +287,8 @@ var usageLogAuditIndexMigrations = map[string][]string{
 		"idx_ops_system_logs_host_created_at",
 		"idx_ops_system_logs_api_key_id_created_at",
 	},
+	"347_ops_error_logs_user_time_idx_notx.sql": {"idx_ops_error_logs_user_time"},
+	"351_usage_logs_api_key_latest_ip_notx.sql": {"idx_usage_logs_api_key_latest_ip"},
 }
 
 func prepareNonTransactionalMigration(ctx context.Context, db *sql.DB, name string) error {
@@ -551,10 +555,62 @@ func stripSQLLineComment(s string) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
+type advisoryLockConnection interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// AcquireMigrationAdvisoryLock checks out a dedicated *sql.Conn from db and acquires
+// the session-scoped PostgreSQL advisory lock (migrationsAdvisoryLockID) on that
+// connection. The returned release function is idempotent: it unlocks on the same
+// *sql.Conn using a bounded background timeout and closes the connection, discarding
+// the connection if lock acquisition or unlock fails so a potentially locked session
+// is never returned to the pool.
+func AcquireMigrationAdvisoryLock(ctx context.Context, db *sql.DB) (func() error, error) {
+	if db == nil {
+		return nil, errors.New("acquire migrations lock: nil sql db")
+	}
+	lockConn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquire migrations lock connection: %w", err)
+	}
+	if err := pgAdvisoryLock(ctx, lockConn); err != nil {
+		// Lock acquisition can fail after PostgreSQL accepted the request. Discard
+		// the session because ownership is ambiguous and advisory locks are session-scoped.
+		discardSQLConnection(lockConn)
+		return nil, err
+	}
+
+	var releaseOnce sync.Once
+	var releaseErr error
+	release := func() error {
+		releaseOnce.Do(func() {
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := pgAdvisoryUnlock(unlockCtx, lockConn); err != nil {
+				// A failed unlock must not return a possibly lock-owning session to the pool.
+				discardSQLConnection(lockConn)
+				releaseErr = err
+				return
+			}
+			if err := lockConn.Close(); err != nil {
+				releaseErr = fmt.Errorf("close migrations lock connection: %w", err)
+			}
+		})
+		return releaseErr
+	}
+	return release, nil
+}
+
+func discardSQLConnection(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	_ = conn.Close()
+}
+
 // pgAdvisoryLock 获取 PostgreSQL Advisory Lock。
 // Advisory Lock 是一种轻量级的锁机制，不与任何特定的数据库对象关联。
 // 它非常适合用于应用层面的分布式锁场景，如迁移序列化。
-func pgAdvisoryLock(ctx context.Context, db *sql.DB) error {
+func pgAdvisoryLock(ctx context.Context, db advisoryLockConnection) error {
 	ticker := time.NewTicker(migrationsLockRetryInterval)
 	defer ticker.Stop()
 
@@ -576,7 +632,7 @@ func pgAdvisoryLock(ctx context.Context, db *sql.DB) error {
 
 // pgAdvisoryUnlock 释放 PostgreSQL Advisory Lock。
 // 必须在获取锁后确保释放，否则会阻塞其他实例的迁移操作。
-func pgAdvisoryUnlock(ctx context.Context, db *sql.DB) error {
+func pgAdvisoryUnlock(ctx context.Context, db advisoryLockConnection) error {
 	_, err := db.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", migrationsAdvisoryLockID)
 	if err != nil {
 		return fmt.Errorf("release migrations lock: %w", err)

@@ -13,6 +13,7 @@ import (
 	"entgo.io/ent/schema/field"
 	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
 	"github.com/Wei-Shaw/sub2api/ent/user"
+	"github.com/shopspring/decimal"
 )
 
 // PaymentOrderCreate is the builder for creating a PaymentOrder entity.
@@ -77,6 +78,48 @@ func (_c *PaymentOrderCreate) SetFeeRate(v float64) *PaymentOrderCreate {
 func (_c *PaymentOrderCreate) SetNillableFeeRate(v *float64) *PaymentOrderCreate {
 	if v != nil {
 		_c.SetFeeRate(*v)
+	}
+	return _c
+}
+
+// SetBonusAmount sets the "bonus_amount" field.
+func (_c *PaymentOrderCreate) SetBonusAmount(v float64) *PaymentOrderCreate {
+	_c.mutation.SetBonusAmount(v)
+	return _c
+}
+
+// SetNillableBonusAmount sets the "bonus_amount" field if the given value is not nil.
+func (_c *PaymentOrderCreate) SetNillableBonusAmount(v *float64) *PaymentOrderCreate {
+	if v != nil {
+		_c.SetBonusAmount(*v)
+	}
+	return _c
+}
+
+// SetFxRateVersionID sets the "fx_rate_version_id" field.
+func (_c *PaymentOrderCreate) SetFxRateVersionID(v int64) *PaymentOrderCreate {
+	_c.mutation.SetFxRateVersionID(v)
+	return _c
+}
+
+// SetNillableFxRateVersionID sets the "fx_rate_version_id" field if the given value is not nil.
+func (_c *PaymentOrderCreate) SetNillableFxRateVersionID(v *int64) *PaymentOrderCreate {
+	if v != nil {
+		_c.SetFxRateVersionID(*v)
+	}
+	return _c
+}
+
+// SetFxRateToUsd sets the "fx_rate_to_usd" field.
+func (_c *PaymentOrderCreate) SetFxRateToUsd(v decimal.Decimal) *PaymentOrderCreate {
+	_c.mutation.SetFxRateToUsd(v)
+	return _c
+}
+
+// SetNillableFxRateToUsd sets the "fx_rate_to_usd" field if the given value is not nil.
+func (_c *PaymentOrderCreate) SetNillableFxRateToUsd(v *decimal.Decimal) *PaymentOrderCreate {
+	if v != nil {
+		_c.SetFxRateToUsd(*v)
 	}
 	return _c
 }
@@ -517,6 +560,10 @@ func (_c *PaymentOrderCreate) defaults() {
 		v := paymentorder.DefaultFeeRate
 		_c.mutation.SetFeeRate(v)
 	}
+	if _, ok := _c.mutation.BonusAmount(); !ok {
+		v := paymentorder.DefaultBonusAmount
+		_c.mutation.SetBonusAmount(v)
+	}
 	if _, ok := _c.mutation.OutTradeNo(); !ok {
 		v := paymentorder.DefaultOutTradeNo
 		_c.mutation.SetOutTradeNo(v)
@@ -576,6 +623,9 @@ func (_c *PaymentOrderCreate) check() error {
 	}
 	if _, ok := _c.mutation.FeeRate(); !ok {
 		return &ValidationError{Name: "fee_rate", err: errors.New(`ent: missing required field "PaymentOrder.fee_rate"`)}
+	}
+	if _, ok := _c.mutation.BonusAmount(); !ok {
+		return &ValidationError{Name: "bonus_amount", err: errors.New(`ent: missing required field "PaymentOrder.bonus_amount"`)}
 	}
 	if _, ok := _c.mutation.RechargeCode(); !ok {
 		return &ValidationError{Name: "recharge_code", err: errors.New(`ent: missing required field "PaymentOrder.recharge_code"`)}
@@ -724,6 +774,18 @@ func (_c *PaymentOrderCreate) createSpec() (*PaymentOrder, *sqlgraph.CreateSpec)
 	if value, ok := _c.mutation.FeeRate(); ok {
 		_spec.SetField(paymentorder.FieldFeeRate, field.TypeFloat64, value)
 		_node.FeeRate = value
+	}
+	if value, ok := _c.mutation.BonusAmount(); ok {
+		_spec.SetField(paymentorder.FieldBonusAmount, field.TypeFloat64, value)
+		_node.BonusAmount = value
+	}
+	if value, ok := _c.mutation.FxRateVersionID(); ok {
+		_spec.SetField(paymentorder.FieldFxRateVersionID, field.TypeInt64, value)
+		_node.FxRateVersionID = &value
+	}
+	if value, ok := _c.mutation.FxRateToUsd(); ok {
+		_spec.SetField(paymentorder.FieldFxRateToUsd, field.TypeFloat64, value)
+		_node.FxRateToUsd = &value
 	}
 	if value, ok := _c.mutation.RechargeCode(); ok {
 		_spec.SetField(paymentorder.FieldRechargeCode, field.TypeString, value)
@@ -1027,6 +1089,72 @@ func (u *PaymentOrderUpsert) UpdateFeeRate() *PaymentOrderUpsert {
 // AddFeeRate adds v to the "fee_rate" field.
 func (u *PaymentOrderUpsert) AddFeeRate(v float64) *PaymentOrderUpsert {
 	u.Add(paymentorder.FieldFeeRate, v)
+	return u
+}
+
+// SetBonusAmount sets the "bonus_amount" field.
+func (u *PaymentOrderUpsert) SetBonusAmount(v float64) *PaymentOrderUpsert {
+	u.Set(paymentorder.FieldBonusAmount, v)
+	return u
+}
+
+// UpdateBonusAmount sets the "bonus_amount" field to the value that was provided on create.
+func (u *PaymentOrderUpsert) UpdateBonusAmount() *PaymentOrderUpsert {
+	u.SetExcluded(paymentorder.FieldBonusAmount)
+	return u
+}
+
+// AddBonusAmount adds v to the "bonus_amount" field.
+func (u *PaymentOrderUpsert) AddBonusAmount(v float64) *PaymentOrderUpsert {
+	u.Add(paymentorder.FieldBonusAmount, v)
+	return u
+}
+
+// SetFxRateVersionID sets the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsert) SetFxRateVersionID(v int64) *PaymentOrderUpsert {
+	u.Set(paymentorder.FieldFxRateVersionID, v)
+	return u
+}
+
+// UpdateFxRateVersionID sets the "fx_rate_version_id" field to the value that was provided on create.
+func (u *PaymentOrderUpsert) UpdateFxRateVersionID() *PaymentOrderUpsert {
+	u.SetExcluded(paymentorder.FieldFxRateVersionID)
+	return u
+}
+
+// AddFxRateVersionID adds v to the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsert) AddFxRateVersionID(v int64) *PaymentOrderUpsert {
+	u.Add(paymentorder.FieldFxRateVersionID, v)
+	return u
+}
+
+// ClearFxRateVersionID clears the value of the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsert) ClearFxRateVersionID() *PaymentOrderUpsert {
+	u.SetNull(paymentorder.FieldFxRateVersionID)
+	return u
+}
+
+// SetFxRateToUsd sets the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsert) SetFxRateToUsd(v decimal.Decimal) *PaymentOrderUpsert {
+	u.Set(paymentorder.FieldFxRateToUsd, v)
+	return u
+}
+
+// UpdateFxRateToUsd sets the "fx_rate_to_usd" field to the value that was provided on create.
+func (u *PaymentOrderUpsert) UpdateFxRateToUsd() *PaymentOrderUpsert {
+	u.SetExcluded(paymentorder.FieldFxRateToUsd)
+	return u
+}
+
+// AddFxRateToUsd adds v to the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsert) AddFxRateToUsd(v decimal.Decimal) *PaymentOrderUpsert {
+	u.Add(paymentorder.FieldFxRateToUsd, v)
+	return u
+}
+
+// ClearFxRateToUsd clears the value of the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsert) ClearFxRateToUsd() *PaymentOrderUpsert {
+	u.SetNull(paymentorder.FieldFxRateToUsd)
 	return u
 }
 
@@ -1708,6 +1836,83 @@ func (u *PaymentOrderUpsertOne) AddFeeRate(v float64) *PaymentOrderUpsertOne {
 func (u *PaymentOrderUpsertOne) UpdateFeeRate() *PaymentOrderUpsertOne {
 	return u.Update(func(s *PaymentOrderUpsert) {
 		s.UpdateFeeRate()
+	})
+}
+
+// SetBonusAmount sets the "bonus_amount" field.
+func (u *PaymentOrderUpsertOne) SetBonusAmount(v float64) *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.SetBonusAmount(v)
+	})
+}
+
+// AddBonusAmount adds v to the "bonus_amount" field.
+func (u *PaymentOrderUpsertOne) AddBonusAmount(v float64) *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.AddBonusAmount(v)
+	})
+}
+
+// UpdateBonusAmount sets the "bonus_amount" field to the value that was provided on create.
+func (u *PaymentOrderUpsertOne) UpdateBonusAmount() *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.UpdateBonusAmount()
+	})
+}
+
+// SetFxRateVersionID sets the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsertOne) SetFxRateVersionID(v int64) *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.SetFxRateVersionID(v)
+	})
+}
+
+// AddFxRateVersionID adds v to the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsertOne) AddFxRateVersionID(v int64) *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.AddFxRateVersionID(v)
+	})
+}
+
+// UpdateFxRateVersionID sets the "fx_rate_version_id" field to the value that was provided on create.
+func (u *PaymentOrderUpsertOne) UpdateFxRateVersionID() *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.UpdateFxRateVersionID()
+	})
+}
+
+// ClearFxRateVersionID clears the value of the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsertOne) ClearFxRateVersionID() *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.ClearFxRateVersionID()
+	})
+}
+
+// SetFxRateToUsd sets the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsertOne) SetFxRateToUsd(v decimal.Decimal) *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.SetFxRateToUsd(v)
+	})
+}
+
+// AddFxRateToUsd adds v to the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsertOne) AddFxRateToUsd(v decimal.Decimal) *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.AddFxRateToUsd(v)
+	})
+}
+
+// UpdateFxRateToUsd sets the "fx_rate_to_usd" field to the value that was provided on create.
+func (u *PaymentOrderUpsertOne) UpdateFxRateToUsd() *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.UpdateFxRateToUsd()
+	})
+}
+
+// ClearFxRateToUsd clears the value of the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsertOne) ClearFxRateToUsd() *PaymentOrderUpsertOne {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.ClearFxRateToUsd()
 	})
 }
 
@@ -2640,6 +2845,83 @@ func (u *PaymentOrderUpsertBulk) AddFeeRate(v float64) *PaymentOrderUpsertBulk {
 func (u *PaymentOrderUpsertBulk) UpdateFeeRate() *PaymentOrderUpsertBulk {
 	return u.Update(func(s *PaymentOrderUpsert) {
 		s.UpdateFeeRate()
+	})
+}
+
+// SetBonusAmount sets the "bonus_amount" field.
+func (u *PaymentOrderUpsertBulk) SetBonusAmount(v float64) *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.SetBonusAmount(v)
+	})
+}
+
+// AddBonusAmount adds v to the "bonus_amount" field.
+func (u *PaymentOrderUpsertBulk) AddBonusAmount(v float64) *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.AddBonusAmount(v)
+	})
+}
+
+// UpdateBonusAmount sets the "bonus_amount" field to the value that was provided on create.
+func (u *PaymentOrderUpsertBulk) UpdateBonusAmount() *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.UpdateBonusAmount()
+	})
+}
+
+// SetFxRateVersionID sets the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsertBulk) SetFxRateVersionID(v int64) *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.SetFxRateVersionID(v)
+	})
+}
+
+// AddFxRateVersionID adds v to the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsertBulk) AddFxRateVersionID(v int64) *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.AddFxRateVersionID(v)
+	})
+}
+
+// UpdateFxRateVersionID sets the "fx_rate_version_id" field to the value that was provided on create.
+func (u *PaymentOrderUpsertBulk) UpdateFxRateVersionID() *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.UpdateFxRateVersionID()
+	})
+}
+
+// ClearFxRateVersionID clears the value of the "fx_rate_version_id" field.
+func (u *PaymentOrderUpsertBulk) ClearFxRateVersionID() *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.ClearFxRateVersionID()
+	})
+}
+
+// SetFxRateToUsd sets the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsertBulk) SetFxRateToUsd(v decimal.Decimal) *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.SetFxRateToUsd(v)
+	})
+}
+
+// AddFxRateToUsd adds v to the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsertBulk) AddFxRateToUsd(v decimal.Decimal) *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.AddFxRateToUsd(v)
+	})
+}
+
+// UpdateFxRateToUsd sets the "fx_rate_to_usd" field to the value that was provided on create.
+func (u *PaymentOrderUpsertBulk) UpdateFxRateToUsd() *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.UpdateFxRateToUsd()
+	})
+}
+
+// ClearFxRateToUsd clears the value of the "fx_rate_to_usd" field.
+func (u *PaymentOrderUpsertBulk) ClearFxRateToUsd() *PaymentOrderUpsertBulk {
+	return u.Update(func(s *PaymentOrderUpsert) {
+		s.ClearFxRateToUsd()
 	})
 }
 

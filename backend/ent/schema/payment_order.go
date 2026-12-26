@@ -10,6 +10,7 @@ import (
 	"entgo.io/ent/schema/edge"
 	"entgo.io/ent/schema/field"
 	"entgo.io/ent/schema/index"
+	"github.com/shopspring/decimal"
 )
 
 // PaymentOrder holds the schema definition for the PaymentOrder entity.
@@ -50,6 +51,20 @@ func (PaymentOrder) Fields() []ent.Field {
 		field.Float("fee_rate").
 			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
 			Default(0),
+		// 充值赠送额度（USD）。已计入 amount；单独记录用于订单展示与推广返利基数剔除。
+		field.Float("bonus_amount").
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,2)"}).
+			Default(0),
+		// 订阅 CNY 换算命中的不可变财务汇率版本 ID（FK -> finance_fx_rate_versions.id ON DELETE RESTRICT）。
+		field.Int64("fx_rate_version_id").
+			Optional().
+			Nillable(),
+		// 订阅 CNY 换算快照汇率（1 外币 = X USD，对应 finance_fx_rate_versions.rate_to_usd）。
+		field.Float("fx_rate_to_usd").
+			GoType(decimal.Decimal{}).
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,10)"}).
+			Optional().
+			Nillable(),
 		field.String("recharge_code").
 			MaxLen(64),
 

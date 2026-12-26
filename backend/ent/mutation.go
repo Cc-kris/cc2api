@@ -38720,6 +38720,12 @@ type PaymentOrderMutation struct {
 	addpay_amount            *float64
 	fee_rate                 *float64
 	addfee_rate              *float64
+	bonus_amount             *float64
+	addbonus_amount          *float64
+	fx_rate_version_id       *int64
+	addfx_rate_version_id    *int64
+	fx_rate_to_usd           *decimal.Decimal
+	addfx_rate_to_usd        *decimal.Decimal
 	recharge_code            *string
 	out_trade_no             *string
 	payment_type             *string
@@ -39185,6 +39191,202 @@ func (m *PaymentOrderMutation) AddedFeeRate() (r float64, exists bool) {
 func (m *PaymentOrderMutation) ResetFeeRate() {
 	m.fee_rate = nil
 	m.addfee_rate = nil
+}
+
+// SetBonusAmount sets the "bonus_amount" field.
+func (m *PaymentOrderMutation) SetBonusAmount(f float64) {
+	m.bonus_amount = &f
+	m.addbonus_amount = nil
+}
+
+// BonusAmount returns the value of the "bonus_amount" field in the mutation.
+func (m *PaymentOrderMutation) BonusAmount() (r float64, exists bool) {
+	v := m.bonus_amount
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBonusAmount returns the old "bonus_amount" field's value of the PaymentOrder entity.
+// If the PaymentOrder object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *PaymentOrderMutation) OldBonusAmount(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBonusAmount is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBonusAmount requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBonusAmount: %w", err)
+	}
+	return oldValue.BonusAmount, nil
+}
+
+// AddBonusAmount adds f to the "bonus_amount" field.
+func (m *PaymentOrderMutation) AddBonusAmount(f float64) {
+	if m.addbonus_amount != nil {
+		*m.addbonus_amount += f
+	} else {
+		m.addbonus_amount = &f
+	}
+}
+
+// AddedBonusAmount returns the value that was added to the "bonus_amount" field in this mutation.
+func (m *PaymentOrderMutation) AddedBonusAmount() (r float64, exists bool) {
+	v := m.addbonus_amount
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetBonusAmount resets all changes to the "bonus_amount" field.
+func (m *PaymentOrderMutation) ResetBonusAmount() {
+	m.bonus_amount = nil
+	m.addbonus_amount = nil
+}
+
+// SetFxRateVersionID sets the "fx_rate_version_id" field.
+func (m *PaymentOrderMutation) SetFxRateVersionID(i int64) {
+	m.fx_rate_version_id = &i
+	m.addfx_rate_version_id = nil
+}
+
+// FxRateVersionID returns the value of the "fx_rate_version_id" field in the mutation.
+func (m *PaymentOrderMutation) FxRateVersionID() (r int64, exists bool) {
+	v := m.fx_rate_version_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldFxRateVersionID returns the old "fx_rate_version_id" field's value of the PaymentOrder entity.
+// If the PaymentOrder object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *PaymentOrderMutation) OldFxRateVersionID(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldFxRateVersionID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldFxRateVersionID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldFxRateVersionID: %w", err)
+	}
+	return oldValue.FxRateVersionID, nil
+}
+
+// AddFxRateVersionID adds i to the "fx_rate_version_id" field.
+func (m *PaymentOrderMutation) AddFxRateVersionID(i int64) {
+	if m.addfx_rate_version_id != nil {
+		*m.addfx_rate_version_id += i
+	} else {
+		m.addfx_rate_version_id = &i
+	}
+}
+
+// AddedFxRateVersionID returns the value that was added to the "fx_rate_version_id" field in this mutation.
+func (m *PaymentOrderMutation) AddedFxRateVersionID() (r int64, exists bool) {
+	v := m.addfx_rate_version_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearFxRateVersionID clears the value of the "fx_rate_version_id" field.
+func (m *PaymentOrderMutation) ClearFxRateVersionID() {
+	m.fx_rate_version_id = nil
+	m.addfx_rate_version_id = nil
+	m.clearedFields[paymentorder.FieldFxRateVersionID] = struct{}{}
+}
+
+// FxRateVersionIDCleared returns if the "fx_rate_version_id" field was cleared in this mutation.
+func (m *PaymentOrderMutation) FxRateVersionIDCleared() bool {
+	_, ok := m.clearedFields[paymentorder.FieldFxRateVersionID]
+	return ok
+}
+
+// ResetFxRateVersionID resets all changes to the "fx_rate_version_id" field.
+func (m *PaymentOrderMutation) ResetFxRateVersionID() {
+	m.fx_rate_version_id = nil
+	m.addfx_rate_version_id = nil
+	delete(m.clearedFields, paymentorder.FieldFxRateVersionID)
+}
+
+// SetFxRateToUsd sets the "fx_rate_to_usd" field.
+func (m *PaymentOrderMutation) SetFxRateToUsd(d decimal.Decimal) {
+	m.fx_rate_to_usd = &d
+	m.addfx_rate_to_usd = nil
+}
+
+// FxRateToUsd returns the value of the "fx_rate_to_usd" field in the mutation.
+func (m *PaymentOrderMutation) FxRateToUsd() (r decimal.Decimal, exists bool) {
+	v := m.fx_rate_to_usd
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldFxRateToUsd returns the old "fx_rate_to_usd" field's value of the PaymentOrder entity.
+// If the PaymentOrder object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *PaymentOrderMutation) OldFxRateToUsd(ctx context.Context) (v *decimal.Decimal, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldFxRateToUsd is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldFxRateToUsd requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldFxRateToUsd: %w", err)
+	}
+	return oldValue.FxRateToUsd, nil
+}
+
+// AddFxRateToUsd adds d to the "fx_rate_to_usd" field.
+func (m *PaymentOrderMutation) AddFxRateToUsd(d decimal.Decimal) {
+	if m.addfx_rate_to_usd != nil {
+		*m.addfx_rate_to_usd = m.addfx_rate_to_usd.Add(d)
+	} else {
+		m.addfx_rate_to_usd = &d
+	}
+}
+
+// AddedFxRateToUsd returns the value that was added to the "fx_rate_to_usd" field in this mutation.
+func (m *PaymentOrderMutation) AddedFxRateToUsd() (r decimal.Decimal, exists bool) {
+	v := m.addfx_rate_to_usd
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearFxRateToUsd clears the value of the "fx_rate_to_usd" field.
+func (m *PaymentOrderMutation) ClearFxRateToUsd() {
+	m.fx_rate_to_usd = nil
+	m.addfx_rate_to_usd = nil
+	m.clearedFields[paymentorder.FieldFxRateToUsd] = struct{}{}
+}
+
+// FxRateToUsdCleared returns if the "fx_rate_to_usd" field was cleared in this mutation.
+func (m *PaymentOrderMutation) FxRateToUsdCleared() bool {
+	_, ok := m.clearedFields[paymentorder.FieldFxRateToUsd]
+	return ok
+}
+
+// ResetFxRateToUsd resets all changes to the "fx_rate_to_usd" field.
+func (m *PaymentOrderMutation) ResetFxRateToUsd() {
+	m.fx_rate_to_usd = nil
+	m.addfx_rate_to_usd = nil
+	delete(m.clearedFields, paymentorder.FieldFxRateToUsd)
 }
 
 // SetRechargeCode sets the "recharge_code" field.
@@ -40730,7 +40932,7 @@ func (m *PaymentOrderMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *PaymentOrderMutation) Fields() []string {
-	fields := make([]string, 0, 39)
+	fields := make([]string, 0, 42)
 	if m.user != nil {
 		fields = append(fields, paymentorder.FieldUserID)
 	}
@@ -40751,6 +40953,15 @@ func (m *PaymentOrderMutation) Fields() []string {
 	}
 	if m.fee_rate != nil {
 		fields = append(fields, paymentorder.FieldFeeRate)
+	}
+	if m.bonus_amount != nil {
+		fields = append(fields, paymentorder.FieldBonusAmount)
+	}
+	if m.fx_rate_version_id != nil {
+		fields = append(fields, paymentorder.FieldFxRateVersionID)
+	}
+	if m.fx_rate_to_usd != nil {
+		fields = append(fields, paymentorder.FieldFxRateToUsd)
 	}
 	if m.recharge_code != nil {
 		fields = append(fields, paymentorder.FieldRechargeCode)
@@ -40870,6 +41081,12 @@ func (m *PaymentOrderMutation) Field(name string) (ent.Value, bool) {
 		return m.PayAmount()
 	case paymentorder.FieldFeeRate:
 		return m.FeeRate()
+	case paymentorder.FieldBonusAmount:
+		return m.BonusAmount()
+	case paymentorder.FieldFxRateVersionID:
+		return m.FxRateVersionID()
+	case paymentorder.FieldFxRateToUsd:
+		return m.FxRateToUsd()
 	case paymentorder.FieldRechargeCode:
 		return m.RechargeCode()
 	case paymentorder.FieldOutTradeNo:
@@ -40957,6 +41174,12 @@ func (m *PaymentOrderMutation) OldField(ctx context.Context, name string) (ent.V
 		return m.OldPayAmount(ctx)
 	case paymentorder.FieldFeeRate:
 		return m.OldFeeRate(ctx)
+	case paymentorder.FieldBonusAmount:
+		return m.OldBonusAmount(ctx)
+	case paymentorder.FieldFxRateVersionID:
+		return m.OldFxRateVersionID(ctx)
+	case paymentorder.FieldFxRateToUsd:
+		return m.OldFxRateToUsd(ctx)
 	case paymentorder.FieldRechargeCode:
 		return m.OldRechargeCode(ctx)
 	case paymentorder.FieldOutTradeNo:
@@ -41078,6 +41301,27 @@ func (m *PaymentOrderMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetFeeRate(v)
+		return nil
+	case paymentorder.FieldBonusAmount:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBonusAmount(v)
+		return nil
+	case paymentorder.FieldFxRateVersionID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetFxRateVersionID(v)
+		return nil
+	case paymentorder.FieldFxRateToUsd:
+		v, ok := value.(decimal.Decimal)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetFxRateToUsd(v)
 		return nil
 	case paymentorder.FieldRechargeCode:
 		v, ok := value.(string)
@@ -41320,6 +41564,15 @@ func (m *PaymentOrderMutation) AddedFields() []string {
 	if m.addfee_rate != nil {
 		fields = append(fields, paymentorder.FieldFeeRate)
 	}
+	if m.addbonus_amount != nil {
+		fields = append(fields, paymentorder.FieldBonusAmount)
+	}
+	if m.addfx_rate_version_id != nil {
+		fields = append(fields, paymentorder.FieldFxRateVersionID)
+	}
+	if m.addfx_rate_to_usd != nil {
+		fields = append(fields, paymentorder.FieldFxRateToUsd)
+	}
 	if m.addplan_id != nil {
 		fields = append(fields, paymentorder.FieldPlanID)
 	}
@@ -41346,6 +41599,12 @@ func (m *PaymentOrderMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedPayAmount()
 	case paymentorder.FieldFeeRate:
 		return m.AddedFeeRate()
+	case paymentorder.FieldBonusAmount:
+		return m.AddedBonusAmount()
+	case paymentorder.FieldFxRateVersionID:
+		return m.AddedFxRateVersionID()
+	case paymentorder.FieldFxRateToUsd:
+		return m.AddedFxRateToUsd()
 	case paymentorder.FieldPlanID:
 		return m.AddedPlanID()
 	case paymentorder.FieldSubscriptionGroupID:
@@ -41383,6 +41642,27 @@ func (m *PaymentOrderMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddFeeRate(v)
+		return nil
+	case paymentorder.FieldBonusAmount:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddBonusAmount(v)
+		return nil
+	case paymentorder.FieldFxRateVersionID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddFxRateVersionID(v)
+		return nil
+	case paymentorder.FieldFxRateToUsd:
+		v, ok := value.(decimal.Decimal)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddFxRateToUsd(v)
 		return nil
 	case paymentorder.FieldPlanID:
 		v, ok := value.(int64)
@@ -41422,6 +41702,12 @@ func (m *PaymentOrderMutation) ClearedFields() []string {
 	var fields []string
 	if m.FieldCleared(paymentorder.FieldUserNotes) {
 		fields = append(fields, paymentorder.FieldUserNotes)
+	}
+	if m.FieldCleared(paymentorder.FieldFxRateVersionID) {
+		fields = append(fields, paymentorder.FieldFxRateVersionID)
+	}
+	if m.FieldCleared(paymentorder.FieldFxRateToUsd) {
+		fields = append(fields, paymentorder.FieldFxRateToUsd)
 	}
 	if m.FieldCleared(paymentorder.FieldPayURL) {
 		fields = append(fields, paymentorder.FieldPayURL)
@@ -41496,6 +41782,12 @@ func (m *PaymentOrderMutation) ClearField(name string) error {
 	switch name {
 	case paymentorder.FieldUserNotes:
 		m.ClearUserNotes()
+		return nil
+	case paymentorder.FieldFxRateVersionID:
+		m.ClearFxRateVersionID()
+		return nil
+	case paymentorder.FieldFxRateToUsd:
+		m.ClearFxRateToUsd()
 		return nil
 	case paymentorder.FieldPayURL:
 		m.ClearPayURL()
@@ -41582,6 +41874,15 @@ func (m *PaymentOrderMutation) ResetField(name string) error {
 		return nil
 	case paymentorder.FieldFeeRate:
 		m.ResetFeeRate()
+		return nil
+	case paymentorder.FieldBonusAmount:
+		m.ResetBonusAmount()
+		return nil
+	case paymentorder.FieldFxRateVersionID:
+		m.ResetFxRateVersionID()
+		return nil
+	case paymentorder.FieldFxRateToUsd:
+		m.ResetFxRateToUsd()
 		return nil
 	case paymentorder.FieldRechargeCode:
 		m.ResetRechargeCode()
@@ -50981,6 +51282,7 @@ type SubscriptionPlanMutation struct {
 	addprice          *float64
 	original_price    *float64
 	addoriginal_price *float64
+	currency          *string
 	validity_days     *int
 	addvalidity_days  *int
 	validity_unit     *string
@@ -51349,6 +51651,42 @@ func (m *SubscriptionPlanMutation) ResetOriginalPrice() {
 	delete(m.clearedFields, subscriptionplan.FieldOriginalPrice)
 }
 
+// SetCurrency sets the "currency" field.
+func (m *SubscriptionPlanMutation) SetCurrency(s string) {
+	m.currency = &s
+}
+
+// Currency returns the value of the "currency" field in the mutation.
+func (m *SubscriptionPlanMutation) Currency() (r string, exists bool) {
+	v := m.currency
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCurrency returns the old "currency" field's value of the SubscriptionPlan entity.
+// If the SubscriptionPlan object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *SubscriptionPlanMutation) OldCurrency(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCurrency is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCurrency requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCurrency: %w", err)
+	}
+	return oldValue.Currency, nil
+}
+
+// ResetCurrency resets all changes to the "currency" field.
+func (m *SubscriptionPlanMutation) ResetCurrency() {
+	m.currency = nil
+}
+
 // SetValidityDays sets the "validity_days" field.
 func (m *SubscriptionPlanMutation) SetValidityDays(i int) {
 	m.validity_days = &i
@@ -51711,7 +52049,7 @@ func (m *SubscriptionPlanMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *SubscriptionPlanMutation) Fields() []string {
-	fields := make([]string, 0, 13)
+	fields := make([]string, 0, 14)
 	if m.group_id != nil {
 		fields = append(fields, subscriptionplan.FieldGroupID)
 	}
@@ -51726,6 +52064,9 @@ func (m *SubscriptionPlanMutation) Fields() []string {
 	}
 	if m.original_price != nil {
 		fields = append(fields, subscriptionplan.FieldOriginalPrice)
+	}
+	if m.currency != nil {
+		fields = append(fields, subscriptionplan.FieldCurrency)
 	}
 	if m.validity_days != nil {
 		fields = append(fields, subscriptionplan.FieldValidityDays)
@@ -51769,6 +52110,8 @@ func (m *SubscriptionPlanMutation) Field(name string) (ent.Value, bool) {
 		return m.Price()
 	case subscriptionplan.FieldOriginalPrice:
 		return m.OriginalPrice()
+	case subscriptionplan.FieldCurrency:
+		return m.Currency()
 	case subscriptionplan.FieldValidityDays:
 		return m.ValidityDays()
 	case subscriptionplan.FieldValidityUnit:
@@ -51804,6 +52147,8 @@ func (m *SubscriptionPlanMutation) OldField(ctx context.Context, name string) (e
 		return m.OldPrice(ctx)
 	case subscriptionplan.FieldOriginalPrice:
 		return m.OldOriginalPrice(ctx)
+	case subscriptionplan.FieldCurrency:
+		return m.OldCurrency(ctx)
 	case subscriptionplan.FieldValidityDays:
 		return m.OldValidityDays(ctx)
 	case subscriptionplan.FieldValidityUnit:
@@ -51863,6 +52208,13 @@ func (m *SubscriptionPlanMutation) SetField(name string, value ent.Value) error 
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetOriginalPrice(v)
+		return nil
+	case subscriptionplan.FieldCurrency:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCurrency(v)
 		return nil
 	case subscriptionplan.FieldValidityDays:
 		v, ok := value.(int)
@@ -52055,6 +52407,9 @@ func (m *SubscriptionPlanMutation) ResetField(name string) error {
 		return nil
 	case subscriptionplan.FieldOriginalPrice:
 		m.ResetOriginalPrice()
+		return nil
+	case subscriptionplan.FieldCurrency:
+		m.ResetCurrency()
 		return nil
 	case subscriptionplan.FieldValidityDays:
 		m.ResetValidityDays()
