@@ -826,6 +826,7 @@ export default {
     total: '近30天',
     usageUnavailable: '用量统计暂不可用',
     quota: '额度',
+    lastUsedIp: '最近使用 IP',
     lastUsedAt: '上次使用时间',
     useKey: '使用密钥',
     useKeyModal: {
@@ -1493,6 +1494,7 @@ export default {
     codeRedeemSuccess: '兑换成功！',
     failedToRedeem: '兑换失败，请检查兑换码后重试。',
     subscriptionRefreshFailed: '兑换成功，但订阅状态刷新失败。',
+    userRefreshFailed: '兑换成功，但账户信息刷新失败，请稍后刷新页面。',
     pleaseEnterCode: '请输入兑换码'
   },
 
@@ -2337,6 +2339,7 @@ export default {
         disableConfirm: '确定禁用选中的 {count} 个用户吗？管理员账号会返回失败，不会被禁用。',
         deleteConfirm: '确定删除选中的 {count} 个用户吗？此操作无法撤销，管理员账号会返回失败。',
         partialSuccess: '已成功 {success} 个，失败 {failed} 个',
+        deletePartialDetails: '已成功 {success} 个，失败 {failed} 个：{details}',
         deleteSuccess: '已删除 {count} 个用户',
         disableSuccess: '已禁用 {count} 个用户',
         tagSuccess: '已给 {count} 个用户添加标签',
@@ -2465,6 +2468,10 @@ export default {
       failedToAdjust: '调整失败',
       emailRequired: '请输入邮箱',
       concurrencyMin: '并发数不能小于1',
+      concurrencyNonNegative: '并发数必须为非负整数（0 表示不限制）',
+      concurrencyHint: '0 表示不限制',
+      apiKeyGroupFilter: 'API Key 分组',
+      allApiKeyGroups: '全部 Key 分组',
       soraStorageQuota: 'Sora 存储配额',
       soraStorageQuotaHint: '单位 GB，0 表示使用分组或系统默认配额',
       amountRequired: '请输入有效金额',
@@ -3884,12 +3891,16 @@ export default {
       quotaEndsInHoursMinutes: '额度将在 {hours} 小时 {minutes} 分钟后结束',
       quotaEndsInDaysHours: '额度将在 {days} 天 {hours} 小时后结束',
       daysRemaining: '天剩余',
+      expiringToday: '今天到期',
+      expiringTomorrow: '明天到期',
+      revokedAt: '撤销时间',
       remainingDays: '剩余天数',
       noExpiration: '无过期时间',
       status: {
         active: '生效中',
         expired: '已过期',
-        revoked: '已撤销'
+        revoked: '已撤销',
+        suspended: '已暂停'
       },
       columns: {
         user: '用户',
@@ -3918,6 +3929,11 @@ export default {
       adjust: '调整',
       adjusting: '调整中...',
       revoke: '撤销',
+      restore: '恢复',
+      restoreSubscription: '恢复订阅',
+      restoreConfirm: "确定要恢复 '{user}' 的已撤销订阅吗？",
+      subscriptionRestored: '订阅恢复成功',
+      failedToRestore: '恢复订阅失败',
       resetQuota: '重置配额',
       resetQuotaTitle: '重置用量配额',
       resetQuotaConfirm: "确定要重置 '{user}' 的每日、每周和每月用量配额吗？用量将归零并从今天开始重新计算。",
@@ -3937,7 +3953,7 @@ export default {
       pleaseSelectUser: '请选择用户',
       pleaseSelectGroup: '请选择分组',
       validityDaysRequired: '请输入有效的天数（至少1天）',
-      revokeConfirm: "确定要撤销 '{user}' 的订阅吗？此操作无法撤销。",
+      revokeConfirm: "确定要撤销 '{user}' 的订阅吗？撤销后可在已撤销列表中恢复。",
       bulk: {
         title: '批量订阅操作',
         selected: '已选择 {count} 条',
@@ -5980,6 +5996,8 @@ export default {
       selectGroup: '选择分组',
       selectGroupPlaceholder: '选择订阅分组',
       validityDays: '有效天数',
+      validityDaysHint: '正数为增加天数，负数为扣减天数（退款），范围 -36500 到 36500 且不能为 0。',
+      validityDaysRange: '有效天数必须为 -36500 到 36500 之间的非零整数',
       codeExpiry: '兑换码过期',
       neverExpires: '永不过期',
       expiryPresetDays: '{days} 天',

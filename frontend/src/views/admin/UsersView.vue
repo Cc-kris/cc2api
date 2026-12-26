@@ -61,6 +61,17 @@
               />
             </div>
 
+            <!-- API Key Group Filter (visible when enabled) -->
+            <div v-if="visibleFilters.has('apiKeyGroup')" class="w-full sm:w-44" data-test="api-key-group-filter">
+              <Select
+                v-model="filters.apiKeyGroup"
+                :options="apiKeyGroupFilterOptions"
+                searchable
+                :search-placeholder="t('admin.users.searchGroups')"
+                @change="applyFilter"
+              />
+            </div>
+
             <!-- Balance Filter (visible when enabled) -->
             <div
               v-if="visibleFilters.has('balance')"
@@ -1418,11 +1429,18 @@ const groupFilterOptions = computed(() => {
   return options
 })
 
+// API Key group filter options: exact match by group ID
+const apiKeyGroupFilterOptions = computed(() => [
+  { value: '', label: t('admin.users.allApiKeyGroups') },
+  ...allGroups.value.map((g) => ({ value: String(g.id), label: g.name }))
+])
+
 // Filter values (role, status, and custom attributes)
 const filters = reactive({
   role: '',
   status: '',
   group: '',  // group name for fuzzy match, '' = all
+  apiKeyGroup: '',  // exact group id for user's API keys, '' = all
   balanceType: 'none' as BalanceFilterType,
   balanceMin: '' as string | number,
   balanceMax: '' as string | number
@@ -1456,6 +1474,7 @@ const builtInFilters = computed(() => [
   { key: 'role', name: t('admin.users.columns.role'), type: 'select' as const },
   { key: 'status', name: t('admin.users.columns.status'), type: 'select' as const },
   { key: 'group', name: t('admin.users.columns.groups'), type: 'select' as const },
+  { key: 'apiKeyGroup', name: t('admin.users.apiKeyGroupFilter'), type: 'select' as const },
   { key: 'balance', name: t('admin.users.balanceFilter.label'), type: 'select' as const }
 ])
 
@@ -1563,6 +1582,7 @@ const loadSavedFilters = () => {
       if (parsed.role) filters.role = parsed.role
       if (parsed.status) filters.status = parsed.status
       if (parsed.group) filters.group = parsed.group
+      if (parsed.apiKeyGroup) filters.apiKeyGroup = String(parsed.apiKeyGroup)
       if (parsed.balanceType) filters.balanceType = parsed.balanceType
       if (parsed.balanceMin) filters.balanceMin = parsed.balanceMin
       if (parsed.balanceMax) filters.balanceMax = parsed.balanceMax
@@ -1585,6 +1605,7 @@ const saveFiltersToStorage = () => {
       role: filters.role,
       status: filters.status,
       group: filters.group,
+      apiKeyGroup: filters.apiKeyGroup,
       balanceType: filters.balanceType,
       balanceMin: filters.balanceMin,
       balanceMax: filters.balanceMax,
@@ -1965,6 +1986,9 @@ const loadUsers = async () => {
     const balanceFilterActive = filters.balanceType !== 'none'
     const balanceFilterType = balanceFilterActive ? filters.balanceType : 'none'
 
+    const parsedApiKeyGroupId = filters.apiKeyGroup ? Number(filters.apiKeyGroup) : NaN
+    const apiKeyGroupId = Number.isInteger(parsedApiKeyGroupId) && parsedApiKeyGroupId > 0 ? parsedApiKeyGroupId : undefined
+
     const response = await adminAPI.users.list(
       pagination.page,
       pagination.page_size,
@@ -1973,6 +1997,7 @@ const loadUsers = async () => {
         status: filters.status as any,
         search: searchQuery.value || undefined,
         group_name: filters.group || undefined,
+        api_key_group_id: apiKeyGroupId,
         balance_filter_type: balanceFilterType,
         balance_min: balanceFilterActive && showBalanceMinInput.value ? balanceInputText(filters.balanceMin) || undefined : undefined,
         balance_max: balanceFilterActive && showBalanceMaxInput.value ? balanceInputText(filters.balanceMax) || undefined : undefined,
@@ -2060,6 +2085,7 @@ const toggleBuiltInFilter = (key: string) => {
     if (key === 'role') filters.role = ''
     if (key === 'status') filters.status = ''
     if (key === 'group') filters.group = ''
+    if (key === 'apiKeyGroup') filters.apiKeyGroup = ''
     if (key === 'balance') {
       filters.balanceType = 'none'
       filters.balanceMin = ''
@@ -2068,7 +2094,7 @@ const toggleBuiltInFilter = (key: string) => {
     }
   } else {
     visibleFilters.add(key)
-    if (key === 'group') loadAllGroups()
+    if (key === 'group' || key === 'apiKeyGroup') loadAllGroups()
   }
   saveFiltersToStorage()
   pagination.page = 1
@@ -2116,10 +2142,14 @@ const handleToggleStatus = async (user: AdminUser) => {
   const newStatus = user.status === 'active' ? 'disabled' : 'active'
   try {
     await adminAPI.users.toggleStatus(user.id, newStatus)
+    // Update in place to preserve scroll position and active filters
+    const target = users.value.find((u) => u.id === user.id)
+    if (target) {
+      target.status = newStatus
+    }
     appStore.showSuccess(
       newStatus === 'active' ? t('admin.users.userEnabled') : t('admin.users.userDisabled')
     )
-    loadUsers()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.users.failedToToggle'))
     console.error('Error toggling user status:', error)
@@ -2298,12 +2328,38 @@ const handleBulkDelete = async () => {
   if (!window.confirm(t('admin.users.bulk.deleteConfirm', { count: userIds.length }))) return
   bulkWorking.value = true
   try {
-    const result = await adminAPI.users.batchAction({ user_ids: userIds, action: 'delete' })
-    applyBatchUserActionResult(result, userIds)
-    if (result.failed > 0) {
-      appStore.showError(t('admin.users.bulk.partialSuccess', { success: result.success, failed: result.failed }))
+    const emailById = new Map(users.value.map((u) => [u.id, u.email]))
+    let successCount = 0
+    const failures: Array<{ user_id: number; label: string; reason: string }> = []
+    for (const userId of userIds) {
+      try {
+        await adminAPI.users.delete(userId)
+        successCount++
+      } catch (err: any) {
+        const reason =
+          err?.response?.data?.message ||
+          err?.response?.data?.detail ||
+          err?.message ||
+          t('admin.users.failedToDelete')
+        const label = emailById.get(userId) || `#${userId}`
+        failures.push({ user_id: userId, label, reason })
+      }
+    }
+    if (failures.length > 0) {
+      setSelectedUserIds(failures.map((item) => item.user_id))
+      const details = failures
+        .map((item) => `${item.label} (${item.reason})`)
+        .join('; ')
+      appStore.showError(
+        t('admin.users.bulk.deletePartialDetails', {
+          success: successCount,
+          failed: failures.length,
+          details
+        })
+      )
     } else {
-      appStore.showSuccess(t('admin.users.bulk.deleteSuccess', { count: result.success }))
+      clearSelectedUsers()
+      appStore.showSuccess(t('admin.users.bulk.deleteSuccess', { count: successCount }))
     }
     loadUsers()
   } catch (error: any) {
@@ -2414,7 +2470,7 @@ onMounted(async () => {
   loadSavedFilters()
   loadSavedColumns()
   loadUsers()
-  if (hasVisibleGroupsColumn.value || visibleFilters.has('group')) {
+  if (hasVisibleGroupsColumn.value || visibleFilters.has('group') || visibleFilters.has('apiKeyGroup')) {
     loadAllGroups()
   }
   document.addEventListener('click', handleClickOutside)

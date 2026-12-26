@@ -107,4 +107,10 @@ describe("SubscriptionPlanCard peak-rate disclosure", () => {
     expect(mountPlanCard("openai", { ...peak, peak_rate_enabled: false }).text()).not.toContain("Peak");
     expect(mountPlanCard("openai", { ...peak, peak_rate_multiplier: 1 }).text()).not.toContain("Peak");
   });
+
+  it("renders currency symbol based on plan currency with blank fallback to USD", () => {
+    expect(mountPlanCard("openai", { currency: "CNY", original_price: 20 }).text()).toContain("¥");
+    expect(mountPlanCard("openai", { currency: "EUR", original_price: 20 }).text()).toContain("€");
+    expect(mountPlanCard("openai", { currency: "", original_price: 20 }).text()).toContain("$");
+  });
 });

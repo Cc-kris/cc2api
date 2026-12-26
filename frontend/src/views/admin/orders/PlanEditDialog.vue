@@ -35,8 +35,20 @@
 
       <div><label class="input-label">{{ t('payment.admin.planDescription') }} <span class="text-red-500">*</span></label><textarea v-model="planForm.description" rows="2" class="input" required></textarea></div>
       <div class="grid grid-cols-2 gap-4">
-        <div><label class="input-label">{{ t('payment.admin.price') }} <span class="text-red-500">*</span></label><input v-model.number="planForm.price" type="number" step="0.01" min="0.01" class="input" required /></div>
-        <div><label class="input-label">{{ t('payment.admin.originalPrice') }}</label><input v-model.number="planForm.original_price" type="number" step="0.01" min="0" class="input" /></div>
+        <div>
+          <label class="input-label">{{ t('payment.admin.price') }} ({{ planCurrencyCode }}) <span class="text-red-500">*</span></label>
+          <div class="relative">
+            <span class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-gray-500">{{ planCurrencySymbol }}</span>
+            <input v-model.number="planForm.price" type="number" step="0.01" min="0.01" class="input pl-8" required />
+          </div>
+        </div>
+        <div>
+          <label class="input-label">{{ t('payment.admin.originalPrice') }} ({{ planCurrencyCode }})</label>
+          <div class="relative">
+            <span class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-gray-500">{{ planCurrencySymbol }}</span>
+            <input v-model.number="planForm.original_price" type="number" step="0.01" min="0" class="input pl-8" />
+          </div>
+        </div>
       </div>
 
       <!-- Live CNY Conversion Preview (Finance FX backed) -->
@@ -143,7 +155,7 @@ import { adminPaymentAPI } from '@/api/admin/payment'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import type { SubscriptionCNYPreviewResponse, SubscriptionPlan } from '@/types/payment'
 import type { AdminGroup } from '@/types'
-import { formatPaymentAmount } from '@/components/payment/currency'
+import { currencySymbol, formatPaymentAmount } from '@/components/payment/currency'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -165,7 +177,12 @@ const { t } = useI18n()
 const appStore = useAppStore()
 
 const saving = ref(false)
-const planForm = reactive({ name: '', group_id: null as number | null, description: '', price: 0, original_price: 0, validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
+const planForm = reactive({ name: '', group_id: null as number | null, description: '', price: 0, original_price: 0, currency: '', validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
+const planCurrencySymbol = computed(() => currencySymbol(planForm.currency))
+const planCurrencyCode = computed(() => {
+  const code = (planForm.currency || '').trim().toUpperCase()
+  return /^[A-Z]{3}$/.test(code) ? code : 'USD'
+})
 const planFeaturesText = ref('')
 const cnyPreview = ref<SubscriptionCNYPreviewResponse | null>(null)
 const cnyPreviewLoading = ref(false)
@@ -263,10 +280,10 @@ watch(() => props.show, (visible) => {
     return
   }
   if (props.plan) {
-    Object.assign(planForm, { name: props.plan.name, group_id: props.plan.group_id, description: props.plan.description, price: props.plan.price, original_price: props.plan.original_price || 0, validity_days: props.plan.validity_days, validity_unit: props.plan.validity_unit || 'days', sort_order: props.plan.sort_order || 0, for_sale: props.plan.for_sale })
+    Object.assign(planForm, { name: props.plan.name, group_id: props.plan.group_id, description: props.plan.description, price: props.plan.price, original_price: props.plan.original_price || 0, currency: props.plan.currency || '', validity_days: props.plan.validity_days, validity_unit: props.plan.validity_unit || 'days', sort_order: props.plan.sort_order || 0, for_sale: props.plan.for_sale })
     planFeaturesText.value = (props.plan.features || []).join('\n')
   } else {
-    Object.assign(planForm, { name: '', group_id: null, description: '', price: 0, original_price: 0, validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
+    Object.assign(planForm, { name: '', group_id: null, description: '', price: 0, original_price: 0, currency: '', validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
     planFeaturesText.value = ''
   }
   scheduleCnyPreview(planForm.price, true)
@@ -280,7 +297,7 @@ watch(() => planForm.price, (newPrice) => {
 /** Build request payload with snake_case keys matching backend JSON tags */
 function buildPlanPayload() {
   const features = planFeaturesText.value.split('\n').map(f => f.trim()).filter(Boolean).join('\n')
-  return {
+  const payload: Record<string, unknown> = {
     name: planForm.name,
     group_id: planForm.group_id,
     description: planForm.description,
@@ -292,6 +309,11 @@ function buildPlanPayload() {
     for_sale: planForm.for_sale,
     features,
   }
+  const normalizedCurrency = (planForm.currency || '').trim().toUpperCase()
+  if (normalizedCurrency) {
+    payload.currency = normalizedCurrency
+  }
+  return payload
 }
 
 async function handleSavePlan() {

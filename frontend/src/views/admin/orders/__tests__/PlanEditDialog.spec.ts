@@ -138,4 +138,23 @@ describe('PlanEditDialog CNY FX preview', () => {
 
     expect(wrapper.get('[data-testid="plan-cny-preview"]').text()).toContain('payment.admin.cnyPreviewDisabled')
   })
+
+  it('preserves plan currency when editing a non-USD plan', async () => {
+    const { adminPaymentAPI } = await import('@/api/admin/payment')
+    vi.mocked(adminPaymentAPI.updatePlan).mockResolvedValue({ data: basePlan } as any)
+    getSubscriptionCNYPreviewMock.mockResolvedValue({
+      data: { enabled: false, rate_available: false, price_usd: 10, cny_base: 0, fee_rate: 0, cny_fee: 0, cny_total: 0 },
+    })
+
+    const wrapper = mountDialog({ ...basePlan, currency: 'EUR' })
+    await flushPromises()
+
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminPaymentAPI.updatePlan).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ currency: 'EUR' }),
+    )
+  })
 })

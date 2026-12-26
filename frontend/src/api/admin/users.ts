@@ -61,6 +61,7 @@ export async function list(
     role?: 'admin' | 'user' | 'ops' | 'business' | 'support' | (string & {})
     search?: string
     group_name?: string         // fuzzy filter by allowed group name
+    api_key_group_id?: number   // exact filter by group bound to user's API keys
     attributes?: Record<number, string>  // attributeId -> value
     include_subscriptions?: boolean
     balance_filter_type?: 'none' | 'gt' | 'gte' | 'lt' | 'lte' | 'between' | 'eq'
@@ -81,6 +82,7 @@ export async function list(
     role: filters?.role,
     search: filters?.search,
     group_name: filters?.group_name,
+    api_key_group_id: filters?.api_key_group_id,
     include_subscriptions: filters?.include_subscriptions,
     balance_filter_type: filters?.balance_filter_type && filters.balance_filter_type !== 'none' ? filters.balance_filter_type : undefined,
     balance_min: filters?.balance_min,

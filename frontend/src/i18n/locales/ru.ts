@@ -551,6 +551,7 @@ export default {
     "usageUnavailable": "Статистика использования недоступна",
     "quota": "Квота",
     "lastUsedAt": "Последний использованный",
+    "lastUsedIp": "Последний IP",
     "useKey": "Используйте ключ",
     "useKeyModal": {
       "title": "Используйте API Key",
@@ -1197,6 +1198,7 @@ export default {
     "codeRedeemSuccess": "Код успешно выкуплен!",
     "failedToRedeem": "Не удалось восстановить код. Пожалуйста, проверьте код и попробуйте еще раз.",
     "subscriptionRefreshFailed": "Выкуплен успешно, но не удалось обновить статус подписки.",
+    "userRefreshFailed": "Код успешно активирован, но не удалось обновить баланс аккаунта. Обновите страницу.",
     "pleaseEnterCode": "Пожалуйста, введите код выкупа"
   },
   "profile": {

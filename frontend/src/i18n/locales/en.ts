@@ -825,6 +825,7 @@ export default {
     total: 'Last 30d',
     usageUnavailable: 'Usage stats unavailable',
     quota: 'Quota',
+    lastUsedIp: 'Last Used IP',
     lastUsedAt: 'Last Used',
     useKey: 'Use Key',
     useKeyModal: {
@@ -1487,6 +1488,7 @@ export default {
     codeRedeemSuccess: 'Code redeemed successfully!',
     failedToRedeem: 'Failed to redeem code. Please check the code and try again.',
     subscriptionRefreshFailed: 'Redeemed successfully, but failed to refresh subscription status.',
+    userRefreshFailed: 'Redeemed successfully, but failed to refresh account balance. Please refresh the page.',
     pleaseEnterCode: 'Please enter a redeem code'
   },
 
@@ -2303,6 +2305,7 @@ export default {
         disableConfirm: 'Disable the selected {count} user(s)? Admin accounts will fail and remain enabled.',
         deleteConfirm: 'Delete the selected {count} user(s)? This cannot be undone. Admin accounts will fail.',
         partialSuccess: '{success} succeeded, {failed} failed',
+        deletePartialDetails: '{success} succeeded, {failed} failed: {details}',
         deleteSuccess: 'Deleted {count} user(s)',
         disableSuccess: 'Disabled {count} user(s)',
         tagSuccess: 'Added tags to {count} user(s)',
@@ -2393,6 +2396,10 @@ export default {
       failedToLoadApiKeys: 'Failed to load user API keys',
       emailRequired: 'Please enter email',
       concurrencyMin: 'Concurrency must be at least 1',
+      concurrencyNonNegative: 'Concurrency must be a non-negative integer (0 = unlimited)',
+      concurrencyHint: '0 = unlimited',
+      apiKeyGroupFilter: 'API Key Group',
+      allApiKeyGroups: 'All API Key Groups',
       soraStorageQuota: 'Sora Storage Quota',
       soraStorageQuotaHint: 'In GB, 0 means use group or system default quota',
       amountRequired: 'Please enter a valid amount',
@@ -3793,12 +3800,16 @@ export default {
       quotaEndsInHoursMinutes: 'Quota ends in {hours}h {minutes}m',
       quotaEndsInDaysHours: 'Quota ends in {days}d {hours}h',
       daysRemaining: 'days remaining',
+      expiringToday: 'Expires today',
+      expiringTomorrow: 'Expires tomorrow',
+      revokedAt: 'Revoked at',
       remainingDays: 'Remaining days',
       noExpiration: 'No expiration',
       status: {
         active: 'Active',
         expired: 'Expired',
-        revoked: 'Revoked'
+        revoked: 'Revoked',
+        suspended: 'Suspended'
       },
       columns: {
         user: 'User',
@@ -3827,6 +3838,11 @@ export default {
       adjust: 'Adjust',
       adjusting: 'Adjusting...',
       revoke: 'Revoke',
+      restore: 'Restore',
+      restoreSubscription: 'Restore Subscription',
+      restoreConfirm: "Restore the revoked subscription for '{user}'?",
+      subscriptionRestored: 'Subscription restored successfully',
+      failedToRestore: 'Failed to restore subscription',
       resetQuota: 'Reset Quota',
       resetQuotaTitle: 'Reset Usage Quota',
       resetQuotaConfirm: "Reset the daily, weekly, and monthly usage quota for '{user}'? Usage will be zeroed and windows restarted from today.",
@@ -3847,7 +3863,7 @@ export default {
       pleaseSelectGroup: 'Please select a group',
       validityDaysRequired: 'Please enter a valid number of days (at least 1)',
       revokeConfirm:
-        "Are you sure you want to revoke the subscription for '{user}'? This action cannot be undone.",
+        "Are you sure you want to revoke the subscription for '{user}'? It can be restored from the revoked list.",
       bulk: {
         title: 'Bulk Subscription Action',
         selected: '{count} selected',
@@ -5856,6 +5872,8 @@ export default {
       selectGroup: 'Select Group',
       selectGroupPlaceholder: 'Choose a subscription group',
       validityDays: 'Validity Days',
+      validityDaysHint: 'Positive to add days, negative to deduct (refund). Non-zero integer between -36500 and 36500.',
+      validityDaysRange: 'Validity days must be a non-zero integer between -36500 and 36500',
       codeExpiry: 'Code Expiry',
       neverExpires: 'Never expires',
       expiryPresetDays: '{days} days',

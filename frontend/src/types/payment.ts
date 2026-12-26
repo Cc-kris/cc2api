@@ -163,12 +163,15 @@ export interface SubscriptionPlan {
   description: string
   price: number
   original_price?: number
+  currency?: string
   validity_days: number
   validity_unit: string
   /** Stored as JSON string in backend; API layer should parse before use */
   features: string[]
   for_sale: boolean
   sort_order: number
+  created_at?: string
+  updated_at?: string
 }
 
 export interface PaymentChannel {
