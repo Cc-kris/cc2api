@@ -3,12 +3,16 @@ import { mount } from '@vue/test-utils'
 import AccountStatusIndicator from '../AccountStatusIndicator.vue'
 import type { Account } from '@/types'
 
+const i18nParams: unknown[] = []
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string, params?: unknown) => {
+        if (params) i18nParams.push(params)
+        return key
+      }
     })
   }
 })
@@ -236,5 +240,24 @@ describe('AccountStatusIndicator', () => {
     expect(wrapper.text()).not.toContain('⚡')
     // AICredits 积分耗尽状态应显示
     expect(wrapper.text()).toContain('admin.accounts.status.creditsExhausted')
+  })
+
+  it('模型限流恢复时间超过 24 小时时倒计时进位到天，提示框显示精确到分钟的完整日期', () => {
+    i18nParams.length = 0
+    const resetAt = new Date(Date.now() + 26 * 60 * 60 * 1000).toISOString()
+    const wrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          extra: { model_rate_limits: { 'claude-opus-5': { rate_limited_at: new Date().toISOString(), rate_limit_reset_at: resetAt } } }
+        })
+      }
+    })
+    const resetText = i18nParams.map(params => (params as { time?: string }).time ?? '').join(' ')
+    // formatDateTimeToMinute 输出含年份与分钟，不含秒。
+    expect(resetText).toMatch(/\d{2}:\d{2}/)
+    expect(resetText).toMatch(/2026/)
+    expect(resetText).not.toMatch(/\d{2}:\d{2}:\d{2}/)
+    // formatCountdown 对超过一天的间隔进位到天。
+    expect(wrapper.text()).toContain('common.time.countdown.daysHours')
   })
 })

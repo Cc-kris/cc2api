@@ -1,7 +1,8 @@
 import { computed, onScopeDispose, shallowReactive, watch } from 'vue'
 import type { BatchAccountUsageResponse } from '@/api/admin/accounts'
 import type { Account, AccountUsageInfo } from '@/types'
-import { ACCOUNT_USAGE_CACHE_TTL, accountUsageIdentity, buildAccountUsageRefreshKey, canLoadAccountUsage } from '@/utils/accountUsageRefresh'
+import { accountUsageIdentity, buildAccountUsageRefreshKey, canLoadAccountUsage, getAccountUsageCacheTTL } from '@/utils/accountUsageRefresh'
+import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
 
 const MAX_BATCH_IDS = 100
 
@@ -24,14 +25,19 @@ export function useAccountUsageBatch(options: {
   const outcomes = shallowReactive(new Map<number, { run: AbortController; key: string; pending: boolean }>())
   const explicit = new Map<number, { scope: string; key: string }>()
   const targets = computed(() => new Map(options.accounts().filter(canLoadAccountUsage)
-    .map(account => [account.id, { key: buildAccountUsageRefreshKey(account), owner: accountUsageIdentity(account) }])))
+    .map(account => [account.id, {
+      key: buildAccountUsageRefreshKey(account),
+      owner: accountUsageIdentity(account),
+      ttl: getAccountUsageCacheTTL(account),
+      honorFreshnessOnForce: isOfficialOllamaCloudAccount(account)
+    }])))
   // Page order is immaterial. Comparing the signature also fences replies before watcher cleanup runs.
   const signature = computed(() => JSON.stringify([...targets.value].sort(([a], [b]) => a - b)))
   let handledForceToken = 0
   onScopeDispose(() => explicit.clear())
 
-  function store(id: number, key: string, owner: string, data: AccountUsageInfo) {
-    cache.set(id, { key, owner, data, freshUntil: data.error ? 0 : Date.now() + ACCOUNT_USAGE_CACHE_TTL })
+  function store(id: number, key: string, owner: string, ttl: number, data: AccountUsageInfo) {
+    cache.set(id, { key, owner, data, freshUntil: data.error ? 0 : Date.now() + ttl })
   }
 
   watch([options.scope, options.forceToken, signature], ([scope, token, identity], _, onCleanup) => {
@@ -48,12 +54,13 @@ export function useAccountUsageBatch(options: {
     }
 
     const ids: number[] = []
-    for (const [id, { key }] of currentTargets) {
+    for (const [id, { key, honorFreshnessOnForce }] of currentTargets) {
       const previous = cache.get(id)
-      if (force && previous) cache.set(id, { ...previous, freshUntil: 0 })
+      const bypassCache = force && !honorFreshnessOnForce
+      if (bypassCache && previous) cache.set(id, { ...previous, freshUntil: 0 })
       const action = explicit.get(id)
       if (action?.scope === scope && action.key === key) continue
-      if (!force && previous?.key === key && previous.freshUntil > now) continue
+      if (!bypassCache && previous?.key === key && previous.freshUntil > now) continue
       outcomes.set(id, { run, key, pending: true })
       ids.push(id)
     }
@@ -72,7 +79,7 @@ export function useAccountUsageBatch(options: {
         const data = response?.usage?.[id]
         const target = currentTargets.get(id)
         if (target && data && !data.error && !response?.errors?.[id]) {
-          store(id, outcome.key, target.owner, data)
+          store(id, outcome.key, target.owner, target.ttl, data)
           outcomes.delete(id)
         } else {
           outcomes.set(id, { ...outcome, pending: false })
@@ -108,7 +115,9 @@ export function useAccountUsageBatch(options: {
         if (explicit.get(id) !== action) return false
         explicit.delete(id)
         if (options.scope() !== scope || targets.value.get(id)?.key !== key) return false
-        if (data && (!data.error || cache.get(id)?.owner !== owner)) store(id, key, owner, data)
+        if (data && (!data.error || cache.get(id)?.owner !== owner)) {
+          store(id, key, owner, getAccountUsageCacheTTL(account), data)
+        }
         return true
       }
     }

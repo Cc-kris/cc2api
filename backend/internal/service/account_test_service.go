@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -23,6 +24,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -78,6 +80,10 @@ type AccountTestService struct {
 	agentIdentityTaskMu       sync.Mutex
 	openAIModelsCacheMu       sync.Mutex
 	openAIModelsCache         map[openAIAccountModelsCacheKey]openAIAccountModelsCacheEntry
+	// openAIModelsOAuthClient replaces the default OAuth HTTP client for the
+	// Codex models manifest so tests can answer discovery in-process. Production
+	// leaves it nil and keeps the shared pooled client.
+	openAIModelsOAuthClient *http.Client
 }
 
 // SetSettingService wires optional runtime settings without expanding the
@@ -254,6 +260,8 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 // its generic post-test account recovery for this diagnostic.
 func (s *AccountTestService) TestAccountConnectionWithOptions(c *gin.Context, accountID int64, modelID, prompt, mode string, opts AccountTestOptions) (skipRecovery bool, err error) {
 	ctx := c.Request.Context()
+	c.Set(accountTestLogAccountIDKey, accountID)
+	c.Set(accountTestLogModelKey, modelID)
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil || account == nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -261,6 +269,7 @@ func (s *AccountTestService) TestAccountConnectionWithOptions(c *gin.Context, ac
 		}
 		return false, s.sendErrorAndEnd(c, "Account not found")
 	}
+	c.Set(accountTestLogAccountNameKey, account.Name)
 	if account.IsGrok() {
 		if (mode == "" || mode == AccountTestModeDefault) && prompt == "" && opts == (AccountTestOptions{}) {
 			return true, s.testGrokAccountConnection(c, account, modelID)
@@ -382,6 +391,8 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
 		req.Header.Set("x-api-key", authToken)
 	}
+	// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
+	account.ApplyHeaderOverrides(req.Header)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -396,8 +407,8 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
+		_, _ = io.Copy(io.Discard, resp.Body)
+		errMsg := safeAccountTestHTTPError("API request rejected", resp.StatusCode)
 
 		// 403 表示账号被上游封禁，标记为 error 状态
 		if resp.StatusCode == http.StatusForbidden {
@@ -468,8 +479,8 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
+		_, _ = io.Copy(io.Discard, resp.Body)
+		errMsg := safeAccountTestHTTPError("API request rejected", resp.StatusCode)
 		if resp.StatusCode == http.StatusForbidden {
 			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
 		}
@@ -556,7 +567,7 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 	body, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendErrorAndEnd(c, safeAccountTestHTTPError("API request rejected", resp.StatusCode))
 	}
 
 	// Bedrock non-streaming response is standard Claude JSON, extract the text
@@ -616,15 +627,22 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	var authToken string
 	var apiURL string
 	var isOAuth bool
+	credentialAccount := account
 
 	if account.IsOAuth() {
 		isOAuth = true
+		// Keep the shadow's model mapping, but use its parent's Codex identity.
+		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			return s.sendErrorAndEnd(c, "Failed to resolve account credentials")
+		}
+		credentialAccount = resolved
 		// OAuth - use Bearer token with ChatGPT internal API. Agent Identity
 		// signs each request and does not retain the OAuth token.
-		if !account.IsOpenAIAgentIdentity() {
-			authToken = account.GetOpenAIAccessToken()
+		if !credentialAccount.IsOpenAIAgentIdentity() {
+			authToken = credentialAccount.GetOpenAIAccessToken()
 		}
-		if authToken == "" && !account.IsOpenAIAgentIdentity() {
+		if authToken == "" && !credentialAccount.IsOpenAIAgentIdentity() {
 			return s.sendErrorAndEnd(c, "No access token available")
 		}
 
@@ -638,9 +656,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		}
 
 		probeProtocol := account.GetOpenAIAPIProtocol()
-		if probeProtocol == OpenAIAPIProtocolResponses && account.Platform != PlatformDeepSeek {
-			// Kimi/Zhipu Responses ingress is a controlled bridge to the
-			// configured native Chat endpoint.
+		if probeProtocol == OpenAIAPIProtocolResponses && account.Platform != PlatformDeepSeek &&
+			!account.UsesNativeResponsesForDomesticProvider() {
+			// Domestic accounts without native Responses support use the
+			// configured Chat endpoint, matching the gateway bridge.
 			probeProtocol = OpenAIAPIProtocolChat
 		}
 		if probeProtocol == OpenAIAPIProtocolAdaptive {
@@ -668,7 +687,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if probeProtocol == OpenAIAPIProtocolChat {
 			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
 		}
-		apiURL = buildOpenAIResponsesURL(normalizedBaseURL)
+		apiURL = buildOpenAIResponsesURLForPlatform(account.Platform, normalizedBaseURL)
 	} else {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Unsupported account type: %s", account.Type))
 	}
@@ -680,8 +699,12 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	// Create OpenAI Responses API payload
-	payload := createOpenAITestPayload(testModelID, isOAuth)
+	// Match Codex forwarding without changing the model reported by test_start.
+	upstreamTestModelID := testModelID
+	if isOAuth {
+		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
+	}
+	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
 	payloadBytes, _ := json.Marshal(payload)
 
 	// Send test_start event once. A task-invalid Agent Identity response may
@@ -698,8 +721,8 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 
 	// Set common headers
 	req.Header.Set("Content-Type", "application/json")
-	if account.IsOpenAIAgentIdentity() {
-		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, nil, &s.agentIdentityTaskMu, account)
+	if credentialAccount.IsOpenAIAgentIdentity() {
+		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, nil, &s.agentIdentityTaskMu, credentialAccount)
 		if authErr != nil {
 			return s.sendErrorAndEnd(c, "Failed to build Agent Identity authentication")
 		}
@@ -716,10 +739,12 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if isOAuth {
 		req.Host = "chatgpt.com"
 		req.Header.Set("accept", "text/event-stream")
-		setOpenAIChatGPTAccountHeaders(req.Header, account)
+		setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
 		// 与真实转发同一套 Codex 身份（V02-T15，上游 account_test_service.go:932-942）。
-		applyAccountTestCodexIdentity(req.Header, account)
+		applyAccountTestCodexIdentity(req.Header, credentialAccount)
 	}
+	// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
+	credentialAccount.ApplyHeaderOverrides(req.Header)
 
 	// Get proxy URL
 	proxyURL := ""
@@ -742,10 +767,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, account, body)
-		if !agentIdentityTaskRecoveryWasTried(ctx) && account.IsOpenAIAgentIdentity() && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
-			expectedTaskID := account.GetCredential("task_id")
-			if err := ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, nil, &s.agentIdentityTaskMu, account, expectedTaskID); err != nil {
+		body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
+		if !agentIdentityTaskRecoveryWasTried(ctx) && credentialAccount.IsOpenAIAgentIdentity() && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
+			expectedTaskID := credentialAccount.GetCredential("task_id")
+			if err := ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, nil, &s.agentIdentityTaskMu, credentialAccount, expectedTaskID); err != nil {
 				return s.sendErrorAndEnd(c, fmt.Sprintf("Agent Identity task recovery failed: %s", err.Error()))
 			}
 			c.Request = c.Request.WithContext(markAgentIdentityTaskRecoveryTried(ctx))
@@ -756,10 +781,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		}
 		// 401 Unauthorized: 标记账号为永久错误
 		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
-			errMsg := fmt.Sprintf("Authentication failed (401): %s", string(body))
+			errMsg := safeAccountTestHTTPError("Authentication failed", http.StatusUnauthorized)
 			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendErrorAndEnd(c, safeAccountTestHTTPError("API request rejected", resp.StatusCode))
 	}
 
 	// Process SSE stream
@@ -803,6 +828,8 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+authToken)
+	// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
+	account.ApplyHeaderOverrides(req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -821,10 +848,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
 		}
 		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
-			errMsg := fmt.Sprintf("Chat Completions authentication failed (401): %s", string(body))
+			errMsg := safeAccountTestHTTPError("Chat Completions authentication failed", http.StatusUnauthorized)
 			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendErrorAndEnd(c, safeAccountTestHTTPError("Chat Completions API (/v1/chat/completions) request rejected", resp.StatusCode))
 	}
 
 	return s.processOpenAIChatCompletionsStream(c, resp.Body)
@@ -859,6 +886,8 @@ func (s *AccountTestService) testOpenAIAnthropicMessagesConnection(c *gin.Contex
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set("x-api-key", authToken)
+	// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
+	account.ApplyHeaderOverrides(req.Header)
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
@@ -869,8 +898,8 @@ func (s *AccountTestService) testOpenAIAnthropicMessagesConnection(c *gin.Contex
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Anthropic Messages API returned %d: %s", resp.StatusCode, string(body)))
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return s.sendErrorAndEnd(c, safeAccountTestHTTPError("Anthropic Messages API request rejected", resp.StatusCode))
 	}
 	return s.processClaudeStream(c, resp.Body)
 }
@@ -929,10 +958,11 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
+	upstreamTestModelID := testModelID
 	if isOAuth {
-		testModelID = normalizeOpenAIModelForUpstream(account, testModelID)
+		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
-	payloadBytes, _ := json.Marshal(createOpenAICompactProbePayload(testModelID, isOAuth))
+	payloadBytes, _ := json.Marshal(createOpenAICompactProbePayload(upstreamTestModelID, isOAuth))
 	if !agentIdentityTaskRecoveryWasTried(ctx) {
 		s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 	}
@@ -940,11 +970,15 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	newProbeRequest := func(target string) (*http.Request, error) {
 		requestPayload := payloadBytes
 		if target == legacyCompactURL {
-			legacy := createOpenAICompactProbePayload(resolveOpenAICompactForwardModel(account, testModelID))
+			legacy := createOpenAICompactProbePayload(resolveOpenAICompactForwardModel(account, upstreamTestModelID))
 			delete(legacy, "stream")
 			input := legacy["input"].([]any)
 			legacy["input"] = input[:1]
-			requestPayload, _ = json.Marshal(legacy)
+			legacyPayload, marshalErr := json.Marshal(legacy)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			requestPayload = legacyPayload
 		}
 		req, err := http.NewRequestWithContext(ctx, "POST", target, bytes.NewReader(requestPayload))
 		if err != nil {
@@ -987,6 +1021,8 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 		if isOAuth && !codexIdentityPinnedByAccount(account) {
 			enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
 		}
+		// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
+		credentialAccount.ApplyHeaderOverrides(req.Header)
 		return req, nil
 	}
 
@@ -1053,10 +1089,10 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
-			errMsg := fmt.Sprintf("Authentication failed (401): %s", string(body))
+			errMsg := safeAccountTestHTTPError("Authentication failed", http.StatusUnauthorized)
 			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendErrorAndEnd(c, safeAccountTestHTTPError("API request rejected", resp.StatusCode))
 	}
 
 	if !openAICompactProbeFoundCompactionItem(body) {
@@ -1184,8 +1220,8 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return s.sendErrorAndEnd(c, safeAccountTestHTTPError("API request rejected", resp.StatusCode))
 	}
 
 	// Process SSE stream
@@ -1201,12 +1237,11 @@ func (s *AccountTestService) routeAntigravityTest(c *gin.Context, account *Accou
 		}
 		return s.testClaudeAccountConnection(c, account, modelID)
 	}
-	return s.testAntigravityAccountConnection(c, account, modelID)
+	return s.testAntigravityAccountConnection(c, account, modelID, prompt)
 }
 
-// testAntigravityAccountConnection tests an Antigravity account's connection
-// 支持 Claude 和 Gemini 两种协议，使用非流式请求
-func (s *AccountTestService) testAntigravityAccountConnection(c *gin.Context, account *Account, modelID string) error {
+// testAntigravityAccountConnection tests an Antigravity account's connection.
+func (s *AccountTestService) testAntigravityAccountConnection(c *gin.Context, account *Account, modelID, prompt string) error {
 	ctx := c.Request.Context()
 
 	// 默认模型：Claude 使用 claude-sonnet-4-5，Gemini 使用 gemini-3-pro-preview
@@ -1229,8 +1264,8 @@ func (s *AccountTestService) testAntigravityAccountConnection(c *gin.Context, ac
 	// Send test_start event
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 
-	// 调用 AntigravityGatewayService.TestConnection（复用协议转换逻辑）
-	result, err := s.antigravityGatewayService.TestConnection(ctx, account, testModelID)
+	// 调用 AntigravityGatewayService.TestConnectionWithPrompt（复用协议转换逻辑）
+	result, err := s.antigravityGatewayService.TestConnectionWithPrompt(ctx, account, testModelID, prompt)
 	if err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
 	}
@@ -1319,14 +1354,7 @@ func (s *AccountTestService) buildGeminiOAuthRequest(ctx context.Context, accoun
 }
 
 func (s *AccountTestService) buildGeminiServiceAccountRequest(ctx context.Context, account *Account, modelID string, payload []byte) (*http.Request, error) {
-	if s.geminiTokenProvider == nil {
-		return nil, fmt.Errorf("gemini token provider not configured")
-	}
-	accessToken, err := s.geminiTokenProvider.GetAccessToken(ctx, account)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get service account access token: %w", err)
-	}
-	fullURL, err := buildVertexGeminiURL(account.VertexProjectID(), account.VertexLocation(modelID), modelID, "streamGenerateContent", true)
+	fullURL, err := buildVertexGeminiAccountURL(account, modelID, "streamGenerateContent", true)
 	if err != nil {
 		return nil, err
 	}
@@ -1335,7 +1363,9 @@ func (s *AccountTestService) buildGeminiServiceAccountRequest(ctx context.Contex
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+accessToken)
+	if err := setVertexGeminiAuth(ctx, req, account, s.geminiTokenProvider); err != nil {
+		return nil, fmt.Errorf("failed to authenticate vertex request: %w", err)
+	}
 	return req, nil
 }
 
@@ -1797,6 +1827,8 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
+	// 账号级请求头覆写（仅 enabled 的 eligible api-key 账号生效；OAuth 路径 no-op）
+	account.ApplyHeaderOverrides(req.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -1815,7 +1847,7 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return s.sendErrorAndEnd(c, safeAccountTestHTTPError("API request rejected", resp.StatusCode))
 	}
 
 	// Parse {"data": [{"b64_json": "...", "revised_prompt": "..."}]}
@@ -1952,7 +1984,7 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
-		message := strings.TrimSpace(extractUpstreamErrorMessage(body))
+		message := safeAccountTestHTTPError("Responses API request rejected", resp.StatusCode)
 		if message == "" {
 			message = fmt.Sprintf("Responses API returned %d", resp.StatusCode)
 		}
@@ -2006,11 +2038,45 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 	c.Writer.Flush()
 }
 
-// sendErrorAndEnd sends an error event and ends the stream
+const (
+	accountTestLogAccountIDKey   = "account_test_log_account_id"
+	accountTestLogAccountNameKey = "account_test_log_account_name"
+	accountTestLogModelKey       = "account_test_log_model"
+)
+
+// safeAccountTestErrorMessage is the final boundary for account-test failures.
+// Upstream response bodies are intentionally not included: they can contain
+// credentials, cookies, request identifiers, or provider-internal data.
+func safeAccountTestErrorMessage(errorMsg string) string {
+	message := strings.TrimSpace(errorMsg)
+	if message == "" {
+		return "Account test failed"
+	}
+	message = logredact.RedactText(message)
+	if len(message) > 512 {
+		message = message[:512] + "..."
+	}
+	return message
+}
+
+func safeAccountTestHTTPError(prefix string, statusCode int) string {
+	return fmt.Sprintf("%s (HTTP %d)", strings.TrimSpace(prefix), statusCode)
+}
+
+// sendErrorAndEnd sends an error event and ends the stream.
 func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) error {
-	log.Printf("Account test error: %s", errorMsg)
-	s.sendEvent(c, TestEvent{Type: "error", Error: errorMsg})
-	return fmt.Errorf("%s", errorMsg)
+	safeMessage := safeAccountTestErrorMessage(errorMsg)
+	accountID, _ := c.Get(accountTestLogAccountIDKey)
+	accountName, _ := c.Get(accountTestLogAccountNameKey)
+	model, _ := c.Get(accountTestLogModelKey)
+	slog.Warn("account_test_failed",
+		"account_id", accountID,
+		"account_name", logredact.RedactUpstreamAccountName(fmt.Sprint(accountName)),
+		"model", logredact.RedactText(fmt.Sprint(model)),
+		"error", safeMessage,
+	)
+	s.sendEvent(c, TestEvent{Type: "error", Error: safeMessage})
+	return errors.New(safeMessage)
 }
 
 // RunTestBackground executes an account test in-memory (no real HTTP client),

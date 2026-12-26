@@ -26,12 +26,12 @@ const (
 )
 
 type DataPayload struct {
-	Type            string        `json:"type,omitempty"`
-	Version         int           `json:"version,omitempty"`
-	ExportedAt      string        `json:"exported_at"`
-	Proxies         []DataProxy   `json:"proxies"`
-	Accounts        []DataAccount `json:"accounts"`
-	SkippedShadows  int           `json:"skipped_shadows,omitempty"`
+	Type           string        `json:"type,omitempty"`
+	Version        int           `json:"version,omitempty"`
+	ExportedAt     string        `json:"exported_at"`
+	Proxies        []DataProxy   `json:"proxies"`
+	Accounts       []DataAccount `json:"accounts"`
+	SkippedShadows int           `json:"skipped_shadows,omitempty"`
 }
 
 type DataProxy struct {
@@ -411,7 +411,7 @@ func (h *AccountHandler) listAccountsFiltered(ctx context.Context, platform, acc
 	pageSize := dataPageCap
 	var out []service.Account
 	for {
-		items, total, err := h.adminService.ListAccounts(ctx, page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
+		items, total, err := h.adminService.ListAccounts(ctx, page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder, false)
 		if err != nil {
 			return nil, err
 		}

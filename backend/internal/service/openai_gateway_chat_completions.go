@@ -95,6 +95,9 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
 	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
+	// Do not inherit a previous failover attempt's endpoint; this entry records
+	// its own when it forwards through raw Chat Completions.
+	ClearActualOpenAIUpstreamEndpoint(c)
 	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
 }
 
@@ -339,6 +342,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	// Chat→Responses conversion sends to the Responses endpoint.
+	SetActualOpenAIUpstreamEndpoint(c, "/v1/responses")
 	upstreamStart := time.Now()
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
@@ -355,6 +360,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			Kind:               "request_error",
 			Message:            safeErr,
 		})
+		s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 			return nil, foErr
 		}
@@ -922,7 +928,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			logger.L().Warn("openai chat_completions stream: failed to parse event",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 			return false
 		}
@@ -982,7 +988,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				if err != nil {
 					logger.L().Warn("openai chat_completions stream: failed to marshal chunk",
 						zap.Error(err),
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					continue
 				}
@@ -996,7 +1002,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
 							clientDisconnected = true
 							logger.L().Info("openai chat_completions stream: client disconnected while flushing pending chunks",
-								zap.String("request_id", requestID),
+								zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 							)
 							break
 						}
@@ -1010,7 +1016,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai chat_completions stream: client disconnected, continuing to drain upstream for billing",
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					break
 				}
@@ -1049,7 +1055,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
 							clientDisconnected = true
 							logger.L().Info("openai chat_completions stream: client disconnected during pending final flush",
-								zap.String("request_id", requestID),
+								zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 							)
 							break
 						}
@@ -1063,7 +1069,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai chat_completions stream: client disconnected during final flush",
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					break
 				}
@@ -1079,7 +1085,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 					if _, err := fmt.Fprint(c.Writer, pending); err != nil {
 						clientDisconnected = true
 						logger.L().Info("openai chat_completions stream: client disconnected during final pending flush",
-							zap.String("request_id", requestID),
+							zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 						)
 						break
 					}
@@ -1094,7 +1100,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
 				clientDisconnected = true
 				logger.L().Info("openai chat_completions stream: client disconnected during done flush",
-					zap.String("request_id", requestID),
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				)
 			}
 			clientOutputStarted = !clientDisconnected
@@ -1109,7 +1115,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai chat_completions stream: read error",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
 	}
@@ -1259,7 +1265,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 			}
 			logger.L().Warn("openai chat_completions stream: data interval timeout",
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
@@ -1279,7 +1285,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			writeStreamHeaders()
 			if _, err := fmt.Fprint(c.Writer, ":\n\n"); err != nil {
 				logger.L().Info("openai chat_completions stream: client disconnected during keepalive",
-					zap.String("request_id", requestID),
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				)
 				clientDisconnected = true
 				continue

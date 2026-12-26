@@ -132,13 +132,16 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"GET /api/v1/admin/data-management/backups/:job_id":                                     {},
 
 	// 9. 账户高危批量、导入导出与 OAuth/诊断操作（上游未纳入 scoped 目录）
-	"GET /api/v1/admin/accounts/data":                       {},
-	"POST /api/v1/admin/accounts/data":                      {},
-	"POST /api/v1/admin/accounts/batch":                     {},
-	"POST /api/v1/admin/accounts/batch-test-active":         {},
-	"POST /api/v1/admin/accounts/batch-update-credentials":  {},
-	"POST /api/v1/admin/accounts/batch-refresh-tier":        {},
-	"POST /api/v1/admin/accounts/batch-clear-error":         {},
+	"GET /api/v1/admin/accounts/data":                      {},
+	"POST /api/v1/admin/accounts/data":                     {},
+	"POST /api/v1/admin/accounts/batch":                    {},
+	"POST /api/v1/admin/accounts/batch-test-active":        {},
+	"POST /api/v1/admin/accounts/batch-update-credentials": {},
+	"POST /api/v1/admin/accounts/batch-delete":             {},
+	"POST /api/v1/admin/accounts/batch-refresh-tier":       {},
+	"POST /api/v1/admin/accounts/batch-clear-error":        {},
+	// V09-AC223：按原代理批量恢复账号仅全权密钥/JWT 可用，tech-design 6.8 明确不登记进 scoped 目录。
+	"POST /api/v1/admin/proxies/:id/restore-accounts":       {},
 	"POST /api/v1/admin/accounts/batch-refresh":             {},
 	"POST /api/v1/admin/accounts/check-mixed-channel":       {},
 	"POST /api/v1/admin/accounts/sync/crs":                  {},
@@ -159,6 +162,7 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"DELETE /api/v1/admin/accounts/:id/temp-unschedulable":  {},
 	"POST /api/v1/admin/accounts/:id/upstream-models":       {},
 	"POST /api/v1/admin/accounts/:id/models/sync-upstream":  {},
+	adminaccess.ModelPreviewRoute:                           {},
 	"GET /api/v1/admin/accounts/:id/scheduled-test-plans":   {},
 
 	// 10. 用户写操作、标签、API Key 读取与分组写操作（上游未纳入 scoped 目录）
@@ -188,6 +192,12 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"PUT /api/v1/admin/groups/:id/rpm-overrides":       {},
 	"DELETE /api/v1/admin/groups/:id/rpm-overrides":    {},
 	"GET /api/v1/admin/groups/:id/api-keys":            {},
+
+	"GET /api/v1/admin/groups/:id/composite-routes":              {},
+	"POST /api/v1/admin/groups/:id/composite-routes":             {},
+	"POST /api/v1/admin/groups/:id/composite-routes/preview":     {},
+	"PUT /api/v1/admin/groups/:id/composite-routes/:route_id":    {},
+	"DELETE /api/v1/admin/groups/:id/composite-routes/:route_id": {},
 
 	// 11. 代理写操作与导入导出、卡密、风控、规则/模板/属性/清理等管理路由（上游未纳入 scoped 目录）
 	"GET /api/v1/admin/proxies/data":                       {},

@@ -10,8 +10,14 @@ describe('Grok admin configuration flow', () => {
     const source = readSource('src/views/admin/GroupsView.vue')
 
     expect(GROUP_PLATFORM_OPTIONS.map(option => option.value)).toContain('grok')
-    expect(source).toContain('const platformOptions = computed(() => GROUP_PLATFORM_OPTIONS);')
-    expect(source).toContain('...GROUP_PLATFORM_OPTIONS')
+    // Standard mode keeps the complete platform list, including Grok.
+    expect(source).toContain('const platformOptions = computed(() => showAdvancedGroups.value')
+    expect(source).toContain('? [\n      ...GROUP_PLATFORM_OPTIONS,')
+    expect(source).toContain('{ value: "composite" as GroupPlatform, label: t("admin.groups.platforms.composite") }')
+
+    // Simple mode hides advanced filtering and composite-only platform choices.
+    expect(source).toMatch(/v-if="showAdvancedGroups"\s+v-model="filters\.is_exclusive"/)
+    expect(source).toContain('GROUP_PLATFORM_OPTIONS.filter(option => option.value !== "composite")')
   })
 
   it('exposes Grok as a channel platform for mapping and pricing', () => {
@@ -24,6 +30,6 @@ describe('Grok admin configuration flow', () => {
   it('allows live upstream model synchronization for registered platforms', () => {
     const source = readSource('src/components/account/ModelWhitelistSelector.vue')
 
-    expect(source).toContain("isKnownPlatform(platform.toLowerCase())")
+    expect(source).toContain('supportsUpstreamModelSync')
   })
 })

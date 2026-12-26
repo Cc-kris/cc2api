@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sort"
@@ -19,6 +20,11 @@ type AvailableGroupRef struct {
 	SubscriptionType string
 	RateMultiplier   float64
 	IsExclusive      bool
+	// 分时高峰倍率（V09-R07 / AC17）：可用渠道页展示时段与倍率，判定仍在服务端。
+	PeakRateEnabled    bool
+	PeakStart          string
+	PeakEnd            string
+	PeakRateMultiplier float64
 }
 
 // AvailableChannel 可用渠道视图：用于「可用渠道」页面展示渠道基础信息 +
@@ -65,6 +71,11 @@ func (s *ChannelService) ListAvailable(ctx context.Context) ([]AvailableChannel,
 			SubscriptionType: g.SubscriptionType,
 			RateMultiplier:   g.RateMultiplier,
 			IsExclusive:      g.IsExclusive,
+
+			PeakRateEnabled:    g.PeakRateEnabled,
+			PeakStart:          g.PeakStart,
+			PeakEnd:            g.PeakEnd,
+			PeakRateMultiplier: g.PeakRateMultiplier,
 		}
 	}
 
@@ -108,6 +119,7 @@ func (s *ChannelService) ListAvailable(ctx context.Context) ([]AvailableChannel,
 // 触发条件：
 //  1. Pricing == nil（渠道完全没声明该模型的定价条目）
 //  2. Pricing 非 nil 但所有价格字段为空（admin UI 建了条目但没填价格）
+//  3. token 区间配置了倍率：保留区间，只补齐派生所需的基价。
 //
 // 当 s.pricingService 为 nil（测试场景），跳过回落。
 func (s *ChannelService) fillGlobalPricingFallback(models []SupportedModel) {
@@ -115,15 +127,47 @@ func (s *ChannelService) fillGlobalPricingFallback(models []SupportedModel) {
 		return
 	}
 	for i := range models {
-		if !pricingNeedsFallback(models[i].Pricing) {
+		p := models[i].Pricing
+		withMultipliers := hasTokenIntervalMultiplier(p)
+		if !withMultipliers && !pricingNeedsFallback(p) {
 			continue
 		}
 		lp := s.pricingService.GetModelPricing(models[i].Name)
 		if lp == nil {
 			continue
 		}
-		models[i].Pricing = synthesizePricingFromLiteLLM(lp, models[i].Pricing)
+		if !withMultipliers {
+			models[i].Pricing = synthesizePricingFromLiteLLM(lp, p)
+			continue
+		}
+
+		// 仅有倍率的区间也不能被合成价替换。映射模型可能共享定价，按模型复制后再补齐。
+		view := p.Clone()
+		if view.BillingMode == "" {
+			view.BillingMode = BillingModeToken
+		}
+		view.InputPrice = cmp.Or(p.InputPrice, nonZeroPtr(lp.InputCostPerToken))
+		view.OutputPrice = cmp.Or(p.OutputPrice, nonZeroPtr(lp.OutputCostPerToken))
+		view.CacheWritePrice = cmp.Or(p.CacheWritePrice, nonZeroPtr(lp.CacheCreationInputTokenCost))
+		// 与 applyChannelCacheWritePrices 一致：渠道只设 5m 价时，该价也覆盖目录 1h 价。
+		view.CacheWrite1hPrice = cmp.Or(p.CacheWrite1hPrice, p.CacheWritePrice, nonZeroPtr(lp.CacheCreationInputTokenCostAbove1hr))
+		view.CacheReadPrice = cmp.Or(p.CacheReadPrice, nonZeroPtr(lp.CacheReadInputTokenCost))
+		view.ImageInputPrice = cmp.Or(p.ImageInputPrice, nonZeroPtr(lp.InputCostPerImageToken))
+		view.ImageOutputPrice = cmp.Or(p.ImageOutputPrice, nonZeroPtr(lp.OutputCostPerImageToken))
+		models[i].Pricing = &view
 	}
+}
+
+func hasTokenIntervalMultiplier(p *ChannelModelPricing) bool {
+	if p == nil || (p.BillingMode != "" && p.BillingMode != BillingModeToken) {
+		return false
+	}
+	for _, iv := range p.Intervals {
+		if iv.InputMultiplier != nil || iv.OutputMultiplier != nil || iv.CacheWriteMultiplier != nil || iv.CacheReadMultiplier != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // pricingNeedsFallback 判定一个 ChannelModelPricing 是否需要走全局回落。

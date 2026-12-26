@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -178,6 +179,18 @@ const (
 	channelCacheDBTimeout = 10 * time.Second
 )
 
+// ChannelCacheBus broadcasts committed channel-cache changes to other instances.
+// Subscriber callbacks must only invalidate local state; they must never publish.
+type ChannelCacheBus interface {
+	PublishChannelCacheUpdated(ctx context.Context) error
+	SubscribeChannelCacheUpdated(ctx context.Context, handler func()) error
+}
+
+// ChannelCacheInvalidator is the service boundary used by group updates.
+type ChannelCacheInvalidator interface {
+	InvalidateChannelCache(ctx context.Context)
+}
+
 // ChannelService 渠道管理服务
 type ChannelService struct {
 	repo                 ChannelRepository
@@ -185,9 +198,16 @@ type ChannelService struct {
 	authCacheInvalidator APIKeyAuthCacheInvalidator
 	pricingService       *PricingService // 用于「可用渠道」展示时回落到全局定价；可为 nil（测试场景）
 	settingService       *SettingService
+	channelCacheBus      ChannelCacheBus
 
-	cache   atomic.Value // *channelCache
-	cacheSF singleflight.Group
+	cacheSubscriberMu   sync.Mutex
+	cacheSubscriberStop context.CancelFunc
+	cacheSubscriberWG   sync.WaitGroup
+
+	cacheMu         sync.Mutex // serialize invalidation with snapshot installation, not reads or DB work
+	cacheGeneration uint64
+	cache           atomic.Value // *channelCache
+	cacheSF         singleflight.Group
 }
 
 func (s *ChannelService) SetSettingService(settingService *SettingService) {
@@ -248,16 +268,20 @@ func newEmptyChannelCache() *channelCache {
 }
 
 // expandPricingToCache 将渠道的模型定价展开到缓存（按分组+平台维度）。
-// 各平台严格独立：antigravity 分组只匹配 antigravity 定价，不会匹配 anthropic/gemini 的定价。
-// 查找时通过 lookupPricingAcrossPlatforms() 在本平台内查找。
+// Composite 分组会保留每个具体目标平台的定价；请求侧再按解析后的
+// TargetPlatform 选择，避免把同名模型的跨平台价格混在一起。
 func expandPricingToCache(cache *channelCache, ch *Channel, gid int64, platform string) {
 	for j := range ch.ModelPricing {
 		pricing := &ch.ModelPricing[j]
-		if !isPlatformPricingMatch(platform, pricing.Platform) {
-			continue // 跳过非本平台的定价
-		}
-		// 使用定价条目的原始平台作为缓存 key，防止跨平台同名模型冲突
 		pricingPlatform := pricing.Platform
+		if platform == PlatformComposite {
+			pricingPlatform = strings.ToLower(strings.TrimSpace(pricingPlatform))
+			if pricingPlatform == "" {
+				continue
+			}
+		} else if !isPlatformPricingMatch(platform, pricingPlatform) {
+			continue
+		}
 		gpKey := channelGroupPlatformKey{groupID: gid, platform: pricingPlatform}
 		for _, model := range pricing.Models {
 			if strings.HasSuffix(model, "*") {
@@ -299,27 +323,31 @@ func expandMappingToCache(cache *channelCache, ch *Channel, gid int64, platform 
 	}
 }
 
-// storeErrorCache 存入短 TTL 空缓存，防止 DB 错误后紧密重试。
-// 通过回退 loadedAt 使剩余 TTL = channelErrorTTL。
-func (s *ChannelService) storeErrorCache() {
-	errorCache := newEmptyChannelCache()
-	errorCache.loadedAt = time.Now().Add(-(channelCacheTTL - channelErrorTTL))
-	s.cache.Store(errorCache)
-}
-
-// buildCache 从数据库构建渠道缓存。
-// 使用独立 context 避免请求取消导致空值被长期缓存。
+// A forgotten singleflight may still finish after invalidation. Never let it
+// overwrite the next generation's snapshot (including the short error cache).
 func (s *ChannelService) buildCache(ctx context.Context) (*channelCache, error) {
+	s.cacheMu.Lock()
+	generation := s.cacheGeneration
+	s.cacheMu.Unlock()
+
 	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), channelCacheDBTimeout)
 	defer cancel()
-
 	channels, groupPlatforms, err := s.fetchChannelData(dbCtx)
+	var cache *channelCache
+	if err != nil {
+		cache = newEmptyChannelCache()
+		cache.loadedAt = time.Now().Add(-(channelCacheTTL - channelErrorTTL))
+	} else {
+		cache = populateChannelCache(channels, groupPlatforms)
+	}
+	s.cacheMu.Lock()
+	if generation == s.cacheGeneration {
+		s.cache.Store(cache)
+	}
+	s.cacheMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-
-	cache := populateChannelCache(channels, groupPlatforms)
-	s.cache.Store(cache)
 	return cache, nil
 }
 
@@ -328,7 +356,6 @@ func (s *ChannelService) fetchChannelData(ctx context.Context) ([]Channel, map[i
 	channels, err := s.repo.ListAll(ctx)
 	if err != nil {
 		slog.Warn("failed to build channel cache", "error", err)
-		s.storeErrorCache()
 		return nil, nil, fmt.Errorf("list all channels: %w", err)
 	}
 
@@ -342,7 +369,6 @@ func (s *ChannelService) fetchChannelData(ctx context.Context) ([]Channel, map[i
 		groupPlatforms, err = s.repo.GetGroupPlatforms(ctx, allGroupIDs)
 		if err != nil {
 			slog.Warn("failed to load group platforms for channel cache", "error", err)
-			s.storeErrorCache()
 			return nil, nil, fmt.Errorf("get group platforms: %w", err)
 		}
 	}
@@ -374,7 +400,73 @@ func populateChannelCache(channels []Channel, groupPlatforms map[int64]string) *
 	return cache
 }
 
-// invalidateCache 使缓存失效，让下次读取时自然重建
+// StartChannelCacheInvalidationSubscriber runs once per instance. A message
+// (including our own) can only evict local state, never trigger a publish.
+func (s *ChannelService) StartChannelCacheInvalidationSubscriber(ctx context.Context) {
+	if s.channelCacheBus == nil {
+		return
+	}
+	s.cacheSubscriberMu.Lock()
+	defer s.cacheSubscriberMu.Unlock()
+	if s.cacheSubscriberStop != nil {
+		return
+	}
+	ctx, s.cacheSubscriberStop = context.WithCancel(ctx)
+	s.cacheSubscriberWG.Go(func() {
+		backoff := time.Second
+		for ctx.Err() == nil {
+			_ = s.channelCacheBus.SubscribeChannelCacheUpdated(ctx, s.invalidateCache)
+			if ctx.Err() != nil {
+				return
+			}
+			// Transport errors can contain credentials. Never log the error or payload.
+			slog.Warn("channel cache subscription unavailable; retrying", "retry_in", backoff)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+				backoff = min(2*backoff, 30*time.Second)
+			}
+		}
+	})
+}
+
+func (s *ChannelService) StopChannelCacheInvalidationSubscriber() {
+	s.cacheSubscriberMu.Lock()
+	defer s.cacheSubscriberMu.Unlock()
+	if s.cacheSubscriberStop != nil {
+		s.cacheSubscriberStop()
+		s.cacheSubscriberWG.Wait()
+	}
+}
+
+// invalidateCache is deliberately local and lazy; the next read uses singleflight.
+func (s *ChannelService) invalidateCache() {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	s.cacheGeneration++
+	s.cache.Store((*channelCache)(nil))
+	s.cacheSF.Forget("channel_cache")
+}
+
+// InvalidateChannelCache is called only after a successful write.
+func (s *ChannelService) InvalidateChannelCache(ctx context.Context) {
+	s.invalidateAfterWrite(ctx, true)
+}
+
+// Channel CRUD also caches non-platform metadata locally. Only changes to
+// platform associations need to notify other instances.
+func (s *ChannelService) invalidateAfterWrite(ctx context.Context, platformChanged bool) {
+	s.invalidateCache()
+	if !platformChanged || s.channelCacheBus == nil {
+		return
+	}
+	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := s.channelCacheBus.PublishChannelCacheUpdated(publishCtx); err != nil {
+		slog.Warn("failed to publish channel cache invalidation; relying on TTL")
+	}
+}
 
 // isPlatformPricingMatch 判断定价条目的平台是否匹配分组平台。
 // 各平台（antigravity / anthropic / gemini / openai）严格独立，不跨平台匹配。
@@ -386,15 +478,6 @@ func isPlatformPricingMatch(groupPlatform, pricingPlatform string) bool {
 // 各平台严格独立，只返回自身。
 func matchingPlatforms(groupPlatform string) []string {
 	return []string{groupPlatform}
-}
-func (s *ChannelService) invalidateCache() {
-	s.cache.Store((*channelCache)(nil))
-	s.cacheSF.Forget("channel_cache")
-
-	// 主动重建缓存，确保 CRUD 后立即生效
-	if _, err := s.buildCache(context.Background()); err != nil {
-		slog.Warn("failed to rebuild channel cache after invalidation", "error", err)
-	}
 }
 
 // matchWildcard 在通配符定价中查找匹配项（最先匹配到优先）
@@ -498,10 +581,18 @@ func (s *ChannelService) lookupGroupChannel(ctx context.Context, groupID int64) 
 	if !ok || !ch.IsActive() {
 		return nil, nil
 	}
+	platform := cache.groupPlatform[groupID]
+	if platform == PlatformComposite {
+		if target := usagePricingPlatformFromContext(ctx); target != "" {
+			platform = target
+		} else if target, ok := ResolvedTargetPlatformFromContext(ctx); ok {
+			platform = target
+		}
+	}
 	return &channelLookup{
 		cache:    cache,
 		channel:  ch,
-		platform: cache.groupPlatform[groupID],
+		platform: platform,
 	}, nil
 }
 
@@ -701,6 +792,11 @@ func validatePricingEntries(pricing []ChannelModelPricing) error {
 	if err := validatePricingIntervals(pricing); err != nil {
 		return err
 	}
+	for _, p := range pricing {
+		if err := ValidateReasoningEffortMultipliers(p.ReasoningEffortMultipliers); err != nil {
+			return err
+		}
+	}
 	return validatePricingBillingMode(pricing)
 }
 
@@ -757,8 +853,9 @@ func checkPricesNotNegative(p ChannelModelPricing) error {
 func checkIntervalsHavePrices(p ChannelModelPricing) error {
 	for _, iv := range p.Intervals {
 		if iv.InputPrice == nil && iv.OutputPrice == nil &&
-			iv.CacheWritePrice == nil && iv.CacheWrite1hPrice == nil && iv.CacheReadPrice == nil &&
-			iv.PerRequestPrice == nil {
+			iv.InputMultiplier == nil && iv.OutputMultiplier == nil &&
+			iv.CacheWritePrice == nil && iv.CacheWrite1hPrice == nil && iv.CacheWriteMultiplier == nil &&
+			iv.CacheReadPrice == nil && iv.CacheReadMultiplier == nil && iv.PerRequestPrice == nil {
 			return infraerrors.BadRequest(
 				"INTERVAL_MISSING_PRICE",
 				fmt.Sprintf("interval [%d, %s] has no price fields set for model %v",
@@ -795,6 +892,10 @@ func (s *ChannelService) Create(ctx context.Context, input *CreateChannelInput) 
 		return nil, err
 	}
 
+	featuresConfig, err := mergeWebSearchEmulationDimensions(nil, input.FeaturesConfig)
+	if err != nil {
+		return nil, err
+	}
 	channel := &Channel{
 		Name:                       input.Name,
 		Description:                input.Description,
@@ -805,7 +906,7 @@ func (s *ChannelService) Create(ctx context.Context, input *CreateChannelInput) 
 		ModelPricing:               input.ModelPricing,
 		ModelMapping:               input.ModelMapping,
 		Features:                   input.Features,
-		FeaturesConfig:             input.FeaturesConfig,
+		FeaturesConfig:             featuresConfig,
 		ApplyPricingToAccountStats: input.ApplyPricingToAccountStats,
 		AccountStatsPricingRules:   input.AccountStatsPricingRules,
 	}
@@ -827,7 +928,7 @@ func (s *ChannelService) Create(ctx context.Context, input *CreateChannelInput) 
 		return nil, fmt.Errorf("create channel: %w", err)
 	}
 
-	s.invalidateCache()
+	s.invalidateAfterWrite(ctx, len(channel.GroupIDs) > 0)
 	created, err := s.repo.GetByID(ctx, channel.ID)
 	if err != nil {
 		return nil, err
@@ -857,6 +958,7 @@ func (s *ChannelService) Update(ctx context.Context, id int64, input *UpdateChan
 		return nil, fmt.Errorf("get channel: %w", err)
 	}
 
+	groupsChanged := input.GroupIDs != nil && !sameInt64Set(channel.GroupIDs, *input.GroupIDs)
 	if err := s.applyUpdateInput(ctx, channel, input); err != nil {
 		return nil, err
 	}
@@ -879,7 +981,7 @@ func (s *ChannelService) Update(ctx context.Context, id int64, input *UpdateChan
 		return nil, fmt.Errorf("update channel: %w", err)
 	}
 
-	s.invalidateCache()
+	s.invalidateAfterWrite(ctx, groupsChanged)
 	s.invalidateAuthCacheForGroups(ctx, oldGroupIDs, channel.GroupIDs)
 
 	updated, err := s.repo.GetByID(ctx, id)
@@ -890,8 +992,96 @@ func (s *ChannelService) Update(ctx context.Context, id int64, input *UpdateChan
 	return updated, nil
 }
 
+// Only locally registered platforms with Web Search support can be written.
+// Inherited dimensions are not revalidated, so older clients cannot erase them.
+var supportedChannelWebSearchPlatforms = map[string]struct{}{
+	PlatformAnthropic: {},
+	PlatformOpenAI:    {},
+}
+
+// cloneFeatureConfigValue copies the JSON-shaped mutable values used by
+// FeaturesConfig. Update must not retain references to either the persisted
+// channel map or the caller's input map.
+func cloneFeatureConfigValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		return cloneFeatureConfigMap(typed)
+	case []any:
+		cloned := make([]any, len(typed))
+		for i, item := range typed {
+			cloned[i] = cloneFeatureConfigValue(item)
+		}
+		return cloned
+	default:
+		return value
+	}
+}
+
+func cloneFeatureConfigMap(source map[string]any) map[string]any {
+	cloned := make(map[string]any, len(source))
+	for key, value := range source {
+		cloned[key] = cloneFeatureConfigValue(value)
+	}
+	return cloned
+}
+
+// mergeWebSearchEmulationDimensions replaces ordinary feature keys while merging
+// web_search_emulation by platform. A nil config value means the entire config
+// was explicitly cleared; a nil or empty web_search_emulation value clears that
+// key; and a nil platform value removes just that platform.
+func mergeWebSearchEmulationDimensions(existing, incoming map[string]any) (map[string]any, error) {
+	if incoming == nil {
+		return nil, nil
+	}
+	merged := cloneFeatureConfigMap(incoming)
+	incomingRaw, hasWebSearch := merged[featureKeyWebSearchEmulation]
+	if !hasWebSearch {
+		if existingWebSearch, ok := existing[featureKeyWebSearchEmulation]; ok {
+			merged[featureKeyWebSearchEmulation] = cloneFeatureConfigValue(existingWebSearch)
+		}
+		return merged, nil
+	}
+	delete(merged, featureKeyWebSearchEmulation)
+	platforms, ok := incomingRaw.(map[string]any)
+	if !ok && incomingRaw != nil {
+		return nil, infraerrors.BadRequest("INVALID_FEATURES_CONFIG", "web_search_emulation must be an object or null")
+	}
+	if len(platforms) == 0 {
+		return merged, nil
+	}
+
+	current, _ := existing[featureKeyWebSearchEmulation].(map[string]any)
+	mergedPlatforms := cloneFeatureConfigMap(current)
+	for platform, value := range platforms {
+		if _, supported := supportedChannelWebSearchPlatforms[platform]; !supported {
+			return nil, infraerrors.BadRequest("INVALID_FEATURES_CONFIG", fmt.Sprintf("unsupported web_search_emulation platform %q", platform))
+		}
+		if value == nil {
+			delete(mergedPlatforms, platform)
+			continue
+		}
+		if _, valid := value.(bool); !valid {
+			return nil, infraerrors.BadRequest("INVALID_FEATURES_CONFIG", fmt.Sprintf("web_search_emulation.%s must be a boolean or null", platform))
+		}
+		mergedPlatforms[platform] = value
+	}
+	if len(mergedPlatforms) > 0 {
+		merged[featureKeyWebSearchEmulation] = mergedPlatforms
+	}
+	return merged, nil
+}
+
 // applyUpdateInput 将更新请求的字段应用到渠道实体上。
 func (s *ChannelService) applyUpdateInput(ctx context.Context, channel *Channel, input *UpdateChannelInput) error {
+	nextFeaturesConfig := channel.FeaturesConfig
+	if input.FeaturesConfigPresent || input.FeaturesConfig != nil {
+		var err error
+		nextFeaturesConfig, err = mergeWebSearchEmulationDimensions(channel.FeaturesConfig, input.FeaturesConfig)
+		if err != nil {
+			return err
+		}
+	}
+
 	if input.Name != "" && input.Name != channel.Name {
 		exists, err := s.repo.ExistsByNameExcluding(ctx, input.Name, channel.ID)
 		if err != nil {
@@ -929,9 +1119,7 @@ func (s *ChannelService) applyUpdateInput(ctx context.Context, channel *Channel,
 	if input.BillingModelSource != "" {
 		channel.BillingModelSource = input.BillingModelSource
 	}
-	if input.FeaturesConfig != nil {
-		channel.FeaturesConfig = input.FeaturesConfig
-	}
+	channel.FeaturesConfig = nextFeaturesConfig
 	if input.ApplyPricingToAccountStats != nil {
 		channel.ApplyPricingToAccountStats = *input.ApplyPricingToAccountStats
 	}
@@ -1051,7 +1239,7 @@ func (s *ChannelService) Delete(ctx context.Context, id int64) error {
 		return fmt.Errorf("delete channel: %w", err)
 	}
 
-	s.invalidateCache()
+	s.invalidateAfterWrite(ctx, len(groupIDs) > 0)
 	s.invalidateAuthCacheForGroups(ctx, groupIDs)
 
 	return nil
@@ -1191,6 +1379,7 @@ type UpdateChannelInput struct {
 	RestrictModels             *bool
 	Features                   *string
 	FeaturesConfig             map[string]any
+	FeaturesConfigPresent      bool // Distinguishes explicit null (clear all) from an omitted nil map.
 	ApplyPricingToAccountStats *bool
 	AccountStatsPricingRules   *[]AccountStatsPricingRule
 }

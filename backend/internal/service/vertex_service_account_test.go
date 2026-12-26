@@ -106,21 +106,52 @@ func TestVertexServiceAccountProxyURL(t *testing.T) {
 }
 
 func TestVertexServiceAccountHTTPClientRecordsDependency(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-
 	client, err := newVertexServiceAccountHTTPClient("")
 	require.NoError(t, err)
+	wrapped, ok := client.Transport.(interface{ Unwrap() http.RoundTripper })
+	require.True(t, ok, "expected timing transport, got %T", client.Transport)
+	transport, ok := wrapped.Unwrap().(*http.Transport)
+	require.True(t, ok)
+	transport.Proxy = nil
+	t.Cleanup(transport.CloseIdleConnections)
+	serverResult := make(chan error, 1)
+	transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
+		if network != "tcp" || address != "vertex-timing.invalid:80" {
+			return nil, fmt.Errorf("unexpected dial: %s %s", network, address)
+		}
+		clientConn, serverConn := net.Pipe()
+		t.Cleanup(func() { _ = clientConn.Close() })
+		go func() {
+			defer func() { _ = serverConn.Close() }()
+			request, err := http.ReadRequest(bufio.NewReader(serverConn))
+			if err == nil {
+				err = request.Body.Close()
+			}
+			if err == nil {
+				response := &http.Response{
+					StatusCode: http.StatusNoContent, ProtoMajor: 1, ProtoMinor: 1,
+					Close: true, Header: make(http.Header), Body: http.NoBody,
+				}
+				err = response.Write(serverConn)
+			}
+			serverResult <- err
+		}()
+		return clientConn, nil
+	}
 	collector := servertiming.New(time.Now())
-	ctx := servertiming.WithCollector(context.Background(), collector)
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	ctx := servertiming.WithCollector(contextWithTestTimeout(t), collector)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://vertex-timing.invalid/", nil)
 	require.NoError(t, err)
 	response, err := client.Do(request)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	require.Contains(t, collector.HeaderValue(time.Now(), "bypass"), "dep_http;dur=")
+	select {
+	case err := <-serverResult:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("in-memory HTTP server did not finish")
+	}
 }
 
 func TestExchangeVertexServiceAccountTokenUsesProxy(t *testing.T) {
@@ -209,4 +240,60 @@ func contextWithTestTimeout(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+func TestIsVertexAPIKey(t *testing.T) {
+	apiKeyCreds := map[string]any{"auth_mode": "apikey", "api_key": "k"}
+	require.True(t, (&Account{Platform: PlatformGemini, Type: AccountTypeServiceAccount, Credentials: apiKeyCreds}).IsVertexAPIKey())
+	require.False(t, (&Account{Platform: PlatformGemini, Type: AccountTypeServiceAccount, Credentials: map[string]any{"service_account_json": "{}"}}).IsVertexAPIKey())
+	require.False(t, (&Account{Platform: PlatformAnthropic, Type: AccountTypeServiceAccount, Credentials: apiKeyCreds}).IsVertexAPIKey())
+	require.False(t, (&Account{Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: apiKeyCreds}).IsVertexAPIKey())
+}
+
+func TestBuildVertexGeminiAccountURL(t *testing.T) {
+	cases := []struct {
+		name        string
+		credentials map[string]any
+		want        string
+	}{
+		{
+			name:        "api key without project uses express global endpoint",
+			credentials: map[string]any{"auth_mode": "apikey", "api_key": "k", "location": "us-central1"},
+			want:        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse",
+		},
+		{
+			name:        "api key with project uses project endpoint",
+			credentials: map[string]any{"auth_mode": "apikey", "api_key": "k", "project_id": "my-project", "location": "us-central1"},
+			want:        "https://us-central1-aiplatform.googleapis.com/v1/projects/my-project/locations/us-central1/publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse",
+		},
+		{
+			name:        "service account uses project endpoint",
+			credentials: map[string]any{"project_id": "sa-project", "location": "global"},
+			want:        "https://aiplatform.googleapis.com/v1/projects/sa-project/locations/global/publishers/google/models/gemini-3-flash-preview:streamGenerateContent?alt=sse",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{Platform: PlatformGemini, Type: AccountTypeServiceAccount, Credentials: tc.credentials}
+			got, err := buildVertexGeminiAccountURL(account, "gemini-3-flash-preview", "streamGenerateContent", true)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	account := &Account{Platform: PlatformGemini, Type: AccountTypeServiceAccount, Credentials: map[string]any{"auth_mode": "apikey", "api_key": "k"}}
+	_, err := buildVertexGeminiAccountURL(account, "gemini-3-flash-preview", "rawPredict", false)
+	require.ErrorContains(t, err, "unsupported vertex gemini action")
+}
+
+func TestSetVertexGeminiAuthUsesAPIKeyHeader(t *testing.T) {
+	account := &Account{Platform: PlatformGemini, Type: AccountTypeServiceAccount, Credentials: map[string]any{"auth_mode": "apikey", "api_key": " vertex-key "}}
+	req := httptest.NewRequest(http.MethodPost, "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:generateContent", nil)
+
+	require.NoError(t, setVertexGeminiAuth(context.Background(), req, account, nil))
+	require.Equal(t, "vertex-key", req.Header.Get("x-goog-api-key"))
+	require.Empty(t, req.Header.Get("Authorization"))
+
+	account.Credentials["api_key"] = ""
+	require.ErrorContains(t, setVertexGeminiAuth(context.Background(), req, account, nil), "vertex api_key not configured")
 }

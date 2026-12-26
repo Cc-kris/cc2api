@@ -99,7 +99,7 @@ func TestOpenAIEmbeddingsUnpricedModelIsPricingUnavailable(t *testing.T) {
 	}
 	apiKey := &APIKey{Group: &Group{}}
 
-	_, err := svc.calculateOpenAIRecordUsageTokenCost(context.Background(), apiKey, "nowledge-embedding-unpriced", 1, UsageTokens{InputTokens: 13}, "", false)
+	_, err := svc.calculateOpenAIRecordUsageTokenCost(context.Background(), apiKey, "nowledge-embedding-unpriced", 1, UsageTokens{InputTokens: 13}, "", false, "")
 	require.Error(t, err)
 	require.True(t, isUsagePricingUnavailableError(err), err.Error())
 }

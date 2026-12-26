@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -130,6 +131,7 @@ var auditSensitiveReads = map[string]string{
 
 // auditActionOverrides 变更类请求的动作名精确映射（未命中时自动推导）。
 var auditActionOverrides = map[string]string{
+	adminaccess.ModelPreviewRoute:                             "admin.accounts.models.preview",
 	"POST /api/v1/auth/login":                                 service.AuditActionLogin,
 	"POST /api/v1/auth/login/2fa":                             service.AuditActionLogin2FA,
 	"POST /api/v1/auth/passkey/login/finish":                  service.AuditActionLogin,
@@ -138,6 +140,7 @@ var auditActionOverrides = map[string]string{
 	"POST /api/v1/user/totp/step-up":                          service.AuditActionStepUpVerify,
 	"POST /api/v1/admin/audit-logs/clear":                     service.AuditActionAuditLogClear,
 	"POST /api/v1/admin/accounts/data":                        "admin.accounts.import",
+	"POST /api/v1/admin/accounts/batch-delete":                "admin.accounts.batch_delete",
 	"POST /api/v1/admin/backups":                              "admin.backups.create",
 	"POST /api/v1/admin/backups/:id/restore":                  "admin.backups.restore",
 	"DELETE /api/v1/admin/backups/:id":                        "admin.backups.delete",
@@ -155,12 +158,18 @@ var auditActionOverrides = map[string]string{
 	"POST /api/v1/admin/prompt-audit/events/batch-delete":     "admin.prompt_audit.events.batch_delete",
 	"POST /api/v1/admin/prompt-audit/events/delete-preview":   "admin.prompt_audit.events.delete_preview",
 	"POST /api/v1/admin/prompt-audit/events/delete-by-filter": "admin.prompt_audit.events.filter_delete",
+	// V09-AC223: without an override these two derive a misleading action
+	// (admin.accounts.proxy.create / admin.proxies.restore_accounts.create);
+	// name them for the binding reset they actually perform.
+	"POST /api/v1/admin/accounts/:id/proxy/restore":   "admin.accounts.proxy.restore",
+	"POST /api/v1/admin/proxies/:id/restore-accounts": "admin.proxies.accounts.restore",
 }
 
 // auditBodyOmittedRoutes 请求体几乎整体由凭证构成的路由（如整块粘贴 auth JSON 的导入接口、
 // 含 PAT/SSO/OAuth/S3/搜索 API Key 的配置与测试接口）。
 // 这类 body 的凭证内嵌在普通字符串值里，键级脱敏无法覆盖，整体不入库。
 var auditBodyOmittedRoutes = map[string]struct{}{
+	adminaccess.ModelPreviewRoute: {},
 	// V08 Passkey 凭证载荷
 	"POST /api/v1/auth/passkey/login/finish":     {},
 	"POST /api/v1/user/passkeys/register/finish": {},

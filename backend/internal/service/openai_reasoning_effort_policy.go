@@ -83,10 +83,10 @@ func NormalizeMaxReasoningEffort(raw string) string {
 }
 
 // reasoningEffortValuesForPlatform returns the effort values accepted for a
-// group platform. Only OpenAI groups expose the policy; the composite platform
-// branch is intentionally omitted in this fork.
+// group platform. Composite groups use the same OpenAI policy fields; their
+// policy is bound only after routing resolves an OpenAI target.
 func reasoningEffortValuesForPlatform(platform string) []string {
-	if platform != PlatformOpenAI {
+	if platform != PlatformOpenAI && platform != PlatformComposite {
 		return nil
 	}
 	return openAIReasoningEffortValues
@@ -412,7 +412,7 @@ func sanitizeGroupReasoningEffortPolicy(group *Group) {
 	if mappingsErr != nil {
 		mappings = []ReasoningEffortMapping{}
 	}
-	if overLimitErr != nil || (group.Platform != PlatformOpenAI) {
+	if overLimitErr != nil || (group.Platform != PlatformOpenAI && group.Platform != PlatformComposite) {
 		overLimit = ReasoningEffortOverLimitDowngrade
 	}
 	group.MaxReasoningEffort = maxEffort

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -26,13 +27,18 @@ const (
 	cnQuotaFetchTimeout     = 45 * time.Second
 )
 
+var errCNQuotaCredential = errors.New("quota credential invalid or rejected")
+var errCNQuotaReload = errors.New("quota account reload failed")
+
 var quotaErrorURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 
 // CNProviderQuotaSnapshot is the provider-neutral quota/balance contract.
 // Unknown/failed snapshots never imply zero remaining balance.
 type CNProviderQuotaSnapshot struct {
 	Source             string                               `json:"source,omitempty"`
-	State              string                               `json:"state"` // fresh, stale, failed, unknown
+	State              string                               `json:"state"` // fresh, stale, failed, error, degraded, unknown
+	Available          *bool                                `json:"available,omitempty"`
+	Balances           []CNProviderBalanceEntry             `json:"balances,omitempty"`
 	Remaining          *float64                             `json:"remaining,omitempty"`
 	Limit              *float64                             `json:"limit,omitempty"`
 	Unit               string                               `json:"unit,omitempty"`
@@ -43,13 +49,56 @@ type CNProviderQuotaSnapshot struct {
 	NegativeCacheUntil *time.Time                           `json:"negative_cache_until,omitempty"`
 	Error              string                               `json:"error,omitempty"`
 	RateLimits         map[string]CNProviderRateLimitWindow `json:"rate_limits,omitempty"`
+	Tiers              []CNQuotaTier                        `json:"tiers,omitempty"`
+	// balanceInvalid marks a response whose balance field was present but not
+	// numeric. The stored balance is kept instead of being replaced by nil.
+	balanceInvalid bool
+}
+
+// CNProviderQuotaDisplay is the account UI projection of a quota snapshot.
+// It omits probe URLs, upstream errors, cache metadata and raw rate-limit headers.
+type CNProviderQuotaDisplay struct {
+	State     string        `json:"state"`
+	Remaining *float64      `json:"remaining"`
+	Limit     *float64      `json:"limit"`
+	Unit      *string       `json:"unit"`
+	ResetAt   *time.Time    `json:"reset_at"`
+	Tiers     []CNQuotaTier `json:"tiers,omitempty"`
+}
+
+func (s *CNProviderQuotaSnapshot) display(now time.Time) *CNProviderQuotaDisplay {
+	if s == nil {
+		return nil
+	}
+	copy := *s
+	copy.normalize(now)
+	out := &CNProviderQuotaDisplay{State: copy.State}
+	if copy.State == "fresh" || copy.State == "stale" {
+		out.Remaining, out.Limit, out.ResetAt, out.Tiers = copy.Remaining, copy.Limit, copy.ResetAt, copy.Tiers
+		if copy.Unit != "" {
+			out.Unit = &copy.Unit
+		}
+	}
+	return out
+}
+
+// CNProviderQuotaDisplay returns cached quota without refreshing the provider.
+func (a *Account) CNProviderQuotaDisplay() *CNProviderQuotaDisplay {
+	if a == nil || !isDomesticOpenAICompatiblePlatform(a.Platform) || IsOllamaCloudUsageAccount(a) {
+		return nil
+	}
+	raw := a.Extra[CNQuotaSnapshotExtraKey]
+	if raw == nil {
+		return nil
+	}
+	return decodeCNQuotaSnapshot(raw).display(time.Now())
 }
 
 func (s *CNProviderQuotaSnapshot) normalize(now time.Time) {
 	if s == nil {
 		return
 	}
-	if s.State == "fresh" && s.ExpiresAt != nil && now.After(*s.ExpiresAt) {
+	if s.State == "fresh" && s.ExpiresAt != nil && !now.Before(*s.ExpiresAt) {
 		s.State = "stale"
 	}
 	if s.State == "" {
@@ -73,64 +122,157 @@ type CNProviderQuotaService struct {
 	fetcher     CNProviderQuotaFetcher
 	mu          sync.Mutex
 	cache       map[int64]cnQuotaCacheEntry
-	inflight    map[int64]chan struct{}
+	inflight    map[int64]*cnQuotaFlight
 }
 
 func NewCNProviderQuotaService(accountRepo AccountRepository, fetcher CNProviderQuotaFetcher) *CNProviderQuotaService {
-	return &CNProviderQuotaService{accountRepo: accountRepo, fetcher: fetcher, cache: make(map[int64]cnQuotaCacheEntry), inflight: make(map[int64]chan struct{})}
+	return &CNProviderQuotaService{accountRepo: accountRepo, fetcher: fetcher, cache: make(map[int64]cnQuotaCacheEntry), inflight: make(map[int64]*cnQuotaFlight)}
 }
 
-func (s *CNProviderQuotaService) GetSnapshot(ctx context.Context, account *Account, force bool) (*CNProviderQuotaSnapshot, error) {
-	if account == nil || !isDomesticOpenAICompatiblePlatform(account.Platform) {
-		return &CNProviderQuotaSnapshot{State: "unknown"}, nil
+type cnQuotaFlight struct {
+	done      chan struct{}
+	scheduler bool
+	persist   bool // guarded by mu until the fetch finishes
+	snapshot  *CNProviderQuotaSnapshot
+	err       error
+}
+
+type cnQuotaLookup struct {
+	force   bool
+	monitor bool
+	reload  AccountRepository // scheduler only; never send a list/scheduler snapshot's credentials
+}
+
+// QueryUsageForAccount probes a validated Coding account without loading it again.
+func (s *CNProviderQuotaService) QueryUsageForAccount(ctx context.Context, account *Account) (*CNProviderQuotaSnapshot, error) {
+	if s == nil {
+		return nil, errors.New("quota resolver unavailable")
 	}
-	now := time.Now()
-	s.mu.Lock()
-	// Hydrate the in-memory cache from the durable account snapshot after a
-	// process restart; only then decide whether a network refresh is needed.
-	if !force {
-		if raw, ok := account.Extra[CNQuotaSnapshotExtraKey]; ok {
-			if hydrated := decodeCNQuotaSnapshot(raw); hydrated != nil {
-				hydrated.normalize(now)
-				if hydrated.State == "fresh" && hydrated.ExpiresAt != nil && now.Before(*hydrated.ExpiresAt) {
-					s.cache[account.ID] = cnQuotaCacheEntry{snapshot: hydrated, at: hydrated.FetchedAt}
-				}
+	if account == nil || account.ID <= 0 || account.GetCodingPlanProvider() == "" {
+		return nil, ErrChannelMonitorAccountNotSupportable
+	}
+	return s.monitorSnapshot(ctx, account)
+}
+
+func cnMonitorErrorState(err error) string {
+	if errors.Is(err, errCNQuotaCredential) {
+		return "failed"
+	}
+	return "error"
+}
+
+func (s *CNProviderQuotaService) monitorSnapshot(ctx context.Context, account *Account) (*CNProviderQuotaSnapshot, error) {
+	snap, err := s.getSnapshot(ctx, account, cnQuotaLookup{monitor: true})
+	// Project onto the caller's copy, leaving the ordinary negative cache intact.
+	if snap != nil && err != nil {
+		snap.State = cnMonitorErrorState(err)
+	}
+	return snap, err
+}
+
+// GetSnapshot returns a read-only snapshot. Ordinary reads and monitor reads
+// share the account-ID flight, including forced refreshes while in progress.
+func (s *CNProviderQuotaService) GetSnapshot(ctx context.Context, account *Account, force bool) (*CNProviderQuotaSnapshot, error) {
+	return s.getSnapshot(ctx, account, cnQuotaLookup{force: force})
+}
+
+func (s *CNProviderQuotaService) cachedSnapshot(account *Account, now time.Time, monitor bool) (*CNProviderQuotaSnapshot, error) {
+	if entry, ok := s.cache[account.ID]; ok {
+		ttl := cnQuotaSnapshotTTL
+		if entry.err != nil {
+			ttl = cnQuotaNegativeTTL
+		}
+		if now.Sub(entry.at) < ttl {
+			// Expiration can precede the local TTL. Only normalize a private copy.
+			snap := cloneCNQuotaSnapshot(entry.snapshot)
+			snap.normalize(now)
+			return snap, entry.err
+		}
+		delete(s.cache, account.ID)
+	}
+	if raw := account.Extra[CNQuotaSnapshotExtraKey]; raw != nil {
+		snap := decodeCNQuotaSnapshot(raw)
+		if snap != nil && snap.State == "fresh" && snap.ExpiresAt != nil && now.Before(*snap.ExpiresAt) && now.Sub(snap.FetchedAt) < cnQuotaSnapshotTTL {
+			if !monitor {
+				s.cache[account.ID] = cnQuotaCacheEntry{snapshot: cloneCNQuotaSnapshot(snap), at: snap.FetchedAt}
 			}
+			return snap, nil
 		}
 	}
-	if !force {
-		if entry, ok := s.cache[account.ID]; ok {
-			ttl := cnQuotaSnapshotTTL
-			if entry.err != nil {
-				ttl = cnQuotaNegativeTTL
-			}
-			if now.Sub(entry.at) >= ttl {
-				delete(s.cache, account.ID)
-			} else {
-				snap := cloneCNQuotaSnapshot(entry.snapshot)
-				err := entry.err
+	return nil, nil
+}
+
+func (s *CNProviderQuotaService) getSnapshot(ctx context.Context, account *Account, lookup cnQuotaLookup) (*CNProviderQuotaSnapshot, error) {
+	if account == nil || !account.IsCNProvider() || (IsOllamaCloudUsageAccount(account) && OllamaCloudUsageKeyGroup(account) != "") {
+		return &CNProviderQuotaSnapshot{State: "unknown"}, nil
+	}
+	id := account.ID
+	for {
+		s.mu.Lock()
+		if !lookup.force {
+			if snap, err := s.cachedSnapshot(account, time.Now(), lookup.monitor); snap != nil {
 				s.mu.Unlock()
-				if snap != nil {
-					snap.normalize(now)
-				}
 				return snap, err
 			}
 		}
-	}
-	if ch, ok := s.inflight[account.ID]; ok {
-		s.mu.Unlock()
-		select {
-		case <-ch:
-			return s.GetSnapshot(ctx, account, false)
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		if f := s.inflight[id]; f != nil {
+			// A scheduler refresh must never adopt a probe using caller-supplied
+			// credentials. Serialize behind that flight and reload by ID instead.
+			retry := lookup.reload != nil && !f.scheduler
+			if !lookup.monitor && !retry {
+				f.persist = true
+			}
+			s.mu.Unlock()
+			select {
+			case <-f.done:
+				if retry {
+					lookup.force = true
+					continue
+				}
+				return cloneCNQuotaSnapshot(f.snapshot), f.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-	}
-	ch := make(chan struct{})
-	s.inflight[account.ID] = ch
-	s.mu.Unlock()
+		f := &cnQuotaFlight{done: make(chan struct{}), scheduler: lookup.reload != nil, persist: !lookup.monitor}
+		s.inflight[id] = f
+		s.mu.Unlock()
 
+		f.snapshot, f.err = s.fetchSnapshot(ctx, account, lookup)
+		s.mu.Lock()
+		// A regular caller joining a monitor flight still gets ordinary cache
+		// and persistence semantics. A monitor alone never writes either one.
+		if f.persist && f.snapshot != nil {
+			s.mu.Unlock()
+			if s.accountRepo != nil {
+				if err := s.accountRepo.UpdateExtra(ctx, id, map[string]any{CNQuotaSnapshotExtraKey: f.snapshot}); err != nil {
+					f.err = fmt.Errorf("persist quota snapshot: %w", err)
+					f.snapshot = cloneCNQuotaSnapshot(f.snapshot)
+					f.snapshot.State = "degraded"
+					f.snapshot.Error = sanitizeQuotaError(f.err)
+				}
+			}
+			s.mu.Lock()
+			s.cache[id] = cnQuotaCacheEntry{snapshot: f.snapshot, err: f.err, at: f.snapshot.FetchedAt}
+		}
+		delete(s.inflight, id)
+		close(f.done)
+		s.mu.Unlock()
+		return cloneCNQuotaSnapshot(f.snapshot), f.err
+	}
+}
+
+func (s *CNProviderQuotaService) fetchSnapshot(ctx context.Context, account *Account, lookup cnQuotaLookup) (*CNProviderQuotaSnapshot, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, cnQuotaFetchTimeout)
+	defer cancel()
+	if lookup.reload != nil {
+		latest, err := lookup.reload.GetByID(fetchCtx, account.ID)
+		if err != nil || latest == nil || latest.ID != account.ID || latest.Platform != account.Platform || latest.Type != AccountTypeAPIKey || IsOllamaCloudUsageAccount(latest) {
+			return nil, errCNQuotaReload
+		}
+		account = latest
+	}
+	now := time.Now()
 	var snap *CNProviderQuotaSnapshot
 	var err error
 	if s.fetcher == nil {
@@ -138,7 +280,18 @@ func (s *CNProviderQuotaService) GetSnapshot(ctx context.Context, account *Accou
 	} else {
 		snap, err = s.fetcher.FetchQuota(fetchCtx, account)
 	}
-	cancel()
+	if err == nil && snap != nil && snap.balanceInvalid && snap.Remaining == nil {
+		// An unparseable balance is ignored: keep the balance already stored for
+		// this account rather than overwriting it with an empty value.
+		if prev := decodeCNQuotaSnapshot(account.Extra[CNQuotaSnapshotExtraKey]); prev != nil && prev.Remaining != nil {
+			remaining := *prev.Remaining
+			snap.Remaining = &remaining
+			snap.Balances, snap.Unit = prev.Balances, prev.Unit
+			if snap.Available == nil {
+				snap.Available = prev.Available
+			}
+		}
+	}
 	if err != nil {
 		until := now.Add(cnQuotaNegativeTTL)
 		snap = &CNProviderQuotaSnapshot{Source: quotaSource(account), State: "failed", FetchedAt: now, NegativeCacheUntil: &until, Error: sanitizeQuotaError(err)}
@@ -154,25 +307,6 @@ func (s *CNProviderQuotaService) GetSnapshot(ctx context.Context, account *Accou
 		expires := now.Add(cnQuotaSnapshotTTL)
 		snap.ExpiresAt = &expires
 	}
-	var persistErr error
-	if s.accountRepo != nil {
-		if persistErr = s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{CNQuotaSnapshotExtraKey: snap}); persistErr != nil {
-			// The in-memory result remains usable for this request, but callers must
-			// see the degraded durability state and retry/alert rather than assuming
-			// restart persistence succeeded.
-			persistErr = fmt.Errorf("persist quota snapshot: %w", persistErr)
-			snap.State = "degraded"
-			snap.Error = sanitizeQuotaError(persistErr)
-		}
-	}
-	if persistErr != nil {
-		err = persistErr
-	}
-	s.mu.Lock()
-	s.cache[account.ID] = cnQuotaCacheEntry{snapshot: cloneCNQuotaSnapshot(snap), err: err, at: now}
-	close(ch)
-	delete(s.inflight, account.ID)
-	s.mu.Unlock()
 	return snap, err
 }
 
@@ -236,8 +370,22 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 		return nil, errors.New("quota fetcher unavailable")
 	}
 	quotaURL := firstNonEmptyQuota(account.GetCredential("quota_url"), account.GetCredential("balance_url"))
-	if quotaURL == "" {
-		return nil, errors.New("quota_url is not configured")
+	provider := account.GetCodingPlanProvider()
+	builtin := quotaURL == ""
+	zhipuOrg := ""
+	if builtin {
+		switch provider {
+		case PlatformKimi:
+			quotaURL = kimiQuotaURL(account.codingPlanBaseURL())
+		case PlatformZhipu:
+			quotaURL = zhipuQuotaURL(account.codingPlanBaseURL())
+			zhipuOrg = strings.TrimSpace(account.GetCredential("zhipu_organization"))
+			if zhipuOrg != "" {
+				quotaURL += "?type=2"
+			}
+		default:
+			return nil, errors.New("quota_url is not configured and no official coding endpoint is available")
+		}
 	}
 	url, err := cnValidateProbeURL(f.cfg, quotaURL)
 	if err != nil {
@@ -250,7 +398,21 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 	}
 	req.Header.Set("Accept", "application/json")
 	if key := account.GetOpenAIApiKey(); key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+		if builtin && provider == PlatformZhipu {
+			req.Header.Set("Authorization", key)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+	}
+	if builtin && provider == PlatformZhipu {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept-Language", "en-US,en")
+		if zhipuOrg != "" {
+			req.Header.Set("bigmodel-organization", zhipuOrg)
+			if project := strings.TrimSpace(account.GetCredential("zhipu_project")); project != "" {
+				req.Header.Set("bigmodel-project", project)
+			}
+		}
 	}
 	profile := (*tlsfingerprint.Profile)(nil)
 	if f.tlsProfiles != nil {
@@ -265,12 +427,15 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("%w (HTTP %d)", errCNQuotaCredential, resp.StatusCode)
+		}
+		return nil, fmt.Errorf("quota endpoint returned %d", resp.StatusCode)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("quota endpoint returned %d", resp.StatusCode)
 	}
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
@@ -278,11 +443,32 @@ func (f *HTTPCNProviderQuotaFetcher) FetchQuota(ctx context.Context, account *Ac
 	}
 	now := time.Now()
 	snap := &CNProviderQuotaSnapshot{Source: sanitizeQuotaSource(url), State: "fresh", Unit: "requests", FetchedAt: now}
-	snap.Remaining = numberPointer(raw, "remaining", "remaining_balance", "balance", "credits")
+	balanceKeys := []string{"remaining", "remaining_balance", "balance", "credits"}
+	snap.Remaining = numberPointer(raw, balanceKeys...)
+	snap.balanceInvalid = snap.Remaining == nil && hasNonNumericField(raw, balanceKeys...)
+	if success, ok := raw["success"].(bool); ok && !success {
+		if provider == PlatformZhipu {
+			return nil, errors.New("zhipu quota response reported failure")
+		}
+		return nil, errors.New("quota response reported failure")
+	}
+	if code := numberPointer(raw, "code"); code != nil && *code != 0 && *code != 200 {
+		return nil, errors.New("quota response reported failure")
+	}
+	if account.GetAccountMode() == AccountModePayG {
+		if err := snap.parseBalances(raw); err != nil {
+			return nil, err
+		}
+	}
 	snap.Limit = numberPointer(raw, "limit", "quota", "total")
 	snap.ResetAt = timePointer(raw, "reset_at", "resetAt", "resets_at")
 	snap.RateLimits = ParseCNProviderRateLimitHeaders(resp.Header)
-	if snap.Remaining == nil && snap.Limit == nil && snap.ResetAt == nil {
+	// Explicit URLs retain the existing generic JSON contract; official Coding
+	// responses can also be returned by an operator-configured quota endpoint.
+	if provider != "" {
+		snap.Tiers = parseCNCodingTiers(provider, body)
+	}
+	if snap.Remaining == nil && snap.Limit == nil && snap.ResetAt == nil && len(snap.Tiers) == 0 && !snap.balanceInvalid && (snap.Available == nil || *snap.Available) {
 		return nil, errors.New("quota response has no recognized fields")
 	}
 	if snap.ResetAt != nil {
@@ -311,6 +497,19 @@ func sanitizeQuotaSource(raw string) string {
 	return parsed.Scheme + "://" + parsed.Host + strings.TrimRight(parsed.EscapedPath(), "/")
 }
 
+// hasNonNumericField reports whether any listed key holds a non-null value that
+// numberPointer cannot read as a number.
+func hasNonNumericField(raw map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		v, ok := raw[key]
+		if !ok || v == nil {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func numberPointer(raw map[string]any, keys ...string) *float64 {
 	for _, key := range keys {
 		v, ok := raw[key]
@@ -321,11 +520,13 @@ func numberPointer(raw map[string]any, keys ...string) *float64 {
 		case float64:
 			return &n
 		case json.Number:
-			x, _ := n.Float64()
-			return &x
+			x, err := n.Float64()
+			if err == nil && !math.IsNaN(x) && !math.IsInf(x, 0) {
+				return &x
+			}
 		case string:
 			x, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
-			if err == nil {
+			if err == nil && !math.IsNaN(x) && !math.IsInf(x, 0) {
 				return &x
 			}
 		}

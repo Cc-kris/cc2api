@@ -91,6 +91,39 @@ describe('API Client', () => {
       expect(config.params).toHaveProperty('timezone')
     })
 
+    it.each([
+      ['/api/v1', '/admin/groups/usage-summary', true],
+      ['https://api.example.test/api/v1', '/admin/groups/usage-summary?group_id=42', true],
+      ['/api/v1', '/admin/groups/usage-summary-extra', false],
+      ['/other/api/v1', '/admin/groups/usage-summary', false],
+      ['/api/v1', 'https://other.example.test/api/v1/admin/groups/usage-summary', false],
+    ])('只豁免实际 usage-summary GET：%s %s', async (baseURL, url, exempt) => {
+      vi.stubEnv('VITE_API_BASE_URL', baseURL)
+      vi.resetModules()
+      const { apiClient: client } = await import('@/api/client')
+      const adapter = vi.fn().mockResolvedValue({
+        status: 200,
+        data: { code: 0, data: {} },
+        headers: {},
+        config: {},
+        statusText: 'OK',
+      })
+      client.defaults.adapter = adapter
+
+      await client.get(url, { params: { group_id: 42 } })
+
+      expect(adapter.mock.calls[0][0].params.group_id).toBe(42)
+      if (exempt) {
+        expect(adapter.mock.calls[0][0].params).not.toHaveProperty('timezone')
+        await client.get(url, { params: { timezone: 'Asia/Tokyo' } })
+        expect(adapter.mock.calls[1][0].params).toEqual({ timezone: 'Asia/Tokyo' })
+        await client.get(url)
+        expect(adapter.mock.calls[2][0].params).toBeUndefined()
+      } else {
+        expect(adapter.mock.calls[0][0].params).toHaveProperty('timezone')
+      }
+    })
+
     it('POST 请求不附加 timezone 参数', async () => {
       const adapter = vi.fn().mockResolvedValue({
         status: 200,

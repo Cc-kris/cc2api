@@ -16,12 +16,21 @@ export interface UserAvailableGroup {
   rate_multiplier: number
   /** true = 专属分组（小范围授权）；false = 公开分组。 */
   is_exclusive: boolean
+  /** 分时高峰倍率（V09-R07 / AC17）：仅供展示，判定以服务端为准。 */
+  peak_rate_enabled?: boolean
+  peak_start?: string
+  peak_end?: string
+  peak_rate_multiplier?: number
 }
 
 export interface UserPricingInterval {
   min_tokens: number
   max_tokens: number | null
   tier_label?: string
+  input_multiplier?: number | null
+  output_multiplier?: number | null
+  cache_write_multiplier?: number | null
+  cache_read_multiplier?: number | null
   input_price: number | null
   output_price: number | null
   cache_write_price: number | null
@@ -41,6 +50,9 @@ export interface UserSupportedModelPricing {
   image_output_price: number | null
   per_request_price: number | null
   intervals: UserPricingInterval[]
+  time_pricing?: import('./admin/channels').TimePricingConfig | null
+  fast_multiplier?: number | null
+  flex_multiplier?: number | null
 }
 
 export interface UserSupportedModel {

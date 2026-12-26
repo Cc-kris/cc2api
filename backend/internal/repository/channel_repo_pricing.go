@@ -16,7 +16,7 @@ import (
 
 func (r *channelRepository) ListModelPricing(ctx context.Context, channelID int64) ([]service.ChannelModelPricing, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT id, channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_write_1h_price, cache_read_price, image_input_price, image_output_price, per_request_price, time_pricing, fast_multiplier, flex_multiplier, created_at, updated_at
+		`SELECT id, channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_write_1h_price, cache_read_price, image_input_price, image_output_price, per_request_price, time_pricing, fast_multiplier, flex_multiplier, reasoning_effort_multipliers, created_at, updated_at
 		 FROM channel_model_pricing WHERE channel_id = $1 ORDER BY id`, channelID,
 	)
 	if err != nil {
@@ -62,13 +62,17 @@ func (r *channelRepository) UpdateModelPricing(ctx context.Context, pricing *ser
 			return fmt.Errorf("marshal time pricing: %w", err)
 		}
 	}
+	reasoningJSON, err := marshalReasoningEffortMultipliers(pricing.ReasoningEffortMultipliers)
+	if err != nil {
+		return err
+	}
 	return r.runInTx(ctx, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx,
 			`UPDATE channel_model_pricing
-			 SET models = $1, billing_mode = $2, input_price = $3, output_price = $4, cache_write_price = $5, cache_read_price = $6, image_output_price = $7, per_request_price = $8, platform = $9, time_pricing = $10, fast_multiplier = $11, flex_multiplier = $12, cache_write_1h_price = $13, image_input_price = $14, updated_at = NOW()
-			 WHERE id = $15`,
+			 SET models = $1, billing_mode = $2, input_price = $3, output_price = $4, cache_write_price = $5, cache_read_price = $6, image_output_price = $7, per_request_price = $8, platform = $9, time_pricing = $10, fast_multiplier = $11, flex_multiplier = $12, cache_write_1h_price = $13, image_input_price = $14, reasoning_effort_multipliers = $15, updated_at = NOW()
+			 WHERE id = $16`,
 			modelsJSON, billingMode, pricing.InputPrice, pricing.OutputPrice, pricing.CacheWritePrice, pricing.CacheReadPrice,
-			pricing.ImageOutputPrice, pricing.PerRequestPrice, pricing.Platform, timePricing, pricing.FastMultiplier, pricing.FlexMultiplier, pricing.CacheWrite1hPrice, pricing.ImageInputPrice, pricing.ID,
+			pricing.ImageOutputPrice, pricing.PerRequestPrice, pricing.Platform, timePricing, pricing.FastMultiplier, pricing.FlexMultiplier, pricing.CacheWrite1hPrice, pricing.ImageInputPrice, reasoningJSON, pricing.ID,
 		)
 		if err != nil {
 			return fmt.Errorf("update model pricing: %w", err)
@@ -109,7 +113,7 @@ func (r *channelRepository) ReplaceModelPricing(ctx context.Context, channelID i
 // batchLoadModelPricing 批量加载多个渠道的模型定价（含区间）
 func (r *channelRepository) batchLoadModelPricing(ctx context.Context, channelIDs []int64) (map[int64][]service.ChannelModelPricing, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT id, channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_write_1h_price, cache_read_price, image_input_price, image_output_price, per_request_price, time_pricing, fast_multiplier, flex_multiplier, created_at, updated_at
+		`SELECT id, channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_write_1h_price, cache_read_price, image_input_price, image_output_price, per_request_price, time_pricing, fast_multiplier, flex_multiplier, reasoning_effort_multipliers, created_at, updated_at
 		 FROM channel_model_pricing WHERE channel_id = ANY($1) ORDER BY channel_id, id`,
 		pq.Array(channelIDs),
 	)
@@ -149,7 +153,8 @@ func (r *channelRepository) batchLoadModelPricing(ctx context.Context, channelID
 func (r *channelRepository) batchLoadIntervals(ctx context.Context, pricingIDs []int64) (map[int64][]service.PricingInterval, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT id, pricing_id, min_tokens, max_tokens, tier_label,
-		        input_price, output_price, cache_write_price, cache_write_1h_price, cache_read_price,
+		        input_price, output_price, input_multiplier, output_multiplier,
+		        cache_write_price, cache_write_1h_price, cache_write_multiplier, cache_read_price, cache_read_multiplier,
 		        per_request_price, sort_order, created_at, updated_at
 		 FROM channel_pricing_intervals
 		 WHERE pricing_id = ANY($1) ORDER BY pricing_id, sort_order, id`,
@@ -165,7 +170,8 @@ func (r *channelRepository) batchLoadIntervals(ctx context.Context, pricingIDs [
 		var iv service.PricingInterval
 		if err := rows.Scan(
 			&iv.ID, &iv.PricingID, &iv.MinTokens, &iv.MaxTokens, &iv.TierLabel,
-			&iv.InputPrice, &iv.OutputPrice, &iv.CacheWritePrice, &iv.CacheWrite1hPrice, &iv.CacheReadPrice,
+			&iv.InputPrice, &iv.OutputPrice, &iv.InputMultiplier, &iv.OutputMultiplier,
+			&iv.CacheWritePrice, &iv.CacheWrite1hPrice, &iv.CacheWriteMultiplier, &iv.CacheReadPrice, &iv.CacheReadMultiplier,
 			&iv.PerRequestPrice, &iv.SortOrder, &iv.CreatedAt, &iv.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan interval: %w", err)
@@ -188,10 +194,11 @@ func scanModelPricingRows(rows *sql.Rows) ([]service.ChannelModelPricing, []int6
 		var p service.ChannelModelPricing
 		var modelsJSON []byte
 		var timePricingJSON []byte
+		var reasoningJSON []byte
 		if err := rows.Scan(
 			&p.ID, &p.ChannelID, &p.Platform, &modelsJSON, &p.BillingMode,
 			&p.InputPrice, &p.OutputPrice, &p.CacheWritePrice, &p.CacheWrite1hPrice, &p.CacheReadPrice,
-			&p.ImageInputPrice, &p.ImageOutputPrice, &p.PerRequestPrice, &timePricingJSON, &p.FastMultiplier, &p.FlexMultiplier, &p.CreatedAt, &p.UpdatedAt,
+			&p.ImageInputPrice, &p.ImageOutputPrice, &p.PerRequestPrice, &timePricingJSON, &p.FastMultiplier, &p.FlexMultiplier, &reasoningJSON, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
 			return nil, nil, fmt.Errorf("scan model pricing: %w", err)
 		}
@@ -204,6 +211,7 @@ func scanModelPricingRows(rows *sql.Rows) ([]service.ChannelModelPricing, []int6
 				p.TimePricing = &cfg
 			}
 		}
+		p.ReasoningEffortMultipliers = parseReasoningEffortMultipliersJSON(reasoningJSON)
 		pricingIDs = append(pricingIDs, p.ID)
 		result = append(result, p)
 	}
@@ -260,12 +268,16 @@ func createModelPricingExec(ctx context.Context, exec dbExec, pricing *service.C
 			return fmt.Errorf("marshal time pricing: %w", err)
 		}
 	}
+	reasoningJSON, err := marshalReasoningEffortMultipliers(pricing.ReasoningEffortMultipliers)
+	if err != nil {
+		return err
+	}
 	err = exec.QueryRowContext(ctx,
-		`INSERT INTO channel_model_pricing (channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_read_price, image_output_price, per_request_price, time_pricing, fast_multiplier, flex_multiplier, cache_write_1h_price, image_input_price)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id, created_at, updated_at`,
+		`INSERT INTO channel_model_pricing (channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_read_price, image_output_price, per_request_price, time_pricing, fast_multiplier, flex_multiplier, cache_write_1h_price, image_input_price, reasoning_effort_multipliers)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id, created_at, updated_at`,
 		pricing.ChannelID, platform, modelsJSON, billingMode,
 		pricing.InputPrice, pricing.OutputPrice, pricing.CacheWritePrice, pricing.CacheReadPrice,
-		pricing.ImageOutputPrice, pricing.PerRequestPrice, timePricing, pricing.FastMultiplier, pricing.FlexMultiplier, pricing.CacheWrite1hPrice, pricing.ImageInputPrice,
+		pricing.ImageOutputPrice, pricing.PerRequestPrice, timePricing, pricing.FastMultiplier, pricing.FlexMultiplier, pricing.CacheWrite1hPrice, pricing.ImageInputPrice, reasoningJSON,
 	).Scan(&pricing.ID, &pricing.CreatedAt, &pricing.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("insert model pricing: %w", err)
@@ -284,10 +296,11 @@ func createModelPricingExec(ctx context.Context, exec dbExec, pricing *service.C
 func createIntervalExec(ctx context.Context, exec dbExec, iv *service.PricingInterval) error {
 	return exec.QueryRowContext(ctx,
 		`INSERT INTO channel_pricing_intervals
-		 (pricing_id, min_tokens, max_tokens, tier_label, input_price, output_price, cache_write_price, cache_write_1h_price, cache_read_price, per_request_price, sort_order)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id, created_at, updated_at`,
+		 (pricing_id, min_tokens, max_tokens, tier_label, input_price, output_price, input_multiplier, output_multiplier, cache_write_price, cache_write_1h_price, cache_write_multiplier, cache_read_price, cache_read_multiplier, per_request_price, sort_order)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id, created_at, updated_at`,
 		iv.PricingID, iv.MinTokens, iv.MaxTokens, iv.TierLabel,
-		iv.InputPrice, iv.OutputPrice, iv.CacheWritePrice, iv.CacheWrite1hPrice, iv.CacheReadPrice,
+		iv.InputPrice, iv.OutputPrice, iv.InputMultiplier, iv.OutputMultiplier,
+		iv.CacheWritePrice, iv.CacheWrite1hPrice, iv.CacheWriteMultiplier, iv.CacheReadPrice, iv.CacheReadMultiplier,
 		iv.PerRequestPrice, iv.SortOrder,
 	).Scan(&iv.ID, &iv.CreatedAt, &iv.UpdatedAt)
 }
@@ -320,4 +333,29 @@ func escapeLike(s string) string {
 	s = strings.ReplaceAll(s, `%`, `\%`)
 	s = strings.ReplaceAll(s, `_`, `\_`)
 	return s
+}
+
+// marshalReasoningEffortMultipliers encodes the reasoning-effort map for the JSONB column (V09-R10).
+// nil and empty maps are stored as "{}".
+func marshalReasoningEffortMultipliers(multipliers map[string]float64) ([]byte, error) {
+	if len(multipliers) == 0 {
+		return []byte("{}"), nil
+	}
+	raw, err := json.Marshal(multipliers)
+	if err != nil {
+		return nil, fmt.Errorf("marshal reasoning effort multipliers: %w", err)
+	}
+	return raw, nil
+}
+
+// parseReasoningEffortMultipliersJSON decodes the JSONB column. NULL, empty or unreadable input yields an empty map.
+func parseReasoningEffortMultipliersJSON(raw []byte) map[string]float64 {
+	out := map[string]float64{}
+	if len(raw) == 0 || string(raw) == "null" {
+		return out
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return map[string]float64{}
+	}
+	return out
 }

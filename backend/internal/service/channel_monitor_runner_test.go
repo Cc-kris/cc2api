@@ -275,3 +275,49 @@ func stoppedWithin(t *testing.T, r *ChannelMonitorRunner, timeout time.Duration)
 		t.Fatalf("Stop did not return within %s — leaked goroutine?", timeout)
 	}
 }
+
+// TestSchedule_DecryptFailedRedirectsToUnschedule 覆盖 V09-AC141：
+// 密钥无法解密的监控不进入调度，避免每轮空转并反复记失败。
+func TestSchedule_DecryptFailedRedirectsToUnschedule(t *testing.T) {
+	svc := &stubMonitorSvc{runCalled: make(chan int64, 4)}
+	r := newRunnerForTest(svc)
+	r.Start()
+
+	r.Schedule(&ChannelMonitor{ID: 1, Enabled: true, IntervalSeconds: 60})
+
+	if got := runnerTaskCount(r); got != 1 {
+		t.Fatalf("expected task before decrypt failure, got %d", got)
+	}
+
+	r.Schedule(&ChannelMonitor{ID: 1, Enabled: true, IntervalSeconds: 60, APIKeyDecryptFailed: true})
+	if got := runnerTaskCount(r); got != 0 {
+		t.Fatalf("expected decrypt-failed monitor to be unscheduled, got %d tasks", got)
+	}
+
+	r.Stop()
+}
+
+// TestRunOne_DecryptFailureUnschedulesTask 覆盖 V09-AC141：
+// 调度过程中密钥解密失败时撤销任务，等待管理员重新保存密钥后恢复。
+func TestRunOne_DecryptFailureUnschedulesTask(t *testing.T) {
+	svc := &stubMonitorSvc{
+		runCalled: make(chan int64, 4),
+		runErr:    ErrChannelMonitorAPIKeyDecryptFailed,
+	}
+	r := newRunnerForTest(svc)
+	r.Start()
+
+	r.Schedule(&ChannelMonitor{ID: 42, Name: "m42", Enabled: true, IntervalSeconds: 3600})
+
+	select {
+	case <-svc.runCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected first check to run")
+	}
+
+	waitFor(t, 2*time.Second, "decrypt failure unschedules the task", func() bool {
+		return runnerTaskCount(r) == 0
+	})
+
+	r.Stop()
+}

@@ -21,20 +21,14 @@ vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
-    useI18n: () => ({ t: (key: string) => key }),
+    useI18n: () => ({ t: (key: string, params?: Record<string, unknown>) => params?.message ? `${key}:${params.message}` : key }),
   }
 })
 
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
 import { accountsAPI } from '@/api/admin/accounts'
-import {
-  BUILTIN_PLATFORM_CATALOG,
-  resetPlatformCatalog,
-  setPlatformCatalog,
-} from '@/constants/platformCatalog'
 
 afterEach(() => {
-  resetPlatformCatalog()
   vi.mocked(accountsAPI.syncUpstreamModels).mockReset()
   showSuccess.mockReset()
   showInfo.mockReset()
@@ -68,16 +62,12 @@ describe('ModelWhitelistSelector sync across an account switch', () => {
   })
 
   it('drops an upstream sync reply for the previous account instead of merging it into the new draft', async () => {
-    setPlatformCatalog({
-      ...BUILTIN_PLATFORM_CATALOG,
-      platforms: [...BUILTIN_PLATFORM_CATALOG.platforms, { id: 'testprov', display_name: 'Test Provider' }],
-    })
     const sync = vi.mocked(accountsAPI.syncUpstreamModels)
     let resolveSync!: (value: { models: string[] }) => void
     sync.mockImplementationOnce(() => new Promise(resolve => { resolveSync = resolve }))
 
     const wrapper = mount(ModelWhitelistSelector, {
-      props: { accountId: 47, platform: 'testprov', modelValue: ['draft-for-47'] },
+      props: { accountId: 47, platform: 'openai', modelValue: ['draft-for-47'] },
       global: { stubs: { ModelIcon: true } },
     })
     try {
@@ -129,16 +119,12 @@ describe('ModelWhitelistSelector sync across an account switch', () => {
   })
 
   it('still merges a sync reply into the same account draft after a same-account prop refresh', async () => {
-    setPlatformCatalog({
-      ...BUILTIN_PLATFORM_CATALOG,
-      platforms: [...BUILTIN_PLATFORM_CATALOG.platforms, { id: 'testprov', display_name: 'Test Provider' }],
-    })
     const sync = vi.mocked(accountsAPI.syncUpstreamModels)
     let resolveSync!: (value: { models: string[] }) => void
     sync.mockImplementationOnce(() => new Promise(resolve => { resolveSync = resolve }))
 
     const wrapper = mount(ModelWhitelistSelector, {
-      props: { accountId: 47, platform: 'testprov', modelValue: ['draft-for-47'] },
+      props: { accountId: 47, platform: 'openai', modelValue: ['draft-for-47'] },
       global: { stubs: { ModelIcon: true } },
     })
     try {
@@ -158,16 +144,12 @@ describe('ModelWhitelistSelector sync across an account switch', () => {
   })
 
   it('ignores a stale rejection from an A→B→A round trip and keeps the newer A sync pending', async () => {
-    setPlatformCatalog({
-      ...BUILTIN_PLATFORM_CATALOG,
-      platforms: [...BUILTIN_PLATFORM_CATALOG.platforms, { id: 'testprov', display_name: 'Test Provider' }],
-    })
     const sync = vi.mocked(accountsAPI.syncUpstreamModels)
     const pending: Array<{ resolve: (v: { models: string[] }) => void; reject: (e: Error) => void }> = []
     sync.mockImplementation(() => new Promise((resolve, reject) => { pending.push({ resolve, reject }) }))
 
     const wrapper = mount(ModelWhitelistSelector, {
-      props: { accountId: 47, platform: 'testprov', modelValue: ['draft-47'] },
+      props: { accountId: 47, platform: 'openai', modelValue: ['draft-47'] },
       global: { stubs: { ModelIcon: true } },
     })
     try {
@@ -193,6 +175,33 @@ describe('ModelWhitelistSelector sync across an account switch', () => {
       expect(wrapper.emitted('update:modelValue')).toEqual([[['draft-47-back', 'fresh-upstream']]])
       expect(showSuccess).toHaveBeenCalledTimes(1)
       expect(findSyncButton(wrapper).attributes('disabled')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('shows sanitized backend error message from plain API error object, allows retry, and clears error on success', async () => {
+    const sync = vi.mocked(accountsAPI.syncUpstreamModels)
+    sync.mockRejectedValueOnce({ status: 502, message: 'Upstream returned HTTP 503' })
+    sync.mockResolvedValueOnce({ models: ['gpt-5.4'] })
+
+    const wrapper = mount(ModelWhitelistSelector, {
+      props: { accountId: 47, platform: 'openai', modelValue: [] },
+      global: { stubs: { ModelIcon: true } },
+    })
+    try {
+      await findSyncButton(wrapper).trigger('click')
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="upstream-sync-error"]').text()).toContain('Upstream returned HTTP 503')
+      expect(showError).toHaveBeenCalledWith('admin.accounts.syncUpstreamModelsError:Upstream returned HTTP 503')
+      expect(findSyncButton(wrapper).attributes('disabled')).toBeUndefined()
+
+      await findSyncButton(wrapper).trigger('click')
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="upstream-sync-error"]').exists()).toBe(false)
+      expect(wrapper.emitted('update:modelValue')).toEqual([[['gpt-5.4']]])
     } finally {
       wrapper.unmount()
     }

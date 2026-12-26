@@ -2,7 +2,7 @@
   <div>
     <!-- Window stats row (above progress bar) -->
     <div
-      v-if="windowStats && (windowStats.requests > 0 || windowStats.tokens > 0)"
+      v-if="windowStats && (windowStats.requests > 0 || windowStats.tokens > 0 || estimatedWeeklyCost !== null)"
       class="mb-0.5 flex items-center"
     >
       <div class="flex items-center gap-1.5 text-[9px] text-gray-500 dark:text-gray-400">
@@ -22,6 +22,14 @@
         >
           U ${{ formatUserCost }}
         </span>
+        <span
+          v-if="estimatedWeeklyCost !== null"
+          data-testid="estimated-weekly-cost"
+          class="rounded bg-blue-50 px-1.5 py-0.5 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300"
+          :title="t('admin.accounts.usageWindow.weeklyEstimatedCostTooltip')"
+        >
+          {{ t('admin.accounts.usageWindow.weeklyEstimatedCostLabel') }} ${{ formatEstimatedWeeklyCost }}
+        </span>
       </div>
     </div>
 
@@ -29,7 +37,7 @@
     <div class="flex items-center gap-1">
       <!-- Label badge (fixed width for alignment) -->
       <span
-        :class="['w-[32px] shrink-0 rounded px-1 text-center text-[10px] font-medium', labelClass]"
+        :class="['shrink-0 rounded px-1 text-center text-[10px] font-medium', labelWidth === 'auto' ? 'whitespace-nowrap' : labelWidth === 'wide' ? 'w-14 whitespace-nowrap' : 'w-[32px]', labelClass]"
         :aria-hidden="remainingCapacity || undefined"
       >
         {{ label }}
@@ -57,9 +65,9 @@
       </span>
 
       <!-- Reset time -->
-      <span v-if="shouldShowResetTime" class="shrink-0 text-[10px] text-gray-400">
-        {{ formatResetTime }}
-      </span>
+      <slot v-if="shouldShowResetTime" name="reset" :countdown="formatResetTime">
+        <span class="shrink-0 text-[10px] text-gray-400">{{ formatResetTime }}</span>
+      </slot>
     </div>
   </div>
 </template>
@@ -80,6 +88,8 @@ const props = defineProps<{
   showNowWhenIdle?: boolean
   remainingCapacity?: boolean
   meterLabel?: string
+  labelWidth?: 'wide' | 'auto'
+  showEstimatedWeeklyCost?: boolean
 }>()
 
 const { t } = useI18n()
@@ -200,5 +210,26 @@ const formatUserCost = computed(() => {
   if (!props.windowStats || props.windowStats.user_cost == null) return '0.00'
   return props.windowStats.user_cost.toFixed(2)
 })
+
+const estimatedWeeklyCost = computed<number | null>(() => {
+  if (!props.showEstimatedWeeklyCost) return null
+  const cost = props.windowStats?.cost
+  const utilization = props.utilization
+  if (
+    typeof cost !== 'number' ||
+    !Number.isFinite(cost) ||
+    cost <= 0 ||
+    typeof utilization !== 'number' ||
+    !Number.isFinite(utilization) ||
+    utilization <= 0
+  ) {
+    return null
+  }
+  const estimated = (cost * 100) / utilization
+  if (!Number.isFinite(estimated) || estimated <= 0) return null
+  return estimated
+})
+
+const formatEstimatedWeeklyCost = computed(() => estimatedWeeklyCost.value?.toFixed(2) ?? '')
 
 </script>

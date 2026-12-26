@@ -261,11 +261,12 @@ export async function getDashboardModels(params?: {
  */
 export async function getMyApiKeyDailyUsage(
   apiKeyId: number,
-  days: number = 30
+  days: number = 30,
+  options?: { signal?: AbortSignal }
 ): Promise<ApiKeyDailyUsageResponse> {
   const { data } = await apiClient.get<ApiKeyDailyUsageResponse>(
     `/user/api-keys/${apiKeyId}/usage/daily`,
-    { params: { days } }
+    { params: { days }, signal: options?.signal }
   )
   return data
 }

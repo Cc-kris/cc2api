@@ -475,8 +475,8 @@ func (s *IdentityService) RewriteUserIDWithMasking(ctx context.Context, body []b
 
 	slog.Debug("session_id_masking_applied",
 		"account_id", account.ID,
-		"before", userID,
-		"after", newUserID,
+		"before", summarizeHeaderValueForLog(userID),
+		"after", summarizeHeaderValueForLog(newUserID),
 	)
 
 	if newUserID == userID {

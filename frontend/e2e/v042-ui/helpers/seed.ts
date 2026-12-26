@@ -9,7 +9,9 @@ import {
   userLogin,
 } from './api'
 
-export const MOCK_UPSTREAM = 'http://127.0.0.1:18921'
+import { MOCK_ORIGIN } from './stack'
+
+export const MOCK_UPSTREAM = MOCK_ORIGIN
 
 export interface SeedAccount {
   name?: string

@@ -62,7 +62,7 @@
           <button
             type="button"
             class="btn btn-primary shrink-0"
-            :disabled="!selectedUser || newRpm == null || newRpm < 0"
+            :disabled="!selectedUser || !isValidRpmOverride(newRpm)"
             @click="handleAddLocal"
           >
             {{ t('common.add') }}
@@ -145,7 +145,7 @@
                         autocomplete="off"
                         :value="entry.rpm_override"
                         class="hide-spinner w-20 rounded border border-gray-200 bg-white px-2 py-1 text-center text-sm font-medium transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500/20 dark:border-dark-500 dark:bg-dark-700 dark:focus:border-primary-500"
-                        @change="updateLocalRpm(entry.user_id, ($event.target as HTMLInputElement).value)"
+                        @change="updateLocalRpm(entry.user_id, $event.target as HTMLInputElement)"
                       />
                     </td>
                     <td class="px-2 py-2">
@@ -206,7 +206,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
@@ -217,6 +217,7 @@ import Pagination from '@/components/common/Pagination.vue'
 import Icon from '@/components/icons/Icon.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import { platformGroupHeadingClass, platformLabel } from '@/utils/platformColors'
+import { isValidRpmOverride, parseRpmInput } from './groupOverrideValidation'
 
 interface LocalEntry extends GroupRPMOverrideEntry {}
 
@@ -246,6 +247,14 @@ const currentPage = ref(1)
 const pageSize = ref(10)
 
 let searchTimeout: ReturnType<typeof setTimeout>
+// 卸载时递增；卸载前发出的异步响应比对不上代数，直接丢弃。
+let lifecycleGeneration = 0
+// 搜索代数：关闭、清空、重新输入或选中用户时递增，使旧定时器与晚到的搜索响应作废。
+let searchSeq = 0
+const cancelPendingSearch = () => {
+  clearTimeout(searchTimeout)
+  searchSeq++
+}
 
 const platformColorClass = computed(() => platformGroupHeadingClass(props.group?.platform ?? ''))
 
@@ -264,18 +273,28 @@ const cloneEntries = (entries: GroupRPMOverrideEntry[]): LocalEntry[] => {
   return entries.map(e => ({ ...e }))
 }
 
+// 单调请求号：快速切换分组时，旧请求的响应必须被丢弃（V09-R52 / AC142），
+// 否则慢响应用上一个分组的数据覆盖当前分组的 RPM 值。
+let loadRequestId = 0
+
 const loadEntries = async () => {
   if (!props.group) return
+  const requestId = ++loadRequestId
+  const generation = lifecycleGeneration
+  const isStale = () => requestId !== loadRequestId || generation !== lifecycleGeneration
   loading.value = true
   try {
-    serverEntries.value = await adminAPI.groups.getGroupRPMOverrides(props.group.id)
+    const raw = await adminAPI.groups.getGroupRPMOverrides(props.group.id)
+    if (isStale()) return
+    serverEntries.value = raw
     localEntries.value = cloneEntries(serverEntries.value)
     adjustPage()
   } catch (error) {
+    if (isStale()) return
     appStore.showError(t('admin.groups.failedToLoad'))
     console.error('Error loading RPM overrides:', error)
   } finally {
-    loading.value = false
+    if (!isStale()) loading.value = false
   }
 }
 
@@ -285,7 +304,14 @@ const adjustPage = () => {
 }
 
 watch(() => props.show, (val) => {
-  if (val && props.group) {
+  cancelPendingSearch()
+  if (!val) {
+    // 关闭后作废进行中的加载，避免晚到的响应写入已关闭的弹窗
+    loadRequestId++
+    loading.value = false
+    return
+  }
+  if (props.group) {
     currentPage.value = 1
     searchQuery.value = ''
     searchResults.value = []
@@ -301,25 +327,30 @@ const handlePageSizeChange = (newSize: number) => {
 }
 
 const handleSearchUsers = () => {
-  clearTimeout(searchTimeout)
+  cancelPendingSearch()
   selectedUser.value = null
   if (!searchQuery.value.trim()) {
     searchResults.value = []
     showDropdown.value = false
     return
   }
+  const seq = searchSeq
   searchTimeout = setTimeout(async () => {
+    const query = searchQuery.value.trim()
     try {
-      const res = await adminAPI.users.list(1, 10, { search: searchQuery.value.trim() })
+      const res = await adminAPI.users.list(1, 10, { search: query })
+      if (seq !== searchSeq) return
       searchResults.value = res.items
       showDropdown.value = true
     } catch {
+      if (seq !== searchSeq) return
       searchResults.value = []
     }
   }, 300)
 }
 
 const selectUser = (user: AdminUser) => {
+  cancelPendingSearch()
   selectedUser.value = user
   searchQuery.value = user.email
   showDropdown.value = false
@@ -327,7 +358,7 @@ const selectUser = (user: AdminUser) => {
 }
 
 const handleAddLocal = () => {
-  if (!selectedUser.value || newRpm.value == null || newRpm.value < 0) return
+  if (!selectedUser.value || !isValidRpmOverride(newRpm.value)) return
   const user = selectedUser.value
   const idx = localEntries.value.findIndex(e => e.user_id === user.id)
   const entry: LocalEntry = {
@@ -349,11 +380,17 @@ const handleAddLocal = () => {
   adjustPage()
 }
 
-const updateLocalRpm = (userId: number, value: string) => {
-  const num = parseInt(value, 10)
-  if (isNaN(num) || num < 0) return
+// 只接受完整非负整数（0 合法）；其他输入被拒绝并回填为当前值。
+const updateLocalRpm = (userId: number, input: HTMLInputElement) => {
   const entry = localEntries.value.find(e => e.user_id === userId)
-  if (entry) entry.rpm_override = num
+  if (!entry) return
+  const parsed = parseRpmInput(input.value)
+  if (parsed === undefined) {
+    input.value = entry.rpm_override == null ? '' : String(entry.rpm_override)
+    appStore.showError(t('admin.groups.invalidRpmOverride'))
+    return
+  }
+  entry.rpm_override = parsed
 }
 
 const removeLocal = (userId: number) => {
@@ -365,8 +402,10 @@ const clearing = ref(false)
 const clearAllLocal = async () => {
   if (!props.group || clearing.value) return
   clearing.value = true
+  const generation = lifecycleGeneration
   try {
     await adminAPI.groups.clearGroupRPMOverrides(props.group.id)
+    if (generation !== lifecycleGeneration) return
     localEntries.value = []
     serverEntries.value = []
     appStore.showSuccess(t('admin.groups.rpmSaved'))
@@ -385,6 +424,11 @@ const handleCancel = () => {
 
 const handleSave = async () => {
   if (!props.group) return
+  // 按钮已禁用时仍可能直接调用本函数，因此提交前再次校验每一条覆盖值。
+  if (localEntries.value.some(e => !isValidRpmOverride(e.rpm_override))) {
+    appStore.showError(t('admin.groups.invalidRpmOverride'))
+    return
+  }
   saving.value = true
   try {
     const entries = localEntries.value.map(e => ({
@@ -414,6 +458,14 @@ const handleClickOutside = () => { showDropdown.value = false }
 if (typeof document !== 'undefined') {
   document.addEventListener('click', handleClickOutside)
 }
+
+onUnmounted(() => {
+  lifecycleGeneration++
+  cancelPendingSearch()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('click', handleClickOutside)
+  }
+})
 </script>
 
 <style scoped>

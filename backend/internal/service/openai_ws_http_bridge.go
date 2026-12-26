@@ -396,7 +396,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return nil, err
 	}
 	if account.Platform != PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(payload) {
-		upstreamReq.Header.Set(responsesLiteHeader, "true")
+		setHeaderRaw(upstreamReq.Header, responsesLiteHeader, "true")
 	}
 	if err := applyMappedGPT55LiteCompatibility(upstreamReq, account, body); err != nil {
 		return nil, err
@@ -734,7 +734,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				"ingress_ws_http_bridge_turn_completed account_id=%d turn=%d response_id=%s payload_bytes=%d duration_ms=%d events=%d token_events=%d terminal_events=%d first_event=%s last_event=%s first_token_ms=%d client_disconnected=%v",
 				account.ID,
 				turn,
-				truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+				summarizeOptionalOpenAIWSIdentifierForLog(responseID),
 				payloadBytes,
 				time.Since(turnStart).Milliseconds(),
 				eventCount,

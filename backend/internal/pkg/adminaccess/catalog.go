@@ -33,11 +33,11 @@ var definitions = []permissionDefinition{
 	{Permission{"groups.capacity.read", "读取所选分组容量（整个分组，不按账户类型过滤）", "分组", "group"}, []string{"GET /groups/capacity-summary"}},
 	{Permission{"openai.tokens.refresh", "刷新调用方提供的 OpenAI 令牌（返回令牌，可使用所选代理）", "OAuth", "global"}, []string{"POST /openai/refresh-token"}},
 	{Permission{"accounts.read", "查看账户（脱敏）", "账户", "account"}, []string{"GET /accounts", "GET /accounts/:id", "GET /accounts/:id/models"}},
-	{Permission{"accounts.create", "创建账户", "账户", "account"}, []string{"POST /accounts", "POST /accounts/import/codex-session", "POST /openai/create-from-codex-pat", "POST /accounts/:id/shadow"}},
+	{Permission{"accounts.create", "创建账户（含复制）", "账户", "account"}, []string{"POST /accounts", "POST /accounts/import/codex-session", "POST /openai/create-from-codex-pat", "POST /accounts/:id/shadow", "POST /accounts/:id/duplicate"}},
 	{Permission{"accounts.update", "编辑名称与备注", "账户", "account"}, []string{"PUT /accounts/:id"}},
-	{Permission{"accounts.credentials", "写入凭证（不包含读取）", "账户", "account"}, []string{"PUT /accounts/:id"}},
+	{Permission{"accounts.credentials", "写入凭证（不包含读取）", "账户", "account"}, []string{"PUT /accounts/:id", "POST /accounts/:id/apply-oauth-credentials"}},
 	{Permission{"accounts.models.write", "编辑账户白名单模型 ID 与映射", "账户", "account"}, []string{"PUT /accounts/:id", "POST /accounts/bulk-update"}},
-	{Permission{"accounts.network", "修改接入地址、代理与连接选项", "账户", "account"}, []string{"PUT /accounts/:id"}},
+	{Permission{"accounts.network", "修改接入地址、代理与连接选项", "账户", "account"}, []string{"PUT /accounts/:id", "POST /accounts/:id/proxy/restore"}},
 	{Permission{"accounts.status", "启用、停用与调度开关", "账户", "account"}, []string{"PUT /accounts/:id", "POST /accounts/:id/schedulable"}},
 	{Permission{"accounts.schedule", "修改并发、优先级与有效期", "账户", "account"}, []string{"PUT /accounts/:id"}},
 	{Permission{"accounts.refresh", "刷新 OAuth 凭证", "账户", "account"}, []string{"POST /accounts/:id/refresh", "POST /openai/accounts/:id/refresh"}},
@@ -159,7 +159,7 @@ var definitions = []permissionDefinition{
 	}},
 	{Permission{"channel_monitors.write", "维护渠道、渠道监控、模板及触发探测", "渠道监控", "global"}, []string{
 		"POST /channels", "PUT /channels/:id", "DELETE /channels/:id",
-		"POST /channel-monitors", "POST /channel-monitors/import-accounts", "PUT /channel-monitors/:id", "DELETE /channel-monitors/:id", "POST /channel-monitors/:id/run",
+		"POST /channel-monitors", "POST /channel-monitors/import-accounts", "PUT /channel-monitors/:id", "DELETE /channel-monitors/:id", "POST /channel-monitors/:id/duplicate", "POST /channel-monitors/:id/run",
 		"POST /channel-monitor-templates", "PUT /channel-monitor-templates/:id", "DELETE /channel-monitor-templates/:id", "POST /channel-monitor-templates/:id/apply",
 	}},
 	{Permission{"affiliates.read", "读取邀请、返利、转账记录和专属用户", "财务", "global"}, []string{
@@ -224,12 +224,19 @@ func CatalogRoutes() map[string][]string {
 	return result
 }
 
+// ModelPreviewRoute sends unsaved credentials upstream. Full access only;
+// never include this route in the grantable permission definitions.
+const ModelPreviewRoute = "POST /api/v1/admin/accounts/models/sync-upstream-preview"
+
 // RouteAllowed 只检查动作准入；账户资源及字段必须再由专用处理器检查。
 func RouteAllowed(policy Policy, method, path string) bool {
 	if policy.FullAccess {
 		return strings.HasPrefix(path, "/api/v1/admin/") && !strings.HasPrefix(path, "/api/v1/admin/settings/admin-api-key")
 	}
 	target := method + " " + path
+	if target == ModelPreviewRoute {
+		return false
+	}
 	for _, definition := range definitions {
 		matched := false
 		for _, route := range definition.Routes {

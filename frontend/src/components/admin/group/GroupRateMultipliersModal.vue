@@ -63,7 +63,7 @@
           <button
             type="button"
             class="btn btn-primary shrink-0"
-            :disabled="!selectedUser || !newRate"
+            :disabled="!selectedUser || !isValidRateMultiplier(newRate)"
             @click="handleAddLocal"
           >
             {{ t('common.add') }}
@@ -171,7 +171,7 @@
                         :value="entry.rate_multiplier ?? ''"
                         :placeholder="String(props.group?.rate_multiplier ?? 1)"
                         class="hide-spinner w-20 rounded border border-gray-200 bg-white px-2 py-1 text-center text-sm font-medium transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500/20 dark:border-dark-500 dark:bg-dark-700 dark:focus:border-primary-500"
-                        @change="updateLocalRate(entry.user_id, ($event.target as HTMLInputElement).value)"
+                        @change="updateLocalRate(entry.user_id, $event.target as HTMLInputElement)"
                       />
                     </td>
                     <td v-if="showFinalRate" class="whitespace-nowrap px-3 py-2 font-medium text-primary-600 dark:text-primary-400">
@@ -239,7 +239,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
@@ -250,6 +250,7 @@ import Pagination from '@/components/common/Pagination.vue'
 import Icon from '@/components/icons/Icon.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import { platformGroupHeadingClass, platformLabel } from '@/utils/platformColors'
+import { isValidRateMultiplier, parseRateInput } from './groupOverrideValidation'
 
 interface LocalEntry extends GroupRateMultiplierEntry {}
 
@@ -280,6 +281,14 @@ const pageSize = ref(10)
 const batchFactor = ref<number | null>(null)
 
 let searchTimeout: ReturnType<typeof setTimeout>
+// 卸载时递增；卸载前发出的异步响应比对不上代数，直接丢弃，不写入已卸载的状态。
+let lifecycleGeneration = 0
+// 搜索代数：关闭、清空、重新输入或选中用户时递增，使旧定时器与晚到的搜索响应作废。
+let searchSeq = 0
+const cancelPendingSearch = () => {
+  clearTimeout(searchTimeout)
+  searchSeq++
+}
 
 const platformColorClass = computed(() => platformGroupHeadingClass(props.group?.platform ?? ''))
 
@@ -311,20 +320,28 @@ const cloneEntries = (entries: GroupRateMultiplierEntry[]): LocalEntry[] => {
   return entries.map(e => ({ ...e }))
 }
 
+let loadRequestId = 0
+
 const loadEntries = async () => {
   if (!props.group) return
+  const requestId = ++loadRequestId
+  const generation = lifecycleGeneration
+  // 过期响应（已切换分组、已重新加载或组件已卸载）直接忽略
+  const isStale = () => requestId !== loadRequestId || generation !== lifecycleGeneration
   loading.value = true
   try {
     const raw = await adminAPI.groups.getGroupRateMultipliers(props.group.id)
+    if (isStale()) return
     // 仅显示已设置 rate_multiplier 的条目；rpm_override 在另一个弹窗管理，保留不动
     serverEntries.value = raw.filter(e => e.rate_multiplier != null)
     localEntries.value = cloneEntries(serverEntries.value)
     adjustPage()
   } catch (error) {
+    if (isStale()) return
     appStore.showError(t('admin.groups.failedToLoad'))
     console.error('Error loading group rate multipliers:', error)
   } finally {
-    loading.value = false
+    if (!isStale()) loading.value = false
   }
 }
 
@@ -336,7 +353,14 @@ const adjustPage = () => {
 }
 
 watch(() => props.show, (val) => {
-  if (val && props.group) {
+  cancelPendingSearch()
+  if (!val) {
+    // 关闭后作废进行中的加载，避免晚到的响应写入已关闭的弹窗
+    loadRequestId++
+    loading.value = false
+    return
+  }
+  if (props.group) {
     currentPage.value = 1
     batchFactor.value = null
     searchQuery.value = ''
@@ -353,25 +377,30 @@ const handlePageSizeChange = (newSize: number) => {
 }
 
 const handleSearchUsers = () => {
-  clearTimeout(searchTimeout)
+  cancelPendingSearch()
   selectedUser.value = null
   if (!searchQuery.value.trim()) {
     searchResults.value = []
     showDropdown.value = false
     return
   }
+  const seq = searchSeq
   searchTimeout = setTimeout(async () => {
+    const query = searchQuery.value.trim()
     try {
-      const res = await adminAPI.users.list(1, 10, { search: searchQuery.value.trim() })
+      const res = await adminAPI.users.list(1, 10, { search: query })
+      if (seq !== searchSeq) return
       searchResults.value = res.items
       showDropdown.value = true
     } catch {
+      if (seq !== searchSeq) return
       searchResults.value = []
     }
   }, 300)
 }
 
 const selectUser = (user: AdminUser) => {
+  cancelPendingSearch()
   selectedUser.value = user
   searchQuery.value = user.email
   showDropdown.value = false
@@ -380,7 +409,7 @@ const selectUser = (user: AdminUser) => {
 
 // 本地添加（或覆盖已有用户）
 const handleAddLocal = () => {
-  if (!selectedUser.value || !newRate.value) return
+  if (!selectedUser.value || !isValidRateMultiplier(newRate.value)) return
   const user = selectedUser.value
   const idx = localEntries.value.findIndex(e => e.user_id === user.id)
   const entry: LocalEntry = {
@@ -404,16 +433,18 @@ const handleAddLocal = () => {
 }
 
 // 本地修改倍率
-const updateLocalRate = (userId: number, value: string) => {
+// 空输入表示清空该用户的 override（独立动作，不等同于 0）；
+// 非法输入（0、负数、NaN、Infinity 等）被拒绝，输入框回填为当前有效值。
+const updateLocalRate = (userId: number, input: HTMLInputElement) => {
   const entry = localEntries.value.find(e => e.user_id === userId)
   if (!entry) return
-  if (value.trim() === '') {
-    entry.rate_multiplier = null
+  const parsed = parseRateInput(input.value)
+  if (parsed === undefined) {
+    input.value = entry.rate_multiplier == null ? '' : String(entry.rate_multiplier)
+    appStore.showError(t('admin.groups.invalidRateMultiplier'))
     return
   }
-  const num = parseFloat(value)
-  if (isNaN(num)) return
-  entry.rate_multiplier = num
+  entry.rate_multiplier = parsed
 }
 
 // 本地删除
@@ -448,6 +479,14 @@ const handleCancel = () => {
 // 保存：一次性提交所有数据（只提交 rate_multiplier；rpm_override 由独立弹窗管理）
 const handleSave = async () => {
   if (!props.group) return
+  // 按钮已禁用时仍可能直接调用本函数，因此在提交前再次校验所有非空倍率。
+  const hasInvalid = localEntries.value.some(
+    e => e.rate_multiplier != null && !isValidRateMultiplier(e.rate_multiplier)
+  )
+  if (hasInvalid) {
+    appStore.showError(t('admin.groups.invalidRateMultiplier'))
+    return
+  }
   saving.value = true
   try {
     const entries = localEntries.value
@@ -484,6 +523,14 @@ const handleClickOutside = () => {
 if (typeof document !== 'undefined') {
   document.addEventListener('click', handleClickOutside)
 }
+
+onUnmounted(() => {
+  lifecycleGeneration++
+  cancelPendingSearch()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('click', handleClickOutside)
+  }
+})
 </script>
 
 <style scoped>

@@ -8,17 +8,89 @@
 interface ApiErrorLike {
   status?: number
   code?: number | string
-  message?: string
-  error?: string
+  message?: unknown
+  error?: unknown
+  detail?: unknown
   reason?: string
   metadata?: Record<string, unknown>
   response?: {
-    data?: {
-      detail?: string
-      message?: string
-      code?: number | string
+    data?: unknown
+  }
+}
+
+const REDACTED = Symbol('redacted')
+const MAX_ERROR_DEPTH = 5
+
+const SENSITIVE_KEY_PATTERN =
+  /(?:^|[_-])(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|authorization|credentials?|cookie|set[_-]?cookie|private[_-]?key)(?:$|[_-])/i
+
+const SENSITIVE_TEXT_PATTERNS: RegExp[] = [
+  /\bbearer\s+(?!is\b|was\b|not\b|missing\b|required\b|invalid\b|expired\b|header\b|token\b|auth\b|authentication\b|format\b)[A-Za-z0-9._~+/=-]{6,}/i,
+  /\bsk-[A-Za-z0-9_-]{6,}\b/,
+  /\b(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|id[ _-]?token|auth[ _-]?token|session[ _-]?token|client[ _-]?secret|secret[ _-]?key|secret|password|passwd|pwd|credentials?|token|x-api-key|x-auth-token|cookie|set-cookie)\s*[:=]\s*\S+/i,
+  /\bauthorization\s*[:=]\s*\S+/i,
+  /\bbasic\s+[A-Za-z0-9+/=]{8,}/i,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+]
+
+function containsSensitiveText(value: string): boolean {
+  return SENSITIVE_TEXT_PATTERNS.some((pattern) => pattern.test(value))
+}
+
+function hasSensitiveKeys(obj: Record<string, unknown>, skipAxiosMeta = false): boolean {
+  for (const key of Object.keys(obj)) {
+    if (skipAxiosMeta && (key === 'config' || key === 'request' || key === 'response')) {
+      continue
+    }
+    if (SENSITIVE_KEY_PATTERN.test(key)) {
+      const value = obj[key]
+      if (value !== undefined && value !== null && value !== '') {
+        return true
+      }
     }
   }
+  return false
+}
+
+function sanitizeErrorString(value: string): string | typeof REDACTED | undefined {
+  const trimmed = value.trim()
+  if (!trimmed || trimmed === '[object Object]') return undefined
+  if (containsSensitiveText(trimmed)) return REDACTED
+  return trimmed
+}
+
+function extractSafeString(
+  value: unknown,
+  seen: WeakSet<object>,
+  depth = 0,
+  skipAxiosMeta = false,
+): string | typeof REDACTED | undefined {
+  if (typeof value === 'string') {
+    return sanitizeErrorString(value)
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined
+  }
+  if (depth >= MAX_ERROR_DEPTH || seen.has(value)) {
+    return undefined
+  }
+  seen.add(value)
+  const obj = value as Record<string, unknown>
+
+  if (hasSensitiveKeys(obj, skipAxiosMeta)) {
+    return REDACTED
+  }
+
+  for (const field of ['message', 'error', 'detail'] as const) {
+    if (!(field in obj)) continue
+    const extracted = extractSafeString(obj[field], seen, depth + 1)
+    if (extracted === REDACTED) return REDACTED
+    if (typeof extracted === 'string') return extracted
+  }
+
+  return undefined
 }
 
 /**
@@ -31,7 +103,11 @@ interface ApiErrorLike {
 export function extractApiErrorCode(err: unknown): string | undefined {
   if (!err || typeof err !== 'object') return undefined
   const e = err as ApiErrorLike
-  const code = e.reason ?? e.code ?? e.response?.data?.code
+  const code = e.reason ?? e.code ?? (
+    e.response?.data && typeof e.response.data === 'object'
+      ? (e.response.data as { code?: number | string }).code
+      : undefined
+  )
   return code != null ? String(code) : undefined
 }
 
@@ -145,21 +221,45 @@ export function extractApiErrorMessage(
     if (code && i18nMap[code]) return i18nMap[code]
   }
 
-  // Plain object from API client interceptor (most common case)
-  if (typeof err === 'object' && err !== null) {
-    const e = err as ApiErrorLike
-    // Interceptor shape: { message, error }
-    if (e.message) return e.message
-    if (e.error) return e.error
-    // Legacy axios shape: { response.data.detail }
-    if (e.response?.data?.detail) return e.response.data.detail
-    if (e.response?.data?.message) return e.response.data.message
+  // Direct string error (still sanitized for credentials)
+  if (typeof err === 'string') {
+    const sanitized = sanitizeErrorString(err)
+    return typeof sanitized === 'string' ? sanitized : fallback
   }
 
   // Standard Error
-  if (err instanceof Error) return err.message
+  if (err instanceof Error) {
+    const sanitized = sanitizeErrorString(err.message)
+    return typeof sanitized === 'string' ? sanitized : fallback
+  }
 
-  // Last resort
-  const str = String(err)
-  return str === '[object Object]' ? fallback : str
+  // Plain object from API client interceptor or axios response
+  if (typeof err === 'object' && err !== null && !Array.isArray(err)) {
+    const seen = new WeakSet<object>()
+    const top = extractSafeString(err, seen, 0, true)
+    if (top === REDACTED) return fallback
+    if (typeof top === 'string') return top
+
+    const e = err as ApiErrorLike
+    if (e.response?.data !== undefined) {
+      const data = e.response.data
+      if (typeof data === 'string') {
+        const sanitized = sanitizeErrorString(data)
+        return typeof sanitized === 'string' ? sanitized : fallback
+      }
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        const obj = data as Record<string, unknown>
+        if (hasSensitiveKeys(obj)) return fallback
+        for (const field of ['detail', 'message', 'error'] as const) {
+          if (!(field in obj)) continue
+          const nested = extractSafeString(obj[field], seen, 1)
+          if (nested === REDACTED) return fallback
+          if (typeof nested === 'string') return nested
+        }
+      }
+    }
+  }
+
+  // Never stringify arbitrary objects/primitives into user-facing prompts
+  return fallback
 }

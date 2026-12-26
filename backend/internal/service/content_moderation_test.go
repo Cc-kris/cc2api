@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,10 +19,13 @@ import (
 )
 
 type contentModerationTestSettingRepo struct {
+	mu     sync.Mutex
 	values map[string]string
 }
 
 func (r *contentModerationTestSettingRepo) Get(ctx context.Context, key string) (*Setting, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if value, ok := r.values[key]; ok {
 		return &Setting{Key: key, Value: value}, nil
 	}
@@ -29,6 +33,8 @@ func (r *contentModerationTestSettingRepo) Get(ctx context.Context, key string) 
 }
 
 func (r *contentModerationTestSettingRepo) GetValue(ctx context.Context, key string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if value, ok := r.values[key]; ok {
 		return value, nil
 	}
@@ -36,6 +42,8 @@ func (r *contentModerationTestSettingRepo) GetValue(ctx context.Context, key str
 }
 
 func (r *contentModerationTestSettingRepo) Set(ctx context.Context, key, value string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.values == nil {
 		r.values = map[string]string{}
 	}
@@ -44,6 +52,8 @@ func (r *contentModerationTestSettingRepo) Set(ctx context.Context, key, value s
 }
 
 func (r *contentModerationTestSettingRepo) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	out := map[string]string{}
 	for _, key := range keys {
 		if value, ok := r.values[key]; ok {
@@ -54,6 +64,8 @@ func (r *contentModerationTestSettingRepo) GetMultiple(ctx context.Context, keys
 }
 
 func (r *contentModerationTestSettingRepo) SetMultiple(ctx context.Context, settings map[string]string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.values == nil {
 		r.values = map[string]string{}
 	}
@@ -64,6 +76,8 @@ func (r *contentModerationTestSettingRepo) SetMultiple(ctx context.Context, sett
 }
 
 func (r *contentModerationTestSettingRepo) GetAll(ctx context.Context) (map[string]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	out := make(map[string]string, len(r.values))
 	for key, value := range r.values {
 		out[key] = value
@@ -72,19 +86,36 @@ func (r *contentModerationTestSettingRepo) GetAll(ctx context.Context) (map[stri
 }
 
 func (r *contentModerationTestSettingRepo) Delete(ctx context.Context, key string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	delete(r.values, key)
 	return nil
 }
 
 type contentModerationTestRepo struct {
+	mu   sync.Mutex
 	logs []ContentModerationLog
 }
 
 func (r *contentModerationTestRepo) CreateLog(ctx context.Context, log *ContentModerationLog) error {
 	if log != nil {
+		r.mu.Lock()
 		r.logs = append(r.logs, *log)
+		r.mu.Unlock()
 	}
 	return nil
+}
+
+func (r *contentModerationTestRepo) logCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.logs)
+}
+
+func (r *contentModerationTestRepo) snapshotLogs() []ContentModerationLog {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]ContentModerationLog(nil), r.logs...)
 }
 
 func (r *contentModerationTestRepo) ListLogs(ctx context.Context, filter ContentModerationLogFilter) ([]ContentModerationLog, *pagination.PaginationResult, error) {
@@ -92,6 +123,8 @@ func (r *contentModerationTestRepo) ListLogs(ctx context.Context, filter Content
 }
 
 func (r *contentModerationTestRepo) CountFlaggedByUserSince(ctx context.Context, userID int64, since time.Time) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	count := 0
 	for _, entry := range r.logs {
 		if entry.UserID == nil || *entry.UserID != userID {
@@ -116,6 +149,7 @@ func (r *contentModerationTestRepo) CleanupExpiredLogs(ctx context.Context, hitB
 }
 
 type contentModerationTestHashCache struct {
+	mu            sync.Mutex
 	hashes        map[string]struct{}
 	recorded      []string
 	checked       []string
@@ -125,6 +159,7 @@ type contentModerationTestHashCache struct {
 }
 
 type contentModerationTestUserRepo struct {
+	mu      sync.Mutex
 	user    *User
 	updated []User
 }
@@ -134,6 +169,8 @@ func (r *contentModerationTestUserRepo) Create(ctx context.Context, user *User) 
 }
 
 func (r *contentModerationTestUserRepo) GetByID(ctx context.Context, id int64) (*User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.user == nil {
 		return nil, ErrUserNotFound
 	}
@@ -157,10 +194,18 @@ func (r *contentModerationTestUserRepo) Update(ctx context.Context, user *User) 
 	if user == nil {
 		return nil
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	clone := *user
 	r.updated = append(r.updated, clone)
 	r.user = &clone
 	return nil
+}
+
+func (r *contentModerationTestUserRepo) updatedSnapshot() []User {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]User(nil), r.updated...)
 }
 
 func (r *contentModerationTestUserRepo) Delete(ctx context.Context, id int64) error {
@@ -264,6 +309,7 @@ func (r *contentModerationTestUserRepo) DisableTotp(ctx context.Context, userID 
 }
 
 type contentModerationTestAuthCacheInvalidator struct {
+	mu      sync.Mutex
 	userIDs []int64
 }
 
@@ -271,13 +317,23 @@ func (i *contentModerationTestAuthCacheInvalidator) InvalidateAuthCacheByKey(ctx
 }
 
 func (i *contentModerationTestAuthCacheInvalidator) InvalidateAuthCacheByUserID(ctx context.Context, userID int64) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	i.userIDs = append(i.userIDs, userID)
+}
+
+func (i *contentModerationTestAuthCacheInvalidator) invalidatedUserIDs() []int64 {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return append([]int64(nil), i.userIDs...)
 }
 
 func (i *contentModerationTestAuthCacheInvalidator) InvalidateAuthCacheByGroupID(ctx context.Context, groupID int64) {
 }
 
 func (c *contentModerationTestHashCache) RecordFlaggedInputHash(ctx context.Context, inputHash string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.hashes == nil {
 		c.hashes = map[string]struct{}{}
 	}
@@ -287,6 +343,8 @@ func (c *contentModerationTestHashCache) RecordFlaggedInputHash(ctx context.Cont
 }
 
 func (c *contentModerationTestHashCache) HasFlaggedInputHash(ctx context.Context, inputHash string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.checked = append(c.checked, inputHash)
 	if c.hasResultUsed {
 		return c.hasResult, nil
@@ -296,6 +354,8 @@ func (c *contentModerationTestHashCache) HasFlaggedInputHash(ctx context.Context
 }
 
 func (c *contentModerationTestHashCache) DeleteFlaggedInputHash(ctx context.Context, inputHash string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.deleted = append(c.deleted, inputHash)
 	if c.hashes == nil {
 		return false, nil
@@ -308,13 +368,23 @@ func (c *contentModerationTestHashCache) DeleteFlaggedInputHash(ctx context.Cont
 }
 
 func (c *contentModerationTestHashCache) ClearFlaggedInputHashes(ctx context.Context) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	deleted := int64(len(c.hashes))
 	c.hashes = map[string]struct{}{}
 	return deleted, nil
 }
 
 func (c *contentModerationTestHashCache) CountFlaggedInputHashes(ctx context.Context) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return int64(len(c.hashes)), nil
+}
+
+func (c *contentModerationTestHashCache) hashCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.hashes)
 }
 
 func TestBuildContentModerationLog_RedactsInputExcerpt(t *testing.T) {

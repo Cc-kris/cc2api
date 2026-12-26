@@ -138,15 +138,32 @@ type FastPriceView struct {
 }
 
 type TierPriceView struct {
-	MinTokens  int               `json:"min_tokens"`
-	MaxTokens  *int              `json:"max_tokens"`
-	TierLabel  string            `json:"tier_label,omitempty"`
-	SortOrder  int               `json:"sort_order"`
-	Input      *DecimalUnitPrice `json:"input"`
-	Output     *DecimalUnitPrice `json:"output"`
-	CacheRead  *DecimalUnitPrice `json:"cache_read"`
-	CacheWrite *DecimalUnitPrice `json:"cache_write"`
-	PerRequest *DecimalUnitPrice `json:"per_request"`
+	InputMultiplier      *float64          `json:"input_multiplier,omitempty"`
+	OutputMultiplier     *float64          `json:"output_multiplier,omitempty"`
+	CacheWriteMultiplier *float64          `json:"cache_write_multiplier,omitempty"`
+	CacheReadMultiplier  *float64          `json:"cache_read_multiplier,omitempty"`
+	MinTokens            int               `json:"min_tokens"`
+	MaxTokens            *int              `json:"max_tokens"`
+	TierLabel            string            `json:"tier_label,omitempty"`
+	SortOrder            int               `json:"sort_order"`
+	Input                *DecimalUnitPrice `json:"input"`
+	Output               *DecimalUnitPrice `json:"output"`
+	CacheRead            *DecimalUnitPrice `json:"cache_read"`
+	CacheWrite           *DecimalUnitPrice `json:"cache_write"`
+	CacheWrite1h         *DecimalUnitPrice `json:"cache_write_1h"`
+	PerRequest           *DecimalUnitPrice `json:"per_request"`
+}
+
+type ModelSquareTimePricing struct {
+	Timezone     string                  `json:"timezone"`
+	WeekdaysOnly bool                    `json:"weekdays_only,omitempty"`
+	Periods      []ModelSquareTimePeriod `json:"periods"`
+}
+
+type ModelSquareTimePeriod struct {
+	StartMinute int     `json:"start_minute"`
+	EndMinute   int     `json:"end_minute"`
+	Multiplier  float64 `json:"multiplier"`
 }
 
 type ModelPriceView struct {
@@ -365,25 +382,44 @@ func normalizeTierPrices(resolved *ResolvedPricing, multiplier decimal.Decimal) 
 			}
 		}
 		view := TierPriceView{
-			MinTokens: iv.MinTokens,
-			MaxTokens: iv.MaxTokens,
-			TierLabel: iv.TierLabel,
-			SortOrder: iv.SortOrder,
+			MinTokens:            iv.MinTokens,
+			MaxTokens:            iv.MaxTokens,
+			TierLabel:            iv.TierLabel,
+			SortOrder:            iv.SortOrder,
+			InputMultiplier:      iv.InputMultiplier,
+			OutputMultiplier:     iv.OutputMultiplier,
+			CacheWriteMultiplier: iv.CacheWriteMultiplier,
+			CacheReadMultiplier:  iv.CacheReadMultiplier,
 		}
 		var err error
-		if iv.InputPrice != nil {
-			view.Input, err = tokenUnitPrice(*iv.InputPrice, multiplier, PriceUnitPerMillionTokens)
-		}
-		if err == nil && iv.OutputPrice != nil {
-			view.Output, err = tokenUnitPrice(*iv.OutputPrice, multiplier, PriceUnitPerMillionTokens)
-		}
-		if err == nil && iv.CacheReadPrice != nil {
-			view.CacheRead, err = tokenUnitPrice(*iv.CacheReadPrice, multiplier, PriceUnitPerMillionCacheTokens)
-		}
-		if err == nil && iv.CacheWritePrice != nil {
-			view.CacheWrite, err = tokenUnitPrice(*iv.CacheWritePrice, multiplier, PriceUnitPerMillionCacheTokens)
-		}
-		if err == nil && iv.PerRequestPrice != nil {
+		if resolved.Mode == BillingModeToken {
+			contextTokens := iv.MinTokens + 1
+			pricing := (*ModelPricing)(nil)
+			if contextTokens > iv.MinTokens {
+				pricing = (&ModelPricingResolver{}).GetIntervalPricing(resolved, contextTokens)
+			}
+			if pricing != nil {
+				if pricing.hasPrice(PricingItemInput, false, pricing.InputPricePerToken) {
+					view.Input, err = tokenUnitPrice(pricing.InputPricePerToken, multiplier, PriceUnitPerMillionTokens)
+				}
+				if err == nil && pricing.hasPrice(PricingItemOutput, false, pricing.OutputPricePerToken) {
+					view.Output, err = tokenUnitPrice(pricing.OutputPricePerToken, multiplier, PriceUnitPerMillionTokens)
+				}
+				if err == nil && pricing.hasPrice(PricingItemCacheRead, false, pricing.CacheReadPricePerToken) {
+					view.CacheRead, err = tokenUnitPrice(pricing.CacheReadPricePerToken, multiplier, PriceUnitPerMillionCacheTokens)
+				}
+				if err == nil && pricing.hasPrice(PricingItemCacheWrite5m, false, pricing.CacheCreation5mPrice) {
+					price := pricing.CacheCreation5mPrice
+					if price == 0 && !pricing.SupportsCacheBreakdown {
+						price = pricing.CacheCreationPricePerToken
+					}
+					view.CacheWrite, err = tokenUnitPrice(price, multiplier, PriceUnitPerMillionCacheTokens)
+				}
+				if err == nil && pricing.hasPrice(PricingItemCacheWrite1h, false, pricing.CacheCreation1hPrice) {
+					view.CacheWrite1h, err = tokenUnitPrice(pricing.CacheCreation1hPrice, multiplier, PriceUnitPerMillionCacheTokens)
+				}
+			}
+		} else if iv.PerRequestPrice != nil {
 			unit := PriceUnitPerRequest
 			switch resolved.Mode {
 			case BillingModeImage:

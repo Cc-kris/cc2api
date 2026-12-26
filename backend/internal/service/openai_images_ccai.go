@@ -134,17 +134,6 @@ func openAIImagesDetachUpstreamContext(ctx context.Context, timeout time.Duratio
 // 8. opsUpstreamProxyID / opsUpstreamProxyName 的真实实现在 ops_upstream_context.go（V08-T39）。
 // 原先这里的适配桩已移除，避免同名函数重复定义。
 
-// 9. Context helper functions (上游新增，本地没有)
-// ResolvedTargetPlatformFromContext 和 ResolvedUpstreamModelFromContext 本地无实现
-// 提供 no-op 适配版本
-func ResolvedTargetPlatformFromContext(ctx context.Context) (string, bool) {
-	return "", false
-}
-
-func ResolvedUpstreamModelFromContext(ctx context.Context) (string, bool) {
-	return "", false
-}
-
 // 10. SetOpsUpstreamModel 的真实实现在 ops_upstream_context.go（V07-T50）。
 // 原先这里的 no-op 适配已移除，避免同名函数重复定义。
 

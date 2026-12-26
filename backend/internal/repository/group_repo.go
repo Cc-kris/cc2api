@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 
+	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 )
 
@@ -32,7 +33,7 @@ type groupRepository struct {
 // lockLiveGroups makes callers participate in the same row-lock protocol as
 // group deletion. FOR SHARE conflicts with the deleter's FOR UPDATE lock, and
 // READ COMMITTED rechecks deleted_at after any wait.
-func lockLiveGroups(ctx context.Context, exec sqlExecutor, groupIDs []int64) error {
+func lockLiveGroups(ctx context.Context, exec sqlExecutor, groupIDs []int64, dbDialect string) error {
 	if len(groupIDs) == 0 {
 		return nil
 	}
@@ -40,11 +41,30 @@ func lockLiveGroups(ctx context.Context, exec sqlExecutor, groupIDs []int64) err
 	for _, id := range groupIDs {
 		unique[id] = struct{}{}
 	}
-	rows, err := exec.QueryContext(ctx, `/* account_group_live_group_lock */
-		SELECT id FROM groups
-		WHERE id = ANY($1) AND deleted_at IS NULL
-		ORDER BY id
-		FOR SHARE`, pq.Array(groupIDs))
+	var rows *sql.Rows
+	var err error
+	if dbDialect == dialect.Postgres {
+		// Preserve the PostgreSQL row-lock protocol: group deletion takes FOR UPDATE.
+		rows, err = exec.QueryContext(ctx, `/* account_group_live_group_lock */
+			SELECT id FROM groups
+			WHERE id = ANY($1) AND deleted_at IS NULL
+			ORDER BY id
+			FOR SHARE`, pq.Array(groupIDs))
+	} else {
+		// Other dialects only validate live membership; this does not provide a row lock.
+		ids := make([]int64, 0, len(unique))
+		for id := range unique {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		placeholders := make([]string, len(ids))
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err = exec.QueryContext(ctx, `SELECT id FROM groups WHERE deleted_at IS NULL AND id IN (`+strings.Join(placeholders, ",")+") ORDER BY id", args...)
+	}
 	if err != nil {
 		return err
 	}
@@ -97,6 +117,13 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetImageCountBilling(groupIn.ImageCountBilling).
 		SetImageRateIndependent(groupIn.ImageRateIndependent).
 		SetImageRateMultiplier(groupIn.ImageRateMultiplier).
+		SetPeakRateEnabled(groupIn.PeakRateEnabled).
+		SetPeakStart(groupIn.PeakStart).
+		SetPeakEnd(groupIn.PeakEnd).
+		SetPeakRateMultiplier(groupIn.PeakRateMultiplier).
+		SetProfitControlEnabled(groupIn.ProfitControlEnabled).
+		SetProfitMinMargin(groupIn.ProfitMinMargin).
+		SetProfitSafetyBuffer(groupIn.ProfitSafetyBuffer).
 		SetNillableImagePrice1k(groupIn.ImagePrice1K).
 		SetNillableImagePrice2k(groupIn.ImagePrice2K).
 		SetNillableImagePrice4k(groupIn.ImagePrice4K).
@@ -119,6 +146,7 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetDefaultMappedModel(groupIn.DefaultMappedModel).
 		SetMessagesDispatchModelConfig(groupIn.MessagesDispatchModelConfig).
 		SetModelsListConfig(groupIn.ModelsListConfig).
+		SetModelAllowlist(groupModelAllowlistForStore(groupIn.ModelAllowlist)).
 		SetCodexModelsManifestConfig(groupIn.CodexModelsManifestConfig).
 		SetRpmLimit(groupIn.RPMLimit).
 		SetLongContextPricingEnabled(groupIn.LongContextPricingEnabled).
@@ -134,6 +162,8 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 	if groupIn.VideoModelPrices != nil {
 		builder = builder.SetVideoModelPrices(groupIn.VideoModelPrices)
 	}
+
+	builder = builder.SetI18n(groupI18nForStorage(groupIn.I18n))
 
 	// 设置模型路由配置
 	if groupIn.ModelRouting != nil {
@@ -180,6 +210,10 @@ func (r *groupRepository) GetByIDLite(ctx context.Context, id int64) (*service.G
 }
 
 func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) error {
+	return r.UpdateWithLimitMask(ctx, groupIn, service.GroupLimitMask{Daily: true, Weekly: true, Monthly: true})
+}
+
+func (r *groupRepository) UpdateWithLimitMask(ctx context.Context, groupIn *service.Group, limits service.GroupLimitMask) error {
 	builder := r.client.Group.UpdateOneID(groupIn.ID).
 		SetName(groupIn.Name).
 		SetDescription(groupIn.Description).
@@ -188,13 +222,17 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetIsExclusive(groupIn.IsExclusive).
 		SetStatus(groupIn.Status).
 		SetSubscriptionType(groupIn.SubscriptionType).
-		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).
-		SetNillableWeeklyLimitUsd(groupIn.WeeklyLimitUSD).
-		SetNillableMonthlyLimitUsd(groupIn.MonthlyLimitUSD).
 		SetAllowImageGeneration(groupIn.AllowImageGeneration).
 		SetImageCountBilling(groupIn.ImageCountBilling).
 		SetImageRateIndependent(groupIn.ImageRateIndependent).
 		SetImageRateMultiplier(groupIn.ImageRateMultiplier).
+		SetPeakRateEnabled(groupIn.PeakRateEnabled).
+		SetPeakStart(groupIn.PeakStart).
+		SetPeakEnd(groupIn.PeakEnd).
+		SetPeakRateMultiplier(groupIn.PeakRateMultiplier).
+		SetProfitControlEnabled(groupIn.ProfitControlEnabled).
+		SetProfitMinMargin(groupIn.ProfitMinMargin).
+		SetProfitSafetyBuffer(groupIn.ProfitSafetyBuffer).
 		SetNillableImagePrice1k(groupIn.ImagePrice1K).
 		SetNillableImagePrice2k(groupIn.ImagePrice2K).
 		SetNillableImagePrice4k(groupIn.ImagePrice4K).
@@ -215,6 +253,7 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetDefaultMappedModel(groupIn.DefaultMappedModel).
 		SetMessagesDispatchModelConfig(groupIn.MessagesDispatchModelConfig).
 		SetModelsListConfig(groupIn.ModelsListConfig).
+		SetModelAllowlist(groupModelAllowlistForStore(groupIn.ModelAllowlist)).
 		SetCodexModelsManifestConfig(groupIn.CodexModelsManifestConfig).
 		SetRpmLimit(groupIn.RPMLimit).
 		SetLongContextPricingEnabled(groupIn.LongContextPricingEnabled).
@@ -227,20 +266,28 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetMaxReasoningEffortOverLimit(groupIn.MaxReasoningEffortOverLimit)
 
 	// 显式处理可空字段：nil 需要 clear，非 nil 需要 set。
-	if groupIn.DailyLimitUSD != nil {
-		builder = builder.SetDailyLimitUsd(*groupIn.DailyLimitUSD)
-	} else {
-		builder = builder.ClearDailyLimitUsd()
+	builder = builder.SetI18n(groupI18nForStorage(groupIn.I18n))
+	// Omitted periods must not overwrite another edit made since GetByID.
+	if limits.Daily {
+		if groupIn.DailyLimitUSD == nil {
+			builder.ClearDailyLimitUsd()
+		} else {
+			builder.SetDailyLimitUsd(*groupIn.DailyLimitUSD)
+		}
 	}
-	if groupIn.WeeklyLimitUSD != nil {
-		builder = builder.SetWeeklyLimitUsd(*groupIn.WeeklyLimitUSD)
-	} else {
-		builder = builder.ClearWeeklyLimitUsd()
+	if limits.Weekly {
+		if groupIn.WeeklyLimitUSD == nil {
+			builder.ClearWeeklyLimitUsd()
+		} else {
+			builder.SetWeeklyLimitUsd(*groupIn.WeeklyLimitUSD)
+		}
 	}
-	if groupIn.MonthlyLimitUSD != nil {
-		builder = builder.SetMonthlyLimitUsd(*groupIn.MonthlyLimitUSD)
-	} else {
-		builder = builder.ClearMonthlyLimitUsd()
+	if limits.Monthly {
+		if groupIn.MonthlyLimitUSD == nil {
+			builder.ClearMonthlyLimitUsd()
+		} else {
+			builder.SetMonthlyLimitUsd(*groupIn.MonthlyLimitUSD)
+		}
 	}
 	if groupIn.ImagePrice1K != nil {
 		builder = builder.SetImagePrice1k(*groupIn.ImagePrice1K)
@@ -312,6 +359,9 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		return translatePersistenceError(err, service.ErrGroupNotFound, service.ErrGroupExists)
 	}
 	groupIn.UpdatedAt = updated.UpdatedAt
+	groupIn.DailyLimitUSD = updated.DailyLimitUsd
+	groupIn.WeeklyLimitUSD = updated.WeeklyLimitUsd
+	groupIn.MonthlyLimitUSD = updated.MonthlyLimitUsd
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group update failed: group=%d err=%v", groupIn.ID, err)
 	}
@@ -334,7 +384,18 @@ func (r *groupRepository) List(ctx context.Context, params pagination.Pagination
 }
 
 func (r *groupRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, status, search string, isExclusive *bool) ([]service.Group, *pagination.PaginationResult, error) {
+	return r.listWithFilters(ctx, params, platform, status, search, isExclusive, false)
+}
+
+func (r *groupRepository) ListBasicGroups(ctx context.Context, params pagination.PaginationParams, platform, status, search string) ([]service.Group, *pagination.PaginationResult, error) {
+	return r.listWithFilters(ctx, params, platform, status, search, nil, true)
+}
+
+func (r *groupRepository) listWithFilters(ctx context.Context, params pagination.PaginationParams, platform, status, search string, isExclusive *bool, basicOnly bool) ([]service.Group, *pagination.PaginationResult, error) {
 	q := r.client.Group.Query()
+	if basicOnly {
+		q.Where(group.PlatformNEQ(service.PlatformComposite))
+	}
 
 	if platform != "" {
 		q = q.Where(group.PlatformEQ(platform))
@@ -535,6 +596,35 @@ func groupListOrder(params pagination.PaginationParams) []func(*entsql.Selector)
 	return []func(*entsql.Selector){dbent.Asc(field), dbent.Asc(tieField)}
 }
 
+func (r *groupRepository) ListGroupCandidates(ctx context.Context, platform string, subscriptionOnly bool) ([]service.Group, error) {
+	q := r.client.Group.Query().Where(group.StatusEQ(service.StatusActive), group.PlatformNEQ(service.PlatformComposite))
+	if platform != "" {
+		q.Where(group.PlatformEQ(platform))
+	}
+	if subscriptionOnly {
+		q.Where(group.SubscriptionTypeEQ(service.SubscriptionTypeSubscription))
+	}
+	entities, err := q.Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	groups := make([]service.Group, 0, len(entities))
+	ids := make([]int64, 0, len(entities))
+	for _, entity := range entities {
+		g := groupEntityToService(entity)
+		groups = append(groups, *g)
+		ids = append(ids, g.ID)
+	}
+	counts, err := r.loadAccountCounts(ctx, ids)
+	if err == nil {
+		for i := range groups {
+			counts := counts[groups[i].ID]
+			groups[i].AccountCount, groups[i].ActiveAccountCount, groups[i].RateLimitedAccountCount = counts.Total, counts.Active, counts.RateLimited
+		}
+	}
+	return groups, nil
+}
+
 func (r *groupRepository) ListActive(ctx context.Context) ([]service.Group, error) {
 	groups, err := r.client.Group.Query().
 		Where(group.StatusEQ(service.StatusActive)).
@@ -563,6 +653,50 @@ func (r *groupRepository) ListActive(ctx context.Context) ([]service.Group, erro
 	}
 
 	return outGroups, nil
+}
+
+// ListActiveIDs 只返回启用分组的 ID，供容量汇总避免加载完整分组实体。
+func (r *groupRepository) ListActiveIDs(ctx context.Context) ([]int64, error) {
+	if r.sql != nil {
+		rows, err := r.sql.QueryContext(ctx, `
+			SELECT id
+			FROM groups
+			WHERE status = $1
+			  AND deleted_at IS NULL
+			ORDER BY sort_order ASC, id ASC
+		`, service.StatusActive)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+
+		ids := make([]int64, 0)
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return nil, err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return ids, nil
+	}
+
+	groups, err := r.client.Group.Query().
+		Where(group.StatusEQ(service.StatusActive)).
+		Select(group.FieldID).
+		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(groups))
+	for i := range groups {
+		ids = append(ids, groups[i].ID)
+	}
+	return ids, nil
 }
 
 func (r *groupRepository) ListActiveByPlatform(ctx context.Context, platform string) ([]service.Group, error) {
@@ -673,11 +807,14 @@ func (r *groupRepository) DeleteAccountGroupsByGroupID(ctx context.Context, grou
 }
 
 func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64, error) {
-	g, err := r.client.Group.Query().Where(group.IDEQ(id)).Only(ctx)
-	if err != nil {
-		return nil, translatePersistenceError(err, service.ErrGroupNotFound, nil)
-	}
-	groupSvc := groupEntityToService(g)
+	return r.deleteCascade(ctx, id, false)
+}
+
+func (r *groupRepository) DeleteCascadeIfEmpty(ctx context.Context, id int64) ([]int64, error) {
+	return r.deleteCascade(ctx, id, true)
+}
+
+func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEmpty bool) ([]int64, error) {
 
 	// 使用 ent 事务统一包裹：避免手工基于 *sql.Tx 构造 ent client 带来的驱动断言问题，
 	// 同时保证级联删除的原子性。
@@ -696,29 +833,39 @@ func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64,
 
 	// Lock the group row to avoid concurrent writes while we cascade.
 	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	var platform, subscriptionType string
+	err = scanSingleRow(ctx, exec,
+		"SELECT platform, subscription_type FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+		[]any{id}, &platform, &subscriptionType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, service.ErrGroupNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	var lockedID int64
-	if rows.Next() {
-		if err := rows.Scan(&lockedID); err != nil {
-			_ = rows.Close()
+	if requireEmpty {
+		if platform == service.PlatformComposite {
+			return nil, service.ErrGroupNotFound
+		}
+		// Binding writers acquire lockLiveGroups before attaching to a live
+		// group. Check both edges only after taking the conflicting lock.
+		var bound bool
+		err := scanSingleRow(ctx, exec, `SELECT EXISTS (
+			SELECT 1 FROM account_groups ag JOIN accounts a ON a.id = ag.account_id
+			WHERE ag.group_id = $1 AND a.deleted_at IS NULL
+		) OR EXISTS (
+			SELECT 1 FROM api_keys WHERE group_id = $1 AND deleted_at IS NULL
+		)`, []any{id}, &bound)
+		if err != nil {
 			return nil, err
 		}
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if lockedID == 0 {
-		return nil, service.ErrGroupNotFound
+		if bound {
+			return nil, service.ErrGroupNotEmpty
+		}
 	}
 
 	var affectedUserIDs []int64
-	if groupSvc.IsSubscriptionType() {
+	if subscriptionType == service.SubscriptionTypeSubscription {
 		// 只查询未软删除的订阅，避免通知已取消订阅的用户
 		rows, err := exec.QueryContext(ctx, "SELECT user_id FROM user_subscriptions WHERE group_id = $1 AND deleted_at IS NULL", id)
 		if err != nil {
@@ -905,15 +1052,14 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 		return nil
 	}
 
-	// 使用 INSERT ... ON CONFLICT DO NOTHING 忽略已存在的绑定
-	_, err := r.sql.ExecContext(
-		ctx,
-		`INSERT INTO account_groups (account_id, group_id, priority, created_at)
-		 SELECT unnest($1::bigint[]), $2, 50, NOW()
-		 ON CONFLICT (account_id, group_id) DO NOTHING`,
-		pq.Array(accountIDs),
-		groupID,
-	)
+	client := clientFromContext(ctx, r.client)
+	err := withLiveGroupBindings(ctx, client, []int64{groupID}, func(client *dbent.Client) error {
+		_, err := client.ExecContext(ctx,
+			`INSERT INTO account_groups (account_id, group_id, priority, created_at)
+			 SELECT unnest($1::bigint[]), $2, 50, NOW()
+			 ON CONFLICT (account_id, group_id) DO NOTHING`, pq.Array(accountIDs), groupID)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -1007,6 +1153,14 @@ func (r *groupRepository) UpdateSortOrders(ctx context.Context, updates []servic
 func reasoningEffortMappingsForStorage(v []service.ReasoningEffortMapping) []service.ReasoningEffortMapping {
 	if v == nil {
 		return []service.ReasoningEffortMapping{}
+	}
+	return v
+}
+
+// groupI18nForStorage keeps the i18n column a JSON object. A nil map is stored as {}.
+func groupI18nForStorage(v service.GroupI18n) service.GroupI18n {
+	if v == nil {
+		return service.GroupI18n{}
 	}
 	return v
 }

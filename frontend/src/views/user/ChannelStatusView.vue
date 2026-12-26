@@ -61,11 +61,15 @@ const showDetail = ref(false)
 const detailTarget = ref<UserMonitorView | null>(null)
 
 let abortController: AbortController | null = null
+let listVersion = 0
+const detailVersions = new Map<number, number>()
+const inFlightDetails = new Map<number, { version: number; promise: Promise<void> }>()
 
 const autoRefresh = useAutoRefresh({
   storageKey: 'channel-status-auto-refresh',
   intervals: [30, 60, 120] as const,
   defaultInterval: DEFAULT_INTERVAL_SECONDS,
+  defaultEnabled: true,
   onRefresh: () => reload(true),
   shouldPause: () => document.hidden || loading.value,
 })
@@ -94,6 +98,7 @@ async function reload(silent = false) {
   try {
     const res = await listChannelMonitorViews({ signal: ctrl.signal })
     if (ctrl.signal.aborted || abortController !== ctrl) return
+    listVersion += 1
     items.value = res.items || []
   } catch (err: unknown) {
     const e = err as { name?: string; code?: string }
@@ -118,12 +123,31 @@ async function manualReload() {
 }
 
 async function loadDetail(id: number, force = false) {
-  if (!force && detailCache[id]) return
-  try {
-    detailCache[id] = await fetchChannelMonitorDetail(id)
-  } catch (err: unknown) {
-    appStore.showError(extractApiErrorMessage(err, t('channelStatus.detailLoadError')))
+  const targetVersion = listVersion
+  if (!force && detailCache[id] && detailVersions.get(id) === targetVersion) return
+  const pending = inFlightDetails.get(id)
+  if (pending && pending.version === targetVersion) return pending.promise
+  const entry: { version: number; promise: Promise<void> } = {
+    version: targetVersion,
+    promise: Promise.resolve(),
   }
+  const promise = (async () => {
+    try {
+      const detail = await fetchChannelMonitorDetail(id)
+      if (targetVersion !== listVersion) return
+      detailCache[id] = detail
+      detailVersions.set(id, targetVersion)
+    } catch (err: unknown) {
+      appStore.showError(extractApiErrorMessage(err, t('channelStatus.detailLoadError')))
+    } finally {
+      if (inFlightDetails.get(id) === entry) {
+        inFlightDetails.delete(id)
+      }
+    }
+  })()
+  entry.promise = promise
+  inFlightDetails.set(id, entry)
+  return promise
 }
 
 async function ensureDetailsForWindow() {
@@ -162,7 +186,8 @@ watch(
 onMounted(() => {
   void reload(false)
   if (appStore.cachedPublicSettings?.channel_monitor_public_enabled === true) {
-    autoRefresh.setEnabled(true)
+    // 保存过「关闭」偏好的用户不能被挂载时强制打开（V09-AC139）。
+    autoRefresh.setEnabled(autoRefresh.enabled.value)
   }
 })
 

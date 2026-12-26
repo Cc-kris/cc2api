@@ -99,6 +99,11 @@ export const FeatureFlags = {
     mode: 'opt-in',
     label: 'Channel Monitor',
   }),
+  channelMonitorQuota: defineFlag({
+    key: 'channel_monitor_show_quota',
+    mode: 'opt-in',
+    label: 'Channel Monitor Quota',
+  }),
   modelSquare: defineFlag({
     key: 'model_square_enabled',
     mode: 'opt-in',

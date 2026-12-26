@@ -19,7 +19,7 @@ var ErrFinanceInitializationInvalid = errors.New("finance initialization request
 // FinanceInitializationAccountService is intentionally narrow: initialization
 // needs the audited account multiplier update path, not the full admin surface.
 type FinanceInitializationAccountService interface {
-	ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error)
+	ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string, lite bool) ([]Account, int64, error)
 	UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
 }
 
@@ -387,7 +387,7 @@ func cloneFinanceStringPointer(value *string) *string {
 func (s *FinanceInitializationService) listAllAccounts(ctx context.Context) ([]Account, error) {
 	items := make([]Account, 0)
 	for page := 1; ; page++ {
-		rows, total, err := s.accounts.ListAccounts(ctx, page, 200, "", "", "", "", 0, "", "id", "asc")
+		rows, total, err := s.accounts.ListAccounts(ctx, page, 200, "", "", "", "", 0, "", "id", "asc", false)
 		if err != nil {
 			return nil, err
 		}

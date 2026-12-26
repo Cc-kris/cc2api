@@ -26,6 +26,7 @@ func resolveAccountStatsCost(
 	tokens UsageTokens,
 	requestCount int,
 	totalCost float64,
+	pricingInputs ...PricingInput,
 ) *float64 {
 	if channelService == nil || upstreamModel == "" {
 		return nil
@@ -38,7 +39,7 @@ func resolveAccountStatsCost(
 	platform := channelService.GetGroupPlatform(ctx, groupID)
 
 	// 优先级 1：自定义规则（始终尝试）
-	if cost := tryCustomRules(channel, accountID, groupID, platform, upstreamModel, tokens, requestCount); cost != nil {
+	if cost := tryCustomRulesWithBilling(channel, accountID, groupID, platform, upstreamModel, tokens, requestCount, billingService, pricingInputs...); cost != nil {
 		return cost
 	}
 
@@ -53,7 +54,11 @@ func resolveAccountStatsCost(
 
 	// 优先级 3：模型定价文件（LiteLLM）默认价格
 	if billingService != nil {
-		return tryModelFilePricing(billingService, upstreamModel, tokens)
+		cost := tryModelFilePricing(billingService, upstreamModel, tokens)
+		if cost != nil && len(pricingInputs) > 0 && pricingInputs[0].ReasoningEffortMultiplier > 0 {
+			*cost *= pricingInputs[0].ReasoningEffortMultiplier
+		}
+		return cost
 	}
 
 	return nil
@@ -87,9 +92,19 @@ func splitCacheCreationTokens(tokens UsageTokens) (int, int) {
 }
 
 // tryCustomRules 遍历自定义规则，按数组顺序先命中为准。
+// 此入口使用规则内的基础价；带 billing service 的入口还可回退到目录基础价。
 func tryCustomRules(
 	channel *Channel, accountID, groupID int64,
 	platform, model string, tokens UsageTokens, requestCount int,
+	pricingInputs ...PricingInput,
+) *float64 {
+	return tryCustomRulesWithBilling(channel, accountID, groupID, platform, model, tokens, requestCount, nil, pricingInputs...)
+}
+
+func tryCustomRulesWithBilling(
+	channel *Channel, accountID, groupID int64,
+	platform, model string, tokens UsageTokens, requestCount int,
+	billingService *BillingService, pricingInputs ...PricingInput,
 ) *float64 {
 	modelLower := strings.ToLower(model)
 	for _, rule := range channel.AccountStatsPricingRules {
@@ -100,7 +115,19 @@ func tryCustomRules(
 		if pricing == nil {
 			continue // 规则匹配但模型不在规则定价中，继续下一条
 		}
-		return calculateStatsCost(pricing, tokens, requestCount)
+		var base *ModelPricing
+		if billingService != nil && len(pricing.Intervals) > 0 {
+			base, _ = billingService.GetModelPricing(model)
+		}
+		cost := calculateStatsCost(pricing, tokens, requestCount, base)
+		if cost != nil && len(pricingInputs) > 0 {
+			*cost *= pricing.MultiplierAt(pricingInputs[0].RequestStartedAt, pricingInputs[0].ServiceTier)
+			// Reasoning-effort multiplier (V09-R10) applies to token-priced stats only, once.
+			if pricing.BillingMode != BillingModePerRequest && pricing.BillingMode != BillingModeImage && pricingInputs[0].ReasoningEffortMultiplier > 0 {
+				*cost *= pricingInputs[0].ReasoningEffortMultiplier
+			}
+		}
+		return cost
 	}
 	return nil
 }
@@ -168,8 +195,8 @@ func isPlatformMatch(queryPlatform, pricingPlatform string) bool {
 	return queryPlatform == pricingPlatform
 }
 
-// calculateStatsCost 使用给定的定价计算费用（不含任何倍率，原始费用）。
-func calculateStatsCost(pricing *ChannelModelPricing, tokens UsageTokens, requestCount int) *float64 {
+// calculateStatsCost 使用给定定价及区间倍率计算费用，时段和服务层倍率由调用方应用。
+func calculateStatsCost(pricing *ChannelModelPricing, tokens UsageTokens, requestCount int, basePricing ...*ModelPricing) *float64 {
 	if pricing == nil {
 		return nil
 	}
@@ -177,7 +204,7 @@ func calculateStatsCost(pricing *ChannelModelPricing, tokens UsageTokens, reques
 	case BillingModePerRequest, BillingModeImage:
 		return calculatePerRequestStatsCost(pricing, requestCount)
 	default:
-		return calculateTokenStatsCost(pricing, tokens)
+		return calculateTokenStatsCost(pricing, tokens, basePricing...)
 	}
 }
 
@@ -191,13 +218,18 @@ func calculatePerRequestStatsCost(pricing *ChannelModelPricing, requestCount int
 }
 
 // calculateTokenStatsCost Token 计费。
-// If the pricing has intervals, find the matching interval by total token count
-// and use its prices instead of the flat pricing fields.
-func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *float64 {
+// Use the same input + cache-read context boundary as customer billing.
+func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens, basePricing ...*ModelPricing) *float64 {
 	p := pricing
 	if len(pricing.Intervals) > 0 {
-		totalTokens := tokens.InputTokens + tokens.OutputTokens + tokens.CacheCreationTokens + tokens.CacheReadTokens
-		if iv := FindMatchingInterval(pricing.Intervals, totalTokens); iv != nil {
+		totalContext := tokens.InputTokens + tokens.CacheReadTokens
+		if iv := FindMatchingInterval(pricing.Intervals, totalContext); iv != nil {
+			var base *ModelPricing
+			if len(basePricing) > 0 {
+				base = basePricing[0]
+			}
+			effective := intervalWithMultipliers(iv, channelIntervalBasePricing(pricing, base))
+			iv = &effective
 			p = &ChannelModelPricing{
 				InputPrice:        iv.InputPrice,
 				OutputPrice:       iv.OutputPrice,
@@ -229,6 +261,14 @@ func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *
 		float64(tokens.CacheReadTokens)*deref(p.CacheReadPrice) +
 		float64(tokens.ImageOutputTokens)*deref(p.ImageOutputPrice)
 	if cost <= 0 {
+		// A matched interval can intentionally make usage free. Keep its zero
+		// rather than falling through to the model-file/default statistics price.
+		if p != pricing && ((tokens.InputTokens > 0 && p.InputPrice != nil) ||
+			(tokens.OutputTokens > 0 && p.OutputPrice != nil) ||
+			(tokens.CacheCreationTokens > 0 && (p.CacheWritePrice != nil || p.CacheWrite1hPrice != nil)) ||
+			(tokens.CacheReadTokens > 0 && p.CacheReadPrice != nil)) {
+			return &cost
+		}
 		return nil
 	}
 	return &cost
@@ -242,6 +282,7 @@ func applyAccountStatsCost(
 	usageLog *UsageLog,
 	cs *ChannelService, bs *BillingService,
 	accountID int64, groupID int64,
+	group *Group,
 	upstreamModel, requestedModel string,
 	tokens UsageTokens,
 	totalCost float64,
@@ -254,7 +295,21 @@ func applyAccountStatsCost(
 	if usageLog != nil && usageLog.ImageCount > 0 {
 		requestCount = usageLog.ImageCount
 	}
+	pricingInput := PricingInput{RequestStartedAt: usagePricingStartedAt(usageLog)}
+	if usageLog.ServiceTier != nil {
+		pricingInput.ServiceTier = *usageLog.ServiceTier
+	}
+	// Same precedence as customer billing: group entry, then billed channel entry, then 1 (V09-R10).
+	if usageLog.ReasoningEffort != nil && cs != nil {
+		resolved := &ResolvedPricing{
+			GroupReasoningEffortMultipliers: groupReasoningEffortMultipliersForModel(group, model),
+		}
+		if chPricing := cs.GetChannelModelPricing(ctx, groupID, model); chPricing != nil {
+			resolved.ChannelReasoningEffortMultipliers = chPricing.ReasoningEffortMultipliers
+		}
+		pricingInput.ReasoningEffortMultiplier = resolved.ReasoningEffortMultiplier(*usageLog.ReasoningEffort)
+	}
 	usageLog.AccountStatsCost = resolveAccountStatsCost(
-		ctx, cs, bs, accountID, groupID, model, tokens, requestCount, totalCost,
+		ctx, cs, bs, accountID, groupID, model, tokens, requestCount, totalCost, pricingInput,
 	)
 }

@@ -149,7 +149,7 @@ func (s *FailoverState) HandleFailoverError(
 	}
 
 	// 同账号重试用尽，执行临时封禁
-	if failoverErr.RetryableOnSameAccount {
+	if failoverErr.RetryableOnSameAccount && failoverErr.Reason != service.AnthropicMessagesForeignOAuthReason {
 		gatewayService.TempUnscheduleRetryableError(ctx, accountID, failoverErr)
 	}
 
@@ -192,6 +192,11 @@ func (s *FailoverState) HandleFailoverError(
 // 返回 FailoverExhausted 时，调用方应返回错误响应。
 // 返回 FailoverCanceled 时，调用方应直接 return。
 func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAction {
+	// 利润否决后的选号失败不进入退避重试：否决账号在请求级预算中保持否决，
+	// 清空排除列表无法让它们重新入选，继续循环只会重复同样的失败（AC24 不死循环）。
+	if service.ProfitVetoCount(ctx) > 0 {
+		return FailoverExhausted
+	}
 	if s.LastFailoverErr != nil &&
 		s.LastFailoverErr.StatusCode == http.StatusServiceUnavailable &&
 		s.SwitchCount <= s.backoffMaxSwitches {
@@ -219,7 +224,7 @@ func (s *FailoverState) HandleSelectionExhausted(ctx context.Context) FailoverAc
 //   - 上游标记 RetryableOnSameAccount 且未达 maxSameAccountRetries；
 //   - 任意错误换号开启、非 RetryableOnSameAccount、未达 anyErrorSameAccountRetryLimitEnabled。
 func failoverSameAccountPoolLimit(failoverErr *service.UpstreamFailoverError, accounts ...*service.Account) int {
-	if failoverErr != nil && (failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted) {
+	if failoverErr != nil && (failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.AnthropicMessagesForeignOAuthReason) {
 		return 0
 	}
 	account := firstFailoverAccount(accounts)

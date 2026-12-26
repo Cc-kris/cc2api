@@ -12,7 +12,7 @@ import (
 )
 
 type modelSquareService interface {
-	ListGroups(ctx context.Context, userID int64) (*service.ModelSquareGroupsResult, error)
+	ListGroups(ctx context.Context, userID int64, acceptLanguage string) (*service.ModelSquareGroupsResult, error)
 	ListModels(ctx context.Context, userID, groupID int64, query service.ModelSquareModelsQuery) (*service.ModelSquareModelsResult, error)
 }
 
@@ -46,10 +46,16 @@ func (h *ModelSquareHandler) ListGroups(c *gin.Context) {
 		response.Forbidden(c, "model square is disabled")
 		return
 	}
-	result, err := h.service.ListGroups(c.Request.Context(), subject.UserID)
+	// The group names depend on Accept-Language, so caches must key on that header too.
+	// Add (not Set) keeps the Vary: Origin value that the CORS middleware writes.
+	c.Writer.Header().Add("Vary", "Accept-Language")
+	result, err := h.service.ListGroups(c.Request.Context(), subject.UserID, c.GetHeader("Accept-Language"))
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if result.Groups == nil {
+		result.Groups = []service.ModelSquareGroupItem{}
 	}
 	response.Success(c, result)
 }
@@ -93,6 +99,9 @@ func (h *ModelSquareHandler) ListModels(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if result.Items == nil {
+		result.Items = []service.ModelSquareModelItem{}
 	}
 	response.Success(c, result)
 }

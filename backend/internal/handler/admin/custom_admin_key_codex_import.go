@@ -85,7 +85,7 @@ func (h *AccountHandler) scopedAdminImportCodexSession(c *gin.Context) {
 			code, message := scopedAdminAccountErrorDetails(err)
 			return nil, infraerrors.New(code, "SCOPED_CODEX_FAILED", message)
 		}
-		return result, nil
+		return result.idempotentResponse(nil)
 	})
 }
 
@@ -96,7 +96,7 @@ func (h *AccountHandler) importScopedCodexSessions(ctx context.Context, api serv
 	}
 	result := CodexSessionImportResult{Total: len(entries), Items: make([]CodexSessionImportItem, 0, len(entries))}
 	updateExisting := req.UpdateExisting == nil || *req.UpdateExisting
-	seen := map[string]int{}
+	seen := map[string]codexSeenIdentity{}
 	fail := func(entry int, err error) {
 		_, message := scopedAdminAccountErrorDetails(err)
 		result.Failed++
@@ -122,7 +122,6 @@ func (h *AccountHandler) importScopedCodexSessions(ctx context.Context, api serv
 			result.Items = append(result.Items, CodexSessionImportItem{Index: entry.Index, Action: "skipped", Message: "同批次重复导入项"})
 			continue
 		}
-		markCodexIdentitySeen(seen, item.IdentityKeys, entry.Index)
 		credentials := mergeCodexImportMap(item.Credentials, req.CredentialExtras)
 		extra := mergeCodexImportMap(req.Extra, item.Extra)
 		name := buildCodexCreateAccountName(req.Name, item, entry.Index, len(entries))
@@ -173,6 +172,11 @@ func (h *AccountHandler) importScopedCodexSessions(ctx context.Context, api serv
 			fail(entry.Index, err)
 			continue
 		}
+		if account == nil || account.ID <= 0 || (existing != nil && account.ID != existing.ID) {
+			fail(entry.Index, infraerrors.New(500, "SCOPED_CODEX_EMPTY_WRITE", "账号写入未返回有效结果"))
+			continue
+		}
+		markCodexIdentitySeen(seen, item.IdentityKeys, entry.Index)
 		if action == "updated" {
 			result.Updated++
 			h.invalidateScopedAccountToken(ctx, account)

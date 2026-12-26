@@ -6,7 +6,12 @@
 import { apiClient } from '../client'
 import type {
   AdminGroup,
+  SimpleModeGroupResponse,
   GroupPlatform,
+  CompositeModelRoute,
+  CompositeModelRouteInput,
+  CompositeRoutePreview,
+  CompositeRoutePreviewRequest,
   CreateGroupRequest,
   UpdateGroupRequest,
   PaginatedResponse
@@ -19,7 +24,7 @@ import type {
  * @param filters - Optional filters (platform, status, is_exclusive, search)
  * @returns Paginated list of groups
  */
-export async function list(
+export async function list<T extends SimpleModeGroupResponse = AdminGroup>(
   page: number = 1,
   pageSize: number = 20,
   filters?: {
@@ -33,8 +38,8 @@ export async function list(
   options?: {
     signal?: AbortSignal
   }
-): Promise<PaginatedResponse<AdminGroup>> {
-  const { data } = await apiClient.get<PaginatedResponse<AdminGroup>>('/admin/groups', {
+): Promise<PaginatedResponse<T>> {
+  const { data } = await apiClient.get<PaginatedResponse<T>>('/admin/groups', {
     params: {
       page,
       page_size: pageSize,
@@ -50,9 +55,19 @@ export async function list(
  * @param platform - Optional platform filter
  * @returns List of all active groups
  */
-export async function getAll(platform?: GroupPlatform): Promise<AdminGroup[]> {
-  const { data } = await apiClient.get<AdminGroup[]>('/admin/groups/all', {
-    params: platform ? { platform } : undefined
+export interface GetAllGroupsFilters {
+  subscription_type?: 'standard' | 'subscription'
+}
+
+export function getAll(platform?: GroupPlatform, filters?: GetAllGroupsFilters): Promise<AdminGroup[]>
+export function getAll<T extends SimpleModeGroupResponse>(platform?: GroupPlatform, filters?: GetAllGroupsFilters): Promise<T[]>
+export async function getAll<T extends SimpleModeGroupResponse>(platform?: GroupPlatform, filters?: GetAllGroupsFilters): Promise<T[]> {
+  const params = {
+    ...(platform ? { platform } : {}),
+    ...filters
+  }
+  const { data } = await apiClient.get<T[]>('/admin/groups/all', {
+    params: Object.keys(params).length > 0 ? params : undefined
   })
   return data
 }
@@ -98,8 +113,8 @@ export async function getModelsListCandidates(
  * @param groupData - Group data
  * @returns Created group
  */
-export async function create(groupData: CreateGroupRequest): Promise<AdminGroup> {
-  const { data } = await apiClient.post<AdminGroup>('/admin/groups', groupData)
+export async function create<T extends SimpleModeGroupResponse = AdminGroup>(groupData: CreateGroupRequest): Promise<T> {
+  const { data } = await apiClient.post<T>('/admin/groups', groupData)
   return data
 }
 
@@ -198,8 +213,8 @@ export async function duplicate(id: number): Promise<AdminGroup> {
  * @param updates - Fields to update
  * @returns Updated group
  */
-export async function update(id: number, updates: UpdateGroupRequest): Promise<AdminGroup> {
-  const { data } = await apiClient.put<AdminGroup>(`/admin/groups/${id}`, updates)
+export async function update<T extends SimpleModeGroupResponse = AdminGroup>(id: number, updates: UpdateGroupRequest): Promise<T> {
+  const { data } = await apiClient.put<T>(`/admin/groups/${id}`, updates)
   return data
 }
 
@@ -258,6 +273,67 @@ export async function getGroupApiKeys(
   const { data } = await apiClient.get<PaginatedResponse<any>>(`/admin/groups/${id}/api-keys`, {
     params: { page, page_size: pageSize }
   })
+  return data
+}
+
+/** List the public route registry for a composite group. */
+export async function listCompositeRoutes(id: number): Promise<CompositeModelRoute[]> {
+  const { data } = await apiClient.get<CompositeModelRoute[]>(`/admin/groups/${id}/composite-routes`)
+  return data
+}
+
+/** Create a route; omitted fields intentionally use the backend defaults. */
+export async function createCompositeRoute(
+  id: number,
+  route: CompositeModelRouteInput
+): Promise<CompositeModelRoute> {
+  const { data } = await apiClient.post<CompositeModelRoute>(
+    `/admin/groups/${id}/composite-routes`,
+    route
+  )
+  return data
+}
+
+/**
+ * Update only fields explicitly present in the caller's object.  In
+ * particular, this preserves enabled=false and priority=0 without adding
+ * defaults from a form state object.
+ */
+export async function updateCompositeRoute(
+  id: number,
+  routeId: number,
+  route: CompositeModelRouteInput
+): Promise<CompositeModelRoute> {
+  const explicitFields = Object.fromEntries(
+    Object.entries(route).filter(([, value]) => value !== undefined)
+  ) as CompositeModelRouteInput
+  const { data } = await apiClient.put<CompositeModelRoute>(
+    `/admin/groups/${id}/composite-routes/${routeId}`,
+    explicitFields
+  )
+  return data
+}
+
+export interface DeletedCompositeRoute {
+  id: number
+  deleted: boolean
+}
+
+export async function deleteCompositeRoute(id: number, routeId: number): Promise<DeletedCompositeRoute> {
+  const { data } = await apiClient.delete<DeletedCompositeRoute>(
+    `/admin/groups/${id}/composite-routes/${routeId}`
+  )
+  return data
+}
+
+export async function previewCompositeRoute(
+  id: number,
+  request: CompositeRoutePreviewRequest
+): Promise<CompositeRoutePreview> {
+  const { data } = await apiClient.post<CompositeRoutePreview>(
+    `/admin/groups/${id}/composite-routes/preview`,
+    request
+  )
   return data
 }
 
@@ -380,18 +456,11 @@ export async function clearGroupRPMOverrides(id: number): Promise<{ message: str
 }
 
 /**
- * Get usage summary (today + cumulative cost) for all groups
- * @param timezone - IANA timezone string (e.g. "Asia/Shanghai")
- * @returns Array of group usage summaries
+ * Get usage summary (today, yesterday, this week, this month, and cumulative cost)
+ * for all groups using the server-configured IANA timezone.
  */
-export async function getUsageSummary(
-  timezone?: string
-): Promise<GroupUsageSummary[]> {
-  const { data } = await apiClient.get<
-    GroupUsageSummary[]
-  >('/admin/groups/usage-summary', {
-    params: timezone ? { timezone } : undefined
-  })
+export async function getUsageSummary(): Promise<GroupUsageSummary[]> {
+  const { data } = await apiClient.get<GroupUsageSummary[]>('/admin/groups/usage-summary')
   return data
 }
 
@@ -399,6 +468,9 @@ export interface GroupUsageSummary {
   group_id: number
   today_cost: number
   total_cost: number
+  yesterday_cost?: number | null
+  this_week_cost?: number | null
+  this_month_cost?: number | null
   group_usage_source?: 'rollup' | 'realtime' | 'realtime_bootstrapping' | 'degraded' | string
 }
 
@@ -427,6 +499,11 @@ export const groupsAPI = {
   toggleStatus,
   getStats,
   getGroupApiKeys,
+  listCompositeRoutes,
+  createCompositeRoute,
+  updateCompositeRoute,
+  deleteCompositeRoute,
+  previewCompositeRoute,
   getGroupRateMultipliers,
   clearGroupRateMultipliers,
   batchSetGroupRateMultipliers,

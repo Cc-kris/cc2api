@@ -32,6 +32,10 @@ func TestPricingProviderForPlatform(t *testing.T) {
 		"gemini":      {"gemini", "vertex_ai-language-models", "vertex_ai-embedding-models"},
 		"antigravity": {"anthropic"},
 		"grok":        {"xai"},
+		"kimi":        {"moonshot"},
+		"zhipu":       {"zhipu"},
+		"deepseek":    {"deepseek"},
+		"KIMI":        {"moonshot"},
 	}
 	for platform, expected := range tests {
 		actual, ok := PricingProvidersForPlatform(platform)
@@ -66,6 +70,27 @@ func TestPricingServiceModelCatalogSnapshotAggregatesMultipleProviders(t *testin
 	require.NoError(t, err)
 	require.Equal(t, "gemini,vertex_ai-language-models,vertex_ai-embedding-models", snapshot.Provider)
 	require.Equal(t, []string{"gemini-2.5-flash", "gemini-4-argon", "text-embedding-004"}, snapshot.Models)
+}
+
+func TestPricingServiceModelCatalogSnapshotIncludesDomesticProviders(t *testing.T) {
+	pricing := &PricingService{
+		pricingData: map[string]*LiteLLMModelPricing{
+			"kimi-k2":     {LiteLLMProvider: "moonshot"},
+			"glm-5":       {LiteLLMProvider: "zhipu"},
+			"deepseek-v4": {LiteLLMProvider: "deepseek"},
+			"unrelated":   {LiteLLMProvider: "openai"},
+		},
+		localHash: "catalog-checksum",
+	}
+	catalog := NewPricingServiceModelCatalog(pricing)
+	for platform, expected := range map[string]string{
+		"kimi": "kimi-k2", "zhipu": "glm-5", "deepseek": "deepseek-v4",
+	} {
+		snapshot, err := catalog.SnapshotForPlatform(platform)
+		require.NoError(t, err)
+		require.Equal(t, expected, snapshot.Models[0], platform)
+		require.Len(t, snapshot.Models, 1, platform)
+	}
 }
 
 func TestNaturalModelLessOrdersNumbersCaseAndUnicodeDeterministically(t *testing.T) {

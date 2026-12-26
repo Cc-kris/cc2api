@@ -28,6 +28,7 @@ func TestOpenAIGatewayHandlerImages_DisabledGroupRejectsBeforeScheduling(t *test
 		GroupID: &groupID,
 		Group: &service.Group{
 			ID:                   groupID,
+			Platform:             service.PlatformOpenAI,
 			AllowImageGeneration: false,
 		},
 		User: &service.User{ID: 333},
@@ -46,4 +47,36 @@ func TestOpenAIGatewayHandlerImages_DisabledGroupRejectsBeforeScheduling(t *test
 	require.Equal(t, http.StatusForbidden, rec.Code)
 	require.Equal(t, "permission_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
 	require.Contains(t, rec.Body.String(), service.ImageGenerationPermissionMessage())
+	require.True(t, service.HasOpsClientBusinessLimited(c))
+	reason, _ := c.Get(service.OpsClientBusinessLimitedReasonKey)
+	require.Equal(t, service.OpsClientBusinessLimitedReasonLocalFeatureGate, reason)
+}
+
+func TestOpenAIGatewayHandlerImages_CompositeDisabledRejectsBeforeParsing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewBufferString("not-json"))
+	groupID := int64(112)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+		ID: 223, GroupID: &groupID,
+		Group: &service.Group{ID: groupID, Platform: service.PlatformComposite, AllowImageGeneration: false},
+		User:  &service.User{ID: 334},
+	})
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 334, Concurrency: 1})
+	h := &OpenAIGatewayHandler{
+		gatewayService:      &service.OpenAIGatewayService{},
+		billingCacheService: &service.BillingCacheService{},
+		apiKeyService:       &service.APIKeyService{},
+		concurrencyHelper:   &ConcurrencyHelper{concurrencyService: &service.ConcurrencyService{}},
+	}
+
+	h.Images(c)
+
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	require.Equal(t, "permission_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+	require.Contains(t, rec.Body.String(), service.ImageGenerationPermissionMessage())
+	require.True(t, service.HasOpsClientBusinessLimited(c))
+	reason, _ := c.Get(service.OpsClientBusinessLimitedReasonKey)
+	require.Equal(t, service.OpsClientBusinessLimitedReasonLocalFeatureGate, reason)
 }

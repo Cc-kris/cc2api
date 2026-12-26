@@ -104,6 +104,46 @@ describe('AccountUsageCell', () => {
     })
   })
 
+  it('discards usage from a previous lite row without clearing the current request loading state (V09-T35)', async () => {
+    let resolveOld!: (usage: AccountUsageInfo) => void
+    let resolveNew!: (usage: AccountUsageInfo) => void
+    getUsage.mockReturnValueOnce(new Promise<AccountUsageInfo>(resolve => { resolveOld = resolve }))
+      .mockReturnValueOnce(new Promise<AccountUsageInfo>(resolve => { resolveNew = resolve }))
+    const wrapper = mount(AccountUsageCell, {
+      props: { account: makeAccount({ id: 3501, platform: 'openai', extra: {} }) },
+      global: { stubs: { UsageProgressBar: true } }
+    })
+    await flushPromises()
+    await wrapper.setProps({ account: makeAccount({ id: 3502, platform: 'openai', extra: {} }) })
+    await flushPromises()
+    expect(getUsage.mock.calls.map(([id]) => id)).toEqual([3501, 3502])
+    resolveOld({ five_hour: { utilization: 99, resets_at: null } })
+    await flushPromises()
+    expect(wrapper.findAll('usage-progress-bar-stub')).toHaveLength(0)
+    resolveNew({ five_hour: { utilization: 25, resets_at: null } })
+    await flushPromises()
+    expect(wrapper.get('usage-progress-bar-stub').attributes('utilization')).toBe('25')
+    wrapper.unmount()
+  })
+
+  it('keeps fresh usage after an older refresh-key response arrives for the same lite row (V09-T35)', async () => {
+    let resolveOld!: (usage: AccountUsageInfo) => void
+    getUsage.mockReturnValueOnce(new Promise<AccountUsageInfo>(resolve => { resolveOld = resolve }))
+      .mockResolvedValueOnce({ five_hour: { utilization: 30, resets_at: null } })
+    const row = makeAccount({ id: 3503, platform: 'openai', extra: { codex_5h_used_percent: 10 } })
+    const wrapper = mount(AccountUsageCell, {
+      props: { account: row }, global: { stubs: { UsageProgressBar: true } }
+    })
+    await flushPromises()
+    await wrapper.setProps({ account: { ...row, extra: { codex_5h_used_percent: 30 } } })
+    await flushPromises()
+    expect(wrapper.get('usage-progress-bar-stub').attributes('utilization')).toBe('30')
+    resolveOld({ five_hour: { utilization: 99, resets_at: null } })
+    await flushPromises()
+    expect(wrapper.get('usage-progress-bar-stub').attributes('utilization')).toBe('30')
+    wrapper.unmount()
+  })
+
   it('renders Grok billing, local usage and native quota snapshots', async () => {
     getUsage.mockResolvedValue({
       subscription_tier: 'SuperGrok',
@@ -331,6 +371,40 @@ describe('AccountUsageCell', () => {
     expect(wrapper.text()).toContain('71/100')
     expect(beginRowUpdate).not.toHaveBeenCalled()
     expect(getUsage).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['anthropic', 'oauth'],
+    ['anthropic', 'setup-token'],
+    ['openai', 'oauth']
+  ] as const)('keeps %s %s values mounted and disables queries during a refresh', async (platform, type) => {
+    let finish!: (data: unknown) => void
+    getUsage.mockResolvedValueOnce({ five_hour: { utilization: 21, resets_at: null } })
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const resetCell = { template: '<div><slot name="pre-actions" /></div>' }
+    const wrapper = mount(AccountUsageCell, {
+      props: { account: makeAccount({ id: 3802, platform, type }) },
+      global: { stubs: { ClaudeResetCreditsCell: resetCell, OpenAIQuotaResetCell: resetCell } }
+    })
+    await flushPromises()
+    const bar = wrapper.getComponent(UsageProgressBar).element
+    const button = wrapper.get('button')
+    await wrapper.setProps({ manualRefreshToken: 1 })
+    await flushPromises()
+    expect(wrapper.getComponent(UsageProgressBar).element).toBe(bar)
+    expect(wrapper.text()).toContain('21%')
+    expect(wrapper.find('.animate-pulse').exists()).toBe(false)
+    expect(wrapper.attributes('aria-busy')).toBe('true')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.get('svg').classes()).toContain('animate-spin')
+    finish({ five_hour: { utilization: 44, resets_at: null } })
+    await flushPromises()
+    expect(wrapper.getComponent(UsageProgressBar).element).toBe(bar)
+    expect(wrapper.text()).toContain('44%')
+    expect(wrapper.attributes('aria-busy')).toBe('false')
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(button.get('svg').classes()).not.toContain('animate-spin')
     wrapper.unmount()
   })
 
@@ -916,6 +990,71 @@ describe('AccountUsageCell', () => {
 		expect(wrapper.text()).toContain('0')
 		expect(wrapper.text()).toContain('A $0.00')
 		expect(wrapper.text()).toContain('U $0.00')
+  })
+
+  it('Vertex 账号不设上限时不显示配额进度条', async () => {
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({
+          id: 4011,
+          platform: 'gemini',
+          type: 'service_account',
+          credentials: { tier_id: 'vertex', project_id: 'vertex-proj', location: 'global' },
+          extra: {}
+        }),
+        todayStats: {
+          requests: 3,
+          tokens: 1200,
+          cost: 0.42,
+          standard_cost: 0.42,
+          user_cost: 0.5
+        }
+      },
+      global: {
+        stubs: {
+          UsageProgressBar: true,
+          AccountQuotaInfo: true
+        }
+      }
+    })
+
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('A $0.42')
+    expect(wrapper.findAll('usage-progress-bar-stub')).toHaveLength(0)
+    expect(getUsage).not.toHaveBeenCalled()
+  })
+
+  it('Vertex 账号设置了配额上限时显示配额进度条', async () => {
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({
+          id: 4012,
+          platform: 'gemini',
+          type: 'service_account',
+          credentials: { tier_id: 'vertex', project_id: 'vertex-proj', location: 'global' },
+          extra: { quota_daily_start: new Date().toISOString() },
+          quota_used: 123.456,
+          quota_limit: 500,
+          quota_daily_limit: 50,
+          quota_daily_used: 12.5
+        }),
+        todayStats: null,
+        todayStatsLoading: false
+      },
+      global: {
+        stubs: {
+          UsageProgressBar: true,
+          AccountQuotaInfo: true
+        }
+      }
+    })
+
+    await flushPromises()
+
+    const bars = wrapper.findAll('usage-progress-bar-stub')
+    expect(bars.map((bar) => bar.attributes('label'))).toEqual(['1d', 'total'])
+    expect(getUsage).not.toHaveBeenCalled()
   })
 
   it('hides native Grok request/token bars when weekly billing is present and falls back to monthly local usage', async () => {

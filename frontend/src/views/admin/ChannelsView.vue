@@ -324,15 +324,15 @@
               </div>
             </div>
 
-            <!-- Web Search Emulation (Anthropic only, hidden when global disabled) -->
-            <div v-if="section.platform === 'anthropic' && webSearchGlobalEnabled" class="border-t border-gray-200 pt-3 dark:border-dark-600">
+            <!-- Web Search Emulation (supported platforms only, hidden when global disabled) -->
+            <div v-if="supportsChannelWebSearchEmulation(section.platform) && webSearchGlobalEnabled" class="border-t border-gray-200 pt-3 dark:border-dark-600">
               <div class="flex items-center justify-between">
                 <div>
                   <label class="text-xs font-medium text-gray-700 dark:text-gray-300">
                     {{ t('admin.channels.form.webSearchEmulation') }}
                   </label>
                   <p class="mt-0.5 text-[11px] text-red-500 dark:text-red-400">
-                    {{ t('admin.channels.form.webSearchEmulationHint') }}
+                    {{ t('admin.channels.form.webSearchEmulationHint', { platform: platformName(section.platform) }) }}
                   </p>
                 </div>
                 <Toggle v-model="section.web_search_emulation" />
@@ -436,9 +436,10 @@
                 <label class="input-label text-xs mb-0">{{ t('admin.channels.form.modelPricing', 'Model Pricing') }}</label>
                 <div class="flex items-center gap-2">
                   <button
+                    v-if="supportsPricingModelSync(section.platform)"
                     type="button"
                     @click="syncLatestModels(sIdx)"
-                    :disabled="syncingPlatform === section.platform"
+                    :disabled="!!syncingPlatform"
                     class="text-xs text-gray-500 hover:text-primary-600 disabled:opacity-50"
                   >
                     {{ syncingPlatform === section.platform ? t('admin.channels.form.syncingModels') : t('admin.channels.form.syncLatestModels') }}
@@ -646,11 +647,16 @@ import { extractApiErrorMessage } from '@/utils/apiError'
 import { adminAPI } from '@/api/admin'
 import type { Channel, ChannelModelPricing, CreateChannelRequest, UpdateChannelRequest, AccountStatsPricingRule } from '@/api/admin/channels'
 import type { PricingFormEntry } from '@/components/admin/channel/types'
-import { mTokToPerToken, perTokenToMTok, apiIntervalsToForm, formIntervalsToAPI, findModelConflict, validateIntervals } from '@/components/admin/channel/types'
+import { mTokToPerToken, perTokenToMTok, apiIntervalsToForm, formIntervalsToAPI, findModelConflict, validateIntervals, formReasoningEffortToAPI } from '@/components/admin/channel/types'
 import type { AdminGroup, GroupPlatform } from '@/types'
 import type { Column } from '@/components/common/types'
 import { platformTextClass, platformBadgeLightClass, platformLabel } from '@/utils/platformColors'
-import { listGroupPlatforms } from '@/constants/platformCatalog'
+import {
+  listGroupPlatforms,
+  supportsChannelWebSearchEmulation,
+  supportsPricingModelSync,
+  type ChannelWebSearchPlatform,
+} from '@/constants/platformCatalog'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -897,8 +903,9 @@ function addPricingEntry(sectionIdx: number) {
 const syncingPlatform = ref<string | null>(null)
 
 async function syncLatestModels(sectionIdx: number) {
-  const platform = form.platforms[sectionIdx].platform
-  if (syncingPlatform.value) return
+  const section = form.platforms[sectionIdx]
+  if (!section || syncingPlatform.value || !supportsPricingModelSync(section.platform)) return
+  const platform = section.platform
   syncingPlatform.value = platform
   try {
     const result = await adminAPI.channels.syncPricingModels(platform)
@@ -1150,19 +1157,23 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
         intervals: formIntervalsToAPI(entry.intervals || []),
         time_pricing: entry.time_pricing || null,
         fast_multiplier: entry.fast_multiplier != null && entry.fast_multiplier !== '' ? Number(entry.fast_multiplier) : null,
-        flex_multiplier: entry.flex_multiplier != null && entry.flex_multiplier !== '' ? Number(entry.flex_multiplier) : null
+        flex_multiplier: entry.flex_multiplier != null && entry.flex_multiplier !== '' ? Number(entry.flex_multiplier) : null,
+        reasoning_effort_multipliers: formReasoningEffortToAPI(entry.reasoning_effort_multipliers)
       })
     }
   }
 
-  // Collect web_search_emulation (only anthropic platform supports it)
-  // Always write the key so that disabling in the UI correctly sets platform to false,
-  // rather than leaving a stale true value from the cloned features_config.
-  const wsEmulation: Record<string, boolean> = {}
-  for (const section of form.platforms) {
-    if (!section.enabled) continue
-    if (section.platform === 'anthropic') {
-      wsEmulation[section.platform] = !!section.web_search_emulation
+  // Collect web_search_emulation only when the global toggle is enabled (so the UI controls it)
+  // and strictly for backend-supported platforms (['anthropic', 'openai']).
+  // Otherwise omit the key so the backend inherits the saved per-platform configuration.
+  const wsEmulation: Partial<Record<ChannelWebSearchPlatform, boolean>> = {}
+  if (webSearchGlobalEnabled.value) {
+    for (const section of form.platforms) {
+      if (!section.enabled) continue
+      const normalizedPlatform = section.platform?.trim().toLowerCase()
+      if (supportsChannelWebSearchEmulation(normalizedPlatform)) {
+        wsEmulation[normalizedPlatform] = !!section.web_search_emulation
+      }
     }
   }
   if (Object.keys(wsEmulation).length > 0) {
@@ -1171,33 +1182,27 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
     delete featuresConfig.web_search_emulation
   }
 
-  const codexImageGenerationBridge: Record<string, boolean | number> = {}
-  for (const section of form.platforms) {
-    if (!section.enabled) continue
-    if (section.platform === 'openai') {
-      codexImageGenerationBridge[section.platform] = !!section.codex_image_generation_bridge
-      if (section.codex_image_generation_bridge && section.codex_image_orchestrator_group_id) {
-        codexImageGenerationBridge.orchestrator_group_id = section.codex_image_orchestrator_group_id
-      }
+  // Only update codex_image_generation_bridge when the OpenAI section is active in the form;
+  // otherwise keep the cloned value from editingChannel.features_config so unrelated edits
+  // do not wipe saved configuration on the backend (which replaces ordinary feature keys).
+  const openAISection = form.platforms.find(section => section.enabled && section.platform === 'openai')
+  if (openAISection) {
+    const codexImageGenerationBridge: Record<string, boolean | number> = {
+      openai: !!openAISection.codex_image_generation_bridge,
     }
-  }
-  if (Object.keys(codexImageGenerationBridge).length > 0) {
+    if (openAISection.codex_image_generation_bridge && openAISection.codex_image_orchestrator_group_id) {
+      codexImageGenerationBridge.orchestrator_group_id = openAISection.codex_image_orchestrator_group_id
+    }
     featuresConfig.codex_image_generation_bridge = codexImageGenerationBridge
-  } else {
-    delete featuresConfig.codex_image_generation_bridge
   }
 
-  const bedrockCCCompat: Record<string, boolean> = {}
-  for (const section of form.platforms) {
-    if (!section.enabled) continue
-    if (section.platform === 'anthropic') {
-      bedrockCCCompat[section.platform] = !!section.bedrock_cc_compat
+  // Only update bedrock_cc_compat when the Anthropic section is active in the form;
+  // otherwise keep the cloned value from editingChannel.features_config.
+  const anthropicSection = form.platforms.find(section => section.enabled && section.platform === 'anthropic')
+  if (anthropicSection) {
+    featuresConfig.bedrock_cc_compat = {
+      anthropic: !!anthropicSection.bedrock_cc_compat,
     }
-  }
-  if (Object.keys(bedrockCCCompat).length > 0) {
-    featuresConfig.bedrock_cc_compat = bedrockCCCompat
-  } else {
-    delete featuresConfig.bedrock_cc_compat
   }
 
   return { group_ids, model_pricing, model_mapping, features_config: featuresConfig }
@@ -1249,13 +1254,17 @@ function apiToForm(channel: Channel): PlatformSection[] {
         intervals: apiIntervalsToForm(p.intervals || []),
         time_pricing: p.time_pricing || null,
         fast_multiplier: p.fast_multiplier,
-        flex_multiplier: p.flex_multiplier
+        flex_multiplier: p.flex_multiplier,
+        reasoning_effort_multipliers: p.reasoning_effort_multipliers ?? null
       } as PricingFormEntry))
 
     // Read web_search_emulation from features_config
     const fc = channel.features_config
-    const wsEmulation = fc?.web_search_emulation as Record<string, boolean> | undefined
-    const webSearchEnabled = wsEmulation?.[platform] === true
+    const wsEmulation = fc?.web_search_emulation && typeof fc.web_search_emulation === 'object' && !Array.isArray(fc.web_search_emulation)
+      ? (fc.web_search_emulation as Record<string, unknown>)
+      : undefined
+    const normalizedPlatform = platform?.trim().toLowerCase()
+    const webSearchEnabled = supportsChannelWebSearchEmulation(normalizedPlatform) && wsEmulation?.[normalizedPlatform] === true
     const codexImageGenerationBridge = fc?.codex_image_generation_bridge as Record<string, boolean | number> | undefined
     const codexImageGenerationBridgeEnabled = codexImageGenerationBridge?.[platform] === true
     const rawOrchestratorGroupID = codexImageGenerationBridge?.orchestrator_group_id
@@ -1575,7 +1584,9 @@ async function handleSubmit() {
       if (intervalErr) {
         const platformLabel = platformName(section.platform)
         const modelLabel = entry.models.join(', ') || t('admin.channels.form.unnamed')
-        appStore.showError(`${platformLabel} - ${modelLabel}: ${intervalErr}`)
+        const field = intervalErr.field ? t(`admin.channels.intervalValidation.fields.${intervalErr.field}`) : undefined
+        const error = t(intervalErr.key, { ...intervalErr.params, field })
+        appStore.showError(t('admin.channels.intervalValidation.withContext', { platform: platformLabel, model: modelLabel, error }))
         activeTab.value = section.platform
         return
       }

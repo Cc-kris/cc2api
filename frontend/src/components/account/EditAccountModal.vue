@@ -67,6 +67,20 @@
       </div>
 
       <div
+        v-if="isOpenAIUserOAuth"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+        data-testid="openai-plan-type-section"
+      >
+        <label class="input-label">{{ t('admin.accounts.openai.planTypeOverride') }}</label>
+        <p class="input-hint">{{ t('admin.accounts.openai.planTypeOverrideDesc') }}</p>
+        <Select
+          v-model="openaiPlanTypeOverride"
+          :options="openaiPlanTypeOptions"
+          data-testid="openai-plan-type-select"
+        />
+      </div>
+
+      <div
         v-if="account.platform === 'openai' && teamWorkspaceStatusError"
         class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm dark:border-red-800 dark:bg-red-900/20"
       >
@@ -120,6 +134,12 @@
                       ? 'https://api.x.ai/v1'
                     : account.platform === 'seedace'
                       ? 'https://ai.silkroadai.io/v1'
+                    : account.platform === 'kimi'
+                      ? (cnQuotaForm.accountMode === 'coding'
+                          ? 'https://api.kimi.com/coding/v1'
+                          : 'https://api.moonshot.cn')
+                    : account.platform === 'ollama'
+                      ? 'https://ollama.com'
                     : 'https://api.anthropic.com'
             "
           />
@@ -129,6 +149,22 @@
             class="mt-2"
             @select="editBaseUrl = $event"
           />
+          <div
+            v-if="account.platform === 'kimi' && cnQuotaForm.accountMode !== 'coding'"
+            class="mt-2 flex flex-wrap gap-2"
+            data-testid="kimi-payg-base-url-presets"
+          >
+            <button
+              v-for="preset in KIMI_PAYG_BASE_URL_PRESETS"
+              :key="preset.url"
+              type="button"
+              data-testid="kimi-base-url-preset"
+              class="rounded-lg bg-gray-100 px-3 py-1 text-xs text-gray-700 transition-colors hover:bg-primary-50 hover:text-primary-700 dark:bg-dark-600 dark:text-gray-300 dark:hover:bg-primary-900/30 dark:hover:text-primary-400"
+              @click="editBaseUrl = preset.url"
+            >
+              {{ t(`admin.accounts.kimi.presets.${preset.labelKey}`) }} ({{ preset.url }})
+            </button>
+          </div>
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.apiKey') }}</label>
@@ -156,6 +192,12 @@
           />
           <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
         </div>
+        <OllamaCloudSessionField
+          v-if="showOllamaCloudSession"
+          v-model="ollamaCloudSession"
+          v-model:remove="removeOllamaCloudSession"
+          :configured="account.credentials_status?.has_session_cookie"
+        />
 
         <div v-if="isDomesticOpenAICompatiblePlatform(account.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
           <label class="input-label">协议模式</label>
@@ -165,11 +207,18 @@
             <option value="anthropic">Anthropic Messages</option>
             <option value="responses">Responses</option>
           </select>
-          <p class="input-hint">固定 Anthropic 使用对应 Messages 地址；DeepSeek Responses 使用对应地址；Kimi/智谱 Responses 经 Chat 地址受控桥接。</p>
+          <p class="input-hint">{{ t('admin.accounts.cnProtocolHint') }}</p>
           <input v-model.trim="apiBaseUrls.chat_completions" type="url" class="input" placeholder="Chat Completions endpoint base URL" />
           <input v-model.trim="apiBaseUrls.anthropic" type="url" class="input" placeholder="Anthropic Messages endpoint base URL" />
-          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" placeholder="Responses endpoint base URL（仅 DeepSeek 原生使用）" />
+          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" :placeholder="t('admin.accounts.cnResponsesBaseUrlPlaceholder')" />
         </div>
+        <CNQuotaFields
+          v-if="isDomesticOpenAICompatiblePlatform(account.platform)"
+          v-model="cnQuotaForm"
+          :platform="account.platform"
+          id="edit-cn-quota"
+          @mode-change="updateEditCNQuotaMode"
+        />
 
         <div v-if="account.platform === 'seedace'" class="rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
           <div class="flex items-center justify-between">
@@ -316,7 +365,7 @@
                   v-model="mapping.from"
                   type="text"
                   class="input flex-1"
-                  :placeholder="t('admin.accounts.requestModel')"
+                  :placeholder="account.platform === 'kimi' ? t('admin.accounts.kimi.requestModelPlaceholder') : t('admin.accounts.requestModel')"
                 />
                 <svg
                   class="h-4 w-4 flex-shrink-0 text-gray-400"
@@ -335,7 +384,7 @@
                   v-model="mapping.to"
                   type="text"
                   class="input flex-1"
-                  :placeholder="t('admin.accounts.actualModel')"
+                  :placeholder="account.platform === 'kimi' ? t('admin.accounts.kimi.actualModelPlaceholder') : t('admin.accounts.actualModel')"
                 />
                 <button
                   type="button"
@@ -353,6 +402,15 @@
                 </button>
               </div>
             </div>
+
+            <p
+              v-if="modelMappingValidationMessage"
+              data-testid="edit-model-mapping-error"
+              role="alert"
+              class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+            >
+              {{ modelMappingValidationMessage }}
+            </p>
 
             <button
               type="button"
@@ -670,6 +728,7 @@
         </div>
         <HeaderOverrideEditor
           v-if="headerOverrideEnabled"
+          :platform="account.platform"
           :rows="headerOverrideRows"
           @update:rows="headerOverrideRows = $event"
         />
@@ -797,6 +856,15 @@
               </div>
             </div>
 
+            <p
+              v-if="modelMappingValidationMessage"
+              data-testid="edit-model-mapping-error"
+              role="alert"
+              class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+            >
+              {{ modelMappingValidationMessage }}
+            </p>
+
             <button
               type="button"
               @click="addModelMapping"
@@ -847,8 +915,30 @@
 
       <!-- Vertex Service Account -->
       <div v-if="(account.platform === 'gemini' || account.platform === 'anthropic') && account.type === 'service_account'" class="space-y-4">
+        <div v-if="isVertexAPIKeyMode">
+          <label class="input-label">API Key</label>
+          <input
+            v-model="editVertexApiKey"
+            type="password"
+            class="input font-mono"
+            data-testid="edit-vertex-api-key-input"
+            :placeholder="t('admin.accounts.leaveEmptyToKeep')"
+          />
+          <p class="input-hint">{{ t('admin.accounts.vertexApiKeyHint') }}</p>
+        </div>
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
+          <div v-if="isVertexAPIKeyMode">
+            <label class="input-label">Project ID</label>
+            <input
+              v-model="editVertexProjectId"
+              type="text"
+              class="input font-mono"
+              data-testid="edit-vertex-api-key-project-id-input"
+              :placeholder="t('admin.accounts.vertexApiKeyProjectIdPlaceholder')"
+            />
+            <p class="input-hint">{{ t('admin.accounts.vertexApiKeyProjectIdHint') }}</p>
+          </div>
+          <div v-else>
             <label class="input-label">Project ID</label>
             <input
               v-model="editVertexProjectId"
@@ -859,7 +949,7 @@
             />
             <p class="input-hint">{{ t('admin.accounts.vertexSaJsonEditHint') }}</p>
           </div>
-          <div>
+          <div v-if="!isVertexAPIKeyMode || editVertexProjectId.trim()">
             <label class="input-label">Location</label>
             <select
               v-model="editVertexLocation"
@@ -1033,6 +1123,15 @@
               </div>
             </div>
 
+            <p
+              v-if="modelMappingValidationMessage"
+              data-testid="edit-model-mapping-error"
+              role="alert"
+              class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+            >
+              {{ modelMappingValidationMessage }}
+            </p>
+
             <button
               type="button"
               @click="addModelMapping"
@@ -1204,6 +1303,14 @@
                 <Icon name="trash" size="sm" />
               </button>
             </div>
+            <p
+              v-if="modelMappingValidationMessage"
+              data-testid="edit-bedrock-model-mapping-error"
+              role="alert"
+              class="mb-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+            >
+              {{ modelMappingValidationMessage }}
+            </p>
             <button type="button" @click="modelMappings.push({ from: '', to: '' })" class="btn btn-secondary text-sm">
               + {{ t('admin.accounts.addMapping') }}
             </button>
@@ -1331,6 +1438,14 @@
               {{ isSyncingAntigravityUpstream ? t('admin.accounts.syncUpstreamModelsLoading') : t('admin.accounts.syncUpstreamModels') }}
             </button>
           </div>
+          <p
+            v-if="antigravityUpstreamSyncError"
+            data-testid="antigravity-upstream-sync-error"
+            role="alert"
+            class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+          >
+            {{ antigravityUpstreamSyncError }}
+          </p>
 
           <div v-if="antigravityModelMappings.length > 0" class="mb-3 space-y-2">
             <div
@@ -1385,6 +1500,15 @@
               </p>
             </div>
           </div>
+
+          <p
+            v-if="antigravityModelMappingValidationMessage"
+            data-testid="edit-antigravity-model-mapping-error"
+            role="alert"
+            class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+          >
+            {{ antigravityModelMappingValidationMessage }}
+          </p>
 
           <button
             type="button"
@@ -1685,6 +1809,27 @@
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <label class="input-label">{{ t('admin.accounts.expiresAt') }}</label>
         <input v-model="expiresAtInput" type="datetime-local" class="input" />
+        <div class="mt-2 flex flex-wrap gap-1.5">
+          <button
+            v-for="preset in expiryPresets"
+            :key="preset.months"
+            type="button"
+            :data-testid="`expires-preset-${preset.months}m`"
+            class="rounded-md border border-gray-200 px-2.5 py-1 text-xs text-gray-700 transition-colors hover:bg-gray-100 dark:border-dark-500 dark:text-gray-300 dark:hover:bg-dark-600"
+            @click="applyExpiryPreset(preset.months)"
+          >
+            {{ t(preset.labelKey) }}
+          </button>
+          <button
+            v-if="form.expires_at !== null"
+            type="button"
+            data-testid="expires-preset-clear"
+            class="rounded-md border border-gray-200 px-2.5 py-1 text-xs text-gray-500 transition-colors hover:bg-gray-100 dark:border-dark-500 dark:text-gray-400 dark:hover:bg-dark-600"
+            @click="clearExpiry"
+          >
+            {{ t('admin.accounts.expiresAtClear') }}
+          </button>
+        </div>
         <p class="input-hint">{{ t('admin.accounts.expiresAtHint') }}</p>
       </div>
 
@@ -1932,9 +2077,9 @@
           @update:quotaNotifyTotalThresholdType="quotaNotifyState.total.thresholdType = $event"
         />
       </div>
-      <!-- 配额控制 (非 Anthropic apikey/bedrock) -->
+      <!-- 配额控制 (非 Anthropic apikey/bedrock，以及 Vertex service_account) -->
       <div
-        v-else-if="account?.type === 'apikey' || account?.type === 'bedrock'"
+        v-else-if="supportsAccountQuota(account?.type)"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
         <div class="mb-3">
@@ -2665,11 +2810,13 @@
         </div>
       </div>
 
-      <!-- Group Selection - 仅标准模式显示 -->
+      <!-- Group Selection -->
       <GroupSelector
-        v-if="!authStore.isSimpleMode"
+        :simple-mode="authStore.isSimpleMode"
+        :groups-ready="groupsReady"
         v-model="form.group_ids"
-        :groups="groups"
+        :groups="selectableGroups"
+        :bound-group-ids="initialBoundGroupIds"
         :platform="account?.platform"
         :mixed-scheduling="mixedScheduling"
         data-tour="account-form-groups"
@@ -2729,16 +2876,20 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, useId, watch } from 'vue'
+import { ref, reactive, computed, useId, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import WebSearchEmulationField from './WebSearchEmulationField.vue'
+import CNQuotaFields from './CNQuotaFields.vue'
+import OllamaCloudSessionField from './OllamaCloudSessionField.vue'
+import { canConfigureOllamaCloudSession, setOllamaCloudSession } from '@/utils/ollamaCloudUsage'
+import { applyCNQuotaForm, readCNQuotaForm, type CNQuotaForm } from './cnQuotaCredentials'
 import { readAccountWebSearchEmulation, supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
 import type { GrokMediaEligibilityMode, GrokMediaEligibilityState } from '@/api/admin/accounts'
 import { useQuotaNotifyState } from '@/composables/useQuotaNotifyState'
-import type { Account, Proxy, AdminGroup, CheckMixedChannelResponse, OpenAICompactMode, OpenAIResponsesMode, OpenAIEndpointCapability, OpenAIStructuredOutputMode } from '@/types'
+import type { Account, Proxy, SimpleModeGroupReference, CheckMixedChannelResponse, OpenAICompactMode, OpenAIResponsesMode, OpenAIEndpointCapability, OpenAIStructuredOutputMode } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
@@ -2767,15 +2918,22 @@ import {
   applyAntigravityProjectID,
   applyHeaderOverride,
   applyInterceptWarmup,
+  buildPlanTypeOptions,
   isCustomGrokBaseUrl,
   isHeaderOverrideCapable,
+  isKimiCodingOfficialBaseURL,
+  isKimiPaygOfficialBaseURL,
+  isOpenAIUserOAuthAccount,
   isValidGrokUpstreamBaseUrl,
+  KIMI_PAYG_BASE_URL_PRESETS,
+  readPlanType,
   splitHeaderOverridesObject,
   validateHeaderOverrideRows,
   type HeaderOverrideRow
 } from '@/components/account/credentialsBuilder'
-import { formatDateTime, formatDateTimeLocalInput, parseDateTimeLocalInput } from '@/utils/format'
+import { addMonthsToTimestamp, formatDateTime, formatDateTimeLocalInput, parseDateTimeLocalInput } from '@/utils/format'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
+import { supportsAccountQuota } from '@/utils/accountQuota'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -2791,18 +2949,23 @@ import {
   getPresetMappingsByPlatform,
   commonErrorCodes,
   buildModelMappingObject,
+  formatAccountModelMappingApiError,
+  formatModelMappingViolation,
   splitModelMappingObject,
-  isValidWildcardPattern
+  isValidWildcardPattern,
+  validateModelMappingEntries
 } from '@/composables/useModelWhitelist'
+import { extractApiErrorMessage } from '@/utils/apiError'
 
 interface Props {
   show: boolean
   account: Account | null
   proxies: Proxy[]
-  groups: AdminGroup[]
+  groups: SimpleModeGroupReference[]
+  groupsReady?: boolean
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), { groupsReady: true })
 const emit = defineEmits<{
   close: []
   updated: [account: Account]
@@ -2811,13 +2974,35 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
+const initialBoundGroupIds = computed(() => {
+  const ids = new Set<number>()
+  for (const group of props.account?.groups ?? []) {
+    ids.add(group.id)
+  }
+  for (const id of props.account?.group_ids ?? []) {
+    ids.add(id)
+  }
+  return Array.from(ids)
+})
+
+const selectableGroups = computed(() => {
+  // The all-groups endpoint lists active groups only. Keep existing inactive/unavailable
+  // bindings visible in both standard and simple modes so users can inspect or unbind them.
+  const availableIds = new Set(props.groups.map(group => group.id))
+  return [...props.groups, ...(props.account?.groups ?? []).filter(group => !availableIds.has(group.id))]
+})
 
 // Platform-specific hint for Base URL
 const baseUrlHint = computed(() => {
   if (!props.account) return t('admin.accounts.baseUrlHint')
   if (props.account.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
   if (props.account.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
-  if (props.account.platform === 'grok') return ''
+  if (props.account.platform === 'kimi') {
+    return cnQuotaForm.value.accountMode === 'coding'
+      ? t('admin.accounts.kimi.codingBaseUrlHint')
+      : t('admin.accounts.kimi.baseUrlHint')
+  }
+  if (props.account.platform === 'grok' || props.account.platform === 'ollama') return ''
   return t('admin.accounts.baseUrlHint')
 })
 
@@ -2854,9 +3039,12 @@ const teamWorkspaceStatusError = ref(false)
 const editBaseUrl = ref('https://api.anthropic.com')
 const apiProtocol = ref<'adaptive' | 'chat_completions' | 'anthropic' | 'responses'>('adaptive')
 const apiBaseUrls = reactive({ chat_completions: '', anthropic: '', responses: '' })
+const cnQuotaForm = ref<CNQuotaForm>(readCNQuotaForm())
 const isDomesticOpenAICompatiblePlatform = (platform: string): boolean =>
   platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek'
 const editApiKey = ref('')
+const ollamaCloudSession = ref('')
+const removeOllamaCloudSession = ref(false)
 // Bedrock credentials
 const editBedrockAccessKeyId = ref('')
 const editBedrockSecretAccessKey = ref('')
@@ -2867,6 +3055,12 @@ const editBedrockApiKeyValue = ref('')
 const editVertexProjectId = ref('')
 const editVertexClientEmail = ref('')
 const editVertexLocation = ref('us-central1')
+const editVertexApiKey = ref('')
+const isVertexAPIKeyMode = computed(() =>
+  props.account?.platform === 'gemini' &&
+  props.account?.type === 'service_account' &&
+  (props.account?.credentials as Record<string, unknown>)?.auth_mode === 'apikey'
+)
 const isBedrockAPIKeyMode = computed(() =>
   props.account?.type === 'bedrock' &&
   (props.account?.credentials as Record<string, unknown>)?.auth_mode === 'apikey'
@@ -2958,6 +3152,40 @@ const antigravityModelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist'
 const antigravityWhitelistModels = ref<string[]>([])
 const antigravityModelMappings = ref<ModelMapping[]>([])
 const isSyncingAntigravityUpstream = ref(false)
+const antigravityUpstreamSyncError = ref('')
+let antigravityUpstreamSyncVersion = 0
+let genericUpstreamSyncVersion = 0
+
+const invalidateAntigravityUpstreamSync = () => {
+  antigravityUpstreamSyncVersion += 1
+  isSyncingAntigravityUpstream.value = false
+  antigravityUpstreamSyncError.value = ''
+}
+
+const invalidateGenericUpstreamSync = () => {
+  genericUpstreamSyncVersion += 1
+  fetchingUpstreamModels.value = false
+}
+
+onUnmounted(() => {
+  invalidateAntigravityUpstreamSync()
+  invalidateGenericUpstreamSync()
+})
+
+const modelMappingValidationMessage = computed(() => {
+  if (isOpenAIModelRestrictionDisabled.value) return ''
+  const issues = validateModelMappingEntries(
+    modelRestrictionMode.value,
+    allowedModels.value,
+    modelMappings.value
+  )
+  return issues[0] ? formatModelMappingViolation(issues[0].violation, t) : ''
+})
+
+const antigravityModelMappingValidationMessage = computed(() => {
+  const issues = validateModelMappingEntries('mapping', [], antigravityModelMappings.value)
+  return issues[0] ? formatModelMappingViolation(issues[0].violation, t) : ''
+})
 const tempUnschedEnabled = ref(false)
 const tempUnschedRules = ref<TempUnschedRuleForm[]>([])
 const getModelMappingKey = createStableObjectKeyResolver<ModelMapping>('edit-model-mapping')
@@ -3016,6 +3244,15 @@ const codexCLIOnlyEnabled = ref(false)
 type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
 const codexIdentityMode = ref<'off' | 'device' | 'session' | 'full'>('off')
+const openaiPlanTypeOverride = ref('')
+const isOpenAIUserOAuth = computed(() => isOpenAIUserOAuthAccount(props.account))
+const openaiPlanTypeOptions = computed(() =>
+  buildPlanTypeOptions(
+    openaiPlanTypeOverride.value,
+    t('admin.accounts.openai.planTypeAuto'),
+    t('admin.accounts.openai.planTypeAbnormal')
+  )
+)
 const anthropicPassthroughEnabled = ref(false)
 const seedaceUrlRelayEnabled = ref(true)
 const webSearchEmulationMode = ref<WebSearchEmulationMode>('default')
@@ -3302,13 +3539,59 @@ const tempUnschedPresets = computed(() => [
   }
 ])
 
+const defaultDomesticBaseURL = (platform: string, mode: 'payg' | 'coding') => {
+  if (platform === 'kimi') return mode === 'coding' ? 'https://api.kimi.com/coding/v1' : 'https://api.moonshot.cn'
+  if (platform === 'zhipu') return mode === 'coding' ? 'https://open.bigmodel.cn/api/coding/paas/v4' : 'https://open.bigmodel.cn/api/paas'
+  return 'https://api.deepseek.com'
+}
+
+const updateEditCNQuotaMode = (mode: 'payg' | 'coding') => {
+  if (!props.account || props.account.platform === 'deepseek') return
+  const platform = props.account.platform
+  const previous: 'payg' | 'coding' = mode === 'coding' ? 'payg' : 'coding'
+  const oldDefault = defaultDomesticBaseURL(platform, previous)
+  const nextDefault = defaultDomesticBaseURL(platform, mode)
+  const shouldReplace = (current: string, replaceEmpty = true): boolean => {
+    const trimmed = current.trim()
+    if (!trimmed) return replaceEmpty
+    if (trimmed === oldDefault) return true
+    if (platform === 'kimi') {
+      return mode === 'coding'
+        ? isKimiPaygOfficialBaseURL(trimmed)
+        : isKimiCodingOfficialBaseURL(trimmed)
+    }
+    return false
+  }
+  if (shouldReplace(editBaseUrl.value)) editBaseUrl.value = nextDefault
+  if (shouldReplace(apiBaseUrls.chat_completions)) apiBaseUrls.chat_completions = nextDefault
+  if (shouldReplace(apiBaseUrls.anthropic)) apiBaseUrls.anthropic = nextDefault
+  if (shouldReplace(apiBaseUrls.responses, false)) apiBaseUrls.responses = nextDefault
+}
+
 // Computed: default base URL based on platform
 const defaultBaseUrl = computed(() => {
   if (props.account?.platform === 'openai') return 'https://api.openai.com'
   if (props.account?.platform === 'gemini') return 'https://generativelanguage.googleapis.com'
   if (props.account?.platform === 'grok') return 'https://api.x.ai/v1'
   if (props.account?.platform === 'seedace') return 'https://ai.silkroadai.io/v1'
+  if (props.account?.platform === 'ollama') return 'https://ollama.com'
+  if (props.account && isDomesticOpenAICompatiblePlatform(props.account.platform)) {
+    return defaultDomesticBaseURL(props.account.platform, cnQuotaForm.value.accountMode)
+  }
   return 'https://api.anthropic.com'
+})
+
+const showOllamaCloudSession = computed(() => !!props.account && canConfigureOllamaCloudSession(
+  props.account.platform, props.account.type, editBaseUrl.value.trim() || defaultBaseUrl.value
+))
+
+const resetOllamaCloudSession = () => {
+  ollamaCloudSession.value = ''
+  removeOllamaCloudSession.value = false
+}
+
+watch(showOllamaCloudSession, (visible) => {
+  if (!visible) resetOllamaCloudSession()
 })
 
 const mixedChannelWarningMessageText = computed(() => {
@@ -3363,12 +3646,27 @@ const statusOptions = computed(() => {
   return options
 })
 
+const expiryPresets = [
+  { months: 1, labelKey: 'admin.accounts.expiresAtPreset1Month' },
+  { months: 3, labelKey: 'admin.accounts.expiresAtPreset3Months' },
+  { months: 6, labelKey: 'admin.accounts.expiresAtPreset6Months' },
+  { months: 12, labelKey: 'admin.accounts.expiresAtPreset1Year' }
+] as const
+
 const expiresAtInput = computed({
   get: () => formatDateTimeLocal(form.expires_at),
   set: (value: string) => {
     form.expires_at = parseDateTimeLocal(value)
   }
 })
+
+const applyExpiryPreset = (months: number) => {
+  form.expires_at = addMonthsToTimestamp(months)
+}
+
+const clearExpiry = () => {
+  form.expires_at = null
+}
 
 // Watchers
 const normalizePoolModeRetryCount = (value: number) => {
@@ -3457,6 +3755,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   editVertexProjectId.value = ''
   editVertexClientEmail.value = ''
   editVertexLocation.value = 'us-central1'
+  editVertexApiKey.value = ''
   antigravityProjectId.value =
     newAccount.platform === 'antigravity' &&
     newAccount.type === 'oauth' &&
@@ -3509,6 +3808,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexCLIOnlyEnabled.value = false
   codexImageToolMode.value = 'inherit'
   codexIdentityMode.value = 'off'
+  openaiPlanTypeOverride.value = ''
   anthropicPassthroughEnabled.value = false
   seedaceUrlRelayEnabled.value = extra?.url_relay_enabled !== false
   webSearchEmulationMode.value = 'default'
@@ -3557,6 +3857,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       codexIdentityMode.value = identityMode === 'device' || identityMode === 'session' || identityMode === 'full'
         ? identityMode
         : 'off'
+      openaiPlanTypeOverride.value = isOpenAIUserOAuthAccount(newAccount) ? readPlanType(extra) : ''
     }
     const credentials = newAccount.credentials as Record<string, unknown> | undefined
     const compactMappings = credentials?.compact_model_mapping as Record<string, string> | undefined
@@ -3571,8 +3872,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     webSearchEmulationMode.value = readAccountWebSearchEmulation(extra?.web_search_emulation)
   }
 
-  // Load quota limit for apikey/bedrock accounts (bedrock quota is also loaded in its own branch above)
-  if (newAccount.type === 'apikey' || newAccount.type === 'bedrock') {
+  // Load quota limit for apikey/bedrock/service_account accounts (bedrock quota is also loaded in its own branch above)
+  if (supportsAccountQuota(newAccount.type)) {
     const quotaVal = extra?.quota_limit as number | undefined
     editQuotaLimit.value = (quotaVal && quotaVal > 0) ? quotaVal : null
     const dailyVal = extra?.quota_daily_limit as number | undefined
@@ -3642,19 +3943,24 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   if (newAccount.type === 'apikey' && newAccount.credentials) {
     const credentials = newAccount.credentials as Record<string, unknown>
     const platformDefaultUrl =
-      newAccount.platform === 'openai'
-        ? 'https://api.openai.com'
-        : newAccount.platform === 'gemini'
-          ? 'https://generativelanguage.googleapis.com'
-          : newAccount.platform === 'seedace'
-            ? 'https://ai.silkroadai.io/v1'
-          : 'https://api.anthropic.com'
+      isDomesticOpenAICompatiblePlatform(newAccount.platform)
+        ? defaultDomesticBaseURL(newAccount.platform, readCNQuotaForm(credentials).accountMode)
+        : newAccount.platform === 'openai'
+          ? 'https://api.openai.com'
+          : newAccount.platform === 'gemini'
+            ? 'https://generativelanguage.googleapis.com'
+            : newAccount.platform === 'seedace'
+              ? 'https://ai.silkroadai.io/v1'
+              : newAccount.platform === 'ollama'
+                ? 'https://ollama.com'
+                : 'https://api.anthropic.com'
     editBaseUrl.value = (credentials.base_url as string) || platformDefaultUrl
     apiProtocol.value = (credentials.api_protocol as typeof apiProtocol.value) || 'adaptive'
     const configuredBaseURLs = (credentials.api_base_urls as Record<string, unknown>) || {}
     apiBaseUrls.chat_completions = String(configuredBaseURLs.chat_completions || editBaseUrl.value)
     apiBaseUrls.anthropic = String(configuredBaseURLs.anthropic || editBaseUrl.value)
     apiBaseUrls.responses = String(configuredBaseURLs.responses || '')
+    cnQuotaForm.value = readCNQuotaForm(credentials)
 
     // Load model mappings and detect mode
     loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined, newAccount.platform)
@@ -3712,6 +4018,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     editVertexProjectId.value = (credentials.project_id as string) || ''
     editVertexClientEmail.value = (credentials.client_email as string) || ''
     editVertexLocation.value = (credentials.location as string) || (credentials.vertex_location as string) || 'us-central1'
+    editVertexApiKey.value = ''
 
     // Load model mappings for service_account
     loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined)
@@ -3790,6 +4097,11 @@ watch(
 watch(
   [() => props.show, () => props.account],
   ([show, newAccount], [wasShow, previousAccount]) => {
+    if (!show || newAccount?.id !== previousAccount?.id) {
+      resetOllamaCloudSession()
+      invalidateAntigravityUpstreamSync()
+      invalidateGenericUpstreamSync()
+    }
     if (!show || !newAccount) {
       return
     }
@@ -3898,15 +4210,24 @@ const applyFetchedUpstreamModelMappings = (rows: ModelMapping[]) => {
 }
 
 const fetchUpstreamSupportedModels = async () => {
-  if (!props.account) return
+  const accountId = props.account?.id
+  if (!accountId || !props.show) return
   if (isModelMappingPassthroughDisabled.value) {
     appStore.showInfo(t('admin.accounts.fetchUpstreamModelsDisabledByPassthrough'))
     return
   }
+  if (fetchingUpstreamModels.value) return
+
+  const syncVersion = genericUpstreamSyncVersion
+  const isCurrentSync = () =>
+    syncVersion === genericUpstreamSyncVersion &&
+    props.show &&
+    props.account?.id === accountId
 
   fetchingUpstreamModels.value = true
   try {
-    const models = await adminAPI.accounts.fetchUpstreamModels(props.account.id)
+    const models = await adminAPI.accounts.fetchUpstreamModels(accountId)
+    if (!isCurrentSync()) return
     const rows = mapModelsToIdentityMappings(models)
     if (rows.length === 0) {
       appStore.showInfo(t('admin.accounts.fetchUpstreamModelsEmpty'))
@@ -3914,10 +4235,13 @@ const fetchUpstreamSupportedModels = async () => {
     }
     applyFetchedUpstreamModelMappings(rows)
     appStore.showSuccess(t('admin.accounts.fetchUpstreamModelsSuccess', { count: rows.length }))
-  } catch (error: any) {
-    appStore.showError(error?.message || t('admin.accounts.fetchUpstreamModelsEmpty'))
+  } catch (error) {
+    if (!isCurrentSync()) return
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.fetchUpstreamModelsEmpty')))
   } finally {
-    fetchingUpstreamModels.value = false
+    if (isCurrentSync()) {
+      fetchingUpstreamModels.value = false
+    }
   }
 }
 
@@ -3947,11 +4271,20 @@ const addAntigravityPresetMapping = (from: string, to: string) => {
 }
 
 const syncAntigravityUpstreamModels = async () => {
-  if (!props.account?.id || isSyncingAntigravityUpstream.value) return
+  const accountId = props.account?.id
+  if (!accountId || isSyncingAntigravityUpstream.value) return
+
+  const syncVersion = antigravityUpstreamSyncVersion
+  const isCurrentSync = () =>
+    syncVersion === antigravityUpstreamSyncVersion &&
+    props.show &&
+    props.account?.id === accountId
 
   isSyncingAntigravityUpstream.value = true
+  antigravityUpstreamSyncError.value = ''
   try {
-    const result = await adminAPI.accounts.syncUpstreamModels(props.account.id)
+    const result = await adminAPI.accounts.syncUpstreamModels(accountId)
+    if (!isCurrentSync()) return
     const upstreamModels = result.models.map((model) => model.trim()).filter(Boolean)
     if (upstreamModels.length === 0) {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsEmpty'))
@@ -3973,10 +4306,14 @@ const syncAntigravityUpstreamModels = async () => {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsNoChanges', { count: upstreamModels.length }))
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : t('admin.accounts.syncUpstreamModelsFailed')
-    appStore.showError(t('admin.accounts.syncUpstreamModelsError', { message }))
+    if (!isCurrentSync()) return
+    const message = extractApiErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed'))
+    antigravityUpstreamSyncError.value = t('admin.accounts.syncUpstreamModelsError', { message })
+    appStore.showError(antigravityUpstreamSyncError.value)
   } finally {
-    isSyncingAntigravityUpstream.value = false
+    if (syncVersion === antigravityUpstreamSyncVersion) {
+      isSyncingAntigravityUpstream.value = false
+    }
   }
 }
 
@@ -4315,7 +4652,7 @@ const ensureAntigravityMixedChannelConfirmed = async (onConfirm: () => Promise<v
     })
     return false
   } catch (error: any) {
-    appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
+    appStore.showError(formatAccountModelMappingApiError(error, t, t('admin.accounts.failedToUpdate')))
     return false
   }
 }
@@ -4399,7 +4736,7 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
       })
       return
     }
-    appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
+    appStore.showError(formatAccountModelMappingApiError(error, t, t('admin.accounts.failedToUpdate')))
   } finally {
     submitting.value = false
   }
@@ -4443,6 +4780,16 @@ const handleSubmit = async () => {
     }
   }
 
+  if (props.account?.platform === 'antigravity') {
+    if (antigravityModelMappingValidationMessage.value) {
+      appStore.showError(antigravityModelMappingValidationMessage.value)
+      return
+    }
+  } else if (!isOpenAIModelRestrictionDisabled.value && modelMappingValidationMessage.value) {
+    appStore.showError(modelMappingValidationMessage.value)
+    return
+  }
+
   const updatePayload: Record<string, unknown> = { ...form }
   try {
     if (!upstreamMultiplierChanged.value) {
@@ -4477,6 +4824,12 @@ const handleSubmit = async () => {
         ...currentCredentials,
         base_url: newBaseUrl
       }
+      setOllamaCloudSession(
+        newCredentials,
+        showOllamaCloudSession.value,
+        ollamaCloudSession.value,
+        removeOllamaCloudSession.value && props.account.credentials_status?.has_session_cookie === true
+      )
       if (isDomesticOpenAICompatiblePlatform(props.account.platform)) {
         newCredentials.api_protocol = apiProtocol.value
         const baseURLs: Record<string, string> = {
@@ -4485,6 +4838,7 @@ const handleSubmit = async () => {
         }
         if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
         newCredentials.api_base_urls = baseURLs
+        applyCNQuotaForm(newCredentials, props.account.platform, cnQuotaForm.value)
       }
 
       // Handle API key
@@ -4591,35 +4945,61 @@ const handleSubmit = async () => {
     } else if ((props.account.platform === 'gemini' || props.account.platform === 'anthropic') && props.account.type === 'service_account') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
-
-      if (!editVertexProjectId.value.trim()) {
-        appStore.showError(t('admin.accounts.vertexSaJsonMissingProjectId'))
-        return
-      }
-      if (!editVertexClientEmail.value.trim()) {
-        appStore.showError(t('admin.accounts.vertexSaJsonMissingClientEmail'))
-        return
-      }
-      if (!editVertexLocation.value.trim()) {
-        appStore.showError(t('admin.accounts.vertexLocationRequired'))
-        return
-      }
-
-      // SA JSON 已脱敏不再随 credentials 返回，存在性优先读 credentials_status。
-      // 若后端尚未升级（无 credentials_status），回退读旧结构 service_account_json / service_account。
       const credentialsStatus = props.account.credentials_status
-      const hasExistingServiceAccountJson = credentialsStatus
-        ? Boolean(
-            credentialsStatus.has_service_account_json || credentialsStatus.has_service_account
-          )
-        : Boolean(currentCredentials.service_account_json || currentCredentials.service_account)
-      if (!hasExistingServiceAccountJson) {
-        appStore.showError(t('admin.accounts.vertexSaJsonRequired'))
-        return
+
+      if (isVertexAPIKeyMode.value) {
+        // API Key 已脱敏不再随 credentials 返回，存在性读 credentials_status；留空表示保留原 Key。
+        const newApiKey = editVertexApiKey.value.trim()
+        const hasExistingApiKey = credentialsStatus
+          ? Boolean(credentialsStatus.has_api_key)
+          : Boolean(currentCredentials.api_key)
+        if (!newApiKey && !hasExistingApiKey) {
+          appStore.showError(t('admin.accounts.vertexApiKeyRequired'))
+          return
+        }
+        const projectId = editVertexProjectId.value.trim()
+        if (projectId && !editVertexLocation.value.trim()) {
+          appStore.showError(t('admin.accounts.vertexLocationRequired'))
+          return
+        }
+        if (newApiKey) {
+          newCredentials.api_key = newApiKey
+        }
+        if (projectId) {
+          newCredentials.project_id = projectId
+        } else {
+          delete newCredentials.project_id
+        }
+        newCredentials.location = editVertexLocation.value.trim() || 'global'
+      } else {
+        if (!editVertexProjectId.value.trim()) {
+          appStore.showError(t('admin.accounts.vertexSaJsonMissingProjectId'))
+          return
+        }
+        if (!editVertexClientEmail.value.trim()) {
+          appStore.showError(t('admin.accounts.vertexSaJsonMissingClientEmail'))
+          return
+        }
+        if (!editVertexLocation.value.trim()) {
+          appStore.showError(t('admin.accounts.vertexLocationRequired'))
+          return
+        }
+
+        // SA JSON 已脱敏不再随 credentials 返回，存在性优先读 credentials_status。
+        // 若后端尚未升级（无 credentials_status），回退读旧结构 service_account_json / service_account。
+        const hasExistingServiceAccountJson = credentialsStatus
+          ? Boolean(
+              credentialsStatus.has_service_account_json || credentialsStatus.has_service_account
+            )
+          : Boolean(currentCredentials.service_account_json || currentCredentials.service_account)
+        if (!hasExistingServiceAccountJson) {
+          appStore.showError(t('admin.accounts.vertexSaJsonRequired'))
+          return
+        }
+        newCredentials.project_id = editVertexProjectId.value.trim()
+        newCredentials.client_email = editVertexClientEmail.value.trim()
+        newCredentials.location = editVertexLocation.value.trim()
       }
-      newCredentials.project_id = editVertexProjectId.value.trim()
-      newCredentials.client_email = editVertexClientEmail.value.trim()
-      newCredentials.location = editVertexLocation.value.trim()
       newCredentials.tier_id = 'vertex'
 
       // Add model mapping if configured
@@ -4953,6 +5333,16 @@ const handleSubmit = async () => {
       } else {
         delete newExtra.codex_fingerprint_mode
       }
+      if (isOpenAIUserOAuth.value) {
+        const planType = openaiPlanTypeOverride.value.trim().toLowerCase()
+        if (planType) {
+          newExtra.plan_type = planType
+        } else {
+          delete newExtra.plan_type
+        }
+      } else {
+        delete newExtra.plan_type
+      }
       delete newExtra.responses_websockets_v2_enabled
       delete newExtra.openai_ws_enabled
       if (openaiPassthroughEnabled.value) {
@@ -5024,8 +5414,8 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // For apikey/bedrock accounts, handle quota_limit in extra
-    if (props.account.type === 'apikey' || props.account.type === 'bedrock') {
+    // For apikey/bedrock/service_account accounts, handle quota_limit in extra
+    if (supportsAccountQuota(props.account.type)) {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) ||
         (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
@@ -5093,6 +5483,14 @@ const handleSubmit = async () => {
       updatePayload.extra = applyUpstreamRequestIdHeader({ ...baseExtra }, upstreamRequestIdHeader.value)
     }
 
+    // 统一出口防护：仅 OpenAI User OAuth 允许提交 extra.plan_type，
+    // 防止其他账号的历史数据在保存时被原样回传触发 PLAN_TYPE_NOT_ALLOWED。
+    if (!isOpenAIUserOAuth.value && updatePayload.extra && typeof updatePayload.extra === 'object' && !Array.isArray(updatePayload.extra)) {
+      const sanitizedExtra = { ...(updatePayload.extra as Record<string, unknown>) }
+      delete sanitizedExtra.plan_type
+      updatePayload.extra = sanitizedExtra
+    }
+
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
       await submitUpdateAccount(accountID, updatePayload)
     })
@@ -5102,7 +5500,7 @@ const handleSubmit = async () => {
 
     await submitUpdateAccount(accountID, updatePayload)
   } catch (error: any) {
-    appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
+    appStore.showError(formatAccountModelMappingApiError(error, t, t('admin.accounts.failedToUpdate')))
   }
 }
 

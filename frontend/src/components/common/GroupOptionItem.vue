@@ -11,7 +11,8 @@
         :platform="platform"
         :subscription-type="subscriptionType"
         :show-rate="false"
-        class="groupOptionItemBadge"
+        :title="name"
+        class="min-w-0 max-w-full [&_span.truncate]:line-clamp-3 [&_span.truncate]:min-w-0 [&_span.truncate]:whitespace-pre-wrap [&_span.truncate]:font-semibold [&_span.truncate]:[overflow-wrap:anywhere]"
       />
       <!-- Row 2: description with top spacing -->
       <span
@@ -24,6 +25,8 @@
 
     <!-- Right: rate pill + checkmark (vertically centered to first row) -->
     <div class="flex shrink-0 items-center gap-2 pt-0.5">
+      <!-- 高峰倍率（V09-R07 / AC17）：时段 + 倍率，按服务器本地时间 -->
+      <PeakRatePill :peak-rate="peakRate" />
       <!-- Rate pill (platform color) -->
       <span v-if="rateMultiplier !== undefined" :class="['inline-flex items-center whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold', ratePillClass]">
         <template v-if="hasCustomRate">
@@ -52,6 +55,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import GroupBadge from './GroupBadge.vue'
+import PeakRatePill from './PeakRatePill.vue'
+import type { PeakRateFields } from '@/utils/peak-rate'
+import { platformBadgeLightClass } from '@/utils/platformColors'
 import type { SubscriptionType, GroupPlatform } from '@/types'
 
 interface Props {
@@ -63,13 +69,16 @@ interface Props {
   description?: string | null
   selected?: boolean
   showCheckmark?: boolean
+  /** 分时高峰倍率（V09-R07）；未启用时不显示。 */
+  peakRate?: PeakRateFields | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
   subscriptionType: 'standard',
   selected: false,
   showCheckmark: true,
-  userRateMultiplier: null
+  userRateMultiplier: null,
+  peakRate: null
 })
 
 // Whether user has a custom rate different from default
@@ -91,15 +100,10 @@ const ratePillClass = computed(() => {
       return 'bg-green-50 text-green-700 dark:bg-green-900/20 dark:text-green-400'
     case 'gemini':
       return 'bg-sky-50 text-sky-700 dark:bg-sky-900/20 dark:text-sky-400'
+    case 'composite':
+      return platformBadgeLightClass(props.platform)
     default: // antigravity and others
       return 'bg-violet-50 text-violet-700 dark:bg-violet-900/20 dark:text-violet-400'
   }
 })
 </script>
-
-<style scoped>
-/* Bold the group name inside GroupBadge when used in dropdown option */
-.groupOptionItemBadge :deep(span.truncate) {
-  font-weight: 600;
-}
-</style>

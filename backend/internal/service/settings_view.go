@@ -209,7 +209,9 @@ type SystemSettings struct {
 	// Channel Monitor feature
 	ChannelMonitorEnabled                bool `json:"channel_monitor_enabled"`
 	ChannelMonitorPublicEnabled          bool `json:"channel_monitor_public_enabled"`
+	ChannelMonitorShowQuota              bool `json:"channel_monitor_show_quota"`
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
+	ChannelMonitorHealthMinimumSample    int  `json:"channel_monitor_health_minimum_sample"`
 
 	// Available Channels feature (user-facing aggregate view)
 	AvailableChannelsEnabled               bool  `json:"available_channels_enabled"`
@@ -275,6 +277,8 @@ type SystemSettings struct {
 	AccountSchedulingThresholds    map[string]int
 	OpenAIAdvancedSchedulerEnabled bool
 	OpenAISchedulerSettings
+	// 上游成本调度的只读生效权重（YAML 与覆盖值合并后的结果）
+	OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost string
 
 	// 余额不足提醒
 	BalanceLowNotifyEnabled         bool
@@ -362,6 +366,7 @@ type PublicSettings struct {
 	// Channel Monitor feature
 	ChannelMonitorEnabled                bool `json:"channel_monitor_enabled"`
 	ChannelMonitorPublicEnabled          bool `json:"channel_monitor_public_enabled"`
+	ChannelMonitorShowQuota              bool `json:"channel_monitor_show_quota"`
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
 
 	// Available Channels feature (user-facing aggregate view)

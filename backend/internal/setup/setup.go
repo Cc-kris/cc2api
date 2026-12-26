@@ -181,12 +181,7 @@ func NeedsSetup() bool {
 // TestDatabaseConnection tests the database connection and creates database if not exists
 func TestDatabaseConnection(cfg *DatabaseConfig) error {
 	// First, connect to the default 'postgres' database to check/create target database
-	defaultDSN := fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=postgres sslmode=%s",
-		cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.SSLMode,
-	)
-
-	db, err := sql.Open("postgres", defaultDSN)
+	db, err := sql.Open("postgres", cfg.dsn("postgres"))
 	if err != nil {
 		return fmt.Errorf("failed to connect to PostgreSQL: %w", err)
 	}
@@ -232,12 +227,7 @@ func TestDatabaseConnection(cfg *DatabaseConfig) error {
 	}
 	db = nil
 
-	targetDSN := fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.DBName, cfg.SSLMode,
-	)
-
-	targetDB, err := sql.Open("postgres", targetDSN)
+	targetDB, err := sql.Open("postgres", cfg.dsn(cfg.DBName))
 	if err != nil {
 		return fmt.Errorf("failed to connect to database '%s': %w", cfg.DBName, err)
 	}
@@ -346,14 +336,22 @@ func createInstallLock() error {
 	return os.WriteFile(GetInstallLockPath(), []byte(content), 0400) // Read-only for owner
 }
 
-func initializeDatabase(cfg *SetupConfig) error {
-	dsn := fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		cfg.Database.Host, cfg.Database.Port, cfg.Database.User,
-		cfg.Database.Password, cfg.Database.DBName, cfg.Database.SSLMode,
-	)
+// dsn builds a libpq connection string for dbname. It delegates to
+// config.DatabaseConfig.DSN so an empty password is omitted instead of
+// emitted as "password= dbname=...", which libpq would misparse.
+func (cfg *DatabaseConfig) dsn(dbname string) string {
+	return (&config.DatabaseConfig{
+		Host:     cfg.Host,
+		Port:     cfg.Port,
+		User:     cfg.User,
+		Password: cfg.Password,
+		DBName:   dbname,
+		SSLMode:  cfg.SSLMode,
+	}).DSN()
+}
 
-	db, err := sql.Open("postgres", dsn)
+func initializeDatabase(cfg *SetupConfig) error {
+	db, err := sql.Open("postgres", cfg.Database.dsn(cfg.Database.DBName))
 	if err != nil {
 		return err
 	}
@@ -377,13 +375,7 @@ func (cfg *SetupConfig) migrationTimeout() time.Duration {
 }
 
 func createAdminUser(cfg *SetupConfig) (bool, string, error) {
-	dsn := fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		cfg.Database.Host, cfg.Database.Port, cfg.Database.User,
-		cfg.Database.Password, cfg.Database.DBName, cfg.Database.SSLMode,
-	)
-
-	db, err := sql.Open("postgres", dsn)
+	db, err := sql.Open("postgres", cfg.Database.dsn(cfg.Database.DBName))
 	if err != nil {
 		return false, "", err
 	}

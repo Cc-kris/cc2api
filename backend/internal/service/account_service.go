@@ -20,7 +20,12 @@ var (
 	ErrBulkUpdateTargetInvalid = infraerrors.New(http.StatusUnprocessableEntity, "account_bulk_update_target_invalid", "bulk update targets changed; no accounts were updated")
 	// ErrBulkUpdateFieldNotApplicable is returned when a request contains a
 	// platform/type-specific field that cannot be applied to every target.
-	ErrBulkUpdateFieldNotApplicable = infraerrors.New(http.StatusUnprocessableEntity, "account_field_not_applicable", "bulk update field is not applicable to one or more target accounts")
+	ErrBulkUpdateFieldNotApplicable    = infraerrors.New(http.StatusUnprocessableEntity, "account_field_not_applicable", "bulk update field is not applicable to one or more target accounts")
+	ErrBulkOpenAICapabilitiesInvalid   = infraerrors.BadRequest("account_openai_capabilities_invalid", "OpenAI capabilities may only include chat_completions and embeddings")
+	ErrBulkOpenAIResponsesModeInvalid  = infraerrors.BadRequest("account_openai_responses_mode_invalid", "Responses mode is only available for OpenAI API Key accounts")
+	ErrBulkOpenAIResponsesRequiresChat = infraerrors.BadRequest("account_openai_responses_requires_chat", "forced Responses routing requires the chat_completions capability")
+	ErrBulkOpenAILongContextInvalid    = infraerrors.BadRequest("account_openai_long_context_invalid", "long-context billing is only available for supported OpenAI OAuth accounts")
+	ErrBulkOpenAIShadowParentRequired  = infraerrors.BadRequest("account_openai_shadow_parent_required", "select the parent account when bulk-updating only shadow accounts")
 )
 
 const AccountListGroupUngrouped int64 = -1
@@ -80,6 +85,10 @@ type AccountRepository interface {
 	SetError(ctx context.Context, id int64, errorMsg string) error
 	ClearError(ctx context.Context, id int64) error
 	SetSchedulable(ctx context.Context, id int64, schedulable bool) error
+	// RestoreProxyFromFallbackOrigin moves an account back to originProxyID in one
+	// statement. It matches only when the account still has expectedProxyID and the
+	// origin is neither expired nor deleted. It reports whether a row moved.
+	RestoreProxyFromFallbackOrigin(ctx context.Context, accountID int64, expectedProxyID *int64, originProxyID int64, now time.Time) (bool, error)
 	AutoPauseExpiredAccounts(ctx context.Context, now time.Time) (int64, error)
 	BindGroups(ctx context.Context, accountID int64, groupIDs []int64) error
 
@@ -180,16 +189,16 @@ type AccountUpstreamMultiplierChange struct {
 // AccountBulkUpdate describes the fields that can be updated in a bulk operation.
 // Nil pointers mean "do not change".
 type AccountBulkUpdate struct {
-	Name           *string
-	ProxyID        *int64
-	Concurrency    *int
-	Priority       *int
-	RateMultiplier *float64
-	LoadFactor     *int
-	Status         *string
-	Schedulable    *bool
-	Credentials    map[string]any
-	Extra          map[string]any
+	Name                       *string
+	ProxyID                    *int64
+	Concurrency                *int
+	Priority                   *int
+	RateMultiplier             *float64
+	LoadFactor                 *int
+	Status                     *string
+	Schedulable                *bool
+	Credentials                map[string]any
+	Extra                      map[string]any
 	EnsureCodexFingerprintSeed bool
 }
 

@@ -3,16 +3,17 @@ package service
 // V03-T15：分组「按张计费」开关（移植上游 fd998129e、aa1a1b11c、3ce09c8af）。
 
 // imageCountBillingAllowed 报告分组能否开启按张计费：只支持允许图片生成的 openai 分组。
-// 上游还支持 composite 平台，CCAI 没有该平台。
+// 该分支只允许 openai 平台按张计费；composite 不作为独立计费平台。
 func imageCountBillingAllowed(platform string, allowImageGeneration bool) bool {
 	return allowImageGeneration && platform == PlatformOpenAI
 }
 
-// defaultAllowImageGenerationForPlatform 返回新建分组落库的共享图片/视频生成 gate 默认值。
+// DefaultAllowImageGenerationForPlatform 返回新建分组落库的共享图片/视频生成 gate 默认值。
 // V06-T33 AC95（9934bd25）：Grok 分组无论旧客户端传 false 还是省略，都必须启用该
 // gate；其他平台保留输入。此默认值只用于创建，更新路径不回填存量分组。
-func defaultAllowImageGenerationForPlatform(platform string, input bool) bool {
-	if platform == PlatformGrok {
+func DefaultAllowImageGenerationForPlatform(platform string, input bool) bool {
+	switch platform {
+	case PlatformGrok, PlatformGemini, PlatformAntigravity:
 		return true
 	}
 	return input

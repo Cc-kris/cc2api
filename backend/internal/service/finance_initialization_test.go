@@ -15,7 +15,7 @@ type financeInitializationAccountStub struct {
 	updates  []UpdateAccountInput
 }
 
-func (s *financeInitializationAccountStub) ListAccounts(context.Context, int, int, string, string, string, string, int64, string, string, string) ([]Account, int64, error) {
+func (s *financeInitializationAccountStub) ListAccounts(context.Context, int, int, string, string, string, string, int64, string, string, string, bool) ([]Account, int64, error) {
 	return append([]Account(nil), s.accounts...), int64(len(s.accounts)), nil
 }
 

@@ -109,16 +109,14 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 	}
 	routingStart := time.Now()
 
+	routingModel := reqModel
+	if upstream, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context()); ok {
+		routingModel = upstream
+	}
 	for {
-		selection, _, err := h.gatewayService.SelectAccountWithScheduler(
-			c.Request.Context(),
-			apiKey.GroupID,
-			"",
-			"",
-			reqModel,
-			failedAccountIDs,
-			service.OpenAIUpstreamTransportHTTPSSE,
-			false,
+		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
+			c.Request.Context(), apiKey.GroupID, "", "", routingModel, failedAccountIDs,
+			service.OpenAIUpstreamTransportHTTPSSE, service.OpenAIEndpointCapabilityEmbeddings, false, false, true,
 		)
 		if err != nil {
 			reqLog.Warn("openai_embeddings.account_select_failed",
@@ -225,17 +223,18 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 
 		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-				Result:             result,
-				APIKey:             apiKey,
-				User:               apiKey.User,
-				Account:            account,
-				Subscription:       subscription,
-				InboundEndpoint:    inboundEndpoint,
-				UpstreamEndpoint:   upstreamEndpoint,
-				UserAgent:          userAgent,
-				IPAddress:          clientIP,
-				APIKeyService:      h.apiKeyService,
-				ChannelUsageFields: channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+				Result:               result,
+				APIKey:               apiKey,
+				User:                 apiKey.User,
+				Account:              account,
+				Subscription:         subscription,
+				InboundEndpoint:      inboundEndpoint,
+				UpstreamEndpoint:     upstreamEndpoint,
+				UserAgent:            userAgent,
+				IPAddress:            clientIP,
+				APIKeyService:        h.apiKeyService,
+				ChannelUsageFields:   channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+				RequestedPublicModel: compositeRequestedPublicModel(apiKey, reqModel),
 			}); err != nil {
 				logger.L().With(
 					zap.String("component", "handler.openai_gateway.embeddings"),

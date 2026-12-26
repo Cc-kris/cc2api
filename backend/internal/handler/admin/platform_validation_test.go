@@ -14,7 +14,7 @@ import (
 func TestGroupHandlerPlatformBinding(t *testing.T) {
 	router, _ := setupAdminRouter()
 
-	for _, platform := range []string{"ollama", "foo", "composite"} {
+	for _, platform := range []string{"ollama", "foo"} {
 		t.Run("reject_"+platform, func(t *testing.T) {
 			body, err := json.Marshal(map[string]any{
 				"name": "invalid-platform", "platform": platform, "subscription_type": "standard",
@@ -43,6 +43,15 @@ func TestGroupHandlerPlatformBinding(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestGroupHandlerCompositePlatformBinding(t *testing.T) {
+	router, _ := setupAdminRouter()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/groups", bytes.NewBufferString(`{"name":"composite-group","platform":"composite","subscription_type":"standard"}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 
 func TestAccountHandlerConcretePlatformBinding(t *testing.T) {

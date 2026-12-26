@@ -91,17 +91,21 @@ func resolveWireCasing(key string) string {
 	return key
 }
 
-// setHeaderRaw sets a header bypassing Go's canonical-case normalization.
-// The key is stored exactly as provided, preserving original casing.
-//
-// It first removes any existing value under the canonical key, the wire casing key,
-// and the exact raw key, preventing duplicates from any source.
-func setHeaderRaw(h http.Header, key, value string) {
-	h.Del(key) // remove canonical form (e.g. "Anthropic-Beta")
-	if wk := resolveWireCasing(key); wk != key {
-		delete(h, wk) // remove wire casing form if different
+// deleteHeaderRaw removes every case variant of key, including non-canonical
+// wire keys inserted directly into http.Header.
+func deleteHeaderRaw(h http.Header, key string) {
+	for existing := range h {
+		if strings.EqualFold(existing, key) {
+			delete(h, existing)
+		}
 	}
-	delete(h, key) // remove exact raw key if it differs from canonical
+}
+
+// setHeaderRaw sets a header bypassing Go's canonical-case normalization.
+// The key is stored exactly as provided, preserving original casing, after all
+// case variants have been removed to prevent duplicate wire headers.
+func setHeaderRaw(h http.Header, key, value string) {
+	deleteHeaderRaw(h, key)
 	h[key] = []string{value}
 }
 

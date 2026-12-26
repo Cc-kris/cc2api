@@ -223,6 +223,13 @@ func NewBillingService(cfg *config.Config, pricingService *PricingService) *Bill
 func (s *BillingService) initFallbackPricing() {
 	s.initGrokTextFallbackPricing()
 
+	// Kimi Code 的 bare ID 与 API Platform 共用 K3 回退价（USD/token）。
+	s.fallbackPrices["kimi-k3"] = &ModelPricing{
+		InputPricePerToken:     3e-6,
+		OutputPricePerToken:    15e-6,
+		CacheReadPricePerToken: 0.30e-6,
+	}
+
 	// Claude 4.5 Opus
 	s.fallbackPrices["claude-opus-4.5"] = &ModelPricing{
 		InputPricePerToken:         5e-6,    // $5 per MTok
@@ -537,6 +544,13 @@ func (s *BillingService) initFallbackPricing() {
 
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+	if isKimiK3Model(model) {
+		if price := s.fallbackPrices["kimi-k3"]; price != nil {
+			cloned := *price // prevent channel overrides from changing the shared card
+			return &cloned
+		}
+		return nil
+	}
 	if _, card, grok := grokPricingLookup(grokPricingNativeID(model)); grok {
 		if price := s.fallbackPrices[card]; price != nil {
 			// The resolver mutates prices when applying group/channel overrides.
@@ -766,16 +780,20 @@ func applyChannelCacheWritePrices(pricing *ModelPricing, cacheWrite, cacheWrite1
 
 // CostInput 统一计费输入
 type CostInput struct {
-	Ctx            context.Context
-	Model          string
-	GroupID        *int64 // 用于渠道定价查找
-	Tokens         UsageTokens
-	RequestCount   int    // 按次计费时使用
-	SizeTier       string // 按次/图片模式的层级标签（"1K","2K","4K","HD" 等）
-	RateMultiplier float64
-	ServiceTier    string                // "priority","flex","" 等
-	Resolver       *ModelPricingResolver // 定价解析器
-	Resolved       *ResolvedPricing      // 可选：预解析的定价结果（避免重复 Resolve 调用）
+	Ctx              context.Context
+	Model            string
+	GroupID          *int64 // 用于渠道定价查找
+	Tokens           UsageTokens
+	RequestCount     int    // 按次计费时使用
+	SizeTier         string // 按次/图片模式的层级标签（"1K","2K","4K","HD" 等）
+	RateMultiplier   float64
+	ServiceTier      string                // "priority","flex","" 等
+	RequestStartedAt time.Time             // request/turn start time for time-based channel pricing
+	Resolver         *ModelPricingResolver // 定价解析器
+	Resolved         *ResolvedPricing      // 可选：预解析的定价结果（避免重复 Resolve 调用）
+	// ReasoningEffort is the effort actually forwarded upstream. It selects the
+	// reasoning-effort multiplier (V09-R10) for token billing only.
+	ReasoningEffort string
 
 	requireGrokMediaPrice bool
 }
@@ -792,9 +810,17 @@ func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, 
 	resolved := input.Resolved
 	if resolved == nil {
 		resolved = input.Resolver.Resolve(input.Ctx, PricingInput{
-			Model:   input.Model,
-			GroupID: input.GroupID,
+			Model:            input.Model,
+			GroupID:          input.GroupID,
+			RequestStartedAt: input.RequestStartedAt,
+			ServiceTier:      input.ServiceTier,
 		})
+	}
+
+	// Channel tier multipliers have already been applied by the resolver.
+	// Suppress the catalog/default tier adjustment for every unified entry point.
+	if resolved.ExplicitServiceTier {
+		input.ServiceTier = ""
 	}
 
 	// 保存时强制 > 0；若仍有负数泄漏（缓存/迁移残留），按 0 处理避免按 1x 误扣。
@@ -837,7 +863,13 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 	// 「长上下文定价」开关控制：无分组视为开启（Resolve 中计算，见 longContextPricingEnabled）。
 	applyLongCtx := len(resolved.Intervals) == 0 && resolved.LongContextPricingEnabled()
 
-	return s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongCtx), nil
+	bd := s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongCtx)
+	// V09-R10: one reasoning-effort multiplier, group entry before channel entry, never both.
+	// Applied once here, on token billing only (image/video/per-request paths do not reach this function).
+	if m := resolved.ReasoningEffortMultiplier(input.ReasoningEffort); m != 1 {
+		bd.ActualCost *= m
+	}
+	return bd, nil
 }
 
 // computeTokenBreakdown 是 token 计费的核心逻辑，由 calculateTokenCost 和 calculateCostInternal 共用。
@@ -991,7 +1023,9 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 		unitPrice = input.Resolver.GetRequestTierPrice(resolved, input.SizeTier)
 	}
 
-	if unitPrice == 0 {
+	// Explicit image sizes use only an exact size tier; when it is absent,
+	// fall back to the channel default instead of treating token count as size.
+	if unitPrice == 0 && (input.SizeTier == "" || resolved.Mode != BillingModeImage) {
 		totalContext := input.Tokens.InputTokens + input.Tokens.CacheReadTokens
 		unitPrice = input.Resolver.GetRequestTierPriceByContext(resolved, totalContext)
 	}

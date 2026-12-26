@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
 
 // UpstreamModelSyncErrorKind classifies model sync failures for safe HTTP mapping.
@@ -60,7 +61,14 @@ func (e *UpstreamModelSyncError) SafeMessage() string {
 	if e == nil || strings.TrimSpace(e.Message) == "" {
 		return "Failed to sync upstream models"
 	}
-	return e.Message
+	message := strings.TrimSpace(logredact.RedactText(e.Message))
+	if len(message) > 256 {
+		message = message[:256] + "..."
+	}
+	if message == "" {
+		return "Failed to sync upstream models"
+	}
+	return message
 }
 
 func newUpstreamModelSyncConfigError(message string, err error) error {
@@ -248,6 +256,10 @@ func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account
 	if s.httpUpstream == nil {
 		return nil, nil, nil, newUpstreamModelSyncConfigError("Upstream HTTP client is not configured", nil)
 	}
+	if account.IsGemini() && account.IsVertexServiceAccount() {
+		models, err := s.fetchVertexGeminiUpstreamModels(ctx, account)
+		return models, nil, nil, err
+	}
 	req, err := s.buildUpstreamModelsRequest(ctx, account)
 	if err != nil {
 		return nil, nil, nil, err
@@ -256,12 +268,17 @@ func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account
 	if err != nil {
 		return nil, nil, req, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
-	defer resp.Body.Close()
+	return readUpstreamModelList(account, req, resp, resolveModelsListReadLimit(s.cfg))
+}
+
+// readUpstreamModelList owns the response body. Preview shares parsing with
+// saved sync, but uses a pinned transport and an independent hard limit.
+func readUpstreamModelList(account *Account, req *http.Request, resp *http.Response, bodyLimit int64) ([]string, []byte, *http.Request, error) {
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices ||
 		(account.IsGrok() && resp.StatusCode != http.StatusOK) {
 		return nil, nil, req, &UpstreamModelSyncError{Kind: UpstreamModelSyncErrorUpstream, Message: fmt.Sprintf("Upstream model list request failed with HTTP %d", resp.StatusCode), StatusCode: resp.StatusCode}
 	}
-	bodyLimit := resolveModelsListReadLimit(s.cfg)
 	body, err := readUpstreamResponseBodyLimited(resp.Body, bodyLimit)
 	if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response is too large", fmt.Errorf("response exceeds %d bytes: %w", bodyLimit, err))
@@ -438,6 +455,7 @@ func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Con
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set("anthropic-beta", betaHeader)
 	req.Header.Set(authHeaderName, authHeaderValue)
+	account.ApplyHeaderOverrides(req.Header)
 	return req, nil
 }
 
@@ -507,6 +525,7 @@ func (s *AccountTestService) buildOpenAIUpstreamModelsRequest(ctx context.Contex
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
+	account.ApplyHeaderOverrides(req.Header)
 	return req, nil
 }
 

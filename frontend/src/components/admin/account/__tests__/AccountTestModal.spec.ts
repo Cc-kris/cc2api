@@ -255,4 +255,47 @@ describe('AccountTestModal', () => {
     expect(wrapper.get<HTMLSelectElement>('select').element.disabled).toBe(false)
     wrapper.unmount()
   })
+
+  it('AC134: renders Antigravity mapped models with display_name and falls back to model id when blank', async () => {
+    getAvailableModels.mockResolvedValueOnce([
+      { id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6 (Mapped)' },
+      { id: 'gemini-3-flash', display_name: '   ' }
+    ])
+    const wrapper = mount(AccountTestModal, {
+      props: {
+        show: false,
+        account: {
+          id: 99,
+          name: 'Antigravity Account',
+          platform: 'antigravity',
+          type: 'oauth',
+          status: 'active'
+        }
+      } as any,
+      global: {
+        stubs: {
+          BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+          Select: {
+            props: ['options', 'modelValue', 'valueKey', 'labelKey'],
+            template: `
+              <div data-testid="model-select">
+                <div v-for="opt in options" :key="opt[valueKey]" :data-model-id="opt[valueKey]">
+                  {{ opt[labelKey] }}
+                </div>
+              </div>
+            `
+          },
+          TextArea: true,
+          Icon: true
+        }
+      }
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(wrapper.get('[data-model-id="claude-sonnet-4-6"]').text()).toBe('Claude Sonnet 4.6 (Mapped)')
+    expect(wrapper.get('[data-model-id="gemini-3-flash"]').text()).toBe('gemini-3-flash')
+    wrapper.unmount()
+  })
 })

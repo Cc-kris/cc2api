@@ -102,6 +102,19 @@ func (h *AnnouncementHandler) GetByID(c *gin.Context) {
 	response.Success(c, dto.AnnouncementFromService(item))
 }
 
+// announcementTime checks the UTC year before persistence, so the timestamp
+// can be marshaled as JSON. Unix second 0 is the existing unset/clear sentinel.
+func announcementTime(seconds *int64) (*time.Time, bool) {
+	if seconds == nil || *seconds == 0 {
+		return nil, true
+	}
+	t := time.Unix(*seconds, 0).UTC()
+	if year := t.Year(); year < 0 || year > 9999 {
+		return nil, false
+	}
+	return &t, true
+}
+
 // Create handles creating a new announcement
 // POST /api/v1/admin/announcements
 func (h *AnnouncementHandler) Create(c *gin.Context) {
@@ -117,6 +130,12 @@ func (h *AnnouncementHandler) Create(c *gin.Context) {
 		return
 	}
 
+	startsAt, startOK := announcementTime(req.StartsAt)
+	endsAt, endOK := announcementTime(req.EndsAt)
+	if !startOK || !endOK {
+		response.BadRequest(c, "starts_at and ends_at must be in years 0000 through 9999")
+		return
+	}
 	input := &service.CreateAnnouncementInput{
 		Title:      req.Title,
 		Content:    req.Content,
@@ -125,15 +144,8 @@ func (h *AnnouncementHandler) Create(c *gin.Context) {
 		Targeting:  req.Targeting,
 		ActorID:    &subject.UserID,
 		SendEmail:  req.SendEmail,
-	}
-
-	if req.StartsAt != nil && *req.StartsAt > 0 {
-		t := time.Unix(*req.StartsAt, 0)
-		input.StartsAt = &t
-	}
-	if req.EndsAt != nil && *req.EndsAt > 0 {
-		t := time.Unix(*req.EndsAt, 0)
-		input.EndsAt = &t
+		StartsAt:   startsAt,
+		EndsAt:     endsAt,
 	}
 
 	created, err := h.announcementService.Create(c.Request.Context(), input)
@@ -176,26 +188,17 @@ func (h *AnnouncementHandler) Update(c *gin.Context) {
 		SendEmail:  req.SendEmail,
 	}
 
-	if req.StartsAt != nil {
-		if *req.StartsAt == 0 {
-			var cleared *time.Time = nil
-			input.StartsAt = &cleared
-		} else {
-			t := time.Unix(*req.StartsAt, 0)
-			ptr := &t
-			input.StartsAt = &ptr
-		}
+	startsAt, startOK := announcementTime(req.StartsAt)
+	endsAt, endOK := announcementTime(req.EndsAt)
+	if !startOK || !endOK {
+		response.BadRequest(c, "starts_at and ends_at must be in years 0000 through 9999")
+		return
 	}
-
+	if req.StartsAt != nil {
+		input.StartsAt = &startsAt
+	}
 	if req.EndsAt != nil {
-		if *req.EndsAt == 0 {
-			var cleared *time.Time = nil
-			input.EndsAt = &cleared
-		} else {
-			t := time.Unix(*req.EndsAt, 0)
-			ptr := &t
-			input.EndsAt = &ptr
-		}
+		input.EndsAt = &endsAt
 	}
 
 	updated, err := h.announcementService.Update(c.Request.Context(), announcementID, input)

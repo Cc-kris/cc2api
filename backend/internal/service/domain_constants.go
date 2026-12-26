@@ -412,9 +412,15 @@ const (
 	// status pages and read user-facing monitor APIs. Defaults to false (admin-only monitoring).
 	SettingKeyChannelMonitorPublicEnabled = "channel_monitor_public_enabled"
 
+	// SettingKeyChannelMonitorShowQuota controls whether channel monitor responses (admin and
+	// user) include quota summaries. Defaults to false and is independent of
+	// channel_monitor_public_enabled.
+	SettingKeyChannelMonitorShowQuota = "channel_monitor_show_quota"
+
 	// SettingKeyChannelMonitorDefaultIntervalSeconds controls the default interval (seconds)
 	// pre-filled when creating a new channel monitor from the admin UI. Range: [15, 3600].
 	SettingKeyChannelMonitorDefaultIntervalSeconds = "channel_monitor_default_interval_seconds"
+	SettingKeyChannelMonitorHealthMinimumSample    = "channel_monitor_health_minimum_sample"
 
 	// SettingKeyAvailableChannelsEnabled is a DB-backed soft switch for the "Available Channels"
 	// user-facing aggregate view. When false: user endpoint returns an empty list and the

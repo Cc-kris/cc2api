@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -8,10 +9,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// openAIReasoningEffortPolicyForRequest returns the group's reasoning effort
-// policy for an OpenAI-platform API key. Non-OpenAI groups get no policy.
-func openAIReasoningEffortPolicyForRequest(apiKey *service.APIKey) (string, []service.ReasoningEffortMapping, string, bool) {
-	if apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformOpenAI {
+// Only OpenAI itself supports the V07 effort values, not every provider
+// that happens to share the OpenAI gateway protocol.
+func openAIReasoningEffortPolicyForRequest(ctx context.Context, apiKey *service.APIKey) (string, []service.ReasoningEffortMapping, string, bool) {
+	if effectiveGatewayGroupPlatform(ctx, apiKey) != service.PlatformOpenAI {
 		return "", nil, "", false
 	}
 	group := apiKey.Group
@@ -25,7 +26,11 @@ func openAIReasoningEffortPolicyForRequest(apiKey *service.APIKey) (string, []se
 // inbound body. It returns the rewritten body, whether it changed, and an
 // error when the group denies an over-limit explicit effort.
 func applyOpenAIReasoningEffortPolicyForRequest(c *gin.Context, apiKey *service.APIKey, body []byte) ([]byte, bool, error) {
-	maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(apiKey)
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(ctx, apiKey)
 	if !ok {
 		return body, false, nil
 	}

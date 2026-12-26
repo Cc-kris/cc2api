@@ -4074,23 +4074,29 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 	return results, nil
 }
 
-// GetAllGroupUsageSummary returns today's and cumulative actual_cost for every group.
-// todayStart is the start-of-day in the caller's timezone (UTC-based).
-// TODO(perf): This query scans ALL usage_logs rows for total_cost aggregation.
-// When usage_logs exceeds ~1M rows, consider adding a short-lived cache (30s)
-// or a materialized view / pre-aggregation table for cumulative costs.
-func (r *usageLogRepository) GetAllGroupUsageSummary(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error) {
+// GetAllGroupUsageSummary returns period and cumulative actual_cost for every group.
+// The raw query provides a complete reliable result when rollup coverage cannot be
+// proven, including the current day's tail through SnapshotNow.
+func (r *usageLogRepository) GetAllGroupUsageSummary(ctx context.Context, window usagestats.GroupUsageSummaryWindow) ([]usagestats.GroupUsageSummary, error) {
 	query := `
 		SELECT
 			g.id AS group_id,
 			COALESCE(SUM(ul.actual_cost), 0) AS total_cost,
-			COALESCE(SUM(CASE WHEN ul.created_at >= $1 THEN ul.actual_cost ELSE 0 END), 0) AS today_cost
+			COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $1 AND ul.created_at < $2), 0) AS today_cost,
+			COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $3 AND ul.created_at < $4), 0) AS yesterday_cost,
+			COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $5 AND ul.created_at < $2), 0) AS this_week_cost,
+			COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $6 AND ul.created_at < $2), 0) AS this_month_cost
 		FROM groups g
-		LEFT JOIN usage_logs ul ON ul.group_id = g.id
+		LEFT JOIN usage_logs ul ON ul.group_id = g.id AND ul.created_at < $2
 		GROUP BY g.id
+		ORDER BY g.id
 	`
 
-	rows, err := r.sql.QueryContext(ctx, query, todayStart)
+	rows, err := r.sql.QueryContext(ctx, query,
+		window.TodayStart, window.SnapshotNow,
+		window.YesterdayStart, window.TodayStart,
+		window.WeekStart, window.MonthStart,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -4098,8 +4104,18 @@ func (r *usageLogRepository) GetAllGroupUsageSummary(ctx context.Context, todayS
 	var results []usagestats.GroupUsageSummary
 	for rows.Next() {
 		var row usagestats.GroupUsageSummary
-		if err := rows.Scan(&row.GroupID, &row.TotalCost, &row.TodayCost); err != nil {
+		var yesterdayCost, thisWeekCost, thisMonthCost sql.NullFloat64
+		if err := rows.Scan(&row.GroupID, &row.TotalCost, &row.TodayCost, &yesterdayCost, &thisWeekCost, &thisMonthCost); err != nil {
 			return nil, err
+		}
+		if yesterdayCost.Valid {
+			row.YesterdayCost = &yesterdayCost.Float64
+		}
+		if thisWeekCost.Valid {
+			row.ThisWeekCost = &thisWeekCost.Float64
+		}
+		if thisMonthCost.Valid {
+			row.ThisMonthCost = &thisMonthCost.Float64
 		}
 		results = append(results, row)
 	}

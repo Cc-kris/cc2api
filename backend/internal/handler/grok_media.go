@@ -51,6 +51,7 @@ func (h *OpenAIGatewayHandler) GrokVideoContent(c *gin.Context) {
 }
 
 func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.GrokMediaEndpoint, requestID string) {
+	c.Request = c.Request.WithContext(service.WithProfitControlSuppressed(c.Request.Context()))
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
 
@@ -212,6 +213,11 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		sessionHash = h.gatewayService.GenerateGrokMediaSessionHash(c, body, requestModel)
 	}
 	requestCtx := c.Request.Context()
+	// Keep the public model for billing and task binding, but select and forward the same upstream model.
+	if upstream, ok := service.ResolvedUpstreamModelFromContext(requestCtx); ok && endpoint.IsVideoCreationRequest() && upstream != requestModel {
+		routingModel = service.NormalizeGrokMediaModelForEndpoint(endpoint, upstream, requestInfo.HasInputImage())
+		body = h.gatewayService.ReplaceModelInBody(body, upstream)
+	}
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var pressureRetryAccountID int64
@@ -612,6 +618,7 @@ func recordGrokMediaUsage(
 			RequestPayloadHash:     service.HashUsageRequestPayload(payloadForHash),
 			APIKeyService:          h.apiKeyService,
 			ChannelUsageFields:     channelUsageFields,
+			RequestedPublicModel:   compositeRequestedPublicModel(apiKey, requestModel),
 			UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 		}
 		var err error

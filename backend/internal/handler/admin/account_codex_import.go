@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -116,7 +117,8 @@ type codexJWTOpenAIClaims struct {
 }
 
 type codexAccountIndex struct {
-	accountsByKey map[string]service.Account
+	accountsByKey   map[string][]*service.Account
+	keysByAccountID map[int64]map[string]struct{}
 }
 
 func (h *AccountHandler) ImportCodexSession(c *gin.Context) {
@@ -162,7 +164,8 @@ func (h *AccountHandler) ImportCodexSession(c *gin.Context) {
 	}
 
 	executeAdminIdempotentJSON(c, "admin.accounts.import_codex_session", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
-		return h.importCodexSessions(ctx, req, entries)
+		result, err := h.importCodexSessions(ctx, req, entries)
+		return result.idempotentResponse(err)
 	})
 }
 
@@ -197,7 +200,7 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 	}
 	skipMixedChannelCheck := req.ConfirmMixedChannelRisk != nil && *req.ConfirmMixedChannelRisk
 
-	seenIdentity := map[string]int{}
+	seenIdentity := map[string]codexSeenIdentity{}
 	for _, entry := range entries {
 		item, err := normalizeCodexImportEntry(entry)
 		if err != nil {
@@ -260,7 +263,6 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 			})
 			continue
 		}
-		markCodexIdentitySeen(seenIdentity, item.IdentityKeys, entry.Index)
 
 		if existing := index.Find(item.IdentityKeys); existing != nil && updateExisting {
 			mergedCredentials := mergeCodexImportCredentials(existing.Credentials, credentials, item)
@@ -287,35 +289,38 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 				updateInput.SkipMixedChannelCheck = skipMixedChannelCheck
 			}
 			updated, updateErr := h.adminService.UpdateAccount(ctx, existing.ID, updateInput)
-			if updateErr != nil {
+			if updateErr != nil || updated == nil || updated.ID != existing.ID || updated.ID <= 0 {
 				result.Failed++
 				result.Items = append(result.Items, CodexSessionImportItem{
 					Index:   entry.Index,
 					Name:    accountName,
 					Action:  "failed",
-					Message: updateErr.Error(),
+					Message: "账号更新失败",
 				})
 				result.Errors = append(result.Errors, CodexSessionImportMessage{
 					Index:   entry.Index,
 					Name:    accountName,
-					Message: updateErr.Error(),
+					Message: "账号更新失败",
 				})
 				continue
 			}
-			if h.tokenCacheInvalidator != nil && updated != nil {
-				_ = h.tokenCacheInvalidator.InvalidateToken(ctx, updated)
+			markCodexIdentitySeen(seenIdentity, item.IdentityKeys, entry.Index)
+			index.Add(*updated)
+			if h.tokenCacheInvalidator != nil {
+				if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(ctx, updated); invalidateErr != nil {
+					result.Warnings = append(result.Warnings, CodexSessionImportMessage{
+						Index:   entry.Index,
+						Name:    accountName,
+						Message: "账户凭证已更新，但 token 缓存清理失败，请稍后重试",
+					})
+				}
 			}
 			result.Updated++
-			accountID := existing.ID
-			if updated != nil {
-				accountID = updated.ID
-				index.Add(*updated)
-			}
 			result.Items = append(result.Items, CodexSessionImportItem{
 				Index:     entry.Index,
 				Name:      accountName,
 				Action:    "updated",
-				AccountID: accountID,
+				AccountID: updated.ID,
 			})
 			continue
 		}
@@ -340,38 +345,45 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 			SkipDefaultGroupBind:   skipDefaultGroupBind,
 			SkipMixedChannelCheck:  skipMixedChannelCheck,
 		})
-		if createErr != nil {
+		if createErr != nil || account == nil || account.ID <= 0 {
 			result.Failed++
 			result.Items = append(result.Items, CodexSessionImportItem{
 				Index:   entry.Index,
 				Name:    accountName,
 				Action:  "failed",
-				Message: createErr.Error(),
+				Message: "账号创建失败",
 			})
 			result.Errors = append(result.Errors, CodexSessionImportMessage{
 				Index:   entry.Index,
 				Name:    accountName,
-				Message: createErr.Error(),
+				Message: "账号创建失败",
 			})
 			continue
 		}
-		if account != nil {
-			index.Add(*account)
-		}
+		markCodexIdentitySeen(seenIdentity, item.IdentityKeys, entry.Index)
+		index.Add(*account)
 		result.Created++
-		accountID := int64(0)
-		if account != nil {
-			accountID = account.ID
-		}
 		result.Items = append(result.Items, CodexSessionImportItem{
 			Index:     entry.Index,
 			Name:      accountName,
 			Action:    "created",
-			AccountID: accountID,
+			AccountID: account.ID,
 		})
 	}
 
 	return result, nil
+}
+
+// A wholly failed batch is retryable. Never re-execute partial successes:
+// update_existing=false could otherwise create duplicate accounts on replay.
+func (r CodexSessionImportResult) idempotentResponse(err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	if r.Failed > 0 && r.Created == 0 && r.Updated == 0 {
+		return nil, &retryableBatchFailure{data: r}
+	}
+	return r, nil
 }
 
 func parseCodexSessionImportEntries(req CodexSessionImportRequest) ([]codexImportEntry, error) {
@@ -906,19 +918,25 @@ func buildCodexAgentIdentityKeys(accountID string) []string {
 }
 
 func buildCodexAccountIndex(accounts []service.Account) *codexAccountIndex {
-	index := &codexAccountIndex{accountsByKey: map[string]service.Account{}}
+	index := &codexAccountIndex{}
 	for _, account := range accounts {
 		index.Add(account)
 	}
 	return index
 }
 
+// Add replaces an account's identity snapshot while preserving the relative
+// order of other accounts sharing a key. The reverse index is what makes an
+// identity change remove every stale key belonging to that account.
 func (i *codexAccountIndex) Add(account service.Account) {
 	if i == nil {
 		return
 	}
 	if i.accountsByKey == nil {
-		i.accountsByKey = map[string]service.Account{}
+		i.accountsByKey = make(map[string][]*service.Account)
+	}
+	if i.keysByAccountID == nil {
+		i.keysByAccountID = make(map[int64]map[string]struct{})
 	}
 	keys := buildCodexIdentityKeys(
 		codexCredentialString(account.Credentials, "chatgpt_account_id"),
@@ -926,35 +944,96 @@ func (i *codexAccountIndex) Add(account service.Account) {
 		codexCredentialString(account.Credentials, "email"),
 		codexCredentialString(account.Credentials, "access_token"),
 	)
-	for _, key := range keys {
-		i.accountsByKey[key] = account
+	if runtimeID := codexCredentialString(account.Credentials, "agent_runtime_id"); runtimeID != "" {
+		keys = append(keys, "agent:"+runtimeID)
 	}
+	newKeys := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		newKeys[key] = struct{}{}
+	}
+
+	previousKeys := i.keysByAccountID[account.ID]
+	for key := range previousKeys {
+		owners := i.accountsByKey[key]
+		pos := slices.IndexFunc(owners, func(owner *service.Account) bool { return owner.ID == account.ID })
+		if pos < 0 {
+			continue
+		}
+		if _, retained := newKeys[key]; retained {
+			owners[pos] = &account
+			continue
+		}
+		owners = slices.Delete(owners, pos, pos+1)
+		if len(owners) == 0 {
+			delete(i.accountsByKey, key)
+		} else {
+			i.accountsByKey[key] = owners
+		}
+	}
+	for key := range newKeys {
+		if _, retained := previousKeys[key]; !retained {
+			i.accountsByKey[key] = append(i.accountsByKey[key], &account)
+		}
+	}
+	if len(newKeys) == 0 {
+		delete(i.keysByAccountID, account.ID)
+	} else {
+		i.keysByAccountID[account.ID] = newKeys
+	}
+}
+
+// Agent Identity lookup deliberately supplies only the account key.
+func codexMemberID(keys []string) string {
+	for _, key := range keys {
+		if id, ok := strings.CutPrefix(key, "user:"); ok {
+			return id
+		}
+	}
+	return ""
 }
 
 func (i *codexAccountIndex) Find(keys []string) *service.Account {
 	if i == nil {
 		return nil
 	}
+	userID := codexMemberID(keys)
 	for _, key := range keys {
-		if account, ok := i.accountsByKey[key]; ok {
+		for _, owner := range i.accountsByKey[key] {
+			if codexTeamMemberConflict(key, userID, codexCredentialString(owner.Credentials, "chatgpt_user_id")) {
+				continue
+			}
+			account := *owner
 			return &account
 		}
 	}
 	return nil
 }
 
-func firstSeenCodexIdentity(seen map[string]int, keys []string) (int, bool) {
+// A shared workspace alone does not identify a member. Preserve ordered
+// fallback when either side lacks a user ID.
+func codexTeamMemberConflict(key, userID, otherUserID string) bool {
+	return strings.HasPrefix(key, "account:") && userID != "" && otherUserID != "" && userID != otherUserID
+}
+
+type codexSeenIdentity struct {
+	index  int
+	userID string
+}
+
+func firstSeenCodexIdentity(seen map[string]codexSeenIdentity, keys []string) (int, bool) {
+	userID := codexMemberID(keys)
 	for _, key := range keys {
-		if index, ok := seen[key]; ok {
-			return index, true
+		if previous, ok := seen[key]; ok && !codexTeamMemberConflict(key, userID, previous.userID) {
+			return previous.index, true
 		}
 	}
 	return 0, false
 }
 
-func markCodexIdentitySeen(seen map[string]int, keys []string, index int) {
+func markCodexIdentitySeen(seen map[string]codexSeenIdentity, keys []string, index int) {
+	userID := codexMemberID(keys)
 	for _, key := range keys {
-		seen[key] = index
+		seen[key] = codexSeenIdentity{index: index, userID: userID}
 	}
 }
 

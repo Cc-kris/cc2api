@@ -32,7 +32,7 @@ const (
 //
 // 匹配规则按厂商前缀硬编码：
 //   - anthropic-strict: claude-* / opus-* / sonnet-* / haiku-*
-//   - passback-required: deepseek-* / kimi-* / moonshot-* / glm-* /
+//   - passback-required: deepseek-* / Kimi（含精确 K3 别名）/ moonshot-* / glm-* /
 //     minimax-* / minimax-m* / (qwen-|qwen2-|qwen3-|qwen4-)*-thinking
 //   - unknown: 其他模型（保守不剥离）
 //
@@ -52,8 +52,7 @@ func ResolveThinkingProtocol(modelID string) ThinkingProtocol {
 	// Passback-required 优先匹配（特定厂商前缀），避免误判 claude-* 时也命中。
 	switch {
 	case strings.HasPrefix(id, "deepseek-"),
-		strings.HasPrefix(id, "kimi-"),
-		strings.HasPrefix(id, "moonshot-"),
+		isKimiFamilyModel(id),
 		strings.HasPrefix(id, "glm-"):
 		return ThinkingProtocolPassbackRequired
 	}

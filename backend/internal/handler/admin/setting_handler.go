@@ -380,9 +380,13 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PaymentCancelRateLimitMode:              paymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                paymentCfg.AlipayForceQRCode,
 
+		OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost: settings.OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost,
+
 		ChannelMonitorEnabled:                settings.ChannelMonitorEnabled,
 		ChannelMonitorPublicEnabled:          settings.ChannelMonitorPublicEnabled,
+		ChannelMonitorShowQuota:              settings.ChannelMonitorShowQuota,
 		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
+		ChannelMonitorHealthMinimumSample:    settings.ChannelMonitorHealthMinimumSample,
 
 		AvailableChannelsEnabled:          settings.AvailableChannelsEnabled,
 		ModelSquareEnabled:                settings.ModelSquareEnabled,
@@ -778,7 +782,9 @@ type UpdateSettingsRequest struct {
 	// Channel Monitor feature switch
 	ChannelMonitorEnabled                *bool `json:"channel_monitor_enabled"`
 	ChannelMonitorPublicEnabled          *bool `json:"channel_monitor_public_enabled"`
+	ChannelMonitorShowQuota              *bool `json:"channel_monitor_show_quota"`
 	ChannelMonitorDefaultIntervalSeconds *int  `json:"channel_monitor_default_interval_seconds"`
+	ChannelMonitorHealthMinimumSample    int   `json:"channel_monitor_health_minimum_sample"`
 
 	// Available Channels feature switch (user-facing)
 	AvailableChannelsEnabled        *bool                        `json:"available_channels_enabled"`
@@ -922,6 +928,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	if _, sent := supplied[service.SettingKeyChannelMonitorHealthMinimumSample]; sent {
+		if err := service.ValidateChannelMonitorHealthMinimumSample(req.ChannelMonitorHealthMinimumSample); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
 	omitted := omittedSettingKeys(supplied)
 	auditReq := settingsAuditRequest(req)
 
@@ -929,6 +941,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if _, skipped := omitted[service.SettingKeyChannelMonitorHealthMinimumSample]; skipped {
+		req.ChannelMonitorHealthMinimumSample = previousSettings.ChannelMonitorHealthMinimumSample
 	}
 	previousAuthSourceDefaults, err := h.settingService.GetAuthSourceDefaultSettings(c.Request.Context())
 	if err != nil {
@@ -2382,6 +2397,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.ChannelMonitorPublicEnabled
 		}(),
+		ChannelMonitorShowQuota: func() bool {
+			if req.ChannelMonitorShowQuota != nil {
+				return *req.ChannelMonitorShowQuota
+			}
+			return previousSettings.ChannelMonitorShowQuota
+		}(),
+		ChannelMonitorHealthMinimumSample: req.ChannelMonitorHealthMinimumSample,
 		ChannelMonitorDefaultIntervalSeconds: func() int {
 			if req.ChannelMonitorDefaultIntervalSeconds != nil {
 				return *req.ChannelMonitorDefaultIntervalSeconds
@@ -2816,9 +2838,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentCancelRateLimitMode:              updatedPaymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                updatedPaymentCfg.AlipayForceQRCode,
 
+		OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost: updatedSettings.OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost,
+
 		ChannelMonitorEnabled:                updatedSettings.ChannelMonitorEnabled,
 		ChannelMonitorPublicEnabled:          updatedSettings.ChannelMonitorPublicEnabled,
+		ChannelMonitorShowQuota:              updatedSettings.ChannelMonitorShowQuota,
 		ChannelMonitorDefaultIntervalSeconds: updatedSettings.ChannelMonitorDefaultIntervalSeconds,
+		ChannelMonitorHealthMinimumSample:    updatedSettings.ChannelMonitorHealthMinimumSample,
 
 		AvailableChannelsEnabled:          updatedSettings.AvailableChannelsEnabled,
 		ModelSquareEnabled:                updatedSettings.ModelSquareEnabled,
@@ -3394,6 +3420,15 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.OpenAIAdvancedSchedulerEnabled != after.OpenAIAdvancedSchedulerEnabled {
 		changed = append(changed, "openai_advanced_scheduler_enabled")
 	}
+	if before.LowUpstreamRatePriorityEnabled != after.LowUpstreamRatePriorityEnabled {
+		changed = append(changed, "openai_low_upstream_rate_priority_enabled")
+	}
+	if before.OAuthSchedulingRateMultiplier != after.OAuthSchedulingRateMultiplier {
+		changed = append(changed, "openai_oauth_scheduling_rate_multiplier")
+	}
+	if before.UpstreamCost != after.UpstreamCost {
+		changed = append(changed, "openai_advanced_scheduler_weight_upstream_cost")
+	}
 	// 余额、订阅到期与账号限额通知
 	if before.BalanceLowNotifyEnabled != after.BalanceLowNotifyEnabled {
 		changed = append(changed, "balance_low_notify_enabled")
@@ -3421,6 +3456,12 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.ChannelMonitorPublicEnabled != after.ChannelMonitorPublicEnabled {
 		changed = append(changed, "channel_monitor_public_enabled")
+	}
+	if before.ChannelMonitorShowQuota != after.ChannelMonitorShowQuota {
+		changed = append(changed, "channel_monitor_show_quota")
+	}
+	if before.ChannelMonitorHealthMinimumSample != after.ChannelMonitorHealthMinimumSample {
+		changed = append(changed, service.SettingKeyChannelMonitorHealthMinimumSample)
 	}
 	if before.ChannelMonitorDefaultIntervalSeconds != after.ChannelMonitorDefaultIntervalSeconds {
 		changed = append(changed, "channel_monitor_default_interval_seconds")

@@ -464,7 +464,10 @@ export default {
     "addBalanceWithCode": "Добавить баланс с кодом"
   },
   "groups": {
-    "subscription": "Подложка"
+    "subscription": "Подложка",
+    "peakRate": "Пиковая нагрузка {multiplier}x · {start}–{end}",
+    "peakRateActive": "Сейчас пиковая нагрузка {multiplier}x · {start}–{end}",
+    "peakRateTimezone": "Местное время сервера",
   },
   "keys": {
     "title": "API ключи",
@@ -497,6 +500,9 @@ export default {
     "disable": "Отключить",
     "nameLabel": "Имя",
     "namePlaceholder": "Ключ API",
+    "providerLabel": "Провайдер",
+    "allProviders": "Все провайдеры",
+    "providers": {"anthropic": "Anthropic", "openai": "OpenAI", "domestic": "Китайские провайдеры", "other": "Другие провайдеры"},
     "groupLabel": "Группа",
     "selectGroup": "Выберите группу",
     "statusLabel": "статус",
@@ -520,12 +526,14 @@ export default {
     "usage": "использование",
     "today": "Сегодня",
     "total": "Последний 30d",
+    "usageUnavailable": "Статистика использования недоступна",
     "quota": "Квота",
     "lastUsedAt": "Последний использованный",
     "useKey": "Используйте ключ",
     "useKeyModal": {
       "title": "Используйте API Key",
       "description": "Добавьте следующие переменные среды в свой профиль терминала или запустите непосредственно в терминале для настройки доступа к API.",
+      "download": "Скачать",
       "copy": "Копия",
       "copied": "Копирован",
       "note": "Эти переменные среды будут активны в текущей терминальной сессии. Для постоянной конфигурации добавьте их в ~/.bashrc, ~/.zshrc или соответствующий файл конфигурации.",
@@ -561,6 +569,7 @@ export default {
       },
       "grok": {
         "description": "Настройте Grok Build или OpenCode для своей группы Grok в Sub2API. Ключ скрыт в предварительном просмотре и подставляется только при копировании блока, которому он нужен.",
+        "claudeHint": "Выполните команды в выбранной оболочке или сохраните settings.json перед запуском Claude Code. ANTHROPIC_MODEL выбирает grok-4.5 через endpoint Messages.",
         "codexExample": "Необязательно: настройка Codex",
         "openCodeHint": "Сохраните файл как ~/.config/opencode/opencode.json (или opencode.jsonc). Скопированный JSON содержит ваш ключ API. Не делитесь файлом.",
         "configTomlHint": "Сохраните копию существующего config.toml перед объединением с этой конфигурацией.",
@@ -846,6 +855,18 @@ export default {
     "userAgent": "Пользователь-агент"
   },
   "monitorCommon": {
+    "mode": {
+      "active": "Активная проверка",
+      "passive": "Пассивная телеметрия",
+      "quota": "Снимок квоты"
+    },
+    "account": {
+      "id": "ID аккаунта",
+      "search": "Искать аккаунты по имени",
+      "clear": "Отвязать аккаунт",
+      "required": "Для режима квоты нужен положительный ID аккаунта.",
+      "searchFailed": "Не удалось найти аккаунты."
+    },
     "status": {
       "operational": "оперативный",
       "degraded": "униженный",
@@ -873,6 +894,9 @@ export default {
     },
     "extraModelsHeader": "Дополнительные модели",
     "extraModelsEmpty": "Никаких дополнительных моделей",
+    "insufficientSamples": "Недостаточно выборок ({count}/{min})",
+    "healthWindowUnknown": "Нет достоверных выборок",
+    "healthWindowUnknownWithCount": "Нет достоверных данных ({count}/{min})",
     "latencyEmpty": "-",
     "availabilityPrefix": "наличие",
     "dialogLatency": "Диалоговая латентность",
@@ -899,6 +923,13 @@ export default {
     "detailLoadError": "Не удалось загрузить детали канала",
     "detailTitle": "Обсуждение Channel",
     "closeDetail": "Закрыть",
+    "quota": {
+      "title": "Использование квоты",
+      "modelLabel": "Квота",
+      "windows": { "5h": "5ч", "7d": "7д", "week": "Неделя" },
+      "usageUnavailable": "Данные об использовании недоступны",
+      "resetsAt": "Сброс {time}"
+    },
     "windowTab": {
       "7d": "7 дней",
       "15d": "15 дней",
@@ -942,6 +973,7 @@ export default {
     "public": "Публикация",
     "exclusiveTooltip": "Эксклюзивные группы, предоставленные вам администратором",
     "publicTooltip": "Группы открыты для всех пользователей",
+    "peakRate": "Пиковый тариф",
     "columns": {
       "name": "Канал",
       "description": "Описание",
@@ -966,6 +998,9 @@ export default {
     }
   },
   "modelSquare": {
+    "reasoningEffortMultipliers": "Множители уровня рассуждения",
+    "reasoningEffortSourceGroup": "Группа",
+    "reasoningEffortSourceChannel": "Канал",
     "title": "Модельный квадрат",
     "description": "Просмотрите доступные модели, режимы выставления счетов, оригинальные цены и цены мультипликатора по группам.",
     "publicGroups": "Общественные группы",
@@ -978,12 +1013,18 @@ export default {
     "custom": "обычай",
     "defaultMultiplier": "Умножитель по умолчанию {value}x",
     "myMultiplier": "Мой множитель {value}x",
+    "videoIndependentMultiplier": "Множитель видео {value}×",
     "multiplierPrice": "Цена мультипликатора",
     "originalPrice": "Оригинальная цена",
     "free": "бесплатно",
     "modelTable": "Модельный ценовой список",
     "copyModel": "Название модели Copy",
     "modelCopied": "Имя модели скопировано",
+    "timePricing": "Цены по времени",
+    "timePricingWeekdays": "Будни",
+    "timePricingRowHint": "Цены используют часовой пояс канала.",
+    "timePricingRowHintWeekdays": "Только с понедельника по пятницу.",
+    "timePricingRowHintPeak": "Цены не включают пиковый множитель группы.",
     "viewFast": "Посмотреть Быстрые цены",
     "viewTiers": "Посмотреть {count}",
     "tokens": "токены",
@@ -1317,19 +1358,19 @@ export default {
     "collapseActions": "Коллапс действия"
   },
   "pagination": {
-    "showing": "Показывать",
-    "to": "то",
+    "showing": "Показано",
+    "to": "по",
     "of": "из",
     "results": "результаты",
     "page": "Страница",
-    "pageOf": "Страница {page} {total}",
+    "pageOf": "Страница {page} из {total}",
     "previous": "Предыдущий",
     "next": "Следующий",
     "perPage": "За страницу",
     "goToPage": "Перейти на страницу {page}",
-    "jumpTo": "прыгать",
+    "jumpTo": "Перейти на страницу",
     "jumpPlaceholder": "Страница",
-    "jumpAction": "Иди."
+    "jumpAction": "Перейти"
   },
   "errors": {
     "somethingWentWrong": "Что-то пошло не так.",
@@ -1359,6 +1400,26 @@ export default {
     "selectDateRange": "Выберите диапазон дат"
   },
   "admin": {
+    "settings": {
+      "features": {
+        "channelMonitor": {
+          "title": "Монитор каналов",
+          "description": "Периодически проверять настроенные каналы на доступность и задержку. Видимость для клиентов настраивается отдельно.",
+          "configureLink": "Настроить мониторы в Управление каналами > Монитор каналов",
+          "enabled": "Включить монитор каналов",
+          "enabledHint": "Отключение останавливает фоновые проверки; существующая история сохраняется.",
+          "defaultInterval": "Интервал проверки по умолчанию (секунды)",
+          "defaultIntervalHint": "Подставляется при создании нового монитора; каждый монитор может переопределить значение. Диапазон 15–3600.",
+          "healthMinimumSample": "Минимальный размер выборки для здоровья",
+          "healthMinimumSampleHint": "Каждое окно модели (7/15/30д) показывает доступность только после достижения этого числа проверок; иначе отображается тире (—). По умолчанию 10, диапазон 1–1000.",
+          "healthMinimumSampleInvalid": "Минимальный размер выборки должен быть целым числом от {min} до {max}.",
+          "publicEnabled": "Показывать статус каналов клиентам",
+          "publicEnabledHint": "При отключении статус каналов скрывается в навигации клиента, а пользовательские API возвращают пустые результаты; администраторы по-прежнему видят мониторы.",
+          "showQuota": "Показывать использование квоты клиентам",
+          "showQuotaHint": "Показывать использование квоты и время сброса в статусе каналов при наличии данных. Доступ к статусу каналов управляется отдельным переключателем."
+        }
+      }
+    },
     "backup": {
       "title": "Резервное копирование базы данных",
       "description": "Полное резервное копирование базы данных в S3-совместимое хранилище с планированием и восстановлением",
@@ -1487,6 +1548,20 @@ export default {
       }
     },
     "accounts": {
+      "ollamaCloud": {
+        "sessionLabel": "Cookie сеанса Ollama Cloud (необязательно)",
+        "sessionHint": "Используется для получения официальных данных об использовании Ollama Cloud. Для запросов к моделям по-прежнему используется ключ API.",
+        "sessionConfigured": "Сеанс сохранён. Оставьте поле пустым, чтобы сохранить текущий сеанс.",
+        "sessionRemove": "Удалить сохранённый сеанс Ollama Cloud",
+        "official": "Официальные данные Ollama Cloud",
+        "estimate": "Локальная оценка",
+        "fiveHour": "5 часов",
+        "sevenDay": "7 дней",
+        "resetsAt": "Сброс: {time}",
+        "localCounts": "Запросы: {requests} · Токены: {tokens}"
+      },
+      "cnProtocolHint": "Фиксированный режим Anthropic использует конечную точку Messages. Kimi и DeepSeek используют нативный Responses, если конечная точка Responses настроена в режиме Responses или адаптивном режиме. Существующие аккаунты Kimi без конечной точки Responses и аккаунты Zhipu продолжают передавать Responses через конечную точку Chat.",
+      "cnResponsesBaseUrlPlaceholder": "Базовый URL конечной точки Responses (нативный Kimi / DeepSeek)",
       "openaiReferral": {
         "available": "Осталось приглашений",
         "invite": "Пригласить пользователя",
@@ -1548,6 +1623,55 @@ export default {
         },
         "confirmTitle": "Подтвердите сброс недельного лимита",
         "confirmMessage": "Будет потрачен 1 сброс для немедленного восстановления текущего окна (осталось: {count}). Это действие нельзя отменить. Продолжить?"
+      }
+    },
+    "channels": {
+      "intervalValidation": {
+        "negativeMin": "Интервал № {index}: минимальное число токенов ({value}) не может быть отрицательным.",
+        "invalidMin": "Интервал № {index}: минимальное число токенов должно быть целым.",
+        "invalidMax": "Интервал № {index}: максимальное число токенов должно быть целым.",
+        "maxPositive": "Интервал № {index}: максимальное число токенов ({value}) должно быть больше нуля.",
+        "maxGreaterThanMin": "Интервал № {index}: верхняя граница ({max}) должна быть больше нижней ({min}).",
+        "invalidMultiplier": "Интервал № {index}: значение «{field}» должно быть больше 0 и не больше 999999,999999 (до 6 знаков после запятой).",
+        "invalidPrice": "Интервал № {index}: значение «{field}» должно быть конечным неотрицательным числом.",
+        "unboundedLast": "Интервал № {index}: интервал без верхней границы должен быть последним.",
+        "overlap": "Интервалы № {previousIndex} и № {currentIndex} пересекаются: {previousMax} > {currentMin}.",
+        "gap": "Между интервалами № {previousIndex} и № {currentIndex} есть разрыв: {previousMax} < {currentMin}.",
+        "withContext": "{platform} — {model}: {error}",
+        "fields": {
+          "input_multiplier": "Множитель ввода",
+          "output_multiplier": "Множитель вывода",
+          "cache_write_multiplier": "Множитель записи в кеш",
+          "cache_read_multiplier": "Множитель чтения из кеша",
+          "input_price": "Цена ввода",
+          "output_price": "Цена вывода",
+          "cache_write_price": "Цена записи в кеш",
+          "cache_write_1h_price": "Цена записи в кеш (1 час)",
+          "cache_read_price": "Цена чтения из кеша",
+          "per_request_price": "Цена одного запроса"
+        }
+      },
+      "reasoningEffortMultipliers": "Множители уровня рассуждения",
+      "reasoningEffortMultipliersHint": "Умножает цену на множитель для запрошенного уровня рассуждения. Пусто означает 1.",
+      "reasoningEffortLow": "Низкий",
+      "reasoningEffortMedium": "Средний",
+      "reasoningEffortHigh": "Высокий",
+      "reasoningEffortXhigh": "Очень высокий",
+      "reasoningEffortMax": "Максимальный",
+      "reasoningEffortMultiplierInvalid": "Множитель уровня рассуждения должен быть числом больше 0.",
+      "reasoningEffortSourceGroup": "Группа",
+      "reasoningEffortSourceChannel": "Канал",
+      "timePricing": {
+        "weekdaysOnly": "Только будние дни (понедельник–пятница)",
+        "intervalHint": "Необязательные множители: абсолютные цены (включая 0) имеют приоритет. Запись в кэш применяется к 5m и 1h. До 6 знаков после запятой, максимум 999999.999999.",
+        "inputMultiplier": "Множитель входа",
+        "outputMultiplier": "Множитель выхода",
+        "cacheWriteMultiplier": "Множитель записи в кэш (5m/1h)",
+        "cacheReadMultiplier": "Множитель чтения из кэша"
+      },
+      "form": {
+        "timePricing": "Множители времени суток и уровня сервиса",
+        "timePricingHint": "Интервалы замкнуты слева и открыты справа; при отсутствии совпадения множитель равен 1."
       }
     }
   },
@@ -1722,7 +1846,8 @@ export default {
       "monthlyLimit": "ежемесячно",
       "quota": "Квота",
       "unlimited": "неограниченный",
-      "models": "Модели"
+      "models": "Модели",
+      "peakRate": "Пиковый тариф"
     },
     "days": "дни",
     "months": "месяцы",

@@ -21,6 +21,25 @@
       </div>
 
       <div v-else class="space-y-6">
+        <!-- 公共分组访问限制（V09-R13）：关闭时公开分组全可用，开启后只保留显式勾选 -->
+        <div class="rounded-xl border border-gray-200 bg-white p-4 dark:border-dark-600 dark:bg-dark-800">
+          <div class="flex items-start justify-between gap-4">
+            <div class="min-w-0">
+              <label :id="`restrict-public-groups-${user.id}`" class="text-sm font-semibold text-gray-900 dark:text-white">
+                {{ t('admin.users.restrictPublicGroups') }}
+              </label>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.users.restrictPublicGroupsHint') }}
+              </p>
+            </div>
+            <Toggle
+              :model-value="restrictPublicGroups"
+              :aria-label="t('admin.users.restrictPublicGroups')"
+              @update:modelValue="setRestrictPublicGroups"
+            />
+          </div>
+        </div>
+
         <!-- 专属分组区域 -->
         <div v-if="exclusiveGroups.length > 0">
           <div class="mb-3 flex items-center gap-2">
@@ -107,9 +126,23 @@
               class="relative overflow-hidden rounded-xl border-2 border-green-200 bg-green-50/50 p-4 dark:border-green-800/50 dark:bg-green-900/10"
             >
               <div class="flex items-center gap-4">
-                <!-- 复选框（禁用状态） -->
+                <!-- 复选框：限制开启时改为可勾选（V09-R13），关闭时表示该用户可使用全部公开分组 -->
                 <div class="flex-shrink-0">
-                  <div class="flex h-5 w-5 items-center justify-center rounded-md border-2 border-green-400 bg-green-500 dark:border-green-600 dark:bg-green-600">
+                  <label v-if="restrictPublicGroups" class="relative flex h-6 w-6 cursor-pointer items-center justify-center">
+                    <input
+                      type="checkbox"
+                      :checked="config.isSelected"
+                      @change="togglePublicGroup(config.groupId)"
+                      :aria-label="config.groupName"
+                      class="peer sr-only"
+                    />
+                    <div class="h-5 w-5 rounded-md border-2 border-gray-300 transition-all peer-checked:border-primary-500 peer-checked:bg-primary-500 dark:border-dark-500 peer-checked:dark:border-primary-500">
+                      <svg v-if="config.isSelected" class="h-full w-full text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                      </svg>
+                    </div>
+                  </label>
+                  <div v-else class="flex h-5 w-5 items-center justify-center rounded-md border-2 border-green-400 bg-green-500 dark:border-green-600 dark:bg-green-600">
                     <svg class="h-full w-full text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3">
                       <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
                     </svg>
@@ -186,6 +219,7 @@ import { adminAPI } from '@/api/admin'
 import type { AdminUser, Group, GroupPlatform } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
+import Toggle from '@/components/common/Toggle.vue'
 
 interface GroupRateConfig {
   groupId: number
@@ -207,6 +241,11 @@ const groupConfigs = ref<GroupRateConfig[]>([])
 const originalGroupRates = ref<Record<number, number>>({}) // 记录原始专属倍率，用于检测删除
 const loading = ref(false)
 const submitting = ref(false)
+// V09-R13：限制开关。开启后公共分组需显式勾选，关闭后公共分组一律可用。
+const restrictPublicGroups = ref(false)
+const initialRestrictPublicGroups = ref(false)
+// 载入时已显式授权的分组 ID，用于开启限制时恢复公共分组的勾选基线。
+const storedAllowedGroups = ref<number[]>([])
 
 // 分离专属分组和公开分组
 const exclusiveGroups = computed(() => groups.value.filter((g) => g.is_exclusive))
@@ -238,6 +277,12 @@ const load = async () => {
     // 保存原始专属倍率，用于检测删除操作
     originalGroupRates.value = { ...userGroupRates }
 
+    // 受限用户的历史数据里可能没有公共分组 ID（开关关闭时公共分组不写入 allowed_groups），
+    // 因此开启限制后按当前勾选状态初始化：已在 allowed_groups 里的选中，其余未选中。
+    restrictPublicGroups.value = props.user?.restrict_public_groups ?? false
+    initialRestrictPublicGroups.value = restrictPublicGroups.value
+    storedAllowedGroups.value = [...userAllowedGroups]
+
     groupConfigs.value = groups.value.map((g) => ({
       groupId: g.id,
       groupName: g.name,
@@ -246,8 +291,12 @@ const load = async () => {
       defaultRate: g.rate_multiplier,
       customRate: userGroupRates[g.id] ?? null,
       // 专属分组：检查是否在 allowed_groups 中
-      // 公开分组：始终选中
-      isSelected: g.is_exclusive ? userAllowedGroups.includes(g.id) : true,
+      // 公开分组：未限制时全部可用；限制时按 allowed_groups 勾选
+      isSelected: g.is_exclusive
+        ? userAllowedGroups.includes(g.id)
+        : restrictPublicGroups.value
+          ? userAllowedGroups.includes(g.id)
+          : true,
     }))
   } catch (error) {
     console.error('Failed to load groups:', error)
@@ -260,6 +309,27 @@ const toggleExclusiveGroup = (groupId: number) => {
   const config = groupConfigs.value.find((c) => c.groupId === groupId)
   if (config && config.isExclusive) {
     config.isSelected = !config.isSelected
+  }
+}
+
+// 公共分组的勾选只在限制开启时生效。
+const togglePublicGroup = (groupId: number) => {
+  if (!restrictPublicGroups.value) return
+  const config = groupConfigs.value.find((c) => c.groupId === groupId)
+  if (config && !config.isExclusive) {
+    config.isSelected = !config.isSelected
+  }
+}
+
+// 开关状态与勾选状态分离：关闭限制时公共分组一律可用，回显全选但不改写勾选。
+// 开启限制时公共分组回到授权基线，避免「全选被当成授权」而让限制形同虚设。
+const setRestrictPublicGroups = (enabled: boolean) => {
+  restrictPublicGroups.value = enabled
+  if (!enabled) return
+  for (const config of groupConfigs.value) {
+    if (!config.isExclusive) {
+      config.isSelected = storedAllowedGroups.value.includes(config.groupId)
+    }
   }
 }
 
@@ -280,8 +350,12 @@ const handleSave = async () => {
   submitting.value = true
 
   try {
-    // 构建 allowed_groups（仅包含专属分组中被勾选的）
-    const allowedGroups = groupConfigs.value.filter((c) => c.isExclusive && c.isSelected).map((c) => c.groupId)
+    // 构建 allowed_groups：只写显式授权的分组 ID。
+    // 限制关闭时不写公共分组 ID（AC34：避免把「全部公共分组」固化成额外授权）；
+    // 限制开启时写入被勾选的专属分组与公共分组。
+    const allowedGroups = groupConfigs.value
+      .filter((c) => c.isSelected && (c.isExclusive || restrictPublicGroups.value))
+      .map((c) => c.groupId)
 
     // 构建 group_rates
     // - 有新专属倍率: 设置为该值
@@ -301,6 +375,11 @@ const handleSave = async () => {
 
     await adminAPI.users.update(props.user.id, {
       allowed_groups: allowedGroups,
+      // 开关只在用户显式切换过时提交，避免无关保存改写该字段。
+      restrict_public_groups:
+        restrictPublicGroups.value !== initialRestrictPublicGroups.value
+          ? restrictPublicGroups.value
+          : undefined,
       group_rates: Object.keys(groupRates).length > 0 ? groupRates : undefined,
     })
 

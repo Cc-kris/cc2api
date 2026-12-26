@@ -5,8 +5,10 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -46,11 +48,27 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	// -list must enumerate without starting Docker, PostgreSQL or Redis.
+	flag.Parse()
+	if flag.Lookup("test.list").Value.String() != "" {
+		os.Exit(m.Run())
+	}
 	ctx := context.Background()
 
 	if err := timezone.Init("UTC"); err != nil {
 		log.Printf("failed to init timezone: %v", err)
 		os.Exit(1)
+	}
+
+	if network, present := os.LookupEnv("V09_TEST_NETWORK"); present {
+		if err := validateV09IntegrationEnvironment(network, os.Getenv("V09_DATABASE_DSN"), os.Getenv("V09_REDIS_ADDR"), os.Getenv("V09_DB_FIXTURE")); err != nil {
+			log.Printf("invalid V09 integration environment: %v", err)
+			os.Exit(1)
+		}
+		if network == "none" || network == "loopback" {
+			os.Exit(m.Run())
+		}
+		os.Exit(runV09DatabaseTests(ctx, m))
 	}
 
 	// Reader child processes of the AC78 cross-process test attach to the
@@ -145,6 +163,64 @@ func TestMain(m *testing.M) {
 	_ = integrationDB.Close()
 
 	os.Exit(code)
+}
+
+// The runner owns the endpoint lifecycle and enforces the OS network profile.
+// Validation prevents accidental fallback to ambient/shared service addresses.
+func validateV09IntegrationEnvironment(network, dsn, redisAddr, fixture string) error {
+	if network == "none" || network == "loopback" {
+		if dsn != "" || redisAddr != "" || fixture != "" {
+			return fmt.Errorf("non-database mode must have no database fixture variables")
+		}
+		return nil
+	}
+	if network != "database" {
+		return fmt.Errorf("network must be none, loopback or database")
+	}
+	if fixture != "empty" && fixture != "sanitized" {
+		return fmt.Errorf("database fixture must be empty or sanitized")
+	}
+	parsed, err := url.Parse(dsn)
+	if err != nil || parsed.Scheme != "postgres" || parsed.Hostname() != "127.0.0.1" || parsed.Path != "/postgres" || parsed.User == nil || parsed.User.Username() != "v09" {
+		return fmt.Errorf("database requires runner-owned loopback postgres DSN")
+	}
+	if _, password := parsed.User.Password(); password || parsed.RawQuery != "sslmode=disable" || parsed.Fragment != "" {
+		return fmt.Errorf("unexpected database credentials/options")
+	}
+	pgPort, err := strconv.Atoi(parsed.Port())
+	if err != nil || pgPort < 1024 || pgPort > 65535 {
+		return fmt.Errorf("invalid disposable PostgreSQL port")
+	}
+	host, port, err := net.SplitHostPort(redisAddr)
+	if err != nil || host != "127.0.0.1" {
+		return fmt.Errorf("Redis requires runner-owned loopback address")
+	}
+	redisPort, err := strconv.Atoi(port)
+	if err != nil || redisPort < 1024 || redisPort > 65535 || redisPort == pgPort {
+		return fmt.Errorf("invalid disposable Redis port")
+	}
+	return nil
+}
+
+func runV09DatabaseTests(ctx context.Context, m *testing.M) int {
+	integrationDSN = os.Getenv("V09_DATABASE_DSN")
+	var err error
+	integrationDB, err = openSQLWithRetry(ctx, integrationDSN, 10*time.Second)
+	if err != nil {
+		log.Print("V09 disposable PostgreSQL connection failed")
+		return 1
+	}
+	defer func() { _ = integrationDB.Close() }()
+	// The runner has already applied and replayed migrations and compared schema.
+	integrationEntClient = dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, integrationDB)))
+	defer func() { _ = integrationEntClient.Close() }()
+	integrationRedis = redisclient.NewClient(&redisclient.Options{Addr: os.Getenv("V09_REDIS_ADDR")})
+	defer func() { _ = integrationRedis.Close() }()
+	if err := integrationRedis.Ping(ctx).Err(); err != nil {
+		log.Print("V09 disposable Redis connection failed")
+		return 1
+	}
+	return m.Run()
 }
 
 func dockerIsAvailable(ctx context.Context) bool {

@@ -64,14 +64,38 @@
         <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
           {{ t('admin.accounts.selectTestModel') }}
         </label>
-        <Select
-          v-model="selectedModelId"
-          :options="availableModels"
-          :disabled="loadingModels || status === 'connecting'"
-          value-key="id"
-          label-key="display_name"
-          :placeholder="loadingModels ? t('common.loading') + '...' : t('admin.accounts.selectTestModel')"
-        />
+        <div class="flex items-center gap-2">
+          <Select
+            v-model="selectedModelId"
+            class="min-w-0 flex-1"
+            :options="availableModels"
+            :disabled="loadingModels || status === 'connecting'"
+            value-key="id"
+            label-key="display_name"
+            :placeholder="loadingModels ? t('common.loading') + '...' : t('admin.accounts.selectTestModel')"
+          />
+          <button
+            type="button"
+            data-testid="copy-model-id-btn"
+            class="btn btn-secondary inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+            :disabled="!trimmedSelectedModelId || loadingModels"
+            :title="t('common.copy')"
+            :aria-label="t('common.copy')"
+            @click="copySelectedModelId"
+          >
+            <Icon :name="modelIdCopyState === 'copied' ? 'check' : 'copy'" size="sm" :stroke-width="2" />
+            <span>{{ t('common.copy') }}</span>
+          </button>
+        </div>
+        <p
+          v-if="modelIdCopyState !== 'idle'"
+          data-testid="copy-model-id-feedback"
+          role="status"
+          aria-live="polite"
+          :class="modelIdCopyState === 'copied' ? 'text-xs text-green-600 dark:text-green-400' : 'text-xs text-red-600 dark:text-red-400'"
+        >
+          {{ modelIdCopyState === 'copied' ? t('common.copiedToClipboard') : t('common.copyFailed') }}
+        </p>
       </div>
 
       <div v-if="supportsImageTest" class="space-y-1.5">
@@ -298,6 +322,10 @@ const streamingContent = ref('')
 const errorMessage = ref('')
 const availableModels = ref<ClaudeModel[]>([])
 const selectedModelId = ref('')
+const trimmedSelectedModelId = computed(() => selectedModelId.value.trim())
+const modelIdCopyState = ref<'idle' | 'copied' | 'failed'>('idle')
+let modelIdCopyGeneration = 0
+let modelIdCopyTimer: ReturnType<typeof setTimeout> | undefined
 const testPrompt = ref('')
 const loadingModels = ref(false)
 const mediaNS = 'admin.accounts.accountTestMedia'
@@ -342,7 +370,38 @@ const sortTestModels = (models: ClaudeModel[]) => {
   })
 }
 
+const clearModelIdCopyTimer = () => {
+  clearTimeout(modelIdCopyTimer)
+  modelIdCopyTimer = undefined
+}
+
+const resetModelIdCopy = () => {
+  ++modelIdCopyGeneration
+  clearModelIdCopyTimer()
+  modelIdCopyState.value = 'idle'
+}
+
+const copySelectedModelId = async () => {
+  const modelId = trimmedSelectedModelId.value
+  if (!modelId || loadingModels.value) return
+
+  const copyGeneration = ++modelIdCopyGeneration
+  clearModelIdCopyTimer()
+  try {
+    const ok = await copyToClipboard(modelId, t('common.copiedToClipboard'))
+    if (copyGeneration !== modelIdCopyGeneration) return
+    modelIdCopyState.value = ok ? 'copied' : 'failed'
+  } catch {
+    if (copyGeneration !== modelIdCopyGeneration) return
+    modelIdCopyState.value = 'failed'
+  }
+  modelIdCopyTimer = setTimeout(() => {
+    if (copyGeneration === modelIdCopyGeneration) resetModelIdCopy()
+  }, 2000)
+}
+
 watch(selectedModelId, () => {
+  resetModelIdCopy()
   if (supportsImageTest.value && !testPrompt.value.trim()) {
     testPrompt.value = t('admin.accounts.imagePromptDefault')
   }
@@ -356,8 +415,12 @@ const loadAvailableModels = async () => {
   loadingModels.value = true
   selectedModelId.value = ''
   try {
-    const models = await adminAPI.accounts.getAvailableModels(account.id)
+    const rawModels = await adminAPI.accounts.getAvailableModels(account.id)
     if (generation !== modelGeneration) return
+    const models = rawModels.map((model) => ({
+      ...model,
+      display_name: model.display_name?.trim() || model.id
+    }))
     availableModels.value = account.platform === 'gemini' || account.platform === 'antigravity'
       ? sortTestModels(models)
       : models
@@ -391,6 +454,7 @@ const resetState = () => {
 }
 
 const resetInputs = () => {
+  resetModelIdCopy()
   abortStream()
   grokModel.value = ''
   testPrompt.value = ''
@@ -609,6 +673,7 @@ watch([() => props.show, () => props.account?.id, () => props.account?.platform]
 }, { immediate: true, flush: 'pre' })
 onBeforeUnmount(() => {
   ++modelGeneration
+  resetModelIdCopy()
   abortStream()
 })
 

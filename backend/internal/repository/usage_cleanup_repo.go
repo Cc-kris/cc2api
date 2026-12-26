@@ -11,6 +11,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbusagecleanuptask "github.com/Wei-Shaw/sub2api/ent/usagecleanuptask"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -399,7 +400,7 @@ func (r *usageCleanupRepository) createTaskWithEnt(ctx context.Context, task *se
 	created, err := client.UsageCleanupTask.
 		Create().
 		SetStatus(task.Status).
-		SetFilters(json.RawMessage(filtersJSON)).
+		SetFilters(domain.RawJSON(filtersJSON)).
 		SetCreatedBy(task.CreatedBy).
 		SetDeletedRows(task.DeletedRows).
 		Save(ctx)

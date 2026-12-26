@@ -252,7 +252,7 @@ func (s *OpenAIGatewayService) recordOpenAIProxyStreamDisconnect(account *Accoun
 		zap.Int64("proxy_id", proxyID),
 		zap.Int64("account_id", account.ID),
 		zap.Time("until", until),
-		zap.String("upstream_request_id", upstreamRequestID),
+		zap.String("upstream_request_id", summarizeHeaderValueForLog(upstreamRequestID)),
 		zap.String("error", sanitizeUpstreamErrorMessage(streamErr.Error())),
 	)
 }

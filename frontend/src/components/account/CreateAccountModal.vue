@@ -567,7 +567,7 @@
                 Vertex
               </span>
               <span class="text-xs text-gray-500 dark:text-gray-400">
-                Service Account
+                {{ t('admin.accounts.vertexGeminiDesc') }}
               </span>
             </div>
           </button>
@@ -929,92 +929,169 @@
 
       <!-- Vertex Service Account -->
       <div v-if="(form.platform === 'gemini' || form.platform === 'anthropic') && accountCategory === 'service_account'" class="space-y-4">
-        <div>
-          <label class="input-label">Service Account JSON</label>
-          <input
-            ref="vertexServiceAccountFileInput"
-            type="file"
-            accept="application/json,.json"
-            class="hidden"
-            @change="handleVertexServiceAccountFile"
-          />
-          <div
-            :class="[
-              'rounded-lg border-2 border-dashed px-4 py-5 transition-colors',
-              vertexServiceAccountDragActive
-                ? 'border-sky-500 bg-sky-50 dark:border-sky-500 dark:bg-sky-900/20'
-                : 'border-gray-300 bg-gray-50 hover:border-sky-400 hover:bg-sky-50/60 dark:border-dark-500 dark:bg-dark-700/40 dark:hover:border-sky-600 dark:hover:bg-sky-900/10'
-            ]"
-            @dragenter.prevent="vertexServiceAccountDragActive = true"
-            @dragover.prevent="vertexServiceAccountDragActive = true"
-            @dragleave.prevent="vertexServiceAccountDragActive = false"
-            @drop.prevent="handleVertexServiceAccountDrop"
-          >
-            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div class="min-w-0">
-                <div class="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-white">
-                  <Icon name="upload" size="sm" />
-                  <span>{{ vertexClientEmail ? t('admin.accounts.vertexSaJsonLoaded') : t('admin.accounts.vertexSaJsonDrop') }}</span>
-                </div>
-                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                  {{ vertexClientEmail ? t('admin.accounts.vertexSaJsonKeyHidden') : t('admin.accounts.vertexSaJsonDropHint') }}
-                </p>
-              </div>
-              <button
-                type="button"
-                class="btn btn-secondary shrink-0"
-                @click="vertexServiceAccountFileInput?.click()"
-              >
-                <Icon name="upload" size="sm" />
-                {{ t('admin.accounts.vertexSaJsonSelectBtn') }}
-              </button>
-            </div>
-            <div
-              v-if="vertexClientEmail"
-              class="mt-3 rounded-md border border-sky-200 bg-white px-3 py-2 text-xs text-sky-900 dark:border-sky-800/50 dark:bg-dark-800 dark:text-sky-200"
-            >
-              <div class="truncate">Project ID: <span class="font-mono">{{ vertexProjectId }}</span></div>
-              <div class="truncate">Client Email: <span class="font-mono">{{ vertexClientEmail }}</span></div>
-            </div>
+        <div v-if="form.platform === 'gemini'">
+          <label class="input-label">{{ t('admin.accounts.vertexAuthMode') }}</label>
+          <div class="mt-2 flex gap-4">
+            <label class="flex cursor-pointer items-center">
+              <input
+                v-model="vertexAuthMode"
+                type="radio"
+                value="service_account"
+                class="mr-2 text-primary-600 focus:ring-primary-500"
+              />
+              <span class="text-sm text-gray-700 dark:text-gray-300">{{ t('admin.accounts.vertexAuthModeServiceAccount') }}</span>
+            </label>
+            <label class="flex cursor-pointer items-center">
+              <input
+                v-model="vertexAuthMode"
+                type="radio"
+                value="apikey"
+                data-testid="vertex-auth-mode-apikey"
+                class="mr-2 text-primary-600 focus:ring-primary-500"
+              />
+              <span class="text-sm text-gray-700 dark:text-gray-300">{{ t('admin.accounts.vertexAuthModeApiKey') }}</span>
+            </label>
           </div>
-          <p class="input-hint">{{ t('admin.accounts.vertexSaJsonUploadHint') }}</p>
         </div>
 
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <template v-if="vertexUsesApiKey">
           <div>
-            <label class="input-label">Project ID</label>
+            <label class="input-label">API Key</label>
             <input
-              v-model="vertexProjectId"
-              type="text"
-              class="input font-mono"
-              readonly
-              :placeholder="t('admin.accounts.vertexProjectIdPlaceholder')"
-            />
-          </div>
-          <div>
-            <label class="input-label">Location</label>
-            <select
-              v-model="vertexLocation"
+              v-model="vertexApiKey"
+              type="password"
               required
               class="input font-mono"
-            >
-              <optgroup
-                v-for="group in VERTEX_LOCATION_OPTIONS"
-                :key="group.label"
-                :label="group.label"
-              >
-                <option
-                  v-for="option in group.options"
-                  :key="option.value"
-                  :value="option.value"
-                >
-                  {{ option.label }}
-                </option>
-              </optgroup>
-            </select>
-            <p class="input-hint">{{ t('admin.accounts.vertexLocationHint') }}</p>
+              data-testid="vertex-api-key-input"
+            />
+            <p class="input-hint">{{ t('admin.accounts.vertexApiKeyHint') }}</p>
           </div>
-        </div>
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label class="input-label">Project ID</label>
+              <input
+                v-model="vertexProjectId"
+                type="text"
+                class="input font-mono"
+                data-testid="vertex-api-key-project-id-input"
+                :placeholder="t('admin.accounts.vertexApiKeyProjectIdPlaceholder')"
+              />
+              <p class="input-hint">{{ t('admin.accounts.vertexApiKeyProjectIdHint') }}</p>
+            </div>
+            <div v-if="vertexProjectId.trim()">
+              <label class="input-label">Location</label>
+              <select
+                v-model="vertexLocation"
+                required
+                class="input font-mono"
+              >
+                <optgroup
+                  v-for="group in VERTEX_LOCATION_OPTIONS"
+                  :key="group.label"
+                  :label="group.label"
+                >
+                  <option
+                    v-for="option in group.options"
+                    :key="option.value"
+                    :value="option.value"
+                  >
+                    {{ option.label }}
+                  </option>
+                </optgroup>
+              </select>
+              <p class="input-hint">{{ t('admin.accounts.vertexLocationHint') }}</p>
+            </div>
+          </div>
+        </template>
+
+        <template v-else>
+          <div>
+            <label class="input-label">Service Account JSON</label>
+            <input
+              ref="vertexServiceAccountFileInput"
+              type="file"
+              accept="application/json,.json"
+              class="hidden"
+              @change="handleVertexServiceAccountFile"
+            />
+            <div
+              :class="[
+                'rounded-lg border-2 border-dashed px-4 py-5 transition-colors',
+                vertexServiceAccountDragActive
+                  ? 'border-sky-500 bg-sky-50 dark:border-sky-500 dark:bg-sky-900/20'
+                  : 'border-gray-300 bg-gray-50 hover:border-sky-400 hover:bg-sky-50/60 dark:border-dark-500 dark:bg-dark-700/40 dark:hover:border-sky-600 dark:hover:bg-sky-900/10'
+              ]"
+              @dragenter.prevent="vertexServiceAccountDragActive = true"
+              @dragover.prevent="vertexServiceAccountDragActive = true"
+              @dragleave.prevent="vertexServiceAccountDragActive = false"
+              @drop.prevent="handleVertexServiceAccountDrop"
+            >
+              <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-white">
+                    <Icon name="upload" size="sm" />
+                    <span>{{ vertexClientEmail ? t('admin.accounts.vertexSaJsonLoaded') : t('admin.accounts.vertexSaJsonDrop') }}</span>
+                  </div>
+                  <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    {{ vertexClientEmail ? t('admin.accounts.vertexSaJsonKeyHidden') : t('admin.accounts.vertexSaJsonDropHint') }}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-secondary shrink-0"
+                  @click="vertexServiceAccountFileInput?.click()"
+                >
+                  <Icon name="upload" size="sm" />
+                  {{ t('admin.accounts.vertexSaJsonSelectBtn') }}
+                </button>
+              </div>
+              <div
+                v-if="vertexClientEmail"
+                class="mt-3 rounded-md border border-sky-200 bg-white px-3 py-2 text-xs text-sky-900 dark:border-sky-800/50 dark:bg-dark-800 dark:text-sky-200"
+              >
+                <div class="truncate">Project ID: <span class="font-mono">{{ vertexProjectId }}</span></div>
+                <div class="truncate">Client Email: <span class="font-mono">{{ vertexClientEmail }}</span></div>
+              </div>
+            </div>
+            <p class="input-hint">{{ t('admin.accounts.vertexSaJsonUploadHint') }}</p>
+          </div>
+
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label class="input-label">Project ID</label>
+              <input
+                v-model="vertexProjectId"
+                type="text"
+                class="input font-mono"
+                readonly
+                :placeholder="t('admin.accounts.vertexProjectIdPlaceholder')"
+              />
+            </div>
+            <div>
+              <label class="input-label">Location</label>
+              <select
+                v-model="vertexLocation"
+                required
+                class="input font-mono"
+              >
+                <optgroup
+                  v-for="group in VERTEX_LOCATION_OPTIONS"
+                  :key="group.label"
+                  :label="group.label"
+                >
+                  <option
+                    v-for="option in group.options"
+                    :key="option.value"
+                    :value="option.value"
+                  >
+                    {{ option.label }}
+                  </option>
+                </optgroup>
+              </select>
+              <p class="input-hint">{{ t('admin.accounts.vertexLocationHint') }}</p>
+            </div>
+          </div>
+        </template>
       </div>
 
       <!-- Antigravity model restriction (applies to OAuth + Upstream) -->
@@ -1028,6 +1105,57 @@
             <p class="text-xs text-purple-700 dark:text-purple-400">
               {{ t('admin.accounts.mapRequestModels') }}
             </p>
+          </div>
+
+          <div class="mb-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="antigravity-preview-upstream-models-btn"
+              :disabled="isPreviewingAntigravityModels || !antigravityPreviewReadiness.ready"
+              class="rounded-lg border border-emerald-200 px-3 py-1.5 text-sm text-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-800 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
+              @click="previewAntigravityUpstreamModels"
+            >
+              {{ isPreviewingAntigravityModels ? t('admin.accounts.previewUpstreamModelsLoading') : t('admin.accounts.previewUpstreamModels') }}
+            </button>
+          </div>
+          <p
+            v-if="antigravityPreviewHintMessage"
+            :data-testid="antigravityPreviewUnsupported ? 'antigravity-preview-upstream-models-unsupported' : 'antigravity-preview-upstream-models-hint'"
+            class="mb-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-600 dark:border-dark-600 dark:bg-dark-700/60 dark:text-gray-300"
+          >
+            {{ antigravityPreviewHintMessage }}
+          </p>
+          <p
+            v-if="antigravityPreviewError"
+            data-testid="antigravity-preview-upstream-models-error"
+            role="alert"
+            class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+          >
+            {{ antigravityPreviewError }}
+          </p>
+
+          <p
+            v-if="antigravityDefaultMappingsLoading"
+            data-testid="antigravity-default-mappings-loading"
+            class="mb-3 text-xs text-gray-500 dark:text-gray-400"
+          >
+            {{ t('admin.accounts.loadDefaultMappingsLoading') }}
+          </p>
+          <div
+            v-else-if="antigravityDefaultMappingsError"
+            data-testid="antigravity-default-mappings-error"
+            role="alert"
+            class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+          >
+            <span>{{ antigravityDefaultMappingsError }}</span>
+            <button
+              type="button"
+              data-testid="retry-antigravity-default-mappings"
+              class="rounded border border-red-300 px-2 py-0.5 font-medium hover:bg-red-100 dark:border-red-700 dark:hover:bg-red-900/40"
+              @click="loadAntigravityDefaultMappings({ force: true })"
+            >
+              {{ t('admin.accounts.retryLoadDefaultMappings') }}
+            </button>
           </div>
 
           <div v-if="antigravityModelMappings.length > 0" class="mb-3 space-y-2">
@@ -1082,6 +1210,15 @@
               </p>
             </div>
           </div>
+
+          <p
+            v-if="antigravityModelMappingValidationMessage"
+            data-testid="antigravity-model-mapping-error"
+            role="alert"
+            class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+          >
+            {{ antigravityModelMappingValidationMessage }}
+          </p>
 
           <button
             type="button"
@@ -1156,7 +1293,9 @@
                     : form.platform === 'seedace'
                       ? 'https://ai.silkroadai.io/v1'
                       : form.platform === 'kimi'
-                        ? 'https://api.moonshot.cn'
+                        ? (cnQuotaForm.accountMode === 'coding'
+                            ? 'https://api.kimi.com/coding/v1'
+                            : 'https://api.moonshot.cn')
                         : form.platform === 'zhipu'
                           ? 'https://open.bigmodel.cn/api/paas'
                           : form.platform === 'deepseek'
@@ -1172,6 +1311,22 @@
             class="mt-2"
             @select="apiKeyBaseUrl = $event"
           />
+          <div
+            v-if="form.platform === 'kimi' && cnQuotaForm.accountMode !== 'coding'"
+            class="mt-2 flex flex-wrap gap-2"
+            data-testid="kimi-payg-base-url-presets"
+          >
+            <button
+              v-for="preset in KIMI_PAYG_BASE_URL_PRESETS"
+              :key="preset.url"
+              type="button"
+              data-testid="kimi-base-url-preset"
+              class="rounded-lg bg-gray-100 px-3 py-1 text-xs text-gray-700 transition-colors hover:bg-primary-50 hover:text-primary-700 dark:bg-dark-600 dark:text-gray-300 dark:hover:bg-primary-900/30 dark:hover:text-primary-400"
+              @click="apiKeyBaseUrl = preset.url"
+            >
+              {{ t(`admin.accounts.kimi.presets.${preset.labelKey}`) }} ({{ preset.url }})
+            </button>
+          </div>
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.apiKeyRequired') }}</label>
@@ -1194,6 +1349,7 @@
           />
           <p class="input-hint">{{ apiKeyHint }}</p>
         </div>
+        <OllamaCloudSessionField v-if="showOllamaCloudSession" v-model="ollamaCloudSession" />
 
         <div v-if="isDomesticOpenAICompatiblePlatform(form.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
           <label class="input-label">协议模式</label>
@@ -1203,11 +1359,18 @@
             <option value="anthropic">Anthropic Messages</option>
             <option value="responses">Responses</option>
           </select>
-          <p class="input-hint">固定 Anthropic 使用对应 Messages 地址；DeepSeek Responses 使用对应地址；Kimi/智谱 Responses 经 Chat 地址受控桥接。</p>
+          <p class="input-hint">{{ t('admin.accounts.cnProtocolHint') }}</p>
           <input v-model.trim="apiBaseUrls.chat_completions" type="url" class="input" placeholder="Chat Completions endpoint base URL" />
           <input v-model.trim="apiBaseUrls.anthropic" type="url" class="input" placeholder="Anthropic Messages endpoint base URL" />
-          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" placeholder="Responses endpoint base URL（仅 DeepSeek 原生使用）" />
+          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" :placeholder="t('admin.accounts.cnResponsesBaseUrlPlaceholder')" />
         </div>
+        <CNQuotaFields
+          v-if="isDomesticOpenAICompatiblePlatform(form.platform)"
+          v-model="cnQuotaForm"
+          :platform="form.platform"
+          id="create-cn-quota"
+          @mode-change="updateCreateCNQuotaMode"
+        />
 
         <!-- Gemini API Key tier selection -->
         <div v-if="form.platform === 'gemini'">
@@ -1313,7 +1476,11 @@
 
             <!-- Whitelist Mode -->
             <div v-if="modelRestrictionMode === 'whitelist'">
-              <ModelWhitelistSelector v-model="allowedModels" :platform="form.platform" />
+              <ModelWhitelistSelector
+                v-model="allowedModels"
+                :platform="form.platform"
+                :preview-config="modelPreviewConfig"
+              />
               <p class="text-xs text-gray-500 dark:text-gray-400">
                 {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
                 <span v-if="allowedModels.length === 0">{{
@@ -1354,7 +1521,7 @@
                   v-model="mapping.from"
                   type="text"
                   class="input flex-1"
-                  :placeholder="t('admin.accounts.requestModel')"
+                  :placeholder="form.platform === 'kimi' ? t('admin.accounts.kimi.requestModelPlaceholder') : t('admin.accounts.requestModel')"
                 />
                 <svg
                   class="h-4 w-4 flex-shrink-0 text-gray-400"
@@ -1373,7 +1540,7 @@
                   v-model="mapping.to"
                   type="text"
                   class="input flex-1"
-                  :placeholder="t('admin.accounts.actualModel')"
+                  :placeholder="form.platform === 'kimi' ? t('admin.accounts.kimi.actualModelPlaceholder') : t('admin.accounts.actualModel')"
                 />
                 <button
                   type="button"
@@ -1391,6 +1558,15 @@
                 </button>
               </div>
             </div>
+
+            <p
+              v-if="modelMappingValidationMessage"
+              data-testid="create-model-mapping-error"
+              role="alert"
+              class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+            >
+              {{ modelMappingValidationMessage }}
+            </p>
 
             <button
               type="button"
@@ -1617,6 +1793,7 @@
           </div>
           <HeaderOverrideEditor
             v-if="headerOverrideEnabled"
+            :platform="form.platform"
             :rows="headerOverrideRows"
             @update:rows="headerOverrideRows = $event"
           />
@@ -1782,7 +1959,11 @@
 
           <!-- Whitelist Mode -->
           <div v-if="modelRestrictionMode === 'whitelist'">
-            <ModelWhitelistSelector v-model="allowedModels" platform="anthropic" />
+            <ModelWhitelistSelector
+              v-model="allowedModels"
+              platform="anthropic"
+              :preview-config="bedrockModelPreviewConfig"
+            />
             <p class="text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
               <span v-if="allowedModels.length === 0">{{ t('admin.accounts.supportsAllModels') }}</span>
@@ -1799,6 +1980,14 @@
                 <Icon name="trash" size="sm" />
               </button>
             </div>
+            <p
+              v-if="modelMappingValidationMessage"
+              data-testid="create-bedrock-model-mapping-error"
+              role="alert"
+              class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+            >
+              {{ modelMappingValidationMessage }}
+            </p>
             <button type="button" @click="modelMappings.push({ from: '', to: '' })" class="btn btn-secondary text-sm">
               + {{ t('admin.accounts.addMapping') }}
             </button>
@@ -1931,9 +2120,9 @@
         />
       </div>
 
-      <!-- 配额控制 (非 Anthropic apikey/bedrock) -->
+      <!-- 配额控制 (非 Anthropic apikey/bedrock，以及 Vertex service_account) -->
       <div
-        v-else-if="form.type === 'apikey' || form.type === 'bedrock'"
+        v-else-if="supportsAccountQuota(form.type)"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
         <div class="mb-3">
@@ -2063,6 +2252,7 @@
           </div>
 
           <HeaderOverrideEditor
+            :platform="form.platform"
             :rows="headerOverrideRows"
             @update:rows="headerOverrideRows = $event"
           />
@@ -2116,7 +2306,11 @@
 
           <!-- Whitelist Mode -->
           <div v-if="modelRestrictionMode === 'whitelist'">
-            <ModelWhitelistSelector v-model="allowedModels" :platform="form.platform" />
+            <ModelWhitelistSelector
+              v-model="allowedModels"
+              :platform="form.platform"
+              :preview-config="oauthModelPreviewConfig"
+            />
             <p class="text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
               <span v-if="allowedModels.length === 0">{{
@@ -2180,6 +2374,15 @@
                 </button>
               </div>
             </div>
+
+            <p
+              v-if="modelMappingValidationMessage"
+              data-testid="create-model-mapping-error"
+              role="alert"
+              class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+            >
+              {{ modelMappingValidationMessage }}
+            </p>
 
             <button
               type="button"
@@ -2837,6 +3040,27 @@
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <label class="input-label">{{ t('admin.accounts.expiresAt') }}</label>
         <input v-model="expiresAtInput" type="datetime-local" class="input" />
+        <div class="mt-2 flex flex-wrap gap-1.5">
+          <button
+            v-for="preset in expiryPresets"
+            :key="preset.months"
+            type="button"
+            :data-testid="`expires-preset-${preset.months}m`"
+            class="rounded-md border border-gray-200 px-2.5 py-1 text-xs text-gray-700 transition-colors hover:bg-gray-100 dark:border-dark-500 dark:text-gray-300 dark:hover:bg-dark-600"
+            @click="applyExpiryPreset(preset.months)"
+          >
+            {{ t(preset.labelKey) }}
+          </button>
+          <button
+            v-if="form.expires_at !== null"
+            type="button"
+            data-testid="expires-preset-clear"
+            class="rounded-md border border-gray-200 px-2.5 py-1 text-xs text-gray-500 transition-colors hover:bg-gray-100 dark:border-dark-500 dark:text-gray-400 dark:hover:bg-dark-600"
+            @click="clearExpiry"
+          >
+            {{ t('admin.accounts.expiresAtClear') }}
+          </button>
+        </div>
         <p class="input-hint">{{ t('admin.accounts.expiresAtHint') }}</p>
       </div>
 
@@ -3202,11 +3426,13 @@
           </div>
         </div>
 
-        <!-- Group Selection - 仅标准模式显示 -->
+        <!-- Group Selection -->
         <GroupSelector
-          v-if="!authStore.isSimpleMode"
+          :simple-mode="authStore.isSimpleMode"
+          :groups-ready="groupsReady"
           v-model="form.group_ids"
           :groups="groups"
+          :bound-group-ids="[]"
           :platform="form.platform"
           :mixed-scheduling="mixedScheduling"
           data-tour="account-form-groups"
@@ -3563,7 +3789,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, nextTick } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import WebSearchEmulationField from './WebSearchEmulationField.vue'
 import { supportsAccountWebSearchEmulation, writeAccountWebSearchEmulation, type WebSearchEmulationMode } from '@/utils/accountWebSearchEmulation'
@@ -3575,8 +3801,12 @@ import {
   commonErrorCodes,
   buildModelMappingObject,
   fetchAntigravityDefaultMappings,
-  isValidWildcardPattern
+  formatAccountModelMappingApiError,
+  formatModelMappingViolation,
+  isValidWildcardPattern,
+  validateModelMappingEntries
 } from '@/composables/useModelWhitelist'
+import { extractApiErrorMessage } from '@/utils/apiError'
 import { useAuthStore } from '@/stores/auth'
 import { adminAPI } from '@/api/admin'
 import { useQuotaNotifyState } from '@/composables/useQuotaNotifyState'
@@ -3591,7 +3821,7 @@ import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
 import type {
   Proxy,
-  AdminGroup,
+  SimpleModeGroupReference,
   AccountPlatform,
   AccountType,
   CheckMixedChannelResponse,
@@ -3620,6 +3850,13 @@ import { applyUpstreamRequestIdHeader, isValidUpstreamRequestIdHeader } from '@/
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import {
+  buildModelPreviewPayload,
+  formatModelPreviewError,
+  getModelPreviewReadiness,
+  sanitizePreviewModels,
+  type ModelPreviewConfig
+} from '@/components/account/upstreamModelPreview'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
@@ -3628,12 +3865,16 @@ import {
   applyHeaderOverride,
   applyInterceptWarmup,
   isHeaderOverrideCapable,
+  isKimiCodingOfficialBaseURL,
+  isKimiPaygOfficialBaseURL,
   isValidGrokUpstreamBaseUrl,
+  KIMI_PAYG_BASE_URL_PRESETS,
   validateHeaderOverrideRows,
   type HeaderOverrideRow
 } from '@/components/account/credentialsBuilder'
-import { formatDateTimeLocalInput, parseDateTimeLocalInput } from '@/utils/format'
+import { addMonthsToTimestamp, formatDateTimeLocalInput, parseDateTimeLocalInput } from '@/utils/format'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
+import { supportsAccountQuota } from '@/utils/accountQuota'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -3645,6 +3886,10 @@ import {
   type OpenAIWSMode
 } from '@/utils/openaiWsMode'
 import OAuthAuthorizationFlow from './OAuthAuthorizationFlow.vue'
+import CNQuotaFields from './CNQuotaFields.vue'
+import OllamaCloudSessionField from './OllamaCloudSessionField.vue'
+import { canConfigureOllamaCloudSession, setOllamaCloudSession } from '@/utils/ollamaCloudUsage'
+import { applyCNQuotaForm, readCNQuotaForm, type CNQuotaForm } from './cnQuotaCredentials'
 
 // Type for exposed OAuthAuthorizationFlow component
 // Note: defineExpose automatically unwraps refs, so we use the unwrapped types
@@ -3676,6 +3921,11 @@ const oauthStepTitle = computed(() => {
 const baseUrlHint = computed(() => {
   if (form.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
   if (form.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
+  if (form.platform === 'kimi') {
+    return cnQuotaForm.value.accountMode === 'coding'
+      ? t('admin.accounts.kimi.codingBaseUrlHint')
+      : t('admin.accounts.kimi.baseUrlHint')
+  }
   if (form.platform === 'grok') return ''
   return t('admin.accounts.baseUrlHint')
 })
@@ -3690,10 +3940,11 @@ const apiKeyHint = computed(() => {
 interface Props {
   show: boolean
   proxies: Proxy[]
-  groups: AdminGroup[]
+  groups: SimpleModeGroupReference[]
+  groupsReady?: boolean
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), { groupsReady: true })
 const emit = defineEmits<{
   close: []
   created: []
@@ -3783,13 +4034,15 @@ const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_acco
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref('https://api.anthropic.com')
 const apiKeyValue = ref('')
+const ollamaCloudSession = ref('')
 const apiProtocol = ref<'adaptive' | 'chat_completions' | 'anthropic' | 'responses'>('adaptive')
 const apiBaseUrls = reactive({ chat_completions: '', anthropic: '', responses: '' })
+const cnQuotaForm = ref<CNQuotaForm>(readCNQuotaForm())
 
 const isDomesticOpenAICompatiblePlatform = (platform: AccountPlatform): boolean =>
   platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek'
 
-const defaultAPIKeyBaseURL = (platform: AccountPlatform): string => {
+const defaultAPIKeyBaseURL = (platform: AccountPlatform, mode: 'payg' | 'coding' = 'payg'): string => {
   switch (platform) {
     case 'openai':
       return 'https://api.openai.com'
@@ -3800,9 +4053,9 @@ const defaultAPIKeyBaseURL = (platform: AccountPlatform): string => {
     case 'seedace':
       return 'https://ai.silkroadai.io/v1'
     case 'kimi':
-      return 'https://api.moonshot.cn'
+      return mode === 'coding' ? 'https://api.kimi.com/coding/v1' : 'https://api.moonshot.cn'
     case 'zhipu':
-      return 'https://open.bigmodel.cn/api/paas'
+      return mode === 'coding' ? 'https://open.bigmodel.cn/api/coding/paas/v4' : 'https://open.bigmodel.cn/api/paas'
     case 'deepseek':
       return 'https://api.deepseek.com'
     case 'ollama':
@@ -3810,6 +4063,30 @@ const defaultAPIKeyBaseURL = (platform: AccountPlatform): string => {
     default:
       return 'https://api.anthropic.com'
   }
+}
+const showOllamaCloudSession = computed(() => canConfigureOllamaCloudSession(
+  form.platform, form.type, apiKeyBaseUrl.value.trim() || defaultAPIKeyBaseURL(form.platform, cnQuotaForm.value.accountMode)
+))
+
+const updateCreateCNQuotaMode = (mode: 'payg' | 'coding') => {
+  const platform = form.platform
+  const oldDefault = defaultAPIKeyBaseURL(platform, mode === 'coding' ? 'payg' : 'coding')
+  const nextDefault = defaultAPIKeyBaseURL(platform, mode)
+  const shouldReplace = (current: string, replaceEmpty = true): boolean => {
+    const trimmed = current.trim()
+    if (!trimmed) return replaceEmpty
+    if (trimmed === oldDefault) return true
+    if (platform === 'kimi') {
+      return mode === 'coding'
+        ? isKimiPaygOfficialBaseURL(trimmed)
+        : isKimiCodingOfficialBaseURL(trimmed)
+    }
+    return false
+  }
+  if (shouldReplace(apiKeyBaseUrl.value)) apiKeyBaseUrl.value = nextDefault
+  if (shouldReplace(apiBaseUrls.chat_completions)) apiBaseUrls.chat_completions = nextDefault
+  if (shouldReplace(apiBaseUrls.anthropic)) apiBaseUrls.anthropic = nextDefault
+  if (shouldReplace(apiBaseUrls.responses, false)) apiBaseUrls.responses = nextDefault
 }
 const editQuotaLimit = ref<number | null>(null)
 const editQuotaDailyLimit = ref<number | null>(null)
@@ -3930,8 +4207,208 @@ const upstreamApiKey = ref('') // For upstream type: API key
 const antigravityModelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const antigravityWhitelistModels = ref<string[]>([])
 const antigravityModelMappings = ref<ModelMapping[]>([])
+const antigravityDefaultMappingsLoading = ref(false)
+const antigravityDefaultMappingsError = ref('')
+const previewSessionId = ref(0)
+const isPreviewingAntigravityModels = ref(false)
+const antigravityPreviewError = ref('')
+let antigravityPreviewVersion = 0
+let activeAntigravityPreviewController: AbortController | null = null
+
+const invalidateAntigravityPreview = () => {
+  antigravityPreviewVersion += 1
+  if (activeAntigravityPreviewController) {
+    activeAntigravityPreviewController.abort()
+    activeAntigravityPreviewController = null
+  }
+  isPreviewingAntigravityModels.value = false
+  antigravityPreviewError.value = ''
+}
+
+const buildOptionalPreviewModelMapping = (entries: ModelMapping[]): Record<string, string> | undefined => {
+  if (entries.length === 0) return undefined
+  if (validateModelMappingEntries('mapping', [], entries).length > 0) return undefined
+  return buildModelMappingObject('mapping', [], entries) || undefined
+}
+
+const modelPreviewConfig = computed<ModelPreviewConfig>(() => ({
+  platform: form.platform,
+  type: form.type,
+  apiKey: form.type === 'apikey' ? apiKeyValue.value : '',
+  baseUrl:
+    form.type === 'apikey'
+      ? (apiKeyBaseUrl.value.trim() || defaultAPIKeyBaseURL(form.platform, cnQuotaForm.value.accountMode))
+      : '',
+  proxyId: form.proxy_id,
+  modelMapping:
+    form.type === 'apikey' && modelRestrictionMode.value === 'mapping'
+      ? buildOptionalPreviewModelMapping(modelMappings.value)
+      : undefined,
+  resetKey: previewSessionId.value
+}))
+
+const bedrockModelPreviewConfig = computed<ModelPreviewConfig>(() => ({
+  platform: 'anthropic',
+  type: 'bedrock',
+  apiKey: '',
+  resetKey: previewSessionId.value
+}))
+
+const oauthModelPreviewConfig = computed<ModelPreviewConfig>(() => ({
+  platform: form.platform,
+  type: form.type,
+  apiKey: '',
+  resetKey: previewSessionId.value
+}))
+
+const antigravityPreviewReadiness = computed(() =>
+  getModelPreviewReadiness({
+    platform: 'antigravity',
+    type: antigravityAccountType.value === 'upstream' ? 'apikey' : 'oauth',
+    apiKey: upstreamApiKey.value,
+    baseUrl: upstreamBaseUrl.value
+  })
+)
+
+const antigravityPreviewUnsupported = computed(
+  () =>
+    antigravityPreviewReadiness.value.reason === 'type' ||
+    antigravityPreviewReadiness.value.reason === 'platform'
+)
+
+const antigravityPreviewHintMessage = computed(() => {
+  switch (antigravityPreviewReadiness.value.reason) {
+    case 'type':
+      return t('admin.accounts.previewUpstreamModelsUnsupportedType')
+    case 'platform':
+      return t('admin.accounts.previewUpstreamModelsUnsupportedPlatform')
+    case 'missing_api_key':
+      return t('admin.accounts.previewUpstreamModelsMissingApiKey')
+    case 'invalid_antigravity_gateway':
+      return t('admin.accounts.previewUpstreamModelsAntigravityGatewayRequired')
+    default:
+      return ''
+  }
+})
+
+const previewAntigravityUpstreamModels = async () => {
+  if (
+    form.platform !== 'antigravity' ||
+    antigravityAccountType.value !== 'upstream' ||
+    isPreviewingAntigravityModels.value ||
+    !antigravityPreviewReadiness.value.ready
+  ) {
+    return
+  }
+
+  const syncVersion = antigravityPreviewVersion
+  const isCurrentSync = () =>
+    syncVersion === antigravityPreviewVersion &&
+    props.show &&
+    form.platform === 'antigravity' &&
+    antigravityAccountType.value === 'upstream'
+  const requestedApiKey = upstreamApiKey.value
+  const payload = buildModelPreviewPayload({
+    platform: 'antigravity',
+    type: 'apikey',
+    apiKey: requestedApiKey,
+    baseUrl: upstreamBaseUrl.value,
+    proxyId: form.proxy_id,
+    modelMapping: buildOptionalPreviewModelMapping(antigravityModelMappings.value)
+  })
+  const controller = new AbortController()
+  activeAntigravityPreviewController = controller
+  isPreviewingAntigravityModels.value = true
+  antigravityPreviewError.value = ''
+
+  try {
+    const result = await adminAPI.accounts.syncUpstreamModelsPreview(payload, controller.signal)
+    if (!isCurrentSync()) return
+    const upstreamModels = sanitizePreviewModels(result?.models, requestedApiKey)
+    if (upstreamModels.length === 0) {
+      appStore.showInfo(t('admin.accounts.previewUpstreamModelsEmpty'))
+      return
+    }
+
+    let addedCount = 0
+    for (const model of upstreamModels) {
+      if (!antigravityModelMappings.value.some((mapping) => mapping.from === model)) {
+        antigravityModelMappings.value.push({ from: model, to: model })
+        addedCount += 1
+      }
+    }
+
+    if (addedCount > 0) {
+      appStore.showSuccess(t('admin.accounts.previewUpstreamModelsSuccess', { count: addedCount, total: upstreamModels.length }))
+    } else {
+      appStore.showInfo(t('admin.accounts.previewUpstreamModelsNoChanges', { count: upstreamModels.length }))
+    }
+  } catch (error) {
+    if (!isCurrentSync()) return
+    antigravityPreviewError.value = formatModelPreviewError(error, t, requestedApiKey)
+    appStore.showError(antigravityPreviewError.value)
+  } finally {
+    if (syncVersion === antigravityPreviewVersion) {
+      activeAntigravityPreviewController = null
+      isPreviewingAntigravityModels.value = false
+    }
+  }
+}
+let antigravityDefaultMappingsRequestVersion = 0
 const antigravityPresetMappings = computed(() => getPresetMappingsByPlatform('antigravity'))
 const bedrockPresets = computed(() => getPresetMappingsByPlatform('bedrock'))
+
+const modelMappingValidationMessage = computed(() => {
+  if (isOpenAIModelRestrictionDisabled.value) return ''
+  const issues = validateModelMappingEntries(
+    modelRestrictionMode.value,
+    allowedModels.value,
+    modelMappings.value
+  )
+  return issues[0] ? formatModelMappingViolation(issues[0].violation, t) : ''
+})
+
+const antigravityModelMappingValidationMessage = computed(() => {
+  const issues = validateModelMappingEntries('mapping', [], antigravityModelMappings.value)
+  return issues[0] ? formatModelMappingViolation(issues[0].violation, t) : ''
+})
+
+const invalidateAntigravityDefaultMappings = () => {
+  antigravityDefaultMappingsRequestVersion += 1
+  antigravityDefaultMappingsLoading.value = false
+  antigravityDefaultMappingsError.value = ''
+}
+
+const loadAntigravityDefaultMappings = async (options?: { force?: boolean }) => {
+  if (!props.show || form.platform !== 'antigravity') return
+  const requestVersion = ++antigravityDefaultMappingsRequestVersion
+  antigravityDefaultMappingsLoading.value = true
+  antigravityDefaultMappingsError.value = ''
+  try {
+    const mappings = await fetchAntigravityDefaultMappings(options)
+    if (requestVersion !== antigravityDefaultMappingsRequestVersion || !props.show || form.platform !== 'antigravity') {
+      return
+    }
+    antigravityModelMappings.value = [...mappings]
+  } catch (error) {
+    if (requestVersion !== antigravityDefaultMappingsRequestVersion || !props.show || form.platform !== 'antigravity') {
+      return
+    }
+    antigravityDefaultMappingsError.value = extractApiErrorMessage(
+      error,
+      t('admin.accounts.loadDefaultMappingsFailed')
+    )
+  } finally {
+    if (requestVersion === antigravityDefaultMappingsRequestVersion) {
+      antigravityDefaultMappingsLoading.value = false
+    }
+  }
+}
+
+onUnmounted(() => {
+  invalidateAntigravityDefaultMappings()
+  invalidateAntigravityPreview()
+})
 
 // Bedrock credentials
 const bedrockAuthMode = ref<'sigv4' | 'apikey'>('sigv4')
@@ -3947,6 +4424,17 @@ const vertexProjectId = ref('')
 const vertexClientEmail = ref('')
 const vertexLocation = ref('global')
 const vertexServiceAccountDragActive = ref(false)
+const vertexAuthMode = ref<'service_account' | 'apikey'>('service_account')
+const vertexApiKey = ref('')
+// API Key 认证只对 Gemini 平台开放，Anthropic 平台的 Vertex 账号始终使用 Service Account JSON。
+const vertexUsesApiKey = computed(() => form.platform === 'gemini' && vertexAuthMode.value === 'apikey')
+// 两种认证方式的 Project ID 来源不同（JSON 读取 / 手填），切换时清空凭证字段避免串用。
+watch(vertexAuthMode, () => {
+  vertexServiceAccountJson.value = ''
+  vertexProjectId.value = ''
+  vertexClientEmail.value = ''
+  vertexApiKey.value = ''
+})
 const tempUnschedEnabled = ref(false)
 const tempUnschedRules = ref<TempUnschedRuleForm[]>([])
 const getModelMappingKey = createStableObjectKeyResolver<ModelMapping>('create-model-mapping')
@@ -4222,12 +4710,27 @@ const isManualInputMethod = computed(() => {
   return oauthFlowRef.value?.inputMethod === 'manual'
 })
 
+const expiryPresets = [
+  { months: 1, labelKey: 'admin.accounts.expiresAtPreset1Month' },
+  { months: 3, labelKey: 'admin.accounts.expiresAtPreset3Months' },
+  { months: 6, labelKey: 'admin.accounts.expiresAtPreset6Months' },
+  { months: 12, labelKey: 'admin.accounts.expiresAtPreset1Year' }
+] as const
+
 const expiresAtInput = computed({
   get: () => formatDateTimeLocal(form.expires_at),
   set: (value: string) => {
     form.expires_at = parseDateTimeLocal(value)
   }
 })
+
+const applyExpiryPreset = (months: number) => {
+  form.expires_at = addMonthsToTimestamp(months)
+}
+
+const clearExpiry = () => {
+  form.expires_at = null
+}
 
 const canExchangeCode = computed(() => {
   const authCode = oauthFlowRef.value?.authCode || ''
@@ -4260,8 +4763,24 @@ const isValidUpstreamMultiplier = (value: unknown) => {
 
 // Watchers
 watch(
+  [
+    () => props.show,
+    () => form.platform,
+    antigravityAccountType,
+    upstreamApiKey,
+    upstreamBaseUrl,
+    () => form.proxy_id
+  ],
+  () => {
+    invalidateAntigravityPreview()
+  },
+  { flush: 'sync' }
+)
+
+watch(
   () => props.show,
   (newVal) => {
+    previewSessionId.value += 1
     if (newVal) {
       // Load TLS fingerprint profiles
       adminAPI.tlsFingerprintProfiles.list()
@@ -4272,16 +4791,16 @@ watch(
       // Antigravity: 默认使用映射模式并填充默认映射
       if (form.platform === 'antigravity') {
         antigravityModelRestrictionMode.value = 'mapping'
-        fetchAntigravityDefaultMappings().then(mappings => {
-          antigravityModelMappings.value = [...mappings]
-        })
         antigravityWhitelistModels.value = []
+        void loadAntigravityDefaultMappings()
       } else {
+        invalidateAntigravityDefaultMappings()
         antigravityWhitelistModels.value = []
         antigravityModelMappings.value = []
         antigravityModelRestrictionMode.value = 'mapping'
       }
     } else {
+      invalidateAntigravityDefaultMappings()
       resetForm()
     }
   }
@@ -4321,11 +4840,13 @@ watch(
   () => form.platform,
   (newPlatform) => {
     // Reset base URL based on platform
+    ollamaCloudSession.value = ''
     apiKeyBaseUrl.value = defaultAPIKeyBaseURL(newPlatform)
     apiProtocol.value = 'adaptive'
     apiBaseUrls.chat_completions = apiKeyBaseUrl.value
     apiBaseUrls.anthropic = apiKeyBaseUrl.value
     apiBaseUrls.responses = ''
+    cnQuotaForm.value = readCNQuotaForm()
     // Clear model-related settings
     allowedModels.value = []
     modelMappings.value = []
@@ -4334,20 +4855,22 @@ watch(
     // Antigravity: 默认使用映射模式并填充默认映射
     if (newPlatform === 'antigravity') {
       antigravityModelRestrictionMode.value = 'mapping'
-      fetchAntigravityDefaultMappings().then(mappings => {
-        antigravityModelMappings.value = [...mappings]
-      })
       antigravityWhitelistModels.value = []
       accountCategory.value = 'oauth-based'
       antigravityAccountType.value = 'oauth'
+      if (props.show) {
+        void loadAntigravityDefaultMappings()
+      }
     } else if (newPlatform === 'seedace' || newPlatform === 'ollama') {
       accountCategory.value = 'apikey'
+      invalidateAntigravityDefaultMappings()
       addMethod.value = 'oauth'
       allowOverages.value = false
       antigravityWhitelistModels.value = []
       antigravityModelMappings.value = []
       antigravityModelRestrictionMode.value = 'mapping'
     } else if (isDomesticOpenAICompatiblePlatform(newPlatform)) {
+      invalidateAntigravityDefaultMappings()
       // 这三个上游仅支持 API Key；避免保留上一个平台的 OAuth 步骤状态。
       accountCategory.value = 'apikey'
       addMethod.value = 'oauth'
@@ -4356,6 +4879,7 @@ watch(
       antigravityModelMappings.value = []
       antigravityModelRestrictionMode.value = 'mapping'
     } else {
+      invalidateAntigravityDefaultMappings()
       allowOverages.value = false
       antigravityProjectId.value = ''
       antigravityWhitelistModels.value = []
@@ -4387,6 +4911,8 @@ watch(
     vertexProjectId.value = ''
     vertexClientEmail.value = ''
     vertexLocation.value = 'global'
+    vertexAuthMode.value = 'service_account'
+    vertexApiKey.value = ''
     // Reset Anthropic/Antigravity-specific settings when switching to other platforms
     if (newPlatform !== 'anthropic' && newPlatform !== 'antigravity') {
       interceptWarmupRequests.value = false
@@ -4735,7 +5261,7 @@ const ensureAntigravityMixedChannelConfirmed = async (onConfirm: () => Promise<v
     })
     return false
   } catch (error: any) {
-    appStore.showError(error.response?.data?.message || error.response?.data?.detail || t('admin.accounts.failedToCreate'))
+    appStore.showError(formatAccountModelMappingApiError(error, t, t('admin.accounts.failedToCreate')))
     return false
   }
 }
@@ -4751,9 +5277,12 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
     emit('created')
     handleClose()
   } catch (error: any) {
-    if (error.response?.status === 409 && error.response?.data?.error === 'mixed_channel_warning' && needsMixedChannelCheck(form.platform)) {
+    const status = error?.status ?? error?.response?.status
+    const errCode = error?.error ?? error?.response?.data?.error
+    const errMessage = error?.message ?? error?.response?.data?.message
+    if (status === 409 && errCode === 'mixed_channel_warning' && needsMixedChannelCheck(form.platform)) {
       openMixedChannelDialog({
-        message: error.response?.data?.message,
+        message: errMessage,
         onConfirm: async () => {
           antigravityMixedChannelConfirmed.value = true
           await submitCreateAccount(payload)
@@ -4761,13 +5290,17 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
       })
       return
     }
-    appStore.showError(error.response?.data?.message || error.response?.data?.detail || t('admin.accounts.failedToCreate'))
+    appStore.showError(formatAccountModelMappingApiError(error, t, t('admin.accounts.failedToCreate')))
   } finally {
     submitting.value = false
   }
 }
 
 // Methods
+watch(showOllamaCloudSession, (visible) => {
+  if (!visible) ollamaCloudSession.value = ''
+})
+
 const resetForm = () => {
   step.value = 1
   form.name = ''
@@ -4788,10 +5321,12 @@ const resetForm = () => {
   addMethod.value = 'oauth'
   apiKeyBaseUrl.value = 'https://api.anthropic.com'
   apiKeyValue.value = ''
+  ollamaCloudSession.value = ''
   apiProtocol.value = 'adaptive'
   apiBaseUrls.chat_completions = ''
   apiBaseUrls.anthropic = ''
   apiBaseUrls.responses = ''
+  cnQuotaForm.value = readCNQuotaForm()
   editQuotaLimit.value = null
   editQuotaDailyLimit.value = null
   editQuotaWeeklyLimit.value = null
@@ -4808,9 +5343,8 @@ const resetForm = () => {
 
   antigravityModelRestrictionMode.value = 'mapping'
   antigravityWhitelistModels.value = []
-  fetchAntigravityDefaultMappings().then(mappings => {
-    antigravityModelMappings.value = [...mappings]
-  })
+  antigravityModelMappings.value = []
+  invalidateAntigravityDefaultMappings()
   poolModeEnabled.value = false
   poolModeRetryCount.value = DEFAULT_POOL_MODE_RETRY_COUNT
   poolModeRetryStatusCodesInput.value = ''
@@ -4860,6 +5394,8 @@ const resetForm = () => {
   vertexProjectId.value = ''
   vertexClientEmail.value = ''
   vertexLocation.value = 'global'
+  vertexAuthMode.value = 'service_account'
+  vertexApiKey.value = ''
   tempUnschedEnabled.value = false
   tempUnschedRules.value = []
   geminiOAuthType.value = 'code_assist'
@@ -5138,6 +5674,10 @@ const handleSubmit = async () => {
     }
 
     // Model mapping
+    if (modelMappingValidationMessage.value) {
+      appStore.showError(modelMappingValidationMessage.value)
+      return
+    }
     const modelMapping = buildModelMappingObject(
       modelRestrictionMode.value, allowedModels.value, modelMappings.value
     )
@@ -5183,6 +5723,10 @@ const handleSubmit = async () => {
     }
 
     // Antigravity 只使用映射模式
+    if (antigravityModelMappingValidationMessage.value) {
+      appStore.showError(antigravityModelMappingValidationMessage.value)
+      return
+    }
     const antigravityModelMapping = buildModelMappingObject(
       'mapping',
       [],
@@ -5202,6 +5746,28 @@ const handleSubmit = async () => {
   if ((form.platform === 'gemini' || form.platform === 'anthropic') && accountCategory.value === 'service_account') {
     if (!form.name.trim()) {
       appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
+      return
+    }
+    if (vertexUsesApiKey.value) {
+      if (!vertexApiKey.value.trim()) {
+        appStore.showError(t('admin.accounts.vertexApiKeyRequired'))
+        return
+      }
+      const projectId = vertexProjectId.value.trim()
+      if (projectId && !vertexLocation.value.trim()) {
+        appStore.showError(t('admin.accounts.vertexLocationRequired'))
+        return
+      }
+      const credentials: Record<string, unknown> = {
+        auth_mode: 'apikey',
+        api_key: vertexApiKey.value.trim(),
+        location: vertexLocation.value.trim() || 'global',
+        tier_id: 'vertex'
+      }
+      if (projectId) {
+        credentials.project_id = projectId
+      }
+      await createAccountAndFinish(form.platform, 'service_account' as AccountType, credentials)
       return
     }
     if (!parseVertexServiceAccountJson()) {
@@ -5228,21 +5794,23 @@ const handleSubmit = async () => {
     return
   }
 
-  const defaultBaseUrl = defaultAPIKeyBaseURL(form.platform)
+  const defaultBaseUrl = defaultAPIKeyBaseURL(form.platform, cnQuotaForm.value.accountMode)
 
   // Build credentials with optional model mapping
   const credentials: Record<string, unknown> = {
     base_url: apiKeyBaseUrl.value.trim() || defaultBaseUrl,
     api_key: apiKeyValue.value.trim()
   }
+  setOllamaCloudSession(credentials, showOllamaCloudSession.value, ollamaCloudSession.value)
   if (isDomesticOpenAICompatiblePlatform(form.platform)) {
     credentials.api_protocol = apiProtocol.value
     const baseURLs: Record<string, string> = {
-      chat_completions: apiBaseUrls.chat_completions.trim() || apiKeyBaseUrl.value.trim(),
-      anthropic: apiBaseUrls.anthropic.trim() || apiKeyBaseUrl.value.trim(),
+      chat_completions: apiBaseUrls.chat_completions.trim() || String(credentials.base_url),
+      anthropic: apiBaseUrls.anthropic.trim() || String(credentials.base_url),
     }
     if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
     credentials.api_base_urls = baseURLs
+    applyCNQuotaForm(credentials, form.platform, cnQuotaForm.value)
   }
   if (form.platform === 'gemini') {
     credentials.tier_id = geminiTierAIStudio.value
@@ -5250,6 +5818,10 @@ const handleSubmit = async () => {
 
   // Add model mapping if configured（OpenAI 开启自动透传时不应用）
   if (!isOpenAIModelRestrictionDisabled.value) {
+    if (modelMappingValidationMessage.value) {
+      appStore.showError(modelMappingValidationMessage.value)
+      return
+    }
     const modelMapping = buildModelMappingObject(modelRestrictionMode.value, allowedModels.value, modelMappings.value)
     if (modelMapping) {
       credentials.model_mapping = modelMapping
@@ -5362,9 +5934,9 @@ const createAccountAndFinish = async (
   if (!applyTempUnschedConfig(credentials)) {
     return
   }
-  // Inject quota limits for apikey/bedrock accounts
+  // Inject quota limits for apikey/bedrock/service_account accounts
   let finalExtra = extra
-  if (type === 'apikey' || type === 'bedrock') {
+  if (supportsAccountQuota(type)) {
     const quotaExtra: Record<string, unknown> = { ...(extra || {}) }
     if (editQuotaLimit.value != null && editQuotaLimit.value > 0) {
       quotaExtra.quota_limit = editQuotaLimit.value
@@ -5406,6 +5978,10 @@ const createAccountAndFinish = async (
     }
   }
   if (platform === 'grok') {
+    if (modelMappingValidationMessage.value) {
+      appStore.showError(modelMappingValidationMessage.value)
+      return
+    }
     if (type === 'apikey' && !credentials.base_url) {
       credentials.base_url = apiKeyBaseUrl.value.trim() || 'https://api.x.ai/v1'
     }
@@ -6139,6 +6715,11 @@ const handleAntigravityExchange = async (authCode: string) => {
 		applyAntigravityProjectID(credentials, antigravityProjectId.value, 'create')
 		applyInterceptWarmup(credentials, interceptWarmupRequests.value, 'create')
 		// Antigravity 只使用映射模式
+		if (antigravityModelMappingValidationMessage.value) {
+			antigravityOAuth.error.value = antigravityModelMappingValidationMessage.value
+			appStore.showError(antigravityModelMappingValidationMessage.value)
+			return
+		}
 		const antigravityModelMapping = buildModelMappingObject(
 			'mapping',
 			[],

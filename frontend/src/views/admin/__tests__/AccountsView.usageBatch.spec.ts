@@ -6,17 +6,17 @@ import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import type { BatchAccountUsageResponse } from '@/api/admin/accounts'
 import type { AccountUsageInfo } from '@/types'
 
-const { list, listWithEtag, getBatchUsage, getUsage } = vi.hoisted(() => ({
-  list: vi.fn(), listWithEtag: vi.fn(), getBatchUsage: vi.fn(), getUsage: vi.fn()
+const { list, listWithEtag, getById, getBatchUsage, getUsage } = vi.hoisted(() => ({
+  list: vi.fn(), listWithEtag: vi.fn(), getById: vi.fn(), getBatchUsage: vi.fn(), getUsage: vi.fn()
 }))
 vi.mock('@/api/admin', () => ({ adminAPI: {
-  accounts: { list, listWithEtag, getBatchUsage, getUsage, getBatchTodayStats: async () => ({ stats: {} }) },
+  accounts: { list, listWithEtag, getById, getBatchUsage, getUsage, getBatchTodayStats: async () => ({ stats: {} }) },
   proxies: { getAll: async () => [] }, groups: { getAll: async () => [] }
 } }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => ({}) }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ token: 'fixture' }) }))
 vi.mock('vue-i18n', async importOriginal => ({
-  ...await importOriginal<typeof import('vue-i18n')>(), useI18n: () => ({ t: (key: string) => key })
+  ...await importOriginal<typeof import('vue-i18n')>(), useI18n: () => ({ t: (key: string) => key, locale: { value: 'en' } })
 }))
 
 enableAutoUnmount(afterEach)
@@ -78,6 +78,7 @@ beforeEach(() => {
   localStorage.clear()
   list.mockReset().mockResolvedValue(page([account(1), account(2), account(3, 'openai', 'apikey')]))
   listWithEtag.mockReset().mockResolvedValue({ notModified: true })
+  getById.mockReset()
   getBatchUsage.mockReset().mockResolvedValue({ usage: {}, errors: {} })
   getUsage.mockReset().mockResolvedValue(usage(45))
   media = Object.assign(new EventTarget(), { matches: true })
@@ -209,6 +210,28 @@ describe('desktop account usage batches', () => {
     expect(wrapper.get('[data-test="row-1"] output').text()).toBe('60')
   })
 
+  it('reuses the list cache for official Ollama lite rows on mobile through refresh and remount', async () => {
+    setDesktop(false)
+    const cloud = { ...account(1, 'kimi', 'apikey'), ollama_cloud_usage_eligible: true, ollama_cloud_session_configured: true }
+    list.mockResolvedValue(page([cloud, account(2, 'anthropic', 'setup-token')]))
+    getBatchUsage.mockResolvedValue({ usage: { 1: { ...usage(25), source: 'official' } }, errors: {} })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(getBatchUsage).toHaveBeenCalledTimes(1)
+    expect(getBatchUsage).toHaveBeenLastCalledWith([1], false, expect.any(AbortSignal))
+    expect(wrapper.get('[data-test="row-1"]').text()).toContain('25%')
+    expect(getUsage).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="refresh"]').trigger('click')
+    await flushPromises()
+    expect(getBatchUsage).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-test="row-1"]').text()).toContain('25%')
+    expect(wrapper.findAllComponents(AccountUsageCell)[0].props('desktopBatch')).toBeDefined()
+    intersect.forEach(enter => enter())
+    await flushPromises()
+    expect(getUsage).toHaveBeenCalledTimes(1)
+    expect(getUsage).toHaveBeenLastCalledWith(2, 'passive')
+  })
+
   it('keeps a reordered Grok snapshot stable and refreshes a genuinely changed one', async () => {
     const row = { ...account(1, 'grok'), extra: { grok_usage_snapshot: { subscription_tier: 'SuperGrok', requests: { limit: 10, remaining: 5 } } } }
     const response = (remaining: number) => ({ notModified: false, data: page([{
@@ -327,7 +350,8 @@ describe('desktop account usage batches', () => {
     // Tick 2: start incremental refresh, then open EditAccountModal while it is in flight.
     await vi.advanceTimersByTimeAsync(6000)
     expect(listWithEtag).toHaveBeenCalledTimes(2)
-    ;(wrapper.vm as any).handleEdit(initialRow)
+    getById.mockResolvedValueOnce(initialRow)
+    await (wrapper.vm as any).handleEdit(initialRow)
     await nextTick()
     expect(wrapper.get('[data-test="edit-modal-stub"]').attributes('data-account-updated')).toBe('20')
 
@@ -403,7 +427,8 @@ describe('desktop account usage batches', () => {
 
     await vi.advanceTimersByTimeAsync(6000)
     expect(listWithEtag).toHaveBeenCalledTimes(2)
-    ;(wrapper.vm as any).handleEdit(initialRow)
+    getById.mockResolvedValueOnce(initialRow)
+    await (wrapper.vm as any).handleEdit(initialRow)
     await nextTick()
     expect(wrapper.get('[data-test="edit-modal-stub"]').attributes('data-codex-5h')).toBe('15')
 
@@ -486,7 +511,9 @@ describe('desktop account usage batches', () => {
     getUsage.mockResolvedValue({ grok_quota_snapshot_state: 'observed', grok_entitlement_status: 'active' })
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
 
+    // Keep the mounted view alive for the interval-driven refresh; the assertions below read the API mocks.
     const wrapper = mountView()
+    void wrapper
     await flushPromises()
     expect(getBatchUsage).not.toHaveBeenCalled()
     expect(getUsage).not.toHaveBeenCalled()

@@ -7,7 +7,7 @@ import (
 )
 
 // 平台请求绑定标签统一从平台清单派生，避免手写 oneof 白名单漂移：
-//   - group_platform：允许作为分组平台（不含 composite 与 Ollama）；
+//   - group_platform：具体分组平台及特殊 composite 分组（不含 Ollama）；
 //   - concrete_platform：已登记的具体平台（含 Ollama）；
 //   - quota_platform：允许设置用户平台额度。
 func init() {
@@ -16,7 +16,8 @@ func init() {
 		return
 	}
 	_ = engine.RegisterValidation("group_platform", func(fl validator.FieldLevel) bool {
-		return domain.IsGroupPlatform(fl.Field().String())
+		platform := fl.Field().String()
+		return platform == domain.PlatformComposite || domain.IsGroupPlatform(platform)
 	})
 	_ = engine.RegisterValidation("concrete_platform", func(fl validator.FieldLevel) bool {
 		return domain.IsConcretePlatform(fl.Field().String())

@@ -335,7 +335,20 @@ func openAIWSHeaderValueForLog(headers http.Header, key string) string {
 	if headers == nil {
 		return "-"
 	}
-	return truncateOpenAIWSLogValue(headers.Get(key), openAIWSHeaderValueMaxLen)
+	value := getHeaderRaw(headers, key)
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "session_id", "conversation_id", "previous_response_id", "x-request-id":
+		return summarizeHeaderValueForLog(value)
+	default:
+		return truncateOpenAIWSLogValue(value, openAIWSHeaderValueMaxLen)
+	}
+}
+
+func summarizeOptionalOpenAIWSIdentifierForLog(value string) string {
+	if value == "-" {
+		return value
+	}
+	return summarizeHeaderValueForLog(value)
 }
 
 func hasOpenAIWSHeader(headers http.Header, key string) bool {
@@ -1076,7 +1089,7 @@ func logOpenAIWSBindResponseAccountWarn(groupID, accountID int64, responseID str
 		"openai.ws_bind_response_account_failed",
 		zap.Int64("group_id", groupID),
 		zap.Int64("account_id", accountID),
-		zap.String("response_id", truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen)),
+		zap.String("response_id", summarizeHeaderValueForLog(responseID)),
 		zap.Error(err),
 	)
 }
@@ -1572,6 +1585,8 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 
 	applyOpenAICodexBetaFeatures(c, account, headers)
 	s.guardOpenAICodexTurnStateEcho(c, account, headers)
+	// 覆盖所有 WS 模式（ctx_pool/dedicated/passthrough）的握手头。
+	account.ApplyHeaderOverrides(headers)
 	return headers, sessionResolution
 }
 
@@ -2428,7 +2443,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			dialRespServer,
 			dialRespVia,
 			dialRespCFRay,
-			dialRespReqID,
+			summarizeOptionalOpenAIWSIdentifierForLog(dialRespReqID),
 			truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
 			truncateOpenAIWSLogValue(preferredConnID, openAIWSIDValueMaxLen),
 			forceNewConn,
@@ -2476,7 +2491,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			account.ID,
 			account.Type,
 			truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-			truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
+			summarizeHeaderValueForLog(previousResponseID),
 			normalizeOpenAIWSLogValue(previousResponseIDKind),
 			truncateOpenAIWSLogValue(preferredConnID, openAIWSIDValueMaxLen),
 			lease.Reused(),
@@ -2549,7 +2564,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			connID,
 			reqStream,
 			resolvePayloadBytes(),
-			truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
+			summarizeHeaderValueForLog(previousResponseID),
 		)
 	}
 
@@ -2802,9 +2817,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 					account.ID,
 					account.Type,
 					connID,
-					truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
+					summarizeHeaderValueForLog(previousResponseID),
 					normalizeOpenAIWSLogValue(previousResponseIDKind),
-					truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+					summarizeHeaderValueForLog(responseID),
 					eventCount,
 					reqStream,
 					storeDisabled,
@@ -2931,7 +2946,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		"completed account_id=%d conn_id=%s response_id=%s stream=%v duration_ms=%d events=%d token_events=%d terminal_events=%d buffered_events=%d buffered_flushed=%d first_event=%s last_event=%s first_token_ms=%d wrote_downstream=%v client_disconnected=%v",
 		account.ID,
 		connID,
-		truncateOpenAIWSLogValue(strings.TrimSpace(responseID), openAIWSIDValueMaxLen),
+		summarizeHeaderValueForLog(strings.TrimSpace(responseID)),
 		reqStream,
 		time.Since(startTime).Milliseconds(),
 		eventCount,
@@ -2974,6 +2989,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	firstClientMessage []byte,
 	hooks *OpenAIWSIngressHooks,
 ) (retErr error) {
+	firstTurnStartedAt := time.Now()
 	if s == nil {
 		return errors.New("service is nil")
 	}
@@ -3035,6 +3051,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				account,
 				token,
 				firstClientMessage,
+				firstTurnStartedAt,
 				hooks,
 				wsDecision,
 			)
@@ -3618,7 +3635,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			"ingress_ws_continuation_probe account_id=%d turn=%d previous_response_id=%s previous_response_id_kind=%s preferred_conn_id=%s session_hash=%s header_session_id=%s header_conversation_id=%s has_turn_state=%v turn_state_len=%d has_prompt_cache_key=%v store_disabled=%v",
 			account.ID,
 			1,
-			truncateOpenAIWSLogValue(firstPayload.previousResponseID, openAIWSIDValueMaxLen),
+			summarizeHeaderValueForLog(firstPayload.previousResponseID),
 			normalizeOpenAIWSLogValue(firstPreviousResponseIDKind),
 			truncateOpenAIWSLogValue(preferredConnID, openAIWSIDValueMaxLen),
 			truncateOpenAIWSLogValue(sessionHash, 12),
@@ -3669,7 +3686,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				dialRespServer,
 				dialRespVia,
 				dialRespCFRay,
-				dialRespReqID,
+				summarizeOptionalOpenAIWSIdentifierForLog(dialRespReqID),
 				truncateOpenAIWSLogValue(acquireErr.Error(), openAIWSLogValueMaxLen),
 				truncateOpenAIWSLogValue(preferred, openAIWSIDValueMaxLen),
 				forcePreferredConn,
@@ -3789,7 +3806,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				account.ID,
 				turn,
 				truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
-				truncateOpenAIWSLogValue(turnPreviousResponseID, openAIWSIDValueMaxLen),
+				summarizeHeaderValueForLog(turnPreviousResponseID),
 				normalizeOpenAIWSLogValue(turnPreviousResponseIDKind),
 				summarizeOpenAIWSTraceIDs(turnToolCallTrace.FunctionCallOutputCallIDs),
 				summarizeOpenAIWSTraceIDs(turnToolCallTrace.ToolCallContextCallIDs),
@@ -3897,9 +3914,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						errCode,
 						errType,
 						errMessage,
-						truncateOpenAIWSLogValue(turnPreviousResponseID, openAIWSIDValueMaxLen),
+						summarizeHeaderValueForLog(turnPreviousResponseID),
 						normalizeOpenAIWSLogValue(turnPreviousResponseIDKind),
-						truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+						summarizeHeaderValueForLog(responseID),
 						truncateOpenAIWSLogValue(missingToolCallID, openAIWSIDValueMaxLen),
 						summarizeOpenAIWSTraceIDs(turnToolCallTrace.FunctionCallOutputCallIDs),
 						summarizeOpenAIWSTraceIDs(turnToolCallTrace.ToolCallContextCallIDs),
@@ -3918,9 +3935,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						errCode,
 						errType,
 						errMessage,
-						truncateOpenAIWSLogValue(turnPreviousResponseID, openAIWSIDValueMaxLen),
+						summarizeHeaderValueForLog(turnPreviousResponseID),
 						normalizeOpenAIWSLogValue(turnPreviousResponseIDKind),
-						truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+						summarizeHeaderValueForLog(responseID),
 						truncateOpenAIWSLogValue(missingToolCallID, openAIWSIDValueMaxLen),
 						summarizeOpenAIWSTraceIDs(turnToolCallTrace.FunctionCallOutputCallIDs),
 						summarizeOpenAIWSTraceIDs(turnToolCallTrace.ToolCallContextCallIDs),
@@ -4014,10 +4031,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
 							eventCount,
 							truncateOpenAIWSLogValue(eventType, openAIWSLogValueMaxLen),
-							truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+							summarizeHeaderValueForLog(responseID),
 							summarizeOpenAIWSTraceIDs(upstreamToolCallIDs),
 							toolCallCorrected,
-							truncateOpenAIWSLogValue(turnPreviousResponseID, openAIWSIDValueMaxLen),
+							summarizeHeaderValueForLog(turnPreviousResponseID),
 							turnStoreDisabled,
 						)
 					}
@@ -4066,7 +4083,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						account.ID,
 						turn,
 						truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
-						truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+						summarizeHeaderValueForLog(responseID),
 						time.Since(turnStart).Milliseconds(),
 						eventCount,
 						tokenEventCount,
@@ -4079,17 +4096,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				imageCount := imageCounter.Count()
 				result := &OpenAIForwardResult{
-					RequestID:       responseID,
-					Usage:           usage,
-					Model:           originalModel,
-					UpstreamModel:   mappedModel,
-					ServiceTier:     extractOpenAIServiceTierFromBody(payload),
-					ReasoningEffort: extractOpenAIReasoningEffortFromBody(payload, firstNonEmpty(mappedModel, originalModel)),
-					Stream:          reqStream,
-					OpenAIWSMode:    true,
-					ResponseHeaders: lease.HandshakeHeaders(),
-					Duration:        time.Since(turnStart),
-					FirstTokenMs:    firstTokenMs,
+					RequestID:        responseID,
+					Usage:            usage,
+					RequestStartedAt: turnStart,
+					Model:            originalModel,
+					UpstreamModel:    mappedModel,
+					ServiceTier:      extractOpenAIServiceTierFromBody(payload),
+					ReasoningEffort:  extractOpenAIReasoningEffortFromBody(payload, firstNonEmpty(mappedModel, originalModel)),
+					Stream:           reqStream,
+					OpenAIWSMode:     true,
+					ResponseHeaders:  lease.HandshakeHeaders(),
+					Duration:         time.Since(turnStart),
+					FirstTokenMs:     firstTokenMs,
 				}
 				replayInput := replayCollector.Items()
 				if account.IsOpenAIOAuthLike() && lease.initializedWithoutWebSearch() {
@@ -4361,7 +4379,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					turn,
 					truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 					truncateOpenAIWSLogValue(setPrevErr.Error(), openAIWSLogValueMaxLen),
-					truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
+					summarizeHeaderValueForLog(expectedPrev),
 				)
 			} else {
 				currentPayload = updatedPayload
@@ -4372,7 +4390,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					account.ID,
 					turn,
 					truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-					truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
+					summarizeHeaderValueForLog(expectedPrev),
 				)
 			}
 		}
@@ -4428,8 +4446,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 					normalizeOpenAIWSLogValue(strictReason),
 					truncateOpenAIWSLogValue(strictErr.Error(), openAIWSLogValueMaxLen),
-					truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-					truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
+					summarizeHeaderValueForLog(currentPreviousResponseID),
+					summarizeHeaderValueForLog(expectedPrev),
 					hasFunctionCallOutput,
 				)
 			} else if !shouldKeepPreviousResponseID {
@@ -4446,8 +4464,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 						normalizeOpenAIWSLogValue(strictReason),
 						normalizeOpenAIWSLogValue(dropReason),
-						truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-						truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
+						summarizeHeaderValueForLog(currentPreviousResponseID),
+						summarizeHeaderValueForLog(expectedPrev),
 						hasFunctionCallOutput,
 					)
 				} else {
@@ -4463,8 +4481,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							turn,
 							truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 							normalizeOpenAIWSLogValue(strictReason),
-							truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-							truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
+							summarizeHeaderValueForLog(currentPreviousResponseID),
+							summarizeHeaderValueForLog(expectedPrev),
 							truncateOpenAIWSLogValue(setInputErr.Error(), openAIWSLogValueMaxLen),
 							hasFunctionCallOutput,
 						)
@@ -4477,8 +4495,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							turn,
 							truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 							normalizeOpenAIWSLogValue(strictReason),
-							truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
-							truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
+							summarizeHeaderValueForLog(currentPreviousResponseID),
+							summarizeHeaderValueForLog(expectedPrev),
 							hasFunctionCallOutput,
 						)
 						currentPreviousResponseID = ""
@@ -4555,7 +4573,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 								turn,
 								truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 								normalizeOpenAIWSLogValue(reason),
-								truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
+								summarizeHeaderValueForLog(currentPreviousResponseID),
 							)
 						} else {
 							updatedWithInput, setInputErr := setOpenAIWSPayloadInputSequence(
@@ -4569,7 +4587,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 									account.ID,
 									turn,
 									truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-									truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
+									summarizeHeaderValueForLog(currentPreviousResponseID),
 									truncateOpenAIWSLogValue(setInputErr.Error(), openAIWSLogValueMaxLen),
 								)
 							} else {
@@ -4578,7 +4596,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 									account.ID,
 									turn,
 									truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-									truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
+									summarizeHeaderValueForLog(currentPreviousResponseID),
 								)
 								turnPrevRecoveryTried = true
 								currentPayload = updatedWithInput
@@ -4595,7 +4613,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 							account.ID,
 							turn,
 							truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
-							truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
+							summarizeHeaderValueForLog(currentPreviousResponseID),
 						)
 					}
 					resetSessionLease(true)
@@ -4627,9 +4645,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				account.ID,
 				turn,
 				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-				truncateOpenAIWSLogValue(currentPreviousResponseID, openAIWSIDValueMaxLen),
+				summarizeHeaderValueForLog(currentPreviousResponseID),
 				normalizeOpenAIWSLogValue(currentPreviousResponseIDKind),
-				truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
+				summarizeHeaderValueForLog(expectedPrev),
 				chainedFromLast,
 				truncateOpenAIWSLogValue(preferredConnID, openAIWSIDValueMaxLen),
 				openAIWSHeaderValueForLog(baseAcquireReq.Headers, "session_id"),
@@ -4752,9 +4770,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				turn,
 				turn+1,
 				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
-				truncateOpenAIWSLogValue(nextPayload.previousResponseID, openAIWSIDValueMaxLen),
+				summarizeHeaderValueForLog(nextPayload.previousResponseID),
 				normalizeOpenAIWSLogValue(nextPreviousResponseIDKind),
-				truncateOpenAIWSLogValue(expectedPrev, openAIWSIDValueMaxLen),
+				summarizeHeaderValueForLog(expectedPrev),
 				chainedFromLast,
 				nextPayload.promptCacheKey != "",
 				storeDisabled,
@@ -4769,7 +4787,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						turn,
 						truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
 						truncateOpenAIWSLogValue(stickyConnID, openAIWSIDValueMaxLen),
-						truncateOpenAIWSLogValue(nextPayload.previousResponseID, openAIWSIDValueMaxLen),
+						summarizeHeaderValueForLog(nextPayload.previousResponseID),
 					)
 				} else {
 					preferredConnID = stickyConnID
@@ -4849,7 +4867,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			"prewarm_skip account_id=%d conn_id=%s reason=has_previous_response_id previous_response_id=%s",
 			account.ID,
 			connID,
-			truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
+			summarizeHeaderValueForLog(previousResponseID),
 		)
 		return nil
 	}
@@ -4965,7 +4983,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		"prewarm_done account_id=%d conn_id=%s response_id=%s events=%d terminal_events=%d duration_ms=%d",
 		account.ID,
 		connID,
-		truncateOpenAIWSLogValue(prewarmResponseID, openAIWSIDValueMaxLen),
+		summarizeOptionalOpenAIWSIdentifierForLog(prewarmResponseID),
 		prewarmEventCount,
 		prewarmTerminalCount,
 		time.Since(prewarmStart).Milliseconds(),

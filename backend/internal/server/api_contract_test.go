@@ -66,6 +66,7 @@ func TestAPIContracts(t *testing.T) {
 					"balance_notify_threshold": null,
 					"balance_notify_extra_emails": null,
 					"total_recharged": 0,
+					"restrict_public_groups": false,
 					"linuxdo_bound": false,
 					"oidc_bound": false,
 					"wechat_bound": false,
@@ -361,6 +362,10 @@ func TestAPIContracts(t *testing.T) {
 						"search_price_per_1k": null,
 						"web_search_price_per_call": null,
 						"allow_image_generation": false,
+						"peak_rate_enabled": false,
+						"peak_start": "",
+						"peak_end": "",
+						"peak_rate_multiplier": 0,
 						"image_rate_independent": false,
 						"image_rate_multiplier": 0,
 						"video_rate_independent": false,
@@ -917,6 +922,10 @@ func TestAPIContracts(t *testing.T) {
 					"openai_advanced_scheduler_weight_reset": "",
 					"openai_advanced_scheduler_weight_session_sticky": "",
 					"openai_advanced_scheduler_weight_ttft": "",
+					"openai_advanced_scheduler_weight_upstream_cost": "",
+					"openai_advanced_scheduler_effective_weight_upstream_cost": "0",
+					"openai_low_upstream_rate_priority_enabled": false,
+					"openai_oauth_scheduling_rate_multiplier": 1,
 					"openai_codex_user_agent":           "",
 					"openai_codex_client_version":        "",
 					"openai_codex_client_version_synced": "",
@@ -960,7 +969,9 @@ func TestAPIContracts(t *testing.T) {
 					"balance_low_notify_excluded_user_ids": [],
 					"account_quota_notify_emails": [],
 					"channel_monitor_enabled": true,
+					"channel_monitor_health_minimum_sample": 10,
 					"channel_monitor_public_enabled": false,
+					"channel_monitor_show_quota": false,
 					"channel_monitor_default_interval_seconds": 60,
 					"available_channels_enabled":       false,
 					"model_square_enabled":             false,
@@ -1225,6 +1236,10 @@ func TestAPIContracts(t *testing.T) {
 					"openai_advanced_scheduler_weight_reset": "",
 					"openai_advanced_scheduler_weight_session_sticky": "",
 					"openai_advanced_scheduler_weight_ttft": "",
+					"openai_advanced_scheduler_weight_upstream_cost": "",
+					"openai_advanced_scheduler_effective_weight_upstream_cost": "0",
+					"openai_low_upstream_rate_priority_enabled": false,
+					"openai_oauth_scheduling_rate_multiplier": 1,
 					"openai_codex_user_agent":           "",
 					"openai_codex_client_version":        "",
 					"openai_codex_client_version_synced": "",
@@ -1266,7 +1281,9 @@ func TestAPIContracts(t *testing.T) {
 					"balance_low_notify_excluded_user_ids": [],
 					"account_quota_notify_emails": [],
 					"channel_monitor_enabled": true,
+					"channel_monitor_health_minimum_sample": 10,
 					"channel_monitor_public_enabled": false,
+					"channel_monitor_show_quota": false,
 					"channel_monitor_default_interval_seconds": 60,
 					"available_channels_enabled":       false,
 					"model_square_enabled":             false,
@@ -1808,6 +1825,12 @@ func (s *stubAccountRepo) ListShadowsByParent(ctx context.Context, parentID int6
 	return nil, nil
 }
 
+// RestoreProxyFromFallbackOrigin participates in service.AccountRepository;
+// the contract tests never restore a proxy, so report "no row moved".
+func (s *stubAccountRepo) RestoreProxyFromFallbackOrigin(_ context.Context, _ int64, _ *int64, _ int64, _ time.Time) (bool, error) {
+	return false, nil
+}
+
 func (s *stubAccountRepo) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
 	return nil, errors.New("not implemented")
 }
@@ -1989,6 +2012,12 @@ func (stubProxyRepo) ListByIDs(ctx context.Context, ids []int64) ([]service.Prox
 }
 
 func (stubProxyRepo) Update(ctx context.Context, proxy *service.Proxy) error {
+	return errors.New("not implemented")
+}
+
+// UpdateExpiryConfig participates in service.ProxyRepository; contract tests
+// never write proxy expiry settings.
+func (stubProxyRepo) UpdateExpiryConfig(ctx context.Context, id int64, cfg service.ProxyExpiryConfig) error {
 	return errors.New("not implemented")
 }
 
@@ -2687,7 +2716,7 @@ func (r *stubUsageLogRepo) GetAccountUsageStats(ctx context.Context, accountID i
 func (r *stubUsageLogRepo) GetStatsWithFilters(ctx context.Context, filters usagestats.UsageLogFilters) (*usagestats.UsageStats, error) {
 	return nil, errors.New("not implemented")
 }
-func (r *stubUsageLogRepo) GetAllGroupUsageSummary(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error) {
+func (r *stubUsageLogRepo) GetAllGroupUsageSummary(ctx context.Context, window usagestats.GroupUsageSummaryWindow) ([]usagestats.GroupUsageSummary, error) {
 	return nil, errors.New("not implemented")
 }
 

@@ -70,6 +70,34 @@ export function isKnownPlatform(platform: string | null | undefined): boolean {
   return getPlatformSpec(platform) !== undefined
 }
 
+/** 与后端 buildUpstreamModelsRequest 支持的平台保持一致。 */
+export function supportsUpstreamModelSync(platform: string | null | undefined): boolean {
+  const spec = getPlatformSpec(platform?.trim().toLowerCase())
+  if (!spec) return false
+  return ['anthropic', 'openai', 'gemini', 'antigravity', 'grok'].includes(spec.id)
+}
+
+/** 清单中声明了定价目录 provider 的平台才支持同步定价模型。 */
+export function supportsPricingModelSync(platform: string | null | undefined): boolean {
+  return !!getPlatformSpec(platform?.trim().toLowerCase())?.litellm_provider?.trim()
+}
+
+/** 与后端 supportedChannelWebSearchPlatforms 保持 1:1 一致的渠道级 Web Search 模拟平台白名单。 */
+export const SUPPORTED_CHANNEL_WEB_SEARCH_PLATFORMS = ['anthropic', 'openai'] as const
+export type ChannelWebSearchPlatform = (typeof SUPPORTED_CHANNEL_WEB_SEARCH_PLATFORMS)[number]
+
+const SUPPORTED_CHANNEL_WEB_SEARCH_PLATFORM_SET: ReadonlySet<string> = new Set(
+  SUPPORTED_CHANNEL_WEB_SEARCH_PLATFORMS
+)
+
+export function supportsChannelWebSearchEmulation(
+  platform: string | null | undefined
+): platform is ChannelWebSearchPlatform {
+  const normalized = platform?.trim().toLowerCase()
+  if (!normalized || !SUPPORTED_CHANNEL_WEB_SEARCH_PLATFORM_SET.has(normalized)) return false
+  return getPlatformSpec(normalized) !== undefined
+}
+
 export function isGroupPlatform(platform: string | null | undefined): boolean {
   return getPlatformSpec(platform)?.group_platform === true
 }

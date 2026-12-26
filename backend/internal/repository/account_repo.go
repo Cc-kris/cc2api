@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -1071,6 +1072,81 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 	return nil
 }
 
+func (r *accountRepository) SaveOAuthCredentials(ctx context.Context, existing *service.Account, credentials, extra map[string]any, invalidate func() error) error {
+	if existing == nil || existing.ID <= 0 {
+		return service.ErrAccountNilInput
+	}
+	if r == nil || r.client == nil || r.sql == nil {
+		return errors.New("account repository is not configured")
+	}
+
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.SaveOAuthCredentials(ctx, existing, credentials, extra, invalidate)
+	}
+
+	tx, err := r.client.Tx(ctx)
+	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+		return err
+	}
+	client := r.client
+	if tx != nil {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
+	}
+
+	current, err := client.Account.Query().Where(
+		dbaccount.IDEQ(existing.ID),
+		dbaccount.DeletedAtIsNil(),
+	).ForUpdate().Only(ctx)
+	if err != nil {
+		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	if !reflect.DeepEqual(normalizeJSONMap(existing.Credentials), normalizeJSONMap(current.Credentials)) {
+		return service.ErrOAuthCredentialsChanged
+	}
+
+	mergedCredentials := service.SanitizeStoredCredentials(service.MergeCredentials(current.Credentials, credentials))
+	mergedExtra := maps.Clone(current.Extra)
+	if mergedExtra == nil {
+		mergedExtra = make(map[string]any)
+	}
+	for key, value := range extra {
+		if value == nil {
+			delete(mergedExtra, key)
+			continue
+		}
+		mergedExtra[key] = value
+	}
+
+	if _, err := client.Account.UpdateOneID(existing.ID).
+		SetCredentials(normalizeJSONMap(mergedCredentials)).
+		SetExtra(normalizeJSONMap(mergedExtra)).
+		SetStatus(service.StatusActive).
+		SetErrorMessage("").
+		ClearTempUnschedulableUntil().
+		ClearTempUnschedulableReason().
+		Save(ctx); err != nil {
+		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	if invalidate != nil {
+		if err := invalidate(); err != nil {
+			return err
+		}
+	}
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &existing.ID, nil, nil); err != nil {
+		return err
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, existing.ID)
+	}
+	return nil
+}
+
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
 	_, err := r.client.Account.UpdateOneID(id).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(credentials))).
@@ -1227,10 +1303,33 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 	return q
 }
 
+func accountListSkipsGroups(ctx context.Context) bool {
+	return service.AccountListSkipsGroups(ctx)
+}
+
+// accountListLiteColumns returns every account column except the ones the lite
+// admin list never reads. credentials is the large secret payload and is
+// dropped so it is never fetched from the database for list rows.
+func accountListLiteColumns() []string {
+	omit := map[string]struct{}{
+		dbaccount.FieldCredentials:           {},
+		dbaccount.FieldProxyFallbackOriginID: {},
+		dbaccount.FieldDeletedAt:             {},
+	}
+	cols := make([]string, 0, len(dbaccount.Columns))
+	for _, col := range dbaccount.Columns {
+		if _, skip := omit[col]; skip {
+			continue
+		}
+		cols = append(cols, col)
+	}
+	return cols
+}
+
 func (r *accountRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, *pagination.PaginationResult, error) {
 	q := r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode)
 
-	total, err := q.Count(ctx)
+	total, err := q.Clone().Count(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1240,6 +1339,10 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 		Limit(params.Limit())
 	for _, order := range accountListOrder(params) {
 		accountsQuery = accountsQuery.Order(order)
+	}
+	if accountListSkipsGroups(ctx) {
+		// The lite list never exposes credentials, so the SQL must not read them.
+		accountsQuery.Select(accountListLiteColumns()...)
 	}
 
 	accounts, err := accountsQuery.All(ctx)
@@ -1344,6 +1447,14 @@ func (r *accountRepository) ListByGroup(ctx context.Context, groupID int64) ([]s
 		return nil, err
 	}
 	return accounts, nil
+}
+
+var _ service.CompositeOwnershipRepository = (*accountRepository)(nil)
+
+// ListByGroupForCompositeOwnership includes every non-deleted binding regardless
+// of account availability. Only account selection should filter by status.
+func (r *accountRepository) ListByGroupForCompositeOwnership(ctx context.Context, groupID int64) ([]service.Account, error) {
+	return r.queryAccountsByGroup(ctx, groupID, accountGroupQueryOptions{})
 }
 
 func (r *accountRepository) ListCatalogEligibleByGroupIDs(ctx context.Context, groupIDs []int64) (map[int64][]*service.Account, error) {
@@ -1820,11 +1931,11 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
 }
 
 func (r *accountRepository) AddToGroup(ctx context.Context, accountID, groupID int64, priority int) error {
-	_, err := r.client.AccountGroup.Create().
-		SetAccountID(accountID).
-		SetGroupID(groupID).
-		SetPriority(priority).
-		Save(ctx)
+	client := clientFromContext(ctx, r.client)
+	err := withLiveGroupBindings(ctx, client, []int64{groupID}, func(client *dbent.Client) error {
+		_, err := client.AccountGroup.Create().SetAccountID(accountID).SetGroupID(groupID).SetPriority(priority).Save(ctx)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -1895,6 +2006,9 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 		txClient = r.client
 	}
 
+	if err := lockLiveGroups(ctx, txClient, groupIDs, r.client.Driver().Dialect()); err != nil {
+		return err
+	}
 	if _, err := txClient.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(accountID)).Exec(ctx); err != nil {
 		return err
 	}
@@ -1955,6 +2069,90 @@ func (r *accountRepository) ListSchedulableByGroupID(ctx context.Context, groupI
 		status:      service.StatusActive,
 		schedulable: true,
 	})
+}
+
+// schedulableCapacityByGroupIDsQuery 一次取回多个分组的可调度账号容量投影。
+//
+// 过滤口径与 queryAccountsByGroup(schedulable=true) 保持一致：active、schedulable、
+// 未软删，以及临时不可调度、过期、过载、限流四个时间窗口。Team 工作区封禁沿用
+// tempUnschedulablePredicate 的 NOT EXISTS 条件。这里按本地账号表重写，不引入上游
+// 的 proxies join 与 owner_user_id 列（本地 schema 没有该列，见 V09-R62）。
+const schedulableCapacityByGroupIDsQuery = `
+SELECT
+	ag.group_id,
+	a.id AS account_id,
+	a.concurrency,
+	COALESCE(a.extra, '{}'::jsonb)::text AS extra
+FROM account_groups ag
+JOIN accounts a ON a.id = ag.account_id
+WHERE ag.group_id = ANY($1)
+	AND a.deleted_at IS NULL
+	AND a.status = $2
+	AND a.schedulable = TRUE
+	AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= $3)
+	AND NOT EXISTS (
+		SELECT 1 FROM openai_team_block_events AS tb
+		WHERE tb.state <> 'cleared'
+			AND tb.team_id = a.credentials->>'chatgpt_account_id'
+	)
+	AND (a.expires_at IS NULL OR a.expires_at > $3 OR a.auto_pause_on_expired = FALSE)
+	AND (a.overload_until IS NULL OR a.overload_until <= $3)
+	AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $3)
+ORDER BY ag.group_id ASC, ag.priority ASC, a.priority ASC, a.id ASC`
+
+// ListSchedulableCapacityByGroupIDs 用一次查询汇总多个分组的可调度账号容量，
+// 供分组容量页替代逐分组的 ListSchedulableByGroupID。
+func (r *accountRepository) ListSchedulableCapacityByGroupIDs(ctx context.Context, groupIDs []int64) ([]service.GroupAccountCapacityRow, error) {
+	groupIDs = uniquePositiveInt64s(groupIDs)
+	if len(groupIDs) == 0 {
+		return []service.GroupAccountCapacityRow{}, nil
+	}
+	// 没有 SQL 执行器时退回逐分组查询，结果与批量路径一致，只是查询次数不同。
+	if r.sql == nil {
+		rows := make([]service.GroupAccountCapacityRow, 0)
+		for _, groupID := range groupIDs {
+			accounts, err := r.ListSchedulableByGroupID(ctx, groupID)
+			if err != nil {
+				return nil, err
+			}
+			for i := range accounts {
+				rows = append(rows, service.GroupAccountCapacityRow{
+					GroupID:     groupID,
+					AccountID:   accounts[i].ID,
+					Concurrency: accounts[i].Concurrency,
+					Extra:       copyJSONMap(accounts[i].Extra),
+				})
+			}
+		}
+		return rows, nil
+	}
+
+	dbRows, err := r.sql.QueryContext(ctx, schedulableCapacityByGroupIDsQuery, pq.Array(groupIDs), service.StatusActive, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dbRows.Close() }()
+
+	out := make([]service.GroupAccountCapacityRow, 0)
+	for dbRows.Next() {
+		var row service.GroupAccountCapacityRow
+		var extraRaw string
+		if err := dbRows.Scan(&row.GroupID, &row.AccountID, &row.Concurrency, &extraRaw); err != nil {
+			return nil, err
+		}
+		if extraRaw != "" && extraRaw != "null" {
+			var extra map[string]any
+			if err := json.Unmarshal([]byte(extraRaw), &extra); err != nil {
+				return nil, err
+			}
+			row.Extra = extra
+		}
+		out = append(out, row)
+	}
+	if err := dbRows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *accountRepository) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
@@ -2085,6 +2283,19 @@ func (r *accountRepository) SetRateLimited(ctx context.Context, id int64, resetA
 	return nil
 }
 
+func (r *accountRepository) SetOllamaCloudRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error {
+	_, err := r.execGrokCredentialCAS(ctx, id, `
+		WITH updated AS (
+			UPDATE accounts SET rate_limited_at = now(), rate_limit_reset_at = $2, updated_at = now()
+			WHERE id = $1 AND deleted_at IS NULL
+				AND (rate_limit_reset_at IS NULL OR rate_limit_reset_at < $2)
+			RETURNING id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $3, id, NULL, NULL FROM updated`, id, resetAt, service.SchedulerOutboxEventAccountChanged)
+	return err
+}
+
 func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time) error {
 	return r.setModelRateLimit(ctx, id, scope, resetAt, nil)
 }
@@ -2161,7 +2372,7 @@ func (r *accountRepository) SetOverloaded(ctx context.Context, id int64, until t
 }
 
 func (r *accountRepository) SetTempUnschedulable(ctx context.Context, id int64, until time.Time, reason string) error {
-	_, err := r.sql.ExecContext(ctx, `
+	result, err := r.sql.ExecContext(ctx, `
 		UPDATE accounts
 		SET temp_unschedulable_until = $1,
 			temp_unschedulable_reason = $2,
@@ -2172,6 +2383,13 @@ func (r *accountRepository) SetTempUnschedulable(ctx context.Context, id int64, 
 	`, until, reason, id)
 	if err != nil {
 		return err
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return nil
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue temp unschedulable failed: account=%d err=%v", id, err)
@@ -2344,6 +2562,80 @@ func (r *accountRepository) UpdateSessionWindow(ctx context.Context, id int64, s
 		}
 	}
 	return nil
+}
+
+// restoreProxyFromFallbackOriginSQL keeps the binding change, the V09-AC223
+// probe-snapshot clear and the outbox row in one statement. The clear is guarded
+// by account type and by the binding actually moving, so OAuth accounts and
+// no-op restores keep their snapshot and every other extra key survives.
+const restoreProxyFromFallbackOriginSQL = `
+		WITH restored AS (
+			UPDATE accounts AS a
+			SET proxy_id = $1::bigint,
+				proxy_fallback_origin_id = NULL,
+				extra = CASE WHEN a.type = $7::text AND a.proxy_id IS DISTINCT FROM $1::bigint
+					THEN COALESCE(a.extra, '{}'::jsonb) - $8::text
+					ELSE a.extra END,
+				updated_at = NOW()
+			WHERE a.id = $2::bigint
+				AND a.deleted_at IS NULL
+				AND a.proxy_fallback_origin_id = $1::bigint
+				AND a.proxy_id IS NOT DISTINCT FROM $3::bigint
+				AND EXISTS (
+					SELECT 1 FROM proxies p
+					WHERE p.id = $1::bigint
+						AND p.deleted_at IS NULL
+						AND p.status <> $4
+						AND (p.expires_at IS NULL OR p.expires_at > $5::timestamptz)
+				)
+			RETURNING a.id)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $6, restored.id, NULL, NULL FROM restored`
+
+// RestoreProxyFromFallbackOrigin is a compare-and-set on the account binding and
+// on the origin proxy's usability. The account update, the V09-AC223 billing-probe
+// snapshot clear and the account_changed outbox row commit in one statement, so a
+// restore can never leave a moved account holding a stale probe snapshot.
+// The snapshot is cleared only when the account is an API-Key account and the
+// binding actually changes; every other extra key survives.
+func (r *accountRepository) RestoreProxyFromFallbackOrigin(ctx context.Context, accountID int64, expectedProxyID *int64, originProxyID int64, now time.Time) (bool, error) {
+	res, err := r.sql.ExecContext(ctx, restoreProxyFromFallbackOriginSQL,
+		originProxyID, accountID, expectedProxyID, service.StatusExpired, now, service.SchedulerOutboxEventAccountChanged,
+		service.AccountTypeAPIKey, service.BillingProbeSnapshotExtraKey)
+	if err != nil {
+		return false, fmt.Errorf("restore account %d proxy from fallback origin: %w", accountID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
+// ListAccountIDsWithFallbackOrigin returns the ids of accounts that were moved
+// off originProxyID and have not been restored yet (V09-AC223).
+func (r *accountRepository) ListAccountIDsWithFallbackOrigin(ctx context.Context, originProxyID int64) ([]int64, error) {
+	client := clientFromContext(ctx, r.client)
+	rows, err := client.QueryContext(ctx, `
+		SELECT id FROM accounts
+		WHERE proxy_fallback_origin_id = $1::bigint AND deleted_at IS NULL
+		ORDER BY id`, originProxyID)
+	if err != nil {
+		return nil, fmt.Errorf("list accounts moved off proxy %d: %w", originProxyID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	ids := make([]int64, 0)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedulable bool) error {
@@ -2529,6 +2821,16 @@ func ensureCodexFingerprintSeedSQL() string {
 func mergeAccountExtraForUpdate(incoming, current map[string]any) map[string]any {
 	incoming = mergeManagedCatalogExtra(incoming, current)
 	var extra map[string]any
+	// A second edit may have read the previous window before the first edit
+	// reset it. Recheck under FOR UPDATE so it cannot erase intervening usage.
+	config := service.Account{Extra: incoming}
+	if config.HasFixedQuotaWindow() {
+		extra = maps.Clone(incoming)
+		if used, ok := current["quota_used"]; ok {
+			extra["quota_used"] = used
+		}
+		service.NormalizeFixedQuotaWindows(extra, current, time.Now())
+	}
 	for key := range incoming {
 		if isCodexQuotaExtraKey(key) {
 			if extra == nil {
@@ -2720,20 +3022,34 @@ func (r *accountRepository) bulkUpdateWithGroupsValidated(ctx context.Context, i
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, "SELECT id, platform, type FROM accounts WHERE id = ANY($1) AND deleted_at IS NULL FOR UPDATE", pq.Array(ids))
+	rows, err := tx.QueryContext(ctx, "SELECT id, platform, type, credentials, extra, parent_account_id FROM accounts WHERE id = ANY($1) AND deleted_at IS NULL FOR UPDATE", pq.Array(ids))
 	if err != nil {
 		return nil, err
 	}
 	lockedIDs := make([]int64, 0, len(ids))
 	lockedTargets := make([]service.AccountBulkUpdateTarget, 0, len(ids))
+	lockedConfigs := make(map[int64]lockedBulkAccountConfig, len(ids))
 	for rows.Next() {
 		var target service.AccountBulkUpdateTarget
-		if err := rows.Scan(&target.ID, &target.Platform, &target.Type); err != nil {
+		var credentialsJSON, extraJSON []byte
+		var parentAccountID sql.NullInt64
+		if err := rows.Scan(&target.ID, &target.Platform, &target.Type, &credentialsJSON, &extraJSON, &parentAccountID); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		credentials, err := decodeBulkAccountJSON(credentialsJSON)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		extra, err := decodeBulkAccountJSON(extraJSON)
+		if err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
 		lockedIDs = append(lockedIDs, target.ID)
 		lockedTargets = append(lockedTargets, target)
+		lockedConfigs[target.ID] = lockedBulkAccountConfig{Credentials: credentials, Extra: extra, ParentAccountID: parentAccountID}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -2744,6 +3060,10 @@ func (r *accountRepository) bulkUpdateWithGroupsValidated(ctx context.Context, i
 	}
 	if len(lockedIDs) != len(ids) {
 		return nil, service.ErrBulkUpdateTargetInvalid
+	}
+	clearForcedResponsesIDs, err := validateLockedOpenAIBulkConfig(lockedTargets, lockedConfigs, updates)
+	if err != nil {
+		return nil, err
 	}
 	if err := validateLockedBulkUpdateTargets(lockedTargets, updates, expectedTargets); err != nil {
 		return nil, err
@@ -2771,15 +3091,55 @@ func (r *accountRepository) bulkUpdateWithGroupsValidated(ctx context.Context, i
 		lockedIDs = append(lockedIDs, target.ID)
 	}
 
-	if query, args, hasUpdates, err := buildAccountBulkUpdateSQL(lockedIDs, updates); err != nil {
+	accountUpdates := updates
+	if _, hasLongContextPatch := updates.Extra["openai_long_context_billing_enabled"]; hasLongContextPatch {
+		accountUpdates.Extra = make(map[string]any, len(updates.Extra)-1)
+		for key, value := range updates.Extra {
+			if key != "openai_long_context_billing_enabled" {
+				accountUpdates.Extra[key] = value
+			}
+		}
+	}
+	if query, args, hasUpdates, err := buildAccountBulkUpdateSQL(lockedIDs, accountUpdates); err != nil {
 		return nil, err
 	} else if hasUpdates {
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 			return nil, err
 		}
 	}
+	if _, hasLongContextPatch := updates.Extra["openai_long_context_billing_enabled"]; hasLongContextPatch {
+		parentIDs := make([]int64, 0, len(lockedTargets))
+		for _, target := range lockedTargets {
+			if !lockedConfigs[target.ID].ParentAccountID.Valid {
+				parentIDs = append(parentIDs, target.ID)
+			}
+		}
+		patch, err := json.Marshal(map[string]any{
+			"openai_long_context_billing_enabled": updates.Extra["openai_long_context_billing_enabled"],
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb, updated_at = NOW() WHERE id = ANY($2) AND deleted_at IS NULL",
+			string(patch), pq.Array(parentIDs),
+		); err != nil {
+			return nil, err
+		}
+	}
+	if len(clearForcedResponsesIDs) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) || '{\"openai_responses_mode\":\"auto\"}'::jsonb, updated_at = NOW() WHERE id = ANY($1) AND deleted_at IS NULL",
+			pq.Array(clearForcedResponsesIDs),
+		); err != nil {
+			return nil, err
+		}
+	}
 
 	if groupIDs != nil {
+		if err := lockLiveGroups(ctx, tx, groupIDs, r.client.Driver().Dialect()); err != nil {
+			return nil, err
+		}
 		previousGroupIDs, err := loadAccountGroupIDsForUpdate(ctx, tx, lockedIDs)
 		if err != nil {
 			return nil, err
@@ -2817,10 +3177,200 @@ func (r *accountRepository) bulkUpdateWithGroupsValidated(ctx context.Context, i
 	return lockedIDs, nil
 }
 
+type lockedBulkAccountConfig struct {
+	Credentials     map[string]any
+	Extra           map[string]any
+	ParentAccountID sql.NullInt64
+}
+
+func decodeBulkAccountJSON(raw []byte) (map[string]any, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var values map[string]any
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+func validateLockedOpenAIBulkConfig(
+	targets []service.AccountBulkUpdateTarget,
+	configs map[int64]lockedBulkAccountConfig,
+	updates service.AccountBulkUpdate,
+) ([]int64, error) {
+	_, hasCapabilitiesPatch := updates.Credentials["openai_capabilities"]
+	_, hasResponsesModePatch := updates.Extra["openai_responses_mode"]
+	longContextValue, hasLongContextPatch := updates.Extra["openai_long_context_billing_enabled"]
+	if !hasCapabilitiesPatch && !hasResponsesModePatch && !hasLongContextPatch {
+		return nil, nil
+	}
+	if hasLongContextPatch {
+		if _, ok := longContextValue.(bool); !ok {
+			return nil, service.ErrBulkOpenAILongContextInvalid
+		}
+	}
+	targetsByID := make(map[int64]service.AccountBulkUpdateTarget, len(targets))
+	for _, target := range targets {
+		targetsByID[target.ID] = target
+	}
+
+	clearForcedIDs := make([]int64, 0)
+	for _, target := range targets {
+		config := configs[target.ID]
+		if hasLongContextPatch {
+			if config.ParentAccountID.Valid {
+				parent, selected := targetsByID[config.ParentAccountID.Int64]
+				parentConfig := configs[config.ParentAccountID.Int64]
+				if !selected || parentConfig.ParentAccountID.Valid || parent.Platform != service.PlatformOpenAI || parent.Type != service.AccountTypeOAuth {
+					return nil, service.ErrBulkOpenAIShadowParentRequired
+				}
+			} else if target.Platform != service.PlatformOpenAI || target.Type != service.AccountTypeOAuth {
+				return nil, service.ErrBulkOpenAILongContextInvalid
+			}
+		}
+		if hasCapabilitiesPatch && target.Platform != service.PlatformOpenAI {
+			return nil, service.ErrBulkOpenAICapabilitiesInvalid
+		}
+		if hasResponsesModePatch && (target.Platform != service.PlatformOpenAI || target.Type != service.AccountTypeAPIKey) {
+			return nil, service.ErrBulkOpenAIResponsesModeInvalid
+		}
+		if target.Platform != service.PlatformOpenAI {
+			continue
+		}
+
+		credentials := mergeBulkJSON(config.Credentials, updates.Credentials)
+		capabilityValue, capabilityConfigured := credentials["openai_capabilities"]
+		hasChat := true
+		if capabilityConfigured {
+			var err error
+			hasChat, err = bulkCapabilitiesIncludeChat(capabilityValue)
+			if err != nil {
+				return nil, service.ErrBulkOpenAICapabilitiesInvalid
+			}
+		}
+
+		extra := mergeBulkJSON(config.Extra, updates.Extra)
+		mode := "auto"
+		if rawMode, ok := extra["openai_responses_mode"]; ok {
+			value, valid := rawMode.(string)
+			if !valid {
+				return nil, service.ErrBulkOpenAIResponsesModeInvalid
+			}
+			mode = strings.TrimSpace(value)
+		}
+		if mode != "auto" && mode != "force_responses" && mode != "force_chat_completions" {
+			return nil, service.ErrBulkOpenAIResponsesModeInvalid
+		}
+		if target.Type != service.AccountTypeAPIKey && mode != "auto" {
+			return nil, service.ErrBulkOpenAIResponsesModeInvalid
+		}
+
+		if hasResponsesModePatch && mode == "force_responses" && !hasChat {
+			return nil, service.ErrBulkOpenAIResponsesRequiresChat
+		}
+		if hasCapabilitiesPatch && !hasResponsesModePatch && strings.HasPrefix(mode, "force_") && !hasChat {
+			clearForcedIDs = append(clearForcedIDs, target.ID)
+		}
+	}
+	return clearForcedIDs, nil
+}
+
+func mergeBulkJSON(existing, patch map[string]any) map[string]any {
+	merged := make(map[string]any, len(existing)+len(patch))
+	for key, value := range existing {
+		merged[key] = value
+	}
+	for key, value := range patch {
+		merged[key] = value
+	}
+	return merged
+}
+
+func bulkCapabilitiesIncludeChat(raw any) (bool, error) {
+	normalize := func(value string) string {
+		return strings.ToLower(strings.TrimSpace(value))
+	}
+	allowed := func(value string) bool {
+		value = normalize(value)
+		return value == "chat_completions" || value == "embeddings"
+	}
+	hasChat := false
+	switch values := raw.(type) {
+	case nil:
+		return true, nil
+	case []any:
+		if len(values) == 0 {
+			return true, nil
+		}
+		for _, item := range values {
+			value, ok := item.(string)
+			if !ok || !allowed(value) {
+				return false, errors.New("unsupported OpenAI capability")
+			}
+			hasChat = hasChat || normalize(value) == "chat_completions"
+		}
+	case []string:
+		if len(values) == 0 {
+			return true, nil
+		}
+		for _, value := range values {
+			if !allowed(value) {
+				return false, errors.New("unsupported OpenAI capability")
+			}
+			hasChat = hasChat || normalize(value) == "chat_completions"
+		}
+	case map[string]any:
+		if len(values) == 0 {
+			return true, nil
+		}
+		for key, enabled := range values {
+			if !allowed(key) {
+				return false, errors.New("unsupported OpenAI capability")
+			}
+			flag, ok := enabled.(bool)
+			if !ok {
+				return false, errors.New("invalid OpenAI capability flag")
+			}
+			hasChat = hasChat || normalize(key) == "chat_completions" && flag
+		}
+	case map[string]bool:
+		if len(values) == 0 {
+			return true, nil
+		}
+		for key, enabled := range values {
+			if !allowed(key) {
+				return false, errors.New("unsupported OpenAI capability")
+			}
+			hasChat = hasChat || key == "chat_completions" && enabled
+		}
+	default:
+		return false, errors.New("invalid OpenAI capabilities")
+	}
+	return hasChat, nil
+}
+
 func uniqueInt64s(ids []int64) []int64 {
 	seen := make(map[int64]struct{}, len(ids))
 	out := make([]int64, 0, len(ids))
 	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// uniquePositiveInt64s 去重并丢弃非正数，容量批量查询的分组 ID 不允许 0 或负数。
+func uniquePositiveInt64s(ids []int64) []int64 {
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
 		if _, ok := seen[id]; ok {
 			continue
 		}
@@ -3073,9 +3623,30 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 	if err != nil {
 		return nil, err
 	}
-	groupsByAccount, groupIDsByAccount, accountGroupsByAccount, err := r.loadAccountGroups(ctx, accountIDs)
-	if err != nil {
-		return nil, err
+	// The lite admin list omits the group graph but keeps group ids, which
+	// the client resolves to names. Only the ids are loaded in that case.
+	groupsByAccount := map[int64][]*service.Group{}
+	var groupIDsByAccount map[int64][]int64
+	accountGroupsByAccount := map[int64][]service.AccountGroup{}
+	ollamaCloudListMetadataByAccount := map[int64]ollamaCloudListMetadata{}
+	if accountListSkipsGroups(ctx) {
+		if service.BasicAccountGroupRefsFromContext(ctx) {
+			groupsByAccount, groupIDsByAccount, err = r.loadBasicAccountGroupRefs(ctx, accountIDs)
+		} else {
+			groupIDsByAccount, err = r.loadAccountGroupIDsBulk(ctx, accountIDs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		ollamaCloudListMetadataByAccount, err = r.loadOllamaCloudListMetadata(ctx, accountIDs)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		groupsByAccount, groupIDsByAccount, accountGroupsByAccount, err = r.loadAccountGroups(ctx, accountIDs)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	outAccounts := make([]service.Account, 0, len(accounts))
@@ -3083,6 +3654,12 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 		out := accountEntityToService(acc)
 		if out == nil {
 			continue
+		}
+		if accountListSkipsGroups(ctx) {
+			if metadata, ok := ollamaCloudListMetadataByAccount[acc.ID]; ok {
+				out.OllamaCloudUsageEligible = metadata.eligible
+				out.OllamaCloudSessionConfigured = metadata.sessionConfigured
+			}
 		}
 		if acc.ProxyID != nil {
 			if proxy, ok := proxyMap[*acc.ProxyID]; ok {
@@ -3107,6 +3684,75 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 	}
 
 	return outAccounts, nil
+}
+
+type ollamaCloudListMetadata struct {
+	eligible          bool
+	sessionConfigured bool
+}
+
+// loadOllamaCloudListMetadata reads only the two credential subfields needed by
+// the compact admin list. The credentials JSON value itself never leaves SQL.
+func (r *accountRepository) loadOllamaCloudListMetadata(ctx context.Context, accountIDs []int64) (map[int64]ollamaCloudListMetadata, error) {
+	result := make(map[int64]ollamaCloudListMetadata, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return result, nil
+	}
+	placeholders := make([]string, len(accountIDs))
+	args := make([]any, len(accountIDs))
+	for i, id := range accountIDs {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = id
+	}
+	// CAST of the JSON value preserves its quotes, allowing both PostgreSQL and
+	// SQLite to distinguish a string cookie from malformed non-string values.
+	// Match strings.TrimSpace for the credential-presence response contract.
+	const whitespace = " \t\n\r\v\f\u0085  " +
+		"           " +
+		"    　"
+	trimArg := fmt.Sprintf("$%d", len(args)+1)
+	args = append(args, whitespace)
+	query := "SELECT id, platform, type, credentials ->> 'base_url', " +
+		"CASE WHEN CAST(credentials -> 'session_cookie' AS TEXT) LIKE '\"%' " +
+		"THEN COALESCE(LTRIM(RTRIM(credentials ->> 'session_cookie', " + trimArg + "), " + trimArg + "), '') <> '' ELSE FALSE END " +
+		"FROM accounts WHERE deleted_at IS NULL AND id IN (" + strings.Join(placeholders, ",") + ")"
+	exec := r.sql
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		exec = tx.Client()
+	} else if exec == nil {
+		exec = r.client
+	}
+	rows, err := exec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var accountID int64
+		var platform, accountType string
+		var baseURL sql.NullString
+		var sessionConfigured bool
+		if err = rows.Scan(&accountID, &platform, &accountType, &baseURL, &sessionConfigured); err != nil {
+			return nil, err
+		}
+		credentials := map[string]any{}
+		if baseURL.Valid {
+			credentials["base_url"] = baseURL.String
+		}
+		eligible := service.IsOllamaCloudUsageAccount(&service.Account{
+			Platform:    platform,
+			Type:        accountType,
+			Credentials: credentials,
+		})
+		result[accountID] = ollamaCloudListMetadata{
+			eligible:          eligible,
+			sessionConfigured: sessionConfigured,
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 type accountFinanceRuntime struct {
@@ -3203,7 +3849,7 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 		return groupsByAccount, groupIDsByAccount, accountGroupsByAccount, nil
 	}
 
-	entries, err := r.client.AccountGroup.Query().
+	entries, err := clientFromContext(ctx, r.client).AccountGroup.Query().
 		Where(dbaccountgroup.AccountIDIn(accountIDs...)).
 		WithGroup().
 		Order(dbaccountgroup.ByAccountID(), dbaccountgroup.ByPriority()).
@@ -3231,8 +3877,29 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 	return groupsByAccount, groupIDsByAccount, accountGroupsByAccount, nil
 }
 
+// loadAccountGroupIDsBulk returns group ids per account without loading the
+// group entities or the account_group priority graph.
+func (r *accountRepository) loadAccountGroupIDsBulk(ctx context.Context, accountIDs []int64) (map[int64][]int64, error) {
+	groupIDsByAccount := make(map[int64][]int64)
+	if len(accountIDs) == 0 {
+		return groupIDsByAccount, nil
+	}
+	// Reads go through the transaction in ctx when there is one, matching the other loaders.
+	entries, err := clientFromContext(ctx, r.client).AccountGroup.Query().
+		Where(dbaccountgroup.AccountIDIn(accountIDs...)).
+		Order(dbaccountgroup.ByAccountID(), dbaccountgroup.ByPriority()).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, ag := range entries {
+		groupIDsByAccount[ag.AccountID] = append(groupIDsByAccount[ag.AccountID], ag.GroupID)
+	}
+	return groupIDsByAccount, nil
+}
+
 func (r *accountRepository) loadAccountGroupIDs(ctx context.Context, accountID int64) ([]int64, error) {
-	entries, err := r.client.AccountGroup.
+	entries, err := clientFromContext(ctx, r.client).AccountGroup.
 		Query().
 		Where(dbaccountgroup.AccountIDEQ(accountID)).
 		All(ctx)
@@ -3295,6 +3962,7 @@ func accountEntityToService(m *dbent.Account) *service.Account {
 		Credentials:                     copyJSONMap(m.Credentials),
 		Extra:                           copyJSONMap(m.Extra),
 		ProxyID:                         m.ProxyID,
+		ProxyFallbackOriginID:           m.ProxyFallbackOriginID,
 		Concurrency:                     m.Concurrency,
 		Priority:                        m.Priority,
 		RateMultiplier:                  &rateMultiplier,

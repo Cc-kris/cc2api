@@ -113,7 +113,50 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 	group *Group,
 	ifNoneMatch string,
 ) (*CodexModelsManifest, bool, error) {
-	if s == nil || s.accountRepo == nil || group == nil || group.Platform != PlatformOpenAI {
+	if s == nil || group == nil {
+		return nil, false, nil
+	}
+	if group.Platform == PlatformComposite {
+		if s.compositeResolver == nil || s.compositeResolver.repo == nil {
+			return nil, false, fmt.Errorf("composite route repository is not configured")
+		}
+		routes, err := s.compositeResolver.repo.ListByGroup(ctx, group.ID, false)
+		if err != nil {
+			return nil, false, fmt.Errorf("load composite Codex routes: %w", err)
+		}
+		var catalog []Account
+		if s.accountRepo != nil {
+			_, catalog, err = loadCodexGroupCatalogAccounts(ctx, s.accountRepo, group.ID)
+			if err != nil {
+				return nil, false, fmt.Errorf("load composite Codex account catalog: %w", err)
+			}
+		}
+		modelIDs := compositeCodexManifestModelIDs(routes)
+		body, err := buildCodexModelsManifestForAccounts(PlatformComposite, modelIDs, catalog, routes, true)
+		if err != nil {
+			return nil, false, fmt.Errorf("initialize composite Codex models: %w", err)
+		}
+		body, _, err = mergeConfiguredCodexModelsManifest(
+			body,
+			nil,
+			group.ModelsListConfig.Models,
+			group.CustomModelsListEnabled(),
+		)
+		if err != nil {
+			return nil, false, fmt.Errorf("build composite Codex models: %w", err)
+		}
+		body, err = filterCodexManifestByGroupAllowlist(body, group.ModelAllowlist)
+		if err != nil {
+			return nil, false, fmt.Errorf("filter composite Codex models: %w", err)
+		}
+		manifest := &CodexModelsManifest{Body: body, ETag: codexModelsManifestBodyETag(body)}
+		if codexModelsManifestETagMatches(ifNoneMatch, manifest.ETag) {
+			manifest.Body = nil
+			manifest.NotModified = true
+		}
+		return manifest, true, nil
+	}
+	if s.accountRepo == nil || group.Platform != PlatformOpenAI {
 		return nil, false, nil
 	}
 
@@ -154,6 +197,31 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 		manifest.NotModified = true
 	}
 	return manifest, true, nil
+}
+
+func compositeCodexManifestModelIDs(routes []CompositeModelRoute) []string {
+	candidates := make(map[string]struct{})
+	for _, route := range routes {
+		modelID := strings.TrimSpace(route.PublicModel)
+		if !route.Enabled || normalizeCompositeRouteMatchType(route.MatchType) != CompositeRouteMatchExact || modelID == "" {
+			continue
+		}
+		candidates[modelID] = struct{}{}
+	}
+
+	modelIDs := make([]string, 0, len(candidates))
+	for modelID := range candidates {
+		decision, err := resolveCompositeRule(routes, modelID, CompositeRouteEndpointResponses)
+		if err != nil || decision == nil || !decision.Matched {
+			continue
+		}
+		switch decision.TargetPlatform {
+		case PlatformOpenAI, PlatformGrok, PlatformDeepSeek:
+			modelIDs = append(modelIDs, modelID)
+		}
+	}
+	sort.Strings(modelIDs)
+	return modelIDs
 }
 
 // MergeGroupConfiguredCodexModels adds account model aliases that are visible
@@ -1160,9 +1228,9 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 	}
 	if account.IsCNProvider() {
 		switch account.Platform {
-		case PlatformKimi, PlatformZhipu:
+		case PlatformZhipu:
 			return true
-		case PlatformDeepSeek:
+		case PlatformKimi, PlatformDeepSeek:
 			return !account.UsesNativeResponsesForDomesticProvider()
 		default:
 			return false
@@ -1321,6 +1389,35 @@ func isOfficialGrokCodexBaseURL(raw string) bool {
 // callers that still use the provider-specific function name.
 func BuildDeepSeekCodexModelsManifest(modelIDs []string) ([]byte, error) {
 	return BuildCodexModelsManifest(modelIDs)
+}
+
+func filterCodexManifestByGroupAllowlist(body []byte, allowlist map[string][]string) ([]byte, error) {
+	if len(GroupModelAllowlistPatterns(allowlist)) == 0 {
+		return body, nil
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, err
+	}
+	var models []json.RawMessage
+	if err := json.Unmarshal(envelope["models"], &models); err != nil {
+		return nil, err
+	}
+	filtered := make([]json.RawMessage, 0, len(models))
+	for _, model := range models {
+		var descriptor struct {
+			Slug string `json:"slug"`
+		}
+		if err := json.Unmarshal(model, &descriptor); err == nil && GroupModelAllowlistAllows(allowlist, descriptor.Slug) {
+			filtered = append(filtered, model)
+		}
+	}
+	encoded, err := json.Marshal(filtered)
+	if err != nil {
+		return nil, err
+	}
+	envelope["models"] = encoded
+	return json.Marshal(envelope)
 }
 
 func mergeConfiguredCodexModelsManifest(
@@ -1741,7 +1838,6 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifest(ctx context.Context, acc
 	headers := make(http.Header)
 	if useAPIKeyUpstream {
 		headers.Set("Authorization", "Bearer "+authToken)
-		credAccount.ApplyHeaderOverrides(headers)
 	} else {
 		authHeaders, authErr := s.buildOpenAIAuthenticationHeaders(ctx, credAccount, authToken)
 		if authErr != nil {
@@ -1771,6 +1867,10 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifest(ctx context.Context, acc
 		headerVersion = identity.version
 	}
 	headers.Set("Version", headerVersion)
+	// Apply last so API-key overrides win over defaults and remove every
+	// case variant before the headers enter the manifest request/cache key.
+	// OAuth accounts are not eligible, so this remains a safe no-op there.
+	credAccount.ApplyHeaderOverrides(headers)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -1915,7 +2015,7 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifestUpstream(ctx context.Cont
 		req.Host = "chatgpt.com"
 	}
 	if ifNoneMatch = strings.TrimSpace(ifNoneMatch); ifNoneMatch != "" {
-		req.Header.Set("If-None-Match", ifNoneMatch)
+		setHeaderRaw(req.Header, "If-None-Match", ifNoneMatch)
 	}
 
 	var resp *http.Response

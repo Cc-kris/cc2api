@@ -7,6 +7,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // AC147: a group that disables image generation must reject a request whose
@@ -82,4 +83,25 @@ func TestOpenAIMappedImageGate_AllowsMappedImageWhenGroupEnabled(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, 1, upstream.callCount)
+}
+
+func TestOpenAIMappedImageGate_MappedImageAliasFallsBackToDefaultResponsesMainModel(t *testing.T) {
+	c, _ := newOpenAIV06RawPatchTestContext()
+	c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+	upstream := &httpUpstreamSequenceRecorder{responses: []*http.Response{
+		newOpenAIV06RawPatchTestResponse(http.StatusOK, `{"id":"resp_local","model":"gpt-5.6-luna","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := newOpenAIV06RawPatchAccount()
+	account.Credentials["model_mapping"] = map[string]any{"draw-alias": "gpt-image-2"}
+
+	result, err := svc.Forward(c.Request.Context(), c, account, []byte(`{"model":"draw-alias","input":"a sketch"}`))
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 1, upstream.callCount)
+	require.Len(t, upstream.bodies, 1)
+	require.Equal(t, openAIImagesResponsesMainModel, gjson.GetBytes(upstream.bodies[0], "model").String())
+	require.Equal(t, "gpt-image-2", gjson.GetBytes(upstream.bodies[0], `tools.#(type=="image_generation").model`).String())
+	require.Equal(t, "image_generation", gjson.GetBytes(upstream.bodies[0], "tool_choice.type").String())
+	require.Equal(t, openAIImagesResponsesMainModel, result.UpstreamModel)
 }

@@ -19,6 +19,7 @@ import (
 // /v1/responses/input_tokens requests without routing them through the normal
 // Responses generation and usage-recording pipeline.
 func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
+	c.Request = c.Request.WithContext(service.WithProfitControlSuppressed(c.Request.Context()))
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
 		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
@@ -87,7 +88,7 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 	}
 
 	requestStart := time.Now()
-	requestPlatform := openAICompatibleRequestPlatform(apiKey)
+	requestPlatform := openAICompatibleRequestPlatform(apiKey, c.Request.Context())
 	account, err := h.gatewayService.SelectAccountForCountTokens(c.Request.Context(), apiKey.GroupID, apiKey.Group, routingModel)
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	if err != nil {
@@ -155,6 +156,7 @@ func (h *OpenAIGatewayHandler) GrokCountTokens(c *gin.Context) {
 // It validates billing and routes to an OpenAI token-count bridge without taking concurrency slots
 // or recording usage.
 func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
+	c.Request = c.Request.WithContext(service.WithProfitControlSuppressed(c.Request.Context()))
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
 		h.anthropicErrorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
@@ -174,7 +176,8 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		zap.Any("group_id", apiKey.GroupID),
 	)
 
-	if apiKey.Group != nil && !apiKey.Group.AllowMessagesDispatch {
+	// 与 Messages 共用同一闸门 helper（AC111）。
+	if !allowOpenAICompatibleMessagesDispatch(c, apiKey) {
 		h.anthropicErrorResponse(c, http.StatusForbidden, "permission_error",
 			"This group does not allow /v1/messages dispatch")
 		return

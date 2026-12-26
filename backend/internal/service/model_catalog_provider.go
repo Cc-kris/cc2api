@@ -26,6 +26,9 @@ var platformPricingProviders = map[string][]string{
 	},
 	PlatformAntigravity: {"anthropic"},
 	"grok":              {"xai"},
+	PlatformKimi:        {"moonshot"},
+	PlatformZhipu:       {"zhipu"},
+	PlatformDeepSeek:    {"deepseek"},
 }
 
 // PricingProvidersForPlatform 返回该平台在价格目录中需要匹配的全部 provider。

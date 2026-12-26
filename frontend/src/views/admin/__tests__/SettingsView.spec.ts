@@ -751,6 +751,101 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(payload.openai_ttft_mode).toBe("semantic");
   });
 
+  it.each([undefined, true])("loads and saves channel quota visibility independently (initial: %s)", async (initial) => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      channel_monitor_public_enabled: false,
+      channel_monitor_show_quota: initial,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    try {
+      const toggle = wrapper.get<HTMLInputElement>('input[aria-describedby="channel-monitor-show-quota-hint"]');
+      expect(toggle.element.checked).toBe(initial ?? false);
+      await toggle.setValue(!initial);
+      await wrapper.find("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+        channel_monitor_public_enabled: false,
+        channel_monitor_show_quota: !initial,
+      }));
+      expect(toggle.element.checked).toBe(!initial);
+      expect(fetchPublicSettings).toHaveBeenCalledWith(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("loads, validates, and saves channel_monitor_health_minimum_sample", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      channel_monitor_health_minimum_sample: 25,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    try {
+      const input = wrapper.get<HTMLInputElement>('[data-testid="channel-monitor-health-minimum-sample"]');
+      expect(input.element.value).toBe("25");
+
+      for (const invalid of ["0", "-1", "", "1001", "12.5"]) {
+        await input.setValue(invalid);
+        expect(wrapper.find('[data-testid="channel-monitor-health-minimum-sample-error"]').exists()).toBe(true);
+        await wrapper.find("form").trigger("submit.prevent");
+        await flushPromises();
+        expect(updateSettings).not.toHaveBeenCalled();
+        expect(showError).toHaveBeenCalled();
+      }
+
+      for (const valid of [1, 1000]) {
+        showError.mockClear();
+        updateSettings.mockClear();
+        await input.setValue(String(valid));
+        expect(wrapper.find('[data-testid="channel-monitor-health-minimum-sample-error"]').exists()).toBe(false);
+        await wrapper.find("form").trigger("submit.prevent");
+        await flushPromises();
+        expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+          channel_monitor_health_minimum_sample: valid,
+        }));
+      }
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("saves channel_monitor_health_minimum_sample independently when public monitor is disabled", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      channel_monitor_public_enabled: false,
+      channel_monitor_health_minimum_sample: 10,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    try {
+      const input = wrapper.get<HTMLInputElement>('[data-testid="channel-monitor-health-minimum-sample"]');
+      await input.setValue("15");
+      await wrapper.find("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+        channel_monitor_public_enabled: false,
+        channel_monitor_health_minimum_sample: 15,
+      }));
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("defaults channel_monitor_health_minimum_sample to 10 when absent from backend response", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse });
+    const wrapper = mountView();
+    await flushPromises();
+    try {
+      const input = wrapper.get<HTMLInputElement>('[data-testid="channel-monitor-health-minimum-sample"]');
+      expect(input.element.value).toBe("10");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("loads and submits the dedicated Model Square feature switch", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,

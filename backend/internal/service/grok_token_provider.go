@@ -167,6 +167,31 @@ func (p *GrokTokenProvider) GetAccessToken(ctx context.Context, account *Account
 	return accessToken, nil
 }
 
+// GetAccessTokenForMonitoring returns only an unexpired access token already
+// present on the loaded account. It never reads or writes the token cache,
+// refreshes OAuth credentials, or re-reads the account repository.
+func (p *GrokTokenProvider) GetAccessTokenForMonitoring(_ context.Context, account *Account) (string, error) {
+	if account == nil {
+		return "", errors.New("account is nil")
+	}
+	if account.Platform != PlatformGrok || account.Type != AccountTypeOAuth {
+		return "", errors.New("not a grok oauth account")
+	}
+	if account.ProxyID != nil && account.Proxy == nil {
+		return "", errGrokOAuthConfiguredProxyMiss
+	}
+
+	accessToken := strings.TrimSpace(account.GetGrokAccessToken())
+	if accessToken == "" {
+		return "", errGrokOAuthAccessTokenMissing
+	}
+	expiresAt := account.GetCredentialAsTime("expires_at")
+	if expiresAt == nil || !time.Now().Before(*expiresAt) {
+		return "", errGrokOAuthAccessTokenExpired
+	}
+	return accessToken, nil
+}
+
 // GetAccessTokenForManualTest returns an access token for an admin-initiated
 // "test connection" probe. Unlike GetAccessToken it does not apply the
 // request-path scheduling eligibility gate (manual Schedulable switch,

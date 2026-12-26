@@ -5,19 +5,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"github.com/shopspring/decimal"
 )
 
@@ -26,6 +31,8 @@ type GroupHandler struct {
 	adminService         service.AdminService
 	dashboardService     *service.DashboardService
 	groupCapacityService *service.GroupCapacityService
+	compositeRoutes      *service.CompositeRouteService
+	cfg                  *config.Config
 }
 
 // Validate the wire shape before decoding numeric prices: encoding/json
@@ -89,6 +96,9 @@ func (f *optionalLimitField) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			return fmt.Errorf("invalid numeric limit value %q: %w", text, err)
 		}
+		if math.IsNaN(number) || math.IsInf(number, 0) {
+			return fmt.Errorf("limit must be a finite number")
+		}
 		f.value = &number
 		return nil
 	}
@@ -97,14 +107,11 @@ func (f *optionalLimitField) UnmarshalJSON(data []byte) error {
 }
 
 func (f optionalLimitField) ToServiceInput() *float64 {
-	if !f.set {
-		return nil
-	}
-	if f.value != nil {
-		return f.value
-	}
-	zero := 0.0
-	return &zero
+	return f.value
+}
+
+func (f optionalLimitField) IsSet() bool {
+	return f.set
 }
 
 // NewGroupHandler creates a new admin group handler
@@ -114,6 +121,130 @@ func NewGroupHandler(adminService service.AdminService, dashboardService *servic
 		dashboardService:     dashboardService,
 		groupCapacityService: groupCapacityService,
 	}
+}
+
+// ProvideGroupHandler attaches composite management for focused callers.
+func ProvideGroupHandler(adminService service.AdminService, dashboardService *service.DashboardService, groupCapacityService *service.GroupCapacityService, compositeRoutes *service.CompositeRouteService) *GroupHandler {
+	h := NewGroupHandler(adminService, dashboardService, groupCapacityService)
+	h.compositeRoutes = compositeRoutes
+	return h
+}
+
+// ProvideGroupHandlerWithConfig adds the process run mode in production.
+func ProvideGroupHandlerWithConfig(adminService service.AdminService, dashboardService *service.DashboardService, groupCapacityService *service.GroupCapacityService, compositeRoutes *service.CompositeRouteService, cfg *config.Config) *GroupHandler {
+	h := ProvideGroupHandler(adminService, dashboardService, groupCapacityService, compositeRoutes)
+	h.cfg = cfg
+	return h
+}
+
+// compositeRouteIDs rejects restricted keys before looking up the group or
+// decoding a mutation. New composite routes are full-admin-only.
+func (h *GroupHandler) compositeRouteIDs(c *gin.Context, withRoute bool) (int64, int64, bool) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return 0, 0, false
+	}
+	if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		response.Error(c, http.StatusForbidden, "composite routes require full administrator access")
+		return 0, 0, false
+	}
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "invalid group ID")
+		return 0, 0, false
+	}
+	var routeID int64
+	if withRoute {
+		routeID, err = strconv.ParseInt(c.Param("route_id"), 10, 64)
+		if err != nil || routeID <= 0 {
+			response.BadRequest(c, "invalid route ID")
+			return 0, 0, false
+		}
+	}
+	if h.compositeRoutes == nil {
+		response.Error(c, http.StatusServiceUnavailable, "composite route service is unavailable")
+		return 0, 0, false
+	}
+	return id, routeID, true
+}
+
+func (h *GroupHandler) ListCompositeRoutes(c *gin.Context) {
+	id, _, ok := h.compositeRouteIDs(c, false)
+	if !ok {
+		return
+	}
+	routes, err := h.compositeRoutes.List(c.Request.Context(), id)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	items := make([]compositeRouteResponse, 0, len(routes))
+	for _, route := range routes {
+		items = append(items, compositeRouteView(route))
+	}
+	response.Success(c, items)
+}
+
+// PUT preserves omitted fields while retaining explicit false and priority=0.
+func (h *GroupHandler) saveCompositeRoute(c *gin.Context, update bool) {
+	id, routeID, ok := h.compositeRouteIDs(c, update)
+	if !ok {
+		return
+	}
+	fields := compositeRouteFields{Priority: 100, Enabled: true}
+	if update {
+		existing, err := h.compositeRoutes.Get(c.Request.Context(), id, routeID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		fields = compositeRouteView(*existing).compositeRouteFields
+	}
+	if err := decodeCompositeObject(c, &fields, compositeRouteFieldNames); err != nil {
+		response.BadRequest(c, "invalid composite route: "+err.Error())
+		return
+	}
+	saved, err := h.compositeRoutes.Save(c.Request.Context(), id, routeID, fields.route())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, compositeRouteView(*saved))
+}
+
+func (h *GroupHandler) CreateCompositeRoute(c *gin.Context) { h.saveCompositeRoute(c, false) }
+func (h *GroupHandler) UpdateCompositeRoute(c *gin.Context) { h.saveCompositeRoute(c, true) }
+
+func (h *GroupHandler) DeleteCompositeRoute(c *gin.Context) {
+	id, routeID, ok := h.compositeRouteIDs(c, true)
+	if !ok {
+		return
+	}
+	if err := h.compositeRoutes.Delete(c.Request.Context(), id, routeID); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"id": routeID, "deleted": true})
+}
+
+func (h *GroupHandler) PreviewCompositeRoute(c *gin.Context) {
+	id, _, ok := h.compositeRouteIDs(c, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		Model    string `json:"model"`
+		Endpoint string `json:"endpoint"`
+	}
+	if err := decodeCompositeObject(c, &input, []string{"model", "endpoint"}); err != nil {
+		response.BadRequest(c, "invalid preview request")
+		return
+	}
+	decision, err := h.compositeRoutes.Preview(c.Request.Context(), id, input.Model, input.Endpoint)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, compositePreviewView(decision))
 }
 
 // CreateGroupRequest represents create group request
@@ -162,6 +293,7 @@ func (f *optionalWebSearchPrice) UnmarshalJSON(raw []byte) error {
 }
 
 type CreateGroupRequest struct {
+	I18n                  service.GroupI18n      `json:"i18n"`
 	WebSearchPricePerCall optionalWebSearchPrice `json:"web_search_price_per_call"`
 	SearchPricePer1K      optionalSearchPrice    `json:"search_price_per_1k"`
 	Name                  string                 `json:"name" binding:"required"`
@@ -176,6 +308,13 @@ type CreateGroupRequest struct {
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
 	AllowImageGeneration            bool                 `json:"allow_image_generation"`
 	ImageCountBilling               bool                 `json:"image_count_billing"`
+	PeakRateEnabled                 bool                 `json:"peak_rate_enabled"`
+	PeakStart                       string               `json:"peak_start"`
+	PeakEnd                         string               `json:"peak_end"`
+	PeakRateMultiplier              *float64             `json:"peak_rate_multiplier"`
+	ProfitControlEnabled            bool                 `json:"profit_control_enabled"`
+	ProfitMinMargin                 *float64             `json:"profit_min_margin"`
+	ProfitSafetyBuffer              *float64             `json:"profit_safety_buffer"`
 	ImageRateIndependent            bool                 `json:"image_rate_independent"`
 	ImageRateMultiplier             *float64             `json:"image_rate_multiplier"`
 	ImagePrice1K                    *float64             `json:"image_price_1k"`
@@ -203,6 +342,8 @@ type CreateGroupRequest struct {
 	DefaultMappedModel          string                                    `json:"default_mapped_model"`
 	MessagesDispatchModelConfig service.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
 	ModelsListConfig            service.GroupModelsListConfig             `json:"models_list_config"`
+	// 分组模型白名单（V09-R14）；空表示不限制。
+	ModelAllowlist map[string][]string `json:"model_allowlist"`
 	// 固定账号 manifest 配置；创建路径禁止开启，仅编辑可配置。
 	CodexModelsManifestConfig service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
 	// 分组 RPM 上限（0 = 不限制）
@@ -224,21 +365,32 @@ type CreateGroupRequest struct {
 
 // UpdateGroupRequest represents update group request
 type UpdateGroupRequest struct {
+	// I18n omitted or null leaves stored translations unchanged.
+	I18n                  service.GroupI18n      `json:"i18n"`
 	WebSearchPricePerCall optionalWebSearchPrice `json:"web_search_price_per_call"`
 	SearchPricePer1K      optionalSearchPrice    `json:"search_price_per_1k"`
 	Name                  string                 `json:"name"`
-	Description           string                 `json:"description"`
-	Platform              string                 `json:"platform" binding:"omitempty,group_platform"`
-	RateMultiplier        *float64               `json:"rate_multiplier"`
-	IsExclusive           *bool                  `json:"is_exclusive"`
-	Status                string                 `json:"status" binding:"omitempty,oneof=active inactive"`
-	SubscriptionType      string                 `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
-	DailyLimitUSD         optionalLimitField     `json:"daily_limit_usd"`
-	WeeklyLimitUSD        optionalLimitField     `json:"weekly_limit_usd"`
-	MonthlyLimitUSD       optionalLimitField     `json:"monthly_limit_usd"`
+	// Description omitted (null) leaves the stored text unchanged; an explicit
+	// empty string clears it (V09-R52 / AC142).
+	Description      *string            `json:"description"`
+	Platform         string             `json:"platform" binding:"omitempty,group_platform"`
+	RateMultiplier   *float64           `json:"rate_multiplier"`
+	IsExclusive      *bool              `json:"is_exclusive"`
+	Status           string             `json:"status" binding:"omitempty,oneof=active inactive"`
+	SubscriptionType string             `json:"subscription_type" binding:"omitempty,oneof=standard subscription"`
+	DailyLimitUSD    optionalLimitField `json:"daily_limit_usd"`
+	WeeklyLimitUSD   optionalLimitField `json:"weekly_limit_usd"`
+	MonthlyLimitUSD  optionalLimitField `json:"monthly_limit_usd"`
 	// 图片生成计费配置（antigravity 和 gemini 平台使用，负数表示清除配置）
 	AllowImageGeneration            *bool                `json:"allow_image_generation"`
 	ImageCountBilling               *bool                `json:"image_count_billing"`
+	PeakRateEnabled                 *bool                `json:"peak_rate_enabled"`
+	PeakStart                       *string              `json:"peak_start"`
+	PeakEnd                         *string              `json:"peak_end"`
+	PeakRateMultiplier              *float64             `json:"peak_rate_multiplier"`
+	ProfitControlEnabled            *bool                `json:"profit_control_enabled"`
+	ProfitMinMargin                 *float64             `json:"profit_min_margin"`
+	ProfitSafetyBuffer              *float64             `json:"profit_safety_buffer"`
 	ImageRateIndependent            *bool                `json:"image_rate_independent"`
 	ImageRateMultiplier             *float64             `json:"image_rate_multiplier"`
 	ImagePrice1K                    *float64             `json:"image_price_1k"`
@@ -266,6 +418,8 @@ type UpdateGroupRequest struct {
 	DefaultMappedModel          *string                                    `json:"default_mapped_model"`
 	MessagesDispatchModelConfig *service.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
 	ModelsListConfig            *service.GroupModelsListConfig             `json:"models_list_config"`
+	// 分组模型白名单；nil 表示不修改，空对象表示清除限制。
+	ModelAllowlist *map[string][]string `json:"model_allowlist"`
 	// 固定账号 manifest 配置；nil 表示不修改。
 	CodexModelsManifestConfig *service.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
 	// 分组 RPM 上限（0 = 不限制）；nil 表示未提供不改动
@@ -307,17 +461,20 @@ func (h *GroupHandler) List(c *gin.Context) {
 		isExclusive = &val
 	}
 
-	groups, total, err := h.adminService.ListGroups(c.Request.Context(), page, pageSize, platform, status, search, isExclusive, sortBy, sortOrder)
+	var groups []service.Group
+	var total int64
+	var err error
+	if h.isSimpleMode() {
+		groups, total, err = h.adminService.ListBasicGroups(c.Request.Context(), page, pageSize, platform, status, search)
+	} else {
+		groups, total, err = h.adminService.ListGroups(c.Request.Context(), page, pageSize, platform, status, search, isExclusive, sortBy, sortOrder)
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	outGroups := make([]dto.AdminGroup, 0, len(groups))
-	for i := range groups {
-		outGroups = append(outGroups, *dto.GroupFromServiceAdmin(&groups[i]))
-	}
-	response.Paginated(c, outGroups, total, page, pageSize)
+	response.Paginated(c, h.groupListResponse(groups), total, page, pageSize)
 }
 
 // GetAll handles getting all active groups without pagination
@@ -328,7 +485,11 @@ func (h *GroupHandler) GetAll(c *gin.Context) {
 	var groups []service.Group
 	var err error
 
-	if platform != "" {
+	if h.isSimpleMode() {
+		groups, err = h.adminService.ListGroupCandidates(c.Request.Context(), platform, c.Query("subscription_type") == service.SubscriptionTypeSubscription)
+	} else if c.Query("subscription_type") == service.SubscriptionTypeSubscription {
+		groups, err = h.adminService.ListGroupCandidates(c.Request.Context(), platform, true)
+	} else if platform != "" {
 		groups, err = h.adminService.GetAllGroupsByPlatform(c.Request.Context(), platform)
 	} else {
 		groups, err = h.adminService.GetAllGroups(c.Request.Context())
@@ -339,11 +500,16 @@ func (h *GroupHandler) GetAll(c *gin.Context) {
 		return
 	}
 
-	outGroups := make([]dto.AdminGroup, 0, len(groups))
-	for i := range groups {
-		outGroups = append(outGroups, *dto.GroupFromServiceAdmin(&groups[i]))
+	if !h.isSimpleMode() && c.Query("subscription_type") == service.SubscriptionTypeSubscription {
+		candidates := make([]service.Group, 0, len(groups))
+		for i := range groups {
+			if isSubscriptionGroupCandidate(&groups[i]) {
+				candidates = append(candidates, groups[i])
+			}
+		}
+		groups = candidates
 	}
-	response.Success(c, outGroups)
+	response.Success(c, h.groupListResponse(groups))
 }
 
 // GetByID handles getting a group by ID
@@ -361,19 +527,35 @@ func (h *GroupHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	if h.isSimpleMode() && group.Platform == service.PlatformComposite {
+		response.ErrorFrom(c, service.ErrGroupNotFound)
+		return
+	}
+	response.Success(c, h.groupResponse(group))
 }
 
 // Create handles creating a new group
 // POST /api/v1/admin/groups
 func (h *GroupHandler) Create(c *gin.Context) {
 	var req CreateGroupRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if h.isSimpleMode() {
+		var basic simpleModeCreateGroupRequest
+		if err := c.ShouldBindJSON(&basic); err != nil {
+			response.BadRequest(c, "Invalid request: "+err.Error())
+			return
+		}
+		if basic.Platform == service.PlatformComposite {
+			response.BadRequest(c, "Composite groups cannot be created in simple mode")
+			return
+		}
+		req = sanitizeCreateGroupRequestForSimpleMode(basic)
+	} else if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
 
 	group, err := h.adminService.CreateGroup(c.Request.Context(), &service.CreateGroupInput{
+		I18n:                            req.I18n,
 		Name:                            req.Name,
 		Description:                     req.Description,
 		Platform:                        req.Platform,
@@ -385,6 +567,13 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),
 		AllowImageGeneration:            req.AllowImageGeneration,
 		ImageCountBilling:               req.ImageCountBilling,
+		PeakRateEnabled:                 req.PeakRateEnabled,
+		PeakStart:                       req.PeakStart,
+		PeakEnd:                         req.PeakEnd,
+		PeakRateMultiplier:              req.PeakRateMultiplier,
+		ProfitControlEnabled:            req.ProfitControlEnabled,
+		ProfitMinMargin:                 req.ProfitMinMargin,
+		ProfitSafetyBuffer:              req.ProfitSafetyBuffer,
 		ImageRateIndependent:            req.ImageRateIndependent,
 		ImageRateMultiplier:             req.ImageRateMultiplier,
 		ImagePrice1K:                    req.ImagePrice1K,
@@ -411,6 +600,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		DefaultMappedModel:              req.DefaultMappedModel,
 		MessagesDispatchModelConfig:     req.MessagesDispatchModelConfig,
 		ModelsListConfig:                req.ModelsListConfig,
+		ModelAllowlist:                  req.ModelAllowlist,
 		CodexModelsManifestConfig:       req.CodexModelsManifestConfig,
 		RPMLimit:                        req.RPMLimit,
 		LongContextPricingEnabled:       req.LongContextPricingEnabled != nil && *req.LongContextPricingEnabled,
@@ -429,7 +619,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	response.Success(c, h.groupResponse(group))
 }
 
 // Update handles updating a group
@@ -442,12 +632,41 @@ func (h *GroupHandler) Update(c *gin.Context) {
 	}
 
 	var req UpdateGroupRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if h.isSimpleMode() {
+		var fields map[string]json.RawMessage
+		if err := c.ShouldBindBodyWith(&fields, binding.JSON); err != nil {
+			response.BadRequest(c, "Invalid request: "+err.Error())
+			return
+		}
+		for field := range fields {
+			if field != "name" && field != "description" && field != "status" {
+				h.rejectSimpleModeAdvancedOperation(c)
+				return
+			}
+		}
+
+		var basic simpleModeUpdateGroupRequest
+		if err := c.ShouldBindBodyWith(&basic, binding.JSON); err != nil {
+			response.BadRequest(c, "Invalid request: "+err.Error())
+			return
+		}
+		group, err := h.adminService.GetGroup(c.Request.Context(), groupID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		if group.Platform == service.PlatformComposite {
+			response.ErrorFrom(c, service.ErrGroupNotFound)
+			return
+		}
+		req = UpdateGroupRequest{Name: basic.Name, Description: basic.Description, Status: basic.Status}
+	} else if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
 
 	group, err := h.adminService.UpdateGroup(c.Request.Context(), groupID, &service.UpdateGroupInput{
+		I18n:                            req.I18n,
 		Name:                            req.Name,
 		Description:                     req.Description,
 		Platform:                        req.Platform,
@@ -456,10 +675,20 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		Status:                          req.Status,
 		SubscriptionType:                req.SubscriptionType,
 		DailyLimitUSD:                   req.DailyLimitUSD.ToServiceInput(),
+		DailyLimitUSDProvided:           req.DailyLimitUSD.IsSet(),
 		WeeklyLimitUSD:                  req.WeeklyLimitUSD.ToServiceInput(),
+		WeeklyLimitUSDProvided:          req.WeeklyLimitUSD.IsSet(),
 		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),
+		MonthlyLimitUSDProvided:         req.MonthlyLimitUSD.IsSet(),
 		AllowImageGeneration:            req.AllowImageGeneration,
 		ImageCountBilling:               req.ImageCountBilling,
+		PeakRateEnabled:                 req.PeakRateEnabled,
+		PeakStart:                       req.PeakStart,
+		PeakEnd:                         req.PeakEnd,
+		PeakRateMultiplier:              req.PeakRateMultiplier,
+		ProfitControlEnabled:            req.ProfitControlEnabled,
+		ProfitMinMargin:                 req.ProfitMinMargin,
+		ProfitSafetyBuffer:              req.ProfitSafetyBuffer,
 		ImageRateIndependent:            req.ImageRateIndependent,
 		ImageRateMultiplier:             req.ImageRateMultiplier,
 		ImagePrice1K:                    req.ImagePrice1K,
@@ -488,6 +717,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		DefaultMappedModel:              req.DefaultMappedModel,
 		MessagesDispatchModelConfig:     req.MessagesDispatchModelConfig,
 		ModelsListConfig:                req.ModelsListConfig,
+		ModelAllowlist:                  req.ModelAllowlist,
 		CodexModelsManifestConfig:       req.CodexModelsManifestConfig,
 		RPMLimit:                        req.RPMLimit,
 		LongContextPricingEnabled:       req.LongContextPricingEnabled,
@@ -505,7 +735,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, dto.GroupFromServiceAdmin(group))
+	response.Success(c, h.groupResponse(group))
 }
 
 // Delete handles deleting a group
@@ -517,7 +747,11 @@ func (h *GroupHandler) Delete(c *gin.Context) {
 		return
 	}
 
-	err = h.adminService.DeleteGroup(c.Request.Context(), groupID)
+	if h.isSimpleMode() {
+		err = h.adminService.DeleteGroupIfEmpty(c.Request.Context(), groupID)
+	} else {
+		err = h.adminService.DeleteGroup(c.Request.Context(), groupID)
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -532,6 +766,9 @@ func (h *GroupHandler) Delete(c *gin.Context) {
 // Requires the Idempotency-Key header. Retrying with the same key returns the
 // copy that was already committed.
 func (h *GroupHandler) Duplicate(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || groupID <= 0 {
 		response.BadRequest(c, "Invalid group ID")
@@ -584,6 +821,9 @@ func (h *GroupHandler) Duplicate(c *gin.Context) {
 // GetStats handles getting group statistics
 // GET /api/v1/admin/groups/:id/stats
 func (h *GroupHandler) GetStats(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid group ID")
@@ -600,9 +840,33 @@ func (h *GroupHandler) GetStats(c *gin.Context) {
 	_ = groupID // TODO: implement actual stats
 }
 
-// GetUsageSummary returns today's and cumulative cost for all groups.
+func groupUsageSummaryWindow(now time.Time, loc *time.Location) usagestats.GroupUsageSummaryWindow {
+	if loc == nil {
+		loc = time.Local
+	}
+	localNow := now.In(loc)
+	todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	weekday := int(localNow.Weekday())
+	if weekday == 0 {
+		weekday = 7
+	}
+	weekStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day()-weekday+1, 0, 0, 0, 0, loc)
+	monthStart := time.Date(localNow.Year(), localNow.Month(), 1, 0, 0, 0, 0, loc)
+	return usagestats.GroupUsageSummaryWindow{
+		SnapshotNow:    localNow,
+		YesterdayStart: todayStart.AddDate(0, 0, -1),
+		TodayStart:     todayStart,
+		WeekStart:      weekStart,
+		MonthStart:     monthStart,
+	}
+}
+
+// GetUsageSummary returns period and cumulative actual cost for all groups.
 // GET /api/v1/admin/groups/usage-summary?timezone=Asia/Shanghai
 func (h *GroupHandler) GetUsageSummary(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	userTZ := c.Query("timezone")
 	if userTZ != "" {
 		if _, err := time.LoadLocation(userTZ); err != nil {
@@ -610,10 +874,11 @@ func (h *GroupHandler) GetUsageSummary(c *gin.Context) {
 			return
 		}
 	}
-	now := timezone.NowInUserLocation(userTZ)
-	todayStart := timezone.StartOfDayInUserLocation(now, userTZ)
+	// Validate the legacy query parameter for compatibility, but report using
+	// the server-configured timezone so callers cannot change billing windows.
+	window := groupUsageSummaryWindow(time.Now(), timezone.Location())
 
-	results, err := h.dashboardService.GetGroupUsageSummary(c.Request.Context(), todayStart)
+	results, err := h.dashboardService.GetGroupUsageSummary(c.Request.Context(), window)
 	if err != nil {
 		response.Error(c, 500, "Failed to get group usage summary")
 		return
@@ -625,6 +890,9 @@ func (h *GroupHandler) GetUsageSummary(c *gin.Context) {
 // GetCapacitySummary returns aggregated capacity (concurrency/sessions/RPM) for all active groups.
 // GET /api/v1/admin/groups/capacity-summary
 func (h *GroupHandler) GetCapacitySummary(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	results, err := h.groupCapacityService.GetAllGroupCapacity(c.Request.Context())
 	if err != nil {
 		response.Error(c, 500, "Failed to get group capacity summary")
@@ -636,6 +904,9 @@ func (h *GroupHandler) GetCapacitySummary(c *gin.Context) {
 // GetGroupAPIKeys handles getting API keys in a group
 // GET /api/v1/admin/groups/:id/api-keys
 func (h *GroupHandler) GetGroupAPIKeys(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid group ID")
@@ -660,6 +931,9 @@ func (h *GroupHandler) GetGroupAPIKeys(c *gin.Context) {
 // GetGroupRateMultipliers handles getting rate multipliers for users in a group
 // GET /api/v1/admin/groups/:id/rate-multipliers
 func (h *GroupHandler) GetGroupRateMultipliers(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid group ID")
@@ -681,6 +955,9 @@ func (h *GroupHandler) GetGroupRateMultipliers(c *gin.Context) {
 // ClearGroupRateMultipliers handles clearing all rate multipliers for a group
 // DELETE /api/v1/admin/groups/:id/rate-multipliers
 func (h *GroupHandler) ClearGroupRateMultipliers(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid group ID")
@@ -703,6 +980,9 @@ type BatchSetGroupRateMultipliersRequest struct {
 // BatchSetGroupRateMultipliers handles batch setting rate multipliers for a group
 // PUT /api/v1/admin/groups/:id/rate-multipliers
 func (h *GroupHandler) BatchSetGroupRateMultipliers(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid group ID")
@@ -731,6 +1011,9 @@ type BatchSetGroupRPMOverridesRequest struct {
 // BatchSetGroupRPMOverrides handles batch setting rpm_override for users in a group
 // PUT /api/v1/admin/groups/:id/rpm-overrides
 func (h *GroupHandler) BatchSetGroupRPMOverrides(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid group ID")
@@ -754,6 +1037,9 @@ func (h *GroupHandler) BatchSetGroupRPMOverrides(c *gin.Context) {
 // ClearGroupRPMOverrides handles clearing all rpm_override for a group
 // DELETE /api/v1/admin/groups/:id/rpm-overrides
 func (h *GroupHandler) ClearGroupRPMOverrides(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid group ID")
@@ -779,6 +1065,9 @@ type UpdateSortOrderRequest struct {
 // UpdateSortOrder handles updating group sort orders
 // PUT /api/v1/admin/groups/sort-order
 func (h *GroupHandler) UpdateSortOrder(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	var req UpdateSortOrderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -805,6 +1094,9 @@ func (h *GroupHandler) UpdateSortOrder(c *gin.Context) {
 // GET /api/v1/admin/groups/:id/models-list-candidates?platform=...
 // id=0 returns platform defaults only, which is used before a group exists.
 func (h *GroupHandler) GetModelsListCandidates(c *gin.Context) {
+	if h.rejectSimpleModeAdvancedOperation(c) {
+		return
+	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || groupID < 0 {
 		response.BadRequest(c, "Invalid group ID")

@@ -29,9 +29,10 @@ export function useModelSquare() {
     groupsError.value = null
     try {
       const result = await modelSquareAPI.listGroups(groupsController.signal)
-      groups.value = result.groups
-      catalogUpdatedAt.value = result.catalog_updated_at
-      return result
+      const nextGroups = Array.isArray(result?.groups) ? result.groups : []
+      groups.value = nextGroups
+      catalogUpdatedAt.value = result?.catalog_updated_at ?? null
+      return { ...result, groups: nextGroups }
     } catch (error) {
       if (!axios.isCancel(error)) groupsError.value = error
       throw error
@@ -70,10 +71,11 @@ export function useModelSquare() {
         signal: controller.signal,
       })
       if (controller.signal.aborted) return
-      items.value = append ? [...items.value, ...result.items] : result.items
-      nextCursor.value = result.next_cursor
-      catalogUpdatedAt.value = result.catalog_updated_at
-      return result
+      const nextItems = Array.isArray(result?.items) ? result.items : []
+      items.value = append ? [...items.value, ...nextItems] : nextItems
+      nextCursor.value = result?.next_cursor ?? null
+      catalogUpdatedAt.value = result?.catalog_updated_at ?? null
+      return { ...result, items: nextItems }
     } catch (error) {
       if (axios.isCancel(error)) return
       if (extractApiErrorCode(error) === 'CATALOG_CHANGED') throw error

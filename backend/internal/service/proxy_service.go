@@ -18,6 +18,9 @@ type ProxyRepository interface {
 	GetByID(ctx context.Context, id int64) (*Proxy, error)
 	ListByIDs(ctx context.Context, ids []int64) ([]Proxy, error)
 	Update(ctx context.Context, proxy *Proxy) error
+	// UpdateExpiryConfig writes expires_at, fallback_mode, backup_proxy_id and
+	// expiry_warn_days. Update deliberately never writes these columns.
+	UpdateExpiryConfig(ctx context.Context, id int64, cfg ProxyExpiryConfig) error
 	Delete(ctx context.Context, id int64) error
 
 	List(ctx context.Context, params pagination.PaginationParams) ([]Proxy, *pagination.PaginationResult, error)

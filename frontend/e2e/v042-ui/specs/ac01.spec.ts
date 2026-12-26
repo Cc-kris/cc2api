@@ -13,8 +13,9 @@ import {
 } from '../helpers/api'
 import { scenario } from '../helpers/mock'
 import { scalar } from '../helpers/db'
+import { MOCK_ORIGIN } from '../helpers/stack'
 
-const MOCK_UPSTREAM = 'http://127.0.0.1:18921'
+const MOCK_UPSTREAM = MOCK_ORIGIN
 
 function localeFor(testInfo: TestInfo): 'zh-CN' | 'en-US' {
   return testInfo.project.name === 'mobile-en' ? 'en-US' : 'zh-CN'

@@ -41,16 +41,16 @@ function hasSyncButton(props: Record<string, unknown>): boolean {
 }
 
 describe('ModelWhitelistSelector upstream sync availability', () => {
-  it('shows sync for registered platforms (including ollama)', () => {
+  it('shows sync for Grok and hides it for Ollama', () => {
     expect(hasSyncButton({ accountId: 1, platform: 'grok' })).toBe(true)
-    expect(hasSyncButton({ accountId: 1, platform: 'ollama' })).toBe(true)
+    expect(hasSyncButton({ accountId: 1, platform: 'ollama' })).toBe(false)
   })
 
   it('hides sync for unregistered platforms', () => {
     expect(hasSyncButton({ accountId: 1, platform: 'unknown-provider' })).toBe(false)
   })
 
-  it('shows sync when any listed platform is registered', () => {
+  it('shows sync when any listed platform supports it', () => {
     expect(hasSyncButton({ accountId: 1, platforms: ['unknown-provider', 'anthropic'] })).toBe(true)
   })
 
@@ -58,21 +58,19 @@ describe('ModelWhitelistSelector upstream sync availability', () => {
     expect(hasSyncButton({ platform: 'openai' })).toBe(false)
   })
 
-  it('enables the sync action on the mounted selector when its platform is registered', async () => {
+  it('enables the sync action on the mounted selector when a supported platform becomes available', async () => {
     const sync = vi.mocked(accountsAPI.syncUpstreamModels)
     sync.mockResolvedValueOnce({ models: [' fixture-model ', 'existing-draft', 'fixture-model', ' '] })
+    setPlatformCatalog({ platforms: BUILTIN_PLATFORM_CATALOG.platforms.filter(platform => platform.id !== 'openai') })
     const wrapper = mount(ModelWhitelistSelector, {
-      props: { accountId: 47, platform: 'testprov', modelValue: ['existing-draft'] },
+      props: { accountId: 47, platform: 'openai', modelValue: ['existing-draft'] },
       global: { stubs: { ModelIcon: true } },
     })
     const findSync = () => wrapper.findAll('button').find(b => b.text() === 'admin.accounts.syncUpstreamModels')
     try {
       expect(findSync()).toBeUndefined()
       expect(sync).not.toHaveBeenCalled()
-      setPlatformCatalog({
-        ...BUILTIN_PLATFORM_CATALOG,
-        platforms: [...BUILTIN_PLATFORM_CATALOG.platforms, { id: 'testprov', display_name: 'Test Provider' }],
-      })
+      resetPlatformCatalog()
       await wrapper.vm.$nextTick()
       await findSync()!.trigger('click')
       await flushPromises()

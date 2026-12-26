@@ -6,7 +6,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -113,6 +112,17 @@ func (s *scopedRouteReferrals) SendInvite(context.Context, service.OpenAIReferra
 	return nil
 }
 
+// Keep the scoped-key authorization matrix runnable with all sockets denied.
+type scopedStatisticsTransport http.HandlerFunc
+
+func (tr scopedStatisticsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	tr(w, r)
+	resp := w.Result()
+	resp.Request = r
+	return resp, nil
+}
+
 func TestScopedAdminRegisteredStatisticsAndOpenAIRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cases := []struct {
@@ -155,7 +165,7 @@ func TestScopedAdminRegisteredStatisticsAndOpenAIRoutes(t *testing.T) {
 				logs := &scopedRouteStatisticsLogs{}
 				referrals := &scopedRouteReferrals{}
 				var calls atomic.Int64
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				transport := scopedStatisticsTransport(func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					if strings.HasSuffix(r.URL.Path, "/consume") {
@@ -165,17 +175,11 @@ func TestScopedAdminRegisteredStatisticsAndOpenAIRoutes(t *testing.T) {
 					} else {
 						_, _ = w.Write([]byte(`{"email":"PRIVATE_EMAIL","account_id":"PRIVATE_ACCOUNT","rate_limit":{"allowed":true,"primary_window":{"used_percent":25}},"rate_limit_reset_credits":{"available_count":0},"credits":{"has_credits":true,"balance":"50"}}`))
 					}
-				}))
-				defer srv.Close()
-				target, _ := url.Parse(srv.URL)
+				})
 				factory := func(string) (*req.Client, error) {
-					return req.C().WrapRoundTripFunc(func(rt req.RoundTripper) req.RoundTripFunc {
-						return func(r *req.Request) (*req.Response, error) {
-							r.URL.Scheme = target.Scheme
-							r.URL.Host = target.Host
-							return rt.RoundTrip(r)
-						}
-					}), nil
+					client := req.C()
+					client.GetClient().Transport = transport
+					return client, nil
 				}
 				quota := service.NewOpenAIQuotaService(repo, nil, service.NewOpenAITokenProvider(repo, nil, nil), factory, referrals)
 				usage := service.NewAccountUsageService(repo, logs, nil, nil, nil, nil, nil, service.NewUsageCache(), nil, nil)

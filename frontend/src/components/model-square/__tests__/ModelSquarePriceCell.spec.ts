@@ -9,6 +9,7 @@ vi.mock('vue-i18n', () => ({
       'modelSquare.originalPrice': '原价',
       'modelSquare.multiplierPrice': '倍率价',
       'modelSquare.units.per_1m_tokens': '1M Token',
+      'modelSquare.units.per_second': '秒',
     }[key] ?? key),
   }),
 }))
@@ -47,5 +48,26 @@ describe('ModelSquarePriceCell', () => {
 
     expect(wrapper.text()).toContain('免费')
     expect(wrapper.text()).not.toContain('—')
+  })
+
+  it('renders per_second video prices including free 0-multiplier rates with original price', () => {
+    const freeVideo = mount(ModelSquarePriceCell, {
+      props: {
+        price: { original: '0.04000000', multiplier_price: '0.00000000', unit: 'per_second' },
+      },
+    })
+
+    expect(freeVideo.text()).toContain('免费 / 秒')
+    expect(freeVideo.text()).toContain('原价 $0.04 / 秒')
+    expect(freeVideo.text()).not.toContain('—')
+
+    const paidVideo = mount(ModelSquarePriceCell, {
+      props: {
+        price: { original: '0.04000000', multiplier_price: '0.02000000', unit: 'per_second' },
+      },
+    })
+
+    expect(paidVideo.text()).toContain('$0.02 / 秒')
+    expect(paidVideo.text()).toContain('原价 $0.04 / 秒')
   })
 })

@@ -68,7 +68,7 @@ func (s *AccountTestService) openAIAccountModelsRawCatalog(ctx context.Context, 
 // /v1/models endpoint through the shared account-test transport.
 func (s *AccountTestService) fetchOpenAIAccountModelsRaw(ctx context.Context, account *Account) ([]byte, error) {
 	if account.IsOpenAIOAuth() {
-		manifest, err := s.openaiGatewayService.FetchCodexModelsManifest(ctx, account, "", "")
+		manifest, err := s.openaiGatewayService.fetchCodexModelsManifest(ctx, account, "", "", s.openAIModelsOAuthClient)
 		if err != nil {
 			return nil, err
 		}

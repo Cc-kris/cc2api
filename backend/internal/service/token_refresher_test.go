@@ -212,6 +212,12 @@ func TestClaudeTokenRefresher_CanRefresh(t *testing.T) {
 			accType:  AccountTypeOAuth,
 			want:     false,
 		},
+		{
+			name:     "anthropic setup token without refresh token - cannot refresh",
+			platform: PlatformAnthropic,
+			accType:  AccountTypeSetupToken,
+			want:     false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -225,6 +231,13 @@ func TestClaudeTokenRefresher_CanRefresh(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+
+	setupToken := &Account{
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeSetupToken,
+		Credentials: map[string]any{"refresh_token": "refresh-token"},
+	}
+	require.True(t, refresher.CanRefresh(setupToken))
 }
 
 func TestOpenAITokenRefresher_CanRefresh(t *testing.T) {

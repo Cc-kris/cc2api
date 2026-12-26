@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import zh from '@/i18n/locales/zh'
 import en from '@/i18n/locales/en'
+import { grokCodexToml } from '@/utils/grokClientConfig'
 
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({
@@ -25,6 +26,15 @@ import UseKeyModal from '../UseKeyModal.vue'
 
 describe('UseKeyModal', () => {
   const key = 'sk-grok-fixture'
+  function readBlob(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result))
+      reader.onerror = () => reject(reader.error)
+      reader.readAsText(blob)
+    })
+  }
+
   function mountGrok() {
     copyToClipboard.mockReset().mockResolvedValue(true)
     return mount(UseKeyModal, {
@@ -38,10 +48,11 @@ describe('UseKeyModal', () => {
     })
   }
 
-  it('defaults to Grok CLI with two client tabs and a complete key-free configuration preview', async () => {
+  it('defaults to Grok CLI with supported clients and a complete key-free configuration preview', async () => {
     const wrapper = mountGrok()
     expect(wrapper.findAll('nav[aria-label="Client"] button').map(button => button.text())).toEqual([
-      'keys.useKeyModal.cliTabs.grokCli', 'keys.useKeyModal.cliTabs.opencode'
+      'keys.useKeyModal.cliTabs.grokCli', 'keys.useKeyModal.cliTabs.claudeCode',
+      'keys.useKeyModal.cliTabs.codexCli', 'keys.useKeyModal.cliTabs.opencode'
     ])
     const blocks = wrapper.findAll('pre code').map(code => code.text())
     const build = blocks.find(content => content.includes('[model."grok-4.5"]'))!
@@ -68,26 +79,37 @@ describe('UseKeyModal', () => {
     wrapper.unmount()
   })
 
-  it('offers a Codex Responses example without adding a third client tab or embedding the key', () => {
+  it('preserves existing tutorial Codex output unless websocket v2 is explicitly requested', () => {
+    const tutorial = grokCodexToml('https://example.com/v1')
+    expect(tutorial).toContain('supports_websockets = false')
+    expect(tutorial).not.toContain('[features]')
+    expect(grokCodexToml('https://example.com/v1', true)).toBe(
+      tutorial.replace('supports_websockets = false', 'supports_websockets = true') + '\n\n[features]\nresponses_websockets_v2 = true'
+    )
+  })
+
+  it('offers a Grok custom Codex Responses provider with websocket v2 and no preview key', async () => {
     const wrapper = mountGrok()
-    const disclosure = wrapper.get('details')
-    expect(disclosure.get('summary').text()).toBe('keys.useKeyModal.grok.codexExample')
-    expect(disclosure.text()).toContain('~/.codex/config.toml')
-    const config = disclosure.findAll('pre code').find(code => code.text().includes('[model_providers.sub2api_grok]'))!.text()
+    await wrapper.findAll('nav[aria-label="Client"] button')[2].trigger('click')
+    expect(wrapper.text()).toContain('~/.codex/config.toml')
+    const config = wrapper.findAll('pre code').find(code => code.text().includes('[model_providers.sub2api_grok]'))!.text()
     for (const value of [
       'model_context_window = 500000', 'base_url = "https://example.com/v1"',
       'env_key = "SUB2API_API_KEY"', '# experimental_bearer_token =',
-      'wire_api = "responses"', 'requires_openai_auth = false', 'supports_websockets = false'
+      'wire_api = "responses"', 'requires_openai_auth = false', 'supports_websockets = true',
+      '[features]\nresponses_websockets_v2 = true'
     ]) expect(config).toContain(value)
-    expect(disclosure.html()).not.toContain(key)
-    expect(disclosure.text()).not.toContain('auth.json')
+    expect(wrapper.find('[data-testid="codex-model-catalog"]').exists()).toBe(false)
+    expect(wrapper.html()).not.toContain(key)
+    expect(wrapper.text()).not.toContain('auth.json')
+    expect(config).not.toContain('cc-ai.xyz')
     wrapper.unmount()
   })
 
   it('renders the OpenCode adapter and four model limits, then reports copy failure and retry success', async () => {
     const wrapper = mountGrok()
-    await wrapper.findAll('nav[aria-label="Client"] button')[1].trigger('click')
-    expect(wrapper.find('details').exists()).toBe(false)
+    await wrapper.findAll('nav[aria-label="Client"] button')[3].trigger('click')
+    expect(wrapper.find('details > summary').text()).toBe('opencode.json')
     const json = JSON.parse(wrapper.get('pre code').text())
     const provider = json.provider.grok
     expect(json.model).toBe('grok/grok-4.5')
@@ -109,6 +131,102 @@ describe('UseKeyModal', () => {
     expect(JSON.parse(copied).provider.grok.options.apiKey).toBe(key)
     expect(wrapper.get('[role="status"]').text()).toBe('keys.useKeyModal.copied')
     expect(wrapper.html()).not.toContain(key)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['macOS / Linux', 'export ANTHROPIC_AUTH_TOKEN=', 'setup.sh'],
+    ['Windows CMD', 'set "ANTHROPIC_AUTH_TOKEN=', 'setup.cmd'],
+    ['PowerShell', '$env:ANTHROPIC_AUTH_TOKEN=', 'setup.ps1']
+  ])('copies and downloads Grok Claude Code for the selected shell: %s (AC225)', async (shell, prefix, filename) => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mountGrok()
+    await wrapper.findAll('nav[aria-label="Client"] button')[1].trigger('click')
+    await wrapper.findAll('nav[aria-label="Tabs"] button').find(button => button.text() === shell)!.trigger('click')
+    const preview = wrapper.findAll('pre code')[0].text()
+    expect(preview).toContain(prefix)
+    expect(preview).toContain('YOUR_SUB2API_API_KEY')
+    expect(preview).not.toContain(key)
+    const settings = JSON.parse(wrapper.findAll('pre code')[1].text())
+    expect(settings.$schema).toBe('https://json.schemastore.org/claude-code-settings.json')
+    expect(settings.env.ANTHROPIC_BASE_URL).toBe('https://example.com')
+    expect(settings.env.ANTHROPIC_AUTH_TOKEN).toBe('YOUR_SUB2API_API_KEY')
+    for (const alias of ['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+      'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_FABLE_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL']) {
+      expect(settings.env[alias]).toBe('grok-4.5')
+      expect(preview).toContain(alias)
+    }
+    const actions = (label: string) => wrapper.findAll('button').filter(button => button.text() === `keys.useKeyModal.${label}`)
+    await actions('copy')[0].trigger('click')
+    const copied = copyToClipboard.mock.lastCall![0]
+    expect(copied).toBe(preview.replace('YOUR_SUB2API_API_KEY', key))
+    await actions('download')[0].trigger('click')
+    expect(saveAsMock).toHaveBeenLastCalledWith(expect.any(Blob), filename)
+    expect(await readBlob(saveAsMock.mock.lastCall![0])).toBe(copied)
+    await actions('copy')[1].trigger('click')
+    expect(JSON.parse(copyToClipboard.mock.lastCall![0]).env.ANTHROPIC_AUTH_TOKEN).toBe(key)
+    await actions('download')[1].trigger('click')
+    expect(saveAsMock).toHaveBeenLastCalledWith(expect.any(Blob), 'settings.json')
+    expect(await readBlob(saveAsMock.mock.lastCall![0])).toBe(copyToClipboard.mock.lastCall![0])
+    expect(wrapper.html()).not.toContain(key)
+    expect(fetchMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['openai', 'grok', 'gemini', 'anthropic', 'antigravity', 'composite'])(
+    'shows only Claude Code for a restricted %s group and responds to capability changes (AC122)', async platform => {
+      const wrapper = mountGrok()
+      await wrapper.setProps({ platform, claudeCodeOnly: true })
+      expect(wrapper.findAll('nav[aria-label="Client"] button').map(button => button.text()))
+        .toEqual(['keys.useKeyModal.cliTabs.claudeCode'])
+      expect(wrapper.findAll('pre code').map(code => code.text()).join('\n')).toContain('ANTHROPIC_AUTH_TOKEN')
+      expect(wrapper.findAll('pre code').map(code => code.text()).join('\n')).not.toContain('experimental_bearer_token')
+      await wrapper.setProps({ claudeCodeOnly: false })
+      expect(wrapper.findAll('nav[aria-label="Client"] button').length).toBeGreaterThan(1)
+      wrapper.unmount()
+    }
+  )
+
+  it('resets an OpenAI Claude selection when Messages dispatch is disabled', async () => {
+    const wrapper = mountOpenAI()
+    await wrapper.setProps({ allowMessagesDispatch: true })
+    await wrapper.findAll('nav[aria-label="Client"] button').find(button => button.text().endsWith('claudeCode'))!.trigger('click')
+    await wrapper.setProps({ allowMessagesDispatch: false })
+    expect(wrapper.findAll('nav[aria-label="Client"] button').some(button => button.text().endsWith('claudeCode'))).toBe(false)
+    expect(wrapper.findAll('pre code')[0].text()).toContain('[model_providers.ccai]')
+    expect(wrapper.findAll('pre code')[0].text()).not.toContain('responses_websockets_v2')
+    wrapper.unmount()
+  })
+
+  it('downloads the same Grok Codex configuration that is copied, without network calls', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mountGrok()
+    await wrapper.findAll('nav[aria-label="Client"] button')[2].trigger('click')
+    await wrapper.findAll('nav[aria-label="Tabs"] button')[1].trigger('click')
+    expect(wrapper.findAll('pre code')[0].text()).toContain('$env:SUB2API_API_KEY=')
+    const copies = wrapper.findAll('button').filter(button => button.text() === 'keys.useKeyModal.copy')
+    const downloads = wrapper.findAll('button').filter(button => button.text() === 'keys.useKeyModal.download')
+    for (const index of [0, 1]) {
+      await copies[index].trigger('click')
+      await downloads[index].trigger('click')
+      expect(await readBlob(saveAsMock.mock.lastCall![0])).toBe(copyToClipboard.mock.lastCall![0])
+    }
+    expect(saveAsMock).toHaveBeenLastCalledWith(expect.any(Blob), 'config.toml')
+    expect(fetchMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps tab rows scrollable and full filenames available through an operable disclosure', () => {
+    const wrapper = mountGrok()
+    for (const row of wrapper.findAll('nav')) {
+      expect(row.classes()).toContain('overflow-x-auto')
+      for (const button of row.findAll('button')) expect(button.classes()).toContain('shrink-0')
+    }
+    const path = wrapper.findAll('details').find(details => details.text().includes('~/.grok/config.toml'))!
+    expect(path.get('summary').classes()).toContain('truncate')
+    expect(path.get('p').text()).toBe('~/.grok/config.toml')
     wrapper.unmount()
   })
 
@@ -364,9 +482,9 @@ describe('UseKeyModal', () => {
     expect(guidance).not.toContain('ANTHROPIC_AUTH_TOKEN')
   })
 
-  function mountOpenAI(apiKey = 'sk-openai-test', baseUrl = 'https://cc-ai.xyz/v1') {
+  function mountOpenAI(apiKey = 'sk-openai-test', baseUrl = 'https://cc-ai.xyz/v1', platform: 'openai' | 'composite' = 'openai') {
     return mount(UseKeyModal, {
-      props: { show: true, apiKey, baseUrl, platform: 'openai' },
+      props: { show: true, apiKey, baseUrl, platform },
       global: {
         stubs: {
           BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
@@ -385,6 +503,101 @@ describe('UseKeyModal', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     saveAsMock.mockClear()
+  })
+
+  const mountComposite = () => mountOpenAI('sk-composite-test', 'https://gateway.example/v1/', 'composite')
+  const catalogSelector = '[data-testid="codex-model-catalog"]'
+  const fetchSelector = '[data-testid="codex-model-catalog-fetch"]'
+
+  it('downloads exactly the authenticated composite catalog and a matching Codex configuration (AC09)', async () => {
+    const models = [
+      { slug: 'deepseek-v4', display_name: 'DeepSeek', context_window: 128000 },
+      { slug: 'gpt-5.5' },
+      { slug: 'grok-4.5' },
+      { slug: 'my-public-alias' }
+    ]
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ models }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mountComposite()
+    expect(wrapper.get('nav[aria-label="Client"] [aria-pressed="true"]').text()).toBe('keys.useKeyModal.cliTabs.codexCli')
+    expect(wrapper.find('pre').exists()).toBe(false)
+    expect(fetchMock).not.toHaveBeenCalled()
+    await wrapper.get(fetchSelector).trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledWith('https://gateway.example/v1/models?client_version=0.147.0',
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer sk-composite-test' }) }))
+    const catalog = wrapper.get(catalogSelector)
+    expect(catalog.findAll('li').map(item => item.text())).toEqual(models.map(model => model.slug))
+    expect(wrapper.html()).not.toContain('sk-composite-test')
+    await catalog.get('button').trigger('click')
+    expect(saveAsMock).toHaveBeenLastCalledWith(expect.any(Blob), 'codex-models.json')
+    expect(JSON.parse(await readBlob(saveAsMock.mock.lastCall![0]))).toEqual({ models })
+
+    const action = (label: string) => wrapper.findAll('button').find(button => button.text() === `keys.useKeyModal.${label}`)!
+    await action('download').trigger('click')
+    expect(saveAsMock).toHaveBeenLastCalledWith(expect.any(Blob), 'config.toml')
+    const config = await readBlob(saveAsMock.mock.lastCall![0])
+    expect(config).toContain('model = "deepseek-v4"\nreview_model = "deepseek-v4"')
+    expect(config).toContain('model_catalog_json = "~/.codex/codex-models.json"')
+    expect(config).toContain('base_url = "https://gateway.example/v1"')
+    expect(config).toContain('experimental_bearer_token = "sk-composite-test"')
+    expect(config).toContain('wire_api = "responses"')
+    expect(config).not.toContain('gpt-6.1-sol')
+    await action('copy').trigger('click')
+    expect(copyToClipboard).toHaveBeenLastCalledWith(config, 'keys.copied')
+
+    await action('cliTabs.codexCliWs').trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === 'Windows')!.trigger('click')
+    await action('download').trigger('click')
+    const wsConfig = await readBlob(saveAsMock.mock.lastCall![0])
+    expect(wsConfig).toContain('model_catalog_json = "%userprofile%\\\\.codex\\\\codex-models.json"')
+    expect(wsConfig).toContain('supports_websockets = true\n\n[features]\nresponses_websockets_v2 = true')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['missing models', { data: [] }],
+    ['empty model list', { models: [] }],
+    ['missing slug', { models: [{ slug: 'valid' }, { display_name: 'missing' }] }],
+    ['blank slug', { models: [{ slug: '  ' }] }],
+    ['request failure', null]
+  ])('withholds both composite downloads on %s and retries without a fallback model', async (_, payload) => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: payload !== null, status: 503, json: async () => payload })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ models: [{ slug: 'grok-only' }] }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mountComposite()
+    await wrapper.get(fetchSelector).trigger('click')
+    await flushPromises()
+    expect(wrapper.get(catalogSelector).text()).toContain('keys.useKeyModal.codexModelCatalog.errorDescription')
+    expect(wrapper.get(fetchSelector).text()).toContain('keys.useKeyModal.codexModelCatalog.retry')
+    expect(wrapper.text()).not.toContain('download')
+    expect(wrapper.find('pre').exists()).toBe(false)
+    await wrapper.get(fetchSelector).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('pre code').text()).toContain('model = "grok-only"')
+    await wrapper.setProps({ apiKey: 'sk-other-group' })
+    expect(wrapper.text()).not.toContain('grok-only')
+    expect(wrapper.find('pre').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('ignores a late composite response after changing groups and preserves the OpenAI default', async () => {
+    let finish!: (response: unknown) => void
+    const fetchMock = vi.fn(() => new Promise(resolve => { finish = resolve }))
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mountComposite()
+    await wrapper.get(fetchSelector).trigger('click')
+    expect(wrapper.get(fetchSelector).attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ platform: 'openai', apiKey: 'sk-other' })
+    finish({ ok: true, json: async () => ({ models: [{ slug: 'stale-alias' }] }) })
+    await flushPromises()
+    expect(catalogConfig(wrapper)).toContain('model = "gpt-6.1-sol"')
+    expect(wrapper.text()).not.toContain('stale-alias')
+    expect(wrapper.get(fetchSelector).text()).toContain('keys.useKeyModal.codexModelCatalog.fetch')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
   })
 
   // Scenario: API Key users fetch the group Codex manifest and reference it from config.toml.

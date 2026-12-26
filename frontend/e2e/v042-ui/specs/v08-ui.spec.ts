@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test'
 import { ADMIN_EMAIL, ADMIN_PASSWORD, adminLogin, api } from '../helpers/api'
 import { sql } from '../helpers/db'
 import { BASE, login, navigate, screenshot } from '../helpers/ui'
+import { PG_CONTAINER } from '../helpers/stack'
 
 /**
  * V08（v0.4.7）后台安全加固的本机页面级验收：在隔离栈（127.0.0.1:8280，真实迁移 300–311）
@@ -90,7 +91,7 @@ test('V08-UI-04 安全审计页：渲染并列出真实的后台请求', async (
   const token = await adminLogin()
   // 移动端验收前先清空审计表，确保用例断言的是本次请求打开页面后产生的记录，
   // 而不是桌面与移动两个项目之间残留的数据。
-  execFileSync('docker', ['exec', 'v042-e2e-pg', 'psql', '-U', 'postgres', '-d', 'sub2api', '-c',
+  execFileSync('docker', ['exec', PG_CONTAINER, 'psql', '-U', 'postgres', '-d', 'sub2api', '-c',
     'DELETE FROM audit_logs'], { stdio: 'ignore' })
   await api('GET', '/admin/settings/admin-api-key', undefined, token)
   // 审计写入是异步批量落库（1s 刷新间隔），这里轮询等待而不是立即断言。
@@ -123,7 +124,7 @@ test('V08-UI-05 普通读取页面不需要 step-up，敏感写操作才二次�
 
 test('V08-UI-06 注册页：被加入黑名单的邮箱在页面上被拒绝', async ({ page }, testInfo) => {
   // 隔离库默认关闭注册（安全默认），本用例验证黑名单提示需要打开注册入口。
-  execFileSync('docker', ['exec', 'v042-e2e-pg', 'psql', '-U', 'postgres', '-d', 'sub2api', '-c',
+  execFileSync('docker', ['exec', PG_CONTAINER, 'psql', '-U', 'postgres', '-d', 'sub2api', '-c',
     "INSERT INTO settings (key, value, updated_at) VALUES ('registration_enabled', 'true', now()) ON CONFLICT (key) DO UPDATE SET value = 'true', updated_at = now()"], { stdio: 'ignore' })
   // 走 UI 添加黑名单，确保 T20 编辑器写入的内容同时被 T19 后端生效。
   await openSettingsTab(page, 'security')
@@ -143,6 +144,9 @@ test('V08-UI-06 注册页：被加入黑名单的邮箱在页面上被拒绝', a
     localStorage.removeItem('auth_user')
     localStorage.setItem('sub2api_locale', 'zh')
   })
+  // AC15 enables the invitation gate; the blacklist check must not depend on it.
+  execFileSync('docker', ['exec', PG_CONTAINER, 'psql', '-U', 'postgres', '-d', 'sub2api', '-c',
+    "UPDATE settings SET value='false', updated_at=now() WHERE key='invitation_code_enabled'"], { stdio: 'ignore' })
   await page.goto(BASE + '/register', { waitUntil: 'domcontentloaded' })
   await page.locator('#email').fill(address)
   await page.getByRole('textbox', { name: '密码', exact: true }).fill('E2e-Passw0rd!')

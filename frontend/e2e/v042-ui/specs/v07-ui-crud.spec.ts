@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import { ADMIN_EMAIL, ADMIN_PASSWORD, login, navigate, screenshot } from '../helpers/ui'
 import { sql } from '../helpers/db'
 import { seed, MOCK_UPSTREAM } from '../helpers/seed'
-import { chooseFromListboxContaining } from '../helpers/v07-ui'
+import { chooseFromListboxContaining, rowByText } from '../helpers/v07-ui'
 
 const ZH = 'zh-CN' as const
 
@@ -51,7 +51,7 @@ test('V07-UI-23 账号页面：通过创建弹窗新增 OpenAI API Key 账号并
   const search = page.getByPlaceholder(/Search accounts|搜索账号/i)
   await search.fill(name)
   await search.press('Enter')
-  await expect(page.locator('tr').filter({ hasText: name }).first()).toBeVisible()
+  await expect(rowByText(page, name).first()).toBeVisible()
   await screenshot(page, testInfo, 'v07-ui-23-account-create-row')
 })
 
@@ -109,7 +109,7 @@ test('V07-UI-24 分组页面：通过创建弹窗新建 OpenAI 分组并保存�
   await page.reload()
   await expect(page.locator('main')).toBeVisible()
   await page.getByRole('textbox', { name: /搜索分组|Search groups/i }).fill(name)
-  await expect(page.locator('tr').filter({ hasText: name }).first()).toBeVisible()
+  await expect(rowByText(page, name).first()).toBeVisible()
   await screenshot(page, testInfo, 'v07-ui-24-group-create-row')
 })
 
@@ -145,7 +145,7 @@ test('V07-UI-25 密钥页面：用户通过弹窗创建自定义密钥并绑定�
 
   await page.reload()
   await expect(page.locator('main')).toBeVisible()
-  await expect(page.locator('tr').filter({ hasText: keyName }).first()).toBeVisible()
+  await expect(rowByText(page, keyName).first()).toBeVisible()
   await screenshot(page, testInfo, 'v07-ui-25-key-created-row')
 })
 
@@ -178,7 +178,7 @@ test('V07-UI-26 用户页面：管理员创建用户后新账号可直接登录'
 
   await page.reload()
   await expect(page.locator('main')).toBeVisible()
-  await expect(page.locator('tr').filter({ hasText: email }).first()).toBeVisible()
+  await expect(rowByText(page, email).first()).toBeVisible()
 
   // The created credentials work against the real login page in a separate session.
   const context = await browser.newContext()

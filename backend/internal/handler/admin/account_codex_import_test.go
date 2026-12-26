@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 func TestParseCodexSessionImportEntriesSupportsRawTokenJSONAndArray(t *testing.T) {
@@ -315,6 +317,63 @@ func TestCodexIdentityKeysPreferStrongIdentifiers(t *testing.T) {
 	}
 	if !hasEmail {
 		t.Fatalf("weak identity should include email fallback: %v", keys)
+	}
+}
+
+func TestCodexAccountIndexReplacesOldKeysAndPreservesSharedOrder(t *testing.T) {
+	first := service.Account{ID: 1, Credentials: map[string]any{
+		"chatgpt_account_id": "team-shared", "chatgpt_user_id": "user-one",
+		"access_token": "access-one-old", "agent_runtime_id": "runtime-one-old",
+	}}
+	second := service.Account{ID: 2, Credentials: map[string]any{
+		"chatgpt_account_id": "team-shared", "chatgpt_user_id": "user-two",
+		"access_token": "access-two", "agent_runtime_id": "runtime-two",
+	}}
+	index := buildCodexAccountIndex([]service.Account{first, second})
+
+	first.Credentials["chatgpt_account_id"] = "team-new"
+	first.Credentials["chatgpt_user_id"] = "user-one-new"
+	first.Credentials["access_token"] = "access-one-new"
+	first.Credentials["agent_runtime_id"] = "runtime-one-new"
+	index.Add(first)
+	index.Add(first) // re-adding must not duplicate any owner
+
+	for _, oldKey := range []string{
+		"user:user-one",
+		"access:" + codexTokenFingerprint("access-one-old"),
+		"agent:runtime-one-old",
+	} {
+		if got := index.Find([]string{oldKey}); got != nil {
+			t.Fatalf("stale key %q matched account %d", oldKey, got.ID)
+		}
+	}
+	for _, newKey := range []string{
+		"account:team-new", "user:user-one-new",
+		"access:" + codexTokenFingerprint("access-one-new"), "agent:runtime-one-new",
+	} {
+		got := index.Find([]string{newKey})
+		if got == nil || got.ID != first.ID {
+			t.Fatalf("new key did not resolve to account %d", first.ID)
+		}
+	}
+
+	// Removing first's old shared account key leaves second in its original slot.
+	got := index.Find([]string{"account:team-shared"})
+	if got == nil || got.ID != second.ID {
+		t.Fatal("shared key should retain second account")
+	}
+	if got := index.accountsByKey["account:team-new"]; len(got) != 1 || got[0].ID != first.ID {
+		t.Fatal("same account was duplicated on re-add")
+	}
+}
+
+func TestCodexAccountIndexFindSkipsSharedTeamMemberConflict(t *testing.T) {
+	first := service.Account{ID: 11, Credentials: map[string]any{"chatgpt_account_id": "team", "chatgpt_user_id": "member-one"}}
+	second := service.Account{ID: 12, Credentials: map[string]any{"chatgpt_account_id": "team", "chatgpt_user_id": "member-two"}}
+	index := buildCodexAccountIndex([]service.Account{first, second})
+	got := index.Find([]string{"account:team", "user:member-two"})
+	if got == nil || got.ID != second.ID {
+		t.Fatal("shared account key selected wrong team member")
 	}
 }
 

@@ -1,7 +1,7 @@
 <template>
   <button
     type="button"
-    class="group text-left p-5 rounded-2xl min-h-[280px] w-full bg-white/70 backdrop-blur-xl border border-gray-200/80 shadow-card dark:bg-dark-800/60 dark:border-dark-700/70 hover:-translate-y-1 hover:shadow-card-hover dark:hover:border-primary-500/30 hover:border-gray-300 transition-all duration-300 ease-out flex flex-col"
+    class="group text-left p-5 rounded-2xl min-h-[280px] w-full min-w-0 bg-white/70 backdrop-blur-xl border border-gray-200/80 shadow-card dark:bg-dark-800/60 dark:border-dark-700/70 hover:-translate-y-1 hover:shadow-card-hover dark:hover:border-primary-500/30 hover:border-gray-300 transition-all duration-300 ease-out flex flex-col"
     @click="emit('click')"
   >
     <!-- Header: icon + name/model + status chip -->
@@ -24,7 +24,7 @@
             {{ providerLabel(item.provider) }}
           </span>
           <span class="font-mono text-xs truncate text-gray-500 dark:text-gray-400">
-            {{ item.primary_model }}
+            {{ modelLabel(item.primary_model) }}
           </span>
           <span
             v-if="item.group_name"
@@ -60,15 +60,44 @@
     <!-- Availability row -->
     <MonitorAvailabilityRow
       :window-label="availabilityLabel"
-      :value="availabilityValue"
+      :value="effectiveAvailability.value"
+      :unknown="effectiveAvailability.unknown"
+      :sample-hint="effectiveAvailability.sampleHint"
       :samples-label="extraModelsCountLabel"
     />
 
+    <div
+      v-if="extraModelWindows.length > 0"
+      class="mt-2 space-y-1 border-t border-gray-100 pt-2 dark:border-dark-700/60"
+      data-testid="card-extra-models-health"
+    >
+      <div
+        v-for="extra in extraModelWindows"
+        :key="extra.model"
+        class="flex items-center justify-between gap-2 text-[11px]"
+      >
+        <span class="truncate font-mono text-gray-500 dark:text-gray-400">{{ modelLabel(extra.model) }}</span>
+        <span
+          class="flex-shrink-0 text-right tabular-nums text-gray-700 dark:text-gray-300"
+          :title="extra.resolution.sampleHint ?? undefined"
+          :data-testid="`card-extra-health-${extra.model}`"
+        >
+          {{ extra.resolution.text }}
+          <span v-if="extra.resolution.sampleHint" class="ml-1 text-gray-400">{{ extra.resolution.sampleHint }}</span>
+        </span>
+      </div>
+    </div>
+
+    <MonitorQuotaSummary :summary="item.quota_summary" />
+
     <!-- Timeline -->
-    <MonitorTimeline
-      :buckets="item.timeline"
-      :countdown-seconds="countdownSeconds"
-    />
+    <div class="w-full min-w-0 overflow-x-auto">
+      <MonitorTimeline
+        class="min-w-[298px]"
+        :buckets="item.timeline"
+        :countdown-seconds="countdownSeconds"
+      />
+    </div>
   </button>
 </template>
 
@@ -78,12 +107,14 @@ import { useI18n } from 'vue-i18n'
 import type { UserMonitorView } from '@/api/channelMonitor'
 import {
   useChannelMonitorFormat,
+  findHealthWindow,
   providerGradient,
 } from '@/composables/useChannelMonitorFormat'
 import ProviderIcon from './ProviderIcon.vue'
 import MonitorMetricPair from './MonitorMetricPair.vue'
 import MonitorAvailabilityRow from './MonitorAvailabilityRow.vue'
 import MonitorTimeline from './MonitorTimeline.vue'
+import MonitorQuotaSummary from './MonitorQuotaSummary.vue'
 
 const PROVIDER_TINT: Record<string, string> = {
   openai: 'text-emerald-600 dark:text-emerald-300',
@@ -91,12 +122,20 @@ const PROVIDER_TINT: Record<string, string> = {
   gemini: 'text-sky-600 dark:text-sky-300',
 }
 
-const props = defineProps<{
-  item: UserMonitorView
-  window: '7d' | '15d' | '30d'
-  availabilityValue: number | null
-  countdownSeconds: number
-}>()
+const props = withDefaults(
+  defineProps<{
+    item: UserMonitorView
+    window: '7d' | '15d' | '30d'
+    availabilityValue: number | null
+    availabilityUnknown?: boolean
+    availabilitySampleHint?: string | null
+    countdownSeconds: number
+  }>(),
+  {
+    availabilityUnknown: undefined,
+    availabilitySampleHint: undefined,
+  },
+)
 
 const emit = defineEmits<{
   (e: 'click'): void
@@ -104,12 +143,50 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const {
+  modelLabel,
   statusLabel,
   statusBadgeClass,
   providerLabel,
   providerBadgeClass,
   formatLatency,
+  resolveHealthWindow,
 } = useChannelMonitorFormat()
+
+const windowDays = computed(() => (props.window === '7d' ? 7 : props.window === '15d' ? 15 : 30))
+
+const effectiveAvailability = computed(() => {
+  if (props.availabilityUnknown !== undefined) {
+    return {
+      value: props.availabilityValue,
+      unknown: props.availabilityUnknown,
+      sampleHint: props.availabilitySampleHint ?? null,
+    }
+  }
+  if (findHealthWindow(props.item.health_windows, windowDays.value)) {
+    const resolved = resolveHealthWindow(props.item.health_windows, windowDays.value, props.availabilityValue)
+    return {
+      value: resolved.availabilityPct,
+      unknown: !resolved.isKnown,
+      sampleHint: resolved.sampleHint,
+    }
+  }
+  return {
+    value: props.availabilityValue,
+    unknown: false,
+    sampleHint: props.availabilitySampleHint ?? null,
+  }
+})
+
+const extraModelWindows = computed(() => {
+  const extras = props.item.extra_models ?? []
+  if (!extras.some((m) => Array.isArray(m.health_windows) && m.health_windows.length > 0)) {
+    return []
+  }
+  return extras.map((m) => ({
+    model: m.model,
+    resolution: resolveHealthWindow(m.health_windows, windowDays.value, null),
+  }))
+})
 
 const providerTintClass = computed(() =>
   PROVIDER_TINT[props.item.provider] ?? 'text-gray-500 dark:text-gray-300'

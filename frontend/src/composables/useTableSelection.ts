@@ -3,9 +3,11 @@ import { computed, ref, type Ref } from 'vue'
 interface UseTableSelectionOptions<T> {
   rows: Ref<T[]>
   getId: (row: T) => number
+  maxSelection?: number
+  onLimitExceeded?: () => void
 }
 
-export function useTableSelection<T>({ rows, getId }: UseTableSelectionOptions<T>) {
+export function useTableSelection<T>({ rows, getId, maxSelection = Infinity, onLimitExceeded }: UseTableSelectionOptions<T>) {
   const selectedSet = ref<Set<number>>(new Set())
 
   const selectedIds = computed(() => Array.from(selectedSet.value))
@@ -14,11 +16,15 @@ export function useTableSelection<T>({ rows, getId }: UseTableSelectionOptions<T
   const isSelected = (id: number) => selectedSet.value.has(id)
 
   const replaceSelectedSet = (next: Set<number>) => {
+    if (next.size > maxSelection) {
+      onLimitExceeded?.()
+      return
+    }
     selectedSet.value = next
   }
 
   const setSelectedIds = (ids: number[]) => {
-    selectedSet.value = new Set(ids)
+    replaceSelectedSet(new Set(ids))
   }
 
   const select = (id: number) => {

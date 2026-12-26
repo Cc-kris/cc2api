@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/anthropicfp"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -301,9 +302,38 @@ func safeHeaderValueForLog(key string, v string) string {
 	switch key {
 	case "authorization", "x-api-key":
 		return redactAuthHeaderValue(v)
+	case "x-claude-code-session-id", "session_id", "conversation_id", "previous_response_id",
+		"x-client-request-id", "x-request-id", "x-grok-conv-id":
+		return summarizeHeaderValueForLog(v)
 	default:
-		return strings.TrimSpace(v)
+		if !isStandardProtocolHeaderForLog(key) {
+			return fmt.Sprintf("[redacted len=%d]", len(strings.TrimSpace(v)))
+		}
+		value := strings.TrimSpace(v)
+		if len(value) > 256 {
+			return value[:256] + "..."
+		}
+		return value
 	}
+}
+
+func isStandardProtocolHeaderForLog(key string) bool {
+	switch key {
+	case "accept", "accept-encoding", "accept-language", "content-length", "content-type",
+		"originator", "version", "user-agent", "x-app", "openai-beta":
+		return true
+	default:
+		return strings.HasPrefix(key, "anthropic-") || strings.HasPrefix(key, "x-stainless-")
+	}
+}
+
+func summarizeHeaderValueForLog(v string) string {
+	value := strings.TrimSpace(v)
+	if value == "" {
+		return "-"
+	}
+	digest := sha256.Sum256([]byte(value))
+	return fmt.Sprintf("[redacted sha256:%x len=%d]", digest[:6], len(value))
 }
 
 func extractSystemPreviewFromBody(body []byte) string {
@@ -656,6 +686,8 @@ type GatewayFailureReason string
 const (
 	GatewayFailureReasonPoolStatus GatewayFailureReason = "pool_status"
 	GatewayFailureReasonPreOutput  GatewayFailureReason = "pre_output_failure"
+	// AnthropicMessagesForeignOAuthReason is a local protocol mismatch, not an upstream credential failure.
+	AnthropicMessagesForeignOAuthReason GatewayFailureReason = "anthropic_messages_foreign_oauth"
 )
 
 // UpstreamFailoverError indicates an upstream error that should trigger account failover.
@@ -722,7 +754,7 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 }
 
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
-	if e == nil {
+	if e == nil || e.Reason == AnthropicMessagesForeignOAuthReason {
 		return false
 	}
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
@@ -731,7 +763,7 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 // TempUnscheduleRetryableError 对 RetryableOnSameAccount 类型的 failover 错误触发临时封禁。
 // 由 handler 层在同账号重试全部用尽、切换账号时调用。
 func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accountID int64, failoverErr *UpstreamFailoverError) {
-	if failoverErr == nil || !failoverErr.RetryableOnSameAccount || failoverErr.Reason == GatewayFailureReasonPoolStatus || failoverErr.Reason == GatewayFailureReasonPreOutput {
+	if failoverErr == nil || !failoverErr.RetryableOnSameAccount || failoverErr.Reason == GatewayFailureReasonPoolStatus || failoverErr.Reason == GatewayFailureReasonPreOutput || failoverErr.Reason == AnthropicMessagesForeignOAuthReason {
 		return
 	}
 	// 根据状态码选择封禁策略
@@ -788,10 +820,7 @@ type GatewayService struct {
 	localResponseCacheStatsQueue chan string
 	semanticCacheWriter          *SemanticCacheAsyncWriter
 
-	// compositeResolver is retained for the Codex directory subsystem, which can
-	// resolve opaque public aliases against composite group routes. The fork does
-	// not expose composite groups in the admin UI, so this is nil in production
-	// and only populated by tests.
+	// compositeResolver resolves the provider before dispatching composite requests.
 	compositeResolver *CompositeRouteResolver
 }
 
@@ -899,14 +928,14 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 		if uid != nil && uid.SessionID != "" {
 			slog.Info("sticky.hash_source",
 				"source", "metadata_user_id",
-				"session_id", uid.SessionID,
+				"session_id", summarizeHeaderValueForLog(uid.SessionID),
 				"device_id", uid.DeviceID,
 				"is_new_format", uid.IsNewFormat,
 			)
 			return uid.SessionID
 		}
 		slog.Info("sticky.hash_metadata_parse_failed",
-			"metadata_user_id", parsed.MetadataUserID,
+			"metadata_user_id", summarizeHeaderValueForLog(parsed.MetadataUserID),
 			"parsed_nil", uid == nil,
 		)
 	}
@@ -1606,7 +1635,11 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 		}
 		groupID = resolvedGroupID
 		ctx = s.withGroupContext(ctx, group)
+		ctx = s.withGatewayProfitGate(ctx, group)
 		platform = group.Platform
+		if resolved, ok := compositePlatformForGroup(ctx, groupID); ok {
+			platform, hasForcePlatform = resolved, true
+		}
 	} else {
 		// 无分组时只使用原生 anthropic 平台
 		platform = PlatformAnthropic
@@ -1663,6 +1696,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		return nil, err
 	}
 	ctx = s.withGroupContext(ctx, group)
+	ctx = s.withGatewayProfitGate(ctx, group)
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须使用解析后的分组。
@@ -2365,6 +2399,9 @@ func (s *GatewayService) resolveGroupByID(ctx context.Context, groupID int64) (*
 	if err != nil {
 		return nil, fmt.Errorf("get group failed: %w", err)
 	}
+	if group == nil {
+		return nil, ErrGroupNotFound
+	}
 	return group, nil
 }
 
@@ -2420,6 +2457,9 @@ func (s *GatewayService) resolveGatewayGroup(ctx context.Context, groupID *int64
 			return group, &currentID, nil
 		}
 
+		if _, pinned := compositePlatformForGroup(ctx, &currentID); pinned {
+			return nil, nil, ErrClaudeCodeOnly
+		}
 		if group.FallbackGroupID == nil {
 			return nil, nil, ErrClaudeCodeOnly
 		}
@@ -2450,6 +2490,9 @@ func (s *GatewayService) checkClaudeCodeRestriction(ctx context.Context, groupID
 }
 
 func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, group *Group) (string, bool, error) {
+	if platform, ok := compositePlatformForGroup(ctx, groupID); ok {
+		return platform, true, nil
+	}
 	forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
 	if hasForcePlatform && forcePlatform != "" {
 		return forcePlatform, true, nil
@@ -2468,6 +2511,9 @@ func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, gr
 }
 
 func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
+	if _, pinned := compositePlatformForGroup(ctx, groupID); pinned {
+		hasForcePlatform = true
+	}
 	if s.schedulerSnapshot != nil {
 		accounts, useMixed, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
 		if err == nil {
@@ -2533,7 +2579,8 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 
 	var accounts []Account
 	var err error
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	_, pinned := compositePlatformForGroup(ctx, groupID)
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !pinned {
 		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, platform)
 	} else if groupID != nil {
 		accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, platform)
@@ -2568,6 +2615,9 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 // 用于 Handler 层在首次请求时提前设置 SingleAccountRetry context，
 // 避免单账号分组收到 503 时错误地设置模型限流标记导致后续请求连续快速失败。
 func (s *GatewayService) IsSingleAntigravityAccountGroup(ctx context.Context, groupID *int64) bool {
+	if target, pinned := compositePlatformForGroup(ctx, groupID); pinned && target != PlatformAntigravity {
+		return false
+	}
 	accounts, _, err := s.listSchedulableAccounts(ctx, groupID, PlatformAntigravity, true)
 	if err != nil {
 		return false
@@ -2592,6 +2642,18 @@ func accountAllowedForPlatform(account *Account, platform string, useMixed bool)
 	return account.Platform == platform
 }
 
+// withGatewayProfitGate installs the R08 profit gate for the resolved group. D is
+// the user's effective group multiplier times the peak multiplier at the server
+// time of this selection. Groups without profit control leave ctx unchanged.
+func (s *GatewayService) withGatewayProfitGate(ctx context.Context, group *Group) context.Context {
+	if group == nil || !group.ProfitControlEnabled {
+		return ctx
+	}
+	return withProfitGate(ctx, group, func(userID int64, groupDefault float64) float64 {
+		return s.getUserGroupRateMultiplier(ctx, userID, group.ID, groupDefault)
+	}, profitGatePricingAt(ctx))
+}
+
 func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool {
 	if account == nil {
 		return false
@@ -2601,6 +2663,9 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {
 	if account == nil {
+		return false
+	}
+	if !profitControlAdmitsAccount(ctx, account, profitGateFromContext(ctx)) {
 		return false
 	}
 	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) || (s.rateLimitService != nil && (s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account) || s.rateLimitService.ApplyModelSchedulingThreshold(ctx, account, requestedModel))) {
@@ -2758,9 +2823,9 @@ func (s *GatewayService) withWindowCostPrefetch(ctx context.Context, accounts []
 }
 
 // isAccountSchedulableForQuota 检查账号是否在配额限制内
-// 适用于配置了 quota_limit 的 apikey 和 bedrock 类型账号
+// 适用于配置了 quota_limit 的 apikey、bedrock 和 service_account 类型账号
 func (s *GatewayService) isAccountSchedulableForQuota(account *Account) bool {
-	if !account.IsAPIKeyOrBedrock() {
+	if !account.SupportsAccountQuota() {
 		return true
 	}
 	return !account.IsQuotaExceeded()
@@ -5065,6 +5130,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}()
 
+	// Reject protocol-mismatched OAuth before token refresh or any outbound hook.
+	if err := checkAnthropicMessagesCredential(account); err != nil {
+		return nil, err
+	}
+
 	// Web Search 模拟：纯 web_search 请求时，直接调用搜索 API 构造响应
 	if account != nil && s.shouldEmulateWebSearch(ctx, account, parsed.GroupID, parsed.Body) {
 		return s.handleWebSearchEmulation(ctx, c, account, parsed)
@@ -5303,6 +5373,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 				return nil, foErr
 			}
@@ -5862,6 +5933,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 				return nil, foErr
 			}
@@ -6067,15 +6139,18 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	body []byte,
 	token string,
 ) (*http.Request, error) {
+	if err := checkAnthropicMessagesCredential(account); err != nil {
+		return nil, err
+	}
 	body = stripDeferredToolCacheControl(body)
 	targetURL := claudeAPIURL
-	baseURL := account.GetBaseURL()
+	baseURL := account.GetAnthropicProtocolBaseURL()
 	if baseURL != "" {
 		validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 		if err != nil {
 			return nil, err
 		}
-		targetURL = buildAnthropicMessagesURL(validatedURL)
+		targetURL = buildAnthropicMessagesURL(canonicalAnthropicUpstreamBase(validatedURL))
 	}
 
 	// 能力维度 sanitize：API-key 透传路径按客户端 anthropic-beta（再过一遍 BetaPolicy
@@ -6086,6 +6161,10 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 		if clientBeta := getHeaderRaw(c.Request.Header, "anthropic-beta"); clientBeta != "" {
 			finalBeta = stripBetaTokensWithSet(clientBeta, mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, "")))
 		}
+	}
+	finalBeta, _, err := s.resolveDomesticAnthropicBeta(ctx, account, "", finalBeta, finalBeta != "")
+	if err != nil {
+		return nil, err
 	}
 	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBeta); changed {
 		body = sanitized
@@ -6114,11 +6193,14 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	req.Header.Del("x-api-key")
 	req.Header.Del("x-goog-api-key")
 	req.Header.Del("cookie")
-	req.Header.Del("anthropic-beta")
-	if finalBeta != "" {
-		setHeaderRaw(req.Header, "anthropic-beta", finalBeta)
+	// Ollama Cloud 的 Anthropic 兼容端点只认 Authorization: Bearer. The decision
+	// keys off the base URL this request actually targets, not account.Platform,
+	// because an Ollama Cloud key may sit under any OpenAI-gateway platform group.
+	if account != nil && account.Type == AccountTypeAPIKey && isOllamaCloudAnthropicAuthBaseURL(baseURL) {
+		setHeaderRaw(req.Header, "Authorization", "Bearer "+token)
+	} else {
+		setHeaderRaw(req.Header, "x-api-key", token)
 	}
-	setHeaderRaw(req.Header, "x-api-key", token)
 
 	if getHeaderRaw(req.Header, "content-type") == "" {
 		setHeaderRaw(req.Header, "content-type", "application/json")
@@ -6126,6 +6208,7 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	if getHeaderRaw(req.Header, "anthropic-version") == "" {
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
 	}
+	applyDomesticAnthropicHeaderOverrides(req.Header, account, finalBeta, finalBeta != "")
 
 	return req, nil
 }
@@ -6749,7 +6832,7 @@ func (s *GatewayService) ApplyBedrockCCCompat(c *gin.Context, body []byte, model
 // 账号必须保持客户端原文，否则同组换号重试会把 Bedrock 变换带到原生尝试上。
 // 兼容的账号形态：原生 Bedrock 账号，以及指向 Bedrock 中转的 API Key 透传账号。
 func (s *GatewayService) isBedrockCCCompatEnabled(ctx context.Context, account *Account, groupID *int64) bool {
-	if account == nil || !(account.IsBedrock() || account.IsAnthropicAPIKeyPassthroughEnabled()) {
+	if account == nil || (!account.IsBedrock() && !account.IsAnthropicAPIKeyPassthroughEnabled()) {
 		return false
 	}
 	if groupID == nil || s.channelService == nil {
@@ -6922,6 +7005,7 @@ func (s *GatewayService) executeBedrockUpstream(
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 				return nil, foErr
 			}
@@ -7138,7 +7222,31 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	return req, err
 }
 
+// OAuth/setup-token credentials are valid only for their issuing gateway family.
+// API keys may belong to upstreams that support several protocols; Bedrock and
+// Vertex service accounts use separate credential types and remain unaffected.
+func anthropicMessagesCredentialAllowed(account *Account) bool {
+	if account == nil || !account.IsOAuth() {
+		return true
+	}
+	spec, ok := domain.LookupPlatform(account.Platform)
+	return ok && spec.Gateway == domain.PlatformGatewayAnthropic
+}
+
+func checkAnthropicMessagesCredential(account *Account) error {
+	if anthropicMessagesCredentialAllowed(account) {
+		return nil
+	}
+	return &UpstreamFailoverError{
+		StatusCode: http.StatusBadGateway,
+		Reason:     AnthropicMessagesForeignOAuthReason,
+	}
+}
+
 func (s *GatewayService) buildUpstreamRequestWithWireBody(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool) (*http.Request, []byte, error) {
+	if err := checkAnthropicMessagesCredential(account); err != nil {
+		return nil, nil, err
+	}
 	body = stripDeferredToolCacheControl(body)
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
 		return s.buildUpstreamRequestAnthropicVertexWithWireBody(ctx, c, account, body, token, modelID, reqStream)
@@ -7147,13 +7255,13 @@ func (s *GatewayService) buildUpstreamRequestWithWireBody(ctx context.Context, c
 	// 确定目标URL
 	targetURL := claudeAPIURL
 	if account.Type == AccountTypeAPIKey {
-		baseURL := account.GetBaseURL()
+		baseURL := account.GetAnthropicProtocolBaseURL()
 		if baseURL != "" {
 			validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 			if err != nil {
 				return nil, nil, err
 			}
-			targetURL = buildAnthropicMessagesURL(validatedURL)
+			targetURL = buildAnthropicMessagesURL(canonicalAnthropicUpstreamBase(validatedURL))
 		}
 	} else if account.IsCustomBaseURLEnabled() {
 		customURL := account.GetCustomBaseURL()
@@ -7219,6 +7327,10 @@ func (s *GatewayService) buildUpstreamRequestWithWireBody(ctx context.Context, c
 	finalBetaHeader, finalBetaShouldSet := s.computeFinalAnthropicBeta(
 		tokenType, mimicClaudeCode, modelID, clientHeaders, body, effectiveDropSet,
 	)
+	finalBetaHeader, finalBetaShouldSet, err := s.resolveDomesticAnthropicBeta(ctx, account, modelID, finalBetaHeader, finalBetaShouldSet)
+	if err != nil {
+		return nil, nil, err
+	}
 	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
 		body = sanitized
 	}
@@ -7230,6 +7342,9 @@ func (s *GatewayService) buildUpstreamRequestWithWireBody(ctx context.Context, c
 
 	// 设置认证头（保持原始大小写）
 	if tokenType == "oauth" {
+		setHeaderRaw(req.Header, "authorization", "Bearer "+token)
+	} else if account.Type == AccountTypeAPIKey && isOllamaCloudAnthropicAuthBaseURL(account.GetAnthropicProtocolBaseURL()) {
+		// Ollama Cloud 的 Anthropic 兼容端点只认 Bearer（AC98）
 		setHeaderRaw(req.Header, "authorization", "Bearer "+token)
 	} else {
 		setHeaderRaw(req.Header, "x-api-key", token)
@@ -7272,10 +7387,7 @@ func (s *GatewayService) buildUpstreamRequestWithWireBody(ctx context.Context, c
 	if tokenType == "oauth" && mimicClaudeCode {
 		applyClaudeCodeMimicHeaders(req, reqStream, mimicUserAgent)
 	}
-	req.Header.Del("anthropic-beta")
-	if finalBetaShouldSet {
-		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
-	}
+	applyDomesticAnthropicHeaderOverrides(req.Header, account, finalBetaHeader, finalBetaShouldSet)
 
 	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
 	if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" {
@@ -8219,7 +8331,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 
 	// 调试日志：打印上游错误响应
 	logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (non-retryable): Account=%d(%s) Status=%d RequestID=%s Body=%s",
-		account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(body), 1000))
+		account.ID, account.Name, resp.StatusCode, summarizeOptionalOpenAIWSIdentifierForLog(resp.Header.Get("x-request-id")), truncateString(string(body), 1000))
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -8231,7 +8343,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 			if line, ok := v.(string); ok && strings.TrimSpace(line) != "" {
 				logger.LegacyPrintf("service.gateway", "[ClaudeMimicDebugOnError] status=%d request_id=%s %s",
 					resp.StatusCode,
-					resp.Header.Get("x-request-id"),
+					summarizeOptionalOpenAIWSIdentifierForLog(resp.Header.Get("x-request-id")),
 					line,
 				)
 			}
@@ -8403,7 +8515,7 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 			if line, ok := v.(string); ok && strings.TrimSpace(line) != "" {
 				logger.LegacyPrintf("service.gateway", "[ClaudeMimicDebugOnError] status=%d request_id=%s %s",
 					resp.StatusCode,
-					resp.Header.Get("x-request-id"),
+					summarizeOptionalOpenAIWSIdentifierForLog(resp.Header.Get("x-request-id")),
 					line,
 				)
 			}
@@ -9464,6 +9576,9 @@ type RecordUsageInput struct {
 	QuotaPlatform          string             // user×platform 配额计量平台：handler 在请求 ctx 内经 QuotaPlatform() 算定后传入（后扣运行在 worker 池 background ctx 上，取不到 ForcePlatform）
 	UpstreamCostMultiplier *decimal.Decimal   // 账号选中时的上游采购倍率快照
 	UpstreamAttempts       []UsageUpstreamAttempt
+	// RequestedPublicModel preserves the alias exposed to a composite client;
+	// empty for ordinary requests to retain the historical RequestedModel flow.
+	RequestedPublicModel string
 
 	ChannelUsageFields // 渠道映射信息（由 handler 在 Forward 前解析）
 }
@@ -9530,7 +9645,7 @@ func (p *postUsageBillingParams) shouldUpdateRateLimits() bool {
 }
 
 func (p *postUsageBillingParams) shouldUpdateAccountQuota() bool {
-	return p.Cost.TotalCost > 0 && p.Account.IsAPIKeyOrBedrock() && p.Account.HasAnyQuotaLimit()
+	return p.Cost.TotalCost > 0 && p.Account.SupportsAccountQuota() && p.Account.HasAnyQuotaLimit()
 }
 
 // postUsageBilling is the legacy fallback billing path used when the unified
@@ -9867,11 +9982,11 @@ func prepareAccountQuotaNotification(p *postUsageBillingParams, notifier *Balanc
 	if p == nil || p.Cost == nil {
 		return accountQuotaNotifySnapshot{}, false
 	}
-	if p.Cost.TotalCost <= 0 || p.Account == nil || !p.Account.IsAPIKeyOrBedrock() || notifier == nil {
+	if p.Cost.TotalCost <= 0 || p.Account == nil || !p.Account.SupportsAccountQuota() || notifier == nil {
 		slog.Debug("notifyAccountQuota: skipped",
 			"total_cost", p.Cost.TotalCost,
 			"account_nil", p.Account == nil,
-			"is_apikey_or_bedrock", p.Account != nil && p.Account.IsAPIKeyOrBedrock(),
+			"supports_account_quota", p.Account != nil && p.Account.SupportsAccountQuota(),
 			"service_nil", notifier == nil,
 		)
 		return accountQuotaNotifySnapshot{}, false
@@ -9880,6 +9995,11 @@ func prepareAccountQuotaNotification(p *postUsageBillingParams, notifier *Balanc
 	var quotaState *AccountQuotaState
 	if result != nil {
 		quotaState = result.QuotaState
+		// 事务已应用、本应累加却无递增后状态（账号已删除，计数被跳过）：没有新用量，不做阈值判定。
+		// 未应用（Applied=false）时仍按快照或读库结果判定。
+		if result.Applied && quotaState == nil && p.shouldUpdateAccountQuota() {
+			return accountQuotaNotifySnapshot{}, false
+		}
 	}
 	return snapshotAccountQuotaNotify(p.Account, accountCost, quotaState), true
 }
@@ -10087,6 +10207,9 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 	if input != nil && input.User != nil && strings.EqualFold(strings.TrimSpace(input.User.Role), RoleAdmin) {
 		ctx = WithTrustedFinanceExclusion(ctx, "admin_api_usage")
 	}
+	if input != nil && input.APIKey != nil && input.APIKey.Group != nil && input.APIKey.Group.Platform == PlatformComposite && input.Account != nil {
+		ctx = withUsagePricingPlatform(ctx, input.Account.Platform)
+	}
 	return s.recordUsageCore(ctx, &recordUsageCoreInput{
 		Result:                 input.Result,
 		APIKey:                 input.APIKey,
@@ -10105,6 +10228,7 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		UpstreamCostMultiplier: input.UpstreamCostMultiplier,
 		UpstreamAttempts:       input.UpstreamAttempts,
 		ChannelUsageFields:     input.ChannelUsageFields,
+		RequestedPublicModel:   input.RequestedPublicModel,
 	}, &recordUsageOpts{
 		EnableClaudePath: true,
 	})
@@ -10128,6 +10252,7 @@ type recordUsageCoreInput struct {
 	QuotaPlatform          string
 	UpstreamCostMultiplier *decimal.Decimal
 	UpstreamAttempts       []UsageUpstreamAttempt
+	RequestedPublicModel   string
 	ChannelUsageFields
 }
 
@@ -10139,6 +10264,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	user := input.User
 	account := input.Account
 	subscription := input.Subscription
+	s.rateLimitService.noteOllamaCloudUsageActivity(ctx, account)
 	ApplyForwardImageBillingResolution(result)
 	logServiceTierBillingDowngrade("service.gateway", account, result.RequestID, ApplyForwardServiceTierBillingResolution(result))
 
@@ -10168,14 +10294,17 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		groupDefault := apiKey.Group.RateMultiplier
 		multiplier = s.getUserGroupRateMultiplier(ctx, user.ID, *apiKey.GroupID, groupDefault)
 	}
-	imageMultiplier := resolveImageRateMultiplier(apiKey, multiplier)
+	// 高峰倍率只作用于文本 token；图片倍率基于不含高峰的基础倍率计算。
+	multiplier, imageMultiplier := peakAwareMultipliers(apiKey, multiplier, time.Now())
 
 	// 确定计费模型
 	billingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
-	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" {
+	compositeUsage := apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite
+	if compositeUsage {
+		billingModel = compositeBillingModel(ctx, input.RequestedPublicModel, input.ChannelMappedModel, result.UpstreamModel, "", result.Model)
+	} else if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" {
 		billingModel = input.ChannelMappedModel
-	}
-	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
+	} else if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
 		billingModel = input.OriginalModel
 	}
 
@@ -10183,6 +10312,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	requestedModel := result.Model
 	if input.OriginalModel != "" {
 		requestedModel = input.OriginalModel
+	}
+	if compositeUsage && strings.TrimSpace(input.RequestedPublicModel) != "" {
+		requestedModel = strings.TrimSpace(input.RequestedPublicModel)
 	}
 
 	// 计算费用
@@ -10227,7 +10359,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		appliedCost, applyErr := ApplyConfiguredSalesPricing(
 			ctx, s.settingService, s.resolver, s.channelService, s.billingService,
 			apiKey.GroupID, requestedModel, usageLog, pricingContext, cost,
-			decimal.NewFromFloat(multiplier),
+			decimal.NewFromFloat(usageLog.RateMultiplier),
 		)
 		cost = appliedCost
 		if applyErr != nil {
@@ -10238,7 +10370,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）
 	if apiKey.GroupID != nil {
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
-			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
+			account.ID, *apiKey.GroupID, apiKey.Group, result.UpstreamModel, result.Model,
 			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
 			// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
 			UsageTokens{
@@ -10326,7 +10458,7 @@ func (s *GatewayService) resolveChannelPricing(ctx context.Context, billingModel
 		tier = serviceTiers[0]
 	}
 	resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid, ServiceTier: tier})
-	if resolved.Source == PricingSourceChannel {
+	if resolved.Source == PricingSourceChannel || (apiKey.Group.Platform == PlatformComposite && resolved.Source == PricingSourceMixed) {
 		return resolved
 	}
 	return nil
@@ -10433,8 +10565,10 @@ func (s *GatewayService) calculateTokenCostE(
 			RequestCount:   1,
 			RateMultiplier: multiplier,
 			ServiceTier:    costTier,
-			Resolver:       s.resolver,
-			Resolved:       resolved,
+			// Final forwarded effort selects the reasoning-effort multiplier (V09-R10).
+			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
+			Resolver:        s.resolver,
+			Resolved:        resolved,
 		})
 	} else {
 		cost, err = s.billingService.CalculateCostForGroup(billingModel, tokens, multiplier, serviceTier, apiKey.Group)
@@ -10596,10 +10730,12 @@ func (s *GatewayService) IsModelRestricted(ctx context.Context, groupID int64, m
 // ResolveChannelMappingAndRestrict 解析渠道映射。
 // 模型限制检查已移至调度阶段（checkChannelPricingRestriction），restricted 始终返回 false。
 func (s *GatewayService) ResolveChannelMappingAndRestrict(ctx context.Context, groupID *int64, model string) (ChannelMappingResult, bool) {
-	if s.channelService == nil {
-		return ChannelMappingResult{MappedModel: model}, false
+	mapping := ChannelMappingResult{MappedModel: model}
+	var restricted bool
+	if s.channelService != nil {
+		mapping, restricted = s.channelService.ResolveChannelMappingAndRestrict(ctx, groupID, model)
 	}
-	return s.channelService.ResolveChannelMappingAndRestrict(ctx, groupID, model)
+	return applyCompositeChannelMapping(ctx, groupID, model, mapping), restricted
 }
 
 // checkChannelPricingRestriction 根据渠道计费基准检查模型是否受定价列表限制。
@@ -10691,6 +10827,13 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	}
 	defer parsed.ReleaseParsedObjectGraph()
 
+	// Unsupported credentials must not reach token refresh or request building.
+	// Return nil so the handler does not record a local unsupported endpoint as an upstream failure.
+	if account != nil && (account.Platform == PlatformAntigravity || !anthropicMessagesCredentialAllowed(account)) {
+		s.countTokensError(c, http.StatusNotFound, "not_found_error", "count_tokens endpoint is not supported for this platform")
+		return nil
+	}
+
 	if account != nil && account.IsAnthropicAPIKeyPassthroughEnabled() {
 		passthroughBody := append([]byte(nil), parsed.Body...)
 		if reqModel := parsed.Model; reqModel != "" {
@@ -10730,13 +10873,6 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		// 4 块上限兜底：不再剥离客户端 system 断点后，「客户端 system + 客户端
 		// messages + 上面刚注入的 tools[-1]」可以直接顶到 5 块，上游对超限是 400。
 		body = enforceCacheControlLimit(body)
-	}
-
-	// Antigravity 账户不支持 count_tokens，返回 404 让客户端 fallback 到本地估算。
-	// 返回 nil 避免 handler 层记录为错误，也不设置 ops 上游错误上下文。
-	if account.Platform == PlatformAntigravity {
-		s.countTokensError(c, http.StatusNotFound, "not_found_error", "count_tokens endpoint is not supported for this platform")
-		return nil
 	}
 
 	// 应用模型映射：
@@ -11005,15 +11141,18 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	body []byte,
 	token string,
 ) (*http.Request, error) {
+	if err := checkAnthropicMessagesCredential(account); err != nil {
+		return nil, err
+	}
 	body = stripDeferredToolCacheControl(body)
 	targetURL := claudeAPICountTokensURL
-	baseURL := account.GetBaseURL()
+	baseURL := account.GetAnthropicProtocolBaseURL()
 	if baseURL != "" {
 		validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 		if err != nil {
 			return nil, err
 		}
-		targetURL = validatedURL + "/v1/messages/count_tokens?beta=true"
+		targetURL = canonicalAnthropicUpstreamBase(validatedURL) + "/v1/messages/count_tokens?beta=true"
 	}
 	body = sanitizeCountTokensRequestBody(body)
 	finalBeta := ""
@@ -11021,6 +11160,10 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 		if clientBeta := getHeaderRaw(c.Request.Header, "anthropic-beta"); clientBeta != "" {
 			finalBeta = stripBetaTokensWithSet(clientBeta, mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account, "")))
 		}
+	}
+	finalBeta, _, err := s.resolveDomesticAnthropicBeta(ctx, account, "", finalBeta, finalBeta != "")
+	if err != nil {
+		return nil, err
 	}
 	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBeta); changed {
 		body = sanitized
@@ -11044,39 +11187,46 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 		}
 	}
 
-	req.Header.Del("authorization")
-	req.Header.Del("x-api-key")
-	req.Header.Del("x-goog-api-key")
-	req.Header.Del("cookie")
-	req.Header.Del("anthropic-beta")
-	if finalBeta != "" {
-		setHeaderRaw(req.Header, "anthropic-beta", finalBeta)
+	deleteHeaderRaw(req.Header, "authorization")
+	deleteHeaderRaw(req.Header, "x-api-key")
+	deleteHeaderRaw(req.Header, "x-goog-api-key")
+	deleteHeaderRaw(req.Header, "cookie")
+	// 与 buildCountTokensRequest / buildUpstreamRequest 保持一致：Ollama Cloud 的
+	// Anthropic 兼容端点只认 Bearer（AC98），判定依据是本次实际选用的 base URL。
+	if account != nil && account.Type == AccountTypeAPIKey && isOllamaCloudAnthropicAuthBaseURL(baseURL) {
+		setHeaderRaw(req.Header, "authorization", "Bearer "+token)
+	} else {
+		// Keep the canonical net/http key so Header.Get and raw EqualFold readers agree.
+		setHeaderRaw(req.Header, "X-Api-Key", token)
 	}
-	req.Header.Set("x-api-key", token)
 
-	if req.Header.Get("content-type") == "" {
-		req.Header.Set("content-type", "application/json")
+	if getHeaderRaw(req.Header, "content-type") == "" {
+		setHeaderRaw(req.Header, "Content-Type", "application/json")
 	}
-	if req.Header.Get("anthropic-version") == "" {
-		req.Header.Set("anthropic-version", "2023-06-01")
+	if getHeaderRaw(req.Header, "anthropic-version") == "" {
+		setHeaderRaw(req.Header, "Anthropic-Version", "2023-06-01")
 	}
+	applyDomesticAnthropicHeaderOverrides(req.Header, account, finalBeta, finalBeta != "")
 
 	return req, nil
 }
 
 // buildCountTokensRequest 构建 count_tokens 上游请求
 func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, mimicClaudeCode bool) (*http.Request, error) {
+	if err := checkAnthropicMessagesCredential(account); err != nil {
+		return nil, err
+	}
 	body = stripDeferredToolCacheControl(body)
 	// 确定目标 URL
 	targetURL := claudeAPICountTokensURL
 	if account.Type == AccountTypeAPIKey {
-		baseURL := account.GetBaseURL()
+		baseURL := account.GetAnthropicProtocolBaseURL()
 		if baseURL != "" {
 			validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 			if err != nil {
 				return nil, err
 			}
-			targetURL = validatedURL + "/v1/messages/count_tokens?beta=true"
+			targetURL = canonicalAnthropicUpstreamBase(validatedURL) + "/v1/messages/count_tokens?beta=true"
 		}
 	} else if account.IsCustomBaseURLEnabled() {
 		customURL := account.GetCustomBaseURL()
@@ -11133,6 +11283,10 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	finalBetaHeader, finalBetaShouldSet := s.computeFinalCountTokensAnthropicBeta(
 		tokenType, mimicClaudeCode, modelID, clientHeaders, body, ctEffectiveDropSet,
 	)
+	finalBetaHeader, finalBetaShouldSet, err := s.resolveDomesticAnthropicBeta(ctx, account, modelID, finalBetaHeader, finalBetaShouldSet)
+	if err != nil {
+		return nil, err
+	}
 	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, finalBetaHeader); changed {
 		body = sanitized
 	}
@@ -11145,6 +11299,9 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 
 	// 设置认证头（保持原始大小写）
 	if tokenType == "oauth" {
+		setHeaderRaw(req.Header, "authorization", "Bearer "+token)
+	} else if account.Type == AccountTypeAPIKey && isOllamaCloudAnthropicAuthBaseURL(account.GetAnthropicProtocolBaseURL()) {
+		// Ollama Cloud 的 Anthropic 兼容端点只认 Bearer（AC98）
 		setHeaderRaw(req.Header, "authorization", "Bearer "+token)
 	} else {
 		setHeaderRaw(req.Header, "x-api-key", token)
@@ -11181,10 +11338,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	if tokenType == "oauth" && mimicClaudeCode {
 		applyClaudeCodeMimicHeaders(req, false, ctMimicUserAgent)
 	}
-	req.Header.Del("anthropic-beta")
-	if finalBetaShouldSet {
-		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
-	}
+	applyDomesticAnthropicHeaderOverrides(req.Header, account, finalBetaHeader, finalBetaShouldSet)
 
 	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
 	if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" {

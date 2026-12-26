@@ -463,7 +463,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch } from 'vue'
+import { ref, reactive, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -526,6 +526,19 @@ const resetNewPlan = () => {
   newPlan.enabled = true
   newPlan.auto_recover = false
 }
+
+// A plan can be reopened before its previous request settles, so compare request
+// sequences rather than plan IDs alone. Invalidate synchronously on every change.
+let resultsRequestSequence = 0
+const invalidateResults = () => {
+  resultsRequestSequence++
+  results.value = []
+  expandedResultIds.clear()
+  loadingResults.value = false
+}
+
+watch(expandedPlanId, invalidateResults, { flush: 'sync' })
+onBeforeUnmount(invalidateResults)
 
 // Load plans when dialog opens
 watch(
@@ -656,21 +669,24 @@ const handleDelete = async () => {
 const toggleExpand = async (planId: number) => {
   if (expandedPlanId.value === planId) {
     expandedPlanId.value = null
-    results.value = []
-    expandedResultIds.clear()
     return
   }
 
   expandedPlanId.value = planId
-  expandedResultIds.clear()
+  const requestSequence = ++resultsRequestSequence
   loadingResults.value = true
   try {
-    results.value = await adminAPI.scheduledTests.listResults(planId, 20)
+    const loadedResults = await adminAPI.scheduledTests.listResults(planId, 20)
+    if (requestSequence !== resultsRequestSequence) return
+    results.value = loadedResults
   } catch (error: any) {
+    if (requestSequence !== resultsRequestSequence) return
     appStore.showError(error?.message || 'Failed to load results')
     results.value = []
   } finally {
-    loadingResults.value = false
+    if (requestSequence === resultsRequestSequence) {
+      loadingResults.value = false
+    }
   }
 }
 

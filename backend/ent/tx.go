@@ -26,6 +26,8 @@ type Tx struct {
 	AccountGroup *AccountGroupClient
 	// AccountUpstreamMultiplierChange is the client for interacting with the AccountUpstreamMultiplierChange builders.
 	AccountUpstreamMultiplierChange *AccountUpstreamMultiplierChangeClient
+	// AdminDuplicateOperation is the client for interacting with the AdminDuplicateOperation builders.
+	AdminDuplicateOperation *AdminDuplicateOperationClient
 	// Announcement is the client for interacting with the Announcement builders.
 	Announcement *AnnouncementClient
 	// AnnouncementRead is the client for interacting with the AnnouncementRead builders.
@@ -42,6 +44,8 @@ type Tx struct {
 	ChannelMonitorHistory *ChannelMonitorHistoryClient
 	// ChannelMonitorRequestTemplate is the client for interacting with the ChannelMonitorRequestTemplate builders.
 	ChannelMonitorRequestTemplate *ChannelMonitorRequestTemplateClient
+	// CompositeModelRoute is the client for interacting with the CompositeModelRoute builders.
+	CompositeModelRoute *CompositeModelRouteClient
 	// ErrorPassthroughRule is the client for interacting with the ErrorPassthroughRule builders.
 	ErrorPassthroughRule *ErrorPassthroughRuleClient
 	// FinanceAlert is the client for interacting with the FinanceAlert builders.
@@ -277,6 +281,7 @@ func (tx *Tx) init() {
 	tx.AccountFinanceProfile = NewAccountFinanceProfileClient(tx.config)
 	tx.AccountGroup = NewAccountGroupClient(tx.config)
 	tx.AccountUpstreamMultiplierChange = NewAccountUpstreamMultiplierChangeClient(tx.config)
+	tx.AdminDuplicateOperation = NewAdminDuplicateOperationClient(tx.config)
 	tx.Announcement = NewAnnouncementClient(tx.config)
 	tx.AnnouncementRead = NewAnnouncementReadClient(tx.config)
 	tx.AuthIdentity = NewAuthIdentityClient(tx.config)
@@ -285,6 +290,7 @@ func (tx *Tx) init() {
 	tx.ChannelMonitorDailyRollup = NewChannelMonitorDailyRollupClient(tx.config)
 	tx.ChannelMonitorHistory = NewChannelMonitorHistoryClient(tx.config)
 	tx.ChannelMonitorRequestTemplate = NewChannelMonitorRequestTemplateClient(tx.config)
+	tx.CompositeModelRoute = NewCompositeModelRouteClient(tx.config)
 	tx.ErrorPassthroughRule = NewErrorPassthroughRuleClient(tx.config)
 	tx.FinanceAlert = NewFinanceAlertClient(tx.config)
 	tx.FinanceAsyncJob = NewFinanceAsyncJobClient(tx.config)

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -219,6 +220,107 @@ func TestAccountHandlerGetAvailableModels_OpenAIOAuthPassthroughFallsBackToDefau
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	require.NotEmpty(t, resp.Data)
 	require.NotEqual(t, "gpt-5", resp.Data[0].ID)
+}
+
+func TestAccountHandlerGetAvailableModels_AntigravityMappedModelsHaveDisplayNames(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID: 53, Name: "antigravity-mapped", Platform: service.PlatformAntigravity,
+			Type: service.AccountTypeOAuth, Status: service.StatusActive,
+			Credentials: map[string]any{"model_mapping": map[string]any{
+				"claude-opus-4-8": "claude-opus-4-8", "claude-sonnet-4-6": "claude-sonnet-4-6",
+			}},
+		},
+	}
+	router := setupAvailableModelsRouter(svc)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/53/models", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data []struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"display_name"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, []string{"claude-opus-4-8", "claude-sonnet-4-6"}, []string{resp.Data[0].ID, resp.Data[1].ID})
+	require.Equal(t, []string{"Claude Opus 4.8", "Claude Sonnet 4.6"}, []string{resp.Data[0].DisplayName, resp.Data[1].DisplayName})
+}
+
+func TestAccountHandlerGetAvailableModels_AntigravityOAuthUsesDynamicDisplayNames(t *testing.T) {
+	type observedRequest struct {
+		method        string
+		path          string
+		authorization string
+		body          string
+	}
+	requests := make(chan observedRequest, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests <- observedRequest{
+			method: r.Method, path: r.URL.Path,
+			authorization: r.Header.Get("Authorization"), body: string(body),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"models":{
+			"models/claude-dynamic": {"displayName":"Claude Dynamic Name"},
+			"models/gemini-dynamic": {"displayName":"Gemini Dynamic Name"}
+		}}`)
+	}))
+	defer upstream.Close()
+	originalBaseURLs, originalBaseURL := antigravity.BaseURLs, antigravity.BaseURL
+	antigravity.BaseURLs = []string{upstream.URL}
+	antigravity.BaseURL = upstream.URL
+	t.Cleanup(func() {
+		antigravity.BaseURLs = originalBaseURLs
+		antigravity.BaseURL = originalBaseURL
+	})
+
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID: 54, Name: "antigravity-dynamic", Platform: service.PlatformAntigravity,
+			Type: service.AccountTypeOAuth, Status: service.StatusActive,
+			Credentials: map[string]any{
+				"access_token": "antigravity-access",
+				"project_id":   "project-fixture",
+				"expires_at":   time.Now().Add(time.Hour).Format(time.RFC3339),
+			},
+		},
+	}
+	tokenProvider := service.NewAntigravityTokenProvider(nil, nil, nil)
+	gateway := service.NewAntigravityGatewayService(nil, nil, nil, tokenProvider, nil, nil, nil, nil)
+	router := setupAvailableModelsRouter(svc, func(handler *AccountHandler) {
+		handler.antigravityGateway = gateway
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/54/models", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var observed observedRequest
+	select {
+	case observed = <-requests:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for fake Antigravity upstream request")
+	}
+	require.Equal(t, http.MethodPost, observed.method)
+	require.Equal(t, "/v1internal:fetchAvailableModels", observed.path)
+	require.Equal(t, "Bearer antigravity-access", observed.authorization)
+	require.JSONEq(t, `{"project":"project-fixture"}`, observed.body)
+	var resp struct {
+		Data []struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"display_name"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Data, 2)
+	require.Equal(t, []string{"claude-dynamic", "gemini-dynamic"}, []string{resp.Data[0].ID, resp.Data[1].ID})
+	require.Equal(t, []string{"Claude Dynamic Name", "Gemini Dynamic Name"}, []string{resp.Data[0].DisplayName, resp.Data[1].DisplayName})
 }
 
 func TestAccountHandlerGetAvailableModels_AntigravityAPIKeyUsesUpstreamList(t *testing.T) {

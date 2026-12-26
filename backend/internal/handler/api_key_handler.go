@@ -316,9 +316,15 @@ func (h *APIKeyHandler) GetAvailableGroups(c *gin.Context) {
 		return
 	}
 
+	// Names and descriptions depend on Accept-Language, so caches must key on that header too.
+	// Add (not Set) keeps the Vary value that the CORS middleware writes.
+	c.Writer.Header().Add("Vary", "Accept-Language")
+	acceptLanguage := c.GetHeader("Accept-Language")
 	out := make([]dto.Group, 0, len(groups))
 	for i := range groups {
-		out = append(out, *dto.GroupFromService(&groups[i]))
+		localized := groups[i]
+		localized.Name, localized.Description = service.LocalizeGroupText(groups[i].I18n, acceptLanguage, groups[i].Name, groups[i].Description)
+		out = append(out, *dto.GroupFromService(&localized))
 	}
 	response.Success(c, out)
 }

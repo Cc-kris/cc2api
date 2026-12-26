@@ -31,6 +31,14 @@ type Proxy struct {
 	Host string `json:"host,omitempty"`
 	// Port holds the value of the "port" field.
 	Port int `json:"port,omitempty"`
+	// ExpiresAt holds the value of the "expires_at" field.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// FallbackMode holds the value of the "fallback_mode" field.
+	FallbackMode proxy.FallbackMode `json:"fallback_mode,omitempty"`
+	// BackupProxyID holds the value of the "backup_proxy_id" field.
+	BackupProxyID *int64 `json:"backup_proxy_id,omitempty"`
+	// ExpiryWarnDays holds the value of the "expiry_warn_days" field.
+	ExpiryWarnDays int `json:"expiry_warn_days,omitempty"`
 	// Username holds the value of the "username" field.
 	Username *string `json:"username,omitempty"`
 	// Password holds the value of the "password" field.
@@ -45,17 +53,41 @@ type Proxy struct {
 
 // ProxyEdges holds the relations/edges for other nodes in the graph.
 type ProxyEdges struct {
+	// BackupProxy holds the value of the backup_proxy edge.
+	BackupProxy *Proxy `json:"backup_proxy,omitempty"`
+	// DependentProxies holds the value of the dependent_proxies edge.
+	DependentProxies []*Proxy `json:"dependent_proxies,omitempty"`
 	// Accounts holds the value of the accounts edge.
 	Accounts []*Account `json:"accounts,omitempty"`
 	// loadedTypes holds the information for reporting if a
 	// type was loaded (or requested) in eager-loading or not.
-	loadedTypes [1]bool
+	loadedTypes [3]bool
+}
+
+// BackupProxyOrErr returns the BackupProxy value or an error if the edge
+// was not loaded in eager-loading, or loaded but was not found.
+func (e ProxyEdges) BackupProxyOrErr() (*Proxy, error) {
+	if e.BackupProxy != nil {
+		return e.BackupProxy, nil
+	} else if e.loadedTypes[0] {
+		return nil, &NotFoundError{label: proxy.Label}
+	}
+	return nil, &NotLoadedError{edge: "backup_proxy"}
+}
+
+// DependentProxiesOrErr returns the DependentProxies value or an error if the edge
+// was not loaded in eager-loading.
+func (e ProxyEdges) DependentProxiesOrErr() ([]*Proxy, error) {
+	if e.loadedTypes[1] {
+		return e.DependentProxies, nil
+	}
+	return nil, &NotLoadedError{edge: "dependent_proxies"}
 }
 
 // AccountsOrErr returns the Accounts value or an error if the edge
 // was not loaded in eager-loading.
 func (e ProxyEdges) AccountsOrErr() ([]*Account, error) {
-	if e.loadedTypes[0] {
+	if e.loadedTypes[2] {
 		return e.Accounts, nil
 	}
 	return nil, &NotLoadedError{edge: "accounts"}
@@ -66,11 +98,11 @@ func (*Proxy) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case proxy.FieldID, proxy.FieldPort:
+		case proxy.FieldID, proxy.FieldPort, proxy.FieldBackupProxyID, proxy.FieldExpiryWarnDays:
 			values[i] = new(sql.NullInt64)
-		case proxy.FieldName, proxy.FieldProtocol, proxy.FieldHost, proxy.FieldUsername, proxy.FieldPassword, proxy.FieldStatus:
+		case proxy.FieldName, proxy.FieldProtocol, proxy.FieldHost, proxy.FieldFallbackMode, proxy.FieldUsername, proxy.FieldPassword, proxy.FieldStatus:
 			values[i] = new(sql.NullString)
-		case proxy.FieldCreatedAt, proxy.FieldUpdatedAt, proxy.FieldDeletedAt:
+		case proxy.FieldCreatedAt, proxy.FieldUpdatedAt, proxy.FieldDeletedAt, proxy.FieldExpiresAt:
 			values[i] = new(sql.NullTime)
 		default:
 			values[i] = new(sql.UnknownType)
@@ -136,6 +168,32 @@ func (_m *Proxy) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.Port = int(value.Int64)
 			}
+		case proxy.FieldExpiresAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field expires_at", values[i])
+			} else if value.Valid {
+				_m.ExpiresAt = new(time.Time)
+				*_m.ExpiresAt = value.Time
+			}
+		case proxy.FieldFallbackMode:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field fallback_mode", values[i])
+			} else if value.Valid {
+				_m.FallbackMode = proxy.FallbackMode(value.String)
+			}
+		case proxy.FieldBackupProxyID:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field backup_proxy_id", values[i])
+			} else if value.Valid {
+				_m.BackupProxyID = new(int64)
+				*_m.BackupProxyID = value.Int64
+			}
+		case proxy.FieldExpiryWarnDays:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field expiry_warn_days", values[i])
+			} else if value.Valid {
+				_m.ExpiryWarnDays = int(value.Int64)
+			}
 		case proxy.FieldUsername:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field username", values[i])
@@ -167,6 +225,16 @@ func (_m *Proxy) assignValues(columns []string, values []any) error {
 // This includes values selected through modifiers, order, etc.
 func (_m *Proxy) Value(name string) (ent.Value, error) {
 	return _m.selectValues.Get(name)
+}
+
+// QueryBackupProxy queries the "backup_proxy" edge of the Proxy entity.
+func (_m *Proxy) QueryBackupProxy() *ProxyQuery {
+	return NewProxyClient(_m.config).QueryBackupProxy(_m)
+}
+
+// QueryDependentProxies queries the "dependent_proxies" edge of the Proxy entity.
+func (_m *Proxy) QueryDependentProxies() *ProxyQuery {
+	return NewProxyClient(_m.config).QueryDependentProxies(_m)
 }
 
 // QueryAccounts queries the "accounts" edge of the Proxy entity.
@@ -219,6 +287,22 @@ func (_m *Proxy) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("port=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Port))
+	builder.WriteString(", ")
+	if v := _m.ExpiresAt; v != nil {
+		builder.WriteString("expires_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	builder.WriteString("fallback_mode=")
+	builder.WriteString(fmt.Sprintf("%v", _m.FallbackMode))
+	builder.WriteString(", ")
+	if v := _m.BackupProxyID; v != nil {
+		builder.WriteString("backup_proxy_id=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	builder.WriteString("expiry_warn_days=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ExpiryWarnDays))
 	builder.WriteString(", ")
 	if v := _m.Username; v != nil {
 		builder.WriteString("username=")

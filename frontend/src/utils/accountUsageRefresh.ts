@@ -1,9 +1,16 @@
 import type { Account } from '@/types'
+import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
 
 export const ACCOUNT_USAGE_DESKTOP_QUERY = '(min-width: 768px)'
 export const ACCOUNT_USAGE_CACHE_TTL = 5 * 60 * 1000
 
-export function canLoadAccountUsage({ platform, type }: Pick<Account, 'platform' | 'type'>): boolean {
+export function getAccountUsageCacheTTL(account: Pick<Account, 'platform' | 'type' | 'credentials' | 'ollama_cloud_usage_eligible'>): number {
+  return isOfficialOllamaCloudAccount(account) ? 15 * 60 * 1000 : ACCOUNT_USAGE_CACHE_TTL
+}
+
+export function canLoadAccountUsage(account: Pick<Account, 'platform' | 'type' | 'credentials' | 'ollama_cloud_usage_eligible'>): boolean {
+  if (isOfficialOllamaCloudAccount(account)) return true
+  const { platform, type } = account
   switch (platform) {
     case 'anthropic': return type === 'oauth' || type === 'setup-token'
     case 'gemini':
@@ -109,9 +116,15 @@ export function buildGrokUsageRefreshKey(account: Pick<Account, 'platform'> & Gr
 }
 
 export function accountUsageIdentity(account: Account): string {
-  return `${account.id}/${account.platform}/${account.type}`
+  const accountType = isOfficialOllamaCloudAccount(account) ? `${account.type}/ollama-cloud` : account.type
+  return `${account.id}/${account.platform}/${accountType}`
 }
 
 export function buildAccountUsageRefreshKey(account: Account): string {
-  return JSON.stringify([accountUsageIdentity(account), buildOpenAIUsageRefreshKey(account), buildGrokUsageRefreshKey(account)])
+  const identity = accountUsageIdentity(account)
+  if (isOfficialOllamaCloudAccount(account)) {
+    const configured = account.credentials_status?.has_session_cookie ?? account.ollama_cloud_session_configured ?? false
+    return JSON.stringify([identity, configured])
+  }
+  return JSON.stringify([identity, buildOpenAIUsageRefreshKey(account), buildGrokUsageRefreshKey(account)])
 }

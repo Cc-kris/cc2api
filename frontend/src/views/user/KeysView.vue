@@ -135,17 +135,43 @@
           </template>
 
           <template #cell-usage="{ row }">
-            <div class="text-sm">
+            <div class="text-sm" :aria-busy="usageLoading || dailyUsageByKey[row.id]?.status === 'loading'">
               <div class="flex items-center gap-1.5">
                 <span class="text-gray-500 dark:text-gray-400">{{ t('keys.today') }}:</span>
-                <span class="font-medium text-gray-900 dark:text-white">
-                  ${{ (usageStats[row.id]?.today_actual_cost ?? 0).toFixed(8) }}
+                <span v-if="usageLoading" class="h-3 w-14 animate-pulse rounded bg-gray-200 dark:bg-dark-600" />
+                <span v-else-if="usageStats[row.id]" class="font-medium text-gray-900 dark:text-white">
+                  ${{ usageStats[row.id].today_actual_cost.toFixed(8) }}
+                </span>
+                <span v-else data-testid="usage-unavailable" :title="t('keys.usageUnavailable')" class="font-medium text-gray-400 dark:text-gray-500">
+                  --
+                </span>
+              </div>
+              <div class="mt-0.5 flex items-center gap-1.5" data-testid="key-daily-usage">
+                <span class="text-gray-500 dark:text-gray-400">{{ t('keys.total') }}:</span>
+                <span
+                  v-if="dailyUsageByKey[row.id]?.status === 'loading' || !dailyUsageByKey[row.id]"
+                  data-testid="daily-usage-loading"
+                  class="h-3 w-14 animate-pulse rounded bg-gray-200 dark:bg-dark-600"
+                />
+                <span
+                  v-else-if="dailyUsageByKey[row.id].status === 'success'"
+                  data-testid="daily-usage-value"
+                  class="font-medium text-gray-900 dark:text-white"
+                >
+                  {{ dailyUsageAmount(row.id) }}
+                </span>
+                <span v-else data-testid="daily-usage-unavailable" class="font-medium text-gray-400 dark:text-gray-500">
+                  --
                 </span>
               </div>
               <div class="mt-0.5 flex items-center gap-1.5">
-                <span class="text-gray-500 dark:text-gray-400">{{ t('keys.total') }}:</span>
-                <span class="font-medium text-gray-900 dark:text-white">
-                  ${{ (usageStats[row.id]?.total_actual_cost ?? 0).toFixed(8) }}
+                <span class="text-gray-500 dark:text-gray-400">{{ t('common.total') }}:</span>
+                <span v-if="usageLoading" class="h-3 w-14 animate-pulse rounded bg-gray-200 dark:bg-dark-600" />
+                <span v-else-if="usageStats[row.id]" class="font-medium text-gray-900 dark:text-white">
+                  ${{ usageStats[row.id].total_actual_cost.toFixed(8) }}
+                </span>
+                <span v-else data-testid="usage-unavailable" :title="t('keys.usageUnavailable')" class="font-medium text-gray-400 dark:text-gray-500">
+                  --
                 </span>
               </div>
               <!-- Quota progress (if quota is set) -->
@@ -405,10 +431,20 @@
         </div>
 
         <div>
+          <label class="input-label">{{ t('keys.providerLabel') }}</label>
+          <Select
+            v-model="selectedProvider"
+            :options="providerOptions"
+            :aria-label="t('keys.providerLabel')"
+            data-testid="key-form-provider"
+          />
+        </div>
+
+        <div>
           <label class="input-label">{{ t('keys.groupLabel') }}</label>
           <Select
             v-model="formData.group_id"
-            :options="groupOptions"
+            :options="formGroupOptions"
             :placeholder="t('keys.selectGroup')"
             :searchable="true"
             :search-placeholder="t('keys.searchGroup')"
@@ -432,6 +468,7 @@
                 :subscription-type="(option as unknown as GroupOption).subscriptionType"
                 :rate-multiplier="(option as unknown as GroupOption).rate"
                 :user-rate-multiplier="(option as unknown as GroupOption).userRate"
+                :peak-rate="(option as unknown as GroupOption)"
                 :description="(option as unknown as GroupOption).description"
                 :selected="selected"
               />
@@ -927,6 +964,7 @@
       :base-url="publicSettings?.api_base_url || ''"
       :platform="selectedKey?.group?.platform || null"
       :allow-messages-dispatch="selectedKey?.group?.allow_messages_dispatch || false"
+      :claude-code-only="selectedKey?.group?.claude_code_only || false"
       @close="closeUseKeyModal"
     />
 
@@ -1027,6 +1065,7 @@
               :subscription-type="option.subscriptionType"
               :rate-multiplier="option.rate"
               :user-rate-multiplier="option.userRate"
+              :peak-rate="option"
               :description="option.description"
               :selected="
                 selectedKeyForGroup?.group_id === option.value ||
@@ -1045,7 +1084,7 @@
 </template>
 
 <script setup lang="ts">
-	import { ref, computed, onMounted, onUnmounted, type ComponentPublicInstance } from 'vue'
+	import { ref, computed, watch, onMounted, onUnmounted, type ComponentPublicInstance } from 'vue'
 	import { useI18n } from 'vue-i18n'
 	import { useAppStore } from '@/stores/app'
 	import { useOnboardingStore } from '@/stores/onboarding'
@@ -1074,6 +1113,7 @@ import type { BatchApiKeyUsageStats } from '@/api/usage'
 import { formatDateTime } from '@/utils/format'
 import { validateAPIKeyLimits } from '@/utils/apiKeyValidation'
 import { maskApiKey } from '@/utils/maskApiKey'
+import { filterKeyGroupsByProvider, getKeyGroupProvider, keyGroupProviders, validKeyGroupForProvider, type KeyGroupProvider } from '@/utils/keyGroupProviders'
 import {
   buildCcSwitchImportDeeplink,
   type CcSwitchClientType
@@ -1094,6 +1134,10 @@ interface GroupOption {
   userRate: number | null
   subscriptionType: SubscriptionType
   platform: GroupPlatform
+  peak_rate_enabled?: boolean
+  peak_start?: string
+  peak_end?: string
+  peak_rate_multiplier?: number
 }
 
 const appStore = useAppStore()
@@ -1120,6 +1164,15 @@ const submitting = ref(false)
 const now = ref(new Date())
 let resetTimer: ReturnType<typeof setInterval> | null = null
 const usageStats = ref<Record<string, BatchApiKeyUsageStats>>({})
+const usageLoading = ref(false)
+const usageStatsStatus = ref<'idle' | 'loading' | 'success' | 'error'>('idle')
+type DailyUsageState =
+  | { status: 'loading' }
+  | { status: 'success'; actualCost: number }
+  | { status: 'error' }
+const dailyUsageByKey = ref<Record<number, DailyUsageState>>({})
+const DAILY_USAGE_CONCURRENCY = 4
+let dailyUsageRequestGeneration = 0
 const userGroupRates = ref<Record<number, number>>({})
 
 const pagination = ref({
@@ -1251,9 +1304,28 @@ const groupOptions = computed(() =>
     rate: group.rate_multiplier,
     userRate: userGroupRates.value[group.id] ?? null,
     subscriptionType: group.subscription_type,
-    platform: group.platform
+    platform: group.platform,
+    // 高峰倍率展示（V09-R07 / AC17）
+    peak_rate_enabled: group.peak_rate_enabled,
+    peak_start: group.peak_start,
+    peak_end: group.peak_end,
+    peak_rate_multiplier: group.peak_rate_multiplier
   }))
 )
+
+const selectedProvider = ref<KeyGroupProvider | ''>('')
+const providerOptions = computed(() => [
+  { value: '', label: t('keys.allProviders') },
+  ...keyGroupProviders(groups.value).map(provider => ({ value: provider, label: t(`keys.providers.${provider}`) }))
+])
+const formGroupOptions = computed(() => {
+  const allowedIds = new Set(filterKeyGroupsByProvider(groups.value, selectedProvider.value).map(group => group.id))
+  return groupOptions.value.filter(option => allowedIds.has(option.value))
+})
+
+watch(selectedProvider, () => {
+  formData.value.group_id = validKeyGroupForProvider(groups.value, selectedProvider.value, formData.value.group_id)
+}, { flush: 'sync' })
 
 // Group dropdown search
 const groupSearchQuery = ref('')
@@ -1276,18 +1348,75 @@ const copyToClipboard = async (text: string, keyId: number) => {
   }
 }
 
+const dailyUsageAmount = (keyId: number): string => {
+  const usage = dailyUsageByKey.value[keyId]
+  return usage?.status === 'success' ? `$${usage.actualCost.toFixed(8)}` : '--'
+}
+
 const isAbortError = (error: unknown) => {
   if (!error || typeof error !== 'object') return false
   const { name, code } = error as { name?: string; code?: string }
   return name === 'AbortError' || code === 'ERR_CANCELED'
 }
 
+const loadUsageStats = async (keyIds: number[], signal: AbortSignal) => {
+  usageLoading.value = true
+  usageStatsStatus.value = 'loading'
+  try {
+    const response = await usageAPI.getDashboardApiKeysUsage(keyIds, { signal })
+    if (!signal.aborted) {
+      usageStats.value = response.stats
+      usageStatsStatus.value = 'success'
+    }
+  } catch (error) {
+    if (!signal.aborted && !isAbortError(error)) {
+      usageStatsStatus.value = 'error'
+      console.error('Failed to load usage stats:', error)
+    }
+  } finally {
+    if (!signal.aborted) usageLoading.value = false
+  }
+}
+
+const loadDailyUsageStats = async (keyIds: number[], signal: AbortSignal, generation: number) => {
+  let nextIndex = 0
+  const isCurrent = () => !signal.aborted && generation === dailyUsageRequestGeneration
+
+  const worker = async () => {
+    while (isCurrent()) {
+      const index = nextIndex++
+      if (index >= keyIds.length) return
+
+      const keyId = keyIds[index]
+      try {
+        const response = await usageAPI.getMyApiKeyDailyUsage(keyId, 30, { signal })
+        if (!isCurrent()) return
+        if (!Array.isArray(response.items) || response.items.some(point => !Number.isFinite(point.actual_cost))) {
+          throw new Error('Invalid daily API key usage response')
+        }
+        const actualCost = response.items.reduce((sum, point) => sum + point.actual_cost, 0)
+        if (!Number.isFinite(actualCost)) throw new Error('Invalid daily API key actual cost')
+        dailyUsageByKey.value = { ...dailyUsageByKey.value, [keyId]: { status: 'success', actualCost } }
+      } catch (error) {
+        if (!isCurrent()) return
+        if (!isAbortError(error)) console.error('Failed to load 30-day API key usage:', error)
+        dailyUsageByKey.value = { ...dailyUsageByKey.value, [keyId]: { status: 'error' } }
+      }
+    }
+  }
+
+  const workerCount = Math.min(DAILY_USAGE_CONCURRENCY, keyIds.length)
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+}
+
 const loadApiKeys = async () => {
   abortController?.abort()
+  const requestGeneration = ++dailyUsageRequestGeneration
   const controller = new AbortController()
   abortController = controller
   const { signal } = controller
   loading.value = true
+  usageLoading.value = false
   try {
     // Build filters
     const filters: {
@@ -1310,29 +1439,23 @@ const loadApiKeys = async () => {
     apiKeys.value = response.items
     pagination.value.total = response.total
     pagination.value.pages = response.pages
+    usageStats.value = {}
+    usageStatsStatus.value = 'idle'
+    dailyUsageByKey.value = Object.fromEntries(
+      response.items.map(key => [key.id, { status: 'loading' as const }])
+    )
 
-    // Load usage stats for all API keys in the list
     if (response.items.length > 0) {
-      const keyIds = response.items.map((k) => k.id)
-      try {
-        const usageResponse = await usageAPI.getDashboardApiKeysUsage(keyIds, { signal })
-        if (signal.aborted) return
-        usageStats.value = usageResponse.stats
-      } catch (e) {
-        if (!isAbortError(e)) {
-          console.error('Failed to load usage stats:', e)
-        }
-      }
+      const visibleKeyIds = response.items.map(key => key.id)
+      void loadUsageStats(visibleKeyIds, signal)
+      void loadDailyUsageStats(visibleKeyIds, signal, requestGeneration)
     }
   } catch (error) {
-    if (isAbortError(error)) {
-      return
+    if (!signal.aborted && !isAbortError(error)) {
+      appStore.showError(t('keys.failedToLoad'))
     }
-    appStore.showError(t('keys.failedToLoad'))
   } finally {
-    if (abortController === controller) {
-      loading.value = false
-    }
+    if (!signal.aborted) loading.value = false
   }
 }
 
@@ -1389,6 +1512,8 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
 }
 
 const editKey = (key: ApiKey) => {
+  const platform = key.group?.platform || groups.value.find(group => group.id === key.group_id)?.platform
+  selectedProvider.value = platform ? getKeyGroupProvider(platform) : ''
   selectedKey.value = key
   const hasIPRestriction = (key.ip_whitelist?.length > 0) || (key.ip_blacklist?.length > 0)
   const hasExpiration = !!key.expires_at
@@ -1617,6 +1742,7 @@ const handleDelete = async () => {
 }
 
 const closeModals = () => {
+  selectedProvider.value = ''
   showCreateModal.value = false
   showEditModal.value = false
   selectedKey.value = null
@@ -1796,6 +1922,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  dailyUsageRequestGeneration++
+  abortController?.abort()
   document.removeEventListener('click', closeGroupSelector)
   if (resetTimer) clearInterval(resetTimer)
 })

@@ -20,8 +20,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -73,6 +75,7 @@ type AccountHandler struct {
 	rpmCache                service.RPMCache
 	tokenCacheInvalidator   service.TokenCacheInvalidator
 	claudeResetCredits      claudeResetReader
+	cfg                     *config.Config
 }
 
 func (h *AccountHandler) SetGrokServices(oauth service.GrokOAuthTokenService, prober grokImportProber) {
@@ -222,6 +225,7 @@ type CheckMixedChannelRequest struct {
 type AccountWithConcurrency struct {
 	SchedulerScores []service.AccountSchedulerGroupScore `json:"scheduler_scores,omitempty"`
 	*dto.Account
+	simpleMode         bool
 	CurrentConcurrency int    `json:"current_concurrency"`
 	TestStatus         string `json:"test_status,omitempty"`
 	TestStatusCode     int    `json:"test_status_code,omitempty"`
@@ -237,6 +241,7 @@ const accountListGroupUngroupedQueryValue = "ungrouped"
 func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, account *service.Account) AccountWithConcurrency {
 	item := AccountWithConcurrency{
 		Account:            dto.AccountFromService(account),
+		simpleMode:         h.isSimpleMode(),
 		CurrentConcurrency: 0,
 	}
 	if account == nil {
@@ -314,7 +319,11 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	accounts, total, err := h.adminService.ListAccounts(c.Request.Context(), page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
+	ctx := c.Request.Context()
+	if h.isSimpleMode() {
+		ctx = service.ContextWithBasicAccountGroupRefs(ctx)
+	}
+	accounts, total, err := h.adminService.ListAccounts(ctx, page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder, lite)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -404,44 +413,58 @@ func (h *AccountHandler) List(c *gin.Context) {
 	}
 
 	var schedulerScores map[int64][]service.AccountSchedulerGroupScore
-	if c.Query("include_scheduler_score") == "true" && h.rateLimitService != nil {
+	includeSchedulerScore := parseBoolQueryWithDefault(c.Query("include_scheduler_score"), false)
+	if includeSchedulerScore && !h.isSimpleMode() && h.rateLimitService != nil && pageHasOpenAIAccount(accounts) {
 		schedulerScores = h.rateLimitService.PreviewOpenAISchedulerScores(c.Request.Context(), accounts, h.concurrencyService)
 	}
-	// Build response with concurrency info
-	result := make([]AccountWithConcurrency, len(accounts))
-	for i := range accounts {
-		acc := &accounts[i]
-		item := AccountWithConcurrency{
-			Account:            dto.AccountFromService(acc),
-			CurrentConcurrency: concurrencyCounts[acc.ID],
-			SchedulerScores:    schedulerScores[acc.ID],
-		}
-
-		// 添加窗口费用（仅当启用时）
-		if windowCosts != nil {
-			if cost, ok := windowCosts[acc.ID]; ok {
-				item.CurrentWindowCost = &cost
+	var payload any
+	if lite {
+		rows := buildLiteAccountListRows(accounts, concurrencyCounts, schedulerScores, windowCosts, activeSessions, rpmCounts)
+		if h.isSimpleMode() {
+			for i := range rows {
+				rows[i].Groups, rows[i].GroupIDs = simpleModeServiceGroupRefs(&accounts[i])
 			}
 		}
-
-		// 添加活跃会话数（仅当启用时）
-		if activeSessions != nil {
-			if count, ok := activeSessions[acc.ID]; ok {
-				item.ActiveSessions = &count
+		payload = rows
+	} else {
+		// Build response with concurrency info
+		result := make([]AccountWithConcurrency, len(accounts))
+		for i := range accounts {
+			acc := &accounts[i]
+			item := AccountWithConcurrency{
+				Account:            dto.AccountFromService(acc),
+				simpleMode:         h.isSimpleMode(),
+				CurrentConcurrency: concurrencyCounts[acc.ID],
+				SchedulerScores:    schedulerScores[acc.ID],
 			}
-		}
 
-		// 添加 RPM 计数（仅当启用时）
-		if rpmCounts != nil {
-			if rpm, ok := rpmCounts[acc.ID]; ok {
-				item.CurrentRPM = &rpm
+			// 添加窗口费用（仅当启用时）
+			if windowCosts != nil {
+				if cost, ok := windowCosts[acc.ID]; ok {
+					item.CurrentWindowCost = &cost
+				}
 			}
-		}
 
-		result[i] = item
+			// 添加活跃会话数（仅当启用时）
+			if activeSessions != nil {
+				if count, ok := activeSessions[acc.ID]; ok {
+					item.ActiveSessions = &count
+				}
+			}
+
+			// 添加 RPM 计数（仅当启用时）
+			if rpmCounts != nil {
+				if rpm, ok := rpmCounts[acc.ID]; ok {
+					item.CurrentRPM = &rpm
+				}
+			}
+
+			result[i] = item
+		}
+		payload = result
 	}
 
-	etag := buildAccountsListETag(result, total, page, pageSize, platform, accountType, status, search, lite)
+	etag := buildAccountsListETag(payload, total, page, pageSize, platform, accountType, status, search, lite)
 	if etag != "" {
 		c.Header("ETag", etag)
 		c.Header("Vary", "If-None-Match")
@@ -451,26 +474,81 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	response.Paginated(c, result, total, page, pageSize)
+	response.Paginated(c, payload, total, page, pageSize)
+}
+
+// pageHasOpenAIAccount reports whether the page contains any OpenAI account.
+// Scheduler scores are only previewed when this is true.
+func pageHasOpenAIAccount(accounts []service.Account) bool {
+	for i := range accounts {
+		if accounts[i].IsOpenAI() {
+			return true
+		}
+	}
+	return false
+}
+
+// AccountListItemWithConcurrency is the row envelope of the lite account list.
+// It carries the compact dto.AccountListItem, never the full dto.Account.
+type AccountListItemWithConcurrency struct {
+	SchedulerScores []service.AccountSchedulerGroupScore `json:"scheduler_scores,omitempty"`
+	*dto.AccountListItem
+	Groups             []simpleModeGroupReference `json:"groups,omitempty"`
+	CurrentConcurrency int                        `json:"current_concurrency"`
+	CurrentWindowCost  *float64                   `json:"current_window_cost,omitempty"`
+	ActiveSessions     *int                       `json:"active_sessions,omitempty"`
+	CurrentRPM         *int                       `json:"current_rpm,omitempty"`
+}
+
+// buildLiteAccountListRows maps accounts to compact rows using the runtime
+// counters already gathered for the page.
+func buildLiteAccountListRows(
+	accounts []service.Account,
+	concurrencyCounts map[int64]int,
+	schedulerScores map[int64][]service.AccountSchedulerGroupScore,
+	windowCosts map[int64]float64,
+	activeSessions map[int64]int,
+	rpmCounts map[int64]int,
+) []AccountListItemWithConcurrency {
+	rows := make([]AccountListItemWithConcurrency, len(accounts))
+	for i := range accounts {
+		acc := &accounts[i]
+		row := AccountListItemWithConcurrency{
+			AccountListItem:    dto.AccountListItemFromService(acc),
+			CurrentConcurrency: concurrencyCounts[acc.ID],
+			SchedulerScores:    schedulerScores[acc.ID],
+		}
+		if cost, ok := windowCosts[acc.ID]; ok {
+			row.CurrentWindowCost = &cost
+		}
+		if count, ok := activeSessions[acc.ID]; ok {
+			row.ActiveSessions = &count
+		}
+		if rpm, ok := rpmCounts[acc.ID]; ok {
+			row.CurrentRPM = &rpm
+		}
+		rows[i] = row
+	}
+	return rows
 }
 
 func buildAccountsListETag(
-	items []AccountWithConcurrency,
+	items any,
 	total int64,
 	page, pageSize int,
 	platform, accountType, status, search string,
 	lite bool,
 ) string {
 	payload := struct {
-		Total       int64                    `json:"total"`
-		Page        int                      `json:"page"`
-		PageSize    int                      `json:"page_size"`
-		Platform    string                   `json:"platform"`
-		AccountType string                   `json:"type"`
-		Status      string                   `json:"status"`
-		Search      string                   `json:"search"`
-		Lite        bool                     `json:"lite"`
-		Items       []AccountWithConcurrency `json:"items"`
+		Total       int64  `json:"total"`
+		Page        int    `json:"page"`
+		PageSize    int    `json:"page_size"`
+		Platform    string `json:"platform"`
+		AccountType string `json:"type"`
+		Status      string `json:"status"`
+		Search      string `json:"search"`
+		Lite        bool   `json:"lite"`
+		Items       any    `json:"items"`
 	}{
 		Total:       total,
 		Page:        page,
@@ -507,6 +585,45 @@ func ifNoneMatchMatched(ifNoneMatch, etag string) bool {
 		}
 	}
 	return false
+}
+
+type ApplyOAuthCredentialsRequest struct {
+	Credentials map[string]any `json:"credentials" binding:"required"`
+	Extra       map[string]any `json:"extra"`
+}
+
+// ApplyOAuthCredentials stores OAuth-issued credentials without running provider enrichment calls.
+// POST /api/v1/admin/accounts/:id/apply-oauth-credentials
+func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || accountID <= 0 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+
+	var req ApplyOAuthCredentialsRequest
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.Credentials) == 0 {
+		response.BadRequest(c, "credentials is required")
+		return
+	}
+	account, err := h.adminService.GetAccount(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	updated, err := h.applyOAuthCredentials(c.Request.Context(), account, req)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), updated))
+}
+
+func (h *AccountHandler) applyOAuthCredentials(ctx context.Context, account *service.Account, req ApplyOAuthCredentialsRequest) (*service.Account, error) {
+	if err := h.adminService.ApplyOAuthCredentials(ctx, account, req.Credentials, req.Extra, h.tokenCacheInvalidator); err != nil {
+		return nil, err
+	}
+	return h.adminService.GetAccount(ctx, account.ID)
 }
 
 // GetByID handles getting an account by ID
@@ -726,6 +843,13 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": gin.H{"type": "invalid_account_configuration", "message": err.Error()}})
 		return
 	}
+	if h.isSimpleMode() && req.GroupIDs != nil {
+		if err := h.validateSimpleModeNewGroupIDs(c.Request.Context(), existingAccount, *req.GroupIDs); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		req.GroupIDs = preserveSimpleModeCompositeGroupIDs(existingAccount, req.GroupIDs)
+	}
 
 	account, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
 		Name:                               req.Name,
@@ -868,6 +992,25 @@ func (h *AccountHandler) Delete(c *gin.Context) {
 	}
 
 	response.Success(c, gin.H{"message": "Account deleted successfully"})
+}
+
+type BatchDeleteAccountsRequest struct {
+	AccountIDs []int64 `json:"account_ids" binding:"required,min=1"`
+}
+
+// BatchDelete deletes a validated set of accounts with bounded concurrency.
+func (h *AccountHandler) BatchDelete(c *gin.Context) {
+	var req BatchDeleteAccountsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid account IDs")
+		return
+	}
+	result, err := h.adminService.BatchDeleteAccounts(c.Request.Context(), req.AccountIDs)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
 }
 
 // TestAccountRequest represents the request body for testing an account
@@ -1019,7 +1162,7 @@ func (h *AccountHandler) BatchTestActive(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Account test service not available")
 		return
 	}
-	accounts, _, err := h.adminService.ListAccounts(c.Request.Context(), 1, 10000, "", "", service.StatusActive, "", 0, "", "id", "asc")
+	accounts, _, err := h.adminService.ListAccounts(c.Request.Context(), 1, 10000, "", "", service.StatusActive, "", 0, "", "id", "asc", false)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -1254,12 +1397,8 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 	var newCredentials map[string]any
 
 	if account.IsOpenAI() {
-		tokenInfo, err := h.openaiOAuthService.RefreshAccountToken(ctx, account)
+		tokenInfo, err := h.openaiOAuthService.RefreshAccountTokenForUpdate(ctx, account)
 		if err != nil {
-			// 刷新失败但 access_token 可能仍有效，尝试设置隐私
-			service.AfterAccountCommit(ctx, func(committed context.Context) {
-				h.adminService.EnsureOpenAIPrivacy(committed, account)
-			})
 			return nil, "", err
 		}
 
@@ -1322,17 +1461,7 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 
 		// 如果 project_id 获取失败，更新凭证但不标记为 error
 		if tokenInfo.ProjectIDMissing {
-			updatedAccount, updateErr := h.adminService.UpdateAccount(ctx, account.ID, &service.UpdateAccountInput{
-				Credentials: newCredentials,
-			})
-			if updateErr != nil {
-				return nil, "", fmt.Errorf("failed to update credentials: %w", updateErr)
-			}
-			h.invalidateScopedAccountToken(ctx, updatedAccount)
-			service.AfterAccountCommit(ctx, func(committed context.Context) {
-				h.adminService.EnsureAntigravityPrivacy(committed, updatedAccount)
-			})
-			return updatedAccount, "missing_project_id_temporary", nil
+			return h.persistAntigravityProjectIDMissingRefresh(ctx, account.ID, newCredentials)
 		}
 
 		// 成功获取到 project_id，如果之前是 missing_project_id 错误则清除
@@ -1374,21 +1503,60 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 		return nil, "", err
 	}
 
+	if err := validateRefreshedAccountPersistence(account.ID, updatedAccount); err != nil {
+		return nil, "", err
+	}
+
 	service.AfterAccountCommit(ctx, func(ctx context.Context) {
 		// 刷新成功后，清除 token 缓存，确保下次请求使用新 token
 		if h.tokenCacheInvalidator != nil {
 			if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(ctx, updatedAccount); invalidateErr != nil {
-				log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", updatedAccount.ID, invalidateErr)
+				log.Printf("[WARN] Failed to invalidate token cache for account %d", updatedAccount.ID)
 			}
 		}
 
-		// OpenAI OAuth: 刷新成功后检查并设置 privacy_mode
-		h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
-		// Antigravity OAuth: 刷新成功后检查并设置 privacy_mode
-		h.adminService.EnsureAntigravityPrivacy(ctx, updatedAccount)
+		if updatedAccount.NeedsOpenAIPrivacy() {
+			h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
+		} else if updatedAccount.Platform == service.PlatformAntigravity {
+			h.adminService.EnsureAntigravityPrivacy(ctx, updatedAccount)
+		}
 	})
 
 	return updatedAccount, "", nil
+}
+
+func (h *AccountHandler) persistAntigravityProjectIDMissingRefresh(ctx context.Context, expectedID int64, credentials map[string]any) (*service.Account, string, error) {
+	updatedAccount, err := h.adminService.UpdateAccount(ctx, expectedID, &service.UpdateAccountInput{
+		Credentials: credentials,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to update credentials: %w", err)
+	}
+	if err := validateRefreshedAccountPersistence(expectedID, updatedAccount); err != nil {
+		return nil, "", err
+	}
+
+	h.invalidateScopedAccountToken(ctx, updatedAccount)
+	service.AfterAccountCommit(ctx, func(committed context.Context) {
+		h.adminService.EnsureAntigravityPrivacy(committed, updatedAccount)
+	})
+	return updatedAccount, "missing_project_id_temporary", nil
+}
+
+func validateRefreshedAccountPersistence(expectedID int64, updated *service.Account) error {
+	if expectedID <= 0 || updated == nil || updated.ID <= 0 || updated.ID != expectedID {
+		return errors.New("account refresh did not return the updated account")
+	}
+	return nil
+}
+
+func respondAccountRefreshError(c *gin.Context, account *service.Account, err error) {
+	if account.IsOpenAIUserOAuth() {
+		// Provider errors may contain a complete token response, including metadata.
+		response.ErrorWithDetails(c, infraerrors.Code(err), service.RefreshFailureSummary(err), "OPENAI_OAUTH_TOKEN_REFRESH_FAILED", nil)
+		return
+	}
+	response.ErrorFrom(c, err)
 }
 
 // Refresh handles refreshing account credentials
@@ -1409,7 +1577,7 @@ func (h *AccountHandler) Refresh(c *gin.Context) {
 
 	updatedAccount, warning, err := h.refreshSingleAccount(c.Request.Context(), account)
 	if err != nil {
-		response.ErrorFrom(c, err)
+		respondAccountRefreshError(c, account, err)
 		return
 	}
 
@@ -1457,6 +1625,23 @@ func (h *AccountHandler) GetStats(c *gin.Context) {
 
 // ClearError handles clearing account error
 // POST /api/v1/admin/accounts/:id/clear-error
+// RestoreProxy moves an account back to the proxy it was moved off by expiry fallback.
+// POST /api/v1/admin/accounts/:id/proxy/restore
+func (h *AccountHandler) RestoreProxy(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+
+	account, err := h.adminService.RestoreAccountProxy(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+}
+
 func (h *AccountHandler) ClearError(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -1580,16 +1765,36 @@ func (h *AccountHandler) BatchRefresh(c *gin.Context) {
 		response.BadRequest(c, "account_ids is required")
 		return
 	}
-
-	ctx := c.Request.Context()
-
-	accounts, err := h.adminService.GetAccountsByIDs(ctx, req.AccountIDs)
+	actorDigest := sha256.Sum256([]byte(adminActorScope(c)))
+	scope := "admin.accounts.batch_refresh:" + hex.EncodeToString(actorDigest[:])
+	if strings.TrimSpace(c.GetHeader("Idempotency-Key")) == "" {
+		data, err := h.batchRefreshAccounts(c.Request.Context(), req.AccountIDs)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, data)
+		return
+	}
+	result, err := executeAdminIdempotent(c, scope, req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+		return h.batchRefreshAccounts(ctx, req.AccountIDs)
+	})
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if result != nil && result.Replayed {
+		c.Header("X-Idempotency-Replayed", "true")
+	}
+	response.Success(c, result.Data)
+}
 
-	// 建立已获取账号的 ID 集合，检测缺失的 ID
+func (h *AccountHandler) batchRefreshAccounts(ctx context.Context, accountIDs []int64) (any, error) {
+	accounts, err := h.adminService.GetAccountsByIDs(ctx, accountIDs)
+	if err != nil {
+		return nil, err
+	}
+
 	foundIDs := make(map[int64]bool, len(accounts))
 	for _, acc := range accounts {
 		if acc != nil {
@@ -1603,61 +1808,54 @@ func (h *AccountHandler) BatchRefresh(c *gin.Context) {
 
 	var mu sync.Mutex
 	var successCount, failedCount int
+	successIDs := make([]int64, 0, len(accountIDs))
+	failedIDs := make([]int64, 0, len(accountIDs))
 	var errors []gin.H
 	var warnings []gin.H
 
-	// 将不存在的账号 ID 标记为失败
-	for _, id := range req.AccountIDs {
+	for _, id := range accountIDs {
 		if !foundIDs[id] {
 			failedCount++
-			errors = append(errors, gin.H{
-				"account_id": id,
-				"error":      "account not found",
-			})
+			failedIDs = append(failedIDs, id)
+			errors = append(errors, gin.H{"account_id": id, "error": "account not found"})
 		}
 	}
 
-	// 注意：所有 goroutine 必须 return nil，避免 errgroup cancel 其他并发任务
 	for _, account := range accounts {
-		acc := account // 闭包捕获
+		acc := account
 		if acc == nil {
 			continue
 		}
 		g.Go(func() error {
-			_, warning, err := h.refreshSingleAccount(gctx, acc)
+			_, warning, refreshErr := h.refreshSingleAccount(gctx, acc)
 			mu.Lock()
-			if err != nil {
+			defer mu.Unlock()
+			if refreshErr != nil {
 				failedCount++
-				errors = append(errors, gin.H{
-					"account_id": acc.ID,
-					"error":      err.Error(),
-				})
-			} else {
-				successCount++
-				if warning != "" {
-					warnings = append(warnings, gin.H{
-						"account_id": acc.ID,
-						"warning":    warning,
-					})
-				}
+				failedIDs = append(failedIDs, acc.ID)
+				errors = append(errors, gin.H{"account_id": acc.ID, "error": service.RefreshFailureSummary(refreshErr)})
+				return nil
 			}
-			mu.Unlock()
+			successCount++
+			successIDs = append(successIDs, acc.ID)
+			if warning != "" {
+				warnings = append(warnings, gin.H{"account_id": acc.ID, "warning": warning})
+			}
 			return nil
 		})
 	}
-
 	if err := g.Wait(); err != nil {
-		response.ErrorFrom(c, err)
-		return
+		return nil, err
 	}
-
-	response.Success(c, gin.H{
-		"total":    len(req.AccountIDs),
-		"success":  successCount,
-		"failed":   failedCount,
-		"errors":   errors,
-		"warnings": warnings,
-	})
+	sort.Slice(successIDs, func(i, j int) bool { return successIDs[i] < successIDs[j] })
+	sort.Slice(failedIDs, func(i, j int) bool { return failedIDs[i] < failedIDs[j] })
+	sort.Slice(errors, func(i, j int) bool { return errors[i]["account_id"].(int64) < errors[j]["account_id"].(int64) })
+	sort.Slice(warnings, func(i, j int) bool { return warnings[i]["account_id"].(int64) < warnings[j]["account_id"].(int64) })
+	return gin.H{
+		"total": len(accountIDs), "success": successCount, "failed": failedCount,
+		"success_ids": successIDs, "failed_ids": failedIDs,
+		"errors": errors, "warnings": warnings,
+	}, nil
 }
 
 // BatchCreate handles batch creating accounts
@@ -3002,11 +3200,19 @@ func (h *AccountHandler) fetchAntigravityUpstreamModels(ctx context.Context, acc
 	if err != nil {
 		return nil, err
 	}
-	ids := make([]string, 0, len(resp.Models))
-	for id := range resp.Models {
-		ids = append(ids, normalizeModelID(id))
+	models := make([]upstreamModelInfo, 0, len(resp.Models))
+	for id, info := range resp.Models {
+		normalizedID := normalizeModelID(id)
+		if normalizedID == "" {
+			continue
+		}
+		displayName := strings.TrimSpace(info.DisplayName)
+		if displayName == "" {
+			displayName = antigravity.GetModelDisplayName(normalizedID)
+		}
+		models = append(models, upstreamModelInfo{ID: normalizedID, Type: "model", DisplayName: displayName, CreatedAt: ""})
 	}
-	return modelInfosFromIDs(ids), nil
+	return sortUpstreamModels(models), nil
 }
 
 func (h *AccountHandler) fetchAntigravityStaticUpstreamModels(ctx context.Context, account *service.Account) ([]upstreamModelInfo, error) {
@@ -3139,18 +3345,26 @@ func normalizeModelID(id string) string {
 }
 
 func modelInfosFromIDs(ids []string) []upstreamModelInfo {
-	seen := make(map[string]struct{}, len(ids))
 	out := make([]upstreamModelInfo, 0, len(ids))
 	for _, id := range ids {
 		id = normalizeModelID(id)
 		if id == "" {
 			continue
 		}
-		if _, ok := seen[id]; ok {
+		out = append(out, upstreamModelInfo{ID: id, Type: "model", DisplayName: antigravity.GetModelDisplayName(id), CreatedAt: ""})
+	}
+	return sortUpstreamModels(out)
+}
+
+func sortUpstreamModels(models []upstreamModelInfo) []upstreamModelInfo {
+	seen := make(map[string]struct{}, len(models))
+	out := make([]upstreamModelInfo, 0, len(models))
+	for _, model := range models {
+		if _, ok := seen[model.ID]; ok {
 			continue
 		}
-		seen[id] = struct{}{}
-		out = append(out, upstreamModelInfo{ID: id, Type: "model", DisplayName: id, CreatedAt: ""})
+		seen[model.ID] = struct{}{}
+		out = append(out, model)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
@@ -3193,6 +3407,45 @@ func isGeminiModelFamily(modelID string) bool {
 		strings.Contains(modelID, "google.gemini")
 }
 
+func denyModelPreview(c *gin.Context) {
+	middleware2.AbortWithError(c, http.StatusForbidden, "FORBIDDEN", "管理密钥未获此操作权限")
+}
+
+// SyncUpstreamModelsPreview handles POST /api/v1/admin/accounts/models/sync-upstream-preview.
+func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
+	if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		denyModelPreview(c)
+		return
+	}
+	var input service.ModelPreviewInput
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid model preview request", "invalid_request", nil)
+		return
+	}
+	catalog, err := h.accountTestService.PreviewUpstreamModels(c.Request.Context(), input, h.adminService)
+	writeModelPreviewResult(c, catalog, err)
+}
+
+func writeModelPreviewResult(c *gin.Context, catalog *service.UpstreamModelCatalog, err error) {
+	if err == nil {
+		response.Success(c, catalog)
+		return
+	}
+	var syncErr *service.UpstreamModelSyncError
+	if errors.As(err, &syncErr) {
+		switch syncErr.Kind {
+		case service.UpstreamModelSyncErrorConfiguration, service.UpstreamModelSyncErrorUnsupported:
+			response.ErrorWithDetails(c, http.StatusBadRequest, syncErr.SafeMessage(), string(syncErr.Kind), nil)
+			return
+		}
+	}
+	// Never log a transport error, request URL or upstream-controlled text.
+	slog.Warn("upstream_model_preview_failed", "kind", service.UpstreamModelSyncErrorUpstream)
+	response.ErrorWithDetails(c, http.StatusBadGateway, "Failed to preview upstream models", string(service.UpstreamModelSyncErrorUpstream), nil)
+}
+
 // SyncUpstreamModels handles syncing live supported models from an account's upstream.
 // POST /api/v1/admin/accounts/:id/models/sync-upstream
 func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
@@ -3217,6 +3470,7 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 	if err != nil {
 		var syncErr *service.UpstreamModelSyncError
 		if errors.As(err, &syncErr) {
+			slog.Warn("sync_upstream_models_failed", "account_id", accountID, "kind", syncErr.Kind, "status_code", syncErr.StatusCode)
 			switch syncErr.Kind {
 			case service.UpstreamModelSyncErrorInternal:
 				response.InternalError(c, syncErr.SafeMessage())
@@ -3355,7 +3609,7 @@ func (h *AccountHandler) BatchRefreshTier(c *gin.Context) {
 	accounts := make([]*service.Account, 0)
 
 	if len(req.AccountIDs) == 0 {
-		allAccounts, _, err := h.adminService.ListAccounts(ctx, 1, 10000, "gemini", "oauth", "", "", 0, "", "name", "asc")
+		allAccounts, _, err := h.adminService.ListAccounts(ctx, 1, 10000, "gemini", "oauth", "", "", 0, "", "name", "asc", false)
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
@@ -3406,7 +3660,7 @@ func (h *AccountHandler) BatchRefreshTier(c *gin.Context) {
 				failedCount++
 				errors = append(errors, gin.H{
 					"account_id": acc.ID,
-					"error":      err.Error(),
+					"error":      service.RefreshFailureSummary(err),
 				})
 				mu.Unlock()
 				return nil
@@ -3422,7 +3676,7 @@ func (h *AccountHandler) BatchRefreshTier(c *gin.Context) {
 				failedCount++
 				errors = append(errors, gin.H{
 					"account_id": acc.ID,
-					"error":      updateErr.Error(),
+					"error":      "failed to save Gemini tier",
 				})
 			} else {
 				successCount++

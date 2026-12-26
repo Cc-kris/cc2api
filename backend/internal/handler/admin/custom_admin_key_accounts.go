@@ -87,6 +87,10 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 		return
 	}
 	c.Abort()
+	if c.Request.Method+" "+path == adminaccess.ModelPreviewRoute {
+		denyModelPreview(c)
+		return
+	}
 	base := "/api/v1/admin/accounts"
 	// 静态默认映射不读取任何账户；权限独立于账户查看及凭证写入。
 	if path == base+"/antigravity/default-model-mapping" && c.Request.Method == "GET" {
@@ -110,6 +114,9 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
+	if h.isSimpleMode() && path == base && c.Request.Method == "GET" {
+		ctx = service.ContextWithBasicAccountGroupRefs(ctx)
+	}
 	if path == base && c.Request.Method == "GET" {
 		page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 		size, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
@@ -137,7 +144,7 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 		items := make([]gin.H, 0, len(accounts))
 		for i := range accounts {
 			if principal.Policy.AllowsAccount("accounts.read", adminaccess.Account{ID: accounts[i].ID, GroupIDs: accounts[i].GroupIDs, Type: accounts[i].Type, Platform: accounts[i].Platform}) {
-				items = append(items, scopedAdminAccountDTO(&accounts[i], principal.Policy))
+				items = append(items, h.scopedAccountResponse(&accounts[i], principal.Policy))
 			}
 		}
 		response.Paginated(c, items, total, page, size)
@@ -155,7 +162,7 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 			h.respondAvailableModels(c, a)
 			return
 		}
-		response.Success(c, scopedAdminAccountDTO(a, principal.Policy))
+		response.Success(c, h.scopedAccountResponse(a, principal.Policy))
 		return
 	}
 	if path == base+"/bulk-update" && c.Request.Method == "POST" {
@@ -187,6 +194,18 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 		}
 	case path == base+"/:id/clear-error" && c.Request.Method == "POST":
 		action = "accounts.recover"
+	case path == base+"/:id/apply-oauth-credentials" && c.Request.Method == "POST":
+		action = "accounts.credentials"
+		var req ApplyOAuthCredentialsRequest
+		if c.ShouldBindJSON(&req) != nil || len(req.Credentials) == 0 {
+			response.BadRequest(c, "credentials is required")
+			return
+		}
+		// ScopedAdminWrite checks the locked account's group, platform and type.
+		// Apply uses its own credential allowlist and strict cache invalidation.
+		run = func(txctx context.Context, a *service.Account) (*service.Account, error) {
+			return h.applyOAuthCredentials(txctx, a, req)
+		}
 	case path == base+"/:id/refresh" && c.Request.Method == "POST":
 		action = "accounts.refresh"
 		var cancel context.CancelFunc

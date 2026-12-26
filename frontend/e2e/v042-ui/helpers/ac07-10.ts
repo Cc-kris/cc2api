@@ -3,8 +3,9 @@ import { adminLogin, api, raw } from './api'
 import { paymentConfig } from './mock'
 import { scalar } from './db'
 import { login, navigate, ADMIN_EMAIL, ADMIN_PASSWORD } from './ui'
+import { MOCK_ORIGIN, SERVER_ORIGIN } from './stack'
 
-const MOCK = 'http://127.0.0.1:18921'
+const MOCK = MOCK_ORIGIN
 
 /** 使用真实支付 API 和真实 webhook 构造已完成的余额充值订单。 */
 export async function completedOrder(userToken: string, expectedBalance: string, userId: number, provider = 'easypay') {
@@ -18,7 +19,7 @@ export async function completedOrder(userToken: string, expectedBalance: string,
     await api('POST', '/admin/payment/providers', {
       provider_key: 'easypay', name: 'v042-isolated-easypay', enabled: true,
       supported_types: ['alipay'], refund_enabled: true,
-      config: { pid: '1001', pkey: 'v042e2epkey', apiBase: MOCK, notifyUrl: 'http://127.0.0.1:8280/api/v1/payment/webhook/easypay', returnUrl: 'http://127.0.0.1:8280/payment/result' },
+      config: { pid: '1001', pkey: 'v042e2epkey', apiBase: MOCK, notifyUrl: `${SERVER_ORIGIN}/api/v1/payment/webhook/easypay`, returnUrl: `${SERVER_ORIGIN}/payment/result` },
     }, admin.access_token)
   } else {
     await api('POST', '/admin/payment/providers', {
@@ -53,7 +54,7 @@ export async function openOrder(page: Page, orderId: number, locale: 'zh-CN' | '
   await login(page, ADMIN_EMAIL, ADMIN_PASSWORD, locale)
   // The API fixture may enable payment after the first public-settings response.
   // A full page reload must happen before route guards consult the cached flag.
-  await page.goto('http://127.0.0.1:8280/admin/dashboard')
+  await page.goto(`${SERVER_ORIGIN}/admin/dashboard`)
   if (new URL(page.url()).pathname === '/login') await login(page, ADMIN_EMAIL, ADMIN_PASSWORD, locale)
   if (new URL(page.url()).pathname === '/login') await login(page, ADMIN_EMAIL, ADMIN_PASSWORD, locale)
   await expect.poll(async () => {

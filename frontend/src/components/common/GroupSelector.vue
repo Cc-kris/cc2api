@@ -28,7 +28,9 @@
         v-for="group in filteredGroups"
         :key="group.id"
         class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 transition-colors hover:bg-white dark:hover:bg-dark-700"
-        :title="t('admin.groups.rateAndAccounts', { rate: group.rate_multiplier, count: group.account_count || 0 })"
+        :title="simpleMode || group.rate_multiplier === undefined
+            ? group.name
+            : t('admin.groups.rateAndAccounts', { rate: group.rate_multiplier, count: group.account_count || 0 })"
       >
         <input
           type="checkbox"
@@ -42,8 +44,16 @@
           :platform="group.platform"
           :subscription-type="group.subscription_type"
           :rate-multiplier="group.rate_multiplier"
+          :show-rate="!simpleMode"
           class="min-w-0 flex-1"
         />
+        <span
+          v-if="isGroupInactive(group)"
+          class="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"
+          data-testid="group-inactive-badge"
+        >
+          {{ t('common.inactive') }}
+        </span>
         <span class="shrink-0 text-xs text-gray-400">{{ group.account_count || 0 }}</span>
       </label>
       <div
@@ -57,50 +67,70 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import GroupBadge from './GroupBadge.vue'
 import Icon from '@/components/icons/Icon.vue'
-import type { AdminGroup, GroupPlatform } from '@/types'
+import type { GroupPlatform, SimpleModeGroupReference, SimpleModeGroupResponse } from '@/types'
 
 const { t } = useI18n()
 
+type GroupSelectorOption = SimpleModeGroupReference &
+  Partial<Pick<SimpleModeGroupResponse, 'description' | 'account_count'>> & {
+    status?: string
+  }
+
 interface Props {
   modelValue: number[]
-  groups: AdminGroup[]
+  groups: GroupSelectorOption[]
+  boundGroupIds?: number[]
+  simpleMode?: boolean
+  groupsReady?: boolean
   platform?: GroupPlatform // Optional platform filter
   mixedScheduling?: boolean // For antigravity accounts: allow anthropic/gemini groups
   searchable?: boolean | 'auto'
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  searchable: 'auto'
+  searchable: 'auto',
+  groupsReady: true
 })
 const emit = defineEmits<{
   'update:modelValue': [value: number[]]
 }>()
 
 const searchText = ref('')
+const implicitBoundIds = ref<Set<number>>(new Set(props.modelValue))
+const boundIdSet = computed<Set<number>>(() =>
+  props.boundGroupIds !== undefined ? new Set(props.boundGroupIds) : implicitBoundIds.value
+)
+
+const isGroupInactive = (group: GroupSelectorOption): boolean =>
+  typeof group.status === 'string' && group.status !== 'active'
+
+const isPlatformCompatible = (group: GroupSelectorOption): boolean => {
+  const allowMixedScheduling = props.platform === 'antigravity' && props.mixedScheduling
+  if (group.platform === 'composite') return !props.simpleMode
+  return !props.platform || group.platform === props.platform ||
+    (allowMixedScheduling && (group.platform === 'anthropic' || group.platform === 'gemini'))
+}
 
 const isSearchable = computed(() => {
   if (props.searchable === 'auto') return props.groups.length > 5
   return props.searchable
 })
 
-// Filter groups by platform if specified
+const eligibleGroups = computed(() =>
+  props.groups.filter((group) => {
+    if (!isPlatformCompatible(group)) return false
+    if (isGroupInactive(group)) return boundIdSet.value.has(group.id)
+    return true
+  })
+)
+
+// Search only controls visibility. It does not invalidate a selected group.
 const filteredGroups = computed(() => {
-  let result: AdminGroup[] = props.groups
-  if (props.platform) {
-    // antigravity 账户启用混合调度后，可选择 anthropic/gemini 分组
-    if (props.platform === 'antigravity' && props.mixedScheduling) {
-      result = result.filter(
-        (g) => g.platform === 'antigravity' || g.platform === 'anthropic' || g.platform === 'gemini'
-      )
-    } else {
-      // 默认：只能选择同 platform 的分组
-      result = result.filter((g) => g.platform === props.platform)
-    }
-  }
+  let result = eligibleGroups.value
   if (isSearchable.value && searchText.value) {
     const q = searchText.value.toLowerCase()
     result = result.filter(
@@ -110,10 +140,25 @@ const filteredGroups = computed(() => {
   return result
 })
 
+watch(() => [props.simpleMode, props.groupsReady, props.modelValue, eligibleGroups.value] as const,
+  ([simpleMode, groupsReady, selectedIds, groups]) => {
+    if (!simpleMode || !groupsReady || selectedIds.length === 0) return
+    const eligibleIds = new Set(groups.map(group => group.id))
+    const validIds = selectedIds.filter(id => eligibleIds.has(id))
+    if (validIds.length !== selectedIds.length) emit('update:modelValue', validIds)
+  },
+  { immediate: true }
+)
+
 const handleChange = (groupId: number, checked: boolean) => {
-  const newValue = checked
-    ? [...props.modelValue, groupId]
-    : props.modelValue.filter((id) => id !== groupId)
-  emit('update:modelValue', newValue)
+  if (!checked) {
+    emit('update:modelValue', props.modelValue.filter((id) => id !== groupId))
+    return
+  }
+  if (props.modelValue.includes(groupId)) return
+  const group = props.groups.find((item) => item.id === groupId)
+  if (!group || !isPlatformCompatible(group)) return
+  if (isGroupInactive(group) && !boundIdSet.value.has(groupId)) return
+  emit('update:modelValue', [...props.modelValue, groupId])
 }
 </script>

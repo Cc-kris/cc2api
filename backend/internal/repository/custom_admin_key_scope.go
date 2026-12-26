@@ -81,6 +81,17 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 	if err != nil {
 		return nil, 0, err
 	}
+	var basicGroups map[int64][]*service.Group
+	if service.BasicAccountGroupRefsFromContext(ctx) {
+		ids := make([]int64, 0, len(rows))
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		basicGroups, _, err = r.loadBasicAccountGroupRefs(ctx, ids)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	accounts := make([]service.Account, 0, len(rows))
 	for _, row := range rows {
 		groups, e := r.loadAccountGroupIDs(ctx, row.ID)
@@ -112,6 +123,7 @@ func (r *accountRepository) ScopedAdminList(ctx context.Context, p pagination.Pa
 			Priority:               row.Priority,
 			LoadFactor:             row.LoadFactor,
 			GroupIDs:               groups,
+			Groups:                 basicGroups[row.ID],
 			Credentials:            credentials,
 			ExpiresAt:              row.ExpiresAt,
 			RateLimitResetAt:       row.RateLimitResetAt,
@@ -223,7 +235,7 @@ func (r *accountRepository) scopedAdminBindGroups(ctx context.Context, accountID
 	if len(added) == 0 && len(removed) == 0 {
 		return nil
 	}
-	if err := lockLiveGroups(ctx, r.client, added); err != nil {
+	if err := lockLiveGroups(ctx, r.client, added, r.client.Driver().Dialect()); err != nil {
 		return err
 	}
 	if len(removed) > 0 {

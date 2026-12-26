@@ -1503,7 +1503,173 @@ func TestCreate_InvalidatesCache(t *testing.T) {
 	require.Equal(t, 2, loadCount)
 }
 
+func TestCreate_WebSearchPlatformValidation(t *testing.T) {
+	svc := newTestChannelService(&mockChannelRepository{
+		createFn: func(context.Context, *Channel) error {
+			t.Fatal("invalid platform must not be persisted")
+			return nil
+		},
+	})
+	for _, platform := range []string{"command_code", "opencode_go", "minimax", "gemini", "zhipu"} {
+		_, err := svc.Create(context.Background(), &CreateChannelInput{
+			Name: "channel", FeaturesConfig: map[string]any{
+				featureKeyWebSearchEmulation: map[string]any{platform: false},
+			},
+		})
+		require.ErrorContains(t, err, "unsupported web_search_emulation platform")
+	}
+}
+
 // --- 5.2 Update ---
+
+func TestMergeWebSearchEmulationDimensions(t *testing.T) {
+	existing := map[string]any{
+		"bedrock_cc_compat": map[string]any{"enabled": true},
+		"web_search_emulation": map[string]any{
+			"anthropic": true,
+			"openai":    false,
+		},
+	}
+	tests := []struct {
+		name     string
+		incoming map[string]any
+		want     map[string]any
+		wantErr  string
+	}{
+		{
+			name:     "missing web search inherits while replacing other keys",
+			incoming: map[string]any{"bedrock_cc_compat": false, "new_feature": true},
+			want: map[string]any{
+				"bedrock_cc_compat": false,
+				"new_feature":       true,
+				"web_search_emulation": map[string]any{
+					"anthropic": true,
+					"openai":    false,
+				},
+			},
+		},
+		{
+			name: "merge supported platforms and preserve both",
+			incoming: map[string]any{"web_search_emulation": map[string]any{
+				"anthropic": false,
+				"openai":    true,
+			}},
+			want: map[string]any{"web_search_emulation": map[string]any{"anthropic": false, "openai": true}},
+		},
+		{
+			name:     "empty web search object clears only web search",
+			incoming: map[string]any{"bedrock_cc_compat": false, "web_search_emulation": map[string]any{}},
+			want:     map[string]any{"bedrock_cc_compat": false},
+		},
+		{
+			name:     "null web search clears only web search",
+			incoming: map[string]any{"web_search_emulation": nil},
+			want:     map[string]any{},
+		},
+		{
+			name:     "unsupported incoming platform rejected",
+			incoming: map[string]any{"web_search_emulation": map[string]any{"gemini": true}},
+			wantErr:  "unsupported web_search_emulation platform",
+		},
+		{
+			name:     "non boolean platform rejected",
+			incoming: map[string]any{"web_search_emulation": map[string]any{"openai": "yes"}},
+			wantErr:  "must be a boolean or null",
+		},
+		{
+			name:     "unknown platform null rejected",
+			incoming: map[string]any{"web_search_emulation": map[string]any{"gemini": nil}},
+			wantErr:  "unsupported web_search_emulation platform",
+		},
+		{
+			name:     "empty top level config clears ordinary keys but inherits web search",
+			incoming: map[string]any{},
+			want: map[string]any{"web_search_emulation": map[string]any{
+				"anthropic": true,
+				"openai":    false,
+			}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := mergeWebSearchEmulationDimensions(existing, tt.incoming)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestMergeWebSearchEmulationDimensions_NoSharedReferences(t *testing.T) {
+	existing := map[string]any{
+		"web_search_emulation": map[string]any{"anthropic": true},
+		"nested":               map[string]any{"value": true},
+	}
+	incoming := map[string]any{"nested": map[string]any{"value": false}}
+
+	merged, err := mergeWebSearchEmulationDimensions(existing, incoming)
+	require.NoError(t, err)
+
+	mergedWebSearch := merged[featureKeyWebSearchEmulation].(map[string]any)
+	mergedWebSearch["anthropic"] = false
+	require.Equal(t, true, existing[featureKeyWebSearchEmulation].(map[string]any)["anthropic"])
+	merged["nested"].(map[string]any)["value"] = true
+	require.Equal(t, false, incoming["nested"].(map[string]any)["value"])
+}
+
+func TestMergeWebSearchEmulationDimensions_NilExisting(t *testing.T) {
+	merged, err := mergeWebSearchEmulationDimensions(nil, map[string]any{
+		"web_search_emulation": map[string]any{"openai": true},
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"web_search_emulation": map[string]any{"openai": true}}, merged)
+}
+
+func TestUpdate_FeaturesConfigPresenceAndMerge(t *testing.T) {
+	multiplier := 1.25
+	pricing := []ChannelModelPricing{{
+		Platform: PlatformOpenAI, Models: []string{"test-model"}, BillingMode: BillingModeToken,
+		FastMultiplier: &multiplier,
+	}}
+	persisted := &Channel{
+		ID: 1, Name: "channel", Status: StatusActive,
+		BillingModelSource: BillingModelSourceUpstream, ModelPricing: pricing,
+		FeaturesConfig: map[string]any{
+			"bedrock_cc_compat":    map[string]any{"anthropic": true, "openai": true},
+			"web_search_emulation": map[string]any{"anthropic": true, "openai": false},
+		},
+	}
+	svc := newTestChannelService(&mockChannelRepository{
+		getByIDFn: func(context.Context, int64) (*Channel, error) { return persisted.Clone(), nil },
+		updateFn:  func(_ context.Context, channel *Channel) error { persisted = channel.Clone(); return nil },
+	})
+	update := func(config map[string]any) *Channel {
+		t.Helper()
+		ch, err := svc.Update(context.Background(), 1, &UpdateChannelInput{FeaturesConfig: config})
+		require.NoError(t, err)
+		require.Equal(t, pricing, ch.ModelPricing)
+		require.Equal(t, BillingModelSourceUpstream, ch.BillingModelSource)
+		return ch
+	}
+
+	ch := update(map[string]any{"bedrock_cc_compat": map[string]any{"anthropic": true}})
+	require.True(t, ch.IsBedrockCCCompatEnabled(PlatformAnthropic))
+	require.False(t, ch.IsBedrockCCCompatEnabled(PlatformOpenAI))
+	require.True(t, ch.IsWebSearchEmulationEnabled(PlatformAnthropic))
+
+	ch = update(map[string]any{"bedrock_cc_compat": true, "web_search_emulation": map[string]any{"openai": true}})
+	require.True(t, ch.IsWebSearchEmulationEnabled(PlatformAnthropic))
+	require.True(t, ch.IsWebSearchEmulationEnabled(PlatformOpenAI))
+	ch = update(map[string]any{"bedrock_cc_compat": true, "web_search_emulation": map[string]any{"anthropic": nil}})
+	require.Equal(t, map[string]any{"openai": true}, ch.FeaturesConfig[featureKeyWebSearchEmulation])
+	ch = update(map[string]any{"bedrock_cc_compat": true, "web_search_emulation": nil})
+	require.Equal(t, map[string]any{"bedrock_cc_compat": true}, ch.FeaturesConfig)
+	require.True(t, ch.IsBedrockCCCompatEnabled(PlatformAnthropic))
+}
 
 func TestUpdate_Success(t *testing.T) {
 	existing := &Channel{

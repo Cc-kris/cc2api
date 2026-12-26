@@ -118,6 +118,81 @@ func (_u *ProxyUpdate) AddPort(v int) *ProxyUpdate {
 	return _u
 }
 
+// SetExpiresAt sets the "expires_at" field.
+func (_u *ProxyUpdate) SetExpiresAt(v time.Time) *ProxyUpdate {
+	_u.mutation.SetExpiresAt(v)
+	return _u
+}
+
+// SetNillableExpiresAt sets the "expires_at" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableExpiresAt(v *time.Time) *ProxyUpdate {
+	if v != nil {
+		_u.SetExpiresAt(*v)
+	}
+	return _u
+}
+
+// ClearExpiresAt clears the value of the "expires_at" field.
+func (_u *ProxyUpdate) ClearExpiresAt() *ProxyUpdate {
+	_u.mutation.ClearExpiresAt()
+	return _u
+}
+
+// SetFallbackMode sets the "fallback_mode" field.
+func (_u *ProxyUpdate) SetFallbackMode(v proxy.FallbackMode) *ProxyUpdate {
+	_u.mutation.SetFallbackMode(v)
+	return _u
+}
+
+// SetNillableFallbackMode sets the "fallback_mode" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableFallbackMode(v *proxy.FallbackMode) *ProxyUpdate {
+	if v != nil {
+		_u.SetFallbackMode(*v)
+	}
+	return _u
+}
+
+// SetBackupProxyID sets the "backup_proxy_id" field.
+func (_u *ProxyUpdate) SetBackupProxyID(v int64) *ProxyUpdate {
+	_u.mutation.SetBackupProxyID(v)
+	return _u
+}
+
+// SetNillableBackupProxyID sets the "backup_proxy_id" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableBackupProxyID(v *int64) *ProxyUpdate {
+	if v != nil {
+		_u.SetBackupProxyID(*v)
+	}
+	return _u
+}
+
+// ClearBackupProxyID clears the value of the "backup_proxy_id" field.
+func (_u *ProxyUpdate) ClearBackupProxyID() *ProxyUpdate {
+	_u.mutation.ClearBackupProxyID()
+	return _u
+}
+
+// SetExpiryWarnDays sets the "expiry_warn_days" field.
+func (_u *ProxyUpdate) SetExpiryWarnDays(v int) *ProxyUpdate {
+	_u.mutation.ResetExpiryWarnDays()
+	_u.mutation.SetExpiryWarnDays(v)
+	return _u
+}
+
+// SetNillableExpiryWarnDays sets the "expiry_warn_days" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableExpiryWarnDays(v *int) *ProxyUpdate {
+	if v != nil {
+		_u.SetExpiryWarnDays(*v)
+	}
+	return _u
+}
+
+// AddExpiryWarnDays adds value to the "expiry_warn_days" field.
+func (_u *ProxyUpdate) AddExpiryWarnDays(v int) *ProxyUpdate {
+	_u.mutation.AddExpiryWarnDays(v)
+	return _u
+}
+
 // SetUsername sets the "username" field.
 func (_u *ProxyUpdate) SetUsername(v string) *ProxyUpdate {
 	_u.mutation.SetUsername(v)
@@ -172,6 +247,26 @@ func (_u *ProxyUpdate) SetNillableStatus(v *string) *ProxyUpdate {
 	return _u
 }
 
+// SetBackupProxy sets the "backup_proxy" edge to the Proxy entity.
+func (_u *ProxyUpdate) SetBackupProxy(v *Proxy) *ProxyUpdate {
+	return _u.SetBackupProxyID(v.ID)
+}
+
+// AddDependentProxyIDs adds the "dependent_proxies" edge to the Proxy entity by IDs.
+func (_u *ProxyUpdate) AddDependentProxyIDs(ids ...int64) *ProxyUpdate {
+	_u.mutation.AddDependentProxyIDs(ids...)
+	return _u
+}
+
+// AddDependentProxies adds the "dependent_proxies" edges to the Proxy entity.
+func (_u *ProxyUpdate) AddDependentProxies(v ...*Proxy) *ProxyUpdate {
+	ids := make([]int64, len(v))
+	for i := range v {
+		ids[i] = v[i].ID
+	}
+	return _u.AddDependentProxyIDs(ids...)
+}
+
 // AddAccountIDs adds the "accounts" edge to the Account entity by IDs.
 func (_u *ProxyUpdate) AddAccountIDs(ids ...int64) *ProxyUpdate {
 	_u.mutation.AddAccountIDs(ids...)
@@ -190,6 +285,33 @@ func (_u *ProxyUpdate) AddAccounts(v ...*Account) *ProxyUpdate {
 // Mutation returns the ProxyMutation object of the builder.
 func (_u *ProxyUpdate) Mutation() *ProxyMutation {
 	return _u.mutation
+}
+
+// ClearBackupProxy clears the "backup_proxy" edge to the Proxy entity.
+func (_u *ProxyUpdate) ClearBackupProxy() *ProxyUpdate {
+	_u.mutation.ClearBackupProxy()
+	return _u
+}
+
+// ClearDependentProxies clears all "dependent_proxies" edges to the Proxy entity.
+func (_u *ProxyUpdate) ClearDependentProxies() *ProxyUpdate {
+	_u.mutation.ClearDependentProxies()
+	return _u
+}
+
+// RemoveDependentProxyIDs removes the "dependent_proxies" edge to Proxy entities by IDs.
+func (_u *ProxyUpdate) RemoveDependentProxyIDs(ids ...int64) *ProxyUpdate {
+	_u.mutation.RemoveDependentProxyIDs(ids...)
+	return _u
+}
+
+// RemoveDependentProxies removes "dependent_proxies" edges to Proxy entities.
+func (_u *ProxyUpdate) RemoveDependentProxies(v ...*Proxy) *ProxyUpdate {
+	ids := make([]int64, len(v))
+	for i := range v {
+		ids[i] = v[i].ID
+	}
+	return _u.RemoveDependentProxyIDs(ids...)
 }
 
 // ClearAccounts clears all "accounts" edges to the Account entity.
@@ -272,6 +394,11 @@ func (_u *ProxyUpdate) check() error {
 			return &ValidationError{Name: "host", err: fmt.Errorf(`ent: validator failed for field "Proxy.host": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.FallbackMode(); ok {
+		if err := proxy.FallbackModeValidator(v); err != nil {
+			return &ValidationError{Name: "fallback_mode", err: fmt.Errorf(`ent: validator failed for field "Proxy.fallback_mode": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.Username(); ok {
 		if err := proxy.UsernameValidator(v); err != nil {
 			return &ValidationError{Name: "username", err: fmt.Errorf(`ent: validator failed for field "Proxy.username": %w`, err)}
@@ -326,6 +453,21 @@ func (_u *ProxyUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if value, ok := _u.mutation.AddedPort(); ok {
 		_spec.AddField(proxy.FieldPort, field.TypeInt, value)
 	}
+	if value, ok := _u.mutation.ExpiresAt(); ok {
+		_spec.SetField(proxy.FieldExpiresAt, field.TypeTime, value)
+	}
+	if _u.mutation.ExpiresAtCleared() {
+		_spec.ClearField(proxy.FieldExpiresAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.FallbackMode(); ok {
+		_spec.SetField(proxy.FieldFallbackMode, field.TypeEnum, value)
+	}
+	if value, ok := _u.mutation.ExpiryWarnDays(); ok {
+		_spec.SetField(proxy.FieldExpiryWarnDays, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedExpiryWarnDays(); ok {
+		_spec.AddField(proxy.FieldExpiryWarnDays, field.TypeInt, value)
+	}
 	if value, ok := _u.mutation.Username(); ok {
 		_spec.SetField(proxy.FieldUsername, field.TypeString, value)
 	}
@@ -340,6 +482,80 @@ func (_u *ProxyUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.Status(); ok {
 		_spec.SetField(proxy.FieldStatus, field.TypeString, value)
+	}
+	if _u.mutation.BackupProxyCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: false,
+			Table:   proxy.BackupProxyTable,
+			Columns: []string{proxy.BackupProxyColumn},
+			Bidi:    true,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.BackupProxyIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: false,
+			Table:   proxy.BackupProxyTable,
+			Columns: []string{proxy.BackupProxyColumn},
+			Bidi:    true,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.DependentProxiesCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2M,
+			Inverse: true,
+			Table:   proxy.DependentProxiesTable,
+			Columns: []string{proxy.DependentProxiesColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.RemovedDependentProxiesIDs(); len(nodes) > 0 && !_u.mutation.DependentProxiesCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2M,
+			Inverse: true,
+			Table:   proxy.DependentProxiesTable,
+			Columns: []string{proxy.DependentProxiesColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.DependentProxiesIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2M,
+			Inverse: true,
+			Table:   proxy.DependentProxiesTable,
+			Columns: []string{proxy.DependentProxiesColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
 	}
 	if _u.mutation.AccountsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -495,6 +711,81 @@ func (_u *ProxyUpdateOne) AddPort(v int) *ProxyUpdateOne {
 	return _u
 }
 
+// SetExpiresAt sets the "expires_at" field.
+func (_u *ProxyUpdateOne) SetExpiresAt(v time.Time) *ProxyUpdateOne {
+	_u.mutation.SetExpiresAt(v)
+	return _u
+}
+
+// SetNillableExpiresAt sets the "expires_at" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableExpiresAt(v *time.Time) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetExpiresAt(*v)
+	}
+	return _u
+}
+
+// ClearExpiresAt clears the value of the "expires_at" field.
+func (_u *ProxyUpdateOne) ClearExpiresAt() *ProxyUpdateOne {
+	_u.mutation.ClearExpiresAt()
+	return _u
+}
+
+// SetFallbackMode sets the "fallback_mode" field.
+func (_u *ProxyUpdateOne) SetFallbackMode(v proxy.FallbackMode) *ProxyUpdateOne {
+	_u.mutation.SetFallbackMode(v)
+	return _u
+}
+
+// SetNillableFallbackMode sets the "fallback_mode" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableFallbackMode(v *proxy.FallbackMode) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetFallbackMode(*v)
+	}
+	return _u
+}
+
+// SetBackupProxyID sets the "backup_proxy_id" field.
+func (_u *ProxyUpdateOne) SetBackupProxyID(v int64) *ProxyUpdateOne {
+	_u.mutation.SetBackupProxyID(v)
+	return _u
+}
+
+// SetNillableBackupProxyID sets the "backup_proxy_id" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableBackupProxyID(v *int64) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetBackupProxyID(*v)
+	}
+	return _u
+}
+
+// ClearBackupProxyID clears the value of the "backup_proxy_id" field.
+func (_u *ProxyUpdateOne) ClearBackupProxyID() *ProxyUpdateOne {
+	_u.mutation.ClearBackupProxyID()
+	return _u
+}
+
+// SetExpiryWarnDays sets the "expiry_warn_days" field.
+func (_u *ProxyUpdateOne) SetExpiryWarnDays(v int) *ProxyUpdateOne {
+	_u.mutation.ResetExpiryWarnDays()
+	_u.mutation.SetExpiryWarnDays(v)
+	return _u
+}
+
+// SetNillableExpiryWarnDays sets the "expiry_warn_days" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableExpiryWarnDays(v *int) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetExpiryWarnDays(*v)
+	}
+	return _u
+}
+
+// AddExpiryWarnDays adds value to the "expiry_warn_days" field.
+func (_u *ProxyUpdateOne) AddExpiryWarnDays(v int) *ProxyUpdateOne {
+	_u.mutation.AddExpiryWarnDays(v)
+	return _u
+}
+
 // SetUsername sets the "username" field.
 func (_u *ProxyUpdateOne) SetUsername(v string) *ProxyUpdateOne {
 	_u.mutation.SetUsername(v)
@@ -549,6 +840,26 @@ func (_u *ProxyUpdateOne) SetNillableStatus(v *string) *ProxyUpdateOne {
 	return _u
 }
 
+// SetBackupProxy sets the "backup_proxy" edge to the Proxy entity.
+func (_u *ProxyUpdateOne) SetBackupProxy(v *Proxy) *ProxyUpdateOne {
+	return _u.SetBackupProxyID(v.ID)
+}
+
+// AddDependentProxyIDs adds the "dependent_proxies" edge to the Proxy entity by IDs.
+func (_u *ProxyUpdateOne) AddDependentProxyIDs(ids ...int64) *ProxyUpdateOne {
+	_u.mutation.AddDependentProxyIDs(ids...)
+	return _u
+}
+
+// AddDependentProxies adds the "dependent_proxies" edges to the Proxy entity.
+func (_u *ProxyUpdateOne) AddDependentProxies(v ...*Proxy) *ProxyUpdateOne {
+	ids := make([]int64, len(v))
+	for i := range v {
+		ids[i] = v[i].ID
+	}
+	return _u.AddDependentProxyIDs(ids...)
+}
+
 // AddAccountIDs adds the "accounts" edge to the Account entity by IDs.
 func (_u *ProxyUpdateOne) AddAccountIDs(ids ...int64) *ProxyUpdateOne {
 	_u.mutation.AddAccountIDs(ids...)
@@ -567,6 +878,33 @@ func (_u *ProxyUpdateOne) AddAccounts(v ...*Account) *ProxyUpdateOne {
 // Mutation returns the ProxyMutation object of the builder.
 func (_u *ProxyUpdateOne) Mutation() *ProxyMutation {
 	return _u.mutation
+}
+
+// ClearBackupProxy clears the "backup_proxy" edge to the Proxy entity.
+func (_u *ProxyUpdateOne) ClearBackupProxy() *ProxyUpdateOne {
+	_u.mutation.ClearBackupProxy()
+	return _u
+}
+
+// ClearDependentProxies clears all "dependent_proxies" edges to the Proxy entity.
+func (_u *ProxyUpdateOne) ClearDependentProxies() *ProxyUpdateOne {
+	_u.mutation.ClearDependentProxies()
+	return _u
+}
+
+// RemoveDependentProxyIDs removes the "dependent_proxies" edge to Proxy entities by IDs.
+func (_u *ProxyUpdateOne) RemoveDependentProxyIDs(ids ...int64) *ProxyUpdateOne {
+	_u.mutation.RemoveDependentProxyIDs(ids...)
+	return _u
+}
+
+// RemoveDependentProxies removes "dependent_proxies" edges to Proxy entities.
+func (_u *ProxyUpdateOne) RemoveDependentProxies(v ...*Proxy) *ProxyUpdateOne {
+	ids := make([]int64, len(v))
+	for i := range v {
+		ids[i] = v[i].ID
+	}
+	return _u.RemoveDependentProxyIDs(ids...)
 }
 
 // ClearAccounts clears all "accounts" edges to the Account entity.
@@ -662,6 +1000,11 @@ func (_u *ProxyUpdateOne) check() error {
 			return &ValidationError{Name: "host", err: fmt.Errorf(`ent: validator failed for field "Proxy.host": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.FallbackMode(); ok {
+		if err := proxy.FallbackModeValidator(v); err != nil {
+			return &ValidationError{Name: "fallback_mode", err: fmt.Errorf(`ent: validator failed for field "Proxy.fallback_mode": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.Username(); ok {
 		if err := proxy.UsernameValidator(v); err != nil {
 			return &ValidationError{Name: "username", err: fmt.Errorf(`ent: validator failed for field "Proxy.username": %w`, err)}
@@ -733,6 +1076,21 @@ func (_u *ProxyUpdateOne) sqlSave(ctx context.Context) (_node *Proxy, err error)
 	if value, ok := _u.mutation.AddedPort(); ok {
 		_spec.AddField(proxy.FieldPort, field.TypeInt, value)
 	}
+	if value, ok := _u.mutation.ExpiresAt(); ok {
+		_spec.SetField(proxy.FieldExpiresAt, field.TypeTime, value)
+	}
+	if _u.mutation.ExpiresAtCleared() {
+		_spec.ClearField(proxy.FieldExpiresAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.FallbackMode(); ok {
+		_spec.SetField(proxy.FieldFallbackMode, field.TypeEnum, value)
+	}
+	if value, ok := _u.mutation.ExpiryWarnDays(); ok {
+		_spec.SetField(proxy.FieldExpiryWarnDays, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedExpiryWarnDays(); ok {
+		_spec.AddField(proxy.FieldExpiryWarnDays, field.TypeInt, value)
+	}
 	if value, ok := _u.mutation.Username(); ok {
 		_spec.SetField(proxy.FieldUsername, field.TypeString, value)
 	}
@@ -747,6 +1105,80 @@ func (_u *ProxyUpdateOne) sqlSave(ctx context.Context) (_node *Proxy, err error)
 	}
 	if value, ok := _u.mutation.Status(); ok {
 		_spec.SetField(proxy.FieldStatus, field.TypeString, value)
+	}
+	if _u.mutation.BackupProxyCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: false,
+			Table:   proxy.BackupProxyTable,
+			Columns: []string{proxy.BackupProxyColumn},
+			Bidi:    true,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.BackupProxyIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: false,
+			Table:   proxy.BackupProxyTable,
+			Columns: []string{proxy.BackupProxyColumn},
+			Bidi:    true,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.DependentProxiesCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2M,
+			Inverse: true,
+			Table:   proxy.DependentProxiesTable,
+			Columns: []string{proxy.DependentProxiesColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.RemovedDependentProxiesIDs(); len(nodes) > 0 && !_u.mutation.DependentProxiesCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2M,
+			Inverse: true,
+			Table:   proxy.DependentProxiesTable,
+			Columns: []string{proxy.DependentProxiesColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.DependentProxiesIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2M,
+			Inverse: true,
+			Table:   proxy.DependentProxiesTable,
+			Columns: []string{proxy.DependentProxiesColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(proxy.FieldID, field.TypeInt64),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
 	}
 	if _u.mutation.AccountsCleared() {
 		edge := &sqlgraph.EdgeSpec{

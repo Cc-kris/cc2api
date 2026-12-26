@@ -246,14 +246,22 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		}
 		applyGrokCacheHeaders(upstreamReq.Header, grokCacheIdentity)
 		account.ApplyHeaderOverrides(upstreamReq.Header)
-	} else if customUA := account.GetOpenAIUserAgent(); customUA != "" {
-		upstreamReq.Header.Set("user-agent", customUA)
+	} else {
+		if customUA := account.GetOpenAIUserAgent(); customUA != "" {
+			upstreamReq.Header.Set("user-agent", customUA)
+		}
+		account.ApplyHeaderOverrides(upstreamReq.Header)
 	}
 
 	// 6. Send request
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
+	}
+	// Record the endpoint only once this route is about to send. Grok sets its own
+	// endpoint at build time above.
+	if account.Platform != PlatformGrok {
+		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
 	upstreamStart := time.Now()
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
@@ -432,7 +440,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					clientDisconnected = true
 					logger.L().Debug("openai chat_completions raw: client disconnected, continuing to drain upstream for billing",
 						zap.Error(werr),
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					return
 				}
@@ -444,7 +452,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			clientDisconnected = true
 			logger.L().Debug("openai chat_completions raw: client disconnected, continuing to drain upstream for billing",
 				zap.Error(werr),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
 	}
@@ -507,7 +515,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai chat_completions raw: stream read error",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
 	} else if !clientDisconnected && !clientOutputStarted {
@@ -521,7 +529,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					clientDisconnected = true
 					logger.L().Debug("openai chat_completions raw: client disconnected during final flush",
 						zap.Error(werr),
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					break
 				}

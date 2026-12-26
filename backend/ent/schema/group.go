@@ -46,6 +46,25 @@ func (Group) Fields() []ent.Field {
 		field.Float("rate_multiplier").
 			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
 			Default(1.0),
+		field.Bool("peak_rate_enabled").Default(false),
+		field.String("peak_start").MaxLen(5).Default(""),
+		field.String("peak_end").MaxLen(5).Default(""),
+		field.Float("peak_rate_multiplier").
+			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
+			Default(1),
+		field.Bool("profit_control_enabled").Default(false),
+		field.Float("profit_min_margin").
+			SchemaType(map[string]string{dialect.Postgres: "decimal(10,5)"}).
+			Default(0),
+		field.Float("profit_safety_buffer").
+			SchemaType(map[string]string{dialect.Postgres: "decimal(10,5)"}).
+			Default(0),
+		field.JSON("i18n", map[string]map[string]string{}).
+			Default(map[string]map[string]string{}).
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}),
+		field.JSON("model_allowlist", map[string][]string{}).
+			Default(map[string][]string{}).
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}),
 		field.Bool("is_exclusive").
 			Default(false),
 		field.String("status").
@@ -241,6 +260,8 @@ func (Group) Fields() []ent.Field {
 
 func (Group) Edges() []ent.Edge {
 	return []ent.Edge{
+		edge.To("composite_model_routes", CompositeModelRoute.Type).
+			Annotations(entsql.OnDelete(entsql.Cascade)),
 		edge.To("api_keys", APIKey.Type),
 		edge.To("redeem_codes", RedeemCode.Type),
 		edge.To("subscriptions", UserSubscription.Type),

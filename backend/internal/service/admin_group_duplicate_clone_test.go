@@ -42,8 +42,22 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 		VideoPrice480P:       &limit,
 		SupportedModelScopes: []string{"claude"},
 		ModelRouting:         map[string][]int64{"gpt-*": {1, 2}},
+		ModelAllowlist:       map[string][]string{GroupModelAllowlistPatternsKey: {"gpt-4*", "gpt-5*"}},
+		I18n: GroupI18n{
+			"en": {"name": "EN name", "description": "EN desc"},
+			"zh": {"name": "中文名称", "description": "中文描述"},
+		},
+		ProfitControlEnabled:      true,
+		ProfitMinMargin:           0.2,
+		ProfitSafetyBuffer:        0.05,
+		FailoverOnAnyError:        true,
+		LongContextPricingEnabled: true,
 		ModelPricing: map[string]GroupModelPricing{
-			"m": {Input: "1", Intervals: []GroupPricingInterval{{MinTokens: 0, MaxTokens: &maxTok, Input: "2"}}},
+			"m": {
+				Input:                      "1",
+				Intervals:                  []GroupPricingInterval{{MinTokens: 0, MaxTokens: &maxTok, Input: "2"}},
+				ReasoningEffortMultipliers: map[string]string{"high": "1.5"},
+			},
 		},
 		MessagesDispatchModelConfig: OpenAIMessagesDispatchModelConfig{
 			ExactModelMappings: map[string]string{"a": "b"},
@@ -59,6 +73,23 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 	require.Equal(t, StatusActive, src.Status)
 	require.Equal(t, duplicateGroupInactiveStatus, dup.Status)
 	require.Zero(t, dup.ID)
+	require.Equal(t, src.FailoverOnAnyError, dup.FailoverOnAnyError)
+	require.Equal(t, src.LongContextPricingEnabled, dup.LongContextPricingEnabled)
+	require.Equal(t, src.ModelPricing, dup.ModelPricing)
+	require.Equal(t, src.ModelAllowlist, dup.ModelAllowlist)
+	require.Equal(t, src.I18n, dup.I18n)
+	require.Equal(t, src.ProfitControlEnabled, dup.ProfitControlEnabled)
+	require.Equal(t, src.ProfitMinMargin, dup.ProfitMinMargin)
+	require.Equal(t, src.ProfitSafetyBuffer, dup.ProfitSafetyBuffer)
+
+	dup.ModelPricing["new"] = GroupModelPricing{Input: "3"}
+	dup.ModelPricing["m"].ReasoningEffortMultipliers["high"] = "5"
+	dup.ModelAllowlist[GroupModelAllowlistPatternsKey][0] = "dup-*"
+	dup.I18n["en"]["name"] = "Duplicate name"
+	require.NotContains(t, src.ModelPricing, "new")
+	require.Equal(t, "1.5", src.ModelPricing["m"].ReasoningEffortMultipliers["high"])
+	require.Equal(t, "gpt-4*", src.ModelAllowlist[GroupModelAllowlistPatternsKey][0])
+	require.Equal(t, "EN name", src.I18n["en"]["name"])
 
 	// Mutate the source everywhere the clone could alias it.
 	*src.DailyLimitUSD = 99
@@ -66,6 +97,8 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 	*src.VideoPrice480P = 99
 	src.SupportedModelScopes[0] = "changed"
 	src.ModelRouting["gpt-*"][0] = 99
+	src.ModelAllowlist[GroupModelAllowlistPatternsKey][1] = "source-*"
+	src.I18n["zh"]["description"] = "源描述"
 	src.ModelPricing["m"].Intervals[0].Input = "99"
 	*src.ModelPricing["m"].Intervals[0].MaxTokens = 1
 	src.MessagesDispatchModelConfig.ExactModelMappings["a"] = "zzz"
@@ -78,6 +111,14 @@ func TestCloneGroupForDuplicateDeepCopiesConfiguration(t *testing.T) {
 	require.Equal(t, 10.0, *dup.VideoPrice480P)
 	require.Equal(t, []string{"claude"}, dup.SupportedModelScopes)
 	require.Equal(t, []int64{1, 2}, dup.ModelRouting["gpt-*"])
+	require.Equal(t, []string{"dup-*", "gpt-5*"}, dup.ModelAllowlist[GroupModelAllowlistPatternsKey])
+	require.Equal(t, "source-*", src.ModelAllowlist[GroupModelAllowlistPatternsKey][1])
+	require.Equal(t, "Duplicate name", dup.I18n["en"]["name"])
+	require.Equal(t, "中文描述", dup.I18n["zh"]["description"])
+	require.Equal(t, "源描述", src.I18n["zh"]["description"])
+	require.Equal(t, src.ProfitControlEnabled, dup.ProfitControlEnabled)
+	require.Equal(t, src.ProfitMinMargin, dup.ProfitMinMargin)
+	require.Equal(t, src.ProfitSafetyBuffer, dup.ProfitSafetyBuffer)
 	require.Equal(t, "1", dup.ModelPricing["m"].Input)
 	require.Equal(t, "2", dup.ModelPricing["m"].Intervals[0].Input)
 	require.Equal(t, 4096, *dup.ModelPricing["m"].Intervals[0].MaxTokens)
@@ -95,6 +136,18 @@ func TestCloneGroupForDuplicatePreservesNilAndEmptyShape(t *testing.T) {
 	require.Nil(t, dup.ModelPricing)
 	require.Nil(t, dup.SupportedModelScopes)
 	require.Nil(t, dup.MessagesDispatchModelConfig.ExactModelMappings)
+	require.Nil(t, dup.I18n)
+	require.Nil(t, dup.ModelAllowlist)
+
+	empty := cloneGroupForDuplicate(&Group{
+		Name:           "empty",
+		I18n:           GroupI18n{},
+		ModelAllowlist: map[string][]string{},
+	})
+	require.NotNil(t, empty.I18n)
+	require.Empty(t, empty.I18n)
+	require.NotNil(t, empty.ModelAllowlist)
+	require.Empty(t, empty.ModelAllowlist)
 }
 
 func TestNormalizeVideoModelPricesRejectsInvalidAndKeepsUnknownFuture(t *testing.T) {

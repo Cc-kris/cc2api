@@ -81,19 +81,21 @@ func TestRiskControlAllowlistAuditsWithoutLocalPenalties(t *testing.T) {
 			require.Equal(t, ContentModerationActionAllow, decision.Action)
 
 			require.Eventually(t, func() bool {
-				return len(repo.logs) == 1
+				return repo.logCount() == 1
 			}, time.Second, 10*time.Millisecond)
 
-			require.True(t, repo.logs[0].Flagged)
-			require.Equal(t, ContentModerationModeRiskControlLogOnly, repo.logs[0].Mode)
-			require.Equal(t, ContentModerationActionAllow, repo.logs[0].Action)
-			require.False(t, repo.logs[0].AutoBanned)
-			require.False(t, repo.logs[0].EmailSent)
-			require.Zero(t, repo.logs[0].ViolationCount)
-			require.Empty(t, userRepo.updated)
-			require.Empty(t, invalidator.userIDs)
+			logs := repo.snapshotLogs()
+			require.Len(t, logs, 1)
+			require.True(t, logs[0].Flagged)
+			require.Equal(t, ContentModerationModeRiskControlLogOnly, logs[0].Mode)
+			require.Equal(t, ContentModerationActionAllow, logs[0].Action)
+			require.False(t, logs[0].AutoBanned)
+			require.False(t, logs[0].EmailSent)
+			require.Zero(t, logs[0].ViolationCount)
+			require.Empty(t, userRepo.updatedSnapshot())
+			require.Empty(t, invalidator.invalidatedUserIDs())
 			if path != "hash" {
-				require.Empty(t, hashes.hashes)
+				require.Zero(t, hashes.hashCount())
 			}
 		})
 	}

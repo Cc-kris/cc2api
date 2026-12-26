@@ -150,6 +150,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			Kind:               "request_error",
 			Message:            safeErr,
 		})
+		s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 			return nil, foErr
 		}
@@ -346,7 +347,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_cc buffered: read error",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
 	}

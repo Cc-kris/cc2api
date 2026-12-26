@@ -78,45 +78,38 @@ func TestRunProxyQualityTarget_CloudflareChallenge(t *testing.T) {
 	require.Equal(t, "test-ray-123", item.CFRay)
 }
 
-func TestRunProxyQualityTarget_AllowedStatusPass(t *testing.T) {
-	client := proxyQualityStubClient(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"models":[]}`))
-	})
-
+func TestRunProxyQualityTarget_AllowedStatuses(t *testing.T) {
 	target := proxyQualityTarget{
-		Target: "gemini",
-		URL:    "https://proxy-quality.invalid/v1beta/models",
-		Method: http.MethodGet,
-		AllowedStatuses: map[int]struct{}{
-			http.StatusOK: {},
-		},
-	}
-
-	item := runProxyQualityTarget(context.Background(), client, target)
-	require.Equal(t, "pass", item.Status)
-	require.Equal(t, http.StatusOK, item.HTTPStatus)
-}
-
-func TestRunProxyQualityTarget_AllowedStatusWarnForUnauthorized(t *testing.T) {
-	client := proxyQualityStubClient(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
-	})
-
-	target := proxyQualityTarget{
-		Target: "openai",
+		Target: "test",
 		URL:    "https://proxy-quality.invalid/v1/models",
 		Method: http.MethodGet,
 		AllowedStatuses: map[int]struct{}{
-			http.StatusUnauthorized: {},
+			http.StatusOK:               {},
+			http.StatusUnauthorized:     {},
+			http.StatusMethodNotAllowed: {},
 		},
 	}
-
-	item := runProxyQualityTarget(context.Background(), client, target)
-	require.Equal(t, "warn", item.Status)
-	require.Equal(t, http.StatusUnauthorized, item.HTTPStatus)
-	require.Contains(t, item.Message, "目标可达")
+	for _, tc := range []struct {
+		code            int
+		status, message string
+	}{
+		{http.StatusOK, "pass", "HTTP 200"},
+		{http.StatusUnauthorized, "pass", "HTTP 401（目标可达）"},
+		{http.StatusMethodNotAllowed, "pass", "HTTP 405（目标可达）"},
+		{http.StatusNoContent, "warn", "非预期状态码: 204"},
+		{http.StatusForbidden, "warn", "非预期状态码: 403"},
+		{http.StatusTooManyRequests, "warn", "目标返回 429，可能存在频控"},
+	} {
+		t.Run(http.StatusText(tc.code), func(t *testing.T) {
+			client := proxyQualityStubClient(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.code)
+			})
+			item := runProxyQualityTarget(context.Background(), client, target)
+			require.Equal(t, tc.code, item.HTTPStatus)
+			require.Equal(t, tc.status, item.Status)
+			require.Equal(t, tc.message, item.Message)
+		})
+	}
 }
 
 func TestProxyQualityTargetsIncludesGrok(t *testing.T) {

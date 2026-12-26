@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import { ADMIN_EMAIL, ADMIN_PASSWORD, login, navigate, screenshot } from '../helpers/ui'
 import { scalar, sql } from '../helpers/db'
 import { seed } from '../helpers/seed'
-import { openAccountEdit, pickOption, saveAccountDialog } from '../helpers/v07-ui'
+import { openAccountEdit, pickOption, rowByText, saveAccountDialog } from '../helpers/v07-ui'
 
 const ZH = 'zh-CN' as const
 
@@ -97,7 +97,7 @@ test('V07-UI-14 批量编辑：为多个 OAuth 账号统一写入会话级身份
   const search = page.getByPlaceholder(/Search accounts|搜索账号/i)
   await search.fill(`acct-${s.suffix}`)
   await search.press('Enter')
-  await expect(page.locator('tr').filter({ hasText: `acct-${s.suffix}` })).toHaveCount(2)
+  await expect(rowByText(page, `acct-${s.suffix}`)).toHaveCount(2)
 
   await page.getByTestId('bulk-edit-filtered').click()
   const bulk = page.getByRole('dialog').last()
@@ -136,7 +136,7 @@ test('V07-UI-15 账号页：Claude OAuth 行渲染重置额度入口且未查询
   const search = page.getByPlaceholder(/Search accounts|搜索账号/i)
   await search.fill(s.account.name)
   await search.press('Enter')
-  const row = page.locator('tr').filter({ hasText: s.account.name }).first()
+  const row = rowByText(page, s.account.name).first()
   await expect(row).toBeVisible()
 
   const count = row.getByTestId('claude-reset-count')

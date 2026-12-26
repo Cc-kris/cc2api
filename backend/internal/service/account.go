@@ -2,11 +2,13 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"net/url"
 	"reflect"
 	"slices"
 	"sort"
@@ -30,9 +32,14 @@ type Account struct {
 	Type        string
 	Credentials map[string]any
 	Extra       map[string]any
-	ProxyID     *int64
-	Concurrency int
-	Priority    int
+	// Compact admin rows carry safe metadata while Credentials remains nil.
+	OllamaCloudUsageEligible     bool
+	OllamaCloudSessionConfigured bool
+	ProxyID                      *int64
+	// ProxyFallbackOriginID is the proxy the account was moved off by expiry fallback.
+	ProxyFallbackOriginID *int64
+	Concurrency           int
+	Priority              int
 	// RateMultiplier 账号计费倍率（>=0，允许 0 表示该账号计费为 0）。
 	// 使用指针用于兼容旧版本调度缓存（Redis）中缺字段的情况：nil 表示按 1.0 处理。
 	RateMultiplier *float64
@@ -112,6 +119,24 @@ func normalizeTempUnschedScope(scope string) string {
 	return TempUnschedScopeAccount // Existing rules must retain their account-wide semantics.
 }
 
+// accountListSkipGroupsKey marks a list request that only needs account rows.
+// The admin lite list renders group membership from group ids resolved on the
+// client, so the repository skips the group graph for it.
+type accountListSkipGroupsKey struct{}
+
+// ContextWithAccountListSkipGroups returns a context that makes account list
+// conversions omit the groups, group ids and account_groups graphs.
+func ContextWithAccountListSkipGroups(ctx context.Context) context.Context {
+	return context.WithValue(ctx, accountListSkipGroupsKey{}, true)
+}
+
+// AccountListSkipsGroups reports whether account list conversions should omit
+// the group graphs for this context.
+func AccountListSkipsGroups(ctx context.Context) bool {
+	skip, _ := ctx.Value(accountListSkipGroupsKey{}).(bool)
+	return skip
+}
+
 type TempUnschedulableRule struct {
 	Scope           string   `json:"scope,omitempty"`
 	ErrorCode       int      `json:"error_code"`
@@ -189,7 +214,7 @@ func (a *Account) IsSchedulable() bool {
 	if a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
 		return false
 	}
-	if a.IsAPIKeyOrBedrock() && a.IsQuotaExceeded() {
+	if a.SupportsAccountQuota() && a.IsQuotaExceeded() {
 		return false
 	}
 	if a.IsCNQuotaExhausted() {
@@ -823,6 +848,11 @@ func (a *Account) IsModelSupported(requestedModel string) bool {
 func (a *Account) isModelMappingSupported(requestedModel string) bool {
 	mapping := a.GetModelMapping()
 	if len(mapping) == 0 {
+		if a.Platform == PlatformDeepSeek {
+			// DeepSeek 空映射不是“允许所有”：未知模型透传只会得到上游 404/400
+			// 并误触发模型冷却，因此按官方名单精确匹配。
+			return isDeepseekServableModel(requestedModel)
+		}
 		return true // 无映射 = 允许所有
 	}
 	if mappingSupportsRequestedModel(mapping, requestedModel) {
@@ -1252,9 +1282,24 @@ func (a *Account) IsBedrockAPIKey() bool {
 	return a.IsBedrock() && a.GetCredential("auth_mode") == "apikey"
 }
 
-// IsAPIKeyOrBedrock 返回账号类型是否支持配额和池模式等特性
+// IsAPIKeyOrBedrock 返回账号类型是否支持池模式等特性（账号配额判定见 SupportsAccountQuota）
 func (a *Account) IsAPIKeyOrBedrock() bool {
 	return a.Type == AccountTypeAPIKey || a.Type == AccountTypeBedrock
+}
+
+// AccountTypeSupportsQuota 返回账号类型是否支持账号配额（quota_limit 及日/周额度、quota_used 累加、超限停调度）。
+// 在 apikey/bedrock 之外额外放开 Vertex service_account；池模式等其它特性仍只看 IsAPIKeyOrBedrock。
+func AccountTypeSupportsQuota(accountType string) bool {
+	switch strings.ToLower(accountType) {
+	case AccountTypeAPIKey, AccountTypeBedrock, AccountTypeServiceAccount:
+		return true
+	}
+	return false
+}
+
+// SupportsAccountQuota 返回账号是否支持账号配额，类型集合见 AccountTypeSupportsQuota。
+func (a *Account) SupportsAccountQuota() bool {
+	return AccountTypeSupportsQuota(a.Type)
 }
 
 func (a *Account) IsOpenAI() bool {
@@ -1326,6 +1371,94 @@ func (a *Account) IsSeedaceURLRelayEnabled() bool {
 	return false
 }
 
+const (
+	AccountModePayG   = "payg"
+	AccountModeCoding = "coding"
+)
+
+func (a *Account) GetAccountMode() string {
+	if a != nil && a.GetCredential("account_mode") == AccountModeCoding {
+		return AccountModeCoding
+	}
+	return AccountModePayG
+}
+
+// codingPlanBaseURL reads the original URL, before gateway normalization can
+// remove trailing slashes or otherwise turn a rejected path into an official one.
+func (a *Account) codingPlanBaseURL() string {
+	protocol := a.GetOpenAIAPIProtocol()
+	if protocol == OpenAIAPIProtocolResponses && a.Platform != PlatformDeepSeek {
+		protocol = OpenAIAPIProtocolChat
+	}
+	if protocol != OpenAIAPIProtocolAdaptive {
+		if urls, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
+			if base, ok := urls[protocol].(string); ok && base != "" {
+				return base
+			}
+		}
+	}
+	if base := a.GetCredential("base_url"); base != "" {
+		return base
+	}
+	if urls, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
+		for _, key := range []string{OpenAIAPIProtocolChat, OpenAIAPIProtocolAnthropic} {
+			if base, ok := urls[key].(string); ok && base != "" {
+				return base
+			}
+		}
+	}
+	return a.defaultOpenAIBaseURL()
+}
+
+// GetCodingPlanProvider only recognizes official endpoints. Relay keys must
+// never be sent to a vendor simply because the URL contains its name.
+func (a *Account) GetCodingPlanProvider() string {
+	if a == nil || !a.IsCNProvider() || a.Type != AccountTypeAPIKey || a.GetAccountMode() != AccountModeCoding {
+		return ""
+	}
+	base := a.codingPlanBaseURL()
+	if a.Platform == PlatformKimi && isKimiCodingBaseURL(base) {
+		return PlatformKimi
+	}
+	if a.Platform == PlatformZhipu {
+		parsed, ok := officialCodingURL(base, "open.bigmodel.cn", "api.z.ai")
+		if ok {
+			switch parsed.EscapedPath() {
+			case "/api/coding/paas/v4", "/api/coding/paas/v4/":
+				return PlatformZhipu
+			}
+		}
+	}
+	return ""
+}
+
+func officialCodingURL(baseURL string, hosts ...string) (*url.URL, bool) {
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Opaque != "" ||
+		parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(baseURL, "#") {
+		return nil, false
+	}
+	for _, host := range hosts {
+		if strings.EqualFold(parsed.Host, host) || strings.EqualFold(parsed.Host, host+":443") {
+			return parsed, true
+		}
+	}
+	return nil, false
+}
+
+func isKimiCodingBaseURL(baseURL string) bool {
+	parsed, ok := officialCodingURL(baseURL, "api.kimi.com", "api.kimi.ai")
+	if !ok {
+		return false
+	}
+	switch parsed.EscapedPath() {
+	case "/coding", "/coding/", "/coding/v1", "/coding/v1/":
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *Account) GetOpenAIBaseURL() string {
 	if a == nil || !a.IsOpenAICompatible() {
 		return ""
@@ -1335,10 +1468,21 @@ func (a *Account) GetOpenAIBaseURL() string {
 			return baseURL
 		}
 	}
+	return a.defaultOpenAIBaseURL()
+}
+
+// Keep gateway defaults and built-in quota selection on the same account plan.
+func (a *Account) defaultOpenAIBaseURL() string {
 	switch a.Platform {
 	case PlatformKimi:
+		if a.GetAccountMode() == AccountModeCoding {
+			return "https://api.kimi.com/coding/v1"
+		}
 		return "https://api.moonshot.cn"
 	case PlatformZhipu:
+		if a.GetAccountMode() == AccountModeCoding {
+			return "https://open.bigmodel.cn/api/coding/paas/v4"
+		}
 		return "https://open.bigmodel.cn/api/paas"
 	case PlatformDeepSeek:
 		return "https://api.deepseek.com"
@@ -1380,20 +1524,39 @@ func (a *Account) GetOpenAIBaseURLForProtocol(protocol string) string {
 	if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
 		return strings.TrimRight(baseURL, "/")
 	}
-	switch a.Platform {
-	case PlatformKimi:
-		return "https://api.moonshot.cn"
-	case PlatformZhipu:
-		return "https://open.bigmodel.cn/api/paas"
-	case PlatformDeepSeek:
-		return "https://api.deepseek.com"
-	default:
-		return "https://api.openai.com"
-	}
+	return a.defaultOpenAIBaseURL()
 }
 
+// GetAnthropicProtocolBaseURL returns the upstream base used by the native
+// Anthropic gateway (/v1/messages and count_tokens). For domestic API-key
+// accounts in adaptive or anthropic protocol, an explicit api_base_urls.anthropic
+// entry wins. Every other account keeps GetBaseURL, so the generic base_url
+// fallback is unchanged.
+func (a *Account) GetAnthropicProtocolBaseURL() string {
+	if a == nil {
+		return ""
+	}
+	if a.IsOpenAICompatibleAPIKey() && isDomesticOpenAICompatiblePlatform(a.Platform) {
+		switch a.GetOpenAIAPIProtocol() {
+		case OpenAIAPIProtocolAdaptive, OpenAIAPIProtocolAnthropic:
+			if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
+				if value, ok := raw[OpenAIAPIProtocolAnthropic].(string); ok && strings.TrimSpace(value) != "" {
+					return strings.TrimRight(strings.TrimSpace(value), "/")
+				}
+			}
+		}
+	}
+	return a.GetBaseURL()
+}
+
+// UsesNativeResponsesForDomesticProvider 报告国产账号是否走供应商原生 Responses
+// 端点。DeepSeek 与 Kimi（按量与 Coding Plan）均提供原生端点；仅当 protocol 为
+// responses/adaptive 且显式配置了 responses 基址时启用，其余账号保持原行为。
 func (a *Account) UsesNativeResponsesForDomesticProvider() bool {
-	if a == nil || a.Platform != PlatformDeepSeek || a.Credentials == nil {
+	if a == nil || a.Credentials == nil {
+		return false
+	}
+	if a.Platform != PlatformDeepSeek && a.Platform != PlatformKimi {
 		return false
 	}
 	protocol := a.GetOpenAIAPIProtocol()
@@ -1419,9 +1582,10 @@ func ValidateDomesticOpenAIAccountCredentials(platform, accountType string, cred
 	// for adaptive accounts, where the gateway chooses a controlled default or
 	// a protocol-specific override.
 	selectedProtocol := protocol
-	// Kimi and Zhipu Responses ingress is a controlled bridge to their native
-	// Chat endpoint; the Responses URL is not used by that bridge.
-	if protocol == OpenAIAPIProtocolResponses && platform != PlatformDeepSeek {
+	// Kimi uses its explicit Responses endpoint when configured. Legacy Kimi
+	// accounts and Zhipu continue to require the Chat endpoint for the bridge.
+	if protocol == OpenAIAPIProtocolResponses && platform != PlatformDeepSeek &&
+		(platform != PlatformKimi || !hasProtocolBaseURL(credentials, OpenAIAPIProtocolResponses)) {
 		selectedProtocol = OpenAIAPIProtocolChat
 	}
 	if protocol != OpenAIAPIProtocolAdaptive && !hasProtocolBaseURL(credentials, selectedProtocol) {
@@ -2358,17 +2522,45 @@ func (a *Account) isFixedWeeklyPeriodExpired(periodStart time.Time) bool {
 	return periodStart.Before(lastReset)
 }
 
-// ComputeQuotaResetAt 根据当前配置计算并填充 extra 中的 quota_daily_reset_at / quota_weekly_reset_at
-// 在保存账号配置时调用
+// ComputeQuotaResetAt 根据当前配置计算并填充 extra 中的 quota_daily_reset_at / quota_weekly_reset_at。
 func ComputeQuotaResetAt(extra map[string]any) {
-	now := time.Now()
-	tzName, _ := extra["quota_reset_timezone"].(string)
-	if tzName == "" {
-		tzName = "UTC"
+	computeQuotaWindows(extra, nil, time.Now())
+}
+
+// HasFixedQuotaWindow 判断是否启用了固定日或周配额。
+func (a *Account) HasFixedQuotaWindow() bool {
+	return (a.GetQuotaDailyResetMode() == "fixed" && a.GetQuotaDailyLimit() > 0) ||
+		(a.GetQuotaWeeklyResetMode() == "fixed" && a.GetQuotaWeeklyLimit() > 0)
+}
+
+// NormalizeFixedQuotaWindows 按新配置归一固定窗口。创建时 current 为输入本身，
+// 更新时使用已存用量与起点，避免旧请求覆盖当前窗口内的新用量。
+func NormalizeFixedQuotaWindows(extra, current map[string]any, now time.Time) {
+	computeQuotaWindows(extra, &Account{Extra: current}, now)
+}
+
+func computeQuotaWindows(extra map[string]any, current *Account, now time.Time) {
+	if extra == nil {
+		return
 	}
-	tz, err := time.LoadLocation(tzName)
+	config := Account{Extra: extra}
+	tz, err := time.LoadLocation(config.GetQuotaResetTimezone())
 	if err != nil {
 		tz = time.UTC
+	}
+
+	normalize := func(startKey, usedKey string, start time.Time) {
+		if current.getExtraTime(startKey).Before(start) {
+			extra[startKey] = start.UTC().Format(time.RFC3339)
+			extra[usedKey] = 0.0
+			return
+		}
+		extra[startKey] = current.Extra[startKey]
+		if used, ok := current.Extra[usedKey]; ok {
+			extra[usedKey] = used
+		} else {
+			delete(extra, usedKey)
+		}
 	}
 
 	// 日配额固定重置时间
@@ -2376,6 +2568,9 @@ func ComputeQuotaResetAt(extra map[string]any) {
 		hour := int(parseExtraFloat64(extra["quota_daily_reset_hour"]))
 		if hour < 0 || hour > 23 {
 			hour = 0
+		}
+		if current != nil && config.GetQuotaDailyLimit() > 0 {
+			normalize("quota_daily_start", "quota_daily_used", lastFixedDailyReset(hour, tz, now))
 		}
 		resetAt := nextFixedDailyReset(hour, tz, now)
 		extra["quota_daily_reset_at"] = resetAt.UTC().Format(time.RFC3339)
@@ -2395,6 +2590,9 @@ func ComputeQuotaResetAt(extra map[string]any) {
 		hour := int(parseExtraFloat64(extra["quota_weekly_reset_hour"]))
 		if hour < 0 || hour > 23 {
 			hour = 0
+		}
+		if current != nil && config.GetQuotaWeeklyLimit() > 0 {
+			normalize("quota_weekly_start", "quota_weekly_used", lastFixedWeeklyReset(day, hour, tz, now))
 		}
 		resetAt := nextFixedWeeklyReset(day, hour, tz, now)
 		extra["quota_weekly_reset_at"] = resetAt.UTC().Format(time.RFC3339)

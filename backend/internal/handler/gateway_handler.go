@@ -173,6 +173,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	reqModel := parsedReq.Model
 	reqStream := parsedReq.Stream
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
+	if groupModelAllowlistRejected(c, apiKey, reqModel) {
+		return
+	}
 
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
@@ -203,6 +206,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 验证 model 必填
 	if reqModel == "" {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
+		return
+	}
+
+	if geminiImageGenerationRejected(c, apiKey, nil, reqModel, channelMapping.MappedModel) {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", service.ImageGenerationPermissionMessage())
 		return
 	}
 
@@ -312,8 +320,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	platform := ""
 	if forcePlatform, ok := middleware2.GetForcePlatformFromContext(c); ok {
 		platform = forcePlatform
-	} else if apiKey.Group != nil {
-		platform = apiKey.Group.Platform
+	} else {
+		platform = effectiveGatewayGroupPlatform(c.Request.Context(), apiKey)
 	}
 	sessionKey := sessionHash
 	if platform == service.PlatformGemini && sessionHash != "" {
@@ -344,6 +352,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
 
 	if platform == service.PlatformGemini {
+		c.Request = c.Request.WithContext(service.WithProfitVetoBudget(c.Request.Context()))
 		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession).WithAnyErrorFailover(c.Request.Context(), h.cfg)
 
 		// 单账号分组提前设置 SingleAccountRetry 标记，让 Service 层首次 503 就不设模型限流标记。
@@ -566,6 +575,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					ForceCacheBilling:      forceCacheBilling,
 					APIKeyService:          h.apiKeyService,
 					ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+					RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
 					UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 				}); err != nil {
 					logger.L().With(
@@ -586,7 +596,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	currentSubscription := subscription
 	var fallbackGroupID *int64
 	if apiKey.Group != nil {
-		fallbackGroupID = apiKey.Group.FallbackGroupIDOnInvalidRequest
+		if apiKey.Group.Platform != service.PlatformComposite {
+			fallbackGroupID = apiKey.Group.FallbackGroupIDOnInvalidRequest
+		}
 	}
 	fallbackUsed := false
 
@@ -598,6 +610,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 
 	for {
+		c.Request = c.Request.WithContext(service.WithProfitVetoBudget(c.Request.Context()))
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession).WithAnyErrorFailover(c.Request.Context(), h.cfg)
 		retryWithFallback := false
 
@@ -640,6 +653,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					ForceCacheBilling:      forceCacheBilling,
 					APIKeyService:          h.apiKeyService,
 					ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+					RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
 					UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 				}); err != nil {
 					logger.L().With(
@@ -1112,8 +1126,25 @@ func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 		platform = forcedPlatform
 	}
 
+	if platform == service.PlatformComposite && groupID != nil {
+		models, err := h.gatewayService.CompositeCatalogModels(c.Request.Context(), *groupID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "server_error", "message": "Composite routing is unavailable"}})
+			return
+		}
+		models = service.FilterModelsByGroupAllowlist(apiKey.Group.ModelAllowlist, models)
+		writeCustomCatalog(c, platform, models, modelID)
+		return
+	}
+
 	// Get available models from account configurations for the selected group platform.
 	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
+	if apiKey != nil && apiKey.Group != nil && len(service.GroupModelAllowlistPatterns(apiKey.Group.ModelAllowlist)) > 0 {
+		if availableModels == nil {
+			availableModels = defaultModelIDsForPlatform(platform)
+		}
+		availableModels = service.FilterModelsByGroupAllowlist(apiKey.Group.ModelAllowlist, availableModels)
+	}
 
 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.CustomModelsListEnabled() {
 		fallback := defaultModelIDsForPlatform(platform)
@@ -1124,6 +1155,7 @@ func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 			visible = unionModelIDs(availableModels, defaultModelIDsForPlatform(service.PlatformAnthropic), defaultModelIDsForPlatform(service.PlatformAntigravity))
 		}
 		selected := filterModelsByCustomList(visible, fallback, apiKey.Group.ModelsListConfig.Models)
+		selected = service.FilterModelsByGroupAllowlist(apiKey.Group.ModelAllowlist, selected)
 		writeCustomCatalog(c, platform, selected, modelID)
 		return
 	}
@@ -1183,6 +1215,14 @@ func writeCatalogModels[T any](c *gin.Context, models []T, modelID string, idOf 
 // owned_by, and so on). IDs outside the typed catalog get a minimal object.
 // A nil selection is never passed here, so a retired-empty result stays an empty list.
 func writeCustomCatalog(c *gin.Context, platform string, selected []string, modelID string) {
+	if platform == service.PlatformComposite {
+		models := make([]claude.Model, 0, len(selected))
+		for _, id := range selected {
+			models = append(models, claude.Model{ID: id, Type: "model", DisplayName: id, CreatedAt: "2024-01-01T00:00:00Z"})
+		}
+		writeCatalogModels(c, models, modelID, func(m claude.Model) string { return m.ID })
+		return
+	}
 	switch platform {
 	case service.PlatformGrok:
 		writeGrokModels(c, selected, modelID)
@@ -1926,6 +1966,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
 	// 选择支持该模型的账号
+	c.Request = c.Request.WithContext(service.WithProfitControlSuppressed(c.Request.Context()))
 	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, selectionModel)
 	if err != nil {
 		reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))

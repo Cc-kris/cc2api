@@ -980,6 +980,52 @@ func TestNormalizeOpenAIResponsesImageOnlyModel_ImageModelMainModelFallsBack(t *
 	require.Equal(t, openAIImagesResponsesMainModel, reqBody["model"])
 }
 
+func TestNormalizeOpenAIResponsesImageOnlyModel_GatewayAliasFallsBack(t *testing.T) {
+	tests := []struct {
+		name      string
+		mainModel string
+		wantModel string
+	}{
+		{name: "draw-alias falls back", mainModel: "draw-alias", wantModel: openAIImagesResponsesMainModel},
+		{name: "gpt-draw-alias falls back", mainModel: "gpt-draw-alias", wantModel: openAIImagesResponsesMainModel},
+		{name: "gpt-5.6-draw-alias falls back", mainModel: "gpt-5.6-draw-alias", wantModel: openAIImagesResponsesMainModel},
+		{name: "gpt-5.6-unknown-xyz falls back", mainModel: "gpt-5.6-unknown-xyz", wantModel: openAIImagesResponsesMainModel},
+		{name: "o3draw falls back", mainModel: "o3draw", wantModel: openAIImagesResponsesMainModel},
+		{name: "spark falls back", mainModel: "gpt-5.3-codex-spark", wantModel: openAIImagesResponsesMainModel},
+		{name: "gpt-6.3-astra preserved", mainModel: "gpt-6.3-astra", wantModel: "gpt-6.3-astra"},
+		{name: "gpt-5.4-mini preserved", mainModel: "gpt-5.4-mini", wantModel: "gpt-5.4-mini"},
+		{name: "gpt-4o preserved", mainModel: "gpt-4o", wantModel: "gpt-4o"},
+		{name: "gpt-4.1 preserved", mainModel: "gpt-4.1", wantModel: "gpt-4.1"},
+		{name: "gpt-5.3-codex preserved", mainModel: "gpt-5.3-codex", wantModel: "gpt-5.3-codex"},
+		{name: "gpt-5.6-sol preserved", mainModel: "gpt-5.6-sol", wantModel: "gpt-5.6-sol"},
+		{name: "o3 preserved", mainModel: "o3", wantModel: "o3"},
+		{name: "o3-mini preserved", mainModel: "o3-mini", wantModel: "o3-mini"},
+		{name: "o4-mini preserved", mainModel: "o4-mini", wantModel: "o4-mini"},
+		{name: "codex-mini-latest preserved", mainModel: "codex-mini-latest", wantModel: "codex-mini-latest"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqBody := map[string]any{
+				"model": "gpt-image-2",
+				"input": "a sketch",
+			}
+
+			modified := normalizeOpenAIResponsesImageOnlyModel(reqBody, tc.mainModel)
+			require.True(t, modified)
+			require.Equal(t, tc.wantModel, reqBody["model"])
+
+			tools, ok := reqBody["tools"].([]any)
+			require.True(t, ok)
+			require.Len(t, tools, 1)
+			tool, ok := tools[0].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, "image_generation", tool["type"])
+			require.Equal(t, "gpt-image-2", tool["model"])
+		})
+	}
+}
+
 func TestValidateOpenAIResponsesImageModel_RejectsImageOnlyModel(t *testing.T) {
 	err := validateOpenAIResponsesImageModel(map[string]any{
 		"tools": []any{

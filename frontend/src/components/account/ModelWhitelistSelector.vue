@@ -54,28 +54,44 @@
           />
         </div>
         <div class="max-h-52 overflow-auto">
-          <button
+          <div
             v-for="model in filteredModels"
             :key="model.value"
-            type="button"
-            @click="toggleModel(model.value)"
-            class="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-gray-100 dark:hover:bg-dark-600"
+            data-testid="model-option"
+            class="group flex items-center hover:bg-gray-100 dark:hover:bg-dark-600"
           >
-            <span
-              :class="[
-                'flex h-4 w-4 shrink-0 items-center justify-center rounded border',
-                modelValue.includes(model.value)
-                  ? 'border-primary-500 bg-primary-500 text-white'
-                  : 'border-gray-300 dark:border-dark-500'
-              ]"
+            <button
+              type="button"
+              data-testid="select-model"
+              class="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-sm"
+              @click="toggleModel(model.value)"
             >
-              <svg v-if="modelValue.includes(model.value)" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" />
-              </svg>
-            </span>
-            <ModelIcon :model="model.value" size="18px" />
-            <span class="truncate text-gray-900 dark:text-white">{{ model.value }}</span>
-          </button>
+              <span
+                :class="[
+                  'flex h-4 w-4 shrink-0 items-center justify-center rounded border',
+                  modelValue.includes(model.value)
+                    ? 'border-primary-500 bg-primary-500 text-white'
+                    : 'border-gray-300 dark:border-dark-500'
+                ]"
+              >
+                <svg v-if="modelValue.includes(model.value)" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" />
+                </svg>
+              </span>
+              <ModelIcon :model="model.value" size="18px" />
+              <span class="truncate text-gray-900 dark:text-white">{{ model.value }}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="copy-model-id"
+              class="mr-2 rounded p-1.5 text-gray-400 opacity-70 transition-colors hover:bg-gray-200 hover:text-primary-600 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 group-hover:opacity-100 dark:text-gray-500 dark:hover:bg-dark-500 dark:hover:text-primary-400"
+              :title="`${t('common.copy')} ${model.value}`"
+              :aria-label="`${t('common.copy')} ${model.value}`"
+              @click="copyModelId(model.value)"
+            >
+              <Icon name="copy" size="sm" />
+            </button>
+          </div>
           <div v-if="filteredModels.length === 0" class="px-3 py-4 text-center text-sm text-gray-500">
             {{ t('admin.accounts.noMatchingModels') }}
           </div>
@@ -102,6 +118,16 @@
         {{ isSyncingUpstream ? t('admin.accounts.syncUpstreamModelsLoading') : t('admin.accounts.syncUpstreamModels') }}
       </button>
       <button
+        v-else-if="showPreviewButton"
+        type="button"
+        data-testid="preview-upstream-models-btn"
+        @click="previewUpstreamModels"
+        :disabled="isSyncingUpstream || !previewReadiness.ready"
+        class="rounded-lg border border-emerald-200 px-3 py-1.5 text-sm text-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-800 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
+      >
+        {{ isSyncingUpstream ? t('admin.accounts.previewUpstreamModelsLoading') : t('admin.accounts.previewUpstreamModels') }}
+      </button>
+      <button
         type="button"
         @click="clearAll"
         class="rounded-lg border border-red-200 px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-900/30"
@@ -109,6 +135,23 @@
         {{ t('admin.accounts.clearAllModels') }}
       </button>
     </div>
+
+    <p
+      v-if="showPreviewButton && previewHintMessage"
+      :data-testid="previewUnsupported ? 'preview-upstream-models-unsupported' : 'preview-upstream-models-hint'"
+      class="mb-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-600 dark:border-dark-600 dark:bg-dark-700/60 dark:text-gray-300"
+    >
+      {{ previewHintMessage }}
+    </p>
+
+    <p
+      v-if="upstreamSyncError"
+      data-testid="upstream-sync-error"
+      role="alert"
+      class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+    >
+      {{ upstreamSyncError }}
+    </p>
 
     <!-- Custom Model Input -->
     <div class="mb-3">
@@ -140,10 +183,19 @@ import { ref, computed, useId, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { accountsAPI, type SyncUpstreamModelsResult } from '@/api/admin/accounts'
+import { useClipboard } from '@/composables/useClipboard'
 import ModelIcon from '@/components/common/ModelIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { allModels, getModelsByPlatform } from '@/composables/useModelWhitelist'
-import { isKnownPlatform } from '@/constants/platformCatalog'
+import { supportsUpstreamModelSync } from '@/constants/platformCatalog'
+import { extractApiErrorMessage } from '@/utils/apiError'
+import {
+  buildModelPreviewPayload,
+  formatModelPreviewError,
+  getModelPreviewReadiness,
+  sanitizePreviewModels,
+  type ModelPreviewConfig
+} from './upstreamModelPreview'
 
 const { t } = useI18n()
 
@@ -152,14 +204,17 @@ const props = defineProps<{
   platform?: string
   platforms?: string[]
   accountId?: number
+  previewConfig?: ModelPreviewConfig
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [value: string[]]
   'synced': [payload: { accountId: number; result: SyncUpstreamModelsResult }]
+  'previewed': [payload: { platform: string; result: SyncUpstreamModelsResult }]
 }>()
 
 const appStore = useAppStore()
+const { copyToClipboard } = useClipboard()
 
 const showDropdown = ref(false)
 const listId = useId()
@@ -168,6 +223,8 @@ const searchQuery = ref('')
 const customModel = ref('')
 const isComposing = ref(false)
 const isSyncingUpstream = ref(false)
+const upstreamSyncError = ref('')
+const previewedModels = ref<string[]>([])
 const normalizedPlatforms = computed(() => {
   const rawPlatforms =
     props.platforms && props.platforms.length > 0
@@ -188,22 +245,67 @@ const normalizedPlatforms = computed(() => {
 const canSyncUpstream = computed(() => {
   if (!props.accountId) return false
   if (normalizedPlatforms.value.length === 0) return true
-  return normalizedPlatforms.value.some(platform => isKnownPlatform(platform.toLowerCase()))
+  return normalizedPlatforms.value.some(supportsUpstreamModelSync)
+})
+
+const showPreviewButton = computed(() => !props.accountId && Boolean(props.previewConfig))
+
+const effectivePreviewPlatform = computed(() =>
+  props.previewConfig?.platform?.trim() || normalizedPlatforms.value[0] || ''
+)
+
+const previewReadiness = computed(() => {
+  if (!props.previewConfig) return { ready: false, reason: 'type' as const }
+  return getModelPreviewReadiness({
+    platform: effectivePreviewPlatform.value,
+    type: props.previewConfig.type,
+    apiKey: props.previewConfig.apiKey,
+    baseUrl: props.previewConfig.baseUrl
+  })
+})
+
+const previewUnsupported = computed(
+  () => previewReadiness.value.reason === 'type' || previewReadiness.value.reason === 'platform'
+)
+
+const previewHintMessage = computed(() => {
+  switch (previewReadiness.value.reason) {
+    case 'type':
+      return t('admin.accounts.previewUpstreamModelsUnsupportedType')
+    case 'platform':
+      return t('admin.accounts.previewUpstreamModelsUnsupportedPlatform')
+    case 'missing_api_key':
+      return t('admin.accounts.previewUpstreamModelsMissingApiKey')
+    case 'invalid_antigravity_gateway':
+      return t('admin.accounts.previewUpstreamModelsAntigravityGatewayRequired')
+    default:
+      return ''
+  }
 })
 
 const availableOptions = computed(() => {
-  if (normalizedPlatforms.value.length === 0) {
-    return allModels
+  const baseOptions =
+    normalizedPlatforms.value.length === 0
+      ? allModels
+      : (() => {
+          const allowedModels = new Set<string>()
+          for (const platform of normalizedPlatforms.value) {
+            for (const model of getModelsByPlatform(platform)) {
+              allowedModels.add(model)
+            }
+          }
+          return allModels.filter(model => allowedModels.has(model.value))
+        })()
+
+  if (previewedModels.value.length === 0) {
+    return baseOptions
   }
 
-  const allowedModels = new Set<string>()
-  for (const platform of normalizedPlatforms.value) {
-    for (const model of getModelsByPlatform(platform)) {
-      allowedModels.add(model)
-    }
-  }
-
-  return allModels.filter(model => allowedModels.has(model.value))
+  const seen = new Set(baseOptions.map(m => m.value))
+  const extras = previewedModels.value
+    .filter(id => !seen.has(id))
+    .map(id => ({ value: id, label: id }))
+  return [...baseOptions, ...extras]
 })
 
 const filteredModels = computed(() => {
@@ -237,6 +339,10 @@ const toggleModel = (model: string) => {
   }
 }
 
+const copyModelId = async (model: string) => {
+  await copyToClipboard(model)
+}
+
 const addCustom = () => {
   const model = customModel.value.trim()
   if (!model) return
@@ -264,21 +370,115 @@ const fillRelated = () => {
   emit('update:modelValue', newModels)
 }
 
-// Generation counter: any account switch or unmount invalidates pending sync replies.
+// Generation counter: any account/platform/type/reset/unmount invalidates pending sync or preview replies.
 let upstreamSyncVersion = 0
+let activePreviewController: AbortController | null = null
+
+const invalidateUpstreamSync = (clearPreviewed = false) => {
+  upstreamSyncVersion += 1
+  if (activePreviewController) {
+    activePreviewController.abort()
+    activePreviewController = null
+  }
+  isSyncingUpstream.value = false
+  upstreamSyncError.value = ''
+  if (clearPreviewed) {
+    previewedModels.value = []
+  }
+}
 
 watch(
-  () => props.accountId,
+  [
+    () => props.accountId,
+    () => props.previewConfig?.platform,
+    () => props.previewConfig?.type,
+    () => props.previewConfig?.resetKey
+  ],
+  () => invalidateUpstreamSync(true),
+  { flush: 'sync' }
+)
+
+watch(
+  [
+    () => props.previewConfig?.apiKey,
+    () => props.previewConfig?.baseUrl,
+    () => props.previewConfig?.proxyId
+  ],
   () => {
-    upstreamSyncVersion += 1
-    isSyncingUpstream.value = false
+    if (!props.accountId && props.previewConfig) {
+      invalidateUpstreamSync(false)
+    }
   },
   { flush: 'sync' }
 )
 
 onUnmounted(() => {
   upstreamSyncVersion += 1
+  if (activePreviewController) {
+    activePreviewController.abort()
+    activePreviewController = null
+  }
 })
+
+const previewUpstreamModels = async () => {
+  if (!showPreviewButton.value || !props.previewConfig || isSyncingUpstream.value || !previewReadiness.value.ready) {
+    return
+  }
+
+  const syncVersion = upstreamSyncVersion
+  const isCurrentSync = () => syncVersion === upstreamSyncVersion
+  const requestedApiKey = props.previewConfig.apiKey
+  const payload = buildModelPreviewPayload({
+    ...props.previewConfig,
+    platform: effectivePreviewPlatform.value
+  })
+  const controller = new AbortController()
+  activePreviewController = controller
+  isSyncingUpstream.value = true
+  upstreamSyncError.value = ''
+
+  try {
+    const result = await accountsAPI.syncUpstreamModelsPreview(payload, controller.signal)
+    if (!isCurrentSync()) return
+    const upstreamModels = sanitizePreviewModels(result?.models, requestedApiKey)
+    if (upstreamModels.length === 0) {
+      appStore.showInfo(t('admin.accounts.previewUpstreamModelsEmpty'))
+      return
+    }
+
+    const mergedPreviewed = Array.from(new Set([...previewedModels.value, ...upstreamModels]))
+    previewedModels.value = mergedPreviewed
+    emit('previewed', {
+      platform: payload.platform,
+      result: { ...result, models: upstreamModels }
+    })
+
+    const newModels = [...props.modelValue]
+    let addedCount = 0
+    for (const model of upstreamModels) {
+      if (!newModels.includes(model)) {
+        newModels.push(model)
+        addedCount += 1
+      }
+    }
+
+    emit('update:modelValue', newModels)
+    if (addedCount > 0) {
+      appStore.showSuccess(t('admin.accounts.previewUpstreamModelsSuccess', { count: addedCount, total: upstreamModels.length }))
+    } else {
+      appStore.showInfo(t('admin.accounts.previewUpstreamModelsNoChanges', { count: upstreamModels.length }))
+    }
+  } catch (error) {
+    if (!isCurrentSync()) return
+    upstreamSyncError.value = formatModelPreviewError(error, t, requestedApiKey)
+    appStore.showError(upstreamSyncError.value)
+  } finally {
+    if (isCurrentSync()) {
+      activePreviewController = null
+      isSyncingUpstream.value = false
+    }
+  }
+}
 
 const syncUpstreamModels = async () => {
   if (!props.accountId || isSyncingUpstream.value) return
@@ -287,6 +487,7 @@ const syncUpstreamModels = async () => {
   const isCurrentSync = () => syncVersion === upstreamSyncVersion
   const requestedAccountId = props.accountId
   isSyncingUpstream.value = true
+  upstreamSyncError.value = ''
   try {
     const result = await accountsAPI.syncUpstreamModels(requestedAccountId)
     // The modal may have switched to another account while the sync was pending.
@@ -316,8 +517,9 @@ const syncUpstreamModels = async () => {
     }
   } catch (error) {
     if (!isCurrentSync()) return
-    const message = error instanceof Error ? error.message : t('admin.accounts.syncUpstreamModelsFailed')
-    appStore.showError(t('admin.accounts.syncUpstreamModelsError', { message }))
+    const message = extractApiErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed'))
+    upstreamSyncError.value = t('admin.accounts.syncUpstreamModelsError', { message })
+    appStore.showError(upstreamSyncError.value)
   } finally {
     if (isCurrentSync()) isSyncingUpstream.value = false
   }

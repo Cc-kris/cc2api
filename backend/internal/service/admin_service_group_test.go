@@ -291,7 +291,7 @@ func TestAdminService_UpdateGroup_GrokDoesNotBackfillExistingDisabledGroup(t *te
 	repo := &groupRepoStubForAdmin{getByID: existing}
 	svc := &adminServiceImpl{groupRepo: repo}
 
-	group, err := svc.UpdateGroup(context.Background(), 12, &UpdateGroupInput{Description: "renamed"})
+	group, err := svc.UpdateGroup(context.Background(), 12, &UpdateGroupInput{Description: ptrString("renamed")})
 	require.NoError(t, err)
 	require.NotNil(t, repo.updated)
 	require.False(t, repo.updated.AllowImageGeneration)
@@ -381,7 +381,7 @@ func TestAdminService_UpdateGroup_PreservesImageGenerationControlsWhenOmitted(t 
 	svc := &adminServiceImpl{groupRepo: repo}
 
 	group, err := svc.UpdateGroup(context.Background(), 1, &UpdateGroupInput{
-		Description: "updated",
+		Description: ptrString("updated"),
 	})
 	require.NoError(t, err)
 	require.NotNil(t, group)
@@ -1220,6 +1220,32 @@ func TestCreateGroupLongContextPricingPresenceIsFrozenWhenResolverDisabled(t *te
 	require.False(t, createGroupHasSalesPricingMutation(&CreateGroupInput{RateMultiplier: 1}))
 	require.True(t, createGroupHasSalesPricingMutation(&CreateGroupInput{RateMultiplier: 1, LongContextPricingProvided: true, LongContextPricingEnabled: false}))
 	require.True(t, createGroupHasSalesPricingMutation(&CreateGroupInput{RateMultiplier: 1, LongContextPricingProvided: true, LongContextPricingEnabled: true}))
+}
+
+type emptyGroupDeleteRepo struct {
+	GroupRepository
+	deletedID int64
+	err       error
+}
+
+func (r *emptyGroupDeleteRepo) DeleteCascadeIfEmpty(_ context.Context, id int64) ([]int64, error) {
+	r.deletedID = id
+	return nil, r.err
+}
+
+func TestSimpleModeDeleteGroupUsesEmptyOnlyPathWithPricingResolverDisabled(t *testing.T) {
+	settings := NewSettingService(&settingUpdateRepoStub{values: map[string]string{SettingKeySalesPricingResolverEnabled: "false"}}, nil)
+	ctx := context.Background()
+	repo := &emptyGroupDeleteRepo{err: ErrGroupNotEmpty}
+	svc := &adminServiceImpl{groupRepo: repo, settingService: settings}
+
+	require.ErrorIs(t, svc.DeleteGroupIfEmpty(ctx, 7), ErrGroupNotEmpty)
+	require.EqualValues(t, 7, repo.deletedID)
+	repo.err = nil
+	require.NoError(t, svc.DeleteGroupIfEmpty(ctx, 8))
+	require.EqualValues(t, 8, repo.deletedID)
+	require.ErrorIs(t, svc.DeleteGroup(ctx, 9), ErrSalesPricingResolverDisabled)
+	require.EqualValues(t, 8, repo.deletedID)
 }
 
 func TestAdminServiceDeleteGroupBlockedWhenSalesPricingResolverDisabled(t *testing.T) {

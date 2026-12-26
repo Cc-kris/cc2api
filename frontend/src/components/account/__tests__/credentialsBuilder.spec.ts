@@ -3,8 +3,77 @@ import {
   ANTIGRAVITY_PROJECT_ID_CREDENTIAL_KEY,
   applyAntigravityProjectID,
   applyInterceptWarmup,
-  isValidGrokUpstreamBaseUrl
+  getHeaderOverrideTemplate,
+  isHeaderOverrideCapable,
+  isValidGrokUpstreamBaseUrl,
+  validateHeaderOverrideRows
 } from '../credentialsBuilder'
+
+describe('getHeaderOverrideTemplate', () => {
+  const anthropic = [
+    'user-agent', 'x-app', 'anthropic-beta', 'anthropic-version',
+    'anthropic-dangerous-direct-browser-access', 'x-stainless-lang', 'x-stainless-package-version',
+    'x-stainless-os', 'x-stainless-arch', 'x-stainless-runtime', 'x-stainless-runtime-version',
+    'x-stainless-retry-count', 'x-stainless-timeout'
+  ]
+  const openai = ['user-agent', 'originator', 'openai-beta', 'version', 'accept', 'accept-language']
+
+  it.each([
+    { platform: 'openai', names: openai },
+    { platform: 'anthropic', names: anthropic },
+    { platform: 'kimi', names: anthropic },
+    { platform: 'zhipu', names: anthropic },
+    { platform: 'deepseek', names: anthropic },
+    { platform: 'grok', names: [] },
+    { platform: 'unknown', names: [] }
+  ])('returns valid empty placeholders for $platform', ({ platform, names }) => {
+    const rows = getHeaderOverrideTemplate(platform)
+    expect(rows).toEqual(names.map(name => ({ name, value: '' })))
+    expect(validateHeaderOverrideRows(rows)).toBeNull()
+  })
+
+  it.each(['openai', 'anthropic', 'kimi'])('isolates edits across %s templates', platform => {
+    const first = getHeaderOverrideTemplate(platform)
+    first[0].value = 'edited'
+    const next = getHeaderOverrideTemplate(platform)
+    expect(next).not.toBe(first)
+    expect(next[0]).not.toBe(first[0])
+    expect(next[0].value).toBe('')
+  })
+
+  it('returns independent empty arrays for unsupported platforms', () => {
+    const first = getHeaderOverrideTemplate('grok')
+    const next = getHeaderOverrideTemplate('unknown')
+    expect(first).toEqual([])
+    expect(next).toEqual([])
+    expect(next).not.toBe(first)
+  })
+})
+
+describe('isHeaderOverrideCapable (T25)', () => {
+  it.each(['anthropic', 'openai', 'kimi', 'zhipu', 'deepseek'])(
+    '%s apikey is eligible',
+    (platform) => {
+      expect(isHeaderOverrideCapable(platform, 'apikey')).toBe(true)
+    }
+  )
+
+  it.each(['kimi', 'zhipu', 'deepseek', 'anthropic', 'openai'])(
+    '%s oauth is not eligible',
+    (platform) => {
+      expect(isHeaderOverrideCapable(platform, 'oauth')).toBe(false)
+    }
+  )
+
+  it('keeps grok apikey and oauth eligible', () => {
+    expect(isHeaderOverrideCapable('grok', 'apikey')).toBe(true)
+    expect(isHeaderOverrideCapable('grok', 'oauth')).toBe(true)
+  })
+
+  it('keeps gemini ineligible', () => {
+    expect(isHeaderOverrideCapable('gemini', 'apikey')).toBe(false)
+  })
+})
 
 describe('isValidGrokUpstreamBaseUrl', () => {
   it.each(['https://api.x.ai', 'https://api.x.ai/v1/', 'https://relay.example.com/team/v1'])('allows %s', (url) => {

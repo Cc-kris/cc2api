@@ -11,7 +11,7 @@ import {
   setPlatformCatalog,
   type PlatformCatalog
 } from '@/constants/platformCatalog'
-import { platformBadgeClass, platformTextClass, platformLabel as colorPlatformLabel } from '@/utils/platformColors'
+import { platformBadgeClass, platformTextClass, platformLabel as colorPlatformLabel, platformBorderClass } from '@/utils/platformColors'
 
 const concretePlatforms = [
   'anthropic', 'openai', 'gemini', 'antigravity', 'grok',
@@ -41,6 +41,13 @@ describe('platform option catalogs', () => {
     expect(platformBadgeClass('future-provider')).toContain('text-neutral-600')
     expect(platformBadgeClass('future-provider')).not.toContain('primary')
     expect(platformTextClass('future-provider')).toContain('text-neutral-600')
+  })
+
+  it('uses the local cyan palette for composite groups', () => {
+    expect(platformBadgeClass('composite')).toContain('text-cyan-600')
+    expect(platformBadgeClass('composite')).toContain('bg-cyan-500/10')
+    expect(platformBorderClass('composite')).toContain('border-cyan-500/20')
+    expect(platformTextClass('composite')).toContain('text-cyan-600')
   })
 })
 

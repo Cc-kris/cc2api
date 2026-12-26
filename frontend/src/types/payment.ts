@@ -112,6 +112,11 @@ export interface SubscriptionPlan {
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
   supported_model_scopes?: string[]
+  /** 分时高峰倍率（V09-R07 / AC17）；服务端按本地时间判定，前端仅展示。 */
+  peak_rate_enabled?: boolean
+  peak_start?: string
+  peak_end?: string
+  peak_rate_multiplier?: number
   name: string
   description: string
   price: number

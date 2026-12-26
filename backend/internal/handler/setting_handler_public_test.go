@@ -153,3 +153,25 @@ func TestSettingHandler_GetPublicSettings_ModelSquareRequiresFeatureSwitchOnly(t
 		})
 	}
 }
+
+func TestSettingHandler_GetPublicSettings_ChannelMonitorShowQuota(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &settingHandlerPublicRepoStub{values: map[string]string{}}
+	h := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), "test-version")
+	router := gin.New()
+	router.GET("/api/v1/settings/public", h.GetPublicSettings)
+	for _, want := range []string{"false", "true"} {
+		t.Run(want, func(t *testing.T) {
+			repo.values[service.SettingKeyChannelMonitorShowQuota] = want
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/settings/public", nil))
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var resp struct {
+				Data map[string]json.RawMessage `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+			require.Contains(t, resp.Data, "channel_monitor_show_quota")
+			require.Equal(t, want, string(resp.Data["channel_monitor_show_quota"]))
+		})
+	}
+}

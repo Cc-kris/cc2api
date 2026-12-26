@@ -75,7 +75,8 @@ func (s *RateLimitService) PreviewOpenAISchedulerScores(ctx context.Context, pag
 	}
 	gateway := &OpenAIGatewayService{cfg: s.cfg, rateLimitService: s}
 	controls := OpenAISchedulerSettings{}
-	if gateway.isOpenAIAdvancedSchedulerEnabled(ctx) {
+	advanced := gateway.isOpenAIAdvancedSchedulerEnabled(ctx)
+	if advanced {
 		controls = gateway.schedulerControls(ctx)
 	}
 	scheduler := &defaultOpenAIAccountScheduler{service: gateway}
@@ -92,7 +93,7 @@ func (s *RateLimitService) PreviewOpenAISchedulerScores(ctx context.Context, pag
 				candidates = append(candidates, &pool[i])
 			}
 		}
-		plan := scheduler.buildOpenAIAccountLoadPlan(OpenAIAccountScheduleRequest{Controls: controls}, candidates, loadMap)
+		plan := scheduler.buildOpenAIAccountLoadPlan(OpenAIAccountScheduleRequest{Controls: controls, UseUpstreamTokenCost: advanced}, candidates, loadMap)
 		var groupID *int64
 		if id != 0 {
 			value := id

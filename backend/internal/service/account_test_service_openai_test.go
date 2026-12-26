@@ -137,6 +137,69 @@ func TestAccountTestService_OpenAISuccessPersistsSnapshotFromHeaders(t *testing.
 	require.Contains(t, recorder.Body.String(), "test_complete")
 }
 
+func probeGPT56Alias(t *testing.T, account *Account, repo AccountRepository, mode, wantModel string) *http.Request {
+	t.Helper()
+	ctx, recorder := newTestContext()
+	response := "data: {\"type\":\"response.completed\"}\n\n"
+	if mode == AccountTestModeCompact {
+		response = `{"status":"completed","output":[{"type":"compaction","encrypted_content":"probe-state"}]}`
+	}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(http.StatusOK, response)}}
+	svc := &AccountTestService{httpUpstream: upstream, accountRepo: repo, cfg: &config.Config{}}
+	require.NoError(t, svc.testOpenAIAccountConnection(ctx, account, "gpt-5.6", "", mode))
+	require.Len(t, upstream.requests, 1)
+	req := upstream.requests[0]
+	body, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	require.Equal(t, wantModel, gjson.GetBytes(body, "model").String())
+
+	firstEvent, _, _ := strings.Cut(recorder.Body.String(), "\n\n")
+	data := strings.TrimPrefix(firstEvent, "data: ")
+	require.Equal(t, "test_start", gjson.Get(data, "type").String())
+	require.Equal(t, "gpt-5.6", gjson.Get(data, "model").String())
+	return req
+}
+
+func TestAccountTestService_OpenAIOAuthTestNormalizesGPT56Alias(t *testing.T) {
+	account := &Account{
+		ID: 90, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+		Credentials: map[string]any{"access_token": "test-token"},
+	}
+	probeGPT56Alias(t, account, nil, "", "gpt-5.6-sol")
+	t.Run("compact", func(t *testing.T) {
+		probeGPT56Alias(t, account, nil, AccountTestModeCompact, "gpt-5.6-sol")
+	})
+}
+
+func TestAccountTestService_OpenAIAPIKeyPreservesGPT56Alias(t *testing.T) {
+	account := &Account{
+		ID: 91, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
+		Credentials: map[string]any{"api_key": "test-key"},
+	}
+	req := probeGPT56Alias(t, account, nil, "", "gpt-5.6")
+	require.Equal(t, "/v1/responses", req.URL.Path)
+}
+
+func TestAccountTestService_OpenAIShadowAgentIdentityGPT56Alias(t *testing.T) {
+	key, privateKey := newTestAgentIdentityKey(t)
+	parent := &Account{
+		ID: 92, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": key.runtimeID,
+			"agent_private_key": privateKey, "task_id": key.taskID, "chatgpt_account_id": "parent-account",
+		},
+	}
+	repo := &openAIAccountTestRepo{}
+	repo.accountsByID = map[int64]*Account{parent.ID: parent}
+	shadow := &Account{
+		ID: 93, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+		ParentAccountID: &parent.ID, QuotaDimension: QuotaDimensionSpark,
+	}
+	req := probeGPT56Alias(t, shadow, repo, "", "gpt-5.6-sol")
+	require.True(t, strings.HasPrefix(req.Header.Get("Authorization"), "AgentAssertion "))
+	require.Equal(t, "parent-account", req.Header.Get("chatgpt-account-id"))
+}
+
 func TestAccountTestService_OpenAIStreamEOFBeforeCompletedFails(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, recorder := newTestContext()
@@ -332,7 +395,7 @@ func TestAccountTestService_OpenAI401SetsPermanentErrorOnly(t *testing.T) {
 	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
 	require.Error(t, err)
 	require.Equal(t, account.ID, repo.setErrorID)
-	require.Contains(t, repo.setErrorMsg, "Authentication failed (401)")
+	require.Contains(t, repo.setErrorMsg, "Authentication failed (HTTP 401)")
 	require.Zero(t, repo.rateLimitedID)
 	require.Zero(t, repo.clearedErrorID)
 	require.Nil(t, account.RateLimitResetAt)
@@ -413,7 +476,7 @@ func TestAccountTestService_OpenAIChatCompletionsPathReturns4xx(t *testing.T) {
 	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
 	require.Error(t, err)
 	require.Equal(t, "https://compat-upstream.example/v1/chat/completions", upstream.lastReq.URL.String())
-	require.Contains(t, err.Error(), "Chat Completions API (/v1/chat/completions) returned 400")
+	require.Contains(t, err.Error(), "Chat Completions API (/v1/chat/completions) request rejected (HTTP 400)")
 	require.Contains(t, recorder.Body.String(), "/v1/chat/completions")
 	require.NotContains(t, recorder.Body.String(), `"success":true`)
 }

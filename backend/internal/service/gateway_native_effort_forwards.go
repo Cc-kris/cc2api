@@ -30,9 +30,7 @@ func nativeMessagesReasoningEffort(req *apicompat.AnthropicRequest, model string
 	if strings.HasPrefix(model, "deepseek-") {
 		return nil
 	}
-	// Recognize the bare Kimi aliases for accounting only. The shared protocol
-	// classifier also governs thinking-block filters, which this must not change.
-	if model != "k3" && model != "k3-256k" && ResolveThinkingProtocol(model) != ThinkingProtocolPassbackRequired {
+	if ResolveThinkingProtocol(model) != ThinkingProtocolPassbackRequired {
 		return nil
 	}
 	effort := "high"

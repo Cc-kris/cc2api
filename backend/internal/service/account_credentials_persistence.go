@@ -27,9 +27,37 @@ func cloneCredentials(in map[string]any) map[string]any {
 	if in == nil {
 		return map[string]any{}
 	}
-	out := make(map[string]any, len(in))
-	for k, v := range in {
-		out[k] = v
+	cloned, ok := deepCloneCredentialValue(in).(map[string]any)
+	if !ok {
+		return map[string]any{}
 	}
-	return out
+	return cloned
+}
+
+func cloneCredentialMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	return cloneCredentials(in)
+}
+
+// deepCloneCredentialValue copies nested maps and slices so later writes to a
+// clone never alias the stored credential tree.
+func deepCloneCredentialValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			out[k] = deepCloneCredentialValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, val := range t {
+			out[i] = deepCloneCredentialValue(val)
+		}
+		return out
+	default:
+		return v
+	}
 }

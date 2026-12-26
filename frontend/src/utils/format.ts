@@ -150,6 +150,29 @@ export function formatDateTime(
 }
 
 /**
+ * 格式化为精确到分钟的日期时间（YYYY-MM-DD HH:mm，24 小时制，不含秒）
+ * @param date 日期字符串或 Date 对象
+ * @returns 格式化后的日期时间字符串
+ */
+export function formatDateTimeToMinute(
+  date: string | Date | null | undefined,
+  localeOverride?: string
+): string {
+  return formatDate(
+    date,
+    {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    },
+    localeOverride
+  )
+}
+
+/**
  * 格式化为 datetime-local 控件值（YYYY-MM-DDTHH:mm，使用本地时间）
  */
 export function formatDateTimeLocalInput(timestampSeconds: number | null): string {
@@ -172,6 +195,20 @@ export function parseDateTimeLocalInput(value: string): number | null {
   const date = new Date(value)
   if (isNaN(date.getTime())) return null
   return Math.floor(date.getTime() / 1000)
+}
+
+/**
+ * 在当前时间基础上增加指定月数并返回时间戳（秒，末尾日期自动按目标月天数收敛）
+ */
+export function addMonthsToTimestamp(months: number, now: Date = new Date()): number {
+  const target = new Date(now.getTime())
+  const day = target.getDate()
+  target.setDate(1)
+  target.setMonth(target.getMonth() + months)
+  const lastDayOfTargetMonth = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate()
+  target.setDate(Math.min(day, lastDayOfTargetMonth))
+  target.setSeconds(0, 0)
+  return Math.floor(target.getTime() / 1000)
 }
 
 /**

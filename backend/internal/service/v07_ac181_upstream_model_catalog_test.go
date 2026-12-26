@@ -4,7 +4,7 @@ package service
 
 // V07-AC181: upstream model catalog sync — response shapes, unsupported /
 // malformed responses, and capability retention. Every case runs against an
-// in-process httptest TLS server; no real provider is contacted.
+// in-memory HTTP handler, including when loopback sockets are denied.
 //
 // The fork has no models.dev enrichment or snapshot write layer
 // (upstream_models.go:80,140; upstream_models_metadata.go:3-7), so this file
@@ -13,7 +13,6 @@ package service
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 
@@ -21,9 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ac181HTTPUpstream drives the catalog request through a real (TLS) HTTP client
-// pointed at an httptest server. It is the production-shaped HTTPUpstream port
-// without touching the repository implementation (which would import-cycle).
+// ac181HTTPUpstream exercises the HTTPUpstream port without a TCP listener.
 type ac181HTTPUpstream struct {
 	client *http.Client
 }
@@ -44,12 +41,11 @@ type ac181CapturedRequest struct {
 }
 
 type ac181Upstream struct {
-	server   *httptest.Server
 	mu       sync.Mutex
 	requests []ac181CapturedRequest
 }
 
-func (u *ac181Upstream) baseURL() string { return u.server.URL + "/v1" }
+func (u *ac181Upstream) baseURL() string { return "https://catalog.example.test/v1" }
 
 func (u *ac181Upstream) captured() []ac181CapturedRequest {
 	u.mu.Lock()
@@ -62,7 +58,7 @@ func (u *ac181Upstream) captured() []ac181CapturedRequest {
 func newAC181Upstream(t *testing.T, status int, contentType, body string) (*ac181Upstream, *AccountTestService) {
 	t.Helper()
 	upstream := &ac181Upstream{}
-	upstream.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstream.mu.Lock()
 		upstream.requests = append(upstream.requests, ac181CapturedRequest{
 			method:        r.Method,
@@ -76,11 +72,10 @@ func newAC181Upstream(t *testing.T, status int, contentType, body string) (*ac18
 		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(upstream.server.Close)
+	})
 	svc := &AccountTestService{
 		cfg:          upstreamModelSyncTestConfig(),
-		httpUpstream: &ac181HTTPUpstream{client: upstream.server.Client()},
+		httpUpstream: &ac181HTTPUpstream{client: &http.Client{Transport: handlerTransport{handler: handler}}},
 	}
 	return upstream, svc
 }

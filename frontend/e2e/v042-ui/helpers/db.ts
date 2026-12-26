@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
+import { PG_CONTAINER } from './stack'
 
 export function sql(q: string): string {
   return execFileSync(
     'docker',
-    ['exec', 'v042-e2e-pg', 'psql', '-U', 'postgres', '-d', 'sub2api', '-At', '-F', '|', '-c', q],
+    ['exec', PG_CONTAINER, 'psql', '-U', 'postgres', '-d', 'sub2api', '-At', '-F', '|', '-c', q],
     { encoding: 'utf8' },
   ).trim()
 }

@@ -336,6 +336,16 @@ func GetActualOpenAIUpstreamEndpoint(c *gin.Context) string {
 	return strings.TrimSpace(endpoint)
 }
 
+// ClearActualOpenAIUpstreamEndpoint drops the endpoint recorded by a previous
+// forwarding attempt. The handler reuses one Gin context across account
+// failover attempts, so every attempt must start with no leftover value.
+func ClearActualOpenAIUpstreamEndpoint(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(actualOpenAIUpstreamEndpointKey, "")
+}
+
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
 	GrokNativeSearchCount int
@@ -346,7 +356,8 @@ type OpenAIForwardResult struct {
 	ForcedBillingRequestID string
 	ResponseID             string
 	Usage                  OpenAIUsage
-	Model                  string // 原始模型（用于响应和日志显示）
+	RequestStartedAt       time.Time // Per-turn start time for WebSocket channel pricing.
+	Model                  string    // 原始模型（用于响应和日志显示）
 	// BillingModel is the model used for cost calculation.
 	// When non-empty, CalculateCost uses this instead of Model.
 	// This is set by the Anthropic Messages conversion path where
@@ -483,6 +494,7 @@ var ErrNoAvailableCompactAccounts = errors.New("no available OpenAI accounts sup
 type OpenAIGatewayService struct {
 	grokFreeQuota         grokFreeQuotaGate
 	accountRepo           AccountRepository
+	compositeResolver     *CompositeRouteResolver
 	usageLogRepo          UsageLogRepository
 	usageBillingRepo      UsageBillingRepository
 	userRepo              UserRepository
@@ -557,6 +569,12 @@ type OpenAIGatewayService struct {
 	localResponseCacheMinuteStatsOnce   sync.Once
 	localResponseCacheMinuteStatsQueue  chan LocalResponseCacheMinuteStatEvent
 	semanticCacheWriter                 *SemanticCacheAsyncWriter
+}
+
+func (s *OpenAIGatewayService) SetCompositeRouteResolver(resolver *CompositeRouteResolver) {
+	if s != nil {
+		s.compositeResolver = resolver
+	}
 }
 
 func (s *OpenAIGatewayService) SetCNProviderQuotaService(quota *CNProviderQuotaService) {
@@ -748,20 +766,24 @@ func (s *OpenAIGatewayService) IsModelRestricted(ctx context.Context, groupID in
 // ResolveChannelMappingAndRestrict 解析渠道映射。
 // 模型限制检查已移至调度阶段，restricted 始终返回 false。
 func (s *OpenAIGatewayService) ResolveChannelMappingAndRestrict(ctx context.Context, groupID *int64, model string) (ChannelMappingResult, bool) {
-	if s.channelService == nil {
-		return ChannelMappingResult{MappedModel: model}, false
+	mapping := ChannelMappingResult{MappedModel: model}
+	var restricted bool
+	if s.channelService != nil {
+		mapping, restricted = s.channelService.ResolveChannelMappingAndRestrict(ctx, groupID, model)
 	}
-	return s.channelService.ResolveChannelMappingAndRestrict(ctx, groupID, model)
+	return applyCompositeChannelMapping(ctx, groupID, model, mapping), restricted
 }
 
 // ResolveCodexImageGenerationRoute returns the channel-owned bridge decision
 // and mapping from one cache snapshot. Account and global settings are not
 // routing inputs: ordinary groups and accounts must never gain this route.
 func (s *OpenAIGatewayService) ResolveCodexImageGenerationRoute(ctx context.Context, groupID *int64, model string) CodexImageGenerationRoute {
-	if s == nil || s.channelService == nil {
-		return CodexImageGenerationRoute{Mapping: ChannelMappingResult{MappedModel: model}}
+	route := CodexImageGenerationRoute{Mapping: ChannelMappingResult{MappedModel: model}}
+	if s != nil && s.channelService != nil {
+		route = s.channelService.ResolveCodexImageGenerationRoute(ctx, groupID, model)
 	}
-	return s.channelService.ResolveCodexImageGenerationRoute(ctx, groupID, model)
+	route.Mapping = applyCompositeChannelMapping(ctx, groupID, model, route.Mapping)
+	return route
 }
 
 // ResolveCodexModelsManifestGroupID routes image bridge model discovery through
@@ -1698,7 +1720,7 @@ func (s *OpenAIGatewayService) SelectAccountForModel(ctx context.Context, groupI
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
 // SelectAccountForModelWithExclusions 选择支持指定模型的账号，同时排除指定的账号。
 func (s *OpenAIGatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
-	return s.selectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs, false, 0, nil)
+	return s.selectAccountForModelWithExclusions(ctx, OpenAIAccountScheduleRequest{GroupID: groupID, SessionHash: sessionHash, RequestedModel: requestedModel, ExcludedIDs: excludedIDs}, nil)
 }
 
 // noAvailableOpenAISelectionError builds the standard "no account available" error
@@ -1826,18 +1848,22 @@ func resolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedMode
 // selectAccountForModelWithExclusions 包一层代理断流熔断的 fail-open（V02-T06）：上游只包了
 // 调度器路径；CCAI 的旧选号路径（Codex 模型清单、Gemini 兼容、内容中心等）同样经过
 // resolveFresh/recheck 的隔离检查，所有候选都在被隔离代理下时也要整轮放行重选。
-func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, countTokensGroup *Group) (*Account, error) {
-	account, err := s.selectAccountForModelWithExclusionsOnce(ctx, groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, countTokensGroup)
-	if !s.shouldRetryOpenAISelectionWithQuarantineBypass(ctx, err, requestedModel) {
+func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.Context, req OpenAIAccountScheduleRequest, countTokensGroup *Group) (*Account, error) {
+	ctx = withOpenAISelectionBudget(ctx)
+	account, err := s.selectAccountForModelWithExclusionsOnce(ctx, req, countTokensGroup)
+	if failure := openAISelectionFailure(ctx); failure != nil {
+		return nil, failure
+	}
+	if !s.shouldRetryOpenAISelectionWithQuarantineBypass(ctx, err, req.RequestedModel) {
 		return account, err
 	}
-	return s.selectAccountForModelWithExclusionsOnce(withOpenAIProxyStreamQuarantineBypass(ctx), groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, countTokensGroup)
+	return s.selectAccountForModelWithExclusionsOnce(withOpenAIProxyStreamQuarantineBypass(ctx), req, countTokensGroup)
 }
 
 // SelectAccountForCountTokens applies model/account admission without taking a
 // generation slot or writing generation session affinity.
 func (s *OpenAIGatewayService) SelectAccountForCountTokens(ctx context.Context, groupID *int64, group *Group, model string) (*Account, error) {
-	return s.selectAccountForModelWithExclusions(ctx, groupID, "", model, nil, false, 0, group)
+	return s.selectAccountForModelWithExclusions(ctx, OpenAIAccountScheduleRequest{GroupID: groupID, RequestedModel: model}, group)
 }
 
 // shouldRetryOpenAISelectionWithQuarantineBypass：本轮因无可用账号失败、且熔断确实隔离了代理时，
@@ -1861,7 +1887,8 @@ func (s *OpenAIGatewayService) shouldRetryOpenAISelectionWithQuarantineBypass(ct
 	return true
 }
 
-func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsOnce(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, countTokensGroup *Group) (*Account, error) {
+func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsOnce(ctx context.Context, req OpenAIAccountScheduleRequest, countTokensGroup *Group) (*Account, error) {
+	groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID := req.GroupID, req.SessionHash, req.RequestedModel, req.ExcludedIDs, req.RequireCompact, req.StickyAccountID
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
@@ -1884,12 +1911,19 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsOnce(ctx conte
 
 	// 3. 按优先级 + LRU 选择最佳账号
 	// Select by priority + LRU
-	selected, compactBlocked := s.selectBestAccount(ctx, groupID, accounts, requestedModel, excludedIDs, requireCompact, countTokensGroup)
+	selected, compactBlocked, selectErr := s.selectBestAccount(ctx, req, accounts, countTokensGroup)
+	if selectErr != nil {
+		return nil, selectErr
+	}
 
 	if selected == nil {
 		return nil, openAISelectionModelCooldownError(noAvailableOpenAISelectionError(requestedModel, compactBlocked), accounts, requestedModel, requireCompact, excludedIDs)
 	}
 
+	if req.Controls.LowUpstreamRatePriorityEnabled {
+		// The selected DB row is already hydrated. Bind only after the slot and final recheck.
+		return selected, nil
+	}
 	hydrated, err := s.hydrateSelectedAccount(ctx, selected)
 	if err != nil {
 		return nil, err
@@ -1976,7 +2010,9 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 // Returns nil if no available account. The second return reports whether at
 // least one candidate was filtered out solely because it lacks compact support
 // (only meaningful when requireCompact=true).
-func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *int64, accounts []Account, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, countTokensGroup *Group) (*Account, bool) {
+func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, req OpenAIAccountScheduleRequest, accounts []Account, countTokensGroup *Group) (*Account, bool, error) {
+	groupID, requestedModel, excludedIDs, requireCompact := req.GroupID, req.RequestedModel, req.ExcludedIDs, req.RequireCompact
+	var eligible []*Account
 	var selected *Account
 	selectedCompactTier := -1
 	compactBlocked := false
@@ -1995,7 +2031,11 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 		if fresh == nil {
 			continue
 		}
-		fresh = s.recheckSelectedOpenAIAccountFromDB(ctx, fresh, requestedModel, false)
+		var recheckErr error
+		fresh, recheckErr = s.recheckSelectedOpenAIAccountFromDBWithError(ctx, fresh, requestedModel, false)
+		if recheckErr != nil {
+			return nil, compactBlocked, fmt.Errorf("recheck OpenAI selection: %w", recheckErr)
+		}
 		if fresh == nil {
 			continue
 		}
@@ -2016,6 +2056,14 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 				compactBlocked = true
 				continue
 			}
+		}
+
+		if !profitControlAdmitsAccount(ctx, fresh, profitGateFromContext(ctx)) || !fresh.SupportsOpenAIEndpointCapability(req.RequiredCapability) {
+			continue
+		}
+		if req.Controls.LowUpstreamRatePriorityEnabled {
+			eligible = append(eligible, fresh)
+			continue
 		}
 
 		// 选择优先级最高且最久未使用的账号
@@ -2041,7 +2089,15 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 		}
 	}
 
-	return selected, compactBlocked
+	if len(eligible) > 0 {
+		sort.SliceStable(eligible, func(i, j int) bool { return s.isBetterAccount(eligible[i], eligible[j]) })
+		if requireCompact {
+			eligible = prioritizeOpenAICompactAccounts(eligible)
+		}
+		preferLowOpenAIRates(eligible, req.Controls, requireCompact)
+		selected = eligible[0]
+	}
+	return selected, compactBlocked, nil
 }
 
 // isBetterAccount 判断 candidate 是否比 current 更优。
@@ -2079,10 +2135,23 @@ func (s *OpenAIGatewayService) isBetterAccount(candidate, current *Account) bool
 
 // SelectAccountWithLoadAwareness selects an account with load-awareness and wait plan.
 func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*AccountSelectionResult, error) {
-	return s.selectAccountWithLoadAwareness(ctx, groupID, sessionHash, requestedModel, excludedIDs, false)
+	ctx = withOpenAISelectionBudget(ctx)
+	req := OpenAIAccountScheduleRequest{GroupID: groupID, SessionHash: sessionHash, RequestedModel: requestedModel, ExcludedIDs: excludedIDs}
+	if requestedModel != "" && !profitControlSuppressed(ctx) && !s.isOpenAIAdvancedSchedulerEnabled(ctx) {
+		req.Controls = s.schedulerControls(ctx)
+	}
+	selection, err := s.selectLegacyWithRecheck(s.withOpenAIProfitGate(ctx, groupID), req)
+	if failure := openAISelectionFailure(ctx); failure != nil {
+		if selection != nil && selection.ReleaseFunc != nil {
+			selection.ReleaseFunc()
+		}
+		return nil, failure
+	}
+	return selection, err
 }
 
-func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool) (*AccountSelectionResult, error) {
+func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, req OpenAIAccountScheduleRequest) (*AccountSelectionResult, error) {
+	groupID, sessionHash, requestedModel, excludedIDs, requireCompact := req.GroupID, req.SessionHash, req.RequestedModel, req.ExcludedIDs, req.RequireCompact
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
@@ -2099,36 +2168,60 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		}
 	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, stickyAccountID)
+	finishAcquired := func(account *Account, release func()) (*AccountSelectionResult, error) {
+		if !req.Controls.LowUpstreamRatePriorityEnabled {
+			return s.newAcquiredSelectionResult(ctx, account, release)
+		}
+		return s.confirmOpenAISelection(ctx, req, &AccountSelectionResult{Account: account, Acquired: true, ReleaseFunc: release})
+	}
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
-		account, err := s.selectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, nil)
-		if err != nil {
-			return nil, err
-		}
-		result, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
-		if err == nil && result != nil && result.Acquired {
-			selected, selectErr := s.newAcquiredSelectionResult(ctx, account, result.ReleaseFunc)
-			if selected != nil {
-				selected.stickySessionHit = stickyAccountID > 0 && stickyAccountID == account.ID
+		req.StickyAccountID = stickyAccountID
+		for {
+			account, err := s.selectAccountForModelWithExclusions(ctx, req, nil)
+			if err != nil {
+				return nil, err
 			}
-			return selected, selectErr
-		}
-		if stickyAccountID > 0 && stickyAccountID == account.ID && s.concurrencyService != nil {
-			waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, account.ID)
-			if waitingCount < cfg.StickySessionMaxWaiting {
-				return s.newStickySelectionResult(ctx, account, false, nil, &AccountWaitPlan{
-					AccountID:      account.ID,
-					MaxConcurrency: account.Concurrency,
-					Timeout:        cfg.StickySessionWaitTimeout,
-					MaxWaiting:     cfg.StickySessionMaxWaiting,
-				})
+			result, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
+			if errors.Is(err, errOpenAISelectionBudgetExhausted) {
+				return nil, err
 			}
+			if err == nil && result != nil && result.Acquired {
+				selected, selectErr := finishAcquired(account, result.ReleaseFunc)
+				if selected == nil && selectErr == nil {
+					// Do not bind a candidate rejected by the post-acquire DB check.
+					if req.ExcludedIDs == nil {
+						req.ExcludedIDs = make(map[int64]struct{})
+					}
+					req.ExcludedIDs[account.ID] = struct{}{}
+					continue
+				}
+				if selected != nil {
+					if req.Controls.LowUpstreamRatePriorityEnabled && sessionHash != "" {
+						_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, account.ID, openaiStickySessionTTL)
+					}
+					selected.stickySessionHit = stickyAccountID > 0 && stickyAccountID == account.ID
+				}
+				return selected, selectErr
+			}
+			if stickyAccountID > 0 && stickyAccountID == account.ID && s.concurrencyService != nil {
+				waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, account.ID)
+				if waitingCount < cfg.StickySessionMaxWaiting {
+					return s.newStickySelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+						AccountID:      account.ID,
+						MaxConcurrency: account.Concurrency,
+						Timeout:        cfg.StickySessionWaitTimeout,
+						MaxWaiting:     cfg.StickySessionMaxWaiting,
+					})
+				}
+			}
+			return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+				AccountID:      account.ID,
+				MaxConcurrency: account.Concurrency,
+				Timeout:        cfg.FallbackWaitTimeout,
+				MaxWaiting:     cfg.FallbackMaxWaiting,
+			})
 		}
-		return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
-			AccountID:      account.ID,
-			MaxConcurrency: account.Concurrency,
-			Timeout:        cfg.FallbackWaitTimeout,
-			MaxWaiting:     cfg.FallbackMaxWaiting,
-		})
+
 	}
 
 	accounts, err := s.listSchedulableAccounts(ctx, groupID)
@@ -2171,25 +2264,31 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 						// 显式尺寸档位与粘性账号不符：不删除绑定，本轮交给负载均衡选允许该档位的账号。
 					} else {
 						result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
+						if errors.Is(err, errOpenAISelectionBudgetExhausted) {
+							return nil, err
+						}
 						if err == nil && result != nil && result.Acquired {
-							selection, selectErr := s.newAcquiredSelectionResult(ctx, account, result.ReleaseFunc)
+							selection, selectErr := finishAcquired(account, result.ReleaseFunc)
 							if selectErr != nil {
 								return nil, selectErr
 							}
-							_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
-							selection.stickySessionHit = true
-							return selection, nil
-						}
-
-						waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, accountID)
-						stickySpillover = waitingCount >= cfg.StickySessionMaxWaiting
-						if waitingCount < cfg.StickySessionMaxWaiting {
-							return s.newStickySelectionResult(ctx, account, false, nil, &AccountWaitPlan{
-								AccountID:      accountID,
-								MaxConcurrency: account.Concurrency,
-								Timeout:        cfg.StickySessionWaitTimeout,
-								MaxWaiting:     cfg.StickySessionMaxWaiting,
-							})
+							if selection != nil {
+								_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
+								selection.stickySessionHit = true
+								return selection, nil
+							}
+							_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+						} else {
+							waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, accountID)
+							stickySpillover = waitingCount >= cfg.StickySessionMaxWaiting
+							if waitingCount < cfg.StickySessionMaxWaiting {
+								return s.newStickySelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+									AccountID:      accountID,
+									MaxConcurrency: account.Concurrency,
+									Timeout:        cfg.StickySessionWaitTimeout,
+									MaxWaiting:     cfg.StickySessionMaxWaiting,
+								})
+							}
 						}
 					}
 				}
@@ -2221,6 +2320,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			continue
 		}
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel, requireCompact) {
+			continue
+		}
+		if !acc.IsOpenAI() || !acc.SupportsOpenAIEndpointCapability(req.RequiredCapability) || !profitControlAdmitsAccount(ctx, acc, profitGateFromContext(ctx)) {
 			continue
 		}
 		baseCandidateCount++
@@ -2279,27 +2381,17 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		})
 		shuffleWithinSortGroups(available)
 
-		selectionOrder := make([]accountWithLoad, 0, len(available))
-		if requireCompact {
-			appendTier := func(out []accountWithLoad, tier int) []accountWithLoad {
-				for _, item := range available {
-					if openAICompactSupportTier(item.account) == tier {
-						out = append(out, item)
-					}
-				}
-				return out
-			}
-			selectionOrder = appendTier(selectionOrder, 2)
-			selectionOrder = appendTier(selectionOrder, 1)
-			// tier 0 候选作为兜底追加：DB recheck 时若发现 cache tier 0 实际
-			// 已升级为 1/2（探测刚跑完，cache 尚未刷新），仍可正常命中。
-			selectionOrder = appendTier(selectionOrder, 0)
-		} else {
-			selectionOrder = append(selectionOrder, available...)
+		selectionOrder := make([]*Account, 0, len(available))
+		for _, item := range available {
+			selectionOrder = append(selectionOrder, item.account)
 		}
+		if requireCompact {
+			selectionOrder = prioritizeOpenAICompactAccounts(selectionOrder)
+		}
+		preferLowOpenAIRates(selectionOrder, req.Controls, requireCompact)
 
-		for _, item := range selectionOrder {
-			fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, item.account, requestedModel, false)
+		for _, account := range selectionOrder {
+			fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, account, requestedModel, false)
 			if fresh == nil {
 				continue
 			}
@@ -2315,9 +2407,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			}
 			result, err := s.tryAcquireAccountSlot(ctx, fresh.ID, fresh.Concurrency)
 			if err == nil && result != nil && result.Acquired {
-				selection, selectErr := s.newAcquiredSelectionResult(ctx, fresh, result.ReleaseFunc)
+				selection, selectErr := finishAcquired(fresh, result.ReleaseFunc)
 				if selectErr != nil {
 					return nil, true, selectErr
+				}
+				if selection == nil {
+					continue
 				}
 				if sessionHash != "" && !stickySpillover {
 					_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, fresh.ID, openaiStickySessionTTL)
@@ -2335,6 +2430,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if requireCompact {
 			ordered = prioritizeOpenAICompactAccounts(ordered)
 		}
+		preferLowOpenAIRates(ordered, req.Controls, requireCompact)
 		for _, acc := range ordered {
 			fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, acc, requestedModel, false)
 			if fresh == nil {
@@ -2352,9 +2448,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			}
 			result, err := s.tryAcquireAccountSlot(ctx, fresh.ID, fresh.Concurrency)
 			if err == nil && result != nil && result.Acquired {
-				selection, selectErr := s.newAcquiredSelectionResult(ctx, fresh, result.ReleaseFunc)
+				selection, selectErr := finishAcquired(fresh, result.ReleaseFunc)
 				if selectErr != nil {
 					return nil, selectErr
+				}
+				if selection == nil {
+					continue
 				}
 				if sessionHash != "" && !stickySpillover {
 					_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, fresh.ID, openaiStickySessionTTL)
@@ -2383,6 +2482,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	if requireCompact {
 		candidates = prioritizeOpenAICompactAccounts(candidates)
 	}
+	preferLowOpenAIRates(candidates, req.Controls, requireCompact)
 	for _, acc := range candidates {
 		fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, acc, requestedModel, false)
 		if fresh == nil {
@@ -2413,13 +2513,14 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64) ([]Account, error) {
+	_, pinned := compositePlatformForGroup(ctx, groupID)
 	if s.schedulerSnapshot != nil {
 		accounts, _, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, PlatformOpenAI, false)
 		return s.filterAlphaSearchAccounts(ctx, accounts), err
 	}
 	var accounts []Account
 	var err error
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !pinned {
 		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, PlatformOpenAI)
 	} else if groupID != nil {
 		accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, PlatformOpenAI)
@@ -2433,6 +2534,10 @@ func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, grou
 }
 
 func (s *OpenAIGatewayService) tryAcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int) (*AcquireResult, error) {
+	if err := reserveOpenAISelectionAttempt(ctx, false); err != nil {
+		rememberOpenAISelectionFailure(ctx, err)
+		return nil, err
+	}
 	if s.concurrencyService == nil {
 		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, nil
 	}
@@ -2466,26 +2571,42 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccount(ctx context.
 }
 
 func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDB(ctx context.Context, account *Account, requestedModel string, requireCompact bool) *Account {
+	fresh, err := s.recheckSelectedOpenAIAccountFromDBWithError(ctx, account, requestedModel, requireCompact)
+	rememberOpenAISelectionFailure(ctx, err)
+	return fresh
+}
+
+func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBWithError(ctx context.Context, account *Account, requestedModel string, requireCompact bool) (*Account, error) {
 	if account == nil {
-		return nil
+		return nil, nil
+	}
+	if err := reserveOpenAISelectionAttempt(ctx, true); err != nil {
+		return nil, err
 	}
 	if s.schedulerSnapshot == nil || s.accountRepo == nil {
 		if (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)) || !isOpenAIAccountEligibleForRequest(account, requestedModel, requireCompact) {
-			return nil
+			return nil, nil
 		}
-		if s.isOpenAITeamDurablyBlocked(ctx, account) {
-			return nil
+		if s.isOpenAITeamDurablyBlocked(ctx, account) || s.isOpenAIProxyStreamQuarantined(ctx, account) {
+			return nil, nil
 		}
-		if s.isOpenAIProxyStreamQuarantined(ctx, account) {
-			return nil
-		}
-		return account
+		return account, nil
 	}
 
 	latest, err := s.accountRepo.GetByID(ctx, account.ID)
-	if err != nil || latest == nil {
-		return nil
+	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			return nil, nil
+		}
+		return nil, err
 	}
+	if latest == nil || latest.ID != account.ID {
+		return nil, nil
+	}
+	return s.validateOpenAIDBAccount(ctx, latest, requestedModel, requireCompact), nil
+}
+
+func (s *OpenAIGatewayService) validateOpenAIDBAccount(ctx context.Context, latest *Account, requestedModel string, requireCompact bool) *Account {
 	if !s.alphaSearchSelectionAllows(ctx, latest) || (s.rateLimitService != nil && s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, latest)) || !isOpenAIAccountEligibleForRequest(latest, requestedModel, requireCompact) {
 		return nil
 	}
@@ -2744,6 +2865,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	defer releaseOpenAIParsedRequestBody(c)
 	startTime := time.Now()
 	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测
+	// The actual upstream endpoint belongs to this attempt only. Failover reuses
+	// one Gin context, so never inherit the previous account's endpoint.
+	ClearActualOpenAIUpstreamEndpoint(c)
 	// failover 会在同一个 *gin.Context 上重试下一个账号，先清掉上一次请求的工具映射。
 	clearOpenAIResponsesNamespaceNames(c)
 	clearOpenAIResponsesClientToolMapping(c)
@@ -2834,7 +2958,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		originalModel = reqModel
 		ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	}
-	if (account.Platform == PlatformKimi || account.Platform == PlatformZhipu) ||
+	if ((account.Platform == PlatformKimi || account.Platform == PlatformZhipu) && !account.UsesNativeResponsesForDomesticProvider()) ||
 		(account.Platform == PlatformDeepSeek && !account.UsesNativeResponsesForDomesticProvider()) {
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
 	}
@@ -3159,6 +3283,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	// 对所有请求执行模型映射（包含 Codex CLI）。
 	billingModel := account.GetMappedModel(reqModel)
+	if account.Platform == PlatformDeepSeek {
+		// DeepSeek 官方名单不认识 Claude Code 的 [1m] 上下文后缀（admission 已去除）。
+		// 出站 model 同样去除，否则上游会 404 model_not_found 并误触发模型冷却。
+		billingModel = normalizeClaudeCodeLongContextModel(billingModel)
+	}
 	// The body-based explicit intent was already decided above; after mapping
 	// only the model name can newly become an image model.
 	if !imageGenerationAllowed && IsImageGenerationPermissionIntent(openAIResponsesEndpoint, billingModel, nil) {
@@ -3695,7 +3824,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				"reconnect_prev_response_recovery account_id=%d attempt=%d action=drop_previous_response_id retry=1 previous_response_id=%s previous_response_id_kind=%s",
 				account.ID,
 				attempt,
-				truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
+				summarizeOptionalOpenAIWSIdentifierForLog(previousResponseID),
 				normalizeOpenAIWSLogValue(ClassifyOpenAIPreviousResponseIDKind(previousResponseID)),
 			)
 			return true
@@ -3734,7 +3863,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				account.ID,
 				attempt,
 				previousResponseID != "",
-				truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen),
+				summarizeOptionalOpenAIWSIdentifierForLog(previousResponseID),
 				normalizeOpenAIWSLogValue(ClassifyOpenAIPreviousResponseIDKind(previousResponseID)),
 				hasFunctionCallOutput,
 				previousResponseID != "" && !hasFunctionCallOutput,
@@ -3856,7 +3985,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			logOpenAIWSModeDebug(
 				"forward_succeeded account_id=%d request_id=%s stream=%v has_first_token_ms=%v first_token_ms=%d ws_attempts=%d",
 				account.ID,
-				requestID,
+				summarizeOptionalOpenAIWSIdentifierForLog(requestID),
 				reqStream,
 				hasFirstTokenMs,
 				firstTokenMs,
@@ -3882,6 +4011,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			account.ID,
 			normalizeOpenAIWSLogValue(wsLastFailureReason),
 		)
+	}
+
+	// Ordinary HTTP forwarding must normalize DeepSeek images just like passthrough.
+	// Apply it after request rewrites and before initializing retry state so a
+	// retry cannot rebuild the pre-normalization image list from a cached map.
+	if account.Platform == PlatformDeepSeek || account.Platform == PlatformOpenAI {
+		if normalized := normalizeDeepSeekResponsesRequestBody(account, body); !bytes.Equal(body, normalized) {
+			body = normalized
+			reqBody = nil
+			releaseOpenAIParsedRequestBody(c)
+		}
 	}
 
 	httpInvalidEncryptedContentRetryTried := false
@@ -3940,6 +4080,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 				return nil, foErr
 			}
@@ -4404,6 +4545,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 				return nil, foErr
 			}
@@ -4650,7 +4792,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 			if err != nil {
 				return nil, err
 			}
-			targetURL = buildOpenAIResponsesURL(validatedURL)
+			targetURL = buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL)
 		}
 	}
 	targetURL = appendOpenAIResponsesRequestPathSuffix(targetURL, openAIResponsesRequestPathSuffix(c))
@@ -4658,15 +4800,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	// 解析和暂存设备指纹收敛 ID（透传路径）。必须在创建请求前完成，
 	// 以便对 body 应用原始字节版改写。
 	var fingerprintIDs *codexFingerprintIDs
-	fingerprinted := body
 	if account.UsesOpenAICodexProtocol() && c != nil {
 		fingerprintIDs = resolveCodexFingerprintIDsFromRequest(account, c.Request.Header)
 		stageCodexFingerprintIDs(c, fingerprintIDs)
 		if fingerprintIDs != nil {
 			// 透传是热路径，使用原始字节版改写避免全量 Unmarshal
-			var modified bool
-			var err error
-			fingerprinted, modified, err = applyCodexFingerprintClientMetadataRaw(body, fingerprintIDs)
+			fingerprinted, modified, err := applyCodexFingerprintClientMetadataRaw(body, fingerprintIDs)
 			if err != nil {
 				return nil, err
 			}
@@ -4796,6 +4935,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
 	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	account.ApplyHeaderOverrides(req.Header)
 	return req, nil
 }
 
@@ -5820,7 +5960,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		logger.LegacyPrintf("service.openai_gateway",
 			"[OpenAI passthrough] 流读取异常中断: account=%d request_id=%s err=%v",
 			account.ID,
-			upstreamRequestID,
+			summarizeOptionalOpenAIWSIdentifierForLog(upstreamRequestID),
 			err,
 		)
 		return resultWithUsage(), fmt.Errorf("stream read error: %w", err)
@@ -5865,7 +6005,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		logger.FromContext(ctx).With(
 			zap.String("component", "service.openai_gateway"),
 			zap.Int64("account_id", account.ID),
-			zap.String("upstream_request_id", upstreamRequestID),
+			zap.String("upstream_request_id", summarizeHeaderValueForLog(upstreamRequestID)),
 		).Info("OpenAI passthrough 上游流在未收到 [DONE] 时结束，疑似断流")
 		if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
 			return resultWithUsage(),
@@ -5907,7 +6047,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 					maxLineSize = s.cfg.Gateway.MaxLineSize
 				}
 				stream := newGrokResponsesClientToolStreamBody(io.NopCloser(bytes.NewReader(body)), mapping, maxLineSize)
-				defer stream.Close()
+				defer func() { _ = stream.Close() }()
 				body, err = ReadUpstreamResponseBody(stream, s.cfg, c, openAITooLargeError)
 				if err != nil {
 					return nil, err
@@ -6203,7 +6343,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 			if err != nil {
 				return nil, err
 			}
-			targetURL = buildOpenAIResponsesURL(validatedURL)
+			targetURL = buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL)
 		}
 	default:
 		targetURL = openaiPlatformAPIURL
@@ -6329,6 +6469,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	}
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
 	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	account.ApplyHeaderOverrides(req.Header)
 	return req, nil
 }
 
@@ -7875,7 +8016,7 @@ func logOpenAISuccessMissingUsage(ctx context.Context, c *gin.Context, account *
 		zap.Int64("account_id", accountID),
 		zap.String("account_type", accountType),
 		zap.String("inbound_endpoint", inboundEndpoint),
-		zap.String("upstream_request_id", strings.TrimSpace(resp.Header.Get("x-request-id"))),
+		zap.String("upstream_request_id", summarizeHeaderValueForLog(strings.TrimSpace(resp.Header.Get("x-request-id")))),
 		zap.Int("upstream_status_code", resp.StatusCode),
 		zap.String("terminal_event", terminalEvent),
 		zap.Bool("client_disconnected", clientDisconnected),
@@ -8633,6 +8774,14 @@ func buildOpenAIResponsesURL(base string) string {
 	return buildOpenAIEndpointURL(base, "/v1/responses")
 }
 
+// buildOpenAIResponsesURLForPlatform 组装按平台区分的 Responses 端点。DeepSeek
+// 官方原生端点为 /responses（无 /v1），其余平台沿用 buildOpenAIResponsesURL。
+func buildOpenAIResponsesURLForPlatform(platform, base string) string {
+	if platform == PlatformDeepSeek {
+		return buildOpenAIEndpointURL(base, "/responses")
+	}
+	return buildOpenAIResponsesURL(base)
+}
 func isOpenAIHTTPInvalidEncryptedContent(status int, body []byte) bool {
 	if status != http.StatusBadRequest {
 		return false
@@ -9129,6 +9278,8 @@ type OpenAIRecordUsageInput struct {
 	AlphaSearchQuote *AlphaSearchQuote
 	// CyberBlocked 为 true 时把该用量行标记为 cyber（request_type=cyber），计费逻辑不变。
 	CyberBlocked bool
+	// RequestedPublicModel preserves a composite alias in usage_logs.RequestedModel.
+	RequestedPublicModel string
 	// NativeCompactionV2 is an orthogonal semantic flag captured by the Responses
 	// handler from stream=true + compaction_trigger. It never stores the request
 	// payload and does not replace the transport request type.
@@ -9146,6 +9297,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result == nil {
 		return errors.New("openai usage result is nil")
 	}
+	if input.APIKey != nil && input.APIKey.Group != nil && input.APIKey.Group.Platform == PlatformComposite && input.Account != nil {
+		ctx = withUsagePricingPlatform(ctx, input.Account.Platform)
+	}
+	if !result.RequestStartedAt.IsZero() {
+		ctx = context.WithValue(ctx, channelPricingStartKey{}, result.RequestStartedAt)
+	}
+	s.rateLimitService.noteOllamaCloudUsageActivity(ctx, input.Account)
 	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
 		s.rateLimitService.ResetOpenAI403Counter(ctx, input.Account.ID)
 	}
@@ -9198,8 +9356,12 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	} else {
 		multiplier = s.usageRateMultiplier(ctx, apiKey, user.ID)
 	}
+	// 图片/视频倍率基于不含高峰的基础倍率；高峰只乘入文本 token 倍率，且不作用于报价固定的搜索计费。
 	imageMultiplier := resolveImageRateMultiplier(apiKey, multiplier)
 	videoMultiplier := resolveVideoRateMultiplier(apiKey, multiplier)
+	if !standaloneSearch && input.AlphaSearchQuote == nil {
+		multiplier, _ = peakAwareMultipliers(apiKey, multiplier, time.Now())
+	}
 
 	var cost *CostBreakdown
 	var err error
@@ -9207,15 +9369,21 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result.BillingModel != "" {
 		billingModel = strings.TrimSpace(result.BillingModel)
 	}
+	compositeUsage := apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite
+	if compositeUsage {
+		billingModel = compositeBillingModel(ctx, input.RequestedPublicModel, input.ChannelMappedModel, result.UpstreamModel, result.BillingModel, result.Model)
+	}
 	skipChannelMappedBilling := s.shouldBillOpenAINonImageResultAsRequestedText(ctx, result, apiKey, input)
-	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel && !skipChannelMappedBilling {
+	if !compositeUsage && input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel && !skipChannelMappedBilling {
 		billingModel = input.ChannelMappedModel
 	}
-	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
+	if !compositeUsage && input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
 		billingModel = input.OriginalModel
 	}
 	var billingModels []string
-	if skipChannelMappedBilling {
+	if compositeUsage {
+		billingModels = usageBillingModelCandidates(billingModel)
+	} else if skipChannelMappedBilling {
 		billingModels = usageBillingModelCandidates(
 			input.OriginalModel,
 			result.UpstreamModel,
@@ -9308,6 +9476,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if input.OriginalModel != "" {
 		requestedModel = input.OriginalModel
 	}
+	if compositeUsage && strings.TrimSpace(input.RequestedPublicModel) != "" {
+		requestedModel = strings.TrimSpace(input.RequestedPublicModel)
+	}
 
 	usageLog := &UsageLog{
 		UserID:                 user.ID,
@@ -9334,6 +9505,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		ImageSizeSource:        optionalTrimmedStringPtr(result.ImageSizeSource),
 		ImageSizeBreakdown:     result.ImageSizeBreakdown,
 		UpstreamBillingPayload: append([]byte(nil), result.UpstreamBillingPayload...),
+		pricingStartedAt:       result.RequestStartedAt,
 	}
 	// V03-R11 用量审计字段：只读写入，不参与任何金额计算。
 	usageLog.UsageAuditFields = buildUsageAuditFields(
@@ -9451,7 +9623,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			appliedCost, applyErr := ApplyConfiguredSalesPricing(
 				ctx, pricingSettings, pricingResolver, s.channelService, s.billingService,
 				apiKey.GroupID, requestedModel, usageLog, pricingContext, cost,
-				decimal.NewFromFloat(multiplier),
+				decimal.NewFromFloat(usageLog.RateMultiplier),
 			)
 			cost = appliedCost
 			if applyErr != nil {
@@ -9479,7 +9651,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）
 	if apiKey.GroupID != nil {
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
-			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
+			account.ID, *apiKey.GroupID, apiKey.Group, result.UpstreamModel, result.Model,
 			tokens, tokenListCost,
 		)
 	}
@@ -9583,6 +9755,14 @@ func (s *OpenAIGatewayService) QuoteAlphaSearch(ctx context.Context, key *APIKey
 	return &AlphaSearchQuote{count: 1, multiplier: multiplier, cost: *cost}, nil
 }
 
+// openAIResultReasoningEffort returns the effort recorded on a forward result, or "" when absent.
+func openAIResultReasoningEffort(result *OpenAIForwardResult) string {
+	if result == nil {
+		return ""
+	}
+	return optionalStringValue(result.ReasoningEffort)
+}
+
 func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	ctx context.Context,
 	result *OpenAIForwardResult,
@@ -9609,6 +9789,8 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 		return s.billingService.CalculateWebSearchCostAtPrice(result.WebSearchCalls, price, multiplier), nil
 	}
 	billingModel := firstUsageBillingModel(billingModels)
+	// Final forwarded effort selects the reasoning-effort multiplier (V09-R10).
+	reasoningEffort := openAIResultReasoningEffort(result)
 	strictMedia := isGrokMediaPricingModel(billingModel) || isGrokVideoUsageResult(result, billingModels) || (result != nil &&
 		(isGrokMediaPricingModel(result.UpstreamModel) || (grokAccount && (result.VideoCount > 0 || result.ImageCount > 0))))
 	if result != nil && result.VideoCount > 0 && strictMedia {
@@ -9654,7 +9836,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 				return nil, fmt.Errorf("%w for model %s", errGrokMediaPricingUnavailable, billingModel)
 			}
 		}
-		return s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, billingModel, multiplier, tokens, serviceTier, true)
+		return s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, billingModel, multiplier, tokens, serviceTier, true, reasoningEffort)
 	}
 	if len(billingModels) == 0 || billingModel == "" {
 		return nil, errors.New("openai usage billing model is empty")
@@ -9664,7 +9846,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 		for _, auxiliary := range result.AuxiliaryUsages {
 			mainTokens = subtractUsageTokens(mainTokens, usageTokensFromOpenAIUsage(auxiliary.Usage))
 		}
-		combined, err := s.calculateOpenAIRecordUsageTokenCostCandidates(ctx, apiKey, billingModels, multiplier, mainTokens, serviceTier)
+		combined, err := s.calculateOpenAIRecordUsageTokenCostCandidates(ctx, apiKey, billingModels, multiplier, mainTokens, serviceTier, reasoningEffort)
 		if err != nil {
 			return nil, err
 		}
@@ -9673,7 +9855,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 			if model == "" {
 				return nil, errors.New("openai auxiliary usage billing model is empty")
 			}
-			auxiliaryCost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, model, multiplier, usageTokensFromOpenAIUsage(auxiliary.Usage), "", false)
+			auxiliaryCost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, model, multiplier, usageTokensFromOpenAIUsage(auxiliary.Usage), "", false, reasoningEffort)
 			if err != nil {
 				if !isUsagePricingUnavailableError(err) {
 					return nil, fmt.Errorf("calculate auxiliary model %s cost: %w", model, err)
@@ -9692,7 +9874,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 		}
 		return combined, nil
 	}
-	return s.calculateOpenAIRecordUsageTokenCostCandidates(ctx, apiKey, billingModels, multiplier, tokens, serviceTier)
+	return s.calculateOpenAIRecordUsageTokenCostCandidates(ctx, apiKey, billingModels, multiplier, tokens, serviceTier, reasoningEffort)
 }
 
 func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostCandidates(
@@ -9702,6 +9884,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostCandidates(
 	multiplier float64,
 	tokens UsageTokens,
 	serviceTier string,
+	reasoningEffort string,
 ) (*CostBreakdown, error) {
 	var lastErr error
 	for _, candidate := range billingModels {
@@ -9709,7 +9892,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostCandidates(
 		if candidate == "" {
 			continue
 		}
-		cost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, candidate, multiplier, tokens, serviceTier, false)
+		cost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, candidate, multiplier, tokens, serviceTier, false, reasoningEffort)
 		if err == nil {
 			return cost, nil
 		}
@@ -9799,6 +9982,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCost(
 	tokens UsageTokens,
 	serviceTier string,
 	strictMedia bool,
+	reasoningEffort string,
 ) (*CostBreakdown, error) {
 	if (s.settingService == nil || s.settingService.IsSalesPricingResolverEnabled(ctx)) && s.resolver != nil && apiKey.Group != nil {
 		gid := apiKey.Group.ID
@@ -9810,6 +9994,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCost(
 			RequestCount:          1,
 			RateMultiplier:        multiplier,
 			ServiceTier:           serviceTier,
+			ReasoningEffort:       reasoningEffort,
 			Resolver:              s.resolver,
 			requireGrokMediaPrice: strictMedia,
 		})
@@ -11241,9 +11426,7 @@ func supportsOpenAIReasoningEffortMax(model string) bool {
 		return true
 	case strings.HasPrefix(normalized, "glm-"):
 		return true
-	case strings.HasPrefix(normalized, "kimi-"), strings.HasPrefix(normalized, "moonshot-"):
-		return true
-	case normalized == "k3" || strings.HasPrefix(normalized, "k3-"):
+	case isKimiFamilyModel(lastOpenAIModelSegment(model)):
 		return true
 	default:
 		return false

@@ -16,7 +16,7 @@ func TestT66ChatCompletionsCNGroupsForwardNativeChat(t *testing.T) {
 	for _, provider := range []struct{ platform, model string }{
 		{service.PlatformKimi, "kimi-k2"},
 		{service.PlatformZhipu, "glm-5.3"},
-		{service.PlatformDeepSeek, "deepseek-chat"},
+		{service.PlatformDeepSeek, "deepseek-v4-flash"},
 	} {
 		for _, path := range []string{"/v1/chat/completions", "/chat/completions"} {
 			t.Run(provider.platform+path, func(t *testing.T) {

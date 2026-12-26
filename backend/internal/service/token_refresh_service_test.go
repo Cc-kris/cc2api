@@ -19,6 +19,7 @@ type tokenRefreshAccountRepo struct {
 	fullUpdateCalls         int
 	updateCredentialsCalls  int
 	setErrorCalls           int
+	clearErrorCalls         int
 	clearTempCalls          int
 	setTempUnschedCalls     int
 	lastErrorMessage        string
@@ -63,6 +64,11 @@ func (r *tokenRefreshAccountRepo) SetError(ctx context.Context, id int64, errorM
 	r.setErrorCalls++
 	r.lastErrorMessage = errorMsg
 	return r.setErrorErr
+}
+
+func (r *tokenRefreshAccountRepo) ClearError(ctx context.Context, id int64) error {
+	r.clearErrorCalls++
+	return nil
 }
 
 func (r *tokenRefreshAccountRepo) ClearTempUnschedulable(ctx context.Context, id int64) error {

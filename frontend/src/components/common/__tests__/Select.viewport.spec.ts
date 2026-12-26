@@ -19,15 +19,15 @@ describe('Select viewport positioning', () => {
     await nextTick()
   }
   const panel = () => document.body.querySelector<HTMLElement>('[role="listbox"]')!
-  const open = async () => {
+  const open = async (options: Array<{ value: string; label: string }> = [
+    { value: '', label: '全部隐私模式' },
+    { value: 'off', label: 'Training disabled — long privacy option' }
+  ]) => {
     wrapper = mount(Select, {
       attachTo: document.body,
       props: {
         modelValue: '',
-        options: [
-          { value: '', label: '全部隐私模式' },
-          { value: 'off', label: 'Training disabled — long privacy option' }
-        ]
+        options
       },
       global: { stubs: { Icon: true } }
     })
@@ -96,6 +96,20 @@ describe('Select viewport positioning', () => {
     onResize?.([], {} as ResizeObserver)
     await settle()
     expect(panel().style.left).toBe('54px')
+  })
+
+  it.each([1024, 768])('wraps a long group option and caps the dropdown at the %i px viewport (layout assertion)', async width => {
+    vi.stubGlobal('innerWidth', width)
+    triggerLeft = width - 120
+    panelWidth = 2000
+    const longName = 'Very long group name '.repeat(80)
+    await open([{ value: 'long', label: longName }])
+
+    expect(panel().style.maxWidth).toBe(`${width - 16}px`)
+    expect(panel().style.left).toBe('8px')
+    const optionLabel = panel().querySelector('.select-option-label')!
+    expect(optionLabel.textContent).toBe(longName)
+    expect(optionLabel.classList.contains('select-option-label')).toBe(true)
   })
 
   it('preserves keyboard selection and releases its observer when closed', async () => {

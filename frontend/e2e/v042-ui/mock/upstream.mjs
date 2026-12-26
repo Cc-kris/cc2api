@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 
 const PORT = Number(process.env.MOCK_PORT || 18921)
+const BACKEND_PORT = Number(process.env.V042_SERVER_PORT || 8280)
 const STATE_FILE = process.env.MOCK_STATE_FILE || '/tmp/v042-e2e-mock-state.json'
 const PRICING_HASH_FILE = process.env.PRICING_HASH_FILE || ''
 
@@ -157,6 +158,34 @@ function serveOpenAI(req, res, sc, body) {
   if (mode === 'disconnect_after_usage') { setTimeout(() => { try { req.socket.destroy() } catch { /* socket already closed */ } }, 30); return }
   res.write('data: [DONE]\n\n'); res.end()
 }
+function isResponsesCapabilityProbe(body) {
+  try {
+    const parsed = JSON.parse(body || '{}')
+    return parsed?.tool_choice === 'required' &&
+      Array.isArray(parsed?.tools) &&
+      parsed.tools.some((t) => t && t.name === 'probe_ping')
+  } catch {
+    return false
+  }
+}
+function serveResponsesCapabilityProbe(res, body) {
+  return sendJSON(res, 200, {
+    id: 'resp_' + crypto.randomUUID().replace(/-/g, '').slice(0, 20),
+    object: 'response',
+    created_at: Math.floor(Date.now() / 1000),
+    status: 'completed',
+    model: findModel(body) || 'gpt-5.4',
+    output: [{
+      type: 'function_call',
+      id: 'fc_probe_ping',
+      call_id: 'call_probe_ping',
+      name: 'probe_ping',
+      arguments: '{"ok":true}',
+      status: 'completed',
+    }],
+    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+  })
+}
 function serveOpenAIResponses(req, res, sc, body) {
   const mode = sc.mode || 'normal'
   if (mode === 'disconnect_before_start') { res.writeHead(200, commonHeaders(sc)); req.socket.destroy(); return }
@@ -281,7 +310,7 @@ async function control(res, url, body) {
     const timestamp = String(Date.now())
     const signature = crypto.createHmac('sha256', p.webhookSecret || 'v042-e2e-airwallex-webhook').update(timestamp + payload).digest('hex')
     try {
-      const r = await fetch('http://127.0.0.1:8280/api/v1/payment/webhook/airwallex', { method: 'POST', headers: { 'content-type': 'application/json', 'x-timestamp': timestamp, 'x-signature': signature }, body: payload })
+      const r = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/v1/payment/webhook/airwallex`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-timestamp': timestamp, 'x-signature': signature }, body: payload })
       return sendJSON(res, 200, { ok: r.ok, status: r.status })
     } catch (e) { return sendJSON(res, 502, { ok: false, error: String(e) }) }
   }
@@ -323,6 +352,11 @@ const server = http.createServer(async (req, res) => {
   // Production domain validation and provider business logic are unchanged.
   if (url.pathname.startsWith('/api/v1/') || url.pathname === '/authentication/login' || url.pathname.startsWith('/pa/')) return servePayment(req, res, url, body)
   if (['/mapi.php', '/submit.php', '/api.php'].includes(url.pathname)) return servePayment(req, res, url, body)
+  // Respond to backend OpenAI API-key /v1/responses capability probes directly so
+  // background probes neither consume fail_first_n counters nor pollute /__requests.
+  if (req.method === 'POST' && url.pathname.endsWith('/v1/responses') && isResponsesCapabilityProbe(body)) {
+    return serveResponsesCapabilityProbe(res, body)
+  }
   const { key, scenario } = scenarioFor(req)
   state.requests.push({ ts: Date.now(), method: req.method, path: url.pathname + url.search, key, model: findModel(body) })
   persist()

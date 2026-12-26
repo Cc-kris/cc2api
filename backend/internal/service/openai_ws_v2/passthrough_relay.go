@@ -45,7 +45,8 @@ type RelayResult struct {
 }
 
 type RelayTurnResult struct {
-	RequestModel string
+	RequestStartedAt time.Time
+	RequestModel     string
 	// ResponseServiceTier is the raw service_tier declared by this turn's
 	// terminal event. Non-terminal events echo the requested tier and are ignored.
 	ResponseServiceTier string
@@ -120,6 +121,7 @@ type observedUpstreamEvent struct {
 	responseServiceTier string
 	usage               Usage
 	duration            time.Duration
+	requestStartedAt    time.Time
 	firstToken          *int
 }
 
@@ -704,6 +706,7 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 				duration = 0
 			}
 			observed.duration = duration
+			observed.requestStartedAt = turnTiming.startAt
 			observed.firstToken = openAIWSRelayCloneIntPtr(turnTiming.firstTokenMs)
 		}
 	} else {
@@ -731,6 +734,7 @@ func emitTurnComplete(
 	}
 	onTurnComplete(RelayTurnResult{
 		RequestModel:        requestModel,
+		RequestStartedAt:    observed.requestStartedAt,
 		ResponseServiceTier: observed.responseServiceTier,
 		Usage:               observed.usage,
 		RequestID:           responseID,

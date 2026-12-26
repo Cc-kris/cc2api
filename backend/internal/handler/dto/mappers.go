@@ -3,6 +3,7 @@ package dto
 
 import (
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -30,6 +31,7 @@ func UserFromServiceShallow(u *service.User) *User {
 		BalanceNotifyExtraEmails:   NotifyEmailEntriesFromService(u.BalanceNotifyExtraEmails),
 		TotalRecharged:             u.TotalRecharged,
 		RPMLimit:                   u.RPMLimit,
+		RestrictPublicGroups:       u.RestrictPublicGroups,
 	}
 }
 
@@ -156,12 +158,17 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 	}
 	out := &AdminGroup{
 		Group:                       groupFromServiceBase(g),
+		I18n:                        g.I18n,
+		ProfitControlEnabled:        g.ProfitControlEnabled,
+		ProfitMinMargin:             g.ProfitMinMargin,
+		ProfitSafetyBuffer:          g.ProfitSafetyBuffer,
 		ModelRouting:                g.ModelRouting,
 		ModelRoutingEnabled:         g.ModelRoutingEnabled,
 		MCPXMLInject:                g.MCPXMLInject,
 		DefaultMappedModel:          g.DefaultMappedModel,
 		MessagesDispatchModelConfig: g.MessagesDispatchModelConfig,
 		ModelsListConfig:            g.ModelsListConfig,
+		ModelAllowlist:              g.ModelAllowlist,
 		CodexModelsManifestConfig:   g.CodexModelsManifestConfig,
 		SupportedModelScopes:        g.SupportedModelScopes,
 		AccountCount:                g.AccountCount,
@@ -201,6 +208,10 @@ func groupFromServiceBase(g *service.Group) Group {
 		MonthlyLimitUSD:                 g.MonthlyLimitUSD,
 		AllowImageGeneration:            g.AllowImageGeneration,
 		ImageCountBilling:               g.ImageCountBilling,
+		PeakRateEnabled:                 g.PeakRateEnabled,
+		PeakStart:                       g.PeakStart,
+		PeakEnd:                         g.PeakEnd,
+		PeakRateMultiplier:              g.PeakRateMultiplier,
 		ImageRateIndependent:            g.ImageRateIndependent,
 		ImageRateMultiplier:             g.ImageRateMultiplier,
 		ImagePrice1K:                    g.ImagePrice1K,
@@ -248,6 +259,13 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		return nil
 	}
 	redactedCreds, credsStatus := RedactCredentials(a.Credentials)
+	ollamaUsageEligible := a.OllamaCloudUsageEligible
+	ollamaSessionConfigured := a.OllamaCloudSessionConfigured
+	if a.Credentials != nil {
+		ollamaUsageEligible = service.IsOllamaCloudUsageAccount(a)
+		session, _ := a.Credentials[service.OllamaCloudSessionCookieCredential].(string)
+		ollamaSessionConfigured = strings.TrimSpace(session) != ""
+	}
 	var upstreamCostMultiplier *string
 	if a.UpstreamCostMultiplier != nil {
 		value := a.UpstreamCostMultiplier.StringFixed(4)
@@ -259,8 +277,12 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		Notes:                           a.Notes,
 		Platform:                        a.Platform,
 		Type:                            a.Type,
+		PlanType:                        a.EffectiveOpenAIPlanType(),
 		Credentials:                     redactedCreds,
 		CredentialsStatus:               credsStatus,
+		OllamaCloudUsageEligible:        ollamaUsageEligible,
+		CNProviderQuotaSnapshot:         a.CNProviderQuotaDisplay(),
+		OllamaCloudSessionConfigured:    ollamaSessionConfigured,
 		Extra:                           accountExtraForResponse(a.Extra),
 		ProxyID:                         a.ProxyID,
 		Concurrency:                     a.Concurrency,
@@ -347,7 +369,7 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 	}
 
 	// 提取账号配额限制（apikey / bedrock 类型有效）
-	if a.IsAPIKeyOrBedrock() {
+	if a.SupportsAccountQuota() {
 		if limit := a.GetQuotaLimit(); limit > 0 {
 			out.QuotaLimit = &limit
 			used := a.GetQuotaUsed()
@@ -517,8 +539,12 @@ func ProxyFromServiceAdmin(p *service.Proxy) *AdminProxy {
 		return nil
 	}
 	return &AdminProxy{
-		Proxy:    *base,
-		Password: p.Password,
+		Proxy:          *base,
+		Password:       p.Password,
+		ExpiresAt:      p.ExpiresAt,
+		FallbackMode:   p.FallbackMode,
+		BackupProxyID:  p.BackupProxyID,
+		ExpiryWarnDays: p.ExpiryWarnDays,
 	}
 }
 

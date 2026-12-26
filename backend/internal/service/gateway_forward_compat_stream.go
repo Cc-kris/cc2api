@@ -101,7 +101,7 @@ func (st *anthropicCompatStream) markClientDisconnected() {
 		st.drainDeadline = time.Now().Add(st.maxDisconnectDrain)
 	}
 	logger.L().Info(st.logPrefix+" stream: client disconnected, continuing to drain upstream for billing",
-		zap.String("request_id", st.requestID),
+		zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(st.requestID)),
 	)
 }
 
@@ -144,7 +144,7 @@ func (st *anthropicCompatStream) nextLine() (string, bool) {
 		switch {
 		case errors.Is(err, ErrAnthropicNativeStreamIdle):
 			logger.L().Warn(st.logPrefix+" stream: data interval timeout",
-				zap.String("request_id", st.requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(st.requestID)),
 				zap.Duration("interval", st.pump.interval),
 				zap.Bool("client_disconnected", st.clientDisconnected),
 			)
@@ -153,7 +153,7 @@ func (st *anthropicCompatStream) nextLine() (string, bool) {
 		default:
 			logger.L().Warn(st.logPrefix+" stream: read error",
 				zap.Error(err),
-				zap.String("request_id", st.requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(st.requestID)),
 			)
 		}
 		return "", false
@@ -181,7 +181,7 @@ func (st *anthropicCompatStream) observe(event *apicompat.AnthropicStreamEvent, 
 		st.upstreamErrMessage = firstNonEmpty(sanitizeUpstreamErrorMessage(gjson.Get(payload, "error.message").String()), "upstream stream error")
 		_ = st.body.Close()
 		logger.L().Warn(st.logPrefix+" stream: upstream error event",
-			zap.String("request_id", st.requestID),
+			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(st.requestID)),
 			zap.String("error_type", st.upstreamErrType),
 			zap.String("error_message", st.upstreamErrMessage),
 			zap.Bool("client_disconnected", st.clientDisconnected),

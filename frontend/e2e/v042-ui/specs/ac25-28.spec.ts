@@ -6,6 +6,7 @@ import { scalar } from '../helpers/db'
 import { assertLatestCost, editChannelPricing, editImageGroup } from '../helpers/ac25-28'
 import { login, navigate, screenshot } from '../helpers/ui'
 import type { Browser, Page, TestInfo } from '@playwright/test'
+import { MOCK_ORIGIN, SERVER_ORIGIN } from '../helpers/stack'
 
 const tokenPrice = (model: string) => ({ models: [model], billing_mode: 'token' })
 
@@ -40,7 +41,7 @@ test('AC25 真实渠道界面配置 1h 缓存写价与留空回退', async ({ pa
 test('AC26 真实渠道界面配置图片输入价与留空回退', async ({ page, browser }, testInfo) => {
   const s = await seed({
     prefix: 'ac26', platform: 'openai', balance: 10,
-    accounts: [{ type: 'apikey', platform: 'openai', credentials: { api_key: 'up-ac26-' + Date.now(), base_url: 'http://127.0.0.1:18921' }, extra: { openai_responses_mode: 'force_chat_completions' } }],
+    accounts: [{ type: 'apikey', platform: 'openai', credentials: { api_key: 'up-ac26-' + Date.now(), base_url: MOCK_ORIGIN }, extra: { openai_responses_mode: 'force_chat_completions' } }],
     channel: { model_pricing: [{ ...tokenPrice('gpt-5.5'), platform: 'openai' }] },
   })
   await scenario(s.upstreamKey, { usage: { input: 1500, image_input: 1000, output: 200 }, stream: false })
@@ -87,7 +88,7 @@ test('AC27 界面按张开关、无法解析按一张、混合请求仍按 token
 test('AC28 Gemini 两张 inlineData 与一张 fileData 共三张', async ({ page }, testInfo) => {
   const s = await seed({ prefix: 'ac28', platform: 'gemini', balance: 10 })
   await scenario(s.upstreamKey, { gemini_images: true, usage: { input: 10, output: 5 } })
-  const r = await raw('POST', 'http://127.0.0.1:8280/v1beta/models/gemini-3-pro-image-preview:generateContent', { contents: [{ role: 'user', parts: [{ text: 'three images' }] }], generationConfig: { imageConfig: { imageSize: '1K' } } }, undefined, { authorization: 'Bearer ' + s.key.key })
+  const r = await raw('POST', `${SERVER_ORIGIN}/v1beta/models/gemini-3-pro-image-preview:generateContent`, { contents: [{ role: 'user', parts: [{ text: 'three images' }] }], generationConfig: { imageConfig: { imageSize: '1K' } } }, undefined, { authorization: 'Bearer ' + s.key.key })
   expect(r.status, r.text).toBe(200)
   const id = await assertLatestCost(s.key.id, '0.40200000')
   expect(scalar(`select image_count from usage_logs where id=${id}`)).toBe('3')

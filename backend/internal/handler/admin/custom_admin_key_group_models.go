@@ -39,6 +39,10 @@ func (h *GroupHandler) ScopedAdminKeyGroupModels(c *gin.Context) {
 		return
 	}
 	candidates := path == base+"/models-list-candidates"
+	if (candidates || (path == base && c.Request.Method == http.MethodPut)) && h.rejectSimpleModeAdvancedOperation(c) {
+		c.Abort()
+		return
+	}
 	if !candidates && path != base {
 		return
 	}
@@ -57,7 +61,7 @@ func (h *GroupHandler) ScopedAdminKeyGroupModels(c *gin.Context) {
 		return
 	}
 	g, err := h.adminService.GetGroup(c.Request.Context(), id)
-	if err != nil || g == nil {
+	if err != nil || g == nil || (h.isSimpleMode() && g.Platform == service.PlatformComposite) {
 		response.Error(c, 404, "分组不存在")
 		return
 	}
@@ -80,7 +84,11 @@ func (h *GroupHandler) ScopedAdminKeyGroupModels(c *gin.Context) {
 			h.GetModelsListCandidates(c)
 			return
 		}
-		if fullRead {
+		if h.isSimpleMode() && fullRead {
+			response.Success(c, groupForSimpleMode(g))
+		} else if h.isSimpleMode() {
+			response.Success(c, scopedAdminBasicGroupDTO(g))
+		} else if fullRead {
 			response.Success(c, dto.GroupFromServiceAdmin(g))
 		} else {
 			response.Success(c, scopedAdminGroupReadDTO(g, p.Policy))
@@ -141,14 +149,23 @@ func (h *GroupHandler) scopedAdminListGroupModels(c *gin.Context) {
 	if len(search) > 100 {
 		search = search[:100]
 	}
-	groups, total, err := api.ScopedAdminListGroupModels(c.Request.Context(), pagination.PaginationParams{Page: page, PageSize: size}, all, c.Query("platform"), status, search)
+	ctx := c.Request.Context()
+	filter := service.ScopedGroupFilter{BasicOnly: h.isSimpleMode(), SubscriptionOnly: all && c.Query("subscription_type") == service.SubscriptionTypeSubscription}
+	if filter.BasicOnly || filter.SubscriptionOnly {
+		ctx = service.ContextWithScopedGroupFilter(ctx, filter)
+	}
+	groups, total, err := api.ScopedAdminListGroupModels(ctx, pagination.PaginationParams{Page: page, PageSize: size}, all, c.Query("platform"), status, search)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 	out := make([]gin.H, 0, len(groups))
 	for i := range groups {
-		out = append(out, scopedAdminGroupReadDTO(&groups[i], adminaccess.FromContext(c.Request.Context()).Policy))
+		if h.isSimpleMode() {
+			out = append(out, scopedAdminBasicGroupDTO(&groups[i]))
+		} else {
+			out = append(out, scopedAdminGroupReadDTO(&groups[i], adminaccess.FromContext(c.Request.Context()).Policy))
+		}
 	}
 	if all {
 		response.Success(c, out)
@@ -162,5 +179,9 @@ func scopedAdminGroupReadDTO(g *service.Group, policy adminaccess.Policy) gin.H 
 	if policy.AllowsGroupConfig("groups.models.read", g.ID, g.Platform) {
 		return scopedAdminGroupModelsDTO(g)
 	}
+	return scopedAdminBasicGroupDTO(g)
+}
+
+func scopedAdminBasicGroupDTO(g *service.Group) gin.H {
 	return gin.H{"id": g.ID, "name": g.Name, "platform": g.Platform, "status": g.Status}
 }

@@ -1,0 +1,279 @@
+[
+  {
+    "provider": "openai",
+    "account_type": "oauth",
+    "usage": {
+      "five_hour": {
+        "utilization": 0,
+        "resets_at": "2030-01-15T00:00:00Z"
+      },
+      "seven_day": {
+        "utilization": 120,
+        "resets_at": null
+      }
+    },
+    "quota_snapshot": {
+      "state": "fresh",
+      "quota_summary": [
+        {
+          "window": "five_hour",
+          "utilization": 0,
+          "resets_at": "2030-01-15T00:00:00Z"
+        },
+        {
+          "window": "seven_day",
+          "utilization": 120
+        }
+      ]
+    },
+    "labels": [
+      "5h",
+      "7d"
+    ]
+  },
+  {
+    "provider": "anthropic",
+    "account_type": "setup-token",
+    "usage": {
+      "five_hour": {
+        "utilization": 25,
+        "resets_at": "2030-01-15T00:00:00Z"
+      },
+      "seven_day": {
+        "utilization": 50,
+        "resets_at": null
+      },
+      "seven_day_sonnet": {
+        "utilization": 33,
+        "resets_at": null
+      },
+      "seven_day_fable": {
+        "utilization": 44,
+        "resets_at": null
+      }
+    },
+    "quota_snapshot": {
+      "state": "fresh",
+      "quota_summary": [
+        {
+          "window": "five_hour",
+          "utilization": 25,
+          "resets_at": "2030-01-15T00:00:00Z"
+        },
+        {
+          "window": "seven_day",
+          "utilization": 50
+        },
+        {
+          "window": "seven_day_sonnet",
+          "utilization": 33
+        },
+        {
+          "window": "seven_day_fable",
+          "utilization": 44
+        }
+      ]
+    },
+    "labels": [
+      "5h",
+      "7d",
+      "7d Sonnet",
+      "7d Fable"
+    ]
+  },
+  {
+    "provider": "gemini",
+    "account_type": "apikey",
+    "usage": {
+      "gemini_pro_daily": {
+        "utilization": 25,
+        "resets_at": "2030-01-15T00:00:00Z"
+      },
+      "gemini_flash_minute": {
+        "utilization": 75,
+        "resets_at": "2030-01-15T00:00:00Z"
+      }
+    },
+    "quota_snapshot": {
+      "state": "fresh",
+      "quota_summary": [
+        {
+          "window": "gemini_pro_daily",
+          "utilization": 25,
+          "resets_at": "2030-01-15T00:00:00Z"
+        },
+        {
+          "window": "gemini_flash_minute",
+          "utilization": 75,
+          "resets_at": "2030-01-15T00:00:00Z"
+        }
+      ]
+    },
+    "labels": [
+      "Pro daily",
+      "Flash per minute"
+    ]
+  },
+  {
+    "provider": "grok",
+    "account_type": "apikey",
+    "usage": {
+      "grok_request_quota": {
+        "limit": 100,
+        "remaining": 0,
+        "reset_at": "2030-01-15T00:00:00Z"
+      },
+      "grok_billing": {
+        "period_type": "weekly",
+        "usage_percent": 64,
+        "period_end": "2030-01-15T00:00:00Z",
+        "prepaid_balance": 98765
+      }
+    },
+    "quota_snapshot": {
+      "state": "fresh",
+      "quota_summary": [
+        {
+          "window": "grok_weekly",
+          "utilization": 64,
+          "resets_at": "2030-01-15T00:00:00Z"
+        },
+        {
+          "window": "grok_requests",
+          "utilization": 100,
+          "resets_at": "2030-01-15T00:00:00Z"
+        }
+      ]
+    },
+    "labels": [
+      "Weekly usage",
+      "Requests"
+    ]
+  },
+  {
+    "provider": "antigravity",
+    "account_type": "oauth",
+    "usage": {
+      "antigravity_quota": {
+        "gemini-3-flash": {
+          "utilization": 33,
+          "resets_at": null,
+          "reset_time": "2030-01-15T00:00:00Z"
+        }
+      }
+    },
+    "quota_snapshot": {
+      "state": "fresh",
+      "quota_summary": [
+        {
+          "window": "antigravity:gemini-3-flash",
+          "utilization": 33,
+          "resets_at": "2030-01-15T00:00:00Z"
+        }
+      ]
+    },
+    "labels": [
+      "gemini-3-flash"
+    ]
+  },
+  {
+    "provider": "kimi",
+    "account_type": "apikey",
+    "usage": {
+      "five_hour": {
+        "utilization": 81,
+        "resets_at": "2030-01-15T00:00:00Z"
+      },
+      "seven_day": {
+        "utilization": 100,
+        "resets_at": null
+      }
+    },
+    "quota_snapshot": {
+      "state": "fresh",
+      "quota_summary": [
+        {
+          "window": "five_hour",
+          "utilization": 81,
+          "resets_at": "2030-01-15T00:00:00Z"
+        },
+        {
+          "window": "seven_day",
+          "utilization": 100
+        }
+      ]
+    },
+    "labels": [
+      "5h",
+      "7d"
+    ],
+    "credentials": {
+      "account_mode": "coding"
+    }
+  },
+  {
+    "provider": "zhipu",
+    "account_type": "apikey",
+    "usage": {
+      "five_hour": {
+        "utilization": 20,
+        "resets_at": "2030-01-15T00:00:00Z"
+      },
+      "seven_day": {
+        "utilization": 45,
+        "resets_at": null
+      }
+    },
+    "quota_snapshot": {
+      "state": "fresh",
+      "quota_summary": [
+        {
+          "window": "five_hour",
+          "utilization": 20,
+          "resets_at": "2030-01-15T00:00:00Z"
+        },
+        {
+          "window": "seven_day",
+          "utilization": 45
+        }
+      ]
+    },
+    "labels": [
+      "5h",
+      "7d"
+    ],
+    "credentials": {
+      "account_mode": "coding"
+    }
+  },
+  {
+    "provider": "deepseek",
+    "account_type": "apikey",
+    "usage": {
+      "five_hour": {
+        "utilization": 75,
+        "resets_at": "2030-01-15T00:00:00Z"
+      },
+      "cn_provider_quota_snapshot": {
+        "state": "fresh",
+        "remaining": 12345,
+        "limit": 49380,
+        "unit": "CNY",
+        "reset_at": "2030-01-15T00:00:00Z"
+      }
+    },
+    "quota_snapshot": {
+      "state": "fresh",
+      "quota_summary": [
+        {
+          "window": "five_hour",
+          "utilization": 75,
+          "resets_at": "2030-01-15T00:00:00Z"
+        }
+      ]
+    },
+    "labels": [
+      "5h"
+    ]
+  }
+]

@@ -5,7 +5,7 @@
     width="wide"
     @close="emit('close')"
   >
-    <div class="space-y-4">
+    <div class="min-w-0 space-y-4">
       <!-- No Group Assigned Warning -->
       <div v-if="!platform" class="flex items-start gap-3 p-4 rounded-lg bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800">
         <svg class="w-5 h-5 text-yellow-500 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.5">
@@ -29,8 +29,8 @@
         </p>
 
         <!-- Client Tabs -->
-        <div v-if="clientTabs.length" class="border-b border-gray-200 dark:border-dark-700">
-          <nav class="-mb-px flex space-x-6" aria-label="Client">
+        <div v-if="clientTabs.length" class="min-w-0 border-b border-gray-200 dark:border-dark-700">
+          <nav class="-mb-px flex max-w-full space-x-6 overflow-x-auto" aria-label="Client">
             <button
               v-for="tab in clientTabs"
               :key="tab.id"
@@ -38,7 +38,7 @@
               :aria-pressed="activeClientTab === tab.id"
               @click="activeClientTab = tab.id"
               :class="[
-                'whitespace-nowrap py-2.5 px-1 border-b-2 font-medium text-sm transition-colors',
+                'shrink-0 whitespace-nowrap py-2.5 px-1 border-b-2 font-medium text-sm transition-colors focus-visible:outline-offset-[-2px]',
                 activeClientTab === tab.id
                   ? 'border-primary-500 text-primary-600 dark:text-primary-400'
                   : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 dark:text-gray-400 dark:hover:text-gray-300'
@@ -53,8 +53,8 @@
         </div>
 
         <!-- OS/Shell Tabs -->
-        <div v-if="showShellTabs" class="border-b border-gray-200 dark:border-dark-700">
-          <nav class="-mb-px flex space-x-4" aria-label="Tabs">
+        <div v-if="showShellTabs" class="min-w-0 border-b border-gray-200 dark:border-dark-700">
+          <nav class="-mb-px flex max-w-full space-x-4 overflow-x-auto" aria-label="Tabs">
             <button
               v-for="tab in currentTabs"
               :key="tab.id"
@@ -62,7 +62,7 @@
               :aria-pressed="activeTab === tab.id"
               @click="activeTab = tab.id"
               :class="[
-                'whitespace-nowrap py-2.5 px-1 border-b-2 font-medium text-sm transition-colors',
+                'shrink-0 whitespace-nowrap py-2.5 px-1 border-b-2 font-medium text-sm transition-colors focus-visible:outline-offset-[-2px]',
                 activeTab === tab.id
                   ? 'border-primary-500 text-primary-600 dark:text-primary-400'
                   : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 dark:text-gray-400 dark:hover:text-gray-300'
@@ -98,8 +98,18 @@
             </p>
             <div class="bg-gray-900 dark:bg-dark-900 rounded-xl overflow-hidden">
               <!-- Code Header -->
-              <div class="flex items-center justify-between px-4 py-2 bg-gray-800 dark:bg-dark-800 border-b border-gray-700 dark:border-dark-700">
-                <span class="text-xs text-gray-400 font-mono">{{ file.path }}</span>
+              <div class="flex min-w-0 items-center justify-between gap-2 px-4 py-2 bg-gray-800 dark:bg-dark-800 border-b border-gray-700 dark:border-dark-700">
+                <details class="min-w-0 flex-1 text-xs text-gray-400 font-mono">
+                  <summary class="cursor-pointer truncate" :title="file.path">{{ file.path }}</summary>
+                  <p class="mt-1 break-all whitespace-normal">{{ file.path }}</p>
+                </details>
+                <button
+                  type="button"
+                  class="order-3 shrink-0 rounded-lg bg-gray-700 px-2.5 py-1 text-xs text-gray-300 hover:bg-gray-600 hover:text-white"
+                  @click="downloadContent(file)"
+                >
+                  {{ t('keys.useKeyModal.download') }}
+                </button>
                 <button
                   type="button"
                   @click="copyContent(file, `${section.id}:${file.path}`)"
@@ -139,7 +149,7 @@
               <h3 class="text-sm font-medium text-gray-900 dark:text-white">
                 {{ t('keys.useKeyModal.codexModelCatalog.title') }}
               </h3>
-              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              <p v-if="platform !== 'composite'" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
                 {{ t('keys.useKeyModal.codexModelCatalog.description') }}
               </p>
               <p class="mt-1 truncate font-mono text-xs text-gray-700 dark:text-gray-300">
@@ -174,18 +184,27 @@
                 : t('keys.useKeyModal.codexModelCatalog.fetch') }}
             </button>
           </div>
-          <p
-            v-if="codexModelManifestState === 'ready'"
-            class="border-t border-gray-200 px-4 py-2 text-xs text-emerald-700 dark:border-dark-700 dark:text-emerald-300"
+          <div :role="platform === 'composite' ? 'status' : undefined">
+            <p
+              v-if="codexModelManifestState === 'ready'"
+              class="border-t border-gray-200 px-4 py-2 text-xs text-emerald-700 dark:border-dark-700 dark:text-emerald-300"
+            >
+              {{ t('keys.useKeyModal.codexModelCatalog.modelsCount', { count: codexModelManifestModelCount }) }}
+            </p>
+            <p
+              v-else-if="codexModelManifestState === 'error'"
+              class="border-t border-red-200 px-4 py-2 text-xs text-red-700 dark:border-red-900 dark:text-red-300"
+            >
+              {{ t('keys.useKeyModal.codexModelCatalog.errorDescription') }}
+            </p>
+          </div>
+          <ul
+            v-if="platform === 'composite' && codexModelManifestState === 'ready'"
+            role="list"
+            class="flex flex-wrap gap-2 px-4 pb-3 font-mono text-xs text-gray-700 dark:text-gray-300"
           >
-            {{ t('keys.useKeyModal.codexModelCatalog.modelsCount', { count: codexModelManifestModelCount }) }}
-          </p>
-          <p
-            v-else-if="codexModelManifestState === 'error'"
-            class="border-t border-red-200 px-4 py-2 text-xs text-red-700 dark:border-red-900 dark:text-red-300"
-          >
-            {{ t('keys.useKeyModal.codexModelCatalog.errorDescription') }}
-          </p>
+            <li v-for="slug in codexCatalogModelSlugs" :key="slug" class="break-all">{{ slug }}</li>
+          </ul>
         </section>
 
         <!-- Codex API Key restart / image generation notice -->
@@ -241,6 +260,7 @@ interface Props {
   baseUrl: string
   platform: GroupPlatform | null
   allowMessagesDispatch?: boolean
+  claudeCodeOnly?: boolean
 }
 
 interface Emits {
@@ -282,7 +302,7 @@ let codexModelManifestRequestID = 0
 
 const showCodexModelCatalog = computed(() =>
   props.show &&
-  props.platform === 'openai' &&
+  (props.platform === 'openai' || props.platform === 'composite') &&
   (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws')
 )
 
@@ -299,7 +319,9 @@ const codexManifestContext = computed(() => {
 
 // Reset tabs when platform changes
 const defaultClientTab = computed(() => {
+  if (props.claudeCodeOnly) return 'claude'
   switch (props.platform) {
+    case 'composite':
     case 'openai':
       return 'codex'
     case 'grok':
@@ -313,7 +335,7 @@ const defaultClientTab = computed(() => {
   }
 })
 
-watch(() => props.platform, () => {
+watch(() => [props.platform, props.claudeCodeOnly], () => {
   activeTab.value = 'unix'
   activeClientTab.value = defaultClientTab.value
 }, { immediate: true })
@@ -398,13 +420,17 @@ const SparkleIcon = {
 
 const clientTabs = computed((): TabConfig[] => {
   if (!props.platform) return []
+  if (props.claudeCodeOnly) {
+    return [{ id: 'claude', label: t('keys.useKeyModal.cliTabs.claudeCode'), icon: TerminalIcon }]
+  }
   switch (props.platform) {
+    case 'composite':
     case 'openai': {
       const tabs: TabConfig[] = [
         { id: 'codex', label: t('keys.useKeyModal.cliTabs.codexCli'), icon: TerminalIcon },
         { id: 'codex-ws', label: t('keys.useKeyModal.cliTabs.codexCliWs'), icon: TerminalIcon },
       ]
-      if (props.allowMessagesDispatch) {
+      if (props.platform === 'composite' || props.allowMessagesDispatch) {
         tabs.push({ id: 'claude', label: t('keys.useKeyModal.cliTabs.claudeCode'), icon: TerminalIcon })
       }
       tabs.push({ id: 'opencode', label: t('keys.useKeyModal.cliTabs.opencode'), icon: TerminalIcon })
@@ -424,6 +450,8 @@ const clientTabs = computed((): TabConfig[] => {
     case 'grok':
       return [
         { id: 'grok', label: t('keys.useKeyModal.cliTabs.grokCli'), icon: TerminalIcon },
+        { id: 'claude', label: t('keys.useKeyModal.cliTabs.claudeCode'), icon: TerminalIcon },
+        { id: 'codex', label: t('keys.useKeyModal.cliTabs.codexCli'), icon: TerminalIcon },
         { id: 'opencode', label: t('keys.useKeyModal.cliTabs.opencode'), icon: TerminalIcon }
       ]
     default:
@@ -433,6 +461,13 @@ const clientTabs = computed((): TabConfig[] => {
       ]
   }
 })
+
+// A capability change can invalidate the selected client even without a platform change.
+watch(clientTabs, tabs => {
+  if (!tabs.some(tab => tab.id === activeClientTab.value)) {
+    activeClientTab.value = tabs[0]?.id || ''
+  }
+}, { immediate: true })
 
 // Shell tabs (3 types for environment variable based configs)
 const shellTabs: TabConfig[] = [
@@ -458,6 +493,10 @@ const currentTabs = computed(() => {
 })
 
 const platformDescription = computed(() => {
+  if (props.platform === 'composite' && showCodexModelCatalog.value) {
+    return t('keys.useKeyModal.codexModelCatalog.description')
+  }
+  if (props.claudeCodeOnly && props.platform !== 'grok') return t('keys.useKeyModal.description')
   if (props.platform === 'openai') {
     if (activeClientTab.value === 'claude') {
       return t('keys.useKeyModal.description')
@@ -480,7 +519,8 @@ const platformDescription = computed(() => {
 })
 
 const platformNote = computed(() => {
-  if (props.platform === 'openai') {
+  if (props.claudeCodeOnly && props.platform !== 'grok') return t('keys.useKeyModal.note')
+  if (props.platform === 'openai' || (props.platform === 'composite' && showCodexModelCatalog.value)) {
     if (activeClientTab.value === 'claude') {
       return t('keys.useKeyModal.note')
     }
@@ -496,6 +536,8 @@ const platformNote = computed(() => {
         ? t('keys.useKeyModal.antigravity.claudeNote')
         : t('keys.useKeyModal.antigravity.geminiNote')
     case 'grok':
+      if (activeClientTab.value === 'claude') return t('keys.useKeyModal.grok.claudeHint')
+      if (activeClientTab.value === 'codex') return t('keys.useKeyModal.grok.codexConfigTomlHint')
       return activeTab.value === 'windows'
         ? t('keys.useKeyModal.grok.noteWindows')
         : t('keys.useKeyModal.grok.note')
@@ -507,7 +549,7 @@ const platformNote = computed(() => {
 const showPlatformNote = computed(() => activeClientTab.value !== 'opencode')
 
 const showCodexRestartNotice = computed(() =>
-  props.platform === 'openai' &&
+  (props.platform === 'openai' || (props.platform === 'composite' && codexModelManifestState.value === 'ready')) &&
   (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws')
 )
 
@@ -533,6 +575,13 @@ async function loadCodexModelManifest() {
     const result = await fetchCodexModelsManifest(props.baseUrl, props.apiKey, controller.signal)
     if (requestID !== codexModelManifestRequestID) return
     codexModelManifestContent.value = result.content
+    // Never offer a partial catalog or invent a default for an empty routed group.
+    if (props.platform === 'composite' &&
+        (!result.modelCount || codexCatalogModelSlugs.value.length !== result.modelCount)) {
+      codexModelManifestContent.value = ''
+      codexModelManifestState.value = 'error'
+      return
+    }
     codexModelManifestModelCount.value = result.modelCount
     codexModelManifestState.value = 'ready'
   } catch (error) {
@@ -641,7 +690,16 @@ const currentFiles = computed((): FileConfig[] => {
     }
   }
 
+  if (props.claudeCodeOnly && props.platform !== 'grok') {
+    const messagesBase = props.platform === 'openai' ? baseRoot
+      : props.platform === 'antigravity' ? `${baseUrl}/antigravity` : baseUrl
+    return generateAnthropicFiles(messagesBase, apiKey)
+  }
+
   switch (props.platform) {
+    case 'composite':
+      if (activeClientTab.value === 'claude') return generateAnthropicFiles(baseUrl, apiKey)
+      return codexModelManifestState.value === 'ready' ? generateCompositeCodexFiles(apiBase) : []
     case 'openai':
       if (activeClientTab.value === 'claude') {
         return generateAnthropicFiles(baseRoot, apiKey)
@@ -658,6 +716,10 @@ const currentFiles = computed((): FileConfig[] => {
       }
       return generateAnthropicFiles(`${baseUrl}/antigravity`, apiKey)
     case 'grok':
+      if (activeClientTab.value === 'claude') {
+        return generateGrokClaudeFiles(baseRoot)
+      }
+      if (activeClientTab.value === 'codex') return generateGrokCodexFiles(apiBase)
       return generateGrokFiles(apiBase)
     default:
       return generateAnthropicFiles(baseUrl, apiKey)
@@ -764,6 +826,30 @@ function escapeTomlBasicString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
 
+function generateCompositeCodexFiles(apiBase: string): FileConfig[] {
+  const windows = activeTab.value === 'windows'
+  const model = JSON.stringify(codexCatalogModelSlugs.value[0])
+  const websocket = activeClientTab.value === 'codex-ws'
+  const withKey = (key: string) => `model_provider = "sub2api"
+model = ${model}
+review_model = ${model}
+model_catalog_json = ${JSON.stringify(codexModelCatalogPath.value)}
+
+[model_providers.sub2api]
+name = "Sub2API"
+base_url = ${JSON.stringify(apiBase)}
+experimental_bearer_token = ${JSON.stringify(key)}
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = ${websocket}${websocket ? '\n\n[features]\nresponses_websockets_v2 = true' : ''}`
+
+  return [{
+    path: joinConfigPath(windows ? '%userprofile%\\.codex' : '~/.codex', 'config.toml', windows),
+    content: withKey(GROK_EXAMPLE_KEY),
+    withKey
+  }]
+}
+
 function generateOpenAIFiles(apiKey: string): FileConfig[] {
   const isWindows = activeTab.value === 'windows'
   const configPath = isWindows ? '%userprofile%\\.codex\\config.toml' : '~/.codex/config.toml'
@@ -815,10 +901,7 @@ memories = true`
 }
 
 const fileSections = computed(() => [
-  { id: 'client', title: '', files: currentFiles.value },
-  ...(props.platform === 'grok' && activeClientTab.value === 'grok'
-    ? [{ id: 'grok-codex', title: t('keys.useKeyModal.grok.codexExample'), files: generateGrokCodexFiles(grokEndpoint.value) }]
-    : [])
+  { id: 'client', title: '', files: currentFiles.value }
 ])
 
 function grokEnvironmentFile(vars: (key: string) => Record<string, string>, windows: boolean): FileConfig {
@@ -828,6 +911,41 @@ function grokEnvironmentFile(vars: (key: string) => Record<string, string>, wind
     content: withKey(GROK_EXAMPLE_KEY),
     withKey
   }
+}
+
+function generateGrokClaudeFiles(baseUrl: string): FileConfig[] {
+  const environment = (key: string) => ({
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_AUTH_TOKEN: key,
+    ANTHROPIC_MODEL: GROK_DEFAULT_MODEL,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: GROK_DEFAULT_MODEL,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: GROK_DEFAULT_MODEL,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: GROK_DEFAULT_MODEL,
+    ANTHROPIC_DEFAULT_FABLE_MODEL: GROK_DEFAULT_MODEL,
+    CLAUDE_CODE_SUBAGENT_MODEL: GROK_DEFAULT_MODEL,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    CLAUDE_CODE_ATTRIBUTION_HEADER: '0'
+  })
+  const shellContent = (key: string) => activeTab.value === 'cmd'
+    ? Object.entries(environment(key)).map(([name, value]) => `set "${name}=${value}"`).join('\n')
+    : grokEnvCommands(environment(key), activeTab.value === 'powershell')
+  const settingsContent = (key: string) => JSON.stringify({
+    $schema: 'https://json.schemastore.org/claude-code-settings.json',
+    env: environment(key)
+  }, null, 2)
+  return [
+    {
+      path: activeTab.value === 'cmd' ? 'Command Prompt' : activeTab.value === 'powershell' ? 'PowerShell' : 'Terminal',
+      content: shellContent(GROK_EXAMPLE_KEY),
+      withKey: shellContent
+    },
+    {
+      path: activeTab.value === 'unix' ? '~/.claude/settings.json' : '%USERPROFILE%\\.claude\\settings.json',
+      content: settingsContent(GROK_EXAMPLE_KEY),
+      withKey: settingsContent,
+      hint: t('keys.useKeyModal.grok.claudeHint')
+    }
+  ]
 }
 
 function generateGrokFiles(baseUrl: string): FileConfig[] {
@@ -848,7 +966,7 @@ function generateGrokCodexFiles(baseUrl: string): FileConfig[] {
     grokEnvironmentFile(key => ({ SUB2API_API_KEY: key }), windows),
     {
       path: windows ? '%USERPROFILE%\\.codex\\config.toml' : '~/.codex/config.toml',
-      content: grokCodexToml(baseUrl),
+      content: grokCodexToml(baseUrl, true),
       hint: t('keys.useKeyModal.grok.codexConfigTomlHint')
     }
   ]
@@ -1419,6 +1537,14 @@ function clearCopyFeedback() {
 
 watch([activeClientTab, activeTab, () => props.show, () => props.apiKey], clearCopyFeedback)
 onBeforeUnmount(clearCopyFeedback)
+
+function downloadContent(file: FileConfig) {
+  const filename = file.path === 'Terminal' ? 'setup.sh'
+    : file.path === 'Command Prompt' ? 'setup.cmd'
+      : file.path === 'PowerShell' ? 'setup.ps1'
+        : file.path.split(/[\\/]/).pop()!.replace(/ \(.*\)$/, '')
+  saveAs(new Blob([file.withKey?.(props.apiKey) ?? file.content], { type: 'text/plain;charset=utf-8' }), filename)
+}
 
 const copyContent = async (file: FileConfig, id: string) => {
   clearCopyFeedback()

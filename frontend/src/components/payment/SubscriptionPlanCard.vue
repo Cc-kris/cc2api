@@ -59,6 +59,15 @@
           <span class="text-gray-400 dark:text-dark-500">{{ t('payment.planCard.quota') }}</span>
           <span class="font-medium text-gray-700 dark:text-gray-300">{{ t('payment.planCard.unlimited') }}</span>
         </div>
+        <div v-if="peakWindow" class="col-span-2 flex items-center justify-between">
+          <span class="text-gray-400 dark:text-dark-500">{{ t('payment.planCard.peakRate') }}</span>
+          <span
+            :class="['font-medium', peakActive ? 'text-rose-600 dark:text-rose-400' : 'text-gray-700 dark:text-gray-300']"
+            :title="t('groups.peakRateTimezone')"
+          >
+            {{ peakLabel }}
+          </span>
+        </div>
         <div v-if="modelScopeLabels.length > 0" class="col-span-2 flex items-center justify-between">
           <span class="text-gray-400 dark:text-dark-500">{{ t('payment.planCard.models') }}</span>
           <div class="flex flex-wrap justify-end gap-1">
@@ -100,6 +109,11 @@ import { useI18n } from 'vue-i18n'
 import type { SubscriptionPlan } from '@/types/payment'
 import type { UserSubscription } from '@/types'
 import {
+  formatPeakMultiplier,
+  isWithinPeakWindow,
+  peakRateWindow,
+} from '@/utils/peak-rate'
+import {
   platformAccentBarClass,
   platformBadgeLightClass,
   platformBorderClass,
@@ -138,6 +152,19 @@ const discountText = computed(() => {
 const rateDisplay = computed(() => {
   const rate = props.plan.rate_multiplier ?? 1
   return `×${Number(rate.toPrecision(10))}`
+})
+
+// 高峰窗口只做展示：计费以服务端时钟与 PeakMultiplierAt 为准（V09-AC17）。
+const peakWindow = computed(() => peakRateWindow(props.plan))
+const peakActive = computed(() => isWithinPeakWindow(peakWindow.value))
+const peakLabel = computed(() => {
+  const w = peakWindow.value
+  if (!w) return ''
+  return t(peakActive.value ? 'groups.peakRateActive' : 'groups.peakRate', {
+    multiplier: formatPeakMultiplier(w.multiplier),
+    start: w.start,
+    end: w.end,
+  })
 })
 
 const MODEL_SCOPE_LABELS: Record<string, string> = {

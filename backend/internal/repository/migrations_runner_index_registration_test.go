@@ -1,11 +1,13 @@
 package repository
 
 import (
+	"context"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 
+	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/stretchr/testify/require"
 )
@@ -60,6 +62,38 @@ func TestUsageLogAuditIndexMigrationsCoverAllConcurrentIndexes(t *testing.T) {
 	// 确认扫描范围确实覆盖了旧迁移与新迁移，避免目录变化后测试空转通过。
 	require.Contains(t, scanned, "062_add_scheduler_and_usage_composite_indexes_notx.sql")
 	require.Contains(t, scanned, "284_account_spark_shadow_indexes_notx.sql")
+}
+
+func TestV09T02Invalid328aIndexIsDroppedBeforeRetry(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (")).
+		WithArgs("accounts_proxy_fallback_origin_id_idx").
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectExec(regexp.QuoteMeta("DROP INDEX CONCURRENTLY IF EXISTS accounts_proxy_fallback_origin_id_idx")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	err = prepareNonTransactionalMigration(context.Background(), db, "328a_account_proxy_fallback_origin_idx_notx.sql")
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestV09T40InvalidAPIKeyCostIndexIsDroppedBeforeRetry(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (")).
+		WithArgs("idx_usage_logs_api_key_created_cost").
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectExec(regexp.QuoteMeta("DROP INDEX CONCURRENTLY IF EXISTS idx_usage_logs_api_key_created_cost")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	err = prepareNonTransactionalMigration(context.Background(), db, "331_usage_logs_api_key_created_cost_notx.sql")
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 // TestConcurrentIndexCreatePatternMatchesVariants 固化匹配器覆盖面：不能只认

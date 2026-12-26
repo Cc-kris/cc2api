@@ -37,13 +37,62 @@ export interface HeaderOverrideRow {
 
 /** 请求头覆写资格（与后端 IsHeaderOverrideEligible 保持一致） */
 export function isHeaderOverrideCapable(platform: string, type: string): boolean {
-  if (platform === 'anthropic' || platform === 'openai') {
+  if (
+    platform === 'anthropic' ||
+    platform === 'openai' ||
+    platform === 'kimi' ||
+    platform === 'zhipu' ||
+    platform === 'deepseek'
+  ) {
     return type === 'apikey'
   }
   if (platform === 'grok') {
     return type === 'apikey' || type === 'oauth'
   }
   return false
+}
+
+export const ANTHROPIC_HEADER_OVERRIDE_TEMPLATE = [
+  'user-agent',
+  'x-app',
+  'anthropic-beta',
+  'anthropic-version',
+  'anthropic-dangerous-direct-browser-access',
+  'x-stainless-lang',
+  'x-stainless-package-version',
+  'x-stainless-os',
+  'x-stainless-arch',
+  'x-stainless-runtime',
+  'x-stainless-runtime-version',
+  'x-stainless-retry-count',
+  'x-stainless-timeout'
+] as const
+
+export const OPENAI_HEADER_OVERRIDE_TEMPLATE = [
+  'user-agent',
+  'originator',
+  'openai-beta',
+  'version',
+  'accept',
+  'accept-language'
+] as const
+
+export function getHeaderOverrideTemplate(platform: string): HeaderOverrideRow[] {
+  let names: readonly string[]
+  switch (platform) {
+    case 'openai':
+      names = OPENAI_HEADER_OVERRIDE_TEMPLATE
+      break
+    case 'anthropic':
+    case 'kimi':
+    case 'zhipu':
+    case 'deepseek':
+      names = ANTHROPIC_HEADER_OVERRIDE_TEMPLATE
+      break
+    default:
+      return []
+  }
+  return names.map(name => ({ name, value: '' }))
 }
 
 /** 禁止覆写的请求头（与后端 headerOverrideBlockedNames 保持一致） */
@@ -261,6 +310,61 @@ export const GROK_BASE_URL_PRESETS: GrokBaseUrlPreset[] = [
   { label: 'eu-west-1', url: 'https://eu-west-1.api.x.ai/v1' }
 ]
 
+export interface KimiBaseUrlPreset {
+  labelKey: 'china' | 'global'
+  url: string
+}
+
+/**
+ * Moonshot 官方按量 API 快捷端点（仅用于普通 API Key 模式，与 Kimi Coding 专用地址分离）。
+ */
+export const KIMI_PAYG_BASE_URL_PRESETS: KimiBaseUrlPreset[] = [
+  { labelKey: 'china', url: 'https://api.moonshot.cn' },
+  { labelKey: 'global', url: 'https://api.moonshot.ai' }
+]
+
+const KIMI_PAYG_OFFICIAL_HOSTS = new Set(['api.moonshot.cn', 'api.moonshot.ai'])
+const KIMI_CODING_OFFICIAL_HOSTS = new Set(['api.kimi.com', 'api.kimi.ai'])
+
+function parseHttpBaseURL(value: string): URL | null {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (
+      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 判断地址是否属于 Moonshot 官方按量 API 域名（api.moonshot.cn / api.moonshot.ai，含尾斜杠或路径变体）。
+ */
+export function isKimiPaygOfficialBaseURL(value: string): boolean {
+  const parsed = parseHttpBaseURL(value)
+  if (!parsed) return false
+  return KIMI_PAYG_OFFICIAL_HOSTS.has(parsed.hostname.toLowerCase())
+}
+
+/**
+ * 判断地址是否属于 Kimi Coding 官方端点（api.kimi.com / api.kimi.ai 下的 /coding 及其子路径变体）。
+ */
+export function isKimiCodingOfficialBaseURL(value: string): boolean {
+  const parsed = parseHttpBaseURL(value)
+  if (!parsed) return false
+  if (!KIMI_CODING_OFFICIAL_HOSTS.has(parsed.hostname.toLowerCase())) return false
+  const path = parsed.pathname.toLowerCase().replace(/\/+$/, '')
+  return path === '/coding' || path.startsWith('/coding/')
+}
+
 /**
  * 将请求头覆写写入 credentials。
  * create 模式：关闭时不写入任何字段；edit 模式：关闭时删除字段（全量替换语义）。
@@ -282,6 +386,45 @@ export function applyHeaderOverride(
 
 // ===== OpenAI plan_type (ChatGPT 订阅档位) 手动覆盖 =====
 
+export const OPENAI_PLAN_TYPE_VALUES = [
+  'free',
+  'go',
+  'plus',
+  'pro',
+  'team',
+  'business',
+  'enterprise',
+  'edu',
+  'abnormal'
+] as const
+
+export type OpenAIPlanType = (typeof OPENAI_PLAN_TYPE_VALUES)[number]
+
+const OPENAI_PAT_AUTH_MODES = new Set(['personalaccesstoken', 'personal_access_token'])
+const OPENAI_AGENT_IDENTITY_AUTH_MODE = 'agentidentity'
+
+/**
+ * 判断账号是否为普通用户 OpenAI OAuth 账号（排除 API Key、PAT、Agent Identity）。
+ * 与后端 service.Account.IsOpenAIUserOAuth() 保持 1:1 一致。
+ */
+export function isOpenAIUserOAuthAccount(
+  account: { platform?: string; type?: string; credentials?: Record<string, unknown> | null } | null | undefined
+): boolean {
+  if (!account || account.platform !== 'openai' || account.type !== 'oauth') {
+    return false
+  }
+  const creds = account.credentials
+  const authMode = typeof creds?.auth_mode === 'string' ? creds.auth_mode.trim().toLowerCase() : ''
+  const legacyAuthMode = typeof creds?.openai_auth_mode === 'string' ? creds.openai_auth_mode.trim().toLowerCase() : ''
+  if (OPENAI_PAT_AUTH_MODES.has(authMode) || OPENAI_PAT_AUTH_MODES.has(legacyAuthMode)) {
+    return false
+  }
+  if (authMode === OPENAI_AGENT_IDENTITY_AUTH_MODE) {
+    return false
+  }
+  return true
+}
+
 export interface PlanTypeOption {
   value: string
   label: string
@@ -293,7 +436,7 @@ export interface PlanTypeOption {
  * plan_type 值的友好显示标签，镜像 PlatformTypeBadge 的映射
  * （canonical 值 chatgptpro 显示为 Pro，team 显示为 Team）。未知值原样返回。
  */
-export function planTypeDisplayLabel(value: string): string {
+export function planTypeDisplayLabel(value: string, abnormalLabel = 'Abnormal'): string {
   switch (value.trim().toLowerCase()) {
     case 'plus':
       return 'Plus'
@@ -302,8 +445,18 @@ export function planTypeDisplayLabel(value: string): string {
       return 'Pro'
     case 'free':
       return 'Free'
+    case 'go':
+      return 'Go'
     case 'team':
       return 'Team'
+    case 'business':
+      return 'Business'
+    case 'enterprise':
+      return 'Enterprise'
+    case 'edu':
+      return 'Edu'
+    case 'abnormal':
+      return abnormalLabel
     default:
       return value
   }
@@ -315,34 +468,36 @@ export function planTypeDisplayLabel(value: string): string {
  */
 export function readPlanType(credentials: Record<string, unknown> | undefined | null): string {
   const v = credentials?.plan_type
-  return typeof v === 'string' ? v : ''
+  return typeof v === 'string' ? v.trim().toLowerCase() : ''
 }
 
 /**
- * 构建 plan_type 下拉选项：清空 + Plus/Pro/Free 预设。
+ * 构建 plan_type 下拉选项：清空 + 后端支持的全部 OpenAI 档位预设。
  * 若当前值是某预设的别名（如 chatgptpro↔Pro），用当前的 canonical 值占据该
- * 标签位（保留 canonical，显示友好标签，避免重复项）；若是完全预设外的值
- * （如 team 或异常值），追加为一项，避免编辑时下拉丢失原值。
+ * 标签位（保留 canonical，显示友好标签，避免重复项）；若是预设外的值，
+ * 追加为一项，避免编辑时下拉丢失原值。
  */
-export function buildPlanTypeOptions(current: string, clearLabel: string): PlanTypeOption[] {
+export function buildPlanTypeOptions(
+  current: string,
+  clearLabel: string,
+  abnormalLabel = 'Abnormal'
+): PlanTypeOption[] {
   const cur = (current || '').trim()
-  const curLabel = cur ? planTypeDisplayLabel(cur) : ''
-  const presets: PlanTypeOption[] = [
-    { value: 'plus', label: 'Plus' },
-    { value: 'pro', label: 'Pro' },
-    { value: 'free', label: 'Free' }
-  ]
+  const curLabel = cur ? planTypeDisplayLabel(cur, abnormalLabel) : ''
+  const presets: PlanTypeOption[] = OPENAI_PLAN_TYPE_VALUES.map((value) => ({
+    value,
+    label: planTypeDisplayLabel(value, abnormalLabel)
+  }))
   const opts: PlanTypeOption[] = [{ value: '', label: clearLabel }]
   for (const p of presets) {
     if (cur && p.value !== cur.toLowerCase() && p.label === curLabel) {
-      // 当前值是该预设的别名：用 canonical 当前值占位，标签仍显示友好名
       opts.push({ value: cur, label: p.label })
     } else {
       opts.push(p)
     }
   }
   if (cur && !opts.some(o => o.value.toLowerCase() === cur.toLowerCase())) {
-    opts.push({ value: cur, label: planTypeDisplayLabel(cur) })
+    opts.push({ value: cur, label: planTypeDisplayLabel(cur, abnormalLabel) })
   }
   return opts
 }

@@ -1,0 +1,2 @@
+ALTER TABLE channel_monitors
+    ADD COLUMN IF NOT EXISTS jitter_seconds INTEGER NOT NULL DEFAULT 0;

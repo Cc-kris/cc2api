@@ -11,7 +11,7 @@ func (s *OpenAIGatewayService) SelectAlphaSearchAccount(ctx context.Context, gro
 		return nil, ErrNoAvailableAccounts
 	}
 	ctx = context.WithValue(ctx, alphaSearchGroupContextKey{}, *groupID)
-	selection, _, err := s.selectAccountWithScheduler(ctx, groupID, "", "", model, excluded, OpenAIUpstreamTransportHTTPSSE, "", false)
+	selection, _, err := s.selectAccountWithScheduler(ctx, OpenAIAccountScheduleRequest{GroupID: groupID, RequestedModel: model, ExcludedIDs: excluded, RequiredTransport: OpenAIUpstreamTransportHTTPSSE, RequiredCapability: OpenAIEndpointCapabilityAlphaSearch})
 	if err != nil || selection == nil || s.alphaSearchSelectionAllows(ctx, selection.Account) {
 		return selection, err
 	}

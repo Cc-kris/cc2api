@@ -52,6 +52,16 @@ func (r *v06w34SettingRepo) GetValue(_ context.Context, key string) (string, err
 	return "", service.ErrSettingNotFound
 }
 
+func (r *v06w34SettingRepo) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
+	values := make(map[string]string)
+	for _, key := range keys {
+		if value, err := r.GetValue(ctx, key); err == nil {
+			values[key] = value
+		}
+	}
+	return values, nil
+}
+
 // v06w34AccountRepo records temp-unschedulable writes so a trip would be visible.
 type v06w34AccountRepo struct {
 	*openAIWSSilentRetryAccountRepoStub

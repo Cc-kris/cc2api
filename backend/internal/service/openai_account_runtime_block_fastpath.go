@@ -63,6 +63,9 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
+	if ctx != nil && ctx.Err() != nil {
+		stateCtx = context.WithValue(stateCtx, ollamaCloudUsageSuppressActivityKey{}, true)
+	}
 
 	// Self-built images requests always carry a matching image_generation tool, so a
 	// "tool choice not found in 'tools'" 400 means upstream revoked this account's

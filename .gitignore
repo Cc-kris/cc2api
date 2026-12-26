@@ -121,6 +121,16 @@ tests
 CLAUDE.md
 .claude
 scripts
+!/backend/scripts/
+/backend/scripts/*
+!/backend/scripts/v09-verify.sh
+!/backend/scripts/v09_verify.py
+!/backend/scripts/v09-migrate.go
+!/backend/scripts/test_v09_verify.py
+!/frontend/scripts/
+/frontend/scripts/*
+!/frontend/scripts/check-i18n.mjs
+!/frontend/scripts/i18n-baseline.json
 .code-review-state
 #openspec/
 code-reviews/
@@ -129,6 +139,8 @@ backend/cmd/server/server
 deploy/docker-compose.override.yml
 .gocache/
 vite.config.js
+/frontend/vite.manual-chunks.js
+/frontend/vite.manual-chunks.d.ts
 docs/*
 !docs/PAYMENT.md
 !docs/PAYMENT_CN.md

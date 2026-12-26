@@ -115,12 +115,25 @@ type EndpointStat struct {
 	ActualCost  float64 `json:"actual_cost"` // 实际扣除
 }
 
-// GroupUsageSummary represents today's and cumulative cost for a single group.
+// GroupUsageSummary represents period and cumulative actual cost for one group.
 type GroupUsageSummary struct {
-	GroupID          int64   `json:"group_id"`
-	TodayCost        float64 `json:"today_cost"`
-	TotalCost        float64 `json:"total_cost"`
-	GroupUsageSource string  `json:"group_usage_source,omitempty"`
+	GroupID          int64    `json:"group_id"`
+	TodayCost        float64  `json:"today_cost"`
+	TotalCost        float64  `json:"total_cost"`
+	YesterdayCost    *float64 `json:"yesterday_cost"`
+	ThisWeekCost     *float64 `json:"this_week_cost"`
+	ThisMonthCost    *float64 `json:"this_month_cost"`
+	GroupUsageSource string   `json:"group_usage_source,omitempty"`
+}
+
+// GroupUsageSummaryWindow contains one request snapshot and its local calendar
+// boundaries. All periods use half-open [start, end) intervals.
+type GroupUsageSummaryWindow struct {
+	SnapshotNow    time.Time
+	YesterdayStart time.Time
+	TodayStart     time.Time
+	WeekStart      time.Time
+	MonthStart     time.Time
 }
 
 // GroupStat represents usage statistics for a single group

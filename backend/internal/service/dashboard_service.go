@@ -190,28 +190,37 @@ func (s *DashboardService) GetGroupStatsWithFilters(ctx context.Context, startTi
 	return stats, nil
 }
 
-// GetGroupUsageSummary returns today's and cumulative cost for all groups.
-func (s *DashboardService) GetGroupUsageSummary(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error) {
+// GetGroupUsageSummary returns complete period and cumulative costs for all groups.
+func (s *DashboardService) GetGroupUsageSummary(ctx context.Context, window usagestats.GroupUsageSummaryWindow) ([]usagestats.GroupUsageSummary, error) {
 	source := "realtime"
 	if s.groupUsageProvider != nil && (s.settingService == nil || s.settingService.IsGroupUsageRollupEnabled(ctx)) {
-		results, err := s.groupUsageProvider.GetGroupUsageSummary(ctx, todayStart)
-		if err == nil && results != nil {
-			return results, nil
-		}
-		// Keep the controlled realtime fallback, but expose that the rollup
-		// provider failed instead of presenting degraded data as healthy.
+		rollup, err := s.groupUsageProvider.GetGroupUsageSummary(ctx, window.TodayStart)
 		if err != nil {
 			source = "degraded"
+		} else if rollup != nil {
+			complete := true
+			for i := range rollup {
+				if rollup[i].YesterdayCost == nil || rollup[i].ThisWeekCost == nil || rollup[i].ThisMonthCost == nil {
+					complete = false
+				}
+				if rollup[i].GroupUsageSource == "realtime_bootstrapping" {
+					source = "realtime_bootstrapping"
+				}
+			}
+			if complete {
+				return rollup, nil
+			}
 		}
 	}
-	results, err := s.usageRepo.GetAllGroupUsageSummary(ctx, todayStart)
+
+	// The current daily rollup API cannot prove a non-overlapping coverage
+	// boundary for all four requested windows, so use one complete raw query.
+	results, err := s.usageRepo.GetAllGroupUsageSummary(ctx, window)
 	if err != nil {
 		return nil, fmt.Errorf("get group usage summary: %w", err)
 	}
 	for i := range results {
-		if results[i].GroupUsageSource == "" {
-			results[i].GroupUsageSource = source
-		}
+		results[i].GroupUsageSource = source
 	}
 	return results, nil
 }

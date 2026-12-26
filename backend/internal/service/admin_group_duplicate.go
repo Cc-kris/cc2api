@@ -75,6 +75,25 @@ func cloneGroupModelRouting(value map[string][]int64) map[string][]int64 {
 	return cloned
 }
 
+func cloneGroupI18n(value GroupI18n) GroupI18n {
+	if value == nil {
+		return nil
+	}
+	cloned := make(GroupI18n, len(value))
+	for locale, fields := range value {
+		if fields == nil {
+			cloned[locale] = nil
+			continue
+		}
+		copied := make(map[string]string, len(fields))
+		for key, text := range fields {
+			copied[key] = text
+		}
+		cloned[locale] = copied
+	}
+	return cloned
+}
+
 func cloneGroupMessagesDispatchModelConfig(value OpenAIMessagesDispatchModelConfig) OpenAIMessagesDispatchModelConfig {
 	cloned := value
 	if value.ExactModelMappings != nil {
@@ -93,6 +112,12 @@ func cloneGroupModelPricing(value map[string]GroupModelPricing) map[string]Group
 	cloned := make(map[string]GroupModelPricing, len(value))
 	for model, rule := range value {
 		copied := rule
+		if rule.ReasoningEffortMultipliers != nil {
+			copied.ReasoningEffortMultipliers = make(map[string]string, len(rule.ReasoningEffortMultipliers))
+			for effort, multiplier := range rule.ReasoningEffortMultipliers {
+				copied.ReasoningEffortMultipliers[effort] = multiplier
+			}
+		}
 		if rule.Intervals != nil {
 			copied.Intervals = make([]GroupPricingInterval, len(rule.Intervals))
 			for i, interval := range rule.Intervals {
@@ -112,6 +137,7 @@ func cloneGroupForDuplicate(source *Group) *Group {
 	cloned := &Group{
 		Name:                            duplicateGroupName(source.Name, 1),
 		Description:                     source.Description,
+		I18n:                            cloneGroupI18n(source.I18n),
 		Platform:                        source.Platform,
 		RateMultiplier:                  source.RateMultiplier,
 		IsExclusive:                     source.IsExclusive,
@@ -123,6 +149,13 @@ func cloneGroupForDuplicate(source *Group) *Group {
 		DefaultValidityDays:             source.DefaultValidityDays,
 		AllowImageGeneration:            source.AllowImageGeneration,
 		ImageCountBilling:               source.ImageCountBilling,
+		PeakRateEnabled:                 source.PeakRateEnabled,
+		PeakStart:                       source.PeakStart,
+		PeakEnd:                         source.PeakEnd,
+		PeakRateMultiplier:              source.PeakRateMultiplier,
+		ProfitControlEnabled:            source.ProfitControlEnabled,
+		ProfitMinMargin:                 source.ProfitMinMargin,
+		ProfitSafetyBuffer:              source.ProfitSafetyBuffer,
 		ImageRateIndependent:            source.ImageRateIndependent,
 		ImageRateMultiplier:             source.ImageRateMultiplier,
 		ImagePrice1K:                    cloneGroupValuePointer(source.ImagePrice1K),
@@ -153,6 +186,7 @@ func cloneGroupForDuplicate(source *Group) *Group {
 			Enabled: source.ModelsListConfig.Enabled,
 			Models:  cloneGroupStringSlice(source.ModelsListConfig.Models),
 		},
+		ModelAllowlist: cloneGroupModelAllowlist(source.ModelAllowlist),
 		// 固定账号 manifest 配置指向源分组的账号 ID，复制后成员关系可能变化，重置为关闭且列表为空。
 		CodexModelsManifestConfig:   GroupCodexModelsManifestConfig{},
 		RPMLimit:                    source.RPMLimit,

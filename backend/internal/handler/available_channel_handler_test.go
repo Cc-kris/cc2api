@@ -131,6 +131,70 @@ func TestUserAvailableChannel_FieldWhitelist(t *testing.T) {
 	}
 }
 
+func TestBuildPlatformSections_CompositeOnly(t *testing.T) {
+	group := userAvailableGroup{ID: 7, Platform: service.PlatformComposite, RateMultiplier: 1.5}
+	openAIPrice, anthropicPrice := 2.5e-6, 3e-6
+	ch := service.AvailableChannel{SupportedModels: []service.SupportedModel{
+		{Name: "shared", Platform: "openai", Pricing: &service.ChannelModelPricing{InputPrice: &openAIPrice}},
+		{Name: "shared", Platform: "anthropic", Pricing: &service.ChannelModelPricing{InputPrice: &anthropicPrice}},
+		{Name: "other", Platform: "openai"},
+	}}
+	sections := buildPlatformSections(ch, []userAvailableGroup{group})
+	require.Len(t, sections, 2)
+	for i, platform := range []string{"anthropic", "openai"} {
+		require.Equal(t, platform, sections[i].Platform)
+		require.Equal(t, []userAvailableGroup{group}, sections[i].Groups)
+		for _, m := range sections[i].SupportedModels {
+			require.Equal(t, platform, m.Platform)
+		}
+	}
+	require.Len(t, sections[0].SupportedModels, 1)
+	require.Len(t, sections[1].SupportedModels, 2)
+	for i, price := range []*float64{&anthropicPrice, &openAIPrice} {
+		model := sections[i].SupportedModels[0]
+		require.Equal(t, "shared", model.Name)
+		require.NotNil(t, model.Pricing)
+		require.Equal(t, price, model.Pricing.InputPrice)
+	}
+	require.Equal(t, "other", sections[1].SupportedModels[1].Name)
+}
+
+func TestBuildPlatformSections_MixedGroupsRespectVisibility(t *testing.T) {
+	ch := service.AvailableChannel{
+		Groups: []service.AvailableGroupRef{{ID: 1, Platform: "openai"}, {ID: 2, Platform: service.PlatformComposite}},
+		SupportedModels: []service.SupportedModel{
+			{Name: "a", Platform: "anthropic"}, {Name: "b", Platform: "openai"},
+		},
+	}
+	both := filterUserVisibleGroups(ch.Groups, map[int64]struct{}{1: {}, 2: {}})
+	sections := buildPlatformSections(ch, both)
+	require.Len(t, sections, 2)
+	require.Equal(t, "anthropic", sections[0].Platform)
+	require.Equal(t, both[1:], sections[0].Groups)
+	require.Equal(t, both, sections[1].Groups)
+
+	ordinary := filterUserVisibleGroups(ch.Groups, map[int64]struct{}{1: {}})
+	sections = buildPlatformSections(ch, ordinary)
+	require.Len(t, sections, 1)
+	require.Equal(t, "openai", sections[0].Platform)
+	require.Equal(t, ordinary, sections[0].Groups)
+	require.Equal(t, []userSupportedModel{{Name: "b", Platform: "openai"}}, sections[0].SupportedModels)
+}
+
+func TestBuildPlatformSections_CompositeEmptyState(t *testing.T) {
+	groups := []userAvailableGroup{{ID: 1, Platform: service.PlatformComposite}}
+	for _, ch := range []service.AvailableChannel{
+		{},
+		{SupportedModels: []service.SupportedModel{{Name: "no-platform"}}},
+	} {
+		sections := buildPlatformSections(ch, groups)
+		require.Len(t, sections, 1)
+		require.Equal(t, service.PlatformComposite, sections[0].Platform)
+		require.Equal(t, groups, sections[0].Groups)
+		require.Equal(t, []userSupportedModel{}, sections[0].SupportedModels)
+	}
+}
+
 func TestBuildPlatformSections_GroupsByPlatform(t *testing.T) {
 	// 一个渠道横跨 anthropic / openai / 空平台：应该生成 2 个 section，
 	// 按 platform 字母序排序，各自 groups 和 supported_models 只含同平台条目。

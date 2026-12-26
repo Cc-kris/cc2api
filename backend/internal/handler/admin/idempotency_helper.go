@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -17,6 +18,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+// retryableBatchFailure preserves the per-item response contract without
+// persisting a failed batch as an idempotent success.
+type retryableBatchFailure struct{ data any }
+
+func (*retryableBatchFailure) Error() string { return "batch write failed" }
 
 type idempotencyStoreUnavailableMode int
 
@@ -132,6 +139,15 @@ func executeAdminIdempotentJSONWithProjection(
 		present = func(data any) any { return data }
 	}
 	result, err := executeAdminIdempotent(c, scope, payload, ttl, execute)
+	if failed, ok := err.(*retryableBatchFailure); ok {
+		// Batch clients read per-item results on HTTP 200. Signal failure in
+		// the envelope instead of returning code=0 and message=success.
+		c.JSON(http.StatusOK, response.Response{
+			Code: http.StatusUnprocessableEntity, Reason: "BATCH_WRITE_FAILED",
+			Message: failed.Error(), Data: present(failed.data),
+		})
+		return
+	}
 	if err != nil {
 		if infraerrors.Code(err) == infraerrors.Code(service.ErrIdempotencyStoreUnavail) {
 			strategy := "fail_close"

@@ -62,7 +62,7 @@ func anyErrorSameAccountRetryLimitEnabled(cfg *config.Config, failoverErr *servi
 func sameAccountRetryLimit(ctx context.Context, cfg *config.Config, account *service.Account, failoverErr *service.UpstreamFailoverError) int {
 	// Once output is committed, continue on a different account rather than
 	// spending the pre-output retry budget on the same broken stream.
-	if failoverErr != nil && (failoverErr.IsCredentialFailure() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted) {
+	if failoverErr != nil && (failoverErr.IsCredentialFailure() || failoverErr.SafeToFailoverAfterWrite || failoverErr.SameAccountRetryBudgetExhausted || failoverErr.Reason == service.AnthropicMessagesForeignOAuthReason) {
 		return 0
 	}
 	if isPoolHTTPStatusFailure(account, failoverErr) {
@@ -101,9 +101,9 @@ func isDeterministicAccountError(failoverErr *service.UpstreamFailoverError) boo
 	if failoverErr == nil {
 		return false
 	}
-	// 余额不足即使被上游包装成 5xx 也是确定性错误：重试同一账号只会继续失败，
-	// 应直接切换账号。
-	if failoverErr.Reason == service.OpenAIImagesInsufficientBalanceReason {
+	// 本地协议错配、或被上游包装成 5xx 的余额不足都是确定性错误：
+	// 重试同一账号只会继续失败，应直接切换账号。
+	if failoverErr.Reason == service.OpenAIImagesInsufficientBalanceReason || failoverErr.Reason == service.AnthropicMessagesForeignOAuthReason {
 		return true
 	}
 	switch failoverErr.StatusCode {

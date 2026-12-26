@@ -36,6 +36,7 @@
               @change="loadGroups"
             />
             <Select
+              v-if="showAdvancedGroups"
               v-model="filters.is_exclusive"
               :options="exclusiveOptions"
               :placeholder="t('admin.groups.allGroups')"
@@ -60,7 +61,43 @@
                 :class="loading ? 'animate-spin' : ''"
               />
             </button>
+            <div
+              v-if="showAdvancedGroups"
+              class="group-column-settings relative"
+              @keydown.esc="closeColumnSettings(true)"
+            >
+              <button
+                ref="columnSettingsButton"
+                type="button"
+                class="btn btn-secondary"
+                :aria-expanded="showColumnSettings"
+                :title="t('admin.users.columnSettings')"
+                @click="showColumnSettings = !showColumnSettings"
+              >
+                <svg aria-hidden="true" class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.5">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M9 4.5v15m6-15v15m-10.875 0h15.75c.621 0 1.125-.504 1.125-1.125V5.625c0-.621-.504-1.125-1.125-1.125H4.125C3.504 4.5 3 5.004 3 5.625v12.75c0 .621.504 1.125 1.125 1.125z" />
+                </svg>
+                {{ t("admin.users.columnSettings") }}
+              </button>
+              <div
+                v-if="showColumnSettings"
+                class="absolute right-0 top-full z-50 mt-1 max-h-80 w-48 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-dark-600 dark:bg-dark-800"
+              >
+                <button
+                  v-for="column in toggleableColumns"
+                  :key="column.key"
+                  type="button"
+                  :aria-pressed="!hiddenColumns.has(column.key)"
+                  class="flex w-full items-center justify-between px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
+                  @click="toggleColumn(column.key)"
+                >
+                  {{ column.label }}
+                  <Icon v-if="!hiddenColumns.has(column.key)" name="check" size="sm" class="text-primary-500" />
+                </button>
+              </div>
+            </div>
             <button
+              v-if="showAdvancedGroups"
               @click="openSortModal"
               class="btn btn-secondary"
               :title="t('admin.groups.sortOrder')"
@@ -91,9 +128,10 @@
           @sort="handleSort"
         >
           <template #cell-name="{ value }">
-            <span class="font-medium text-gray-900 dark:text-white">{{
-              value
-            }}</span>
+            <span
+              class="line-clamp-3 max-w-64 whitespace-pre-wrap font-medium text-gray-900 [overflow-wrap:anywhere] dark:text-white"
+              :title="value"
+            >{{ value }}</span>
           </template>
 
           <template #cell-platform="{ value }">
@@ -114,9 +152,11 @@
                             ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400'
                             : groupPlatformKey(value) === 'deepseek'
                               ? 'bg-teal-100 text-teal-700 dark:bg-teal-900/30 dark:text-teal-400'
-                              : groupPlatformKey(value) === 'gemini'
-                                ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'
-                                : platformBadgeLightClass(groupPlatformKey(value)),
+                              : groupPlatformKey(value) === 'composite'
+                                ? platformBadgeLightClass('composite')
+                                : groupPlatformKey(value) === 'gemini'
+                                  ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'
+                                  : platformBadgeLightClass(groupPlatformKey(value)),
               ]"
             >
               <PlatformIcon :platform="groupPlatformValue(value)" size="xs" />
@@ -141,46 +181,27 @@
                     : t("admin.groups.subscription.standard")
                 }}
               </span>
-              <!-- Subscription Limits - compact single line -->
+              <!-- Subscription usage / configured limits -->
               <div
                 v-if="row.subscription_type === 'subscription'"
                 class="text-xs text-gray-500 dark:text-gray-400"
               >
                 <template
                   v-if="
-                    row.daily_limit_usd ||
-                    row.weekly_limit_usd ||
-                    row.monthly_limit_usd
+                    hasGroupLimit(row.daily_limit_usd) ||
+                    hasGroupLimit(row.weekly_limit_usd) ||
+                    hasGroupLimit(row.monthly_limit_usd)
                   "
                 >
-                  <span v-if="row.daily_limit_usd"
-                    >${{ row.daily_limit_usd }}/{{
-                      t("admin.groups.limitDay")
-                    }}</span
-                  >
-                  <span
-                    v-if="
-                      row.daily_limit_usd &&
-                      (row.weekly_limit_usd || row.monthly_limit_usd)
-                    "
-                    class="mx-1 text-gray-300 dark:text-gray-600"
-                    >·</span
-                  >
-                  <span v-if="row.weekly_limit_usd"
-                    >${{ row.weekly_limit_usd }}/{{
-                      t("admin.groups.limitWeek")
-                    }}</span
-                  >
-                  <span
-                    v-if="row.weekly_limit_usd && row.monthly_limit_usd"
-                    class="mx-1 text-gray-300 dark:text-gray-600"
-                    >·</span
-                  >
-                  <span v-if="row.monthly_limit_usd"
-                    >${{ row.monthly_limit_usd }}/{{
-                      t("admin.groups.limitMonth")
-                    }}</span
-                  >
+                  <div v-if="hasGroupLimit(row.daily_limit_usd)">
+                    {{ formatUsageCost(usageMap.get(row.id)?.today_cost) }} / ${{ row.daily_limit_usd }}/{{ t("admin.groups.limitDay") }}<span v-if="row.daily_limit_usd === 0" class="ml-1 font-medium text-red-600 dark:text-red-400">({{ t("common.disabled") }})</span>
+                  </div>
+                  <div v-if="hasGroupLimit(row.weekly_limit_usd)">
+                    {{ formatUsageCost(usageMap.get(row.id)?.this_week_cost) }} / ${{ row.weekly_limit_usd }}/{{ t("admin.groups.limitWeek") }}<span v-if="row.weekly_limit_usd === 0" class="ml-1 font-medium text-red-600 dark:text-red-400">({{ t("common.disabled") }})</span>
+                  </div>
+                  <div v-if="hasGroupLimit(row.monthly_limit_usd)">
+                    {{ formatUsageCost(usageMap.get(row.id)?.this_month_cost) }} / ${{ row.monthly_limit_usd }}/{{ t("admin.groups.limitMonth") }}<span v-if="row.monthly_limit_usd === 0" class="ml-1 font-medium text-red-600 dark:text-red-400">({{ t("common.disabled") }})</span>
+                  </div>
                 </template>
                 <span v-else class="text-gray-400 dark:text-gray-500">{{
                   t("admin.groups.subscription.noLimit")
@@ -211,20 +232,20 @@
                 }}</span>
                 <span
                   class="ml-1 font-medium text-emerald-600 dark:text-emerald-400"
-                  >{{ row.active_account_count || 0 }}</span
+                  >{{ row.active_account_count ?? 0 }}</span
                 >
                 <span
                   class="ml-1 inline-flex items-center rounded bg-gray-100 px-1.5 py-0.5 font-medium text-gray-800 dark:bg-dark-600 dark:text-gray-300"
                   >{{ t("admin.groups.accountsUnit") }}</span
                 >
               </div>
-              <div v-if="row.rate_limited_account_count">
+              <div v-if="isSimpleMode || row.rate_limited_account_count">
                 <span class="text-gray-500 dark:text-gray-400">{{
                   t("admin.groups.accountsRateLimited")
                 }}</span>
                 <span
                   class="ml-1 font-medium text-amber-600 dark:text-amber-400"
-                  >{{ row.rate_limited_account_count }}</span
+                  >{{ row.rate_limited_account_count ?? 0 }}</span
                 >
                 <span
                   class="ml-1 inline-flex items-center rounded bg-gray-100 px-1.5 py-0.5 font-medium text-gray-800 dark:bg-dark-600 dark:text-gray-300"
@@ -271,9 +292,15 @@
                   t("admin.groups.usageToday")
                 }}</span>
                 <span class="ml-1 font-medium text-gray-700 dark:text-gray-300"
-                  >${{
-                    formatCost(usageMap.get(row.id)?.today_cost ?? 0)
-                  }}</span
+                  >{{ formatUsageCost(usageMap.get(row.id)?.today_cost) }}</span
+                >
+              </div>
+              <div class="text-gray-500 dark:text-gray-400">
+                <span class="text-gray-400 dark:text-gray-500">{{
+                  t("dates.yesterday")
+                }}</span>
+                <span class="ml-1 font-medium text-gray-700 dark:text-gray-300"
+                  >{{ formatUsageCost(usageMap.get(row.id)?.yesterday_cost) }}</span
                 >
               </div>
               <div class="text-gray-500 dark:text-gray-400">
@@ -281,9 +308,7 @@
                   t("admin.groups.usageTotal")
                 }}</span>
                 <span class="ml-1 font-medium text-gray-700 dark:text-gray-300"
-                  >${{
-                    formatCost(usageMap.get(row.id)?.total_cost ?? 0)
-                  }}</span
+                  >{{ formatUsageCost(usageMap.get(row.id)?.total_cost) }}</span
                 >
               </div>
             </div>
@@ -310,6 +335,7 @@
                 <span class="text-xs">{{ t("common.edit") }}</span>
               </button>
               <button
+                v-if="showAdvancedGroups"
                 @click="handleRateMultipliers(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-purple-600 dark:hover:bg-dark-700 dark:hover:text-purple-400"
               >
@@ -319,6 +345,7 @@
                 }}</span>
               </button>
               <button
+                v-if="showAdvancedGroups"
                 @click="handleRPMOverrides(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-orange-600 dark:hover:bg-dark-700 dark:hover:text-orange-400"
               >
@@ -328,6 +355,19 @@
                 }}</span>
               </button>
               <button
+                v-if="showAdvancedGroups && row.platform === 'composite'"
+                type="button"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-cyan-50 hover:text-cyan-700 dark:hover:bg-dark-700 dark:hover:text-cyan-400"
+                :aria-label="t('admin.groups.compositeRoutes.action')"
+                :title="t('admin.groups.compositeRoutes.action')"
+                data-testid="composite-routes-action"
+                @click="openCompositeRoutes(row)"
+              >
+                <Icon name="swap" size="sm" />
+                <span class="text-xs">{{ t('admin.groups.compositeRoutes.action') }}</span>
+              </button>
+              <button
+                v-if="showAdvancedGroups"
                 data-testid="group-duplicate"
                 :disabled="duplicatingGroupIds.has(row.id)"
                 :aria-label="t('admin.groups.duplicate')"
@@ -379,7 +419,7 @@
     <BaseDialog
       :show="showCreateModal"
       :title="t('admin.groups.createGroup')"
-      width="normal"
+      :width="showAdvancedGroups ? 'wide' : 'normal'"
       @close="closeCreateModal"
     >
       <form
@@ -421,6 +461,7 @@
           />
           <p class="input-hint">{{ t("admin.groups.platformHint") }}</p>
         </div>
+        <template v-if="showAdvancedGroups">
         <!-- 从分组复制账号 -->
         <div v-if="copyAccountsGroupOptions.length > 0">
           <div class="mb-1.5 flex items-center gap-1">
@@ -441,7 +482,7 @@
                   class="rounded-lg bg-gray-900 p-3 text-white shadow-lg dark:bg-gray-800"
                 >
                   <p class="text-xs leading-relaxed text-gray-300">
-                    {{ t("admin.groups.copyAccounts.tooltip") }}
+                    {{ t(createForm.platform === "composite" ? "admin.groups.copyAccounts.compositeTooltip" : "admin.groups.copyAccounts.tooltip") }}
                   </p>
                   <div
                     class="absolute -bottom-1.5 left-3 h-3 w-3 rotate-45 bg-gray-900 dark:bg-gray-800"
@@ -563,9 +604,7 @@
             <input v-model="createForm.long_context_pricing_enabled" type="checkbox" class="rounded border-gray-300 text-primary-600" />
             {{ t("admin.groups.form.longContextPricing", "启用长上下文阶梯价格") }}
           </label>
-          <label class="input-label mt-3">{{ t("admin.groups.form.modelPricingJson", "逐模型价格规则 JSON") }}</label>
-          <textarea v-model="createForm.model_pricing_json" rows="5" class="input font-mono text-xs" placeholder='{"gpt-5":{"input":"0.000002","intervals":[{"min_tokens":0,"max_tokens":1000,"input":"0.000003"}]}}' />
-          <p class="input-hint">{{ t("admin.groups.form.modelPricingHint", "区间使用 (min,max]；保存前会检查价格和重叠。") }}</p>
+          <GroupModelPricingEditor v-model="createForm.model_pricing_json" />
         </div>
         <div
           v-if="createForm.subscription_type !== 'subscription'"
@@ -663,9 +702,15 @@
             class="space-y-4 border-l-2 border-primary-200 pl-4 dark:border-primary-800"
           >
             <div>
-              <label class="input-label">{{
-                t("admin.groups.subscription.dailyLimit")
-              }}</label>
+              <label class="input-label">
+                {{ t("admin.groups.subscription.dailyLimit") }}
+                <span
+                  v-if="createForm.daily_limit_usd === 0"
+                  class="ml-2 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:bg-red-900/30 dark:text-red-300"
+                >
+                  {{ t("common.disabled") }}
+                </span>
+              </label>
               <input
                 v-model.number="createForm.daily_limit_usd"
                 type="number"
@@ -676,9 +721,15 @@
               />
             </div>
             <div>
-              <label class="input-label">{{
-                t("admin.groups.subscription.weeklyLimit")
-              }}</label>
+              <label class="input-label">
+                {{ t("admin.groups.subscription.weeklyLimit") }}
+                <span
+                  v-if="createForm.weekly_limit_usd === 0"
+                  class="ml-2 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:bg-red-900/30 dark:text-red-300"
+                >
+                  {{ t("common.disabled") }}
+                </span>
+              </label>
               <input
                 v-model.number="createForm.weekly_limit_usd"
                 type="number"
@@ -689,9 +740,15 @@
               />
             </div>
             <div>
-              <label class="input-label">{{
-                t("admin.groups.subscription.monthlyLimit")
-              }}</label>
+              <label class="input-label">
+                {{ t("admin.groups.subscription.monthlyLimit") }}
+                <span
+                  v-if="createForm.monthly_limit_usd === 0"
+                  class="ml-2 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:bg-red-900/30 dark:text-red-300"
+                >
+                  {{ t("common.disabled") }}
+                </span>
+              </label>
               <input
                 v-model.number="createForm.monthly_limit_usd"
                 type="number"
@@ -701,6 +758,9 @@
                 :placeholder="t('admin.groups.subscription.noLimit')"
               />
             </div>
+            <p class="text-xs text-gray-500 dark:text-gray-400">
+              {{ t("admin.groups.subscription.limitHint") }}
+            </p>
           </div>
         </div>
 
@@ -819,16 +879,18 @@
             createForm.platform === 'antigravity' ||
             createForm.platform === 'gemini' ||
             createForm.platform === 'openai' ||
-            createForm.platform === 'grok'
+            createForm.platform === 'grok' ||
+            createForm.platform === 'composite'
           "
           class="border-t pt-4"
         >
           <label
+            v-if="createForm.platform !== 'composite'"
             class="block mb-2 font-medium text-gray-700 dark:text-gray-300"
           >
             {{ t("admin.groups.imagePricing.title") }}
           </label>
-          <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">
+          <p v-if="createForm.platform !== 'composite'" class="text-xs text-gray-500 dark:text-gray-400 mb-3">
             {{ t("admin.groups.imagePricing.description") }}
           </p>
           <div class="mb-4 grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -837,13 +899,13 @@
                 v-model="createAllowImageGeneration"
                 type="checkbox"
                 name="allow_image_generation"
-                :disabled="createForm.platform === 'grok'"
-                :aria-describedby="createForm.platform === 'grok' ? 'create-grok-media-default-hint' : undefined"
+                :disabled="createAllowImageGenerationLocked"
+                :aria-describedby="createAllowImageGenerationHintID"
                 class="rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
               />
               {{ t("admin.groups.imagePricing.allowImageGeneration") }}
             </label>
-            <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <label v-if="createForm.platform !== 'composite'" class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
               <input
                 v-model="createForm.image_rate_independent"
                 type="checkbox"
@@ -852,11 +914,17 @@
               {{ t("admin.groups.imagePricing.independentMultiplier") }}
             </label>
             <p
-              v-if="createForm.platform === 'grok'"
+              v-if="createAllowImageGenerationLocked"
               id="create-grok-media-default-hint"
               class="text-xs text-gray-500 md:col-span-2 dark:text-gray-400"
             >
-              {{ t("admin.groups.imagePricing.grokCreateDefault") }}
+              {{
+                t(
+                  createForm.platform === "grok"
+                    ? "admin.groups.imagePricing.grokCreateDefault"
+                    : "admin.groups.imagePricing.geminiCreateDefault",
+                )
+              }}
             </p>
             <div
               v-if="createForm.allow_image_generation && createForm.platform === 'openai'"
@@ -888,7 +956,7 @@
             </div>
           </div>
           <div
-            v-if="createForm.image_rate_independent"
+            v-if="createForm.platform !== 'composite' && createForm.image_rate_independent"
             class="mb-4"
           >
             <label class="input-label">{{
@@ -903,7 +971,7 @@
               placeholder="1"
             />
           </div>
-          <div class="grid grid-cols-3 gap-3">
+          <div v-if="createForm.platform !== 'composite'" class="grid grid-cols-3 gap-3">
             <div>
               <label class="input-label">1K ($)</label>
               <input
@@ -938,10 +1006,10 @@
               />
             </div>
           </div>
-          <p class="mt-3 text-xs text-gray-500 dark:text-gray-400">
+          <p v-if="createForm.platform !== 'composite'" class="mt-3 text-xs text-gray-500 dark:text-gray-400">
             {{ t("admin.groups.imagePricing.modeHint") }}
           </p>
-          <div class="mt-2 rounded-lg bg-gray-50 p-3 text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-300">
+          <div v-if="createForm.platform !== 'composite'" class="mt-2 rounded-lg bg-gray-50 p-3 text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-300">
             <div class="mb-1 font-medium">
               {{ t("admin.groups.imagePricing.finalPricePreview") }}
             </div>
@@ -955,6 +1023,10 @@
             </div>
           </div>
         </div>
+
+        <GroupI18nField id="create-group" v-model="createI18n" />
+
+        <GroupModelAllowlistField id="create-group" v-model="createModelAllowlist" />
 
         <GroupSearchPriceField
           v-if="createForm.platform === 'grok'"
@@ -1869,6 +1941,7 @@
             {{ t("admin.groups.modelRouting.addRule") }}
           </button>
         </div>
+        </template>
       </form>
 
       <template #footer>
@@ -1917,7 +1990,7 @@
     <BaseDialog
       :show="showEditModal"
       :title="t('admin.groups.editGroup')"
-      width="normal"
+      :width="showAdvancedGroups ? 'wide' : 'normal'"
       @close="closeEditModal"
     >
       <form
@@ -1958,6 +2031,11 @@
           />
           <p class="input-hint">{{ t("admin.groups.platformNotEditable") }}</p>
         </div>
+        <div v-if="isSimpleMode">
+          <label class="input-label">{{ t("admin.groups.form.status") }}</label>
+          <Select v-model="editForm.status" :options="editStatusOptions" />
+        </div>
+        <template v-if="showAdvancedGroups">
         <!-- 从分组复制账号（编辑时） -->
         <div v-if="copyAccountsGroupOptionsForEdit.length > 0">
           <div class="mb-1.5 flex items-center gap-1">
@@ -1978,7 +2056,7 @@
                   class="rounded-lg bg-gray-900 p-3 text-white shadow-lg dark:bg-gray-800"
                 >
                   <p class="text-xs leading-relaxed text-gray-300">
-                    {{ t("admin.groups.copyAccounts.tooltipEdit") }}
+                    {{ t(editForm.platform === "composite" ? "admin.groups.copyAccounts.compositeTooltipEdit" : "admin.groups.copyAccounts.tooltipEdit") }}
                   </p>
                   <div
                     class="absolute -bottom-1.5 left-3 h-3 w-3 rotate-45 bg-gray-900 dark:bg-gray-800"
@@ -2101,9 +2179,7 @@
             <input v-model="editForm.long_context_pricing_enabled" type="checkbox" class="rounded border-gray-300 text-primary-600" />
             {{ t("admin.groups.form.longContextPricing", "启用长上下文阶梯价格") }}
           </label>
-          <label class="input-label mt-3">{{ t("admin.groups.form.modelPricingJson", "逐模型价格规则 JSON") }}</label>
-          <textarea v-model="editForm.model_pricing_json" rows="5" class="input font-mono text-xs" placeholder='{"gpt-5":{"input":"0.000002"}}' />
-          <p class="input-hint">{{ t("admin.groups.form.modelPricingHint", "区间使用 (min,max]；保存前会检查价格和重叠。") }}</p>
+          <GroupModelPricingEditor v-model="editForm.model_pricing_json" />
         </div>
         <div v-if="editForm.subscription_type !== 'subscription'">
           <div class="mb-1.5 flex items-center gap-1">
@@ -2203,9 +2279,15 @@
             class="space-y-4 border-l-2 border-primary-200 pl-4 dark:border-primary-800"
           >
             <div>
-              <label class="input-label">{{
-                t("admin.groups.subscription.dailyLimit")
-              }}</label>
+              <label class="input-label">
+                {{ t("admin.groups.subscription.dailyLimit") }}
+                <span
+                  v-if="editForm.daily_limit_usd === 0"
+                  class="ml-2 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:bg-red-900/30 dark:text-red-300"
+                >
+                  {{ t("common.disabled") }}
+                </span>
+              </label>
               <input
                 v-model.number="editForm.daily_limit_usd"
                 type="number"
@@ -2216,9 +2298,15 @@
               />
             </div>
             <div>
-              <label class="input-label">{{
-                t("admin.groups.subscription.weeklyLimit")
-              }}</label>
+              <label class="input-label">
+                {{ t("admin.groups.subscription.weeklyLimit") }}
+                <span
+                  v-if="editForm.weekly_limit_usd === 0"
+                  class="ml-2 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:bg-red-900/30 dark:text-red-300"
+                >
+                  {{ t("common.disabled") }}
+                </span>
+              </label>
               <input
                 v-model.number="editForm.weekly_limit_usd"
                 type="number"
@@ -2229,9 +2317,15 @@
               />
             </div>
             <div>
-              <label class="input-label">{{
-                t("admin.groups.subscription.monthlyLimit")
-              }}</label>
+              <label class="input-label">
+                {{ t("admin.groups.subscription.monthlyLimit") }}
+                <span
+                  v-if="editForm.monthly_limit_usd === 0"
+                  class="ml-2 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-700 dark:bg-red-900/30 dark:text-red-300"
+                >
+                  {{ t("common.disabled") }}
+                </span>
+              </label>
               <input
                 v-model.number="editForm.monthly_limit_usd"
                 type="number"
@@ -2241,6 +2335,9 @@
                 :placeholder="t('admin.groups.subscription.noLimit')"
               />
             </div>
+            <p class="text-xs text-gray-500 dark:text-gray-400">
+              {{ t("admin.groups.subscription.limitHint") }}
+            </p>
           </div>
         </div>
 
@@ -2375,28 +2472,31 @@
             editForm.platform === 'antigravity' ||
             editForm.platform === 'gemini' ||
             editForm.platform === 'openai' ||
-            editForm.platform === 'grok'
+            editForm.platform === 'grok' ||
+            editForm.platform === 'composite'
           "
           class="border-t pt-4"
         >
           <label
+            v-if="editForm.platform !== 'composite'"
             class="block mb-2 font-medium text-gray-700 dark:text-gray-300"
           >
             {{ t("admin.groups.imagePricing.title") }}
           </label>
-          <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">
+          <p v-if="editForm.platform !== 'composite'" class="text-xs text-gray-500 dark:text-gray-400 mb-3">
             {{ t("admin.groups.imagePricing.description") }}
           </p>
           <div class="mb-4 grid grid-cols-1 gap-3 md:grid-cols-2">
             <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
               <input
                 v-model="editForm.allow_image_generation"
+                name="allow_image_generation"
                 type="checkbox"
                 class="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
               />
               {{ t("admin.groups.imagePricing.allowImageGeneration") }}
             </label>
-            <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <label v-if="editForm.platform !== 'composite'" class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
               <input
                 v-model="editForm.image_rate_independent"
                 type="checkbox"
@@ -2434,7 +2534,7 @@
             </div>
           </div>
           <div
-            v-if="editForm.image_rate_independent"
+            v-if="editForm.platform !== 'composite' && editForm.image_rate_independent"
             class="mb-4"
           >
             <label class="input-label">{{
@@ -2449,7 +2549,7 @@
               placeholder="1"
             />
           </div>
-          <div class="grid grid-cols-3 gap-3">
+          <div v-if="editForm.platform !== 'composite'" class="grid grid-cols-3 gap-3">
             <div>
               <label class="input-label">1K ($)</label>
               <input
@@ -2484,10 +2584,10 @@
               />
             </div>
           </div>
-          <p class="mt-3 text-xs text-gray-500 dark:text-gray-400">
+          <p v-if="editForm.platform !== 'composite'" class="mt-3 text-xs text-gray-500 dark:text-gray-400">
             {{ t("admin.groups.imagePricing.modeHint") }}
           </p>
-          <div class="mt-2 rounded-lg bg-gray-50 p-3 text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-300">
+          <div v-if="editForm.platform !== 'composite'" class="mt-2 rounded-lg bg-gray-50 p-3 text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-300">
             <div class="mb-1 font-medium">
               {{ t("admin.groups.imagePricing.finalPricePreview") }}
             </div>
@@ -2501,6 +2601,10 @@
             </div>
           </div>
         </div>
+
+        <GroupI18nField id="edit-group" v-model="editI18n" />
+
+        <GroupModelAllowlistField id="edit-group" v-model="editModelAllowlist" />
 
         <GroupSearchPriceField
           v-if="editForm.platform === 'grok'"
@@ -3410,6 +3514,7 @@
             {{ t("admin.groups.modelRouting.addRule") }}
           </button>
         </div>
+        </template>
       </form>
 
       <template #footer>
@@ -3466,8 +3571,18 @@
       @cancel="showDeleteDialog = false"
     />
 
+    <CompositeRoutesEditor
+      v-if="showAdvancedGroups && compositeRoutesGroup"
+      :key="compositeRoutesGroup.id"
+      :show="true"
+      :group-id="compositeRoutesGroup.id"
+      :group-name="compositeRoutesGroup.name"
+      @close="closeCompositeRoutes"
+    />
+
     <!-- Sort Order Modal -->
     <BaseDialog
+      v-if="showAdvancedGroups"
       :show="showSortModal"
       :title="t('admin.groups.sortOrder')"
       width="normal"
@@ -3560,6 +3675,7 @@
 
     <!-- Group Rate Multipliers Modal -->
     <GroupRateMultipliersModal
+      v-if="showAdvancedGroups"
       :show="showRateMultipliersModal"
       :group="rateMultipliersGroup"
       @close="showRateMultipliersModal = false"
@@ -3568,6 +3684,7 @@
 
     <!-- Group RPM Overrides Modal -->
     <GroupRPMOverridesModal
+      v-if="showAdvancedGroups"
       :show="showRPMOverridesModal"
       :group="rpmOverridesGroup"
       @close="showRPMOverridesModal = false"
@@ -3579,14 +3696,18 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { getActivePinia } from "pinia";
 import { useAppStore } from "@/stores/app";
+import { useAuthStore } from "@/stores/auth";
 import { useOnboardingStore } from "@/stores/onboarding";
 import { adminAPI } from "@/api/admin";
+import type { GroupUsageSummary } from "@/api/admin/groups";
 import type {
   AdminGroup,
   CodexModelsManifestConfig,
   GroupPlatform,
   SubscriptionType,
+  SimpleModeGroupResponse,
   GroupModelPricing,
   ReasoningEffortMapping,
 } from "@/types";
@@ -3606,9 +3727,19 @@ import Icon from "@/components/icons/Icon.vue";
 import GroupVideoModelPrices from "@/components/admin/group/GroupVideoModelPrices.vue";
 import { videoModelPricesToDraft } from "@/components/admin/group/groupVideoModelPrices";
 import GroupSearchPriceField from "@/components/admin/group/GroupSearchPriceField.vue";
+import GroupI18nField from "@/components/admin/group/GroupI18nField.vue";
+import {
+  cloneGroupI18n,
+  pruneGroupI18n,
+  type GroupI18nMap,
+} from "@/components/admin/group/groupI18n";
+import GroupModelAllowlistField from "@/components/admin/group/GroupModelAllowlistField.vue";
+import GroupModelPricingEditor, { parseGroupModelPricingValue } from "@/components/admin/group/GroupModelPricingEditor.vue";
+import { cloneGroupModelAllowlist } from "@/components/admin/group/groupModelAllowlist";
 import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import GroupRateMultipliersModal from "@/components/admin/group/GroupRateMultipliersModal.vue";
 import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesModal.vue";
+import CompositeRoutesEditor from "@/components/admin/group/CompositeRoutesEditor.vue";
 import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
 import { VueDraggable } from "vue-draggable-plus";
@@ -3616,6 +3747,7 @@ import { createStableObjectKeyResolver } from "@/utils/stableObjectKey";
 import { useKeyedDebouncedSearch } from "@/composables/useKeyedDebouncedSearch";
 import { getPersistedPageSize } from "@/composables/usePersistedPageSize";
 import { extractApiErrorMessage } from "@/utils/apiError";
+import { resolveHiddenColumns, serializeHiddenColumns } from "@/utils/columnVisibility";
 import {
   createDefaultMessagesDispatchFormState,
   messagesDispatchConfigToFormState,
@@ -3637,6 +3769,7 @@ import {
 import { createModelsListCandidatesTracker } from "./groupsModelsListCandidates";
 import { normalizeSupportedModelScopesForPlatform } from "./groupsSupportedModelScopes";
 import { normalizeImageCountBilling } from "./groupsImageCountBilling";
+import { defaultAllowImageGenerationForPlatform } from "./groupsImageGenerationDefaults";
 import {
   reasoningEffortMappingsToAPI,
   reasoningEffortMappingsToRows,
@@ -3647,8 +3780,15 @@ import {
 const { t } = useI18n();
 const appStore = useAppStore();
 const onboardingStore = useOnboardingStore();
+const authStore = getActivePinia() ? useAuthStore() : undefined;
+const isSimpleMode = computed(() => authStore?.isSimpleMode === true);
+const showAdvancedGroups = computed(() => !isSimpleMode.value && !authStore?.runModePending);
+const advancedGroupColumns = new Set(["id", "billing_type", "rate_multiplier", "is_exclusive", "capacity", "usage"]);
+const isStandardGroup = (group: SimpleModeGroupResponse): group is AdminGroup =>
+  "rate_multiplier" in group;
 
-const columns = computed<Column[]>(() => [
+const allColumns = computed<Column[]>(() => [
+  { key: "id", label: t("admin.users.columns.id"), sortable: false },
   { key: "name", label: t("admin.groups.columns.name"), sortable: true },
   {
     key: "platform",
@@ -3685,6 +3825,35 @@ const columns = computed<Column[]>(() => [
   { key: "actions", label: t("admin.groups.columns.actions"), sortable: false },
 ]);
 
+const columnStorageKey = "group-hidden-columns";
+const toggleableColumns = computed(() => allColumns.value.filter(({ key }) => key !== "actions"));
+const columnKeys = computed(() => toggleableColumns.value.map(({ key }) => key));
+const hiddenColumns = ref(resolveHiddenColumns(localStorage.getItem(columnStorageKey), {
+  columns: columnKeys.value,
+  defaultHidden: ["id"],
+  legacyNewColumns: ["id"],
+}));
+const showColumnSettings = ref(false);
+const columnSettingsButton = ref<HTMLButtonElement | null>(null);
+
+const columns = computed(() => allColumns.value.filter(({ key }) =>
+  showAdvancedGroups.value
+    ? key === "actions" || !hiddenColumns.value.has(key)
+    : !advancedGroupColumns.has(key),
+));
+
+const toggleColumn = (key: string) => {
+  if (!showAdvancedGroups.value || !columnKeys.value.includes(key)) return;
+  if (!hiddenColumns.value.delete(key)) hiddenColumns.value.add(key);
+  localStorage.setItem(columnStorageKey, serializeHiddenColumns(hiddenColumns.value, columnKeys.value));
+};
+
+const closeColumnSettings = (restoreFocus = false) => {
+  if (!showColumnSettings.value) return;
+  showColumnSettings.value = false;
+  if (restoreFocus) columnSettingsButton.value?.focus();
+};
+
 // Filter options
 const statusOptions = computed(() => [
   { value: "", label: t("admin.groups.allStatus") },
@@ -3698,7 +3867,13 @@ const exclusiveOptions = computed(() => [
   { value: "false", label: t("admin.groups.nonExclusive") },
 ]);
 
-const platformOptions = computed(() => GROUP_PLATFORM_OPTIONS);
+const platformOptions = computed(() => showAdvancedGroups.value
+  ? [
+      ...GROUP_PLATFORM_OPTIONS,
+      { value: "composite" as GroupPlatform, label: t("admin.groups.platforms.composite") },
+    ]
+  : GROUP_PLATFORM_OPTIONS.filter(option => option.value !== "composite"),
+);
 
 const groupPlatformValue = (value: unknown): GroupPlatform | undefined => {
   if (typeof value !== "string") return undefined;
@@ -3719,7 +3894,7 @@ const groupPlatformLabel = (value: unknown): string => {
 
 const platformFilterOptions = computed(() => [
   { value: "", label: t("admin.groups.allPlatforms") },
-  ...GROUP_PLATFORM_OPTIONS,
+  ...platformOptions.value,
 ]);
 
 const editStatusOptions = computed(() => [
@@ -3737,7 +3912,7 @@ const fallbackGroupOptions = computed(() => {
   const options: { value: number | null; label: string }[] = [
     { value: null, label: t("admin.groups.claudeCode.noFallback") },
   ];
-  const eligibleGroups = groups.value.filter(
+  const eligibleGroups = groups.value.filter(isStandardGroup).filter(
     (g) =>
       g.platform === "anthropic" &&
       !g.claude_code_only &&
@@ -3755,7 +3930,7 @@ const fallbackGroupOptionsForEdit = computed(() => {
     { value: null, label: t("admin.groups.claudeCode.noFallback") },
   ];
   const currentId = editingGroup.value?.id;
-  const eligibleGroups = groups.value.filter(
+  const eligibleGroups = groups.value.filter(isStandardGroup).filter(
     (g) =>
       g.platform === "anthropic" &&
       !g.claude_code_only &&
@@ -3773,7 +3948,7 @@ const invalidRequestFallbackOptions = computed(() => {
   const options: { value: number | null; label: string }[] = [
     { value: null, label: t("admin.groups.invalidRequestFallback.noFallback") },
   ];
-  const eligibleGroups = groups.value.filter(
+  const eligibleGroups = groups.value.filter(isStandardGroup).filter(
     (g) =>
       g.platform === "anthropic" &&
       g.status === "active" &&
@@ -3792,7 +3967,7 @@ const invalidRequestFallbackOptionsForEdit = computed(() => {
     { value: null, label: t("admin.groups.invalidRequestFallback.noFallback") },
   ];
   const currentId = editingGroup.value?.id;
-  const eligibleGroups = groups.value.filter(
+  const eligibleGroups = groups.value.filter(isStandardGroup).filter(
     (g) =>
       g.platform === "anthropic" &&
       g.status === "active" &&
@@ -3806,10 +3981,12 @@ const invalidRequestFallbackOptionsForEdit = computed(() => {
   return options;
 });
 
-// 复制账号的源分组选项（创建时）- 仅包含相同平台且有账号的分组
+// 聚合分组可以从不同平台的有账号分组复制。
 const copyAccountsGroupOptions = computed(() => {
   const eligibleGroups = groups.value.filter(
-    (g) => g.platform === createForm.platform && (g.account_count || 0) > 0,
+    (g) =>
+      (createForm.platform === "composite" || g.platform === createForm.platform) &&
+      (g.account_count || 0) > 0,
   );
   return eligibleGroups.map((g) => ({
     value: g.id,
@@ -3817,12 +3994,12 @@ const copyAccountsGroupOptions = computed(() => {
   }));
 });
 
-// 复制账号的源分组选项（编辑时）- 仅包含相同平台且有账号的分组，排除自身
+// 编辑时排除当前分组。
 const copyAccountsGroupOptionsForEdit = computed(() => {
   const currentId = editingGroup.value?.id;
   const eligibleGroups = groups.value.filter(
     (g) =>
-      g.platform === editForm.platform &&
+      (editForm.platform === "composite" || g.platform === editForm.platform) &&
       (g.account_count || 0) > 0 &&
       g.id !== currentId,
   );
@@ -3832,12 +4009,11 @@ const copyAccountsGroupOptionsForEdit = computed(() => {
   }));
 });
 
-const groups = ref<AdminGroup[]>([]);
+const groups = ref<SimpleModeGroupResponse[]>([]);
 const loading = ref(false);
-const usageMap = ref<Map<number, { today_cost: number; total_cost: number; group_usage_source?: string }>>(
-  new Map(),
-);
+const usageMap = ref(new Map<number, GroupUsageSummary>());
 const usageLoading = ref(false);
+let usageRequestSequence = 0;
 const capacityMap = ref<
   Map<
     number,
@@ -3877,6 +4053,10 @@ const initialVideoPriceDraft = ref("");
 const createVideoModelPriceFields = ref<InstanceType<typeof GroupVideoModelPrices>>();
 const editVideoModelPriceFields = ref<InstanceType<typeof GroupVideoModelPrices>>();
 const createSearchPrice = ref("");
+const createI18n = ref<GroupI18nMap>({});
+const editI18n = ref<GroupI18nMap>({});
+const createModelAllowlist = ref<Record<string, string[]>>({});
+const editModelAllowlist = ref<Record<string, string[]>>({});
 const editSearchPrice = ref("");
 const initialSearchPrice = ref("");
 const createWebSearchPrice = ref("");
@@ -3892,8 +4072,9 @@ const showDeleteDialog = ref(false);
 const showSortModal = ref(false);
 const submitting = ref(false);
 const sortSubmitting = ref(false);
-const editingGroup = ref<AdminGroup | null>(null);
-const deletingGroup = ref<AdminGroup | null>(null);
+const editingGroup = ref<SimpleModeGroupResponse | null>(null);
+const deletingGroup = ref<SimpleModeGroupResponse | null>(null);
+const compositeRoutesGroup = ref<SimpleModeGroupResponse | null>(null);
 const showRateMultipliersModal = ref(false);
 const rateMultipliersGroup = ref<AdminGroup | null>(null);
 const showRPMOverridesModal = ref(false);
@@ -3988,8 +4169,17 @@ const createForm = reactive({
 });
 const createReasoningEffortRows = ref<ReasoningEffortMappingRow[]>([]);
 
+// 后端 CreateGroup 对这些平台强制开启生图（OR 语义），复选框只做只读展示。
+const createAllowImageGenerationLocked = computed(() =>
+  defaultAllowImageGenerationForPlatform(createForm.platform),
+);
+const createAllowImageGenerationHintID = computed(() =>
+  createAllowImageGenerationLocked.value ? "create-grok-media-default-hint" : undefined,
+);
+
 const createAllowImageGeneration = computed({
-  get: () => createForm.platform === "grok" || createForm.allow_image_generation,
+  get: () =>
+    defaultAllowImageGenerationForPlatform(createForm.platform) || createForm.allow_image_generation,
   set: (checked: boolean) => { createForm.allow_image_generation = checked; },
 });
 
@@ -4205,6 +4395,7 @@ const loadModelsListCandidates = async (
   groupID: number,
   platform: GroupPlatform,
 ) => {
+  if (!showAdvancedGroups.value) return;
   const request = { mode, groupID, platform };
   const requestID = modelsListCandidatesTracker.next(request);
   const state = mode === "create" ? createModelsListState : editModelsListState;
@@ -4404,7 +4595,7 @@ const deleteConfirmMessage = computed(() => {
   if (!deletingGroup.value) {
     return "";
   }
-  if (deletingGroup.value.subscription_type === "subscription") {
+  if (showAdvancedGroups.value && isStandardGroup(deletingGroup.value) && deletingGroup.value.subscription_type === "subscription") {
     return t("admin.groups.deleteConfirmSubscription", {
       name: deletingGroup.value.name,
     });
@@ -4413,6 +4604,10 @@ const deleteConfirmMessage = computed(() => {
 });
 
 const loadGroups = async () => {
+  // Invalidate usage immediately, even while the next list request is pending.
+  usageRequestSequence++;
+  usageMap.value.clear();
+  usageLoading.value = false;
   if (abortController) {
     abortController.abort();
   }
@@ -4421,13 +4616,13 @@ const loadGroups = async () => {
   const { signal } = currentController;
   loading.value = true;
   try {
-    const response = await adminAPI.groups.list(
+    const response = await adminAPI.groups.list<SimpleModeGroupResponse>(
       pagination.page,
       pagination.page_size,
       {
         platform: (filters.platform as GroupPlatform) || undefined,
         status: filters.status as any,
-        is_exclusive: filters.is_exclusive
+        is_exclusive: showAdvancedGroups.value && filters.is_exclusive
           ? filters.is_exclusive === "true"
           : undefined,
         search: searchQuery.value.trim() || undefined,
@@ -4437,11 +4632,15 @@ const loadGroups = async () => {
       { signal },
     );
     if (signal.aborted) return;
-    groups.value = response.items;
+    groups.value = showAdvancedGroups.value
+      ? response.items
+      : response.items.filter(group => group.platform !== "composite");
     pagination.total = response.total;
     pagination.pages = response.pages;
-    loadUsageSummary();
-    loadCapacitySummary();
+    if (showAdvancedGroups.value) {
+      loadUsageSummary();
+      loadCapacitySummary();
+    }
   } catch (error: any) {
     if (
       signal.aborted ||
@@ -4459,10 +4658,10 @@ const loadGroups = async () => {
   }
 };
 
-const formatCost = (cost: number): string => {
-  if (cost >= 1000) return cost.toFixed(0);
-  if (cost >= 100) return cost.toFixed(1);
-  return cost.toFixed(2);
+const formatUsageCost = (cost: unknown): string => {
+  if (typeof cost !== "number" || !Number.isFinite(cost)) return "—";
+  const digits = cost >= 1000 ? 0 : cost >= 100 ? 1 : 2;
+  return `$${cost.toFixed(digits)}`;
 };
 
 const usageSourceLabel = (source?: string): string => {
@@ -4473,23 +4672,30 @@ const usageSourceLabel = (source?: string): string => {
 }
 
 const loadUsageSummary = async () => {
+  const sequence = ++usageRequestSequence;
   usageLoading.value = true;
   try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const data = await adminAPI.groups.getUsageSummary(tz);
-    const map = new Map<number, { today_cost: number; total_cost: number; group_usage_source?: string }>();
+    const data = await adminAPI.groups.getUsageSummary();
+    if (sequence !== usageRequestSequence) return;
+    const map = new Map<number, GroupUsageSummary>();
     for (const item of data) {
       map.set(item.group_id, {
+        group_id: item.group_id,
         today_cost: item.today_cost,
         total_cost: item.total_cost,
+        yesterday_cost: item.yesterday_cost,
+        this_week_cost: item.this_week_cost,
+        this_month_cost: item.this_month_cost,
         group_usage_source: item.group_usage_source,
       });
     }
     usageMap.value = map;
   } catch (error) {
+    if (sequence !== usageRequestSequence) return;
+    usageMap.value.clear();
     console.error("Error loading group usage summary:", error);
   } finally {
-    usageLoading.value = false;
+    if (sequence === usageRequestSequence) usageLoading.value = false;
   }
 };
 
@@ -4566,6 +4772,8 @@ const closeCreateModal = () => {
   clearAllAccountSearchState();
   createSearchPrice.value = "";
   createWebSearchPrice.value = "";
+  createI18n.value = {};
+  createModelAllowlist.value = {};
   createVideoModelPrices.value = videoModelPricesToDraft();
   createForm.name = "";
   createForm.description = "";
@@ -4604,6 +4812,9 @@ const closeCreateModal = () => {
   createModelRoutingRules.value = [];
 };
 
+const hasGroupLimit = (value: number | null | undefined): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0;
+
 const normalizeOptionalLimit = (
   value: number | string | null | undefined,
 ): number | null => {
@@ -4617,21 +4828,14 @@ const normalizeOptionalLimit = (
       return null;
     }
     const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
   }
 
-  return Number.isFinite(value) && value > 0 ? value : null;
+  return Number.isFinite(value) && value >= 0 ? value : null;
 };
 
-const parseGroupModelPricing = (raw: string): Record<string, GroupModelPricing> => {
-  const trimmed = raw.trim();
-  if (!trimmed) return {};
-  const parsed: unknown = JSON.parse(trimmed);
-  if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
-    throw new Error(t("admin.groups.form.modelPricingInvalid", "逐模型价格必须是 JSON 对象"));
-  }
-  return parsed as Record<string, GroupModelPricing>;
-};
+const parseGroupModelPricing = (raw: string): Record<string, GroupModelPricing> =>
+  parseGroupModelPricingValue(raw, t);
 
 const normalizeImageRateMultiplier = (
   value: number | string | null | undefined,
@@ -4644,8 +4848,18 @@ const normalizeImageRateMultiplier = (
 };
 
 const handleCreateGroup = async () => {
+  if (authStore?.runModePending) return;
   if (!createForm.name.trim()) {
     appStore.showError(t("admin.groups.nameRequired"));
+    return;
+  }
+  if (!showAdvancedGroups.value) {
+    if (!isSimpleMode.value || submitting.value || createForm.platform === "composite") return;
+    const { name, description, platform } = createForm;
+    await saveBasicGroup(() => adminAPI.groups.create<SimpleModeGroupResponse>({ name, description, platform }));
+    if (!showCreateModal.value && onboardingStore.isCurrentStep('[data-tour="group-form-submit"]')) {
+      onboardingStore.nextStep(500);
+    }
     return;
   }
   const saveWebSearchPrice = createForm.platform === "openai";
@@ -4675,6 +4889,9 @@ const handleCreateGroup = async () => {
       ...(videoModelPrices && Object.keys(videoModelPrices).length && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
       ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
+      i18n: pruneGroupI18n(createI18n.value),
+      // 空 map 由后端归一化为「不限制」（V09-R14）
+      model_allowlist: createModelAllowlist.value,
 		model_pricing: parseGroupModelPricing(createForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
         createForm.daily_limit_usd as number | string | null,
@@ -4739,7 +4956,7 @@ const handleCreateGroup = async () => {
     }
   } catch (error: any) {
     appStore.showError(
-      error.response?.data?.detail || t("admin.groups.failedToCreate"),
+      extractApiErrorMessage(error, t("admin.groups.failedToCreate")),
     );
     console.error("Error creating group:", error);
     // Don't advance tour on error
@@ -4748,12 +4965,27 @@ const handleCreateGroup = async () => {
   }
 };
 
-const handleEdit = async (group: AdminGroup) => {
+const handleEdit = async (group: SimpleModeGroupResponse) => {
+  if (authStore?.runModePending || (isSimpleMode.value && group.platform === "composite")) return;
   editingGroup.value = group;
+  if (isSimpleMode.value) {
+    editForm.name = group.name;
+    editForm.description = group.description ?? "";
+    editForm.platform = group.platform;
+    editForm.status = group.status;
+    showEditModal.value = true;
+    return;
+  }
+  if (!isStandardGroup(group)) {
+    editingGroup.value = null;
+    return;
+  }
   initialSearchPrice.value = group.search_price_per_1k ?? "";
   editSearchPrice.value = initialSearchPrice.value;
   initialWebSearchPrice.value = group.web_search_price_per_call ?? "";
   editWebSearchPrice.value = initialWebSearchPrice.value;
+  editI18n.value = cloneGroupI18n(group.i18n);
+  editModelAllowlist.value = cloneGroupModelAllowlist(group.model_allowlist);
   editVideoModelPrices.value = videoModelPricesToDraft(group.video_model_prices);
   initialVideoPriceDraft.value = JSON.stringify(editVideoModelPrices.value);
   editForm.name = group.name;
@@ -4869,10 +5101,32 @@ const closeEditModal = () => {
   editCodexManifestRef.value?.resetValidation?.();
 };
 
+const saveBasicGroup = async (save: () => Promise<SimpleModeGroupResponse>, editing = false) => {
+  submitting.value = true;
+  try {
+    await save();
+    appStore.showSuccess(t(editing ? "admin.groups.groupUpdated" : "admin.groups.groupCreated"));
+    if (editing) closeEditModal();
+    else closeCreateModal();
+    loadGroups();
+  } catch (error) {
+    appStore.showError(extractApiErrorMessage(error, t(editing ? "admin.groups.failedToUpdate" : "admin.groups.failedToCreate")));
+  } finally {
+    submitting.value = false;
+  }
+};
+
 const handleUpdateGroup = async () => {
   if (!editingGroup.value) return;
   if (!editForm.name.trim()) {
     appStore.showError(t("admin.groups.nameRequired"));
+    return;
+  }
+  if (!showAdvancedGroups.value) {
+    if (!isSimpleMode.value || submitting.value) return;
+    const { id } = editingGroup.value;
+    const { name, description, status } = editForm;
+    await saveBasicGroup(() => adminAPI.groups.update<SimpleModeGroupResponse>(id, { name, description, status }), true);
     return;
   }
   if (editForm.platform === "openai" && Object.keys(validateReasoningEffortMappings(editReasoningEffortRows.value, "openai")).length > 0) {
@@ -4913,6 +5167,9 @@ const handleUpdateGroup = async () => {
       ...(videoModelPrices && { video_model_prices: videoModelPrices }),
       ...(searchPrice !== undefined && { search_price_per_1k: searchPrice }),
       ...(webSearchPrice !== undefined && { web_search_price_per_call: webSearchPrice }),
+      i18n: pruneGroupI18n(editI18n.value),
+      // 清空编辑框时提交空 map，后端据此清除限制（V09-R14）
+      model_allowlist: editModelAllowlist.value,
 		model_pricing: parseGroupModelPricing(editForm.model_pricing_json),
       daily_limit_usd: normalizeOptionalLimit(
         editForm.daily_limit_usd as number | string | null,
@@ -4978,6 +5235,9 @@ const handleUpdateGroup = async () => {
         editReasoningEffortRows.value,
       );
       payload.max_reasoning_effort_over_limit = editForm.max_reasoning_effort_over_limit;
+    } else {
+      payload.max_reasoning_effort = "";
+      payload.max_reasoning_effort_over_limit = "downgrade";
     }
     await adminAPI.groups.update(editingGroup.value.id, payload);
     appStore.showSuccess(t("admin.groups.groupUpdated"));
@@ -5016,22 +5276,34 @@ const removeEditMessagesDispatchMapping = (row: MessagesDispatchMappingRow) => {
 };
 
 const handleRateMultipliers = (group: AdminGroup) => {
+  if (!showAdvancedGroups.value) return;
   rateMultipliersGroup.value = group;
   showRateMultipliersModal.value = true;
 };
 
 const handleRPMOverrides = (group: AdminGroup) => {
+  if (!showAdvancedGroups.value) return;
   rpmOverridesGroup.value = group;
   showRPMOverridesModal.value = true;
 };
 
-const handleDelete = (group: AdminGroup) => {
+const openCompositeRoutes = (group: SimpleModeGroupResponse) => {
+  if (!showAdvancedGroups.value || group.platform !== "composite") return;
+  compositeRoutesGroup.value = group;
+};
+
+const closeCompositeRoutes = () => {
+  compositeRoutesGroup.value = null;
+};
+
+const handleDelete = (group: SimpleModeGroupResponse) => {
+  if (authStore?.runModePending) return;
   deletingGroup.value = group;
   showDeleteDialog.value = true;
 };
 
 const confirmDelete = async () => {
-  if (!deletingGroup.value) return;
+  if (!deletingGroup.value || authStore?.runModePending) return;
 
   try {
     await adminAPI.groups.delete(deletingGroup.value.id);
@@ -5041,13 +5313,14 @@ const confirmDelete = async () => {
     loadGroups();
   } catch (error: any) {
     appStore.showError(
-      error.response?.data?.detail || t("admin.groups.failedToDelete"),
+      extractApiErrorMessage(error, t("admin.groups.failedToDelete")),
     );
     console.error("Error deleting group:", error);
   }
 };
 
 const handleDuplicate = async (group: AdminGroup) => {
+  if (!showAdvancedGroups.value) return;
   if (duplicatingGroupIds.has(group.id)) return;
   duplicatingGroupIds.add(group.id);
   try {
@@ -5111,7 +5384,8 @@ watch(
       editForm.require_privacy_set = false;
     }
     if (editingGroup.value && showEditModal.value) {
-      resetModelsListState(editModelsListState, editForm.platform === editingGroup.value.platform ? editingGroup.value.models_list_config : undefined);
+      const group = editingGroup.value;
+      resetModelsListState(editModelsListState, newVal === group.platform && isStandardGroup(group) ? group.models_list_config : undefined);
       loadModelsListCandidates("edit", editingGroup.value.id, newVal);
     }
   },
@@ -5132,9 +5406,10 @@ watch(
   },
 );
 
-// 点击外部关闭账号搜索下拉框
 const handleClickOutside = (event: MouseEvent) => {
-  const target = event.target as HTMLElement;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (!target.closest(".group-column-settings")) closeColumnSettings();
   // 检查是否点击在下拉框或输入框内
   if (!target.closest(".account-search-container")) {
     Object.keys(showAccountDropdown.value).forEach((key) => {
@@ -5145,6 +5420,7 @@ const handleClickOutside = (event: MouseEvent) => {
 
 // 打开排序弹窗
 const openSortModal = async () => {
+  if (!showAdvancedGroups.value) return;
   try {
     // 获取所有分组（不分页）
     const allGroups = await adminAPI.groups.getAll();
@@ -5167,6 +5443,7 @@ const closeSortModal = () => {
 
 // 保存排序
 const saveSortOrder = async () => {
+  if (!showAdvancedGroups.value) return;
   sortSubmitting.value = true;
   try {
     const updates = sortableGroups.value.map((g, index) => ({
@@ -5179,7 +5456,7 @@ const saveSortOrder = async () => {
     loadGroups();
   } catch (error: any) {
     appStore.showError(
-      error.response?.data?.detail || t("admin.groups.failedToUpdateSortOrder"),
+      extractApiErrorMessage(error, t("admin.groups.failedToUpdateSortOrder")),
     );
     console.error("Error updating sort order:", error);
   } finally {
@@ -5187,12 +5464,34 @@ const saveSortOrder = async () => {
   }
 };
 
+watch([isSimpleMode, () => authStore?.runModePending], () => {
+  closeColumnSettings();
+  closeCreateModal();
+  closeEditModal();
+  closeSortModal();
+  showRateMultipliersModal.value = false;
+  showRPMOverridesModal.value = false;
+  showDeleteDialog.value = false;
+  deletingGroup.value = null;
+  compositeRoutesGroup.value = null;
+  if (isSimpleMode.value) {
+    if (filters.platform === "composite") filters.platform = "";
+    if (advancedGroupColumns.has(sortState.sort_by)) {
+      sortState.sort_by = "sort_order";
+      sortState.sort_order = "asc";
+    }
+  }
+  loadGroups();
+});
+
 onMounted(() => {
   loadGroups();
   document.addEventListener("click", handleClickOutside);
 });
 
 onUnmounted(() => {
+  abortController?.abort();
+  usageRequestSequence++;
   document.removeEventListener("click", handleClickOutside);
   accountSearchRunner.clearAll();
   clearAllAccountSearchState();

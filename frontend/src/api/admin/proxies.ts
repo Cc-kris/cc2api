@@ -15,6 +15,45 @@ import type {
   AdminDataImportResult
 } from '@/types'
 
+const isProxyRecord = (value: unknown): value is Proxy => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const proxy = value as Record<string, unknown>
+  return (
+    Number.isSafeInteger(proxy.id) &&
+    typeof proxy.name === 'string' &&
+    ['http', 'https', 'socks5', 'socks5h'].includes(String(proxy.protocol)) &&
+    typeof proxy.host === 'string' &&
+    Number.isInteger(proxy.port) && Number(proxy.port) >= 1 && Number(proxy.port) <= 65535 &&
+    (typeof proxy.username === 'string' || proxy.username === null) &&
+    ['active', 'inactive', 'expired'].includes(String(proxy.status)) &&
+    typeof proxy.created_at === 'string' &&
+    typeof proxy.updated_at === 'string'
+  )
+}
+
+const requireProxyList = (value: unknown): Proxy[] => {
+  if (!Array.isArray(value) || !value.every(isProxyRecord)) {
+    throw new TypeError('Invalid proxy list response')
+  }
+  return value
+}
+
+const requirePaginatedProxies = (value: unknown): PaginatedResponse<Proxy> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('Invalid paginated proxy response')
+  }
+  const page = value as Record<string, unknown>
+  if (
+    !Array.isArray(page.items) || !page.items.every(isProxyRecord) ||
+    !['total', 'page', 'page_size', 'pages'].every(
+      (field) => Number.isSafeInteger(page[field]) && Number(page[field]) >= 0
+    ) || Number(page.page) < 1 || Number(page.page_size) < 1 || Number(page.pages) < 1
+  ) {
+    throw new TypeError('Invalid paginated proxy response')
+  }
+  return value as PaginatedResponse<Proxy>
+}
+
 /**
  * List all proxies with pagination
  * @param page - Page number (default: 1)
@@ -44,7 +83,7 @@ export async function list(
     },
     signal: options?.signal
   })
-  return data
+  return requirePaginatedProxies(data)
 }
 
 /**
@@ -53,7 +92,7 @@ export async function list(
  */
 export async function getAll(): Promise<Proxy[]> {
   const { data } = await apiClient.get<Proxy[]>('/admin/proxies/all')
-  return data
+  return requireProxyList(data)
 }
 
 /**
@@ -64,7 +103,7 @@ export async function getAllWithCount(): Promise<Proxy[]> {
   const { data } = await apiClient.get<Proxy[]>('/admin/proxies/all', {
     params: { with_count: 'true' }
   })
-  return data
+  return requireProxyList(data)
 }
 
 /**
@@ -212,6 +251,45 @@ export async function batchCreate(
   return data
 }
 
+export const MAX_RESTORE_ACCOUNT_IDS_PER_BATCH = 5000
+
+/**
+ * Restore the explicitly selected accounts that expiry fallback moved off this proxy (V09-AC223).
+ */
+export async function restoreAccounts(
+  id: number,
+  accountIds: number[]
+): Promise<{ restored_ids: number[]; skipped_ids: number[] }> {
+  if (!Array.isArray(accountIds)) {
+    throw new Error('accountIds must be an array')
+  }
+
+  const normalizedIds: number[] = []
+  const seen = new Set<number>()
+  for (const accountId of accountIds) {
+    if (!Number.isSafeInteger(accountId) || accountId <= 0) {
+      throw new Error('accountIds must contain only positive safe integers')
+    }
+    if (!seen.has(accountId)) {
+      seen.add(accountId)
+      normalizedIds.push(accountId)
+    }
+  }
+
+  if (normalizedIds.length === 0) {
+    throw new Error('accountIds must contain at least one positive safe integer')
+  }
+  if (normalizedIds.length > MAX_RESTORE_ACCOUNT_IDS_PER_BATCH) {
+    throw new Error(`accountIds must contain no more than ${MAX_RESTORE_ACCOUNT_IDS_PER_BATCH} items`)
+  }
+
+  const { data } = await apiClient.post<{ restored_ids: number[]; skipped_ids: number[] }>(
+    `/admin/proxies/${id}/restore-accounts`,
+    { account_ids: normalizedIds }
+  )
+  return data
+}
+
 export async function batchDelete(ids: number[]): Promise<{
   deleted_ids: number[]
   skipped: Array<{ id: number; reason: string }>
@@ -268,6 +346,7 @@ export const proxiesAPI = {
   checkProxyQuality,
   getStats,
   getProxyAccounts,
+  restoreAccounts,
   batchCreate,
   batchDelete,
   exportData,

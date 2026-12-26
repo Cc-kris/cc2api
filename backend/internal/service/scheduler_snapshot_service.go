@@ -148,6 +148,16 @@ func (s *SchedulerSnapshotService) Stop() {
 }
 
 func (s *SchedulerSnapshotService) ListSchedulableAccounts(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
+	if target, pinned := compositePlatformForGroup(ctx, groupID); pinned && target == platform && s.isRunModeSimple() {
+		// Simple-mode cache buckets are shared across groups. Do not use or publish one for a pinned group.
+		if err := s.guardFallback(ctx); err != nil {
+			return nil, false, err
+		}
+		fallbackCtx, cancel := s.withFallbackTimeout(ctx)
+		defer cancel()
+		accounts, err := s.accountRepo.ListSchedulableByGroupIDAndPlatform(fallbackCtx, *groupID, platform)
+		return accounts, false, err
+	}
 	useMixed := (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform
 	mode := s.resolveMode(platform, hasForcePlatform)
 	bucket := s.bucketFor(groupID, platform, mode)

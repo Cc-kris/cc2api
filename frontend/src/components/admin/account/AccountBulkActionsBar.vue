@@ -22,6 +22,13 @@
         {{ t('admin.accounts.bulkActions.clear') }}
       </button>
       </template>
+      <button
+        :disabled="selectingFiltered"
+        class="text-xs font-medium text-primary-700 hover:text-primary-800 disabled:opacity-50 dark:text-primary-300 dark:hover:text-primary-200"
+        @click="$emit('select-filtered')"
+      >
+        {{ t('admin.accounts.bulkActions.selectFiltered') }}
+      </button>
     </div>
     <div class="flex gap-2">
       <template v-if="selectedIds.length > 0">
@@ -41,5 +48,5 @@
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
-defineProps(['selectedIds']); defineEmits(['delete', 'edit-selected', 'edit-filtered', 'clear', 'select-page', 'toggle-schedulable', 'reset-status', 'refresh-token']); const { t } = useI18n()
+defineProps(['selectedIds', 'selectingFiltered']); defineEmits(['delete', 'edit-selected', 'edit-filtered', 'clear', 'select-page', 'select-filtered', 'toggle-schedulable', 'reset-status', 'refresh-token']); const { t } = useI18n()
 </script>
