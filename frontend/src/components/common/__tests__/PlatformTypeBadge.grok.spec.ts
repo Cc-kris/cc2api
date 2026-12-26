@@ -64,7 +64,7 @@ describe('PlatformTypeBadge Grok plans', () => {
 })
 
 describe('PlatformTypeBadge OpenAI authentication modes', () => {
-  it('distinguishes Agent Identity, PAT, and OAuth accounts', async () => {
+  it('distinguishes Agent Identity, PAT, Access Token, Mobile, and OAuth accounts', async () => {
     const wrapper = mount(PlatformTypeBadge, {
       props: {
         platform: 'openai',
@@ -78,6 +78,12 @@ describe('PlatformTypeBadge OpenAI authentication modes', () => {
     await wrapper.setProps({ authMode: 'personalAccessToken' })
     expect(wrapper.text()).toContain('PAT')
     expect(wrapper.text()).not.toContain('Agent Identity')
+
+    await wrapper.setProps({ authMode: 'access_token' })
+    expect(wrapper.text()).toContain('Access Token')
+
+    await wrapper.setProps({ authMode: 'mobile' })
+    expect(wrapper.text()).toContain('Mobile')
 
     await wrapper.setProps({ authMode: undefined })
     expect(wrapper.text()).toContain('OAuth')

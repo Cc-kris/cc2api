@@ -28,24 +28,77 @@
             :api-base-url="publicSettings?.api_base_url || ''"
             :custom-endpoints="publicSettings?.custom_endpoints || []"
           />
+          <div v-if="selectedIds.length" class="flex flex-wrap items-center gap-3 text-sm">
+            <span class="text-gray-600 dark:text-gray-300">
+              {{ t('keys.bulkEdit.selectedCount', { count: selectedIds.length }) }}
+            </span>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="loading"
+              data-test="bulk-edit-keys"
+              @click="showBulkEditModal = true"
+            >
+              {{ t('keys.bulkEdit.title') }}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="clearSelection">
+              {{ t('keys.bulkEdit.clearSelection') }}
+            </button>
+          </div>
         </div>
       </template>
 
       <template #actions>
         <div class="flex justify-end gap-3">
-        <button
-          @click="loadApiKeys"
-          :disabled="loading"
-          class="btn btn-secondary"
-          :title="t('common.refresh')"
-        >
-          <Icon name="refresh" size="md" :class="loading ? 'animate-spin' : ''" />
-        </button>
-        <button @click="showCreateModal = true" class="btn btn-primary" data-tour="keys-create-btn">
-          <Icon name="plus" size="md" class="mr-2" />
-          {{ t('keys.createKey') }}
-        </button>
-      </div>
+          <button
+            @click="loadApiKeys"
+            :disabled="loading"
+            class="btn btn-secondary"
+            :title="t('common.refresh')"
+          >
+            <Icon name="refresh" size="md" :class="loading ? 'animate-spin' : ''" />
+          </button>
+          <div class="relative" ref="columnDropdownRef">
+            <button
+              type="button"
+              @click="showColumnDropdown = !showColumnDropdown"
+              class="btn btn-secondary px-2 md:px-3"
+              :title="t('keys.columnSettings')"
+              data-test="keys-column-settings-btn"
+            >
+              <svg class="h-4 w-4 md:mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.5">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9 4.5v15m6-15v15m-10.875 0h15.75c.621 0 1.125-.504 1.125-1.125V5.625c0-.621-.504-1.125-1.125-1.125H4.125C3.504 4.5 3 5.004 3 5.625v12.75c0 .621.504 1.125 1.125 1.125z" />
+              </svg>
+              <span class="hidden md:inline">{{ t('keys.columnSettings') }}</span>
+            </button>
+            <div
+              v-if="showColumnDropdown"
+              data-test="keys-column-settings-menu"
+              class="absolute right-0 top-full z-50 mt-1 max-h-80 w-48 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-dark-600 dark:bg-dark-800"
+            >
+              <button
+                v-for="col in toggleableColumns"
+                :key="col.key"
+                type="button"
+                @click="toggleColumn(col.key)"
+                class="flex w-full items-center justify-between px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
+              >
+                <span>{{ col.label }}</span>
+                <Icon
+                  v-if="isColumnVisible(col.key)"
+                  name="check"
+                  size="sm"
+                  class="text-primary-500"
+                  :stroke-width="2"
+                />
+              </button>
+            </div>
+          </div>
+          <button @click="showCreateModal = true" class="btn btn-primary" data-tour="keys-create-btn">
+            <Icon name="plus" size="md" class="mr-2" />
+            {{ t('keys.createKey') }}
+          </button>
+        </div>
       </template>
 
       <template #table>
@@ -53,11 +106,43 @@
           :columns="columns"
           :data="apiKeys"
           :loading="loading"
+          row-key="id"
           :server-side-sort="true"
           default-sort-key="created_at"
           default-sort-order="desc"
           @sort="handleSort"
         >
+          <template #header-select>
+            <input
+              type="checkbox"
+              class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+              :checked="allVisibleKeysSelected"
+              :aria-label="t('keys.bulkEdit.title')"
+              @click.stop
+              @change="toggleAllVisibleKeys"
+            />
+          </template>
+
+          <template #cell-select="{ row }">
+            <input
+              type="checkbox"
+              class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+              :checked="selectedIds.includes(row.id)"
+              :aria-label="t('keys.bulkEdit.selectKey', { name: row.name })"
+              @click.stop
+              @change="toggleKeySelection(row.id)"
+            />
+          </template>
+
+          <template #cell-id="{ value }">
+            <span class="font-mono text-xs text-gray-500 dark:text-gray-400">#{{ value }}</span>
+          </template>
+
+          <template #cell-current_concurrency="{ value }">
+            <span class="tabular-nums text-sm text-gray-700 dark:text-gray-300">
+              {{ value === null || value === undefined ? '—' : value }}
+            </span>
+          </template>
           <template #cell-key="{ value, row }">
             <div class="flex items-center gap-2">
               <code class="code text-xs">
@@ -97,7 +182,7 @@
             </div>
           </template>
 
-          <template #cell-group="{ row }">
+          <template #cell-group_name="{ row }">
             <div class="group/dropdown relative">
               <button
                 :ref="(el) => setGroupButtonRef(row.id, el)"
@@ -921,6 +1006,14 @@
       </template>
     </BaseDialog>
 
+    <BulkEditKeysModal
+      :show="showBulkEditModal"
+      :selected-keys="selectedApiKeys"
+      :groups="groups"
+      @close="showBulkEditModal = false"
+      @updated="handleBulkUpdated"
+    />
+
     <!-- Delete Confirmation Dialog -->
     <ConfirmDialog
       :show="showDeleteDialog"
@@ -1089,12 +1182,14 @@
 	import { useAppStore } from '@/stores/app'
 	import { useOnboardingStore } from '@/stores/onboarding'
 	import { useClipboard } from '@/composables/useClipboard'
+import { useColumnSettings } from '@/composables/useColumnSettings'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 
 const { t } = useI18n()
 import { keysAPI, authAPI, usageAPI, userGroupsAPI } from '@/api'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
+import BulkEditKeysModal from '@/components/keys/BulkEditKeysModal.vue'
 	import DataTable from '@/components/common/DataTable.vue'
 	import Pagination from '@/components/common/Pagination.vue'
 	import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -1144,10 +1239,13 @@ const appStore = useAppStore()
 const onboardingStore = useOnboardingStore()
 const { copyToClipboard: clipboardCopy } = useClipboard()
 
-const columns = computed<Column[]>(() => [
+const allColumns = computed<Column[]>(() => [
+  { key: 'select', label: '', sortable: false },
   { key: 'name', label: t('common.name'), sortable: true },
+  { key: 'id', label: t('keys.id'), sortable: true },
   { key: 'key', label: t('keys.apiKey'), sortable: false },
-  { key: 'group', label: t('keys.group'), sortable: false },
+  { key: 'group_name', label: t('keys.group'), sortable: true },
+  { key: 'current_concurrency', label: t('keys.currentConcurrency'), sortable: true },
   { key: 'usage', label: t('keys.usage'), sortable: false },
   { key: 'rate_limit', label: t('keys.rateLimitColumn'), sortable: false },
   { key: 'expires_at', label: t('keys.expiresAt'), sortable: true },
@@ -1157,7 +1255,99 @@ const columns = computed<Column[]>(() => [
   { key: 'actions', label: t('common.actions'), sortable: false }
 ])
 
+const ALWAYS_VISIBLE_COLUMNS = new Set(['select', 'name', 'actions'])
+const DEFAULT_HIDDEN_COLUMNS = ['id', 'rate_limit', 'last_used_at']
+const HIDDEN_COLUMNS_KEY = 'keys.hiddenColumns'
+
+const {
+  loadSavedColumns,
+  toggleColumn,
+  isColumnVisible
+} = useColumnSettings({
+  storageKey: HIDDEN_COLUMNS_KEY,
+  versionKey: 'keys.hiddenColumns.version',
+  version: 3,
+  validColumnKeys: () => allColumns.value.map((col) => col.key),
+  alwaysVisibleColumns: ALWAYS_VISIBLE_COLUMNS,
+  defaultHiddenColumns: DEFAULT_HIDDEN_COLUMNS,
+  versionNewHiddenColumns: {
+    3: ['id']
+  }
+})
+
+const toggleableColumns = computed(() =>
+  allColumns.value.filter((col) => !ALWAYS_VISIBLE_COLUMNS.has(col.key))
+)
+
+const columns = computed<Column[]>(() =>
+  allColumns.value.filter((col) => isColumnVisible(col.key))
+)
+
 const apiKeys = ref<ApiKey[]>([])
+const selectedIds = ref<number[]>([])
+const retainedSelectedKeys = ref<Record<number, ApiKey>>({})
+const showBulkEditModal = ref(false)
+const showColumnDropdown = ref(false)
+const columnDropdownRef = ref<HTMLElement | null>(null)
+
+const selectedApiKeys = computed(() => {
+  const visibleMap = new Map(apiKeys.value.map((key) => [key.id, key]))
+  return selectedIds.value
+    .map((id) => visibleMap.get(id) ?? retainedSelectedKeys.value[id])
+    .filter((key): key is ApiKey => Boolean(key))
+})
+
+const allVisibleKeysSelected = computed(
+  () => apiKeys.value.length > 0 && apiKeys.value.every((key) => selectedIds.value.includes(key.id))
+)
+
+const clearSelection = () => {
+  selectedIds.value = []
+  retainedSelectedKeys.value = {}
+}
+
+const handleSelectionChange = (ids: Array<string | number>) => {
+  const visibleIds = new Set(apiKeys.value.map((key) => key.id))
+  selectedIds.value = [...new Set(ids.map(Number))].filter(
+    (id) => visibleIds.has(id) || Boolean(retainedSelectedKeys.value[id])
+  )
+}
+
+const toggleKeySelection = (id: number) => {
+  if (selectedIds.value.includes(id)) {
+    selectedIds.value = selectedIds.value.filter((selectedId) => selectedId !== id)
+    if (retainedSelectedKeys.value[id]) {
+      const next = { ...retainedSelectedKeys.value }
+      delete next[id]
+      retainedSelectedKeys.value = next
+    }
+  } else {
+    handleSelectionChange([...selectedIds.value, id])
+  }
+}
+
+const toggleAllVisibleKeys = () => {
+  if (allVisibleKeysSelected.value) {
+    clearSelection()
+  } else {
+    const retainedIds = Object.keys(retainedSelectedKeys.value).map(Number)
+    handleSelectionChange([...apiKeys.value.map((key) => key.id), ...retainedIds])
+  }
+}
+
+const handleBulkUpdated = (succeededIds: number[]) => {
+  const succeeded = new Set(succeededIds)
+  const previousMap = new Map(selectedApiKeys.value.map((key) => [key.id, key]))
+  const remainingIds = selectedIds.value.filter((id) => !succeeded.has(id))
+  const nextRetained: Record<number, ApiKey> = {}
+  for (const id of remainingIds) {
+    const snapshot = previousMap.get(id)
+    if (snapshot) nextRetained[id] = snapshot
+  }
+  retainedSelectedKeys.value = nextRetained
+  selectedIds.value = remainingIds
+  loadApiKeys()
+}
 const groups = ref<Group[]>([])
 const loading = ref(false)
 const submitting = ref(false)
@@ -1281,6 +1471,7 @@ const statusFilterOptions = computed(() => [
 ])
 
 const onFilterChange = () => {
+  clearSelection()
   pagination.value.page = 1
   loadApiKeys()
 }
@@ -1437,6 +1628,7 @@ const loadApiKeys = async () => {
     })
     if (signal.aborted) return
     apiKeys.value = response.items
+    handleSelectionChange(selectedIds.value)
     pagination.value.total = response.total
     pagination.value.pages = response.pages
     usageStats.value = {}
@@ -1494,17 +1686,20 @@ const closeUseKeyModal = () => {
 }
 
 const handlePageChange = (page: number) => {
+  clearSelection()
   pagination.value.page = page
   loadApiKeys()
 }
 
 const handlePageSizeChange = (pageSize: number) => {
+  clearSelection()
   pagination.value.page_size = pageSize
   pagination.value.page = 1
   loadApiKeys()
 }
 
 const handleSort = (key: string, order: 'asc' | 'desc') => {
+  clearSelection()
   sortState.value.sort_by = key
   sortState.value.sort_order = order
   pagination.value.page = 1
@@ -1603,6 +1798,9 @@ const closeGroupSelector = (event: MouseEvent) => {
   if (!target.closest('.group\\/dropdown') && !dropdownRef.value?.contains(target)) {
     groupSelectorKeyId.value = null
     dropdownPosition.value = null
+  }
+  if (columnDropdownRef.value && !columnDropdownRef.value.contains(target)) {
+    showColumnDropdown.value = false
   }
 }
 
@@ -1913,6 +2111,7 @@ function formatResetTime(resetAt: string | null): string {
 }
 
 onMounted(() => {
+  loadSavedColumns()
   loadApiKeys()
   loadGroups()
   loadUserGroupRates()

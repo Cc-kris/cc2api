@@ -18,6 +18,7 @@ vi.mock('@/api/admin', () => ({
       getAll: vi.fn().mockResolvedValue([]),
       getUsageSummary: vi.fn().mockResolvedValue([]),
       getCapacitySummary: vi.fn().mockResolvedValue([]),
+      getModelsListCandidates: vi.fn().mockResolvedValue([]),
       duplicate,
     },
     accounts: { list: vi.fn().mockResolvedValue({ items: [], total: 0 }), getById: vi.fn() },
@@ -107,5 +108,94 @@ describe('GroupsView duplicate', () => {
     await first
     await flushPromises()
     expect(vm.duplicatingGroupIds.has(7)).toBe(false)
+  })
+
+  it('ignores stale async Codex manifest account name resolution from a previous group (AC160)', async () => {
+    const { adminAPI } = await import('@/api/admin')
+    let resolveStale!: (value: unknown) => void
+    const getByIdMock = vi.mocked(adminAPI.accounts.getById)
+    getByIdMock.mockReset()
+    getByIdMock
+      .mockReturnValueOnce(new Promise((r) => { resolveStale = r }) as never)
+      .mockResolvedValueOnce({ id: 202, name: 'group-b-account' } as never)
+
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+
+    const groupA = {
+      ...sourceGroup,
+      id: 7,
+      name: 'Group A',
+      codex_models_manifest_config: { enabled: true, account_ids: [101], fallback_to_scheduler: false },
+    }
+    const groupB = {
+      ...sourceGroup,
+      id: 8,
+      name: 'Group B',
+      codex_models_manifest_config: { enabled: true, account_ids: [202], fallback_to_scheduler: false },
+    }
+
+    await vm.handleEdit(groupA)
+    await vm.handleEdit(groupB)
+    await flushPromises()
+
+    expect(vm.editCodexManifestAccountNames).toEqual({ 202: 'group-b-account' })
+
+    resolveStale({ id: 101, name: 'stale-group-a-account' })
+    await flushPromises()
+
+    expect(vm.editCodexManifestAccountNames).toEqual({ 202: 'group-b-account' })
+    expect(vm.editCodexManifestAccountNames[101]).toBeUndefined()
+  })
+
+  it('ignores overlapping handleEdit(groupA) completion after handleEdit(groupB) wins (AC160)', async () => {
+    const { adminAPI } = await import('@/api/admin')
+    let resolveStaleRouting!: (value: unknown) => void
+    const getByIdMock = vi.mocked(adminAPI.accounts.getById)
+    getByIdMock.mockReset()
+    getByIdMock.mockImplementation((id: number) => {
+      if (id === 301) return new Promise((r) => { resolveStaleRouting = r }) as never
+      if (id === 401) return Promise.resolve({ id: 401, name: 'group-b-routing-account' }) as never
+      if (id === 202) return Promise.resolve({ id: 202, name: 'group-b-manifest-account' }) as never
+      return Promise.resolve({ id, name: `acct-${id}` }) as never
+    })
+
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+
+    const groupA = {
+      ...sourceGroup,
+      id: 7,
+      name: 'Group A',
+      model_routing: { 'gpt-a': [301] },
+      codex_models_manifest_config: { enabled: true, account_ids: [101], fallback_to_scheduler: false },
+    }
+    const groupB = {
+      ...sourceGroup,
+      id: 8,
+      name: 'Group B',
+      model_routing: { 'gpt-b': [401] },
+      codex_models_manifest_config: { enabled: true, account_ids: [202], fallback_to_scheduler: true },
+    }
+
+    const editA = vm.handleEdit(groupA)
+    const editB = vm.handleEdit(groupB)
+    await editB
+    await flushPromises()
+
+    expect(vm.editCodexManifestConfig).toEqual(groupB.codex_models_manifest_config)
+    expect(vm.editModelRoutingRules).toHaveLength(1)
+    expect(vm.editModelRoutingRules[0].pattern).toBe('gpt-b')
+    expect(vm.editCodexManifestAccountNames).toEqual({ 202: 'group-b-manifest-account' })
+
+    // Late completion of groupA's convertApiFormatToRoutingRules must not overwrite groupB.
+    resolveStaleRouting({ id: 301, name: 'stale-group-a-routing-account' })
+    await editA
+    await flushPromises()
+
+    expect(vm.editCodexManifestConfig).toEqual(groupB.codex_models_manifest_config)
+    expect(vm.editModelRoutingRules).toHaveLength(1)
+    expect(vm.editModelRoutingRules[0].pattern).toBe('gpt-b')
+    expect(vm.editCodexManifestAccountNames).toEqual({ 202: 'group-b-manifest-account' })
   })
 })

@@ -9,25 +9,12 @@
           {{ t("admin.groups.codexModelsManifest.hint") }}
         </p>
       </div>
-      <button
-        type="button"
+      <Toggle
         data-testid="codex-manifest-toggle"
-        :class="[
-          'relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors',
-          config.enabled
-            ? 'bg-primary-500'
-            : 'bg-gray-300 dark:bg-dark-600',
-        ]"
         :aria-label="t('admin.groups.codexModelsManifest.enable')"
-        @click="emitUpdate({ enabled: !config.enabled })"
-      >
-        <span
-          :class="[
-            'inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform',
-            config.enabled ? 'translate-x-6' : 'translate-x-1',
-          ]"
-        />
-      </button>
+        :model-value="config.enabled"
+        @update:model-value="emitUpdate({ enabled: $event })"
+      />
     </div>
 
     <div v-if="config.enabled">
@@ -77,12 +64,20 @@
           @focus="onSearchFocus"
         />
         <div
-          v-if="showDropdown && (searchResults.length > 0 || searchKeyword.trim() !== '')"
+          v-if="showDropdown && (searchError || searchResults.length > 0 || searchKeyword.trim() !== '')"
           class="absolute z-50 mt-1 max-h-48 w-full overflow-auto rounded-lg border bg-white shadow-lg dark:border-dark-600 dark:bg-dark-800"
           data-testid="codex-manifest-dropdown"
         >
           <p
-            v-if="searchResults.length === 0"
+            v-if="searchError"
+            class="px-3 py-2 text-sm text-red-600 dark:text-red-400"
+            role="alert"
+            data-testid="codex-manifest-search-error"
+          >
+            {{ t("admin.groups.codexModelsManifest.searchFailed") }}
+          </p>
+          <p
+            v-else-if="searchResults.length === 0"
             class="px-3 py-2 text-sm text-gray-400"
             data-testid="codex-manifest-search-empty"
           >
@@ -115,31 +110,12 @@
             {{ t("admin.groups.codexModelsManifest.fallbackHint") }}
           </p>
         </div>
-        <button
-          type="button"
+        <Toggle
           data-testid="codex-manifest-fallback-toggle"
-          :class="[
-            'relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors',
-            config.fallback_to_scheduler
-              ? 'bg-primary-500'
-              : 'bg-gray-300 dark:bg-dark-600',
-          ]"
           :aria-label="t('admin.groups.codexModelsManifest.fallback')"
-          @click="
-            emitUpdate({
-              fallback_to_scheduler: !config.fallback_to_scheduler,
-            })
-          "
-        >
-          <span
-            :class="[
-              'inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform',
-              config.fallback_to_scheduler
-                ? 'translate-x-6'
-                : 'translate-x-1',
-            ]"
-          />
-        </button>
+          :model-value="config.fallback_to_scheduler"
+          @update:model-value="emitUpdate({ fallback_to_scheduler: $event })"
+        />
       </div>
 
       <p
@@ -158,9 +134,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { onMounted, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import Icon from "@/components/icons/Icon.vue";
+import Toggle from "@/components/common/Toggle.vue";
 import { useKeyedDebouncedSearch } from "@/composables/useKeyedDebouncedSearch";
 import { adminAPI } from "@/api/admin";
 import type { CodexModelsManifestConfig } from "@/types";
@@ -175,6 +152,8 @@ const props = defineProps<{
   modelValue: CodexModelsManifestConfig;
   /** 已选账号 ID → 名称映射；无法解析的 ID 以 #<id> 展示 */
   accountNames?: Record<number, string>;
+  /** 对话框打开代数变化时清空搜索/校验等临时状态 */
+  resetKey?: number | string;
 }>();
 
 const emit = defineEmits<{
@@ -183,14 +162,30 @@ const emit = defineEmits<{
 
 const { t } = useI18n();
 
+const cloneConfig = (value: CodexModelsManifestConfig): CodexModelsManifestConfig => ({
+  enabled: Boolean(value?.enabled),
+  account_ids: [...(value?.account_ids ?? [])],
+  fallback_to_scheduler: Boolean(value?.fallback_to_scheduler),
+});
+
+const configsEqual = (a: CodexModelsManifestConfig, b: CodexModelsManifestConfig): boolean =>
+  Boolean(a?.enabled) === Boolean(b?.enabled) &&
+  Boolean(a?.fallback_to_scheduler) === Boolean(b?.fallback_to_scheduler) &&
+  (a?.account_ids ?? []).length === (b?.account_ids ?? []).length &&
+  (a?.account_ids ?? []).every((id, index) => id === (b?.account_ids ?? [])[index]);
+
 // 本次会话内新选账号的名称缓存：props.accountNames 只覆盖打开对话框时已存的
 // ID，搜索新选的账号名称由组件自己记住，避免标签闪现 #<id>。
 const localNames = ref<Record<number, string>>({});
 
-const config = computed(() => props.modelValue);
+const config = ref<CodexModelsManifestConfig>(cloneConfig(props.modelValue));
+let lastEmittedValue: CodexModelsManifestConfig | null = null;
 
 const emitUpdate = (patch: Partial<CodexModelsManifestConfig>) => {
-  emit("update:modelValue", { ...props.modelValue, ...patch });
+  const next: CodexModelsManifestConfig = { ...config.value, ...patch };
+  lastEmittedValue = next;
+  config.value = cloneConfig(next);
+  emit("update:modelValue", next);
 };
 
 const accountLabel = (id: number) =>
@@ -198,6 +193,7 @@ const accountLabel = (id: number) =>
 
 const searchKeyword = ref("");
 const searchResults = ref<SimpleAccount[]>([]);
+const searchError = ref(false);
 const showDropdown = ref(false);
 const showValidationError = ref(false);
 const searchContainerRef = ref<HTMLElement | null>(null);
@@ -235,14 +231,17 @@ const searchRunner = useKeyedDebouncedSearch<SimpleAccount[]>({
     }));
   },
   onSuccess: (_key, result) => {
+    searchError.value = false;
     searchResults.value = result;
   },
   onError: () => {
     searchResults.value = [];
+    searchError.value = true;
   },
 });
 
 const searchAccounts = () => {
+  searchError.value = false;
   searchRunner.trigger("codex-manifest", searchKeyword.value);
 };
 
@@ -253,11 +252,46 @@ const onSearchFocus = () => {
   }
 };
 
+const resetTransientState = () => {
+  searchRunner.clearKey("codex-manifest");
+  searchKeyword.value = "";
+  searchResults.value = [];
+  searchError.value = false;
+  showDropdown.value = false;
+  showValidationError.value = false;
+  localNames.value = {};
+};
+
+watch(
+  () => props.modelValue,
+  (next) => {
+    const isOwnEcho =
+      lastEmittedValue !== null &&
+      (next === lastEmittedValue || configsEqual(next, lastEmittedValue));
+    config.value = cloneConfig(next);
+    if (isOwnEcho) {
+      lastEmittedValue = null;
+      return;
+    }
+    lastEmittedValue = null;
+    resetTransientState();
+  },
+);
+
+watch(
+  () => [props.groupId, props.resetKey],
+  () => {
+    lastEmittedValue = null;
+    config.value = cloneConfig(props.modelValue);
+    resetTransientState();
+  },
+);
+
 const selectAccount = (account: SimpleAccount) => {
-  if (props.modelValue.account_ids.includes(account.id)) return;
+  if (config.value.account_ids.includes(account.id)) return;
   localNames.value[account.id] = account.name;
   emitUpdate({
-    account_ids: [...props.modelValue.account_ids, account.id],
+    account_ids: [...config.value.account_ids, account.id],
   });
   searchKeyword.value = "";
   showDropdown.value = false;
@@ -266,7 +300,7 @@ const selectAccount = (account: SimpleAccount) => {
 
 const removeAccount = (id: number) => {
   emitUpdate({
-    account_ids: props.modelValue.account_ids.filter(
+    account_ids: config.value.account_ids.filter(
       (accountId) => accountId !== id,
     ),
   });
@@ -274,7 +308,7 @@ const removeAccount = (id: number) => {
 
 /** 校验：开启后至少一个账号。返回是否通过；不通过时展示错误提示。 */
 const validate = (): boolean => {
-  if (props.modelValue.enabled && props.modelValue.account_ids.length === 0) {
+  if (config.value.enabled && config.value.account_ids.length === 0) {
     showValidationError.value = true;
     return false;
   }
