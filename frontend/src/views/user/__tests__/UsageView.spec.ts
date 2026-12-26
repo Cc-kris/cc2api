@@ -916,4 +916,124 @@ describe('user UsageView tooltip', () => {
     expect(text).toContain('usage.imageOutputTokenPrice')
     expect(text).toContain('$30.0000 / 1M tokens')
   })
+
+  it('exports all 2500 rows across 3 pages of 1000 with 2s Retry-After backoff on page 2 and UTF-8 BOM (AC77)', async () => {
+    vi.useFakeTimers()
+    const makeRow = (index: number) => ({
+      request_id: `req-${index}`,
+      actual_cost: 0.00000123,
+      total_cost: 0.00000234,
+      rate_multiplier: 1,
+      service_tier: null,
+      input_cost: 0.000001,
+      output_cost: 0.000001,
+      cache_creation_cost: 0,
+      cache_read_cost: 0,
+      input_tokens: 10,
+      output_tokens: 5,
+      cache_creation_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_5m_tokens: 0,
+      cache_creation_1h_tokens: 0,
+      image_count: 0,
+      image_size: null,
+      first_token_ms: 10,
+      duration_ms: 100,
+      created_at: '2026-03-08T00:00:00Z',
+      model: `m-${index}`,
+      reasoning_effort: null,
+      requested_reasoning_effort: null,
+      api_key: { name: 'k' },
+    })
+
+    const page1 = Array.from({ length: 1000 }, (_, i) => makeRow(i + 1))
+    const page2 = Array.from({ length: 1000 }, (_, i) => makeRow(i + 1001))
+    const page3 = Array.from({ length: 500 }, (_, i) => makeRow(i + 2001))
+
+    query
+      .mockResolvedValueOnce({ items: page1.slice(0, 1), total: 2500, pages: 125 })
+      .mockResolvedValueOnce({ items: page1, total: 2500, pages: 3 })
+      .mockRejectedValueOnce({ status: 429, retry_after_seconds: 2, message: 'Too many requests' })
+      .mockResolvedValueOnce({ items: page2, total: 2500, pages: 3 })
+      .mockResolvedValueOnce({ items: page3, total: 2500, pages: 3 })
+
+    getStatsByDateRange.mockResolvedValue({
+      total_requests: 2500,
+      total_tokens: 37500,
+      total_cost: 1,
+      total_actual_cost: 0.5,
+      average_duration_ms: 100,
+    })
+    list.mockResolvedValue({ items: [] })
+
+    let exportedBlob: Blob | null = null
+    const originalCreateObjectURL = window.URL.createObjectURL
+    const originalRevokeObjectURL = window.URL.revokeObjectURL
+    window.URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+      exportedBlob = blob as Blob
+      return 'blob:usage-export-2500'
+    }) as typeof window.URL.createObjectURL
+    window.URL.revokeObjectURL = vi.fn(() => {}) as typeof window.URL.revokeObjectURL
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    try {
+      const wrapper = mount(UsageView, {
+        global: {
+          stubs: {
+            AppLayout: AppLayoutStub,
+            TablePageLayout: TablePageLayoutStub,
+            Pagination: true,
+            EmptyState: true,
+            Select: true,
+            DateRangePicker: true,
+            DataTable: DataTableStub,
+            Icon: true,
+            Teleport: true,
+          },
+        },
+      })
+      await flushPromises()
+
+      const setupState = (wrapper.vm as any).$?.setupState
+      const exportPromise = setupState.exportToCSV()
+      await flushPromises()
+
+      // Page 2 returned 429 with Retry-After: 2 -> must not call retry before 2s
+      expect(query).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(1999)
+      expect(query).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(1)
+      await exportPromise
+      vi.useRealTimers()
+
+      expect(query).toHaveBeenCalledTimes(5)
+      const exportCalls = query.mock.calls.slice(1).map((c) => c[0])
+      expect(exportCalls.map((c) => [c.page, c.page_size])).toEqual([
+        [1, 1000],
+        [2, 1000],
+        [2, 1000],
+        [3, 1000],
+      ])
+
+      const rawCsv = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result as ArrayBuffer)
+        reader.onerror = () => reject(reader.error)
+        reader.readAsArrayBuffer(exportedBlob as Blob)
+      })
+      const bytes = new Uint8Array(rawCsv)
+      expect(Array.from(bytes.slice(0, 3))).toEqual([0xef, 0xbb, 0xbf])
+      const lines = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes).trim().split('\n')
+      // 1 header + 2500 data rows
+      expect(lines).toHaveLength(2501)
+      expect(lines[1]).toContain(',m-1,')
+      expect(lines[2500]).toContain(',m-2500,')
+      expect(showSuccess).toHaveBeenCalled()
+    } finally {
+      window.URL.createObjectURL = originalCreateObjectURL
+      window.URL.revokeObjectURL = originalRevokeObjectURL
+      clickSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
 })

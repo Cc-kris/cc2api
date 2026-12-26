@@ -58,8 +58,8 @@ vi.mock('@/stores', () => ({
 
 vi.mock('@/api/auth', () => ({
   getPublicSettings: () => getPublicSettingsMock(),
-  isWeChatWebOAuthEnabled: () => false,
-  validatePromoCode: vi.fn(),
+  isWeChatWebOAuthEnabled: (s: any) => Boolean(s?.wechat_oauth_enabled),
+  validatePromoCode: vi.fn().mockResolvedValue({ valid: true, bonus_amount: 5 }),
   validateInvitationCode: vi.fn()
 }))
 
@@ -250,5 +250,47 @@ describe('RegisterView', () => {
 
     const wrapper = mountRegister()
     expect(wrapper.find('#promo_code').exists()).toBe(true)
+  })
+
+  it('forwards promoCode prop to all OAuth registration components', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      promo_code_enabled: true,
+      github_oauth_enabled: true,
+      google_oauth_enabled: true,
+      linuxdo_oauth_enabled: true,
+      wechat_oauth_enabled: true,
+      oidc_oauth_enabled: true,
+    })
+
+    const stubWithPromo = (name: string) => ({
+      name,
+      props: ['promoCode'],
+      template: `<div :data-testid="'oauth-' + '${name}'" :data-promo="promoCode" />`,
+    })
+
+    const wrapper = mount(RegisterView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
+          Icon: true,
+          TurnstileWidget: true,
+          LoginAgreementPrompt: true,
+          EmailOAuthButtons: stubWithPromo('email'),
+          LinuxDoOAuthSection: stubWithPromo('linuxdo'),
+          WechatOAuthSection: stubWithPromo('wechat'),
+          OidcOAuthSection: stubWithPromo('oidc'),
+          RouterLink: { template: '<a><slot /></a>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('#promo_code').setValue('SAVE20')
+    await flushPromises()
+
+    for (const name of ['email', 'linuxdo', 'wechat', 'oidc']) {
+      expect(wrapper.get(`[data-testid="oauth-${name}"]`).attributes('data-promo')).toBe('SAVE20')
+    }
   })
 })

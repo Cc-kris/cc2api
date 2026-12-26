@@ -5,11 +5,22 @@ import AnnouncementPopup from '../AnnouncementPopup.vue'
 import { useAnnouncementStore } from '@/stores/announcements'
 import type { UserAnnouncement } from '@/types'
 
+const { markReadMock, showErrorMock } = vi.hoisted(() => ({
+  markReadMock: vi.fn(),
+  showErrorMock: vi.fn(),
+}))
+
 vi.mock('@/api', () => ({
   announcementsAPI: {
     list: vi.fn(),
-    markRead: vi.fn().mockResolvedValue(undefined),
+    markRead: markReadMock,
   },
+}))
+
+vi.mock('@/stores/app', () => ({
+  useAppStore: () => ({
+    showError: showErrorMock,
+  }),
 }))
 
 vi.mock('vue-i18n', async (importOriginal) => {
@@ -25,6 +36,9 @@ vi.mock('vue-i18n', async (importOriginal) => {
 describe('AnnouncementPopup', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    markReadMock.mockReset()
+    showErrorMock.mockReset()
+    markReadMock.mockResolvedValue(undefined)
   })
 
   it('renders markdown and local rich-text content inside shared announcement-content wrapper', () => {
@@ -52,5 +66,37 @@ describe('AnnouncementPopup', () => {
     expect(contentEl.html()).toContain('<li>alpha</li>')
     expect(contentEl.html()).toContain('https://example.com/a.png')
     expect(contentEl.html()).toContain('const x = 1')
+  })
+
+  it('shows error feedback and keeps announcement unread when dismissPopup markRead fails', async () => {
+    const store = useAnnouncementStore()
+    const ann = {
+      id: 77,
+      title: 'Important',
+      content: 'Body',
+      notify_mode: 'popup',
+      read_at: null,
+      created_at: '2026-01-01T00:00:00Z',
+    } as UserAnnouncement
+    store.announcements = [ann]
+    store.currentPopup = ann
+    markReadMock.mockRejectedValueOnce(new Error('server error'))
+
+    const wrapper = mount(AnnouncementPopup, {
+      global: {
+        stubs: {
+          Teleport: true,
+          Transition: true,
+        },
+      },
+    })
+
+    await wrapper.get('button').trigger('click')
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(showErrorMock).toHaveBeenCalledWith('common.unknownError')
+    expect(store.announcements[0].read_at).toBeNull()
+    expect(store.unreadCount).toBe(1)
   })
 })

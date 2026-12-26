@@ -9,6 +9,7 @@ export const useAnnouncementStore = defineStore('announcements', () => {
   // State
   const announcements = ref<UserAnnouncement[]>([])
   const loading = ref(false)
+  const error = ref<string | null>(null)
   const lastFetchTime = ref(0)
   const popupQueue = ref<UserAnnouncement[]>([])
   const currentPopup = ref<UserAnnouncement | null>(null)
@@ -35,6 +36,7 @@ export const useAnnouncementStore = defineStore('announcements', () => {
 
     try {
       loading.value = true
+      error.value = null
       const all = await announcementsAPI.list(false)
       if (generation !== fetchGeneration) return
       announcements.value = all.slice(0, 20)
@@ -43,6 +45,7 @@ export const useAnnouncementStore = defineStore('announcements', () => {
       if (generation !== fetchGeneration) return
       // Revert throttle timestamp on failure so retry is allowed
       lastFetchTime.value = 0
+      error.value = err?.message || 'Failed to fetch announcements'
       console.error('Failed to fetch announcements:', err)
     } finally {
       if (generation === fetchGeneration) loading.value = false
@@ -75,18 +78,18 @@ export const useAnnouncementStore = defineStore('announcements', () => {
     shownPopupIds.add(currentPopup.value.id)
   }
 
-  async function dismissPopup() {
-    if (!currentPopup.value) return
+  async function dismissPopup(): Promise<boolean> {
+    if (!currentPopup.value) return true
     const id = currentPopup.value.id
     currentPopup.value = null
 
-    // Mark as read (fire-and-forget, UI already updated)
-    markAsRead(id)
+    const marked = await markAsRead(id)
 
     // Show next popup after a short delay
     if (popupQueue.value.length > 0) {
       setTimeout(() => showNextPopup(), 300)
     }
+    return marked
   }
 
   async function markAsRead(id: number): Promise<boolean> {
@@ -126,6 +129,7 @@ export const useAnnouncementStore = defineStore('announcements', () => {
   function reset() {
     fetchGeneration++
     announcements.value = []
+    error.value = null
     lastFetchTime.value = 0
     shownPopupIds = new Set()
     popupQueue.value = []
@@ -137,6 +141,7 @@ export const useAnnouncementStore = defineStore('announcements', () => {
     // State
     announcements,
     loading,
+    error,
     currentPopup,
     // Getters
     unreadCount,

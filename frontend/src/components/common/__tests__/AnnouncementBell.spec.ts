@@ -131,4 +131,43 @@ describe('AnnouncementBell', () => {
     expect(contentEl.html()).toContain('<li>item</li>')
     expect(contentEl.html()).toContain('<code>code</code>')
   })
+
+  it('shows error state and retry button on 500 fetch failure, preserves unreadCount, and recovers on retry', async () => {
+    const store = useAnnouncementStore()
+    const existing = makeAnnouncement(1)
+    store.announcements = [existing]
+    listMock
+      .mockRejectedValueOnce({ status: 500, message: 'Internal Server Error' })
+      .mockResolvedValueOnce([existing, makeAnnouncement(2)])
+
+    const wrapper = mount(AnnouncementBell, {
+      global: {
+        stubs: {
+          Icon: true,
+          Teleport: true,
+          Transition: true,
+        },
+      },
+    })
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    setupState.openModal()
+    await store.fetchAnnouncements(true)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="announcements-error"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('announcements.loadFailed')
+    expect(wrapper.text()).toContain('Internal Server Error')
+    expect(store.announcements[0].read_at).toBeNull()
+    expect(store.unreadCount).toBe(1)
+
+    await wrapper.get('[data-testid="announcements-retry-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(listMock).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="announcements-error"]').exists()).toBe(false)
+    expect(store.announcements).toHaveLength(2)
+    expect(store.unreadCount).toBe(2)
+    expect(markReadMock).not.toHaveBeenCalled()
+  })
 })

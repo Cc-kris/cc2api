@@ -54,4 +54,17 @@ describe('OAuth login sections', () => {
       params: { redirect: '/billing?plan=pro', promo_code: 'PROMO99' }
     })
   })
+
+  it('forwards trimmed promo code for OIDC OAuth signup', async () => {
+    const wrapper = mount(OidcOAuthSection, {
+      props: { affCode: 'AFF456', promoCode: '  OIDC10  ' }
+    })
+
+    await wrapper.get('button').trigger('click')
+
+    expect(wrapper.emitted('start')?.[0]?.[0]).toEqual({
+      provider: 'oidc',
+      params: { redirect: '/billing?plan=pro', promo_code: 'OIDC10' }
+    })
+  })
 })

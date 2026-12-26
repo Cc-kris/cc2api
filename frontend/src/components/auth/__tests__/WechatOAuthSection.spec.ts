@@ -229,4 +229,24 @@ describe('WechatOAuthSection', () => {
 
     expect(wrapper.text()).toContain('MOCK-NOT-CONFIGURED')
   })
+
+  it('forwards trimmed promo code in WeChat OAuth start params when provided', async () => {
+    seedPublicSettings({
+      wechat_oauth_open_enabled: true,
+      wechat_oauth_mp_enabled: false,
+    })
+    const wrapper = mount(WechatOAuthSection, {
+      props: { promoCode: '  WX50  ' },
+      global: {
+        plugins: [pinia],
+      },
+    })
+
+    await wrapper.get('button').trigger('click')
+
+    expect(wrapper.emitted('start')?.[0]?.[0]).toEqual({
+      provider: 'wechat',
+      params: { mode: 'open', redirect: '/billing?plan=pro', promo_code: 'WX50' },
+    })
+  })
 })

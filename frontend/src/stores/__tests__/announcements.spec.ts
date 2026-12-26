@@ -94,4 +94,36 @@ describe('useAnnouncementStore', () => {
     expect(store.announcements[2].read_at).toBeTruthy()
     expect(store.unreadCount).toBe(1)
   })
+
+  it('sets error on fetch failure without clearing items or unreadCount, and clears on retry success', async () => {
+    const store = useAnnouncementStore()
+    store.announcements = [makeAnnouncement(1)]
+    listMock
+      .mockRejectedValueOnce({ status: 500, message: 'Server down' })
+      .mockResolvedValueOnce([makeAnnouncement(1), makeAnnouncement(2)])
+
+    await store.fetchAnnouncements(true)
+    expect(store.error).toBe('Server down')
+    expect(store.announcements).toHaveLength(1)
+    expect(store.unreadCount).toBe(1)
+
+    await store.fetchAnnouncements(true)
+    expect(store.error).toBeNull()
+    expect(store.announcements).toHaveLength(2)
+    expect(store.unreadCount).toBe(2)
+  })
+
+  it('dismissPopup awaits markAsRead and returns false on failure without marking read', async () => {
+    const store = useAnnouncementStore()
+    const ann = makeAnnouncement(10, { notify_mode: 'popup' })
+    store.announcements = [ann]
+    store.currentPopup = ann
+    markReadMock.mockRejectedValueOnce(new Error('offline'))
+
+    const ok = await store.dismissPopup()
+    expect(ok).toBe(false)
+    expect(store.currentPopup).toBeNull()
+    expect(store.announcements[0].read_at).toBeNull()
+    expect(store.unreadCount).toBe(1)
+  })
 })
