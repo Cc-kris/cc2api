@@ -530,4 +530,81 @@ describe('PaymentView V10 checkout features', () => {
 
     expect(wrapper.text()).toContain('payment.allDisabled')
   })
+
+  it('keeps checkoutReady false and blocks submission when initial getCheckoutInfo rejects', async () => {
+    getCheckoutInfo.mockRejectedValueOnce(new Error('checkout load failed'))
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      checkoutReady: boolean
+      canSubmit: boolean
+      canSubmitSubscription: boolean
+      handleSubmitRecharge: () => Promise<void>
+      confirmSubscribe: () => Promise<void>
+    }
+    expect(showError).toHaveBeenCalledTimes(1)
+    expect(vm.checkoutReady).toBe(false)
+    expect(vm.canSubmit).toBe(false)
+    expect(vm.canSubmitSubscription).toBe(false)
+    expect(fetchActiveSubscriptions).not.toHaveBeenCalled()
+
+    await vm.handleSubmitRecharge()
+    await vm.confirmSubscribe()
+    expect(createOrder).not.toHaveBeenCalled()
+  })
+
+  it('resets checkoutReady to false and blocks submission when reload getCheckoutInfo rejects after prior success', async () => {
+    getCheckoutInfo
+      .mockResolvedValueOnce(checkoutInfoWithPlansFixture())
+      .mockRejectedValueOnce(new Error('checkout reload failed'))
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      checkoutReady: boolean
+      canSubmit: boolean
+      canSubmitSubscription: boolean
+      amount: number | null
+      selectedPlan: unknown
+      loadCheckoutInfo: () => Promise<void>
+      handleSubmitRecharge: () => Promise<void>
+      confirmSubscribe: () => Promise<void>
+    }
+    expect(vm.checkoutReady).toBe(true)
+    vm.amount = 100
+    await flushPromises()
+    expect(vm.canSubmit).toBe(true)
+
+    // Reload fails -> checkoutReady MUST flip back to false and block order submission
+    await vm.loadCheckoutInfo()
+    await flushPromises()
+
+    expect(showError).toHaveBeenCalledTimes(1)
+    expect(vm.checkoutReady).toBe(false)
+    expect(vm.canSubmit).toBe(false)
+    expect(vm.canSubmitSubscription).toBe(false)
+
+    await vm.handleSubmitRecharge()
+    await vm.confirmSubscribe()
+    expect(createOrder).not.toHaveBeenCalled()
+  })
 })

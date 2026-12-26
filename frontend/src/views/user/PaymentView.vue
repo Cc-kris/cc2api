@@ -888,7 +888,7 @@ async function handleSubmitRecharge() {
 }
 
 async function confirmSubscribe() {
-  if (!selectedPlan.value || submitting.value) return
+  if (!canSubmitSubscription.value || !selectedPlan.value || submitting.value) return
   await createOrder(selectedPlan.value.price, 'subscription', selectedPlan.value.id)
 }
 
@@ -1221,7 +1221,9 @@ async function resumeWechatPaymentFromQuery() {
   }
 }
 
-onMounted(async () => {
+async function loadCheckoutInfo() {
+  checkoutReady.value = false
+  loading.value = true
   try {
     const res = await paymentAPI.getCheckoutInfo()
     checkout.value = {
@@ -1292,11 +1294,21 @@ onMounted(async () => {
         activeTab.value = 'recharge'
       }
     }
-  } catch (err: unknown) { appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))) }
-  finally { loading.value = false }
+  } catch (err: unknown) {
+    checkoutReady.value = false
+    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(async () => {
+  await loadCheckoutInfo()
   // Fetch active subscriptions only when subscriptions are enabled (uses cache, non-blocking)
-  if (isSubscriptionEnabled.value) {
+  if (checkoutReady.value && isSubscriptionEnabled.value) {
     subscriptionStore.fetchActiveSubscriptions().catch(() => {})
   }
 })
+
+defineExpose({ loadCheckoutInfo, checkoutReady, canSubmit, canSubmitSubscription })
 </script>
