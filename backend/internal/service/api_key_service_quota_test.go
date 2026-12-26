@@ -95,7 +95,7 @@ func (s *quotaBaseAPIKeyRepoStub) GetByKey(context.Context, string) (*APIKey, er
 func (s *quotaBaseAPIKeyRepoStub) GetByKeyForAuth(context.Context, string) (*APIKey, error) {
 	panic("unexpected GetByKeyForAuth call")
 }
-func (s *quotaBaseAPIKeyRepoStub) Update(context.Context, *APIKey) error {
+func (s *quotaBaseAPIKeyRepoStub) Update(context.Context, *APIKey, APIKeyUpdateFields) error {
 	panic("unexpected Update call")
 }
 func (s *quotaBaseAPIKeyRepoStub) Delete(context.Context, int64) error {
@@ -170,4 +170,105 @@ func TestAPIKeyService_UpdateQuotaUsed_UsesAtomicStatePath(t *testing.T) {
 	require.Equal(t, 1, repo.stateCalls)
 	require.Equal(t, 0, repo.getByIDCalls, "fast path should not re-read API key by id")
 	require.Equal(t, []string{svc.authCacheKey("sk-test-quota")}, cache.deleteAuthKeys)
+}
+
+func TestAPIKeyService_Update_ReactivatesQuotaExhaustedWhenQuotaUnlimited(t *testing.T) {
+	tests := []struct {
+		name           string
+		initialStatus  string
+		quota          float64
+		wantErr        error
+		wantStatus     string
+		wantUpdateCall bool
+		wantFields     APIKeyUpdateFields
+	}{
+		{
+			name:           "quota 0 (unlimited) reactivates exhausted key",
+			initialStatus:  StatusAPIKeyQuotaExhausted,
+			quota:          0,
+			wantStatus:     StatusActive,
+			wantUpdateCall: true,
+			wantFields:     APIKeyUpdateFields{Quota: true, Status: true},
+		},
+		{
+			name:           "negative quota -1 rejected by validation before repo access",
+			initialStatus:  StatusAPIKeyQuotaExhausted,
+			quota:          -1,
+			wantErr:        ErrAPIKeyLimitInvalid,
+			wantUpdateCall: false,
+		},
+		{
+			name:           "finite quota 10 below used 12 stays quota_exhausted",
+			initialStatus:  StatusAPIKeyQuotaExhausted,
+			quota:          10,
+			wantStatus:     StatusAPIKeyQuotaExhausted,
+			wantUpdateCall: true,
+			wantFields:     APIKeyUpdateFields{Quota: true},
+		},
+		{
+			name:           "finite quota 12 equal to used 12 stays quota_exhausted",
+			initialStatus:  StatusAPIKeyQuotaExhausted,
+			quota:          12,
+			wantStatus:     StatusAPIKeyQuotaExhausted,
+			wantUpdateCall: true,
+			wantFields:     APIKeyUpdateFields{Quota: true},
+		},
+		{
+			name:           "finite quota 13 above used 12 reactivates exhausted key",
+			initialStatus:  StatusAPIKeyQuotaExhausted,
+			quota:          13,
+			wantStatus:     StatusActive,
+			wantUpdateCall: true,
+			wantFields:     APIKeyUpdateFields{Quota: true, Status: true},
+		},
+		{
+			name:           "disabled key set to unlimited does not auto-activate",
+			initialStatus:  StatusDisabled,
+			quota:          0,
+			wantStatus:     StatusDisabled,
+			wantUpdateCall: true,
+			wantFields:     APIKeyUpdateFields{Quota: true},
+		},
+		{
+			name:           "expired key raised above used does not auto-activate",
+			initialStatus:  StatusAPIKeyExpired,
+			quota:          13,
+			wantStatus:     StatusAPIKeyExpired,
+			wantUpdateCall: true,
+			wantFields:     APIKeyUpdateFields{Quota: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &apiKeyRepoStub{
+				apiKey: &APIKey{
+					ID:        10,
+					UserID:    7,
+					Key:       "sk-test-unlimited",
+					Status:    tt.initialStatus,
+					Quota:     10,
+					QuotaUsed: 12,
+				},
+			}
+			svc := &APIKeyService{apiKeyRepo: repo}
+			quota := tt.quota
+
+			updated, err := svc.Update(context.Background(), 10, 7, UpdateAPIKeyRequest{Quota: &quota})
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.Nil(t, updated)
+				require.Empty(t, repo.updatedKeys)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.wantStatus, updated.Status)
+			require.Equal(t, tt.quota, updated.Quota)
+			require.Len(t, repo.updatedKeys, 1)
+			require.Equal(t, tt.wantStatus, repo.updatedKeys[0].Status)
+			require.Equal(t, tt.quota, repo.updatedKeys[0].Quota)
+			require.Equal(t, []APIKeyUpdateFields{tt.wantFields}, repo.updatedFields)
+		})
+	}
 }

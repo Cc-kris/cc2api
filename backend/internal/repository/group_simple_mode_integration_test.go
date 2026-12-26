@@ -187,7 +187,7 @@ func TestSimpleModeGroupDeletePostgres(t *testing.T) {
 				return err
 			}
 			key.GroupID = &id
-			return newAPIKeyRepositoryWithSQL(client, client).Update(ctx, key)
+			return newAPIKeyRepositoryWithSQL(client, client).Update(ctx, key, service.APIKeyUpdateFields{GroupID: true})
 		}},
 		{"key_replace", liveGroupLock, service.ErrGroupNotFound, func(ctx context.Context, client *dbent.Client, id int64) error {
 			if _, err := createKey(ctx, client, id, &oldGroupID); err != nil {
@@ -205,7 +205,7 @@ func TestSimpleModeGroupDeletePostgres(t *testing.T) {
 				return err
 			}
 			key.GroupID = &id
-			return newAPIKeyRepositoryWithSQL(client, client).Update(ctx, key)
+			return newAPIKeyRepositoryWithSQL(client, client).Update(ctx, key, service.APIKeyUpdateFields{GroupID: true})
 		}},
 	}
 	for _, binder := range binders {
@@ -249,14 +249,14 @@ func TestSimpleModeGroupDeletePostgres(t *testing.T) {
 		_, err := groups.DeleteCascade(ctx, id)
 		require.NoError(t, err)
 		key.Name = "after"
-		require.NoError(t, keys.Update(ctx, key))
+		require.NoError(t, keys.Update(ctx, key, service.APIKeyUpdateFields{Name: true, GroupID: true}))
 		var name string
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT name FROM api_keys WHERE id = $1 AND group_id = $2", key.ID, id).Scan(&name))
 		require.Equal(t, "after", name)
 		other := &service.APIKey{UserID: 1, Key: "fixture-unbound", Name: "unbound", Status: service.StatusActive}
 		require.NoError(t, keys.Create(ctx, other))
 		other.GroupID = &id
-		require.Error(t, keys.Update(ctx, other))
+		require.Error(t, keys.Update(ctx, other, service.APIKeyUpdateFields{GroupID: true}))
 		var unbound bool
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT group_id IS NULL FROM api_keys WHERE id = $1", other.ID).Scan(&unbound))
 		require.True(t, unbound)

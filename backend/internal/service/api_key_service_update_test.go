@@ -26,7 +26,7 @@ func (s *apiKeyUpdateRepoStub) GetByID(_ context.Context, id int64) (*APIKey, er
 	return &clone, nil
 }
 
-func (s *apiKeyUpdateRepoStub) Update(_ context.Context, key *APIKey) error {
+func (s *apiKeyUpdateRepoStub) Update(_ context.Context, key *APIKey, _ APIKeyUpdateFields) error {
 	clone := *key
 	s.updated = append(s.updated, &clone)
 	return nil

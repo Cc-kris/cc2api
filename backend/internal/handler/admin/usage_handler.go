@@ -400,7 +400,7 @@ func (h *UsageHandler) SearchAPIKeys(c *gin.Context) {
 	var userID int64
 	if userIDStr != "" {
 		id, err := strconv.ParseInt(userIDStr, 10, 64)
-		if err != nil {
+		if err != nil || id <= 0 {
 			response.BadRequest(c, "Invalid user_id")
 			return
 		}

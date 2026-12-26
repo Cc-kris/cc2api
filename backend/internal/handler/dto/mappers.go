@@ -120,6 +120,10 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		User:          UserFromServiceShallow(k.User),
 		Group:         GroupFromServiceShallow(k.Group),
 	}
+	if k.LastUsedIP != nil {
+		v := *k.LastUsedIP
+		out.LastUsedIP = &v
+	}
 	if k.CurrentConcurrency != nil {
 		v := *k.CurrentConcurrency
 		out.CurrentConcurrency = &v

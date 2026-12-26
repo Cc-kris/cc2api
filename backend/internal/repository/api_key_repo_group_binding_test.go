@@ -56,7 +56,7 @@ func TestAPIKeyRepository_UpdateGroupBinding_SQLite(t *testing.T) {
 	require.NoError(t, repo.Create(ctx, key))
 
 	key.GroupID = &liveGroup.ID
-	require.NoError(t, repo.Update(ctx, key))
+	require.NoError(t, repo.Update(ctx, key, service.APIKeyUpdateFields{GroupID: true}))
 	got, err := repo.GetByID(ctx, key.ID)
 	require.NoError(t, err)
 	require.Equal(t, &liveGroup.ID, got.GroupID)
@@ -71,7 +71,7 @@ func TestAPIKeyRepository_UpdateGroupBinding_SQLite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key.GroupID, key.Name = &tc.id, "must not be saved"
-			require.ErrorIs(t, repo.Update(ctx, key), tc.werr)
+			require.ErrorIs(t, repo.Update(ctx, key, service.APIKeyUpdateFields{GroupID: true, Name: true}), tc.werr)
 			got, err := repo.GetByID(ctx, key.ID)
 			require.NoError(t, err)
 			require.Equal(t, &liveGroup.ID, got.GroupID)
@@ -82,7 +82,7 @@ func TestAPIKeyRepository_UpdateGroupBinding_SQLite(t *testing.T) {
 	// Existing attachments to a soft-deleted group remain editable, unlike new bindings.
 	client.Group.UpdateOneID(liveGroup.ID).SetDeletedAt(time.Now()).SaveX(ctx)
 	key.GroupID, key.Name = &liveGroup.ID, "renamed"
-	require.NoError(t, repo.Update(ctx, key))
+	require.NoError(t, repo.Update(ctx, key, service.APIKeyUpdateFields{GroupID: true, Name: true}))
 	stored := client.APIKey.GetX(ctx, key.ID)
 	require.Equal(t, &liveGroup.ID, stored.GroupID)
 	require.Equal(t, "renamed", stored.Name)
@@ -99,6 +99,6 @@ func TestAPIKeyRepository_UpdateGroupBinding_PostgresKeepsShareLock(t *testing.T
 	mock.ExpectQuery("SELECT deleted_at IS NULL FROM groups WHERE id = $1 FOR SHARE").WithArgs(groupID).
 		WillReturnRows(sqlmock.NewRows([]string{"live"}))
 	mock.ExpectRollback()
-	require.ErrorIs(t, repo.Update(context.Background(), &service.APIKey{GroupID: &groupID}), service.ErrGroupNotFound)
+	require.ErrorIs(t, repo.Update(context.Background(), &service.APIKey{GroupID: &groupID}, service.APIKeyUpdateFields{GroupID: true}), service.ErrGroupNotFound)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
