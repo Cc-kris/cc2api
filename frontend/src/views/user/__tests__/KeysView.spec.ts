@@ -542,4 +542,53 @@ describe('KeysView column settings, concurrency, and bulk editing (AC13, AC15, A
     await flushPromises()
     expect(wrapper.find('[data-test="bulk-edit-keys"]').exists()).toBe(false)
   })
+
+  it('retains a failed deleted key ID and snapshot across refresh after partial bulk update (AC17)', async () => {
+    const initialItems = [
+      { ...fixtureKey, id: 1, name: 'First' },
+      { ...fixtureKey, id: 2, name: 'Second' },
+      { ...fixtureKey, id: 3, name: 'Deleted' }
+    ] as ApiKey[]
+    const refreshedItems = [
+      { ...fixtureKey, id: 1, name: 'First' },
+      { ...fixtureKey, id: 2, name: 'Second' }
+    ] as ApiKey[]
+    vi.mocked(keysAPI.list)
+      .mockResolvedValueOnce({ items: initialItems, total: 3, page: 1, page_size: 20, pages: 1 })
+      .mockResolvedValueOnce({ items: refreshedItems, total: 2, page: 1, page_size: 20, pages: 1 })
+
+    const wrapper = await mountKeys()
+    await wrapper.get('[data-test="select-all"] input').setValue(true)
+    await wrapper.get('[data-test="bulk-edit-keys"]').trigger('click')
+
+    const modal = wrapper.findComponent({ name: 'BulkEditKeysModal' })
+    expect((modal.props('selectedKeys') as ApiKey[]).map(k => k.id)).toEqual([1, 2, 3])
+
+    // Keys 1 and 2 succeed; key 3 failed and is no longer returned by the refreshed list.
+    modal.vm.$emit('updated', [1, 2])
+    await flushPromises()
+
+    expect(keysAPI.list).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-test="bulk-edit-keys"]').exists()).toBe(true)
+    expect((modal.props('selectedKeys') as ApiKey[]).map(k => k.id)).toEqual([3])
+    expect((modal.props('selectedKeys') as ApiKey[])[0].name).toBe('Deleted')
+  })
+
+  it('resets hidden columns to defaults cleanly when localStorage.setItem throws during load (AC13)', async () => {
+    localStorage.setItem('keys.hiddenColumns', JSON.stringify(['status']))
+    localStorage.setItem('keys.hiddenColumns.version', '2')
+    const setItemSpy = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError')
+    })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const wrapper = await mountKeys()
+    const visibleCols = wrapper.get('[data-test="columns"]').text().split(',')
+    expect(visibleCols).toContain('status')
+    expect(visibleCols).not.toContain('id')
+    expect(visibleCols).not.toContain('rate_limit')
+    expect(visibleCols).not.toContain('last_used_at')
+
+    setItemSpy.mockRestore()
+  })
 })

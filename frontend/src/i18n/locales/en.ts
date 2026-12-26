@@ -2845,6 +2845,7 @@ export default {
         accounts: 'Pinned accounts',
         searchPlaceholder: 'Search accounts (OpenAI accounts in this group)',
         searchEmpty: 'No matching accounts',
+        searchFailed: 'Failed to search accounts. Please try again.',
         fallback: 'Fall back to the scheduler when all pinned accounts are unavailable',
         fallbackHint: 'Off: return 503 / the upstream error. On: fall back to the existing scheduler path.',
         selectAtLeastOne: 'Select at least one account after enabling pinned accounts'

@@ -64,12 +64,20 @@
           @focus="onSearchFocus"
         />
         <div
-          v-if="showDropdown && (searchResults.length > 0 || searchKeyword.trim() !== '')"
+          v-if="showDropdown && (searchError || searchResults.length > 0 || searchKeyword.trim() !== '')"
           class="absolute z-50 mt-1 max-h-48 w-full overflow-auto rounded-lg border bg-white shadow-lg dark:border-dark-600 dark:bg-dark-800"
           data-testid="codex-manifest-dropdown"
         >
           <p
-            v-if="searchResults.length === 0"
+            v-if="searchError"
+            class="px-3 py-2 text-sm text-red-600 dark:text-red-400"
+            role="alert"
+            data-testid="codex-manifest-search-error"
+          >
+            {{ t("admin.groups.codexModelsManifest.searchFailed") }}
+          </p>
+          <p
+            v-else-if="searchResults.length === 0"
             class="px-3 py-2 text-sm text-gray-400"
             data-testid="codex-manifest-search-empty"
           >
@@ -160,22 +168,22 @@ const cloneConfig = (value: CodexModelsManifestConfig): CodexModelsManifestConfi
   fallback_to_scheduler: Boolean(value?.fallback_to_scheduler),
 });
 
+const configsEqual = (a: CodexModelsManifestConfig, b: CodexModelsManifestConfig): boolean =>
+  Boolean(a?.enabled) === Boolean(b?.enabled) &&
+  Boolean(a?.fallback_to_scheduler) === Boolean(b?.fallback_to_scheduler) &&
+  (a?.account_ids ?? []).length === (b?.account_ids ?? []).length &&
+  (a?.account_ids ?? []).every((id, index) => id === (b?.account_ids ?? [])[index]);
+
 // 本次会话内新选账号的名称缓存：props.accountNames 只覆盖打开对话框时已存的
 // ID，搜索新选的账号名称由组件自己记住，避免标签闪现 #<id>。
 const localNames = ref<Record<number, string>>({});
 
 const config = ref<CodexModelsManifestConfig>(cloneConfig(props.modelValue));
-
-watch(
-  () => props.modelValue,
-  (next) => {
-    config.value = cloneConfig(next);
-  },
-  { deep: true },
-);
+let lastEmittedValue: CodexModelsManifestConfig | null = null;
 
 const emitUpdate = (patch: Partial<CodexModelsManifestConfig>) => {
   const next: CodexModelsManifestConfig = { ...config.value, ...patch };
+  lastEmittedValue = next;
   config.value = cloneConfig(next);
   emit("update:modelValue", next);
 };
@@ -185,6 +193,7 @@ const accountLabel = (id: number) =>
 
 const searchKeyword = ref("");
 const searchResults = ref<SimpleAccount[]>([]);
+const searchError = ref(false);
 const showDropdown = ref(false);
 const showValidationError = ref(false);
 const searchContainerRef = ref<HTMLElement | null>(null);
@@ -222,14 +231,17 @@ const searchRunner = useKeyedDebouncedSearch<SimpleAccount[]>({
     }));
   },
   onSuccess: (_key, result) => {
+    searchError.value = false;
     searchResults.value = result;
   },
   onError: () => {
     searchResults.value = [];
+    searchError.value = true;
   },
 });
 
 const searchAccounts = () => {
+  searchError.value = false;
   searchRunner.trigger("codex-manifest", searchKeyword.value);
 };
 
@@ -244,14 +256,32 @@ const resetTransientState = () => {
   searchRunner.clearKey("codex-manifest");
   searchKeyword.value = "";
   searchResults.value = [];
+  searchError.value = false;
   showDropdown.value = false;
   showValidationError.value = false;
   localNames.value = {};
 };
 
 watch(
+  () => props.modelValue,
+  (next) => {
+    const isOwnEcho =
+      lastEmittedValue !== null &&
+      (next === lastEmittedValue || configsEqual(next, lastEmittedValue));
+    config.value = cloneConfig(next);
+    if (isOwnEcho) {
+      lastEmittedValue = null;
+      return;
+    }
+    lastEmittedValue = null;
+    resetTransientState();
+  },
+);
+
+watch(
   () => [props.groupId, props.resetKey],
   () => {
+    lastEmittedValue = null;
     config.value = cloneConfig(props.modelValue);
     resetTransientState();
   },

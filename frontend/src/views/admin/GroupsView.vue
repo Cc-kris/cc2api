@@ -5062,12 +5062,19 @@ const handleEdit = async (group: SimpleModeGroupResponse) => {
     account_ids: [...(savedCodexManifestConfig.account_ids ?? [])],
     fallback_to_scheduler: savedCodexManifestConfig.fallback_to_scheduler ?? false,
   };
-  editCodexManifestGeneration.value += 1;
+  const generation = ++editCodexManifestGeneration.value;
+  const groupId = group.id;
   editCodexManifestAccountNames.value = {};
   for (const id of editCodexManifestConfig.value.account_ids) {
     adminAPI.accounts
       .getById(id)
       .then((account) => {
+        if (
+          editCodexManifestGeneration.value !== generation ||
+          editingGroup.value?.id !== groupId
+        ) {
+          return;
+        }
         editCodexManifestAccountNames.value = {
           ...editCodexManifestAccountNames.value,
           [id]: account.name,

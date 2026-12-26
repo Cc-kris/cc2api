@@ -255,4 +255,49 @@ describe("CodexManifestAccountsField", () => {
     expect(wrapper.get('[data-testid="codex-manifest-fallback-toggle"]').attributes("aria-checked")).toBe("true");
     wrapper.unmount();
   });
+
+  it("clears transient search and validation state on external modelValue replacement alone (AC160)", async () => {
+    vi.mocked(adminAPI.accounts.list).mockResolvedValue({
+      items: [{ id: 12, name: "acct-twelve" }],
+    } as never);
+    const wrapper = mountField(enabledConfig());
+
+    const search = wrapper.get('[data-testid="codex-manifest-search"]');
+    await search.trigger("focus");
+    await search.setValue("acct");
+    vi.advanceTimersByTime(300);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="codex-manifest-dropdown"]').exists()).toBe(true);
+    expect(wrapper.vm.validate()).toBe(false);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="codex-manifest-validation-error"]').exists()).toBe(true);
+
+    // Replace modelValue without changing groupId or resetKey.
+    await wrapper.setProps({
+      modelValue: { enabled: true, account_ids: [88], fallback_to_scheduler: false },
+    });
+    await flushPromises();
+
+    expect((wrapper.get('[data-testid="codex-manifest-search"]').element as HTMLInputElement).value).toBe("");
+    expect(wrapper.find('[data-testid="codex-manifest-dropdown"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="codex-manifest-validation-error"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="codex-manifest-selected-tags"]').text()).toContain("#88");
+    wrapper.unmount();
+  });
+
+  it("surfaces a search error alert instead of an empty state when account search fails", async () => {
+    vi.mocked(adminAPI.accounts.list).mockRejectedValueOnce(new Error("network down"));
+    const wrapper = mountField(enabledConfig());
+
+    const search = wrapper.get('[data-testid="codex-manifest-search"]');
+    await search.trigger("focus");
+    vi.advanceTimersByTime(300);
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="codex-manifest-search-error"]').text()).toBe(
+      "admin.groups.codexModelsManifest.searchFailed",
+    );
+    expect(wrapper.find('[data-testid="codex-manifest-search-empty"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
 });

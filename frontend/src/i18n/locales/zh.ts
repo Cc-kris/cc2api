@@ -2928,6 +2928,7 @@ export default {
         accounts: '选定账号',
         searchPlaceholder: '搜索账号（当前分组内 OpenAI 账号）',
         searchEmpty: '未找到匹配账号',
+        searchFailed: '搜索账号失败，请重试。',
         fallback: '选定账号全部不可用时回退调度器',
         fallbackHint: '关闭时返回 503 / 上游错误；开启时回退到现有调度器选账路径。',
         selectAtLeastOne: '开启固定账号后至少选择一个账号'

@@ -41,7 +41,7 @@
             >
               {{ t('keys.bulkEdit.title') }}
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" @click="selectedIds = []">
+            <button type="button" class="btn btn-secondary btn-sm" @click="clearSelection">
               {{ t('keys.bulkEdit.clearSelection') }}
             </button>
           </div>
@@ -1285,26 +1285,42 @@ const columns = computed<Column[]>(() =>
 
 const apiKeys = ref<ApiKey[]>([])
 const selectedIds = ref<number[]>([])
+const retainedSelectedKeys = ref<Record<number, ApiKey>>({})
 const showBulkEditModal = ref(false)
 const showColumnDropdown = ref(false)
 const columnDropdownRef = ref<HTMLElement | null>(null)
 
-const selectedApiKeys = computed(() =>
-  apiKeys.value.filter((key) => selectedIds.value.includes(key.id))
-)
+const selectedApiKeys = computed(() => {
+  const visibleMap = new Map(apiKeys.value.map((key) => [key.id, key]))
+  return selectedIds.value
+    .map((id) => visibleMap.get(id) ?? retainedSelectedKeys.value[id])
+    .filter((key): key is ApiKey => Boolean(key))
+})
 
 const allVisibleKeysSelected = computed(
   () => apiKeys.value.length > 0 && apiKeys.value.every((key) => selectedIds.value.includes(key.id))
 )
 
+const clearSelection = () => {
+  selectedIds.value = []
+  retainedSelectedKeys.value = {}
+}
+
 const handleSelectionChange = (ids: Array<string | number>) => {
   const visibleIds = new Set(apiKeys.value.map((key) => key.id))
-  selectedIds.value = [...new Set(ids.map(Number))].filter((id) => visibleIds.has(id))
+  selectedIds.value = [...new Set(ids.map(Number))].filter(
+    (id) => visibleIds.has(id) || Boolean(retainedSelectedKeys.value[id])
+  )
 }
 
 const toggleKeySelection = (id: number) => {
   if (selectedIds.value.includes(id)) {
     selectedIds.value = selectedIds.value.filter((selectedId) => selectedId !== id)
+    if (retainedSelectedKeys.value[id]) {
+      const next = { ...retainedSelectedKeys.value }
+      delete next[id]
+      retainedSelectedKeys.value = next
+    }
   } else {
     handleSelectionChange([...selectedIds.value, id])
   }
@@ -1312,15 +1328,24 @@ const toggleKeySelection = (id: number) => {
 
 const toggleAllVisibleKeys = () => {
   if (allVisibleKeysSelected.value) {
-    selectedIds.value = []
+    clearSelection()
   } else {
-    selectedIds.value = apiKeys.value.map((key) => key.id)
+    const retainedIds = Object.keys(retainedSelectedKeys.value).map(Number)
+    handleSelectionChange([...apiKeys.value.map((key) => key.id), ...retainedIds])
   }
 }
 
 const handleBulkUpdated = (succeededIds: number[]) => {
   const succeeded = new Set(succeededIds)
-  selectedIds.value = selectedIds.value.filter((id) => !succeeded.has(id))
+  const previousMap = new Map(selectedApiKeys.value.map((key) => [key.id, key]))
+  const remainingIds = selectedIds.value.filter((id) => !succeeded.has(id))
+  const nextRetained: Record<number, ApiKey> = {}
+  for (const id of remainingIds) {
+    const snapshot = previousMap.get(id)
+    if (snapshot) nextRetained[id] = snapshot
+  }
+  retainedSelectedKeys.value = nextRetained
+  selectedIds.value = remainingIds
   loadApiKeys()
 }
 const groups = ref<Group[]>([])
@@ -1446,7 +1471,7 @@ const statusFilterOptions = computed(() => [
 ])
 
 const onFilterChange = () => {
-  selectedIds.value = []
+  clearSelection()
   pagination.value.page = 1
   loadApiKeys()
 }
@@ -1661,20 +1686,20 @@ const closeUseKeyModal = () => {
 }
 
 const handlePageChange = (page: number) => {
-  selectedIds.value = []
+  clearSelection()
   pagination.value.page = page
   loadApiKeys()
 }
 
 const handlePageSizeChange = (pageSize: number) => {
-  selectedIds.value = []
+  clearSelection()
   pagination.value.page_size = pageSize
   pagination.value.page = 1
   loadApiKeys()
 }
 
 const handleSort = (key: string, order: 'asc' | 'desc') => {
-  selectedIds.value = []
+  clearSelection()
   sortState.value.sort_by = key
   sortState.value.sort_order = order
   pagination.value.page = 1

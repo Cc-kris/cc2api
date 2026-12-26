@@ -13,8 +13,14 @@ function normalizeCodexBaseUrl(baseUrl: string): string {
   return /\/v1$/i.test(value) ? value : `${value}/v1`
 }
 
+function normalizeCodexRootUrl(baseUrl: string): string {
+  const fallback = typeof window !== 'undefined' ? window.location.origin : ''
+  return (baseUrl || fallback).trim().replace(/\/+$/, '').replace(/\/v1$/i, '')
+}
+
 export function buildCodexModelCatalogUrl(baseUrl: string): string {
-  return `${normalizeCodexBaseUrl(baseUrl)}/models`
+  const root = normalizeCodexRootUrl(baseUrl)
+  return `${root}/backend-api/codex/models`
 }
 
 export function buildCodexModelsManifestUrl(
@@ -22,7 +28,7 @@ export function buildCodexModelsManifestUrl(
   clientVersion = DEFAULT_CODEX_CLIENT_VERSION
 ): string {
   const params = new URLSearchParams({ client_version: clientVersion })
-  return `${buildCodexModelCatalogUrl(baseUrl)}?${params.toString()}`
+  return `${normalizeCodexBaseUrl(baseUrl)}/models?${params.toString()}`
 }
 
 function isCodexModelsManifest(value: unknown): value is { models: unknown[] } {

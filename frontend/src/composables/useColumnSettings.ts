@@ -68,6 +68,7 @@ export function useColumnSettings(options: UseColumnSettingsOptions) {
       localStorage.setItem(versionKey, String(targetVersion))
     } catch (error) {
       console.error(`Failed to load column settings (${options.storageKey}):`, error)
+      hiddenColumns.clear()
       defaultHidden.forEach((key) => {
         if (validKeys.has(key) && !alwaysVisible.has(key)) {
           hiddenColumns.add(key)
