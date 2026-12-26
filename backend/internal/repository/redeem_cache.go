@@ -10,10 +10,39 @@ import (
 )
 
 const (
-	redeemRateLimitKeyPrefix = "redeem:ratelimit:"
+	redeemRateLimitKeyPrefix = "redeem:ratelimit:v2:"
 	redeemLockKeyPrefix      = "redeem:lock:"
-	redeemRateLimitDuration  = 24 * time.Hour
+	redeemRateLimitWindow    = 10 * time.Minute
 )
+
+var getRedeemAttemptScript = redis.NewScript(`
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return 0
+end
+
+local count = tonumber(raw)
+if not count then
+  return redis.error_reply('ERR invalid redeem attempt count')
+end
+
+if count > 0 and redis.call('PTTL', KEYS[1]) == -1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+
+return count
+`)
+
+var incrementRedeemAttemptScript = redis.NewScript(`
+local current = redis.call('INCR', KEYS[1])
+local ttl = redis.call('PTTL', KEYS[1])
+
+if current == 1 or ttl == -1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+
+return current
+`)
 
 // redeemRateLimitKey generates the Redis key for redeem attempt rate limiting.
 func redeemRateLimitKey(userID int64) string {
@@ -35,20 +64,26 @@ func NewRedeemCache(rdb *redis.Client) service.RedeemCache {
 
 func (c *redeemCache) GetRedeemAttemptCount(ctx context.Context, userID int64) (int, error) {
 	key := redeemRateLimitKey(userID)
-	count, err := c.rdb.Get(ctx, key).Int()
-	if err == redis.Nil {
-		return 0, nil
+	count, err := getRedeemAttemptScript.Run(
+		ctx,
+		c.rdb,
+		[]string{key},
+		redeemRateLimitWindow.Milliseconds(),
+	).Int()
+	if err != nil {
+		return 0, err
 	}
-	return count, err
+	return count, nil
 }
 
 func (c *redeemCache) IncrementRedeemAttemptCount(ctx context.Context, userID int64) error {
 	key := redeemRateLimitKey(userID)
-	pipe := c.rdb.Pipeline()
-	pipe.Incr(ctx, key)
-	pipe.Expire(ctx, key, redeemRateLimitDuration)
-	_, err := pipe.Exec(ctx)
-	return err
+	return incrementRedeemAttemptScript.Run(
+		ctx,
+		c.rdb,
+		[]string{key},
+		redeemRateLimitWindow.Milliseconds(),
+	).Err()
 }
 
 func (c *redeemCache) AcquireRedeemLock(ctx context.Context, code string, ttl time.Duration) (bool, error) {

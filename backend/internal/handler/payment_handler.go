@@ -59,6 +59,7 @@ func (h *PaymentHandler) GetPlans(c *gin.Context) {
 		Description   string   `json:"description"`
 		Price         float64  `json:"price"`
 		OriginalPrice *float64 `json:"original_price,omitempty"`
+		Currency      string   `json:"currency,omitempty"`
 		ValidityDays  int      `json:"validity_days"`
 		ValidityUnit  string   `json:"validity_unit"`
 		Features      string   `json:"features"`
@@ -66,12 +67,17 @@ func (h *PaymentHandler) GetPlans(c *gin.Context) {
 		ForSale       bool     `json:"for_sale"`
 		SortOrder     int      `json:"sort_order"`
 	}
-	platformMap := h.configService.GetGroupPlatformMap(c.Request.Context(), plans)
+	platformMap, err := h.configService.GetGroupPlatformMap(c.Request.Context(), plans)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	result := make([]planWithPlatform, 0, len(plans))
 	for _, p := range plans {
 		result = append(result, planWithPlatform{
 			ID: int64(p.ID), GroupID: p.GroupID, GroupPlatform: platformMap[p.GroupID],
 			Name: p.Name, Description: p.Description, Price: p.Price, OriginalPrice: p.OriginalPrice,
+			Currency:     p.Currency,
 			ValidityDays: p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: p.Features,
 			ProductName: p.ProductName, ForSale: p.ForSale, SortOrder: p.SortOrder,
 		})
@@ -101,7 +107,11 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 
 	// Fetch plans with group info
 	plans, _ := h.configService.ListPlansForSale(ctx)
-	groupInfo := h.configService.GetGroupInfoMap(ctx, plans)
+	groupInfo, err := h.configService.GetGroupInfoMap(ctx, plans)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	planList := make([]checkoutPlan, 0, len(plans))
 	for _, p := range plans {
 		gi := groupInfo[p.GroupID]
@@ -114,6 +124,7 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 			PeakRateEnabled: gi.PeakRateEnabled, PeakStart: gi.PeakStart,
 			PeakEnd: gi.PeakEnd, PeakRateMultiplier: gi.PeakRateMultiplier,
 			Name: p.Name, Description: p.Description, Price: p.Price, OriginalPrice: p.OriginalPrice,
+			Currency:     p.Currency,
 			ValidityDays: p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: parseFeatures(p.Features),
 			ProductName: p.ProductName,
 		})
@@ -197,6 +208,7 @@ type checkoutPlan struct {
 	Description        string   `json:"description"`
 	Price              float64  `json:"price"`
 	OriginalPrice      *float64 `json:"original_price,omitempty"`
+	Currency           string   `json:"currency,omitempty"`
 	ValidityDays       int      `json:"validity_days"`
 	ValidityUnit       string   `json:"validity_unit"`
 	Features           []string `json:"features"`

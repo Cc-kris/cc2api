@@ -753,7 +753,7 @@ func TestExecuteBalanceFulfillment_GrantsBonusIdempotentlyAndBypassesRateLimit(t
 		credited += amount
 		return nil
 	}
-	cache := &paymentFulfillmentRedeemCacheStub{count: redeemMaxErrorsPerHour}
+	cache := &paymentFulfillmentRedeemCacheStub{count: redeemMaxFailedAttempts}
 	promoRepo := &paymentFulfillmentPromoCreditStub{}
 	inviterID := int64(9001)
 	affRepo := &paymentFulfillmentAffiliateRepoStub{

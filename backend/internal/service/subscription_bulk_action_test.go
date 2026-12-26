@@ -57,7 +57,7 @@ func (r *bulkActionSubscriptionRepo) UpdateStatus(_ context.Context, id int64, s
 	return nil
 }
 
-func (r *bulkActionSubscriptionRepo) ResetDailyUsage(_ context.Context, id int64, newWindowStart time.Time) error {
+func (r *bulkActionSubscriptionRepo) ResetDailyUsage(_ context.Context, id int64, _ *time.Time, newWindowStart time.Time) error {
 	sub := r.subscriptions[id]
 	sub.DailyUsageUSD = 0
 	sub.DailyWindowStart = &newWindowStart
@@ -65,7 +65,7 @@ func (r *bulkActionSubscriptionRepo) ResetDailyUsage(_ context.Context, id int64
 	return nil
 }
 
-func (r *bulkActionSubscriptionRepo) ResetWeeklyUsage(_ context.Context, id int64, newWindowStart time.Time) error {
+func (r *bulkActionSubscriptionRepo) ResetWeeklyUsage(_ context.Context, id int64, _ *time.Time, newWindowStart time.Time) error {
 	sub := r.subscriptions[id]
 	sub.WeeklyUsageUSD = 0
 	sub.WeeklyWindowStart = &newWindowStart
@@ -73,10 +73,31 @@ func (r *bulkActionSubscriptionRepo) ResetWeeklyUsage(_ context.Context, id int6
 	return nil
 }
 
-func (r *bulkActionSubscriptionRepo) ResetMonthlyUsage(_ context.Context, id int64, newWindowStart time.Time) error {
+func (r *bulkActionSubscriptionRepo) ResetMonthlyUsage(_ context.Context, id int64, _ *time.Time, newWindowStart time.Time) error {
 	sub := r.subscriptions[id]
 	sub.MonthlyUsageUSD = 0
 	sub.MonthlyWindowStart = &newWindowStart
+	r.mutated(id)
+	return nil
+}
+
+func (r *bulkActionSubscriptionRepo) ResetUsageWindows(_ context.Context, id int64, resetDaily, resetWeekly, resetMonthly bool, dailyStart, rollingStart time.Time) error {
+	sub := r.subscriptions[id]
+	if resetDaily {
+		sub.DailyUsageUSD = 0
+		t := dailyStart
+		sub.DailyWindowStart = &t
+	}
+	if resetWeekly {
+		sub.WeeklyUsageUSD = 0
+		t := rollingStart
+		sub.WeeklyWindowStart = &t
+	}
+	if resetMonthly {
+		sub.MonthlyUsageUSD = 0
+		t := rollingStart
+		sub.MonthlyWindowStart = &t
+	}
 	r.mutated(id)
 	return nil
 }
@@ -303,10 +324,30 @@ func (r *transactionalBulkSubscriptionRepo) UpdateStatus(ctx context.Context, _ 
 	return nil
 }
 
-func (r *transactionalBulkSubscriptionRepo) ResetDailyUsage(ctx context.Context, _ int64, start time.Time) error {
+func (r *transactionalBulkSubscriptionRepo) ResetDailyUsage(ctx context.Context, _ int64, _ *time.Time, start time.Time) error {
 	sub := r.pending[dbent.TxFromContext(ctx)]
 	sub.DailyUsageUSD = 0
 	sub.DailyWindowStart = &start
+	return nil
+}
+
+func (r *transactionalBulkSubscriptionRepo) ResetUsageWindows(ctx context.Context, _ int64, resetDaily, resetWeekly, resetMonthly bool, dailyStart, rollingStart time.Time) error {
+	sub := r.pending[dbent.TxFromContext(ctx)]
+	if resetDaily {
+		sub.DailyUsageUSD = 0
+		t := dailyStart
+		sub.DailyWindowStart = &t
+	}
+	if resetWeekly {
+		sub.WeeklyUsageUSD = 0
+		t := rollingStart
+		sub.WeeklyWindowStart = &t
+	}
+	if resetMonthly {
+		sub.MonthlyUsageUSD = 0
+		t := rollingStart
+		sub.MonthlyWindowStart = &t
+	}
 	return nil
 }
 
@@ -358,7 +399,11 @@ func TestSubscriptionBulkAction_RollsBackPostWriteFailureBeforeRetry(t *testing.
 			require.NoError(t, err)
 			require.Equal(t, 1, result.SuccessCount)
 			if tc.action == "extend" {
-				require.Equal(t, expiresAt.AddDate(0, 0, 7), repo.committed.ExpiresAt)
+				if tc.statusFailure {
+					require.WithinDuration(t, time.Now().AddDate(0, 0, 7), repo.committed.ExpiresAt, 5*time.Second)
+				} else {
+					require.Equal(t, expiresAt.AddDate(0, 0, 7), repo.committed.ExpiresAt)
+				}
 				require.Equal(t, SubscriptionStatusActive, repo.committed.Status)
 			} else {
 				require.Zero(t, repo.committed.DailyUsageUSD)
