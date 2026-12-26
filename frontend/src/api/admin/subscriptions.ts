@@ -94,6 +94,48 @@ export async function bulkAssign(
   return data
 }
 
+export type SubscriptionBulkActionType = 'extend' | 'reset_quota' | 'revoke'
+
+export interface SubscriptionBulkActionRequest {
+  subscription_ids: number[]
+  action: SubscriptionBulkActionType
+  days?: number
+  daily?: boolean
+  weekly?: boolean
+  monthly?: boolean
+}
+
+export interface SubscriptionBulkActionItemResult {
+  subscription_id: number
+  success: boolean
+  error?: string
+}
+
+export interface SubscriptionBulkActionResult {
+  success_count: number
+  failed_count: number
+  results: SubscriptionBulkActionItemResult[]
+}
+
+/**
+ * Apply one bulk action (extend, reset_quota, revoke) to selected subscriptions.
+ */
+export async function bulkAction(
+  request: SubscriptionBulkActionRequest,
+  idempotencyKey: string
+): Promise<SubscriptionBulkActionResult> {
+  const { data } = await apiClient.post<SubscriptionBulkActionResult>(
+    '/admin/subscriptions/bulk-action',
+    request,
+    {
+      headers: {
+        'Idempotency-Key': idempotencyKey
+      }
+    }
+  )
+  return data
+}
+
 /**
  * Extend subscription validity
  * @param id - Subscription ID
@@ -186,6 +228,7 @@ export const subscriptionsAPI = {
   getProgress,
   assign,
   bulkAssign,
+  bulkAction,
   extend,
   revoke,
   resetQuota,

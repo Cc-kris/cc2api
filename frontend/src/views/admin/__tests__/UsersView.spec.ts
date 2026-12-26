@@ -474,6 +474,121 @@ describe('admin UsersView', () => {
     })
   })
 
+  it('opens bulk limits dialog and submits selected concurrency and rpm_limit including 0', async () => {
+    batchAction.mockResolvedValue({ total: 1, success: 1, failed: 0 })
+
+    const wrapper = mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          BaseDialog: BaseDialogStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          EmptyState: true,
+          GroupBadge: true,
+          Select: true,
+          UserAttributesConfigModal: true,
+          UserConcurrencyCell: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          UserPlatformQuotaModal: true,
+          GroupReplaceModal: true,
+          UserTagManagementModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+
+    await flushPromises()
+
+    await wrapper.get('[data-test="row-select"] input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-test="bulk-set-limits-users"]').trigger('click')
+    await flushPromises()
+
+    // Requires at least one field enabled
+    await wrapper.get('[data-test="bulk-limits-submit"]').trigger('click')
+    expect(batchAction).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test="bulk-limits-error"]').text()).toContain('admin.users.bulk.limitRequired')
+
+    // Rejects negative numbers
+    await wrapper.get('[data-test="bulk-limits-concurrency-enabled"]').setValue(true)
+    await wrapper.get('[data-test="bulk-limits-concurrency-input"]').setValue('-1')
+    await wrapper.get('[data-test="bulk-limits-submit"]').trigger('click')
+    expect(batchAction).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test="bulk-limits-error"]').text()).toContain('admin.users.bulk.invalidLimitValue')
+
+    // Accepts 0 (unlimited) for concurrency and positive RPM
+    await wrapper.get('[data-test="bulk-limits-concurrency-input"]').setValue('0')
+    await wrapper.get('[data-test="bulk-limits-rpm-enabled"]').setValue(true)
+    await wrapper.get('[data-test="bulk-limits-rpm-input"]').setValue('60')
+    await wrapper.get('[data-test="bulk-limits-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(batchAction).toHaveBeenCalledWith({
+      user_ids: [42],
+      action: 'set_limits',
+      concurrency: 0,
+      rpm_limit: 60
+    })
+  })
+
+  it('preserves selection on set_limits partial failure without per-user errors array', async () => {
+    batchAction.mockResolvedValue({ total: 1, success: 0, failed: 1 })
+
+    const wrapper = mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          BaseDialog: BaseDialogStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          EmptyState: true,
+          GroupBadge: true,
+          Select: true,
+          UserAttributesConfigModal: true,
+          UserConcurrencyCell: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          UserPlatformQuotaModal: true,
+          GroupReplaceModal: true,
+          UserTagManagementModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+
+    await flushPromises()
+    await wrapper.get('[data-test="row-select"] input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-test="bulk-set-limits-users"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="bulk-limits-concurrency-enabled"]').setValue(true)
+    await wrapper.get('[data-test="bulk-limits-concurrency-input"]').setValue('5')
+    await wrapper.get('[data-test="bulk-limits-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="user-bulk-actions"]').exists()).toBe(true)
+  })
+
   it('opens batch tag dialog and submits selected tags', async () => {
     listTags.mockResolvedValue([
       { id: 7, name: 'vip', created_at: '2026-04-17T00:00:00Z', updated_at: '2026-04-17T00:00:00Z' }

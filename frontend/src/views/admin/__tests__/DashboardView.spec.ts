@@ -44,7 +44,11 @@ vi.mock('vue-router', () => ({
 
 
 vi.mock('vue-chartjs', () => ({
-  Line: { name: 'Line', template: '<div data-testid="line-chart" />' },
+  Line: {
+    name: 'Line',
+    props: ['data', 'options'],
+    template: '<div data-testid="line-chart" />'
+  },
   Bar: { name: 'Bar', template: '<div data-testid="bar-chart" />' }
 }))
 
@@ -207,6 +211,92 @@ describe('admin DashboardView', () => {
     expect(wrapper.text()).toContain('admin.dashboard.repurchaseDistributionTitle')
     expect(wrapper.text()).toContain('120')
     expect(wrapper.text()).toContain('40')
+  })
+
+  it('toggles user usage trend metric between tokens and actual_cost', async () => {
+    const wrapper = mount(DashboardView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          LoadingSpinner: true,
+          Icon: true,
+          DateRangePicker: true,
+          Select: true,
+          ModelDistributionChart: true,
+          TokenUsageTrend: true,
+          Line: true,
+          Bar: true
+        }
+      }
+    })
+
+    await flushPromises()
+
+    expect(getUserUsageTrend).toHaveBeenCalledWith(expect.objectContaining({
+      limit: 12,
+      metric: 'tokens'
+    }))
+
+    await wrapper.get('[data-test="user-trend-metric-actual-cost"]').trigger('click')
+    await flushPromises()
+
+    expect(getUserUsageTrend).toHaveBeenLastCalledWith(expect.objectContaining({
+      limit: 12,
+      metric: 'actual_cost'
+    }))
+
+    await wrapper.get('[data-test="user-trend-metric-tokens"]').trigger('click')
+    await flushPromises()
+
+    expect(getUserUsageTrend).toHaveBeenLastCalledWith(expect.objectContaining({
+      limit: 12,
+      metric: 'tokens'
+    }))
+  })
+
+  it('formats actual_cost with $ prefix, sorts legend descending by total, and shows error on load failure', async () => {
+    getUserUsageTrend.mockResolvedValue({
+      trend: [
+        { date: '2026-06-01', user_id: 1, email: 'low@example.com', username: 'Low', requests: 1, tokens: 100, cost: 1, actual_cost: 1.5 },
+        { date: '2026-06-01', user_id: 2, email: 'high@example.com', username: 'High', requests: 5, tokens: 500, cost: 10, actual_cost: 12.25 }
+      ],
+      start_date: '2026-06-01',
+      end_date: '2026-06-01',
+      granularity: 'day'
+    })
+
+    const wrapper = mount(DashboardView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          LoadingSpinner: true,
+          Icon: true,
+          DateRangePicker: true,
+          Select: true,
+          ModelDistributionChart: true,
+          TokenUsageTrend: true,
+          Bar: true
+        }
+      }
+    })
+
+    await flushPromises()
+    await wrapper.get('[data-test="user-trend-metric-actual-cost"]').trigger('click')
+    await flushPromises()
+
+    const line = wrapper.findComponent({ name: 'Line' })
+    const chartData = line.props('data')
+    const chartOptions = line.props('options')
+    expect(chartData.datasets.map((d: any) => d.label)).toEqual(['High', 'Low'])
+    expect(chartOptions.scales.y.ticks.callback(12.25)).toBe('$12.25')
+    expect(chartOptions.plugins.tooltip.callbacks.label({ dataset: { label: 'High' }, raw: 12.25 })).toBe('High: $12.25')
+
+    getUserUsageTrend.mockRejectedValueOnce(new Error('boom'))
+    await wrapper.get('[data-test="user-trend-metric-tokens"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="user-trend-error"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('admin.dashboard.noDataAvailable')
   })
 
 })

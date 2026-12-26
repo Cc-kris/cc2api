@@ -264,8 +264,11 @@ export async function getApiKeyUsageTrend(
   return data
 }
 
+export type UserTrendMetric = 'tokens' | 'actual_cost'
+
 export interface UserTrendParams extends TrendParams {
   limit?: number
+  metric?: UserTrendMetric
 }
 
 export interface UserTrendResponse {
