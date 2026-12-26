@@ -67,9 +67,28 @@
           <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" />
         </div>
       </div>
-      <UsageFilters v-model="filters" show-audit-filters :start-date="startDate" :end-date="endDate" :exporting="exporting" @change="applyFilters" @refresh="refreshData" @reset="resetFilters" @cleanup="openCleanupDialog" @export="exportToExcel">
+      <UsageFilters
+        v-model="filters"
+        show-audit-filters
+        :start-date="startDate"
+        :end-date="endDate"
+        :exporting="exporting"
+        :selected-user-label="selectedUserEmail"
+        :hide-billing-mode="activeTab === 'ranking'"
+        :hide-cleanup-export="activeTab === 'ranking'"
+        @change="applyFilters"
+        @refresh="refreshData"
+        @reset="resetFilters"
+        @cleanup="openCleanupDialog"
+        @export="exportToExcel"
+      >
         <template #after-reset>
-          <div class="relative" ref="columnDropdownRef">
+          <IpGeoBatchToolbar
+            v-if="ipGeoEnabled && activeTab === 'details'"
+            :ips="currentPageIps"
+            :enabled="ipGeoEnabled"
+          />
+          <div v-if="activeTab !== 'ranking'" class="relative" ref="columnDropdownRef">
             <button
               @click="showColumnDropdown = !showColumnDropdown"
               class="btn btn-secondary px-2 md:px-3"
@@ -104,43 +123,63 @@
         </template>
       </UsageFilters>
 
-      <div class="flex flex-wrap gap-2 border-b border-gray-200 dark:border-dark-700" role="tablist" :aria-label="t('usage.tabs.label')">
-        <button v-for="tab in usageTabs" :key="tab.key" type="button" role="tab" :aria-selected="activeTab === tab.key" class="border-b-2 px-3 py-2 text-sm font-medium transition-colors" :class="activeTab === tab.key ? 'border-primary-500 text-primary-700 dark:text-primary-300' : 'border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'" @click="activeTab = tab.key">
-          {{ tab.label }}
-        </button>
-      </div>
+      <div class="card overflow-hidden">
+        <div class="flex flex-wrap gap-2 border-b border-gray-200 px-4 dark:border-dark-700" role="tablist" :aria-label="t('usage.tabs.label')">
+          <button v-for="tab in usageTabs" :key="tab.key" type="button" role="tab" :aria-selected="activeTab === tab.key" class="border-b-2 px-3 py-2.5 text-sm font-medium transition-colors" :class="activeTab === tab.key ? 'border-primary-500 text-primary-700 dark:text-primary-300' : 'border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'" @click="activeTab = tab.key">
+            {{ tab.label }}
+          </button>
+        </div>
 
-      <div v-show="activeTab === 'details'">
-        <UsageTable
-          :data="usageLogs"
-          :loading="loading"
-          :columns="visibleColumns"
-          :server-side-sort="true"
-          :default-sort-key="'created_at'"
-          :default-sort-order="'desc'"
-          @sort="handleSort"
-          @userClick="handleUserClick"
-          @requestClick="handleRequestClick"
-        />
-        <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
-      </div>
+        <div v-show="activeTab === 'details'">
+          <UsageTable
+            :data="usageLogs"
+            :loading="loading"
+            :columns="visibleColumns"
+            :server-side-sort="true"
+            :default-sort-key="'created_at'"
+            :default-sort-order="'desc'"
+            :ip-geo-enabled="ipGeoEnabled"
+            @sort="handleSort"
+            @userClick="handleUserClick"
+            @requestClick="handleRequestClick"
+          />
+          <div v-if="pagination.total > 0" class="border-t border-gray-200 px-4 py-3 dark:border-dark-700">
+            <Pagination :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
+          </div>
+        </div>
 
-      <div v-show="activeTab === 'errors'">
-        <OpsErrorLogTable
-          :rows="errRows" :total="errTotal" :loading="errLoading"
-          :page="errPage" :page-size="errPageSize"
-          :visible-column-keys="errVisibleColumnKeys"
-          user-clickable
-          @userClick="handleUserClick"
-          @openErrorDetail="openError"
-          @sort="onErrSort"
-          @update:page="onErrPage"
-          @update:pageSize="onErrPageSize" />
-        <OpsErrorDetailModal v-model:show="showErrorModal" :error-id="selectedErrorId" :error-type="'request'" />
-      </div>
+        <div v-show="activeTab === 'errors'">
+          <OpsErrorLogTable
+            :rows="errRows" :total="errTotal" :loading="errLoading"
+            :page="errPage" :page-size="errPageSize"
+            :visible-column-keys="errVisibleColumnKeys"
+            user-clickable
+            @userClick="handleUserClick"
+            @openErrorDetail="openError"
+            @sort="onErrSort"
+            @update:page="onErrPage"
+            @update:pageSize="onErrPageSize" />
+          <OpsErrorDetailModal v-model:show="showErrorModal" :error-id="selectedErrorId" :error-type="'request'" />
+        </div>
 
-      <div v-show="activeTab === 'ranking'">
-        <UserTokenRanking :active="activeTab === 'ranking'" :start-date="startDate" :end-date="endDate" :user-id="filters.user_id" @user-click="handleRankingUserClick" />
+        <div v-if="rankingMounted" v-show="activeTab === 'ranking'">
+          <UserTokenRanking
+            :active="activeTab === 'ranking'"
+            :start-date="startDate"
+            :end-date="endDate"
+            :user-id="filters.user_id"
+            :api-key-id="filters.api_key_id"
+            :account-id="filters.account_id"
+            :group-id="filters.group_id"
+            :model="filters.model"
+            :request-type="filters.request_type"
+            :stream="filters.stream"
+            :native-compaction-v2="filters.native_compaction_v2"
+            :billing-type="filters.billing_type"
+            :refresh-key="rankingRefreshKey"
+            @user-click="handleRankingUserClick"
+          />
+        </div>
       </div>
     </div>
   </AppLayout>
@@ -183,6 +222,7 @@ import type { OpsErrorLog } from '@/api/admin/ops'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'; import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'; import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import UserTokenRanking from '@/components/admin/usage/UserTokenRanking.vue'
+import IpGeoBatchToolbar from '@/components/common/IpGeoBatchToolbar.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { resolveHiddenColumns, serializeHiddenColumns } from '@/utils/columnVisibility'
 import type { AdminUsageLog, TrendDataPoint, ModelStat, GroupStat, EndpointStat, AdminUser } from '@/types'; import type { AdminUsageStatsResponse, AdminUsageQueryParams } from '@/api/admin/usage'
@@ -196,6 +236,11 @@ const route = useRoute()
 const router = getCurrentInstance()?.proxy?.$router as { push: (location: { path: string; query: Record<string, string> }) => void } | undefined
 type UsageTab = 'details' | 'errors' | 'ranking'
 const activeTab = ref<UsageTab>('details')
+const rankingMounted = ref(false)
+const rankingRefreshKey = ref(0)
+const selectedUserEmail = ref('')
+const ipGeoEnabled = computed(() => appStore.cachedPublicSettings?.usage_ip_geo_enabled === true)
+const currentPageIps = computed(() => usageLogs.value.map((row) => row.ip_address))
 const usageTabs = computed(() => [
   { key: 'details' as const, label: t('usage.tabs.details') },
   { key: 'errors' as const, label: t('usage.tabs.errors') },
@@ -256,7 +301,8 @@ const handleRequestClick = (requestId: string) => {
   }
 }
 
-const handleRankingUserClick = (userId: number) => {
+const handleRankingUserClick = (userId: number, email?: string) => {
+  selectedUserEmail.value = email || `#${userId}`
   activeTab.value = 'details'
   filters.value = { ...filters.value, user_id: userId, start_date: startDate.value, end_date: endDate.value }
   applyFilters()
@@ -324,6 +370,18 @@ const applyRouteQueryFilters = () => {
     end_date: endDate.value
   }
   granularity.value = getGranularityForRange(startDate.value, endDate.value)
+
+  if (queryUserId && queryUserId > 0) {
+    void adminAPI.users.getById(queryUserId).then((user) => {
+      if (filters.value.user_id === queryUserId) {
+        selectedUserEmail.value = user.email || `#${queryUserId}`
+      }
+    }).catch(() => {
+      if (filters.value.user_id === queryUserId) {
+        selectedUserEmail.value = `#${queryUserId}`
+      }
+    })
+  }
 }
 
 const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
@@ -498,8 +556,10 @@ const refreshData = () => {
   loadModelStats(modelDistributionSource.value, true)
   loadChartData()
   if (activeTab.value === 'errors') void loadAdminErrors()
+  if (rankingMounted.value) rankingRefreshKey.value += 1
 }
 const resetFilters = () => {
+  selectedUserEmail.value = ''
   const range = getLast24HoursRangeDates()
   startDate.value = range.start
   endDate.value = range.end
@@ -707,8 +767,10 @@ const errSortBy = ref<'created_at' | 'status_code'>('created_at')
 const errSortOrder = ref<'asc' | 'desc'>('desc')
 const showErrorModal = ref(false)
 const selectedErrorId = ref<number | null>(null)
+let errReqSeq = 0
 const toRFC3339 = (date: string | undefined, endOfDay = false): string | undefined => date ? new Date(`${date}${endOfDay ? 'T23:59:59.999' : 'T00:00:00'}`).toISOString() : undefined
 const loadAdminErrors = async () => {
+  const seq = ++errReqSeq
   errLoading.value = true
   try {
     const response = await listErrorLogs({
@@ -725,12 +787,16 @@ const loadAdminErrors = async () => {
       sort_by: errSortBy.value,
       sort_order: errSortOrder.value,
     })
+    if (seq !== errReqSeq) return
     errRows.value = response.items || []
     errTotal.value = response.total || 0
   } catch (error) {
+    if (seq !== errReqSeq) return
     console.error('Failed to load admin errors:', error)
     appStore.showError(t('usage.errors.failedToLoad'))
-  } finally { errLoading.value = false }
+  } finally {
+    if (seq === errReqSeq) errLoading.value = false
+  }
 }
 const onErrSort = ({ key: sortBy, order: sortOrder }: { key: string; order: 'asc' | 'desc' }) => {
   if (sortBy === 'created_at' || sortBy === 'status_code') errSortBy.value = sortBy
@@ -777,5 +843,10 @@ watch(modelDistributionSource, (source) => {
 
 watch(activeTab, (tab) => {
   if (tab === 'errors') void loadAdminErrors()
+  if (tab === 'ranking') rankingMounted.value = true
+})
+
+watch(() => filters.value.user_id, (userId) => {
+  if (!userId) selectedUserEmail.value = ''
 })
 </script>

@@ -61,6 +61,12 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
+const copyToClipboardMock = vi.hoisted(() => vi.fn().mockResolvedValue(true))
+
+vi.mock('@/composables/useClipboard', () => ({
+  useClipboard: () => ({ copyToClipboard: copyToClipboardMock }),
+}))
+
 const DataTableStub = {
   props: ['data'],
   template: `
@@ -72,6 +78,8 @@ const DataTableStub = {
         <slot name="cell-tokens" :row="row" />
         <slot name="cell-cost" :row="row" />
         <slot name="cell-latency_health" :row="row" />
+        <slot name="cell-request_id" :row="row" />
+        <slot name="cell-ip_address" :row="row" />
       </div>
     </div>
   `,
@@ -588,5 +596,70 @@ describe('admin UsageTable image_output_tokens breakdown (AC79)', () => {
     expect(text).toContain('usage.imageOutputTokenPrice')
     expect(text).toContain('$30.0000 / 1M tokens')
     wrapper.unmount()
+  })
+})
+
+describe('admin UsageTable V10 long-context, request ID copy, 0-multiplier, and IP geo gate', () => {
+  it('shows long-context badge strictly from long_context_billing_applied without x2 text', () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [
+          { ...baseImageRow, request_id: 'lc-true', model: 'claude-sonnet-4-5', long_context_billing_applied: true },
+          { ...baseImageRow, request_id: 'lc-false', model: 'claude-sonnet-4-5', long_context_billing_applied: false },
+          { ...baseImageRow, request_id: 'lc-missing', model: 'claude-sonnet-4-5' },
+        ] as any,
+        columns: [],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const badges = wrapper.findAll('[data-testid="usage-long-context-badge"]')
+    expect(badges).toHaveLength(1)
+    expect(badges[0].text()).toBe('admin.usage.longContext')
+    expect(badges[0].attributes('title')).toBe('admin.usage.longContextPricingTooltip')
+    expect(wrapper.text()).not.toContain('x2')
+  })
+
+  it('copies request_id via dedicated copy button', async () => {
+    copyToClipboardMock.mockClear()
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{ ...baseImageRow, request_id: 'req-copy-123' }] as any,
+        columns: [],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    await wrapper.get('[data-testid="copy-request-id-btn"]').trigger('click')
+    expect(copyToClipboardMock).toHaveBeenCalledWith('req-copy-123')
+  })
+
+  it('preserves 0 rate multiplier instead of falling back to 1x', async () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{ ...baseImageRow, request_id: 'zero-mult', rate_multiplier: 0 }] as any,
+        columns: [],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const triggers = wrapper.findAll('.group.relative')
+    await triggers[triggers.length - 1].trigger('mouseenter')
+    await nextTick()
+    expect(wrapper.text()).toContain('0.0x')
+    expect(wrapper.text()).not.toContain('Rate1.00x')
+  })
+
+  it('hides IP geo lookup button when ipGeoEnabled is false', () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    fetchSpy.mockClear()
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{ ...baseImageRow, request_id: 'ip-off', ip_address: '8.8.8.8' }] as any,
+        columns: [],
+        ipGeoEnabled: false,
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    expect(wrapper.find('[data-testid="ip-geo-fetch"]').exists()).toBe(false)
+    expect(fetchSpy).not.toHaveBeenCalled()
+    fetchSpy.mockRestore()
   })
 })

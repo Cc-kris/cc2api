@@ -247,14 +247,13 @@ function onClearAll() {
 
 async function onSave() {
   if (!props.user || loading.value || loadFailed.value || submitting.value) return
-  // 校验所有 input：v-model.number 在用户输入"0."等中间状态时会写回 NaN，
-  // 之前的 normalizeLimit(NaN) 静默返回 null（"无限制"），把"有限额"配置悄悄改成"无限制"。
-  // 这里在 save 前显式检测 NaN，提示用户修正后再提交。
+  // 校验所有 input：拒绝 NaN、±Infinity 和负数，防止静默转换为 null（"无限制"）。
   const invalid: string[] = []
   for (const row of quotas.value) {
     for (const win of ['daily', 'weekly', 'monthly'] as const) {
       const v = row[`${win}_limit_usd` as const]
-      if (typeof v === 'number' && Number.isNaN(v)) {
+      if (v === null || v === undefined || (v as unknown) === '') continue
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
         invalid.push(`${row.platform}.${win}`)
       }
     }
@@ -283,8 +282,7 @@ async function onSave() {
   }
 }
 
-// 仅在合法输入下返回数字：null/undefined/NaN/±Inf/负数 → null（视为"无限额"）。
-// 调用方负责在 NaN 路径上做单独的用户提示（见 onSave）。
+// 仅在合法非负有限数字下返回数值；空值返回 null（视为"无限额"）。
 function normalizeLimit(v: number | null | undefined): number | null {
   if (v === null || v === undefined) return null
   if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v

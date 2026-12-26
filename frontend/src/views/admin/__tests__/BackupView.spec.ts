@@ -12,8 +12,10 @@ const {
   getImageStorageConfig,
   getSchedule,
   listBackups,
+  getBackup,
   createBackup,
   getDownloadURL,
+  deleteBackup,
   stepUpVerify,
 } = vi.hoisted(() => ({
   showSuccess: vi.fn(),
@@ -24,8 +26,10 @@ const {
   getImageStorageConfig: vi.fn(),
   getSchedule: vi.fn(),
   listBackups: vi.fn(),
+  getBackup: vi.fn(),
   createBackup: vi.fn(),
   getDownloadURL: vi.fn(),
+  deleteBackup: vi.fn(),
   stepUpVerify: vi.fn(),
 }))
 
@@ -41,11 +45,11 @@ vi.mock('@/api', () => ({
       getSchedule,
       updateSchedule: vi.fn(),
       listBackups,
-      getBackup: vi.fn(),
+      getBackup,
       createBackup,
       getDownloadURL,
       restoreBackup: vi.fn(),
-      deleteBackup: vi.fn(),
+      deleteBackup,
     },
   },
   totpAPI: {
@@ -229,5 +233,73 @@ describe('BackupView step-up & presigned download (V08-AC74, V08-AC104)', () => 
 
     createSpy.mockRestore()
     openSpy.mockRestore()
+  })
+
+  it('cleans up polling timers on unmount and ignores late poll responses', async () => {
+    vi.useFakeTimers()
+    listBackups.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'bk-running',
+          status: 'running',
+          triggered_by: 'manual',
+          size_bytes: 0,
+          started_at: '2026-12-07T00:00:00Z',
+        },
+      ],
+    })
+    let resolvePoll: (v: unknown) => void = () => {}
+    getBackup.mockReturnValueOnce(new Promise((r) => { resolvePoll = r }))
+
+    const wrapper = mountBackupView()
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(getBackup).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+
+    // Late poll response resolves after unmount — must NOT toast or restart polling
+    resolvePoll({
+      id: 'bk-running',
+      status: 'completed',
+      triggered_by: 'manual',
+      size_bytes: 1024,
+      started_at: '2026-12-07T00:00:00Z',
+    })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(10000)
+
+    expect(getBackup).toHaveBeenCalledTimes(1)
+    expect(showSuccess).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
+  it('passes deleteArchived: true when deleting a monthly archive backup', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    listBackups.mockResolvedValueOnce({
+      items: [
+        {
+          id: 'bk-archive-1',
+          status: 'completed',
+          triggered_by: 'scheduled',
+          size_bytes: 2048,
+          started_at: '2026-12-01T02:00:00Z',
+          monthly_archive: { month: '2026-12', dates: ['2026-12-01'], retain_count: 12 },
+        },
+      ],
+    })
+    deleteBackup.mockResolvedValueOnce(undefined)
+
+    const wrapper = mountBackupView()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="backup-archive-badge"]').exists()).toBe(true)
+
+    const delBtn = wrapper.findAll('button').find((b) => b.text() === 'common.delete')!
+    await delBtn.trigger('click')
+    await flushPromises()
+
+    expect(deleteBackup).toHaveBeenCalledWith('bk-archive-1', { deleteArchived: true })
+    confirmSpy.mockRestore()
   })
 })

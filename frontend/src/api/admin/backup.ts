@@ -10,11 +10,26 @@ export interface BackupS3Config {
   force_path_style: boolean
 }
 
+export interface BackupMonthlyArchiveConfig {
+  enabled: boolean
+  days: number[]
+  include_month_end: boolean
+  retain_count: number
+}
+
+export interface BackupMonthlyArchive {
+  month?: string
+  marked_at?: string
+  dates?: string[]
+  retain_count: number
+}
+
 export interface BackupScheduleConfig {
   enabled: boolean
   cron_expr: string
   retain_days: number
   retain_count: number
+  monthly_archive?: BackupMonthlyArchiveConfig
 }
 
 export interface BackupRecord {
@@ -33,6 +48,7 @@ export interface BackupRecord {
   restore_status?: string
   restore_error?: string
   restored_at?: string
+  monthly_archive?: BackupMonthlyArchive
 }
 
 export interface CreateBackupRequest {
@@ -133,8 +149,13 @@ export async function getBackup(id: string): Promise<BackupRecord> {
   return data
 }
 
-export async function deleteBackup(id: string): Promise<void> {
-  await apiClient.delete(`/admin/backups/${id}`)
+export async function deleteBackup(
+  id: string,
+  options?: { deleteArchived?: boolean },
+): Promise<void> {
+  await apiClient.delete(`/admin/backups/${id}`, {
+    params: options?.deleteArchived ? { delete_archived: 'true' } : undefined,
+  })
 }
 
 export async function getDownloadURL(id: string): Promise<{ url: string }> {
