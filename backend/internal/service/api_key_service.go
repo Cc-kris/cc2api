@@ -60,6 +60,45 @@ const (
 	apiKeyLastUsedFailBackoff = 5 * time.Second
 )
 
+// APIKeyUpdateFields 声明 APIKeyRepository.Update 允许写回的列。
+//
+// 与 UserUpdateFields 同理：api_keys 的用量列由计费热路径原子递增
+// （IncrementQuotaUsed / IncrementRateLimitUsage 的 quota_used、usage_5h/1d/7d），
+// 若编辑 Key 时无条件整行回写，并发累计的配额与限流计数就会被旧快照覆盖。
+// 因此调用方必须显式声明要改的列。
+type APIKeyUpdateFields struct {
+	Name        bool
+	Status      bool
+	Quota       bool
+	GroupID     bool
+	ExpiresAt   bool
+	// QuotaUsed 仅供"重置配额用量"路径声明；常规计费走 IncrementQuotaUsed。
+	QuotaUsed   bool
+	RateLimit5h bool
+	RateLimit1d bool
+	RateLimit7d bool
+	// RateLimitUsage 覆盖 usage_5h/_1d/_7d 与三个窗口起点，
+	// 仅供"重置限流用量"路径声明；常规计费走 IncrementRateLimitUsage。
+	RateLimitUsage bool
+	IPWhitelist    bool
+	IPBlacklist    bool
+	// AutoReactivateOnQuota 为 true 且 Status 为 false 时，仓储在同一事务内基于
+	// 数据库行当前 status、quota、quota_used 与 expires_at 原子判定是否将
+	// quota_exhausted 恢复为 active，并把最终 status 回填到 key.Status，
+	// 避免并发计费把 quota_used 推高或并发禁用后发生误激活。
+	AutoReactivateOnQuota bool
+	// AutoReactivateOnExpiry 为 true 且 Status 为 false 时，仓储在同一事务内基于
+	// 数据库行当前 status、expires_at、quota 与 quota_used 原子判定是否将
+	// expired 恢复为 active，并把最终 status 回填到 key.Status，
+	// 避免并发禁用或配额已耗尽时发生误激活。
+	AutoReactivateOnExpiry bool
+}
+
+// IsEmpty 报告该次 Update 是否不写任何列。
+func (f APIKeyUpdateFields) IsEmpty() bool {
+	return f == APIKeyUpdateFields{}
+}
+
 type APIKeyRepository interface {
 	Create(ctx context.Context, key *APIKey) error
 	GetByID(ctx context.Context, id int64) (*APIKey, error)
@@ -68,7 +107,8 @@ type APIKeyRepository interface {
 	GetByKey(ctx context.Context, key string) (*APIKey, error)
 	// GetByKeyForAuth 认证专用查询，返回最小字段集
 	GetByKeyForAuth(ctx context.Context, key string) (*APIKey, error)
-	Update(ctx context.Context, key *APIKey) error
+	// Update 只写 fields 中显式声明的列，其余列保持库中当前值。
+	Update(ctx context.Context, key *APIKey, fields APIKeyUpdateFields) error
 	Delete(ctx context.Context, id int64) error
 
 	ListByUserID(ctx context.Context, userID int64, params pagination.PaginationParams, filters APIKeyListFilters) ([]APIKey, *pagination.PaginationResult, error)
@@ -245,8 +285,22 @@ func validateCreateAPIKeyRequest(req CreateAPIKeyRequest) error {
 	return ValidateAPIKeyExpiresInDays(req.ExpiresInDays)
 }
 
+// ValidateAPIKeyUpdateQuota validates quota on API key updates.
+// Negative finite values are accepted and normalized to 0 (unlimited) while NaN/Inf are rejected.
+func ValidateAPIKeyUpdateQuota(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return ErrAPIKeyLimitInvalid
+	}
+	return nil
+}
+
 func validateUpdateAPIKeyRequest(req UpdateAPIKeyRequest) error {
-	for _, v := range []*float64{req.Quota, req.RateLimit5h, req.RateLimit1d, req.RateLimit7d} {
+	if req.Quota != nil {
+		if err := ValidateAPIKeyUpdateQuota(*req.Quota); err != nil {
+			return err
+		}
+	}
+	for _, v := range []*float64{req.RateLimit5h, req.RateLimit1d, req.RateLimit7d} {
 		if v != nil {
 			if err := ValidateAPIKeyLimit(*v); err != nil {
 				return err
@@ -824,9 +878,14 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		}
 	}
 
+	// fields 只登记本次请求真正要改的列。quota_used 与 usage_5h/1d/7d 由计费热路径
+	// 原子递增，除非用户显式点了"重置"，否则这里不用快照把它们写回去。
+	var fields APIKeyUpdateFields
+
 	// 更新字段
 	if req.Name != nil {
 		apiKey.Name = escapeAPIKeyName(*req.Name)
+		fields.Name = true
 	}
 
 	if req.GroupID != nil {
@@ -846,58 +905,81 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		}
 
 		apiKey.GroupID = req.GroupID
+		fields.GroupID = true
 	}
 
 	if req.Status != nil {
 		apiKey.Status = *req.Status
+		fields.Status = true
 	}
 
 	// Update quota fields
 	if req.Quota != nil {
-		apiKey.Quota = *req.Quota
-		// If quota is increased and status was quota_exhausted, reactivate
-		if apiKey.Status == StatusAPIKeyQuotaExhausted && *req.Quota > apiKey.QuotaUsed {
-			apiKey.Status = StatusActive
+		normalizedQuota := *req.Quota
+		if normalizedQuota < 0 {
+			normalizedQuota = 0
+		}
+		apiKey.Quota = normalizedQuota
+		fields.Quota = true
+		if req.Status == nil {
+			// 由仓储在数据库原子判定 status、quota/quota_used 与 expires_at，
+			// 避免并发计费把 quota_used 推高或并发禁用后仍按旧快照误激活。
+			fields.AutoReactivateOnQuota = true
 		}
 	}
 	if req.ResetQuota != nil && *req.ResetQuota {
 		apiKey.QuotaUsed = 0
-		// If resetting quota and status was quota_exhausted, reactivate
-		if apiKey.Status == StatusAPIKeyQuotaExhausted {
-			apiKey.Status = StatusActive
+		fields.QuotaUsed = true
+		if req.Status == nil {
+			fields.AutoReactivateOnQuota = true
 		}
 	}
 	if req.ClearExpiration {
 		apiKey.ExpiresAt = nil
-		// If clearing expiry and status was expired, reactivate
-		if apiKey.Status == StatusAPIKeyExpired {
-			apiKey.Status = StatusActive
+		fields.ExpiresAt = true
+		if req.Status == nil {
+			fields.AutoReactivateOnExpiry = true
 		}
 	} else if req.ExpiresAt != nil {
 		apiKey.ExpiresAt = req.ExpiresAt
-		// If extending expiry and status was expired, reactivate
-		if apiKey.Status == StatusAPIKeyExpired && time.Now().Before(*req.ExpiresAt) {
+		fields.ExpiresAt = true
+		if req.Status == nil {
+			fields.AutoReactivateOnExpiry = true
+		}
+	}
+	// 当未显式传入 req.Status 时，绝不基于旧快照设置 fields.Status = true；
+	// 这里仅同步内存副本以保持单元测试 stub 行为一致，真实仓储会以数据库原子判定结果回填 key.Status。
+	if req.Status == nil && (fields.AutoReactivateOnQuota || fields.AutoReactivateOnExpiry) {
+		quotaAvailable := apiKey.Quota <= 0 || apiKey.Quota > apiKey.QuotaUsed
+		notExpired := apiKey.ExpiresAt == nil || time.Now().Before(*apiKey.ExpiresAt)
+		if (fields.AutoReactivateOnQuota && apiKey.Status == StatusAPIKeyQuotaExhausted && quotaAvailable && notExpired) ||
+			(fields.AutoReactivateOnExpiry && apiKey.Status == StatusAPIKeyExpired && notExpired && quotaAvailable) {
 			apiKey.Status = StatusActive
 		}
 	}
 
-	// 更新 IP 限制（nil 不修改，空数组清空设置）
+	// 更新 IP 限制（nil 不修改，空数组清空设置；白名单与黑名单独立声明）
 	if req.IPWhitelist != nil {
 		apiKey.IPWhitelist = *req.IPWhitelist
+		fields.IPWhitelist = true
 	}
 	if req.IPBlacklist != nil {
 		apiKey.IPBlacklist = *req.IPBlacklist
+		fields.IPBlacklist = true
 	}
 
-	// Update rate limit configuration
+	// Update rate limit configuration (each window threshold declared independently)
 	if req.RateLimit5h != nil {
 		apiKey.RateLimit5h = *req.RateLimit5h
+		fields.RateLimit5h = true
 	}
 	if req.RateLimit1d != nil {
 		apiKey.RateLimit1d = *req.RateLimit1d
+		fields.RateLimit1d = true
 	}
 	if req.RateLimit7d != nil {
 		apiKey.RateLimit7d = *req.RateLimit7d
+		fields.RateLimit7d = true
 	}
 	resetRateLimit := req.ResetRateLimitUsage != nil && *req.ResetRateLimitUsage
 	if resetRateLimit {
@@ -907,9 +989,10 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		apiKey.Window5hStart = nil
 		apiKey.Window1dStart = nil
 		apiKey.Window7dStart = nil
+		fields.RateLimitUsage = true
 	}
 
-	if err := s.apiKeyRepo.Update(ctx, apiKey); err != nil {
+	if err := s.apiKeyRepo.Update(ctx, apiKey, fields); err != nil {
 		return nil, fmt.Errorf("update api key: %w", err)
 	}
 
@@ -1145,7 +1228,9 @@ func (s *APIKeyService) UpdateQuotaUsed(ctx context.Context, apiKeyID int64, cos
 	// If quota is set and now exhausted, update status
 	if apiKey.Quota > 0 && newQuotaUsed >= apiKey.Quota {
 		apiKey.Status = StatusAPIKeyQuotaExhausted
-		if err := s.apiKeyRepo.Update(ctx, apiKey); err != nil {
+		// 只写 status：这条位于计费热路径，若整行回写会把刚刚原子递增的
+		// quota_used 与限流用量按快照覆盖掉。
+		if err := s.apiKeyRepo.Update(ctx, apiKey, APIKeyUpdateFields{Status: true}); err != nil {
 			return nil // Don't fail the request
 		}
 		// Invalidate cache so next request sees the new status

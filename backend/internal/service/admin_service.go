@@ -61,6 +61,9 @@ type AdminService interface {
 	ListGroupCandidates(ctx context.Context, platform string, subscriptionOnly bool) ([]Group, error)
 	GetAllGroups(ctx context.Context) ([]Group, error)
 	GetAllGroupsByPlatform(ctx context.Context, platform string) ([]Group, error)
+	// GetAllGroupsIncludingInactive returns all groups regardless of status (active + disabled),
+	// optionally filtered by platform, ordered by sort_order then id.
+	GetAllGroupsIncludingInactive(ctx context.Context, platform string) ([]Group, error)
 	GetGroup(ctx context.Context, id int64) (*Group, error)
 	GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error)
 	CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error)
@@ -1101,24 +1104,33 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	oldRestrictPublicGroups := user.RestrictPublicGroups
 	oldAllowedGroups := append([]int64(nil), user.AllowedGroups...)
 
+	// fields 与下面的 input.X 判空条件一一对应：管理员没提交的列不写回，
+	// 避免这份快照回滚并发的扣费、状态变更或批量限额调整。
+	var fields UserUpdateFields
+
 	if input.Email != "" {
 		user.Email = input.Email
+		fields.Email = true
 	}
 	if input.Password != "" {
 		if err := user.SetPassword(input.Password); err != nil {
 			return nil, err
 		}
+		fields.PasswordHash = true
 	}
 
 	if input.Username != nil {
 		user.Username = *input.Username
+		fields.Username = true
 	}
 	if input.Notes != nil {
 		user.Notes = *input.Notes
+		fields.Notes = true
 	}
 
 	if input.Status != "" {
 		user.Status = input.Status
+		fields.Status = true
 	}
 
 	if input.Role != "" {
@@ -1134,25 +1146,30 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 			}
 		}
 		user.Role = role
+		fields.Role = true
 	}
 
 	if input.Concurrency != nil {
 		user.Concurrency = *input.Concurrency
+		fields.Concurrency = true
 	}
 
 	if input.RPMLimit != nil {
 		user.RPMLimit = *input.RPMLimit
+		fields.RPMLimit = true
 	}
 
 	if input.AllowedGroups != nil {
 		user.AllowedGroups = *input.AllowedGroups
+		fields.AllowedGroups = true
 	}
 
 	if input.RestrictPublicGroups != nil {
 		user.RestrictPublicGroups = *input.RestrictPublicGroups
+		fields.RestrictPublicGroups = true
 	}
 
-	if err := s.userRepo.Update(ctx, user); err != nil {
+	if err := s.userRepo.Update(ctx, user, fields); err != nil {
 		return nil, err
 	}
 	// 角色变更属权限敏感操作，落审计日志（含操作者），便于事后追溯。
@@ -1386,71 +1403,120 @@ func (s *adminServiceImpl) BatchUpdateLimits(ctx context.Context, userIDs []int6
 }
 
 func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, balance float64, operation string, notes string) (*User, error) {
-	user, err := s.userRepo.GetByID(ctx, userID)
+	switch operation {
+	case "set", "add", "subtract":
+	default:
+		return nil, infraerrors.BadRequest("INVALID_BALANCE_OPERATION", fmt.Sprintf("unsupported balance operation: %q", operation))
+	}
+
+	// 将原子调账、读取最新用户与余额调整审计记录纳入同一数据库事务：
+	// 任一前置步骤失败都会回滚余额变更，避免已提交调账因后续读取失败返回错误而触发重试双扣/双充。
+	outerTx := dbent.TxFromContext(ctx)
+	var (
+		tx    *dbent.Tx
+		opCtx = ctx
+	)
+	if s.entClient != nil && outerTx == nil {
+		var txErr error
+		tx, txErr = s.entClient.Tx(ctx)
+		if txErr != nil {
+			return nil, txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+		opCtx = dbent.NewTxContext(ctx, tx)
+	}
+	inTx := outerTx != nil || tx != nil
+
+	var (
+		change BalanceChange
+		err    error
+	)
+	switch operation {
+	case "set":
+		change, err = s.userRepo.SetBalance(opCtx, userID, balance)
+	case "add":
+		change, err = s.userRepo.AdjustBalance(opCtx, userID, balance)
+	case "subtract":
+		change, err = s.userRepo.AdjustBalance(opCtx, userID, -balance)
+	}
+	if errors.Is(err, ErrBalanceNegative) {
+		return nil, infraerrors.BadRequest("BALANCE_NEGATIVE", fmt.Sprintf("balance cannot be negative, current balance: %.2f, requested operation would result in: %.2f", change.Old, change.New))
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	oldBalance := user.Balance
-
-	switch operation {
-	case "set":
-		user.Balance = balance
-	case "add":
-		user.Balance += balance
-	case "subtract":
-		user.Balance -= balance
-	}
-
-	if user.Balance < 0 {
-		return nil, fmt.Errorf("balance cannot be negative, current balance: %.2f, requested operation would result in: %.2f", oldBalance, user.Balance)
-	}
-
-	if err := s.userRepo.Update(ctx, user); err != nil {
-		return nil, err
-	}
-	balanceDiff := user.Balance - oldBalance
-	if s.authCacheInvalidator != nil && balanceDiff != 0 {
-		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
-	}
-
-	if s.billingCacheService != nil {
-		go func() {
-			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, userID); err != nil {
-				logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
-			}
-		}()
-	}
-
+	balanceDiff := change.New - change.Old
 	redeemRecordCreated := true
-	if balanceDiff != 0 {
-		code, err := GenerateRedeemCode()
-		if err != nil {
-			logger.LegacyPrintf("service.admin", "failed to generate adjustment redeem code: %v", err)
-			return user, nil
-		}
-
-		adjustmentRecord := &RedeemCode{
-			Code:   code,
-			Type:   AdjustmentTypeAdminBalance,
-			Value:  balanceDiff,
-			Status: StatusUsed,
-			UsedBy: &user.ID,
-			Notes:  notes,
-		}
-		now := time.Now()
-		adjustmentRecord.UsedAt = &now
-
-		if err := s.redeemCodeRepo.Create(ctx, adjustmentRecord); err != nil {
+	if balanceDiff != 0 && s.redeemCodeRepo != nil {
+		code, codeErr := GenerateRedeemCode()
+		if codeErr != nil {
+			if inTx {
+				return nil, fmt.Errorf("generate adjustment redeem code: %w", codeErr)
+			}
 			redeemRecordCreated = false
-			logger.LegacyPrintf("service.admin", "failed to create balance adjustment redeem code: %v", err)
+			logger.LegacyPrintf("service.admin", "failed to generate adjustment redeem code: %v", codeErr)
+		} else {
+			now := time.Now()
+			uid := userID
+			adjustmentRecord := &RedeemCode{
+				Code:   code,
+				Type:   AdjustmentTypeAdminBalance,
+				Value:  balanceDiff,
+				Status: StatusUsed,
+				UsedBy: &uid,
+				UsedAt: &now,
+				Notes:  notes,
+			}
+			if createErr := s.redeemCodeRepo.Create(opCtx, adjustmentRecord); createErr != nil {
+				if inTx {
+					return nil, fmt.Errorf("create balance adjustment redeem code: %w", createErr)
+				}
+				redeemRecordCreated = false
+				logger.LegacyPrintf("service.admin", "failed to create balance adjustment redeem code: %v", createErr)
+			}
 		}
 	}
-	if redeemRecordCreated {
-		s.tryAccrueAffiliateRebateForAdminRecharge(ctx, userID, operation, balance)
+
+	user, err := s.userRepo.GetByID(opCtx, userID)
+	if err != nil {
+		if inTx {
+			// 仍在未提交事务内：返回错误会完整回滚余额与流水，重试安全。
+			return nil, err
+		}
+		// 无外层事务包裹时余额变更已落库，绝不因读取失败返回可重试错误造成双充/双扣。
+		logger.LegacyPrintf("service.admin", "post-balance-update reload failed (mutation already committed): user_id=%d err=%v", userID, err)
+		user = &User{ID: userID, Balance: change.New}
 	}
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+
+	// 缓存失效与推广返利必须严格在事务提交成功后触发：
+	// - 自建事务时 tx 已提交，ctx 无外层事务，AfterAccountCommit 立即执行；
+	// - 复用外层事务时通过 outerTx.OnCommit 延迟到外层事务 Commit 后执行，回滚则不触发。
+	AfterAccountCommit(ctx, func(postCommitCtx context.Context) {
+		if s.authCacheInvalidator != nil && balanceDiff != 0 {
+			s.authCacheInvalidator.InvalidateAuthCacheByUserID(postCommitCtx, userID)
+		}
+
+		if s.billingCacheService != nil {
+			go func() {
+				cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, userID); err != nil {
+					logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
+				}
+			}()
+		}
+
+		if redeemRecordCreated {
+			s.tryAccrueAffiliateRebateForAdminRecharge(postCommitCtx, userID, operation, balance)
+		}
+	})
 
 	return user, nil
 }
@@ -2159,6 +2225,27 @@ func (s *adminServiceImpl) GetAllGroups(ctx context.Context) ([]Group, error) {
 
 func (s *adminServiceImpl) GetAllGroupsByPlatform(ctx context.Context, platform string) ([]Group, error) {
 	return s.groupRepo.ListActiveByPlatform(ctx, platform)
+}
+
+func (s *adminServiceImpl) GetAllGroupsIncludingInactive(ctx context.Context, platform string) ([]Group, error) {
+	if repo, ok := s.groupRepo.(interface {
+		ListAll(ctx context.Context, platform string) ([]Group, error)
+	}); ok {
+		return repo.ListAll(ctx, platform)
+	}
+	const pageSize = 1000
+	var all []Group
+	for page := 1; ; page++ {
+		batch, result, err := s.groupRepo.ListWithFilters(ctx, pagination.PaginationParams{Page: page, PageSize: pageSize}, platform, "", "", nil)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) < pageSize || result == nil || int64(len(all)) >= result.Total {
+			break
+		}
+	}
+	return all, nil
 }
 
 func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, error) {
@@ -3194,7 +3281,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 			if addErr := s.userRepo.AddGroupToAllowedGroups(opCtx, apiKey.UserID, gid); addErr != nil {
 				return nil, fmt.Errorf("add group to user allowed groups: %w", addErr)
 			}
-			if err := s.apiKeyRepo.Update(opCtx, apiKey); err != nil {
+			if err := s.apiKeyRepo.Update(opCtx, apiKey, APIKeyUpdateFields{GroupID: true}); err != nil {
 				return nil, fmt.Errorf("update api key: %w", err)
 			}
 			if tx != nil {
@@ -3218,7 +3305,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 	}
 
 	// 非专属分组 / 解绑：无需事务，单步更新即可
-	if err := s.apiKeyRepo.Update(ctx, apiKey); err != nil {
+	if err := s.apiKeyRepo.Update(ctx, apiKey, APIKeyUpdateFields{GroupID: true}); err != nil {
 		return nil, fmt.Errorf("update api key: %w", err)
 	}
 
@@ -3243,7 +3330,7 @@ func (s *adminServiceImpl) AdminResetAPIKeyRateLimitUsage(ctx context.Context, k
 	apiKey.Window5hStart = nil
 	apiKey.Window1dStart = nil
 	apiKey.Window7dStart = nil
-	if err := s.apiKeyRepo.Update(ctx, apiKey); err != nil {
+	if err := s.apiKeyRepo.Update(ctx, apiKey, APIKeyUpdateFields{RateLimitUsage: true}); err != nil {
 		return nil, fmt.Errorf("reset api key rate limit usage: %w", err)
 	}
 	if s.authCacheInvalidator != nil {

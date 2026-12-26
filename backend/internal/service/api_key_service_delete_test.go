@@ -28,8 +28,11 @@ type apiKeyRepoStub struct {
 	apiKey             *APIKey // GetKeyAndOwnerID 的返回值
 	getByIDErr         error   // GetKeyAndOwnerID 的错误返回值
 	deleteErr          error   // Delete 的错误返回值
+	updateErr          error   // Update 的错误返回值
 	deleteFn           func(ctx context.Context, id int64) error
 	deletedIDs         []int64 // 记录已删除的 API Key ID 列表
+	updatedKeys        []APIKey
+	updatedFields      []APIKeyUpdateFields
 	allowListByUserID  bool
 	listByUserIDKeys   []APIKey
 	listByUserIDErr    error
@@ -82,8 +85,12 @@ func (s *apiKeyRepoStub) GetByKeyForAuth(ctx context.Context, key string) (*APIK
 	panic("unexpected GetByKeyForAuth call")
 }
 
-func (s *apiKeyRepoStub) Update(ctx context.Context, key *APIKey) error {
-	panic("unexpected Update call")
+func (s *apiKeyRepoStub) Update(ctx context.Context, key *APIKey, fields APIKeyUpdateFields) error {
+	if key != nil {
+		s.updatedKeys = append(s.updatedKeys, *key)
+	}
+	s.updatedFields = append(s.updatedFields, fields)
+	return s.updateErr
 }
 
 // Delete 记录被删除的 API Key ID 并返回预设的错误。

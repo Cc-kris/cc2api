@@ -146,7 +146,7 @@ func (s *restrictUpdateUserRepoStub) GetByID(context.Context, int64) (*User, err
 	return s.user, nil
 }
 
-func (s *restrictUpdateUserRepoStub) Update(_ context.Context, in *User) error {
+func (s *restrictUpdateUserRepoStub) Update(_ context.Context, in *User, _ UserUpdateFields) error {
 	s.user = in
 	return nil
 }

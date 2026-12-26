@@ -306,6 +306,19 @@ func (s *stubAdminService) GetAllGroupsByPlatform(ctx context.Context, platform 
 	return s.groups, nil
 }
 
+func (s *stubAdminService) GetAllGroupsIncludingInactive(ctx context.Context, platform string) ([]service.Group, error) {
+	if platform == "" {
+		return s.groups, nil
+	}
+	var out []service.Group
+	for _, g := range s.groups {
+		if g.Platform == platform {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
 func (s *stubAdminService) GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error) {
 	return nil, nil
 }
