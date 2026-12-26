@@ -52,6 +52,57 @@
           </nav>
         </div>
 
+        <!-- Codex Authentication Mode (OpenAI only) -->
+        <div
+          v-if="showCodexAuthMode"
+          class="rounded-lg border border-gray-200 p-3 dark:border-dark-700"
+        >
+          <div class="mb-2">
+            <p class="text-sm font-medium text-gray-900 dark:text-white">
+              {{ t('keys.useKeyModal.openai.authModeTitle') }}
+            </p>
+            <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('keys.useKeyModal.openai.authModeDescription') }}
+            </p>
+          </div>
+          <div
+            class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-dark-700"
+            role="radiogroup"
+            :aria-label="t('keys.useKeyModal.openai.authModeTitle')"
+          >
+            <button
+              type="button"
+              role="radio"
+              data-testid="codex-auth-mode-api-key"
+              :aria-checked="codexAuthMode === 'api-key'"
+              :class="[
+                'rounded-md px-3 py-2 text-sm font-medium transition-colors',
+                codexAuthMode === 'api-key'
+                  ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                  : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
+              ]"
+              @click="codexAuthMode = 'api-key'"
+            >
+              {{ t('keys.useKeyModal.openai.authModeApiKey') }}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              data-testid="codex-auth-mode-legacy"
+              :aria-checked="codexAuthMode === 'legacy'"
+              :class="[
+                'rounded-md px-3 py-2 text-sm font-medium transition-colors',
+                codexAuthMode === 'legacy'
+                  ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                  : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
+              ]"
+              @click="codexAuthMode = 'legacy'"
+            >
+              {{ t('keys.useKeyModal.openai.authModeLegacy') }}
+            </button>
+          </div>
+        </div>
+
         <!-- OS/Shell Tabs -->
         <div v-if="showShellTabs" class="min-w-0 border-b border-gray-200 dark:border-dark-700">
           <nav class="-mb-px flex max-w-full space-x-4 overflow-x-auto" aria-label="Tabs">
@@ -153,7 +204,27 @@
                 {{ t('keys.useKeyModal.codexModelCatalog.description') }}
               </p>
               <p class="mt-1 truncate font-mono text-xs text-gray-700 dark:text-gray-300">
-                {{ codexModelCatalogPath }}
+                {{ codexModelCatalogMode === 'remote' ? codexModelCatalogUrl : codexModelCatalogPath }}
+              </p>
+              <select
+                v-model="codexModelCatalogMode"
+                data-testid="codex-model-catalog-mode"
+                :aria-label="t('keys.useKeyModal.codexModelCatalog.mode')"
+                class="input mt-2 text-sm"
+              >
+                <option value="remote" :disabled="codexModelCatalogOversized">
+                  {{ t('keys.useKeyModal.codexModelCatalog.remote') }}
+                </option>
+                <option value="file">
+                  {{ t('keys.useKeyModal.codexModelCatalog.local') }}
+                </option>
+              </select>
+              <p
+                v-if="codexModelCatalogOversized"
+                data-testid="codex-model-catalog-oversized"
+                class="mt-2 text-xs text-amber-700 dark:text-amber-300"
+              >
+                {{ t('keys.useKeyModal.codexModelCatalog.oversized') }}
               </p>
             </div>
             <button
@@ -247,7 +318,8 @@ import { saveAs } from 'file-saver'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useClipboard } from '@/composables/useClipboard'
-import { fetchCodexModelsManifest } from '@/api/codex'
+import { buildCodexModelCatalogUrl, fetchCodexModelsManifest } from '@/api/codex'
+import { buildCodexApiKeyAuthConfig } from '@/utils/codexAuthConfig'
 import {
   GROK_DEFAULT_MODEL, GROK_EXAMPLE_KEY, GROK_OPENCODE_MODELS,
   grokBuildToml, grokCodexToml, grokEnvCommands, grokV1Endpoint
@@ -293,16 +365,31 @@ let copyAttempt = 0
 const activeTab = ref<string>('unix')
 const activeClientTab = ref<string>('claude')
 
+type CodexAuthMode = 'legacy' | 'api-key'
+const codexAuthMode = ref<CodexAuthMode>('api-key')
+
 type CodexModelManifestState = 'idle' | 'loading' | 'ready' | 'error'
 const codexModelManifestState = ref<CodexModelManifestState>('idle')
 const codexModelManifestContent = ref('')
 const codexModelManifestModelCount = ref(0)
+const codexModelCatalogMode = ref<'remote' | 'file'>('remote')
+const codexModelManifestResponseBytes = ref(0)
+const codexModelCatalogOversized = computed(() => codexModelManifestResponseBytes.value > 1024 * 1024)
+const codexModelCatalogUrl = computed(() => buildCodexModelCatalogUrl(props.baseUrl))
+// Codex expands a leading ~/ on every platform but not %userprofile%, which it
+// resolves relative to the config directory, so config.toml always uses ~/.
+const CODEX_MODEL_CATALOG_CONFIG_PATH = '~/.codex/codex-models.json'
 let codexModelManifestController: AbortController | null = null
 let codexModelManifestRequestID = 0
 
+const showCodexAuthMode = computed(() =>
+  props.platform === 'openai' &&
+  (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws')
+)
+
 const showCodexModelCatalog = computed(() =>
   props.show &&
-  (props.platform === 'openai' || props.platform === 'composite') &&
+  props.platform === 'composite' &&
   (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws')
 )
 
@@ -338,10 +425,15 @@ const defaultClientTab = computed(() => {
 watch(() => [props.platform, props.claudeCodeOnly], () => {
   activeTab.value = 'unix'
   activeClientTab.value = defaultClientTab.value
+  codexAuthMode.value = 'api-key'
 }, { immediate: true })
 
 watch(() => props.show, (show) => {
-  if (!show) resetCodexModelManifest()
+  if (show) {
+    codexAuthMode.value = 'api-key'
+  } else {
+    resetCodexModelManifest()
+  }
 })
 
 watch(codexManifestContext, (context, previousContext) => {
@@ -549,7 +641,8 @@ const platformNote = computed(() => {
 const showPlatformNote = computed(() => activeClientTab.value !== 'opencode')
 
 const showCodexRestartNotice = computed(() =>
-  (props.platform === 'openai' || (props.platform === 'composite' && codexModelManifestState.value === 'ready')) &&
+  ((props.platform === 'openai' && codexAuthMode.value === 'api-key') ||
+    (props.platform === 'composite' && codexModelManifestState.value === 'ready')) &&
   (activeClientTab.value === 'codex' || activeClientTab.value === 'codex-ws')
 )
 
@@ -560,6 +653,8 @@ function resetCodexModelManifest() {
   codexModelManifestState.value = 'idle'
   codexModelManifestContent.value = ''
   codexModelManifestModelCount.value = 0
+  codexModelManifestResponseBytes.value = 0
+  codexModelCatalogMode.value = 'remote'
 }
 
 async function loadCodexModelManifest() {
@@ -583,6 +678,10 @@ async function loadCodexModelManifest() {
       return
     }
     codexModelManifestModelCount.value = result.modelCount
+    codexModelManifestResponseBytes.value = result.responseBytes
+    if (codexModelCatalogOversized.value) {
+      codexModelCatalogMode.value = 'file'
+    }
     codexModelManifestState.value = 'ready'
   } catch (error) {
     const errorName = error && typeof error === 'object' && 'name' in error
@@ -705,9 +804,9 @@ const currentFiles = computed((): FileConfig[] => {
         return generateAnthropicFiles(baseRoot, apiKey)
       }
       if (activeClientTab.value === 'codex-ws') {
-        return generateOpenAIWsFiles(apiKey)
+        return generateOpenAIWsFiles(apiBase, apiKey)
       }
-      return generateOpenAIFiles(apiKey)
+      return generateOpenAIFiles(apiBase, apiKey)
     case 'gemini':
       return [generateGeminiCliContent(baseUrl, apiKey)]
     case 'antigravity':
@@ -830,18 +929,32 @@ function generateCompositeCodexFiles(apiBase: string): FileConfig[] {
   const windows = activeTab.value === 'windows'
   const model = JSON.stringify(codexCatalogModelSlugs.value[0])
   const websocket = activeClientTab.value === 'codex-ws'
+  const catalogLine = codexModelCatalogMode.value === 'file'
+    ? `model_catalog_json = "${CODEX_MODEL_CATALOG_CONFIG_PATH}"\n`
+    : ''
+  const remoteCatalogUrlLine = codexModelCatalogMode.value === 'remote'
+    ? `model_catalog_url = ${JSON.stringify(buildCodexModelCatalogUrl(apiBase))}\n`
+    : ''
+  const featuresLines: string[] = []
+  if (codexModelCatalogMode.value === 'remote') {
+    featuresLines.push('api_key_model_discovery = true')
+  }
+  if (websocket) {
+    featuresLines.push('responses_websockets_v2 = true')
+  }
+  const featuresBlock = featuresLines.length ? `\n\n[features]\n${featuresLines.join('\n')}` : ''
+
   const withKey = (key: string) => `model_provider = "sub2api"
 model = ${model}
 review_model = ${model}
-model_catalog_json = ${JSON.stringify(codexModelCatalogPath.value)}
-
+${catalogLine}
 [model_providers.sub2api]
 name = "Sub2API"
 base_url = ${JSON.stringify(apiBase)}
-experimental_bearer_token = ${JSON.stringify(key)}
+${remoteCatalogUrlLine}experimental_bearer_token = ${JSON.stringify(key)}
 wire_api = "responses"
 requires_openai_auth = false
-supports_websockets = ${websocket}${websocket ? '\n\n[features]\nresponses_websockets_v2 = true' : ''}`
+supports_websockets = ${websocket}${featuresBlock}`
 
   return [{
     path: joinConfigPath(windows ? '%userprofile%\\.codex' : '~/.codex', 'config.toml', windows),
@@ -850,54 +963,59 @@ supports_websockets = ${websocket}${websocket ? '\n\n[features]\nresponses_webso
   }]
 }
 
-function generateOpenAIFiles(apiKey: string): FileConfig[] {
-  const isWindows = activeTab.value === 'windows'
-  const configPath = isWindows ? '%userprofile%\\.codex\\config.toml' : '~/.codex/config.toml'
-  const model = selectCodexCatalogModel('gpt-6.1-sol')
+function generateCodexProviderAuthConfig(apiKey: string): string {
+  if (codexAuthMode.value === 'api-key') {
+    return buildCodexApiKeyAuthConfig(apiKey)
+  }
+  return 'requires_openai_auth = true'
+}
 
-  // config.toml content
-  const configContent = `model_reasoning_effort = "high"
-
-approval_policy = "never"
-model = "${model}"
-review_model = "${model}"
-web_search = "live"
-model_auto_compact_token_limit = 945000
-model_context_window = 1050000
-model_provider = "ccai"
-model_catalog_json = "${escapeTomlBasicString(codexModelCatalogPath.value)}"
-personality = "pragmatic"
-sandbox_mode = "danger-full-access"
-tool_output_token_limit = 6000
-
-[model_providers.ccai]
-base_url = "https://cc-ai.xyz"
-name = "OpenAI"
-experimental_bearer_token = "${apiKey}"
-wire_api = "responses"
-requires_openai_auth = false
-supports_websockets = true
-
-[model_providers.ccai.http_headers]
-X-OpenAI-Actor-Authorization = "ccai-image-generation"
-
-[features]
-goals = true
-multi_agent = true
-image_generation = true
-
-child_agents_md = true
-hooks = true
-suppress_unstable_features_warning = true
-memories = true`
-
-  return [
+function buildOpenAICodexFileConfigs(
+  configDir: string,
+  configContent: string,
+  apiKey: string,
+  isWindows: boolean
+): FileConfig[] {
+  const files: FileConfig[] = [
     {
-      path: configPath,
+      path: joinConfigPath(configDir, 'config.toml', isWindows),
       content: configContent,
       hint: t('keys.useKeyModal.openai.configTomlHint')
     }
   ]
+
+  if (codexAuthMode.value === 'legacy') {
+    files.push({
+      path: joinConfigPath(configDir, 'auth.json', isWindows),
+      content: JSON.stringify({ OPENAI_API_KEY: apiKey }, null, 2)
+    })
+  }
+
+  return files
+}
+
+function generateOpenAIFiles(baseUrl: string, apiKey: string): FileConfig[] {
+  const isWindows = activeTab.value === 'windows'
+  const configDir = isWindows ? '%userprofile%\\.codex' : '~/.codex'
+  const model = selectCodexCatalogModel('gpt-5.5')
+
+  const configContent = `model_provider = "OpenAI"
+model = "${model}"
+review_model = "${model}"
+disable_response_storage = true
+network_access = "enabled"
+windows_wsl_setup_acknowledged = true
+
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "${escapeTomlBasicString(baseUrl)}"
+wire_api = "responses"
+${generateCodexProviderAuthConfig(apiKey)}
+
+[features]
+goals = true`
+
+  return buildOpenAICodexFileConfigs(configDir, configContent, apiKey, isWindows)
 }
 
 const fileSections = computed(() => [
@@ -972,8 +1090,30 @@ function generateGrokCodexFiles(baseUrl: string): FileConfig[] {
   ]
 }
 
-function generateOpenAIWsFiles(apiKey: string): FileConfig[] {
-  return generateOpenAIFiles(apiKey)
+function generateOpenAIWsFiles(baseUrl: string, apiKey: string): FileConfig[] {
+  const isWindows = activeTab.value === 'windows'
+  const configDir = isWindows ? '%userprofile%\\.codex' : '~/.codex'
+  const model = selectCodexCatalogModel('gpt-5.5')
+
+  const configContent = `model_provider = "OpenAI"
+model = "${model}"
+review_model = "${model}"
+disable_response_storage = true
+network_access = "enabled"
+windows_wsl_setup_acknowledged = true
+
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "${escapeTomlBasicString(baseUrl)}"
+wire_api = "responses"
+supports_websockets = true
+${generateCodexProviderAuthConfig(apiKey)}
+
+[features]
+responses_websockets_v2 = true
+goals = true`
+
+  return buildOpenAICodexFileConfigs(configDir, configContent, apiKey, isWindows)
 }
 
 function generateOpenCodeConfig(platform: string, baseUrl: string, apiKey: string, pathLabel?: string): FileConfig {

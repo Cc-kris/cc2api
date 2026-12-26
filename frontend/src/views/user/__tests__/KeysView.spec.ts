@@ -53,6 +53,28 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+const DataTableStub = defineComponent({
+  name: 'DataTable',
+  props: { columns: { type: Array, default: () => [] }, data: { type: Array, default: () => [] }, loading: Boolean },
+  emits: ['sort'],
+  template: `<div>
+    <div data-test="columns">{{ columns.map((col) => col.key).join(',') }}</div>
+    <div data-test="columns-meta">{{ JSON.stringify(columns.map((col) => ({ key: col.key, sortable: !!col.sortable }))) }}</div>
+    <div v-if="loading" data-test="keys-loading" />
+    <template v-else>
+      <div data-test="select-all"><slot name="header-select" /></div>
+      <div v-for="row in data" :key="row.id" data-test="key-row">
+        <div data-test="key-select"><slot name="cell-select" :row="row" /></div>
+        <div v-if="columns.some((col) => col.key === 'id')" data-test="key-id"><slot name="cell-id" :value="row.id" :row="row" /></div>
+        <slot name="cell-name" :value="row.name" :row="row" />
+        <div data-test="key-concurrency"><slot name="cell-current_concurrency" :value="row.current_concurrency" :row="row" /></div>
+        <div data-test="key-usage"><slot name="cell-usage" :row="row" /></div>
+        <slot name="cell-actions" :row="row" />
+      </div>
+    </template>
+  </div>`
+})
+
 async function mountKeys() {
   const wrapper = shallowMount(KeysView, {
     global: { stubs: {
@@ -61,19 +83,9 @@ async function mountKeys() {
         template: '<div><slot name="filters" /><slot name="actions" /><slot name="table" /><slot name="pagination" /></div>'
       },
       BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' },
-      DataTable: {
-        props: { data: Array, loading: Boolean },
-        emits: ['sort'],
-        template: `<div>
-          <div v-if="loading" data-test="keys-loading" />
-          <div v-else v-for="row in data" :key="row.id" data-test="key-row">
-            <slot name="cell-name" :value="row.name" :row="row" />
-            <div data-test="key-usage"><slot name="cell-usage" :row="row" /></div>
-            <slot name="cell-actions" :row="row" />
-          </div>
-        </div>`
-      },
+      DataTable: DataTableStub,
       Select: SelectStub,
+      BulkEditKeysModal: true,
       Teleport: true
     } }
   })
@@ -437,5 +449,97 @@ describe('KeysView provider selection (AC122/123)', () => {
     const wrapper = await mountKeys()
     await wrapper.findAll('button').find(button => button.text() === 'keys.useKey')!.trigger('click')
     expect(wrapper.findComponent({ name: 'UseKeyModal' }).props('claudeCodeOnly')).toBe(true)
+  })
+})
+
+describe('KeysView column settings, concurrency, and bulk editing (AC13, AC15, AC16, AC17)', () => {
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('hides optional ID column by default, persists toggles under keys.hiddenColumns, and renders concurrency states', async () => {
+    localStorage.clear()
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [
+        { ...fixtureKey, id: 7, current_concurrency: null },
+        { ...fixtureKey, id: 8, name: 'Zero concurrency', current_concurrency: 0 },
+        { ...fixtureKey, id: 9, name: 'Active concurrency', current_concurrency: 3 }
+      ] as ApiKey[],
+      total: 3, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    const visibleCols = () => wrapper.get('[data-test="columns"]').text().split(',')
+    expect(visibleCols()).not.toContain('id')
+    expect(visibleCols()).toContain('current_concurrency')
+    expect(visibleCols()).toContain('group_name')
+
+    const meta = JSON.parse(wrapper.get('[data-test="columns-meta"]').text()) as Array<{ key: string; sortable: boolean }>
+    expect(meta.find(col => col.key === 'current_concurrency')?.sortable).toBe(true)
+    expect(meta.find(col => col.key === 'group_name')?.sortable).toBe(true)
+
+    expect(wrapper.findAll('[data-test="key-concurrency"]').map(n => n.text())).toEqual(['—', '0', '3'])
+
+    await wrapper.get('[data-test="keys-column-settings-btn"]').trigger('click')
+    const idOption = wrapper.get('[data-test="keys-column-settings-menu"]')
+      .findAll('button')
+      .find(b => b.text().includes('keys.id'))!
+    await idOption.trigger('click')
+
+    expect(visibleCols()).toContain('id')
+    expect(wrapper.findAll('[data-test="key-id"]').map(n => n.text())).toEqual(['#7', '#8', '#9'])
+    expect(JSON.parse(localStorage.getItem('keys.hiddenColumns') || '[]')).not.toContain('id')
+  })
+
+  it('sends sort_by=current_concurrency and sort_by=group_name when sorting', async () => {
+    const wrapper = await mountKeys()
+    const table = wrapper.getComponent({ name: 'DataTable' })
+
+    table.vm.$emit('sort', 'current_concurrency', 'asc')
+    await flushPromises()
+    expect(keysAPI.list).toHaveBeenLastCalledWith(
+      1,
+      expect.any(Number),
+      expect.objectContaining({ sort_by: 'current_concurrency', sort_order: 'asc' }),
+      expect.any(Object)
+    )
+
+    table.vm.$emit('sort', 'group_name', 'desc')
+    await flushPromises()
+    expect(keysAPI.list).toHaveBeenLastCalledWith(
+      1,
+      expect.any(Number),
+      expect.objectContaining({ sort_by: 'group_name', sort_order: 'desc' }),
+      expect.any(Object)
+    )
+  })
+
+  it('keeps failed keys selected after a partial bulk update and clears selection on sort', async () => {
+    vi.mocked(keysAPI.list).mockResolvedValue({
+      items: [
+        { ...fixtureKey, id: 1, name: 'First' },
+        { ...fixtureKey, id: 2, name: 'Second' }
+      ] as ApiKey[],
+      total: 2, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    await wrapper.get('[data-test="select-all"] input').setValue(true)
+    await wrapper.get('[data-test="bulk-edit-keys"]').trigger('click')
+
+    const modal = wrapper.findComponent({ name: 'BulkEditKeysModal' })
+    expect(modal.props('show')).toBe(true)
+    expect((modal.props('selectedKeys') as ApiKey[]).map(k => k.id)).toEqual([1, 2])
+
+    modal.vm.$emit('updated', [1])
+    await flushPromises()
+
+    expect(keysAPI.list).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-test="bulk-edit-keys"]').exists()).toBe(true)
+    expect((modal.props('selectedKeys') as ApiKey[]).map(k => k.id)).toEqual([2])
+
+    wrapper.getComponent({ name: 'DataTable' }).vm.$emit('sort', 'created_at', 'asc')
+    await flushPromises()
+    expect(wrapper.find('[data-test="bulk-edit-keys"]').exists()).toBe(false)
   })
 })

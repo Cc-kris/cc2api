@@ -209,4 +209,50 @@ describe("CodexManifestAccountsField", () => {
     expect(wrapper.find('[data-testid="codex-manifest-dropdown"]').exists()).toBe(true);
     wrapper.unmount();
   });
+
+  it("uses shared Toggle controls and resets transient state when resetKey changes (AC160)", async () => {
+    vi.mocked(adminAPI.accounts.list).mockResolvedValue({
+      items: [{ id: 11, name: "acct-eleven" }],
+    } as never);
+    const wrapper = mount(CodexManifestAccountsField, {
+      props: {
+        groupId: 7,
+        resetKey: 1,
+        modelValue: enabledConfig(),
+      },
+      global: {
+        stubs: {
+          Icon: { props: ["name"], template: '<i :data-icon="name" />' },
+        },
+      },
+    });
+
+    expect(wrapper.get('[data-testid="codex-manifest-toggle"]').attributes("role")).toBe("switch");
+    expect(wrapper.get('[data-testid="codex-manifest-toggle"]').attributes("aria-checked")).toBe("true");
+    expect(wrapper.get('[data-testid="codex-manifest-fallback-toggle"]').attributes("role")).toBe("switch");
+
+    const search = wrapper.get('[data-testid="codex-manifest-search"]');
+    await search.trigger("focus");
+    await search.setValue("acct");
+    vi.advanceTimersByTime(300);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="codex-manifest-dropdown"]').exists()).toBe(true);
+    expect(wrapper.vm.validate()).toBe(false);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="codex-manifest-validation-error"]').exists()).toBe(true);
+
+    // Replace config wholesale with a new dialog generation.
+    await wrapper.setProps({
+      resetKey: 2,
+      modelValue: { enabled: true, account_ids: [42], fallback_to_scheduler: true },
+    });
+    await flushPromises();
+
+    expect((wrapper.get('[data-testid="codex-manifest-search"]').element as HTMLInputElement).value).toBe("");
+    expect(wrapper.find('[data-testid="codex-manifest-dropdown"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="codex-manifest-validation-error"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="codex-manifest-selected-tags"]').text()).toContain("#42");
+    expect(wrapper.get('[data-testid="codex-manifest-fallback-toggle"]').attributes("aria-checked")).toBe("true");
+    wrapper.unmount();
+  });
 });

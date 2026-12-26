@@ -194,7 +194,7 @@ describe('UseKeyModal', () => {
     await wrapper.findAll('nav[aria-label="Client"] button').find(button => button.text().endsWith('claudeCode'))!.trigger('click')
     await wrapper.setProps({ allowMessagesDispatch: false })
     expect(wrapper.findAll('nav[aria-label="Client"] button').some(button => button.text().endsWith('claudeCode'))).toBe(false)
-    expect(wrapper.findAll('pre code')[0].text()).toContain('[model_providers.ccai]')
+    expect(wrapper.findAll('pre code')[0].text()).toContain('[model_providers.OpenAI]')
     expect(wrapper.findAll('pre code')[0].text()).not.toContain('responses_websockets_v2')
     wrapper.unmount()
   })
@@ -265,16 +265,46 @@ describe('UseKeyModal', () => {
     expect(wrapper.text()).not.toContain('auth.json')
 
     const configText = codeBlocks[0].text()
-    expect(configText).toContain('model_provider = "ccai"')
-    expect(configText).toContain('model = "gpt-6.1-sol"')
-    expect(configText).toContain('web_search = "live"')
+    expect(configText).toContain('model_provider = "OpenAI"')
+    expect(configText).toContain('model = "gpt-5.5"')
     expect(configText).toContain('experimental_bearer_token = "sk-test"')
-    expect(configText).toContain('base_url = "https://cc-ai.xyz"')
-    expect(configText).toContain('supports_websockets = true')
+    expect(configText).toContain('base_url = "https://cc-ai.xyz/v1"')
+    expect(configText).not.toContain('/v1/v1')
+    expect(configText).not.toContain('model_catalog_json')
     expect(configText).toContain('requires_openai_auth = false')
-    expect(configText).toContain('[model_providers.ccai.http_headers]')
-    expect(configText).toContain('X-OpenAI-Actor-Authorization = "ccai-image-generation"')
+    expect(configText).toContain('"x-openai-actor-authorization" = "local-image-extension"')
     expect(configText).not.toContain('OPENAI_API_KEY')
+  })
+
+  it('supports toggling between inline API key mode and legacy auth.json mode for OpenAI', async () => {
+    const wrapper = mount(UseKeyModal, {
+      props: {
+        show: true,
+        apiKey: 'sk-legacy-test',
+        baseUrl: 'https://example.com',
+        platform: 'openai'
+      },
+      global: {
+        stubs: {
+          BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+          Icon: { template: '<span />' }
+        }
+      }
+    })
+
+    expect(wrapper.get('[data-testid="codex-auth-mode-api-key"]').attributes('aria-checked')).toBe('true')
+    await wrapper.get('[data-testid="codex-auth-mode-legacy"]').trigger('click')
+    await nextTick()
+
+    expect(wrapper.get('[data-testid="codex-auth-mode-legacy"]').attributes('aria-checked')).toBe('true')
+    const blocks = wrapper.findAll('pre code').map((code) => code.text())
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0]).toContain('base_url = "https://example.com/v1"')
+    expect(blocks[0]).toContain('requires_openai_auth = true')
+    expect(blocks[0]).not.toContain('experimental_bearer_token')
+    expect(blocks[0]).not.toContain('model_catalog_json')
+    expect(blocks[1]).toContain('"OPENAI_API_KEY": "sk-legacy-test"')
+    expect(wrapper.find('[data-testid="codex-api-key-restart-notice"]').exists()).toBe(false)
   })
 
   it('renders Codex WebSocket tab with the same single config.toml style', async () => {
@@ -310,14 +340,14 @@ describe('UseKeyModal', () => {
     expect(wrapper.text()).not.toContain('auth.json')
 
     const configText = codeBlocks[0].text()
-    expect(configText).toContain('model_provider = "ccai"')
-    expect(configText).toContain('model = "gpt-6.1-sol"')
-    expect(configText).toContain('web_search = "live"')
+    expect(configText).toContain('model_provider = "OpenAI"')
+    expect(configText).toContain('model = "gpt-5.5"')
     expect(configText).toContain('experimental_bearer_token = "sk-ws-test"')
-    expect(configText).toContain('base_url = "https://cc-ai.xyz"')
+    expect(configText).toContain('base_url = "https://other.example/v1"')
+    expect(configText).not.toContain('/v1/v1')
+    expect(configText).not.toContain('model_catalog_json')
     expect(configText).toContain('supports_websockets = true')
-    expect(configText).toContain('[model_providers.ccai.http_headers]')
-    expect(configText).toContain('X-OpenAI-Actor-Authorization = "ccai-image-generation"')
+    expect(configText).toContain('responses_websockets_v2 = true')
     expect(configText).not.toContain('OPENAI_API_KEY')
   })
 
@@ -497,7 +527,7 @@ describe('UseKeyModal', () => {
   function catalogConfig(wrapper: ReturnType<typeof mountOpenAI>) {
     return wrapper.findAll('pre code')
       .map((code) => code.text())
-      .find((content) => content.includes('[model_providers.ccai]'))
+      .find((content) => content.includes('[model_providers.OpenAI]'))
   }
 
   afterEach(() => {
@@ -509,14 +539,14 @@ describe('UseKeyModal', () => {
   const catalogSelector = '[data-testid="codex-model-catalog"]'
   const fetchSelector = '[data-testid="codex-model-catalog-fetch"]'
 
-  it('downloads exactly the authenticated composite catalog and a matching Codex configuration (AC09)', async () => {
+  it('downloads the composite catalog, defaults to remote mode, and uses ~/ for Windows local file mode (AC09, R44)', async () => {
     const models = [
       { slug: 'deepseek-v4', display_name: 'DeepSeek', context_window: 128000 },
       { slug: 'gpt-5.5' },
       { slug: 'grok-4.5' },
       { slug: 'my-public-alias' }
     ]
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ models }) })
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => JSON.stringify({ models }) })
     vi.stubGlobal('fetch', fetchMock)
     const wrapper = mountComposite()
     expect(wrapper.get('nav[aria-label="Client"] [aria-pressed="true"]').text()).toBe('keys.useKeyModal.cliTabs.codexCli')
@@ -524,7 +554,7 @@ describe('UseKeyModal', () => {
     expect(fetchMock).not.toHaveBeenCalled()
     await wrapper.get(fetchSelector).trigger('click')
     await flushPromises()
-    expect(fetchMock).toHaveBeenCalledWith('https://gateway.example/v1/models?client_version=0.147.0',
+    expect(fetchMock).toHaveBeenCalledWith('https://gateway.example/v1/models?client_version=0.158.0',
       expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer sk-composite-test' }) }))
     const catalog = wrapper.get(catalogSelector)
     expect(catalog.findAll('li').map(item => item.text())).toEqual(models.map(model => model.slug))
@@ -534,25 +564,48 @@ describe('UseKeyModal', () => {
     expect(JSON.parse(await readBlob(saveAsMock.mock.lastCall![0]))).toEqual({ models })
 
     const action = (label: string) => wrapper.findAll('button').find(button => button.text() === `keys.useKeyModal.${label}`)!
+    // Default remote mode (Codex 0.156.0+)
     await action('download').trigger('click')
     expect(saveAsMock).toHaveBeenLastCalledWith(expect.any(Blob), 'config.toml')
-    const config = await readBlob(saveAsMock.mock.lastCall![0])
-    expect(config).toContain('model = "deepseek-v4"\nreview_model = "deepseek-v4"')
-    expect(config).toContain('model_catalog_json = "~/.codex/codex-models.json"')
-    expect(config).toContain('base_url = "https://gateway.example/v1"')
-    expect(config).toContain('experimental_bearer_token = "sk-composite-test"')
-    expect(config).toContain('wire_api = "responses"')
-    expect(config).not.toContain('gpt-6.1-sol')
+    const remoteConfig = await readBlob(saveAsMock.mock.lastCall![0])
+    expect(remoteConfig).toContain('model = "deepseek-v4"\nreview_model = "deepseek-v4"')
+    expect(remoteConfig).toContain('model_catalog_url = "https://gateway.example/v1/models"')
+    expect(remoteConfig).toContain('api_key_model_discovery = true')
+    expect(remoteConfig).not.toContain('model_catalog_json')
+    expect(remoteConfig).toContain('base_url = "https://gateway.example/v1"')
+    expect(remoteConfig).toContain('experimental_bearer_token = "sk-composite-test"')
+    expect(remoteConfig).toContain('wire_api = "responses"')
     await action('copy').trigger('click')
-    expect(copyToClipboard).toHaveBeenLastCalledWith(config, 'keys.copied')
+    expect(copyToClipboard).toHaveBeenLastCalledWith(remoteConfig, 'keys.copied')
 
+    // Switch to local file mode preserves catalog state and uses ~/.codex/codex-models.json on Windows too
+    await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('file')
     await action('cliTabs.codexCliWs').trigger('click')
     await wrapper.findAll('button').find(button => button.text() === 'Windows')!.trigger('click')
     await action('download').trigger('click')
     const wsConfig = await readBlob(saveAsMock.mock.lastCall![0])
-    expect(wsConfig).toContain('model_catalog_json = "%userprofile%\\\\.codex\\\\codex-models.json"')
+    expect(wsConfig).toContain('model_catalog_json = "~/.codex/codex-models.json"')
+    expect(wsConfig).not.toContain('%userprofile%')
+    expect(wrapper.get(catalogSelector).text()).toContain('%userprofile%\\.codex\\codex-models.json')
     expect(wsConfig).toContain('supports_websockets = true\n\n[features]\nresponses_websockets_v2 = true')
     expect(fetchMock).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('auto-switches composite catalog to local file mode when payload exceeds 1 MiB', async () => {
+    const bigDescription = 'x'.repeat(1024 * 1024 + 64)
+    const raw = JSON.stringify({ models: [{ slug: 'big-model', description: bigDescription }] })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, text: async () => raw }))
+
+    const wrapper = mountComposite()
+    await wrapper.get(fetchSelector).trigger('click')
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="codex-model-catalog-mode"]').element as HTMLSelectElement).value).toBe('file')
+    expect(wrapper.find('[data-testid="codex-model-catalog-oversized"]').exists()).toBe(true)
+    expect(wrapper.get(catalogSelector).text()).toContain('keys.useKeyModal.codexModelCatalog.download')
+    const remoteOption = wrapper.get('[data-testid="codex-model-catalog-mode"] option[value="remote"]')
+    expect((remoteOption.element as HTMLOptionElement).disabled).toBe(true)
     wrapper.unmount()
   })
 
@@ -564,8 +617,8 @@ describe('UseKeyModal', () => {
     ['request failure', null]
   ])('withholds both composite downloads on %s and retries without a fallback model', async (_, payload) => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce({ ok: payload !== null, status: 503, json: async () => payload })
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ models: [{ slug: 'grok-only' }] }) })
+      .mockResolvedValueOnce({ ok: payload !== null, status: 503, text: async () => JSON.stringify(payload) })
+      .mockResolvedValueOnce({ ok: true, text: async () => JSON.stringify({ models: [{ slug: 'grok-only' }] }) })
     vi.stubGlobal('fetch', fetchMock)
     const wrapper = mountComposite()
     await wrapper.get(fetchSelector).trigger('click')
@@ -591,98 +644,32 @@ describe('UseKeyModal', () => {
     await wrapper.get(fetchSelector).trigger('click')
     expect(wrapper.get(fetchSelector).attributes('disabled')).toBeDefined()
     await wrapper.setProps({ platform: 'openai', apiKey: 'sk-other' })
-    finish({ ok: true, json: async () => ({ models: [{ slug: 'stale-alias' }] }) })
+    finish({ ok: true, text: async () => JSON.stringify({ models: [{ slug: 'stale-alias' }] }) })
     await flushPromises()
-    expect(catalogConfig(wrapper)).toContain('model = "gpt-6.1-sol"')
+    expect(catalogConfig(wrapper)).toContain('model = "gpt-5.5"')
     expect(wrapper.text()).not.toContain('stale-alias')
-    expect(wrapper.get(fetchSelector).text()).toContain('keys.useKeyModal.codexModelCatalog.fetch')
+    expect(wrapper.find(catalogSelector).exists()).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 
-  // Scenario: API Key users fetch the group Codex manifest and reference it from config.toml.
-  it('offers a downloadable Codex model catalog for OpenAI groups', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ models: [{ slug: 'gpt-5.6-sol' }, { slug: 'gpt-5.5' }] })
-    })
+  it('omits the Codex catalog for plain OpenAI groups in both transport modes and on both platforms', async () => {
+    const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-
     const wrapper = mountOpenAI()
 
-    const config = catalogConfig(wrapper)
-    expect(config).toContain('model_catalog_json = "~/.codex/codex-models.json"')
-    expect(wrapper.get('[data-testid="codex-model-catalog"]').text())
-      .toContain('keys.useKeyModal.codexModelCatalog.fetch')
-
-    await wrapper.get('[data-testid="codex-model-catalog-fetch"]').trigger('click')
-    await flushPromises()
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://cc-ai.xyz/v1/models?client_version=0.147.0',
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: 'Bearer sk-openai-test' })
-      })
-    )
-    expect(wrapper.get('[data-testid="codex-model-catalog"]').text())
-      .toContain('keys.useKeyModal.codexModelCatalog.download')
-
-    const downloadButton = wrapper.findAll('button').find((button) =>
-      button.text().includes('keys.useKeyModal.codexModelCatalog.download')
-    )
-    expect(downloadButton).toBeDefined()
-    await downloadButton!.trigger('click')
-    expect(saveAsMock).toHaveBeenCalledWith(expect.any(Blob), 'codex-models.json')
-
-    const windowsTab = wrapper.findAll('button').find((button) => button.text().trim() === 'Windows')
-    expect(windowsTab).toBeDefined()
-    await windowsTab!.trigger('click')
-    await nextTick()
-
-    const windowsConfig = catalogConfig(wrapper)
-    expect(windowsConfig).toContain(
-      'model_catalog_json = "%userprofile%\\\\.codex\\\\codex-models.json"'
-    )
-  })
-
-  // Scenario: the routed catalog defines the default Codex model when the old default is absent.
-  it('selects the first catalog model when the preferred model is not in the catalog', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ models: [{ slug: 'gpt-5.6-sol' }, { slug: 'gpt-5.6' }] })
-    }))
-
-    const wrapper = mountOpenAI()
-    expect(catalogConfig(wrapper)).toContain('model = "gpt-6.1-sol"')
-
-    await wrapper.get('[data-testid="codex-model-catalog-fetch"]').trigger('click')
-    await flushPromises()
-    await nextTick()
-
-    const config = catalogConfig(wrapper)
-    expect(config).toContain('model = "gpt-5.6-sol"')
-    expect(config).toContain('review_model = "gpt-5.6-sol"')
-    expect(config).not.toContain('model = "gpt-6.1-sol"')
-  })
-
-  // Scenario: keep the platform-preferred model when the downloaded catalog contains it.
-  it('keeps the preferred Codex model when it exists in the catalog', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ models: [{ slug: 'gpt-6.1-sol' }, { slug: 'gpt-5.5' }] })
-    }))
-
-    const wrapper = mountOpenAI()
-    await wrapper.get('[data-testid="codex-model-catalog-fetch"]').trigger('click')
-    await flushPromises()
-    await nextTick()
-
-    const config = catalogConfig(wrapper)
-    expect(config).toContain('model = "gpt-6.1-sol"')
-    expect(config).toContain('review_model = "gpt-6.1-sol"')
+    for (const transport of ['keys.useKeyModal.cliTabs.codexCli', 'keys.useKeyModal.cliTabs.codexCliWs']) {
+      await wrapper.findAll('button').find((button) => button.text().trim() === transport)!.trigger('click')
+      for (const os of ['macOS / Linux', 'Windows']) {
+        await wrapper.findAll('button').find((button) => button.text().trim() === os)!.trigger('click')
+        const configToml = catalogConfig(wrapper)
+        expect(configToml).toContain('model = "gpt-5.5"')
+        expect(configToml).not.toContain('model_catalog_json')
+        expect(configToml).not.toContain('/v1/v1')
+        expect(wrapper.find('[data-testid="codex-model-catalog"]').exists()).toBe(false)
+      }
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   // Scenario: GPT-5.6 aliases are available in the copyable OpenCode configuration.

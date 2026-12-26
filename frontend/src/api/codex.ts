@@ -1,9 +1,10 @@
 export interface CodexModelsManifestResult {
   content: string
   modelCount: number
+  responseBytes: number
 }
 
-const DEFAULT_CODEX_CLIENT_VERSION = '0.147.0'
+const DEFAULT_CODEX_CLIENT_VERSION = '0.158.0'
 
 function normalizeCodexBaseUrl(baseUrl: string): string {
   const fallback = typeof window !== 'undefined' ? window.location.origin : ''
@@ -12,13 +13,16 @@ function normalizeCodexBaseUrl(baseUrl: string): string {
   return /\/v1$/i.test(value) ? value : `${value}/v1`
 }
 
+export function buildCodexModelCatalogUrl(baseUrl: string): string {
+  return `${normalizeCodexBaseUrl(baseUrl)}/models`
+}
+
 export function buildCodexModelsManifestUrl(
   baseUrl: string,
   clientVersion = DEFAULT_CODEX_CLIENT_VERSION
 ): string {
-  const url = normalizeCodexBaseUrl(baseUrl)
   const params = new URLSearchParams({ client_version: clientVersion })
-  return `${url}/models?${params.toString()}`
+  return `${buildCodexModelCatalogUrl(baseUrl)}?${params.toString()}`
 }
 
 function isCodexModelsManifest(value: unknown): value is { models: unknown[] } {
@@ -44,13 +48,18 @@ export async function fetchCodexModelsManifest(
     throw new Error(`Codex models request failed with status ${response.status}`)
   }
 
-  const payload: unknown = await response.json()
+  const rawText = typeof response.text === 'function'
+    ? await response.text()
+    : JSON.stringify(await response.json())
+  const responseBytes = new TextEncoder().encode(rawText).byteLength
+  const payload: unknown = JSON.parse(rawText)
   if (!isCodexModelsManifest(payload)) {
     throw new Error('Codex models response is not a valid manifest')
   }
 
   return {
     content: JSON.stringify(payload, null, 2),
-    modelCount: payload.models.length
+    modelCount: payload.models.length,
+    responseBytes
   }
 }
