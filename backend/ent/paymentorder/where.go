@@ -8,6 +8,7 @@ import (
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"github.com/Wei-Shaw/sub2api/ent/predicate"
+	"github.com/shopspring/decimal"
 )
 
 // ID filters vertices based on their ID field.
@@ -88,6 +89,21 @@ func PayAmount(v float64) predicate.PaymentOrder {
 // FeeRate applies equality check predicate on the "fee_rate" field. It's identical to FeeRateEQ.
 func FeeRate(v float64) predicate.PaymentOrder {
 	return predicate.PaymentOrder(sql.FieldEQ(FieldFeeRate, v))
+}
+
+// BonusAmount applies equality check predicate on the "bonus_amount" field. It's identical to BonusAmountEQ.
+func BonusAmount(v float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldEQ(FieldBonusAmount, v))
+}
+
+// FxRateVersionID applies equality check predicate on the "fx_rate_version_id" field. It's identical to FxRateVersionIDEQ.
+func FxRateVersionID(v int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldEQ(FieldFxRateVersionID, v))
+}
+
+// FxRateToUsd applies equality check predicate on the "fx_rate_to_usd" field. It's identical to FxRateToUsdEQ.
+func FxRateToUsd(v decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldEQ(FieldFxRateToUsd, v))
 }
 
 // RechargeCode applies equality check predicate on the "recharge_code" field. It's identical to RechargeCodeEQ.
@@ -588,6 +604,146 @@ func FeeRateLT(v float64) predicate.PaymentOrder {
 // FeeRateLTE applies the LTE predicate on the "fee_rate" field.
 func FeeRateLTE(v float64) predicate.PaymentOrder {
 	return predicate.PaymentOrder(sql.FieldLTE(FieldFeeRate, v))
+}
+
+// BonusAmountEQ applies the EQ predicate on the "bonus_amount" field.
+func BonusAmountEQ(v float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldEQ(FieldBonusAmount, v))
+}
+
+// BonusAmountNEQ applies the NEQ predicate on the "bonus_amount" field.
+func BonusAmountNEQ(v float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldNEQ(FieldBonusAmount, v))
+}
+
+// BonusAmountIn applies the In predicate on the "bonus_amount" field.
+func BonusAmountIn(vs ...float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldIn(FieldBonusAmount, vs...))
+}
+
+// BonusAmountNotIn applies the NotIn predicate on the "bonus_amount" field.
+func BonusAmountNotIn(vs ...float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldNotIn(FieldBonusAmount, vs...))
+}
+
+// BonusAmountGT applies the GT predicate on the "bonus_amount" field.
+func BonusAmountGT(v float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldGT(FieldBonusAmount, v))
+}
+
+// BonusAmountGTE applies the GTE predicate on the "bonus_amount" field.
+func BonusAmountGTE(v float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldGTE(FieldBonusAmount, v))
+}
+
+// BonusAmountLT applies the LT predicate on the "bonus_amount" field.
+func BonusAmountLT(v float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldLT(FieldBonusAmount, v))
+}
+
+// BonusAmountLTE applies the LTE predicate on the "bonus_amount" field.
+func BonusAmountLTE(v float64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldLTE(FieldBonusAmount, v))
+}
+
+// FxRateVersionIDEQ applies the EQ predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDEQ(v int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldEQ(FieldFxRateVersionID, v))
+}
+
+// FxRateVersionIDNEQ applies the NEQ predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDNEQ(v int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldNEQ(FieldFxRateVersionID, v))
+}
+
+// FxRateVersionIDIn applies the In predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDIn(vs ...int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldIn(FieldFxRateVersionID, vs...))
+}
+
+// FxRateVersionIDNotIn applies the NotIn predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDNotIn(vs ...int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldNotIn(FieldFxRateVersionID, vs...))
+}
+
+// FxRateVersionIDGT applies the GT predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDGT(v int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldGT(FieldFxRateVersionID, v))
+}
+
+// FxRateVersionIDGTE applies the GTE predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDGTE(v int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldGTE(FieldFxRateVersionID, v))
+}
+
+// FxRateVersionIDLT applies the LT predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDLT(v int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldLT(FieldFxRateVersionID, v))
+}
+
+// FxRateVersionIDLTE applies the LTE predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDLTE(v int64) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldLTE(FieldFxRateVersionID, v))
+}
+
+// FxRateVersionIDIsNil applies the IsNil predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDIsNil() predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldIsNull(FieldFxRateVersionID))
+}
+
+// FxRateVersionIDNotNil applies the NotNil predicate on the "fx_rate_version_id" field.
+func FxRateVersionIDNotNil() predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldNotNull(FieldFxRateVersionID))
+}
+
+// FxRateToUsdEQ applies the EQ predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdEQ(v decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldEQ(FieldFxRateToUsd, v))
+}
+
+// FxRateToUsdNEQ applies the NEQ predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdNEQ(v decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldNEQ(FieldFxRateToUsd, v))
+}
+
+// FxRateToUsdIn applies the In predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdIn(vs ...decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldIn(FieldFxRateToUsd, vs...))
+}
+
+// FxRateToUsdNotIn applies the NotIn predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdNotIn(vs ...decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldNotIn(FieldFxRateToUsd, vs...))
+}
+
+// FxRateToUsdGT applies the GT predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdGT(v decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldGT(FieldFxRateToUsd, v))
+}
+
+// FxRateToUsdGTE applies the GTE predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdGTE(v decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldGTE(FieldFxRateToUsd, v))
+}
+
+// FxRateToUsdLT applies the LT predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdLT(v decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldLT(FieldFxRateToUsd, v))
+}
+
+// FxRateToUsdLTE applies the LTE predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdLTE(v decimal.Decimal) predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldLTE(FieldFxRateToUsd, v))
+}
+
+// FxRateToUsdIsNil applies the IsNil predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdIsNil() predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldIsNull(FieldFxRateToUsd))
+}
+
+// FxRateToUsdNotNil applies the NotNil predicate on the "fx_rate_to_usd" field.
+func FxRateToUsdNotNil() predicate.PaymentOrder {
+	return predicate.PaymentOrder(sql.FieldNotNull(FieldFxRateToUsd))
 }
 
 // RechargeCodeEQ applies the EQ predicate on the "recharge_code" field.
