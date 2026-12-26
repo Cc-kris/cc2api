@@ -4,14 +4,30 @@ import { nextTick } from 'vue'
 
 import UsageView from '../UsageView.vue'
 
-const { query, getStatsByDateRange, list, showError, showWarning, showSuccess, showInfo } = vi.hoisted(() => ({
+const {
+  query,
+  getStatsByDateRange,
+  listErrors,
+  getErrorDetail,
+  getDashboardSnapshotV2,
+  list,
+  showError,
+  showWarning,
+  showSuccess,
+  showInfo,
+  publicSettingsState,
+} = vi.hoisted(() => ({
   query: vi.fn(),
   getStatsByDateRange: vi.fn(),
+  listErrors: vi.fn(),
+  getErrorDetail: vi.fn(),
+  getDashboardSnapshotV2: vi.fn(),
   list: vi.fn(),
   showError: vi.fn(),
   showWarning: vi.fn(),
   showSuccess: vi.fn(),
   showInfo: vi.fn(),
+  publicSettingsState: { value: null as Record<string, unknown> | null },
 }))
 
 const messages: Record<string, string> = {
@@ -67,6 +83,9 @@ vi.mock('@/api', () => ({
   usageAPI: {
     query,
     getStatsByDateRange,
+    listErrors,
+    getErrorDetail,
+    getDashboardSnapshotV2,
   },
   keysAPI: {
     list,
@@ -74,7 +93,15 @@ vi.mock('@/api', () => ({
 }))
 
 vi.mock('@/stores/app', () => ({
-  useAppStore: () => ({ showError, showWarning, showSuccess, showInfo }),
+  useAppStore: () => ({
+    showError,
+    showWarning,
+    showSuccess,
+    showInfo,
+    get cachedPublicSettings() {
+      return publicSettingsState.value
+    },
+  }),
 }))
 
 vi.mock('vue-i18n', async () => {
@@ -1035,5 +1062,160 @@ describe('user UsageView tooltip', () => {
       clickSpy.mockRestore()
       vi.useRealTimers()
     }
+  })
+})
+
+describe('user UsageView V10 tabs (error requests fail-closed, snapshot-v2 stats, 0 multiplier)', () => {
+  beforeEach(() => {
+    publicSettingsState.value = null
+    query.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
+    getStatsByDateRange.mockReset().mockResolvedValue({
+      total_requests: 0,
+      total_tokens: 0,
+      total_cost: 0,
+      total_actual_cost: 0,
+      average_duration_ms: 0,
+    })
+    list.mockReset().mockResolvedValue({ items: [], pages: 1 })
+    listErrors.mockReset().mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 })
+    getErrorDetail.mockReset()
+    getDashboardSnapshotV2.mockReset().mockResolvedValue({
+      generated_at: '2026-12-26T00:00:00Z',
+      start_date: '2026-12-20',
+      end_date: '2026-12-26',
+      granularity: 'day',
+      trend: [],
+      models: [{ model: 'gpt-5', requests: 2, input_tokens: 10, output_tokens: 5, cache_creation_tokens: 0, cache_read_tokens: 0, total_tokens: 15, actual_cost: 0.12345678 }],
+      groups: [{ group_id: 1, group_name: 'Default', requests: 2, total_tokens: 15, actual_cost: 0.12345678 }],
+      endpoints: [{ endpoint: '/v1/responses', requests: 2, total_tokens: 15, actual_cost: 0.12345678 }],
+    })
+  })
+
+  it('hides error requests tab when allow_user_view_error_requests is absent or false', async () => {
+    publicSettingsState.value = null
+    const wrapperAbsent = mount(UsageView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          TablePageLayout: TablePageLayoutStub,
+          Pagination: true,
+          EmptyState: true,
+          Select: true,
+          DateRangePicker: true,
+          DataTable: DataTableStub,
+          Icon: true,
+          Teleport: true,
+          TokenUsageTrend: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(wrapperAbsent.find('[data-testid="user-usage-tab-details"]').exists()).toBe(true)
+    expect(wrapperAbsent.find('[data-testid="user-usage-tab-stats"]').exists()).toBe(true)
+    expect(wrapperAbsent.find('[data-testid="user-usage-tab-errors"]').exists()).toBe(false)
+    expect(listErrors).not.toHaveBeenCalled()
+    expect(getDashboardSnapshotV2).not.toHaveBeenCalled()
+    wrapperAbsent.unmount()
+
+    publicSettingsState.value = { allow_user_view_error_requests: false }
+    const wrapperFalse = mount(UsageView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          TablePageLayout: TablePageLayoutStub,
+          Pagination: true,
+          EmptyState: true,
+          Select: true,
+          DateRangePicker: true,
+          DataTable: DataTableStub,
+          Icon: true,
+          Teleport: true,
+          TokenUsageTrend: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(wrapperFalse.find('[data-testid="user-usage-tab-errors"]').exists()).toBe(false)
+    wrapperFalse.unmount()
+  })
+
+  it('shows error tab when enabled, loads snapshot-v2 lazily on stats tab, and preserves 0 multiplier', async () => {
+    publicSettingsState.value = { allow_user_view_error_requests: true }
+    listErrors.mockResolvedValueOnce({
+      items: [
+        {
+          id: 42,
+          created_at: '2026-12-26T00:00:00Z',
+          model: 'claude-sonnet-4',
+          api_key_name: 'my-key',
+          group_name: 'Pro',
+          status_code: 429,
+          error_category: 'rate_limit',
+          duration_ms: 120,
+          message: 'Rate limit reached',
+          // Ensure extra admin fields if returned are never rendered
+          account_id: 999,
+          upstream_endpoint: 'https://secret.upstream',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+    })
+
+    const wrapper = mount(UsageView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          TablePageLayout: TablePageLayoutStub,
+          Pagination: true,
+          EmptyState: true,
+          Select: true,
+          DateRangePicker: true,
+          DataTable: DataTableStub,
+          Icon: true,
+          Teleport: true,
+          TokenUsageTrend: true,
+          BaseDialog: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="user-usage-tab-errors"]').exists()).toBe(true)
+
+    // Switch to stats tab -> triggers snapshot-v2
+    await wrapper.get('[data-testid="user-usage-tab-stats"]').trigger('click')
+    await flushPromises()
+    expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('gpt-5')
+    expect(wrapper.text()).toContain('Default')
+    expect(wrapper.text()).toContain('/v1/responses')
+
+    // Switch to errors tab -> triggers listErrors
+    await wrapper.get('[data-testid="user-usage-tab-errors"]').trigger('click')
+    await flushPromises()
+    expect(listErrors).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).not.toContain('secret.upstream')
+
+    // Verify 0 multiplier preserved in tooltip
+    const setupState = (wrapper.vm as any).$?.setupState
+    setupState.tooltipData = {
+      request_id: 'zero-mult',
+      actual_cost: 0,
+      total_cost: 0.1,
+      rate_multiplier: 0,
+      input_cost: 0,
+      output_cost: 0,
+      cache_creation_cost: 0,
+      cache_read_cost: 0,
+      input_tokens: 1,
+      output_tokens: 1,
+    }
+    setupState.tooltipVisible = true
+    await nextTick()
+    expect(wrapper.text()).toContain('0.0x')
+    expect(wrapper.text()).not.toContain('Rate1.00x')
+    wrapper.unmount()
   })
 })

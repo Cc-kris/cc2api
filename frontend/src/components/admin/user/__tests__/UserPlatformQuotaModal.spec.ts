@@ -25,10 +25,13 @@ vi.mock('@/api/admin', () => ({
   },
 }))
 
+const showErrorMock = vi.hoisted(() => vi.fn())
+const showSuccessMock = vi.hoisted(() => vi.fn())
+
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
-    showSuccess: vi.fn(),
+    showError: showErrorMock,
+    showSuccess: showSuccessMock,
   }),
 }))
 
@@ -384,5 +387,17 @@ describe('UserPlatformQuotaModal', () => {
       await flushPromises()
       expect(w.html()).not.toContain('admin.users.platformQuota.subscriptionWarning')
     })
+  })
+
+  it('rejects negative and non-finite quota values without calling updatePlatformQuotas', async () => {
+    const w = await mountAndOpen()
+    const setupState = (w.vm as any).$?.setupState
+    setupState.quotas[0].daily_limit_usd = -5
+    setupState.quotas[1].weekly_limit_usd = Number.POSITIVE_INFINITY
+    await w.findAll('button').find((b) => b.text() === 'admin.users.platformQuota.save')!.trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.updatePlatformQuotas).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledTimes(1)
   })
 })

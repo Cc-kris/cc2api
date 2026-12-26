@@ -160,6 +160,7 @@
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.backup.schedule.retainCountHint') }}</p>
           </div>
         </div>
+        <BackupArchiveSettings v-model="monthlyArchiveForm" />
         <div class="mt-4">
           <button type="button" class="btn btn-primary btn-sm" :disabled="savingSchedule" @click="saveSchedule">
             {{ savingSchedule ? t('common.loading') : t('common.save') }}
@@ -210,14 +211,24 @@
               <tr v-for="record in backups" :key="record.id" class="border-b border-gray-100 align-top dark:border-dark-800">
                 <td class="py-3 pr-4 font-mono text-xs">{{ record.id }}</td>
                 <td class="py-3 pr-4">
-                  <span
-                    class="rounded px-2 py-0.5 text-xs"
-                    :class="statusClass(record.status)"
-                  >
-                    {{ record.status === 'running' && record.progress
-                      ? t(`admin.backup.progress.${record.progress}`)
-                      : t(`admin.backup.status.${record.status}`) }}
-                  </span>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span
+                      class="rounded px-2 py-0.5 text-xs"
+                      :class="statusClass(record.status)"
+                    >
+                      {{ record.status === 'running' && record.progress
+                        ? t(`admin.backup.progress.${record.progress}`)
+                        : t(`admin.backup.status.${record.status}`) }}
+                    </span>
+                    <span
+                      v-if="record.monthly_archive"
+                      data-testid="backup-archive-badge"
+                      class="rounded bg-indigo-100 px-2 py-0.5 text-xs text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300"
+                      :title="archiveBadgeTitle(record)"
+                    >
+                      {{ t('admin.backup.archive.badge') }}
+                    </span>
+                  </div>
                 </td>
                 <td class="py-3 pr-4 text-xs">{{ record.file_name }}</td>
                 <td class="py-3 pr-4 text-xs">{{ formatSize(record.size_bytes) }}</td>
@@ -250,7 +261,7 @@
                     <button
                       type="button"
                       class="btn btn-danger btn-xs"
-                      @click="removeBackup(record.id)"
+                      @click="removeBackup(record)"
                     >
                       {{ t('common.delete') }}
                     </button>
@@ -360,6 +371,7 @@ import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api'
 import { useAppStore } from '@/stores'
 import type {
+  BackupMonthlyArchiveConfig,
   BackupS3Config,
   BackupScheduleConfig,
   BackupRecord,
@@ -372,6 +384,7 @@ import {
   stepUpBlockedMessageKey,
 } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
+import BackupArchiveSettings from '@/components/admin/backup/BackupArchiveSettings.vue'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -419,6 +432,13 @@ const savingImageStorage = ref(false)
 const testingImageStorage = ref(false)
 
 // Schedule config
+const defaultMonthlyArchive = (): BackupMonthlyArchiveConfig => ({
+  enabled: false,
+  days: [1],
+  include_month_end: false,
+  retain_count: 12,
+})
+const monthlyArchiveForm = ref<BackupMonthlyArchiveConfig>(defaultMonthlyArchive())
 const scheduleForm = ref<BackupScheduleConfig>({
   enabled: false,
   cron_expr: '0 2 * * *',
@@ -438,6 +458,9 @@ const manualExpireDays = ref(14)
 const pollingTimer = ref<ReturnType<typeof setInterval> | null>(null)
 const restoringPollingTimer = ref<ReturnType<typeof setInterval> | null>(null)
 const MAX_POLL_COUNT = 900
+let isUnmounted = false
+let pollingGeneration = 0
+let restorePollingGeneration = 0
 
 function updateRecordInList(updated: BackupRecord) {
   const idx = backups.value.findIndex(r => r.id === updated.id)
@@ -447,9 +470,15 @@ function updateRecordInList(updated: BackupRecord) {
 }
 
 function startPolling(backupId: string) {
+  if (isUnmounted) return
   stopPolling()
+  const gen = ++pollingGeneration
   let count = 0
   pollingTimer.value = setInterval(async () => {
+    if (isUnmounted || gen !== pollingGeneration) {
+      stopPolling()
+      return
+    }
     if (count++ >= MAX_POLL_COUNT) {
       stopPolling()
       creatingBackup.value = false
@@ -458,6 +487,7 @@ function startPolling(backupId: string) {
     }
     try {
       const record = await adminAPI.backup.getBackup(backupId)
+      if (isUnmounted || gen !== pollingGeneration) return
       updateRecordInList(record)
       if (record.status === 'completed' || record.status === 'failed') {
         stopPolling()
@@ -476,6 +506,7 @@ function startPolling(backupId: string) {
 }
 
 function stopPolling() {
+  ++pollingGeneration
   if (pollingTimer.value) {
     clearInterval(pollingTimer.value)
     pollingTimer.value = null
@@ -483,9 +514,15 @@ function stopPolling() {
 }
 
 function startRestorePolling(backupId: string) {
+  if (isUnmounted) return
   stopRestorePolling()
+  const gen = ++restorePollingGeneration
   let count = 0
   restoringPollingTimer.value = setInterval(async () => {
+    if (isUnmounted || gen !== restorePollingGeneration) {
+      stopRestorePolling()
+      return
+    }
     if (count++ >= MAX_POLL_COUNT) {
       stopRestorePolling()
       restoringId.value = ''
@@ -494,6 +531,7 @@ function startRestorePolling(backupId: string) {
     }
     try {
       const record = await adminAPI.backup.getBackup(backupId)
+      if (isUnmounted || gen !== restorePollingGeneration) return
       updateRecordInList(record)
       if (record.restore_status === 'completed' || record.restore_status === 'failed') {
         stopRestorePolling()
@@ -512,6 +550,7 @@ function startRestorePolling(backupId: string) {
 }
 
 function stopRestorePolling() {
+  ++restorePollingGeneration
   if (restoringPollingTimer.value) {
     clearInterval(restoringPollingTimer.value)
     restoringPollingTimer.value = null
@@ -519,12 +558,14 @@ function stopRestorePolling() {
 }
 
 function handleVisibilityChange() {
+  if (isUnmounted) return
   if (document.hidden) {
     stopPolling()
     stopRestorePolling()
   } else {
     // 标签页恢复时刷新列表，检查是否仍有活跃操作
     loadBackups().then(() => {
+      if (isUnmounted || document.hidden) return
       const running = backups.value.find(r => r.status === 'running')
       if (running) {
         creatingBackup.value = true
@@ -664,18 +705,38 @@ async function loadSchedule() {
     scheduleForm.value = {
       enabled: cfg.enabled,
       cron_expr: cfg.cron_expr || '0 2 * * *',
-      retain_days: cfg.retain_days || 14,
-      retain_count: cfg.retain_count || 10,
+      retain_days: cfg.retain_days ?? 14,
+      retain_count: cfg.retain_count ?? 10,
     }
+    monthlyArchiveForm.value = cfg.monthly_archive
+      ? {
+          enabled: Boolean(cfg.monthly_archive.enabled),
+          days: Array.isArray(cfg.monthly_archive.days) ? [...cfg.monthly_archive.days] : [1],
+          include_month_end: Boolean(cfg.monthly_archive.include_month_end),
+          retain_count: cfg.monthly_archive.retain_count ?? 12,
+        }
+      : defaultMonthlyArchive()
   } catch (error) {
     appStore.showError((error as { message?: string })?.message || t('errors.networkError'))
   }
 }
 
 async function saveSchedule() {
+  if (
+    monthlyArchiveForm.value.enabled &&
+    monthlyArchiveForm.value.days.length === 0 &&
+    !monthlyArchiveForm.value.include_month_end
+  ) {
+    appStore.showError(t('admin.backup.archive.selectAtLeastOneDate'))
+    return
+  }
   savingSchedule.value = true
   try {
-    await backupStepUp.run(() => adminAPI.backup.updateSchedule(scheduleForm.value))
+    const payload: BackupScheduleConfig = {
+      ...scheduleForm.value,
+      monthly_archive: { ...monthlyArchiveForm.value, days: [...monthlyArchiveForm.value.days] },
+    }
+    await backupStepUp.run(() => adminAPI.backup.updateSchedule(payload))
     appStore.showSuccess(t('admin.backup.schedule.saved'))
   } catch (error) {
     if (isStepUpCancelled(error)) {
@@ -772,10 +833,30 @@ async function restoreBackup(id: string) {
   }
 }
 
-async function removeBackup(id: string) {
-  if (!window.confirm(t('admin.backup.actions.deleteConfirm'))) return
+function archiveBadgeTitle(record: BackupRecord): string {
+  const archive = record.monthly_archive
+  if (!archive) return ''
+  const parts: string[] = []
+  if (archive.month) parts.push(archive.month)
+  if (archive.dates?.length) parts.push(archive.dates.join(', '))
+  parts.push(
+    archive.retain_count > 0
+      ? t('admin.backup.archive.retainCountBadge', { count: archive.retain_count })
+      : t('admin.backup.archive.permanent'),
+  )
+  return parts.join(' · ')
+}
+
+async function removeBackup(record: BackupRecord) {
+  const isArchived = Boolean(record.monthly_archive)
+  const confirmMsg = isArchived
+    ? t('admin.backup.archive.deleteConfirm')
+    : t('admin.backup.actions.deleteConfirm')
+  if (!window.confirm(confirmMsg)) return
   try {
-    await backupStepUp.run(() => adminAPI.backup.deleteBackup(id))
+    await backupStepUp.run(() =>
+      adminAPI.backup.deleteBackup(record.id, isArchived ? { deleteArchived: true } : undefined),
+    )
     appStore.showSuccess(t('admin.backup.actions.deleted'))
     await loadBackups()
   } catch (error) {
@@ -813,8 +894,10 @@ function formatDate(value?: string): string {
 }
 
 onMounted(async () => {
+  isUnmounted = false
   document.addEventListener('visibilitychange', handleVisibilityChange)
   await Promise.all([loadS3Config(), loadImageStorageConfig(), loadSchedule(), loadBackups()])
+  if (isUnmounted) return
 
   // 如果有正在 running 的备份，恢复轮询
   const runningBackup = backups.value.find(r => r.status === 'running')
@@ -830,6 +913,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   stopPolling()
   stopRestorePolling()
   document.removeEventListener('visibilitychange', handleVisibilityChange)

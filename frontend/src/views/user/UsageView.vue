@@ -140,7 +140,7 @@
               <button @click="resetFilters" class="btn btn-secondary">
                 {{ t('common.reset') }}
               </button>
-              <button @click="exportToCSV" :disabled="exporting" class="btn btn-primary">
+              <button v-if="activeTab === 'details'" @click="exportToCSV" :disabled="exporting" class="btn btn-primary">
                 <svg
                   v-if="exporting"
                   class="-ml-1 mr-2 h-4 w-4 animate-spin"
@@ -166,10 +166,32 @@
             </div>
           </div>
         </div>
+        <div
+          class="flex flex-wrap gap-2 border-t border-gray-200 px-6 dark:border-dark-700"
+          role="tablist"
+          :aria-label="t('usage.tabs.label')"
+        >
+          <button
+            v-for="tab in userTabs"
+            :key="tab.key"
+            type="button"
+            role="tab"
+            :data-testid="`user-usage-tab-${tab.key}`"
+            :aria-selected="activeTab === tab.key"
+            class="border-b-2 px-3 py-2.5 text-sm font-medium transition-colors"
+            :class="activeTab === tab.key
+              ? 'border-primary-500 text-primary-700 dark:text-primary-300'
+              : 'border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+            @click="activeTab = tab.key"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
         </div>
       </template>
 
       <template #table>
+        <div v-show="activeTab === 'details'">
         <DataTable
           :columns="columns"
           :data="usageLogs"
@@ -358,11 +380,30 @@
             <EmptyState :message="t('usage.noRecords')" />
           </template>
         </DataTable>
+        </div>
+
+        <div v-if="statsMounted" v-show="activeTab === 'stats'">
+          <UserUsageStatsPanel
+            :active="activeTab === 'stats'"
+            :start-date="filters.start_date || startDate"
+            :end-date="filters.end_date || endDate"
+            :api-key-id="filters.api_key_id"
+          />
+        </div>
+
+        <div v-if="allowUserViewErrors && errorsMounted" v-show="activeTab === 'errors'">
+          <UserErrorRequestsTable
+            :active="activeTab === 'errors'"
+            :start-date="filters.start_date || startDate"
+            :end-date="filters.end_date || endDate"
+            :api-key-id="filters.api_key_id"
+          />
+        </div>
       </template>
 
       <template #pagination>
         <Pagination
-          v-if="pagination.total > 0"
+          v-if="activeTab === 'details' && pagination.total > 0"
           :page="pagination.page"
           :total="pagination.total"
           :page-size="pagination.page_size"
@@ -576,7 +617,7 @@
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.rate') }}</span>
             <span class="font-semibold text-blue-400"
-              >{{ formatMultiplier(tooltipData?.rate_multiplier || 1) }}x</span
+              >{{ formatMultiplier(tooltipData?.rate_multiplier ?? 1) }}x</span
             >
           </div>
           <div class="flex items-center justify-between gap-6">
@@ -600,7 +641,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, reactive, onMounted } from 'vue'
+import { ref, computed, reactive, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { usageAPI, keysAPI } from '@/api'
@@ -613,6 +654,8 @@ import Select from '@/components/common/Select.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import Icon from '@/components/icons/Icon.vue'
 import UsageLatencyHealth from '@/components/admin/usage/UsageLatencyHealth.vue'
+import UserUsageStatsPanel from '@/components/user/UserUsageStatsPanel.vue'
+import UserErrorRequestsTable from '@/components/user/UserErrorRequestsTable.vue'
 import type { UsageLog, ApiKey, UsageQueryParams, UsageStatsResponse } from '@/types'
 import type { Column } from '@/components/common/types'
 import { formatCost, formatDateTime, formatNumberLocaleString, formatReasoningEffort } from '@/utils/format'
@@ -644,6 +687,35 @@ import {
 
 const { t } = useI18n()
 const appStore = useAppStore()
+
+type UserUsageTab = 'details' | 'stats' | 'errors'
+const activeTab = ref<UserUsageTab>('details')
+const statsMounted = ref(false)
+const errorsMounted = ref(false)
+const allowUserViewErrors = computed(
+  () => appStore.cachedPublicSettings?.allow_user_view_error_requests === true,
+)
+const userTabs = computed(() => {
+  const tabs: Array<{ key: UserUsageTab; label: string }> = [
+    { key: 'details', label: t('usage.tabs.details') },
+    { key: 'stats', label: t('usage.tabs.stats') },
+  ]
+  if (allowUserViewErrors.value) {
+    tabs.push({ key: 'errors', label: t('usage.tabs.errors') })
+  }
+  return tabs
+})
+
+watch(activeTab, (tab) => {
+  if (tab === 'stats') statsMounted.value = true
+  if (tab === 'errors' && allowUserViewErrors.value) errorsMounted.value = true
+})
+
+watch(allowUserViewErrors, (allowed) => {
+  if (!allowed && activeTab.value === 'errors') {
+    activeTab.value = 'details'
+  }
+})
 
 let abortController: AbortController | null = null
 

@@ -33,10 +33,19 @@
               :key="u.id"
               type="button"
               @click="selectUser(u)"
-              class="w-full px-4 py-2 text-left hover:bg-gray-100 dark:hover:bg-gray-700"
+              class="flex w-full items-center justify-between gap-2 px-4 py-2 text-left hover:bg-gray-100 dark:hover:bg-gray-700"
             >
-              <span>{{ u.email }}</span>
-              <span class="ml-2 text-xs text-gray-400">#{{ u.id }}</span>
+              <span class="truncate">{{ u.email }}</span>
+              <span class="flex shrink-0 items-center gap-1.5 text-xs text-gray-400">
+                <span
+                  v-if="u.deleted"
+                  data-testid="usage-filter-deleted-user-badge"
+                  class="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:bg-rose-500/20 dark:text-rose-300"
+                >
+                  {{ t('admin.usage.deletedUser') }}
+                </span>
+                #{{ u.id }}
+              </span>
             </button>
           </div>
         </div>
@@ -140,7 +149,7 @@
         </div>
 
         <!-- Billing Mode Filter -->
-        <div class="w-full sm:w-auto sm:min-w-[200px]">
+        <div v-if="!hideBillingMode" class="w-full sm:w-auto sm:min-w-[200px]">
           <label class="input-label">{{ t('admin.usage.billingMode') }}</label>
           <Select v-model="filters.billing_mode" :options="billingModeOptions" @change="emitChange" />
         </div>
@@ -190,10 +199,10 @@
           {{ t('common.reset') }}
         </button>
         <slot name="after-reset" />
-        <button type="button" @click="$emit('cleanup')" class="btn btn-danger">
+        <button v-if="!hideCleanupExport" type="button" @click="$emit('cleanup')" class="btn btn-danger">
           {{ t('admin.usage.cleanup.button') }}
         </button>
-        <button type="button" @click="$emit('export')" :disabled="exporting" class="btn btn-primary">
+        <button v-if="!hideCleanupExport" type="button" @click="$emit('export')" :disabled="exporting" class="btn btn-primary">
           {{ t('usage.exportExcel') }}
         </button>
       </div>
@@ -217,11 +226,17 @@ interface Props {
   endDate: string
   showActions?: boolean
   showAuditFilters?: boolean
+  hideBillingMode?: boolean
+  hideCleanupExport?: boolean
+  selectedUserLabel?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   showActions: true,
-  showAuditFilters: false
+  showAuditFilters: false,
+  hideBillingMode: false,
+  hideCleanupExport: false,
+  selectedUserLabel: ''
 })
 const emit = defineEmits([
   'update:modelValue',
@@ -243,11 +258,13 @@ const userKeyword = ref('')
 const userResults = ref<SimpleUser[]>([])
 const showUserDropdown = ref(false)
 let userSearchTimeout: ReturnType<typeof setTimeout> | null = null
+let userSearchSeq = 0
 
 const apiKeyKeyword = ref('')
 const apiKeyResults = ref<SimpleApiKey[]>([])
 const showApiKeyDropdown = ref(false)
 let apiKeySearchTimeout: ReturnType<typeof setTimeout> | null = null
+let apiKeySearchSeq = 0
 
 interface SimpleAccount {
   id: number
@@ -257,6 +274,7 @@ const accountKeyword = ref('')
 const accountResults = ref<SimpleAccount[]>([])
 const showAccountDropdown = ref(false)
 let accountSearchTimeout: ReturnType<typeof setTimeout> | null = null
+let accountSearchSeq = 0
 
 const modelOptions = ref<SelectOption[]>([{ value: null, label: t('admin.usage.allModels') }])
 const groupOptions = ref<SelectOption[]>([{ value: null, label: t('admin.usage.allGroups') }])
@@ -324,14 +342,19 @@ const applyUpstreamRequestId = () => {
 
 const debounceUserSearch = () => {
   if (userSearchTimeout) clearTimeout(userSearchTimeout)
+  const seq = ++userSearchSeq
+  const keyword = userKeyword.value.trim()
+  if (!keyword) {
+    userResults.value = []
+    return
+  }
   userSearchTimeout = setTimeout(async () => {
-    if (!userKeyword.value) {
-      userResults.value = []
-      return
-    }
     try {
-      userResults.value = await adminAPI.usage.searchUsers(userKeyword.value)
+      const results = await adminAPI.usage.searchUsers(keyword)
+      if (seq !== userSearchSeq) return
+      userResults.value = results
     } catch {
+      if (seq !== userSearchSeq) return
       userResults.value = []
     }
   }, 300)
@@ -339,28 +362,37 @@ const debounceUserSearch = () => {
 
 const debounceApiKeySearch = () => {
   if (apiKeySearchTimeout) clearTimeout(apiKeySearchTimeout)
+  const seq = ++apiKeySearchSeq
+  const userId = filters.value.user_id
+  const keyword = apiKeyKeyword.value || ''
   apiKeySearchTimeout = setTimeout(async () => {
     try {
-      apiKeyResults.value = await adminAPI.usage.searchApiKeys(
-        filters.value.user_id,
-        apiKeyKeyword.value || ''
-      )
+      const results = await adminAPI.usage.searchApiKeys(userId, keyword)
+      if (seq !== apiKeySearchSeq) return
+      apiKeyResults.value = results
     } catch {
+      if (seq !== apiKeySearchSeq) return
       apiKeyResults.value = []
     }
   }, 300)
 }
 
 const selectUser = async (u: SimpleUser) => {
+  ++userSearchSeq
+  if (userSearchTimeout) clearTimeout(userSearchTimeout)
   userKeyword.value = u.email
   showUserDropdown.value = false
   filters.value.user_id = u.id
   clearApiKey()
 
   // Auto-load API keys for this user
+  const keySeq = ++apiKeySearchSeq
   try {
-    apiKeyResults.value = await adminAPI.usage.searchApiKeys(u.id, '')
+    const results = await adminAPI.usage.searchApiKeys(u.id, '')
+    if (keySeq !== apiKeySearchSeq) return
+    apiKeyResults.value = results
   } catch {
+    if (keySeq !== apiKeySearchSeq) return
     apiKeyResults.value = []
   }
 
@@ -368,6 +400,8 @@ const selectUser = async (u: SimpleUser) => {
 }
 
 const clearUser = () => {
+  ++userSearchSeq
+  if (userSearchTimeout) clearTimeout(userSearchTimeout)
   userKeyword.value = ''
   userResults.value = []
   showUserDropdown.value = false
@@ -377,6 +411,8 @@ const clearUser = () => {
 }
 
 const selectApiKey = (k: SimpleApiKey) => {
+  ++apiKeySearchSeq
+  if (apiKeySearchTimeout) clearTimeout(apiKeySearchTimeout)
   apiKeyKeyword.value = k.name || String(k.id)
   showApiKeyDropdown.value = false
   filters.value.api_key_id = k.id
@@ -384,6 +420,8 @@ const selectApiKey = (k: SimpleApiKey) => {
 }
 
 const clearApiKey = () => {
+  ++apiKeySearchSeq
+  if (apiKeySearchTimeout) clearTimeout(apiKeySearchTimeout)
   apiKeyKeyword.value = ''
   apiKeyResults.value = []
   showApiKeyDropdown.value = false
@@ -397,21 +435,27 @@ const onClearApiKey = () => {
 
 const debounceAccountSearch = () => {
   if (accountSearchTimeout) clearTimeout(accountSearchTimeout)
+  const seq = ++accountSearchSeq
+  const keyword = accountKeyword.value.trim()
+  if (!keyword) {
+    accountResults.value = []
+    return
+  }
   accountSearchTimeout = setTimeout(async () => {
-    if (!accountKeyword.value) {
-      accountResults.value = []
-      return
-    }
     try {
-      const res = await adminAPI.accounts.list(1, 20, { search: accountKeyword.value })
+      const res = await adminAPI.accounts.list(1, 20, { search: keyword })
+      if (seq !== accountSearchSeq) return
       accountResults.value = res.items.map((a) => ({ id: a.id, name: a.name }))
     } catch {
+      if (seq !== accountSearchSeq) return
       accountResults.value = []
     }
   }, 300)
 }
 
 const selectAccount = (a: SimpleAccount) => {
+  ++accountSearchSeq
+  if (accountSearchTimeout) clearTimeout(accountSearchTimeout)
   accountKeyword.value = a.name
   showAccountDropdown.value = false
   filters.value.account_id = a.id
@@ -419,6 +463,8 @@ const selectAccount = (a: SimpleAccount) => {
 }
 
 const clearAccount = () => {
+  ++accountSearchSeq
+  if (accountSearchTimeout) clearTimeout(accountSearchTimeout)
   accountKeyword.value = ''
   accountResults.value = []
   showAccountDropdown.value = false
@@ -464,13 +510,16 @@ watch(
 )
 
 watch(
-  () => filters.value.user_id,
-  (userId) => {
+  [() => filters.value.user_id, () => props.selectedUserLabel],
+  ([userId, label]) => {
     if (!userId) {
       userKeyword.value = ''
       userResults.value = []
+    } else if (label) {
+      userKeyword.value = label
     }
-  }
+  },
+  { immediate: true }
 )
 
 watch(

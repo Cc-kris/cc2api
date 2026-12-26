@@ -66,6 +66,14 @@
             >{{ t('admin.usage.upstreamModelMismatchBadge') }}</span>
             <span>{{ t('admin.usage.upstreamResponseModelShort') }}: {{ row.upstream_response_model }}</span>
           </div>
+          <span
+            v-if="row.long_context_billing_applied === true"
+            data-testid="usage-long-context-badge"
+            class="mt-0.5 inline-flex items-center rounded bg-amber-100 px-1.5 py-px text-[10px] font-medium leading-tight text-amber-800 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
+            :title="t('admin.usage.longContextPricingTooltip')"
+          >
+            {{ t('admin.usage.longContext') }}
+          </span>
         </template>
 
         <template #cell-reasoning_effort="{ row }">
@@ -213,7 +221,19 @@
         </template>
 
         <template #cell-request_id="{ row }">
-          <button v-if="row.request_id" type="button" class="max-w-[180px] truncate font-mono text-xs text-primary-700 underline decoration-dashed underline-offset-2 dark:text-primary-300" :title="row.request_id" @click="$emit('requestClick', row.request_id)">{{ row.request_id }}</button>
+          <div v-if="row.request_id" class="inline-flex max-w-[208px] items-center gap-1">
+            <button type="button" class="truncate font-mono text-xs text-primary-700 underline decoration-dashed underline-offset-2 dark:text-primary-300" :title="row.request_id" @click="$emit('requestClick', row.request_id)">{{ row.request_id }}</button>
+            <button
+              type="button"
+              data-testid="copy-request-id-btn"
+              class="shrink-0 rounded p-0.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-700 dark:text-gray-500 dark:hover:bg-dark-700 dark:hover:text-gray-200"
+              :title="t('admin.usage.copyRequestId')"
+              :aria-label="t('admin.usage.copyRequestId')"
+              @click.stop="copyText(row.request_id)"
+            >
+              <Icon name="copy" size="xs" />
+            </button>
+          </div>
           <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
         </template>
 
@@ -244,7 +264,10 @@
         </template>
 
         <template #cell-ip_address="{ row }">
-          <span v-if="row.ip_address" class="text-sm font-mono text-gray-600 dark:text-gray-400">{{ row.ip_address }}</span>
+          <div v-if="row.ip_address">
+            <span class="text-sm font-mono text-gray-600 dark:text-gray-400">{{ row.ip_address }}</span>
+            <IpGeoCell v-if="ipGeoEnabled" :ip="row.ip_address" :enabled="ipGeoEnabled" />
+          </div>
           <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
         </template>
 
@@ -445,7 +468,7 @@
           </div>
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.rate') }}</span>
-            <span class="font-semibold text-blue-400">{{ formatMultiplier(tooltipData?.rate_multiplier || 1) }}x</span>
+            <span class="font-semibold text-blue-400">{{ formatMultiplier(tooltipData?.rate_multiplier ?? 1) }}x</span>
           </div>
           <div class="flex items-center justify-between gap-6">
             <span class="text-gray-400">{{ t('usage.original') }}</span>
@@ -523,6 +546,7 @@ function outputCostForDisplay(row: Pick<AdminUsageLog, 'output_cost' | 'image_ou
 
 import DataTable from '@/components/common/DataTable.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import IpGeoCell from '@/components/common/IpGeoCell.vue'
 import Icon from '@/components/icons/Icon.vue'
 import type { AdminUsageLog } from '@/types'
 import type { Column } from '@/components/common/types'
@@ -537,13 +561,15 @@ interface Props {
   serverSideSort?: boolean
   defaultSortKey?: string
   defaultSortOrder?: 'asc' | 'desc'
+  ipGeoEnabled?: boolean
 }
 
 withDefaults(defineProps<Props>(), {
   loading: false,
   serverSideSort: false,
   defaultSortKey: '',
-  defaultSortOrder: 'asc'
+  defaultSortOrder: 'asc',
+  ipGeoEnabled: false
 })
 defineEmits<{
   userClick: [userID: number, email?: string]

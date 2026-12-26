@@ -185,6 +185,15 @@ export async function getGroupStats(params?: GroupStatsParams): Promise<GroupSta
   return data
 }
 
+export type UserBreakdownSortBy =
+  | 'total_tokens'
+  | 'input_tokens'
+  | 'output_tokens'
+  | 'cache_tokens'
+  | 'requests'
+  | 'cost'
+  | 'actual_cost'
+
 export interface UserBreakdownParams {
   start_date?: string
   end_date?: string
@@ -194,11 +203,12 @@ export interface UserBreakdownParams {
   endpoint?: string
   endpoint_type?: 'inbound' | 'upstream' | 'path'
   limit?: number
+  sort_by?: UserBreakdownSortBy
   // Additional filter conditions
   user_id?: number
   api_key_id?: number
   account_id?: number
-  request_type?: number
+  request_type?: UsageRequestType
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
@@ -372,6 +382,7 @@ export const dashboardAPI = {
   getUsageTrend,
   getModelStats,
   getGroupStats,
+  getUserBreakdown,
   getSnapshotV2,
   getRevenueOverview,
   getRepurchaseDistribution,
