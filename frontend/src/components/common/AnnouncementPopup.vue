@@ -3,6 +3,8 @@
     <Transition name="popup-fade">
       <div
         v-if="displayedAnnouncement"
+        :role="preview ? 'dialog' : undefined"
+        :aria-modal="preview ? 'true' : undefined"
         class="fixed inset-0 z-[120] flex items-start justify-center overflow-y-auto bg-gradient-to-br from-black/70 via-black/60 to-black/70 p-4 pt-[8vh] backdrop-blur-md"
       >
         <div
@@ -65,6 +67,7 @@
           <div class="border-t border-gray-100 bg-gray-50/50 px-8 py-5 dark:border-dark-700 dark:bg-dark-900/30">
             <div class="flex items-center justify-end">
               <button
+                ref="dismissButtonRef"
                 @click="handleDismiss"
                 data-testid="announcement-popup-dismiss"
                 class="rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 px-6 py-2.5 text-sm font-medium text-white shadow-lg shadow-amber-500/30 transition-all hover:shadow-xl hover:scale-105"
@@ -85,7 +88,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAnnouncementStore } from '@/stores/announcements'
 import { formatRelativeWithDateTime } from '@/utils/format'
@@ -115,8 +118,40 @@ const displayedAnnouncement = computed(() => (
 
 const renderedContent = computed(() => renderAnnouncementContent(displayedAnnouncement.value?.content))
 
+const dismissButtonRef = ref<HTMLButtonElement | null>(null)
 let ownsBodyScrollLock = false
 let previousBodyOverflow = ''
+let previousFocusedElement: HTMLElement | null = null
+let previewKeydownBound = false
+
+function handlePreviewKeydown(event: KeyboardEvent) {
+  if (!props.preview || !displayedAnnouncement.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  event.stopPropagation()
+  emit('close')
+}
+
+function attachPreviewTrap() {
+  if (!previewKeydownBound) {
+    window.addEventListener('keydown', handlePreviewKeydown, true)
+    previewKeydownBound = true
+  }
+  previousFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  dismissButtonRef.value?.focus()
+}
+
+function detachPreviewTrap() {
+  if (previewKeydownBound) {
+    window.removeEventListener('keydown', handlePreviewKeydown, true)
+    previewKeydownBound = false
+  }
+  const restoreTarget = previousFocusedElement
+  previousFocusedElement = null
+  if (restoreTarget && restoreTarget.isConnected) {
+    restoreTarget.focus()
+  }
+}
 
 function acquireBodyScrollLock() {
   if (ownsBodyScrollLock) return
@@ -141,14 +176,17 @@ function handleDismiss() {
 }
 
 // In preview mode, acquire and restore only our own inline overflow lock so
-// closing a preview stacked over another dialog never unlocks the parent.
+// closing a preview stacked over another dialog never unlocks the parent, and
+// intercept Escape in capture phase so stacked BaseDialog instances stay open.
 watch(
   displayedAnnouncement,
   (popup) => {
     if (props.preview) {
       if (popup) {
         acquireBodyScrollLock()
+        attachPreviewTrap()
       } else {
+        detachPreviewTrap()
         releaseBodyScrollLock()
       }
       return
@@ -157,11 +195,12 @@ watch(
       document.body.style.overflow = 'hidden'
     }
   },
-  { immediate: true }
+  { immediate: true, flush: 'post' }
 )
 
 onBeforeUnmount(() => {
   if (props.preview) {
+    detachPreviewTrap()
     releaseBodyScrollLock()
   }
 })

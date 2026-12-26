@@ -11,7 +11,9 @@ const { listRollbackVersions, rollback, performUpdate, restartService, clearVers
     clearVersionCache: vi.fn(),
     fetchVersion: vi.fn(),
     appState: {
-      buildType: 'release'
+      buildType: 'release',
+      hasUpdate: false,
+      latestVersion: '0.3.28'
     }
   }))
 
@@ -27,8 +29,12 @@ vi.mock('@/stores', () => ({
   useAppStore: () => ({
     versionLoading: false,
     currentVersion: '0.3.28',
-    latestVersion: '0.3.28',
-    hasUpdate: false,
+    get latestVersion() {
+      return appState.latestVersion
+    },
+    get hasUpdate() {
+      return appState.hasUpdate
+    },
     releaseInfo: {
       name: 'v0.3.28',
       body: '',
@@ -60,6 +66,8 @@ vi.mock('vue-i18n', () => ({
 describe('VersionBadge rollback flow', () => {
   beforeEach(() => {
     appState.buildType = 'release'
+    appState.hasUpdate = false
+    appState.latestVersion = '0.3.28'
     listRollbackVersions.mockReset()
     rollback.mockReset()
     performUpdate.mockReset()
@@ -96,6 +104,14 @@ describe('VersionBadge rollback flow', () => {
     await wrapper.get('[data-test="rollback-version-0.3.27"]').trigger('click')
     await flushPromises()
 
+    // Manual script command must reference Cc-kris/cc2api
+    expect(wrapper.text()).toContain('https://raw.githubusercontent.com/Cc-kris/cc2api/v0.3.27/deploy/install.sh')
+    // Switch to Docker tab and assert ghcr.io/cc-kris/cc2api image
+    const dockerTab = wrapper.findAll('button').find((b) => b.text().includes('version.deployDocker'))
+    expect(dockerTab).toBeDefined()
+    await dockerTab!.trigger('click')
+    expect(wrapper.text()).toContain('ghcr.io/cc-kris/cc2api:0.3.27')
+
     // First click enters confirm step
     await wrapper.get('[data-test="rollback-submit"]').trigger('click')
     expect(rollback).not.toHaveBeenCalled()
@@ -123,5 +139,57 @@ describe('VersionBadge rollback flow', () => {
 
     expect(listRollbackVersions).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('version.rollbackSourceHint')
+  })
+
+  it('shows rollback entry even when hasUpdate is true', async () => {
+    appState.hasUpdate = true
+    appState.latestVersion = '0.3.29'
+    listRollbackVersions.mockResolvedValue({
+      versions: [
+        { version: '0.3.27', published_at: '2026-07-08T00:00:00Z', html_url: 'https://example.com/27' }
+      ]
+    })
+
+    const wrapper = mount(VersionBadge, {
+      global: { stubs: { Icon: true, transition: false } }
+    })
+
+    await wrapper.get('button').trigger('click')
+    expect(wrapper.find('[data-test="rollback-toggle"]').exists()).toBe(true)
+    await wrapper.get('[data-test="rollback-toggle"]').trigger('click')
+    await flushPromises()
+
+    expect(listRollbackVersions).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="rollback-version-0.3.27"]').exists()).toBe(true)
+  })
+
+  it('shows restart error and avoids countdown on explicit HTTP 4xx/5xx restart error', async () => {
+    listRollbackVersions.mockResolvedValue({
+      versions: [
+        { version: '0.3.27', published_at: '2026-07-08T00:00:00Z', html_url: 'https://example.com/27' }
+      ]
+    })
+    rollback.mockResolvedValue({ message: 'ok', need_restart: true })
+    restartService.mockRejectedValueOnce({ status: 500, message: 'restart denied' })
+
+    const wrapper = mount(VersionBadge, {
+      global: { stubs: { Icon: true, transition: false } }
+    })
+
+    await wrapper.get('button').trigger('click')
+    await wrapper.get('[data-test="rollback-toggle"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="rollback-version-0.3.27"]').trigger('click')
+    await wrapper.get('[data-test="rollback-submit"]').trigger('click')
+    await wrapper.get('[data-test="rollback-submit"]').trigger('click')
+    await flushPromises()
+
+    const restartBtn = wrapper.findAll('button').find((b) => b.text().includes('version.restartNow'))
+    expect(restartBtn).toBeDefined()
+    await restartBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="restart-error"]').text()).toContain('restart denied')
+    expect(wrapper.text()).not.toContain('version.restarting')
   })
 })

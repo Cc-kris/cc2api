@@ -153,4 +153,42 @@ describe('BulkSubscriptionActionDialog', () => {
       monthly: false
     })
   })
+
+  it('retains Idempotency-Key on retryable 409 IDEMPOTENCY_IN_PROGRESS and clears on 400', async () => {
+    bulkAction
+      .mockRejectedValueOnce({ status: 409, reason: 'IDEMPOTENCY_IN_PROGRESS', message: 'in progress' })
+      .mockRejectedValueOnce({ status: 400, reason: 'INVALID_ADJUSTMENT_DAYS', message: 'bad days' })
+      .mockResolvedValueOnce({
+        success_count: 1,
+        failed_count: 0,
+        results: [{ subscription_id: 7, success: true }]
+      })
+
+    const wrapper = mount(BulkSubscriptionActionDialog, {
+      props: {
+        show: true,
+        action: 'revoke',
+        subscriptionIds: [7]
+      },
+      global: { stubs: { BaseDialog: BaseDialogStub } }
+    })
+
+    await wrapper.get('[data-test="bulk-subscription-submit"]').trigger('click')
+    await flushPromises()
+    const key1 = bulkAction.mock.calls[0][1]
+    expect(wrapper.get('[data-test="bulk-subscription-error"]').text()).toContain('in progress')
+
+    // Retry after 409 IDEMPOTENCY_IN_PROGRESS must reuse key1
+    await wrapper.get('[data-test="bulk-subscription-submit"]').trigger('click')
+    await flushPromises()
+    const key2 = bulkAction.mock.calls[1][1]
+    expect(key2).toBe(key1)
+    expect(wrapper.get('[data-test="bulk-subscription-error"]').text()).toContain('bad days')
+
+    // Retry after non-retryable 400 must allocate a fresh key
+    await wrapper.get('[data-test="bulk-subscription-submit"]').trigger('click')
+    await flushPromises()
+    const key3 = bulkAction.mock.calls[2][1]
+    expect(key3).not.toBe(key2)
+  })
 })

@@ -369,6 +369,13 @@
               <div v-if="userTrendLoading" class="flex h-full items-center justify-center">
                 <LoadingSpinner size="md" />
               </div>
+              <div
+                v-else-if="userTrendError"
+                class="flex h-full items-center justify-center text-sm text-red-600 dark:text-red-400"
+                data-test="user-trend-error"
+              >
+                {{ t('admin.dashboard.failedToLoad') }}
+              </div>
               <Line v-else-if="userTrendChartData" :data="userTrendChartData" :options="lineOptions" />
               <div
                 v-else
@@ -449,6 +456,7 @@ const trendData = ref<TrendDataPoint[]>([])
 const modelStats = ref<ModelStat[]>([])
 const userTrend = ref<UserUsageTrendPoint[]>([])
 const userTrendMetric = ref<'tokens' | 'actual_cost'>('tokens')
+const userTrendError = ref(false)
 const rankingItems = ref<UserSpendingRankingItem[]>([])
 const rankingTotalActualCost = ref(0)
 const rankingTotalRequests = ref(0)
@@ -528,7 +536,7 @@ const lineOptions = computed(() => ({
       callbacks: {
         label: (context: any) => {
           const formatted = userTrendMetric.value === 'actual_cost'
-            ? formatCost(Number(context.raw))
+            ? `$${formatCost(Number(context.raw))}`
             : formatTokens(context.raw)
           return `${context.dataset.label}: ${formatted}`
         }
@@ -558,7 +566,7 @@ const lineOptions = computed(() => ({
         },
         callback: (value: string | number) => (
           userTrendMetric.value === 'actual_cost'
-            ? formatCost(Number(value))
+            ? `$${formatCost(Number(value))}`
             : formatTokens(Number(value))
         )
       }
@@ -696,17 +704,19 @@ const userTrendChartData = computed(() => {
   }
 
   // Group by user_id to avoid merging different users with the same display name
-  const userGroups = new Map<number, { name: string; data: Map<string, number> }>()
+  const userGroups = new Map<number, { name: string; total: number; data: Map<string, number> }>()
   const allDates = new Set<string>()
 
   userTrend.value.forEach((point) => {
     allDates.add(point.date)
     const key = point.user_id
     if (!userGroups.has(key)) {
-      userGroups.set(key, { name: getDisplayName(point), data: new Map() })
+      userGroups.set(key, { name: getDisplayName(point), total: 0, data: new Map() })
     }
     const value = userTrendMetric.value === 'actual_cost' ? (point.actual_cost ?? 0) : point.tokens
-    userGroups.get(key)!.data.set(point.date, value)
+    const group = userGroups.get(key)!
+    group.data.set(point.date, value)
+    group.total += value
   })
 
   const sortedDates = Array.from(allDates).sort()
@@ -725,7 +735,8 @@ const userTrendChartData = computed(() => {
     '#a855f7'
   ]
 
-  const datasets = Array.from(userGroups.values()).map((group, idx) => ({
+  const sortedGroups = Array.from(userGroups.values()).sort((a, b) => b.total - a.total)
+  const datasets = sortedGroups.map((group, idx) => ({
     label: group.name,
     data: sortedDates.map((date) => group.data.get(date) || 0),
     borderColor: colors[idx % colors.length],
@@ -869,6 +880,7 @@ const setUserTrendMetric = (metric: 'tokens' | 'actual_cost') => {
 const loadUsersTrend = async () => {
   const currentSeq = ++usersTrendLoadSeq
   userTrendLoading.value = true
+  userTrendError.value = false
   try {
     const response = await adminAPI.dashboard.getUserUsageTrend({
       start_date: startDate.value,
@@ -883,6 +895,7 @@ const loadUsersTrend = async () => {
     if (currentSeq !== usersTrendLoadSeq) return
     console.error('Error loading users trend:', error)
     userTrend.value = []
+    userTrendError.value = true
   } finally {
     if (currentSeq === usersTrendLoadSeq) {
       userTrendLoading.value = false

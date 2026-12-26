@@ -294,17 +294,22 @@ async function handleSubmit() {
     emit('completed', response)
   } catch (error: unknown) {
     const err = error as {
-      response?: { status?: number; data?: { message?: string; detail?: string } }
+      status?: number
+      code?: string | number
+      reason?: string
+      response?: { status?: number; data?: { code?: string | number; reason?: string; message?: string; detail?: string } }
       message?: string
     }
-    const status = err.response?.status
-    if (status && status >= 400 && status < 500) {
+    const status = err.status ?? err.response?.status
+    const marker = String(err.reason ?? err.code ?? err.response?.data?.reason ?? err.response?.data?.code ?? '')
+    const isRetryableConflict = status === 409 && marker === 'IDEMPOTENCY_IN_PROGRESS'
+    if (status && status >= 400 && status < 500 && !isRetryableConflict) {
       completeBulkSubscriptionOperation(operation)
     }
     errorMessage.value =
       err.response?.data?.message ||
-      err.response?.data?.detail ||
       err.message ||
+      err.response?.data?.detail ||
       t('admin.subscriptions.bulk.failed')
   } finally {
     submitting.value = false

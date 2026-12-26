@@ -191,6 +191,8 @@
       :show="showEditDialog"
       :title="isEditing ? t('admin.announcements.editAnnouncement') : t('admin.announcements.createAnnouncement')"
       width="wide"
+      :close-on-escape="!showPreview"
+      :close-on-click-outside="!showPreview"
       @close="closeEdit"
     >
       <form id="announcement-form" @submit.prevent="handleSave" class="space-y-4">
@@ -611,6 +613,7 @@ function buildUpdatePayload(original: Announcement) {
 }
 
 async function handleSave() {
+  if (previewAnnouncement.value) return
   // Frontend validation for targeting (to avoid ANNOUNCEMENT_INVALID_TARGET)
   const anyOf = form.targeting?.any_of ?? []
   if (anyOf.length > 50) {
@@ -685,6 +688,7 @@ async function confirmDelete() {
 const showReadStatusDialog = ref(false)
 const readStatusAnnouncementId = ref<number | null>(null)
 const previewAnnouncement = ref<Pick<Announcement, 'title' | 'content' | 'created_at'> | null>(null)
+const showPreview = computed(() => !!previewAnnouncement.value)
 
 function openDraftPreview() {
   previewAnnouncement.value = {

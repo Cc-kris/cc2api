@@ -2253,16 +2253,21 @@ const handleBulkLimitsSubmit = async () => {
   bulkWorking.value = true
   try {
     const result = await adminAPI.users.batchAction(payload)
-    applyBatchUserActionResult(result, userIds)
-    if (result.failed > 0) {
+    if (result.failed > 0 && (!result.errors || result.errors.length === 0)) {
+      // Preserve selection when the backend reports partial failure without per-user error rows.
       appStore.showError(t('admin.users.bulk.partialSuccess', { success: result.success, failed: result.failed }))
     } else {
-      appStore.showSuccess(t('admin.users.bulk.setLimitsSuccess', { count: result.success }))
+      applyBatchUserActionResult(result, userIds)
+      if (result.failed > 0) {
+        appStore.showError(t('admin.users.bulk.partialSuccess', { success: result.success, failed: result.failed }))
+      } else {
+        appStore.showSuccess(t('admin.users.bulk.setLimitsSuccess', { count: result.success }))
+      }
     }
     showBulkLimitsDialog.value = false
     loadUsers()
   } catch (error: any) {
-    const message = error.response?.data?.message || error.response?.data?.detail || t('admin.users.failedToUpdate')
+    const message = error?.message || error?.response?.data?.message || error?.response?.data?.detail || t('admin.users.failedToUpdate')
     bulkLimitsError.value = message
     appStore.showError(message)
     console.error('Error bulk updating user limits:', error)
