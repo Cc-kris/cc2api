@@ -200,3 +200,43 @@ func TestSettingService_GetPublicSettings_PaymentBalanceDisabled(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, payload.PaymentBalanceDisabled)
 }
+
+func TestSettingService_CompactHomeAndUsageVisibilitySettings(t *testing.T) {
+	// Defaults are all false (fail-closed).
+	defaultSvc := NewSettingService(&settingPublicRepoStub{values: map[string]string{}}, &config.Config{})
+	pubDefault, err := defaultSvc.GetPublicSettings(context.Background())
+	require.NoError(t, err)
+	require.False(t, pubDefault.CompactHomeEnabled)
+	require.False(t, pubDefault.AllowUserViewErrorRequests)
+	require.False(t, pubDefault.UsageIPGeoEnabled)
+
+	injDefaultRaw, err := defaultSvc.GetPublicSettingsForInjection(context.Background())
+	require.NoError(t, err)
+	injDefault, ok := injDefaultRaw.(*PublicSettingsInjectionPayload)
+	require.True(t, ok)
+	require.False(t, injDefault.CompactHomeEnabled)
+	require.False(t, injDefault.AllowUserViewErrorRequests)
+	require.False(t, injDefault.UsageIPGeoEnabled)
+
+	// Enabled values propagate to both PublicSettings and PublicSettingsInjectionPayload.
+	enabledSvc := NewSettingService(&settingPublicRepoStub{
+		values: map[string]string{
+			SettingKeyCompactHomeEnabled:         "true",
+			SettingKeyAllowUserViewErrorRequests: "true",
+			SettingKeyUsageIPGeoEnabled:          "true",
+		},
+	}, &config.Config{})
+	pubEnabled, err := enabledSvc.GetPublicSettings(context.Background())
+	require.NoError(t, err)
+	require.True(t, pubEnabled.CompactHomeEnabled)
+	require.True(t, pubEnabled.AllowUserViewErrorRequests)
+	require.True(t, pubEnabled.UsageIPGeoEnabled)
+
+	injEnabledRaw, err := enabledSvc.GetPublicSettingsForInjection(context.Background())
+	require.NoError(t, err)
+	injEnabled, ok := injEnabledRaw.(*PublicSettingsInjectionPayload)
+	require.True(t, ok)
+	require.True(t, injEnabled.CompactHomeEnabled)
+	require.True(t, injEnabled.AllowUserViewErrorRequests)
+	require.True(t, injEnabled.UsageIPGeoEnabled)
+}

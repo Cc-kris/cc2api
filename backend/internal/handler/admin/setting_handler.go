@@ -289,6 +289,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		ContactInfo:                             settings.ContactInfo,
 		DocURL:                                  settings.DocURL,
 		HomeContent:                             settings.HomeContent,
+		CompactHomeEnabled:                      settings.CompactHomeEnabled,
 		HideCcsImportButton:                     settings.HideCcsImportButton,
 		PurchaseSubscriptionEnabled:             settings.PurchaseSubscriptionEnabled,
 		PurchaseSubscriptionURL:                 settings.PurchaseSubscriptionURL,
@@ -407,6 +408,9 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		SalesPricingV2EnabledAt:           settings.SalesPricingV2EnabledAt,
 
 		AffiliateEnabled: settings.AffiliateEnabled,
+
+		AllowUserViewErrorRequests: settings.AllowUserViewErrorRequests,
+		UsageIPGeoEnabled:          settings.UsageIPGeoEnabled,
 	}
 
 	// OpenAI fast policy (stored under a dedicated setting key)
@@ -637,6 +641,7 @@ type UpdateSettingsRequest struct {
 	ContactInfo                 string                `json:"contact_info"`
 	DocURL                      string                `json:"doc_url"`
 	HomeContent                 string                `json:"home_content"`
+	CompactHomeEnabled          *bool                 `json:"compact_home_enabled"`
 	HideCcsImportButton         bool                  `json:"hide_ccs_import_button"`
 	PurchaseSubscriptionEnabled *bool                 `json:"purchase_subscription_enabled"`
 	PurchaseSubscriptionURL     *string               `json:"purchase_subscription_url"`
@@ -817,6 +822,9 @@ type UpdateSettingsRequest struct {
 	// 风控中心功能开关与用户白名单
 	RiskControlEnabled       *bool   `json:"risk_control_enabled"`
 	CyberPolicyUserAllowlist *string `json:"cyber_policy_user_allowlist"`
+
+	AllowUserViewErrorRequests *bool `json:"allow_user_view_error_requests"`
+	UsageIPGeoEnabled          *bool `json:"usage_ip_geo_enabled"`
 
 	// OpenAI fast/flex policy (optional, only updated when provided)
 	OpenAIFastPolicySettings *dto.OpenAIFastPolicySettings `json:"openai_fast_policy_settings,omitempty"`
@@ -2151,6 +2159,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ContactInfo:                            req.ContactInfo,
 		DocURL:                                 req.DocURL,
 		HomeContent:                            req.HomeContent,
+		CompactHomeEnabled: func() bool {
+			if req.CompactHomeEnabled != nil {
+				return *req.CompactHomeEnabled
+			}
+			return previousSettings.CompactHomeEnabled
+		}(),
 		HideCcsImportButton:                    req.HideCcsImportButton,
 		PurchaseSubscriptionEnabled:            purchaseEnabled,
 		PurchaseSubscriptionURL:                purchaseURL,
@@ -2502,6 +2516,18 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.CyberPolicyUserAllowlist
 		}(),
+		AllowUserViewErrorRequests: func() bool {
+			if req.AllowUserViewErrorRequests != nil {
+				return *req.AllowUserViewErrorRequests
+			}
+			return previousSettings.AllowUserViewErrorRequests
+		}(),
+		UsageIPGeoEnabled: func() bool {
+			if req.UsageIPGeoEnabled != nil {
+				return *req.UsageIPGeoEnabled
+			}
+			return previousSettings.UsageIPGeoEnabled
+		}(),
 	}
 
 	// req.AuthSourceXxxPlatformQuotas 为 nil 表示本次请求未包含该 source 的 quota 配置（保留 previousAuthSourceDefaults 中的值）；
@@ -2781,6 +2807,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ContactInfo:                             updatedSettings.ContactInfo,
 		DocURL:                                  updatedSettings.DocURL,
 		HomeContent:                             updatedSettings.HomeContent,
+		CompactHomeEnabled:                      updatedSettings.CompactHomeEnabled,
 		HideCcsImportButton:                     updatedSettings.HideCcsImportButton,
 		PurchaseSubscriptionEnabled:             updatedSettings.PurchaseSubscriptionEnabled,
 		PurchaseSubscriptionURL:                 updatedSettings.PurchaseSubscriptionURL,
@@ -2896,8 +2923,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 
 		AffiliateEnabled: updatedSettings.AffiliateEnabled,
 
-		RiskControlEnabled:       updatedSettings.RiskControlEnabled,
-		CyberPolicyUserAllowlist: updatedSettings.CyberPolicyUserAllowlist,
+		RiskControlEnabled:         updatedSettings.RiskControlEnabled,
+		CyberPolicyUserAllowlist:   updatedSettings.CyberPolicyUserAllowlist,
+		AllowUserViewErrorRequests: updatedSettings.AllowUserViewErrorRequests,
+		UsageIPGeoEnabled:          updatedSettings.UsageIPGeoEnabled,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)
@@ -3297,6 +3326,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.HomeContent != after.HomeContent {
 		changed = append(changed, "home_content")
 	}
+	if before.CompactHomeEnabled != after.CompactHomeEnabled {
+		changed = append(changed, "compact_home_enabled")
+	}
 	if before.HideCcsImportButton != after.HideCcsImportButton {
 		changed = append(changed, "hide_ccs_import_button")
 	}
@@ -3540,6 +3572,12 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.CyberPolicyUserAllowlist != after.CyberPolicyUserAllowlist {
 		changed = append(changed, "cyber_policy_user_allowlist")
+	}
+	if before.AllowUserViewErrorRequests != after.AllowUserViewErrorRequests {
+		changed = append(changed, service.SettingKeyAllowUserViewErrorRequests)
+	}
+	if before.UsageIPGeoEnabled != after.UsageIPGeoEnabled {
+		changed = append(changed, service.SettingKeyUsageIPGeoEnabled)
 	}
 	// Default platform quotas（JSON map，整体比较）
 	if !equalPlatformQuotaSettings(before.DefaultPlatformQuotas, after.DefaultPlatformQuotas) {

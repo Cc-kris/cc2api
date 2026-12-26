@@ -2529,6 +2529,7 @@ var (
 		{Name: "video_resolution", Type: field.TypeString, Nullable: true, Size: 10},
 		{Name: "video_task_id", Type: field.TypeString, Nullable: true, Size: 128},
 		{Name: "cache_ttl_overridden", Type: field.TypeBool, Default: false},
+		{Name: "long_context_billing_applied", Type: field.TypeBool, Default: false},
 		{Name: "upstream_response_model", Type: field.TypeString, Nullable: true, Size: 200},
 		{Name: "upstream_model_mismatch", Type: field.TypeBool, Nullable: true},
 		{Name: "session_id", Type: field.TypeString, Nullable: true, Size: 255},
@@ -2549,31 +2550,31 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "usage_logs_api_keys_usage_logs",
-				Columns:    []*schema.Column{UsageLogsColumns[63]},
+				Columns:    []*schema.Column{UsageLogsColumns[64]},
 				RefColumns: []*schema.Column{APIKeysColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
 			{
 				Symbol:     "usage_logs_accounts_usage_logs",
-				Columns:    []*schema.Column{UsageLogsColumns[64]},
+				Columns:    []*schema.Column{UsageLogsColumns[65]},
 				RefColumns: []*schema.Column{AccountsColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
 			{
 				Symbol:     "usage_logs_groups_usage_logs",
-				Columns:    []*schema.Column{UsageLogsColumns[65]},
+				Columns:    []*schema.Column{UsageLogsColumns[66]},
 				RefColumns: []*schema.Column{GroupsColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
 			{
 				Symbol:     "usage_logs_users_usage_logs",
-				Columns:    []*schema.Column{UsageLogsColumns[66]},
+				Columns:    []*schema.Column{UsageLogsColumns[67]},
 				RefColumns: []*schema.Column{UsersColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
 			{
 				Symbol:     "usage_logs_user_subscriptions_usage_logs",
-				Columns:    []*schema.Column{UsageLogsColumns[67]},
+				Columns:    []*schema.Column{UsageLogsColumns[68]},
 				RefColumns: []*schema.Column{UserSubscriptionsColumns[0]},
 				OnDelete:   schema.SetNull,
 			},
@@ -2582,32 +2583,32 @@ var (
 			{
 				Name:    "usagelog_user_id",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[66]},
+				Columns: []*schema.Column{UsageLogsColumns[67]},
 			},
 			{
 				Name:    "usagelog_api_key_id",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[63]},
+				Columns: []*schema.Column{UsageLogsColumns[64]},
 			},
 			{
 				Name:    "usagelog_account_id",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[64]},
+				Columns: []*schema.Column{UsageLogsColumns[65]},
 			},
 			{
 				Name:    "usagelog_group_id",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[65]},
+				Columns: []*schema.Column{UsageLogsColumns[66]},
 			},
 			{
 				Name:    "usagelog_subscription_id",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[67]},
+				Columns: []*schema.Column{UsageLogsColumns[68]},
 			},
 			{
 				Name:    "usagelog_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[62]},
+				Columns: []*schema.Column{UsageLogsColumns[63]},
 			},
 			{
 				Name:    "usagelog_model",
@@ -2627,17 +2628,17 @@ var (
 			{
 				Name:    "usagelog_user_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[66], UsageLogsColumns[62]},
+				Columns: []*schema.Column{UsageLogsColumns[67], UsageLogsColumns[63]},
 			},
 			{
 				Name:    "usagelog_api_key_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[63], UsageLogsColumns[62]},
+				Columns: []*schema.Column{UsageLogsColumns[64], UsageLogsColumns[63]},
 			},
 			{
 				Name:    "usagelog_group_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{UsageLogsColumns[65], UsageLogsColumns[62]},
+				Columns: []*schema.Column{UsageLogsColumns[66], UsageLogsColumns[63]},
 			},
 		},
 	}

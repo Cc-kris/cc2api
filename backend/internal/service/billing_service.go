@@ -188,9 +188,10 @@ type CostBreakdown struct {
 	ImageOutputCost   float64
 	CacheCreationCost float64
 	CacheReadCost     float64
-	TotalCost         float64
-	ActualCost        float64 // 应用倍率后的实际费用
-	BillingMode       string  // 计费模式（"token"/"per_request"/"image"/"per_second"），由 CalculateCostUnified 填充
+	TotalCost                 float64
+	ActualCost                float64 // 应用倍率后的实际费用
+	BillingMode               string  // 计费模式（"token"/"per_request"/"image"/"per_second"），由 CalculateCostUnified 填充
+	LongContextBillingApplied bool
 }
 
 // ErrModelPricingUnavailable indicates that none of the configured pricing
@@ -921,7 +922,9 @@ func (s *BillingService) computeTokenBreakdown(
 		outputPrice *= longContextMultiplierOrOne(pricing.LongContextOutputMultiplier)
 	}
 
-	bd := &CostBreakdown{}
+	bd := &CostBreakdown{
+		LongContextBillingApplied: appliesLongContext,
+	}
 	// 分离图片输入 token 与文本输入 token（上游 262fe1230 / 62d57c02d）。InputCost 仅计文本输入，
 	// 图片输入费用单独记入 ImageInputCost；ImageInputTokens 为 0 时（绝大多数流量）走原单价路径。
 	if tokens.ImageInputTokens > 0 {

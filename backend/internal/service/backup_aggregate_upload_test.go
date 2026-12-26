@@ -107,4 +107,8 @@ func TestUploadManifestedUsesKnownLengthForAggregate(t *testing.T) {
 	require.Equal(t, int64(len(payload)), store.length)
 	require.Equal(t, payload, store.objects["daily/database.sql.gz"])
 	require.Equal(t, "complete", repo.status)
+	// P1-4: manifest part must persist the real S3 part object key, not the base key.
+	require.Len(t, repo.parts["backup1"], 1)
+	require.Equal(t, "daily/database.sql.gz.part-00001", repo.parts["backup1"][0].ObjectKey)
+	require.Contains(t, store.objects, "daily/database.sql.gz.part-00001")
 }

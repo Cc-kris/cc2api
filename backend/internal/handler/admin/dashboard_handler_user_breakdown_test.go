@@ -227,3 +227,71 @@ func TestGetUserBreakdown_NoFilters(t *testing.T) {
 	require.Empty(t, repo.capturedDim.Model)
 	require.Empty(t, repo.capturedDim.Endpoint)
 }
+
+func TestGetUserBreakdown_RequestTypeValidationAndSortBy(t *testing.T) {
+	repo := &userBreakdownRepoCapture{
+		result: []usagestats.UserBreakdownItem{
+			{
+				UserID:       1,
+				Email:        "alice@test.com",
+				Requests:     10,
+				InputTokens:  1000,
+				OutputTokens: 500,
+				CacheTokens:  250,
+				TotalTokens:  1750,
+				Cost:         1.5,
+				ActualCost:   1.2,
+			},
+		},
+	}
+	router := newUserBreakdownRouter(repo)
+
+	// Invalid request_type strings and out-of-range integers return 400 (P2-5).
+	for _, bad := range []string{"bogus", "-1", "5", "99"} {
+		badReq := httptest.NewRequest(http.MethodGet,
+			"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type="+bad, nil)
+		badRec := httptest.NewRecorder()
+		router.ServeHTTP(badRec, badReq)
+		require.Equal(t, http.StatusBadRequest, badRec.Code, "request_type=%s must be rejected", bad)
+	}
+
+	// Legacy numeric request_type values (0..4) remain accepted (P2-5).
+	for _, tc := range []struct {
+		raw  string
+		want int16
+	}{
+		{"0", int16(service.RequestTypeUnknown)},
+		{"1", int16(service.RequestTypeSync)},
+		{"2", int16(service.RequestTypeStream)},
+		{"3", int16(service.RequestTypeWSV2)},
+	} {
+		numReq := httptest.NewRequest(http.MethodGet,
+			"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type="+tc.raw, nil)
+		numRec := httptest.NewRecorder()
+		router.ServeHTTP(numRec, numReq)
+		require.Equal(t, http.StatusOK, numRec.Code, "numeric request_type=%s", tc.raw)
+		require.NotNil(t, repo.capturedDim.RequestType)
+		require.Equal(t, tc.want, *repo.capturedDim.RequestType)
+	}
+
+	// Valid request_type + sort_by forwarded and token breakdown serialized.
+	okReq := httptest.NewRequest(http.MethodGet,
+		"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type=ws_v2&sort_by=cache_tokens", nil)
+	okRec := httptest.NewRecorder()
+	router.ServeHTTP(okRec, okReq)
+	require.Equal(t, http.StatusOK, okRec.Code)
+	require.NotNil(t, repo.capturedDim.RequestType)
+	require.Equal(t, int16(service.RequestTypeWSV2), *repo.capturedDim.RequestType)
+	require.Equal(t, "cache_tokens", repo.capturedDim.SortBy)
+
+	var resp struct {
+		Data struct {
+			Users []usagestats.UserBreakdownItem `json:"users"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(okRec.Body.Bytes(), &resp))
+	require.Len(t, resp.Data.Users, 1)
+	require.Equal(t, int64(1000), resp.Data.Users[0].InputTokens)
+	require.Equal(t, int64(500), resp.Data.Users[0].OutputTokens)
+	require.Equal(t, int64(250), resp.Data.Users[0].CacheTokens)
+}

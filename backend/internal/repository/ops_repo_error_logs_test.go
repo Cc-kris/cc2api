@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -58,13 +59,13 @@ func TestListErrorLogs_PlatformSLADetailsScansRows(t *testing.T) {
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip", "request_path", "stream",
 		"inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type",
 		"upstream_status_code", "error_body", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(7), createdAt, "upstream", "upstream_http_error", "provider", "upstream_http", "error", 500, 500, "openai", "gpt-5.4-upstream",
 		false, nil, nil, "", "client-req-1", "req-1", "provider failed",
 		int64(11), "user@example.com", int64(22), "1234", int64(42), "上游账号A", int64(33), "默认分组", "127.0.0.1", "/v1/chat/completions", true,
 		"/v1/chat/completions", "/v1/responses", "gpt-5.4", "gpt-5.4-upstream", int64(2),
-		500, "", "provider failed", "", "", false, nil, nil, nil, nil, nil,
+		500, "", "provider failed", "", "", false, nil, nil, nil, nil, nil, "prod-key", int64(120),
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*e\.api_key_id.*e\.account_id.*COALESCE\(a\.name, ''\).*e\.group_id.*COALESCE\(g\.name, ''\).*COALESCE\(e\.inbound_endpoint, ''\).*COALESCE\(e\.upstream_endpoint, ''\).*COALESCE\(e\.requested_model, ''\).*COALESCE\(e\.upstream_model, ''\).*e\.request_type.*FROM ops_error_logs e .*COALESCE\(e\.status_code, 0\) >= 400 AND \(e\.error_owner = 'platform'.*e\.error_owner = 'provider'`).
 		WithArgs(start, end, 10, 0).
@@ -121,13 +122,13 @@ func TestListErrorLogs_BackfillsRequesterFromAPIKey(t *testing.T) {
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip", "request_path", "stream",
 		"inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type",
 		"upstream_status_code", "error_body", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(8), createdAt, "routing", "forbidden_error", "platform", "gateway", "error", 403, 403, "openai", "",
 		false, nil, nil, "", "client-req-2", "req-2", "API Key 所属分组已删除",
 		int64(11), "3238607507@qq.com", int64(95), "7890", nil, "", nil, "", "127.0.0.1", "/v1/responses", false,
 		"/v1/responses", "", "", "", nil,
-		nil, "", "", "", "", false, nil, nil, nil, nil, nil,
+		nil, "", "", "", "", false, nil, nil, nil, nil, nil, "key-95", nil,
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*COALESCE\(e\.user_id, ak\.user_id\).*COALESCE\(u\.email, ''\).*LEFT JOIN api_keys ak ON e\.api_key_id = ak\.id.*LEFT JOIN users u ON COALESCE\(e\.user_id, ak\.user_id\) = u\.id`).
 		WithArgs(20, 0).
@@ -161,14 +162,14 @@ func TestGetErrorLogByID_BackfillsRequesterFromAPIKey(t *testing.T) {
 		"upstream_status_code", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip",
 		"request_path", "stream", "inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type", "user_agent",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_prefix",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_prefix", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(8), createdAt, "routing", "forbidden_error", "platform", "gateway", "error", 403, 403, "openai", "",
 		false, nil, nil, "client-req-2", "req-2", "API Key 所属分组已删除", "{}",
 		nil, "", "", "", false,
 		int64(11), "3238607507@qq.com", int64(95), "7890", nil, "", nil, "", "127.0.0.1",
 		"/v1/responses", false, "/v1/responses", "", "", "", nil, "codex",
-		nil, nil, nil, nil, nil, "sk-12345",
+		nil, nil, nil, nil, nil, "sk-12345", "key-95", nil,
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*COALESCE\(e\.user_id, ak\.user_id\).*COALESCE\(u\.email, ''\).*FROM ops_error_logs e.*LEFT JOIN api_keys ak ON e\.api_key_id = ak\.id.*LEFT JOIN users u ON COALESCE\(e\.user_id, ak\.user_id\) = u\.id.*WHERE e\.id = \$1`).
 		WithArgs(int64(8)).
@@ -218,13 +219,13 @@ func TestListAndDetailErrorClassificationUseSameEvidence(t *testing.T) {
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip", "request_path", "stream",
 		"inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type",
 		"upstream_status_code", "error_body", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(9), createdAt, "upstream", "api_error", "provider", "upstream_http", "error", 500, 500, "openai", "gpt-5.5",
 		false, nil, nil, "", "client-req-9", "req-9", "upstream failed",
 		int64(6), "user@example.com", int64(10), "4321", int64(88), "上游账号A", int64(3), "VIP", "127.0.0.1", "/v1/responses", false,
 		"/v1/responses", "/v1/responses", "gpt-5.5", "gpt-5.5", nil,
-		500, "", "insufficient balance", "", "", false, nil, nil, nil, nil, nil,
+		500, "", "insufficient balance", "", "", false, nil, nil, nil, nil, nil, "key-10", int64(250),
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*e\.upstream_error_message.*FROM ops_error_logs e`).
 		WithArgs(20, 0).
@@ -242,14 +243,14 @@ func TestListAndDetailErrorClassificationUseSameEvidence(t *testing.T) {
 		"upstream_status_code", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip",
 		"request_path", "stream", "inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type", "user_agent",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_prefix",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_prefix", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(9), createdAt, "upstream", "api_error", "provider", "upstream_http", "error", 500, 500, "openai", "gpt-5.5",
 		false, nil, nil, "client-req-9", "req-9", "upstream failed", "",
 		500, "insufficient balance", "", "", false,
 		int64(6), "user@example.com", int64(10), "4321", int64(88), "上游账号A", int64(3), "VIP", "127.0.0.1",
 		"/v1/responses", false, "/v1/responses", "/v1/responses", "gpt-5.5", "gpt-5.5", nil, "codex",
-		nil, nil, nil, nil, nil, "",
+		nil, nil, nil, nil, nil, "", "key-10", int64(250),
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*e\.upstream_error_message.*WHERE e\.id = \$1`).
 		WithArgs(int64(9)).
@@ -411,4 +412,75 @@ func TestListUnifiedErrorsOutOfRangePageKeepsTotal(t *testing.T) {
 	require.Empty(t, got.Items)
 	require.Equal(t, 3, got.Total)
 	require.Equal(t, 999, got.Page)
+}
+
+func TestOpsRepository_GetUserErrorLogByID_StrictSQLIsolation(t *testing.T) {
+	createdAt := time.Date(2026, 9, 15, 10, 0, 0, 0, time.UTC)
+
+	t.Run("matching owned client error returns user-safe fields", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := &opsRepository{db: db}
+
+		rows := sqlmock.NewRows([]string{
+			"id", "created_at", "error_phase", "error_type", "status_code",
+			"model", "requested_model", "error_message", "user_id",
+			"api_key_id", "api_key_name", "group_id", "group_name",
+			"duration_ms", "auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms",
+		}).AddRow(
+			int64(42), createdAt, "request", "rate_limit_error", int64(429),
+			"claude-sonnet-4-20250514", "claude-sonnet-4", "too many requests", int64(100),
+			int64(55), "prod-key", int64(7), "vip",
+			int64(180), nil, nil, nil, nil,
+		)
+
+		mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*FROM ops_error_logs e\s+LEFT JOIN api_keys ak ON e\.api_key_id = ak\.id\s+LEFT JOIN groups g ON e\.group_id = g\.id\s+WHERE e\.id = \$1\s+AND e\.user_id = \$2\s+AND COALESCE\(e\.status_code, 0\) >= 400\s+AND COALESCE\(e\.is_count_tokens, false\) = false\s+LIMIT 1`).
+			WithArgs(int64(42), int64(100)).
+			WillReturnRows(rows)
+
+		got, err := repo.GetUserErrorLogByID(context.Background(), 100, 42)
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+		require.NotNil(t, got)
+		require.Equal(t, int64(42), got.ID)
+		require.Equal(t, 429, got.ClientStatusCode)
+		require.Equal(t, 429, got.StatusCode)
+		require.Equal(t, "rate_limit", got.ErrorCategory)
+		require.Equal(t, "prod-key", got.APIKeyName)
+		require.Empty(t, got.ErrorBody)
+		require.Nil(t, got.AccountID)
+	})
+
+	t.Run("cross-user or status_code=0 or is_count_tokens=true returns sql.ErrNoRows", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := &opsRepository{db: db}
+
+		mock.ExpectQuery(`(?s)WHERE e\.id = \$1\s+AND e\.user_id = \$2\s+AND COALESCE\(e\.status_code, 0\) >= 400\s+AND COALESCE\(e\.is_count_tokens, false\) = false`).
+			WithArgs(int64(99), int64(100)).
+			WillReturnError(sql.ErrNoRows)
+
+		got, err := repo.GetUserErrorLogByID(context.Background(), 100, 99)
+		require.Nil(t, got)
+		require.ErrorIs(t, err, sql.ErrNoRows)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestBuildUserScopedOpsErrorLogsWhere_UserCategoryOtherAndNoAdminCategory(t *testing.T) {
+	uid := int64(100)
+	where, args := buildUserScopedOpsErrorLogsWhere(&service.OpsErrorLogFilter{
+		UserID:            &uid,
+		UserScoped:        true,
+		UserCategoryOther: true,
+		Category:          "business_limited", // must be ignored in user-scoped queries
+	})
+	require.Contains(t, where, "e.user_id = $1")
+	require.Contains(t, where, "COALESCE(e.status_code, 0) >= 400")
+	require.Contains(t, where, "COALESCE(e.is_count_tokens, false) = false")
+	require.Contains(t, where, "NOT (LOWER(COALESCE(e.error_phase, '')) IN")
+	require.NotContains(t, where, "is_business_limited")
+	require.Equal(t, []any{int64(100)}, args)
 }
