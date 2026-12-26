@@ -23,15 +23,20 @@ func (updateServiceTestCache) SetUpdateInfo(context.Context, string, time.Durati
 }
 
 type updateServiceTestGitHubClient struct {
-	repo           string
-	recentRepo     string
-	recentReleases []*GitHubRelease
-	recentErr      error
-	downloadCalls  int
+	repo               string
+	latestRelease      *GitHubRelease
+	recentRepo         string
+	recentReleases     []*GitHubRelease
+	recentErr          error
+	downloadCalls      int
+	fetchChecksumCalls int
 }
 
 func (c *updateServiceTestGitHubClient) FetchLatestRelease(_ context.Context, repo string) (*GitHubRelease, error) {
 	c.repo = repo
+	if c.latestRelease != nil {
+		return c.latestRelease, nil
+	}
 	return &GitHubRelease{TagName: "v1.2.3", Name: "test release"}, nil
 }
 
@@ -45,7 +50,8 @@ func (c *updateServiceTestGitHubClient) DownloadFile(context.Context, string, st
 	return nil
 }
 
-func (*updateServiceTestGitHubClient) FetchChecksumFile(context.Context, string) ([]byte, error) {
+func (c *updateServiceTestGitHubClient) FetchChecksumFile(context.Context, string) ([]byte, error) {
+	c.fetchChecksumCalls++
 	return nil, nil
 }
 
@@ -213,4 +219,51 @@ func TestUpdateServiceRollbackToAcceptsVPrefix(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrRollbackVersionNotAllowed)
 	require.Contains(t, err.Error(), "no compatible release found")
+}
+
+func TestUpdateServiceRejectsMissingChecksumsWithoutDownloading(t *testing.T) {
+	archiveName := fmt.Sprintf("sub2api_0.3.27_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	validArchiveAsset := GitHubAsset{
+		Name:               archiveName,
+		BrowserDownloadURL: "https://github.com/Cc-kris/cc2api/releases/download/v0.3.27/" + archiveName,
+	}
+
+	t.Run("RollbackTo rejects missing checksums.txt", func(t *testing.T) {
+		releases := []*GitHubRelease{
+			{TagName: "v0.3.27", Assets: []GitHubAsset{validArchiveAsset}},
+		}
+		svc, client := newRollbackTestService("0.3.28", releases)
+
+		err := svc.RollbackTo(context.Background(), "v0.3.27")
+		require.Error(t, err)
+		require.Equal(t, 400, infraerrors.Code(err))
+		require.Equal(t, "CHECKSUMS_NOT_FOUND", infraerrors.Reason(err))
+		require.Contains(t, err.Error(), "checksums.txt")
+		require.Zero(t, client.downloadCalls, "missing checksums.txt must never trigger archive download")
+		require.Zero(t, client.fetchChecksumCalls)
+	})
+
+	t.Run("PerformUpdate rejects missing checksums.txt", func(t *testing.T) {
+		latestArchive := fmt.Sprintf("sub2api_0.3.29_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+		client := &updateServiceTestGitHubClient{
+			latestRelease: &GitHubRelease{
+				TagName: "v0.3.29",
+				Assets: []GitHubAsset{
+					{
+						Name:               latestArchive,
+						BrowserDownloadURL: "https://github.com/Cc-kris/cc2api/releases/download/v0.3.29/" + latestArchive,
+					},
+				},
+			},
+		}
+		svc := NewUpdateService(updateServiceTestCache{}, client, "0.3.28", "release")
+
+		err := svc.PerformUpdate(context.Background())
+		require.Error(t, err)
+		require.Equal(t, 400, infraerrors.Code(err))
+		require.Equal(t, "CHECKSUMS_NOT_FOUND", infraerrors.Reason(err))
+		require.Contains(t, err.Error(), "checksums.txt")
+		require.Zero(t, client.downloadCalls, "missing checksums.txt must never trigger archive download")
+		require.Zero(t, client.fetchChecksumCalls)
+	})
 }

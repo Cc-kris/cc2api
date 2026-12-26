@@ -207,10 +207,13 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, release *Release
 	if err := validateDownloadURL(downloadURL); err != nil {
 		return infraerrors.BadRequest("INVALID_DOWNLOAD_URL", "invalid download URL: "+err.Error()).WithCause(err)
 	}
-	if checksumURL != "" {
-		if err := validateDownloadURL(checksumURL); err != nil {
-			return infraerrors.BadRequest("INVALID_DOWNLOAD_URL", "invalid checksum URL: "+err.Error()).WithCause(err)
-		}
+
+	// SECURITY: Require checksums.txt so no binary is ever downloaded or installed unverified
+	if checksumURL == "" {
+		return infraerrors.BadRequest("CHECKSUMS_NOT_FOUND", "release is missing required checksums.txt")
+	}
+	if err := validateDownloadURL(checksumURL); err != nil {
+		return infraerrors.BadRequest("INVALID_DOWNLOAD_URL", "invalid checksum URL: "+err.Error()).WithCause(err)
 	}
 
 	// Get current executable path
@@ -239,11 +242,9 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, release *Release
 		return fmt.Errorf("download failed: %w", err)
 	}
 
-	// Verify checksum if available
-	if checksumURL != "" {
-		if err := s.verifyChecksum(ctx, archivePath, checksumURL); err != nil {
-			return fmt.Errorf("checksum verification failed: %w", err)
-		}
+	// Verify checksum (mandatory)
+	if err := s.verifyChecksum(ctx, archivePath, checksumURL); err != nil {
+		return fmt.Errorf("checksum verification failed: %w", err)
 	}
 
 	// Extract binary from archive
