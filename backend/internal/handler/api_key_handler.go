@@ -81,7 +81,12 @@ func validateAPIKeyCreateRequest(req CreateAPIKeyRequest) error {
 }
 
 func validateAPIKeyUpdateRequest(req UpdateAPIKeyRequest) error {
-	return validateAPIKeyLimitPointers(req.Quota, req.RateLimit5h, req.RateLimit1d, req.RateLimit7d)
+	if req.Quota != nil {
+		if err := service.ValidateAPIKeyUpdateQuota(*req.Quota); err != nil {
+			return err
+		}
+	}
+	return validateAPIKeyLimitPointers(req.RateLimit5h, req.RateLimit1d, req.RateLimit7d)
 }
 
 // List handles listing user's API keys with pagination

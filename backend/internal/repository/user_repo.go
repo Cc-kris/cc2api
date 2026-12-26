@@ -191,7 +191,7 @@ func (r *userRepository) createWithGuards(ctx context.Context, userIn *service.U
 }
 
 func (r *userRepository) GetByID(ctx context.Context, id int64) (*service.User, error) {
-	m, err := r.client.User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
+	m, err := clientFromContext(ctx, r.client).User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrUserNotFound, nil)
 	}
@@ -921,7 +921,8 @@ func (r *userRepository) AdjustBalance(ctx context.Context, id int64, delta floa
 	return service.BalanceChange{Old: current, New: current + delta}, service.ErrBalanceNegative
 }
 
-// SetBalance 原子地把余额置为 value，并返回变更前后的值。
+// SetBalance 在事务内先对目标行加 FOR UPDATE 行锁，再读取旧余额并原子更新为 value，
+// 防止并发扣费插入读取旧余额与写回新余额之间导致 balanceDiff 漂移。
 func (r *userRepository) SetBalance(ctx context.Context, id int64, value float64) (service.BalanceChange, error) {
 	if value < 0 {
 		// 连同当前余额一起返回，便于上层给出可读的错误信息。
@@ -931,21 +932,80 @@ func (r *userRepository) SetBalance(ctx context.Context, id int64, value float64
 		}
 		return service.BalanceChange{Old: current, New: value}, service.ErrBalanceNegative
 	}
-	const updateSQL = `
-		UPDATE users AS u
-		SET balance = $1, updated_at = NOW()
-		FROM (SELECT id, balance FROM users WHERE id = $2 AND deleted_at IS NULL) AS prev
-		WHERE u.id = prev.id AND u.deleted_at IS NULL
-		RETURNING prev.balance, u.balance
-	`
-	change, ok, err := scanBalanceChange(ctx, clientFromContext(ctx, r.client), updateSQL, value, id)
+
+	var (
+		ownedTx  *dbent.Tx
+		txClient *dbent.Client
+		txCtx    = ctx
+	)
+	if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+		txClient = existingTx.Client()
+	} else {
+		tx, err := r.client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return service.BalanceChange{}, err
+		}
+		if err == nil {
+			ownedTx = tx
+			defer func() { _ = ownedTx.Rollback() }()
+			txClient = tx.Client()
+			txCtx = dbent.NewTxContext(ctx, tx)
+		} else {
+			txClient = r.client
+		}
+	}
+
+	lockSQL := `SELECT balance FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`
+	updateSQL := `UPDATE users SET balance = $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL RETURNING balance`
+	if txClient.Driver().Dialect() != dialect.Postgres {
+		lockSQL = `SELECT balance FROM users WHERE id = ? AND deleted_at IS NULL`
+		updateSQL = `UPDATE users SET balance = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL RETURNING balance`
+	}
+
+	oldBalance, ok, err := scanSingleFloat64(txCtx, txClient, lockSQL, id)
 	if err != nil {
 		return service.BalanceChange{}, err
 	}
 	if !ok {
 		return service.BalanceChange{}, service.ErrUserNotFound
 	}
-	return change, nil
+
+	newBalance, ok, err := scanSingleFloat64(txCtx, txClient, updateSQL, value, id)
+	if err != nil {
+		return service.BalanceChange{}, err
+	}
+	if !ok {
+		return service.BalanceChange{}, service.ErrUserNotFound
+	}
+
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return service.BalanceChange{}, err
+		}
+	}
+	return service.BalanceChange{Old: oldBalance, New: newBalance}, nil
+}
+
+func scanSingleFloat64(ctx context.Context, client *dbent.Client, query string, args ...any) (val float64, ok bool, err error) {
+	rows, err := client.QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	if !rows.Next() {
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return 0, false, rowsErr
+		}
+		return 0, false, nil
+	}
+	if err := rows.Scan(&val); err != nil {
+		return 0, false, err
+	}
+	return val, true, rows.Err()
 }
 
 // currentBalance 读取用户当前余额，用户不存在时返回 ErrUserNotFound。
@@ -1373,7 +1433,7 @@ func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64)
 		return out, nil
 	}
 
-	rows, err := r.client.UserAllowedGroup.Query().
+	rows, err := clientFromContext(ctx, r.client).UserAllowedGroup.Query().
 		Where(userallowedgroup.UserIDIn(userIDs...)).
 		All(ctx)
 	if err != nil {

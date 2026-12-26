@@ -247,34 +247,55 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		return nil
 	}
 
-	client := clientFromContext(ctx, r.client)
-	if !fields.GroupID || key.GroupID == nil {
-		return updateBoundAPIKey(ctx, client, key, fields, false)
+	needsGroupCheck := fields.GroupID && key.GroupID != nil
+	needsAtomicReactivate := fields.AutoReactivateOnQuota && !fields.Status
+	if !needsGroupCheck && !needsAtomicReactivate {
+		return updateBoundAPIKey(ctx, clientFromContext(ctx, r.client), key, fields, false)
 	}
-	tx, err := client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
-		return err
+
+	var (
+		tx     *dbent.Tx
+		client *dbent.Client
+		opCtx  = ctx
+	)
+	if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+		client = existingTx.Client()
+	} else {
+		var err error
+		tx, err = r.client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return err
+		}
+		if err == nil {
+			defer func() { _ = tx.Rollback() }()
+			client = tx.Client()
+			opCtx = dbent.NewTxContext(ctx, tx)
+		} else {
+			client = r.client
+		}
 	}
-	if tx != nil {
-		defer func() { _ = tx.Rollback() }()
-		client = tx.Client()
+
+	preserveGroup := false
+	if needsGroupCheck {
+		// Preserve edits to keys whose existing group was soft-deleted by the
+		// standard cascade. A deleted group cannot receive a new attachment.
+		// Other dialects validate group existence and liveness without a row lock.
+		query := "SELECT deleted_at IS NULL FROM groups WHERE id = ?"
+		if client.Driver().Dialect() == dialect.Postgres {
+			query = "SELECT deleted_at IS NULL FROM groups WHERE id = $1 FOR SHARE"
+		}
+		var live bool
+		err := scanSingleRow(opCtx, client, query, []any{*key.GroupID}, &live)
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.ErrGroupNotFound
+		}
+		if err != nil {
+			return err
+		}
+		preserveGroup = !live
 	}
-	// Preserve edits to keys whose existing group was soft-deleted by the
-	// standard cascade. A deleted group cannot receive a new attachment.
-	// Other dialects validate group existence and liveness without a row lock.
-	query := "SELECT deleted_at IS NULL FROM groups WHERE id = ?"
-	if client.Driver().Dialect() == dialect.Postgres {
-		query = "SELECT deleted_at IS NULL FROM groups WHERE id = $1 FOR SHARE"
-	}
-	var live bool
-	err = scanSingleRow(ctx, client, query, []any{*key.GroupID}, &live)
-	if errors.Is(err, sql.ErrNoRows) {
-		return service.ErrGroupNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if err := updateBoundAPIKey(ctx, client, key, fields, !live); err != nil {
+
+	if err := updateBoundAPIKey(opCtx, client, key, fields, preserveGroup); err != nil {
 		return err
 	}
 	if tx != nil {
@@ -308,11 +329,14 @@ func updateBoundAPIKey(ctx context.Context, client *dbent.Client, key *service.A
 	if fields.QuotaUsed {
 		builder.SetQuotaUsed(key.QuotaUsed)
 	}
-	if fields.RateLimits {
-		builder.
-			SetRateLimit5h(key.RateLimit5h).
-			SetRateLimit1d(key.RateLimit1d).
-			SetRateLimit7d(key.RateLimit7d)
+	if fields.RateLimit5h {
+		builder.SetRateLimit5h(key.RateLimit5h)
+	}
+	if fields.RateLimit1d {
+		builder.SetRateLimit1d(key.RateLimit1d)
+	}
+	if fields.RateLimit7d {
+		builder.SetRateLimit7d(key.RateLimit7d)
 	}
 	if fields.RateLimitUsage {
 		builder.
@@ -354,13 +378,15 @@ func updateBoundAPIKey(ctx context.Context, client *dbent.Client, key *service.A
 		}
 	}
 
-	// IP 限制字段
-	if fields.IPRules {
+	// IP 限制字段（白名单与黑名单独立更新，互不覆盖）
+	if fields.IPWhitelist {
 		if len(key.IPWhitelist) > 0 {
 			builder.SetIPWhitelist(key.IPWhitelist)
 		} else {
 			builder.ClearIPWhitelist()
 		}
+	}
+	if fields.IPBlacklist {
 		if len(key.IPBlacklist) > 0 {
 			builder.SetIPBlacklist(key.IPBlacklist)
 		} else {
@@ -375,6 +401,37 @@ func updateBoundAPIKey(ctx context.Context, client *dbent.Client, key *service.A
 	if affected == 0 {
 		// 更新影响行数为 0，说明记录不存在或已被软删除。
 		return service.ErrAPIKeyNotFound
+	}
+
+	// 在同一事务的行锁下基于最新 quota / quota_used / status 原子判定自动恢复，
+	// 防止并发计费把 quota_used 推高后被旧快照误恢复为 active。
+	if fields.AutoReactivateOnQuota && !fields.Status {
+		reactivateSQL := `
+			UPDATE api_keys
+			SET status = CASE
+				WHEN status = ? AND (quota <= 0 OR quota > quota_used) THEN ?
+				ELSE status
+			END
+			WHERE id = ? AND deleted_at IS NULL
+			RETURNING status`
+		if client.Driver().Dialect() == dialect.Postgres {
+			reactivateSQL = `
+			UPDATE api_keys
+			SET status = CASE
+				WHEN status = $1 AND (quota <= 0 OR quota > quota_used) THEN $2
+				ELSE status
+			END
+			WHERE id = $3 AND deleted_at IS NULL
+			RETURNING status`
+		}
+		var liveStatus string
+		if err := scanSingleRow(ctx, client, reactivateSQL, []any{service.StatusAPIKeyQuotaExhausted, service.StatusActive, key.ID}, &liveStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return service.ErrAPIKeyNotFound
+			}
+			return err
+		}
+		key.Status = liveStatus
 	}
 
 	// 使用同一时间戳回填，避免并发删除导致二次查询失败。
@@ -538,7 +595,7 @@ func (r *apiKeyRepository) attachLastUsedIPs(ctx context.Context, keys []service
 	return nil
 }
 
-func (r *apiKeyRepository) latestUsageLogIPs(ctx context.Context, apiKeyIDs []int64) (map[int64]string, error) {
+func (r *apiKeyRepository) latestUsageLogIPs(ctx context.Context, apiKeyIDs []int64) (out map[int64]string, err error) {
 	if len(apiKeyIDs) == 0 || r.sql == nil {
 		return map[int64]string{}, nil
 	}
@@ -548,18 +605,22 @@ func (r *apiKeyRepository) latestUsageLogIPs(ctx context.Context, apiKeyIDs []in
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 
-	out := make(map[int64]string, len(apiKeyIDs))
+	out = make(map[int64]string, len(apiKeyIDs))
 	for rows.Next() {
 		var apiKeyID int64
 		var ipAddress string
-		if err := rows.Scan(&apiKeyID, &ipAddress); err != nil {
+		if err = rows.Scan(&apiKeyID, &ipAddress); err != nil {
 			return nil, err
 		}
 		out[apiKeyID] = ipAddress
 	}
-	if err := rows.Err(); err != nil {
+	if err = rows.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil

@@ -24,6 +24,7 @@ type listUsersFilterStub struct {
 	getAllCalls             int
 	getAllByPlatformCalls   int
 	getAllIncludingInactive int
+	capturedPlatform        string
 }
 
 func (s *listUsersFilterStub) ListUsers(_ context.Context, _, _ int, filters service.UserListFilters, _, _ string) ([]service.User, int64, error) {
@@ -47,12 +48,24 @@ func (s *listUsersFilterStub) GetAllGroupsByPlatform(_ context.Context, _ string
 	return []service.Group{{ID: 1, Name: "platform-only", Status: service.StatusActive}}, nil
 }
 
-func (s *listUsersFilterStub) GetAllGroupsIncludingInactive(_ context.Context) ([]service.Group, error) {
+func (s *listUsersFilterStub) GetAllGroupsIncludingInactive(_ context.Context, platform string) ([]service.Group, error) {
 	s.getAllIncludingInactive++
-	return []service.Group{
-		{ID: 1, Name: "active-group", Status: service.StatusActive},
-		{ID: 2, Name: "disabled-group", Status: service.StatusDisabled},
-	}, nil
+	s.capturedPlatform = platform
+	all := []service.Group{
+		{ID: 1, Name: "active-openai", Platform: service.PlatformOpenAI, Status: service.StatusActive},
+		{ID: 2, Name: "disabled-openai", Platform: service.PlatformOpenAI, Status: service.StatusDisabled},
+		{ID: 3, Name: "disabled-gemini", Platform: service.PlatformGemini, Status: service.StatusDisabled},
+	}
+	if platform == "" {
+		return all, nil
+	}
+	var out []service.Group
+	for _, g := range all {
+		if g.Platform == platform {
+			out = append(out, g)
+		}
+	}
+	return out, nil
 }
 
 type usageSearchAPIKeyRepoStub struct {
@@ -116,17 +129,39 @@ func TestAdminGroupGetAll_IncludeInactiveFlag(t *testing.T) {
 	r.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, 1, stub.getAllIncludingInactive)
+	require.Equal(t, "", stub.capturedPlatform)
 	require.Equal(t, 0, stub.getAllCalls)
 
 	var resp struct {
 		Data []struct {
-			ID     int64  `json:"id"`
-			Status string `json:"status"`
+			ID       int64  `json:"id"`
+			Platform string `json:"platform"`
+			Status   string `json:"status"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	require.Len(t, resp.Data, 2)
+	require.Len(t, resp.Data, 3)
 	require.Equal(t, service.StatusDisabled, resp.Data[1].Status)
+
+	// Preserves platform filter when combined with include_inactive=true.
+	w2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/admin/groups/all?include_inactive=true&platform=openai", nil)
+	r.ServeHTTP(w2, req2)
+	require.Equal(t, http.StatusOK, w2.Code)
+	require.Equal(t, 2, stub.getAllIncludingInactive)
+	require.Equal(t, service.PlatformOpenAI, stub.capturedPlatform)
+	var resp2 struct {
+		Data []struct {
+			ID       int64  `json:"id"`
+			Platform string `json:"platform"`
+			Status   string `json:"status"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w2.Body.Bytes(), &resp2))
+	require.Len(t, resp2.Data, 2)
+	for _, g := range resp2.Data {
+		require.Equal(t, service.PlatformOpenAI, g.Platform)
+	}
 }
 
 func TestAdminUserGetAPIKeys_StrictlyScopedToSelectedUser(t *testing.T) {
@@ -195,7 +230,7 @@ func TestAdminUsageSearchAPIKeys_EnforcesUserKeyIsolation(t *testing.T) {
 		require.Equal(t, int64(10), resp.Data[0].UserID)
 	})
 
-	for _, bad := range []string{"0", "-5", "not-a-number"} {
+	for _, bad := range []string{"", "0", "-5", "not-a-number"} {
 		t.Run("rejects invalid user_id="+bad, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/admin/usage/search-api-keys?user_id="+bad, nil)

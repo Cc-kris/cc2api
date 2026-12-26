@@ -4,16 +4,33 @@ package service
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
 	"testing"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/enttest"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
 type balanceUserRepoStub struct {
 	*userRepoStub
-	adjustErr error
+	adjustErr  error
+	getByIDErr error
 	// changes 记录每次原子余额变更，顺序与调用顺序一致。
 	changes []BalanceChange
+}
+
+func (s *balanceUserRepoStub) GetByID(ctx context.Context, id int64) (*User, error) {
+	if s.getByIDErr != nil {
+		return nil, s.getByIDErr
+	}
+	return s.userRepoStub.GetByID(ctx, id)
 }
 
 func (s *balanceUserRepoStub) AdjustBalance(ctx context.Context, id int64, delta float64) (BalanceChange, error) {
@@ -113,6 +130,10 @@ func TestAdminService_UpdateUserBalance_RejectsNegativeResult(t *testing.T) {
 
 	_, err := svc.UpdateUserBalance(context.Background(), 7, 4, "subtract", "")
 	require.Error(t, err)
+	require.ErrorIs(t, err, ErrBalanceNegative)
+	require.True(t, infraerrors.IsBadRequest(err), "negative balance must return HTTP 400, not 500")
+	require.Equal(t, int32(http.StatusBadRequest), infraerrors.FromError(err).Code)
+	require.Equal(t, "BALANCE_NEGATIVE", infraerrors.FromError(err).Reason)
 	require.Contains(t, err.Error(), "balance cannot be negative")
 	require.Empty(t, repo.changes, "refused adjustment must not be applied")
 	require.Equal(t, 3.0, repo.userRepoStub.user.Balance)
@@ -127,7 +148,31 @@ func TestAdminService_UpdateUserBalance_RejectsUnknownOperation(t *testing.T) {
 
 	_, err := svc.UpdateUserBalance(context.Background(), 7, 1, "multiply", "")
 	require.Error(t, err)
+	require.True(t, infraerrors.IsBadRequest(err))
 	require.Empty(t, repo.changes)
+}
+
+// Post-commit read failure without an enclosing tx must NOT return a retryable error
+// after balance mutation has already been persisted (prevents double-charge on retry).
+func TestAdminService_UpdateUserBalance_PostCommitReloadFailureDoesNotReturnRetryableError(t *testing.T) {
+	baseRepo := &userRepoStub{user: &User{ID: 7, Balance: 10}}
+	repo := &balanceUserRepoStub{userRepoStub: baseRepo, getByIDErr: errors.New("transient read failure")}
+	redeemRepo := &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		userRepo:             repo,
+		redeemCodeRepo:       redeemRepo,
+		authCacheInvalidator: invalidator,
+	}
+
+	user, err := svc.UpdateUserBalance(context.Background(), 7, 5, "add", "manual")
+	require.NoError(t, err)
+	require.NotNil(t, user)
+	require.Equal(t, int64(7), user.ID)
+	require.InDelta(t, 15.0, user.Balance, 1e-9)
+	require.Equal(t, []BalanceChange{{Old: 10, New: 15}}, repo.changes)
+	require.Equal(t, []int64{7}, invalidator.userIDs)
+	require.Len(t, redeemRepo.created, 1)
 }
 
 func TestAdminService_UpdateUserBalance_InvalidatesAuthCache(t *testing.T) {
@@ -162,4 +207,96 @@ func TestAdminService_UpdateUserBalance_NoChangeNoInvalidate(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, invalidator.userIDs)
 	require.Empty(t, redeemRepo.created)
+}
+
+type txBalanceUserRepoStub struct {
+	*userRepoStub
+	client             *dbent.Client
+	adjustSawTx        bool
+	getByIDSawTx       bool
+	failGetByIDWithErr error
+}
+
+func (s *txBalanceUserRepoStub) AdjustBalance(ctx context.Context, id int64, delta float64) (BalanceChange, error) {
+	tx := dbent.TxFromContext(ctx)
+	s.adjustSawTx = tx != nil
+	c := s.client
+	if tx != nil {
+		c = tx.Client()
+	}
+	u, err := c.User.Get(ctx, id)
+	if err != nil {
+		return BalanceChange{}, err
+	}
+	updated, err := c.User.UpdateOneID(id).SetBalance(u.Balance + delta).Save(ctx)
+	if err != nil {
+		return BalanceChange{}, err
+	}
+	return BalanceChange{Old: u.Balance, New: updated.Balance}, nil
+}
+
+func (s *txBalanceUserRepoStub) GetByID(ctx context.Context, id int64) (*User, error) {
+	s.getByIDSawTx = dbent.TxFromContext(ctx) != nil
+	if s.failGetByIDWithErr != nil {
+		return nil, s.failGetByIDWithErr
+	}
+	return s.userRepoStub.GetByID(ctx, id)
+}
+
+type txBalanceRedeemRepoStub struct {
+	*redeemRepoStub
+	createSawTx bool
+}
+
+func (s *txBalanceRedeemRepoStub) Create(ctx context.Context, code *RedeemCode) error {
+	s.createSawTx = dbent.TxFromContext(ctx) != nil
+	return nil
+}
+
+// P1-01: With entClient configured, AdjustBalance + redeem record + GetByID share one DB tx;
+// any failure before Commit rolls back the balance mutation so retries never double-charge.
+func TestAdminService_UpdateUserBalance_TxRollsBackOnReloadFailure(t *testing.T) {
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.Exec("PRAGMA foreign_keys = ON")
+	require.NoError(t, err)
+
+	drv := entsql.OpenDB(dialect.SQLite, db)
+	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx := context.Background()
+	created := client.User.Create().
+		SetEmail("tx-rollback-balance@example.com").
+		SetPasswordHash("hash").
+		SetRole(RoleUser).
+		SetStatus(StatusActive).
+		SetBalance(10.0).
+		SaveX(ctx)
+
+	reloadErr := errors.New("reload failed inside tx")
+	repo := &txBalanceUserRepoStub{
+		userRepoStub:       &userRepoStub{},
+		client:             client,
+		failGetByIDWithErr: reloadErr,
+	}
+	redeemRepo := &txBalanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		entClient:            client,
+		userRepo:             repo,
+		redeemCodeRepo:       redeemRepo,
+		authCacheInvalidator: invalidator,
+	}
+
+	_, err = svc.UpdateUserBalance(ctx, created.ID, 5.0, "add", "rollback-test")
+	require.ErrorIs(t, err, reloadErr)
+	require.True(t, repo.adjustSawTx, "AdjustBalance must execute inside the transaction")
+	require.True(t, redeemRepo.createSawTx, "redeem adjustment record must execute inside the transaction")
+	require.True(t, repo.getByIDSawTx, "GetByID must execute inside the transaction")
+	require.Empty(t, invalidator.userIDs, "auth cache must not be invalidated when tx rolls back")
+
+	stored := client.User.GetX(ctx, created.ID)
+	require.InDelta(t, 10.0, stored.Balance, 1e-9, "balance mutation must be rolled back on tx failure")
 }

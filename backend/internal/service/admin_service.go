@@ -61,8 +61,8 @@ type AdminService interface {
 	GetAllGroups(ctx context.Context) ([]Group, error)
 	GetAllGroupsByPlatform(ctx context.Context, platform string) ([]Group, error)
 	// GetAllGroupsIncludingInactive returns all groups regardless of status (active + disabled),
-	// ordered by sort_order then id. Used by the API Key group filter dropdown.
-	GetAllGroupsIncludingInactive(ctx context.Context) ([]Group, error)
+	// optionally filtered by platform, ordered by sort_order then id.
+	GetAllGroupsIncludingInactive(ctx context.Context, platform string) ([]Group, error)
 	GetGroup(ctx context.Context, id int64) (*Group, error)
 	GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error)
 	CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error)
@@ -1354,34 +1354,94 @@ func (s *adminServiceImpl) BatchUpdateConcurrency(ctx context.Context, userIDs [
 }
 
 func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, balance float64, operation string, notes string) (*User, error) {
-	// 余额调整必须走原子接口：先读后整行写回会把并发的计费扣款覆盖掉。
+	switch operation {
+	case "set", "add", "subtract":
+	default:
+		return nil, infraerrors.BadRequest("INVALID_BALANCE_OPERATION", fmt.Sprintf("unsupported balance operation: %q", operation))
+	}
+
+	// 将原子调账、读取最新用户与余额调整审计记录纳入同一数据库事务：
+	// 任一前置步骤失败都会回滚余额变更，避免已提交调账因后续读取失败返回错误而触发重试双扣/双充。
+	var (
+		tx    *dbent.Tx
+		opCtx = ctx
+	)
+	if s.entClient != nil && dbent.TxFromContext(ctx) == nil {
+		var txErr error
+		tx, txErr = s.entClient.Tx(ctx)
+		if txErr != nil {
+			return nil, txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+		opCtx = dbent.NewTxContext(ctx, tx)
+	}
+
 	var (
 		change BalanceChange
 		err    error
 	)
 	switch operation {
 	case "set":
-		change, err = s.userRepo.SetBalance(ctx, userID, balance)
+		change, err = s.userRepo.SetBalance(opCtx, userID, balance)
 	case "add":
-		change, err = s.userRepo.AdjustBalance(ctx, userID, balance)
+		change, err = s.userRepo.AdjustBalance(opCtx, userID, balance)
 	case "subtract":
-		change, err = s.userRepo.AdjustBalance(ctx, userID, -balance)
-	default:
-		return nil, fmt.Errorf("unsupported balance operation: %q", operation)
+		change, err = s.userRepo.AdjustBalance(opCtx, userID, -balance)
 	}
 	if errors.Is(err, ErrBalanceNegative) {
-		return nil, fmt.Errorf("balance cannot be negative, current balance: %.2f, requested operation would result in: %.2f", change.Old, change.New)
+		return nil, infraerrors.BadRequest("BALANCE_NEGATIVE", fmt.Sprintf("balance cannot be negative, current balance: %.2f, requested operation would result in: %.2f", change.Old, change.New))
 	}
-	if err != nil {
-		return nil, err
-	}
-
-	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
 
 	balanceDiff := change.New - change.Old
+	if balanceDiff != 0 && s.redeemCodeRepo != nil {
+		code, codeErr := GenerateRedeemCode()
+		if codeErr != nil {
+			if tx != nil {
+				return nil, fmt.Errorf("generate adjustment redeem code: %w", codeErr)
+			}
+			logger.LegacyPrintf("service.admin", "failed to generate adjustment redeem code: %v", codeErr)
+		} else {
+			now := time.Now()
+			uid := userID
+			adjustmentRecord := &RedeemCode{
+				Code:   code,
+				Type:   AdjustmentTypeAdminBalance,
+				Value:  balanceDiff,
+				Status: StatusUsed,
+				UsedBy: &uid,
+				UsedAt: &now,
+				Notes:  notes,
+			}
+			if createErr := s.redeemCodeRepo.Create(opCtx, adjustmentRecord); createErr != nil {
+				if tx != nil {
+					return nil, fmt.Errorf("create balance adjustment redeem code: %w", createErr)
+				}
+				logger.LegacyPrintf("service.admin", "failed to create balance adjustment redeem code: %v", createErr)
+			}
+		}
+	}
+
+	user, err := s.userRepo.GetByID(opCtx, userID)
+	if err != nil {
+		if tx != nil || dbent.TxFromContext(ctx) != nil {
+			// 仍在未提交事务内：返回错误会完整回滚余额与流水，重试安全。
+			return nil, err
+		}
+		// 无外层事务包裹时余额变更已落库，绝不因读取失败返回可重试错误造成双充/双扣。
+		logger.LegacyPrintf("service.admin", "post-balance-update reload failed (mutation already committed): user_id=%d err=%v", userID, err)
+		user = &User{ID: userID, Balance: change.New}
+	}
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+
+	// 事务已提交，缓存失效为尽力而为，不反向失败调用。
 	if s.authCacheInvalidator != nil && balanceDiff != 0 {
 		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
 	}
@@ -1394,29 +1454,6 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 				logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
 			}
 		}()
-	}
-
-	if balanceDiff != 0 {
-		code, err := GenerateRedeemCode()
-		if err != nil {
-			logger.LegacyPrintf("service.admin", "failed to generate adjustment redeem code: %v", err)
-			return user, nil
-		}
-
-		adjustmentRecord := &RedeemCode{
-			Code:   code,
-			Type:   AdjustmentTypeAdminBalance,
-			Value:  balanceDiff,
-			Status: StatusUsed,
-			UsedBy: &user.ID,
-			Notes:  notes,
-		}
-		now := time.Now()
-		adjustmentRecord.UsedAt = &now
-
-		if err := s.redeemCodeRepo.Create(ctx, adjustmentRecord); err != nil {
-			logger.LegacyPrintf("service.admin", "failed to create balance adjustment redeem code: %v", err)
-		}
 	}
 
 	return user, nil
@@ -2110,11 +2147,25 @@ func (s *adminServiceImpl) GetAllGroupsByPlatform(ctx context.Context, platform 
 	return s.groupRepo.ListActiveByPlatform(ctx, platform)
 }
 
-func (s *adminServiceImpl) GetAllGroupsIncludingInactive(ctx context.Context) ([]Group, error) {
-	// ListWithFilters with empty status = no status filter, so active + disabled groups are returned.
-	// PageSize 10000 is intentionally large; group count is O(dozens) in practice.
-	groups, _, err := s.groupRepo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 10000}, "", "", "", nil)
-	return groups, err
+func (s *adminServiceImpl) GetAllGroupsIncludingInactive(ctx context.Context, platform string) ([]Group, error) {
+	if repo, ok := s.groupRepo.(interface {
+		ListAll(ctx context.Context, platform string) ([]Group, error)
+	}); ok {
+		return repo.ListAll(ctx, platform)
+	}
+	const pageSize = 1000
+	var all []Group
+	for page := 1; ; page++ {
+		batch, result, err := s.groupRepo.ListWithFilters(ctx, pagination.PaginationParams{Page: page, PageSize: pageSize}, platform, "", "", nil)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) < pageSize || result == nil || int64(len(all)) >= result.Total {
+			break
+		}
+	}
+	return all, nil
 }
 
 func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, error) {

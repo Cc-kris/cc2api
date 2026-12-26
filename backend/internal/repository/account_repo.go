@@ -750,34 +750,27 @@ func (r *accountRepository) GetFinanceProfileByID(ctx context.Context, id int64)
 }
 
 func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
-	if len(ids) == 0 {
-		return []*service.Account{}, nil
-	}
-
-	// De-duplicate while preserving order of first occurrence.
-	uniqueIDs := make([]int64, 0, len(ids))
-	seen := make(map[int64]struct{}, len(ids))
-	for _, id := range ids {
-		if id <= 0 {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		uniqueIDs = append(uniqueIDs, id)
-	}
+	uniqueIDs := uniquePositiveInt64s(ids)
 	if len(uniqueIDs) == 0 {
 		return []*service.Account{}, nil
 	}
 
-	entAccounts, err := r.client.Account.
-		Query().
-		Where(dbaccount.IDIn(uniqueIDs...)).
-		WithProxy().
-		All(ctx)
-	if err != nil {
-		return nil, err
+	client := clientFromContext(ctx, r.client)
+	entAccounts := make([]*dbent.Account, 0, len(uniqueIDs))
+	for start := 0; start < len(uniqueIDs); start += postgresParameterBatchSize {
+		end := start + postgresParameterBatchSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		batch, err := client.Account.
+			Query().
+			Where(dbaccount.IDIn(uniqueIDs[start:end]...)).
+			WithProxy().
+			All(ctx)
+		if err != nil {
+			return nil, err
+		}
+		entAccounts = append(entAccounts, batch...)
 	}
 	if len(entAccounts) == 0 {
 		return []*service.Account{}, nil
@@ -3867,7 +3860,7 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 		}
 		entries, err := client.AccountGroup.Query().
 			Where(dbaccountgroup.AccountIDIn(accountIDs[start:end]...)).
-			Order(dbaccountgroup.ByAccountID(), dbaccountgroup.ByPriority()).
+			Order(dbaccountgroup.ByAccountID(), dbaccountgroup.ByPriority(), dbaccountgroup.ByGroupID()).
 			All(ctx)
 		if err != nil {
 			return nil, nil, nil, err
@@ -3942,7 +3935,7 @@ func (r *accountRepository) loadAccountGroupIDsBulk(ctx context.Context, account
 		}
 		entries, err := client.AccountGroup.Query().
 			Where(dbaccountgroup.AccountIDIn(accountIDs[start:end]...)).
-			Order(dbaccountgroup.ByAccountID(), dbaccountgroup.ByPriority()).
+			Order(dbaccountgroup.ByAccountID(), dbaccountgroup.ByPriority(), dbaccountgroup.ByGroupID()).
 			All(ctx)
 		if err != nil {
 			return nil, err

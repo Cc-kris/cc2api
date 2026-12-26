@@ -174,68 +174,68 @@ func TestAPIKeyService_UpdateQuotaUsed_UsesAtomicStatePath(t *testing.T) {
 
 func TestAPIKeyService_Update_ReactivatesQuotaExhaustedWhenQuotaUnlimited(t *testing.T) {
 	tests := []struct {
-		name           string
-		initialStatus  string
-		quota          float64
-		wantErr        error
-		wantStatus     string
-		wantUpdateCall bool
-		wantFields     APIKeyUpdateFields
+		name          string
+		initialStatus string
+		quota         float64
+		wantQuota     float64
+		wantStatus    string
+		wantFields    APIKeyUpdateFields
 	}{
 		{
-			name:           "quota 0 (unlimited) reactivates exhausted key",
-			initialStatus:  StatusAPIKeyQuotaExhausted,
-			quota:          0,
-			wantStatus:     StatusActive,
-			wantUpdateCall: true,
-			wantFields:     APIKeyUpdateFields{Quota: true, Status: true},
+			name:          "quota 0 (unlimited) reactivates exhausted key",
+			initialStatus: StatusAPIKeyQuotaExhausted,
+			quota:         0,
+			wantQuota:     0,
+			wantStatus:    StatusActive,
+			wantFields:    APIKeyUpdateFields{Quota: true, AutoReactivateOnQuota: true},
 		},
 		{
-			name:           "negative quota -1 rejected by validation before repo access",
-			initialStatus:  StatusAPIKeyQuotaExhausted,
-			quota:          -1,
-			wantErr:        ErrAPIKeyLimitInvalid,
-			wantUpdateCall: false,
+			name:          "negative quota -1 normalized to unlimited 0 and reactivates exhausted key",
+			initialStatus: StatusAPIKeyQuotaExhausted,
+			quota:         -1,
+			wantQuota:     0,
+			wantStatus:    StatusActive,
+			wantFields:    APIKeyUpdateFields{Quota: true, AutoReactivateOnQuota: true},
 		},
 		{
-			name:           "finite quota 10 below used 12 stays quota_exhausted",
-			initialStatus:  StatusAPIKeyQuotaExhausted,
-			quota:          10,
-			wantStatus:     StatusAPIKeyQuotaExhausted,
-			wantUpdateCall: true,
-			wantFields:     APIKeyUpdateFields{Quota: true},
+			name:          "finite quota 10 below used 12 stays quota_exhausted",
+			initialStatus: StatusAPIKeyQuotaExhausted,
+			quota:         10,
+			wantQuota:     10,
+			wantStatus:    StatusAPIKeyQuotaExhausted,
+			wantFields:    APIKeyUpdateFields{Quota: true, AutoReactivateOnQuota: true},
 		},
 		{
-			name:           "finite quota 12 equal to used 12 stays quota_exhausted",
-			initialStatus:  StatusAPIKeyQuotaExhausted,
-			quota:          12,
-			wantStatus:     StatusAPIKeyQuotaExhausted,
-			wantUpdateCall: true,
-			wantFields:     APIKeyUpdateFields{Quota: true},
+			name:          "finite quota 12 equal to used 12 stays quota_exhausted",
+			initialStatus: StatusAPIKeyQuotaExhausted,
+			quota:         12,
+			wantQuota:     12,
+			wantStatus:    StatusAPIKeyQuotaExhausted,
+			wantFields:    APIKeyUpdateFields{Quota: true, AutoReactivateOnQuota: true},
 		},
 		{
-			name:           "finite quota 13 above used 12 reactivates exhausted key",
-			initialStatus:  StatusAPIKeyQuotaExhausted,
-			quota:          13,
-			wantStatus:     StatusActive,
-			wantUpdateCall: true,
-			wantFields:     APIKeyUpdateFields{Quota: true, Status: true},
+			name:          "finite quota 13 above used 12 reactivates exhausted key",
+			initialStatus: StatusAPIKeyQuotaExhausted,
+			quota:         13,
+			wantQuota:     13,
+			wantStatus:    StatusActive,
+			wantFields:    APIKeyUpdateFields{Quota: true, AutoReactivateOnQuota: true},
 		},
 		{
-			name:           "disabled key set to unlimited does not auto-activate",
-			initialStatus:  StatusDisabled,
-			quota:          0,
-			wantStatus:     StatusDisabled,
-			wantUpdateCall: true,
-			wantFields:     APIKeyUpdateFields{Quota: true},
+			name:          "disabled key set to unlimited does not auto-activate",
+			initialStatus: StatusDisabled,
+			quota:         0,
+			wantQuota:     0,
+			wantStatus:    StatusDisabled,
+			wantFields:    APIKeyUpdateFields{Quota: true, AutoReactivateOnQuota: true},
 		},
 		{
-			name:           "expired key raised above used does not auto-activate",
-			initialStatus:  StatusAPIKeyExpired,
-			quota:          13,
-			wantStatus:     StatusAPIKeyExpired,
-			wantUpdateCall: true,
-			wantFields:     APIKeyUpdateFields{Quota: true},
+			name:          "expired key raised above used does not auto-activate",
+			initialStatus: StatusAPIKeyExpired,
+			quota:         13,
+			wantQuota:     13,
+			wantStatus:    StatusAPIKeyExpired,
+			wantFields:    APIKeyUpdateFields{Quota: true, AutoReactivateOnQuota: true},
 		},
 	}
 
@@ -255,20 +255,14 @@ func TestAPIKeyService_Update_ReactivatesQuotaExhaustedWhenQuotaUnlimited(t *tes
 			quota := tt.quota
 
 			updated, err := svc.Update(context.Background(), 10, 7, UpdateAPIKeyRequest{Quota: &quota})
-			if tt.wantErr != nil {
-				require.ErrorIs(t, err, tt.wantErr)
-				require.Nil(t, updated)
-				require.Empty(t, repo.updatedKeys)
-				return
-			}
-
 			require.NoError(t, err)
 			require.Equal(t, tt.wantStatus, updated.Status)
-			require.Equal(t, tt.quota, updated.Quota)
+			require.Equal(t, tt.wantQuota, updated.Quota)
 			require.Len(t, repo.updatedKeys, 1)
 			require.Equal(t, tt.wantStatus, repo.updatedKeys[0].Status)
-			require.Equal(t, tt.quota, repo.updatedKeys[0].Quota)
+			require.Equal(t, tt.wantQuota, repo.updatedKeys[0].Quota)
 			require.Equal(t, []APIKeyUpdateFields{tt.wantFields}, repo.updatedFields)
+			require.False(t, repo.updatedFields[0].Status, "quota auto-reactivation must use atomic DB check, not unconditional Status overwrite")
 		})
 	}
 }

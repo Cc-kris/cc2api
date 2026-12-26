@@ -86,9 +86,11 @@ func TestAccountRepo_BatchLoadersDeduplicateAndChunkOver50000IDs(t *testing.T) {
 	require.NoError(t, err)
 	_, err = repo.loadAccountGroupIDsBulk(context.Background(), ids)
 	require.NoError(t, err)
+	_, err = repo.GetByIDs(context.Background(), ids)
+	require.NoError(t, err)
 
 	require.LessOrEqual(t, stats.maxParams, postgresParameterBatchSize)
-	require.Equal(t, []int{50000, 15536, 50000, 15536, 50000, 15536}, stats.queryBatches)
+	require.Equal(t, []int{50000, 15536, 50000, 15536, 50000, 15536, 50000, 15536}, stats.queryBatches)
 }
 
 func TestAccountRepo_LoadAccountGroups_PreservesPriorityOrderAndDeduplicatesSQLite(t *testing.T) {
@@ -106,6 +108,7 @@ func TestAccountRepo_LoadAccountGroups_PreservesPriorityOrderAndDeduplicatesSQLi
 
 	g1 := client.Group.Create().SetName("grp-priority-1").SetPlatform(service.PlatformOpenAI).SaveX(ctx)
 	g2 := client.Group.Create().SetName("grp-priority-2").SetPlatform(service.PlatformOpenAI).SaveX(ctx)
+	g3 := client.Group.Create().SetName("grp-priority-3").SetPlatform(service.PlatformOpenAI).SaveX(ctx)
 	acc := client.Account.Create().
 		SetName("acc-order").
 		SetPlatform(service.PlatformOpenAI).
@@ -114,19 +117,23 @@ func TestAccountRepo_LoadAccountGroups_PreservesPriorityOrderAndDeduplicatesSQLi
 		SetCredentials(map[string]any{"api_key": "sk-1"}).
 		SaveX(ctx)
 
-	// Insert higher priority number first so ordering depends on ByPriority(), not insertion order.
+	// Insert higher priority and higher GroupID first so ordering depends on (Priority ASC, GroupID ASC).
+	client.AccountGroup.Create().SetAccountID(acc.ID).SetGroupID(g3.ID).SetPriority(20).SaveX(ctx)
 	client.AccountGroup.Create().SetAccountID(acc.ID).SetGroupID(g2.ID).SetPriority(20).SaveX(ctx)
 	client.AccountGroup.Create().SetAccountID(acc.ID).SetGroupID(g1.ID).SetPriority(5).SaveX(ctx)
 
 	groupsByAccount, groupIDsByAccount, accountGroupsByAccount, err := repo.loadAccountGroups(ctx, []int64{-1, 0, acc.ID, acc.ID})
 	require.NoError(t, err)
-	require.Equal(t, []int64{g1.ID, g2.ID}, groupIDsByAccount[acc.ID])
-	require.Len(t, groupsByAccount[acc.ID], 2)
+	require.Equal(t, []int64{g1.ID, g2.ID, g3.ID}, groupIDsByAccount[acc.ID])
+	require.Len(t, groupsByAccount[acc.ID], 3)
 	require.Equal(t, g1.Name, groupsByAccount[acc.ID][0].Name)
 	require.Equal(t, g2.Name, groupsByAccount[acc.ID][1].Name)
-	require.Len(t, accountGroupsByAccount[acc.ID], 2)
+	require.Equal(t, g3.Name, groupsByAccount[acc.ID][2].Name)
+	require.Len(t, accountGroupsByAccount[acc.ID], 3)
 	require.Equal(t, 5, accountGroupsByAccount[acc.ID][0].Priority)
 	require.Equal(t, 20, accountGroupsByAccount[acc.ID][1].Priority)
+	require.Equal(t, g2.ID, accountGroupsByAccount[acc.ID][1].GroupID)
+	require.Equal(t, g3.ID, accountGroupsByAccount[acc.ID][2].GroupID)
 	require.NotNil(t, accountGroupsByAccount[acc.ID][0].Group)
 	require.Equal(t, g1.ID, accountGroupsByAccount[acc.ID][0].Group.ID)
 }
@@ -240,6 +247,9 @@ func parameterLimitError(paramCount int) error {
 func columnsForParameterLimitQuery(query string) []string {
 	if query == "" {
 		return nil
+	}
+	if strings.Contains(query, `"accounts"`) {
+		return []string{"id", "name"}
 	}
 	if strings.Contains(query, `"proxies"`) {
 		return []string{"id", "name", "protocol", "host", "port", "username", "password", "status", "created_at", "updated_at"}

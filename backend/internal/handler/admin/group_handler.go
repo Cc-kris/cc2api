@@ -494,7 +494,7 @@ func (h *GroupHandler) GetAll(c *gin.Context) {
 	} else if c.Query("subscription_type") == service.SubscriptionTypeSubscription {
 		groups, err = h.adminService.ListGroupCandidates(c.Request.Context(), platform, true)
 	} else if includeInactive {
-		groups, err = h.adminService.GetAllGroupsIncludingInactive(c.Request.Context())
+		groups, err = h.adminService.GetAllGroupsIncludingInactive(c.Request.Context(), platform)
 	} else if platform != "" {
 		groups, err = h.adminService.GetAllGroupsByPlatform(c.Request.Context(), platform)
 	} else {

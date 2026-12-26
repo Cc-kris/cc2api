@@ -43,8 +43,11 @@ func newUpdateFieldsAPIKeyService(key *APIKey) (*APIKeyService, *updateFieldsAPI
 func TestAPIKeyUpdate_OnlyDeclaresRequestedColumns(t *testing.T) {
 	name := "renamed"
 	quota := 500.0
-	rateLimit := 42.0
+	rateLimit5h := 42.0
+	rateLimit1d := 100.0
+	rateLimit7d := 300.0
 	whitelist := []string{"10.0.0.1"}
+	blacklist := []string{"192.0.2.1"}
 
 	tests := []struct {
 		name string
@@ -57,19 +60,34 @@ func TestAPIKeyUpdate_OnlyDeclaresRequestedColumns(t *testing.T) {
 			want: APIKeyUpdateFields{Name: true},
 		},
 		{
-			name: "quota only",
+			name: "quota only uses atomic reactivation guard",
 			req:  UpdateAPIKeyRequest{Quota: &quota},
-			want: APIKeyUpdateFields{Quota: true},
+			want: APIKeyUpdateFields{Quota: true, AutoReactivateOnQuota: true},
 		},
 		{
-			name: "rate limit threshold only",
-			req:  UpdateAPIKeyRequest{RateLimit5h: &rateLimit},
-			want: APIKeyUpdateFields{RateLimits: true},
+			name: "rate limit 5h only",
+			req:  UpdateAPIKeyRequest{RateLimit5h: &rateLimit5h},
+			want: APIKeyUpdateFields{RateLimit5h: true},
+		},
+		{
+			name: "rate limit 1d only",
+			req:  UpdateAPIKeyRequest{RateLimit1d: &rateLimit1d},
+			want: APIKeyUpdateFields{RateLimit1d: true},
+		},
+		{
+			name: "rate limit 7d only",
+			req:  UpdateAPIKeyRequest{RateLimit7d: &rateLimit7d},
+			want: APIKeyUpdateFields{RateLimit7d: true},
 		},
 		{
 			name: "ip whitelist only",
 			req:  UpdateAPIKeyRequest{IPWhitelist: &whitelist},
-			want: APIKeyUpdateFields{IPRules: true},
+			want: APIKeyUpdateFields{IPWhitelist: true},
+		},
+		{
+			name: "ip blacklist only",
+			req:  UpdateAPIKeyRequest{IPBlacklist: &blacklist},
+			want: APIKeyUpdateFields{IPBlacklist: true},
 		},
 	}
 
@@ -105,12 +123,12 @@ func TestAPIKeyUpdate_DeclaresUsageColumnsOnExplicitReset(t *testing.T) {
 		ResetRateLimitUsage: &reset,
 	})
 	require.NoError(t, err)
-	require.Equal(t, []APIKeyUpdateFields{{QuotaUsed: true, RateLimitUsage: true}}, repo.updateFields)
+	require.Equal(t, []APIKeyUpdateFields{{QuotaUsed: true, RateLimitUsage: true, AutoReactivateOnQuota: true}}, repo.updateFields)
 }
 
-// 配额扩容或置为无限制会顺带把 quota_exhausted 复活为 active，此时必须声明 status。
-func TestAPIKeyUpdate_DeclaresStatusWhenReactivated(t *testing.T) {
-	for _, quota := range []float64{500.0, 0.0} {
+// 配额扩容或置为无限制时走原子 AutoReactivateOnQuota，而非无条件覆写 Status。
+func TestAPIKeyUpdate_DeclaresAtomicReactivationWithoutBlindStatusOverwrite(t *testing.T) {
+	for _, quota := range []float64{500.0, 0.0, -1.0} {
 		q := quota
 		svc, repo := newUpdateFieldsAPIKeyService(&APIKey{
 			ID: 1, UserID: 7, Key: "sk-test", Status: StatusAPIKeyQuotaExhausted, Quota: 100, QuotaUsed: 100,
@@ -118,7 +136,7 @@ func TestAPIKeyUpdate_DeclaresStatusWhenReactivated(t *testing.T) {
 
 		_, err := svc.Update(context.Background(), 1, 7, UpdateAPIKeyRequest{Quota: &q})
 		require.NoError(t, err)
-		require.Equal(t, []APIKeyUpdateFields{{Quota: true, Status: true}}, repo.updateFields)
+		require.Equal(t, []APIKeyUpdateFields{{Quota: true, AutoReactivateOnQuota: true}}, repo.updateFields)
 	}
 }
 

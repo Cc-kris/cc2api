@@ -60,10 +60,13 @@ func TestValidateUpdateAPIKeyRequestNumericLimits(t *testing.T) {
 	require.NoError(t, validateUpdateAPIKeyRequest(UpdateAPIKeyRequest{
 		Quota: &zero, RateLimit5h: &zero, RateLimit1d: &zero, RateLimit7d: &large,
 	}))
+	// AC177: negative finite quota is allowed on update and normalized to 0 (unlimited).
+	require.NoError(t, validateUpdateAPIKeyRequest(UpdateAPIKeyRequest{Quota: &negative}))
 
 	for _, req := range []UpdateAPIKeyRequest{
-		{Quota: &negative},
 		{Quota: &nan},
+		{Quota: &posInf},
+		{Quota: &negInf},
 		{RateLimit5h: &nan},
 		{RateLimit1d: &posInf},
 		{RateLimit7d: &negInf},
