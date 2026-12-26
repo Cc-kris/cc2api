@@ -43,6 +43,7 @@ vi.mock('qrcode', () => ({
 }))
 
 import PaymentStatusPanel from '../PaymentStatusPanel.vue'
+import { formatPaymentAmount } from '@/components/payment/currency'
 
 const orderFactory = (status: string) => ({
   id: 42,
@@ -161,5 +162,106 @@ describe('PaymentStatusPanel', () => {
     expect(verifyOrder).toHaveBeenCalledWith('sub2_20260420abcd1234')
     expect(wrapper.text()).toContain('payment.result.success')
     expect(wrapper.emitted('success')).toHaveLength(1)
+  })
+
+  it('prevents overlapping polls via inFlight guard (V10-T58-FE)', async () => {
+    let resolveFirst!: (val: unknown) => void
+    const firstPromise = new Promise((resolve) => { resolveFirst = resolve })
+    pollOrderStatus
+      .mockReturnValueOnce(firstPromise)
+      .mockResolvedValueOnce(orderFactory('PENDING'))
+
+    mount(PaymentStatusPanel, {
+      props: {
+        orderId: 42,
+        qrCode: 'https://pay.example.com/qr/42',
+        expiresAt: '2099-01-01T12:30:00Z',
+        paymentType: 'alipay',
+        orderType: 'balance',
+      },
+      global: {
+        stubs: {
+          Icon: true,
+        },
+      },
+    })
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(pollOrderStatus).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(pollOrderStatus).toHaveBeenCalledTimes(1)
+
+    resolveFirst(orderFactory('PENDING'))
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(pollOrderStatus).toHaveBeenCalledTimes(2)
+  })
+
+  it('recalculates countdown from absolute expires_at on visibilitychange', async () => {
+    vi.setSystemTime(new Date('2026-12-26T10:00:00.000Z'))
+    const originalDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+
+    const wrapper = mount(PaymentStatusPanel, {
+      props: {
+        orderId: 42,
+        qrCode: 'https://pay.example.com/qr/42',
+        expiresAt: '2026-12-26T10:01:00.000Z',
+        paymentType: 'alipay',
+        orderType: 'balance',
+      },
+      global: {
+        stubs: {
+          Icon: true,
+        },
+      },
+    })
+
+    expect(wrapper.text()).toContain('01:00')
+    vi.setSystemTime(new Date('2026-12-26T10:00:35.000Z'))
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('00:25')
+
+    if (originalDescriptor) {
+      Object.defineProperty(document, 'visibilityState', originalDescriptor)
+    }
+  })
+
+  it('renders bonus_amount and currency-aware pay_amount on success', async () => {
+    pollOrderStatus.mockResolvedValue({
+      ...orderFactory('COMPLETED'),
+      currency: 'HKD',
+      amount: 165,
+      pay_amount: 150,
+      bonus_amount: 15,
+    })
+
+    const wrapper = mount(PaymentStatusPanel, {
+      props: {
+        orderId: 42,
+        qrCode: 'https://pay.example.com/qr/42',
+        expiresAt: '2099-01-01T12:30:00Z',
+        paymentType: 'alipay',
+        orderType: 'balance',
+        currency: 'HKD',
+      },
+      global: {
+        stubs: {
+          Icon: true,
+        },
+      },
+    })
+
+    await vi.advanceTimersByTimeAsync(3000)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('$165.00')
+    expect(wrapper.text()).toContain('$15.00')
+    expect(wrapper.text()).toContain(formatPaymentAmount(150, 'HKD'))
   })
 })

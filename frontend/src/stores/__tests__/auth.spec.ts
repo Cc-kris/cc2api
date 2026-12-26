@@ -156,6 +156,25 @@ describe('useAuthStore', () => {
       expect(localStorage.getItem('refresh_token')).toBeNull()
       expect(localStorage.getItem('token_expires_at')).toBeNull()
     })
+
+    it('backend logout 失败时仍在 finally 中清除本地会话状态 (V10-T58-FE)', async () => {
+      mockLogin.mockResolvedValue(fakeAuthResponse)
+      mockLogout.mockRejectedValue(new Error('network failure'))
+      const store = useAuthStore()
+
+      await store.login({ email: 'test@example.com', password: '123456' })
+      expect(store.isAuthenticated).toBe(true)
+
+      await expect(store.logout()).rejects.toThrow('network failure')
+
+      expect(store.token).toBeNull()
+      expect(store.user).toBeNull()
+      expect(store.isAuthenticated).toBe(false)
+      expect(localStorage.getItem('auth_token')).toBeNull()
+      expect(localStorage.getItem('auth_user')).toBeNull()
+      expect(localStorage.getItem('refresh_token')).toBeNull()
+      expect(localStorage.getItem('token_expires_at')).toBeNull()
+    })
   })
 
   // --- checkAuth ---

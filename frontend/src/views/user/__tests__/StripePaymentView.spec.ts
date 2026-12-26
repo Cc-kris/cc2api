@@ -198,4 +198,20 @@ describe('StripePaymentView', () => {
     expect(loadStripe).toHaveBeenCalledWith('pk_test')
     expect(wrapper.text()).toContain(formatPaymentAmount(103, 'HKD', 'zh-CN'))
   })
+
+  it('unmounts cleanly without mounting Stripe when loadStripe resolves late (V10-T46)', async () => {
+    let resolveStripe!: (val: unknown) => void
+    loadStripe.mockReturnValue(new Promise((resolve) => { resolveStripe = resolve }))
+
+    const wrapper = mountView()
+    await flushPromises()
+    await flushPromises()
+
+    wrapper.unmount()
+    resolveStripe(stripeInstance)
+    await flushPromises()
+
+    expect(stripeInstance.elements).not.toHaveBeenCalled()
+    expect(stripeInstance.confirmAlipayPayment).not.toHaveBeenCalled()
+  })
 })

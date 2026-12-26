@@ -42,7 +42,7 @@
         <LocaleSwitcher />
 
         <!-- Subscription Progress (for users with active subscriptions) -->
-        <SubscriptionProgressMini v-if="user" />
+        <SubscriptionProgressMini v-if="user && appStore.subscriptionEnabled" />
 
         <!-- Balance Display -->
         <div
@@ -277,6 +277,11 @@ const pageTitle = computed(() => {
     const menuItem = publicItems.find((item) => item.id === id)
       ?? (authStore.isAdmin ? adminSettingsStore.customMenuItems.find((item) => item.id === id) : undefined)
     if (menuItem?.label) return menuItem.label
+  }
+  if (route.path === '/purchase') {
+    if (appStore.billingMode === 'recharge_only') return t('nav.rechargeOnly')
+    if (appStore.billingMode === 'subscription_only') return t('nav.subscriptionOnly')
+    return t('nav.buySubscription')
   }
   const titleKey = route.meta.titleKey as string
   if (titleKey) {

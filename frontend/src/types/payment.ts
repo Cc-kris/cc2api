@@ -23,6 +23,13 @@ export type PaymentType = 'alipay' | 'wxpay' | 'alipay_direct' | 'wxpay_direct' 
 
 export type OrderType = 'balance' | 'subscription'
 
+export type RechargeBonusMode = 'bonus' | 'discount'
+
+export interface RechargeBonusTier {
+  min_amount: number
+  bonus_percent: number
+}
+
 // ==================== Configuration ====================
 
 export interface PaymentConfig {
@@ -41,14 +48,16 @@ export interface PaymentConfig {
 }
 
 export interface MethodLimit {
+  payment_type?: string
+  display_name?: string
   currency?: string
   daily_limit: number
-  daily_used: number
-  daily_remaining: number
+  daily_used?: number
+  daily_remaining?: number
   single_min: number
   single_max: number
   fee_rate: number
-  available: boolean
+  available?: boolean
 }
 
 /** Response from /payment/limits API */
@@ -65,13 +74,21 @@ export interface CheckoutInfoResponse {
   global_max: number
   plans: SubscriptionPlan[]
   balance_disabled: boolean
+  subscription_enabled?: boolean
   balance_recharge_multiplier: number
+  subscription_cny_conversion_enabled?: boolean
+  subscription_cny_fx_rate_to_usd?: string | number | null
   recharge_fee_rate: number
+  recharge_bonus_tiers?: RechargeBonusTier[]
+  recharge_bonus_mode?: RechargeBonusMode
+  recharge_bonus_notice?: string
   help_text: string
   help_image_url: string
   stripe_publishable_key: string
   /** When true, Alipay payments on mobile always show the QR code instead of redirecting */
   alipay_force_qrcode?: boolean
+  /** When true, mobile official Alipay orders use precreate + app deep link with QR fallback */
+  alipay_mobile_precreate_deep_link?: boolean
 }
 
 // ==================== Orders ====================
@@ -81,6 +98,8 @@ export interface PaymentOrder {
   user_id: number
   amount: number
   pay_amount: number
+  bonus_amount?: number
+  fx_rate_to_usd?: string | number | null
   currency?: string
   fee_rate: number
   payment_type: string

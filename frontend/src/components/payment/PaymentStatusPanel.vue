@@ -22,11 +22,19 @@
               </div>
               <div class="flex justify-between">
                 <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.amount') }}</span>
-                <span class="font-medium text-gray-900 dark:text-white">{{ paidOrder.order_type === 'balance' ? '$' + paidOrder.amount.toFixed(2) : formatGatewayAmount(paidOrder.amount) }}</span>
+                <span class="font-medium text-gray-900 dark:text-white">{{ formatCreditedOrderAmount(paidOrder) }}</span>
+              </div>
+              <div v-if="paidOrder.order_type === 'balance' && (paidOrder.bonus_amount ?? 0) > 0" class="flex justify-between">
+                <span class="text-gray-500 dark:text-gray-400">{{ t('payment.bonus.bonusLabel') }}</span>
+                <span class="font-medium text-amber-600 dark:text-amber-400">${{ Number(paidOrder.bonus_amount).toFixed(2) }}</span>
               </div>
               <div class="flex justify-between">
                 <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.payAmount') }}</span>
-                <span class="font-medium text-gray-900 dark:text-white">{{ formatGatewayAmount(paidOrder.pay_amount) }}</span>
+                <span class="font-medium text-gray-900 dark:text-white">{{ formatGatewayAmount(paidOrder.pay_amount, paidOrder.currency) }}</span>
+              </div>
+              <div v-if="paidOrder.fx_rate_to_usd" class="flex justify-between">
+                <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.fxRateLabel') }}</span>
+                <span class="font-medium text-gray-900 dark:text-white">{{ t('payment.orders.fxRate', { currency: normalizePaymentCurrency(paidOrder.currency || paymentCurrency), rate: paidOrder.fx_rate_to_usd }) }}</span>
               </div>
             </div>
           </div>
@@ -128,6 +136,7 @@ import { usePaymentStore } from '@/stores/payment'
 import { useAppStore } from '@/stores'
 import { paymentAPI } from '@/api/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
+import { openAlipayDeepLinkWithFallback } from '@/utils/alipayDeepLink'
 import { getPaymentPopupFeatures } from '@/components/payment/providerConfig'
 import { formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
 import type { PaymentOrder } from '@/types/payment'
@@ -144,6 +153,7 @@ const props = defineProps<{
   payUrl?: string
   orderType?: string
   currency?: string
+  alipayDeepLink?: boolean
 }>()
 
 type PaymentOutcome = 'success' | 'cancelled' | 'expired'
@@ -175,14 +185,18 @@ const outcome = ref<PaymentOutcome | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let countdownTimer: ReturnType<typeof setInterval> | null = null
+let cancelDeepLink: (() => void) | null = null
+let pollInFlight = false
+let disposed = false
+let expiresAtMs: number | null = null
 let verifyAttempts = 0
 let lastVerifyAt = 0
 
 const VERIFY_RETRY_INTERVAL_MS = 15000
 const VERIFY_RETRY_MAX_ATTEMPTS = 6
 
-const isAlipay = computed(() => props.paymentType.includes('alipay'))
-const isWxpay = computed(() => props.paymentType.includes('wxpay'))
+const isAlipay = computed(() => props.paymentType === 'alipay' || props.paymentType === 'alipay_direct')
+const isWxpay = computed(() => props.paymentType === 'wxpay' || props.paymentType === 'wxpay_direct')
 
 const qrBorderClass = computed(() => {
   if (isAlipay.value) return 'border-[#00AEEF] bg-blue-50 dark:border-[#00AEEF]/70 dark:bg-blue-950/20'
@@ -214,8 +228,15 @@ const countdownDisplay = computed(() => {
   return m.toString().padStart(2, '0') + ':' + s.toString().padStart(2, '0')
 })
 
-function formatGatewayAmount(value: number): string {
-  return formatPaymentAmount(value, paymentCurrency.value, localeCode.value)
+function formatGatewayAmount(value: number, orderCurrency?: string): string {
+  return formatPaymentAmount(value, orderCurrency || paymentCurrency.value, localeCode.value)
+}
+
+function formatCreditedOrderAmount(order: PaymentOrder): string {
+  if (order.order_type === 'balance' || order.fx_rate_to_usd) {
+    return `$${Number(order.amount || 0).toFixed(2)}`
+  }
+  return formatGatewayAmount(order.amount, order.currency)
 }
 
 function isSuccessStatus(status: string | null | undefined): boolean {
@@ -268,31 +289,54 @@ async function tryRecoverPendingOrder(order: PaymentOrder): Promise<PaymentOrder
 }
 
 async function pollStatus() {
-  if (!props.orderId || outcome.value) return
-  let order = await paymentStore.pollOrderStatus(props.orderId)
-  if (!order) return
-  order = await tryRecoverPendingOrder(order)
-  if (isSuccessStatus(order.status)) {
-    cleanup()
-    paidOrder.value = order
-    setOutcome('success')
-    emit('success')
-  } else if (order.status === 'CANCELLED') {
-    cleanup()
-    setOutcome('cancelled')
-  } else if (order.status === 'EXPIRED' || order.status === 'FAILED') {
-    cleanup()
-    setOutcome('expired')
+  if (disposed || !props.orderId || outcome.value || pollInFlight) return
+  pollInFlight = true
+  try {
+    let order = await paymentStore.pollOrderStatus(props.orderId)
+    if (disposed || outcome.value || !order) return
+    order = await tryRecoverPendingOrder(order)
+    if (disposed || outcome.value) return
+    if (isSuccessStatus(order.status)) {
+      cleanup()
+      paidOrder.value = order
+      setOutcome('success')
+      emit('success')
+    } else if (order.status === 'CANCELLED') {
+      cleanup()
+      setOutcome('cancelled')
+    } else if (order.status === 'EXPIRED' || order.status === 'FAILED') {
+      cleanup()
+      setOutcome('expired')
+    }
+  } finally {
+    pollInFlight = false
   }
 }
 
-function startCountdown(seconds: number) {
-  remainingSeconds.value = Math.max(0, seconds)
-  if (remainingSeconds.value <= 0) { setOutcome('expired'); return }
-  countdownTimer = setInterval(() => {
-    remainingSeconds.value--
-    if (remainingSeconds.value <= 0) { setOutcome('expired'); cleanup() }
-  }, 1000)
+function syncCountdownFromExpiry() {
+  if (expiresAtMs === null) return
+  const secs = Math.max(0, Math.floor((expiresAtMs - Date.now()) / 1000))
+  remainingSeconds.value = secs
+  if (secs <= 0 && !outcome.value) {
+    setOutcome('expired')
+    cleanup()
+  }
+}
+
+function handleVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    syncCountdownFromExpiry()
+  }
+}
+
+function startCountdown(targetMs: number) {
+  expiresAtMs = targetMs
+  syncCountdownFromExpiry()
+  if (outcome.value) return
+  countdownTimer = setInterval(syncCountdownFromExpiry, 1000)
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
 }
 
 async function handleCancel() {
@@ -300,10 +344,13 @@ async function handleCancel() {
   cancelling.value = true
   try {
     await paymentAPI.cancelOrder(props.orderId)
+    if (disposed) return
     cleanup()
     setOutcome('cancelled')
   } catch (err: unknown) {
-    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+    if (!disposed) {
+      appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+    }
   } finally {
     cancelling.value = false
   }
@@ -314,20 +361,32 @@ function handleDone() { cleanup(); emit('done') }
 function cleanup() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
   if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null }
+  if (cancelDeepLink) { cancelDeepLink(); cancelDeepLink = null }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
 }
 
 // Initialize on mount
 qrUrl.value = props.qrCode
 verifyAttempts = 0
 lastVerifyAt = 0
-let seconds = 30 * 60
-if (props.expiresAt) {
-  seconds = Math.floor((new Date(props.expiresAt).getTime() - Date.now()) / 1000)
-}
-startCountdown(seconds)
+const parsedExpiry = props.expiresAt ? new Date(props.expiresAt).getTime() : NaN
+const targetExpiryMs = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 30 * 60 * 1000
+startCountdown(targetExpiryMs)
 pollTimer = setInterval(pollStatus, 3000)
 renderQR()
+if (props.alipayDeepLink && isAlipay.value && qrUrl.value) {
+  cancelDeepLink = openAlipayDeepLinkWithFallback(qrUrl.value, () => {
+    if (!disposed && !outcome.value) {
+      renderQR()
+    }
+  })
+}
 
 watch(() => qrUrl.value, () => renderQR())
-onUnmounted(() => cleanup())
+onUnmounted(() => {
+  disposed = true
+  cleanup()
+})
 </script>
