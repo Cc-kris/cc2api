@@ -31,12 +31,28 @@ const (
 )
 
 type ctxKeySkipRedeemAffiliate struct{}
+type ctxKeyBypassRedeemRateLimit struct{}
 
 // ContextSkipRedeemAffiliate returns a context that suppresses the redeem-level
 // affiliate rebate. Used by payment fulfillment which handles rebate separately
 // via applyAffiliateRebateForOrder (with audit-log deduplication).
 func ContextSkipRedeemAffiliate(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ctxKeySkipRedeemAffiliate{}, true)
+}
+
+// ContextBypassRedeemRateLimit returns a context that bypasses the public
+// redeem rate-limit check and error counter. Used by trusted internal
+// fulfillment paths (payment fulfillment and admin create-and-redeem).
+func ContextBypassRedeemRateLimit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxKeyBypassRedeemRateLimit{}, true)
+}
+
+func shouldBypassRedeemRateLimit(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	bypass, _ := ctx.Value(ctxKeyBypassRedeemRateLimit{}).(bool)
+	return bypass
 }
 
 // RedeemCache defines cache operations for redeem service
@@ -324,7 +340,7 @@ func (s *RedeemService) BatchUpdate(ctx context.Context, input *RedeemCodeBatchU
 
 // checkRedeemRateLimit 检查用户兑换错误次数是否超限
 func (s *RedeemService) checkRedeemRateLimit(ctx context.Context, userID int64) error {
-	if s.cache == nil {
+	if shouldBypassRedeemRateLimit(ctx) || s.cache == nil {
 		return nil
 	}
 
@@ -343,7 +359,7 @@ func (s *RedeemService) checkRedeemRateLimit(ctx context.Context, userID int64) 
 
 // incrementRedeemErrorCount 增加用户兑换错误计数
 func (s *RedeemService) incrementRedeemErrorCount(ctx context.Context, userID int64) {
-	if s.cache == nil {
+	if shouldBypassRedeemRateLimit(ctx) || s.cache == nil {
 		return
 	}
 
@@ -372,6 +388,22 @@ func (s *RedeemService) releaseRedeemLock(ctx context.Context, code string) {
 	}
 
 	_ = s.cache.ReleaseRedeemLock(ctx, code)
+}
+
+// redeemForPaymentFulfillment is restricted to trusted payment fulfillment.
+// Payment retries must not be blocked by, or contribute to, a user's public
+// redeem failure counter. All code validation and transactional updates remain
+// identical to the public redemption path.
+func (s *RedeemService) redeemForPaymentFulfillment(ctx context.Context, userID int64, code string) (*RedeemCode, error) {
+	return s.Redeem(ContextBypassRedeemRateLimit(ContextSkipRedeemAffiliate(ctx)), userID, code)
+}
+
+// RedeemForAdminFulfillment is restricted to trusted admin fulfillment.
+// Admin retries must not be blocked by, or contribute to, a user's public
+// redeem failure counter. Unlike payment fulfillment, the normal redeem-level
+// affiliate rebate remains enabled.
+func (s *RedeemService) RedeemForAdminFulfillment(ctx context.Context, userID int64, code string) (*RedeemCode, error) {
+	return s.Redeem(ContextBypassRedeemRateLimit(ctx), userID, code)
 }
 
 // Redeem 使用兑换码

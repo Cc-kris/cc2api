@@ -186,6 +186,7 @@ type SystemSettings struct {
 	AffiliateRebateFreezeHours   int
 	AffiliateRebateDurationDays  int
 	AffiliateRebatePerInviteeCap float64
+	AdminRechargeRebateEnabled   bool
 	DefaultUserRPMLimit          int
 	DefaultSubscriptions         []DefaultSubscriptionSetting
 
@@ -215,6 +216,7 @@ type SystemSettings struct {
 
 	// Available Channels feature (user-facing aggregate view)
 	AvailableChannelsEnabled               bool  `json:"available_channels_enabled"`
+	SubscriptionEnabled                    bool  `json:"subscription_enabled"`
 	ModelSquareEnabled                     bool  `json:"model_square_enabled"`
 	OpenAIRemoteCompactionV2Enabled        bool  `json:"openai_remote_compaction_v2_enabled"`
 	GroupUsageRollupEnabled                bool  `json:"group_usage_rollup_enabled"`
@@ -352,6 +354,7 @@ type PublicSettings struct {
 	WeChatOAuthMobileEnabled bool
 	BackendModeEnabled       bool
 	PaymentEnabled           bool
+	PaymentBalanceDisabled   bool
 	OIDCOAuthEnabled         bool
 	OIDCOAuthProviderName    string
 	GitHubOAuthEnabled       bool
@@ -371,6 +374,7 @@ type PublicSettings struct {
 
 	// Available Channels feature (user-facing aggregate view)
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
+	SubscriptionEnabled      bool `json:"subscription_enabled"`
 	ModelSquareEnabled       bool `json:"model_square_enabled"`
 
 	// Affiliate (邀请返利) feature toggle

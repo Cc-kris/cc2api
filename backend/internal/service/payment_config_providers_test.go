@@ -719,3 +719,36 @@ func validWxpayProviderConfigWithJSAPIAppID(t *testing.T) map[string]string {
 	cfg["mpAppId"] = "wx-mp-app-test"
 	return cfg
 }
+
+func TestValidateEasyPayCustomMethods_AllowsDotRejectsSlashAndBuiltinPrefixes(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, validateEasyPayCustomMethods(
+		map[string]string{"customMethods": `[{"type":"usdt_trc20","upstreamType":"usdt.trc20","displayName":"USDT"}]`},
+		"alipay,wxpay,usdt_trc20",
+	))
+	require.ErrorContains(t, validateEasyPayCustomMethods(
+		map[string]string{"customMethods": `[{"type":"usdt_trc20","upstreamType":"usdt/trc20"}]`},
+		"alipay,usdt_trc20",
+	), "upstreamType")
+	require.ErrorContains(t, validateEasyPayCustomMethods(
+		map[string]string{"customMethods": `[{"type":"alipay_hk","upstreamType":"hkpay"}]`},
+		"alipay,alipay_hk",
+	), "cannot start with alipay or wxpay")
+	require.ErrorContains(t, validateEasyPayCustomMethods(
+		map[string]string{"customMethods": `[{"type":"wxpay_hk","upstreamType":"hkpay"}]`},
+		"wxpay,wxpay_hk",
+	), "cannot start with alipay or wxpay")
+}
+
+func TestNormalizeProviderCallbackURLs_TrimsTrailingSlashes(t *testing.T) {
+	t.Parallel()
+	cfg := map[string]string{
+		"notifyUrl": "https://example.com/api/v1/payment/webhook/alipay///",
+		"returnUrl": "https://example.com/payment/result/",
+		"apiBase":   "https://pay.example.com//",
+	}
+	normalizeProviderCallbackURLs(cfg)
+	require.Equal(t, "https://example.com/api/v1/payment/webhook/alipay", cfg["notifyUrl"])
+	require.Equal(t, "https://example.com/payment/result", cfg["returnUrl"])
+	require.Equal(t, "https://pay.example.com", cfg["apiBase"])
+}

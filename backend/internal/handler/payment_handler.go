@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 )
 
 // PaymentHandler handles user-facing payment requests.
@@ -118,33 +119,63 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 		})
 	}
 
+	var subCNYFXRateToUSD *decimal.Decimal
+	if cfg.SubscriptionCNYConversionEnabled && h.paymentService != nil {
+		if fx, fxErr := h.paymentService.GetActiveSubscriptionCNYFXRate(ctx); fxErr == nil && fx != nil {
+			if parsed, parseErr := decimal.NewFromString(strings.TrimSpace(fx.RateToUSD)); parseErr == nil && parsed.IsPositive() {
+				subCNYFXRateToUSD = &parsed
+			}
+		}
+	}
+
+	alipayMobilePrecreateDeepLink := false
+	if cfg.AlipayMobilePrecreateDeepLink {
+		if usesOfficial, officialErr := h.configService.UsesOfficialAlipayVisibleMethod(ctx); officialErr == nil && usesOfficial {
+			alipayMobilePrecreateDeepLink = true
+		}
+	}
+
 	response.Success(c, checkoutInfoResponse{
-		Methods:                   limitsResp.Methods,
-		GlobalMin:                 limitsResp.GlobalMin,
-		GlobalMax:                 limitsResp.GlobalMax,
-		Plans:                     planList,
-		BalanceDisabled:           cfg.BalanceDisabled,
-		BalanceRechargeMultiplier: cfg.BalanceRechargeMultiplier,
-		RechargeFeeRate:           cfg.RechargeFeeRate,
-		HelpText:                  cfg.HelpText,
-		HelpImageURL:              cfg.HelpImageURL,
-		StripePublishableKey:      cfg.StripePublishableKey,
-		AlipayForceQRCode:         cfg.AlipayForceQRCode,
+		Methods:                          limitsResp.Methods,
+		GlobalMin:                        limitsResp.GlobalMin,
+		GlobalMax:                        limitsResp.GlobalMax,
+		Plans:                            planList,
+		BalanceDisabled:                  cfg.BalanceDisabled,
+		SubscriptionEnabled:              cfg.SubscriptionEnabled,
+		BalanceRechargeMultiplier:        cfg.BalanceRechargeMultiplier,
+		SubscriptionCNYConversionEnabled: cfg.SubscriptionCNYConversionEnabled,
+		SubscriptionCNYFXRateToUSD:       subCNYFXRateToUSD,
+		RechargeFeeRate:                  cfg.RechargeFeeRate,
+		RechargeBonusTiers:               cfg.RechargeBonusTiers,
+		RechargeBonusMode:                cfg.RechargeBonusMode,
+		RechargeBonusNotice:              cfg.RechargeBonusNotice,
+		HelpText:                         cfg.HelpText,
+		HelpImageURL:                     cfg.HelpImageURL,
+		StripePublishableKey:             cfg.StripePublishableKey,
+		AlipayForceQRCode:                cfg.AlipayForceQRCode,
+		AlipayMobilePrecreateDeepLink:    alipayMobilePrecreateDeepLink,
 	})
 }
 
 type checkoutInfoResponse struct {
-	Methods                   map[string]service.MethodLimits `json:"methods"`
-	GlobalMin                 float64                         `json:"global_min"`
-	GlobalMax                 float64                         `json:"global_max"`
-	Plans                     []checkoutPlan                  `json:"plans"`
-	BalanceDisabled           bool                            `json:"balance_disabled"`
-	BalanceRechargeMultiplier float64                         `json:"balance_recharge_multiplier"`
-	RechargeFeeRate           float64                         `json:"recharge_fee_rate"`
-	HelpText                  string                          `json:"help_text"`
-	HelpImageURL              string                          `json:"help_image_url"`
-	StripePublishableKey      string                          `json:"stripe_publishable_key"`
-	AlipayForceQRCode         bool                            `json:"alipay_force_qrcode"`
+	Methods                          map[string]service.MethodLimits `json:"methods"`
+	GlobalMin                        float64                         `json:"global_min"`
+	GlobalMax                        float64                         `json:"global_max"`
+	Plans                            []checkoutPlan                  `json:"plans"`
+	BalanceDisabled                  bool                            `json:"balance_disabled"`
+	SubscriptionEnabled              bool                            `json:"subscription_enabled"`
+	BalanceRechargeMultiplier        float64                         `json:"balance_recharge_multiplier"`
+	SubscriptionCNYConversionEnabled bool                            `json:"subscription_cny_conversion_enabled"`
+	SubscriptionCNYFXRateToUSD       *decimal.Decimal                `json:"subscription_cny_fx_rate_to_usd,omitempty"`
+	RechargeFeeRate                  float64                         `json:"recharge_fee_rate"`
+	RechargeBonusTiers               []service.RechargeBonusTier     `json:"recharge_bonus_tiers"`
+	RechargeBonusMode                string                          `json:"recharge_bonus_mode"`
+	RechargeBonusNotice              string                          `json:"recharge_bonus_notice"`
+	HelpText                         string                          `json:"help_text"`
+	HelpImageURL                     string                          `json:"help_image_url"`
+	StripePublishableKey             string                          `json:"stripe_publishable_key"`
+	AlipayForceQRCode                bool                            `json:"alipay_force_qrcode"`
+	AlipayMobilePrecreateDeepLink    bool                            `json:"alipay_mobile_precreate_deep_link"`
 }
 
 type checkoutPlan struct {
@@ -450,25 +481,27 @@ func (h *PaymentHandler) VerifyOrder(c *gin.Context) {
 // PublicOrderResult is the limited order info returned by the public verify endpoint.
 // No user details are exposed — only payment status information.
 type PublicOrderResult struct {
-	ID                  int64      `json:"id"`
-	OutTradeNo          string     `json:"out_trade_no"`
-	Amount              float64    `json:"amount"`
-	PayAmount           float64    `json:"pay_amount"`
-	FeeRate             float64    `json:"fee_rate"`
-	Currency            string     `json:"currency"`
-	PaymentType         string     `json:"payment_type"`
-	OrderType           string     `json:"order_type"`
-	Status              string     `json:"status"`
-	CreatedAt           time.Time  `json:"created_at"`
-	ExpiresAt           time.Time  `json:"expires_at"`
-	PaidAt              *time.Time `json:"paid_at,omitempty"`
-	CompletedAt         *time.Time `json:"completed_at,omitempty"`
-	RefundAmount        float64    `json:"refund_amount"`
-	RefundReason        *string    `json:"refund_reason,omitempty"`
-	RefundRequestedAt   *time.Time `json:"refund_requested_at,omitempty"`
-	RefundRequestedBy   *string    `json:"refund_requested_by,omitempty"`
-	RefundRequestReason *string    `json:"refund_request_reason,omitempty"`
-	PlanID              *int64     `json:"plan_id,omitempty"`
+	ID                  int64            `json:"id"`
+	OutTradeNo          string           `json:"out_trade_no"`
+	Amount              float64          `json:"amount"`
+	PayAmount           float64          `json:"pay_amount"`
+	FeeRate             float64          `json:"fee_rate"`
+	BonusAmount         float64          `json:"bonus_amount"`
+	FxRateToUSD         *decimal.Decimal `json:"fx_rate_to_usd,omitempty"`
+	Currency            string           `json:"currency"`
+	PaymentType         string           `json:"payment_type"`
+	OrderType           string           `json:"order_type"`
+	Status              string           `json:"status"`
+	CreatedAt           time.Time        `json:"created_at"`
+	ExpiresAt           time.Time        `json:"expires_at"`
+	PaidAt              *time.Time       `json:"paid_at,omitempty"`
+	CompletedAt         *time.Time       `json:"completed_at,omitempty"`
+	RefundAmount        float64          `json:"refund_amount"`
+	RefundReason        *string          `json:"refund_reason,omitempty"`
+	RefundRequestedAt   *time.Time       `json:"refund_requested_at,omitempty"`
+	RefundRequestedBy   *string          `json:"refund_requested_by,omitempty"`
+	RefundRequestReason *string          `json:"refund_request_reason,omitempty"`
+	PlanID              *int64           `json:"plan_id,omitempty"`
 }
 
 func buildPublicOrderResult(order *dbent.PaymentOrder) PublicOrderResult {
@@ -478,6 +511,8 @@ func buildPublicOrderResult(order *dbent.PaymentOrder) PublicOrderResult {
 		Amount:              order.Amount,
 		PayAmount:           order.PayAmount,
 		FeeRate:             order.FeeRate,
+		BonusAmount:         order.BonusAmount,
+		FxRateToUSD:         order.FxRateToUsd,
 		Currency:            service.PaymentOrderCurrency(order),
 		PaymentType:         order.PaymentType,
 		OrderType:           order.OrderType,
@@ -553,27 +588,29 @@ func isMobile(c *gin.Context) bool {
 }
 
 type PaymentOrderResult struct {
-	ID                  int64      `json:"id"`
-	UserID              int64      `json:"user_id"`
-	Amount              float64    `json:"amount"`
-	PayAmount           float64    `json:"pay_amount"`
-	FeeRate             float64    `json:"fee_rate"`
-	Currency            string     `json:"currency"`
-	PaymentType         string     `json:"payment_type"`
-	OutTradeNo          string     `json:"out_trade_no"`
-	Status              string     `json:"status"`
-	OrderType           string     `json:"order_type"`
-	CreatedAt           time.Time  `json:"created_at"`
-	ExpiresAt           time.Time  `json:"expires_at"`
-	PaidAt              *time.Time `json:"paid_at,omitempty"`
-	CompletedAt         *time.Time `json:"completed_at,omitempty"`
-	RefundAmount        float64    `json:"refund_amount"`
-	RefundReason        *string    `json:"refund_reason,omitempty"`
-	RefundRequestedAt   *time.Time `json:"refund_requested_at,omitempty"`
-	RefundRequestedBy   *string    `json:"refund_requested_by,omitempty"`
-	RefundRequestReason *string    `json:"refund_request_reason,omitempty"`
-	PlanID              *int64     `json:"plan_id,omitempty"`
-	ProviderInstanceID  *string    `json:"provider_instance_id,omitempty"`
+	ID                  int64            `json:"id"`
+	UserID              int64            `json:"user_id"`
+	Amount              float64          `json:"amount"`
+	PayAmount           float64          `json:"pay_amount"`
+	FeeRate             float64          `json:"fee_rate"`
+	BonusAmount         float64          `json:"bonus_amount"`
+	FxRateToUSD         *decimal.Decimal `json:"fx_rate_to_usd,omitempty"`
+	Currency            string           `json:"currency"`
+	PaymentType         string           `json:"payment_type"`
+	OutTradeNo          string           `json:"out_trade_no"`
+	Status              string           `json:"status"`
+	OrderType           string           `json:"order_type"`
+	CreatedAt           time.Time        `json:"created_at"`
+	ExpiresAt           time.Time        `json:"expires_at"`
+	PaidAt              *time.Time       `json:"paid_at,omitempty"`
+	CompletedAt         *time.Time       `json:"completed_at,omitempty"`
+	RefundAmount        float64          `json:"refund_amount"`
+	RefundReason        *string          `json:"refund_reason,omitempty"`
+	RefundRequestedAt   *time.Time       `json:"refund_requested_at,omitempty"`
+	RefundRequestedBy   *string          `json:"refund_requested_by,omitempty"`
+	RefundRequestReason *string          `json:"refund_request_reason,omitempty"`
+	PlanID              *int64           `json:"plan_id,omitempty"`
+	ProviderInstanceID  *string          `json:"provider_instance_id,omitempty"`
 }
 
 func sanitizePaymentOrdersForResponse(orders []*dbent.PaymentOrder) []PaymentOrderResult {
@@ -596,6 +633,8 @@ func sanitizePaymentOrderForResponse(order *dbent.PaymentOrder) *PaymentOrderRes
 		Amount:              order.Amount,
 		PayAmount:           order.PayAmount,
 		FeeRate:             order.FeeRate,
+		BonusAmount:         order.BonusAmount,
+		FxRateToUSD:         order.FxRateToUsd,
 		Currency:            service.PaymentOrderCurrency(order),
 		PaymentType:         order.PaymentType,
 		OutTradeNo:          order.OutTradeNo,

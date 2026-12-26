@@ -155,3 +155,48 @@ func TestSettingService_GetPublicSettings_FallsBackToConfigForWeChatOAuthCapabil
 	require.False(t, settings.WeChatOAuthMPEnabled)
 	require.False(t, settings.WeChatOAuthMobileEnabled)
 }
+
+func TestSettingService_GetPublicSettings_SubscriptionEnabledAndLegacyFallback(t *testing.T) {
+	cases := []struct {
+		name   string
+		values map[string]string
+		want   bool
+	}{
+		{name: "missing key defaults to true", values: map[string]string{}, want: true},
+		{name: "explicit false disables", values: map[string]string{SettingKeySubscriptionEnabled: "false"}, want: false},
+		{name: "legacy purchase_subscription_enabled=false fallback", values: map[string]string{SettingKeyPurchaseSubscriptionEnabled: "false"}, want: false},
+		{name: "explicit subscription_enabled=true overrides legacy false", values: map[string]string{
+			SettingKeySubscriptionEnabled:         "true",
+			SettingKeyPurchaseSubscriptionEnabled: "false",
+		}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewSettingService(&settingPublicRepoStub{values: tc.values}, &config.Config{})
+			settings, err := svc.GetPublicSettings(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, settings.SubscriptionEnabled)
+
+			raw, err := svc.GetPublicSettingsForInjection(context.Background())
+			require.NoError(t, err)
+			payload, ok := raw.(*PublicSettingsInjectionPayload)
+			require.True(t, ok)
+			require.Equal(t, tc.want, payload.SubscriptionEnabled)
+		})
+	}
+}
+
+func TestSettingService_GetPublicSettings_PaymentBalanceDisabled(t *testing.T) {
+	svc := NewSettingService(&settingPublicRepoStub{values: map[string]string{
+		SettingBalancePayDisabled: "true",
+	}}, &config.Config{})
+	settings, err := svc.GetPublicSettings(context.Background())
+	require.NoError(t, err)
+	require.True(t, settings.PaymentBalanceDisabled)
+
+	raw, err := svc.GetPublicSettingsForInjection(context.Background())
+	require.NoError(t, err)
+	payload, ok := raw.(*PublicSettingsInjectionPayload)
+	require.True(t, ok)
+	require.True(t, payload.PaymentBalanceDisabled)
+}

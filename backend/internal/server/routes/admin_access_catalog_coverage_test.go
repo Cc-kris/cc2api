@@ -267,8 +267,9 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"GET /api/v1/admin/usage/search-api-keys":                 {},
 	"GET /api/v1/admin/usage/cleanup-tasks":                   {},
 	"POST /api/v1/admin/usage/cleanup-tasks":                  {},
-	"POST /api/v1/admin/usage/cleanup-tasks/:id/cancel":       {},
-	"POST /api/v1/admin/dashboard/aggregation/backfill":       {},
+	"POST /api/v1/admin/usage/cleanup-tasks/:id/cancel":                {},
+	"POST /api/v1/admin/dashboard/aggregation/backfill":                {},
+	"POST /api/v1/admin/affiliates/users/:user_id/offline-withdrawals": {},
 }
 
 // pendingV08Routes 为 V08 后续任务卡新增、已按 tech-design §3.13 提前保留在目录中的路由。
