@@ -551,6 +551,7 @@ export default {
     "usageUnavailable": "Statistiques d'utilisation indisponibles",
     "quota": "Quota",
     "lastUsedAt": "Dernière utilisation",
+    "lastUsedIp": "Dernière IP utilisée",
     "useKey": "Utiliser la clé",
     "useKeyModal": {
       "title": "Utiliser la clé API",
@@ -1197,6 +1198,7 @@ export default {
     "codeRedeemSuccess": "Code racheté avec succès!",
     "failedToRedeem": "Le code a échoué. Veuillez vérifier le code et réessayer.",
     "subscriptionRefreshFailed": "Réaménagé avec succès, mais n'a pas réussi à rafraîchir le statut d'abonnement.",
+    "userRefreshFailed": "Échange réussi, mais impossible d'actualiser le solde du compte. Veuillez actualiser la page.",
     "pleaseEnterCode": "Veuillez saisir un code d'échange"
   },
   "profile": {

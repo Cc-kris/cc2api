@@ -240,4 +240,73 @@ describe('admin RedeemView batch update', () => {
       expires_at: expectedIso
     })
   })
+
+  it('allows subscription validity days up to 36500 and negative refund days, rejecting 0 and out-of-range', async () => {
+    const { adminAPI } = await import('@/api/admin')
+    vi.mocked(adminAPI.redeem.generate).mockResolvedValue([])
+    getAllGroups.mockResolvedValue([
+      { id: 9, name: 'SubGroup', platform: 'openai', subscription_type: 'subscription', rate_multiplier: 1, status: 'active' }
+    ])
+
+    const wrapper = mount(RedeemView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          Select: SelectStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          GroupBadge: true,
+          GroupOptionItem: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+    await flushPromises()
+
+    // Open generate dialog
+    const openBtn = wrapper.findAll('button').find((b) => b.text().includes('admin.redeem.generateCodes'))!
+    await openBtn.trigger('click')
+    await flushPromises()
+
+    // Switch type to subscription inside the generate dialog form
+    const typeSelect = wrapper.findAll('form select')[0]
+    await typeSelect.setValue('subscription')
+    await flushPromises()
+
+    // Pick group inside the generate dialog form
+    const groupSelect = wrapper.findAll('form select')[1]
+    await groupSelect.setValue('9')
+    await flushPromises()
+
+    const daysInput = wrapper.get('[data-test="subscription-validity-days-input"]')
+    expect(daysInput.attributes('min')).toBe('-36500')
+    expect(daysInput.attributes('max')).toBe('36500')
+
+    // Reject 0
+    await daysInput.setValue('0')
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.redeem.generate).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.redeem.validityDaysRange')
+
+    // Reject 36501
+    showError.mockClear()
+    await daysInput.setValue('36501')
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.redeem.generate).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.redeem.validityDaysRange')
+
+    // Accept -30 (refund code)
+    showError.mockClear()
+    await daysInput.setValue('-30')
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(adminAPI.redeem.generate).toHaveBeenCalledWith(1, 'subscription', 10, 9, -30, undefined)
+  })
 })

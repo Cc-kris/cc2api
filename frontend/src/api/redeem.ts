@@ -4,7 +4,7 @@
  */
 
 import { apiClient } from './client'
-import type { RedeemCodeRequest } from '@/types'
+import type { PaginatedResponse, RedeemCodeRequest } from '@/types'
 
 export interface RedeemHistoryItem {
   id: number
@@ -51,10 +51,24 @@ export async function redeem(code: string): Promise<{
 }
 
 /**
- * Get user's redemption history
- * @returns List of redeemed codes
+ * Get user's redemption history (legacy array when no pagination params are passed,
+ * paginated response when page/pageSize are provided).
  */
-export async function getHistory(): Promise<RedeemHistoryItem[]> {
+export async function getHistory(): Promise<RedeemHistoryItem[]>
+export async function getHistory(
+  page: number,
+  pageSize: number
+): Promise<PaginatedResponse<RedeemHistoryItem>>
+export async function getHistory(
+  page?: number,
+  pageSize?: number
+): Promise<RedeemHistoryItem[] | PaginatedResponse<RedeemHistoryItem>> {
+  if (page !== undefined || pageSize !== undefined) {
+    const { data } = await apiClient.get<PaginatedResponse<RedeemHistoryItem>>('/redeem/history', {
+      params: { page: page ?? 1, page_size: pageSize ?? 20 }
+    })
+    return data
+  }
   const { data } = await apiClient.get<RedeemHistoryItem[]>('/redeem/history')
   return data
 }

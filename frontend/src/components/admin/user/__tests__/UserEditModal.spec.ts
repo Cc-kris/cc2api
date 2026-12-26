@@ -144,4 +144,93 @@ describe('UserEditModal', () => {
     expect(updateUserMock.mock.calls[1][1].role).toBe('admin')
     expect(showSuccessMock).toHaveBeenCalledTimes(1)
   })
+
+  it('allows concurrency=0 (unlimited) and rejects negative or decimal concurrency', async () => {
+    const baseUser = {
+      id: 9,
+      email: 'limit@example.com',
+      username: 'limit',
+      notes: '',
+      role: 'user',
+      balance: 0,
+      concurrency: 2,
+      rpm_limit: 0,
+      status: 'active' as const,
+      allowed_groups: null,
+      balance_notify_enabled: false,
+      balance_notify_threshold: null,
+      balance_notify_extra_emails: [],
+      created_at: '',
+      updated_at: ''
+    }
+
+    const wrapper = mount(UserEditModal, {
+      props: { show: true, user: baseUser },
+      global: { stubs }
+    })
+    await flushPromises()
+
+    const concurrencyInput = wrapper.find('input[type="number"]')
+    expect(concurrencyInput.attributes('min')).toBe('0')
+
+    // Negative rejected
+    await concurrencyInput.setValue('-1')
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateUserMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('admin.users.concurrencyNonNegative')
+
+    // Decimal rejected
+    showErrorMock.mockClear()
+    await concurrencyInput.setValue('1.5')
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateUserMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('admin.users.concurrencyNonNegative')
+
+    // Zero accepted
+    showErrorMock.mockClear()
+    await concurrencyInput.setValue('0')
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateUserMock).toHaveBeenCalledTimes(1)
+    expect(updateUserMock.mock.calls[0][1].concurrency).toBe(0)
+  })
+
+  it('preserves form draft and does not close modal when update fails', async () => {
+    updateUserMock.mockRejectedValueOnce({ message: 'server boom' })
+
+    const wrapper = mount(UserEditModal, {
+      props: {
+        show: true,
+        user: {
+          id: 10,
+          email: 'draft@example.com',
+          username: 'draft',
+          notes: 'old note',
+          role: 'user',
+          balance: 0,
+          concurrency: 3,
+          rpm_limit: 0,
+          status: 'active',
+          allowed_groups: null,
+          balance_notify_enabled: false,
+          balance_notify_threshold: null,
+          balance_notify_extra_emails: [],
+          created_at: '',
+          updated_at: ''
+        }
+      },
+      global: { stubs }
+    })
+    await flushPromises()
+
+    await wrapper.find('textarea').setValue('kept draft note')
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).toHaveBeenCalledWith('server boom')
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('kept draft note')
+  })
 })

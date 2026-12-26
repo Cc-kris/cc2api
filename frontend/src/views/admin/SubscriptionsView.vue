@@ -424,16 +424,32 @@
 
           <template #cell-expires_at="{ value }">
             <div v-if="value">
-              <span
-                class="text-sm"
-                :class="
-                  isExpiringSoon(value)
-                    ? 'text-orange-600 dark:text-orange-400'
-                    : 'text-gray-700 dark:text-gray-300'
-                "
-              >
-                {{ formatDateOnly(value) }}
-              </span>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span
+                  class="text-sm"
+                  :class="
+                    isExpiringSoon(value)
+                      ? 'text-orange-600 dark:text-orange-400'
+                      : 'text-gray-700 dark:text-gray-300'
+                  "
+                >
+                  {{ formatDateOnly(value) }}
+                </span>
+                <span
+                  v-if="getExpiryBadge(value) === 'today'"
+                  data-test="expiry-badge-today"
+                  class="badge badge-danger text-[10px]"
+                >
+                  {{ t('admin.subscriptions.expiringToday') }}
+                </span>
+                <span
+                  v-else-if="getExpiryBadge(value) === 'tomorrow'"
+                  data-test="expiry-badge-tomorrow"
+                  class="badge badge-warning text-[10px]"
+                >
+                  {{ t('admin.subscriptions.expiringTomorrow') }}
+                </span>
+              </div>
               <div v-if="getDaysRemaining(value) !== null" class="text-xs text-gray-500">
                 {{ getDaysRemaining(value) }} {{ t('admin.subscriptions.daysRemaining') }}
               </div>
@@ -443,19 +459,29 @@
             }}</span>
           </template>
 
-          <template #cell-status="{ value }">
-            <span
-              :class="[
-                'badge',
-                value === 'active'
-                  ? 'badge-success'
-                  : value === 'expired'
-                    ? 'badge-warning'
-                    : 'badge-danger'
-              ]"
-            >
-              {{ t(`admin.subscriptions.status.${value}`) }}
-            </span>
+          <template #cell-status="{ value, row }">
+            <div class="flex flex-col items-start gap-0.5">
+              <span
+                :class="[
+                  'badge',
+                  value === 'active'
+                    ? 'badge-success'
+                    : value === 'expired'
+                      ? 'badge-warning'
+                      : value === 'suspended'
+                        ? 'badge-gray'
+                        : 'badge-danger'
+                ]"
+              >
+                {{ t(`admin.subscriptions.status.${value}`) }}
+              </span>
+              <span
+                v-if="value === 'revoked' && row.revoked_at"
+                class="text-[11px] text-gray-400 dark:text-dark-400"
+              >
+                {{ t('admin.subscriptions.revokedAt') }}: {{ formatDateOnly(row.revoked_at) }}
+              </span>
+            </div>
           </template>
 
           <template #cell-actions="{ row }">
@@ -479,11 +505,21 @@
               </button>
               <button
                 v-if="row.status === 'active'"
+                data-test="revoke-subscription-btn"
                 @click="handleRevoke(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
               >
                 <Icon name="ban" size="sm" />
                 <span class="text-xs">{{ t('admin.subscriptions.revoke') }}</span>
+              </button>
+              <button
+                v-if="row.status === 'revoked'"
+                data-test="restore-subscription-btn"
+                @click="handleRestore(row)"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-emerald-50 hover:text-emerald-600 dark:hover:bg-emerald-900/20 dark:hover:text-emerald-400"
+              >
+                <Icon name="checkCircle" size="sm" />
+                <span class="text-xs">{{ t('admin.subscriptions.restore') }}</span>
               </button>
             </div>
           </template>
@@ -724,6 +760,17 @@
       :danger="true"
       @confirm="confirmRevoke"
       @cancel="showRevokeDialog = false"
+    />
+
+    <!-- Restore Confirmation Dialog -->
+    <ConfirmDialog
+      :show="showRestoreDialog"
+      :title="t('admin.subscriptions.restoreSubscription')"
+      :message="t('admin.subscriptions.restoreConfirm', { user: restoringSubscription?.user?.email })"
+      :confirm-text="t('admin.subscriptions.restore')"
+      :cancel-text="t('common.cancel')"
+      @confirm="confirmRestore"
+      @cancel="showRestoreDialog = false"
     />
 
     <!-- Reset Quota Confirmation Dialog -->
@@ -991,6 +1038,7 @@ const statusOptions = computed(() => [
   { value: '', label: t('admin.subscriptions.allStatus') },
   { value: 'active', label: t('admin.subscriptions.status.active') },
   { value: 'expired', label: t('admin.subscriptions.status.expired') },
+  { value: 'suspended', label: t('admin.subscriptions.status.suspended') },
   { value: 'revoked', label: t('admin.subscriptions.status.revoked') }
 ])
 
@@ -1070,14 +1118,16 @@ const filterUserLoading = ref(false)
 const showFilterUserDropdown = ref(false)
 const selectedFilterUser = ref<SimpleUser | null>(null)
 let filterUserSearchTimeout: ReturnType<typeof setTimeout> | null = null
+let filterUserSearchSeq = 0
 
-// User search state
+// User search state (assign modal — existing users only via users.list)
 const userSearchKeyword = ref('')
 const userSearchResults = ref<SimpleUser[]>([])
 const userSearchLoading = ref(false)
 const showUserDropdown = ref(false)
 const selectedUser = ref<SimpleUser | null>(null)
 let userSearchTimeout: ReturnType<typeof setTimeout> | null = null
+let assignUserSearchSeq = 0
 
 const filters = reactive({
   status: 'active',
@@ -1102,12 +1152,14 @@ const pagination = reactive({
 const showAssignModal = ref(false)
 const showExtendModal = ref(false)
 const showRevokeDialog = ref(false)
+const showRestoreDialog = ref(false)
 const showResetQuotaConfirm = ref(false)
 const submitting = ref(false)
 const resettingSubscription = ref<UserSubscription | null>(null)
 const resettingQuota = ref(false)
 const extendingSubscription = ref<UserSubscription | null>(null)
 const revokingSubscription = ref<UserSubscription | null>(null)
+const restoringSubscription = ref<UserSubscription | null>(null)
 
 const assignForm = reactive({
   user_id: null as number | null,
@@ -1204,8 +1256,14 @@ const loadGroups = async () => {
   }
 }
 
-// Toolbar user filter search with debounce
+// Toolbar user filter search with debounce (includes deleted users for history filtering)
 const debounceSearchFilterUsers = () => {
+  const keyword = filterUserKeyword.value.trim()
+  if (selectedFilterUser.value && keyword !== selectedFilterUser.value.email) {
+    selectedFilterUser.value = null
+    filters.user_id = null
+    applyFilters()
+  }
   if (filterUserSearchTimeout) {
     clearTimeout(filterUserSearchTimeout)
   }
@@ -1215,26 +1273,27 @@ const debounceSearchFilterUsers = () => {
 const searchFilterUsers = async () => {
   const keyword = filterUserKeyword.value.trim()
 
-  // Clear active user filter if user modified the search keyword
-  if (selectedFilterUser.value && keyword !== selectedFilterUser.value.email) {
-    selectedFilterUser.value = null
-    filters.user_id = null
-    applyFilters()
-  }
-
   if (!keyword) {
+    filterUserSearchSeq++
     filterUserResults.value = []
+    filterUserLoading.value = false
     return
   }
 
+  const seq = ++filterUserSearchSeq
   filterUserLoading.value = true
   try {
-    filterUserResults.value = await adminAPI.usage.searchUsers(keyword)
+    const results = await adminAPI.usage.searchUsers(keyword)
+    if (seq !== filterUserSearchSeq) return
+    filterUserResults.value = results
   } catch (error) {
+    if (seq !== filterUserSearchSeq) return
     console.error('Failed to search users:', error)
     filterUserResults.value = []
   } finally {
-    filterUserLoading.value = false
+    if (seq === filterUserSearchSeq) {
+      filterUserLoading.value = false
+    }
   }
 }
 
@@ -1247,6 +1306,7 @@ const selectFilterUser = (user: SimpleUser) => {
 }
 
 const clearFilterUser = () => {
+  filterUserSearchSeq++
   selectedFilterUser.value = null
   filterUserKeyword.value = ''
   filterUserResults.value = []
@@ -1255,8 +1315,13 @@ const clearFilterUser = () => {
   applyFilters()
 }
 
-// User search with debounce
+// Assign modal user search: synchronously clear stale selection BEFORE debounce timer
 const debounceSearchUsers = () => {
+  const keyword = userSearchKeyword.value.trim()
+  if (selectedUser.value && keyword !== selectedUser.value.email) {
+    selectedUser.value = null
+    assignForm.user_id = null
+  }
   if (userSearchTimeout) {
     clearTimeout(userSearchTimeout)
   }
@@ -1266,25 +1331,36 @@ const debounceSearchUsers = () => {
 const searchUsers = async () => {
   const keyword = userSearchKeyword.value.trim()
 
-  // Clear selection if user modified the search keyword
-  if (selectedUser.value && keyword !== selectedUser.value.email) {
-    selectedUser.value = null
-    assignForm.user_id = null
-  }
-
   if (!keyword) {
+    assignUserSearchSeq++
     userSearchResults.value = []
+    userSearchLoading.value = false
     return
   }
 
+  const seq = ++assignUserSearchSeq
   userSearchLoading.value = true
   try {
-    userSearchResults.value = await adminAPI.usage.searchUsers(keyword)
+    // Only existing users are assignable; history filter stays on usage.searchUsers
+    const response = await adminAPI.users.list(1, 30, {
+      search: keyword,
+      sort_by: 'email',
+      sort_order: 'asc'
+    })
+    if (seq !== assignUserSearchSeq) return
+    userSearchResults.value = (response.items || []).map((u) => ({
+      id: u.id,
+      email: u.email,
+      username: u.username
+    }))
   } catch (error) {
+    if (seq !== assignUserSearchSeq) return
     console.error('Failed to search users:', error)
     userSearchResults.value = []
   } finally {
-    userSearchLoading.value = false
+    if (seq === assignUserSearchSeq) {
+      userSearchLoading.value = false
+    }
   }
 }
 
@@ -1296,6 +1372,7 @@ const selectUser = (user: SimpleUser) => {
 }
 
 const clearUserSelection = () => {
+  assignUserSearchSeq++
   selectedUser.value = null
   userSearchKeyword.value = ''
   userSearchResults.value = []
@@ -1424,6 +1501,26 @@ const confirmRevoke = async () => {
   }
 }
 
+const handleRestore = (subscription: UserSubscription) => {
+  restoringSubscription.value = subscription
+  showRestoreDialog.value = true
+}
+
+const confirmRestore = async () => {
+  if (!restoringSubscription.value) return
+
+  try {
+    await adminAPI.subscriptions.restore(restoringSubscription.value.id)
+    appStore.showSuccess(t('admin.subscriptions.subscriptionRestored'))
+    showRestoreDialog.value = false
+    restoringSubscription.value = null
+    loadSubscriptions()
+  } catch (error: any) {
+    appStore.showError(error.response?.data?.message || error.response?.data?.detail || t('admin.subscriptions.failedToRestore'))
+    console.error('Error restoring subscription:', error)
+  }
+}
+
 const handleResetQuota = (subscription: UserSubscription) => {
   resettingSubscription.value = subscription
   showResetQuotaConfirm.value = true
@@ -1459,6 +1556,18 @@ const getDaysRemaining = (expiresAt: string): number | null => {
 const isExpiringSoon = (expiresAt: string): boolean => {
   const days = getDaysRemaining(expiresAt)
   return days !== null && days <= 7
+}
+
+const getExpiryBadge = (expiresAt: string): 'today' | 'tomorrow' | null => {
+  const now = new Date()
+  const expires = new Date(expiresAt)
+  if (Number.isNaN(expires.getTime())) return null
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const startOfExpiry = new Date(expires.getFullYear(), expires.getMonth(), expires.getDate()).getTime()
+  const calendarDayDiff = Math.round((startOfExpiry - startOfToday) / (1000 * 60 * 60 * 24))
+  if (calendarDayDiff === 0) return 'today'
+  if (calendarDayDiff === 1) return 'tomorrow'
+  return null
 }
 
 const getProgressWidth = (used: number | null | undefined, limit: number | null): string => {

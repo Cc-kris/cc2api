@@ -416,6 +416,13 @@
             <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
           </template>
 
+          <template #cell-last_used_ip="{ value }">
+            <span v-if="value" class="font-mono text-xs text-gray-600 dark:text-dark-300">
+              {{ value }}
+            </span>
+            <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
+          </template>
+
           <template #cell-created_at="{ value }">
             <span class="text-sm text-gray-500 dark:text-dark-400">{{ formatDateTime(value) }}</span>
           </template>
@@ -1202,7 +1209,7 @@ import BulkEditKeysModal from '@/components/keys/BulkEditKeysModal.vue'
 	import EndpointPopover from '@/components/keys/EndpointPopover.vue'
 	import GroupBadge from '@/components/common/GroupBadge.vue'
 	import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
-	import type { ApiKey, Group, PublicSettings, SubscriptionType, GroupPlatform } from '@/types'
+	import type { ApiKey, Group, PublicSettings, SubscriptionType, GroupPlatform, UpdateApiKeyRequest } from '@/types'
 import type { Column } from '@/components/common/types'
 import type { BatchApiKeyUsageStats } from '@/api/usage'
 import { formatDateTime } from '@/utils/format'
@@ -1251,6 +1258,7 @@ const allColumns = computed<Column[]>(() => [
   { key: 'expires_at', label: t('keys.expiresAt'), sortable: true },
   { key: 'status', label: t('common.status'), sortable: true },
   { key: 'last_used_at', label: t('keys.lastUsedAt'), sortable: true },
+  { key: 'last_used_ip', label: t('keys.lastUsedIp'), sortable: false },
   { key: 'created_at', label: t('keys.created'), sortable: true },
   { key: 'actions', label: t('common.actions'), sortable: false }
 ])
@@ -1877,10 +1885,9 @@ const handleSubmit = async () => {
   submitting.value = true
   try {
     if (showEditModal.value && selectedKey.value) {
-      await keysAPI.update(selectedKey.value.id, {
+      const updatePayload: UpdateApiKeyRequest = {
         name: formData.value.name,
         group_id: formData.value.group_id,
-        status: formData.value.status,
         ip_whitelist: ipWhitelist,
         ip_blacklist: ipBlacklist,
         quota: quota,
@@ -1888,7 +1895,18 @@ const handleSubmit = async () => {
         rate_limit_5h: rateLimitData.rate_limit_5h,
         rate_limit_1d: rateLimitData.rate_limit_1d,
         rate_limit_7d: rateLimitData.rate_limit_7d,
-      })
+      }
+      // For quota_exhausted/expired keys, only submit status when user explicitly picks active;
+      // omitting it allows backend auto-reactivation when raising/clearing quota or extending expiry.
+      const originalStatus = selectedKey.value.status
+      if (originalStatus === 'quota_exhausted' || originalStatus === 'expired') {
+        if (formData.value.status === 'active') {
+          updatePayload.status = 'active'
+        }
+      } else {
+        updatePayload.status = formData.value.status
+      }
+      await keysAPI.update(selectedKey.value.id, updatePayload)
       appStore.showSuccess(t('keys.keyUpdatedSuccess'))
     } else {
       const customKey = formData.value.use_custom_key ? formData.value.custom_key : undefined
@@ -1980,14 +1998,30 @@ const setExpirationDays = (days: number) => {
 
 // Reset quota used for an API key
 const resetQuotaUsed = async () => {
-  if (!selectedKey.value) return
+  const targetKey = selectedKey.value
+  if (!targetKey) return
   showResetQuotaDialog.value = false
   try {
-    await keysAPI.update(selectedKey.value.id, { reset_quota: true })
+    const updated = await keysAPI.update(targetKey.id, { reset_quota: true })
     appStore.showSuccess(t('keys.quotaResetSuccess'))
-    // Update local state
-    if (selectedKey.value) {
-      selectedKey.value.quota_used = 0
+    const nextQuotaUsed = updated?.quota_used ?? 0
+    const nextStatus = updated?.status
+    // Sync table row in place
+    const row = apiKeys.value.find((k) => k.id === targetKey.id)
+    if (row) {
+      row.quota_used = nextQuotaUsed
+      if (nextStatus) row.status = nextStatus
+    }
+    targetKey.quota_used = nextQuotaUsed
+    if (nextStatus) targetKey.status = nextStatus
+    // If edit modal is still open for the same key, sync status only (preserve unsaved draft fields)
+    if (showEditModal.value && selectedKey.value?.id === targetKey.id) {
+      selectedKey.value.quota_used = nextQuotaUsed
+      if (nextStatus) {
+        selectedKey.value.status = nextStatus
+        formData.value.status =
+          nextStatus === 'quota_exhausted' || nextStatus === 'expired' ? 'inactive' : nextStatus
+      }
     }
   } catch (error: any) {
     const errorMsg = error.response?.data?.detail || t('keys.failedToResetQuota')

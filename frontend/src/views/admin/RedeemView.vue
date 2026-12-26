@@ -132,7 +132,7 @@
             <span class="text-sm font-medium text-gray-900 dark:text-white">
               <template v-if="row.type === 'balance'">${{ value.toFixed(2) }}</template>
               <template v-else-if="row.type === 'subscription'">
-                {{ row.validity_days || 30 }} {{ t('admin.redeem.days') }}
+                {{ row.validity_days ?? 30 }} {{ t('admin.redeem.days') }}
                 <span v-if="row.group" class="ml-1 text-xs text-gray-500 dark:text-gray-400"
                   >({{ row.group.name }})</span
                 >
@@ -348,12 +348,15 @@
                 <label class="input-label">{{ t('admin.redeem.validityDays') }}</label>
                 <input
                   v-model.number="generateForm.validity_days"
+                  data-test="subscription-validity-days-input"
                   type="number"
-                  min="1"
-                  max="365"
+                  min="-36500"
+                  max="36500"
+                  step="1"
                   required
                   class="input"
                 />
+                <p class="input-hint">{{ t('admin.redeem.validityDaysHint') }}</p>
               </div>
             </template>
             <div>
@@ -1026,10 +1029,23 @@ const buildBatchUpdateFields = (): BatchUpdateRedeemCodeFields | null => {
 }
 
 const handleGenerateCodes = async () => {
-  // 订阅类型必须选择分组
-  if (generateForm.type === 'subscription' && !generateForm.group_id) {
-    appStore.showError(t('admin.redeem.groupRequired'))
-    return
+  // 订阅类型必须选择分组，且有效天数必须为 -36500..36500 之间的非零整数
+  if (generateForm.type === 'subscription') {
+    if (!generateForm.group_id) {
+      appStore.showError(t('admin.redeem.groupRequired'))
+      return
+    }
+    const days = generateForm.validity_days
+    if (
+      typeof days !== 'number' ||
+      !Number.isInteger(days) ||
+      days === 0 ||
+      days < -36500 ||
+      days > 36500
+    ) {
+      appStore.showError(t('admin.redeem.validityDaysRange'))
+      return
+    }
   }
 
   const expiresInDays = getRedeemCodeExpiresInDays()

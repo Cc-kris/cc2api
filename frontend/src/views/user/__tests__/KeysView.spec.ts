@@ -592,3 +592,114 @@ describe('KeysView column settings, concurrency, and bulk editing (AC13, AC15, A
     setItemSpy.mockRestore()
   })
 })
+
+describe('KeysView V10 conditional status, quota reset sync, and last_used_ip', () => {
+  it('displays last_used_ip column values', async () => {
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [
+        { ...fixtureKey, id: 1, last_used_ip: '203.0.113.10' },
+        { ...fixtureKey, id: 2, last_used_ip: null }
+      ] as ApiKey[],
+      total: 2, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    expect(wrapper.get('[data-test="columns"]').text().split(',')).toContain('last_used_ip')
+  })
+
+  it('omits status when editing a quota_exhausted key without changing status to active', async () => {
+    const updateMock = vi.fn().mockResolvedValue({ ...fixtureKey, id: 11, status: 'active' })
+    ;(keysAPI as any).update = updateMock
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [{
+        ...fixtureKey,
+        id: 11,
+        name: 'Exhausted',
+        status: 'quota_exhausted',
+        quota: 10,
+        quota_used: 10
+      }] as ApiKey[],
+      total: 1, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('common.edit'))!
+    await editBtn.trigger('click')
+    await flushPromises()
+
+    await wrapper.find('#key-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateMock).toHaveBeenCalledTimes(1)
+    expect('status' in updateMock.mock.calls[0][1]).toBe(false)
+  })
+
+  it('includes status=active when explicitly enabling an expired key in edit modal', async () => {
+    const updateMock = vi.fn().mockResolvedValue({ ...fixtureKey, id: 13, status: 'active' })
+    ;(keysAPI as any).update = updateMock
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [{
+        ...fixtureKey,
+        id: 13,
+        name: 'Expired',
+        status: 'expired',
+        quota: 10,
+        quota_used: 0
+      }] as ApiKey[],
+      total: 1, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('common.edit'))!
+    await editBtn.trigger('click')
+    await flushPromises()
+
+    const statusSelect = wrapper.findAll('#key-form select').at(2)!
+    await statusSelect.setValue('active')
+    await wrapper.find('#key-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateMock).toHaveBeenCalledTimes(1)
+    expect(updateMock.mock.calls[0][1].status).toBe('active')
+  })
+
+  it('syncs table row and edit form status on resetQuotaUsed without overwriting draft name', async () => {
+    const updateMock = vi.fn().mockResolvedValue({
+      ...fixtureKey,
+      id: 12,
+      name: 'Old Name',
+      status: 'active',
+      quota: 10,
+      quota_used: 0
+    })
+    ;(keysAPI as any).update = updateMock
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [{
+        ...fixtureKey,
+        id: 12,
+        name: 'Old Name',
+        status: 'quota_exhausted',
+        quota: 10,
+        quota_used: 10
+      }] as ApiKey[],
+      total: 1, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('common.edit'))!
+    await editBtn.trigger('click')
+    await flushPromises()
+
+    const nameInput = wrapper.find('input[placeholder="keys.namePlaceholder"]')
+    await nameInput.setValue('Unsaved Draft Name')
+
+    const resetBtn = wrapper.findAll('button').find((b) => b.text().includes('keys.reset'))!
+    await resetBtn.trigger('click')
+    const confirmReset = wrapper.findAllComponents({ name: 'ConfirmDialog' })[1]
+    confirmReset.vm.$emit('confirm')
+    await flushPromises()
+
+    expect(updateMock).toHaveBeenCalledWith(12, { reset_quota: true })
+    expect((nameInput.element as HTMLInputElement).value).toBe('Unsaved Draft Name')
+  })
+})

@@ -551,6 +551,7 @@ export default {
     "usageUnavailable": "Nutzungsstatistik nicht verfügbar",
     "quota": "Kontingent",
     "lastUsedAt": "Letzte Verwendung",
+    "lastUsedIp": "Zuletzt genutzte IP",
     "useKey": "Verwendungsschlüssel",
     "useKeyModal": {
       "title": "API Key verwenden",
@@ -1197,6 +1198,7 @@ export default {
     "codeRedeemSuccess": "Code erfolgreich eingelöst!",
     "failedToRedeem": "Code konnte nicht eingelöst werden. Bitte überprüfen Sie den Code und versuchen Sie es erneut.",
     "subscriptionRefreshFailed": "Erfolgreich eingelöst, konnte jedoch den Abonnementstatus nicht aktualisieren.",
+    "userRefreshFailed": "Erfolgreich eingelöst, konnte jedoch das Kontoguthaben nicht aktualisieren. Bitte laden Sie die Seite neu.",
     "pleaseEnterCode": "Bitte geben Sie einen Einlösungscode ein"
   },
   "profile": {

@@ -63,7 +63,14 @@
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.columns.concurrency') }}</label>
-        <input v-model.number="form.concurrency" type="number" class="input" />
+        <input
+          v-model.number="form.concurrency"
+          type="number"
+          min="0"
+          step="1"
+          class="input"
+        />
+        <p class="input-hint">{{ t('admin.users.concurrencyHint') }}</p>
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.form.rpmLimit') }}</label>
@@ -186,14 +193,18 @@ const copyPassword = async () => {
 
 const stepUp = useStepUp()
 
+const isValidNonNegativeInteger = (val: unknown): val is number => {
+  return typeof val === 'number' && Number.isFinite(val) && Number.isInteger(val) && val >= 0
+}
+
 const handleUpdateUser = async () => {
   if (!props.user) return
   if (!form.email.trim()) {
     appStore.showError(t('admin.users.emailRequired'))
     return
   }
-  if (form.concurrency < 1) {
-    appStore.showError(t('admin.users.concurrencyMin'))
+  if (!isValidNonNegativeInteger(form.concurrency)) {
+    appStore.showError(t('admin.users.concurrencyNonNegative'))
     return
   }
   const userId = props.user.id
