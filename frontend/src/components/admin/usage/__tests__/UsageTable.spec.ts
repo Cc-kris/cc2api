@@ -536,3 +536,57 @@ describe('admin UsageTable native compaction badge', () => {
     expect(wrapper.find('[data-testid="native-compaction-badge"]').exists()).toBe(false)
   })
 })
+
+describe('admin UsageTable image_output_tokens breakdown (AC79)', () => {
+  it('displays image_output_tokens separately from text output tokens and shows image output cost/price', async () => {
+    const row = {
+      ...baseImageRow,
+      request_id: 'req-admin-img-out',
+      billing_mode: 'token',
+      input_tokens: 1000,
+      output_tokens: 1500,
+      image_output_tokens: 1000,
+      input_cost: 0.01,
+      output_cost: 0.01,
+      image_output_cost: 0.03,
+      total_cost: 0.05,
+      actual_cost: 0.05,
+      image_count: 1,
+      image_size: '1K',
+    }
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [row as any],
+        columns: [
+          { key: 'tokens', label: 'Tokens' },
+          { key: 'cost', label: 'Cost' },
+        ],
+      },
+      global: {
+        stubs: {
+          DataTable: DataTableStub,
+          Icon: true,
+          EmptyState: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    expect(wrapper.text()).toContain('1,000')
+    const setupState = (wrapper.vm as any).$?.setupState
+    setupState.tokenTooltipData = row
+    setupState.tokenTooltipVisible = true
+    setupState.tooltipData = row
+    setupState.tooltipVisible = true
+    await wrapper.vm.$nextTick()
+
+    const text = wrapper.text()
+    expect(text).toContain('usage.imageOutputTokens')
+    expect(text).toContain('500')
+    expect(text).toContain('usage.imageOutputCost')
+    expect(text).toContain('$0.03000000')
+    expect(text).toContain('usage.imageOutputTokenPrice')
+    expect(text).toContain('$30.0000 / 1M tokens')
+    wrapper.unmount()
+  })
+})

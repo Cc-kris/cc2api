@@ -187,6 +187,7 @@ import { useAdminSettingsStore, useAppStore, useAuthStore, useOnboardingStore } 
 import VersionBadge from '@/components/common/VersionBadge.vue'
 import { canAccessAdminPath, hasScopedAdminAccess, isPlatformOwnerRole, normalizeAdminViewerRole } from '@/utils/adminAccess'
 import { sanitizeSvg } from '@/utils/sanitize'
+import { sanitizeSiteLogo } from '@/utils/sanitizeSiteLogo'
 import { FeatureFlags, FINANCE_MODULE_ENABLED, makeSidebarFlag } from '@/utils/featureFlags'
 
 interface NavItem {
@@ -249,7 +250,7 @@ const expandedGroups = ref<Set<string>>(new Set())
 
 // Site settings from appStore (cached, no flicker)
 const siteName = computed(() => appStore.siteName)
-const siteLogo = computed(() => appStore.siteLogo)
+const siteLogo = computed(() => sanitizeSiteLogo(appStore.siteLogo))
 const siteVersion = computed(() => appStore.siteVersion)
 const settingsLoaded = computed(() => appStore.publicSettingsLoaded)
 

@@ -368,4 +368,23 @@ describe('LoginView 登录协议交互', () => {
       })
     }
   })
+
+  it('hides register link before settings load and when registration is disabled, shows when enabled', async () => {
+    let resolveSettings!: (v: PublicSettings) => void
+    getPublicSettingsMock.mockReturnValueOnce(new Promise<PublicSettings>((resolve) => {
+      resolveSettings = resolve
+    }))
+    const loadingWrapper = mountLoginView()
+    expect(loadingWrapper.text()).not.toContain('auth.dontHaveAccount')
+
+    resolveSettings(publicSettings({ registration_enabled: false }))
+    await flushPromises()
+    expect(loadingWrapper.text()).not.toContain('auth.dontHaveAccount')
+
+    getPublicSettingsMock.mockResolvedValueOnce(publicSettings({ registration_enabled: true }))
+    const enabledWrapper = mountLoginView()
+    await flushPromises()
+    expect(enabledWrapper.text()).toContain('auth.dontHaveAccount')
+    expect(enabledWrapper.text()).toContain('auth.signUp')
+  })
 })

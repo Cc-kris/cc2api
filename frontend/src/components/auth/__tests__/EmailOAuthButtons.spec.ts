@@ -118,4 +118,27 @@ describe('EmailOAuthButtons', () => {
     expect(buttons[1].text()).toContain('Google')
     expect(buttons[1].text()).not.toContain('使用 Google 登录')
   })
+
+  it('forwards trimmed promo code in OAuth start params when provided', async () => {
+    const wrapper = mount(EmailOAuthButtons, {
+      props: {
+        githubEnabled: true,
+        googleEnabled: false,
+        promoCode: '  SAVE10  ',
+      },
+      global: {
+        stubs: {
+          GitHubMark: true,
+          GoogleMark: true,
+        },
+      },
+    })
+
+    await wrapper.get('button').trigger('click')
+
+    expect(wrapper.emitted('start')?.[0]?.[0]).toEqual({
+      provider: 'github',
+      params: { redirect: '/billing?plan=pro', aff_code: 'AFF123', promo_code: 'SAVE10' }
+    })
+  })
 })
