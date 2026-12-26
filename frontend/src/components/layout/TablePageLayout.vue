@@ -65,6 +65,8 @@ onUnmounted(() => {
 
 .table-scroll-container :deep(.table-wrapper) {
   @apply flex-1 overflow-x-auto overflow-y-auto;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
   /* 确保横向滚动条显示在最底部 */
   scrollbar-gutter: stable;
 }
@@ -102,6 +104,16 @@ onUnmounted(() => {
 
 .table-page-layout.mobile-mode .table-scroll-container :deep(.table-wrapper) {
   @apply overflow-x-auto overflow-y-auto;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 768px) {
+  .table-scroll-container :deep(.table-wrapper) {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
 }
 
 .table-page-layout.mobile-mode .table-scroll-container :deep(table) {

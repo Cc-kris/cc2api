@@ -7901,6 +7901,17 @@ export default {
           enabled: 'Enable Group Usage Rollup',
           enabledHint: 'When off, group usage reads use realtime data and the worker pauses. Existing rollups and invalidations are retained for recovery.',
         },
+        allowUserViewErrorRequests: {
+          title: 'User Error Requests & IP Geo Lookup',
+          description: 'Control whether users can inspect their own failed requests and whether admins can resolve client IP regions.',
+          enabled: 'Allow Users to View Error Requests',
+          enabledHint: 'When enabled, users see an Error Requests tab on their Usage page with sanitized failure details.',
+        },
+        usageIpGeo: {
+          enabled: 'Enable Usage IP Geo Lookup',
+          enabledHint: 'Show the IP region lookup action on the admin Usage table.',
+          privacyHint: 'Privacy notice: IP lookups are sent directly from the admin browser to the third-party get.geojs.io service.',
+        },
         salesPricingResolver: {
           title: 'Sales Pricing Resolver',
           description: 'Controls whether sales pricing participates in actual request billing. The current server state appears on the right.',
@@ -8509,7 +8520,9 @@ export default {
         homeContentHint: 'Customize the home page content. Supports Markdown/HTML. If you enter a URL (starting with http:// or https://), it will be used as an iframe src to embed an external page. When set, the default status information will no longer be displayed.',
         homeContentIframeWarning: '⚠️ iframe mode note: Some websites have X-Frame-Options or CSP security policies that prevent embedding in iframes. If the page appears blank or shows an error, please verify the target website allows embedding, or consider using HTML mode to build your own content.',
         hideCcsImportButton: 'Hide CCS Import Button',
-        hideCcsImportButtonHint: 'When enabled, the "Import to CCS" button will be hidden on the API Keys page'
+        hideCcsImportButtonHint: 'When enabled, the "Import to CCS" button will be hidden on the API Keys page',
+        compactHomeEnabled: 'Enable Compact Home Page',
+        compactHomeEnabledHint: 'When enabled and Home Page Content is blank, show a minimal home page with site identity, docs, theme toggle, and login/dashboard link.'
       },
       purchase: {
         title: 'Recharge / Subscription Page',
@@ -8550,6 +8563,8 @@ export default {
         visibility: 'Visible To',
         visibilityUser: 'Regular Users',
         visibilityAdmin: 'Administrators',
+        hideOpenButton: 'Hide "Open in new tab" button',
+        hideOpenButtonHint: 'Hide the floating external link button when rendering this page inside an iframe.',
         add: 'Add Menu Item',
         remove: 'Remove',
         moveUp: 'Move Up',

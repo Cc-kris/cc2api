@@ -8,21 +8,33 @@
   >
     <!-- Logo/Brand -->
     <div class="sidebar-header" :class="{ 'sidebar-header-collapsed': sidebarCollapsed }">
-      <!-- Custom Logo or Default Logo -->
-      <div class="sidebar-logo flex h-9 w-9 items-center justify-center overflow-hidden rounded-xl shadow-glow">
-        <img v-if="settingsLoaded" :src="siteLogo || '/logo.png'" alt="Logo" class="h-full w-full object-contain" />
-      </div>
-      <div class="sidebar-brand" :class="{ 'sidebar-brand-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">
-        <span class="sidebar-brand-title text-lg font-bold text-gray-900 dark:text-white">
+      <router-link
+        to="/home"
+        class="flex min-w-0 items-center gap-3 transition-opacity hover:opacity-90"
+        :class="sidebarCollapsed ? 'flex-none justify-center' : 'flex-1'"
+        data-testid="sidebar-logo-link"
+        :title="siteName"
+      >
+        <!-- Custom Logo or Default Logo -->
+        <div class="sidebar-logo flex h-9 w-9 items-center justify-center overflow-hidden rounded-xl shadow-glow">
+          <img v-if="settingsLoaded" :src="siteLogo || '/logo.png'" alt="Logo" class="h-full w-full object-contain" />
+        </div>
+        <span
+          class="sidebar-brand-title truncate text-lg font-bold text-gray-900 dark:text-white"
+          :class="{ 'sidebar-label-collapsed': sidebarCollapsed }"
+          :aria-hidden="sidebarCollapsed ? 'true' : 'false'"
+        >
           {{ siteName }}
         </span>
+      </router-link>
+      <div class="sidebar-brand" :class="{ 'sidebar-brand-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">
         <!-- Version Badge -->
         <VersionBadge :version="siteVersion" />
       </div>
     </div>
 
     <!-- Navigation -->
-    <nav class="sidebar-nav scrollbar-hide">
+    <nav ref="sidebarNavRef" class="sidebar-nav scrollbar-hide" @scroll="handleSidebarScroll">
       <!-- Admin View: Admin menu first, then personal menu -->
       <template v-if="isAdmin">
         <!-- Admin Section -->
@@ -179,8 +191,12 @@
   </transition>
 </template>
 
+<script lang="ts">
+let savedSidebarScrollTop = 0
+</script>
+
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAdminSettingsStore, useAppStore, useAuthStore, useOnboardingStore } from '@/stores'
@@ -247,6 +263,7 @@ const isDark = ref(document.documentElement.classList.contains('dark'))
 
 // Track which parent nav groups are expanded
 const expandedGroups = ref<Set<string>>(new Set())
+const sidebarNavRef = ref<HTMLElement | null>(null)
 
 // Site settings from appStore (cached, no flicker)
 const siteName = computed(() => appStore.siteName)
@@ -878,11 +895,36 @@ function isActive(path: string): boolean {
 
 function isGroupActive(item: NavItem): boolean {
   if (!item.children) return false
-  return item.children.some(child => route.path === child.path)
+  return item.children.some(child => route.path === child.path || route.path.startsWith(child.path + '/'))
 }
 
 function isGroupExpanded(item: NavItem): boolean {
   return expandedGroups.value.has(item.path) || isGroupActive(item)
+}
+
+function handleSidebarScroll(): void {
+  if (!sidebarNavRef.value) return
+  savedSidebarScrollTop = sidebarNavRef.value.scrollTop
+}
+
+function restoreSidebarScroll(): void {
+  if (sidebarNavRef.value) {
+    sidebarNavRef.value.scrollTop = savedSidebarScrollTop
+  }
+}
+
+function expandActiveGroups(): void {
+  let changed = false
+  const next = new Set(expandedGroups.value)
+  for (const item of adminNavItems.value) {
+    if (item.children?.length && isGroupActive(item) && !next.has(item.path)) {
+      next.add(item.path)
+      changed = true
+    }
+  }
+  if (changed) {
+    expandedGroups.value = next
+  }
 }
 
 function toggleGroup(item: NavItem) {
@@ -936,7 +978,17 @@ watch(
   { immediate: true }
 )
 
+watch(
+  [() => route.path, adminNavItems],
+  () => {
+    expandActiveGroups()
+    nextTick(restoreSidebarScroll)
+  },
+  { immediate: true }
+)
+
 onMounted(() => {
+  restoreSidebarScroll()
   if (isAdmin.value) {
     adminSettingsStore.fetch()
   }

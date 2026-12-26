@@ -114,4 +114,21 @@ describe('CustomPageView draggable open button', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('errors.pageNotFound')
   })
+
+  it('hides open-in-new-tab button when hide_open_button is true', () => {
+    appStore.cachedPublicSettings.custom_menu_items = [
+      { id: 'docs', url: 'https://example.com/docs', hide_open_button: true } as any
+    ]
+    const wrapper = mountPage()
+    expect(wrapper.find('.custom-embed-frame').exists()).toBe(true)
+    expect(wrapper.find('.custom-open-fab').exists()).toBe(false)
+  })
+
+  it('shows open-in-new-tab button when hide_open_button is false', () => {
+    appStore.cachedPublicSettings.custom_menu_items = [
+      { id: 'docs', url: 'https://example.com/docs', hide_open_button: false } as any
+    ]
+    const wrapper = mountPage()
+    expect(wrapper.find('.custom-open-fab').exists()).toBe(true)
+  })
 })

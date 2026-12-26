@@ -46,6 +46,11 @@ const stubs = {
   },
   UserAttributeForm: { template: '<div />' },
   Icon: { template: '<i />' },
+  Select: {
+    props: ['modelValue', 'options'],
+    emits: ['update:modelValue'],
+    template: '<select :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><option v-for="opt in options" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select>'
+  },
   TotpStepUpDialog: {
     props: ['controller'],
     template: '<div class="step-up-dialog" :data-visible="controller.visible.value" />'

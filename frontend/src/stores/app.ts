@@ -52,6 +52,9 @@ export const useAppStore = defineStore('app', () => {
   const backendModeEnabled = computed(() => cachedPublicSettings.value?.backend_mode_enabled ?? false)
   const subscriptionEnabled = computed(() => cachedPublicSettings.value?.subscription_enabled !== false)
   const paymentBalanceDisabled = computed(() => cachedPublicSettings.value?.payment_balance_disabled === true)
+  const compactHomeEnabled = computed(() => cachedPublicSettings.value?.compact_home_enabled === true)
+  const allowUserViewErrorRequests = computed(() => cachedPublicSettings.value?.allow_user_view_error_requests === true)
+  const usageIPGeoEnabled = computed(() => cachedPublicSettings.value?.usage_ip_geo_enabled === true)
   const billingMode = computed<'both' | 'recharge_only' | 'subscription_only' | 'none'>(() => {
     if (subscriptionEnabled.value && !paymentBalanceDisabled.value) return 'both'
     if (!paymentBalanceDisabled.value) return 'recharge_only'
@@ -306,6 +309,9 @@ export const useAppStore = defineStore('app', () => {
       ...config,
       subscription_enabled: typeof config.subscription_enabled === 'boolean' ? config.subscription_enabled : true,
       payment_balance_disabled: typeof config.payment_balance_disabled === 'boolean' ? config.payment_balance_disabled : false,
+      compact_home_enabled: config.compact_home_enabled === true,
+      allow_user_view_error_requests: config.allow_user_view_error_requests === true,
+      usage_ip_geo_enabled: config.usage_ip_geo_enabled === true,
     }
     if (typeof window !== 'undefined') {
       window.__APP_CONFIG__ = { ...hydrated }
@@ -358,6 +364,7 @@ export const useAppStore = defineStore('app', () => {
         contact_info: contactInfo.value,
         doc_url: docUrl.value,
         home_content: '',
+        compact_home_enabled: false,
         hide_ccs_import_button: false,
         payment_enabled: false,
         payment_balance_disabled: false,
@@ -389,6 +396,8 @@ export const useAppStore = defineStore('app', () => {
         model_square_enabled: false,
         risk_control_enabled: false,
         affiliate_enabled: false,
+        allow_user_view_error_requests: false,
+        usage_ip_geo_enabled: false,
       }
     }
 
@@ -470,6 +479,9 @@ export const useAppStore = defineStore('app', () => {
     backendModeEnabled,
     subscriptionEnabled,
     paymentBalanceDisabled,
+    compactHomeEnabled,
+    allowUserViewErrorRequests,
+    usageIPGeoEnabled,
     billingMode,
 
     // Actions

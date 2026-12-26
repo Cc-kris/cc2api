@@ -6015,6 +6015,24 @@
                 </div>
                 <Toggle v-model="form.hide_ccs_import_button" />
               </div>
+
+              <!-- Compact Home Enabled -->
+              <div
+                class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700"
+              >
+                <div>
+                  <label class="font-medium text-gray-900 dark:text-white">{{
+                    t("admin.settings.site.compactHomeEnabled")
+                  }}</label>
+                  <p class="text-sm text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.site.compactHomeEnabledHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  v-model="form.compact_home_enabled"
+                  data-testid="toggle-compact-home"
+                />
+              </div>
             </div>
           </div>
 
@@ -6186,6 +6204,24 @@
                     ></textarea>
                     <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
                       {{ t("admin.settings.customMenu.markdownContentHint") }}
+                    </p>
+                  </div>
+
+                  <!-- Hide Open in New Tab Button -->
+                  <div class="sm:col-span-2">
+                    <label
+                      class="inline-flex cursor-pointer items-center gap-2 text-sm text-gray-700 dark:text-gray-300"
+                    >
+                      <input
+                        v-model="item.hide_open_button"
+                        type="checkbox"
+                        class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500 dark:bg-dark-700"
+                        :data-testid="`custom-menu-hide-open-button-${index}`"
+                      />
+                      <span>{{ t("admin.settings.customMenu.hideOpenButton") }}</span>
+                    </label>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.customMenu.hideOpenButtonHint") }}
                     </p>
                   </div>
 
@@ -6762,6 +6798,51 @@
                 </p>
               </div>
               <Toggle v-model="form.group_usage_rollup_enabled" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.features.allowUserViewErrorRequests.title') }}
+            </h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.features.allowUserViewErrorRequests.description') }}
+            </p>
+          </div>
+          <div class="space-y-5 p-6">
+            <div class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.allowUserViewErrorRequests.enabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.allowUserViewErrorRequests.enabledHint') }}
+                </p>
+              </div>
+              <Toggle
+                v-model="form.allow_user_view_error_requests"
+                data-testid="toggle-allow-user-view-error-requests"
+              />
+            </div>
+
+            <div class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.usageIpGeo.enabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.usageIpGeo.enabledHint') }}
+                </p>
+                <p class="mt-1 text-xs text-amber-700 dark:text-amber-300">
+                  {{ t('admin.settings.features.usageIpGeo.privacyHint') }}
+                </p>
+              </div>
+              <Toggle
+                v-model="form.usage_ip_geo_enabled"
+                data-testid="toggle-usage-ip-geo-enabled"
+              />
             </div>
           </div>
         </div>
@@ -8422,8 +8503,12 @@
           <BackupSettings />
         </div>
 
-        <!-- Save Button -->
-        <div v-show="activeTab !== 'backup'" class="flex justify-end">
+        <!-- Sticky Save Bar -->
+        <div
+          v-show="activeTab !== 'backup'"
+          data-testid="settings-sticky-save-bar"
+          class="sticky bottom-4 z-20 flex justify-end rounded-2xl border border-gray-200/80 bg-white/90 px-4 py-3 shadow-lg backdrop-blur-md dark:border-dark-700/80 dark:bg-dark-800/90"
+        >
           <button
             type="submit"
             :disabled="saving || loadFailed"
@@ -8709,6 +8794,7 @@ const { copyToClipboard } = useClipboard();
 
 const loading = ref(true);
 const loadFailed = ref(false);
+const hasLoadedOnce = ref(false);
 const saving = ref(false);
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
@@ -8897,6 +8983,9 @@ type SettingsForm = Omit<
   // 系统全局平台限额 map；form 内始终归一化为全平台对象（模板非空绑定依赖此不变量）
   default_platform_quotas: DefaultPlatformQuotasMap;
   subscription_enabled: boolean;
+  compact_home_enabled: boolean;
+  allow_user_view_error_requests: boolean;
+  usage_ip_geo_enabled: boolean;
   affiliate_admin_recharge_enabled: boolean;
   payment_subscription_cny_conversion_enabled: boolean;
   payment_alipay_mobile_precreate_deep_link: boolean;
@@ -8958,6 +9047,7 @@ const form = reactive<SettingsForm>({
   contact_info: "",
   doc_url: "",
   home_content: "",
+  compact_home_enabled: false,
   backend_mode_enabled: false,
   hide_ccs_import_button: false,
   payment_enabled: false,
@@ -8999,6 +9089,7 @@ const form = reactive<SettingsForm>({
     content_md?: string;
     visibility: "user" | "admin";
     sort_order: number;
+    hide_open_button?: boolean;
   }>,
   custom_endpoints: [] as Array<{
     name: string;
@@ -9193,6 +9284,9 @@ const form = reactive<SettingsForm>({
   openai_team_linked_resolver_enabled: true,
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: false,
+  // Usage error visibility & IP geo lookup switches
+  allow_user_view_error_requests: false,
+  usage_ip_geo_enabled: false,
 });
 
 const confirmedOpenAIRemoteCompactionV2Enabled = ref(true);
@@ -9892,6 +9986,7 @@ function addMenuItem() {
     content_md: "",
     visibility: "user",
     sort_order: form.custom_menu_items.length,
+    hide_open_button: false,
   });
 }
 
@@ -10118,8 +10213,10 @@ const tencentCaptchaLinks = computed(() =>
 );
 
 async function loadSettings(): Promise<boolean> {
-  loading.value = true;
-  loadFailed.value = false;
+  if (!hasLoadedOnce.value) {
+    loading.value = true;
+    loadFailed.value = false;
+  }
   try {
     const settings = await adminAPI.settings.getSettings();
     settings.payment_load_balance_strategy =
@@ -10282,9 +10379,13 @@ async function loadSettings(): Promise<boolean> {
 
     // Load web search emulation config separately
     await loadWebSearchConfig();
+    hasLoadedOnce.value = true;
+    loadFailed.value = false;
     return true;
   } catch (error: unknown) {
-    loadFailed.value = true;
+    if (!hasLoadedOnce.value) {
+      loadFailed.value = true;
+    }
     appStore.showError(
       extractApiErrorMessage(error, t("admin.settings.failedToLoad")),
     );
@@ -10689,11 +10790,15 @@ async function saveSettings() {
       contact_info: form.contact_info,
       doc_url: form.doc_url,
       home_content: form.home_content,
+      compact_home_enabled: Boolean(form.compact_home_enabled),
       backend_mode_enabled: form.backend_mode_enabled,
       hide_ccs_import_button: form.hide_ccs_import_button,
       table_default_page_size: form.table_default_page_size,
       table_page_size_options: form.table_page_size_options,
-      custom_menu_items: form.custom_menu_items,
+      custom_menu_items: form.custom_menu_items.map((item) => ({
+        ...item,
+        hide_open_button: item.hide_open_button === true,
+      })),
       custom_endpoints: form.custom_endpoints,
       frontend_url: form.frontend_url,
       smtp_host: form.smtp_host,
@@ -10933,6 +11038,8 @@ async function saveSettings() {
       group_usage_rollup_enabled: form.group_usage_rollup_enabled,
       // Affiliate (邀请返利) feature switch
       affiliate_enabled: form.affiliate_enabled,
+      allow_user_view_error_requests: Boolean(form.allow_user_view_error_requests),
+      usage_ip_geo_enabled: Boolean(form.usage_ip_geo_enabled),
     };
 
     // 仅当 openai_fast_policy_settings 已成功从后端加载时才回写，
