@@ -126,4 +126,47 @@ describe('useAnnouncementStore', () => {
     expect(store.announcements[0].read_at).toBeNull()
     expect(store.unreadCount).toBe(1)
   })
+
+  it('does not skip popups when a concurrent fetch completes during slow dismissPopup', async () => {
+    vi.useFakeTimers()
+    try {
+      let resolveMarkRead!: () => void
+      markReadMock.mockReturnValueOnce(new Promise<void>((resolve) => { resolveMarkRead = resolve }))
+
+      const p1 = makeAnnouncement(1, { notify_mode: 'popup' })
+      const p2 = makeAnnouncement(2, { notify_mode: 'popup' })
+      const p3 = makeAnnouncement(3, { notify_mode: 'popup' })
+
+      const store = useAnnouncementStore()
+      // Initial fetch opens p1 (adding it to shownPopupIds) and queues p2
+      listMock.mockResolvedValueOnce([p1, p2])
+      await store.fetchAnnouncements(true)
+      expect(store.currentPopup?.id).toBe(1)
+
+      const dismissPromise = store.dismissPopup()
+      expect(store.currentPopup).toBeNull()
+
+      // Concurrent refresh arrives while markAsRead(1) is still in flight
+      listMock.mockResolvedValueOnce([p1, p2, p3])
+      await store.fetchAnnouncements(true)
+      // Must NOT prematurely open p2/p3 while dismissing
+      expect(store.currentPopup).toBeNull()
+
+      resolveMarkRead()
+      await dismissPromise
+
+      await vi.advanceTimersByTimeAsync(300)
+      expect(store.currentPopup?.id).toBe(2)
+
+      // Even if a popup is already open when a reset happens, pending timer must be cleared
+      markReadMock.mockResolvedValueOnce(undefined)
+      const secondDismiss = store.dismissPopup()
+      await secondDismiss
+      store.reset()
+      await vi.advanceTimersByTimeAsync(300)
+      expect(store.currentPopup).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

@@ -17,6 +17,9 @@ export const useAnnouncementStore = defineStore('announcements', () => {
   // Session-scoped dedup set — not reactive, used as plain lookup only
   let shownPopupIds = new Set<number>()
   let fetchGeneration = 0
+  let popupSequence = 0
+  let dismissing = false
+  let popupTimer: ReturnType<typeof setTimeout> | null = null
 
   // Getters
   const unreadCount = computed(() =>
@@ -64,12 +67,20 @@ export const useAnnouncementStore = defineStore('announcements', () => {
       }
     }
 
-    if (!currentPopup.value) {
+    if (!currentPopup.value && !dismissing && !popupTimer) {
       showNextPopup()
     }
   }
 
+  function clearPendingPopupTimer() {
+    if (popupTimer) {
+      clearTimeout(popupTimer)
+      popupTimer = null
+    }
+  }
+
   function showNextPopup() {
+    if (currentPopup.value || dismissing) return
     if (popupQueue.value.length === 0) {
       currentPopup.value = null
       return
@@ -81,13 +92,28 @@ export const useAnnouncementStore = defineStore('announcements', () => {
   async function dismissPopup(): Promise<boolean> {
     if (!currentPopup.value) return true
     const id = currentPopup.value.id
+    const seq = ++popupSequence
+    clearPendingPopupTimer()
     currentPopup.value = null
+    dismissing = true
 
-    const marked = await markAsRead(id)
+    let marked = false
+    try {
+      marked = await markAsRead(id)
+    } finally {
+      if (seq === popupSequence) {
+        dismissing = false
+      }
+    }
 
-    // Show next popup after a short delay
-    if (popupQueue.value.length > 0) {
-      setTimeout(() => showNextPopup(), 300)
+    // Show next popup after a short delay if nothing else opened or reset meanwhile
+    if (seq === popupSequence && !currentPopup.value && !dismissing && popupQueue.value.length > 0) {
+      clearPendingPopupTimer()
+      popupTimer = setTimeout(() => {
+        popupTimer = null
+        if (seq !== popupSequence || currentPopup.value || dismissing) return
+        showNextPopup()
+      }, 300)
     }
     return marked
   }
@@ -128,6 +154,9 @@ export const useAnnouncementStore = defineStore('announcements', () => {
 
   function reset() {
     fetchGeneration++
+    popupSequence++
+    dismissing = false
+    clearPendingPopupTimer()
     announcements.value = []
     error.value = null
     lastFetchTime.value = 0
