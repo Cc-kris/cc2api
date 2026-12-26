@@ -233,7 +233,7 @@ func normalizeProviderCallbackURLs(cfg map[string]string) {
 	if len(cfg) == 0 {
 		return
 	}
-	for _, key := range []string{"notifyUrl", "returnUrl", "notifyBaseUrl", "returnBaseUrl"} {
+	for _, key := range []string{"notifyUrl", "returnUrl", "notifyBaseUrl", "returnBaseUrl", "apiBase"} {
 		raw, ok := cfg[key]
 		if !ok {
 			continue

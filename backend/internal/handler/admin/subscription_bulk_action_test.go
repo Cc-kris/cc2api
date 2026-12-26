@@ -96,9 +96,9 @@ func TestSubscriptionBulkActionHandler_ReplaysWithoutRepeatingExtension(t *testi
 	expiresAt := time.Now().AddDate(0, 0, 30)
 	repo := &bulkActionHandlerSubscriptionRepo{
 		subs: map[int64]*service.UserSubscription{
-			1: {ID: 1, UserID: 1, GroupID: 10, ExpiresAt: expiresAt},
-			2: {ID: 2, UserID: 2, GroupID: 10, ExpiresAt: expiresAt},
-			3: {ID: 3, UserID: 3, GroupID: 10, ExpiresAt: expiresAt},
+			1: {ID: 1, UserID: 1, GroupID: 10, Status: service.SubscriptionStatusActive, ExpiresAt: expiresAt},
+			2: {ID: 2, UserID: 2, GroupID: 10, Status: service.SubscriptionStatusActive, ExpiresAt: expiresAt},
+			3: {ID: 3, UserID: 3, GroupID: 10, Status: service.SubscriptionStatusActive, ExpiresAt: expiresAt},
 		},
 	}
 	svc := service.NewSubscriptionService(nil, repo, nil, nil, nil)
@@ -150,7 +150,7 @@ func TestSubscriptionBulkActionHandler_ClientCancellationStillPersistsReplay(t *
 	expiresAt := time.Now().AddDate(0, 0, 30)
 	repo := &cancellationAwareBulkActionRepo{
 		bulkActionHandlerSubscriptionRepo: &bulkActionHandlerSubscriptionRepo{
-			subs: map[int64]*service.UserSubscription{1: {ID: 1, UserID: 1, GroupID: 10, ExpiresAt: expiresAt}},
+			subs: map[int64]*service.UserSubscription{1: {ID: 1, UserID: 1, GroupID: 10, Status: service.SubscriptionStatusActive, ExpiresAt: expiresAt}},
 		},
 		cancelRequest: cancel,
 	}

@@ -276,15 +276,16 @@ describe('AccountUsageCell', () => {
         ])
         expect(meters[0].get('div').classes()).toContain('bg-green-700')
         expect(meters[1].get('div').classes()).toContain('bg-red-700')
+        const resetNowLabel = locale === 'zh' ? '现在' : 'Now'
         expect(requests.text()).toContain('1m')
         expect(tokens.text()).toContain('3m')
-        expect(tokens.text()).not.toContain('现在')
+        expect(tokens.text()).not.toContain(resetNowLabel)
 
         // The request reset has arrived, but the empty token meter still has time left.
         await vi.advanceTimersByTimeAsync(60_000)
-        expect(requests.text()).toContain('现在')
+        expect(requests.text()).toContain(resetNowLabel)
         expect(tokens.text()).toContain('2m')
-        expect(tokens.text()).not.toContain('现在')
+        expect(tokens.text()).not.toContain(resetNowLabel)
         expect(getUsage).not.toHaveBeenCalled()
         expect(queryQuota).not.toHaveBeenCalled()
         expect(beginRowUpdate).not.toHaveBeenCalled()
