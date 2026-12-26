@@ -725,11 +725,14 @@ func (s *RedeemService) GetUserHistory(ctx context.Context, userID int64, limit 
 	return codes, nil
 }
 
-// reduceOrCancelSubscription 缩短订阅天数，剩余天数 <= 0 时取消订阅
+// reduceOrCancelSubscription 缩短订阅天数，扣减后到期时间 <= now 时取消订阅
 func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, groupID int64, reduceDays int, code string) error {
 	sub, err := s.subscriptionService.userSubRepo.GetByUserIDAndGroupID(ctx, userID, groupID)
 	if err != nil {
-		return ErrSubscriptionNotFound
+		if errors.Is(err, ErrSubscriptionNotFound) || dbent.IsNotFound(err) {
+			return ErrSubscriptionNotFound
+		}
+		return fmt.Errorf("get subscription for reduction: %w", err)
 	}
 
 	// Redemption already owns a transaction. Lock and reread the subscription
@@ -737,19 +740,32 @@ func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, 
 	// codes (or an administrator renewal) targeting the same subscription.
 	sub, err = s.subscriptionService.userSubRepo.GetByIDForUpdate(ctx, sub.ID)
 	if err != nil {
+		if errors.Is(err, ErrSubscriptionNotFound) || dbent.IsNotFound(err) {
+			return ErrSubscriptionNotFound
+		}
 		return fmt.Errorf("lock subscription for reduction: %w", err)
 	}
 
-	now := time.Now()
-	remaining := int(sub.ExpiresAt.Sub(now).Hours() / 24)
-	if remaining < 0 {
-		remaining = 0
+	if sub.DeletedAt != nil || sub.Status == SubscriptionStatusRevoked {
+		return infraerrors.BadRequest("SUBSCRIPTION_INVALID_STATUS", "cannot shorten a revoked subscription")
+	}
+	if sub.Status == SubscriptionStatusSuspended {
+		return ErrSubscriptionSuspended
+	}
+
+	now := s.subscriptionService.currentTime()
+	if sub.Status == SubscriptionStatusExpired || !sub.ExpiresAt.After(now) {
+		return infraerrors.BadRequest("CANNOT_SHORTEN_EXPIRED", "cannot shorten an expired subscription")
+	}
+	if sub.Status != SubscriptionStatusActive {
+		return infraerrors.BadRequest("SUBSCRIPTION_INVALID_STATUS", fmt.Sprintf("cannot shorten subscription with status %s", sub.Status))
 	}
 
 	notes := fmt.Sprintf("通过兑换码 %s 退款扣减 %d 天", code, reduceDays)
+	newExpiresAt := sub.ExpiresAt.Add(time.Duration(-reduceDays) * 24 * time.Hour)
 
-	if remaining <= reduceDays {
-		// 剩余天数不足，直接取消订阅
+	if !newExpiresAt.After(now) {
+		// 扣减后到期时间 <= 当前时间，直接取消订阅
 		if err := s.subscriptionService.userSubRepo.UpdateStatus(ctx, sub.ID, SubscriptionStatusExpired); err != nil {
 			return fmt.Errorf("cancel subscription: %w", err)
 		}
@@ -759,7 +775,6 @@ func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, 
 		}
 	} else {
 		// 缩短天数
-		newExpiresAt := sub.ExpiresAt.AddDate(0, 0, -reduceDays)
 		if err := s.subscriptionService.userSubRepo.ExtendExpiry(ctx, sub.ID, newExpiresAt); err != nil {
 			return fmt.Errorf("reduce subscription: %w", err)
 		}

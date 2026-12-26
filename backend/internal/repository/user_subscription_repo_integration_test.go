@@ -491,6 +491,45 @@ func (s *UserSubscriptionRepoSuite) TestActivateWindows_StaleActivationPreserves
 	s.Require().WithinDuration(manualResetAt, *got.MonthlyWindowStart, time.Microsecond)
 }
 
+func (s *UserSubscriptionRepoSuite) TestActivateWindows_PartialNullFillsMissingPreservesExisting() {
+	user := s.mustCreateUser("activate-partial@test.com", service.RoleUser)
+	group := s.mustCreateGroup("g-activate-partial")
+	manualDaily := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
+		c.SetDailyWindowStart(manualDaily)
+	})
+
+	dailyStart := time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC)
+	activateAt := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	s.Require().NoError(s.repo.ActivateWindows(s.ctx, sub.ID, dailyStart, activateAt))
+
+	got, err := s.repo.GetByID(s.ctx, sub.ID)
+	s.Require().NoError(err)
+	s.Require().NotNil(got.DailyWindowStart)
+	s.Require().NotNil(got.WeeklyWindowStart)
+	s.Require().NotNil(got.MonthlyWindowStart)
+	s.Require().WithinDuration(manualDaily, *got.DailyWindowStart, time.Microsecond, "existing daily window must be preserved")
+	s.Require().WithinDuration(activateAt, *got.WeeklyWindowStart, time.Microsecond, "NULL weekly window must be initialized")
+	s.Require().WithinDuration(activateAt, *got.MonthlyWindowStart, time.Microsecond, "NULL monthly window must be initialized")
+}
+
+func (s *UserSubscriptionRepoSuite) TestActivateWindows_ExpiredRefusesActivation() {
+	user := s.mustCreateUser("activate-expired@test.com", service.RoleUser)
+	group := s.mustCreateGroup("g-activate-expired")
+	expiredAt := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	sub := s.mustCreateSubscription(user.ID, group.ID, func(c *dbent.UserSubscriptionCreate) {
+		c.SetExpiresAt(expiredAt)
+	})
+
+	s.Require().NoError(s.repo.ActivateWindows(s.ctx, sub.ID, time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), expiredAt))
+
+	got, err := s.repo.GetByID(s.ctx, sub.ID)
+	s.Require().NoError(err)
+	s.Require().Nil(got.DailyWindowStart)
+	s.Require().Nil(got.WeeklyWindowStart)
+	s.Require().Nil(got.MonthlyWindowStart)
+}
+
 func (s *UserSubscriptionRepoSuite) TestResetDailyUsage() {
 	user := s.mustCreateUser("resetd@test.com", service.RoleUser)
 	group := s.mustCreateGroup("g-resetd")

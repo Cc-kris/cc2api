@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
@@ -453,4 +455,30 @@ func TestUpdatePaymentConfig_NotifiesPublicSettingsCache(t *testing.T) {
 
 func paymentConfigStrPtr(value string) *string {
 	return &value
+}
+
+func TestPaymentConfigService_GetGroupInfoMapPropagatesDBError(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	queryErr := errors.New("groups table unavailable")
+	mock.ExpectQuery(`SELECT .* FROM "groups"`).WillReturnError(queryErr)
+	mock.ExpectQuery(`SELECT .* FROM "groups"`).WillReturnError(queryErr)
+
+	entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	svc := &PaymentConfigService{entClient: entClient}
+	plans := []*dbent.SubscriptionPlan{{ID: 1, GroupID: 7}}
+
+	if _, err := svc.GetGroupInfoMap(context.Background(), plans); !errors.Is(err, queryErr) {
+		t.Fatalf("GetGroupInfoMap err = %v, want %v", err, queryErr)
+	}
+	if _, err := svc.GetGroupPlatformMap(context.Background(), plans); !errors.Is(err, queryErr) {
+		t.Fatalf("GetGroupPlatformMap err = %v, want %v", err, queryErr)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sqlmock expectations: %v", err)
+	}
 }

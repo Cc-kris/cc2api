@@ -90,6 +90,19 @@ func (r *userSubscriptionRepository) GetByIDIncludeDeleted(ctx context.Context, 
 	return userSubscriptionEntityToServicePreserveStatus(m), nil
 }
 
+func (r *userSubscriptionRepository) GetByIDIncludeDeletedForUpdate(ctx context.Context, id int64) (*service.UserSubscription, error) {
+	client := clientFromContext(ctx, r.client)
+	queryCtx := mixins.SkipSoftDelete(ctx)
+	m, err := client.UserSubscription.Query().
+		Where(usersubscription.IDEQ(id)).
+		ForUpdate().
+		Only(queryCtx)
+	if err != nil {
+		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
+	}
+	return userSubscriptionEntityToServicePreserveStatus(m), nil
+}
+
 // GetByIDForUpdate 加行锁读取订阅；必须在事务内调用才有串行化效果。
 func (r *userSubscriptionRepository) GetByIDForUpdate(ctx context.Context, id int64) (*service.UserSubscription, error) {
 	client := clientFromContext(ctx, r.client)
@@ -172,13 +185,29 @@ func (r *userSubscriptionRepository) Delete(ctx context.Context, id int64) error
 func (r *userSubscriptionRepository) Restore(ctx context.Context, subscriptionID int64, restoredStatus string) (*service.UserSubscription, error) {
 	client := clientFromContext(ctx, r.client)
 	queryCtx := mixins.SkipSoftDelete(ctx)
-	_, err := client.UserSubscription.UpdateOneID(subscriptionID).
+	affected, err := client.UserSubscription.Update().
+		Where(
+			usersubscription.IDEQ(subscriptionID),
+			usersubscription.DeletedAtNotNil(),
+		).
 		SetStatus(restoredStatus).
 		ClearDeletedAt().
 		SetUpdatedAt(time.Now()).
 		Save(queryCtx)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, service.ErrSubscriptionRestoreConflict)
+	}
+	if affected == 0 {
+		exists, existErr := client.UserSubscription.Query().
+			Where(usersubscription.IDEQ(subscriptionID)).
+			Exist(queryCtx)
+		if existErr != nil {
+			return nil, translatePersistenceError(existErr, service.ErrSubscriptionNotFound, nil)
+		}
+		if !exists {
+			return nil, service.ErrSubscriptionNotFound
+		}
+		return nil, service.ErrSubscriptionNotRevoked
 	}
 	return r.GetByID(ctx, subscriptionID)
 }
@@ -370,19 +399,34 @@ func (r *userSubscriptionRepository) UpdateNotes(ctx context.Context, subscripti
 }
 
 func (r *userSubscriptionRepository) ActivateWindows(ctx context.Context, id int64, dailyStart, periodicStart time.Time) error {
+	const activateSQL = `
+		UPDATE user_subscriptions
+		SET
+			daily_window_start = COALESCE(daily_window_start, $1),
+			weekly_window_start = COALESCE(weekly_window_start, $2),
+			monthly_window_start = COALESCE(monthly_window_start, $2),
+			updated_at = NOW()
+		WHERE id = $3
+			AND deleted_at IS NULL
+			AND status = 'active'
+			AND expires_at > $2
+			AND (
+				daily_window_start IS NULL
+				OR weekly_window_start IS NULL
+				OR monthly_window_start IS NULL
+			)
+	`
+
 	client := clientFromContext(ctx, r.client)
-	n, err := client.UserSubscription.Update().
-		Where(
-			usersubscription.IDEQ(id),
-			usersubscription.DailyWindowStartIsNil(),
-			usersubscription.WeeklyWindowStartIsNil(),
-			usersubscription.MonthlyWindowStartIsNil(),
-		).
-		SetDailyWindowStart(dailyStart).
-		SetWeeklyWindowStart(periodicStart).
-		SetMonthlyWindowStart(periodicStart).
-		Save(ctx)
-	return r.translateConditionalWindowReset(ctx, client, id, n, err)
+	result, err := client.ExecContext(ctx, activateSQL, dailyStart, periodicStart, id)
+	if err != nil {
+		return translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	return r.translateConditionalWindowReset(ctx, client, id, int(affected), nil)
 }
 
 func (r *userSubscriptionRepository) ResetUsageWindows(ctx context.Context, id int64, resetDaily, resetWeekly, resetMonthly bool, dailyStart, periodicStart time.Time) error {

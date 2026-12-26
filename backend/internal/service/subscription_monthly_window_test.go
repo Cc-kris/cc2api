@@ -14,8 +14,10 @@ import (
 
 type activateWindowUserSubRepo struct {
 	userSubRepoNoop
+	activateCalls int
 	dailyStart    time.Time
 	periodicStart time.Time
+	fresh         *UserSubscription
 }
 
 type monthlyResetUserSubRepo struct {
@@ -31,9 +33,18 @@ func (r *monthlyResetUserSubRepo) ResetMonthlyUsage(_ context.Context, _ int64, 
 }
 
 func (r *activateWindowUserSubRepo) ActivateWindows(_ context.Context, _ int64, dailyStart, periodicStart time.Time) error {
+	r.activateCalls++
 	r.dailyStart = dailyStart
 	r.periodicStart = periodicStart
 	return nil
+}
+
+func (r *activateWindowUserSubRepo) GetByID(_ context.Context, _ int64) (*UserSubscription, error) {
+	if r.fresh == nil {
+		return nil, ErrSubscriptionNotFound
+	}
+	cp := *r.fresh
+	return &cp, nil
 }
 
 func TestDelayedFirstUseAnchorsMonthlyWindowAtActivation(t *testing.T) {
@@ -261,4 +272,101 @@ func TestAutomaticWindowPreservesExactMidnightManualAnchor(t *testing.T) {
 
 	require.True(t, ok)
 	require.Equal(t, manualAnchor.Add(30*24*time.Hour), resetAt)
+}
+
+func TestCheckAndActivateWindow_RefusesExpiredSubscriptionAtPeriodEnd(t *testing.T) {
+	startsAt := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+	expiresAt := startsAt.Add(30 * 24 * time.Hour)
+
+	for _, tc := range []struct {
+		name   string
+		now    time.Time
+		status string
+	}{
+		{name: "exact_expiry", now: expiresAt, status: SubscriptionStatusActive},
+		{name: "past_expiry", now: expiresAt.Add(time.Second), status: SubscriptionStatusActive},
+		{name: "suspended", now: startsAt.Add(time.Hour), status: SubscriptionStatusSuspended},
+		{name: "expired_status", now: startsAt.Add(time.Hour), status: SubscriptionStatusExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &activateWindowUserSubRepo{}
+			svc := NewSubscriptionService(groupRepoNoop{}, repo, nil, nil, nil)
+			svc.now = func() time.Time { return tc.now }
+			sub := &UserSubscription{
+				ID:        10,
+				StartsAt:  startsAt,
+				ExpiresAt: expiresAt,
+				Status:    tc.status,
+			}
+
+			require.NoError(t, svc.CheckAndActivateWindow(context.Background(), sub))
+			require.Zero(t, repo.activateCalls, "expired or non-active subscription must not activate windows")
+		})
+	}
+}
+
+func TestCheckAndActivateWindow_PartialNullWindowsInitializesMissing(t *testing.T) {
+	startsAt := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+	existingDaily := time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 7, 2, 14, 0, 0, 0, time.UTC)
+
+	repo := &activateWindowUserSubRepo{}
+	svc := NewSubscriptionService(groupRepoNoop{}, repo, nil, nil, nil)
+	svc.now = func() time.Time { return now }
+
+	// Admin reset daily window before first use: weekly and monthly are still NULL.
+	sub := &UserSubscription{
+		ID:               11,
+		StartsAt:         startsAt,
+		ExpiresAt:        startsAt.Add(30 * 24 * time.Hour),
+		Status:           SubscriptionStatusActive,
+		DailyWindowStart: &existingDaily,
+	}
+
+	weeklyLimit := 50.0
+	needsMaint, err := svc.ValidateAndCheckLimits(sub, &Group{WeeklyLimitUSD: &weeklyLimit})
+	require.NoError(t, err)
+	require.True(t, needsMaint, "partial NULL weekly window with weekly limit must trigger maintenance")
+
+	require.NoError(t, svc.CheckAndActivateWindow(context.Background(), sub))
+	require.Equal(t, 1, repo.activateCalls)
+	require.Equal(t, timezone.StartOfDay(now), repo.dailyStart)
+	require.Equal(t, now, repo.periodicStart)
+}
+
+func TestEnsureWindowMaintenance_CASLoserReReadsWinnerSnapshot(t *testing.T) {
+	now := time.Date(2026, 7, 2, 14, 0, 0, 0, time.UTC)
+	winnerDaily := time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC)
+	winnerPeriodic := time.Date(2026, 7, 2, 13, 55, 0, 0, time.UTC)
+
+	staleSub := &UserSubscription{
+		ID:        12,
+		UserID:    100,
+		GroupID:   200,
+		StartsAt:  now.Add(-time.Hour),
+		ExpiresAt: now.Add(30 * 24 * time.Hour),
+		Status:    SubscriptionStatusActive,
+	}
+	winnerSnapshot := &UserSubscription{
+		ID:                 12,
+		UserID:             100,
+		GroupID:            200,
+		StartsAt:           staleSub.StartsAt,
+		ExpiresAt:          staleSub.ExpiresAt,
+		Status:             SubscriptionStatusActive,
+		DailyWindowStart:   &winnerDaily,
+		WeeklyWindowStart:  &winnerPeriodic,
+		MonthlyWindowStart: &winnerPeriodic,
+		DailyUsageUSD:      8.5,
+	}
+
+	repo := &activateWindowUserSubRepo{fresh: winnerSnapshot}
+	svc := NewSubscriptionService(groupRepoNoop{}, repo, nil, nil, nil)
+	svc.now = func() time.Time { return now }
+
+	refreshed, err := svc.EnsureWindowMaintenance(context.Background(), staleSub)
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.activateCalls)
+	require.Equal(t, winnerPeriodic, *refreshed.WeeklyWindowStart, "CAS loser must return winner persisted window anchor")
+	require.Equal(t, 8.5, refreshed.DailyUsageUSD, "CAS loser must see winner accrued usage from fresh DB read")
 }

@@ -67,6 +67,22 @@ func (s *UserSubscription) IsWindowActivated() bool {
 	return s.DailyWindowStart != nil || s.WeeklyWindowStart != nil || s.MonthlyWindowStart != nil
 }
 
+func (s *UserSubscription) hasUnactivatedWindows() bool {
+	return s.DailyWindowStart == nil || s.WeeklyWindowStart == nil || s.MonthlyWindowStart == nil
+}
+
+func (s *UserSubscription) needsWindowActivationForGroup(group *Group) bool {
+	if !s.IsWindowActivated() {
+		return true
+	}
+	if group == nil {
+		return false
+	}
+	return (group.HasDailyLimit() && s.DailyWindowStart == nil) ||
+		(group.HasWeeklyLimit() && s.WeeklyWindowStart == nil) ||
+		(group.HasMonthlyLimit() && s.MonthlyWindowStart == nil)
+}
+
 func (s *UserSubscription) HasOneTimeDailyQuota() bool {
 	if s == nil || s.StartsAt.IsZero() || s.ExpiresAt.IsZero() {
 		return false

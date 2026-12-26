@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -664,6 +666,193 @@ func TestAssignSubscriptionGroupTypeValidation(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Equal(t, infraerrors.Code(ErrGroupNotSubscriptionType), infraerrors.Code(err))
+}
+
+type staleVsLockedAssignRepo struct {
+	userSubRepoNoop
+
+	mu          sync.Mutex
+	stale       UserSubscription
+	current     UserSubscription
+	updateCalls atomic.Int32
+	lockReads   atomic.Int32
+	onUpdate    func(*UserSubscription)
+}
+
+func (r *staleVsLockedAssignRepo) ExistsByUserIDAndGroupID(context.Context, int64, int64) (bool, error) {
+	return true, nil
+}
+
+func (r *staleVsLockedAssignRepo) GetByUserIDAndGroupID(context.Context, int64, int64) (*UserSubscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := r.stale
+	return &cp, nil
+}
+
+func (r *staleVsLockedAssignRepo) GetByID(context.Context, int64) (*UserSubscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := r.current
+	return &cp, nil
+}
+
+func (r *staleVsLockedAssignRepo) GetByIDForUpdate(context.Context, int64) (*UserSubscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lockReads.Add(1)
+	cp := r.current
+	return &cp, nil
+}
+
+func (r *staleVsLockedAssignRepo) Update(_ context.Context, sub *UserSubscription) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.updateCalls.Add(1)
+	r.current = *sub
+	if r.onUpdate != nil {
+		r.onUpdate(&r.current)
+	}
+	return nil
+}
+
+func TestAssignSubscription_ConcurrentExpiredAssignmentsRenewOnceWithoutClobbering(t *testing.T) {
+	now1 := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	now2 := now1.Add(5 * time.Minute)
+	oldStart := now1.AddDate(0, 0, -40)
+	expired := UserSubscription{
+		ID:              88,
+		UserID:          1088,
+		GroupID:         1,
+		StartsAt:        oldStart,
+		ExpiresAt:       oldStart.AddDate(0, 0, 30),
+		Status:          SubscriptionStatusExpired,
+		DailyUsageUSD:   9,
+		WeeklyUsageUSD:  9,
+		MonthlyUsageUSD: 9,
+		Notes:           "assign-same",
+	}
+
+	// Simulate two concurrent callers that both read expired outside the lock;
+	// after the first renews and usage accrues, the second must re-validate under
+	// FOR UPDATE and NOT overwrite validity or usage.
+	repo := &staleVsLockedAssignRepo{
+		stale:   expired,
+		current: expired,
+		onUpdate: func(cur *UserSubscription) {
+			// Simulate usage accrued right after the first renewal commits.
+			cur.DailyUsageUSD = 4.25
+		},
+	}
+	var callNum atomic.Int32
+	groupRepo := &subscriptionGroupRepoStub{group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription}}
+	svc := NewSubscriptionService(groupRepo, repo, nil, nil, nil)
+	svc.now = func() time.Time {
+		if callNum.Add(1) <= 2 {
+			return now1
+		}
+		return now2
+	}
+
+	first, err := svc.AssignSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       1088,
+		GroupID:      1,
+		ValidityDays: 30,
+		Notes:        "assign-same",
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), repo.updateCalls.Load())
+	require.Equal(t, now1, first.StartsAt)
+	require.Equal(t, now1.AddDate(0, 0, 30), first.ExpiresAt)
+	require.Equal(t, 4.25, first.DailyUsageUSD)
+
+	// Second call still receives the stale expired row before locking, but post-lock sees active.
+	second, err := svc.AssignSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       1088,
+		GroupID:      1,
+		ValidityDays: 30,
+		Notes:        "assign-same",
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), repo.updateCalls.Load(), "second caller must not re-renew or overwrite active subscription")
+	require.Equal(t, now1, second.StartsAt)
+	require.Equal(t, now1.AddDate(0, 0, 30), second.ExpiresAt)
+	require.Equal(t, 4.25, second.DailyUsageUSD, "accrued usage must not be zeroed")
+}
+
+func TestAssignSubscription_PostLockInterleavedSuspendAndExtend(t *testing.T) {
+	now := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	oldStart := now.AddDate(0, 0, -40)
+	staleExpired := UserSubscription{
+		ID:        89,
+		UserID:    1089,
+		GroupID:   1,
+		StartsAt:  oldStart,
+		ExpiresAt: oldStart.AddDate(0, 0, 30),
+		Status:    SubscriptionStatusExpired,
+		Notes:     "note-a",
+	}
+	groupRepo := &subscriptionGroupRepoStub{group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription}}
+
+	t.Run("interleaved_suspend_is_not_revived", func(t *testing.T) {
+		suspended := staleExpired
+		suspended.Status = SubscriptionStatusSuspended
+		suspended.DailyUsageUSD = 3.5
+		repo := &staleVsLockedAssignRepo{stale: staleExpired, current: suspended}
+		svc := NewSubscriptionService(groupRepo, repo, nil, nil, nil)
+		svc.now = func() time.Time { return now }
+
+		// Matching semantics returns suspended unchanged without reviving.
+		got, err := svc.AssignSubscription(context.Background(), &AssignSubscriptionInput{
+			UserID:       1089,
+			GroupID:      1,
+			ValidityDays: 30,
+			Notes:        "note-a",
+		})
+		require.NoError(t, err)
+		require.Equal(t, SubscriptionStatusSuspended, got.Status)
+		require.Equal(t, 3.5, got.DailyUsageUSD)
+		require.Zero(t, repo.updateCalls.Load())
+
+		// Mismatching semantics returns conflict without reviving.
+		_, err = svc.AssignSubscription(context.Background(), &AssignSubscriptionInput{
+			UserID:       1089,
+			GroupID:      1,
+			ValidityDays: 30,
+			Notes:        "different-note",
+		})
+		require.Error(t, err)
+		require.Equal(t, "SUBSCRIPTION_ASSIGN_CONFLICT", infraerrorsReason(err))
+		require.Zero(t, repo.updateCalls.Load())
+	})
+
+	t.Run("interleaved_extend_is_not_overwritten", func(t *testing.T) {
+		extended := UserSubscription{
+			ID:            89,
+			UserID:        1089,
+			GroupID:       1,
+			StartsAt:      now,
+			ExpiresAt:     now.AddDate(0, 0, 60),
+			Status:        SubscriptionStatusActive,
+			DailyUsageUSD: 7.2,
+			Notes:         "note-a",
+		}
+		repo := &staleVsLockedAssignRepo{stale: staleExpired, current: extended}
+		svc := NewSubscriptionService(groupRepo, repo, nil, nil, nil)
+		svc.now = func() time.Time { return now }
+
+		_, err := svc.AssignSubscription(context.Background(), &AssignSubscriptionInput{
+			UserID:       1089,
+			GroupID:      1,
+			ValidityDays: 30,
+			Notes:        "note-a",
+		})
+		require.Error(t, err)
+		require.Equal(t, "SUBSCRIPTION_ASSIGN_CONFLICT", infraerrorsReason(err))
+		require.Zero(t, repo.updateCalls.Load())
+		require.Equal(t, extended.ExpiresAt, repo.current.ExpiresAt)
+		require.Equal(t, 7.2, repo.current.DailyUsageUSD)
+	})
 }
 
 func strconvFormatInt(v int64) string {

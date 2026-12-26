@@ -90,31 +90,37 @@ type PlanGroupInfo struct {
 }
 
 // GetGroupPlatformMap returns a map of group_id → platform for the given plans.
-func (s *PaymentConfigService) GetGroupPlatformMap(ctx context.Context, plans []*dbent.SubscriptionPlan) map[int64]string {
-	info := s.GetGroupInfoMap(ctx, plans)
+func (s *PaymentConfigService) GetGroupPlatformMap(ctx context.Context, plans []*dbent.SubscriptionPlan) (map[int64]string, error) {
+	info, err := s.GetGroupInfoMap(ctx, plans)
+	if err != nil {
+		return nil, err
+	}
 	m := make(map[int64]string, len(info))
 	for id, gi := range info {
 		m[id] = gi.Platform
 	}
-	return m
+	return m, nil
 }
 
 // GetGroupInfoMap returns a map of group_id → PlanGroupInfo for the given plans.
-func (s *PaymentConfigService) GetGroupInfoMap(ctx context.Context, plans []*dbent.SubscriptionPlan) map[int64]PlanGroupInfo {
+func (s *PaymentConfigService) GetGroupInfoMap(ctx context.Context, plans []*dbent.SubscriptionPlan) (map[int64]PlanGroupInfo, error) {
 	ids := make([]int64, 0, len(plans))
 	seen := make(map[int64]bool)
 	for _, p := range plans {
+		if p == nil {
+			continue
+		}
 		if !seen[p.GroupID] {
 			seen[p.GroupID] = true
 			ids = append(ids, p.GroupID)
 		}
 	}
 	if len(ids) == 0 {
-		return nil
+		return map[int64]PlanGroupInfo{}, nil
 	}
 	groups, err := s.entClient.Group.Query().Where(group.IDIn(ids...)).All(ctx)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("query groups for subscription plans: %w", err)
 	}
 	m := make(map[int64]PlanGroupInfo, len(groups))
 	for _, g := range groups {
@@ -132,7 +138,7 @@ func (s *PaymentConfigService) GetGroupInfoMap(ctx context.Context, plans []*dbe
 			PeakRateMultiplier: g.PeakRateMultiplier,
 		}
 	}
-	return m
+	return m, nil
 }
 
 func (s *PaymentConfigService) ListPlans(ctx context.Context) ([]*dbent.SubscriptionPlan, error) {

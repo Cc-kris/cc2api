@@ -4395,8 +4395,8 @@ func (s *adminServiceImpl) GenerateRedeemCodes(ctx context.Context, input *Gener
 		if input.GroupID == nil {
 			return nil, errors.New("group_id is required for subscription type")
 		}
-		if input.ValidityDays > MaxValidityDays {
-			return nil, infraerrors.BadRequest("REDEEM_CODE_VALIDITY_DAYS_INVALID", fmt.Sprintf("validity_days cannot exceed %d", MaxValidityDays))
+		if input.ValidityDays < -MaxValidityDays || input.ValidityDays > MaxValidityDays {
+			return nil, infraerrors.BadRequest("REDEEM_CODE_VALIDITY_DAYS_INVALID", fmt.Sprintf("validity_days must be between %d and %d", -MaxValidityDays, MaxValidityDays))
 		}
 		// 验证分组存在且为订阅类型
 		group, err := s.groupRepo.GetByID(ctx, *input.GroupID)
@@ -4425,7 +4425,7 @@ func (s *adminServiceImpl) GenerateRedeemCodes(ctx context.Context, input *Gener
 		if input.Type == RedeemTypeSubscription {
 			code.GroupID = input.GroupID
 			code.ValidityDays = input.ValidityDays
-			if code.ValidityDays <= 0 {
+			if code.ValidityDays == 0 {
 				code.ValidityDays = 30 // 默认30天
 			}
 		}

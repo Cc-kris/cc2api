@@ -202,7 +202,11 @@ func (h *PaymentHandler) ListPlans(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	groupInfo := h.configService.GetGroupInfoMap(c.Request.Context(), plans)
+	groupInfo, err := h.configService.GetGroupInfoMap(c.Request.Context(), plans)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	response.Success(c, adminSubscriptionPlansForResponse(plans, groupInfo))
 }
 
@@ -211,16 +215,16 @@ type AdminSubscriptionPlanResult struct {
 	GroupID         int64     `json:"group_id"`
 	GroupPlatform   string    `json:"group_platform,omitempty"`
 	GroupName       string    `json:"group_name,omitempty"`
-	RateMultiplier  float64   `json:"rate_multiplier,omitempty"`
+	RateMultiplier  float64   `json:"rate_multiplier"`
 	DailyLimitUSD   *float64  `json:"daily_limit_usd,omitempty"`
 	WeeklyLimitUSD  *float64  `json:"weekly_limit_usd,omitempty"`
 	MonthlyLimitUSD *float64  `json:"monthly_limit_usd,omitempty"`
-	ModelScopes     []string  `json:"supported_model_scopes,omitempty"`
+	ModelScopes     []string  `json:"supported_model_scopes"`
 	Name            string    `json:"name"`
 	Description     string    `json:"description"`
 	Price           float64   `json:"price"`
 	OriginalPrice   *float64  `json:"original_price,omitempty"`
-	Currency        string    `json:"currency,omitempty"`
+	Currency        string    `json:"currency"`
 	ValidityDays    int       `json:"validity_days"`
 	ValidityUnit    string    `json:"validity_unit"`
 	Features        string    `json:"features"`
@@ -238,6 +242,10 @@ func adminSubscriptionPlansForResponse(plans []*dbent.SubscriptionPlan, groupInf
 			continue
 		}
 		gi := groupInfo[p.GroupID]
+		modelScopes := []string{}
+		if len(gi.ModelScopes) > 0 {
+			modelScopes = append(modelScopes, gi.ModelScopes...)
+		}
 		result = append(result, AdminSubscriptionPlanResult{
 			ID:              int64(p.ID),
 			GroupID:         p.GroupID,
@@ -247,7 +255,7 @@ func adminSubscriptionPlansForResponse(plans []*dbent.SubscriptionPlan, groupInf
 			DailyLimitUSD:   gi.DailyLimitUSD,
 			WeeklyLimitUSD:  gi.WeeklyLimitUSD,
 			MonthlyLimitUSD: gi.MonthlyLimitUSD,
-			ModelScopes:     gi.ModelScopes,
+			ModelScopes:     modelScopes,
 			Name:            p.Name,
 			Description:     p.Description,
 			Price:           p.Price,

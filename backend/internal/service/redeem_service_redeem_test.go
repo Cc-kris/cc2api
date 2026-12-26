@@ -197,6 +197,58 @@ func TestAdminGenerateRedeemCodes_EnforcesMaxValidityDays(t *testing.T) {
 	require.Equal(t, "REDEEM_CODE_VALIDITY_DAYS_INVALID", infraerrors.Reason(err))
 }
 
+func TestAdminGenerateRedeemCodes_PreservesNegativeAndDefaultsZero(t *testing.T) {
+	groupID := int64(5)
+	groupRepo := &subscriptionGroupRepoStub{group: &Group{ID: groupID, SubscriptionType: SubscriptionTypeSubscription}}
+	redeemRepo := &adminRedeemGenRepoStub{}
+	svc := &adminServiceImpl{
+		groupRepo:      groupRepo,
+		redeemCodeRepo: redeemRepo,
+	}
+
+	// Negative refund days must be preserved, never silently converted to +30.
+	negCodes, err := svc.GenerateRedeemCodes(context.Background(), &GenerateRedeemCodesInput{
+		Count:        1,
+		Type:         RedeemTypeSubscription,
+		GroupID:      &groupID,
+		ValidityDays: -5,
+	})
+	require.NoError(t, err)
+	require.Len(t, negCodes, 1)
+	require.Equal(t, -5, negCodes[0].ValidityDays)
+
+	// Zero defaults to 30 days.
+	defaultCodes, err := svc.GenerateRedeemCodes(context.Background(), &GenerateRedeemCodesInput{
+		Count:        1,
+		Type:         RedeemTypeSubscription,
+		GroupID:      &groupID,
+		ValidityDays: 0,
+	})
+	require.NoError(t, err)
+	require.Len(t, defaultCodes, 1)
+	require.Equal(t, 30, defaultCodes[0].ValidityDays)
+
+	// Lower boundary -MaxValidityDays allowed; below -MaxValidityDays rejected.
+	minCodes, err := svc.GenerateRedeemCodes(context.Background(), &GenerateRedeemCodesInput{
+		Count:        1,
+		Type:         RedeemTypeSubscription,
+		GroupID:      &groupID,
+		ValidityDays: -MaxValidityDays,
+	})
+	require.NoError(t, err)
+	require.Equal(t, -MaxValidityDays, minCodes[0].ValidityDays)
+
+	_, err = svc.GenerateRedeemCodes(context.Background(), &GenerateRedeemCodesInput{
+		Count:        1,
+		Type:         RedeemTypeSubscription,
+		GroupID:      &groupID,
+		ValidityDays: -MaxValidityDays - 1,
+	})
+	require.Error(t, err)
+	require.True(t, infraerrors.IsBadRequest(err))
+	require.Equal(t, "REDEEM_CODE_VALIDITY_DAYS_INVALID", infraerrors.Reason(err))
+}
+
 type promoUpdateRepoStub struct {
 	PromoCodeRepository
 	stored  *PromoCode

@@ -3,9 +3,13 @@
 package repository
 
 import (
+	"context"
 	"math"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,4 +78,40 @@ func TestRedeemLockKey(t *testing.T) {
 			require.Equal(t, tc.expected, got)
 		})
 	}
+}
+
+func TestRedeemCache_GetRedeemAttemptCountRepairsMissingTTLWithoutIncrement(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cache := NewRedeemCache(rdb)
+	ctx := context.Background()
+	userID := int64(42)
+	key := redeemRateLimitKey(userID)
+
+	// Missing key returns 0 without creating it.
+	count, err := cache.GetRedeemAttemptCount(ctx, userID)
+	require.NoError(t, err)
+	require.Equal(t, 0, count)
+	require.False(t, mr.Exists(key))
+
+	// Seed a permanently-locked key (count = 30, PTTL == -1 / no TTL).
+	require.NoError(t, mr.Set(key, "30"))
+	require.Equal(t, time.Duration(0), mr.TTL(key), "key should start with no TTL")
+
+	count, err = cache.GetRedeemAttemptCount(ctx, userID)
+	require.NoError(t, err)
+	require.Equal(t, 30, count, "read check must return exact count without incrementing")
+
+	repairedTTL := mr.TTL(key)
+	require.Greater(t, repairedTTL, 9*time.Minute, "missing TTL must be repaired to fixed window")
+	require.LessOrEqual(t, repairedTTL, redeemRateLimitWindow)
+
+	// Existing TTL must be preserved (fixed window, not sliding).
+	mr.SetTTL(key, 2*time.Minute)
+	count, err = cache.GetRedeemAttemptCount(ctx, userID)
+	require.NoError(t, err)
+	require.Equal(t, 30, count)
+	require.LessOrEqual(t, mr.TTL(key), 2*time.Minute, "existing TTL must not be extended on read")
 }
