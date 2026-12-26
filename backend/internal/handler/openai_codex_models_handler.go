@@ -190,6 +190,13 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to complete Codex models manifest")
 			return
 		}
+		if err := h.gatewayService.FilterRemoteCodexModelsManifestByAccountMapping(manifest, account, apiKey.Group); err != nil {
+			if c.Request.Context().Err() != nil {
+				return
+			}
+			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to filter Codex models manifest")
+			return
+		}
 		// OpenAI 的 ETag 在退役过滤之后才最终确定，因此这里不让 Merge 提前做 304 判定。
 		mergeIfNoneMatch := ifNoneMatch
 		if apiKey.Group.Platform == service.PlatformOpenAI {

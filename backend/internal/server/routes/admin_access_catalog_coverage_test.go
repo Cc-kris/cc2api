@@ -199,7 +199,10 @@ var fullAccessOnlyRoutes = map[string]struct{}{
 	"PUT /api/v1/admin/groups/:id/composite-routes/:route_id":    {},
 	"DELETE /api/v1/admin/groups/:id/composite-routes/:route_id": {},
 
-	// 11. 代理写操作与导入导出、卡密、风控、规则/模板/属性/清理等管理路由（上游未纳入 scoped 目录）
+	// 11. 订阅高危批量操作（一次最多 500 条且混含延期/撤销/重置，仅全权密钥或 JWT 管理员可访问）
+	"POST /api/v1/admin/subscriptions/bulk-action": {},
+
+	// 12. 代理写操作与导入导出、卡密、风控、规则/模板/属性/清理等管理路由（上游未纳入 scoped 目录）
 	"GET /api/v1/admin/proxies/data":                       {},
 	"POST /api/v1/admin/proxies/data":                      {},
 	"POST /api/v1/admin/proxies":                           {},

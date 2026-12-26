@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +55,9 @@ func mergeCodexModelsManifestBodies(bodies [][]byte) ([]byte, error) {
 	mergedModels := make([]json.RawMessage, 0, len(bodies)*8)
 	seenSlug := make(map[string]struct{})
 	seenSlugLess := make(map[string]struct{})
-	for _, body := range bodies {
+	var firstOriginalModels []json.RawMessage
+	firstHasModels := false
+	for i, body := range bodies {
 		var envelope map[string]json.RawMessage
 		if err := json.Unmarshal(body, &envelope); err != nil {
 			return nil, fmt.Errorf("decode codex models manifest body: %w", err)
@@ -66,6 +69,10 @@ func mergeCodexModelsManifestBodies(bodies [][]byte) ([]byte, error) {
 		var models []json.RawMessage
 		if err := json.Unmarshal(modelsRaw, &models); err != nil {
 			return nil, fmt.Errorf("decode codex models manifest models array: %w", err)
+		}
+		if i == 0 {
+			firstOriginalModels = models
+			firstHasModels = true
 		}
 		for _, raw := range models {
 			var model struct {
@@ -89,6 +96,10 @@ func mergeCodexModelsManifestBodies(bodies [][]byte) ([]byte, error) {
 			}
 			mergedModels = append(mergedModels, raw)
 		}
+	}
+
+	if len(bodies) == 1 && firstHasModels && slices.EqualFunc(firstOriginalModels, mergedModels, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+		return bodies[0], nil
 	}
 
 	encodedModels, err := json.Marshal(mergedModels)
@@ -159,6 +170,7 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifestTracked(ctx context
 		return nil, nil, nil, ErrNoPinnedCodexModelsAccounts
 	}
 
+	manifests := make([]*CodexModelsManifest, len(usable))
 	bodies := make([][]byte, len(usable))
 	fetchErrs := make([]error, len(usable))
 	// 各自独立完成、不取消兄弟请求，错误按下标收集，普通 WaitGroup 足够。
@@ -178,11 +190,17 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifestTracked(ctx context
 				fetchErrs[index] = completeErr
 				return
 			}
+			if filterErr := s.FilterRemoteCodexModelsManifestByAccountMapping(manifest, &account, group); filterErr != nil {
+				fetchErrs[index] = filterErr
+				return
+			}
+			manifests[index] = manifest
 			bodies[index] = manifest.Body
 		}()
 	}
 	fetchGroup.Wait()
 
+	successManifests := make([]*CodexModelsManifest, 0, len(usable))
 	successBodies := make([][]byte, 0, len(usable))
 	successAccounts := make([]*Account, 0, len(usable))
 	failedIDs = make([]int64, 0)
@@ -191,6 +209,7 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifestTracked(ctx context
 			failedIDs = append(failedIDs, usable[i].ID)
 			continue
 		}
+		successManifests = append(successManifests, manifests[i])
 		successBodies = append(successBodies, bodies[i])
 		successAccounts = append(successAccounts, &usable[i])
 	}
@@ -218,6 +237,14 @@ func (s *OpenAIGatewayService) FetchPinnedCodexModelsManifestTracked(ctx context
 		return nil, nil, nil, fmt.Errorf("merge pinned codex models manifests: %w", err)
 	}
 	firstAccount := *successAccounts[0]
+	if len(successManifests) == 1 && bytes.Equal(merged, successManifests[0].Body) {
+		if successManifests[0].ETag == "" {
+			cp := *successManifests[0]
+			cp.ETag = codexModelsManifestBodyETag(merged)
+			return &cp, &firstAccount, failedIDs, nil
+		}
+		return successManifests[0], &firstAccount, failedIDs, nil
+	}
 	return &CodexModelsManifest{
 		Body: merged,
 		ETag: codexModelsManifestBodyETag(merged),
