@@ -737,6 +737,115 @@
   .table-wrapper thead.sticky {
     box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1);
   }
+
+  /* ============ 公告富文本/Markdown 内容样式 ============ */
+  .announcement-content {
+    @apply text-[15px] leading-[1.75] text-gray-700 dark:text-gray-300;
+  }
+
+  .announcement-content h1 {
+    @apply mb-6 mt-8 border-b border-gray-200 pb-3 text-3xl font-bold text-gray-900 dark:border-dark-600 dark:text-white;
+  }
+
+  .announcement-content h2 {
+    @apply mb-4 mt-7 border-b border-gray-100 pb-2 text-2xl font-bold text-gray-900 dark:border-dark-700 dark:text-white;
+  }
+
+  .announcement-content h3 {
+    @apply mb-3 mt-6 text-xl font-semibold text-gray-900 dark:text-white;
+  }
+
+  .announcement-content h4 {
+    @apply mb-2 mt-5 text-lg font-semibold text-gray-900 dark:text-white;
+  }
+
+  .announcement-content p {
+    @apply mb-4 leading-relaxed;
+  }
+
+  .announcement-content a {
+    @apply font-medium text-primary-600 underline decoration-primary-600/30 decoration-2 underline-offset-2 transition-all hover:decoration-primary-600 dark:text-primary-400 dark:decoration-primary-400/30 dark:hover:decoration-primary-400;
+  }
+
+  .announcement-content ul,
+  .announcement-content ol {
+    @apply mb-4 ml-6 space-y-2;
+  }
+
+  .announcement-content ul {
+    @apply list-disc;
+  }
+
+  .announcement-content ol {
+    @apply list-decimal;
+  }
+
+  .announcement-content li {
+    @apply pl-2 leading-relaxed;
+  }
+
+  .announcement-content li::marker {
+    @apply text-primary-600 dark:text-primary-400;
+  }
+
+  .announcement-content blockquote {
+    @apply relative my-5 border-l-4 border-primary-500 bg-primary-50/50 py-3 pl-5 pr-4 italic text-gray-700 dark:border-primary-400 dark:bg-primary-900/10 dark:text-gray-300;
+  }
+
+  .announcement-content code {
+    @apply rounded-lg bg-gray-100 px-2 py-1 font-mono text-[13px] text-primary-700 dark:bg-dark-700 dark:text-primary-300;
+  }
+
+  .announcement-content pre {
+    @apply my-5 overflow-x-auto rounded-xl border border-gray-200 bg-gray-50 p-5 dark:border-dark-600 dark:bg-dark-900/50;
+  }
+
+  .announcement-content pre code {
+    @apply bg-transparent p-0 text-[13px] text-gray-800 dark:text-gray-200;
+  }
+
+  .announcement-content hr {
+    @apply my-8 border-0 border-t-2 border-gray-200 dark:border-dark-700;
+  }
+
+  .announcement-content table {
+    @apply mb-5 w-full overflow-hidden rounded-lg border border-gray-200 dark:border-dark-600;
+  }
+
+  .announcement-content th,
+  .announcement-content td {
+    @apply border-b border-r border-gray-200 px-4 py-3 text-left dark:border-dark-600;
+  }
+
+  .announcement-content th:last-child,
+  .announcement-content td:last-child {
+    @apply border-r-0;
+  }
+
+  .announcement-content tr:last-child td {
+    @apply border-b-0;
+  }
+
+  .announcement-content th {
+    @apply bg-gray-50 font-semibold text-gray-900 dark:bg-dark-700/60 dark:text-white;
+  }
+
+  .announcement-content tbody tr {
+    @apply transition-colors hover:bg-gray-50 dark:hover:bg-dark-700/30;
+  }
+
+  .announcement-content img,
+  .announcement-content video {
+    @apply my-5 max-w-full rounded-xl border border-gray-200 shadow-sm dark:border-dark-600;
+  }
+
+  .announcement-content strong {
+    @apply font-semibold text-gray-900 dark:text-white;
+  }
+
+  .announcement-content em {
+    @apply italic text-gray-600 dark:text-gray-400;
+  }
 }
 
 @layer utilities {

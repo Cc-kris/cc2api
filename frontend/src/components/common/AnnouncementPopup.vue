@@ -54,7 +54,7 @@
               <div class="absolute left-0 top-0 bottom-0 w-1 rounded-full bg-gradient-to-b from-amber-500 via-orange-500 to-yellow-500"></div>
               <div class="pl-6">
                 <div
-                  class="markdown-body prose prose-sm max-w-none dark:prose-invert"
+                  class="announcement-content markdown-body prose prose-sm max-w-none dark:prose-invert"
                   v-html="renderedContent"
                 ></div>
               </div>
@@ -86,18 +86,23 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useAppStore } from '@/stores/app'
 import { useAnnouncementStore } from '@/stores/announcements'
 import { formatRelativeWithDateTime } from '@/utils/format'
 import { renderAnnouncementContent } from '@/utils/announcementContent'
 
 const { t } = useI18n()
+const appStore = useAppStore()
 const announcementStore = useAnnouncementStore()
 
 
 const renderedContent = computed(() => renderAnnouncementContent(announcementStore.currentPopup?.content))
 
-function handleDismiss() {
-  announcementStore.dismissPopup()
+async function handleDismiss() {
+  const marked = await announcementStore.dismissPopup()
+  if (!marked) {
+    appStore.showError(t('common.unknownError'))
+  }
 }
 
 // Manage body overflow — only set, never unset (bell component handles restore)
