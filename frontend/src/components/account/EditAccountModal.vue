@@ -1809,7 +1809,7 @@
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <label class="input-label">{{ t('admin.accounts.expiresAt') }}</label>
         <input
-          v-model="expiresAtInput"
+          :value="expiresAtInput"
           type="datetime-local"
           data-testid="expires-at-input"
           :aria-invalid="expiresAtInvalid"
@@ -3701,10 +3701,13 @@ const setExpiresAtValue = (value: string) => {
 
 const onExpiresAtNativeInput = (event: Event) => {
   const input = event.target as HTMLInputElement | null
-  if (input?.validity?.badInput) {
+  if (!input) return
+  if (input.validity?.badInput) {
     rawExpiresAtInput.value = input.value
     expiresAtInvalid.value = true
+    return
   }
+  setExpiresAtValue(input.value)
 }
 
 const expiresAtInput = computed({

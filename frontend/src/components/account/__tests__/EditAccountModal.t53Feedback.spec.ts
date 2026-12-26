@@ -352,4 +352,28 @@ describe('EditAccountModal V09-T53 feedback (AC132, AC133, AC135)', () => {
     expect(wrapper.find('[data-testid="expires-at-error"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('preserves expires_at and blocks submit on native badInput with empty DOM value', async () => {
+    const initialExpiresAt = Math.floor(new Date(2026, 5, 1, 12, 0).getTime() / 1000)
+    const account = { ...buildAntigravityAccount(31), expires_at: initialExpiresAt }
+    const wrapper = mountModal(account, 'en')
+    await flushPromises()
+
+    const inputEl = wrapper.get('[data-testid="expires-at-input"]').element as HTMLInputElement
+    Object.defineProperty(inputEl, 'validity', { value: { badInput: true }, configurable: true })
+    inputEl.value = ''
+    inputEl.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+
+    expect((wrapper.vm as any).form.expires_at).toBe(initialExpiresAt)
+    expect((wrapper.vm as any).expiresAtInvalid).toBe(true)
+    expect(wrapper.get('[data-testid="expires-at-error"]').text()).toContain(
+      en.admin.accounts.expiresAtInvalid
+    )
+
+    await (wrapper.vm as any).handleSubmit()
+    expect(showErrorMock).toHaveBeenCalledWith(en.admin.accounts.expiresAtInvalid)
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })

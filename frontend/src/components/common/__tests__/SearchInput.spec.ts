@@ -42,4 +42,22 @@ describe('SearchInput IME composition', () => {
     await vi.advanceTimersByTimeAsync(1)
     expect(wrapper.emitted('search')).toEqual([['ab']])
   })
+
+  it('cancels a pending debounce timer when IME composition starts mid-window', async () => {
+    const wrapper = mountInput()
+    const input = wrapper.get('input')
+    await input.setValue('a')
+    await vi.advanceTimersByTimeAsync(150)
+    await input.trigger('compositionstart')
+    input.element.value = 'azh'
+    await input.trigger('input')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(wrapper.emitted('search')).toBeUndefined()
+
+    input.element.value = 'a中文'
+    await input.trigger('compositionend')
+    expect(wrapper.emitted('search')).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(wrapper.emitted('search')).toEqual([['a中文']])
+  })
 })
