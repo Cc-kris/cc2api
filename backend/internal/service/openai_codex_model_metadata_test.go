@@ -124,7 +124,7 @@ func TestBuildCodexModelsManifestForGroupAdvertisesSearchOnlyForChatBridgeRoutes
 			name:                     "composite resolves to bridge account",
 			platform:                 PlatformComposite,
 			accounts:                 []Account{newAccount(84, false)},
-			routes:                   []CompositeModelRoute{{PublicModel: "company-coding-model", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformOpenAI, Endpoint: CompositeRouteEndpointResponses}},
+			routes:                   []CompositeModelRoute{{PublicModel: "company-coding-model", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformOpenAI, Endpoint: CompositeRouteEndpointResponses, Enabled: true}},
 			compositeRoutesAvailable: true,
 			want:                     true,
 		},
@@ -142,7 +142,7 @@ func TestBuildCodexModelsManifestForGroupAdvertisesSearchOnlyForChatBridgeRoutes
 			want: false,
 		},
 		{
-			name: "no candidate accounts",
+			name:     "no candidate accounts",
 			platform: PlatformOpenAI,
 			accounts: []Account{{ID: 86, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
 				Credentials: map[string]any{"model_mapping": map[string]any{"company-coding-model": "company-coding-model"}}}},

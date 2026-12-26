@@ -359,13 +359,22 @@ func (s *SeedaceVideoService) recordCreateUsage(ctx context.Context, account *Ac
 	return nil
 }
 
+// seedaceCreateMultiplier keeps local relay quotes, reservations and charges on the same group-only rate.
+func seedaceCreateMultiplier(group *Group) float64 {
+	if group == nil || group.RateMultiplier <= 0 {
+		return 1
+	}
+	return group.RateMultiplier
+}
+
 // createCost 计算一次 Seedance 视频创建的费用：解析器开启时按秒价 × 时长 × 分组倍率，
 // 否则按分组视频价（CalculateVideoCost）。recordCreateUsage 计费与在途预占估算共用。
 func (s *SeedaceVideoService) createCost(ctx context.Context, apiKey *APIKey, req seedaceVideoRequest) (*CostBreakdown, float64) {
 	model, durationSeconds := normalizeSeedaceVideoMeter(req)
 	var groupID *int64
+	var group *Group
 	if apiKey != nil {
-		groupID = apiKey.GroupID
+		groupID, group = apiKey.GroupID, apiKey.Group
 	}
 	resolverEnabled := s.settingService == nil || s.settingService.IsSalesPricingResolverEnabled(ctx)
 	var resolved *ResolvedPricing
@@ -379,13 +388,7 @@ func (s *SeedaceVideoService) createCost(ctx context.Context, apiKey *APIKey, re
 	if unitPrice < 0 {
 		unitPrice = 0
 	}
-	groupMultiplier := 1.0
-	if apiKey != nil && apiKey.Group != nil {
-		groupMultiplier = apiKey.Group.RateMultiplier
-	}
-	if groupMultiplier <= 0 {
-		groupMultiplier = 1.0
-	}
+	groupMultiplier := seedaceCreateMultiplier(group)
 	if resolverEnabled {
 		totalCost := unitPrice * float64(durationSeconds)
 		return &CostBreakdown{TotalCost: totalCost, ActualCost: totalCost * groupMultiplier, BillingMode: string(BillingModePerSecond)}, groupMultiplier

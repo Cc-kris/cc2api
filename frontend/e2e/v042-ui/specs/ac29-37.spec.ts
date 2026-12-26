@@ -5,6 +5,7 @@ import { scenario } from '../helpers/mock'
 import { scalar } from '../helpers/db'
 import { seed } from '../helpers/seed'
 import { assertLatestCost } from '../helpers/ac25-28'
+import { SERVER_ORIGIN } from '../helpers/stack'
 
 const localeFor = (t: TestInfo): 'zh-CN'|'en-US' => t.project.name === 'mobile-en' ? 'en-US' : 'zh-CN'
 const money = (v: string) => Number(v).toFixed(8)
@@ -53,11 +54,11 @@ test('AC29 gpt-5.4 长上下文开关控制整请求阶梯价', async ({ page },
 test('AC37 Gemini 原生与兼容接口长上下文均按整请求计价', async ({ page }, testInfo) => {
   const s = await seed({ prefix: 'ac37', platform: 'gemini', balance: 100, group: { long_context_pricing_enabled: true } })
   await scenario(s.upstreamKey, { usage: { input: 300000, output: 1000 } })
-  let r = await raw('POST', 'http://127.0.0.1:8280/v1beta/models/gemini-2.5-pro:generateContent', { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }, undefined, { authorization: 'Bearer ' + s.key.key })
+  let r = await raw('POST', `${SERVER_ORIGIN}/v1beta/models/gemini-2.5-pro:generateContent`, { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }, undefined, { authorization: 'Bearer ' + s.key.key })
   expect(r.status, r.text).toBe(200)
   await assertCost(s, '0.76500000')
   await updateGroup(s.admin, s.group.id, { long_context_pricing_enabled: false })
-  r = await raw('POST', 'http://127.0.0.1:8280/v1beta/models/gemini-2.5-pro:generateContent', { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }, undefined, { authorization: 'Bearer ' + s.key.key })
+  r = await raw('POST', `${SERVER_ORIGIN}/v1beta/models/gemini-2.5-pro:generateContent`, { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }, undefined, { authorization: 'Bearer ' + s.key.key })
   expect(r.status, r.text).toBe(200)
   let id = scalar(`select id from usage_logs where api_key_id=${s.key.id} order by id desc limit 1`)
   expect(money(scalar(`select actual_cost from usage_logs where id=${id}`))).toBe('0.38500000')

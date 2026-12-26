@@ -31,6 +31,24 @@ import (
 // 匹配格式: /Users/xxx/.gemini/tmp/[64位十六进制哈希]
 var geminiCLITmpDirRegex = regexp.MustCompile(`/\.gemini/tmp/([A-Fa-f0-9]{64})`)
 
+// Native Gemini requests carry the public model in the URL, not the JSON
+// body. Pin the decision before account selection, without changing the key.
+func (h *GatewayHandler) resolveCompositeGemini(c *gin.Context, key *service.APIKey, model string) (string, bool) {
+	ctx, err := h.ResolveCompositeRoute(c.Request.Context(), key, model, service.CompositeRouteEndpointGemini)
+	if err != nil {
+		googleCompositeRoutingError(c, err)
+		return "", false
+	}
+	platform, _ := service.ResolvedTargetPlatformFromContext(ctx)
+	upstream, _ := service.ResolvedUpstreamModelFromContext(ctx)
+	if !service.IsCompositeAntigravityGemini(platform, upstream) {
+		googleError(c, http.StatusBadRequest, "Composite route does not support Gemini models")
+		return "", false
+	}
+	c.Request = c.Request.WithContext(ctx)
+	return upstream, true
+}
+
 // GeminiV1BetaListModels proxies:
 // GET /v1beta/models
 func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
@@ -41,6 +59,23 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 	}
 	// 检查平台：优先使用强制平台（/antigravity 路由），否则要求 gemini 分组
 	forcePlatform, hasForcePlatform := middleware.GetForcePlatformFromContext(c)
+	if !hasForcePlatform && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
+		if apiKey.GroupID == nil || *apiKey.GroupID <= 0 || *apiKey.GroupID != apiKey.Group.ID {
+			googleError(c, http.StatusInternalServerError, "Composite group is not configured")
+			return
+		}
+		aliases, err := h.gatewayService.CompositeGeminiModels(c.Request.Context(), *apiKey.GroupID)
+		if err != nil {
+			googleCompositeRoutingError(c, err)
+			return
+		}
+		models := make([]antigravity.GeminiModel, 0, len(aliases))
+		for _, alias := range aliases {
+			models = append(models, antigravity.FallbackGeminiModel(alias))
+		}
+		c.JSON(http.StatusOK, antigravity.GeminiModelsListResponse{Models: models})
+		return
+	}
 	if !hasForcePlatform && (apiKey.Group == nil || apiKey.Group.Platform != service.PlatformGemini) {
 		googleError(c, http.StatusBadRequest, "API key group platform is not gemini")
 		return
@@ -67,7 +102,7 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
-	account, err := h.geminiCompatService.SelectAccountForAIStudioEndpoints(c.Request.Context(), apiKey.GroupID)
+	account, err := h.geminiCompatService.SelectAccountForModelsEndpoints(c.Request.Context(), apiKey.GroupID)
 	if err != nil {
 		// 没有 gemini 账户，检查是否有 antigravity 账户可用
 		hasAntigravity, _ := h.geminiCompatService.HasAntigravityAccounts(c.Request.Context(), apiKey.GroupID)
@@ -81,7 +116,7 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
-	res, err := h.geminiCompatService.ForwardAIStudioGET(c.Request.Context(), account, "/v1beta/models")
+	res, err := h.geminiCompatService.ForwardListModels(c.Request.Context(), account)
 	if err != nil {
 		googleError(c, http.StatusBadGateway, err.Error())
 		return
@@ -170,7 +205,8 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 	}
 	// 检查平台：优先使用强制平台（/antigravity 路由），否则要求 gemini 分组
 	forcePlatform, hasForcePlatform := middleware.GetForcePlatformFromContext(c)
-	if !hasForcePlatform && (apiKey.Group == nil || apiKey.Group.Platform != service.PlatformGemini) {
+	composite := !hasForcePlatform && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite
+	if !hasForcePlatform && !composite && (apiKey.Group == nil || apiKey.Group.Platform != service.PlatformGemini) {
 		googleError(c, http.StatusBadRequest, "API key group platform is not gemini")
 		return
 	}
@@ -184,6 +220,13 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 	// 见 service/upstream_path_guard.go。
 	if !service.IsSafeGeminiModelPathSegment(modelName) {
 		googleError(c, http.StatusBadRequest, "Invalid model in URL")
+		return
+	}
+
+	if composite {
+		if upstream, ok := h.resolveCompositeGemini(c, apiKey, modelName); ok {
+			c.JSON(http.StatusOK, antigravity.FallbackGeminiModel(upstream))
+		}
 		return
 	}
 
@@ -220,7 +263,7 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 		return
 	}
 
-	account, err := h.geminiCompatService.SelectAccountForAIStudioEndpoints(c.Request.Context(), apiKey.GroupID)
+	account, err := h.geminiCompatService.SelectAccountForModelsEndpoints(c.Request.Context(), apiKey.GroupID)
 	if err != nil {
 		// 没有 gemini 账户，检查是否有 antigravity 账户可用
 		hasAntigravity, _ := h.geminiCompatService.HasAntigravityAccounts(c.Request.Context(), apiKey.GroupID)
@@ -234,7 +277,7 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 		return
 	}
 
-	res, err := h.geminiCompatService.ForwardAIStudioGET(c.Request.Context(), account, "/v1beta/models/"+modelName)
+	res, err := h.geminiCompatService.ForwardGetModel(c.Request.Context(), account, modelName)
 	if err != nil {
 		googleError(c, http.StatusBadGateway, err.Error())
 		return
@@ -269,11 +312,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	)
 
 	// 检查平台：优先使用强制平台（/antigravity 路由，中间件已设置 request.Context），否则要求 gemini 分组
-	if !middleware.HasForcePlatform(c) {
-		if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformGemini {
-			googleError(c, http.StatusBadRequest, "API key group platform is not gemini")
-			return
-		}
+	hasForcePlatform := middleware.HasForcePlatform(c)
+	composite := !hasForcePlatform && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite
+	if !hasForcePlatform && !composite && (apiKey.Group == nil || apiKey.Group.Platform != service.PlatformGemini) {
+		googleError(c, http.StatusBadRequest, "API key group platform is not gemini")
+		return
 	}
 
 	modelName, action, err := parseGeminiModelAction(strings.TrimPrefix(c.Param("modelAction"), "/"))
@@ -288,10 +331,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		googleError(c, http.StatusBadRequest, "Invalid model in URL")
 		return
 	}
-
-	stream := action == "streamGenerateContent"
-	reqLog = reqLog.With(zap.String("model", modelName), zap.String("action", action), zap.Bool("stream", stream))
-
+	urlModel := modelName
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
 		if maxErr, ok := extractMaxBytesError(err); ok {
@@ -305,20 +345,45 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		googleError(c, http.StatusBadRequest, "Request body is empty")
 		return
 	}
+	if action != "countTokens" && geminiImageGenerationRejected(c, apiKey, body, urlModel) {
+		googleError(c, http.StatusBadRequest, service.ImageGenerationPermissionMessage())
+		return
+	}
+	if composite {
+		if _, ok := h.resolveCompositeGemini(c, apiKey, modelName); !ok {
+			return
+		}
+	}
+
+	stream := action == "streamGenerateContent"
+	reqLog = reqLog.With(zap.String("model", modelName), zap.String("action", action), zap.Bool("stream", stream))
 
 	setOpsRequestContext(c, modelName, stream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(stream, false)))
 
-	if decision := h.checkSecurityAudit(c, reqLog, apiKey, authSubject, service.ContentModerationProtocolGemini, modelName, body); decision != nil && !decision.AllowNextStage {
+	// 解析渠道级模型映射
+	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, modelName)
+	reqModel := modelName // 保存映射前的原始模型名
+	if action != "countTokens" && geminiImageGenerationRejected(c, apiKey, body, urlModel, reqModel, channelMapping.MappedModel) {
+		googleError(c, http.StatusBadRequest, service.ImageGenerationPermissionMessage())
+		return
+	}
+
+	if decision := h.checkSecurityAudit(c, reqLog, apiKey, authSubject, service.ContentModerationProtocolGemini, reqModel, body); decision != nil && !decision.AllowNextStage {
 		googleSecurityAuditError(c, decision)
 		return
 	}
 
-	// 解析渠道级模型映射
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, modelName)
-	reqModel := modelName // 保存映射前的原始模型名
 	if channelMapping.Mapped {
 		modelName = channelMapping.MappedModel
+	}
+	diagnosticPlatform := service.PlatformGemini
+	if composite {
+		diagnosticPlatform, _ = service.ResolvedTargetPlatformFromContext(c.Request.Context())
+		if !service.IsCompositeAntigravityGemini(diagnosticPlatform, modelName) {
+			googleError(c, http.StatusBadRequest, "Composite route does not support Gemini models")
+			return
+		}
 	}
 
 	// Get subscription (may be nil)
@@ -497,6 +562,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
 	cleanedForUnknownBinding := false
 
+	c.Request = c.Request.WithContext(service.WithProfitVetoBudget(c.Request.Context()))
 	fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession).WithAnyErrorFailover(c.Request.Context(), h.cfg)
 
 	// 单账号分组提前设置 SingleAccountRetry 标记，让 Service 层首次 503 就不设模型限流标记。
@@ -511,7 +577,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if err != nil {
 			if len(fs.FailedAccountIDs) == 0 {
 				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-				diagnosis := classifySelectionFailureError(err, classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, modelName, modelName, service.PlatformGemini))
+				diagnosis := classifySelectionFailureError(err, classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, modelName, modelName, diagnosticPlatform))
 				googleError(c, diagnosis.Status, diagnosis.Message)
 				return
 			}
@@ -638,7 +704,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				}
 			}
 			// ForwardNative already wrote the response
-			logGeminiForwardFailed(c, account.ID, err)
+			_ = logGeminiForwardFailed(c, account.ID, err)
 			return
 		}
 
@@ -690,6 +756,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				ForceCacheBilling:      fs.ForceCacheBilling,
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 			}); err != nil {
 				logger.L().With(
@@ -817,13 +884,22 @@ func googlePlatformError(c *gin.Context, status int, message string) {
 // 与 Claude / OpenAI 格式错误同口径分类；errType 为空时不登记。
 func googleErrorWithType(c *gin.Context, status int, errType, code, message string) {
 	service.SetOpsLocalErrorType(c, errType, code)
-	c.JSON(status, gin.H{
-		"error": gin.H{
-			"code":    status,
-			"message": message,
-			"status":  googleapi.HTTPStatusToGoogleStatus(status),
-		},
-	})
+	writeGoogleError(c, status, message, "")
+}
+
+func googleCompositeRoutingError(c *gin.Context, err error) {
+	status, message, reason := compositeGatewayError(err)
+	service.SetOpsLocalErrorType(c, googleClientErrorType(status), reason)
+	writeGoogleError(c, status, message, reason)
+}
+
+func writeGoogleError(c *gin.Context, status int, message, reason string) {
+	detail := gin.H{"code": status, "message": message, "status": googleapi.HTTPStatusToGoogleStatus(status)}
+	if reason != "" {
+		// Keep Google's numeric code and carry the routing reason in ErrorInfo.
+		detail["details"] = []gin.H{{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}}
+	}
+	c.JSON(status, gin.H{"error": detail})
 }
 
 // googleClientErrorType 返回客户端请求类 4xx 状态码对应的 ops 错误类型；其余状态码返回空串。

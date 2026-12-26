@@ -13,6 +13,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func domesticHeaderOverrideCredentials(apiKey string) map[string]any {
+	return map[string]any{
+		"api_key":                 apiKey,
+		"header_override_enabled": true,
+		"header_overrides": map[string]any{
+			"X-Custom":      "configured-value",
+			"Authorization": "blocked-override",
+			"x-api-key":     "blocked-override",
+		},
+	}
+}
+
 func TestChineseProviderMessagesUsesNativeChatCompletions(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
@@ -21,7 +33,7 @@ func TestChineseProviderMessagesUsesNativeChatCompletions(t *testing.T) {
 		Body:       io.NopCloser(bytes.NewBufferString(`{"id":"chat-cn","model":"kimi-k2","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)),
 	}}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-	account := &Account{ID: 17, Platform: PlatformKimi, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "kimi-key"}}
+	account := &Account{ID: 17, Platform: PlatformKimi, Type: AccountTypeAPIKey, Credentials: domesticHeaderOverrideCredentials("kimi-key")}
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
@@ -31,6 +43,7 @@ func TestChineseProviderMessagesUsesNativeChatCompletions(t *testing.T) {
 	require.NotNil(t, result)
 	require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
 	require.Equal(t, "Bearer kimi-key", upstream.lastReq.Header.Get("Authorization"))
+	require.Equal(t, "configured-value", getHeaderRaw(upstream.lastReq.Header, "x-custom"))
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.Contains(t, recorder.Body.String(), `"type":"message"`)
 }
@@ -45,6 +58,10 @@ func TestChineseProviderFixedAnthropicProtocolUsesConfiguredEndpoint(t *testing.
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 	account := &Account{ID: 22, Platform: PlatformKimi, Type: AccountTypeAPIKey, Credentials: map[string]any{
 		"api_key": "kimi-key", "api_protocol": "anthropic", "api_base_urls": map[string]any{"anthropic": "https://anthropic.kimi.example/v1"},
+		"header_override_enabled": true,
+		"header_overrides": map[string]any{
+			"X-Custom": "configured-value", "Authorization": "blocked-override", "x-api-key": "blocked-override",
+		},
 	}}
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -56,6 +73,7 @@ func TestChineseProviderFixedAnthropicProtocolUsesConfiguredEndpoint(t *testing.
 	require.Equal(t, "anthropic.kimi.example", upstream.lastReq.URL.Hostname())
 	require.Equal(t, "/v1/messages", upstream.lastReq.URL.Path)
 	require.Equal(t, "kimi-key", upstream.lastReq.Header.Get("x-api-key"))
+	require.Equal(t, "configured-value", getHeaderRaw(upstream.lastReq.Header, "x-custom"))
 	require.Equal(t, 3, result.Usage.InputTokens)
 }
 
@@ -67,7 +85,7 @@ func TestChineseProviderResponsesUsesChatCompletionsBridge(t *testing.T) {
 		Body:       io.NopCloser(bytes.NewBufferString(`{"id":"chat-cn","model":"deepseek-chat","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)),
 	}}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-	account := &Account{ID: 18, Platform: PlatformDeepSeek, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "deepseek-key"}}
+	account := &Account{ID: 18, Platform: PlatformDeepSeek, Type: AccountTypeAPIKey, Credentials: domesticHeaderOverrideCredentials("deepseek-key")}
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
@@ -77,6 +95,7 @@ func TestChineseProviderResponsesUsesChatCompletionsBridge(t *testing.T) {
 	require.NotNil(t, result)
 	require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
 	require.Equal(t, "Bearer deepseek-key", upstream.lastReq.Header.Get("Authorization"))
+	require.Equal(t, "configured-value", getHeaderRaw(upstream.lastReq.Header, "x-custom"))
 	require.Equal(t, http.StatusOK, recorder.Code)
 }
 
@@ -89,8 +108,12 @@ func TestDeepSeekResponsesUsesConfiguredNativeEndpoint(t *testing.T) {
 	}}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 	account := &Account{ID: 21, Platform: PlatformDeepSeek, Type: AccountTypeAPIKey, Credentials: map[string]any{
-		"api_key":       "deepseek-key",
-		"api_base_urls": map[string]any{"responses": "https://deepseek.example/v1"},
+		"api_key":                 "deepseek-key",
+		"api_base_urls":           map[string]any{"responses": "https://deepseek.example/v1"},
+		"header_override_enabled": true,
+		"header_overrides": map[string]any{
+			"X-Custom": "configured-value", "Authorization": "blocked-override", "x-api-key": "blocked-override",
+		},
 	}}
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -101,6 +124,8 @@ func TestDeepSeekResponsesUsesConfiguredNativeEndpoint(t *testing.T) {
 	require.NotNil(t, result)
 	require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
 	require.Equal(t, "deepseek.example", upstream.lastReq.URL.Hostname())
+	require.Equal(t, "Bearer deepseek-key", upstream.lastReq.Header.Get("Authorization"))
+	require.Equal(t, "configured-value", getHeaderRaw(upstream.lastReq.Header, "x-custom"))
 }
 
 func TestDeepSeekFixedChatProtocolDoesNotUseResponsesEndpoint(t *testing.T) {
@@ -116,7 +141,7 @@ func TestDomesticOpenAIAccountValidation(t *testing.T) {
 	require.NoError(t, ValidateDomesticOpenAIAccountCredentials(PlatformDeepSeek, AccountTypeAPIKey, map[string]any{
 		"api_protocol": "responses", "api_base_urls": map[string]any{"responses": "https://deepseek.example/v1"},
 	}))
-	require.Error(t, ValidateDomesticOpenAIAccountCredentials(PlatformKimi, AccountTypeAPIKey, map[string]any{
+	require.NoError(t, ValidateDomesticOpenAIAccountCredentials(PlatformKimi, AccountTypeAPIKey, map[string]any{
 		"api_protocol": "responses", "api_base_urls": map[string]any{"responses": "https://kimi.example/v1"},
 	}))
 	require.NoError(t, ValidateDomesticOpenAIAccountCredentials(PlatformKimi, AccountTypeAPIKey, map[string]any{

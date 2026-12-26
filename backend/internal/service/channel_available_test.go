@@ -306,6 +306,108 @@ func TestFillGlobalPricingFallback_KeepsExistingPrice(t *testing.T) {
 	require.Same(t, existing, models[0].Pricing)
 }
 
+func TestListAvailable_IntervalPricesMatchBilling(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	cached := UsageTokens{
+		InputTokens: 1000, OutputTokens: 100, CacheCreationTokens: 20000,
+		CacheCreation5mTokens: 10000, CacheCreation1hTokens: 10000,
+	}
+	all := cached
+	all.CacheReadTokens = 5000
+	for _, tc := range []struct {
+		name    string
+		pricing ChannelModelPricing
+		tokens  UsageTokens
+		want    float64
+	}{
+		{"catalog cache tiers", ChannelModelPricing{Intervals: []PricingInterval{{
+			InputPrice: f64(3e-6), OutputPrice: f64(1.5e-5), CacheWriteMultiplier: f64(2),
+		}}}, cached, 0.1995},
+		{"no input multiplier", ChannelModelPricing{InputPrice: f64(3e-6), Intervals: []PricingInterval{{
+			OutputPrice: f64(1.5e-5),
+		}}}, UsageTokens{InputTokens: 1000, OutputTokens: 100}, 0.0015},
+		{"multipliers only", ChannelModelPricing{Intervals: []PricingInterval{{
+			InputMultiplier: f64(3), OutputMultiplier: f64(0.5), CacheWriteMultiplier: f64(1.5), CacheReadMultiplier: f64(4),
+		}}}, all, 0.162},
+		{"channel cache base covers both tiers", ChannelModelPricing{CacheWritePrice: f64(4e-6), InputPrice: f64(0), Intervals: []PricingInterval{{
+			InputMultiplier: f64(3), CacheWriteMultiplier: f64(2),
+		}}}, cached, 0.16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.pricing
+			p.Models, p.Platform, p.BillingMode = []string{model}, PlatformAnthropic, BillingModeToken
+			channels := []Channel{{ID: 1, ModelPricing: []ChannelModelPricing{p}}}
+			original := p.Clone()
+			billing, resolver := cacheWrite1hTestResolver(t, p)
+			svc := newAvailableChannelService(channels, &stubGroupRepoForAvailable{})
+			svc.pricingService = billing.pricingService
+			ctx := context.Background()
+			out, err := svc.ListAvailable(ctx)
+			require.NoError(t, err)
+			require.Len(t, out, 1)
+			require.Len(t, out[0].SupportedModels, 1)
+			view := out[0].SupportedModels[0].Pricing
+			require.NotNil(t, view)
+			require.NotSame(t, &channels[0].ModelPricing[0], view)
+			require.Equal(t, original, channels[0].ModelPricing[0])
+			require.Equal(t, original.Intervals, view.Intervals)
+			iv := view.Intervals[0]
+			if iv.CacheWriteMultiplier == nil {
+				require.Equal(t, original, *view, "no multipliers: leave missing bases nil")
+			} else {
+				require.Equal(t, f64(1.5e-5), view.OutputPrice)
+				require.Equal(t, f64(3e-7), view.CacheReadPrice)
+				require.Nil(t, view.ImageInputPrice)
+				if p.CacheWritePrice != nil {
+					require.Equal(t, f64(0), view.InputPrice)
+					require.Equal(t, f64(4e-6), view.CacheWritePrice)
+					require.Equal(t, f64(4e-6), view.CacheWrite1hPrice)
+				} else {
+					require.Equal(t, f64(3e-6), view.InputPrice)
+					require.Equal(t, f64(3.75e-6), view.CacheWritePrice)
+					require.Equal(t, f64(6e-6), view.CacheWrite1hPrice)
+				}
+			}
+
+			// Mirror the UI formula, independently of intervalWithMultipliers.
+			effective := func(price, base, multiplier *float64) *float64 {
+				if price != nil || multiplier == nil || base == nil {
+					return price
+				}
+				return f64(*base * *multiplier)
+			}
+			input := effective(iv.InputPrice, view.InputPrice, iv.InputMultiplier)
+			output := effective(iv.OutputPrice, view.OutputPrice, iv.OutputMultiplier)
+			write := effective(iv.CacheWritePrice, view.CacheWritePrice, iv.CacheWriteMultiplier)
+			hour := effective(iv.CacheWrite1hPrice, view.CacheWrite1hPrice, iv.CacheWriteMultiplier)
+			read := effective(iv.CacheReadPrice, view.CacheReadPrice, iv.CacheReadMultiplier)
+			if iv.InputPrice == nil && iv.InputMultiplier == nil {
+				require.Nil(t, input)
+			}
+			if iv.InputPrice != nil {
+				require.InDelta(t, 7.5, *write*1e6, 1e-12)
+				require.InDelta(t, 12, *hour*1e6, 1e-12)
+			}
+			amount := func(price *float64, n int) float64 {
+				if price == nil {
+					return 0
+				}
+				return *price * float64(n)
+			}
+			u := tc.tokens
+			displayed := amount(input, u.InputTokens) + amount(output, u.OutputTokens) + amount(write, u.CacheCreation5mTokens) +
+				amount(hour, u.CacheCreation1hTokens) + amount(read, u.CacheReadTokens)
+			gid := int64(1)
+			cost, err := billing.CalculateCostUnified(CostInput{
+				Ctx: ctx, Model: model, GroupID: &gid, Tokens: u, RateMultiplier: 1, Resolver: resolver,
+			})
+			require.NoError(t, err)
+			require.InDelta(t, tc.want, displayed, 1e-12)
+			require.InDelta(t, displayed, cost.ActualCost, 1e-12)
+		})
+	}
+}
+
 func newStubPricingServiceFromMap(data map[string]*LiteLLMModelPricing) *PricingService {
 	return &PricingService{pricingData: data}
 }

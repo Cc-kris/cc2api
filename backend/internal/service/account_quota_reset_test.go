@@ -3,12 +3,105 @@
 package service
 
 import (
+	"context"
+	"maps"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFixedQuotaWindows_CreateAndUpdate(t *testing.T) {
+	// synctest starts on Saturday 2000-01-01 at 08:00 in Shanghai.
+	const boundary = "1999-12-31T23:00:00Z"
+	const active = "2000-01-01T07:15:00.123+08:00"
+	for _, tc := range []struct {
+		name, start, wantStart string
+		wantUsed               float64
+	}{
+		{"missing", "", boundary, 0},
+		{"stale", "1999-12-31T22:59:59Z", boundary, 0},
+		{"on boundary", boundary, boundary, 8.25},
+		{"active", active, active, 8.25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				extra := map[string]any{
+					"quota_reset_timezone": "Asia/Shanghai", "quota_used": 42.0,
+					"quota_daily_limit": 10.0, "quota_daily_reset_mode": "fixed", "quota_daily_reset_hour": 7,
+					"quota_weekly_limit": 50.0, "quota_weekly_reset_mode": "fixed", "quota_weekly_reset_hour": 7, "quota_weekly_reset_day": 6,
+					"quota_daily_used": 8.25, "quota_weekly_used": 8.25,
+				}
+				if tc.start != "" {
+					extra["quota_daily_start"], extra["quota_weekly_start"] = tc.start, tc.start
+				}
+				repo := &updateAccountOveragesRepoStub{account: &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Extra: extra}}
+				svc := &adminServiceImpl{accountRepo: repo}
+				created, err := svc.CreateAccount(ctx, &CreateAccountInput{
+					Name: "quota", Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+					Extra: maps.Clone(extra), SkipDefaultGroupBind: true,
+				})
+				require.NoError(t, err)
+				edit := maps.Clone(extra)
+				edit["quota_daily_start"], edit["quota_weekly_start"] = active, active
+				edit["quota_daily_used"], edit["quota_weekly_used"] = 1.0, 2.0
+				updated, err := svc.UpdateAccount(ctx, 1, &UpdateAccountInput{Extra: edit})
+				require.NoError(t, err)
+				for _, account := range []*Account{created, updated} {
+					require.Equal(t, tc.wantStart, account.Extra["quota_daily_start"])
+					require.Equal(t, tc.wantStart, account.Extra["quota_weekly_start"])
+					require.Equal(t, tc.wantUsed, account.Extra["quota_daily_used"])
+					require.Equal(t, tc.wantUsed, account.Extra["quota_weekly_used"])
+					require.Equal(t, "2000-01-01T23:00:00Z", account.Extra["quota_daily_reset_at"])
+					require.Equal(t, "2000-01-07T23:00:00Z", account.Extra["quota_weekly_reset_at"])
+					require.Equal(t, 42.0, account.Extra["quota_used"])
+				}
+			})
+		})
+	}
+}
+
+func TestFixedQuotaWindows_TimezoneBoundary(t *testing.T) {
+	// Sunday midnight in Shanghai; the weekly reset follows one hour later.
+	boundary := time.Date(2026, 3, 14, 16, 0, 0, 0, time.UTC)
+	extra := map[string]any{
+		"quota_reset_timezone": "Asia/Shanghai",
+		"quota_daily_limit":    10, "quota_daily_reset_mode": "fixed",
+		"quota_weekly_limit": 30, "quota_weekly_reset_mode": "fixed", "quota_weekly_reset_day": 0, "quota_weekly_reset_hour": 1,
+		"quota_daily_start": "2026-03-13T18:00:00Z", "quota_daily_used": 1.0,
+		"quota_weekly_start": "2026-03-13T18:00:00Z", "quota_weekly_used": 3.0,
+	}
+	NormalizeFixedQuotaWindows(extra, extra, boundary.Add(-time.Nanosecond))
+	require.Equal(t, 1.0, extra["quota_daily_used"])
+	require.Equal(t, "2026-03-14T16:00:00Z", extra["quota_daily_reset_at"])
+	NormalizeFixedQuotaWindows(extra, extra, boundary)
+	require.Equal(t, 0.0, extra["quota_daily_used"])
+	require.Equal(t, "2026-03-14T16:00:00Z", extra["quota_daily_start"])
+	require.Equal(t, "2026-03-15T16:00:00Z", extra["quota_daily_reset_at"])
+	require.Equal(t, 3.0, extra["quota_weekly_used"])
+	require.Equal(t, "2026-03-14T17:00:00Z", extra["quota_weekly_reset_at"])
+	extra["quota_daily_used"] = 2.0
+	NormalizeFixedQuotaWindows(extra, extra, boundary.Add(time.Hour))
+	require.Equal(t, 2.0, extra["quota_daily_used"])
+	require.Equal(t, 0.0, extra["quota_weekly_used"])
+	require.Equal(t, "2026-03-14T17:00:00Z", extra["quota_weekly_start"])
+	require.Equal(t, "2026-03-21T17:00:00Z", extra["quota_weekly_reset_at"])
+}
+
+func TestFixedQuotaWindows_IgnoreRollingAndDisabled(t *testing.T) {
+	extra := map[string]any{
+		"quota_daily_limit": 10, "quota_daily_reset_mode": "rolling", "quota_daily_used": 4.0,
+		"quota_weekly_limit": 0, "quota_weekly_reset_mode": "fixed", "quota_weekly_used": 8.0,
+	}
+	NormalizeFixedQuotaWindows(extra, extra, time.Now())
+	require.Equal(t, 4.0, extra["quota_daily_used"])
+	require.Equal(t, 8.0, extra["quota_weekly_used"])
+	require.NotContains(t, extra, "quota_daily_start")
+	require.NotContains(t, extra, "quota_weekly_start")
+}
 
 // ---------------------------------------------------------------------------
 // nextFixedDailyReset

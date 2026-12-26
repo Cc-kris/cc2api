@@ -104,67 +104,88 @@
           <div class="mt-1 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
             <div>
               <label class="text-xs text-gray-400">{{ t('admin.channels.form.inputPrice', '输入') }}</label>
-              <input :value="entry.input_price" @input="emitField('input_price', ($event.target as HTMLInputElement).value)"
-                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
+              <input :value="entry.input_price" @input="emitField('input_price', $event)"
+                type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
             </div>
             <div>
               <label class="text-xs text-gray-400">{{ t('admin.channels.form.outputPrice', '输出') }}</label>
-              <input :value="entry.output_price" @input="emitField('output_price', ($event.target as HTMLInputElement).value)"
-                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
+              <input :value="entry.output_price" @input="emitField('output_price', $event)"
+                type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
             </div>
             <div>
               <label class="text-xs text-gray-400">{{ t('admin.channels.form.cacheWritePrice', '缓存写入') }}</label>
-              <input :value="entry.cache_write_price" @input="emitField('cache_write_price', ($event.target as HTMLInputElement).value)"
-                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
+              <input :value="entry.cache_write_price" @input="emitField('cache_write_price', $event)"
+                type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
             </div>
             <div>
               <label class="text-xs text-gray-400" :title="t('admin.channels.form.cacheWrite1hPriceHint')">{{ t('admin.channels.form.cacheWrite1hPrice') }}</label>
-              <input :value="entry.cache_write_1h_price" @input="emitField('cache_write_1h_price', ($event.target as HTMLInputElement).value)"
-                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.cacheWrite1hPricePlaceholder')" />
+              <input :value="entry.cache_write_1h_price" @input="emitField('cache_write_1h_price', $event)"
+                type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.cacheWrite1hPricePlaceholder')" />
             </div>
             <div>
               <label class="text-xs text-gray-400">{{ t('admin.channels.form.cacheReadPrice', '缓存读取') }}</label>
-              <input :value="entry.cache_read_price" @input="emitField('cache_read_price', ($event.target as HTMLInputElement).value)"
-                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
+              <input :value="entry.cache_read_price" @input="emitField('cache_read_price', $event)"
+                type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
             </div>
             <div v-if="showImageInputPrice">
               <label class="text-xs text-gray-400" :title="t('admin.channels.form.imageInputPriceHint')">{{ t('admin.channels.form.imageInputPrice') }}</label>
-              <input :value="entry.image_input_price" @input="emitField('image_input_price', ($event.target as HTMLInputElement).value)"
-                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.imageInputPricePlaceholder')" />
+              <input :value="entry.image_input_price" @input="emitField('image_input_price', $event)"
+                type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.imageInputPricePlaceholder')" />
             </div>
             <div>
               <label class="text-xs text-gray-400">{{ t('admin.channels.form.imageTokenPrice', '图片输出') }}</label>
-              <input :value="entry.image_output_price" @input="emitField('image_output_price', ($event.target as HTMLInputElement).value)"
-                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
+              <input :value="entry.image_output_price" @input="emitField('image_output_price', $event)"
+                type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
             </div>
           </div>
 
           <div class="mt-3 rounded border border-gray-200 p-2 dark:border-dark-600">
-            <div class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('admin.channels.form.timePricing', '分时与服务档位倍率') }}</div>
+            <div class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('admin.channels.form.timePricing') }}</div>
             <div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
               <div>
-                <label class="text-xs text-gray-400">{{ t('admin.channels.form.timezone', '时区') }}</label>
+                <label class="text-xs text-gray-400">{{ t('admin.channels.form.timezone') }}</label>
                 <input :value="entry.time_pricing?.timezone || ''" @input="updateTimezone(($event.target as HTMLInputElement).value)" class="input mt-0.5 text-sm" placeholder="Asia/Shanghai" />
               </div>
               <div>
-                <label class="text-xs text-gray-400">{{ t('admin.channels.form.fastMultiplier', 'Fast 倍率') }}</label>
-                <input :value="entry.fast_multiplier" @input="emitField('fast_multiplier', ($event.target as HTMLInputElement).value)" type="number" min="0.0000001" step="any" class="input mt-0.5 text-sm" placeholder="1" />
+                <label class="text-xs text-gray-400">{{ t('admin.channels.form.fastMultiplier') }}</label>
+                <input :value="entry.fast_multiplier" @input="emitField('fast_multiplier', $event)" type="number" @beforeinput="preventInvalidNumberInput($event)" min="0.0000001" step="any" class="input mt-0.5 text-sm" placeholder="1" />
               </div>
               <div>
-                <label class="text-xs text-gray-400">{{ t('admin.channels.form.flexMultiplier', 'Flex 倍率') }}</label>
-                <input :value="entry.flex_multiplier" @input="emitField('flex_multiplier', ($event.target as HTMLInputElement).value)" type="number" min="0.0000001" step="any" class="input mt-0.5 text-sm" placeholder="1" />
+                <label class="text-xs text-gray-400">{{ t('admin.channels.form.flexMultiplier') }}</label>
+                <input :value="entry.flex_multiplier" @input="emitField('flex_multiplier', $event)" type="number" @beforeinput="preventInvalidNumberInput($event)" min="0.0000001" step="any" class="input mt-0.5 text-sm" placeholder="1" />
               </div>
             </div>
-            <p class="mt-1 text-xs text-gray-400">{{ t('admin.channels.form.timePricingHint', '时段按左闭右开计算；未命中时倍率为 1。') }}</p>
+            <p class="mt-1 text-xs text-gray-400">{{ t('admin.channels.form.timePricingHint') }}</p>
+            <label v-if="entry.time_pricing" class="mt-2 flex min-h-11 items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
+              <input type="checkbox" :checked="entry.time_pricing.weekdays_only === true"
+                @change="emit('update', { ...entry, time_pricing: { ...entry.time_pricing, weekdays_only: ($event.target as HTMLInputElement).checked } })" />
+              {{ t('admin.channels.timePricing.weekdaysOnly') }}
+            </label>
+            <p v-if="entry.time_pricing?.weekdays_only" class="text-xs text-gray-500">{{ t('modelSquare.timePricingRowHintWeekdays') }}</p>
             <div v-if="entry.time_pricing" class="mt-2 space-y-1.5">
               <div v-for="(period, idx) in entry.time_pricing.periods" :key="idx" class="grid grid-cols-[1fr_1fr_1fr_auto] items-end gap-2">
-                <label class="text-xs text-gray-400">开始分钟<input :value="period.start_minute" type="number" min="0" max="1439" class="input mt-0.5 text-sm" @input="updatePeriod(idx, 'start_minute', ($event.target as HTMLInputElement).value)" /></label>
-                <label class="text-xs text-gray-400">结束分钟<input :value="period.end_minute" type="number" min="1" max="1440" class="input mt-0.5 text-sm" @input="updatePeriod(idx, 'end_minute', ($event.target as HTMLInputElement).value)" /></label>
-                <label class="text-xs text-gray-400">时段倍率<input :value="period.multiplier" type="number" min="0.0000001" step="any" class="input mt-0.5 text-sm" @input="updatePeriod(idx, 'multiplier', ($event.target as HTMLInputElement).value)" /></label>
+                <label class="text-xs text-gray-400">{{ t('admin.channels.form.periodStartMinute') }}<input :value="period.start_minute" type="number" @beforeinput="preventInvalidNumberInput($event)" min="0" max="1439" class="input mt-0.5 text-sm" @input="updatePeriod(idx, 'start_minute', $event)" /></label>
+                <label class="text-xs text-gray-400">{{ t('admin.channels.form.periodEndMinute') }}<input :value="period.end_minute" type="number" @beforeinput="preventInvalidNumberInput($event)" min="1" max="1440" class="input mt-0.5 text-sm" @input="updatePeriod(idx, 'end_minute', $event)" /></label>
+                <label class="text-xs text-gray-400">{{ t('admin.channels.form.periodMultiplier') }}<input :value="period.multiplier" type="number" @beforeinput="preventInvalidNumberInput($event)" min="0.0000001" step="any" class="input mt-0.5 text-sm" @input="updatePeriod(idx, 'multiplier', $event)" /></label>
                 <button type="button" class="mb-1 rounded p-1 text-gray-400 hover:text-red-500" @click="removePeriod(idx)"><Icon name="trash" size="sm" /></button>
               </div>
-              <button type="button" class="text-xs text-primary-600 hover:text-primary-700" @click="addPeriod">+ 添加时段</button>
+              <button type="button" class="text-xs text-primary-600 hover:text-primary-700" @click="addPeriod">+ {{ t('admin.channels.form.addPeriod') }}</button>
             </div>
+          </div>
+
+          <div class="mt-3 rounded border border-gray-200 p-2 dark:border-dark-600">
+            <div class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('admin.channels.reasoningEffortMultipliers', '推理强度计费倍率') }}</div>
+            <p class="mt-1 text-xs text-gray-400">{{ t('admin.channels.reasoningEffortMultipliersHint', '按请求的 reasoning effort 乘以对应倍率；未填写时倍率为 1。') }}</p>
+            <div class="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
+              <div v-for="field in reasoningEffortFields" :key="field.key">
+                <label class="text-xs text-gray-400">{{ t(field.labelKey, field.key) }}</label>
+                <input :value="entry.reasoning_effort_multipliers?.[field.key] ?? ''"
+                  @input="updateReasoningEffort(field.key, $event)"
+                  type="number" @beforeinput="preventInvalidNumberInput($event)" min="0.0000001" step="any" class="input mt-0.5 text-sm" placeholder="1"
+                  :class="{ 'border-red-500': reasoningEffortErrors[field.key] }" />
+              </div>
+            </div>
+            <p v-if="hasReasoningEffortError" class="mt-1 text-xs text-red-500">{{ t('admin.channels.reasoningEffortMultiplierInvalid', '推理强度倍率必须为大于 0 的有限数字') }}</p>
           </div>
 
           <!-- Token intervals -->
@@ -199,8 +220,8 @@
             <span class="ml-1 font-normal text-gray-400">$</span>
           </label>
           <div class="mt-1 w-48">
-            <input :value="entry.per_request_price" @input="emitField('per_request_price', ($event.target as HTMLInputElement).value)"
-              type="number" step="any" min="0" class="input text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
+            <input :value="entry.per_request_price" @input="emitField('per_request_price', $event)"
+              type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
           </div>
 
           <!-- Tiers -->
@@ -237,8 +258,8 @@
             <span class="ml-1 font-normal text-gray-400">$</span>
           </label>
           <div class="mt-1 w-48">
-            <input :value="entry.per_request_price" @input="emitField('per_request_price', ($event.target as HTMLInputElement).value)"
-              type="number" step="any" min="0" class="input text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
+            <input :value="entry.per_request_price" @input="emitField('per_request_price', $event)"
+              type="number" @beforeinput="preventInvalidNumberInput($event)" step="any" min="0" class="input text-sm" :placeholder="t('admin.channels.form.pricePlaceholder', '默认')" />
           </div>
 
           <!-- Image tiers -->
@@ -267,14 +288,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
 import IntervalRow from './IntervalRow.vue'
 import ModelTagInput from './ModelTagInput.vue'
 import type { PricingFormEntry, IntervalFormEntry } from './types'
-import { perTokenToMTok, getPlatformTagClass } from './types'
+import { perTokenToMTok, getPlatformTagClass, isValidReasoningEffortMultiplier } from './types'
+import type { ReasoningEffortKey } from './types'
 import type { BillingMode } from '@/api/admin/channels'
 import channelsAPI from '@/api/admin/channels'
 
@@ -294,6 +316,39 @@ const emit = defineEmits<{
 
 // Collapse state: entries with existing models default to collapsed
 const collapsed = ref(props.entry.models.length > 0)
+let modelsUpdateRequestId = 0
+let locallyUpdatedEntry = props.entry
+watch(() => props.entry, (entry) => { locallyUpdatedEntry = entry })
+
+function currentEntry() {
+  return locallyUpdatedEntry
+}
+
+function emitEntry(entry: PricingFormEntry) {
+  locallyUpdatedEntry = entry
+  emit('update', entry)
+}
+
+function isEmptyPrice(value: unknown): boolean {
+  return value == null || (typeof value === 'string' && value.trim() === '')
+}
+
+function intervalHasPrice(interval: IntervalFormEntry): boolean {
+  return [
+    interval.input_price, interval.output_price, interval.cache_write_price,
+    interval.cache_write_1h_price, interval.cache_read_price, interval.per_request_price,
+    interval.input_multiplier, interval.output_multiplier,
+    interval.cache_write_multiplier, interval.cache_read_multiplier
+  ].some(value => !isEmptyPrice(value))
+}
+
+function entryHasPrice(entry: PricingFormEntry): boolean {
+  return [
+    entry.input_price, entry.output_price, entry.cache_write_price,
+    entry.cache_write_1h_price, entry.cache_read_price, entry.image_input_price,
+    entry.image_output_price, entry.per_request_price
+  ].some(value => !isEmptyPrice(value)) || (entry.intervals || []).some(intervalHasPrice)
+}
 
 const billingModeOptions = computed(() => [
   { value: 'token', label: 'Token' },
@@ -307,8 +362,52 @@ const billingModeLabel = computed(() => {
   return opt ? opt.label : props.entry.billing_mode
 })
 
-function emitField(field: keyof PricingFormEntry, value: string) {
-  emit('update', { ...props.entry, [field]: value === '' ? null : value })
+// Keep invalid native edits distinct from a deliberate clear (both can have value='').
+function preventInvalidNumberInput(event: Event) {
+  const data = (event as InputEvent).data
+  // Prevent rejected characters from converting an existing selected number into an empty value.
+  if (data != null && /[^0-9.eE+-]/.test(data)) event.preventDefault()
+}
+
+function numberInputValue(event: Event): string | undefined {
+  const input = event.target as HTMLInputElement
+  if (input.validity.badInput || !Number.isFinite(Number(input.value))) return undefined
+  return input.value
+}
+
+function emitField(field: keyof PricingFormEntry, event: Event) {
+  const value = numberInputValue(event)
+  if (value === undefined) return
+  modelsUpdateRequestId += 1
+  emitEntry({ ...currentEntry(), [field]: value === '' ? null : value })
+}
+
+const reasoningEffortFields: { key: ReasoningEffortKey; labelKey: string }[] = [
+  { key: 'low', labelKey: 'admin.channels.reasoningEffortLow' },
+  { key: 'medium', labelKey: 'admin.channels.reasoningEffortMedium' },
+  { key: 'high', labelKey: 'admin.channels.reasoningEffortHigh' },
+  { key: 'xhigh', labelKey: 'admin.channels.reasoningEffortXhigh' },
+  { key: 'max', labelKey: 'admin.channels.reasoningEffortMax' }
+]
+// 字段级错误只用于展示；非法值不写入 entry，因此不会进入保存载荷。
+const reasoningEffortErrors = ref<Partial<Record<ReasoningEffortKey, boolean>>>({})
+const hasReasoningEffortError = computed(() => Object.values(reasoningEffortErrors.value).some(Boolean))
+
+function updateReasoningEffort(key: ReasoningEffortKey, event: Event) {
+  const value = numberInputValue(event)
+  if (value === undefined) return
+  if (value !== '' && !isValidReasoningEffortMultiplier(value)) {
+    reasoningEffortErrors.value = { ...reasoningEffortErrors.value, [key]: true }
+    return
+  }
+  reasoningEffortErrors.value = { ...reasoningEffortErrors.value, [key]: false }
+  const next = { ...(props.entry.reasoning_effort_multipliers || {}) }
+  if (value === '') {
+    delete next[key]
+  } else {
+    next[key] = Number(value)
+  }
+  emit('update', { ...props.entry, reasoning_effort_multipliers: next })
 }
 
 function updateTimezone(timezone: string) {
@@ -316,14 +415,16 @@ function updateTimezone(timezone: string) {
   emit('update', {
     ...props.entry,
     time_pricing: timezone.trim() === '' ? null : {
+      ...current,
       timezone,
       periods: current?.periods || [{ start_minute: 0, end_minute: 1440, multiplier: 1 }]
     }
   })
 }
 
-function updatePeriod(idx: number, field: 'start_minute' | 'end_minute' | 'multiplier', value: string) {
-  if (!props.entry.time_pricing) return
+function updatePeriod(idx: number, field: 'start_minute' | 'end_minute' | 'multiplier', event: Event) {
+  const value = numberInputValue(event)
+  if (value === undefined || !props.entry.time_pricing) return
   const periods = props.entry.time_pricing.periods.map((period, i) => i === idx ? { ...period, [field]: Number(value) } : period)
   emit('update', { ...props.entry, time_pricing: { ...props.entry.time_pricing, periods } })
 }
@@ -374,37 +475,31 @@ function removeInterval(idx: number) {
 }
 
 async function onModelsUpdate(newModels: string[]) {
-  const oldModels = props.entry.models
-  emit('update', { ...props.entry, models: newModels })
-
-  // 只在新增模型且当前无价格时自动填充
+  const requestId = ++modelsUpdateRequestId
+  const entry = currentEntry()
+  const oldModels = entry.models
   const addedModels = newModels.filter(m => !oldModels.includes(m))
-  if (addedModels.length === 0) return
+  emitEntry({ ...entry, models: newModels })
 
-  // 检查是否所有价格字段都为空
-  const e = props.entry
-  const hasPrice = e.input_price != null || e.output_price != null ||
-                   e.cache_write_price != null || e.cache_read_price != null
-  if (hasPrice) return
+  if (oldModels.length !== 0 || addedModels.length !== 1 || newModels.length !== 1 || entryHasPrice(entry)) return
 
-  // 查询第一个新增模型的默认价格
   try {
     const result = await channelsAPI.getModelDefaultPricing(addedModels[0])
-    if (result.found) {
-      emit('update', {
-        ...props.entry,
-        models: newModels,
-        input_price: perTokenToMTok(result.input_price ?? null),
-        output_price: perTokenToMTok(result.output_price ?? null),
-        cache_write_price: perTokenToMTok(result.cache_write_price ?? null),
-        cache_read_price: perTokenToMTok(result.cache_read_price ?? null),
-        image_output_price: perTokenToMTok(result.image_output_price ?? null),
-        // 目录不提供图片输入价（恒为 0），只在有正值时回填，避免把「回退输入价」显示成 0。
-        ...(props.showImageInputPrice && (result.image_input_price ?? 0) > 0
-          ? { image_input_price: perTokenToMTok(result.image_input_price ?? null) }
-          : {}),
-      })
-    }
+    if (!result.found || requestId !== modelsUpdateRequestId || entryHasPrice(currentEntry())) return
+    const latestEntry = currentEntry()
+    if (latestEntry.models.length !== 1 || latestEntry.models[0] !== newModels[0]) return
+    emitEntry({
+      ...latestEntry,
+      input_price: perTokenToMTok(result.input_price ?? null),
+      output_price: perTokenToMTok(result.output_price ?? null),
+      cache_write_price: perTokenToMTok(result.cache_write_price ?? null),
+      cache_read_price: perTokenToMTok(result.cache_read_price ?? null),
+      image_output_price: perTokenToMTok(result.image_output_price ?? null),
+      // 目录不提供图片输入价（恒为 0），只在有正值时回填，避免把「回退输入价」显示成 0。
+      ...(props.showImageInputPrice && (result.image_input_price ?? 0) > 0
+        ? { image_input_price: perTokenToMTok(result.image_input_price ?? null) }
+        : {}),
+    })
   } catch {
     // 查询失败不影响用户操作
   }

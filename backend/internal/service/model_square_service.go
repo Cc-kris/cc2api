@@ -30,14 +30,16 @@ var (
 )
 
 type ModelSquareGroupItem struct {
-	ID                  int64  `json:"id"`
-	Name                string `json:"name"`
-	Platform            string `json:"platform"`
-	SubscriptionType    string `json:"subscription_type"`
-	DefaultMultiplier   string `json:"default_multiplier"`
-	EffectiveMultiplier string `json:"effective_multiplier"`
-	HasCustomMultiplier bool   `json:"has_custom_multiplier"`
-	ModelCount          int    `json:"model_count"`
+	ID                   int64   `json:"id"`
+	Name                 string  `json:"name"`
+	Platform             string  `json:"platform"`
+	SubscriptionType     string  `json:"subscription_type"`
+	DefaultMultiplier    string  `json:"default_multiplier"`
+	EffectiveMultiplier  string  `json:"effective_multiplier"`
+	HasCustomMultiplier  bool    `json:"has_custom_multiplier"`
+	VideoRateIndependent bool    `json:"video_rate_independent"`
+	VideoRateMultiplier  float64 `json:"video_rate_multiplier"`
+	ModelCount           int     `json:"model_count"`
 }
 
 type ModelSquareGroupsResult struct {
@@ -46,12 +48,17 @@ type ModelSquareGroupsResult struct {
 }
 
 type ModelSquareModelItem struct {
-	Name          string                 `json:"name"`
-	BillingMode   BillingMode            `json:"billing_mode"`
-	PricingSource string                 `json:"pricing_source"`
-	Prices        ModelSquarePriceFields `json:"prices"`
-	FastPrices    *FastPriceView         `json:"fast_prices"`
-	Tiers         []TierPriceView        `json:"tiers"`
+	Name          string                  `json:"name"`
+	BillingMode   BillingMode             `json:"billing_mode"`
+	PricingSource string                  `json:"pricing_source"`
+	Prices        ModelSquarePriceFields  `json:"prices"`
+	FastPrices    *FastPriceView          `json:"fast_prices"`
+	Tiers         []TierPriceView         `json:"tiers"`
+	TimePricing   *ModelSquareTimePricing `json:"time_pricing,omitempty"`
+	// ReasoningEffortMultipliers and their sources (V09-R10). Each effort appears once, with the
+	// winning value after group-before-channel precedence. Empty when nothing is configured.
+	ReasoningEffortMultipliers       map[string]float64 `json:"reasoning_effort_multipliers,omitempty"`
+	ReasoningEffortMultiplierSources map[string]string  `json:"reasoning_effort_multiplier_sources,omitempty"`
 }
 
 // ModelSquarePriceFields is the customer-facing regular service-tier price
@@ -112,23 +119,25 @@ type ModelSquareMetricsSnapshot struct {
 }
 
 type ModelSquareService struct {
-	groups       GroupRepository
-	accounts     AccountRepository
-	users        UserRepository
-	rates        UserGroupRateRepository
-	channels     *ChannelService
-	catalog      ModelCatalogProvider
-	resolver     *ModelPricingResolver
-	settings     *SettingService
-	cursorSecret []byte
-	cache        *gocache.Cache
-	metrics      modelSquareMetrics
+	groups        GroupRepository
+	accounts      AccountRepository
+	users         UserRepository
+	subscriptions UserSubscriptionRepository
+	rates         UserGroupRateRepository
+	channels      *ChannelService
+	catalog       ModelCatalogProvider
+	resolver      *ModelPricingResolver
+	settings      *SettingService
+	cursorSecret  []byte
+	cache         *gocache.Cache
+	metrics       modelSquareMetrics
 }
 
 func NewModelSquareService(
 	groups GroupRepository,
 	accounts AccountRepository,
 	users UserRepository,
+	subscriptions UserSubscriptionRepository,
 	rates UserGroupRateRepository,
 	channels *ChannelService,
 	pricing *PricingService,
@@ -141,14 +150,14 @@ func NewModelSquareService(
 		secret = []byte(cfg.JWT.Secret)
 	}
 	return &ModelSquareService{
-		groups: groups, accounts: accounts, users: users, rates: rates,
+		groups: groups, accounts: accounts, users: users, subscriptions: subscriptions, rates: rates,
 		channels: channels, catalog: NewPricingServiceModelCatalog(pricing),
 		resolver: resolver, settings: settings, cursorSecret: secret,
 		cache: gocache.New(modelSquareCacheTTL, time.Minute),
 	}
 }
 
-func (s *ModelSquareService) ListGroups(ctx context.Context, userID int64) (result *ModelSquareGroupsResult, err error) {
+func (s *ModelSquareService) ListGroups(ctx context.Context, userID int64, acceptLanguage string) (result *ModelSquareGroupsResult, err error) {
 	startedAt := time.Now()
 	s.metrics.requests.Add(1)
 	defer func() {
@@ -157,10 +166,10 @@ func (s *ModelSquareService) ListGroups(ctx context.Context, userID int64) (resu
 			s.metrics.errors.Add(1)
 		}
 	}()
-	return s.listGroups(ctx, userID)
+	return s.listGroups(ctx, userID, acceptLanguage)
 }
 
-func (s *ModelSquareService) listGroups(ctx context.Context, userID int64) (*ModelSquareGroupsResult, error) {
+func (s *ModelSquareService) listGroups(ctx context.Context, userID int64, acceptLanguage string) (*ModelSquareGroupsResult, error) {
 	groups, rates, _, err := s.visibleGroups(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -189,12 +198,16 @@ func (s *ModelSquareService) listGroups(ctx context.Context, userID int64) (*Mod
 		if modelErr == nil {
 			modelCount = len(models)
 		}
+		name, _ := LocalizeGroupText(group.I18n, acceptLanguage, group.Name, group.Description)
 		result.Groups = append(result.Groups, ModelSquareGroupItem{
-			ID: group.ID, Name: group.Name, Platform: group.Platform,
-			SubscriptionType:    group.SubscriptionType,
-			DefaultMultiplier:   decimal.NewFromFloat(group.RateMultiplier).StringFixed(4),
-			EffectiveMultiplier: multiplier.StringFixed(4), HasCustomMultiplier: custom,
-			ModelCount: modelCount,
+			ID: group.ID, Name: name, Platform: group.Platform,
+			SubscriptionType:     group.SubscriptionType,
+			DefaultMultiplier:    decimal.NewFromFloat(group.RateMultiplier).StringFixed(4),
+			EffectiveMultiplier:  multiplier.StringFixed(4),
+			HasCustomMultiplier:  custom,
+			VideoRateIndependent: group.VideoRateIndependent,
+			VideoRateMultiplier:  group.VideoRateMultiplier,
+			ModelCount:           modelCount,
 		})
 	}
 	return result, nil
@@ -277,7 +290,8 @@ func (s *ModelSquareService) listModels(ctx context.Context, userID, groupID int
 	if end > len(filtered) {
 		end = len(filtered)
 	}
-	items := append([]ModelSquareModelItem(nil), filtered[offset:end]...)
+	items := make([]ModelSquareModelItem, 0, end-offset)
+	items = append(items, filtered[offset:end]...)
 	var next *string
 	if end < len(filtered) {
 		encoded, encodeErr := s.encodeCursor(modelSquareCursor{GroupID: groupID, Offset: end, Search: search, Checksum: snapshot.Checksum})
@@ -299,10 +313,50 @@ func (s *ModelSquareService) visibleGroups(ctx context.Context, userID int64) ([
 		return nil, nil, nil, err
 	}
 	allowed := make(map[int64]struct{})
+	// 受限用户（restrict_public_groups）只看到显式授权分组，与 API Key 绑定校验同口径（V09-R13）。
+	restrictPublicGroups := false
+	if s.users != nil {
+		user, err := s.users.GetByID(ctx, userID)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		restrictPublicGroups = user.RestrictPublicGroups
+		for _, id := range user.AllowedGroups {
+			allowed[id] = struct{}{}
+		}
+	}
+	// Check subscriptions on every request, before consulting the model cache.
+	subs, err := s.subscriptions.ListActiveByUserID(ctx, userID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	subscribed := make(map[int64]struct{}, len(subs))
+	for _, sub := range subs {
+		subscribed[sub.GroupID] = struct{}{}
+	}
 	visible := make([]Group, 0, len(groups))
-	for i := range groups {
-		if !groups[i].IsExclusive {
-			visible = append(visible, groups[i])
+	for _, group := range groups {
+		_, hasSubscription := subscribed[group.ID]
+		delete(subscribed, group.ID)
+		if !group.IsActive() {
+			continue
+		}
+		_, explicitlyAllowed := allowed[group.ID]
+		if hasSubscription || (!group.IsExclusive && (!restrictPublicGroups || explicitlyAllowed)) {
+			visible = append(visible, group)
+		}
+	}
+	for id := range subscribed {
+		// GetByIDLite also excludes soft-deleted groups.
+		group, err := s.groups.GetByIDLite(ctx, id)
+		if errors.Is(err, ErrGroupNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if group != nil && group.IsActive() {
+			visible = append(visible, *group)
 		}
 	}
 	sort.SliceStable(visible, func(i, j int) bool {
@@ -322,6 +376,22 @@ func effectiveGroupMultiplier(group *Group, rates map[int64]float64) (decimal.De
 		return decimal.NewFromFloat(value), true
 	}
 	return decimal.NewFromFloat(group.RateMultiplier), false
+}
+
+func modelSquareEffectivePriceMultiplier(group *Group, mode BillingMode, imageModel bool, effectiveMultiplier decimal.Decimal) decimal.Decimal {
+	if mode == BillingModeVideo || mode == BillingModePerSecond {
+		// The local Seedance relay charges the group rate, not the gateway's video rate.
+		if group.Platform == PlatformSeedace {
+			return decimal.NewFromFloat(seedaceCreateMultiplier(group))
+		}
+		return decimal.NewFromFloat(resolveVideoRateMultiplier(&APIKey{Group: group}, effectiveMultiplier.InexactFloat64()))
+	}
+	useImageRate := mode == BillingModeImage ||
+		(imageModel && (mode == BillingModePerRequest || mode == BillingModeToken))
+	if group.ImageRateIndependent && useImageRate {
+		return decimal.NewFromFloat(maxFloat(group.ImageRateMultiplier, 0))
+	}
+	return effectiveMultiplier
 }
 
 func (s *ModelSquareService) listSellableModels(ctx context.Context, userID int64, group *Group, accounts []*Account, multiplier decimal.Decimal) ([]ModelSquareModelItem, ModelCatalogSnapshot, error) {
@@ -404,6 +474,7 @@ func (s *ModelSquareService) listSellableModels(ctx context.Context, userID int6
 	}
 	seen := make(map[string]struct{}, len(candidates))
 	items := make([]ModelSquareModelItem, 0, len(candidates))
+	imageFallback := modelSquareImageFallback(group)
 	for _, name := range candidates {
 		key := strings.ToLower(strings.TrimSpace(name))
 		if key == "" {
@@ -439,9 +510,26 @@ func (s *ModelSquareService) listSellableModels(ctx context.Context, userID int6
 		if resolveErr != nil {
 			continue
 		}
-		view, viewErr := BuildModelPriceView(resolved, multiplier)
+		displayPricing := modelSquarePricingWithoutTimeMultiplier(resolved)
+		imageModel := isOpenAIImageGenerationModel(name) || isOpenAIImageGenerationModel(target) ||
+			isGeminiImageOutputModel(name) || isGeminiImageOutputModel(target)
+		if resolved.Mode == BillingModeToken && resolved.Source != PricingSourceChannel && resolved.Source != PricingSourceMixed {
+			if !imageModel && s.channels != nil && (imageFallback != nil || len(group.ModelPricing) > 0) {
+				// An image pricing entry can identify aliases even when its price is incomplete.
+				pricing := s.channels.GetChannelModelPricing(ctx, gid, name)
+				imageModel = pricing != nil && pricing.BillingMode == BillingModeImage
+			}
+			if imageModel {
+				displayPricing = s.modelSquareImagePricing(group, name, displayPricing, imageFallback)
+			}
+		}
+		priceMultiplier := modelSquareEffectivePriceMultiplier(group, displayPricing.Mode, imageModel, multiplier)
+		view, viewErr := BuildModelPriceView(displayPricing, priceMultiplier)
 		if viewErr != nil || !modelPriceViewHasPrice(view) {
 			continue
+		}
+		if view.BillingMode == BillingModeToken {
+			applyModelSquareTokenTierLabels(view.Tiers)
 		}
 		if !modelSquareFastAllowed(fastPolicy, group, accounts, name) {
 			view.Fast = nil
@@ -449,7 +537,7 @@ func (s *ModelSquareService) listSellableModels(ctx context.Context, userID int6
 		items = append(items, ModelSquareModelItem{
 			Name:          name,
 			BillingMode:   view.BillingMode,
-			PricingSource: normalizeSalesPricingSource(resolved.Source),
+			PricingSource: normalizeSalesPricingSource(displayPricing.Source),
 			Prices: ModelSquarePriceFields{
 				Input:        view.Input,
 				Output:       view.Output,
@@ -460,8 +548,12 @@ func (s *ModelSquareService) listSellableModels(ctx context.Context, userID int6
 				PerRequest:   view.PerRequest,
 				PerSecond:    view.PerSecond,
 			},
-			FastPrices: view.Fast,
-			Tiers:      view.Tiers,
+			FastPrices:  view.Fast,
+			Tiers:       view.Tiers,
+			TimePricing: modelSquareTimePricing(resolved.TimePricing),
+
+			ReasoningEffortMultipliers:       modelSquareReasoningEffortMultipliers(resolved),
+			ReasoningEffortMultiplierSources: modelSquareReasoningEffortSources(resolved),
 		})
 	}
 	sort.Slice(items, func(i, j int) bool { return naturalModelLess(items[i].Name, items[j].Name) })
@@ -469,6 +561,118 @@ func (s *ModelSquareService) listSellableModels(ctx context.Context, userID int6
 		s.cache.Set(cacheKey, modelSquareCacheValue{items: append([]ModelSquareModelItem(nil), items...), snapshot: snapshot}, modelSquareCacheTTL)
 	}
 	return items, snapshot, nil
+}
+
+func applyModelSquareTokenTierLabels(tiers []TierPriceView) {
+	if len(tiers) < 2 {
+		return
+	}
+	for i := range tiers {
+		if tiers[i].TierLabel != "" {
+			continue
+		}
+		if tiers[i].MaxTokens != nil {
+			tiers[i].TierLabel = "≤" + formatModelSquareTokenCount(*tiers[i].MaxTokens)
+		} else {
+			tiers[i].TierLabel = ">" + formatModelSquareTokenCount(tiers[i].MinTokens)
+		}
+	}
+}
+
+func formatModelSquareTokenCount(tokens int) string {
+	if tokens >= 1_000_000 {
+		value := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", float64(tokens)/1_000_000), "0"), ".")
+		return value + "M"
+	}
+	if tokens >= 1_000 {
+		value := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", float64(tokens)/1_000), "0"), ".")
+		return value + "K"
+	}
+	return fmt.Sprintf("%d", tokens)
+}
+
+// Without a complete channel price, ResolveUnifiedSalesPricing skips group
+// overrides. Apply them only to the display copy, never to shared catalog prices.
+func (s *ModelSquareService) modelSquareImagePricing(group *Group, model string, catalog, fallback *ResolvedPricing) *ResolvedPricing {
+	if len(group.ModelPricing) > 0 {
+		candidate := *catalog
+		if catalog.BasePricing != nil {
+			base := *catalog.BasePricing
+			if base.Presence != nil {
+				presence := *base.Presence
+				base.Presence = &presence
+			}
+			candidate.BasePricing = &base
+		}
+		if s.resolver.applyGroupOverrides(strings.TrimSpace(model), group, &candidate) {
+			return &candidate
+		}
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return catalog
+}
+
+func modelSquareImageFallback(group *Group) *ResolvedPricing {
+	pricing := &ResolvedPricing{Mode: BillingModeImage, Source: PricingSourceFallback}
+	for i, size := range [...]string{"1K", "2K", "4K"} {
+		if price := group.GetImagePrice(size); price != nil {
+			pricing.RequestTiers = append(pricing.RequestTiers, PricingInterval{
+				TierLabel: size, PerRequestPrice: price, SortOrder: i,
+			})
+		}
+	}
+	if len(pricing.RequestTiers) == 0 {
+		return nil
+	}
+	return pricing
+}
+
+func modelSquarePricingWithoutTimeMultiplier(resolved *ResolvedPricing) *ResolvedPricing {
+	if resolved == nil {
+		return nil
+	}
+	copy := *resolved
+	factor := resolved.TimeMultiplier
+	if resolved.TimePricing == nil || factor <= 0 || factor == 1 {
+		return &copy
+	}
+	inverse := 1 / factor
+	copy.BasePricing = multiplyModelPricing(resolved.BasePricing, inverse)
+	copy.IntervalBasePricing = multiplyModelPricing(resolved.IntervalBasePricing, inverse)
+	copy.Intervals = multiplyPricingIntervals(resolved.Intervals, inverse)
+	copy.RequestTiers = multiplyPricingIntervals(resolved.RequestTiers, inverse)
+	copy.IntervalImageInputPrice *= inverse
+	if copy.DefaultPerRequestPricePresent {
+		copy.DefaultPerRequestPrice *= inverse
+	}
+	copy.TimeMultiplier = 1
+	return &copy
+}
+
+func modelSquareTimePricing(config *TimePricingConfig) *ModelSquareTimePricing {
+	if config == nil || len(config.Periods) == 0 {
+		return nil
+	}
+	periods := append([]TimePricingPeriod(nil), config.Periods...)
+	sort.SliceStable(periods, func(i, j int) bool {
+		if periods[i].StartMinute != periods[j].StartMinute {
+			return periods[i].StartMinute < periods[j].StartMinute
+		}
+		return periods[i].EndMinute < periods[j].EndMinute
+	})
+	view := &ModelSquareTimePricing{
+		Timezone: config.Timezone,
+		Periods:  make([]ModelSquareTimePeriod, 0, len(periods)),
+	}
+	if config.WeekdaysOnly {
+		view.WeekdaysOnly = true
+	}
+	for _, period := range periods {
+		view.Periods = append(view.Periods, ModelSquareTimePeriod(period))
+	}
+	return view
 }
 
 func modelSquareCompleteChannelModels(channel *Channel, platform string) []string {
@@ -578,11 +782,14 @@ func modelSquareCacheKey(userID int64, group *Group, accounts []*Account, channe
 	}
 	sort.Slice(accountVersions, func(i, j int) bool { return accountVersions[i].ID < accountVersions[j].ID })
 	type groupIdentity struct {
-		ID               int64  `json:"id"`
-		Platform         string `json:"platform"`
-		UpdatedAt        int64  `json:"updated_at"`
-		RequireOAuthOnly bool   `json:"require_oauth_only"`
-		RequirePrivacy   bool   `json:"require_privacy"`
+		ID                   int64   `json:"id"`
+		Platform             string  `json:"platform"`
+		UpdatedAt            int64   `json:"updated_at"`
+		RequireOAuthOnly     bool    `json:"require_oauth_only"`
+		RequirePrivacy       bool    `json:"require_privacy"`
+		RateMultiplier       float64 `json:"rate_multiplier"`
+		VideoRateIndependent bool    `json:"video_rate_independent"`
+		VideoRateMultiplier  float64 `json:"video_rate_multiplier"`
 	}
 	type channelIdentity struct {
 		ID                 int64                        `json:"id"`
@@ -610,8 +817,12 @@ func modelSquareCacheKey(userID int64, group *Group, accounts []*Account, channe
 		Channel         *channelIdentity          `json:"channel"`
 		FastPolicy      *OpenAIFastPolicySettings `json:"fast_policy"`
 	}{
-		UserID:     userID,
-		Group:      groupIdentity{ID: group.ID, Platform: group.Platform, UpdatedAt: group.UpdatedAt.UnixNano(), RequireOAuthOnly: group.RequireOAuthOnly, RequirePrivacy: group.RequirePrivacySet},
+		UserID: userID,
+		Group: groupIdentity{
+			ID: group.ID, Platform: group.Platform, UpdatedAt: group.UpdatedAt.UnixNano(), RateMultiplier: group.RateMultiplier,
+			RequireOAuthOnly: group.RequireOAuthOnly, RequirePrivacy: group.RequirePrivacySet,
+			VideoRateIndependent: group.VideoRateIndependent, VideoRateMultiplier: group.VideoRateMultiplier,
+		},
 		Multiplier: multiplier.StringFixed(4), CatalogChecksum: catalogChecksum,
 		Accounts: accountVersions, Channel: channelVersion, FastPolicy: fastPolicy,
 	}

@@ -229,6 +229,7 @@ const yiModels = [
 
 // Moonshot/Kimi
 const moonshotModels = [
+  'kimi-k3', 'kimi-k3[1m]', 'moonshotai/kimi-k3',
   'moonshot-v1-8k', 'moonshot-v1-32k', 'moonshot-v1-128k',
   'kimi-latest'
 ]
@@ -382,6 +383,15 @@ const grokPresetMappings = [
   { label: 'Imagine Video', from: 'grok-imagine-video-1.5', to: 'grok-imagine-video-1.5', color: 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400' }
 ]
 
+// Moonshot / Kimi 预设映射（含精确模型名、1M 变体与显式 bare 别名映射示例）
+const kimiPresetMappings = [
+  { label: 'Kimi K3', from: 'kimi-k3', to: 'kimi-k3', color: 'bg-sky-100 text-sky-700 hover:bg-sky-200 dark:bg-sky-900/30 dark:text-sky-400' },
+  { label: 'Kimi K3 [1M]', from: 'kimi-k3[1m]', to: 'kimi-k3[1m]', color: 'bg-indigo-100 text-indigo-700 hover:bg-indigo-200 dark:bg-indigo-900/30 dark:text-indigo-400' },
+  { label: 'Moonshot Kimi K3', from: 'moonshotai/kimi-k3', to: 'kimi-k3', color: 'bg-cyan-100 text-cyan-700 hover:bg-cyan-200 dark:bg-cyan-900/30 dark:text-cyan-400' },
+  { label: 'k3→Kimi K3', from: 'k3', to: 'kimi-k3', color: 'bg-teal-100 text-teal-700 hover:bg-teal-200 dark:bg-teal-900/30 dark:text-teal-400' },
+  { label: 'k3-256k→Kimi K3', from: 'k3-256k', to: 'kimi-k3', color: 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-400' }
+]
+
 // Antigravity 预设映射（支持通配符）
 const antigravityPresetMappings = [
   // Gemini 4 Argon / 3.8 Flash 推荐映射
@@ -455,21 +465,25 @@ const bedrockPresetMappings = [
 // Antigravity 默认映射（从后端 API 获取，与 constants.go 保持一致）
 // 使用 fetchAntigravityDefaultMappings() 异步获取
 import { getAntigravityDefaultModelMapping } from '@/api/admin/accounts'
+import { extractApiErrorCode, extractApiErrorMessage, extractApiErrorMetadata } from '@/utils/apiError'
 
 let _antigravityDefaultMappingsCache: { from: string; to: string }[] | null = null
 
-export async function fetchAntigravityDefaultMappings(): Promise<{ from: string; to: string }[]> {
-  if (_antigravityDefaultMappingsCache !== null) {
+export function clearAntigravityDefaultMappingsCache(): void {
+  _antigravityDefaultMappingsCache = null
+}
+
+export async function fetchAntigravityDefaultMappings(options?: { force?: boolean }): Promise<{ from: string; to: string }[]> {
+  if (!options?.force && _antigravityDefaultMappingsCache !== null) {
     return _antigravityDefaultMappingsCache
   }
-  try {
-    const mapping = await getAntigravityDefaultModelMapping()
-    _antigravityDefaultMappingsCache = Object.entries(mapping).map(([from, to]) => ({ from, to }))
-  } catch (e) {
-    console.warn('[fetchAntigravityDefaultMappings] API failed, using empty fallback', e)
-    _antigravityDefaultMappingsCache = []
+  const mapping = await getAntigravityDefaultModelMapping()
+  if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) {
+    throw new Error('Invalid default model mapping response')
   }
-  return _antigravityDefaultMappingsCache
+  const entries = Object.entries(mapping).map(([from, to]) => ({ from, to }))
+  _antigravityDefaultMappingsCache = entries
+  return entries
 }
 
 // =====================
@@ -507,6 +521,7 @@ export function getModelsByPlatform(platform: string): string[] {
     case 'grok': return xaiModels
     case 'cohere': return cohereModels
     case 'yi': return yiModels
+    case 'kimi':
     case 'moonshot': return moonshotModels
     case 'doubao': return doubaoModels
     case 'minimax': return minimaxModels
@@ -523,6 +538,7 @@ export function getPresetMappingsByPlatform(platform: string) {
   if (platform === 'openai') return openaiPresetMappings
   if (platform === 'gemini') return geminiPresetMappings
   if (platform === 'grok' || platform === 'xai') return grokPresetMappings
+  if (platform === 'kimi' || platform === 'moonshot') return kimiPresetMappings
   if (platform === 'antigravity') return antigravityPresetMappings
   if (platform === 'bedrock') return bedrockPresetMappings
   return anthropicPresetMappings
@@ -546,6 +562,171 @@ export type ModelRestrictionMode = 'whitelist' | 'mapping' | 'combined'
 export interface ModelMappingEntry {
   from: string
   to: string
+}
+
+export type ModelMappingViolation =
+  | 'mapping_must_be_object'
+  | 'target_must_be_string'
+  | 'source_required'
+  | 'target_required'
+  | 'control_character_not_allowed'
+  | 'invalid_wildcard'
+  | 'duplicate_source'
+  | 'whitelist_mapping_conflict'
+
+export interface ModelMappingValidationIssue {
+  index?: number
+  violation: ModelMappingViolation
+  source?: string
+  conflictWith?: string
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true
+  }
+  return false
+}
+
+function modelMappingMatches(pattern: string, model: string): boolean {
+  if (pattern.endsWith('*')) {
+    return model.startsWith(pattern.slice(0, -1))
+  }
+  return pattern === model
+}
+
+export function validateModelMappingEntries(
+  mode: ModelRestrictionMode,
+  allowedModels: string[],
+  modelMappings: ModelMappingEntry[]
+): ModelMappingValidationIssue[] {
+  const issues: ModelMappingValidationIssue[] = []
+  const seenSources = new Map<string, number>()
+  const identitySources: string[] = []
+  const wildcardEntries: Array<{ source: string; target: string; index?: number }> = []
+
+  if (mode === 'whitelist' || mode === 'combined') {
+    for (const model of allowedModels) {
+      const normalized = model.trim()
+      if (!normalized) continue
+      if (hasControlCharacter(normalized)) {
+        issues.push({ violation: 'control_character_not_allowed', source: normalized })
+        continue
+      }
+      if (normalized.includes('*')) {
+        issues.push({ violation: 'invalid_wildcard', source: normalized })
+        continue
+      }
+      if (seenSources.has(normalized)) {
+        issues.push({ violation: 'duplicate_source', source: normalized })
+        continue
+      }
+      seenSources.set(normalized, -1)
+      identitySources.push(normalized)
+    }
+  }
+
+  if (mode === 'mapping' || mode === 'combined') {
+    for (let index = 0; index < modelMappings.length; index += 1) {
+      const entry = modelMappings[index]
+      const source = entry.from.trim()
+      const target = entry.to.trim()
+      if (!source && !target) continue
+      if (!source) {
+        issues.push({ index, violation: 'source_required' })
+        continue
+      }
+      if (!target) {
+        issues.push({ index, violation: 'target_required', source })
+        continue
+      }
+      if (hasControlCharacter(source) || hasControlCharacter(target)) {
+        issues.push({ index, violation: 'control_character_not_allowed', source })
+        continue
+      }
+      if (!isValidWildcardPattern(source) || target.includes('*')) {
+        issues.push({ index, violation: 'invalid_wildcard', source })
+        continue
+      }
+      if (seenSources.has(source)) {
+        issues.push({ index, violation: 'duplicate_source', source })
+        continue
+      }
+      seenSources.set(source, index)
+      if (source === target) {
+        identitySources.push(source)
+      }
+      if (source.endsWith('*')) {
+        wildcardEntries.push({ source, target, index })
+      }
+    }
+  }
+
+  for (const identitySource of identitySources) {
+    for (const wildcard of wildcardEntries) {
+      if (wildcard.target !== wildcard.source && modelMappingMatches(wildcard.source, identitySource)) {
+        issues.push({
+          index: wildcard.index,
+          violation: 'whitelist_mapping_conflict',
+          source: identitySource,
+          conflictWith: wildcard.source
+        })
+      }
+    }
+  }
+
+  return issues
+}
+
+type TranslateFn = (key: string, params?: Record<string, unknown>) => string
+
+const MODEL_MAPPING_VIOLATION_SET = new Set<string>([
+  'mapping_must_be_object',
+  'target_must_be_string',
+  'source_required',
+  'target_required',
+  'control_character_not_allowed',
+  'invalid_wildcard',
+  'duplicate_source',
+  'whitelist_mapping_conflict'
+])
+
+export function formatModelMappingViolation(
+  violation: string,
+  t: TranslateFn
+): string {
+  if (MODEL_MAPPING_VIOLATION_SET.has(violation)) {
+    const key = `admin.accounts.modelMappingValidation.${violation}`
+    const translated = t(key)
+    if (translated !== key) return translated
+  }
+  return violation
+}
+
+export function formatAccountModelMappingApiError(
+  error: unknown,
+  t: TranslateFn,
+  fallback: string
+): string {
+  const responseData =
+    error && typeof error === 'object' && 'response' in error
+      ? (error as { response?: { data?: { reason?: string; metadata?: Record<string, unknown>; message?: string; detail?: string } } }).response?.data
+      : undefined
+  const reason = extractApiErrorCode(error) ?? responseData?.reason
+  const metadata = extractApiErrorMetadata(error) ?? responseData?.metadata
+  if (reason === 'MODEL_MAPPING_INVALID' || reason === 'MODEL_MAPPING_CONFLICT') {
+    const rawViolation = typeof metadata?.violation === 'string' ? metadata.violation : ''
+    const field = typeof metadata?.field === 'string' ? metadata.field : 'credentials.model_mapping'
+    const violationText = rawViolation
+      ? formatModelMappingViolation(rawViolation, t)
+      : extractApiErrorMessage(error, fallback)
+    const msgKey = reason === 'MODEL_MAPPING_CONFLICT'
+      ? 'admin.accounts.modelMappingValidation.conflict'
+      : 'admin.accounts.modelMappingValidation.invalid'
+    return t(msgKey, { field, reason: violationText })
+  }
+  return extractApiErrorMessage(error, fallback)
 }
 
 export function splitModelMappingObject(

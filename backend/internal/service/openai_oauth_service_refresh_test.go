@@ -53,6 +53,34 @@ func TestOpenAIOAuthService_RefreshAccountToken_NoRefreshTokenUsesExistingAccess
 	require.Zero(t, atomic.LoadInt32(&client.refreshCalls), "existing access token should be reused without calling refresh")
 }
 
+func TestOpenAIOAuthService_RefreshAccountToken_WhitespaceAccessTokenWithoutRefreshTokenFails(t *testing.T) {
+	client := &openaiOAuthClientRefreshStub{}
+	svc := NewOpenAIOAuthService(nil, client)
+	info, err := svc.RefreshAccountToken(t.Context(), &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token": " ",
+		},
+	})
+
+	require.Error(t, err)
+	require.Nil(t, info)
+	require.Zero(t, atomic.LoadInt32(&client.refreshCalls))
+}
+
+func TestOpenAIOAuthService_RefreshAccountToken_ExpiredWithoutRefreshToken(t *testing.T) {
+	client := &openaiOAuthClientRefreshStub{}
+	svc := NewOpenAIOAuthService(nil, client)
+	info, err := svc.RefreshAccountToken(t.Context(), &Account{
+		Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "fixture-expired", "expires_at": time.Now().Add(-time.Hour).Format(time.RFC3339)},
+	})
+	require.Error(t, err)
+	require.Nil(t, info)
+	require.Zero(t, atomic.LoadInt32(&client.refreshCalls))
+}
+
 func TestOpenAITokenRefresher_NeedsRefresh_SkipsAccountWithoutRefreshToken(t *testing.T) {
 	refresher := NewOpenAITokenRefresher(nil, nil)
 	expiresAt := time.Now().Add(time.Minute).UTC().Format(time.RFC3339)

@@ -2,9 +2,13 @@ package service
 
 import (
 	"fmt"
+	"maps"
+	"math"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/shopspring/decimal"
 )
 
 // BillingMode 计费模式
@@ -94,13 +98,17 @@ type ChannelModelPricing struct {
 	TimePricing    *TimePricingConfig
 	FastMultiplier *float64
 	FlexMultiplier *float64
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	// ReasoningEffortMultipliers maps low/medium/high/xhigh/max to a finite positive multiplier (V09-R10).
+	// Empty means not configured (1). Group entries take precedence; see reasoning_effort_multiplier.go.
+	ReasoningEffortMultipliers map[string]float64
+	CreatedAt                  time.Time
+	UpdatedAt                  time.Time
 }
 
 type TimePricingConfig struct {
-	Timezone string              `json:"timezone"`
-	Periods  []TimePricingPeriod `json:"periods"`
+	Timezone     string              `json:"timezone"`
+	WeekdaysOnly bool                `json:"weekdays_only,omitempty"`
+	Periods      []TimePricingPeriod `json:"periods"`
 }
 
 type TimePricingPeriod struct {
@@ -121,7 +129,7 @@ func (c *TimePricingConfig) Validate() error {
 	}
 	last := -1
 	for i, p := range c.Periods {
-		if p.StartMinute < 0 || p.EndMinute > 1440 || p.StartMinute >= p.EndMinute || p.Multiplier <= 0 {
+		if p.StartMinute < 0 || p.EndMinute > 1440 || p.StartMinute >= p.EndMinute || !isFinitePositive(p.Multiplier) {
 			return fmt.Errorf("invalid time pricing period %d", i)
 		}
 		if p.StartMinute < last {
@@ -139,11 +147,14 @@ func (p *ChannelModelPricing) MultiplierAt(at time.Time, tier string) float64 {
 	m := 1.0
 	if p.TimePricing != nil {
 		if loc, err := time.LoadLocation(p.TimePricing.Timezone); err == nil {
-			minute := at.In(loc).Hour()*60 + at.In(loc).Minute()
-			for _, period := range p.TimePricing.Periods {
-				if minute >= period.StartMinute && minute < period.EndMinute {
-					m = period.Multiplier
-					break
+			localTime := at.In(loc)
+			if !p.TimePricing.WeekdaysOnly || (localTime.Weekday() >= time.Monday && localTime.Weekday() <= time.Friday) {
+				minute := localTime.Hour()*60 + localTime.Minute()
+				for _, period := range p.TimePricing.Periods {
+					if minute >= period.StartMinute && minute < period.EndMinute {
+						m = period.Multiplier
+						break
+					}
 				}
 			}
 		}
@@ -164,6 +175,24 @@ func (p *ChannelModelPricing) MultiplierAt(at time.Time, tier string) float64 {
 // ValidateModifiers validates time and service-tier modifiers before they are
 // persisted. Reads deliberately remain fail-safe: malformed historical JSON is
 // treated as multiplier 1 by MultiplierAt rather than affecting billing.
+func isFinitePositive(value float64) bool {
+	return value > 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
+func validateIntervalMultiplier(value *float64, name string) error {
+	if value == nil {
+		return nil
+	}
+	if !isFinitePositive(*value) {
+		return fmt.Errorf("%s must be a finite number > 0", name)
+	}
+	multiplier := decimal.NewFromFloat(*value)
+	if multiplier.Exponent() < -6 || multiplier.GreaterThan(decimal.NewFromFloat(999999.999999)) {
+		return fmt.Errorf("%s must be <= 999999.999999 with at most 6 decimal places", name)
+	}
+	return nil
+}
+
 func (p *ChannelModelPricing) ValidateModifiers() error {
 	if p == nil {
 		return nil
@@ -178,8 +207,8 @@ func (p *ChannelModelPricing) ValidateModifiers() error {
 		{name: "fast_multiplier", value: p.FastMultiplier},
 		{name: "flex_multiplier", value: p.FlexMultiplier},
 	} {
-		if modifier.value != nil && *modifier.value <= 0 {
-			return fmt.Errorf("%s must be > 0", modifier.name)
+		if modifier.value != nil && !isFinitePositive(*modifier.value) {
+			return fmt.Errorf("%s must be a finite number > 0", modifier.name)
 		}
 	}
 	return nil
@@ -187,21 +216,25 @@ func (p *ChannelModelPricing) ValidateModifiers() error {
 
 // PricingInterval 定价区间（token 区间 / 按次分层 / 图片分辨率分层）
 type PricingInterval struct {
-	ID              int64
-	PricingID       int64
-	MinTokens       int      // 区间下界（含）
-	MaxTokens       *int     // 区间上界（不含），nil = 无上限
-	TierLabel       string   // 层级标签（按次/图片模式：1K, 2K, 4K, HD 等）
-	InputPrice      *float64 // token 模式：每 token 输入价
-	OutputPrice     *float64 // token 模式：每 token 输出价
-	CacheWritePrice *float64 // token 模式：缓存写入价
+	ID                   int64
+	PricingID            int64
+	MinTokens            int      // 区间下界（含）
+	MaxTokens            *int     // 区间上界（不含），nil = 无上限
+	TierLabel            string   // 层级标签（按次/图片模式：1K, 2K, 4K, HD 等）
+	InputPrice           *float64 // token 模式：每 token 输入价
+	OutputPrice          *float64 // token 模式：每 token 输出价
+	InputMultiplier      *float64 // token 模式：无绝对价时对基础输入价的倍率
+	OutputMultiplier     *float64 // token 模式：无绝对价时对基础输出价的倍率
+	CacheWritePrice      *float64 // token 模式：缓存写入价
+	CacheWriteMultiplier *float64 // token 模式：无绝对价时同时应用于 5m/1h 缓存写入价
 	// CacheWrite1hPrice token 模式：区间 1h 缓存写入价；nil 时沿用 CacheWritePrice。
-	CacheWrite1hPrice *float64
-	CacheReadPrice    *float64 // token 模式：缓存读取价
-	PerRequestPrice   *float64 // 按次/图片模式：每次请求价格
-	SortOrder         int
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	CacheWrite1hPrice   *float64
+	CacheReadPrice      *float64 // token 模式：缓存读取价
+	CacheReadMultiplier *float64 // token 模式：无绝对价时对基础缓存读取价的倍率
+	PerRequestPrice     *float64 // 按次/图片模式：每次请求价格
+	SortOrder           int
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 // IsActive 判断渠道是否启用
@@ -283,6 +316,7 @@ func (p ChannelModelPricing) Clone() ChannelModelPricing {
 		cfg.Periods = append([]TimePricingPeriod(nil), p.TimePricing.Periods...)
 		cp.TimePricing = &cfg
 	}
+	cp.ReasoningEffortMultipliers = maps.Clone(p.ReasoningEffortMultipliers)
 	return cp
 }
 
@@ -432,7 +466,23 @@ func validateSingleInterval(iv *PricingInterval, idx int) error {
 				idx+1, *iv.MaxTokens, iv.MinTokens)
 		}
 	}
-	return validateIntervalPrices(iv, idx)
+	if err := validateIntervalPrices(iv, idx); err != nil {
+		return err
+	}
+	for _, field := range []struct {
+		name  string
+		value *float64
+	}{
+		{"input_multiplier", iv.InputMultiplier},
+		{"output_multiplier", iv.OutputMultiplier},
+		{"cache_write_multiplier", iv.CacheWriteMultiplier},
+		{"cache_read_multiplier", iv.CacheReadMultiplier},
+	} {
+		if err := validateIntervalMultiplier(field.value, field.name); err != nil {
+			return fmt.Errorf("interval #%d: %w", idx+1, err)
+		}
+	}
+	return nil
 }
 
 // validateIntervalPrices 校验区间内所有价格字段 >= 0

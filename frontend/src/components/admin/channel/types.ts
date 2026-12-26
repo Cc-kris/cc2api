@@ -4,6 +4,10 @@ export interface IntervalFormEntry {
   min_tokens: number
   max_tokens: number | null
   tier_label: string
+  input_multiplier?: number | string | null
+  output_multiplier?: number | string | null
+  cache_write_multiplier?: number | string | null
+  cache_read_multiplier?: number | string | null
   input_price: number | string | null
   output_price: number | string | null
   cache_write_price: number | string | null
@@ -28,6 +32,7 @@ export interface PricingFormEntry {
 	time_pricing?: TimePricingConfig | null
 	fast_multiplier?: number | string | null
 	flex_multiplier?: number | string | null
+	reasoning_effort_multipliers?: ReasoningEffortMultiplierInput | null
 }
 
 // 价格转换：后端存 per-token，前端显示 per-MTok ($/1M tokens)
@@ -57,6 +62,10 @@ export function apiIntervalsToForm(intervals: PricingInterval[]): IntervalFormEn
     min_tokens: iv.min_tokens,
     max_tokens: iv.max_tokens,
     tier_label: iv.tier_label || '',
+    input_multiplier: iv.input_multiplier ?? null,
+    output_multiplier: iv.output_multiplier ?? null,
+    cache_write_multiplier: iv.cache_write_multiplier ?? null,
+    cache_read_multiplier: iv.cache_read_multiplier ?? null,
     input_price: perTokenToMTok(iv.input_price),
     output_price: perTokenToMTok(iv.output_price),
     cache_write_price: perTokenToMTok(iv.cache_write_price),
@@ -72,6 +81,10 @@ export function formIntervalsToAPI(intervals: IntervalFormEntry[]): PricingInter
     min_tokens: iv.min_tokens,
     max_tokens: iv.max_tokens,
     tier_label: iv.tier_label,
+    input_multiplier: toNullableNumber(iv.input_multiplier),
+    output_multiplier: toNullableNumber(iv.output_multiplier),
+    cache_write_multiplier: toNullableNumber(iv.cache_write_multiplier),
+    cache_read_multiplier: toNullableNumber(iv.cache_read_multiplier),
     input_price: mTokToPerToken(iv.input_price),
     output_price: mTokToPerToken(iv.output_price),
     cache_write_price: mTokToPerToken(iv.cache_write_price),
@@ -123,77 +136,82 @@ export function findModelConflict(models: string[]): [string, string] | null {
 
 // ── 区间校验 ──────────────────────────────────────────────
 
-/** 校验区间列表的合法性，返回错误消息；通过则返回 null
- *
- * mode 决定区间语义：
- * - token：区间是上下文 token 数分段 (min, max]，不能重叠，无上限段必须放最后
- * - per_request / image：区间是按 tier_label 分层（1K/2K/4K 等），后端按 label
- *   匹配，不依赖 min/max，因此跳过重叠 / last-unlimited 校验
- */
+type IntervalField = keyof Pick<IntervalFormEntry,
+  'input_multiplier' | 'output_multiplier' | 'cache_write_multiplier' | 'cache_read_multiplier' |
+  'input_price' | 'output_price' | 'cache_write_price' | 'cache_write_1h_price' |
+  'cache_read_price' | 'per_request_price'>
+
+type IntervalErrorKind = 'negativeMin' | 'invalidMin' | 'invalidMax' | 'maxPositive' |
+  'maxGreaterThanMin' | 'invalidMultiplier' | 'invalidPrice' | 'unboundedLast' | 'overlap' | 'gap'
+
+export interface IntervalValidationError {
+  key: `admin.channels.intervalValidation.${IntervalErrorKind}`
+  params: Record<string, number>
+  field?: IntervalField
+}
+
+function intervalError(kind: IntervalErrorKind, params: IntervalValidationError['params'], field?: IntervalField): IntervalValidationError {
+  const key = `admin.channels.intervalValidation.${kind}` as const
+  return field ? { key, params, field } : { key, params }
+}
+
+/** Token intervals are (min, max]; named price tiers only validate individual bounds. */
 export function validateIntervals(
   intervals: IntervalFormEntry[],
   mode: BillingMode = 'token',
-): string | null {
-  if (!intervals || intervals.length === 0) return null
+): IntervalValidationError | null {
+  if (!intervals?.length) return null
 
-  // 按 min_tokens 排序（不修改原数组）
   const sorted = [...intervals].sort((a, b) => a.min_tokens - b.min_tokens)
-
-  for (let i = 0; i < sorted.length; i++) {
-    const err = validateSingleInterval(sorted[i], i)
+  for (const [i, interval] of sorted.entries()) {
+    const err = validateSingleInterval(interval, i + 1)
     if (err) return err
   }
-
-  // per_request / image 模式按 tier_label 匹配，不做 token 区间重叠校验
-  if (mode !== 'token') return null
-  return checkIntervalOverlap(sorted)
+  return mode === 'token' ? checkIntervalRanges(sorted) : null
 }
 
-function validateSingleInterval(iv: IntervalFormEntry, idx: number): string | null {
-  if (iv.min_tokens < 0) {
-    return `区间 #${idx + 1}: 最小 token 数 (${iv.min_tokens}) 不能为负数`
-  }
+function validateSingleInterval(iv: IntervalFormEntry, index: number): IntervalValidationError | null {
+  if (iv.min_tokens < 0) return intervalError('negativeMin', { index, value: iv.min_tokens })
+  if (!Number.isSafeInteger(iv.min_tokens)) return intervalError('invalidMin', { index })
   if (iv.max_tokens != null) {
-    if (iv.max_tokens <= 0) {
-      return `区间 #${idx + 1}: 最大 token 数 (${iv.max_tokens}) 必须大于 0`
-    }
+    if (iv.max_tokens <= 0) return intervalError('maxPositive', { index, value: iv.max_tokens })
+    if (!Number.isSafeInteger(iv.max_tokens)) return intervalError('invalidMax', { index })
     if (iv.max_tokens <= iv.min_tokens) {
-      return `区间 #${idx + 1}: 最大 token 数 (${iv.max_tokens}) 必须大于最小 token 数 (${iv.min_tokens})`
+      return intervalError('maxGreaterThanMin', { index, max: iv.max_tokens, min: iv.min_tokens })
     }
   }
-  return validateIntervalPrices(iv, idx)
-}
-
-function validateIntervalPrices(iv: IntervalFormEntry, idx: number): string | null {
-  const prices: [string, number | string | null][] = [
-    ['输入价格', iv.input_price],
-    ['输出价格', iv.output_price],
-    ['缓存写入价格', iv.cache_write_price],
-    ['1h 缓存写入价格', iv.cache_write_1h_price ?? null],
-    ['缓存读取价格', iv.cache_read_price],
-    ['单次价格', iv.per_request_price],
-  ]
-  for (const [name, val] of prices) {
-    if (val != null && val !== '' && Number(val) < 0) {
-      return `区间 #${idx + 1}: ${name}不能为负数`
+  for (const key of ['input_multiplier', 'output_multiplier', 'cache_write_multiplier', 'cache_read_multiplier'] as const) {
+    const value = iv[key]
+    if (value == null || value === '') continue
+    const number = Number(value)
+    // Count decimal places after expanding scientific notation, without rounding.
+    const [mantissa, exponent = '0'] = String(number).toLowerCase().split('e')
+    const places = Math.max(0, (mantissa.split('.')[1]?.length ?? 0) - Number(exponent))
+    if (!Number.isFinite(number) || number <= 0 || number > 999999.999999 || places > 6) {
+      return intervalError('invalidMultiplier', { index }, key)
     }
+  }
+  for (const key of ['input_price', 'output_price', 'cache_write_price', 'cache_write_1h_price', 'cache_read_price', 'per_request_price'] as const) {
+    const value = iv[key]
+    if (value == null || value === '') continue
+    const price = Number(value)
+    if (!Number.isFinite(price) || price < 0) return intervalError('invalidPrice', { index }, key)
   }
   return null
 }
 
-function checkIntervalOverlap(sorted: IntervalFormEntry[]): string | null {
-  for (let i = 0; i < sorted.length; i++) {
-    // 无上限区间必须是最后一个
-    if (sorted[i].max_tokens == null && i < sorted.length - 1) {
-      return `区间 #${i + 1}: 无上限区间（最大 token 数为空）只能是最后一个`
+function checkIntervalRanges(sorted: IntervalFormEntry[]): IntervalValidationError | null {
+  for (const [i, interval] of sorted.entries()) {
+    if (interval.max_tokens == null && i < sorted.length - 1) {
+      return intervalError('unboundedLast', { index: i + 1 })
     }
     if (i === 0) continue
-    const prev = sorted[i - 1]
-    // (min, max] 语义：前一个区间上界 > 当前区间下界则重叠
-    if (prev.max_tokens == null || prev.max_tokens > sorted[i].min_tokens) {
-      const prevMax = prev.max_tokens == null ? '∞' : String(prev.max_tokens)
-      return `区间 #${i} 和 #${i + 1} 重叠：前一个区间上界 (${prevMax}) 大于当前区间下界 (${sorted[i].min_tokens})`
-    }
+    // A preceding unbounded interval has already returned unboundedLast.
+    const previousMax = sorted[i - 1].max_tokens
+    const currentMin = interval.min_tokens
+    if (previousMax == null || previousMax === currentMin) continue
+    const params = { previousIndex: i, currentIndex: i + 1, previousMax, currentMin }
+    return intervalError(previousMax > currentMin ? 'overlap' : 'gap', params)
   }
   return null
 }
@@ -218,4 +236,30 @@ export function getPlatformTextClass(platform: string): string {
     case 'antigravity': return 'text-purple-700 dark:text-purple-400'
     default: return ''
   }
+}
+
+// ── 推理强度计费倍率（渠道定价） ─────────────────────────
+
+export const REASONING_EFFORT_KEYS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export type ReasoningEffortKey = (typeof REASONING_EFFORT_KEYS)[number]
+export type ReasoningEffortMultiplierInput = Partial<Record<ReasoningEffortKey, number | string | null>>
+
+/** 输入为正的有限数字（空串视为未填）。 */
+export function isValidReasoningEffortMultiplier(val: number | string | null | undefined): boolean {
+  if (val === null || val === undefined || val === '') return true
+  const num = Number(val)
+  return Number.isFinite(num) && num > 0
+}
+
+/** 空值省略该键；全部为空时返回 null（后端视为未配置，倍率为 1）。 */
+export function formReasoningEffortToAPI(
+  input: ReasoningEffortMultiplierInput | null | undefined
+): Partial<Record<ReasoningEffortKey, number>> | null {
+  const out: Partial<Record<ReasoningEffortKey, number>> = {}
+  for (const key of REASONING_EFFORT_KEYS) {
+    const val = input?.[key]
+    if (val === null || val === undefined || val === '') continue
+    out[key] = Number(val)
+  }
+  return Object.keys(out).length > 0 ? out : null
 }

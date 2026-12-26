@@ -45,6 +45,14 @@ func (r *proxyRepository) Create(ctx context.Context, proxyIn *service.Proxy) er
 	if proxyIn.Password != "" {
 		builder.SetPassword(proxyIn.Password)
 	}
+	builder.SetNillableExpiresAt(proxyIn.ExpiresAt).
+		SetNillableBackupProxyID(proxyIn.BackupProxyID)
+	if proxyIn.FallbackMode != "" {
+		builder.SetFallbackMode(proxy.FallbackMode(proxyIn.FallbackMode))
+	}
+	if proxyIn.ExpiryWarnDays > 0 {
+		builder.SetExpiryWarnDays(proxyIn.ExpiryWarnDays)
+	}
 
 	created, err := builder.Save(ctx)
 	if err == nil {
@@ -110,6 +118,32 @@ func (r *proxyRepository) Update(ctx context.Context, proxyIn *service.Proxy) er
 		return service.ErrProxyNotFound
 	}
 	return err
+}
+
+// UpdateExpiryConfig is the only writer of expires_at, fallback_mode,
+// backup_proxy_id and expiry_warn_days after create. Update leaves them alone.
+func (r *proxyRepository) UpdateExpiryConfig(ctx context.Context, id int64, cfg service.ProxyExpiryConfig) error {
+	builder := r.client.Proxy.UpdateOneID(id).
+		SetFallbackMode(proxy.FallbackMode(cfg.FallbackMode)).
+		SetExpiryWarnDays(cfg.ExpiryWarnDays)
+	if cfg.ExpiresAt != nil {
+		builder.SetExpiresAt(*cfg.ExpiresAt)
+	} else {
+		builder.ClearExpiresAt()
+	}
+	if cfg.BackupProxyID != nil {
+		builder.SetBackupProxyID(*cfg.BackupProxyID)
+	} else {
+		builder.ClearBackupProxyID()
+	}
+
+	if _, err := builder.Save(ctx); err != nil {
+		if dbent.IsNotFound(err) {
+			return service.ErrProxyNotFound
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *proxyRepository) Delete(ctx context.Context, id int64) error {
@@ -417,14 +451,18 @@ func proxyEntityToService(m *dbent.Proxy) *service.Proxy {
 		return nil
 	}
 	out := &service.Proxy{
-		ID:        m.ID,
-		Name:      m.Name,
-		Protocol:  m.Protocol,
-		Host:      m.Host,
-		Port:      m.Port,
-		Status:    m.Status,
-		CreatedAt: m.CreatedAt,
-		UpdatedAt: m.UpdatedAt,
+		ID:             m.ID,
+		Name:           m.Name,
+		Protocol:       m.Protocol,
+		Host:           m.Host,
+		Port:           m.Port,
+		Status:         m.Status,
+		CreatedAt:      m.CreatedAt,
+		UpdatedAt:      m.UpdatedAt,
+		ExpiresAt:      m.ExpiresAt,
+		FallbackMode:   string(m.FallbackMode),
+		BackupProxyID:  m.BackupProxyID,
+		ExpiryWarnDays: m.ExpiryWarnDays,
 	}
 	if m.Username != nil {
 		out.Username = *m.Username

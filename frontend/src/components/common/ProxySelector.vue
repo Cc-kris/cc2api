@@ -261,7 +261,7 @@ const handleTestProxy = async (proxy: Proxy) => {
   } catch (error: any) {
     testResults[proxy.id] = {
       success: false,
-      message: error.response?.data?.detail || 'Test failed'
+      message: error?.response?.data?.detail || 'Test failed'
     }
   } finally {
     testingProxyIds.delete(proxy.id)
@@ -272,25 +272,11 @@ const handleBatchTest = async () => {
   if (batchTesting.value || props.proxies.length === 0) return
 
   batchTesting.value = true
-
-  // Test all proxies in parallel
-  const testPromises = props.proxies.map(async (proxy) => {
-    testingProxyIds.add(proxy.id)
-    try {
-      const result = await adminAPI.proxies.testProxy(proxy.id)
-      testResults[proxy.id] = result
-    } catch (error: any) {
-      testResults[proxy.id] = {
-        success: false,
-        message: error.response?.data?.detail || 'Test failed'
-      }
-    } finally {
-      testingProxyIds.delete(proxy.id)
-    }
-  })
-
-  await Promise.all(testPromises)
-  batchTesting.value = false
+  try {
+    await Promise.allSettled(props.proxies.map((proxy) => handleTestProxy(proxy)))
+  } finally {
+    batchTesting.value = false
+  }
 }
 
 const handleClickOutside = (event: MouseEvent) => {

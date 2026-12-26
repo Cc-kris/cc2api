@@ -57,6 +57,13 @@ function mountCreateModal(locale: 'en' | 'zh' = 'en') {
   })
 }
 
+it('shows the basic group selector in simple mode', async () => {
+  const wrapper = mountCreateModal()
+  await flushPromises()
+  expect(wrapper.findComponent({ name: 'GroupSelector' }).exists()).toBe(true)
+  expect(wrapper.findComponent({ name: 'GroupSelector' }).props('simpleMode')).toBe(true)
+})
+
 it.each([
   ['en', 'Grok OAuth account'],
   ['zh', 'Grok OAuth 账号']

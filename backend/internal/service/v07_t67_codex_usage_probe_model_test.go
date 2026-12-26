@@ -75,22 +75,31 @@ func (h *codexUsageProbeCaptureHandler) ServeHTTP(w http.ResponseWriter, r *http
 	_, _ = w.Write([]byte(`{"id":"codex-usage-probe","status":"completed"}`))
 }
 
-// withCodexUsageProbeStub points the probe at an offline stub server and
-// restores the production URL when the test finishes.
-func withCodexUsageProbeStub(t *testing.T, status int, headers map[string]string) *codexUsageProbeCapture {
+// codexUsageProbeMemTransport serves probe requests by calling the capture
+// handler in-process via httptest.ResponseRecorder. No listener, no socket, and
+// no package-level URL is rewritten.
+type codexUsageProbeMemTransport struct {
+	handler http.Handler
+}
+
+func (m codexUsageProbeMemTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer func() { _ = req.Body.Close() }()
+	}
+	rec := httptest.NewRecorder()
+	m.handler.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+// withCodexUsageProbeStub returns the capture and an in-memory RoundTripper for
+// the caller to install on its own AccountUsageService (codexProbeRoundTripper).
+func withCodexUsageProbeStub(t *testing.T, status int, headers map[string]string) (*codexUsageProbeCapture, http.RoundTripper) {
 	t.Helper()
 	capture := &codexUsageProbeCapture{}
-	server := httptest.NewServer(&codexUsageProbeCaptureHandler{
-		capture: capture,
-		status:  status,
-		headers: headers,
-	})
-	t.Cleanup(server.Close)
-
-	old := chatgptCodexUsageProbeURL
-	chatgptCodexUsageProbeURL = server.URL
-	t.Cleanup(func() { chatgptCodexUsageProbeURL = old })
-	return capture
+	handler := &codexUsageProbeCaptureHandler{capture: capture, status: status, headers: headers}
+	return capture, codexUsageProbeMemTransport{handler: handler}
 }
 
 func codexUsageProbeSnapshotHeaders() map[string]string {
@@ -108,7 +117,7 @@ func codexUsageProbeSnapshotHeaders() map[string]string {
 // V07-T67: the OAuth Codex usage snapshot probe must request the dedicated
 // probe model instead of the shared connection-test model.
 func TestCodexUsageProbeOAuthUsesDedicatedModel(t *testing.T) {
-	capture := withCodexUsageProbeStub(t, http.StatusOK, codexUsageProbeSnapshotHeaders())
+	capture, transport := withCodexUsageProbeStub(t, http.StatusOK, codexUsageProbeSnapshotHeaders())
 
 	account := &Account{
 		ID:       9101,
@@ -119,7 +128,7 @@ func TestCodexUsageProbeOAuthUsesDedicatedModel(t *testing.T) {
 			"chatgpt_account_id": "acct-v07-t67",
 		},
 	}
-	svc := &AccountUsageService{}
+	svc := &AccountUsageService{codexProbeRoundTripper: transport}
 
 	updates, err := svc.probeOpenAICodexSnapshot(context.Background(), account)
 	require.NoError(t, err)
@@ -144,7 +153,7 @@ func TestCodexUsageProbeOAuthUsesDedicatedModel(t *testing.T) {
 // V07-T67: Agent Identity accounts carry no access token; the probe must still
 // use the dedicated model and authenticate with a fresh AgentAssertion.
 func TestCodexUsageProbeAgentIdentityWithoutAccessTokenUsesDedicatedModel(t *testing.T) {
-	capture := withCodexUsageProbeStub(t, http.StatusOK, codexUsageProbeSnapshotHeaders())
+	capture, transport := withCodexUsageProbeStub(t, http.StatusOK, codexUsageProbeSnapshotHeaders())
 
 	key, privateKey := newTestAgentIdentityKey(t)
 	account := &Account{
@@ -161,7 +170,7 @@ func TestCodexUsageProbeAgentIdentityWithoutAccessTokenUsesDedicatedModel(t *tes
 	}
 	require.Empty(t, account.GetOpenAIAccessToken(), "test must exercise the no-access-token branch")
 
-	svc := &AccountUsageService{}
+	svc := &AccountUsageService{codexProbeRoundTripper: transport}
 	updates, err := svc.probeOpenAICodexSnapshot(context.Background(), account)
 	require.NoError(t, err)
 	require.NotEmpty(t, updates)

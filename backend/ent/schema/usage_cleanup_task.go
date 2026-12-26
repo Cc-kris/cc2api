@@ -1,10 +1,10 @@
 package schema
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/entsql"
@@ -35,7 +35,7 @@ func (UsageCleanupTask) Fields() []ent.Field {
 		field.String("status").
 			MaxLen(20).
 			Validate(validateUsageCleanupStatus),
-		field.JSON("filters", json.RawMessage{}),
+		field.JSON("filters", domain.RawJSON{}),
 		field.Int64("created_by"),
 		field.Int64("deleted_rows").
 			Default(0),

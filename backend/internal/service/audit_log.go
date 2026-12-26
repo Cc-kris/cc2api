@@ -255,5 +255,7 @@ func RedactAuditQuery(rawQuery string) string {
 	if rawQuery == "" {
 		return ""
 	}
-	return logredact.RedactText(rawQuery, "api_key", "apikey", "token", "secret", "key")
+	// session=... and cookie values are masked for Ollama Cloud sessions. session_id
+	// is kept so audit rows can still be correlated (V09-AC215).
+	return redactOllamaCloudSession(logredact.RedactText(rawQuery, "api_key", "apikey", "token", "secret", "key"))
 }

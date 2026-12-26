@@ -41,6 +41,10 @@ func (Proxy) Fields() []ent.Field {
 			MaxLen(255).
 			NotEmpty(),
 		field.Int("port"),
+		field.Time("expires_at").Optional().Nillable(),
+		field.Enum("fallback_mode").Values("none", "proxy", "direct").Default("none"),
+		field.Int64("backup_proxy_id").Optional().Nillable(),
+		field.Int("expiry_warn_days").Default(7),
 		field.String("username").
 			MaxLen(100).
 			Optional().
@@ -58,6 +62,12 @@ func (Proxy) Fields() []ent.Field {
 // Edges 定义代理实体的关联关系。
 func (Proxy) Edges() []ent.Edge {
 	return []ent.Edge{
+		edge.To("backup_proxy", Proxy.Type).
+			Field("backup_proxy_id").
+			Unique().
+			Annotations(entsql.OnDelete(entsql.SetNull)),
+		edge.From("dependent_proxies", Proxy.Type).
+			Ref("backup_proxy"),
 		// accounts: 使用此代理的账户（反向边）
 		edge.From("accounts", Account.Type).
 			Ref("proxy"),
@@ -66,6 +76,8 @@ func (Proxy) Edges() []ent.Edge {
 
 func (Proxy) Indexes() []ent.Index {
 	return []ent.Index{
+		index.Fields("expires_at").StorageKey("proxies_expires_at_idx"),
+		index.Fields("backup_proxy_id").StorageKey("proxies_backup_proxy_id_idx"),
 		index.Fields("status"),
 		index.Fields("deleted_at"),
 	}

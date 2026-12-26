@@ -1049,6 +1049,84 @@ func TestMergeGroupConfiguredCodexModelsInjectsCurrentGroupAliases(t *testing.T)
 }
 
 // Scenario: OpenAI 分组存在账号模型配置时直接生成本地 Codex 清单。
+type mutableCodexCompositeRouteRepo struct {
+	routes []CompositeModelRoute
+}
+
+func (r *mutableCodexCompositeRouteRepo) ListByGroup(_ context.Context, groupID int64, includeDisabled bool) ([]CompositeModelRoute, error) {
+	var out []CompositeModelRoute
+	for _, route := range r.routes {
+		if route.GroupID == groupID && (includeDisabled || route.Enabled) {
+			out = append(out, route)
+		}
+	}
+	return out, nil
+}
+
+func TestBuildGroupConfiguredCodexModelsManifestUsesEffectiveCompositeRoutes(t *testing.T) {
+	const groupID int64 = 1052
+	rows := []CompositeModelRoute{
+		{ID: 1, GroupID: groupID, PublicModel: "openai-public", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformOpenAI, UpstreamModel: "gpt-5.6", Endpoint: CompositeRouteEndpointResponses, Enabled: true},
+		{ID: 2, GroupID: groupID, PublicModel: "grok-public", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformGrok, UpstreamModel: "grok-4.5", Endpoint: CompositeRouteEndpointAny, Enabled: true},
+		{ID: 3, GroupID: groupID, PublicModel: "deepseek-public", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformDeepSeek, UpstreamModel: "deepseek-v4", Endpoint: CompositeRouteEndpointResponses, Enabled: true},
+		{ID: 4, GroupID: groupID, PublicModel: "disabled-public", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformOpenAI, UpstreamModel: "gpt-5.6", Endpoint: CompositeRouteEndpointResponses, Enabled: false},
+		{ID: 5, GroupID: groupID, PublicModel: "messages-only", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformGrok, UpstreamModel: "grok-4.5", Endpoint: CompositeRouteEndpointMessages, Enabled: true},
+		{ID: 6, GroupID: groupID, PublicModel: "prefix-", MatchType: CompositeRouteMatchPrefix, TargetPlatform: PlatformOpenAI, UpstreamModel: "gpt-5.6", Endpoint: CompositeRouteEndpointResponses, Enabled: true},
+		{ID: 7, GroupID: groupID, PublicModel: "kimi-public", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformKimi, UpstreamModel: "kimi-k3", Endpoint: CompositeRouteEndpointResponses, Enabled: true},
+		{ID: 8, GroupID: groupID + 1, PublicModel: "other-group", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformOpenAI, UpstreamModel: "gpt-5.6", Endpoint: CompositeRouteEndpointResponses, Enabled: true},
+	}
+	repo := &mutableCodexCompositeRouteRepo{routes: rows}
+	svc := &OpenAIGatewayService{}
+	svc.SetCompositeRouteResolver(NewCompositeRouteResolver(repo))
+	group := &Group{ID: groupID, Platform: PlatformComposite}
+
+	manifest, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(context.Background(), group, "")
+	require.NoError(t, err)
+	require.True(t, configured, "composite groups must use their route catalog instead of falling through to upstream downloads")
+	require.Equal(t, []string{"deepseek-public", "grok-public", "openai-public"}, codexManifestModelSlugs(t, manifest.Body))
+
+	notModified, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(context.Background(), group, manifest.ETag)
+	require.NoError(t, err)
+	require.True(t, configured)
+	require.True(t, notModified.NotModified)
+
+	repo.routes = []CompositeModelRoute{rows[0], rows[2]}
+	updated, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(context.Background(), group, "")
+	require.NoError(t, err)
+	require.True(t, configured)
+	require.Equal(t, []string{"deepseek-public", "openai-public"}, codexManifestModelSlugs(t, updated.Body), "disabled and deleted route aliases must disappear on the next authenticated fetch")
+}
+
+func TestBuildCompositeCodexManifestAppliesGroupModelAllowlistBeforeETag(t *testing.T) {
+	const groupID int64 = 1053
+	repo := &mutableCodexCompositeRouteRepo{routes: []CompositeModelRoute{
+		{ID: 1, GroupID: groupID, PublicModel: "alpha", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformOpenAI, Endpoint: CompositeRouteEndpointResponses, Enabled: true},
+		{ID: 2, GroupID: groupID, PublicModel: "theta", MatchType: CompositeRouteMatchExact, TargetPlatform: PlatformOpenAI, Endpoint: CompositeRouteEndpointResponses, Enabled: true},
+	}}
+	svc := &OpenAIGatewayService{}
+	svc.SetCompositeRouteResolver(NewCompositeRouteResolver(repo))
+	group := &Group{ID: groupID, Platform: PlatformComposite, ModelAllowlist: map[string][]string{GroupModelAllowlistPatternsKey: {"alpha"}}}
+
+	filtered, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(context.Background(), group, "")
+	require.NoError(t, err)
+	require.True(t, configured)
+	require.Equal(t, []string{"alpha"}, codexManifestModelSlugs(t, filtered.Body))
+	require.Equal(t, []string{"alpha"}, FilterModelsByGroupAllowlist(group.ModelAllowlist, []string{"alpha", "theta"}), "ordinary /v1/models uses the same allowlist helper")
+	require.Equal(t, codexModelsManifestBodyETag(filtered.Body), filtered.ETag)
+	notModified, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(context.Background(), group, filtered.ETag)
+	require.NoError(t, err)
+	require.True(t, configured)
+	require.True(t, notModified.NotModified)
+
+	group.ModelAllowlist = nil
+	unfiltered, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(context.Background(), group, "")
+	require.NoError(t, err)
+	require.True(t, configured)
+	require.Equal(t, []string{"alpha", "theta"}, codexManifestModelSlugs(t, unfiltered.Body))
+	require.Equal(t, []string{"alpha", "theta"}, FilterModelsByGroupAllowlist(nil, []string{"alpha", "theta"}))
+	require.Equal(t, codexModelsManifestBodyETag(unfiltered.Body), unfiltered.ETag)
+}
+
 func TestBuildGroupConfiguredCodexModelsManifestUsesAdministratorConfiguration(t *testing.T) {
 	t.Parallel()
 
@@ -1807,6 +1885,66 @@ func TestFetchCodexModelsManifestAPIKeyCustomUpstream(t *testing.T) {
 	require.EqualValues(t, 1_000_000, models[0]["context_window"])
 	require.Equal(t, codexModelsManifestBodyETag(manifest.Body), manifest.ETag)
 	require.Equal(t, `W/"api-key-manifest"`, manifest.upstreamETag)
+}
+
+func TestFetchCodexModelsManifestAPIKeyHeaderOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]any
+		want      map[string]string
+	}{
+		{
+			name: "configured values win over defaults",
+			overrides: map[string]any{
+				"accept": "application/x-configured", "user-agent": "configured-agent",
+				"originator": "configured-origin", "version": "9.8.7", "x-empty": "",
+			},
+			want: map[string]string{
+				"accept": "application/x-configured", "user-agent": "configured-agent",
+				"originator": "configured-origin", "version": "9.8.7",
+			},
+		},
+		{
+			name: "empty placeholders preserve defaults",
+			overrides: map[string]any{
+				"accept": "", "user-agent": "", "originator": "", "version": "",
+			},
+			want: map[string]string{
+				"accept": "application/json", "user-agent": CodexCanonicalUserAgent(),
+				"originator": openai.CodexDefaultOriginator, "version": "0.144.0",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotRequest *http.Request
+			upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				gotRequest = req
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"models":[{"slug":"deepseek-v4-pro"}]}`)),
+				}, nil
+			}}
+			account := newCodexModelsAPIKeyTestAccount("https://upstream.example/v1")
+			account.Credentials[credKeyHeaderOverrideEnabled] = true
+			account.Credentials[credKeyHeaderOverrides] = tc.overrides
+
+			_, err := newCodexModelsAPIKeyTestService(upstream).FetchCodexModelsManifest(
+				context.Background(), account, "0.144.0", "",
+			)
+			require.NoError(t, err)
+			require.NotNil(t, gotRequest)
+			for key, want := range tc.want {
+				var values []string
+				for name, headerValues := range gotRequest.Header {
+					if strings.EqualFold(name, key) {
+						values = append(values, headerValues...)
+					}
+				}
+				require.Equal(t, []string{want}, values, "header %s must have exactly one EqualFold value", key)
+			}
+		})
+	}
 }
 
 // Scenario: 完整上游清单没有 ETag 时，最终正文仍生成强 ETag 并支持 304。
@@ -2837,6 +2975,9 @@ func TestFetchCodexModelsManifestAPIKeyRevalidatesStaleETag(t *testing.T) {
 	upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 		call := calls.Add(1)
 		if call == 1 {
+			if got := equalFoldHeaderValues(req.Header, "if-none-match"); len(got) != 1 || got[0] != `"user-etag"` {
+				t.Errorf("initial override If-None-Match: got %v, want one user value", got)
+			}
 			header := make(http.Header)
 			header.Set("ETag", `"upstream-cached"`)
 			return &http.Response{
@@ -2845,8 +2986,8 @@ func TestFetchCodexModelsManifestAPIKeyRevalidatesStaleETag(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-5.6-sol","use_responses_lite":true}]}`)),
 			}, nil
 		}
-		if got := req.Header.Get("If-None-Match"); got != `"upstream-cached"` {
-			t.Errorf("background revalidation If-None-Match: got %q", got)
+		if got := equalFoldHeaderValues(req.Header, "if-none-match"); len(got) != 1 || got[0] != `"upstream-cached"` {
+			t.Errorf("background revalidation If-None-Match: got %v, want one upstream value", got)
 		}
 		close(refreshDone)
 		header := make(http.Header)
@@ -2855,6 +2996,8 @@ func TestFetchCodexModelsManifestAPIKeyRevalidatesStaleETag(t *testing.T) {
 	}}
 	s := newCodexModelsAPIKeyTestService(upstream)
 	account := newCodexModelsAPIKeyTestAccount("https://upstream.example")
+	account.Credentials[credKeyHeaderOverrideEnabled] = true
+	account.Credentials[credKeyHeaderOverrides] = map[string]any{"if-none-match": `"user-etag"`}
 	if _, err := s.FetchCodexModelsManifest(context.Background(), account, "0.144.0", ""); err != nil {
 		t.Fatalf("initial fetch returned error: %v", err)
 	}
@@ -2901,6 +3044,34 @@ func TestFetchCodexModelsManifestAPIKeyRevalidatesStaleETag(t *testing.T) {
 	if got := calls.Load(); got != 2 {
 		t.Errorf("upstream calls: got %d, want 2", got)
 	}
+}
+
+func equalFoldHeaderValues(header http.Header, name string) []string {
+	var values []string
+	for key, entries := range header {
+		if strings.EqualFold(key, name) {
+			values = append(values, entries...)
+		}
+	}
+	return values
+}
+
+func TestFetchCodexModelsManifestAPIKeyHeaderOverrideIfNoneMatchPreserved(t *testing.T) {
+	var got http.Header
+	upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		got = req.Header.Clone()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"models":[]}`)),
+		}, nil
+	}}
+	account := newCodexModelsAPIKeyTestAccount("https://upstream.example")
+	account.Credentials[credKeyHeaderOverrideEnabled] = true
+	account.Credentials[credKeyHeaderOverrides] = map[string]any{"if-none-match": `"user-etag"`}
+	_, err := newCodexModelsAPIKeyTestService(upstream).FetchCodexModelsManifest(context.Background(), account, "0.144.0", "")
+	require.NoError(t, err)
+	require.Equal(t, []string{`"user-etag"`}, equalFoldHeaderValues(got, "if-none-match"))
 }
 
 func TestFetchCodexModelsManifestAPIKeyColdCacheHandlesNotModifiedLocally(t *testing.T) {

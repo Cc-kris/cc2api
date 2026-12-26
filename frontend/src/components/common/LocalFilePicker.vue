@@ -14,7 +14,7 @@
       </button>
       <slot name="actions" />
     </div>
-    <input ref="input" type="file" hidden :accept="accept" :disabled="disabled" @change="onChange" @cancel="emit('cancel')" />
+    <input ref="input" type="file" hidden :accept="accept" :multiple="multiple" :disabled="disabled" @change="onChange" @cancel="emit('cancel')" />
     <p :id="statusId" class="mt-1 break-all text-xs text-gray-600 dark:text-gray-300" role="status">
       {{ fileName ? t('common.selectedFile', { name: fileName }) : t('common.noFileSelected') }}
     </p>
@@ -28,7 +28,8 @@ import { ref, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 const { t } = useI18n()
-defineProps<{
+const props = defineProps<{
+  multiple?: boolean
   accept: string
   fileName?: string
   label?: string
@@ -37,7 +38,7 @@ defineProps<{
   error?: string
   disabled?: boolean
 }>()
-const emit = defineEmits<{ select: [file: File]; cancel: [] }>()
+const emit = defineEmits<{ select: [file: File]; selectFiles: [files: File[]]; cancel: [] }>()
 const input = ref<HTMLInputElement | null>(null)
 const id = useId()
 const labelId = `${id}-label`
@@ -48,10 +49,12 @@ const errorId = `${id}-error`
 
 function onChange(event: Event) {
   const target = event.target as HTMLInputElement
-  const file = target.files?.[0]
+  if (props.disabled) return
+  const files = Array.from(target.files || [])
   // Keep the actual selection in application state, so choosing the same file fires change again.
   target.value = ''
-  if (file) emit('select', file)
-  else emit('cancel')
+  if (!files.length) emit('cancel')
+  else if (props.multiple) emit('selectFiles', files)
+  else emit('select', files[0]!)
 }
 </script>

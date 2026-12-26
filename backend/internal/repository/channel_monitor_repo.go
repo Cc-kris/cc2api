@@ -32,8 +32,9 @@ func NewChannelMonitorRepository(client *dbent.Client, db *sql.DB) service.Chann
 
 // ---------- CRUD ----------
 
-func (r *channelMonitorRepository) Create(ctx context.Context, m *service.ChannelMonitor) error {
-	client := clientFromContext(ctx, r.client)
+// newChannelMonitorCreate 按 service 模型构造 ent 插入语句。
+// Create 与复制事务（channel_monitor_repo_duplicate.go）共用，避免两处字段漂移。
+func newChannelMonitorCreate(client *dbent.Client, m *service.ChannelMonitor) *dbent.ChannelMonitorCreate {
 	builder := client.ChannelMonitor.Create().
 		SetName(m.Name).
 		SetProvider(channelmonitor.Provider(m.Provider)).
@@ -46,6 +47,7 @@ func (r *channelMonitorRepository) Create(ctx context.Context, m *service.Channe
 		SetGroupName(m.GroupName).
 		SetEnabled(m.Enabled).
 		SetIntervalSeconds(m.IntervalSeconds).
+		SetJitterSeconds(m.JitterSeconds).
 		SetCreatedBy(m.CreatedBy).
 		SetExtraHeaders(emptyHeadersIfNilRepo(m.ExtraHeaders)).
 		SetBodyOverrideMode(defaultBodyModeRepo(m.BodyOverrideMode))
@@ -58,8 +60,12 @@ func (r *channelMonitorRepository) Create(ctx context.Context, m *service.Channe
 	if m.BodyOverride != nil {
 		builder = builder.SetBodyOverride(m.BodyOverride)
 	}
+	return builder
+}
 
-	created, err := builder.Save(ctx)
+func (r *channelMonitorRepository) Create(ctx context.Context, m *service.ChannelMonitor) error {
+	client := clientFromContext(ctx, r.client)
+	created, err := newChannelMonitorCreate(client, m).Save(ctx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrChannelMonitorNotFound, nil)
 	}
@@ -70,7 +76,7 @@ func (r *channelMonitorRepository) Create(ctx context.Context, m *service.Channe
 }
 
 func (r *channelMonitorRepository) GetByID(ctx context.Context, id int64) (*service.ChannelMonitor, error) {
-	row, err := r.client.ChannelMonitor.Query().
+	row, err := clientFromContext(ctx, r.client).ChannelMonitor.Query().
 		Where(channelmonitor.IDEQ(id)).
 		Only(ctx)
 	if err != nil {
@@ -93,6 +99,7 @@ func (r *channelMonitorRepository) Update(ctx context.Context, m *service.Channe
 		SetGroupName(m.GroupName).
 		SetEnabled(m.Enabled).
 		SetIntervalSeconds(m.IntervalSeconds).
+		SetJitterSeconds(m.JitterSeconds).
 		SetExtraHeaders(emptyHeadersIfNilRepo(m.ExtraHeaders)).
 		SetBodyOverrideMode(defaultBodyModeRepo(m.BodyOverrideMode))
 	if m.TemplateID != nil {
@@ -748,6 +755,7 @@ func entToServiceMonitor(row *dbent.ChannelMonitor) *service.ChannelMonitor {
 		GroupName:        row.GroupName,
 		Enabled:          row.Enabled,
 		IntervalSeconds:  row.IntervalSeconds,
+		JitterSeconds:    row.JitterSeconds,
 		LastCheckedAt:    row.LastCheckedAt,
 		CreatedBy:        row.CreatedBy,
 		CreatedAt:        row.CreatedAt,

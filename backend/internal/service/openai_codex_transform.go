@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -1042,7 +1043,7 @@ func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any, mainModel st
 		modified = true
 	}
 	upstreamMainModel := strings.TrimSpace(mainModel)
-	if upstreamMainModel == "" || isOpenAIImageGenerationModel(upstreamMainModel) {
+	if !isOpenAIResponsesImageMainModelCandidate(upstreamMainModel) {
 		upstreamMainModel = openAIImagesResponsesMainModel
 	}
 	if imageModel != upstreamMainModel {
@@ -1050,6 +1051,41 @@ func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any, mainModel st
 	}
 	reqBody["model"] = upstreamMainModel
 	return modified
+}
+
+var (
+	openAIResponsesGPTMainModelPattern = regexp.MustCompile(
+		`^gpt-(?:[4-9]|[1-9][0-9]+)(?:\.[0-9]+)?o?` +
+			`(?:-(?:mini|nano|pro|turbo|preview|latest|chat|search|search-api|codex|astra|sol|terra|luna|cyber|none|minimal|low|medium|high|xhigh|max|ultra|openai-compact|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}))*$`,
+	)
+	openAIResponsesOSeriesPattern    = regexp.MustCompile(`^o[134](?:-(?:mini|pro|preview|deep-research|low|medium|high|[0-9]{4}-[0-9]{2}-[0-9]{2}))*$`)
+	openAIResponsesCodexModelPattern = regexp.MustCompile(`^codex-(?:mini-latest|mini-[0-9]{4}-[0-9]{2}-[0-9]{2}|1)$`)
+)
+
+func isOpenAIResponsesImageMainModelCandidate(model string) bool {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || isOpenAIImageGenerationModel(trimmed) || isCodexDedicatedMediaModel(trimmed) || isCodexSparkModel(trimmed) {
+		return false
+	}
+	normalized := strings.ToLower(codexProviderQualifiedModelID(trimmed))
+	if normalized == "" || strings.HasPrefix(normalized, "gpt-oss") {
+		return false
+	}
+	for _, incompatible := range []string{"audio", "realtime", "transcribe", "tts"} {
+		if strings.Contains(normalized, incompatible) {
+			return false
+		}
+	}
+	switch {
+	case strings.HasPrefix(normalized, "gpt-"):
+		return openAIResponsesGPTMainModelPattern.MatchString(normalized)
+	case strings.HasPrefix(normalized, "o1"), strings.HasPrefix(normalized, "o3"), strings.HasPrefix(normalized, "o4"):
+		return openAIResponsesOSeriesPattern.MatchString(normalized)
+	case strings.HasPrefix(normalized, "codex-"):
+		return openAIResponsesCodexModelPattern.MatchString(normalized)
+	default:
+		return false
+	}
 }
 
 func normalizeOpenAIModelForUpstream(account *Account, model string) string {

@@ -9,6 +9,7 @@ import (
 )
 
 var (
+	ErrGroupNotEmpty = infraerrors.Conflict("GROUP_NOT_EMPTY", "group still has accounts or API keys")
 	ErrGroupNotFound = infraerrors.NotFound("GROUP_NOT_FOUND", "group not found")
 	ErrGroupExists   = infraerrors.Conflict("GROUP_EXISTS", "group name already exists")
 )

@@ -358,16 +358,63 @@ func TestCodexModelsUsesConfiguredModelsBeforeUpstreamDiscovery(t *testing.T) {
 	}
 }
 
-func TestCompositeCodexModelsReusesExistingManifestSelection(t *testing.T) {
+type codexCompositeManifestRouteRepo struct {
+	routes []service.CompositeModelRoute
+}
+
+func (r codexCompositeManifestRouteRepo) ListByGroup(_ context.Context, groupID int64, includeDisabled bool) ([]service.CompositeModelRoute, error) {
+	var out []service.CompositeModelRoute
+	for _, route := range r.routes {
+		if route.GroupID == groupID && (includeDisabled || route.Enabled) {
+			out = append(out, route)
+		}
+	}
+	return out, nil
+}
+
+func TestCompositeCodexModelsAuthenticatedDownloadUsesEffectiveRouteManifest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(361)
+	repo := codexCompositeManifestRouteRepo{routes: []service.CompositeModelRoute{
+		{ID: 1, GroupID: groupID, PublicModel: "openai-codex-alias", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI, UpstreamModel: "gpt-5.6", Endpoint: service.CompositeRouteEndpointResponses, Enabled: true},
+		{ID: 2, GroupID: groupID, PublicModel: "grok-codex-alias", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformGrok, UpstreamModel: "grok-4.5", Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+		{ID: 3, GroupID: groupID, PublicModel: "deepseek-codex-alias", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformDeepSeek, UpstreamModel: "deepseek-v4", Endpoint: service.CompositeRouteEndpointResponses, Enabled: true},
+		{ID: 4, GroupID: groupID, PublicModel: "disabled-codex-alias", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI, UpstreamModel: "gpt-5.6", Endpoint: service.CompositeRouteEndpointResponses, Enabled: false},
+	}}
+	upstream := &codexModelsFailoverHTTPUpstream{firstStatus: http.StatusServiceUnavailable}
+	gateway := service.NewOpenAIGatewayService(
+		codexModelsFailoverAccountRepo{}, nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple}, nil, nil, nil, nil, nil,
+		upstream,
+		nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	gateway.SetCompositeRouteResolver(service.NewCompositeRouteResolver(repo))
+	h := &OpenAIGatewayHandler{gatewayService: gateway}
+	group := &service.Group{ID: groupID, Platform: service.PlatformComposite}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/backend-api/codex/models?client_version=0.144.0", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 11, GroupID: &groupID, Group: group})
+	h.CodexModels(c)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, []string{"deepseek-codex-alias", "grok-codex-alias", "openai-codex-alias"}, codexHandlerManifestSlugs(t, recorder))
+	require.Empty(t, upstream.calls(), "composite Codex downloads should not fetch a provider's upstream manifest")
+}
+
+func TestCompositeCodexModelsUsesEmptyRouteManifestWithoutUpstreamFallback(t *testing.T) {
 	handler, upstream, groupID := newCodexModelsFailoverTestHandler(http.StatusServiceUnavailable)
+	handler.gatewayService.SetCompositeRouteResolver(service.NewCompositeRouteResolver(codexCompositeManifestRouteRepo{}))
 
 	recorder := performCodexModelsRequestForPlatform(t, handler, groupID, service.PlatformComposite)
 
-	if got, want := upstream.calls(), []int64{1, 2}; !equalInt64Slices(got, want) {
-		t.Fatalf("upstream account calls: got %v, want %v", got, want)
+	if got := upstream.calls(); len(got) != 0 {
+		t.Fatalf("upstream account calls: got %v, want none", got)
 	}
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status: got %d, want %d; body=%s", recorder.Code, http.StatusOK, recorder.Body.String())
+	}
+	if got := codexHandlerManifestSlugs(t, recorder); len(got) != 0 {
+		t.Fatalf("manifest slugs: got %v, want none", got)
 	}
 }
 

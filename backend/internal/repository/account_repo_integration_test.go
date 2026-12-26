@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/accountgroup"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -142,6 +143,46 @@ func (s *AccountRepoSuite) TestGetByID_NotFound() {
 	s.Require().Error(err, "expected error for non-existent ID")
 }
 
+func TestFixedQuotaWindows_ConcurrentAccountUpdates(t *testing.T) {
+	ctx := context.Background()
+	client, db := isolatedSuiteDB(t)
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+	// Keep the next boundary well outside the test, even near midnight UTC.
+	hour := (time.Now().UTC().Hour() + 12) % 24
+	a := mustCreateAccount(t, client, &service.Account{Name: "concurrent-quota", Extra: map[string]any{
+		"quota_daily_limit": 100, "quota_daily_reset_mode": "fixed", "quota_daily_reset_hour": hour,
+		"quota_weekly_limit": 500, "quota_weekly_reset_mode": "fixed", "quota_weekly_reset_hour": hour,
+		"quota_daily_start": "2000-01-01T00:00:00Z", "quota_daily_used": 10,
+		"quota_weekly_start": "2000-01-01T00:00:00Z", "quota_weekly_used": 20,
+		"quota_used": 30,
+	}})
+	// All editors have read the stale window and prepared a reset before any saves.
+	var edits []*service.Account
+	for range 4 {
+		edit, err := repo.GetByID(ctx, a.ID)
+		require.NoError(t, err)
+		service.NormalizeFixedQuotaWindows(edit.Extra, edit.Extra, time.Now())
+		edits = append(edits, edit)
+	}
+	require.NoError(t, repo.Update(ctx, edits[0]))
+	require.NoError(t, repo.IncrementQuotaUsed(ctx, a.ID, 2.5))
+	errs := make(chan error, len(edits)-1)
+	for _, edit := range edits[1:] {
+		go func() { errs <- repo.Update(ctx, edit) }()
+	}
+	for range edits[1:] {
+		require.NoError(t, <-errs)
+	}
+	stored, err := repo.GetByID(ctx, a.ID)
+	require.NoError(t, err)
+	require.Equal(t, 32.5, stored.GetQuotaUsed())
+	require.Equal(t, 2.5, stored.GetQuotaDailyUsed())
+	require.Equal(t, 2.5, stored.GetQuotaWeeklyUsed())
+	for _, key := range []string{"quota_daily_start", "quota_weekly_start", "quota_daily_reset_at", "quota_weekly_reset_at"} {
+		require.Equal(t, edits[0].Extra[key], stored.Extra[key], key)
+	}
+}
+
 func (s *AccountRepoSuite) TestUpdate() {
 	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "original"})
 
@@ -251,6 +292,85 @@ func (s *AccountRepoSuite) TestList() {
 	s.Require().NoError(err, "List")
 	s.Require().Len(accounts, 2)
 	s.Require().Equal(int64(2), page.Total)
+}
+
+func (s *AccountRepoSuite) TestListWithFilters_SoftDeletedPages() {
+	group := mustCreateGroup(s.T(), s.client, &service.Group{Name: "pages"})
+	var visible []int64
+	for _, name := range []string{"page-a", "page-b", "page-c", "page-d", "page-e", "page-f", "page-g", "other"} {
+		a := mustCreateAccount(s.T(), s.client, &service.Account{Name: name})
+		mustBindAccountToGroup(s.T(), s.client, a.ID, group.ID, 1)
+		switch name {
+		case "page-b", "page-f":
+			// Leave the binding intact: filtering on group membership alone is not enough.
+			s.Require().NoError(s.client.Account.UpdateOneID(a.ID).SetDeletedAt(time.Now()).Exec(s.ctx))
+		case "other":
+			// Does not match the search term.
+		default:
+			visible = append(visible, a.ID)
+		}
+	}
+	mustCreateAccount(s.T(), s.client, &service.Account{Name: "page-outside-group"})
+	for i, want := range [][]int64{visible[:2], visible[2:4], visible[4:], {}} {
+		params := pagination.PaginationParams{Page: i + 1, PageSize: 2, SortBy: "id", SortOrder: "asc"}
+		items, page, err := s.repo.ListWithFilters(s.ctx, params, service.PlatformAnthropic, "", service.StatusActive, "page-", group.ID, "")
+		s.Require().NoError(err)
+		s.Require().Equal(int64(len(visible)), page.Total)
+		s.Require().Equal(3, page.Pages)
+		s.Require().Equal(want, idsOfAccounts(items), "page %d", i+1)
+	}
+}
+
+func (s *AccountRepoSuite) TestSchedulableCapacityByGroupIDs_SoftDeletedParity() {
+	first := mustCreateGroup(s.T(), s.client, &service.Group{Name: "capacity-a"})
+	second := mustCreateGroup(s.T(), s.client, &service.Group{Name: "capacity-b"})
+	shared := mustCreateAccount(s.T(), s.client, &service.Account{Name: "shared", Concurrency: 7, Extra: map[string]any{"rpm_limit": 42.0}})
+	mustBindAccountToGroup(s.T(), s.client, shared.ID, first.ID, 1)
+	mustBindAccountToGroup(s.T(), s.client, shared.ID, second.ID, 1)
+	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	live := mustCreateAccount(s.T(), s.client, &service.Account{Name: "live", OverloadUntil: &past, RateLimitResetAt: &past})
+	mustBindAccountToGroup(s.T(), s.client, live.ID, second.ID, 2)
+	s.Require().NoError(s.client.Account.UpdateOneID(live.ID).SetExpiresAt(past).SetAutoPauseOnExpired(false).Exec(s.ctx))
+	for _, name := range []string{"deleted", "inactive", "unschedulable", "temporary", "expired", "overload", "limited"} {
+		a := mustCreateAccount(s.T(), s.client, &service.Account{Name: name})
+		mustBindAccountToGroup(s.T(), s.client, a.ID, first.ID, 3)
+		mustBindAccountToGroup(s.T(), s.client, a.ID, second.ID, 3)
+		update := s.client.Account.UpdateOneID(a.ID)
+		switch name {
+		case "deleted":
+			update.SetDeletedAt(past)
+		case "inactive":
+			update.SetStatus(service.StatusDisabled)
+		case "unschedulable":
+			update.SetSchedulable(false)
+		case "temporary":
+			update.SetTempUnschedulableUntil(future)
+		case "expired":
+			update.SetExpiresAt(past).SetAutoPauseOnExpired(true)
+		case "overload":
+			update.SetOverloadUntil(future)
+		case "limited":
+			update.SetRateLimitResetAt(future)
+		}
+		s.Require().NoError(update.Exec(s.ctx))
+	}
+	groups := []int64{first.ID, second.ID}
+	batch, err := s.repo.ListSchedulableCapacityByGroupIDs(s.ctx, groups)
+	s.Require().NoError(err)
+	var want []service.GroupAccountCapacityRow
+	for _, groupID := range groups {
+		accounts, err := s.repo.ListSchedulableByGroupID(s.ctx, groupID)
+		s.Require().NoError(err)
+		ids := []int64{shared.ID}
+		if groupID == second.ID {
+			ids = append(ids, live.ID)
+		}
+		s.Require().Equal(ids, idsOfAccounts(accounts))
+		for _, a := range accounts {
+			want = append(want, service.GroupAccountCapacityRow{GroupID: groupID, AccountID: a.ID, Concurrency: a.Concurrency, Extra: a.Extra})
+		}
+	}
+	s.Require().Equal(want, batch)
 }
 
 func (s *AccountRepoSuite) TestListWithFilters() {
@@ -486,6 +606,28 @@ func (s *AccountRepoSuite) TestListByGroup() {
 	s.Require().Len(accounts, 2)
 	// Should be ordered by priority
 	s.Require().Equal(acc2.ID, accounts[0].ID, "expected acc2 first (priority=1)")
+}
+
+func (s *AccountRepoSuite) TestListByGroupForCompositeOwnership() {
+	group := mustCreateGroup(s.T(), s.client, &service.Group{Name: "g-ownership"})
+	statuses := []string{service.StatusActive, service.StatusDisabled, service.StatusError}
+	for i, status := range statuses {
+		account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "owner-" + status, Status: status})
+		mustBindAccountToGroup(s.T(), s.client, account.ID, group.ID, i+1)
+	}
+	mustCreateAccount(s.T(), s.client, &service.Account{Name: "unbound", Status: service.StatusActive})
+
+	active, err := s.repo.ListByGroup(s.ctx, group.ID)
+	s.Require().NoError(err)
+	s.Require().Len(active, 1)
+	s.Require().Equal(service.StatusActive, active[0].Status)
+
+	owners, err := s.repo.ListByGroupForCompositeOwnership(s.ctx, group.ID)
+	s.Require().NoError(err)
+	s.Require().Len(owners, len(statuses))
+	for i, status := range statuses {
+		s.Require().Equal(status, owners[i].Status)
+	}
 }
 
 func (s *AccountRepoSuite) TestListActive() {

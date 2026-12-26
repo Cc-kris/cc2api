@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/accountfinanceprofile"
 	"github.com/Wei-Shaw/sub2api/ent/accountgroup"
 	"github.com/Wei-Shaw/sub2api/ent/accountupstreammultiplierchange"
+	"github.com/Wei-Shaw/sub2api/ent/adminduplicateoperation"
 	"github.com/Wei-Shaw/sub2api/ent/announcement"
 	"github.com/Wei-Shaw/sub2api/ent/announcementread"
 	"github.com/Wei-Shaw/sub2api/ent/apikey"
@@ -26,6 +27,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitordailyrollup"
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitorhistory"
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitorrequesttemplate"
+	"github.com/Wei-Shaw/sub2api/ent/compositemodelroute"
 	"github.com/Wei-Shaw/sub2api/ent/errorpassthroughrule"
 	"github.com/Wei-Shaw/sub2api/ent/financealert"
 	"github.com/Wei-Shaw/sub2api/ent/financeasyncjob"
@@ -141,6 +143,7 @@ func checkColumn(t, c string) error {
 			accountfinanceprofile.Table:           accountfinanceprofile.ValidColumn,
 			accountgroup.Table:                    accountgroup.ValidColumn,
 			accountupstreammultiplierchange.Table: accountupstreammultiplierchange.ValidColumn,
+			adminduplicateoperation.Table:         adminduplicateoperation.ValidColumn,
 			announcement.Table:                    announcement.ValidColumn,
 			announcementread.Table:                announcementread.ValidColumn,
 			authidentity.Table:                    authidentity.ValidColumn,
@@ -149,6 +152,7 @@ func checkColumn(t, c string) error {
 			channelmonitordailyrollup.Table:       channelmonitordailyrollup.ValidColumn,
 			channelmonitorhistory.Table:           channelmonitorhistory.ValidColumn,
 			channelmonitorrequesttemplate.Table:   channelmonitorrequesttemplate.ValidColumn,
+			compositemodelroute.Table:             compositemodelroute.ValidColumn,
 			errorpassthroughrule.Table:            errorpassthroughrule.ValidColumn,
 			financealert.Table:                    financealert.ValidColumn,
 			financeasyncjob.Table:                 financeasyncjob.ValidColumn,

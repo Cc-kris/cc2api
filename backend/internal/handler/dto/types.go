@@ -33,6 +33,9 @@ type User struct {
 	// RPMLimit 用户级每分钟请求数上限（0 = 不限制），仅在所用分组未设置 rpm_limit 时作为兜底生效。
 	RPMLimit int `json:"rpm_limit"`
 
+	// RestrictPublicGroups 开启后该用户只能使用显式授权的分组（V09-R13）。
+	RestrictPublicGroups bool `json:"restrict_public_groups"`
+
 	APIKeys       []APIKey           `json:"api_keys,omitempty"`
 	Subscriptions []UserSubscription `json:"subscriptions,omitempty"`
 }
@@ -110,6 +113,10 @@ type Group struct {
 	// 图片生成计费配置（仅 antigravity 平台使用）
 	AllowImageGeneration bool                          `json:"allow_image_generation"`
 	ImageCountBilling    bool                          `json:"image_count_billing"`
+	PeakRateEnabled      bool                          `json:"peak_rate_enabled"`
+	PeakStart            string                        `json:"peak_start"`
+	PeakEnd              string                        `json:"peak_end"`
+	PeakRateMultiplier   float64                       `json:"peak_rate_multiplier"`
 	ImageRateIndependent bool                          `json:"image_rate_independent"`
 	ImageRateMultiplier  float64                       `json:"image_rate_multiplier"`
 	ImagePrice1K         *float64                      `json:"image_price_1k"`
@@ -149,6 +156,13 @@ type Group struct {
 // 注意：普通用户接口不得返回 model_routing/account_count/account_groups 等内部信息。
 type AdminGroup struct {
 	Group
+	// I18n is the stored per-locale translations. Users receive the localized name instead.
+	I18n service.GroupI18n `json:"i18n"`
+
+	// 利润控制（R08）：仅管理端可见，普通用户接口不输出这些字段。
+	ProfitControlEnabled bool    `json:"profit_control_enabled"`
+	ProfitMinMargin      float64 `json:"profit_min_margin"`
+	ProfitSafetyBuffer   float64 `json:"profit_safety_buffer"`
 
 	// 模型路由配置（仅 anthropic 平台使用）
 	ModelRouting        map[string][]int64 `json:"model_routing"`
@@ -161,6 +175,7 @@ type AdminGroup struct {
 	DefaultMappedModel          string                                   `json:"default_mapped_model"`
 	MessagesDispatchModelConfig domain.OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
 	ModelsListConfig            domain.GroupModelsListConfig             `json:"models_list_config"`
+	ModelAllowlist              map[string][]string                      `json:"model_allowlist"`
 	// 固定账号获取 Codex Model Manifest 配置（仅 openai 平台使用）。
 	CodexModelsManifestConfig domain.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
 
@@ -185,6 +200,8 @@ type AdminGroup struct {
 }
 
 type Account struct {
+	CNProviderQuotaSnapshot *service.CNProviderQuotaDisplay `json:"cn_provider_quota_snapshot,omitempty"`
+
 	ID       int64   `json:"id"`
 	Name     string  `json:"name"`
 	Notes    *string `json:"notes"`
@@ -192,8 +209,11 @@ type Account struct {
 	Type     string  `json:"type"`
 	// Credentials 经 RedactCredentials 处理后只含非敏感子键；敏感 token / api_key / 私钥
 	// 的存在性通过 CredentialsStatus（has_<key>）暴露，原始值不返回前端。
+	PlanType                        string          `json:"plan_type,omitempty"`
 	Credentials                     map[string]any  `json:"credentials"`
 	CredentialsStatus               map[string]bool `json:"credentials_status,omitempty"`
+	OllamaCloudUsageEligible        bool            `json:"ollama_cloud_usage_eligible"`
+	OllamaCloudSessionConfigured    bool            `json:"ollama_cloud_session_configured"`
 	Extra                           map[string]any  `json:"extra"`
 	ProxyID                         *int64          `json:"proxy_id"`
 	Concurrency                     int             `json:"concurrency"`
@@ -345,6 +365,11 @@ type ProxyWithAccountCount struct {
 type AdminProxy struct {
 	Proxy
 	Password string `json:"password,omitempty"`
+	// ExpiresAt is null when the proxy never expires.
+	ExpiresAt      *time.Time `json:"expires_at"`
+	FallbackMode   string     `json:"fallback_mode"`
+	BackupProxyID  *int64     `json:"backup_proxy_id"`
+	ExpiryWarnDays int        `json:"expiry_warn_days"`
 }
 
 // AdminProxyWithAccountCount 是管理员接口使用的带账号统计的 proxy DTO。

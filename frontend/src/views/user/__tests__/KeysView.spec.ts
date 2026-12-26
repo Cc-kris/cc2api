@@ -1,0 +1,441 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, shallowMount } from '@vue/test-utils'
+import { defineComponent } from 'vue'
+import { keysAPI, usageAPI } from '@/api'
+import type { ApiKeyDailyUsageResponse, BatchApiKeysUsageResponse } from '@/api/usage'
+import type { ApiKey, PaginatedResponse } from '@/types'
+import KeysView from '../KeysView.vue'
+
+const { availableGroups, fixtureKey, showError } = vi.hoisted(() => {
+  const availableGroups = [
+    { id: 1, platform: 'anthropic', name: 'Claude', subscription_type: 'standard' },
+    { id: 2, platform: 'openai', name: 'GPT', subscription_type: 'standard', claude_code_only: true },
+    { id: 3, platform: 'grok', name: 'Grok', subscription_type: 'standard' }
+  ]
+  return { availableGroups, showError: vi.fn(), fixtureKey: {
+    id: 7, name: 'Synthetic key', key: 'sk-fixture-only', group_id: 2, group: availableGroups[1],
+    status: 'active', quota: 0, rate_limit_5h: 0, rate_limit_1d: 0, rate_limit_7d: 0
+  } }
+})
+vi.mock('vue-i18n', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-i18n')>(),
+  useI18n: () => ({ t: (key: string) => key })
+}))
+vi.mock('@/composables/useClipboard', () => ({ useClipboard: () => ({ copyToClipboard: vi.fn() }) }))
+vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError, showSuccess: vi.fn() }) }))
+vi.mock('@/stores/onboarding', () => ({ useOnboardingStore: () => ({ isCurrentStep: () => false }) }))
+vi.mock('@/api', () => ({
+  keysAPI: { list: vi.fn(async () => ({ items: [fixtureKey], total: 1, pages: 1 })) },
+  userGroupsAPI: { getAvailable: vi.fn(async () => availableGroups), getUserGroupRates: vi.fn(async () => ({})) },
+  usageAPI: {
+    getDashboardApiKeysUsage: vi.fn(async () => ({ stats: {} })),
+    getMyApiKeyDailyUsage: vi.fn(async () => ({
+      items: [], days: 30, start_date: '2026-05-01', end_date: '2026-05-30'
+    }))
+  },
+  authAPI: { getPublicSettings: vi.fn(async () => ({})) }
+}))
+
+const SelectStub = defineComponent({
+  props: ['modelValue', 'options'],
+  emits: ['update:modelValue'],
+  template: `<select :value="modelValue ?? ''" @change="$emit('update:modelValue', options.find(o => String(o.value) === $event.target.value)?.value ?? null)">
+    <option value="" /><option v-for="option in options" :key="option.value" :value="option.value">{{ option.label }}</option>
+  </select>`
+})
+const wrappers: ReturnType<typeof shallowMount>[] = []
+afterEach(() => {
+  wrappers.splice(0).forEach(wrapper => wrapper.unmount())
+  vi.mocked(usageAPI.getMyApiKeyDailyUsage).mockReset().mockResolvedValue({
+    items: [], days: 30, start_date: '2026-05-01', end_date: '2026-05-30'
+  })
+  vi.clearAllMocks()
+  vi.restoreAllMocks()
+})
+
+async function mountKeys() {
+  const wrapper = shallowMount(KeysView, {
+    global: { stubs: {
+      AppLayout: { template: '<div><slot /></div>' },
+      TablePageLayout: {
+        template: '<div><slot name="filters" /><slot name="actions" /><slot name="table" /><slot name="pagination" /></div>'
+      },
+      BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' },
+      DataTable: {
+        props: { data: Array, loading: Boolean },
+        emits: ['sort'],
+        template: `<div>
+          <div v-if="loading" data-test="keys-loading" />
+          <div v-else v-for="row in data" :key="row.id" data-test="key-row">
+            <slot name="cell-name" :value="row.name" :row="row" />
+            <div data-test="key-usage"><slot name="cell-usage" :row="row" /></div>
+            <slot name="cell-actions" :row="row" />
+          </div>
+        </div>`
+      },
+      Select: SelectStub,
+      Teleport: true
+    } }
+  })
+  wrappers.push(wrapper)
+  await flushPromises()
+  return wrapper
+}
+
+function usageResponse(total: number): BatchApiKeysUsageResponse {
+  return {
+    stats: { [fixtureKey.id]: { api_key_id: fixtureKey.id, today_actual_cost: 0.5, total_actual_cost: total } }
+  }
+}
+
+function dailyUsageResponse(actualCost: number): ApiKeyDailyUsageResponse {
+  return {
+    items: [{
+      date: '2026-05-30', requests: 2, input_tokens: 10, output_tokens: 5,
+      cache_read_tokens: 1, cache_write_tokens: 2, total_tokens: 17,
+      cost: actualCost, actual_cost: actualCost
+    }],
+    days: 30,
+    start_date: '2026-05-01',
+    end_date: '2026-05-30'
+  }
+}
+
+const pendingUsage = '[data-test="key-usage"] [aria-busy="true"]'
+const usageCell = '[data-test="key-usage"]'
+
+describe('KeysView asynchronous usage statistics (AC80)', () => {
+  it('renders the key list and enables refresh while usage is pending', async () => {
+    const usage = Promise.withResolvers<BatchApiKeysUsageResponse>()
+    const items = Array.from({ length: 20 }, (_, index) => ({ ...fixtureKey, id: fixtureKey.id + index })) as ApiKey[]
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({ items, total: 1000, page: 1, page_size: 20, pages: 50 })
+    vi.mocked(usageAPI.getDashboardApiKeysUsage).mockReturnValueOnce(usage.promise)
+    const wrapper = await mountKeys()
+
+    expect(usageAPI.getDashboardApiKeysUsage).toHaveBeenCalledWith(items.map(key => key.id), { signal: expect.any(AbortSignal) })
+    expect(wrapper.findAll('[data-test="key-row"]')).toHaveLength(20)
+    expect(wrapper.get('[data-test="key-row"]').text()).toContain(fixtureKey.name)
+    expect(wrapper.get<HTMLButtonElement>('button[title="common.refresh"]').element.disabled).toBe(false)
+    expect(wrapper.findAll(pendingUsage)).toHaveLength(20)
+
+    usage.resolve(usageResponse(12.25))
+    await flushPromises()
+    expect(wrapper.find(pendingUsage).exists()).toBe(false)
+    expect(wrapper.get(usageCell).text()).toContain('$0.50000000')
+    expect(wrapper.get(usageCell).text()).toContain('$12.25000000')
+  })
+
+  it('cancels pending usage when leaving the key list', async () => {
+    const usage = Promise.withResolvers<BatchApiKeysUsageResponse>()
+    const stats = vi.mocked(usageAPI.getDashboardApiKeysUsage).mockReturnValueOnce(usage.promise)
+    const wrapper = await mountKeys()
+    const signal = stats.mock.calls[0][1]?.signal
+    expect(signal?.aborted).toBe(false)
+
+    wrapper.unmount()
+    wrappers.pop()
+    expect(signal?.aborted).toBe(true)
+    usage.resolve(usageResponse(12.25))
+    await flushPromises()
+  })
+
+  it('keeps the list usable and shows unavailable instead of zero when delayed usage fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const usage = Promise.withResolvers<BatchApiKeysUsageResponse>()
+    vi.mocked(usageAPI.getDashboardApiKeysUsage)
+      .mockResolvedValueOnce(usageResponse(12.25))
+      .mockReturnValueOnce(usage.promise)
+    vi.mocked(usageAPI.getMyApiKeyDailyUsage)
+      .mockResolvedValueOnce(dailyUsageResponse(1.25))
+      .mockResolvedValueOnce(dailyUsageResponse(1.25))
+    const wrapper = await mountKeys()
+    expect(wrapper.get(usageCell).text()).toContain('$12.25000000')
+
+    await wrapper.get('button[title="common.refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="key-row"]').text()).toContain(fixtureKey.name)
+    expect(wrapper.find(pendingUsage).exists()).toBe(true)
+
+    usage.reject(new Error('Synthetic usage timeout'))
+    await flushPromises()
+    expect(wrapper.get('[data-test="key-row"]').text()).toContain(fixtureKey.name)
+    expect(wrapper.find(pendingUsage).exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="usage-unavailable"]')).toHaveLength(2)
+    expect(wrapper.get(usageCell).text()).not.toContain('$0.00000000')
+    expect(showError).not.toHaveBeenCalled()
+  })
+
+  it('shows unavailable in both aggregate cells when initial usage fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.mocked(usageAPI.getDashboardApiKeysUsage).mockRejectedValueOnce(new Error('Synthetic initial usage failure'))
+    vi.mocked(usageAPI.getMyApiKeyDailyUsage).mockResolvedValueOnce(dailyUsageResponse(1.25))
+
+    const wrapper = await mountKeys()
+    expect(wrapper.get('[data-test="key-row"]').text()).toContain(fixtureKey.name)
+    expect(wrapper.findAll('[data-testid="usage-unavailable"]')).toHaveLength(2)
+    expect(wrapper.get(usageCell).text()).toContain('--')
+    expect(wrapper.get(usageCell).text()).not.toContain('$0.00000000')
+    expect(showError).not.toHaveBeenCalled()
+  })
+
+  it('renders a legitimate zero aggregate cost instead of unavailable', async () => {
+    vi.mocked(usageAPI.getDashboardApiKeysUsage).mockResolvedValueOnce({
+      stats: {
+        [fixtureKey.id]: {
+          api_key_id: fixtureKey.id,
+          today_actual_cost: 0,
+          total_actual_cost: 0
+        }
+      }
+    })
+
+    const wrapper = await mountKeys()
+    expect(wrapper.get(usageCell).text()).toContain('$0.00000000')
+    expect(wrapper.findAll('[data-testid="usage-unavailable"]')).toHaveLength(0)
+  })
+
+  it('restores aggregate amounts after a failed usage request on refresh', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.mocked(usageAPI.getDashboardApiKeysUsage)
+      .mockRejectedValueOnce(new Error('Synthetic initial usage failure'))
+      .mockResolvedValueOnce(usageResponse(8.75))
+
+    const wrapper = await mountKeys()
+    expect(wrapper.findAll('[data-testid="usage-unavailable"]')).toHaveLength(2)
+
+    await wrapper.get('button[title="common.refresh"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('[data-testid="usage-unavailable"]')).toHaveLength(0)
+    expect(wrapper.get(usageCell).text()).toContain('$0.50000000')
+    expect(wrapper.get(usageCell).text()).toContain('$8.75000000')
+  })
+
+  it.each(['resolves', 'rejects'])('ignores a superseded page and its stats when the page request later %s', async (outcome) => {
+    const oldUsage = Promise.withResolvers<BatchApiKeysUsageResponse>()
+    const oldPage = Promise.withResolvers<PaginatedResponse<ApiKey>>()
+    const currentUsage = Promise.withResolvers<BatchApiKeysUsageResponse>()
+    const firstPage = { items: [fixtureKey as ApiKey], total: 21, page: 1, page_size: 20, pages: 2 }
+    const filteredPage = { ...firstPage, items: [{ ...firstPage.items[0], name: 'Filtered key' }], total: 1, pages: 1 }
+    const list = vi.mocked(keysAPI.list)
+      .mockResolvedValueOnce(firstPage)
+      .mockReturnValueOnce(oldPage.promise)
+      .mockResolvedValueOnce(filteredPage)
+    const stats = vi.mocked(usageAPI.getDashboardApiKeysUsage)
+      .mockReturnValueOnce(oldUsage.promise)
+      .mockReturnValueOnce(currentUsage.promise)
+    const wrapper = await mountKeys()
+    const pagination = wrapper.getComponent({ name: 'Pagination' })
+
+    pagination.vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(list).toHaveBeenNthCalledWith(2, 2, expect.any(Number), expect.any(Object), expect.any(Object))
+    expect(wrapper.find('[data-test="keys-loading"]').exists()).toBe(true)
+
+    await wrapper.findAll('select')[1].setValue('active')
+    await flushPromises()
+    expect(list).toHaveBeenNthCalledWith(3, 1, expect.any(Number), expect.objectContaining({ status: 'active' }), expect.any(Object))
+    expect(list.mock.calls[1][3]?.signal?.aborted).toBe(true)
+    expect(stats.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    expect(wrapper.get('[data-test="key-row"]').text()).toContain('Filtered key')
+    expect(pagination.props('page')).toBe(1)
+    expect(pagination.props('total')).toBe(1)
+
+    // These mocks deliberately settle even though their signals have been aborted.
+    if (outcome === 'resolves') {
+      oldPage.resolve({ ...firstPage, page: 2, items: [{ ...firstPage.items[0], id: 8, name: 'Stale page key' }] })
+    } else {
+      oldUsage.resolve(usageResponse(99))
+      oldPage.reject(new Error('Synthetic stale page failure'))
+    }
+    await flushPromises()
+    expect(wrapper.get('[data-test="key-row"]').text()).toContain('Filtered key')
+    expect(pagination.props('total')).toBe(1)
+    expect(stats).toHaveBeenCalledTimes(2)
+    expect(wrapper.find(pendingUsage).exists()).toBe(true)
+    expect(showError).not.toHaveBeenCalled()
+
+    currentUsage.resolve(usageResponse(2.5))
+    await flushPromises()
+    if (outcome === 'resolves') {
+      oldUsage.resolve(usageResponse(99))
+      await flushPromises()
+    }
+    expect(wrapper.find(pendingUsage).exists()).toBe(false)
+    expect(wrapper.get(usageCell).text()).toContain('$2.50000000')
+  })
+})
+
+describe('KeysView 30-day daily usage (T40 / AC80)', () => {
+  it('renders the key list while daily usage is pending without showing a zero', async () => {
+    const daily = Promise.withResolvers<ApiKeyDailyUsageResponse>()
+    const batch = Promise.withResolvers<BatchApiKeysUsageResponse>()
+    vi.mocked(usageAPI.getMyApiKeyDailyUsage).mockReturnValueOnce(daily.promise)
+    vi.mocked(usageAPI.getDashboardApiKeysUsage).mockReturnValueOnce(batch.promise)
+
+    const wrapper = await mountKeys()
+    expect(wrapper.findAll('[data-test="key-row"]')).toHaveLength(1)
+    expect(wrapper.find('[data-test="keys-loading"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="daily-usage-loading"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="key-daily-usage"]').text()).not.toContain('$0.00000000')
+    expect(wrapper.get('button[title="common.refresh"]').element.disabled).toBe(false)
+
+    daily.resolve(dailyUsageResponse(4.25))
+    batch.resolve({ stats: {} })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="daily-usage-value"]').text()).toContain('$4.25000000')
+  })
+
+  it('requests only visible page keys with a maximum of four concurrent daily calls', async () => {
+    const visibleKeys = Array.from({ length: 6 }, (_, index) => ({ ...fixtureKey, id: 20 + index })) as ApiKey[]
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: visibleKeys, total: 100, page: 1, page_size: 6, pages: 17
+    })
+    const deferred = new Map<number, ReturnType<typeof Promise.withResolvers<ApiKeyDailyUsageResponse>>>()
+    let activeRequests = 0
+    let peakRequests = 0
+    const dailyMock = vi.mocked(usageAPI.getMyApiKeyDailyUsage).mockImplementation((keyId, days, options) => {
+      expect(days).toBe(30)
+      expect(options?.signal).toBeInstanceOf(AbortSignal)
+      activeRequests++
+      peakRequests = Math.max(peakRequests, activeRequests)
+      const request = Promise.withResolvers<ApiKeyDailyUsageResponse>()
+      deferred.set(keyId, request)
+      return request.promise.finally(() => { activeRequests-- })
+    })
+
+    const wrapper = await mountKeys()
+    expect(dailyMock.mock.calls.map(([keyId]) => keyId)).toEqual(visibleKeys.slice(0, 4).map(key => key.id))
+    expect(dailyMock.mock.calls.every(([, days]) => days === 30)).toBe(true)
+
+    for (const key of visibleKeys) {
+      while (!deferred.has(key.id)) await flushPromises()
+      deferred.get(key.id)!.resolve(dailyUsageResponse(key.id))
+      await flushPromises()
+    }
+
+    expect(dailyMock.mock.calls.map(([keyId]) => keyId)).toEqual(visibleKeys.map(key => key.id))
+    expect(peakRequests).toBe(4)
+    expect(wrapper.findAll('[data-test="key-row"]')).toHaveLength(6)
+  })
+
+  it('updates the daily amount when a delayed response succeeds', async () => {
+    const daily = Promise.withResolvers<ApiKeyDailyUsageResponse>()
+    vi.mocked(usageAPI.getMyApiKeyDailyUsage).mockReturnValueOnce(daily.promise)
+    const wrapper = await mountKeys()
+
+    expect(wrapper.get('[data-testid="daily-usage-loading"]').exists()).toBe(true)
+    const firstDay = dailyUsageResponse(7.125)
+    daily.resolve({
+      ...firstDay,
+      items: [...firstDay.items, { ...firstDay.items[0], date: '2026-05-29', actual_cost: 2.5 }]
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="daily-usage-value"]').text()).toContain('$9.62500000')
+  })
+
+  it('keeps other keys visible when one daily request fails and marks only that key unavailable', async () => {
+    const visibleKeys = [fixtureKey, { ...fixtureKey, id: 8, name: 'Second key' }] as ApiKey[]
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: visibleKeys, total: 2, page: 1, page_size: 20, pages: 1
+    })
+    vi.mocked(usageAPI.getMyApiKeyDailyUsage)
+      .mockResolvedValueOnce(dailyUsageResponse(3.5))
+      .mockRejectedValueOnce(new Error('Synthetic daily usage failure'))
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = await mountKeys()
+    const rows = wrapper.findAll('[data-test="key-row"]')
+
+    expect(rows).toHaveLength(2)
+    expect(rows[0].get('[data-testid="daily-usage-value"]').text()).toContain('$3.50000000')
+    expect(rows[1].get('[data-testid="daily-usage-unavailable"]').text()).toBe('--')
+    expect(rows[1].get('[data-testid="key-daily-usage"]').text()).not.toContain('$0.00000000')
+  })
+
+  it.each(['page change', 'manual refresh'])('aborts the previous page daily requests on %s and ignores late results', async action => {
+    const oldRequest = Promise.withResolvers<ApiKeyDailyUsageResponse>()
+    const currentRequest = Promise.withResolvers<ApiKeyDailyUsageResponse>()
+    const firstPage = { items: [fixtureKey as ApiKey], total: 21, page: 1, page_size: 20, pages: 2 }
+    const secondKey = { ...fixtureKey, id: 8, name: 'Current page key' } as ApiKey
+    const secondPage = { ...firstPage, items: [secondKey], page: 2 }
+    vi.mocked(keysAPI.list).mockResolvedValueOnce(firstPage).mockResolvedValueOnce(secondPage)
+    const dailyMock = vi.mocked(usageAPI.getMyApiKeyDailyUsage)
+      .mockReturnValueOnce(oldRequest.promise)
+      .mockReturnValueOnce(currentRequest.promise)
+
+    const wrapper = await mountKeys()
+    const oldSignal = dailyMock.mock.calls[0][2]?.signal
+    expect(oldSignal?.aborted).toBe(false)
+
+    if (action === 'page change') {
+      wrapper.getComponent({ name: 'Pagination' }).vm.$emit('update:page', 2)
+    } else {
+      await wrapper.get('button[title="common.refresh"]').trigger('click')
+    }
+    await flushPromises()
+
+    expect(oldSignal?.aborted).toBe(true)
+    expect(wrapper.get('[data-test="key-row"]').text()).toContain(secondKey.name)
+    expect(dailyMock).toHaveBeenCalledTimes(2)
+    expect(dailyMock.mock.calls[1]).toEqual([secondKey.id, 30, { signal: expect.any(AbortSignal) }])
+
+    oldRequest.resolve(dailyUsageResponse(99))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="daily-usage-loading"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="daily-usage-value"]').exists()).toBe(false)
+
+    currentRequest.resolve(dailyUsageResponse(2.75))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="daily-usage-value"]').text()).toContain('$2.75000000')
+  })
+
+  it('aborts daily usage requests when the view unmounts', async () => {
+    const daily = Promise.withResolvers<ApiKeyDailyUsageResponse>()
+    const dailyMock = vi.mocked(usageAPI.getMyApiKeyDailyUsage).mockReturnValueOnce(daily.promise)
+    const wrapper = await mountKeys()
+    const signal = dailyMock.mock.calls[0][2]?.signal
+    expect(signal?.aborted).toBe(false)
+
+    wrapper.unmount()
+    wrappers.pop()
+    expect(signal?.aborted).toBe(true)
+    daily.resolve(dailyUsageResponse(99))
+    await flushPromises()
+  })
+})
+
+describe('KeysView provider selection (AC122/123)', () => {
+  it('filters the create form and clears an incompatible selected group', async () => {
+    const wrapper = await mountKeys()
+    await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+    const provider = wrapper.get('[data-testid="key-form-provider"]')
+    const group = () => wrapper.get('[data-tour="key-form-group"]')
+    await provider.setValue('anthropic')
+    expect(group().findAll('option').map(option => option.text())).toEqual(['', 'Claude'])
+    await group().setValue('1')
+    await provider.setValue('openai')
+    expect(group().findAll('option').map(option => option.text())).toEqual(['', 'GPT'])
+    expect((group().element as HTMLSelectElement).value).toBe('')
+    await group().setValue('2')
+    await provider.setValue('')
+    expect((group().element as HTMLSelectElement).value).toBe('2')
+    // The table's independent group filter still contains all groups.
+    expect(wrapper.findAll('select')[0].text()).toContain('Grok')
+  })
+
+  it('initializes the edit provider without losing the group, then clears it after changing provider', async () => {
+    const wrapper = await mountKeys()
+    await wrapper.findAll('button').find(button => button.text() === 'common.edit')!.trigger('click')
+    expect((wrapper.get('[data-testid="key-form-provider"]').element as HTMLSelectElement).value).toBe('openai')
+    expect((wrapper.get('[data-tour="key-form-group"]').element as HTMLSelectElement).value).toBe('2')
+    await wrapper.get('[data-testid="key-form-provider"]').setValue('other')
+    expect((wrapper.get('[data-tour="key-form-group"]').element as HTMLSelectElement).value).toBe('')
+    expect(wrapper.get('[data-tour="key-form-group"]').text()).toContain('Grok')
+  })
+
+  it('passes the selected group Claude Code restriction to the usage modal', async () => {
+    const wrapper = await mountKeys()
+    await wrapper.findAll('button').find(button => button.text() === 'keys.useKey')!.trigger('click')
+    expect(wrapper.findComponent({ name: 'UseKeyModal' }).props('claudeCodeOnly')).toBe(true)
+  })
+})

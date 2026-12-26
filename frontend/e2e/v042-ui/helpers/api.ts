@@ -1,6 +1,8 @@
-export const API = 'http://127.0.0.1:8280/api/v1'
-export const GATEWAY = 'http://127.0.0.1:8280'
-export const MOCK = 'http://127.0.0.1:18921'
+import { MOCK_ORIGIN, SERVER_ORIGIN } from './stack'
+
+export const API = `${SERVER_ORIGIN}/api/v1`
+export const GATEWAY = SERVER_ORIGIN
+export const MOCK = MOCK_ORIGIN
 export const ADMIN_EMAIL = 'admin@v042e2e.local'
 export const ADMIN_PASSWORD = 'V042-e2e-Admin-Passw0rd!'
 

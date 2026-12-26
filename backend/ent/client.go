@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/accountfinanceprofile"
 	"github.com/Wei-Shaw/sub2api/ent/accountgroup"
 	"github.com/Wei-Shaw/sub2api/ent/accountupstreammultiplierchange"
+	"github.com/Wei-Shaw/sub2api/ent/adminduplicateoperation"
 	"github.com/Wei-Shaw/sub2api/ent/announcement"
 	"github.com/Wei-Shaw/sub2api/ent/announcementread"
 	"github.com/Wei-Shaw/sub2api/ent/apikey"
@@ -29,6 +30,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitordailyrollup"
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitorhistory"
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitorrequesttemplate"
+	"github.com/Wei-Shaw/sub2api/ent/compositemodelroute"
 	"github.com/Wei-Shaw/sub2api/ent/errorpassthroughrule"
 	"github.com/Wei-Shaw/sub2api/ent/financealert"
 	"github.com/Wei-Shaw/sub2api/ent/financeasyncjob"
@@ -99,6 +101,8 @@ type Client struct {
 	AccountGroup *AccountGroupClient
 	// AccountUpstreamMultiplierChange is the client for interacting with the AccountUpstreamMultiplierChange builders.
 	AccountUpstreamMultiplierChange *AccountUpstreamMultiplierChangeClient
+	// AdminDuplicateOperation is the client for interacting with the AdminDuplicateOperation builders.
+	AdminDuplicateOperation *AdminDuplicateOperationClient
 	// Announcement is the client for interacting with the Announcement builders.
 	Announcement *AnnouncementClient
 	// AnnouncementRead is the client for interacting with the AnnouncementRead builders.
@@ -115,6 +119,8 @@ type Client struct {
 	ChannelMonitorHistory *ChannelMonitorHistoryClient
 	// ChannelMonitorRequestTemplate is the client for interacting with the ChannelMonitorRequestTemplate builders.
 	ChannelMonitorRequestTemplate *ChannelMonitorRequestTemplateClient
+	// CompositeModelRoute is the client for interacting with the CompositeModelRoute builders.
+	CompositeModelRoute *CompositeModelRouteClient
 	// ErrorPassthroughRule is the client for interacting with the ErrorPassthroughRule builders.
 	ErrorPassthroughRule *ErrorPassthroughRuleClient
 	// FinanceAlert is the client for interacting with the FinanceAlert builders.
@@ -230,6 +236,7 @@ func (c *Client) init() {
 	c.AccountFinanceProfile = NewAccountFinanceProfileClient(c.config)
 	c.AccountGroup = NewAccountGroupClient(c.config)
 	c.AccountUpstreamMultiplierChange = NewAccountUpstreamMultiplierChangeClient(c.config)
+	c.AdminDuplicateOperation = NewAdminDuplicateOperationClient(c.config)
 	c.Announcement = NewAnnouncementClient(c.config)
 	c.AnnouncementRead = NewAnnouncementReadClient(c.config)
 	c.AuthIdentity = NewAuthIdentityClient(c.config)
@@ -238,6 +245,7 @@ func (c *Client) init() {
 	c.ChannelMonitorDailyRollup = NewChannelMonitorDailyRollupClient(c.config)
 	c.ChannelMonitorHistory = NewChannelMonitorHistoryClient(c.config)
 	c.ChannelMonitorRequestTemplate = NewChannelMonitorRequestTemplateClient(c.config)
+	c.CompositeModelRoute = NewCompositeModelRouteClient(c.config)
 	c.ErrorPassthroughRule = NewErrorPassthroughRuleClient(c.config)
 	c.FinanceAlert = NewFinanceAlertClient(c.config)
 	c.FinanceAsyncJob = NewFinanceAsyncJobClient(c.config)
@@ -385,6 +393,7 @@ func (c *Client) Tx(ctx context.Context) (*Tx, error) {
 		AccountFinanceProfile:           NewAccountFinanceProfileClient(cfg),
 		AccountGroup:                    NewAccountGroupClient(cfg),
 		AccountUpstreamMultiplierChange: NewAccountUpstreamMultiplierChangeClient(cfg),
+		AdminDuplicateOperation:         NewAdminDuplicateOperationClient(cfg),
 		Announcement:                    NewAnnouncementClient(cfg),
 		AnnouncementRead:                NewAnnouncementReadClient(cfg),
 		AuthIdentity:                    NewAuthIdentityClient(cfg),
@@ -393,6 +402,7 @@ func (c *Client) Tx(ctx context.Context) (*Tx, error) {
 		ChannelMonitorDailyRollup:       NewChannelMonitorDailyRollupClient(cfg),
 		ChannelMonitorHistory:           NewChannelMonitorHistoryClient(cfg),
 		ChannelMonitorRequestTemplate:   NewChannelMonitorRequestTemplateClient(cfg),
+		CompositeModelRoute:             NewCompositeModelRouteClient(cfg),
 		ErrorPassthroughRule:            NewErrorPassthroughRuleClient(cfg),
 		FinanceAlert:                    NewFinanceAlertClient(cfg),
 		FinanceAsyncJob:                 NewFinanceAsyncJobClient(cfg),
@@ -467,6 +477,7 @@ func (c *Client) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) 
 		AccountFinanceProfile:           NewAccountFinanceProfileClient(cfg),
 		AccountGroup:                    NewAccountGroupClient(cfg),
 		AccountUpstreamMultiplierChange: NewAccountUpstreamMultiplierChangeClient(cfg),
+		AdminDuplicateOperation:         NewAdminDuplicateOperationClient(cfg),
 		Announcement:                    NewAnnouncementClient(cfg),
 		AnnouncementRead:                NewAnnouncementReadClient(cfg),
 		AuthIdentity:                    NewAuthIdentityClient(cfg),
@@ -475,6 +486,7 @@ func (c *Client) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) 
 		ChannelMonitorDailyRollup:       NewChannelMonitorDailyRollupClient(cfg),
 		ChannelMonitorHistory:           NewChannelMonitorHistoryClient(cfg),
 		ChannelMonitorRequestTemplate:   NewChannelMonitorRequestTemplateClient(cfg),
+		CompositeModelRoute:             NewCompositeModelRouteClient(cfg),
 		ErrorPassthroughRule:            NewErrorPassthroughRuleClient(cfg),
 		FinanceAlert:                    NewFinanceAlertClient(cfg),
 		FinanceAsyncJob:                 NewFinanceAsyncJobClient(cfg),
@@ -554,18 +566,18 @@ func (c *Client) Close() error {
 func (c *Client) Use(hooks ...Hook) {
 	for _, n := range []interface{ Use(...Hook) }{
 		c.APIKey, c.Account, c.AccountFinanceCounterSnapshot, c.AccountFinanceProfile,
-		c.AccountGroup, c.AccountUpstreamMultiplierChange, c.Announcement,
-		c.AnnouncementRead, c.AuthIdentity, c.AuthIdentityChannel, c.ChannelMonitor,
-		c.ChannelMonitorDailyRollup, c.ChannelMonitorHistory,
-		c.ChannelMonitorRequestTemplate, c.ErrorPassthroughRule, c.FinanceAlert,
-		c.FinanceAsyncJob, c.FinanceBackfillJob, c.FinanceCalculationRevision,
-		c.FinanceDailyAggregate, c.FinanceExportJob, c.FinanceFXRateVersion, c.Group,
-		c.IdempotencyRecord, c.IdentityAdoptionDecision, c.PaymentAuditLog,
-		c.PaymentOrder, c.PaymentProviderFeeEvent, c.PaymentProviderInstance,
-		c.PendingAuthSession, c.PromoCode, c.PromoCodeUsage, c.Proxy, c.RedeemCode,
-		c.SecuritySecret, c.Setting, c.SubscriptionPlan,
-		c.SubscriptionRevenueRecognition, c.SystemModelPriceVersion,
-		c.TLSFingerprintProfile, c.UpstreamBalanceSnapshot,
+		c.AccountGroup, c.AccountUpstreamMultiplierChange, c.AdminDuplicateOperation,
+		c.Announcement, c.AnnouncementRead, c.AuthIdentity, c.AuthIdentityChannel,
+		c.ChannelMonitor, c.ChannelMonitorDailyRollup, c.ChannelMonitorHistory,
+		c.ChannelMonitorRequestTemplate, c.CompositeModelRoute, c.ErrorPassthroughRule,
+		c.FinanceAlert, c.FinanceAsyncJob, c.FinanceBackfillJob,
+		c.FinanceCalculationRevision, c.FinanceDailyAggregate, c.FinanceExportJob,
+		c.FinanceFXRateVersion, c.Group, c.IdempotencyRecord,
+		c.IdentityAdoptionDecision, c.PaymentAuditLog, c.PaymentOrder,
+		c.PaymentProviderFeeEvent, c.PaymentProviderInstance, c.PendingAuthSession,
+		c.PromoCode, c.PromoCodeUsage, c.Proxy, c.RedeemCode, c.SecuritySecret,
+		c.Setting, c.SubscriptionPlan, c.SubscriptionRevenueRecognition,
+		c.SystemModelPriceVersion, c.TLSFingerprintProfile, c.UpstreamBalanceSnapshot,
 		c.UpstreamBillReconciliation, c.UpstreamCostSettlementInterval,
 		c.UpstreamFinanceProtocol, c.UpstreamFinanceProtocolVersion,
 		c.UpstreamFinanceSyncRun, c.UpstreamFundEvent, c.UpstreamModelPriceVersion,
@@ -584,18 +596,18 @@ func (c *Client) Use(hooks ...Hook) {
 func (c *Client) Intercept(interceptors ...Interceptor) {
 	for _, n := range []interface{ Intercept(...Interceptor) }{
 		c.APIKey, c.Account, c.AccountFinanceCounterSnapshot, c.AccountFinanceProfile,
-		c.AccountGroup, c.AccountUpstreamMultiplierChange, c.Announcement,
-		c.AnnouncementRead, c.AuthIdentity, c.AuthIdentityChannel, c.ChannelMonitor,
-		c.ChannelMonitorDailyRollup, c.ChannelMonitorHistory,
-		c.ChannelMonitorRequestTemplate, c.ErrorPassthroughRule, c.FinanceAlert,
-		c.FinanceAsyncJob, c.FinanceBackfillJob, c.FinanceCalculationRevision,
-		c.FinanceDailyAggregate, c.FinanceExportJob, c.FinanceFXRateVersion, c.Group,
-		c.IdempotencyRecord, c.IdentityAdoptionDecision, c.PaymentAuditLog,
-		c.PaymentOrder, c.PaymentProviderFeeEvent, c.PaymentProviderInstance,
-		c.PendingAuthSession, c.PromoCode, c.PromoCodeUsage, c.Proxy, c.RedeemCode,
-		c.SecuritySecret, c.Setting, c.SubscriptionPlan,
-		c.SubscriptionRevenueRecognition, c.SystemModelPriceVersion,
-		c.TLSFingerprintProfile, c.UpstreamBalanceSnapshot,
+		c.AccountGroup, c.AccountUpstreamMultiplierChange, c.AdminDuplicateOperation,
+		c.Announcement, c.AnnouncementRead, c.AuthIdentity, c.AuthIdentityChannel,
+		c.ChannelMonitor, c.ChannelMonitorDailyRollup, c.ChannelMonitorHistory,
+		c.ChannelMonitorRequestTemplate, c.CompositeModelRoute, c.ErrorPassthroughRule,
+		c.FinanceAlert, c.FinanceAsyncJob, c.FinanceBackfillJob,
+		c.FinanceCalculationRevision, c.FinanceDailyAggregate, c.FinanceExportJob,
+		c.FinanceFXRateVersion, c.Group, c.IdempotencyRecord,
+		c.IdentityAdoptionDecision, c.PaymentAuditLog, c.PaymentOrder,
+		c.PaymentProviderFeeEvent, c.PaymentProviderInstance, c.PendingAuthSession,
+		c.PromoCode, c.PromoCodeUsage, c.Proxy, c.RedeemCode, c.SecuritySecret,
+		c.Setting, c.SubscriptionPlan, c.SubscriptionRevenueRecognition,
+		c.SystemModelPriceVersion, c.TLSFingerprintProfile, c.UpstreamBalanceSnapshot,
 		c.UpstreamBillReconciliation, c.UpstreamCostSettlementInterval,
 		c.UpstreamFinanceProtocol, c.UpstreamFinanceProtocolVersion,
 		c.UpstreamFinanceSyncRun, c.UpstreamFundEvent, c.UpstreamModelPriceVersion,
@@ -624,6 +636,8 @@ func (c *Client) Mutate(ctx context.Context, m Mutation) (Value, error) {
 		return c.AccountGroup.mutate(ctx, m)
 	case *AccountUpstreamMultiplierChangeMutation:
 		return c.AccountUpstreamMultiplierChange.mutate(ctx, m)
+	case *AdminDuplicateOperationMutation:
+		return c.AdminDuplicateOperation.mutate(ctx, m)
 	case *AnnouncementMutation:
 		return c.Announcement.mutate(ctx, m)
 	case *AnnouncementReadMutation:
@@ -640,6 +654,8 @@ func (c *Client) Mutate(ctx context.Context, m Mutation) (Value, error) {
 		return c.ChannelMonitorHistory.mutate(ctx, m)
 	case *ChannelMonitorRequestTemplateMutation:
 		return c.ChannelMonitorRequestTemplate.mutate(ctx, m)
+	case *CompositeModelRouteMutation:
+		return c.CompositeModelRoute.mutate(ctx, m)
 	case *ErrorPassthroughRuleMutation:
 		return c.ErrorPassthroughRule.mutate(ctx, m)
 	case *FinanceAlertMutation:
@@ -1669,6 +1685,139 @@ func (c *AccountUpstreamMultiplierChangeClient) mutate(ctx context.Context, m *A
 		return (&AccountUpstreamMultiplierChangeDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
 	default:
 		return nil, fmt.Errorf("ent: unknown AccountUpstreamMultiplierChange mutation op: %q", m.Op())
+	}
+}
+
+// AdminDuplicateOperationClient is a client for the AdminDuplicateOperation schema.
+type AdminDuplicateOperationClient struct {
+	config
+}
+
+// NewAdminDuplicateOperationClient returns a client for the AdminDuplicateOperation from the given config.
+func NewAdminDuplicateOperationClient(c config) *AdminDuplicateOperationClient {
+	return &AdminDuplicateOperationClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `adminduplicateoperation.Hooks(f(g(h())))`.
+func (c *AdminDuplicateOperationClient) Use(hooks ...Hook) {
+	c.hooks.AdminDuplicateOperation = append(c.hooks.AdminDuplicateOperation, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `adminduplicateoperation.Intercept(f(g(h())))`.
+func (c *AdminDuplicateOperationClient) Intercept(interceptors ...Interceptor) {
+	c.inters.AdminDuplicateOperation = append(c.inters.AdminDuplicateOperation, interceptors...)
+}
+
+// Create returns a builder for creating a AdminDuplicateOperation entity.
+func (c *AdminDuplicateOperationClient) Create() *AdminDuplicateOperationCreate {
+	mutation := newAdminDuplicateOperationMutation(c.config, OpCreate)
+	return &AdminDuplicateOperationCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of AdminDuplicateOperation entities.
+func (c *AdminDuplicateOperationClient) CreateBulk(builders ...*AdminDuplicateOperationCreate) *AdminDuplicateOperationCreateBulk {
+	return &AdminDuplicateOperationCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *AdminDuplicateOperationClient) MapCreateBulk(slice any, setFunc func(*AdminDuplicateOperationCreate, int)) *AdminDuplicateOperationCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &AdminDuplicateOperationCreateBulk{err: fmt.Errorf("calling to AdminDuplicateOperationClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*AdminDuplicateOperationCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &AdminDuplicateOperationCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for AdminDuplicateOperation.
+func (c *AdminDuplicateOperationClient) Update() *AdminDuplicateOperationUpdate {
+	mutation := newAdminDuplicateOperationMutation(c.config, OpUpdate)
+	return &AdminDuplicateOperationUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *AdminDuplicateOperationClient) UpdateOne(_m *AdminDuplicateOperation) *AdminDuplicateOperationUpdateOne {
+	mutation := newAdminDuplicateOperationMutation(c.config, OpUpdateOne, withAdminDuplicateOperation(_m))
+	return &AdminDuplicateOperationUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *AdminDuplicateOperationClient) UpdateOneID(id string) *AdminDuplicateOperationUpdateOne {
+	mutation := newAdminDuplicateOperationMutation(c.config, OpUpdateOne, withAdminDuplicateOperationID(id))
+	return &AdminDuplicateOperationUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for AdminDuplicateOperation.
+func (c *AdminDuplicateOperationClient) Delete() *AdminDuplicateOperationDelete {
+	mutation := newAdminDuplicateOperationMutation(c.config, OpDelete)
+	return &AdminDuplicateOperationDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *AdminDuplicateOperationClient) DeleteOne(_m *AdminDuplicateOperation) *AdminDuplicateOperationDeleteOne {
+	return c.DeleteOneID(_m.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *AdminDuplicateOperationClient) DeleteOneID(id string) *AdminDuplicateOperationDeleteOne {
+	builder := c.Delete().Where(adminduplicateoperation.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &AdminDuplicateOperationDeleteOne{builder}
+}
+
+// Query returns a query builder for AdminDuplicateOperation.
+func (c *AdminDuplicateOperationClient) Query() *AdminDuplicateOperationQuery {
+	return &AdminDuplicateOperationQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeAdminDuplicateOperation},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a AdminDuplicateOperation entity by its id.
+func (c *AdminDuplicateOperationClient) Get(ctx context.Context, id string) (*AdminDuplicateOperation, error) {
+	return c.Query().Where(adminduplicateoperation.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *AdminDuplicateOperationClient) GetX(ctx context.Context, id string) *AdminDuplicateOperation {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// Hooks returns the client hooks.
+func (c *AdminDuplicateOperationClient) Hooks() []Hook {
+	return c.hooks.AdminDuplicateOperation
+}
+
+// Interceptors returns the client interceptors.
+func (c *AdminDuplicateOperationClient) Interceptors() []Interceptor {
+	return c.inters.AdminDuplicateOperation
+}
+
+func (c *AdminDuplicateOperationClient) mutate(ctx context.Context, m *AdminDuplicateOperationMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&AdminDuplicateOperationCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&AdminDuplicateOperationUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&AdminDuplicateOperationUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&AdminDuplicateOperationDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown AdminDuplicateOperation mutation op: %q", m.Op())
 	}
 }
 
@@ -2944,6 +3093,157 @@ func (c *ChannelMonitorRequestTemplateClient) mutate(ctx context.Context, m *Cha
 	}
 }
 
+// CompositeModelRouteClient is a client for the CompositeModelRoute schema.
+type CompositeModelRouteClient struct {
+	config
+}
+
+// NewCompositeModelRouteClient returns a client for the CompositeModelRoute from the given config.
+func NewCompositeModelRouteClient(c config) *CompositeModelRouteClient {
+	return &CompositeModelRouteClient{config: c}
+}
+
+// Use adds a list of mutation hooks to the hooks stack.
+// A call to `Use(f, g, h)` equals to `compositemodelroute.Hooks(f(g(h())))`.
+func (c *CompositeModelRouteClient) Use(hooks ...Hook) {
+	c.hooks.CompositeModelRoute = append(c.hooks.CompositeModelRoute, hooks...)
+}
+
+// Intercept adds a list of query interceptors to the interceptors stack.
+// A call to `Intercept(f, g, h)` equals to `compositemodelroute.Intercept(f(g(h())))`.
+func (c *CompositeModelRouteClient) Intercept(interceptors ...Interceptor) {
+	c.inters.CompositeModelRoute = append(c.inters.CompositeModelRoute, interceptors...)
+}
+
+// Create returns a builder for creating a CompositeModelRoute entity.
+func (c *CompositeModelRouteClient) Create() *CompositeModelRouteCreate {
+	mutation := newCompositeModelRouteMutation(c.config, OpCreate)
+	return &CompositeModelRouteCreate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// CreateBulk returns a builder for creating a bulk of CompositeModelRoute entities.
+func (c *CompositeModelRouteClient) CreateBulk(builders ...*CompositeModelRouteCreate) *CompositeModelRouteCreateBulk {
+	return &CompositeModelRouteCreateBulk{config: c.config, builders: builders}
+}
+
+// MapCreateBulk creates a bulk creation builder from the given slice. For each item in the slice, the function creates
+// a builder and applies setFunc on it.
+func (c *CompositeModelRouteClient) MapCreateBulk(slice any, setFunc func(*CompositeModelRouteCreate, int)) *CompositeModelRouteCreateBulk {
+	rv := reflect.ValueOf(slice)
+	if rv.Kind() != reflect.Slice {
+		return &CompositeModelRouteCreateBulk{err: fmt.Errorf("calling to CompositeModelRouteClient.MapCreateBulk with wrong type %T, need slice", slice)}
+	}
+	builders := make([]*CompositeModelRouteCreate, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		builders[i] = c.Create()
+		setFunc(builders[i], i)
+	}
+	return &CompositeModelRouteCreateBulk{config: c.config, builders: builders}
+}
+
+// Update returns an update builder for CompositeModelRoute.
+func (c *CompositeModelRouteClient) Update() *CompositeModelRouteUpdate {
+	mutation := newCompositeModelRouteMutation(c.config, OpUpdate)
+	return &CompositeModelRouteUpdate{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOne returns an update builder for the given entity.
+func (c *CompositeModelRouteClient) UpdateOne(_m *CompositeModelRoute) *CompositeModelRouteUpdateOne {
+	mutation := newCompositeModelRouteMutation(c.config, OpUpdateOne, withCompositeModelRoute(_m))
+	return &CompositeModelRouteUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// UpdateOneID returns an update builder for the given id.
+func (c *CompositeModelRouteClient) UpdateOneID(id int64) *CompositeModelRouteUpdateOne {
+	mutation := newCompositeModelRouteMutation(c.config, OpUpdateOne, withCompositeModelRouteID(id))
+	return &CompositeModelRouteUpdateOne{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// Delete returns a delete builder for CompositeModelRoute.
+func (c *CompositeModelRouteClient) Delete() *CompositeModelRouteDelete {
+	mutation := newCompositeModelRouteMutation(c.config, OpDelete)
+	return &CompositeModelRouteDelete{config: c.config, hooks: c.Hooks(), mutation: mutation}
+}
+
+// DeleteOne returns a builder for deleting the given entity.
+func (c *CompositeModelRouteClient) DeleteOne(_m *CompositeModelRoute) *CompositeModelRouteDeleteOne {
+	return c.DeleteOneID(_m.ID)
+}
+
+// DeleteOneID returns a builder for deleting the given entity by its id.
+func (c *CompositeModelRouteClient) DeleteOneID(id int64) *CompositeModelRouteDeleteOne {
+	builder := c.Delete().Where(compositemodelroute.ID(id))
+	builder.mutation.id = &id
+	builder.mutation.op = OpDeleteOne
+	return &CompositeModelRouteDeleteOne{builder}
+}
+
+// Query returns a query builder for CompositeModelRoute.
+func (c *CompositeModelRouteClient) Query() *CompositeModelRouteQuery {
+	return &CompositeModelRouteQuery{
+		config: c.config,
+		ctx:    &QueryContext{Type: TypeCompositeModelRoute},
+		inters: c.Interceptors(),
+	}
+}
+
+// Get returns a CompositeModelRoute entity by its id.
+func (c *CompositeModelRouteClient) Get(ctx context.Context, id int64) (*CompositeModelRoute, error) {
+	return c.Query().Where(compositemodelroute.ID(id)).Only(ctx)
+}
+
+// GetX is like Get, but panics if an error occurs.
+func (c *CompositeModelRouteClient) GetX(ctx context.Context, id int64) *CompositeModelRoute {
+	obj, err := c.Get(ctx, id)
+	if err != nil {
+		panic(err)
+	}
+	return obj
+}
+
+// QueryGroup queries the group edge of a CompositeModelRoute.
+func (c *CompositeModelRouteClient) QueryGroup(_m *CompositeModelRoute) *GroupQuery {
+	query := (&GroupClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := _m.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(compositemodelroute.Table, compositemodelroute.FieldID, id),
+			sqlgraph.To(group.Table, group.FieldID),
+			sqlgraph.Edge(sqlgraph.M2O, true, compositemodelroute.GroupTable, compositemodelroute.GroupColumn),
+		)
+		fromV = sqlgraph.Neighbors(_m.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
+// Hooks returns the client hooks.
+func (c *CompositeModelRouteClient) Hooks() []Hook {
+	hooks := c.hooks.CompositeModelRoute
+	return append(hooks[:len(hooks):len(hooks)], compositemodelroute.Hooks[:]...)
+}
+
+// Interceptors returns the client interceptors.
+func (c *CompositeModelRouteClient) Interceptors() []Interceptor {
+	inters := c.inters.CompositeModelRoute
+	return append(inters[:len(inters):len(inters)], compositemodelroute.Interceptors[:]...)
+}
+
+func (c *CompositeModelRouteClient) mutate(ctx context.Context, m *CompositeModelRouteMutation) (Value, error) {
+	switch m.Op() {
+	case OpCreate:
+		return (&CompositeModelRouteCreate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdate:
+		return (&CompositeModelRouteUpdate{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpUpdateOne:
+		return (&CompositeModelRouteUpdateOne{config: c.config, hooks: c.Hooks(), mutation: m}).Save(ctx)
+	case OpDelete, OpDeleteOne:
+		return (&CompositeModelRouteDelete{config: c.config, hooks: c.Hooks(), mutation: m}).Exec(ctx)
+	default:
+		return nil, fmt.Errorf("ent: unknown CompositeModelRoute mutation op: %q", m.Op())
+	}
+}
+
 // ErrorPassthroughRuleClient is a client for the ErrorPassthroughRule schema.
 type ErrorPassthroughRuleClient struct {
 	config
@@ -4114,6 +4414,22 @@ func (c *GroupClient) GetX(ctx context.Context, id int64) *Group {
 		panic(err)
 	}
 	return obj
+}
+
+// QueryCompositeModelRoutes queries the composite_model_routes edge of a Group.
+func (c *GroupClient) QueryCompositeModelRoutes(_m *Group) *CompositeModelRouteQuery {
+	query := (&CompositeModelRouteClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := _m.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(group.Table, group.FieldID, id),
+			sqlgraph.To(compositemodelroute.Table, compositemodelroute.FieldID),
+			sqlgraph.Edge(sqlgraph.O2M, false, group.CompositeModelRoutesTable, group.CompositeModelRoutesColumn),
+		)
+		fromV = sqlgraph.Neighbors(_m.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
 }
 
 // QueryAPIKeys queries the api_keys edge of a Group.
@@ -5702,6 +6018,38 @@ func (c *ProxyClient) GetX(ctx context.Context, id int64) *Proxy {
 		panic(err)
 	}
 	return obj
+}
+
+// QueryBackupProxy queries the backup_proxy edge of a Proxy.
+func (c *ProxyClient) QueryBackupProxy(_m *Proxy) *ProxyQuery {
+	query := (&ProxyClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := _m.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(proxy.Table, proxy.FieldID, id),
+			sqlgraph.To(proxy.Table, proxy.FieldID),
+			sqlgraph.Edge(sqlgraph.M2O, false, proxy.BackupProxyTable, proxy.BackupProxyColumn),
+		)
+		fromV = sqlgraph.Neighbors(_m.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
+}
+
+// QueryDependentProxies queries the dependent_proxies edge of a Proxy.
+func (c *ProxyClient) QueryDependentProxies(_m *Proxy) *ProxyQuery {
+	query := (&ProxyClient{config: c.config}).Query()
+	query.path = func(context.Context) (fromV *sql.Selector, _ error) {
+		id := _m.ID
+		step := sqlgraph.NewStep(
+			sqlgraph.From(proxy.Table, proxy.FieldID, id),
+			sqlgraph.To(proxy.Table, proxy.FieldID),
+			sqlgraph.Edge(sqlgraph.O2M, true, proxy.DependentProxiesTable, proxy.DependentProxiesColumn),
+		)
+		fromV = sqlgraph.Neighbors(_m.driver.Dialect(), step)
+		return fromV, nil
+	}
+	return query
 }
 
 // QueryAccounts queries the accounts edge of a Proxy.
@@ -10196,9 +10544,10 @@ func (c *UserSubscriptionClient) mutate(ctx context.Context, m *UserSubscription
 type (
 	hooks struct {
 		APIKey, Account, AccountFinanceCounterSnapshot, AccountFinanceProfile,
-		AccountGroup, AccountUpstreamMultiplierChange, Announcement, AnnouncementRead,
-		AuthIdentity, AuthIdentityChannel, ChannelMonitor, ChannelMonitorDailyRollup,
-		ChannelMonitorHistory, ChannelMonitorRequestTemplate, ErrorPassthroughRule,
+		AccountGroup, AccountUpstreamMultiplierChange, AdminDuplicateOperation,
+		Announcement, AnnouncementRead, AuthIdentity, AuthIdentityChannel,
+		ChannelMonitor, ChannelMonitorDailyRollup, ChannelMonitorHistory,
+		ChannelMonitorRequestTemplate, CompositeModelRoute, ErrorPassthroughRule,
 		FinanceAlert, FinanceAsyncJob, FinanceBackfillJob, FinanceCalculationRevision,
 		FinanceDailyAggregate, FinanceExportJob, FinanceFXRateVersion, Group,
 		IdempotencyRecord, IdentityAdoptionDecision, PaymentAuditLog, PaymentOrder,
@@ -10216,9 +10565,10 @@ type (
 	}
 	inters struct {
 		APIKey, Account, AccountFinanceCounterSnapshot, AccountFinanceProfile,
-		AccountGroup, AccountUpstreamMultiplierChange, Announcement, AnnouncementRead,
-		AuthIdentity, AuthIdentityChannel, ChannelMonitor, ChannelMonitorDailyRollup,
-		ChannelMonitorHistory, ChannelMonitorRequestTemplate, ErrorPassthroughRule,
+		AccountGroup, AccountUpstreamMultiplierChange, AdminDuplicateOperation,
+		Announcement, AnnouncementRead, AuthIdentity, AuthIdentityChannel,
+		ChannelMonitor, ChannelMonitorDailyRollup, ChannelMonitorHistory,
+		ChannelMonitorRequestTemplate, CompositeModelRoute, ErrorPassthroughRule,
 		FinanceAlert, FinanceAsyncJob, FinanceBackfillJob, FinanceCalculationRevision,
 		FinanceDailyAggregate, FinanceExportJob, FinanceFXRateVersion, Group,
 		IdempotencyRecord, IdentityAdoptionDecision, PaymentAuditLog, PaymentOrder,

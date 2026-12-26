@@ -121,6 +121,19 @@
                       <span :class="['text-lg font-bold', planTextClass]">×{{ selectedPlan.rate_multiplier ?? 1 }}</span>
                     </div>
                   </div>
+                  <!-- 高峰倍率（V09-R07 / AC17）：与订阅卡同一份展示口径，按服务器本地时间。 -->
+                  <div v-if="selectedPlanPeakWindow" class="col-span-2">
+                    <span class="text-xs text-gray-400 dark:text-gray-500">{{ t('payment.planCard.peakRate') }}</span>
+                    <div
+                      :class="[
+                        'text-lg font-semibold',
+                        selectedPlanPeakActive ? 'text-rose-600 dark:text-rose-400' : 'text-gray-800 dark:text-gray-200',
+                      ]"
+                      :title="t('groups.peakRateTimezone')"
+                    >
+                      {{ selectedPlanPeakLabel }}
+                    </div>
+                  </div>
                   <div v-if="selectedPlan.daily_limit_usd != null">
                     <span class="text-xs text-gray-400 dark:text-gray-500">{{ t('payment.planCard.dailyLimit') }}</span>
                     <div class="text-lg font-semibold text-gray-800 dark:text-gray-200">${{ selectedPlan.daily_limit_usd }}</div>
@@ -272,6 +285,7 @@ import {
   writePaymentRecoverySnapshot,
 } from '@/components/payment/paymentFlow'
 import { platformAccentBarClass, platformBadgeLightClass, platformBadgeClass, platformTextClass, platformLabel } from '@/utils/platformColors'
+import { formatPeakMultiplier, isWithinPeakWindow, peakRateWindow } from '@/utils/peak-rate'
 import SubscriptionPlanCard from '@/components/payment/SubscriptionPlanCard.vue'
 import PaymentStatusPanel from '@/components/payment/PaymentStatusPanel.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -640,6 +654,19 @@ const paymentButtonClass = computed(() => {
 // Subscription confirm: platform accent colors (clean card, no gradient)
 const planBadgeClass = computed(() => platformBadgeClass(selectedPlan.value?.group_platform || ''))
 const planTextClass = computed(() => platformTextClass(selectedPlan.value?.group_platform || ''))
+
+// 高峰倍率（V09-R07 / AC17）：确认面板与订阅卡共用同一套展示口径。
+const selectedPlanPeakWindow = computed(() => peakRateWindow(selectedPlan.value))
+const selectedPlanPeakActive = computed(() => isWithinPeakWindow(selectedPlanPeakWindow.value))
+const selectedPlanPeakLabel = computed(() => {
+  const w = selectedPlanPeakWindow.value
+  if (!w) return ''
+  return t(selectedPlanPeakActive.value ? 'groups.peakRateActive' : 'groups.peakRate', {
+    multiplier: formatPeakMultiplier(w.multiplier),
+    start: w.start,
+    end: w.end,
+  })
+})
 
 // Renewal modal state
 const showRenewalModal = ref(false)

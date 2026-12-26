@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/account"
 	"github.com/Wei-Shaw/sub2api/ent/accountgroup"
 	"github.com/Wei-Shaw/sub2api/ent/apikey"
+	"github.com/Wei-Shaw/sub2api/ent/compositemodelroute"
 	"github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
@@ -28,19 +29,20 @@ import (
 // GroupQuery is the builder for querying Group entities.
 type GroupQuery struct {
 	config
-	ctx                   *QueryContext
-	order                 []group.OrderOption
-	inters                []Interceptor
-	predicates            []predicate.Group
-	withAPIKeys           *APIKeyQuery
-	withRedeemCodes       *RedeemCodeQuery
-	withSubscriptions     *UserSubscriptionQuery
-	withUsageLogs         *UsageLogQuery
-	withAccounts          *AccountQuery
-	withAllowedUsers      *UserQuery
-	withAccountGroups     *AccountGroupQuery
-	withUserAllowedGroups *UserAllowedGroupQuery
-	modifiers             []func(*sql.Selector)
+	ctx                      *QueryContext
+	order                    []group.OrderOption
+	inters                   []Interceptor
+	predicates               []predicate.Group
+	withCompositeModelRoutes *CompositeModelRouteQuery
+	withAPIKeys              *APIKeyQuery
+	withRedeemCodes          *RedeemCodeQuery
+	withSubscriptions        *UserSubscriptionQuery
+	withUsageLogs            *UsageLogQuery
+	withAccounts             *AccountQuery
+	withAllowedUsers         *UserQuery
+	withAccountGroups        *AccountGroupQuery
+	withUserAllowedGroups    *UserAllowedGroupQuery
+	modifiers                []func(*sql.Selector)
 	// intermediate query (i.e. traversal path).
 	sql  *sql.Selector
 	path func(context.Context) (*sql.Selector, error)
@@ -75,6 +77,28 @@ func (_q *GroupQuery) Unique(unique bool) *GroupQuery {
 func (_q *GroupQuery) Order(o ...group.OrderOption) *GroupQuery {
 	_q.order = append(_q.order, o...)
 	return _q
+}
+
+// QueryCompositeModelRoutes chains the current query on the "composite_model_routes" edge.
+func (_q *GroupQuery) QueryCompositeModelRoutes() *CompositeModelRouteQuery {
+	query := (&CompositeModelRouteClient{config: _q.config}).Query()
+	query.path = func(ctx context.Context) (fromU *sql.Selector, err error) {
+		if err := _q.prepareQuery(ctx); err != nil {
+			return nil, err
+		}
+		selector := _q.sqlQuery(ctx)
+		if err := selector.Err(); err != nil {
+			return nil, err
+		}
+		step := sqlgraph.NewStep(
+			sqlgraph.From(group.Table, group.FieldID, selector),
+			sqlgraph.To(compositemodelroute.Table, compositemodelroute.FieldID),
+			sqlgraph.Edge(sqlgraph.O2M, false, group.CompositeModelRoutesTable, group.CompositeModelRoutesColumn),
+		)
+		fromU = sqlgraph.SetNeighbors(_q.driver.Dialect(), step)
+		return fromU, nil
+	}
+	return query
 }
 
 // QueryAPIKeys chains the current query on the "api_keys" edge.
@@ -440,23 +464,35 @@ func (_q *GroupQuery) Clone() *GroupQuery {
 		return nil
 	}
 	return &GroupQuery{
-		config:                _q.config,
-		ctx:                   _q.ctx.Clone(),
-		order:                 append([]group.OrderOption{}, _q.order...),
-		inters:                append([]Interceptor{}, _q.inters...),
-		predicates:            append([]predicate.Group{}, _q.predicates...),
-		withAPIKeys:           _q.withAPIKeys.Clone(),
-		withRedeemCodes:       _q.withRedeemCodes.Clone(),
-		withSubscriptions:     _q.withSubscriptions.Clone(),
-		withUsageLogs:         _q.withUsageLogs.Clone(),
-		withAccounts:          _q.withAccounts.Clone(),
-		withAllowedUsers:      _q.withAllowedUsers.Clone(),
-		withAccountGroups:     _q.withAccountGroups.Clone(),
-		withUserAllowedGroups: _q.withUserAllowedGroups.Clone(),
+		config:                   _q.config,
+		ctx:                      _q.ctx.Clone(),
+		order:                    append([]group.OrderOption{}, _q.order...),
+		inters:                   append([]Interceptor{}, _q.inters...),
+		predicates:               append([]predicate.Group{}, _q.predicates...),
+		withCompositeModelRoutes: _q.withCompositeModelRoutes.Clone(),
+		withAPIKeys:              _q.withAPIKeys.Clone(),
+		withRedeemCodes:          _q.withRedeemCodes.Clone(),
+		withSubscriptions:        _q.withSubscriptions.Clone(),
+		withUsageLogs:            _q.withUsageLogs.Clone(),
+		withAccounts:             _q.withAccounts.Clone(),
+		withAllowedUsers:         _q.withAllowedUsers.Clone(),
+		withAccountGroups:        _q.withAccountGroups.Clone(),
+		withUserAllowedGroups:    _q.withUserAllowedGroups.Clone(),
 		// clone intermediate query.
 		sql:  _q.sql.Clone(),
 		path: _q.path,
 	}
+}
+
+// WithCompositeModelRoutes tells the query-builder to eager-load the nodes that are connected to
+// the "composite_model_routes" edge. The optional arguments are used to configure the query builder of the edge.
+func (_q *GroupQuery) WithCompositeModelRoutes(opts ...func(*CompositeModelRouteQuery)) *GroupQuery {
+	query := (&CompositeModelRouteClient{config: _q.config}).Query()
+	for _, opt := range opts {
+		opt(query)
+	}
+	_q.withCompositeModelRoutes = query
+	return _q
 }
 
 // WithAPIKeys tells the query-builder to eager-load the nodes that are connected to
@@ -625,7 +661,8 @@ func (_q *GroupQuery) sqlAll(ctx context.Context, hooks ...queryHook) ([]*Group,
 	var (
 		nodes       = []*Group{}
 		_spec       = _q.querySpec()
-		loadedTypes = [8]bool{
+		loadedTypes = [9]bool{
+			_q.withCompositeModelRoutes != nil,
 			_q.withAPIKeys != nil,
 			_q.withRedeemCodes != nil,
 			_q.withSubscriptions != nil,
@@ -656,6 +693,15 @@ func (_q *GroupQuery) sqlAll(ctx context.Context, hooks ...queryHook) ([]*Group,
 	}
 	if len(nodes) == 0 {
 		return nodes, nil
+	}
+	if query := _q.withCompositeModelRoutes; query != nil {
+		if err := _q.loadCompositeModelRoutes(ctx, query, nodes,
+			func(n *Group) { n.Edges.CompositeModelRoutes = []*CompositeModelRoute{} },
+			func(n *Group, e *CompositeModelRoute) {
+				n.Edges.CompositeModelRoutes = append(n.Edges.CompositeModelRoutes, e)
+			}); err != nil {
+			return nil, err
+		}
 	}
 	if query := _q.withAPIKeys; query != nil {
 		if err := _q.loadAPIKeys(ctx, query, nodes,
@@ -716,6 +762,36 @@ func (_q *GroupQuery) sqlAll(ctx context.Context, hooks ...queryHook) ([]*Group,
 	return nodes, nil
 }
 
+func (_q *GroupQuery) loadCompositeModelRoutes(ctx context.Context, query *CompositeModelRouteQuery, nodes []*Group, init func(*Group), assign func(*Group, *CompositeModelRoute)) error {
+	fks := make([]driver.Value, 0, len(nodes))
+	nodeids := make(map[int64]*Group)
+	for i := range nodes {
+		fks = append(fks, nodes[i].ID)
+		nodeids[nodes[i].ID] = nodes[i]
+		if init != nil {
+			init(nodes[i])
+		}
+	}
+	if len(query.ctx.Fields) > 0 {
+		query.ctx.AppendFieldOnce(compositemodelroute.FieldGroupID)
+	}
+	query.Where(predicate.CompositeModelRoute(func(s *sql.Selector) {
+		s.Where(sql.InValues(s.C(group.CompositeModelRoutesColumn), fks...))
+	}))
+	neighbors, err := query.All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, n := range neighbors {
+		fk := n.GroupID
+		node, ok := nodeids[fk]
+		if !ok {
+			return fmt.Errorf(`unexpected referenced foreign-key "group_id" returned %v for node %v`, fk, n.ID)
+		}
+		assign(node, n)
+	}
+	return nil
+}
 func (_q *GroupQuery) loadAPIKeys(ctx context.Context, query *APIKeyQuery, nodes []*Group, init func(*Group), assign func(*Group, *APIKey)) error {
 	fks := make([]driver.Value, 0, len(nodes))
 	nodeids := make(map[int64]*Group)

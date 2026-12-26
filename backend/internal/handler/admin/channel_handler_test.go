@@ -3,9 +3,11 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +22,179 @@ import (
 
 func float64Ptr(v float64) *float64 { return &v }
 func intPtr(v int) *int             { return &v }
+
+type t59ChannelRepo struct {
+	service.ChannelRepository
+	channel     *service.Channel
+	updated     *service.Channel
+	created     *service.Channel
+	createCalls int
+}
+
+func (r *t59ChannelRepo) ExistsByName(context.Context, string) (bool, error) {
+	return false, nil
+}
+
+func (r *t59ChannelRepo) Create(_ context.Context, channel *service.Channel) error {
+	r.createCalls++
+	r.created = channel.Clone()
+	return nil
+}
+
+func (r *t59ChannelRepo) GetByID(_ context.Context, _ int64) (*service.Channel, error) {
+	if r.channel != nil {
+		return r.channel.Clone(), nil
+	}
+	return r.created.Clone(), nil
+}
+
+func (r *t59ChannelRepo) Update(_ context.Context, channel *service.Channel) error {
+	r.updated = channel.Clone()
+	r.channel = channel.Clone()
+	return nil
+}
+
+func (r *t59ChannelRepo) ListAll(context.Context) ([]service.Channel, error) {
+	return []service.Channel{*r.channel.Clone()}, nil
+}
+
+func TestDecodeUpdateFeaturesConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     json.RawMessage
+		want    map[string]any
+		present bool
+		wantErr bool
+	}{
+		{name: "omitted", raw: nil, present: false},
+		{name: "explicit null", raw: json.RawMessage(`null`), present: true},
+		{name: "empty object", raw: json.RawMessage(`{}`), want: map[string]any{}, present: true},
+		{name: "object", raw: json.RawMessage(`{"web_search_emulation":{"openai":true}}`), want: map[string]any{"web_search_emulation": map[string]any{"openai": true}}, present: true},
+		{name: "array rejected", raw: json.RawMessage(`[]`), present: true, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, present, err := decodeUpdateFeaturesConfig(tt.raw)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.present, present)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestUpdateFeaturesConfigPresenceHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name string
+		body string
+		want map[string]any
+	}{
+		{name: "omitted inherits", body: `{}`, want: map[string]any{
+			"bedrock_cc_compat":    map[string]any{"enabled": true},
+			"web_search_emulation": map[string]any{"anthropic": true, "openai": false},
+		}},
+		{name: "outer null clears", body: `{"features_config":null}`},
+		{name: "single platform merges", body: `{"features_config":{"web_search_emulation":{"anthropic":false}}}`, want: map[string]any{
+			"web_search_emulation": map[string]any{"anthropic": false, "openai": false},
+		}},
+		{name: "nested empty clears", body: `{"features_config":{"web_search_emulation":{}}}`, want: map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &t59ChannelRepo{channel: &service.Channel{
+				ID: 1, Name: "channel", Status: service.StatusActive,
+				FeaturesConfig: map[string]any{
+					"bedrock_cc_compat":    map[string]any{"enabled": true},
+					"web_search_emulation": map[string]any{"anthropic": true, "openai": false},
+				},
+			}}
+			handler := NewChannelHandler(service.NewChannelService(repo, nil, nil, nil), nil, nil)
+			router := gin.New()
+			router.PUT("/channels/:id", handler.Update)
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPut, "/channels/1", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.NotNil(t, repo.updated)
+			require.Equal(t, tc.want, repo.updated.FeaturesConfig)
+		})
+	}
+}
+
+func TestUpdateFeaturesConfigValidationHTTP400(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "unsupported platform", body: `{"features_config":{"web_search_emulation":{"gemini":true}}}`},
+		{name: "unregistered platform", body: `{"features_config":{"web_search_emulation":{"minimax":false}}}`},
+		{name: "zhipu unsupported platform", body: `{"features_config":{"web_search_emulation":{"zhipu":true}}}`},
+		{name: "web search scalar", body: `{"features_config":{"web_search_emulation":true}}`},
+		{name: "unknown null platform", body: `{"features_config":{"web_search_emulation":{"gemini":null}}}`},
+		{name: "non boolean platform", body: `{"features_config":{"web_search_emulation":{"openai":"yes"}}}`},
+		{name: "features config array", body: `{"features_config":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &t59ChannelRepo{channel: &service.Channel{
+				ID: 1, Name: "channel", Status: service.StatusActive,
+				FeaturesConfig: map[string]any{"web_search_emulation": map[string]any{"openai": true}},
+			}}
+			handler := NewChannelHandler(service.NewChannelService(repo, nil, nil, nil), nil, nil)
+			router := gin.New()
+			router.PUT("/channels/:id", handler.Update)
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPut, "/channels/1", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Nil(t, repo.updated)
+		})
+	}
+}
+
+func TestCreateFeaturesConfigValidationHTTP400(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "zhipu unsupported platform", body: `{"name":"channel","features_config":{"web_search_emulation":{"zhipu":true}}}`},
+		{name: "command_code unsupported platform", body: `{"name":"channel","features_config":{"web_search_emulation":{"command_code":false}}}`},
+		{name: "web search scalar", body: `{"name":"channel","features_config":{"web_search_emulation":true}}`},
+		{name: "features config array", body: `{"name":"channel","features_config":[]}`},
+		{name: "non boolean platform", body: `{"name":"channel","features_config":{"web_search_emulation":{"anthropic":"yes"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &t59ChannelRepo{}
+			handler := NewChannelHandler(service.NewChannelService(repo, nil, nil, nil), nil, nil)
+			router := gin.New()
+			router.POST("/channels", handler.Create)
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/channels", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			var response map[string]any
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			require.Equal(t, float64(http.StatusBadRequest), response["code"])
+			require.NotEmpty(t, response["message"])
+			require.NotEmpty(t, response["reason"])
+			require.Equal(t, 0, repo.createCalls)
+			require.Nil(t, repo.created)
+		})
+	}
+}
 
 // ---------------------------------------------------------------------------
 // 1. channelToResponse

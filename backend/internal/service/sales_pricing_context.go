@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -156,6 +157,16 @@ func resolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResol
 	return resolved, nil
 }
 
+func usagePricingStartedAt(log *UsageLog) time.Time {
+	if log == nil {
+		return time.Time{}
+	}
+	if !log.pricingStartedAt.IsZero() {
+		return log.pricingStartedAt
+	}
+	return log.CreatedAt
+}
+
 func CalculateUnifiedSalesPricingCost(
 	ctx context.Context,
 	billingService *BillingService,
@@ -224,7 +235,7 @@ func ResolveV2SalesPricingContextAndCost(
 ) (*SalesPricingContext, *CostBreakdown, error) {
 	input := PricingInput{Model: requestedModel, GroupID: groupID}
 	if log != nil {
-		input.RequestStartedAt = log.CreatedAt
+		input.RequestStartedAt = usagePricingStartedAt(log)
 		if log.ServiceTier != nil {
 			input.ServiceTier = *log.ServiceTier
 		}
@@ -288,6 +299,12 @@ func ApplyConfiguredSalesPricing(
 	if settingService != nil {
 		version = settingService.GetSalesPricingVersion(ctx)
 	}
+	// Composite records keep the public alias for attribution, but shadow
+	// and V2 must price the same resolved target as the legacy calculation.
+	compositeUsage := usagePricingPlatformFromContext(ctx) != "" && legacyContext != nil && legacyContext.EffectiveModel != ""
+	if compositeUsage {
+		requestedModel = legacyContext.EffectiveModel
+	}
 	switch version {
 	case SalesPricingVersionShadow:
 		v2Context, v2Cost, err := ResolveV2SalesPricingContextAndCost(ctx, resolver, channels, billingService, groupID, requestedModel, log, multiplier)
@@ -308,6 +325,9 @@ func ApplyConfiguredSalesPricing(
 		if err != nil {
 			_ = ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost)
 			return legacyCost, err
+		}
+		if compositeUsage {
+			v2Context.RequestedModel = legacyContext.RequestedModel
 		}
 		ApplyCostBreakdownToUsageLog(log, v2Cost)
 		log.RateMultiplier = multiplier.InexactFloat64()

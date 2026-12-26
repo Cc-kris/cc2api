@@ -903,6 +903,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyAccountQuotaNotifyEnabled,
 		SettingKeyChannelMonitorEnabled,
 		SettingKeyChannelMonitorPublicEnabled,
+		SettingKeyChannelMonitorShowQuota,
 		SettingKeyChannelMonitorDefaultIntervalSeconds,
 		SettingKeyAvailableChannelsEnabled,
 		SettingKeyModelSquareEnabled,
@@ -966,6 +967,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 	}
 
 	return &PublicSettings{
+		ChannelMonitorShowQuota:          settings[SettingKeyChannelMonitorShowQuota] == "true",
 		RegistrationEnabled:              settings[SettingKeyRegistrationEnabled] == "true",
 		EmailVerifyEnabled:               emailVerifyEnabled,
 		ForceEmailOnThirdPartySignup:     settings[SettingKeyForceEmailOnThirdPartySignup] == "true",
@@ -1057,6 +1059,27 @@ func parseChannelMonitorInterval(raw string) int {
 		return channelMonitorIntervalFallback
 	}
 	return clampChannelMonitorInterval(v)
+}
+
+const (
+	channelMonitorHealthMinimumSampleDefault = 10
+	channelMonitorHealthMinimumSampleMin     = 1
+	channelMonitorHealthMinimumSampleMax     = 1000
+)
+
+func ValidateChannelMonitorHealthMinimumSample(value int) error {
+	if value < channelMonitorHealthMinimumSampleMin || value > channelMonitorHealthMinimumSampleMax {
+		return infraerrors.BadRequest("INVALID_CHANNEL_MONITOR_HEALTH_MINIMUM_SAMPLE", "channel_monitor_health_minimum_sample must be an integer between 1 and 1000")
+	}
+	return nil
+}
+
+func parseChannelMonitorHealthMinimumSample(raw string) int {
+	value, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || ValidateChannelMonitorHealthMinimumSample(value) != nil {
+		return channelMonitorHealthMinimumSampleDefault
+	}
+	return value
 }
 
 // clampChannelMonitorInterval clamps v to the allowed range. 0 means "not provided".
@@ -1222,6 +1245,30 @@ func (s *SettingService) GetChannelMonitorPublicRuntime(ctx context.Context) Cha
 	return ChannelMonitorPublicRuntime{
 		Enabled: vals[SettingKeyChannelMonitorPublicEnabled] == "true",
 	}
+}
+
+// GetChannelMonitorShowQuota reads the channel monitor quota visibility switch from the
+// settings store on every call, so admin updates apply without a restart. Fail-closed:
+// quota summaries stay hidden when the setting cannot be read.
+func (s *SettingService) GetChannelMonitorShowQuota(ctx context.Context) bool {
+	vals, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyChannelMonitorShowQuota})
+	if err != nil {
+		return false
+	}
+	return vals[SettingKeyChannelMonitorShowQuota] == "true"
+}
+
+// GetChannelMonitorHealthMinimumSample returns the threshold used by health windows.
+// Missing, malformed, out-of-range, and unreadable settings fail back to 10.
+func (s *SettingService) GetChannelMonitorHealthMinimumSample(ctx context.Context) int {
+	if s == nil || s.settingRepo == nil {
+		return channelMonitorHealthMinimumSampleDefault
+	}
+	vals, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyChannelMonitorHealthMinimumSample})
+	if err != nil {
+		return channelMonitorHealthMinimumSampleDefault
+	}
+	return parseChannelMonitorHealthMinimumSample(vals[SettingKeyChannelMonitorHealthMinimumSample])
 }
 
 // AvailableChannelsRuntime is the lightweight view of the available-channels feature
@@ -1578,6 +1625,7 @@ type PublicSettingsInjectionPayload struct {
 	// that hid the "可用渠道" menu on page refresh.
 	ChannelMonitorEnabled                bool `json:"channel_monitor_enabled"`
 	ChannelMonitorPublicEnabled          bool `json:"channel_monitor_public_enabled"`
+	ChannelMonitorShowQuota              bool `json:"channel_monitor_show_quota"`
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
 	AvailableChannelsEnabled             bool `json:"available_channels_enabled"`
 	ModelSquareEnabled                   bool `json:"model_square_enabled"`
@@ -1652,6 +1700,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 
 		ChannelMonitorEnabled:                settings.ChannelMonitorEnabled,
 		ChannelMonitorPublicEnabled:          settings.ChannelMonitorPublicEnabled,
+		ChannelMonitorShowQuota:              settings.ChannelMonitorShowQuota,
 		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
 		AvailableChannelsEnabled:             settings.AvailableChannelsEnabled,
 		ModelSquareEnabled:                   settings.ModelSquareEnabled,
@@ -2389,6 +2438,14 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// Channel monitor feature switch
 	updates[SettingKeyChannelMonitorEnabled] = strconv.FormatBool(settings.ChannelMonitorEnabled)
 	updates[SettingKeyChannelMonitorPublicEnabled] = strconv.FormatBool(settings.ChannelMonitorPublicEnabled)
+	updates[SettingKeyChannelMonitorShowQuota] = strconv.FormatBool(settings.ChannelMonitorShowQuota)
+	// Zero means omitted for older in-process callers; explicit HTTP zero is rejected before merging.
+	if v := settings.ChannelMonitorHealthMinimumSample; v != 0 {
+		if err := ValidateChannelMonitorHealthMinimumSample(v); err != nil {
+			return nil, err
+		}
+		updates[SettingKeyChannelMonitorHealthMinimumSample] = strconv.Itoa(v)
+	}
 	if v := clampChannelMonitorInterval(settings.ChannelMonitorDefaultIntervalSeconds); v > 0 {
 		updates[SettingKeyChannelMonitorDefaultIntervalSeconds] = strconv.Itoa(v)
 	}
@@ -2497,7 +2554,11 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingPaymentVisibleMethodWxpayEnabled] = strconv.FormatBool(settings.PaymentVisibleMethodWxpayEnabled)
 	updates[openAIAdvancedSchedulerSettingKey] = strconv.FormatBool(settings.OpenAIAdvancedSchedulerEnabled)
 	effectiveWeights := settings.OpenAISchedulerSettings.weights((&OpenAIGatewayService{cfg: s.cfg}).openAIWSSchedulerWeights())
-	if strings.Join([]string{settings.Priority, settings.Load, settings.Queue, settings.ErrorRate, settings.TTFT, settings.Reset}, "") != "" && effectiveWeights.Priority+effectiveWeights.Load+effectiveWeights.Queue+effectiveWeights.ErrorRate+effectiveWeights.TTFT+effectiveWeights.Reset+effectiveWeights.QuotaHeadroom <= 0 {
+	baseWeight := effectiveWeights.Priority + effectiveWeights.Load + effectiveWeights.Queue + effectiveWeights.ErrorRate + effectiveWeights.TTFT + effectiveWeights.Reset + effectiveWeights.QuotaHeadroom
+	if math.IsInf(baseWeight+effectiveWeights.UpstreamCost, 0) {
+		return nil, infraerrors.BadRequest("INVALID_SCHEDULER_OVERRIDE", "effective scheduler weight sum must be finite")
+	}
+	if strings.Join([]string{settings.Priority, settings.Load, settings.Queue, settings.ErrorRate, settings.TTFT, settings.Reset}, "") != "" && baseWeight <= 0 {
 		return nil, infraerrors.BadRequest("INVALID_SCHEDULER_OVERRIDE", "effective scheduler weights must not all be zero")
 	}
 	controls, controlErr := settings.OpenAISchedulerSettings.settingValues()
@@ -3582,7 +3643,9 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		// Channel monitor defaults (enabled, 60s)
 		SettingKeyChannelMonitorEnabled:                "true",
 		SettingKeyChannelMonitorPublicEnabled:          "false",
+		SettingKeyChannelMonitorShowQuota:              "false",
 		SettingKeyChannelMonitorDefaultIntervalSeconds: "60",
+		SettingKeyChannelMonitorHealthMinimumSample:    strconv.Itoa(channelMonitorHealthMinimumSampleDefault),
 
 		// Available channels feature (default disabled; opt-in)
 		SettingKeyAvailableChannelsEnabled:        "false",
@@ -3679,31 +3742,31 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 			}
 			return 3
 		}(),
-		PromoCodeEnabled:                      settings[SettingKeyPromoCodeEnabled] != "false", // 默认启用
-		PasswordResetEnabled:                  emailVerifyEnabled && settings[SettingKeyPasswordResetEnabled] == "true",
-		FrontendURL:                           settings[SettingKeyFrontendURL],
-		InvitationCodeEnabled:                 settings[SettingKeyInvitationCodeEnabled] == "true",
-		TotpEnabled:                           settings[SettingKeyTotpEnabled] == "true",
-		PasskeyEnabled:                        s.passkeySettingEnabled(settings),
-		SessionBindingEnabled:                 settings[SettingKeySessionBindingEnabled] == "true",
-		StepUpEnabled:                         settings[SettingKeyStepUpEnabled] == "true",
-		AdminAPIKeyLegacyEnabled:              settings[SettingKeyAdminAPIKeyLegacyEnabled] != "false", // V08 默认启用（V09 改 false）
-		AuditLogRetentionDays:                 parseAuditLogRetentionDays(settings[SettingKeyAuditLogRetentionDays]),
-		LoginAgreementEnabled:                 settings[SettingKeyLoginAgreementEnabled] == "true",
-		LoginAgreementMode:                    normalizeLoginAgreementMode(settings[SettingKeyLoginAgreementMode]),
-		LoginAgreementUpdatedAt:               loginAgreementUpdatedAt,
-		LoginAgreementDocuments:               loginAgreementDocuments,
-		SMTPHost:                              settings[SettingKeySMTPHost],
-		SMTPUsername:                          settings[SettingKeySMTPUsername],
-		SMTPFrom:                              settings[SettingKeySMTPFrom],
-		SMTPFromName:                          settings[SettingKeySMTPFromName],
-		SMTPUseTLS:                            settings[SettingKeySMTPUseTLS] == "true",
-		SMTPPasswordConfigured:                settings[SettingKeySMTPPassword] != "",
-		AnnouncementTranslationEnabled:        parseAnnouncementTranslationEnabled(settings, s.cfg),
-		AnnouncementTranslationBaseURL:        parseAnnouncementTranslationString(settings, SettingKeyAnnouncementTranslationBaseURL, s.cfg, func(cfg config.Config) string { return cfg.AnnouncementTranslation.BaseURL }),
-		AnnouncementTranslationAPIKey:         parseAnnouncementTranslationString(settings, SettingKeyAnnouncementTranslationAPIKey, s.cfg, func(cfg config.Config) string { return cfg.AnnouncementTranslation.APIKey }),
-		AnnouncementTranslationModel:          parseAnnouncementTranslationString(settings, SettingKeyAnnouncementTranslationModel, s.cfg, func(cfg config.Config) string { return cfg.AnnouncementTranslation.Model }),
-		AnnouncementTranslationTimeoutSeconds: parseAnnouncementTranslationTimeout(settings, s.cfg),
+		PromoCodeEnabled:                       settings[SettingKeyPromoCodeEnabled] != "false", // 默认启用
+		PasswordResetEnabled:                   emailVerifyEnabled && settings[SettingKeyPasswordResetEnabled] == "true",
+		FrontendURL:                            settings[SettingKeyFrontendURL],
+		InvitationCodeEnabled:                  settings[SettingKeyInvitationCodeEnabled] == "true",
+		TotpEnabled:                            settings[SettingKeyTotpEnabled] == "true",
+		PasskeyEnabled:                         s.passkeySettingEnabled(settings),
+		SessionBindingEnabled:                  settings[SettingKeySessionBindingEnabled] == "true",
+		StepUpEnabled:                          settings[SettingKeyStepUpEnabled] == "true",
+		AdminAPIKeyLegacyEnabled:               settings[SettingKeyAdminAPIKeyLegacyEnabled] != "false", // V08 默认启用（V09 改 false）
+		AuditLogRetentionDays:                  parseAuditLogRetentionDays(settings[SettingKeyAuditLogRetentionDays]),
+		LoginAgreementEnabled:                  settings[SettingKeyLoginAgreementEnabled] == "true",
+		LoginAgreementMode:                     normalizeLoginAgreementMode(settings[SettingKeyLoginAgreementMode]),
+		LoginAgreementUpdatedAt:                loginAgreementUpdatedAt,
+		LoginAgreementDocuments:                loginAgreementDocuments,
+		SMTPHost:                               settings[SettingKeySMTPHost],
+		SMTPUsername:                           settings[SettingKeySMTPUsername],
+		SMTPFrom:                               settings[SettingKeySMTPFrom],
+		SMTPFromName:                           settings[SettingKeySMTPFromName],
+		SMTPUseTLS:                             settings[SettingKeySMTPUseTLS] == "true",
+		SMTPPasswordConfigured:                 settings[SettingKeySMTPPassword] != "",
+		AnnouncementTranslationEnabled:         parseAnnouncementTranslationEnabled(settings, s.cfg),
+		AnnouncementTranslationBaseURL:         parseAnnouncementTranslationString(settings, SettingKeyAnnouncementTranslationBaseURL, s.cfg, func(cfg config.Config) string { return cfg.AnnouncementTranslation.BaseURL }),
+		AnnouncementTranslationAPIKey:          parseAnnouncementTranslationString(settings, SettingKeyAnnouncementTranslationAPIKey, s.cfg, func(cfg config.Config) string { return cfg.AnnouncementTranslation.APIKey }),
+		AnnouncementTranslationModel:           parseAnnouncementTranslationString(settings, SettingKeyAnnouncementTranslationModel, s.cfg, func(cfg config.Config) string { return cfg.AnnouncementTranslation.Model }),
+		AnnouncementTranslationTimeoutSeconds:  parseAnnouncementTranslationTimeout(settings, s.cfg),
 		TurnstileEnabled:                       settings[SettingKeyTurnstileEnabled] == "true",
 		TurnstileSiteKey:                       settings[SettingKeyTurnstileSiteKey],
 		TurnstileSecretKeyConfigured:           settings[SettingKeyTurnstileSecretKey] != "",
@@ -3720,20 +3783,20 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 		AliyunCaptchaPrefix:                    settings[SettingKeyAliyunCaptchaPrefix],
 		AliyunCaptchaRegion:                    normalizeAliyunCaptchaRegion(settings[SettingKeyAliyunCaptchaRegion]),
 		APIKeyACLTrustForwardedIP:              apiKeyACLTrustForwardedIP,
-		ForwardedClientIPHeaders:              forwardedClientIPHeaders,
-		SiteName:                              s.getStringOrDefault(settings, SettingKeySiteName, "Sub2API"),
-		SiteLogo:                              settings[SettingKeySiteLogo],
-		SiteSubtitle:                          s.getStringOrDefault(settings, SettingKeySiteSubtitle, "Subscription to API Conversion Platform"),
-		APIBaseURL:                            settings[SettingKeyAPIBaseURL],
-		ContactInfo:                           settings[SettingKeyContactInfo],
-		DocURL:                                settings[SettingKeyDocURL],
-		HomeContent:                           settings[SettingKeyHomeContent],
-		HideCcsImportButton:                   settings[SettingKeyHideCcsImportButton] == "true",
-		PurchaseSubscriptionEnabled:           settings[SettingKeyPurchaseSubscriptionEnabled] == "true",
-		PurchaseSubscriptionURL:               strings.TrimSpace(settings[SettingKeyPurchaseSubscriptionURL]),
-		CustomMenuItems:                       settings[SettingKeyCustomMenuItems],
-		CustomEndpoints:                       settings[SettingKeyCustomEndpoints],
-		BackendModeEnabled:                    settings[SettingKeyBackendModeEnabled] == "true",
+		ForwardedClientIPHeaders:               forwardedClientIPHeaders,
+		SiteName:                               s.getStringOrDefault(settings, SettingKeySiteName, "Sub2API"),
+		SiteLogo:                               settings[SettingKeySiteLogo],
+		SiteSubtitle:                           s.getStringOrDefault(settings, SettingKeySiteSubtitle, "Subscription to API Conversion Platform"),
+		APIBaseURL:                             settings[SettingKeyAPIBaseURL],
+		ContactInfo:                            settings[SettingKeyContactInfo],
+		DocURL:                                 settings[SettingKeyDocURL],
+		HomeContent:                            settings[SettingKeyHomeContent],
+		HideCcsImportButton:                    settings[SettingKeyHideCcsImportButton] == "true",
+		PurchaseSubscriptionEnabled:            settings[SettingKeyPurchaseSubscriptionEnabled] == "true",
+		PurchaseSubscriptionURL:                strings.TrimSpace(settings[SettingKeyPurchaseSubscriptionURL]),
+		CustomMenuItems:                        settings[SettingKeyCustomMenuItems],
+		CustomEndpoints:                        settings[SettingKeyCustomEndpoints],
+		BackendModeEnabled:                     settings[SettingKeyBackendModeEnabled] == "true",
 	}
 	result.TableDefaultPageSize, result.TablePageSizeOptions = parseTablePreferences(
 		settings[SettingKeyTableDefaultPageSize],
@@ -4164,6 +4227,8 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	// Channel monitor feature (default: enabled, 60s)
 	result.ChannelMonitorEnabled = !isFalseSettingValue(settings[SettingKeyChannelMonitorEnabled])
 	result.ChannelMonitorPublicEnabled = settings[SettingKeyChannelMonitorPublicEnabled] == "true"
+	result.ChannelMonitorShowQuota = settings[SettingKeyChannelMonitorShowQuota] == "true"
+	result.ChannelMonitorHealthMinimumSample = parseChannelMonitorHealthMinimumSample(settings[SettingKeyChannelMonitorHealthMinimumSample])
 	result.ChannelMonitorDefaultIntervalSeconds = parseChannelMonitorInterval(
 		settings[SettingKeyChannelMonitorDefaultIntervalSeconds],
 	)
@@ -4256,6 +4321,8 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	result.PaymentVisibleMethodWxpayEnabled = settings[SettingPaymentVisibleMethodWxpayEnabled] == "true"
 	result.OpenAIAdvancedSchedulerEnabled = settings[openAIAdvancedSchedulerSettingKey] == "true"
 	result.OpenAISchedulerSettings = parseOpenAISchedulerSettings(settings)
+	effectiveUpstreamCost := result.OpenAISchedulerSettings.weights((&OpenAIGatewayService{cfg: s.cfg}).openAIWSSchedulerWeights()).UpstreamCost
+	result.OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost = strconv.FormatFloat(effectiveUpstreamCost, 'f', -1, 64)
 	result.AccountSchedulingThresholds, _ = parseAccountSchedulingThresholdsSetting(settings[SettingKeyAccountSchedulingThresholds])
 
 	// 余额、订阅到期与账号限额通知
@@ -6595,11 +6662,11 @@ func validateCacheManagementConfig(cfg CacheManagementConfig) error {
 
 // cachedCyberSessionBlockRuntime 缓存 cyber 会话屏蔽开关和允许名单。
 type cachedCyberSessionBlockRuntime struct {
-	enabled            bool
-	ttl                time.Duration
-	allowlistedUsers   map[int64]struct{}
-	lastRefreshTime    time.Time
-	refreshCooldown    time.Duration
+	enabled          bool
+	ttl              time.Duration
+	allowlistedUsers map[int64]struct{}
+	lastRefreshTime  time.Time
+	refreshCooldown  time.Duration
 }
 
 // GetCyberSessionBlockRuntime 返回 (开关, TTL) 和允许名单的缓存。

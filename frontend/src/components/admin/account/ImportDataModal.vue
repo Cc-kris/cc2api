@@ -16,17 +16,29 @@
         {{ t('admin.accounts.dataImportWarning') }}
       </div>
 
-      <LocalFilePicker
-        class="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-3 dark:border-dark-600 dark:bg-dark-800"
-        accept="application/json,.json"
-        :label="t('admin.accounts.dataImportFile')"
-        :file-name="file?.name"
-        :error="fileError"
-        :disabled="importing"
-        hint="JSON (.json)"
-        @select="setFile"
-        @cancel="setFile(null)"
-      />
+      <div
+        class="rounded-lg border border-dashed p-3"
+        :class="dragDepth > 0
+          ? 'border-primary-400 bg-primary-50 dark:border-primary-500 dark:bg-primary-900/20'
+          : 'border-gray-300 bg-gray-50 dark:border-dark-600 dark:bg-dark-800'"
+        data-testid="account-import-dropzone"
+        @dragenter.prevent="handleDragEnter"
+        @dragover.prevent
+        @dragleave.prevent="handleDragLeave"
+        @drop.prevent="handleDrop"
+      >
+        <LocalFilePicker
+          accept="application/json,.json"
+          multiple
+          :label="t('admin.accounts.dataImportFile')"
+          :file-name="files.map(file => file.name).join(', ')"
+          :error="fileError"
+          :disabled="importing"
+          :hint="t('admin.accounts.import.dropHint')"
+          @select-files="setFiles"
+          @cancel="setFiles([])"
+        />
+      </div>
 
       <div
         v-if="result"
@@ -79,7 +91,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import LocalFilePicker from '@/components/common/LocalFilePicker.vue'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
-import type { AdminDataImportResult } from '@/types'
+import type { AdminDataImportResult, AdminDataPayload } from '@/types'
 
 interface Props {
   show: boolean
@@ -96,20 +108,66 @@ const emit = defineEmits<Emits>()
 const { t } = useI18n()
 const appStore = useAppStore()
 
+const MAX_IMPORT_BYTES = 20 * 1024 * 1024
+
 const importing = ref(false)
-const file = ref<File | null>(null)
+const files = ref<File[]>([])
+const dragDepth = ref(0)
 const result = ref<AdminDataImportResult | null>(null)
 
 const fileError = ref('')
 const errorItems = computed(() => result.value?.errors || [])
 
-watch(() => props.show, () => setFile(null))
+watch(() => props.show, () => {
+  setFiles([])
+  dragDepth.value = 0
+})
 
-function setFile(next: File | null) {
+function setFiles(next: File[]) {
   if (importing.value) return
-  file.value = next
+  files.value = next.filter(file => /\.json$/i.test(file.name) || file.type === 'application/json')
   result.value = null
-  fileError.value = ''
+  fileError.value = next.length && !files.value.length ? t('admin.accounts.dataImportSelectFile') : ''
+}
+
+function handleDragEnter() {
+  if (!importing.value) dragDepth.value += 1
+}
+
+function handleDragLeave() {
+  dragDepth.value = Math.max(0, dragDepth.value - 1)
+}
+
+function handleDrop(event: DragEvent) {
+  dragDepth.value = 0
+  setFiles(Array.from(event.dataTransfer?.files || []))
+}
+
+function mergeDataPayloads(payloads: AdminDataPayload[]): AdminDataPayload {
+  if (payloads.length === 1) return payloads[0]!
+  return {
+    type: payloads.find(item => typeof item.type === 'string')?.type,
+    version: payloads.find(item => typeof item.version === 'number')?.version,
+    exported_at: new Date().toISOString(),
+    accounts: payloads.flatMap(item => item.accounts || []),
+    proxies: payloads.flatMap(item => item.proxies || []),
+    skipped_shadows: payloads.reduce((sum, item) => {
+      const count = Number(item.skipped_shadows || 0)
+      return Number.isFinite(count) ? sum + count : sum
+    }, 0)
+  }
+}
+
+// Reject malformed envelopes before merging, so an invalid file cannot silently
+// disappear from a multi-file import. Individual account/proxy validation stays server-side.
+function parseDataPayload(text: string): AdminDataPayload {
+  const payload = JSON.parse(text)
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+    || !Array.isArray(payload.accounts)
+    || !Array.isArray(payload.proxies)) {
+    throw new SyntaxError('Invalid import envelope')
+  }
+  return payload
 }
 
 const handleClose = () => {
@@ -137,16 +195,32 @@ const readFileAsText = async (sourceFile: File): Promise<string> => {
 
 const handleImport = async () => {
   if (importing.value) return
-  if (!file.value) {
+  if (!files.value.length) {
     fileError.value = t('admin.accounts.dataImportSelectFile')
+    return
+  }
+
+  const selected = files.value
+  if (selected.reduce((total, file) => total + file.size, 0) > MAX_IMPORT_BYTES) {
+    fileError.value = t('admin.accounts.dataImportFileTooLarge', { max: '20 MiB' })
     return
   }
 
   importing.value = true
   fileError.value = ''
   try {
-    const text = await readFileAsText(file.value)
-    const dataPayload = JSON.parse(text)
+    const payloads: AdminDataPayload[] = []
+    for (const sourceFile of selected) {
+      const payload = parseDataPayload(await readFileAsText(sourceFile))
+      const { type, version } = payload
+      if ((type != null && type !== '' && type !== 'sub2api-data' && type !== 'sub2api-bundle')
+        || (version != null && version !== 0 && version !== 1)) {
+        fileError.value = t('admin.accounts.dataImportInvalidFile', { name: sourceFile.name })
+        return
+      }
+      payloads.push(payload)
+    }
+    const dataPayload = mergeDataPayloads(payloads)
 
     const res = await adminAPI.accounts.importData({
       data: dataPayload,

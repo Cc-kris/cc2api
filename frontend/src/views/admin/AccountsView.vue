@@ -180,6 +180,8 @@
       <template #table>
         <AccountBulkActionsBar
           :selected-ids="selIds"
+          :selecting-filtered="selectingFiltered"
+          @select-filtered="selectFilteredAccounts"
           @delete="handleBulkDelete"
           @reset-status="handleBulkResetStatus"
           @refresh-token="handleBulkRefreshToken"
@@ -189,12 +191,69 @@
           @select-page="selectPage"
           @toggle-schedulable="handleBulkToggleSchedulable"
         />
-        <div ref="accountTableRef" class="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          v-if="batchRefreshFeedback"
+          data-testid="batch-refresh-feedback"
+          :class="[
+            'mb-3 rounded-lg border p-3 text-sm',
+            batchRefreshFeedback.failed > 0 || batchRefreshFeedback.errors.length > 0
+              ? 'border-red-200 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-900/20 dark:text-red-200'
+              : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200'
+          ]"
+        >
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 flex-1 space-y-2">
+              <div class="font-medium">
+                {{ t('admin.accounts.bulkActions.refreshResultTitle') }}
+                <span class="ml-2 text-xs font-normal opacity-90">
+                  {{
+                    t('admin.accounts.bulkActions.refreshResultSummary', {
+                      total: batchRefreshFeedback.total,
+                      success: batchRefreshFeedback.success,
+                      failed: batchRefreshFeedback.failed,
+                      warnings: batchRefreshFeedback.warnings.length
+                    })
+                  }}
+                </span>
+              </div>
+              <div v-if="batchRefreshFeedback.errors.length > 0" class="space-y-1">
+                <p class="text-xs font-semibold">{{ t('admin.accounts.bulkActions.refreshErrorsHeading') }}</p>
+                <ul class="list-disc space-y-0.5 pl-5 text-xs" data-testid="batch-refresh-errors">
+                  <li v-for="item in batchRefreshFeedback.errors" :key="`err-${item.account_id}`">
+                    <span class="font-medium">{{ item.label }}</span>: {{ item.message }}
+                  </li>
+                </ul>
+              </div>
+              <div v-if="batchRefreshFeedback.warnings.length > 0" class="space-y-1">
+                <p class="text-xs font-semibold">{{ t('admin.accounts.bulkActions.refreshWarningsHeading') }}</p>
+                <ul class="list-disc space-y-0.5 pl-5 text-xs" data-testid="batch-refresh-warnings">
+                  <li v-for="item in batchRefreshFeedback.warnings" :key="`warn-${item.account_id}`">
+                    <span class="font-medium">{{ item.label }}</span>: {{ item.message }}
+                  </li>
+                </ul>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="dismiss-batch-refresh-feedback"
+              class="shrink-0 rounded px-2 py-1 text-xs font-medium underline hover:opacity-80"
+              @click="batchRefreshFeedback = null"
+            >
+              {{ t('admin.accounts.bulkActions.dismissRefreshResult') }}
+            </button>
+          </div>
+        </div>
+        <div
+          ref="accountTableRef"
+          class="flex min-h-0 flex-1 flex-col overflow-hidden"
+          :aria-busy="loading"
+          :inert="loading && accounts.length > 0"
+        >
         <DataTable
           ref="dataTableRef"
           :columns="cols"
           :data="accounts"
-          :loading="loading"
+          :loading="loading && accounts.length === 0"
           row-key="id"
           :server-side-sort="true"
           @sort="handleSort"
@@ -218,7 +277,10 @@
           </template>
           <template #cell-name="{ row, value }">
             <div class="flex flex-col">
-              <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+              <div class="flex items-center gap-1">
+                <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+                <AccountUpstreamLink :account="row" />
+              </div>
               <span
                 v-if="row.extra?.email_address || row.extra?.email || row.credentials?.email"
                 class="text-xs text-gray-500 dark:text-gray-400 truncate max-w-[200px]"
@@ -258,7 +320,9 @@
           </template>
           <template #cell-capacity="{ row }">
             <AccountCapacityCell :account="row" />
-            <p v-if="row.platform === 'openai' && row.scheduler_scores?.length" class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.status.schedulerScore') }}: {{ accountSchedulerScore(row) }}</p>
+          </template>
+          <template #cell-scheduler_score="{ row }">
+            <span class="text-sm text-gray-500 dark:text-gray-400">{{ row.platform === 'openai' ? accountSchedulerScore(row) : '-' }}</span>
           </template>
           <template #cell-status="{ row }">
             <div class="flex items-center gap-1.5">
@@ -291,15 +355,21 @@
             />
           </template>
           <template #cell-groups="{ row }">
-            <AccountGroupsCell :groups="row.groups" :max-display="4" />
+            <AccountGroupsCell :groups="accountGroups(row)" :max-display="4" />
           </template>
           <template #cell-usage="{ row }">
+            <CNProviderQuotaCell
+              v-if="isCNProviderQuotaPlatform(row.platform) && !isOfficialOllamaCloudAccount(row)"
+              :account-id="row.id"
+              :snapshot="row.cn_provider_quota_snapshot"
+            />
             <AccountUsageCell
+              v-else
               :account="row"
               :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
               :today-stats-loading="todayStatsLoading"
               :manual-refresh-token="usageManualRefreshToken"
-              :desktop-batch="isDesktopUsage ? desktopUsageBatch : undefined"
+              :desktop-batch="isDesktopUsage || isOfficialOllamaCloudAccount(row) ? desktopUsageBatch : undefined"
               @account-updated="handleAccountUpdated"
             />
           </template>
@@ -317,10 +387,18 @@
               {{ (row.rate_multiplier ?? 1).toFixed(2) }}x
             </span>
           </template>
-          <template #cell-priority="{ value }">
-            <span class="text-sm text-gray-700 dark:text-gray-300">{{ value }}</span>
+          <template #cell-priority="{ row }">
+            <AccountPriorityCell
+              :key="row.id"
+              :account="row"
+              @updated="handlePriorityUpdated"
+              @error="handlePriorityError"
+            />
           </template>
           <template #cell-last_used_at="{ value }">
+            <span class="text-sm text-gray-500 dark:text-dark-400">{{ formatRelativeTime(value) }}</span>
+          </template>
+          <template #cell-created_at="{ value }">
             <span class="text-sm text-gray-500 dark:text-dark-400">{{ formatRelativeTime(value) }}</span>
           </template>
           <template #cell-expires_at="{ row, value }">
@@ -363,13 +441,13 @@
       </template>
       <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
     </TablePageLayout>
-    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="reload" />
-    <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
+    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" :groups-ready="groupsReady" @close="showCreate = false" @created="reload" />
+    <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" :groups-ready="groupsReady" @close="closeEditModal" @updated="handleAccountUpdated" />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
     <ScheduledTestsPanel :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
-    <AccountActionMenu :show="menu.show" :account="menu.acc" :position="menu.pos" @close="menu.show = false" @test="handleTest" @stats="handleViewStats" @schedule="handleSchedule" @reauth="handleReAuth" @refresh-token="handleRefresh" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" />
+    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" @close="menu.show = false" @test="handleTest" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicate" @reauth="handleReAuth" @refresh-token="handleRefresh" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" />
     <SyncFromCrsModal :show="showSync" @close="showSync = false" @synced="reload" />
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
     <BulkEditAccountModal
@@ -399,7 +477,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, toRaw, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, onUnmounted, toRaw, watch } from 'vue'
 import { useIntervalFn, useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -408,6 +486,7 @@ import { adminAPI } from '@/api/admin'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
+import { collectFilteredAccountIds, MAX_ACCOUNT_SELECTION } from '@/composables/accountSelection'
 import {
   useStepUp,
   isStepUpBlocked,
@@ -445,25 +524,35 @@ const schedulingThresholdDescription = (account: Account) => {
   return t('admin.accounts.status.usageThresholdDetail', { window: reason?.window || '-', used: reason?.used_percent ?? '-', threshold: reason?.threshold_percent ?? '-' })
 }
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
+import CNProviderQuotaCell from '@/components/admin/account/CNProviderQuotaCell.vue'
 import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
+import AccountPriorityCell from '@/components/account/AccountPriorityCell.vue'
+import AccountUpstreamLink from '@/components/account/AccountUpstreamLink.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
 import { ACCOUNT_USAGE_DESKTOP_QUERY, buildGrokUsageRefreshKey, buildOpenAIUsageRefreshKey, getGrokAccountPlan } from '@/utils/accountUsageRefresh'
 import { useAccountUsageBatch } from '@/composables/useAccountUsageBatch'
+import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
-import type { Account, AccountPlatform, AccountType, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel } from '@/types'
+import { extractApiErrorMessage } from '@/utils/apiError'
+import type { Account, AccountPlatform, AccountType, Proxy as AccountProxy, SimpleModeGroupResponse, WindowStats, ClaudeModel } from '@/types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
+const isCNProviderQuotaPlatform = (platform: AccountPlatform) => ['kimi', 'zhipu', 'deepseek'].includes(platform)
 const batchTesting = ref(false)
 
 const proxies = ref<AccountProxy[]>([])
-const groups = ref<AdminGroup[]>([])
+const loadedGroups = ref<SimpleModeGroupResponse[]>([])
+const groups = computed(() => authStore.isSimpleMode
+  ? loadedGroups.value.filter(group => group.platform !== 'composite')
+  : loadedGroups.value)
+const groupsReady = ref(false)
 const accountTableRef = ref<HTMLElement | null>(null)
 const dataTableRef = ref<InstanceType<typeof DataTable> | null>(null)
 type AccountBulkEditTarget =
@@ -488,6 +577,7 @@ type AccountBulkEditTarget =
       previewCount: number
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
+      selectedAccounts?: Account[]
     }
 const selPlatforms = computed<AccountPlatform[]>(() => {
   const platforms = new Set(
@@ -531,15 +621,21 @@ const showSchedulePanel = ref(false)
 const scheduleAcc = ref<Account | null>(null)
 const scheduleModelOptions = ref<SelectOption[]>([])
 const togglingSchedulable = ref<number | null>(null)
-const menu = reactive<{show:boolean, acc:Account|null, pos:{top:number, left:number}|null}>({ show: false, acc: null, pos: null })
+const menu = reactive<{show:boolean, acc:Account|null, anchorRect:DOMRect|null}>({ show: false, acc: null, anchorRect: null })
 const exportingData = ref(false)
 
 // Account tools dropdown
 const showAccountToolsDropdown = ref(false)
 const accountToolsDropdownRef = ref<HTMLElement | null>(null)
 const hiddenColumns = reactive<Set<string>>(new Set())
-const DEFAULT_HIDDEN_COLUMNS = ['today_stats', 'proxy', 'notes', 'priority', 'rate_multiplier']
+const DEFAULT_HIDDEN_COLUMNS = ['today_stats', 'proxy', 'notes', 'rate_multiplier', 'scheduler_score']
 const HIDDEN_COLUMNS_KEY = 'account-hidden-columns'
+// Column prefs are versioned. v1 saves predate the scheduler_score column, so the
+// one-time migration hides it for them without clearing any other saved choice.
+const HIDDEN_COLUMNS_VERSION_KEY = 'account-hidden-columns-version'
+const HIDDEN_COLUMNS_VERSION = 2
+// Scheduler score is opt-in: it is only requested when the column is visible.
+const schedulerScoreRequested = computed(() => !hiddenColumns.has('scheduler_score'))
 
 // Sorting settings
 const ACCOUNT_SORT_STORAGE_KEY = 'account-table-sort'
@@ -549,13 +645,15 @@ type AccountSortState = {
   sort_order: AccountSortOrder
 }
 const ACCOUNT_SORTABLE_KEYS = new Set([
+  'id',
   'name',
   'status',
   'schedulable',
   'priority',
   'rate_multiplier',
   'last_used_at',
-  'expires_at'
+  'expires_at',
+  'created_at'
 ])
 const loadInitialAccountSortState = (): AccountSortState => {
   const fallback: AccountSortState = { sort_by: 'name', sort_order: 'asc' }
@@ -658,6 +756,7 @@ const autoRefreshIntervalLabel = (sec: number) => {
 const loadSavedColumns = () => {
   try {
     const saved = localStorage.getItem(HIDDEN_COLUMNS_KEY)
+    const savedVersion = Number(localStorage.getItem(HIDDEN_COLUMNS_VERSION_KEY))
     if (saved) {
       const parsed = JSON.parse(saved) as string[]
       parsed.forEach(key => {
@@ -668,6 +767,13 @@ const loadSavedColumns = () => {
         hiddenColumns.add(key)
       })
     }
+    // v1 saves predate the scheduler_score column. Hide it once, keeping every
+    // other saved choice, then record the migration so it never runs again.
+    if (saved && savedVersion !== HIDDEN_COLUMNS_VERSION) {
+      hiddenColumns.add('scheduler_score')
+      saveColumnsToStorage()
+    }
+    localStorage.setItem(HIDDEN_COLUMNS_VERSION_KEY, String(HIDDEN_COLUMNS_VERSION))
   } catch (e) {
     console.error('Failed to load saved columns:', e)
     DEFAULT_HIDDEN_COLUMNS.forEach(key => {
@@ -746,6 +852,10 @@ const toggleColumn = (key: string) => {
     hiddenColumns.add(key)
   }
   saveColumnsToStorage()
+  if (key === 'scheduler_score') {
+    params.include_scheduler_score = schedulerScoreRequested.value
+    void load().catch(error => console.error('Failed to reload scheduler scores:', error))
+  }
   if ((key === 'today_stats' || key === 'usage') && wasHidden) {
     refreshTodayStatsBatch().catch((error) => {
       console.error('Failed to load account today stats after showing column:', error)
@@ -756,9 +866,16 @@ const toggleColumn = (key: string) => {
 const isColumnVisible = (key: string) => !hiddenColumns.has(key)
 
 function accountQueryKey(page: number, pageSize: number, filters: NonNullable<Parameters<typeof adminAPI.accounts.list>[2]>) {
-  const { platform, type, status, privacy_mode, group, search, sort_by, sort_order } = filters
-  return JSON.stringify([page, pageSize, platform, type, status, privacy_mode, group, search, sort_by, sort_order])
+  const { platform, type, status, privacy_mode, group, search, sort_by, sort_order, lite, include_scheduler_score } = filters
+  return JSON.stringify([page, pageSize, platform, type, status, privacy_mode, group, search, sort_by, sort_order, lite, include_scheduler_score])
 }
+
+// The lite DTO omits an empty group_ids slice. Normalize it before merging so
+// removing the last membership clears the previous row's group IDs.
+const normalizeAccountListRow = (row: Account): Account => ({
+  ...row,
+  group_ids: row.group_ids ?? row.groups?.map(group => group.id) ?? []
+})
 
 const loadedAccountQuery = ref<string | null>(null)
 const accountListEpoch = ref(0)
@@ -776,15 +893,19 @@ const {
   handlePageSizeChange: baseHandlePageSizeChange
 } = useTableLoader<Account, any>({
   async fetchFn(page, pageSize, filters, options) {
-    const query = accountQueryKey(page, pageSize, filters)
+    const snapshot = { ...filters }
+    const query = accountQueryKey(page, pageSize, snapshot)
     const epoch = ++accountListEpoch.value
-    const result = await adminAPI.accounts.list(page, pageSize, filters, options)
-    if (options?.signal?.aborted || epoch !== accountListEpoch.value) throw new DOMException('Aborted', 'AbortError')
+    const result = await adminAPI.accounts.list(page, pageSize, snapshot, options)
+    if (options?.signal?.aborted || epoch !== accountListEpoch.value || query !== currentAccountQuery.value) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
     loadedAccountQuery.value = query
-    return result
+    return { ...result, items: (result.items || []).map(normalizeAccountListRow) }
   },
   initialParams: {
-    include_scheduler_score: true,
+    lite: '1',
+    include_scheduler_score: schedulerScoreRequested.value,
     platform: '',
     type: '',
     status: '',
@@ -799,9 +920,13 @@ const {
 const isDesktopUsage = useMediaQuery(ACCOUNT_USAGE_DESKTOP_QUERY)
 const currentAccountQuery = computed(() => accountQueryKey(pagination.page, pagination.page_size, params))
 const accountQueryReady = computed(() => !loading.value && loadedAccountQuery.value === currentAccountQuery.value)
+watch([currentAccountQuery, accountListEpoch], () => {
+  todayStatsReqSeq.value++
+  todayStatsLoading.value = false
+}, { flush: 'sync' })
 const desktopUsageBatch = useAccountUsageBatch({
-  accounts: () => accounts.value,
-  scope: () => isDesktopUsage.value && isColumnVisible('usage') && accountQueryReady.value
+  accounts: () => isDesktopUsage.value ? accounts.value : accounts.value.filter(isOfficialOllamaCloudAccount),
+  scope: () => isColumnVisible('usage') && accountQueryReady.value
     ? `${accountListEpoch.value}:${currentAccountQuery.value}` : null,
   forceToken: () => usageForceLoad.value?.epoch === accountListEpoch.value &&
     usageForceLoad.value.query === currentAccountQuery.value ? accountListEpoch.value : 0,
@@ -816,15 +941,39 @@ const {
   select,
   deselect,
   toggle: toggleSel,
-  clear: clearSelection,
+  clear: clearSelectionBase,
   removeMany: removeSelectedAccounts,
   toggleVisible,
   selectVisible: selectPage,
   batchUpdate
 } = useTableSelection<Account>({
   rows: accounts,
-  getId: (account) => account.id
+  getId: (account) => account.id,
+  maxSelection: MAX_ACCOUNT_SELECTION,
+  onLimitExceeded: () => appStore.showError(t('admin.accounts.bulkSelectionLimit'))
 })
+
+const selectionVersion = ref(0)
+const selectingFiltered = ref(false)
+let filteredSelectionRun = 0
+let filteredSelectionController: AbortController | null = null
+const invalidateSelection = () => {
+  selectionVersion.value++
+  filteredSelectionRun++
+  filteredSelectionController?.abort()
+  filteredSelectionController = null
+  selectingFiltered.value = false
+}
+const clearSelection = () => {
+  invalidateSelection()
+  clearSelectionBase()
+}
+watch(selIds, invalidateSelection, { flush: 'sync' })
+watch(
+  () => [params.platform, params.type, params.status, params.group, params.search, params.privacy_mode, params.sort_by, params.sort_order],
+  clearSelection,
+  { flush: 'sync' }
+)
 
 const swipeVirtualContext: SwipeSelectVirtualContext = {
   getVirtualizer: () => dataTableRef.value?.virtualizer ?? null,
@@ -843,21 +992,11 @@ const resetAutoRefreshCache = () => {
   autoRefreshETag.value = null
 }
 
-const isFirstLoad = ref(true)
-
 const load = async () => {
-  const requestParams = params as any
   hasPendingListSync.value = false
   resetAutoRefreshCache()
   pendingTodayStatsRefresh.value = false
-  if (isFirstLoad.value) {
-    requestParams.lite = '1'
-  }
   await baseLoad()
-  if (isFirstLoad.value) {
-    isFirstLoad.value = false
-    delete requestParams.lite
-  }
   await refreshTodayStatsBatch()
 }
 
@@ -942,29 +1081,21 @@ const inAutoRefreshSilentWindow = () => {
 
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
-    current.updated_at !== next.updated_at ||
-    current.current_concurrency !== next.current_concurrency ||
-    current.current_window_cost !== next.current_window_cost ||
-    current.active_sessions !== next.active_sessions ||
-    current.schedulable !== next.schedulable ||
-    current.status !== next.status ||
-    current.rate_limit_reset_at !== next.rate_limit_reset_at ||
-    current.overload_until !== next.overload_until ||
-    current.temp_unschedulable_until !== next.temp_unschedulable_until ||
+    Object.entries(next).some(([key, value]) =>
+      key !== 'extra' && JSON.stringify(current[key as keyof Account]) !== JSON.stringify(value)
+    ) ||
     buildOpenAIUsageRefreshKey(current) !== buildOpenAIUsageRefreshKey(next) ||
     buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next)
   )
 }
 
 const syncAccountRefs = (nextAccount: Account) => {
-  if (edAcc.value?.id === nextAccount.id) edAcc.value = nextAccount
-  if (reAuthAcc.value?.id === nextAccount.id) reAuthAcc.value = nextAccount
-  if (tempUnschedAcc.value?.id === nextAccount.id) tempUnschedAcc.value = nextAccount
-  if (deletingAcc.value?.id === nextAccount.id) deletingAcc.value = nextAccount
-  if (menu.acc?.id === nextAccount.id) menu.acc = nextAccount
-  if (testingAcc.value?.id === nextAccount.id) testingAcc.value = nextAccount
-  if (statsAcc.value?.id === nextAccount.id) statsAcc.value = nextAccount
-  if (scheduleAcc.value?.id === nextAccount.id) scheduleAcc.value = nextAccount
+  for (const accountRef of [edAcc, reAuthAcc, tempUnschedAcc, deletingAcc, testingAcc, statsAcc, scheduleAcc]) {
+    if (accountRef.value?.id === nextAccount.id) {
+      accountRef.value = { ...accountRef.value, ...nextAccount }
+    }
+  }
+  if (menu.acc?.id === nextAccount.id) menu.acc = { ...menu.acc, ...nextAccount }
 }
 
 const mergeAccountsIncrementally = (nextRows: Account[]) => {
@@ -977,10 +1108,11 @@ const mergeAccountsIncrementally = (nextRows: Account[]) => {
       changed = true
       return nextRow
     }
-    if (shouldReplaceAutoRefreshRow(currentRow, nextRow)) {
+    const mergedRow = { ...currentRow, ...nextRow }
+    if (shouldReplaceAutoRefreshRow(currentRow, mergedRow)) {
       changed = true
       syncAccountRefs(nextRow)
-      return nextRow
+      return mergedRow
     }
     return currentRow
   })
@@ -1006,17 +1138,7 @@ const refreshAccountsIncrementally = async () => {
     const result = await adminAPI.accounts.listWithEtag(
       pagination.page,
       pagination.page_size,
-      toRaw(params) as {
-        platform?: string
-        type?: string
-        status?: string
-        privacy_mode?: string
-        group?: string
-        search?: string
-        sort_by?: string
-        sort_order?: AccountSortOrder
-
-      },
+      { ...toRaw(params) },
       { etag: autoRefreshETag.value }
     )
 
@@ -1027,7 +1149,7 @@ const refreshAccountsIncrementally = async () => {
     if (!result.notModified && result.data) {
       pagination.total = result.data.total || 0
       pagination.pages = result.data.pages || 0
-      mergeAccountsIncrementally(result.data.items || [])
+      mergeAccountsIncrementally((result.data.items || []).map(normalizeAccountListRow))
       hasPendingListSync.value = false
     }
 
@@ -1111,7 +1233,7 @@ const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
 function getAccountPlanType(row: any): string | undefined {
   if (!row) return undefined
   if (row.platform === 'grok') return getGrokAccountPlan(row)
-  return row.credentials?.plan_type || row.parent_plan_type || undefined
+  return row.plan_type || row.extra?.plan_type || row.credentials?.plan_type || row.parent_plan_type || undefined
 }
 
 function getAntigravityTierFromRow(row: any): string | null {
@@ -1194,13 +1316,28 @@ function getAntigravityTierClass(row: any): string {
   }
 }
 
+const groupsById = computed(() => new Map(groups.value.map(group => [group.id, group])))
+const accountGroups = (account: Account) => {
+  const references = account.group_ids
+    ? account.group_ids.flatMap(id => {
+        const group = groupsById.value.get(id) ?? account.groups?.find(group => group.id === id)
+        return group ? [group] : []
+      })
+    : account.groups
+  return authStore.isSimpleMode
+    ? references?.filter(group => group.platform !== 'composite')
+    : references
+}
+
 // All available columns
 const allColumns = computed(() => {
   const c = [
     { key: 'select', label: '', sortable: false },
+    { key: 'id', label: 'ID', sortable: true },
     { key: 'name', label: t('admin.accounts.columns.name'), sortable: true },
     { key: 'platform_type', label: t('admin.accounts.columns.platformType'), sortable: false },
     { key: 'capacity', label: t('admin.accounts.columns.capacity'), sortable: false },
+    { key: 'scheduler_score', label: t('admin.accounts.status.schedulerScore'), sortable: false },
     { key: 'status', label: t('admin.accounts.columns.status'), sortable: true },
     { key: 'test_status', label: t('admin.accounts.columns.testStatus'), sortable: false },
     { key: 'schedulable', label: t('admin.accounts.columns.schedulable'), sortable: true },
@@ -1215,6 +1352,7 @@ const allColumns = computed(() => {
     { key: 'priority', label: t('admin.accounts.columns.priority'), sortable: true },
     { key: 'rate_multiplier', label: t('admin.accounts.columns.billingRateMultiplier'), sortable: true },
     { key: 'last_used_at', label: t('admin.accounts.columns.lastUsed'), sortable: true },
+    { key: 'created_at', label: t('admin.accounts.columns.createdAt'), sortable: true },
     { key: 'expires_at', label: t('admin.accounts.columns.expiresAt'), sortable: true },
     { key: 'notes', label: t('admin.accounts.columns.notes'), sortable: false },
     { key: 'actions', label: t('admin.accounts.columns.actions'), sortable: false }
@@ -1234,61 +1372,75 @@ const cols = computed(() =>
   )
 )
 
-const handleEdit = (a: Account) => { edAcc.value = a; showEdit.value = true }
+let detailController: AbortController | null = null
+const cancelAccountDetail = () => {
+  detailController?.abort()
+  detailController = null
+}
+watch([currentAccountQuery, accountListEpoch], cancelAccountDetail, { flush: 'sync' })
+
+const withFullAccount = async (account: Account, open: (full: Account) => void) => {
+  cancelAccountDetail()
+  if (account.credentials !== undefined) {
+    open(account)
+    return
+  }
+  const controller = new AbortController()
+  detailController = controller
+  try {
+    const full = await adminAPI.accounts.getById(account.id, controller.signal)
+    if (controller.signal.aborted || detailController !== controller) return
+    const current = accounts.value.find(row => row.id === account.id) ?? account
+    open(mergeRuntimeFields(current, full))
+  } catch (error) {
+    if (!controller.signal.aborted && detailController === controller) {
+      appStore.showError(error instanceof Error ? error.message : t('common.error'))
+    }
+  } finally {
+    if (detailController === controller) detailController = null
+  }
+}
+const closeEditModal = () => { cancelAccountDetail(); showEdit.value = false; edAcc.value = null }
+const handleEdit = (account: Account) => withFullAccount(account, full => {
+  edAcc.value = full
+  showEdit.value = true
+})
 const openMenu = (a: Account, e: MouseEvent) => {
   menu.acc = a
-
-  const target = e.currentTarget as HTMLElement
-  if (target) {
-    const rect = target.getBoundingClientRect()
-    const menuWidth = 200
-    const menuHeight = 240
-    const padding = 8
-    const viewportWidth = window.innerWidth
-    const viewportHeight = window.innerHeight
-
-    let left: number
-    let top: number
-
-    if (viewportWidth < 768) {
-      // 居中显示,水平位置
-      left = Math.max(padding, Math.min(
-        rect.left + rect.width / 2 - menuWidth / 2,
-        viewportWidth - menuWidth - padding
-      ))
-
-      // 优先显示在按钮下方
-      top = rect.bottom + 4
-
-      // 如果下方空间不够,显示在上方
-      if (top + menuHeight > viewportHeight - padding) {
-        top = rect.top - menuHeight - 4
-        // 如果上方也不够,就贴在视口顶部
-        if (top < padding) {
-          top = padding
-        }
-      }
-    } else {
-      left = Math.max(padding, Math.min(
-        e.clientX - menuWidth,
-        viewportWidth - menuWidth - padding
-      ))
-      top = e.clientY
-      if (top + menuHeight > viewportHeight - padding) {
-        top = viewportHeight - menuHeight - padding
-      }
-    }
-
-    menu.pos = { top, left }
-  } else {
-    menu.pos = { top: e.clientY, left: e.clientX - 200 }
-  }
-
+  const target = e.currentTarget as HTMLElement | null
+  menu.anchorRect = target ? target.getBoundingClientRect() : null
   menu.show = true
 }
 const toggleSelectAllVisible = (event: Event) => {
   const target = event.target as HTMLInputElement
   toggleVisible(target.checked)
+}
+
+const selectFilteredAccounts = async () => {
+  if (selectingFiltered.value) return
+  const version = selectionVersion.value
+  const run = ++filteredSelectionRun
+  const controller = new AbortController()
+  filteredSelectionController = controller
+  const filters = buildBulkEditFilterSnapshot()
+  selectingFiltered.value = true
+  try {
+    const ids = await collectFilteredAccountIds(
+      filters,
+      async (page, pageSize, snapshot) => adminAPI.accounts.list(page, pageSize, { ...snapshot, lite: '1', include_scheduler_score: false }, { signal: controller.signal }),
+      () => run === filteredSelectionRun && version === selectionVersion.value && !controller.signal.aborted
+    )
+    if (!ids || run !== filteredSelectionRun || version !== selectionVersion.value) return
+    setSelectedIds(ids)
+  } catch (error) {
+    if (controller.signal.aborted) return
+    appStore.showError(error instanceof Error ? error.message : t('admin.accounts.bulkDeleteFailed'))
+  } finally {
+    if (filteredSelectionController === controller) {
+      filteredSelectionController = null
+      selectingFiltered.value = false
+    }
+  }
 }
 
 const isFutureTime = (value: string | number | null | undefined): boolean => {
@@ -1349,7 +1501,35 @@ const handleBatchTestActive = async () => {
   }
 }
 
-const handleBulkDelete = async () => { if(!confirm(t('common.confirm'))) return; try { await Promise.all(selIds.value.map(id => adminAPI.accounts.delete(id))); clearSelection(); reload() } catch (error) { console.error('Failed to bulk delete accounts:', error) } }
+const bulkDeleting = ref(false)
+const handleBulkDelete = async () => {
+  if (bulkDeleting.value || selIds.value.length === 0 || !confirm(t('admin.accounts.bulkDeleteConfirm', { count: selIds.value.length }))) return
+  bulkDeleting.value = true
+  const requestedIds = [...selIds.value]
+  const deleteVersion = selectionVersion.value
+  try {
+    const result = await adminAPI.accounts.batchDelete(requestedIds)
+    const requested = new Set(requestedIds)
+    const succeeded = new Set(result.succeeded_ids)
+    const failed = new Set(result.failed_ids)
+    const validReceipt = succeeded.size + failed.size === requested.size &&
+      [...succeeded].every(id => requested.has(id) && !failed.has(id)) &&
+      [...failed].every(id => requested.has(id))
+    if (!validReceipt) throw new Error('Incomplete batch deletion result')
+    if (selectionVersion.value === deleteVersion) setSelectedIds([...failed])
+    if (failed.size > 0) {
+      appStore.showError(t('admin.accounts.bulkDeletePartial', { success: succeeded.size, failed: failed.size }))
+    } else {
+      appStore.showSuccess(t('admin.accounts.bulkDeleteSuccess', { count: succeeded.size }))
+    }
+    await reload()
+  } catch (error) {
+    console.error('Failed to bulk delete accounts:', error)
+    appStore.showError(t('admin.accounts.bulkDeleteFailed'))
+  } finally {
+    bulkDeleting.value = false
+  }
+}
 const handleBulkResetStatus = async () => {
   if (!confirm(t('common.confirm'))) return
   try {
@@ -1366,20 +1546,100 @@ const handleBulkResetStatus = async () => {
     appStore.showError(String(error))
   }
 }
+interface BatchRefreshFeedback {
+  total: number
+  success: number
+  failed: number
+  errors: Array<{ account_id: number; label: string; message: string }>
+  warnings: Array<{ account_id: number; label: string; message: string }>
+}
+const batchRefreshFeedback = ref<BatchRefreshFeedback | null>(null)
+const getBatchRefreshAccountLabel = (accountId: number): string => {
+  const matched = accounts.value.find((item) => item.id === accountId)
+  return matched ? `${matched.name} (#${accountId})` : `#${accountId}`
+}
+const formatBatchRefreshWarning = (warning: string): string => {
+  const key = `admin.accounts.bulkActions.refreshWarnings.${warning}`
+  const translated = t(key)
+  if (translated !== key) return translated
+  return extractApiErrorMessage(warning, warning)
+}
+const bulkRefreshing = ref(false)
+const createIdempotencyKey = () => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `batch-refresh-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
 const handleBulkRefreshToken = async () => {
+  if (bulkRefreshing.value || selIds.value.length === 0) return
   if (!confirm(t('common.confirm'))) return
+  const requestedIds = [...selIds.value]
+  bulkRefreshing.value = true
   try {
-    const result = await adminAPI.accounts.batchRefresh(selIds.value)
-    if (result.failed > 0) {
-      appStore.showError(t('admin.accounts.bulkActions.partialSuccess', { success: result.success, failed: result.failed }))
+    const result = await adminAPI.accounts.batchRefresh(requestedIds, {
+      idempotencyKey: createIdempotencyKey()
+    })
+    const errors = (result.errors ?? []).map((item) => ({
+      account_id: item.account_id,
+      label: getBatchRefreshAccountLabel(item.account_id),
+      message: extractApiErrorMessage(item.error, t('admin.accounts.bulkActions.refreshTokenFailed'))
+    }))
+    const warnings = (result.warnings ?? []).map((item) => ({
+      account_id: item.account_id,
+      label: getBatchRefreshAccountLabel(item.account_id),
+      message: formatBatchRefreshWarning(item.warning)
+    }))
+    const hasFailures = result.failed > 0 || errors.length > 0
+    const hasWarnings = warnings.length > 0
+
+    if (hasFailures || hasWarnings) {
+      batchRefreshFeedback.value = {
+        total: result.total,
+        success: result.success,
+        failed: result.failed,
+        errors,
+        warnings
+      }
+      if (hasFailures) {
+        if (Array.isArray(result.failed_ids)) {
+          setSelectedIds(result.failed_ids)
+        } else if (Array.isArray(result.success_ids) && result.success_ids.length > 0) {
+          removeSelectedAccounts(result.success_ids)
+        } else if (Array.isArray(result.errors) && result.errors.length > 0) {
+          setSelectedIds(result.errors.map((item) => item.account_id))
+        }
+        appStore.showError(
+          hasWarnings
+            ? t('admin.accounts.bulkActions.refreshTokenPartialWithWarnings', {
+                success: result.success,
+                failed: result.failed,
+                warnings: warnings.length
+              })
+            : t('admin.accounts.bulkActions.partialSuccess', {
+                success: result.success,
+                failed: result.failed
+              })
+        )
+      } else {
+        appStore.showWarning(
+          t('admin.accounts.bulkActions.refreshTokenWarningsOnly', {
+            success: result.success,
+            warnings: warnings.length
+          })
+        )
+      }
     } else {
+      batchRefreshFeedback.value = null
       appStore.showSuccess(t('admin.accounts.bulkActions.refreshTokenSuccess', { count: result.success }))
       clearSelection()
     }
     reload()
   } catch (error) {
     console.error('Failed to bulk refresh token:', error)
-    appStore.showError(String(error))
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.bulkActions.refreshTokenFailed')))
+  } finally {
+    bulkRefreshing.value = false
   }
 }
 const updateSchedulableInList = (accountIds: number[], schedulable: boolean) => {
@@ -1515,21 +1775,31 @@ const openBulkEditSelected = () => {
   showBulkEdit.value = true
 }
 
+const ACCOUNT_TYPES = new Set<AccountType>(['oauth', 'setup-token', 'apikey', 'upstream', 'bedrock', 'service_account'])
+
+const isAccountType = (value: string): value is AccountType =>
+  ACCOUNT_TYPES.has(value as AccountType)
+
 const openBulkEditFiltered = async () => {
   const filters = buildBulkEditFilterSnapshot()
-  const preview = await adminAPI.accounts.list(1, 100, filters)
-	// The server applies the filters to every matching account, while this
-	// preview is deliberately bounded. When it is incomplete, platform/type
-	// specific controls must stay hidden rather than trusting a partial page.
-	const metadata = preview.total > preview.items.length
-	  ? { selectedPlatforms: [] as AccountPlatform[], selectedTypes: [] as AccountType[] }
-	  : collectSelectionMetadata(preview.items)
+  const preview = await adminAPI.accounts.list(1, 100, { ...filters, lite: '1', include_scheduler_score: false })
+  // The server applies the filters to every matching account, while this
+  // preview is deliberately bounded. When it is incomplete, only trust
+  // platform/type constraints that are explicitly fixed by the filter itself.
+  const isIncompletePreview = preview.total > preview.items.length
+  const metadata = isIncompletePreview
+    ? {
+        selectedPlatforms: filters.platform ? [filters.platform as AccountPlatform] : [],
+        selectedTypes: isAccountType(filters.type) ? [filters.type] : []
+      }
+    : collectSelectionMetadata(preview.items)
   bulkEditTarget.value = {
     mode: 'filtered',
     filters,
     previewCount: preview.total,
-		selectedPlatforms: metadata.selectedPlatforms,
-		selectedTypes: metadata.selectedTypes
+    selectedPlatforms: metadata.selectedPlatforms,
+    selectedTypes: metadata.selectedTypes,
+    selectedAccounts: isIncompletePreview ? undefined : preview.items
   }
   showBulkEdit.value = true
 }
@@ -1549,10 +1819,11 @@ const buildAccountQueryFilters = () => ({
   status: params.status || '',
   group: params.group || '',
   privacy_mode: params.privacy_mode || '',
-  include_scheduler_score: true,
+  include_scheduler_score: schedulerScoreRequested.value,
   search: params.search || '',
   sort_by: sortState.sort_by,
-  sort_order: sortState.sort_order
+  sort_order: sortState.sort_order,
+  lite: '1'
 })
 const accountMatchesCurrentFilters = (account: Account) => {
   const filters = buildAccountQueryFilters()
@@ -1598,6 +1869,7 @@ const accountMatchesCurrentFilters = (account: Account) => {
   return true
 }
 const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
+  ...oldAccount,
   ...updatedAccount,
   current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
   current_window_cost: updatedAccount.current_window_cost ?? oldAccount.current_window_cost,
@@ -1640,6 +1912,20 @@ const patchAccountInList = (updatedAccount: Account) => {
 const handleAccountUpdated = (updatedAccount: Account) => {
   patchAccountInList(updatedAccount)
   enterAutoRefreshSilentWindow()
+}
+// A cell may flush a pending save while this view is being destroyed.
+let priorityUpdatesDisposed = false
+onBeforeUnmount(() => {
+  priorityUpdatesDisposed = true
+  accountListEpoch.value++
+  cancelAccountDetail()
+  invalidateSelection()
+})
+const handlePriorityUpdated = (updatedAccount: Account) => {
+  if (!priorityUpdatesDisposed) handleAccountUpdated(updatedAccount)
+}
+const handlePriorityError = (message: string) => {
+  if (!priorityUpdatesDisposed) appStore.showError(message)
 }
 const formatExportTimestamp = () => {
   const now = new Date()
@@ -1688,24 +1974,42 @@ const handleExportData = async () => {
     showExportDataDialog.value = false
   }
 }
-const closeTestModal = () => { showTest.value = false; testingAcc.value = null }
-const closeStatsModal = () => { showStats.value = false; statsAcc.value = null }
-const closeReAuthModal = () => { showReAuth.value = false; reAuthAcc.value = null }
-const handleTest = (a: Account) => { testingAcc.value = a; showTest.value = true }
-const handleViewStats = (a: Account) => { statsAcc.value = a; showStats.value = true }
-const handleSchedule = async (a: Account) => {
-  scheduleAcc.value = a
+const closeTestModal = () => { cancelAccountDetail(); showTest.value = false; testingAcc.value = null }
+const closeStatsModal = () => { cancelAccountDetail(); showStats.value = false; statsAcc.value = null }
+const closeReAuthModal = () => { cancelAccountDetail(); showReAuth.value = false; reAuthAcc.value = null }
+const handleTest = (account: Account) => withFullAccount(account, full => {
+  testingAcc.value = full
+  showTest.value = true
+})
+const handleViewStats = (account: Account) => withFullAccount(account, full => {
+  statsAcc.value = full
+  showStats.value = true
+})
+let scheduleRequest = 0
+const handleSchedule = (account: Account) => withFullAccount(account, async full => {
+  const request = ++scheduleRequest
+  scheduleAcc.value = full
   scheduleModelOptions.value = []
   showSchedulePanel.value = true
   try {
-    const models = await adminAPI.accounts.getAvailableModels(a.id)
+    const models = await adminAPI.accounts.getAvailableModels(full.id)
+    if (request !== scheduleRequest || !showSchedulePanel.value) return
     scheduleModelOptions.value = models.map((m: ClaudeModel) => ({ value: m.id, label: m.display_name || m.id }))
   } catch {
-    scheduleModelOptions.value = []
+    if (request === scheduleRequest) scheduleModelOptions.value = []
   }
+})
+const closeSchedulePanel = () => {
+  cancelAccountDetail()
+  scheduleRequest++
+  showSchedulePanel.value = false
+  scheduleAcc.value = null
+  scheduleModelOptions.value = []
 }
-const closeSchedulePanel = () => { showSchedulePanel.value = false; scheduleAcc.value = null; scheduleModelOptions.value = [] }
-const handleReAuth = (a: Account) => { reAuthAcc.value = a; showReAuth.value = true }
+const handleReAuth = (account: Account) => withFullAccount(account, full => {
+  reAuthAcc.value = full
+  showReAuth.value = true
+})
 const handleRefresh = async (a: Account) => {
   try {
     const updated = await adminAPI.accounts.refreshCredentials(a.id)
@@ -1713,6 +2017,21 @@ const handleRefresh = async (a: Account) => {
     enterAutoRefreshSilentWindow()
   } catch (error) {
     console.error('Failed to refresh credentials:', error)
+  }
+}
+const duplicatingId = ref<number | null>(null)
+const handleDuplicate = async (a: Account) => {
+  if (duplicatingId.value != null) return
+  duplicatingId.value = a.id
+  try {
+    const copy = await adminAPI.accounts.duplicate(a.id)
+    appStore.showSuccess(t('admin.accounts.duplicateSuccess', { name: copy.name }))
+    await reload()
+  } catch (error: unknown) {
+    console.error('Failed to duplicate account:', error)
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.duplicateFailed')))
+  } finally {
+    duplicatingId.value = null
   }
 }
 const handleRecoverState = async (a: Account) => {
@@ -1791,7 +2110,8 @@ const isExpired = (value: number | null) => {
 }
 
 // 滚动时关闭操作菜单（不关闭列设置下拉菜单）
-const handleScroll = () => {
+const handleScroll = (event: Event) => {
+  if (event.target instanceof HTMLElement && event.target.closest('.action-menu-content')) return
   menu.show = false
 }
 
@@ -1806,15 +2126,18 @@ const handleClickOutside = (event: MouseEvent) => {
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
   load()
-  try {
-    const [p, g] = await Promise.all([adminAPI.proxies.getAll(), adminAPI.groups.getAll()])
-    proxies.value = p
-    groups.value = g
-  } catch (error) {
-    console.error('Failed to load proxies/groups:', error)
-  }
+  void adminAPI.proxies.getAll()
+    .then(result => { proxies.value = result })
+    .catch(error => console.error('Failed to load proxies:', error))
+  void adminAPI.groups.getAll<SimpleModeGroupResponse>()
+    .then(result => {
+      loadedGroups.value = result
+      groupsReady.value = true
+    })
+    .catch(error => console.error('Failed to load groups:', error))
+
   window.addEventListener('scroll', handleScroll, true)
   document.addEventListener('click', handleClickOutside)
 

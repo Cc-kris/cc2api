@@ -222,9 +222,9 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 		}
 	} else {
 		// Use OpenAI OAuth service to refresh token
-		tokenInfo, err := h.openaiOAuthService.RefreshAccountToken(c.Request.Context(), account)
+		tokenInfo, err := h.openaiOAuthService.RefreshAccountTokenForUpdate(c.Request.Context(), account)
 		if err != nil {
-			response.ErrorFrom(c, err)
+			respondAccountRefreshError(c, account, err)
 			return
 		}
 
@@ -244,10 +244,19 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 		Credentials: newCredentials,
 	})
 	if err != nil {
-		response.ErrorFrom(c, err)
+		respondAccountRefreshError(c, account, err)
 		return
 	}
+	if updatedAccount.NeedsOpenAIPrivacy() {
+		service.AfterAccountCommit(c.Request.Context(), func(ctx context.Context) {
+			h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
+		})
+	}
 
+	if err := validateRefreshedAccountPersistence(accountID, updatedAccount); err != nil {
+		response.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	response.Success(c, dto.AccountFromService(updatedAccount))
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,17 +44,21 @@ func TestHTTPServerRejectsOversizedHTTP1Header(t *testing.T) {
 	r := gin.New()
 	r.GET("/", func(c *gin.Context) { c.Status(http.StatusOK) })
 	srv := ProvideHTTPServer(ingressTestConfig(), r)
-	addr, stop := serveIngressTestServer(t, srv)
+	client, stop := serveIngressTestServer(t, srv)
 	defer stop()
 
-	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	// net.Pipe is unbuffered, so the server may reject and close while the
+	// client is still writing the oversized header. The write error is part of
+	// the rejection, not a failure: assert on the response the server sends.
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, _ = io.WriteString(client, "GET / HTTP/1.1\r\nHost: test\r\nX-Fill: "+strings.Repeat("a", 32*1024)+"\r\n\r\n")
+	}()
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
 	require.NoError(t, err)
-	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: test\r\nX-Fill: "+strings.Repeat("a", 32*1024)+"\r\n\r\n")
-	require.NoError(t, err)
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err)
+	<-writeDone
 	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusRequestHeaderFieldsTooLarge, resp.StatusCode)
 }
@@ -62,18 +67,17 @@ func TestHTTPServerClosesSlowIncompleteHeader(t *testing.T) {
 	r := gin.New()
 	r.GET("/", func(c *gin.Context) { c.Status(http.StatusOK) })
 	srv := ProvideHTTPServer(ingressTestConfig(), r)
-	addr, stop := serveIngressTestServer(t, srv)
+	client, stop := serveIngressTestServer(t, srv)
 	defer stop()
 
-	conn, err := net.DialTimeout("tcp", addr, time.Second)
-	require.NoError(t, err)
-	defer func() { _ = conn.Close() }()
-	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: test\r\nX-Slow:")
+	_, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: test\r\nX-Slow:")
 	require.NoError(t, err)
 	time.Sleep(1200 * time.Millisecond)
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-	_, err = bufio.NewReader(conn).ReadByte()
-	require.Error(t, err)
+	// The peer must be closed by the server, not merely outlived by our own
+	// read deadline: a timeout here would mean ReadHeaderTimeout never fired.
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = bufio.NewReader(client).ReadByte()
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestHTTPServerGlobalBodyLimit(t *testing.T) {
@@ -97,14 +101,50 @@ func TestHTTPServerGlobalBodyLimit(t *testing.T) {
 	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
 }
 
-func serveIngressTestServer(t *testing.T, srv *http.Server) (string, func()) {
+// serveIngressTestServer drives the real http.Server over an in-process
+// net.Pipe instead of a TCP listener. MaxHeaderBytes and ReadHeaderTimeout are
+// enforced by net/http above the transport, so a pipe exercises the same code
+// path while keeping these cases valid under an OS-level deny-all sandbox.
+func serveIngressTestServer(t *testing.T, srv *http.Server) (net.Conn, func()) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	clientConn, serverConn := net.Pipe()
+	ln := &singleConnListener{conn: serverConn, closed: make(chan struct{})}
 	go func() { _ = srv.Serve(ln) }()
-	return ln.Addr().String(), func() {
+	return clientConn, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
+		_ = clientConn.Close()
+		_ = serverConn.Close()
 	}
 }
+
+// singleConnListener yields one already-connected net.Conn and then blocks
+// until Close, so http.Server sees a listener without opening a socket.
+type singleConnListener struct {
+	conn      net.Conn
+	closed    chan struct{}
+	accepted  bool
+	closeOnce sync.Once
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	if !l.accepted {
+		l.accepted = true
+		return l.conn, nil
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr { return pipeAddr{} }
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }

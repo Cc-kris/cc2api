@@ -3,6 +3,7 @@ package handler
 import (
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -230,6 +231,16 @@ func GetInboundEndpoint(c *gin.Context) string {
 // and the account platform. Handlers call this after scheduling an
 // account, passing account.Platform.
 func GetUpstreamEndpoint(c *gin.Context, platform string) string {
+	// The OpenAI forwarding service keeps its own runtime endpoint in a separate
+	// context key. Prefer it for the platforms that service handles: on error
+	// paths there may be no ForwardResult, and reporting the inbound endpoint
+	// (e.g. /v1/responses) as the upstream one would be wrong for a forced
+	// Chat Completions retry.
+	if platform == service.PlatformOpenAI || platform == service.PlatformGrok || domain.IsCNProviderPlatform(platform) {
+		if endpoint := service.GetActualOpenAIUpstreamEndpoint(c); endpoint != "" {
+			return endpoint
+		}
+	}
 	if c != nil {
 		if value, ok := c.Get(ctxKeyActualUpstreamEndpoint); ok {
 			if endpoint, ok := value.(string); ok && endpoint != "" {

@@ -18,6 +18,15 @@ type Proxy struct {
 	Status    string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+
+	// ExpiresAt nil means the proxy never expires.
+	ExpiresAt *time.Time
+	// FallbackMode is one of ProxyFallbackModeNone, ProxyFallbackModeProxy, ProxyFallbackModeDirect.
+	FallbackMode string
+	// BackupProxyID is the proxy used when FallbackMode is ProxyFallbackModeProxy.
+	BackupProxyID *int64
+	// ExpiryWarnDays is how many days before expiry the admin UI warns.
+	ExpiryWarnDays int
 }
 
 func (p *Proxy) IsActive() bool {

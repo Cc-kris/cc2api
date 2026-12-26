@@ -126,7 +126,7 @@ func (s *scopedRefreshPrivacyService) EnsureAntigravityPrivacy(context.Context, 
 	s.privacy++
 	return ""
 }
-func TestScopedAdminRefreshFailureDoesNotTriggerPrivacyBeforeRollback(t *testing.T) {
+func TestScopedAdminRefreshFailureDoesNotRegisterPrivacyOnCommit(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
@@ -136,17 +136,15 @@ func TestScopedAdminRefreshFailureDoesNotTriggerPrivacyBeforeRollback(t *testing
 	require.NoError(t, err)
 	svc := &scopedRefreshPrivacyService{stubAdminService: newStubAdminService()}
 	h := &AccountHandler{adminService: svc, openaiOAuthService: service.NewOpenAIOAuthService(nil, nil)}
+	t.Cleanup(h.openaiOAuthService.Stop)
 	_, _, err = h.refreshSingleAccount(dbent.NewTxContext(context.Background(), tx), &service.Account{ID: 7, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth})
 	require.Error(t, err)
-	require.Zero(t, svc.privacy, "刷新失败导致回滚时，不应提前调用上游隐私接口")
-	mock.ExpectRollback()
-	require.NoError(t, tx.Rollback())
+	require.Zero(t, svc.privacy)
+	// Deliberately commit the outer transaction: a rollback would hide a registered hook.
+	mock.ExpectCommit()
+	require.NoError(t, tx.Commit())
 	require.Zero(t, svc.privacy)
 	require.NoError(t, mock.ExpectationsWereMet())
-	// 完整管理员没有外层事务，沿用原刷新失败后的隐私检查行为。
-	_, _, err = h.refreshSingleAccount(context.Background(), &service.Account{ID: 7, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth})
-	require.Error(t, err)
-	require.Equal(t, 1, svc.privacy)
 }
 
 func TestScopedAdminCodexUpdatesInvalidateOnlyAfterCommit(t *testing.T) {

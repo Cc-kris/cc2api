@@ -134,7 +134,7 @@
             class="rounded-lg border border-blue-300 bg-white/80 p-4 dark:border-blue-600 dark:bg-gray-800/80"
           >
             <p class="mb-3 text-sm text-blue-700 dark:text-blue-300">
-              {{ t(getOAuthKey('refreshTokenDesc')) }}
+              {{ refreshTokenDesc || t(getOAuthKey('refreshTokenDesc')) }}
             </p>
 
             <!-- Refresh Token Input -->
@@ -145,7 +145,7 @@
                 <Icon name="key" size="sm" class="text-blue-500" />
                 Refresh Token
                 <span
-                  v-if="parsedRefreshTokenCount > 1"
+                  v-if="allowMultiple && parsedRefreshTokenCount > 1"
                   class="rounded-full bg-blue-500 px-2 py-0.5 text-xs text-white"
                 >
                   {{ t('admin.accounts.oauth.keysCount', { count: parsedRefreshTokenCount }) }}
@@ -158,7 +158,7 @@
                 :placeholder="t(getOAuthKey('refreshTokenPlaceholder'))"
               ></textarea>
               <p
-                v-if="parsedRefreshTokenCount > 1"
+                v-if="allowMultiple && parsedRefreshTokenCount > 1"
                 class="mt-1 text-xs text-blue-600 dark:text-blue-400"
               >
                 {{ t('admin.accounts.oauth.batchCreateAccounts', { count: parsedRefreshTokenCount }) }}
@@ -206,7 +206,7 @@
               {{
                 loading
                   ? t(getOAuthKey('validating'))
-                  : t(getOAuthKey('validateAndCreate'))
+                  : (refreshTokenActionLabel || t(getOAuthKey('validateAndCreate')))
               }}
             </button>
           </div>
@@ -830,6 +830,8 @@ interface Props {
   showCookieOption?: boolean // Whether to show cookie auto-auth option
   showRefreshTokenOption?: boolean // Whether to show refresh token input option (OpenAI only)
   showMobileRefreshTokenOption?: boolean // Whether to show mobile refresh token option (OpenAI only)
+  refreshTokenDesc?: string // Optional custom description for refresh token tab
+  refreshTokenActionLabel?: string // Optional custom button label for refresh token tab
   showSessionTokenOption?: boolean
   showAccessTokenOption?: boolean
   showCodexSessionImportOption?: boolean

@@ -43,6 +43,14 @@
   <svg v-else-if="platform === 'deepseek'" :class="sizeClass" viewBox="0 0 24 24" fill="currentColor">
     <path d="M21.5 9.5c-1.1.2-2.2 0-3.2-.4-.7-2.7-.5-5.6.8-8.1-1.5-.3-3 .2-4.2 1.2-1 .8-1.7 1.9-2.1 3.1-2.7.1-5.3 1-7.4 2.6C3.8 8.9 2.4 10 1.5 10c.9.1 1.8-.1 2.6-.6-.2.8-.3 1.6-.3 2.4 0 5 4 9 9 9s9-4 9-9c0-1.5-.4-2.9-1-4.2.3-.2.5-.5.7-2.1Z" transform="translate(0,1)" />
   </svg>
+  <!-- Composite routing hub -->
+  <svg v-else-if="platform === 'composite'" :class="sizeClass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+    <path d="M7 7l10 10M17 7 7 17M7 12h10" />
+    <circle cx="6" cy="6" r="2.5" fill="currentColor" stroke="none" />
+    <circle cx="18" cy="6" r="2.5" fill="currentColor" stroke="none" />
+    <circle cx="6" cy="18" r="2.5" fill="currentColor" stroke="none" />
+    <circle cx="18" cy="18" r="2.5" fill="currentColor" stroke="none" />
+  </svg>
   <!-- Fallback: generic platform icon -->
   <svg v-else :class="sizeClass" fill="currentColor" viewBox="0 0 24 24">
     <path

@@ -64,7 +64,7 @@ image_edit_model_override = "grok-imagine-edit"
 # Video model: grok-imagine-video`
 }
 
-export function grokCodexToml(baseUrl: string): string {
+export function grokCodexToml(baseUrl: string, responsesWebsockets = false): string {
   return `# Set SUB2API_API_KEY in the shell before starting Codex.
 model_provider = "sub2api_grok"
 model = "${GROK_DEFAULT_MODEL}"
@@ -78,5 +78,5 @@ env_key = "SUB2API_API_KEY"
 # experimental_bearer_token = "${GROK_EXAMPLE_KEY}"
 wire_api = "responses"
 requires_openai_auth = false
-supports_websockets = false`
+supports_websockets = ${responsesWebsockets}${responsesWebsockets ? '\n\n[features]\nresponses_websockets_v2 = true' : ''}`
 }

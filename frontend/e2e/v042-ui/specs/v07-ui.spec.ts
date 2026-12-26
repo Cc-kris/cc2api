@@ -1,9 +1,10 @@
-import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { ADMIN_EMAIL, ADMIN_PASSWORD, login, navigate, screenshot } from '../helpers/ui'
 import { gatewayOpenAITry, openaiChatBody } from '../helpers/api'
 import { scenario } from '../helpers/mock'
 import { scalar, sql } from '../helpers/db'
 import { seed } from '../helpers/seed'
+import { rowByText } from '../helpers/v07-ui'
 
 /**
  * V07 page-level acceptance.
@@ -19,12 +20,8 @@ const ZH = 'zh-CN' as const
 
 async function openGroupEdit(page: Page, name: string) {
   await page.getByRole('textbox', { name: /搜索分组|Search groups/i }).fill(name)
-  const row = page.locator('tr').filter({ hasText: name })
-  const card = page
-    .locator('div.rounded-lg.border')
-    .filter({ hasText: name })
-    .filter({ has: page.getByRole('button', { name: /编辑|Edit/i }) })
-  await row.or(card).getByRole('button', { name: /编辑|Edit/i }).first().click()
+  const row = rowByText(page, name)
+  await row.getByRole('button', { name: /编辑|Edit/i }).first().click()
   const dialog = page.getByRole('dialog').last()
   await expect(dialog).toBeVisible()
   return dialog
@@ -194,7 +191,7 @@ test('V07-UI-04 用量页面：cyber 阻断请求在用户页与管理页都可�
   await navigate(adminPage, '/admin/usage')
   // The 模型分布 table also has a gpt-5.4 row; the detail row is the one carrying
   // the request's user email and the request-kind badge.
-  const adminRow = adminPage.locator('tr').filter({ hasText: s.email }).first()
+  const adminRow = rowByText(adminPage, s.email).first()
   await expect(adminRow).toBeVisible()
   await expect(adminRow).toContainText(/\$0(\.0+)?/)
   // request_type=4 must render as its own kind, not as a successful sync/stream row.
@@ -222,7 +219,12 @@ test('V07-UI-05 账号页面：额度重置/点数入口与邀请卡片渲染', 
   await login(page, ADMIN_EMAIL, ADMIN_PASSWORD, ZH)
   await navigate(page, '/admin/accounts')
 
-  const row = page.locator('tr').filter({ hasText: s.account.name }).first()
+  // Earlier accounts in the shared database push this row past page 1 (name asc,
+  // 20 per page), so search for it instead of assuming the first page.
+  const search = page.getByPlaceholder(/Search accounts|搜索账号/i)
+  await search.fill(s.account.name)
+  await search.press('Enter')
+  const row = rowByText(page, s.account.name).first()
   await expect(row).toBeVisible()
   // The usage cell loads its data asynchronously; with a page full of accounts
   // that request can outlive the default assertion timeout.
@@ -231,11 +233,13 @@ test('V07-UI-05 账号页面：额度重置/点数入口与邀请卡片渲染', 
   await expect(row.getByText('次数', { exact: false }).first()).toBeVisible({ timeout: 30000 })
   await expect(row.getByText('点数', { exact: false }).first()).toBeVisible({ timeout: 30000 })
 
-  // AC175/AC179 require the referral invite form to be reachable from this page.
-  const referralVisible = (await page.locator('main').getByTestId('referral-count').count()) > 0
+  // AC175/AC179 require the referral invite form to be reachable from this row.
+  // Assert inside the seeded row (a page-wide lookup would pass for any other
+  // OpenAI OAuth account) and let the assertion retry, since the quota cell
+  // mounts after the row itself becomes visible.
+  await expect(
+    row.getByTestId('referral-count'),
+    'AC175/AC179: OpenAIReferralCell (邀请卡片) must be mounted in the account row',
+  ).toBeVisible({ timeout: 30000 })
   await screenshot(page, testInfo, 'v07-ui-05-accounts-cells')
-  expect(
-    referralVisible,
-    'AC175/AC179: OpenAIReferralCell (邀请卡片) must be mounted in the accounts page',
-  ).toBe(true)
 })

@@ -288,6 +288,80 @@ func TestBulkUpdateWithGroupsRejectsConcurrentSoftDelete(t *testing.T) {
 	}
 }
 
+func TestBulkUpdateWithGroupsRejectsInvalidOpenAIBatchWithoutPartialWrites(t *testing.T) {
+	ctx := context.Background()
+	apiKey := bulkTestAccount(t, &service.Account{
+		Name:        "bulk-openai-atomic-apikey",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Priority:    4,
+		Credentials: map[string]any{"openai_capabilities": []any{"chat_completions"}},
+	})
+	oauth := bulkTestAccount(t, &service.Account{
+		Name:     "bulk-openai-atomic-oauth",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Priority: 6,
+	})
+
+	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(*accountRepository)
+	priority := 99
+	_, err := repo.BulkUpdateWithGroups(ctx, []int64{apiKey.ID, oauth.ID}, service.AccountBulkUpdate{
+		Priority: &priority,
+		Extra:    map[string]any{"openai_responses_mode": "force_responses"},
+	}, nil)
+	require.ErrorIs(t, err, service.ErrBulkOpenAIResponsesModeInvalid)
+
+	gotAPIKey, err := integrationEntClient.Account.Query().Where(dbaccount.IDEQ(apiKey.ID)).Only(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 4, gotAPIKey.Priority)
+	require.NotContains(t, gotAPIKey.Extra, "openai_responses_mode")
+	gotOAuth, err := integrationEntClient.Account.Query().Where(dbaccount.IDEQ(oauth.ID)).Only(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 6, gotOAuth.Priority)
+	require.NotContains(t, gotOAuth.Extra, "openai_responses_mode")
+}
+
+func TestBulkUpdateLongContextRequiresParentAndUpdatesOnlyOAuthParent(t *testing.T) {
+	ctx := context.Background()
+	parent := bulkTestAccount(t, &service.Account{
+		Name: "bulk-long-context-parent", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Priority: 4, Extra: map[string]any{"before": true},
+	})
+	shadow := bulkTestAccount(t, &service.Account{
+		Name: "bulk-long-context-shadow", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Priority: 5, QuotaDimension: service.QuotaDimensionSpark,
+	})
+	_, err := integrationDB.ExecContext(ctx, "UPDATE accounts SET parent_account_id = $1, quota_dimension = $3 WHERE id = $2", parent.ID, shadow.ID, service.QuotaDimensionSpark)
+	require.NoError(t, err)
+	repo := NewAccountRepository(integrationEntClient, integrationDB, nil).(*accountRepository)
+	priority := 99
+	longContext := map[string]any{"openai_long_context_billing_enabled": true}
+
+	_, err = repo.BulkUpdateWithGroups(ctx, []int64{shadow.ID}, service.AccountBulkUpdate{
+		Priority: &priority, Extra: longContext,
+	}, nil)
+	require.ErrorIs(t, err, service.ErrBulkOpenAIShadowParentRequired)
+	gotShadow, err := integrationEntClient.Account.Query().Where(dbaccount.IDEQ(shadow.ID)).Only(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 5, gotShadow.Priority)
+	require.NotContains(t, gotShadow.Extra, "openai_long_context_billing_enabled")
+
+	_, err = repo.BulkUpdateWithGroups(ctx, []int64{parent.ID, shadow.ID}, service.AccountBulkUpdate{
+		Priority: &priority, Extra: longContext,
+	}, nil)
+	require.NoError(t, err)
+	gotParent, err := integrationEntClient.Account.Query().Where(dbaccount.IDEQ(parent.ID)).Only(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 99, gotParent.Priority)
+	require.Equal(t, true, gotParent.Extra["openai_long_context_billing_enabled"])
+	require.Equal(t, true, gotParent.Extra["before"])
+	gotShadow, err = integrationEntClient.Account.Query().Where(dbaccount.IDEQ(shadow.ID)).Only(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 99, gotShadow.Priority)
+	require.NotContains(t, gotShadow.Extra, "openai_long_context_billing_enabled")
+}
+
 func TestBulkUpdateWithGroupsRejectsConcurrentTypeChange(t *testing.T) {
 	ctx := context.Background()
 	account := bulkTestAccount(t, &service.Account{

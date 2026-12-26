@@ -6,6 +6,8 @@ import (
 	"math"
 	"strconv"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
 )
 
 func (s *OpenAIGatewayService) newStickySelectionResult(ctx context.Context, account *Account, acquired bool, release func(), plan *AccountWaitPlan) (*AccountSelectionResult, error) {
@@ -52,11 +54,16 @@ func openAIStickyAccountMatchesGroup(account *Account, groupID *int64) bool {
 	}
 	return false
 }
+func (s *OpenAIGatewayService) openAISimplePlatformPool(ctx context.Context, groupID *int64) bool {
+	_, pinned := compositePlatformForGroup(ctx, groupID)
+	return s != nil && s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !pinned
+}
+
 func (s *OpenAIGatewayService) openAIAccountMatchesCurrentGroup(ctx context.Context, account *Account, groupID *int64) bool {
 	if account == nil {
 		return false
 	}
-	if openAIStickyAccountMatchesGroup(account, groupID) {
+	if s.openAISimplePlatformPool(ctx, groupID) || openAIStickyAccountMatchesGroup(account, groupID) {
 		return true
 	}
 	// Legacy snapshots may omit memberships. Verify through the scoped repository
@@ -76,14 +83,15 @@ func (s *OpenAIGatewayService) openAIAccountMatchesCurrentGroup(ctx context.Cont
 	return false
 }
 
-func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(ctx context.Context, groupID *int64, previousID, sessionHash, model string, excluded map[int64]struct{}, transport OpenAIUpstreamTransport, image OpenAIImagesCapability, compact bool) (*AccountSelectionResult, bool, error) {
+func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(ctx context.Context, request OpenAIAccountScheduleRequest) (*AccountSelectionResult, bool, error) {
+	groupID, previousID, sessionHash, model := request.GroupID, request.PreviousResponseID, request.SessionHash, request.RequestedModel
 	if previousID == "" {
 		return nil, false, nil
 	}
 	if s.checkChannelPricingRestriction(ctx, groupID, model) {
 		return nil, false, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, model)
 	}
-	selected, err := s.SelectAccountByPreviousResponseID(ctx, groupID, previousID, model, excluded, compact)
+	selected, err := s.SelectAccountByPreviousResponseID(ctx, groupID, previousID, model, request.ExcludedIDs, request.RequireCompact)
 	if err != nil {
 		return nil, false, err
 	}
@@ -91,9 +99,13 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(ctx context
 		return nil, false, nil
 	}
 	scheduler := &defaultOpenAIAccountScheduler{service: s}
-	request := OpenAIAccountScheduleRequest{GroupID: groupID, RequestedModel: model, RequiredTransport: transport, RequiredImageCapability: image, RequireCompact: compact, ExcludedIDs: excluded}
 	selectedCtx := withOpenAIImageSizeStickyAccount(ctx, selected.Account.ID)
-	if !s.openAIAccountMatchesCurrentGroup(ctx, selected.Account, groupID) || !scheduler.isAccountRequestCompatible(selectedCtx, selected.Account, request) || !scheduler.isAccountTransportCompatible(selected.Account, transport) {
+	if request.Controls.LowUpstreamRatePriorityEnabled {
+		selected, err = s.confirmOpenAISelection(selectedCtx, request, selected)
+		if selected == nil || err != nil {
+			return nil, false, err
+		}
+	} else if !s.openAIAccountMatchesCurrentGroup(ctx, selected.Account, groupID) || !scheduler.isAccountRequestCompatible(selectedCtx, selected.Account, request) || !scheduler.isAccountTransportCompatible(selected.Account, request.RequiredTransport) {
 		if selected.ReleaseFunc != nil {
 			selected.ReleaseFunc()
 		}

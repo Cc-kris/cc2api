@@ -35,6 +35,7 @@ type RateLimitService struct {
 	tokenCacheInvalidator TokenCacheInvalidator
 	runtimeBlocker        AccountRuntimeBlocker
 	teamBlockStore        OpenAITeamBlockStore
+	ollamaCloudProbe      *OllamaCloudUsageProbeQueue
 	usageCacheMu          sync.RWMutex
 	usageCache            map[int64]*geminiUsageCacheEntry
 	// Serialize persistence and remember only successfully persisted Team blocks.
@@ -136,6 +137,31 @@ func (s *RateLimitService) SetAccountRuntimeBlocker(blocker AccountRuntimeBlocke
 	s.runtimeBlocker = blocker
 }
 
+// SetOllamaCloudUsageProbeQueue injects the official usage probe queue (optional).
+// Without it, Ollama Cloud 429 and error responses still set the local cooldown.
+func (s *RateLimitService) SetOllamaCloudUsageProbeQueue(queue *OllamaCloudUsageProbeQueue) {
+	s.ollamaCloudProbe = queue
+}
+
+type ollamaCloudUsageSuppressActivityKey struct{}
+
+// noteOllamaCloudUsageActivity asks the probe queue for an official usage refresh
+// after an upstream response from an Ollama Cloud key. Enqueue never blocks, and
+// a canceled request does not count as activity.
+func (s *RateLimitService) noteOllamaCloudUsageActivity(ctx context.Context, account *Account, cooldown ...bool) {
+	suppress, _ := ctx.Value(ollamaCloudUsageSuppressActivityKey{}).(bool)
+	if s == nil || s.ollamaCloudProbe == nil || suppress || ctx.Err() != nil {
+		return
+	}
+	s.ollamaCloudProbe.enqueue(account, len(cooldown) > 0 && cooldown[0])
+}
+
+func (s *RateLimitService) noteOllamaCloudUsageTransportError(ctx context.Context, account *Account, err error) {
+	if !errors.Is(err, context.Canceled) {
+		s.noteOllamaCloudUsageActivity(ctx, account)
+	}
+}
+
 // SetOpenAITeamBlockStore injects the persistent Team workspace circuit breaker.
 func (s *RateLimitService) SetOpenAITeamBlockStore(store OpenAITeamBlockStore) {
 	s.teamBlockStore = store
@@ -202,6 +228,13 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	if teamAlreadyHandled, _ := ctx.Value(openAITeamDeactivationHandledContextKey{}).(bool); teamAlreadyHandled {
 		return true
 	}
+	// Record 429 activity after the cooldown policy has finished, including
+	// accounts whose policy skips cooldown persistence.
+	if statusCode == http.StatusTooManyRequests {
+		defer s.noteOllamaCloudUsageActivity(ctx, account)
+	} else if statusCode/100 != 2 {
+		s.noteOllamaCloudUsageActivity(ctx, account)
+	}
 	if s.HandleOpenAITeamWorkspaceDeactivation(ctx, account, statusCode, headers, responseBody) {
 		return true
 	}
@@ -240,6 +273,8 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	}
 
 	if account.Platform == PlatformAnthropic && statusCode == http.StatusTooManyRequests {
+		// 429 也携带最新用量，窗口处理提前返回前先保存周额度。
+		s.samplePassiveUsageFromHeaders(ctx, account, headers)
 		// Fable 专属的 credits_required 与 7d_oi 只限流 claude-fable-5 家族，账号对其他模型仍可调度。
 		// 必须先于本地临时不可调度规则判断，否则关键词规则会把整个账号暂停。
 		fableCreditsLimited := s.persistAnthropicFableCreditsRequired(ctx, account, headers, responseBody)
@@ -400,7 +435,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			account.ID,
 			account.Platform,
 			account.Type,
-			strings.TrimSpace(headers.Get("x-request-id")),
+			summarizeOptionalOpenAIWSIdentifierForLog(strings.TrimSpace(headers.Get("x-request-id"))),
 			strings.TrimSpace(headers.Get("cf-ray")),
 			upstreamMsg,
 			truncateForLog(responseBody, 1024),
@@ -468,19 +503,19 @@ func (s *RateLimitService) HandleOpenAITeamWorkspaceDeactivation(ctx context.Con
 	requestID := openAITeamBlockRequestID(headers, teamID, account.ID, responseBody)
 	until := now.Add(openAITeamBlockTTL)
 	if s.teamBlockStore == nil {
-		slog.Error("openai_team_workspace_store_unavailable", "account_id", account.ID, "team_id", teamID, "request_id", requestID)
+		slog.Error("openai_team_workspace_store_unavailable", "account_id", account.ID, "team_id", teamID, "request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID))
 		return true
 	}
 	created, err := s.teamBlockStore.BlockTeamAtomically(ctx, teamID, requestID, account.ID, until)
 	if err != nil {
-		slog.Error("openai_team_workspace_block_failed", "account_id", account.ID, "team_id", teamID, "request_id", requestID, "error", err)
+		slog.Error("openai_team_workspace_block_failed", "account_id", account.ID, "team_id", teamID, "request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID), "error", err)
 		return true
 	}
 	if s.teamDedupe == nil {
 		s.teamDedupe = make(map[string]time.Time)
 	}
 	s.teamDedupe[teamID] = until
-	slog.Warn("openai_team_workspace_deactivated", "account_id", account.ID, "team_id", teamID, "request_id", requestID, "event_created", created, "block_until", until)
+	slog.Warn("openai_team_workspace_deactivated", "account_id", account.ID, "team_id", teamID, "request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID), "event_created", created, "block_until", until)
 	return true
 }
 
@@ -1150,6 +1185,10 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		}
 		return
 	}
+	if IsOllamaCloudUsageAccount(account) && OllamaCloudUsageKeyGroup(account) != "" {
+		s.handleOllamaCloud429(ctx, account, headers)
+		return
+	}
 	// 国产供应商（kimi/zhipu/deepseek）的余额不足 429 走可恢复的临时停调；
 	// 未命中则继续默认 429 逻辑（频率型 429 没有重置头时走秒级回退冷却）。
 	if s.applyCNProviderReactive429(ctx, account, responseBody) {
@@ -1265,6 +1304,44 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	}
 
 	slog.Info("account_rate_limited", "account_id", account.ID, "reset_at", resetAt)
+}
+
+func (s *RateLimitService) handleOllamaCloud429(ctx context.Context, account *Account, headers http.Header) {
+	now := time.Now()
+	resetAt := parseRetryAfterResetTime(headers, now)
+	if resetAt == nil {
+		if reset, ok := parseAnthropicAggregateReset(headers, now); ok {
+			resetAt = &reset
+		}
+	}
+	if resetAt == nil {
+		cooldown, enabled := s.get429FallbackCooldown(ctx, account)
+		if !enabled {
+			return
+		}
+		fallback := now.Add(cooldown)
+		resetAt = &fallback
+	}
+	if extender, ok := s.accountRepo.(interface {
+		SetOllamaCloudRateLimitedIfLater(context.Context, int64, time.Time) error
+	}); ok {
+		if err := extender.SetOllamaCloudRateLimitedIfLater(ctx, account.ID, *resetAt); err != nil {
+			slog.Warn("ollama_cloud_cooldown_write_failed", "account_id", account.ID)
+			return
+		}
+		if current, err := s.accountRepo.GetByID(ctx, account.ID); err == nil && current != nil &&
+			current.RateLimitResetAt != nil && current.RateLimitResetAt.After(now) {
+			s.notifyAccountSchedulingBlocked(current, *current.RateLimitResetAt, "ollama_429")
+			s.noteOllamaCloudUsageActivity(ctx, current, true)
+		}
+		return
+	}
+	if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
+		return
+	}
+	if err := s.accountRepo.SetRateLimited(ctx, account.ID, *resetAt); err == nil {
+		s.notifyAccountSchedulingBlocked(account, *resetAt, "ollama_429")
+	}
 }
 
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *Account, reason string) {
@@ -1476,6 +1553,52 @@ func (s *RateLimitService) persistAnthropicFableWindowLimit(ctx context.Context,
 		"reset_at", limit.resetAt,
 		"reset_in", time.Until(limit.resetAt).Truncate(time.Second))
 	return true
+}
+
+// samplePassiveUsageFromHeaders persists every Anthropic passive usage window present in headers.
+func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, account *Account, headers http.Header) {
+	if s == nil || s.accountRepo == nil || account == nil || headers == nil {
+		return
+	}
+	extra := make(map[string]any, 6)
+	if raw := headers.Get("anthropic-ratelimit-unified-5h-utilization"); raw != "" {
+		if value, err := strconv.ParseFloat(raw, 64); err == nil {
+			extra["session_window_utilization"] = value
+		}
+	}
+	if raw := headers.Get("anthropic-ratelimit-unified-7d-utilization"); raw != "" {
+		if value, err := strconv.ParseFloat(raw, 64); err == nil {
+			extra["passive_usage_7d_utilization"] = value
+		}
+	}
+	if raw := headers.Get("anthropic-ratelimit-unified-7d-reset"); raw != "" {
+		if value, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if value > 1e11 {
+				value /= 1000
+			}
+			extra["passive_usage_7d_reset"] = value
+		}
+	}
+	if raw := headers.Get("anthropic-ratelimit-unified-7d_oi-utilization"); raw != "" {
+		if value, err := strconv.ParseFloat(raw, 64); err == nil {
+			extra["passive_usage_7d_oi_utilization"] = value
+		}
+	}
+	if raw := headers.Get("anthropic-ratelimit-unified-7d_oi-reset"); raw != "" {
+		if value, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if value > 1e11 {
+				value /= 1000
+			}
+			extra["passive_usage_7d_oi_reset"] = value
+		}
+	}
+	if len(extra) == 0 {
+		return
+	}
+	extra["passive_usage_sampled_at"] = time.Now().UTC().Format(time.RFC3339)
+	if err := s.accountRepo.UpdateExtra(ctx, account.ID, extra); err != nil {
+		slog.Warn("passive_usage_update_failed", "account_id", account.ID, "error", err)
+	}
 }
 
 // sampleAnthropicFableUsageFromHeaders writes the 7d_oi utilization and reset from a 429 response.
@@ -1840,6 +1963,7 @@ func (s *RateLimitService) handle529(ctx context.Context, account *Account) {
 func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Account, headers http.Header) {
 	status := headers.Get("anthropic-ratelimit-unified-5h-status")
 	if status == "" {
+		s.samplePassiveUsageFromHeaders(ctx, account, headers)
 		return
 	}
 
@@ -1887,10 +2011,12 @@ func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Acc
 	// 窗口重置时清除旧的 utilization 和被动采样数据，避免残留上个窗口的数据
 	if windowEnd != nil && needInitWindow {
 		_ = s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
-			"session_window_utilization":   nil,
-			"passive_usage_7d_utilization": nil,
-			"passive_usage_7d_reset":       nil,
-			"passive_usage_sampled_at":     nil,
+			"session_window_utilization":      nil,
+			"passive_usage_7d_utilization":    nil,
+			"passive_usage_7d_reset":          nil,
+			"passive_usage_7d_oi_utilization": nil,
+			"passive_usage_7d_oi_reset":       nil,
+			"passive_usage_sampled_at":        nil,
 		})
 	}
 
@@ -1898,49 +2024,8 @@ func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Acc
 		slog.Warn("session_window_update_failed", "account_id", account.ID, "error", err)
 	}
 
-	// 被动采样：从响应头收集 5h + 7d utilization，合并为一次 DB 写入
-	extraUpdates := make(map[string]any, 4)
-	// 5h utilization（0-1 小数），供 estimateSetupTokenUsage 使用
-	if utilStr := headers.Get("anthropic-ratelimit-unified-5h-utilization"); utilStr != "" {
-		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
-			extraUpdates["session_window_utilization"] = util
-		}
-	}
-	// 7d utilization（0-1 小数）
-	if utilStr := headers.Get("anthropic-ratelimit-unified-7d-utilization"); utilStr != "" {
-		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
-			extraUpdates["passive_usage_7d_utilization"] = util
-		}
-	}
-	// 7d reset timestamp
-	if resetStr := headers.Get("anthropic-ratelimit-unified-7d-reset"); resetStr != "" {
-		if ts, err := strconv.ParseInt(resetStr, 10, 64); err == nil {
-			if ts > 1e11 {
-				ts = ts / 1000
-			}
-			extraUpdates["passive_usage_7d_reset"] = ts
-		}
-	}
-	// 7d_oi（Fable 专属 7d 窗口）utilization 与 reset
-	if utilStr := headers.Get("anthropic-ratelimit-unified-7d_oi-utilization"); utilStr != "" {
-		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
-			extraUpdates["passive_usage_7d_oi_utilization"] = util
-		}
-	}
-	if resetStr := headers.Get("anthropic-ratelimit-unified-7d_oi-reset"); resetStr != "" {
-		if ts, err := strconv.ParseInt(resetStr, 10, 64); err == nil {
-			if ts > 1e11 {
-				ts = ts / 1000
-			}
-			extraUpdates["passive_usage_7d_oi_reset"] = ts
-		}
-	}
-	if len(extraUpdates) > 0 {
-		extraUpdates["passive_usage_sampled_at"] = time.Now().UTC().Format(time.RFC3339)
-		if err := s.accountRepo.UpdateExtra(ctx, account.ID, extraUpdates); err != nil {
-			slog.Warn("passive_usage_update_failed", "account_id", account.ID, "error", err)
-		}
-	}
+	// 被动采样：从响应头收集可用窗口，合并为一次 DB 写入。
+	s.samplePassiveUsageFromHeaders(ctx, account, headers)
 
 	// 如果状态为allowed且之前有限流，说明窗口已重置，清除限流状态
 	if status == "allowed" && account.IsRateLimited() {

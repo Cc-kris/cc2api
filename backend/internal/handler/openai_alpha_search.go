@@ -159,7 +159,8 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 				UserAgent: c.GetHeader("User-Agent"), IPAddress: middleware.SecurityClientIP(c),
 				SessionID: service.ExtractClientSessionID(c), RequestPayloadHash: service.HashUsageRequestPayload(body),
 				APIKeyService: h.apiKeyService, ChannelUsageFields: mapping.ToUsageFields(model, result.UpstreamModel),
-				AlphaSearchQuote: quote,
+				RequestedPublicModel: compositeRequestedPublicModel(apiKey, model),
+				AlphaSearchQuote:     quote,
 			}
 			h.submitMandatoryUsageRecordTask(ctx, func(billingCtx context.Context) {
 				if err := h.gatewayService.RecordUsage(billingCtx, input); err != nil {

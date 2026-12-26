@@ -222,9 +222,20 @@ func (s *OpenAIOAuthService) RefreshToken(ctx context.Context, refreshToken stri
 
 // RefreshTokenWithClientID refreshes an OpenAI OAuth token with optional client_id.
 func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refreshToken string, proxyURL string, clientID string) (*OpenAITokenInfo, error) {
+	return s.refreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID, true)
+}
+
+func (s *OpenAIOAuthService) refreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL, clientID string, setPrivacy bool) (*OpenAITokenInfo, error) {
 	tokenResp, err := s.oauthClient.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
 		return nil, err
+	}
+	accessToken := ""
+	if tokenResp != nil {
+		accessToken = strings.TrimSpace(tokenResp.AccessToken)
+	}
+	if accessToken == "" {
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_OAUTH_TOKEN_REFRESH_FAILED", "missing access token in refresh response")
 	}
 
 	// Parse ID token to get user info
@@ -239,7 +250,7 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 	}
 
 	tokenInfo := &OpenAITokenInfo{
-		AccessToken:  tokenResp.AccessToken,
+		AccessToken:  accessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		IDToken:      tokenResp.IDToken,
 		ExpiresIn:    int64(tokenResp.ExpiresIn),
@@ -257,15 +268,22 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 		tokenInfo.PlanType = userInfo.PlanType
 	}
 
-	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+	if setPrivacy {
+		s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+	} else {
+		s.enrichTokenMetadata(ctx, tokenInfo, proxyURL)
+	}
 
 	return tokenInfo, nil
 }
 
 // enrichTokenInfo 通过 ChatGPT backend-api 补全 tokenInfo 并设置隐私（best-effort）。
-// 从 accounts/check 获取最新 plan_type、subscription_expires_at、email，
-// 然后尝试关闭训练数据共享。适用于所有获取/刷新 token 的路径。
 func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string) {
+	s.enrichTokenMetadata(ctx, tokenInfo, proxyURL)
+	tokenInfo.PrivacyMode = disableOpenAITraining(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL)
+}
+
+func (s *OpenAIOAuthService) enrichTokenMetadata(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string) {
 	if tokenInfo.AccessToken == "" || s.privacyClientFactory == nil {
 		return
 	}
@@ -310,9 +328,6 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 			tokenInfo.SubscriptionExpiresAt = expiresAt
 		}
 	}
-
-	// 尝试设置隐私（关闭训练数据共享），best-effort
-	tokenInfo.PrivacyMode = disableOpenAITraining(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL)
 }
 
 func shouldApplyChatGPTAccountInfoPlanType(current, candidate string) bool {
@@ -345,6 +360,15 @@ func resolveChatGPTSubscriptionAccountID(tokenInfo *OpenAITokenInfo, orgID strin
 
 // RefreshAccountToken refreshes token for an OpenAI OAuth account
 func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+	return s.refreshAccountToken(ctx, account, true)
+}
+
+// RefreshAccountTokenForUpdate leaves privacy changes to the caller after commit.
+func (s *OpenAIOAuthService) RefreshAccountTokenForUpdate(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+	return s.refreshAccountToken(ctx, account, false)
+}
+
+func (s *OpenAIOAuthService) refreshAccountToken(ctx context.Context, account *Account, setPrivacy bool) (*OpenAITokenInfo, error) {
 	if account.Platform != PlatformOpenAI {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT", "account is not an OpenAI account")
 	}
@@ -360,7 +384,7 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	refreshToken := account.GetCredential("refresh_token")
 	if refreshToken == "" {
 		accessToken := account.GetCredential("access_token")
-		if accessToken != "" {
+		if strings.TrimSpace(accessToken) != "" {
 			tokenInfo := &OpenAITokenInfo{
 				AccessToken:      accessToken,
 				RefreshToken:     "",
@@ -373,6 +397,9 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 				PlanType:         account.GetCredential("plan_type"),
 			}
 			if expiresAt := account.GetCredentialAsTime("expires_at"); expiresAt != nil {
+				if !expiresAt.After(time.Now()) {
+					return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_NO_REFRESH_TOKEN", "access token expired and no refresh token is available")
+				}
 				tokenInfo.ExpiresAt = expiresAt.Unix()
 				tokenInfo.ExpiresIn = int64(time.Until(*expiresAt).Seconds())
 			}
@@ -390,7 +417,7 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	}
 
 	clientID := account.GetCredential("client_id")
-	return s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+	return s.refreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID, setPrivacy)
 }
 
 // BuildAccountCredentials builds credentials map from token info

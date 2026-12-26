@@ -279,6 +279,8 @@ var usageLogAuditIndexMigrations = map[string][]string{
 	"284_account_spark_shadow_indexes_notx.sql":               {"idx_accounts_parent_account_id", "uq_accounts_spark_shadow_per_parent"},
 	"291_account_spark_shadow_unique_fix_notx.sql":            {"uq_accounts_spark_shadow_per_parent"},
 	usersEmailAliasDedupIndexMigration:                        {usersEmailAliasDedupIndex},
+	"328a_account_proxy_fallback_origin_idx_notx.sql":         {"accounts_proxy_fallback_origin_id_idx"},
+	"331_usage_logs_api_key_created_cost_notx.sql":            {"idx_usage_logs_api_key_created_cost"},
 	"311_ops_system_log_filter_indexes_notx.sql": {
 		"idx_ops_system_logs_host_created_at",
 		"idx_ops_system_logs_api_key_id_created_at",

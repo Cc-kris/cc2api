@@ -1,0 +1,232 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+)
+
+type compositeRouteContextKey struct{}
+
+type compositeRequestRoute struct {
+	groupID  int64
+	model    string
+	decision CompositeRouteDecision
+}
+
+// WithCompositeRouteDecision pins dispatch and subsequent account selections to
+// a single decision without changing the authenticated group or client model.
+func WithCompositeRouteDecision(ctx context.Context, groupID int64, model string, decision CompositeRouteDecision) context.Context {
+	return context.WithValue(ctx, compositeRouteContextKey{}, compositeRequestRoute{groupID, model, decision})
+}
+
+func compositeRouteFromContext(ctx context.Context) compositeRequestRoute {
+	if ctx != nil {
+		route, _ := ctx.Value(compositeRouteContextKey{}).(compositeRequestRoute)
+		return route
+	}
+	return compositeRequestRoute{}
+}
+
+func ResolvedTargetPlatformFromContext(ctx context.Context) (string, bool) {
+	decision := compositeRouteFromContext(ctx).decision
+	return decision.TargetPlatform, decision.Matched && decision.TargetPlatform != ""
+}
+
+func compositePlatformForGroup(ctx context.Context, groupID *int64) (string, bool) {
+	if groupID == nil || *groupID != compositeRouteFromContext(ctx).groupID {
+		return "", false
+	}
+	return ResolvedTargetPlatformFromContext(ctx)
+}
+
+func ResolvedUpstreamModelFromContext(ctx context.Context) (string, bool) {
+	decision := compositeRouteFromContext(ctx).decision
+	return decision.UpstreamModel, decision.Matched && decision.UpstreamModel != ""
+}
+
+// applyCompositeChannelMapping applies an explicit target model without
+// discarding the channel's pricing and restriction metadata.
+func applyCompositeChannelMapping(ctx context.Context, groupID *int64, model string, mapping ChannelMappingResult) ChannelMappingResult {
+	route := compositeRouteFromContext(ctx)
+	if groupID != nil && *groupID == route.groupID && model == route.model && route.decision.MatchedRoute != nil {
+		if upstream := route.decision.MatchedRoute.UpstreamModel; upstream != "" {
+			mapping.Mapped, mapping.MappedModel = true, upstream
+		}
+	}
+	return mapping
+}
+
+// SetCompositeRouteResolver installs the resolver used by composite gateway
+// requests and the composite model catalog.
+func (s *GatewayService) SetCompositeRouteResolver(resolver *CompositeRouteResolver) {
+	if s != nil {
+		s.compositeResolver = resolver
+	}
+}
+
+// ResolveCompositeGatewayRoute is the request-side use of the injected resolver.
+// Check configured ownership (not live availability) before trusting a name
+// heuristic when multiple providers claim the model.
+func (s *GatewayService) ResolveCompositeGatewayRoute(ctx context.Context, groupID int64, model, endpoint string) (*CompositeRouteDecision, error) {
+	if s == nil || s.compositeResolver == nil {
+		return nil, fmt.Errorf("composite routing is not configured")
+	}
+	return s.compositeResolver.resolveRequest(ctx, groupID, model, endpoint, s.accountRepo)
+}
+
+// CompositePublicModels lists enabled exact aliases. A prefix is a rule, not
+// a model identifier, and must not be exposed as a callable model.
+func (s *GatewayService) CompositePublicModels(ctx context.Context, groupID int64) ([]string, error) {
+	return s.compositePublicModels(ctx, groupID, false)
+}
+
+// compositePlatformModels uses the same account snapshot for mapping and
+// retirement. Decide fallback before filtering: an empty filtered list is final.
+func compositePlatformModels(platform string, accounts []Account) []string {
+	keys := make(map[string]struct{})
+	for i := range accounts {
+		// As in GetAvailableModels, any OpenAI passthrough account makes
+		// the platform use defaults even if other accounts have mappings.
+		if accounts[i].IsOpenAIPassthroughEnabled() {
+			clear(keys)
+			break
+		}
+		for id := range accounts[i].GetModelMapping() {
+			keys[id] = struct{}{}
+		}
+	}
+	ids := slices.Collect(maps.Keys(keys))
+	if len(ids) == 0 {
+		ids = compositeFallbackDefaultModelIDs(platform)
+	}
+	if platform == PlatformOpenAI {
+		return filterRetiredOpenAIModelIDs(accounts, ids)
+	}
+	return ids
+}
+
+// CompositeCatalogModels combines exact aliases with defaults for linked
+// schedulable platforms. It is intentionally limited to the public /v1 model
+// catalog; Codex and Gemini native catalogs retain their alias-only semantics.
+func (s *GatewayService) CompositeCatalogModels(ctx context.Context, groupID int64) ([]string, error) {
+	aliases, err := s.CompositePublicModels(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if s.accountRepo == nil {
+		return nil, fmt.Errorf("composite account repository is not configured")
+	}
+	accounts, err := s.accountRepo.ListSchedulableByGroupID(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	byPlatform := make(map[string][]Account)
+	for _, account := range accounts {
+		switch account.Platform {
+		case PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok:
+			byPlatform[account.Platform] = append(byPlatform[account.Platform], account)
+		}
+	}
+	models := aliases
+	for platform, pool := range byPlatform {
+		models = append(models, compositePlatformModels(platform, pool)...)
+	}
+	seen := make(map[string]struct{}, len(models))
+	result := make([]string, 0, len(models))
+	for _, model := range models {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			continue
+		}
+		if _, ok := seen[model]; ok {
+			continue
+		}
+		seen[model] = struct{}{}
+		result = append(result, model)
+	}
+	slices.Sort(result)
+	return result, nil
+}
+
+func compositeFallbackDefaultModelIDs(platform string) []string {
+	switch platform {
+	case PlatformAnthropic:
+		return claude.DefaultModelIDs()
+	case PlatformGemini:
+		ids := make([]string, 0, len(geminicli.DefaultModels))
+		for _, model := range geminicli.DefaultModels {
+			ids = append(ids, model.ID)
+		}
+		return ids
+	case PlatformOpenAI:
+		return openai.DefaultModelIDs()
+	case PlatformAntigravity:
+		models := antigravity.DefaultModels()
+		ids := make([]string, 0, len(models))
+		for _, model := range models {
+			ids = append(ids, model.ID)
+		}
+		return ids
+	case PlatformGrok:
+		return xai.DefaultModelIDs()
+	default:
+		return nil
+	}
+}
+
+// CompositeGeminiModels lists public aliases usable on the native /v1beta endpoint.
+func (s *GatewayService) CompositeGeminiModels(ctx context.Context, groupID int64) ([]string, error) {
+	return s.compositePublicModels(ctx, groupID, true)
+}
+
+func IsCompositeAntigravityGemini(platform, model string) bool {
+	family, ok := DetectModelPlatform(model)
+	return platform == PlatformAntigravity && ok && family == PlatformGemini && IsSafeGeminiModelPathSegment(model)
+}
+
+func (s *GatewayService) compositePublicModels(ctx context.Context, groupID int64, geminiOnly bool) ([]string, error) {
+	if s == nil || s.compositeResolver == nil || s.compositeResolver.repo == nil {
+		return nil, fmt.Errorf("composite routing is not configured")
+	}
+	routes, err := s.compositeResolver.repo.ListByGroup(ctx, groupID, false)
+	if err != nil {
+		return nil, err
+	}
+	// Resolve each alias from a single catalog snapshot. An applicable exact
+	// rule always beats a prefix, including an endpoint-specific prefix.
+	models := make(map[string][]CompositeModelRoute)
+	for _, route := range routes {
+		model := strings.TrimSpace(route.PublicModel)
+		if !route.Enabled || route.MatchType != CompositeRouteMatchExact || model == "" {
+			continue
+		}
+		if geminiOnly && (route.Endpoint != CompositeRouteEndpointAny && route.Endpoint != CompositeRouteEndpointGemini || !IsSafeGeminiModelPathSegment(model)) {
+			continue
+		}
+		models[model] = append(models[model], route)
+	}
+	ids := make([]string, 0, len(models))
+	for id, rows := range models {
+		if geminiOnly {
+			decision, err := resolveCompositeRule(rows, id, CompositeRouteEndpointGemini)
+			if err != nil {
+				return nil, err
+			}
+			if decision == nil || !IsCompositeAntigravityGemini(decision.TargetPlatform, decision.UpstreamModel) {
+				continue
+			}
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}

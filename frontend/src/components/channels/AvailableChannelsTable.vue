@@ -118,6 +118,17 @@
                   always-show-rate
                 />
               </div>
+              <!-- 高峰倍率（V09-R07 / AC17）：按服务器本地时间展示时段与倍率 -->
+              <div v-if="sectionPeakWindow(section)" class="flex flex-wrap items-center gap-1.5">
+                <span
+                  class="inline-flex items-center gap-0.5 text-[10px] font-medium uppercase text-gray-500 dark:text-gray-400"
+                  :title="t('groups.peakRateTimezone')"
+                >
+                  <Icon name="clock" size="xs" class="h-3 w-3" />
+                  {{ t('availableChannels.peakRate') }}
+                </span>
+                <PeakRatePill :peak-rate="sectionPeakWindow(section)" />
+              </div>
               <span v-if="section.groups.length === 0" class="text-xs text-gray-400">-</span>
             </div>
           </td>
@@ -151,6 +162,8 @@ import Icon from '@/components/icons/Icon.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
 import SupportedModelChip from './SupportedModelChip.vue'
+import PeakRatePill from '@/components/common/PeakRatePill.vue'
+import { peakRateWindow, type PeakRateFields } from '@/utils/peak-rate'
 import type { UserAvailableChannel, UserAvailableGroup, UserChannelPlatformSection } from '@/api/channels'
 import type { GroupPlatform, SubscriptionType } from '@/types'
 import { platformBadgeClass } from '@/utils/platformColors'
@@ -185,5 +198,25 @@ function exclusiveGroups(section: UserChannelPlatformSection): UserAvailableGrou
 
 function publicGroups(section: UserChannelPlatformSection): UserAvailableGroup[] {
   return section.groups.filter((g) => !g.is_exclusive)
+}
+
+/**
+ * 一个平台 section 内可能挂着多个分组，高峰窗口只在所有带峰值的分组
+ * 配置一致时展示——不一致时无法用一行文案如实概括，宁可不显示。
+ */
+function sectionPeakWindow(section: UserChannelPlatformSection): PeakRateFields | null {
+  let found: PeakRateFields | null = null
+  let baseline: ReturnType<typeof peakRateWindow> = null
+  for (const g of section.groups) {
+    const w = peakRateWindow(g)
+    if (!w) continue
+    if (!baseline) {
+      baseline = w
+      found = g
+      continue
+    }
+    if (baseline.start !== w.start || baseline.end !== w.end || baseline.multiplier !== w.multiplier) return null
+  }
+  return found
 }
 </script>

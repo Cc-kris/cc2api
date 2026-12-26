@@ -26,22 +26,26 @@ type usageRepoStub struct {
 	rangeEnd     time.Time
 	onCall       chan struct{}
 	groupSummary []usagestats.GroupUsageSummary
+	groupErr     error
+	groupWindow  usagestats.GroupUsageSummaryWindow
 	groupCalls   int
 }
 
-func (s *usageRepoStub) GetAllGroupUsageSummary(_ context.Context, _ time.Time) ([]usagestats.GroupUsageSummary, error) {
+func (s *usageRepoStub) GetAllGroupUsageSummary(_ context.Context, window usagestats.GroupUsageSummaryWindow) ([]usagestats.GroupUsageSummary, error) {
 	s.groupCalls++
-	return s.groupSummary, nil
+	s.groupWindow = window
+	return s.groupSummary, s.groupErr
 }
 
 type groupUsageSummaryProviderStub struct {
 	results []usagestats.GroupUsageSummary
+	err     error
 	calls   int
 }
 
 func (s *groupUsageSummaryProviderStub) GetGroupUsageSummary(context.Context, time.Time) ([]usagestats.GroupUsageSummary, error) {
 	s.calls++
-	return s.results, nil
+	return s.results, s.err
 }
 
 func TestDashboardGroupUsageSummaryUsesRealtimeWhenRollupDisabled(t *testing.T) {
@@ -53,11 +57,49 @@ func TestDashboardGroupUsageSummaryUsesRealtimeWhenRollupDisabled(t *testing.T) 
 	dashboard := NewDashboardService(usageRepo, nil, nil, &config.Config{}, provider)
 	dashboard.SetSettingService(settings)
 
-	results, err := dashboard.GetGroupUsageSummary(context.Background(), time.Now())
+	results, err := dashboard.GetGroupUsageSummary(context.Background(), usagestats.GroupUsageSummaryWindow{SnapshotNow: time.Now()})
 	require.NoError(t, err)
 	require.Equal(t, 0, provider.calls)
 	require.Equal(t, 1, usageRepo.groupCalls)
 	require.Equal(t, "realtime", results[0].GroupUsageSource)
+}
+
+func TestDashboardGroupUsageSummaryFallsBackWhenRollupPeriodsAreIncomplete(t *testing.T) {
+	zero := 0.0
+	usageRepo := &usageRepoStub{groupSummary: []usagestats.GroupUsageSummary{{
+		GroupID: 1, YesterdayCost: &zero, ThisWeekCost: &zero, ThisMonthCost: &zero,
+	}}}
+	provider := &groupUsageSummaryProviderStub{results: []usagestats.GroupUsageSummary{{
+		GroupID: 1, GroupUsageSource: "realtime_bootstrapping",
+	}}}
+	dashboard := NewDashboardService(usageRepo, nil, nil, &config.Config{}, provider)
+	window := usagestats.GroupUsageSummaryWindow{
+		SnapshotNow: time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC),
+		TodayStart:  time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC),
+	}
+
+	results, err := dashboard.GetGroupUsageSummary(context.Background(), window)
+	require.NoError(t, err)
+	require.Equal(t, 1, provider.calls)
+	require.Equal(t, 1, usageRepo.groupCalls)
+	require.Equal(t, window, usageRepo.groupWindow, "all raw windows use the request snapshot")
+	require.Equal(t, "realtime_bootstrapping", results[0].GroupUsageSource)
+	require.NotNil(t, results[0].YesterdayCost)
+	require.Zero(t, *results[0].YesterdayCost)
+}
+
+func TestDashboardGroupUsageSummaryTagsRealtimeAsDegradedOnRollupError(t *testing.T) {
+	zero := 0.0
+	usageRepo := &usageRepoStub{groupSummary: []usagestats.GroupUsageSummary{{
+		GroupID: 1, YesterdayCost: &zero, ThisWeekCost: &zero, ThisMonthCost: &zero,
+	}}}
+	provider := &groupUsageSummaryProviderStub{err: errors.New("rollup unavailable")}
+	dashboard := NewDashboardService(usageRepo, nil, nil, &config.Config{}, provider)
+
+	results, err := dashboard.GetGroupUsageSummary(context.Background(), usagestats.GroupUsageSummaryWindow{})
+	require.NoError(t, err)
+	require.Equal(t, "degraded", results[0].GroupUsageSource)
+	require.Equal(t, 1, usageRepo.groupCalls)
 }
 
 func (s *usageRepoStub) GetDashboardStats(ctx context.Context) (*usagestats.DashboardStats, error) {

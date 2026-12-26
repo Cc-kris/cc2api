@@ -73,14 +73,32 @@ function compileErrors(locale: string, messages: Record<string, unknown>): strin
   return failures
 }
 
+const locales = [
+  ['de', de],
+  ['en', en],
+  ['fr', fr],
+  ['ru', ru],
+  ['zh-CN', zh]
+] as const
+
+const monitorMessagePaths = [
+  ...collectMessages(en.channelStatus.quota, 'channelStatus.quota', []),
+  ...collectMessages(en.admin.settings.features.channelMonitor, 'admin.settings.features.channelMonitor', [])
+].map(({ path }) => path)
+
+describe('channel monitor messages', () => {
+  it.each(locales)('%s supplies all monitor settings and quota messages', (locale, messages) => {
+    const composer = createI18n({ legacy: false, locale, messages: { [locale]: messages } }).global
+
+    for (const path of monitorMessagePaths) {
+      expect(composer.te(path, locale), path).toBe(true)
+    }
+    expect(composer.t('channelStatus.quota.resetsAt', { time: '12:30' })).toContain('12:30')
+  })
+})
+
 describe('locale messages compile', () => {
-  it.each([
-    ['de', de],
-    ['en', en],
-    ['fr', fr],
-    ['ru', ru],
-    ['zh', zh]
-  ] as const)('%s messages all compile without placeholder errors', (locale, messages) => {
+  it.each(locales)('%s messages all compile without placeholder errors', (locale, messages) => {
     expect(compileErrors(locale, messages as unknown as Record<string, unknown>)).toEqual([])
   })
 

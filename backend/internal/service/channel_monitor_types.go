@@ -9,10 +9,18 @@ type ChannelMonitorAccountOption struct {
 	Status   string `json:"status"`
 }
 
+// QuotaSummaryItem 单个 quota 窗口的快照数据。
+type QuotaSummaryItem struct {
+	Window      string   `json:"window"`
+	Utilization *float64 `json:"utilization"`
+	ResetsAt    *string  `json:"resets_at,omitempty"`
+}
+
 type ChannelMonitorQuotaSnapshot struct {
-	State     string         `json:"state"`
-	UpdatedAt *time.Time     `json:"updated_at,omitempty"`
-	Summary   map[string]any `json:"summary,omitempty"`
+	State        string             `json:"state"`
+	UpdatedAt    *time.Time         `json:"updated_at,omitempty"`
+	Summary      map[string]any     `json:"summary,omitempty"`
+	QuotaSummary []QuotaSummaryItem `json:"quota_summary,omitempty"`
 }
 
 // MonitorBodyOverrideMode 自定义请求体处理模式。
@@ -54,6 +62,7 @@ type ChannelMonitor struct {
 	GroupName       string
 	Enabled         bool
 	IntervalSeconds int
+	JitterSeconds   int
 	LastCheckedAt   *time.Time
 	CreatedBy       int64
 	CreatedAt       time.Time
@@ -93,6 +102,7 @@ type ChannelMonitorCreateParams struct {
 	GroupName        string
 	Enabled          bool
 	IntervalSeconds  int
+	JitterSeconds    int
 	CreatedBy        int64
 	TemplateID       *int64
 	ExtraHeaders     map[string]string
@@ -122,6 +132,7 @@ type ChannelMonitorUpdateParams struct {
 	GroupName       *string
 	Enabled         *bool
 	IntervalSeconds *int
+	JitterSeconds   *int
 	// 自定义快照字段：指针为 nil 表示不更新，非 nil 覆盖
 	// TemplateID *(*int64)：用 ** 表达三态：nil=不更新；&nil=清空；&&id=设为 id。
 	// 简化处理：用 ClearTemplate 显式标志 + TemplateID（普通指针）
@@ -153,8 +164,19 @@ type UserMonitorView struct {
 	PrimaryLatencyMs     *int
 	PrimaryPingLatencyMs *int    // 主模型最近一次 ping 延迟
 	Availability7d       float64 // 0-100
+	HealthWindows        []MonitorHealthWindow
 	ExtraModels          []ExtraModelStatus
 	Timeline             []UserMonitorTimelinePoint // 主模型最近 N 个历史点（按 checked_at DESC，最新在前）
+	// QuotaSummary 仅在 channel_monitor_show_quota 开启时填充；关闭时保持 nil。
+	QuotaSummary []UserQuotaWindow
+}
+
+// UserQuotaWindow 用户视图公开的单个配额窗口。
+// 只包含 window、utilization、resets_at 三个字段，不含账号 ID、来源或财务快照。
+type UserQuotaWindow struct {
+	Window      string   `json:"window"`
+	Utilization *float64 `json:"utilization"`
+	ResetsAt    *string  `json:"resets_at"`
 }
 
 // UserMonitorTimelinePoint 用户视图 timeline 单点数据（去除 message 以减小响应体）。
@@ -167,9 +189,10 @@ type UserMonitorTimelinePoint struct {
 
 // ExtraModelStatus 附加模型最近一次状态。
 type ExtraModelStatus struct {
-	Model     string
-	Status    string
-	LatencyMs *int
+	Model         string
+	Status        string
+	LatencyMs     *int
+	HealthWindows []MonitorHealthWindow
 }
 
 // UserMonitorDetail 用户只读视图：监控详情（含全部模型 7d/15d/30d 可用率与平均延迟）。
@@ -179,6 +202,8 @@ type UserMonitorDetail struct {
 	Provider  string
 	GroupName string
 	Models    []ModelDetail
+	// QuotaSummary 仅在 channel_monitor_show_quota 开启时填充；关闭时保持 nil。
+	QuotaSummary []UserQuotaWindow
 }
 
 // ModelDetail 单个模型的可用率/延迟统计。
@@ -190,6 +215,18 @@ type ModelDetail struct {
 	Availability15d float64
 	Availability30d float64
 	AvgLatency7dMs  *int
+	HealthWindows   []MonitorHealthWindow
+}
+
+// MonitorHealthWindow reports one independent history window for a model.
+// AvailabilityPct remains nil until the window reaches its configured sample
+// threshold (or when the aggregate is invalid).
+type MonitorHealthWindow struct {
+	Days            int      `json:"days"`
+	Status          string   `json:"status"`
+	AvailabilityPct *float64 `json:"availability_pct"`
+	SampleCount     int      `json:"sample_count"`
+	MinimumSample   int      `json:"minimum_sample"`
 }
 
 // ChannelMonitorHistoryRow 历史记录入库行（service 层向 repository 提交的数据）。
@@ -237,8 +274,10 @@ type ChannelMonitorAvailability struct {
 // PrimaryStatus / PrimaryLatencyMs 描述主模型最近状态；Availability7d 是主模型 7 天可用率；
 // ExtraModels 描述附加模型最近状态（用于 hover 展示）。
 type MonitorStatusSummary struct {
-	PrimaryStatus    string // 空字符串表示无历史
-	PrimaryLatencyMs *int
-	Availability7d   float64 // 0-100，无历史时为 0
-	ExtraModels      []ExtraModelStatus
+	PrimaryStatus        string // 空字符串表示无历史
+	PrimaryLatencyMs     *int
+	PrimaryPingLatencyMs *int
+	Availability7d       float64 // 0-100，无历史时为 0
+	ExtraModels          []ExtraModelStatus
+	HealthWindows        []MonitorHealthWindow
 }

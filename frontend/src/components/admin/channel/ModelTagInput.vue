@@ -23,8 +23,8 @@
         type="text"
         class="flex-1 min-w-[120px] border-none bg-transparent text-sm outline-none placeholder:text-gray-400 dark:text-white"
         :placeholder="models.length === 0 ? placeholder : ''"
-        @keydown.enter.prevent="addModel"
-        @keydown.tab.prevent="addModel"
+        @keydown.enter="handleEnter"
+        @keydown.tab="handleTab"
         @keydown.delete="handleBackspace"
         @paste="handlePaste"
         @blur="addModel"
@@ -64,6 +64,21 @@ function addModel() {
     emit('update:models', [...props.models, val])
   }
   inputValue.value = ''
+}
+
+// IME 组字期间的 Enter 不提交（V09-AC143）
+function handleEnter(e: KeyboardEvent) {
+  if (e.isComposing) return
+  e.preventDefault()
+  addModel()
+}
+
+// 输入框为空时 Tab 保持默认焦点移动；有内容时才提交（V09-AC143）
+function handleTab(e: KeyboardEvent) {
+  if (e.isComposing) return
+  if (!inputValue.value.trim()) return
+  e.preventDefault()
+  addModel()
 }
 
 function removeModel(idx: number) {

@@ -1,4 +1,5 @@
 import { defineConfig } from '@playwright/test'
+import { SERVER_ORIGIN } from './e2e/v042-ui/helpers/stack'
 
 export default defineConfig({
   testDir: './e2e/v042-ui/specs',
@@ -8,7 +9,7 @@ export default defineConfig({
   workers: 1,
   reporter: [['list']],
   use: {
-    baseURL: 'http://127.0.0.1:8280',
+    baseURL: SERVER_ORIGIN,
     headless: true,
     trace: 'retain-on-failure',
   },

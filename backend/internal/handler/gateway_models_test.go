@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -19,6 +20,25 @@ type gatewayModelsAccountRepoStub struct {
 	service.AccountRepository
 
 	byGroup map[int64][]service.Account
+	listErr error
+}
+
+type gatewayModelsCompositeRouteRepoStub struct {
+	routes  []service.CompositeModelRoute
+	listErr error
+}
+
+func (r *gatewayModelsCompositeRouteRepoStub) ListByGroup(_ context.Context, groupID int64, includeDisabled bool) ([]service.CompositeModelRoute, error) {
+	if r.listErr != nil {
+		return nil, r.listErr
+	}
+	var rows []service.CompositeModelRoute
+	for _, route := range r.routes {
+		if route.GroupID == groupID && (includeDisabled || route.Enabled) {
+			rows = append(rows, route)
+		}
+	}
+	return rows, nil
 }
 
 type gatewayModelsResponseForTest struct {
@@ -40,6 +60,9 @@ type gatewayReasoningEffortOptionForTest struct {
 }
 
 func (s *gatewayModelsAccountRepoStub) ListSchedulableByGroupID(ctx context.Context, groupID int64) ([]service.Account, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
 	accounts, ok := s.byGroup[groupID]
 	if !ok {
 		return nil, nil
@@ -71,6 +94,22 @@ func newGatewayModelsHandlerForTest(repo service.AccountRepository) *GatewayHand
 			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		),
 	}
+}
+
+func compositeCatalogIDsForTest(t *testing.T, group *service.Group, accounts []service.Account, routes []service.CompositeModelRoute) []string {
+	t.Helper()
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: accounts}}
+	h := newGatewayModelsHandlerForTest(repo)
+	h.gatewayService.SetCompositeRouteResolver(service.NewCompositeRouteResolver(&gatewayModelsCompositeRouteRepoStub{routes: routes}))
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
+	h.Models(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var got gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	return modelIDsForTest(got.Data)
 }
 
 func TestGatewayModelsRetrieveMatchesPublicCatalog(t *testing.T) {
@@ -332,6 +371,129 @@ func TestGatewayModels_GeminiGroupFiltersMappedModelsByPlatform(t *testing.T) {
 	var got gatewayModelsResponseForTest
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 	require.Equal(t, []string{"gemini-2.5-flash"}, modelIDsForTest(got.Data))
+}
+
+func TestGatewayModels_CompositeUnmappedAccountsFallbackToLinkedPlatformsOnly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(34)
+	ids := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+		{ID: 2, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+	}, nil)
+	require.Contains(t, ids, "gpt-5.5")
+	require.Contains(t, ids, "grok-4.3")
+	require.NotContains(t, ids, "claude-sonnet-4-6")
+	require.NotContains(t, ids, "gemini-2.5-flash")
+	require.True(t, slices.IsSorted(ids), "composite model catalog is sorted")
+}
+
+func TestGatewayModels_CompositeExplicitMappingsDoNotAddPlatformDefaults(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID = int64(35)
+	ids := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"model_mapping": map[string]any{"openai-custom": "gpt-5.5"}}},
+		{ID: 2, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Credentials: map[string]any{"model_mapping": map[string]any{"grok-custom": "grok-4.3"}}},
+	}, []service.CompositeModelRoute{
+		{ID: 1, GroupID: groupID, PublicModel: "public-video", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformGrok, UpstreamModel: "grok-4.3", Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+	})
+	require.Equal(t, []string{"grok-custom", "openai-custom", "public-video"}, ids, "explicit account mapping keys supplement exact composite aliases without platform defaults")
+}
+
+func TestGatewayModels_CompositeNoSchedulableAccountsKeepsExactAliasesOnly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID = int64(36)
+	ids := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, nil, []service.CompositeModelRoute{
+		{ID: 1, GroupID: groupID, PublicModel: "public-only", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI, Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+	})
+	require.Equal(t, []string{"public-only"}, ids)
+}
+
+func TestGatewayModels_CompositeAllowlistFiltersFallbackDefaults(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID = int64(37)
+	ids := compositeCatalogIDsForTest(t, &service.Group{
+		ID: groupID, Platform: service.PlatformComposite,
+		ModelAllowlist: map[string][]string{"patterns": {"gpt-5.5", "grok-4.3"}},
+	}, []service.Account{
+		{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+		{ID: 2, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+	}, nil)
+	require.Equal(t, []string{"gpt-5.5", "grok-4.3"}, ids)
+}
+
+func TestGatewayModels_CompositeRetiredOnlyMappingStaysEmpty(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 38, Platform: service.PlatformComposite}
+	ids := compositeCatalogIDsForTest(t, group, []service.Account{
+		{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Credentials: map[string]any{"model_mapping": map[string]any{"gpt-5.5": "gpt-5.5"}}},
+		{ID: 2, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey},
+	}, nil)
+	require.Contains(t, ids, "grok-4.3")
+	for _, id := range openai.DefaultModelIDs() {
+		require.NotContains(t, ids, id, "retirement must not restore any OpenAI defaults")
+	}
+}
+
+func TestGatewayModels_CompositeOAuthRetirementFiltersDefaultsAndMappedKeys(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 41, Platform: service.PlatformComposite}
+	account := service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}
+	ids := compositeCatalogIDsForTest(t, group, []service.Account{account}, nil)
+	require.Contains(t, ids, "gpt-5.4")
+	require.NotContains(t, ids, "gpt-5.5")
+
+	account.Credentials = map[string]any{"model_mapping": map[string]any{"retired": "gpt-5.5", "current": "gpt-5.4"}}
+	ids = compositeCatalogIDsForTest(t, group, []service.Account{account}, nil)
+	require.Equal(t, []string{"current"}, ids)
+}
+
+func TestGatewayModels_CompositeOpenAIPassthroughUsesDefaults(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 39, Platform: service.PlatformComposite}
+	ids := compositeCatalogIDsForTest(t, group, []service.Account{
+		{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Credentials: map[string]any{"model_mapping": map[string]any{"custom": "gpt-6"}}},
+		{ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Extra:       map[string]any{"openai_passthrough": true},
+			Credentials: map[string]any{"model_mapping": map[string]any{"stale": "gpt-5.5"}}},
+	}, nil)
+	require.ElementsMatch(t, openai.DefaultModelIDs(), ids)
+}
+
+func TestGatewayModels_CompositeCatalogReadErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	group := &service.Group{ID: 40, Platform: service.PlatformComposite}
+	for _, tc := range []struct {
+		name                 string
+		accountErr, routeErr error
+	}{
+		{name: "accounts", accountErr: errors.New("account read failed")},
+		{name: "routes", routeErr: errors.New("route read failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+				byGroup: map[int64][]service.Account{group.ID: {{ID: 1, Platform: service.PlatformOpenAI}}},
+				listErr: tc.accountErr,
+			})
+			h.gatewayService.SetCompositeRouteResolver(service.NewCompositeRouteResolver(&gatewayModelsCompositeRouteRepoStub{
+				routes:  []service.CompositeModelRoute{{GroupID: group.ID, PublicModel: "alias", MatchType: service.CompositeRouteMatchExact, Enabled: true}},
+				listErr: tc.routeErr,
+			}))
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
+			h.Models(c)
+			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			require.JSONEq(t, `{"error":{"type":"server_error","message":"Composite routing is unavailable"}}`, rec.Body.String())
+		})
+	}
+}
+
+func TestGatewayModels_DefaultModelIDsForPlatformUnknownReturnsNil(t *testing.T) {
+	require.Empty(t, defaultModelIDsForPlatform("not-a-provider"))
+	require.Contains(t, defaultModelIDsForPlatform(service.PlatformAnthropic), "claude-sonnet-4-6")
 }
 
 func modelIDsForTest(models []gatewayModelItemForTest) []string {

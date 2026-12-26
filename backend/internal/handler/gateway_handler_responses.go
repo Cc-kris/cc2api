@@ -98,6 +98,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 
+	if geminiImageGenerationRejected(c, apiKey, nil, reqModel, channelMapping.MappedModel) {
+		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", service.ImageGenerationPermissionMessage())
+		return
+	}
+
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.responsesSecurityAuditError(c, decision)
 		return
@@ -185,6 +190,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
 	// 3. Account selection + failover loop
+	c.Request = c.Request.WithContext(service.WithProfitVetoBudget(c.Request.Context()))
 	fs := NewFailoverState(h.maxAccountSwitches, false).WithAnyErrorFailover(c.Request.Context(), h.cfg)
 	submitUsageFor := func(account *service.Account, result *service.ForwardResult, upstreamEndpoint string, forceCacheBilling bool) {
 		userAgent := c.GetHeader("User-Agent")
@@ -212,6 +218,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				ForceCacheBilling:      forceCacheBilling,
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 			}); err != nil {
 				reqLog.Error("gateway.responses.record_usage_failed",

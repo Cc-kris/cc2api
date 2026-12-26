@@ -98,9 +98,15 @@ func ProvideCacheStatsService(repo OpsRepository, cache GatewayCache, settingSer
 	return NewCacheStatsService(repo).SetAdvancedDependencies(repo, cache, settingService)
 }
 
-func ProvideChannelService(repo ChannelRepository, groupRepo GroupRepository, authCacheInvalidator APIKeyAuthCacheInvalidator, pricingService *PricingService, settingService *SettingService) *ChannelService {
+func ProvideChannelCacheInvalidators(svc *ChannelService) []ChannelCacheInvalidator {
+	return []ChannelCacheInvalidator{svc}
+}
+
+func ProvideChannelService(repo ChannelRepository, groupRepo GroupRepository, authCacheInvalidator APIKeyAuthCacheInvalidator, pricingService *PricingService, settingService *SettingService, channelCacheBus ChannelCacheBus) *ChannelService {
 	svc := NewChannelService(repo, groupRepo, authCacheInvalidator, pricingService)
 	svc.SetSettingService(settingService)
+	svc.channelCacheBus = channelCacheBus
+	svc.StartChannelCacheInvalidationSubscriber(context.Background())
 	return svc
 }
 
@@ -429,8 +435,10 @@ func ProvideRateLimitService(
 	settingService *SettingService,
 	tokenCacheInvalidator TokenCacheInvalidator,
 	teamBlockStore OpenAITeamBlockStore,
+	ollamaCloudProbe *OllamaCloudUsageProbeQueue,
 ) *RateLimitService {
 	svc := NewRateLimitService(accountRepo, usageRepo, cfg, geminiQuotaService, tempUnschedCache)
+	svc.SetOllamaCloudUsageProbeQueue(ollamaCloudProbe)
 	svc.SetTimeoutCounterCache(timeoutCounterCache)
 	svc.SetOpenAI403CounterCache(openAI403CounterCache)
 	svc.SetSettingService(settingService)
@@ -613,9 +621,11 @@ func ProvideGatewayService(
 	balanceNotifyService *BalanceNotifyService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	semanticCacheWriter *SemanticCacheAsyncWriter,
+	compositeResolver *CompositeRouteResolver,
 ) *GatewayService {
 	svc := NewGatewayService(accountRepo, groupRepo, usageLogRepo, usageBillingRepo, userRepo, userSubRepo, userGroupRateRepo, cache, cfg, schedulerSnapshot, concurrencyService, billingService, rateLimitService, billingCacheService, identityService, httpUpstream, deferredService, claudeTokenProvider, sessionLimitCache, rpmCache, digestStore, settingService, tlsFPProfileService, channelService, resolver, balanceNotifyService, userPlatformQuotaRepo)
 	svc.SetSemanticCacheWriter(semanticCacheWriter)
+	svc.compositeResolver = compositeResolver
 	return svc
 }
 
@@ -646,12 +656,14 @@ func ProvideOpenAIGatewayService(
 	semanticCacheWriter *SemanticCacheAsyncWriter,
 	cnQuotaService *CNProviderQuotaService,
 	channelMonitorService *ChannelMonitorService,
+	compositeResolver *CompositeRouteResolver,
 ) *OpenAIGatewayService {
 	svc := NewOpenAIGatewayService(accountRepo, usageLogRepo, usageBillingRepo, userRepo, userSubRepo, userGroupRateRepo, cache, cfg, schedulerSnapshot, concurrencyService, billingService, rateLimitService, billingCacheService, httpUpstream, deferredService, openAITokenProvider, resolver, channelService, balanceNotifyService, settingService, userPlatformQuotaRepo, idempotencyRepo)
 	svc.SetGrokTokenProvider(grokTokenProvider)
 	svc.SetSemanticCacheWriter(semanticCacheWriter)
 	svc.SetCNProviderQuotaService(cnQuotaService)
 	svc.SetGatewayTelemetryRecorder(channelMonitorService)
+	svc.SetCompositeRouteResolver(compositeResolver)
 	return svc
 }
 
@@ -671,10 +683,12 @@ func ProvideAccountUsageService(
 	tlsFPProfileService *TLSFingerprintProfileService,
 	cnQuotaService *CNProviderQuotaService,
 	cnBalanceService *CNProviderBalanceService,
+	ollamaCloudSnapshots OllamaCloudUsageSnapshotRepository,
 ) *AccountUsageService {
 	svc := NewAccountUsageService(accountRepo, usageLogRepo, usageFetcher, geminiQuotaService, antigravityQuotaFetcher, grokQuotaFetcher, grokQuotaService, cache, identityCache, tlsFPProfileService)
 	svc.SetCNQuotaService(cnQuotaService)
 	svc.SetCNBalanceService(cnBalanceService)
+	svc.ollamaCloudSnapshots = ollamaCloudSnapshots
 	return svc
 }
 
@@ -895,6 +909,7 @@ func ProvideAnnouncementService(
 
 // ProviderSet is the Wire provider set for all services
 var ProviderSet = wire.NewSet(
+	ProvideChannelCacheInvalidators,
 	// Core services
 	ProvideAuthService,
 	NewPasskeyService,
@@ -919,6 +934,8 @@ var ProviderSet = wire.NewSet(
 	NewAdminService,
 	ProvideSemanticCacheAsyncWriter,
 	ProvideGatewayService,
+	NewCompositeRouteResolver,
+	NewCompositeRouteService,
 	ProvideOpenAIGatewayService,
 	ProvideImageStorageSettingService,
 	ProvideImageTaskService,
@@ -947,6 +964,8 @@ var ProviderSet = wire.NewSet(
 	ProvideClaudeResetCreditService,
 	NewAntigravityGatewayService,
 	ProvideRateLimitService,
+	ProvideOllamaCloudUsageProbeQueue,
+	ProvideOllamaCloudUsageProbeRuntime,
 	ProvideAccountUsageService,
 	ProvideAccountTestService,
 	ProvideSettingService,
@@ -1002,7 +1021,7 @@ var ProviderSet = wire.NewSet(
 	NewGroupCapacityService,
 	ProvideChannelService,
 	NewModelPricingResolver,
-	NewModelSquareService,
+	NewModelSquareService, // Wire supplies UserSubscriptionRepository from repository.ProviderSet.
 	NewFinanceCostCalculator,
 	NewFinancePriceSelector,
 	NewFinanceCatalogVersionSync,
@@ -1044,6 +1063,7 @@ var ProviderSet = wire.NewSet(
 	BindFinanceInitializationProfileService,
 	NewFinanceInitializationService,
 	ProvideBalanceLowNotifyScanner,
+	ProvideProxyExpiryService,
 	ProvideChannelMonitorService,
 	ProvideChannelMonitorRunner,
 	NewChannelMonitorRequestTemplateService,
@@ -1069,6 +1089,13 @@ func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRep
 func ProvideBalanceNotifyService(emailService *EmailService, settingRepo SettingRepository, accountRepo AccountRepository, balanceLowRepo BalanceLowNotifyRepository, notificationEmailService *NotificationEmailService) *BalanceNotifyService {
 	svc := NewBalanceNotifyService(emailService, settingRepo, accountRepo, balanceLowRepo)
 	svc.SetNotificationEmailService(notificationEmailService)
+	return svc
+}
+
+// ProvideProxyExpiryService creates and starts ProxyExpiryService.
+func ProvideProxyExpiryService(repo ProxyExpiryRepository) *ProxyExpiryService {
+	svc := NewProxyExpiryService(repo, 60*time.Second)
+	svc.Start()
 	return svc
 }
 
@@ -1101,8 +1128,11 @@ func ProvideChannelMonitorService(
 	encryptor SecretEncryptor,
 	accountRepo AccountRepository,
 	usageService *AccountUsageService,
+	settingService *SettingService,
 ) *ChannelMonitorService {
-	return NewChannelMonitorService(repo, encryptor, accountRepo, usageService)
+	svc := NewChannelMonitorService(repo, encryptor, accountRepo, usageService)
+	svc.settingService = settingService
+	return svc
 }
 
 // ProvideChannelMonitorRunner 创建并启动渠道监控调度器。

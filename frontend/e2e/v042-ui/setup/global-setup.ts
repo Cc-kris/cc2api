@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { mockReset } from '../helpers/mock'
+import { PG_CONTAINER, REDIS_CONTAINER } from '../helpers/stack'
 
-const PSQL = ['exec', 'v042-e2e-pg', 'psql', '-U', 'postgres', '-d', 'sub2api']
+const PSQL = ['exec', PG_CONTAINER, 'psql', '-U', 'postgres', '-d', 'sub2api']
 
 function psql(args: string[]) {
   execFileSync('docker', [...PSQL, ...args], { stdio: 'inherit' })
@@ -23,6 +24,6 @@ export default async function globalSetup() {
   psql(['-v', 'ON_ERROR_STOP=1', '-c', block])
   psql(['-v', 'ON_ERROR_STOP=1', '-c', "DELETE FROM users WHERE role <> 'admin'"])
 
-  execFileSync('docker', ['exec', 'v042-e2e-redis', 'redis-cli', 'FLUSHDB'], { stdio: 'inherit' })
+  execFileSync('docker', ['exec', REDIS_CONTAINER, 'redis-cli', 'FLUSHDB'], { stdio: 'inherit' })
   await mockReset()
 }

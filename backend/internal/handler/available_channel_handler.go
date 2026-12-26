@@ -12,12 +12,10 @@ import (
 
 // AvailableChannelHandler 处理用户侧「可用渠道」查询。
 //
-// 用户侧接口委托 ChannelService.ListAvailable，并在返回前做三层过滤：
+// 用户侧接口委托 ChannelService.ListAvailable，并在返回前做四层过滤：
 //  1. 行过滤：只保留状态为 Active 且与当前用户可访问分组有交集的渠道；
 //  2. 分组过滤：渠道的 Groups 只保留用户可访问的那些；
-//  3. 平台过滤：渠道的 SupportedModels 只保留平台在用户可见 Groups 中出现过的模型，
-//     防止"渠道同时挂在 antigravity / anthropic 两个平台的分组上，用户只访问
-//     antigravity，却看到 anthropic 模型"这类跨平台信息泄漏；
+//  3. 平台过滤：普通组只展示自身平台的模型，可见的 composite 组按渠道模型平台展开；
 //  4. 字段白名单：仅返回用户需要的字段（省略 BillingModelSource / RestrictModels
 //     / 内部 ID / Status 等管理字段）。
 type AvailableChannelHandler struct {
@@ -59,33 +57,47 @@ type userAvailableGroup struct {
 	SubscriptionType string  `json:"subscription_type"`
 	RateMultiplier   float64 `json:"rate_multiplier"`
 	IsExclusive      bool    `json:"is_exclusive"`
+
+	// 分时高峰倍率（V09-R07 / AC17）：时段与倍率，仅供展示。
+	PeakRateEnabled    bool    `json:"peak_rate_enabled"`
+	PeakStart          string  `json:"peak_start"`
+	PeakEnd            string  `json:"peak_end"`
+	PeakRateMultiplier float64 `json:"peak_rate_multiplier"`
 }
 
 // userSupportedModelPricing 用户可见的定价字段白名单。
 type userSupportedModelPricing struct {
-	BillingMode       string                   `json:"billing_mode"`
-	InputPrice        *float64                 `json:"input_price"`
-	OutputPrice       *float64                 `json:"output_price"`
-	CacheWritePrice   *float64                 `json:"cache_write_price"`
-	CacheWrite1hPrice *float64                 `json:"cache_write_1h_price,omitempty"`
-	CacheReadPrice    *float64                 `json:"cache_read_price"`
-	ImageInputPrice   *float64                 `json:"image_input_price,omitempty"`
-	ImageOutputPrice  *float64                 `json:"image_output_price"`
-	PerRequestPrice   *float64                 `json:"per_request_price"`
-	Intervals         []userPricingIntervalDTO `json:"intervals"`
+	BillingMode                string                     `json:"billing_mode"`
+	InputPrice                 *float64                   `json:"input_price"`
+	OutputPrice                *float64                   `json:"output_price"`
+	CacheWritePrice            *float64                   `json:"cache_write_price"`
+	CacheWrite1hPrice          *float64                   `json:"cache_write_1h_price,omitempty"`
+	CacheReadPrice             *float64                   `json:"cache_read_price"`
+	ImageInputPrice            *float64                   `json:"image_input_price,omitempty"`
+	ImageOutputPrice           *float64                   `json:"image_output_price"`
+	PerRequestPrice            *float64                   `json:"per_request_price"`
+	Intervals                  []userPricingIntervalDTO   `json:"intervals"`
+	TimePricing                *service.TimePricingConfig `json:"time_pricing,omitempty"`
+	FastMultiplier             *float64                   `json:"fast_multiplier,omitempty"`
+	FlexMultiplier             *float64                   `json:"flex_multiplier,omitempty"`
+	ReasoningEffortMultipliers map[string]float64         `json:"reasoning_effort_multipliers,omitempty"`
 }
 
 // userPricingIntervalDTO 定价区间白名单（去掉内部 ID、SortOrder 等前端不渲染的字段）。
 type userPricingIntervalDTO struct {
-	MinTokens         int      `json:"min_tokens"`
-	MaxTokens         *int     `json:"max_tokens"`
-	TierLabel         string   `json:"tier_label,omitempty"`
-	InputPrice        *float64 `json:"input_price"`
-	OutputPrice       *float64 `json:"output_price"`
-	CacheWritePrice   *float64 `json:"cache_write_price"`
-	CacheWrite1hPrice *float64 `json:"cache_write_1h_price,omitempty"`
-	CacheReadPrice    *float64 `json:"cache_read_price"`
-	PerRequestPrice   *float64 `json:"per_request_price"`
+	MinTokens            int      `json:"min_tokens"`
+	MaxTokens            *int     `json:"max_tokens"`
+	TierLabel            string   `json:"tier_label,omitempty"`
+	InputPrice           *float64 `json:"input_price"`
+	OutputPrice          *float64 `json:"output_price"`
+	InputMultiplier      *float64 `json:"input_multiplier,omitempty"`
+	OutputMultiplier     *float64 `json:"output_multiplier,omitempty"`
+	CacheWritePrice      *float64 `json:"cache_write_price"`
+	CacheWrite1hPrice    *float64 `json:"cache_write_1h_price,omitempty"`
+	CacheWriteMultiplier *float64 `json:"cache_write_multiplier,omitempty"`
+	CacheReadPrice       *float64 `json:"cache_read_price"`
+	CacheReadMultiplier  *float64 `json:"cache_read_multiplier,omitempty"`
+	PerRequestPrice      *float64 `json:"per_request_price"`
 }
 
 // userSupportedModel 用户可见的支持模型条目。
@@ -177,11 +189,32 @@ func buildPlatformSections(
 	visibleGroups []userAvailableGroup,
 ) []userChannelPlatformSection {
 	groupsByPlatform := make(map[string][]userAvailableGroup, 4)
+	var compositeGroups []userAvailableGroup
 	for _, g := range visibleGroups {
-		if g.Platform == "" {
+		switch g.Platform {
+		case "":
 			continue
+		case service.PlatformComposite:
+			compositeGroups = append(compositeGroups, g)
+		default:
+			groupsByPlatform[g.Platform] = append(groupsByPlatform[g.Platform], g)
 		}
-		groupsByPlatform[g.Platform] = append(groupsByPlatform[g.Platform], g)
+	}
+	if len(compositeGroups) > 0 {
+		// 只按已配置的模型平台展开，分组本身保留 composite 身份及倍率。
+		modelPlatforms := make(map[string]struct{})
+		for _, m := range ch.SupportedModels {
+			if m.Platform != "" && m.Platform != service.PlatformComposite {
+				modelPlatforms[m.Platform] = struct{}{}
+			}
+		}
+		if len(modelPlatforms) == 0 {
+			// 未配置具体平台时仍展示该分组和空模型列表。
+			groupsByPlatform[service.PlatformComposite] = compositeGroups
+		}
+		for p := range modelPlatforms {
+			groupsByPlatform[p] = append(groupsByPlatform[p], compositeGroups...)
+		}
 	}
 	if len(groupsByPlatform) == 0 {
 		return nil
@@ -222,6 +255,11 @@ func filterUserVisibleGroups(
 			SubscriptionType: g.SubscriptionType,
 			RateMultiplier:   g.RateMultiplier,
 			IsExclusive:      g.IsExclusive,
+
+			PeakRateEnabled:    g.PeakRateEnabled,
+			PeakStart:          g.PeakStart,
+			PeakEnd:            g.PeakEnd,
+			PeakRateMultiplier: g.PeakRateMultiplier,
 		})
 	}
 	return visible
@@ -259,15 +297,19 @@ func toUserPricing(p *service.ChannelModelPricing) *userSupportedModelPricing {
 	intervals := make([]userPricingIntervalDTO, 0, len(p.Intervals))
 	for _, iv := range p.Intervals {
 		intervals = append(intervals, userPricingIntervalDTO{
-			MinTokens:         iv.MinTokens,
-			MaxTokens:         iv.MaxTokens,
-			TierLabel:         iv.TierLabel,
-			InputPrice:        iv.InputPrice,
-			OutputPrice:       iv.OutputPrice,
-			CacheWritePrice:   iv.CacheWritePrice,
-			CacheWrite1hPrice: iv.CacheWrite1hPrice,
-			CacheReadPrice:    iv.CacheReadPrice,
-			PerRequestPrice:   iv.PerRequestPrice,
+			MinTokens:            iv.MinTokens,
+			MaxTokens:            iv.MaxTokens,
+			TierLabel:            iv.TierLabel,
+			InputPrice:           iv.InputPrice,
+			OutputPrice:          iv.OutputPrice,
+			InputMultiplier:      iv.InputMultiplier,
+			OutputMultiplier:     iv.OutputMultiplier,
+			CacheWritePrice:      iv.CacheWritePrice,
+			CacheWrite1hPrice:    iv.CacheWrite1hPrice,
+			CacheWriteMultiplier: iv.CacheWriteMultiplier,
+			CacheReadPrice:       iv.CacheReadPrice,
+			CacheReadMultiplier:  iv.CacheReadMultiplier,
+			PerRequestPrice:      iv.PerRequestPrice,
 		})
 	}
 	billingMode := string(p.BillingMode)
@@ -275,15 +317,19 @@ func toUserPricing(p *service.ChannelModelPricing) *userSupportedModelPricing {
 		billingMode = string(service.BillingModeToken)
 	}
 	return &userSupportedModelPricing{
-		BillingMode:       billingMode,
-		InputPrice:        p.InputPrice,
-		OutputPrice:       p.OutputPrice,
-		CacheWritePrice:   p.CacheWritePrice,
-		CacheWrite1hPrice: p.CacheWrite1hPrice,
-		CacheReadPrice:    p.CacheReadPrice,
-		ImageInputPrice:   p.ImageInputPrice,
-		ImageOutputPrice:  p.ImageOutputPrice,
-		PerRequestPrice:   p.PerRequestPrice,
-		Intervals:         intervals,
+		BillingMode:                billingMode,
+		InputPrice:                 p.InputPrice,
+		OutputPrice:                p.OutputPrice,
+		CacheWritePrice:            p.CacheWritePrice,
+		CacheWrite1hPrice:          p.CacheWrite1hPrice,
+		CacheReadPrice:             p.CacheReadPrice,
+		ImageInputPrice:            p.ImageInputPrice,
+		ImageOutputPrice:           p.ImageOutputPrice,
+		PerRequestPrice:            p.PerRequestPrice,
+		Intervals:                  intervals,
+		TimePricing:                p.TimePricing,
+		FastMultiplier:             p.FastMultiplier,
+		FlexMultiplier:             p.FlexMultiplier,
+		ReasoningEffortMultipliers: p.ReasoningEffortMultipliers,
 	}
 }

@@ -83,7 +83,7 @@ const AccountBulkActionsBarStub = {
 
 const BulkEditAccountModalStub = {
   props: ['show', 'target'],
-  template: '<div data-test="bulk-edit-modal" :data-show="String(show)" :data-target-mode="target?.mode ?? \'\'" :data-platforms="JSON.stringify(target?.selectedPlatforms ?? [])" :data-types="JSON.stringify(target?.selectedTypes ?? [])"></div>'
+  template: '<div data-test="bulk-edit-modal" :data-show="String(show)" :data-target-mode="target?.mode ?? \'\'" :data-platforms="JSON.stringify(target?.selectedPlatforms ?? [])" :data-types="JSON.stringify(target?.selectedTypes ?? [])" :data-has-accounts="String(target?.selectedAccounts !== undefined)"></div>'
 }
 
 describe('admin AccountsView bulk edit scope', () => {
@@ -217,6 +217,79 @@ describe('admin AccountsView bulk edit scope', () => {
     const modal = wrapper.get('[data-test="bulk-edit-modal"]')
     expect(modal.attributes('data-platforms')).toBe('[]')
     expect(modal.attributes('data-types')).toBe('[]')
+    expect(modal.attributes('data-has-accounts')).toBe('false')
+  })
+
+  it('preserves explicit platform and type filter constraints when the filtered preview is incomplete', async () => {
+    listAccounts.mockResolvedValue({
+      items: Array.from({ length: 100 }, (_, index) => ({
+        id: index + 1,
+        name: `oauth-${index + 1}`,
+        platform: 'openai',
+        type: 'oauth',
+        status: 'active',
+        schedulable: true
+      })),
+      total: 150,
+      page: 1,
+      page_size: 100,
+      pages: 2
+    })
+    const wrapper = mount(AccountsView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          AccountTableActions: { template: '<div><slot name="beforeCreate" /><slot name="after" /></div>' },
+          AccountTableFilters: {
+            props: ['filters'],
+            emits: ['update:filters'],
+            template: `<button data-test="set-openai-oauth" @click="$emit('update:filters', { ...filters, platform: 'openai', type: 'oauth' })">set</button>`
+          },
+          AccountBulkActionsBar: AccountBulkActionsBarStub,
+          AccountActionMenu: true,
+          ImportDataModal: true,
+          ReAuthAccountModal: true,
+          AccountTestModal: true,
+          AccountStatsModal: true,
+          ScheduledTestsPanel: true,
+          SyncFromCrsModal: true,
+          TempUnschedStatusModal: true,
+          ErrorPassthroughRulesModal: true,
+          TLSFingerprintProfilesModal: true,
+          CreateAccountModal: true,
+          EditAccountModal: true,
+          BulkEditAccountModal: BulkEditAccountModalStub,
+          PlatformTypeBadge: true,
+          AccountCapacityCell: true,
+          AccountStatusIndicator: true,
+          AccountTodayStatsCell: true,
+          AccountGroupsCell: true,
+          AccountUsageCell: true,
+          Icon: true
+        }
+      }
+    })
+    await flushPromises()
+    await wrapper.get('[data-test="set-openai-oauth"]').trigger('click')
+    await wrapper.get('[data-test="edit-filtered"]').trigger('click')
+    await flushPromises()
+
+    expect(listAccounts).toHaveBeenLastCalledWith(1, 100, expect.objectContaining({
+      platform: 'openai',
+      type: 'oauth',
+      lite: '1',
+      include_scheduler_score: false
+    }))
+    const modal = wrapper.get('[data-test="bulk-edit-modal"]')
+    expect(modal.attributes('data-platforms')).toBe('["openai"]')
+    expect(modal.attributes('data-types')).toBe('["oauth"]')
+    expect(modal.attributes('data-has-accounts')).toBe('false')
   })
 
   it('only marks active schedulable accounts as testing for one-click connection test', async () => {

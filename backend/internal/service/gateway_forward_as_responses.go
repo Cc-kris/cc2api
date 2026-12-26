@@ -157,6 +157,7 @@ func (s *GatewayService) ForwardAsResponses(
 			Kind:               "request_error",
 			Message:            safeErr,
 		})
+		s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 			return nil, foErr
 		}
@@ -400,7 +401,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			logger.L().Warn("forward_as_responses buffered: failed to parse event",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				zap.String("event_type", eventType),
 			)
 			continue
@@ -467,7 +468,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_responses buffered: read error",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
 	}
@@ -574,7 +575,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if err != nil {
 			logger.L().Warn("forward_as_responses stream: failed to marshal event",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 			return true
 		}
@@ -583,7 +584,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if err != nil {
 			logger.L().Warn("forward_as_responses stream: failed to restore client tools",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 			return true
 		}
@@ -696,7 +697,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			logger.L().Warn("forward_as_responses stream: failed to parse event",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				zap.String("event_type", eventType),
 			)
 			continue

@@ -241,11 +241,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
+import { extractApiErrorMessage } from '@/utils/apiError'
 import type { PreviewFromCRSResult } from '@/api/admin/accounts'
 
 interface Props {
@@ -267,6 +268,7 @@ type Step = 'input' | 'preview' | 'result'
 const currentStep = ref<Step>('input')
 const previewing = ref(false)
 const syncing = ref(false)
+let syncController: AbortController | undefined
 const previewResult = ref<PreviewFromCRSResult | null>(null)
 const selectedIds = ref(new Set<string>())
 const result = ref<Awaited<ReturnType<typeof adminAPI.accounts.syncFromCrs>> | null>(null)
@@ -302,14 +304,24 @@ watch(
       form.username = ''
       form.password = ''
       form.sync_proxies = true
+    } else {
+      cancelSync()
     }
-  }
+  },
+  { flush: 'sync' },
 )
 
+function cancelSync() {
+  syncController?.abort()
+  syncController = undefined
+  syncing.value = false
+}
+
+onBeforeUnmount(cancelSync)
+
 const handleClose = () => {
-  if (syncing.value || previewing.value) {
-    return
-  }
+  if (previewing.value) return
+  cancelSync()
   emit('close')
 }
 
@@ -363,11 +375,14 @@ const handlePreview = async () => {
 }
 
 const handleSync = async () => {
+  if (syncing.value || !props.show) return
   if (!form.base_url.trim() || !form.username.trim() || !form.password.trim()) {
     appStore.showError(t('admin.accounts.syncMissingFields'))
     return
   }
 
+  const controller = new AbortController()
+  syncController = controller
   syncing.value = true
   try {
     const res = await adminAPI.accounts.syncFromCrs({
@@ -376,7 +391,8 @@ const handleSync = async () => {
       password: form.password,
       sync_proxies: form.sync_proxies,
       selected_account_ids: [...selectedIds.value]
-    })
+    }, { timeout: 180_000, signal: controller.signal })
+    if (controller.signal.aborted) return
     result.value = res
     currentStep.value = 'result'
 
@@ -386,10 +402,16 @@ const handleSync = async () => {
       appStore.showSuccess(t('admin.accounts.syncCompleted', res))
     }
     emit('synced')
-  } catch (error: any) {
-    appStore.showError(error?.message || t('admin.accounts.syncFailed'))
+  } catch (error: unknown) {
+    const name = (error as { name?: string } | null)?.name
+    if (!controller.signal.aborted && name !== 'AbortError' && name !== 'CanceledError') {
+      appStore.showError(extractApiErrorMessage(error, t('admin.accounts.syncFailed')))
+    }
   } finally {
-    syncing.value = false
+    if (syncController === controller) {
+      syncController = undefined
+      syncing.value = false
+    }
   }
 }
 </script>

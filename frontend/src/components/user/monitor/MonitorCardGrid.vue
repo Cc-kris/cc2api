@@ -36,21 +36,28 @@
       class="grid gap-5 grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4"
     >
       <MonitorCard
-        v-for="item in items"
-        :key="item.id"
-        :item="item"
+        v-for="entry in cardViews"
+        :key="entry.item.id"
+        :item="entry.item"
         :window="window"
-        :availability-value="resolveAvailability(item)"
+        :availability-value="entry.availability.availabilityPct"
+        :availability-unknown="entry.availability.fromHealthWindow && !entry.availability.isKnown"
+        :availability-sample-hint="entry.availability.sampleHint"
         :countdown-seconds="countdownSeconds"
-        @click="emit('cardClick', item)"
+        @click="emit('cardClick', entry.item)"
       />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { UserMonitorView, UserMonitorDetail } from '@/api/channelMonitor'
+import {
+  findHealthWindow,
+  useChannelMonitorFormat,
+} from '@/composables/useChannelMonitorFormat'
 import EmptyState from '@/components/common/EmptyState.vue'
 import MonitorCard from './MonitorCard.vue'
 
@@ -67,15 +74,32 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const { resolveHealthWindow } = useChannelMonitorFormat()
 
-function resolveAvailability(item: UserMonitorView): number | null {
-  if (props.window === '7d') {
-    return item.availability_7d ?? null
+const windowDays = computed(() => (props.window === '7d' ? 7 : props.window === '15d' ? 15 : 30))
+
+function resolveAvailability(item: UserMonitorView) {
+  const days = windowDays.value
+  if (findHealthWindow(item.health_windows, days)) {
+    return resolveHealthWindow(item.health_windows, days, days === 7 ? item.availability_7d : null)
   }
   const detail = props.detailCache[item.id]
-  if (!detail) return null
-  const primary = detail.models.find(m => m.model === item.primary_model)
-  if (!primary) return null
-  return props.window === '15d' ? primary.availability_15d ?? null : primary.availability_30d ?? null
+  const primary = detail?.models.find((m) => m.model === item.primary_model)
+  const legacy = days === 7
+    ? (primary?.availability_7d ?? item.availability_7d)
+    : primary
+      ? (days === 15 ? primary.availability_15d : primary.availability_30d)
+      : null
+  if (findHealthWindow(primary?.health_windows, days)) {
+    return resolveHealthWindow(primary?.health_windows, days, legacy)
+  }
+  return resolveHealthWindow(undefined, days, legacy)
 }
+
+const cardViews = computed(() =>
+  props.items.map((item) => ({
+    item,
+    availability: resolveAvailability(item),
+  })),
+)
 </script>

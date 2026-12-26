@@ -254,6 +254,8 @@ type SystemSettings struct {
 	AccountSchedulingThresholds    map[string]int `json:"account_scheduling_thresholds"`
 	OpenAIAdvancedSchedulerEnabled bool           `json:"openai_advanced_scheduler_enabled"`
 	service.OpenAISchedulerSettings
+	// OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost 只读：上游成本调度生效权重
+	OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost string `json:"openai_advanced_scheduler_effective_weight_upstream_cost"`
 
 	// Payment configuration
 	PaymentEnabled                   bool     `json:"payment_enabled"`
@@ -294,7 +296,9 @@ type SystemSettings struct {
 	// Channel Monitor feature switch
 	ChannelMonitorEnabled                bool `json:"channel_monitor_enabled"`
 	ChannelMonitorPublicEnabled          bool `json:"channel_monitor_public_enabled"`
+	ChannelMonitorShowQuota              bool `json:"channel_monitor_show_quota"`
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
+	ChannelMonitorHealthMinimumSample    int  `json:"channel_monitor_health_minimum_sample"`
 
 	// Available Channels feature switch (user-facing aggregate view)
 	AvailableChannelsEnabled        bool `json:"available_channels_enabled"`
@@ -389,6 +393,7 @@ type PublicSettings struct {
 
 	ChannelMonitorEnabled                bool `json:"channel_monitor_enabled"`
 	ChannelMonitorPublicEnabled          bool `json:"channel_monitor_public_enabled"`
+	ChannelMonitorShowQuota              bool `json:"channel_monitor_show_quota"`
 	ChannelMonitorDefaultIntervalSeconds int  `json:"channel_monitor_default_interval_seconds"`
 
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`

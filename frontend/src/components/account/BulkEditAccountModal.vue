@@ -23,6 +23,13 @@
 
       <div v-if="bulkResult" class="rounded-lg border border-gray-200 bg-gray-50 p-4 text-sm dark:border-dark-600 dark:bg-dark-700/50">
         <p>{{ t('admin.accounts.bulkEdit.resultSummary', bulkResult) }}</p>
+        <p
+          v-if="bulkResult.shadowInheritanceCount && bulkResult.shadowInheritanceCount > 0"
+          data-testid="bulk-edit-shadow-inheritance-summary"
+          class="mt-1.5 text-xs text-blue-700 dark:text-blue-300"
+        >
+          {{ t('admin.accounts.bulkEdit.shadowInheritanceSummary', { count: bulkResult.shadowInheritanceCount }) }}
+        </p>
         <div v-if="bulkResult.failedIds.length" class="mt-2 flex items-center justify-between gap-3">
           <span class="break-all text-red-600">{{ bulkResult.failedIds.join(', ') }}</span>
           <button type="button" class="btn btn-secondary" @click="copyFailedAccountIds">
@@ -316,6 +323,15 @@
                     </svg>
                   </button>
                 </div>
+              </div>
+
+              <div
+                v-if="modelMappingValidationMessage"
+                data-testid="bulk-model-mapping-error"
+                role="alert"
+                class="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+              >
+                {{ modelMappingValidationMessage }}
               </div>
 
               <button
@@ -830,6 +846,180 @@
         </div>
       </div>
 
+      <!-- OpenAI OAuth long-context billing -->
+      <div v-if="allOpenAIOAuth" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex-1 pr-4">
+            <label
+              id="bulk-edit-openai-long-context-label"
+              class="input-label mb-0"
+              for="bulk-edit-openai-long-context-enabled"
+            >
+              {{ t('admin.accounts.bulkEdit.longContextBilling') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.bulkEdit.longContextBillingDesc') }}
+            </p>
+          </div>
+          <input
+            v-model="enableOpenAILongContextBilling"
+            id="bulk-edit-openai-long-context-enabled"
+            type="checkbox"
+            aria-controls="bulk-edit-openai-long-context-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div
+          id="bulk-edit-openai-long-context-body"
+          :class="!enableOpenAILongContextBilling && 'pointer-events-none opacity-50'"
+          role="group"
+          aria-labelledby="bulk-edit-openai-long-context-label"
+          class="space-y-2"
+        >
+          <button
+            id="bulk-edit-openai-long-context-toggle"
+            type="button"
+            role="switch"
+            :aria-checked="openAILongContextBillingEnabled"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              openAILongContextBillingEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+            @click="openAILongContextBillingEnabled = !openAILongContextBillingEnabled"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                openAILongContextBillingEnabled ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+          <p
+            v-if="longContextAnalysis.orphanShadowIds.length > 0"
+            data-testid="bulk-edit-openai-long-context-shadow-warning"
+            class="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-900/20 dark:text-red-300"
+          >
+            {{ t('admin.accounts.bulkEdit.longContextShadowParentRequired', { ids: longContextAnalysis.orphanShadowIds.join(', ') }) }}
+          </p>
+          <p
+            v-else-if="longContextAnalysis.unsupportedCount > 0 || (longContextAnalysis.hasDetails && longContextAnalysis.rootOAuthCount === 0)"
+            data-testid="bulk-edit-openai-long-context-unsupported-warning"
+            class="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-900/20 dark:text-red-300"
+          >
+            {{ t('admin.accounts.bulkEdit.longContextUnsupportedTarget') }}
+          </p>
+          <p
+            v-else-if="longContextAnalysis.selectedShadowWithParentCount > 0"
+            data-testid="bulk-edit-openai-long-context-shadow-hint"
+            class="rounded-lg bg-blue-50 px-3 py-2 text-xs text-blue-700 dark:bg-blue-900/20 dark:text-blue-300"
+          >
+            {{ t('admin.accounts.bulkEdit.longContextSelectedShadowsHint', { count: longContextAnalysis.selectedShadowWithParentCount }) }}
+          </p>
+        </div>
+      </div>
+
+      <!-- OpenAI API Key Responses API mode -->
+      <div v-if="allOpenAIAPIKey" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex-1 pr-4">
+            <label
+              id="bulk-edit-openai-responses-mode-label"
+              class="input-label mb-0"
+              for="bulk-edit-openai-responses-mode-enabled"
+            >
+              {{ t('admin.accounts.openai.responsesMode') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.responsesModeDesc') }}
+            </p>
+          </div>
+          <input
+            v-model="enableOpenAIResponsesMode"
+            id="bulk-edit-openai-responses-mode-enabled"
+            type="checkbox"
+            aria-controls="bulk-edit-openai-responses-mode-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div
+          id="bulk-edit-openai-responses-mode-body"
+          :class="!enableOpenAIResponsesMode && 'pointer-events-none opacity-50'"
+          class="space-y-2"
+        >
+          <Select
+            v-model="openAIResponsesMode"
+            data-testid="bulk-edit-openai-responses-mode-select"
+            :options="openAIResponsesModeOptions"
+            :disabled="!enableOpenAIResponsesMode || isOpenAIResponsesModeDisabledByCapabilities"
+            aria-labelledby="bulk-edit-openai-responses-mode-label"
+          />
+          <p
+            v-if="isOpenAIResponsesModeDisabledByCapabilities"
+            data-testid="bulk-edit-openai-responses-disabled-hint"
+            class="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+          >
+            {{ t('admin.accounts.openai.responsesModeTextDisabledHint') }}
+          </p>
+        </div>
+      </div>
+
+      <!-- OpenAI endpoint capabilities -->
+      <div v-if="allOpenAIPassthroughCapable" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex-1 pr-4">
+            <label
+              id="bulk-edit-openai-capabilities-label"
+              class="input-label mb-0"
+              for="bulk-edit-openai-capabilities-enabled"
+            >
+              {{ t('admin.accounts.openai.endpointCapabilities') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.endpointCapabilitiesDesc') }}
+            </p>
+          </div>
+          <input
+            v-model="enableOpenAIEndpointCapabilities"
+            id="bulk-edit-openai-capabilities-enabled"
+            type="checkbox"
+            aria-controls="bulk-edit-openai-capabilities-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div
+          id="bulk-edit-openai-capabilities-body"
+          :class="!enableOpenAIEndpointCapabilities && 'pointer-events-none opacity-50'"
+          role="group"
+          aria-labelledby="bulk-edit-openai-capabilities-label"
+          class="space-y-2"
+        >
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label
+              v-for="option in openAIEndpointCapabilityOptions"
+              :key="option.value"
+              class="flex cursor-pointer items-center gap-2 rounded-lg border border-gray-200 px-3 py-2 text-sm dark:border-dark-600"
+            >
+              <input
+                type="checkbox"
+                class="rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500"
+                :data-testid="`bulk-edit-openai-capability-${option.value}`"
+                :disabled="!enableOpenAIEndpointCapabilities"
+                :checked="openAIEndpointCapabilities.includes(option.value)"
+                @change="toggleOpenAIEndpointCapability(option.value, $event)"
+              />
+              <span class="text-gray-700 dark:text-gray-200">{{ option.label }}</span>
+            </label>
+          </div>
+          <p
+            v-if="enableOpenAIEndpointCapabilities && !openAIEndpointCapabilities.includes('chat_completions')"
+            data-testid="bulk-edit-openai-capabilities-clear-forced-hint"
+            class="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+          >
+            {{ t('admin.accounts.bulkEdit.capabilitiesRemoveChatClearsForcedHint') }}
+          </p>
+        </div>
+      </div>
+
       <!-- OpenAI API Key structured output mode -->
       <div v-if="allOpenAIAPIKey" class="border-t border-gray-200 pt-4">
         <div class="mb-3 flex items-center justify-between">
@@ -883,6 +1073,61 @@
             data-testid="bulk-edit-openai-apikey-ws-mode-select"
             :options="openAIWSModeOptions"
             aria-labelledby="bulk-edit-openai-apikey-ws-mode-label"
+          />
+        </div>
+      </div>
+
+      <!-- Header override -->
+      <div v-if="allHeaderOverrideCapable" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="flex items-center justify-between">
+          <div class="flex-1 pr-4">
+            <label
+              id="bulk-edit-header-override-label"
+              class="input-label mb-0"
+              for="bulk-edit-header-override-enabled"
+            >
+              {{ t('admin.accounts.headerOverride.title') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.headerOverride.hint') }}
+            </p>
+          </div>
+          <input
+            id="bulk-edit-header-override-enabled"
+            v-model="enableHeaderOverride"
+            type="checkbox"
+            aria-controls="bulk-edit-header-override-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div v-if="enableHeaderOverride" id="bulk-edit-header-override-body" class="mt-3 space-y-3">
+          <button
+            id="bulk-edit-header-override-toggle"
+            type="button"
+            role="switch"
+            :aria-checked="headerOverrideEnabled"
+            aria-labelledby="bulk-edit-header-override-label"
+            aria-describedby="bulk-edit-header-override-description"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              headerOverrideEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+            @click="headerOverrideEnabled = !headerOverrideEnabled"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform',
+                headerOverrideEnabled ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+          <p id="bulk-edit-header-override-description" class="text-xs text-gray-500 dark:text-gray-400">
+            {{ headerOverrideEnabled ? t('admin.accounts.headerOverride.info') : t('admin.accounts.headerOverride.bulkDisableHint') }}
+          </p>
+          <HeaderOverrideEditor
+            v-if="headerOverrideEnabled"
+            v-model:rows="headerOverrideRows"
+            :platform="allOpenAIAPIKey ? 'openai' : 'anthropic'"
           />
         </div>
       </div>
@@ -1176,6 +1421,7 @@
           <GroupSelector
             v-model="groupIds"
             :groups="groups"
+            :bound-group-ids="[]"
             aria-labelledby="bulk-edit-groups-label"
           />
         </div>
@@ -1247,13 +1493,31 @@ import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
-import type { Proxy as ProxyConfig, AdminGroup, Account, AccountPlatform, AccountType, OpenAICompactMode } from '@/types'
+import type {
+  Proxy as ProxyConfig,
+  SimpleModeGroupReference,
+  Account,
+  AccountPlatform,
+  AccountType,
+  OpenAICompactMode,
+  OpenAIResponsesMode,
+  OpenAIEndpointCapability
+} from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
+import {
+  HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY,
+  HEADER_OVERRIDES_CREDENTIAL_KEY,
+  buildHeaderOverridesObject,
+  isHeaderOverrideCapable,
+  validateHeaderOverrideRows,
+  type HeaderOverrideRow
+} from '@/components/account/credentialsBuilder'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
 import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
 import {
@@ -1266,7 +1530,10 @@ import { isValidUpstreamRequestIdHeader, UPSTREAM_REQUEST_ID_HEADER_EXTRA_KEY } 
 import Icon from '@/components/icons/Icon.vue'
 import {
   buildModelMappingObject as buildModelMappingPayload,
-  getPresetMappingsByPlatform
+  formatAccountModelMappingApiError,
+  formatModelMappingViolation,
+  getPresetMappingsByPlatform,
+  validateModelMappingEntries
 } from '@/composables/useModelWhitelist'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -1289,9 +1556,10 @@ interface Props {
     previewCount?: number
     selectedPlatforms?: AccountPlatform[]
     selectedTypes?: AccountType[]
+    selectedAccounts?: Account[]
   }
   proxies: ProxyConfig[]
-  groups: AdminGroup[]
+  groups: SimpleModeGroupReference[]
 }
 
 const props = defineProps<Props>()
@@ -1337,6 +1605,94 @@ const allOpenAIAPIKey = computed(() => {
   )
 })
 
+// 批量覆写的范围比单账号编辑更窄，不能仅依赖单账号资格。
+const allHeaderOverrideCapable = computed(() =>
+  targetSelectedPlatforms.value.length > 0 &&
+  targetSelectedPlatforms.value.every(p =>
+    (p === 'anthropic' || p === 'openai') && isHeaderOverrideCapable(p, 'apikey')
+  ) &&
+  targetSelectedTypes.value.length > 0 &&
+  targetSelectedTypes.value.every(type => type === 'apikey')
+)
+
+const updateOpenAIEndpointCapabilities = computed(
+  () => allOpenAIPassthroughCapable.value && enableOpenAIEndpointCapabilities.value
+)
+const updateOpenAIResponsesMode = computed(
+  () => allOpenAIAPIKey.value && enableOpenAIResponsesMode.value
+)
+const updateOpenAILongContextBilling = computed(
+  () => allOpenAIOAuth.value && enableOpenAILongContextBilling.value
+)
+const effectiveSelectedAccounts = computed<Account[]>(() =>
+  targetMode.value === 'filtered'
+    ? (props.target?.selectedAccounts ?? [])
+    : (props.selectedAccounts ?? [])
+)
+const longContextAnalysis = computed(() => {
+  const accounts = effectiveSelectedAccounts.value
+  if (accounts.length === 0) {
+    return {
+      hasDetails: false,
+      rootOAuthCount: 0,
+      selectedShadowWithParentCount: 0,
+      orphanShadowIds: [] as number[],
+      unsupportedCount: 0,
+      canSubmit: true
+    }
+  }
+  const byId = new Map<number, Account>()
+  for (const account of accounts) {
+    byId.set(account.id, account)
+  }
+  const selectedIdSet = targetMode.value === 'selected' ? new Set(props.accountIds) : null
+  const hasCompleteDetails = selectedIdSet != null
+    ? selectedIdSet.size > 0 && Array.from(selectedIdSet).every(id => byId.has(id))
+    : accounts.length === targetPreviewCount.value
+  let rootOAuthCount = 0
+  let selectedShadowWithParentCount = 0
+  let unsupportedCount = 0
+  const orphanShadowIds: number[] = []
+  for (const account of accounts) {
+    if (account.parent_account_id != null) {
+      const parent = byId.get(account.parent_account_id)
+      if (parent != null) {
+        const validParent =
+          parent.parent_account_id == null &&
+          parent.platform === 'openai' &&
+          parent.type === 'oauth'
+        if (!validParent) {
+          orphanShadowIds.push(account.id)
+        } else {
+          selectedShadowWithParentCount++
+        }
+      } else if (!hasCompleteDetails) {
+        // 跨页选中时父账号可能不在当前页明细中：仅当明确不在完整选中 ID 集合内才阻断，其余交由后端校验。
+        if (selectedIdSet != null && !selectedIdSet.has(account.parent_account_id)) {
+          orphanShadowIds.push(account.id)
+        }
+      } else {
+        orphanShadowIds.push(account.id)
+      }
+    } else if (account.platform === 'openai' && account.type === 'oauth') {
+      rootOAuthCount++
+    } else {
+      unsupportedCount++
+    }
+  }
+  return {
+    hasDetails: hasCompleteDetails,
+    rootOAuthCount,
+    selectedShadowWithParentCount,
+    orphanShadowIds,
+    unsupportedCount,
+    canSubmit:
+      orphanShadowIds.length === 0 &&
+      unsupportedCount === 0 &&
+      (!hasCompleteDetails || rootOAuthCount > 0)
+  }
+})
+
 // 是否全部为 Anthropic OAuth/SetupToken（RPM 配置仅在此条件下显示）
 const allAnthropicOAuthOrSetupToken = computed(() => {
   return (
@@ -1373,6 +1729,10 @@ const enableBaseUrl = ref(false)
 const enableModelRestriction = ref(false)
 const enableCustomErrorCodes = ref(false)
 const enableInterceptWarmup = ref(false)
+const enableHeaderOverride = ref(false)
+const updateHeaderOverride = computed(() => allHeaderOverrideCapable.value && enableHeaderOverride.value)
+const headerOverrideEnabled = ref(false)
+const headerOverrideRows = ref<HeaderOverrideRow[]>([])
 const enableProxy = ref(false)
 const enableConcurrency = ref(false)
 const enableLoadFactor = ref(false)
@@ -1387,6 +1747,9 @@ const enableOpenAIAPIKeyWSMode = ref(false)
 const enableCodexCLIOnly = ref(false)
 const enableCodexIdentityMode = ref(false)
 const enableStructuredOutputMode = ref(false)
+const enableOpenAIResponsesMode = ref(false)
+const enableOpenAIEndpointCapabilities = ref(false)
+const enableOpenAILongContextBilling = ref(false)
 const enableOpenAICompactMode = ref(false)
 const enableOpenAICompactModelMapping = ref(false)
 const enableOpenAIImageSizeTiers = ref(false)
@@ -1414,7 +1777,13 @@ const upstreamCostMultiplier = ref<string | number>('1.0000')
 const upstreamCostMultiplierChangeReason = ref('')
 const showUpstreamMultiplierConfirm = ref(false)
 const pendingUpstreamUpdates = ref<Record<string, unknown> | null>(null)
-const bulkResult = ref<{ success: number; unchanged: number; failed: number; failedIds: number[] } | null>(null)
+const bulkResult = ref<{
+  success: number
+  unchanged: number
+  failed: number
+  failedIds: number[]
+  shadowInheritanceCount?: number
+} | null>(null)
 const status = ref<'active' | 'inactive'>('active')
 const groupIds = ref<number[]>([])
 const openaiPassthroughEnabled = ref(false)
@@ -1423,6 +1792,9 @@ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OF
 const codexCLIOnlyEnabled = ref(false)
 const codexIdentityMode = ref<'off' | 'device' | 'session' | 'full'>('off')
 const openAIStructuredOutputMode = ref<'native' | 'force_non_strict'>('native')
+const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
+const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings'])
+const openAILongContextBillingEnabled = ref(false)
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
@@ -1522,6 +1894,48 @@ const openAIStructuredOutputModeOptions = computed(() => [
   { value: 'native', label: t('admin.accounts.openai.structuredOutputModeNative') },
   { value: 'force_non_strict', label: t('admin.accounts.openai.structuredOutputModeForceNonStrict') }
 ])
+const openAIResponsesModeOptions = computed(() => [
+  { value: 'auto', label: t('admin.accounts.openai.responsesModeAuto') },
+  { value: 'force_responses', label: t('admin.accounts.openai.responsesModeForceResponses') },
+  { value: 'force_chat_completions', label: t('admin.accounts.openai.responsesModeForceChatCompletions') }
+])
+const openAIEndpointCapabilityOptions = computed<{ value: OpenAIEndpointCapability; label: string }[]>(() => [
+  { value: 'chat_completions', label: t('admin.accounts.openai.capabilityTextAuto') },
+  { value: 'embeddings', label: t('admin.accounts.openai.capabilityEmbeddings') }
+])
+const isOpenAIResponsesModeDisabledByCapabilities = computed(
+  () =>
+    updateOpenAIEndpointCapabilities.value &&
+    !openAIEndpointCapabilities.value.includes('chat_completions')
+)
+const normalizeOpenAIEndpointCapabilities = (values: OpenAIEndpointCapability[]): OpenAIEndpointCapability[] => {
+  const allowed: OpenAIEndpointCapability[] = ['chat_completions', 'embeddings']
+  const selected = allowed.filter(value => values.includes(value))
+  return selected.length > 0 ? selected : allowed
+}
+const toggleOpenAIEndpointCapability = (capability: OpenAIEndpointCapability, event?: Event) => {
+  if (openAIEndpointCapabilities.value.includes(capability)) {
+    if (openAIEndpointCapabilities.value.length <= 1) {
+      const input = event?.target as HTMLInputElement | null
+      if (input) input.checked = true
+      return
+    }
+    openAIEndpointCapabilities.value = openAIEndpointCapabilities.value.filter(value => value !== capability)
+    if (capability === 'chat_completions') {
+      openAIResponsesMode.value = 'auto'
+    }
+    return
+  }
+  openAIEndpointCapabilities.value = normalizeOpenAIEndpointCapabilities([
+    ...openAIEndpointCapabilities.value,
+    capability
+  ])
+}
+watch(isOpenAIResponsesModeDisabledByCapabilities, (disabled) => {
+  if (disabled && openAIResponsesMode.value !== 'auto') {
+    openAIResponsesMode.value = 'auto'
+  }
+})
 const openAIWSModeHintKey = computed(() =>
   resolveOpenAIWSModeHintKey(openaiOAuthResponsesWebSocketV2Mode.value)
 )
@@ -1605,6 +2019,21 @@ const removeErrorCode = (code: number) => {
     selectedErrorCodes.value.splice(index, 1)
   }
 }
+
+const modelMappingValidationIssues = computed(() => {
+  if (!enableModelRestriction.value || isOpenAIModelRestrictionDisabled.value) return []
+  return validateModelMappingEntries(
+    modelRestrictionMode.value,
+    allowedModels.value,
+    modelMappings.value
+  )
+})
+
+const modelMappingValidationMessage = computed(() => {
+  const first = modelMappingValidationIssues.value[0]
+  if (!first) return ''
+  return formatModelMappingViolation(first.violation, t)
+})
 
 const buildModelMappingObject = (): Record<string, string> | null => {
   return buildModelMappingPayload(
@@ -1711,6 +2140,15 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     credentialsChanged = true
   }
 
+  if (updateHeaderOverride.value) {
+    // JSONB 合并不会删除旧键，明确关闭时必须同时覆盖开关和旧映射。
+    credentials[HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY] = headerOverrideEnabled.value
+    credentials[HEADER_OVERRIDES_CREDENTIAL_KEY] = headerOverrideEnabled.value
+      ? buildHeaderOverridesObject(headerOverrideRows.value)
+      : {}
+    credentialsChanged = true
+  }
+
   if (enableOpenAIWSMode.value) {
     const extra = ensureExtra()
     extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
@@ -1740,6 +2178,21 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
   if (enableStructuredOutputMode.value) {
     const extra = ensureExtra()
     extra.structured_output_mode = openAIStructuredOutputMode.value
+  }
+
+  if (updateOpenAIEndpointCapabilities.value) {
+    credentials.openai_capabilities = normalizeOpenAIEndpointCapabilities(openAIEndpointCapabilities.value)
+    credentialsChanged = true
+  }
+
+  if (updateOpenAIResponsesMode.value) {
+    const extra = ensureExtra()
+    extra.openai_responses_mode = openAIResponsesMode.value
+  }
+
+  if (updateOpenAILongContextBilling.value) {
+    const extra = ensureExtra()
+    extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
   }
 
   if (enableOpenAICompactMode.value) {
@@ -1848,6 +2301,7 @@ const handleSubmit = async () => {
     enableModelRestriction.value ||
     enableCustomErrorCodes.value ||
     enableInterceptWarmup.value ||
+    updateHeaderOverride.value ||
     enableProxy.value ||
     enableConcurrency.value ||
     enableLoadFactor.value ||
@@ -1861,6 +2315,9 @@ const handleSubmit = async () => {
     enableCodexCLIOnly.value ||
     enableCodexIdentityMode.value ||
     enableStructuredOutputMode.value ||
+    updateOpenAIResponsesMode.value ||
+    updateOpenAIEndpointCapabilities.value ||
+    updateOpenAILongContextBilling.value ||
     enableOpenAICompactMode.value ||
     enableOpenAICompactModelMapping.value ||
     (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) ||
@@ -1880,6 +2337,7 @@ const handleSubmit = async () => {
       enableModelRestriction.value ||
       enableCustomErrorCodes.value ||
       enableInterceptWarmup.value ||
+      updateHeaderOverride.value ||
       enableProxy.value ||
       enableConcurrency.value ||
       enableLoadFactor.value ||
@@ -1892,6 +2350,9 @@ const handleSubmit = async () => {
       enableCodexCLIOnly.value ||
       enableCodexIdentityMode.value ||
       enableStructuredOutputMode.value ||
+      updateOpenAIResponsesMode.value ||
+      updateOpenAIEndpointCapabilities.value ||
+      updateOpenAILongContextBilling.value ||
       enableOpenAICompactMode.value ||
       enableOpenAICompactModelMapping.value ||
       (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) ||
@@ -1922,6 +2383,39 @@ const handleSubmit = async () => {
       appStore.showError(t('admin.accounts.upstreamRequestIdHeaderInvalid'))
       return
     }
+  }
+
+  if (updateHeaderOverride.value && headerOverrideEnabled.value) {
+    const error = validateHeaderOverrideRows(headerOverrideRows.value)
+    if (error) {
+      appStore.showError(t(`admin.accounts.headerOverride.${error}`))
+      return
+    }
+  }
+
+  if (
+    updateOpenAIResponsesMode.value &&
+    openAIResponsesMode.value === 'force_responses' &&
+    updateOpenAIEndpointCapabilities.value &&
+    !openAIEndpointCapabilities.value.includes('chat_completions')
+  ) {
+    appStore.showError(t('admin.accounts.bulkEdit.responsesRequiresChatError'))
+    return
+  }
+
+  if (updateOpenAILongContextBilling.value && !longContextAnalysis.value.canSubmit) {
+    const message = longContextAnalysis.value.orphanShadowIds.length > 0
+      ? t('admin.accounts.bulkEdit.longContextShadowParentRequired', {
+          ids: longContextAnalysis.value.orphanShadowIds.join(', ')
+        })
+      : t('admin.accounts.bulkEdit.longContextUnsupportedTarget')
+    appStore.showError(message)
+    return
+  }
+
+  if (enableModelRestriction.value && !isOpenAIModelRestrictionDisabled.value && modelMappingValidationMessage.value) {
+    appStore.showError(modelMappingValidationMessage.value)
+    return
   }
 
   const built = buildUpdatePayload()
@@ -1960,18 +2454,31 @@ const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
     const success = res.success || 0
     const unchanged = res.unchanged || 0
     const failed = res.failed || 0
+    const shadowInheritanceCount = typeof res.shadow_inheritance_count === 'number'
+      ? res.shadow_inheritance_count
+      : undefined
 
     bulkResult.value = {
       success,
       unchanged,
       failed,
-      failedIds: res.failed_ids || res.results.filter(item => !item.success).map(item => item.account_id)
+      failedIds: res.failed_ids || res.results.filter(item => !item.success).map(item => item.account_id),
+      shadowInheritanceCount
     }
 
+    const summaryMessage = shadowInheritanceCount && shadowInheritanceCount > 0
+      ? t('admin.accounts.bulkEdit.resultSummaryWithShadowInheritance', {
+          success,
+          unchanged,
+          failed,
+          shadowCount: shadowInheritanceCount
+        })
+      : t('admin.accounts.bulkEdit.resultSummary', bulkResult.value)
+
     if (failed === 0) {
-      appStore.showSuccess(t('admin.accounts.bulkEdit.resultSummary', bulkResult.value))
+      appStore.showSuccess(summaryMessage)
     } else if (success > 0 || unchanged > 0) {
-      appStore.showError(t('admin.accounts.bulkEdit.resultSummary', bulkResult.value))
+      appStore.showError(summaryMessage)
     } else {
       appStore.showError(t('admin.accounts.bulkEdit.failed'))
     }
@@ -1988,7 +2495,7 @@ const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
       mixedChannelWarningMessage.value = error.message
       showMixedChannelWarning.value = true
     } else {
-      appStore.showError(error.message || t('admin.accounts.bulkEdit.failed'))
+      appStore.showError(formatAccountModelMappingApiError(error, t, t('admin.accounts.bulkEdit.failed')))
       console.error('Error bulk updating accounts:', error)
     }
   } finally {
@@ -2032,6 +2539,9 @@ watch(
       enableModelRestriction.value = false
       enableCustomErrorCodes.value = false
       enableInterceptWarmup.value = false
+      enableHeaderOverride.value = false
+      headerOverrideEnabled.value = false
+      headerOverrideRows.value = []
       enableProxy.value = false
       enableConcurrency.value = false
       enableLoadFactor.value = false
@@ -2046,6 +2556,9 @@ watch(
       enableCodexCLIOnly.value = false
       enableCodexIdentityMode.value = false
       enableStructuredOutputMode.value = false
+      enableOpenAIResponsesMode.value = false
+      enableOpenAIEndpointCapabilities.value = false
+      enableOpenAILongContextBilling.value = false
       enableOpenAICompactMode.value = false
       enableOpenAICompactModelMapping.value = false
       enableOpenAIImageSizeTiers.value = false
@@ -2075,6 +2588,9 @@ watch(
       codexCLIOnlyEnabled.value = false
       codexIdentityMode.value = 'off'
       openAIStructuredOutputMode.value = 'native'
+      openAIResponsesMode.value = 'auto'
+      openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+      openAILongContextBillingEnabled.value = false
       openAICompactMode.value = 'auto'
       openAICompactModelMappings.value = []
       openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]

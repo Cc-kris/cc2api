@@ -1,6 +1,8 @@
+import { execFileSync } from 'node:child_process'
 import { expect, test } from '@playwright/test'
 import { scalar } from '../helpers/db'
 import { ADMIN_EMAIL, ADMIN_PASSWORD, BASE, login, navigate, screenshot } from '../helpers/ui'
+import { PG_CONTAINER } from '../helpers/stack'
 
 async function enableInvitationRegistration(page: any, locale: 'zh-CN' | 'en-US') {
   await login(page, ADMIN_EMAIL, ADMIN_PASSWORD, locale)
@@ -24,6 +26,13 @@ async function enableInvitationRegistration(page: any, locale: 'zh-CN' | 'en-US'
   ])
   expect(saved.status(), await saved.text()).toBeLessThan(300)
 }
+
+test.afterEach(() => {
+  // Settings are preserved across runs and across the mobile project. Leaving the
+  // invitation gate on would make later registration specs fail for the wrong reason.
+  execFileSync('docker', ['exec', PG_CONTAINER, 'psql', '-U', 'postgres', '-d', 'sub2api', '-c',
+    "UPDATE settings SET value='false', updated_at=now() WHERE key='invitation_code_enabled'"], { stdio: 'ignore' })
+})
 
 test('AC15 同一邀请码第二个真实浏览器注册被界面拒绝且没有残留用户', async ({ page }, testInfo) => {
   // The exact 20-way registration/OAuth race is covered by the PostgreSQL integration suite.
@@ -57,6 +66,8 @@ test('AC15 同一邀请码第二个真实浏览器注册被界面拒绝且没有
       await p.goto(BASE + '/register')
       await p.locator('#email').fill(email)
       await p.locator('#password').fill('E2e-Passw0rd!')
+      // v08-T33 requires the confirmation field before the form can submit.
+      await p.locator('#confirmPassword').fill('E2e-Passw0rd!')
       await p.locator('#invitation_code').fill(code)
       if (context === first) {
         await expect(p.locator('body')).toContainText(/Invitation code is valid|邀请码有效/)

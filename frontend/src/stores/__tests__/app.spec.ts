@@ -252,6 +252,13 @@ describe('useAppStore', () => {
   // --- 公开设置 ---
 
   describe('公开设置加载', () => {
+    const monitorSettings = {
+      channel_monitor_enabled: true,
+      channel_monitor_public_enabled: false,
+      channel_monitor_show_quota: true,
+      channel_monitor_default_interval_seconds: 120,
+    }
+
     it('从 window.__APP_CONFIG__ 初始化', () => {
       const windowAny = window as any
       windowAny.__APP_CONFIG__ = {
@@ -261,6 +268,7 @@ describe('useAppStore', () => {
         contact_info: 'test@test.com',
         api_base_url: 'https://api.test.com',
         doc_url: 'https://docs.test.com',
+        ...monitorSettings,
       }
 
       const store = useAppStore()
@@ -271,6 +279,7 @@ describe('useAppStore', () => {
       expect(store.siteLogo).toBe('/logo.png')
       expect(store.siteVersion).toBe('1.0.0')
       expect(store.publicSettingsLoaded).toBe(true)
+      expect(store.cachedPublicSettings).toMatchObject(monitorSettings)
     })
 
     it('无注入配置时返回 false', () => {
@@ -321,12 +330,15 @@ describe('useAppStore', () => {
         custom_endpoints: [],
         linuxdo_oauth_enabled: false,
         backend_mode_enabled: false,
-        version: '1.0.0'
+        version: '1.0.0',
+        ...monitorSettings,
       })
 
       const store = useAppStore()
       await store.fetchPublicSettings(true)
 
+      expect(store.cachedPublicSettings).toMatchObject(monitorSettings)
+      expect(window.__APP_CONFIG__).toMatchObject(monitorSettings)
       expect((window as any).__APP_CONFIG__.table_default_page_size).toBe(1000)
       expect((window as any).__APP_CONFIG__.table_page_size_options).toEqual([20, 100, 1000])
       expect(localStorage.getItem('table-page-size')).toBeNull()

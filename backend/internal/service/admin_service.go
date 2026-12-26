@@ -56,6 +56,8 @@ type AdminService interface {
 
 	// Group management
 	ListGroups(ctx context.Context, page, pageSize int, platform, status, search string, isExclusive *bool, sortBy, sortOrder string) ([]Group, int64, error)
+	ListBasicGroups(ctx context.Context, page, pageSize int, platform, status, search string) ([]Group, int64, error)
+	ListGroupCandidates(ctx context.Context, platform string, subscriptionOnly bool) ([]Group, error)
 	GetAllGroups(ctx context.Context) ([]Group, error)
 	GetAllGroupsByPlatform(ctx context.Context, platform string) ([]Group, error)
 	GetGroup(ctx context.Context, id int64) (*Group, error)
@@ -63,8 +65,11 @@ type AdminService interface {
 	CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error)
 	UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error)
 	DeleteGroup(ctx context.Context, id int64) error
+	DeleteGroupIfEmpty(ctx context.Context, id int64) error
 	DuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error)
 	RecoverDuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Group, error)
+	DuplicateAccount(ctx context.Context, sourceID int64, actorScope, operationKey string, operatorID *int64) (*Account, error)
+	RecoverDuplicateAccount(ctx context.Context, sourceID int64, actorScope, operationKey string) (*Account, error)
 	GetGroupAPIKeys(ctx context.Context, groupID int64, page, pageSize int) ([]APIKey, int64, error)
 	GetGroupRateMultipliers(ctx context.Context, groupID int64) ([]UserGroupRateEntry, error)
 	ClearGroupRateMultipliers(ctx context.Context, groupID int64) error
@@ -81,14 +86,16 @@ type AdminService interface {
 	ReplaceUserGroup(ctx context.Context, userID, oldGroupID, newGroupID int64) (*ReplaceUserGroupResult, error)
 
 	// Account management
-	ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error)
+	ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string, lite bool) ([]Account, int64, error)
 	GetAccount(ctx context.Context, id int64) (*Account, error)
 	UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*Account, error)
 	GetAccountsByIDs(ctx context.Context, ids []int64) ([]*Account, error)
 	CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error)
 	CreateShadow(ctx context.Context, parentID int64, opts ShadowOptions) (*Account, error)
+	ApplyOAuthCredentials(ctx context.Context, account *Account, credentials, extra map[string]any, cache TokenCacheInvalidator) error
 	UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error)
 	DeleteAccount(ctx context.Context, id int64) error
+	BatchDeleteAccounts(ctx context.Context, ids []int64) (*AccountBatchDeleteResult, error)
 	RefreshAccountCredentials(ctx context.Context, id int64) (*Account, error)
 	ClearAccountError(ctx context.Context, id int64) (*Account, error)
 	SetAccountError(ctx context.Context, id int64, errorMsg string) error
@@ -113,6 +120,9 @@ type AdminService interface {
 	GetProxiesByIDs(ctx context.Context, ids []int64) ([]Proxy, error)
 	CreateProxy(ctx context.Context, input *CreateProxyInput) (*Proxy, error)
 	UpdateProxy(ctx context.Context, id int64, input *UpdateProxyInput) (*Proxy, error)
+	RestoreAccountProxy(ctx context.Context, accountID int64) (*Account, error)
+	// RestoreAccountsByOriginProxy restores accounts moved off originProxyID (V09-AC223).
+	RestoreAccountsByOriginProxy(ctx context.Context, originProxyID int64, accountIDs []int64) (restoredIDs, skippedIDs []int64, err error)
 	DeleteProxy(ctx context.Context, id int64) error
 	BatchDeleteProxies(ctx context.Context, ids []int64) (*ProxyBatchDeleteResult, error)
 	GetProxyAccounts(ctx context.Context, proxyID int64) ([]ProxyAccountSummary, error)
@@ -142,6 +152,8 @@ type CreateUserInput struct {
 	RPMLimit      int
 	AllowedGroups []int64
 	TagIDs        []int64
+	// RestrictPublicGroups 开启后该用户只能使用显式授权的分组（V09-R13）。
+	RestrictPublicGroups bool
 	// ActorAdminID 执行本次操作的管理员ID(来自JWT)，仅用于权限敏感操作的审计日志。
 	ActorAdminID int64
 }
@@ -161,6 +173,8 @@ type UpdateUserInput struct {
 	// GroupRates 用户专属分组倍率配置
 	// map[groupID]*rate，nil 表示删除该分组的专属倍率
 	GroupRates map[int64]*float64
+	// RestrictPublicGroups 使用指针区分「未提供」与「显式关闭」（V09-R13）。
+	RestrictPublicGroups *bool
 	// ActorAdminID 执行本次操作的管理员ID(来自JWT)，仅用于权限敏感操作的审计日志。
 	ActorAdminID int64
 }
@@ -204,6 +218,7 @@ type AdminBoundAuthIdentityChannel struct {
 }
 
 type CreateGroupInput struct {
+	I18n             GroupI18n
 	SearchPricePer1K *decimal.Decimal
 	// WebSearchPricePerCall is the per-call alpha/search price. nil uses the default.
 	WebSearchPricePerCall *decimal.Decimal
@@ -219,6 +234,13 @@ type CreateGroupInput struct {
 	// 图片生成计费配置（仅 antigravity 平台使用）
 	AllowImageGeneration bool
 	ImageCountBilling    bool
+	PeakRateEnabled      bool
+	PeakStart            string
+	PeakEnd              string
+	PeakRateMultiplier   *float64
+	ProfitControlEnabled bool
+	ProfitMinMargin      *float64
+	ProfitSafetyBuffer   *float64
 	ImageRateIndependent bool
 	ImageRateMultiplier  *float64
 	ImagePrice1K         *float64
@@ -247,6 +269,8 @@ type CreateGroupInput struct {
 	RequirePrivacySet           bool
 	MessagesDispatchModelConfig OpenAIMessagesDispatchModelConfig
 	ModelsListConfig            GroupModelsListConfig
+	// ModelAllowlist 分组模型白名单（V09-R14）；空表示不限制。
+	ModelAllowlist map[string][]string
 	// CodexModelsManifestConfig 固定账号 manifest 配置；创建路径禁止开启，仅编辑可配置。
 	CodexModelsManifestConfig GroupCodexModelsManifestConfig
 	// RPMLimit 分组 RPM 上限（0 = 不限制）
@@ -267,25 +291,48 @@ type CreateGroupInput struct {
 	CopyAccountsFromGroupIDs []int64
 }
 
+// GroupLimitMask selects the limit columns to write, independently of their nullable values.
+type GroupLimitMask struct {
+	Daily, Weekly, Monthly bool
+}
+
+type groupLimitUpdater interface {
+	UpdateWithLimitMask(context.Context, *Group, GroupLimitMask) error
+}
+
 type UpdateGroupInput struct {
+	// I18n nil leaves the stored translations unchanged. A non-nil map replaces them.
+	I18n                GroupI18n
 	SearchPricePer1K    *decimal.Decimal
 	SearchPriceProvided bool
 	// WebSearchPricePerCall is the per-call alpha/search price. Provided with nil clears it.
 	WebSearchPricePerCall  *decimal.Decimal
 	WebSearchPriceProvided bool
 	Name                   string
-	Description            string
-	Platform               string
-	RateMultiplier         *float64 // 使用指针以支持设置为0
-	IsExclusive            *bool
-	Status                 string
-	SubscriptionType       string   // standard/subscription
-	DailyLimitUSD          *float64 // 日限额 (USD)
-	WeeklyLimitUSD         *float64 // 周限额 (USD)
-	MonthlyLimitUSD        *float64 // 月限额 (USD)
+	// Description nil leaves the stored text unchanged; an explicit empty
+	// string clears it (V09-R52 / AC142).
+	Description             *string
+	Platform                string
+	RateMultiplier          *float64 // 使用指针以支持设置为0
+	IsExclusive             *bool
+	Status                  string
+	SubscriptionType        string   // standard/subscription
+	DailyLimitUSD           *float64 // 日限额 (USD)
+	DailyLimitUSDProvided   bool
+	WeeklyLimitUSD          *float64 // 周限额 (USD)
+	WeeklyLimitUSDProvided  bool
+	MonthlyLimitUSD         *float64 // 月限额 (USD)
+	MonthlyLimitUSDProvided bool
 	// 图片生成计费配置（仅 antigravity 平台使用）
 	AllowImageGeneration *bool
 	ImageCountBilling    *bool
+	PeakRateEnabled      *bool
+	PeakStart            *string
+	PeakEnd              *string
+	PeakRateMultiplier   *float64
+	ProfitControlEnabled *bool
+	ProfitMinMargin      *float64
+	ProfitSafetyBuffer   *float64
 	ImageRateIndependent *bool
 	ImageRateMultiplier  *float64
 	ImagePrice1K         *float64
@@ -314,6 +361,8 @@ type UpdateGroupInput struct {
 	RequirePrivacySet           *bool
 	MessagesDispatchModelConfig *OpenAIMessagesDispatchModelConfig
 	ModelsListConfig            *GroupModelsListConfig
+	// ModelAllowlist nil 表示不修改（V09-R14）；空 map 表示清除限制。
+	ModelAllowlist *map[string][]string
 	// CodexModelsManifestConfig nil 表示不修改；非 openai 平台会被归一化为关闭。
 	CodexModelsManifestConfig *GroupCodexModelsManifestConfig
 	// RPMLimit 分组 RPM 上限（0 = 不限制），nil 表示未提供不改动。
@@ -423,14 +472,15 @@ func dropDeprecatedUpstreamWarningExtra(extra map[string]any) {
 func platformSpecificBulkUpdateFieldsPresent(credentials, extra map[string]any) bool {
 	for _, key := range []string{
 		"openai_compact_mode", "openai_oauth_responses_websockets_v2_mode", "openai_oauth_responses_websockets_v2_enabled",
-		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_fingerprint_mode", "structured_output_mode",
+		"openai_apikey_responses_websockets_v2_mode", "openai_apikey_responses_websockets_v2_enabled", "codex_fingerprint_mode", "structured_output_mode", "openai_responses_mode", "openai_long_context_billing_enabled",
 	} {
 		if _, ok := extra[key]; ok {
 			return true
 		}
 	}
-	_, ok := credentials["compact_model_mapping"]
-	return ok
+	_, hasCompactMapping := credentials["compact_model_mapping"]
+	_, hasCapabilities := credentials["openai_capabilities"]
+	return hasCompactMapping || hasCapabilities
 }
 
 type BulkUpdateAccountFilters struct {
@@ -481,12 +531,13 @@ type UserGroupRPMStatus struct {
 
 // BulkUpdateAccountsResult is the aggregated response for bulk updates.
 type BulkUpdateAccountsResult struct {
-	Success    int                       `json:"success"`
-	Unchanged  int                       `json:"unchanged"`
-	Failed     int                       `json:"failed"`
-	SuccessIDs []int64                   `json:"success_ids"`
-	FailedIDs  []int64                   `json:"failed_ids"`
-	Results    []BulkUpdateAccountResult `json:"results"`
+	Success                int                       `json:"success"`
+	Unchanged              int                       `json:"unchanged"`
+	Failed                 int                       `json:"failed"`
+	ShadowInheritanceCount *int                      `json:"shadow_inheritance_count,omitempty"`
+	SuccessIDs             []int64                   `json:"success_ids"`
+	FailedIDs              []int64                   `json:"failed_ids"`
+	Results                []BulkUpdateAccountResult `json:"results"`
 }
 
 type CreateProxyInput struct {
@@ -496,6 +547,12 @@ type CreateProxyInput struct {
 	Port     int
 	Username string
 	Password string
+
+	ExpiresAt *time.Time
+	// FallbackMode defaults to ProxyFallbackModeNone when empty.
+	FallbackMode   string
+	BackupProxyID  *int64
+	ExpiryWarnDays *int
 }
 
 type UpdateProxyInput struct {
@@ -503,9 +560,18 @@ type UpdateProxyInput struct {
 	Protocol string
 	Host     string
 	Port     int
-	Username string
-	Password string
+	// A nil credential preserves the stored value; an empty string clears it.
+	Username *string
+	Password *string
 	Status   string
+
+	// The *Set flags tell an explicit null (clear the value) apart from an absent field (keep it).
+	ExpiresAtSet     bool
+	ExpiresAt        *time.Time
+	FallbackMode     *string
+	BackupProxyIDSet bool
+	BackupProxyID    *int64
+	ExpiryWarnDays   *int
 }
 
 type GenerateRedeemCodesInput struct {
@@ -657,6 +723,8 @@ type adminServiceImpl struct {
 	userSubRepo          UserSubscriptionRepository
 	privacyClientFactory PrivacyClientFactory
 	runtimeBlocker       AccountRuntimeBlocker
+
+	channelCacheInvalidator ChannelCacheInvalidator
 }
 
 type userTagRepository interface {
@@ -691,7 +759,12 @@ func NewAdminService(
 	userSubRepo UserSubscriptionRepository,
 	privacyClientFactory PrivacyClientFactory,
 	runtimeBlocker AccountRuntimeBlocker,
+	channelCacheInvalidators ...ChannelCacheInvalidator,
 ) AdminService {
+	var channelCacheInvalidator ChannelCacheInvalidator
+	if len(channelCacheInvalidators) > 0 {
+		channelCacheInvalidator = channelCacheInvalidators[0]
+	}
 	return &adminServiceImpl{
 		userRepo:             userRepo,
 		groupRepo:            groupRepo,
@@ -711,6 +784,8 @@ func NewAdminService(
 		userSubRepo:          userSubRepo,
 		privacyClientFactory: privacyClientFactory,
 		runtimeBlocker:       runtimeBlocker,
+
+		channelCacheInvalidator: channelCacheInvalidator,
 	}
 }
 
@@ -923,15 +998,16 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 	}
 
 	user := &User{
-		Email:         input.Email,
-		Username:      input.Username,
-		Notes:         input.Notes,
-		Role:          role,
-		Balance:       balance,
-		Concurrency:   input.Concurrency,
-		RPMLimit:      input.RPMLimit,
-		Status:        StatusActive,
-		AllowedGroups: input.AllowedGroups,
+		Email:                input.Email,
+		Username:             input.Username,
+		Notes:                input.Notes,
+		Role:                 role,
+		Balance:              balance,
+		Concurrency:          input.Concurrency,
+		RPMLimit:             input.RPMLimit,
+		Status:               StatusActive,
+		AllowedGroups:        input.AllowedGroups,
+		RestrictPublicGroups: input.RestrictPublicGroups,
 	}
 	if err := user.SetPassword(input.Password); err != nil {
 		return nil, err
@@ -1009,6 +1085,8 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	oldStatus := user.Status
 	oldRole := user.Role
 	oldRPMLimit := user.RPMLimit
+	oldRestrictPublicGroups := user.RestrictPublicGroups
+	oldAllowedGroups := append([]int64(nil), user.AllowedGroups...)
 
 	if input.Email != "" {
 		user.Email = input.Email
@@ -1057,6 +1135,10 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 		user.AllowedGroups = *input.AllowedGroups
 	}
 
+	if input.RestrictPublicGroups != nil {
+		user.RestrictPublicGroups = *input.RestrictPublicGroups
+	}
+
 	if err := s.userRepo.Update(ctx, user); err != nil {
 		return nil, err
 	}
@@ -1084,7 +1166,7 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	if s.authCacheInvalidator != nil {
 		// RPMLimit 直接参与 billing_cache_service.checkRPM 的三级级联，
 		// 不失效缓存会让修改在一个 L2 TTL 内失去效果。
-		if user.Concurrency != oldConcurrency || user.Status != oldStatus || user.Role != oldRole || user.RPMLimit != oldRPMLimit {
+		if user.Concurrency != oldConcurrency || user.Status != oldStatus || user.Role != oldRole || user.RPMLimit != oldRPMLimit || user.RestrictPublicGroups != oldRestrictPublicGroups || !sameInt64Set(user.AllowedGroups, oldAllowedGroups) {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, user.ID)
 		}
 	}
@@ -1111,6 +1193,23 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	}
 
 	return user, nil
+}
+
+func sameInt64Set(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[int64]int, len(a))
+	for _, value := range a {
+		counts[value]++
+	}
+	for _, value := range b {
+		if counts[value] == 0 {
+			return false
+		}
+		counts[value]--
+	}
+	return true
 }
 
 func (s *adminServiceImpl) DeleteUser(ctx context.Context, id int64) error {
@@ -1957,6 +2056,31 @@ func (s *adminServiceImpl) ListGroups(ctx context.Context, page, pageSize int, p
 	return groups, result.Total, nil
 }
 
+func (s *adminServiceImpl) ListBasicGroups(ctx context.Context, page, pageSize int, platform, status, search string) ([]Group, int64, error) {
+	repo, ok := s.groupRepo.(interface {
+		ListBasicGroups(context.Context, pagination.PaginationParams, string, string, string) ([]Group, *pagination.PaginationResult, error)
+	})
+	if !ok {
+		return nil, 0, infraerrors.ServiceUnavailable("BASIC_GROUPS_UNAVAILABLE", "basic group listing is unavailable")
+	}
+	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: "sort_order", SortOrder: "asc"}
+	groups, result, err := repo.ListBasicGroups(ctx, params, platform, status, search)
+	if err != nil {
+		return nil, 0, err
+	}
+	return groups, result.Total, nil
+}
+
+func (s *adminServiceImpl) ListGroupCandidates(ctx context.Context, platform string, subscriptionOnly bool) ([]Group, error) {
+	repo, ok := s.groupRepo.(interface {
+		ListGroupCandidates(context.Context, string, bool) ([]Group, error)
+	})
+	if !ok {
+		return nil, infraerrors.ServiceUnavailable("GROUP_CANDIDATES_UNAVAILABLE", "group candidate listing is unavailable")
+	}
+	return repo.ListGroupCandidates(ctx, platform, subscriptionOnly)
+}
+
 func (s *adminServiceImpl) GetAllGroups(ctx context.Context) ([]Group, error) {
 	return s.groupRepo.ListActive(ctx)
 }
@@ -2050,6 +2174,14 @@ func defaultModelsListCandidateIDs(platform string) []string {
 }
 
 func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error) {
+	i18n, err := NormalizeGroupI18n(input.I18n)
+	if err != nil {
+		return nil, err
+	}
+	modelAllowlist, err := normalizeGroupModelAllowlist(input.ModelAllowlist)
+	if err != nil {
+		return nil, err
+	}
 	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
 		return nil, err
 	}
@@ -2116,6 +2248,23 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		}
 		imageRateMultiplier = *input.ImageRateMultiplier
 	}
+	peakRateMultiplier := 1.0
+	if input.PeakRateMultiplier != nil {
+		peakRateMultiplier = *input.PeakRateMultiplier
+	}
+	if err := ValidatePeakRateConfig(input.PeakRateEnabled, input.PeakStart, input.PeakEnd, peakRateMultiplier); err != nil {
+		return nil, err
+	}
+	profitMinMargin, profitSafetyBuffer := 0.0, 0.0
+	if input.ProfitMinMargin != nil {
+		profitMinMargin = *input.ProfitMinMargin
+	}
+	if input.ProfitSafetyBuffer != nil {
+		profitSafetyBuffer = *input.ProfitSafetyBuffer
+	}
+	if err := ValidateProfitControlConfig(input.ProfitControlEnabled, platform, profitMinMargin, profitSafetyBuffer); err != nil {
+		return nil, err
+	}
 	videoRateMultiplier := 1.0
 	if input.VideoRateMultiplier != nil {
 		if *input.VideoRateMultiplier < 0 {
@@ -2166,7 +2315,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 			if err != nil {
 				return nil, fmt.Errorf("source group %d not found: %w", srcGroupID, err)
 			}
-			if srcGroup.Platform != platform {
+			if platform != PlatformComposite && srcGroup.Platform != platform {
 				return nil, fmt.Errorf("source group %d platform mismatch: expected %s, got %s", srcGroupID, platform, srcGroup.Platform)
 			}
 		}
@@ -2181,11 +2330,12 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 
 	// V06-T33 AC95：Grok 新建分组无论旧客户端传 false 还是省略，都启用共享的
 	// 图片/视频生成 gate；其他平台保留输入。只在创建时应用，不回填存量分组（9934bd25）。
-	allowImageGeneration := defaultAllowImageGenerationForPlatform(platform, input.AllowImageGeneration)
+	allowImageGeneration := DefaultAllowImageGenerationForPlatform(platform, input.AllowImageGeneration)
 
 	group := &Group{
 		Name:                            input.Name,
 		Description:                     input.Description,
+		I18n:                            i18n,
 		Platform:                        platform,
 		RateMultiplier:                  input.RateMultiplier,
 		IsExclusive:                     input.IsExclusive,
@@ -2196,6 +2346,13 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		MonthlyLimitUSD:                 monthlyLimit,
 		AllowImageGeneration:            allowImageGeneration,
 		ImageCountBilling:               imageCountBillingAllowed(platform, allowImageGeneration) && input.ImageCountBilling,
+		PeakRateEnabled:                 input.PeakRateEnabled,
+		PeakStart:                       input.PeakStart,
+		PeakEnd:                         input.PeakEnd,
+		PeakRateMultiplier:              peakRateMultiplier,
+		ProfitControlEnabled:            input.ProfitControlEnabled,
+		ProfitMinMargin:                 profitMinMargin,
+		ProfitSafetyBuffer:              profitSafetyBuffer,
 		ImageRateIndependent:            input.ImageRateIndependent,
 		ImageRateMultiplier:             imageRateMultiplier,
 		ImagePrice1K:                    imagePrice1K,
@@ -2221,6 +2378,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		DefaultMappedModel:              input.DefaultMappedModel,
 		MessagesDispatchModelConfig:     normalizeOpenAIMessagesDispatchModelConfig(input.MessagesDispatchModelConfig),
 		ModelsListConfig:                normalizeGroupModelsListConfig(input.ModelsListConfig),
+		ModelAllowlist:                  modelAllowlist,
 		CodexModelsManifestConfig:       normalizeCodexModelsManifestConfig(platform, input.CodexModelsManifestConfig),
 		RPMLimit:                        input.RPMLimit,
 		LongContextPricingEnabled:       input.LongContextPricingEnabled,
@@ -2356,6 +2514,14 @@ func (s *adminServiceImpl) validateFallbackGroupOnInvalidRequest(ctx context.Con
 }
 
 func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error) {
+	var i18n GroupI18n
+	if input.I18n != nil {
+		normalized, err := NormalizeGroupI18n(input.I18n)
+		if err != nil {
+			return nil, err
+		}
+		i18n = normalized
+	}
 	if err := ValidateGroupSearchPrice(input.SearchPricePer1K); err != nil {
 		return nil, err
 	}
@@ -2378,12 +2544,16 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if err != nil {
 		return nil, err
 	}
+	oldPlatform := group.Platform
 
 	if input.Name != "" {
 		group.Name = input.Name
 	}
-	if input.Description != "" {
-		group.Description = input.Description
+	if input.Description != nil {
+		group.Description = *input.Description
+	}
+	if input.I18n != nil {
+		group.I18n = i18n
 	}
 	if input.Platform != "" {
 		group.Platform = input.Platform
@@ -2405,11 +2575,21 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.SubscriptionType != "" {
 		group.SubscriptionType = input.SubscriptionType
 	}
-	// 限额字段：nil/负数 表示"无限制"，0 表示"不允许用量"，正数表示具体限额
-	// 前端始终发送这三个字段，无需 nil 守卫
-	group.DailyLimitUSD = normalizeLimit(input.DailyLimitUSD)
-	group.WeeklyLimitUSD = normalizeLimit(input.WeeklyLimitUSD)
-	group.MonthlyLimitUSD = normalizeLimit(input.MonthlyLimitUSD)
+	// A non-nil pointer also counts as provided for existing non-HTTP callers.
+	limits := GroupLimitMask{
+		Daily:   input.DailyLimitUSDProvided || input.DailyLimitUSD != nil,
+		Weekly:  input.WeeklyLimitUSDProvided || input.WeeklyLimitUSD != nil,
+		Monthly: input.MonthlyLimitUSDProvided || input.MonthlyLimitUSD != nil,
+	}
+	if limits.Daily {
+		group.DailyLimitUSD = normalizeLimit(input.DailyLimitUSD)
+	}
+	if limits.Weekly {
+		group.WeeklyLimitUSD = normalizeLimit(input.WeeklyLimitUSD)
+	}
+	if limits.Monthly {
+		group.MonthlyLimitUSD = normalizeLimit(input.MonthlyLimitUSD)
+	}
 	// 图片生成计费配置：负数表示清除（使用默认价格）
 	if input.AllowImageGeneration != nil {
 		group.AllowImageGeneration = *input.AllowImageGeneration
@@ -2425,6 +2605,44 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			return nil, errors.New("image_rate_multiplier must be >= 0")
 		}
 		group.ImageRateMultiplier = *input.ImageRateMultiplier
+	}
+	{
+		// 高峰配置按"已存储值 + 本次覆盖"合并后整体校验，避免只改一半导致非法窗口落库。
+		enabled, start, end, mult := group.PeakRateEnabled, group.PeakStart, group.PeakEnd, group.PeakRateMultiplier
+		if input.PeakRateEnabled != nil {
+			enabled = *input.PeakRateEnabled
+		}
+		if input.PeakStart != nil {
+			start = *input.PeakStart
+		}
+		if input.PeakEnd != nil {
+			end = *input.PeakEnd
+		}
+		if input.PeakRateMultiplier != nil {
+			mult = *input.PeakRateMultiplier
+		}
+		if err := ValidatePeakRateConfig(enabled, start, end, mult); err != nil {
+			return nil, err
+		}
+		group.PeakRateEnabled, group.PeakStart, group.PeakEnd, group.PeakRateMultiplier = enabled, start, end, mult
+	}
+	{
+		// 利润控制按"已存储值 + 本次覆盖"合并后整体校验，并使用更新后的平台，
+		// 避免把聚合/composite 分组或非法比例直接写入。
+		enabled, margin, buffer := group.ProfitControlEnabled, group.ProfitMinMargin, group.ProfitSafetyBuffer
+		if input.ProfitControlEnabled != nil {
+			enabled = *input.ProfitControlEnabled
+		}
+		if input.ProfitMinMargin != nil {
+			margin = *input.ProfitMinMargin
+		}
+		if input.ProfitSafetyBuffer != nil {
+			buffer = *input.ProfitSafetyBuffer
+		}
+		if err := ValidateProfitControlConfig(enabled, group.Platform, margin, buffer); err != nil {
+			return nil, err
+		}
+		group.ProfitControlEnabled, group.ProfitMinMargin, group.ProfitSafetyBuffer = enabled, margin, buffer
 	}
 	if input.ImagePrice1K != nil {
 		group.ImagePrice1K = normalizePrice(input.ImagePrice1K)
@@ -2529,6 +2747,13 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.ModelsListConfig != nil {
 		group.ModelsListConfig = normalizeGroupModelsListConfig(*input.ModelsListConfig)
 	}
+	if input.ModelAllowlist != nil {
+		normalized, err := normalizeGroupModelAllowlist(*input.ModelAllowlist)
+		if err != nil {
+			return nil, err
+		}
+		group.ModelAllowlist = normalized
+	}
 	if input.CodexModelsManifestConfig != nil {
 		group.CodexModelsManifestConfig = *input.CodexModelsManifestConfig
 	}
@@ -2593,12 +2818,20 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 	}
 
-	if err := s.groupRepo.Update(ctx, group); err != nil {
+	if updater, ok := s.groupRepo.(groupLimitUpdater); ok {
+		err = updater.UpdateWithLimitMask(ctx, group, limits)
+	} else {
+		err = s.groupRepo.Update(ctx, group)
+	}
+	if err != nil {
 		return nil, err
 	}
 
 	if s.authCacheInvalidator != nil {
 		s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, id)
+	}
+	if oldPlatform != group.Platform && s.channelCacheInvalidator != nil {
+		s.channelCacheInvalidator.InvalidateChannelCache(ctx)
 	}
 
 	// 如果指定了复制账号的源分组，同步绑定（替换当前分组的账号）
@@ -2624,7 +2857,7 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			if err != nil {
 				return nil, fmt.Errorf("source group %d not found: %w", srcGroupID, err)
 			}
-			if srcGroup.Platform != group.Platform {
+			if group.Platform != PlatformComposite && srcGroup.Platform != group.Platform {
 				return nil, fmt.Errorf("source group %d platform mismatch: expected %s, got %s", srcGroupID, group.Platform, srcGroup.Platform)
 			}
 		}
@@ -2686,18 +2919,33 @@ func (s *adminServiceImpl) DeleteGroup(ctx context.Context, id int64) error {
 	if s.settingService != nil && !s.settingService.IsSalesPricingResolverEnabled(ctx) {
 		return ErrSalesPricingResolverDisabled
 	}
+	return s.deleteGroup(ctx, id, s.groupRepo.DeleteCascade, true)
+}
+
+func (s *adminServiceImpl) DeleteGroupIfEmpty(ctx context.Context, id int64) error {
+	repo, ok := s.groupRepo.(interface {
+		DeleteCascadeIfEmpty(context.Context, int64) ([]int64, error)
+	})
+	if !ok {
+		return infraerrors.ServiceUnavailable("EMPTY_GROUP_DELETE_UNAVAILABLE", "empty group deletion is unavailable")
+	}
+	return s.deleteGroup(ctx, id, repo.DeleteCascadeIfEmpty, false)
+}
+
+func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, deleteGroup func(context.Context, int64) ([]int64, error), invalidateKeys bool) error {
 	var groupKeys []string
-	if s.authCacheInvalidator != nil {
+	if s.authCacheInvalidator != nil && invalidateKeys {
 		keys, err := s.apiKeyRepo.ListKeysByGroupID(ctx, id)
 		if err == nil {
 			groupKeys = keys
 		}
 	}
 
-	affectedUserIDs, err := s.groupRepo.DeleteCascade(ctx, id)
+	affectedUserIDs, err := deleteGroup(ctx, id)
 	if err != nil {
 		return err
 	}
+	s.invalidateChannelCache(ctx)
 	// 注意：user_group_rate_multipliers 表通过外键 ON DELETE CASCADE 自动清理
 
 	// 事务成功后，异步失效受影响用户的订阅缓存
@@ -2720,6 +2968,12 @@ func (s *adminServiceImpl) DeleteGroup(ctx context.Context, id int64) error {
 	}
 
 	return nil
+}
+
+func (s *adminServiceImpl) invalidateChannelCache(ctx context.Context) {
+	if s.channelCacheInvalidator != nil {
+		s.channelCacheInvalidator.InvalidateChannelCache(ctx)
+	}
 }
 
 func (s *adminServiceImpl) GetGroupAPIKeys(ctx context.Context, groupID int64, page, pageSize int) ([]APIKey, int64, error) {
@@ -2995,9 +3249,13 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 }
 
 // Account management implementations
-func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error) {
+func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string, lite bool) ([]Account, int64, error) {
 	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: sortBy, SortOrder: sortOrder}
-	accounts, result, err := s.accountRepo.ListWithFilters(ctx, params, platform, accountType, status, search, groupID, privacyMode)
+	queryCtx := ctx
+	if lite {
+		queryCtx = ContextWithAccountListSkipGroups(ctx)
+	}
+	accounts, result, err := s.accountRepo.ListWithFilters(queryCtx, params, platform, accountType, status, search, groupID, privacyMode)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -3072,17 +3330,18 @@ func normalizeGrokMediaEligibilityExtra(platform string, extra map[string]any) (
 }
 
 func normalizeGrokMediaEligibilityUpdateExtra(account *Account, input *UpdateAccountInput, normalized map[string]any) (map[string]any, error) {
+	providedExtra := input.Extra
 	if account == nil || account.Platform != PlatformGrok {
 		return normalized, nil
 	}
-	if err := validateGrokMediaEligibilityExtra(account.Platform, input.Extra); err != nil {
+	if err := validateGrokMediaEligibilityExtra(account.Platform, providedExtra); err != nil {
 		return nil, err
 	}
 	normalized = maps.Clone(normalized)
 	if normalized == nil {
 		normalized = make(map[string]any)
 	}
-	raw, provided := input.Extra[GrokMediaEligibleExtraKey]
+	raw, provided := providedExtra[GrokMediaEligibleExtraKey]
 	if provided {
 		if raw == nil {
 			delete(normalized, GrokMediaEligibleExtraKey)
@@ -3096,14 +3355,16 @@ func normalizeGrokMediaEligibilityUpdateExtra(account *Account, input *UpdateAcc
 }
 
 func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error) {
-	if err := ValidateUpstreamRequestIDHeaderExtra(input.Extra); err != nil {
+	credentials := cloneCredentialMap(input.Credentials)
+	extra := cloneCredentialMap(input.Extra)
+	if err := ValidateUpstreamRequestIDHeaderExtra(extra); err != nil {
 		return nil, err
 	}
 	// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
-	if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
+	if err := ValidatePoolModeRetryStatusCodes(credentials); err != nil {
 		return nil, err
 	}
-	accountExtra, err := normalizeGrokMediaEligibilityExtra(input.Platform, input.Extra)
+	accountExtra, err := normalizeGrokMediaEligibilityExtra(input.Platform, extra)
 	if err != nil {
 		return nil, err
 	}
@@ -3135,12 +3396,20 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		}
 	}
 
+	effectiveCredentials := SanitizeStoredCredentials(credentials)
+	if err := NormalizeHeaderOverrideCredentials(effectiveCredentials); err != nil {
+		return nil, err
+	}
+	if err := NormalizeAndValidateAccountModelMapping(effectiveCredentials); err != nil {
+		return nil, err
+	}
+
 	account := &Account{
 		Name:        input.Name,
 		Notes:       normalizeAccountNotes(input.Notes),
 		Platform:    input.Platform,
 		Type:        input.Type,
-		Credentials: SanitizeStoredCredentials(input.Credentials),
+		Credentials: effectiveCredentials,
 		Extra:       accountExtra,
 		ProxyID:     input.ProxyID,
 		Concurrency: normalizeGrokOAuthAccountConcurrency(input.Platform, input.Type, input.Concurrency),
@@ -3157,14 +3426,14 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		account.UpstreamCostMultiplier = &upstreamMultiplier
 		account.UpstreamCostMultiplierUpdatedAt = &multiplierUpdatedAt
 	}
-	dropDeprecatedUpstreamWarningExtra(account.Extra)
-	// 预计算固定时间重置的下次重置时间
-	if account.Extra != nil {
-		if err := ValidateQuotaResetConfig(account.Extra); err != nil {
-			return nil, err
-		}
-		ComputeQuotaResetAt(account.Extra)
+	if err := normalizePlanOverride(account); err != nil {
+		return nil, err
 	}
+	dropDeprecatedUpstreamWarningExtra(account.Extra)
+	if err := ValidateQuotaResetConfig(account.Extra); err != nil {
+		return nil, err
+	}
+	NormalizeFixedQuotaWindows(account.Extra, account.Extra, time.Now())
 	if input.ExpiresAt != nil && *input.ExpiresAt > 0 {
 		expiresAt := time.Unix(*input.ExpiresAt, 0)
 		account.ExpiresAt = &expiresAt
@@ -3343,19 +3612,23 @@ func normalizeGrokOAuthAccountConcurrency(platform, accountType string, concurre
 }
 
 func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error) {
-	if input != nil {
-		if err := ValidateUpstreamRequestIDHeaderExtra(input.Extra); err != nil {
-			return nil, err
-		}
-		// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
-		if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
-			return nil, err
-		}
+	credentials := cloneCredentialMap(input.Credentials)
+	extra := cloneCredentialMap(input.Extra)
+	if err := ValidateUpstreamRequestIDHeaderExtra(extra); err != nil {
+		return nil, err
 	}
-	account, err := s.accountRepo.GetByID(ctx, id)
+	// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
+	if err := ValidatePoolModeRetryStatusCodes(credentials); err != nil {
+		return nil, err
+	}
+	loadedAccount, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	workingAccount := *loadedAccount
+	account := &workingAccount
+	account.Credentials = cloneCredentialMap(loadedAccount.Credentials)
+	account.Extra = cloneCredentialMap(loadedAccount.Extra)
 	wasOveragesEnabled := account.IsOveragesEnabled()
 	var originalUpstreamMultiplier *decimal.Decimal
 	if account.UpstreamCostMultiplier != nil {
@@ -3392,12 +3665,22 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if len(input.Credentials) > 0 {
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
-		account.Credentials = SanitizeStoredCredentials(MergePreservingSensitiveCreds(account.Credentials, input.Credentials))
+		effectiveCredentials := SanitizeStoredCredentials(MergePreservingSensitiveCreds(account.Credentials, credentials))
+		if err := NormalizeHeaderOverrideCredentials(effectiveCredentials); err != nil {
+			return nil, err
+		}
+		if err := NormalizeAndValidateAccountModelMapping(effectiveCredentials); err != nil {
+			return nil, err
+		}
+		account.Credentials = effectiveCredentials
 	}
+	currentExtra := cloneCredentialMap(loadedAccount.Extra)
 	// Extra 使用 map：需要区分"未提供(nil)"与"显式清空({})"。
 	// 关闭配额限制时前端会删除 quota_* 键并提交 extra:{}，此时也必须落库。
-	if input.Extra != nil {
-		normalizedExtra, normalizeErr := normalizeGrokMediaEligibilityUpdateExtra(account, input, input.Extra)
+	if extra != nil {
+		localInput := *input
+		localInput.Extra = extra
+		normalizedExtra, normalizeErr := normalizeGrokMediaEligibilityUpdateExtra(account, &localInput, extra)
 		if normalizeErr != nil {
 			return nil, normalizeErr
 		}
@@ -3409,16 +3692,16 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if normalizeErr != nil {
 			return nil, normalizeErr
 		}
-		input.Extra = normalizedExtra
-		input.Extra = prepareCodexFingerprintExtraForUpdate(account, input.Extra)
-		dropDeprecatedUpstreamWarningExtra(input.Extra)
+		extra = normalizedExtra
+		extra = prepareCodexFingerprintExtraForUpdate(account, extra)
+		dropDeprecatedUpstreamWarningExtra(extra)
 		// 保留配额用量字段，防止编辑账号时意外重置
 		for _, key := range []string{"quota_used", "quota_daily_used", "quota_daily_start", "quota_weekly_used", "quota_weekly_start", OpenAIAutoResetCreditStateExtraKey} {
 			if v, ok := account.Extra[key]; ok {
-				input.Extra[key] = v
+				extra[key] = deepCloneCredentialValue(v)
 			}
 		}
-		account.Extra = input.Extra
+		account.Extra = extra
 		if account.Platform == PlatformAntigravity && wasOveragesEnabled && !account.IsOveragesEnabled() {
 			delete(account.Extra, "antigravity_credits_overages") // 清理旧版 overages 运行态
 			// 清除 AICredits 限流 key
@@ -3430,11 +3713,19 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			delete(account.Extra, modelRateLimitsKey)
 			delete(account.Extra, "antigravity_credits_overages") // 清理旧版 overages 运行态
 		}
-		// 校验并预计算固定时间重置的下次重置时间
 		if err := ValidateQuotaResetConfig(account.Extra); err != nil {
 			return nil, err
 		}
-		ComputeQuotaResetAt(account.Extra)
+	}
+	if input.Extra != nil {
+		if err := normalizePlanOverride(account); err != nil {
+			return nil, err
+		}
+	} else if account.IsOpenAI() && !account.IsOpenAIUserOAuth() {
+		delete(account.Extra, "plan_type")
+	}
+	if input.Extra != nil || account.HasFixedQuotaWindow() {
+		NormalizeFixedQuotaWindows(account.Extra, currentExtra, time.Now())
 	}
 	if input.ProxyID != nil {
 		// 0 表示清除代理（前端发送 0 而不是 null 来表达清除意图）
@@ -3551,13 +3842,24 @@ func (s *adminServiceImpl) ListAccountUpstreamMultiplierChanges(ctx context.Cont
 // BulkUpdateAccounts updates multiple accounts in one request.
 // It merges credentials/extra keys instead of overwriting the whole object.
 func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUpdateAccountsInput) (*BulkUpdateAccountsResult, error) {
+	workingInput := *input
+	input = &workingInput
+	input.Credentials = cloneCredentialMap(input.Credentials)
+	input.Extra = cloneCredentialMap(input.Extra)
 	if err := ValidateUpstreamRequestIDHeaderExtra(input.Extra); err != nil {
 		return nil, err
 	}
 	// 自动用卡的运行态与配置只能经由账号编辑入口校验写入，批量编辑不得伪造。
+	if _, present := input.Extra["plan_type"]; present {
+		return nil, infraerrors.BadRequest("PLAN_TYPE_NOT_ALLOWED", "set plan_type on an individual OpenAI OAuth account")
+	}
 	input.Extra = stripOpenAIAutoResetCreditManagedExtra(input.Extra, true)
 	// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
 	if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
+		return nil, err
+	}
+	// 批量更新按 JSONB 顶层键合并，只校验本次增量。
+	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
 		return nil, err
 	}
 	if len(input.AccountIDs) == 0 && input.Filters != nil {
@@ -3592,6 +3894,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// FOR UPDATE 校验该快照，读取结果不是写入依据，只用于风险提示和
 	// 并发变更检测。
 	var expectedTargets []AccountBulkUpdateTarget
+	shadowInheritanceCount := 0
 	if input.GroupIDs != nil || platformSpecificBulkUpdateFieldsPresent(input.Credentials, input.Extra) {
 		accounts, err := s.accountRepo.GetByIDs(ctx, input.AccountIDs)
 		if err != nil {
@@ -3603,6 +3906,32 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 				expectedTargets = append(expectedTargets, AccountBulkUpdateTarget{ID: account.ID, Platform: account.Platform, Type: account.Type})
 			}
 		}
+		if _, hasLongContextPatch := input.Extra["openai_long_context_billing_enabled"]; hasLongContextPatch {
+			selected := make(map[int64]struct{}, len(accounts))
+			for _, account := range accounts {
+				if account != nil {
+					selected[account.ID] = struct{}{}
+				}
+			}
+			countedParents := make(map[int64]struct{})
+			for _, account := range accounts {
+				if account == nil || account.ParentAccountID != nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
+					continue
+				}
+				if _, ok := selected[account.ID]; !ok {
+					continue
+				}
+				if _, alreadyCounted := countedParents[account.ID]; alreadyCounted {
+					continue
+				}
+				shadows, err := s.accountRepo.ListShadowsByParent(ctx, account.ID)
+				if err != nil {
+					return nil, err
+				}
+				shadowInheritanceCount += len(shadows)
+				countedParents[account.ID] = struct{}{}
+			}
+		}
 	}
 	if input.RateMultiplier != nil {
 		if *input.RateMultiplier < 0 {
@@ -3612,8 +3941,12 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	// Prepare bulk updates for columns and JSONB fields.
 	dropDeprecatedUpstreamWarningExtra(input.Extra)
+	effectiveCredentials := SanitizeStoredCredentials(input.Credentials)
+	if err := NormalizeAndValidateAccountModelMapping(effectiveCredentials); err != nil {
+		return nil, err
+	}
 	repoUpdates := AccountBulkUpdate{
-		Credentials:                SanitizeStoredCredentials(input.Credentials),
+		Credentials:                effectiveCredentials,
 		Extra:                      input.Extra,
 		EnsureCodexFingerprintSeed: true,
 	}
@@ -3666,6 +3999,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		result.Success++
 		result.SuccessIDs = append(result.SuccessIDs, accountID)
 		result.Results = append(result.Results, BulkUpdateAccountResult{AccountID: accountID, Success: true, Status: "success"})
+	}
+	if _, hasLongContextPatch := input.Extra["openai_long_context_billing_enabled"]; hasLongContextPatch {
+		result.ShadowInheritanceCount = &shadowInheritanceCount
 	}
 
 	return result, nil
@@ -3751,6 +4087,7 @@ func (s *adminServiceImpl) resolveBulkUpdateTargetIDs(ctx context.Context, filte
 			filters.PrivacyMode,
 			"",
 			"",
+			false,
 		)
 		if err != nil {
 			return nil, err
@@ -3866,14 +4203,35 @@ func (s *adminServiceImpl) GetProxiesByIDs(ctx context.Context, ids []int64) ([]
 }
 
 func (s *adminServiceImpl) CreateProxy(ctx context.Context, input *CreateProxyInput) (*Proxy, error) {
+	cfg := ProxyExpiryConfig{
+		ExpiresAt:      input.ExpiresAt,
+		FallbackMode:   input.FallbackMode,
+		BackupProxyID:  input.BackupProxyID,
+		ExpiryWarnDays: DefaultProxyExpiryWarnDays,
+	}
+	if cfg.FallbackMode == "" {
+		cfg.FallbackMode = ProxyFallbackModeNone
+	}
+	if input.ExpiryWarnDays != nil {
+		cfg.ExpiryWarnDays = *input.ExpiryWarnDays
+	}
+	cfg, err := resolveProxyExpiryConfig(ctx, s.proxyRepo, 0, cfg, input.BackupProxyID != nil)
+	if err != nil {
+		return nil, err
+	}
+
 	proxy := &Proxy{
-		Name:     input.Name,
-		Protocol: input.Protocol,
-		Host:     input.Host,
-		Port:     input.Port,
-		Username: input.Username,
-		Password: input.Password,
-		Status:   StatusActive,
+		Name:           input.Name,
+		Protocol:       input.Protocol,
+		Host:           input.Host,
+		Port:           input.Port,
+		Username:       input.Username,
+		Password:       input.Password,
+		Status:         StatusActive,
+		ExpiresAt:      cfg.ExpiresAt,
+		FallbackMode:   cfg.FallbackMode,
+		BackupProxyID:  cfg.BackupProxyID,
+		ExpiryWarnDays: cfg.ExpiryWarnDays,
 	}
 	if err := s.proxyRepo.Create(ctx, proxy); err != nil {
 		return nil, err
@@ -3901,18 +4259,60 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	if input.Port != 0 {
 		proxy.Port = input.Port
 	}
-	if input.Username != "" {
-		proxy.Username = input.Username
+	if input.Username != nil {
+		proxy.Username = *input.Username
 	}
-	if input.Password != "" {
-		proxy.Password = input.Password
+	if input.Password != nil {
+		proxy.Password = *input.Password
 	}
 	if input.Status != "" {
 		proxy.Status = input.Status
 	}
 
+	expiryChanged := input.ExpiresAtSet || input.FallbackMode != nil || input.BackupProxyIDSet || input.ExpiryWarnDays != nil
+	var expiryCfg ProxyExpiryConfig
+	if expiryChanged {
+		expiryCfg = ProxyExpiryConfig{
+			ExpiresAt:      proxy.ExpiresAt,
+			FallbackMode:   proxy.FallbackMode,
+			BackupProxyID:  proxy.BackupProxyID,
+			ExpiryWarnDays: proxy.ExpiryWarnDays,
+		}
+		if input.ExpiresAtSet {
+			expiryCfg.ExpiresAt = input.ExpiresAt
+		}
+		if input.FallbackMode != nil {
+			expiryCfg.FallbackMode = *input.FallbackMode
+		}
+		if input.BackupProxyIDSet {
+			expiryCfg.BackupProxyID = input.BackupProxyID
+		}
+		if input.ExpiryWarnDays != nil {
+			expiryCfg.ExpiryWarnDays = *input.ExpiryWarnDays
+		}
+		expiryCfg, err = resolveProxyExpiryConfig(ctx, s.proxyRepo, id, expiryCfg, input.BackupProxyIDSet && input.BackupProxyID != nil)
+		if err != nil {
+			return nil, err
+		}
+		// A renewal to a future or unlimited expiry brings an expired proxy back.
+		// An explicit status in the same request wins.
+		renewed := expiryCfg.ExpiresAt == nil || expiryCfg.ExpiresAt.After(time.Now())
+		if input.Status == "" && proxy.Status == StatusExpired && renewed {
+			proxy.Status = StatusActive
+		}
+	}
+
 	if err := s.proxyRepo.Update(ctx, proxy); err != nil {
 		return nil, err
+	}
+	if expiryChanged {
+		if err := s.proxyRepo.UpdateExpiryConfig(ctx, id, expiryCfg); err != nil {
+			return nil, err
+		}
+		proxy.ExpiresAt = expiryCfg.ExpiresAt
+		proxy.FallbackMode = expiryCfg.FallbackMode
+		proxy.BackupProxyID = expiryCfg.BackupProxyID
+		proxy.ExpiryWarnDays = expiryCfg.ExpiryWarnDays
 	}
 	return proxy, nil
 }
@@ -4230,22 +4630,20 @@ func runProxyQualityTarget(ctx context.Context, client *http.Client, target prox
 		body = body[:proxyQualityMaxBodyBytes]
 	}
 
+	if _, ok := target.AllowedStatuses[resp.StatusCode]; ok {
+		item.Status = "pass"
+		item.Message = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			item.Message += "（目标可达）"
+		}
+		return item
+	}
+
 	// Cloudflare challenge 检测
 	if httputil.IsCloudflareChallengeResponse(resp.StatusCode, resp.Header, body) {
 		item.Status = "challenge"
 		item.CFRay = httputil.ExtractCloudflareRayID(resp.Header, body)
 		item.Message = "命中 Cloudflare challenge"
-		return item
-	}
-
-	if _, ok := target.AllowedStatuses[resp.StatusCode]; ok {
-		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-			item.Status = "pass"
-			item.Message = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		} else {
-			item.Status = "warn"
-			item.Message = fmt.Sprintf("HTTP %d（目标可达，但鉴权或方法受限）", resp.StatusCode)
-		}
 		return item
 	}
 
@@ -4255,7 +4653,7 @@ func runProxyQualityTarget(ctx context.Context, client *http.Client, target prox
 		return item
 	}
 
-	item.Status = "fail"
+	item.Status = "warn"
 	item.Message = fmt.Sprintf("非预期状态码: %d", resp.StatusCode)
 	return item
 }
@@ -4426,7 +4824,13 @@ func (s *adminServiceImpl) checkMixedChannelRisk(ctx context.Context, currentAcc
 
 			// 检测混合渠道
 			if currentPlatform != otherPlatform {
-				group, _ := s.groupRepo.GetByID(ctx, groupID)
+				group, err := s.groupRepo.GetByID(ctx, groupID)
+				if err != nil {
+					return err
+				}
+				if group != nil && group.Platform == PlatformComposite {
+					continue
+				}
 				groupName := fmt.Sprintf("Group %d", groupID)
 				if group != nil {
 					groupName = group.Name

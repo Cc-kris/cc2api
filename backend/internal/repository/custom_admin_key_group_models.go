@@ -70,6 +70,13 @@ func (r *groupRepository) ScopedAdminListGroupModels(ctx context.Context, params
 		return []service.Group{}, 0, nil
 	}
 	q := r.client.Group.Query().Where(group.DeletedAtIsNil(), group.Or(alternatives...))
+	filter := service.ScopedGroupFilterFromContext(ctx)
+	if filter.BasicOnly || filter.SubscriptionOnly {
+		q.Where(group.PlatformNEQ(service.PlatformComposite))
+	}
+	if filter.SubscriptionOnly {
+		q.Where(group.StatusEQ(service.StatusActive), group.SubscriptionTypeEQ(service.SubscriptionTypeSubscription))
+	}
 	if platform != "" {
 		q.Where(group.PlatformEQ(platform))
 	}
@@ -96,7 +103,7 @@ func (r *groupRepository) ScopedAdminListGroupModels(ctx context.Context, params
 	modelIndexes := make(map[int64]int)
 	for _, row := range rows {
 		result = append(result, service.Group{ID: row.ID, Name: row.Name, Platform: row.Platform, Status: row.Status})
-		if p.Policy.AllowsGroupConfig("groups.models.read", row.ID, row.Platform) {
+		if !filter.BasicOnly && p.Policy.AllowsGroupConfig("groups.models.read", row.ID, row.Platform) {
 			modelIDs = append(modelIDs, row.ID)
 			modelIndexes[row.ID] = len(result) - 1
 		}

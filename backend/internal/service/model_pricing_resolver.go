@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,11 @@ type ResolvedPricing struct {
 
 	// Token 模式：区间定价列表（如有，覆盖 BasePricing 中的对应字段）
 	Intervals []PricingInterval
+	// IntervalBasePricing carries channel flat prices (or catalog base prices)
+	// used when an interval leaves a component unspecified.
+	IntervalBasePricing *ModelPricing
+	// TimePricing is the configured channel schedule for public disclosure.
+	TimePricing *TimePricingConfig
 
 	// 按次/图片模式：分层定价
 	RequestTiers []PricingInterval
@@ -51,6 +57,11 @@ type ResolvedPricing struct {
 	// LongContextPricingDisabled 为 true 表示分组关闭了「长上下文定价」，目录长上下文阶梯
 	// 不生效。零值即启用：无分组、分组查不到时都按启用处理（V03-R10 门控只看分组）。
 	LongContextPricingDisabled bool
+
+	// GroupReasoningEffortMultipliers / ChannelReasoningEffortMultipliers hold the two
+	// reasoning-effort sources (V09-R10). ReasoningEffortMultiplier picks one per effort.
+	GroupReasoningEffortMultipliers   map[string]float64
+	ChannelReasoningEffortMultipliers map[string]float64
 }
 
 // LongContextPricingEnabled 报告目录长上下文阶梯是否可以生效。
@@ -80,17 +91,26 @@ func NewModelPricingResolver(channelService *ChannelService, billingService *Bil
 }
 
 // PricingInput 定价解析输入
+// channelPricingStartKey carries the turn start across pricing lookups performed
+// during one usage settlement, including the legacy price snapshot.
+type channelPricingStartKey struct{}
+
 type PricingInput struct {
 	Model            string
 	GroupID          *int64 // nil 表示不检查渠道
 	RequestStartedAt time.Time
 	ServiceTier      string
+	// ReasoningEffortMultiplier is set by account-stats resolution (V09-R10). 0 means unset (treated as 1).
+	ReasoningEffortMultiplier float64
 }
 
 // Resolve 解析模型定价。
 // 1. 获取基础定价（LiteLLM → Fallback）
 // 2. 如果指定了 GroupID，查找渠道定价并覆盖
 func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) *ResolvedPricing {
+	if input.RequestStartedAt.IsZero() && ctx != nil {
+		input.RequestStartedAt, _ = ctx.Value(channelPricingStartKey{}).(time.Time)
+	}
 	var chPricing *ChannelModelPricing
 	if input.GroupID != nil && r.channelService != nil {
 		chPricing = r.channelService.GetChannelModelPricing(ctx, *input.GroupID, input.Model)
@@ -175,6 +195,11 @@ func (r *ModelPricingResolver) applyChannelModifiers(chPricing *ChannelModelPric
 	tier := normalizeBillingServiceTier(input.ServiceTier)
 	multiplier := chPricing.MultiplierAt(at, tier)
 	resolved.TimeMultiplier = multiplier
+	if chPricing.TimePricing != nil {
+		cfg := *chPricing.TimePricing
+		cfg.Periods = append([]TimePricingPeriod(nil), chPricing.TimePricing.Periods...)
+		resolved.TimePricing = &cfg
+	}
 	resolved.ServiceTier = tier
 	resolved.ExplicitServiceTier = false
 	if isFastServiceTier(tier) && chPricing.FastMultiplier != nil {
@@ -187,6 +212,7 @@ func (r *ModelPricingResolver) applyChannelModifiers(chPricing *ChannelModelPric
 		return
 	}
 	resolved.BasePricing = multiplyModelPricing(resolved.BasePricing, multiplier)
+	resolved.IntervalBasePricing = multiplyModelPricing(resolved.IntervalBasePricing, multiplier)
 	resolved.Intervals = multiplyPricingIntervals(resolved.Intervals, multiplier)
 	resolved.IntervalImageInputPrice *= multiplier
 	resolved.RequestTiers = multiplyPricingIntervals(resolved.RequestTiers, multiplier)
@@ -238,7 +264,9 @@ func multiplyPrice(value *float64, multiplier float64) *float64 {
 	return &out
 }
 
-func (r *ModelPricingResolver) applyGroupOverrides(model string, group *Group, resolved *ResolvedPricing) {
+// applyGroupOverrides reports whether the group supplied a price (including zero),
+// not just metadata such as reasoning effort multipliers.
+func (r *ModelPricingResolver) applyGroupOverrides(model string, group *Group, resolved *ResolvedPricing) (hasPrice bool) {
 	gp, ok := group.ModelPricing[model]
 	if !ok {
 		for name, p := range group.ModelPricing {
@@ -249,11 +277,12 @@ func (r *ModelPricingResolver) applyGroupOverrides(model string, group *Group, r
 		}
 	}
 	if !ok {
-		return
+		return false
 	}
 	if resolved.Mode == "" {
 		resolved.Mode = BillingModeToken
 	}
+	resolved.GroupReasoningEffortMultipliers = parseReasoningEffortMultipliers(gp.ReasoningEffortMultipliers)
 	if len(gp.Intervals) > 0 && group.LongContextPricingEnabled {
 		ivs := make([]PricingInterval, 0, len(gp.Intervals))
 		for _, iv := range gp.Intervals {
@@ -265,6 +294,7 @@ func (r *ModelPricingResolver) applyGroupOverrides(model string, group *Group, r
 		}
 		if valid := filterValidIntervals(ivs); len(valid) > 0 {
 			resolved.Intervals = valid
+			hasPrice = true
 		}
 	}
 	if resolved.BasePricing == nil {
@@ -275,22 +305,26 @@ func (r *ModelPricingResolver) applyGroupOverrides(model string, group *Group, r
 		resolved.BasePricing.InputPricePerToken = *v
 		resolved.BasePricing.InputPricePerTokenPriority = *v
 		resolved.BasePricing.Presence.Input = true
+		hasPrice = true
 	}
 	if v := parseGroupPrice(gp.Output); v != nil {
 		resolved.BasePricing.OutputPricePerToken = *v
 		resolved.BasePricing.OutputPricePerTokenPriority = *v
 		resolved.BasePricing.Presence.Output = true
+		hasPrice = true
 	}
 	if v := parseGroupPrice(gp.CacheRead); v != nil {
 		resolved.BasePricing.CacheReadPricePerToken = *v
 		resolved.BasePricing.CacheReadPricePerTokenPriority = *v
 		resolved.BasePricing.Presence.CacheRead = true
+		hasPrice = true
 	}
 	switch resolved.Source {
 	case PricingSourceChannel, PricingSourceLiteLLM, PricingSourceFallback:
 		resolved.Source = PricingSourceMixed
 	}
 	resolved.RuleLayer = "group"
+	return hasPrice
 }
 
 func parseGroupPrice(s string) *float64 {
@@ -324,6 +358,7 @@ func (r *ModelPricingResolver) applyChannelOverrides(ctx context.Context, input 
 	if chPricing == nil {
 		return
 	}
+	resolved.ChannelReasoningEffortMultipliers = maps.Clone(chPricing.ReasoningEffortMultipliers)
 
 	resolved.Source = PricingSourceChannel
 	resolved.Mode = chPricing.BillingMode
@@ -347,8 +382,9 @@ func (r *ModelPricingResolver) applyTokenOverrides(chPricing *ChannelModelPricin
 	// 如果有有效的区间定价，使用区间
 	if len(validIntervals) > 0 {
 		resolved.Intervals = validIntervals
+		resolved.IntervalBasePricing = channelIntervalBasePricing(chPricing, resolved.BasePricing)
 		for i := range validIntervals {
-			if validIntervals[i].CacheWrite1hPrice != nil {
+			if validIntervals[i].CacheWrite1hPrice != nil || validIntervals[i].CacheWriteMultiplier != nil {
 				resolved.SupportsCacheBreakdown = true
 				break
 			}
@@ -398,6 +434,45 @@ func (r *ModelPricingResolver) applyTokenOverrides(chPricing *ChannelModelPricin
 }
 
 // applyRequestTierOverrides 应用按次/图片模式的渠道覆盖
+func channelIntervalBasePricing(chPricing *ChannelModelPricing, base *ModelPricing) *ModelPricing {
+	if chPricing == nil {
+		return base
+	}
+	if chPricing.InputPrice == nil && chPricing.OutputPrice == nil && chPricing.CacheWritePrice == nil &&
+		chPricing.CacheWrite1hPrice == nil && chPricing.CacheReadPrice == nil {
+		return base
+	}
+	var result ModelPricing
+	if base != nil {
+		result = *base
+		if base.Presence != nil {
+			presence := *base.Presence
+			result.Presence = &presence
+		}
+	}
+	result.ensurePresence()
+	if chPricing.InputPrice != nil {
+		result.InputPricePerToken = *chPricing.InputPrice
+		result.InputPricePerTokenPriority = *chPricing.InputPrice
+		result.Presence.Input = true
+		result.Presence.FastInput = false
+	}
+	if chPricing.OutputPrice != nil {
+		result.OutputPricePerToken = *chPricing.OutputPrice
+		result.OutputPricePerTokenPriority = *chPricing.OutputPrice
+		result.Presence.Output = true
+		result.Presence.FastOutput = false
+	}
+	applyChannelCacheWritePrices(&result, chPricing.CacheWritePrice, chPricing.CacheWrite1hPrice)
+	if chPricing.CacheReadPrice != nil {
+		result.CacheReadPricePerToken = *chPricing.CacheReadPrice
+		result.CacheReadPricePerTokenPriority = *chPricing.CacheReadPrice
+		result.Presence.CacheRead = true
+		result.Presence.FastCacheRead = false
+	}
+	return &result
+}
+
 func (r *ModelPricingResolver) applyRequestTierOverrides(chPricing *ChannelModelPricing, resolved *ResolvedPricing) {
 	resolved.RequestTiers = filterValidIntervals(chPricing.Intervals)
 	if chPricing.PerRequestPrice != nil {
@@ -412,7 +487,8 @@ func filterValidIntervals(intervals []PricingInterval) []PricingInterval {
 	var valid []PricingInterval
 	for _, iv := range intervals {
 		if iv.InputPrice != nil || iv.OutputPrice != nil ||
-			iv.CacheWritePrice != nil || iv.CacheWrite1hPrice != nil || iv.CacheReadPrice != nil ||
+			iv.InputMultiplier != nil || iv.OutputMultiplier != nil ||
+			iv.CacheWritePrice != nil || iv.CacheWrite1hPrice != nil || iv.CacheWriteMultiplier != nil || iv.CacheReadPrice != nil || iv.CacheReadMultiplier != nil ||
 			iv.PerRequestPrice != nil {
 			valid = append(valid, iv)
 		}
@@ -432,9 +508,79 @@ func (r *ModelPricingResolver) GetIntervalPricing(resolved *ResolvedPricing, tot
 		return resolved.BasePricing
 	}
 
-	pricing := intervalToModelPricing(iv, resolved.SupportsCacheBreakdown)
+	base := resolved.IntervalBasePricing
+	if base == nil {
+		base = resolved.BasePricing
+	}
+	effectiveInterval := intervalWithMultipliers(iv, base)
+	pricing := intervalToModelPricing(&effectiveInterval, resolved.SupportsCacheBreakdown)
 	pricing.ImageInputPricePerToken = resolved.IntervalImageInputPrice
 	return pricing
+}
+
+// intervalWithMultipliers is shared by customer billing and account statistics.
+// Only configured multipliers opt into derived prices; NULL retains the legacy
+// treatment of missing interval components. Explicit prices, including 0, win.
+func intervalWithMultipliers(iv *PricingInterval, base *ModelPricing) PricingInterval {
+	result := *iv
+	if base == nil {
+		return result
+	}
+	if result.InputPrice == nil && iv.InputMultiplier != nil {
+		result.InputPrice = multipliedBasePrice(base, PricingItemInput, false, base.InputPricePerToken, iv.InputMultiplier)
+	}
+	if result.OutputPrice == nil && iv.OutputMultiplier != nil {
+		result.OutputPrice = multipliedBasePrice(base, PricingItemOutput, false, base.OutputPricePerToken, iv.OutputMultiplier)
+	}
+	if iv.CacheWriteMultiplier != nil {
+		if result.CacheWritePrice == nil {
+			result.CacheWritePrice = multipliedCacheWritePrice(base, false, iv.CacheWriteMultiplier)
+		}
+		if result.CacheWrite1hPrice == nil {
+			result.CacheWrite1hPrice = multipliedCacheWritePrice(base, true, iv.CacheWriteMultiplier)
+		}
+	}
+	if result.CacheReadPrice == nil && iv.CacheReadMultiplier != nil {
+		result.CacheReadPrice = multipliedBasePrice(base, PricingItemCacheRead, false, base.CacheReadPricePerToken, iv.CacheReadMultiplier)
+	}
+	return result
+}
+
+func multipliedCacheWritePrice(base *ModelPricing, oneHour bool, multiplier *float64) *float64 {
+	value := baseCacheWritePrice(base, oneHour)
+	if oneHour && base.hasPrice(PricingItemCacheWrite1h, false, base.CacheCreation1hPrice) {
+		return multipliedBasePrice(base, PricingItemCacheWrite1h, false, value, multiplier)
+	}
+	// A catalog with no 1h breakdown uses its generic/5m price for both tiers.
+	return multipliedBasePrice(base, PricingItemCacheWrite5m, false, value, multiplier)
+}
+
+func multipliedBasePrice(base *ModelPricing, field PricingItem, fast bool, value float64, multiplier *float64) *float64 {
+	if base == nil || !base.hasPrice(field, fast, value) {
+		return nil
+	}
+	factor := 1.0
+	if multiplier != nil {
+		factor = *multiplier
+	}
+	price := value * factor
+	return &price
+}
+
+func baseCacheWritePrice(base *ModelPricing, oneHour bool) float64 {
+	if base == nil {
+		return 0
+	}
+	if oneHour && base.hasPrice(PricingItemCacheWrite1h, false, base.CacheCreation1hPrice) {
+		return base.CacheCreation1hPrice
+	}
+	if base.hasPrice(PricingItemCacheWrite5m, false, base.CacheCreation5mPrice) {
+		return base.CacheCreation5mPrice
+	}
+	if !base.SupportsCacheBreakdown && base.hasPrice(PricingItemCacheWrite5m, false, base.CacheCreationPricePerToken) {
+		return base.CacheCreationPricePerToken
+	}
+	return 0
 }
 
 // intervalToModelPricing 将区间定价转换为 ModelPricing

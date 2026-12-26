@@ -44,7 +44,11 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 		if c.Request.Context().Err() != nil {
 			return
 		}
-		h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
+		kind := "api_error"
+		if apiKey.Group.Platform == service.PlatformComposite {
+			kind = "server_error"
+		}
+		h.errorResponse(c, http.StatusInternalServerError, kind, "Failed to build Codex models manifest")
 		return
 	}
 	if configured {

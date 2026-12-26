@@ -66,6 +66,29 @@ func TestCNProviderQuotaServiceCachesSuccessAndNormalizesExpiry(t *testing.T) {
 	}
 }
 
+func TestCNProviderQuotaForceWinsOverOlderAccountSnapshot(t *testing.T) {
+	now := time.Now()
+	old, latest := 0.0, 1.0
+	account := &Account{ID: 22, Platform: PlatformKimi, Type: AccountTypeAPIKey, Extra: map[string]any{
+		CNQuotaSnapshotExtraKey: &CNProviderQuotaSnapshot{State: "fresh", FetchedAt: now.Add(-time.Minute), ExpiresAt: cnQuotaPtrTime(now.Add(time.Hour)), Remaining: &old},
+	}}
+	fetcher := &cnQuotaFetcherStub{snap: &CNProviderQuotaSnapshot{State: "fresh", Remaining: &latest}}
+	quota := NewCNProviderQuotaService(nil, fetcher)
+	ctx := context.Background()
+	original, err := quota.GetSnapshot(ctx, account, false)
+	require.NoError(t, err)
+	require.Equal(t, old, *original.Remaining)
+	require.Zero(t, fetcher.Calls())
+	refreshed, err := quota.GetSnapshot(ctx, account, true)
+	require.NoError(t, err)
+	refreshed.State = "stale"
+	amount, snap, err := NewCNProviderBalanceService(quota).GetBalance(ctx, account, false)
+	require.NoError(t, err)
+	require.Equal(t, "fresh", snap.State)
+	require.Equal(t, latest, *amount)
+	require.Equal(t, 1, fetcher.Calls())
+}
+
 func TestCNProviderQuotaServiceNegativeCacheAndSingleflight(t *testing.T) {
 	fetcher := &cnQuotaFetcherStub{err: errors.New("provider timeout"), delay: 20 * time.Millisecond}
 	svc := NewCNProviderQuotaService(nil, fetcher)

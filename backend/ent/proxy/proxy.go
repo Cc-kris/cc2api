@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"fmt"
 	"time"
 
 	"entgo.io/ent"
@@ -29,16 +30,36 @@ const (
 	FieldHost = "host"
 	// FieldPort holds the string denoting the port field in the database.
 	FieldPort = "port"
+	// FieldExpiresAt holds the string denoting the expires_at field in the database.
+	FieldExpiresAt = "expires_at"
+	// FieldFallbackMode holds the string denoting the fallback_mode field in the database.
+	FieldFallbackMode = "fallback_mode"
+	// FieldBackupProxyID holds the string denoting the backup_proxy_id field in the database.
+	FieldBackupProxyID = "backup_proxy_id"
+	// FieldExpiryWarnDays holds the string denoting the expiry_warn_days field in the database.
+	FieldExpiryWarnDays = "expiry_warn_days"
 	// FieldUsername holds the string denoting the username field in the database.
 	FieldUsername = "username"
 	// FieldPassword holds the string denoting the password field in the database.
 	FieldPassword = "password"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
+	// EdgeBackupProxy holds the string denoting the backup_proxy edge name in mutations.
+	EdgeBackupProxy = "backup_proxy"
+	// EdgeDependentProxies holds the string denoting the dependent_proxies edge name in mutations.
+	EdgeDependentProxies = "dependent_proxies"
 	// EdgeAccounts holds the string denoting the accounts edge name in mutations.
 	EdgeAccounts = "accounts"
 	// Table holds the table name of the proxy in the database.
 	Table = "proxies"
+	// BackupProxyTable is the table that holds the backup_proxy relation/edge.
+	BackupProxyTable = "proxies"
+	// BackupProxyColumn is the table column denoting the backup_proxy relation/edge.
+	BackupProxyColumn = "backup_proxy_id"
+	// DependentProxiesTable is the table that holds the dependent_proxies relation/edge.
+	DependentProxiesTable = "proxies"
+	// DependentProxiesColumn is the table column denoting the dependent_proxies relation/edge.
+	DependentProxiesColumn = "backup_proxy_id"
 	// AccountsTable is the table that holds the accounts relation/edge.
 	AccountsTable = "accounts"
 	// AccountsInverseTable is the table name for the Account entity.
@@ -58,6 +79,10 @@ var Columns = []string{
 	FieldProtocol,
 	FieldHost,
 	FieldPort,
+	FieldExpiresAt,
+	FieldFallbackMode,
+	FieldBackupProxyID,
+	FieldExpiryWarnDays,
 	FieldUsername,
 	FieldPassword,
 	FieldStatus,
@@ -93,6 +118,8 @@ var (
 	ProtocolValidator func(string) error
 	// HostValidator is a validator for the "host" field. It is called by the builders before save.
 	HostValidator func(string) error
+	// DefaultExpiryWarnDays holds the default value on creation for the "expiry_warn_days" field.
+	DefaultExpiryWarnDays int
 	// UsernameValidator is a validator for the "username" field. It is called by the builders before save.
 	UsernameValidator func(string) error
 	// PasswordValidator is a validator for the "password" field. It is called by the builders before save.
@@ -102,6 +129,33 @@ var (
 	// StatusValidator is a validator for the "status" field. It is called by the builders before save.
 	StatusValidator func(string) error
 )
+
+// FallbackMode defines the type for the "fallback_mode" enum field.
+type FallbackMode string
+
+// FallbackModeNone is the default value of the FallbackMode enum.
+const DefaultFallbackMode = FallbackModeNone
+
+// FallbackMode values.
+const (
+	FallbackModeNone   FallbackMode = "none"
+	FallbackModeProxy  FallbackMode = "proxy"
+	FallbackModeDirect FallbackMode = "direct"
+)
+
+func (fm FallbackMode) String() string {
+	return string(fm)
+}
+
+// FallbackModeValidator is a validator for the "fallback_mode" field enum values. It is called by the builders before save.
+func FallbackModeValidator(fm FallbackMode) error {
+	switch fm {
+	case FallbackModeNone, FallbackModeProxy, FallbackModeDirect:
+		return nil
+	default:
+		return fmt.Errorf("proxy: invalid enum value for fallback_mode field: %q", fm)
+	}
+}
 
 // OrderOption defines the ordering options for the Proxy queries.
 type OrderOption func(*sql.Selector)
@@ -146,6 +200,26 @@ func ByPort(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldPort, opts...).ToFunc()
 }
 
+// ByExpiresAt orders the results by the expires_at field.
+func ByExpiresAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldExpiresAt, opts...).ToFunc()
+}
+
+// ByFallbackMode orders the results by the fallback_mode field.
+func ByFallbackMode(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFallbackMode, opts...).ToFunc()
+}
+
+// ByBackupProxyID orders the results by the backup_proxy_id field.
+func ByBackupProxyID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBackupProxyID, opts...).ToFunc()
+}
+
+// ByExpiryWarnDays orders the results by the expiry_warn_days field.
+func ByExpiryWarnDays(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldExpiryWarnDays, opts...).ToFunc()
+}
+
 // ByUsername orders the results by the username field.
 func ByUsername(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldUsername, opts...).ToFunc()
@@ -161,6 +235,27 @@ func ByStatus(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStatus, opts...).ToFunc()
 }
 
+// ByBackupProxyField orders the results by backup_proxy field.
+func ByBackupProxyField(field string, opts ...sql.OrderTermOption) OrderOption {
+	return func(s *sql.Selector) {
+		sqlgraph.OrderByNeighborTerms(s, newBackupProxyStep(), sql.OrderByField(field, opts...))
+	}
+}
+
+// ByDependentProxiesCount orders the results by dependent_proxies count.
+func ByDependentProxiesCount(opts ...sql.OrderTermOption) OrderOption {
+	return func(s *sql.Selector) {
+		sqlgraph.OrderByNeighborsCount(s, newDependentProxiesStep(), opts...)
+	}
+}
+
+// ByDependentProxies orders the results by dependent_proxies terms.
+func ByDependentProxies(term sql.OrderTerm, terms ...sql.OrderTerm) OrderOption {
+	return func(s *sql.Selector) {
+		sqlgraph.OrderByNeighborTerms(s, newDependentProxiesStep(), append([]sql.OrderTerm{term}, terms...)...)
+	}
+}
+
 // ByAccountsCount orders the results by accounts count.
 func ByAccountsCount(opts ...sql.OrderTermOption) OrderOption {
 	return func(s *sql.Selector) {
@@ -173,6 +268,20 @@ func ByAccounts(term sql.OrderTerm, terms ...sql.OrderTerm) OrderOption {
 	return func(s *sql.Selector) {
 		sqlgraph.OrderByNeighborTerms(s, newAccountsStep(), append([]sql.OrderTerm{term}, terms...)...)
 	}
+}
+func newBackupProxyStep() *sqlgraph.Step {
+	return sqlgraph.NewStep(
+		sqlgraph.From(Table, FieldID),
+		sqlgraph.To(Table, FieldID),
+		sqlgraph.Edge(sqlgraph.M2O, false, BackupProxyTable, BackupProxyColumn),
+	)
+}
+func newDependentProxiesStep() *sqlgraph.Step {
+	return sqlgraph.NewStep(
+		sqlgraph.From(Table, FieldID),
+		sqlgraph.To(Table, FieldID),
+		sqlgraph.Edge(sqlgraph.O2M, true, DependentProxiesTable, DependentProxiesColumn),
+	)
 }
 func newAccountsStep() *sqlgraph.Step {
 	return sqlgraph.NewStep(

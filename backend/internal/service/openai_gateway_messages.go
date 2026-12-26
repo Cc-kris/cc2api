@@ -41,6 +41,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	// Clear first: the early returns below (thinking prep, schema sanitize) must
+	// not leave the previous failover attempt's endpoint visible to the handler.
+	ClearActualOpenAIUpstreamEndpoint(c)
 	// Account-local thinking credentials cannot follow this request to a different
 	// account. Keep this before all routing branches, including raw Messages.
 	preparedBody, prepareErr := prepareMessagesThinkingForAccount(c, account, body)
@@ -56,6 +59,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		body = sanitizedBody
 	}
 	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
+	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
+	}
 	// OpenAI API Key Chat upstreams do not understand Anthropic web_search; use
 	// the shared emulation only for an explicitly enabled, search-only request.
 	if account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
@@ -76,7 +82,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		// A key configured for a native Responses endpoint must not be sent to
 		// the implicit vendor Chat host. Require an explicit Chat destination.
-		if account.UsesNativeResponsesForDomesticProvider() &&
+		if account.Platform == PlatformDeepSeek && account.UsesNativeResponsesForDomesticProvider() &&
 			!hasProtocolBaseURL(account.Credentials, OpenAIAPIProtocolChat) &&
 			strings.TrimSpace(account.GetCredential("base_url")) == "" {
 			return nil, errors.New("DeepSeek Messages requires a configured Chat endpoint for a native Responses account")
@@ -213,7 +219,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if previousResponseID != "" {
 		logFields = append(logFields,
 			zap.Bool("compat_previous_response_id_attached", true),
-			zap.String("compat_previous_response_id", truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen)),
+			zap.String("compat_previous_response_id", summarizeOptionalOpenAIWSIdentifierForLog(previousResponseID)),
 		)
 	}
 	if compatTurnState != "" {
@@ -322,13 +328,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		return nil, policyErr
 	}
 	responsesBody = updatedBody
-	policyBody, changed, reasoningErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, responsesBody)
+	policyBody, changed, reasoningErr := applyMessagesReasoningPolicy(ctx, c, responsesBody)
 	if reasoningErr != nil {
-		var overLimit *ReasoningEffortOverLimitError
-		if errors.As(reasoningErr, &overLimit) {
-			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
-			writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", overLimit.Error())
-		}
 		return nil, reasoningErr
 	}
 	if changed {
@@ -434,6 +435,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				Kind:               "request_error",
 				Message:            safeErr,
 			})
+			s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 			if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 				foErr.SameAccountRetryBudgetExhausted = recoveredEncryptedContent
 				return nil, foErr
@@ -508,7 +510,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			}
 			logger.L().Info("openai messages: previous_response_id unavailable, retrying without continuation",
 				zap.Int64("account_id", account.ID),
-				zap.String("previous_response_id", truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen)),
+				zap.String("previous_response_id", summarizeOptionalOpenAIWSIdentifierForLog(previousResponseID)),
 				zap.String("upstream_model", upstreamModel),
 			)
 			// Another request may bind a fresh ID for this session. This request
@@ -594,13 +596,16 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if promptCacheKey != "" && anthropicDigestChain != "" {
 			s.bindOpenAICompatAnthropicDigestPromptCacheKey(account, apiKeyID, anthropicDigestChain, promptCacheKey, anthropicMatchedDigestChain)
 		}
-		if responsesReq.ServiceTier != "" {
-			st := responsesReq.ServiceTier
-			result.ServiceTier = &st
+		if st := extractOpenAIServiceTierFromBody(responsesBody); st != nil {
+			result.ServiceTier = st
+		} else {
+			result.ServiceTier = nil
 		}
-		if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
-			re := responsesReq.Reasoning.Effort
-			result.ReasoningEffort = &re
+		if re := extractOpenAIReasoningEffortFromBody(responsesBody, firstNonEmpty(upstreamModel, billingModel, originalModel)); re != nil {
+			result.ReasoningEffort = re
+		} else if rawEffort := strings.Clone(strings.TrimSpace(gjson.GetBytes(responsesBody, "reasoning.effort").String())); strings.EqualFold(rawEffort, "none") {
+			noneEffort := "none"
+			result.ReasoningEffort = &noneEffort
 		}
 	}
 
@@ -664,6 +669,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 	if request.Stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
+	account.ApplyHeaderOverrides(req.Header)
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
@@ -800,6 +806,16 @@ func (s *OpenAIGatewayService) forwardNativeAnthropicStream(resp *http.Response,
 	return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: responseID, Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: true, Duration: time.Since(startTime), FirstTokenMs: firstTokenMs}, nil
 }
 
+func applyMessagesReasoningPolicy(ctx context.Context, c *gin.Context, body []byte) ([]byte, bool, error) {
+	updated, changed, err := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, body)
+	var overLimit *ReasoningEffortOverLimitError
+	if errors.As(err, &overLimit) {
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", overLimit.Error())
+	}
+	return updated, changed, err
+}
+
 const messagesRawChatEndpoint = "/v1/chat/completions"
 
 // forwardAnthropicViaRawChatCompletions is the native Chat Completions path for
@@ -861,6 +877,18 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("marshal chat completions request: %w", err)
 	}
+	// Chat-only accounts bypass the Responses conversion above. Keep ordinary
+	// groups' raw Chat behavior unchanged and enforce the resolved composite cap.
+	if target, ok := ResolvedTargetPlatformFromContext(ctx); ok && target == PlatformOpenAI {
+		updated, changed, policyErr := applyMessagesReasoningPolicy(ctx, c, chatBody)
+		if policyErr != nil {
+			return nil, policyErr
+		}
+		if changed {
+			chatBody = updated
+			reasoningEffort = extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel)
+		}
+	}
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil || strings.TrimSpace(token) == "" {
 		if err == nil {
@@ -901,6 +929,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
+	}
+	if account.Platform != PlatformGrok {
+		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
@@ -1121,7 +1152,7 @@ func (s *OpenAIGatewayService) handleAnthropicFromRawChatCompletionsStream(resp 
 		return incomplete(fmt.Errorf("read chat completions stream: %w", err))
 	}
 	if !stream.sawTerminal {
-		logger.L().Debug("openai messages chat fallback: upstream stream ended without done sentinel", zap.String("request_id", requestID))
+		logger.L().Debug("openai messages chat fallback: upstream stream ended without done sentinel", zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)))
 	}
 	if !stream.clientDisconnected {
 		if err := writeEvents(apicompat.FinalizeChatCompletionsAnthropicStream(state)); err != nil {
@@ -1382,7 +1413,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				if !errors.Is(ev.err, context.Canceled) && !errors.Is(ev.err, context.DeadlineExceeded) {
 					logger.L().Warn(logPrefix+": read error",
 						zap.Error(ev.err),
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 				}
 				return nil, usage, acc, ev.err
@@ -1401,7 +1432,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			if err := json.Unmarshal([]byte(payload), &event); err != nil {
 				logger.L().Warn(logPrefix+": failed to parse event",
 					zap.Error(err),
-					zap.String("request_id", requestID),
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				)
 				continue
 			}
@@ -1428,7 +1459,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		case <-timeoutCh:
 			_ = resp.Body.Close()
 			logger.L().Warn(logPrefix+": data interval timeout",
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				zap.Duration("interval", streamInterval),
 			)
 			// Buffered reads write nothing to the client before the terminal, so a
@@ -1541,7 +1572,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			logger.L().Warn("openai messages stream: failed to parse event",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 			return false
 		}
@@ -1580,7 +1611,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if err != nil {
 					logger.L().Warn("openai messages stream: failed to marshal event",
 						zap.Error(err),
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					continue
 				}
@@ -1596,7 +1627,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
 							clientDisconnected = true
 							logger.L().Info("openai messages stream: client disconnected while flushing pending events",
-								zap.String("request_id", requestID),
+								zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 							)
 							break
 						}
@@ -1610,7 +1641,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected, continuing to drain upstream for billing",
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					break
 				}
@@ -1642,7 +1673,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 						if _, err := fmt.Fprint(c.Writer, pending); err != nil {
 							clientDisconnected = true
 							logger.L().Info("openai messages stream: client disconnected during pending final flush",
-								zap.String("request_id", requestID),
+								zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 							)
 							break
 						}
@@ -1656,7 +1687,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected during final flush",
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					break
 				}
@@ -1668,7 +1699,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if _, err := fmt.Fprint(c.Writer, pending); err != nil {
 					clientDisconnected = true
 					logger.L().Info("openai messages stream: client disconnected during final pending flush",
-						zap.String("request_id", requestID),
+						zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 					)
 					break
 				}
@@ -1687,7 +1718,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai messages stream: read error",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
 	}
@@ -1820,7 +1851,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 			}
 			logger.L().Warn("openai messages stream: data interval timeout",
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
@@ -1844,7 +1875,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			if _, err := fmt.Fprint(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n"); err != nil {
 				// Client disconnected
 				logger.L().Info("openai messages stream: client disconnected during keepalive",
-					zap.String("request_id", requestID),
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				)
 				clientDisconnected = true
 				continue

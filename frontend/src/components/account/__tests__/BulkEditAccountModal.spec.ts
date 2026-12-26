@@ -4,12 +4,12 @@ import BulkEditAccountModal from '../BulkEditAccountModal.vue'
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
 import { adminAPI } from '@/api/admin'
 
-const { showError } = vi.hoisted(() => ({ showError: vi.fn() }))
+const { showError, showSuccess } = vi.hoisted(() => ({ showError: vi.fn(), showSuccess: vi.fn() }))
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
     showError,
-    showSuccess: vi.fn(),
+    showSuccess,
     showInfo: vi.fn()
   })
 }))
@@ -32,7 +32,8 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string, params?: Record<string, unknown>) =>
+        params ? `${key}:${JSON.stringify(params)}` : key
     })
   }
 })
@@ -84,13 +85,16 @@ describe('BulkEditAccountModal', () => {
     vi.mocked(adminAPI.accounts.bulkUpdate).mockReset()
     vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockReset()
     showError.mockReset()
+    showSuccess.mockReset()
 
     vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValue({
       success: 2,
       unchanged: 0,
       failed: 0,
+      success_ids: [1, 2],
+      failed_ids: [],
       results: []
-    } as any)
+    })
     vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockResolvedValue({
       has_risk: false
     } as any)
@@ -420,6 +424,138 @@ describe('BulkEditAccountModal', () => {
     expect(wrapper.find('#bulk-edit-account-form').exists()).toBe(true)
   })
 
+  describe('批量请求头覆写', () => {
+    const field = '#bulk-edit-header-override-enabled'
+    const toggle = '#bulk-edit-header-override-toggle'
+    const body = '#bulk-edit-header-override-body'
+    const nameInput = 'input[placeholder="admin.accounts.headerOverride.namePlaceholder"]'
+    const valueInput = 'input[placeholder="admin.accounts.headerOverride.valuePlaceholder"]'
+    type Wrapper = ReturnType<typeof mountModal>
+
+    async function enable(wrapper: Wrapper) {
+      await wrapper.get(field).setValue(true)
+      await wrapper.get(toggle).trigger('click')
+    }
+
+    async function addRow(wrapper: Wrapper, name: string, value = 'test') {
+      const editor = wrapper.get(body)
+      await editor.findAll('button').find(btn => btn.text().includes('headerOverride.addRow'))!.trigger('click')
+      const inputs = editor.findAll(nameInput)
+      await inputs[inputs.length - 1].setValue(name)
+      await editor.findAll(valueInput)[inputs.length - 1].setValue(value)
+    }
+
+    async function submit(wrapper: Wrapper) {
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+    }
+
+    it.each([
+      { selectedPlatforms: ['anthropic'], marker: 'anthropic-version' },
+      { selectedPlatforms: ['openai'], marker: 'originator' },
+      { selectedPlatforms: ['openai', 'anthropic'], marker: 'anthropic-version' }
+    ])('允许 $selectedPlatforms 的 API Key 并按目标填入模板', async ({ selectedPlatforms, marker }) => {
+      const wrapper = mountModal({ selectedPlatforms })
+      await enable(wrapper)
+      expect(wrapper.get(body).text()).toContain('admin.accounts.headerOverride.info')
+      await wrapper.get(body).findAll('button').find(btn => btn.text().includes('headerOverride.fillTemplate'))!.trigger('click')
+      const names = wrapper.findAll<HTMLInputElement>(nameInput).map(input => input.element.value)
+      expect(names).toContain(marker)
+    })
+
+    it.each([
+      { selectedPlatforms: ['openai', 'gemini'], selectedTypes: ['apikey'] },
+      { selectedPlatforms: ['anthropic'], selectedTypes: ['apikey', 'oauth'] },
+      { selectedPlatforms: ['openai'], selectedTypes: ['oauth'] },
+      { selectedPlatforms: ['kimi'], selectedTypes: ['apikey'] },
+      { selectedPlatforms: ['grok'], selectedTypes: ['apikey'] },
+      { selectedPlatforms: [], selectedTypes: ['apikey'] },
+      { selectedPlatforms: ['openai'], selectedTypes: [] }
+    ])('不支持的目标 $selectedPlatforms / $selectedTypes 隐藏整块', props => {
+      expect(mountModal(props).find(field).exists()).toBe(false)
+    })
+
+    it('按筛选目标开启并提交规范化覆写对象，与现有 credentials 合并', async () => {
+      const filters = { platform: 'openai', type: 'apikey' }
+      const wrapper = mountModal({
+        accountIds: [],
+        target: { mode: 'filtered', filters, previewCount: 2, selectedPlatforms: ['openai'], selectedTypes: ['apikey'] }
+      })
+      await enable(wrapper)
+      await addRow(wrapper, ' X-Test ', ' custom ')
+      await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+      await submit(wrapper)
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({
+        filters,
+        credentials: { model_mapping: {}, header_override_enabled: true, header_overrides: { 'x-test': 'custom' } }
+      })
+    })
+
+    it.each([0, 1])('开启且仅有 %i 个空行时显式提交空对象', async count => {
+      const wrapper = mountModal({ selectedPlatforms: ['anthropic'] })
+      await enable(wrapper)
+      if (count) await addRow(wrapper, ' ', ' ')
+      await submit(wrapper)
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+        credentials: { header_override_enabled: true, header_overrides: {} }
+      })
+    })
+
+    it('明确关闭时提示清除且忽略未完成行，提交 false 和空对象', async () => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'] })
+      await enable(wrapper)
+      await addRow(wrapper, 'bad name')
+      await wrapper.get(toggle).trigger('click')
+      expect(wrapper.get(body).text()).toContain('admin.accounts.headerOverride.bulkDisableHint')
+      expect(wrapper.find(nameInput).exists()).toBe(false)
+      await submit(wrapper)
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+        credentials: { header_override_enabled: false, header_overrides: {} }
+      })
+    })
+
+    it.each(['未触碰', '取消勾选', '重开弹窗', '切换为不适用目标'])('%s 不写入覆写键', async scenario => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'] })
+      if (scenario !== '未触碰') {
+        await enable(wrapper)
+        await addRow(wrapper, 'X-Test')
+        if (scenario === '取消勾选') await wrapper.get(field).setValue(false)
+        if (scenario === '重开弹窗') {
+          await wrapper.setProps({ show: false })
+          await wrapper.setProps({ show: true })
+          expect(wrapper.find(body).exists()).toBe(false)
+        }
+        if (scenario === '切换为不适用目标') await wrapper.setProps({ selectedTypes: ['oauth'] })
+      }
+      await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+      await submit(wrapper)
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { credentials: { model_mapping: {} } })
+    })
+
+    it.each([
+      { names: ['Authorization'], error: 'blockedName' },
+      { names: ['X-Test', ' x-test '], error: 'duplicateName' },
+      { names: ['bad name'], error: 'invalidName' }
+    ])('拒绝 $error 并中止整个提交', async ({ names, error }) => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'] })
+      await enable(wrapper)
+      for (const name of names) await addRow(wrapper, name)
+      await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+      await submit(wrapper)
+      expect(showError).toHaveBeenCalledWith(`admin.accounts.headerOverride.${error}`)
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+
+    it('不能与上游倍率同时提交', async () => {
+      const wrapper = mountModal({ selectedPlatforms: ['openai'] })
+      await wrapper.get(field).setValue(true)
+      await wrapper.get('#bulk-edit-upstream-multiplier-enabled').setValue(true)
+      await submit(wrapper)
+      expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.upstreamSeparateOnly')
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+  })
+
   describe('上游请求 ID 头', () => {
     it('未勾选时输入框禁用，请求体不带该字段', async () => {
       const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
@@ -496,6 +632,348 @@ describe('BulkEditAccountModal', () => {
 
       expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.upstreamSeparateOnly')
       expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('V09-AC189 OpenAI 端点能力与 Responses 模式', () => {
+    it('OpenAI API Key 可同时提交端点能力与 Responses 模式', async () => {
+      const wrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['apikey']
+      })
+
+      await wrapper.get('#bulk-edit-openai-responses-mode-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]').setValue('force_responses')
+      await wrapper.get('#bulk-edit-openai-capabilities-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+        extra: { openai_responses_mode: 'force_responses' },
+        credentials: { openai_capabilities: ['chat_completions', 'embeddings'] }
+      })
+    })
+
+    it('OpenAI OAuth 与混合类型不显示 Responses 模式，但保留端点能力', () => {
+      const oauthWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth']
+      })
+      expect(oauthWrapper.find('#bulk-edit-openai-responses-mode-enabled').exists()).toBe(false)
+      expect(oauthWrapper.find('#bulk-edit-openai-capabilities-enabled').exists()).toBe(true)
+
+      const mixedWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth', 'apikey']
+      })
+      expect(mixedWrapper.find('#bulk-edit-openai-responses-mode-enabled').exists()).toBe(false)
+      expect(mixedWrapper.find('#bulk-edit-openai-long-context-enabled').exists()).toBe(false)
+      expect(mixedWrapper.find('#bulk-edit-openai-capabilities-enabled').exists()).toBe(true)
+    })
+
+    it('移除 chat_completions 时回退强制 Responses 为 auto 并禁用选择，且至少保留一项能力', async () => {
+      const wrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['apikey']
+      })
+
+      await wrapper.get('#bulk-edit-openai-responses-mode-enabled').setValue(true)
+      const modeSelect = wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]')
+      await modeSelect.setValue('force_responses')
+
+      await wrapper.get('#bulk-edit-openai-capabilities-enabled').setValue(true)
+      const chatCheckbox = wrapper.get('[data-testid="bulk-edit-openai-capability-chat_completions"]')
+      const embeddingsCheckbox = wrapper.get('[data-testid="bulk-edit-openai-capability-embeddings"]')
+
+      await chatCheckbox.setValue(false)
+      await flushPromises()
+
+      expect((modeSelect.element as HTMLSelectElement).value).toBe('auto')
+      expect((modeSelect.element as HTMLSelectElement).disabled).toBe(true)
+      expect(wrapper.find('[data-testid="bulk-edit-openai-responses-disabled-hint"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="bulk-edit-openai-capabilities-clear-forced-hint"]').exists()).toBe(true)
+
+      // 尝试取消最后一项能力 embeddings 应被阻止
+      await embeddingsCheckbox.setValue(false)
+      expect((embeddingsCheckbox.element as HTMLInputElement).checked).toBe(true)
+
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+        extra: { openai_responses_mode: 'auto' },
+        credentials: { openai_capabilities: ['embeddings'] }
+      })
+    })
+  })
+
+  describe('V09-AC190 OpenAI 长上下文计费与影子账号继承', () => {
+    it('OpenAI API Key 批次不显示长上下文计费开关', () => {
+      const wrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['apikey']
+      })
+      expect(wrapper.find('#bulk-edit-openai-long-context-enabled').exists()).toBe(false)
+    })
+
+    it('仅选中孤立影子账号时给出警示并阻止提交', async () => {
+      const wrapper = mountModal({
+        accountIds: [11],
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedAccounts: [
+          { id: 11, platform: 'openai', type: 'oauth', parent_account_id: 10 }
+        ]
+      })
+
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-openai-long-context-toggle').trigger('click')
+
+      expect(wrapper.find('[data-testid="bulk-edit-openai-long-context-shadow-warning"]').exists()).toBe(true)
+
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).toHaveBeenCalledWith(
+        expect.stringContaining('admin.accounts.bulkEdit.longContextShadowParentRequired')
+      )
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+
+    it('父账号与影子账号同选时提示继承并提交布尔值，且回显 shadow_inheritance_count', async () => {
+      vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValueOnce({
+        success: 2,
+        unchanged: 0,
+        failed: 0,
+        shadow_inheritance_count: 3,
+        success_ids: [10, 11],
+        failed_ids: [],
+        results: []
+      })
+      const wrapper = mountModal({
+        accountIds: [10, 11],
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedAccounts: [
+          { id: 10, platform: 'openai', type: 'oauth', parent_account_id: null },
+          { id: 11, platform: 'openai', type: 'oauth', parent_account_id: 10 }
+        ]
+      })
+
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-openai-long-context-toggle').trigger('click')
+
+      expect(wrapper.find('[data-testid="bulk-edit-openai-long-context-shadow-hint"]').exists()).toBe(true)
+
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([10, 11], {
+        extra: { openai_long_context_billing_enabled: true }
+      })
+      expect(showSuccess).toHaveBeenCalledWith(
+        expect.stringContaining('admin.accounts.bulkEdit.resultSummaryWithShadowInheritance')
+      )
+      expect(showSuccess).toHaveBeenCalledWith(expect.stringContaining('"shadowCount":3'))
+    })
+
+    it('部分失败时在结果面板内展示影子账号继承计数', async () => {
+      vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValueOnce({
+        success: 1,
+        unchanged: 0,
+        failed: 1,
+        success_ids: [10],
+        failed_ids: [12],
+        shadow_inheritance_count: 2,
+        results: [
+          { account_id: 10, success: true, status: 'success' },
+          { account_id: 12, success: false, status: 'failed' }
+        ]
+      })
+      const wrapper = mountModal({
+        accountIds: [10, 12],
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedAccounts: [
+          { id: 10, platform: 'openai', type: 'oauth', parent_account_id: null },
+          { id: 12, platform: 'openai', type: 'oauth', parent_account_id: null }
+        ]
+      })
+
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="bulk-edit-shadow-inheritance-summary"]').text()).toContain('"count":2')
+    })
+
+    it('后端返回 400 影子父账号错误时透传错误信息并保留弹窗', async () => {
+      vi.mocked(adminAPI.accounts.bulkUpdate).mockRejectedValueOnce({
+        status: 400,
+        message: 'select the parent account when bulk-updating only shadow accounts'
+      })
+      const wrapper = mountModal({
+        accountIds: [11],
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth']
+      })
+
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-openai-long-context-toggle').trigger('click')
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).toHaveBeenCalledWith(
+        'select the parent account when bulk-updating only shadow accounts'
+      )
+      expect(wrapper.find('#bulk-edit-account-form').exists()).toBe(true)
+    })
+
+    it('长上下文计费与上游倍率不能同时提交', async () => {
+      const wrapper = mountModal({
+        accountIds: [10],
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedAccounts: [
+          { id: 10, platform: 'openai', type: 'oauth', parent_account_id: null }
+        ]
+      })
+
+      await wrapper.get('#bulk-edit-upstream-multiplier-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-upstream-multiplier-reason"]').setValue('上游供应商统一调价')
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.upstreamSeparateOnly')
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+
+    it('筛选模式若包含孤立影子账号明细同样阻止提交', async () => {
+      const wrapper = mountModal({
+        accountIds: [],
+        selectedPlatforms: [],
+        selectedTypes: [],
+        target: {
+          mode: 'filtered',
+          filters: { platform: 'openai', type: 'oauth' },
+          previewCount: 1,
+          selectedPlatforms: ['openai'],
+          selectedTypes: ['oauth'],
+          selectedAccounts: [
+            { id: 21, platform: 'openai', type: 'oauth', parent_account_id: 20 }
+          ]
+        }
+      })
+
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).toHaveBeenCalledWith(
+        expect.stringContaining('admin.accounts.bulkEdit.longContextShadowParentRequired')
+      )
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+
+    it('跨页选中且父账号在选中 ID 集合内时不误拦截，交由后端校验', async () => {
+      vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValueOnce({
+        success: 2,
+        unchanged: 0,
+        failed: 0,
+        shadow_inheritance_count: 1,
+        success_ids: [10, 11],
+        failed_ids: [],
+        results: []
+      })
+      const wrapper = mountModal({
+        accountIds: [10, 11],
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedAccounts: [
+          { id: 11, platform: 'openai', type: 'oauth', parent_account_id: 10 }
+        ]
+      })
+
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-openai-long-context-toggle').trigger('click')
+
+      expect(wrapper.find('[data-testid="bulk-edit-openai-long-context-shadow-warning"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="bulk-edit-openai-long-context-unsupported-warning"]').exists()).toBe(false)
+
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([10, 11], {
+        extra: { openai_long_context_billing_enabled: true }
+      })
+      expect(showError).not.toHaveBeenCalled()
+    })
+
+    it('跨页选中但父账号不在选中 ID 集合内时仍准确拦截', async () => {
+      const wrapper = mountModal({
+        accountIds: [11, 12],
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedAccounts: [
+          { id: 11, platform: 'openai', type: 'oauth', parent_account_id: 10 }
+        ]
+      })
+
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-openai-long-context-toggle').trigger('click')
+
+      expect(wrapper.find('[data-testid="bulk-edit-openai-long-context-shadow-warning"]').exists()).toBe(true)
+
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(showError).toHaveBeenCalledWith(
+        expect.stringContaining('admin.accounts.bulkEdit.longContextShadowParentRequired')
+      )
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    })
+
+    it('筛选模式超过预览上限时仍显示长上下文开关并可提交至后端', async () => {
+      vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValueOnce({
+        success: 150,
+        unchanged: 0,
+        failed: 0,
+        shadow_inheritance_count: 5,
+        success_ids: [],
+        failed_ids: [],
+        results: []
+      })
+      const wrapper = mountModal({
+        accountIds: [],
+        selectedPlatforms: [],
+        selectedTypes: [],
+        target: {
+          mode: 'filtered',
+          filters: { platform: 'openai', type: 'oauth' },
+          previewCount: 150,
+          selectedPlatforms: ['openai'],
+          selectedTypes: ['oauth'],
+          selectedAccounts: undefined
+        }
+      })
+
+      expect(wrapper.find('#bulk-edit-openai-long-context-enabled').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="bulk-edit-openai-long-context-shadow-warning"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="bulk-edit-openai-long-context-unsupported-warning"]').exists()).toBe(false)
+
+      await wrapper.get('#bulk-edit-openai-long-context-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-openai-long-context-toggle').trigger('click')
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({
+        filters: { platform: 'openai', type: 'oauth' },
+        extra: { openai_long_context_billing_enabled: true }
+      })
+      expect(showSuccess).toHaveBeenCalledWith(
+        expect.stringContaining('admin.accounts.bulkEdit.resultSummaryWithShadowInheritance')
+      )
     })
   })
 })

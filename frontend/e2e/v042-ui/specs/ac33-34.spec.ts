@@ -4,6 +4,7 @@ import { scenario, releaseUpstream } from '../helpers/mock'
 import { scalar } from '../helpers/db'
 import { seed } from '../helpers/seed'
 import { login, navigate, screenshot } from '../helpers/ui'
+import { MOCK_ORIGIN, REDIS_CONTAINER } from '../helpers/stack'
 
 const MODEL = 'claude-sonnet-4-6'
 const body = (content: string) => ({ model: MODEL, max_tokens: 8192, stream: false, messages: [{ role: 'user', content }] })
@@ -15,12 +16,12 @@ test('AC33 真实 Redis 十并发六放行四拒绝，余额八位小数一致',
     path: '/v1/messages', apiKey: s.key.key, body: body('a'.repeat(40000)),
   }))
   try {
-    const upstreamArrived = () => fetch('http://127.0.0.1:18921/__requests').then(r => r.json())
+    const upstreamArrived = () => fetch(`${MOCK_ORIGIN}/__requests`).then(r => r.json())
       .then(d => d.requests.filter((r: any) => r.key === s.upstreamKey).length)
     await expect.poll(upstreamArrived, { timeout: 30000 }).toBe(6)
     const inflightKey = `billing:inflight:{${s.user.id}}`
     const inflight = await import('node:child_process').then(({ execFileSync }) =>
-      execFileSync('docker', ['exec', 'v042-e2e-redis', 'redis-cli', 'ZCARD', inflightKey], { encoding: 'utf8' }).trim())
+      execFileSync('docker', ['exec', REDIS_CONTAINER, 'redis-cli', 'ZCARD', inflightKey], { encoding: 'utf8' }).trim())
     expect(inflight).toBe('6')
   } finally {
     for (let i = 0; i < 10; i++) await releaseUpstream()

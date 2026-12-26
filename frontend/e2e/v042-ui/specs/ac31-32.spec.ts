@@ -7,6 +7,7 @@ import { scenario } from '../helpers/mock'
 import { scalar, sql } from '../helpers/db'
 import { seed } from '../helpers/seed'
 import { ac31Labels, localeFor, selectUsageFilter, setInputValueRaw, trackAccountWrites, type Ac31Locale } from '../helpers/ac31-32'
+import { SERVER_ORIGIN } from '../helpers/stack'
 
 const require = createRequire(import.meta.url)
 const XLSX = require('xlsx') as typeof import('xlsx')
@@ -129,7 +130,7 @@ test('AC32 单个及批量界面拒绝非法请求 ID 头名，后端同样拒�
   expect(writes).toEqual([])
   await screenshot(page, testInfo, 'AC32-account-header-validation')
 
-  const backend = await raw('PUT', `http://127.0.0.1:8280/api/v1/admin/accounts/${s.account.id}`,
+  const backend = await raw('PUT', `${SERVER_ORIGIN}/api/v1/admin/accounts/${s.account.id}`,
     { extra: { upstream_request_id_header: 'bad\nheader' } }, s.admin)
   expect(backend.status).toBe(400)
   expect(backend.text).toContain('INVALID_UPSTREAM_REQUEST_ID_HEADER')

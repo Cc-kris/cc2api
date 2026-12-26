@@ -24,7 +24,7 @@
               v-model="filters.protocol"
               :options="protocolOptions"
               :placeholder="t('admin.proxies.allProtocols')"
-              @change="loadProxies"
+              @change="handleFilterChange"
             />
           </div>
           <div class="w-full sm:w-36">
@@ -32,7 +32,7 @@
               v-model="filters.status"
               :options="statusOptions"
               :placeholder="t('admin.proxies.allStatus')"
-              @change="loadProxies"
+              @change="handleFilterChange"
             />
           </div>
 
@@ -79,7 +79,7 @@
             <button @click="showExportDataDialog = true" class="btn btn-secondary">
               {{ selectedCount > 0 ? t('admin.proxies.dataExportSelected') : t('admin.proxies.dataExport') }}
             </button>
-            <button @click="showCreateModal = true" class="btn btn-primary">
+            <button @click="openCreateModal" class="btn btn-primary">
               <Icon name="plus" size="md" class="mr-2" />
               {{ t('admin.proxies.createProxy') }}
             </button>
@@ -244,6 +244,15 @@
             </div>
           </template>
 
+          <template #cell-expiry="{ row }">
+            <span v-if="proxyExpiryBadge(row.expires_at).tier === 'none'" class="text-xs text-gray-400">
+              {{ t('admin.proxies.expiryNever') }}
+            </span>
+            <span v-else :class="['badge', expiryBadgeClass(row)]">
+              {{ expiryBadgeText(row) }}
+            </span>
+          </template>
+
           <template #cell-status="{ value }">
             <span :class="['badge', value === 'active' ? 'badge-success' : 'badge-danger']">
               {{ t('admin.accounts.status.' + value) }}
@@ -330,7 +339,7 @@
               :title="t('admin.proxies.noProxiesYet')"
               :description="t('admin.proxies.createFirstProxy')"
               :action-text="t('admin.proxies.createProxy')"
-              @action="showCreateModal = true"
+              @action="openCreateModal"
             />
           </template>
         </DataTable>
@@ -474,6 +483,35 @@
               <Icon :name="createPasswordVisible ? 'eyeOff' : 'eye'" size="md" />
             </button>
           </div>
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.proxies.expiryAt') }}</label>
+          <div class="flex items-center gap-2">
+            <input v-model="createForm.expiresAt" type="datetime-local" max="9999-12-31T23:59" class="input flex-1" />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="!createForm.expiresAt"
+              @click="createForm.expiresAt = ''"
+            >
+              {{ t('admin.proxies.expiryClear') }}
+            </button>
+          </div>
+          <p class="input-hint">{{ t('admin.proxies.expiryAtHint') }}</p>
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.proxies.fallbackMode') }}</label>
+          <Select v-model="createForm.fallbackMode" :options="fallbackModeOptions" />
+          <p class="input-hint">{{ t('admin.proxies.fallbackModeHint') }}</p>
+        </div>
+        <div v-if="createForm.fallbackMode === 'proxy'">
+          <label class="input-label">{{ t('admin.proxies.fallbackModeBackupProxy') }}</label>
+          <Select v-model="createForm.backupProxyId" :options="createBackupOptions" />
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.proxies.expiryWarnDays') }}</label>
+          <input v-model.number="createForm.expiryWarnDays" type="number" min="0" max="365" class="input" />
+          <p class="input-hint">{{ t('admin.proxies.expiryWarnDaysHint') }}</p>
         </div>
 
       </form>
@@ -648,13 +686,21 @@
         </div>
         <div>
           <label class="input-label">{{ t('admin.proxies.username') }}</label>
-          <input v-model="editForm.username" type="text" class="input" />
+          <input
+            v-model="editForm.username"
+            data-testid="edit-proxy-username"
+            type="text"
+            class="input"
+            :placeholder="t('admin.proxies.leaveEmptyToKeep')"
+            @input="editUsernameDirty = true"
+          />
         </div>
         <div>
           <label class="input-label">{{ t('admin.proxies.password') }}</label>
           <div class="relative">
             <input
               v-model="editForm.password"
+              data-testid="edit-proxy-password"
               :type="editPasswordVisible ? 'text' : 'password'"
               :placeholder="t('admin.proxies.leaveEmptyToKeep')"
               class="input pr-10"
@@ -672,6 +718,35 @@
         <div>
           <label class="input-label">{{ t('admin.proxies.status') }}</label>
           <Select v-model="editForm.status" :options="editStatusOptions" />
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.proxies.expiryAt') }}</label>
+          <div class="flex items-center gap-2">
+            <input v-model="editForm.expiresAt" type="datetime-local" max="9999-12-31T23:59" class="input flex-1" />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="!editForm.expiresAt"
+              @click="editForm.expiresAt = ''"
+            >
+              {{ t('admin.proxies.expiryClear') }}
+            </button>
+          </div>
+          <p class="input-hint">{{ t('admin.proxies.expiryAtHint') }}</p>
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.proxies.fallbackMode') }}</label>
+          <Select v-model="editForm.fallbackMode" :options="fallbackModeOptions" />
+          <p class="input-hint">{{ t('admin.proxies.fallbackModeHint') }}</p>
+        </div>
+        <div v-if="editForm.fallbackMode === 'proxy'">
+          <label class="input-label">{{ t('admin.proxies.fallbackModeBackupProxy') }}</label>
+          <Select v-model="editForm.backupProxyId" :options="editBackupOptions" />
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.proxies.expiryWarnDays') }}</label>
+          <input v-model.number="editForm.expiryWarnDays" type="number" min="0" max="365" class="input" />
+          <p class="input-hint">{{ t('admin.proxies.expiryWarnDaysHint') }}</p>
         </div>
 
       </form>
@@ -847,13 +922,37 @@
         <table class="min-w-full divide-y divide-gray-200 text-sm dark:divide-dark-700">
           <thead class="bg-gray-50 text-xs uppercase text-gray-500 dark:bg-dark-800 dark:text-dark-400">
             <tr>
+              <th class="px-4 py-2 text-left">
+                <input
+                  type="checkbox"
+                  data-testid="restore-accounts-select-all"
+                  class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                  :aria-label="t('common.selectAll')"
+                  :checked="allRestoreAccountsSelected"
+                  :indeterminate="selectedRestoreAccountIds.length > 0 && !allRestoreAccountsSelected"
+                  :disabled="restoringAccounts || selectableRestoreAccountIds.length === 0"
+                  @change="toggleSelectAllRestoreAccounts"
+                />
+              </th>
               <th class="px-4 py-2 text-left">{{ t('admin.proxies.accountName') }}</th>
               <th class="px-4 py-2 text-left">{{ t('admin.accounts.columns.platformType') }}</th>
               <th class="px-4 py-2 text-left">{{ t('admin.proxies.accountNotes') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-200 bg-white dark:divide-dark-700 dark:bg-dark-900">
-            <tr v-for="account in proxyAccounts" :key="account.id">
+            <tr v-for="(account, index) in proxyAccounts" :key="index">
+              <td class="px-4 py-2">
+                <input
+                  type="checkbox"
+                  data-testid="restore-account-checkbox"
+                  class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                  :value="account.id"
+                  :aria-label="account.name"
+                  :checked="selectedRestoreSet.has(account.id)"
+                  :disabled="restoringAccounts || !isRestoreAccountId(account.id)"
+                  @change="toggleRestoreAccount(account.id)"
+                />
+              </td>
               <td class="px-4 py-2 font-medium text-gray-900 dark:text-white">{{ account.name }}</td>
               <td class="px-4 py-2">
                 <PlatformTypeBadge :platform="account.platform" :type="account.type" />
@@ -866,8 +965,22 @@
         </table>
       </div>
       <template #footer>
-        <div class="flex justify-end">
-          <button @click="closeAccountsModal" class="btn btn-secondary">
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <span v-if="proxyAccounts.length > 0" class="mr-auto text-sm text-gray-500 dark:text-gray-400">
+            {{ t('common.selectedCount', { count: selectedRestoreAccountIds.length }) }}
+          </span>
+          <!-- V09-AC223：把还记录本代理为原代理的账号批量恢复回来 -->
+          <button
+            v-if="proxyAccounts.length > 0"
+            type="button"
+            class="btn btn-primary"
+            :disabled="restoringAccounts || selectedRestoreAccountIds.length === 0"
+            @click="handleRestoreAccounts"
+          >
+            <Icon v-if="restoringAccounts" name="refresh" size="sm" class="mr-1 animate-spin" />
+            {{ t('admin.proxies.restoreAccounts') }}
+          </button>
+          <button :disabled="restoringAccounts" @click="closeAccountsModal" class="btn btn-secondary">
             {{ t('common.close') }}
           </button>
         </div>
@@ -881,7 +994,20 @@ import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
-import type { Proxy, ProxyAccountSummary, ProxyProtocol, ProxyQualityCheckResult } from '@/types'
+import { MAX_RESTORE_ACCOUNT_IDS_PER_BATCH } from '@/api/admin/proxies'
+import type {
+  Proxy,
+  ProxyAccountSummary,
+  ProxyFallbackMode,
+  ProxyProtocol,
+  ProxyQualityCheckResult,
+  UpdateProxyRequest
+} from '@/types'
+import {
+  localDateTimeToRFC3339,
+  proxyExpiryBadge,
+  rfc3339ToLocalDateTime
+} from '@/utils/proxyExpiry'
 import type { Column } from '@/components/common/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
@@ -913,6 +1039,7 @@ const columns = computed<Column[]>(() => [
   { key: 'location', label: t('admin.proxies.columns.location'), sortable: false },
   { key: 'account_count', label: t('admin.proxies.columns.accounts'), sortable: true },
   { key: 'latency', label: t('admin.proxies.columns.latency'), sortable: false },
+  { key: 'expiry', label: t('admin.proxies.expiryColumn'), sortable: false },
   { key: 'status', label: t('admin.proxies.columns.status'), sortable: true },
   { key: 'actions', label: t('admin.proxies.columns.actions'), sortable: false }
 ])
@@ -940,9 +1067,14 @@ const protocolSelectOptions = computed(() => [
   { value: 'socks5h', label: t('admin.proxies.protocols.socks5h') }
 ])
 
+// An expired proxy loads with status 'expired'. That value is shown so the select is not blank,
+// but the backend only accepts active or inactive, so the update omits status until the user picks one.
 const editStatusOptions = computed(() => [
   { value: 'active', label: t('admin.accounts.status.active') },
-  { value: 'inactive', label: t('admin.accounts.status.inactive') }
+  { value: 'inactive', label: t('admin.accounts.status.inactive') },
+  ...(editForm.status === 'expired'
+    ? [{ value: 'expired', label: t('admin.accounts.status.expired') }]
+    : [])
 ])
 
 const proxies = ref<Proxy[]>([])
@@ -969,6 +1101,7 @@ const showCreateModal = ref(false)
 const createPasswordVisible = ref(false)
 const showEditModal = ref(false)
 const editPasswordVisible = ref(false)
+const editUsernameDirty = ref(false)
 const editPasswordDirty = ref(false)
 const showImportData = ref(false)
 const showDeleteDialog = ref(false)
@@ -1005,6 +1138,7 @@ useSwipeSelect(proxyTableRef, {
 })
 const accountsProxy = ref<Proxy | null>(null)
 const proxyAccounts = ref<ProxyAccountSummary[]>([])
+const selectedRestoreAccountIds = ref<number[]>([])
 const accountsLoading = ref(false)
 const editingProxy = ref<Proxy | null>(null)
 const deletingProxy = ref<Proxy | null>(null)
@@ -1035,7 +1169,11 @@ const createForm = reactive({
   host: '',
   port: 8080,
   username: '',
-  password: ''
+  password: '',
+  expiresAt: '',
+  fallbackMode: 'none' as ProxyFallbackMode,
+  backupProxyId: null as number | null,
+  expiryWarnDays: 7
 })
 
 const editForm = reactive({
@@ -1045,7 +1183,11 @@ const editForm = reactive({
   port: 8080,
   username: '',
   password: '',
-  status: 'active' as 'active' | 'inactive'
+  status: 'active' as 'active' | 'inactive' | 'expired',
+  expiresAt: '',
+  fallbackMode: 'none' as ProxyFallbackMode,
+  backupProxyId: null as number | null,
+  expiryWarnDays: 7
 })
 
 let abortController: AbortController | null = null
@@ -1121,6 +1263,11 @@ const handleSearch = () => {
   }, 300)
 }
 
+const handleFilterChange = () => {
+  pagination.page = 1
+  loadProxies()
+}
+
 const handlePageChange = (page: number) => {
   pagination.page = page
   loadProxies()
@@ -1139,6 +1286,11 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
   loadProxies()
 }
 
+const openCreateModal = () => {
+  showCreateModal.value = true
+  void loadBackupCandidates()
+}
+
 const closeCreateModal = () => {
   showCreateModal.value = false
   createMode.value = 'standard'
@@ -1148,6 +1300,10 @@ const closeCreateModal = () => {
   createForm.port = 8080
   createForm.username = ''
   createForm.password = ''
+  createForm.expiresAt = ''
+  createForm.fallbackMode = 'none'
+  createForm.backupProxyId = null
+  createForm.expiryWarnDays = 7
   createPasswordVisible.value = false
   batchInput.value = ''
   batchParseResult.total = 0
@@ -1157,9 +1313,12 @@ const closeCreateModal = () => {
   batchParseResult.proxies = []
 }
 
-const handleDataImported = () => {
-  showImportData.value = false
+const handleDataImported = (options?: { keepOpen?: boolean }) => {
+  if (!options?.keepOpen) {
+    showImportData.value = false
+  }
   loadProxies()
+  void loadBackupCandidates()
 }
 
 // Parse proxy URL: protocol://user:pass@host:port or protocol://host:port
@@ -1175,16 +1334,21 @@ const parseProxyUrl = (
   const trimmed = line.trim()
   if (!trimmed) return null
 
-  // Regex to parse proxy URL (supports http, https, socks5, socks5h)
-  const regex = /^(https?|socks5h?):\/\/(?:([^:@]+):([^@]+)@)?([^:]+):(\d+)$/i
-  const match = trimmed.match(regex)
-
+  const match = trimmed.match(/^(https?|socks5h?):\/\/(?:([^:@]+):([^@]+)@)?(\[[0-9a-f:.]+\]|[^:\[\]]+):(\d+)$/i)
   if (!match) return null
 
-  const [, protocol, username, password, host, port] = match
-  const portNum = parseInt(port, 10)
+  const [, protocol, username, password, rawHost, port] = match
+  const portNum = Number(port)
+  const host = rawHost.startsWith('[') ? rawHost.slice(1, -1) : rawHost
 
-  if (portNum < 1 || portNum > 65535) return null
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null
+  if (rawHost.startsWith('[')) {
+    try {
+      new URL(`http://${rawHost}`)
+    } catch {
+      return null
+    }
+  }
 
   return {
     protocol: protocol.toLowerCase() as ProxyProtocol,
@@ -1243,9 +1407,10 @@ const handleBatchCreate = async () => {
 
     closeCreateModal()
     loadProxies()
+    void loadBackupCandidates()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToImport'))
-    console.error('Error batch creating proxies:', error)
+    console.error('Error batch creating proxies')
   } finally {
     submitting.value = false
   }
@@ -1272,11 +1437,16 @@ const handleCreateProxy = async () => {
       host: createForm.host.trim(),
       port: createForm.port,
       username: createForm.username.trim() || null,
-      password: createForm.password.trim() || null
+      password: createForm.password.trim() || null,
+      expires_at: localDateTimeToRFC3339(createForm.expiresAt),
+      fallback_mode: createForm.fallbackMode,
+      backup_proxy_id: createForm.fallbackMode === 'proxy' ? createForm.backupProxyId : null,
+      expiry_warn_days: createForm.expiryWarnDays
     })
     appStore.showSuccess(t('admin.proxies.proxyCreated'))
     closeCreateModal()
     loadProxies()
+    void loadBackupCandidates()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToCreate'))
     console.error('Error creating proxy:', error)
@@ -1285,16 +1455,91 @@ const handleCreateProxy = async () => {
   }
 }
 
+const fallbackModeOptions = computed(() => [
+  { value: 'none', label: t('admin.proxies.fallbackModeNone') },
+  { value: 'proxy', label: t('admin.proxies.fallbackModeProxy') },
+  { value: 'direct', label: t('admin.proxies.fallbackModeDirect') }
+])
+
+// Backup choices come from every active proxy, not only the current page.
+const backupCandidates = ref<Proxy[]>([])
+let backupRequest = 0
+
+const loadBackupCandidates = async () => {
+  const request = ++backupRequest
+  try {
+    const candidates = await adminAPI.proxies.getAll()
+    if (request === backupRequest) backupCandidates.value = candidates
+  } catch (error) {
+    console.error('Failed to load backup proxy candidates:', error)
+  }
+}
+
+const backupProxyOptionsFor = (selfId: number | null) => [
+  { value: null, label: t('admin.proxies.fallbackModeBackupNone') },
+  ...backupCandidates.value
+    .filter(
+      (p) =>
+        p.id !== selfId &&
+        p.status === 'active' &&
+        proxyExpiryBadge(p.expires_at).tier !== 'expired'
+    )
+    .map((p) => ({ value: p.id, label: p.name }))
+]
+
+const createBackupOptions = computed(() => backupProxyOptionsFor(null))
+const editBackupOptions = computed(() => backupProxyOptionsFor(editingProxy.value?.id ?? null))
+
+const expiryBadgeText = (proxy: Proxy): string => {
+  const badge = proxyExpiryBadge(proxy.expires_at)
+  switch (badge.tier) {
+    case 'none':
+      return t('admin.proxies.expiryNever')
+    case 'expired':
+      return badge.overdueDays > 0
+        ? t('admin.proxies.expiryOverdueDays', { days: badge.overdueDays })
+        : t('admin.proxies.expiryExpired')
+    case 'under_day':
+      return t('admin.proxies.expiryUnderDay')
+    case 'days':
+      return t('admin.proxies.expiryDaysLeft', { days: badge.days })
+  }
+}
+
+// Expired is red. Under a day, or within the proxy's warn window, is amber. Otherwise green.
+const expiryBadgeClass = (proxy: Proxy): string => {
+  const badge = proxyExpiryBadge(proxy.expires_at)
+  if (badge.tier === 'expired') return 'badge-danger'
+  if (badge.tier === 'under_day') return 'badge-warning'
+  if (badge.tier === 'days' && badge.days <= (proxy.expiry_warn_days ?? 0)) return 'badge-warning'
+  return 'badge-success'
+}
+
+onMounted(() => {
+  void loadBackupCandidates()
+})
+
+// Local datetime-local value loaded from the proxy. Used to detect whether the user changed expiry.
+const editExpiresAtOriginal = ref('')
+
 const handleEdit = (proxy: Proxy) => {
-  editingProxy.value = proxy
+  void loadBackupCandidates()
+  // Keep the original credentials, including an omitted password, separate from the form.
+  editingProxy.value = { ...proxy }
   editForm.name = proxy.name
   editForm.protocol = proxy.protocol
   editForm.host = proxy.host
   editForm.port = proxy.port
-  editForm.username = proxy.username || ''
-  editForm.password = proxy.password || ''
+  editForm.username = editingProxy.value.username ?? ''
+  editForm.password = editingProxy.value.password ?? ''
   editForm.status = proxy.status
+  editExpiresAtOriginal.value = rfc3339ToLocalDateTime(proxy.expires_at)
+  editForm.expiresAt = editExpiresAtOriginal.value
+  editForm.fallbackMode = proxy.fallback_mode ?? 'none'
+  editForm.backupProxyId = proxy.backup_proxy_id ?? null
+  editForm.expiryWarnDays = proxy.expiry_warn_days ?? 7
   editPasswordVisible.value = false
+  editUsernameDirty.value = false
   editPasswordDirty.value = false
   showEditModal.value = true
 }
@@ -1303,7 +1548,10 @@ const closeEditModal = () => {
   showEditModal.value = false
   editingProxy.value = null
   editPasswordVisible.value = false
+  editUsernameDirty.value = false
   editPasswordDirty.value = false
+  editForm.username = ''
+  editForm.password = ''
 }
 
 const handleUpdateProxy = async () => {
@@ -1321,26 +1569,57 @@ const handleUpdateProxy = async () => {
     return
   }
 
+  const normalizeCredentialValue = (val: unknown): string =>
+    val == null ? '' : String(val).trim()
+  const usernameNormalized = normalizeCredentialValue(editForm.username)
+  const passwordNormalized = normalizeCredentialValue(editForm.password)
+  const usernameCleared = editUsernameDirty.value && usernameNormalized === ''
+  const passwordCleared = editPasswordDirty.value && passwordNormalized === ''
+
+  if (usernameCleared !== passwordCleared) {
+    appStore.showError(t('admin.proxies.leaveEmptyToKeep'))
+    return
+  }
+
   submitting.value = true
   try {
-    const updateData: any = {
+    const updateData: UpdateProxyRequest = {
       name: editForm.name.trim(),
       protocol: editForm.protocol,
       host: editForm.host.trim(),
       port: editForm.port,
-      username: editForm.username.trim() || null,
-      status: editForm.status
+      fallback_mode: editForm.fallbackMode,
+      backup_proxy_id: editForm.fallbackMode === 'proxy' ? editForm.backupProxyId : null,
+      expiry_warn_days: editForm.expiryWarnDays
     }
 
-    // Only include password if user actually modified the field
-    if (editPasswordDirty.value) {
-      updateData.password = editForm.password.trim() || null
+    if (editForm.status !== 'expired') {
+      updateData.status = editForm.status
+    }
+
+    // Send expires_at only when the user changed it. Untouched minute-precision input
+    // must not rewrite the stored timestamp. An explicit null clears the expiry.
+    if (editForm.expiresAt !== editExpiresAtOriginal.value) {
+      updateData.expires_at = localDateTimeToRFC3339(editForm.expiresAt)
+    }
+
+    if (usernameCleared && passwordCleared) {
+      updateData.username = ''
+      updateData.password = ''
+    } else {
+      if (editUsernameDirty.value) {
+        updateData.username = usernameNormalized
+      }
+      if (editPasswordDirty.value) {
+        updateData.password = passwordNormalized
+      }
     }
 
     await adminAPI.proxies.update(editingProxy.value.id, updateData)
     appStore.showSuccess(t('admin.proxies.proxyUpdated'))
     closeEditModal()
     loadProxies()
+    void loadBackupCandidates()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToUpdate'))
     console.error('Error updating proxy:', error)
@@ -1776,6 +2055,7 @@ const confirmDelete = async () => {
     removeSelectedProxies([deletingProxy.value.id])
     deletingProxy.value = null
     loadProxies()
+    void loadBackupCandidates()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.proxies.failedToDelete'))
     console.error('Error deleting proxy:', error)
@@ -1803,32 +2083,114 @@ const confirmBatchDelete = async () => {
     clearSelectedProxies()
     showBatchDeleteDialog.value = false
     loadProxies()
+    void loadBackupCandidates()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.proxies.batchDeleteFailed'))
     console.error('Error batch deleting proxies:', error)
   }
 }
 
+let accountsRequest = 0
 const openAccountsModal = async (proxy: Proxy) => {
+  const request = ++accountsRequest
   accountsProxy.value = proxy
   proxyAccounts.value = []
+  selectedRestoreAccountIds.value = []
   accountsLoading.value = true
   showAccountsModal.value = true
 
   try {
-    proxyAccounts.value = await adminAPI.proxies.getProxyAccounts(proxy.id)
+    const accounts = await adminAPI.proxies.getProxyAccounts(proxy.id)
+    if (request !== accountsRequest) return
+    proxyAccounts.value = accounts
+    selectedRestoreAccountIds.value = [...selectableRestoreAccountIds.value]
   } catch (error: any) {
+    if (request !== accountsRequest) return
     appStore.showError(error.response?.data?.detail || t('admin.proxies.accountsFailed'))
     console.error('Error loading proxy accounts:', error)
   } finally {
-    accountsLoading.value = false
+    if (request === accountsRequest) accountsLoading.value = false
   }
 }
 
 const closeAccountsModal = () => {
+  if (restoringAccounts.value) return
+  accountsRequest++
   showAccountsModal.value = false
   accountsProxy.value = null
   proxyAccounts.value = []
+  selectedRestoreAccountIds.value = []
+}
+
+const restoringAccounts = ref(false)
+
+const isRestoreAccountId = (id: number) => Number.isSafeInteger(id) && id > 0
+const selectableRestoreAccountIds = computed(() =>
+  [...new Set(proxyAccounts.value.map((account) => account.id).filter(isRestoreAccountId))]
+)
+const selectedRestoreSet = computed(() => new Set(selectedRestoreAccountIds.value))
+
+const allRestoreAccountsSelected = computed(
+  () =>
+    selectableRestoreAccountIds.value.length > 0 &&
+    selectableRestoreAccountIds.value.every((id) => selectedRestoreSet.value.has(id))
+)
+
+const toggleSelectAllRestoreAccounts = () => {
+  selectedRestoreAccountIds.value = allRestoreAccountsSelected.value
+    ? []
+    : [...selectableRestoreAccountIds.value]
+}
+
+const toggleRestoreAccount = (id: number) => {
+  if (!isRestoreAccountId(id)) return
+  if (selectedRestoreSet.value.has(id)) {
+    selectedRestoreAccountIds.value = selectedRestoreAccountIds.value.filter((value) => value !== id)
+  } else {
+    selectedRestoreAccountIds.value.push(id)
+  }
+}
+
+// 批量恢复：后端只把仍以本代理为 origin 的账号改回，其余作为 skipped 返回。
+const handleRestoreAccounts = async () => {
+  if (!accountsProxy.value || restoringAccounts.value) return
+  const proxyId = accountsProxy.value.id
+  const accountIds = selectableRestoreAccountIds.value.filter((id) => selectedRestoreSet.value.has(id))
+  if (accountIds.length === 0) return
+
+  restoringAccounts.value = true
+  let totalRestored = 0
+  let offset = 0
+  try {
+    while (offset < accountIds.length) {
+      const batch = accountIds.slice(offset, offset + MAX_RESTORE_ACCOUNT_IDS_PER_BATCH)
+      const result = await adminAPI.proxies.restoreAccounts(proxyId, batch)
+      totalRestored += result.restored_ids.length
+      offset += batch.length
+    }
+
+    if (totalRestored > 0) {
+      appStore.showSuccess(
+        t('admin.proxies.restoreAccountsSuccess', { restored: totalRestored })
+      )
+    } else {
+      appStore.showInfo(t('admin.proxies.restoreAccountsEmpty'))
+    }
+  } catch (error: any) {
+    if (offset > 0) {
+      selectedRestoreAccountIds.value = accountIds.slice(offset)
+      loadProxies()
+    }
+    appStore.showError(
+      error.response?.data?.detail || t('admin.proxies.restoreAccountsFailed')
+    )
+    console.error('Error restoring accounts:', error)
+    return
+  } finally {
+    restoringAccounts.value = false
+  }
+  closeAccountsModal()
+  loadProxies()
 }
 
 // ── Proxy URL copy ──

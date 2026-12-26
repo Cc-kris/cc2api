@@ -267,6 +267,33 @@ func (s *stubAdminService) ListGroups(ctx context.Context, page, pageSize int, p
 	return s.groups, int64(len(s.groups)), nil
 }
 
+func (s *stubAdminService) ListBasicGroups(_ context.Context, _, _ int, _, _, _ string) ([]service.Group, int64, error) {
+	groups := make([]service.Group, 0, len(s.groups))
+	for _, g := range s.groups {
+		if g.Platform != service.PlatformComposite {
+			groups = append(groups, g)
+		}
+	}
+	return groups, int64(len(groups)), nil
+}
+
+func (s *stubAdminService) ListGroupCandidates(_ context.Context, platform string, subscriptionOnly bool) ([]service.Group, error) {
+	groups := make([]service.Group, 0, len(s.groups))
+	for _, g := range s.groups {
+		if platform != "" && g.Platform != platform {
+			continue
+		}
+		if g.Platform == service.PlatformComposite || g.Status != service.StatusActive {
+			continue
+		}
+		if subscriptionOnly && !g.IsSubscriptionType() {
+			continue
+		}
+		groups = append(groups, g)
+	}
+	return groups, nil
+}
+
 func (s *stubAdminService) GetAllGroups(ctx context.Context) ([]service.Group, error) {
 	return s.groups, nil
 }
@@ -298,12 +325,24 @@ func (s *stubAdminService) DeleteGroup(ctx context.Context, id int64) error {
 	return nil
 }
 
+func (s *stubAdminService) DeleteGroupIfEmpty(ctx context.Context, id int64) error {
+	return s.DeleteGroup(ctx, id)
+}
+
 func (s *stubAdminService) DuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*service.Group, error) {
 	return nil, service.ErrGroupDuplicateUnsupported
 }
 
 func (s *stubAdminService) RecoverDuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*service.Group, error) {
 	return nil, service.ErrGroupDuplicateUnsupported
+}
+
+func (s *stubAdminService) DuplicateAccount(ctx context.Context, sourceID int64, actorScope, operationKey string, operatorID *int64) (*service.Account, error) {
+	return nil, service.ErrAccountDuplicateUnsupported
+}
+
+func (s *stubAdminService) RecoverDuplicateAccount(ctx context.Context, sourceID int64, actorScope, operationKey string) (*service.Account, error) {
+	return nil, service.ErrAccountDuplicateUnsupported
 }
 
 func (s *stubAdminService) GetGroupAPIKeys(ctx context.Context, groupID int64, page, pageSize int) ([]service.APIKey, int64, error) {
@@ -330,7 +369,7 @@ func (s *stubAdminService) BatchSetGroupRPMOverrides(_ context.Context, _ int64,
 	return nil
 }
 
-func (s *stubAdminService) ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]service.Account, int64, error) {
+func (s *stubAdminService) ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string, lite bool) ([]service.Account, int64, error) {
 	s.lastListAccounts.platform = platform
 	s.lastListAccounts.accountType = accountType
 	s.lastListAccounts.status = status
@@ -346,6 +385,10 @@ func (s *stubAdminService) ListAccounts(ctx context.Context, page, pageSize int,
 func (s *stubAdminService) GetAccount(ctx context.Context, id int64) (*service.Account, error) {
 	account := service.Account{ID: id, Name: "account", Status: service.StatusActive}
 	return &account, nil
+}
+
+func (s *stubAdminService) ApplyOAuthCredentials(context.Context, *service.Account, map[string]any, map[string]any, service.TokenCacheInvalidator) error {
+	return nil
 }
 
 func (s *stubAdminService) UpdateGrokMediaEligibility(ctx context.Context, id int64, override *bool) (*service.Account, error) {
@@ -382,6 +425,10 @@ func (s *stubAdminService) UpdateAccount(ctx context.Context, id int64, input *s
 
 func (s *stubAdminService) DeleteAccount(ctx context.Context, id int64) error {
 	return nil
+}
+
+func (s *stubAdminService) BatchDeleteAccounts(ctx context.Context, ids []int64) (*service.AccountBatchDeleteResult, error) {
+	return &service.AccountBatchDeleteResult{SucceededIDs: ids, FailedIDs: []int64{}, FailedReasons: map[int64]string{}}, nil
 }
 
 func (s *stubAdminService) RefreshAccountCredentials(ctx context.Context, id int64) (*service.Account, error) {
@@ -513,6 +560,17 @@ func (s *stubAdminService) BatchDeleteProxies(ctx context.Context, ids []int64) 
 
 func (s *stubAdminService) GetProxyAccounts(ctx context.Context, proxyID int64) ([]service.ProxyAccountSummary, error) {
 	return []service.ProxyAccountSummary{{ID: 1, Name: "account"}}, nil
+}
+
+// RestoreAccountProxy and RestoreAccountsByOriginProxy are unused by the existing
+// stub tests; the zero results keep the interface satisfied under every tag set
+// (this file carries no build tag, so both unit and integration vet compile it).
+func (s *stubAdminService) RestoreAccountProxy(_ context.Context, _ int64) (*service.Account, error) {
+	return nil, nil
+}
+
+func (s *stubAdminService) RestoreAccountsByOriginProxy(_ context.Context, _ int64, _ []int64) ([]int64, []int64, error) {
+	return []int64{}, []int64{}, nil
 }
 
 func (s *stubAdminService) CheckProxyExists(ctx context.Context, host string, port int, username, password string) (bool, error) {

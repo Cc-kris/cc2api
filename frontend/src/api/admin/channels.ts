@@ -13,6 +13,10 @@ export interface PricingInterval {
   min_tokens: number
   max_tokens: number | null
   tier_label: string
+  input_multiplier?: number | null
+  output_multiplier?: number | null
+  cache_write_multiplier?: number | null
+  cache_read_multiplier?: number | null
   input_price: number | null
   output_price: number | null
   cache_write_price: number | null
@@ -29,6 +33,7 @@ export interface TimePricingPeriod {
 }
 
 export interface TimePricingConfig {
+  weekdays_only?: boolean
   timezone: string
   periods: TimePricingPeriod[]
 }
@@ -50,6 +55,7 @@ export interface ChannelModelPricing {
 	time_pricing?: TimePricingConfig | null
 	fast_multiplier?: number | null
 	flex_multiplier?: number | null
+	reasoning_effort_multipliers?: Partial<Record<'low' | 'medium' | 'high' | 'xhigh' | 'max', number>> | null
 }
 
 export interface AccountStatsPricingRule {

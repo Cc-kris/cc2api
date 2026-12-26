@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/textproto"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -821,8 +823,52 @@ type ProxyFallbackConfig struct {
 	AllowDirectOnError bool `mapstructure:"allow_direct_on_error"`
 }
 
+type ProxyProbeURL struct {
+	URL    string `mapstructure:"url"`
+	Parser string `mapstructure:"parser"`
+}
+
 type ProxyProbeConfig struct {
-	InsecureSkipVerify bool `mapstructure:"insecure_skip_verify"` // 已禁用：禁止跳过 TLS 证书验证
+	InsecureSkipVerify bool            `mapstructure:"insecure_skip_verify"` // 已禁用：禁止跳过 TLS 证书验证
+	URLs               []ProxyProbeURL `mapstructure:"urls"`
+}
+
+// DefaultProxyProbeURLs returns a fresh list in fallback order.
+func DefaultProxyProbeURLs() []ProxyProbeURL {
+	return []ProxyProbeURL{
+		{URL: "http://ip-api.com/json/?lang=zh-CN", Parser: "ip-api"},
+		{URL: "http://api64.ipify.org?format=json", Parser: "ipify"},
+	}
+}
+
+func (c ProxyProbeConfig) Validate() error {
+	for i, probe := range c.URLs {
+		field := fmt.Sprintf("security.proxy_probe.urls[%d]", i)
+		switch probe.Parser {
+		case "ip-api", "ipify", "chatgpt-trace":
+		default:
+			return fmt.Errorf("%s.parser: unknown parser %q", field, probe.Parser)
+		}
+		u, err := url.Parse(probe.URL)
+		if err != nil {
+			return fmt.Errorf("%s.url: invalid URL: %w", field, err)
+		}
+		if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Opaque != "" {
+			return fmt.Errorf("%s.url must be an absolute http or https URL with a host", field)
+		}
+		if u.User != nil || strings.Contains(probe.URL, "#") {
+			return fmt.Errorf("%s.url must not contain userinfo or a fragment", field)
+		}
+		if port := u.Port(); port != "" {
+			n, err := strconv.Atoi(port)
+			if err != nil || n < 1 || n > 65535 {
+				return fmt.Errorf("%s.url port must be between 1 and 65535", field)
+			}
+		} else if strings.HasSuffix(u.Host, ":") {
+			return fmt.Errorf("%s.url port must be between 1 and 65535", field)
+		}
+	}
+	return nil
 }
 
 type BillingConfig struct {
@@ -1052,6 +1098,9 @@ type GatewayConfig struct {
 	// UserMessageQueue: 用户消息串行队列配置
 	// 对 role:"user" 的真实用户消息实施账号级串行化 + RPM 自适应延迟
 	UserMessageQueue UserMessageQueueConfig `mapstructure:"user_message_queue"`
+
+	// ChannelMonitorShowQuota: 是否在渠道监控页面展示配额信息（国产余额主动查询）
+	ChannelMonitorShowQuota bool `mapstructure:"channel_monitor_show_quota"`
 }
 
 // GatewayGrokConfig configures the rolling scheduling guard for explicit Free OAuth accounts.
@@ -1239,6 +1288,8 @@ type GatewayOpenAIWSSchedulerScoreWeights struct {
 	TTFT          float64 `mapstructure:"ttft"`
 	Reset         float64 `mapstructure:"reset"`
 	QuotaHeadroom float64 `mapstructure:"quota_headroom"`
+	// UpstreamCost 倾向上游声明倍率更低的账号；默认 0（关闭，不改变原有行为）。
+	UpstreamCost float64 `mapstructure:"upstream_cost"`
 }
 
 // GatewayOpenAISchedulerConfig OpenAI 高级调度器配置。
@@ -1916,8 +1967,11 @@ func setDefaults() {
 		"api.openai.com",
 		"api.anthropic.com",
 		"api.kimi.com",
+		"api.kimi.ai",
 		"api.moonshot.cn",
+		"api.moonshot.ai",
 		"open.bigmodel.cn",
+		"api.z.ai",
 		"api.deepseek.com",
 		"api.minimaxi.com",
 		"generativelanguage.googleapis.com",
@@ -1936,6 +1990,7 @@ func setDefaults() {
 	viper.SetDefault("security.csp.enabled", true)
 	viper.SetDefault("security.csp.policy", DefaultCSPPolicy)
 	viper.SetDefault("security.proxy_probe.insecure_skip_verify", false)
+	viper.SetDefault("security.proxy_probe.urls", DefaultProxyProbeURLs())
 	viper.SetDefault("security.trust_forwarded_ip_for_api_key_acl", false)
 
 	// Security - disable direct fallback on proxy error
@@ -2242,6 +2297,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.scheduler_score_weights.ttft", 0.5)
 	viper.SetDefault("gateway.openai_ws.scheduler_score_weights.reset", 0.0)
 	viper.SetDefault("gateway.openai_ws.scheduler_score_weights.quota_headroom", 0.0)
+	viper.SetDefault("gateway.openai_ws.scheduler_score_weights.upstream_cost", 0.0)
 	// OpenAI 高级调度器粘性逃逸（默认开启；显式 false 可一键回退旧行为）
 	viper.SetDefault("gateway.openai_scheduler.sticky_escape_enabled", true)
 	viper.SetDefault("gateway.openai_scheduler.sticky_escape_ttft_ms", 15000)
@@ -2389,6 +2445,9 @@ func setDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if err := c.Security.ProxyProbe.Validate(); err != nil {
+		return err
+	}
 	if c.Server.ReadHeaderTimeout < 1 || c.Server.ReadHeaderTimeout > 60 {
 		return fmt.Errorf("server.read_header_timeout must be between 1 and 60 seconds")
 	}
@@ -3219,24 +3278,8 @@ func (c *Config) Validate() error {
 	if c.Gateway.OpenAIProxyStreamCircuit.TTLSeconds < 0 {
 		return fmt.Errorf("gateway.openai_proxy_stream_circuit.ttl_seconds must be non-negative")
 	}
-	if c.Gateway.OpenAIWS.SchedulerScoreWeights.Priority < 0 ||
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.Load < 0 ||
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.Queue < 0 ||
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.ErrorRate < 0 ||
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.TTFT < 0 ||
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.Reset < 0 ||
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.QuotaHeadroom < 0 {
-		return fmt.Errorf("gateway.openai_ws.scheduler_score_weights.* must be non-negative")
-	}
-	weightSum := c.Gateway.OpenAIWS.SchedulerScoreWeights.Priority +
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.Load +
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.Queue +
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.ErrorRate +
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.TTFT +
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.Reset +
-		c.Gateway.OpenAIWS.SchedulerScoreWeights.QuotaHeadroom
-	if weightSum <= 0 {
-		return fmt.Errorf("gateway.openai_ws.scheduler_score_weights must not all be zero")
+	if err := validateOpenAIWSSchedulerScoreWeights(c.Gateway.OpenAIWS.SchedulerScoreWeights); err != nil {
+		return err
 	}
 	if c.Gateway.OpenAIScheduler.StickyEscapeTTFTMs <= 0 {
 		return fmt.Errorf("gateway.openai_scheduler.sticky_escape_ttft_ms must be positive")
@@ -3558,4 +3601,25 @@ func warnIfInsecureURL(field, raw string) {
 	if strings.EqualFold(u.Scheme, "http") {
 		slog.Warn("url uses http scheme; use https in production to avoid token leakage", "field", field)
 	}
+}
+
+// validateOpenAIWSSchedulerScoreWeights 校验 OpenAI WS 调度打分权重：值必须有限且非负，基础权重之和不能为零。
+func validateOpenAIWSSchedulerScoreWeights(w GatewayOpenAIWSSchedulerScoreWeights) error {
+	values := []float64{w.Priority, w.Load, w.Queue, w.ErrorRate, w.TTFT, w.Reset, w.QuotaHeadroom, w.UpstreamCost}
+	base := w.Priority + w.Load + w.Queue + w.ErrorRate + w.TTFT + w.Reset + w.QuotaHeadroom
+	for _, v := range values {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("gateway.openai_ws.scheduler_score_weights.* must be finite")
+		}
+		if v < 0 {
+			return fmt.Errorf("gateway.openai_ws.scheduler_score_weights.* must be non-negative")
+		}
+	}
+	if math.IsInf(base+w.UpstreamCost, 0) {
+		return fmt.Errorf("gateway.openai_ws.scheduler_score_weights sum must be finite")
+	}
+	if base <= 0 {
+		return fmt.Errorf("gateway.openai_ws.scheduler_score_weights must not all be zero")
+	}
+	return nil
 }

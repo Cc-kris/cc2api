@@ -164,8 +164,9 @@
               <td class="px-3 py-2">
                 <button
                   @click="toggleEnabled(rule)"
+                  :disabled="pendingRuleIds.has(rule.id)"
                   :class="[
-                    'relative inline-flex h-4 w-7 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+                    'relative inline-flex h-4 w-7 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60',
                     rule.enabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
                   ]"
                 >
@@ -457,6 +458,7 @@ const { t } = useI18n()
 const appStore = useAppStore()
 
 const rules = ref<ErrorPassthroughRule[]>([])
+const pendingRuleIds = reactive(new Set<number>())
 const loading = ref(false)
 const submitting = ref(false)
 const showCreateModal = ref(false)
@@ -627,12 +629,17 @@ const handleSubmit = async () => {
 }
 
 const toggleEnabled = async (rule: ErrorPassthroughRule) => {
+  if (pendingRuleIds.has(rule.id)) return
+  pendingRuleIds.add(rule.id)
   try {
-    await adminAPI.errorPassthrough.toggleEnabled(rule.id, !rule.enabled)
-    rule.enabled = !rule.enabled
+    const updated = await adminAPI.errorPassthrough.toggleEnabled(rule.id, !rule.enabled)
+    const currentRule = rules.value.find((item) => item.id === rule.id)
+    if (currentRule) currentRule.enabled = updated.enabled
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.errorPassthrough.failedToToggle'))
     console.error('Error toggling rule:', error)
+  } finally {
+    pendingRuleIds.delete(rule.id)
   }
 }
 

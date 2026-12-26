@@ -1,5 +1,5 @@
 <template>
-  <div class="h-full min-h-[360px]">
+  <div class="min-h-0 flex-1">
     <div
       ref="desktopScrollRef"
       data-testid="model-square-desktop-list"
@@ -47,6 +47,14 @@
               <div v-else-if="column.key === 'billing_mode'" role="cell" class="px-4 py-4">
                 <div>{{ t(`modelSquare.billingModes.${items[virtualRow.index].billing_mode}`) }}</div>
                 <div class="mt-1 text-xs text-gray-500">{{ t(`modelSquare.pricingSources.${pricingSource(items[virtualRow.index])}`) }}</div>
+                <div
+                  v-if="videoRowMultiplierLabel(items[virtualRow.index])"
+                  data-testid="model-square-row-video-multiplier"
+                  class="mt-1 text-xs font-medium text-primary-700 dark:text-primary-300"
+                >
+                  {{ videoRowMultiplierLabel(items[virtualRow.index]) }}
+                </div>
+                <TimePricingDetails :schedule="items[virtualRow.index].time_pricing" />
                 <div v-for="group in billingPriceGroups(items[virtualRow.index])" :key="group.key" class="mt-3">
                   <div class="mb-1 text-xs font-medium text-gray-500">{{ group.label }}</div>
                   <div class="space-y-3">
@@ -135,6 +143,14 @@
         </summary>
 
         <div class="space-y-5 pb-5">
+          <div
+            v-if="videoRowMultiplierLabel(item)"
+            data-testid="model-square-mobile-row-video-multiplier"
+            class="text-xs font-medium text-primary-700 dark:text-primary-300"
+          >
+            {{ videoRowMultiplierLabel(item) }}
+          </div>
+          <TimePricingDetails :schedule="item.time_pricing" />
           <div v-if="billingPriceGroups(item).length" class="min-w-0">
             <div class="mb-2 text-xs font-semibold text-gray-700 dark:text-gray-200">{{ t('modelSquare.columns.billingMode') }}</div>
             <div class="grid min-w-0 gap-4">
@@ -186,6 +202,19 @@
             </div>
           </div>
 
+          <div v-if="reasoningEffortEntries(item).length" class="min-w-0 border-t border-gray-100 pt-4 dark:border-dark-700">
+            <div class="mb-3 text-xs font-semibold text-gray-700 dark:text-gray-200">{{ t('modelSquare.reasoningEffortMultipliers') }}</div>
+            <div class="grid min-w-0 gap-2">
+              <div v-for="entry in reasoningEffortEntries(item)" :key="entry.key" class="flex items-center justify-between gap-2 text-xs" :title="entry.source">
+                <span class="text-gray-500">{{ entry.label }}</span>
+                <span class="font-medium text-gray-900 dark:text-white">
+                  ×{{ entry.value }}
+                  <span v-if="entry.source" class="ml-1 font-normal text-gray-500 dark:text-dark-300">{{ entry.source }}</span>
+                </span>
+              </div>
+            </div>
+          </div>
+
           <button type="button" class="btn btn-ghost px-0 text-xs" @click="copyModel(item.name)">
             <Icon name="copy" size="xs" />
             <span>{{ t('modelSquare.copyModel') }}</span>
@@ -208,19 +237,29 @@ import { useI18n } from 'vue-i18n'
 import type { ModelSquareModel, ModelSquareTierPrice, ModelSquareUnitPrice } from '@/api/modelSquare'
 import Icon from '@/components/icons/Icon.vue'
 import ModelSquarePriceCell from './ModelSquarePriceCell.vue'
+import TimePricingDetails from '@/components/channels/TimePricingDetails.vue'
+import { formatFixedMultiplier } from '@/utils/formatters'
+import { isVideoBillingMode, resolveIndependentVideoMultiplier } from '@/utils/modelSquare'
 
 const props = defineProps<{
   items: ModelSquareModel[]
   loading: boolean
   loadingMore: boolean
   hasMore: boolean
+  platform?: string
+  videoRateIndependent?: boolean
+  videoRateMultiplier?: number
 }>()
-const emit = defineEmits<{ loadMore: []; copied: [name: string] }>()
+const emit = defineEmits<{
+  loadMore: []
+  copied: [name: string]
+  'copy-failed': [name: string]
+}>()
 const { t } = useI18n()
 const desktopScrollRef = ref<HTMLElement | null>(null)
 const mobileScrollRef = ref<HTMLElement | null>(null)
 type PriceColumnKey = 'input' | 'output' | 'cache_read' | 'cache_write'
-type TierPriceKey = PriceColumnKey | 'per_request'
+type TierPriceKey = PriceColumnKey | 'cache_write_1h' | 'per_request'
 type PriceDisplayEntry = {
   key: string
   label: string | null
@@ -241,6 +280,14 @@ const columns = computed(() => [
 
 const gridStyle = computed(() => ({ gridTemplateColumns: columns.value.map(column => `${column.width}px`).join(' ') }))
 const pricingSource = (item: ModelSquareModel) => item.pricing_source || 'system'
+const activeVideoMultiplier = computed(() =>
+  resolveIndependentVideoMultiplier(props.platform, props.videoRateIndependent, props.videoRateMultiplier),
+)
+
+function videoRowMultiplierLabel(item: ModelSquareModel): string | null {
+  if (!isVideoBillingMode(item.billing_mode) || activeVideoMultiplier.value === null) return null
+  return t('modelSquare.videoIndependentMultiplier', { value: formatFixedMultiplier(activeVideoMultiplier.value) })
+}
 const virtualizer = useVirtualizer(computed(() => ({
   count: props.items.length,
   getScrollElement: () => desktopScrollRef.value,
@@ -283,26 +330,53 @@ function tierPriceEntriesFor(item: ModelSquareModel, key: TierPriceKey): PriceDi
     const price = tier[key]
     if (!price) return []
     return [{
-      key: `${key}-${tier.min_tokens}-${tier.max_tokens ?? 'open'}-${tier.sort_order}`,
-      label: tierTitle(tier),
+      key: `${key}-${tier.min_tokens}-${tier.max_tokens ?? 'open'}-${tier.sort_order}-${tier.tier_label ?? ''}`,
+      label: tierTitle(tier, item),
       price,
       isTier: true,
     }]
   })
 }
 
+function tierCacheWriteEntriesFor(item: ModelSquareModel): PriceDisplayEntry[] {
+  const has1h = item.tiers.some(tier => tier.cache_write_1h != null)
+  const entries: PriceDisplayEntry[] = []
+  for (const tier of item.tiers) {
+    const baseKey = `${tier.min_tokens}-${tier.max_tokens ?? 'open'}-${tier.sort_order}`
+    const title = tierTitle(tier, item)
+    if (tier.cache_write) {
+      entries.push({
+        key: `cache_write-${baseKey}`,
+        label: has1h ? `${title} · ${t('modelSquare.columns.cacheWrite5m')}` : title,
+        price: tier.cache_write,
+        isTier: true,
+      })
+    }
+    if (tier.cache_write_1h) {
+      entries.push({
+        key: `cache_write_1h-${baseKey}`,
+        label: `${title} · ${t('modelSquare.columns.cacheWrite1h')}`,
+        price: tier.cache_write_1h,
+        isTier: true,
+      })
+    }
+  }
+  return entries
+}
+
 function priceEntriesFor(item: ModelSquareModel, key: string): PriceDisplayEntry[] {
   if (!isPriceColumn(key)) return []
-  const tierEntries = tierPriceEntriesFor(item, key)
-  if (tierEntries.length) return tierEntries
-
   if (key === 'cache_write') {
+    const tierEntries = tierCacheWriteEntriesFor(item)
+    if (tierEntries.length) return tierEntries
     return [
       ...singlePriceEntry('cache_write_5m', item.prices.cache_write_5m, t('modelSquare.columns.cacheWrite5m')),
       ...singlePriceEntry('cache_write_1h', item.prices.cache_write_1h, t('modelSquare.columns.cacheWrite1h')),
     ]
   }
 
+  const tierEntries = tierPriceEntriesFor(item, key)
+  if (tierEntries.length) return tierEntries
   return singlePriceEntry(key, item.prices[key])
 }
 
@@ -328,6 +402,7 @@ function billingEntries(item: ModelSquareModel) {
 
 function billingPriceGroups(item: ModelSquareModel) {
   const tierPerRequest = tierPriceEntriesFor(item, 'per_request')
+  const isVideo = isVideoBillingMode(item.billing_mode)
   return [
     {
       key: 'image_output',
@@ -337,14 +412,16 @@ function billingPriceGroups(item: ModelSquareModel) {
     {
       key: 'per_request',
       label: t('modelSquare.columns.perRequest'),
-      entries: tierPerRequest.length
+      entries: !isVideo && tierPerRequest.length
         ? tierPerRequest
         : singlePriceEntry('per_request', item.prices.per_request),
     },
     {
       key: 'per_second',
       label: t('modelSquare.columns.perSecond'),
-      entries: singlePriceEntry('per_second', item.prices.per_second),
+      entries: isVideo
+        ? [...singlePriceEntry('per_second', item.prices.per_second), ...tierPerRequest]
+        : singlePriceEntry('per_second', item.prices.per_second),
     },
   ].filter(group => group.entries.length > 0)
 }
@@ -364,7 +441,28 @@ function formatTokenCount(value: number) {
   return new Intl.NumberFormat().format(value)
 }
 
-function tierTitle(tier: ModelSquareTierPrice) {
+const reasoningEffortKeys = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+
+function reasoningEffortEntries(item: ModelSquareModel) {
+  const multipliers = item.reasoning_effort_multipliers
+  if (!multipliers) return []
+  return reasoningEffortKeys.flatMap((key) => {
+    const value = multipliers[key]
+    if (value === undefined || value === null) return []
+    const source = item.reasoning_effort_multiplier_sources?.[key]
+    const sourceLabel = source === 'channel'
+      ? t('modelSquare.reasoningEffortSourceChannel')
+      : source === 'group'
+        ? t('modelSquare.reasoningEffortSourceGroup')
+        : ''
+    return [{ key, label: key, value: String(value), source: sourceLabel }]
+  })
+}
+
+function tierTitle(tier: ModelSquareTierPrice, item: ModelSquareModel) {
+  if (item.billing_mode !== 'token' && tier.tier_label && tier.min_tokens === 0 && tier.max_tokens == null) {
+    return tier.tier_label
+  }
   const min = formatTokenCount(tier.min_tokens)
   const range = tier.max_tokens == null
     ? `${t('modelSquare.tokens')} ≥ ${min}`
@@ -378,6 +476,7 @@ function primaryPrice(item: ModelSquareModel): ModelSquareUnitPrice | null {
     ?? item.prices.image_output
     ?? item.prices.input
     ?? item.prices.output
+    ?? item.tiers.find(tier => tier.per_request != null)?.per_request
     ?? null
 }
 
@@ -388,8 +487,12 @@ function compactPrice(price: ModelSquareUnitPrice | null) {
 }
 
 async function copyModel(name: string) {
-  await navigator.clipboard.writeText(name)
-  emit('copied', name)
+  try {
+    await navigator.clipboard.writeText(name)
+    emit('copied', name)
+  } catch {
+    emit('copy-failed', name)
+  }
 }
 
 function handleScroll(event: Event) {

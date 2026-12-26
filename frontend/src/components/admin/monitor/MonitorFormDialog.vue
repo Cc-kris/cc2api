@@ -3,7 +3,7 @@
     :show="show"
     :title="editing ? t('admin.channelMonitor.editTitle') : t('admin.channelMonitor.createTitle')"
     width="wide"
-    @close="$emit('close')"
+    @close="closeDialog"
   >
     <form id="channel-monitor-form" @submit.prevent="handleSubmit" class="space-y-5">
       <div>
@@ -58,24 +58,51 @@
             :aria-pressed="form.mode === opt.value"
             class="rounded-lg border-2 px-3 py-2 text-left transition-colors"
             :class="monitorModeButtonClass(opt.value)"
-            @click="form.mode = opt.value"
+            @click="selectMode(opt.value)"
           >
-            <span class="block text-sm font-semibold">{{ opt.label }}</span>
+            <span class="inline-flex rounded-md px-1.5 py-0.5 text-sm font-semibold" :class="modeBadgeClass(opt.value)">{{ opt.label }}</span>
             <span class="mt-0.5 block text-xs opacity-80">{{ opt.hint }}</span>
           </button>
         </div>
       </div>
 
-      <div>
-        <label class="input-label">{{ t('admin.channelMonitor.form.accountId') }}</label>
-        <input v-model.number="form.account_id" type="number" min="1" class="input" :placeholder="t('admin.channelMonitor.form.accountIdPlaceholder')" />
-        <input v-model="accountSearch" type="search" class="input mt-2" :placeholder="t('admin.channelMonitor.form.accountSearchPlaceholder')" />
+      <div v-if="form.mode === 'quota' || form.account_id != null">
+        <label class="input-label" for="monitor-account-id">{{ t('monitorCommon.account.id') }}</label>
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            id="monitor-account-id"
+            :value="form.account_id"
+            type="number"
+            class="input min-w-0 flex-1"
+            :readonly="form.mode !== 'quota'"
+            @input="setAccountId"
+          />
+          <button v-if="form.account_id != null" type="button" class="btn btn-secondary" @click="clearAccount">
+            {{ t('monitorCommon.account.clear') }}
+          </button>
+        </div>
+        <input
+          v-if="form.mode === 'quota'"
+          v-model="accountSearch"
+          type="search"
+          class="input mt-2"
+          :aria-label="t('monitorCommon.account.search')"
+          :placeholder="t('monitorCommon.account.search')"
+        />
         <div v-if="accountOptions.length" class="mt-1 max-h-32 overflow-auto rounded border border-gray-200 dark:border-dark-700">
-          <button v-for="account in accountOptions" :key="account.id" type="button" class="block w-full px-2 py-1 text-left text-xs hover:bg-gray-100 dark:hover:bg-dark-700" @click="form.account_id = account.id">
+          <button
+            v-for="account in accountOptions"
+            :key="account.id"
+            type="button"
+            class="block w-full px-2 py-1 text-left text-xs hover:bg-gray-100 dark:hover:bg-dark-700"
+            :aria-pressed="form.account_id === account.id"
+            :disabled="form.mode !== 'quota'"
+            @click="selectAccount(account)"
+          >
             {{ account.name }} · {{ account.platform }} · #{{ account.id }}
           </button>
         </div>
-        <p class="mt-1 text-xs text-gray-400">{{ t('admin.channelMonitor.form.accountIdHint') }}</p>
+        <p v-if="form.mode === 'quota'" class="mt-1 text-xs text-gray-400">{{ t('monitorCommon.account.required') }}</p>
       </div>
 
       <div>
@@ -141,6 +168,18 @@
         <p class="mt-1 text-xs text-gray-400">{{ t('admin.channelMonitor.form.intervalSecondsHint') }}</p>
       </div>
 
+      <div>
+        <label class="input-label">{{ t('admin.channelMonitor.form.jitterSeconds') }}</label>
+        <input
+          v-model.number="form.jitter_seconds"
+          type="number"
+          min="0"
+          :max="Math.max(0, form.interval_seconds - 15)"
+          class="input"
+        />
+        <p class="mt-1 text-xs text-gray-400">{{ t('admin.channelMonitor.form.jitterSecondsHint') }}</p>
+      </div>
+
       <div class="flex items-center justify-between">
         <label class="input-label mb-0">{{ t('admin.channelMonitor.form.enabled') }}</label>
         <Toggle v-model="form.enabled" />
@@ -180,7 +219,7 @@
 
     <template #footer>
       <div class="flex justify-end gap-3">
-        <button @click="$emit('close')" type="button" class="btn btn-secondary">
+        <button @click="closeDialog" type="button" class="btn btn-secondary">
           {{ t('common.cancel') }}
         </button>
         <button
@@ -209,7 +248,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
@@ -219,6 +258,7 @@ import { userGroupsAPI } from '@/api/groups'
 import type {
   BodyOverrideMode,
   ChannelMonitor,
+  ChannelMonitorAccountOption,
   CreateParams,
   APIMode,
   MonitorMode,
@@ -265,7 +305,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const appStore = useAppStore()
-const { providerPickerClass } = useChannelMonitorFormat()
+const { providerPickerClass, modeLabel, modeBadgeClass } = useChannelMonitorFormat()
 
 // System-configured default interval for new monitors. Falls back to the static
 // constant when public settings haven't loaded yet or store the legacy 0 value.
@@ -279,8 +319,13 @@ const editing = computed<ChannelMonitor | null>(() => props.monitor)
 
 const submitting = ref(false)
 const accountSearch = ref('')
-const accountOptions = ref<Array<{ id: number; name: string; platform: string; status: string }>>([])
+const searchResults = ref<ChannelMonitorAccountOption[]>([])
+const selectedAccount = ref<ChannelMonitorAccountOption | null>(null)
+let accountTouched = false
 let accountSearchTimer: ReturnType<typeof setTimeout> | undefined
+let searchController: AbortController | undefined
+let accountDetailsController: AbortController | undefined
+let requestSeq = 0
 
 // API key picker
 const showKeyPicker = ref(false)
@@ -300,6 +345,7 @@ interface MonitorForm {
   extra_models: string[]
   group_name: string
   interval_seconds: number
+  jitter_seconds: number
   enabled: boolean
   // 高级设置快照
   template_id: number | null
@@ -320,6 +366,7 @@ const form = reactive<MonitorForm>({
   extra_models: [],
   group_name: '',
   interval_seconds: systemDefaultInterval.value,
+  jitter_seconds: 0,
   enabled: true,
   template_id: null,
   extra_headers: {},
@@ -327,15 +374,101 @@ const form = reactive<MonitorForm>({
   body_override: null,
 })
 
-watch([accountSearch, () => form.provider], ([search, provider]) => {
-  if (accountSearchTimer) clearTimeout(accountSearchTimer)
+const accountOptions = computed(() => {
+  const pinned = selectedAccount.value
+  return pinned ? [pinned, ...searchResults.value.filter(({ id }) => id !== pinned.id)] : searchResults.value
+})
+
+function cancelSearch() {
+  ++requestSeq
+  clearTimeout(accountSearchTimer)
+  searchController?.abort()
+  searchController = undefined
+  searchResults.value = []
+}
+
+function cancelAccountDetails() {
+  accountDetailsController?.abort()
+  accountDetailsController = undefined
+}
+
+function closeDialog() {
+  cancelSearch()
+  cancelAccountDetails()
+  emit('close')
+}
+
+function clearAccount() {
+  accountTouched = true
+  cancelAccountDetails()
+  form.account_id = null
+  selectedAccount.value = null
+}
+
+function setAccountId(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.value === '') {
+    clearAccount()
+    return
+  }
+  const id = input.valueAsNumber
+  if (id === form.account_id) return
+  accountTouched = true
+  cancelAccountDetails()
+  form.account_id = id
+  selectedAccount.value = searchResults.value.find((account) => account.id === id) ?? null
+  if (!selectedAccount.value && Number.isSafeInteger(id) && id > 0) void loadAccountDetails(id)
+}
+
+function selectAccount(account: ChannelMonitorAccountOption) {
+  accountTouched = true
+  cancelAccountDetails()
+  form.account_id = account.id
+  selectedAccount.value = account
+}
+
+async function loadAccountDetails(id: number) {
+  const controller = new AbortController()
+  accountDetailsController = controller
+  try {
+    const { name, platform, status } = await adminAPI.accounts.getById(id, controller.signal)
+    if (!controller.signal.aborted && !selectedAccount.value) {
+      selectedAccount.value = { id, name, platform, status }
+    }
+  } catch {
+    // An unavailable historical account must not prevent editing the monitor.
+  } finally {
+    if (accountDetailsController === controller) accountDetailsController = undefined
+  }
+}
+
+watch([accountSearch, () => form.provider, () => form.mode], ([search, provider, mode]) => {
+  cancelSearch()
+  const keyword = search.trim()
+  if (!props.show || mode !== 'quota' || !keyword) return
+  const seq = requestSeq
   accountSearchTimer = setTimeout(async () => {
-    if (!String(search).trim()) { accountOptions.value = []; return }
+    const controller = new AbortController()
+    searchController = controller
     try {
-      const result = await searchChannelMonitorAccounts({ provider, search: String(search).trim(), page: 1, page_size: 20 })
-      accountOptions.value = result.items || []
-    } catch { accountOptions.value = [] }
+      const result = await searchChannelMonitorAccounts({ provider, search: keyword, page: 1, page_size: 20 }, controller.signal)
+      if (seq !== requestSeq) return
+      searchResults.value = result.items ?? []
+      selectedAccount.value = searchResults.value.find(({ id }) => id === form.account_id) ?? selectedAccount.value
+    } catch (err: unknown) {
+      const name = (err as { name?: string } | null)?.name
+      if (seq === requestSeq && name !== 'AbortError' && name !== 'CanceledError') {
+        appStore.showError(extractApiErrorMessage(err, t('monitorCommon.account.searchFailed')))
+      }
+    } finally {
+      if (searchController === controller) searchController = undefined
+    }
   }, 300)
+})
+
+onBeforeUnmount(() => {
+  cancelSearch()
+  cancelAccountDetails()
 })
 
 let suppressFormWatchers = false
@@ -411,17 +544,17 @@ const apiModeOptions = computed<{ value: APIMode; label: string; hint: string }[
 const monitorModeOptions = computed<{ value: MonitorMode; label: string; hint: string }[]>(() => [
   {
     value: 'active',
-    label: t('admin.channelMonitor.form.modeActive'),
+    label: modeLabel('active'),
     hint: t('admin.channelMonitor.form.modeActiveHint'),
   },
   {
     value: 'passive',
-    label: t('admin.channelMonitor.form.modePassive'),
+    label: modeLabel('passive'),
     hint: t('admin.channelMonitor.form.modePassiveHint'),
   },
   {
     value: 'quota',
-    label: t('admin.channelMonitor.form.modeQuota'),
+    label: modeLabel('quota'),
     hint: t('admin.channelMonitor.form.modeQuotaHint'),
   },
 ])
@@ -482,14 +615,32 @@ const providerOptions = computed<ProviderOption[]>(() => [
   { value: PROVIDER_DEEPSEEK, label: t('monitorCommon.providers.deepseek') },
 ])
 
+function clearQuotaPlaceholder() {
+  if (form.primary_model.trim() === 'quota') form.primary_model = ''
+}
+
+function selectMode(mode: MonitorMode) {
+  if (form.mode === 'quota' && mode !== 'quota') {
+    clearAccount()
+    clearQuotaPlaceholder()
+    accountSearch.value = ''
+  }
+  form.mode = mode
+}
+
 function selectProvider(provider: Provider) {
   if (form.provider === provider) return
   const previousProvider = form.provider
   const clearGrokEndpoint = previousProvider === PROVIDER_GROK && form.endpoint === DEFAULT_GROK_ENDPOINT
   const clearGrokModel = previousProvider === PROVIDER_GROK && form.primary_model === DEFAULT_GROK_MODEL
   form.provider = provider
+  clearAccount()
+  accountSearch.value = ''
   if (provider === PROVIDER_ANTIGRAVITY) {
     form.mode = 'quota'
+  } else if (previousProvider === PROVIDER_ANTIGRAVITY) {
+    selectMode('active')
+    clearQuotaPlaceholder()
   }
   if (provider === PROVIDER_GROK) {
     if (!form.endpoint.trim()) form.endpoint = DEFAULT_GROK_ENDPOINT
@@ -534,6 +685,7 @@ function resetForm() {
   form.extra_models = []
   form.group_name = ''
   form.interval_seconds = systemDefaultInterval.value
+  form.jitter_seconds = 0
   form.enabled = true
   form.template_id = null
   form.extra_headers = {}
@@ -555,6 +707,7 @@ function loadFromMonitor(m: ChannelMonitor) {
   form.extra_models = [...(m.extra_models || [])]
   form.group_name = m.group_name || ''
   form.interval_seconds = m.interval_seconds || systemDefaultInterval.value
+  form.jitter_seconds = m.jitter_seconds ?? 0
   form.enabled = m.enabled
   form.template_id = m.template_id ?? null
   form.extra_headers = { ...(m.extra_headers || {}) }
@@ -568,10 +721,17 @@ function loadFromMonitor(m: ChannelMonitor) {
 watch(
   () => [props.show, props.monitor] as const,
   ([show, m]) => {
+    cancelSearch()
+    cancelAccountDetails()
+    accountSearch.value = ''
+    selectedAccount.value = null
+    accountTouched = false
     if (!show) return
     void loadTemplates()
-    if (m) loadFromMonitor(m)
-    else resetForm()
+    if (m) {
+      loadFromMonitor(m)
+      if (m.account_id != null) void loadAccountDetails(m.account_id)
+    } else resetForm()
   },
   { immediate: true },
 )
@@ -614,7 +774,6 @@ function buildPayload(): CreateParams {
     name: form.name.trim(),
     provider: form.provider,
     mode: form.mode,
-    account_id: form.account_id,
     api_mode: form.provider === PROVIDER_OPENAI ? form.api_mode : API_MODE_CHAT_COMPLETIONS,
     endpoint: form.endpoint.trim(),
     api_key: form.api_key.trim(),
@@ -623,11 +782,23 @@ function buildPayload(): CreateParams {
     group_name: form.group_name.trim(),
     enabled: form.enabled,
     interval_seconds: form.interval_seconds,
+    jitter_seconds: form.jitter_seconds,
     template_id: form.template_id,
     extra_headers: form.extra_headers,
     body_override_mode: form.body_override_mode,
     body_override: form.body_override,
   }
+}
+
+function buildAccountPayload(target: ChannelMonitor | null): Pick<UpdateParams, 'account_id'> {
+  if (form.mode === 'quota') {
+    if (target?.mode === 'quota' && !accountTouched) return {}
+    return { account_id: form.account_id }
+  }
+  if (target && (target.mode === 'quota' || (target.account_id != null && accountTouched))) {
+    return { account_id: null }
+  }
+  return {}
 }
 
 async function handleSubmit() {
@@ -640,13 +811,23 @@ async function handleSubmit() {
     appStore.showError(t('admin.channelMonitor.primaryModelRequired'))
     return
   }
+  if (form.mode === 'quota' && (form.account_id == null || !Number.isSafeInteger(form.account_id) || form.account_id <= 0)) {
+    appStore.showError(t('monitorCommon.account.required'))
+    return
+  }
+  // 后端把 jitter > interval 判为 400（CHANNEL_MONITOR_JITTER_EXCEEDS_INTERVAL）；
+  // 前端先拦一道，避免用户看到英文原文并被弹窗留在原地。
+  if (form.jitter_seconds < 0 || form.jitter_seconds > Math.max(0, form.interval_seconds - 15)) {
+    appStore.showError(t('admin.channelMonitor.jitterInvalid'))
+    return
+  }
 
   submitting.value = true
   try {
     const target = editing.value
     if (target) {
       const { api_key, ...rest } = buildPayload()
-      const req: UpdateParams = { ...rest }
+      const req: UpdateParams = { ...rest, ...buildAccountPayload(target) }
       // Only send api_key if user typed a new value
       if (api_key) req.api_key = api_key
       // template_id=null 用 clear_template=true 明确告诉后端清空（pointer 语义）
@@ -657,11 +838,11 @@ async function handleSubmit() {
       await adminAPI.channelMonitor.update(target.id, req)
       appStore.showSuccess(t('admin.channelMonitor.updateSuccess'))
     } else {
-      await adminAPI.channelMonitor.create(buildPayload())
+      await adminAPI.channelMonitor.create({ ...buildPayload(), ...buildAccountPayload(null) })
       appStore.showSuccess(t('admin.channelMonitor.createSuccess'))
     }
     emit('saved')
-    emit('close')
+    closeDialog()
   } catch (err: unknown) {
     appStore.showError(extractApiErrorMessage(err, t('common.error')))
   } finally {

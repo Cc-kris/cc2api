@@ -90,6 +90,8 @@ export interface User {
   rpm_limit?: number // User-level RPM cap (0 = unlimited); effective as fallback when group has no rpm_limit
   status: 'active' | 'disabled' // Account status
   allowed_groups: number[] | null // Allowed group IDs (null = all non-exclusive groups)
+  // 开启后只能使用显式授权的分组（V09-R13）
+  restrict_public_groups?: boolean
   balance_notify_enabled: boolean
   balance_notify_threshold: number | null
   balance_notify_extra_emails: NotifyEmailEntry[]
@@ -267,6 +269,7 @@ export interface PublicSettings {
   balance_low_notify_threshold: number
   channel_monitor_enabled: boolean
   channel_monitor_public_enabled: boolean
+  channel_monitor_show_quota: boolean
   channel_monitor_default_interval_seconds: number
   available_channels_enabled: boolean
   model_square_enabled: boolean
@@ -544,6 +547,28 @@ export interface OpenAIMessagesDispatchModelConfig {
 
 export type VideoModelPrices = Record<string, Partial<Record<'480p' | '720p' | '1080p', number>>>
 
+export interface SimpleModeGroupResponse {
+  id: number
+  name: string
+  description: string | null
+  platform: GroupPlatform
+  status: 'active' | 'inactive'
+  sort_order: number
+  created_at: string
+  updated_at: string
+  account_count?: number
+  active_account_count?: number
+  rate_limited_account_count?: number
+}
+
+export interface SimpleModeGroupReference {
+  id: number
+  name: string
+  platform: GroupPlatform
+  rate_multiplier?: number
+  subscription_type?: SubscriptionType
+}
+
 export interface Group {
   id: number
   name: string
@@ -557,6 +582,11 @@ export interface Group {
   daily_limit_usd: number | null
   weekly_limit_usd: number | null
   monthly_limit_usd: number | null
+  // 分时高峰倍率（V09-R07）：高峰时段内按 peak_rate_multiplier 计费
+  peak_rate_enabled?: boolean
+  peak_start?: string
+  peak_end?: string
+  peak_rate_multiplier?: number
   // 图片生成计费配置
   allow_image_generation: boolean
   // 专用图片端点按实际返回张数计费（V03-T15），仅 openai 且允许图片生成时生效
@@ -610,6 +640,68 @@ export interface ModelsListConfig {
   models: string[]
 }
 
+export type CompositeRouteMatchType = 'exact' | 'prefix'
+export type CompositeRouteEndpoint =
+  | 'any'
+  | 'messages'
+  | 'count_tokens'
+  | 'responses'
+  | 'chat_completions'
+  | 'embeddings'
+  | 'images'
+  | 'gemini'
+
+export type CompositeRouteSource = 'route' | 'account_model' | 'detector' | 'ambiguity' | 'none' | string
+export type CompositeRouteTargetPlatform =
+  | 'anthropic'
+  | 'openai'
+  | 'gemini'
+  | 'antigravity'
+  | 'grok'
+  | 'kimi'
+  | 'zhipu'
+  | 'deepseek'
+
+/** Public fields returned by the composite route registry. */
+export interface CompositeModelRoute {
+  id: number
+  public_model: string
+  match_type: CompositeRouteMatchType
+  target_platform: CompositeRouteTargetPlatform
+  upstream_model: string
+  endpoint: CompositeRouteEndpoint
+  priority: number
+  enabled: boolean
+  notes: string
+}
+
+/** Request fields accepted by both create and partial-update endpoints. */
+export interface CompositeModelRouteInput {
+  public_model?: string
+  match_type?: CompositeRouteMatchType
+  target_platform?: CompositeRouteTargetPlatform
+  upstream_model?: string
+  endpoint?: CompositeRouteEndpoint
+  priority?: number
+  enabled?: boolean
+  notes?: string
+}
+
+export interface CompositeRoutePreviewRequest {
+  model: string
+  endpoint?: CompositeRouteEndpoint
+}
+
+export interface CompositeRoutePreview {
+  matched: boolean
+  rule: CompositeModelRoute | null
+  target_platform: CompositeRouteTargetPlatform | null
+  upstream_model: string | null
+  source: CompositeRouteSource
+  ambiguous?: boolean
+  candidate_platforms?: string[]
+}
+
 // 固定账号获取 Codex Model Manifest 配置（仅 openai 分组）
 export interface CodexModelsManifestConfig {
   enabled: boolean
@@ -618,6 +710,10 @@ export interface CodexModelsManifestConfig {
 }
 
 export interface AdminGroup extends Group {
+  // 分组多语言译文：语言键为规范化 BCP 47 标签，字段为 name / description
+  i18n?: Record<string, Record<string, string>>
+  // 分组模型白名单（V09-R14）：{"patterns": string[]}；空表示不限制
+  model_allowlist?: Record<string, string[]>
   // 任意错误换号（分组级，默认开启）
   failover_on_any_error?: boolean
   // 自定义 /v1/models 列表（默认关闭）
@@ -660,6 +756,7 @@ export interface GroupModelPricing {
 	output?: string
 	cache_read?: string
 	intervals?: GroupPricingInterval[]
+	reasoning_effort_multipliers?: Partial<Record<'low' | 'medium' | 'high' | 'xhigh' | 'max', string>>
 }
 
 export interface ApiKey {
@@ -760,6 +857,8 @@ export interface CreateGroupRequest {
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
   codex_models_manifest_config?: CodexModelsManifestConfig
+  // 分组模型白名单（V09-R14）：{"patterns": string[]}；空表示不限制
+  model_allowlist?: Record<string, string[]>
   // 从指定分组复制账号
 	copy_accounts_from_group_ids?: number[]
 	long_context_pricing_enabled?: boolean
@@ -807,6 +906,8 @@ export interface UpdateGroupRequest {
   failover_on_any_error?: boolean
   models_list_config?: ModelsListConfig
   codex_models_manifest_config?: CodexModelsManifestConfig
+  // 分组模型白名单（V09-R14）：空 map 表示清除限制
+  model_allowlist?: Record<string, string[]>
 	copy_accounts_from_group_ids?: number[]
 	long_context_pricing_enabled?: boolean
 	model_pricing?: Record<string, GroupModelPricing>
@@ -819,6 +920,21 @@ export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigrav
 /** Keep literal completion for built-ins while accepting newly registered backend platforms. */
 export type AccountPlatform = KnownAccountPlatform | (string & {})
 export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
+
+export interface CNProviderQuotaTier {
+  window: '5h' | 'weekly'
+  used_percent: number
+  reset_at?: string | null
+}
+
+export interface CNProviderQuotaSnapshot {
+  state: 'fresh' | 'stale' | 'failed' | 'unknown'
+  remaining: number | null
+  limit: number | null
+  unit: string | null
+  reset_at: string | null
+  tiers?: CNProviderQuotaTier[]
+}
 export type OAuthAddMethod = 'oauth' | 'setup-token'
 export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'
 
@@ -830,6 +946,8 @@ export interface ClaudeModel {
   created_at: string
 }
 
+export type ProxyFallbackMode = 'none' | 'proxy' | 'direct'
+
 export interface Proxy {
   id: number
   name: string
@@ -838,7 +956,12 @@ export interface Proxy {
   port: number
   username: string | null
   password?: string | null
-  status: 'active' | 'inactive'
+  status: 'active' | 'inactive' | 'expired'
+  // expires_at is null when the proxy never expires.
+  expires_at?: string | null
+  fallback_mode?: ProxyFallbackMode
+  backup_proxy_id?: number | null
+  expiry_warn_days?: number
   account_count?: number // Number of accounts using this proxy
   latency_ms?: number
   latency_status?: 'success' | 'failed'
@@ -969,12 +1092,16 @@ export interface Account {
   notes?: string | null
   platform: AccountPlatform
   type: AccountType
+  plan_type?: string
+  cn_provider_quota_snapshot?: CNProviderQuotaSnapshot
   // 后端响应里 credentials 已脱敏：access_token / refresh_token / id_token /
   // api_key / session_key / cookie / aws_secret_access_key / aws_session_token /
   // service_account_json / service_account / private_key 不会出现，
   // 改为通过 credentials_status.has_<key> 暴露存在性。
   credentials?: Record<string, unknown>
   credentials_status?: Record<string, boolean>
+  ollama_cloud_usage_eligible?: boolean
+  ollama_cloud_session_configured?: boolean
   // Extra fields including Codex usage, OpenAI compact capability, and model-level rate limits.
   extra?: (CodexUsageSnapshot & OpenAICompactState & {
     model_rate_limits?: Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
@@ -1019,7 +1146,7 @@ export interface Account {
   updated_at: string
   proxy?: Proxy
   group_ids?: number[] // Groups this account belongs to
-  groups?: Group[] // Preloaded group objects
+  groups?: (Group | SimpleModeGroupReference)[] // Preloaded group objects
 
   // Rate limit & scheduling fields
   schedulable: boolean
@@ -1115,6 +1242,19 @@ export interface UsageProgress {
   limit_requests?: number
 }
 
+export interface AntigravityQuotaWindow {
+  window: string // '5h' or 'weekly'
+  utilization: number // 0-100
+  resets_at: string | null
+}
+
+export interface AntigravityQuotaGroup {
+  key: string // bucket prefix: 'gemini' / 'gemini-argon-*' / '3p'
+  name: string
+  description?: string
+  windows: AntigravityQuotaWindow[]
+}
+
 // Antigravity 单个模型的配额信息
 export interface AntigravityModelQuota {
   utilization: number // 使用率 0-100
@@ -1157,7 +1297,8 @@ export interface GrokBillingSummary {
 }
 
 export interface AccountUsageInfo {
-  source?: 'passive' | 'active'
+  source?: 'passive' | 'active' | 'official' | 'estimate'
+  cn_provider_quota_snapshot?: CNProviderQuotaSnapshot
   updated_at: string | null
   five_hour: UsageProgress | null
   seven_day: UsageProgress | null
@@ -1170,6 +1311,7 @@ export interface AccountUsageInfo {
   gemini_pro_minute?: UsageProgress | null
   gemini_flash_minute?: UsageProgress | null
   antigravity_quota?: Record<string, AntigravityModelQuota> | null
+  antigravity_quota_groups?: AntigravityQuotaGroup[] | null
   grok_request_quota?: GrokQuotaWindow | null
   grok_token_quota?: GrokQuotaWindow | null
   grok_retry_after_seconds?: number | null
@@ -1319,8 +1461,13 @@ export interface CreateProxyRequest {
   port: number
   username?: string | null
   password?: string | null
+  expires_at?: string | null
+  fallback_mode?: ProxyFallbackMode
+  backup_proxy_id?: number | null
+  expiry_warn_days?: number
 }
 
+// An absent expiry field keeps the stored value. An explicit null clears it.
 export interface UpdateProxyRequest {
   name?: string
   protocol?: ProxyProtocol
@@ -1329,11 +1476,16 @@ export interface UpdateProxyRequest {
   username?: string | null
   password?: string | null
   status?: 'active' | 'inactive'
+  expires_at?: string | null
+  fallback_mode?: ProxyFallbackMode
+  backup_proxy_id?: number | null
+  expiry_warn_days?: number
 }
 
 export interface AdminDataPayload {
   type?: string
   version?: number
+  skipped_shadows?: number
   exported_at: string
   proxies: AdminDataProxy[]
   accounts: AdminDataAccount[]
@@ -1816,6 +1968,8 @@ export interface UpdateUserRequest {
   concurrency?: number
   status?: 'active' | 'disabled'
   allowed_groups?: number[] | null
+  // 限制公共分组访问（V09-R13）：省略表示不修改
+  restrict_public_groups?: boolean
   // 用户专属分组倍率配置 (group_id -> rate_multiplier | null)
   // null 表示删除该分组的专属倍率
   group_rates?: Record<number, number | null>

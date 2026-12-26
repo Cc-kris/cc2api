@@ -87,7 +87,7 @@ interface Props {
 
 interface Emits {
   (e: 'close'): void
-  (e: 'imported'): void
+  (e: 'imported', options?: { keepOpen?: boolean }): void
 }
 
 const props = defineProps<Props>()
@@ -160,9 +160,12 @@ const handleImport = async () => {
 
     if (res.proxy_failed > 0) {
       appStore.showError(t('admin.proxies.dataImportCompletedWithErrors', msgParams))
+      if (res.proxy_created > 0 || res.proxy_reused > 0) {
+        emit('imported', { keepOpen: true })
+      }
     } else {
       appStore.showSuccess(t('admin.proxies.dataImportSuccess', msgParams))
-      emit('imported')
+      emit('imported', { keepOpen: false })
     }
   } catch (error: any) {
     if (error instanceof SyntaxError) {

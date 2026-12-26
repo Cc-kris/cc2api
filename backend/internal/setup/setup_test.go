@@ -517,3 +517,25 @@ func TestWriteConfigFileIncludesRedisUsername(t *testing.T) {
 		t.Fatalf("config missing Redis username, got:\n%s", string(data))
 	}
 }
+
+func TestDatabaseDSNOmitsEmptyPassword(t *testing.T) {
+	cfg := DatabaseConfig{Host: "127.0.0.1", Port: 5432, User: "postgres", Password: "", DBName: "sub2api", SSLMode: "disable"}
+	got := cfg.dsn("sub2api")
+	if strings.Contains(got, "password=") {
+		t.Fatalf("dsn() with empty password must omit password parameter, got %q", got)
+	}
+	if !strings.Contains(got, "dbname=sub2api") {
+		t.Fatalf("dsn() = %q, want dbname=sub2api", got)
+	}
+	if strings.Contains(got, "dbname=postgres") {
+		t.Fatalf("dsn() = %q must not fall back to the postgres database", got)
+	}
+}
+
+func TestDatabaseDSNKeepsNonEmptyPassword(t *testing.T) {
+	cfg := DatabaseConfig{Host: "127.0.0.1", Port: 5432, User: "postgres", Password: "s3cret", DBName: "sub2api", SSLMode: "disable"}
+	got := cfg.dsn("postgres")
+	if !strings.Contains(got, "password=s3cret dbname=postgres") {
+		t.Fatalf("dsn() = %q, want password=s3cret followed by dbname=postgres", got)
+	}
+}

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 
 // Mock test for GroupsView component OpenAI Fast toggles (V07-T34)
 // Full integration testing requires a Vue test framework setup (e.g., Vitest + Vue Test Utils)

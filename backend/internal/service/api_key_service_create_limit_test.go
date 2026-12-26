@@ -3,10 +3,8 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"testing"
 	"time"
@@ -207,16 +205,14 @@ func TestAPIKeyServiceCreate_RedisErrorFailsOpenAndLogsError(t *testing.T) {
 	cache.incrErr = errors.New("redis down")
 	svc := newCreateLimitService(repo, cache, 0, 1)
 
-	var logBuf bytes.Buffer
-	origOut := log.Writer()
-	log.SetOutput(&logBuf)
-	t.Cleanup(func() { log.SetOutput(origOut) })
+	logSink, restore := captureStructuredLog(t)
+	defer restore()
 
 	for i := 0; i < 3; i++ {
 		_, err := svc.Create(context.Background(), 7, CreateAPIKeyRequest{Name: "k"})
 		require.NoError(t, err)
 	}
 	require.Len(t, repo.created, 3)
-	require.Contains(t, logBuf.String(), "Failed to increment create count")
-	require.Contains(t, logBuf.String(), "redis down")
+	require.True(t, logSink.ContainsMessageAtLevel("Failed to increment create count", "error"))
+	require.True(t, logSink.ContainsMessageAtLevel("redis down", "error"))
 }

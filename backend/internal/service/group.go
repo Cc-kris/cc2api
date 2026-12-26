@@ -2,11 +2,14 @@ package service
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/shopspring/decimal"
 )
 
@@ -23,11 +26,13 @@ type Group struct {
 	ID                    int64
 	Name                  string
 	Description           string
-	Platform              string
-	RateMultiplier        float64
-	IsExclusive           bool
-	Status                string
-	Hydrated              bool // indicates the group was loaded from a trusted repository source
+	// I18n holds per-locale name and description overrides. Missing entries use Name and Description.
+	I18n           GroupI18n
+	Platform       string
+	RateMultiplier float64
+	IsExclusive    bool
+	Status         string
+	Hydrated       bool // indicates the group was loaded from a trusted repository source
 
 	SubscriptionType    string
 	DailyLimitUSD       *float64
@@ -38,6 +43,20 @@ type Group struct {
 	// 图片生成计费配置（antigravity 和 gemini 平台使用）
 	AllowImageGeneration bool
 	ImageCountBilling    bool // 专用图片端点按实际返回张数计费（V03-T15）；仅 openai 且允许图片生成时有效
+	// 高峰时段倍率：peak_rate_enabled 为 true 且服务器时间处于 [PeakStart, PeakEnd) 时，
+	// 文本 token 计费倍率额外乘以 PeakRateMultiplier。图片/视频倍率不受影响。详见 PeakMultiplierAt。
+	PeakRateEnabled    bool
+	PeakStart          string
+	PeakEnd            string
+	PeakRateMultiplier float64
+
+	// 利润控制（R08）：开启后，账号采购成本倍率 U（accounts.upstream_cost_multiplier）
+	// 必须满足 U ≤ D × (1 − ProfitMinMargin − ProfitSafetyBuffer) 才能被调度，
+	// D 为用户有效分组倍率再乘高峰倍率。详见 ProfitAdmits。
+	ProfitControlEnabled bool
+	ProfitMinMargin      float64
+	ProfitSafetyBuffer   float64
+
 	ImageRateIndependent bool
 	ImageRateMultiplier  float64
 	ImagePrice1K         *float64
@@ -82,6 +101,8 @@ type Group struct {
 	DefaultMappedModel          string
 	MessagesDispatchModelConfig OpenAIMessagesDispatchModelConfig
 	ModelsListConfig            GroupModelsListConfig
+	// model allowlist (migration 327, R14): {patterns: [...]}, empty means unrestricted
+	ModelAllowlist map[string][]string
 	// CodexModelsManifestConfig 开启后，该分组的 Codex /models manifest 请求只用
 	// 固定账号列表拉取并合并，不经过调度器（仅 openai 平台）。
 	CodexModelsManifestConfig GroupCodexModelsManifestConfig
@@ -118,6 +139,8 @@ type GroupModelPricing struct {
 	Output    string                 `json:"output,omitempty"`
 	CacheRead string                 `json:"cache_read,omitempty"`
 	Intervals []GroupPricingInterval `json:"intervals,omitempty"`
+	// ReasoningEffortMultipliers holds decimal-string multipliers keyed by low/medium/high/xhigh/max (V09-R10).
+	ReasoningEffortMultipliers map[string]string `json:"reasoning_effort_multipliers,omitempty"`
 }
 type GroupPricingInterval struct {
 	MinTokens int    `json:"min_tokens"`
@@ -133,6 +156,9 @@ func ValidateModelPricing(pricing map[string]GroupModelPricing) error {
 	for model, rule := range pricing {
 		if strings.TrimSpace(model) == "" {
 			return fmt.Errorf("model pricing model name is required")
+		}
+		if err := ValidateReasoningEffortMultipliersDecimal(rule.ReasoningEffortMultipliers); err != nil {
+			return err
 		}
 		for _, value := range []string{rule.Input, rule.Output, rule.CacheRead} {
 			if value == "" {
@@ -180,16 +206,93 @@ func (g *Group) IsSubscriptionType() bool {
 	return g.SubscriptionType == SubscriptionTypeSubscription
 }
 
+// parseHHMM parses "HH:MM" (00:00..23:59) into minutes since midnight.
+// Returns false for any other shape, including 1-digit hours.
+func parseHHMM(s string) (int, bool) {
+	if len(s) != 5 || s[2] != ':' {
+		return 0, false
+	}
+	for _, i := range []int{0, 1, 3, 4} {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	h := int(s[0]-'0')*10 + int(s[1]-'0')
+	m := int(s[3]-'0')*10 + int(s[4]-'0')
+	if h > 23 || m > 59 {
+		return 0, false
+	}
+	return h*60 + m, true
+}
+
+// PeakMultiplierAt returns the text token multiplier applied at instant now.
+// It returns PeakRateMultiplier when peak_rate_enabled is set and the wall clock
+// in the server timezone is inside [PeakStart, PeakEnd); otherwise 1.
+// Invalid or cross-day windows degrade to 1 so billing never applies a bad config.
+func (g *Group) PeakMultiplierAt(now time.Time) float64 {
+	if g == nil || !g.PeakRateEnabled {
+		return 1
+	}
+	start, okStart := parseHHMM(g.PeakStart)
+	end, okEnd := parseHHMM(g.PeakEnd)
+	if !okStart || !okEnd || end <= start || g.PeakRateMultiplier <= 0 {
+		return 1
+	}
+	local := now.In(timezone.Location())
+	cur := local.Hour()*60 + local.Minute()
+	if cur >= start && cur < end {
+		return g.PeakRateMultiplier
+	}
+	return 1
+}
+
+// ValidatePeakRateConfig checks the admin-supplied peak configuration.
+// Requires HH:MM bounds, end > start (no cross-day window), and multiplier > 0.
+// A disabled config is accepted without further checks.
+func ValidatePeakRateConfig(enabled bool, start, end string, multiplier float64) error {
+	if !enabled {
+		return nil
+	}
+	st, okStart := parseHHMM(start)
+	if !okStart {
+		return infraerrors.BadRequest("PEAK_RATE_INVALID", fmt.Sprintf("peak_start must be HH:MM, got %q", start))
+	}
+	en, okEnd := parseHHMM(end)
+	if !okEnd {
+		return infraerrors.BadRequest("PEAK_RATE_INVALID", fmt.Sprintf("peak_end must be HH:MM, got %q", end))
+	}
+	if en <= st {
+		return infraerrors.BadRequest("PEAK_RATE_INVALID", "peak_end must be later than peak_start; cross-day windows are not supported")
+	}
+	if math.IsNaN(multiplier) || math.IsInf(multiplier, 0) || multiplier <= 0 {
+		return infraerrors.BadRequest("PEAK_RATE_INVALID", "peak_rate_multiplier must be a finite number greater than 0")
+	}
+	return nil
+}
+
+// peakAwareMultipliers splits the base token multiplier (system/group/user level,
+// excluding peak) into a text token multiplier and an image multiplier.
+// Image pricing ignores the peak factor. Only text tokens are multiplied by it.
+func peakAwareMultipliers(apiKey *APIKey, base float64, now time.Time) (text, image float64) {
+	image = resolveImageRateMultiplier(apiKey, base)
+	peak := 1.0
+	if apiKey != nil && apiKey.Group != nil {
+		peak = apiKey.Group.PeakMultiplierAt(now)
+	}
+	return base * peak, image
+}
+
+// Zero is a configured limit that blocks usage, not an unlimited subscription.
 func (g *Group) HasDailyLimit() bool {
-	return g.DailyLimitUSD != nil && *g.DailyLimitUSD > 0
+	return g.DailyLimitUSD != nil && *g.DailyLimitUSD >= 0
 }
 
 func (g *Group) HasWeeklyLimit() bool {
-	return g.WeeklyLimitUSD != nil && *g.WeeklyLimitUSD > 0
+	return g.WeeklyLimitUSD != nil && *g.WeeklyLimitUSD >= 0
 }
 
 func (g *Group) HasMonthlyLimit() bool {
-	return g.MonthlyLimitUSD != nil && *g.MonthlyLimitUSD > 0
+	return g.MonthlyLimitUSD != nil && *g.MonthlyLimitUSD >= 0
 }
 
 // GetImagePrice 根据 image_size 返回对应的图片生成价格

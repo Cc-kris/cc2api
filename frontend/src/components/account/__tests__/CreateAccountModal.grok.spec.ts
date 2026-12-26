@@ -25,21 +25,21 @@ describe('CreateAccountModal Grok account types', () => {
     expect(source).toContain("case 'grok':")
     expect(source).toContain("return 'https://api.x.ai/v1'")
     expect(source).toContain('apiKeyBaseUrl.value = defaultAPIKeyBaseURL(newPlatform)')
-    expect(source).toContain('const defaultBaseUrl = defaultAPIKeyBaseURL(form.platform)')
+    expect(source).toContain('const defaultBaseUrl = defaultAPIKeyBaseURL(form.platform, cnQuotaForm.value.accountMode)')
   })
 
   it('forces domestic OpenAI-compatible providers onto the API-key flow with their own default URLs', () => {
     expect(source).toContain('const isDomesticOpenAICompatiblePlatform')
     expect(source).toContain("platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek'")
     expect(source).toContain("case 'kimi':")
-    expect(source).toContain("return 'https://api.moonshot.cn'")
+    expect(source).toContain("return mode === 'coding' ? 'https://api.kimi.com/coding/v1' : 'https://api.moonshot.cn'")
     expect(source).toContain("case 'zhipu':")
-    expect(source).toContain("return 'https://open.bigmodel.cn/api/paas'")
+    expect(source).toContain("return mode === 'coding' ? 'https://open.bigmodel.cn/api/coding/paas/v4' : 'https://open.bigmodel.cn/api/paas'")
     expect(source).toContain("case 'deepseek':")
     expect(source).toContain("return 'https://api.deepseek.com'")
     expect(source).toContain("} else if (isDomesticOpenAICompatiblePlatform(newPlatform)) {")
     expect(source).toContain("accountCategory.value = 'apikey'")
-    expect(source).toContain('const defaultBaseUrl = defaultAPIKeyBaseURL(form.platform)')
+    expect(source).toContain('const defaultBaseUrl = defaultAPIKeyBaseURL(form.platform, cnQuotaForm.value.accountMode)')
   })
 
   it('exposes custom upstream URL and header override for the OAuth create flow', () => {

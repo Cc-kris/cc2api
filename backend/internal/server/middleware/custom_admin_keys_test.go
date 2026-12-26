@@ -76,6 +76,43 @@ func TestScopedAdminKeyAuthDefaultDenyAndCreatorStatus(t *testing.T) {
 	require.Equal(t, 401, w.Code)
 }
 
+func TestAdminAuthApplyOAuthCredentialsRequiresExactWriteGrant(t *testing.T) {
+	const route = "/api/v1/admin/accounts/:id/apply-oauth-credentials"
+	const path = "/api/v1/admin/accounts/7/apply-oauth-credentials"
+	users := service.NewUserService(&stubUserRepo{getByID: func(context.Context, int64) (*service.User, error) {
+		return &service.User{ID: 9, Role: service.RoleAdmin, Status: service.StatusActive}, nil
+	}}, nil, nil, nil)
+	for _, tc := range []struct {
+		permission, method string
+		status             int
+	}{
+		{"accounts.credentials", "POST", 204},
+		{"accounts.credentials", "PUT", 403},
+		{"accounts.refresh", "POST", 403},
+		{"accounts.update", "POST", 403},
+		{"accounts.read", "POST", 403},
+	} {
+		t.Run(tc.permission+"/"+tc.method, func(t *testing.T) {
+			settings := service.NewSettingService(nil, nil)
+			settings.SetScopedAdminKeyRepository(&adminAuthKeyRepo{})
+			key, _, err := settings.CreateScopedAdminKey(context.Background(), service.ScopedAdminKeyInput{
+				Name: "reauth", Enabled: true, Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{
+					Permissions: []string{tc.permission}, GroupIDs: []int64{1}, AccountTypes: []string{"oauth", "setup-token"},
+				}}},
+			}, 9)
+			require.NoError(t, err)
+			r := gin.New()
+			r.Use(gin.HandlerFunc(NewAdminAuthMiddleware(nil, users, settings, nil)))
+			r.Handle(tc.method, route, func(c *gin.Context) { c.Status(204) })
+			req := httptest.NewRequest(tc.method, path, nil)
+			req.Header.Set("x-api-key", key)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+		})
+	}
+}
+
 // TestScopedAdminKeyAuthUniform401AndAuditDenialReasons covers V08-AC51:
 // revoked, expired, IP-disallowed, creator-demoted, and random adm_sc_ keys
 // must all return the exact same 401 INVALID_ADMIN_KEY response while auditing

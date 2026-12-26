@@ -464,7 +464,10 @@ export default {
     "addBalanceWithCode": "Ajouter du solde avec un code"
   },
   "groups": {
-    "subscription": "Sous"
+    "subscription": "Sous",
+    "peakRate": "Pointe {multiplier}x · {start}–{end}",
+    "peakRateActive": "Pointe en cours {multiplier}x · {start}–{end}",
+    "peakRateTimezone": "Heure locale du serveur",
   },
   "keys": {
     "title": "Clés API",
@@ -497,6 +500,9 @@ export default {
     "disable": "Désactiver",
     "nameLabel": "Dénomination",
     "namePlaceholder": "Ma clé API",
+    "providerLabel": "Fournisseur",
+    "allProviders": "Tous les fournisseurs",
+    "providers": {"anthropic": "Anthropic", "openai": "OpenAI", "domestic": "Fournisseurs chinois", "other": "Autres fournisseurs"},
     "groupLabel": "Groupe",
     "selectGroup": "Sélectionner un groupe",
     "statusLabel": "État",
@@ -520,12 +526,14 @@ export default {
     "usage": "Utilisation",
     "today": "Aujourd'hui",
     "total": "Dernière 30e",
+    "usageUnavailable": "Statistiques d'utilisation indisponibles",
     "quota": "Quota",
     "lastUsedAt": "Dernière utilisation",
     "useKey": "Utiliser la clé",
     "useKeyModal": {
       "title": "Utiliser la clé API",
       "description": "Ajoutez les variables d'environnement suivantes à votre profil terminal ou exécutez directement dans le terminal pour configurer l'accès à l'API.",
+      "download": "Télécharger",
       "copy": "Copier",
       "copied": "Copié",
       "note": "Ces variables d'environnement seront actives dans la session terminal actuelle. Pour une configuration permanente, ajoutez-les à ~/.bashrc, ~/.zshrc ou au fichier de configuration approprié.",
@@ -561,6 +569,7 @@ export default {
       },
       "grok": {
         "description": "Configurez Grok Build ou OpenCode pour votre groupe Grok Sub2API. Votre clé est masquée dans l’aperçu et n’est insérée que lorsque vous copiez un bloc qui en a besoin.",
+        "claudeHint": "Exécutez les commandes dans le shell sélectionné ou enregistrez settings.json avant de démarrer Claude Code. ANTHROPIC_MODEL sélectionne grok-4.5 via l'endpoint Messages.",
         "codexExample": "Facultatif : configuration de Codex",
         "openCodeHint": "Enregistrez le fichier sous ~/.config/opencode/opencode.json (ou opencode.jsonc). Le JSON copié contient votre clé API : ne partagez pas le fichier.",
         "configTomlHint": "Sauvegardez votre fichier config.toml avant d’y intégrer cette configuration.",
@@ -846,6 +855,18 @@ export default {
     "userAgent": "Utilisateur-Agent"
   },
   "monitorCommon": {
+    "mode": {
+      "active": "Sonde active",
+      "passive": "Télémétrie passive",
+      "quota": "Instantané des quotas"
+    },
+    "account": {
+      "id": "ID du compte",
+      "search": "Rechercher des comptes par nom",
+      "clear": "Dissocier le compte",
+      "required": "Le mode quota nécessite un ID de compte positif.",
+      "searchFailed": "La recherche de comptes a échoué."
+    },
     "status": {
       "operational": "Opérations",
       "degraded": "Dégradés",
@@ -873,6 +894,9 @@ export default {
     },
     "extraModelsHeader": "Modèles supplémentaires",
     "extraModelsEmpty": "Pas de modèles supplémentaires",
+    "insufficientSamples": "Échantillons insuffisants ({count}/{min})",
+    "healthWindowUnknown": "Aucun échantillon valide",
+    "healthWindowUnknownWithCount": "Aucune donnée valide ({count}/{min})",
     "latencyEmpty": "- Oui.",
     "availabilityPrefix": "Disponibilité",
     "dialogLatency": "Boîte de dialogue Latence",
@@ -899,6 +923,13 @@ export default {
     "detailLoadError": "Impossible de charger les détails du canal",
     "detailTitle": "Détail du canal",
     "closeDetail": "Fermer",
+    "quota": {
+      "title": "Utilisation des quotas",
+      "modelLabel": "Quota",
+      "windows": { "5h": "5h", "7d": "7 jours", "week": "Semaine" },
+      "usageUnavailable": "Utilisation indisponible",
+      "resetsAt": "Réinitialisation {time}"
+    },
     "windowTab": {
       "7d": "7 jours",
       "15d": "15 jours",
@@ -942,6 +973,7 @@ export default {
     "public": "Public",
     "exclusiveTooltip": "Groupes exclusifs accordés par un administrateur",
     "publicTooltip": "Groupes ouverts à tous les utilisateurs",
+    "peakRate": "Tarif de pointe",
     "columns": {
       "name": "Chaîne",
       "description": "Désignation des marchandises",
@@ -966,6 +998,9 @@ export default {
     }
   },
   "modelSquare": {
+    "reasoningEffortMultipliers": "Multiplicateurs d'effort de raisonnement",
+    "reasoningEffortSourceGroup": "Groupe",
+    "reasoningEffortSourceChannel": "Canal",
     "title": "Modèle Square",
     "description": "Parcourir les modèles disponibles, les modes de facturation, les prix originaux et les prix multiplicateurs par groupe.",
     "publicGroups": "Groupes publics",
@@ -978,12 +1013,18 @@ export default {
     "custom": "Personnalisé",
     "defaultMultiplier": "multiplicateur par défaut {value}×",
     "myMultiplier": "Mon multiplicateur {value}×",
+    "videoIndependentMultiplier": "Multiplicateur vidéo {value}×",
     "multiplierPrice": "Prix multiplicateur",
     "originalPrice": "Prix initial",
     "free": "Gratuit",
     "modelTable": "Modèle de liste de prix",
     "copyModel": "Copier le nom du modèle",
     "modelCopied": "Nom de modèle copié",
+    "timePricing": "Prix selon le temps",
+    "timePricingWeekdays": "Jours ouvrés",
+    "timePricingRowHint": "Les prix utilisent le fuseau du canal.",
+    "timePricingRowHintWeekdays": "Valable du lundi au vendredi.",
+    "timePricingRowHintPeak": "Les prix excluent le multiplicateur de pointe du groupe.",
     "viewFast": "Afficher Prix rapides",
     "viewTiers": "Afficher les niveaux {count}",
     "tokens": "jetons",
@@ -1359,6 +1400,26 @@ export default {
     "selectDateRange": "Sélectionner la plage de dates"
   },
   "admin": {
+    "settings": {
+      "features": {
+        "channelMonitor": {
+          "title": "Moniteur de canaux",
+          "description": "Sonder régulièrement les canaux configurés pour vérifier leur disponibilité et leur latence. La visibilité côté client est contrôlée séparément.",
+          "configureLink": "Configurer les moniteurs dans Gestion des canaux > Moniteur de canaux",
+          "enabled": "Activer le moniteur de canaux",
+          "enabledHint": "La désactivation arrête les vérifications en arrière-plan ; l'historique existant est conservé.",
+          "defaultInterval": "Intervalle de vérification par défaut (secondes)",
+          "defaultIntervalHint": "Préremplit l'intervalle lors de la création d'un moniteur ; chaque moniteur peut le remplacer. Plage 15–3600.",
+          "healthMinimumSample": "Taille minimale d'échantillon de santé",
+          "healthMinimumSampleHint": "Chaque fenêtre de modèle (7/15/30j) n'affiche la disponibilité qu'après avoir atteint ce nombre de sondes ; sinon un tiret (—) est affiché. Défaut 10, plage 1–1000.",
+          "healthMinimumSampleInvalid": "La taille minimale d'échantillon doit être un entier compris entre {min} et {max}.",
+          "publicEnabled": "Afficher l'état des canaux aux clients",
+          "publicEnabledHint": "Désactivé, l'état des canaux est masqué dans la navigation client et les API utilisateur renvoient des résultats vides ; les administrateurs peuvent toujours voir les moniteurs.",
+          "showQuota": "Afficher l'utilisation des quotas aux clients",
+          "showQuotaHint": "Afficher l'utilisation des quotas et les heures de réinitialisation dans l'état des canaux lorsque les données sont disponibles. L'accès est contrôlé par son propre interrupteur."
+        }
+      }
+    },
     "backup": {
       "title": "Sauvegarde de la base de données",
       "description": "Sauvegarde complète de la base de données vers un stockage compatible S3 avec sauvegarde planifiée et restauration",
@@ -1487,6 +1548,20 @@ export default {
       }
     },
     "accounts": {
+      "ollamaCloud": {
+        "sessionLabel": "Cookie de session Ollama Cloud (facultatif)",
+        "sessionHint": "Sert à consulter les données officielles d’utilisation d’Ollama Cloud. Les requêtes adressées aux modèles utilisent toujours la clé API.",
+        "sessionConfigured": "Une session est enregistrée. Laissez ce champ vide pour la conserver.",
+        "sessionRemove": "Supprimer la session Ollama Cloud enregistrée",
+        "official": "Utilisation officielle d’Ollama Cloud",
+        "estimate": "Estimation locale",
+        "fiveHour": "5 heures",
+        "sevenDay": "7 jours",
+        "resetsAt": "Réinitialisation : {time}",
+        "localCounts": "Requêtes : {requests} · Jetons : {tokens}"
+      },
+      "cnProtocolHint": "Le mode Anthropic fixe utilise le point de terminaison Messages. Kimi et DeepSeek utilisent Responses en natif lorsqu’un point de terminaison Responses est configuré en mode Responses ou adaptatif. Les anciens comptes Kimi sans point de terminaison Responses et les comptes Zhipu continuent de relayer Responses via le point de terminaison Chat.",
+      "cnResponsesBaseUrlPlaceholder": "URL de base du point de terminaison Responses (natif Kimi / DeepSeek)",
       "openaiReferral": {
         "available": "Invitations restantes",
         "invite": "Inviter un utilisateur",
@@ -1548,6 +1623,55 @@ export default {
         },
         "confirmTitle": "Confirmer la réinitialisation de la limite hebdomadaire",
         "confirmMessage": "Cela consommera 1 crédit de réinitialisation pour restaurer immédiatement la fenêtre actuelle ({count} restant(s)). Cette action est irréversible. Continuer ?"
+      }
+    },
+    "channels": {
+      "intervalValidation": {
+        "negativeMin": "Intervalle nº {index} : le nombre minimal de jetons ({value}) ne peut pas être négatif.",
+        "invalidMin": "Intervalle nº {index} : le nombre minimal de jetons doit être entier.",
+        "invalidMax": "Intervalle nº {index} : le nombre maximal de jetons doit être entier.",
+        "maxPositive": "Intervalle nº {index} : le nombre maximal de jetons ({value}) doit être supérieur à zéro.",
+        "maxGreaterThanMin": "Intervalle nº {index} : le maximum ({max}) doit être supérieur au minimum ({min}).",
+        "invalidMultiplier": "Intervalle nº {index} : {field} doit être supérieur à 0 et ne pas dépasser 999999,999999 (6 décimales au plus).",
+        "invalidPrice": "Intervalle nº {index} : {field} doit être un nombre fini et positif ou nul.",
+        "unboundedLast": "Intervalle nº {index} : un intervalle sans limite supérieure doit être le dernier.",
+        "overlap": "Les intervalles nº {previousIndex} et nº {currentIndex} se chevauchent : {previousMax} > {currentMin}.",
+        "gap": "Il y a un écart entre les intervalles nº {previousIndex} et nº {currentIndex} : {previousMax} < {currentMin}.",
+        "withContext": "{platform} — {model} : {error}",
+        "fields": {
+          "input_multiplier": "Multiplicateur d’entrée",
+          "output_multiplier": "Multiplicateur de sortie",
+          "cache_write_multiplier": "Multiplicateur d’écriture du cache",
+          "cache_read_multiplier": "Multiplicateur de lecture du cache",
+          "input_price": "Prix d’entrée",
+          "output_price": "Prix de sortie",
+          "cache_write_price": "Prix d’écriture du cache",
+          "cache_write_1h_price": "Prix d’écriture du cache (1 heure)",
+          "cache_read_price": "Prix de lecture du cache",
+          "per_request_price": "Prix par requête"
+        }
+      },
+      "reasoningEffortMultipliers": "Multiplicateurs d'effort de raisonnement",
+      "reasoningEffortMultipliersHint": "Multiplie le prix selon l'effort de raisonnement demandé. Vide signifie 1.",
+      "reasoningEffortLow": "Faible",
+      "reasoningEffortMedium": "Moyen",
+      "reasoningEffortHigh": "Élevé",
+      "reasoningEffortXhigh": "Très élevé",
+      "reasoningEffortMax": "Maximal",
+      "reasoningEffortMultiplierInvalid": "Le multiplicateur d'effort de raisonnement doit être un nombre supérieur à 0.",
+      "reasoningEffortSourceGroup": "Groupe",
+      "reasoningEffortSourceChannel": "Canal",
+      "timePricing": {
+        "weekdaysOnly": "Jours de semaine uniquement (lundi–vendredi)",
+        "intervalHint": "Multiplicateurs facultatifs : les prix absolus (y compris 0) ont priorité. L'écriture de cache s'applique à 5m et 1h. Jusqu'à 6 décimales, maximum 999999.999999.",
+        "inputMultiplier": "Multiplicateur d'entrée",
+        "outputMultiplier": "Multiplicateur de sortie",
+        "cacheWriteMultiplier": "Multiplicateur d'écriture de cache (5m/1h)",
+        "cacheReadMultiplier": "Multiplicateur de lecture de cache"
+      },
+      "form": {
+        "timePricing": "Multiplicateurs de plage horaire et de niveau de service",
+        "timePricingHint": "Les intervalles sont semi-ouverts à droite ; sans correspondance, le facteur est 1."
       }
     }
   },
@@ -1722,7 +1846,8 @@ export default {
       "monthlyLimit": "Mensuel",
       "quota": "Quota",
       "unlimited": "Illimité",
-      "models": "Modèles"
+      "models": "Modèles",
+      "peakRate": "Tarif de pointe"
     },
     "days": "jours",
     "months": "mois",

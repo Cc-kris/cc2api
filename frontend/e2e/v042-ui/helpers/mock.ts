@@ -1,4 +1,6 @@
-export const MOCK = 'http://127.0.0.1:18921'
+import { MOCK_ORIGIN } from './stack'
+
+export const MOCK = MOCK_ORIGIN
 
 async function post(path: string, body: unknown) {
   const r = await fetch(MOCK + path, {

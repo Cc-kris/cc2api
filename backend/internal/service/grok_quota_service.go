@@ -316,7 +316,7 @@ func (s *GrokQuotaService) probeBilling(ctx context.Context, accountID int64, re
 // probeBatchBilling uses the account already selected by the batch lookup. Its
 // evidence is returned to the caller without publishing new scheduler inputs.
 func (s *GrokQuotaService) probeBatchBilling(ctx context.Context, account *Account) (*GrokQuotaProbeResult, error) {
-	probeAccount, token, proxyURL, err := s.prepareLoadedProbe(ctx, account, false)
+	probeAccount, token, proxyURL, err := s.prepareLoadedMonitorProbe(ctx, account)
 	if err != nil {
 		return nil, err
 	}
@@ -591,15 +591,33 @@ func (s *GrokQuotaService) prepareLoadedProbe(ctx context.Context, account *Acco
 	if s == nil || s.tokenProvider == nil || s.httpUpstream == nil {
 		return nil, "", "", infraerrors.New(http.StatusInternalServerError, "GROK_QUOTA_NOT_CONFIGURED", "grok quota service is not configured")
 	}
+	getToken := s.tokenProvider.GetAccessToken
+	if readOnly {
+		getToken = s.tokenProvider.GetAccessTokenForManualTest
+	}
+	return s.prepareLoadedProbeWithToken(ctx, account, getToken)
+}
+
+func (s *GrokQuotaService) prepareLoadedMonitorProbe(ctx context.Context, account *Account) (*Account, string, string, error) {
+	if s == nil || s.tokenProvider == nil || s.httpUpstream == nil {
+		return nil, "", "", infraerrors.New(http.StatusInternalServerError, "GROK_QUOTA_NOT_CONFIGURED", "grok quota service is not configured")
+	}
+	return s.prepareLoadedProbeWithToken(ctx, account, s.tokenProvider.GetAccessTokenForMonitoring)
+}
+
+func (s *GrokQuotaService) prepareLoadedProbeWithToken(
+	ctx context.Context,
+	account *Account,
+	getToken func(context.Context, *Account) (string, error),
+) (*Account, string, string, error) {
+	if s == nil || s.tokenProvider == nil || s.httpUpstream == nil {
+		return nil, "", "", infraerrors.New(http.StatusInternalServerError, "GROK_QUOTA_NOT_CONFIGURED", "grok quota service is not configured")
+	}
 	// Resolving a missing proxy edge must not mutate a shared repository value.
 	probeAccount := *account
 	account = &probeAccount
 	proxyURL := s.resolveProxyURL(ctx, account)
 
-	getToken := s.tokenProvider.GetAccessToken
-	if readOnly {
-		getToken = s.tokenProvider.GetAccessTokenForManualTest
-	}
 	token, err := getToken(ctx, account)
 	if err != nil {
 		return nil, "", "", infraerrors.New(http.StatusBadGateway, "GROK_QUOTA_TOKEN_UNAVAILABLE", grokManualCredentialMessage(err))

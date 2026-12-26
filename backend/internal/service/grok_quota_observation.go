@@ -14,6 +14,10 @@ import (
 const (
 	GrokQuotaObservationExtraKey = "grok_quota_entitlement_observation"
 	GrokBillingSnapshotExtraKey  = "grok_billing_snapshot"
+
+	// BillingProbeSnapshotExtraKey is the upstream billing-probe snapshot that
+	// becomes stale once an API-Key account's proxy actually changes (V09-AC223).
+	BillingProbeSnapshotExtraKey = GrokBillingSnapshotExtraKey
 )
 
 // GrokQuotaProbeObservation is produced only by the existing state-writing

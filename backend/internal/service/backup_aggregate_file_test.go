@@ -118,13 +118,6 @@ func (f brokenAggregateFile) Seek(n int64, w int) (int64, error) {
 	return f.File.Seek(n, w)
 }
 
-type trackedAggregateReader struct {
-	io.Reader
-	close func()
-}
-
-func (r trackedAggregateReader) Close() error { r.close(); return nil }
-
 type downloadCheckedStore struct {
 	*mockObjectStore
 	active, maxActive              int

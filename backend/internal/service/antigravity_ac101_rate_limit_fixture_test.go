@@ -70,7 +70,7 @@ func TestAntigravityAC101_Sonnet45WireNameRateKeyMatrix(t *testing.T) {
 			require.NotEmpty(t, mapped, "wire %q must be mapped", tc.wire)
 			final := applyThinkingModelSuffix(mapped, tc.thinking)
 			require.Equal(t, tc.wantKey, final)
-			require.Equal(t, []string{tc.wantKey}, antigravityModelRateLimitKeys(final))
+			require.Equal(t, []string{tc.wantKey}, antigravityModelRateLimitKeys(account, final))
 		})
 	}
 

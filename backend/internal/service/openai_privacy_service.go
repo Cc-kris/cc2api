@@ -22,6 +22,10 @@ const (
 	PrivacyModeCFBlocked   = "training_set_cf_blocked"
 )
 
+func (a *Account) NeedsOpenAIPrivacy() bool {
+	return a.IsOpenAIUserOAuth() && !shouldSkipOpenAIPrivacyEnsure(a.Extra)
+}
+
 func shouldSkipOpenAIPrivacyEnsure(extra map[string]any) bool {
 	if extra == nil {
 		return false

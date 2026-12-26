@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -20,7 +21,11 @@ func NewProxyExitInfoProber(cfg *config.Config) service.ProxyExitInfoProber {
 	allowPrivate := false
 	validateResolvedIP := true
 	maxResponseBytes := defaultProxyProbeResponseMaxBytes
+	urls := config.DefaultProxyProbeURLs()
 	if cfg != nil {
+		if len(cfg.Security.ProxyProbe.URLs) > 0 {
+			urls = append([]config.ProxyProbeURL(nil), cfg.Security.ProxyProbe.URLs...)
+		}
 		insecure = cfg.Security.ProxyProbe.InsecureSkipVerify
 		allowPrivate = cfg.Security.URLAllowlist.AllowPrivateHosts
 		validateResolvedIP = cfg.Security.URLAllowlist.Enabled
@@ -36,6 +41,7 @@ func NewProxyExitInfoProber(cfg *config.Config) service.ProxyExitInfoProber {
 		allowPrivateHosts:  allowPrivate,
 		validateResolvedIP: validateResolvedIP,
 		maxResponseBytes:   maxResponseBytes,
+		urls:               urls,
 	}
 }
 
@@ -44,21 +50,12 @@ const (
 	defaultProxyProbeResponseMaxBytes = int64(1024 * 1024)
 )
 
-// probeURLs 按优先级排列的探测 URL 列表
-// 某些 AI API 专用代理只允许访问特定域名，因此需要多个备选
-var probeURLs = []struct {
-	url    string
-	parser string // "ip-api" or "httpbin"
-}{
-	{"http://ip-api.com/json/?lang=zh-CN", "ip-api"},
-	{"http://httpbin.org/ip", "httpbin"},
-}
-
 type proxyProbeService struct {
 	insecureSkipVerify bool
 	allowPrivateHosts  bool
 	validateResolvedIP bool
 	maxResponseBytes   int64
+	urls               []config.ProxyProbeURL
 }
 
 func (s *proxyProbeService) ProbeProxy(ctx context.Context, proxyURL string) (*service.ProxyExitInfo, int64, error) {
@@ -74,8 +71,12 @@ func (s *proxyProbeService) ProbeProxy(ctx context.Context, proxyURL string) (*s
 	}
 
 	var lastErr error
-	for _, probe := range probeURLs {
-		exitInfo, latencyMs, err := s.probeWithURL(ctx, client, probe.url, probe.parser)
+	urls := s.urls
+	if len(urls) == 0 {
+		urls = config.DefaultProxyProbeURLs()
+	}
+	for _, probe := range urls {
+		exitInfo, latencyMs, err := s.probeWithURL(ctx, client, probe.URL, probe.Parser)
 		if err == nil {
 			return exitInfo, latencyMs, nil
 		}
@@ -119,8 +120,10 @@ func (s *proxyProbeService) probeWithURL(ctx context.Context, client *http.Clien
 	switch parser {
 	case "ip-api":
 		return s.parseIPAPI(body, latencyMs)
-	case "httpbin":
-		return s.parseHTTPBin(body, latencyMs)
+	case "ipify":
+		return s.parseIPify(body, latencyMs)
+	case "chatgpt-trace":
+		return s.parseChatGPTTrace(body, latencyMs)
 	default:
 		return nil, latencyMs, fmt.Errorf("unknown parser: %s", parser)
 	}
@@ -165,18 +168,35 @@ func (s *proxyProbeService) parseIPAPI(body []byte, latencyMs int64) (*service.P
 	}, latencyMs, nil
 }
 
-func (s *proxyProbeService) parseHTTPBin(body []byte, latencyMs int64) (*service.ProxyExitInfo, int64, error) {
-	// httpbin.org/ip 返回格式: {"origin": "1.2.3.4"}
+func (s *proxyProbeService) parseIPify(body []byte, latencyMs int64) (*service.ProxyExitInfo, int64, error) {
 	var result struct {
-		Origin string `json:"origin"`
+		IP string `json:"ip"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, latencyMs, fmt.Errorf("failed to parse httpbin response: %w", err)
+		return nil, latencyMs, fmt.Errorf("failed to parse ipify response: %w", err)
 	}
-	if result.Origin == "" {
-		return nil, latencyMs, fmt.Errorf("httpbin: no IP found in response")
+	if net.ParseIP(result.IP) == nil {
+		return nil, latencyMs, fmt.Errorf("ipify: no valid IP found in response")
 	}
-	return &service.ProxyExitInfo{
-		IP: result.Origin,
-	}, latencyMs, nil
+	return &service.ProxyExitInfo{IP: result.IP}, latencyMs, nil
+}
+
+func (s *proxyProbeService) parseChatGPTTrace(body []byte, latencyMs int64) (*service.ProxyExitInfo, int64, error) {
+	info := &service.ProxyExitInfo{}
+	for _, line := range strings.Split(string(body), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "ip":
+			info.IP = strings.TrimSpace(value)
+		case "loc":
+			info.CountryCode = strings.TrimSpace(value)
+		}
+	}
+	if net.ParseIP(info.IP) == nil {
+		return nil, latencyMs, fmt.Errorf("chatgpt-trace: no valid IP found in response")
+	}
+	return info, latencyMs, nil
 }

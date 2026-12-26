@@ -1,14 +1,15 @@
 <template>
-  <div ref="rootRef" v-if="showUsageWindows">
+  <div ref="rootRef" v-if="showUsageWindows" :aria-busy="loading || activeQueryLoading">
+    <OllamaCloudUsageCell v-if="showOllamaCloudUsage" :usage="usageInfo" :loading="loading" :error="error" />
     <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
     <template
-      v-if="
+      v-else-if="
         account.platform === 'anthropic' &&
         (account.type === 'oauth' || account.type === 'setup-token')
       "
     >
       <!-- Loading state -->
-      <div v-if="loading" class="space-y-1.5">
+      <div v-if="loading && !usageInfo" class="space-y-1.5">
         <!-- OAuth: 3 rows, Setup Token: 1 row -->
         <div class="flex items-center gap-1">
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
@@ -89,12 +90,12 @@
             <button
               type="button"
               class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors"
-              :disabled="activeQueryLoading"
+              :disabled="activeQueryLoading || loading"
               @click="loadActiveUsage"
             >
               <svg
                 class="h-2.5 w-2.5"
-                :class="{ 'animate-spin': activeQueryLoading }"
+                :class="{ 'animate-spin': activeQueryLoading || loading }"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -139,6 +140,7 @@
           :resets-at="usageInfo.seven_day.resets_at"
           :window-stats="usageInfo.seven_day.window_stats"
           :show-now-when-idle="true"
+          :show-estimated-weekly-cost="true"
           color="emerald"
         />
         <!--
@@ -151,12 +153,12 @@
             <button
               type="button"
               class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
-              :disabled="activeQueryLoading"
+              :disabled="activeQueryLoading || loading"
               @click="loadActiveUsage"
             >
               <svg
                 class="h-2.5 w-2.5"
-                :class="{ 'animate-spin': activeQueryLoading }"
+                :class="{ 'animate-spin': activeQueryLoading || loading }"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -279,7 +281,7 @@
       </div>
 
       <!-- Loading state -->
-      <div v-else-if="loading" class="space-y-1.5">
+      <div v-else-if="loading && !usageInfo" class="space-y-1.5">
         <div class="flex items-center gap-1">
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
           <div class="h-1.5 w-8 animate-pulse rounded-full bg-gray-200 dark:bg-gray-700"></div>
@@ -290,6 +292,22 @@
       <!-- Error state -->
       <div v-else-if="error" class="text-xs text-red-500">
         {{ error }}
+      </div>
+
+      <!-- Prefer real group windows to the single, tighter window reported per model. -->
+      <div v-else-if="antigravityQuotaGroupBars.length > 0" class="space-y-1">
+        <UsageProgressBar
+          v-for="bar in antigravityQuotaGroupBars"
+          :key="bar.key"
+          :label="bar.label"
+          :title="bar.title"
+          :utilization="bar.utilization"
+          :resets-at="bar.resetsAt"
+          :color="bar.color"
+        />
+        <div v-if="aiCreditsDisplay" class="mt-1 text-[10px] text-gray-500 dark:text-gray-400">
+          💳 {{ t('admin.accounts.aiCreditsBalance') }}: {{ aiCreditsDisplay }}
+        </div>
       </div>
 
       <!-- Usage data from API -->
@@ -338,6 +356,33 @@
         💳 {{ t('admin.accounts.aiCreditsBalance') }}: {{ aiCreditsDisplay }}
       </div>
       <div v-else class="text-xs text-gray-400">-</div>
+
+      <!-- Keep the cache-bypassing retry available even after an error. -->
+      <div v-if="!loading" class="mt-1">
+        <button
+          type="button"
+          class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+          data-testid="antigravity-active-query"
+          :disabled="activeQueryLoading || loading"
+          @click="loadActiveUsage"
+        >
+          <svg
+            class="h-2.5 w-2.5"
+            :class="{ 'animate-spin': activeQueryLoading || loading }"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+            />
+          </svg>
+          {{ t('admin.accounts.usageWindow.activeQuery') }}
+        </button>
+      </div>
     </template>
 
     <!-- Grok OAuth accounts: passive xAI quota headers + local Sub2API usage -->
@@ -427,10 +472,6 @@
       />
     </template>
 
-    <template v-else-if="account.platform === 'ollama'">
-      <OllamaCloudUsageCell :account="account" :usage="usageInfo" :loading="loading" :error="error" />
-    </template>
-
     <!-- Gemini platform: show quota + local usage window -->
     <template v-else-if="account.platform === 'gemini'">
       <!-- Auth Type + Tier Badge (first line) -->
@@ -509,6 +550,29 @@
           <div class="h-3 w-8 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
           <div class="h-3 w-12 animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
+        <!-- Vertex 设置了配额上限：显示配额进度条 -->
+        <template v-if="isGeminiVertex">
+          <UsageProgressBar
+            v-if="quotaDailyBar"
+            label="1d"
+            :utilization="quotaDailyBar.utilization"
+            :resets-at="quotaDailyBar.resetsAt"
+            color="indigo"
+          />
+          <UsageProgressBar
+            v-if="quotaWeeklyBar"
+            label="7d"
+            :utilization="quotaWeeklyBar.utilization"
+            :resets-at="quotaWeeklyBar.resetsAt"
+            color="emerald"
+          />
+          <UsageProgressBar
+            v-if="quotaTotalBar"
+            label="total"
+            :utilization="quotaTotalBar.utilization"
+            color="purple"
+          />
+        </template>
         <div v-if="loading" class="space-y-1">
           <div class="flex items-center gap-1">
             <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
@@ -621,9 +685,11 @@ import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
 import type { AccountUsageBatch } from '@/composables/useAccountUsageBatch'
-import { ACCOUNT_USAGE_CACHE_TTL, ACCOUNT_USAGE_DESKTOP_QUERY, accountUsageIdentity, buildAccountUsageRefreshKey, canLoadAccountUsage } from '@/utils/accountUsageRefresh'
+import { ACCOUNT_USAGE_DESKTOP_QUERY, accountUsageIdentity, buildAccountUsageRefreshKey, canLoadAccountUsage, getAccountUsageCacheTTL } from '@/utils/accountUsageRefresh'
+import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
 import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatRelativeTime } from '@/utils/format'
+import { supportsAccountQuota } from '@/utils/accountQuota'
 import UsageProgressBar from './UsageProgressBar.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import OllamaCloudUsageCell from './OllamaCloudUsageCell.vue'
@@ -687,14 +753,17 @@ let desktopViewportListener: ((event: MediaQueryListEvent) => void) | null = nul
 let visibilityObserver: IntersectionObserver | null = null
 
 // Show usage windows for OAuth and Setup Token accounts
+const officialOllamaCloud = computed(() => isOfficialOllamaCloudAccount(props.account))
+const showOllamaCloudUsage = computed(() => officialOllamaCloud.value || props.account.platform === 'ollama')
 const showUsageWindows = computed(() => {
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   if (props.account.platform === 'gemini') return true
-  if (props.account.platform === 'ollama') return true
+  if (showOllamaCloudUsage.value) return true
   return props.account.type === 'oauth' || props.account.type === 'setup-token'
 })
 
-const shouldFetchUsage = computed(() => canLoadAccountUsage(props.account))
+// Vertex 没有本地模拟配额，不请求 usage 接口
+const shouldFetchUsage = computed(() => canLoadAccountUsage(props.account) && !isGeminiVertex.value)
 
 const showGeminiTodayStats = computed(() => {
   return props.account.platform === 'gemini' && props.account.type === 'service_account'
@@ -725,6 +794,32 @@ interface AntigravityUsageResult {
   utilization: number
   resetTime: string | null
 }
+
+const antigravityWindowColors = {
+  Gemini: { '5h': 'emerald', weekly: 'indigo' },
+  Argon: { '5h': 'indigo', weekly: 'indigo' },
+  Other: { '5h': 'amber', weekly: 'purple' }
+} as const
+
+const antigravityQuotaGroupBars = computed(() => {
+  const groups = usageInfo.value?.antigravity_quota_groups
+  if (!groups?.length) return []
+  return groups.flatMap(group => {
+    const family = group.key === 'gemini' ? 'Gemini' : group.key.startsWith('gemini-argon') ? 'Argon' : 'Other'
+    return (group.windows ?? []).map(window => {
+      const weekly = window.window === 'weekly'
+      const labelKey = `admin.accounts.usageWindow.antigravity${family}${weekly ? 'Weekly' : '5h'}`
+      return {
+        key: `${group.key}-${window.window}`,
+        label: t(labelKey),
+        title: group.name,
+        utilization: Math.round(window.utilization ?? 0),
+        resetsAt: window.resets_at ?? null,
+        color: antigravityWindowColors[family][weekly ? 'weekly' : '5h']
+      }
+    })
+  })
+})
 
 // ===== Antigravity quota from API (usageInfo.antigravity_quota) =====
 
@@ -834,6 +929,11 @@ const geminiOAuthType = computed(() => {
   if (props.account.platform !== 'gemini') return null
   const creds = props.account.credentials as GeminiCredentials | undefined
   return (creds?.oauth_type || '').trim() || null
+})
+
+// Vertex service account：没有本地模拟配额，仅展示管理员设置的配额进度条
+const isGeminiVertex = computed(() => {
+  return props.account.platform === 'gemini' && props.account.type === 'service_account'
 })
 
 // Gemini 是否为 Code Assist OAuth
@@ -1226,7 +1326,7 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
 
 const storeSingleUsage = (data: AccountUsageInfo) => {
   singleUsage.value = data
-  singleFreshUntil = data.error ? 0 : Date.now() + ACCOUNT_USAGE_CACHE_TTL
+  singleFreshUntil = data.error ? 0 : Date.now() + getAccountUsageCacheTTL(props.account)
 }
 
 const loadUsage = async (active = false) => {
@@ -1353,7 +1453,7 @@ const makeQuotaBar = (
 }
 
 const hasApiKeyQuota = computed(() => {
-  if (props.account.type !== 'apikey' && props.account.type !== 'bedrock') return false
+  if (!supportsAccountQuota(props.account.type)) return false
   return (
     (props.account.quota_daily_limit ?? 0) > 0 ||
     (props.account.quota_weekly_limit ?? 0) > 0 ||
@@ -1419,7 +1519,9 @@ onMounted(() => {
 })
 
 watch([usageIdentity, usageRefreshKey, () => props.desktopBatch, () => props.manualRefreshToken],
-  ([identity, , batch], [previousIdentity, , previousBatch]) => {
+  ([identity, key, batch], [previousIdentity, previousKey, previousBatch]) => {
+    if (officialOllamaCloud.value && identity === previousIdentity && key === previousKey && batch === previousBatch &&
+        (singleLoading.value || singleFreshUntil > Date.now())) return
     requestSequence += 1
     singleFreshUntil = 0
     singleLoading.value = false

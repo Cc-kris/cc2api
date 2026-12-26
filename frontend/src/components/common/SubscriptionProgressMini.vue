@@ -72,7 +72,7 @@
 
               <!-- Progress bars for limited subscriptions -->
               <template v-else>
-                <div v-if="subscription.group?.daily_limit_usd" class="flex items-center gap-2">
+                <div v-if="hasLimit(subscription.group?.daily_limit_usd)" class="flex items-center gap-2">
                   <span class="w-8 flex-shrink-0 text-[10px] text-gray-500">{{
                     t('subscriptionProgress.daily')
                   }}</span>
@@ -93,14 +93,19 @@
                       }"
                     ></div>
                   </div>
-                  <span class="w-24 flex-shrink-0 text-right text-[10px] text-gray-500">
+                  <span
+                    class="w-24 flex-shrink-0 text-right text-[10px]"
+                    :class="subscription.group?.daily_limit_usd === 0 ? 'font-medium text-red-500' : 'text-gray-500'"
+                  >
                     {{
-                      formatUsage(subscription.daily_usage_usd, subscription.group?.daily_limit_usd)
+                      subscription.group?.daily_limit_usd === 0
+                        ? t('common.disabled')
+                        : formatUsage(subscription.daily_usage_usd, subscription.group?.daily_limit_usd)
                     }}
                   </span>
                 </div>
 
-                <div v-if="subscription.group?.weekly_limit_usd" class="flex items-center gap-2">
+                <div v-if="hasLimit(subscription.group?.weekly_limit_usd)" class="flex items-center gap-2">
                   <span class="w-8 flex-shrink-0 text-[10px] text-gray-500">{{
                     t('subscriptionProgress.weekly')
                   }}</span>
@@ -121,14 +126,19 @@
                       }"
                     ></div>
                   </div>
-                  <span class="w-24 flex-shrink-0 text-right text-[10px] text-gray-500">
+                  <span
+                    class="w-24 flex-shrink-0 text-right text-[10px]"
+                    :class="subscription.group?.weekly_limit_usd === 0 ? 'font-medium text-red-500' : 'text-gray-500'"
+                  >
                     {{
-                      formatUsage(subscription.weekly_usage_usd, subscription.group?.weekly_limit_usd)
+                      subscription.group?.weekly_limit_usd === 0
+                        ? t('common.disabled')
+                        : formatUsage(subscription.weekly_usage_usd, subscription.group?.weekly_limit_usd)
                     }}
                   </span>
                 </div>
 
-                <div v-if="subscription.group?.monthly_limit_usd" class="flex items-center gap-2">
+                <div v-if="hasLimit(subscription.group?.monthly_limit_usd)" class="flex items-center gap-2">
                   <span class="w-8 flex-shrink-0 text-[10px] text-gray-500">{{
                     t('subscriptionProgress.monthly')
                   }}</span>
@@ -149,12 +159,17 @@
                       }"
                     ></div>
                   </div>
-                  <span class="w-24 flex-shrink-0 text-right text-[10px] text-gray-500">
+                  <span
+                    class="w-24 flex-shrink-0 text-right text-[10px]"
+                    :class="subscription.group?.monthly_limit_usd === 0 ? 'font-medium text-red-500' : 'text-gray-500'"
+                  >
                     {{
-                      formatUsage(
-                        subscription.monthly_usage_usd,
-                        subscription.group?.monthly_limit_usd
-                      )
+                      subscription.group?.monthly_limit_usd === 0
+                        ? t('common.disabled')
+                        : formatUsage(
+                            subscription.monthly_usage_usd,
+                            subscription.group?.monthly_limit_usd
+                          )
                     }}
                   </span>
                 </div>
@@ -204,25 +219,35 @@ const displaySubscriptions = computed(() => {
   })
 })
 
+function hasLimit(limit: number | null | undefined): limit is number {
+  return typeof limit === 'number' && Number.isFinite(limit) && limit >= 0
+}
+
 function getMaxUsagePercentage(sub: UserSubscription): number {
   const percentages: number[] = []
-  if (sub.group?.daily_limit_usd) {
-    percentages.push(((sub.daily_usage_usd || 0) / sub.group.daily_limit_usd) * 100)
+  if (hasLimit(sub.group?.daily_limit_usd)) {
+    percentages.push(
+      sub.group.daily_limit_usd === 0 ? 100 : ((sub.daily_usage_usd || 0) / sub.group.daily_limit_usd) * 100
+    )
   }
-  if (sub.group?.weekly_limit_usd) {
-    percentages.push(((sub.weekly_usage_usd || 0) / sub.group.weekly_limit_usd) * 100)
+  if (hasLimit(sub.group?.weekly_limit_usd)) {
+    percentages.push(
+      sub.group.weekly_limit_usd === 0 ? 100 : ((sub.weekly_usage_usd || 0) / sub.group.weekly_limit_usd) * 100
+    )
   }
-  if (sub.group?.monthly_limit_usd) {
-    percentages.push(((sub.monthly_usage_usd || 0) / sub.group.monthly_limit_usd) * 100)
+  if (hasLimit(sub.group?.monthly_limit_usd)) {
+    percentages.push(
+      sub.group.monthly_limit_usd === 0 ? 100 : ((sub.monthly_usage_usd || 0) / sub.group.monthly_limit_usd) * 100
+    )
   }
   return percentages.length > 0 ? Math.max(...percentages) : 0
 }
 
 function isUnlimited(sub: UserSubscription): boolean {
   return (
-    !sub.group?.daily_limit_usd &&
-    !sub.group?.weekly_limit_usd &&
-    !sub.group?.monthly_limit_usd
+    !hasLimit(sub.group?.daily_limit_usd) &&
+    !hasLimit(sub.group?.weekly_limit_usd) &&
+    !hasLimit(sub.group?.monthly_limit_usd)
   )
 }
 
@@ -238,7 +263,8 @@ function getProgressDotClass(sub: UserSubscription): string {
 }
 
 function getProgressBarClass(used: number | undefined, limit: number | null | undefined): string {
-  if (!limit || limit === 0) return 'bg-gray-400'
+  if (!hasLimit(limit)) return 'bg-gray-400'
+  if (limit === 0) return 'bg-red-500'
   const percentage = ((used || 0) / limit) * 100
   if (percentage >= 90) return 'bg-red-500'
   if (percentage >= 70) return 'bg-orange-500'
@@ -246,14 +272,15 @@ function getProgressBarClass(used: number | undefined, limit: number | null | un
 }
 
 function getProgressWidth(used: number | undefined, limit: number | null | undefined): string {
-  if (!limit || limit === 0) return '0%'
+  if (!hasLimit(limit)) return '0%'
+  if (limit === 0) return '100%'
   const percentage = Math.min(((used || 0) / limit) * 100, 100)
   return `${percentage}%`
 }
 
 function formatUsage(used: number | undefined, limit: number | null | undefined): string {
   const usedValue = (used || 0).toFixed(2)
-  const limitValue = limit?.toFixed(2) || '∞'
+  const limitValue = hasLimit(limit) ? limit.toFixed(2) : '∞'
   return `$${usedValue}/$${limitValue}`
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,21 +32,26 @@ func newAccountTestModelsAPIKeyService(upstream HTTPUpstream) *AccountTestServic
 	}
 }
 
-// newAccountTestModelsOAuthServer serves the OAuth Codex manifest and points
-// FetchCodexModelsManifest at it for the duration of the test.
-func newAccountTestModelsOAuthServer(t *testing.T, body string, calls *atomic.Int32) {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// newAccountTestModelsOAuthClient answers the OAuth Codex manifest in-process.
+// These tests drive discovery through AccountTestService.openAIModelsOAuthClient
+// (nil in production), so no listener is opened and the cases stay valid under
+// an OS-level deny-all network sandbox.
+func newAccountTestModelsOAuthClient(body string, calls *atomic.Int32) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if calls != nil {
 			calls.Add(1)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(server.Close)
-	original := chatgptCodexModelsURL
-	chatgptCodexModelsURL = server.URL
-	t.Cleanup(func() { chatgptCodexModelsURL = original })
+		resp := accountTestModelsUpstreamResponse(body)
+		resp.Request = req
+		return resp, nil
+	})}
+}
+
+func newAccountTestModelsOAuthService(body string, calls *atomic.Int32) *AccountTestService {
+	return &AccountTestService{
+		openaiGatewayService:    &OpenAIGatewayService{},
+		openAIModelsOAuthClient: newAccountTestModelsOAuthClient(body, calls),
+	}
 }
 
 func pickerModelIDs(models []openai.Model) []string {
@@ -90,10 +94,9 @@ func TestFetchOpenAIAccountModelsMappedTargetRetainsMetadata(t *testing.T) {
 }
 
 func TestFetchOpenAIAccountModelsOAuthMappingTargetMustExist(t *testing.T) {
-	newAccountTestModelsOAuthServer(t, `{"models":[
+	svc := newAccountTestModelsOAuthService(`{"models":[
 		{"slug":"gpt-6-astra","display_name":"Upstream Text Model"}
 	]}`, nil)
-	svc := &AccountTestService{openaiGatewayService: &OpenAIGatewayService{}}
 	account := newCodexModelsTestAccount()
 	account.Credentials["model_mapping"] = map[string]any{"configured-alias": "gpt-6-astra"}
 
@@ -104,8 +107,7 @@ func TestFetchOpenAIAccountModelsOAuthMappingTargetMustExist(t *testing.T) {
 }
 
 func TestFetchOpenAIAccountModelsOAuthPassthroughPreservesNativeImageChoices(t *testing.T) {
-	newAccountTestModelsOAuthServer(t, `{"models":[{"slug":"gpt-6-astra"}]}`, nil)
-	svc := &AccountTestService{openaiGatewayService: &OpenAIGatewayService{}}
+	svc := newAccountTestModelsOAuthService(`{"models":[{"slug":"gpt-6-astra"}]}`, nil)
 	account := newCodexModelsTestAccount()
 	account.Extra = map[string]any{"openai_passthrough": true}
 	account.Credentials["model_mapping"] = map[string]any{
@@ -219,8 +221,7 @@ func TestFetchOpenAIAccountModelsOAuthImageLookalikes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			newAccountTestModelsOAuthServer(t, serverBody, nil)
-			svc := &AccountTestService{openaiGatewayService: &OpenAIGatewayService{}}
+			svc := newAccountTestModelsOAuthService(serverBody, nil)
 			account := newCodexModelsTestAccount()
 			account.Credentials["model_mapping"] = map[string]any{tt.publicID: tt.target}
 
@@ -236,8 +237,7 @@ func TestFetchOpenAIAccountModelsOAuthImageLookalikes(t *testing.T) {
 
 func TestFetchOpenAIAccountModelsOAuthReusesRawCacheAcrossMappingEdits(t *testing.T) {
 	var calls atomic.Int32
-	newAccountTestModelsOAuthServer(t, `{"models":[{"slug":"gpt-6-astra"}]}`, &calls)
-	svc := &AccountTestService{openaiGatewayService: &OpenAIGatewayService{}}
+	svc := newAccountTestModelsOAuthService(`{"models":[{"slug":"gpt-6-astra"}]}`, &calls)
 	account := newCodexModelsTestAccount()
 	account.Credentials["model_mapping"] = map[string]any{"first": "gpt-6-astra"}
 	ctx := context.Background()

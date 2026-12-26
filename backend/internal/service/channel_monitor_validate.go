@@ -27,9 +27,48 @@ func validateMonitorMode(mode string) error {
 	}
 }
 
+func validateMonitorAccountID(mode string, accountID *int64) error {
+	if accountID != nil && *accountID <= 0 {
+		return ErrChannelMonitorInvalidAccountID
+	}
+	if accountID == nil && defaultMonitorMode(mode) == MonitorModeQuota {
+		return ErrChannelMonitorAccountRequired
+	}
+	return nil
+}
+
 func validateProviderMode(provider, mode string) error {
 	if strings.TrimSpace(provider) == MonitorProviderAntigravity && defaultMonitorMode(mode) != MonitorModeQuota {
 		return ErrChannelMonitorProviderMode
+	}
+	return nil
+}
+
+// monitorAccountQuotaCapability rejects account combinations without a usable
+// quota source. Passive monitors only use gateway telemetry and skip this check.
+func monitorAccountQuotaCapability(account *Account) error {
+	if account == nil {
+		return ErrChannelMonitorAccountNotSupportable
+	}
+	switch account.Platform {
+	case PlatformKimi, PlatformZhipu, PlatformDeepSeek:
+		if account.GetAccountMode() == AccountModeCoding {
+			if account.GetCodingPlanProvider() == "" {
+				return ErrChannelMonitorAccountNotSupportable
+			}
+			return nil
+		}
+		if account.Platform == PlatformZhipu {
+			return ErrChannelMonitorAccountNotSupportable
+		}
+	case PlatformAnthropic:
+		if account.Type != AccountTypeOAuth && account.Type != AccountTypeSetupToken {
+			return ErrChannelMonitorAccountNotSupportable
+		}
+	case PlatformOpenAI:
+		if account.Type != AccountTypeOAuth {
+			return ErrChannelMonitorAccountNotSupportable
+		}
 	}
 	return nil
 }
@@ -69,11 +108,12 @@ func validateInterval(sec int) error {
 
 // validateEndpoint 校验 endpoint：
 //   - scheme 强制 https（拒绝 http，避免明文凭证 + 部分 SSRF 利用面）
-//   - 必须为 origin（无 path/query/fragment），防止用户填 https://api.openai.com/v1
-//     导致 joinURL 拼出 /v1/v1/chat/completions
+//   - 允许上游路径前缀（如 /anthropic），不允许 userinfo/query/fragment
 //   - hostname 不能是 localhost/metadata 等已知元数据 hostname
 //   - 解析所有 IP，任一落在 loopback/RFC1918/link-local/ULA 段即拒绝（防 SSRF）
 //
+// userinfo（https://user:pass@host）会把凭据写进 URL 并随错误日志回填，必须拒绝；
+// 它也无法被 joinURL 的路径前缀逻辑安全处理。
 // 错误信息不暴露具体 IP / hostname，避免泄露内网拓扑。
 func validateEndpoint(ep string) error {
 	ep = strings.TrimSpace(ep)
@@ -90,7 +130,7 @@ func validateEndpoint(ep string) error {
 	if u.Host == "" {
 		return ErrChannelMonitorInvalidEndpoint
 	}
-	if u.Path != "" && u.Path != "/" {
+	if u.User != nil {
 		return ErrChannelMonitorEndpointPath
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
@@ -110,8 +150,8 @@ func validateEndpoint(ep string) error {
 	return nil
 }
 
-// normalizeEndpoint 去除前后空白与末尾 `/`，保证存储统一为 origin。
-// validateEndpoint 已确保格式合法（仅 origin），这里只做最终归一化。
+// normalizeEndpoint 去除前后空白与末尾 `/`，保留上游路径前缀。
+// validateEndpoint 已确保格式合法，这里只做最终归一化。
 func normalizeEndpoint(ep string) string {
 	ep = strings.TrimSpace(ep)
 	ep = strings.TrimRight(ep, "/")

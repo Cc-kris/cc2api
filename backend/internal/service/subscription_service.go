@@ -1017,16 +1017,13 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
 			LimitUSD:        limit,
 			UsedUSD:         sub.DailyUsageUSD,
 			RemainingUSD:    limit - sub.DailyUsageUSD,
-			Percentage:      (sub.DailyUsageUSD / limit) * 100,
+			Percentage:      subscriptionUsagePercentage(sub.DailyUsageUSD, limit),
 			WindowStart:     *sub.DailyWindowStart,
 			ResetsAt:        resetsAt,
 			ResetsInSeconds: int64(time.Until(resetsAt).Seconds()),
 		}
 		if progress.Daily.RemainingUSD < 0 {
 			progress.Daily.RemainingUSD = 0
-		}
-		if progress.Daily.Percentage > 100 {
-			progress.Daily.Percentage = 100
 		}
 		if progress.Daily.ResetsInSeconds < 0 {
 			progress.Daily.ResetsInSeconds = 0
@@ -1041,16 +1038,13 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
 			LimitUSD:        limit,
 			UsedUSD:         sub.WeeklyUsageUSD,
 			RemainingUSD:    limit - sub.WeeklyUsageUSD,
-			Percentage:      (sub.WeeklyUsageUSD / limit) * 100,
+			Percentage:      subscriptionUsagePercentage(sub.WeeklyUsageUSD, limit),
 			WindowStart:     *sub.WeeklyWindowStart,
 			ResetsAt:        resetsAt,
 			ResetsInSeconds: int64(time.Until(resetsAt).Seconds()),
 		}
 		if progress.Weekly.RemainingUSD < 0 {
 			progress.Weekly.RemainingUSD = 0
-		}
-		if progress.Weekly.Percentage > 100 {
-			progress.Weekly.Percentage = 100
 		}
 		if progress.Weekly.ResetsInSeconds < 0 {
 			progress.Weekly.ResetsInSeconds = 0
@@ -1065,7 +1059,7 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
 			LimitUSD:        limit,
 			UsedUSD:         sub.MonthlyUsageUSD,
 			RemainingUSD:    limit - sub.MonthlyUsageUSD,
-			Percentage:      (sub.MonthlyUsageUSD / limit) * 100,
+			Percentage:      subscriptionUsagePercentage(sub.MonthlyUsageUSD, limit),
 			WindowStart:     *sub.MonthlyWindowStart,
 			ResetsAt:        resetsAt,
 			ResetsInSeconds: int64(time.Until(resetsAt).Seconds()),
@@ -1073,15 +1067,20 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
 		if progress.Monthly.RemainingUSD < 0 {
 			progress.Monthly.RemainingUSD = 0
 		}
-		if progress.Monthly.Percentage > 100 {
-			progress.Monthly.Percentage = 100
-		}
 		if progress.Monthly.ResetsInSeconds < 0 {
 			progress.Monthly.ResetsInSeconds = 0
 		}
 	}
 
 	return progress
+}
+
+func subscriptionUsagePercentage(used, limit float64) float64 {
+	// A zero budget is exhausted even before the first request.
+	if limit == 0 || used >= limit {
+		return 100
+	}
+	return (used / limit) * 100
 }
 
 // GetUserSubscriptionsWithProgress 获取用户所有订阅及进度

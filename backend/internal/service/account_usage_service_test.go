@@ -3,8 +3,11 @@ package service
 import (
 	"context"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 )
 
 type accountUsageCodexProbeRepo struct {
@@ -209,4 +212,113 @@ func TestBuildCodexUsageProgressFromExtra_ZerosExpiredWindow(t *testing.T) {
 			t.Fatalf("expected Utilization=0 for expired 7d window, got %v", progress.Utilization)
 		}
 	})
+}
+
+// windowStatsStartRepo 记录 getOpenAIUsage 查询窗口统计时传入的起点。
+type windowStatsStartRepo struct {
+	UsageLogRepository
+	mu     sync.Mutex
+	starts []time.Time
+}
+
+func (r *windowStatsStartRepo) GetAccountWindowStats(_ context.Context, _ int64, start time.Time) (*usagestats.AccountStats, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.starts = append(r.starts, start)
+	return &usagestats.AccountStats{Requests: int64(len(r.starts))}, nil
+}
+
+// TestCodexWindowStatsStart 覆盖 V09-AC204：Codex 5h/7d 的窗口起点在重置点位于未来时
+// 取 ResetsAt-window，nil 或已过期的重置点不穿越，回落到 now-window。
+func TestCodexWindowStatsStart(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	fiveHour := 5 * time.Hour
+	sevenDay := 7 * 24 * time.Hour
+
+	cases := []struct {
+		name       string
+		extra      map[string]any
+		wantStarts []time.Time
+	}{
+		{
+			name: "future resets anchor both windows",
+			extra: map[string]any{
+				"codex_5h_used_percent": 10.0,
+				"codex_5h_reset_at":     now.Add(2 * time.Hour).Format(time.RFC3339),
+				"codex_7d_used_percent": 20.0,
+				"codex_7d_reset_at":     now.Add(3 * 24 * time.Hour).Format(time.RFC3339),
+			},
+			wantStarts: []time.Time{
+				now.Add(2 * time.Hour).Add(-fiveHour),
+				now.Add(3 * 24 * time.Hour).Add(-sevenDay),
+			},
+		},
+		{
+			name: "nil resets fall back to now minus window",
+			extra: map[string]any{
+				"codex_5h_used_percent": 10.0,
+				"codex_7d_used_percent": 20.0,
+			},
+			wantStarts: []time.Time{now.Add(-fiveHour), now.Add(-sevenDay)},
+		},
+		{
+			name: "expired resets do not cross the boundary",
+			extra: map[string]any{
+				"codex_5h_used_percent": 10.0,
+				"codex_5h_reset_at":     now.Add(-time.Hour).Format(time.RFC3339),
+				"codex_7d_used_percent": 20.0,
+				"codex_7d_reset_at":     now.Add(-24 * time.Hour).Format(time.RFC3339),
+			},
+			wantStarts: []time.Time{now.Add(-fiveHour), now.Add(-sevenDay)},
+		},
+		{
+			name: "mixed future and expired resets",
+			extra: map[string]any{
+				"codex_5h_used_percent": 10.0,
+				"codex_5h_reset_at":     now.Add(90 * time.Minute).Format(time.RFC3339),
+				"codex_7d_used_percent": 20.0,
+				"codex_7d_reset_at":     now.Add(-time.Minute).Format(time.RFC3339),
+			},
+			wantStarts: []time.Time{
+				now.Add(90 * time.Minute).Add(-fiveHour),
+				now.Add(-sevenDay),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := &windowStatsStartRepo{}
+			svc := &AccountUsageService{usageLogRepo: repo}
+			account := &Account{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: tc.extra}
+
+			usage, err := svc.getOpenAIUsage(fixedNowContext(now), account, false)
+			if err != nil {
+				t.Fatalf("getOpenAIUsage() error = %v", err)
+			}
+
+			repo.mu.Lock()
+			got := append([]time.Time(nil), repo.starts...)
+			repo.mu.Unlock()
+			if len(got) != len(tc.wantStarts) {
+				t.Fatalf("window start count = %d, want %d (%v)", len(got), len(tc.wantStarts), got)
+			}
+			for i := range tc.wantStarts {
+				if !got[i].Equal(tc.wantStarts[i]) {
+					t.Errorf("window %d start = %s, want %s", i, got[i], tc.wantStarts[i])
+				}
+			}
+			if usage.FiveHour == nil || usage.FiveHour.WindowStats == nil || usage.SevenDay == nil || usage.SevenDay.WindowStats == nil {
+				t.Fatalf("expected window stats on both windows, got %#v", usage)
+			}
+		})
+	}
+}
+
+// fixedNowContext 注入固定时钟，让窗口起点断言不依赖真实时间。
+func fixedNowContext(now time.Time) context.Context {
+	return context.WithValue(context.Background(), codexWindowNowKey{}, now)
 }

@@ -5,15 +5,23 @@ import { expect, type Locator, type Page } from '@playwright/test'
  * real SPA: the returned locators are live page elements, never API payloads.
  */
 
+/**
+ * One data row selected by its text. DataTable (frontend/src/components/common/DataTable.vue)
+ * renders a real <tr> at desktop width and one bordered card per row below the
+ * 1024px breakpoint, so a `tr`-only locator silently matches nothing on mobile.
+ * Both projects must assert the same real content, hence the union.
+ */
+export function rowByText(page: Page, text: string | RegExp) {
+  const tableRow = page.locator('tr').filter({ hasText: text })
+  const card = page.locator('div.rounded-lg.border').filter({ hasText: text })
+  return tableRow.or(card)
+}
+
 export async function openGroupEdit(page: Page, name: string) {
   const search = page.getByRole('textbox', { name: /搜索分组|Search groups/i })
   await search.fill(name)
-  const row = page.locator('tr').filter({ hasText: name })
-  const card = page
-    .locator('div.rounded-lg.border')
-    .filter({ hasText: name })
-    .filter({ has: page.getByRole('button', { name: /编辑|Edit/i }) })
-  await row.or(card).getByRole('button', { name: /编辑|Edit/i }).first().click()
+  const row = rowByText(page, name)
+  await row.getByRole('button', { name: /编辑|Edit/i }).first().click()
   const dialog = page.getByRole('dialog').last()
   await expect(dialog).toBeVisible()
   return dialog
@@ -46,12 +54,8 @@ export async function openAccountEdit(page: Page, name: string) {
   const search = page.getByPlaceholder(/Search accounts|搜索账号/i)
   await search.fill(name)
   await search.press('Enter')
-  const row = page.locator('tr').filter({ hasText: name })
-  const card = page
-    .locator('div.rounded-lg.border')
-    .filter({ hasText: name })
-    .filter({ has: page.getByRole('button', { name: /编辑|Edit/i }) })
-  await row.or(card).getByRole('button', { name: /编辑|Edit/i }).first().click()
+  const row = rowByText(page, name)
+  await row.getByRole('button', { name: /编辑|Edit/i }).first().click()
   const dialog = page.getByRole('dialog').last()
   await expect(dialog).toBeVisible()
   return dialog
@@ -110,7 +114,7 @@ export async function openAccountTest(page: Page, name: string) {
   const search = page.getByPlaceholder(/Search accounts|搜索账号/i)
   await search.fill(name)
   await search.press('Enter')
-  const row = page.locator('tr').filter({ hasText: name }).first()
+  const row = rowByText(page, name).first()
   await expect(row).toBeVisible()
   await row.scrollIntoViewIfNeeded()
   await row.getByRole('button', { name: /更多|More/ }).first().click()

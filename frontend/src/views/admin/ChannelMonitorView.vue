@@ -28,17 +28,40 @@
           </template>
 
           <template #cell-provider="{ row }">
-            <span class="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium" :class="providerBadgeClass(row.provider)">
-              {{ providerLabel(row.provider) }}
-            </span>
+            <div class="flex flex-col items-start gap-1">
+              <span class="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium" :class="providerBadgeClass(row.provider)">
+                {{ providerLabel(row.provider) }}
+              </span>
+              <span class="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium" :class="modeBadgeClass(row.mode)">
+                {{ modeLabel(row.mode) }}
+              </span>
+            </div>
           </template>
 
           <template #cell-primary_model="{ row }">
-            <MonitorPrimaryModelCell :row="row" />
+            <div class="min-w-0 space-y-1">
+              <MonitorPrimaryModelCell :row="row" />
+              <MonitorQuotaView
+                v-if="row.mode === 'quota'"
+                :monitor="row"
+                :show-quota="showQuota"
+              />
+            </div>
           </template>
 
           <template #cell-availability_7d="{ row }">
-            <span class="text-sm text-gray-900 dark:text-gray-100">{{ formatAvailability(row) }}</span>
+            <div class="flex flex-col items-start">
+              <span
+                class="text-sm text-gray-900 dark:text-gray-100"
+                :title="availability7d(row).sampleHint ?? undefined"
+                data-testid="availability-value"
+              >{{ availability7d(row).text }}</span>
+              <span
+                v-if="availability7d(row).sampleHint"
+                class="text-[11px] text-gray-500 dark:text-gray-400"
+                data-testid="availability-sample-hint"
+              >{{ availability7d(row).sampleHint }}</span>
+            </div>
           </template>
 
           <template #cell-latency="{ row }">
@@ -53,8 +76,10 @@
             <MonitorActionsCell
               :row="row"
               :running="runningId === row.id"
+              :duplicating="duplicatingId === row.id"
               @run="handleRunNow"
               @edit="openEditDialog"
+              @duplicate="handleDuplicate"
               @delete="handleDelete"
             />
           </template>
@@ -141,23 +166,36 @@ import MonitorFormDialog from '@/components/admin/monitor/MonitorFormDialog.vue'
 import MonitorTemplateManagerDialog from '@/components/admin/monitor/MonitorTemplateManagerDialog.vue'
 import MonitorRunResultDialog from '@/components/admin/monitor/MonitorRunResultDialog.vue'
 import MonitorPrimaryModelCell from '@/components/admin/monitor/MonitorPrimaryModelCell.vue'
+import MonitorQuotaView from '@/components/admin/monitor/MonitorQuotaView.vue'
 import MonitorActionsCell from '@/components/admin/monitor/MonitorActionsCell.vue'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const showQuota = computed(() => appStore.cachedPublicSettings?.channel_monitor_show_quota ?? false)
+const monitorFormat = useChannelMonitorFormat()
 const {
   providerLabel,
   providerBadgeClass,
   formatLatency,
+  resolveAvailability,
   formatAvailability,
-} = useChannelMonitorFormat()
+} = monitorFormat
+const modeLabel = monitorFormat.modeLabel ?? ((mode: ChannelMonitor['mode']) => t(`monitorCommon.mode.${mode}`))
+const modeBadgeClass = monitorFormat.modeBadgeClass ?? (() => 'bg-gray-100 text-gray-800 dark:bg-dark-700 dark:text-gray-300')
+const availability7d = (row: ChannelMonitor) => {
+  if (typeof resolveAvailability === 'function') {
+    return resolveAvailability(row, 7)
+  }
+  return { text: formatAvailability(row), sampleHint: null }
+}
 
 const monitors = ref<ChannelMonitor[]>([])
 const loading = ref(false)
 const importingAccounts = ref(false)
 const runningId = ref<number | null>(null)
+const duplicatingId = ref<number | null>(null)
 const searchQuery = ref('')
 const providerFilter = ref<Provider | ''>('')
 const enabledFilter = ref<'' | 'true' | 'false'>('')
@@ -298,6 +336,20 @@ async function handleRunNow(row: ChannelMonitor) {
     appStore.showError(extractApiErrorMessage(err, t('admin.channelMonitor.runFailed')))
   } finally {
     runningId.value = null
+  }
+}
+
+async function handleDuplicate(row: ChannelMonitor) {
+  if (duplicatingId.value != null) return
+  duplicatingId.value = row.id
+  try {
+    const copy = await adminAPI.channelMonitor.duplicate(row.id)
+    appStore.showSuccess(t('admin.channelMonitor.duplicateSuccess', { name: copy.name }))
+    await reload()
+  } catch (err: unknown) {
+    appStore.showError(extractApiErrorMessage(err, t('admin.channelMonitor.duplicateFailed')))
+  } finally {
+    duplicatingId.value = null
   }
 }
 

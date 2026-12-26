@@ -42,7 +42,7 @@ func TestModelSquareHandlerAllowsFeatureOnLegacySalesPricingVersion(t *testing.T
 	require.Equal(t, int64(42), stub.userID)
 }
 
-func (s *modelSquareHandlerServiceStub) ListGroups(_ context.Context, userID int64) (*service.ModelSquareGroupsResult, error) {
+func (s *modelSquareHandlerServiceStub) ListGroups(_ context.Context, userID int64, _ string) (*service.ModelSquareGroupsResult, error) {
 	s.userID = userID
 	return s.groupsResult, s.err
 }
@@ -82,6 +82,26 @@ func TestModelSquareHandlerListGroupsContract(t *testing.T) {
 	require.True(t, ok, "data should be an object")
 	require.Contains(t, data, "groups")
 	require.Equal(t, updatedAt.Format(time.RFC3339), data["catalog_updated_at"])
+}
+
+func TestModelSquareHandlerEmptyArrays(t *testing.T) {
+	stub := &modelSquareHandlerServiceStub{
+		groupsResult: &service.ModelSquareGroupsResult{},
+		modelsResult: &service.ModelSquareModelsResult{GroupID: 12},
+	}
+	h := &ModelSquareHandler{service: stub, settings: modelSquareSettingsStub{enabled: true}}
+	recorder, ctx := modelSquareTestContext(http.MethodGet, "/api/v1/model-square/groups", true)
+	h.ListGroups(ctx)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"groups":[]`)
+	require.NotContains(t, recorder.Body.String(), `"groups":null`)
+
+	recorder, ctx = modelSquareTestContext(http.MethodGet, "/api/v1/model-square/groups/12/models", true)
+	ctx.Params = gin.Params{{Key: "group_id", Value: "12"}}
+	h.ListModels(ctx)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"items":[]`)
+	require.NotContains(t, recorder.Body.String(), `"items":null`)
 }
 
 func TestModelSquareHandlerListModelsParsesAndForwardsQuery(t *testing.T) {

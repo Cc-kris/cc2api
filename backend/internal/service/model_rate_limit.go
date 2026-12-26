@@ -5,11 +5,14 @@ import (
 	"maps"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 )
 
 const (
 	modelRateLimitsKey                 = "model_rate_limits"
 	antigravityGeminiModelRateLimitKey = "antigravity:gemini"
+	antigravityArgonModelRateLimitKey  = "antigravity:gemini:argon"
 	// anthropicFableRateLimitKey 是 Anthropic 7d_oi（Fable 专属 7d 窗口）限流的
 	// 家族级 scope：命中后所有 Fable 变体（含 [1m] 等后缀）都不再调度到该账号。
 	anthropicFableRateLimitKey = "claude-fable-5"
@@ -83,8 +86,9 @@ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context,
 		return a.grokModelQuotaRemaining(modelKey)
 	}
 	remaining := a.getRateLimitRemainingForKey(modelKey)
-	if isAntigravityFamilyRateLimited(a, modelKey) {
-		if familyRemaining := a.getRateLimitRemainingForKey(antigravityGeminiModelRateLimitKey); familyRemaining > remaining {
+	if a.Platform == PlatformAntigravity {
+		familyKey := antigravityFamilyRateLimitKey(a, modelKey)
+		if familyRemaining := a.getRateLimitRemainingForKey(familyKey); familyRemaining > remaining {
 			remaining = familyRemaining
 		}
 	}
@@ -118,19 +122,32 @@ func isAntigravityGeminiImageModel(model string) bool {
 }
 
 func isAntigravityFamilyRateLimited(a *Account, model string) bool {
-	return a.Platform == PlatformAntigravity && isAntigravityGeminiModel(model) &&
-		!isAntigravityGeminiImageModel(model) && model != antigravityGeminiModelRateLimitKey &&
-		a.isRateLimitActiveForKey(antigravityGeminiModelRateLimitKey)
+	return a != nil && a.Platform == PlatformAntigravity &&
+		a.isRateLimitActiveForKey(antigravityFamilyRateLimitKey(a, model))
 }
 
-func antigravityModelRateLimitKeys(model string) []string {
+func antigravityFamilyRateLimitKey(account *Account, model string) string {
+	if !isAntigravityGeminiModel(model) || isAntigravityGeminiImageModel(model) || model == antigravityGeminiModelRateLimitKey {
+		return ""
+	}
+	// Pro 的 Argon 各变体共用独立配额；其他套餐和未知套餐仍共享 Gemini 配额。
+	if account != nil && strings.EqualFold(strings.TrimSpace(antigravity.TierIDToPlanType(account.GetCredential("plan_type"))), "Pro") {
+		normalized := normalizeAntigravityModelName(model)
+		if normalized == "gemini-4-argon" || strings.HasPrefix(normalized, "gemini-4-argon-") {
+			return antigravityArgonModelRateLimitKey
+		}
+	}
+	return antigravityGeminiModelRateLimitKey
+}
+
+func antigravityModelRateLimitKeys(account *Account, model string) []string {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return nil
 	}
 	keys := []string{model}
-	if isAntigravityGeminiModel(model) && !isAntigravityGeminiImageModel(model) && model != antigravityGeminiModelRateLimitKey {
-		keys = append(keys, antigravityGeminiModelRateLimitKey)
+	if familyKey := antigravityFamilyRateLimitKey(account, model); familyKey != "" {
+		keys = append(keys, familyKey)
 	}
 	return keys
 }

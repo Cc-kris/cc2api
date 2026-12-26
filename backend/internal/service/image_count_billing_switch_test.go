@@ -57,6 +57,7 @@ func TestImageCountBillingAllowed(t *testing.T) {
 		PlatformGemini,
 		PlatformAnthropic,
 		PlatformAntigravity,
+		PlatformComposite,
 		PlatformGrok,
 		PlatformSeedace,
 		PlatformKimi,

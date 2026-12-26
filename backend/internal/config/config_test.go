@@ -107,6 +107,26 @@ func TestLoadTrustedProxiesFromConfigFile(t *testing.T) {
 	require.True(t, cfg.Server.TrustedProxiesConfigured)
 }
 
+func TestLoadProxyProbeURLs(t *testing.T) {
+	const endpoint = "https://trace.example.test/cdn-cgi/trace"
+	for _, parser := range []string{"chatgpt-trace", "unknown"} {
+		t.Run(parser, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			configFile := filepath.Join(t.TempDir(), "config.yaml")
+			body := "security:\n  proxy_probe:\n    urls:\n      - url: " + endpoint + "\n        parser: " + parser + "\n"
+			require.NoError(t, os.WriteFile(configFile, []byte(body), 0o600))
+			t.Setenv("CONFIG_FILE", configFile)
+			cfg, err := Load()
+			if parser == "unknown" {
+				require.ErrorContains(t, err, "security.proxy_probe.urls[0].parser: unknown parser")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []ProxyProbeURL{{URL: endpoint, Parser: parser}}, cfg.Security.ProxyProbe.URLs)
+		})
+	}
+}
+
 func TestNormalizeForwardedClientIPHeaders(t *testing.T) {
 	headers, err := NormalizeForwardedClientIPHeaders([]string{
 		" x-cdn-client-ip ",
@@ -460,6 +480,11 @@ func TestLoadDefaultUpstreamAllowlistAcceptsDomesticProviderDefaults(t *testing.
 		"https://api.moonshot.cn",
 		"https://open.bigmodel.cn/api/paas",
 		"https://api.deepseek.com",
+		"https://api.kimi.com/coding/v1/usages",
+		"https://api.kimi.ai/coding/v1/usages",
+		"https://api.kimi.ai:443/coding/v1/usages",
+		"https://open.bigmodel.cn/api/monitor/usage/quota/limit?type=2",
+		"https://api.z.ai/api/monitor/usage/quota/limit",
 	} {
 		t.Run(rawURL, func(t *testing.T) {
 			_, err := urlvalidator.ValidateHTTPSURL(rawURL, urlvalidator.ValidationOptions{
@@ -469,6 +494,25 @@ func TestLoadDefaultUpstreamAllowlistAcceptsDomesticProviderDefaults(t *testing.
 			})
 			require.NoError(t, err)
 		})
+	}
+}
+
+func TestMoonshotUpstreamAllowlist(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	opts := urlvalidator.ValidationOptions{AllowedHosts: cfg.Security.URLAllowlist.UpstreamHosts, RequireAllowlist: true}
+	for _, host := range []string{"api.moonshot.ai", "api.moonshot.cn"} {
+		require.Contains(t, opts.AllowedHosts, host)
+		_, err := urlvalidator.ValidateHTTPSURL("https://"+host+":443/v1", opts)
+		require.NoError(t, err)
+		for _, raw := range []string{
+			"http://" + host, "https://fake" + host, "https://proxy." + host,
+			"https://" + host + ".example.org", "https://" + host + "@127.0.0.1",
+		} {
+			_, err := urlvalidator.ValidateHTTPSURL(raw, opts)
+			require.Error(t, err, raw)
+		}
 	}
 }
 

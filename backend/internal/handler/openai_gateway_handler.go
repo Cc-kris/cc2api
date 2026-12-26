@@ -100,7 +100,12 @@ type grokMediaEligibilityProber interface {
 	ProbeMediaEligibility(ctx context.Context, accountID int64) (bool, string, error)
 }
 
-func openAICompatibleRequestPlatform(apiKey *service.APIKey) string {
+func openAICompatibleRequestPlatform(apiKey *service.APIKey, contexts ...context.Context) string {
+	if len(contexts) != 0 {
+		if platform, ok := service.ResolvedTargetPlatformFromContext(contexts[0]); ok && domain.UsesOpenAIGateway(platform) {
+			return platform
+		}
+	}
 	if apiKey != nil && apiKey.Group != nil {
 		// grok 与国产兼容供应商（kimi/zhipu/deepseek）保留原平台做精确调度，
 		// 其余经 [OI] 网关的平台归一为 openai（平台清单派生）。
@@ -334,7 +339,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
-	requestPlatform := openAICompatibleRequestPlatform(apiKey)
+	requestPlatform := openAICompatibleRequestPlatform(apiKey, c.Request.Context())
 	if requestPlatform == service.PlatformOpenAI && shouldFallbackOpenAIClientModel(reqModel) {
 		fallbackModel := ""
 		if h.gatewayService != nil {
@@ -624,6 +629,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				RequestPayloadHash:     requestPayloadHash,
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     usageChannelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 				StandaloneSearchQuote:  standaloneSearchQuote,
 				CyberBlocked:           cyberBlocked,
@@ -673,7 +679,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			service.OpenAIEndpointCapabilityResponses,
 			requireCompact,
 			false,
-			true,
+			!imageIntent,
 			requestPlatform,
 		)
 		if err != nil {
@@ -1094,8 +1100,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		zap.Any("group_id", apiKey.GroupID),
 	)
 
-	// 检查分组是否允许 /v1/messages 调度
-	if apiKey.Group != nil && !apiKey.Group.AllowMessagesDispatch {
+	// 检查分组是否允许 /v1/messages 调度（Grok/国产分组豁免，见 helper 注释）
+	if !allowOpenAICompatibleMessagesDispatch(c, apiKey) {
 		h.anthropicErrorResponse(c, http.StatusForbidden, "permission_error",
 			"This group does not allow /v1/messages dispatch")
 		return
@@ -1132,7 +1138,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
-	requestPlatform := openAICompatibleRequestPlatform(apiKey)
+	requestPlatform := openAICompatibleRequestPlatform(apiKey, c.Request.Context())
 	routingModel := service.NormalizeOpenAICompatRequestedModel(reqModel)
 	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModel(apiKey, reqModel)
 	reqStream := gjson.GetBytes(body, "stream").Bool()
@@ -1297,10 +1303,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			forwardCtx := c.Request.Context()
-			if maxEffort, mappings, overLimit, ok := openAIReasoningEffortPolicyForRequest(apiKey); ok {
-				forwardCtx = service.WithOpenAIReasoningEffortPolicy(forwardCtx, maxEffort, mappings, overLimit)
-			}
+			forwardCtx := withOpenAIReasoningEffortPolicyForRequest(c.Request.Context(), apiKey)
 			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
 		var cyberBlockBodyMsg []byte
@@ -1463,6 +1466,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				RequestPayloadHash:     requestPayloadHash,
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     channelMappingMsg.ToUsageFields(reqModel, result.UpstreamModel),
+				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 				CyberBlocked:           cyberBlocked,
 			}); err != nil {
@@ -2170,6 +2174,10 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 // ResponsesWebSocket handles OpenAI Responses API WebSocket ingress endpoint
 // GET /openai/v1/responses (Upgrade: websocket)
 func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+	h.ResponsesWebSocketWithCompositeRouting(c, nil)
+}
+
+func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Context, resolve func(context.Context, *service.APIKey, string, string) (context.Context, error)) {
 	if !isOpenAIWSUpgradeRequest(c.Request) {
 		h.errorResponse(c, http.StatusUpgradeRequired, "invalid_request_error", "WebSocket upgrade required (Upgrade: websocket)")
 		return
@@ -2273,6 +2281,25 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "model is required in first response.create payload")
 		return
 	}
+	if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
+		if resolve == nil {
+			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "composite routing is unavailable")
+			return
+		}
+		resolved, resolveErr := resolve(ctx, apiKey, reqModel, service.CompositeRouteEndpointResponses)
+		if resolveErr != nil {
+			status, message, reason := compositeGatewayError(resolveErr)
+			writeCompositeWSRoutingError(ctx, wsConn, status, message, reason)
+			return
+		}
+		platform, _ := service.ResolvedTargetPlatformFromContext(resolved)
+		if !domain.UsesOpenAIGateway(platform) {
+			writeCompositeWSRoutingError(ctx, wsConn, http.StatusBadRequest, "The resolved provider does not support Responses WebSocket", "")
+			return
+		}
+		ctx = resolved
+		c.Request = c.Request.WithContext(ctx)
+	}
 	previousResponseID := strings.TrimSpace(gjson.GetBytes(firstMessage, "previous_response_id").String())
 	previousResponseIDKind := service.ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	if previousResponseID != "" && previousResponseIDKind == service.OpenAIPreviousResponseIDKindMessageID {
@@ -2294,7 +2321,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 
-	if service.IsImageGenerationPermissionIntentForPlatform("/v1/responses", reqModel, firstMessage, openAICompatibleRequestPlatform(apiKey)) && !service.GroupAllowsImageGeneration(apiKey.Group) {
+	if service.IsImageGenerationPermissionIntentForPlatform("/v1/responses", reqModel, firstMessage, openAICompatibleRequestPlatform(apiKey, c.Request.Context())) && !service.GroupAllowsImageGeneration(apiKey.Group) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.ImageGenerationPermissionMessage())
 		return
 	}
@@ -2363,7 +2390,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 		}
 		if !service.GroupAllowsImageGeneration(apiKey.Group) {
-			requestPlatform := openAICompatibleRequestPlatform(apiKey)
+			requestPlatform := openAICompatibleRequestPlatform(apiKey, c.Request.Context())
 			if service.IsImageGenerationPermissionIntentForPlatform("/v1/responses", model, payload, requestPlatform) {
 				return true
 			}
@@ -2429,7 +2456,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	requestPlatform := openAICompatibleRequestPlatform(apiKey)
+	requestPlatform := openAICompatibleRequestPlatform(apiKey, c.Request.Context())
 	if err := h.billingCacheService.CheckBillingEligibility(ctx, apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		reqLog.Info("openai.websocket_billing_eligibility_check_failed", zap.Error(err))
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
@@ -2501,6 +2528,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	previousResponseCanMove := !toolCoverage.HasFunctionCallOutput || toolCoverage.ContextCoversAllCallIDs
 	canSwitchAccountSilently := previousResponseID == "" && previousResponseCanMove
 	ordinaryNativeImageWS := isOrdinaryNativeImage(firstMessage, reqModel, codexRouteWS)
+	useTokenCostWS := !codexImageExtensionCandidateWS && codexDecisionWS.Execution != service.CodexImageExecutionHostedImage && !ordinaryNativeImageWS && !service.IsImageGenerationIntentForPlatform("/v1/responses", reqModel, firstMessage, requestPlatform)
 	selectionTransportWS := service.OpenAIUpstreamTransportResponsesWebsocketV2
 	if requestPlatform == service.PlatformGrok {
 		selectionTransportWS = service.OpenAIUpstreamTransportHTTPSSE
@@ -2537,7 +2565,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			requiredCapabilityWS,
 			false,
 			previousResponseCanMove,
-			true,
+			useTokenCostWS,
 			requestPlatform,
 		)
 		if err != nil && previousResponseID == "" && requestPlatform == service.PlatformOpenAI && selectionTransportWS == service.OpenAIUpstreamTransportResponsesWebsocketV2 {
@@ -2555,7 +2583,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				requiredCapabilityWS,
 				false,
 				true,
-				true,
+				useTokenCostWS,
 				requestPlatform,
 			)
 			if err == nil {
@@ -2725,7 +2753,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		completedWSTurns := 0
-		maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit, _ := openAIReasoningEffortPolicyForRequest(apiKey)
+		maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit, _ := openAIReasoningEffortPolicyForRequest(c.Request.Context(), apiKey)
 		hooks := &service.OpenAIWSIngressHooks{
 			InitialRequestModel:         reqModel,
 			MaxReasoningEffort:          maxReasoningEffort,
@@ -2751,6 +2779,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				if model == "" {
 					model = reqModel
+				}
+				if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite && model != reqModel {
+					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "model changed; reconnect to resolve a new route", nil)
 				}
 				if turnFamily := classifyWSRouteFamily(payload, model); turnFamily != wsRouteFamily {
 					reqLog.Info("openai.websocket_route_family_changed",
@@ -2902,6 +2933,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						RequestPayloadHash:     service.HashUsageRequestPayload(firstMessage),
 						APIKeyService:          h.apiKeyService,
 						ChannelUsageFields:     usageChannelMappingWS.ToUsageFields(reqModel, result.UpstreamModel),
+						RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
 						UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 						CyberBlocked:           cyberBlocked,
 					}); err != nil {
@@ -3168,6 +3200,7 @@ func (h *OpenAIGatewayHandler) tryFallbackOpenAIWebSocketIngressToHTTP(
 				RequestPayloadHash:     usageRequestPayloadHash,
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     usageChannelMapping.ToUsageFields(requestedModel, result.UpstreamModel),
+				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, requestedModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 				CyberBlocked:           cyberBlocked,
 			}); err != nil && reqLog != nil {

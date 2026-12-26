@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -61,15 +62,19 @@ type ChannelMonitorRunner struct {
 	// 防止单次检测耗时 > interval 时同一 monitor 被并发执行。
 	inFlight   map[int64]struct{}
 	inFlightMu sync.Mutex
+
+	// jitterSource 允许测试固定抖动随机源；nil 时使用 uniformJitter。
+	jitterSource monitorJitterSource
 }
 
 // scheduledMonitor 单个监控的运行时上下文。
 type scheduledMonitor struct {
-	id       int64
-	name     string
-	mode     string
-	interval time.Duration
-	cancel   context.CancelFunc
+	id            int64
+	name          string
+	mode          string
+	interval      time.Duration
+	jitterSeconds int
+	cancel        context.CancelFunc
 }
 
 // NewChannelMonitorRunner 构造调度器。Start 在 wire 中调用一次。
@@ -123,19 +128,19 @@ func (r *ChannelMonitorRunner) Start() {
 }
 
 // Schedule 为指定监控创建（或重置）独立定时任务。
-//   - m.Enabled=false → 等同于 Unschedule(m.ID)
+//   - m.Enabled=false 或 APIKeyDecryptFailed=true → 等同于 Unschedule(m.ID)
 //   - 已存在的任务会先被取消再重建（适用于 IntervalSeconds 变更场景）
 //   - 新任务立即触发首次检测，之后按 IntervalSeconds 周期触发
 func (r *ChannelMonitorRunner) Schedule(m *ChannelMonitor) {
 	if r == nil || m == nil {
 		return
 	}
-	if !m.Enabled {
+	if !m.Enabled || m.APIKeyDecryptFailed {
 		r.Unschedule(m.ID)
 		return
 	}
-	interval := time.Duration(m.IntervalSeconds) * time.Second
-	if interval <= 0 {
+	baseInterval := time.Duration(m.IntervalSeconds) * time.Second
+	if baseInterval <= 0 {
 		// Create/Update 已通过 validateInterval 校验区间，正常路径不可能到这里。
 		// 真触发说明数据库中存在违反约束的数据或校验链路有 bug，记 Error 暴露问题。
 		slog.Error("channel_monitor: skip schedule for invalid interval",
@@ -163,11 +168,12 @@ func (r *ChannelMonitorRunner) Schedule(m *ChannelMonitor) {
 	}
 	ctx, cancel := context.WithCancel(r.parentCtx)
 	task := &scheduledMonitor{
-		id:       m.ID,
-		name:     m.Name,
-		mode:     defaultMonitorMode(m.Mode),
-		interval: interval,
-		cancel:   cancel,
+		id:            m.ID,
+		name:          m.Name,
+		mode:          defaultMonitorMode(m.Mode),
+		interval:      baseInterval,
+		jitterSeconds: m.JitterSeconds,
+		cancel:        cancel,
 	}
 	r.tasks[m.ID] = task
 	r.wg.Add(1)
@@ -221,18 +227,27 @@ func (r *ChannelMonitorRunner) runScheduled(ctx context.Context, task *scheduled
 		r.fire(ctx, task)
 	}
 
-	ticker := time.NewTicker(task.interval)
-	defer ticker.Stop()
+	// 每轮重新计算间隔，使 jitter 逐次生效；jitter=0 时退化为固定间隔。
+	timer := time.NewTimer(r.nextInterval(task))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			if task.mode == MonitorModeActive {
 				r.fire(ctx, task)
 			}
+			timer.Reset(r.nextInterval(task))
 		}
 	}
+}
+
+// nextInterval 返回本轮应等待的时长。jitter 由 task.jitterSeconds 与
+// runner 的随机源共同决定，测试可注入固定源。
+func (r *ChannelMonitorRunner) nextInterval(task *scheduledMonitor) time.Duration {
+	base := int(task.interval / time.Second)
+	return jitteredMonitorInterval(base, task.jitterSeconds, r.jitterSource)
 }
 
 // fire 提交一次检测到 worker 池。功能开关关闭时跳过本次（不取消任务，
@@ -275,7 +290,7 @@ func (r *ChannelMonitorRunner) releaseInFlight(id int64) {
 	r.inFlightMu.Unlock()
 }
 
-// runOne 执行单个监控的检测。所有错误只记日志，不熔断。
+// runOne 执行单个监控的检测。普通错误只记日志；API key 解密失败会撤销任务。
 // 任务结束时（含 panic recover）必须释放 in-flight 槽。
 func (r *ChannelMonitorRunner) runOne(id int64, name string) {
 	ctx, cancel := context.WithTimeout(context.Background(), monitorRequestTimeout+monitorPingTimeout+monitorRunOneBuffer)
@@ -291,6 +306,11 @@ func (r *ChannelMonitorRunner) runOne(id int64, name string) {
 	}()
 
 	if _, err := r.svc.RunCheck(ctx, id); err != nil {
+		if errors.Is(err, ErrChannelMonitorAPIKeyDecryptFailed) {
+			// 密钥密文无法解密（换过加密密钥/数据损坏）：重试不会自愈，
+			// 撤销任务直到管理员用新密钥重新保存，避免每轮空转并按次写失败记录。
+			r.Unschedule(id)
+		}
 		slog.Warn("channel_monitor: run check failed",
 			"monitor_id", id, "name", name, "error", err)
 	}

@@ -37,6 +37,10 @@ func RegisterGatewayRoutes(
 	opsErrorLogger := handler.OpsErrorLoggerMiddleware(opsService)
 	endpointNorm := handler.InboundEndpointMiddleware()
 
+	compositeJSON := func(endpoint string, next gin.HandlerFunc) gin.HandlerFunc {
+		return resolveCompositeJSON(h.Gateway, endpoint, next)
+	}
+
 	// 未分组 Key 拦截中间件（按协议格式区分错误响应）
 	requireGroupAnthropic := middleware.RequireGroupAssignment(settingService, middleware.AnthropicErrorWriter)
 	requireGroupGoogle := middleware.RequireGroupAssignment(settingService, middleware.GoogleErrorWriter)
@@ -56,6 +60,7 @@ func RegisterGatewayRoutes(
 			c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "not_found_error", "message": "Images API is not supported for this platform"}})
 		}
 	}
+	compositeImages := resolveCompositeImages(h.Gateway, imagesHandler)
 	videoGenerationHandler := func(c *gin.Context) {
 		if getGroupPlatform(c) == service.PlatformGrok {
 			h.OpenAIGateway.GrokVideoGeneration(c)
@@ -80,8 +85,12 @@ func RegisterGatewayRoutes(
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "not_found_error", "message": "Videos API is not supported for this platform"}})
 	}
+	compositeVideoGeneration := compositeJSON(service.CompositeRouteEndpointAny, videoGenerationHandler)
+	compositeVideoEdit := compositeJSON(service.CompositeRouteEndpointAny, videoEditHandler)
+	compositeVideoExtension := compositeJSON(service.CompositeRouteEndpointAny, videoExtensionHandler)
 	videoStatusHandler := func(c *gin.Context) {
-		if getGroupPlatform(c) == service.PlatformGrok {
+		platform := getGroupPlatform(c)
+		if platform == service.PlatformGrok || (platform == service.PlatformComposite && strings.TrimSpace(c.Param("request_id")) != "") {
 			h.OpenAIGateway.GrokVideoStatus(c)
 			return
 		}
@@ -89,7 +98,8 @@ func RegisterGatewayRoutes(
 		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "not_found_error", "message": "Videos API is not supported for this platform"}})
 	}
 	videoContentHandler := func(c *gin.Context) {
-		if getGroupPlatform(c) == service.PlatformGrok {
+		platform := getGroupPlatform(c)
+		if platform == service.PlatformGrok || (platform == service.PlatformComposite && strings.TrimSpace(c.Param("request_id")) != "") {
 			h.OpenAIGateway.GrokVideoContent(c)
 			return
 		}
@@ -113,15 +123,31 @@ func RegisterGatewayRoutes(
 				})
 				return
 			}
-			// Native Responses input-token preflight: only OpenAI-gateway platforms
-			// (OpenAI/Grok/CN providers) may reach the dedicated handler. Other
-			// platforms fall through to their own Responses handler.
-			if service.IsOpenAIResponsesInputTokensRequestPath(c) && isOpenAICompatiblePlatform(c) {
+			next(c)
+		}
+	}
+
+	responsesHandler := func(c *gin.Context) {
+		if isOpenAICompatiblePlatform(c) {
+			if service.IsOpenAIResponsesInputTokensRequestPath(c) {
 				h.OpenAIGateway.ResponsesInputTokens(c)
 				return
 			}
-			next(c)
+			h.OpenAIGateway.Responses(c)
+			return
 		}
+		h.Gateway.Responses(c)
+	}
+	compositeResponses := compositeJSON(service.CompositeRouteEndpointResponses, responsesHandler)
+	chatHandler := compositeJSON(service.CompositeRouteEndpointChatCompletions, func(c *gin.Context) {
+		if isOpenAICompatiblePlatform(c) {
+			h.OpenAIGateway.ChatCompletions(c)
+			return
+		}
+		h.Gateway.ChatCompletions(c)
+	})
+	responsesWS := func(c *gin.Context) {
+		h.OpenAIGateway.ResponsesWebSocketWithCompositeRouting(c, h.Gateway.ResolveCompositeRoute)
 	}
 
 	// GET /models/:model 与 /v1/models/:model 共用同一中间件链和同一处理器，
@@ -139,17 +165,17 @@ func RegisterGatewayRoutes(
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.Use(requireGroupAnthropic)
 	{
-		// /v1/messages: auto-route based on group platform
-		gateway.POST("/messages", func(c *gin.Context) {
+		// /v1/messages: auto-route based on the resolved or ordinary group platform.
+		gateway.POST("/messages", compositeJSON(service.CompositeRouteEndpointMessages, func(c *gin.Context) {
 			if isOpenAICompatiblePlatform(c) {
 				h.OpenAIGateway.Messages(c)
 				return
 			}
 			h.Gateway.Messages(c)
-		})
+		}))
 		// /v1/messages/count_tokens: Grok estimates locally; OpenAI uses the
 		// Anthropic-compatible Responses input_tokens bridge.
-		gateway.POST("/messages/count_tokens", func(c *gin.Context) {
+		gateway.POST("/messages/count_tokens", compositeJSON(service.CompositeRouteEndpointCountTokens, func(c *gin.Context) {
 			switch getGroupPlatform(c) {
 			case service.PlatformGrok:
 				h.OpenAIGateway.GrokCountTokens(c)
@@ -159,10 +185,10 @@ func RegisterGatewayRoutes(
 				return
 			}
 			h.Gateway.CountTokens(c)
-		})
+		}))
 		gateway.GET("/models/:model", h.Gateway.ModelsRetrieve)
 		gateway.GET("/models", func(c *gin.Context) {
-			if isOpenAICompatiblePlatform(c) && strings.TrimSpace(c.Query("client_version")) != "" {
+			if (getGroupPlatform(c) == service.PlatformComposite || isOpenAICompatiblePlatform(c)) && strings.TrimSpace(c.Query("client_version")) != "" {
 				h.OpenAIGateway.CodexModels(c)
 				return
 			}
@@ -170,51 +196,32 @@ func RegisterGatewayRoutes(
 		})
 		gateway.GET("/usage", h.Gateway.Usage)
 		// OpenAI Responses API: auto-route based on group platform
-		gateway.POST("/responses", func(c *gin.Context) {
-			if isOpenAICompatiblePlatform(c) {
-				h.OpenAIGateway.Responses(c)
-				return
-			}
-			h.Gateway.Responses(c)
-		})
-		gateway.POST("/responses/*subpath", guardResponsesSubpath(func(c *gin.Context) {
-			if isOpenAICompatiblePlatform(c) {
-				h.OpenAIGateway.Responses(c)
-				return
-			}
-			h.Gateway.Responses(c)
-		}))
+		gateway.POST("/responses", compositeResponses)
+		gateway.POST("/responses/*subpath", guardResponsesSubpath(compositeResponses))
 		gateway.POST("/alpha/search", textBodyLimit, h.OpenAIGateway.AlphaSearch)
 		gateway.POST("/x_search", h.OpenAIGateway.XSearch)
 		gateway.POST("/web_search", h.OpenAIGateway.XSearch)
-		gateway.GET("/responses", h.OpenAIGateway.ResponsesWebSocket)
-		// OpenAI Chat Completions API: auto-route based on group platform
-		gateway.POST("/chat/completions", func(c *gin.Context) {
-			if isOpenAICompatiblePlatform(c) {
-				h.OpenAIGateway.ChatCompletions(c)
-				return
-			}
-			h.Gateway.ChatCompletions(c)
-		})
+		gateway.GET("/responses", responsesWS)
+		gateway.POST("/chat/completions", chatHandler)
 		// OpenAI Embeddings API: only OpenAI-platform groups; other platforms get 404.
-		gateway.POST("/embeddings", textBodyLimit, func(c *gin.Context) {
+		gateway.POST("/embeddings", textBodyLimit, compositeJSON(service.CompositeRouteEndpointEmbeddings, func(c *gin.Context) {
 			if getGroupPlatform(c) != service.PlatformOpenAI {
 				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
 				c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"type": "not_found_error", "message": "Embeddings API is not supported for this platform"}})
 				return
 			}
 			h.OpenAIGateway.Embeddings(c)
-		})
-		gateway.POST("/images/generations", imagesHandler)
-		gateway.POST("/images/edits", imagesHandler)
+		}))
+		gateway.POST("/images/generations", compositeImages)
+		gateway.POST("/images/edits", compositeImages)
 		gateway.POST("/images/generations/async", h.AsyncImage.Submit)
 		gateway.POST("/images/edits/async", h.AsyncImage.Submit)
 		gateway.GET("/images/tasks/:task_id", h.AsyncImage.Get)
-		gateway.POST("/videos/generations", videoGenerationHandler)
+		gateway.POST("/videos/generations", compositeVideoGeneration)
 		// OpenAI 视频协议以 POST /videos 创建任务，与 /videos/generations 等价。
-		gateway.POST("/videos", videoGenerationHandler)
-		gateway.POST("/videos/edits", videoEditHandler)
-		gateway.POST("/videos/extensions", videoExtensionHandler)
+		gateway.POST("/videos", compositeVideoGeneration)
+		gateway.POST("/videos/edits", compositeVideoEdit)
+		gateway.POST("/videos/extensions", compositeVideoExtension)
 		gateway.GET("/videos/:request_id", videoStatusHandler)
 		gateway.GET("/videos/:request_id/content", videoContentHandler)
 		gateway.GET("/videos/generations/:request_id", videoStatusHandler)
@@ -264,44 +271,30 @@ func RegisterGatewayRoutes(
 	}
 
 	// OpenAI Responses API（不带v1前缀的别名）— auto-route based on group platform
-	responsesHandler := func(c *gin.Context) {
-		if isOpenAICompatiblePlatform(c) {
-			h.OpenAIGateway.Responses(c)
-			return
-		}
-		h.Gateway.Responses(c)
-	}
-	r.POST("/responses", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, responsesHandler)
-	r.POST("/responses/*subpath", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, guardResponsesSubpath(responsesHandler))
-	r.GET("/responses", bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, h.OpenAIGateway.ResponsesWebSocket)
+	r.POST("/responses", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, compositeResponses)
+	r.POST("/responses/*subpath", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, guardResponsesSubpath(compositeResponses))
+	r.GET("/responses", bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, responsesWS)
 	r.POST("/alpha/search", textBodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, h.OpenAIGateway.AlphaSearch)
 	codexDirect := r.Group("/backend-api/codex")
 	codexDirect.Use(bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic)
 	{
 		codexDirect.GET("/models", h.OpenAIGateway.CodexModels)
-		codexDirect.POST("/responses", responsesHandler)
-		codexDirect.POST("/responses/*subpath", guardResponsesSubpath(responsesHandler))
+		codexDirect.POST("/responses", compositeResponses)
+		codexDirect.POST("/responses/*subpath", guardResponsesSubpath(compositeResponses))
 		codexDirect.POST("/alpha/search", textBodyLimit, h.OpenAIGateway.AlphaSearch)
-		codexDirect.GET("/responses", h.OpenAIGateway.ResponsesWebSocket)
+		codexDirect.GET("/responses", responsesWS)
 	}
-	// OpenAI Chat Completions API（不带v1前缀的别名）— auto-route based on group platform
-	r.POST("/chat/completions", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, func(c *gin.Context) {
-		if isOpenAICompatiblePlatform(c) {
-			h.OpenAIGateway.ChatCompletions(c)
-			return
-		}
-		h.Gateway.ChatCompletions(c)
-	})
-	r.POST("/images/generations", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, imagesHandler)
+	r.POST("/chat/completions", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, chatHandler)
+	r.POST("/images/generations", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, compositeImages)
 	r.POST("/images/generations/async", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, h.AsyncImage.Submit)
 	r.POST("/x_search", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, h.OpenAIGateway.XSearch)
-	r.POST("/images/edits", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, imagesHandler)
+	r.POST("/images/edits", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, compositeImages)
 	r.POST("/images/edits/async", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, h.AsyncImage.Submit)
 	r.GET("/images/tasks/:task_id", bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, h.AsyncImage.Get)
-	r.POST("/videos/generations", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, videoGenerationHandler)
-	r.POST("/videos", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, videoGenerationHandler)
-	r.POST("/videos/edits", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, videoEditHandler)
-	r.POST("/videos/extensions", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, videoExtensionHandler)
+	r.POST("/videos/generations", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, compositeVideoGeneration)
+	r.POST("/videos", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, compositeVideoGeneration)
+	r.POST("/videos/edits", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, compositeVideoEdit)
+	r.POST("/videos/extensions", bodyLimit, largeRequestLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, compositeVideoExtension)
 	r.GET("/videos/:request_id", bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, videoStatusHandler)
 	r.GET("/videos/:request_id/content", bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), requireGroupAnthropic, videoContentHandler)
 
@@ -345,8 +338,13 @@ func RegisterGatewayRoutes(
 // getGroupPlatform extracts the group platform from the API Key stored in context.
 func getGroupPlatform(c *gin.Context) string {
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
-	if !ok || apiKey.Group == nil {
+	if !ok || apiKey == nil || apiKey.Group == nil {
 		return ""
+	}
+	if apiKey.Group.Platform == service.PlatformComposite {
+		if platform, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context()); ok {
+			return platform
+		}
 	}
 	return apiKey.Group.Platform
 }

@@ -237,6 +237,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	account *Account,
 	token string,
 	firstClientMessage []byte,
+	firstTurnStartedAt time.Time,
 	hooks *OpenAIWSIngressHooks,
 	wsDecision OpenAIWSProtocolDecision,
 ) error {
@@ -255,12 +256,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	requestModel := strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String())
 	requestPreviousResponseID := strings.TrimSpace(gjson.GetBytes(firstClientMessage, "previous_response_id").String())
 	logOpenAIWSV2Passthrough(
-		"relay_start account_id=%d model=%s previous_response_id=%s first_message_type=%s first_message_bytes=%d",
-		account.ID,
-		truncateOpenAIWSLogValue(requestModel, openAIWSLogValueMaxLen),
-		truncateOpenAIWSLogValue(requestPreviousResponseID, openAIWSIDValueMaxLen),
-		openaiwsv2RelayMessageTypeName(coderws.MessageText),
-		len(firstClientMessage),
+		"%s",
+		openAIWSV2PassthroughRelayStartLogMessage(account.ID, requestModel, requestPreviousResponseID, firstClientMessage),
 	)
 
 	// Apply OpenAI Fast Policy on the first response.create frame. Subsequent
@@ -537,10 +534,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		UpstreamConn:       upstreamFrameConn,
 		FirstClientMessage: firstClientMessage,
 		Options: openaiwsv2.RelayOptions{
-			WriteTimeout:      s.openAIWSWriteTimeout(),
-			IdleTimeout:       s.openAIWSPassthroughIdleTimeout(),
-			FirstMessageType:  coderws.MessageText,
-			IsFirstTokenEvent: openAIWSFirstTokenEventFunc(s.openAITTFTMode(ctx)),
+			WriteTimeout:       s.openAIWSWriteTimeout(),
+			IdleTimeout:        s.openAIWSPassthroughIdleTimeout(),
+			FirstMessageType:   coderws.MessageText,
+			FirstTurnStartedAt: firstTurnStartedAt,
+			IsFirstTokenEvent:  openAIWSFirstTokenEventFunc(s.openAITTFTMode(ctx)),
 			TakeNextTurnStartedAt: func() time.Time {
 				startedAt := acceptedTurnStartedAt.Swap(nil)
 				if startedAt == nil {
@@ -558,7 +556,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
 				turnNo := int(completedTurns.Add(1))
 				turnResult := &OpenAIForwardResult{
-					RequestID: turn.RequestID,
+					RequestID:        turn.RequestID,
+					RequestStartedAt: turn.RequestStartedAt,
 					Usage: OpenAIUsage{
 						InputTokens:              turn.Usage.InputTokens,
 						ImageInputTokens:         turn.Usage.ImageInputTokens,
@@ -580,7 +579,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					"relay_turn_completed account_id=%d turn=%d request_id=%s terminal_event=%s duration_ms=%d first_token_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d",
 					account.ID,
 					turnNo,
-					truncateOpenAIWSLogValue(turnResult.RequestID, openAIWSIDValueMaxLen),
+					summarizeOptionalOpenAIWSIdentifierForLog(turnResult.RequestID),
 					truncateOpenAIWSLogValue(turn.TerminalEventType, openAIWSLogValueMaxLen),
 					turnResult.Duration.Milliseconds(),
 					openAIWSFirstTokenMsForLog(turnResult.FirstTokenMs),
@@ -640,7 +639,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		logOpenAIWSV2Passthrough(
 			"relay_completed account_id=%d request_id=%s terminal_event=%s duration_ms=%d c2u_frames=%d u2c_frames=%d dropped_frames=%d turns=%d",
 			account.ID,
-			truncateOpenAIWSLogValue(result.RequestID, openAIWSIDValueMaxLen),
+			summarizeOptionalOpenAIWSIdentifierForLog(result.RequestID),
 			truncateOpenAIWSLogValue(relayResult.TerminalEventType, openAIWSLogValueMaxLen),
 			result.Duration.Milliseconds(),
 			relayResult.ClientToUpstreamFrames,
@@ -773,6 +772,17 @@ func openAIWSFirstTokenMsForLog(firstTokenMs *int) int {
 		return -1
 	}
 	return *firstTokenMs
+}
+
+func openAIWSV2PassthroughRelayStartLogMessage(accountID int64, model, previousResponseID string, firstClientMessage []byte) string {
+	return fmt.Sprintf(
+		"relay_start account_id=%d model=%s previous_response_id=%s first_message_type=%s first_message_bytes=%d",
+		accountID,
+		truncateOpenAIWSLogValue(model, openAIWSLogValueMaxLen),
+		summarizeOptionalOpenAIWSIdentifierForLog(previousResponseID),
+		openaiwsv2RelayMessageTypeName(coderws.MessageText),
+		len(firstClientMessage),
+	)
 }
 
 func logOpenAIWSV2Passthrough(format string, args ...any) {

@@ -39,7 +39,12 @@ func TestS3BackupAggregateFileRetries(t *testing.T) {
 					if err != nil || !bytes.Equal(prefix, payload[:1024]) {
 						t.Errorf("first partial body: %v", err)
 					}
-					conn, _, err := w.(http.Hijacker).Hijack()
+					hj, ok := w.(http.Hijacker)
+					if !ok {
+						t.Error("response writer does not implement http.Hijacker")
+						return
+					}
+					conn, _, err := hj.Hijack()
 					if err != nil {
 						t.Error(err)
 						return
@@ -80,7 +85,7 @@ func TestS3BackupAggregateFileRetries(t *testing.T) {
 			})
 			file, err := os.CreateTemp(t.TempDir(), "aggregate-*.gz")
 			require.NoError(t, err)
-			defer file.Close()
+			defer func() { _ = file.Close() }()
 			_, err = file.Write(payload)
 			require.NoError(t, err)
 			_, err = file.Seek(0, io.SeekStart)

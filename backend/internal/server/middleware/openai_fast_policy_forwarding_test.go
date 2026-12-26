@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,17 +24,7 @@ func TestAPIKeyAuthAppliesUserLevelBlockOpenAIFastPolicyToUpstream(t *testing.T)
 	gin.SetMode(gin.TestMode)
 
 	upstreamBodies := make(chan []byte, 4)
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, "read request body", http.StatusInternalServerError)
-			return
-		}
-		upstreamBodies <- body
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"resp_test","object":"response","model":"gpt-5","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
-	}))
-	defer upstreamServer.Close()
+	upstream := &openAIFastPolicyForwardingHTTPUpstream{bodies: upstreamBodies}
 
 	settings := &service.OpenAIFastPolicySettings{
 		Rules: []service.OpenAIFastPolicyRule{
@@ -56,7 +48,7 @@ func TestAPIKeyAuthAppliesUserLevelBlockOpenAIFastPolicyToUpstream(t *testing.T)
 	}, cfg)
 	gatewayService := service.NewOpenAIGatewayService(
 		nil, nil, nil, nil, nil, nil, nil, cfg,
-		nil, nil, nil, nil, nil, &openAIFastPolicyForwardingHTTPUpstream{client: upstreamServer.Client()},
+		nil, nil, nil, nil, nil, upstream,
 		nil, nil, nil, nil, nil, settingService, nil, nil,
 	)
 
@@ -83,7 +75,7 @@ func TestAPIKeyAuthAppliesUserLevelBlockOpenAIFastPolicyToUpstream(t *testing.T)
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": upstreamServer.URL,
+			"base_url": "http://upstream.invalid",
 		},
 		Extra: map[string]any{"use_responses_api": true},
 	}
@@ -133,17 +125,7 @@ func TestAPIKeyAuthUserScopedPassOverridesGlobalFilterForUpstream(t *testing.T) 
 	gin.SetMode(gin.TestMode)
 
 	upstreamBodies := make(chan []byte, 2)
-	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, "read request body", http.StatusInternalServerError)
-			return
-		}
-		upstreamBodies <- body
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"resp_test","object":"response","model":"gpt-5","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`))
-	}))
-	defer upstreamServer.Close()
+	upstream := &openAIFastPolicyForwardingHTTPUpstream{bodies: upstreamBodies}
 
 	settings := &service.OpenAIFastPolicySettings{
 		Rules: []service.OpenAIFastPolicyRule{
@@ -172,7 +154,7 @@ func TestAPIKeyAuthUserScopedPassOverridesGlobalFilterForUpstream(t *testing.T) 
 	}, cfg)
 	gatewayService := service.NewOpenAIGatewayService(
 		nil, nil, nil, nil, nil, nil, nil, cfg,
-		nil, nil, nil, nil, nil, &openAIFastPolicyForwardingHTTPUpstream{client: upstreamServer.Client()},
+		nil, nil, nil, nil, nil, upstream,
 		nil, nil, nil, nil, nil, settingService, nil, nil,
 	)
 
@@ -199,7 +181,7 @@ func TestAPIKeyAuthUserScopedPassOverridesGlobalFilterForUpstream(t *testing.T) 
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"api_key":  "sk-test",
-			"base_url": upstreamServer.URL,
+			"base_url": "http://upstream.invalid",
 		},
 		Extra: map[string]any{"use_responses_api": true},
 	}
@@ -290,12 +272,36 @@ func (r *openAIFastPolicyForwardingSettingRepo) GetValue(context.Context, string
 	return r.value, nil
 }
 
+// openAIFastPolicyForwardingHTTPUpstream answers requests in-process instead of
+// dialing a socket, so these tests never open a TCP listener and stay valid
+// under an OS-level deny-all network sandbox.
 type openAIFastPolicyForwardingHTTPUpstream struct {
-	client *http.Client
+	mu        sync.Mutex
+	responses []string
+	bodies    chan<- []byte
 }
 
 func (u *openAIFastPolicyForwardingHTTPUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-	return u.client.Do(req)
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	if u.bodies != nil {
+		u.bodies <- body
+	}
+	u.mu.Lock()
+	next := `{"id":"resp_test","object":"response","model":"gpt-5","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	if len(u.responses) > 0 {
+		next = u.responses[0]
+		u.responses = u.responses[1:]
+	}
+	u.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(next)),
+		Request:    req,
+	}, nil
 }
 
 func (u *openAIFastPolicyForwardingHTTPUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {

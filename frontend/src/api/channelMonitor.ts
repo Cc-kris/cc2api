@@ -4,14 +4,15 @@
  */
 
 import { apiClient } from './client'
-import type { Provider, MonitorStatus } from './admin/channelMonitor'
+import type { Provider, MonitorStatus, MonitorHealthWindow } from './admin/channelMonitor'
 
-export type { Provider, MonitorStatus } from './admin/channelMonitor'
+export type { Provider, MonitorStatus, MonitorHealthWindow, MonitorHealthWindowStatus } from './admin/channelMonitor'
 
 export interface UserMonitorExtraModel {
   model: string
   status: MonitorStatus
   latency_ms: number | null
+  health_windows?: MonitorHealthWindow[]
 }
 
 export interface MonitorTimelinePoint {
@@ -19,6 +20,12 @@ export interface MonitorTimelinePoint {
   latency_ms: number | null
   ping_latency_ms: number | null
   checked_at: string
+}
+
+export interface UserMonitorQuotaWindow {
+  window: '5h' | '7d'
+  utilization: number | null
+  resets_at: string | null
 }
 
 export interface UserMonitorView {
@@ -31,8 +38,10 @@ export interface UserMonitorView {
   primary_latency_ms: number | null
   primary_ping_latency_ms: number | null
   availability_7d: number
+  health_windows?: MonitorHealthWindow[]
   extra_models: UserMonitorExtraModel[]
   timeline: MonitorTimelinePoint[]
+  quota_summary?: UserMonitorQuotaWindow[]
 }
 
 export interface UserMonitorListResponse {
@@ -47,6 +56,7 @@ export interface UserMonitorModelDetail {
   availability_15d: number
   availability_30d: number
   avg_latency_7d_ms: number | null
+  health_windows?: MonitorHealthWindow[]
 }
 
 export interface UserMonitorDetail {
@@ -55,6 +65,7 @@ export interface UserMonitorDetail {
   provider: Provider
   group_name: string
   models: UserMonitorModelDetail[]
+  quota_summary?: UserMonitorQuotaWindow[]
 }
 
 /**

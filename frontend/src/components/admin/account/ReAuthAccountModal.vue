@@ -48,34 +48,25 @@
         </div>
       </div>
 
-      <!-- Add Method Selection (Claude only) -->
-      <fieldset v-if="isAnthropic" class="border-0 p-0">
-        <legend class="input-label">{{ t('admin.accounts.oauth.authMethod') }}</legend>
-        <div class="mt-2 flex gap-4">
-          <label class="flex cursor-pointer items-center">
-            <input
-              v-model="addMethod"
-              type="radio"
-              value="oauth"
-              class="mr-2 text-primary-600 focus:ring-primary-500"
-            />
-            <span class="text-sm text-gray-700 dark:text-gray-300">{{
-              t('admin.accounts.types.oauth')
-            }}</span>
-          </label>
-          <label class="flex cursor-pointer items-center">
-            <input
-              v-model="addMethod"
-              type="radio"
-              value="setup-token"
-              class="mr-2 text-primary-600 focus:ring-primary-500"
-            />
-            <span class="text-sm text-gray-700 dark:text-gray-300">{{
-              t('admin.accounts.setupTokenLongLived')
-            }}</span>
-          </label>
+      <!-- Add Method Display (Claude only, locked to current account type) -->
+      <div
+        v-if="isAnthropic && lockedAnthropicAuthMethod"
+        data-testid="anthropic-auth-method-locked"
+        class="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-dark-600 dark:bg-dark-700"
+      >
+        <div class="mb-2 text-sm font-medium text-gray-700 dark:text-gray-300">
+          {{ t('admin.accounts.oauth.authMethod') }}
         </div>
-      </fieldset>
+        <div class="flex items-center gap-3">
+          <span class="text-sm font-medium text-gray-900 dark:text-white">
+            {{
+              lockedAnthropicAuthMethod === 'oauth'
+                ? t('admin.accounts.types.oauth')
+                : t('admin.accounts.setupTokenLongLived')
+            }}
+          </span>
+        </div>
+      </div>
 
       <!-- Gemini OAuth Type Display (read-only) -->
       <div v-if="isGemini" class="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-dark-600 dark:bg-dark-700">
@@ -130,12 +121,16 @@
         :show-help="isAnthropic"
         :show-proxy-warning="isAnthropic"
         :show-cookie-option="isAnthropic"
+        :show-refresh-token-option="isOpenAIUserOAuth"
+        :refresh-token-desc="isOpenAIUserOAuth ? t('admin.accounts.oauth.openai.reauthRefreshTokenDesc') : undefined"
+        :refresh-token-action-label="isOpenAIUserOAuth ? t('admin.accounts.oauth.openai.validateAndReauth') : undefined"
         :allow-multiple="false"
         :method-label="t('admin.accounts.inputMethod')"
         :platform="isGrok ? 'grok' : isOpenAI ? 'openai' : isGemini ? 'gemini' : isAntigravity ? 'antigravity' : 'anthropic'"
         :show-project-id="isGemini && geminiOAuthType === 'code_assist'"
         @generate-url="handleGenerateUrl"
         @cookie-auth="handleCookieAuth"
+        @validate-refresh-token="handleValidateRefreshToken"
       />
 
     </div>
@@ -197,6 +192,8 @@ import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
+import { isOpenAIUserOAuthAccount } from '@/components/account/credentialsBuilder'
+import { extractI18nErrorMessage } from '@/utils/apiError'
 import type { Account } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -234,21 +231,33 @@ const geminiOAuth = useGeminiOAuth()
 const antigravityOAuth = useAntigravityOAuth()
 const grokOAuth = useGrokOAuth()
 const grokSaving = ref(false)
+const applyingCredentials = ref(false)
 
 // Refs
 const oauthFlowRef = ref<OAuthFlowExposed | null>(null)
 
 // State
-const addMethod = ref<AddMethod>('oauth')
 const geminiOAuthType = ref<'code_assist' | 'google_one' | 'ai_studio'>('code_assist')
 
 // Computed - check platform
 const isGrok = computed(() => props.account?.platform === 'grok')
 const isOpenAI = computed(() => props.account?.platform === 'openai')
+const isOpenAIUserOAuth = computed(() => isOpenAIUserOAuthAccount(props.account))
 const isOpenAILike = computed(() => isOpenAI.value)
 const isGemini = computed(() => props.account?.platform === 'gemini')
 const isAnthropic = computed(() => props.account?.platform === 'anthropic')
 const isAntigravity = computed(() => props.account?.platform === 'antigravity')
+
+// Strictly lock Anthropic re-auth method to the account's current type so
+// credentials exchanged via one flow are never written back to another type.
+const lockedAnthropicAuthMethod = computed<AddMethod | null>(() => {
+  if (!isAnthropic.value || !props.account) return null
+  if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
+    return props.account.type
+  }
+  return null
+})
+const addMethod = computed<AddMethod>(() => lockedAnthropicAuthMethod.value ?? 'oauth')
 
 // Computed - current OAuth state based on platform
 const currentOAuth = computed(() => {
@@ -260,11 +269,16 @@ const currentOAuth = computed(() => {
 })
 const currentAuthUrl = computed(() => currentOAuth.value.authUrl.value)
 const currentSessionId = computed(() => currentOAuth.value.sessionId.value)
-const currentLoading = computed(() => currentOAuth.value.loading.value || (isGrok.value && grokSaving.value))
+const currentLoading = computed(
+  () => currentOAuth.value.loading.value || applyingCredentials.value || (isGrok.value && grokSaving.value)
+)
 const currentError = computed(() => currentOAuth.value.error.value)
 
 // Computed
 const isManualInputMethod = computed(() => {
+  if (isOpenAIUserOAuth.value && oauthFlowRef.value?.inputMethod === 'refresh_token') {
+    return false
+  }
   // OpenAI/Gemini/Antigravity always use manual input (no cookie auth option)
   return isGrok.value || isOpenAILike.value || isGemini.value || isAntigravity.value || oauthFlowRef.value?.inputMethod === 'manual'
 })
@@ -281,13 +295,6 @@ watch(
   () => props.show,
   (newVal) => {
     if (newVal && props.account) {
-      // Initialize addMethod based on current account type (Claude only)
-      if (
-        isAnthropic.value &&
-        (props.account.type === 'oauth' || props.account.type === 'setup-token')
-      ) {
-        addMethod.value = props.account.type as AddMethod
-      }
       if (isGemini.value) {
         const creds = (props.account.credentials || {}) as Record<string, unknown>
         geminiOAuthType.value =
@@ -305,8 +312,8 @@ watch(
 
 // Methods
 const resetState = () => {
-  addMethod.value = 'oauth'
   geminiOAuthType.value = 'code_assist'
+  applyingCredentials.value = false
   claudeOAuth.resetState()
   openaiOAuth.resetState()
   geminiOAuth.resetState()
@@ -334,8 +341,72 @@ const handleGenerateUrl = async () => {
   } else if (isAntigravity.value) {
     await antigravityOAuth.generateAuthUrl(props.account.proxy_id)
   } else {
-    await claudeOAuth.generateAuthUrl(addMethod.value, props.account.proxy_id)
+    const authMethod = lockedAnthropicAuthMethod.value
+    if (!authMethod) {
+      claudeOAuth.error.value = t('admin.accounts.oauth.applyErrors.OAUTH_APPLY_NOT_ALLOWED')
+      appStore.showError(claudeOAuth.error.value)
+      return
+    }
+    await claudeOAuth.generateAuthUrl(authMethod, props.account.proxy_id)
   }
+}
+
+const hasNonEmptyAccessToken = (tokenInfo: Record<string, unknown> | null | undefined): boolean => {
+  return typeof tokenInfo?.access_token === 'string' && tokenInfo.access_token.trim().length > 0
+}
+
+const formatApplyOAuthError = (error: unknown, fallbackKey = 'admin.accounts.oauth.authFailed'): string => {
+  return extractI18nErrorMessage(error, t, 'admin.accounts.oauth.applyErrors', t(fallbackKey))
+}
+
+const applyCredentialsWithGuard = async (
+  account: Account,
+  errorRef: { value: string },
+  credentials: Record<string, unknown>,
+  extra?: Record<string, unknown>,
+  fallbackKey = 'admin.accounts.oauth.authFailed'
+): Promise<boolean> => {
+  applyingCredentials.value = true
+  try {
+    const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(account.id, {
+      credentials,
+      ...(extra ? { extra } : {})
+    })
+    if (!props.show || props.account?.id !== account.id) return false
+    appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+    emit('reauthorized', updatedAccount)
+    handleClose()
+    return true
+  } catch (error: unknown) {
+    const message = formatApplyOAuthError(error, fallbackKey)
+    errorRef.value = message
+    appStore.showError(message)
+    return false
+  } finally {
+    applyingCredentials.value = false
+  }
+}
+
+const handleValidateRefreshToken = async (refreshToken: string) => {
+  if (!props.account || !isOpenAIUserOAuth.value || currentLoading.value) return
+  const trimmed = refreshToken.trim()
+  if (!trimmed) return
+
+  const account = props.account
+  const rawClientId = account.credentials?.client_id
+  const clientId = typeof rawClientId === 'string' && rawClientId.trim() ? rawClientId.trim() : undefined
+
+  const tokenInfo = await openaiOAuth.validateRefreshToken(trimmed, account.proxy_id, clientId)
+  if (!tokenInfo || !props.show || props.account?.id !== account.id) return
+  if (!hasNonEmptyAccessToken(tokenInfo)) {
+    openaiOAuth.error.value = t('admin.accounts.oauth.applyErrors.OAUTH_ACCESS_TOKEN_REQUIRED')
+    appStore.showError(openaiOAuth.error.value)
+    return
+  }
+
+  const credentials = openaiOAuth.buildCredentials(tokenInfo)
+  const extra = openaiOAuth.buildExtraInfo(tokenInfo)
+  await applyCredentialsWithGuard(account, openaiOAuth.error, credentials, extra)
 }
 
 const handleExchangeCode = async () => {
@@ -375,7 +446,13 @@ const handleExchangeCode = async () => {
       grokSaving.value = false
     }
   } else if (isOpenAILike.value) {
-    // OpenAI OAuth flow
+    if (!isOpenAIUserOAuth.value) {
+      openaiOAuth.error.value = t('admin.accounts.oauth.applyErrors.OAUTH_APPLY_NOT_ALLOWED')
+      appStore.showError(openaiOAuth.error.value)
+      return
+    }
+    // OpenAI User OAuth flow
+    const account = props.account
     const oauthClient = openaiOAuth
     const sessionId = oauthClient.sessionId.value
     if (!sessionId) return
@@ -390,32 +467,20 @@ const handleExchangeCode = async () => {
       authCode.trim(),
       sessionId,
       stateToUse,
-      props.account.proxy_id
+      account.proxy_id
     )
-    if (!tokenInfo) return
+    if (!tokenInfo || !props.show || props.account?.id !== account.id) return
+    if (!hasNonEmptyAccessToken(tokenInfo)) {
+      oauthClient.error.value = t('admin.accounts.oauth.applyErrors.OAUTH_ACCESS_TOKEN_REQUIRED')
+      appStore.showError(oauthClient.error.value)
+      return
+    }
 
     // Build credentials and extra info
     const credentials = oauthClient.buildCredentials(tokenInfo)
     const extra = oauthClient.buildExtraInfo(tokenInfo)
 
-    try {
-      // Update account with new credentials
-      await adminAPI.accounts.update(props.account.id, {
-        type: 'oauth', // OpenAI OAuth is always 'oauth' type
-        credentials,
-        extra
-      })
-
-      // Clear error status after successful re-authorization
-      const updatedAccount = await adminAPI.accounts.clearError(props.account.id)
-
-      appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
-      emit('reauthorized', updatedAccount)
-      handleClose()
-    } catch (error: any) {
-      oauthClient.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
-      appStore.showError(oauthClient.error.value)
-    }
+    await applyCredentialsWithGuard(account, oauthClient.error, credentials, extra)
   } else if (isGemini.value) {
     const sessionId = geminiOAuth.sessionId.value
     if (!sessionId) return
@@ -482,7 +547,14 @@ const handleExchangeCode = async () => {
       appStore.showError(antigravityOAuth.error.value)
     }
   } else {
-    // Claude OAuth flow
+    // Claude OAuth / setup-token flow (locked to current account type)
+    const account = props.account
+    const authMethod = lockedAnthropicAuthMethod.value
+    if (!authMethod) {
+      claudeOAuth.error.value = t('admin.accounts.oauth.applyErrors.OAUTH_APPLY_NOT_ALLOWED')
+      appStore.showError(claudeOAuth.error.value)
+      return
+    }
     const sessionId = claudeOAuth.sessionId.value
     if (!sessionId) return
 
@@ -490,9 +562,9 @@ const handleExchangeCode = async () => {
     claudeOAuth.error.value = ''
 
     try {
-      const proxyConfig = props.account.proxy_id ? { proxy_id: props.account.proxy_id } : {}
+      const proxyConfig = account.proxy_id ? { proxy_id: account.proxy_id } : {}
       const endpoint =
-        addMethod.value === 'oauth'
+        authMethod === 'oauth'
           ? '/admin/accounts/exchange-code'
           : '/admin/accounts/exchange-setup-token-code'
 
@@ -501,24 +573,26 @@ const handleExchangeCode = async () => {
         code: authCode.trim(),
         ...proxyConfig
       })
+      if (!props.show || props.account?.id !== account.id) return
+      if (!hasNonEmptyAccessToken(tokenInfo)) {
+        claudeOAuth.error.value = t('admin.accounts.oauth.applyErrors.OAUTH_ACCESS_TOKEN_REQUIRED')
+        appStore.showError(claudeOAuth.error.value)
+        return
+      }
 
       const extra = claudeOAuth.buildExtraInfo(tokenInfo)
 
-      // Update account with new credentials and type
-      await adminAPI.accounts.update(props.account.id, {
-        type: addMethod.value, // Update type based on selected method
+      const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(account.id, {
         credentials: tokenInfo,
-        extra
+        ...(extra ? { extra } : {})
       })
-
-      // Clear error status after successful re-authorization
-      const updatedAccount = await adminAPI.accounts.clearError(props.account.id)
+      if (!props.show || props.account?.id !== account.id) return
 
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized', updatedAccount)
       handleClose()
-    } catch (error: any) {
-      claudeOAuth.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
+    } catch (error: unknown) {
+      claudeOAuth.error.value = formatApplyOAuthError(error)
       appStore.showError(claudeOAuth.error.value)
     } finally {
       claudeOAuth.loading.value = false
@@ -527,15 +601,23 @@ const handleExchangeCode = async () => {
 }
 
 const handleCookieAuth = async (sessionKey: string) => {
-  if (!props.account || isOpenAILike.value) return
+  if (!props.account || !isAnthropic.value) return
 
+  const authMethod = lockedAnthropicAuthMethod.value
+  if (!authMethod) {
+    claudeOAuth.error.value = t('admin.accounts.oauth.applyErrors.OAUTH_APPLY_NOT_ALLOWED')
+    appStore.showError(claudeOAuth.error.value)
+    return
+  }
+
+  const account = props.account
   claudeOAuth.loading.value = true
   claudeOAuth.error.value = ''
 
   try {
-    const proxyConfig = props.account.proxy_id ? { proxy_id: props.account.proxy_id } : {}
+    const proxyConfig = account.proxy_id ? { proxy_id: account.proxy_id } : {}
     const endpoint =
-      addMethod.value === 'oauth'
+      authMethod === 'oauth'
         ? '/admin/accounts/cookie-auth'
         : '/admin/accounts/setup-token-cookie-auth'
 
@@ -544,25 +626,27 @@ const handleCookieAuth = async (sessionKey: string) => {
       code: sessionKey.trim(),
       ...proxyConfig
     })
+    if (!props.show || props.account?.id !== account.id) return
+    if (!hasNonEmptyAccessToken(tokenInfo)) {
+      claudeOAuth.error.value = t('admin.accounts.oauth.applyErrors.OAUTH_ACCESS_TOKEN_REQUIRED')
+      appStore.showError(claudeOAuth.error.value)
+      return
+    }
 
     const extra = claudeOAuth.buildExtraInfo(tokenInfo)
 
-    // Update account with new credentials and type
-    await adminAPI.accounts.update(props.account.id, {
-      type: addMethod.value, // Update type based on selected method
+    const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(account.id, {
       credentials: tokenInfo,
-      extra
+      ...(extra ? { extra } : {})
     })
-
-    // Clear error status after successful re-authorization
-    const updatedAccount = await adminAPI.accounts.clearError(props.account.id)
+    if (!props.show || props.account?.id !== account.id) return
 
     appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
     emit('reauthorized', updatedAccount)
     handleClose()
-  } catch (error: any) {
-    claudeOAuth.error.value =
-      error.response?.data?.detail || t('admin.accounts.oauth.cookieAuthFailed')
+  } catch (error: unknown) {
+    claudeOAuth.error.value = formatApplyOAuthError(error, 'admin.accounts.oauth.cookieAuthFailed')
+    appStore.showError(claudeOAuth.error.value)
   } finally {
     claudeOAuth.loading.value = false
   }

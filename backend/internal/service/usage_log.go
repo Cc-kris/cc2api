@@ -221,7 +221,8 @@ type UsageLog struct {
 	FinanceProtocolConfig  *FinanceProtocolConfig `json:"-"`
 	UpstreamBillingPayload []byte                 `json:"-"`
 
-	CreatedAt time.Time
+	CreatedAt        time.Time
+	pricingStartedAt time.Time `gorm:"-"`
 
 	User         *User
 	APIKey       *APIKey

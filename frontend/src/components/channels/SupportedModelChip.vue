@@ -65,6 +65,7 @@
               <span>{{ billingModeLabel }}</span>
             </div>
 
+            <TimePricingDetails :schedule="model.pricing.time_pricing" />
             <template v-if="model.pricing.billing_mode === BILLING_MODE_TOKEN">
               <PricingRow
                 :label="t(prefixKey('inputPrice'))"
@@ -144,13 +145,35 @@
                 <div
                   v-for="(iv, idx) in model.pricing.intervals"
                   :key="idx"
-                  class="flex justify-between text-[11px]"
+                  class="space-y-1 text-[11px]"
                 >
-                  <span class="text-gray-500 dark:text-gray-400">
-                    <template v-if="iv.tier_label">{{ iv.tier_label }}</template>
-                    <template v-else>{{ formatRange(iv.min_tokens, iv.max_tokens) }}</template>
-                  </span>
-                  <span>{{ formatInterval(iv, model.pricing.billing_mode) }}</span>
+                  <div class="flex justify-between">
+                    <span class="text-gray-500 dark:text-gray-400">
+                      <template v-if="iv.tier_label">{{ iv.tier_label }}</template>
+                      <template v-else>{{ formatRange(iv.min_tokens, iv.max_tokens) }}</template>
+                    </span>
+                    <span>{{ formatInterval(iv, model.pricing.billing_mode) }}</span>
+                  </div>
+                  <template v-if="model.pricing.billing_mode === BILLING_MODE_TOKEN">
+                    <PricingRow
+                      :label="t(prefixKey('cacheWritePrice'))"
+                      :value="effectiveIntervalPrice(iv.cache_write_price, model.pricing.cache_write_price, iv.cache_write_multiplier)"
+                      :unit="t(prefixKey('unitPerMillion'))"
+                      :scale="perMillionScale"
+                    />
+                    <PricingRow
+                      :label="t('modelSquare.columns.cacheWrite1h')"
+                      :value="intervalCacheWrite1hPrice(iv)"
+                      :unit="t(prefixKey('unitPerMillion'))"
+                      :scale="perMillionScale"
+                    />
+                    <PricingRow
+                      :label="t(prefixKey('cacheReadPrice'))"
+                      :value="effectiveIntervalPrice(iv.cache_read_price, model.pricing.cache_read_price, iv.cache_read_multiplier)"
+                      :unit="t(prefixKey('unitPerMillion'))"
+                      :scale="perMillionScale"
+                    />
+                  </template>
                 </div>
               </div>
             </div>
@@ -165,7 +188,8 @@
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import PricingRow from './PricingRow.vue'
-import { formatScaled } from '@/utils/pricing'
+import { effectiveIntervalPrice, formatScaled } from '@/utils/pricing'
+import TimePricingDetails from './TimePricingDetails.vue'
 import {
   BILLING_MODE_TOKEN,
   BILLING_MODE_PER_REQUEST,
@@ -246,12 +270,22 @@ function formatRange(min: number, max: number | null): string {
   return `(${min}, ${maxLabel}]`
 }
 
+function intervalCacheWrite1hPrice(iv: UserPricingInterval): number | null {
+  const base = props.model.pricing
+  let price = iv.cache_write_1h_price
+  if (price == null && iv.cache_write_multiplier == null) {
+    price = iv.cache_write_price
+  }
+  return effectiveIntervalPrice(price, base?.cache_write_1h_price ?? base?.cache_write_price, iv.cache_write_multiplier)
+}
+
 function formatInterval(iv: UserPricingInterval, mode: BillingMode): string {
   if (mode === BILLING_MODE_PER_REQUEST || mode === BILLING_MODE_IMAGE || mode === BILLING_MODE_PER_SECOND) {
     return formatScaled(iv.per_request_price, 1)
   }
-  const input = formatScaled(iv.input_price, perMillionScale)
-  const output = formatScaled(iv.output_price, perMillionScale)
+  const base = props.model.pricing
+  const input = formatScaled(effectiveIntervalPrice(iv.input_price, base?.input_price, iv.input_multiplier), perMillionScale)
+  const output = formatScaled(effectiveIntervalPrice(iv.output_price, base?.output_price, iv.output_multiplier), perMillionScale)
   return `${input} / ${output}`
 }
 

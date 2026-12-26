@@ -33,6 +33,8 @@ type accountRepoStubForBulkUpdate struct {
 	listResult        *pagination.PaginationResult
 	listErr           error
 	listCalled        bool
+	shadowsByParent   map[int64][]*Account
+	listShadowsCalls  []int64
 	lastListParams    pagination.PaginationParams
 	lastBulkUpdate    AccountBulkUpdate
 	upstreamAuditIDs  []int64
@@ -83,6 +85,27 @@ func TestAdminService_BulkUpdateAccounts_StripsTransientCredentialsWithoutPlatfo
 	require.Equal(t, map[string]any{"api_key": "fixture-key"}, repo.lastBulkUpdate.Credentials)
 }
 
+func TestAdminService_BulkUpdateAccounts_ReportsLongContextShadowInheritanceCount(t *testing.T) {
+	parentID := int64(1)
+	repo := &atomicAccountRepoStubForBulkUpdate{
+		accountRepoStubForBulkUpdate: &accountRepoStubForBulkUpdate{
+			getByIDsAccounts: []*Account{{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth}},
+			shadowsByParent: map[int64][]*Account{
+				parentID: {{ID: 2, ParentAccountID: &parentID}, {ID: 3, ParentAccountID: &parentID}},
+			},
+		},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs: []int64{parentID},
+		Extra:      map[string]any{"openai_long_context_billing_enabled": true},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result.ShadowInheritanceCount)
+	require.Equal(t, 2, *result.ShadowInheritanceCount)
+	require.Equal(t, []int64{parentID}, repo.listShadowsCalls)
+}
+
 func TestAdminService_BulkUpdateAccounts_AtomicTargetConflictPropagates422(t *testing.T) {
 	repo := &atomicAccountRepoStubForBulkUpdate{
 		accountRepoStubForBulkUpdate: &accountRepoStubForBulkUpdate{},
@@ -112,6 +135,13 @@ func (s *accountRepoStubForBulkUpdate) UpdateAccountWithUpstreamMultiplierAudit(
 		return ErrAccountNilInput
 	}
 	s.atomicUpdateCalls++
+	if s.getByIDAccounts == nil {
+		s.getByIDAccounts = map[int64]*Account{}
+	}
+	persisted := *account
+	persisted.Credentials = cloneCredentialMap(account.Credentials)
+	persisted.Extra = cloneCredentialMap(account.Extra)
+	s.getByIDAccounts[account.ID] = &persisted
 	return s.UpdateUpstreamMultiplierWithAudit(context.Background(), account.ID, nil, newMultiplier, effectiveAt, nil, "")
 }
 
@@ -167,6 +197,11 @@ func (s *accountRepoStubForBulkUpdate) GetByIDs(_ context.Context, ids []int64) 
 		return nil, s.getByIDsErr
 	}
 	return s.getByIDsAccounts, nil
+}
+
+func (s *accountRepoStubForBulkUpdate) ListShadowsByParent(_ context.Context, parentID int64) ([]*Account, error) {
+	s.listShadowsCalls = append(s.listShadowsCalls, parentID)
+	return s.shadowsByParent[parentID], nil
 }
 
 func (s *accountRepoStubForBulkUpdate) GetByID(_ context.Context, id int64) (*Account, error) {

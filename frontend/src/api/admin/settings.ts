@@ -637,6 +637,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   payment_visible_method_alipay_enabled?: boolean;
   payment_visible_method_wxpay_enabled?: boolean;
   openai_advanced_scheduler_enabled?: boolean;
+  openai_advanced_scheduler_effective_weight_upstream_cost?: string;
   account_scheduling_thresholds?: Record<string, number>;
   openai_apikey_health_breaker_settings?: OpenAIAPIKeyHealthBreakerSettings;
 
@@ -652,7 +653,9 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   // Channel Monitor feature switch
   channel_monitor_enabled: boolean;
   channel_monitor_public_enabled: boolean;
+  channel_monitor_show_quota: boolean;
   channel_monitor_default_interval_seconds: number;
+  channel_monitor_health_minimum_sample?: number;
 
   // Available Channels feature switch
   available_channels_enabled: boolean;
@@ -943,7 +946,9 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   // Channel Monitor feature switch
   channel_monitor_enabled?: boolean;
   channel_monitor_public_enabled?: boolean;
+  channel_monitor_show_quota?: boolean;
   channel_monitor_default_interval_seconds?: number;
+  channel_monitor_health_minimum_sample?: number;
 
   // Available Channels feature switch
   available_channels_enabled?: boolean;

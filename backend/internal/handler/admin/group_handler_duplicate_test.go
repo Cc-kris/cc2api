@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -15,6 +16,7 @@ import (
 // dupHandlerAdmin records duplicate calls and returns configured results.
 type dupHandlerAdmin struct {
 	*stubAdminService
+	mu           sync.Mutex
 	dupCalls     []string
 	recoverCalls []string
 	dupErr       error
@@ -24,11 +26,15 @@ type dupHandlerAdmin struct {
 }
 
 func (a *dupHandlerAdmin) DuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*service.Group, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.dupCalls = append(a.dupCalls, actorScope+"|"+operationKey)
 	return a.dupGroup, a.dupErr
 }
 
 func (a *dupHandlerAdmin) RecoverDuplicateGroup(ctx context.Context, sourceID int64, actorScope, operationKey string) (*service.Group, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.recoverCalls = append(a.recoverCalls, actorScope+"|"+operationKey)
 	return a.recoverGroup, a.recoverErr
 }
@@ -149,6 +155,36 @@ func TestGroupDuplicate_RecoveryMissReturnsOriginalError(t *testing.T) {
 	}
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected original store-unavailable 503, got %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestGroupDuplicate_ConcurrentStoreUnavailableReturns503WithoutCopy(t *testing.T) {
+	dupInstallCoordinator(t, dupStoreDownRepo{})
+	svc := &dupHandlerAdmin{stubAdminService: &stubAdminService{}, recoverErr: service.ErrGroupNotFound}
+	r := dupTestRouter(NewGroupHandler(svc, nil, nil), 7)
+
+	const workers = 12
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			<-start
+			w := dupTestDo(t, r, "/admin/groups/3/duplicate", "concurrent-store-down")
+			if w.Code != http.StatusServiceUnavailable {
+				t.Errorf("status=%d, want 503; body=%s", w.Code, w.Body.String())
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	if len(svc.dupCalls) != 0 || len(svc.recoverCalls) != workers {
+		t.Fatalf("duplicate calls=%d, recovery calls=%d; want 0 and %d", len(svc.dupCalls), len(svc.recoverCalls), workers)
+	}
+	for _, call := range svc.recoverCalls {
+		if call != "admin:7|concurrent-store-down" {
+			t.Errorf("unexpected recovery scope or key: %q", call)
+		}
 	}
 }
 

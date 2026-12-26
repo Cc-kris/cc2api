@@ -337,6 +337,26 @@ export async function batchTestActive(): Promise<BatchAccountTestResponse> {
   return data
 }
 
+export interface ApplyOAuthCredentialsRequest {
+  credentials: Record<string, unknown>
+  extra?: Record<string, unknown>
+}
+
+/**
+ * Apply OAuth-issued credentials without overwriting non-auth account config.
+ * POST /api/v1/admin/accounts/:id/apply-oauth-credentials
+ */
+export async function applyOAuthCredentials(
+  id: number,
+  payload: ApplyOAuthCredentialsRequest
+): Promise<Account> {
+  const { data } = await apiClient.post<Account>(
+    `/admin/accounts/${id}/apply-oauth-credentials`,
+    payload
+  )
+  return data
+}
+
 /**
  * Refresh account credentials
  * @param id - Account ID
@@ -371,16 +391,111 @@ export async function clearError(id: number): Promise<Account> {
 }
 
 /**
+ * Idempotency keys for in-flight account copies, keyed by source account ID.
+ * The key also goes to sessionStorage so a page reload between an ambiguous
+ * failure (5xx or network error) and the retry replays the committed copy
+ * instead of creating a second one.
+ */
+const duplicateOperationKeys = new Map<number, string>()
+
+function duplicateStorageKey(id: number): string {
+  return `sub2api:admin:account-duplicate:${id}`
+}
+
+function readStoredDuplicateKey(storageKey: string): string | null {
+  try {
+    return globalThis.sessionStorage?.getItem(storageKey) ?? null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredDuplicateKey(storageKey: string, key: string | null): void {
+  try {
+    if (key) globalThis.sessionStorage?.setItem(storageKey, key)
+    else globalThis.sessionStorage?.removeItem(storageKey)
+  } catch {
+    // In-memory key reuse still works when session storage is unavailable.
+  }
+}
+
+/**
+ * A 400/404 is definitive. A 409 releases the key only when the duplicate
+ * operation itself is dead (source or copy deleted); an in-progress 409
+ * (IDEMPOTENCY_IN_PROGRESS) is ambiguous and keeps it.
+ */
+function isDefinitiveDuplicateFailure(error: unknown): boolean {
+  if (typeof error !== 'object' || !error) return false
+  const { status, reason } = error as { status?: unknown; reason?: unknown }
+  return (
+    status === 400 ||
+    status === 404 ||
+    (status === 409 &&
+      (reason === 'ACCOUNT_DUPLICATE_SOURCE_DELETED' || reason === 'ACCOUNT_DUPLICATE_COPY_DELETED'))
+  )
+}
+
+/**
+ * Duplicate an account as an inactive, unschedulable copy. The Idempotency-Key
+ * is cleared only after success or a definitive rejection (see above).
+ * @param id - Source account ID
+ * @returns The created copy
+ */
+export async function duplicate(id: number): Promise<Account> {
+  const storageKey = duplicateStorageKey(id)
+  let idempotencyKey = duplicateOperationKeys.get(id) ?? readStoredDuplicateKey(storageKey)
+  if (!idempotencyKey) {
+    const requestID =
+      globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    idempotencyKey = `account-duplicate-${id}-${requestID}`
+  }
+  duplicateOperationKeys.set(id, idempotencyKey)
+  writeStoredDuplicateKey(storageKey, idempotencyKey)
+
+  const clearKey = () => {
+    duplicateOperationKeys.delete(id)
+    writeStoredDuplicateKey(storageKey, null)
+  }
+
+  try {
+    const { data } = await apiClient.post<Account>(`/admin/accounts/${id}/duplicate`, undefined, {
+      headers: { 'Idempotency-Key': idempotencyKey }
+    })
+    clearKey()
+    return data
+  } catch (error) {
+    if (isDefinitiveDuplicateFailure(error)) clearKey()
+    throw error
+  }
+}
+
+/**
  * Get account usage information (5h/7d window)
  * @param id - Account ID
  * @returns Account usage info
  */
-export async function getUsage(id: number, source?: 'passive' | 'active', force?: boolean): Promise<AccountUsageInfo> {
+export interface GetUsageOptions {
+  source?: 'passive' | 'active'
+  force?: boolean
+  signal?: AbortSignal
+}
+
+export function getUsage(id: number, options?: GetUsageOptions): Promise<AccountUsageInfo>
+export function getUsage(id: number, source?: 'passive' | 'active', force?: boolean): Promise<AccountUsageInfo>
+export async function getUsage(
+  id: number,
+  sourceOrOptions?: 'passive' | 'active' | GetUsageOptions,
+  legacyForce?: boolean
+): Promise<AccountUsageInfo> {
+  const options = typeof sourceOrOptions === 'object' && sourceOrOptions !== null ? sourceOrOptions : undefined
+  const source = options?.source ?? (typeof sourceOrOptions === 'string' ? sourceOrOptions : undefined)
+  const force = options?.force ?? legacyForce
   const params: Record<string, string> = {}
   if (source) params.source = source
   if (force) params.force = 'true'
   const { data } = await apiClient.get<AccountUsageInfo>(`/admin/accounts/${id}/usage`, {
-    params: Object.keys(params).length > 0 ? params : undefined
+    params: Object.keys(params).length > 0 ? params : undefined,
+    signal: options?.signal,
   })
   return data
 }
@@ -528,6 +643,23 @@ export async function batchUpdateCredentials(request: {
   return data
 }
 
+export interface BulkUpdateAccountResult {
+  account_id: number
+  success: boolean
+  status: 'success' | 'unchanged' | 'failed'
+  error?: string
+}
+
+export interface BulkUpdateAccountsResult {
+  success: number
+  unchanged: number
+  failed: number
+  shadow_inheritance_count?: number
+  success_ids: number[]
+  failed_ids: number[]
+  results: BulkUpdateAccountResult[]
+}
+
 /**
  * Bulk update multiple accounts
  * @param accountIds - Array of account IDs
@@ -537,28 +669,14 @@ export async function batchUpdateCredentials(request: {
 export async function bulkUpdate(
   accountIdsOrPayload: number[] | Record<string, unknown>,
   updates?: Record<string, unknown>
-): Promise<{
-  success: number
-  unchanged: number
-  failed: number
-  success_ids?: number[]
-  failed_ids?: number[]
-  results: Array<{ account_id: number; success: boolean; status?: 'success' | 'unchanged' | 'failed'; error?: string }>
-  }> {
+): Promise<BulkUpdateAccountsResult> {
   const payload = Array.isArray(accountIdsOrPayload)
     ? {
         account_ids: accountIdsOrPayload,
         ...(updates ?? {})
       }
     : accountIdsOrPayload
-  const { data } = await apiClient.post<{
-    success: number
-    unchanged: number
-    failed: number
-    success_ids?: number[]
-    failed_ids?: number[]
-    results: Array<{ account_id: number; success: boolean; status?: 'success' | 'unchanged' | 'failed'; error?: string }>
-  }>('/admin/accounts/bulk-update', payload)
+  const { data } = await apiClient.post<BulkUpdateAccountsResult>('/admin/accounts/bulk-update', payload)
   return data
 }
 
@@ -569,6 +687,19 @@ export async function bulkUpdate(
  */
 export async function getTodayStats(id: number): Promise<WindowStats> {
   const { data } = await apiClient.get<WindowStats>(`/admin/accounts/${id}/today-stats`)
+  return data
+}
+
+export interface BatchDeleteAccountsResult {
+  succeeded_ids: number[]
+  failed_ids: number[]
+  failed_reasons: Record<string, string>
+}
+
+export async function batchDelete(accountIds: number[]): Promise<BatchDeleteAccountsResult> {
+  const { data } = await apiClient.post<BatchDeleteAccountsResult>('/admin/accounts/batch-delete', {
+    account_ids: accountIds
+  })
   return data
 }
 
@@ -628,6 +759,15 @@ export interface SyncUpstreamModelsResult {
   grok_model_diagnostics?: GrokModelDiagnostics
 }
 
+export interface SyncUpstreamModelsPreviewRequest {
+  platform: string
+  type: string
+  api_key: string
+  base_url?: string
+  proxy_id?: number | null
+  model_mapping?: Record<string, string>
+}
+
 /**
  * Sync live supported models from the account's upstream model-list endpoint
  * @param id - Account ID
@@ -635,6 +775,24 @@ export interface SyncUpstreamModelsResult {
  */
 export async function syncUpstreamModels(id: number, signal?: AbortSignal): Promise<SyncUpstreamModelsResult> {
   const { data } = await apiClient.post<SyncUpstreamModelsResult>(`/admin/accounts/${id}/models/sync-upstream`, undefined, signal ? { signal } : undefined)
+  return data
+}
+
+/**
+ * Preview live supported models using unsaved API key credentials without persisting an account.
+ * @param payload - Unsaved account parameters for preview
+ * @param signal - Optional AbortSignal for canceling stale requests
+ * @returns List of model IDs returned by the upstream
+ */
+export async function syncUpstreamModelsPreview(
+  payload: SyncUpstreamModelsPreviewRequest,
+  signal?: AbortSignal
+): Promise<SyncUpstreamModelsResult> {
+  const { data } = await apiClient.post<SyncUpstreamModelsResult>(
+    '/admin/accounts/models/sync-upstream-preview',
+    payload,
+    signal ? { signal } : undefined
+  )
   return data
 }
 
@@ -666,7 +824,7 @@ export async function syncFromCrs(params: {
   password: string
   sync_proxies?: boolean
   selected_account_ids?: string[]
-}): Promise<{
+}, options?: { timeout?: number; signal?: AbortSignal }): Promise<{
   created: number
   updated: number
   skipped: number
@@ -691,7 +849,7 @@ export async function syncFromCrs(params: {
       action: string
       error?: string
     }>
-  }>('/admin/accounts/sync/crs', params)
+  }>('/admin/accounts/sync/crs', params, { timeout: options?.timeout ?? 180_000, signal: options?.signal })
   return data
 }
 
@@ -794,8 +952,14 @@ export interface BatchOperationResult {
   total: number
   success: number
   failed: number
+  success_ids?: number[]
+  failed_ids?: number[]
   errors?: Array<{ account_id: number; error: string }>
-  warnings?: Array<{ account_id: number; warning: string }>
+  warnings?: Array<{ account_id: number; warning: string }> | null
+}
+
+export interface BatchRefreshOptions {
+  idempotencyKey?: string
 }
 
 /**
@@ -813,13 +977,19 @@ export async function batchClearError(accountIds: number[]): Promise<BatchOperat
 /**
  * Batch refresh account credentials
  * @param accountIds - Array of account IDs
+ * @param options - Optional request options including Idempotency-Key
  * @returns Batch operation result
  */
-export async function batchRefresh(accountIds: number[]): Promise<BatchOperationResult> {
+export async function batchRefresh(
+  accountIds: number[],
+  options?: BatchRefreshOptions
+): Promise<BatchOperationResult> {
+  const trimmedKey = options?.idempotencyKey?.trim()
   const { data } = await apiClient.post<BatchOperationResult>('/admin/accounts/batch-refresh', {
     account_ids: accountIds,
   }, {
-    timeout: 120000  // 120s timeout for large batch refreshes
+    timeout: 120000,  // 120s timeout for large batch refreshes
+    ...(trimmedKey ? { headers: { 'Idempotency-Key': trimmedKey } } : {})
   })
   return data
 }
@@ -974,6 +1144,7 @@ export const accountsAPI = {
   getTeamWorkspaceBlockStatus,
   batchTestActive,
   refreshCredentials,
+  applyOAuthCredentials,
   getStats,
   clearError,
   getUsage,
@@ -989,11 +1160,13 @@ export const accountsAPI = {
   getAvailableModels,
   fetchUpstreamModels,
   syncUpstreamModels,
+  syncUpstreamModelsPreview,
   generateAuthUrl,
   exchangeCode,
   refreshOpenAIToken,
   batchCreate,
   batchUpdateCredentials,
+  batchDelete,
   bulkUpdate,
   previewFromCrs,
   syncFromCrs,
@@ -1004,7 +1177,8 @@ export const accountsAPI = {
   getAntigravityDefaultModelMapping,
   batchClearError,
   batchRefresh,
-  setPrivacy
+  setPrivacy,
+  duplicate
 }
 
 export default accountsAPI

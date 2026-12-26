@@ -2,10 +2,13 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -24,6 +27,28 @@ func NewProxyHandler(adminService service.AdminService) *ProxyHandler {
 	}
 }
 
+// proxyOptionalField records whether a JSON field was sent and what it held.
+// An explicit null sets Set=true with Value=nil, which clears the stored value.
+// An absent field leaves Set=false, which keeps the stored value.
+type proxyOptionalField[T any] struct {
+	Set   bool
+	Value *T
+}
+
+func (f *proxyOptionalField[T]) UnmarshalJSON(data []byte) error {
+	f.Set = true
+	if string(data) == "null" {
+		f.Value = nil
+		return nil
+	}
+	var v T
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	f.Value = &v
+	return nil
+}
+
 // CreateProxyRequest represents create proxy request
 type CreateProxyRequest struct {
 	Name     string `json:"name" binding:"required"`
@@ -32,17 +57,27 @@ type CreateProxyRequest struct {
 	Port     int    `json:"port" binding:"required,min=1,max=65535"`
 	Username string `json:"username"`
 	Password string `json:"password"`
+
+	ExpiresAt      *time.Time `json:"expires_at"`
+	FallbackMode   string     `json:"fallback_mode" binding:"omitempty,oneof=none proxy direct"`
+	BackupProxyID  *int64     `json:"backup_proxy_id"`
+	ExpiryWarnDays *int       `json:"expiry_warn_days" binding:"omitempty,min=0,max=365"`
 }
 
 // UpdateProxyRequest represents update proxy request
 type UpdateProxyRequest struct {
-	Name     string `json:"name"`
-	Protocol string `json:"protocol" binding:"omitempty,oneof=http https socks5 socks5h"`
-	Host     string `json:"host"`
-	Port     int    `json:"port" binding:"omitempty,min=1,max=65535"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-	Status   string `json:"status" binding:"omitempty,oneof=active inactive"`
+	Name     string  `json:"name"`
+	Protocol string  `json:"protocol" binding:"omitempty,oneof=http https socks5 socks5h"`
+	Host     string  `json:"host"`
+	Port     int     `json:"port" binding:"omitempty,min=1,max=65535"`
+	Username *string `json:"username"`
+	Password *string `json:"password"`
+	Status   string  `json:"status" binding:"omitempty,oneof=active inactive"`
+
+	ExpiresAt      proxyOptionalField[time.Time] `json:"expires_at"`
+	FallbackMode   *string                       `json:"fallback_mode" binding:"omitempty,oneof=none proxy direct"`
+	BackupProxyID  proxyOptionalField[int64]     `json:"backup_proxy_id"`
+	ExpiryWarnDays *int                          `json:"expiry_warn_days" binding:"omitempty,min=0,max=365"`
 }
 
 // List handles listing all proxies with pagination
@@ -133,6 +168,69 @@ func (h *ProxyHandler) GetByID(c *gin.Context) {
 	response.Success(c, dto.ProxyFromServiceAdmin(proxy))
 }
 
+// restoreAccountsRequest names the accounts to restore. An empty or absent list
+// means "everything still pointing at this origin proxy".
+type restoreAccountsRequest struct {
+	AccountIDs []int64 `json:"account_ids"`
+}
+
+type restoreAccountsResponse struct {
+	RestoredIDs []int64 `json:"restored_ids"`
+	SkippedIDs  []int64 `json:"skipped_ids"`
+}
+
+// RestoreAccounts moves the accounts that expiry fallback moved off this proxy
+// back onto it. V09-AC223. Full-access admins only: the route is deliberately
+// absent from the scoped permission catalog.
+// POST /api/v1/admin/proxies/:id/restore-accounts
+func (h *ProxyHandler) RestoreAccounts(c *gin.Context) {
+	if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		response.Error(c, 403, "代理恢复未授权")
+		return
+	}
+	proxyID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || proxyID < 1 {
+		response.BadRequest(c, "Invalid proxy ID")
+		return
+	}
+	var req restoreAccountsRequest
+	if c.Request.ContentLength > 0 {
+		if bindErr := c.ShouldBindJSON(&req); bindErr != nil {
+			response.BadRequest(c, "Invalid request: "+bindErr.Error())
+			return
+		}
+	}
+	seen := make(map[int64]struct{}, len(req.AccountIDs))
+	accountIDs := make([]int64, 0, len(req.AccountIDs))
+	for _, id := range req.AccountIDs {
+		if id <= 0 {
+			response.BadRequest(c, "account_ids must be positive")
+			return
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		accountIDs = append(accountIDs, id)
+	}
+	if len(accountIDs) > 5000 {
+		response.BadRequest(c, "account_ids may hold at most 5000 entries")
+		return
+	}
+	restored, skipped, err := h.adminService.RestoreAccountsByOriginProxy(c.Request.Context(), proxyID, accountIDs)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if restored == nil {
+		restored = []int64{}
+	}
+	if skipped == nil {
+		skipped = []int64{}
+	}
+	response.Success(c, restoreAccountsResponse{RestoredIDs: restored, SkippedIDs: skipped})
+}
+
 // Create handles creating a new proxy
 // POST /api/v1/admin/proxies
 func (h *ProxyHandler) Create(c *gin.Context) {
@@ -150,6 +248,11 @@ func (h *ProxyHandler) Create(c *gin.Context) {
 			Port:     req.Port,
 			Username: strings.TrimSpace(req.Username),
 			Password: strings.TrimSpace(req.Password),
+
+			ExpiresAt:      req.ExpiresAt,
+			FallbackMode:   req.FallbackMode,
+			BackupProxyID:  req.BackupProxyID,
+			ExpiryWarnDays: req.ExpiryWarnDays,
 		})
 		if err != nil {
 			return nil, err
@@ -173,14 +276,27 @@ func (h *ProxyHandler) Update(c *gin.Context) {
 		return
 	}
 
+	if req.Username != nil {
+		*req.Username = strings.TrimSpace(*req.Username)
+	}
+	if req.Password != nil {
+		*req.Password = strings.TrimSpace(*req.Password)
+	}
 	proxy, err := h.adminService.UpdateProxy(c.Request.Context(), proxyID, &service.UpdateProxyInput{
 		Name:     strings.TrimSpace(req.Name),
 		Protocol: strings.TrimSpace(req.Protocol),
 		Host:     strings.TrimSpace(req.Host),
 		Port:     req.Port,
-		Username: strings.TrimSpace(req.Username),
-		Password: strings.TrimSpace(req.Password),
+		Username: req.Username,
+		Password: req.Password,
 		Status:   strings.TrimSpace(req.Status),
+
+		ExpiresAtSet:     req.ExpiresAt.Set,
+		ExpiresAt:        req.ExpiresAt.Value,
+		FallbackMode:     req.FallbackMode,
+		BackupProxyIDSet: req.BackupProxyID.Set,
+		BackupProxyID:    req.BackupProxyID.Value,
+		ExpiryWarnDays:   req.ExpiryWarnDays,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)

@@ -78,6 +78,13 @@ describe('AppSidebar model square navigation', () => {
   })
 })
 
+describe('AppSidebar simple-mode navigation', () => {
+  it('keeps group management visible in simple mode', () => {
+    expect(componentSource).toContain("path: '/admin/groups', label: t('nav.groups'), icon: FolderIcon }")
+    expect(componentSource).not.toContain("path: '/admin/groups', label: t('nav.groups'), icon: FolderIcon, hideInSimpleMode: true")
+  })
+})
+
 describe('AppSidebar security audit navigation', () => {
   it('keeps the security audit group visible in simple mode', () => {
     const match = componentSource.match(/\{[^{}]*path: '\/admin\/security-audit'[\s\S]*?children: \[[\s\S]*?\][\s\S]*?\}/)

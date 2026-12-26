@@ -10,6 +10,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
 	dbusagecleanuptask "github.com/Wei-Shaw/sub2api/ent/usagecleanuptask"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -244,7 +245,7 @@ func TestUsageCleanupTaskFromEntFull(t *testing.T) {
 
 func TestUsageCleanupTaskFromEntInvalidFilters(t *testing.T) {
 	task, err := usageCleanupTaskFromEnt(&dbent.UsageCleanupTask{
-		Filters: json.RawMessage("invalid-json"),
+		Filters: domain.RawJSON("invalid-json"),
 	})
 	require.Error(t, err)
 	require.Empty(t, task)

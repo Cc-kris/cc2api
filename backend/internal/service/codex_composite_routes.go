@@ -1,23 +1,31 @@
 package service
 
-// Minimal composite-route surface required by the Codex directory subsystem
-// (V07-T12b). The fork keeps composite groups out of the admin UI, so this file
-// carries only the types and matching logic the manifest builder reads. It is
-// deliberately functional, not a stub: explicit exact/prefix routes, endpoint
-// filtering, and provider detection all behave like upstream.
+// Composite routing is shared by management previews and the Codex directory.
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
 const (
 	CompositeRouteMatchExact  = "exact"
 	CompositeRouteMatchPrefix = "prefix"
 
-	CompositeRouteEndpointAny       = "any"
-	CompositeRouteEndpointResponses = "responses"
+	CompositeRouteEndpointAny             = "any"
+	CompositeRouteEndpointMessages        = "messages"
+	CompositeRouteEndpointCountTokens     = "count_tokens"
+	CompositeRouteEndpointResponses       = "responses"
+	CompositeRouteEndpointChatCompletions = "chat_completions"
+	CompositeRouteEndpointEmbeddings      = "embeddings"
+	CompositeRouteEndpointImages          = "images"
+	CompositeRouteEndpointGemini          = "gemini"
 )
 
 // CompositeModelRoute maps one public model identifier in a composite group to
@@ -40,6 +48,299 @@ type CompositeModelRouteRepository interface {
 	ListByGroup(ctx context.Context, groupID int64, includeDisabled bool) ([]CompositeModelRoute, error)
 }
 
+// CompositeModelRouteStore extends the read-only boundary without breaking
+// existing manifest readers and test doubles.
+type CompositeModelRouteStore interface {
+	CompositeModelRouteRepository
+	Create(ctx context.Context, route *CompositeModelRoute) error
+	Update(ctx context.Context, route *CompositeModelRoute) error
+	Delete(ctx context.Context, groupID, routeID int64) error
+}
+
+var (
+	ErrCompositeRouteNotFound = infraerrors.NotFound("COMPOSITE_ROUTE_NOT_FOUND", "composite route not found")
+	ErrCompositeRouteExists   = infraerrors.New(http.StatusBadRequest, "COMPOSITE_ROUTE_EXISTS", "a route for this endpoint, match type and public model already exists")
+	ErrNotCompositeGroup      = infraerrors.Conflict("NOT_COMPOSITE_GROUP", "composite routes require a composite group")
+)
+
+// CompositeRouteDecision is shared by internal resolver callers. The management
+// handler projects it onto the public preview contract (rule and nullable targets).
+type CompositeRouteDecision struct {
+	Matched            bool                 `json:"matched"`
+	MatchedRoute       *CompositeModelRoute `json:"matched_route"`
+	TargetPlatform     string               `json:"target_platform"`
+	UpstreamModel      string               `json:"upstream_model"`
+	Source             string               `json:"source"`
+	Ambiguous          bool                 `json:"ambiguous"`
+	CandidatePlatforms []string             `json:"candidate_platforms,omitempty"`
+}
+
+func invalidCompositeRoute(message string) error {
+	return infraerrors.New(http.StatusBadRequest, "INVALID_COMPOSITE_ROUTE", message)
+}
+
+func validCompositeEndpoint(endpoint string) bool {
+	return endpoint == CompositeRouteEndpointAny || normalizeCompositeRouteEndpoint(endpoint) == endpoint
+}
+
+// NormalizeCompositeModelRoute validates writes, rather than silently coercing
+// an invalid endpoint or match type into a broader routing rule.
+func NormalizeCompositeModelRoute(route *CompositeModelRoute) error {
+	if route == nil {
+		return invalidCompositeRoute("route is required")
+	}
+	route.PublicModel = strings.TrimSpace(route.PublicModel)
+	route.UpstreamModel = strings.TrimSpace(route.UpstreamModel)
+	route.Notes = strings.TrimSpace(route.Notes)
+	if utf8.RuneCountInString(route.Notes) > 2000 {
+		return invalidCompositeRoute("notes must be at most 2000 characters")
+	}
+	route.TargetPlatform = strings.ToLower(strings.TrimSpace(route.TargetPlatform))
+	route.MatchType = strings.ToLower(strings.TrimSpace(route.MatchType))
+	route.Endpoint = strings.ToLower(strings.TrimSpace(route.Endpoint))
+	if route.MatchType == "" {
+		route.MatchType = CompositeRouteMatchExact
+	}
+	if route.Endpoint == "" {
+		route.Endpoint = CompositeRouteEndpointAny
+	}
+	if route.PublicModel == "" || utf8.RuneCountInString(route.PublicModel) > 200 || utf8.RuneCountInString(route.UpstreamModel) > 200 {
+		return invalidCompositeRoute("public_model is required; model names must be at most 200 characters")
+	}
+	if route.MatchType != CompositeRouteMatchExact && route.MatchType != CompositeRouteMatchPrefix {
+		return invalidCompositeRoute("match_type must be exact or prefix")
+	}
+	if !validCompositeEndpoint(route.Endpoint) {
+		return invalidCompositeRoute("unsupported endpoint")
+	}
+	if !isConcreteRequestPlatform(route.TargetPlatform) {
+		return invalidCompositeRoute("unsupported target_platform")
+	}
+	if route.Priority < -2147483648 || route.Priority > 2147483647 {
+		return invalidCompositeRoute("priority must fit a signed 32-bit integer")
+	}
+	return nil
+}
+
+// CompositeRouteService validates the owning group before any route read/write.
+// No preview performs scheduling, token refresh or upstream requests.
+type CompositeRouteService struct {
+	store    CompositeModelRouteStore
+	groups   GroupRepository
+	accounts AccountRepository
+	resolver *CompositeRouteResolver
+}
+
+func NewCompositeRouteService(store CompositeModelRouteStore, groups GroupRepository, accounts AccountRepository, resolver *CompositeRouteResolver) *CompositeRouteService {
+	return &CompositeRouteService{store: store, groups: groups, accounts: accounts, resolver: resolver}
+}
+
+func (s *CompositeRouteService) requireGroup(ctx context.Context, groupID int64) error {
+	if groupID <= 0 {
+		return ErrGroupNotFound
+	}
+	group, err := s.groups.GetByIDLite(ctx, groupID)
+	if err != nil {
+		return err
+	}
+	if group == nil {
+		return ErrGroupNotFound
+	}
+	if group.Platform != PlatformComposite {
+		return ErrNotCompositeGroup
+	}
+	return nil
+}
+
+func (s *CompositeRouteService) List(ctx context.Context, groupID int64) ([]CompositeModelRoute, error) {
+	if err := s.requireGroup(ctx, groupID); err != nil {
+		return nil, err
+	}
+	return s.store.ListByGroup(ctx, groupID, true)
+}
+
+// Get includes disabled routes so partial updates retain every omitted field.
+func (s *CompositeRouteService) Get(ctx context.Context, groupID, routeID int64) (*CompositeModelRoute, error) {
+	routes, err := s.List(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	for _, route := range routes {
+		if route.ID == routeID {
+			return &route, nil
+		}
+	}
+	return nil, ErrCompositeRouteNotFound
+}
+
+func (s *CompositeRouteService) Save(ctx context.Context, groupID, routeID int64, route CompositeModelRoute) (*CompositeModelRoute, error) {
+	if err := s.requireGroup(ctx, groupID); err != nil {
+		return nil, err
+	}
+	route.ID, route.GroupID = routeID, groupID
+	if err := NormalizeCompositeModelRoute(&route); err != nil {
+		return nil, err
+	}
+	var err error
+	if routeID == 0 {
+		err = s.store.Create(ctx, &route)
+	} else {
+		err = s.store.Update(ctx, &route)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &route, nil
+}
+
+func (s *CompositeRouteService) Delete(ctx context.Context, groupID, routeID int64) error {
+	if err := s.requireGroup(ctx, groupID); err != nil {
+		return err
+	}
+	return s.store.Delete(ctx, groupID, routeID)
+}
+
+func (s *CompositeRouteService) Preview(ctx context.Context, groupID int64, model, endpoint string) (*CompositeRouteDecision, error) {
+	if err := s.requireGroup(ctx, groupID); err != nil {
+		return nil, err
+	}
+	model, endpoint = strings.TrimSpace(model), strings.ToLower(strings.TrimSpace(endpoint))
+	if endpoint == "" {
+		endpoint = CompositeRouteEndpointAny
+	}
+	if model == "" || utf8.RuneCountInString(model) > 200 || !validCompositeEndpoint(endpoint) {
+		return nil, invalidCompositeRoute("model must contain 1 to 200 characters and endpoint must be valid")
+	}
+	if s.accounts == nil {
+		return s.resolver.Resolve(ctx, groupID, model, endpoint, nil)
+	}
+	return s.resolver.resolveRequest(ctx, groupID, model, endpoint, s.accounts)
+}
+
+// CompositeOwnershipRepository reads configured model owners, including disabled
+// and errored accounts that the regular ListByGroup query excludes.
+type CompositeOwnershipRepository interface {
+	ListByGroupForCompositeOwnership(ctx context.Context, groupID int64) ([]Account, error)
+}
+
+// resolveRequest reads configured ownership only on a route miss. Load the full
+// group, not the schedulable pool: throttling or pausing must not change routing.
+func (r *CompositeRouteResolver) resolveRequest(ctx context.Context, groupID int64, model, endpoint string, repo AccountRepository) (*CompositeRouteDecision, error) {
+	return r.resolve(ctx, groupID, model, endpoint, func() ([]Account, error) {
+		if repo == nil {
+			return nil, fmt.Errorf("composite account repository is not configured")
+		}
+		listOwners := repo.ListByGroup // compatibility for repositories without a separate ownership query
+		if owners, ok := repo.(CompositeOwnershipRepository); ok {
+			listOwners = owners.ListByGroupForCompositeOwnership
+		}
+		accounts, err := listOwners(ctx, groupID)
+		if err != nil {
+			return nil, fmt.Errorf("load composite model ownership: %w", err)
+		}
+		return accounts, nil
+	})
+}
+
+// Resolve uses an existing snapshot of the configured accounts.
+func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, model, endpoint string, accounts []Account) (*CompositeRouteDecision, error) {
+	return r.resolve(ctx, groupID, model, endpoint, func() ([]Account, error) { return accounts, nil })
+}
+
+func (r *CompositeRouteResolver) resolve(ctx context.Context, groupID int64, model, endpoint string, loadAccounts func() ([]Account, error)) (*CompositeRouteDecision, error) {
+	if r == nil || r.repo == nil {
+		return nil, fmt.Errorf("composite route repository is not configured")
+	}
+	routes, err := r.repo.ListByGroup(ctx, groupID, false)
+	if err != nil {
+		return nil, err
+	}
+	if decision, err := resolveCompositeRule(routes, model, endpoint); decision != nil || err != nil {
+		return decision, err
+	}
+	accounts, err := loadAccounts()
+	if err != nil {
+		return nil, err
+	}
+	ownership := resolveCompositeAccountModel(model, accounts)
+	if ownership.Matched {
+		return ownership, nil
+	}
+	if ownership.Ambiguous && compositeOwnershipRequiresExplicitRoute(model, accounts) {
+		return nil, invalidCompositeRoute(fmt.Sprintf("Model %q is mapped on multiple provider platforms; configure an explicit composite route", model))
+	}
+	if platform, ok := DetectModelPlatform(model); ok {
+		return &CompositeRouteDecision{Matched: true, TargetPlatform: platform, UpstreamModel: model, Source: "detector"}, nil
+	}
+	return ownership, nil
+}
+
+func resolveCompositeRule(routes []CompositeModelRoute, model, endpoint string) (*CompositeRouteDecision, error) {
+	if route, ok := matchCompositeRoute(routes, model, endpoint); ok {
+		for i := range routes {
+			other := routes[i]
+			if !other.Enabled || strings.TrimSpace(other.PublicModel) != strings.TrimSpace(route.PublicModel) ||
+				normalizeCompositeRouteMatchType(other.MatchType) != route.MatchType || normalizeCompositeRouteEndpoint(other.Endpoint) != route.Endpoint {
+				continue
+			}
+			if other.TargetPlatform != route.TargetPlatform || other.UpstreamModel != route.UpstreamModel {
+				return nil, invalidCompositeRoute("contradictory effective routes")
+			}
+		}
+		if !isConcreteRequestPlatform(route.TargetPlatform) {
+			return nil, invalidCompositeRoute("stored route has an unsupported target_platform")
+		}
+		upstream := route.UpstreamModel
+		if upstream == "" {
+			upstream = model
+		}
+		return &CompositeRouteDecision{Matched: true, MatchedRoute: &route, TargetPlatform: route.TargetPlatform, UpstreamModel: upstream, Source: "route"}, nil
+	}
+	return nil, nil
+}
+
+// compositeOwnershipRequiresExplicitRoute preserves the safety boundary for
+// OpenAI-gateway OAuth credentials. Their cross-provider model mappings cannot
+// be resolved by a detector heuristic, so both management preview and gateway
+// dispatch require an explicit route with the same public error.
+func compositeOwnershipRequiresExplicitRoute(model string, accounts []Account) bool {
+	for i := range accounts {
+		account := &accounts[i]
+		if !domain.UsesOpenAIGateway(account.Platform) ||
+			(account.Type != AccountTypeOAuth && account.Type != AccountTypeSetupToken) {
+			continue
+		}
+		if _, claims := account.ResolveMappedModel(model); claims {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveCompositeAccountModel(model string, accounts []Account) *CompositeRouteDecision {
+	platforms := make(map[string]struct{})
+	for i := range accounts {
+		account := &accounts[i]
+		if !isConcreteRequestPlatform(account.Platform) {
+			continue
+		}
+		if _, matched := account.ResolveMappedModel(model); matched {
+			platforms[account.Platform] = struct{}{}
+		}
+	}
+	decision := &CompositeRouteDecision{Source: "none", UpstreamModel: model}
+	for platform := range platforms {
+		decision.CandidatePlatforms = append(decision.CandidatePlatforms, platform)
+	}
+	sort.Strings(decision.CandidatePlatforms)
+	if len(platforms) == 1 {
+		decision.Matched, decision.Source, decision.TargetPlatform = true, "account_model", decision.CandidatePlatforms[0]
+	} else if len(platforms) > 1 {
+		decision.Ambiguous, decision.Source = true, "ambiguity"
+	}
+	return decision
+}
+
 // CompositeRouteResolver resolves a public model through explicit group routes.
 type CompositeRouteResolver struct {
 	repo CompositeModelRouteRepository
@@ -55,7 +356,9 @@ func normalizeCompositeRouteEndpoint(endpoint string) string {
 		return CompositeRouteEndpointAny
 	}
 	switch endpoint {
-	case CompositeRouteEndpointResponses:
+	case CompositeRouteEndpointMessages, CompositeRouteEndpointCountTokens,
+		CompositeRouteEndpointResponses, CompositeRouteEndpointChatCompletions,
+		CompositeRouteEndpointEmbeddings, CompositeRouteEndpointImages, CompositeRouteEndpointGemini:
 		return endpoint
 	default:
 		return CompositeRouteEndpointAny
@@ -79,6 +382,7 @@ func matchCompositeRoute(routes []CompositeModelRoute, model, endpoint string) (
 	if len(routes) == 0 {
 		return CompositeModelRoute{}, false
 	}
+	endpoint = normalizeCompositeRouteEndpoint(endpoint)
 
 	type candidate struct {
 		route          CompositeModelRoute
@@ -88,6 +392,9 @@ func matchCompositeRoute(routes []CompositeModelRoute, model, endpoint string) (
 	}
 	candidates := make([]candidate, 0, len(routes))
 	for _, route := range routes {
+		if !route.Enabled {
+			continue
+		}
 		route.Endpoint = normalizeCompositeRouteEndpoint(route.Endpoint)
 		if route.Endpoint != endpoint && route.Endpoint != CompositeRouteEndpointAny {
 			continue
@@ -171,7 +478,10 @@ func DetectModelPlatform(model string) (string, bool) {
 		case "xai", "x-ai", "grok":
 			return PlatformGrok, true
 		case "kimi", "moonshot":
-			return PlatformKimi, true
+			if isKimiFamilyModel(rest) {
+				return PlatformKimi, true
+			}
+			return "", false
 		case "zhipu", "glm", "bigmodel":
 			return PlatformZhipu, true
 		case "deepseek":
@@ -203,10 +513,7 @@ func DetectModelPlatform(model string) (string, bool) {
 		return PlatformGemini, true
 	case normalized == "grok" || strings.HasPrefix(normalized, "grok-"):
 		return PlatformGrok, true
-	case normalized == "k3",
-		normalized == "k3-256k",
-		strings.HasPrefix(normalized, "kimi-"),
-		strings.HasPrefix(normalized, "moonshot-"):
+	case isKimiFamilyModel(normalized):
 		return PlatformKimi, true
 	case strings.HasPrefix(normalized, "glm-"):
 		return PlatformZhipu, true

@@ -8,7 +8,7 @@
 
 import { platformLabel as catalogPlatformLabel } from '@/constants/platformCatalog'
 
-export type Platform = 'anthropic' | 'openai' | 'antigravity' | 'gemini' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek'
+export type Platform = 'anthropic' | 'openai' | 'antigravity' | 'gemini' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek' | 'composite'
 
 // ── Badge (bg + text + border, for inline badges with border) ───────
 const BADGE: Record<Platform, string> = {
@@ -22,6 +22,7 @@ const BADGE: Record<Platform, string> = {
   kimi: 'bg-violet-500/10 text-violet-600 border-violet-500/30 dark:text-violet-400',
   zhipu: 'bg-indigo-500/10 text-indigo-600 border-indigo-500/30 dark:text-indigo-400',
   deepseek: 'bg-teal-500/10 text-teal-600 border-teal-500/30 dark:text-teal-400',
+  composite: 'bg-cyan-500/10 text-cyan-600 border-cyan-500/30 dark:text-cyan-400',
 }
 const BADGE_DEFAULT = 'bg-neutral-500/10 text-neutral-600 border-neutral-500/30 dark:text-neutral-400'
 
@@ -37,6 +38,7 @@ const BADGE_LIGHT: Record<Platform, string> = {
   kimi: 'bg-violet-500/10 text-violet-600 dark:bg-violet-500/10 dark:text-violet-300',
   zhipu: 'bg-indigo-500/10 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-300',
   deepseek: 'bg-teal-500/10 text-teal-600 dark:bg-teal-500/10 dark:text-teal-300',
+  composite: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-400',
 }
 
 // ── Border ──────────────────────────────────────────────────────────
@@ -51,6 +53,7 @@ const BORDER: Record<Platform, string> = {
   kimi: 'border-violet-500/20 dark:border-violet-500/20',
   zhipu: 'border-indigo-500/20 dark:border-indigo-500/20',
   deepseek: 'border-teal-500/20 dark:border-teal-500/20',
+  composite: 'border-cyan-500/20 dark:border-cyan-500/20',
 }
 const BORDER_DEFAULT = 'border-neutral-500/20 dark:border-neutral-500/20'
 
@@ -66,6 +69,7 @@ const ACCENT_BAR: Record<Platform, string> = {
   kimi: 'bg-gradient-to-r from-violet-400 to-violet-500',
   zhipu: 'bg-gradient-to-r from-indigo-400 to-indigo-500',
   deepseek: 'bg-gradient-to-r from-teal-400 to-teal-500',
+  composite: 'bg-gradient-to-r from-cyan-400 to-cyan-500',
 }
 const ACCENT_BAR_DEFAULT = 'bg-gradient-to-r from-neutral-400 to-neutral-500'
 
@@ -81,6 +85,7 @@ const TEXT: Record<Platform, string> = {
   kimi: 'text-violet-600 dark:text-violet-400',
   zhipu: 'text-indigo-600 dark:text-indigo-400',
   deepseek: 'text-teal-600 dark:text-teal-400',
+  composite: 'text-cyan-600 dark:text-cyan-400',
 }
 const TEXT_DEFAULT = 'text-neutral-600 dark:text-neutral-400'
 
@@ -96,6 +101,7 @@ const ICON: Record<Platform, string> = {
   kimi: 'text-violet-500 dark:text-violet-400',
   zhipu: 'text-indigo-500 dark:text-indigo-400',
   deepseek: 'text-teal-500 dark:text-teal-400',
+  composite: 'text-cyan-500 dark:text-cyan-400',
 }
 const ICON_DEFAULT = 'text-neutral-500 dark:text-neutral-400'
 
@@ -111,6 +117,7 @@ const BUTTON: Record<Platform, string> = {
   kimi: 'bg-violet-500 text-white hover:bg-violet-600 active:bg-violet-700 dark:bg-violet-500/80 dark:hover:bg-violet-500',
   zhipu: 'bg-indigo-500 text-white hover:bg-indigo-600 active:bg-indigo-700 dark:bg-indigo-500/80 dark:hover:bg-indigo-500',
   deepseek: 'bg-teal-500 text-white hover:bg-teal-600 active:bg-teal-700 dark:bg-teal-500/80 dark:hover:bg-teal-500',
+  composite: 'bg-cyan-600 text-white hover:bg-cyan-700 active:bg-cyan-800 dark:bg-cyan-600/80 dark:hover:bg-cyan-600',
 }
 const BUTTON_DEFAULT = 'bg-neutral-500 text-white hover:bg-neutral-600 dark:bg-neutral-600 dark:hover:bg-neutral-500'
 
@@ -126,6 +133,7 @@ const DISCOUNT: Record<Platform, string> = {
   kimi: 'bg-violet-100 text-violet-700 dark:bg-violet-900/40 dark:text-violet-300',
   zhipu: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300',
   deepseek: 'bg-teal-100 text-teal-700 dark:bg-teal-900/40 dark:text-teal-300',
+  composite: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-900/40 dark:text-cyan-300',
 }
 const DISCOUNT_DEFAULT = 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300'
 
@@ -141,6 +149,7 @@ const GRADIENT: Record<Platform, string> = {
   kimi: 'from-violet-500 to-violet-600',
   zhipu: 'from-indigo-500 to-indigo-600',
   deepseek: 'from-teal-500 to-teal-600',
+  composite: 'from-cyan-500 to-cyan-600',
 }
 const GRADIENT_DEFAULT = 'from-neutral-500 to-neutral-600'
 
@@ -156,6 +165,7 @@ const GRADIENT_TEXT: Record<Platform, string> = {
   kimi: 'text-violet-100',
   zhipu: 'text-indigo-100',
   deepseek: 'text-teal-100',
+  composite: 'text-cyan-100',
 }
 const GRADIENT_TEXT_DEFAULT = 'text-neutral-100'
 
@@ -170,13 +180,14 @@ const GRADIENT_SUBTEXT: Record<Platform, string> = {
   kimi: 'text-violet-200',
   zhipu: 'text-indigo-200',
   deepseek: 'text-teal-200',
+  composite: 'text-cyan-200',
 }
 const GRADIENT_SUBTEXT_DEFAULT = 'text-neutral-200'
 
 // ── Public API ──────────────────────────────────────────────────────
 
 function isPlatform(p: string): p is Platform {
-  return p === 'anthropic' || p === 'openai' || p === 'antigravity' || p === 'gemini' || p === 'grok' || p === 'seedace' || p === 'ollama' || p === 'kimi' || p === 'zhipu' || p === 'deepseek'
+  return p === 'anthropic' || p === 'openai' || p === 'antigravity' || p === 'gemini' || p === 'grok' || p === 'seedace' || p === 'ollama' || p === 'kimi' || p === 'zhipu' || p === 'deepseek' || p === 'composite'
 }
 
 export function platformBadgeClass(p: string): string {

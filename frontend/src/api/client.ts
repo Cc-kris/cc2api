@@ -41,6 +41,17 @@ const getUserTimezone = (): string => {
   }
 }
 
+const isGroupUsageSummaryRequest = (config: InternalAxiosRequestConfig): boolean => {
+  try {
+    // Resolve the Axios-composed URL without serializing the caller's params.
+    const url = new URL(apiClient.getUri({ ...config, params: null }), document.baseURI)
+    const apiOrigin = new URL(API_BASE_URL, document.baseURI).origin
+    return url.origin === apiOrigin && url.pathname === '/api/v1/admin/groups/usage-summary'
+  } catch {
+    return false
+  }
+}
+
 apiClient.interceptors.request.use(
   (config: InternalAxiosRequestConfig) => {
     // Attach token from localStorage
@@ -54,8 +65,8 @@ apiClient.interceptors.request.use(
       config.headers['Accept-Language'] = getLocale()
     }
 
-    // Attach timezone for all GET requests (backend may use it for default date ranges)
-    if (config.method === 'get') {
+    // Other GET endpoints may use the browser timezone for default date ranges.
+    if (config.method === 'get' && !isGroupUsageSummaryRequest(config)) {
       if (!config.params) {
         config.params = {}
       }

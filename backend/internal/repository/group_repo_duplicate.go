@@ -40,7 +40,7 @@ func (r *groupRepository) FindByDuplicateOperationID(ctx context.Context, operat
 }
 
 // CreateFromSource commits the copied group, its exact-priority account
-// bindings, and its scheduler outbox event in one transaction. Accounts that
+// bindings, live composite routes, and scheduler outbox event in one transaction. Accounts that
 // are soft-deleted are skipped, and API-key accounts are skipped when the copy
 // requires OAuth-only accounts.
 func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service.Group, sourceGroupID int64) error {
@@ -81,6 +81,20 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 	}
 	if count, countErr := result.RowsAffected(); countErr == nil {
 		groupIn.AccountCount = count
+	}
+	if groupIn.Platform == service.PlatformComposite {
+		// Bind every live source rule (including disabled ones) to the new group.
+		_, err = txClient.ExecContext(ctx,
+			`INSERT INTO composite_model_routes
+			 (group_id, public_model, match_type, target_platform, upstream_model, endpoint, priority, enabled, notes, created_at, updated_at)
+			 SELECT $2, public_model, match_type, target_platform, upstream_model, endpoint, priority, enabled, notes, NOW(), NOW()
+			 FROM composite_model_routes
+			 WHERE group_id = $1 AND deleted_at IS NULL
+			 ON CONFLICT (group_id, endpoint, match_type, public_model) WHERE deleted_at IS NULL DO NOTHING`,
+			sourceGroupID, groupIn.ID)
+		if err != nil {
+			return fmt.Errorf("copy composite model routes: %w", err)
+		}
 	}
 	if err := enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
 		return err

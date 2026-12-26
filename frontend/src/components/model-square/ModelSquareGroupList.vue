@@ -42,6 +42,13 @@
         <div v-if="group.has_custom_multiplier" class="mt-1 text-xs text-gray-600 dark:text-dark-300">
           {{ t('modelSquare.defaultMultiplier', { value: formatFixedMultiplier(group.default_multiplier) }) }}
         </div>
+        <div
+          v-if="videoMultiplierLabel(group)"
+          data-testid="model-square-group-video-multiplier"
+          class="mt-1 text-xs text-gray-600 dark:text-dark-300"
+        >
+          {{ videoMultiplierLabel(group) }}
+        </div>
       </button>
     </div>
   </div>
@@ -72,6 +79,13 @@
               <span>
                 <span class="block font-medium text-gray-900 dark:text-white">{{ group.name }}</span>
                 <span class="text-xs text-gray-500">{{ group.platform }} · {{ t('modelSquare.modelCount', { count: group.model_count }) }}</span>
+                <span
+                  v-if="videoMultiplierLabel(group)"
+                  data-testid="model-square-mobile-group-video-multiplier"
+                  class="block text-xs text-gray-500"
+                >
+                  {{ videoMultiplierLabel(group) }}
+                </span>
               </span>
               <span class="font-semibold text-gray-900 dark:text-white">{{ formatFixedMultiplier(group.effective_multiplier) }}×</span>
             </button>
@@ -89,6 +103,7 @@ import type { ModelSquareGroup } from '@/api/modelSquare'
 import Icon from '@/components/icons/Icon.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
 import { formatFixedMultiplier } from '@/utils/formatters'
+import { resolveIndependentVideoMultiplier } from '@/utils/modelSquare'
 
 const props = defineProps<{ groups: ModelSquareGroup[]; selectedId: number | null }>()
 const emit = defineEmits<{ select: [id: number] }>()
@@ -108,6 +123,16 @@ watch(() => props.selectedId, id => {
   const index = props.groups.findIndex(group => group.id === id)
   if (index >= 0) focusedIndex.value = index
 }, { immediate: true })
+
+function videoMultiplierLabel(group: ModelSquareGroup): string | null {
+  const multiplier = resolveIndependentVideoMultiplier(
+    group.platform,
+    group.video_rate_independent,
+    group.video_rate_multiplier,
+  )
+  if (multiplier === null) return null
+  return t('modelSquare.videoIndependentMultiplier', { value: formatFixedMultiplier(multiplier) })
+}
 
 function select(id: number) {
   drawerOpen.value = false

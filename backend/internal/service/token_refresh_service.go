@@ -11,7 +11,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
-	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
 
 // tokenRefreshTempUnschedDuration token 刷新重试耗尽后临时不可调度的持续时间
@@ -699,7 +698,7 @@ func (s *TokenRefreshService) processProviderAccounts(
 			skipped++
 		default:
 			failed++
-			slog.Warn("token_refresh.account_refresh_failed", "account_id", result.accountID, "platform", state.registration.platform, "error", logredact.RedactText(result.err.Error()))
+			slog.Warn("token_refresh.account_refresh_failed", "account_id", result.accountID, "platform", state.registration.platform, "error", RefreshFailureSummary(result.err))
 		}
 	}
 	return refreshed, skipped, failed
@@ -978,7 +977,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 
 		// 不可重试错误（invalid_grant/invalid_client 等）直接标记 error 状态并返回
 		if isNonRetryableRefreshError(err) {
-			errorMsg := "Token refresh failed (non-retryable): " + logredact.RedactText(err.Error())
+			errorMsg := "Token refresh failed (non-retryable): " + RefreshFailureSummary(err)
 			isGrokOAuth := account.IsGrokOAuth()
 			if !isGrokOAuth {
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
@@ -1030,7 +1029,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 					cacheInvalidationFailed = true
 					slog.Warn("token_refresh.invalidate_failed_token_cache_failed",
 						"account_id", account.ID,
-						"error", logredact.RedactText(invalidateErr.Error()),
+						"error", RefreshFailureSummary(invalidateErr),
 					)
 				}
 			}
@@ -1046,7 +1045,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			"account_id", account.ID,
 			"attempt", attempt,
 			"max_retries", maxRetries,
-			"error", logredact.RedactText(err.Error()),
+			"error", RefreshFailureSummary(err),
 		)
 
 		// 如果还有重试机会，等待后重试
@@ -1072,15 +1071,12 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		"account_id", account.ID,
 		"platform", account.Platform,
 		"max_retries", maxRetries,
-		"error", logredact.RedactText(lastErr.Error()),
+		"error", RefreshFailureSummary(lastErr),
 	)
 
 	// 设置临时不可调度 10 分钟（不标记 error，保持 status=active 让下个刷新周期能继续尝试）
 	until := time.Now().Add(tokenRefreshTempUnschedDuration)
-	reason := "token refresh retry exhausted"
-	if lastErr != nil {
-		reason += ": " + logredact.RedactText(lastErr.Error())
-	}
+	reason := "token refresh retry exhausted: " + RefreshFailureSummary(lastErr)
 	if account.IsGrokOAuth() {
 		conditionalRepo, ok := s.accountRepo.(GrokOAuthRefreshMutationRepository)
 		if !ok {
@@ -1166,6 +1162,23 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 			)
 		} else {
 			slog.Info("token_refresh.cleared_missing_project_id_error", "account_id", account.ID)
+			s.notifyAccountSchedulingBlockCleared(account.ID)
+		}
+	}
+	// OpenAI OAuth 账户：真实刷新成功后，之前因 token refresh 失败而置为 error 的账号
+	// 必须恢复。查询成功不证明 refresh token 已恢复（AC167 前半段），只有走到这里才成立。
+	// 形状与 SetError 写入的 errorMsg 一致，避免误清其他错误原因的账号。
+	if account.Platform == PlatformOpenAI &&
+		account.Type == AccountTypeOAuth &&
+		account.Status == StatusError &&
+		strings.HasPrefix(account.ErrorMessage, "Token refresh failed") {
+		if clearErr := s.accountRepo.ClearError(ctx, account.ID); clearErr != nil {
+			slog.Warn("token_refresh.clear_account_error_failed",
+				"account_id", account.ID,
+				"error", clearErr,
+			)
+		} else {
+			slog.Info("token_refresh.cleared_openai_refresh_error", "account_id", account.ID)
 			s.notifyAccountSchedulingBlockCleared(account.ID)
 		}
 	}

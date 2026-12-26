@@ -60,6 +60,10 @@ type User struct {
 	// 且该 (用户, 分组) 无 rpm_override 时作为全局兜底生效，计数键 rpm:u:{userID}:{min}。
 	RPMLimit int
 
+	// RestrictPublicGroups 开启后，该用户只能绑定已显式授权的分组；
+	// 非专属（公共）分组不再自动可用（V09-R13）。零值 false 保持历史行为。
+	RestrictPublicGroups bool
+
 	// UserGroupRPMOverride 来自 auth cache snapshot 的 (user, group) RPM 覆盖值。
 	// nil = 该 API Key 对应的 (user, group) 无 override；非 nil 时 checkRPM 直接使用，
 	// 避免每请求查 DB。字段不持久化到数据库。
@@ -83,11 +87,11 @@ func (u *User) IsActive() bool {
 // - Public groups (non-exclusive): all users can bind
 // - Exclusive groups: only users with the group in AllowedGroups can bind
 func (u *User) CanBindGroup(groupID int64, isExclusive bool) bool {
-	// 公开分组（非专属）：所有用户都可以绑定
-	if !isExclusive {
+	// 公开分组（非专属）：所有用户都可以绑定——除非该用户被限制只能使用授权分组。
+	if !isExclusive && !u.RestrictPublicGroups {
 		return true
 	}
-	// 专属分组：需要在 AllowedGroups 中
+	// 专属分组或被限制的公共分组：需要在 AllowedGroups 中
 	for _, id := range u.AllowedGroups {
 		if id == groupID {
 			return true

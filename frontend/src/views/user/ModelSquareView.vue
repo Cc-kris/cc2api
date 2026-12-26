@@ -27,10 +27,10 @@
         <EmptyState :title="t('modelSquare.noGroups')" :description="t('modelSquare.noGroupsDescription')" :action-text="t('nav.dashboard')" action-to="/dashboard" :action-icon="false" />
       </div>
 
-      <div v-else class="min-h-0 flex-1 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm dark:border-dark-700 dark:bg-dark-800 md:grid md:grid-cols-[minmax(220px,260px)_minmax(0,1fr)]">
+      <div v-else class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm dark:border-dark-700 dark:bg-dark-800 md:grid md:grid-cols-[minmax(220px,260px)_minmax(0,1fr)]">
         <ModelSquareGroupList :groups="groups" :selected-id="selectedGroupId" @select="selectGroup" />
 
-        <section class="flex min-h-0 min-w-0 flex-col">
+        <section class="flex min-h-0 min-w-0 flex-1 flex-col">
           <div class="border-b border-gray-200 p-4 dark:border-dark-700">
             <div class="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
               <div v-if="selectedGroup" class="min-w-0">
@@ -38,10 +38,15 @@
                   <h2 class="truncate text-base font-semibold text-gray-900 dark:text-white">{{ selectedGroup.name }}</h2>
                   <span class="text-xs text-gray-500">{{ selectedGroup.platform }}</span>
                 </div>
-                <p class="mt-1 text-xs text-gray-500">
-                  {{ selectedGroup.has_custom_multiplier
-                    ? t('modelSquare.myMultiplier', { value: formatFixedMultiplier(selectedGroup.effective_multiplier) })
-                    : t('modelSquare.defaultMultiplier', { value: formatFixedMultiplier(selectedGroup.effective_multiplier) }) }}
+                <p class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-gray-500">
+                  <span>
+                    {{ selectedGroup.has_custom_multiplier
+                      ? t('modelSquare.myMultiplier', { value: formatFixedMultiplier(selectedGroup.effective_multiplier) })
+                      : t('modelSquare.defaultMultiplier', { value: formatFixedMultiplier(selectedGroup.effective_multiplier) }) }}
+                  </span>
+                  <span v-if="selectedVideoMultiplier !== null" data-testid="model-square-video-multiplier">
+                    · {{ t('modelSquare.videoIndependentMultiplier', { value: formatFixedMultiplier(selectedVideoMultiplier) }) }}
+                  </span>
                 </p>
               </div>
               <div class="relative w-full xl:w-80">
@@ -72,8 +77,12 @@
             :loading="modelsLoading"
             :loading-more="loadingMore"
             :has-more="hasMore"
+            :platform="selectedGroup?.platform"
+            :video-rate-independent="selectedGroup?.video_rate_independent"
+            :video-rate-multiplier="selectedGroup?.video_rate_multiplier"
             @load-more="loadNextPage"
             @copied="appStore.showSuccess(t('modelSquare.modelCopied'))"
+            @copy-failed="appStore.showError(t('common.copyFailed'))"
           />
         </section>
       </div>
@@ -95,6 +104,7 @@ import { useModelSquare } from '@/composables/useModelSquare'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorCode, extractApiErrorMessage } from '@/utils/apiError'
 import { formatFixedMultiplier } from '@/utils/formatters'
+import { resolveIndependentVideoMultiplier } from '@/utils/modelSquare'
 
 const { t, locale } = useI18n()
 const route = useRoute()
@@ -110,6 +120,15 @@ const {
 } = useModelSquare()
 
 const selectedGroup = computed(() => groups.value.find(group => group.id === selectedGroupId.value) ?? null)
+const selectedVideoMultiplier = computed(() =>
+  selectedGroup.value
+    ? resolveIndependentVideoMultiplier(
+      selectedGroup.value.platform,
+      selectedGroup.value.video_rate_independent,
+      selectedGroup.value.video_rate_multiplier,
+    )
+    : null,
+)
 
 function routeGroupId() {
   const value = Number(route.query.group_id)

@@ -1,6 +1,8 @@
 import { apiClient } from './client'
 import type { BillingMode } from '@/constants/channel'
 
+export type ModelSquareBillingMode = BillingMode | 'video'
+
 export type ModelSquarePriceUnit =
   | 'per_1m_tokens'
   | 'per_1m_cache_tokens'
@@ -31,6 +33,11 @@ export interface ModelSquareTierPrice {
   output: ModelSquareUnitPrice | null
   cache_read: ModelSquareUnitPrice | null
   cache_write: ModelSquareUnitPrice | null
+  cache_write_1h?: ModelSquareUnitPrice | null
+  input_multiplier?: number | null
+  output_multiplier?: number | null
+  cache_write_multiplier?: number | null
+  cache_read_multiplier?: number | null
   per_request: ModelSquareUnitPrice | null
 }
 
@@ -47,11 +54,18 @@ export interface ModelSquarePrices {
 
 export interface ModelSquareModel {
   name: string
-  billing_mode: BillingMode
+  billing_mode: ModelSquareBillingMode
   pricing_source?: 'system' | 'channel' | 'mixed'
   prices: ModelSquarePrices
   fast_prices: ModelSquareFastPrices | null
   tiers: ModelSquareTierPrice[]
+  time_pricing?: {
+    timezone: string
+    weekdays_only?: boolean
+    periods: { start_minute: number; end_minute: number; multiplier: number }[]
+  } | null
+  reasoning_effort_multipliers?: Partial<Record<'low' | 'medium' | 'high' | 'xhigh' | 'max', number>> | null
+  reasoning_effort_multiplier_sources?: Partial<Record<'low' | 'medium' | 'high' | 'xhigh' | 'max', 'group' | 'channel'>> | null
 }
 
 export interface ModelSquareGroup {
@@ -62,6 +76,8 @@ export interface ModelSquareGroup {
   default_multiplier: string
   effective_multiplier: string
   has_custom_multiplier: boolean
+  video_rate_independent: boolean
+  video_rate_multiplier: number
   model_count: number
 }
 

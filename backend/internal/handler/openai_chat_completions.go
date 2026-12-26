@@ -89,7 +89,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", chatCompletionsImageModelUnsupportedMessage)
 		return
 	}
-	requestPlatform := openAICompatibleRequestPlatform(apiKey)
+	requestPlatform := openAICompatibleRequestPlatform(apiKey, c.Request.Context())
 	if requestPlatform == service.PlatformOpenAI && shouldFallbackOpenAIClientModel(reqModel) {
 		fallbackModel := ""
 		if h.gatewayService != nil {
@@ -404,6 +404,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				SessionID:              usageSessionID,
 				APIKeyService:          h.apiKeyService,
 				ChannelUsageFields:     channelMapping.ToUsageFields(reqModel, result.UpstreamModel),
+				RequestedPublicModel:   compositeRequestedPublicModel(apiKey, reqModel),
 				UpstreamAttempts:       service.CloneUsageUpstreamAttempts(upstreamAttempts),
 				CyberBlocked:           cyberBlocked,
 			}); err != nil {

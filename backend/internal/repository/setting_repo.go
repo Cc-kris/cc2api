@@ -23,7 +23,7 @@ func (r *settingRepository) SetContentModerationConfig(ctx context.Context, valu
 		defer func() { _ = tx.Rollback() }()
 		client = tx.Client()
 	}
-	if err := lockLiveGroups(ctx, client, groupIDs); err != nil {
+	if err := lockLiveGroups(ctx, client, groupIDs, client.Driver().Dialect()); err != nil {
 		return err
 	}
 	now := time.Now()

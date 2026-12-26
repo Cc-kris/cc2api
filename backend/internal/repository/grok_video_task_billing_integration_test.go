@@ -34,9 +34,12 @@ type grokVideoFailFirstBilling struct {
 
 func (r *grokVideoFailFirstBilling) Apply(ctx context.Context, cmd *service.UsageBillingCommand) (*service.UsageBillingApplyResult, error) {
 	if r.calls.Add(1) == 1 {
+		// A missing API key row makes the API key quota step fail. That step runs
+		// after the balance debit and before the account quota step, which now
+		// skips a missing account instead of failing.
 		attempt := *cmd
-		attempt.AccountQuotaCost = 1
-		attempt.AccountID = -1
+		attempt.APIKeyQuotaCost = 1
+		attempt.APIKeyID = -1
 		result, err := r.UsageBillingRepository.Apply(ctx, &attempt)
 		r.firstErr = err
 		return result, err
@@ -248,7 +251,7 @@ func TestGrokVideoBindingSurvivesCacheLossAndSettlesOnce(t *testing.T) {
 	require.Equal(t, http.StatusOK, complete.Code, complete.Body.String())
 	require.JSONEq(t, fmt.Sprintf(`{"status":"done","video":{"url":%q}}`, "/v1/videos/"+id+"/content"), complete.Body.String())
 	require.EqualValues(t, 1, billing.calls.Load())
-	require.ErrorIs(t, billing.firstErr, service.ErrAccountNotFound)
+	require.ErrorIs(t, billing.firstErr, service.ErrAPIKeyNotFound)
 	assertNoDebit()
 	first, err := bindings.GetGrokVideoTaskBinding(ctx, key.ID, user.ID, key.GroupID, id)
 	require.NoError(t, err)

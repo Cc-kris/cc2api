@@ -219,6 +219,34 @@ func TestGetUpstreamEndpoint_PrefersActualAntigravityCompatEndpoint(t *testing.T
 	require.Equal(t, EndpointAntigravityGenerateContent, GetUpstreamEndpoint(c, service.PlatformAntigravity))
 }
 
+// TestGetUpstreamEndpoint_PrefersOpenAIRuntimeEndpoint covers AC207: an inbound
+// /v1/responses request that was actually forwarded as raw Chat Completions must
+// be attributed to /v1/chat/completions, not to the inbound path. This is the
+// path where no ForwardResult exists (a 503 or transport failure), so the
+// runtime value is the only source of truth.
+func TestGetUpstreamEndpoint_PrefersOpenAIRuntimeEndpoint(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, EndpointResponses, nil)
+	c.Set(ctxKeyInboundEndpoint, EndpointResponses)
+	service.SetActualOpenAIUpstreamEndpoint(c, EndpointChatCompletions)
+
+	require.Equal(t, EndpointChatCompletions, GetUpstreamEndpoint(c, service.PlatformOpenAI))
+}
+
+// TestGetUpstreamEndpoint_IgnoresOpenAIRuntimeEndpointForOtherPlatforms keeps the
+// new branch narrow: Anthropic accounts must still derive from the inbound path
+// even if the OpenAI runtime key happens to be set.
+func TestGetUpstreamEndpoint_IgnoresOpenAIRuntimeEndpointForOtherPlatforms(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, EndpointMessages, nil)
+	c.Set(ctxKeyInboundEndpoint, EndpointMessages)
+	service.SetActualOpenAIUpstreamEndpoint(c, EndpointChatCompletions)
+
+	require.Equal(t, EndpointMessages, GetUpstreamEndpoint(c, service.PlatformAnthropic))
+}
+
 func TestGetUpstreamEndpoint_FullFlow(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)

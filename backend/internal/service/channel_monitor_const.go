@@ -133,8 +133,26 @@ var (
 	ErrChannelMonitorInvalidMode = infraerrors.BadRequest(
 		"CHANNEL_MONITOR_INVALID_MODE", "channel monitor mode must be active, passive, or quota",
 	)
-	ErrChannelMonitorProviderMode = infraerrors.New(http.StatusUnprocessableEntity,
+	ErrChannelMonitorProviderMode = infraerrors.BadRequest(
 		"CHANNEL_MONITOR_PROVIDER_MODE_UNSUPPORTED", "antigravity supports quota mode only",
+	)
+	ErrChannelMonitorAccountRequired = infraerrors.BadRequest(
+		"CHANNEL_MONITOR_ACCOUNT_REQUIRED", "account_id is required for quota mode",
+	)
+	ErrChannelMonitorInvalidAccountID = infraerrors.BadRequest(
+		"CHANNEL_MONITOR_INVALID_ACCOUNT_ID", "account_id must be a positive integer or null",
+	)
+	ErrChannelMonitorAccountNotSupportable = infraerrors.BadRequest(
+		"CHANNEL_MONITOR_ACCOUNT_NOT_SUPPORTABLE", "bound account cannot serve as a quota data source",
+	)
+	ErrChannelMonitorInvalidJitter = infraerrors.BadRequest(
+		"CHANNEL_MONITOR_INVALID_JITTER", "jitter_seconds must be >= 0",
+	)
+	ErrChannelMonitorJitterExceedsInterval = infraerrors.BadRequest(
+		"CHANNEL_MONITOR_JITTER_EXCEEDS_INTERVAL", "jitter_seconds must not exceed interval_seconds - 15",
+	)
+	ErrChannelMonitorMissingIdempotencyKey = infraerrors.BadRequest(
+		"CHANNEL_MONITOR_MISSING_IDEMPOTENCY_KEY", "Idempotency-Key header is required",
 	)
 	ErrChannelMonitorAccountProviderMismatch = infraerrors.New(http.StatusUnprocessableEntity,
 		"CHANNEL_MONITOR_ACCOUNT_PROVIDER_MISMATCH", "bound account platform must match monitor provider",
@@ -155,7 +173,7 @@ var (
 		"CHANNEL_MONITOR_ENDPOINT_SCHEME", "endpoint must use https scheme",
 	)
 	ErrChannelMonitorEndpointPath = infraerrors.BadRequest(
-		"CHANNEL_MONITOR_ENDPOINT_PATH", "endpoint must be base origin only (no path/query/fragment)",
+		"CHANNEL_MONITOR_ENDPOINT_PATH", "endpoint must not contain credentials, query parameters or a fragment",
 	)
 	ErrChannelMonitorEndpointPrivate = infraerrors.BadRequest(
 		"CHANNEL_MONITOR_ENDPOINT_PRIVATE", "endpoint must be a public host",

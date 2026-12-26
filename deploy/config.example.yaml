@@ -209,6 +209,14 @@ security:
     # Allow skipping TLS verification for proxy probe (debug only)
     # 允许代理探测时跳过 TLS 证书验证（仅用于调试）
     insecure_skip_verify: false
+    # Probe destinations in fallback order. An empty list uses these defaults.
+    # 探测地址按顺序尝试。留空时使用以下默认值。
+    # Supported parsers / 支持的解析器: ip-api, ipify, chatgpt-trace
+    urls:
+      - url: "http://ip-api.com/json/?lang=zh-CN"
+        parser: ip-api
+      - url: "http://api64.ipify.org?format=json"
+        parser: ipify
   proxy_fallback:
     # Allow auxiliary services (update check, pricing data) to fallback to direct
     # connection when proxy initialization fails. Does NOT affect AI gateway connections.
@@ -401,6 +409,9 @@ gateway:
       # Opt-in reset proximity and quota headroom signals; zero preserves existing scoring.
       reset: 0.0
       quota_headroom: 0.0
+      # Opt-in upstream cost multiplier signal (prefers accounts with lower upstream_cost_multiplier);
+      # zero (default) disables it and preserves existing scoring.
+      upstream_cost: 0.0
   # OpenAI 高级调度器补充配置
   openai_scheduler:
     # 是否允许 session_hash sticky 在账号健康度恶化时临时逃逸；false 可一键回退旧行为

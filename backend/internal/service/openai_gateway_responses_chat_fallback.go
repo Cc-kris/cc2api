@@ -220,11 +220,13 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	if customUA := account.GetOpenAIUserAgent(); customUA != "" {
 		upstreamReq.Header.Set("user-agent", customUA)
 	}
+	account.ApplyHeaderOverrides(upstreamReq.Header)
 
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
@@ -239,6 +241,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 			Kind:               "request_error",
 			Message:            safeErr,
 		})
+		s.rateLimitService.noteOllamaCloudUsageTransportError(ctx, account, err)
 		if foErr := newAnyErrorTransportFailover(ctx, s.cfg, err); foErr != nil {
 			return nil, foErr
 		}
@@ -427,7 +430,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			if err != nil {
 				logger.L().Warn("openai responses chat fallback: failed to marshal stream event",
 					zap.Error(err),
-					zap.String("request_id", requestID),
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				)
 				return fmt.Errorf("marshal responses stream event: %w", err)
 			}
@@ -439,7 +442,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 				clientDisconnected = true
 				logger.L().Debug("openai responses chat fallback: client disconnected, continuing to drain upstream for billing",
 					zap.Error(err),
-					zap.String("request_id", requestID),
+					zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 				)
 				return err
 			}
@@ -481,7 +484,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			logger.L().Warn("openai responses chat fallback: failed to parse chat stream chunk",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 			return &OpenAIForwardResult{
 				RequestID:       requestID,
@@ -511,7 +514,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai responses chat fallback: stream read error",
 				zap.Error(err),
-				zap.String("request_id", requestID),
+				zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 			)
 		}
 		return &OpenAIForwardResult{
@@ -544,7 +547,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 	if !sawDone {
 		logger.L().Debug("openai responses chat fallback: upstream stream ended without done sentinel",
-			zap.String("request_id", requestID),
+			zap.String("request_id", summarizeOptionalOpenAIWSIdentifierForLog(requestID)),
 		)
 	}
 

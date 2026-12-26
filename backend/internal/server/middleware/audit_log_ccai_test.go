@@ -21,6 +21,7 @@ func TestAuditLogCCAI_BodyOmittedRoutes(t *testing.T) {
 		target   string
 		payload  string
 	}{
+		{http.MethodPost, "/api/v1/admin/accounts/models/sync-upstream-preview", "/api/v1/admin/accounts/models/sync-upstream-preview", `{"api_key":"preview-secret","model_mapping":{"source":"preview-secret"}}`},
 		// V08 Passkey 凭证载荷
 		{http.MethodPost, "/api/v1/auth/passkey/login/finish", "/api/v1/auth/passkey/login/finish", `{"session_token":"tok","credential":{"id":"passkey-login-secret-14"}}`},
 		{http.MethodPost, "/api/v1/user/passkeys/register/finish", "/api/v1/user/passkeys/register/finish", `{"session_token":"tok","credential":{"id":"passkey-register-secret-15"}}`},
@@ -146,6 +147,7 @@ func TestAuditLogCCAI_ActionOverrides(t *testing.T) {
 		target     string
 		wantAction string
 	}{
+		{http.MethodPost, "/api/v1/admin/accounts/models/sync-upstream-preview", "/api/v1/admin/accounts/models/sync-upstream-preview", "admin.accounts.models.preview"},
 		{http.MethodPost, "/api/v1/admin/finance/backfill/run", "/api/v1/admin/finance/backfill/run", "admin.finance.backfill.run"},
 		{http.MethodPost, "/api/v1/admin/finance/initialization/apply", "/api/v1/admin/finance/initialization/apply", "admin.finance.initialization.apply"},
 		{http.MethodPost, "/api/v1/admin/finance/settlements/:id/reallocate", "/api/v1/admin/finance/settlements/99/reallocate", "admin.finance.settlement.reallocate"},
@@ -216,6 +218,20 @@ func TestAuditLogCCAI_OrdinaryGetAndGatewayErrorNotAudited(t *testing.T) {
 func TestAuditLogCCAI_NoNonExistentMainRoutes(t *testing.T) {
 	if _, ok := auditSensitiveReads["GET /api/v1/admin/data-management/s3/config"]; ok {
 		t.Fatal("unexpected non-existent route GET /api/v1/admin/data-management/s3/config in auditSensitiveReads")
+	}
+	if got := auditActionOverrides["POST /api/v1/admin/accounts/batch-delete"]; got != "admin.accounts.batch_delete" {
+		t.Fatalf("batch-delete audit action = %q", got)
+	}
+	// V09-AC223: the two proxy-restore routes must not fall back to the generic
+	// path-derived verb (create), which would hide a binding reset in the log.
+	expectedProxyRestore := map[string]string{
+		"POST /api/v1/admin/accounts/:id/proxy/restore":   "admin.accounts.proxy.restore",
+		"POST /api/v1/admin/proxies/:id/restore-accounts": "admin.proxies.accounts.restore",
+	}
+	for route, action := range expectedProxyRestore {
+		if got := auditActionOverrides[route]; got != action {
+			t.Fatalf("auditActionOverrides[%q] = %q, want %q", route, got, action)
+		}
 	}
 	expectedPromptAudit := map[string]string{
 		"PUT /api/v1/admin/prompt-audit/config":                   "admin.prompt_audit.config.update",

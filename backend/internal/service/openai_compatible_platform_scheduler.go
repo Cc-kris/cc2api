@@ -124,11 +124,12 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 	platform string,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	decision := OpenAIAccountScheduleDecision{Layer: openAIAccountScheduleLayerLoadBalance}
+	_, pinned := compositePlatformForGroup(ctx, groupID)
 	var accounts []Account
 	var err error
 	if s.schedulerSnapshot != nil {
 		accounts, _, err = s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, platform, false)
-	} else if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	} else if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !pinned {
 		accounts, err = s.accountRepo.ListSchedulableByPlatform(ctx, platform)
 	} else if groupID != nil {
 		accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, platform)
@@ -159,7 +160,13 @@ func (s *OpenAIGatewayService) selectCompatiblePlatformAccount(
 			continue
 		}
 		if isDomesticOpenAICompatiblePlatform(platform) && s.cnQuotaService != nil {
-			snapshot, snapshotErr := s.cnQuotaService.GetSnapshot(ctx, account, false)
+			if s.accountRepo == nil {
+				continue
+			}
+			snapshot, snapshotErr := s.cnQuotaService.getSnapshot(ctx, account, cnQuotaLookup{reload: s.accountRepo})
+			if snapshotErr == errCNQuotaReload {
+				continue
+			}
 			if snapshotErr == nil && cnProviderSnapshotBlocksScheduling(snapshot, time.Now()) {
 				continue
 			}
@@ -222,7 +229,7 @@ func cnProviderSnapshotBlocksScheduling(snapshot *CNProviderQuotaSnapshot, now t
 	if snapshot.ExpiresAt != nil && !now.Before(*snapshot.ExpiresAt) {
 		return false
 	}
-	if snapshot.Remaining != nil && *snapshot.Remaining <= 0 {
+	if snapshot.balanceLow() {
 		if snapshot.ResetAt == nil || now.Before(*snapshot.ResetAt) {
 			return true
 		}

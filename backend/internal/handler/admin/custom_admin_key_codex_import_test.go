@@ -43,7 +43,7 @@ func newCodexImportMemoryAdminService(initial []service.Account) *codexImportMem
 	return s
 }
 
-func (s *codexImportMemoryAdminService) ListAccounts(_ context.Context, _, _ int, _, _, _, _ string, _ int64, _, _, _ string) ([]service.Account, int64, error) {
+func (s *codexImportMemoryAdminService) ListAccounts(_ context.Context, _, _ int, _, _, _, _ string, _ int64, _, _, _ string, _ bool) ([]service.Account, int64, error) {
 	return append([]service.Account(nil), s.accounts...), int64(len(s.accounts)), nil
 }
 

@@ -46,6 +46,13 @@
   </button>
 
   <div class="flex flex-wrap gap-2">
+    <button
+      type="button"
+      class="rounded-lg bg-primary-50 px-3 py-1 text-xs text-primary-700 transition-colors hover:bg-primary-100 dark:bg-primary-900/30 dark:text-primary-400 dark:hover:bg-primary-900/50"
+      @click="fillTemplate"
+    >
+      + {{ t('admin.accounts.headerOverride.fillTemplate') }}
+    </button>
     <HeaderOverrideJsonTools :rows="rows" @update:rows="emit('update:rows', $event)" />
   </div>
 
@@ -58,9 +65,10 @@
 import { useI18n } from 'vue-i18n'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import HeaderOverrideJsonTools from './HeaderOverrideJsonTools.vue'
-import type { HeaderOverrideRow } from './credentialsBuilder'
+import { getHeaderOverrideTemplate, type HeaderOverrideRow } from './credentialsBuilder'
 
 const props = defineProps<{
+  platform: string
   rows: HeaderOverrideRow[]
 }>()
 
@@ -73,6 +81,13 @@ const { t } = useI18n()
 const getHeaderOverrideRowKey = createStableObjectKeyResolver<HeaderOverrideRow>(
   'header-override-row'
 )
+
+const fillTemplate = () => {
+  const rows = props.rows.filter(row => row.name.trim() || row.value.trim())
+  const existing = new Set(rows.map(row => row.name.trim().toLowerCase()))
+  const missing = getHeaderOverrideTemplate(props.platform).filter(row => !existing.has(row.name))
+  emit('update:rows', [...rows, ...missing])
+}
 
 const addRow = () => {
   emit('update:rows', [...props.rows, { name: '', value: '' }])

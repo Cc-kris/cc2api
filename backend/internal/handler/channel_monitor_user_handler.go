@@ -18,7 +18,8 @@ type ChannelMonitorUserHandler struct {
 }
 
 // NewChannelMonitorUserHandler 创建 handler。
-// settingService 用于每次请求前读取客户可见性开关；关闭时 List/GetStatus 直接返回空/404。
+// settingService 用于每次请求前读取客户可见性开关（channel_monitor_public_enabled 与
+// channel_monitor_show_quota）；关闭时 List/GetStatus 直接返回空/404，quota_summary 省略。
 func NewChannelMonitorUserHandler(
 	monitorService *service.ChannelMonitorService,
 	settingService *service.SettingService,
@@ -38,6 +39,15 @@ func (h *ChannelMonitorUserHandler) featureEnabled(c *gin.Context) bool {
 	return h.settingService.GetChannelMonitorPublicRuntime(c.Request.Context()).Enabled
 }
 
+// showQuota 返回当前是否向客户输出 quota_summary。
+// 独立于 channel_monitor_public_enabled；settingService 为 nil 时视为关闭。
+func (h *ChannelMonitorUserHandler) showQuota(c *gin.Context) bool {
+	if h.settingService == nil {
+		return false
+	}
+	return h.settingService.GetChannelMonitorShowQuota(c.Request.Context())
+}
+
 // --- Response ---
 
 type channelMonitorUserListItem struct {
@@ -50,8 +60,11 @@ type channelMonitorUserListItem struct {
 	PrimaryLatencyMs     *int                                 `json:"primary_latency_ms"`
 	PrimaryPingLatencyMs *int                                 `json:"primary_ping_latency_ms"`
 	Availability7d       float64                              `json:"availability_7d"`
+	HealthWindows        []service.MonitorHealthWindow        `json:"health_windows"`
 	ExtraModels          []dto.ChannelMonitorExtraModelStatus `json:"extra_models"`
 	Timeline             []channelMonitorUserTimelinePoint    `json:"timeline"`
+	// QuotaSummary 仅 channel_monitor_show_quota 开启时输出；关闭时整个字段省略。
+	QuotaSummary []service.UserQuotaWindow `json:"quota_summary,omitempty"`
 }
 
 // channelMonitorUserTimelinePoint 主模型最近一次检测的 timeline 点。
@@ -69,25 +82,29 @@ type channelMonitorUserDetailResponse struct {
 	Provider  string                        `json:"provider"`
 	GroupName string                        `json:"group_name"`
 	Models    []channelMonitorUserModelStat `json:"models"`
+	// QuotaSummary 仅 channel_monitor_show_quota 开启时输出；关闭时整个字段省略。
+	QuotaSummary []service.UserQuotaWindow `json:"quota_summary,omitempty"`
 }
 
 type channelMonitorUserModelStat struct {
-	Model           string  `json:"model"`
-	LatestStatus    string  `json:"latest_status"`
-	LatestLatencyMs *int    `json:"latest_latency_ms"`
-	Availability7d  float64 `json:"availability_7d"`
-	Availability15d float64 `json:"availability_15d"`
-	Availability30d float64 `json:"availability_30d"`
-	AvgLatency7dMs  *int    `json:"avg_latency_7d_ms"`
+	Model           string                        `json:"model"`
+	LatestStatus    string                        `json:"latest_status"`
+	LatestLatencyMs *int                          `json:"latest_latency_ms"`
+	Availability7d  float64                       `json:"availability_7d"`
+	HealthWindows   []service.MonitorHealthWindow `json:"health_windows"`
+	Availability15d float64                       `json:"availability_15d"`
+	Availability30d float64                       `json:"availability_30d"`
+	AvgLatency7dMs  *int                          `json:"avg_latency_7d_ms"`
 }
 
 func userMonitorViewToItem(v *service.UserMonitorView) channelMonitorUserListItem {
 	extras := make([]dto.ChannelMonitorExtraModelStatus, 0, len(v.ExtraModels))
 	for _, e := range v.ExtraModels {
 		extras = append(extras, dto.ChannelMonitorExtraModelStatus{
-			Model:     e.Model,
-			Status:    e.Status,
-			LatencyMs: e.LatencyMs,
+			Model:         e.Model,
+			Status:        e.Status,
+			LatencyMs:     e.LatencyMs,
+			HealthWindows: e.HealthWindows,
 		})
 	}
 	timeline := make([]channelMonitorUserTimelinePoint, 0, len(v.Timeline))
@@ -109,8 +126,10 @@ func userMonitorViewToItem(v *service.UserMonitorView) channelMonitorUserListIte
 		PrimaryLatencyMs:     v.PrimaryLatencyMs,
 		PrimaryPingLatencyMs: v.PrimaryPingLatencyMs,
 		Availability7d:       v.Availability7d,
+		HealthWindows:        v.HealthWindows,
 		ExtraModels:          extras,
 		Timeline:             timeline,
+		QuotaSummary:         v.QuotaSummary,
 	}
 }
 
@@ -122,17 +141,19 @@ func userMonitorDetailToResponse(d *service.UserMonitorDetail) *channelMonitorUs
 			LatestStatus:    m.LatestStatus,
 			LatestLatencyMs: m.LatestLatencyMs,
 			Availability7d:  m.Availability7d,
+			HealthWindows:   m.HealthWindows,
 			Availability15d: m.Availability15d,
 			Availability30d: m.Availability30d,
 			AvgLatency7dMs:  m.AvgLatency7dMs,
 		})
 	}
 	return &channelMonitorUserDetailResponse{
-		ID:        d.ID,
-		Name:      d.Name,
-		Provider:  d.Provider,
-		GroupName: d.GroupName,
-		Models:    models,
+		ID:           d.ID,
+		Name:         d.Name,
+		Provider:     d.Provider,
+		GroupName:    d.GroupName,
+		Models:       models,
+		QuotaSummary: d.QuotaSummary,
 	}
 }
 
@@ -144,7 +165,15 @@ func (h *ChannelMonitorUserHandler) List(c *gin.Context) {
 		response.Success(c, gin.H{"items": []channelMonitorUserListItem{}})
 		return
 	}
-	views, err := h.monitorService.ListUserView(c.Request.Context())
+	var (
+		views []*service.UserMonitorView
+		err   error
+	)
+	if h.showQuota(c) {
+		views, err = h.monitorService.ListUserViewWithQuota(c.Request.Context())
+	} else {
+		views, err = h.monitorService.ListUserView(c.Request.Context())
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -167,7 +196,15 @@ func (h *ChannelMonitorUserHandler) GetStatus(c *gin.Context) {
 	if !ok {
 		return
 	}
-	detail, err := h.monitorService.GetUserDetail(c.Request.Context(), id)
+	var (
+		detail *service.UserMonitorDetail
+		err    error
+	)
+	if h.showQuota(c) {
+		detail, err = h.monitorService.GetUserDetailWithQuota(c.Request.Context(), id)
+	} else {
+		detail, err = h.monitorService.GetUserDetail(c.Request.Context(), id)
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

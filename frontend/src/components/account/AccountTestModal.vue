@@ -346,7 +346,11 @@ const loadAvailableModels = async () => {
   loadingModels.value = true
   selectedModelId.value = '' // Reset selection before loading
   try {
-    const models = await adminAPI.accounts.getAvailableModels(props.account.id)
+    const rawModels = await adminAPI.accounts.getAvailableModels(props.account.id)
+    const models = rawModels.map((model) => ({
+      ...model,
+      display_name: model.display_name?.trim() || model.id
+    }))
     availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
       ? sortTestModels(models)
       : models

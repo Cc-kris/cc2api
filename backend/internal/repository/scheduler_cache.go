@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -661,11 +662,6 @@ func decodeCachedAccount(val any) (*service.Account, error) {
 	return &account, nil
 }
 
-func (c *schedulerCache) writeAccounts(ctx context.Context, accounts []service.Account) error {
-	_, err := c.writeAccountIDs(ctx, accounts)
-	return err
-}
-
 func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service.Account) ([]int64, error) {
 	return c.writeAccountIDsScoped(ctx, accounts, true)
 }
@@ -732,10 +728,8 @@ func (c *schedulerCache) writeAccountIDsScoped(ctx context.Context, accounts []s
 				// buckets, so preserve the platform fence for both cases.
 				fallbackPlatformRevision = true
 			}
-			previousGroups := make([]int64, 0, 1)
 			for _, groupID := range previous.Groups {
 				if !slices.Contains(write.groups, groupID) {
-					previousGroups = append(previousGroups, groupID)
 					fencePipe.Set(ctx, schedulerAccountMetaRevisionKeyForGroup(groupID), newSchedulerAccountMetaRevision(), 0)
 				}
 				if !slices.Contains(groups, groupID) {
@@ -875,6 +869,11 @@ func (c *schedulerCache) mgetChunked(ctx context.Context, keys []string) ([]any,
 }
 
 func buildSchedulerMetadataAccount(account service.Account) service.Account {
+	credentials := filterSchedulerCredentials(account.Credentials)
+	if account.IsOpenAI() {
+		// OpenAI forwarding hydrates the full account; selection needs capabilities only.
+		delete(credentials, "api_key")
+	}
 	return service.Account{
 		ID:                      account.ID,
 		Name:                    account.Name,
@@ -884,6 +883,7 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		LoadFactor:              account.LoadFactor,
 		Priority:                account.Priority,
 		RateMultiplier:          account.RateMultiplier,
+		UpstreamCostMultiplier:  account.UpstreamCostMultiplier,
 		Status:                  account.Status,
 		LastUsedAt:              account.LastUsedAt,
 		ExpiresAt:               account.ExpiresAt,
@@ -901,8 +901,8 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		QuotaDimension:          account.QuotaDimension,
 		AccountGroups:           filterSchedulerAccountGroups(account.AccountGroups),
 		GroupIDs:                filterSchedulerGroupIDs(account.GroupIDs, account.AccountGroups),
-		Credentials:             filterSchedulerCredentials(account.Credentials),
-		Extra:                   filterSchedulerExtra(account.Extra),
+		Credentials:             credentials,
+		Extra:                   schedulerExtraWithProbe(&account, filterSchedulerExtra(account.Extra)),
 	}
 }
 
@@ -966,7 +966,7 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 	if len(credentials) == 0 {
 		return nil
 	}
-	keys := []string{"model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold",
+	keys := []string{"model_mapping", "api_key", "project_id", "oauth_type", "auth_mode", "openai_auth_mode", "plan_type", "account_scheduling_threshold",
 		// OpenAI 端点能力集必须进投影：候选过滤（alpha search / 图片尺寸档位 / 兼容平台）
 		// 按 SupportsOpenAIEndpointCapability 判定，而快照候选只读本投影。裁掉该键后，
 		// 显式限制的账号在快照里表现为「未配置即放行」，与 DB/导入结果不一致（V07-R48）。
@@ -985,11 +985,26 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 	return filtered
 }
 
+// The full forwarding cache and the candidate metadata share the same probe
+// projection. Never mutate the account or copy arbitrary probe fields.
+func schedulerExtraWithProbe(account *service.Account, extra map[string]any) map[string]any {
+	if probe := service.OpenAISchedulingProbeProjection(account); probe != nil {
+		if extra == nil {
+			extra = make(map[string]any, 1)
+		}
+		extra[service.UpstreamBillingProbeExtraKey] = probe
+	} else {
+		delete(extra, service.UpstreamBillingProbeExtraKey)
+	}
+	return extra
+}
+
 func filterSchedulerExtra(extra map[string]any) map[string]any {
 	if len(extra) == 0 {
 		return nil
 	}
 	keys := []string{
+		"plan_type",
 		// Threshold filters consume the shared metadata projection, not full records.
 		"session_window_utilization",
 		"passive_usage_7d_utilization",
@@ -1410,7 +1425,11 @@ func newSchedulerAccountMetaRevision() string {
 }
 
 func marshalSchedulerCacheAccount(account service.Account) ([]byte, []byte, error) {
-	fullPayload, err := json.Marshal(account)
+	fullAccount := account
+	if _, exists := account.Extra[service.UpstreamBillingProbeExtraKey]; exists {
+		fullAccount.Extra = schedulerExtraWithProbe(&account, maps.Clone(account.Extra))
+	}
+	fullPayload, err := json.Marshal(fullAccount)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal account: %w", err)
 	}

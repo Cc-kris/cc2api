@@ -4,14 +4,21 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/patrickmn/go-cache"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
 // ChannelMonitorRepository 渠道监控数据访问接口。
@@ -67,12 +74,19 @@ type GatewayTelemetryRecorder interface {
 	RecordGatewayTelemetry(ctx context.Context, accountID int64, model, status string, latencyMs int, checkedAt time.Time) error
 }
 
+type channelMonitorUsageReader interface {
+	GetUsage(context.Context, int64, ...bool) (*UsageInfo, error)
+}
+
 // ChannelMonitorService 渠道监控管理服务。
 type ChannelMonitorService struct {
-	repo         ChannelMonitorRepository
-	accountRepo  AccountRepository
-	usageService *AccountUsageService
-	encryptor    SecretEncryptor
+	repo           ChannelMonitorRepository
+	accountRepo    AccountRepository
+	usageService   channelMonitorUsageReader
+	quotaCache     *cache.Cache
+	quotaFlight    singleflight.Group
+	settingService *SettingService
+	encryptor      SecretEncryptor
 	// scheduler 由 wire 通过 SetScheduler 注入；CRUD 后调用对应钩子即时同步任务。
 	// 测试或未注入场景下保持 nil，所有钩子调用变为 no-op。
 	scheduler MonitorScheduler
@@ -80,13 +94,17 @@ type ChannelMonitorService struct {
 
 func (s *ChannelMonitorService) SetUsageService(usage *AccountUsageService) {
 	if s != nil {
-		s.usageService = usage
+		if usage == nil {
+			s.usageService = nil
+		} else {
+			s.usageService = usage
+		}
 	}
 }
 
 // NewChannelMonitorService 创建渠道监控服务实例。
-func NewChannelMonitorService(repo ChannelMonitorRepository, encryptor SecretEncryptor, accountRepo AccountRepository, usageServices ...*AccountUsageService) *ChannelMonitorService {
-	svc := &ChannelMonitorService{repo: repo, encryptor: encryptor}
+func NewChannelMonitorService(repo ChannelMonitorRepository, encryptor SecretEncryptor, accountRepo AccountRepository, usageServices ...channelMonitorUsageReader) *ChannelMonitorService {
+	svc := &ChannelMonitorService{repo: repo, encryptor: encryptor, quotaCache: cache.New(time.Minute, 5*time.Minute)}
 	svc.accountRepo = accountRepo
 	if len(usageServices) > 0 {
 		svc.usageService = usageServices[0]
@@ -136,7 +154,8 @@ func (s *ChannelMonitorService) Create(ctx context.Context, p ChannelMonitorCrea
 	if err := validateExtraHeaders(p.ExtraHeaders); err != nil {
 		return nil, err
 	}
-	if err := s.validateBoundAccount(ctx, p.Provider, p.AccountID); err != nil {
+	accountID, err := s.validateBoundAccount(ctx, p.Provider, p.Mode, p.AccountID)
+	if err != nil {
 		return nil, err
 	}
 	encrypted, err := s.encryptor.Encrypt(p.APIKey)
@@ -147,7 +166,7 @@ func (s *ChannelMonitorService) Create(ctx context.Context, p ChannelMonitorCrea
 		Name:             strings.TrimSpace(p.Name),
 		Provider:         p.Provider,
 		Mode:             defaultMonitorMode(p.Mode),
-		AccountID:        p.AccountID,
+		AccountID:        accountID,
 		APIMode:          defaultAPIMode(p.APIMode),
 		Endpoint:         normalizeEndpoint(p.Endpoint),
 		APIKey:           encrypted, // 注意：传入 repository 时该字段为密文
@@ -156,6 +175,7 @@ func (s *ChannelMonitorService) Create(ctx context.Context, p ChannelMonitorCrea
 		GroupName:        strings.TrimSpace(p.GroupName),
 		Enabled:          p.Enabled,
 		IntervalSeconds:  p.IntervalSeconds,
+		JitterSeconds:    p.JitterSeconds,
 		CreatedBy:        p.CreatedBy,
 		TemplateID:       p.TemplateID,
 		ExtraHeaders:     emptyHeadersIfNil(p.ExtraHeaders),
@@ -422,10 +442,16 @@ func validateCreateParams(p ChannelMonitorCreateParams) error {
 	if err := validateProviderMode(p.Provider, p.Mode); err != nil {
 		return err
 	}
+	if err := validateMonitorAccountID(p.Mode, p.AccountID); err != nil {
+		return err
+	}
 	if err := validateAPIMode(p.Provider, p.APIMode); err != nil {
 		return err
 	}
 	if err := validateInterval(p.IntervalSeconds); err != nil {
+		return err
+	}
+	if err := validateJitter(p.JitterSeconds, p.IntervalSeconds); err != nil {
 		return err
 	}
 	if err := validateEndpoint(p.Endpoint); err != nil {
@@ -449,8 +475,13 @@ func (s *ChannelMonitorService) Update(ctx context.Context, id int64, p ChannelM
 	if err := applyMonitorUpdate(existing, p); err != nil {
 		return nil, err
 	}
-	if err := s.validateBoundAccount(ctx, existing.Provider, existing.AccountID); err != nil {
-		return nil, err
+	// Leave legacy invalid bindings alone for unrelated edits such as renaming
+	// or disabling. Provider-only patches must still revalidate the binding.
+	if p.Provider != nil || p.Mode != nil || p.AccountID != nil {
+		existing.AccountID, err = s.validateBoundAccount(ctx, existing.Provider, existing.Mode, existing.AccountID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	newPlainAPIKey, apiKeyUpdated, err := s.applyAPIKeyUpdate(existing, p.APIKey)
@@ -476,21 +507,38 @@ func (s *ChannelMonitorService) Update(ctx context.Context, id int64, p ChannelM
 	return existing, nil
 }
 
-func (s *ChannelMonitorService) validateBoundAccount(ctx context.Context, provider string, accountID *int64) error {
-	if accountID == nil || s == nil || s.accountRepo == nil {
-		return nil
+// validateBoundAccount returns the effective binding. Active monitors silently
+// drop accounts without a quota source; passive monitors retain their telemetry
+// binding without requiring quota capability.
+func (s *ChannelMonitorService) validateBoundAccount(ctx context.Context, provider, mode string, accountID *int64) (*int64, error) {
+	if err := validateMonitorAccountID(mode, accountID); err != nil {
+		return nil, err
+	}
+	if accountID == nil {
+		return nil, nil
+	}
+	if s == nil || s.accountRepo == nil {
+		return nil, ErrChannelMonitorAccountNotSupportable
 	}
 	account, err := s.accountRepo.GetByID(ctx, *accountID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if account == nil {
-		return ErrChannelMonitorNotFound
+		return nil, ErrAccountNotFound
 	}
 	if strings.TrimSpace(account.Platform) != strings.TrimSpace(provider) {
-		return ErrChannelMonitorAccountProviderMismatch
+		return nil, ErrChannelMonitorAccountProviderMismatch
 	}
-	return nil
+	if defaultMonitorMode(mode) != MonitorModePassive {
+		if err := monitorAccountQuotaCapability(account); err != nil {
+			if defaultMonitorMode(mode) == MonitorModeQuota {
+				return nil, err
+			}
+			return nil, nil
+		}
+	}
+	return accountID, nil
 }
 
 // applyAPIKeyUpdate 处理 Update 中的 APIKey 字段：
@@ -586,15 +634,81 @@ func (s *ChannelMonitorService) SearchAccounts(ctx context.Context, provider, se
 	return out, total, nil
 }
 
+type channelMonitorAccountUsageReader interface {
+	GetUsageForAccount(context.Context, *Account) (*UsageInfo, error)
+}
+
+type monitorQuotaResult struct {
+	usage *UsageInfo
+	err   error
+}
+
+// Cache the read-only observation, not the response: handlers can redact their
+// own summaries and balance health is re-evaluated at expiration/reset time.
+func (s *ChannelMonitorService) quotaUsage(ctx context.Context, provider string, id int64) monitorQuotaResult {
+	reader, ok := s.usageService.(channelMonitorAccountUsageReader)
+	if !ok {
+		usage, err := s.usageService.GetUsage(ctx, id)
+		return monitorQuotaResult{usage, err}
+	}
+	if s.accountRepo == nil || !isSupportedProvider(provider) {
+		return monitorQuotaResult{err: ErrChannelMonitorAccountNotSupportable}
+	}
+	load := func() monitorQuotaResult {
+		account, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil {
+			return monitorQuotaResult{err: err}
+		}
+		if account == nil || account.ID != id || account.Platform != provider || monitorAccountQuotaCapability(account) != nil {
+			return monitorQuotaResult{err: ErrChannelMonitorAccountNotSupportable}
+		}
+		usage, err := reader.GetUsageForAccount(ctx, account)
+		return monitorQuotaResult{usage, err}
+	}
+	// A scoped admin must pass the account/parent access checks on every read.
+	if adminaccess.RestrictedFromContext(ctx) != nil || s.quotaCache == nil {
+		return load()
+	}
+	key := fmt.Sprintf("%s:%d", provider, id)
+	result, _, _ := s.quotaFlight.Do(key, func() (any, error) {
+		if cached, ok := s.quotaCache.Get(key); ok {
+			return cached, nil
+		}
+		observation := load()
+		if ctx.Err() == nil {
+			s.quotaCache.SetDefault(key, observation)
+		}
+		return observation, nil
+	})
+	return result.(monitorQuotaResult)
+}
+
 func (s *ChannelMonitorService) GetQuotaSnapshot(ctx context.Context, m *ChannelMonitor) *ChannelMonitorQuotaSnapshot {
-	if s == nil || m == nil || m.Mode != MonitorModeQuota || m.AccountID == nil || s.usageService == nil {
+	if s == nil || m == nil || m.Mode != MonitorModeQuota || m.AccountID == nil || *m.AccountID <= 0 || s.usageService == nil {
 		return &ChannelMonitorQuotaSnapshot{State: "unknown"}
 	}
-	usage, err := s.usageService.GetUsage(ctx, *m.AccountID)
-	if err != nil || usage == nil {
+	result := s.quotaUsage(ctx, m.Provider, *m.AccountID)
+	usage := result.usage
+	if result.err != nil || usage == nil {
+		if isDomesticOpenAICompatiblePlatform(m.Provider) {
+			return &ChannelMonitorQuotaSnapshot{State: cnMonitorErrorState(result.err)}
+		}
 		return &ChannelMonitorQuotaSnapshot{State: "failed"}
 	}
 	snapshot := &ChannelMonitorQuotaSnapshot{State: "fresh", UpdatedAt: usage.UpdatedAt, Summary: map[string]any{"source": usage.Source}}
+	if balance := usage.cnBalance; balance != nil {
+		now := time.Now()
+		snapshot.State = balance.display(now).State
+		if cnProviderSnapshotBlocksScheduling(balance, now) {
+			snapshot.State = "degraded"
+		} else if snapshot.State == "fresh" && balance.Remaining == nil && len(balance.Balances) == 0 {
+			snapshot.State = "unknown"
+		}
+	} else if usage.CNProviderQuotaSnapshot != nil {
+		snapshot.State = usage.CNProviderQuotaSnapshot.State
+	} else if usage.ErrorCode == "quota_unconfigured" {
+		snapshot.State = "unknown"
+	}
 	if usage.GrokQuotaSnapshotState != "" {
 		snapshot.State = usage.GrokQuotaSnapshotState
 	}
@@ -607,7 +721,72 @@ func (s *ChannelMonitorService) GetQuotaSnapshot(ctx context.Context, m *Channel
 	if usage.GrokBilling != nil {
 		snapshot.Summary["grok_billing"] = usage.GrokBilling
 	}
+	// Populate quota_summary array from usage progress fields
+	snapshot.QuotaSummary = s.buildQuotaSummary(usage)
 	return snapshot
+}
+
+// buildQuotaSummary converts UsageInfo progress fields to QuotaSummary array format.
+func (s *ChannelMonitorService) buildQuotaSummary(usage *UsageInfo) []QuotaSummaryItem {
+	var items []QuotaSummaryItem
+	add := func(window string, utilization float64, resetsAt *time.Time) {
+		item := QuotaSummaryItem{Window: window}
+		if !math.IsNaN(utilization) && !math.IsInf(utilization, 0) {
+			item.Utilization = &utilization
+		}
+		if resetsAt != nil {
+			encoded := resetsAt.UTC().Format(time.RFC3339)
+			item.ResetsAt = &encoded
+		}
+		items = append(items, item)
+	}
+	addIfPresent := func(window string, progress *UsageProgress) {
+		if progress != nil {
+			add(window, progress.Utilization, progress.ResetsAt)
+		}
+	}
+	// Add windows in order of preference
+	addIfPresent("five_hour", usage.FiveHour)
+	addIfPresent("seven_day", usage.SevenDay)
+	addIfPresent("seven_day_sonnet", usage.SevenDaySonnet)
+	addIfPresent("seven_day_fable", usage.SevenDayFable)
+	// Gemini windows
+	addIfPresent("gemini_shared_daily", usage.GeminiSharedDaily)
+	addIfPresent("gemini_pro_daily", usage.GeminiProDaily)
+	addIfPresent("gemini_flash_daily", usage.GeminiFlashDaily)
+	addIfPresent("gemini_shared_minute", usage.GeminiSharedMinute)
+	addIfPresent("gemini_pro_minute", usage.GeminiProMinute)
+	addIfPresent("gemini_flash_minute", usage.GeminiFlashMinute)
+
+	// These platform-specific windows are for the management view only.
+	parseReset := func(raw string) *time.Time {
+		if reset, err := time.Parse(time.RFC3339, raw); err == nil {
+			return &reset
+		}
+		return nil
+	}
+	for _, model := range slices.Sorted(maps.Keys(usage.AntigravityQuota)) {
+		if quota := usage.AntigravityQuota[model]; quota != nil {
+			add("antigravity:"+model, float64(quota.Utilization), parseReset(quota.ResetTime))
+		}
+	}
+	if billing := usage.GrokBilling; billing != nil && strings.EqualFold(billing.PeriodType, "weekly") && billing.UsagePercent != nil {
+		add("grok_weekly", *billing.UsagePercent, parseReset(billing.PeriodEnd))
+	}
+	addGrokRateLimit := func(window string, quota *xai.QuotaWindow) {
+		if quota != nil && quota.Limit != nil && quota.Remaining != nil && *quota.Limit > 0 {
+			remaining := *quota.Remaining
+			if remaining < 0 {
+				remaining = 0
+			} else if remaining > *quota.Limit {
+				remaining = *quota.Limit
+			}
+			add(window, 100*(1-float64(remaining)/float64(*quota.Limit)), parseReset(quota.ResetAt))
+		}
+	}
+	addGrokRateLimit("grok_requests", usage.GrokRequestQuota)
+	addGrokRateLimit("grok_tokens", usage.GrokTokenQuota)
+	return items
 }
 
 // ---------- 业务 ----------
@@ -852,11 +1031,18 @@ func applyMonitorUpdate(existing *ChannelMonitor, p ChannelMonitorUpdateParams) 
 		}
 		existing.Mode = defaultMonitorMode(*p.Mode)
 	}
-	if err := validateProviderMode(existing.Provider, existing.Mode); err != nil {
-		return err
+	if p.Provider != nil || p.Mode != nil {
+		if err := validateProviderMode(existing.Provider, existing.Mode); err != nil {
+			return err
+		}
 	}
 	if p.AccountID != nil {
 		existing.AccountID = *p.AccountID
+	}
+	if p.Provider != nil || p.Mode != nil || p.AccountID != nil {
+		if err := validateMonitorAccountID(existing.Mode, existing.AccountID); err != nil {
+			return err
+		}
 	}
 	if p.Endpoint != nil {
 		if err := validateEndpoint(*p.Endpoint); err != nil {
@@ -883,6 +1069,13 @@ func applyMonitorUpdate(existing *ChannelMonitor, p ChannelMonitorUpdateParams) 
 			return err
 		}
 		existing.IntervalSeconds = *p.IntervalSeconds
+	}
+	if p.JitterSeconds != nil {
+		existing.JitterSeconds = *p.JitterSeconds
+	}
+	// 间隔与抖动是联合约束：只改其一时也必须复核另一侧。
+	if err := validateJitter(existing.JitterSeconds, existing.IntervalSeconds); err != nil {
+		return err
 	}
 	return applyMonitorAdvancedUpdate(existing, p, providerChanged)
 }

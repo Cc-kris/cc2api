@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -9,6 +10,10 @@ import (
 
 type TokenCacheInvalidator interface {
 	InvalidateToken(ctx context.Context, account *Account) error
+}
+
+type StrictTokenCacheInvalidator interface {
+	InvalidateTokenStrict(ctx context.Context, account *Account) error
 }
 
 type CompositeTokenCacheInvalidator struct {
@@ -22,10 +27,22 @@ func NewCompositeTokenCacheInvalidator(cache GeminiTokenCache) *CompositeTokenCa
 }
 
 func (c *CompositeTokenCacheInvalidator) InvalidateToken(ctx context.Context, account *Account) error {
+	return c.invalidateToken(ctx, account, false)
+}
+
+func (c *CompositeTokenCacheInvalidator) InvalidateTokenStrict(ctx context.Context, account *Account) error {
+	return c.invalidateToken(ctx, account, true)
+}
+
+func (c *CompositeTokenCacheInvalidator) invalidateToken(ctx context.Context, account *Account, strict bool) error {
 	if c == nil || c.cache == nil || account == nil {
+		if strict {
+			return errors.New("token cache unavailable")
+		}
 		return nil
 	}
-	if account.Type != AccountTypeOAuth {
+	// Strict reauthorization also covers Claude's inference-only Cookie flow.
+	if account.Type != AccountTypeOAuth && !(strict && account.IsAnthropicOAuthOrSetupToken()) {
 		return nil
 	}
 
@@ -62,7 +79,10 @@ func (c *CompositeTokenCacheInvalidator) InvalidateToken(ctx context.Context, ac
 		}
 		seen[key] = true
 		if err := c.cache.DeleteAccessToken(ctx, key); err != nil {
-			slog.Warn("token_cache_delete_failed", "key", key, "account_id", account.ID, "error", err)
+			if strict {
+				return err
+			}
+			slog.Warn("token_cache_delete_failed", "account_id", account.ID)
 		}
 	}
 

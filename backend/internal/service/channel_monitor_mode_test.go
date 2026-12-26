@@ -28,8 +28,8 @@ func TestChannelMonitorProviderModeValidation(t *testing.T) {
 		if err := validateProviderMode(MonitorProviderAntigravity, mode); err != ErrChannelMonitorProviderMode {
 			t.Fatalf("antigravity mode %q should be rejected with provider-mode error, got %v", mode, err)
 		}
-		if got := infraerrors.Code(validateProviderMode(MonitorProviderAntigravity, mode)); got != http.StatusUnprocessableEntity {
-			t.Fatalf("antigravity mode %q should return 422, got %d", mode, got)
+		if got := infraerrors.Code(validateProviderMode(MonitorProviderAntigravity, mode)); got != http.StatusBadRequest {
+			t.Fatalf("antigravity mode %q should return 400, got %d", mode, got)
 		}
 	}
 	if err := validateProviderMode(MonitorProviderAntigravity, MonitorModeQuota); err != nil {

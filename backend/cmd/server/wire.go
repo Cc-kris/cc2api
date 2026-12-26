@@ -75,6 +75,7 @@ func provideServiceBuildInfo(buildInfo handler.BuildInfo) service.BuildInfo {
 func provideCleanup(
 	entClient *ent.Client,
 	rdb *redis.Client,
+	channelService *service.ChannelService,
 	opsMetricsCollector *service.OpsMetricsCollector,
 	opsAggregation *service.OpsAggregationService,
 	opsAlertEvaluator *service.OpsAlertEvaluatorService,
@@ -86,6 +87,7 @@ func provideCleanup(
 	schedulerSnapshot *service.SchedulerSnapshotService,
 	tokenRefresh *service.TokenRefreshService,
 	balanceLowNotifyScanner *service.BalanceLowNotifyScanner,
+	proxyExpiry *service.ProxyExpiryService,
 	accountExpiry *service.AccountExpiryService,
 	claudeCodeVersionSync *service.ClaudeCodeVersionSyncService,
 	codexVersionSync *service.OpenAICodexVersionSyncService,
@@ -114,6 +116,7 @@ func provideCleanup(
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	auditLog *service.AuditLogService,
 	promptAudit *securityaudit.PromptService,
+	ollamaCloudProbeRuntime *service.OllamaCloudUsageProbeRuntime,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -126,6 +129,16 @@ func provideCleanup(
 
 		// 应用层清理步骤可并行执行，基础设施资源（Redis/Ent）最后按顺序关闭。
 		parallelSteps := []cleanupStep{
+			{"ChannelCacheInvalidationSubscriber", func() error {
+				if channelService != nil {
+					channelService.StopChannelCacheInvalidationSubscriber()
+				}
+				return nil
+			}},
+			{"OllamaCloudUsageProbeRuntime", func() error {
+				ollamaCloudProbeRuntime.Stop()
+				return nil
+			}},
 			{"PromptAuditService", func() error {
 				if promptAudit != nil {
 					return promptAudit.Shutdown(ctx)
@@ -235,6 +248,12 @@ func provideCleanup(
 			{"BalanceLowNotifyScanner", func() error {
 				if balanceLowNotifyScanner != nil {
 					balanceLowNotifyScanner.Stop()
+				}
+				return nil
+			}},
+			{"ProxyExpiryService", func() error {
+				if proxyExpiry != nil {
+					proxyExpiry.Stop()
 				}
 				return nil
 			}},

@@ -154,6 +154,7 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 
 		ChannelMonitorEnabled:                settings.ChannelMonitorEnabled,
 		ChannelMonitorPublicEnabled:          settings.ChannelMonitorPublicEnabled,
+		ChannelMonitorShowQuota:              settings.ChannelMonitorShowQuota,
 		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
 
 		AvailableChannelsEnabled: settings.AvailableChannelsEnabled,

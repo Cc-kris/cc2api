@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import { ADMIN_EMAIL, ADMIN_PASSWORD, login, navigate, screenshot } from '../helpers/ui'
 import { sql } from '../helpers/db'
 import { seed } from '../helpers/seed'
-import { openGroupEdit, saveGroupDialog } from '../helpers/v07-ui'
+import { openGroupEdit, rowByText, saveGroupDialog } from '../helpers/v07-ui'
 
 const ZH = 'zh-CN' as const
 
@@ -110,7 +110,7 @@ test('V07-UI-08 分组页面：复制分组继承推理/定价策略并重置固
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
   await page.getByRole('textbox', { name: /搜索分组|Search groups/i }).fill(s.group.name)
-  const row = page.locator('tr').filter({ hasText: s.group.name }).first()
+  const row = rowByText(page, s.group.name).first()
   await row.scrollIntoViewIfNeeded()
   const [resp] = await Promise.all([
     page.waitForResponse(
@@ -132,6 +132,6 @@ test('V07-UI-08 分组页面：复制分组继承推理/定价策略并重置固
   const copyName = sql(`select name from groups where id<>${s.group.id} order by id desc limit 1`)
   expect(copyName).toContain(s.group.name)
   await page.getByRole('textbox', { name: /搜索分组|Search groups/i }).fill(copyName)
-  await expect(page.locator('tr').filter({ hasText: copyName }).first()).toBeVisible()
+  await expect(rowByText(page, copyName).first()).toBeVisible()
   await screenshot(page, testInfo, 'v07-ui-08-duplicated-group')
 })

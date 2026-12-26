@@ -52,6 +52,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 	cleanup := provideCleanup(
 		nil, // entClient
 		nil, // redis
+		nil, // channelService
 		&service.OpsMetricsCollector{},
 		&service.OpsAggregationService{},
 		&service.OpsAlertEvaluatorService{},
@@ -63,6 +64,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		schedulerSnapshotSvc,
 		tokenRefreshSvc,
 		nil, // balanceLowNotifyScanner
+		nil, // proxyExpiry
 		accountExpirySvc,
 		service.NewClaudeCodeVersionSyncService(nil, nil, nil, time.Second),
 		service.NewOpenAICodexVersionSyncService(nil, nil, nil, time.Second),
@@ -91,6 +93,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // openAIAutoReset
 		nil, // auditLog
 		nil, // promptAudit
+		nil, // ollamaCloudProbeRuntime
 	)
 
 	require.NotPanics(t, func() {

@@ -125,6 +125,140 @@ func TestOpenAIGatewayServiceRecordUsage_PersistsRequestTimeUpstreamMultiplier(t
 	require.True(t, usageRepo.lastLog.UpstreamCostMultiplier.Equal(decimal.RequireFromString("0.7250")))
 }
 
+func TestCompositeBillableModel(t *testing.T) {
+	group := &Group{ID: 9202, Platform: PlatformComposite, RateMultiplier: 1.1}
+	groupID := group.ID
+	account := &Account{
+		ID:                     9302,
+		Platform:               PlatformOpenAI,
+		UpstreamCostMultiplier: decimalPtrForCompositeBillableTest("0.7300"),
+	}
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newCompositeBillableUsageService(t, usageRepo, group)
+	ctx := newCompositeBillableRequestContext(group.ID, PlatformOpenAI, "gpt-5.4")
+	apiKey := &APIKey{ID: 9203, GroupID: &groupID, Group: group}
+
+	input := newCompositeBillableRecordInput(apiKey, account)
+	input.Result.BillingModel = "my-gpt"
+	input.BillingModelSource = BillingModelSourceRequested
+	input.OriginalModel = "my-gpt"
+	err := svc.RecordUsage(ctx, input)
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Equal(t, 1, usageRepo.calls)
+	require.Equal(t, "gpt-5.4", *usageRepo.lastLog.SalesPricingEffectiveModel)
+
+	usage := OpenAIUsage{InputTokens: 100, OutputTokens: 10}
+	expectedActual := expectedOpenAICost(t, svc, "gpt-5.4", usage, 1.1).ActualCost
+	require.Equal(t, "my-gpt", usageRepo.lastLog.Model)
+	require.Equal(t, "my-gpt", usageRepo.lastLog.RequestedModel)
+	require.NotNil(t, usageRepo.lastLog.UpstreamModel)
+	require.Equal(t, "gpt-5.4", *usageRepo.lastLog.UpstreamModel)
+	require.InDelta(t, expectedActual, usageRepo.lastLog.ActualCost, 1e-15)
+	require.NotEqual(t, expectedActual, expectedOpenAICost(t, svc, "my-gpt", usage, 1.1).ActualCost)
+
+	require.Len(t, usageRepo.lastLog.UpstreamAttempts, 1)
+	attempt := usageRepo.lastLog.UpstreamAttempts[0]
+	require.Equal(t, account.ID, attempt.AccountID)
+	require.Equal(t, "gpt-5.4", attempt.UpstreamModel)
+	require.NotNil(t, attempt.UpstreamCostMultiplier)
+	require.True(t, attempt.UpstreamCostMultiplier.Equal(decimal.RequireFromString("0.7300")))
+	finalAttempt, ok := BuildFinalUsageUpstreamAttempt(usageRepo.lastLog)
+	require.True(t, ok)
+	require.Equal(t, account.ID, finalAttempt.AccountID)
+	require.NotNil(t, finalAttempt.UpstreamCostMultiplier)
+	require.True(t, finalAttempt.UpstreamCostMultiplier.Equal(decimal.RequireFromString("0.7300")))
+
+	zeroGroup := &Group{
+		ID:             9204,
+		Platform:       PlatformComposite,
+		RateMultiplier: 1.1,
+		ModelPricing: map[string]GroupModelPricing{
+			"gpt-5.4": {Input: "0", Output: "0"},
+		},
+	}
+	zeroGroupID := zeroGroup.ID
+	zeroRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	zeroSvc := newCompositeBillableUsageService(t, zeroRepo, zeroGroup)
+	zeroAccount := &Account{ID: 9304, Platform: PlatformOpenAI}
+	zeroKey := &APIKey{ID: 9205, GroupID: &zeroGroupID, Group: zeroGroup}
+	err = zeroSvc.RecordUsage(
+		newCompositeBillableRequestContext(zeroGroup.ID, PlatformOpenAI, "gpt-5.4"),
+		newCompositeBillableRecordInput(zeroKey, zeroAccount),
+	)
+	require.NoError(t, err)
+	require.NotNil(t, zeroRepo.lastLog)
+	require.Zero(t, zeroRepo.lastLog.ActualCost, "explicit group zero pricing must override catalog pricing")
+
+	t.Run("detached V2 pricing keeps the route and alias separate", func(t *testing.T) {
+		repo := &openAIRecordUsageLogRepoStub{inserted: true}
+		gateway := newCompositeBillableUsageService(t, repo, group)
+		gateway.settingService = NewSettingService(&salesPricingSettingRepoStub{values: map[string]string{
+			SettingKeySalesPricingResolverEnabled: "true", SettingKeySalesPricingVersion: string(SalesPricingVersionV2),
+		}}, nil)
+		in := newCompositeBillableRecordInput(apiKey, account)
+		in.Result.Model, in.Result.UpstreamModel = "gpt-5.4", ""
+		in.Result.BillingModel = "my-gpt"
+		in.ChannelUsageFields = ChannelUsageFields{OriginalModel: "my-gpt", ChannelMappedModel: "gpt-5.4", BillingModelSource: BillingModelSourceRequested}
+		require.NoError(t, gateway.RecordUsage(context.Background(), in))
+		require.NotNil(t, repo.lastLog)
+		require.Equal(t, string(SalesPricingVersionV2), *repo.lastLog.SalesPricingVersion)
+		require.Equal(t, "gpt-5.4", *repo.lastLog.SalesPricingEffectiveModel)
+		require.Equal(t, "my-gpt", repo.lastLog.RequestedModel)
+		require.Equal(t, "my-gpt", *repo.lastLog.SalesModel)
+		require.InDelta(t, expectedActual, repo.lastLog.ActualCost, 1e-15)
+	})
+
+	t.Run("same name uses target platform channel price including zero", func(t *testing.T) {
+		zero, other := 0.0, 0.01
+		channels := NewChannelService(nil, nil, nil, nil)
+		channels.cache.Store(populateChannelCache([]Channel{{ID: 9330, Status: StatusActive, GroupIDs: []int64{groupID}, ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"gpt-5.4"}, BillingMode: BillingModeToken, InputPrice: &zero, OutputPrice: &zero},
+			{Platform: PlatformAnthropic, Models: []string{"gpt-5.4"}, BillingMode: BillingModeToken, InputPrice: &other, OutputPrice: &other},
+		}}}, map[int64]string{groupID: PlatformComposite}))
+		require.Equal(t, other, *channels.GetChannelModelPricing(newCompositeBillableRequestContext(groupID, PlatformAnthropic, "gpt-5.4"), groupID, "gpt-5.4").InputPrice)
+		repo := &openAIRecordUsageLogRepoStub{inserted: true}
+		gateway := newCompositeBillableUsageService(t, repo, group)
+		gateway.channelService = channels
+		gateway.resolver = NewModelPricingResolver(channels, gateway.billingService, nil)
+		in := newCompositeBillableRecordInput(apiKey, account)
+		in.ChannelMappedModel = "gpt-5.4"
+		require.NoError(t, gateway.RecordUsage(context.Background(), in))
+		require.NotNil(t, repo.lastLog)
+		require.Zero(t, repo.lastLog.ActualCost)
+	})
+
+	t.Run("generic gateway respects group zero even if detector echoes alias", func(t *testing.T) {
+		repo := &openAIRecordUsageLogRepoStub{inserted: true}
+		gateway := newGatewayRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+		gateway.billingService, gateway.resolver = zeroSvc.billingService, zeroSvc.resolver
+		in := &RecordUsageInput{
+			Result: &ForwardResult{RequestID: "generic-composite", Model: "my-gpt", UpstreamModel: "gpt-5.4", Usage: ClaudeUsage{InputTokens: 100, OutputTokens: 10}},
+			APIKey: zeroKey, Account: zeroAccount, User: &User{ID: 9201}, RequestedPublicModel: "my-gpt",
+			ChannelUsageFields: ChannelUsageFields{OriginalModel: "my-gpt", ChannelMappedModel: "my-gpt", BillingModelSource: BillingModelSourceRequested},
+		}
+		require.NoError(t, gateway.RecordUsage(newCompositeBillableRequestContext(zeroGroup.ID, PlatformOpenAI, "my-gpt"), in))
+		require.NotNil(t, repo.lastLog)
+		require.Equal(t, "gpt-5.4", *repo.lastLog.SalesPricingEffectiveModel)
+		require.Equal(t, "my-gpt", repo.lastLog.RequestedModel)
+		require.Zero(t, repo.lastLog.ActualCost)
+	})
+
+	ordinaryGroup := &Group{ID: 9206, Platform: PlatformOpenAI, RateMultiplier: 1.1}
+	ordinaryGroupID := ordinaryGroup.ID
+	ordinaryRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	ordinarySvc := newCompositeBillableUsageService(t, ordinaryRepo, ordinaryGroup)
+	ordinaryKey := &APIKey{ID: 9207, GroupID: &ordinaryGroupID, Group: ordinaryGroup}
+	ordinaryAccount := &Account{ID: 9306, Platform: PlatformOpenAI}
+	ordinaryInput := newCompositeBillableRecordInput(ordinaryKey, ordinaryAccount)
+	ordinaryInput.RequestedPublicModel = ""
+	err = ordinarySvc.RecordUsage(context.Background(), ordinaryInput)
+	require.NoError(t, err)
+	require.NotNil(t, ordinaryRepo.lastLog)
+	require.Equal(t, "my-gpt", ordinaryRepo.lastLog.RequestedModel)
+	require.InDelta(t, expectedOpenAICost(t, ordinarySvc, "gpt-5.4", usage, 1.1).ActualCost, ordinaryRepo.lastLog.ActualCost, 1e-15)
+}
+
 type openAIRecordUsageUserRepoStub struct {
 	UserRepository
 
@@ -196,6 +330,98 @@ func (s *openAIUserGroupRateRepoStub) GetByUserAndGroup(ctx context.Context, use
 
 func i64p(v int64) *int64 {
 	return &v
+}
+
+type compositeBillableGroupRepo struct {
+	GroupRepository
+	group *Group
+}
+
+func (r *compositeBillableGroupRepo) GetByIDLite(_ context.Context, id int64) (*Group, error) {
+	if r.group != nil && r.group.ID == id {
+		return r.group, nil
+	}
+	return nil, ErrGroupNotFound
+}
+
+const compositeBillablePricingCatalogJSON = `{
+	"my-gpt": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.0001, "output_cost_per_token": 0.0002},
+	"gpt-5.4": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+}`
+
+func newCompositeBillableUsageService(t *testing.T, usageRepo UsageLogRepository, group *Group) *OpenAIGatewayService {
+	t.Helper()
+	svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	svc.billingService = NewBillingService(&config.Config{}, newStubPricingServiceFromJSON(t, compositeBillablePricingCatalogJSON))
+	svc.resolver = NewModelPricingResolver(nil, svc.billingService, &compositeBillableGroupRepo{group: group})
+	return svc
+}
+
+func newCompositeBillableRequestContext(groupID int64, targetPlatform, upstreamModel string) context.Context {
+	return WithCompositeRouteDecision(context.Background(), groupID, "my-gpt", CompositeRouteDecision{
+		Matched:        true,
+		TargetPlatform: targetPlatform,
+		UpstreamModel:  upstreamModel,
+	})
+}
+
+func newCompositeBillableRecordInput(apiKey *APIKey, account *Account) *OpenAIRecordUsageInput {
+	return &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID:     "composite_billable_model",
+			Usage:         OpenAIUsage{InputTokens: 100, OutputTokens: 10},
+			Model:         "my-gpt",
+			UpstreamModel: "gpt-5.4",
+			Duration:      time.Second,
+		},
+		APIKey:               apiKey,
+		User:                 &User{ID: 9201},
+		Account:              account,
+		RequestedPublicModel: "my-gpt",
+		UpstreamCostMultiplier: func() *decimal.Decimal {
+			value := decimal.RequireFromString("0.7300")
+			return &value
+		}(),
+	}
+}
+
+func decimalPtrForCompositeBillableTest(value string) *decimal.Decimal {
+	parsed := decimal.RequireFromString(value)
+	return &parsed
+}
+
+func newGatewayRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo UserRepository, subRepo UserSubscriptionRepository) *GatewayService {
+	cfg := &config.Config{}
+	cfg.Default.RateMultiplier = 1.1
+	return NewGatewayService(
+		nil,
+		nil,
+		usageRepo,
+		nil,
+		userRepo,
+		subRepo,
+		nil,
+		nil,
+		cfg,
+		nil,
+		nil,
+		NewBillingService(cfg, nil),
+		nil,
+		&BillingCacheService{},
+		nil,
+		nil,
+		&DeferredService{},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil, // userPlatformQuotaRepo
+	)
 }
 
 func newOpenAIRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo UserRepository, subRepo UserSubscriptionRepository, rateRepo UserGroupRateRepository) *OpenAIGatewayService {

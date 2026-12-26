@@ -4612,8 +4612,110 @@
                 <div class="grid gap-4 sm:grid-cols-3">
                   <div v-for="key in schedulerOverrideKeys" :key="key">
                     <label :for="key" class="mb-1 block text-sm font-medium">{{ t(`admin.settings.scheduling.${key.replace('openai_advanced_scheduler_', '')}`) }}</label>
-                    <input :id="key" v-model="schedulerOverrides[key]" type="number" :min="key.endsWith('lb_top_k') ? 1 : 0" :max="key.endsWith('lb_top_k') ? 100 : undefined" :step="key.endsWith('lb_top_k') ? 1 : 'any'" class="input" :placeholder="t('admin.settings.scheduling.inheritConfig')" />
+                    <input
+                      :id="key"
+                      v-model="schedulerOverrides[key]"
+                      type="text"
+                      :inputmode="key.endsWith('lb_top_k') ? 'numeric' : 'decimal'"
+                      class="input"
+                      :placeholder="t('admin.settings.scheduling.inheritConfig')"
+                      :aria-invalid="!isSchedulerOverrideKeyValid(key)"
+                      :aria-describedby="!isSchedulerOverrideKeyValid(key) ? 'openai-scheduler-overrides-error' : undefined"
+                    />
+                    <template v-if="key === 'openai_advanced_scheduler_weight_upstream_cost'">
+                      <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                        {{ t('admin.settings.scheduling.weightUpstreamCostHint') }}
+                      </p>
+                      <p
+                        class="mt-1 text-xs font-medium text-gray-600 dark:text-gray-300"
+                        data-testid="effective-weight-upstream-cost"
+                      >
+                        {{
+                          t('admin.settings.scheduling.effectiveWeightUpstreamCost', {
+                            value: schedulerEffectiveWeightUpstreamCost || '0',
+                          })
+                        }}
+                      </p>
+                    </template>
                   </div>
+                </div>
+                <p
+                  v-if="!isSchedulerOverridesValid"
+                  id="openai-scheduler-overrides-error"
+                  class="text-xs text-red-600 dark:text-red-400"
+                  data-testid="scheduler-overrides-error"
+                >
+                  {{ t('admin.settings.scheduling.schedulerInvalid') }}
+                </p>
+              </fieldset>
+              <fieldset
+                class="space-y-4 rounded-lg border border-gray-200 p-4 dark:border-dark-600"
+                data-testid="openai-upstream-rate-preferences"
+              >
+                <legend class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.scheduling.upstreamRateTitle') }}
+                </legend>
+                <p
+                  class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-200"
+                  data-testid="upstream-rate-billing-disclaimer"
+                >
+                  {{ t('admin.settings.scheduling.upstreamRateBillingDisclaimer') }}
+                </p>
+                <div class="space-y-2">
+                  <div class="flex min-h-11 items-center justify-between gap-4">
+                    <div>
+                      <label
+                        for="openai_low_upstream_rate_priority_enabled"
+                        class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                      >
+                        {{ t('admin.settings.scheduling.lowUpstreamRatePriority') }}
+                      </label>
+                      <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                        {{ t('admin.settings.scheduling.lowUpstreamRatePriorityHint') }}
+                      </p>
+                    </div>
+                    <Toggle
+                      id="openai_low_upstream_rate_priority_enabled"
+                      v-model="schedulerLowUpstreamRatePriority"
+                    />
+                  </div>
+                  <p
+                    v-if="form.openai_advanced_scheduler_enabled"
+                    class="text-xs text-amber-700 dark:text-amber-300"
+                    data-testid="low-upstream-rate-ignored-hint"
+                  >
+                    {{ t('admin.settings.scheduling.lowUpstreamRateIgnoredInAdvanced') }}
+                  </p>
+                </div>
+                <div>
+                  <label
+                    for="openai_oauth_scheduling_rate_multiplier"
+                    class="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                  >
+                    {{ t('admin.settings.scheduling.oauthSchedulingRateMultiplier') }}
+                  </label>
+                  <input
+                    id="openai_oauth_scheduling_rate_multiplier"
+                    v-model="schedulerOAuthRateMultiplier"
+                    type="text"
+                    inputmode="decimal"
+                    class="input max-w-xs"
+                    :aria-invalid="!isOAuthRateMultiplierValid"
+                    aria-describedby="openai-oauth-scheduling-rate-multiplier-hint"
+                  />
+                  <p
+                    id="openai-oauth-scheduling-rate-multiplier-hint"
+                    class="mt-1 text-xs text-gray-500 dark:text-gray-400"
+                  >
+                    {{ t('admin.settings.scheduling.oauthSchedulingRateMultiplierHint') }}
+                  </p>
+                  <p
+                    v-if="!isOAuthRateMultiplierValid"
+                    class="mt-1 text-xs text-red-600 dark:text-red-400"
+                    data-testid="oauth-rate-multiplier-error"
+                  >
+                    {{ t('admin.settings.scheduling.oauthSchedulingRateMultiplierInvalid') }}
+                  </p>
                 </div>
               </fieldset>
               <fieldset class="space-y-3 border-t border-gray-100 pt-4 dark:border-dark-700">
@@ -6483,6 +6585,41 @@
               </p>
             </div>
 
+            <div>
+              <label
+                for="channel-monitor-health-minimum-sample"
+                class="input-label"
+              >
+                {{ t('admin.settings.features.channelMonitor.healthMinimumSample') }}
+                <span class="text-red-500">*</span>
+              </label>
+              <input
+                id="channel-monitor-health-minimum-sample"
+                v-model.number="form.channel_monitor_health_minimum_sample"
+                type="number"
+                step="1"
+                :min="CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MIN"
+                :max="CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MAX"
+                aria-describedby="channel-monitor-health-minimum-sample-hint"
+                :aria-invalid="!isChannelMonitorHealthMinSampleValid"
+                data-testid="channel-monitor-health-minimum-sample"
+                class="input"
+              />
+              <p
+                id="channel-monitor-health-minimum-sample-hint"
+                class="mt-1 text-xs text-gray-400"
+              >
+                {{ t('admin.settings.features.channelMonitor.healthMinimumSampleHint') }}
+              </p>
+              <p
+                v-if="!isChannelMonitorHealthMinSampleValid"
+                class="mt-1 text-xs text-red-500"
+                data-testid="channel-monitor-health-minimum-sample-error"
+              >
+                {{ t('admin.settings.features.channelMonitor.healthMinimumSampleInvalid', { min: CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MIN, max: CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MAX }) }}
+              </p>
+            </div>
+
             <div class="flex items-center justify-between">
               <div>
                 <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -6493,6 +6630,21 @@
                 </p>
               </div>
               <Toggle v-model="form.channel_monitor_public_enabled" />
+            </div>
+            <div class="flex items-center justify-between gap-4">
+              <div>
+                <p class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.channelMonitor.showQuota') }}
+                </p>
+                <p id="channel-monitor-show-quota-hint" class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.channelMonitor.showQuotaHint') }}
+                </p>
+              </div>
+              <Toggle
+                v-model="form.channel_monitor_show_quota"
+                :aria-label="t('admin.settings.features.channelMonitor.showQuota')"
+                aria-describedby="channel-monitor-show-quota-hint"
+              />
             </div>
           </div>
         </div>
@@ -8259,9 +8411,11 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, useId, watch } from "vue";
+import { getActivePinia } from "pinia";
 import { listQuotaPlatformIds, platformLabel } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
+import { useAuthStore } from "@/stores/auth";
 import {
   appendAuthSourceDefaultsToUpdateRequest,
   buildAuthSourceDefaultsState,
@@ -8287,6 +8441,7 @@ import type {
 } from "@/api/admin/settings";
 import type {
   AdminGroup,
+  SimpleModeGroupResponse,
   AdminUser,
   LoginAgreementDocument,
   NotifyEmailEntry,
@@ -8324,7 +8479,15 @@ import {
   parseRegistrationEmailSuffixWhitelistInput,
 } from "@/utils/registrationEmailPolicy";
 
-import { defaultSchedulerOverrides, schedulerOverrideKeys, schedulerOverridesValid } from '@/utils/openaiSchedulerSettings';
+import {
+  defaultSchedulerOverrides,
+  formatOAuthSchedulingRateMultiplier,
+  normalizeSchedulerOverrides,
+  parseOAuthSchedulingRateMultiplier,
+  schedulerOverrideKeyValid,
+  schedulerOverrideKeys,
+  schedulerOverridesValid,
+} from '@/utils/openaiSchedulerSettings';
 import {
   defaultOpenAIAPIKeyHealthBreakerSettings,
   normalizeOpenAIAPIKeyHealthBreakerSettings,
@@ -8332,10 +8495,36 @@ import {
   openAIAPIKeyHealthBreakerSettingsValid,
   type OpenAIAPIKeyHealthBreakerSettings,
 } from '@/utils/openaiApiKeyHealthBreakerSettings';
-const schedulerOverrides = reactive(defaultSchedulerOverrides());
+const schedulerOverrides = reactive<Record<string, string | number>>(defaultSchedulerOverrides());
 const schedulerStickyWeighted = ref(false);
 const schedulerSubscriptionPriority = ref(false);
+const schedulerLowUpstreamRatePriority = ref(false);
+const schedulerOAuthRateMultiplier = ref('1');
+const schedulerEffectiveWeightUpstreamCost = ref('');
+const isOAuthRateMultiplierValid = computed(
+  () => parseOAuthSchedulingRateMultiplier(schedulerOAuthRateMultiplier.value) !== null,
+);
+const isSchedulerOverridesValid = computed(() => schedulerOverridesValid(schedulerOverrides));
+const isSchedulerOverrideKeyValid = (key: (typeof schedulerOverrideKeys)[number]) =>
+  schedulerOverrideKeyValid(key, schedulerOverrides[key]);
+
+function syncOpenAISchedulerControls(settings: Partial<SystemSettings>) {
+  for (const key of schedulerOverrideKeys) {
+    schedulerOverrides[key] = String((settings as unknown as Record<string, unknown>)[key] ?? '');
+  }
+  schedulerStickyWeighted.value = settings.openai_advanced_scheduler_sticky_weighted_enabled ?? false;
+  schedulerSubscriptionPriority.value = settings.openai_advanced_scheduler_subscription_priority_enabled ?? false;
+  schedulerLowUpstreamRatePriority.value = settings.openai_low_upstream_rate_priority_enabled ?? false;
+  schedulerOAuthRateMultiplier.value = formatOAuthSchedulingRateMultiplier(
+    settings.openai_oauth_scheduling_rate_multiplier,
+  );
+  schedulerEffectiveWeightUpstreamCost.value =
+    settings.openai_advanced_scheduler_effective_weight_upstream_cost ?? '';
+}
 const { t, locale } = useI18n();
+const authStore = getActivePinia()
+  ? useAuthStore()
+  : { runModePending: false, isSimpleMode: false };
 const appStore = useAppStore();
 const adminSettingsStore = useAdminSettingsStore();
 const isZhLocale = computed(() => locale.value.startsWith("zh"));
@@ -8452,7 +8641,7 @@ const adminApiKeyLegacyEnabled = ref(true);
 const adminApiKeyLastUsedAt = ref<string | null>(null);
 const adminApiKeyOperating = ref(false);
 const newAdminApiKey = ref("");
-const subscriptionGroups = ref<AdminGroup[]>([]);
+const subscriptionGroups = ref<Array<AdminGroup | SimpleModeGroupResponse>>([]);
 
 // OpenAI API Key health breaker 状态
 const apiKeyHealthBreakerId = useId();
@@ -8585,7 +8774,7 @@ interface DefaultSubscriptionGroupOption {
   label: string;
   description: string | null;
   platform: AdminGroup["platform"];
-  subscriptionType: AdminGroup["subscription_type"];
+  subscriptionType: AdminGroup["subscription_type"] | undefined;
   rate: number;
   [key: string]: unknown;
 }
@@ -8883,7 +9072,9 @@ const form = reactive<SettingsForm>({
   // Channel Monitor feature switch
   channel_monitor_enabled: true,
   channel_monitor_public_enabled: false,
+  channel_monitor_show_quota: false,
   channel_monitor_default_interval_seconds: 60,
+  channel_monitor_health_minimum_sample: 10,
   // Available Channels feature switch
   available_channels_enabled: false,
   model_square_enabled: false,
@@ -8899,6 +9090,18 @@ const confirmedOpenAIRemoteCompactionV2Enabled = ref(true);
 const confirmedGroupUsageRollupEnabled = ref(true);
 const confirmedSalesPricingResolverEnabled = ref(true);
 const confirmedOpenAITeamLinkedResolverEnabled = ref(true);
+
+const CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MIN = 1;
+const CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MAX = 1000;
+const isChannelMonitorHealthMinSampleValid = computed(() => {
+  const value = form.channel_monitor_health_minimum_sample;
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MIN &&
+    value <= CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MAX
+  );
+});
 const salesPricingChangeReason = ref("");
 const openAITeamLinkedChangeReason = ref("");
 const salesPricingResolverChanged = computed(
@@ -9167,16 +9370,34 @@ async function saveWebSearchConfig(): Promise<boolean> {
 
 const defaultSubscriptionGroupOptions = computed<
   DefaultSubscriptionGroupOption[]
->(() =>
-  subscriptionGroups.value.map((group) => ({
+>(() => {
+  const options = subscriptionGroups.value.map((group) => ({
     value: group.id,
     label: group.name,
     description: group.description,
     platform: group.platform,
-    subscriptionType: group.subscription_type,
-    rate: group.rate_multiplier,
-  })),
-);
+    subscriptionType: "subscription_type" in group ? group.subscription_type : undefined,
+    rate: "rate_multiplier" in group ? group.rate_multiplier : 1,
+  }));
+  const configuredGroupIDs = new Set([
+    ...form.default_subscriptions.map((item) => item.group_id),
+    ...Object.values(authSourceDefaults).flatMap((defaults) =>
+      defaults.subscriptions.map((item) => item.group_id),
+    ),
+  ]);
+  for (const groupID of configuredGroupIDs) {
+    if (options.some((option) => option.value === groupID)) continue;
+    options.push({
+      value: groupID,
+      label: `${t("admin.settings.defaults.subscriptionGroup")} (#${groupID})`,
+      description: null,
+      platform: "unknown",
+      subscriptionType: undefined,
+      rate: 1,
+    });
+  }
+  return options;
+});
 
 const registrationEmailSuffixWhitelistSeparatorKeys = new Set([
   " ",
@@ -9829,9 +10050,7 @@ async function loadSettings(): Promise<boolean> {
           }))
         : defaultLoginAgreementDocuments();
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(settings));
-    for (const key of schedulerOverrideKeys) schedulerOverrides[key] = String((settings as unknown as Record<string, unknown>)[key] ?? '');
-    schedulerStickyWeighted.value = settings.openai_advanced_scheduler_sticky_weighted_enabled ?? false;
-    schedulerSubscriptionPriority.value = settings.openai_advanced_scheduler_subscription_priority_enabled ?? false;
+    syncOpenAISchedulerControls(settings);
     Object.assign(apiKeyHealthBreakerForm, normalizeOpenAIAPIKeyHealthBreakerSettings(settings.openai_apikey_health_breaker_settings));
     form.account_scheduling_thresholds = { openai: 100, anthropic: 100, grok: 100, ...settings.account_scheduling_thresholds };
     form.default_platform_quotas = normalizePlatformQuotasMap(settings.default_platform_quotas);
@@ -9957,8 +10176,19 @@ async function loadSettings(): Promise<boolean> {
   }
 }
 
-async function loadSubscriptionGroups() {
+async function loadSubscriptionGroups(isSimpleMode = false) {
   try {
+    if (isSimpleMode) {
+      const groups = await adminAPI.groups.getAll<SimpleModeGroupResponse>(
+        undefined,
+        { subscription_type: "subscription" },
+      );
+      subscriptionGroups.value = groups.filter(
+        (group) => group.status === "active" && group.platform !== "composite",
+      );
+      return;
+    }
+
     const groups = await adminAPI.groups.getAll();
     subscriptionGroups.value = groups.filter(
       (group) =>
@@ -9969,9 +10199,17 @@ async function loadSubscriptionGroups() {
   }
 }
 
+watch(
+  () => [authStore.runModePending, authStore.isSimpleMode] as const,
+  ([pending, isSimpleMode]) => {
+    if (!pending) void loadSubscriptionGroups(isSimpleMode);
+  },
+  { immediate: true },
+);
+
 function findNextAvailableSubscriptionGroup(
   existingGroupIDs: number[],
-): AdminGroup | undefined {
+): AdminGroup | SimpleModeGroupResponse | undefined {
   const existing = new Set(existingGroupIDs);
   return subscriptionGroups.value.find((group) => !existing.has(group.id));
 }
@@ -10030,8 +10268,24 @@ async function saveSettings() {
     appStore.showError(t('admin.settings.scheduling.schedulerInvalid'));
     return;
   }
+  const parsedOAuthSchedulingRateMultiplier = parseOAuthSchedulingRateMultiplier(
+    schedulerOAuthRateMultiplier.value,
+  );
+  if (parsedOAuthSchedulingRateMultiplier === null) {
+    appStore.showError(t('admin.settings.scheduling.oauthSchedulingRateMultiplierInvalid'));
+    return;
+  }
   if (Object.values(form.account_scheduling_thresholds).some(value => !Number.isInteger(value) || value < 1 || value > 100)) {
     appStore.showError(t('admin.settings.scheduling.thresholdInvalid'));
+    return;
+  }
+  if (!isChannelMonitorHealthMinSampleValid.value) {
+    appStore.showError(
+      t("admin.settings.features.channelMonitor.healthMinimumSampleInvalid", {
+        min: CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MIN,
+        max: CHANNEL_MONITOR_HEALTH_MIN_SAMPLE_MAX,
+      }),
+    );
     return;
   }
   saving.value = true;
@@ -10523,8 +10777,12 @@ async function saveSettings() {
       // Channel Monitor feature switch
       channel_monitor_enabled: form.channel_monitor_enabled,
       channel_monitor_public_enabled: form.channel_monitor_public_enabled,
+      channel_monitor_show_quota: form.channel_monitor_show_quota,
       channel_monitor_default_interval_seconds:
         Number(form.channel_monitor_default_interval_seconds) || 60,
+      channel_monitor_health_minimum_sample: Number(
+        form.channel_monitor_health_minimum_sample,
+      ),
       // Existing Available Channels feature switch
       available_channels_enabled: form.available_channels_enabled,
       // Dedicated Model Square feature switch
@@ -10577,9 +10835,11 @@ async function saveSettings() {
       payload.openai_team_linked_change_reason = openAITeamLinkedChangeReason.value.trim();
     }
 
-    Object.assign(payload, schedulerOverrides, {
+    Object.assign(payload, normalizeSchedulerOverrides(schedulerOverrides), {
       openai_advanced_scheduler_sticky_weighted_enabled: schedulerStickyWeighted.value,
-      openai_advanced_scheduler_subscription_priority_enabled: schedulerSubscriptionPriority.value
+      openai_advanced_scheduler_subscription_priority_enabled: schedulerSubscriptionPriority.value,
+      openai_low_upstream_rate_priority_enabled: schedulerLowUpstreamRatePriority.value,
+      openai_oauth_scheduling_rate_multiplier: parsedOAuthSchedulingRateMultiplier,
     });
     settingsUpdateRequested = true;
     const updated = await adminAPI.settings.updateSettings(payload);
@@ -10598,9 +10858,7 @@ async function saveSettings() {
     confirmedOpenAITeamLinkedResolverEnabled.value =
       updated.openai_team_linked_resolver_enabled !== false;
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(updated));
-    for (const key of schedulerOverrideKeys) schedulerOverrides[key] = String((updated as unknown as Record<string, unknown>)[key] ?? '');
-    schedulerStickyWeighted.value = updated.openai_advanced_scheduler_sticky_weighted_enabled ?? false;
-    schedulerSubscriptionPriority.value = updated.openai_advanced_scheduler_subscription_priority_enabled ?? false;
+    syncOpenAISchedulerControls(updated);
     form.account_scheduling_thresholds = { openai: 100, anthropic: 100, grok: 100, ...updated.account_scheduling_thresholds };
     form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas);
     registrationEmailSuffixWhitelistTags.value =
@@ -11601,7 +11859,6 @@ async function handleDeleteProvider() {
 
 onMounted(() => {
   loadSettings();
-  loadSubscriptionGroups();
   loadAdminApiKey();
   loadOverloadCooldownSettings();
   loadRateLimit429CooldownSettings();

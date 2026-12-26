@@ -5,7 +5,7 @@ import { gatewayOpenAITry, openaiChatBody } from '../helpers/api'
 import { scenario } from '../helpers/mock'
 import { scalar, sql } from '../helpers/db'
 import { seed } from '../helpers/seed'
-import { chooseFromListbox } from '../helpers/v07-ui'
+import { chooseFromListbox, rowByText } from '../helpers/v07-ui'
 
 const ZH = 'zh-CN' as const
 
@@ -34,14 +34,19 @@ test('V07-UI-17 用量页面：原生压缩徽标与请求类别筛选', async (
 
   const filter = page.getByText('请求类别', { exact: true }).locator('..').locator('button.select-trigger')
   await chooseFromListbox(page, filter, '仅原生压缩')
-  const badge = page.getByTestId('native-compaction-badge')
+  // The admin table shows every user's requests and this database persists across
+  // the desktop and mobile projects, so another project's seeded row can carry the
+  // same flag. Scope the badge to this key's row instead of counting globally.
+  const row = rowByText(page, s.key.name)
+  const badge = row.getByTestId('native-compaction-badge')
   await expect(badge).toHaveCount(1)
   await expect(badge).toContainText('压缩')
   await screenshot(page, testInfo, 'v07-ui-17-compaction-only')
 
   await chooseFromListbox(page, filter, '全部请求')
   await expect(badge).toHaveCount(1)
-  await expect(page.locator('tr').filter({ has: badge })).toBeVisible()
+  // This key has two requests, so two rows match the key name; assert the badge row itself.
+  await expect(row.filter({ has: page.getByTestId('native-compaction-badge') })).toBeVisible()
 })
 
 test('V07-UI-18 密钥弹窗：使用真实 API Key 拉取并下载 Codex 模型目录', async ({ page }, testInfo) => {
@@ -55,7 +60,7 @@ test('V07-UI-18 密钥弹窗：使用真实 API Key 拉取并下载 Codex 模型
   await login(page, s.email, s.password, ZH)
   await navigate(page, '/keys')
 
-  const row = page.locator('tr').filter({ hasText: s.key.name }).first()
+  const row = rowByText(page, s.key.name).first()
   await row.scrollIntoViewIfNeeded()
   await row.getByRole('button', { name: '使用密钥' }).click()
   const dialog = page.getByRole('dialog').last()

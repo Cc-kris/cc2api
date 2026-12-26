@@ -11,7 +11,7 @@ vi.hoisted(() => {
 import { enableAutoUnmount, flushPromises, mount, type DOMWrapper } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
-import type { Channel, CreateChannelRequest, UpdateChannelRequest } from '@/api/admin/channels'
+import type { Channel } from '@/api/admin/channels'
 import {
   BUILTIN_PLATFORM_CATALOG,
   resetPlatformCatalog,
@@ -106,6 +106,44 @@ function mountView(locale: 'en' | 'zh') {
   })
   return { wrapper, t: i18n.global.t as (key: string) => string }
 }
+
+it.each([true, { anthropic: true }])('reads and persists Bedrock compatibility from %j (V09-AC119)', async initial => {
+  const channel = { ...existingChannel, model_pricing: [], features_config: { bedrock_cc_compat: initial } }
+  vi.mocked(adminAPI.groups.getAll).mockResolvedValue([
+    { id: editGroupId, platform: 'anthropic', name: 'Anthropic group', rate_multiplier: 1 },
+  ] as never)
+  vi.mocked(adminAPI.channels.list).mockResolvedValue({ items: [channel], total: 1 } as never)
+  const { wrapper, t } = mountView('en')
+  await flushPromises()
+
+  async function openEdit() {
+    await wrapper.findAll('button').find(button => button.classes().includes('p-1.5'))!.trigger('click')
+    await flushPromises()
+    return wrapper.get('#channel-form')
+  }
+
+  function bedrockToggle(form: DOMWrapper<Element>) {
+    const label = form.findAll('label').find(item => item.text() === t('admin.channels.form.bedrockCCCompat'))!
+    const toggle = form.findAll('button[role="switch"]').find(button =>
+      button.element.parentElement?.contains(label.element))
+    expect(toggle).toBeDefined()
+    return toggle!
+  }
+
+  const form = await openEdit()
+  const toggle = bedrockToggle(form)
+  expect(toggle.attributes('aria-checked')).toBe('true')
+  await toggle.trigger('click')
+  vi.mocked(adminAPI.channels.list).mockResolvedValue({
+    items: [{ ...channel, features_config: { bedrock_cc_compat: { anthropic: false } } }], total: 1,
+  } as never)
+  await form.trigger('submit')
+  await flushPromises()
+  expect(adminAPI.channels.update).toHaveBeenCalledWith(channel.id, expect.objectContaining({
+    features_config: expect.objectContaining({ bedrock_cc_compat: { anthropic: false } }),
+  }))
+  expect(bedrockToggle(await openEdit()).attributes('aria-checked')).toBe('false')
+})
 
 // Finds the single-input wrapper whose only label is the literal price label.
 function priceInput(form: DOMWrapper<Element>, label: string) {

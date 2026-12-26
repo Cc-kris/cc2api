@@ -90,6 +90,21 @@ func Port(v int) predicate.Proxy {
 	return predicate.Proxy(sql.FieldEQ(FieldPort, v))
 }
 
+// ExpiresAt applies equality check predicate on the "expires_at" field. It's identical to ExpiresAtEQ.
+func ExpiresAt(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldExpiresAt, v))
+}
+
+// BackupProxyID applies equality check predicate on the "backup_proxy_id" field. It's identical to BackupProxyIDEQ.
+func BackupProxyID(v int64) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldBackupProxyID, v))
+}
+
+// ExpiryWarnDays applies equality check predicate on the "expiry_warn_days" field. It's identical to ExpiryWarnDaysEQ.
+func ExpiryWarnDays(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldExpiryWarnDays, v))
+}
+
 // Username applies equality check predicate on the "username" field. It's identical to UsernameEQ.
 func Username(v string) predicate.Proxy {
 	return predicate.Proxy(sql.FieldEQ(FieldUsername, v))
@@ -470,6 +485,146 @@ func PortLTE(v int) predicate.Proxy {
 	return predicate.Proxy(sql.FieldLTE(FieldPort, v))
 }
 
+// ExpiresAtEQ applies the EQ predicate on the "expires_at" field.
+func ExpiresAtEQ(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldExpiresAt, v))
+}
+
+// ExpiresAtNEQ applies the NEQ predicate on the "expires_at" field.
+func ExpiresAtNEQ(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldExpiresAt, v))
+}
+
+// ExpiresAtIn applies the In predicate on the "expires_at" field.
+func ExpiresAtIn(vs ...time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldExpiresAt, vs...))
+}
+
+// ExpiresAtNotIn applies the NotIn predicate on the "expires_at" field.
+func ExpiresAtNotIn(vs ...time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldExpiresAt, vs...))
+}
+
+// ExpiresAtGT applies the GT predicate on the "expires_at" field.
+func ExpiresAtGT(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGT(FieldExpiresAt, v))
+}
+
+// ExpiresAtGTE applies the GTE predicate on the "expires_at" field.
+func ExpiresAtGTE(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGTE(FieldExpiresAt, v))
+}
+
+// ExpiresAtLT applies the LT predicate on the "expires_at" field.
+func ExpiresAtLT(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLT(FieldExpiresAt, v))
+}
+
+// ExpiresAtLTE applies the LTE predicate on the "expires_at" field.
+func ExpiresAtLTE(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLTE(FieldExpiresAt, v))
+}
+
+// ExpiresAtIsNil applies the IsNil predicate on the "expires_at" field.
+func ExpiresAtIsNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldIsNull(FieldExpiresAt))
+}
+
+// ExpiresAtNotNil applies the NotNil predicate on the "expires_at" field.
+func ExpiresAtNotNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotNull(FieldExpiresAt))
+}
+
+// FallbackModeEQ applies the EQ predicate on the "fallback_mode" field.
+func FallbackModeEQ(v FallbackMode) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldFallbackMode, v))
+}
+
+// FallbackModeNEQ applies the NEQ predicate on the "fallback_mode" field.
+func FallbackModeNEQ(v FallbackMode) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldFallbackMode, v))
+}
+
+// FallbackModeIn applies the In predicate on the "fallback_mode" field.
+func FallbackModeIn(vs ...FallbackMode) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldFallbackMode, vs...))
+}
+
+// FallbackModeNotIn applies the NotIn predicate on the "fallback_mode" field.
+func FallbackModeNotIn(vs ...FallbackMode) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldFallbackMode, vs...))
+}
+
+// BackupProxyIDEQ applies the EQ predicate on the "backup_proxy_id" field.
+func BackupProxyIDEQ(v int64) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldBackupProxyID, v))
+}
+
+// BackupProxyIDNEQ applies the NEQ predicate on the "backup_proxy_id" field.
+func BackupProxyIDNEQ(v int64) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldBackupProxyID, v))
+}
+
+// BackupProxyIDIn applies the In predicate on the "backup_proxy_id" field.
+func BackupProxyIDIn(vs ...int64) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldBackupProxyID, vs...))
+}
+
+// BackupProxyIDNotIn applies the NotIn predicate on the "backup_proxy_id" field.
+func BackupProxyIDNotIn(vs ...int64) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldBackupProxyID, vs...))
+}
+
+// BackupProxyIDIsNil applies the IsNil predicate on the "backup_proxy_id" field.
+func BackupProxyIDIsNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldIsNull(FieldBackupProxyID))
+}
+
+// BackupProxyIDNotNil applies the NotNil predicate on the "backup_proxy_id" field.
+func BackupProxyIDNotNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotNull(FieldBackupProxyID))
+}
+
+// ExpiryWarnDaysEQ applies the EQ predicate on the "expiry_warn_days" field.
+func ExpiryWarnDaysEQ(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldExpiryWarnDays, v))
+}
+
+// ExpiryWarnDaysNEQ applies the NEQ predicate on the "expiry_warn_days" field.
+func ExpiryWarnDaysNEQ(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldExpiryWarnDays, v))
+}
+
+// ExpiryWarnDaysIn applies the In predicate on the "expiry_warn_days" field.
+func ExpiryWarnDaysIn(vs ...int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldExpiryWarnDays, vs...))
+}
+
+// ExpiryWarnDaysNotIn applies the NotIn predicate on the "expiry_warn_days" field.
+func ExpiryWarnDaysNotIn(vs ...int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldExpiryWarnDays, vs...))
+}
+
+// ExpiryWarnDaysGT applies the GT predicate on the "expiry_warn_days" field.
+func ExpiryWarnDaysGT(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGT(FieldExpiryWarnDays, v))
+}
+
+// ExpiryWarnDaysGTE applies the GTE predicate on the "expiry_warn_days" field.
+func ExpiryWarnDaysGTE(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGTE(FieldExpiryWarnDays, v))
+}
+
+// ExpiryWarnDaysLT applies the LT predicate on the "expiry_warn_days" field.
+func ExpiryWarnDaysLT(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLT(FieldExpiryWarnDays, v))
+}
+
+// ExpiryWarnDaysLTE applies the LTE predicate on the "expiry_warn_days" field.
+func ExpiryWarnDaysLTE(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLTE(FieldExpiryWarnDays, v))
+}
+
 // UsernameEQ applies the EQ predicate on the "username" field.
 func UsernameEQ(v string) predicate.Proxy {
 	return predicate.Proxy(sql.FieldEQ(FieldUsername, v))
@@ -683,6 +838,52 @@ func StatusEqualFold(v string) predicate.Proxy {
 // StatusContainsFold applies the ContainsFold predicate on the "status" field.
 func StatusContainsFold(v string) predicate.Proxy {
 	return predicate.Proxy(sql.FieldContainsFold(FieldStatus, v))
+}
+
+// HasBackupProxy applies the HasEdge predicate on the "backup_proxy" edge.
+func HasBackupProxy() predicate.Proxy {
+	return predicate.Proxy(func(s *sql.Selector) {
+		step := sqlgraph.NewStep(
+			sqlgraph.From(Table, FieldID),
+			sqlgraph.Edge(sqlgraph.M2O, false, BackupProxyTable, BackupProxyColumn),
+		)
+		sqlgraph.HasNeighbors(s, step)
+	})
+}
+
+// HasBackupProxyWith applies the HasEdge predicate on the "backup_proxy" edge with a given conditions (other predicates).
+func HasBackupProxyWith(preds ...predicate.Proxy) predicate.Proxy {
+	return predicate.Proxy(func(s *sql.Selector) {
+		step := newBackupProxyStep()
+		sqlgraph.HasNeighborsWith(s, step, func(s *sql.Selector) {
+			for _, p := range preds {
+				p(s)
+			}
+		})
+	})
+}
+
+// HasDependentProxies applies the HasEdge predicate on the "dependent_proxies" edge.
+func HasDependentProxies() predicate.Proxy {
+	return predicate.Proxy(func(s *sql.Selector) {
+		step := sqlgraph.NewStep(
+			sqlgraph.From(Table, FieldID),
+			sqlgraph.Edge(sqlgraph.O2M, true, DependentProxiesTable, DependentProxiesColumn),
+		)
+		sqlgraph.HasNeighbors(s, step)
+	})
+}
+
+// HasDependentProxiesWith applies the HasEdge predicate on the "dependent_proxies" edge with a given conditions (other predicates).
+func HasDependentProxiesWith(preds ...predicate.Proxy) predicate.Proxy {
+	return predicate.Proxy(func(s *sql.Selector) {
+		step := newDependentProxiesStep()
+		sqlgraph.HasNeighborsWith(s, step, func(s *sql.Selector) {
+			for _, p := range preds {
+				p(s)
+			}
+		})
+	})
 }
 
 // HasAccounts applies the HasEdge predicate on the "accounts" edge.
