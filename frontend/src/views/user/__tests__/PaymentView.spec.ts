@@ -545,25 +545,48 @@ describe('PaymentView V10 checkout features', () => {
     })
     await flushPromises()
 
+    const fixture = checkoutInfoWithPlansFixture().data
     const vm = wrapper.vm as unknown as {
+      checkout: typeof fixture
       checkoutReady: boolean
       canSubmit: boolean
       canSubmitSubscription: boolean
+      amount: number | null
+      selectedMethod: string
+      selectedPlan: (typeof fixture.plans)[number] | null
       handleSubmitRecharge: () => Promise<void>
       confirmSubscribe: () => Promise<void>
     }
     expect(showError).toHaveBeenCalledTimes(1)
+    expect(fetchActiveSubscriptions).not.toHaveBeenCalled()
+
+    // Populate a valid recharge amount, payment method, and subscription plan so
+    // checkoutReady === false is genuinely the sole condition blocking submission.
+    vm.checkout.methods = fixture.methods
+    vm.selectedMethod = 'wxpay'
+    vm.amount = 100
+    vm.selectedPlan = fixture.plans[0]
+    await flushPromises()
+
+    expect(vm.selectedPlan).toEqual(fixture.plans[0])
+    expect(vm.selectedMethod).toBe('wxpay')
     expect(vm.checkoutReady).toBe(false)
     expect(vm.canSubmit).toBe(false)
     expect(vm.canSubmitSubscription).toBe(false)
-    expect(fetchActiveSubscriptions).not.toHaveBeenCalled()
 
     await vm.handleSubmitRecharge()
     await vm.confirmSubscribe()
     expect(createOrder).not.toHaveBeenCalled()
+
+    // Sanity check: flipping checkoutReady alone enables both submit gates.
+    vm.checkoutReady = true
+    await flushPromises()
+    expect(vm.canSubmit).toBe(true)
+    expect(vm.canSubmitSubscription).toBe(true)
   })
 
   it('resets checkoutReady to false and blocks submission when reload getCheckoutInfo rejects after prior success', async () => {
+    routeState.query = { tab: 'subscription', group: '3' }
     getCheckoutInfo
       .mockResolvedValueOnce(checkoutInfoWithPlansFixture())
       .mockRejectedValueOnce(new Error('checkout reload failed'))
@@ -584,21 +607,29 @@ describe('PaymentView V10 checkout features', () => {
       canSubmit: boolean
       canSubmitSubscription: boolean
       amount: number | null
-      selectedPlan: unknown
+      selectedMethod: string
+      selectedPlan: { id: number } | null
       loadCheckoutInfo: () => Promise<void>
       handleSubmitRecharge: () => Promise<void>
       confirmSubscribe: () => Promise<void>
     }
-    expect(vm.checkoutReady).toBe(true)
     vm.amount = 100
     await flushPromises()
-    expect(vm.canSubmit).toBe(true)
 
-    // Reload fails -> checkoutReady MUST flip back to false and block order submission
+    expect(vm.checkoutReady).toBe(true)
+    expect(vm.selectedPlan?.id).toBe(7)
+    expect(vm.selectedMethod).toBe('wxpay')
+    expect(vm.canSubmit).toBe(true)
+    expect(vm.canSubmitSubscription).toBe(true)
+
+    // Reload fails -> checkoutReady MUST flip back to false and block both submit paths
+    // even while the previously selected plan, method, and amount remain populated.
     await vm.loadCheckoutInfo()
     await flushPromises()
 
     expect(showError).toHaveBeenCalledTimes(1)
+    expect(vm.selectedPlan?.id).toBe(7)
+    expect(vm.selectedMethod).toBe('wxpay')
     expect(vm.checkoutReady).toBe(false)
     expect(vm.canSubmit).toBe(false)
     expect(vm.canSubmitSubscription).toBe(false)
