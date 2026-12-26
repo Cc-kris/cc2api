@@ -86,4 +86,50 @@ describe('OpsErrorDetailModal', () => {
     await backButton.trigger('click')
     expect(wrapper.emitted('back')).toHaveLength(1)
   })
+
+  it('clears stale data when switching items and ignores superseded responses', async () => {
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void
+      let reject!: (err: Error) => void
+      const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+      return { promise, resolve, reject }
+    }
+    const detail1 = deferred<any>()
+    const detail2 = deferred<any>()
+    const up1 = deferred<any>()
+    const up2 = deferred<any>()
+    mocks.getRequestErrorDetail
+      .mockReturnValueOnce(detail1.promise)
+      .mockReturnValueOnce(detail2.promise)
+    mocks.listRequestErrorUpstreamErrors
+      .mockReturnValueOnce(up1.promise)
+      .mockReturnValueOnce(up2.promise)
+
+    const wrapper = shallowMount(OpsErrorDetailModal, {
+      props: { show: true, errorId: 1, errorType: 'request' },
+      global: {
+        stubs: {
+          BaseDialog: { template: '<div><slot /></div>' },
+          Icon: true
+        }
+      }
+    })
+
+    await wrapper.setProps({ errorId: 2 })
+    expect(wrapper.text()).not.toContain('old-model')
+
+    detail2.resolve({ id: 2, created_at: '2026-08-19T00:00:00Z', status_code: 500, model: 'current-model', resolved: false })
+    up2.resolve({ items: [{ id: 20, message: 'current-upstream' }] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('current-model')
+    expect(wrapper.text()).toContain('current-upstream')
+
+    detail1.resolve({ id: 1, created_at: '2026-08-19T00:00:00Z', status_code: 500, model: 'old-model', resolved: false })
+    up1.resolve({ items: [{ id: 10, message: 'old-upstream' }] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('current-model')
+    expect(wrapper.text()).not.toContain('old-model')
+    expect(wrapper.text()).toContain('current-upstream')
+    expect(wrapper.text()).not.toContain('old-upstream')
+  })
 })

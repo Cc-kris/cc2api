@@ -73,7 +73,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import type { WindowStats } from '@/types'
@@ -104,16 +104,24 @@ const { pause: pauseClock, resume: resumeClock } = useIntervalFn(
   60_000,
   { immediate: false },
 )
-if (props.resetsAt) resumeClock()
+const syncClock = () => {
+  if (!props.resetsAt || (typeof document !== 'undefined' && document.hidden)) {
+    pauseClock()
+    return
+  }
+  now.value = new Date()
+  resumeClock()
+}
+if (props.resetsAt && (typeof document === 'undefined' || !document.hidden)) resumeClock()
+const onVisibilityChange = () => {
+  syncClock()
+}
+onMounted(() => document.addEventListener('visibilitychange', onVisibilityChange))
+onUnmounted(() => document.removeEventListener('visibilitychange', onVisibilityChange))
 watch(
   () => props.resetsAt,
-  (val) => {
-    if (val) {
-      now.value = new Date()
-      resumeClock()
-    } else {
-      pauseClock()
-    }
+  () => {
+    syncClock()
   },
 )
 
@@ -165,17 +173,15 @@ const shouldShowResetTime = computed(() => Boolean(props.resetsAt || showIdleRes
 
 // Format reset time
 const formatResetTime = computed(() => {
-  // For rolling windows, when utilization is 0%, treat as immediately available.
-  if (showIdleReset.value) {
-    return '现在'
+  if (!props.resetsAt) {
+    // Idle rolling window without a known reset time: treat as immediately available.
+    return showIdleReset.value ? t('usage.resetNow') : '-'
   }
-
-  if (!props.resetsAt) return '-'
 
   const date = new Date(props.resetsAt)
   const diffMs = date.getTime() - now.value.getTime()
 
-  if (diffMs <= 0) return '现在'
+  if (diffMs <= 0) return t('usage.resetNow')
 
   const diffHours = Math.floor(diffMs / (1000 * 60 * 60))
   const diffMins = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60))

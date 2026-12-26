@@ -65,4 +65,16 @@ describe('DataTable custom sortable header', () => {
     expect(valueHeader.attributes('aria-sort')).toBeUndefined()
     expect(valueHeader.findAll('svg')).toHaveLength(0)
   })
+
+  it('handles null or undefined row entries without crashing', async () => {
+    const wrapper = mount(DataTable, {
+      props: {
+        columns: [{ key: 'name', label: 'Name' }],
+        data: [{ id: 1, name: 'Valid' }, null as any, undefined as any]
+      }
+    })
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('Valid')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(3)
+  })
 })

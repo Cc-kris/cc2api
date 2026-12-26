@@ -1,16 +1,5 @@
 {
   "missingInZh": [
-    "admin.dashboard.newUsersToday",
-    "admin.dashboard.active",
-    "admin.dashboard.ok",
-    "admin.dashboard.err",
-    "admin.dashboard.create",
-    "admin.dashboard.userUsageTrend",
-    "admin.groups.claudeMaxSimulation.title",
-    "admin.groups.claudeMaxSimulation.tooltip",
-    "admin.groups.claudeMaxSimulation.enabled",
-    "admin.groups.claudeMaxSimulation.disabled",
-    "admin.groups.claudeMaxSimulation.hint",
     "admin.ops.cacheStats.title",
     "admin.ops.cacheStats.description",
     "admin.ops.cacheStats.loadFailed",
@@ -76,8 +65,7 @@
     "admin.ops.cacheStats.table.missShort",
     "admin.ops.cacheStats.table.skipShort",
     "admin.ops.cacheStats.table.inputShort",
-    "admin.ops.cacheStats.table.tokensRateShort",
-    "payment.admin.allowUserRefund"
+    "admin.ops.cacheStats.table.tokensRateShort"
   ],
   "missingInEn": [
     "nav.generalSettings",
@@ -326,9 +314,7 @@
     "admin.cacheStats.table.inputShort",
     "admin.cacheStats.table.tokensRateShort"
   ],
-  "emptyValues": [
-    "en:admin.groups.accountsUnit"
-  ],
+  "emptyValues": [],
   "placeholderMismatches": [],
   "missingReferences": {
     "src/components/account/BulkEditAccountModal.vue:admin.accounts.fromModel": 1,
@@ -384,8 +370,7 @@
     "src/views/admin/ops/components/OpsRuntimeSettingsCard.vue:admin.ops.runtime.requestErrorRateMaxPercent": 1,
     "src/views/admin/ops/components/OpsRuntimeSettingsCard.vue:admin.ops.runtime.requestErrorRateMaxPercentHint": 1,
     "src/views/admin/ops/components/OpsRuntimeSettingsCard.vue:admin.ops.runtime.upstreamErrorRateMaxPercent": 1,
-    "src/views/admin/ops/components/OpsRuntimeSettingsCard.vue:admin.ops.runtime.upstreamErrorRateMaxPercentHint": 1,
-    "src/views/user/ModelSquareView.vue:common.retry": 2
+    "src/views/admin/ops/components/OpsRuntimeSettingsCard.vue:admin.ops.runtime.upstreamErrorRateMaxPercentHint": 1
   },
   "hardcodedChinese": {
     "src/api/admin/settings.ts": 9,
@@ -393,7 +378,6 @@
     "src/components/account/CreateAccountModal.vue": 16,
     "src/components/account/EditAccountModal.vue": 4,
     "src/components/account/ReAuthAccountModal.vue": 1,
-    "src/components/account/UsageProgressBar.vue": 2,
     "src/components/admin/account/CNProviderQuotaCell.vue": 14,
     "src/components/admin/account/ReAuthAccountModal.vue": 1,
     "src/components/admin/announcements/AnnouncementRichTextEditor.vue": 5,

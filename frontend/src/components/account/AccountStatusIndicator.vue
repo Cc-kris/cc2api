@@ -155,7 +155,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import type { Account } from '@/types'
@@ -172,10 +173,51 @@ const emit = defineEmits<{
   (e: 'show-temp-unsched', account: Account): void
 }>()
 
+const nowMs = ref(Date.now())
+const hasAnyFutureTimestamp = computed(() => {
+  const now = nowMs.value
+  const extra = props.account.extra as Record<string, unknown> | undefined
+  const modelLimits = extra?.model_rate_limits as
+    | Record<string, { rate_limit_reset_at?: string }>
+    | undefined
+  const timestamps: Array<string | null | undefined> = [
+    props.account.rate_limit_reset_at,
+    props.account.overload_until,
+    props.account.temp_unschedulable_until,
+    ...Object.values(modelLimits ?? {}).map((item) => item?.rate_limit_reset_at)
+  ]
+  return timestamps.some((ts) => !!ts && new Date(ts).getTime() > now)
+})
+const { pause: pauseClock, resume: resumeClock } = useIntervalFn(
+  () => {
+    nowMs.value = Date.now()
+  },
+  60_000,
+  { immediate: false }
+)
+const syncClock = () => {
+  if (!hasAnyFutureTimestamp.value || (typeof document !== 'undefined' && document.hidden)) {
+    pauseClock()
+    return
+  }
+  resumeClock()
+}
+const onVisibilityChange = () => {
+  if (typeof document !== 'undefined' && document.hidden) {
+    pauseClock()
+    return
+  }
+  nowMs.value = Date.now()
+  syncClock()
+}
+watch(hasAnyFutureTimestamp, syncClock, { immediate: true })
+onMounted(() => document.addEventListener('visibilitychange', onVisibilityChange))
+onUnmounted(() => document.removeEventListener('visibilitychange', onVisibilityChange))
+
 // Computed: is rate limited (429)
 const isRateLimited = computed(() => {
   if (!props.account.rate_limit_reset_at) return false
-  return new Date(props.account.rate_limit_reset_at) > new Date()
+  return new Date(props.account.rate_limit_reset_at).getTime() > nowMs.value
 })
 
 type AccountModelStatusItem = {
@@ -190,18 +232,18 @@ const activeModelStatuses = computed<AccountModelStatusItem[]>(() => {
   const modelLimits = extra?.model_rate_limits as
     | Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
     | undefined
-  const now = new Date()
+  const now = nowMs.value
   const items: AccountModelStatusItem[] = []
 
   if (!modelLimits) return items
 
   // 检查 AICredits key 是否生效（积分是否耗尽）
   const aiCreditsEntry = modelLimits['AICredits']
-  const hasActiveAICredits = aiCreditsEntry && new Date(aiCreditsEntry.rate_limit_reset_at) > now
+  const hasActiveAICredits = aiCreditsEntry && new Date(aiCreditsEntry.rate_limit_reset_at).getTime() > now
   const allowOverages = !!(extra?.allow_overages)
 
   for (const [model, info] of Object.entries(modelLimits)) {
-    if (new Date(info.rate_limit_reset_at) <= now) continue
+    if (new Date(info.rate_limit_reset_at).getTime() <= now) continue
 
     if (model === 'AICredits') {
       // AICredits key → 积分已用尽
@@ -289,13 +331,13 @@ const formatScopeName = (scope: string): string => {
 // Computed: is overloaded (529)
 const isOverloaded = computed(() => {
   if (!props.account.overload_until) return false
-  return new Date(props.account.overload_until) > new Date()
+  return new Date(props.account.overload_until).getTime() > nowMs.value
 })
 
 // Computed: is temp unschedulable
 const isTempUnschedulable = computed(() => {
   if (!props.account.temp_unschedulable_until) return false
-  return new Date(props.account.temp_unschedulable_until) > new Date()
+  return new Date(props.account.temp_unschedulable_until).getTime() > nowMs.value
 })
 
 // Computed: has error status

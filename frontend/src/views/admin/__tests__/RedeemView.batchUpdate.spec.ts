@@ -184,4 +184,60 @@ describe('admin RedeemView batch update', () => {
     })
     expect(showSuccess).toHaveBeenCalledWith('admin.redeem.batchUpdateSuccess')
   })
+
+  it('rejects invalid custom expiry dates and submits valid local expiry as ISO UTC', async () => {
+    const wrapper = mount(RedeemView, {
+      attachTo: document.body,
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          Select: SelectStub,
+          GroupBadge: true,
+          GroupOptionItem: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+
+    await flushPromises()
+    await wrapper.findAll('[data-test="select-code"]')[0].setValue(true)
+    await wrapper.get('[data-test="batch-update-open"]').trigger('click')
+    await flushPromises()
+
+    const checkboxes = wrapper.findAll('input[type="checkbox"]')
+    const expiresCheckbox = checkboxes.find((cb) => cb.element.parentElement?.textContent?.includes('admin.redeem.batchFields.expiresAt'))
+    expect(expiresCheckbox).toBeDefined()
+    await expiresCheckbox!.setValue(true)
+    await flushPromises()
+
+    const selects = wrapper.findAll('select')
+    const modeSelect = selects.find((s) => s.text().includes('admin.redeem.customExpiry'))
+    expect(modeSelect).toBeDefined()
+    await modeSelect!.setValue('custom')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('admin.redeem.localTimeZoneHint')
+
+    const dateInput = wrapper.get('input[type="datetime-local"]')
+    await dateInput.setValue('2026-02-30T10:00')
+    await wrapper.get('[data-test="batch-update-form"]').trigger('submit')
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith('admin.redeem.expiryDateRequired')
+    expect(batchUpdateRedeemCodes).not.toHaveBeenCalled()
+
+    await dateInput.setValue('2026-08-30T10:00')
+    await wrapper.get('[data-test="batch-update-form"]').trigger('submit')
+    await flushPromises()
+    const expectedIso = new Date(2026, 7, 30, 10, 0).toISOString()
+    expect(batchUpdateRedeemCodes).toHaveBeenCalledWith([1], {
+      expires_at: expectedIso
+    })
+  })
 })
