@@ -58,13 +58,13 @@ func TestListErrorLogs_PlatformSLADetailsScansRows(t *testing.T) {
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip", "request_path", "stream",
 		"inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type",
 		"upstream_status_code", "error_body", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(7), createdAt, "upstream", "upstream_http_error", "provider", "upstream_http", "error", 500, 500, "openai", "gpt-5.4-upstream",
 		false, nil, nil, "", "client-req-1", "req-1", "provider failed",
 		int64(11), "user@example.com", int64(22), "1234", int64(42), "上游账号A", int64(33), "默认分组", "127.0.0.1", "/v1/chat/completions", true,
 		"/v1/chat/completions", "/v1/responses", "gpt-5.4", "gpt-5.4-upstream", int64(2),
-		500, "", "provider failed", "", "", false, nil, nil, nil, nil, nil,
+		500, "", "provider failed", "", "", false, nil, nil, nil, nil, nil, "prod-key", int64(120),
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*e\.api_key_id.*e\.account_id.*COALESCE\(a\.name, ''\).*e\.group_id.*COALESCE\(g\.name, ''\).*COALESCE\(e\.inbound_endpoint, ''\).*COALESCE\(e\.upstream_endpoint, ''\).*COALESCE\(e\.requested_model, ''\).*COALESCE\(e\.upstream_model, ''\).*e\.request_type.*FROM ops_error_logs e .*COALESCE\(e\.status_code, 0\) >= 400 AND \(e\.error_owner = 'platform'.*e\.error_owner = 'provider'`).
 		WithArgs(start, end, 10, 0).
@@ -121,13 +121,13 @@ func TestListErrorLogs_BackfillsRequesterFromAPIKey(t *testing.T) {
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip", "request_path", "stream",
 		"inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type",
 		"upstream_status_code", "error_body", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(8), createdAt, "routing", "forbidden_error", "platform", "gateway", "error", 403, 403, "openai", "",
 		false, nil, nil, "", "client-req-2", "req-2", "API Key 所属分组已删除",
 		int64(11), "3238607507@qq.com", int64(95), "7890", nil, "", nil, "", "127.0.0.1", "/v1/responses", false,
 		"/v1/responses", "", "", "", nil,
-		nil, "", "", "", "", false, nil, nil, nil, nil, nil,
+		nil, "", "", "", "", false, nil, nil, nil, nil, nil, "key-95", nil,
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*COALESCE\(e\.user_id, ak\.user_id\).*COALESCE\(u\.email, ''\).*LEFT JOIN api_keys ak ON e\.api_key_id = ak\.id.*LEFT JOIN users u ON COALESCE\(e\.user_id, ak\.user_id\) = u\.id`).
 		WithArgs(20, 0).
@@ -161,14 +161,14 @@ func TestGetErrorLogByID_BackfillsRequesterFromAPIKey(t *testing.T) {
 		"upstream_status_code", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip",
 		"request_path", "stream", "inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type", "user_agent",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_prefix",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_prefix", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(8), createdAt, "routing", "forbidden_error", "platform", "gateway", "error", 403, 403, "openai", "",
 		false, nil, nil, "client-req-2", "req-2", "API Key 所属分组已删除", "{}",
 		nil, "", "", "", false,
 		int64(11), "3238607507@qq.com", int64(95), "7890", nil, "", nil, "", "127.0.0.1",
 		"/v1/responses", false, "/v1/responses", "", "", "", nil, "codex",
-		nil, nil, nil, nil, nil, "sk-12345",
+		nil, nil, nil, nil, nil, "sk-12345", "key-95", nil,
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*COALESCE\(e\.user_id, ak\.user_id\).*COALESCE\(u\.email, ''\).*FROM ops_error_logs e.*LEFT JOIN api_keys ak ON e\.api_key_id = ak\.id.*LEFT JOIN users u ON COALESCE\(e\.user_id, ak\.user_id\) = u\.id.*WHERE e\.id = \$1`).
 		WithArgs(int64(8)).
@@ -218,13 +218,13 @@ func TestListAndDetailErrorClassificationUseSameEvidence(t *testing.T) {
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip", "request_path", "stream",
 		"inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type",
 		"upstream_status_code", "error_body", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(9), createdAt, "upstream", "api_error", "provider", "upstream_http", "error", 500, 500, "openai", "gpt-5.5",
 		false, nil, nil, "", "client-req-9", "req-9", "upstream failed",
 		int64(6), "user@example.com", int64(10), "4321", int64(88), "上游账号A", int64(3), "VIP", "127.0.0.1", "/v1/responses", false,
 		"/v1/responses", "/v1/responses", "gpt-5.5", "gpt-5.5", nil,
-		500, "", "insufficient balance", "", "", false, nil, nil, nil, nil, nil,
+		500, "", "insufficient balance", "", "", false, nil, nil, nil, nil, nil, "key-10", int64(250),
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*e\.upstream_error_message.*FROM ops_error_logs e`).
 		WithArgs(20, 0).
@@ -242,14 +242,14 @@ func TestListAndDetailErrorClassificationUseSameEvidence(t *testing.T) {
 		"upstream_status_code", "upstream_error_message", "upstream_error_detail", "upstream_errors", "is_business_limited",
 		"user_id", "user_email", "api_key_id", "api_key_last_four", "account_id", "account_name", "group_id", "group_name", "client_ip",
 		"request_path", "stream", "inbound_endpoint", "upstream_endpoint", "requested_model", "upstream_model", "request_type", "user_agent",
-		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_prefix",
+		"auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms", "time_to_first_token_ms", "api_key_prefix", "api_key_name", "duration_ms",
 	}).AddRow(
 		int64(9), createdAt, "upstream", "api_error", "provider", "upstream_http", "error", 500, 500, "openai", "gpt-5.5",
 		false, nil, nil, "client-req-9", "req-9", "upstream failed", "",
 		500, "insufficient balance", "", "", false,
 		int64(6), "user@example.com", int64(10), "4321", int64(88), "上游账号A", int64(3), "VIP", "127.0.0.1",
 		"/v1/responses", false, "/v1/responses", "/v1/responses", "gpt-5.5", "gpt-5.5", nil, "codex",
-		nil, nil, nil, nil, nil, "",
+		nil, nil, nil, nil, nil, "", "key-10", int64(250),
 	)
 	mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*e\.upstream_error_message.*WHERE e\.id = \$1`).
 		WithArgs(int64(9)).

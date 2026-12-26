@@ -514,6 +514,129 @@ func (s *OpsService) GetErrorLogs(ctx context.Context, filter *OpsErrorLogFilter
 	return result, nil
 }
 
+// MapUserErrorCategory maps backend error_phase + error_type to a stable user-facing category code.
+func MapUserErrorCategory(phase, errType string) string {
+	switch strings.ToLower(strings.TrimSpace(phase)) {
+	case "auth":
+		return "auth"
+	case "routing":
+		return "service_unavailable"
+	case "upstream", "network":
+		return "upstream"
+	case "internal":
+		return "internal"
+	case "request":
+		switch strings.ToLower(strings.TrimSpace(errType)) {
+		case "rate_limit_error":
+			return "rate_limit"
+		case "billing_error", "subscription_error":
+			return "quota"
+		case "invalid_request_error":
+			return "invalid_request"
+		}
+	}
+	return "other"
+}
+
+// CategoryToFilter maps a user-facing coarse error category to plain ANY() phase/type filters.
+func CategoryToFilter(category string) (phases []string, errorTypes []string) {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "auth":
+		return []string{"auth"}, nil
+	case "service_unavailable":
+		return []string{"routing"}, nil
+	case "upstream":
+		return []string{"upstream", "network"}, nil
+	case "internal":
+		return []string{"internal"}, nil
+	case "rate_limit":
+		return nil, []string{"rate_limit_error"}
+	case "quota":
+		return nil, []string{"billing_error", "subscription_error"}
+	case "invalid_request":
+		return nil, []string{"invalid_request_error"}
+	default:
+		return nil, nil
+	}
+}
+
+// ListUserErrorRequests returns a user's own failed requests from local ops_error_logs.
+// Always forces UserID = userID and UserScoped = true, discarding any admin-only filters.
+func (s *OpsService) ListUserErrorRequests(ctx context.Context, userID int64, filter *OpsErrorLogFilter) (*OpsErrorLogList, error) {
+	if s == nil || s.opsRepo == nil {
+		return &OpsErrorLogList{Errors: []*OpsErrorLog{}, Total: 0, Page: 1, PageSize: 20}, nil
+	}
+	var f OpsErrorLogFilter
+	if filter != nil {
+		f = *filter
+	}
+	uid := userID
+	f.UserID = &uid
+	f.UserScoped = true
+	f.View = "all"
+	// Defense-in-depth: strip all admin-only and cross-tenant dimensions.
+	f.AccountID = nil
+	f.GroupID = nil
+	f.Query = ""
+	f.UserQuery = ""
+	f.Owner = ""
+	f.Source = ""
+	f.Phase = ""
+	f.ProviderHealth = false
+	f.RequestID = ""
+	f.ClientRequestID = ""
+	f.Resolved = nil
+	f.ImpactPlatformSLA = nil
+	f.ClientFailed = nil
+	f.ErrorResult = ""
+	if f.Page <= 0 {
+		f.Page = 1
+	}
+	if f.PageSize <= 0 {
+		f.PageSize = 20
+	}
+	if f.PageSize > 100 {
+		f.PageSize = 100
+	}
+
+	result, err := s.opsRepo.ListErrorLogs(ctx, &f)
+	if err != nil {
+		log.Printf("[Ops] ListUserErrorRequests failed: %v", err)
+		return nil, err
+	}
+	return result, nil
+}
+
+// GetUserErrorRequestDetail returns a single failed request detail owned by userID.
+// Ownership mismatch or non-client-visible records return NotFound (404) without leaking existence.
+func (s *OpsService) GetUserErrorRequestDetail(ctx context.Context, userID, id int64) (*OpsErrorLogDetail, error) {
+	if s == nil || s.opsRepo == nil {
+		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+	}
+	if id <= 0 {
+		return nil, infraerrors.BadRequest("OPS_ERROR_INVALID_ID", "invalid error id")
+	}
+	detail, err := s.opsRepo.GetErrorLogByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+		}
+		return nil, infraerrors.InternalServer("OPS_ERROR_LOAD_FAILED", "Failed to load ops error log").WithCause(err)
+	}
+	if detail == nil || detail.UserID == nil || *detail.UserID != userID {
+		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+	}
+	clientStatus := detail.ClientStatusCode
+	if clientStatus == 0 {
+		clientStatus = detail.StatusCode
+	}
+	if clientStatus < 400 {
+		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+	}
+	redactOpsErrorLogDetailCredentials(detail)
+	return detail, nil
+}
+
 func (s *OpsService) GetUnifiedErrors(ctx context.Context, filter *OpsUnifiedErrorListFilter) (*OpsUnifiedErrorList, error) {
 	if err := s.RequireMonitoringEnabled(ctx); err != nil {
 		return nil, err

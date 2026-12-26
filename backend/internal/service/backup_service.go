@@ -29,17 +29,17 @@ const (
 	settingKeyBackupSchedule = "backup_schedule"
 	settingKeyBackupRecords  = "backup_records"
 
-	maxBackupRecords    = 100
 	BackupPartSizeBytes = 64 << 20
 )
 
 var (
-	ErrBackupS3NotConfigured = infraerrors.BadRequest("BACKUP_S3_NOT_CONFIGURED", "backup S3 storage is not configured")
-	ErrBackupNotFound        = infraerrors.NotFound("BACKUP_NOT_FOUND", "backup record not found")
-	ErrBackupInProgress      = infraerrors.Conflict("BACKUP_IN_PROGRESS", "a backup is already in progress")
-	ErrRestoreInProgress     = infraerrors.Conflict("RESTORE_IN_PROGRESS", "a restore is already in progress")
-	ErrBackupRecordsCorrupt  = infraerrors.InternalServer("BACKUP_RECORDS_CORRUPT", "backup records data is corrupted")
-	ErrBackupS3ConfigCorrupt = infraerrors.InternalServer("BACKUP_S3_CONFIG_CORRUPT", "backup S3 config data is corrupted")
+	ErrBackupS3NotConfigured  = infraerrors.BadRequest("BACKUP_S3_NOT_CONFIGURED", "backup S3 storage is not configured")
+	ErrBackupNotFound         = infraerrors.NotFound("BACKUP_NOT_FOUND", "backup record not found")
+	ErrBackupInProgress       = infraerrors.Conflict("BACKUP_IN_PROGRESS", "a backup is already in progress")
+	ErrRestoreInProgress      = infraerrors.Conflict("RESTORE_IN_PROGRESS", "a restore is already in progress")
+	ErrBackupRecordsCorrupt   = infraerrors.InternalServer("BACKUP_RECORDS_CORRUPT", "backup records data is corrupted")
+	ErrBackupS3ConfigCorrupt  = infraerrors.InternalServer("BACKUP_S3_CONFIG_CORRUPT", "backup S3 config data is corrupted")
+	ErrBackupArchiveProtected = infraerrors.Conflict("BACKUP_ARCHIVE_PROTECTED", "explicit confirmation is required to delete an archived backup")
 
 	// ErrSecretEncryptionKeyNotConfigured is returned when an S3 SecretAccessKey
 	// would be encrypted with an auto-generated (ephemeral) key. That key is
@@ -108,29 +108,32 @@ func (c *BackupS3Config) IsConfigured() bool {
 
 // BackupScheduleConfig 定时备份配置
 type BackupScheduleConfig struct {
-	Enabled     bool   `json:"enabled"`
-	CronExpr    string `json:"cron_expr"`    // cron 表达式，如 "0 2 * * *" 每天凌晨2点
-	RetainDays  int    `json:"retain_days"`  // 备份文件过期天数，默认14，0=不自动清理
-	RetainCount int    `json:"retain_count"` // 最多保留份数，0=不限制
+	Enabled        bool                        `json:"enabled"`
+	CronExpr       string                      `json:"cron_expr"`    // cron 表达式，如 "0 2 * * *" 每天凌晨2点
+	RetainDays     int                         `json:"retain_days"`  // 备份文件过期天数，默认14，0=不自动清理
+	RetainCount    int                         `json:"retain_count"` // 最多保留份数，0=不限制
+	MonthlyArchive *BackupMonthlyArchiveConfig `json:"monthly_archive,omitempty"`
 }
 
 // BackupRecord 备份记录
 type BackupRecord struct {
-	ID            string `json:"id"`
-	Status        string `json:"status"`      // pending, running, completed, failed
-	BackupType    string `json:"backup_type"` // postgres
-	FileName      string `json:"file_name"`
-	S3Key         string `json:"s3_key"`
-	SizeBytes     int64  `json:"size_bytes"`
-	TriggeredBy   string `json:"triggered_by"` // manual, scheduled
-	ErrorMsg      string `json:"error_message,omitempty"`
-	StartedAt     string `json:"started_at"`
-	FinishedAt    string `json:"finished_at,omitempty"`
-	ExpiresAt     string `json:"expires_at,omitempty"`     // 过期时间
-	Progress      string `json:"progress,omitempty"`       // "dumping", "uploading", ""
-	RestoreStatus string `json:"restore_status,omitempty"` // "", "running", "completed", "failed"
-	RestoreError  string `json:"restore_error,omitempty"`
-	RestoredAt    string `json:"restored_at,omitempty"`
+	ID               string                `json:"id"`
+	Status           string                `json:"status"`      // pending, running, completed, failed
+	BackupType       string                `json:"backup_type"` // postgres
+	FileName         string                `json:"file_name"`
+	S3Key            string                `json:"s3_key"`
+	SizeBytes        int64                 `json:"size_bytes"`
+	TriggeredBy      string                `json:"triggered_by"` // manual, scheduled
+	ErrorMsg         string                `json:"error_message,omitempty"`
+	StartedAt        string                `json:"started_at"`
+	FinishedAt       string                `json:"finished_at,omitempty"`
+	ExpiresAt        string                `json:"expires_at,omitempty"`     // 过期时间
+	Progress         string                `json:"progress,omitempty"`       // "dumping", "uploading", ""
+	RestoreStatus    string                `json:"restore_status,omitempty"` // "", "running", "completed", "failed"
+	RestoreStartedAt string                `json:"restore_started_at,omitempty"`
+	RestoreError     string                `json:"restore_error,omitempty"`
+	RestoredAt       string                `json:"restored_at,omitempty"`
+	MonthlyArchive   *BackupMonthlyArchive `json:"monthly_archive,omitempty"`
 }
 
 // BackupService 数据库备份恢复服务
@@ -370,17 +373,31 @@ func (s *BackupService) TestS3Connection(ctx context.Context, cfg BackupS3Config
 
 func (s *BackupService) GetSchedule(ctx context.Context) (*BackupScheduleConfig, error) {
 	raw, err := s.settingRepo.GetValue(ctx, settingKeyBackupSchedule)
-	if err != nil || raw == "" {
-		return &BackupScheduleConfig{}, nil
+	if err != nil && !errors.Is(err, ErrSettingNotFound) {
+		return nil, fmt.Errorf("load backup schedule: %w", err)
+	}
+	if raw == "" {
+		return &BackupScheduleConfig{
+			RetainDays:  14,
+			RetainCount: 10,
+			MonthlyArchive: &BackupMonthlyArchiveConfig{
+				Enabled:     false,
+				Days:        []int{1},
+				RetainCount: defaultBackupMonthlyArchiveRetainCount,
+			},
+		}, nil
 	}
 	var cfg BackupScheduleConfig
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
-		return &BackupScheduleConfig{}, nil
+		return nil, infraerrors.InternalServer("BACKUP_SCHEDULE_CORRUPT", "backup schedule data is corrupted")
 	}
 	return &cfg, nil
 }
 
 func (s *BackupService) UpdateSchedule(ctx context.Context, cfg BackupScheduleConfig) (*BackupScheduleConfig, error) {
+	if err := validateBackupRetention(&cfg); err != nil {
+		return nil, err
+	}
 	if cfg.Enabled && cfg.CronExpr == "" {
 		return nil, infraerrors.BadRequest("INVALID_CRON", "cron expression is required when schedule is enabled")
 	}
@@ -465,14 +482,18 @@ func (s *BackupService) runScheduledBackup() {
 	}
 
 	// 读取定时备份配置中的过期天数
-	schedule, _ := s.GetSchedule(ctx)
+	schedule, err := s.GetSchedule(ctx)
+	if err != nil {
+		logger.LegacyPrintf("service.backup", "[Backup] 加载备份配置失败: %v", err)
+		return
+	}
 	expireDays := 14 // 默认14天过期
-	if schedule != nil && schedule.RetainDays > 0 {
+	if schedule != nil {
 		expireDays = schedule.RetainDays
 	}
 
 	logger.LegacyPrintf("service.backup", "[Backup] 开始执行定时备份, 过期天数: %d", expireDays)
-	record, err := s.CreateBackup(ctx, "scheduled", expireDays)
+	record, err := s.createBackup(ctx, "scheduled", expireDays, schedule)
 	if err != nil {
 		if errors.Is(err, ErrBackupInProgress) {
 			logger.LegacyPrintf("service.backup", "[Backup] 定时备份跳过: 已有备份正在进行中")
@@ -624,6 +645,10 @@ func (s *BackupService) acquireBackupExecutionLease(ctx context.Context) (func()
 // CreateBackup 创建全量数据库备份并上传到 S3（流式处理）
 // expireDays: 备份过期天数，0=永不过期，默认14天
 func (s *BackupService) CreateBackup(ctx context.Context, triggeredBy string, expireDays int) (*BackupRecord, error) {
+	return s.createBackup(ctx, triggeredBy, expireDays, nil)
+}
+
+func (s *BackupService) createBackup(ctx context.Context, triggeredBy string, expireDays int, schedule *BackupScheduleConfig) (*BackupRecord, error) {
 	if s.shuttingDown.Load() {
 		return nil, infraerrors.ServiceUnavailable("SERVER_SHUTTING_DOWN", "server is shutting down")
 	}
@@ -664,7 +689,7 @@ func (s *BackupService) CreateBackup(ctx context.Context, triggeredBy string, ex
 
 	now := time.Now()
 	backupID := uuid.New().String()[:8]
-	fileName := fmt.Sprintf("%s_%s.sql.gz", s.dbCfg.DBName, now.Format("20060102_150405"))
+	fileName := fmt.Sprintf("%s_%s_%s.sql.gz", s.dbCfg.DBName, now.Format("20060102_150405"), backupID)
 	s3Key := s.buildS3Key(s3Cfg, fileName)
 
 	var expiresAt string
@@ -741,8 +766,8 @@ func (s *BackupService) CreateBackup(ctx context.Context, triggeredBy string, ex
 	record.SizeBytes = sizeBytes
 	record.Status = "completed"
 	record.FinishedAt = time.Now().Format(time.RFC3339)
-	if err := s.saveRecord(ctx, record); err != nil {
-		logger.LegacyPrintf("service.backup", "[Backup] 保存备份记录失败: %v", err)
+	if err := s.saveRecordWithArchive(ctx, record, schedule); err != nil {
+		return record, fmt.Errorf("save completed backup: %w", err)
 	}
 
 	return record, nil
@@ -796,7 +821,7 @@ func (s *BackupService) StartBackup(ctx context.Context, triggeredBy string, exp
 
 	now := time.Now()
 	backupID := uuid.New().String()[:8]
-	fileName := fmt.Sprintf("%s_%s.sql.gz", s.dbCfg.DBName, now.Format("20060102_150405"))
+	fileName := fmt.Sprintf("%s_%s_%s.sql.gz", s.dbCfg.DBName, now.Format("20060102_150405"), backupID)
 	s3Key := s.buildS3Key(s3Cfg, fileName)
 
 	var expiresAt string
@@ -1109,7 +1134,11 @@ func (s *BackupService) StartRestore(ctx context.Context, backupID string) (*Bac
 	}
 
 	record.RestoreStatus = "running"
-	_ = s.saveRecord(ctx, record)
+	record.RestoreStartedAt = time.Now().Format(time.RFC3339)
+	record.RestoreError = ""
+	if err := s.saveRecord(ctx, record); err != nil {
+		return nil, err
+	}
 
 	launched = true
 	result := *record
@@ -1182,7 +1211,7 @@ func (s *BackupService) ListBackups(ctx context.Context) ([]BackupRecord, error)
 	}
 	// 倒序返回（最新在前）
 	sort.Slice(records, func(i, j int) bool {
-		return records[i].StartedAt > records[j].StartedAt
+		return backupStartedAfter(records[i], records[j])
 	})
 	return records, nil
 }
@@ -1201,6 +1230,15 @@ func (s *BackupService) GetBackupRecord(ctx context.Context, backupID string) (*
 }
 
 func (s *BackupService) DeleteBackup(ctx context.Context, backupID string) error {
+	return s.deleteBackup(ctx, backupID, false)
+}
+
+// DeleteArchivedBackup requires explicit caller confirmation to delete an archived backup.
+func (s *BackupService) DeleteArchivedBackup(ctx context.Context, backupID string) error {
+	return s.deleteBackup(ctx, backupID, true)
+}
+
+func (s *BackupService) deleteBackup(ctx context.Context, backupID string, deleteArchived bool) error {
 	s.recordsMu.Lock()
 	defer s.recordsMu.Unlock()
 
@@ -1221,46 +1259,20 @@ func (s *BackupService) DeleteBackup(ctx context.Context, backupID string) error
 	if found == nil {
 		return ErrBackupNotFound
 	}
+	if found.Status == "running" {
+		return ErrBackupInProgress
+	}
+	if found.MonthlyArchive != nil && !deleteArchived {
+		return ErrBackupArchiveProtected
+	}
+	if found.RestoreStatus == "running" {
+		return ErrRestoreInProgress
+	}
 
-	// 从 S3 删除
+	// 从 S3 删除（包含 manifest 分卷与聚合对象）
 	if found.S3Key != "" && found.Status == "completed" {
-		s3Cfg, err := s.loadS3Config(ctx)
-		if err != nil {
-			return err
-		}
-		if s3Cfg != nil && s3Cfg.IsConfigured() {
-			objectStore, err := s.getOrCreateStore(ctx, s3Cfg)
-			if err != nil {
-				return err
-			}
-			var deleteErr error
-			if s.backupRepo != nil {
-				manifest, manifestErr := s.backupRepo.GetBackupManifest(ctx, found.ID)
-				if manifestErr != nil {
-					return manifestErr
-				}
-				if manifest != nil {
-					parts, partsErr := s.backupRepo.ListBackupManifestParts(ctx, found.ID)
-					if partsErr != nil {
-						return partsErr
-					}
-					for _, part := range parts {
-						partKey := part.ObjectKey
-						if partKey == "" {
-							partKey = fmt.Sprintf("%s.part-%05d", found.S3Key, part.PartNo)
-						}
-						if err := objectStore.Delete(ctx, partKey); err != nil {
-							deleteErr = errors.Join(deleteErr, err)
-						}
-					}
-				}
-			}
-			if err := objectStore.Delete(ctx, found.S3Key); err != nil {
-				deleteErr = errors.Join(deleteErr, err)
-			}
-			if deleteErr != nil {
-				return fmt.Errorf("delete backup objects: %w", deleteErr)
-			}
+		if err := s.deleteS3Object(ctx, found.ID, found.S3Key); err != nil {
+			return fmt.Errorf("delete backup objects: %w", err)
 		}
 	}
 
@@ -1356,7 +1368,10 @@ func (s *BackupService) loadRecords(ctx context.Context) ([]BackupRecord, error)
 // loadRecordsLocked 在已持有 recordsMu 锁的情况下加载记录
 func (s *BackupService) loadRecordsLocked(ctx context.Context) ([]BackupRecord, error) {
 	raw, err := s.settingRepo.GetValue(ctx, settingKeyBackupRecords)
-	if err != nil || raw == "" {
+	if err != nil && !errors.Is(err, ErrSettingNotFound) {
+		return nil, fmt.Errorf("load backup records: %w", err)
+	}
+	if raw == "" {
 		return nil, nil //nolint:nilnil // no records is a valid state
 	}
 	var records []BackupRecord
@@ -1377,37 +1392,10 @@ func (s *BackupService) saveRecordsLocked(ctx context.Context, records []BackupR
 
 // saveRecord 保存单条记录（带互斥锁保护）
 func (s *BackupService) saveRecord(ctx context.Context, record *BackupRecord) error {
-	s.recordsMu.Lock()
-	defer s.recordsMu.Unlock()
-
-	records, _ := s.loadRecordsLocked(ctx)
-
-	// 更新已有记录或追加
-	found := false
-	for i := range records {
-		if records[i].ID == record.ID {
-			records[i] = *record
-			found = true
-			break
-		}
-	}
-	if !found {
-		records = append(records, *record)
-	}
-
-	// 限制记录数量
-	if len(records) > maxBackupRecords {
-		records = records[len(records)-maxBackupRecords:]
-	}
-
-	return s.saveRecordsLocked(ctx, records)
+	return s.saveRecordWithArchive(ctx, record, nil)
 }
 
-func (s *BackupService) cleanupOldBackups(ctx context.Context, schedule *BackupScheduleConfig) error {
-	if schedule == nil {
-		return nil
-	}
-
+func (s *BackupService) saveRecordWithArchive(ctx context.Context, record *BackupRecord, schedule *BackupScheduleConfig) error {
 	s.recordsMu.Lock()
 	defer s.recordsMu.Unlock()
 
@@ -1416,58 +1404,97 @@ func (s *BackupService) cleanupOldBackups(ctx context.Context, schedule *BackupS
 		return err
 	}
 
-	// 按时间倒序
-	sort.Slice(records, func(i, j int) bool {
-		return records[i].StartedAt > records[j].StartedAt
-	})
-
-	var toDelete []BackupRecord
-	var toKeep []BackupRecord
-
-	for i, r := range records {
-		shouldDelete := false
-
-		// 按保留份数清理
-		if schedule.RetainCount > 0 && i >= schedule.RetainCount {
-			shouldDelete = true
-		}
-
-		// 按保留天数清理
-		if schedule.RetainDays > 0 && r.StartedAt != "" {
-			startedAt, err := time.Parse(time.RFC3339, r.StartedAt)
-			if err == nil && time.Since(startedAt) > time.Duration(schedule.RetainDays)*24*time.Hour {
-				shouldDelete = true
-			}
-		}
-
-		if shouldDelete && r.Status == "completed" {
-			toDelete = append(toDelete, r)
-		} else {
-			toKeep = append(toKeep, r)
+	snapshot := *record
+	for _, existing := range records {
+		if existing.ID == record.ID && existing.MonthlyArchive != nil {
+			// Preserve durable archive protection when a progress/restore writer
+			// or retry holds an older record snapshot.
+			snapshot.MonthlyArchive = existing.MonthlyArchive
+			snapshot.ExpiresAt = ""
+			break
 		}
 	}
+	checkpoint, err := s.assignMonthlyArchive(ctx, &snapshot, schedule)
+	if err != nil {
+		return err
+	}
 
-	// 删除 S3 上的文件
+	// 更新已有记录或追加
+	found := false
+	for i := range records {
+		if records[i].ID == record.ID {
+			records[i] = snapshot
+			found = true
+			break
+		}
+	}
+	if !found {
+		records = append(records, snapshot)
+	}
+
+	// Never silently truncate metadata for retained backups/archives.
+	// Commit records and archive checkpoint together so retries cannot consume
+	// a date without an archive or archive the same date repeatedly.
+	if checkpoint != "" {
+		data, err := json.Marshal(records)
+		if err != nil {
+			return err
+		}
+		if err := s.settingRepo.SetMultiple(ctx, map[string]string{
+			settingKeyBackupRecords:           string(data),
+			settingKeyBackupArchiveCheckpoint: checkpoint,
+		}); err != nil {
+			return err
+		}
+		*record = snapshot
+		return nil
+	}
+
+	if err := s.saveRecordsLocked(ctx, records); err != nil {
+		return err
+	}
+	*record = snapshot
+	return nil
+}
+
+func (s *BackupService) cleanupOldBackups(ctx context.Context, schedule *BackupScheduleConfig) error {
+	if schedule == nil {
+		return nil
+	}
+
+	s.recordsMu.Lock()
+	records, err := s.loadRecordsLocked(ctx)
+	if err != nil {
+		s.recordsMu.Unlock()
+		return err
+	}
+
+	deleteIDs, updated, metadataChanged := planBackupRetentionCleanup(records, schedule, time.Now())
+	if metadataChanged {
+		if err := s.saveRecordsLocked(ctx, updated); err != nil {
+			s.recordsMu.Unlock()
+			return fmt.Errorf("save backup records metadata: %w", err)
+		}
+	}
+	s.recordsMu.Unlock()
+
 	var cleanupErr error
 	deletedCount := 0
-	for _, r := range toDelete {
-		if r.S3Key != "" {
-			if err := s.deleteS3Object(ctx, r.ID, r.S3Key); err != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("backup %s: %w", r.ID, err))
-				toKeep = append(toKeep, r)
+	for _, id := range deleteIDs {
+		if err := s.deleteBackup(ctx, id, true); err != nil {
+			if errors.Is(err, ErrBackupNotFound) || errors.Is(err, ErrRestoreInProgress) {
 				continue
 			}
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("backup %s: %w", id, err))
+			continue
 		}
 		deletedCount++
 	}
 
-	if len(toDelete) > 0 {
-		if err := s.saveRecordsLocked(ctx, toKeep); err != nil {
-			return err
-		}
-		if cleanupErr != nil {
-			return fmt.Errorf("cleanup backup objects: %w", cleanupErr)
-		}
+	if cleanupErr != nil {
+		return fmt.Errorf("cleanup backup objects: %w", cleanupErr)
+	}
+	if deletedCount > 0 {
 		logger.LegacyPrintf("service.backup", "[Backup] 自动清理了 %d 个过期备份", deletedCount)
 	}
 	return nil
@@ -1478,13 +1505,14 @@ func (s *BackupService) deleteS3Object(ctx context.Context, backupID, key string
 	if err != nil {
 		return err
 	}
-	if s3Cfg == nil {
+	if s3Cfg == nil || !s3Cfg.IsConfigured() {
 		return nil
 	}
 	objectStore, err := s.getOrCreateStore(ctx, s3Cfg)
 	if err != nil {
 		return err
 	}
+	var deleteErr error
 	if s.backupRepo != nil {
 		manifest, manifestErr := s.backupRepo.GetBackupManifest(ctx, backupID)
 		if manifestErr != nil {
@@ -1501,10 +1529,13 @@ func (s *BackupService) deleteS3Object(ctx context.Context, backupID, key string
 					partKey = fmt.Sprintf("%s.part-%05d", key, part.PartNo)
 				}
 				if err := objectStore.Delete(ctx, partKey); err != nil {
-					return err
+					deleteErr = errors.Join(deleteErr, err)
 				}
 			}
 		}
 	}
-	return objectStore.Delete(ctx, key)
+	if err := objectStore.Delete(ctx, key); err != nil {
+		deleteErr = errors.Join(deleteErr, err)
+	}
+	return deleteErr
 }

@@ -227,3 +227,50 @@ func TestGetUserBreakdown_NoFilters(t *testing.T) {
 	require.Empty(t, repo.capturedDim.Model)
 	require.Empty(t, repo.capturedDim.Endpoint)
 }
+
+func TestGetUserBreakdown_RequestTypeValidationAndSortBy(t *testing.T) {
+	repo := &userBreakdownRepoCapture{
+		result: []usagestats.UserBreakdownItem{
+			{
+				UserID:       1,
+				Email:        "alice@test.com",
+				Requests:     10,
+				InputTokens:  1000,
+				OutputTokens: 500,
+				CacheTokens:  250,
+				TotalTokens:  1750,
+				Cost:         1.5,
+				ActualCost:   1.2,
+			},
+		},
+	}
+	router := newUserBreakdownRouter(repo)
+
+	// Invalid request_type returns 400.
+	badReq := httptest.NewRequest(http.MethodGet,
+		"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type=bogus", nil)
+	badRec := httptest.NewRecorder()
+	router.ServeHTTP(badRec, badReq)
+	require.Equal(t, http.StatusBadRequest, badRec.Code)
+
+	// Valid request_type + sort_by forwarded and token breakdown serialized.
+	okReq := httptest.NewRequest(http.MethodGet,
+		"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type=ws_v2&sort_by=cache_tokens", nil)
+	okRec := httptest.NewRecorder()
+	router.ServeHTTP(okRec, okReq)
+	require.Equal(t, http.StatusOK, okRec.Code)
+	require.NotNil(t, repo.capturedDim.RequestType)
+	require.Equal(t, int16(service.RequestTypeWSV2), *repo.capturedDim.RequestType)
+	require.Equal(t, "cache_tokens", repo.capturedDim.SortBy)
+
+	var resp struct {
+		Data struct {
+			Users []usagestats.UserBreakdownItem `json:"users"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(okRec.Body.Bytes(), &resp))
+	require.Len(t, resp.Data.Users, 1)
+	require.Equal(t, int64(1000), resp.Data.Users[0].InputTokens)
+	require.Equal(t, int64(500), resp.Data.Users[0].OutputTokens)
+	require.Equal(t, int64(250), resp.Data.Users[0].CacheTokens)
+}

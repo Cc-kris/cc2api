@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -507,11 +508,13 @@ func TestUsageLogRepositoryGetStatsWithFiltersRequestTypePriority(t *testing.T) 
 			"total_input_tokens",
 			"total_output_tokens",
 			"total_cache_tokens",
+			"total_cache_creation_tokens",
+			"total_cache_read_tokens",
 			"total_cost",
 			"total_actual_cost",
 			"total_account_cost",
 			"avg_duration_ms",
-		}).AddRow(int64(1), int64(2), int64(3), int64(4), 1.2, 1.0, 1.2, 20.0))
+		}).AddRow(int64(1), int64(2), int64(3), int64(4), int64(1), int64(3), 1.2, 1.0, 1.2, 20.0))
 	mock.ExpectQuery("SELECT COALESCE\\(NULLIF\\(TRIM\\(inbound_endpoint\\), ''\\), 'unknown'\\) AS endpoint").
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), requestType).
 		WillReturnRows(sqlmock.NewRows([]string{"endpoint", "requests", "total_tokens", "cost", "actual_cost"}))
@@ -549,8 +552,9 @@ func TestUsageLogRepositoryVideoFilterUsesExactBillingMode(t *testing.T) {
 	mock.ExpectQuery(`FROM usage_logs\s+WHERE billing_mode = \$1$`).WithArgs(mode).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"total_requests", "total_input_tokens", "total_output_tokens", "total_cache_tokens",
+			"total_cache_creation_tokens", "total_cache_read_tokens",
 			"total_cost", "total_actual_cost", "total_account_cost", "avg_duration_ms",
-		}).AddRow(int64(1), int64(0), int64(0), int64(0), 0.12, 0.12, 0.12, 20.0))
+		}).AddRow(int64(1), int64(0), int64(0), int64(0), int64(0), int64(0), 0.12, 0.12, 0.12, 20.0))
 	for _, tc := range []struct{ selectExpr, endpoint string }{
 		{`COALESCE\(NULLIF\(TRIM\(inbound_endpoint\)`, "/v1/videos/generations"},
 		{`COALESCE\(NULLIF\(TRIM\(upstream_endpoint\)`, "/v1/videos"},
@@ -638,9 +642,10 @@ func TestUsageLogRepositoryGetStatsWithFiltersAlwaysReturnsAccountCost(t *testin
 	mock.ExpectQuery("FROM usage_logs").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"total_requests", "total_input_tokens", "total_output_tokens",
-			"total_cache_tokens", "total_cost", "total_actual_cost",
+			"total_cache_tokens", "total_cache_creation_tokens", "total_cache_read_tokens",
+			"total_cost", "total_actual_cost",
 			"total_account_cost", "avg_duration_ms",
-		}).AddRow(int64(50), int64(1000), int64(2000), int64(100), 15.0, 12.5, 11.0, 100.0))
+		}).AddRow(int64(50), int64(1000), int64(2000), int64(100), int64(40), int64(60), 15.0, 12.5, 11.0, 100.0))
 	mock.ExpectQuery("SELECT COALESCE\\(NULLIF\\(TRIM\\(inbound_endpoint\\)").
 		WillReturnRows(sqlmock.NewRows([]string{"endpoint", "requests", "total_tokens", "cost", "actual_cost"}))
 	mock.ExpectQuery("SELECT COALESCE\\(NULLIF\\(TRIM\\(upstream_endpoint\\)").
@@ -1042,4 +1047,92 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 		require.Equal(t, "priority", *log.ServiceTier)
 	})
 
+}
+
+func TestUsageLogRepositoryGetUserBreakdownStats_SortByAllowlistAndTokenFields(t *testing.T) {
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+
+	cases := []struct {
+		name        string
+		sortBy      string
+		wantOrderBy string
+	}{
+		{name: "default empty falls back to actual_cost", sortBy: "", wantOrderBy: "ORDER BY actual_cost DESC"},
+		{name: "allowlisted cache_tokens", sortBy: "cache_tokens", wantOrderBy: "ORDER BY cache_tokens DESC"},
+		{name: "allowlisted input_tokens", sortBy: "input_tokens", wantOrderBy: "ORDER BY input_tokens DESC"},
+		{name: "allowlisted output_tokens", sortBy: "output_tokens", wantOrderBy: "ORDER BY output_tokens DESC"},
+		{name: "allowlisted total_tokens", sortBy: "total_tokens", wantOrderBy: "ORDER BY total_tokens DESC"},
+		{name: "allowlisted requests", sortBy: "requests", wantOrderBy: "ORDER BY requests DESC"},
+		{name: "allowlisted cost", sortBy: "cost", wantOrderBy: "ORDER BY cost DESC"},
+		{name: "untrusted SQL injection falls back to actual_cost", sortBy: "actual_cost; DROP TABLE users;--", wantOrderBy: "ORDER BY actual_cost DESC"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newSQLMock(t)
+			repo := &usageLogRepository{sql: db}
+
+			rows := sqlmock.NewRows([]string{
+				"user_id", "email", "requests", "input_tokens", "output_tokens", "cache_tokens",
+				"total_tokens", "cost", "actual_cost", "account_cost",
+			}).AddRow(int64(7), "alice@example.com", int64(12), int64(100), int64(200), int64(50), int64(350), 2.5, 2.0, 1.8)
+
+			mock.ExpectQuery("(?s)COALESCE\\(SUM\\(ul\\.cache_creation_tokens \\+ ul\\.cache_read_tokens\\), 0\\) as cache_tokens.*" + tc.wantOrderBy + " LIMIT 25").
+				WithArgs(start, end).
+				WillReturnRows(rows)
+
+			got, err := repo.GetUserBreakdownStats(context.Background(), start, end, usagestats.UserBreakdownDimension{
+				SortBy: tc.sortBy,
+			}, 25)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, int64(7), got[0].UserID)
+			require.Equal(t, int64(100), got[0].InputTokens)
+			require.Equal(t, int64(200), got[0].OutputTokens)
+			require.Equal(t, int64(50), got[0].CacheTokens)
+			require.Equal(t, int64(350), got[0].TotalTokens)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestUsageLogRepository_RowsCloseErrorPropagation(t *testing.T) {
+	t.Run("GetUserBreakdownStats propagates rows.Close error", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+		start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+		end := start.Add(24 * time.Hour)
+
+		rows := sqlmock.NewRows([]string{
+			"user_id", "email", "requests", "input_tokens", "output_tokens", "cache_tokens",
+			"total_tokens", "cost", "actual_cost", "account_cost",
+		}).CloseError(errors.New("rows close failed"))
+
+		mock.ExpectQuery("(?s)FROM usage_logs ul").
+			WithArgs(start, end).
+			WillReturnRows(rows)
+
+		got, err := repo.GetUserBreakdownStats(context.Background(), start, end, usagestats.UserBreakdownDimension{}, 10)
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "rows close failed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("GetBatchUserUsageStats propagates rows.Close error", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+
+		rows := sqlmock.NewRows([]string{"user_id", "today_actual_cost", "total_actual_cost"}).
+			CloseError(errors.New("batch close failed"))
+
+		mock.ExpectQuery("(?s)FROM usage_logs").
+			WillReturnRows(rows)
+
+		now := time.Now().UTC()
+		got, err := repo.GetBatchUserUsageStats(context.Background(), []int64{1, 2}, now.Add(-24*time.Hour), now)
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "batch close failed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

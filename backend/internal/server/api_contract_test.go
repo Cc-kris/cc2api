@@ -522,6 +522,8 @@ func TestAPIContracts(t *testing.T) {
 					"total_input_tokens": 15,
 					"total_output_tokens": 35,
 					"total_cache_tokens": 3,
+					"total_cache_creation_tokens": 1,
+					"total_cache_read_tokens": 2,
 					"total_tokens": 53,
 					"total_cost": 0.75,
 					"total_actual_cost": 0.75,
@@ -608,6 +610,7 @@ func TestAPIContracts(t *testing.T) {
 							"video_resolution": null,
 							"media_type": null,
 							"cache_ttl_overridden": false,
+							"long_context_billing_applied": false,
 							"created_at": "2025-01-02T03:04:05Z",
 							"user_agent": null
 						}
@@ -996,7 +999,10 @@ func TestAPIContracts(t *testing.T) {
 					"wechat_connect_mobile_app_secret_configured": false,
 					"wechat_connect_redirect_url": "",
 					"wechat_connect_frontend_redirect_url": "/auth/wechat/callback",
-					"wechat_connect_scopes": "snsapi_login"
+					"wechat_connect_scopes": "snsapi_login",
+					"compact_home_enabled": false,
+					"allow_user_view_error_requests": false,
+					"usage_ip_geo_enabled": false
 				}
 			}`,
 		},
@@ -1309,6 +1315,9 @@ func TestAPIContracts(t *testing.T) {
 					"wechat_connect_redirect_url": "",
 					"wechat_connect_frontend_redirect_url": "/auth/wechat/callback",
 					"wechat_connect_scopes": "snsapi_login",
+					"compact_home_enabled": false,
+					"allow_user_view_error_requests": false,
+					"usage_ip_geo_enabled": false,
 					"auth_source_default_email_balance": 0,
 					"auth_source_default_email_concurrency": 5,
 					"auth_source_default_email_subscriptions": [],
@@ -1457,7 +1466,7 @@ func newContractDeps(t *testing.T) *contractDeps {
 	adminService := service.NewAdminService(userRepo, groupRepo, &accountRepo, proxyRepo, apiKeyRepo, redeemRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	authHandler := handler.NewAuthHandler(cfg, nil, userService, settingService, nil, redeemService, nil, nil)
 	apiKeyHandler := handler.NewAPIKeyHandler(apiKeyService)
-	usageHandler := handler.NewUsageHandler(usageService, apiKeyService)
+	usageHandler := handler.NewUsageHandler(usageService, apiKeyService, nil, settingService)
 	adminSettingHandler := adminhandler.NewSettingHandler(settingService, nil, nil, nil, nil, nil, nil)
 	adminAccountHandler := adminhandler.NewAccountHandler(adminService, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
@@ -1686,6 +1695,10 @@ func (r *stubUserRepo) EnableTotp(ctx context.Context, userID int64) error {
 
 func (r *stubUserRepo) DisableTotp(ctx context.Context, userID int64) error {
 	return errors.New("not implemented")
+}
+
+func (r *stubUserRepo) GetByIDIncludeDeleted(ctx context.Context, id int64) (*service.User, error) {
+	return r.GetByID(ctx, id)
 }
 
 type stubApiKeyCache struct{}
@@ -2714,7 +2727,56 @@ func (r *stubUsageLogRepo) GetAccountUsageStats(ctx context.Context, accountID i
 }
 
 func (r *stubUsageLogRepo) GetStatsWithFilters(ctx context.Context, filters usagestats.UsageLogFilters) (*usagestats.UsageStats, error) {
-	return nil, errors.New("not implemented")
+	logs := r.userLogs[filters.UserID]
+	stats := &usagestats.UsageStats{}
+	var durationSum int64
+	var durationCount int64
+	for _, log := range logs {
+		if filters.APIKeyID > 0 && log.APIKeyID != filters.APIKeyID {
+			continue
+		}
+		if filters.GroupID > 0 && (log.GroupID == nil || *log.GroupID != filters.GroupID) {
+			continue
+		}
+		if filters.Model != "" {
+			modelVal := log.Model
+			if filters.ModelFilterSource == usagestats.ModelSourceRequested && log.RequestedModel != "" {
+				modelVal = log.RequestedModel
+			}
+			if modelVal != filters.Model {
+				continue
+			}
+		}
+		if filters.Stream != nil && log.Stream != *filters.Stream {
+			continue
+		}
+		if filters.BillingType != nil && log.BillingType != *filters.BillingType {
+			continue
+		}
+		if filters.StartTime != nil && log.CreatedAt.Before(*filters.StartTime) {
+			continue
+		}
+		if filters.EndTime != nil && !log.CreatedAt.Before(*filters.EndTime) {
+			continue
+		}
+		stats.TotalRequests++
+		stats.TotalInputTokens += int64(log.InputTokens)
+		stats.TotalOutputTokens += int64(log.OutputTokens)
+		stats.TotalCacheCreationTokens += int64(log.CacheCreationTokens)
+		stats.TotalCacheReadTokens += int64(log.CacheReadTokens)
+		stats.TotalCacheTokens += int64(log.CacheCreationTokens + log.CacheReadTokens)
+		stats.TotalCost += log.TotalCost
+		stats.TotalActualCost += log.ActualCost
+		if log.DurationMs != nil {
+			durationSum += int64(*log.DurationMs)
+			durationCount++
+		}
+	}
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+	if durationCount > 0 {
+		stats.AverageDurationMs = float64(durationSum) / float64(durationCount)
+	}
+	return stats, nil
 }
 func (r *stubUsageLogRepo) GetAllGroupUsageSummary(ctx context.Context, window usagestats.GroupUsageSummaryWindow) ([]usagestats.GroupUsageSummary, error) {
 	return nil, errors.New("not implemented")
