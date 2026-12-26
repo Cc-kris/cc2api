@@ -131,6 +131,9 @@ func TestBillingCache_SubscriptionEpochFencesStaleWrite(t *testing.T) {
 	// Invalidate deletes cached hash and increments the Redis epoch.
 	require.NoError(t, cache.InvalidateSubscriptionCache(ctx, userID, groupID))
 
+	epochTTL := mr.TTL(billingSubEpochKey(userID, groupID))
+	require.GreaterOrEqual(t, epochTTL, 24*time.Hour, "epoch key TTL must be >= 24h to outlive any queued write")
+
 	epochAfter, err := cache.GetSubscriptionCacheEpoch(ctx, userID, groupID)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), epochAfter)

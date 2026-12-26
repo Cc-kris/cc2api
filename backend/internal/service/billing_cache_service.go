@@ -92,11 +92,16 @@ type cacheWriteTask struct {
 	subCacheGen      uint64
 	redisEpoch       int64
 	hasRedisEpoch    bool
+	capturedAt       time.Time
 }
 
 const (
 	maxBillingSubCacheGenEntries = 65536
 	billingSubStripeCount        = 64
+	// Maximum allowed age of a queued subscription cache write task from pre-load capture time.
+	// Strictly orders of magnitude shorter than the 24h Redis epoch key TTL so delayed writes
+	// can never outlive the epoch key and accidentally match an expired/missing epoch (0).
+	maxSubscriptionCacheWriteAge = 30 * time.Second
 )
 
 // apiKeyRateLimitLoader defines the interface for loading rate limit data from DB.
@@ -239,9 +244,9 @@ func (s *BillingCacheService) cacheWriteWorker(ch <-chan cacheWriteTask) {
 		case cacheWriteSetBalance:
 			s.setBalanceCache(ctx, task.userID, task.balance)
 		case cacheWriteSetSubscription:
-			s.setSubscriptionCacheIfCurrent(ctx, task.userID, task.groupID, task.subscriptionData, task.subCacheGen, task.redisEpoch, task.hasRedisEpoch)
+			s.setSubscriptionCacheIfCurrent(ctx, task.userID, task.groupID, task.subscriptionData, task.subCacheGen, task.redisEpoch, task.hasRedisEpoch, task.capturedAt)
 		case cacheWriteUpdateSubscriptionUsage:
-			s.updateSubscriptionUsageIfCurrent(ctx, task.userID, task.groupID, task.amount, task.subCacheGen)
+			s.updateSubscriptionUsageIfCurrent(ctx, task.userID, task.groupID, task.amount, task.subCacheGen, task.capturedAt)
 		case cacheWriteDeductBalance:
 			if s.cache != nil {
 				if err := s.cache.DeductUserBalance(ctx, task.userID, task.amount); err != nil {
@@ -480,16 +485,22 @@ func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID,
 	}
 
 	key := subCacheKey(userID, groupID)
+	capturedAt := time.Now()
 	localGen := s.subCacheGeneration(key)
 	var (
 		redisEpoch    int64
 		hasRedisEpoch bool
 	)
 	if epochStore, ok := s.cache.(subscriptionCacheEpochStore); ok {
-		if epoch, epochErr := epochStore.GetSubscriptionCacheEpoch(ctx, userID, groupID); epochErr == nil {
-			redisEpoch = epoch
-			hasRedisEpoch = true
+		epoch, epochErr := epochStore.GetSubscriptionCacheEpoch(ctx, userID, groupID)
+		if epochErr != nil {
+			// Fail closed: skip cache write when epoch fence cannot be read so a stale
+			// pre-revoke snapshot can never be written back un-fenced.
+			logger.LegacyPrintf("service.billing_cache", "Warning: get subscription cache epoch failed for user %d group %d: %v (skipping cache write)", userID, groupID, epochErr)
+			return s.getSubscriptionFromDB(ctx, userID, groupID)
 		}
+		redisEpoch = epoch
+		hasRedisEpoch = true
 	}
 
 	// 缓存未命中，从数据库读取
@@ -498,8 +509,8 @@ func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID,
 		return nil, err
 	}
 
-	// 若 DB 回源期间发生了失效，跳过异步写回以防旧快照污染缓存
-	if !s.isSubCacheGenerationCurrent(key, localGen) {
+	// 若 DB 回源期间发生了失效或耗时超过允许窗口，跳过异步写回以防旧快照污染缓存
+	if !s.isSubCacheGenerationCurrent(key, localGen) || time.Since(capturedAt) > maxSubscriptionCacheWriteAge {
 		return data, nil
 	}
 
@@ -512,6 +523,7 @@ func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID,
 		subCacheGen:      localGen,
 		redisEpoch:       redisEpoch,
 		hasRedisEpoch:    hasRedisEpoch,
+		capturedAt:       capturedAt,
 	})
 
 	return data, nil
@@ -573,8 +585,12 @@ func (s *BillingCacheService) setSubscriptionCacheIfCurrent(
 	expectedGen uint64,
 	expectedRedisEpoch int64,
 	hasRedisEpoch bool,
+	capturedAt time.Time,
 ) {
 	if s.cache == nil || data == nil {
+		return
+	}
+	if capturedAt.IsZero() || time.Since(capturedAt) > maxSubscriptionCacheWriteAge {
 		return
 	}
 	key := subCacheKey(userID, groupID)
@@ -582,16 +598,18 @@ func (s *BillingCacheService) setSubscriptionCacheIfCurrent(
 	stripe.Lock()
 	defer stripe.Unlock()
 
-	if !s.isSubCacheGenerationCurrent(key, expectedGen) {
+	if time.Since(capturedAt) > maxSubscriptionCacheWriteAge || !s.isSubCacheGenerationCurrent(key, expectedGen) {
 		return
 	}
-	if hasRedisEpoch {
-		if epochStore, ok := s.cache.(subscriptionCacheEpochStore); ok {
-			if err := epochStore.SetSubscriptionCacheIfEpoch(ctx, userID, groupID, s.convertToPortsData(data), expectedRedisEpoch); err != nil {
-				logger.LegacyPrintf("service.billing_cache", "Warning: set subscription cache failed for user %d group %d: %v", userID, groupID, err)
-			}
+	if epochStore, ok := s.cache.(subscriptionCacheEpochStore); ok {
+		// Fail closed: never fall back to an un-fenced write when epoch fencing is supported.
+		if !hasRedisEpoch {
 			return
 		}
+		if err := epochStore.SetSubscriptionCacheIfEpoch(ctx, userID, groupID, s.convertToPortsData(data), expectedRedisEpoch); err != nil {
+			logger.LegacyPrintf("service.billing_cache", "Warning: set subscription cache failed for user %d group %d: %v", userID, groupID, err)
+		}
+		return
 	}
 	s.setSubscriptionCache(ctx, userID, groupID, data)
 }
@@ -601,8 +619,12 @@ func (s *BillingCacheService) updateSubscriptionUsageIfCurrent(
 	userID, groupID int64,
 	costUSD float64,
 	expectedGen uint64,
+	capturedAt time.Time,
 ) {
 	if s.cache == nil {
+		return
+	}
+	if capturedAt.IsZero() || time.Since(capturedAt) > maxSubscriptionCacheWriteAge {
 		return
 	}
 	key := subCacheKey(userID, groupID)
@@ -610,7 +632,7 @@ func (s *BillingCacheService) updateSubscriptionUsageIfCurrent(
 	stripe.Lock()
 	defer stripe.Unlock()
 
-	if !s.isSubCacheGenerationCurrent(key, expectedGen) {
+	if time.Since(capturedAt) > maxSubscriptionCacheWriteAge || !s.isSubCacheGenerationCurrent(key, expectedGen) {
 		return
 	}
 	if err := s.cache.UpdateSubscriptionUsage(ctx, userID, groupID, costUSD); err != nil {
@@ -632,6 +654,7 @@ func (s *BillingCacheService) QueueUpdateSubscriptionUsage(userID, groupID int64
 		return
 	}
 	key := subCacheKey(userID, groupID)
+	capturedAt := time.Now()
 	localGen := s.subCacheGeneration(key)
 	// 队列满时同步回退，确保订阅用量及时更新。
 	if s.enqueueCacheWrite(cacheWriteTask{
@@ -640,12 +663,13 @@ func (s *BillingCacheService) QueueUpdateSubscriptionUsage(userID, groupID int64
 		groupID:     groupID,
 		amount:      costUSD,
 		subCacheGen: localGen,
+		capturedAt:  capturedAt,
 	}) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cacheWriteTimeout)
 	defer cancel()
-	s.updateSubscriptionUsageIfCurrent(ctx, userID, groupID, costUSD, localGen)
+	s.updateSubscriptionUsageIfCurrent(ctx, userID, groupID, costUSD, localGen, capturedAt)
 }
 
 // InvalidateSubscription 失效指定订阅缓存

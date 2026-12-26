@@ -20,9 +20,11 @@ const (
 	billingRateLimitKeyPrefix = "apikey:rate:"
 	subCacheInvalidateChannel = "subscription:cache:invalidate"
 	billingCacheTTL           = 5 * time.Minute
-	billingSubEpochTTL        = 2 * billingCacheTTL
-	billingCacheJitter        = 30 * time.Second
-	rateLimitCacheTTL         = 7 * 24 * time.Hour // 7 days matches the longest window
+	// Epoch keys must outlive any in-flight DB load or queued async write by orders of magnitude
+	// (>= max(24h, 2*billingCacheTTL)) so a delayed write can never match a missing/expired epoch (0).
+	billingSubEpochTTL = 24 * time.Hour
+	billingCacheJitter = 30 * time.Second
+	rateLimitCacheTTL  = 7 * 24 * time.Hour // 7 days matches the longest window
 
 	// Rate limit window durations — must match service.RateLimitWindow* constants.
 	rateLimitWindow5h = 5 * time.Hour

@@ -401,6 +401,7 @@ func TestBillingCacheService_DropsQueuedSubscriptionWriteAfterInvalidation(t *te
 			ExpiresAt: time.Now().Add(time.Hour),
 		},
 		subCacheGen: capturedGen,
+		capturedAt:  time.Now(),
 	}))
 
 	// Invalidate BEFORE worker drains the queued task.
@@ -456,6 +457,7 @@ func TestRevokeSubscription_TwoInstancePubSubBlocksPeerDelayedWriteBack(t *testi
 			ExpiresAt: time.Now().Add(time.Hour),
 		},
 		subCacheGen: preRevokeBillingGen,
+		capturedAt:  time.Now(),
 	}))
 
 	// Instance B starts an in-flight L1 load before instance A revokes.
@@ -570,4 +572,144 @@ func TestRestoreSubscription_ConcurrentRestoresAllowOnlyOneSuccess(t *testing.T)
 	require.Equal(t, 1, okCount, "exactly one concurrent restore must succeed")
 	require.Equal(t, 1, notRevokedCount, "losing concurrent restore must fail with ErrSubscriptionNotRevoked")
 	require.Equal(t, int32(1), repo.restoreSuccess.Load())
+}
+
+type epochFencingBillingCacheStub struct {
+	fakeSubInvalidationBillingCache
+
+	epochErr            error
+	epochVal            int64
+	setSubIfEpochCalls  atomic.Int64
+	updateSubUsageCalls atomic.Int64
+}
+
+func (f *epochFencingBillingCacheStub) GetSubscriptionCacheEpoch(context.Context, int64, int64) (int64, error) {
+	if f.epochErr != nil {
+		return 0, f.epochErr
+	}
+	return f.epochVal, nil
+}
+
+func (f *epochFencingBillingCacheStub) SetSubscriptionCacheIfEpoch(context.Context, int64, int64, *SubscriptionCacheData, int64) error {
+	f.setSubIfEpochCalls.Add(1)
+	return nil
+}
+
+func (f *epochFencingBillingCacheStub) UpdateSubscriptionUsage(context.Context, int64, int64, float64) error {
+	f.updateSubUsageCalls.Add(1)
+	return nil
+}
+
+func TestBillingCacheService_EpochLookupErrorFailsClosedSkipsCacheWrite(t *testing.T) {
+	cacheStub := &epochFencingBillingCacheStub{
+		epochErr: errors.New("redis epoch read timeout"),
+	}
+	repo := &revokeCacheUserSubRepoStub{
+		sub: &UserSubscription{
+			ID:        1,
+			UserID:    10,
+			GroupID:   20,
+			Status:    SubscriptionStatusActive,
+			ExpiresAt: time.Now().Add(time.Hour),
+		},
+	}
+	svc := &BillingCacheService{
+		cache:          cacheStub,
+		subRepo:        repo,
+		cacheWriteChan: make(chan cacheWriteTask, 8),
+	}
+
+	got, err := svc.GetSubscriptionStatus(context.Background(), 10, 20)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, SubscriptionStatusActive, got.Status)
+
+	// Also verify worker fail-closed guard if an un-fenced task reaches an epoch-capable cache.
+	require.True(t, svc.enqueueCacheWrite(cacheWriteTask{
+		kind:    cacheWriteSetSubscription,
+		userID:  10,
+		groupID: 20,
+		subscriptionData: &subscriptionCacheData{
+			Status:    SubscriptionStatusActive,
+			ExpiresAt: time.Now().Add(time.Hour),
+		},
+		subCacheGen:   svc.subCacheGeneration(subCacheKey(10, 20)),
+		hasRedisEpoch: false,
+		capturedAt:    time.Now(),
+	}))
+
+	svc.cacheWriteWg.Add(1)
+	go svc.cacheWriteWorker(svc.cacheWriteChan)
+	svc.Stop()
+
+	require.Equal(t, int64(0), cacheStub.setSubCalls.Load(), "must never fall back to un-fenced SetSubscriptionCache on epoch error")
+	require.Equal(t, int64(0), cacheStub.setSubIfEpochCalls.Load(), "must skip cache write when epoch lookup failed")
+}
+
+func TestBillingCacheService_DropsStaleAgedSubscriptionWriteTask(t *testing.T) {
+	cacheStub := &epochFencingBillingCacheStub{epochVal: 0}
+	svc := &BillingCacheService{
+		cache:          cacheStub,
+		cacheWriteChan: make(chan cacheWriteTask, 8),
+	}
+
+	key := subCacheKey(10, 20)
+	gen := svc.subCacheGeneration(key)
+	expiredCapture := time.Now().Add(-maxSubscriptionCacheWriteAge - time.Second)
+
+	// Stale-aged set and usage update tasks must be dropped even without invalidation.
+	require.True(t, svc.enqueueCacheWrite(cacheWriteTask{
+		kind:    cacheWriteSetSubscription,
+		userID:  10,
+		groupID: 20,
+		subscriptionData: &subscriptionCacheData{
+			Status:    SubscriptionStatusActive,
+			ExpiresAt: time.Now().Add(time.Hour),
+		},
+		subCacheGen:   gen,
+		redisEpoch:    0,
+		hasRedisEpoch: true,
+		capturedAt:    expiredCapture,
+	}))
+	require.True(t, svc.enqueueCacheWrite(cacheWriteTask{
+		kind:        cacheWriteUpdateSubscriptionUsage,
+		userID:      10,
+		groupID:     20,
+		amount:      1.25,
+		subCacheGen: gen,
+		capturedAt:  expiredCapture,
+	}))
+
+	svc.cacheWriteWg.Add(1)
+	go svc.cacheWriteWorker(svc.cacheWriteChan)
+	svc.Stop()
+
+	require.Equal(t, int64(0), cacheStub.setSubCalls.Load())
+	require.Equal(t, int64(0), cacheStub.setSubIfEpochCalls.Load(), "delayed subscription write older than maxSubscriptionCacheWriteAge must be dropped")
+	require.Equal(t, int64(0), cacheStub.updateSubUsageCalls.Load(), "delayed subscription usage update older than maxSubscriptionCacheWriteAge must be dropped")
+
+	// Control check: fresh task with matching epoch succeeds.
+	svc2 := &BillingCacheService{
+		cache:          cacheStub,
+		cacheWriteChan: make(chan cacheWriteTask, 8),
+	}
+	require.True(t, svc2.enqueueCacheWrite(cacheWriteTask{
+		kind:    cacheWriteSetSubscription,
+		userID:  10,
+		groupID: 20,
+		subscriptionData: &subscriptionCacheData{
+			Status:    SubscriptionStatusActive,
+			ExpiresAt: time.Now().Add(time.Hour),
+		},
+		subCacheGen:   svc2.subCacheGeneration(key),
+		redisEpoch:    0,
+		hasRedisEpoch: true,
+		capturedAt:    time.Now(),
+	}))
+	svc2.cacheWriteWg.Add(1)
+	go svc2.cacheWriteWorker(svc2.cacheWriteChan)
+	svc2.Stop()
+
+	require.Equal(t, int64(1), cacheStub.setSubIfEpochCalls.Load(), "fresh task within maxSubscriptionCacheWriteAge must succeed")
+	require.Equal(t, int64(0), cacheStub.setSubCalls.Load())
 }
