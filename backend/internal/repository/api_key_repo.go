@@ -248,7 +248,7 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 	}
 
 	needsGroupCheck := fields.GroupID && key.GroupID != nil
-	needsAtomicReactivate := fields.AutoReactivateOnQuota && !fields.Status
+	needsAtomicReactivate := !fields.Status && (fields.AutoReactivateOnQuota || fields.AutoReactivateOnExpiry)
 	if !needsGroupCheck && !needsAtomicReactivate {
 		return updateBoundAPIKey(ctx, clientFromContext(ctx, r.client), key, fields, false)
 	}
@@ -403,32 +403,11 @@ func updateBoundAPIKey(ctx context.Context, client *dbent.Client, key *service.A
 		return service.ErrAPIKeyNotFound
 	}
 
-	// 在同一事务的行锁下基于最新 quota / quota_used / status 原子判定自动恢复，
-	// 防止并发计费把 quota_used 推高后被旧快照误恢复为 active。
-	if fields.AutoReactivateOnQuota && !fields.Status {
-		reactivateSQL := `
-			UPDATE api_keys
-			SET status = CASE
-				WHEN status = ? AND (quota <= 0 OR quota > quota_used) THEN ?
-				ELSE status
-			END
-			WHERE id = ? AND deleted_at IS NULL
-			RETURNING status`
-		if client.Driver().Dialect() == dialect.Postgres {
-			reactivateSQL = `
-			UPDATE api_keys
-			SET status = CASE
-				WHEN status = $1 AND (quota <= 0 OR quota > quota_used) THEN $2
-				ELSE status
-			END
-			WHERE id = $3 AND deleted_at IS NULL
-			RETURNING status`
-		}
-		var liveStatus string
-		if err := scanSingleRow(ctx, client, reactivateSQL, []any{service.StatusAPIKeyQuotaExhausted, service.StatusActive, key.ID}, &liveStatus); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return service.ErrAPIKeyNotFound
-			}
+	// 在同一事务的行锁下基于最新 quota / quota_used / expires_at / status 原子判定自动恢复，
+	// 防止并发计费把 quota_used 推高、并发禁用、或仍处于过期/配额耗尽状态时被旧快照误恢复为 active。
+	if !fields.Status && (fields.AutoReactivateOnQuota || fields.AutoReactivateOnExpiry) {
+		liveStatus, err := atomicAutoReactivateAPIKeyStatus(ctx, client, key.ID, now.UTC(), fields.AutoReactivateOnQuota, fields.AutoReactivateOnExpiry)
+		if err != nil {
 			return err
 		}
 		key.Status = liveStatus
@@ -437,6 +416,90 @@ func updateBoundAPIKey(ctx context.Context, client *dbent.Client, key *service.A
 	// 使用同一时间戳回填，避免并发删除导致二次查询失败。
 	key.UpdatedAt = now
 	return nil
+}
+
+func atomicAutoReactivateAPIKeyStatus(
+	ctx context.Context,
+	client *dbent.Client,
+	keyID int64,
+	now time.Time,
+	reactivateQuota bool,
+	reactivateExpiry bool,
+) (string, error) {
+	isPostgres := client.Driver().Dialect() == dialect.Postgres
+	var (
+		reactivateSQL string
+		args          []any
+	)
+	switch {
+	case reactivateQuota && reactivateExpiry:
+		if isPostgres {
+			reactivateSQL = `
+			UPDATE api_keys
+			SET status = CASE
+				WHEN status IN ($1, $2)
+					AND (quota <= 0 OR quota > quota_used)
+					AND (expires_at IS NULL OR expires_at > $3)
+				THEN $4
+				ELSE status
+			END
+			WHERE id = $5 AND deleted_at IS NULL
+			RETURNING status`
+		} else {
+			reactivateSQL = `
+			UPDATE api_keys
+			SET status = CASE
+				WHEN status IN (?, ?)
+					AND (quota <= 0 OR quota > quota_used)
+					AND (expires_at IS NULL OR expires_at > ?)
+				THEN ?
+				ELSE status
+			END
+			WHERE id = ? AND deleted_at IS NULL
+			RETURNING status`
+		}
+		args = []any{service.StatusAPIKeyQuotaExhausted, service.StatusAPIKeyExpired, now, service.StatusActive, keyID}
+	default:
+		targetStatus := service.StatusAPIKeyQuotaExhausted
+		if reactivateExpiry {
+			targetStatus = service.StatusAPIKeyExpired
+		}
+		if isPostgres {
+			reactivateSQL = `
+			UPDATE api_keys
+			SET status = CASE
+				WHEN status = $1
+					AND (quota <= 0 OR quota > quota_used)
+					AND (expires_at IS NULL OR expires_at > $2)
+				THEN $3
+				ELSE status
+			END
+			WHERE id = $4 AND deleted_at IS NULL
+			RETURNING status`
+		} else {
+			reactivateSQL = `
+			UPDATE api_keys
+			SET status = CASE
+				WHEN status = ?
+					AND (quota <= 0 OR quota > quota_used)
+					AND (expires_at IS NULL OR expires_at > ?)
+				THEN ?
+				ELSE status
+			END
+			WHERE id = ? AND deleted_at IS NULL
+			RETURNING status`
+		}
+		args = []any{targetStatus, now, service.StatusActive, keyID}
+	}
+
+	var liveStatus string
+	if err := scanSingleRow(ctx, client, reactivateSQL, args, &liveStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", service.ErrAPIKeyNotFound
+		}
+		return "", err
+	}
+	return liveStatus, nil
 }
 
 func (r *apiKeyRepository) Delete(ctx context.Context, id int64) error {

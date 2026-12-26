@@ -83,9 +83,15 @@ type APIKeyUpdateFields struct {
 	IPWhitelist    bool
 	IPBlacklist    bool
 	// AutoReactivateOnQuota 为 true 且 Status 为 false 时，仓储在同一事务内基于
-	// 数据库行当前 status 与 quota_used 原子判定是否将 quota_exhausted 恢复为 active，
-	// 并把最终 status 回填到 key.Status，避免并发计费把 quota_used 推高后发生误激活。
+	// 数据库行当前 status、quota、quota_used 与 expires_at 原子判定是否将
+	// quota_exhausted 恢复为 active，并把最终 status 回填到 key.Status，
+	// 避免并发计费把 quota_used 推高或并发禁用后发生误激活。
 	AutoReactivateOnQuota bool
+	// AutoReactivateOnExpiry 为 true 且 Status 为 false 时，仓储在同一事务内基于
+	// 数据库行当前 status、expires_at、quota 与 quota_used 原子判定是否将
+	// expired 恢复为 active，并把最终 status 回填到 key.Status，
+	// 避免并发禁用或配额已耗尽时发生误激活。
+	AutoReactivateOnExpiry bool
 }
 
 // IsEmpty 报告该次 Update 是否不写任何列。
@@ -916,12 +922,9 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		apiKey.Quota = normalizedQuota
 		fields.Quota = true
 		if req.Status == nil {
-			// 由仓储在数据库原子判定 status='quota_exhausted' AND (quota <= 0 OR quota > quota_used)，
-			// 避免并发计费把 quota_used 推高到新配额之上时仍按旧快照误激活。
+			// 由仓储在数据库原子判定 status、quota/quota_used 与 expires_at，
+			// 避免并发计费把 quota_used 推高或并发禁用后仍按旧快照误激活。
 			fields.AutoReactivateOnQuota = true
-			if apiKey.Status == StatusAPIKeyQuotaExhausted && (normalizedQuota <= 0 || normalizedQuota > apiKey.QuotaUsed) {
-				apiKey.Status = StatusActive
-			}
 		}
 	}
 	if req.ResetQuota != nil && *req.ResetQuota {
@@ -929,26 +932,29 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		fields.QuotaUsed = true
 		if req.Status == nil {
 			fields.AutoReactivateOnQuota = true
-			if apiKey.Status == StatusAPIKeyQuotaExhausted {
-				apiKey.Status = StatusActive
-			}
 		}
 	}
 	if req.ClearExpiration {
 		apiKey.ExpiresAt = nil
 		fields.ExpiresAt = true
-		// If clearing expiry and status was expired, reactivate
-		if apiKey.Status == StatusAPIKeyExpired {
-			apiKey.Status = StatusActive
-			fields.Status = true
+		if req.Status == nil {
+			fields.AutoReactivateOnExpiry = true
 		}
 	} else if req.ExpiresAt != nil {
 		apiKey.ExpiresAt = req.ExpiresAt
 		fields.ExpiresAt = true
-		// If extending expiry and status was expired, reactivate
-		if apiKey.Status == StatusAPIKeyExpired && time.Now().Before(*req.ExpiresAt) {
+		if req.Status == nil {
+			fields.AutoReactivateOnExpiry = true
+		}
+	}
+	// 当未显式传入 req.Status 时，绝不基于旧快照设置 fields.Status = true；
+	// 这里仅同步内存副本以保持单元测试 stub 行为一致，真实仓储会以数据库原子判定结果回填 key.Status。
+	if req.Status == nil && (fields.AutoReactivateOnQuota || fields.AutoReactivateOnExpiry) {
+		quotaAvailable := apiKey.Quota <= 0 || apiKey.Quota > apiKey.QuotaUsed
+		notExpired := apiKey.ExpiresAt == nil || time.Now().Before(*apiKey.ExpiresAt)
+		if (fields.AutoReactivateOnQuota && apiKey.Status == StatusAPIKeyQuotaExhausted && quotaAvailable && notExpired) ||
+			(fields.AutoReactivateOnExpiry && apiKey.Status == StatusAPIKeyExpired && notExpired && quotaAvailable) {
 			apiKey.Status = StatusActive
-			fields.Status = true
 		}
 	}
 

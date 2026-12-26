@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -138,6 +139,60 @@ func TestAPIKeyUpdate_DeclaresAtomicReactivationWithoutBlindStatusOverwrite(t *t
 		require.NoError(t, err)
 		require.Equal(t, []APIKeyUpdateFields{{Quota: true, AutoReactivateOnQuota: true}}, repo.updateFields)
 	}
+}
+
+// 仅修改过期时间或同时修改过期时间+配额时，未显式传 status 绝不把 fields.Status 设为 true，
+// 防止旧快照绕过原子条件更新、覆盖并发的 disabled 或 quota_exhausted 状态。
+func TestAPIKeyUpdate_ExpiryAndCombinedQuotaUseAtomicReactivation(t *testing.T) {
+	future := time.Now().Add(24 * time.Hour)
+	quota := 50.0
+	explicitStatus := StatusActive
+
+	t.Run("clear expiration only declares AutoReactivateOnExpiry without Status", func(t *testing.T) {
+		svc, repo := newUpdateFieldsAPIKeyService(&APIKey{
+			ID: 1, UserID: 7, Key: "sk-test", Status: StatusAPIKeyExpired, Quota: 100, QuotaUsed: 10,
+		})
+		updated, err := svc.Update(context.Background(), 1, 7, UpdateAPIKeyRequest{ClearExpiration: true})
+		require.NoError(t, err)
+		require.Equal(t, StatusActive, updated.Status)
+		require.Equal(t, []APIKeyUpdateFields{{ExpiresAt: true, AutoReactivateOnExpiry: true}}, repo.updateFields)
+	})
+
+	t.Run("combined expiry and quota update declares both atomic flags without Status", func(t *testing.T) {
+		past := time.Now().Add(-time.Hour)
+		svc, repo := newUpdateFieldsAPIKeyService(&APIKey{
+			ID: 1, UserID: 7, Key: "sk-test", Status: StatusAPIKeyExpired, Quota: 10, QuotaUsed: 12, ExpiresAt: &past,
+		})
+		updated, err := svc.Update(context.Background(), 1, 7, UpdateAPIKeyRequest{
+			ExpiresAt: &future,
+			Quota:     &quota,
+		})
+		require.NoError(t, err)
+		require.Equal(t, StatusActive, updated.Status)
+		require.Equal(t, []APIKeyUpdateFields{{
+			Quota:                  true,
+			ExpiresAt:              true,
+			AutoReactivateOnQuota:  true,
+			AutoReactivateOnExpiry: true,
+		}}, repo.updateFields)
+	})
+
+	t.Run("explicit status still sets Status field directly", func(t *testing.T) {
+		svc, repo := newUpdateFieldsAPIKeyService(&APIKey{
+			ID: 1, UserID: 7, Key: "sk-test", Status: StatusDisabled, Quota: 10, QuotaUsed: 12,
+		})
+		_, err := svc.Update(context.Background(), 1, 7, UpdateAPIKeyRequest{
+			Status:          &explicitStatus,
+			ClearExpiration: true,
+			Quota:           &quota,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []APIKeyUpdateFields{{
+			Status:    true,
+			Quota:     true,
+			ExpiresAt: true,
+		}}, repo.updateFields)
+	})
 }
 
 // 计费热路径把 Key 标记为配额耗尽时只写 status，

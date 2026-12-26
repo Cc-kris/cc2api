@@ -1362,11 +1362,12 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 
 	// 将原子调账、读取最新用户与余额调整审计记录纳入同一数据库事务：
 	// 任一前置步骤失败都会回滚余额变更，避免已提交调账因后续读取失败返回错误而触发重试双扣/双充。
+	outerTx := dbent.TxFromContext(ctx)
 	var (
 		tx    *dbent.Tx
 		opCtx = ctx
 	)
-	if s.entClient != nil && dbent.TxFromContext(ctx) == nil {
+	if s.entClient != nil && outerTx == nil {
 		var txErr error
 		tx, txErr = s.entClient.Tx(ctx)
 		if txErr != nil {
@@ -1375,6 +1376,7 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 		defer func() { _ = tx.Rollback() }()
 		opCtx = dbent.NewTxContext(ctx, tx)
 	}
+	inTx := outerTx != nil || tx != nil
 
 	var (
 		change BalanceChange
@@ -1399,7 +1401,7 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 	if balanceDiff != 0 && s.redeemCodeRepo != nil {
 		code, codeErr := GenerateRedeemCode()
 		if codeErr != nil {
-			if tx != nil {
+			if inTx {
 				return nil, fmt.Errorf("generate adjustment redeem code: %w", codeErr)
 			}
 			logger.LegacyPrintf("service.admin", "failed to generate adjustment redeem code: %v", codeErr)
@@ -1416,7 +1418,7 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 				Notes:  notes,
 			}
 			if createErr := s.redeemCodeRepo.Create(opCtx, adjustmentRecord); createErr != nil {
-				if tx != nil {
+				if inTx {
 					return nil, fmt.Errorf("create balance adjustment redeem code: %w", createErr)
 				}
 				logger.LegacyPrintf("service.admin", "failed to create balance adjustment redeem code: %v", createErr)
@@ -1426,7 +1428,7 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 
 	user, err := s.userRepo.GetByID(opCtx, userID)
 	if err != nil {
-		if tx != nil || dbent.TxFromContext(ctx) != nil {
+		if inTx {
 			// 仍在未提交事务内：返回错误会完整回滚余额与流水，重试安全。
 			return nil, err
 		}
@@ -1441,20 +1443,24 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 		}
 	}
 
-	// 事务已提交，缓存失效为尽力而为，不反向失败调用。
-	if s.authCacheInvalidator != nil && balanceDiff != 0 {
-		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
-	}
+	// 缓存失效必须严格在事务提交成功后触发：
+	// - 自建事务时 tx 已提交，ctx 无外层事务，AfterAccountCommit 立即执行；
+	// - 复用外层事务时通过 outerTx.OnCommit 延迟到外层事务 Commit 后执行，回滚则不触发。
+	AfterAccountCommit(ctx, func(postCommitCtx context.Context) {
+		if s.authCacheInvalidator != nil && balanceDiff != 0 {
+			s.authCacheInvalidator.InvalidateAuthCacheByUserID(postCommitCtx, userID)
+		}
 
-	if s.billingCacheService != nil {
-		go func() {
-			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, userID); err != nil {
-				logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
-			}
-		}()
-	}
+		if s.billingCacheService != nil {
+			go func() {
+				cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, userID); err != nil {
+					logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
+				}
+			}()
+		}
+	})
 
 	return user, nil
 }

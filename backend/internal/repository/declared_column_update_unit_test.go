@@ -579,6 +579,160 @@ func TestAPIKeyRepositoryUpdate_AtomicAutoReactivateOnQuota_SQLite(t *testing.T)
 			})
 		}
 	})
+
+	t.Run("combined expiry and quota update preserves concurrent disabled status", func(t *testing.T) {
+		past := time.Now().UTC().Add(-time.Hour)
+		future := time.Now().UTC().Add(24 * time.Hour)
+		key := &service.APIKey{
+			UserID:    user.ID,
+			Key:       "sk-combined-disabled-race",
+			Name:      "combined-disabled",
+			Status:    service.StatusAPIKeyExpired,
+			Quota:     10,
+			QuotaUsed: 12,
+			ExpiresAt: &past,
+		}
+		require.NoError(t, repo.Create(ctx, key))
+
+		stale, err := repo.GetByID(ctx, key.ID)
+		require.NoError(t, err)
+
+		// Admin concurrently disables the key.
+		_, err = client.APIKey.UpdateOneID(key.ID).SetStatus(service.StatusDisabled).Save(ctx)
+		require.NoError(t, err)
+
+		stale.ExpiresAt = &future
+		stale.Quota = 50
+		stale.Status = service.StatusActive // optimistic local value must NOT override live disabled status
+		require.NoError(t, repo.Update(ctx, stale, service.APIKeyUpdateFields{
+			Quota:                  true,
+			ExpiresAt:              true,
+			AutoReactivateOnQuota:  true,
+			AutoReactivateOnExpiry: true,
+		}))
+		require.Equal(t, service.StatusDisabled, stale.Status)
+
+		got, err := repo.GetByID(ctx, key.ID)
+		require.NoError(t, err)
+		require.Equal(t, service.StatusDisabled, got.Status, "concurrent disabled status must not be clobbered by combined expiry+quota update")
+	})
+
+	t.Run("combined expiry and quota update preserves concurrent quota_exhausted when billing exceeds new quota", func(t *testing.T) {
+		past := time.Now().UTC().Add(-time.Hour)
+		future := time.Now().UTC().Add(24 * time.Hour)
+		key := &service.APIKey{
+			UserID:    user.ID,
+			Key:       "sk-combined-quota-race",
+			Name:      "combined-quota",
+			Status:    service.StatusAPIKeyExpired,
+			Quota:     10,
+			QuotaUsed: 12,
+			ExpiresAt: &past,
+		}
+		require.NoError(t, repo.Create(ctx, key))
+
+		stale, err := repo.GetByID(ctx, key.ID)
+		require.NoError(t, err)
+
+		// Concurrent billing pushes quota_used to 15 and marks status quota_exhausted.
+		_, err = client.APIKey.UpdateOneID(key.ID).
+			SetQuotaUsed(15).
+			SetStatus(service.StatusAPIKeyQuotaExhausted).
+			Save(ctx)
+		require.NoError(t, err)
+
+		stale.ExpiresAt = &future
+		stale.Quota = 13 // stale caller thought 13 > 12, but live DB quota_used is 15
+		stale.Status = service.StatusActive
+		require.NoError(t, repo.Update(ctx, stale, service.APIKeyUpdateFields{
+			Quota:                  true,
+			ExpiresAt:              true,
+			AutoReactivateOnQuota:  true,
+			AutoReactivateOnExpiry: true,
+		}))
+		require.Equal(t, service.StatusAPIKeyQuotaExhausted, stale.Status)
+
+		got, err := repo.GetByID(ctx, key.ID)
+		require.NoError(t, err)
+		require.Equal(t, service.StatusAPIKeyQuotaExhausted, got.Status, "must not activate when live quota_used >= new quota")
+	})
+
+	t.Run("expiry-only and combined reactivation respect live quota and expiry constraints", func(t *testing.T) {
+		past := time.Now().UTC().Add(-time.Hour)
+		future := time.Now().UTC().Add(24 * time.Hour)
+
+		// 1. Expired key with exhausted quota: clearing expiry alone must NOT activate.
+		exhaustedExpired := &service.APIKey{
+			UserID:    user.ID,
+			Key:       "sk-expired-still-exhausted",
+			Name:      "expired-still-exhausted",
+			Status:    service.StatusAPIKeyExpired,
+			Quota:     10,
+			QuotaUsed: 12,
+			ExpiresAt: &past,
+		}
+		require.NoError(t, repo.Create(ctx, exhaustedExpired))
+		exhaustedExpired.ExpiresAt = nil
+		require.NoError(t, repo.Update(ctx, exhaustedExpired, service.APIKeyUpdateFields{
+			ExpiresAt:              true,
+			AutoReactivateOnExpiry: true,
+		}))
+		require.Equal(t, service.StatusAPIKeyExpired, exhaustedExpired.Status)
+
+		// 2. Same key now raises quota above 12 AND clears expiry -> reactivates cleanly.
+		exhaustedExpired.Quota = 20
+		exhaustedExpired.ExpiresAt = &future
+		require.NoError(t, repo.Update(ctx, exhaustedExpired, service.APIKeyUpdateFields{
+			Quota:                  true,
+			ExpiresAt:              true,
+			AutoReactivateOnQuota:  true,
+			AutoReactivateOnExpiry: true,
+		}))
+		require.Equal(t, service.StatusActive, exhaustedExpired.Status)
+
+		// 3. Expired key with available quota: extending expiry to future reactivates; past stays expired.
+		expiredOnly := &service.APIKey{
+			UserID:    user.ID,
+			Key:       "sk-expired-only",
+			Name:      "expired-only",
+			Status:    service.StatusAPIKeyExpired,
+			Quota:     0,
+			ExpiresAt: &past,
+		}
+		require.NoError(t, repo.Create(ctx, expiredOnly))
+		stillPast := time.Now().UTC().Add(-5 * time.Minute)
+		expiredOnly.ExpiresAt = &stillPast
+		require.NoError(t, repo.Update(ctx, expiredOnly, service.APIKeyUpdateFields{
+			ExpiresAt:              true,
+			AutoReactivateOnExpiry: true,
+		}))
+		require.Equal(t, service.StatusAPIKeyExpired, expiredOnly.Status)
+
+		expiredOnly.ExpiresAt = &future
+		require.NoError(t, repo.Update(ctx, expiredOnly, service.APIKeyUpdateFields{
+			ExpiresAt:              true,
+			AutoReactivateOnExpiry: true,
+		}))
+		require.Equal(t, service.StatusActive, expiredOnly.Status)
+
+		// 4. Quota-exhausted key whose expires_at is already in the past: quota-only update must NOT activate.
+		quotaExhaustedAndPast := &service.APIKey{
+			UserID:    user.ID,
+			Key:       "sk-quota-and-past",
+			Name:      "quota-and-past",
+			Status:    service.StatusAPIKeyQuotaExhausted,
+			Quota:     10,
+			QuotaUsed: 12,
+			ExpiresAt: &past,
+		}
+		require.NoError(t, repo.Create(ctx, quotaExhaustedAndPast))
+		quotaExhaustedAndPast.Quota = 0
+		require.NoError(t, repo.Update(ctx, quotaExhaustedAndPast, service.APIKeyUpdateFields{
+			Quota:                 true,
+			AutoReactivateOnQuota: true,
+		}))
+		require.Equal(t, service.StatusAPIKeyQuotaExhausted, quotaExhaustedAndPast.Status)
+	})
 }
 
 func TestGroupRepositoryListAll_IncludesInactiveAndFiltersPlatform_SQLite(t *testing.T) {

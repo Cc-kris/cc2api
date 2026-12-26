@@ -246,10 +246,14 @@ func (s *txBalanceUserRepoStub) GetByID(ctx context.Context, id int64) (*User, e
 type txBalanceRedeemRepoStub struct {
 	*redeemRepoStub
 	createSawTx bool
+	createErr   error
 }
 
 func (s *txBalanceRedeemRepoStub) Create(ctx context.Context, code *RedeemCode) error {
 	s.createSawTx = dbent.TxFromContext(ctx) != nil
+	if s.createErr != nil {
+		return s.createErr
+	}
 	return nil
 }
 
@@ -299,4 +303,137 @@ func TestAdminService_UpdateUserBalance_TxRollsBackOnReloadFailure(t *testing.T)
 
 	stored := client.User.GetX(ctx, created.ID)
 	require.InDelta(t, 10.0, stored.Balance, 1e-9, "balance mutation must be rolled back on tx failure")
+}
+
+// P1-01 outer-tx (a): audit creation failure inside an outer transaction must return error,
+// not downgrade to a log, and must not invalidate cache.
+func TestAdminService_UpdateUserBalance_OuterTxAuditFailurePropagatesError(t *testing.T) {
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.Exec("PRAGMA foreign_keys = ON")
+	require.NoError(t, err)
+
+	drv := entsql.OpenDB(dialect.SQLite, db)
+	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx := context.Background()
+	created := client.User.Create().
+		SetEmail("outer-tx-audit-fail@example.com").
+		SetPasswordHash("hash").
+		SetRole(RoleUser).
+		SetStatus(StatusActive).
+		SetBalance(20.0).
+		SaveX(ctx)
+
+	outerTx, err := client.Tx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = outerTx.Rollback() }()
+	txCtx := dbent.NewTxContext(ctx, outerTx)
+
+	auditErr := errors.New("audit insert failed")
+	repo := &txBalanceUserRepoStub{
+		userRepoStub: &userRepoStub{user: &User{ID: created.ID, Balance: 25.0}},
+		client:       client,
+	}
+	redeemRepo := &txBalanceRedeemRepoStub{
+		redeemRepoStub: &redeemRepoStub{},
+		createErr:      auditErr,
+	}
+	invalidator := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		entClient:            client,
+		userRepo:             repo,
+		redeemCodeRepo:       redeemRepo,
+		authCacheInvalidator: invalidator,
+	}
+
+	_, err = svc.UpdateUserBalance(txCtx, created.ID, 5.0, "add", "outer-tx-audit")
+	require.ErrorIs(t, err, auditErr)
+	require.True(t, repo.adjustSawTx)
+	require.True(t, redeemRepo.createSawTx)
+	require.Empty(t, invalidator.userIDs, "cache must not be invalidated when audit insert fails")
+
+	require.NoError(t, outerTx.Rollback())
+	stored := client.User.GetX(ctx, created.ID)
+	require.InDelta(t, 20.0, stored.Balance, 1e-9, "rolling back outer tx must revert balance")
+}
+
+// P1-01 outer-tx (b, c, d): cache invalidation must not run before outer tx commit,
+// must not run on outer tx rollback, and must run strictly after outer tx commit.
+func TestAdminService_UpdateUserBalance_OuterTxDeferCacheInvalidationUntilCommit(t *testing.T) {
+	newClient := func(t *testing.T) (*dbent.Client, int64) {
+		t.Helper()
+		db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		_, err = db.Exec("PRAGMA foreign_keys = ON")
+		require.NoError(t, err)
+		drv := entsql.OpenDB(dialect.SQLite, db)
+		client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
+		t.Cleanup(func() { _ = client.Close() })
+		u := client.User.Create().
+			SetEmail(t.Name() + "@example.com").
+			SetPasswordHash("hash").
+			SetRole(RoleUser).
+			SetStatus(StatusActive).
+			SetBalance(10.0).
+			SaveX(context.Background())
+		return client, u.ID
+	}
+
+	t.Run("rollback suppresses cache invalidation", func(t *testing.T) {
+		client, userID := newClient(t)
+		ctx := context.Background()
+		outerTx, err := client.Tx(ctx)
+		require.NoError(t, err)
+		txCtx := dbent.NewTxContext(ctx, outerTx)
+
+		repo := &txBalanceUserRepoStub{
+			userRepoStub: &userRepoStub{user: &User{ID: userID, Balance: 15.0}},
+			client:       client,
+		}
+		invalidator := &authCacheInvalidatorStub{}
+		svc := &adminServiceImpl{
+			entClient:            client,
+			userRepo:             repo,
+			redeemCodeRepo:       &txBalanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}},
+			authCacheInvalidator: invalidator,
+		}
+
+		_, err = svc.UpdateUserBalance(txCtx, userID, 5.0, "add", "outer-rollback")
+		require.NoError(t, err)
+		require.Empty(t, invalidator.userIDs, "cache must not be invalidated before outer tx commits")
+
+		require.NoError(t, outerTx.Rollback())
+		require.Empty(t, invalidator.userIDs, "cache must not be invalidated when outer tx rolls back")
+	})
+
+	t.Run("commit triggers cache invalidation strictly after Commit", func(t *testing.T) {
+		client, userID := newClient(t)
+		ctx := context.Background()
+		outerTx, err := client.Tx(ctx)
+		require.NoError(t, err)
+		txCtx := dbent.NewTxContext(ctx, outerTx)
+
+		repo := &txBalanceUserRepoStub{
+			userRepoStub: &userRepoStub{user: &User{ID: userID, Balance: 15.0}},
+			client:       client,
+		}
+		invalidator := &authCacheInvalidatorStub{}
+		svc := &adminServiceImpl{
+			entClient:            client,
+			userRepo:             repo,
+			redeemCodeRepo:       &txBalanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}},
+			authCacheInvalidator: invalidator,
+		}
+
+		_, err = svc.UpdateUserBalance(txCtx, userID, 5.0, "add", "outer-commit")
+		require.NoError(t, err)
+		require.Empty(t, invalidator.userIDs, "cache must not be invalidated before outer tx commits")
+
+		require.NoError(t, outerTx.Commit())
+		require.Equal(t, []int64{userID}, invalidator.userIDs, "cache must be invalidated strictly after outer tx commits")
+	})
 }
