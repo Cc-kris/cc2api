@@ -272,6 +272,7 @@ export interface PublicSettings {
   channel_monitor_show_quota: boolean
   channel_monitor_default_interval_seconds: number
   available_channels_enabled: boolean
+  subscription_enabled?: boolean
   model_square_enabled: boolean
   affiliate_enabled: boolean
 }

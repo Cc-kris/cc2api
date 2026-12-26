@@ -168,6 +168,73 @@
           </div>
         </div>
 
+        <!-- EasyPay custom payment methods editor -->
+        <div
+          v-if="form.provider_key === 'easypay'"
+          class="mt-4 space-y-2 rounded-lg border border-gray-200 p-3 dark:border-dark-600"
+          data-testid="easypay-custom-methods-editor"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h5 class="text-xs font-semibold text-gray-900 dark:text-white">
+                {{ t('admin.settings.payment.customMethodsTitle') }}
+              </h5>
+              <p class="text-[11px] text-gray-500 dark:text-gray-400">
+                {{ t('admin.settings.payment.customMethodsHint') }}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              data-testid="add-custom-method-btn"
+              @click="addCustomMethod"
+            >
+              + {{ t('admin.settings.payment.addCustomMethod') }}
+            </button>
+          </div>
+          <div v-if="customMethods.length" class="space-y-2">
+            <div
+              v-for="(method, idx) in customMethods"
+              :key="idx"
+              class="grid grid-cols-1 gap-2 rounded-md bg-gray-50 p-2 sm:grid-cols-[1fr_1fr_1fr_auto] dark:bg-dark-800"
+            >
+              <input
+                v-model="method.type"
+                type="text"
+                class="input text-xs"
+                :data-testid="`custom-method-type-${idx}`"
+                :placeholder="t('admin.settings.payment.customMethodTypePlaceholder')"
+                @input="syncCustomMethodTypes"
+              />
+              <input
+                v-model="method.upstreamType"
+                type="text"
+                class="input text-xs"
+                :data-testid="`custom-method-upstream-${idx}`"
+                :placeholder="t('admin.settings.payment.customMethodUpstreamPlaceholder')"
+              />
+              <input
+                v-model="method.displayName"
+                type="text"
+                class="input text-xs"
+                :data-testid="`custom-method-display-${idx}`"
+                :placeholder="t('admin.settings.payment.customMethodDisplayPlaceholder')"
+              />
+              <button
+                type="button"
+                class="rounded-lg p-2 text-gray-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
+                :title="t('common.delete')"
+                @click="removeCustomMethod(idx)"
+              >
+                <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+              </button>
+            </div>
+          </div>
+          <p v-if="customMethodsError" class="text-xs font-medium text-red-600 dark:text-red-400" data-testid="custom-methods-error">
+            {{ customMethodsError }}
+          </p>
+        </div>
+
         <!-- Callback URLs (each = editable URL + fixed path) -->
         <div v-if="callbackPaths" class="mt-4 space-y-3">
           <div v-if="callbackPaths.notifyUrl">
@@ -270,7 +337,7 @@ import Select from '@/components/common/Select.vue'
 import type { SelectOption } from '@/components/common/Select.vue'
 import ToggleSwitch from './ToggleSwitch.vue'
 import type { ProviderInstance } from '@/types/payment'
-import type { TypeOption } from './providerConfig'
+import type { TypeOption, EasyPayCustomMethod } from './providerConfig'
 import {
   PROVIDER_CONFIG_FIELDS,
   PROVIDER_SUPPORTED_TYPES,
@@ -282,6 +349,10 @@ import {
   STRIPE_SDK_API_VERSION,
   getAvailableTypes,
   extractBaseUrl,
+  parseEasyPayCustomMethods,
+  validateEasyPayCustomMethods,
+  serializeEasyPayCustomMethods,
+  EASYPAY_CUSTOM_METHOD_CODE_RE,
 } from './providerConfig'
 
 /** Default payment_mode per provider key — "" means "no preference, use
@@ -361,6 +432,7 @@ const form = reactive({
 })
 const config = reactive<Record<string, string>>({})
 const limits = reactive<Record<string, Record<string, number>>>({})
+const customMethods = ref<EasyPayCustomMethod[]>([])
 const notifyBaseUrl = ref('')
 const returnBaseUrl = ref('')
 const limitsExpanded = ref(false)
@@ -402,14 +474,35 @@ const paymentModeOptions = computed(() => {
   ]
 })
 
+const validCustomMethodOptions = computed<TypeOption[]>(() => {
+  if (form.provider_key !== 'easypay') return []
+  const seen = new Set<string>()
+  const out: TypeOption[] = []
+  for (const m of customMethods.value) {
+    const code = m.type.trim()
+    if (!code || !EASYPAY_CUSTOM_METHOD_CODE_RE.test(code)) continue
+    if (code.startsWith('alipay') || code.startsWith('wxpay') || seen.has(code)) continue
+    seen.add(code)
+    out.push({ value: code, label: m.displayName.trim() || code })
+  }
+  return out
+})
+
+const customMethodsError = computed(() => {
+  if (form.provider_key !== 'easypay' || !customMethods.value.length) return ''
+  const errKey = validateEasyPayCustomMethods(customMethods.value)
+  return errKey ? t(`admin.settings.payment.${errKey}`) : ''
+})
+
 const availableTypes = computed(() => {
   const base = getAvailableTypes(form.provider_key, props.allPaymentTypes, props.redirectLabel)
   // Resolve i18n labels for types not in allPaymentTypes (e.g. card, link inside stripe)
-  return base.map(opt =>
+  const resolved = base.map(opt =>
     opt.label === opt.value
       ? { ...opt, label: t(`payment.methods.${opt.value}`, opt.value) }
       : opt,
   )
+  return [...resolved, ...validCustomMethodOptions.value]
 })
 
 const resolvedFields = computed(() => {
@@ -417,6 +510,13 @@ const resolvedFields = computed(() => {
   return fields.map(f => ({
     ...f,
     label: f.label || t(`admin.settings.payment.field_${f.key}`),
+    options: f.key === 'refundSuccessCode'
+      ? [
+          { value: '', label: t('admin.settings.payment.refundSuccessCodeDefault') },
+          { value: '1', label: '1' },
+          { value: '0', label: '0' },
+        ]
+      : f.options,
   }))
 })
 
@@ -493,9 +593,25 @@ const limitableTypes = computed(() => {
   const selected = form.supported_types.filter(t => t !== 'easypay')
   return selected.map(v => {
     const found = props.allPaymentTypes.find(pt => pt.value === v)
+      || validCustomMethodOptions.value.find(pt => pt.value === v)
     return found || { value: v, label: v }
   })
 })
+
+function addCustomMethod() {
+  customMethods.value = [...customMethods.value, { type: '', upstreamType: '', displayName: '' }]
+}
+
+function removeCustomMethod(idx: number) {
+  customMethods.value = customMethods.value.filter((_, i) => i !== idx)
+  syncCustomMethodTypes()
+}
+
+function syncCustomMethodTypes() {
+  if (form.provider_key !== 'easypay') return
+  const allowed = new Set(['alipay', 'wxpay', ...validCustomMethodOptions.value.map(o => o.value)])
+  form.supported_types = form.supported_types.filter(type => allowed.has(type))
+}
 
 // --- Methods ---
 function isTypeSelected(type: string): boolean {
@@ -521,6 +637,7 @@ function clearConfig() {
   Object.keys(config).forEach(k => delete config[k])
   Object.keys(limits).forEach(k => delete limits[k])
   Object.keys(visibleFields).forEach(k => delete visibleFields[k])
+  customMethods.value = []
   notifyBaseUrl.value = ''
   returnBaseUrl.value = ''
   limitsExpanded.value = false
@@ -595,6 +712,15 @@ function handleSave() {
     }
   }
 
+  if (form.provider_key === 'easypay') {
+    const errKey = validateEasyPayCustomMethods(customMethods.value)
+    if (errKey) {
+      emitValidationError(t(`admin.settings.payment.${errKey}`))
+      return
+    }
+    syncCustomMethodTypes()
+  }
+
   const clearableConfigKeys = new Set(
     (PROVIDER_CONFIG_FIELDS[form.provider_key] || [])
       .filter(field => field.clearable)
@@ -602,6 +728,7 @@ function handleSave() {
   )
   const filteredConfig: Record<string, string> = {}
   for (const [k, v] of Object.entries(config)) {
+    if (k === 'customMethods') continue
     if (!v || !v.trim()) {
       if (clearableConfigKeys.has(k)) {
         filteredConfig[k] = ''
@@ -609,6 +736,12 @@ function handleSave() {
       continue
     }
     filteredConfig[k] = v
+  }
+  if (form.provider_key === 'easypay') {
+    const serialized = serializeEasyPayCustomMethods(customMethods.value)
+    if (serialized || props.editing?.config?.customMethods) {
+      filteredConfig['customMethods'] = serialized
+    }
   }
 
   // Inject computed callback URLs (each URL = independent base + fixed path)
@@ -675,6 +808,10 @@ function loadProvider(provider: ProviderInstance) {
     for (const [k, v] of Object.entries(provider.config)) {
       // Skip notifyUrl/returnUrl — they are derived from callbackBaseUrl
       if (k === 'notifyUrl' || k === 'returnUrl') continue
+      if (k === 'customMethods' && provider.provider_key === 'easypay') {
+        customMethods.value = parseEasyPayCustomMethods(v)
+        continue
+      }
       config[k] = v
     }
     // Extract base URLs from existing callback URLs

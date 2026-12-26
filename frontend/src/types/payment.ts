@@ -74,16 +74,45 @@ export interface CheckoutInfoResponse {
   alipay_force_qrcode?: boolean
 }
 
+export type RechargeBonusMode = 'bonus' | 'discount'
+
+export interface RechargeBonusTier {
+  min_amount: number
+  bonus_percent: number
+}
+
+export interface SubscriptionCNYPreviewResponse {
+  enabled: boolean
+  rate_available: boolean
+  fx_rate_version_id?: number
+  fx_rate_to_usd?: string
+  usd_to_cny_rate?: number
+  effective_from?: string
+  source?: string
+  price_usd: number
+  cny_base: number
+  fee_rate: number
+  cny_fee: number
+  cny_total: number
+}
+
 // ==================== Orders ====================
 
 export interface PaymentOrder {
   id: number
   user_id: number
+  user_email?: string
+  user_name?: string
+  user_notes?: string | null
   amount: number
   pay_amount: number
+  bonus_amount?: number
+  fx_rate_version_id?: number | null
+  fx_rate_to_usd?: string | number | null
   currency?: string
   fee_rate: number
   payment_type: string
+  payment_trade_no?: string
   out_trade_no: string
   status: OrderStatus
   order_type: OrderType
@@ -91,13 +120,16 @@ export interface PaymentOrder {
   expires_at: string
   paid_at?: string
   completed_at?: string
+  failed_at?: string | null
+  failed_reason?: string | null
   refund_amount: number
   refund_reason?: string
   refund_requested_at?: string
-  refund_requested_by?: number
+  refund_requested_by?: string | number | null
   refund_request_reason?: string
   plan_id?: number
   provider_instance_id?: string
+  provider_key?: string | null
 }
 
 // ==================== Plans & Channels ====================
@@ -214,13 +246,36 @@ export interface CreateOrderResult {
   jsapi_payload?: WechatJSAPIPayload
 }
 
+export type CurrencyAmounts = Record<string, number>
+
+export interface DailyStats {
+  date: string
+  amount: CurrencyAmounts
+  count: number
+}
+
+export interface PaymentMethodStat {
+  type: string
+  amount: CurrencyAmounts
+  count: number
+}
+
+export interface TopUserStat {
+  user_id: number
+  email: string
+  amount: number
+}
+
+export type TopUsersByCurrency = Record<string, TopUserStat[]>
+
 export interface DashboardStats {
-  today_amount: number
-  total_amount: number
+  today_amount: CurrencyAmounts
+  total_amount: CurrencyAmounts
   today_count: number
   total_count: number
-  avg_amount: number
-  daily_series: { date: string; amount: number; count: number }[]
-  payment_methods: { type: string; amount: number; count: number }[]
-  top_users: { user_id: number; email: string; amount: number }[]
+  avg_amount: CurrencyAmounts
+  pending_orders?: number
+  daily_series: DailyStats[]
+  payment_methods: PaymentMethodStat[]
+  top_users: TopUsersByCurrency
 }
