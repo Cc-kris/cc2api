@@ -186,8 +186,10 @@ export interface BatchUserActionResponse {
 
 export async function batchAction(input: {
   user_ids: number[]
-  action: 'delete' | 'disable' | 'add_tags'
+  action: 'delete' | 'disable' | 'add_tags' | 'set_limits'
   tag_ids?: number[]
+  concurrency?: number
+  rpm_limit?: number
 }): Promise<BatchUserActionResponse> {
   const { data } = await apiClient.post<BatchUserActionResponse>('/admin/users/batch', input)
   return data

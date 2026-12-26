@@ -31,7 +31,8 @@
         <div
           v-if="dropdownOpen"
           ref="dropdownRef"
-          class="absolute left-0 z-50 mt-2 w-64 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-lg dark:border-dark-700 dark:bg-dark-800"
+          class="absolute left-0 z-50 mt-2 overflow-hidden whitespace-normal rounded-xl border border-gray-200 bg-white shadow-lg transition-all duration-200 dark:border-dark-700 dark:bg-dark-800"
+          :class="rollbackPanelOpen && isReleaseBuild ? 'w-80' : 'w-64'"
         >
           <!-- Header with refresh button -->
           <div
@@ -168,7 +169,11 @@
                   </div>
                   <div class="min-w-0 flex-1">
                     <p class="text-sm font-medium text-green-700 dark:text-green-300">
-                      {{ t('version.updateComplete') }}
+                      {{
+                        successKind === 'rollback'
+                          ? t('version.rollbackComplete')
+                          : t('version.updateComplete')
+                      }}
                     </p>
                     <p class="text-xs text-green-600/70 dark:text-green-400/70">
                       {{ t('version.restartRequired') }}
@@ -350,23 +355,215 @@
                 </a>
               </div>
 
-              <!-- Priority 5: Up to date - show GitHub link -->
-              <a
-                v-else-if="releaseInfo?.html_url && releaseInfo.html_url !== '#'"
-                :href="releaseInfo.html_url"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="flex items-center justify-center gap-2 py-2 text-sm text-gray-500 transition-colors hover:text-gray-700 dark:text-dark-400 dark:hover:text-dark-200"
-              >
-                <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 24 24">
-                  <path
-                    fill-rule="evenodd"
-                    clip-rule="evenodd"
-                    d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.865 8.17 6.839 9.49.5.092.682-.217.682-.482 0-.237-.008-.866-.013-1.7-2.782.604-3.369-1.34-3.369-1.34-.454-1.156-1.11-1.464-1.11-1.464-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.831.092-.646.35-1.086.636-1.336-2.22-.253-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.647 0 0 .84-.269 2.75 1.025A9.578 9.578 0 0112 6.836c.85.004 1.705.114 2.504.336 1.909-1.294 2.747-1.025 2.747-1.025.546 1.377.203 2.394.1 2.647.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.743 0 .267.18.578.688.48C19.138 20.167 22 16.418 22 12c0-5.523-4.477-10-10-10z"
-                  />
-                </svg>
-                {{ t('version.viewRelease') }}
-              </a>
+              <!-- Priority 5: Up to date - GitHub link + version rollback -->
+              <div v-else class="space-y-2">
+                <a
+                  v-if="releaseInfo?.html_url && releaseInfo.html_url !== '#'"
+                  :href="releaseInfo.html_url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="flex items-center justify-center gap-2 py-2 text-sm text-gray-500 transition-colors hover:text-gray-700 dark:text-dark-400 dark:hover:text-dark-200"
+                >
+                  <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 24 24">
+                    <path
+                      fill-rule="evenodd"
+                      clip-rule="evenodd"
+                      d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.865 8.17 6.839 9.49.5.092.682-.217.682-.482 0-.237-.008-.866-.013-1.7-2.782.604-3.369-1.34-3.369-1.34-.454-1.156-1.11-1.464-1.11-1.464-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.831.092-.646.35-1.086.636-1.336-2.22-.253-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.647 0 0 .84-.269 2.75 1.025A9.578 9.578 0 0112 6.836c.85.004 1.705.114 2.504.336 1.909-1.294 2.747-1.025 2.747-1.025.546 1.377.203 2.394.1 2.647.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.743 0 .267.18.578.688.48C19.138 20.167 22 16.418 22 12c0-5.523-4.477-10-10-10z"
+                    />
+                  </svg>
+                  {{ t('version.viewRelease') }}
+                </a>
+
+                <!-- Version rollback panel -->
+                <div class="border-t border-gray-100 pt-2 dark:border-dark-700">
+                  <button
+                    type="button"
+                    data-test="rollback-toggle"
+                    @click="toggleRollbackPanel"
+                    class="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-gray-500 transition-colors hover:bg-gray-50 hover:text-gray-700 dark:text-dark-400 dark:hover:bg-dark-700/50 dark:hover:text-dark-200"
+                  >
+                    <span class="flex items-center gap-1.5">
+                      <Icon name="clock" size="xs" :stroke-width="2" />
+                      {{ t('version.rollback') }}
+                    </span>
+                    <Icon
+                      name="chevronDown"
+                      size="xs"
+                      :stroke-width="2"
+                      class="transition-transform duration-200"
+                      :class="{ 'rotate-180': rollbackPanelOpen }"
+                    />
+                  </button>
+
+                  <transition name="rollback">
+                    <div v-if="rollbackPanelOpen" class="mt-2 space-y-2.5" data-test="rollback-panel">
+                      <!-- Source build hint -->
+                      <div
+                        v-if="!isReleaseBuild"
+                        class="flex items-start gap-2 rounded-lg border border-blue-200 bg-blue-50 p-2 dark:border-blue-800/50 dark:bg-blue-900/20"
+                      >
+                        <Icon name="exclamationCircle" size="xs" class="mt-0.5 flex-shrink-0 text-blue-500 dark:text-blue-400" />
+                        <p class="min-w-0 flex-1 text-xs leading-4 text-blue-600 dark:text-blue-400">
+                          {{ t('version.rollbackSourceHint') }}
+                        </p>
+                      </div>
+
+                      <!-- Loading versions -->
+                      <div
+                        v-else-if="rollbackVersionsLoading"
+                        class="flex items-center justify-center py-4"
+                      >
+                        <svg class="h-5 w-5 animate-spin text-primary-500" fill="none" viewBox="0 0 24 24">
+                          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                          <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                      </div>
+
+                      <!-- Load error + retry -->
+                      <div v-else-if="rollbackVersionsError" class="space-y-2">
+                        <p
+                          class="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-600 dark:border-red-800/50 dark:bg-red-900/20 dark:text-red-400"
+                          data-test="rollback-load-error"
+                        >
+                          {{ rollbackVersionsError }}
+                        </p>
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm w-full"
+                          @click="loadRollbackVersions"
+                        >
+                          {{ t('version.retry') }}
+                        </button>
+                      </div>
+
+                      <!-- Empty -->
+                      <p
+                        v-else-if="rollbackVersions.length === 0"
+                        class="rounded-lg border border-dashed border-gray-200 p-2.5 text-center text-xs text-gray-500 dark:border-dark-700 dark:text-dark-400"
+                      >
+                        {{ t('version.noRollbackVersions') }}
+                      </p>
+
+                      <!-- Version list (up to 3) -->
+                      <template v-else>
+                        <div class="space-y-1.5" role="radiogroup">
+                          <button
+                            v-for="item in rollbackVersions"
+                            :key="item.version"
+                            type="button"
+                            role="radio"
+                            :aria-checked="selectedRollbackVersion === item.version"
+                            :disabled="rollingBack"
+                            class="flex w-full items-center justify-between rounded-lg border px-2.5 py-2 text-left text-xs transition-colors"
+                            :class="selectedRollbackVersion === item.version
+                              ? 'border-primary-500 bg-primary-50 text-primary-700 dark:border-primary-500 dark:bg-primary-900/20 dark:text-primary-300'
+                              : 'border-gray-200 text-gray-700 hover:bg-gray-50 dark:border-dark-700 dark:text-dark-200 dark:hover:bg-dark-700/50'"
+                            :data-test="`rollback-version-${item.version}`"
+                            @click="selectRollbackVersion(item.version)"
+                          >
+                            <span class="font-medium">v{{ item.version }}</span>
+                            <span v-if="item.published_at" class="text-[11px] text-gray-500 dark:text-dark-400">
+                              {{ formatPublishedAt(item.published_at) }}
+                            </span>
+                          </button>
+                        </div>
+
+                        <transition name="rollback">
+                          <div v-if="selectedRollbackVersion" class="space-y-2 pt-1">
+                            <!-- Manual rollback instructions fallback -->
+                            <div class="rounded-lg border border-gray-200 bg-gray-50 p-2.5 dark:border-dark-700 dark:bg-dark-900/40">
+                              <div class="mb-2 flex items-center justify-between">
+                                <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">
+                                  {{ t('version.manualRollback') }}
+                                </span>
+                                <div class="inline-flex rounded-md bg-gray-200/70 p-0.5 dark:bg-dark-700">
+                                  <button
+                                    v-for="tab in manualTabs"
+                                    :key="tab.key"
+                                    type="button"
+                                    class="rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors"
+                                    :class="manualTab === tab.key
+                                      ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-600 dark:text-white'
+                                      : 'text-gray-600 dark:text-dark-400'"
+                                    @click="manualTab = tab.key"
+                                  >
+                                    {{ tab.label }}
+                                  </button>
+                                </div>
+                              </div>
+                              <pre class="overflow-x-auto rounded bg-gray-900 p-2 text-[10px] leading-4 text-gray-100">{{ activeManualCommand }}</pre>
+                              <button
+                                type="button"
+                                class="mt-1.5 inline-flex items-center gap-1 text-[11px] text-primary-600 hover:text-primary-700 dark:text-primary-400"
+                                @click="copyToClipboard(activeManualCommand)"
+                              >
+                                <Icon :name="copied ? 'check' : 'copy'" size="xs" />
+                                {{ copied ? t('version.commandCopied') : t('version.copyCommand') }}
+                              </button>
+                            </div>
+
+                            <!-- Rollback error -->
+                            <p
+                              v-if="rollbackError"
+                              class="rounded-lg border border-red-200 bg-red-50 p-2 text-xs text-red-600 dark:border-red-800/50 dark:bg-red-900/20 dark:text-red-400"
+                              data-test="rollback-error"
+                            >
+                              {{ rollbackError }}
+                            </p>
+
+                            <!-- Confirm warning -->
+                            <div
+                              v-if="confirmingRollback && !rollingBack"
+                              class="rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800 dark:border-amber-800/50 dark:bg-amber-900/20 dark:text-amber-300"
+                            >
+                              {{ t('version.rollbackConfirmHint', { version: 'v' + selectedRollbackVersion }) }}
+                            </div>
+
+                            <!-- Rollback button (two-step confirm -> execute) -->
+                            <div class="flex gap-2">
+                              <button
+                                v-if="confirmingRollback && !rollingBack"
+                                type="button"
+                                class="btn btn-secondary btn-sm flex-1"
+                                @click="confirmingRollback = false"
+                              >
+                                {{ t('common.cancel') }}
+                              </button>
+                              <button
+                                type="button"
+                                :disabled="rollingBack"
+                                class="btn btn-warning btn-sm flex flex-1 items-center justify-center gap-1.5"
+                                data-test="rollback-submit"
+                                @click="confirmingRollback ? handleRollback() : (confirmingRollback = true)"
+                              >
+                                <svg
+                                  v-if="rollingBack"
+                                  class="h-3.5 w-3.5 animate-spin"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                >
+                                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                </svg>
+                                <Icon v-else name="clock" size="xs" :stroke-width="2" />
+                                <span>
+                                  {{
+                                    rollingBack
+                                      ? t('version.rollingBack')
+                                      : confirmingRollback
+                                        ? t('version.rollbackConfirm', { version: 'v' + selectedRollbackVersion })
+                                        : t('version.rollbackTo', { version: 'v' + selectedRollbackVersion })
+                                  }}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        </transition>
+                      </template>
+                    </div>
+                  </transition>
+                </div>
+              </div>
             </template>
           </div>
         </div>
@@ -384,8 +581,18 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore, useAppStore } from '@/stores'
-import { performUpdate, restartService } from '@/api/admin/system'
+import {
+  performUpdate,
+  restartService,
+  listRollbackVersions,
+  rollback as rollbackAPI,
+  type RollbackVersionInfo
+} from '@/api/admin/system'
+import { useClipboard } from '@/composables/useClipboard'
 import Icon from '@/components/icons/Icon.vue'
+
+const GITHUB_REPO = 'Wei-Shaw/sub2api'
+const DOCKER_IMAGE = 'weishaw/sub2api'
 
 const { t } = useI18n()
 
@@ -416,6 +623,46 @@ const needRestart = ref(false)
 const updateError = ref('')
 const updateSuccess = ref(false)
 const restartCountdown = ref(0)
+const successKind = ref<'update' | 'rollback'>('update')
+
+// Rollback states
+const rollbackPanelOpen = ref(false)
+const rollbackVersions = ref<RollbackVersionInfo[]>([])
+const rollbackVersionsLoading = ref(false)
+const rollbackVersionsError = ref('')
+const selectedRollbackVersion = ref('')
+const confirmingRollback = ref(false)
+const rollingBack = ref(false)
+const rollbackError = ref('')
+
+const { copied, copyToClipboard } = useClipboard()
+
+const manualTab = ref<'script' | 'docker'>('script')
+const manualTabs = computed(() => [
+  { key: 'script' as const, label: t('version.deployScript') },
+  { key: 'docker' as const, label: t('version.deployDocker') }
+])
+
+const scriptRollbackCommand = computed(() => {
+  if (!selectedRollbackVersion.value) return ''
+  const tag = `v${selectedRollbackVersion.value}`
+  return `curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/${tag}/deploy/install.sh | sudo bash -s -- rollback ${tag}`
+})
+
+const dockerRollbackCommand = computed(() => {
+  if (!selectedRollbackVersion.value) return ''
+  return [
+    `# ${t('version.dockerEditCompose')}`,
+    `image: ${DOCKER_IMAGE}:${selectedRollbackVersion.value}`,
+    '',
+    `# ${t('version.dockerRecreate')}`,
+    'docker compose up -d'
+  ].join('\n')
+})
+
+const activeManualCommand = computed(() =>
+  manualTab.value === 'docker' ? dockerRollbackCommand.value : scriptRollbackCommand.value
+)
 
 // Only show update check for release builds (binary/docker deployment)
 const isReleaseBuild = computed(() => buildType.value === 'release')
@@ -435,6 +682,7 @@ async function refreshVersion(force = true) {
   updateError.value = ''
   updateSuccess.value = false
   needRestart.value = false
+  resetRollbackState()
 
   await appStore.fetchVersion(force)
 }
@@ -448,6 +696,7 @@ async function handleUpdate() {
 
   try {
     const result = await performUpdate()
+    successKind.value = 'update'
     updateSuccess.value = true
     needRestart.value = result.need_restart
     // Clear version cache to reflect update completed
@@ -457,6 +706,81 @@ async function handleUpdate() {
     updateError.value = err.response?.data?.message || err.message || t('version.updateFailed')
   } finally {
     updating.value = false
+  }
+}
+
+function resetRollbackState() {
+  rollbackPanelOpen.value = false
+  rollbackVersions.value = []
+  rollbackVersionsError.value = ''
+  selectedRollbackVersion.value = ''
+  confirmingRollback.value = false
+  rollbackError.value = ''
+  manualTab.value = 'script'
+}
+
+async function toggleRollbackPanel() {
+  if (!isAdmin.value) return
+  rollbackPanelOpen.value = !rollbackPanelOpen.value
+  if (
+    rollbackPanelOpen.value &&
+    isReleaseBuild.value &&
+    rollbackVersions.value.length === 0 &&
+    !rollbackVersionsLoading.value
+  ) {
+    await loadRollbackVersions()
+  }
+}
+
+async function loadRollbackVersions() {
+  if (!isAdmin.value) return
+  rollbackVersionsLoading.value = true
+  rollbackVersionsError.value = ''
+  try {
+    const data = await listRollbackVersions()
+    rollbackVersions.value = (data.versions || []).slice(0, 3)
+  } catch (error: unknown) {
+    const err = error as { response?: { data?: { message?: string } }; message?: string }
+    rollbackVersionsError.value =
+      err.response?.data?.message || err.message || t('version.loadVersionsFailed')
+  } finally {
+    rollbackVersionsLoading.value = false
+  }
+}
+
+function selectRollbackVersion(version: string) {
+  if (rollingBack.value) return
+  rollbackError.value = ''
+  confirmingRollback.value = false
+  selectedRollbackVersion.value = selectedRollbackVersion.value === version ? '' : version
+}
+
+function formatPublishedAt(publishedAt: string): string {
+  if (!publishedAt) return ''
+  const date = new Date(publishedAt)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleDateString()
+}
+
+async function handleRollback() {
+  if (!isAdmin.value || rollingBack.value || !selectedRollbackVersion.value) return
+
+  rollingBack.value = true
+  rollbackError.value = ''
+
+  try {
+    const result = await rollbackAPI(selectedRollbackVersion.value)
+    successKind.value = 'rollback'
+    updateSuccess.value = true
+    needRestart.value = result.need_restart
+    confirmingRollback.value = false
+    rollbackPanelOpen.value = false
+    appStore.clearVersionCache()
+  } catch (error: unknown) {
+    const err = error as { response?: { data?: { message?: string } }; message?: string }
+    rollbackError.value = err.response?.data?.message || err.message || t('version.rollbackFailed')
+  } finally {
+    rollingBack.value = false
   }
 }
 
@@ -544,6 +868,17 @@ onBeforeUnmount(() => {
 .dropdown-leave-to {
   opacity: 0;
   transform: scale(0.95) translateY(-4px);
+}
+
+.rollback-enter-active,
+.rollback-leave-active {
+  transition: all 0.2s ease;
+}
+
+.rollback-enter-from,
+.rollback-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .line-clamp-3 {

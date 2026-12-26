@@ -324,6 +324,15 @@
               type="button"
               class="btn btn-secondary btn-sm"
               :disabled="bulkWorking"
+              data-test="bulk-set-limits-users"
+              @click="openBulkLimitsDialog"
+            >
+              {{ t('admin.users.bulk.setLimits') }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="bulkWorking"
               data-test="bulk-tag-users"
               @click="openBulkTagDialog"
             >
@@ -862,6 +871,109 @@
 
     <ConfirmDialog :show="showDeleteDialog" :title="t('admin.users.deleteUser')" :message="t('admin.users.deleteConfirm', { email: deletingUser?.email })" :danger="true" @confirm="confirmDelete" @cancel="showDeleteDialog = false" />
     <BaseDialog
+      :show="showBulkLimitsDialog"
+      :title="t('admin.users.bulk.setLimitsTitle')"
+      width="normal"
+      :close-on-click-outside="!bulkWorking"
+      :close-on-escape="!bulkWorking"
+      @close="closeBulkLimitsDialog"
+    >
+      <div class="space-y-4" data-test="bulk-limits-dialog">
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+          {{ t('admin.users.bulk.setLimitsHint', { count: selectedUserCount }) }}
+        </p>
+
+        <div
+          v-if="selectedUserCount > MAX_BULK_LIMIT_USERS"
+          class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800/50 dark:bg-red-900/20 dark:text-red-300"
+          data-test="bulk-limits-max-error"
+        >
+          {{ t('admin.users.bulk.maxSelectionExceeded', { max: MAX_BULK_LIMIT_USERS }) }}
+        </div>
+
+        <div class="space-y-3 rounded-lg border border-gray-200 p-3 dark:border-dark-700">
+          <div class="space-y-2">
+            <label class="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-200">
+              <input
+                v-model="bulkLimitsConcurrencyEnabled"
+                type="checkbox"
+                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                :disabled="bulkWorking"
+                data-test="bulk-limits-concurrency-enabled"
+              />
+              <span>{{ t('admin.users.bulk.concurrencyLabel') }}</span>
+            </label>
+            <input
+              v-model="bulkLimitsConcurrency"
+              type="number"
+              min="0"
+              step="1"
+              class="input"
+              :disabled="bulkWorking || !bulkLimitsConcurrencyEnabled"
+              :placeholder="t('admin.users.bulk.unlimitedPlaceholder')"
+              data-test="bulk-limits-concurrency-input"
+            />
+          </div>
+
+          <div class="space-y-2 border-t border-gray-100 pt-3 dark:border-dark-700">
+            <label class="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-200">
+              <input
+                v-model="bulkLimitsRpmEnabled"
+                type="checkbox"
+                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                :disabled="bulkWorking"
+                data-test="bulk-limits-rpm-enabled"
+              />
+              <span>{{ t('admin.users.bulk.rpmLimitLabel') }}</span>
+            </label>
+            <input
+              v-model="bulkLimitsRpm"
+              type="number"
+              min="0"
+              step="1"
+              class="input"
+              :disabled="bulkWorking || !bulkLimitsRpmEnabled"
+              :placeholder="t('admin.users.bulk.unlimitedPlaceholder')"
+              data-test="bulk-limits-rpm-input"
+            />
+          </div>
+        </div>
+
+        <p class="text-xs text-gray-500 dark:text-dark-400">
+          {{ t('admin.users.bulk.unlimitedHint') }}
+        </p>
+
+        <p
+          v-if="bulkLimitsError"
+          class="text-sm text-red-600 dark:text-red-400"
+          data-test="bulk-limits-error"
+        >
+          {{ bulkLimitsError }}
+        </p>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-3">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="bulkWorking"
+            @click="closeBulkLimitsDialog"
+          >
+            {{ t('common.cancel') }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="bulkWorking || selectedUserCount > MAX_BULK_LIMIT_USERS"
+            data-test="bulk-limits-submit"
+            @click="handleBulkLimitsSubmit"
+          >
+            {{ bulkWorking ? t('common.saving') : t('admin.users.bulk.setLimits') }}
+          </button>
+        </div>
+      </template>
+    </BaseDialog>
+    <BaseDialog
       :show="showBulkTagDialog"
       :title="t('admin.users.bulk.addTagsTitle')"
       width="normal"
@@ -1198,6 +1310,13 @@ const availableTags = ref<UserTag[]>([])
 const loadingTags = ref(false)
 const showBulkTagDialog = ref(false)
 const bulkTagIds = ref<number[]>([])
+const MAX_BULK_LIMIT_USERS = 1000
+const showBulkLimitsDialog = ref(false)
+const bulkLimitsConcurrencyEnabled = ref(false)
+const bulkLimitsRpmEnabled = ref(false)
+const bulkLimitsConcurrency = ref<string>('0')
+const bulkLimitsRpm = ref<string>('0')
+const bulkLimitsError = ref('')
 const bulkWorking = ref(false)
 const USER_SORT_STORAGE_KEY = 'admin-users-table-sort'
 const {
@@ -2064,6 +2183,92 @@ const openBulkTagDialog = async () => {
   bulkTagIds.value = []
   showBulkTagDialog.value = true
   await loadAvailableTags()
+}
+
+const openBulkLimitsDialog = () => {
+  if (selectedUserCount.value === 0) return
+  bulkLimitsConcurrencyEnabled.value = false
+  bulkLimitsRpmEnabled.value = false
+  bulkLimitsConcurrency.value = '0'
+  bulkLimitsRpm.value = '0'
+  bulkLimitsError.value = ''
+  showBulkLimitsDialog.value = true
+}
+
+const closeBulkLimitsDialog = () => {
+  if (bulkWorking.value) return
+  showBulkLimitsDialog.value = false
+  bulkLimitsError.value = ''
+}
+
+const parseNonNegativeInt = (raw: string | number): number | null => {
+  const str = String(raw ?? '').trim()
+  if (!/^\d+$/.test(str)) return null
+  const num = Number(str)
+  if (!Number.isSafeInteger(num) || num < 0) return null
+  return num
+}
+
+const handleBulkLimitsSubmit = async () => {
+  const userIds = [...selectedUserIds.value]
+  if (userIds.length === 0) return
+  if (userIds.length > MAX_BULK_LIMIT_USERS) {
+    bulkLimitsError.value = t('admin.users.bulk.maxSelectionExceeded', { max: MAX_BULK_LIMIT_USERS })
+    return
+  }
+  if (!bulkLimitsConcurrencyEnabled.value && !bulkLimitsRpmEnabled.value) {
+    bulkLimitsError.value = t('admin.users.bulk.limitRequired')
+    return
+  }
+
+  const payload: {
+    user_ids: number[]
+    action: 'set_limits'
+    concurrency?: number
+    rpm_limit?: number
+  } = {
+    user_ids: userIds,
+    action: 'set_limits'
+  }
+
+  if (bulkLimitsConcurrencyEnabled.value) {
+    const concurrency = parseNonNegativeInt(bulkLimitsConcurrency.value)
+    if (concurrency === null) {
+      bulkLimitsError.value = t('admin.users.bulk.invalidLimitValue')
+      return
+    }
+    payload.concurrency = concurrency
+  }
+
+  if (bulkLimitsRpmEnabled.value) {
+    const rpmLimit = parseNonNegativeInt(bulkLimitsRpm.value)
+    if (rpmLimit === null) {
+      bulkLimitsError.value = t('admin.users.bulk.invalidLimitValue')
+      return
+    }
+    payload.rpm_limit = rpmLimit
+  }
+
+  bulkLimitsError.value = ''
+  bulkWorking.value = true
+  try {
+    const result = await adminAPI.users.batchAction(payload)
+    applyBatchUserActionResult(result, userIds)
+    if (result.failed > 0) {
+      appStore.showError(t('admin.users.bulk.partialSuccess', { success: result.success, failed: result.failed }))
+    } else {
+      appStore.showSuccess(t('admin.users.bulk.setLimitsSuccess', { count: result.success }))
+    }
+    showBulkLimitsDialog.value = false
+    loadUsers()
+  } catch (error: any) {
+    const message = error.response?.data?.message || error.response?.data?.detail || t('admin.users.failedToUpdate')
+    bulkLimitsError.value = message
+    appStore.showError(message)
+    console.error('Error bulk updating user limits:', error)
+  } finally {
+    bulkWorking.value = false
+  }
 }
 
 const closeBulkTagDialog = () => {

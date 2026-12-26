@@ -169,6 +169,67 @@
 
       <!-- Subscriptions Table -->
       <template #table>
+        <div
+          v-if="selectedSubscriptionCount > 0"
+          class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-primary-50 p-3 dark:bg-primary-900/20"
+          data-test="subscription-bulk-actions"
+        >
+          <div class="flex flex-wrap items-center gap-3">
+            <span class="text-sm font-medium text-primary-900 dark:text-primary-100">
+              {{ t('admin.subscriptions.bulk.selected', { count: selectedSubscriptionCount }) }}
+            </span>
+            <span
+              v-if="selectedSubscriptionCount > MAX_BULK_SUBSCRIPTION_ACTIONS"
+              class="text-xs font-medium text-red-600 dark:text-red-400"
+            >
+              {{ t('admin.subscriptions.bulk.maxSelectionError', { max: MAX_BULK_SUBSCRIPTION_ACTIONS }) }}
+            </span>
+            <button
+              type="button"
+              class="text-xs font-medium text-primary-700 hover:text-primary-800 dark:text-primary-300 dark:hover:text-primary-200"
+              @click="toggleVisibleSubscriptions(true)"
+            >
+              {{ t('admin.subscriptions.bulk.selectCurrentPage') }}
+            </button>
+            <span class="text-gray-300 dark:text-primary-800">•</span>
+            <button
+              type="button"
+              class="text-xs font-medium text-primary-700 hover:text-primary-800 dark:text-primary-300 dark:hover:text-primary-200"
+              @click="clearSelectedSubscriptions"
+            >
+              {{ t('admin.subscriptions.bulk.clear') }}
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="selectedSubscriptionCount > MAX_BULK_SUBSCRIPTION_ACTIONS"
+              data-test="bulk-extend-subscriptions"
+              @click="openBulkSubscriptionDialog('extend')"
+            >
+              {{ t('admin.subscriptions.bulk.extendAction') }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="selectedSubscriptionCount > MAX_BULK_SUBSCRIPTION_ACTIONS"
+              data-test="bulk-reset-subscriptions"
+              @click="openBulkSubscriptionDialog('reset_quota')"
+            >
+              {{ t('admin.subscriptions.bulk.resetQuotaAction') }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              :disabled="selectedSubscriptionCount > MAX_BULK_SUBSCRIPTION_ACTIONS"
+              data-test="bulk-revoke-subscriptions"
+              @click="openBulkSubscriptionDialog('revoke')"
+            >
+              {{ t('admin.subscriptions.bulk.revokeAction') }}
+            </button>
+          </div>
+        </div>
         <DataTable
           :columns="columns"
           :data="subscriptions"
@@ -178,6 +239,26 @@
           default-sort-order="desc"
           @sort="handleSort"
         >
+          <template #header-select>
+            <input
+              type="checkbox"
+              class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+              :checked="allVisibleSubscriptionsSelected"
+              @click.stop
+              @change="handleToggleVisibleSubscriptions"
+            />
+          </template>
+
+          <template #cell-select="{ row }">
+            <input
+              type="checkbox"
+              class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+              :checked="isSubscriptionSelected(row.id)"
+              @click.stop
+              @change="toggleSubscriptionSelection(row.id)"
+            />
+          </template>
+
           <template #cell-user="{ row }">
             <div class="flex items-center gap-2">
               <div
@@ -655,6 +736,15 @@
       @confirm="confirmResetQuota"
       @cancel="showResetQuotaConfirm = false"
     />
+
+    <!-- Bulk Subscription Action Dialog -->
+    <BulkSubscriptionActionDialog
+      :show="showBulkActionDialog"
+      :action="bulkActionType"
+      :subscription-ids="selectedSubscriptionIds"
+      @close="closeBulkSubscriptionDialog"
+      @completed="handleBulkSubscriptionCompleted"
+    />
     <!-- Subscription Guide Modal -->
     <teleport to="body">
       <transition name="modal">
@@ -747,6 +837,11 @@ import type { SimpleUser } from '@/api/admin/usage'
 import type { Column } from '@/components/common/types'
 import { formatDateOnly } from '@/utils/format'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
+import { useTableSelection } from '@/composables/useTableSelection'
+import type {
+  SubscriptionBulkActionResult,
+  SubscriptionBulkActionType
+} from '@/api/admin/subscriptions'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -758,6 +853,8 @@ import Select from '@/components/common/Select.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
 import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
 import Icon from '@/components/icons/Icon.vue'
+import BulkSubscriptionActionDialog from '@/components/admin/subscription/BulkSubscriptionActionDialog.vue'
+import { MAX_BULK_SUBSCRIPTION_ACTIONS } from '@/components/admin/subscription/bulkSubscriptionOperation'
 import { getRemainingDurationParts, isOneTimeDailyQuota, type RemainingDurationParts } from '@/utils/subscriptionQuota'
 
 const { t } = useI18n()
@@ -811,6 +908,7 @@ const setUserColumnMode = (mode: 'email' | 'username') => {
 
 // All available columns
 const allColumns = computed<Column[]>(() => [
+  { key: 'select', label: '', sortable: false },
   {
     key: 'user',
     label: userColumnMode.value === 'email'
@@ -825,9 +923,9 @@ const allColumns = computed<Column[]>(() => [
   { key: 'actions', label: t('admin.subscriptions.columns.actions'), sortable: false }
 ])
 
-// Columns that can be toggled (exclude user and actions which are always visible)
+// Columns that can be toggled (exclude select, user and actions which are always visible)
 const toggleableColumns = computed(() =>
-  allColumns.value.filter(col => col.key !== 'user' && col.key !== 'actions')
+  allColumns.value.filter(col => col.key !== 'select' && col.key !== 'user' && col.key !== 'actions')
 )
 
 // Hidden columns set
@@ -880,7 +978,7 @@ const isColumnVisible = (key: string) => !hiddenColumns.has(key)
 // Filtered columns for display
 const columns = computed<Column[]>(() =>
   allColumns.value.filter(col =>
-    col.key === 'user' || col.key === 'actions' || !hiddenColumns.has(col.key)
+    col.key === 'select' || col.key === 'user' || col.key === 'actions' || !hiddenColumns.has(col.key)
   )
 )
 
@@ -900,6 +998,70 @@ const subscriptions = ref<UserSubscription[]>([])
 const groups = ref<Group[]>([])
 const loading = ref(false)
 let abortController: AbortController | null = null
+
+const {
+  selectedIds: selectedSubscriptionIds,
+  selectedCount: selectedSubscriptionCount,
+  allVisibleSelected: allVisibleSubscriptionsSelected,
+  isSelected: isSubscriptionSelected,
+  toggleVisible: toggleVisibleSubscriptions,
+  setSelectedIds: setSelectedSubscriptionIds,
+  clear: clearSelectedSubscriptions
+} = useTableSelection<UserSubscription>({
+  rows: subscriptions,
+  getId: (sub) => sub.id
+})
+
+const toggleSubscriptionSelection = (subscriptionId: number) => {
+  if (isSubscriptionSelected(subscriptionId)) {
+    setSelectedSubscriptionIds(selectedSubscriptionIds.value.filter((id) => id !== subscriptionId))
+    return
+  }
+  setSelectedSubscriptionIds([...selectedSubscriptionIds.value, subscriptionId])
+}
+
+const handleToggleVisibleSubscriptions = (event: Event) => {
+  const checked = (event.target as HTMLInputElement).checked
+  toggleVisibleSubscriptions(checked)
+}
+
+const showBulkActionDialog = ref(false)
+const bulkActionType = ref<SubscriptionBulkActionType | null>(null)
+
+const openBulkSubscriptionDialog = (action: SubscriptionBulkActionType) => {
+  if (selectedSubscriptionCount.value === 0) return
+  bulkActionType.value = action
+  showBulkActionDialog.value = true
+}
+
+const closeBulkSubscriptionDialog = () => {
+  showBulkActionDialog.value = false
+  bulkActionType.value = null
+}
+
+const handleBulkSubscriptionCompleted = (result: SubscriptionBulkActionResult) => {
+  const failedIds = result.results
+    .filter((item) => !item.success)
+    .map((item) => item.subscription_id)
+  if (failedIds.length > 0) {
+    setSelectedSubscriptionIds(failedIds)
+    appStore.showError(
+      t('admin.subscriptions.bulk.resultSummary', {
+        success: result.success_count,
+        failed: result.failed_count
+      })
+    )
+  } else {
+    clearSelectedSubscriptions()
+    appStore.showSuccess(
+      t('admin.subscriptions.bulk.resultSummary', {
+        success: result.success_count,
+        failed: result.failed_count
+      })
+    )
+  }
+  loadSubscriptions()
+}
 
 // Toolbar user filter (fuzzy search -> select user_id)
 const filterUserKeyword = ref('')

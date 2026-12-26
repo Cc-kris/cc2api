@@ -209,4 +209,45 @@ describe('admin DashboardView', () => {
     expect(wrapper.text()).toContain('40')
   })
 
+  it('toggles user usage trend metric between tokens and actual_cost', async () => {
+    const wrapper = mount(DashboardView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          LoadingSpinner: true,
+          Icon: true,
+          DateRangePicker: true,
+          Select: true,
+          ModelDistributionChart: true,
+          TokenUsageTrend: true,
+          Line: true,
+          Bar: true
+        }
+      }
+    })
+
+    await flushPromises()
+
+    expect(getUserUsageTrend).toHaveBeenCalledWith(expect.objectContaining({
+      limit: 12,
+      metric: 'tokens'
+    }))
+
+    await wrapper.get('[data-test="user-trend-metric-actual-cost"]').trigger('click')
+    await flushPromises()
+
+    expect(getUserUsageTrend).toHaveBeenLastCalledWith(expect.objectContaining({
+      limit: 12,
+      metric: 'actual_cost'
+    }))
+
+    await wrapper.get('[data-test="user-trend-metric-tokens"]').trigger('click')
+    await flushPromises()
+
+    expect(getUserUsageTrend).toHaveBeenLastCalledWith(expect.objectContaining({
+      limit: 12,
+      metric: 'tokens'
+    }))
+  })
+
 })

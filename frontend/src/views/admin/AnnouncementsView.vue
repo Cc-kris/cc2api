@@ -256,6 +256,15 @@
 
       <template #footer>
         <div class="flex justify-end gap-3">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-test="announcement-preview-button"
+            @click="openDraftPreview"
+          >
+            <Icon name="eye" size="sm" class="mr-1.5" />
+            {{ t('admin.announcements.preview') }}
+          </button>
           <button type="button" @click="closeEdit" class="btn btn-secondary">
             {{ t('common.cancel') }}
           </button>
@@ -284,6 +293,13 @@
       :announcement-id="readStatusAnnouncementId"
       @close="showReadStatusDialog = false"
     />
+
+    <!-- Draft Preview Popup -->
+    <AnnouncementPopup
+      :announcement="previewAnnouncement"
+      :preview="true"
+      @close="previewAnnouncement = null"
+    />
   </AppLayout>
 </template>
 
@@ -310,6 +326,7 @@ import Icon from '@/components/icons/Icon.vue'
 import AnnouncementTargetingEditor from '@/components/admin/announcements/AnnouncementTargetingEditor.vue'
 import AnnouncementReadStatusDialog from '@/components/admin/announcements/AnnouncementReadStatusDialog.vue'
 import AnnouncementRichTextEditor from '@/components/admin/announcements/AnnouncementRichTextEditor.vue'
+import AnnouncementPopup from '@/components/common/AnnouncementPopup.vue'
 import { announcementEditorInitialHtml, normalizeAnnouncementEditorHtml, wrapRichAnnouncementContent } from '@/utils/announcementContent'
 
 const { t } = useI18n()
@@ -667,6 +684,15 @@ async function confirmDelete() {
 // ===== Read status =====
 const showReadStatusDialog = ref(false)
 const readStatusAnnouncementId = ref<number | null>(null)
+const previewAnnouncement = ref<Pick<Announcement, 'title' | 'content' | 'created_at'> | null>(null)
+
+function openDraftPreview() {
+  previewAnnouncement.value = {
+    title: form.title,
+    content: wrapRichAnnouncementContent(normalizeAnnouncementEditorHtml(form.content)),
+    created_at: editingAnnouncement.value?.created_at || new Date().toISOString()
+  }
+}
 
 function openReadStatus(row: Announcement) {
   readStatusAnnouncementId.value = row.id
