@@ -739,7 +739,7 @@ function handleSave() {
   }
   if (form.provider_key === 'easypay') {
     const serialized = serializeEasyPayCustomMethods(customMethods.value)
-    if (serialized || props.editing?.config?.customMethods) {
+    if (props.editing || serialized) {
       filteredConfig['customMethods'] = serialized
     }
   }

@@ -158,4 +158,27 @@ describe('AdminPaymentDashboardView multi-currency', () => {
     expect(wrapper.get('[data-testid="mock-line-chart"]').text()).toContain('50')
     expect(wrapper.get('[data-testid="payment-method-chart"]').text()).toContain('stripe')
   })
+
+  it('ignores malformed array top_users and non-currency keys cleanly', async () => {
+    const stats = {
+      today_amount: [],
+      total_amount: { 'bad-key': 100 },
+      today_count: 0,
+      total_count: 0,
+      avg_amount: {},
+      pending_orders: 0,
+      daily_series: [],
+      payment_methods: [],
+      top_users: [{ user_id: 1, email: 'legacy@example.com', amount: 100 }],
+    } as unknown as DashboardStats
+    getDashboardMock.mockResolvedValue({ data: stats })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="dashboard-currency-tabs"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="stats-total-revenue"]').text()).toContain('—')
+    expect(wrapper.get('[data-testid="top-users-leaderboard"]').text()).toContain('payment.admin.noData')
+    expect(wrapper.text()).not.toContain('NaN')
+  })
 })

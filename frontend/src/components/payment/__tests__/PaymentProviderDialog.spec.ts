@@ -186,4 +186,52 @@ describe('PaymentProviderDialog payment guide', () => {
       { type: 'usdt_trc20', upstreamType: 'usdt.trc20', displayName: 'USDT TRC20' },
     ])
   })
+
+  it('explicitly submits empty customMethods when clearing all custom methods on EasyPay edit', async () => {
+    const provider = providerFactory({
+      provider_key: 'easypay',
+      name: 'EasyPay Existing',
+      supported_types: ['alipay', 'usdt_trc20'],
+      config: {
+        pid: '10001',
+        apiBase: 'https://pay.example.com',
+        customMethods: JSON.stringify([
+          { type: 'usdt_trc20', upstreamType: 'usdt.trc20', displayName: 'USDT TRC20' },
+        ]),
+      },
+    })
+    const wrapper = mountDialog({ editing: provider })
+    ;(wrapper.vm as unknown as { loadProvider: (provider: ProviderInstance) => void }).loadProvider(provider)
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="custom-method-type-0"]').exists()).toBe(true)
+    const deleteBtn = wrapper.get('[data-testid="easypay-custom-methods-editor"] button[title="common.delete"]')
+    await deleteBtn.trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="custom-method-type-0"]').exists()).toBe(false)
+
+    await wrapper.find('form').trigger('submit.prevent')
+    const payload = wrapper.emitted('save')?.[0]?.[0] as { config: Record<string, string>; supported_types: string[] }
+    expect(payload.config.customMethods).toBe('')
+    expect(payload.supported_types).toEqual(['alipay'])
+  })
+
+  it('explicitly submits empty customMethods on EasyPay edit even when editing.config lacked the key', async () => {
+    const provider = providerFactory({
+      provider_key: 'easypay',
+      name: 'EasyPay NoCustomKey',
+      supported_types: ['alipay'],
+      config: {
+        pid: '10002',
+        apiBase: 'https://pay.example.com',
+      },
+    })
+    const wrapper = mountDialog({ editing: provider })
+    ;(wrapper.vm as unknown as { loadProvider: (provider: ProviderInstance) => void }).loadProvider(provider)
+    await nextTick()
+
+    await wrapper.find('form').trigger('submit.prevent')
+    const payload = wrapper.emitted('save')?.[0]?.[0] as { config: Record<string, string> }
+    expect(payload.config).toHaveProperty('customMethods', '')
+  })
 })
