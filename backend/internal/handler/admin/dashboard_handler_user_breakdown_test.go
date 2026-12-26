@@ -246,12 +246,33 @@ func TestGetUserBreakdown_RequestTypeValidationAndSortBy(t *testing.T) {
 	}
 	router := newUserBreakdownRouter(repo)
 
-	// Invalid request_type returns 400.
-	badReq := httptest.NewRequest(http.MethodGet,
-		"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type=bogus", nil)
-	badRec := httptest.NewRecorder()
-	router.ServeHTTP(badRec, badReq)
-	require.Equal(t, http.StatusBadRequest, badRec.Code)
+	// Invalid request_type strings and out-of-range integers return 400 (P2-5).
+	for _, bad := range []string{"bogus", "-1", "5", "99"} {
+		badReq := httptest.NewRequest(http.MethodGet,
+			"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type="+bad, nil)
+		badRec := httptest.NewRecorder()
+		router.ServeHTTP(badRec, badReq)
+		require.Equal(t, http.StatusBadRequest, badRec.Code, "request_type=%s must be rejected", bad)
+	}
+
+	// Legacy numeric request_type values (0..4) remain accepted (P2-5).
+	for _, tc := range []struct {
+		raw  string
+		want int16
+	}{
+		{"0", int16(service.RequestTypeUnknown)},
+		{"1", int16(service.RequestTypeSync)},
+		{"2", int16(service.RequestTypeStream)},
+		{"3", int16(service.RequestTypeWSV2)},
+	} {
+		numReq := httptest.NewRequest(http.MethodGet,
+			"/admin/dashboard/user-breakdown?start_date=2026-03-01&end_date=2026-03-16&request_type="+tc.raw, nil)
+		numRec := httptest.NewRecorder()
+		router.ServeHTTP(numRec, numReq)
+		require.Equal(t, http.StatusOK, numRec.Code, "numeric request_type=%s", tc.raw)
+		require.NotNil(t, repo.capturedDim.RequestType)
+		require.Equal(t, tc.want, *repo.capturedDim.RequestType)
+	}
 
 	// Valid request_type + sort_by forwarded and token breakdown serialized.
 	okReq := httptest.NewRequest(http.MethodGet,

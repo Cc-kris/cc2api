@@ -69,7 +69,7 @@ func (s *S3BackupStore) Upload(ctx context.Context, key string, body io.Reader, 
 // Cloudflare R2 and OSS-compatible endpoints alike, while allowing a failed
 // part to be retried without rewriting the completed parts.
 func backupPartObjectKey(key string, partNo int) string {
-	return fmt.Sprintf("%s.part-%05d", key, partNo)
+	return service.BackupPartObjectKey(key, partNo)
 }
 
 // maxBackupPartBytes bounds the amount of memory a single backup part may

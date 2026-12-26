@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -717,7 +718,7 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		}
 	}
 	if v := strings.TrimSpace(c.Query("request_type")); v != "" {
-		parsed, err := service.ParseUsageRequestType(v)
+		parsed, err := parseDashboardUsageRequestType(v)
 		if err != nil {
 			response.BadRequest(c, err.Error())
 			return
@@ -768,6 +769,21 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		"start_date": startTime.Format("2006-01-02"),
 		"end_date":   endTime.Add(-24 * time.Hour).Format("2006-01-02"),
 	})
+}
+
+// parseDashboardUsageRequestType accepts both canonical string enums (e.g. "sync", "stream",
+// "ws_v2", "unknown", "cyber_blocked") and legacy numeric codes (0..4), rejecting invalid
+// strings and out-of-range integers.
+func parseDashboardUsageRequestType(raw string) (service.RequestType, error) {
+	if parsed, err := service.ParseUsageRequestType(raw); err == nil {
+		return parsed, nil
+	}
+	if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 16); err == nil {
+		if n >= int64(service.RequestTypeUnknown) && n <= int64(service.RequestTypeCyberBlocked) {
+			return service.RequestType(n), nil
+		}
+	}
+	return service.RequestTypeUnknown, fmt.Errorf("invalid request_type %q", raw)
 }
 
 // parseOptionalBoolDashboardFilter parses an optional boolean dashboard filter.

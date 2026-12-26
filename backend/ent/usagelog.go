@@ -146,6 +146,8 @@ type UsageLog struct {
 	VideoTaskID *string `json:"video_task_id,omitempty"`
 	// CacheTTLOverridden holds the value of the "cache_ttl_overridden" field.
 	CacheTTLOverridden bool `json:"cache_ttl_overridden,omitempty"`
+	// LongContextBillingApplied holds the value of the "long_context_billing_applied" field.
+	LongContextBillingApplied bool `json:"long_context_billing_applied,omitempty"`
 	// 上游响应声明的模型
 	UpstreamResponseModel *string `json:"upstream_response_model,omitempty"`
 	// 上游响应模型与发送模型是否不一致；NULL 表示未观测
@@ -245,7 +247,7 @@ func (*UsageLog) scanValues(columns []string) ([]any, error) {
 			values[i] = &sql.NullScanner{S: new(decimal.Decimal)}
 		case usagelog.FieldSalesPricingSnapshot, usagelog.FieldSalesPricingShadowSnapshot, usagelog.FieldImageSizeBreakdown:
 			values[i] = new([]byte)
-		case usagelog.FieldStream, usagelog.FieldCacheTTLOverridden, usagelog.FieldUpstreamModelMismatch:
+		case usagelog.FieldStream, usagelog.FieldCacheTTLOverridden, usagelog.FieldLongContextBillingApplied, usagelog.FieldUpstreamModelMismatch:
 			values[i] = new(sql.NullBool)
 		case usagelog.FieldInputCost, usagelog.FieldOutputCost, usagelog.FieldImageInputCost, usagelog.FieldCacheCreationCost, usagelog.FieldCacheReadCost, usagelog.FieldTotalCost, usagelog.FieldActualCost, usagelog.FieldRateMultiplier, usagelog.FieldAccountRateMultiplier:
 			values[i] = new(sql.NullFloat64)
@@ -681,6 +683,12 @@ func (_m *UsageLog) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.CacheTTLOverridden = value.Bool
 			}
+		case usagelog.FieldLongContextBillingApplied:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field long_context_billing_applied", values[i])
+			} else if value.Valid {
+				_m.LongContextBillingApplied = value.Bool
+			}
 		case usagelog.FieldUpstreamResponseModel:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field upstream_response_model", values[i])
@@ -1031,6 +1039,9 @@ func (_m *UsageLog) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("cache_ttl_overridden=")
 	builder.WriteString(fmt.Sprintf("%v", _m.CacheTTLOverridden))
+	builder.WriteString(", ")
+	builder.WriteString("long_context_billing_applied=")
+	builder.WriteString(fmt.Sprintf("%v", _m.LongContextBillingApplied))
 	builder.WriteString(", ")
 	if v := _m.UpstreamResponseModel; v != nil {
 		builder.WriteString("upstream_response_model=")

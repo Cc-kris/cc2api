@@ -789,21 +789,28 @@ func derefString(value *string) string {
 const maxUserErrorMessageRunes = 300
 
 var (
-	userErrorBearerPattern = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
-	userErrorKeyPattern    = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AQ\.Ab[0-9A-Za-z._-]{8,})\b`)
-	userErrorSecretKV      = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|authorization|secret|password)\s*[:=]\s*[^\s,;'"&]+`)
+	userErrorBearerPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	userErrorKeyPattern    = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AQ\.Ab[0-9A-Za-z._-]{8,}|ghp_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	userErrorJSONSecret    = regexp.MustCompile(`(?i)"(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|secret|client[_-]?secret|password|passwd|private[_-]?key|cookie|session[_-]?id|x-api-key)"\s*:\s*("[^"]*"|[^\s,}\]]+)`)
+	userErrorSecretKV      = regexp.MustCompile(`(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|secret|client[_-]?secret|password|passwd|private[_-]?key|cookie|session[_-]?id|x-api-key)\s*[:=]\s*[^\s,;'"&}\]]+`)
+	userErrorJSONInternal  = regexp.MustCompile(`(?i)"(account[_-]?id|account[_-]?name|channel[_-]?id|channel[_-]?name|proxy[_-]?id|pool[_-]?id|upstream[_-]?(?:account|channel|host|url|endpoint|request[_-]?id))"\s*:\s*("[^"]*"|[^\s,}\]]+)`)
+	userErrorInternalKV    = regexp.MustCompile(`(?i)\b(account[_-]?id|account[_-]?name|account|channel[_-]?id|channel[_-]?name|channel|proxy[_-]?id|pool[_-]?id|upstream[_-]?(?:account|channel|host|url|endpoint|request[_-]?id))\s*[:=#]\s*[^\s,;'"&}\]]+`)
 )
 
-// SanitizeUserErrorMessage redacts credential-like fragments, collapses control
-// characters, and truncates the message to at most 300 runes.
+// SanitizeUserErrorMessage redacts credential-like fragments, JSON secrets, and
+// internal account/channel identifiers, collapses control characters, and
+// truncates the message to at most 300 runes.
 func SanitizeUserErrorMessage(raw string) string {
 	msg := strings.TrimSpace(raw)
 	if msg == "" {
 		return ""
 	}
-	msg = userErrorBearerPattern.ReplaceAllString(msg, "Bearer [REDACTED]")
+	msg = userErrorBearerPattern.ReplaceAllString(msg, "$1 [REDACTED]")
 	msg = userErrorKeyPattern.ReplaceAllString(msg, "[REDACTED]")
+	msg = userErrorJSONSecret.ReplaceAllString(msg, `"$1":"[REDACTED]"`)
 	msg = userErrorSecretKV.ReplaceAllString(msg, "$1=[REDACTED]")
+	msg = userErrorJSONInternal.ReplaceAllString(msg, `"$1":"[REDACTED]"`)
+	msg = userErrorInternalKV.ReplaceAllString(msg, "$1=[REDACTED]")
 
 	var b strings.Builder
 	b.Grow(len(msg))
@@ -836,14 +843,26 @@ func UserErrorRequestFromService(e *service.OpsErrorLog) *UserErrorRequest {
 	if model == "" {
 		model = strings.TrimSpace(e.Model)
 	}
+	// Strictly use client-facing status code (never fall back to upstream StatusCode).
 	statusCode := e.ClientStatusCode
-	if statusCode <= 0 {
-		statusCode = e.StatusCode
+	// Always map through the user-facing category whitelist so admin categories
+	// (e.g. account_pool, platform_error) never leak or drift from user filters.
+	category := service.MapUserErrorCategory(e.Phase, e.Type)
+
+	// Return safe generic user-facing messages for internal/upstream/routing failures
+	// instead of raw diagnostic text.
+	var message string
+	switch category {
+	case "upstream":
+		message = "Upstream service error, please try again later"
+	case "internal":
+		message = "Internal server error, please try again later"
+	case "service_unavailable":
+		message = "Service temporarily unavailable, please try again later"
+	default:
+		message = SanitizeUserErrorMessage(e.Message)
 	}
-	category := strings.TrimSpace(e.ErrorCategory)
-	if category == "" {
-		category = service.MapUserErrorCategory(e.Phase, e.Type)
-	}
+
 	return &UserErrorRequest{
 		ID:            e.ID,
 		CreatedAt:     e.CreatedAt,
@@ -854,7 +873,7 @@ func UserErrorRequestFromService(e *service.OpsErrorLog) *UserErrorRequest {
 		StatusCode:    statusCode,
 		ErrorCategory: category,
 		DurationMs:    e.DurationMs,
-		Message:       SanitizeUserErrorMessage(e.Message),
+		Message:       message,
 	}
 }
 

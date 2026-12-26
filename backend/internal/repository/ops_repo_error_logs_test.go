@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -411,4 +412,75 @@ func TestListUnifiedErrorsOutOfRangePageKeepsTotal(t *testing.T) {
 	require.Empty(t, got.Items)
 	require.Equal(t, 3, got.Total)
 	require.Equal(t, 999, got.Page)
+}
+
+func TestOpsRepository_GetUserErrorLogByID_StrictSQLIsolation(t *testing.T) {
+	createdAt := time.Date(2026, 9, 15, 10, 0, 0, 0, time.UTC)
+
+	t.Run("matching owned client error returns user-safe fields", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := &opsRepository{db: db}
+
+		rows := sqlmock.NewRows([]string{
+			"id", "created_at", "error_phase", "error_type", "status_code",
+			"model", "requested_model", "error_message", "user_id",
+			"api_key_id", "api_key_name", "group_id", "group_name",
+			"duration_ms", "auth_latency_ms", "routing_latency_ms", "upstream_latency_ms", "response_latency_ms",
+		}).AddRow(
+			int64(42), createdAt, "request", "rate_limit_error", int64(429),
+			"claude-sonnet-4-20250514", "claude-sonnet-4", "too many requests", int64(100),
+			int64(55), "prod-key", int64(7), "vip",
+			int64(180), nil, nil, nil, nil,
+		)
+
+		mock.ExpectQuery(`(?s)SELECT\s+e\.id,.*FROM ops_error_logs e\s+LEFT JOIN api_keys ak ON e\.api_key_id = ak\.id\s+LEFT JOIN groups g ON e\.group_id = g\.id\s+WHERE e\.id = \$1\s+AND e\.user_id = \$2\s+AND COALESCE\(e\.status_code, 0\) >= 400\s+AND COALESCE\(e\.is_count_tokens, false\) = false\s+LIMIT 1`).
+			WithArgs(int64(42), int64(100)).
+			WillReturnRows(rows)
+
+		got, err := repo.GetUserErrorLogByID(context.Background(), 100, 42)
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+		require.NotNil(t, got)
+		require.Equal(t, int64(42), got.ID)
+		require.Equal(t, 429, got.ClientStatusCode)
+		require.Equal(t, 429, got.StatusCode)
+		require.Equal(t, "rate_limit", got.ErrorCategory)
+		require.Equal(t, "prod-key", got.APIKeyName)
+		require.Empty(t, got.ErrorBody)
+		require.Nil(t, got.AccountID)
+	})
+
+	t.Run("cross-user or status_code=0 or is_count_tokens=true returns sql.ErrNoRows", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := &opsRepository{db: db}
+
+		mock.ExpectQuery(`(?s)WHERE e\.id = \$1\s+AND e\.user_id = \$2\s+AND COALESCE\(e\.status_code, 0\) >= 400\s+AND COALESCE\(e\.is_count_tokens, false\) = false`).
+			WithArgs(int64(99), int64(100)).
+			WillReturnError(sql.ErrNoRows)
+
+		got, err := repo.GetUserErrorLogByID(context.Background(), 100, 99)
+		require.Nil(t, got)
+		require.ErrorIs(t, err, sql.ErrNoRows)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestBuildUserScopedOpsErrorLogsWhere_UserCategoryOtherAndNoAdminCategory(t *testing.T) {
+	uid := int64(100)
+	where, args := buildUserScopedOpsErrorLogsWhere(&service.OpsErrorLogFilter{
+		UserID:            &uid,
+		UserScoped:        true,
+		UserCategoryOther: true,
+		Category:          "business_limited", // must be ignored in user-scoped queries
+	})
+	require.Contains(t, where, "e.user_id = $1")
+	require.Contains(t, where, "COALESCE(e.status_code, 0) >= 400")
+	require.Contains(t, where, "COALESCE(e.is_count_tokens, false) = false")
+	require.Contains(t, where, "NOT (LOWER(COALESCE(e.error_phase, '')) IN")
+	require.NotContains(t, where, "is_business_limited")
+	require.Equal(t, []any{int64(100)}, args)
 }

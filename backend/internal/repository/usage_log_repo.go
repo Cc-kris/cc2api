@@ -31,7 +31,7 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, group_id, subscription_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, video_task_id, service_tier, reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, created_at, upstream_cost_multiplier, sales_model, sales_pricing_effective_model, sales_pricing_legacy_source, sales_pricing_version, sales_pricing_source, sales_pricing_checksum, sales_pricing_snapshot, sales_pricing_shadow_snapshot, sales_pricing_shadow_delta, usage_list_value, upstream_multiplier_change_id, upstream_multiplier_source, upstream_multiplier_effective_at, account_finance_profile_id, image_input_tokens, image_input_cost, upstream_response_model, upstream_model_mismatch, session_id, requested_reasoning_effort, upstream_request_id, native_compaction_v2"
+const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, group_id, subscription_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, video_task_id, service_tier, reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, created_at, upstream_cost_multiplier, sales_model, sales_pricing_effective_model, sales_pricing_legacy_source, sales_pricing_version, sales_pricing_source, sales_pricing_checksum, sales_pricing_snapshot, sales_pricing_shadow_snapshot, sales_pricing_shadow_delta, usage_list_value, upstream_multiplier_change_id, upstream_multiplier_source, upstream_multiplier_effective_at, account_finance_profile_id, image_input_tokens, image_input_cost, upstream_response_model, upstream_model_mismatch, session_id, requested_reasoning_effort, upstream_request_id, native_compaction_v2, long_context_billing_applied"
 
 // usageLogInsertArgTypes must stay in the same order as:
 //  1. prepareUsageLogInsert().args
@@ -119,6 +119,7 @@ var usageLogInsertArgTypes = [...]string{
 	"text",    // requested_reasoning_effort
 	"text",    // upstream_request_id
 	"boolean", // native_compaction_v2
+	"boolean", // long_context_billing_applied
 
 }
 
@@ -597,7 +598,8 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			session_id,
 			requested_reasoning_effort,
 			upstream_request_id,
-			native_compaction_v2
+			native_compaction_v2,
+			long_context_billing_applied
 
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
@@ -607,7 +609,7 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			$18, $19, $20, $21, $22, $23,
 			$24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54,
 			$55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69,
-			$70, $71, $72, $73, $74, $75, $76, $77
+			$70, $71, $72, $73, $74, $75, $76, $77, $78
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 		RETURNING id, created_at
@@ -1075,7 +1077,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			session_id,
 			requested_reasoning_effort,
 			upstream_request_id,
-			native_compaction_v2
+			native_compaction_v2,
+			long_context_billing_applied
 
 		) AS (VALUES `)
 
@@ -1184,7 +1187,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				session_id,
 				requested_reasoning_effort,
 				upstream_request_id,
-				native_compaction_v2
+				native_compaction_v2,
+				long_context_billing_applied
 
 			)
 			SELECT
@@ -1264,7 +1268,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				session_id,
 				requested_reasoning_effort,
 				upstream_request_id,
-				native_compaction_v2
+				native_compaction_v2,
+				long_context_billing_applied
 
 			FROM input
 			ON CONFLICT (request_id, api_key_id) DO NOTHING
@@ -1384,7 +1389,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			session_id,
 			requested_reasoning_effort,
 			upstream_request_id,
-			native_compaction_v2
+			native_compaction_v2,
+			long_context_billing_applied
 
 		) AS (VALUES `)
 
@@ -1490,7 +1496,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			session_id,
 			requested_reasoning_effort,
 			upstream_request_id,
-			native_compaction_v2
+			native_compaction_v2,
+			long_context_billing_applied
 
 		)
 		SELECT
@@ -1570,7 +1577,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			session_id,
 			requested_reasoning_effort,
 			upstream_request_id,
-			native_compaction_v2
+			native_compaction_v2,
+			long_context_billing_applied
 
 		FROM input
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
@@ -1658,7 +1666,8 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			session_id,
 			requested_reasoning_effort,
 			upstream_request_id,
-			native_compaction_v2
+			native_compaction_v2,
+			long_context_billing_applied
 
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
@@ -1668,7 +1677,7 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			$18, $19, $20, $21, $22, $23,
 			$24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54,
 			$55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69,
-			$70, $71, $72, $73, $74, $75, $76, $77
+			$70, $71, $72, $73, $74, $75, $76, $77, $78
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 	`, prepared.args...)
@@ -1805,6 +1814,7 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 			nullString(log.RequestedReasoningEffort),
 			nullString(log.UpstreamRequestID),
 			log.NativeCompactionV2,
+			log.LongContextBillingApplied,
 		},
 	}
 }
@@ -5133,6 +5143,7 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		auditRequestedEffort          sql.NullString
 		auditUpstreamRequestID        sql.NullString
 		nativeCompactionV2            bool
+		longContextBillingApplied     bool
 	)
 
 	if err := scanner.Scan(
@@ -5214,6 +5225,7 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		&auditRequestedEffort,
 		&auditUpstreamRequestID,
 		&nativeCompactionV2,
+		&longContextBillingApplied,
 	); err != nil {
 		return nil, err
 	}
@@ -5281,6 +5293,7 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 	log.Stream = stream
 	log.OpenAIWSMode = openaiWSMode
 	log.NativeCompactionV2 = nativeCompactionV2
+	log.LongContextBillingApplied = longContextBillingApplied
 	log.RequestType = log.EffectiveRequestType()
 	log.Stream, log.OpenAIWSMode = service.ApplyLegacyRequestFields(log.RequestType, stream, openaiWSMode)
 

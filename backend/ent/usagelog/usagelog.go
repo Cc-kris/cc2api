@@ -136,6 +136,8 @@ const (
 	FieldVideoTaskID = "video_task_id"
 	// FieldCacheTTLOverridden holds the string denoting the cache_ttl_overridden field in the database.
 	FieldCacheTTLOverridden = "cache_ttl_overridden"
+	// FieldLongContextBillingApplied holds the string denoting the long_context_billing_applied field in the database.
+	FieldLongContextBillingApplied = "long_context_billing_applied"
 	// FieldUpstreamResponseModel holds the string denoting the upstream_response_model field in the database.
 	FieldUpstreamResponseModel = "upstream_response_model"
 	// FieldUpstreamModelMismatch holds the string denoting the upstream_model_mismatch field in the database.
@@ -261,6 +263,7 @@ var Columns = []string{
 	FieldVideoResolution,
 	FieldVideoTaskID,
 	FieldCacheTTLOverridden,
+	FieldLongContextBillingApplied,
 	FieldUpstreamResponseModel,
 	FieldUpstreamModelMismatch,
 	FieldSessionID,
@@ -364,6 +367,8 @@ var (
 	VideoTaskIDValidator func(string) error
 	// DefaultCacheTTLOverridden holds the default value on creation for the "cache_ttl_overridden" field.
 	DefaultCacheTTLOverridden bool
+	// DefaultLongContextBillingApplied holds the default value on creation for the "long_context_billing_applied" field.
+	DefaultLongContextBillingApplied bool
 	// UpstreamResponseModelValidator is a validator for the "upstream_response_model" field. It is called by the builders before save.
 	UpstreamResponseModelValidator func(string) error
 	// SessionIDValidator is a validator for the "session_id" field. It is called by the builders before save.
@@ -672,6 +677,11 @@ func ByVideoTaskID(opts ...sql.OrderTermOption) OrderOption {
 // ByCacheTTLOverridden orders the results by the cache_ttl_overridden field.
 func ByCacheTTLOverridden(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCacheTTLOverridden, opts...).ToFunc()
+}
+
+// ByLongContextBillingApplied orders the results by the long_context_billing_applied field.
+func ByLongContextBillingApplied(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldLongContextBillingApplied, opts...).ToFunc()
 }
 
 // ByUpstreamResponseModel orders the results by the upstream_response_model field.

@@ -513,6 +513,23 @@ func (s *BackupService) runScheduledBackup() {
 	}
 }
 
+// BackupPartObjectKey returns the deterministic object-store key for a backup part.
+// Both S3 upload/download and manifest persistence/cleanup share this exact format.
+func BackupPartObjectKey(baseKey string, partNo int) string {
+	return fmt.Sprintf("%s.part-%05d", baseKey, partNo)
+}
+
+// resolveBackupPartObjectKey resolves the actual S3 object key for a manifest part.
+// Handles both new manifests (which store "<baseKey>.part-00001") and legacy manifests
+// (where ObjectKey was stored empty or equal to the base aggregate key).
+func resolveBackupPartObjectKey(baseKey string, part BackupManifestPart) string {
+	objKey := strings.TrimSpace(part.ObjectKey)
+	if objKey == "" || objKey == baseKey {
+		return BackupPartObjectKey(baseKey, part.PartNo)
+	}
+	return objKey
+}
+
 // uploadManifested streams a gzip stream into independently persisted parts.
 // Existing single-object uploads remain readable through Download fallback.
 func (s *BackupService) uploadManifested(ctx context.Context, store BackupObjectStore, backupID, key string, body io.Reader) (int64, string, error) {
@@ -559,10 +576,11 @@ func (s *BackupService) uploadManifested(ctx context.Context, store BackupObject
 					continue
 				}
 			}
+			partKey := BackupPartObjectKey(key, partNo)
 			sz, digest, err := store.UploadPart(ctx, key, partNo, bytes.NewReader(part), "application/gzip")
 			if err != nil {
 				msg := err.Error()
-				partErr := s.backupRepo.UpsertBackupManifestPart(ctx, BackupManifestPart{BackupID: backupID, PartNo: partNo, ObjectKey: key, Status: "failed", ErrorMessage: &msg})
+				partErr := s.backupRepo.UpsertBackupManifestPart(ctx, BackupManifestPart{BackupID: backupID, PartNo: partNo, ObjectKey: partKey, Status: "failed", ErrorMessage: &msg})
 				manifestErr := s.backupRepo.UpdateBackupManifest(ctx, backupID, "failed", total, "", &msg, nil)
 				if partErr != nil {
 					return total, "", fmt.Errorf("upload part: %w; persist failed part: %v", err, partErr)
@@ -574,7 +592,7 @@ func (s *BackupService) uploadManifested(ctx context.Context, store BackupObject
 			}
 			_, _ = hash.Write(part)
 			total += sz
-			if err := s.backupRepo.UpsertBackupManifestPart(ctx, BackupManifestPart{BackupID: backupID, PartNo: partNo, ObjectKey: key, SizeBytes: sz, SHA256: digest, Status: "complete"}); err != nil {
+			if err := s.backupRepo.UpsertBackupManifestPart(ctx, BackupManifestPart{BackupID: backupID, PartNo: partNo, ObjectKey: partKey, SizeBytes: sz, SHA256: digest, Status: "complete"}); err != nil {
 				return total, digest, err
 			}
 			partNo++
@@ -1513,29 +1531,45 @@ func (s *BackupService) deleteS3Object(ctx context.Context, backupID, key string
 		return err
 	}
 	var deleteErr error
+	deletedKeys := make(map[string]struct{})
+	deleteOnce := func(objKey string) {
+		if objKey == "" {
+			return
+		}
+		if _, done := deletedKeys[objKey]; done {
+			return
+		}
+		deletedKeys[objKey] = struct{}{}
+		if err := objectStore.Delete(ctx, objKey); err != nil {
+			deleteErr = errors.Join(deleteErr, err)
+		}
+	}
 	if s.backupRepo != nil {
 		manifest, manifestErr := s.backupRepo.GetBackupManifest(ctx, backupID)
 		if manifestErr != nil {
 			return manifestErr
 		}
 		if manifest != nil {
+			baseKey := key
+			if baseKey == "" {
+				baseKey = manifest.ObjectKey
+			}
 			parts, partsErr := s.backupRepo.ListBackupManifestParts(ctx, backupID)
 			if partsErr != nil {
 				return partsErr
 			}
 			for _, part := range parts {
-				partKey := part.ObjectKey
-				if partKey == "" {
-					partKey = fmt.Sprintf("%s.part-%05d", key, part.PartNo)
+				partKey := resolveBackupPartObjectKey(baseKey, part)
+				if manifest.ObjectKey != "" && partKey == manifest.ObjectKey {
+					partKey = BackupPartObjectKey(manifest.ObjectKey, part.PartNo)
 				}
-				if err := objectStore.Delete(ctx, partKey); err != nil {
-					deleteErr = errors.Join(deleteErr, err)
-				}
+				deleteOnce(partKey)
+			}
+			if manifest.ObjectKey != "" && manifest.ObjectKey != key {
+				deleteOnce(manifest.ObjectKey)
 			}
 		}
 	}
-	if err := objectStore.Delete(ctx, key); err != nil {
-		deleteErr = errors.Join(deleteErr, err)
-	}
+	deleteOnce(key)
 	return deleteErr
 }

@@ -29,6 +29,7 @@ func TestV10MigrationsLedgerEmbedAndChecksums(t *testing.T) {
 		{name: "349_v10_settings_seed.sql", nonTx: false},
 		{name: "350_subscription_plan_currency.sql", nonTx: false},
 		{name: "351_usage_logs_api_key_latest_ip_notx.sql", nonTx: true},
+		{name: "352_add_usage_logs_long_context_billing_applied.sql", nonTx: false},
 	}
 
 	seenChecksums := make(map[string]string, len(want))
@@ -59,10 +60,10 @@ func TestV10MigrationsLedgerEmbedAndChecksums(t *testing.T) {
 		}
 	}
 
-	// 352-359 remain reserved and unused per V10 tech-design Section 4.
+	// 353-359 remain reserved and unused per V10 tech-design Section 4.
 	for _, entry := range entries {
 		name := entry.Name()
-		for n := 352; n <= 359; n++ {
+		for n := 353; n <= 359; n++ {
 			prefix := fmt.Sprintf("%d_", n)
 			require.Falsef(t, strings.HasPrefix(name, prefix), "reserved migration number %d used by %s", n, name)
 		}
@@ -239,6 +240,14 @@ func TestV10Migration351UsageLogsAPIKeyLatestIPShape(t *testing.T) {
 	require.Contains(t, sqlText, "WHERE ip_address IS NOT NULL AND ip_address <> ''")
 }
 
+func TestV10Migration352UsageLogsLongContextBillingAppliedShape(t *testing.T) {
+	raw, err := FS.ReadFile("352_add_usage_logs_long_context_billing_applied.sql")
+	require.NoError(t, err)
+
+	sqlText := strings.ToLower(strings.Join(strings.Fields(string(raw)), " "))
+	require.Contains(t, sqlText, "alter table usage_logs add column if not exists long_context_billing_applied boolean not null default false")
+}
+
 func TestV10GeneratedEntSchemaMatchesMigrationContract(t *testing.T) {
 	paymentOrderCols := make(map[string]struct {
 		nullable   bool
@@ -288,4 +297,15 @@ func TestV10GeneratedEntSchemaMatchesMigrationContract(t *testing.T) {
 		require.Equal(t, "varchar(3)", col.SchemaType[dialect.Postgres])
 	}
 	require.True(t, foundCurrency, "subscription_plans must contain currency column")
+
+	var foundLongContext bool
+	for _, col := range entmigrate.UsageLogsColumns {
+		if col.Name != "long_context_billing_applied" {
+			continue
+		}
+		foundLongContext = true
+		require.False(t, col.Nullable)
+		require.Equal(t, false, col.Default)
+	}
+	require.True(t, foundLongContext, "usage_logs must contain long_context_billing_applied column")
 }

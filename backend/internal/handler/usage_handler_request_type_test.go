@@ -90,6 +90,9 @@ func newUserUsageRequestTypeTestRouter(repo *userUsageRepoCapture) *gin.Engine {
 		c.Next()
 	})
 	router.GET("/usage", handler.List)
+	router.GET("/usage/stats", handler.Stats)
+	router.GET("/usage/dashboard/trend", handler.DashboardTrend)
+	router.GET("/usage/dashboard/models", handler.DashboardModels)
 	router.GET("/usage/dashboard/snapshot-v2", handler.DashboardSnapshotV2)
 	return router
 }
@@ -279,4 +282,84 @@ func TestUserUsageSnapshotV2_RejectsInvalidModelSourceAndRequestType(t *testing.
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
 		require.Equal(t, http.StatusBadRequest, rec.Code, url)
 	}
+}
+
+func TestUserUsageStats_DefaultRangeIsToday(t *testing.T) {
+	// P2-2: /usage/stats with no dates and no period must default to today (not 7 days).
+	repo := &userUsageRepoCapture{}
+	router := newUserUsageRequestTypeTestRouter(repo)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage/stats?timezone=UTC", nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NotNil(t, repo.statsFilters.StartTime)
+	require.NotNil(t, repo.statsFilters.EndTime)
+
+	nowUTC := time.Now().UTC()
+	todayStart := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	require.Equal(t, todayStart, repo.statsFilters.StartTime.UTC())
+	require.True(t, repo.statsFilters.EndTime.UTC().Sub(todayStart) < 24*time.Hour)
+}
+
+func TestUserUsageSnapshotV2_InclusiveEndDateTodayAndDST(t *testing.T) {
+	// P2-3: period=today must return today's end_date (not yesterday), and DST transition
+	// days (23-hour spring-forward in America/New_York) must return the exact calendar date.
+	repo := &userUsageRepoCapture{}
+	router := newUserUsageRequestTypeTestRouter(repo)
+
+	t.Run("period=today returns today as end_date", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage/dashboard/snapshot-v2?period=today&timezone=UTC", nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var resp struct {
+			Data struct {
+				StartDate string `json:"start_date"`
+				EndDate   string `json:"end_date"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		today := time.Now().UTC().Format("2006-01-02")
+		require.Equal(t, today, resp.Data.StartDate)
+		require.Equal(t, today, resp.Data.EndDate)
+	})
+
+	t.Run("DST spring-forward day keeps exact inclusive end_date across trend/models/snapshot-v2", func(t *testing.T) {
+		for _, path := range []string{
+			"/usage/dashboard/snapshot-v2?start_date=2026-03-08&end_date=2026-03-08&timezone=America/New_York",
+			"/usage/dashboard/trend?start_date=2026-03-08&end_date=2026-03-08&timezone=America/New_York",
+			"/usage/dashboard/models?start_date=2026-03-08&end_date=2026-03-08&timezone=America/New_York",
+		} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusOK, rec.Code, path)
+
+			var resp struct {
+				Data struct {
+					StartDate string `json:"start_date"`
+					EndDate   string `json:"end_date"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, "2026-03-08", resp.Data.StartDate, path)
+			require.Equal(t, "2026-03-08", resp.Data.EndDate, path)
+		}
+	})
+
+	t.Run("default dashboard range spans 7 calendar days including today", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage/dashboard/snapshot-v2?timezone=UTC", nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var resp struct {
+			Data struct {
+				StartDate string `json:"start_date"`
+				EndDate   string `json:"end_date"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		nowUTC := time.Now().UTC()
+		require.Equal(t, nowUTC.AddDate(0, 0, -6).Format("2006-01-02"), resp.Data.StartDate)
+		require.Equal(t, nowUTC.Format("2006-01-02"), resp.Data.EndDate)
+	})
 }

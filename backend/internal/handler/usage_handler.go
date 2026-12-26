@@ -19,10 +19,19 @@ import (
 
 const maxUserErrorRequestRangeDays = 30
 
+type userUsageRangeMode int
+
+const (
+	userUsageRangeNone userUsageRangeMode = iota
+	userUsageRangeDefaultToday
+	userUsageRangeDefaultWeek
+)
+
 type userUsageFilters struct {
-	Filters   usagestats.UsageLogFilters
-	StartTime time.Time
-	EndTime   time.Time
+	Filters        usagestats.UsageLogFilters
+	StartTime      time.Time
+	EndTime        time.Time
+	DisplayEndDate time.Time
 }
 
 type userSnapshotStats struct {
@@ -98,7 +107,7 @@ func NewUsageHandler(
 	}
 }
 
-func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) (*userUsageFilters, bool) {
+func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, rangeMode userUsageRangeMode) (*userUsageFilters, bool) {
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		response.Unauthorized(c, "User not authenticated")
@@ -192,7 +201,8 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 
 	userTZ := c.Query("timezone")
 	now := timezone.NowInUserLocation(userTZ)
-	var startTime, endTime time.Time
+	todayStart := timezone.StartOfDayInUserLocation(now, userTZ)
+	var startTime, endTime, displayEndDate time.Time
 	var startPtr, endPtr *time.Time
 	startDateStr := strings.TrimSpace(c.Query("start_date"))
 	endDateStr := strings.TrimSpace(c.Query("end_date"))
@@ -212,7 +222,8 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 			response.BadRequest(c, "Invalid end_date format, use YYYY-MM-DD")
 			return nil, false
 		}
-		// Use half-open range [start, end), move to next calendar day start (DST-safe).
+		// Keep exact calendar date for display (DST-safe), while SQL uses half-open [start, nextDay).
+		displayEndDate = t
 		endTime = t.AddDate(0, 0, 1)
 		endPtr = &endTime
 	}
@@ -222,27 +233,38 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 		return nil, false
 	}
 
-	if requireRange {
+	if rangeMode != userUsageRangeNone {
+		period := strings.TrimSpace(c.Query("period"))
 		if startPtr == nil {
-			switch c.DefaultQuery("period", "") {
+			effectivePeriod := period
+			if effectivePeriod == "" && rangeMode == userUsageRangeDefaultToday {
+				effectivePeriod = "today"
+			}
+			switch effectivePeriod {
 			case "today":
-				startTime = timezone.StartOfDayInUserLocation(now, userTZ)
+				startTime = todayStart
 			case "week":
 				startTime = now.AddDate(0, 0, -7)
 			case "month":
 				startTime = now.AddDate(0, -1, 0)
 			default:
-				startTime = timezone.StartOfDayInUserLocation(now.AddDate(0, 0, -7), userTZ)
+				// Default 7 calendar days including today: [today-6d, today+1d).
+				startTime = timezone.StartOfDayInUserLocation(now.AddDate(0, 0, -6), userTZ)
 			}
 			startPtr = &startTime
 		}
 		if endPtr == nil {
-			if strings.TrimSpace(c.Query("period")) != "" {
+			displayEndDate = todayStart
+			if period != "" || (startDateStr == "" && rangeMode == userUsageRangeDefaultToday) {
 				endTime = now
 			} else {
 				endTime = timezone.StartOfDayInUserLocation(now.AddDate(0, 0, 1), userTZ)
 			}
 			endPtr = &endTime
+		}
+		if !endPtr.After(*startPtr) {
+			response.BadRequest(c, "end_date must be on or after start_date")
+			return nil, false
 		}
 	}
 
@@ -262,8 +284,9 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 			StartTime:          startPtr,
 			EndTime:            endPtr,
 		},
-		StartTime: derefTime(startPtr),
-		EndTime:   derefTime(endPtr),
+		StartTime:      derefTime(startPtr),
+		EndTime:        derefTime(endPtr),
+		DisplayEndDate: displayEndDate,
 	}, true
 }
 
@@ -278,7 +301,7 @@ func derefTime(value *time.Time) time.Time {
 // GET /api/v1/usage
 func (h *UsageHandler) List(c *gin.Context) {
 	page, pageSize := response.ParsePagination(c)
-	parsed, ok := h.parseUserUsageFilters(c, false)
+	parsed, ok := h.parseUserUsageFilters(c, userUsageRangeNone)
 	if !ok {
 		return
 	}
@@ -333,6 +356,7 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 	}
 
 	userTZ := c.Query("timezone")
+	now := timezone.NowInUserLocation(userTZ)
 	if startDateStr := strings.TrimSpace(c.Query("start_date")); startDateStr != "" {
 		t, err := timezone.ParseInUserLocation("2006-01-02", startDateStr, userTZ)
 		if err != nil {
@@ -350,15 +374,27 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 		t = t.AddDate(0, 0, 1)
 		filter.EndTime = &t
 	}
-	if filter.StartTime != nil && filter.EndTime != nil {
-		if !filter.EndTime.After(*filter.StartTime) {
-			response.BadRequest(c, "end_date must be on or after start_date")
-			return
-		}
-		if filter.EndTime.After(filter.StartTime.AddDate(0, 0, maxUserErrorRequestRangeDays)) {
-			response.BadRequest(c, "Date range cannot exceed 30 days")
-			return
-		}
+	// Fill default start/end boundaries BEFORE enforcing the 30-day limit so omitted
+	// or single-sided date parameters can never scan more than 30 days.
+	if filter.StartTime == nil && filter.EndTime == nil {
+		defaultStart := timezone.StartOfDayInUserLocation(now.AddDate(0, 0, -6), userTZ)
+		defaultEnd := timezone.StartOfDayInUserLocation(now.AddDate(0, 0, 1), userTZ)
+		filter.StartTime = &defaultStart
+		filter.EndTime = &defaultEnd
+	} else if filter.StartTime != nil && filter.EndTime == nil {
+		defaultEnd := timezone.StartOfDayInUserLocation(now.AddDate(0, 0, 1), userTZ)
+		filter.EndTime = &defaultEnd
+	} else if filter.StartTime == nil && filter.EndTime != nil {
+		defaultStart := filter.EndTime.AddDate(0, 0, -maxUserErrorRequestRangeDays)
+		filter.StartTime = &defaultStart
+	}
+	if !filter.EndTime.After(*filter.StartTime) {
+		response.BadRequest(c, "end_date must be on or after start_date")
+		return
+	}
+	if filter.EndTime.After(filter.StartTime.AddDate(0, 0, maxUserErrorRequestRangeDays)) {
+		response.BadRequest(c, "Date range cannot exceed 30 days")
+		return
 	}
 
 	// Explicitly ignore user_id, account_id, group_id, and query params.
@@ -389,12 +425,16 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 		cat = strings.TrimSpace(c.Query("category"))
 	}
 	if cat != "" {
-		phases, types := service.CategoryToFilter(cat)
-		if len(phases) > 0 || len(types) > 0 {
+		if !service.IsValidUserErrorCategory(cat) {
+			response.BadRequest(c, "Invalid error_category")
+			return
+		}
+		if strings.EqualFold(cat, "other") {
+			filter.UserCategoryOther = true
+		} else {
+			phases, types := service.CategoryToFilter(cat)
 			filter.ErrorPhasesAny = phases
 			filter.ErrorTypesAny = types
-		} else {
-			filter.Category = cat
 		}
 	}
 
@@ -477,7 +517,7 @@ func (h *UsageHandler) GetByID(c *gin.Context) {
 // Stats handles getting usage statistics
 // GET /api/v1/usage/stats
 func (h *UsageHandler) Stats(c *gin.Context) {
-	parsed, ok := h.parseUserUsageFilters(c, true)
+	parsed, ok := h.parseUserUsageFilters(c, userUsageRangeDefaultToday)
 	if !ok {
 		return
 	}
@@ -538,7 +578,7 @@ func (h *UsageHandler) DashboardStats(c *gin.Context) {
 // DashboardTrend handles getting user usage trend data
 // GET /api/v1/usage/dashboard/trend
 func (h *UsageHandler) DashboardTrend(c *gin.Context) {
-	parsed, ok := h.parseUserUsageFilters(c, true)
+	parsed, ok := h.parseUserUsageFilters(c, userUsageRangeDefaultWeek)
 	if !ok {
 		return
 	}
@@ -553,7 +593,7 @@ func (h *UsageHandler) DashboardTrend(c *gin.Context) {
 	response.Success(c, gin.H{
 		"trend":       userTrendDataPointsFromUsageStats(trend),
 		"start_date":  parsed.StartTime.Format("2006-01-02"),
-		"end_date":    parsed.EndTime.Add(-24 * time.Hour).Format("2006-01-02"),
+		"end_date":    parsed.DisplayEndDate.Format("2006-01-02"),
 		"granularity": granularity,
 	})
 }
@@ -561,7 +601,7 @@ func (h *UsageHandler) DashboardTrend(c *gin.Context) {
 // DashboardModels handles getting user model usage statistics
 // GET /api/v1/usage/dashboard/models
 func (h *UsageHandler) DashboardModels(c *gin.Context) {
-	parsed, ok := h.parseUserUsageFilters(c, true)
+	parsed, ok := h.parseUserUsageFilters(c, userUsageRangeDefaultWeek)
 	if !ok {
 		return
 	}
@@ -575,14 +615,14 @@ func (h *UsageHandler) DashboardModels(c *gin.Context) {
 	response.Success(c, gin.H{
 		"models":     userModelStatsFromUsageStats(stats),
 		"start_date": parsed.StartTime.Format("2006-01-02"),
-		"end_date":   parsed.EndTime.Add(-24 * time.Hour).Format("2006-01-02"),
+		"end_date":   parsed.DisplayEndDate.Format("2006-01-02"),
 	})
 }
 
 // DashboardSnapshotV2 returns usage-page stats and chart data scoped to the current user.
 // GET /api/v1/usage/dashboard/snapshot-v2
 func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
-	parsed, ok := h.parseUserUsageFilters(c, true)
+	parsed, ok := h.parseUserUsageFilters(c, userUsageRangeDefaultWeek)
 	if !ok {
 		return
 	}
@@ -619,7 +659,7 @@ func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
 	resp := gin.H{
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
 		"start_date":   parsed.StartTime.Format("2006-01-02"),
-		"end_date":     parsed.EndTime.Add(-24 * time.Hour).Format("2006-01-02"),
+		"end_date":     parsed.DisplayEndDate.Format("2006-01-02"),
 		"granularity":  granularity,
 	}
 

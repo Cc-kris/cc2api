@@ -538,7 +538,18 @@ func MapUserErrorCategory(phase, errType string) string {
 	return "other"
 }
 
-// CategoryToFilter maps a user-facing coarse error category to plain ANY() phase/type filters.
+// IsValidUserErrorCategory reports whether category belongs to the user-facing whitelist.
+func IsValidUserErrorCategory(category string) bool {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "auth", "service_unavailable", "upstream", "internal", "rate_limit", "quota", "invalid_request", "other":
+		return true
+	default:
+		return false
+	}
+}
+
+// CategoryToFilter maps a user-facing coarse error category to plain ANY() phase/type filters
+// matching MapUserErrorCategory 1-to-1.
 func CategoryToFilter(category string) (phases []string, errorTypes []string) {
 	switch strings.ToLower(strings.TrimSpace(category)) {
 	case "auth":
@@ -550,11 +561,11 @@ func CategoryToFilter(category string) (phases []string, errorTypes []string) {
 	case "internal":
 		return []string{"internal"}, nil
 	case "rate_limit":
-		return nil, []string{"rate_limit_error"}
+		return []string{"request"}, []string{"rate_limit_error"}
 	case "quota":
-		return nil, []string{"billing_error", "subscription_error"}
+		return []string{"request"}, []string{"billing_error", "subscription_error"}
 	case "invalid_request":
-		return nil, []string{"invalid_request_error"}
+		return []string{"request"}, []string{"invalid_request_error"}
 	default:
 		return nil, nil
 	}
@@ -589,6 +600,7 @@ func (s *OpsService) ListUserErrorRequests(ctx context.Context, userID int64, fi
 	f.ImpactPlatformSLA = nil
 	f.ClientFailed = nil
 	f.ErrorResult = ""
+	f.Category = ""
 	if f.Page <= 0 {
 		f.Page = 1
 	}
@@ -616,7 +628,10 @@ func (s *OpsService) GetUserErrorRequestDetail(ctx context.Context, userID, id i
 	if id <= 0 {
 		return nil, infraerrors.BadRequest("OPS_ERROR_INVALID_ID", "invalid error id")
 	}
-	detail, err := s.opsRepo.GetErrorLogByID(ctx, id)
+	if userID <= 0 {
+		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
+	}
+	detail, err := s.opsRepo.GetUserErrorLogByID(ctx, userID, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
@@ -626,11 +641,8 @@ func (s *OpsService) GetUserErrorRequestDetail(ctx context.Context, userID, id i
 	if detail == nil || detail.UserID == nil || *detail.UserID != userID {
 		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 	}
-	clientStatus := detail.ClientStatusCode
-	if clientStatus == 0 {
-		clientStatus = detail.StatusCode
-	}
-	if clientStatus < 400 {
+	// Strictly require client-facing status >= 400 (NEVER fall back to upstream StatusCode).
+	if detail.ClientStatusCode < 400 {
 		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 	}
 	redactOpsErrorLogDetailCredentials(detail)

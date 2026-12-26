@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -20,11 +21,14 @@ import (
 
 type usageErrorsOpsRepoStub struct {
 	service.OpsRepository
-	capturedFilter *service.OpsErrorLogFilter
-	listResult     *service.OpsErrorLogList
-	listErr        error
-	detailByID     map[int64]*service.OpsErrorLogDetail
-	detailErr      error
+	capturedFilter  *service.OpsErrorLogFilter
+	listResult      *service.OpsErrorLogList
+	listErr         error
+	detailByID      map[int64]*service.OpsErrorLogDetail
+	countTokenIDs   map[int64]bool
+	detailErr       error
+	lastDetailReqID int64
+	lastDetailUID   int64
 }
 
 func (r *usageErrorsOpsRepoStub) ListErrorLogs(_ context.Context, filter *service.OpsErrorLogFilter) (*service.OpsErrorLogList, error) {
@@ -41,16 +45,28 @@ func (r *usageErrorsOpsRepoStub) ListErrorLogs(_ context.Context, filter *servic
 	return &service.OpsErrorLogList{Errors: []*service.OpsErrorLog{}, Total: 0, Page: filter.Page, PageSize: filter.PageSize}, nil
 }
 
-func (r *usageErrorsOpsRepoStub) GetErrorLogByID(_ context.Context, id int64) (*service.OpsErrorLogDetail, error) {
+func (r *usageErrorsOpsRepoStub) GetErrorLogByID(_ context.Context, _ int64) (*service.OpsErrorLogDetail, error) {
+	return nil, errors.New("admin GetErrorLogByID must not be called for user error detail")
+}
+
+func (r *usageErrorsOpsRepoStub) GetUserErrorLogByID(_ context.Context, userID, id int64) (*service.OpsErrorLogDetail, error) {
+	r.lastDetailUID = userID
+	r.lastDetailReqID = id
 	if r.detailErr != nil {
 		return nil, r.detailErr
 	}
+	if r.countTokenIDs[id] {
+		return nil, sql.ErrNoRows
+	}
 	if r.detailByID != nil {
 		if d, ok := r.detailByID[id]; ok {
+			if d.UserID == nil || *d.UserID != userID || d.ClientStatusCode < 400 {
+				return nil, sql.ErrNoRows
+			}
 			return d, nil
 		}
 	}
-	return nil, errors.New("not found")
+	return nil, sql.ErrNoRows
 }
 
 type usageErrorsSettingRepoStub struct {
@@ -179,50 +195,66 @@ func TestUsageErrors_CrossUserIsolationAndSanitizedDTO(t *testing.T) {
 	accountID := int64(999)
 	groupID := int64(7)
 	duration := int64(245)
-	longSecretMsg := "upstream failed Bearer sk-secret-token-1234567890 " + strings.Repeat("x", 400)
+	longSecretMsg := `rate limited Bearer sk-secret-token-1234567890 {"api_key":"json-secret-99","account_id":999} channel_id=77 ` + strings.Repeat("x", 400)
 
 	opsRepo := &usageErrorsOpsRepoStub{
 		listResult: &service.OpsErrorLogList{
 			Errors: []*service.OpsErrorLog{
 				{
-					ID:          11,
-					CreatedAt:   now,
-					Phase:       "request",
-					Type:        "rate_limit_error",
-					StatusCode:  429,
-					Model:       "claude-sonnet-4",
-					UserID:      &ownUserID,
-					APIKeyID:    &keyID,
-					APIKeyName:  "prod-key",
-					AccountID:   &accountID,
-					AccountName: "internal-pool-acct-1",
-					GroupID:     &groupID,
-					GroupName:   "vip",
-					DurationMs:  &duration,
-					Message:     longSecretMsg,
+					ID:               11,
+					CreatedAt:        now,
+					Phase:            "request",
+					Type:             "rate_limit_error",
+					ErrorCategory:    "account_pool", // admin category MUST be ignored by user DTO mapper
+					StatusCode:       503,
+					ClientStatusCode: 429,
+					Model:            "claude-sonnet-4",
+					UserID:           &ownUserID,
+					APIKeyID:         &keyID,
+					APIKeyName:       "prod-key",
+					AccountID:        &accountID,
+					AccountName:      "internal-pool-acct-1",
+					GroupID:          &groupID,
+					GroupName:        "vip",
+					DurationMs:       &duration,
+					Message:          longSecretMsg,
+				},
+				{
+					ID:               15,
+					CreatedAt:        now,
+					Phase:            "upstream",
+					Type:             "upstream_error",
+					ErrorCategory:    "upstream_error",
+					StatusCode:       502,
+					ClientStatusCode: 502,
+					Model:            "claude-sonnet-4",
+					UserID:           &ownUserID,
+					Message:          "raw internal diagnostic: account=999 host=10.0.0.5",
 				},
 			},
-			Total:    1,
+			Total:    2,
 			Page:     1,
 			PageSize: 20,
 		},
 		detailByID: map[int64]*service.OpsErrorLogDetail{
 			11: {
 				OpsErrorLog: service.OpsErrorLog{
-					ID:          11,
-					CreatedAt:   now,
-					Phase:       "request",
-					Type:        "rate_limit_error",
-					StatusCode:  429,
-					Model:       "claude-sonnet-4",
-					UserID:      &ownUserID,
-					APIKeyID:    &keyID,
-					APIKeyName:  "prod-key",
-					AccountID:   &accountID,
-					AccountName: "internal-pool-acct-1",
-					GroupName:   "vip",
-					DurationMs:  &duration,
-					Message:     longSecretMsg,
+					ID:               11,
+					CreatedAt:        now,
+					Phase:            "request",
+					Type:             "rate_limit_error",
+					ErrorCategory:    "account_pool",
+					StatusCode:       503,
+					ClientStatusCode: 429,
+					Model:            "claude-sonnet-4",
+					UserID:           &ownUserID,
+					APIKeyID:         &keyID,
+					APIKeyName:       "prod-key",
+					AccountID:        &accountID,
+					AccountName:      "internal-pool-acct-1",
+					GroupName:        "vip",
+					DurationMs:       &duration,
+					Message:          longSecretMsg,
 				},
 				ErrorBody:            `{"raw":"secret-body"}`,
 				UpstreamStatusCode:   func() *int { v := 503; return &v }(),
@@ -231,14 +263,36 @@ func TestUsageErrors_CrossUserIsolationAndSanitizedDTO(t *testing.T) {
 			},
 			12: {
 				OpsErrorLog: service.OpsErrorLog{
-					ID:         12,
-					CreatedAt:  now,
-					StatusCode: 500,
-					UserID:     &otherUserID,
-					Message:    "other user's error",
+					ID:               12,
+					CreatedAt:        now,
+					StatusCode:       500,
+					ClientStatusCode: 500,
+					UserID:           &otherUserID,
+					Message:          "other user's error",
+				},
+			},
+			13: {
+				OpsErrorLog: service.OpsErrorLog{
+					ID:               13,
+					CreatedAt:        now,
+					StatusCode:       502, // upstream status only; client_status_code == 0 -> must return 404
+					ClientStatusCode: 0,
+					UserID:           &ownUserID,
+					Message:          "recovered upstream error",
+				},
+			},
+			14: {
+				OpsErrorLog: service.OpsErrorLog{
+					ID:               14,
+					CreatedAt:        now,
+					StatusCode:       400,
+					ClientStatusCode: 400,
+					UserID:           &ownUserID,
+					Message:          "count_tokens probe error",
 				},
 			},
 		},
+		countTokenIDs: map[int64]bool{14: true},
 	}
 	settingRepo := &usageErrorsSettingRepoStub{
 		values: map[string]string{
@@ -268,10 +322,11 @@ func TestUsageErrors_CrossUserIsolationAndSanitizedDTO(t *testing.T) {
 	require.Equal(t, 100, opsRepo.capturedFilter.PageSize)
 
 	rawBody := rec.Body.String()
-	// Verify NO forbidden internal/upstream fields leaked.
+	// Verify NO forbidden internal/upstream fields or admin categories leaked.
 	for _, forbidden := range []string{
 		`"account_id"`, `"account_name"`, `"upstream_status_code"`, `"upstream_error_message"`,
-		`"error_body"`, `"upstream_headers"`, `sk-secret-token-1234567890`, `internal-pool-acct-1`,
+		`"error_body"`, `"upstream_headers"`, `sk-secret-token-1234567890`, `json-secret-99`,
+		`internal-pool-acct-1`, `account_pool`, `10.0.0.5`, `channel_id=77`,
 	} {
 		require.NotContains(t, rawBody, forbidden, "list response leaked %s", forbidden)
 	}
@@ -292,7 +347,7 @@ func TestUsageErrors_CrossUserIsolationAndSanitizedDTO(t *testing.T) {
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listResp))
-	require.Len(t, listResp.Data.Items, 1)
+	require.Len(t, listResp.Data.Items, 2)
 	item := listResp.Data.Items[0]
 	require.Equal(t, int64(11), item.ID)
 	require.Equal(t, "claude-sonnet-4", item.Model)
@@ -304,19 +359,36 @@ func TestUsageErrors_CrossUserIsolationAndSanitizedDTO(t *testing.T) {
 	require.Equal(t, 245, *item.DurationMs)
 	require.LessOrEqual(t, utf8.RuneCountInString(item.Message), 300)
 	require.Contains(t, item.Message, "[REDACTED]")
+	// Upstream error must return safe generic user-facing message, not raw diagnostic text.
+	require.Equal(t, "upstream", listResp.Data.Items[1].ErrorCategory)
+	require.Equal(t, "Upstream service error, please try again later", listResp.Data.Items[1].Message)
 
-	// AC02: Own detail returns sanitized DTO with no body/headers/account fields.
+	// AC02: Own detail returns sanitized DTO via GetUserErrorLogByID with no body/headers/account fields.
 	detailOwn := httptest.NewRecorder()
 	router.ServeHTTP(detailOwn, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors/11", nil))
 	require.Equal(t, http.StatusOK, detailOwn.Code, detailOwn.Body.String())
-	for _, forbidden := range []string{`"account_id"`, `"error_body"`, `"upstream_error_detail"`, `"upstream_status_code"`, `secret-body`, `internal upstream secret`, `sk-secret-token-1234567890`} {
+	require.Equal(t, ownUserID, opsRepo.lastDetailUID)
+	require.Equal(t, int64(11), opsRepo.lastDetailReqID)
+	for _, forbidden := range []string{`"account_id"`, `"error_body"`, `"upstream_error_detail"`, `"upstream_status_code"`, `secret-body`, `internal upstream secret`, `sk-secret-token-1234567890`, `account_pool`} {
 		require.NotContains(t, detailOwn.Body.String(), forbidden)
 	}
 
-	// AC02: Other user's detail returns 404 (never 403/200).
-	detailOther := httptest.NewRecorder()
-	router.ServeHTTP(detailOther, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors/12", nil))
-	require.Equal(t, http.StatusNotFound, detailOther.Code)
+	// P1-1: Other user's detail (12), client_status_code=0 (13), and count_tokens (14) all return 404.
+	for _, hiddenID := range []string{"12", "13", "14"} {
+		recHidden := httptest.NewRecorder()
+		router.ServeHTTP(recHidden, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors/"+hiddenID, nil))
+		require.Equal(t, http.StatusNotFound, recHidden.Code, "id=%s must return 404", hiddenID)
+	}
+
+	// P1-2: Admin/unknown category filter is rejected with 400; "other" maps to UserCategoryOther.
+	badCat := httptest.NewRecorder()
+	router.ServeHTTP(badCat, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors?category=account_pool", nil))
+	require.Equal(t, http.StatusBadRequest, badCat.Code)
+
+	otherCat := httptest.NewRecorder()
+	router.ServeHTTP(otherCat, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors?category=other", nil))
+	require.Equal(t, http.StatusOK, otherCat.Code)
+	require.True(t, opsRepo.capturedFilter.UserCategoryOther)
 }
 
 func TestUsageErrors_DateRangeValidation400(t *testing.T) {
@@ -340,4 +412,26 @@ func TestUsageErrors_DateRangeValidation400(t *testing.T) {
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors?start_date=2026-09-01&end_date=2026-09-30", nil))
 	require.Equal(t, http.StatusOK, rec.Code)
+
+	// P2-1: Single-sided start_date older than 30 days (with omitted end_date) must return 400.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors?start_date=2020-01-01", nil))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// P2-1: Omitted start_date and end_date must still fill bounded <=30d range.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotNil(t, opsRepo.capturedFilter.StartTime)
+	require.NotNil(t, opsRepo.capturedFilter.EndTime)
+	require.False(t, opsRepo.capturedFilter.EndTime.After(opsRepo.capturedFilter.StartTime.AddDate(0, 0, maxUserErrorRequestRangeDays)))
+
+	// P2-1: Single-sided end_date fills bounded start_date within 30 days.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/usage/errors?end_date=2026-09-15&timezone=UTC", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotNil(t, opsRepo.capturedFilter.StartTime)
+	require.NotNil(t, opsRepo.capturedFilter.EndTime)
+	require.Equal(t, "2026-09-16", opsRepo.capturedFilter.EndTime.UTC().Format("2006-01-02"))
+	require.Equal(t, "2026-08-17", opsRepo.capturedFilter.StartTime.UTC().Format("2006-01-02"))
 }

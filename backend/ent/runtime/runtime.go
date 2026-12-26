@@ -2960,24 +2960,28 @@ func init() {
 	usagelogDescCacheTTLOverridden := usagelogFields[60].Descriptor()
 	// usagelog.DefaultCacheTTLOverridden holds the default value on creation for the cache_ttl_overridden field.
 	usagelog.DefaultCacheTTLOverridden = usagelogDescCacheTTLOverridden.Default.(bool)
+	// usagelogDescLongContextBillingApplied is the schema descriptor for long_context_billing_applied field.
+	usagelogDescLongContextBillingApplied := usagelogFields[61].Descriptor()
+	// usagelog.DefaultLongContextBillingApplied holds the default value on creation for the long_context_billing_applied field.
+	usagelog.DefaultLongContextBillingApplied = usagelogDescLongContextBillingApplied.Default.(bool)
 	// usagelogDescUpstreamResponseModel is the schema descriptor for upstream_response_model field.
-	usagelogDescUpstreamResponseModel := usagelogFields[61].Descriptor()
+	usagelogDescUpstreamResponseModel := usagelogFields[62].Descriptor()
 	// usagelog.UpstreamResponseModelValidator is a validator for the "upstream_response_model" field. It is called by the builders before save.
 	usagelog.UpstreamResponseModelValidator = usagelogDescUpstreamResponseModel.Validators[0].(func(string) error)
 	// usagelogDescSessionID is the schema descriptor for session_id field.
-	usagelogDescSessionID := usagelogFields[63].Descriptor()
+	usagelogDescSessionID := usagelogFields[64].Descriptor()
 	// usagelog.SessionIDValidator is a validator for the "session_id" field. It is called by the builders before save.
 	usagelog.SessionIDValidator = usagelogDescSessionID.Validators[0].(func(string) error)
 	// usagelogDescRequestedReasoningEffort is the schema descriptor for requested_reasoning_effort field.
-	usagelogDescRequestedReasoningEffort := usagelogFields[64].Descriptor()
+	usagelogDescRequestedReasoningEffort := usagelogFields[65].Descriptor()
 	// usagelog.RequestedReasoningEffortValidator is a validator for the "requested_reasoning_effort" field. It is called by the builders before save.
 	usagelog.RequestedReasoningEffortValidator = usagelogDescRequestedReasoningEffort.Validators[0].(func(string) error)
 	// usagelogDescUpstreamRequestID is the schema descriptor for upstream_request_id field.
-	usagelogDescUpstreamRequestID := usagelogFields[65].Descriptor()
+	usagelogDescUpstreamRequestID := usagelogFields[66].Descriptor()
 	// usagelog.UpstreamRequestIDValidator is a validator for the "upstream_request_id" field. It is called by the builders before save.
 	usagelog.UpstreamRequestIDValidator = usagelogDescUpstreamRequestID.Validators[0].(func(string) error)
 	// usagelogDescCreatedAt is the schema descriptor for created_at field.
-	usagelogDescCreatedAt := usagelogFields[66].Descriptor()
+	usagelogDescCreatedAt := usagelogFields[67].Descriptor()
 	// usagelog.DefaultCreatedAt holds the default value on creation for the created_at field.
 	usagelog.DefaultCreatedAt = usagelogDescCreatedAt.Default.(func() time.Time)
 	usagerevenueallocationFields := schema.UsageRevenueAllocation{}.Fields()

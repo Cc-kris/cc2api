@@ -289,10 +289,11 @@ func TestUsageLogFromService_HidesInternalMappedReasoningEffortAndExposesLongCon
 func TestSanitizeUserErrorMessage_RedactsAndTruncates(t *testing.T) {
 	t.Parallel()
 
-	raw := "  failed: Bearer sk-1234567890abcdef token=my_secret_value\n" + string(make([]byte, 0))
+	raw := `  failed: Bearer sk-1234567890abcdef token=my_secret_value {"api_key":"json_key_123","password":"pw","account_id":888,"channel_name":"priv-chan"} account_id=777 channel_id=55 upstream_url=https://internal.svc/v1`
 	got := SanitizeUserErrorMessage(raw)
-	require.NotContains(t, got, "sk-1234567890abcdef")
-	require.NotContains(t, got, "my_secret_value")
+	for _, secret := range []string{"sk-1234567890abcdef", "my_secret_value", "json_key_123", `"pw"`, "888", "priv-chan", "777", "55", "internal.svc"} {
+		require.NotContains(t, got, secret)
+	}
 	require.Contains(t, got, "[REDACTED]")
 
 	long := make([]rune, 400)
@@ -301,4 +302,74 @@ func TestSanitizeUserErrorMessage_RedactsAndTruncates(t *testing.T) {
 	}
 	trunc := SanitizeUserErrorMessage(string(long))
 	require.LessOrEqual(t, len([]rune(trunc)), 300)
+}
+
+func TestUserErrorRequestFromService_EnforcesWhitelistAndGenericInternalMessages(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		phase       string
+		errType     string
+		adminCat    string
+		rawMsg      string
+		wantCat     string
+		wantGeneric string
+	}{
+		{
+			name:        "upstream returns generic message and ignores admin category",
+			phase:       "upstream",
+			errType:     "api_error",
+			adminCat:    "account_pool",
+			rawMsg:      "account=99 upstream 502 from internal.host",
+			wantCat:     "upstream",
+			wantGeneric: "Upstream service error, please try again later",
+		},
+		{
+			name:        "internal returns generic message",
+			phase:       "internal",
+			errType:     "panic",
+			adminCat:    "platform_error",
+			rawMsg:      "sql: connection refused 10.0.0.1:5432",
+			wantCat:     "internal",
+			wantGeneric: "Internal server error, please try again later",
+		},
+		{
+			name:        "routing returns service_unavailable generic message",
+			phase:       "routing",
+			errType:     "no_available_account",
+			adminCat:    "account_pool",
+			rawMsg:      "no active account in channel_id=12",
+			wantCat:     "service_unavailable",
+			wantGeneric: "Service temporarily unavailable, please try again later",
+		},
+		{
+			name:     "request rate_limit ignores admin category and sanitizes message",
+			phase:    "request",
+			errType:  "rate_limit_error",
+			adminCat: "business_limited",
+			rawMsg:   `rate limited for {"token":"secret123"}`,
+			wantCat:  "rate_limit",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := UserErrorRequestFromService(&service.OpsErrorLog{
+				ID:               1,
+				Phase:            tc.phase,
+				Type:             tc.errType,
+				ErrorCategory:    tc.adminCat,
+				StatusCode:       503,
+				ClientStatusCode: 429,
+				Message:          tc.rawMsg,
+			})
+			require.NotNil(t, got)
+			require.Equal(t, tc.wantCat, got.ErrorCategory)
+			require.Equal(t, 429, got.StatusCode, "must strictly use ClientStatusCode without upstream fallback")
+			if tc.wantGeneric != "" {
+				require.Equal(t, tc.wantGeneric, got.Message)
+			} else {
+				require.NotContains(t, got.Message, "secret123")
+			}
+		})
+	}
 }

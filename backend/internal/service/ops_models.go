@@ -127,8 +127,9 @@ type OpsErrorLogFilter struct {
 	// admin-only dimensions (account_id, group_id, query, user_query, phase, owner, source).
 	UserScoped bool
 
-	ErrorPhasesAny []string
-	ErrorTypesAny  []string
+	ErrorPhasesAny    []string
+	ErrorTypesAny     []string
+	UserCategoryOther bool
 
 	StatusCodes      []int
 	StatusCodesOther bool

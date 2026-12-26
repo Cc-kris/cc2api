@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -120,6 +121,7 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // requested_reasoning_effort
 			sqlmock.AnyArg(), // upstream_request_id
 			log.NativeCompactionV2,
+			log.LongContextBillingApplied,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
 
@@ -230,6 +232,7 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // requested_reasoning_effort
 			sqlmock.AnyArg(), // upstream_request_id
 			log.NativeCompactionV2,
+			log.LongContextBillingApplied,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
 
@@ -822,6 +825,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			0, 0.0, // image input fields
 			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
 			false, // native_compaction_v2
+			false, // long_context_billing_applied
 
 		}})
 		require.NoError(t, err)
@@ -910,6 +914,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			0, 0.0, // image input fields
 			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
 			false, // native_compaction_v2
+			false, // long_context_billing_applied
 
 		}})
 		require.NoError(t, err)
@@ -975,6 +980,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			0, 0.0, // image input fields
 			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
 			false, // native_compaction_v2
+			false, // long_context_billing_applied
 
 		}})
 		require.NoError(t, err)
@@ -1040,6 +1046,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			0, 0.0, // image input fields
 			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
 			false, // native_compaction_v2
+			false, // long_context_billing_applied
 
 		}})
 		require.NoError(t, err)
@@ -1135,4 +1142,85 @@ func TestUsageLogRepository_RowsCloseErrorPropagation(t *testing.T) {
 		require.ErrorContains(t, err, "batch close failed")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+func TestUsageLogLongContextBillingApplied_EndToEndRoundTrip(t *testing.T) {
+	// P1-3: Verify BillingService -> ApplyCostBreakdownToUsageLog -> single/batch insert -> scanUsageLog
+	// preserves LongContextBillingApplied for both false (below threshold) and true (above threshold).
+	billingSvc := service.NewBillingService(&config.Config{}, nil)
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name        string
+		inputTokens int
+		wantApplied bool
+	}{
+		{name: "below 272k threshold", inputTokens: 100_000, wantApplied: false},
+		{name: "above 272k threshold", inputTokens: 300_000, wantApplied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cost, err := billingSvc.CalculateCost("gpt-5.4", service.UsageTokens{
+				InputTokens:  tc.inputTokens,
+				OutputTokens: 1000,
+			}, 1.0)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantApplied, cost.LongContextBillingApplied)
+
+			usageLog := &service.UsageLog{
+				UserID:         1,
+				APIKeyID:       2,
+				AccountID:      3,
+				RequestID:      "req-lc-" + tc.name,
+				Model:          "gpt-5.4",
+				RequestedModel: "gpt-5.4",
+				InputTokens:    tc.inputTokens,
+				OutputTokens:   1000,
+				RateMultiplier: 1.0,
+				CreatedAt:      now,
+			}
+			service.ApplyCostBreakdownToUsageLog(usageLog, cost)
+			require.Equal(t, tc.wantApplied, usageLog.LongContextBillingApplied)
+
+			// Verify single insert preparation & batch insert query wiring.
+			prepared := prepareUsageLogInsert(usageLog)
+			require.Len(t, prepared.args, len(usageLogInsertArgTypes))
+			require.Equal(t, tc.wantApplied, prepared.args[len(prepared.args)-1])
+
+			batchQuery, batchArgs := buildUsageLogBatchInsertQuery([]string{"k"}, map[string]usageLogInsertPrepared{"k": prepared})
+			require.Contains(t, batchQuery, "long_context_billing_applied")
+			require.Equal(t, tc.wantApplied, batchArgs[len(batchArgs)-1])
+
+			// Verify scanUsageLog decodes long_context_billing_applied accurately.
+			scanned, err := scanUsageLog(usageLogScannerStub{values: []any{
+				int64(99), int64(1), int64(2), int64(3),
+				sql.NullString{Valid: true, String: usageLog.RequestID},
+				"gpt-5.4", sql.NullString{Valid: true, String: "gpt-5.4"}, sql.NullString{},
+				sql.NullInt64{}, sql.NullInt64{},
+				tc.inputTokens, 1000, 0, 0, 0, 0,
+				0, 0.0,
+				cost.InputCost, cost.OutputCost, 0.0, 0.0, cost.TotalCost, cost.ActualCost,
+				1.0, sql.NullFloat64{},
+				int16(service.BillingTypeBalance), int16(service.RequestTypeSync),
+				false, false,
+				sql.NullInt64{}, sql.NullInt64{}, sql.NullString{}, sql.NullString{},
+				0, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				0, sql.NullString{}, sql.NullInt64{}, sql.NullString{},
+				sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				false,
+				sql.NullInt64{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullFloat64{},
+				now,
+				decimal.NullDecimal{},
+				sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				decimal.NullDecimal{}, decimal.NullDecimal{},
+				sql.NullInt64{}, sql.NullString{}, sql.NullTime{}, sql.NullInt64{},
+				0, 0.0,
+				sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				false,          // native_compaction_v2
+				tc.wantApplied, // long_context_billing_applied
+			}})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantApplied, scanned.LongContextBillingApplied)
+		})
+	}
 }

@@ -439,3 +439,92 @@ func TestBackupRetention_PersistenceFailuresFailClosedAndScheduledLeasePreserved
 	require.NoError(t, err)
 	require.Len(t, after, len(before), "peer holding scheduled-backup lease must block duplicate scheduled run")
 }
+
+func TestBackupRetention_MultipartCleanupDeletesNewAndLegacyPartKeys(t *testing.T) {
+	// P1-4: Verify both newly uploaded manifests (storing .part-XXXXX) and legacy manifests
+	// (storing base key or empty ObjectKey) delete every S3 part object and leave zero orphans.
+	ctx := context.Background()
+	repo := newMockSettingRepo()
+	seedS3Config(t, repo)
+	store := newMockObjectStore()
+	backupRepo := newMemoryBackupRepo()
+	svc := newTestBackupService(repo, &mockDumper{dumpData: []byte("select 1;")}, store)
+	svc.backupRepo = backupRepo
+
+	// 1. Real uploadManifested path: manifest part stores actual .part-00001 key, delete removes all S3 objects.
+	created, err := svc.CreateBackup(ctx, "manual", 14)
+	require.NoError(t, err)
+	parts, err := backupRepo.ListBackupManifestParts(ctx, created.ID)
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	require.Equal(t, BackupPartObjectKey(created.S3Key, 1), parts[0].ObjectKey)
+	require.Contains(t, store.objects, created.S3Key)
+	require.Contains(t, store.objects, BackupPartObjectKey(created.S3Key, 1))
+
+	require.NoError(t, svc.DeleteBackup(ctx, created.ID))
+	require.Empty(t, store.objects, "new manifest delete must remove both aggregate key and .part-00001")
+
+	// 2. Legacy manifest where part.ObjectKey == baseKey (pre-fix bug) AND empty ObjectKey:
+	legacyBase := "backups/2026/09/legacy.sql.gz"
+	legacyRec := &BackupRecord{
+		ID:          "legacy-1",
+		Status:      "completed",
+		TriggeredBy: "scheduled",
+		StartedAt:   "2026-07-01T04:00:00Z",
+		S3Key:       legacyBase,
+		MonthlyArchive: &BackupMonthlyArchive{
+			Month:       "2026-07",
+			Dates:       []string{"2026-07-01"},
+			RetainCount: 1,
+		},
+	}
+	require.NoError(t, svc.saveRecord(ctx, legacyRec))
+	require.NoError(t, backupRepo.CreateBackupManifest(ctx, BackupManifest{
+		BackupID:  legacyRec.ID,
+		Status:    "complete",
+		ObjectKey: legacyBase,
+	}))
+	// Part 1 simulates legacy bug (ObjectKey == baseKey); Part 2 simulates empty ObjectKey.
+	require.NoError(t, backupRepo.UpsertBackupManifestPart(ctx, BackupManifestPart{
+		BackupID:  legacyRec.ID,
+		PartNo:    1,
+		ObjectKey: legacyBase,
+		Status:    "complete",
+	}))
+	require.NoError(t, backupRepo.UpsertBackupManifestPart(ctx, BackupManifestPart{
+		BackupID:  legacyRec.ID,
+		PartNo:    2,
+		ObjectKey: "",
+		Status:    "complete",
+	}))
+	store.objects[legacyBase] = []byte("agg")
+	store.objects[BackupPartObjectKey(legacyBase, 1)] = []byte("part1")
+	store.objects[BackupPartObjectKey(legacyBase, 2)] = []byte("part2")
+
+	// Newer archive forces legacy-1 to be pruned by cleanupOldBackups.
+	newerRec := &BackupRecord{
+		ID:          "newer-1",
+		Status:      "completed",
+		TriggeredBy: "scheduled",
+		StartedAt:   "2026-09-01T04:00:00Z",
+		S3Key:       "backups/2026/09/newer.sql.gz",
+		MonthlyArchive: &BackupMonthlyArchive{
+			Month:       "2026-09",
+			Dates:       []string{"2026-09-01"},
+			RetainCount: 1,
+		},
+	}
+	require.NoError(t, svc.saveRecord(ctx, newerRec))
+
+	require.NoError(t, svc.cleanupOldBackups(ctx, &BackupScheduleConfig{
+		RetainDays:     14,
+		RetainCount:    10,
+		MonthlyArchive: &BackupMonthlyArchiveConfig{Enabled: true, Days: []int{1}, RetainCount: 1},
+	}))
+
+	_, err = svc.GetBackupRecord(ctx, legacyRec.ID)
+	require.ErrorIs(t, err, ErrBackupNotFound)
+	require.NotContains(t, store.objects, legacyBase)
+	require.NotContains(t, store.objects, BackupPartObjectKey(legacyBase, 1), "legacy part 1 with ObjectKey==baseKey must not be orphaned")
+	require.NotContains(t, store.objects, BackupPartObjectKey(legacyBase, 2), "legacy part 2 with empty ObjectKey must not be orphaned")
+}

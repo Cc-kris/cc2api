@@ -230,6 +230,9 @@ func (UsageLog) Fields() []ent.Field {
 		// Cache TTL Override 标记（管理员强制替换了缓存 TTL 计费）
 		field.Bool("cache_ttl_overridden").
 			Default(false),
+		// 长上下文阶梯计费是否生效（V10-R22，迁移 352）
+		field.Bool("long_context_billing_applied").
+			Default(false),
 
 		// V03-R11 用量审计字段（迁移 230，只读审计，不参与计费）
 		field.String("upstream_response_model").MaxLen(200).Optional().Nillable().Comment("上游响应声明的模型"),
