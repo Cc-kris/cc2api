@@ -123,12 +123,6 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
-	// Kimi/Zhipu/DeepSeek are native OpenAI-compatible API-key providers.
-	// They expose Chat Completions rather than the Codex Responses endpoint.
-	if account.Platform == PlatformKimi || account.Platform == PlatformZhipu || account.Platform == PlatformDeepSeek {
-		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
-	}
-
 	compatBody, downgraded, requestedStrict, compatErr := applyOpenAIStructuredOutputCompatibility(body, account)
 	if compatErr != nil {
 		return nil, compatErr
@@ -144,9 +138,28 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		)
 	}
 
-	// 入口分流：APIKey 账号 + 强制或已探测确认上游不支持 Responses，走 CC 直转。
-	// 自动模式下标记缺失（未探测）按"现状即证据"原则继续走下方原 Responses 转换路径。
-	if account.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(account.Extra) {
+	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
+	inboundProtocol := APIProtocolChatCompletions
+	if isResponsesShape {
+		inboundProtocol = APIProtocolResponses
+	}
+	convertResponsesShape := isResponsesShape && (account.routesByModel() || account.IsAdaptiveAPIProtocol() || account.hasConfiguredProtocolRules())
+	// 上游协议统一由 resolveUpstreamProtocolFor 判定。
+	routingModel := upstreamRoutingModel(account, body, defaultMappedModel)
+	switch s.resolveUpstreamProtocolFor(ctx, account, inboundProtocol, routingModel) {
+	case APIProtocolAnthropic:
+		if convertResponsesShape {
+			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
+		}
+		return s.forwardChatCompletionsViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
+	case APIProtocolChatCompletions:
+		if convertResponsesShape {
+			chatBody, err := s.convertResponsesShapedChatBody(body)
+			if err != nil {
+				return nil, err
+			}
+			body = chatBody
+		}
 		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
 
@@ -174,7 +187,6 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
-	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
 
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
 	compatPromptCacheInjected := false

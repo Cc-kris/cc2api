@@ -2,12 +2,23 @@ package service
 
 import (
 	"net/http"
+	"reflect"
 	"strings"
+	"sync"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 
 	"golang.org/x/net/http/httpguts"
 )
+
+// accountHeaderOverrideCacheLocks 按账号指针分片保护 Account.headerOverrideCache* 惰性缓存，
+// 避免并发转发或模型目录查询共享同一 *Account 时产生数据竞争，同时保持 Account 值可安全拷贝。
+var accountHeaderOverrideCacheLocks [64]sync.RWMutex
+
+func accountHeaderOverrideCacheLock(a *Account) *sync.RWMutex {
+	idx := (reflect.ValueOf(a).Pointer() >> 6) % uintptr(len(accountHeaderOverrideCacheLocks))
+	return &accountHeaderOverrideCacheLocks[idx]
+}
 
 // 请求头覆写（header override）：对 Anthropic / OpenAI 平台的 api_key 账号
 // 以及 Grok 平台的 api_key / oauth 账号生效。
@@ -116,6 +127,8 @@ func (a *Account) GetHeaderOverrides() map[string]string {
 	rawSig := uint64(0)
 	rawSigReady := false
 
+	cacheLock := accountHeaderOverrideCacheLock(a)
+	cacheLock.RLock()
 	if a.headerOverrideCacheReady &&
 		a.headerOverrideCacheCredentialsPtr == credentialsPtr &&
 		a.headerOverrideCacheRawPtr == rawPtr &&
@@ -123,21 +136,26 @@ func (a *Account) GetHeaderOverrides() map[string]string {
 		rawSig = modelMappingSignature(rawMapping)
 		rawSigReady = true
 		if a.headerOverrideCacheRawSig == rawSig {
-			return a.headerOverrideCache
+			cached := a.headerOverrideCache
+			cacheLock.RUnlock()
+			return cached
 		}
 	}
+	cacheLock.RUnlock()
 
 	overrides := resolveHeaderOverrides(stringMappingFromRaw(rawMapping))
 	if !rawSigReady {
 		rawSig = modelMappingSignature(rawMapping)
 	}
 
+	cacheLock.Lock()
 	a.headerOverrideCache = overrides
 	a.headerOverrideCacheReady = true
 	a.headerOverrideCacheCredentialsPtr = credentialsPtr
 	a.headerOverrideCacheRawPtr = rawPtr
 	a.headerOverrideCacheRawLen = rawLen
 	a.headerOverrideCacheRawSig = rawSig
+	cacheLock.Unlock()
 	return overrides
 }
 

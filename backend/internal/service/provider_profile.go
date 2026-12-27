@@ -1,7 +1,5 @@
 package service
 
-import "strings"
-
 // 多协议 API Key 供应商使用的上游协议标识（与 account.go 中的 OpenAIAPIProtocol* 同源）。
 const (
 	APIProtocolAdaptive        = OpenAIAPIProtocolAdaptive
@@ -81,12 +79,13 @@ func (a *Account) providerDefaultTestModel() string {
 	return profile.DefaultTestModel
 }
 
-// Endpoints 返回指定接入模式的端点；未知模式回落 DefaultMode。
+// Endpoints 返回指定接入模式的端点；未知模式（含带首尾空白的非规范值）回落 DefaultMode，
+// 与 Account.GetAccountMode 的精确匹配语义保持一致。
 func (p *ProviderProfile) Endpoints(mode string) ProviderEndpoints {
 	if p == nil {
 		return ProviderEndpoints{}
 	}
-	if endpoints, ok := p.Modes[strings.TrimSpace(mode)]; ok {
+	if endpoints, ok := p.Modes[mode]; ok {
 		return endpoints
 	}
 	return p.Modes[p.DefaultMode]
@@ -189,20 +188,33 @@ func (a *Account) providerProfile() *ProviderProfile {
 	return LookupProviderProfile(a.Platform)
 }
 
-// defaultProviderBaseURL 按账号 account_mode 返回多协议供应商指定协议的官方默认基址；
+// providerAccountMode 返回用于查询 provider profile 的账号接入模式。
+// 国产供应商复用 Account.GetAccountMode()，保证默认端点与 Coding Plan 识别、
+// 余额/额度服务对 account_mode 的判定 100% 一致（例如带空格的 " coding " 统一视为 payg）。
+func (a *Account) providerAccountMode() string {
+	if a == nil {
+		return ""
+	}
+	if a.IsCNProvider() {
+		return a.GetAccountMode()
+	}
+	return a.GetCredential("account_mode")
+}
+
+// defaultProviderBaseURL 按账号接入模式返回多协议供应商指定协议的官方默认基址；
 // 非多协议供应商或协议未知时为空串。
 func (a *Account) defaultProviderBaseURL(protocol string) string {
 	profile := a.providerProfile()
 	if profile == nil {
 		return ""
 	}
-	return profile.DefaultBaseURL(a.GetCredential("account_mode"), protocol)
+	return profile.DefaultBaseURL(a.providerAccountMode(), protocol)
 }
 
-// providerSupportsProtocol 报告账号所在供应商在其 account_mode 下是否提供该协议的原生端点。
+// providerSupportsProtocol 报告账号所在供应商在其接入模式下是否提供该协议的原生端点。
 func (a *Account) providerSupportsProtocol(protocol string) bool {
 	profile := a.providerProfile()
-	return profile != nil && profile.SupportsProtocol(a.GetCredential("account_mode"), protocol)
+	return profile != nil && profile.SupportsProtocol(a.providerAccountMode(), protocol)
 }
 
 // SupportsNativeCNResponses 报告该多协议供应商在其接入模式下是否提供原生 Responses 端点。

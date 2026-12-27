@@ -8,124 +8,206 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// legacyProviderDefaultBaseURL 复述 provider profile 引入前 CCAI account.go:1475-1490
-// 的默认端点与国产 Anthropic 官方端点基准，用于 V11-AC01 逐项核对。
-func legacyProviderDefaultBaseURL(platform, mode, protocol string) string {
+// legacyFiveDefaultBaseURL 仅复述 provider profile 引入前 CCAI account.go:1475-1490
+// 的 5 个既有默认端点（使用与 GetAccountMode 相同的精确相等语义，不做 TrimSpace）。
+func legacyFiveDefaultBaseURL(platform, mode string) string {
 	coding := mode == AccountModeCoding
-	switch protocol {
-	case APIProtocolAnthropic:
-		switch platform {
-		case PlatformKimi:
-			if coding {
-				return "https://api.kimi.com/coding"
-			}
-			return "https://api.moonshot.cn/anthropic"
-		case PlatformZhipu:
-			return "https://open.bigmodel.cn/api/anthropic"
-		case PlatformDeepSeek:
-			return "https://api.deepseek.com/anthropic"
+	switch platform {
+	case PlatformKimi:
+		if coding {
+			return "https://api.kimi.com/coding/v1"
 		}
-	case APIProtocolChatCompletions, APIProtocolResponses:
-		if platform == PlatformZhipu && protocol == APIProtocolResponses {
-			// 智谱无原生 Responses 端点，profile 中缺省即不支持。
-			return ""
+		return "https://api.moonshot.cn"
+	case PlatformZhipu:
+		if coding {
+			return "https://open.bigmodel.cn/api/coding/paas/v4"
 		}
-		switch platform {
-		case PlatformKimi:
-			if coding {
-				return "https://api.kimi.com/coding/v1"
-			}
-			return "https://api.moonshot.cn"
-		case PlatformZhipu:
-			if coding {
-				return "https://open.bigmodel.cn/api/coding/paas/v4"
-			}
-			return "https://open.bigmodel.cn/api/paas"
-		case PlatformDeepSeek:
-			return "https://api.deepseek.com"
-		}
+		return "https://open.bigmodel.cn/api/paas"
+	case PlatformDeepSeek:
+		return "https://api.deepseek.com"
+	default:
+		return "https://api.openai.com"
 	}
-	return ""
 }
 
-func TestProviderProfile_DefaultBaseURLsMatchLegacySwitches(t *testing.T) {
+// TestProviderProfile_LegacyFiveDefaultBaseURLsZeroRegression 验证 V11-AC01 旧版五个
+// 默认端点零回归，不混入新增的 Anthropic profile 默认地址，也不篡改 " coding " 的旧行为。
+func TestProviderProfile_LegacyFiveDefaultBaseURLsZeroRegression(t *testing.T) {
 	platforms := []string{PlatformKimi, PlatformZhipu, PlatformDeepSeek}
 	modes := []string{"", AccountModePayG, AccountModeCoding, " coding ", "unknown"}
 
 	for _, platform := range platforms {
 		for _, mode := range modes {
-			legacyMode := mode
-			if legacyMode == " coding " {
-				legacyMode = AccountModeCoding
-			}
-			newAccount := func(protocol string) *Account {
-				return &Account{
+			want := legacyFiveDefaultBaseURL(platform, mode)
+			for _, proto := range []string{"", APIProtocolAdaptive, APIProtocolChatCompletions} {
+				acct := &Account{
 					Platform: platform,
 					Type:     AccountTypeAPIKey,
 					Credentials: map[string]any{
 						"api_key":      "sk-test",
 						"account_mode": mode,
-						"api_protocol": protocol,
+						"api_protocol": proto,
 					},
 				}
-			}
-			name := platform + "/" + mode
-
-			chat := newAccount(APIProtocolChatCompletions)
-			require.Equal(t, legacyProviderDefaultBaseURL(platform, legacyMode, APIProtocolChatCompletions), chat.GetOpenAIBaseURL(), name)
-			require.Equal(t, legacyProviderDefaultBaseURL(platform, legacyMode, APIProtocolChatCompletions), chat.GetOpenAIBaseURLForProtocol(APIProtocolChatCompletions), name)
-
-			anthropic := newAccount(APIProtocolAnthropic)
-			require.Equal(t, legacyProviderDefaultBaseURL(platform, legacyMode, APIProtocolAnthropic), anthropic.GetAnthropicProtocolBaseURL(), name)
-			require.Equal(t, legacyProviderDefaultBaseURL(platform, legacyMode, APIProtocolChatCompletions), anthropic.GetOpenAIFormatBaseURL(), name)
-
-			adaptive := newAccount(APIProtocolAdaptive)
-			require.Equal(t, legacyProviderDefaultBaseURL(platform, legacyMode, APIProtocolChatCompletions), adaptive.GetOpenAIBaseURL(), name+"/adaptive-openai")
-			for _, protocol := range []string{APIProtocolChatCompletions, APIProtocolResponses, APIProtocolAnthropic, "unknown"} {
-				require.Equal(t, legacyProviderDefaultBaseURL(platform, legacyMode, protocol), adaptive.GetCNProtocolBaseURL(protocol), name+"/"+protocol)
+				name := platform + "/mode=" + mode + "/proto=" + proto
+				require.Equal(t, want, acct.GetOpenAIBaseURL(), name)
+				require.Equal(t, want, acct.GetOpenAIBaseURLForProtocol(APIProtocolChatCompletions), name)
+				require.Equal(t, want, acct.GetCNProtocolBaseURL(APIProtocolChatCompletions), name)
+				require.Equal(t, want, acct.defaultOpenAIBaseURL(), name)
 			}
 		}
 	}
 }
 
-func TestProviderProfile_CredentialsOverrideProfileDefaults(t *testing.T) {
-	// 账号 credentials 中的 api_base_urls > base_url > provider profile 默认端点。
-	account := &Account{
+// TestProviderProfile_UntrimmedCodingModeStaysPayGAcrossAllConsumers 联合回归 P1-02：
+// 带空格的 " coding " 在 GetAccountMode() / GetCodingPlanProvider() 与所有 Base URL
+// Getter 上保持 100% 一致的 payg 判定，避免网关走 Coding URL 而配额/余额服务按 payg 处理。
+func TestProviderProfile_UntrimmedCodingModeStaysPayGAcrossAllConsumers(t *testing.T) {
+	for _, tc := range []struct {
+		platform          string
+		wantPayGChat      string
+		wantPayGAnthropic string
+	}{
+		{PlatformKimi, "https://api.moonshot.cn", "https://api.moonshot.cn/anthropic"},
+		{PlatformZhipu, "https://open.bigmodel.cn/api/paas", "https://open.bigmodel.cn/api/anthropic"},
+		{PlatformDeepSeek, "https://api.deepseek.com", "https://api.deepseek.com/anthropic"},
+	} {
+		t.Run(tc.platform, func(t *testing.T) {
+			acct := &Account{
+				Platform: tc.platform,
+				Type:     AccountTypeAPIKey,
+				Credentials: map[string]any{
+					"api_key":      "sk-test",
+					"account_mode": " coding ",
+					"api_protocol": APIProtocolAdaptive,
+				},
+			}
+			require.Equal(t, AccountModePayG, acct.GetAccountMode())
+			require.Empty(t, acct.GetCodingPlanProvider())
+			require.Equal(t, tc.wantPayGChat, acct.GetOpenAIBaseURL())
+			require.Equal(t, tc.wantPayGChat, acct.GetOpenAIBaseURLForProtocol(APIProtocolChatCompletions))
+			require.Equal(t, tc.wantPayGChat, acct.GetCNProtocolBaseURL(APIProtocolChatCompletions))
+			require.Equal(t, tc.wantPayGAnthropic, acct.GetAnthropicProtocolBaseURL())
+			require.Equal(t, tc.wantPayGAnthropic, acct.GetCNProtocolBaseURL(APIProtocolAnthropic))
+			require.Equal(t, tc.wantPayGChat, acct.GetOpenAIFormatBaseURL())
+		})
+	}
+}
+
+// TestProviderProfile_AnthropicDefaultBaseURLContract 独立验证 V11-R01 新增的
+// Anthropic profile 默认端点契约（与旧版 5 个默认地址分开断言）。
+func TestProviderProfile_AnthropicDefaultBaseURLContract(t *testing.T) {
+	cases := []struct {
+		platform string
+		mode     string
+		want     string
+	}{
+		{PlatformKimi, "", "https://api.moonshot.cn/anthropic"},
+		{PlatformKimi, AccountModePayG, "https://api.moonshot.cn/anthropic"},
+		{PlatformKimi, AccountModeCoding, "https://api.kimi.com/coding"},
+		{PlatformKimi, " coding ", "https://api.moonshot.cn/anthropic"},
+		{PlatformZhipu, AccountModePayG, "https://open.bigmodel.cn/api/anthropic"},
+		{PlatformZhipu, AccountModeCoding, "https://open.bigmodel.cn/api/anthropic"},
+		{PlatformDeepSeek, AccountModePayG, "https://api.deepseek.com/anthropic"},
+		{PlatformDeepSeek, AccountModeCoding, "https://api.deepseek.com/anthropic"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.platform+"/"+tc.mode, func(t *testing.T) {
+			for _, proto := range []string{APIProtocolAdaptive, APIProtocolAnthropic} {
+				acct := &Account{
+					Platform: tc.platform,
+					Type:     AccountTypeAPIKey,
+					Credentials: map[string]any{
+						"api_key":      "sk-test",
+						"account_mode": tc.mode,
+						"api_protocol": proto,
+					},
+				}
+				require.Equal(t, tc.want, acct.GetAnthropicProtocolBaseURL(), proto)
+				require.Equal(t, tc.want, acct.GetCNProtocolBaseURL(APIProtocolAnthropic), proto)
+				require.Equal(t, tc.want, acct.GetOpenAIBaseURLForProtocol(APIProtocolAnthropic), proto)
+			}
+		})
+	}
+}
+
+// TestProviderProfile_BaseURLGetterPrecedenceConsistency 验证 P1-03：
+// 全部 Base URL Getter 严格遵循 api_base_urls[目标协议] > 账号显式 base_url > profile 默认地址，
+// 同一账号同一协议下不同 Getter 返回一致上游，绝不忽略显式 base_url 静默回落官方地址。
+func TestProviderProfile_BaseURLGetterPrecedenceConsistency(t *testing.T) {
+	// 1. 仅配置显式 base_url（无 api_base_urls）：adaptive / anthropic / responses 全部命中 base_url。
+	for _, proto := range []string{APIProtocolAdaptive, APIProtocolAnthropic, APIProtocolResponses, APIProtocolChatCompletions} {
+		t.Run("explicit_base_url_wins/"+proto, func(t *testing.T) {
+			acct := &Account{
+				Platform: PlatformKimi,
+				Type:     AccountTypeAPIKey,
+				Credentials: map[string]any{
+					"api_key":      "sk-test",
+					"account_mode": AccountModeCoding,
+					"api_protocol": proto,
+					"base_url":     "https://relay.example.com/custom/",
+				},
+			}
+			const want = "https://relay.example.com/custom"
+			require.Equal(t, want, acct.GetOpenAIBaseURL())
+			require.Equal(t, want, acct.GetOpenAIFormatBaseURL())
+			for _, targetProto := range []string{APIProtocolChatCompletions, APIProtocolResponses, APIProtocolAnthropic} {
+				require.Equal(t, want, acct.GetOpenAIBaseURLForProtocol(targetProto), targetProto)
+				require.Equal(t, want, acct.GetCNProtocolBaseURL(targetProto), targetProto)
+			}
+			if proto == APIProtocolAdaptive || proto == APIProtocolAnthropic {
+				require.Equal(t, want, acct.GetAnthropicProtocolBaseURL())
+			}
+			require.Empty(t, acct.GetCodingPlanProvider(), "relay base_url must not be treated as official Coding Plan")
+		})
+	}
+
+	// 2. 同时配置 base_url 与部分 api_base_urls：配置了的协议走 api_base_urls[proto]，未配置的走 base_url。
+	acct := &Account{
 		Platform: PlatformKimi,
 		Type:     AccountTypeAPIKey,
 		Credentials: map[string]any{
 			"api_key":      "sk-test",
 			"account_mode": AccountModeCoding,
 			"api_protocol": APIProtocolAdaptive,
-			"base_url":     "https://relay.example.com/custom/",
+			"base_url":     "https://relay.example.com/generic/",
 			"api_base_urls": map[string]any{
-				APIProtocolChatCompletions: "https://chat.relay.example.com/v1/",
-				APIProtocolResponses:       "https://resp.relay.example.com/v1/",
-				APIProtocolAnthropic:       "https://anth.relay.example.com/",
+				APIProtocolResponses: "https://resp.relay.example.com/v1/",
+				APIProtocolAnthropic: "https://anth.relay.example.com/",
 			},
 		},
 	}
-	require.Equal(t, "https://chat.relay.example.com/v1", account.GetOpenAIBaseURLForProtocol(APIProtocolChatCompletions))
-	require.Equal(t, "https://resp.relay.example.com/v1", account.GetOpenAIBaseURLForProtocol(APIProtocolResponses))
-	require.Equal(t, "https://anth.relay.example.com", account.GetAnthropicProtocolBaseURL())
-	require.Equal(t, "https://chat.relay.example.com/v1", account.GetCNProtocolBaseURL(APIProtocolChatCompletions))
-	require.Equal(t, "https://resp.relay.example.com/v1", account.GetCNProtocolBaseURL(APIProtocolResponses))
-	require.Equal(t, "https://anth.relay.example.com", account.GetCNProtocolBaseURL(APIProtocolAnthropic))
-	// 自定义中转绝不被误判为官方 Coding Plan。
-	require.Empty(t, account.GetCodingPlanProvider())
+	require.Equal(t, "https://relay.example.com/generic", acct.GetOpenAIBaseURLForProtocol(APIProtocolChatCompletions))
+	require.Equal(t, "https://relay.example.com/generic", acct.GetCNProtocolBaseURL(APIProtocolChatCompletions))
+	require.Equal(t, "https://resp.relay.example.com/v1", acct.GetOpenAIBaseURLForProtocol(APIProtocolResponses))
+	require.Equal(t, "https://resp.relay.example.com/v1", acct.GetCNProtocolBaseURL(APIProtocolResponses))
+	require.Equal(t, "https://anth.relay.example.com", acct.GetOpenAIBaseURLForProtocol(APIProtocolAnthropic))
+	require.Equal(t, "https://anth.relay.example.com", acct.GetCNProtocolBaseURL(APIProtocolAnthropic))
+	require.Equal(t, "https://anth.relay.example.com", acct.GetAnthropicProtocolBaseURL())
 
-	// 删除 api_base_urls 后，base_url 仍然优先于 profile 默认端点。
-	delete(account.Credentials, "api_base_urls")
-	require.Equal(t, "https://relay.example.com/custom", account.GetOpenAIBaseURL())
-	require.Equal(t, "https://relay.example.com/custom", account.GetAnthropicProtocolBaseURL())
-	require.Equal(t, "https://relay.example.com/custom", account.GetCNProtocolBaseURL(APIProtocolChatCompletions))
-	require.Empty(t, account.GetCodingPlanProvider())
+	// 3. 固定 anthropic 协议且仅配置了 base_url：GetOpenAIFormatBaseURL 不得跳过 base_url 回退官方地址。
+	fixedAnth := &Account{
+		Platform: PlatformDeepSeek,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":      "sk-test",
+			"api_protocol": APIProtocolAnthropic,
+			"base_url":     "https://private-relay.example.com/",
+		},
+	}
+	require.Equal(t, "https://private-relay.example.com", fixedAnth.GetOpenAIFormatBaseURL())
+	require.Equal(t, "https://private-relay.example.com", fixedAnth.GetCNProtocolBaseURL(APIProtocolChatCompletions))
+	require.Equal(t, "https://private-relay.example.com", fixedAnth.GetCNProtocolBaseURL(APIProtocolResponses))
+	require.Equal(t, "https://private-relay.example.com", fixedAnth.GetCNProtocolBaseURL(APIProtocolAnthropic))
 
-	// 删除 base_url 后，回落至 profile 的 coding 默认端点且官方 Coding Plan 识别保持不变。
-	delete(account.Credentials, "base_url")
-	require.Equal(t, DefaultKimiCodingBaseURL, account.GetOpenAIBaseURL())
-	require.Equal(t, DefaultKimiCodingAnthropicBaseURL, account.GetAnthropicProtocolBaseURL())
-	require.Equal(t, PlatformKimi, account.GetCodingPlanProvider())
+	// 4. 清除所有自定义 URL 后回落 profile 默认端点，且官方 Coding Plan 识别恢复。
+	delete(acct.Credentials, "api_base_urls")
+	delete(acct.Credentials, "base_url")
+	require.Equal(t, DefaultKimiCodingBaseURL, acct.GetOpenAIBaseURL())
+	require.Equal(t, DefaultKimiCodingBaseURL, acct.GetCNProtocolBaseURL(APIProtocolResponses))
+	require.Equal(t, DefaultKimiCodingAnthropicBaseURL, acct.GetCNProtocolBaseURL(APIProtocolAnthropic))
+	require.Equal(t, DefaultKimiCodingAnthropicBaseURL, acct.GetAnthropicProtocolBaseURL())
+	require.Equal(t, PlatformKimi, acct.GetCodingPlanProvider())
 }
 
 func TestProviderProfile_ProfilesMatchInitialThreePlatforms(t *testing.T) {

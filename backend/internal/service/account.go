@@ -1500,20 +1500,35 @@ func (a *Account) GetOpenAIAPIProtocol() string {
 	}
 }
 
+// resolveMultiProtocolBaseURL 按统一优先级解析多协议账号目标协议的上游基址：
+// api_base_urls[protocol] > 账号显式 base_url > provider profile 默认端点。
+// 保证各 Base URL Getter 对同一账号同一协议返回一致上游，绝不忽略显式 base_url 回落官方地址。
+func (a *Account) resolveMultiProtocolBaseURL(protocol string) string {
+	if a == nil {
+		return ""
+	}
+	if a.Credentials != nil {
+		if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
+			if value, ok := raw[protocol].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimRight(strings.TrimSpace(value), "/")
+			}
+		}
+		if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
+			return strings.TrimRight(baseURL, "/")
+		}
+	}
+	if baseURL := a.defaultProviderBaseURL(protocol); baseURL != "" {
+		return strings.TrimRight(baseURL, "/")
+	}
+	return ""
+}
+
 func (a *Account) GetOpenAIBaseURLForProtocol(protocol string) string {
 	if a == nil || a.Credentials == nil {
 		return ""
 	}
-	if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
-		if value, ok := raw[protocol].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimRight(strings.TrimSpace(value), "/")
-		}
-	}
-	if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
-		return strings.TrimRight(baseURL, "/")
-	}
-	if baseURL := a.defaultProviderBaseURL(protocol); baseURL != "" {
-		return strings.TrimRight(baseURL, "/")
+	if baseURL := a.resolveMultiProtocolBaseURL(protocol); baseURL != "" {
+		return baseURL
 	}
 	return a.defaultOpenAIBaseURL()
 }
@@ -1553,42 +1568,23 @@ func (a *Account) IsAnthropicProtocol() bool {
 }
 
 // GetCNProtocolBaseURL 返回多协议供应商指定协议的上游 base URL。
-// 账号凭证中的 api_base_urls[protocol] 始终最优先，其次 base_url（Chat 协议或与账号
-// 固定协议一致时），最后回落 provider profile 的官方默认端点；该模式不支持此协议时返回空串。
+// 严格遵循统一优先级：api_base_urls[protocol] > 账号显式 base_url > provider profile 默认端点。
+// 未配置显式地址且该模式不支持此协议时返回空串。
 func (a *Account) GetCNProtocolBaseURL(protocol string) string {
 	if a == nil || !a.IsMultiProtocolAPIKey() {
 		return ""
 	}
-	if a.Credentials != nil {
-		if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
-			if value, ok := raw[protocol].(string); ok && strings.TrimSpace(value) != "" {
-				return strings.TrimRight(strings.TrimSpace(value), "/")
-			}
-		}
-		if protocol == APIProtocolChatCompletions || a.GetAPIProtocol() == protocol {
-			if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
-				return strings.TrimRight(baseURL, "/")
-			}
-		}
-	}
-	return a.defaultProviderBaseURL(protocol)
+	return a.resolveMultiProtocolBaseURL(protocol)
 }
 
 // GetOpenAIFormatBaseURL 返回供 OpenAI 格式端点（/v1/models、/v1/chat/completions 等）
-// 使用的 base。固定 anthropic 协议且未单独指定 chat_completions 基址时回落该供应商 × 模式的
-// Chat Completions 官方默认基址。
+// 使用的 base。固定 anthropic 协议时遵循与 GetCNProtocolBaseURL(chat_completions) 一致的
+// 优先级（api_base_urls.chat_completions > base_url > profile 默认端点），不静默跳过显式 base_url。
 func (a *Account) GetOpenAIFormatBaseURL() string {
 	if a == nil || !a.IsAnthropicProtocol() {
 		return a.GetOpenAIBaseURL()
 	}
-	if a.Credentials != nil {
-		if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
-			if value, ok := raw[APIProtocolChatCompletions].(string); ok && strings.TrimSpace(value) != "" {
-				return strings.TrimRight(strings.TrimSpace(value), "/")
-			}
-		}
-	}
-	if baseURL := a.defaultProviderBaseURL(APIProtocolChatCompletions); baseURL != "" {
+	if baseURL := a.resolveMultiProtocolBaseURL(APIProtocolChatCompletions); baseURL != "" {
 		return baseURL
 	}
 	return a.GetOpenAIBaseURL()
@@ -1621,16 +1617,8 @@ func (a *Account) GetAnthropicProtocolBaseURL() string {
 	if a.IsOpenAICompatibleAPIKey() && a.IsMultiProtocolAPIKey() {
 		switch a.GetOpenAIAPIProtocol() {
 		case OpenAIAPIProtocolAdaptive, OpenAIAPIProtocolAnthropic:
-			if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
-				if value, ok := raw[OpenAIAPIProtocolAnthropic].(string); ok && strings.TrimSpace(value) != "" {
-					return strings.TrimRight(strings.TrimSpace(value), "/")
-				}
-			}
-			if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
-				return strings.TrimRight(baseURL, "/")
-			}
-			if baseURL := a.defaultProviderBaseURL(OpenAIAPIProtocolAnthropic); baseURL != "" {
-				return strings.TrimRight(baseURL, "/")
+			if baseURL := a.resolveMultiProtocolBaseURL(OpenAIAPIProtocolAnthropic); baseURL != "" {
+				return baseURL
 			}
 		}
 	}

@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +27,8 @@ import (
 // 按模型分流时据此判断模型是否支持入站协议：支持就同协议直通，省去一次协议转换
 // （见 modelProtocolSet）。
 //
-// 缓存范围：所有目录均按账号身份和规范化 URL 隔离，包括官方默认地址。目录可能随
+// 缓存范围：所有目录均按账号身份和规范化 URL 隔离，包括官方默认地址；未持久化账号
+// （account == nil || account.ID <= 0）按凭据指纹隔离，绝不共享 account=0。目录可能随
 // Key、租户或请求头不同，鉴权失败的刷新退避也不能影响其他账号或同账号的其他地址
 // （见 modelProtocolCatalogKey）。
 //
@@ -33,6 +37,10 @@ import (
 // 共用本轮刷新开始时的绝对截止时间，后加入者仅等剩余时间，并响应调用方 context
 // 取消（取消立即释放等待但不取消后台刷新）。超时后同一轮刷新中的后续请求立即回落
 // 内置规则，失败退避期内不再等待。
+//
+// 内存治理：目录条目受有界容量（modelProtocolCatalogMaxEntries）与空闲回收窗口
+// （modelProtocolCatalogIdleTTL）约束；回收时跳过正在刷新的 entry，并优先保留仍处
+// 失败退避期内的条目，确保单飞与退避语义不被破坏。
 
 const (
 	modelProtocolCatalogTTL           = 30 * time.Minute
@@ -40,14 +48,17 @@ const (
 	modelProtocolCatalogTimeout       = 15 * time.Second
 	modelProtocolCatalogFirstLoadWait = 2 * time.Second
 	modelProtocolCatalogMaxBodyBytes  = 2 << 20
+	modelProtocolCatalogMaxEntries    = 512
+	modelProtocolCatalogIdleTTL       = 2 * time.Hour
 )
 
 type modelProtocolCatalogEntry struct {
 	// models 以小写模型 ID 为键，值为上游声明的协议（保持上游顺序）。
-	models     map[string][]string
-	fetchedAt  time.Time
-	retryAt    time.Time
-	refreshing bool
+	models       map[string][]string
+	fetchedAt    time.Time
+	retryAt      time.Time
+	lastAccessAt time.Time
+	refreshing   bool
 	// done 在进行中的刷新结束时关闭。
 	done chan struct{}
 	// firstLoadDeadline 是本轮冷启动刷新共享的绝对等待截止时间。
@@ -57,12 +68,21 @@ type modelProtocolCatalogEntry struct {
 type modelProtocolCatalog struct {
 	mu      sync.Mutex
 	entries map[string]*modelProtocolCatalogEntry
+	// maxEntries 覆盖默认的 modelProtocolCatalogMaxEntries（<=0 使用默认值，供测试覆盖）。
+	maxEntries int
 }
 
 // upstreamModelProtocols 是全进程共享的模型协议目录（按「账号身份 + 规范化 URL」隔离条目）。
 var upstreamModelProtocols modelProtocolCatalog
 
-func (c *modelProtocolCatalog) entryLocked(key string) *modelProtocolCatalogEntry {
+func (c *modelProtocolCatalog) capacityLimit() int {
+	if c.maxEntries > 0 {
+		return c.maxEntries
+	}
+	return modelProtocolCatalogMaxEntries
+}
+
+func (c *modelProtocolCatalog) entryLocked(key string, now time.Time) *modelProtocolCatalogEntry {
 	if c.entries == nil {
 		c.entries = make(map[string]*modelProtocolCatalogEntry)
 	}
@@ -71,7 +91,54 @@ func (c *modelProtocolCatalog) entryLocked(key string) *modelProtocolCatalogEntr
 		entry = &modelProtocolCatalogEntry{}
 		c.entries[key] = entry
 	}
+	entry.lastAccessAt = now
+	c.evictLocked(now, key)
 	return entry
+}
+
+// evictLocked 清理超期空闲条目并在超出容量上限时按 LRU 淘汰，
+// 始终跳过 keepKey 与正在后台刷新的条目，优先保留仍处失败退避期的条目。
+func (c *modelProtocolCatalog) evictLocked(now time.Time, keepKey string) {
+	if len(c.entries) == 0 {
+		return
+	}
+	// Pass 1：回收长时间未访问且不在刷新、不在失败退避期内的空闲条目。
+	for key, entry := range c.entries {
+		if key == keepKey || entry.refreshing || now.Before(entry.retryAt) {
+			continue
+		}
+		if !entry.lastAccessAt.IsZero() && now.Sub(entry.lastAccessAt) >= modelProtocolCatalogIdleTTL {
+			delete(c.entries, key)
+		}
+	}
+	limit := c.capacityLimit()
+	for len(c.entries) > limit {
+		evictKey := ""
+		var evictTime time.Time
+		// 优先淘汰非退避期中最久未访问的条目；若全部剩余可淘汰条目均在退避期，再淘汰最旧退避条目以守住内存上限。
+		for _, allowBackoff := range []bool{false, true} {
+			for key, entry := range c.entries {
+				if key == keepKey || entry.refreshing {
+					continue
+				}
+				if !allowBackoff && now.Before(entry.retryAt) {
+					continue
+				}
+				if evictKey == "" || entry.lastAccessAt.Before(evictTime) {
+					evictKey = key
+					evictTime = entry.lastAccessAt
+				}
+			}
+			if evictKey != "" {
+				break
+			}
+		}
+		if evictKey == "" {
+			// 剩余全部为正在刷新的单飞条目或 keepKey，严禁淘汰正在刷新的条目。
+			break
+		}
+		delete(c.entries, evictKey)
+	}
 }
 
 // lookup 返回 key 目录中 model 支持的协议；目录尚未就绪或模型不在目录中时返回 nil。
@@ -86,7 +153,7 @@ func (c *modelProtocolCatalog) lookup(ctx context.Context, key, model string, no
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry := c.entryLocked(key)
+	entry := c.entryLocked(key, now)
 	stale := entry.models == nil || now.Sub(entry.fetchedAt) >= modelProtocolCatalogTTL
 	if stale && !entry.refreshing && !now.Before(entry.retryAt) && refresh != nil {
 		entry.refreshing = true
@@ -119,7 +186,7 @@ func (c *modelProtocolCatalog) lookup(ctx context.Context, key, model string, no
 func (c *modelProtocolCatalog) store(key string, models map[string][]string, err error, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry := c.entryLocked(key)
+	entry := c.entryLocked(key, now)
 	entry.refreshing = false
 	if entry.done != nil {
 		close(entry.done)
@@ -248,15 +315,48 @@ func normalizeModelProtocolCatalogURL(rawURL string) string {
 	return parsed.String()
 }
 
+// ephemeralAccountCatalogFingerprint 为未持久化账号（ID <= 0）计算确定性凭据指纹，
+// 确保不同未保存凭据/请求头/代理不会共享 account=0 的目录缓存与失败退避。
+func ephemeralAccountCatalogFingerprint(account *Account) string {
+	if account == nil {
+		return "nil"
+	}
+	h := sha256.New()
+	writePart := func(label, value string) {
+		_, _ = io.WriteString(h, label)
+		_, _ = io.WriteString(h, "=")
+		_, _ = io.WriteString(h, value)
+		_, _ = io.WriteString(h, "\x00")
+	}
+	writePart("platform", account.Platform)
+	writePart("mode", account.providerAccountMode())
+	writePart("key", account.GetOpenAIProtocolAPIKey())
+	if account.ProxyID != nil && account.Proxy != nil {
+		writePart("proxy", account.Proxy.URL())
+	}
+	overrides := account.GetHeaderOverrides()
+	if len(overrides) > 0 {
+		names := make([]string, 0, len(overrides))
+		for name := range overrides {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			writePart("hdr:"+name, overrides[name])
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
 // modelProtocolCatalogKey 按「账号身份 + 规范化 URL」隔离目录及刷新退避，
 // 绝不按协议共享，避免一个账号的目录或鉴权失败影响同地址的其他账号，
-// 也避免同账号在不同地址间互相污染。
+// 也避免同账号在不同地址间互相污染；未持久化账号（ID <= 0）按凭据指纹隔离。
 func modelProtocolCatalogKey(account *Account, rawURL string) string {
-	var accountID int64
-	if account != nil {
-		accountID = account.ID
+	normalized := normalizeModelProtocolCatalogURL(rawURL)
+	if account != nil && account.ID > 0 {
+		return fmt.Sprintf("%s#account=%d", normalized, account.ID)
 	}
-	return fmt.Sprintf("%s#account=%d", normalizeModelProtocolCatalogURL(rawURL), accountID)
+	return fmt.Sprintf("%s#ephemeral=%s", normalized, ephemeralAccountCatalogFingerprint(account))
 }
 
 // applyMultiProtocolCatalogUserAgent 为有官方 UA 约定的多协议目录端点写入默认 UA。

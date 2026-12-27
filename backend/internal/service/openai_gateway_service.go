@@ -2769,7 +2769,7 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 			}
 			return apiKey, "apikey", nil
 		}
-		apiKey := account.GetOpenAIApiKey()
+		apiKey := account.GetOpenAIProtocolAPIKey()
 		if apiKey == "" {
 			return "", "", errors.New("api_key not found in credentials")
 		}
@@ -2958,12 +2958,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		originalModel = reqModel
 		ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	}
-	if ((account.Platform == PlatformKimi || account.Platform == PlatformZhipu) && !account.UsesNativeResponsesForDomesticProvider()) ||
-		(account.Platform == PlatformDeepSeek && !account.UsesNativeResponsesForDomesticProvider()) {
-		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
-	}
-
-	if account.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(account.Extra) {
+	// 上游协议统一由 resolveUpstreamProtocolFor 判定（按模型分流或账号配置了
+	// credentials.protocol_rules 时按映射后的模型匹配规则，并结合模型协议目录）。
+	routingModel := upstreamRoutingModel(account, body, "")
+	switch s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel) {
+	case APIProtocolAnthropic:
+		return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
+	case APIProtocolChatCompletions:
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
 	}
 	if account.IsOpenAIOAuthLike() {

@@ -17,7 +17,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -59,9 +58,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		body = sanitizedBody
 	}
 	beginUpstreamResponseModelObservation(c) // V03-R11：每次转发尝试重置上游响应模型观测（本路径未接观测时保持为空，避免沿用上次尝试的值）
-	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
-		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
-	}
 	// OpenAI API Key Chat upstreams do not understand Anthropic web_search; use
 	// the shared emulation only for an explicitly enabled, search-only request.
 	if account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
@@ -73,26 +69,21 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		return &OpenAIForwardResult{Model: res.Model, Stream: stream, Duration: res.Duration}, nil
 	}
-	// Domestic providers default to the controlled Anthropic↔Chat bridge. A
-	// fixed anthropic protocol is an explicit operator declaration that this
-	// account has a native Messages endpoint, so it must use that selected URL.
-	if account != nil && (account.Platform == PlatformKimi || account.Platform == PlatformZhipu || account.Platform == PlatformDeepSeek) {
-		if account.GetOpenAIAPIProtocol() == OpenAIAPIProtocolAnthropic {
-			return s.forwardAnthropicViaNativeMessages(ctx, c, account, body, defaultMappedModel)
-		}
+	// 上游协议统一由 resolveUpstreamProtocolFor 判定：显式 api_protocol / 账号
+	// credentials.protocol_rules / 模型协议目录 / 国产受控桥接与 OpenAI 探针在此收口。
+	routingModel := upstreamRoutingModel(account, body, defaultMappedModel)
+	switch s.resolveUpstreamProtocolFor(ctx, account, APIProtocolAnthropic, routingModel) {
+	case APIProtocolAnthropic:
+		return s.forwardAnthropicViaNativeMessages(ctx, c, account, body, defaultMappedModel)
+	case APIProtocolChatCompletions:
+		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 		// A key configured for a native Responses endpoint must not be sent to
 		// the implicit vendor Chat host. Require an explicit Chat destination.
-		if account.Platform == PlatformDeepSeek && account.UsesNativeResponsesForDomesticProvider() &&
+		if account != nil && account.Platform == PlatformDeepSeek && account.UsesNativeResponsesForDomesticProvider() &&
 			!hasProtocolBaseURL(account.Credentials, OpenAIAPIProtocolChat) &&
 			strings.TrimSpace(account.GetCredential("base_url")) == "" {
 			return nil, errors.New("DeepSeek Messages requires a configured Chat endpoint for a native Responses account")
 		}
-		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
-	}
-	// Generic API-key accounts configured for Chat-only (or detected as
-	// Responses-incompatible) reuse the same local bridge. OAuth, forced
-	// Responses, and auto+supported accounts retain the Responses path.
-	if account != nil && account.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(account.Extra) {
 		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
 	startTime := time.Now()
@@ -627,6 +618,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 // bridge as their controlled default.
 func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Context, c *gin.Context, account *Account, body []byte, defaultMappedModel string) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
+	SetActualOpenAIUpstreamEndpoint(c, "/v1/messages")
 	var request apicompat.AnthropicRequest
 	if err := json.Unmarshal(body, &request); err != nil {
 		return nil, fmt.Errorf("parse anthropic request: %w", err)

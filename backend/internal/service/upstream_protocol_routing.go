@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -89,19 +90,30 @@ func matchProtocolRuleSet(model string, rules []ProtocolRule) ([]string, bool) {
 	return nil, false
 }
 
-func (a *Account) configuredProtocolRules() ([]ProtocolRule, bool) {
+// hasConfiguredProtocolRules 报告账号凭证是否显式携带了 protocol_rules 键（不静默忽略损坏配置）。
+func (a *Account) hasConfiguredProtocolRules() bool {
 	if a == nil || a.Credentials == nil {
-		return nil, false
+		return false
+	}
+	raw, ok := a.Credentials[protocolRulesCredentialKey]
+	return ok && raw != nil
+}
+
+// parseConfiguredProtocolRules 解析账号凭证中的 protocol_rules，显式区分「未配置」与「配置损坏」。
+// 未配置返回 (nil, false, nil)；配置损坏返回 (nil, true, err)。
+func (a *Account) parseConfiguredProtocolRules() ([]ProtocolRule, bool, error) {
+	if a == nil || a.Credentials == nil {
+		return nil, false, nil
 	}
 	raw, ok := a.Credentials[protocolRulesCredentialKey]
 	if !ok || raw == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	rules, err := parseProtocolRules(raw)
 	if err != nil {
-		return nil, false
+		return nil, true, err
 	}
-	return rules, true
+	return rules, true, nil
 }
 
 func parseProtocolRules(raw any) ([]ProtocolRule, error) {
@@ -244,15 +256,18 @@ func NormalizeProtocolRulesCredentials(credentials map[string]any) error {
 // 只做判断，不改写请求体、不发请求；各入口再按「入站 × 上游」选择转换路径。
 //
 // inbound 为入站协议；/v1/chat/completions 收到 Responses 形状请求体时按
-// responses 计。model 仅按模型分流的账号使用，取 upstreamRoutingModel 的结果。
+// responses 计。model 取 upstreamRoutingModel 的结果（按模型分流或配置了
+// credentials.protocol_rules 的账号使用）。
 // catalog 为上游模型目录给出的该模型支持的协议（见 model_protocol_catalog.go），未知时为 nil。
 //
 // 优先级：
-//  1. 按模型分流的供应商（多模型聚合平台）：显式 api_protocol 直接生效；否则先得到
-//     该模型支持的协议集合（见 modelProtocolSet，账号 protocol_rules 优先于目录与
-//     profile 默认规则），入站协议在集合中时同协议直通，不在时走集合首项（首选协议）。
-//  2. 按入站协议分流的多协议供应商（单一厂商）：显式 api_protocol 直接生效；
-//     adaptive 时若供应商提供入站协议的原生端点则走同协议，否则回落 Chat Completions。
+//  1. 按模型分流的供应商（多模型聚合平台）：显式固定 api_protocol 直接生效；否则先得到
+//     该模型支持的协议集合（账号 protocol_rules 优先于目录与 profile 默认规则），
+//     入站协议在集合中时同协议直通，不在时走集合首项（首选协议）。
+//  2. 按入站协议分流的多协议供应商（单一厂商）：显式固定 api_protocol 直接生效；
+//     未固定时若账号配置了 credentials.protocol_rules 且命中该模型，则账号规则优先；
+//     否则国产单一厂商保留既有兼容行为（Responses 入站仅显式配置 responses 基址时走原生，
+//     其余走受控 Chat Completions），非国产按入站直通或回落 Chat Completions。
 //  3. 非多协议平台：按 shouldForwardOpenAIResponsesViaRawChatCompletions 判定
 //     Chat Completions 或 Responses。
 //
@@ -265,19 +280,51 @@ func resolveUpstreamProtocol(account *Account, inbound, model string, catalog []
 		return account.resolveModelRoutedProtocolFor(model, inbound, catalog)
 	}
 	if account.IsMultiProtocolAPIKey() {
-		switch account.GetAPIProtocol() {
-		case APIProtocolAdaptive:
+		explicitProto := strings.ToLower(strings.TrimSpace(account.GetCredential(openAIAPIProtocolCredential)))
+		switch explicitProto {
+		case APIProtocolAnthropic:
+			return APIProtocolAnthropic
+		case APIProtocolChatCompletions:
+			return APIProtocolChatCompletions
+		case APIProtocolResponses:
+			if account.SupportsNativeCNResponses() && (!account.IsCNProvider() || (inbound == APIProtocolResponses && account.UsesNativeResponsesForDomesticProvider())) {
+				return APIProtocolResponses
+			}
+			return APIProtocolChatCompletions
+		}
+
+		if rules, configured, err := account.parseConfiguredProtocolRules(); configured {
+			if err != nil {
+				slog.Warn("account_protocol_rules_invalid",
+					"account_id", account.ID,
+					"platform", account.Platform,
+					"error", err,
+				)
+			} else if set, ok := matchProtocolRuleSet(model, rules); ok {
+				if slices.Contains(set, inbound) {
+					return inbound
+				}
+				return set[0]
+			}
+		}
+
+		// 国产单一厂商未配置自定义规则时保留 CCAI 既有兼容行为：
+		// - Responses 入站仅显式配置 api_base_urls.responses 时走原生 Responses；
+		// - Chat / Messages 入站走受控 Chat Completions（原生 Anthropic 需显式 api_protocol=anthropic 或 protocol_rules）。
+		if account.IsCNProvider() {
+			if inbound == APIProtocolResponses && account.UsesNativeResponsesForDomesticProvider() {
+				return APIProtocolResponses
+			}
+			return APIProtocolChatCompletions
+		}
+
+		if account.IsAdaptiveAPIProtocol() {
 			if account.providerSupportsProtocol(inbound) {
 				return inbound
 			}
 			return APIProtocolChatCompletions
-		case APIProtocolAnthropic:
-			return APIProtocolAnthropic
-		case APIProtocolResponses:
-			return APIProtocolResponses
-		default:
-			return APIProtocolChatCompletions
 		}
+		return APIProtocolChatCompletions
 	}
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		return APIProtocolChatCompletions
@@ -309,16 +356,22 @@ func (a *Account) resolveModelRoutedProtocolFor(model, inbound string, catalog [
 // modelProtocolSet 返回模型支持的上游协议集合（首项为首选），来源依次为：
 //  1. 账号 protocol_rules 中命中的规则（管理员显式配置，优先于目录与 profile 默认规则）；
 //  2. 上游模型目录（catalog）：首选沿用内置规则对该模型的首选（在集合内时），否则取目录首项；
-//  3. profile 内置规则——仅在账号未配置 protocol_rules 时，已配置但未命中视为有意不走内置规则；
+//  3. profile 内置规则——仅在账号未配置 protocol_rules 时，已配置（含损坏）不静默回退内置规则；
 //  4. Chat Completions，避免落入 Responses 转换链。
 func (a *Account) modelProtocolSet(model string, catalog []string) []string {
-	rules, configured := a.configuredProtocolRules()
+	rules, configured, err := a.parseConfiguredProtocolRules()
 	if configured {
-		if set, ok := matchProtocolRuleSet(model, rules); ok {
+		if err != nil {
+			slog.Warn("account_protocol_rules_invalid",
+				"account_id", a.ID,
+				"platform", a.Platform,
+				"error", err,
+			)
+		} else if set, ok := matchProtocolRuleSet(model, rules); ok {
 			return set
 		}
 	}
-	profileRules := a.providerProfile().Endpoints(a.GetCredential("account_mode")).ProtocolRules
+	profileRules := a.providerProfile().Endpoints(a.providerAccountMode()).ProtocolRules
 	if set := a.supportedCatalogProtocols(catalog); len(set) > 0 {
 		preferred := matchProtocolRules(model, profileRules)
 		if slices.Contains(set, preferred) {
@@ -351,10 +404,10 @@ func resolveMappedUpstreamModel(account *Account, body []byte, defaultMappedMode
 	return normalizeOpenAIModelForUpstream(account, billing)
 }
 
-// upstreamRoutingModel 返回参与协议分流的模型名：仅按模型分流的账号需要，按账号
-// 模型映射与上游归一后的名字匹配规则；其余账号的分流与模型无关，返回空串。
+// upstreamRoutingModel 返回参与协议分流的模型名：按模型分流或配置了 credentials.protocol_rules
+// 的账号按账号模型映射与上游归一后的名字匹配规则；其余账号的分流与模型无关，返回空串。
 func upstreamRoutingModel(account *Account, body []byte, defaultMappedModel string) string {
-	if !account.routesByModel() {
+	if !account.routesByModel() && !account.hasConfiguredProtocolRules() {
 		return ""
 	}
 	return resolveMappedUpstreamModel(account, body, defaultMappedModel)

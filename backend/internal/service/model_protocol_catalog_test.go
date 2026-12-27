@@ -250,6 +250,57 @@ func TestModelProtocolCatalogFirstLoadWaitRespondsToCancellation(t *testing.T) {
 	})
 }
 
+// P2-03：验证有界容量与空闲回收——回收跳过正在刷新的单飞条目并优先保留处于失败退避期内的条目。
+func TestModelProtocolCatalogEvictsIdleAndRespectsCapacityCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		catalog := modelProtocolCatalog{maxEntries: 3}
+		models := map[string][]string{"gpt-5.5": {APIProtocolResponses}}
+		start := time.Now()
+
+		// 1. 写入 3 条记录：k1 普通旧缓存，k2 失败退避，k3 正在刷新（单飞）。
+		catalog.store("k1", models, nil, start)
+		catalog.store("k2", nil, errors.New("upstream 401"), start.Add(time.Second))
+
+		releaseK3 := make(chan struct{})
+		var k3Refreshes atomic.Int32
+		go func() {
+			_ = catalog.lookup(t.Context(), "k3", "gpt-5.5", start.Add(2*time.Second), func() {
+				k3Refreshes.Add(1)
+				<-releaseK3
+				catalog.store("k3", models, nil, time.Now())
+			})
+		}()
+		synctest.Wait()
+
+		// 2. 写入第 4 条 k4 触发容量上限：优先淘汰非退避、非刷新的最旧条目 k1，保留 k2（退避）与 k3（刷新中）。
+		catalog.store("k4", models, nil, start.Add(3*time.Second))
+		catalog.mu.Lock()
+		require.NotContains(t, catalog.entries, "k1", "oldest idle non-backoff entry must be evicted")
+		require.Contains(t, catalog.entries, "k2", "active failure backoff entry must be preserved over idle entry")
+		require.Contains(t, catalog.entries, "k3", "in-flight refreshing entry must never be evicted")
+		require.Contains(t, catalog.entries, "k4")
+		catalog.mu.Unlock()
+
+		// 3. k3 在刷新期间的后续调用仍共享单飞，不触发第二次刷新。
+		time.Sleep(modelProtocolCatalogFirstLoadWait)
+		require.Nil(t, catalog.lookup(t.Context(), "k3", "gpt-5.5", time.Now(), func() {
+			k3Refreshes.Add(1)
+		}))
+		require.EqualValues(t, 1, k3Refreshes.Load())
+		close(releaseK3)
+		synctest.Wait()
+
+		// 4. 超过空闲回收阈值（2h）后访问新键 k5，自动清理过期空闲条目 k4 与退避期已过的 k2。
+		time.Sleep(modelProtocolCatalogIdleTTL + time.Minute)
+		catalog.store("k5", models, nil, time.Now())
+		catalog.mu.Lock()
+		require.NotContains(t, catalog.entries, "k2")
+		require.NotContains(t, catalog.entries, "k4")
+		require.Contains(t, catalog.entries, "k5")
+		catalog.mu.Unlock()
+	})
+}
+
 // 官方默认地址和自定义上游均按「账号身份 + 规范化 URL」隔离；请求头覆写正常生效。
 func TestModelProtocolCatalogKeyAndHeaders(t *testing.T) {
 	registerTestCatalogAggregatorProfile(t)
@@ -295,6 +346,82 @@ func TestModelProtocolCatalogKeyAndHeaders(t *testing.T) {
 	headers = modelProtocolCatalogHeaders(custom, customURL)
 	require.Equal(t, "t-1", getHeaderRaw(headers, "x-tenant"))
 	require.Equal(t, "Bearer user_test_key", headers.Get("Authorization"), "blocked auth header override must not clobber bearer key")
+}
+
+// P2-04：未持久化账号（nil 或 ID <= 0）绝不共享 account=0 缓存键，不同凭据/头覆写各自隔离目录与退避。
+func TestModelProtocolCatalogEphemeralAccountsIsolatedByCredentials(t *testing.T) {
+	registerTestCatalogAggregatorProfile(t)
+
+	const modelsURL = "https://catalog-aggregator.example/provider/v1/models"
+	nilKey := modelProtocolCatalogKey(nil, modelsURL)
+	require.NotContains(t, nilKey, "#account=0")
+	require.Contains(t, nilKey, "#ephemeral=")
+
+	unsavedBad := testCatalogAggregatorAccount(0)
+	unsavedBad.Credentials["api_key"] = "invalid-key"
+	unsavedChat := testCatalogAggregatorAccount(0)
+	unsavedChat.Credentials["api_key"] = "healthy-key-chat"
+	unsavedResp := testCatalogAggregatorAccount(0)
+	unsavedResp.Credentials["api_key"] = "healthy-key-chat"
+	unsavedResp.Credentials["header_override_enabled"] = true
+	unsavedResp.Credentials["header_overrides"] = map[string]any{"X-Tenant": "responses-tenant"}
+
+	keyBad := modelProtocolCatalogKey(unsavedBad, modelsURL)
+	keyChat := modelProtocolCatalogKey(unsavedChat, modelsURL)
+	keyResp := modelProtocolCatalogKey(unsavedResp, modelsURL)
+	require.NotContains(t, keyBad, "#account=0")
+	require.NotEqual(t, keyBad, keyChat, "different api_keys on unsaved accounts must produce distinct keys")
+	require.NotEqual(t, keyChat, keyResp, "different header_overrides on unsaved accounts must produce distinct keys")
+
+	t.Cleanup(func() {
+		upstreamModelProtocols.mu.Lock()
+		defer upstreamModelProtocols.mu.Unlock()
+		delete(upstreamModelProtocols.entries, keyBad)
+		delete(upstreamModelProtocols.entries, keyChat)
+		delete(upstreamModelProtocols.entries, keyResp)
+	})
+
+	upstream := &modelCatalogAccountUpstream{failureStatus: http.StatusUnauthorized}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	require.Nil(t, svc.modelCatalogProtocols(t.Context(), unsavedBad, "vendor/model"))
+	require.Equal(t, []string{APIProtocolChatCompletions}, svc.modelCatalogProtocols(t.Context(), unsavedChat, "vendor/model"))
+	require.Equal(t, []string{APIProtocolResponses}, svc.modelCatalogProtocols(t.Context(), unsavedResp, "vendor/model"))
+}
+
+// P2-02：并发在启用 header_overrides 的同一 *Account 上查询目录与构造请求头，-race 下零数据竞争。
+func TestModelProtocolCatalogConcurrentHeaderOverridesNoRace(t *testing.T) {
+	registerTestCatalogAggregatorProfile(t)
+
+	upstream := &testModelCatalogStaticUpstream{status: http.StatusOK, body: testModelProtocolCatalogSample}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	id := time.Now().UnixNano()
+	shared := testCatalogAggregatorAccount(id)
+	shared.Credentials["header_override_enabled"] = true
+	shared.Credentials["header_overrides"] = map[string]any{
+		"X-Tenant": "race-tenant",
+		"X-Region": "cn-east",
+	}
+	modelsURL := buildOpenAIModelsURL(shared.GetCNProtocolBaseURL(APIProtocolChatCompletions))
+	t.Cleanup(func() {
+		upstreamModelProtocols.mu.Lock()
+		defer upstreamModelProtocols.mu.Unlock()
+		delete(upstreamModelProtocols.entries, modelProtocolCatalogKey(shared, modelsURL))
+	})
+
+	const workers = 16
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			hdrs := modelProtocolCatalogHeaders(shared, modelsURL)
+			require.Equal(t, "race-tenant", getHeaderRaw(hdrs, "x-tenant"))
+			require.Equal(t, "cn-east", getHeaderRaw(hdrs, "x-region"))
+			protocols := svc.modelCatalogProtocols(t.Context(), shared, "deepseek/deepseek-v4-flash")
+			require.Equal(t, []string{APIProtocolChatCompletions, APIProtocolResponses}, protocols)
+		}()
+	}
+	wg.Wait()
 }
 
 type modelCatalogAccountUpstream struct {
