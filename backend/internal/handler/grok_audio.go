@@ -81,17 +81,11 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 		if preAcceptCtx.Err() != nil || failoverClientGone(c) {
 			break
 		}
-		// Realtime's voice model is not a text-model capability. Passing a
-		// concrete text model here would reject accounts mapped only to an
-		// older/default text model before the upstream handshake can decide.
-		// An empty requested model keeps account selection capability-based;
-		// the actual voice model remains in the upstream WS query below.
-		candidate, _, selectErr := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			preAcceptCtx, apiKey.GroupID, "", "", "", failed,
-			service.OpenAIUpstreamTransportHTTPSSE,
-			service.OpenAIEndpointCapabilityChatCompletions,
-			false, false, false, service.PlatformGrok,
-		)
+		// Select the single next eligible Grok candidate without sweeping past
+		// busy slots inside the scheduler so slot/credential/handshake failures
+		// share one unified 4-attempt budget and distinguish 0 candidates (503)
+		// from all attempted candidates failing (502).
+		candidate, selectErr := h.gatewayService.SelectGrokRealtimeCandidate(preAcceptCtx, apiKey.GroupID, failed)
 		if selectErr != nil || candidate == nil || candidate.Account == nil {
 			break
 		}
@@ -116,13 +110,16 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 		}
 		candidateUpstream, openErr := h.gatewayService.OpenGrokRealtime(preAcceptCtx, account, token, model, c.Request.URL.Query())
 		if openErr != nil {
-			reqLog.Warn("grok_realtime.pre_accept_failed", zap.Int64("account_id", account.ID), zap.Error(openErr))
 			statusCode := http.StatusBadGateway
 			var dialErr *service.GrokRealtimeDialError
 			if errors.As(openErr, &dialErr) && dialErr.StatusCode > 0 {
 				statusCode = dialErr.StatusCode
 			}
-			h.gatewayService.HandleGrokRealtimeUpstreamError(c.Request.Context(), account, statusCode, []byte(openErr.Error()))
+			reqLog.Warn("grok_realtime.pre_accept_failed",
+				zap.Int64("account_id", account.ID),
+				zap.Int("upstream_status", statusCode),
+			)
+			h.gatewayService.HandleGrokRealtimeUpstreamError(c.Request.Context(), account, statusCode, nil)
 			release()
 			release = nil
 			failed[account.ID] = struct{}{}
@@ -147,18 +144,20 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(service.DefaultGrokRealtimeWSReadLimitBytes)
 	defer func() { _ = conn.CloseNow() }()
 
 	started := time.Now()
 	audioObserved, proxyErr := h.gatewayService.ProxyGrokRealtimeConn(c.Request.Context(), c, conn, upstream)
 	elapsed := time.Since(started)
 	if proxyErr != nil {
-		reqLog.Info("grok_realtime.proxy_failed", zap.Error(proxyErr))
+		reqLog.Info("grok_realtime.proxy_failed", zap.Int("close_status", int(coderws.CloseStatus(proxyErr))))
 		if !isExpectedGrokRealtimeClose(proxyErr) {
 			_ = conn.Close(coderws.StatusInternalError, "upstream realtime websocket failed")
-			return
 		}
 	}
+	// Separate close handling from billing: once non-empty audio was observed
+	// and elapsed > 0, bill once regardless of normal or abnormal closure.
 	if result := grokRealtimeBillingResult(model, elapsed, audioObserved); result != nil {
 		h.recordGrokVoiceUsage(c, apiKey, selection.Account, subscription, "realtime", nil, result)
 	}
@@ -212,7 +211,7 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 	}
 
 	readStart := time.Now()
-	body, err := readGrokVoiceGatewayBody(c)
+	body, err := readGrokVoiceGatewayBody(c, h.effectiveGrokVoiceBodyReadIdleTimeout())
 	if err != nil {
 		if errors.Is(err, errGrokVoiceBodyRequired) {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -227,7 +226,8 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 		subject, _ := middleware2.GetAuthSubjectFromContext(c)
 		reqLog := requestLogger(c, "handler.openai_gateway.grok_voice", zap.String("endpoint", endpoint))
 		// TTS bodies use {"input":"..."} (and variants). Normalize to chat messages so
-		// content moderation extractors see the spoken text.
+		// content moderation extractors see the spoken text, while suppressing excerpt
+		// persistence so spoken text is never stored in moderation/audit logs.
 		auditBody := body
 		if input := extractGrokTTSInputText(body); input != "" {
 			if b, marshalErr := json.Marshal(map[string]any{
@@ -236,7 +236,7 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 				auditBody = b
 			}
 		}
-		if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIChat, "grok-4.5", auditBody); decision != nil && !decision.AllowNextStage {
+		if decision := h.checkSecurityAuditNoExcerpt(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIChat, "grok-4.5", auditBody); decision != nil && !decision.AllowNextStage {
 			h.openAISecurityAuditError(c, decision)
 			return
 		}
@@ -303,12 +303,33 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 			return
 		}
 		var failoverErr *service.UpstreamFailoverError
-		if errors.As(forwardErr, &failoverErr) && failoverErr.ShouldRetryNextAccount() {
-			failed[account.ID] = struct{}{}
-			last = failoverErr
-			continue
+		if errors.As(forwardErr, &failoverErr) {
+			if failoverErr.ShouldRetryNextAccount() && !service.IsResponseCommitted(c) && !c.Writer.Written() {
+				failed[account.ID] = struct{}{}
+				last = failoverErr
+				continue
+			}
+			if !service.IsResponseCommitted(c) && !c.Writer.Written() {
+				if failoverErr.Reason == service.GatewayFailureReasonGrokMediaPressure {
+					writeGrokMediaPressure(c, h, failoverErr)
+				} else {
+					h.finishGrokMediaFailover(c, failoverErr, false)
+				}
+			}
+			return
 		}
-		// Non-failover errors: handleGrokMediaErrorResponse / transport already wrote response.
+		// Never return an empty 200 OK when ForwardGrokVoice fails before
+		// committing an HTTP response (credential, URL/request, or I/O read errors).
+		if errors.Is(forwardErr, context.Canceled) || failoverClientGone(c) {
+			return
+		}
+		if !service.IsResponseCommitted(c) && !c.Writer.Written() {
+			if errors.Is(forwardErr, service.ErrInvalidGrokVoiceEndpoint) {
+				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Invalid voice endpoint path")
+			} else {
+				h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
+			}
+		}
 		return
 	}
 	if last != nil {
@@ -506,9 +527,16 @@ func (h *OpenAIGatewayHandler) recordGrokVoiceUsage(
 
 var errGrokVoiceBodyRequired = errors.New("request body is required")
 
+func (h *OpenAIGatewayHandler) effectiveGrokVoiceBodyReadIdleTimeout() time.Duration {
+	if h != nil && h.grokVoiceBodyReadIdleTimeout > 0 {
+		return h.grokVoiceBodyReadIdleTimeout
+	}
+	return pkghttputil.DefaultRequestBodyReadIdleTimeout
+}
+
 // readGrokVoiceGatewayBody returns errGrokVoiceBodyRequired for a missing body;
-// any other error comes from the shared bounded/classified reader.
-func readGrokVoiceGatewayBody(c *gin.Context) ([]byte, error) {
+// any other error comes from the shared bounded/idle-timeout reader.
+func readGrokVoiceGatewayBody(c *gin.Context, idleTimeout time.Duration) ([]byte, error) {
 	if c == nil || c.Request == nil {
 		return nil, errGrokVoiceBodyRequired
 	}
@@ -518,7 +546,7 @@ func readGrokVoiceGatewayBody(c *gin.Context) ([]byte, error) {
 		}
 		return nil, errGrokVoiceBodyRequired
 	}
-	return pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+	return pkghttputil.ReadRequestBodyWithIdleTimeoutAndWriter(c.Request, c.Writer, idleTimeout)
 }
 
 // classifyGrokVoiceBodyReadFailure maps body read failures from Grok Voice routes

@@ -91,9 +91,10 @@ type OpenAIGatewayHandler struct {
 	securityAuditCoordinator   *securityaudit.Coordinator
 	grokMediaEligibilityProber grokMediaEligibilityProber
 	concurrencyHelper          *ConcurrencyHelper
-	imageLimiter               *imageConcurrencyLimiter
-	maxAccountSwitches         int
-	cfg                        *config.Config
+	imageLimiter                 *imageConcurrencyLimiter
+	maxAccountSwitches           int
+	grokVoiceBodyReadIdleTimeout time.Duration
+	cfg                          *config.Config
 }
 
 type grokMediaEligibilityProber interface {

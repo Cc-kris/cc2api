@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,6 +22,14 @@ import (
 // DefaultGrokRealtimeDialTimeout bounds the pre-accept upstream handshake.
 // The timeout only covers dialing; an established session is not interrupted.
 const DefaultGrokRealtimeDialTimeout = 12 * time.Second
+
+// DefaultGrokRealtimeWSReadLimitBytes caps individual client Realtime WebSocket
+// messages so base64 audio frames are not truncated at coder/websocket's 32KB
+// default while keeping memory bounded.
+const DefaultGrokRealtimeWSReadLimitBytes int64 = openAIWSMessageReadLimitBytes
+
+// ErrInvalidGrokVoiceEndpoint indicates a malformed or unsupported voice path.
+var ErrInvalidGrokVoiceEndpoint = errors.New("invalid grok voice endpoint")
 
 // supportedGrokVoiceHTTPEndpoints are xAI Voice HTTP paths we forward as-is.
 var supportedGrokVoiceHTTPEndpoints = map[string]struct{}{
@@ -45,19 +54,19 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 	parts := strings.Split(endpoint, "/")
 	baseEndpoint := parts[0]
 	if _, ok := supportedGrokVoiceHTTPEndpoints[baseEndpoint]; !ok {
-		return nil, fmt.Errorf("unsupported grok voice endpoint: %s", endpoint)
+		return nil, fmt.Errorf("%w: unsupported grok voice endpoint: %s", ErrInvalidGrokVoiceEndpoint, endpoint)
 	}
 	if len(parts) > 1 && baseEndpoint != "custom-voices" {
-		return nil, fmt.Errorf("unsupported grok voice endpoint: %s", endpoint)
+		return nil, fmt.Errorf("%w: unsupported grok voice endpoint: %s", ErrInvalidGrokVoiceEndpoint, endpoint)
 	}
 	if baseEndpoint == "custom-voices" {
 		if len(parts) > 3 || (len(parts) == 3 && parts[2] != "audio") {
-			return nil, fmt.Errorf("unsupported grok voice endpoint: %s", endpoint)
+			return nil, fmt.Errorf("%w: unsupported grok voice endpoint: %s", ErrInvalidGrokVoiceEndpoint, endpoint)
 		}
 	}
 	for _, part := range parts[1:] {
 		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "?#\\") {
-			return nil, fmt.Errorf("invalid grok voice endpoint path")
+			return nil, fmt.Errorf("%w: invalid grok voice endpoint path", ErrInvalidGrokVoiceEndpoint)
 		}
 	}
 	token, _, err := s.getRequestCredential(ctx, c, account)
@@ -112,7 +121,7 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 400 {
-		return s.handleGrokMediaErrorResponse(ctx, resp, c, account, resp.Header.Get("x-request-id"), baseEndpoint)
+		return s.handleGrokVoiceErrorResponse(ctx, resp, c, account, firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")), baseEndpoint)
 	}
 	data, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
@@ -132,6 +141,165 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 		Duration:               time.Since(started),
 		AudioUsage:             audioUsage,
 	}, nil
+}
+
+// handleGrokVoiceErrorResponse classifies upstream Voice HTTP errors while
+// strictly excluding raw upstream error bodies (which may echo spoken TTS text)
+// from Ops error logs and diagnostics.
+func (s *OpenAIGatewayService) handleGrokVoiceErrorResponse(
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	requestIDHeader string,
+	baseEndpoint string,
+) (*OpenAIForwardResult, error) {
+	body := s.readUpstreamErrorBody(resp)
+	retryHere := isGrokMediaRequestPressure(resp.StatusCode, body)
+	if !retryHere {
+		s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body)
+	}
+
+	category := grokVoiceUpstreamErrorCategory(resp.StatusCode, retryHere, body)
+	safeMsg := fmt.Sprintf("grok voice upstream status %d (%s)", resp.StatusCode, category)
+	// Never record upstream error body or extracted error message text into Ops
+	// detail/message: upstream error responses can reflect spoken TTS text.
+	setOpsUpstreamError(c, resp.StatusCode, safeMsg, "")
+
+	if isGrokContentPolicyRejection(resp.StatusCode, body) {
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			ProxyID:            opsUpstreamProxyID(account),
+			ProxyName:          opsUpstreamProxyName(account),
+			Platform:           account.Platform,
+			AccountID:          account.ID,
+			AccountName:        account.Name,
+			UpstreamStatusCode: resp.StatusCode,
+			UpstreamRequestID:  requestIDHeader,
+			Kind:               "http_error",
+			Message:            safeMsg,
+		})
+		MarkResponseCommitted(c)
+		writeGrokMediaErrorResponse(c, http.StatusForbidden, "invalid_request_error", "Request rejected by content policy")
+		return nil, fmt.Errorf("grok voice content policy rejection (status=%d)", resp.StatusCode)
+	}
+
+	if status, errType, errMsg, matched := applyErrorPassthroughRule(
+		c,
+		account.Platform,
+		resp.StatusCode,
+		body,
+		http.StatusBadGateway,
+		"upstream_error",
+		"Upstream request failed",
+	); matched {
+		MarkResponseCommitted(c)
+		writeGrokMediaErrorResponse(c, status, errType, errMsg)
+		return nil, fmt.Errorf("grok voice upstream error: %d (passthrough rule matched)", resp.StatusCode)
+	}
+
+	if !account.ShouldHandleErrorCode(resp.StatusCode) {
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			ProxyID:            opsUpstreamProxyID(account),
+			ProxyName:          opsUpstreamProxyName(account),
+			Platform:           account.Platform,
+			AccountID:          account.ID,
+			AccountName:        account.Name,
+			UpstreamStatusCode: resp.StatusCode,
+			UpstreamRequestID:  requestIDHeader,
+			Kind:               "http_error",
+			Message:            safeMsg,
+		})
+		MarkResponseCommitted(c)
+		writeGrokMediaErrorResponse(c, http.StatusInternalServerError, "upstream_error", "Upstream gateway error")
+		return nil, fmt.Errorf("grok voice upstream error: %d (not in custom error codes)", resp.StatusCode)
+	}
+
+	kind := "http_error"
+	if s.shouldFailoverGrokUpstreamError(ctx, resp.StatusCode, body) {
+		kind = "failover"
+	}
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           account.Platform,
+		AccountID:          account.ID,
+		AccountName:        account.Name,
+		UpstreamStatusCode: resp.StatusCode,
+		UpstreamRequestID:  requestIDHeader,
+		Kind:               kind,
+		Message:            safeMsg,
+	})
+	if kind == "failover" && retryHere {
+		return nil, &UpstreamFailoverError{
+			StatusCode:             resp.StatusCode,
+			ResponseHeaders:        resp.Header.Clone(),
+			RetryableOnSameAccount: true,
+			Scope:                  GatewayFailureScopeRequest,
+			Reason:                 GatewayFailureReasonGrokMediaPressure,
+			NextAccountAction:      NextAccountStop,
+		}
+	}
+	if kind == "failover" {
+		return nil, &UpstreamFailoverError{
+			StatusCode:             resp.StatusCode,
+			ResponseHeaders:        resp.Header.Clone(),
+			RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+		}
+	}
+
+	MarkResponseCommitted(c)
+	writeGrokMediaErrorResponse(c, resp.StatusCode, grokMediaErrorType(resp.StatusCode), fmt.Sprintf("Voice upstream returned status %d", resp.StatusCode))
+	return nil, fmt.Errorf("grok voice upstream error (%s): status=%d", baseEndpoint, resp.StatusCode)
+}
+
+func grokVoiceUpstreamErrorCategory(statusCode int, pressure bool, body []byte) string {
+	switch {
+	case isGrokContentPolicyRejection(statusCode, body):
+		return "content_policy"
+	case pressure:
+		return "capacity_pressure"
+	case statusCode == http.StatusTooManyRequests:
+		return "rate_limited"
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
+		return "auth_error"
+	case statusCode >= 500:
+		return "upstream_5xx"
+	default:
+		return "upstream_4xx"
+	}
+}
+
+// SelectGrokRealtimeCandidate selects the single next eligible Grok candidate
+// for Realtime pre-accept without internally sweeping past slot-busy accounts,
+// so the caller enforces one unified 4-candidate attempt budget across slot,
+// credential, and handshake failures and distinguishes zero eligible candidates
+// (503) from all-attempted candidates failing (502).
+func (s *OpenAIGatewayService) SelectGrokRealtimeCandidate(
+	ctx context.Context,
+	groupID *int64,
+	excludedIDs map[int64]struct{},
+) (*AccountSelectionResult, error) {
+	if s == nil || (s.schedulerSnapshot == nil && s.accountRepo == nil) {
+		return nil, ErrNoAvailableAccounts
+	}
+	candidates, _, err := s.listEligibleCompatiblePlatformCandidates(
+		ctx, groupID, "", "", excludedIDs, OpenAIEndpointCapabilityChatCompletions, PlatformGrok,
+	)
+	if err != nil {
+		return nil, err
+	}
+	account := candidates[0]
+	if s.concurrencyService == nil || s.concurrencyService.cache == nil || account.Concurrency <= 0 {
+		return s.newSelectionResult(ctx, account, true, nil, nil)
+	}
+	schedCfg := s.schedulingConfig()
+	waitPlan := &AccountWaitPlan{
+		AccountID:      account.ID,
+		MaxConcurrency: account.Concurrency,
+		Timeout:        schedCfg.FallbackWaitTimeout,
+		MaxWaiting:     schedCfg.FallbackMaxWaiting,
+	}
+	return s.newSelectionResult(ctx, account, false, nil, waitPlan)
 }
 
 // ProxyGrokRealtime relays JSON Realtime events to xAI's native Voice WS.
@@ -183,11 +351,7 @@ func (s *OpenAIGatewayService) OpenGrokRealtime(ctx context.Context, account *Ac
 	if err != nil {
 		return nil, err
 	}
-	if strings.EqualFold(u.Scheme, "http") {
-		u.Scheme = "ws"
-	} else {
-		u.Scheme = "wss"
-	}
+	u.Scheme = "wss"
 	q := u.Query()
 	for _, extra := range extraQuery {
 		for k, vals := range extra {
@@ -313,7 +477,11 @@ func grokRealtimeEventHasAudio(msg []byte) bool {
 	if !gjson.ValidBytes(msg) {
 		return false
 	}
-	eventType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(msg, "type").String()))
+	typeField := gjson.GetBytes(msg, "type")
+	if typeField.Type != gjson.String {
+		return false
+	}
+	eventType := strings.ToLower(strings.TrimSpace(typeField.String()))
 	if !strings.Contains(eventType, "audio") || strings.Contains(eventType, "transcript") {
 		return false
 	}
@@ -350,14 +518,19 @@ func estimateGrokVoiceAudioUsage(endpoint string, reqBody []byte, contentType st
 		}
 		return &AudioUsage{Mode: "tts", DurationOrUnits: float64(chars) / 1_000_000.0}
 	case "stt":
-		// Prefer response duration when present; do not trust client duration_seconds alone
-		// (under-report would underbill). Floor against body-size heuristic and elapsed.
+		// Strictly prioritize trusted upstream duration -> explicit audio/client
+		// duration (anti-underbill floored against payload size) -> payload size
+		// heuristic. Never fall back to HTTP request wall-clock elapsed time.
 		secs := 0.0
+		usedClientDuration := false
 		if gjson.ValidBytes(respBody) {
 			for _, path := range []string{"duration", "duration_seconds", "audio_duration", "usage.seconds"} {
-				if v := gjson.GetBytes(respBody, path); v.Exists() && v.Type == gjson.Number && v.Float() > 0 {
-					secs = v.Float()
-					break
+				if v := gjson.GetBytes(respBody, path); v.Exists() && v.Type == gjson.Number {
+					f := v.Float()
+					if f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+						secs = f
+						break
+					}
 				}
 			}
 		}
@@ -366,31 +539,23 @@ func estimateGrokVoiceAudioUsage(endpoint string, reqBody []byte, contentType st
 		if len(reqBody) > 0 {
 			sizeFloor = float64(len(reqBody)) / 16000.0
 		}
-		clientSecs := 0.0
-		if gjson.ValidBytes(reqBody) {
-			if v := gjson.GetBytes(reqBody, "duration_seconds"); v.Exists() && v.Type == gjson.Number {
-				clientSecs = v.Float()
+		if secs <= 0 && gjson.ValidBytes(reqBody) {
+			for _, path := range []string{"duration_seconds", "audio_duration", "duration"} {
+				if v := gjson.GetBytes(reqBody, path); v.Exists() && v.Type == gjson.Number {
+					f := v.Float()
+					if f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+						secs = f
+						usedClientDuration = true
+						break
+					}
+				}
 			}
 		}
-		if secs <= 0 {
-			secs = elapsed.Seconds()
-		}
-		if secs <= 0 {
-			secs = clientSecs
+		if usedClientDuration && sizeFloor > 0 && secs < sizeFloor*0.5 {
+			secs = sizeFloor
 		}
 		if secs <= 0 {
 			secs = sizeFloor
-		}
-		// Cap untrusted client under-report: if client duration is much smaller than
-		// size/elapsed floors, bill the larger of floors (anti underbill).
-		if clientSecs > 0 && secs == clientSecs {
-			floor := sizeFloor
-			if elapsed.Seconds() > floor {
-				floor = elapsed.Seconds()
-			}
-			if floor > 0 && clientSecs < floor*0.5 {
-				secs = floor
-			}
 		}
 		if secs <= 0 {
 			return nil

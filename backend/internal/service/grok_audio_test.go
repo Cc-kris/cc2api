@@ -102,6 +102,11 @@ func TestGrokRealtimeEventHasAudio(t *testing.T) {
 	require.False(t, grokRealtimeEventHasAudio([]byte(`{"type":"response.audio_transcript.delta","delta":"hi"}`)))
 	require.False(t, grokRealtimeEventHasAudio([]byte(`{"type":"response.audio.delta","delta":""}`)))
 	require.False(t, grokRealtimeEventHasAudio([]byte(`{"type":"response.audio.delta","delta":"   "}`)))
+	require.False(t, grokRealtimeEventHasAudio([]byte(`{"type":123,"audio":"abc"}`)))
+	require.False(t, grokRealtimeEventHasAudio([]byte(`{"type":{"nested":"audio"},"audio":"abc"}`)))
+	require.False(t, grokRealtimeEventHasAudio([]byte(`{"type":["audio"],"audio":"abc"}`)))
+	require.False(t, grokRealtimeEventHasAudio([]byte(`{"type":true,"audio":"abc"}`)))
+	require.False(t, grokRealtimeEventHasAudio([]byte(`{"type":null,"audio":"abc"}`)))
 	require.True(t, grokRealtimeEventHasAudio([]byte(`{"type":"response.audio.delta","delta":"abc"}`)))
 	require.True(t, grokRealtimeEventHasAudio([]byte(`{"type":"response.output_audio.delta","audio":"abc"}`)))
 	require.True(t, grokRealtimeEventHasAudio([]byte(`{"type":"input_audio_buffer.append","data":"pcm"}`)))
@@ -110,6 +115,7 @@ func TestGrokRealtimeEventHasAudio(t *testing.T) {
 type grokVoiceTestHTTPUpstream struct {
 	mu           sync.Mutex
 	lastReq      *http.Request
+	lastProxyURL string
 	lastBody     []byte
 	lastProfile  HTTPUpstreamProfile
 	responseCode int
@@ -118,10 +124,11 @@ type grokVoiceTestHTTPUpstream struct {
 	err          error
 }
 
-func (u *grokVoiceTestHTTPUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+func (u *grokVoiceTestHTTPUpstream) Do(req *http.Request, proxyURL string, _ int64, _ int) (*http.Response, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.lastReq = req.Clone(req.Context())
+	u.lastProxyURL = proxyURL
 	u.lastProfile = HTTPUpstreamProfileFromContext(req.Context())
 	if req.Body != nil {
 		u.lastBody, _ = io.ReadAll(req.Body)
@@ -153,14 +160,16 @@ func (u *grokVoiceTestHTTPUpstream) DoWithTLS(req *http.Request, proxyURL string
 func TestForwardGrokVoice_CustomVoicesMethodPassthroughEmptyBodyAndNoGrokProfile(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{}
-	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	proxyID := int64(42)
 	account := &Account{
 		ID:       77,
 		Platform: PlatformGrok,
 		Type:     AccountTypeAPIKey,
+		ProxyID:  &proxyID,
+		Proxy:    &Proxy{ID: proxyID, Protocol: "socks5", Host: "127.0.0.1", Port: 1080},
 		Credentials: map[string]any{
 			"api_key":  "xai-secret-key",
-			"base_url": "http://voice.example.test/v1",
+			"base_url": "https://custom.relay.invalid/v1",
 		},
 	}
 
@@ -175,11 +184,11 @@ func TestForwardGrokVoice_CustomVoicesMethodPassthroughEmptyBodyAndNoGrokProfile
 		wantNoBodyRead bool
 	}{
 		{
-			name:           "GET custom-voices list sends no body",
+			name:           "GET custom-voices list sends no body and targets api.x.ai",
 			method:         http.MethodGet,
 			endpoint:       "custom-voices",
 			body:           nil,
-			wantURL:        "http://voice.example.test/v1/custom-voices",
+			wantURL:        xai.DefaultBaseURL + "/custom-voices",
 			wantBodyEmpty:  true,
 			wantNoBodyRead: true,
 		},
@@ -188,7 +197,7 @@ func TestForwardGrokVoice_CustomVoicesMethodPassthroughEmptyBodyAndNoGrokProfile
 			method:         http.MethodGet,
 			endpoint:       "custom-voices/voice 1",
 			body:           []byte{},
-			wantURL:        "http://voice.example.test/v1/custom-voices/voice%201",
+			wantURL:        xai.DefaultBaseURL + "/custom-voices/voice%201",
 			wantBodyEmpty:  true,
 			wantNoBodyRead: true,
 		},
@@ -197,16 +206,16 @@ func TestForwardGrokVoice_CustomVoicesMethodPassthroughEmptyBodyAndNoGrokProfile
 			method:         http.MethodGet,
 			endpoint:       "custom-voices/audio",
 			body:           nil,
-			wantURL:        "http://voice.example.test/v1/custom-voices/audio",
+			wantURL:        xai.DefaultBaseURL + "/custom-voices/audio",
 			wantBodyEmpty:  true,
 			wantNoBodyRead: true,
 		},
 		{
-			name:           "GET custom-voice audio download",
+			name:           "GET custom-voice audio download escapes special chars without double encoding",
 			method:         http.MethodGet,
-			endpoint:       "custom-voices/voice 1/audio",
+			endpoint:       "custom-voices/voice+a[1] 音/audio",
 			body:           nil,
-			wantURL:        "http://voice.example.test/v1/custom-voices/voice%201/audio",
+			wantURL:        xai.DefaultBaseURL + "/custom-voices/voice+a%5B1%5D%20%E9%9F%B3/audio",
 			wantBodyEmpty:  true,
 			wantNoBodyRead: true,
 		},
@@ -215,7 +224,7 @@ func TestForwardGrokVoice_CustomVoicesMethodPassthroughEmptyBodyAndNoGrokProfile
 			method:         http.MethodDelete,
 			endpoint:       "custom-voices/v-99",
 			body:           nil,
-			wantURL:        "http://voice.example.test/v1/custom-voices/v-99",
+			wantURL:        xai.DefaultBaseURL + "/custom-voices/v-99",
 			wantBodyEmpty:  true,
 			wantNoBodyRead: true,
 		},
@@ -225,7 +234,7 @@ func TestForwardGrokVoice_CustomVoicesMethodPassthroughEmptyBodyAndNoGrokProfile
 			endpoint:    "custom-voices/v-99",
 			body:        []byte(`{"name":"warm"}`),
 			contentType: "application/json",
-			wantURL:     "http://voice.example.test/v1/custom-voices/v-99",
+			wantURL:     xai.DefaultBaseURL + "/custom-voices/v-99",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -244,6 +253,7 @@ func TestForwardGrokVoice_CustomVoicesMethodPassthroughEmptyBodyAndNoGrokProfile
 			require.NotNil(t, result)
 			require.Equal(t, tc.method, upstream.lastReq.Method)
 			require.Equal(t, tc.wantURL, upstream.lastReq.URL.String())
+			require.Equal(t, "socks5://127.0.0.1:1080", upstream.lastProxyURL, "account proxy must apply independently while Voice host stays api.x.ai")
 			require.NotEqual(t, HTTPUpstreamProfileGrok, upstream.lastProfile, "Voice forwarding must not use Grok response-header HTTP profile")
 			require.Equal(t, "custom-voices", result.Model, "base usage model must be normalized")
 			require.Equal(t, "custom-voices", result.UpstreamModel)
@@ -267,18 +277,17 @@ func TestForwardGrokVoice_CustomVoicesMethodPassthroughEmptyBodyAndNoGrokProfile
 func TestForwardGrokVoice_TTSAndSTTUsageEstimation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{}
-	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	account := &Account{
 		ID:       88,
 		Platform: PlatformGrok,
 		Type:     AccountTypeAPIKey,
 		Credentials: map[string]any{
 			"api_key":  "xai-secret-key",
-			"base_url": "http://voice.example.test/v1",
+			"base_url": "https://custom.relay.invalid/v1",
 		},
 	}
 
-	t.Run("TTS bills by input rune count", func(t *testing.T) {
+	t.Run("TTS bills by input rune count and always targets api.x.ai", func(t *testing.T) {
 		upstream := &grokVoiceTestHTTPUpstream{
 			responseCode: http.StatusOK,
 			responseBody: []byte("AUDIOBYTES"),
@@ -291,6 +300,7 @@ func TestForwardGrokVoice_TTSAndSTTUsageEstimation(t *testing.T) {
 
 		res, err := svc.ForwardGrokVoice(context.Background(), c, account, "tts", []byte(`{"input":"你好世界1234"}`), "application/json")
 		require.NoError(t, err)
+		require.Equal(t, xai.DefaultBaseURL+"/tts", upstream.lastReq.URL.String())
 		require.Equal(t, "grok_audio:xai-tts-1", res.RequestID)
 		require.Equal(t, "tts", res.Model)
 		require.NotNil(t, res.AudioUsage)
@@ -299,18 +309,86 @@ func TestForwardGrokVoice_TTSAndSTTUsageEstimation(t *testing.T) {
 		require.NotEqual(t, HTTPUpstreamProfileGrok, upstream.lastProfile)
 	})
 
-	t.Run("STT prefers upstream duration and defends against client under-report", func(t *testing.T) {
-		usage := estimateGrokVoiceAudioUsage("stt", make([]byte, 32000), "audio/wav", []byte(`{"duration":36}`), time.Millisecond)
+	t.Run("STT prioritizes upstream duration, never falls back to HTTP elapsed wall clock", func(t *testing.T) {
+		// 1. Trusted upstream duration wins over payload size and HTTP elapsed time.
+		usage := estimateGrokVoiceAudioUsage("stt", make([]byte, 32000), "audio/wav", []byte(`{"duration":36}`), 2*time.Minute)
 		require.NotNil(t, usage)
 		require.Equal(t, "stt", usage.Mode)
 		require.InDelta(t, 36.0/3600.0, usage.DurationOrUnits, 1e-12)
 
-		// Client claims 0.1s while payload is 160KB (~10s at 16KB/s) and elapsed is 0.
+		// 2. Missing upstream duration with large elapsed (30s) falls back to payload size (~2s for 32KB), NOT 30s.
+		sizeFallback := estimateGrokVoiceAudioUsage("stt", make([]byte, 32000), "audio/wav", []byte(`{"text":"hello"}`), 30*time.Second)
+		require.NotNil(t, sizeFallback)
+		require.InDelta(t, 2.0/3600.0, sizeFallback.DurationOrUnits, 1e-12)
+
+		// 3. Explicit client duration honored when above size floor, ignoring elapsed=45s.
+		clientDur := estimateGrokVoiceAudioUsage("stt", []byte(`{"duration_seconds":12}`), "application/json", []byte(`{"text":"ok"}`), 45*time.Second)
+		require.NotNil(t, clientDur)
+		require.InDelta(t, 12.0/3600.0, clientDur.DurationOrUnits, 1e-12)
+
+		// 4. Client claims 0.1s while payload is 160KB (~10s at 16KB/s) and elapsed is 45s -> floored to sizeFloor, NOT elapsed.
 		bigBody := []byte(`{"duration_seconds":0.1,"pad":"` + strings.Repeat("a", 160000) + `"}`)
-		antiUnderbill := estimateGrokVoiceAudioUsage("stt", bigBody, "application/json", []byte(`{"text":"ok"}`), 0)
+		antiUnderbill := estimateGrokVoiceAudioUsage("stt", bigBody, "application/json", []byte(`{"text":"ok"}`), 45*time.Second)
 		require.NotNil(t, antiUnderbill)
-		require.GreaterOrEqual(t, antiUnderbill.DurationOrUnits, 10.0/3600.0)
+		wantFloor := float64(len(bigBody)) / 16000.0 / 3600.0
+		require.InDelta(t, wantFloor, antiUnderbill.DurationOrUnits, 1e-12)
+
+		// 5. Empty body + no upstream duration + non-zero elapsed -> nil (never bills wall-clock latency).
+		require.Nil(t, estimateGrokVoiceAudioUsage("stt", nil, "audio/wav", []byte(`{"text":""}`), 30*time.Second))
 	})
+}
+
+func TestForwardGrokVoice_UpstreamErrorsNeverLeakBodyToOpsOrResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secretTTS = "SECRET_SPOKEN_TTS_PAYLOAD_DO_NOT_RECORD"
+
+	cfg := &config.Config{}
+	cfg.Gateway.LogUpstreamErrorBody = true
+	account := &Account{
+		ID:       89,
+		Name:     "grok-voice-err-test",
+		Platform: PlatformGrok,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key": "xai-secret-key",
+		},
+	}
+
+	for _, statusCode := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			upstream := &grokVoiceTestHTTPUpstream{
+				responseCode: statusCode,
+				responseBody: []byte(`{"error":{"message":"failed to synthesize: ` + secretTTS + `"}}`),
+				responseHdr:  http.Header{"Content-Type": []string{"application/json"}, "X-Request-Id": []string{"xai-err-1"}},
+			}
+			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/tts", nil)
+
+			_, err := svc.ForwardGrokVoice(context.Background(), c, account, "tts", []byte(`{"input":"`+secretTTS+`"}`), "application/json")
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), secretTTS)
+			require.NotContains(t, rec.Body.String(), secretTTS)
+
+			require.Equal(t, statusCode, c.GetInt(OpsUpstreamStatusCodeKey))
+			require.NotContains(t, c.GetString(OpsUpstreamErrorMessageKey), secretTTS)
+			require.Empty(t, c.GetString(OpsUpstreamErrorDetailKey))
+
+			rawEvents, exists := c.Get(OpsUpstreamErrorsKey)
+			require.True(t, exists)
+			events, ok := rawEvents.([]*OpsUpstreamErrorEvent)
+			require.True(t, ok)
+			require.NotEmpty(t, events)
+			for _, ev := range events {
+				require.Equal(t, statusCode, ev.UpstreamStatusCode)
+				require.Equal(t, "xai-err-1", ev.UpstreamRequestID)
+				require.Empty(t, ev.UpstreamResponseBody)
+				require.Empty(t, ev.Detail)
+				require.NotContains(t, ev.Message, secretTTS)
+			}
+		})
+	}
 }
 
 type fakeGrokRealtimeDialer struct {

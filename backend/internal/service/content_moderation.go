@@ -296,6 +296,7 @@ type ContentModerationModelFilter struct {
 
 type ContentModerationCheckInput struct {
 	riskControlLogOnly bool // Captured at admission and retained by asynchronous tasks.
+	SuppressExcerpt    bool // Keep full moderation detection while leaving persisted InputExcerpt empty (e.g. Grok Voice TTS).
 	RequestID          string
 	UserID             int64
 	UserEmail          string
@@ -1640,6 +1641,10 @@ func (s *ContentModerationService) buildLog(input ContentModerationCheckInput, c
 		mode = ContentModerationModeRiskControlLogOnly
 		action = ContentModerationActionAllow
 	}
+	excerpt := ""
+	if !input.SuppressExcerpt {
+		excerpt = trimRunes(redactContentModerationSecrets(text), maxModerationExcerptRunes)
+	}
 	return &ContentModerationLog{
 		RequestID:         input.RequestID,
 		UserID:            userID,
@@ -1658,7 +1663,7 @@ func (s *ContentModerationService) buildLog(input ContentModerationCheckInput, c
 		HighestScore:      highestScore,
 		CategoryScores:    cloneFloatMap(scores),
 		ThresholdSnapshot: cloneFloatMap(cfg.Thresholds),
-		InputExcerpt:      trimRunes(redactContentModerationSecrets(text), maxModerationExcerptRunes),
+		InputExcerpt:      excerpt,
 		UpstreamLatencyMS: latency,
 		QueueDelayMS:      queueDelay,
 		Error:             errText,

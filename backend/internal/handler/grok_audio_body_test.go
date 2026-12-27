@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -28,11 +30,13 @@ import (
 
 type grokVoiceAudioFakeUpstream struct {
 	requests int
+	lastURL  string
 	lastBody []byte
 }
 
 func (u *grokVoiceAudioFakeUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.requests++
+	u.lastURL = req.URL.String()
 	if req.Body != nil {
 		u.lastBody, _ = io.ReadAll(req.Body)
 	}
@@ -98,7 +102,7 @@ func TestGrokVoiceRequestBodyReadFailures(t *testing.T) {
 				body:         io.MultiReader(strings.NewReader(audioSecretMarker), iotest.ErrReader(io.ErrUnexpectedEOF)),
 				cancelBefore: true,
 				wantStatus:   499,
-				wantText:     "Request body is incomplete",
+				wantText:     "Request body upload was interrupted before completion",
 			},
 			{
 				name:       "timeout_net_deadline",
@@ -189,13 +193,12 @@ func TestGrokVoiceRequestBodyReadFailures(t *testing.T) {
 func TestGrokVoiceNormalAudioAndNonGrok404Unchanged(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 
 	upstream := &grokVoiceAudioFakeUpstream{}
 	accounts := &openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{{
 		ID: 9601, Name: "grok-voice-ok", Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
 		Status: service.StatusActive, Schedulable: true, Concurrency: 2,
-		Credentials: map[string]any{"api_key": "synthetic", "base_url": "http://voice.example.test/v1"},
+		Credentials: map[string]any{"api_key": "synthetic"},
 	}}}
 	records := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 2)}
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
@@ -247,6 +250,7 @@ func TestGrokVoiceNormalAudioAndNonGrok404Unchanged(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, "MP3-AUDIO-BYTES", rec.Body.String())
 	require.Equal(t, 1, upstream.requests)
+	require.Equal(t, xai.DefaultBaseURL+"/tts", upstream.lastURL)
 
 	select {
 	case usageLog := <-records.created:
@@ -257,4 +261,174 @@ func TestGrokVoiceNormalAudioAndNonGrok404Unchanged(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected usage log to be recorded for normal TTS upload")
 	}
+}
+
+func TestGrokVoiceRequestBodyRealIdleTimeout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const audioSecretMarker = "STALLED_AUDIO_BINARY_SECRET_PAYLOAD"
+
+	newHandler := func(t *testing.T, idleTimeout time.Duration) (*OpenAIGatewayHandler, *grokVoiceAudioFakeUpstream) {
+		t.Helper()
+		cfg := &config.Config{RunMode: config.RunModeSimple}
+		upstream := &grokVoiceAudioFakeUpstream{}
+		accounts := &openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{{
+			ID: 9610, Name: "grok-voice-idle", Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 2,
+			Credentials: map[string]any{"api_key": "synthetic"},
+		}}}
+		billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(billing.Stop)
+		gateway := service.NewOpenAIGatewayService(
+			accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+			service.NewBillingService(cfg, nil), nil, billing, upstream,
+			&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		)
+		h := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing, &service.APIKeyService{}, nil, nil, nil, cfg)
+		h.grokVoiceBodyReadIdleTimeout = idleTimeout
+		return h, upstream
+	}
+
+	t.Run("stalled pipe upload triggers real 408 without logging payload", func(t *testing.T) {
+		h, upstream := newHandler(t, 60*time.Millisecond)
+		core, logs := observer.New(zap.DebugLevel)
+		obsLogger := zap.New(core)
+
+		pr, pw := io.Pipe()
+		serveReturned := make(chan struct{})
+		writerDone := make(chan error, 1)
+		go func() {
+			_, _ = pw.Write([]byte(audioSecretMarker))
+			// Hold the pipe open without writing anything further until ServeHTTP returns 408.
+			<-serveReturned
+			// Confirm the idle-timeout abort closed the read end so writes fail promptly.
+			deadline := time.Now().Add(2 * time.Second)
+			var err error
+			for time.Now().Before(deadline) {
+				_, err = pw.Write([]byte("more-after-stall"))
+				if err != nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			writerDone <- err
+		}()
+		defer func() { _ = pw.Close() }()
+
+		groupID := int64(9611)
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+				ID: 9612, GroupID: &groupID,
+				Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, Status: service.StatusActive, RateMultiplier: 1.0},
+				User:  &service.User{ID: 9613, Status: service.StatusActive},
+			})
+			c.Next()
+		})
+		router.POST("/v1/stt", func(c *gin.Context) { h.GrokVoice(c, "stt") })
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/stt", pr).WithContext(logger.IntoContext(context.Background(), obsLogger))
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "audio/wav")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		close(serveReturned)
+
+		require.Equal(t, http.StatusRequestTimeout, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "Request body upload timed out")
+		require.NotContains(t, rec.Body.String(), audioSecretMarker)
+		require.Zero(t, upstream.requests)
+
+		select {
+		case wErr := <-writerDone:
+			require.Error(t, wErr, "stalled pipe writer must be unblocked when idle timeout aborts read")
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled pipe writer goroutine leaked")
+		}
+
+		for _, entry := range logs.All() {
+			require.NotContains(t, entry.Message, audioSecretMarker)
+			for _, field := range entry.Context {
+				require.NotContains(t, field.String, audioSecretMarker)
+			}
+		}
+	})
+
+	t.Run("trickling chunks refresh idle timer and succeed past total idle duration", func(t *testing.T) {
+		h, upstream := newHandler(t, 80*time.Millisecond)
+		pr, pw := io.Pipe()
+		chunks := []string{`{"in`, `put":`, `"hel`, `lo `, `world"}`}
+		go func() {
+			defer func() { _ = pw.Close() }()
+			for _, ch := range chunks {
+				_, err := pw.Write([]byte(ch))
+				if err != nil {
+					return
+				}
+				time.Sleep(30 * time.Millisecond) // 5 * 30ms = 150ms > 80ms idle timeout
+			}
+		}()
+
+		groupID := int64(9614)
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+				ID: 9615, GroupID: &groupID,
+				Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, Status: service.StatusActive, RateMultiplier: 1.0},
+				User:  &service.User{ID: 9616, Status: service.StatusActive},
+			})
+			c.Next()
+		})
+		router.POST("/v1/tts", func(c *gin.Context) { h.GrokVoice(c, "tts") })
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/tts", pr)
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, 1, upstream.requests)
+		require.Equal(t, `{"input":"hello world"}`, string(upstream.lastBody))
+	})
+
+	t.Run("real TCP HTTP server stalled upload triggers 408 without deadlock", func(t *testing.T) {
+		h, upstream := newHandler(t, 70*time.Millisecond)
+		groupID := int64(9617)
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+				ID: 9618, GroupID: &groupID,
+				Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, Status: service.StatusActive, RateMultiplier: 1.0},
+				User:  &service.User{ID: 9619, Status: service.StatusActive},
+			})
+			c.Next()
+		})
+		router.POST("/v1/stt", func(c *gin.Context) { h.GrokVoice(c, "stt") })
+
+		srv := httptest.NewServer(router)
+		defer srv.Close()
+
+		conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+
+		// Send POST headers promising 10000 bytes + one partial chunk, then stall.
+		rawReq := "POST /v1/stt HTTP/1.1\r\n" +
+			"Host: " + srv.Listener.Addr().String() + "\r\n" +
+			"Content-Type: audio/wav\r\n" +
+			"Content-Length: 10000\r\n" +
+			"\r\n" +
+			"partial-audio-chunk"
+		_, err = conn.Write([]byte(rawReq))
+		require.NoError(t, err)
+
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		require.Equal(t, http.StatusRequestTimeout, resp.StatusCode, string(bodyBytes))
+		require.Contains(t, string(bodyBytes), "Request body upload timed out")
+		require.Zero(t, upstream.requests)
+	})
 }

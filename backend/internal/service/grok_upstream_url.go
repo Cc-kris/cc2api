@@ -148,31 +148,21 @@ func buildGrokMediaURL(account *Account, cfg *config.Config, endpoint GrokMediaE
 	}
 }
 
-// buildGrokVoiceURL returns the official xAI Voice API endpoint.
-// Voice HTTP (/tts, /stt, /custom-voices) and WS (/realtime) are only exposed
-// by api.x.ai — the CLI chat proxy does not implement them. When the account
-// base_url points at the CLI proxy (or is empty), fall back to DefaultBaseURL.
-func buildGrokVoiceURL(account *Account, cfg *config.Config, endpoint string) (string, error) {
-	validator, err := grokBaseURLValidator(account, cfg)
-	if err != nil {
-		return "", err
+// buildGrokVoiceURL returns the official xAI Voice API endpoint on api.x.ai.
+// Voice HTTP (/tts, /stt, /custom-voices) and WS (/realtime) are fixed to
+// xai.DefaultBaseURL (https://api.x.ai/v1); CLI proxy, regional, and custom
+// base_url values always fall back to the official api.x.ai host while account
+// proxy configuration continues to apply independently.
+func buildGrokVoiceURL(account *Account, _ *config.Config, endpoint string) (string, error) {
+	if account == nil || !account.IsGrok() {
+		return "", fmt.Errorf("grok account is required")
 	}
-	base := ""
-	if account != nil {
-		base = account.GetGrokMediaBaseURL()
+	switch account.Type {
+	case AccountTypeOAuth, AccountTypeAPIKey:
+	default:
+		return "", fmt.Errorf("unsupported grok account type: %s", account.Type)
 	}
-	if strings.TrimSpace(base) == "" || isGrokCLIProxyTarget(base) {
-		base = xai.DefaultBaseURL
-	}
-	if account.IsGrokOAuth() && !xai.IsOfficialBaseURL(base) {
-		// A custom voice relay may receive an OAuth token only when it is in the operator's allowlist.
-		if cfg == nil || !cfg.Security.URLAllowlist.Enabled {
-			base = xai.DefaultBaseURL
-		} else if _, err := validator(base); err != nil {
-			base = xai.DefaultBaseURL
-		}
-	}
-	validated, err := validator(base)
+	validated, err := xai.ValidateTrustedBaseURL(xai.DefaultBaseURL)
 	if err != nil {
 		return "", err
 	}

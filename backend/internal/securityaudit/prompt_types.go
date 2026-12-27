@@ -78,9 +78,10 @@ type Request struct {
 	Provider   string
 	Endpoint   string
 	Protocol   string
-	Model      string
-	Body       []byte
-	Stage      string
+	Model           string
+	Body            []byte
+	Stage           string
+	SuppressExcerpt bool
 }
 
 func (r Request) Clone() Request {

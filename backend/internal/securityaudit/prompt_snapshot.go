@@ -59,13 +59,19 @@ func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, er
 	if stage == "" {
 		stage = "http"
 	}
+	redactedPreview := BuildPromptPreview(metadataText, DefaultPromptPreviewMaxRunes)
+	fullPrompt := BuildFullPrompt(metadataText, DefaultFullPromptMaxRunes)
+	if req.SuppressExcerpt {
+		redactedPreview = ""
+		fullPrompt = ""
+	}
 	return PromptSnapshot{
 		RequestID: req.RequestID, UserID: req.UserID, UsernameSnapshot: req.Username,
 		UserEmailSnapshot: req.UserEmail, APIKeyID: req.APIKeyID, APIKeyNameSnapshot: req.APIKeyName,
 		GroupID: cloneInt64Ptr(req.GroupID), GroupName: req.GroupName, Provider: req.Provider,
 		Endpoint: req.Endpoint, Protocol: req.Protocol, Model: req.Model,
-		PromptHash: hex.EncodeToString(digest[:]), RedactedPreview: BuildPromptPreview(metadataText, DefaultPromptPreviewMaxRunes),
-		FullPrompt:   BuildFullPrompt(metadataText, DefaultFullPromptMaxRunes),
+		PromptHash: hex.EncodeToString(digest[:]), RedactedPreview: redactedPreview,
+		FullPrompt:   fullPrompt,
 		PromptLength: utf8.RuneCountInString(metadataText), MessageCount: len(segments), Stage: stage,
 		ScanText: scanText,
 	}, nil

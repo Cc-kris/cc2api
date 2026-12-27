@@ -10,10 +10,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	coderws "github.com/coder/websocket"
@@ -36,7 +38,7 @@ func TestIsExpectedGrokRealtimeClose(t *testing.T) {
 		}
 	}
 	if isExpectedGrokRealtimeClose(coderws.CloseError{Code: coderws.StatusPolicyViolation}) {
-		t.Fatal("policy violations must not be treated as billable normal closes")
+		t.Fatal("policy violations must not be classified as expected normal closes")
 	}
 }
 
@@ -187,10 +189,118 @@ func TestGrokVoiceTTSContentModerationBlocksAndLogsNoBody(t *testing.T) {
 	require.Len(t, moderationCalls, 1)
 	require.Contains(t, moderationCalls[0], secretPhrase)
 
+	modLogs := modRepo.logSnapshot()
+	require.Len(t, modLogs, 1)
+	require.True(t, modLogs[0].Flagged)
+	require.Equal(t, service.ContentModerationActionBlock, modLogs[0].Action)
+	require.Empty(t, modLogs[0].InputExcerpt, "moderation DB log must suppress TTS spoken excerpt")
+
 	for _, entry := range logs.All() {
 		require.NotContains(t, entry.Message, secretPhrase)
 		for _, field := range entry.Context {
 			require.NotContains(t, field.String, secretPhrase, "TTS body must never be logged")
 		}
 	}
+}
+
+type grokVoiceCustomRespUpstream struct {
+	fn func(req *http.Request) (*http.Response, error)
+}
+
+func (u *grokVoiceCustomRespUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.fn(req)
+}
+
+func (u *grokVoiceCustomRespUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+func TestGrokVoiceForwardErrorsNeverReturnEmpty200(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	runCase := func(t *testing.T, endpoint string, acc service.Account, upstream service.HTTPUpstream) *httptest.ResponseRecorder {
+		t.Helper()
+		cfg := &config.Config{RunMode: config.RunModeSimple}
+		accounts := &openAIWSSilentRetryAccountRepoStub{accounts: []service.Account{acc}}
+		billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(billing.Stop)
+		gateway := service.NewOpenAIGatewayService(
+			accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+			service.NewBillingService(cfg, nil), nil, billing, upstream,
+			&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		)
+		h := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing, &service.APIKeyService{}, nil, nil, nil, cfg)
+		groupID := int64(8400)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+endpoint, strings.NewReader(`{"input":"hello"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+			ID: 8401, GroupID: &groupID,
+			User:  &service.User{ID: 8402, Status: service.StatusActive},
+			Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, Status: service.StatusActive, RateMultiplier: 1},
+		})
+		h.GrokVoice(c, endpoint)
+		return rec
+	}
+
+	baseAcc := service.Account{
+		ID: 8410, Name: "grok-voice-err", Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+		Credentials: map[string]any{"api_key": "xai-test-key"},
+	}
+
+	t.Run("missing credential returns explicit 502 instead of empty 200", func(t *testing.T) {
+		noCredAcc := baseAcc
+		noCredAcc.Credentials = map[string]any{}
+		rec := runCase(t, "tts", noCredAcc, &grokVoiceCustomRespUpstream{
+			fn: func(req *http.Request) (*http.Response, error) {
+				t.Fatal("upstream must not be called when credential is missing")
+				return nil, nil
+			},
+		})
+		require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+		require.NotEmpty(t, rec.Body.String())
+		require.Equal(t, "upstream_error", gjson.Get(rec.Body.String(), "error.type").String())
+	})
+
+	t.Run("invalid voice endpoint path returns explicit 400 instead of empty 200", func(t *testing.T) {
+		rec := runCase(t, "custom-voices/../evil", baseAcc, &grokVoiceCustomRespUpstream{
+			fn: func(req *http.Request) (*http.Response, error) {
+				t.Fatal("upstream must not be called for invalid endpoint")
+				return nil, nil
+			},
+		})
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+	})
+
+	t.Run("upstream response body I/O read failure returns explicit 502 instead of empty 200", func(t *testing.T) {
+		rec := runCase(t, "tts", baseAcc, &grokVoiceCustomRespUpstream{
+			fn: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"audio/mpeg"}},
+					Body:       io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF)),
+				}, nil
+			},
+		})
+		require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+		require.Equal(t, "upstream_error", gjson.Get(rec.Body.String(), "error.type").String())
+	})
+
+	t.Run("capacity pressure 429 NextAccountStop returns explicit 429 with Retry-After", func(t *testing.T) {
+		rec := runCase(t, "tts", baseAcc, &grokVoiceCustomRespUpstream{
+			fn: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Content-Type": []string{"application/json"}, "Retry-After": []string{"7"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"too_many_concurrent_requests","message":"Too many concurrent requests"}}`)),
+				}, nil
+			},
+		})
+		require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+		require.Equal(t, "7", rec.Header().Get("Retry-After"))
+		require.Equal(t, "rate_limit_error", gjson.Get(rec.Body.String(), "error.type").String())
+	})
 }
