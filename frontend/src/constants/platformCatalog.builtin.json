@@ -68,7 +68,29 @@
       "cn_provider": true,
       "litellm_provider": "moonshot",
       "group_platform": true,
-      "quota_platform": true
+      "quota_platform": true,
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "anthropic": "https://api.moonshot.cn/anthropic",
+              "chat_completions": "https://api.moonshot.cn",
+              "responses": "https://api.moonshot.cn"
+            }
+          },
+          {
+            "mode": "coding",
+            "base_urls": {
+              "anthropic": "https://api.kimi.com/coding",
+              "chat_completions": "https://api.kimi.com/coding/v1",
+              "responses": "https://api.kimi.com/coding/v1"
+            }
+          }
+        ]
+      }
     },
     {
       "id": "zhipu",
@@ -77,7 +99,27 @@
       "cn_provider": true,
       "litellm_provider": "zhipu",
       "group_platform": true,
-      "quota_platform": true
+      "quota_platform": true,
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "anthropic": "https://open.bigmodel.cn/api/anthropic",
+              "chat_completions": "https://open.bigmodel.cn/api/paas"
+            }
+          },
+          {
+            "mode": "coding",
+            "base_urls": {
+              "anthropic": "https://open.bigmodel.cn/api/anthropic",
+              "chat_completions": "https://open.bigmodel.cn/api/coding/paas/v4"
+            }
+          }
+        ]
+      }
     },
     {
       "id": "deepseek",
@@ -86,7 +128,22 @@
       "cn_provider": true,
       "litellm_provider": "deepseek",
       "group_platform": true,
-      "quota_platform": true
+      "quota_platform": true,
+      "multi_protocol": {
+        "default_mode": "payg",
+        "routing": "by_inbound",
+        "responses_path": "/responses",
+        "modes": [
+          {
+            "mode": "payg",
+            "base_urls": {
+              "anthropic": "https://api.deepseek.com/anthropic",
+              "chat_completions": "https://api.deepseek.com",
+              "responses": "https://api.deepseek.com"
+            }
+          }
+        ]
+      }
     }
   ],
   "composite_precedence": [

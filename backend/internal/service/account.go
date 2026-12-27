@@ -1473,22 +1473,10 @@ func (a *Account) GetOpenAIBaseURL() string {
 
 // Keep gateway defaults and built-in quota selection on the same account plan.
 func (a *Account) defaultOpenAIBaseURL() string {
-	switch a.Platform {
-	case PlatformKimi:
-		if a.GetAccountMode() == AccountModeCoding {
-			return "https://api.kimi.com/coding/v1"
-		}
-		return "https://api.moonshot.cn"
-	case PlatformZhipu:
-		if a.GetAccountMode() == AccountModeCoding {
-			return "https://open.bigmodel.cn/api/coding/paas/v4"
-		}
-		return "https://open.bigmodel.cn/api/paas"
-	case PlatformDeepSeek:
-		return "https://api.deepseek.com"
-	default:
-		return "https://api.openai.com"
+	if baseURL := a.defaultProviderBaseURL(OpenAIAPIProtocolChat); baseURL != "" {
+		return baseURL
 	}
+	return "https://api.openai.com"
 }
 
 const (
@@ -1524,19 +1512,113 @@ func (a *Account) GetOpenAIBaseURLForProtocol(protocol string) string {
 	if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
 		return strings.TrimRight(baseURL, "/")
 	}
+	if baseURL := a.defaultProviderBaseURL(protocol); baseURL != "" {
+		return strings.TrimRight(baseURL, "/")
+	}
 	return a.defaultOpenAIBaseURL()
 }
 
+// GetAPIProtocol 返回多协议 API Key 供应商账号的上游 API 协议（存储于 credentials.api_protocol）。
+// 按模型分流的供应商缺失时默认 adaptive；单一厂商缺失或与能力不匹配时默认 chat_completions。
+func (a *Account) GetAPIProtocol() string {
+	if a == nil || !a.IsMultiProtocolAPIKey() {
+		return APIProtocolChatCompletions
+	}
+	switch strings.ToLower(strings.TrimSpace(a.GetCredential(openAIAPIProtocolCredential))) {
+	case APIProtocolAdaptive:
+		return APIProtocolAdaptive
+	case APIProtocolAnthropic:
+		return APIProtocolAnthropic
+	case APIProtocolResponses:
+		if a.SupportsNativeCNResponses() {
+			return APIProtocolResponses
+		}
+	case APIProtocolChatCompletions:
+		return APIProtocolChatCompletions
+	}
+	if a.routesByModel() {
+		return APIProtocolAdaptive
+	}
+	return APIProtocolChatCompletions
+}
+
+// IsAdaptiveAPIProtocol 报告多协议供应商账号是否处于 adaptive 动态分流模式。
+func (a *Account) IsAdaptiveAPIProtocol() bool {
+	return a != nil && a.IsMultiProtocolAPIKey() && a.GetAPIProtocol() == APIProtocolAdaptive
+}
+
+// IsAnthropicProtocol 报告多协议供应商账号是否固定以原生 Anthropic 协议接入上游。
+func (a *Account) IsAnthropicProtocol() bool {
+	return a != nil && a.IsMultiProtocolAPIKey() && a.GetAPIProtocol() == APIProtocolAnthropic
+}
+
+// GetCNProtocolBaseURL 返回多协议供应商指定协议的上游 base URL。
+// 账号凭证中的 api_base_urls[protocol] 始终最优先，其次 base_url（Chat 协议或与账号
+// 固定协议一致时），最后回落 provider profile 的官方默认端点；该模式不支持此协议时返回空串。
+func (a *Account) GetCNProtocolBaseURL(protocol string) string {
+	if a == nil || !a.IsMultiProtocolAPIKey() {
+		return ""
+	}
+	if a.Credentials != nil {
+		if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
+			if value, ok := raw[protocol].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimRight(strings.TrimSpace(value), "/")
+			}
+		}
+		if protocol == APIProtocolChatCompletions || a.GetAPIProtocol() == protocol {
+			if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
+				return strings.TrimRight(baseURL, "/")
+			}
+		}
+	}
+	return a.defaultProviderBaseURL(protocol)
+}
+
+// GetOpenAIFormatBaseURL 返回供 OpenAI 格式端点（/v1/models、/v1/chat/completions 等）
+// 使用的 base。固定 anthropic 协议且未单独指定 chat_completions 基址时回落该供应商 × 模式的
+// Chat Completions 官方默认基址。
+func (a *Account) GetOpenAIFormatBaseURL() string {
+	if a == nil || !a.IsAnthropicProtocol() {
+		return a.GetOpenAIBaseURL()
+	}
+	if a.Credentials != nil {
+		if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
+			if value, ok := raw[APIProtocolChatCompletions].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimRight(strings.TrimSpace(value), "/")
+			}
+		}
+	}
+	if baseURL := a.defaultProviderBaseURL(APIProtocolChatCompletions); baseURL != "" {
+		return baseURL
+	}
+	return a.GetOpenAIBaseURL()
+}
+
+// GetOpenAIProtocolAPIKey 返回 OpenAI 协议族或多协议 API Key 供应商账号的 api_key 凭据。
+func (a *Account) GetOpenAIProtocolAPIKey() string {
+	if a == nil {
+		return ""
+	}
+	if a.IsMultiProtocolAPIKey() {
+		if a.Type != AccountTypeAPIKey {
+			return ""
+		}
+		return strings.TrimSpace(a.GetCredential("api_key"))
+	}
+	return a.GetOpenAIApiKey()
+}
+
 // GetAnthropicProtocolBaseURL returns the upstream base used by the native
-// Anthropic gateway (/v1/messages and count_tokens). For domestic API-key
+// Anthropic gateway (/v1/messages and count_tokens). For multi-protocol API-key
 // accounts in adaptive or anthropic protocol, an explicit api_base_urls.anthropic
-// entry wins. Every other account keeps GetBaseURL, so the generic base_url
+// entry wins, followed by base_url, then the provider profile default Anthropic
+// endpoint. Every other account keeps GetBaseURL, so the generic base_url
 // fallback is unchanged.
 func (a *Account) GetAnthropicProtocolBaseURL() string {
 	if a == nil {
 		return ""
 	}
-	if a.IsOpenAICompatibleAPIKey() && isDomesticOpenAICompatiblePlatform(a.Platform) {
+	if a.IsOpenAICompatibleAPIKey() && a.IsMultiProtocolAPIKey() {
 		switch a.GetOpenAIAPIProtocol() {
 		case OpenAIAPIProtocolAdaptive, OpenAIAPIProtocolAnthropic:
 			if raw, ok := a.Credentials[openAIAPIBaseURLsCredential].(map[string]any); ok {
@@ -1544,19 +1626,25 @@ func (a *Account) GetAnthropicProtocolBaseURL() string {
 					return strings.TrimRight(strings.TrimSpace(value), "/")
 				}
 			}
+			if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
+				return strings.TrimRight(baseURL, "/")
+			}
+			if baseURL := a.defaultProviderBaseURL(OpenAIAPIProtocolAnthropic); baseURL != "" {
+				return strings.TrimRight(baseURL, "/")
+			}
 		}
 	}
 	return a.GetBaseURL()
 }
 
 // UsesNativeResponsesForDomesticProvider 报告国产账号是否走供应商原生 Responses
-// 端点。DeepSeek 与 Kimi（按量与 Coding Plan）均提供原生端点；仅当 protocol 为
-// responses/adaptive 且显式配置了 responses 基址时启用，其余账号保持原行为。
+// 端点。支持原生 Responses 的供应商（由 provider profile 声明，如 DeepSeek 与 Kimi）
+// 仅当 protocol 为 responses/adaptive 且显式配置了 responses 基址时启用，其余账号保持原行为。
 func (a *Account) UsesNativeResponsesForDomesticProvider() bool {
 	if a == nil || a.Credentials == nil {
 		return false
 	}
-	if a.Platform != PlatformDeepSeek && a.Platform != PlatformKimi {
+	if !a.SupportsNativeCNResponses() {
 		return false
 	}
 	protocol := a.GetOpenAIAPIProtocol()

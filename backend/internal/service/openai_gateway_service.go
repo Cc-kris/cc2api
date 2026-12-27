@@ -8774,11 +8774,12 @@ func buildOpenAIResponsesURL(base string) string {
 	return buildOpenAIEndpointURL(base, "/v1/responses")
 }
 
-// buildOpenAIResponsesURLForPlatform 组装按平台区分的 Responses 端点。DeepSeek
-// 官方原生端点为 /responses（无 /v1），其余平台沿用 buildOpenAIResponsesURL。
+// buildOpenAIResponsesURLForPlatform 组装按平台区分的 Responses 端点。
+// 若 provider profile 声明了 ResponsesPath（如 DeepSeek 为 /responses），按该路径拼接；
+// 其余平台沿用 buildOpenAIResponsesURL。
 func buildOpenAIResponsesURLForPlatform(platform, base string) string {
-	if platform == PlatformDeepSeek {
-		return buildOpenAIEndpointURL(base, "/responses")
+	if profile := LookupProviderProfile(platform); profile != nil && profile.ResponsesPath != "" {
+		return buildOpenAIEndpointURL(base, profile.ResponsesPath)
 	}
 	return buildOpenAIResponsesURL(base)
 }
