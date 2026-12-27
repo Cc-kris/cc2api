@@ -323,3 +323,23 @@ func TestIsPubliclyRoutableClientIP(t *testing.T) {
 	require.False(t, isPubliclyRoutableClientIP(""))
 	require.False(t, isPubliclyRoutableClientIP("not-an-ip"))
 }
+
+func TestPanelRateLimiterMCPTransportUsesSeparateScope(t *testing.T) {
+	allower := &fakePanelAllower{}
+	p := &PanelRateLimiter{
+		limiter:        allower,
+		settingService: newPanelRateLimitTestService(t, `{"enabled":true,"user_rpm":2,"heavy_rpm":1,"exempt_admin":false,"public_ip_rpm":0}`),
+	}
+	mcpRouter := newPanelTestRouter(p.MCPTransport(), &panelTestIdentity{userID: 7, role: service.RoleUser})
+	require.Equal(t, http.StatusOK, performPanelRequest(mcpRouter, "127.0.0.1:1000").Code)
+	require.Equal(t, http.StatusOK, performPanelRequest(mcpRouter, "127.0.0.1:1000").Code)
+	require.Equal(t, http.StatusTooManyRequests, performPanelRequest(mcpRouter, "127.0.0.1:1000").Code)
+
+	globalRouter := newPanelTestRouter(p.Global(), &panelTestIdentity{userID: 7, role: service.RoleUser})
+	require.Equal(t, http.StatusOK, performPanelRequest(globalRouter, "127.0.0.1:1000").Code)
+
+	allower.mu.Lock()
+	defer allower.mu.Unlock()
+	require.Equal(t, int64(3), allower.counts["panel:mcp:user:7"])
+	require.Equal(t, int64(1), allower.counts["panel:global:user:7"])
+}

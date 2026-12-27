@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -94,6 +95,14 @@ func (r *userRepository) BatchDisableUsers(ctx context.Context, userIDs []int64)
 	disabled, err := batchDisableUserRows(txCtx, exec, userIDs)
 	if err != nil {
 		return nil, err
+	}
+	if len(disabled) > 0 {
+		if _, err := exec.ExecContext(txCtx,
+			`UPDATE mcp_oauth_grants SET revoked_at = $2 WHERE user_id = ANY($1) AND revoked_at IS NULL`,
+			pq.Array(disabled), time.Now().UTC(),
+		); err != nil {
+			return nil, fmt.Errorf("revoke mcp grants of disabled users: %w", err)
+		}
 	}
 	if ownedTx != nil {
 		if err := ownedTx.Commit(); err != nil {

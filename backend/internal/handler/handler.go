@@ -51,6 +51,7 @@ type Handlers struct {
 	Auth             *AuthHandler
 	Passkey          *PasskeyHandler
 	User             *UserHandler
+	MCPOAuth         *MCPOAuthHandler
 	APIKey           *APIKeyHandler
 	Usage            *UsageHandler
 	Redeem           *RedeemHandler
