@@ -77,14 +77,14 @@ func TestUsageLogDTO_AuditFieldVisibility(t *testing.T) {
 
 	adminJSON, err := json.Marshal(dto.UsageLogFromServiceAdmin(log))
 	require.NoError(t, err)
-	for _, fragment := range []string{`"upstream_response_model":"claude-sonnet-4-5"`, `"upstream_model_mismatch":true`, `"session_id":"sess-abc"`, `"requested_reasoning_effort":"max"`, `"upstream_request_id":"req_abc"`, `"reasoning_effort":"high"`} {
+	for _, fragment := range []string{`"upstream_response_model":"claude-sonnet-4-5"`, `"upstream_model_mismatch":true`, `"session_id":"sess-abc"`, `"reasoning_effort":"max"`, `"upstream_reasoning_effort":"high"`, `"upstream_request_id":"req_abc"`} {
 		require.Contains(t, string(adminJSON), fragment)
 	}
 
 	userJSON, err := json.Marshal(dto.UsageLogFromService(log))
 	require.NoError(t, err)
-	require.Contains(t, string(userJSON), `"requested_reasoning_effort":"max"`)
-	for _, hidden := range []string{"upstream_response_model", "upstream_model_mismatch", "session_id", "upstream_request_id"} {
+	require.Contains(t, string(userJSON), `"reasoning_effort":"max"`)
+	for _, hidden := range []string{"upstream_response_model", "upstream_model_mismatch", "session_id", "upstream_request_id", "upstream_reasoning_effort", "requested_reasoning_effort", `"high"`} {
 		require.NotContains(t, string(userJSON), hidden)
 	}
 }

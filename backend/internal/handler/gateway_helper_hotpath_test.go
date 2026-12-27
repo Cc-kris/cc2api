@@ -9,9 +9,11 @@ import (
 	"testing"
 	"time"
 
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 type helperConcurrencyCacheStub struct {
@@ -24,6 +26,9 @@ type helperConcurrencyCacheStub struct {
 	userAcquireCalls    int
 	accountReleaseCalls int
 	userReleaseCalls    int
+	apiKeyTrackCalls    int
+	apiKeyReleaseCalls  int
+	apiKeyTrackIDs      []int64
 }
 
 func (s *helperConcurrencyCacheStub) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
@@ -90,6 +95,29 @@ func (s *helperConcurrencyCacheStub) ReleaseUserSlot(ctx context.Context, userID
 
 func (s *helperConcurrencyCacheStub) GetUserConcurrency(ctx context.Context, userID int64) (int, error) {
 	return 0, nil
+}
+
+func (s *helperConcurrencyCacheStub) TrackAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apiKeyTrackCalls++
+	s.apiKeyTrackIDs = append(s.apiKeyTrackIDs, apiKeyID)
+	return nil
+}
+
+func (s *helperConcurrencyCacheStub) ReleaseAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apiKeyReleaseCalls++
+	return nil
+}
+
+func (s *helperConcurrencyCacheStub) GetAPIKeyConcurrencyBatch(ctx context.Context, apiKeyIDs []int64) (map[int64]int, error) {
+	out := make(map[int64]int, len(apiKeyIDs))
+	for _, apiKeyID := range apiKeyIDs {
+		out[apiKeyID] = 0
+	}
+	return out, nil
 }
 
 func (s *helperConcurrencyCacheStub) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
@@ -322,4 +350,169 @@ type helperConcurrencyCacheStubWithError struct {
 
 func (s *helperConcurrencyCacheStubWithError) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
 	return false, s.err
+}
+
+func TestAcquireUserSlotWithWait_TracksAPIKeySlot(t *testing.T) {
+	t.Run("immediate acquire tracks and releases", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{
+			userSeq: []bool{true},
+		}
+		concurrency := service.NewConcurrencyService(cache)
+		helper := NewConcurrencyHelper(concurrency, SSEPingFormatNone, 5*time.Millisecond)
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 77})
+		streamStarted := false
+
+		release, err := helper.AcquireUserSlotWithWait(c, 202, 3, false, &streamStarted)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		require.Equal(t, 1, cache.apiKeyTrackCalls)
+		require.Equal(t, []int64{77}, cache.apiKeyTrackIDs)
+
+		release()
+		release() // idempotent
+
+		require.Equal(t, 1, cache.userReleaseCalls)
+		require.Equal(t, 1, cache.apiKeyReleaseCalls)
+	})
+
+	t.Run("waited acquire tracks and releases on context cancel", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{
+			userSeq: []bool{false, true},
+		}
+		concurrency := service.NewConcurrencyService(cache)
+		helper := NewConcurrencyHelper(concurrency, SSEPingFormatNone, 5*time.Millisecond)
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+		reqCtx, cancel := context.WithCancel(context.Background())
+		c.Request = c.Request.WithContext(reqCtx)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 88})
+		streamStarted := false
+
+		release, err := helper.AcquireUserSlotWithWait(c, 202, 3, false, &streamStarted)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		release = wrapReleaseOnDone(reqCtx, release)
+
+		require.Equal(t, 1, cache.apiKeyTrackCalls)
+		require.Equal(t, []int64{88}, cache.apiKeyTrackIDs)
+
+		cancel()
+		require.Eventually(t, func() bool {
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			return cache.userReleaseCalls == 1 && cache.apiKeyReleaseCalls == 1
+		}, time.Second, 5*time.Millisecond)
+
+		// Subsequent defer call must not double-release.
+		release()
+		cache.mu.Lock()
+		require.Equal(t, 1, cache.userReleaseCalls)
+		require.Equal(t, 1, cache.apiKeyReleaseCalls)
+		cache.mu.Unlock()
+	})
+}
+
+func TestTryAcquireUserSlotForAPIKey_TracksAPIKeySlot(t *testing.T) {
+	t.Run("acquired tracks and releases", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{
+			userSeq: []bool{true},
+		}
+		concurrency := service.NewConcurrencyService(cache)
+		helper := NewConcurrencyHelper(concurrency, SSEPingFormatNone, 5*time.Millisecond)
+
+		release, acquired, err := helper.TryAcquireUserSlotForAPIKey(context.Background(), 202, 3, 77)
+		require.NoError(t, err)
+		require.True(t, acquired)
+		require.NotNil(t, release)
+		require.Equal(t, 1, cache.apiKeyTrackCalls)
+		require.Equal(t, []int64{77}, cache.apiKeyTrackIDs)
+
+		release()
+		require.Equal(t, 1, cache.userReleaseCalls)
+		require.Equal(t, 1, cache.apiKeyReleaseCalls)
+	})
+
+	t.Run("not acquired skips api key tracking", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{
+			userSeq: []bool{false},
+		}
+		concurrency := service.NewConcurrencyService(cache)
+		helper := NewConcurrencyHelper(concurrency, SSEPingFormatNone, 5*time.Millisecond)
+
+		release, acquired, err := helper.TryAcquireUserSlotForAPIKey(context.Background(), 202, 3, 77)
+		require.NoError(t, err)
+		require.False(t, acquired)
+		require.Nil(t, release)
+		require.Equal(t, 0, cache.apiKeyTrackCalls)
+	})
+
+	t.Run("unlimited user concurrency still tracks api key slot", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{}
+		concurrency := service.NewConcurrencyService(cache)
+		helper := NewConcurrencyHelper(concurrency, SSEPingFormatNone, 5*time.Millisecond)
+
+		release, acquired, err := helper.TryAcquireUserSlotForAPIKey(context.Background(), 202, 0, 99)
+		require.NoError(t, err)
+		require.True(t, acquired)
+		require.NotNil(t, release)
+		require.Equal(t, 1, cache.apiKeyTrackCalls)
+		require.Equal(t, []int64{99}, cache.apiKeyTrackIDs)
+
+		release()
+		require.Equal(t, 1, cache.apiKeyReleaseCalls)
+	})
+}
+
+func TestOpenAIGatewayHandler_AcquireResponsesUserSlot_TracksAndReleasesAPIKeySlot(t *testing.T) {
+	t.Run("fast path tracks once and releases", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{
+			userSeq: []bool{true},
+		}
+		helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+		h := &OpenAIGatewayHandler{concurrencyHelper: helper}
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/responses")
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 501})
+		streamStarted := false
+
+		release, acquired := h.acquireResponsesUserSlot(c, 10, 2, false, &streamStarted, zap.NewNop())
+		require.True(t, acquired)
+		require.NotNil(t, release)
+		require.Equal(t, 1, cache.apiKeyTrackCalls)
+		require.Equal(t, []int64{501}, cache.apiKeyTrackIDs)
+
+		release()
+		require.Equal(t, 1, cache.userReleaseCalls)
+		require.Equal(t, 1, cache.apiKeyReleaseCalls)
+	})
+
+	t.Run("wait path tracks once without double-tracking and releases on cancel", func(t *testing.T) {
+		cache := &helperConcurrencyCacheStub{
+			userSeq: []bool{false, false, true},
+		}
+		helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+		h := &OpenAIGatewayHandler{concurrencyHelper: helper}
+		c, _ := newHelperTestContext(http.MethodPost, "/v1/responses")
+		reqCtx, cancel := context.WithCancel(context.Background())
+		c.Request = c.Request.WithContext(reqCtx)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 502})
+		streamStarted := false
+
+		release, acquired := h.acquireResponsesUserSlot(c, 10, 2, false, &streamStarted, zap.NewNop())
+		require.True(t, acquired)
+		require.NotNil(t, release)
+		require.Equal(t, 1, cache.apiKeyTrackCalls)
+		require.Equal(t, []int64{502}, cache.apiKeyTrackIDs)
+
+		cancel()
+		require.Eventually(t, func() bool {
+			cache.mu.Lock()
+			defer cache.mu.Unlock()
+			return cache.userReleaseCalls == 1 && cache.apiKeyReleaseCalls == 1
+		}, time.Second, 5*time.Millisecond)
+		release()
+		cache.mu.Lock()
+		require.Equal(t, 1, cache.userReleaseCalls)
+		require.Equal(t, 1, cache.apiKeyReleaseCalls)
+		cache.mu.Unlock()
+	})
 }

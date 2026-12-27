@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -222,6 +223,100 @@ func compositeCodexManifestModelIDs(routes []CompositeModelRoute) []string {
 	}
 	sort.Strings(modelIDs)
 	return modelIDs
+}
+
+// FilterRemoteCodexModelsManifestByAccountMapping enforces wildcard-only
+// account model_mapping rules on remotely discovered Codex manifests (upstream
+// bc63bd287). Exact alias mappings remain handled by the local alias catalogue
+// and MergeGroupConfiguredCodexModels; wildcard-only mappings fall through to
+// remote discovery (ordinary, pinned, and scheduler fallback) and must not
+// expose upstream slugs unsupported by the account. When no entries change,
+// the original body and ETag are preserved verbatim.
+func (s *OpenAIGatewayService) FilterRemoteCodexModelsManifestByAccountMapping(
+	manifest *CodexModelsManifest,
+	account *Account,
+	group *Group,
+) error {
+	if manifest == nil || account == nil || group == nil || manifest.NotModified || len(manifest.Body) == 0 {
+		return nil
+	}
+	if group.Platform != PlatformOpenAI {
+		return nil
+	}
+	mapping := account.GetModelMapping()
+	if !hasOnlyWildcardModelMapping(mapping) {
+		return nil
+	}
+
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(manifest.Body, &envelope); err != nil {
+		return fmt.Errorf("decode codex models manifest for mapping filter: %w", err)
+	}
+	modelsRaw, ok := envelope["models"]
+	if !ok {
+		return nil
+	}
+	var models []json.RawMessage
+	if err := json.Unmarshal(modelsRaw, &models); err != nil {
+		return fmt.Errorf("decode codex models array for mapping filter: %w", err)
+	}
+
+	filtered := make([]json.RawMessage, 0, len(models))
+	seen := make(map[string]struct{}, len(models))
+	for _, raw := range models {
+		var descriptor struct {
+			Slug string `json:"slug"`
+		}
+		if err := json.Unmarshal(raw, &descriptor); err != nil {
+			continue
+		}
+		slug := strings.TrimSpace(descriptor.Slug)
+		if slug == "" || !account.IsModelSupported(slug) {
+			continue
+		}
+		if _, exists := seen[slug]; exists {
+			continue
+		}
+		seen[slug] = struct{}{}
+		filtered = append(filtered, raw)
+	}
+
+	if slices.EqualFunc(models, filtered, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+		return nil
+	}
+
+	encoded, err := json.Marshal(filtered)
+	if err != nil {
+		return fmt.Errorf("encode filtered codex models: %w", err)
+	}
+	envelope["models"] = encoded
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		return fmt.Errorf("encode filtered codex models manifest: %w", err)
+	}
+	if !bytes.Equal(manifest.Body, body) {
+		manifest.Body = body
+		manifest.ETag = codexModelsManifestBodyETag(body)
+	}
+	return nil
+}
+
+func hasOnlyWildcardModelMapping(mapping map[string]string) bool {
+	if len(mapping) == 0 {
+		return false
+	}
+	hasWildcard := false
+	for k := range mapping {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if !strings.Contains(k, "*") {
+			return false
+		}
+		hasWildcard = true
+	}
+	return hasWildcard
 }
 
 // MergeGroupConfiguredCodexModels adds account model aliases that are visible

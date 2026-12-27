@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -119,6 +121,7 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // requested_reasoning_effort
 			sqlmock.AnyArg(), // upstream_request_id
 			log.NativeCompactionV2,
+			log.LongContextBillingApplied,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
 
@@ -229,6 +232,7 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // requested_reasoning_effort
 			sqlmock.AnyArg(), // upstream_request_id
 			log.NativeCompactionV2,
+			log.LongContextBillingApplied,
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
 
@@ -507,11 +511,13 @@ func TestUsageLogRepositoryGetStatsWithFiltersRequestTypePriority(t *testing.T) 
 			"total_input_tokens",
 			"total_output_tokens",
 			"total_cache_tokens",
+			"total_cache_creation_tokens",
+			"total_cache_read_tokens",
 			"total_cost",
 			"total_actual_cost",
 			"total_account_cost",
 			"avg_duration_ms",
-		}).AddRow(int64(1), int64(2), int64(3), int64(4), 1.2, 1.0, 1.2, 20.0))
+		}).AddRow(int64(1), int64(2), int64(3), int64(4), int64(1), int64(3), 1.2, 1.0, 1.2, 20.0))
 	mock.ExpectQuery("SELECT COALESCE\\(NULLIF\\(TRIM\\(inbound_endpoint\\), ''\\), 'unknown'\\) AS endpoint").
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), requestType).
 		WillReturnRows(sqlmock.NewRows([]string{"endpoint", "requests", "total_tokens", "cost", "actual_cost"}))
@@ -549,8 +555,9 @@ func TestUsageLogRepositoryVideoFilterUsesExactBillingMode(t *testing.T) {
 	mock.ExpectQuery(`FROM usage_logs\s+WHERE billing_mode = \$1$`).WithArgs(mode).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"total_requests", "total_input_tokens", "total_output_tokens", "total_cache_tokens",
+			"total_cache_creation_tokens", "total_cache_read_tokens",
 			"total_cost", "total_actual_cost", "total_account_cost", "avg_duration_ms",
-		}).AddRow(int64(1), int64(0), int64(0), int64(0), 0.12, 0.12, 0.12, 20.0))
+		}).AddRow(int64(1), int64(0), int64(0), int64(0), int64(0), int64(0), 0.12, 0.12, 0.12, 20.0))
 	for _, tc := range []struct{ selectExpr, endpoint string }{
 		{`COALESCE\(NULLIF\(TRIM\(inbound_endpoint\)`, "/v1/videos/generations"},
 		{`COALESCE\(NULLIF\(TRIM\(upstream_endpoint\)`, "/v1/videos"},
@@ -638,9 +645,10 @@ func TestUsageLogRepositoryGetStatsWithFiltersAlwaysReturnsAccountCost(t *testin
 	mock.ExpectQuery("FROM usage_logs").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"total_requests", "total_input_tokens", "total_output_tokens",
-			"total_cache_tokens", "total_cost", "total_actual_cost",
+			"total_cache_tokens", "total_cache_creation_tokens", "total_cache_read_tokens",
+			"total_cost", "total_actual_cost",
 			"total_account_cost", "avg_duration_ms",
-		}).AddRow(int64(50), int64(1000), int64(2000), int64(100), 15.0, 12.5, 11.0, 100.0))
+		}).AddRow(int64(50), int64(1000), int64(2000), int64(100), int64(40), int64(60), 15.0, 12.5, 11.0, 100.0))
 	mock.ExpectQuery("SELECT COALESCE\\(NULLIF\\(TRIM\\(inbound_endpoint\\)").
 		WillReturnRows(sqlmock.NewRows([]string{"endpoint", "requests", "total_tokens", "cost", "actual_cost"}))
 	mock.ExpectQuery("SELECT COALESCE\\(NULLIF\\(TRIM\\(upstream_endpoint\\)").
@@ -817,6 +825,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			0, 0.0, // image input fields
 			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
 			false, // native_compaction_v2
+			false, // long_context_billing_applied
 
 		}})
 		require.NoError(t, err)
@@ -905,6 +914,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			0, 0.0, // image input fields
 			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
 			false, // native_compaction_v2
+			false, // long_context_billing_applied
 
 		}})
 		require.NoError(t, err)
@@ -970,6 +980,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			0, 0.0, // image input fields
 			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
 			false, // native_compaction_v2
+			false, // long_context_billing_applied
 
 		}})
 		require.NoError(t, err)
@@ -1035,6 +1046,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			0, 0.0, // image input fields
 			sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, // V03-R11 审计字段
 			false, // native_compaction_v2
+			false, // long_context_billing_applied
 
 		}})
 		require.NoError(t, err)
@@ -1042,4 +1054,173 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 		require.Equal(t, "priority", *log.ServiceTier)
 	})
 
+}
+
+func TestUsageLogRepositoryGetUserBreakdownStats_SortByAllowlistAndTokenFields(t *testing.T) {
+	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+
+	cases := []struct {
+		name        string
+		sortBy      string
+		wantOrderBy string
+	}{
+		{name: "default empty falls back to actual_cost", sortBy: "", wantOrderBy: "ORDER BY actual_cost DESC"},
+		{name: "allowlisted cache_tokens", sortBy: "cache_tokens", wantOrderBy: "ORDER BY cache_tokens DESC"},
+		{name: "allowlisted input_tokens", sortBy: "input_tokens", wantOrderBy: "ORDER BY input_tokens DESC"},
+		{name: "allowlisted output_tokens", sortBy: "output_tokens", wantOrderBy: "ORDER BY output_tokens DESC"},
+		{name: "allowlisted total_tokens", sortBy: "total_tokens", wantOrderBy: "ORDER BY total_tokens DESC"},
+		{name: "allowlisted requests", sortBy: "requests", wantOrderBy: "ORDER BY requests DESC"},
+		{name: "allowlisted cost", sortBy: "cost", wantOrderBy: "ORDER BY cost DESC"},
+		{name: "untrusted SQL injection falls back to actual_cost", sortBy: "actual_cost; DROP TABLE users;--", wantOrderBy: "ORDER BY actual_cost DESC"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newSQLMock(t)
+			repo := &usageLogRepository{sql: db}
+
+			rows := sqlmock.NewRows([]string{
+				"user_id", "email", "requests", "input_tokens", "output_tokens", "cache_tokens",
+				"total_tokens", "cost", "actual_cost", "account_cost",
+			}).AddRow(int64(7), "alice@example.com", int64(12), int64(100), int64(200), int64(50), int64(350), 2.5, 2.0, 1.8)
+
+			mock.ExpectQuery("(?s)COALESCE\\(SUM\\(ul\\.cache_creation_tokens \\+ ul\\.cache_read_tokens\\), 0\\) as cache_tokens.*" + tc.wantOrderBy + " LIMIT 25").
+				WithArgs(start, end).
+				WillReturnRows(rows)
+
+			got, err := repo.GetUserBreakdownStats(context.Background(), start, end, usagestats.UserBreakdownDimension{
+				SortBy: tc.sortBy,
+			}, 25)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, int64(7), got[0].UserID)
+			require.Equal(t, int64(100), got[0].InputTokens)
+			require.Equal(t, int64(200), got[0].OutputTokens)
+			require.Equal(t, int64(50), got[0].CacheTokens)
+			require.Equal(t, int64(350), got[0].TotalTokens)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestUsageLogRepository_RowsCloseErrorPropagation(t *testing.T) {
+	t.Run("GetUserBreakdownStats propagates rows.Close error", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+		start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+		end := start.Add(24 * time.Hour)
+
+		rows := sqlmock.NewRows([]string{
+			"user_id", "email", "requests", "input_tokens", "output_tokens", "cache_tokens",
+			"total_tokens", "cost", "actual_cost", "account_cost",
+		}).CloseError(errors.New("rows close failed"))
+
+		mock.ExpectQuery("(?s)FROM usage_logs ul").
+			WithArgs(start, end).
+			WillReturnRows(rows)
+
+		got, err := repo.GetUserBreakdownStats(context.Background(), start, end, usagestats.UserBreakdownDimension{}, 10)
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "rows close failed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("GetBatchUserUsageStats propagates rows.Close error", func(t *testing.T) {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+
+		rows := sqlmock.NewRows([]string{"user_id", "today_actual_cost", "total_actual_cost"}).
+			CloseError(errors.New("batch close failed"))
+
+		mock.ExpectQuery("(?s)FROM usage_logs").
+			WillReturnRows(rows)
+
+		now := time.Now().UTC()
+		got, err := repo.GetBatchUserUsageStats(context.Background(), []int64{1, 2}, now.Add(-24*time.Hour), now)
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "batch close failed")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestUsageLogLongContextBillingApplied_EndToEndRoundTrip(t *testing.T) {
+	// P1-3: Verify BillingService -> ApplyCostBreakdownToUsageLog -> single/batch insert -> scanUsageLog
+	// preserves LongContextBillingApplied for both false (below threshold) and true (above threshold).
+	billingSvc := service.NewBillingService(&config.Config{}, nil)
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name        string
+		inputTokens int
+		wantApplied bool
+	}{
+		{name: "below 272k threshold", inputTokens: 100_000, wantApplied: false},
+		{name: "above 272k threshold", inputTokens: 300_000, wantApplied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cost, err := billingSvc.CalculateCost("gpt-5.4", service.UsageTokens{
+				InputTokens:  tc.inputTokens,
+				OutputTokens: 1000,
+			}, 1.0)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantApplied, cost.LongContextBillingApplied)
+
+			usageLog := &service.UsageLog{
+				UserID:         1,
+				APIKeyID:       2,
+				AccountID:      3,
+				RequestID:      "req-lc-" + tc.name,
+				Model:          "gpt-5.4",
+				RequestedModel: "gpt-5.4",
+				InputTokens:    tc.inputTokens,
+				OutputTokens:   1000,
+				RateMultiplier: 1.0,
+				CreatedAt:      now,
+			}
+			service.ApplyCostBreakdownToUsageLog(usageLog, cost)
+			require.Equal(t, tc.wantApplied, usageLog.LongContextBillingApplied)
+
+			// Verify single insert preparation & batch insert query wiring.
+			prepared := prepareUsageLogInsert(usageLog)
+			require.Len(t, prepared.args, len(usageLogInsertArgTypes))
+			require.Equal(t, tc.wantApplied, prepared.args[len(prepared.args)-1])
+
+			batchQuery, batchArgs := buildUsageLogBatchInsertQuery([]string{"k"}, map[string]usageLogInsertPrepared{"k": prepared})
+			require.Contains(t, batchQuery, "long_context_billing_applied")
+			require.Equal(t, tc.wantApplied, batchArgs[len(batchArgs)-1])
+
+			// Verify scanUsageLog decodes long_context_billing_applied accurately.
+			scanned, err := scanUsageLog(usageLogScannerStub{values: []any{
+				int64(99), int64(1), int64(2), int64(3),
+				sql.NullString{Valid: true, String: usageLog.RequestID},
+				"gpt-5.4", sql.NullString{Valid: true, String: "gpt-5.4"}, sql.NullString{},
+				sql.NullInt64{}, sql.NullInt64{},
+				tc.inputTokens, 1000, 0, 0, 0, 0,
+				0, 0.0,
+				cost.InputCost, cost.OutputCost, 0.0, 0.0, cost.TotalCost, cost.ActualCost,
+				1.0, sql.NullFloat64{},
+				int16(service.BillingTypeBalance), int16(service.RequestTypeSync),
+				false, false,
+				sql.NullInt64{}, sql.NullInt64{}, sql.NullString{}, sql.NullString{},
+				0, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				0, sql.NullString{}, sql.NullInt64{}, sql.NullString{},
+				sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				false,
+				sql.NullInt64{}, sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullFloat64{},
+				now,
+				decimal.NullDecimal{},
+				sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				sql.NullString{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				decimal.NullDecimal{}, decimal.NullDecimal{},
+				sql.NullInt64{}, sql.NullString{}, sql.NullTime{}, sql.NullInt64{},
+				0, 0.0,
+				sql.NullString{}, sql.NullBool{}, sql.NullString{}, sql.NullString{}, sql.NullString{},
+				false,          // native_compaction_v2
+				tc.wantApplied, // long_context_billing_applied
+			}})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantApplied, scanned.LongContextBillingApplied)
+		})
+	}
 }

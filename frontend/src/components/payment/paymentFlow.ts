@@ -57,6 +57,8 @@ export interface PaymentLaunchContext {
   isWechatBrowser?: boolean
   /** When true, Alipay payments always use QR code regardless of device type */
   forceQRCode?: boolean
+  /** When true, mobile official Alipay precreate orders prefer QR/deep-link waiting flow */
+  alipayMobilePrecreateDeepLink?: boolean
   now?: number
   stripePopupUrl?: string
   stripeRouteUrl?: string
@@ -99,14 +101,19 @@ export function getVisibleMethods(methods: Record<string, MethodLimit>): Record<
   const visible: Record<string, MethodLimit> = {}
 
   Object.entries(methods).forEach(([type, limit]) => {
-    const normalized = normalizeVisibleMethod(type)
-    if (!normalized) return
-
-    const isCanonical = type === normalized
-    const existing = visible[normalized]
-    if (!existing || isCanonical) {
-      visible[normalized] = { ...limit }
+    const trimmed = type.trim()
+    if (!trimmed) return
+    const normalized = normalizeVisibleMethod(trimmed)
+    if (normalized) {
+      const isCanonical = trimmed === normalized
+      const existing = visible[normalized]
+      if (!existing || isCanonical) {
+        visible[normalized] = { ...limit }
+      }
+      return
     }
+    // Preserve custom EasyPay methods (e.g. usdt_trc20) verbatim
+    visible[trimmed] = { ...limit }
   })
 
   return visible
@@ -199,15 +206,22 @@ export function decidePaymentLaunch(
   }
 
   const normalizedPaymentMode = baseState.paymentMode.trim().toLowerCase()
-  // When forceQRCode is on for alipay, treat the device as desktop so the mobile-redirect
-  // branch is bypassed and we fall through to qr_waiting.
-  const effectiveMobile = (context.forceQRCode && visibleMethod === 'alipay')
+  const useAlipayDeepLink = Boolean(
+    context.alipayMobilePrecreateDeepLink
+    && visibleMethod === 'alipay'
+    && context.isMobile
+    && baseState.qrCode,
+  )
+  // When forceQRCode or mobile precreate deep-link is on for alipay, treat the device as desktop
+  // so the mobile-redirect branch is bypassed and we stay on qr_waiting (with optional deep link).
+  const effectiveMobile = ((context.forceQRCode || useAlipayDeepLink) && visibleMethod === 'alipay')
     ? false
     : context.isMobile
   const prefersRedirect = normalizedPaymentMode === 'redirect'
     || normalizedPaymentMode === 'popup'
     || (effectiveMobile && !!baseState.payUrl)
-  const prefersQr = normalizedPaymentMode === 'qrcode'
+  const prefersQr = useAlipayDeepLink
+    || normalizedPaymentMode === 'qrcode'
     || normalizedPaymentMode === 'native'
     || (!prefersRedirect && !!baseState.qrCode)
 

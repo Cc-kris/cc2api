@@ -3,10 +3,14 @@
 package repository
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,4 +112,57 @@ func TestJitteredTTL_HasVariation(t *testing.T) {
 	}
 	// 50 次调用中应该至少有 2 个不同的值
 	require.Greater(t, len(seen), 1, "jitteredTTL() 应产生不同的 TTL 值")
+}
+
+func TestBillingCache_SubscriptionEpochFencesStaleWrite(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cache := NewBillingCache(rdb).(*billingCache)
+	ctx := context.Background()
+	userID := int64(10)
+	groupID := int64(20)
+
+	epochBefore, err := cache.GetSubscriptionCacheEpoch(ctx, userID, groupID)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), epochBefore)
+
+	// Invalidate deletes cached hash and increments the Redis epoch.
+	require.NoError(t, cache.InvalidateSubscriptionCache(ctx, userID, groupID))
+
+	epochTTL := mr.TTL(billingSubEpochKey(userID, groupID))
+	require.GreaterOrEqual(t, epochTTL, 24*time.Hour, "epoch key TTL must be >= 24h to outlive any queued write")
+
+	epochAfter, err := cache.GetSubscriptionCacheEpoch(ctx, userID, groupID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), epochAfter)
+
+	// Delayed write-back carrying pre-invalidation epoch must be refused.
+	stale := &service.SubscriptionCacheData{
+		Status:       service.SubscriptionStatusActive,
+		ExpiresAt:    time.Now().Add(time.Hour).Truncate(time.Second),
+		DailyUsage:   1.25,
+		WeeklyUsage:  2.5,
+		MonthlyUsage: 3.75,
+		Version:      1,
+	}
+	require.NoError(t, cache.SetSubscriptionCacheIfEpoch(ctx, userID, groupID, stale, epochBefore))
+	_, err = cache.GetSubscriptionCache(ctx, userID, groupID)
+	require.ErrorIs(t, err, redis.Nil, "stale epoch write must not repopulate Redis subscription cache")
+
+	// Fresh load carrying post-invalidation epoch succeeds.
+	fresh := &service.SubscriptionCacheData{
+		Status:       service.SubscriptionStatusActive,
+		ExpiresAt:    time.Now().Add(2 * time.Hour).Truncate(time.Second),
+		DailyUsage:   0,
+		WeeklyUsage:  0,
+		MonthlyUsage: 0,
+		Version:      2,
+	}
+	require.NoError(t, cache.SetSubscriptionCacheIfEpoch(ctx, userID, groupID, fresh, epochAfter))
+	got, err := cache.GetSubscriptionCache(ctx, userID, groupID)
+	require.NoError(t, err)
+	require.Equal(t, fresh.Status, got.Status)
+	require.Equal(t, fresh.Version, got.Version)
 }

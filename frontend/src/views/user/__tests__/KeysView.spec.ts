@@ -53,6 +53,28 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+const DataTableStub = defineComponent({
+  name: 'DataTable',
+  props: { columns: { type: Array, default: () => [] }, data: { type: Array, default: () => [] }, loading: Boolean },
+  emits: ['sort'],
+  template: `<div>
+    <div data-test="columns">{{ columns.map((col) => col.key).join(',') }}</div>
+    <div data-test="columns-meta">{{ JSON.stringify(columns.map((col) => ({ key: col.key, sortable: !!col.sortable }))) }}</div>
+    <div v-if="loading" data-test="keys-loading" />
+    <template v-else>
+      <div data-test="select-all"><slot name="header-select" /></div>
+      <div v-for="row in data" :key="row.id" data-test="key-row">
+        <div data-test="key-select"><slot name="cell-select" :row="row" /></div>
+        <div v-if="columns.some((col) => col.key === 'id')" data-test="key-id"><slot name="cell-id" :value="row.id" :row="row" /></div>
+        <slot name="cell-name" :value="row.name" :row="row" />
+        <div data-test="key-concurrency"><slot name="cell-current_concurrency" :value="row.current_concurrency" :row="row" /></div>
+        <div data-test="key-usage"><slot name="cell-usage" :row="row" /></div>
+        <slot name="cell-actions" :row="row" />
+      </div>
+    </template>
+  </div>`
+})
+
 async function mountKeys() {
   const wrapper = shallowMount(KeysView, {
     global: { stubs: {
@@ -61,19 +83,9 @@ async function mountKeys() {
         template: '<div><slot name="filters" /><slot name="actions" /><slot name="table" /><slot name="pagination" /></div>'
       },
       BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' },
-      DataTable: {
-        props: { data: Array, loading: Boolean },
-        emits: ['sort'],
-        template: `<div>
-          <div v-if="loading" data-test="keys-loading" />
-          <div v-else v-for="row in data" :key="row.id" data-test="key-row">
-            <slot name="cell-name" :value="row.name" :row="row" />
-            <div data-test="key-usage"><slot name="cell-usage" :row="row" /></div>
-            <slot name="cell-actions" :row="row" />
-          </div>
-        </div>`
-      },
+      DataTable: DataTableStub,
       Select: SelectStub,
+      BulkEditKeysModal: true,
       Teleport: true
     } }
   })
@@ -437,5 +449,257 @@ describe('KeysView provider selection (AC122/123)', () => {
     const wrapper = await mountKeys()
     await wrapper.findAll('button').find(button => button.text() === 'keys.useKey')!.trigger('click')
     expect(wrapper.findComponent({ name: 'UseKeyModal' }).props('claudeCodeOnly')).toBe(true)
+  })
+})
+
+describe('KeysView column settings, concurrency, and bulk editing (AC13, AC15, AC16, AC17)', () => {
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('hides optional ID column by default, persists toggles under keys.hiddenColumns, and renders concurrency states', async () => {
+    localStorage.clear()
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [
+        { ...fixtureKey, id: 7, current_concurrency: null },
+        { ...fixtureKey, id: 8, name: 'Zero concurrency', current_concurrency: 0 },
+        { ...fixtureKey, id: 9, name: 'Active concurrency', current_concurrency: 3 }
+      ] as ApiKey[],
+      total: 3, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    const visibleCols = () => wrapper.get('[data-test="columns"]').text().split(',')
+    expect(visibleCols()).not.toContain('id')
+    expect(visibleCols()).toContain('current_concurrency')
+    expect(visibleCols()).toContain('group_name')
+
+    const meta = JSON.parse(wrapper.get('[data-test="columns-meta"]').text()) as Array<{ key: string; sortable: boolean }>
+    expect(meta.find(col => col.key === 'current_concurrency')?.sortable).toBe(true)
+    expect(meta.find(col => col.key === 'group_name')?.sortable).toBe(true)
+
+    expect(wrapper.findAll('[data-test="key-concurrency"]').map(n => n.text())).toEqual(['—', '0', '3'])
+
+    await wrapper.get('[data-test="keys-column-settings-btn"]').trigger('click')
+    const idOption = wrapper.get('[data-test="keys-column-settings-menu"]')
+      .findAll('button')
+      .find(b => b.text().includes('keys.id'))!
+    await idOption.trigger('click')
+
+    expect(visibleCols()).toContain('id')
+    expect(wrapper.findAll('[data-test="key-id"]').map(n => n.text())).toEqual(['#7', '#8', '#9'])
+    expect(JSON.parse(localStorage.getItem('keys.hiddenColumns') || '[]')).not.toContain('id')
+  })
+
+  it('sends sort_by=current_concurrency and sort_by=group_name when sorting', async () => {
+    const wrapper = await mountKeys()
+    const table = wrapper.getComponent({ name: 'DataTable' })
+
+    table.vm.$emit('sort', 'current_concurrency', 'asc')
+    await flushPromises()
+    expect(keysAPI.list).toHaveBeenLastCalledWith(
+      1,
+      expect.any(Number),
+      expect.objectContaining({ sort_by: 'current_concurrency', sort_order: 'asc' }),
+      expect.any(Object)
+    )
+
+    table.vm.$emit('sort', 'group_name', 'desc')
+    await flushPromises()
+    expect(keysAPI.list).toHaveBeenLastCalledWith(
+      1,
+      expect.any(Number),
+      expect.objectContaining({ sort_by: 'group_name', sort_order: 'desc' }),
+      expect.any(Object)
+    )
+  })
+
+  it('keeps failed keys selected after a partial bulk update and clears selection on sort', async () => {
+    vi.mocked(keysAPI.list).mockResolvedValue({
+      items: [
+        { ...fixtureKey, id: 1, name: 'First' },
+        { ...fixtureKey, id: 2, name: 'Second' }
+      ] as ApiKey[],
+      total: 2, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    await wrapper.get('[data-test="select-all"] input').setValue(true)
+    await wrapper.get('[data-test="bulk-edit-keys"]').trigger('click')
+
+    const modal = wrapper.findComponent({ name: 'BulkEditKeysModal' })
+    expect(modal.props('show')).toBe(true)
+    expect((modal.props('selectedKeys') as ApiKey[]).map(k => k.id)).toEqual([1, 2])
+
+    modal.vm.$emit('updated', [1])
+    await flushPromises()
+
+    expect(keysAPI.list).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-test="bulk-edit-keys"]').exists()).toBe(true)
+    expect((modal.props('selectedKeys') as ApiKey[]).map(k => k.id)).toEqual([2])
+
+    wrapper.getComponent({ name: 'DataTable' }).vm.$emit('sort', 'created_at', 'asc')
+    await flushPromises()
+    expect(wrapper.find('[data-test="bulk-edit-keys"]').exists()).toBe(false)
+  })
+
+  it('retains a failed deleted key ID and snapshot across refresh after partial bulk update (AC17)', async () => {
+    const initialItems = [
+      { ...fixtureKey, id: 1, name: 'First' },
+      { ...fixtureKey, id: 2, name: 'Second' },
+      { ...fixtureKey, id: 3, name: 'Deleted' }
+    ] as ApiKey[]
+    const refreshedItems = [
+      { ...fixtureKey, id: 1, name: 'First' },
+      { ...fixtureKey, id: 2, name: 'Second' }
+    ] as ApiKey[]
+    vi.mocked(keysAPI.list)
+      .mockResolvedValueOnce({ items: initialItems, total: 3, page: 1, page_size: 20, pages: 1 })
+      .mockResolvedValueOnce({ items: refreshedItems, total: 2, page: 1, page_size: 20, pages: 1 })
+
+    const wrapper = await mountKeys()
+    await wrapper.get('[data-test="select-all"] input').setValue(true)
+    await wrapper.get('[data-test="bulk-edit-keys"]').trigger('click')
+
+    const modal = wrapper.findComponent({ name: 'BulkEditKeysModal' })
+    expect((modal.props('selectedKeys') as ApiKey[]).map(k => k.id)).toEqual([1, 2, 3])
+
+    // Keys 1 and 2 succeed; key 3 failed and is no longer returned by the refreshed list.
+    modal.vm.$emit('updated', [1, 2])
+    await flushPromises()
+
+    expect(keysAPI.list).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-test="bulk-edit-keys"]').exists()).toBe(true)
+    expect((modal.props('selectedKeys') as ApiKey[]).map(k => k.id)).toEqual([3])
+    expect((modal.props('selectedKeys') as ApiKey[])[0].name).toBe('Deleted')
+  })
+
+  it('resets hidden columns to defaults cleanly when localStorage.setItem throws during load (AC13)', async () => {
+    localStorage.setItem('keys.hiddenColumns', JSON.stringify(['status']))
+    localStorage.setItem('keys.hiddenColumns.version', '2')
+    const setItemSpy = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError')
+    })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const wrapper = await mountKeys()
+    const visibleCols = wrapper.get('[data-test="columns"]').text().split(',')
+    expect(visibleCols).toContain('status')
+    expect(visibleCols).not.toContain('id')
+    expect(visibleCols).not.toContain('rate_limit')
+    expect(visibleCols).not.toContain('last_used_at')
+
+    setItemSpy.mockRestore()
+  })
+})
+
+describe('KeysView V10 conditional status, quota reset sync, and last_used_ip', () => {
+  it('displays last_used_ip column values', async () => {
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [
+        { ...fixtureKey, id: 1, last_used_ip: '203.0.113.10' },
+        { ...fixtureKey, id: 2, last_used_ip: null }
+      ] as ApiKey[],
+      total: 2, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    expect(wrapper.get('[data-test="columns"]').text().split(',')).toContain('last_used_ip')
+  })
+
+  it('omits status when editing a quota_exhausted key without changing status to active', async () => {
+    const updateMock = vi.fn().mockResolvedValue({ ...fixtureKey, id: 11, status: 'active' })
+    ;(keysAPI as any).update = updateMock
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [{
+        ...fixtureKey,
+        id: 11,
+        name: 'Exhausted',
+        status: 'quota_exhausted',
+        quota: 10,
+        quota_used: 10
+      }] as ApiKey[],
+      total: 1, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('common.edit'))!
+    await editBtn.trigger('click')
+    await flushPromises()
+
+    await wrapper.find('#key-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateMock).toHaveBeenCalledTimes(1)
+    expect('status' in updateMock.mock.calls[0][1]).toBe(false)
+  })
+
+  it('includes status=active when explicitly enabling an expired key in edit modal', async () => {
+    const updateMock = vi.fn().mockResolvedValue({ ...fixtureKey, id: 13, status: 'active' })
+    ;(keysAPI as any).update = updateMock
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [{
+        ...fixtureKey,
+        id: 13,
+        name: 'Expired',
+        status: 'expired',
+        quota: 10,
+        quota_used: 0
+      }] as ApiKey[],
+      total: 1, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('common.edit'))!
+    await editBtn.trigger('click')
+    await flushPromises()
+
+    const statusSelect = wrapper.findAll('#key-form select').at(2)!
+    await statusSelect.setValue('active')
+    await wrapper.find('#key-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateMock).toHaveBeenCalledTimes(1)
+    expect(updateMock.mock.calls[0][1].status).toBe('active')
+  })
+
+  it('syncs table row and edit form status on resetQuotaUsed without overwriting draft name', async () => {
+    const updateMock = vi.fn().mockResolvedValue({
+      ...fixtureKey,
+      id: 12,
+      name: 'Old Name',
+      status: 'active',
+      quota: 10,
+      quota_used: 0
+    })
+    ;(keysAPI as any).update = updateMock
+    vi.mocked(keysAPI.list).mockResolvedValueOnce({
+      items: [{
+        ...fixtureKey,
+        id: 12,
+        name: 'Old Name',
+        status: 'quota_exhausted',
+        quota: 10,
+        quota_used: 10
+      }] as ApiKey[],
+      total: 1, page: 1, page_size: 20, pages: 1
+    })
+
+    const wrapper = await mountKeys()
+    const editBtn = wrapper.findAll('button').find((b) => b.text().includes('common.edit'))!
+    await editBtn.trigger('click')
+    await flushPromises()
+
+    const nameInput = wrapper.find('input[placeholder="keys.namePlaceholder"]')
+    await nameInput.setValue('Unsaved Draft Name')
+
+    const resetBtn = wrapper.findAll('button').find((b) => b.text().includes('keys.reset'))!
+    await resetBtn.trigger('click')
+    const confirmReset = wrapper.findAllComponents({ name: 'ConfirmDialog' })[1]
+    confirmReset.vm.$emit('confirm')
+    await flushPromises()
+
+    expect(updateMock).toHaveBeenCalledWith(12, { reset_quota: true })
+    expect((nameInput.element as HTMLInputElement).value).toBe('Unsaved Draft Name')
   })
 })

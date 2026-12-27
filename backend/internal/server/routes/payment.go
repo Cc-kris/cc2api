@@ -103,6 +103,7 @@ func RegisterPaymentRoutes(
 		// Config
 		adminGroup.GET("/config", adminPaymentHandler.GetConfig)
 		adminGroup.PUT("/config", adminPaymentHandler.UpdateConfig)
+		adminGroup.GET("/subscription-cny-preview", adminPaymentHandler.PreviewSubscriptionCNY)
 
 		// Orders
 		adminOrders := adminGroup.Group("/orders")

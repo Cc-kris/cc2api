@@ -124,11 +124,16 @@ const loadAttributes = async () => {
   }
 }
 
-const loadUserValues = async () => {
-  if (!props.userId) return
+let userValuesSeq = 0
+
+const loadUserValues = async (targetUserId?: number) => {
+  const userId = targetUserId ?? props.userId
+  if (!userId) return
+  const seq = ++userValuesSeq
 
   try {
-    const values = await adminAPI.userAttributes.getUserAttributeValues(props.userId)
+    const values = await adminAPI.userAttributes.getUserAttributeValues(userId)
+    if (seq !== userValuesSeq || props.userId !== userId) return
     const valuesMap: UserAttributeValuesMap = {}
     values.forEach(v => {
       valuesMap[v.attribute_id] = v.value
@@ -136,6 +141,7 @@ const loadUserValues = async () => {
     localValues.value = { ...valuesMap }
     emit('update:modelValue', localValues.value)
   } catch (error) {
+    if (seq !== userValuesSeq) return
     console.error('Failed to load user attribute values:', error)
   }
 }
@@ -185,11 +191,12 @@ watch(() => props.modelValue, (newVal) => {
 }, { immediate: true })
 
 watch(() => props.userId, (newUserId) => {
+  // Always clear stale attribute values synchronously before loading the next user
+  userValuesSeq++
+  localValues.value = {}
+  emit('update:modelValue', {})
   if (newUserId) {
-    loadUserValues()
-  } else {
-    // Reset for new user
-    localValues.value = {}
+    loadUserValues(newUserId)
   }
 }, { immediate: true })
 

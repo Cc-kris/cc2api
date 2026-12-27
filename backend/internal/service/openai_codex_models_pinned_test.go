@@ -354,11 +354,81 @@ func TestMergeCodexModelsManifestBodiesHandlesSluglessEntries(t *testing.T) {
 }
 
 func TestMergeCodexModelsManifestBodiesSingleBody(t *testing.T) {
-	body := `{"models":[{"slug":"model-a"}]}`
+	body := `{ "unknown": true, "models": [ { "slug": "model-a" } ] }`
 
 	merged, err := mergeCodexModelsManifestBodies([][]byte{[]byte(body)})
 	require.NoError(t, err)
-	require.JSONEq(t, body, string(merged))
+	require.Equal(t, body, string(merged))
+}
+
+func TestMergeCodexModelsManifestBodiesSingleBodyDeduplicates(t *testing.T) {
+	merged, err := mergeCodexModelsManifestBodies([][]byte{[]byte(`{"models":[{"slug":"a"},{"slug":"a","extra":true}]}`)})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"models":[{"slug":"a"}]}`, string(merged))
+}
+
+func TestCodexPinnedSingleAccountPreservesUnchangedETag(t *testing.T) {
+	const groupID int64 = 95
+	body := `{ "unknown": true, "models": [ { "slug": "gpt-5.4" } ] }`
+	const upstreamETag = `W/"pinned-single-etag"`
+
+	oauth := Account{
+		ID:          11,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{
+			"access_token":       "test-token",
+			"chatgpt_account_id": "acc-single",
+		},
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", upstreamETag)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	restore := SetChatGPTCodexModelsURLForTest(server.URL)
+	defer restore()
+
+	svc := &OpenAIGatewayService{
+		accountRepo: codexModelsVisibilityAccountRepo{byGroup: map[int64][]Account{groupID: {oauth}}},
+	}
+	group := &Group{
+		ID:       groupID,
+		Platform: PlatformOpenAI,
+		CodexModelsManifestConfig: GroupCodexModelsManifestConfig{
+			Enabled:    true,
+			AccountIDs: []int64{11},
+		},
+	}
+
+	manifest, account, err := svc.FetchPinnedCodexModelsManifest(context.Background(), group, "0.144.0")
+	require.NoError(t, err)
+	require.NotNil(t, account)
+	require.Equal(t, int64(11), account.ID)
+	require.Equal(t, body, string(manifest.Body))
+	require.Equal(t, upstreamETag, manifest.ETag)
+}
+
+func TestCodexWildcardMappingFilterPreservesUnchangedBodyAndETag(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprint(pinned), func(t *testing.T) {
+			account := pinnedCodexTestAccount(21)
+			account.Credentials["model_mapping"] = map[string]any{"gpt-*": "gpt-5.4"}
+			body := []byte(`{ "unknown": { "keep": true }, "models": [ { "slug": "gpt-5.4", "custom": 123 } ] }`)
+			manifest := &CodexModelsManifest{Body: body, ETag: `W/"upstream-validator"`}
+			group := &Group{
+				Platform:                  PlatformOpenAI,
+				CodexModelsManifestConfig: GroupCodexModelsManifestConfig{Enabled: pinned},
+			}
+			svc := &OpenAIGatewayService{}
+			require.NoError(t, svc.FilterRemoteCodexModelsManifestByAccountMapping(manifest, &account, group))
+			require.Equal(t, body, manifest.Body)
+			require.Equal(t, `W/"upstream-validator"`, manifest.ETag)
+		})
+	}
 }
 
 func TestMergeCodexModelsManifestBodiesRejectsInvalidInput(t *testing.T) {

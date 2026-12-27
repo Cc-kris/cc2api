@@ -7,19 +7,25 @@ import UsersView from '../UsersView.vue'
 const {
   listUsers,
   listTags,
+  deleteUser,
   batchAction,
   getAllGroups,
   getBatchUsersUsage,
   listEnabledDefinitions,
-  getBatchUserAttributes
+  getBatchUserAttributes,
+  showError,
+  showSuccess
 } = vi.hoisted(() => ({
   listUsers: vi.fn(),
   listTags: vi.fn(),
+  deleteUser: vi.fn(),
   batchAction: vi.fn(),
   getAllGroups: vi.fn(),
   getBatchUsersUsage: vi.fn(),
   listEnabledDefinitions: vi.fn(),
-  getBatchUserAttributes: vi.fn()
+  getBatchUserAttributes: vi.fn(),
+  showError: vi.fn(),
+  showSuccess: vi.fn()
 }))
 
 vi.mock('@/api/admin', () => ({
@@ -29,7 +35,7 @@ vi.mock('@/api/admin', () => ({
       listTags,
       batchAction,
       toggleStatus: vi.fn(),
-      delete: vi.fn()
+      delete: deleteUser
     },
     groups: {
       getAll: getAllGroups
@@ -46,8 +52,8 @@ vi.mock('@/api/admin', () => ({
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
-    showSuccess: vi.fn()
+    showError,
+    showSuccess
   })
 }))
 
@@ -56,7 +62,8 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string, params?: Record<string, unknown>) =>
+        params ? `${key}:${JSON.stringify(params)}` : key
     })
   }
 })
@@ -137,7 +144,10 @@ describe('admin UsersView', () => {
 
     listUsers.mockReset()
     listTags.mockReset()
+    deleteUser.mockReset()
     batchAction.mockReset()
+    showError.mockReset()
+    showSuccess.mockReset()
     getAllGroups.mockReset()
     getBatchUsersUsage.mockReset()
     listEnabledDefinitions.mockReset()
@@ -474,6 +484,121 @@ describe('admin UsersView', () => {
     })
   })
 
+  it('opens bulk limits dialog and submits selected concurrency and rpm_limit including 0', async () => {
+    batchAction.mockResolvedValue({ total: 1, success: 1, failed: 0 })
+
+    const wrapper = mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          BaseDialog: BaseDialogStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          EmptyState: true,
+          GroupBadge: true,
+          Select: true,
+          UserAttributesConfigModal: true,
+          UserConcurrencyCell: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          UserPlatformQuotaModal: true,
+          GroupReplaceModal: true,
+          UserTagManagementModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+
+    await flushPromises()
+
+    await wrapper.get('[data-test="row-select"] input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-test="bulk-set-limits-users"]').trigger('click')
+    await flushPromises()
+
+    // Requires at least one field enabled
+    await wrapper.get('[data-test="bulk-limits-submit"]').trigger('click')
+    expect(batchAction).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test="bulk-limits-error"]').text()).toContain('admin.users.bulk.limitRequired')
+
+    // Rejects negative numbers
+    await wrapper.get('[data-test="bulk-limits-concurrency-enabled"]').setValue(true)
+    await wrapper.get('[data-test="bulk-limits-concurrency-input"]').setValue('-1')
+    await wrapper.get('[data-test="bulk-limits-submit"]').trigger('click')
+    expect(batchAction).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test="bulk-limits-error"]').text()).toContain('admin.users.bulk.invalidLimitValue')
+
+    // Accepts 0 (unlimited) for concurrency and positive RPM
+    await wrapper.get('[data-test="bulk-limits-concurrency-input"]').setValue('0')
+    await wrapper.get('[data-test="bulk-limits-rpm-enabled"]').setValue(true)
+    await wrapper.get('[data-test="bulk-limits-rpm-input"]').setValue('60')
+    await wrapper.get('[data-test="bulk-limits-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(batchAction).toHaveBeenCalledWith({
+      user_ids: [42],
+      action: 'set_limits',
+      concurrency: 0,
+      rpm_limit: 60
+    })
+  })
+
+  it('preserves selection on set_limits partial failure without per-user errors array', async () => {
+    batchAction.mockResolvedValue({ total: 1, success: 0, failed: 1 })
+
+    const wrapper = mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          BaseDialog: BaseDialogStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          EmptyState: true,
+          GroupBadge: true,
+          Select: true,
+          UserAttributesConfigModal: true,
+          UserConcurrencyCell: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          UserPlatformQuotaModal: true,
+          GroupReplaceModal: true,
+          UserTagManagementModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+
+    await flushPromises()
+    await wrapper.get('[data-test="row-select"] input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-test="bulk-set-limits-users"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="bulk-limits-concurrency-enabled"]').setValue(true)
+    await wrapper.get('[data-test="bulk-limits-concurrency-input"]').setValue('5')
+    await wrapper.get('[data-test="bulk-limits-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="user-bulk-actions"]').exists()).toBe(true)
+  })
+
   it('opens batch tag dialog and submits selected tags', async () => {
     listTags.mockResolvedValue([
       { id: 7, name: 'vip', created_at: '2026-04-17T00:00:00Z', updated_at: '2026-04-17T00:00:00Z' }
@@ -568,6 +693,108 @@ describe('admin UsersView', () => {
     await flushPromises()
 
     expect(listUsers).not.toHaveBeenCalled()
+  })
+
+  it('loops DELETE /admin/users/:id for bulk delete and keeps failed users selected with summary', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    listUsers.mockResolvedValue({
+      items: [
+        createAdminUser({ id: 42, email: 'ok@example.com' }),
+        createAdminUser({ id: 43, email: 'admin@example.com' })
+      ],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1
+    })
+    deleteUser.mockResolvedValueOnce({ message: 'deleted' })
+    deleteUser.mockRejectedValueOnce({ response: { data: { message: 'cannot delete admin' } } })
+
+    const wrapper = mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          BaseDialog: BaseDialogStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          EmptyState: true,
+          GroupBadge: true,
+          Select: true,
+          UserAttributesConfigModal: true,
+          UserConcurrencyCell: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          GroupReplaceModal: true,
+          UserTagManagementModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+    await flushPromises()
+
+    const checkboxes = wrapper.findAll('[data-test="row-select"] input[type="checkbox"]')
+    await checkboxes[0].setValue(true)
+    await checkboxes[1].setValue(true)
+    await wrapper.get('[data-test="bulk-delete-users"]').trigger('click')
+    await flushPromises()
+
+    expect(deleteUser).toHaveBeenCalledTimes(2)
+    expect(deleteUser).toHaveBeenNthCalledWith(1, 42)
+    expect(deleteUser).toHaveBeenNthCalledWith(2, 43)
+    expect(showError).toHaveBeenCalledWith(expect.stringContaining('admin.users.bulk.deletePartialDetails'))
+    expect(showError).toHaveBeenCalledWith(expect.stringContaining('admin@example.com'))
+  })
+
+  it('passes api_key_group_id filter to users.list', async () => {
+    localStorage.setItem('user-visible-filters', JSON.stringify(['apiKeyGroup']))
+    localStorage.setItem('user-filter-values', JSON.stringify({ apiKeyGroup: '15' }))
+    getAllGroups.mockResolvedValue([{ id: 15, name: 'VIP', status: 'active', subscription_type: 'standard', is_exclusive: false }])
+
+    mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          EmptyState: true,
+          GroupBadge: true,
+          Select: SelectStub,
+          UserAttributesConfigModal: true,
+          UserConcurrencyCell: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          GroupReplaceModal: true,
+          UserTagManagementModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+    await flushPromises()
+
+    expect(listUsers).toHaveBeenCalledWith(
+      1,
+      20,
+      expect.objectContaining({ api_key_group_id: 15 }),
+      expect.any(Object)
+    )
   })
 
 })

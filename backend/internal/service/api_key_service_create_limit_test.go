@@ -35,7 +35,7 @@ func (s *createLimitAPIKeyRepoStub) Create(ctx context.Context, key *APIKey) err
 	return nil
 }
 
-func (s *createLimitAPIKeyRepoStub) Update(ctx context.Context, key *APIKey) error {
+func (s *createLimitAPIKeyRepoStub) Update(ctx context.Context, key *APIKey, _ APIKeyUpdateFields) error {
 	s.updated = append(s.updated, key)
 	return nil
 }

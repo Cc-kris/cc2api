@@ -164,6 +164,10 @@ func (s *stubAdminService) GetUser(ctx context.Context, id int64) (*service.User
 	return &user, nil
 }
 
+func (s *stubAdminService) GetUserIncludeDeleted(ctx context.Context, id int64) (*service.User, error) {
+	return s.GetUser(ctx, id)
+}
+
 func (s *stubAdminService) CreateUser(ctx context.Context, input *service.CreateUserInput) (*service.User, error) {
 	user := service.User{ID: 100, Email: input.Email, Status: service.StatusActive}
 	return &user, nil
@@ -187,6 +191,10 @@ func (s *stubAdminService) UpdateUserBalance(ctx context.Context, userID int64, 
 }
 
 func (s *stubAdminService) BatchUpdateConcurrency(ctx context.Context, userIDs []int64, value int, mode string) (int, error) {
+	return len(userIDs), nil
+}
+
+func (s *stubAdminService) BatchUpdateLimits(ctx context.Context, userIDs []int64, concurrency, rpmLimit *int) (int, error) {
 	return len(userIDs), nil
 }
 
@@ -300,6 +308,19 @@ func (s *stubAdminService) GetAllGroups(ctx context.Context) ([]service.Group, e
 
 func (s *stubAdminService) GetAllGroupsByPlatform(ctx context.Context, platform string) ([]service.Group, error) {
 	return s.groups, nil
+}
+
+func (s *stubAdminService) GetAllGroupsIncludingInactive(ctx context.Context, platform string) ([]service.Group, error) {
+	if platform == "" {
+		return s.groups, nil
+	}
+	var out []service.Group
+	for _, g := range s.groups {
+		if g.Platform == platform {
+			out = append(out, g)
+		}
+	}
+	return out, nil
 }
 
 func (s *stubAdminService) GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error) {

@@ -201,6 +201,7 @@ export interface CustomMenuItem {
   content_md?: string
   visibility: 'user' | 'admin'
   sort_order: number
+  hide_open_button?: boolean
 }
 
 export interface CustomEndpoint {
@@ -245,8 +246,11 @@ export interface PublicSettings {
   contact_info: string
   doc_url: string
   home_content: string
+  compact_home_enabled?: boolean
   hide_ccs_import_button: boolean
   payment_enabled: boolean
+  payment_balance_disabled?: boolean
+  subscription_enabled?: boolean
   risk_control_enabled: boolean
   table_default_page_size: number
   table_page_size_options: number[]
@@ -274,6 +278,8 @@ export interface PublicSettings {
   available_channels_enabled: boolean
   model_square_enabled: boolean
   affiliate_enabled: boolean
+  allow_user_view_error_requests?: boolean
+  usage_ip_geo_enabled?: boolean
 }
 
 export interface AuthResponse {
@@ -769,6 +775,8 @@ export interface ApiKey {
   ip_whitelist: string[]
   ip_blacklist: string[]
   last_used_at: string | null
+  last_used_ip?: string | null
+  current_concurrency?: number | null
   quota: number // Quota limit in USD (0 = unlimited)
   quota_used: number // Used quota amount in USD
   expires_at: string | null // Expiration time (null = never expires)
@@ -1654,6 +1662,7 @@ export interface UsageLog {
   total_cost: number
   actual_cost: number
   rate_multiplier: number
+  long_context_billing_applied?: boolean
   billing_type: number
 
   request_type?: UsageRequestType
@@ -1858,6 +1867,8 @@ export interface UsageStatsResponse {
   total_input_tokens: number
   total_output_tokens: number
   total_cache_tokens: number
+  total_cache_read_tokens?: number
+  total_cache_creation_tokens?: number
   total_tokens: number
   total_cost: number // 标准计费
   total_actual_cost: number // 实际扣除
@@ -1914,10 +1925,131 @@ export interface UserBreakdownItem {
   user_id: number
   email: string
   requests: number
+  input_tokens?: number
+  output_tokens?: number
+  cache_tokens?: number
   total_tokens: number
   cost: number
   actual_cost: number
   account_cost: number
+}
+
+export type UserErrorCategory =
+  | 'auth'
+  | 'service_unavailable'
+  | 'upstream'
+  | 'internal'
+  | 'rate_limit'
+  | 'quota'
+  | 'invalid_request'
+  | 'other'
+
+export interface UserErrorRequest {
+  id: number
+  created_at: string
+  model: string
+  api_key_id?: number | null
+  api_key_name?: string
+  group_name?: string
+  status_code: number
+  error_category: string
+  duration_ms?: number | null
+  message: string
+}
+
+export interface UserErrorRequestsQueryParams {
+  page?: number
+  page_size?: number
+  start_date?: string
+  end_date?: string
+  timezone?: string
+  model?: string
+  api_key_id?: number
+  status_code?: number
+  error_category?: string
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
+}
+
+export interface UserSnapshotStats {
+  total_requests: number
+  total_input_tokens: number
+  total_output_tokens: number
+  total_cache_tokens: number
+  total_cache_creation_tokens: number
+  total_cache_read_tokens: number
+  total_tokens: number
+  actual_cost: number
+  total_actual_cost: number
+  average_duration_ms: number
+}
+
+export interface UserTrendDataPoint {
+  date: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_creation_tokens: number
+  cache_read_tokens: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export interface UserModelStat {
+  model: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_creation_tokens: number
+  cache_read_tokens: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export interface UserGroupStat {
+  group_id: number
+  group_name: string
+  requests: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export interface UserEndpointStat {
+  endpoint: string
+  requests: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export interface UserDashboardSnapshotV2Params {
+  start_date?: string
+  end_date?: string
+  timezone?: string
+  granularity?: 'day' | 'hour'
+  api_key_id?: number
+  group_id?: number
+  model?: string
+  request_type?: UsageRequestType
+  stream?: boolean
+  native_compaction_v2?: boolean | null
+  billing_type?: number | null
+  include_stats?: boolean
+  include_trend?: boolean
+  include_model_stats?: boolean
+  include_group_stats?: boolean
+  include_endpoint_stats?: boolean
+}
+
+export interface UserDashboardSnapshotV2Response {
+  generated_at: string
+  start_date: string
+  end_date: string
+  granularity: string
+  stats?: UserSnapshotStats
+  trend?: UserTrendDataPoint[]
+  models?: UserModelStat[]
+  groups?: UserGroupStat[]
+  endpoints?: UserEndpointStat[]
 }
 
 export interface UserUsageTrendPoint {
@@ -1986,7 +2118,7 @@ export interface UserSubscription {
   id: number
   user_id: number
   group_id: number
-  status: 'active' | 'expired' | 'revoked'
+  status: 'active' | 'expired' | 'revoked' | 'suspended'
   starts_at: string
   daily_usage_usd: number
   weekly_usage_usd: number
@@ -1996,6 +2128,7 @@ export interface UserSubscription {
   monthly_window_start: string | null
   created_at: string
   updated_at: string
+  revoked_at?: string | null
   expires_at: string | null
   user?: User
   group?: Group

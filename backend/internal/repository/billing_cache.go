@@ -16,10 +16,15 @@ import (
 const (
 	billingBalanceKeyPrefix   = "billing:balance:"
 	billingSubKeyPrefix       = "billing:sub:"
+	billingSubEpochKeyPrefix  = "billing:sub:epoch:"
 	billingRateLimitKeyPrefix = "apikey:rate:"
+	subCacheInvalidateChannel = "subscription:cache:invalidate"
 	billingCacheTTL           = 5 * time.Minute
-	billingCacheJitter        = 30 * time.Second
-	rateLimitCacheTTL         = 7 * 24 * time.Hour // 7 days matches the longest window
+	// Epoch keys must outlive any in-flight DB load or queued async write by orders of magnitude
+	// (>= max(24h, 2*billingCacheTTL)) so a delayed write can never match a missing/expired epoch (0).
+	billingSubEpochTTL = 24 * time.Hour
+	billingCacheJitter = 30 * time.Second
+	rateLimitCacheTTL  = 7 * 24 * time.Hour // 7 days matches the longest window
 
 	// Rate limit window durations — must match service.RateLimitWindow* constants.
 	rateLimitWindow5h = 5 * time.Hour
@@ -45,6 +50,11 @@ func billingBalanceKey(userID int64) string {
 // billingSubKey generates the Redis key for subscription cache.
 func billingSubKey(userID, groupID int64) string {
 	return fmt.Sprintf("%s%d:%d", billingSubKeyPrefix, userID, groupID)
+}
+
+// billingSubEpochKey generates the Redis key storing the invalidation epoch for a subscription cache entry.
+func billingSubEpochKey(userID, groupID int64) string {
+	return fmt.Sprintf("%s%d:%d", billingSubEpochKeyPrefix, userID, groupID)
 }
 
 const (
@@ -79,6 +89,29 @@ var (
 		local newVal = tonumber(current) - tonumber(ARGV[1])
 		redis.call('SET', KEYS[1], newVal)
 		redis.call('EXPIRE', KEYS[1], ARGV[2])
+		return 1
+	`)
+
+	invalidateSubCacheScript = redis.NewScript(`
+		redis.call('DEL', KEYS[1])
+		local epoch = redis.call('INCR', KEYS[2])
+		redis.call('EXPIRE', KEYS[2], ARGV[1])
+		return epoch
+	`)
+
+	setSubCacheIfEpochScript = redis.NewScript(`
+		local cur = tonumber(redis.call('GET', KEYS[2]) or '0')
+		if cur ~= tonumber(ARGV[1]) then
+			return 0
+		end
+		redis.call('HSET', KEYS[1],
+			'status', ARGV[2],
+			'expires_at', ARGV[3],
+			'daily_usage', ARGV[4],
+			'weekly_usage', ARGV[5],
+			'monthly_usage', ARGV[6],
+			'version', ARGV[7])
+		redis.call('EXPIRE', KEYS[1], ARGV[8])
 		return 1
 	`)
 
@@ -250,9 +283,85 @@ func (c *billingCache) UpdateSubscriptionUsage(ctx context.Context, userID, grou
 	return nil
 }
 
+func (c *billingCache) GetSubscriptionCacheEpoch(ctx context.Context, userID, groupID int64) (int64, error) {
+	key := billingSubEpochKey(userID, groupID)
+	epoch, err := c.rdb.Get(ctx, key).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	return epoch, err
+}
+
+func (c *billingCache) SetSubscriptionCacheIfEpoch(ctx context.Context, userID, groupID int64, data *service.SubscriptionCacheData, expectedEpoch int64) error {
+	if data == nil {
+		return nil
+	}
+
+	key := billingSubKey(userID, groupID)
+	epochKey := billingSubEpochKey(userID, groupID)
+	return setSubCacheIfEpochScript.Run(
+		ctx,
+		c.rdb,
+		[]string{key, epochKey},
+		expectedEpoch,
+		data.Status,
+		data.ExpiresAt.Unix(),
+		strconv.FormatFloat(data.DailyUsage, 'f', -1, 64),
+		strconv.FormatFloat(data.WeeklyUsage, 'f', -1, 64),
+		strconv.FormatFloat(data.MonthlyUsage, 'f', -1, 64),
+		data.Version,
+		int(jitteredTTL().Seconds()),
+	).Err()
+}
+
 func (c *billingCache) InvalidateSubscriptionCache(ctx context.Context, userID, groupID int64) error {
 	key := billingSubKey(userID, groupID)
-	return c.rdb.Del(ctx, key).Err()
+	epochKey := billingSubEpochKey(userID, groupID)
+	return invalidateSubCacheScript.Run(
+		ctx,
+		c.rdb,
+		[]string{key, epochKey},
+		int(billingSubEpochTTL.Seconds()),
+	).Err()
+}
+
+func (c *billingCache) PublishSubscriptionCacheInvalidation(ctx context.Context, cacheKey string) error {
+	return c.rdb.Publish(ctx, subCacheInvalidateChannel, cacheKey).Err()
+}
+
+func (c *billingCache) SubscribeSubscriptionCacheInvalidation(ctx context.Context, handler func(cacheKey string)) error {
+	pubsub := c.rdb.Subscribe(ctx, subCacheInvalidateChannel)
+
+	_, err := pubsub.Receive(ctx)
+	if err != nil {
+		_ = pubsub.Close()
+		return fmt.Errorf("subscribe to subscription cache invalidation: %w", err)
+	}
+
+	go func() {
+		defer func() {
+			if err := pubsub.Close(); err != nil {
+				log.Printf("Warning: failed to close subscription cache invalidation pubsub: %v", err)
+			}
+		}()
+
+		ch := pubsub.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				if msg != nil {
+					handler(msg.Payload)
+				}
+			}
+		}
+	}()
+
+	return nil
 }
 
 func (c *billingCache) GetAPIKeyRateLimit(ctx context.Context, keyID int64) (*service.APIKeyRateLimitCacheData, error) {

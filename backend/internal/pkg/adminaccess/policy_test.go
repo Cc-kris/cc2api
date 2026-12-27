@@ -149,7 +149,6 @@ func TestAdminAccessCatalogRemovesStaleUpstreamRoutesAndEmptyPermissions(t *test
 		"GET /groups/:id/model-allowlist-candidates": true,
 		"GET /ops/ingress-rejections":                true,
 		"GET /ops/ingress-rejections/health":         true,
-		"GET /system/rollback-versions":              true,
 		"POST /subscriptions/:id/restore":            true,
 		"POST /subscriptions/:id/revoke":             true,
 	}

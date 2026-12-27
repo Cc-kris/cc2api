@@ -109,6 +109,75 @@ export const PROVIDER_CALLBACK_PATHS: Record<string, CallbackPaths> = {
   // airwallex: 不需要回调 URL 配置，Webhook 在空中云汇后台配置。
 }
 
+export interface EasyPayCustomMethod {
+  type: string
+  upstreamType: string
+  displayName: string
+}
+
+export const EASYPAY_CUSTOM_METHOD_CODE_RE = /^[a-z0-9_-]+$/
+export const EASYPAY_UPSTREAM_METHOD_CODE_RE = /^[a-z0-9_.-]+$/
+
+export const EASYPAY_REFUND_SUCCESS_CODE_OPTIONS: TypeOption[] = [
+  { value: '', label: 'Default (1)' },
+  { value: '1', label: '1' },
+  { value: '0', label: '0' },
+]
+
+export function parseEasyPayCustomMethods(raw?: string): EasyPayCustomMethod[] {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return []
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+      .map((item) => ({
+        type: String(item.type ?? '').trim(),
+        upstreamType: String(item.upstreamType ?? '').trim(),
+        displayName: String(item.displayName ?? '').trim(),
+      }))
+  } catch {
+    return []
+  }
+}
+
+export function validateEasyPayCustomMethods(methods: EasyPayCustomMethod[]): string | null {
+  const seen = new Set<string>()
+  for (const method of methods) {
+    const type = method.type.trim()
+    const upstreamType = method.upstreamType.trim()
+    if (!type || !upstreamType) {
+      return 'customMethodRequired'
+    }
+    if (!EASYPAY_CUSTOM_METHOD_CODE_RE.test(type)) {
+      return 'customMethodTypeInvalid'
+    }
+    if (!EASYPAY_UPSTREAM_METHOD_CODE_RE.test(upstreamType)) {
+      return 'customMethodUpstreamInvalid'
+    }
+    if (type.startsWith('alipay') || type.startsWith('wxpay')) {
+      return 'customMethodBuiltinConflict'
+    }
+    if (seen.has(type)) {
+      return 'customMethodDuplicate'
+    }
+    seen.add(type)
+  }
+  return null
+}
+
+export function serializeEasyPayCustomMethods(methods: EasyPayCustomMethod[]): string {
+  const cleaned = methods
+    .map((m) => ({
+      type: m.type.trim(),
+      upstreamType: m.upstreamType.trim(),
+      displayName: m.displayName.trim(),
+    }))
+    .filter((m) => m.type || m.upstreamType || m.displayName)
+  return cleaned.length > 0 ? JSON.stringify(cleaned) : ''
+}
+
 /** Per-provider config fields (excludes notifyUrl/returnUrl which are handled separately). */
 export const PROVIDER_CONFIG_FIELDS: Record<string, ConfigFieldDef[]> = {
   easypay: [
@@ -117,6 +186,16 @@ export const PROVIDER_CONFIG_FIELDS: Record<string, ConfigFieldDef[]> = {
     { key: 'apiBase', label: '', sensitive: false },
     { key: 'cidAlipay', label: '', sensitive: false, optional: true },
     { key: 'cidWxpay', label: '', sensitive: false, optional: true },
+    {
+      key: 'refundSuccessCode',
+      label: '',
+      sensitive: false,
+      optional: true,
+      clearable: true,
+      defaultValue: '',
+      hintKey: 'admin.settings.payment.field_refundSuccessCodeHint',
+      options: EASYPAY_REFUND_SUCCESS_CODE_OPTIONS,
+    },
   ],
   alipay: [
     { key: 'appId', label: 'App ID', sensitive: false },

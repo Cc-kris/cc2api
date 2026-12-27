@@ -35,8 +35,79 @@
 
       <div><label class="input-label">{{ t('payment.admin.planDescription') }} <span class="text-red-500">*</span></label><textarea v-model="planForm.description" rows="2" class="input" required></textarea></div>
       <div class="grid grid-cols-2 gap-4">
-        <div><label class="input-label">{{ t('payment.admin.price') }} <span class="text-red-500">*</span></label><input v-model.number="planForm.price" type="number" step="0.01" min="0.01" class="input" required /></div>
-        <div><label class="input-label">{{ t('payment.admin.originalPrice') }}</label><input v-model.number="planForm.original_price" type="number" step="0.01" min="0" class="input" /></div>
+        <div>
+          <label class="input-label">{{ t('payment.admin.price') }} ({{ planCurrencyCode }}) <span class="text-red-500">*</span></label>
+          <div class="relative">
+            <span class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-gray-500">{{ planCurrencySymbol }}</span>
+            <input v-model.number="planForm.price" type="number" step="0.01" min="0.01" class="input pl-8" required />
+          </div>
+        </div>
+        <div>
+          <label class="input-label">{{ t('payment.admin.originalPrice') }} ({{ planCurrencyCode }})</label>
+          <div class="relative">
+            <span class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-gray-500">{{ planCurrencySymbol }}</span>
+            <input v-model.number="planForm.original_price" type="number" step="0.01" min="0" class="input pl-8" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Live CNY Conversion Preview (Finance FX backed) -->
+      <div
+        v-if="showCnyPreviewBox"
+        data-testid="plan-cny-preview"
+        class="rounded-lg border p-3 text-xs"
+        :class="cnyRateUnavailableWarning
+          ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-200'
+          : 'border-gray-200 bg-gray-50 text-gray-700 dark:border-dark-600 dark:bg-dark-800 dark:text-gray-300'"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-medium">{{ t('payment.admin.cnyPreviewTitle') }}</span>
+          <router-link
+            to="/admin/finance"
+            data-testid="plan-cny-fx-link"
+            class="font-medium text-primary-600 hover:underline dark:text-primary-400"
+          >
+            {{ t('payment.admin.manageFxRatesLink') }} &rarr;
+          </router-link>
+        </div>
+
+        <p v-if="cnyPreviewLoading" class="mt-2 text-gray-500 dark:text-gray-400">
+          {{ t('common.loading') }}
+        </p>
+        <p v-else-if="cnyPreviewError" class="mt-2 text-red-600 dark:text-red-400">
+          {{ cnyPreviewError }}
+        </p>
+        <template v-else-if="cnyPreview">
+          <p v-if="!cnyPreview.enabled" class="mt-2 text-gray-500 dark:text-gray-400">
+            {{ t('payment.admin.cnyPreviewDisabled') }}
+          </p>
+          <p v-else-if="!cnyPreview.rate_available" class="mt-2 font-medium" data-testid="plan-cny-rate-warning">
+            {{ t('payment.admin.cnyPreviewRateUnavailable') }}
+          </p>
+          <div v-else class="mt-2 space-y-1.5">
+            <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <div>
+                <span class="text-gray-500 dark:text-gray-400">{{ t('payment.admin.cnyBase') }}:</span>
+                <span class="ml-1 font-medium text-gray-900 dark:text-white">{{ formatCny(cnyPreview.cny_base) }}</span>
+              </div>
+              <div v-if="cnyPreview.fee_rate > 0">
+                <span class="text-gray-500 dark:text-gray-400">{{ t('payment.admin.cnyFee') }} ({{ cnyPreview.fee_rate }}%):</span>
+                <span class="ml-1 font-medium text-gray-900 dark:text-white">{{ formatCny(cnyPreview.cny_fee) }}</span>
+              </div>
+              <div>
+                <span class="text-gray-500 dark:text-gray-400">{{ t('payment.admin.cnyTotal') }}:</span>
+                <span class="ml-1 font-semibold text-gray-900 dark:text-white">{{ formatCny(cnyPreview.cny_total) }}</span>
+              </div>
+            </div>
+            <p class="text-[11px] text-gray-500 dark:text-gray-400">
+              <span>{{ t('payment.admin.cnyRateLabel') }}: 1 USD = {{ formatRate(cnyPreview.usd_to_cny_rate) }} CNY</span>
+              <span v-if="cnyPreview.fx_rate_to_usd" class="ml-2">(fx_rate_to_usd: {{ cnyPreview.fx_rate_to_usd }})</span>
+              <span v-if="cnyPreview.fx_rate_version_id != null" class="ml-2">
+                {{ t('payment.admin.cnyVersionLabel', { id: cnyPreview.fx_rate_version_id }) }}
+              </span>
+            </p>
+          </div>
+        </template>
       </div>
       <div class="grid grid-cols-2 gap-4">
         <div><label class="input-label">{{ t('payment.admin.validityDays') }} <span class="text-red-500">*</span></label><input v-model.number="planForm.validity_days" type="number" min="1" class="input" required /></div>
@@ -77,13 +148,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminPaymentAPI } from '@/api/admin/payment'
 import { extractApiErrorMessage } from '@/utils/apiError'
-import type { SubscriptionPlan } from '@/types/payment'
+import type { SubscriptionCNYPreviewResponse, SubscriptionPlan } from '@/types/payment'
 import type { AdminGroup } from '@/types'
+import { currencySymbol, formatPaymentAmount } from '@/components/payment/currency'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -105,8 +177,79 @@ const { t } = useI18n()
 const appStore = useAppStore()
 
 const saving = ref(false)
-const planForm = reactive({ name: '', group_id: null as number | null, description: '', price: 0, original_price: 0, validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
+const planForm = reactive({ name: '', group_id: null as number | null, description: '', price: 0, original_price: 0, currency: '', validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
+const planCurrencySymbol = computed(() => currencySymbol(planForm.currency))
+const planCurrencyCode = computed(() => {
+  const code = (planForm.currency || '').trim().toUpperCase()
+  return /^[A-Z]{3}$/.test(code) ? code : 'USD'
+})
 const planFeaturesText = ref('')
+const cnyPreview = ref<SubscriptionCNYPreviewResponse | null>(null)
+const cnyPreviewLoading = ref(false)
+const cnyPreviewError = ref('')
+let cnyPreviewTimer: ReturnType<typeof setTimeout> | null = null
+let cnyPreviewSeq = 0
+
+const cnyRateUnavailableWarning = computed(() =>
+  Boolean(cnyPreview.value && cnyPreview.value.enabled && !cnyPreview.value.rate_available),
+)
+
+const showCnyPreviewBox = computed(() =>
+  props.show && (cnyPreviewLoading.value || Boolean(cnyPreviewError.value) || Boolean(cnyPreview.value)),
+)
+
+function formatCny(amount: number): string {
+  return formatPaymentAmount(amount, 'CNY')
+}
+
+function formatRate(rate?: number): string {
+  if (!rate || !Number.isFinite(rate)) return '-'
+  return Number(rate.toFixed(6)).toString()
+}
+
+function clearCnyTimer() {
+  if (cnyPreviewTimer) {
+    clearTimeout(cnyPreviewTimer)
+    cnyPreviewTimer = null
+  }
+}
+
+async function fetchCnyPreview(priceUsd: number) {
+  const seq = ++cnyPreviewSeq
+  cnyPreviewLoading.value = true
+  cnyPreviewError.value = ''
+  try {
+    const res = await adminPaymentAPI.getSubscriptionCNYPreview(priceUsd)
+    if (seq === cnyPreviewSeq) {
+      cnyPreview.value = res.data
+    }
+  } catch (err: unknown) {
+    if (seq === cnyPreviewSeq) {
+      cnyPreview.value = null
+      cnyPreviewError.value = extractApiErrorMessage(err, t('common.error'))
+    }
+  } finally {
+    if (seq === cnyPreviewSeq) {
+      cnyPreviewLoading.value = false
+    }
+  }
+}
+
+function scheduleCnyPreview(priceUsd: number, immediate = false) {
+  clearCnyTimer()
+  const validPrice = Number.isFinite(priceUsd) && priceUsd > 0 ? priceUsd : 0
+  if (immediate) {
+    void fetchCnyPreview(validPrice)
+    return
+  }
+  cnyPreviewTimer = setTimeout(() => {
+    void fetchCnyPreview(validPrice)
+  }, 250)
+}
+
+onBeforeUnmount(() => {
+  clearCnyTimer()
+})
 
 const validityUnitOptions = computed(() => [
   { value: 'days', label: t('payment.admin.days') },
@@ -131,20 +274,30 @@ const selectedGroupInfo = computed(() => {
 
 // Reset form when dialog opens
 watch(() => props.show, (visible) => {
-  if (!visible) return
+  if (!visible) {
+    clearCnyTimer()
+    cnyPreviewSeq++
+    return
+  }
   if (props.plan) {
-    Object.assign(planForm, { name: props.plan.name, group_id: props.plan.group_id, description: props.plan.description, price: props.plan.price, original_price: props.plan.original_price || 0, validity_days: props.plan.validity_days, validity_unit: props.plan.validity_unit || 'days', sort_order: props.plan.sort_order || 0, for_sale: props.plan.for_sale })
+    Object.assign(planForm, { name: props.plan.name, group_id: props.plan.group_id, description: props.plan.description, price: props.plan.price, original_price: props.plan.original_price || 0, currency: props.plan.currency || '', validity_days: props.plan.validity_days, validity_unit: props.plan.validity_unit || 'days', sort_order: props.plan.sort_order || 0, for_sale: props.plan.for_sale })
     planFeaturesText.value = (props.plan.features || []).join('\n')
   } else {
-    Object.assign(planForm, { name: '', group_id: null, description: '', price: 0, original_price: 0, validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
+    Object.assign(planForm, { name: '', group_id: null, description: '', price: 0, original_price: 0, currency: '', validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
     planFeaturesText.value = ''
   }
+  scheduleCnyPreview(planForm.price, true)
+}, { immediate: true })
+
+watch(() => planForm.price, (newPrice) => {
+  if (!props.show) return
+  scheduleCnyPreview(Number(newPrice) || 0, false)
 })
 
 /** Build request payload with snake_case keys matching backend JSON tags */
 function buildPlanPayload() {
   const features = planFeaturesText.value.split('\n').map(f => f.trim()).filter(Boolean).join('\n')
-  return {
+  const payload: Record<string, unknown> = {
     name: planForm.name,
     group_id: planForm.group_id,
     description: planForm.description,
@@ -156,6 +309,11 @@ function buildPlanPayload() {
     for_sale: planForm.for_sale,
     features,
   }
+  const normalizedCurrency = (planForm.currency || '').trim().toUpperCase()
+  if (normalizedCurrency) {
+    payload.currency = normalizedCurrency
+  }
+  return payload
 }
 
 async function handleSavePlan() {

@@ -54,9 +54,11 @@ func TestValidateAPIKeyCreateRequest(t *testing.T) {
 func TestValidateAPIKeyUpdateRequest(t *testing.T) {
 	zero, large, negative, nan, inf := 0.0, 1e100, -1.0, math.NaN(), math.Inf(-1)
 	require.NoError(t, validateAPIKeyUpdateRequest(UpdateAPIKeyRequest{Quota: &zero, RateLimit7d: &large}))
+	require.NoError(t, validateAPIKeyUpdateRequest(UpdateAPIKeyRequest{Quota: &negative}))
 
 	for _, req := range []UpdateAPIKeyRequest{
-		{Quota: &negative},
+		{Quota: &nan},
+		{Quota: &inf},
 		{RateLimit5h: &nan},
 		{RateLimit1d: &inf},
 		{RateLimit7d: &negative},

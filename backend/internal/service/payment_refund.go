@@ -291,6 +291,9 @@ func (s *PaymentService) prepDeduct(ctx context.Context, o *dbent.PaymentOrder, 
 		return &RefundResult{Success: false, Warning: "user balance is insufficient for deduction, use force", RequireForce: true}
 	}
 	p.BalanceToDeduct = math.Max(0, math.Min(p.RefundAmount, u.Balance))
+	if o.BonusAmount > 0 {
+		p.PromotionCreditToClawback = o.BonusAmount
+	}
 	return nil
 }
 
@@ -324,21 +327,50 @@ func (s *PaymentService) ExecuteRefund(ctx context.Context, p *RefundPlan) (*Ref
 	if c == 0 {
 		return nil, infraerrors.Conflict("CONFLICT", "order status changed")
 	}
-	if p.DeductionType == payment.DeductionTypeBalance && p.BalanceToDeduct > 0 {
-		// Skip balance deduction on retry if previous attempt already deducted
-		// but failed to roll back (REFUND_ROLLBACK_FAILED in audit log).
-		if !s.hasAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED") {
-			deducted, err := s.deductAvailableBalance(ctx, p.Order.UserID, p.BalanceToDeduct)
-			if err != nil {
-				s.restoreStatus(ctx, p)
-				return nil, fmt.Errorf("deduction: %w", err)
+	if p.DeductionType == payment.DeductionTypeBalance {
+		skipPriorRollbackFailed := s.hasAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED")
+		if p.BalanceToDeduct > 0 {
+			// Skip balance deduction on retry if previous attempt already deducted
+			// but failed to roll back (REFUND_ROLLBACK_FAILED in audit log).
+			if !skipPriorRollbackFailed {
+				deducted, err := s.deductAvailableBalance(ctx, p.Order.UserID, p.BalanceToDeduct)
+				if err != nil {
+					s.restoreStatus(ctx, p)
+					return nil, fmt.Errorf("deduction: %w", err)
+				}
+				// 回写实际扣减额：并发消费可能让可用余额少于计划值，审计和回滚都按实际值。
+				p.BalanceToDeduct = deducted
+				s.invalidateRefundBalanceCache(ctx, p.Order.UserID)
+			} else {
+				slog.Warn("skipping balance deduction on retry (previous rollback failed)", "orderID", p.OrderID)
+				p.BalanceToDeduct = 0
 			}
-			// 回写实际扣减额：并发消费可能让可用余额少于计划值，审计和回滚都按实际值。
-			p.BalanceToDeduct = deducted
-			s.invalidateRefundBalanceCache(ctx, p.Order.UserID)
-		} else {
-			slog.Warn("skipping balance deduction on retry (previous rollback failed)", "orderID", p.OrderID)
-			p.BalanceToDeduct = 0
+		}
+		if p.PromotionCreditToClawback > 0 && s.promotionCreditRepo != nil {
+			if !skipPriorRollbackFailed && !s.hasAuditLog(ctx, p.OrderID, "RECHARGE_BONUS_CLAWED_BACK") {
+				clawedBack, err := s.promotionCreditRepo.ClawbackPromotionCredit(ctx, p.Order.UserID, p.PromotionCreditToClawback)
+				if err != nil {
+					// If balance deduction already ran, roll it back before restoring status.
+					if p.BalanceToDeduct > 0 {
+						if rbErr := s.userRepo.UpdateBalance(ctx, p.Order.UserID, p.BalanceToDeduct); rbErr != nil {
+							slog.Error("[CRITICAL] balance rollback failed after promotion credit clawback error", "orderID", p.OrderID, "amount", p.BalanceToDeduct, "error", rbErr)
+							s.writeAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED", "admin", map[string]any{
+								"gatewayError":    psErrMsg(err),
+								"rollbackError":   psErrMsg(rbErr),
+								"balanceDeducted": p.BalanceToDeduct,
+							})
+						} else {
+							s.invalidateRefundBalanceCache(ctx, p.Order.UserID)
+						}
+					}
+					s.restoreStatus(ctx, p)
+					return nil, fmt.Errorf("clawback promotion credit: %w", err)
+				}
+				p.PromotionCreditToClawback = clawedBack
+			} else {
+				slog.Warn("skipping promotion credit clawback on retry", "orderID", p.OrderID)
+				p.PromotionCreditToClawback = 0
+			}
 		}
 	}
 	if p.DeductionType == payment.DeductionTypeSubscription && p.SubDaysToDeduct > 0 && p.SubscriptionID > 0 {
@@ -481,6 +513,7 @@ func (s *PaymentService) QueryAndFinalizeRefund(ctx context.Context, oid int64) 
 		pendingDetail.applyTo(plan)
 	case !pendingDetail.DeductionRollbackOK:
 		plan.BalanceToDeduct = 0
+		plan.PromotionCreditToClawback = 0
 		plan.SubDaysToDeduct = 0
 	case o.OrderType == payment.OrderTypeSubscription:
 		if early := s.prepDeduct(ctx, o, plan, true); early != nil {
@@ -561,6 +594,12 @@ func (s *PaymentService) refundFinalizePlan(o *dbent.PaymentOrder) *RefundPlan {
 			}
 			return 0
 		}(),
+		PromotionCreditToClawback: func() float64 {
+			if o.OrderType == payment.OrderTypeBalance && o.BonusAmount > 0 {
+				return o.BonusAmount
+			}
+			return 0
+		}(),
 	}
 }
 
@@ -575,6 +614,13 @@ func (s *PaymentService) applyRefundFinalDeduction(ctx context.Context, p *Refun
 			return fmt.Errorf("deduction: %w", err)
 		}
 		p.BalanceToDeduct = deducted
+	}
+	if p.DeductionType == payment.DeductionTypeBalance && p.PromotionCreditToClawback > 0 && s.promotionCreditRepo != nil {
+		clawedBack, err := s.promotionCreditRepo.ClawbackPromotionCredit(ctx, p.Order.UserID, p.PromotionCreditToClawback)
+		if err != nil {
+			return fmt.Errorf("clawback promotion credit: %w", err)
+		}
+		p.PromotionCreditToClawback = clawedBack
 	}
 	if p.DeductionType == payment.DeductionTypeSubscription && p.SubDaysToDeduct > 0 && p.SubscriptionID > 0 {
 		if _, err := s.subscriptionSvc.ExtendSubscription(ctx, p.SubscriptionID, -p.SubDaysToDeduct); err != nil {
@@ -651,10 +697,11 @@ func (s *PaymentService) finalizeRefundFailedTx(ctx context.Context, p *RefundPl
 	}
 	if rollbackErr != nil {
 		if err := createPaymentAuditLogTx(txCtx, tx.Client(), p.OrderID, "REFUND_ROLLBACK_FAILED", map[string]any{
-			"gatewayError":    psErrMsg(gErr),
-			"rollbackError":   psErrMsg(rollbackErr),
-			"balanceDeducted": p.BalanceToDeduct,
-			"subDaysDeducted": p.SubDaysToDeduct,
+			"gatewayError":              psErrMsg(gErr),
+			"rollbackError":             psErrMsg(rollbackErr),
+			"balanceDeducted":           p.BalanceToDeduct,
+			"promotionCreditClawedBack": p.PromotionCreditToClawback,
+			"subDaysDeducted":           p.SubDaysToDeduct,
 		}); err != nil {
 			return nil, err
 		}
@@ -674,6 +721,11 @@ func (s *PaymentService) returnHeldRefundDeduction(ctx context.Context, p *Refun
 	if p.DeductionType == payment.DeductionTypeBalance && p.BalanceToDeduct > 0 {
 		if err := s.userRepo.UpdateBalance(ctx, p.Order.UserID, p.BalanceToDeduct); err != nil {
 			return fmt.Errorf("return held balance deduction: %w", err)
+		}
+	}
+	if p.DeductionType == payment.DeductionTypeBalance && p.PromotionCreditToClawback > 0 && s.promotionCreditRepo != nil {
+		if err := s.promotionCreditRepo.GrantPromotionCredit(ctx, p.Order.UserID, p.PromotionCreditToClawback); err != nil {
+			return fmt.Errorf("return held promotion credit clawback: %w", err)
 		}
 	}
 	if p.DeductionType == payment.DeductionTypeSubscription && p.SubDaysToDeduct > 0 && p.SubscriptionID > 0 {
@@ -755,16 +807,17 @@ func replacePaymentAuditLogTx(ctx context.Context, client *dbent.Client, oid int
 // refundPendingAuditDetail 记录在 REFUND_PENDING 审计日志中。DeductionHeld 为 true 表示
 // 进入 pending 时扣减被保留；旧记录没有该字段，扣减已在 pending 时归还（DeductionRollbackOK）。
 type refundPendingAuditDetail struct {
-	RefundID            string  `json:"refundID"`
-	RefundAmount        float64 `json:"refundAmount"`
-	Reason              string  `json:"reason"`
-	Force               bool    `json:"force"`
-	DeductionRollbackOK bool    `json:"deductionRollbackOK,omitempty"`
-	DeductionHeld       bool    `json:"deductionHeld,omitempty"`
-	DeductionType       string  `json:"deductionType,omitempty"`
-	BalanceDeducted     float64 `json:"balanceDeducted"`
-	SubDaysDeducted     int     `json:"subDaysDeducted"`
-	SubscriptionID      int64   `json:"subscriptionID,omitempty"`
+	RefundID                  string  `json:"refundID"`
+	RefundAmount              float64 `json:"refundAmount"`
+	Reason                    string  `json:"reason"`
+	Force                     bool    `json:"force"`
+	DeductionRollbackOK       bool    `json:"deductionRollbackOK,omitempty"`
+	DeductionHeld             bool    `json:"deductionHeld,omitempty"`
+	DeductionType             string  `json:"deductionType,omitempty"`
+	BalanceDeducted           float64 `json:"balanceDeducted"`
+	PromotionCreditClawedBack float64 `json:"promotionCreditClawedBack,omitempty"`
+	SubDaysDeducted           int     `json:"subDaysDeducted"`
+	SubscriptionID            int64   `json:"subscriptionID,omitempty"`
 	// requestedAt 取自审计记录的创建时间，不参与序列化。
 	requestedAt time.Time
 }
@@ -776,6 +829,7 @@ func (d refundPendingAuditDetail) applyTo(p *RefundPlan) {
 		p.DeductionType = payment.DeductionTypeNone
 	}
 	p.BalanceToDeduct = d.BalanceDeducted
+	p.PromotionCreditToClawback = d.PromotionCreditClawedBack
 	p.SubDaysToDeduct = d.SubDaysDeducted
 	p.SubscriptionID = d.SubscriptionID
 }
@@ -837,7 +891,20 @@ func (s *PaymentService) markRefundOk(ctx context.Context, p *RefundPlan) (*Refu
 	if err != nil {
 		return nil, fmt.Errorf("mark refund: %w", err)
 	}
-	s.writeAuditLog(ctx, p.OrderID, "REFUND_SUCCESS", "admin", map[string]any{"refundAmount": p.RefundAmount, "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "force": p.Force})
+	auditDetail := map[string]any{
+		"refundAmount":    p.RefundAmount,
+		"reason":          p.Reason,
+		"balanceDeducted": p.BalanceToDeduct,
+		"force":           p.Force,
+	}
+	if p.PromotionCreditToClawback > 0 {
+		auditDetail["promotionCreditClawedBack"] = p.PromotionCreditToClawback
+		s.writeAuditLog(ctx, p.OrderID, "RECHARGE_BONUS_CLAWED_BACK", "admin", map[string]any{
+			"clawedBackAmount": p.PromotionCreditToClawback,
+			"bonusAmount":      p.Order.BonusAmount,
+		})
+	}
+	s.writeAuditLog(ctx, p.OrderID, "REFUND_SUCCESS", "admin", auditDetail)
 	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct}, nil
 }
 
@@ -851,7 +918,22 @@ func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Clien
 	if err != nil {
 		return nil, fmt.Errorf("mark refund: %w", err)
 	}
-	detail, err := json.Marshal(map[string]any{"refundAmount": p.RefundAmount, "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "force": p.Force})
+	auditPayload := map[string]any{
+		"refundAmount":    p.RefundAmount,
+		"reason":          p.Reason,
+		"balanceDeducted": p.BalanceToDeduct,
+		"force":           p.Force,
+	}
+	if p.PromotionCreditToClawback > 0 {
+		auditPayload["promotionCreditClawedBack"] = p.PromotionCreditToClawback
+		if err := createPaymentAuditLogTx(ctx, client, p.OrderID, "RECHARGE_BONUS_CLAWED_BACK", map[string]any{
+			"clawedBackAmount": p.PromotionCreditToClawback,
+			"bonusAmount":      p.Order.BonusAmount,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	detail, err := json.Marshal(auditPayload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal refund audit: %w", err)
 	}
@@ -871,15 +953,16 @@ func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Clien
 // 订单状态与审计记录同事务写入，确保终态收敛时能读到保留的扣减。
 func (s *PaymentService) markRefundPending(ctx context.Context, p *RefundPlan, resp *payment.RefundResponse) (_ *RefundResult, err error) {
 	detail, err := json.Marshal(refundPendingAuditDetail{
-		RefundID:        refundResponseID(resp),
-		RefundAmount:    p.RefundAmount,
-		Reason:          p.Reason,
-		Force:           p.Force,
-		DeductionHeld:   true,
-		DeductionType:   p.DeductionType,
-		BalanceDeducted: p.BalanceToDeduct,
-		SubDaysDeducted: p.SubDaysToDeduct,
-		SubscriptionID:  p.SubscriptionID,
+		RefundID:                  refundResponseID(resp),
+		RefundAmount:              p.RefundAmount,
+		Reason:                    p.Reason,
+		Force:                     p.Force,
+		DeductionHeld:             true,
+		DeductionType:             p.DeductionType,
+		BalanceDeducted:           p.BalanceToDeduct,
+		PromotionCreditClawedBack: p.PromotionCreditToClawback,
+		SubDaysDeducted:           p.SubDaysToDeduct,
+		SubscriptionID:            p.SubscriptionID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal refund pending audit: %w", err)
@@ -927,10 +1010,27 @@ func (s *PaymentService) RollbackRefund(ctx context.Context, p *RefundPlan, gErr
 	if p.DeductionType == payment.DeductionTypeBalance && p.BalanceToDeduct > 0 {
 		if err := s.userRepo.UpdateBalance(ctx, p.Order.UserID, p.BalanceToDeduct); err != nil {
 			slog.Error("[CRITICAL] rollback failed", "orderID", p.OrderID, "amount", p.BalanceToDeduct, "error", err)
-			s.writeAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED", "admin", map[string]any{"gatewayError": psErrMsg(gErr), "rollbackError": psErrMsg(err), "balanceDeducted": p.BalanceToDeduct})
+			s.writeAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED", "admin", map[string]any{
+				"gatewayError":              psErrMsg(gErr),
+				"rollbackError":             psErrMsg(err),
+				"balanceDeducted":           p.BalanceToDeduct,
+				"promotionCreditClawedBack": p.PromotionCreditToClawback,
+			})
 			return false
 		}
 		s.invalidateRefundBalanceCache(ctx, p.Order.UserID)
+	}
+	if p.DeductionType == payment.DeductionTypeBalance && p.PromotionCreditToClawback > 0 && s.promotionCreditRepo != nil {
+		if err := s.promotionCreditRepo.GrantPromotionCredit(ctx, p.Order.UserID, p.PromotionCreditToClawback); err != nil {
+			slog.Error("[CRITICAL] promotion credit rollback failed", "orderID", p.OrderID, "amount", p.PromotionCreditToClawback, "error", err)
+			s.writeAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED", "admin", map[string]any{
+				"gatewayError":              psErrMsg(gErr),
+				"rollbackError":             psErrMsg(err),
+				"balanceDeducted":           p.BalanceToDeduct,
+				"promotionCreditClawedBack": p.PromotionCreditToClawback,
+			})
+			return false
+		}
 	}
 	if p.DeductionType == payment.DeductionTypeSubscription && p.SubDaysToDeduct > 0 && p.SubscriptionID > 0 {
 		if _, err := s.subscriptionSvc.ExtendSubscription(ctx, p.SubscriptionID, p.SubDaysToDeduct); err != nil {

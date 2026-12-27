@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
 	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/ent/user"
+	"github.com/shopspring/decimal"
 )
 
 // PaymentOrderUpdate is the builder for updating PaymentOrder entities.
@@ -151,6 +152,81 @@ func (_u *PaymentOrderUpdate) SetNillableFeeRate(v *float64) *PaymentOrderUpdate
 // AddFeeRate adds value to the "fee_rate" field.
 func (_u *PaymentOrderUpdate) AddFeeRate(v float64) *PaymentOrderUpdate {
 	_u.mutation.AddFeeRate(v)
+	return _u
+}
+
+// SetBonusAmount sets the "bonus_amount" field.
+func (_u *PaymentOrderUpdate) SetBonusAmount(v float64) *PaymentOrderUpdate {
+	_u.mutation.ResetBonusAmount()
+	_u.mutation.SetBonusAmount(v)
+	return _u
+}
+
+// SetNillableBonusAmount sets the "bonus_amount" field if the given value is not nil.
+func (_u *PaymentOrderUpdate) SetNillableBonusAmount(v *float64) *PaymentOrderUpdate {
+	if v != nil {
+		_u.SetBonusAmount(*v)
+	}
+	return _u
+}
+
+// AddBonusAmount adds value to the "bonus_amount" field.
+func (_u *PaymentOrderUpdate) AddBonusAmount(v float64) *PaymentOrderUpdate {
+	_u.mutation.AddBonusAmount(v)
+	return _u
+}
+
+// SetFxRateVersionID sets the "fx_rate_version_id" field.
+func (_u *PaymentOrderUpdate) SetFxRateVersionID(v int64) *PaymentOrderUpdate {
+	_u.mutation.ResetFxRateVersionID()
+	_u.mutation.SetFxRateVersionID(v)
+	return _u
+}
+
+// SetNillableFxRateVersionID sets the "fx_rate_version_id" field if the given value is not nil.
+func (_u *PaymentOrderUpdate) SetNillableFxRateVersionID(v *int64) *PaymentOrderUpdate {
+	if v != nil {
+		_u.SetFxRateVersionID(*v)
+	}
+	return _u
+}
+
+// AddFxRateVersionID adds value to the "fx_rate_version_id" field.
+func (_u *PaymentOrderUpdate) AddFxRateVersionID(v int64) *PaymentOrderUpdate {
+	_u.mutation.AddFxRateVersionID(v)
+	return _u
+}
+
+// ClearFxRateVersionID clears the value of the "fx_rate_version_id" field.
+func (_u *PaymentOrderUpdate) ClearFxRateVersionID() *PaymentOrderUpdate {
+	_u.mutation.ClearFxRateVersionID()
+	return _u
+}
+
+// SetFxRateToUsd sets the "fx_rate_to_usd" field.
+func (_u *PaymentOrderUpdate) SetFxRateToUsd(v decimal.Decimal) *PaymentOrderUpdate {
+	_u.mutation.ResetFxRateToUsd()
+	_u.mutation.SetFxRateToUsd(v)
+	return _u
+}
+
+// SetNillableFxRateToUsd sets the "fx_rate_to_usd" field if the given value is not nil.
+func (_u *PaymentOrderUpdate) SetNillableFxRateToUsd(v *decimal.Decimal) *PaymentOrderUpdate {
+	if v != nil {
+		_u.SetFxRateToUsd(*v)
+	}
+	return _u
+}
+
+// AddFxRateToUsd adds value to the "fx_rate_to_usd" field.
+func (_u *PaymentOrderUpdate) AddFxRateToUsd(v decimal.Decimal) *PaymentOrderUpdate {
+	_u.mutation.AddFxRateToUsd(v)
+	return _u
+}
+
+// ClearFxRateToUsd clears the value of the "fx_rate_to_usd" field.
+func (_u *PaymentOrderUpdate) ClearFxRateToUsd() *PaymentOrderUpdate {
+	_u.mutation.ClearFxRateToUsd()
 	return _u
 }
 
@@ -881,6 +957,30 @@ func (_u *PaymentOrderUpdate) sqlSave(ctx context.Context) (_node int, err error
 	if value, ok := _u.mutation.AddedFeeRate(); ok {
 		_spec.AddField(paymentorder.FieldFeeRate, field.TypeFloat64, value)
 	}
+	if value, ok := _u.mutation.BonusAmount(); ok {
+		_spec.SetField(paymentorder.FieldBonusAmount, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedBonusAmount(); ok {
+		_spec.AddField(paymentorder.FieldBonusAmount, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.FxRateVersionID(); ok {
+		_spec.SetField(paymentorder.FieldFxRateVersionID, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedFxRateVersionID(); ok {
+		_spec.AddField(paymentorder.FieldFxRateVersionID, field.TypeInt64, value)
+	}
+	if _u.mutation.FxRateVersionIDCleared() {
+		_spec.ClearField(paymentorder.FieldFxRateVersionID, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.FxRateToUsd(); ok {
+		_spec.SetField(paymentorder.FieldFxRateToUsd, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedFxRateToUsd(); ok {
+		_spec.AddField(paymentorder.FieldFxRateToUsd, field.TypeFloat64, value)
+	}
+	if _u.mutation.FxRateToUsdCleared() {
+		_spec.ClearField(paymentorder.FieldFxRateToUsd, field.TypeFloat64)
+	}
 	if value, ok := _u.mutation.RechargeCode(); ok {
 		_spec.SetField(paymentorder.FieldRechargeCode, field.TypeString, value)
 	}
@@ -1214,6 +1314,81 @@ func (_u *PaymentOrderUpdateOne) SetNillableFeeRate(v *float64) *PaymentOrderUpd
 // AddFeeRate adds value to the "fee_rate" field.
 func (_u *PaymentOrderUpdateOne) AddFeeRate(v float64) *PaymentOrderUpdateOne {
 	_u.mutation.AddFeeRate(v)
+	return _u
+}
+
+// SetBonusAmount sets the "bonus_amount" field.
+func (_u *PaymentOrderUpdateOne) SetBonusAmount(v float64) *PaymentOrderUpdateOne {
+	_u.mutation.ResetBonusAmount()
+	_u.mutation.SetBonusAmount(v)
+	return _u
+}
+
+// SetNillableBonusAmount sets the "bonus_amount" field if the given value is not nil.
+func (_u *PaymentOrderUpdateOne) SetNillableBonusAmount(v *float64) *PaymentOrderUpdateOne {
+	if v != nil {
+		_u.SetBonusAmount(*v)
+	}
+	return _u
+}
+
+// AddBonusAmount adds value to the "bonus_amount" field.
+func (_u *PaymentOrderUpdateOne) AddBonusAmount(v float64) *PaymentOrderUpdateOne {
+	_u.mutation.AddBonusAmount(v)
+	return _u
+}
+
+// SetFxRateVersionID sets the "fx_rate_version_id" field.
+func (_u *PaymentOrderUpdateOne) SetFxRateVersionID(v int64) *PaymentOrderUpdateOne {
+	_u.mutation.ResetFxRateVersionID()
+	_u.mutation.SetFxRateVersionID(v)
+	return _u
+}
+
+// SetNillableFxRateVersionID sets the "fx_rate_version_id" field if the given value is not nil.
+func (_u *PaymentOrderUpdateOne) SetNillableFxRateVersionID(v *int64) *PaymentOrderUpdateOne {
+	if v != nil {
+		_u.SetFxRateVersionID(*v)
+	}
+	return _u
+}
+
+// AddFxRateVersionID adds value to the "fx_rate_version_id" field.
+func (_u *PaymentOrderUpdateOne) AddFxRateVersionID(v int64) *PaymentOrderUpdateOne {
+	_u.mutation.AddFxRateVersionID(v)
+	return _u
+}
+
+// ClearFxRateVersionID clears the value of the "fx_rate_version_id" field.
+func (_u *PaymentOrderUpdateOne) ClearFxRateVersionID() *PaymentOrderUpdateOne {
+	_u.mutation.ClearFxRateVersionID()
+	return _u
+}
+
+// SetFxRateToUsd sets the "fx_rate_to_usd" field.
+func (_u *PaymentOrderUpdateOne) SetFxRateToUsd(v decimal.Decimal) *PaymentOrderUpdateOne {
+	_u.mutation.ResetFxRateToUsd()
+	_u.mutation.SetFxRateToUsd(v)
+	return _u
+}
+
+// SetNillableFxRateToUsd sets the "fx_rate_to_usd" field if the given value is not nil.
+func (_u *PaymentOrderUpdateOne) SetNillableFxRateToUsd(v *decimal.Decimal) *PaymentOrderUpdateOne {
+	if v != nil {
+		_u.SetFxRateToUsd(*v)
+	}
+	return _u
+}
+
+// AddFxRateToUsd adds value to the "fx_rate_to_usd" field.
+func (_u *PaymentOrderUpdateOne) AddFxRateToUsd(v decimal.Decimal) *PaymentOrderUpdateOne {
+	_u.mutation.AddFxRateToUsd(v)
+	return _u
+}
+
+// ClearFxRateToUsd clears the value of the "fx_rate_to_usd" field.
+func (_u *PaymentOrderUpdateOne) ClearFxRateToUsd() *PaymentOrderUpdateOne {
+	_u.mutation.ClearFxRateToUsd()
 	return _u
 }
 
@@ -1973,6 +2148,30 @@ func (_u *PaymentOrderUpdateOne) sqlSave(ctx context.Context) (_node *PaymentOrd
 	}
 	if value, ok := _u.mutation.AddedFeeRate(); ok {
 		_spec.AddField(paymentorder.FieldFeeRate, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.BonusAmount(); ok {
+		_spec.SetField(paymentorder.FieldBonusAmount, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedBonusAmount(); ok {
+		_spec.AddField(paymentorder.FieldBonusAmount, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.FxRateVersionID(); ok {
+		_spec.SetField(paymentorder.FieldFxRateVersionID, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedFxRateVersionID(); ok {
+		_spec.AddField(paymentorder.FieldFxRateVersionID, field.TypeInt64, value)
+	}
+	if _u.mutation.FxRateVersionIDCleared() {
+		_spec.ClearField(paymentorder.FieldFxRateVersionID, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.FxRateToUsd(); ok {
+		_spec.SetField(paymentorder.FieldFxRateToUsd, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedFxRateToUsd(); ok {
+		_spec.AddField(paymentorder.FieldFxRateToUsd, field.TypeFloat64, value)
+	}
+	if _u.mutation.FxRateToUsdCleared() {
+		_spec.ClearField(paymentorder.FieldFxRateToUsd, field.TypeFloat64)
 	}
 	if value, ok := _u.mutation.RechargeCode(); ok {
 		_spec.SetField(paymentorder.FieldRechargeCode, field.TypeString, value)

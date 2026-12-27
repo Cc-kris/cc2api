@@ -25,9 +25,10 @@ type fakeAPIKeyRepo struct {
 }
 
 type fakeGoogleSubscriptionRepo struct {
+	getByID        func(ctx context.Context, id int64) (*service.UserSubscription, error)
 	getActive      func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error)
 	updateStatus   func(ctx context.Context, subscriptionID int64, status string) error
-	activateWindow func(ctx context.Context, id int64, start time.Time) error
+	activateWindow func(ctx context.Context, id int64, dailyStart, periodicStart time.Time) error
 	resetDaily     func(ctx context.Context, id int64, start time.Time) error
 	resetWeekly    func(ctx context.Context, id int64, start time.Time) error
 	resetMonthly   func(ctx context.Context, id int64, start time.Time) error
@@ -51,7 +52,7 @@ func (f fakeAPIKeyRepo) GetByKey(ctx context.Context, key string) (*service.APIK
 func (f fakeAPIKeyRepo) GetByKeyForAuth(ctx context.Context, key string) (*service.APIKey, error) {
 	return f.GetByKey(ctx, key)
 }
-func (f fakeAPIKeyRepo) Update(ctx context.Context, key *service.APIKey) error {
+func (f fakeAPIKeyRepo) Update(ctx context.Context, key *service.APIKey, _ service.APIKeyUpdateFields) error {
 	return errors.New("not implemented")
 }
 func (f fakeAPIKeyRepo) Delete(ctx context.Context, id int64) error {
@@ -113,6 +114,12 @@ func (f fakeGoogleSubscriptionRepo) Create(ctx context.Context, sub *service.Use
 	return errors.New("not implemented")
 }
 func (f fakeGoogleSubscriptionRepo) GetByID(ctx context.Context, id int64) (*service.UserSubscription, error) {
+	if f.getByID != nil {
+		return f.getByID(ctx, id)
+	}
+	return nil, errors.New("not implemented")
+}
+func (f fakeGoogleSubscriptionRepo) GetByIDIncludeDeleted(ctx context.Context, id int64) (*service.UserSubscription, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -134,6 +141,9 @@ func (f fakeGoogleSubscriptionRepo) Update(ctx context.Context, sub *service.Use
 func (f fakeGoogleSubscriptionRepo) Delete(ctx context.Context, id int64) error {
 	return errors.New("not implemented")
 }
+func (f fakeGoogleSubscriptionRepo) Restore(ctx context.Context, subscriptionID int64, restoredStatus string) (*service.UserSubscription, error) {
+	return nil, errors.New("not implemented")
+}
 func (f fakeGoogleSubscriptionRepo) ListByUserID(ctx context.Context, userID int64) ([]service.UserSubscription, error) {
 	return nil, errors.New("not implemented")
 }
@@ -149,6 +159,9 @@ func (f fakeGoogleSubscriptionRepo) List(ctx context.Context, params pagination.
 func (f fakeGoogleSubscriptionRepo) ExistsByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (bool, error) {
 	return false, errors.New("not implemented")
 }
+func (f fakeGoogleSubscriptionRepo) ExistsActiveByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (bool, error) {
+	return false, errors.New("not implemented")
+}
 func (f fakeGoogleSubscriptionRepo) ExtendExpiry(ctx context.Context, subscriptionID int64, newExpiresAt time.Time) error {
 	return errors.New("not implemented")
 }
@@ -161,25 +174,28 @@ func (f fakeGoogleSubscriptionRepo) UpdateStatus(ctx context.Context, subscripti
 func (f fakeGoogleSubscriptionRepo) UpdateNotes(ctx context.Context, subscriptionID int64, notes string) error {
 	return errors.New("not implemented")
 }
-func (f fakeGoogleSubscriptionRepo) ActivateWindows(ctx context.Context, id int64, start time.Time) error {
+func (f fakeGoogleSubscriptionRepo) ActivateWindows(ctx context.Context, id int64, dailyStart, periodicStart time.Time) error {
 	if f.activateWindow != nil {
-		return f.activateWindow(ctx, id, start)
+		return f.activateWindow(ctx, id, dailyStart, periodicStart)
 	}
 	return errors.New("not implemented")
 }
-func (f fakeGoogleSubscriptionRepo) ResetDailyUsage(ctx context.Context, id int64, start time.Time) error {
+func (f fakeGoogleSubscriptionRepo) ResetUsageWindows(context.Context, int64, bool, bool, bool, time.Time, time.Time) error {
+	return errors.New("not implemented")
+}
+func (f fakeGoogleSubscriptionRepo) ResetDailyUsage(ctx context.Context, id int64, _ *time.Time, start time.Time) error {
 	if f.resetDaily != nil {
 		return f.resetDaily(ctx, id, start)
 	}
 	return errors.New("not implemented")
 }
-func (f fakeGoogleSubscriptionRepo) ResetWeeklyUsage(ctx context.Context, id int64, start time.Time) error {
+func (f fakeGoogleSubscriptionRepo) ResetWeeklyUsage(ctx context.Context, id int64, _ *time.Time, start time.Time) error {
 	if f.resetWeekly != nil {
 		return f.resetWeekly(ctx, id, start)
 	}
 	return errors.New("not implemented")
 }
-func (f fakeGoogleSubscriptionRepo) ResetMonthlyUsage(ctx context.Context, id int64, start time.Time) error {
+func (f fakeGoogleSubscriptionRepo) ResetMonthlyUsage(ctx context.Context, id int64, _ *time.Time, start time.Time) error {
 	if f.resetMonthly != nil {
 		return f.resetMonthly(ctx, id, start)
 	}
@@ -991,7 +1007,7 @@ func TestApiKeyAuthWithSubscriptionGoogle_SubscriptionLimitExceededReturns429(t 
 			return &clone, nil
 		},
 		updateStatus:   func(ctx context.Context, subscriptionID int64, status string) error { return nil },
-		activateWindow: func(ctx context.Context, id int64, start time.Time) error { return nil },
+		activateWindow: func(ctx context.Context, id int64, dailyStart, periodicStart time.Time) error { return nil },
 		resetDaily:     func(ctx context.Context, id int64, start time.Time) error { return nil },
 		resetWeekly:    func(ctx context.Context, id int64, start time.Time) error { return nil },
 		resetMonthly:   func(ctx context.Context, id int64, start time.Time) error { return nil },
@@ -1012,4 +1028,291 @@ func TestApiKeyAuthWithSubscriptionGoogle_SubscriptionLimitExceededReturns429(t 
 	require.Equal(t, http.StatusTooManyRequests, resp.Error.Code)
 	require.Equal(t, "RESOURCE_EXHAUSTED", resp.Error.Status)
 	require.Contains(t, resp.Error.Message, "daily usage limit exceeded")
+}
+
+func TestApiKeyAuthWithSubscriptionGoogle_IPBlacklistAndTrustedIPConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	newRouter := func(trustForwarded bool, headers []string, onDone func(c *gin.Context)) *gin.Engine {
+		cfg := &config.Config{RunMode: config.RunModeStandard}
+		cfg.SetForwardedClientIPSettings(trustForwarded, headers)
+		apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+			getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+				return &service.APIKey{
+					ID:                  1,
+					Key:                 key,
+					Status:              service.StatusActive,
+					IPBlacklist:         []string{"203.0.113.50", "198.51.100.0/24"},
+					CompiledIPBlacklist: ip.CompileIPRules([]string{"203.0.113.50", "198.51.100.0/24"}),
+					User: &service.User{
+						ID:      123,
+						Status:  service.StatusActive,
+						Balance: 10,
+					},
+				}, nil
+			},
+		})
+		r := gin.New()
+		require.NoError(t, r.SetTrustedProxies(nil))
+		if onDone != nil {
+			r.Use(func(c *gin.Context) {
+				c.Next()
+				onDone(c)
+			})
+		}
+		r.Use(SessionBindingContext(cfg))
+		r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, cfg))
+		r.GET("/v1beta/test", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+		return r
+	}
+
+	t.Run("blacklisted remote IP is denied and marked business limited", func(t *testing.T) {
+		var marked bool
+		var reason string
+		r := newRouter(false, nil, func(c *gin.Context) {
+			marked = service.HasOpsClientBusinessLimited(c)
+			reason = service.OpsClientBusinessLimitedReason(c)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.RemoteAddr = "203.0.113.50:4321"
+		req.Header.Set("x-goog-api-key", "ok")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		var resp googleErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, "Access denied. Your IP is 203.0.113.50", resp.Error.Message)
+		require.Equal(t, "PERMISSION_DENIED", resp.Error.Status)
+		require.True(t, marked)
+		require.Equal(t, service.OpsClientBusinessLimitedReasonIPRestriction, reason)
+	})
+
+	t.Run("trusted forwarded header matching blacklisted CIDR is denied", func(t *testing.T) {
+		var marked bool
+		var reason string
+		r := newRouter(true, []string{"CF-Connecting-IP"}, func(c *gin.Context) {
+			marked = service.HasOpsClientBusinessLimited(c)
+			reason = service.OpsClientBusinessLimitedReason(c)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.RemoteAddr = "127.0.0.1:4321"
+		req.Header.Set("x-goog-api-key", "ok")
+		req.Header.Set("CF-Connecting-IP", "198.51.100.77")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		var resp googleErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, "Access denied. Your IP is 198.51.100.77", resp.Error.Message)
+		require.True(t, marked)
+		require.Equal(t, service.OpsClientBusinessLimitedReasonIPRestriction, reason)
+	})
+
+	t.Run("untrusted forwarded header does not bypass remote blacklist", func(t *testing.T) {
+		r := newRouter(false, []string{"CF-Connecting-IP"}, nil)
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.RemoteAddr = "203.0.113.50:4321"
+		req.Header.Set("x-goog-api-key", "ok")
+		req.Header.Set("CF-Connecting-IP", "192.0.2.1")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		var resp googleErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, "Access denied. Your IP is 203.0.113.50", resp.Error.Message)
+	})
+
+	t.Run("non-blacklisted IP is allowed", func(t *testing.T) {
+		r := newRouter(true, []string{"CF-Connecting-IP"}, nil)
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.RemoteAddr = "127.0.0.1:4321"
+		req.Header.Set("x-goog-api-key", "ok")
+		req.Header.Set("CF-Connecting-IP", "192.0.2.99")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+	})
+}
+
+func TestApiKeyAuthWithSubscriptionGoogle_ExclusiveGroupAuthorization(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(301)
+
+	t.Run("revoked exclusive group returns 403 and marks business limited", func(t *testing.T) {
+		var marked bool
+		var reason string
+		apiKey := &service.APIKey{
+			ID:      301,
+			UserID:  7,
+			GroupID: &groupID,
+			Key:     "google-exclusive-revoked",
+			Status:  service.StatusActive,
+			User: &service.User{
+				ID:            7,
+				Role:          service.RoleUser,
+				Status:        service.StatusActive,
+				Balance:       10,
+				AllowedGroups: []int64{999}, // does not contain 301
+			},
+			Group: &service.Group{
+				ID:          groupID,
+				Name:        "vip-gemini",
+				Status:      service.StatusActive,
+				Platform:    service.PlatformGemini,
+				IsExclusive: true,
+				Hydrated:    true,
+			},
+		}
+
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			c.Next()
+			marked = service.HasOpsClientBusinessLimited(c)
+			reason = service.OpsClientBusinessLimitedReason(c)
+		})
+		apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+			getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+				clone := *apiKey
+				return &clone, nil
+			},
+		})
+		r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, &config.Config{RunMode: config.RunModeStandard}))
+		r.GET("/v1beta/test", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.Header.Set("x-goog-api-key", apiKey.Key)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusForbidden, rec.Code)
+		var resp googleErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, "PERMISSION_DENIED", resp.Error.Status)
+		require.Equal(t, "API Key 所属专属分组不再允许当前用户使用", resp.Error.Message)
+		require.True(t, marked)
+		require.Equal(t, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable, reason)
+	})
+
+	t.Run("authorized exclusive group passes", func(t *testing.T) {
+		apiKey := &service.APIKey{
+			ID:      302,
+			UserID:  7,
+			GroupID: &groupID,
+			Key:     "google-exclusive-allowed",
+			Status:  service.StatusActive,
+			User: &service.User{
+				ID:            7,
+				Role:          service.RoleUser,
+				Status:        service.StatusActive,
+				Balance:       10,
+				AllowedGroups: []int64{groupID},
+			},
+			Group: &service.Group{
+				ID:          groupID,
+				Name:        "vip-gemini",
+				Status:      service.StatusActive,
+				Platform:    service.PlatformGemini,
+				IsExclusive: true,
+				Hydrated:    true,
+			},
+		}
+
+		r := gin.New()
+		apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+			getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+				clone := *apiKey
+				return &clone, nil
+			},
+		})
+		r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, &config.Config{RunMode: config.RunModeStandard}))
+		r.GET("/v1beta/test", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+
+		req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+		req.Header.Set("x-goog-api-key", apiKey.Key)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+	})
+}
+
+func TestApiKeyAuthWithSubscriptionGoogle_RuntimeExpiryAndQuotaChecks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	past := time.Now().Add(-time.Minute)
+	tests := []struct {
+		name       string
+		apiKey     *service.APIKey
+		wantStatus int
+		wantMsg    string
+	}{
+		{
+			name: "status expired returns 403",
+			apiKey: &service.APIKey{
+				ID:     401,
+				UserID: 7,
+				Key:    "google-status-expired",
+				Status: service.StatusAPIKeyExpired,
+				User:   &service.User{ID: 7, Status: service.StatusActive, Balance: 10},
+			},
+			wantStatus: http.StatusForbidden,
+			wantMsg:    "API key 已过期",
+		},
+		{
+			name: "active key with past expires_at returns 403",
+			apiKey: &service.APIKey{
+				ID:        402,
+				UserID:    7,
+				Key:       "google-runtime-expired",
+				Status:    service.StatusActive,
+				ExpiresAt: &past,
+				User:      &service.User{ID: 7, Status: service.StatusActive, Balance: 10},
+			},
+			wantStatus: http.StatusForbidden,
+			wantMsg:    "API key 已过期",
+		},
+		{
+			name: "active key with exhausted runtime quota returns 429",
+			apiKey: &service.APIKey{
+				ID:        403,
+				UserID:    7,
+				Key:       "google-runtime-quota",
+				Status:    service.StatusActive,
+				Quota:     10,
+				QuotaUsed: 10,
+				User:      &service.User{ID: 7, Status: service.StatusActive, Balance: 10},
+			},
+			wantStatus: http.StatusTooManyRequests,
+			wantMsg:    "API key 额度已用完",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := gin.New()
+			apiKeyService := newTestAPIKeyService(fakeAPIKeyRepo{
+				getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+					clone := *tt.apiKey
+					return &clone, nil
+				},
+			})
+			r.Use(APIKeyAuthWithSubscriptionGoogle(apiKeyService, nil, &config.Config{RunMode: config.RunModeStandard}))
+			r.GET("/v1beta/test", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+
+			req := httptest.NewRequest(http.MethodGet, "/v1beta/test", nil)
+			req.Header.Set("x-goog-api-key", tt.apiKey.Key)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+
+			require.Equal(t, tt.wantStatus, rec.Code)
+			var resp googleErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, tt.wantMsg, resp.Error.Message)
+		})
+	}
 }

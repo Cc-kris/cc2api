@@ -2,9 +2,11 @@
 package dto
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -25,6 +27,7 @@ func UserFromServiceShallow(u *service.User) *User {
 		LastActiveAt:               u.LastActiveAt,
 		CreatedAt:                  u.CreatedAt,
 		UpdatedAt:                  u.UpdatedAt,
+		DeletedAt:                  u.DeletedAt,
 		BalanceNotifyEnabled:       u.BalanceNotifyEnabled,
 		BalanceNotifyThresholdType: u.BalanceNotifyThresholdType,
 		BalanceNotifyThreshold:     u.BalanceNotifyThreshold,
@@ -119,6 +122,14 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		Window7dStart: k.Window7dStart,
 		User:          UserFromServiceShallow(k.User),
 		Group:         GroupFromServiceShallow(k.Group),
+	}
+	if k.LastUsedIP != nil {
+		v := *k.LastUsedIP
+		out.LastUsedIP = &v
+	}
+	if k.CurrentConcurrency != nil {
+		v := *k.CurrentConcurrency
+		out.CurrentConcurrency = &v
 	}
 	if k.Window5hStart != nil && !service.IsWindowExpired(k.Window5hStart, service.RateLimitWindow5h) {
 		t := k.Window5hStart.Add(service.RateLimitWindow5h)
@@ -665,13 +676,11 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		APIKeyID:                 l.APIKeyID,
 		AccountID:                l.AccountID,
 		RequestID:                l.RequestID,
-		Model:                    requestedModel,
-		ServiceTier:              l.ServiceTier,
-		ReasoningEffort:          l.ReasoningEffort,
-		RequestedReasoningEffort: l.RequestedReasoningEffort,
-		InboundEndpoint:          l.InboundEndpoint,
-		UpstreamEndpoint:         l.UpstreamEndpoint,
-		GroupID:                  l.GroupID,
+		Model:                     requestedModel,
+		ServiceTier:               l.ServiceTier,
+		ReasoningEffort:           userFacingReasoningEffort(l),
+		InboundEndpoint:           l.InboundEndpoint,
+		GroupID:                   l.GroupID,
 		SubscriptionID:           l.SubscriptionID,
 		InputTokens:              l.InputTokens,
 		OutputTokens:             l.OutputTokens,
@@ -686,9 +695,10 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		ImageOutputCost:          l.ImageOutputCost,
 		CacheCreationCost:        l.CacheCreationCost,
 		CacheReadCost:            l.CacheReadCost,
-		TotalCost:                l.TotalCost,
-		ActualCost:               l.ActualCost,
-		RateMultiplier:           l.RateMultiplier,
+		TotalCost:                 l.TotalCost,
+		ActualCost:                l.ActualCost,
+		RateMultiplier:            l.RateMultiplier,
+		LongContextBillingApplied: l.LongContextBillingApplied,
 		BillingType:              l.BillingType,
 		RequestType:              requestType.String(),
 		Stream:                   stream,
@@ -732,21 +742,156 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 	if l == nil {
 		return nil
 	}
+	usageLog := usageLogFromServiceUser(l)
+	usageLog.UpstreamEndpoint = l.UpstreamEndpoint
 	return &AdminUsageLog{
-		UsageLog:              usageLogFromServiceUser(l),
-		UpstreamModel:         l.UpstreamModel,
-		ChannelID:             l.ChannelID,
-		ModelMappingChain:     l.ModelMappingChain,
-		BillingTier:           l.BillingTier,
-		AccountRateMultiplier: l.AccountRateMultiplier,
-		AccountStatsCost:      l.AccountStatsCost,
-		IPAddress:             l.IPAddress,
-		UpstreamResponseModel: l.UpstreamResponseModel,
-		UpstreamModelMismatch: l.UpstreamModelMismatch,
-		SessionID:             l.SessionID,
-		UpstreamRequestID:     l.UpstreamRequestID,
-		Account:               AccountSummaryFromService(l.Account),
+		UsageLog:                usageLog,
+		UpstreamModel:           l.UpstreamModel,
+		UpstreamReasoningEffort: adminUpstreamReasoningEffort(l),
+		ChannelID:               l.ChannelID,
+		ModelMappingChain:       l.ModelMappingChain,
+		BillingTier:             l.BillingTier,
+		AccountRateMultiplier:   l.AccountRateMultiplier,
+		AccountStatsCost:        l.AccountStatsCost,
+		IPAddress:               l.IPAddress,
+		UpstreamResponseModel:   l.UpstreamResponseModel,
+		UpstreamModelMismatch:   l.UpstreamModelMismatch,
+		SessionID:               l.SessionID,
+		UpstreamRequestID:       l.UpstreamRequestID,
+		Account:                 AccountSummaryFromService(l.Account),
 	}
+}
+
+func userFacingReasoningEffort(l *service.UsageLog) *string {
+	if l == nil {
+		return nil
+	}
+	if requested := strings.TrimSpace(derefString(l.RequestedReasoningEffort)); requested != "" {
+		return &requested
+	}
+	return l.ReasoningEffort
+}
+
+func adminUpstreamReasoningEffort(l *service.UsageLog) *string {
+	if l == nil {
+		return nil
+	}
+	forwarded := strings.TrimSpace(derefString(l.ReasoningEffort))
+	if forwarded == "" {
+		return nil
+	}
+	requested := userFacingReasoningEffort(l)
+	if requested != nil && service.NormalizeMaxReasoningEffort(*requested) == service.NormalizeMaxReasoningEffort(forwarded) {
+		return nil
+	}
+	return &forwarded
+}
+
+func derefString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+const maxUserErrorMessageRunes = 300
+
+var (
+	userErrorBearerPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	userErrorKeyPattern    = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AQ\.Ab[0-9A-Za-z._-]{8,}|ghp_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	userErrorJSONSecret    = regexp.MustCompile(`(?i)"(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|secret|client[_-]?secret|password|passwd|private[_-]?key|cookie|session[_-]?id|x-api-key)"\s*:\s*("[^"]*"|[^\s,}\]]+)`)
+	userErrorSecretKV      = regexp.MustCompile(`(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|secret|client[_-]?secret|password|passwd|private[_-]?key|cookie|session[_-]?id|x-api-key)\s*[:=]\s*[^\s,;'"&}\]]+`)
+	userErrorJSONInternal  = regexp.MustCompile(`(?i)"(account[_-]?id|account[_-]?name|channel[_-]?id|channel[_-]?name|proxy[_-]?id|pool[_-]?id|upstream[_-]?(?:account|channel|host|url|endpoint|request[_-]?id))"\s*:\s*("[^"]*"|[^\s,}\]]+)`)
+	userErrorInternalKV    = regexp.MustCompile(`(?i)\b(account[_-]?id|account[_-]?name|account|channel[_-]?id|channel[_-]?name|channel|proxy[_-]?id|pool[_-]?id|upstream[_-]?(?:account|channel|host|url|endpoint|request[_-]?id))\s*[:=#]\s*[^\s,;'"&}\]]+`)
+)
+
+// SanitizeUserErrorMessage redacts credential-like fragments, JSON secrets, and
+// internal account/channel identifiers, collapses control characters, and
+// truncates the message to at most 300 runes.
+func SanitizeUserErrorMessage(raw string) string {
+	msg := strings.TrimSpace(raw)
+	if msg == "" {
+		return ""
+	}
+	msg = userErrorBearerPattern.ReplaceAllString(msg, "$1 [REDACTED]")
+	msg = userErrorKeyPattern.ReplaceAllString(msg, "[REDACTED]")
+	msg = userErrorJSONSecret.ReplaceAllString(msg, `"$1":"[REDACTED]"`)
+	msg = userErrorSecretKV.ReplaceAllString(msg, "$1=[REDACTED]")
+	msg = userErrorJSONInternal.ReplaceAllString(msg, `"$1":"[REDACTED]"`)
+	msg = userErrorInternalKV.ReplaceAllString(msg, "$1=[REDACTED]")
+
+	var b strings.Builder
+	b.Grow(len(msg))
+	prevSpace := false
+	for _, r := range msg {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	cleaned := strings.TrimSpace(b.String())
+	runes := []rune(cleaned)
+	if len(runes) > maxUserErrorMessageRunes {
+		return string(runes[:maxUserErrorMessageRunes-3]) + "..."
+	}
+	return cleaned
+}
+
+// UserErrorRequestFromService maps an OpsErrorLog into the sanitized UserErrorRequest DTO.
+func UserErrorRequestFromService(e *service.OpsErrorLog) *UserErrorRequest {
+	if e == nil {
+		return nil
+	}
+	model := strings.TrimSpace(e.RequestedModel)
+	if model == "" {
+		model = strings.TrimSpace(e.Model)
+	}
+	// Strictly use client-facing status code (never fall back to upstream StatusCode).
+	statusCode := e.ClientStatusCode
+	// Always map through the user-facing category whitelist so admin categories
+	// (e.g. account_pool, platform_error) never leak or drift from user filters.
+	category := service.MapUserErrorCategory(e.Phase, e.Type)
+
+	// Return safe generic user-facing messages for internal/upstream/routing failures
+	// instead of raw diagnostic text.
+	var message string
+	switch category {
+	case "upstream":
+		message = "Upstream service error, please try again later"
+	case "internal":
+		message = "Internal server error, please try again later"
+	case "service_unavailable":
+		message = "Service temporarily unavailable, please try again later"
+	default:
+		message = SanitizeUserErrorMessage(e.Message)
+	}
+
+	return &UserErrorRequest{
+		ID:            e.ID,
+		CreatedAt:     e.CreatedAt,
+		Model:         model,
+		APIKeyID:      e.APIKeyID,
+		APIKeyName:    strings.TrimSpace(e.APIKeyName),
+		GroupName:     strings.TrimSpace(e.GroupName),
+		StatusCode:    statusCode,
+		ErrorCategory: category,
+		DurationMs:    e.DurationMs,
+		Message:       message,
+	}
+}
+
+// UserErrorRequestFromDetail maps an OpsErrorLogDetail into the same sanitized
+// UserErrorRequest DTO, strictly excluding request/response bodies and upstream fields.
+func UserErrorRequestFromDetail(d *service.OpsErrorLogDetail) *UserErrorRequest {
+	if d == nil {
+		return nil
+	}
+	return UserErrorRequestFromService(&d.OpsErrorLog)
 }
 
 func UsageCleanupTaskFromService(task *service.UsageCleanupTask) *UsageCleanupTask {
@@ -839,6 +984,7 @@ func userSubscriptionFromServiceBase(sub *service.UserSubscription) UserSubscrip
 		MonthlyUsageUSD:    sub.MonthlyUsageUSD,
 		CreatedAt:          sub.CreatedAt,
 		UpdatedAt:          sub.UpdatedAt,
+		RevokedAt:          sub.DeletedAt,
 		User:               UserFromServiceShallow(sub.User),
 		Group:              GroupFromServiceShallow(sub.Group),
 	}

@@ -267,6 +267,7 @@ func ApplyCostBreakdownToUsageLog(log *UsageLog, cost *CostBreakdown) {
 	log.CacheReadCost = cost.CacheReadCost
 	log.TotalCost = cost.TotalCost
 	log.ActualCost = cost.ActualCost
+	log.LongContextBillingApplied = cost.LongContextBillingApplied
 	if mode := strings.TrimSpace(cost.BillingMode); mode != "" {
 		log.BillingMode = &mode
 	}

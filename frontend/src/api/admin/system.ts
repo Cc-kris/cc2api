@@ -45,6 +45,24 @@ export interface UpdateResult {
   need_restart: boolean
 }
 
+export interface RollbackVersionInfo {
+  version: string
+  published_at: string
+  html_url: string
+}
+
+const SYSTEM_BINARY_OP_TIMEOUT_MS = 15 * 60 * 1000
+
+/**
+ * List release versions available for online rollback (up to 3 releases older than current)
+ */
+export async function listRollbackVersions(): Promise<{ versions: RollbackVersionInfo[] }> {
+  const { data } = await apiClient.get<{ versions: RollbackVersionInfo[] }>(
+    '/admin/system/rollback-versions'
+  )
+  return data
+}
+
 /**
  * Perform system update
  * Downloads and applies the latest version
@@ -57,10 +75,15 @@ export async function performUpdate(): Promise<UpdateResult> {
 }
 
 /**
- * Rollback to previous version
+ * Rollback to a previous version
+ * @param version - Target version (e.g. "0.3.27"); omit to restore the local .backup binary
  */
-export async function rollback(): Promise<UpdateResult> {
-  const { data } = await apiClient.post<UpdateResult>('/admin/system/rollback')
+export async function rollback(version?: string): Promise<UpdateResult> {
+  const { data } = await apiClient.post<UpdateResult>(
+    '/admin/system/rollback',
+    version ? { version } : undefined,
+    { timeout: SYSTEM_BINARY_OP_TIMEOUT_MS }
+  )
   return data
 }
 
@@ -76,6 +99,7 @@ export const systemAPI = {
   getVersion,
   checkUpdates,
   performUpdate,
+  listRollbackVersions,
   rollback,
   restartService
 }

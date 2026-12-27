@@ -625,6 +625,41 @@ func (r *groupRepository) ListGroupCandidates(ctx context.Context, platform stri
 	return groups, nil
 }
 
+// ListAll returns all non-soft-deleted groups regardless of status (active + disabled),
+// optionally filtered by platform, ordered by sort_order then id, without pagination truncation.
+func (r *groupRepository) ListAll(ctx context.Context, platform string) ([]service.Group, error) {
+	q := r.client.Group.Query()
+	if platform != "" {
+		q = q.Where(group.PlatformEQ(platform))
+	}
+	groups, err := q.
+		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	groupIDs := make([]int64, 0, len(groups))
+	outGroups := make([]service.Group, 0, len(groups))
+	for i := range groups {
+		g := groupEntityToService(groups[i])
+		outGroups = append(outGroups, *g)
+		groupIDs = append(groupIDs, g.ID)
+	}
+
+	counts, err := r.loadAccountCounts(ctx, groupIDs)
+	if err == nil {
+		for i := range outGroups {
+			c := counts[outGroups[i].ID]
+			outGroups[i].AccountCount = c.Total
+			outGroups[i].ActiveAccountCount = c.Active
+			outGroups[i].RateLimitedAccountCount = c.RateLimited
+		}
+	}
+
+	return outGroups, nil
+}
+
 func (r *groupRepository) ListActive(ctx context.Context) ([]service.Group, error) {
 	groups, err := r.client.Group.Query().
 		Where(group.StatusEQ(service.StatusActive)).
@@ -974,7 +1009,7 @@ const (
 
 func (r *groupRepository) loadAccountCounts(ctx context.Context, groupIDs []int64) (counts map[int64]groupAccountCounts, err error) {
 	counts = make(map[int64]groupAccountCounts, len(groupIDs))
-	if len(groupIDs) == 0 {
+	if len(groupIDs) == 0 || r.sql == nil {
 		return counts, nil
 	}
 

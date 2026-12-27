@@ -70,6 +70,7 @@ const stubs = {
   AnnouncementTargetingEditor: true,
   AnnouncementReadStatusDialog: true,
   AnnouncementRichTextEditor: true,
+  AnnouncementPopup: true,
 }
 
 const emptyPage = {

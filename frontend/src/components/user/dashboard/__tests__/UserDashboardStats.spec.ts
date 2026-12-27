@@ -151,4 +151,24 @@ describe('UserDashboardStats 按平台拆分', () => {
     const w = mountStats(makeStats({ by_platform: [usage('openai', 1)] }), null, true)
     expect(w.html()).not.toContain('dashboard.platformBreakdown')
   })
+
+  it('在今日与累计 Token 卡片中展示缓存创建与读取之和', () => {
+    const w = mountStats(
+      makeStats({
+        today_tokens: 1500,
+        today_input_tokens: 500,
+        today_output_tokens: 200,
+        today_cache_creation_tokens: 300,
+        today_cache_read_tokens: 500,
+        total_tokens: 15000,
+        total_input_tokens: 5000,
+        total_output_tokens: 2000,
+        total_cache_creation_tokens: 3000,
+        total_cache_read_tokens: 5000,
+      })
+    )
+    const text = w.text()
+    expect(text).toContain('dashboard.cache: 800')
+    expect(text).toContain('dashboard.cache: 8.0K')
+  })
 })

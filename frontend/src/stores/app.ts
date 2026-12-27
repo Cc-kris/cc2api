@@ -50,6 +50,17 @@ export const useAppStore = defineStore('app', () => {
 
   const hasActiveToasts = computed(() => toasts.value.length > 0)
   const backendModeEnabled = computed(() => cachedPublicSettings.value?.backend_mode_enabled ?? false)
+  const subscriptionEnabled = computed(() => cachedPublicSettings.value?.subscription_enabled !== false)
+  const paymentBalanceDisabled = computed(() => cachedPublicSettings.value?.payment_balance_disabled === true)
+  const compactHomeEnabled = computed(() => cachedPublicSettings.value?.compact_home_enabled === true)
+  const allowUserViewErrorRequests = computed(() => cachedPublicSettings.value?.allow_user_view_error_requests === true)
+  const usageIPGeoEnabled = computed(() => cachedPublicSettings.value?.usage_ip_geo_enabled === true)
+  const billingMode = computed<'both' | 'recharge_only' | 'subscription_only' | 'none'>(() => {
+    if (subscriptionEnabled.value && !paymentBalanceDisabled.value) return 'both'
+    if (!paymentBalanceDisabled.value) return 'recharge_only'
+    if (subscriptionEnabled.value) return 'subscription_only'
+    return 'none'
+  })
 
   const loadingCount = ref<number>(0)
 
@@ -285,20 +296,33 @@ export const useAppStore = defineStore('app', () => {
 
   // ==================== Public Settings Management ====================
 
+  function readInjectedPublicSettings(): PublicSettings | undefined {
+    if (typeof window === 'undefined') return undefined
+    return window.__PUBLIC_SETTINGS__ ?? window.__APP_CONFIG__
+  }
+
   /**
    * Apply settings to store state (internal helper to avoid code duplication)
    */
   function applySettings(config: PublicSettings): void {
-    if (typeof window !== 'undefined') {
-      window.__APP_CONFIG__ = { ...config }
+    const hydrated: PublicSettings = {
+      ...config,
+      subscription_enabled: typeof config.subscription_enabled === 'boolean' ? config.subscription_enabled : true,
+      payment_balance_disabled: typeof config.payment_balance_disabled === 'boolean' ? config.payment_balance_disabled : false,
+      compact_home_enabled: config.compact_home_enabled === true,
+      allow_user_view_error_requests: config.allow_user_view_error_requests === true,
+      usage_ip_geo_enabled: config.usage_ip_geo_enabled === true,
     }
-    cachedPublicSettings.value = config
-    siteName.value = config.site_name || 'Sub2API'
-    siteLogo.value = config.site_logo || ''
-    siteVersion.value = config.version || ''
-    contactInfo.value = config.contact_info || ''
-    apiBaseUrl.value = config.api_base_url || ''
-    docUrl.value = config.doc_url || ''
+    if (typeof window !== 'undefined') {
+      window.__APP_CONFIG__ = { ...hydrated }
+    }
+    cachedPublicSettings.value = hydrated
+    siteName.value = hydrated.site_name || 'Sub2API'
+    siteLogo.value = hydrated.site_logo || ''
+    siteVersion.value = hydrated.version || ''
+    contactInfo.value = hydrated.contact_info || ''
+    apiBaseUrl.value = hydrated.api_base_url || ''
+    docUrl.value = hydrated.doc_url || ''
     publicSettingsLoaded.value = true
   }
 
@@ -307,10 +331,11 @@ export const useAppStore = defineStore('app', () => {
    * @param force - Force refresh from API
    */
   async function fetchPublicSettings(force = false): Promise<PublicSettings | null> {
+    const injected = readInjectedPublicSettings()
     // Check for injected config from server (eliminates flash)
-    if (!publicSettingsLoaded.value && !force && window.__APP_CONFIG__) {
-      applySettings(window.__APP_CONFIG__)
-      return window.__APP_CONFIG__
+    if (!publicSettingsLoaded.value && !force && injected) {
+      applySettings(injected)
+      return cachedPublicSettings.value
     }
 
     // Return cached data if available and not forcing refresh
@@ -339,8 +364,11 @@ export const useAppStore = defineStore('app', () => {
         contact_info: contactInfo.value,
         doc_url: docUrl.value,
         home_content: '',
+        compact_home_enabled: false,
         hide_ccs_import_button: false,
         payment_enabled: false,
+        payment_balance_disabled: false,
+        subscription_enabled: true,
         table_default_page_size: 20,
         table_page_size_options: [10, 20, 50, 100],
         custom_menu_items: [],
@@ -368,6 +396,8 @@ export const useAppStore = defineStore('app', () => {
         model_square_enabled: false,
         risk_control_enabled: false,
         affiliate_enabled: false,
+        allow_user_view_error_requests: false,
+        usage_ip_geo_enabled: false,
       }
     }
 
@@ -408,8 +438,9 @@ export const useAppStore = defineStore('app', () => {
    * @returns true if config was found and applied, false otherwise
    */
   function initFromInjectedConfig(): boolean {
-    if (window.__APP_CONFIG__) {
-      applySettings(window.__APP_CONFIG__)
+    const injected = readInjectedPublicSettings()
+    if (injected) {
+      applySettings(injected)
       return true
     }
     return false
@@ -446,6 +477,12 @@ export const useAppStore = defineStore('app', () => {
     // Computed
     hasActiveToasts,
     backendModeEnabled,
+    subscriptionEnabled,
+    paymentBalanceDisabled,
+    compactHomeEnabled,
+    allowUserViewErrorRequests,
+    usageIPGeoEnabled,
+    billingMode,
 
     // Actions
     toggleSidebar,

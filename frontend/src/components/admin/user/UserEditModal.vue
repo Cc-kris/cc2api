@@ -31,14 +31,7 @@
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.form.roleLabel') }}</label>
-        <select v-model="form.role" class="input">
-          <option v-if="legacyRoleOption" :value="legacyRoleOption">
-            {{ legacyRoleOption }}
-          </option>
-          <option v-for="role in CANONICAL_ROLES" :key="role" :value="role">
-            {{ t(`admin.users.roles.${role}`) }}
-          </option>
-        </select>
+        <Select v-model="form.role" :options="roleOptions" />
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.notes') }}</label>
@@ -63,7 +56,14 @@
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.columns.concurrency') }}</label>
-        <input v-model.number="form.concurrency" type="number" class="input" />
+        <input
+          v-model.number="form.concurrency"
+          type="number"
+          min="0"
+          step="1"
+          class="input"
+        />
+        <p class="input-hint">{{ t('admin.users.concurrencyHint') }}</p>
       </div>
       <div>
         <label class="input-label">{{ t('admin.users.form.rpmLimit') }}</label>
@@ -101,6 +101,7 @@ import { useClipboard } from '@/composables/useClipboard'
 import { adminAPI } from '@/api/admin'
 import type { AdminUser, CanonicalUserRole, UserAttributeValuesMap, UserTag } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import Select from '@/components/common/Select.vue'
 import UserAttributeForm from '@/components/user/UserAttributeForm.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockedMessageKey } from '@/composables/useStepUp'
@@ -134,6 +135,17 @@ const form = reactive({
 const legacyRoleOption = computed(() => {
   const current = (props.user?.role || '').trim()
   return current && !CANONICAL_ROLE_SET.has(current) ? current : ''
+})
+
+const roleOptions = computed(() => {
+  const options = CANONICAL_ROLES.map((role) => ({
+    value: role as string,
+    label: t(`admin.users.roles.${role}`)
+  }))
+  if (legacyRoleOption.value) {
+    return [{ value: legacyRoleOption.value, label: legacyRoleOption.value }, ...options]
+  }
+  return options
 })
 
 watch(
@@ -186,14 +198,18 @@ const copyPassword = async () => {
 
 const stepUp = useStepUp()
 
+const isValidNonNegativeInteger = (val: unknown): val is number => {
+  return typeof val === 'number' && Number.isFinite(val) && Number.isInteger(val) && val >= 0
+}
+
 const handleUpdateUser = async () => {
   if (!props.user) return
   if (!form.email.trim()) {
     appStore.showError(t('admin.users.emailRequired'))
     return
   }
-  if (form.concurrency < 1) {
-    appStore.showError(t('admin.users.concurrencyMin'))
+  if (!isValidNonNegativeInteger(form.concurrency)) {
+    appStore.showError(t('admin.users.concurrencyNonNegative'))
     return
   }
   const userId = props.user.id

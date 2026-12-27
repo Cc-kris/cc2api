@@ -55,9 +55,17 @@
               <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.payAmount') }}</span>
               <span class="font-bold text-primary-600 dark:text-primary-400">{{ formatGatewayAmount(order.pay_amount) }}</span>
             </div>
-            <div v-if="order.amount !== order.pay_amount" class="flex justify-between">
+            <div v-if="order.amount !== order.pay_amount || (order.bonus_amount ?? 0) > 0" class="flex justify-between">
               <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.creditedAmount') }}</span>
-              <span class="font-medium text-gray-900 dark:text-white">{{ order.order_type === 'balance' ? '$' + order.amount.toFixed(2) : formatGatewayAmount(order.amount) }}</span>
+              <span class="font-medium text-gray-900 dark:text-white">{{ formatCreditedOrderAmount(order) }}</span>
+            </div>
+            <div v-if="order.order_type === 'balance' && (order.bonus_amount ?? 0) > 0" class="flex justify-between">
+              <span class="text-gray-500 dark:text-gray-400">{{ t('payment.bonus.bonusLabel') }}</span>
+              <span class="font-medium text-amber-600 dark:text-amber-400">${{ Number(order.bonus_amount).toFixed(2) }}</span>
+            </div>
+            <div v-if="order.fx_rate_to_usd" class="flex justify-between">
+              <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.fxRateLabel') }}</span>
+              <span class="font-medium text-gray-900 dark:text-white">{{ t('payment.orders.fxRate', { currency: normalizePaymentCurrency(order.currency || currency), rate: order.fx_rate_to_usd }) }}</span>
             </div>
             <div class="flex justify-between">
               <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.paymentMethod') }}</span>
@@ -107,6 +115,7 @@ import {
   readPaymentRecoverySnapshot,
 } from '@/components/payment/paymentFlow'
 import { usePaymentStore } from '@/stores/payment'
+import { useAuthStore } from '@/stores/auth'
 import { paymentAPI } from '@/api/payment'
 import type { PaymentOrder } from '@/types/payment'
 import { formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
@@ -117,6 +126,9 @@ const { t } = i18n
 const route = useRoute()
 const router = useRouter()
 const paymentStore = usePaymentStore()
+const authStore = useAuthStore()
+
+let hasRefreshedUser = false
 
 const order = ref<PaymentOrder | null>(null)
 const loading = ref(true)
@@ -189,11 +201,27 @@ function formatGatewayAmount(value: number): string {
   return formatPaymentAmount(value, currency.value, localeCode.value)
 }
 
+function formatCreditedOrderAmount(target: PaymentOrder): string {
+  if (target.order_type === 'balance' || target.fx_rate_to_usd) {
+    return `$${Number(target.amount || 0).toFixed(2)}`
+  }
+  return formatGatewayAmount(target.amount)
+}
+
+function refreshUserBalanceOnce(status: string | null | undefined): void {
+  if (hasRefreshedUser || !isSuccessStatus(status)) return
+  hasRefreshedUser = true
+  if (typeof authStore.refreshUser === 'function') {
+    Promise.resolve(authStore.refreshUser()).catch(() => {})
+  }
+}
+
 function setResolvedOrder(nextOrder: PaymentOrder | null): void {
   order.value = nextOrder
   if (nextOrder?.currency) {
     currency.value = normalizePaymentCurrency(nextOrder.currency)
   }
+  refreshUserBalanceOnce(nextOrder?.status)
 }
 
 function normalizeOrderStatus(status: string | null | undefined): string {

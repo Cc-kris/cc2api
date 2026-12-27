@@ -23,6 +23,13 @@ export type PaymentType = 'alipay' | 'wxpay' | 'alipay_direct' | 'wxpay_direct' 
 
 export type OrderType = 'balance' | 'subscription'
 
+export type RechargeBonusMode = 'bonus' | 'discount'
+
+export interface RechargeBonusTier {
+  min_amount: number
+  bonus_percent: number
+}
+
 // ==================== Configuration ====================
 
 export interface PaymentConfig {
@@ -41,14 +48,16 @@ export interface PaymentConfig {
 }
 
 export interface MethodLimit {
+  payment_type?: string
+  display_name?: string
   currency?: string
   daily_limit: number
-  daily_used: number
-  daily_remaining: number
+  daily_used?: number
+  daily_remaining?: number
   single_min: number
   single_max: number
   fee_rate: number
-  available: boolean
+  available?: boolean
 }
 
 /** Response from /payment/limits API */
@@ -65,13 +74,36 @@ export interface CheckoutInfoResponse {
   global_max: number
   plans: SubscriptionPlan[]
   balance_disabled: boolean
+  subscription_enabled?: boolean
   balance_recharge_multiplier: number
+  subscription_cny_conversion_enabled?: boolean
+  subscription_cny_fx_rate_to_usd?: string | number | null
   recharge_fee_rate: number
+  recharge_bonus_tiers?: RechargeBonusTier[]
+  recharge_bonus_mode?: RechargeBonusMode
+  recharge_bonus_notice?: string
   help_text: string
   help_image_url: string
   stripe_publishable_key: string
   /** When true, Alipay payments on mobile always show the QR code instead of redirecting */
   alipay_force_qrcode?: boolean
+  /** When true, mobile official Alipay orders use precreate + app deep link with QR fallback */
+  alipay_mobile_precreate_deep_link?: boolean
+}
+
+export interface SubscriptionCNYPreviewResponse {
+  enabled: boolean
+  rate_available: boolean
+  fx_rate_version_id?: number
+  fx_rate_to_usd?: string
+  usd_to_cny_rate?: number
+  effective_from?: string
+  source?: string
+  price_usd: number
+  cny_base: number
+  fee_rate: number
+  cny_fee: number
+  cny_total: number
 }
 
 // ==================== Orders ====================
@@ -79,11 +111,18 @@ export interface CheckoutInfoResponse {
 export interface PaymentOrder {
   id: number
   user_id: number
+  user_email?: string
+  user_name?: string
+  user_notes?: string | null
   amount: number
   pay_amount: number
+  bonus_amount?: number
+  fx_rate_version_id?: number | null
+  fx_rate_to_usd?: string | number | null
   currency?: string
   fee_rate: number
   payment_type: string
+  payment_trade_no?: string
   out_trade_no: string
   status: OrderStatus
   order_type: OrderType
@@ -91,13 +130,16 @@ export interface PaymentOrder {
   expires_at: string
   paid_at?: string
   completed_at?: string
+  failed_at?: string | null
+  failed_reason?: string | null
   refund_amount: number
   refund_reason?: string
   refund_requested_at?: string
-  refund_requested_by?: number
+  refund_requested_by?: string | number | null
   refund_request_reason?: string
   plan_id?: number
   provider_instance_id?: string
+  provider_key?: string | null
 }
 
 // ==================== Plans & Channels ====================
@@ -121,12 +163,15 @@ export interface SubscriptionPlan {
   description: string
   price: number
   original_price?: number
+  currency?: string
   validity_days: number
   validity_unit: string
   /** Stored as JSON string in backend; API layer should parse before use */
   features: string[]
   for_sale: boolean
   sort_order: number
+  created_at?: string
+  updated_at?: string
 }
 
 export interface PaymentChannel {
@@ -214,13 +259,36 @@ export interface CreateOrderResult {
   jsapi_payload?: WechatJSAPIPayload
 }
 
+export type CurrencyAmounts = Record<string, number>
+
+export interface DailyStats {
+  date: string
+  amount: CurrencyAmounts
+  count: number
+}
+
+export interface PaymentMethodStat {
+  type: string
+  amount: CurrencyAmounts
+  count: number
+}
+
+export interface TopUserStat {
+  user_id: number
+  email: string
+  amount: number
+}
+
+export type TopUsersByCurrency = Record<string, TopUserStat[]>
+
 export interface DashboardStats {
-  today_amount: number
-  total_amount: number
+  today_amount: CurrencyAmounts
+  total_amount: CurrencyAmounts
   today_count: number
   total_count: number
-  avg_amount: number
-  daily_series: { date: string; amount: number; count: number }[]
-  payment_methods: { type: string; amount: number; count: number }[]
-  top_users: { user_id: number; email: string; amount: number }[]
+  avg_amount: CurrencyAmounts
+  pending_orders?: number
+  daily_series: DailyStats[]
+  payment_methods: PaymentMethodStat[]
+  top_users: TopUsersByCurrency
 }

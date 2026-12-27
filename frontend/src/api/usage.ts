@@ -10,7 +10,11 @@ import type {
   UsageStatsResponse,
   PaginatedResponse,
   TrendDataPoint,
-  ModelStat
+  ModelStat,
+  UserErrorRequest,
+  UserErrorRequestsQueryParams,
+  UserDashboardSnapshotV2Params,
+  UserDashboardSnapshotV2Response
 } from '@/types'
 
 // ==================== Dashboard Types ====================
@@ -219,6 +223,49 @@ export async function getById(id: number): Promise<UsageLog> {
   return data
 }
 
+/**
+ * List the current user's sanitized failed requests.
+ * Returns 403 when allow_user_view_error_requests is disabled.
+ */
+export async function listErrors(
+  params: UserErrorRequestsQueryParams,
+  config: { signal?: AbortSignal } = {}
+): Promise<PaginatedResponse<UserErrorRequest>> {
+  const { data } = await apiClient.get<PaginatedResponse<UserErrorRequest>>('/usage/errors', {
+    ...config,
+    params
+  })
+  return data
+}
+
+/**
+ * Get a single sanitized failed request belonging to the current user.
+ */
+export async function getErrorDetail(
+  id: number,
+  config: { signal?: AbortSignal } = {}
+): Promise<UserErrorRequest> {
+  const { data } = await apiClient.get<UserErrorRequest>(`/usage/errors/${id}`, config)
+  return data
+}
+
+/**
+ * Get user-scoped dashboard snapshot v2 (stats, trend, model, group, inbound endpoint distributions).
+ */
+export async function getDashboardSnapshotV2(
+  params?: UserDashboardSnapshotV2Params,
+  config: { signal?: AbortSignal } = {}
+): Promise<UserDashboardSnapshotV2Response> {
+  const { data } = await apiClient.get<UserDashboardSnapshotV2Response>(
+    '/usage/dashboard/snapshot-v2',
+    {
+      ...config,
+      params
+    }
+  )
+  return data
+}
+
 // ==================== Dashboard API ====================
 
 /**
@@ -312,10 +359,13 @@ export const usageAPI = {
   getStatsByDateRange,
   getByDateRange,
   getById,
+  listErrors,
+  getErrorDetail,
   // Dashboard
   getDashboardStats,
   getDashboardTrend,
   getDashboardModels,
+  getDashboardSnapshotV2,
   getMyApiKeyDailyUsage,
   getDashboardApiKeysUsage
 }

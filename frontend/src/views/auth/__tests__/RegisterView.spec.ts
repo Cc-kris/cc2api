@@ -2,12 +2,13 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import RegisterView from '@/views/auth/RegisterView.vue'
 
-const { getPublicSettingsMock, registerMock, showErrorMock, pushMock, verifyActionMock } = vi.hoisted(() => ({
+const { getPublicSettingsMock, registerMock, showErrorMock, pushMock, verifyActionMock, appStoreState } = vi.hoisted(() => ({
   getPublicSettingsMock: vi.fn(),
   registerMock: vi.fn(),
   showErrorMock: vi.fn(),
   pushMock: vi.fn(),
-  verifyActionMock: vi.fn()
+  verifyActionMock: vi.fn(),
+  appStoreState: { cachedPublicSettings: null as Record<string, unknown> | null }
 }))
 
 const publicSettings = {
@@ -45,13 +46,20 @@ vi.mock('vue-i18n', async (importOriginal) => {
 
 vi.mock('@/stores', () => ({
   useAuthStore: () => ({ register: registerMock }),
-  useAppStore: () => ({ showError: showErrorMock, showSuccess: vi.fn(), showWarning: vi.fn() })
+  useAppStore: () => ({
+    get cachedPublicSettings() {
+      return appStoreState.cachedPublicSettings
+    },
+    showError: showErrorMock,
+    showSuccess: vi.fn(),
+    showWarning: vi.fn()
+  })
 }))
 
 vi.mock('@/api/auth', () => ({
   getPublicSettings: () => getPublicSettingsMock(),
-  isWeChatWebOAuthEnabled: () => false,
-  validatePromoCode: vi.fn(),
+  isWeChatWebOAuthEnabled: (s: any) => Boolean(s?.wechat_oauth_enabled),
+  validatePromoCode: vi.fn().mockResolvedValue({ valid: true, bonus_amount: 5 }),
   validateInvitationCode: vi.fn()
 }))
 
@@ -94,6 +102,7 @@ describe('RegisterView', () => {
     showErrorMock.mockReset()
     pushMock.mockReset()
     verifyActionMock.mockReset()
+    appStoreState.cachedPublicSettings = null
     sessionStorage.removeItem('register_data')
     verifyActionMock.mockResolvedValue({ token: 'ticket', randstr: 'randstr' })
     getPublicSettingsMock.mockResolvedValue(publicSettings)
@@ -193,5 +202,95 @@ describe('RegisterView', () => {
 
     expect(showErrorMock).toHaveBeenCalledWith('auth.errors.EMAIL_BLOCKED')
     expect(pushMock).not.toHaveBeenCalled()
+  })
+
+  it('shows optional affiliate referral code input when affiliate_enabled is true and invitation code is disabled', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      turnstile_enabled: false,
+      invitation_code_enabled: false,
+      affiliate_enabled: true
+    })
+
+    const wrapper = mountRegister()
+    await flushPromises()
+
+    const field = wrapper.find('[data-testid="affiliate-invitation-field"]')
+    expect(field.exists()).toBe(true)
+    expect(field.text()).toContain('common.optional')
+    await wrapper.get('#email').setValue('user@example.com')
+    await wrapper.get('#password').setValue('secret-123')
+    await wrapper.get('#confirmPassword').setValue('secret-123')
+    await wrapper.get('#affiliate_code').setValue('AFF789')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(registerMock).toHaveBeenCalledWith(expect.objectContaining({
+      aff_code: 'AFF789'
+    }))
+  })
+
+  it('does not flicker promo code field before public settings resolve', async () => {
+    let resolveSettings!: (v: unknown) => void
+    getPublicSettingsMock.mockReturnValueOnce(new Promise((resolve) => {
+      resolveSettings = resolve
+    }))
+
+    const wrapper = mountRegister()
+    expect(wrapper.find('#promo_code').exists()).toBe(false)
+
+    resolveSettings({ ...publicSettings, promo_code_enabled: true })
+    await flushPromises()
+    expect(wrapper.find('#promo_code').exists()).toBe(true)
+  })
+
+  it('shows promo code field immediately when cachedPublicSettings enables it', async () => {
+    appStoreState.cachedPublicSettings = { promo_code_enabled: true }
+    getPublicSettingsMock.mockReturnValueOnce(new Promise(() => {}))
+
+    const wrapper = mountRegister()
+    expect(wrapper.find('#promo_code').exists()).toBe(true)
+  })
+
+  it('forwards promoCode prop to all OAuth registration components', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      promo_code_enabled: true,
+      github_oauth_enabled: true,
+      google_oauth_enabled: true,
+      linuxdo_oauth_enabled: true,
+      wechat_oauth_enabled: true,
+      oidc_oauth_enabled: true,
+    })
+
+    const stubWithPromo = (name: string) => ({
+      name,
+      props: ['promoCode'],
+      template: `<div :data-testid="'oauth-' + '${name}'" :data-promo="promoCode" />`,
+    })
+
+    const wrapper = mount(RegisterView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
+          Icon: true,
+          TurnstileWidget: true,
+          LoginAgreementPrompt: true,
+          EmailOAuthButtons: stubWithPromo('email'),
+          LinuxDoOAuthSection: stubWithPromo('linuxdo'),
+          WechatOAuthSection: stubWithPromo('wechat'),
+          OidcOAuthSection: stubWithPromo('oidc'),
+          RouterLink: { template: '<a><slot /></a>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('#promo_code').setValue('SAVE20')
+    await flushPromises()
+
+    for (const name of ['email', 'linuxdo', 'wechat', 'oidc']) {
+      expect(wrapper.get(`[data-testid="oauth-${name}"]`).attributes('data-promo')).toBe('SAVE20')
+    }
   })
 })

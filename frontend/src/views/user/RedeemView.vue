@@ -335,6 +335,16 @@
               {{ t('redeem.historyWillAppear') }}
             </p>
           </div>
+
+          <div v-if="historyPagination.total > 0" class="mt-4">
+            <Pagination
+              :page="historyPagination.page"
+              :total="historyPagination.total"
+              :page-size="historyPagination.page_size"
+              @update:page="handleHistoryPageChange"
+              @update:pageSize="handleHistoryPageSizeChange"
+            />
+          </div>
         </div>
       </div>
     </div>
@@ -342,7 +352,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
@@ -350,6 +360,7 @@ import { useSubscriptionStore } from '@/stores/subscriptions'
 import { redeemAPI, authAPI, type RedeemHistoryItem } from '@/api'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
+import Pagination from '@/components/common/Pagination.vue'
 import { formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
@@ -375,6 +386,12 @@ const errorMessage = ref('')
 // History data
 const history = ref<RedeemHistoryItem[]>([])
 const loadingHistory = ref(false)
+const historyPagination = reactive({
+  page: 1,
+  page_size: 10,
+  total: 0,
+  pages: 0
+})
 const contactInfo = ref('')
 
 // Helper functions for history display
@@ -423,12 +440,26 @@ const formatHistoryValue = (item: RedeemHistoryItem) => {
 const fetchHistory = async () => {
   loadingHistory.value = true
   try {
-    history.value = await redeemAPI.getHistory()
+    const response = await redeemAPI.getHistory(historyPagination.page, historyPagination.page_size)
+    history.value = response.items || []
+    historyPagination.total = response.total ?? history.value.length
+    historyPagination.pages = response.pages ?? 0
   } catch (error) {
     console.error('Failed to fetch history:', error)
   } finally {
     loadingHistory.value = false
   }
+}
+
+const handleHistoryPageChange = (page: number) => {
+  historyPagination.page = page
+  fetchHistory()
+}
+
+const handleHistoryPageSizeChange = (pageSize: number) => {
+  historyPagination.page_size = pageSize
+  historyPagination.page = 1
+  fetchHistory()
 }
 
 const handleRedeem = async () => {
@@ -441,39 +472,42 @@ const handleRedeem = async () => {
   errorMessage.value = ''
   redeemResult.value = null
 
+  let result: Awaited<ReturnType<typeof redeemAPI.redeem>>
   try {
-    const result = await redeemAPI.redeem(redeemCode.value.trim())
-
-    redeemResult.value = result
-
-    // Refresh user data to get updated balance/concurrency
-    await authStore.refreshUser()
-
-    // If subscription type, immediately refresh subscription status
-    if (result.type === 'subscription') {
-      try {
-        await subscriptionStore.fetchActiveSubscriptions(true) // force refresh
-      } catch (error) {
-        console.error('Failed to refresh subscriptions after redeem:', error)
-        appStore.showWarning(t('redeem.subscriptionRefreshFailed'))
-      }
-    }
-
-    // Clear the input
-    redeemCode.value = ''
-
-    // Refresh history
-    await fetchHistory()
-
-    // Show success toast
-    appStore.showSuccess(t('redeem.codeRedeemSuccess'))
+    result = await redeemAPI.redeem(redeemCode.value.trim())
   } catch (error: any) {
-    errorMessage.value = error.response?.data?.detail || t('redeem.failedToRedeem')
-
+    errorMessage.value = error.response?.data?.detail || error?.message || t('redeem.failedToRedeem')
     appStore.showError(t('redeem.redeemFailed'))
-  } finally {
     submitting.value = false
+    return
   }
+
+  // Persist success state immediately; follow-up refreshes must never flip redeem to failure.
+  redeemResult.value = result
+  redeemCode.value = ''
+  appStore.showSuccess(t('redeem.codeRedeemSuccess'))
+
+  try {
+    await authStore.refreshUser()
+  } catch (error) {
+    console.error('Failed to refresh user after redeem:', error)
+    appStore.showWarning(t('redeem.userRefreshFailed'))
+  }
+
+  // If subscription type, immediately refresh subscription status
+  if (result.type === 'subscription') {
+    try {
+      await subscriptionStore.fetchActiveSubscriptions(true) // force refresh
+    } catch (error) {
+      console.error('Failed to refresh subscriptions after redeem:', error)
+      appStore.showWarning(t('redeem.subscriptionRefreshFailed'))
+    }
+  }
+
+  // Refresh history from page 1
+  historyPagination.page = 1
+  await fetchHistory()
+  submitting.value = false
 }
 
 onMounted(async () => {

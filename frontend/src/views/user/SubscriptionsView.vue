@@ -81,7 +81,7 @@
               <span class="text-gray-500 dark:text-dark-400">{{
                 t('userSubscriptions.expires')
               }}</span>
-              <span :class="getExpirationClass(subscription.expires_at)">
+              <span :class="getExpirationClass(subscription.expires_at)" :title="formatExpirationTooltip(subscription.expires_at)">
                 {{ formatExpirationDate(subscription.expires_at) }}
               </span>
             </div>
@@ -297,18 +297,38 @@ function getProgressBarClass(used: number | undefined, limit: number | null | un
   return 'bg-green-500'
 }
 
-function formatExpirationDate(expiresAt: string): string {
+function getCalendarDayDiff(expiresAt: string): number {
   const now = new Date()
   const expires = new Date(expiresAt)
-  const diff = expires.getTime() - now.getTime()
-  const days = Math.ceil(diff / (1000 * 60 * 60 * 24))
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const startExpires = new Date(expires.getFullYear(), expires.getMonth(), expires.getDate()).getTime()
+  return Math.round((startExpires - startToday) / (1000 * 60 * 60 * 24))
+}
+
+function formatExpirationTooltip(expiresAt: string): string {
+  const expires = new Date(expiresAt)
+  if (!Number.isFinite(expires.getTime())) return expiresAt
+  return expires.toLocaleString(undefined, {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+function formatExpirationDate(expiresAt: string): string {
+  const expires = new Date(expiresAt)
+  if (expires.getTime() < Date.now()) {
+    return t('userSubscriptions.status.expired')
+  }
+
+  const days = getCalendarDayDiff(expiresAt)
+  const dateStr = formatDateOnly(expires)
 
   if (days < 0) {
     return t('userSubscriptions.status.expired')
   }
-
-  const dateStr = formatDateOnly(expires)
-
   if (days === 0) {
     return `${dateStr} (${t('common.today')})`
   }
@@ -320,10 +340,9 @@ function formatExpirationDate(expiresAt: string): string {
 }
 
 function getExpirationClass(expiresAt: string): string {
-  const now = new Date()
   const expires = new Date(expiresAt)
-  const diff = expires.getTime() - now.getTime()
-  const days = Math.ceil(diff / (1000 * 60 * 60 * 24))
+  if (expires.getTime() < Date.now()) return 'text-red-600 dark:text-red-400 font-medium'
+  const days = getCalendarDayDiff(expiresAt)
 
   if (days <= 0) return 'text-red-600 dark:text-red-400 font-medium'
   if (days <= 3) return 'text-red-600 dark:text-red-400'

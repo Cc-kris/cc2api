@@ -61,6 +61,17 @@
               />
             </div>
 
+            <!-- API Key Group Filter (visible when enabled) -->
+            <div v-if="visibleFilters.has('apiKeyGroup')" class="w-full sm:w-44" data-test="api-key-group-filter">
+              <Select
+                v-model="filters.apiKeyGroup"
+                :options="apiKeyGroupFilterOptions"
+                searchable
+                :search-placeholder="t('admin.users.searchGroups')"
+                @change="applyFilter"
+              />
+            </div>
+
             <!-- Balance Filter (visible when enabled) -->
             <div
               v-if="visibleFilters.has('balance')"
@@ -320,6 +331,15 @@
             </button>
           </div>
           <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="bulkWorking"
+              data-test="bulk-set-limits-users"
+              @click="openBulkLimitsDialog"
+            >
+              {{ t('admin.users.bulk.setLimits') }}
+            </button>
             <button
               type="button"
               class="btn btn-secondary btn-sm"
@@ -862,6 +882,109 @@
 
     <ConfirmDialog :show="showDeleteDialog" :title="t('admin.users.deleteUser')" :message="t('admin.users.deleteConfirm', { email: deletingUser?.email })" :danger="true" @confirm="confirmDelete" @cancel="showDeleteDialog = false" />
     <BaseDialog
+      :show="showBulkLimitsDialog"
+      :title="t('admin.users.bulk.setLimitsTitle')"
+      width="normal"
+      :close-on-click-outside="!bulkWorking"
+      :close-on-escape="!bulkWorking"
+      @close="closeBulkLimitsDialog"
+    >
+      <div class="space-y-4" data-test="bulk-limits-dialog">
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+          {{ t('admin.users.bulk.setLimitsHint', { count: selectedUserCount }) }}
+        </p>
+
+        <div
+          v-if="selectedUserCount > MAX_BULK_LIMIT_USERS"
+          class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800/50 dark:bg-red-900/20 dark:text-red-300"
+          data-test="bulk-limits-max-error"
+        >
+          {{ t('admin.users.bulk.maxSelectionExceeded', { max: MAX_BULK_LIMIT_USERS }) }}
+        </div>
+
+        <div class="space-y-3 rounded-lg border border-gray-200 p-3 dark:border-dark-700">
+          <div class="space-y-2">
+            <label class="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-200">
+              <input
+                v-model="bulkLimitsConcurrencyEnabled"
+                type="checkbox"
+                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                :disabled="bulkWorking"
+                data-test="bulk-limits-concurrency-enabled"
+              />
+              <span>{{ t('admin.users.bulk.concurrencyLabel') }}</span>
+            </label>
+            <input
+              v-model="bulkLimitsConcurrency"
+              type="number"
+              min="0"
+              step="1"
+              class="input"
+              :disabled="bulkWorking || !bulkLimitsConcurrencyEnabled"
+              :placeholder="t('admin.users.bulk.unlimitedPlaceholder')"
+              data-test="bulk-limits-concurrency-input"
+            />
+          </div>
+
+          <div class="space-y-2 border-t border-gray-100 pt-3 dark:border-dark-700">
+            <label class="flex cursor-pointer items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-200">
+              <input
+                v-model="bulkLimitsRpmEnabled"
+                type="checkbox"
+                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                :disabled="bulkWorking"
+                data-test="bulk-limits-rpm-enabled"
+              />
+              <span>{{ t('admin.users.bulk.rpmLimitLabel') }}</span>
+            </label>
+            <input
+              v-model="bulkLimitsRpm"
+              type="number"
+              min="0"
+              step="1"
+              class="input"
+              :disabled="bulkWorking || !bulkLimitsRpmEnabled"
+              :placeholder="t('admin.users.bulk.unlimitedPlaceholder')"
+              data-test="bulk-limits-rpm-input"
+            />
+          </div>
+        </div>
+
+        <p class="text-xs text-gray-500 dark:text-dark-400">
+          {{ t('admin.users.bulk.unlimitedHint') }}
+        </p>
+
+        <p
+          v-if="bulkLimitsError"
+          class="text-sm text-red-600 dark:text-red-400"
+          data-test="bulk-limits-error"
+        >
+          {{ bulkLimitsError }}
+        </p>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-3">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="bulkWorking"
+            @click="closeBulkLimitsDialog"
+          >
+            {{ t('common.cancel') }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="bulkWorking || selectedUserCount > MAX_BULK_LIMIT_USERS"
+            data-test="bulk-limits-submit"
+            @click="handleBulkLimitsSubmit"
+          >
+            {{ bulkWorking ? t('common.saving') : t('admin.users.bulk.setLimits') }}
+          </button>
+        </div>
+      </template>
+    </BaseDialog>
+    <BaseDialog
       :show="showBulkTagDialog"
       :title="t('admin.users.bulk.addTagsTitle')"
       width="normal"
@@ -1198,6 +1321,13 @@ const availableTags = ref<UserTag[]>([])
 const loadingTags = ref(false)
 const showBulkTagDialog = ref(false)
 const bulkTagIds = ref<number[]>([])
+const MAX_BULK_LIMIT_USERS = 1000
+const showBulkLimitsDialog = ref(false)
+const bulkLimitsConcurrencyEnabled = ref(false)
+const bulkLimitsRpmEnabled = ref(false)
+const bulkLimitsConcurrency = ref<string>('0')
+const bulkLimitsRpm = ref<string>('0')
+const bulkLimitsError = ref('')
 const bulkWorking = ref(false)
 const USER_SORT_STORAGE_KEY = 'admin-users-table-sort'
 const {
@@ -1299,11 +1429,18 @@ const groupFilterOptions = computed(() => {
   return options
 })
 
+// API Key group filter options: exact match by group ID
+const apiKeyGroupFilterOptions = computed(() => [
+  { value: '', label: t('admin.users.allApiKeyGroups') },
+  ...allGroups.value.map((g) => ({ value: String(g.id), label: g.name }))
+])
+
 // Filter values (role, status, and custom attributes)
 const filters = reactive({
   role: '',
   status: '',
   group: '',  // group name for fuzzy match, '' = all
+  apiKeyGroup: '',  // exact group id for user's API keys, '' = all
   balanceType: 'none' as BalanceFilterType,
   balanceMin: '' as string | number,
   balanceMax: '' as string | number
@@ -1337,6 +1474,7 @@ const builtInFilters = computed(() => [
   { key: 'role', name: t('admin.users.columns.role'), type: 'select' as const },
   { key: 'status', name: t('admin.users.columns.status'), type: 'select' as const },
   { key: 'group', name: t('admin.users.columns.groups'), type: 'select' as const },
+  { key: 'apiKeyGroup', name: t('admin.users.apiKeyGroupFilter'), type: 'select' as const },
   { key: 'balance', name: t('admin.users.balanceFilter.label'), type: 'select' as const }
 ])
 
@@ -1444,6 +1582,7 @@ const loadSavedFilters = () => {
       if (parsed.role) filters.role = parsed.role
       if (parsed.status) filters.status = parsed.status
       if (parsed.group) filters.group = parsed.group
+      if (parsed.apiKeyGroup) filters.apiKeyGroup = String(parsed.apiKeyGroup)
       if (parsed.balanceType) filters.balanceType = parsed.balanceType
       if (parsed.balanceMin) filters.balanceMin = parsed.balanceMin
       if (parsed.balanceMax) filters.balanceMax = parsed.balanceMax
@@ -1466,6 +1605,7 @@ const saveFiltersToStorage = () => {
       role: filters.role,
       status: filters.status,
       group: filters.group,
+      apiKeyGroup: filters.apiKeyGroup,
       balanceType: filters.balanceType,
       balanceMin: filters.balanceMin,
       balanceMax: filters.balanceMax,
@@ -1846,6 +1986,9 @@ const loadUsers = async () => {
     const balanceFilterActive = filters.balanceType !== 'none'
     const balanceFilterType = balanceFilterActive ? filters.balanceType : 'none'
 
+    const parsedApiKeyGroupId = filters.apiKeyGroup ? Number(filters.apiKeyGroup) : NaN
+    const apiKeyGroupId = Number.isInteger(parsedApiKeyGroupId) && parsedApiKeyGroupId > 0 ? parsedApiKeyGroupId : undefined
+
     const response = await adminAPI.users.list(
       pagination.page,
       pagination.page_size,
@@ -1854,6 +1997,7 @@ const loadUsers = async () => {
         status: filters.status as any,
         search: searchQuery.value || undefined,
         group_name: filters.group || undefined,
+        api_key_group_id: apiKeyGroupId,
         balance_filter_type: balanceFilterType,
         balance_min: balanceFilterActive && showBalanceMinInput.value ? balanceInputText(filters.balanceMin) || undefined : undefined,
         balance_max: balanceFilterActive && showBalanceMaxInput.value ? balanceInputText(filters.balanceMax) || undefined : undefined,
@@ -1941,6 +2085,7 @@ const toggleBuiltInFilter = (key: string) => {
     if (key === 'role') filters.role = ''
     if (key === 'status') filters.status = ''
     if (key === 'group') filters.group = ''
+    if (key === 'apiKeyGroup') filters.apiKeyGroup = ''
     if (key === 'balance') {
       filters.balanceType = 'none'
       filters.balanceMin = ''
@@ -1949,7 +2094,7 @@ const toggleBuiltInFilter = (key: string) => {
     }
   } else {
     visibleFilters.add(key)
-    if (key === 'group') loadAllGroups()
+    if (key === 'group' || key === 'apiKeyGroup') loadAllGroups()
   }
   saveFiltersToStorage()
   pagination.page = 1
@@ -1997,10 +2142,14 @@ const handleToggleStatus = async (user: AdminUser) => {
   const newStatus = user.status === 'active' ? 'disabled' : 'active'
   try {
     await adminAPI.users.toggleStatus(user.id, newStatus)
+    // Update in place to preserve scroll position and active filters
+    const target = users.value.find((u) => u.id === user.id)
+    if (target) {
+      target.status = newStatus
+    }
     appStore.showSuccess(
       newStatus === 'active' ? t('admin.users.userEnabled') : t('admin.users.userDisabled')
     )
-    loadUsers()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.users.failedToToggle'))
     console.error('Error toggling user status:', error)
@@ -2066,6 +2215,97 @@ const openBulkTagDialog = async () => {
   await loadAvailableTags()
 }
 
+const openBulkLimitsDialog = () => {
+  if (selectedUserCount.value === 0) return
+  bulkLimitsConcurrencyEnabled.value = false
+  bulkLimitsRpmEnabled.value = false
+  bulkLimitsConcurrency.value = '0'
+  bulkLimitsRpm.value = '0'
+  bulkLimitsError.value = ''
+  showBulkLimitsDialog.value = true
+}
+
+const closeBulkLimitsDialog = () => {
+  if (bulkWorking.value) return
+  showBulkLimitsDialog.value = false
+  bulkLimitsError.value = ''
+}
+
+const parseNonNegativeInt = (raw: string | number): number | null => {
+  const str = String(raw ?? '').trim()
+  if (!/^\d+$/.test(str)) return null
+  const num = Number(str)
+  if (!Number.isSafeInteger(num) || num < 0) return null
+  return num
+}
+
+const handleBulkLimitsSubmit = async () => {
+  const userIds = [...selectedUserIds.value]
+  if (userIds.length === 0) return
+  if (userIds.length > MAX_BULK_LIMIT_USERS) {
+    bulkLimitsError.value = t('admin.users.bulk.maxSelectionExceeded', { max: MAX_BULK_LIMIT_USERS })
+    return
+  }
+  if (!bulkLimitsConcurrencyEnabled.value && !bulkLimitsRpmEnabled.value) {
+    bulkLimitsError.value = t('admin.users.bulk.limitRequired')
+    return
+  }
+
+  const payload: {
+    user_ids: number[]
+    action: 'set_limits'
+    concurrency?: number
+    rpm_limit?: number
+  } = {
+    user_ids: userIds,
+    action: 'set_limits'
+  }
+
+  if (bulkLimitsConcurrencyEnabled.value) {
+    const concurrency = parseNonNegativeInt(bulkLimitsConcurrency.value)
+    if (concurrency === null) {
+      bulkLimitsError.value = t('admin.users.bulk.invalidLimitValue')
+      return
+    }
+    payload.concurrency = concurrency
+  }
+
+  if (bulkLimitsRpmEnabled.value) {
+    const rpmLimit = parseNonNegativeInt(bulkLimitsRpm.value)
+    if (rpmLimit === null) {
+      bulkLimitsError.value = t('admin.users.bulk.invalidLimitValue')
+      return
+    }
+    payload.rpm_limit = rpmLimit
+  }
+
+  bulkLimitsError.value = ''
+  bulkWorking.value = true
+  try {
+    const result = await adminAPI.users.batchAction(payload)
+    if (result.failed > 0 && (!result.errors || result.errors.length === 0)) {
+      // Preserve selection when the backend reports partial failure without per-user error rows.
+      appStore.showError(t('admin.users.bulk.partialSuccess', { success: result.success, failed: result.failed }))
+    } else {
+      applyBatchUserActionResult(result, userIds)
+      if (result.failed > 0) {
+        appStore.showError(t('admin.users.bulk.partialSuccess', { success: result.success, failed: result.failed }))
+      } else {
+        appStore.showSuccess(t('admin.users.bulk.setLimitsSuccess', { count: result.success }))
+      }
+    }
+    showBulkLimitsDialog.value = false
+    loadUsers()
+  } catch (error: any) {
+    const message = error?.message || error?.response?.data?.message || error?.response?.data?.detail || t('admin.users.failedToUpdate')
+    bulkLimitsError.value = message
+    appStore.showError(message)
+    console.error('Error bulk updating user limits:', error)
+  } finally {
+    bulkWorking.value = false
+  }
+}
+
 const closeBulkTagDialog = () => {
   showBulkTagDialog.value = false
   bulkTagIds.value = []
@@ -2088,12 +2328,38 @@ const handleBulkDelete = async () => {
   if (!window.confirm(t('admin.users.bulk.deleteConfirm', { count: userIds.length }))) return
   bulkWorking.value = true
   try {
-    const result = await adminAPI.users.batchAction({ user_ids: userIds, action: 'delete' })
-    applyBatchUserActionResult(result, userIds)
-    if (result.failed > 0) {
-      appStore.showError(t('admin.users.bulk.partialSuccess', { success: result.success, failed: result.failed }))
+    const emailById = new Map(users.value.map((u) => [u.id, u.email]))
+    let successCount = 0
+    const failures: Array<{ user_id: number; label: string; reason: string }> = []
+    for (const userId of userIds) {
+      try {
+        await adminAPI.users.delete(userId)
+        successCount++
+      } catch (err: any) {
+        const reason =
+          err?.response?.data?.message ||
+          err?.response?.data?.detail ||
+          err?.message ||
+          t('admin.users.failedToDelete')
+        const label = emailById.get(userId) || `#${userId}`
+        failures.push({ user_id: userId, label, reason })
+      }
+    }
+    if (failures.length > 0) {
+      setSelectedUserIds(failures.map((item) => item.user_id))
+      const details = failures
+        .map((item) => `${item.label} (${item.reason})`)
+        .join('; ')
+      appStore.showError(
+        t('admin.users.bulk.deletePartialDetails', {
+          success: successCount,
+          failed: failures.length,
+          details
+        })
+      )
     } else {
-      appStore.showSuccess(t('admin.users.bulk.deleteSuccess', { count: result.success }))
+      clearSelectedUsers()
+      appStore.showSuccess(t('admin.users.bulk.deleteSuccess', { count: successCount }))
     }
     loadUsers()
   } catch (error: any) {
@@ -2204,7 +2470,7 @@ onMounted(async () => {
   loadSavedFilters()
   loadSavedColumns()
   loadUsers()
-  if (hasVisibleGroupsColumn.value || visibleFilters.has('group')) {
+  if (hasVisibleGroupsColumn.value || visibleFilters.has('group') || visibleFilters.has('apiKeyGroup')) {
     loadAllGroups()
   }
   document.addEventListener('click', handleClickOutside)

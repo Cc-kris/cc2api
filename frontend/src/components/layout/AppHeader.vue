@@ -26,6 +26,17 @@
         <!-- Announcement Bell -->
         <AnnouncementBell v-if="user" />
 
+        <!-- Model Square Link -->
+        <router-link
+          v-if="appStore.cachedPublicSettings?.model_square_enabled"
+          to="/model-square"
+          class="hidden items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white sm:flex"
+          data-testid="header-model-square-link"
+        >
+          <Icon name="grid" size="sm" />
+          <span class="hidden sm:inline">{{ t('nav.modelSquare') }}</span>
+        </router-link>
+
         <!-- Docs Link -->
         <a
           v-if="docUrl"
@@ -42,7 +53,7 @@
         <LocaleSwitcher />
 
         <!-- Subscription Progress (for users with active subscriptions) -->
-        <SubscriptionProgressMini v-if="user" />
+        <SubscriptionProgressMini v-if="user && appStore.subscriptionEnabled" />
 
         <!-- Balance Display -->
         <div
@@ -277,6 +288,11 @@ const pageTitle = computed(() => {
     const menuItem = publicItems.find((item) => item.id === id)
       ?? (authStore.isAdmin ? adminSettingsStore.customMenuItems.find((item) => item.id === id) : undefined)
     if (menuItem?.label) return menuItem.label
+  }
+  if (route.path === '/purchase') {
+    if (appStore.billingMode === 'recharge_only') return t('nav.rechargeOnly')
+    if (appStore.billingMode === 'subscription_only') return t('nav.subscriptionOnly')
+    return t('nav.buySubscription')
   }
   const titleKey = route.meta.titleKey as string
   if (titleKey) {

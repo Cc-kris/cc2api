@@ -292,6 +292,40 @@ describe('API Client', () => {
         })
       )
     })
+
+    it('429 响应解析 Retry-After 整数秒到 retry_after_seconds', async () => {
+      apiClient.defaults.adapter = vi.fn().mockRejectedValue({
+        response: {
+          status: 429,
+          headers: { 'retry-after': '12' },
+          data: { code: 'RATE_LIMITED', message: 'Too many requests' },
+        },
+        config: { url: '/usage', headers: {} },
+      })
+
+      await expect(apiClient.get('/usage')).rejects.toEqual(
+        expect.objectContaining({
+          status: 429,
+          retry_after_seconds: 12,
+        })
+      )
+    })
+
+    it('非整数秒或缺失的 Retry-After 返回 undefined', async () => {
+      apiClient.defaults.adapter = vi.fn().mockRejectedValue({
+        response: {
+          status: 429,
+          headers: { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' },
+          data: { message: 'Too many requests' },
+        },
+        config: { url: '/usage', headers: {} },
+      })
+
+      await expect(apiClient.get('/usage')).rejects.toMatchObject({
+        status: 429,
+        retry_after_seconds: undefined,
+      })
+    })
   })
 
   // --- 401 Token 刷新 ---

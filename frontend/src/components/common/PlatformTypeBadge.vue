@@ -93,6 +93,8 @@ const typeLabel = computed(() => {
   if (props.platform === 'openai' && props.type === 'oauth') {
     if (normalizedAuthMode.value === 'agentidentity') return 'Agent Identity'
     if (normalizedAuthMode.value === 'personalaccesstoken') return 'PAT'
+    if (normalizedAuthMode.value === 'accesstoken') return 'Access Token'
+    if (normalizedAuthMode.value === 'mobile' || normalizedAuthMode.value === 'mobilerefreshtoken') return 'Mobile'
   }
   switch (props.type) {
     case 'oauth':

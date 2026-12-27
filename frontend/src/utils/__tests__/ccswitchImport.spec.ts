@@ -33,12 +33,12 @@ describe('ccswitchImport utils', () => {
 
     expect(params.get('resource')).toBe('provider')
     expect(params.get('app')).toBe('codex')
-    expect(params.get('endpoint')).toBe(baseInput.baseUrl)
+    expect(params.get('endpoint')).toBe(`${baseInput.baseUrl}/v1`)
     expect(params.get('model')).toBe(OPENAI_CC_SWITCH_CODEX_MODEL)
     expect(atob(params.get('usageScript') || '')).toBe(baseInput.usageScript)
     const payload = JSON.parse(atob(params.get('config') || '')) as { config: string }
     expect(params.get('configFormat')).toBe('json')
-    expect(payload.config).toContain(`base_url = "${baseInput.baseUrl}"`)
+    expect(payload.config).toContain(`base_url = "${baseInput.baseUrl}/v1"`)
     expect(payload.config).toContain(`model = "${OPENAI_CC_SWITCH_CODEX_MODEL}"`)
     expect(payload.config.split('[model_providers.')[0]).toContain('web_search = "live"')
     expect(payload.config).toContain('requires_openai_auth = false')
@@ -59,9 +59,20 @@ describe('ccswitchImport utils', () => {
     }))
     const bytes = Uint8Array.from(atob(params.get('config') || ''), (char) => char.charCodeAt(0))
     const payload = JSON.parse(new TextDecoder().decode(bytes)) as { config: string }
-    expect(payload.config).toContain('base_url = "https://example.com/网关"')
+    expect(payload.config).toContain('base_url = "https://example.com/网关/v1"')
     expect(payload.config).toContain(`experimental_bearer_token = ${JSON.stringify(apiKey)}`)
     expect(params.get('apiKey')).toBe(apiKey)
+  })
+
+  it('does not double-append /v1 when OpenAI baseUrl already ends with /v1', () => {
+    const params = paramsFromDeeplink(buildCcSwitchImportDeeplink({
+      ...baseInput,
+      baseUrl: 'https://api.example.com/v1/',
+      platform: 'openai',
+      clientType: 'claude'
+    }))
+
+    expect(params.get('endpoint')).toBe('https://api.example.com/v1')
   })
 
   it.each([

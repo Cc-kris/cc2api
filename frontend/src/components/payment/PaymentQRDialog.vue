@@ -45,11 +45,15 @@
           </div>
           <div class="flex justify-between">
             <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.amount') }}</span>
-            <span class="font-medium text-gray-900 dark:text-white">{{ paidOrder.order_type === 'balance' ? '$' : '¥' }}{{ paidOrder.amount.toFixed(2) }}</span>
+            <span class="font-medium text-gray-900 dark:text-white">{{ formatCreditedOrderAmount(paidOrder) }}</span>
+          </div>
+          <div v-if="paidOrder.order_type === 'balance' && (paidOrder.bonus_amount ?? 0) > 0" class="flex justify-between">
+            <span class="text-gray-500 dark:text-gray-400">{{ t('payment.bonus.bonusLabel') }}</span>
+            <span class="font-medium text-amber-600 dark:text-amber-400">${{ Number(paidOrder.bonus_amount).toFixed(2) }}</span>
           </div>
           <div class="flex justify-between">
             <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.payAmount') }}</span>
-            <span class="font-medium text-gray-900 dark:text-white">¥{{ paidOrder.pay_amount.toFixed(2) }}</span>
+            <span class="font-medium text-gray-900 dark:text-white">{{ formatGatewayAmount(paidOrder.pay_amount, paidOrder.currency) }}</span>
           </div>
         </div>
       </div>
@@ -80,6 +84,7 @@ import { useAppStore } from '@/stores'
 import { paymentAPI } from '@/api/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import { getPaymentPopupFeatures } from '@/components/payment/providerConfig'
+import { formatPaymentAmount } from '@/components/payment/currency'
 import type { PaymentOrder } from '@/types/payment'
 import QRCode from 'qrcode'
 import alipayIcon from '@/assets/icons/alipay.svg'
@@ -114,14 +119,27 @@ const paidOrder = ref<PaymentOrder | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let countdownTimer: ReturnType<typeof setInterval> | null = null
+let pollInFlight = false
+let expiresAtMs: number | null = null
 let verifyAttempts = 0
 let lastVerifyAt = 0
 
 const VERIFY_RETRY_INTERVAL_MS = 15000
 const VERIFY_RETRY_MAX_ATTEMPTS = 6
 
-const isAlipay = computed(() => props.paymentType.includes('alipay'))
-const isWxpay = computed(() => props.paymentType.includes('wxpay'))
+const isAlipay = computed(() => props.paymentType === 'alipay' || props.paymentType === 'alipay_direct')
+const isWxpay = computed(() => props.paymentType === 'wxpay' || props.paymentType === 'wxpay_direct')
+
+function formatGatewayAmount(amount: number, currency?: string): string {
+  return formatPaymentAmount(amount, currency)
+}
+
+function formatCreditedOrderAmount(order: PaymentOrder): string {
+  if (order.order_type === 'balance' || order.fx_rate_to_usd) {
+    return `$${Number(order.amount || 0).toFixed(2)}`
+  }
+  return formatGatewayAmount(order.amount, order.currency)
+}
 
 const dialogTitle = computed(() => {
   if (success.value) return t('payment.result.success')
@@ -190,18 +208,23 @@ async function renderQR() {
 }
 
 async function pollStatus() {
-  if (!props.orderId) return
-  let order = await paymentStore.pollOrderStatus(props.orderId)
-  if (!order) return
-  order = await tryRecoverPendingOrder(order)
-  if (order.status === 'COMPLETED' || order.status === 'PAID') {
-    cleanup()
-    paidOrder.value = order
-    success.value = true
-    emit('success')
-  } else if (order.status === 'EXPIRED' || order.status === 'CANCELLED' || order.status === 'FAILED') {
-    cleanup()
-    expired.value = true
+  if (!props.orderId || pollInFlight || success.value || expired.value) return
+  pollInFlight = true
+  try {
+    let order = await paymentStore.pollOrderStatus(props.orderId)
+    if (!order || success.value || expired.value) return
+    order = await tryRecoverPendingOrder(order)
+    if (order.status === 'COMPLETED' || order.status === 'PAID') {
+      cleanup()
+      paidOrder.value = order
+      success.value = true
+      emit('success')
+    } else if (order.status === 'EXPIRED' || order.status === 'CANCELLED' || order.status === 'FAILED') {
+      cleanup()
+      expired.value = true
+    }
+  } finally {
+    pollInFlight = false
   }
 }
 
@@ -226,19 +249,30 @@ async function tryRecoverPendingOrder(order: PaymentOrder): Promise<PaymentOrder
   }
 }
 
-function startCountdown(seconds: number) {
-  remainingSeconds.value = Math.max(0, seconds)
-  if (remainingSeconds.value <= 0) {
+function syncCountdownFromExpiry() {
+  if (expiresAtMs === null) return
+  const secs = Math.max(0, Math.floor((expiresAtMs - Date.now()) / 1000))
+  remainingSeconds.value = secs
+  if (secs <= 0) {
     expired.value = true
-    return
+    cleanup()
   }
-  countdownTimer = setInterval(() => {
-    remainingSeconds.value--
-    if (remainingSeconds.value <= 0) {
-      expired.value = true
-      cleanup()
-    }
-  }, 1000)
+}
+
+function handleVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    syncCountdownFromExpiry()
+  }
+}
+
+function startCountdown(targetMs: number) {
+  expiresAtMs = targetMs
+  syncCountdownFromExpiry()
+  if (expired.value) return
+  countdownTimer = setInterval(syncCountdownFromExpiry, 1000)
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
 }
 
 async function handleCancel() {
@@ -268,6 +302,9 @@ function handleDone() {
 function cleanup() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
   if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
 }
 
 function init() {
@@ -280,12 +317,9 @@ function init() {
   verifyAttempts = 0
   lastVerifyAt = 0
 
-  let seconds = 30 * 60
-  if (props.expiresAt) {
-    const expiresAt = new Date(props.expiresAt)
-    seconds = Math.floor((expiresAt.getTime() - Date.now()) / 1000)
-  }
-  startCountdown(seconds)
+  const parsedExpiry = props.expiresAt ? new Date(props.expiresAt).getTime() : NaN
+  const targetExpiryMs = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 30 * 60 * 1000
+  startCountdown(targetExpiryMs)
   pollTimer = setInterval(pollStatus, 3000)
   renderQR()
 }

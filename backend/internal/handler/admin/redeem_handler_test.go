@@ -170,3 +170,49 @@ func TestResolveRedeemCodeExpiresAt_RejectsConflictingInputs(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, expiresAt)
 }
+
+func TestGenerateRedeemCodes_ValidityDaysUpperBound(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(5)
+	h := NewRedeemHandler(newStubAdminService(), &service.RedeemService{})
+
+	t.Run("rejects_above_36500", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		body, err := json.Marshal(map[string]any{
+			"count":         1,
+			"type":          "subscription",
+			"group_id":      groupID,
+			"validity_days": service.MaxValidityDays + 1,
+		})
+		require.NoError(t, err)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/redeem-codes/generate", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		h.Generate(c)
+		require.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
+	t.Run("accepts_36500", func(t *testing.T) {
+		code := postCreateAndRedeemValidation(t, newCreateAndRedeemHandler(), map[string]any{
+			"code":          "test-sub-max-days",
+			"type":          "subscription",
+			"value":         29.9,
+			"user_id":       1,
+			"group_id":      groupID,
+			"validity_days": service.MaxValidityDays,
+		})
+		assert.NotEqual(t, http.StatusBadRequest, code)
+	})
+
+	t.Run("create_and_redeem_rejects_above_36500", func(t *testing.T) {
+		code := postCreateAndRedeemValidation(t, newCreateAndRedeemHandler(), map[string]any{
+			"code":          "test-sub-over-max-days",
+			"type":          "subscription",
+			"value":         29.9,
+			"user_id":       1,
+			"group_id":      groupID,
+			"validity_days": service.MaxValidityDays + 1,
+		})
+		assert.Equal(t, http.StatusBadRequest, code)
+	})
+}

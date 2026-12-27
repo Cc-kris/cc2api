@@ -170,6 +170,60 @@ func opsInsertErrorLogArgs(input *service.OpsInsertErrorLogInput) []any {
 	}
 }
 
+var opsLikePatternReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeOpsLikePattern(s string) string {
+	return opsLikePatternReplacer.Replace(s)
+}
+
+func opsErrorLogsOrderBy(filter *service.OpsErrorLogFilter) string {
+	sortBy := ""
+	sortOrder := ""
+	userScoped := false
+	if filter != nil {
+		sortBy = strings.ToLower(strings.TrimSpace(filter.SortBy))
+		sortOrder = strings.ToLower(strings.TrimSpace(filter.SortOrder))
+		userScoped = filter.UserScoped
+	}
+	var column string
+	switch sortBy {
+	case "model":
+		column = "COALESCE(NULLIF(TRIM(e.requested_model), ''), e.model)"
+	case "status_code":
+		if userScoped {
+			column = "COALESCE(e.status_code, 0)"
+		} else {
+			column = "COALESCE(e.upstream_status_code, e.status_code, 0)"
+		}
+	default:
+		column = "e.created_at"
+	}
+	dir := "DESC"
+	if sortOrder == "asc" {
+		dir = "ASC"
+	}
+	return fmt.Sprintf("%s %s, e.id %s", column, dir, dir)
+}
+
+func resolveOpsErrorDurationMs(durationMs, authLatency, routingLatency, upstreamLatency, responseLatency sql.NullInt64) *int64 {
+	if durationMs.Valid {
+		v := durationMs.Int64
+		return &v
+	}
+	var sum int64
+	hasLatency := false
+	for _, lat := range []sql.NullInt64{authLatency, routingLatency, upstreamLatency, responseLatency} {
+		if lat.Valid {
+			sum += lat.Int64
+			hasLatency = true
+		}
+	}
+	if !hasLatency {
+		return nil
+	}
+	return &sum
+}
+
 func (r *opsRepository) ListErrorLogs(ctx context.Context, filter *service.OpsErrorLogFilter) (*service.OpsErrorLogList, error) {
 	if r == nil || r.db == nil {
 		return nil, fmt.Errorf("nil ops repository")
@@ -246,7 +300,9 @@ SELECT
   e.routing_latency_ms,
   e.upstream_latency_ms,
   e.response_latency_ms,
-  e.time_to_first_token_ms
+  e.time_to_first_token_ms,
+  COALESCE(ak.name, ''),
+  e.duration_ms
 FROM ops_error_logs e
 LEFT JOIN accounts a ON e.account_id = a.id
 LEFT JOIN groups g ON e.group_id = g.id
@@ -254,7 +310,7 @@ LEFT JOIN api_keys ak ON e.api_key_id = ak.id
 LEFT JOIN users u ON COALESCE(e.user_id, ak.user_id) = u.id
 LEFT JOIN users u2 ON e.resolved_by_user_id = u2.id
 ` + where + `
-ORDER BY e.created_at DESC
+ORDER BY ` + opsErrorLogsOrderBy(filter) + `
 LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 
 	rows, err := r.db.QueryContext(ctx, selectSQL, argsWithLimit...)
@@ -292,6 +348,8 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 		var upstreamLatency sql.NullInt64
 		var responseLatency sql.NullInt64
 		var ttft sql.NullInt64
+		var apiKeyName string
+		var durationMs sql.NullInt64
 		if err := rows.Scan(
 			&item.ID,
 			&item.CreatedAt,
@@ -338,6 +396,8 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 			&upstreamLatency,
 			&responseLatency,
 			&ttft,
+			&apiKeyName,
+			&durationMs,
 		); err != nil {
 			return nil, err
 		}
@@ -368,6 +428,8 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 			item.APIKeyID = &v
 		}
 		item.APIKeyLastFour = strings.TrimSpace(apiKeyLastFour)
+		item.APIKeyName = strings.TrimSpace(apiKeyName)
+		item.DurationMs = resolveOpsErrorDurationMs(durationMs, authLatency, routingLatency, upstreamLatency, responseLatency)
 		if strings.TrimSpace(item.UpstreamModel) == "" {
 			item.UpstreamModel = strings.TrimSpace(item.RequestedModel)
 		}
@@ -389,37 +451,44 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 			item.RequestType = &v
 		}
 
-		var upstreamStatusCodePtr *int
-		if upstreamStatusCode.Valid {
-			v := int(upstreamStatusCode.Int64)
-			upstreamStatusCodePtr = &v
+		if filter != nil && filter.UserScoped {
+			// User-scoped list strictly exposes client status and user-facing whitelist category,
+			// never admin classification (e.g. account_pool / platform_error).
+			item.StatusCode = item.ClientStatusCode
+			item.ErrorCategory = service.MapUserErrorCategory(item.Phase, item.Type)
+		} else {
+			var upstreamStatusCodePtr *int
+			if upstreamStatusCode.Valid {
+				v := int(upstreamStatusCode.Int64)
+				upstreamStatusCodePtr = &v
+			}
+			classification := service.ClassifyOpsError(service.OpsErrorClassificationInput{
+				StatusCode:           item.StatusCode,
+				UpstreamStatusCode:   upstreamStatusCodePtr,
+				ErrorType:            item.Type,
+				ErrorPhase:           item.Phase,
+				ErrorSource:          item.Source,
+				ErrorOwner:           item.Owner,
+				ErrorMessage:         item.Message,
+				ErrorBody:            errorBody,
+				UpstreamErrorMessage: upstreamErrorMessage,
+				UpstreamErrorDetail:  upstreamErrorDetail,
+				UpstreamErrors:       normalizedOpsErrorJSONText(upstreamErrors),
+				RequestPath:          item.RequestPath,
+				InboundEndpoint:      item.InboundEndpoint,
+				UpstreamEndpoint:     item.UpstreamEndpoint,
+				RequestedModel:       item.RequestedModel,
+				UpstreamModel:        item.UpstreamModel,
+				Model:                item.Model,
+				IsBusinessLimited:    isBusinessLimited,
+				AuthLatencyMs:        sqlNullInt64Ptr(authLatency),
+				RoutingLatencyMs:     sqlNullInt64Ptr(routingLatency),
+				UpstreamLatencyMs:    sqlNullInt64Ptr(upstreamLatency),
+				ResponseLatencyMs:    sqlNullInt64Ptr(responseLatency),
+				TimeToFirstTokenMs:   sqlNullInt64Ptr(ttft),
+			})
+			item.SetClassification(classification)
 		}
-		classification := service.ClassifyOpsError(service.OpsErrorClassificationInput{
-			StatusCode:           item.StatusCode,
-			UpstreamStatusCode:   upstreamStatusCodePtr,
-			ErrorType:            item.Type,
-			ErrorPhase:           item.Phase,
-			ErrorSource:          item.Source,
-			ErrorOwner:           item.Owner,
-			ErrorMessage:         item.Message,
-			ErrorBody:            errorBody,
-			UpstreamErrorMessage: upstreamErrorMessage,
-			UpstreamErrorDetail:  upstreamErrorDetail,
-			UpstreamErrors:       normalizedOpsErrorJSONText(upstreamErrors),
-			RequestPath:          item.RequestPath,
-			InboundEndpoint:      item.InboundEndpoint,
-			UpstreamEndpoint:     item.UpstreamEndpoint,
-			RequestedModel:       item.RequestedModel,
-			UpstreamModel:        item.UpstreamModel,
-			Model:                item.Model,
-			IsBusinessLimited:    isBusinessLimited,
-			AuthLatencyMs:        sqlNullInt64Ptr(authLatency),
-			RoutingLatencyMs:     sqlNullInt64Ptr(routingLatency),
-			UpstreamLatencyMs:    sqlNullInt64Ptr(upstreamLatency),
-			ResponseLatencyMs:    sqlNullInt64Ptr(responseLatency),
-			TimeToFirstTokenMs:   sqlNullInt64Ptr(ttft),
-		})
-		item.SetClassification(classification)
 		out = append(out, &item)
 	}
 	if err := rows.Err(); err != nil {
@@ -432,6 +501,106 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 		Page:     page,
 		PageSize: pageSize,
 	}, nil
+}
+
+func (r *opsRepository) GetUserErrorLogByID(ctx context.Context, userID, id int64) (*service.OpsErrorLogDetail, error) {
+	if r == nil || r.db == nil {
+		return nil, fmt.Errorf("nil ops repository")
+	}
+	if userID <= 0 || id <= 0 {
+		return nil, sql.ErrNoRows
+	}
+
+	// Enforce exact end-user isolation in SQL:
+	// - strict e.user_id = $2 (no COALESCE with api_keys.user_id)
+	// - client-facing status >= 400 (no fallback to upstream_status_code)
+	// - excludes count_tokens probes
+	// - selects only user-safe columns (no error_body, upstream_* fields, account_* fields, client_ip, user_agent)
+	q := `
+SELECT
+  e.id,
+  e.created_at,
+  e.error_phase,
+  e.error_type,
+  COALESCE(e.status_code, 0),
+  COALESCE(e.model, ''),
+  COALESCE(e.requested_model, ''),
+  COALESCE(e.error_message, ''),
+  e.user_id,
+  e.api_key_id,
+  COALESCE(ak.name, ''),
+  e.group_id,
+  COALESCE(g.name, ''),
+  e.duration_ms,
+  e.auth_latency_ms,
+  e.routing_latency_ms,
+  e.upstream_latency_ms,
+  e.response_latency_ms
+FROM ops_error_logs e
+LEFT JOIN api_keys ak ON e.api_key_id = ak.id
+LEFT JOIN groups g ON e.group_id = g.id
+WHERE e.id = $1
+  AND e.user_id = $2
+  AND COALESCE(e.status_code, 0) >= 400
+  AND COALESCE(e.is_count_tokens, false) = false
+LIMIT 1`
+
+	var out service.OpsErrorLogDetail
+	var clientStatusCode sql.NullInt64
+	var scannedUserID sql.NullInt64
+	var apiKeyID sql.NullInt64
+	var apiKeyName string
+	var groupID sql.NullInt64
+	var groupName string
+	var durationMs sql.NullInt64
+	var authLatency sql.NullInt64
+	var routingLatency sql.NullInt64
+	var upstreamLatency sql.NullInt64
+	var responseLatency sql.NullInt64
+
+	err := r.db.QueryRowContext(ctx, q, id, userID).Scan(
+		&out.ID,
+		&out.CreatedAt,
+		&out.Phase,
+		&out.Type,
+		&clientStatusCode,
+		&out.Model,
+		&out.RequestedModel,
+		&out.Message,
+		&scannedUserID,
+		&apiKeyID,
+		&apiKeyName,
+		&groupID,
+		&groupName,
+		&durationMs,
+		&authLatency,
+		&routingLatency,
+		&upstreamLatency,
+		&responseLatency,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	out.ClientStatusCode = int(clientStatusCode.Int64)
+	out.StatusCode = out.ClientStatusCode
+	out.ErrorCategory = service.MapUserErrorCategory(out.Phase, out.Type)
+	if scannedUserID.Valid {
+		v := scannedUserID.Int64
+		out.UserID = &v
+	}
+	if apiKeyID.Valid {
+		v := apiKeyID.Int64
+		out.APIKeyID = &v
+	}
+	out.APIKeyName = strings.TrimSpace(apiKeyName)
+	if groupID.Valid {
+		v := groupID.Int64
+		out.GroupID = &v
+	}
+	out.GroupName = strings.TrimSpace(groupName)
+	out.DurationMs = resolveOpsErrorDurationMs(durationMs, authLatency, routingLatency, upstreamLatency, responseLatency)
+	return &out, nil
 }
 
 func (r *opsRepository) GetErrorLogByID(ctx context.Context, id int64) (*service.OpsErrorLogDetail, error) {
@@ -489,7 +658,9 @@ SELECT
   e.upstream_latency_ms,
   e.response_latency_ms,
   e.time_to_first_token_ms,
-  COALESCE(e.api_key_prefix, '')
+  COALESCE(e.api_key_prefix, ''),
+  COALESCE(ak.name, ''),
+  e.duration_ms
 FROM ops_error_logs e
 LEFT JOIN api_keys ak ON e.api_key_id = ak.id
 LEFT JOIN users u ON COALESCE(e.user_id, ak.user_id) = u.id
@@ -516,6 +687,8 @@ LIMIT 1`
 	var responseLatency sql.NullInt64
 	var ttft sql.NullInt64
 	var requestType sql.NullInt64
+	var apiKeyName string
+	var durationMs sql.NullInt64
 
 	err := r.db.QueryRowContext(ctx, q, id).Scan(
 		&out.ID,
@@ -564,6 +737,8 @@ LIMIT 1`
 		&responseLatency,
 		&ttft,
 		&out.APIKeyPrefix,
+		&apiKeyName,
+		&durationMs,
 	)
 	if err != nil {
 		return nil, err
@@ -598,6 +773,8 @@ LIMIT 1`
 		out.APIKeyID = &v
 	}
 	out.APIKeyLastFour = strings.TrimSpace(apiKeyLastFour)
+	out.APIKeyName = strings.TrimSpace(apiKeyName)
+	out.DurationMs = resolveOpsErrorDurationMs(durationMs, authLatency, routingLatency, upstreamLatency, responseLatency)
 	if strings.TrimSpace(out.UpstreamModel) == "" {
 		out.UpstreamModel = strings.TrimSpace(out.RequestedModel)
 	}
@@ -930,6 +1107,9 @@ INSERT INTO ops_system_log_cleanup_audits (
 }
 
 func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
+	if filter != nil && filter.UserScoped {
+		return buildUserScopedOpsErrorLogsWhere(filter)
+	}
 	clauses := make([]string, 0, 12)
 	args := make([]any, 0, 12)
 	clauses = append(clauses, "1=1")
@@ -994,6 +1174,18 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	if filter.UserID != nil && *filter.UserID > 0 {
 		args = append(args, *filter.UserID)
 		clauses = append(clauses, "COALESCE(e.user_id, (SELECT ak.user_id FROM api_keys ak WHERE ak.id = e.api_key_id)) = $"+itoa(len(args)))
+	}
+	if filter.APIKeyID != nil && *filter.APIKeyID > 0 {
+		args = append(args, *filter.APIKeyID)
+		clauses = append(clauses, "e.api_key_id = $"+itoa(len(args)))
+	}
+	if len(filter.ErrorPhasesAny) > 0 {
+		args = append(args, pq.Array(filter.ErrorPhasesAny))
+		clauses = append(clauses, "e.error_phase = ANY($"+itoa(len(args))+")")
+	}
+	if len(filter.ErrorTypesAny) > 0 {
+		args = append(args, pq.Array(filter.ErrorTypesAny))
+		clauses = append(clauses, "e.error_type = ANY($"+itoa(len(args))+")")
 	}
 	if phase := phaseFilter; phase != "" {
 		args = append(args, phase)
@@ -1101,6 +1293,57 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		args = append(args, like)
 		n := itoa(len(args))
 		clauses = append(clauses, "EXISTS (SELECT 1 FROM users u WHERE u.id = COALESCE(e.user_id, (SELECT ak.user_id FROM api_keys ak WHERE ak.id = e.api_key_id)) AND u.email ILIKE $"+n+")")
+	}
+
+	return "WHERE " + strings.Join(clauses, " AND "), args
+}
+
+// buildUserScopedOpsErrorLogsWhere constructs a strict user-isolated WHERE clause
+// designed to hit idx_ops_error_logs_user_time (user_id, created_at DESC) WHERE user_id IS NOT NULL.
+func buildUserScopedOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
+	clauses := make([]string, 0, 10)
+	args := make([]any, 0, 10)
+	clauses = append(clauses, "1=1")
+	clauses = append(clauses, "COALESCE(e.status_code, 0) >= 400")
+	clauses = append(clauses, "COALESCE(e.is_count_tokens, false) = false")
+
+	if filter.UserID != nil && *filter.UserID > 0 {
+		args = append(args, *filter.UserID)
+		clauses = append(clauses, "e.user_id = $"+itoa(len(args)))
+	} else {
+		clauses = append(clauses, "1=0")
+	}
+	if filter.StartTime != nil && !filter.StartTime.IsZero() {
+		args = append(args, filter.StartTime.UTC())
+		clauses = append(clauses, "e.created_at >= $"+itoa(len(args)))
+	}
+	if filter.EndTime != nil && !filter.EndTime.IsZero() {
+		args = append(args, filter.EndTime.UTC())
+		clauses = append(clauses, "e.created_at < $"+itoa(len(args)))
+	}
+	if filter.APIKeyID != nil && *filter.APIKeyID > 0 {
+		args = append(args, *filter.APIKeyID)
+		clauses = append(clauses, "e.api_key_id = $"+itoa(len(args)))
+	}
+	if model := strings.TrimSpace(filter.Model); model != "" {
+		args = append(args, "%"+escapeOpsLikePattern(model)+"%")
+		clauses = append(clauses, "COALESCE(NULLIF(TRIM(e.requested_model), ''), e.model, '') ILIKE $"+itoa(len(args)))
+	}
+	if len(filter.StatusCodes) > 0 {
+		args = append(args, pq.Array(filter.StatusCodes))
+		clauses = append(clauses, "COALESCE(e.status_code, 0) = ANY($"+itoa(len(args))+")")
+	}
+	if len(filter.ErrorPhasesAny) > 0 {
+		args = append(args, pq.Array(filter.ErrorPhasesAny))
+		clauses = append(clauses, "e.error_phase = ANY($"+itoa(len(args))+")")
+	}
+	if len(filter.ErrorTypesAny) > 0 {
+		args = append(args, pq.Array(filter.ErrorTypesAny))
+		clauses = append(clauses, "e.error_type = ANY($"+itoa(len(args))+")")
+	}
+	if filter.UserCategoryOther {
+		// Matches rows that MapUserErrorCategory maps to "other".
+		clauses = append(clauses, "NOT (LOWER(COALESCE(e.error_phase, '')) IN ('auth', 'routing', 'upstream', 'network', 'internal') OR (LOWER(COALESCE(e.error_phase, '')) = 'request' AND LOWER(COALESCE(e.error_type, '')) IN ('rate_limit_error', 'billing_error', 'subscription_error', 'invalid_request_error')))")
 	}
 
 	return "WHERE " + strings.Join(clauses, " AND "), args

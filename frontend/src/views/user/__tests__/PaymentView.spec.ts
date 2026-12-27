@@ -416,3 +416,226 @@ describe('PaymentView WeChat JSAPI flow', () => {
     expect(window.localStorage.getItem(PAYMENT_RECOVERY_STORAGE_KEY)).toContain('weixin://wxpay/bizpayurl?pr=fallback-native')
   })
 })
+
+describe('PaymentView V10 checkout features', () => {
+  beforeEach(() => {
+    routeState.path = '/purchase'
+    routeState.query = {}
+    routerReplace.mockReset().mockResolvedValue(undefined)
+    routerPush.mockReset().mockResolvedValue(undefined)
+    createOrder.mockReset()
+    refreshUser.mockReset()
+    fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
+    showError.mockReset()
+    showInfo.mockReset()
+    showWarning.mockReset()
+    getCheckoutInfo.mockReset()
+    window.localStorage.clear()
+  })
+
+  it('sanitizes help_text and recharge_bonus_notice Markdown to prevent XSS (V10-T50)', async () => {
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        help_text: 'Safe help <script>alert(1)</script> [docs](https://example.com)',
+        recharge_bonus_notice: '**Bonus!** <img src=x onerror=alert(2)>',
+      },
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const html = wrapper.html()
+    expect(html).not.toContain('<script')
+    expect(html).not.toContain('onerror=')
+    expect(html).toContain('Safe help')
+    expect(html).toContain('<strong>Bonus!</strong>')
+  })
+
+  it('shows empty state gracefully when methods map is empty (V10-T42-FE)', async () => {
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        methods: {},
+      },
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('payment.notAvailable')
+  })
+
+  it('hides subscription tab and blocks ?tab=subscription deep link when subscription_enabled=false (V10-T16-FE)', async () => {
+    routeState.query = { tab: 'subscription' }
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoWithPlansFixture().data,
+        subscription_enabled: false,
+        balance_disabled: false,
+      },
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('payment.tabSubscribe')
+    expect(wrapper.text()).toContain('payment.rechargeAccount')
+    expect(fetchActiveSubscriptions).not.toHaveBeenCalled()
+  })
+
+  it('shows allDisabled empty state when both recharge and subscription are disabled', async () => {
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        subscription_enabled: false,
+        balance_disabled: true,
+      },
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('payment.allDisabled')
+  })
+
+  it('keeps checkoutReady false and blocks submission when initial getCheckoutInfo rejects', async () => {
+    getCheckoutInfo.mockRejectedValueOnce(new Error('checkout load failed'))
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const fixture = checkoutInfoWithPlansFixture().data
+    const vm = wrapper.vm as unknown as {
+      checkout: typeof fixture
+      checkoutReady: boolean
+      canSubmit: boolean
+      canSubmitSubscription: boolean
+      amount: number | null
+      selectedMethod: string
+      selectedPlan: (typeof fixture.plans)[number] | null
+      handleSubmitRecharge: () => Promise<void>
+      confirmSubscribe: () => Promise<void>
+    }
+    expect(showError).toHaveBeenCalledTimes(1)
+    expect(fetchActiveSubscriptions).not.toHaveBeenCalled()
+
+    // Populate a valid recharge amount, payment method, and subscription plan so
+    // checkoutReady === false is genuinely the sole condition blocking submission.
+    vm.checkout.methods = fixture.methods
+    vm.selectedMethod = 'wxpay'
+    vm.amount = 100
+    vm.selectedPlan = fixture.plans[0]
+    await flushPromises()
+
+    expect(vm.selectedPlan).toEqual(fixture.plans[0])
+    expect(vm.selectedMethod).toBe('wxpay')
+    expect(vm.checkoutReady).toBe(false)
+    expect(vm.canSubmit).toBe(false)
+    expect(vm.canSubmitSubscription).toBe(false)
+
+    await vm.handleSubmitRecharge()
+    await vm.confirmSubscribe()
+    expect(createOrder).not.toHaveBeenCalled()
+
+    // Sanity check: flipping checkoutReady alone enables both submit gates.
+    vm.checkoutReady = true
+    await flushPromises()
+    expect(vm.canSubmit).toBe(true)
+    expect(vm.canSubmitSubscription).toBe(true)
+  })
+
+  it('resets checkoutReady to false and blocks submission when reload getCheckoutInfo rejects after prior success', async () => {
+    routeState.query = { tab: 'subscription', group: '3' }
+    getCheckoutInfo
+      .mockResolvedValueOnce(checkoutInfoWithPlansFixture())
+      .mockRejectedValueOnce(new Error('checkout reload failed'))
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      checkoutReady: boolean
+      canSubmit: boolean
+      canSubmitSubscription: boolean
+      amount: number | null
+      selectedMethod: string
+      selectedPlan: { id: number } | null
+      loadCheckoutInfo: () => Promise<void>
+      handleSubmitRecharge: () => Promise<void>
+      confirmSubscribe: () => Promise<void>
+    }
+    vm.amount = 100
+    await flushPromises()
+
+    expect(vm.checkoutReady).toBe(true)
+    expect(vm.selectedPlan?.id).toBe(7)
+    expect(vm.selectedMethod).toBe('wxpay')
+    expect(vm.canSubmit).toBe(true)
+    expect(vm.canSubmitSubscription).toBe(true)
+
+    // Reload fails -> checkoutReady MUST flip back to false and block both submit paths
+    // even while the previously selected plan, method, and amount remain populated.
+    await vm.loadCheckoutInfo()
+    await flushPromises()
+
+    expect(showError).toHaveBeenCalledTimes(1)
+    expect(vm.selectedPlan?.id).toBe(7)
+    expect(vm.selectedMethod).toBe('wxpay')
+    expect(vm.checkoutReady).toBe(false)
+    expect(vm.canSubmit).toBe(false)
+    expect(vm.canSubmitSubscription).toBe(false)
+
+    await vm.handleSubmitRecharge()
+    await vm.confirmSubscribe()
+    expect(createOrder).not.toHaveBeenCalled()
+  })
+})

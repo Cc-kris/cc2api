@@ -1,6 +1,9 @@
 package service
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type OpsSystemLog struct {
 	ID              int64          `json:"id"`
@@ -60,6 +63,8 @@ type OpsErrorLog struct {
 	UserID    *int64 `json:"user_id"`
 	UserEmail string `json:"user_email"`
 	APIKeyID  *int64 `json:"api_key_id"`
+	// APIKeyName is the joined API key name when available.
+	APIKeyName string `json:"api_key_name,omitempty"`
 	// APIKeyLastFour is the only API key material exposed to operators.
 	APIKeyLastFour string `json:"api_key_last_four,omitempty"`
 	AccountID      *int64 `json:"account_id"`
@@ -76,6 +81,7 @@ type OpsErrorLog struct {
 	RequestedModel   string `json:"requested_model"`
 	UpstreamModel    string `json:"upstream_model"`
 	RequestType      *int16 `json:"request_type"`
+	DurationMs       *int64 `json:"duration_ms,omitempty"`
 }
 
 type OpsErrorLogDetail struct {
@@ -113,6 +119,17 @@ type OpsErrorLogFilter struct {
 	GroupID   *int64
 	AccountID *int64
 	UserID    *int64
+	APIKeyID  *int64
+
+	// UserScoped enforces end-user isolation on ops_error_logs:
+	// strict e.user_id = $N (hits idx_ops_error_logs_user_time), client status >= 400,
+	// excludes count_tokens probes, matches only requested_model/model, and ignores
+	// admin-only dimensions (account_id, group_id, query, user_query, phase, owner, source).
+	UserScoped bool
+
+	ErrorPhasesAny    []string
+	ErrorTypesAny     []string
+	UserCategoryOther bool
 
 	StatusCodes      []int
 	StatusCodesOther bool
@@ -138,8 +155,16 @@ type OpsErrorLogFilter struct {
 	ClientFailed      *bool
 	ErrorResult       string
 
-	Page     int
-	PageSize int
+	Page      int
+	PageSize  int
+	SortBy    string
+	SortOrder string
+}
+
+// SetSort normalizes raw sort_by/sort_order query values into the filter.
+func (f *OpsErrorLogFilter) SetSort(sortBy, sortOrder string) {
+	f.SortBy = strings.TrimSpace(sortBy)
+	f.SortOrder = strings.TrimSpace(sortOrder)
 }
 
 type OpsErrorLogList struct {

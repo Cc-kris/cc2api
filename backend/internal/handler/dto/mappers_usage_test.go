@@ -124,8 +124,7 @@ func TestUsageLogFromService_IncludesServiceTierForUserAndAdmin(t *testing.T) {
 	require.Equal(t, serviceTier, *userDTO.ServiceTier)
 	require.NotNil(t, userDTO.InboundEndpoint)
 	require.Equal(t, inboundEndpoint, *userDTO.InboundEndpoint)
-	require.NotNil(t, userDTO.UpstreamEndpoint)
-	require.Equal(t, upstreamEndpoint, *userDTO.UpstreamEndpoint)
+	require.Nil(t, userDTO.UpstreamEndpoint, "upstream_endpoint must not be exposed to regular users")
 	require.NotNil(t, adminDTO.ServiceTier)
 	require.Equal(t, serviceTier, *adminDTO.ServiceTier)
 	require.NotNil(t, adminDTO.InboundEndpoint)
@@ -242,4 +241,135 @@ func TestUsageLogFromService_PreservesHistoricalMissingImageSize(t *testing.T) {
 
 func f64Ptr(value float64) *float64 {
 	return &value
+}
+
+func TestUsageLogFromService_HidesInternalMappedReasoningEffortAndExposesLongContext(t *testing.T) {
+	t.Parallel()
+
+	mappedEffort := "xhigh"
+	requestedEffort := "low"
+	logMapped := &service.UsageLog{
+		RequestID:                 "req_effort_mapped",
+		Model:                     "gpt-5.4",
+		ReasoningEffort:           &mappedEffort,
+		RequestedReasoningEffort:  &requestedEffort,
+		LongContextBillingApplied: true,
+	}
+	userDTO := UsageLogFromService(logMapped)
+	adminDTO := UsageLogFromServiceAdmin(logMapped)
+	require.NotNil(t, userDTO.ReasoningEffort)
+	require.Equal(t, "low", *userDTO.ReasoningEffort)
+	require.True(t, userDTO.LongContextBillingApplied)
+	require.NotNil(t, adminDTO.ReasoningEffort)
+	require.Equal(t, "low", *adminDTO.ReasoningEffort)
+	require.NotNil(t, adminDTO.UpstreamReasoningEffort)
+	require.Equal(t, "xhigh", *adminDTO.UpstreamReasoningEffort)
+	require.True(t, adminDTO.LongContextBillingApplied)
+
+	userJSON, err := json.Marshal(userDTO)
+	require.NoError(t, err)
+	require.Contains(t, string(userJSON), `"reasoning_effort":"low"`)
+	require.NotContains(t, string(userJSON), "upstream_reasoning_effort")
+	require.NotContains(t, string(userJSON), "xhigh")
+
+	// When requested and forwarded match, upstream_reasoning_effort is omitted.
+	sameEffort := "high"
+	logSame := &service.UsageLog{
+		RequestID:                "req_effort_same",
+		Model:                    "gpt-5.4",
+		ReasoningEffort:          &sameEffort,
+		RequestedReasoningEffort: &sameEffort,
+	}
+	adminSame := UsageLogFromServiceAdmin(logSame)
+	require.NotNil(t, adminSame.ReasoningEffort)
+	require.Equal(t, "high", *adminSame.ReasoningEffort)
+	require.Nil(t, adminSame.UpstreamReasoningEffort)
+}
+
+func TestSanitizeUserErrorMessage_RedactsAndTruncates(t *testing.T) {
+	t.Parallel()
+
+	raw := `  failed: Bearer sk-1234567890abcdef token=my_secret_value {"api_key":"json_key_123","password":"pw","account_id":888,"channel_name":"priv-chan"} account_id=777 channel_id=55 upstream_url=https://internal.svc/v1`
+	got := SanitizeUserErrorMessage(raw)
+	for _, secret := range []string{"sk-1234567890abcdef", "my_secret_value", "json_key_123", `"pw"`, "888", "priv-chan", "777", "55", "internal.svc"} {
+		require.NotContains(t, got, secret)
+	}
+	require.Contains(t, got, "[REDACTED]")
+
+	long := make([]rune, 400)
+	for i := range long {
+		long[i] = '中'
+	}
+	trunc := SanitizeUserErrorMessage(string(long))
+	require.LessOrEqual(t, len([]rune(trunc)), 300)
+}
+
+func TestUserErrorRequestFromService_EnforcesWhitelistAndGenericInternalMessages(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		phase       string
+		errType     string
+		adminCat    string
+		rawMsg      string
+		wantCat     string
+		wantGeneric string
+	}{
+		{
+			name:        "upstream returns generic message and ignores admin category",
+			phase:       "upstream",
+			errType:     "api_error",
+			adminCat:    "account_pool",
+			rawMsg:      "account=99 upstream 502 from internal.host",
+			wantCat:     "upstream",
+			wantGeneric: "Upstream service error, please try again later",
+		},
+		{
+			name:        "internal returns generic message",
+			phase:       "internal",
+			errType:     "panic",
+			adminCat:    "platform_error",
+			rawMsg:      "sql: connection refused 10.0.0.1:5432",
+			wantCat:     "internal",
+			wantGeneric: "Internal server error, please try again later",
+		},
+		{
+			name:        "routing returns service_unavailable generic message",
+			phase:       "routing",
+			errType:     "no_available_account",
+			adminCat:    "account_pool",
+			rawMsg:      "no active account in channel_id=12",
+			wantCat:     "service_unavailable",
+			wantGeneric: "Service temporarily unavailable, please try again later",
+		},
+		{
+			name:     "request rate_limit ignores admin category and sanitizes message",
+			phase:    "request",
+			errType:  "rate_limit_error",
+			adminCat: "business_limited",
+			rawMsg:   `rate limited for {"token":"secret123"}`,
+			wantCat:  "rate_limit",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := UserErrorRequestFromService(&service.OpsErrorLog{
+				ID:               1,
+				Phase:            tc.phase,
+				Type:             tc.errType,
+				ErrorCategory:    tc.adminCat,
+				StatusCode:       503,
+				ClientStatusCode: 429,
+				Message:          tc.rawMsg,
+			})
+			require.NotNil(t, got)
+			require.Equal(t, tc.wantCat, got.ErrorCategory)
+			require.Equal(t, 429, got.StatusCode, "must strictly use ClientStatusCode without upstream fallback")
+			if tc.wantGeneric != "" {
+				require.Equal(t, tc.wantGeneric, got.Message)
+			} else {
+				require.NotContains(t, got.Message, "secret123")
+			}
+		})
+	}
 }

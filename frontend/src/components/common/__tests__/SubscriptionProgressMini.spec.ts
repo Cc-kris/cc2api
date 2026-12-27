@@ -11,6 +11,7 @@ const storeState = reactive({
 })
 
 vi.mock('@/stores', () => ({
+  useAppStore: () => ({ subscriptionEnabled: true }),
   useSubscriptionStore: () => storeState,
 }))
 

@@ -1,5 +1,38 @@
 export const DEFAULT_PAYMENT_CURRENCY = 'CNY'
 
+const KNOWN_CURRENCY_SYMBOLS: Record<string, string> = {
+  USD: '$',
+  CNY: '¥',
+  JPY: '¥',
+  EUR: '€',
+  GBP: '£',
+  HKD: 'HK$',
+  SGD: 'S$',
+  TWD: 'NT$',
+  KRW: '₩',
+  AUD: 'A$',
+  CAD: 'C$',
+}
+
+export function currencySymbol(currency?: string | null): string {
+  const code = String(currency || '').trim().toUpperCase()
+  const resolved = /^[A-Z]{3}$/.test(code) ? code : 'USD'
+  if (KNOWN_CURRENCY_SYMBOLS[resolved]) {
+    return KNOWN_CURRENCY_SYMBOLS[resolved]
+  }
+  try {
+    const parts = new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: resolved,
+      currencyDisplay: 'narrowSymbol',
+    }).formatToParts(0)
+    const symbolPart = parts.find((p) => p.type === 'currency')
+    return symbolPart?.value || `${resolved} `
+  } catch {
+    return '$'
+  }
+}
+
 export function normalizePaymentCurrency(currency?: string | null): string {
   const normalized = String(currency || '').trim().toUpperCase()
   return /^[A-Z]{3}$/.test(normalized) ? normalized : DEFAULT_PAYMENT_CURRENCY

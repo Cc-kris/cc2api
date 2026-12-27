@@ -367,24 +367,26 @@ func (h *UsageHandler) SearchUsers(c *gin.Context) {
 		return
 	}
 
-	// Limit to 30 results
-	users, _, err := h.adminService.ListUsers(c.Request.Context(), 1, 30, service.UserListFilters{Search: keyword}, "email", "asc")
+	// Limit to 30 results (include soft-deleted users for historical usage lookup)
+	users, _, err := h.adminService.ListUsers(c.Request.Context(), 1, 30, service.UserListFilters{Search: keyword, IncludeDeleted: true}, "email", "asc")
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	// Return simplified user list (only id and email)
+	// Return simplified user list (only id, email, and deleted flag)
 	type SimpleUser struct {
-		ID    int64  `json:"id"`
-		Email string `json:"email"`
+		ID      int64  `json:"id"`
+		Email   string `json:"email"`
+		Deleted bool   `json:"deleted"`
 	}
 
 	result := make([]SimpleUser, len(users))
 	for i, u := range users {
 		result[i] = SimpleUser{
-			ID:    u.ID,
-			Email: u.Email,
+			ID:      u.ID,
+			Email:   u.Email,
+			Deleted: u.DeletedAt != nil,
 		}
 	}
 
@@ -394,13 +396,13 @@ func (h *UsageHandler) SearchUsers(c *gin.Context) {
 // SearchAPIKeys handles searching API keys by user
 // GET /api/v1/admin/usage/search-api-keys
 func (h *UsageHandler) SearchAPIKeys(c *gin.Context) {
-	userIDStr := c.Query("user_id")
+	userIDStr, hasUserID := c.GetQuery("user_id")
 	keyword := c.Query("q")
 
 	var userID int64
-	if userIDStr != "" {
-		id, err := strconv.ParseInt(userIDStr, 10, 64)
-		if err != nil {
+	if hasUserID {
+		id, err := strconv.ParseInt(strings.TrimSpace(userIDStr), 10, 64)
+		if err != nil || id <= 0 {
 			response.BadRequest(c, "Invalid user_id")
 			return
 		}

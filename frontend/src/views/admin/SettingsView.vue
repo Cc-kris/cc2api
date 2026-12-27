@@ -8,6 +8,26 @@
         ></div>
       </div>
 
+      <!-- Load Error State -->
+      <div
+        v-else-if="loadFailed"
+        class="card flex flex-col items-center justify-center gap-4 p-8 text-center"
+        role="alert"
+        data-testid="settings-load-error"
+      >
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+          {{ t('admin.settings.failedToLoad') }}
+        </p>
+        <button
+          type="button"
+          class="btn btn-primary"
+          data-testid="settings-retry-btn"
+          @click="loadSettings"
+        >
+          {{ t('common.retry') }}
+        </button>
+      </div>
+
       <!-- Settings Form -->
       <form v-else @submit.prevent="saveSettings" class="space-y-6" novalidate>
         <!-- Tab Navigation -->
@@ -5995,6 +6015,24 @@
                 </div>
                 <Toggle v-model="form.hide_ccs_import_button" />
               </div>
+
+              <!-- Compact Home Enabled -->
+              <div
+                class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700"
+              >
+                <div>
+                  <label class="font-medium text-gray-900 dark:text-white">{{
+                    t("admin.settings.site.compactHomeEnabled")
+                  }}</label>
+                  <p class="text-sm text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.site.compactHomeEnabledHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  v-model="form.compact_home_enabled"
+                  data-testid="toggle-compact-home"
+                />
+              </div>
             </div>
           </div>
 
@@ -6166,6 +6204,24 @@
                     ></textarea>
                     <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
                       {{ t("admin.settings.customMenu.markdownContentHint") }}
+                    </p>
+                  </div>
+
+                  <!-- Hide Open in New Tab Button -->
+                  <div class="sm:col-span-2">
+                    <label
+                      class="inline-flex cursor-pointer items-center gap-2 text-sm text-gray-700 dark:text-gray-300"
+                    >
+                      <input
+                        v-model="item.hide_open_button"
+                        type="checkbox"
+                        class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500 dark:bg-dark-700"
+                        :data-testid="`custom-menu-hide-open-button-${index}`"
+                      />
+                      <span>{{ t("admin.settings.customMenu.hideOpenButton") }}</span>
+                    </label>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.customMenu.hideOpenButtonHint") }}
                     </p>
                   </div>
 
@@ -6746,6 +6802,51 @@
           </div>
         </div>
 
+        <div class="card">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.features.allowUserViewErrorRequests.title') }}
+            </h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.features.allowUserViewErrorRequests.description') }}
+            </p>
+          </div>
+          <div class="space-y-5 p-6">
+            <div class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.allowUserViewErrorRequests.enabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.allowUserViewErrorRequests.enabledHint') }}
+                </p>
+              </div>
+              <Toggle
+                v-model="form.allow_user_view_error_requests"
+                data-testid="toggle-allow-user-view-error-requests"
+              />
+            </div>
+
+            <div class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.usageIpGeo.enabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.usageIpGeo.enabledHint') }}
+                </p>
+                <p class="mt-1 text-xs text-amber-700 dark:text-amber-300">
+                  {{ t('admin.settings.features.usageIpGeo.privacyHint') }}
+                </p>
+              </div>
+              <Toggle
+                v-model="form.usage_ip_geo_enabled"
+                data-testid="toggle-usage-ip-geo-enabled"
+              />
+            </div>
+          </div>
+        </div>
+
         <div class="card" data-testid="sales-pricing-resolver-settings">
           <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
             <div class="flex flex-wrap items-center justify-between gap-3">
@@ -6872,6 +6973,18 @@
                 </p>
               </div>
               <Toggle v-model="form.available_channels_enabled" />
+            </div>
+
+            <div class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700">
+              <div>
+                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.features.subscriptionEnabled') }}
+                </label>
+                <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.subscriptionEnabledHint') }}
+                </p>
+              </div>
+              <Toggle v-model="form.subscription_enabled" data-testid="toggle-subscription-enabled" />
             </div>
           </div>
         </div>
@@ -7041,6 +7154,18 @@
                 <p class="mt-1 text-xs text-gray-400">
                   {{ t('admin.settings.features.affiliate.perInviteeCapDesc') }}
                 </p>
+              </div>
+
+              <div class="flex items-center justify-between">
+                <div>
+                  <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t('admin.settings.features.affiliate.adminRechargeEnabled') }}
+                  </label>
+                  <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.settings.features.affiliate.adminRechargeEnabledHint') }}
+                  </p>
+                </div>
+                <Toggle v-model="form.affiliate_admin_recharge_enabled" data-testid="toggle-affiliate-admin-recharge" />
               </div>
 
               <!-- 专属用户管理 -->
@@ -7511,9 +7636,10 @@
                           ) || 1
                       "
                       type="number"
-                      step="0.01"
-                      min="0.01"
+                      step="0.000001"
+                      min="0.000001"
                       class="input"
+                      data-testid="payment-balance-recharge-multiplier"
                     />
                     <p class="mt-0.5 text-xs text-gray-400">
                       {{
@@ -7527,10 +7653,9 @@
                     >
                       {{
                         t("admin.settings.payment.balanceRechargePreview", {
-                          usd: (
-                            Number(form.payment_balance_recharge_multiplier) ||
-                            1
-                          ).toFixed(2),
+                          usd: formatRechargeMultiplierPreview(
+                            form.payment_balance_recharge_multiplier,
+                          ),
                         })
                       }}
                     </p>
@@ -7744,7 +7869,48 @@
                       }}</span>
                     </div>
                   </div>
+                  <div>
+                    <label class="input-label">{{
+                      t("admin.settings.payment.alipayMobilePrecreateDeepLink")
+                    }}</label>
+                    <div class="flex items-center gap-2">
+                      <Toggle
+                        v-model="form.payment_alipay_mobile_precreate_deep_link"
+                        data-testid="toggle-alipay-mobile-deep-link"
+                      />
+                      <span class="text-sm text-gray-500 dark:text-gray-400">{{
+                        t("admin.settings.payment.alipayMobilePrecreateDeepLinkHint")
+                      }}</span>
+                    </div>
+                  </div>
+                  <div>
+                    <label class="input-label">{{
+                      t("admin.settings.payment.subscriptionCnyConversion")
+                    }}</label>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <Toggle
+                        v-model="form.payment_subscription_cny_conversion_enabled"
+                        data-testid="toggle-subscription-cny-conversion"
+                      />
+                      <span class="text-sm text-gray-500 dark:text-gray-400">{{
+                        t("admin.settings.payment.subscriptionCnyConversionHint")
+                      }}</span>
+                      <router-link
+                        to="/admin/finance"
+                        class="text-xs font-medium text-primary-600 hover:underline dark:text-primary-400"
+                      >
+                        {{ t("payment.admin.manageFxRatesLink") }} &rarr;
+                      </router-link>
+                    </div>
+                  </div>
                 </div>
+                <!-- Recharge Bonus / Discount Tier Editor -->
+                <RechargeBonusTierEditor
+                  v-model:mode="form.payment_recharge_bonus_mode"
+                  v-model:tiers="form.payment_recharge_bonus_tiers"
+                  v-model:notice="form.payment_recharge_bonus_notice"
+                  @validation-change="rechargeBonusValidationError = $event"
+                />
                 <!-- Row 4: Enabled payment types (provider badges like sub2apipay) -->
                 <div>
                   <label class="input-label">{{
@@ -8337,8 +8503,12 @@
           <BackupSettings />
         </div>
 
-        <!-- Save Button -->
-        <div v-show="activeTab !== 'backup'" class="flex justify-end">
+        <!-- Sticky Save Bar -->
+        <div
+          v-show="activeTab !== 'backup'"
+          data-testid="settings-sticky-save-bar"
+          class="sticky bottom-4 z-20 flex justify-end rounded-2xl border border-gray-200/80 bg-white/90 px-4 py-3 shadow-lg backdrop-blur-md dark:border-dark-700/80 dark:bg-dark-800/90"
+        >
           <button
             type="submit"
             :disabled="saving || loadFailed"
@@ -8454,6 +8624,8 @@ import Select from "@/components/common/Select.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import PaymentProviderList from "@/components/payment/PaymentProviderList.vue";
 import PaymentProviderDialog from "@/components/payment/PaymentProviderDialog.vue";
+import RechargeBonusTierEditor from "@/components/admin/payment/RechargeBonusTierEditor.vue";
+import type { RechargeBonusMode, RechargeBonusTier } from "@/types/payment";
 import GroupBadge from "@/components/common/GroupBadge.vue";
 import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
@@ -8622,6 +8794,7 @@ const { copyToClipboard } = useClipboard();
 
 const loading = ref(true);
 const loadFailed = ref(false);
+const hasLoadedOnce = ref(false);
 const saving = ref(false);
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
@@ -8809,12 +8982,30 @@ type SettingsForm = Omit<
   account_scheduling_thresholds: Record<string, number>;
   // 系统全局平台限额 map；form 内始终归一化为全平台对象（模板非空绑定依赖此不变量）
   default_platform_quotas: DefaultPlatformQuotasMap;
+  subscription_enabled: boolean;
+  compact_home_enabled: boolean;
+  allow_user_view_error_requests: boolean;
+  usage_ip_geo_enabled: boolean;
+  affiliate_admin_recharge_enabled: boolean;
+  payment_subscription_cny_conversion_enabled: boolean;
+  payment_alipay_mobile_precreate_deep_link: boolean;
+  payment_recharge_bonus_mode: RechargeBonusMode;
+  payment_recharge_bonus_tiers: RechargeBonusTier[];
+  payment_recharge_bonus_notice: string;
 };
 
 // Only render already-normalized rows: a late catalog update must not create
 // template bindings to platform entries that do not exist yet.
 function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] {
   return listQuotaPlatformIds().filter((platform) => !!map?.[platform]);
+}
+
+const rechargeBonusValidationError = ref("");
+
+function formatRechargeMultiplierPreview(value: unknown): string {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) return "1";
+  return Number(numeric.toFixed(6)).toString();
 }
 
 const form = reactive<SettingsForm>({
@@ -8844,6 +9035,7 @@ const form = reactive<SettingsForm>({
   affiliate_rebate_freeze_hours: 0,
   affiliate_rebate_duration_days: 0,
   affiliate_rebate_per_invitee_cap: 0,
+  affiliate_admin_recharge_enabled: false,
   default_concurrency: 1,
   default_subscriptions: [],
   force_email_on_third_party_signup: false,
@@ -8855,6 +9047,7 @@ const form = reactive<SettingsForm>({
   contact_info: "",
   doc_url: "",
   home_content: "",
+  compact_home_enabled: false,
   backend_mode_enabled: false,
   hide_ccs_import_button: false,
   payment_enabled: false,
@@ -8867,7 +9060,11 @@ const form = reactive<SettingsForm>({
   payment_order_timeout_minutes: 30,
   payment_balance_disabled: false,
   payment_balance_recharge_multiplier: 1,
+  payment_subscription_cny_conversion_enabled: false,
   payment_recharge_fee_rate: 0,
+  payment_recharge_bonus_mode: "bonus" as RechargeBonusMode,
+  payment_recharge_bonus_tiers: [] as RechargeBonusTier[],
+  payment_recharge_bonus_notice: "",
   payment_enabled_types: [],
   payment_help_image_url: "",
   payment_help_text: "",
@@ -8880,6 +9077,7 @@ const form = reactive<SettingsForm>({
   payment_cancel_rate_limit_unit: "day",
   payment_cancel_rate_limit_window_mode: "rolling",
   payment_alipay_force_qrcode: false,
+  payment_alipay_mobile_precreate_deep_link: false,
   table_default_page_size: tablePageSizeDefault,
   table_page_size_options: [10, 20, 50, 100],
   custom_menu_items: [] as Array<{
@@ -8891,6 +9089,7 @@ const form = reactive<SettingsForm>({
     content_md?: string;
     visibility: "user" | "admin";
     sort_order: number;
+    hide_open_button?: boolean;
   }>,
   custom_endpoints: [] as Array<{
     name: string;
@@ -9077,6 +9276,7 @@ const form = reactive<SettingsForm>({
   channel_monitor_health_minimum_sample: 10,
   // Available Channels feature switch
   available_channels_enabled: false,
+  subscription_enabled: true,
   model_square_enabled: false,
   openai_remote_compaction_v2_enabled: true,
   group_usage_rollup_enabled: true,
@@ -9084,6 +9284,9 @@ const form = reactive<SettingsForm>({
   openai_team_linked_resolver_enabled: true,
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: false,
+  // Usage error visibility & IP geo lookup switches
+  allow_user_view_error_requests: false,
+  usage_ip_geo_enabled: false,
 });
 
 const confirmedOpenAIRemoteCompactionV2Enabled = ref(true);
@@ -9783,6 +9986,7 @@ function addMenuItem() {
     content_md: "",
     visibility: "user",
     sort_order: form.custom_menu_items.length,
+    hide_open_button: false,
   });
 }
 
@@ -10009,8 +10213,10 @@ const tencentCaptchaLinks = computed(() =>
 );
 
 async function loadSettings(): Promise<boolean> {
-  loading.value = true;
-  loadFailed.value = false;
+  if (!hasLoadedOnce.value) {
+    loading.value = true;
+    loadFailed.value = false;
+  }
   try {
     const settings = await adminAPI.settings.getSettings();
     settings.payment_load_balance_strategy =
@@ -10021,6 +10227,15 @@ async function loadSettings(): Promise<boolean> {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    form.payment_recharge_bonus_mode =
+      settings.payment_recharge_bonus_mode === "discount" ? "discount" : "bonus";
+    form.payment_recharge_bonus_tiers = Array.isArray(settings.payment_recharge_bonus_tiers)
+      ? settings.payment_recharge_bonus_tiers.map((tier) => ({
+          min_amount: Number(tier.min_amount) || 0,
+          bonus_percent: Number(tier.bonus_percent) || 0,
+        }))
+      : [];
+    form.payment_recharge_bonus_notice = settings.payment_recharge_bonus_notice || "";
     confirmedOpenAIRemoteCompactionV2Enabled.value =
       settings.openai_remote_compaction_v2_enabled !== false;
     confirmedGroupUsageRollupEnabled.value =
@@ -10164,9 +10379,13 @@ async function loadSettings(): Promise<boolean> {
 
     // Load web search emulation config separately
     await loadWebSearchConfig();
+    hasLoadedOnce.value = true;
+    loadFailed.value = false;
     return true;
   } catch (error: unknown) {
-    loadFailed.value = true;
+    if (!hasLoadedOnce.value) {
+      loadFailed.value = true;
+    }
     appStore.showError(
       extractApiErrorMessage(error, t("admin.settings.failedToLoad")),
     );
@@ -10493,6 +10712,19 @@ async function saveSettings() {
       );
       return;
     }
+    if (rechargeBonusValidationError.value) {
+      appStore.showError(rechargeBonusValidationError.value);
+      return;
+    }
+    const rechargeMultVal = Number(form.payment_balance_recharge_multiplier) || 1;
+    if (
+      !Number.isFinite(rechargeMultVal) ||
+      rechargeMultVal <= 0 ||
+      Math.abs(rechargeMultVal * 1e6 - Math.round(rechargeMultVal * 1e6)) > 1e-6
+    ) {
+      appStore.showError(t("admin.settings.payment.balanceRechargeMultiplierInvalid"));
+      return;
+    }
     // Validate URL fields — novalidate disables browser-native checks, so we validate here
     const isValidHttpUrl = (url: string): boolean => {
       if (!url) return true;
@@ -10546,6 +10778,7 @@ async function saveSettings() {
       affiliate_rebate_freeze_hours: Math.max(0, Math.min(720, Number(form.affiliate_rebate_freeze_hours) || 0)),
       affiliate_rebate_duration_days: Math.max(0, Math.min(3650, Math.floor(Number(form.affiliate_rebate_duration_days) || 0))),
       affiliate_rebate_per_invitee_cap: Math.max(0, Number(form.affiliate_rebate_per_invitee_cap) || 0),
+      affiliate_admin_recharge_enabled: Boolean(form.affiliate_admin_recharge_enabled),
       default_concurrency: form.default_concurrency,
       default_subscriptions: normalizedDefaultSubscriptions,
       force_email_on_third_party_signup: form.force_email_on_third_party_signup,
@@ -10557,11 +10790,15 @@ async function saveSettings() {
       contact_info: form.contact_info,
       doc_url: form.doc_url,
       home_content: form.home_content,
+      compact_home_enabled: Boolean(form.compact_home_enabled),
       backend_mode_enabled: form.backend_mode_enabled,
       hide_ccs_import_button: form.hide_ccs_import_button,
       table_default_page_size: form.table_default_page_size,
       table_page_size_options: form.table_page_size_options,
-      custom_menu_items: form.custom_menu_items,
+      custom_menu_items: form.custom_menu_items.map((item) => ({
+        ...item,
+        hide_open_button: item.hide_open_button === true,
+      })),
       custom_endpoints: form.custom_endpoints,
       frontend_url: form.frontend_url,
       smtp_host: form.smtp_host,
@@ -10741,7 +10978,15 @@ async function saveSettings() {
       payment_balance_disabled: form.payment_balance_disabled,
       payment_balance_recharge_multiplier:
         Number(form.payment_balance_recharge_multiplier) || 1,
+      payment_subscription_cny_conversion_enabled:
+        Boolean(form.payment_subscription_cny_conversion_enabled),
       payment_recharge_fee_rate: Number(form.payment_recharge_fee_rate) || 0,
+      payment_recharge_bonus_mode: form.payment_recharge_bonus_mode,
+      payment_recharge_bonus_tiers: form.payment_recharge_bonus_tiers.map((tier) => ({
+        min_amount: Number(tier.min_amount) || 0,
+        bonus_percent: Number(tier.bonus_percent) || 0,
+      })),
+      payment_recharge_bonus_notice: form.payment_recharge_bonus_notice || "",
       payment_enabled_types: form.payment_enabled_types,
       payment_load_balance_strategy: form.payment_load_balance_strategy,
       payment_product_name_prefix: form.payment_product_name_prefix,
@@ -10757,6 +11002,7 @@ async function saveSettings() {
       payment_cancel_rate_limit_window_mode:
         form.payment_cancel_rate_limit_window_mode,
       payment_alipay_force_qrcode: form.payment_alipay_force_qrcode,
+      payment_alipay_mobile_precreate_deep_link: Boolean(form.payment_alipay_mobile_precreate_deep_link),
       openai_advanced_scheduler_enabled: form.openai_advanced_scheduler_enabled,
       account_scheduling_thresholds: { ...form.account_scheduling_thresholds },
       // 余额、订阅到期与账号限额通知
@@ -10785,12 +11031,15 @@ async function saveSettings() {
       ),
       // Existing Available Channels feature switch
       available_channels_enabled: form.available_channels_enabled,
+      subscription_enabled: Boolean(form.subscription_enabled),
       // Dedicated Model Square feature switch
       model_square_enabled: form.model_square_enabled,
       openai_remote_compaction_v2_enabled: form.openai_remote_compaction_v2_enabled,
       group_usage_rollup_enabled: form.group_usage_rollup_enabled,
       // Affiliate (邀请返利) feature switch
       affiliate_enabled: form.affiliate_enabled,
+      allow_user_view_error_requests: Boolean(form.allow_user_view_error_requests),
+      usage_ip_geo_enabled: Boolean(form.usage_ip_geo_enabled),
     };
 
     // 仅当 openai_fast_policy_settings 已成功从后端加载时才回写，

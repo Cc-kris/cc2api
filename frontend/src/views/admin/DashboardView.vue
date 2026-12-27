@@ -332,12 +332,49 @@
 
           <!-- User Usage Trend (Full Width) -->
           <div class="card p-4">
-            <h3 class="mb-4 text-sm font-semibold text-gray-900 dark:text-white">
-              {{ t('admin.dashboard.recentUsage') }} (Top 12)
-            </h3>
+            <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+                {{ t('admin.dashboard.recentUsage') }} (Top 12)
+              </h3>
+              <div
+                class="inline-flex rounded-lg bg-gray-100 p-0.5 dark:bg-dark-700"
+                role="group"
+                data-test="user-trend-metric-toggle"
+              >
+                <button
+                  type="button"
+                  class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                  :class="userTrendMetric === 'tokens'
+                    ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-600 dark:text-white'
+                    : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'"
+                  data-test="user-trend-metric-tokens"
+                  @click="setUserTrendMetric('tokens')"
+                >
+                  {{ t('admin.dashboard.metricTokens') }}
+                </button>
+                <button
+                  type="button"
+                  class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                  :class="userTrendMetric === 'actual_cost'
+                    ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-600 dark:text-white'
+                    : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'"
+                  data-test="user-trend-metric-actual-cost"
+                  @click="setUserTrendMetric('actual_cost')"
+                >
+                  {{ t('admin.dashboard.metricActualCost') }}
+                </button>
+              </div>
+            </div>
             <div class="h-64">
               <div v-if="userTrendLoading" class="flex h-full items-center justify-center">
                 <LoadingSpinner size="md" />
+              </div>
+              <div
+                v-else-if="userTrendError"
+                class="flex h-full items-center justify-center text-sm text-red-600 dark:text-red-400"
+                data-test="user-trend-error"
+              >
+                {{ t('admin.dashboard.failedToLoad') }}
               </div>
               <Line v-else-if="userTrendChartData" :data="userTrendChartData" :options="lineOptions" />
               <div
@@ -418,6 +455,8 @@ const businessMetricsError = ref(false)
 const trendData = ref<TrendDataPoint[]>([])
 const modelStats = ref<ModelStat[]>([])
 const userTrend = ref<UserUsageTrendPoint[]>([])
+const userTrendMetric = ref<'tokens' | 'actual_cost'>('tokens')
+const userTrendError = ref(false)
 const rankingItems = ref<UserSpendingRankingItem[]>([])
 const rankingTotalActualCost = ref(0)
 const rankingTotalRequests = ref(0)
@@ -496,7 +535,10 @@ const lineOptions = computed(() => ({
       },
       callbacks: {
         label: (context: any) => {
-          return `${context.dataset.label}: ${formatTokens(context.raw)}`
+          const formatted = userTrendMetric.value === 'actual_cost'
+            ? `$${formatCost(Number(context.raw))}`
+            : formatTokens(context.raw)
+          return `${context.dataset.label}: ${formatted}`
         }
       }
     }
@@ -522,7 +564,11 @@ const lineOptions = computed(() => ({
         font: {
           size: 10
         },
-        callback: (value: string | number) => formatTokens(Number(value))
+        callback: (value: string | number) => (
+          userTrendMetric.value === 'actual_cost'
+            ? `$${formatCost(Number(value))}`
+            : formatTokens(Number(value))
+        )
       }
     }
   }
@@ -658,16 +704,19 @@ const userTrendChartData = computed(() => {
   }
 
   // Group by user_id to avoid merging different users with the same display name
-  const userGroups = new Map<number, { name: string; data: Map<string, number> }>()
+  const userGroups = new Map<number, { name: string; total: number; data: Map<string, number> }>()
   const allDates = new Set<string>()
 
   userTrend.value.forEach((point) => {
     allDates.add(point.date)
     const key = point.user_id
     if (!userGroups.has(key)) {
-      userGroups.set(key, { name: getDisplayName(point), data: new Map() })
+      userGroups.set(key, { name: getDisplayName(point), total: 0, data: new Map() })
     }
-    userGroups.get(key)!.data.set(point.date, point.tokens)
+    const value = userTrendMetric.value === 'actual_cost' ? (point.actual_cost ?? 0) : point.tokens
+    const group = userGroups.get(key)!
+    group.data.set(point.date, value)
+    group.total += value
   })
 
   const sortedDates = Array.from(allDates).sort()
@@ -686,7 +735,8 @@ const userTrendChartData = computed(() => {
     '#a855f7'
   ]
 
-  const datasets = Array.from(userGroups.values()).map((group, idx) => ({
+  const sortedGroups = Array.from(userGroups.values()).sort((a, b) => b.total - a.total)
+  const datasets = sortedGroups.map((group, idx) => ({
     label: group.name,
     data: sortedDates.map((date) => group.data.get(date) || 0),
     borderColor: colors[idx % colors.length],
@@ -821,15 +871,23 @@ const loadDashboardSnapshot = async (includeStats: boolean) => {
   }
 }
 
+const setUserTrendMetric = (metric: 'tokens' | 'actual_cost') => {
+  if (userTrendMetric.value === metric) return
+  userTrendMetric.value = metric
+  loadUsersTrend()
+}
+
 const loadUsersTrend = async () => {
   const currentSeq = ++usersTrendLoadSeq
   userTrendLoading.value = true
+  userTrendError.value = false
   try {
     const response = await adminAPI.dashboard.getUserUsageTrend({
       start_date: startDate.value,
       end_date: endDate.value,
       granularity: granularity.value,
-      limit: 12
+      limit: 12,
+      metric: userTrendMetric.value
     })
     if (currentSeq !== usersTrendLoadSeq) return
     userTrend.value = response.trend || []
@@ -837,6 +895,7 @@ const loadUsersTrend = async () => {
     if (currentSeq !== usersTrendLoadSeq) return
     console.error('Error loading users trend:', error)
     userTrend.value = []
+    userTrendError.value = true
   } finally {
     if (currentSeq === usersTrendLoadSeq) {
       userTrendLoading.value = false

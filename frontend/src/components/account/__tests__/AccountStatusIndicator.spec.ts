@@ -260,4 +260,32 @@ describe('AccountStatusIndicator', () => {
     // formatCountdown 对超过一天的间隔进位到天。
     expect(wrapper.text()).toContain('common.time.countdown.daysHours')
   })
+
+  it('recalibrates rate limit state when tab becomes visible', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-03-17T00:00:00Z'))
+    const hiddenSpy = vi.spyOn(document, 'hidden', 'get')
+    hiddenSpy.mockReturnValue(false)
+    const wrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          rate_limited_at: '2026-03-16T23:55:00Z',
+          rate_limit_reset_at: '2026-03-17T00:30:00Z'
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+    expect(wrapper.text()).toContain('admin.accounts.status.rateLimited')
+
+    hiddenSpy.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    vi.setSystemTime(new Date('2026-03-17T01:00:00Z'))
+    hiddenSpy.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimited')
+    hiddenSpy.mockRestore()
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
 })

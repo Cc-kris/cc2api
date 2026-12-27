@@ -344,5 +344,94 @@ describe('useAppStore', () => {
       expect(localStorage.getItem('table-page-size')).toBeNull()
       expect(localStorage.getItem('table-page-size-source')).toBeNull()
     })
+
+    it('hydrates V10 compact_home_enabled, allow_user_view_error_requests, and usage_ip_geo_enabled with false defaults', async () => {
+      const store = useAppStore()
+      vi.mocked(getPublicSettings).mockResolvedValueOnce({
+        registration_enabled: false,
+        email_verify_enabled: false,
+        force_email_on_third_party_signup: false,
+        registration_email_suffix_whitelist: [],
+        promo_code_enabled: true,
+        password_reset_enabled: false,
+        invitation_code_enabled: false,
+        turnstile_enabled: false,
+        turnstile_site_key: '',
+        site_name: 'Defaults',
+        site_logo: '',
+        site_subtitle: '',
+        api_base_url: '',
+        contact_info: '',
+        doc_url: '',
+        home_content: '',
+        hide_ccs_import_button: false,
+        payment_enabled: false,
+        risk_control_enabled: false,
+        table_default_page_size: 20,
+        table_page_size_options: [10, 20, 50],
+        custom_menu_items: [],
+        custom_endpoints: [],
+        linuxdo_oauth_enabled: false,
+        wechat_oauth_enabled: false,
+        oidc_oauth_enabled: false,
+        oidc_oauth_provider_name: '',
+        github_oauth_enabled: false,
+        google_oauth_enabled: false,
+        backend_mode_enabled: false,
+        version: '1.0.0',
+        ...monitorSettings,
+      })
+
+      await store.fetchPublicSettings(true)
+      expect(store.compactHomeEnabled).toBe(false)
+      expect(store.allowUserViewErrorRequests).toBe(false)
+      expect(store.usageIPGeoEnabled).toBe(false)
+      expect(store.cachedPublicSettings?.compact_home_enabled).toBe(false)
+      expect(store.cachedPublicSettings?.allow_user_view_error_requests).toBe(false)
+      expect(store.cachedPublicSettings?.usage_ip_geo_enabled).toBe(false)
+
+      vi.mocked(getPublicSettings).mockResolvedValueOnce({
+        registration_enabled: false,
+        email_verify_enabled: false,
+        force_email_on_third_party_signup: false,
+        registration_email_suffix_whitelist: [],
+        promo_code_enabled: true,
+        password_reset_enabled: false,
+        invitation_code_enabled: false,
+        turnstile_enabled: false,
+        turnstile_site_key: '',
+        site_name: 'Enabled',
+        site_logo: '',
+        site_subtitle: '',
+        api_base_url: '',
+        contact_info: '',
+        doc_url: '',
+        home_content: '',
+        compact_home_enabled: true,
+        allow_user_view_error_requests: true,
+        usage_ip_geo_enabled: true,
+        hide_ccs_import_button: false,
+        payment_enabled: false,
+        risk_control_enabled: false,
+        table_default_page_size: 20,
+        table_page_size_options: [10, 20, 50],
+        custom_menu_items: [],
+        custom_endpoints: [],
+        linuxdo_oauth_enabled: false,
+        wechat_oauth_enabled: false,
+        oidc_oauth_enabled: false,
+        oidc_oauth_provider_name: '',
+        github_oauth_enabled: false,
+        google_oauth_enabled: false,
+        backend_mode_enabled: false,
+        version: '1.0.0',
+        ...monitorSettings,
+      })
+
+      await store.fetchPublicSettings(true)
+      expect(store.compactHomeEnabled).toBe(true)
+      expect(store.allowUserViewErrorRequests).toBe(true)
+      expect(store.usageIPGeoEnabled).toBe(true)
+    })
   })
 })

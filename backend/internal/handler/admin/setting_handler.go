@@ -289,6 +289,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		ContactInfo:                             settings.ContactInfo,
 		DocURL:                                  settings.DocURL,
 		HomeContent:                             settings.HomeContent,
+		CompactHomeEnabled:                      settings.CompactHomeEnabled,
 		HideCcsImportButton:                     settings.HideCcsImportButton,
 		PurchaseSubscriptionEnabled:             settings.PurchaseSubscriptionEnabled,
 		PurchaseSubscriptionURL:                 settings.PurchaseSubscriptionURL,
@@ -304,6 +305,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		AffiliateRebateFreezeHours:              settings.AffiliateRebateFreezeHours,
 		AffiliateRebateDurationDays:             settings.AffiliateRebateDurationDays,
 		AffiliateRebatePerInviteeCap:            settings.AffiliateRebatePerInviteeCap,
+		AdminRechargeRebateEnabled:              settings.AdminRechargeRebateEnabled,
 		DefaultUserRPMLimit:                     settings.DefaultUserRPMLimit,
 		DefaultSubscriptions:                    defaultSubscriptions,
 		EnableModelFallback:                     settings.EnableModelFallback,
@@ -367,7 +369,11 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PaymentEnabledTypes:                     paymentCfg.EnabledTypes,
 		PaymentBalanceDisabled:                  paymentCfg.BalanceDisabled,
 		PaymentBalanceRechargeMultiplier:        paymentCfg.BalanceRechargeMultiplier,
+		PaymentSubscriptionCNYConversionEnabled: paymentCfg.SubscriptionCNYConversionEnabled,
 		PaymentRechargeFeeRate:                  paymentCfg.RechargeFeeRate,
+		PaymentRechargeBonusTiers:               rechargeBonusTiersToDTO(paymentCfg.RechargeBonusTiers),
+		PaymentRechargeBonusMode:                rechargeBonusModeToDTO(paymentCfg.RechargeBonusMode),
+		PaymentRechargeBonusNotice:              paymentCfg.RechargeBonusNotice,
 		PaymentLoadBalanceStrat:                 paymentCfg.LoadBalanceStrategy,
 		PaymentProductNamePrefix:                paymentCfg.ProductNamePrefix,
 		PaymentProductNameSuffix:                paymentCfg.ProductNameSuffix,
@@ -379,6 +385,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PaymentCancelRateLimitUnit:              paymentCfg.CancelRateLimitUnit,
 		PaymentCancelRateLimitMode:              paymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                paymentCfg.AlipayForceQRCode,
+		PaymentAlipayMobilePrecreateDeepLink:    paymentCfg.AlipayMobilePrecreateDeepLink,
 
 		OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost: settings.OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost,
 
@@ -389,6 +396,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		ChannelMonitorHealthMinimumSample:    settings.ChannelMonitorHealthMinimumSample,
 
 		AvailableChannelsEnabled:          settings.AvailableChannelsEnabled,
+		SubscriptionEnabled:               settings.SubscriptionEnabled,
 		ModelSquareEnabled:                settings.ModelSquareEnabled,
 		OpenAIRemoteCompactionV2Enabled:   settings.OpenAIRemoteCompactionV2Enabled,
 		OpenAIAPIKeyHealthBreakerSettings: h.breakerSettingsForResponse(c.Request.Context()),
@@ -400,6 +408,9 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		SalesPricingV2EnabledAt:           settings.SalesPricingV2EnabledAt,
 
 		AffiliateEnabled: settings.AffiliateEnabled,
+
+		AllowUserViewErrorRequests: settings.AllowUserViewErrorRequests,
+		UsageIPGeoEnabled:          settings.UsageIPGeoEnabled,
 	}
 
 	// OpenAI fast policy (stored under a dedicated setting key)
@@ -630,6 +641,7 @@ type UpdateSettingsRequest struct {
 	ContactInfo                 string                `json:"contact_info"`
 	DocURL                      string                `json:"doc_url"`
 	HomeContent                 string                `json:"home_content"`
+	CompactHomeEnabled          *bool                 `json:"compact_home_enabled"`
 	HideCcsImportButton         bool                  `json:"hide_ccs_import_button"`
 	PurchaseSubscriptionEnabled *bool                 `json:"purchase_subscription_enabled"`
 	PurchaseSubscriptionURL     *string               `json:"purchase_subscription_url"`
@@ -645,6 +657,7 @@ type UpdateSettingsRequest struct {
 	AffiliateRebateFreezeHours                *int                              `json:"affiliate_rebate_freeze_hours"`
 	AffiliateRebateDurationDays               *int                              `json:"affiliate_rebate_duration_days"`
 	AffiliateRebatePerInviteeCap              *float64                          `json:"affiliate_rebate_per_invitee_cap"`
+	AdminRechargeRebateEnabled                *bool                             `json:"affiliate_admin_recharge_enabled"`
 	DefaultUserRPMLimit                       int                               `json:"default_user_rpm_limit"`
 	DefaultSubscriptions                      []dto.DefaultSubscriptionSetting  `json:"default_subscriptions"`
 	AuthSourceDefaultEmailBalance             *float64                          `json:"auth_source_default_email_balance"`
@@ -760,10 +773,14 @@ type UpdateSettingsRequest struct {
 	PaymentOrderTimeoutMin           *int     `json:"payment_order_timeout_minutes"`
 	PaymentMaxPendingOrders          *int     `json:"payment_max_pending_orders"`
 	PaymentEnabledTypes              []string `json:"payment_enabled_types"`
-	PaymentBalanceDisabled           *bool    `json:"payment_balance_disabled"`
-	PaymentBalanceRechargeMultiplier *float64 `json:"payment_balance_recharge_multiplier"`
-	PaymentRechargeFeeRate           *float64 `json:"payment_recharge_fee_rate"`
-	PaymentLoadBalanceStrat          *string  `json:"payment_load_balance_strategy"`
+	PaymentBalanceDisabled                  *bool                    `json:"payment_balance_disabled"`
+	PaymentBalanceRechargeMultiplier        *float64                 `json:"payment_balance_recharge_multiplier"`
+	PaymentSubscriptionCNYConversionEnabled *bool                    `json:"payment_subscription_cny_conversion_enabled"`
+	PaymentRechargeFeeRate                  *float64                 `json:"payment_recharge_fee_rate"`
+	PaymentRechargeBonusTiers               *[]dto.RechargeBonusTier `json:"payment_recharge_bonus_tiers"`
+	PaymentRechargeBonusMode                *string                  `json:"payment_recharge_bonus_mode"`
+	PaymentRechargeBonusNotice              *string                  `json:"payment_recharge_bonus_notice"`
+	PaymentLoadBalanceStrat                 *string                  `json:"payment_load_balance_strategy"`
 	PaymentProductNamePrefix         *string  `json:"payment_product_name_prefix"`
 	PaymentProductNameSuffix         *string  `json:"payment_product_name_suffix"`
 	PaymentHelpImageURL              *string  `json:"payment_help_image_url"`
@@ -777,7 +794,8 @@ type UpdateSettingsRequest struct {
 	PaymentCancelRateLimitMode    *string `json:"payment_cancel_rate_limit_window_mode"`
 
 	// Force Alipay mobile clients to use QR code payment instead of mobile redirect
-	PaymentAlipayForceQRCode *bool `json:"payment_alipay_force_qrcode"`
+	PaymentAlipayForceQRCode             *bool `json:"payment_alipay_force_qrcode"`
+	PaymentAlipayMobilePrecreateDeepLink *bool `json:"payment_alipay_mobile_precreate_deep_link"`
 
 	// Channel Monitor feature switch
 	ChannelMonitorEnabled                *bool `json:"channel_monitor_enabled"`
@@ -788,6 +806,7 @@ type UpdateSettingsRequest struct {
 
 	// Available Channels feature switch (user-facing)
 	AvailableChannelsEnabled        *bool                        `json:"available_channels_enabled"`
+	SubscriptionEnabled             *bool                        `json:"subscription_enabled"`
 	ModelSquareEnabled              *bool                        `json:"model_square_enabled"`
 	OpenAIRemoteCompactionV2Enabled *bool                        `json:"openai_remote_compaction_v2_enabled"`
 	GroupUsageRollupEnabled         *bool                        `json:"group_usage_rollup_enabled"`
@@ -803,6 +822,9 @@ type UpdateSettingsRequest struct {
 	// 风控中心功能开关与用户白名单
 	RiskControlEnabled       *bool   `json:"risk_control_enabled"`
 	CyberPolicyUserAllowlist *string `json:"cyber_policy_user_allowlist"`
+
+	AllowUserViewErrorRequests *bool `json:"allow_user_view_error_requests"`
+	UsageIPGeoEnabled          *bool `json:"usage_ip_geo_enabled"`
 
 	// OpenAI fast/flex policy (optional, only updated when provided)
 	OpenAIFastPolicySettings *dto.OpenAIFastPolicySettings `json:"openai_fast_policy_settings,omitempty"`
@@ -1044,6 +1066,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	if affiliateRebatePerInviteeCap < 0 {
 		affiliateRebatePerInviteeCap = service.AffiliateRebatePerInviteeCapDefault
+	}
+	adminRechargeRebateEnabled := previousSettings.AdminRechargeRebateEnabled
+	if req.AdminRechargeRebateEnabled != nil {
+		adminRechargeRebateEnabled = *req.AdminRechargeRebateEnabled
 	}
 	// 通用表格配置：兼容旧客户端未传字段时保留当前值。
 	if req.TableDefaultPageSize <= 0 {
@@ -2133,6 +2159,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ContactInfo:                            req.ContactInfo,
 		DocURL:                                 req.DocURL,
 		HomeContent:                            req.HomeContent,
+		CompactHomeEnabled: func() bool {
+			if req.CompactHomeEnabled != nil {
+				return *req.CompactHomeEnabled
+			}
+			return previousSettings.CompactHomeEnabled
+		}(),
 		HideCcsImportButton:                    req.HideCcsImportButton,
 		PurchaseSubscriptionEnabled:            purchaseEnabled,
 		PurchaseSubscriptionURL:                purchaseURL,
@@ -2146,6 +2178,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		AffiliateRebateFreezeHours:             affiliateRebateFreezeHours,
 		AffiliateRebateDurationDays:            affiliateRebateDurationDays,
 		AffiliateRebatePerInviteeCap:           affiliateRebatePerInviteeCap,
+		AdminRechargeRebateEnabled:             adminRechargeRebateEnabled,
 		DefaultUserRPMLimit:                    req.DefaultUserRPMLimit,
 		DefaultSubscriptions:                   defaultSubscriptions,
 		EnableModelFallback:                    req.EnableModelFallback,
@@ -2416,6 +2449,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.AvailableChannelsEnabled
 		}(),
+		SubscriptionEnabled: func() bool {
+			if req.SubscriptionEnabled != nil {
+				return *req.SubscriptionEnabled
+			}
+			return previousSettings.SubscriptionEnabled
+		}(),
 		ModelSquareEnabled: func() bool {
 			if req.ModelSquareEnabled != nil {
 				return *req.ModelSquareEnabled
@@ -2476,6 +2515,18 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return *req.CyberPolicyUserAllowlist
 			}
 			return previousSettings.CyberPolicyUserAllowlist
+		}(),
+		AllowUserViewErrorRequests: func() bool {
+			if req.AllowUserViewErrorRequests != nil {
+				return *req.AllowUserViewErrorRequests
+			}
+			return previousSettings.AllowUserViewErrorRequests
+		}(),
+		UsageIPGeoEnabled: func() bool {
+			if req.UsageIPGeoEnabled != nil {
+				return *req.UsageIPGeoEnabled
+			}
+			return previousSettings.UsageIPGeoEnabled
 		}(),
 	}
 
@@ -2568,20 +2619,25 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			OrderTimeoutMin:           req.PaymentOrderTimeoutMin,
 			MaxPendingOrders:          req.PaymentMaxPendingOrders,
 			EnabledTypes:              req.PaymentEnabledTypes,
-			BalanceDisabled:           req.PaymentBalanceDisabled,
-			BalanceRechargeMultiplier: req.PaymentBalanceRechargeMultiplier,
-			RechargeFeeRate:           req.PaymentRechargeFeeRate,
-			LoadBalanceStrategy:       req.PaymentLoadBalanceStrat,
-			ProductNamePrefix:         req.PaymentProductNamePrefix,
-			ProductNameSuffix:         req.PaymentProductNameSuffix,
-			HelpImageURL:              req.PaymentHelpImageURL,
-			HelpText:                  req.PaymentHelpText,
-			CancelRateLimitEnabled:    req.PaymentCancelRateLimitEnabled,
-			CancelRateLimitMax:        req.PaymentCancelRateLimitMax,
-			CancelRateLimitWindow:     req.PaymentCancelRateLimitWindow,
-			CancelRateLimitUnit:       req.PaymentCancelRateLimitUnit,
-			CancelRateLimitMode:       req.PaymentCancelRateLimitMode,
-			AlipayForceQRCode:         req.PaymentAlipayForceQRCode,
+			BalanceDisabled:                  req.PaymentBalanceDisabled,
+			BalanceRechargeMultiplier:        req.PaymentBalanceRechargeMultiplier,
+			SubscriptionCNYConversionEnabled: req.PaymentSubscriptionCNYConversionEnabled,
+			RechargeFeeRate:                  req.PaymentRechargeFeeRate,
+			RechargeBonusTiers:               rechargeBonusTiersFromDTO(req.PaymentRechargeBonusTiers),
+			RechargeBonusMode:                req.PaymentRechargeBonusMode,
+			RechargeBonusNotice:              req.PaymentRechargeBonusNotice,
+			LoadBalanceStrategy:              req.PaymentLoadBalanceStrat,
+			ProductNamePrefix:                req.PaymentProductNamePrefix,
+			ProductNameSuffix:                req.PaymentProductNameSuffix,
+			HelpImageURL:                     req.PaymentHelpImageURL,
+			HelpText:                         req.PaymentHelpText,
+			CancelRateLimitEnabled:           req.PaymentCancelRateLimitEnabled,
+			CancelRateLimitMax:               req.PaymentCancelRateLimitMax,
+			CancelRateLimitWindow:            req.PaymentCancelRateLimitWindow,
+			CancelRateLimitUnit:              req.PaymentCancelRateLimitUnit,
+			CancelRateLimitMode:              req.PaymentCancelRateLimitMode,
+			AlipayForceQRCode:                req.PaymentAlipayForceQRCode,
+			AlipayMobilePrecreateDeepLink:    req.PaymentAlipayMobilePrecreateDeepLink,
 		}
 		if err := h.paymentConfigService.UpdatePaymentConfig(c.Request.Context(), paymentReq); err != nil {
 			response.ErrorFrom(c, err)
@@ -2751,6 +2807,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ContactInfo:                             updatedSettings.ContactInfo,
 		DocURL:                                  updatedSettings.DocURL,
 		HomeContent:                             updatedSettings.HomeContent,
+		CompactHomeEnabled:                      updatedSettings.CompactHomeEnabled,
 		HideCcsImportButton:                     updatedSettings.HideCcsImportButton,
 		PurchaseSubscriptionEnabled:             updatedSettings.PurchaseSubscriptionEnabled,
 		PurchaseSubscriptionURL:                 updatedSettings.PurchaseSubscriptionURL,
@@ -2764,6 +2821,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		AffiliateRebateFreezeHours:              updatedSettings.AffiliateRebateFreezeHours,
 		AffiliateRebateDurationDays:             updatedSettings.AffiliateRebateDurationDays,
 		AffiliateRebatePerInviteeCap:            updatedSettings.AffiliateRebatePerInviteeCap,
+		AdminRechargeRebateEnabled:              updatedSettings.AdminRechargeRebateEnabled,
 		DefaultUserRPMLimit:                     updatedSettings.DefaultUserRPMLimit,
 		DefaultSubscriptions:                    updatedDefaultSubscriptions,
 		EnableModelFallback:                     updatedSettings.EnableModelFallback,
@@ -2825,7 +2883,11 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentEnabledTypes:                     updatedPaymentCfg.EnabledTypes,
 		PaymentBalanceDisabled:                  updatedPaymentCfg.BalanceDisabled,
 		PaymentBalanceRechargeMultiplier:        updatedPaymentCfg.BalanceRechargeMultiplier,
+		PaymentSubscriptionCNYConversionEnabled: updatedPaymentCfg.SubscriptionCNYConversionEnabled,
 		PaymentRechargeFeeRate:                  updatedPaymentCfg.RechargeFeeRate,
+		PaymentRechargeBonusTiers:               rechargeBonusTiersToDTO(updatedPaymentCfg.RechargeBonusTiers),
+		PaymentRechargeBonusMode:                rechargeBonusModeToDTO(updatedPaymentCfg.RechargeBonusMode),
+		PaymentRechargeBonusNotice:              updatedPaymentCfg.RechargeBonusNotice,
 		PaymentLoadBalanceStrat:                 updatedPaymentCfg.LoadBalanceStrategy,
 		PaymentProductNamePrefix:                updatedPaymentCfg.ProductNamePrefix,
 		PaymentProductNameSuffix:                updatedPaymentCfg.ProductNameSuffix,
@@ -2837,6 +2899,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentCancelRateLimitUnit:              updatedPaymentCfg.CancelRateLimitUnit,
 		PaymentCancelRateLimitMode:              updatedPaymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                updatedPaymentCfg.AlipayForceQRCode,
+		PaymentAlipayMobilePrecreateDeepLink:    updatedPaymentCfg.AlipayMobilePrecreateDeepLink,
 
 		OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost: updatedSettings.OpenAIAdvancedSchedulerEffectiveWeightUpstreamCost,
 
@@ -2847,6 +2910,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ChannelMonitorHealthMinimumSample:    updatedSettings.ChannelMonitorHealthMinimumSample,
 
 		AvailableChannelsEnabled:          updatedSettings.AvailableChannelsEnabled,
+		SubscriptionEnabled:               updatedSettings.SubscriptionEnabled,
 		ModelSquareEnabled:                updatedSettings.ModelSquareEnabled,
 		OpenAIRemoteCompactionV2Enabled:   updatedSettings.OpenAIRemoteCompactionV2Enabled,
 		OpenAIAPIKeyHealthBreakerSettings: h.breakerSettingsForResponse(c.Request.Context()),
@@ -2859,8 +2923,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 
 		AffiliateEnabled: updatedSettings.AffiliateEnabled,
 
-		RiskControlEnabled:       updatedSettings.RiskControlEnabled,
-		CyberPolicyUserAllowlist: updatedSettings.CyberPolicyUserAllowlist,
+		RiskControlEnabled:         updatedSettings.RiskControlEnabled,
+		CyberPolicyUserAllowlist:   updatedSettings.CyberPolicyUserAllowlist,
+		AllowUserViewErrorRequests: updatedSettings.AllowUserViewErrorRequests,
+		UsageIPGeoEnabled:          updatedSettings.UsageIPGeoEnabled,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)
@@ -2895,13 +2961,15 @@ func hasPaymentFields(req UpdateSettingsRequest) bool {
 		req.PaymentMaxAmount != nil || req.PaymentDailyLimit != nil ||
 		req.PaymentOrderTimeoutMin != nil || req.PaymentMaxPendingOrders != nil ||
 		req.PaymentEnabledTypes != nil || req.PaymentBalanceDisabled != nil ||
-		req.PaymentBalanceRechargeMultiplier != nil || req.PaymentRechargeFeeRate != nil ||
+		req.PaymentBalanceRechargeMultiplier != nil || req.PaymentSubscriptionCNYConversionEnabled != nil ||
+		req.PaymentRechargeFeeRate != nil ||
+		req.PaymentRechargeBonusTiers != nil || req.PaymentRechargeBonusMode != nil || req.PaymentRechargeBonusNotice != nil ||
 		req.PaymentLoadBalanceStrat != nil || req.PaymentProductNamePrefix != nil ||
 		req.PaymentProductNameSuffix != nil || req.PaymentHelpImageURL != nil ||
 		req.PaymentHelpText != nil || req.PaymentCancelRateLimitEnabled != nil ||
 		req.PaymentCancelRateLimitMax != nil || req.PaymentCancelRateLimitWindow != nil ||
 		req.PaymentCancelRateLimitUnit != nil || req.PaymentCancelRateLimitMode != nil ||
-		req.PaymentAlipayForceQRCode != nil
+		req.PaymentAlipayForceQRCode != nil || req.PaymentAlipayMobilePrecreateDeepLink != nil
 }
 
 func (h *SettingHandler) auditSettingsUpdate(c *gin.Context, before *service.SystemSettings, after *service.SystemSettings, beforeAuthSourceDefaults *service.AuthSourceDefaultSettings, afterAuthSourceDefaults *service.AuthSourceDefaultSettings, req UpdateSettingsRequest) {
@@ -3258,6 +3326,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.HomeContent != after.HomeContent {
 		changed = append(changed, "home_content")
 	}
+	if before.CompactHomeEnabled != after.CompactHomeEnabled {
+		changed = append(changed, "compact_home_enabled")
+	}
 	if before.HideCcsImportButton != after.HideCcsImportButton {
 		changed = append(changed, "hide_ccs_import_button")
 	}
@@ -3278,6 +3349,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.AffiliateRebatePerInviteeCap != after.AffiliateRebatePerInviteeCap {
 		changed = append(changed, "affiliate_rebate_per_invitee_cap")
+	}
+	if before.AdminRechargeRebateEnabled != after.AdminRechargeRebateEnabled {
+		changed = append(changed, "affiliate_admin_recharge_enabled")
 	}
 	if !equalDefaultSubscriptions(before.DefaultSubscriptions, after.DefaultSubscriptions) {
 		changed = append(changed, "default_subscriptions")
@@ -3469,6 +3543,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.AvailableChannelsEnabled != after.AvailableChannelsEnabled {
 		changed = append(changed, "available_channels_enabled")
 	}
+	if before.SubscriptionEnabled != after.SubscriptionEnabled {
+		changed = append(changed, "subscription_enabled")
+	}
 	if before.ModelSquareEnabled != after.ModelSquareEnabled {
 		changed = append(changed, "model_square_enabled")
 	}
@@ -3495,6 +3572,12 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.CyberPolicyUserAllowlist != after.CyberPolicyUserAllowlist {
 		changed = append(changed, "cyber_policy_user_allowlist")
+	}
+	if before.AllowUserViewErrorRequests != after.AllowUserViewErrorRequests {
+		changed = append(changed, service.SettingKeyAllowUserViewErrorRequests)
+	}
+	if before.UsageIPGeoEnabled != after.UsageIPGeoEnabled {
+		changed = append(changed, service.SettingKeyUsageIPGeoEnabled)
 	}
 	// Default platform quotas（JSON map，整体比较）
 	if !equalPlatformQuotaSettings(before.DefaultPlatformQuotas, after.DefaultPlatformQuotas) {

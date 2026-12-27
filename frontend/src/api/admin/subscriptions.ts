@@ -24,7 +24,7 @@ export async function list(
   page: number = 1,
   pageSize: number = 20,
   filters?: {
-    status?: 'active' | 'expired' | 'revoked'
+    status?: 'active' | 'expired' | 'revoked' | 'suspended'
     user_id?: number
     group_id?: number
     platform?: string
@@ -94,6 +94,48 @@ export async function bulkAssign(
   return data
 }
 
+export type SubscriptionBulkActionType = 'extend' | 'reset_quota' | 'revoke'
+
+export interface SubscriptionBulkActionRequest {
+  subscription_ids: number[]
+  action: SubscriptionBulkActionType
+  days?: number
+  daily?: boolean
+  weekly?: boolean
+  monthly?: boolean
+}
+
+export interface SubscriptionBulkActionItemResult {
+  subscription_id: number
+  success: boolean
+  error?: string
+}
+
+export interface SubscriptionBulkActionResult {
+  success_count: number
+  failed_count: number
+  results: SubscriptionBulkActionItemResult[]
+}
+
+/**
+ * Apply one bulk action (extend, reset_quota, revoke) to selected subscriptions.
+ */
+export async function bulkAction(
+  request: SubscriptionBulkActionRequest,
+  idempotencyKey: string
+): Promise<SubscriptionBulkActionResult> {
+  const { data } = await apiClient.post<SubscriptionBulkActionResult>(
+    '/admin/subscriptions/bulk-action',
+    request,
+    {
+      headers: {
+        'Idempotency-Key': idempotencyKey
+      }
+    }
+  )
+  return data
+}
+
 /**
  * Extend subscription validity
  * @param id - Subscription ID
@@ -117,7 +159,17 @@ export async function extend(
  * @returns Success confirmation
  */
 export async function revoke(id: number): Promise<{ message: string }> {
-  const { data } = await apiClient.delete<{ message: string }>(`/admin/subscriptions/${id}`)
+  const { data } = await apiClient.post<{ message: string }>(`/admin/subscriptions/${id}/revoke`)
+  return data
+}
+
+/**
+ * Restore a revoked subscription
+ * @param id - Subscription ID
+ * @returns Restored subscription
+ */
+export async function restore(id: number): Promise<UserSubscription> {
+  const { data } = await apiClient.post<UserSubscription>(`/admin/subscriptions/${id}/restore`)
   return data
 }
 
@@ -186,8 +238,10 @@ export const subscriptionsAPI = {
   getProgress,
   assign,
   bulkAssign,
+  bulkAction,
   extend,
   revoke,
+  restore,
   resetQuota,
   listByGroup,
   listByUser

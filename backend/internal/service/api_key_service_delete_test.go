@@ -9,6 +9,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,17 +28,26 @@ type apiKeyRepoStub struct {
 	apiKey             *APIKey // GetKeyAndOwnerID 的返回值
 	getByIDErr         error   // GetKeyAndOwnerID 的错误返回值
 	deleteErr          error   // Delete 的错误返回值
+	updateErr          error   // Update 的错误返回值
 	deleteFn           func(ctx context.Context, id int64) error
 	deletedIDs         []int64 // 记录已删除的 API Key ID 列表
+	updatedKeys        []APIKey
+	updatedFields      []APIKeyUpdateFields
 	allowListByUserID  bool
 	listByUserIDKeys   []APIKey
 	listByUserIDErr    error
-	listByUserIDFn     func(ctx context.Context, userID int64, params pagination.PaginationParams, filters APIKeyListFilters) ([]APIKey, *pagination.PaginationResult, error)
-	listByUserIDCalls  []int64
-	listByUserIDParams []pagination.PaginationParams
-	updateLastUsed     func(ctx context.Context, id int64, usedAt time.Time) error
-	touchedIDs         []int64
-	touchedUsedAts     []time.Time
+	listByUserIDFn         func(ctx context.Context, userID int64, params pagination.PaginationParams, filters APIKeyListFilters) ([]APIKey, *pagination.PaginationResult, error)
+	listByUserIDCalls      []int64
+	listByUserIDParams     []pagination.PaginationParams
+	listByUserIDFilters    []APIKeyListFilters
+	allowListAllByUserID   bool
+	listAllByUserIDKeys    []APIKey
+	listAllByUserIDErr     error
+	listAllByUserIDCalls   []int64
+	listAllByUserIDFilters []APIKeyListFilters
+	updateLastUsed         func(ctx context.Context, id int64, usedAt time.Time) error
+	touchedIDs             []int64
+	touchedUsedAts         []time.Time
 }
 
 // 以下方法在本测试中不应被调用，使用 panic 确保测试失败时能快速定位问题
@@ -75,8 +85,12 @@ func (s *apiKeyRepoStub) GetByKeyForAuth(ctx context.Context, key string) (*APIK
 	panic("unexpected GetByKeyForAuth call")
 }
 
-func (s *apiKeyRepoStub) Update(ctx context.Context, key *APIKey) error {
-	panic("unexpected Update call")
+func (s *apiKeyRepoStub) Update(ctx context.Context, key *APIKey, fields APIKeyUpdateFields) error {
+	if key != nil {
+		s.updatedKeys = append(s.updatedKeys, *key)
+	}
+	s.updatedFields = append(s.updatedFields, fields)
+	return s.updateErr
 }
 
 // Delete 记录被删除的 API Key ID 并返回预设的错误。
@@ -97,6 +111,7 @@ func (s *apiKeyRepoStub) ListByUserID(ctx context.Context, userID int64, params 
 	}
 	s.listByUserIDCalls = append(s.listByUserIDCalls, userID)
 	s.listByUserIDParams = append(s.listByUserIDParams, params)
+	s.listByUserIDFilters = append(s.listByUserIDFilters, filters)
 	if s.listByUserIDFn != nil {
 		return s.listByUserIDFn(ctx, userID, params, filters)
 	}
@@ -110,6 +125,51 @@ func (s *apiKeyRepoStub) ListByUserID(ctx context.Context, userID int64, params 
 		PageSize: params.PageSize,
 		Pages:    1,
 	}, nil
+}
+
+func (s *apiKeyRepoStub) ListAllByUserID(ctx context.Context, userID int64, filters APIKeyListFilters) ([]APIKey, error) {
+	if !s.allowListAllByUserID {
+		panic("unexpected ListAllByUserID call")
+	}
+	s.listAllByUserIDCalls = append(s.listAllByUserIDCalls, userID)
+	s.listAllByUserIDFilters = append(s.listAllByUserIDFilters, filters)
+	if s.listAllByUserIDErr != nil {
+		return nil, s.listAllByUserIDErr
+	}
+	source := s.listByUserIDKeys
+	if s.listAllByUserIDKeys != nil {
+		source = s.listAllByUserIDKeys
+	}
+	return filterAPIKeyStubKeys(userID, source, filters), nil
+}
+
+func filterAPIKeyStubKeys(userID int64, keys []APIKey, filters APIKeyListFilters) []APIKey {
+	result := make([]APIKey, 0, len(keys))
+	search := strings.ToLower(filters.Search)
+	for _, key := range keys {
+		if key.UserID != userID {
+			continue
+		}
+		if search != "" &&
+			!strings.Contains(strings.ToLower(key.Name), search) &&
+			!strings.Contains(strings.ToLower(key.Key), search) {
+			continue
+		}
+		if filters.Status != "" && key.Status != filters.Status {
+			continue
+		}
+		if filters.GroupID != nil {
+			if *filters.GroupID == 0 {
+				if key.GroupID != nil {
+					continue
+				}
+			} else if key.GroupID == nil || *key.GroupID != *filters.GroupID {
+				continue
+			}
+		}
+		result = append(result, key)
+	}
+	return result
 }
 
 func (s *apiKeyRepoStub) VerifyOwnership(ctx context.Context, userID int64, apiKeyIDs []int64) ([]int64, error) {
@@ -308,4 +368,242 @@ func TestApiKeyService_Delete_DeleteFails(t *testing.T) {
 	require.ErrorContains(t, err, "delete api key")
 	require.Equal(t, []int64{3}, repo.deletedIDs) // 验证删除操作被调用
 	require.Equal(t, []string{svc.authCacheKey("k")}, cache.deleteAuthKeys)
+}
+
+func TestAPIKeyService_List_FillsCurrentConcurrency(t *testing.T) {
+	repo := &apiKeyRepoStub{
+		allowListByUserID: true,
+		listByUserIDKeys: []APIKey{
+			{ID: 10, UserID: 7, Key: "sk-10", Name: "key-10"},
+			{ID: 11, UserID: 7, Key: "sk-11", Name: "key-11"},
+		},
+	}
+	concurrency := NewConcurrencyService(&stubConcurrencyCacheForTest{
+		apiKeyConcurrency: map[int64]int{10: 2, 11: 0},
+	})
+	svc := &APIKeyService{apiKeyRepo: repo, concurrencyService: concurrency}
+
+	keys, _, err := svc.List(context.Background(), 7, pagination.PaginationParams{Page: 1, PageSize: 20}, APIKeyListFilters{})
+	require.NoError(t, err)
+	require.Len(t, keys, 2)
+	require.NotNil(t, keys[0].CurrentConcurrency)
+	require.Equal(t, 2, *keys[0].CurrentConcurrency)
+	require.NotNil(t, keys[1].CurrentConcurrency)
+	require.Equal(t, 0, *keys[1].CurrentConcurrency)
+}
+
+func TestAPIKeyService_List_RedisErrorLeavesCurrentConcurrencyNil(t *testing.T) {
+	repo := &apiKeyRepoStub{
+		allowListByUserID: true,
+		listByUserIDKeys: []APIKey{
+			{ID: 10, UserID: 7, Key: "sk-10", Name: "key-10"},
+			{ID: 11, UserID: 7, Key: "sk-11", Name: "key-11"},
+		},
+	}
+	concurrency := NewConcurrencyService(&stubConcurrencyCacheForTest{
+		apiKeyConcurrencyErr: errors.New("redis down"),
+	})
+	svc := &APIKeyService{apiKeyRepo: repo, concurrencyService: concurrency}
+
+	keys, page, err := svc.List(context.Background(), 7, pagination.PaginationParams{Page: 1, PageSize: 20}, APIKeyListFilters{})
+	require.NoError(t, err)
+	require.NotNil(t, page)
+	require.Len(t, keys, 2)
+	require.Nil(t, keys[0].CurrentConcurrency)
+	require.Nil(t, keys[1].CurrentConcurrency)
+}
+
+func TestAPIKeyService_GetByID_FillsCurrentConcurrency(t *testing.T) {
+	t.Run("success populates pointer", func(t *testing.T) {
+		repo := &apiKeyRepoStub{
+			apiKey: &APIKey{ID: 10, UserID: 7, Key: "sk-10", Name: "key-10"},
+		}
+		concurrency := NewConcurrencyService(&stubConcurrencyCacheForTest{
+			apiKeyConcurrency: map[int64]int{10: 4},
+		})
+		svc := &APIKeyService{apiKeyRepo: repo, concurrencyService: concurrency}
+
+		key, err := svc.GetByID(context.Background(), 10)
+		require.NoError(t, err)
+		require.NotNil(t, key.CurrentConcurrency)
+		require.Equal(t, 4, *key.CurrentConcurrency)
+	})
+
+	t.Run("redis error leaves pointer nil", func(t *testing.T) {
+		repo := &apiKeyRepoStub{
+			apiKey: &APIKey{ID: 10, UserID: 7, Key: "sk-10", Name: "key-10"},
+		}
+		concurrency := NewConcurrencyService(&stubConcurrencyCacheForTest{
+			apiKeyConcurrencyErr: errors.New("redis down"),
+		})
+		svc := &APIKeyService{apiKeyRepo: repo, concurrencyService: concurrency}
+
+		key, err := svc.GetByID(context.Background(), 10)
+		require.NoError(t, err)
+		require.Nil(t, key.CurrentConcurrency)
+	})
+}
+
+func TestAPIKeyService_List_SortByCurrentConcurrency(t *testing.T) {
+	groupID := int64(42)
+	keys := []APIKey{
+		{ID: 1, UserID: 7, Key: "sk-target-1", Name: "target-one", GroupID: &groupID, Status: StatusActive},
+		{ID: 2, UserID: 7, Key: "sk-target-2", Name: "target-two", GroupID: &groupID, Status: StatusActive},
+		{ID: 3, UserID: 7, Key: "sk-target-3", Name: "target-three", GroupID: &groupID, Status: StatusActive},
+		{ID: 4, UserID: 7, Key: "sk-target-4", Name: "target-four", GroupID: &groupID, Status: StatusActive},
+		{ID: 9, UserID: 7, Key: "sk-target-9", Name: "target-inactive", GroupID: &groupID, Status: StatusDisabled},
+		{ID: 10, UserID: 7, Key: "sk-other-10", Name: "other", GroupID: &groupID, Status: StatusActive},
+		{ID: 11, UserID: 7, Key: "sk-target-11", Name: "target-no-group", Status: StatusActive},
+		{ID: 12, UserID: 8, Key: "sk-target-12", Name: "target-other-user", GroupID: &groupID, Status: StatusActive},
+	}
+	filters := APIKeyListFilters{
+		Search:  "target",
+		Status:  StatusActive,
+		GroupID: &groupID,
+	}
+	repo := &apiKeyRepoStub{
+		allowListAllByUserID: true,
+		listAllByUserIDKeys:  keys,
+	}
+	concurrency := NewConcurrencyService(&stubConcurrencyCacheForTest{
+		apiKeyConcurrency: map[int64]int{
+			1:  5,
+			2:  5,
+			3:  2,
+			4:  8,
+			9:  99,
+			10: 99,
+			11: 99,
+			12: 99,
+		},
+	})
+	svc := &APIKeyService{apiKeyRepo: repo, concurrencyService: concurrency}
+
+	// Page 1 DESC: [4 (8), 2 (5)] — tie between ID 2 and ID 1 broken by ID DESC.
+	page1, res1, err := svc.List(context.Background(), 7, pagination.PaginationParams{
+		Page:      1,
+		PageSize:  2,
+		SortBy:    "current_concurrency",
+		SortOrder: "desc",
+	}, filters)
+	require.NoError(t, err)
+	require.Equal(t, []int64{4, 2}, apiKeyTestIDs(page1))
+	require.Equal(t, int64(4), res1.Total)
+	require.Equal(t, 1, res1.Page)
+	require.Equal(t, 2, res1.PageSize)
+	require.Equal(t, 2, res1.Pages)
+
+	// Page 2 DESC: [1 (5), 3 (2)]
+	page2, res2, err := svc.List(context.Background(), 7, pagination.PaginationParams{
+		Page:      2,
+		PageSize:  2,
+		SortBy:    "current_concurrency",
+		SortOrder: "desc",
+	}, filters)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 3}, apiKeyTestIDs(page2))
+	require.Equal(t, int64(4), res2.Total)
+	require.Equal(t, 2, res2.Page)
+	require.Equal(t, 2, res2.PageSize)
+	require.Equal(t, 2, res2.Pages)
+	require.Empty(t, repo.listByUserIDCalls)
+	require.Equal(t, []int64{7, 7}, repo.listAllByUserIDCalls)
+	require.Len(t, repo.listAllByUserIDFilters, 2)
+	require.Equal(t, filters.Search, repo.listAllByUserIDFilters[0].Search)
+	require.Equal(t, filters.Status, repo.listAllByUserIDFilters[0].Status)
+	require.NotNil(t, repo.listAllByUserIDFilters[0].GroupID)
+	require.Equal(t, groupID, *repo.listAllByUserIDFilters[0].GroupID)
+}
+
+func TestAPIKeyService_List_SortByCurrentConcurrencyAscTiesByID(t *testing.T) {
+	repo := &apiKeyRepoStub{
+		allowListAllByUserID: true,
+		listAllByUserIDKeys: []APIKey{
+			{ID: 1, UserID: 7, Key: "sk-1", Name: "one", Status: StatusActive},
+			{ID: 2, UserID: 7, Key: "sk-2", Name: "two", Status: StatusActive},
+			{ID: 3, UserID: 7, Key: "sk-3", Name: "three", Status: StatusActive},
+			{ID: 4, UserID: 7, Key: "sk-4", Name: "four", Status: StatusActive},
+		},
+	}
+	concurrency := NewConcurrencyService(&stubConcurrencyCacheForTest{
+		apiKeyConcurrency: map[int64]int{1: 5, 2: 5, 3: 2, 4: 8},
+	})
+	svc := &APIKeyService{apiKeyRepo: repo, concurrencyService: concurrency}
+
+	got, page, err := svc.List(context.Background(), 7, pagination.PaginationParams{
+		Page:      1,
+		PageSize:  4,
+		SortBy:    "current_concurrency",
+		SortOrder: "asc",
+	}, APIKeyListFilters{})
+	require.NoError(t, err)
+	require.Equal(t, []int64{3, 1, 2, 4}, apiKeyTestIDs(got))
+	require.Equal(t, 4, page.PageSize)
+	require.Equal(t, int64(4), page.Total)
+	require.Equal(t, 1, page.Pages)
+}
+
+func TestAPIKeyService_List_SortByCurrentConcurrency_OutOfRangePage(t *testing.T) {
+	repo := &apiKeyRepoStub{
+		allowListAllByUserID: true,
+		listAllByUserIDKeys: []APIKey{
+			{ID: 1, UserID: 7, Key: "sk-1", Name: "one", Status: StatusActive},
+			{ID: 2, UserID: 7, Key: "sk-2", Name: "two", Status: StatusActive},
+			{ID: 3, UserID: 7, Key: "sk-3", Name: "three", Status: StatusActive},
+		},
+	}
+	concurrency := NewConcurrencyService(&stubConcurrencyCacheForTest{
+		apiKeyConcurrency: map[int64]int{1: 1, 2: 3, 3: 2},
+	})
+	svc := &APIKeyService{apiKeyRepo: repo, concurrencyService: concurrency}
+
+	got, page, err := svc.List(context.Background(), 7, pagination.PaginationParams{
+		Page:      3,
+		PageSize:  2,
+		SortBy:    "current_concurrency",
+		SortOrder: "desc",
+	}, APIKeyListFilters{})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Empty(t, got)
+	require.Equal(t, int64(3), page.Total)
+	require.Equal(t, 3, page.Page)
+	require.Equal(t, 2, page.PageSize)
+	require.Equal(t, 2, page.Pages)
+}
+
+func TestAPIKeyService_List_SortByCurrentConcurrency_RedisErrorReturnsNilConcurrency(t *testing.T) {
+	repo := &apiKeyRepoStub{
+		allowListAllByUserID: true,
+		listAllByUserIDKeys: []APIKey{
+			{ID: 1, UserID: 7, Key: "sk-1", Name: "one", Status: StatusActive},
+			{ID: 2, UserID: 7, Key: "sk-2", Name: "two", Status: StatusActive},
+			{ID: 3, UserID: 7, Key: "sk-3", Name: "three", Status: StatusActive},
+		},
+	}
+	concurrency := NewConcurrencyService(&stubConcurrencyCacheForTest{
+		apiKeyConcurrencyErr: errors.New("redis unavailable"),
+	})
+	svc := &APIKeyService{apiKeyRepo: repo, concurrencyService: concurrency}
+
+	got, page, err := svc.List(context.Background(), 7, pagination.PaginationParams{
+		Page:      1,
+		PageSize:  2,
+		SortBy:    "current_concurrency",
+		SortOrder: "desc",
+	}, APIKeyListFilters{})
+	require.NoError(t, err)
+	require.Equal(t, []int64{3, 2}, apiKeyTestIDs(got))
+	require.Nil(t, got[0].CurrentConcurrency)
+	require.Nil(t, got[1].CurrentConcurrency)
+	require.Equal(t, int64(3), page.Total)
+	require.Equal(t, 2, page.Pages)
+}
+
+func apiKeyTestIDs(keys []APIKey) []int64 {
+	ids := make([]int64, 0, len(keys))
+	for _, key := range keys {
+		ids = append(ids, key.ID)
+	}
+	return ids
 }

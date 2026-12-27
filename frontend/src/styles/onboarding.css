@@ -202,6 +202,7 @@
   border: 1px solid transparent !important;
   line-height: 1.2 !important;
   white-space: nowrap !important; /* Force no wrap */
+  text-shadow: none !important;
 }
 
 .theme-tour-popover .driver-popover-next-btn {

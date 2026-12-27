@@ -19,6 +19,19 @@
           {{ t('usage.in') }}: {{ formatTokens(stats?.total_input_tokens || 0) }} /
           {{ t('usage.out') }}: {{ formatTokens(stats?.total_output_tokens || 0) }}
         </p>
+        <p
+          v-if="(stats?.total_cache_read_tokens ?? 0) > 0 || (stats?.total_cache_creation_tokens ?? 0) > 0"
+          data-testid="usage-stats-cache-tokens"
+          class="mt-0.5 text-xs text-gray-500 dark:text-gray-400"
+        >
+          <span class="text-sky-600 dark:text-sky-400" :title="t('admin.usage.cacheReadTokensTooltip')">
+            {{ t('usage.cacheHit') }}: {{ formatTokens(stats?.total_cache_read_tokens ?? 0) }}
+          </span>
+          <span> · </span>
+          <span class="text-amber-600 dark:text-amber-400" :title="t('admin.usage.cacheCreationTokensTooltip')">
+            {{ t('usage.cacheCreate') }}: {{ formatTokens(stats?.total_cache_creation_tokens ?? 0) }}
+          </span>
+        </p>
       </div>
     </div>
     <div class="card p-4 flex items-center gap-3">

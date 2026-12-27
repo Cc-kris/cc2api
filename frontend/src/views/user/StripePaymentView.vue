@@ -132,6 +132,9 @@ const showPaymentElement = ref(false)
 let stripeInstance: Stripe | null = null
 let elementsInstance: StripeElements | null = null
 let redirectTimer: ReturnType<typeof setTimeout> | null = null
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollInFlight = false
+let disposed = false
 
 onMounted(async () => {
   const orderId = Number(route.query.order_id)
@@ -153,17 +156,21 @@ onMounted(async () => {
   try {
     currency.value = normalizePaymentCurrency(restored?.currency)
     const res = await paymentAPI.getOrder(orderId)
+    if (disposed) return
     order.value = res.data
     if (res.data.currency) {
       currency.value = normalizePaymentCurrency(res.data.currency)
     }
 
     await paymentStore.fetchConfig()
+    if (disposed) return
     const publishableKey = paymentStore.config?.stripe_publishable_key
     if (!publishableKey) { initError.value = t('payment.stripeNotConfigured'); return }
 
     const { loadStripe } = await import('@stripe/stripe-js')
+    if (disposed) return
     const stripe = await loadStripe(publishableKey)
+    if (disposed) return
     if (!stripe) { initError.value = t('payment.stripeLoadFailed'); return }
 
     stripeInstance = stripe
@@ -178,12 +185,17 @@ onMounted(async () => {
       // 未指定方式时渲染完整 Payment Element
       showPaymentElement.value = true
       await nextTick()
+      if (disposed) return
       mountPaymentElement(stripe, clientSecret)
     }
   } catch (err: unknown) {
-    initError.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.stripeLoadFailed'))
+    if (!disposed) {
+      initError.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.stripeLoadFailed'))
+    }
   } finally {
-    loading.value = false
+    if (!disposed) {
+      loading.value = false
+    }
   }
 })
 
@@ -201,9 +213,11 @@ function formatGatewayAmount(value: number): string {
 }
 
 async function confirmAlipay(stripe: Stripe, clientSecret: string, orderId: number) {
+  if (disposed) return
   redirecting.value = true
   const returnUrl = window.location.origin + '/payment/result?order_id=' + orderId + '&status=success'
   const { error } = await stripe.confirmAlipayPayment(clientSecret, { return_url: returnUrl })
+  if (disposed) return
   if (error) {
     redirecting.value = false
     stripeError.value = error.message || t('payment.result.failed')
@@ -212,11 +226,13 @@ async function confirmAlipay(stripe: Stripe, clientSecret: string, orderId: numb
 }
 
 async function confirmWechatPay(stripe: Stripe, clientSecret: string) {
+  if (disposed) return
   const { paymentIntent, error } = await (stripe as Stripe & {
     confirmWechatPayPayment: (cs: string, opts: Record<string, unknown>) => Promise<{ paymentIntent?: { status: string; next_action?: { wechat_pay_display_qr_code?: { image_data_url?: string } } }; error?: { message?: string } }>
   }).confirmWechatPayPayment(clientSecret, {
     payment_method_options: { wechat_pay: { client: isMobileDevice() ? 'mobile_web' : 'web' } },
   })
+  if (disposed) return
 
   if (error) {
     stripeError.value = error.message || t('payment.result.failed')
@@ -238,6 +254,9 @@ async function confirmWechatPay(stripe: Stripe, clientSecret: string) {
 }
 
 function mountPaymentElement(stripe: Stripe, clientSecret: string) {
+  if (disposed) return
+  const container = document.getElementById('stripe-payment-element')
+  if (!container) return
   const isDark = document.documentElement.classList.contains('dark')
   const elements = stripe.elements({
     clientSecret,
@@ -249,7 +268,9 @@ function mountPaymentElement(stripe: Stripe, clientSecret: string) {
     paymentMethodOrder: ['alipay', 'wechat_pay', 'card', 'link'],
   } as Record<string, unknown>)
   paymentElement.mount('#stripe-payment-element')
-  paymentElement.on('ready', () => { stripeReady.value = true })
+  paymentElement.on('ready', () => {
+    if (!disposed) stripeReady.value = true
+  })
 }
 
 async function handleGenericPay() {
@@ -264,6 +285,7 @@ async function handleGenericPay() {
       },
       redirect: 'if_required',
     })
+    if (disposed) return
     if (error) {
       stripeError.value = error.message || t('payment.result.failed')
     } else {
@@ -271,41 +293,57 @@ async function handleGenericPay() {
       scheduleClose()
     }
   } catch (err: unknown) {
-    stripeError.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.result.failed'))
+    if (!disposed) {
+      stripeError.value = extractI18nErrorMessage(err, t, 'payment.errors', t('payment.result.failed'))
+    }
   } finally {
-    stripeSubmitting.value = false
+    if (!disposed) {
+      stripeSubmitting.value = false
+    }
   }
 }
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
-
 function startPolling() {
   const orderId = Number(route.query.order_id)
-  if (!orderId) return
+  if (!orderId || disposed) return
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
   pollTimer = setInterval(async () => {
-    const o = await paymentStore.pollOrderStatus(orderId)
-    if (!o) return
-    if (o.status === 'COMPLETED' || o.status === 'PAID') {
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
-      stripeSuccess.value = true
-      wechatQrUrl.value = ''
-      scheduleClose()
+    if (disposed || pollInFlight || stripeSuccess.value) return
+    pollInFlight = true
+    try {
+      const o = await paymentStore.pollOrderStatus(orderId)
+      if (disposed || !o) return
+      if (o.status === 'COMPLETED' || o.status === 'PAID') {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
+        stripeSuccess.value = true
+        wechatQrUrl.value = ''
+        scheduleClose()
+      }
+    } finally {
+      pollInFlight = false
     }
   }, 3000)
 }
 
 function scheduleClose() {
+  if (disposed) return
+  if (redirectTimer) { clearTimeout(redirectTimer); redirectTimer = null }
   if (window.opener) {
-    redirectTimer = setTimeout(() => { window.close() }, 2000)
+    redirectTimer = setTimeout(() => {
+      if (!disposed) window.close()
+    }, 2000)
   } else {
     redirectTimer = setTimeout(() => {
-      router.push({ path: '/payment/result', query: { order_id: String(route.query.order_id || ''), status: 'success' } })
+      if (!disposed) {
+        router.push({ path: '/payment/result', query: { order_id: String(route.query.order_id || ''), status: 'success' } })
+      }
     }, 2000)
   }
 }
 
 onUnmounted(() => {
-  if (redirectTimer) clearTimeout(redirectTimer)
-  if (pollTimer) clearInterval(pollTimer)
+  disposed = true
+  if (redirectTimer) { clearTimeout(redirectTimer); redirectTimer = null }
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
 })
 </script>

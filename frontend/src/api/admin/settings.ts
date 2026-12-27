@@ -14,6 +14,7 @@ import type {
   LoginAgreementDocument,
   NotifyEmailEntry,
 } from "@/types";
+import type { RechargeBonusMode, RechargeBonusTier } from "@/types/payment";
 
 export interface DefaultSubscriptionSetting {
   group_id: number;
@@ -390,6 +391,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   affiliate_rebate_freeze_hours: number;
   affiliate_rebate_duration_days: number;
   affiliate_rebate_per_invitee_cap: number;
+  affiliate_admin_recharge_enabled?: boolean;
   default_concurrency: number;
   default_user_rpm_limit: number;
   default_subscriptions: DefaultSubscriptionSetting[];
@@ -446,6 +448,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   contact_info: string;
   doc_url: string;
   home_content: string;
+  compact_home_enabled?: boolean;
   hide_ccs_import_button: boolean;
   table_default_page_size: number;
   table_page_size_options: number[];
@@ -620,7 +623,11 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   payment_enabled_types: string[];
   payment_balance_disabled: boolean;
   payment_balance_recharge_multiplier: number;
+  payment_subscription_cny_conversion_enabled?: boolean;
   payment_recharge_fee_rate: number;
+  payment_recharge_bonus_tiers?: RechargeBonusTier[];
+  payment_recharge_bonus_mode?: RechargeBonusMode | string;
+  payment_recharge_bonus_notice?: string;
   payment_load_balance_strategy: string;
   payment_product_name_prefix: string;
   payment_product_name_suffix: string;
@@ -632,6 +639,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
   payment_cancel_rate_limit_unit: string;
   payment_cancel_rate_limit_window_mode: string;
   payment_alipay_force_qrcode?: boolean;
+  payment_alipay_mobile_precreate_deep_link?: boolean;
   payment_visible_method_alipay_source?: string;
   payment_visible_method_wxpay_source?: string;
   payment_visible_method_alipay_enabled?: boolean;
@@ -659,6 +667,7 @@ export interface SystemSettings extends OpenAISchedulerSettings {
 
   // Available Channels feature switch
   available_channels_enabled: boolean;
+  subscription_enabled?: boolean;
   model_square_enabled: boolean;
   openai_remote_compaction_v2_enabled: boolean;
   group_usage_rollup_enabled: boolean;
@@ -667,6 +676,10 @@ export interface SystemSettings extends OpenAISchedulerSettings {
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: boolean;
+
+  // Usage error visibility & IP geo lookup switches
+  allow_user_view_error_requests?: boolean;
+  usage_ip_geo_enabled?: boolean;
 
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
@@ -713,6 +726,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   affiliate_rebate_freeze_hours?: number;
   affiliate_rebate_duration_days?: number;
   affiliate_rebate_per_invitee_cap?: number;
+  affiliate_admin_recharge_enabled?: boolean;
   default_concurrency?: number;
   default_user_rpm_limit?: number;
   default_subscriptions?: DefaultSubscriptionSetting[];
@@ -768,6 +782,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   contact_info?: string;
   doc_url?: string;
   home_content?: string;
+  compact_home_enabled?: boolean;
   hide_ccs_import_button?: boolean;
   table_default_page_size?: number;
   table_page_size_options?: number[];
@@ -885,6 +900,8 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   min_claude_code_version?: string;
   max_claude_code_version?: string;
   allow_ungrouped_key_scheduling?: boolean;
+  allow_user_view_error_requests?: boolean;
+  usage_ip_geo_enabled?: boolean;
   openai_ttft_mode?: string;
   enable_fingerprint_unification?: boolean;
   enable_metadata_passthrough?: boolean;
@@ -916,7 +933,11 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   payment_enabled_types?: string[];
   payment_balance_disabled?: boolean;
   payment_balance_recharge_multiplier?: number;
+  payment_subscription_cny_conversion_enabled?: boolean;
   payment_recharge_fee_rate?: number;
+  payment_recharge_bonus_tiers?: RechargeBonusTier[];
+  payment_recharge_bonus_mode?: RechargeBonusMode | string;
+  payment_recharge_bonus_notice?: string;
   payment_load_balance_strategy?: string;
   payment_product_name_prefix?: string;
   payment_product_name_suffix?: string;
@@ -928,6 +949,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
   payment_cancel_rate_limit_unit?: string;
   payment_cancel_rate_limit_window_mode?: string;
   payment_alipay_force_qrcode?: boolean;
+  payment_alipay_mobile_precreate_deep_link?: boolean;
   payment_visible_method_alipay_source?: string;
   payment_visible_method_wxpay_source?: string;
   payment_visible_method_alipay_enabled?: boolean;
@@ -952,6 +974,7 @@ export interface UpdateSettingsRequest extends OpenAISchedulerSettings {
 
   // Available Channels feature switch
   available_channels_enabled?: boolean;
+  subscription_enabled?: boolean;
   model_square_enabled?: boolean;
   openai_remote_compaction_v2_enabled?: boolean;
   group_usage_rollup_enabled?: boolean;

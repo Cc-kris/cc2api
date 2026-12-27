@@ -22,6 +22,7 @@ type opsRepoMock struct {
 	ListAIAnalysisTasksFn            func(ctx context.Context, limit int) ([]*OpsAIAnalysisTask, error)
 	ListAIAnalysisReportHistoryFn    func(ctx context.Context, limit int) ([]*OpsAIAnalysisReportHistoryItem, error)
 	GetErrorLogByIDFn                func(ctx context.Context, id int64) (*OpsErrorLogDetail, error)
+	GetUserErrorLogByIDFn            func(ctx context.Context, userID, id int64) (*OpsErrorLogDetail, error)
 	BatchInsertSystemLogsFn          func(ctx context.Context, inputs []*OpsInsertSystemLogInput) (int64, error)
 	ListSystemLogsFn                 func(ctx context.Context, filter *OpsSystemLogFilter) (*OpsSystemLogList, error)
 	GetDashboardOverviewFn           func(ctx context.Context, filter *OpsDashboardFilter) (*OpsDashboardOverview, error)
@@ -147,6 +148,13 @@ func (m *opsRepoMock) GetErrorLogByID(ctx context.Context, id int64) (*OpsErrorL
 		return m.GetErrorLogByIDFn(ctx, id)
 	}
 	return &OpsErrorLogDetail{}, nil
+}
+
+func (m *opsRepoMock) GetUserErrorLogByID(ctx context.Context, userID, id int64) (*OpsErrorLogDetail, error) {
+	if m.GetUserErrorLogByIDFn != nil {
+		return m.GetUserErrorLogByIDFn(ctx, userID, id)
+	}
+	return m.GetErrorLogByID(ctx, id)
 }
 
 func (m *opsRepoMock) ListRequestDetails(ctx context.Context, filter *OpsRequestDetailFilter) ([]*OpsRequestDetail, int64, error) {

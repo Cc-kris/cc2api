@@ -1,0 +1,126 @@
+//go:build unit
+
+package service
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// 这些用例锁死"每个入口只声明自己真正要改的列"：
+// 任何退回整行回写的改动都会让并发写入被陈旧快照覆盖，并在这里变红。
+
+func TestUpdateProfile_OnlyDeclaresRequestedColumns(t *testing.T) {
+	username := "renamed"
+	concurrency := 8
+	email := "new@example.com"
+
+	tests := []struct {
+		name string
+		req  UpdateProfileRequest
+		want UserUpdateFields
+	}{
+		{
+			name: "username only",
+			req:  UpdateProfileRequest{Username: &username},
+			want: UserUpdateFields{Username: true},
+		},
+		{
+			name: "concurrency only",
+			req:  UpdateProfileRequest{Concurrency: &concurrency},
+			want: UserUpdateFields{Concurrency: true},
+		},
+		{
+			name: "email and username",
+			req:  UpdateProfileRequest{Email: &email, Username: &username},
+			want: UserUpdateFields{Email: true, Username: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &mockUserRepo{getByIDUser: &User{ID: 7, Email: "old@example.com", Balance: 0.30, Status: StatusActive}}
+			svc := NewUserService(repo, nil, nil, nil)
+
+			_, err := svc.UpdateProfile(context.Background(), 7, tt.req)
+			require.NoError(t, err)
+			require.Equal(t, []UserUpdateFields{tt.want}, repo.updateFields)
+		})
+	}
+}
+
+// 只改头像时用户行没有任何列要写，不应产生一次整行更新。
+func TestUpdateProfile_AvatarOnlySkipsUserRowWrite(t *testing.T) {
+	repo := &mockUserRepo{getByIDUser: &User{ID: 7, Balance: 0.30}}
+	svc := NewUserService(repo, nil, nil, nil)
+
+	avatar := "https://cdn.example.com/a.png"
+	_, err := svc.UpdateProfile(context.Background(), 7, UpdateProfileRequest{AvatarURL: &avatar})
+	require.NoError(t, err)
+	require.Len(t, repo.upsertAvatarArgs, 1, "avatar must still be stored")
+	require.Equal(t, []UserUpdateFields{{}}, repo.updateFields, "no user column should be declared")
+}
+
+func TestChangePassword_OnlyDeclaresPasswordHash(t *testing.T) {
+	user := &User{ID: 7, Balance: 0.30}
+	require.NoError(t, user.SetPassword("old-password"))
+	repo := &mockUserRepo{getByIDUser: user}
+	svc := NewUserService(repo, nil, nil, nil)
+
+	err := svc.ChangePassword(context.Background(), 7, ChangePasswordRequest{
+		CurrentPassword: "old-password",
+		NewPassword:     "new-password",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []UserUpdateFields{{PasswordHash: true}}, repo.updateFields)
+}
+
+func TestUpdateStatus_OnlyDeclaresStatus(t *testing.T) {
+	repo := &mockUserRepo{getByIDUser: &User{ID: 7, Balance: 0.30, Status: StatusActive}}
+	svc := NewUserService(repo, nil, nil, nil)
+
+	require.NoError(t, svc.UpdateStatus(context.Background(), 7, StatusDisabled))
+	require.Equal(t, []UserUpdateFields{{Status: true}}, repo.updateFields)
+}
+
+func TestAdminUpdateUser_OnlyDeclaresSubmittedFields(t *testing.T) {
+	notes := "vip"
+	restrict := true
+	rpm := 120
+	groups := []int64{1, 2}
+
+	tests := []struct {
+		name  string
+		input *UpdateUserInput
+		want  UserUpdateFields
+	}{
+		{
+			name:  "notes only",
+			input: &UpdateUserInput{Notes: &notes},
+			want:  UserUpdateFields{Notes: true},
+		},
+		{
+			name:  "restrict public groups only",
+			input: &UpdateUserInput{RestrictPublicGroups: &restrict},
+			want:  UserUpdateFields{RestrictPublicGroups: true},
+		},
+		{
+			name:  "rpm and allowed groups",
+			input: &UpdateUserInput{RPMLimit: &rpm, AllowedGroups: &groups},
+			want:  UserUpdateFields{RPMLimit: true, AllowedGroups: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &mockUserRepo{getByIDUser: &User{ID: 7, Role: RoleUser, Status: StatusActive, Balance: 50}}
+			svc := &adminServiceImpl{userRepo: repo}
+
+			_, err := svc.UpdateUser(context.Background(), 7, tt.input)
+			require.NoError(t, err)
+			require.Equal(t, []UserUpdateFields{tt.want}, repo.updateFields)
+		})
+	}
+}

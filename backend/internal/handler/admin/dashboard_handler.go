@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -498,7 +499,12 @@ func (h *DashboardHandler) GetUserUsageTrend(c *gin.Context) {
 		limit = 12
 	}
 
-	trend, hit, err := h.getUserUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, limit)
+	metric := strings.TrimSpace(c.DefaultQuery("metric", "tokens"))
+	if metric != "tokens" && metric != "actual_cost" {
+		metric = "tokens"
+	}
+
+	trend, hit, err := h.getUserUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, limit, metric)
 	if err != nil {
 		response.Error(c, 500, "Failed to get user usage trend")
 		return
@@ -716,11 +722,14 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 			dim.AccountID = id
 		}
 	}
-	if v := c.Query("request_type"); v != "" {
-		if rt, err := strconv.ParseInt(v, 10, 16); err == nil {
-			rtVal := int16(rt)
-			dim.RequestType = &rtVal
+	if v := strings.TrimSpace(c.Query("request_type")); v != "" {
+		parsed, err := parseDashboardUsageRequestType(v)
+		if err != nil {
+			response.BadRequest(c, err.Error())
+			return
 		}
+		rtVal := int16(parsed)
+		dim.RequestType = &rtVal
 	}
 	if v := c.Query("stream"); v != "" {
 		if s, err := strconv.ParseBool(v); err == nil {
@@ -742,6 +751,9 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		}
 	}
 
+	// sort_by 由 repo 层 allowlist 校验;非法值静默回退默认排序(actual_cost)。
+	dim.SortBy = strings.TrimSpace(c.Query("sort_by"))
+
 	limit := 50
 	if v := c.Query("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 200 {
@@ -762,6 +774,21 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		"start_date": startTime.Format("2006-01-02"),
 		"end_date":   endTime.Add(-24 * time.Hour).Format("2006-01-02"),
 	})
+}
+
+// parseDashboardUsageRequestType accepts both canonical string enums (e.g. "sync", "stream",
+// "ws_v2", "unknown", "cyber_blocked") and legacy numeric codes (0..4), rejecting invalid
+// strings and out-of-range integers.
+func parseDashboardUsageRequestType(raw string) (service.RequestType, error) {
+	if parsed, err := service.ParseUsageRequestType(raw); err == nil {
+		return parsed, nil
+	}
+	if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 16); err == nil {
+		if n >= int64(service.RequestTypeUnknown) && n <= int64(service.RequestTypeCyberBlocked) {
+			return service.RequestType(n), nil
+		}
+	}
+	return service.RequestTypeUnknown, fmt.Errorf("invalid request_type %q", raw)
 }
 
 // parseOptionalBoolDashboardFilter parses an optional boolean dashboard filter.

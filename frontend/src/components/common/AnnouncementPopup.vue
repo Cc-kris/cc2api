@@ -2,7 +2,9 @@
   <Teleport to="body">
     <Transition name="popup-fade">
       <div
-        v-if="announcementStore.currentPopup"
+        v-if="displayedAnnouncement"
+        :role="preview ? 'dialog' : undefined"
+        :aria-modal="preview ? 'true' : undefined"
         class="fixed inset-0 z-[120] flex items-start justify-center overflow-y-auto bg-gradient-to-br from-black/70 via-black/60 to-black/70 p-4 pt-[8vh] backdrop-blur-md"
       >
         <div
@@ -35,7 +37,7 @@
 
               <!-- Title -->
               <h2 class="mb-2 text-2xl font-bold leading-tight text-gray-900 dark:text-white">
-                {{ announcementStore.currentPopup.title }}
+                {{ displayedAnnouncement.title }}
               </h2>
 
               <!-- Time -->
@@ -43,7 +45,7 @@
                 <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                   <path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                 </svg>
-                <time>{{ formatRelativeWithDateTime(announcementStore.currentPopup.created_at) }}</time>
+                <time>{{ formatRelativeWithDateTime(displayedAnnouncement.created_at) }}</time>
               </div>
             </div>
           </div>
@@ -54,7 +56,7 @@
               <div class="absolute left-0 top-0 bottom-0 w-1 rounded-full bg-gradient-to-b from-amber-500 via-orange-500 to-yellow-500"></div>
               <div class="pl-6">
                 <div
-                  class="markdown-body prose prose-sm max-w-none dark:prose-invert"
+                  class="announcement-content markdown-body prose prose-sm max-w-none dark:prose-invert"
                   v-html="renderedContent"
                 ></div>
               </div>
@@ -65,14 +67,16 @@
           <div class="border-t border-gray-100 bg-gray-50/50 px-8 py-5 dark:border-dark-700 dark:bg-dark-900/30">
             <div class="flex items-center justify-end">
               <button
+                ref="dismissButtonRef"
                 @click="handleDismiss"
+                data-testid="announcement-popup-dismiss"
                 class="rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 px-6 py-2.5 text-sm font-medium text-white shadow-lg shadow-amber-500/30 transition-all hover:shadow-xl hover:scale-105"
               >
                 <span class="flex items-center gap-2">
                   <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
                   </svg>
-                  {{ t('announcements.markRead') }}
+                  {{ preview ? t('common.close') : t('announcements.markRead') }}
                 </span>
               </button>
             </div>
@@ -84,31 +88,127 @@
 </template>
 
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useAppStore } from '@/stores/app'
 import { useAnnouncementStore } from '@/stores/announcements'
 import { formatRelativeWithDateTime } from '@/utils/format'
 import { renderAnnouncementContent } from '@/utils/announcementContent'
+import type { Announcement, UserAnnouncement } from '@/types'
+
+type PreviewAnnouncement = Pick<Announcement | UserAnnouncement, 'title' | 'content' | 'created_at'>
+
+const props = withDefaults(defineProps<{
+  announcement?: PreviewAnnouncement | null
+  preview?: boolean
+}>(), {
+  announcement: null,
+  preview: false,
+})
+
+const emit = defineEmits<{
+  close: []
+}>()
 
 const { t } = useI18n()
+const appStore = useAppStore()
 const announcementStore = useAnnouncementStore()
 
+const displayedAnnouncement = computed(() => (
+  props.preview ? props.announcement : announcementStore.currentPopup
+))
 
-const renderedContent = computed(() => renderAnnouncementContent(announcementStore.currentPopup?.content))
+const renderedContent = computed(() => renderAnnouncementContent(displayedAnnouncement.value?.content))
 
-function handleDismiss() {
-  announcementStore.dismissPopup()
+const dismissButtonRef = ref<HTMLButtonElement | null>(null)
+let ownsBodyScrollLock = false
+let previousBodyOverflow = ''
+let previousFocusedElement: HTMLElement | null = null
+let previewKeydownBound = false
+
+function handlePreviewKeydown(event: KeyboardEvent) {
+  if (!props.preview || !displayedAnnouncement.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  event.stopPropagation()
+  emit('close')
 }
 
-// Manage body overflow — only set, never unset (bell component handles restore)
+function attachPreviewTrap() {
+  if (!previewKeydownBound) {
+    window.addEventListener('keydown', handlePreviewKeydown, true)
+    previewKeydownBound = true
+  }
+  previousFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  dismissButtonRef.value?.focus()
+}
+
+function detachPreviewTrap() {
+  if (previewKeydownBound) {
+    window.removeEventListener('keydown', handlePreviewKeydown, true)
+    previewKeydownBound = false
+  }
+  const restoreTarget = previousFocusedElement
+  previousFocusedElement = null
+  if (restoreTarget && restoreTarget.isConnected) {
+    restoreTarget.focus()
+  }
+}
+
+function acquireBodyScrollLock() {
+  if (ownsBodyScrollLock) return
+  previousBodyOverflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+  ownsBodyScrollLock = true
+}
+
+function releaseBodyScrollLock() {
+  if (!ownsBodyScrollLock) return
+  document.body.style.overflow = previousBodyOverflow
+  previousBodyOverflow = ''
+  ownsBodyScrollLock = false
+}
+
+async function handleDismiss() {
+  if (props.preview) {
+    emit('close')
+    return
+  }
+  const marked = await announcementStore.dismissPopup()
+  if (!marked) {
+    appStore.showError(t('common.unknownError'))
+  }
+}
+
+// In preview mode, acquire and restore only our own inline overflow lock so
+// closing a preview stacked over another dialog never unlocks the parent, and
+// intercept Escape in capture phase so stacked BaseDialog instances stay open.
 watch(
-  () => announcementStore.currentPopup,
+  displayedAnnouncement,
   (popup) => {
+    if (props.preview) {
+      if (popup) {
+        acquireBodyScrollLock()
+        attachPreviewTrap()
+      } else {
+        detachPreviewTrap()
+        releaseBodyScrollLock()
+      }
+      return
+    }
     if (popup) {
       document.body.style.overflow = 'hidden'
     }
-  }
+  },
+  { immediate: true, flush: 'post' }
 )
+
+onBeforeUnmount(() => {
+  if (props.preview) {
+    detachPreviewTrap()
+    releaseBodyScrollLock()
+  }
+})
 </script>
 
 <style scoped>

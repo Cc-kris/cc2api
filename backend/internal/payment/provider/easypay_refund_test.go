@@ -200,10 +200,13 @@ func TestEasyPayQueryOrderUsesGET(t *testing.T) {
 	var gotMethod string
 	var gotPath string
 	var gotQuery url.Values
+	var gotForm url.Values
 	server := newInProcessServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		gotQuery = r.URL.Query()
+		_ = r.ParseForm()
+		gotForm = r.PostForm
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"code":1,"msg":"查询订单号成功！","status":1,"money":"10.00","trade_no":"trade-123"}`))
 	}))
@@ -217,8 +220,8 @@ func TestEasyPayQueryOrderUsesGET(t *testing.T) {
 	if resp == nil || resp.Status != payment.ProviderStatusPaid || resp.Amount != 10.00 || resp.TradeNo != "trade-123" {
 		t.Fatalf("QueryOrder response = %+v, want paid amount 10 with upstream trade number", resp)
 	}
-	if gotMethod != http.MethodGet {
-		t.Fatalf("query method = %q, want GET", gotMethod)
+	if gotMethod != http.MethodPost {
+		t.Fatalf("query method = %q, want POST (with URL query + mirrored form body)", gotMethod)
 	}
 	if gotPath != "/api.php" {
 		t.Fatalf("query path = %q, want /api.php", gotPath)
@@ -231,6 +234,9 @@ func TestEasyPayQueryOrderUsesGET(t *testing.T) {
 	} {
 		if got := gotQuery.Get(key); got != want {
 			t.Fatalf("query[%s] = %q, want %q (query=%v)", key, got, want, gotQuery)
+		}
+		if got := gotForm.Get(key); got != want {
+			t.Fatalf("form[%s] = %q, want %q (form=%v)", key, got, want, gotForm)
 		}
 	}
 }

@@ -89,11 +89,34 @@ type cacheWriteTask struct {
 	balance          float64
 	amount           float64
 	subscriptionData *subscriptionCacheData
+	subCacheGen      uint64
+	redisEpoch       int64
+	hasRedisEpoch    bool
+	capturedAt       time.Time
 }
+
+const (
+	maxBillingSubCacheGenEntries = 65536
+	billingSubStripeCount        = 64
+	// Maximum allowed age of a queued subscription cache write task from pre-load capture time.
+	// Strictly orders of magnitude shorter than the 24h Redis epoch key TTL so delayed writes
+	// can never outlive the epoch key and accidentally match an expired/missing epoch (0).
+	maxSubscriptionCacheWriteAge = 30 * time.Second
+)
 
 // apiKeyRateLimitLoader defines the interface for loading rate limit data from DB.
 type apiKeyRateLimitLoader interface {
 	GetRateLimitData(ctx context.Context, keyID int64) (*APIKeyRateLimitData, error)
+}
+
+type subscriptionCacheInvalidationPubSub interface {
+	PublishSubscriptionCacheInvalidation(ctx context.Context, cacheKey string) error
+	SubscribeSubscriptionCacheInvalidation(ctx context.Context, handler func(cacheKey string)) error
+}
+
+type subscriptionCacheEpochStore interface {
+	GetSubscriptionCacheEpoch(ctx context.Context, userID, groupID int64) (int64, error)
+	SetSubscriptionCacheIfEpoch(ctx context.Context, userID, groupID int64, data *SubscriptionCacheData, expectedEpoch int64) error
 }
 
 // BillingCacheService 计费缓存服务
@@ -116,6 +139,11 @@ type BillingCacheService struct {
 	stopped            atomic.Bool
 	balanceLoadSF      singleflight.Group
 	quotaLoadSF        singleflight.Group
+	subCacheGenMu      sync.Mutex
+	subCacheGenSeq     uint64
+	subCacheGenFloor   uint64
+	subCacheGen        map[string]uint64
+	subCacheStripes    [billingSubStripeCount]sync.Mutex
 	// 丢弃日志节流计数器（减少高负载下日志噪音）
 	cacheWriteDropFullCount     uint64
 	cacheWriteDropFullLastLog   int64
@@ -216,13 +244,9 @@ func (s *BillingCacheService) cacheWriteWorker(ch <-chan cacheWriteTask) {
 		case cacheWriteSetBalance:
 			s.setBalanceCache(ctx, task.userID, task.balance)
 		case cacheWriteSetSubscription:
-			s.setSubscriptionCache(ctx, task.userID, task.groupID, task.subscriptionData)
+			s.setSubscriptionCacheIfCurrent(ctx, task.userID, task.groupID, task.subscriptionData, task.subCacheGen, task.redisEpoch, task.hasRedisEpoch, task.capturedAt)
 		case cacheWriteUpdateSubscriptionUsage:
-			if s.cache != nil {
-				if err := s.cache.UpdateSubscriptionUsage(ctx, task.userID, task.groupID, task.amount); err != nil {
-					logger.LegacyPrintf("service.billing_cache", "Warning: update subscription cache failed for user %d group %d: %v", task.userID, task.groupID, err)
-				}
-			}
+			s.updateSubscriptionUsageIfCurrent(ctx, task.userID, task.groupID, task.amount, task.subCacheGen, task.capturedAt)
 		case cacheWriteDeductBalance:
 			if s.cache != nil {
 				if err := s.cache.DeductUserBalance(ctx, task.userID, task.amount); err != nil {
@@ -406,6 +430,48 @@ func (s *BillingCacheService) InvalidateUserBalance(ctx context.Context, userID 
 // 订阅缓存方法
 // ============================================
 
+func (s *BillingCacheService) subCacheStripe(userID, groupID int64) *sync.Mutex {
+	idx := uint64(userID*31+groupID) % billingSubStripeCount
+	return &s.subCacheStripes[idx]
+}
+
+func (s *BillingCacheService) subCacheGeneration(key string) uint64 {
+	s.subCacheGenMu.Lock()
+	defer s.subCacheGenMu.Unlock()
+	if g, ok := s.subCacheGen[key]; ok {
+		return g
+	}
+	return s.subCacheGenFloor
+}
+
+func (s *BillingCacheService) bumpSubCacheGenerationByKey(key string) uint64 {
+	s.subCacheGenMu.Lock()
+	defer s.subCacheGenMu.Unlock()
+	s.subCacheGenSeq++
+	if s.subCacheGen == nil {
+		s.subCacheGen = make(map[string]uint64)
+	} else if len(s.subCacheGen) >= maxBillingSubCacheGenEntries {
+		clear(s.subCacheGen)
+		s.subCacheGenFloor = s.subCacheGenSeq
+	}
+	s.subCacheGen[key] = s.subCacheGenSeq
+	return s.subCacheGenSeq
+}
+
+// BumpSubscriptionCacheGenerationByKey advances the local invalidation epoch for a
+// subscription cache key (e.g. "sub:{userID}:{groupID}") so in-flight DB loads and
+// queued async Redis writes started before invalidation are dropped.
+func (s *BillingCacheService) BumpSubscriptionCacheGenerationByKey(cacheKey string) {
+	if s == nil {
+		return
+	}
+	s.bumpSubCacheGenerationByKey(cacheKey)
+}
+
+func (s *BillingCacheService) isSubCacheGenerationCurrent(key string, expected uint64) bool {
+	return s.subCacheGeneration(key) == expected
+}
+
 // GetSubscriptionStatus 获取订阅状态（优先从缓存读取）
 func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID, groupID int64) (*subscriptionCacheData, error) {
 	if s.cache == nil {
@@ -418,10 +484,34 @@ func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID,
 		return s.convertFromPortsData(cacheData), nil
 	}
 
+	key := subCacheKey(userID, groupID)
+	capturedAt := time.Now()
+	localGen := s.subCacheGeneration(key)
+	var (
+		redisEpoch    int64
+		hasRedisEpoch bool
+	)
+	if epochStore, ok := s.cache.(subscriptionCacheEpochStore); ok {
+		epoch, epochErr := epochStore.GetSubscriptionCacheEpoch(ctx, userID, groupID)
+		if epochErr != nil {
+			// Fail closed: skip cache write when epoch fence cannot be read so a stale
+			// pre-revoke snapshot can never be written back un-fenced.
+			logger.LegacyPrintf("service.billing_cache", "Warning: get subscription cache epoch failed for user %d group %d: %v (skipping cache write)", userID, groupID, epochErr)
+			return s.getSubscriptionFromDB(ctx, userID, groupID)
+		}
+		redisEpoch = epoch
+		hasRedisEpoch = true
+	}
+
 	// 缓存未命中，从数据库读取
 	data, err := s.getSubscriptionFromDB(ctx, userID, groupID)
 	if err != nil {
 		return nil, err
+	}
+
+	// 若 DB 回源期间发生了失效或耗时超过允许窗口，跳过异步写回以防旧快照污染缓存
+	if !s.isSubCacheGenerationCurrent(key, localGen) || time.Since(capturedAt) > maxSubscriptionCacheWriteAge {
+		return data, nil
 	}
 
 	// 异步建立缓存
@@ -430,6 +520,10 @@ func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID,
 		userID:           userID,
 		groupID:          groupID,
 		subscriptionData: data,
+		subCacheGen:      localGen,
+		redisEpoch:       redisEpoch,
+		hasRedisEpoch:    hasRedisEpoch,
+		capturedAt:       capturedAt,
 	})
 
 	return data, nil
@@ -484,6 +578,68 @@ func (s *BillingCacheService) setSubscriptionCache(ctx context.Context, userID, 
 	}
 }
 
+func (s *BillingCacheService) setSubscriptionCacheIfCurrent(
+	ctx context.Context,
+	userID, groupID int64,
+	data *subscriptionCacheData,
+	expectedGen uint64,
+	expectedRedisEpoch int64,
+	hasRedisEpoch bool,
+	capturedAt time.Time,
+) {
+	if s.cache == nil || data == nil {
+		return
+	}
+	if capturedAt.IsZero() || time.Since(capturedAt) > maxSubscriptionCacheWriteAge {
+		return
+	}
+	key := subCacheKey(userID, groupID)
+	stripe := s.subCacheStripe(userID, groupID)
+	stripe.Lock()
+	defer stripe.Unlock()
+
+	if time.Since(capturedAt) > maxSubscriptionCacheWriteAge || !s.isSubCacheGenerationCurrent(key, expectedGen) {
+		return
+	}
+	if epochStore, ok := s.cache.(subscriptionCacheEpochStore); ok {
+		// Fail closed: never fall back to an un-fenced write when epoch fencing is supported.
+		if !hasRedisEpoch {
+			return
+		}
+		if err := epochStore.SetSubscriptionCacheIfEpoch(ctx, userID, groupID, s.convertToPortsData(data), expectedRedisEpoch); err != nil {
+			logger.LegacyPrintf("service.billing_cache", "Warning: set subscription cache failed for user %d group %d: %v", userID, groupID, err)
+		}
+		return
+	}
+	s.setSubscriptionCache(ctx, userID, groupID, data)
+}
+
+func (s *BillingCacheService) updateSubscriptionUsageIfCurrent(
+	ctx context.Context,
+	userID, groupID int64,
+	costUSD float64,
+	expectedGen uint64,
+	capturedAt time.Time,
+) {
+	if s.cache == nil {
+		return
+	}
+	if capturedAt.IsZero() || time.Since(capturedAt) > maxSubscriptionCacheWriteAge {
+		return
+	}
+	key := subCacheKey(userID, groupID)
+	stripe := s.subCacheStripe(userID, groupID)
+	stripe.Lock()
+	defer stripe.Unlock()
+
+	if time.Since(capturedAt) > maxSubscriptionCacheWriteAge || !s.isSubCacheGenerationCurrent(key, expectedGen) {
+		return
+	}
+	if err := s.cache.UpdateSubscriptionUsage(ctx, userID, groupID, costUSD); err != nil {
+		logger.LegacyPrintf("service.billing_cache", "Warning: update subscription cache failed for user %d group %d: %v", userID, groupID, err)
+	}
+}
+
 // UpdateSubscriptionUsage 更新订阅用量缓存（同步调用）
 func (s *BillingCacheService) UpdateSubscriptionUsage(ctx context.Context, userID, groupID int64, costUSD float64) error {
 	if s.cache == nil {
@@ -497,32 +653,63 @@ func (s *BillingCacheService) QueueUpdateSubscriptionUsage(userID, groupID int64
 	if s.cache == nil {
 		return
 	}
+	key := subCacheKey(userID, groupID)
+	capturedAt := time.Now()
+	localGen := s.subCacheGeneration(key)
 	// 队列满时同步回退，确保订阅用量及时更新。
 	if s.enqueueCacheWrite(cacheWriteTask{
-		kind:    cacheWriteUpdateSubscriptionUsage,
-		userID:  userID,
-		groupID: groupID,
-		amount:  costUSD,
+		kind:        cacheWriteUpdateSubscriptionUsage,
+		userID:      userID,
+		groupID:     groupID,
+		amount:      costUSD,
+		subCacheGen: localGen,
+		capturedAt:  capturedAt,
 	}) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cacheWriteTimeout)
 	defer cancel()
-	if err := s.UpdateSubscriptionUsage(ctx, userID, groupID, costUSD); err != nil {
-		logger.LegacyPrintf("service.billing_cache", "Warning: update subscription cache fallback failed for user %d group %d: %v", userID, groupID, err)
-	}
+	s.updateSubscriptionUsageIfCurrent(ctx, userID, groupID, costUSD, localGen, capturedAt)
 }
 
 // InvalidateSubscription 失效指定订阅缓存
 func (s *BillingCacheService) InvalidateSubscription(ctx context.Context, userID, groupID int64) error {
+	key := subCacheKey(userID, groupID)
+	s.bumpSubCacheGenerationByKey(key)
 	if s.cache == nil {
 		return nil
 	}
+	stripe := s.subCacheStripe(userID, groupID)
+	stripe.Lock()
+	defer stripe.Unlock()
+
 	if err := s.cache.InvalidateSubscriptionCache(ctx, userID, groupID); err != nil {
 		logger.LegacyPrintf("service.billing_cache", "Warning: invalidate subscription cache failed for user %d group %d: %v", userID, groupID, err)
 		return err
 	}
 	return nil
+}
+
+func (s *BillingCacheService) PublishSubscriptionCacheInvalidation(ctx context.Context, cacheKey string) error {
+	if s.cache == nil {
+		return nil
+	}
+	pubsub, ok := s.cache.(subscriptionCacheInvalidationPubSub)
+	if !ok {
+		return nil
+	}
+	return pubsub.PublishSubscriptionCacheInvalidation(ctx, cacheKey)
+}
+
+func (s *BillingCacheService) SubscribeSubscriptionCacheInvalidation(ctx context.Context, handler func(cacheKey string)) error {
+	if s.cache == nil {
+		return nil
+	}
+	pubsub, ok := s.cache.(subscriptionCacheInvalidationPubSub)
+	if !ok {
+		return nil
+	}
+	return pubsub.SubscribeSubscriptionCacheInvalidation(ctx, handler)
 }
 
 // InvalidateAPIKeyRateLimit invalidates the Redis rate-limit usage cache for an API key.
