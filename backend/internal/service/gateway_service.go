@@ -10307,6 +10307,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	} else if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
 		billingModel = input.OriginalModel
 	}
+	billingModel = s.fallbackTypeSafeBillingModel(ctx, apiKey, account, result, billingModel)
 
 	// 确定 RequestedModel（渠道映射前的原始模型）
 	requestedModel := result.Model

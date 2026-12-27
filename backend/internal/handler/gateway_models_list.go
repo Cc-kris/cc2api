@@ -8,6 +8,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -83,6 +84,8 @@ func defaultModelIDsForPlatform(platform string) []string {
 		return ids
 	case service.PlatformGrok:
 		return xai.DefaultModelIDs()
+	case service.PlatformTypeSafe:
+		return []string{typesafe.JevLatestModel}
 	case service.PlatformAnthropic:
 		ids := make([]string, 0, len(claude.DefaultModels))
 		for _, model := range claude.DefaultModels {

@@ -106,26 +106,41 @@ func TestContentModerationEngineHandlerRoundTrip(t *testing.T) {
 	require.Equal(t, service.ContentModerationModelFilterExclude, putResp.Data.ModelFilter.Type)
 	require.Equal(t, []string{"gpt-4o-mini"}, putResp.Data.ModelFilter.Models)
 	require.Contains(t, putResp.Data.EngineConfigs, service.ContentModerationEngineOpenAI)
-	require.NotContains(t, putResp.Data.EngineConfigs, "typesafe")
+	require.Contains(t, putResp.Data.EngineConfigs, service.ContentModerationEngineTypeSafe)
 
-	// 2. GET returns the same engine config view
+	// 2. PUT valid typesafe engine_configs update
+	tsBody := `{"engine":"typesafe","engine_configs":{"typesafe":{"base_url":"https://api.typesafe.ai","model":"jev-latest","api_keys":["ts-new-secret"],"thresholds":{"sexual":0.91}}}}`
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/config", bytes.NewBufferString(tsBody))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"engine":"typesafe"`)
+	require.Contains(t, rec.Body.String(), `"sexual":0.91`)
+	require.NotContains(t, rec.Body.String(), "ts-new-secret")
+	require.NotContains(t, rec.Body.String(), "sk-legacy-1234")
+	require.NotContains(t, rec.Body.String(), "sk-new-5678")
+
+	// 3. GET returns the same engine config view with both profiles
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/config", nil)
 	r.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"model":"jev-latest"`)
+	require.NotContains(t, rec.Body.String(), "ts-new-secret")
 	require.NotContains(t, rec.Body.String(), "sk-legacy-1234")
 	require.NotContains(t, rec.Body.String(), "sk-new-5678")
 
-	// 3. PUT rejects typesafe engine with 400
+	// 4. PUT rejects unknown engine with 400
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPut, "/config", bytes.NewBufferString(`{"engine":"typesafe"}`))
+	req = httptest.NewRequest(http.MethodPut, "/config", bytes.NewBufferString(`{"engine":"unknown_engine"}`))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 
-	// 4. POST /test-api-keys rejects typesafe engine with 400
+	// 5. POST /test-api-keys rejects unknown engine with 400
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPost, "/test-api-keys", bytes.NewBufferString(`{"engine":"typesafe","prompt":"hello"}`))
+	req = httptest.NewRequest(http.MethodPost, "/test-api-keys", bytes.NewBufferString(`{"engine":"unknown_engine","prompt":"hello"}`))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusBadRequest, rec.Code)

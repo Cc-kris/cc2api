@@ -173,6 +173,8 @@ func RegisterGatewayRoutes(
 			}
 			h.Gateway.Messages(c)
 		}))
+		// System One carries only JSON text, so it uses the text body limit.
+		gateway.POST("/systemone", textBodyLimit, h.Gateway.SystemOne)
 		// /v1/messages/count_tokens: Grok estimates locally; OpenAI uses the
 		// Anthropic-compatible Responses input_tokens bridge.
 		gateway.POST("/messages/count_tokens", compositeJSON(service.CompositeRouteEndpointCountTokens, func(c *gin.Context) {

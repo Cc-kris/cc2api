@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
@@ -132,7 +133,7 @@ func (s *GatewayService) CompositeCatalogModels(ctx context.Context, groupID int
 	byPlatform := make(map[string][]Account)
 	for _, account := range accounts {
 		switch account.Platform {
-		case PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok:
+		case PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformTypeSafe:
 			byPlatform[account.Platform] = append(byPlatform[account.Platform], account)
 		}
 	}
@@ -178,6 +179,8 @@ func compositeFallbackDefaultModelIDs(platform string) []string {
 		return ids
 	case PlatformGrok:
 		return xai.DefaultModelIDs()
+	case PlatformTypeSafe:
+		return []string{typesafe.JevLatestModel}
 	default:
 		return nil
 	}

@@ -17,6 +17,7 @@ func TestPlatformLiteLLMProvidersCombinesCatalogWithRegistry(t *testing.T) {
 		service.PlatformKimi:        {"moonshot"},
 		service.PlatformZhipu:       {"zhipu"},
 		service.PlatformDeepSeek:    {"deepseek"},
+		service.PlatformTypeSafe:    {"typesafe"},
 	} {
 		got, ok := platformLiteLLMProviders(platform)
 		require.True(t, ok, platform)

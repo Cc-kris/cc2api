@@ -23,6 +23,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -127,6 +128,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
+		return
+	}
+	if rejectSystemOneOnlyPlatform(c, apiKey, h.errorResponse) {
 		return
 	}
 	reqLog := requestLogger(
@@ -1191,6 +1195,12 @@ func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 		writeCatalogModels(c, models, modelID, func(m openai.Model) string { return m.ID })
 	case service.PlatformGemini:
 		writeCatalogModels(c, geminicli.DefaultModels, modelID, func(m geminicli.Model) string { return m.ID })
+	case service.PlatformTypeSafe:
+		models := claudeModelsFromIDs([]string{typesafe.JevLatestModel})
+		if availableModels != nil {
+			models = []claude.Model{}
+		}
+		writeCatalogModels(c, models, modelID, func(m claude.Model) string { return m.ID })
 	default:
 		writeCatalogModels(c, claude.DefaultModels, modelID, func(m claude.Model) string { return m.ID })
 	}
@@ -1889,6 +1899,9 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	_, ok = middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
+		return
+	}
+	if rejectSystemOneOnlyPlatform(c, apiKey, h.errorResponse) {
 		return
 	}
 	reqLog := requestLogger(

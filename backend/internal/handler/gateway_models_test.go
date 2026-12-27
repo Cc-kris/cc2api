@@ -494,6 +494,49 @@ func TestGatewayModels_CompositeCatalogReadErrors(t *testing.T) {
 func TestGatewayModels_DefaultModelIDsForPlatformUnknownReturnsNil(t *testing.T) {
 	require.Empty(t, defaultModelIDsForPlatform("not-a-provider"))
 	require.Contains(t, defaultModelIDsForPlatform(service.PlatformAnthropic), "claude-sonnet-4-6")
+	require.Equal(t, []string{"jev-latest"}, defaultModelIDsForPlatform(service.PlatformTypeSafe))
+	require.NotContains(t, defaultModelIDsForPlatform(service.PlatformComposite), "jev-latest")
+}
+
+func TestGatewayModels_TypeSafeGroupListsJevLatest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(65)
+	h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+		byGroup: map[int64][]service.Account{
+			groupID: {{ID: 1, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true}},
+		},
+	})
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+		GroupID: &groupID,
+		Group:   &service.Group{ID: groupID, Platform: service.PlatformTypeSafe},
+	})
+	h.Models(c)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var models gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &models))
+	require.Equal(t, []string{"jev-latest"}, modelIDsForTest(models.Data))
+}
+
+func TestGatewayModels_CompositeTypeSafeListingScope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID = int64(66)
+
+	// With a schedulable TypeSafe account, /v1/models dynamically lists jev-latest.
+	withTS := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+		{ID: 2, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+	}, nil)
+	require.Contains(t, withTS, "jev-latest")
+	require.Contains(t, withTS, "claude-opus-4-6")
+
+	// Without a schedulable TypeSafe account, /v1/models excludes jev-latest.
+	withoutTS := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+	}, nil)
+	require.NotContains(t, withoutTS, "jev-latest")
 }
 
 func modelIDsForTest(models []gatewayModelItemForTest) []string {

@@ -53,6 +53,7 @@ var platformList = []PlatformSpec{
 	{ID: PlatformKimi, DisplayName: "Kimi", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "moonshot", GroupPlatform: true, QuotaPlatform: true},
 	{ID: PlatformZhipu, DisplayName: "智谱", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "zhipu", GroupPlatform: true, QuotaPlatform: true},
 	{ID: PlatformDeepSeek, DisplayName: "DeepSeek", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "deepseek", GroupPlatform: true, QuotaPlatform: true},
+	{ID: PlatformTypeSafe, DisplayName: "TypeSafe / Jev", Gateway: PlatformGatewayAnthropic, LiteLLMProvider: "typesafe", GroupPlatform: true, QuotaPlatform: true},
 }
 
 var platformIndex = func() map[string]int {

@@ -12,17 +12,17 @@ var (
 	// 覆盖改造前散落在 domain / service / handler / routes 的各手写列表。
 	legacyDisplayOrder = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformTypeSafe,
 	}
 	// legacyQuotaPlatforms 对应 service/domain_constants.go 改造前的 AllowedQuotaPlatforms。
 	legacyQuotaPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformTypeSafe,
 	}
 	// legacyGroupPlatforms 对应 handler/admin/group_handler.go 改造前的 oneof 列表。
 	legacyGroupPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformTypeSafe,
 	}
 	// legacyOpenAIGateway 对应 server/routes/gateway.go 改造前的 isOpenAICompatiblePlatform。
 	legacyOpenAIGateway = []string{
@@ -43,18 +43,19 @@ func TestPlatformListMatchesLegacyLists(t *testing.T) {
 	require.Equal(t, legacyOpenAIGateway, PlatformIDsWhere(func(spec PlatformSpec) bool {
 		return spec.Gateway == PlatformGatewayOpenAI
 	}))
-	// seedace/ollama 没有聊天网关，anthropic/gemini/antigravity 走各自网关。
-	for _, platform := range []string{PlatformSeedace, PlatformOllama, PlatformAnthropic, PlatformGemini, PlatformAntigravity} {
+	// seedace/ollama 没有聊天网关，anthropic/gemini/antigravity/typesafe 走各自网关。
+	for _, platform := range []string{PlatformSeedace, PlatformOllama, PlatformAnthropic, PlatformGemini, PlatformAntigravity, PlatformTypeSafe} {
 		require.False(t, UsesOpenAIGateway(platform), platform)
 	}
 }
 
 func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
-	require.Len(t, ConcretePlatformIDs(), 10)
+	require.Len(t, ConcretePlatformIDs(), 11)
 	require.Contains(t, ConcretePlatformIDs(), PlatformSeedace)
 	require.Contains(t, ConcretePlatformIDs(), PlatformOllama)
+	require.Contains(t, ConcretePlatformIDs(), PlatformTypeSafe)
 
-	require.Len(t, QuotaPlatformIDs(), 9)
+	require.Len(t, QuotaPlatformIDs(), 10)
 
 	require.True(t, IsGroupPlatform(PlatformSeedace))
 	require.False(t, IsGroupPlatform(PlatformOllama))

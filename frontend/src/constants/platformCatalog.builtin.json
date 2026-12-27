@@ -87,6 +87,15 @@
       "litellm_provider": "deepseek",
       "group_platform": true,
       "quota_platform": true
+    },
+    {
+      "id": "typesafe",
+      "display_name": "TypeSafe / Jev",
+      "gateway": "anthropic",
+      "cn_provider": false,
+      "litellm_provider": "typesafe",
+      "group_platform": true,
+      "quota_platform": true
     }
   ],
   "composite_precedence": [
@@ -99,6 +108,7 @@
     "ollama",
     "kimi",
     "zhipu",
-    "deepseek"
+    "deepseek",
+    "typesafe"
   ]
 }
