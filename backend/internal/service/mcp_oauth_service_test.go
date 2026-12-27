@@ -132,8 +132,10 @@ func (r *mcpOAuthMemoryRepo) TouchGrant(_ context.Context, id string, now time.T
 	if grant == nil || grant.RevokedAt != nil || !now.Before(grant.ExpiresAt) {
 		return ErrMCPOAuthNotFound
 	}
-	grant.LastUsedAt = &now
-	r.touches++
+	if grant.LastUsedAt == nil || !now.Before(grant.LastUsedAt.Add(MCPOAuthTouchInterval)) {
+		grant.LastUsedAt = &now
+		r.touches++
+	}
 	return nil
 }
 
@@ -667,6 +669,53 @@ func TestMCPOAuthAuthenticateThrottlesLastUsedWrites(t *testing.T) {
 	_, err := f.s.Authenticate(context.Background(), tokens.AccessToken)
 	require.NoError(t, err)
 	require.Equal(t, 2, f.r.touches)
+}
+
+func TestMCPOAuthConcurrentAuthenticateAtomicallyThrottlesLastUsed(t *testing.T) {
+	f := newMCPOAuthFixture(t)
+	tokens := f.tokens(t)
+	_, err := f.s.Authenticate(context.Background(), tokens.AccessToken)
+	require.NoError(t, err)
+	require.Equal(t, 1, f.r.touches)
+
+	// Expire the throttle window and fire 16 concurrent Authenticate calls.
+	// Atomic repo-level throttling must record at most one write while every
+	// valid concurrent request succeeds without false invalidation.
+	f.r.mu.Lock()
+	for _, grant := range f.r.grants {
+		stale := time.Now().Add(-MCPOAuthTouchInterval - time.Second)
+		grant.LastUsedAt = &stale
+	}
+	f.r.mu.Unlock()
+
+	const workers = 16
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, authErr := f.s.Authenticate(context.Background(), tokens.AccessToken)
+			errs <- authErr
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for authErr := range errs {
+		require.NoError(t, authErr)
+	}
+	f.r.mu.Lock()
+	touches := f.r.touches
+	f.r.mu.Unlock()
+	require.Equal(t, 2, touches, "concurrent calls past the 1-minute window must produce only one last_used_at write")
+
+	// Revoking the grant still fails authentication even within the throttle window.
+	require.NoError(t, f.s.RevokeAllGrants(context.Background(), 7))
+	_, err = f.s.Authenticate(context.Background(), tokens.AccessToken)
+	require.ErrorIs(t, err, ErrMCPOAuthInvalidToken)
 }
 
 func TestMCPOAuthRevokeAllGrantsEndsEveryFamily(t *testing.T) {

@@ -12,8 +12,14 @@ import (
 
 var corsWarningOnce sync.Once
 
-// CORS 跨域中间件
+// CORS 跨域中间件（默认不开启 MCP 公开路径与协议头扩展）。
 func CORS(cfg config.CORSConfig) gin.HandlerFunc {
+	return CORSWithMCP(cfg, false)
+}
+
+// CORSWithMCP 跨域中间件；仅当 mcpEnabled 为 true 时才放行精确公开 MCP OAuth 发现/协议路径，
+// 并仅对精确传输路径 /api/v1/mcp 放行 MCP 协议头与 WWW-Authenticate 响应头暴露。
+func CORSWithMCP(cfg config.CORSConfig, mcpEnabled bool) gin.HandlerFunc {
 	allowedOrigins := normalizeOrigins(cfg.AllowedOrigins)
 	allowAll := false
 	for _, origin := range allowedOrigins {
@@ -53,7 +59,6 @@ func CORS(cfg config.CORSConfig) gin.HandlerFunc {
 	allowHeaders := []string{
 		"Content-Type", "Content-Length", "Accept-Encoding", "X-CSRF-Token", "Authorization",
 		"accept", "origin", "Cache-Control", "X-Requested-With", "X-API-Key", "X-Admin-UI-Request", "X-User-UI-Request",
-		"MCP-Protocol-Version", "MCP-Session-Id",
 	}
 	// OpenAI Node SDK 会发送 x-stainless-* 请求头，需在 CORS 中显式放行。
 	openAIProperties := []string{
@@ -64,29 +69,34 @@ func CORS(cfg config.CORSConfig) gin.HandlerFunc {
 		allowHeaders = append(allowHeaders, "x-stainless-"+prop)
 	}
 	allowHeadersValue := strings.Join(allowHeaders, ", ")
+	mcpAllowHeadersValue := allowHeadersValue + ", MCP-Protocol-Version, MCP-Session-Id"
 
 	return func(c *gin.Context) {
+		escapedPath := c.Request.URL.EscapedPath()
 		// OAuth discovery and public-client protocol endpoints use no browser
-		// session credentials. Keep this exception exact so consent and account
-		// management APIs retain the configured origin policy.
-		if method := publicMCPOAuthMethod(c.Request.URL.EscapedPath()); method != "" &&
-			(c.Request.Method == method || c.Request.Method == http.MethodOptions) {
-			if requested := c.GetHeader("Access-Control-Request-Method"); c.Request.Method == http.MethodOptions && requested != "" && requested != method {
-				c.AbortWithStatus(http.StatusForbidden)
+		// session credentials. Keep this exception exact and gated on MCP being
+		// explicitly enabled so disabled deployments and non-MCP APIs retain the
+		// configured origin policy.
+		if mcpEnabled {
+			if method := publicMCPOAuthMethod(escapedPath); method != "" &&
+				(c.Request.Method == method || c.Request.Method == http.MethodOptions) {
+				if requested := c.GetHeader("Access-Control-Request-Method"); c.Request.Method == http.MethodOptions && requested != "" && requested != method {
+					c.AbortWithStatus(http.StatusForbidden)
+					return
+				}
+				c.Header("Access-Control-Allow-Origin", "*")
+				c.Writer.Header().Del("Access-Control-Allow-Credentials")
+				c.Header("Access-Control-Allow-Headers", "Content-Type")
+				c.Header("Access-Control-Allow-Methods", method+", OPTIONS")
+				c.Header("Access-Control-Expose-Headers", "WWW-Authenticate")
+				c.Header("Access-Control-Max-Age", "86400")
+				if c.Request.Method == http.MethodOptions {
+					c.AbortWithStatus(http.StatusNoContent)
+					return
+				}
+				c.Next()
 				return
 			}
-			c.Header("Access-Control-Allow-Origin", "*")
-			c.Writer.Header().Del("Access-Control-Allow-Credentials")
-			c.Header("Access-Control-Allow-Headers", "Content-Type")
-			c.Header("Access-Control-Allow-Methods", method+", OPTIONS")
-			c.Header("Access-Control-Expose-Headers", "WWW-Authenticate")
-			c.Header("Access-Control-Max-Age", "86400")
-			if c.Request.Method == http.MethodOptions {
-				c.AbortWithStatus(http.StatusNoContent)
-				return
-			}
-			c.Next()
-			return
 		}
 		origin := strings.TrimSpace(c.GetHeader("Origin"))
 		originAllowed := allowAll
@@ -104,9 +114,14 @@ func CORS(cfg config.CORSConfig) gin.HandlerFunc {
 			if allowCredentials {
 				c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 			}
-			c.Writer.Header().Set("Access-Control-Allow-Headers", allowHeadersValue)
+			if mcpEnabled && escapedPath == "/api/v1/mcp" {
+				c.Writer.Header().Set("Access-Control-Allow-Headers", mcpAllowHeadersValue)
+				c.Writer.Header().Set("Access-Control-Expose-Headers", "ETag, Server-Timing, WWW-Authenticate")
+			} else {
+				c.Writer.Header().Set("Access-Control-Allow-Headers", allowHeadersValue)
+				c.Writer.Header().Set("Access-Control-Expose-Headers", "ETag, Server-Timing")
+			}
 			c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE, PATCH")
-			c.Writer.Header().Set("Access-Control-Expose-Headers", "ETag, Server-Timing, WWW-Authenticate")
 			c.Writer.Header().Set("Access-Control-Max-Age", "86400")
 		}
 		// 处理预检请求

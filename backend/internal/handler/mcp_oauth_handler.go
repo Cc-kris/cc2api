@@ -156,6 +156,9 @@ func (h *MCPOAuthHandler) Token(c *gin.Context) {
 
 func (h *MCPOAuthHandler) RevokeToken(c *gin.Context) {
 	mcpOAuthNoStore(c)
+	if _, ok := h.resource(c, true); !ok {
+		return
+	}
 	form, ok := mcpOAuthReadForm(c)
 	if !ok {
 		return

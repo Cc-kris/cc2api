@@ -198,6 +198,11 @@ func TestMCPOAuthHandlerMetadataRawAndHostIndependent(t *testing.T) {
 		require.Equal(t, "server_error", handlerMCPJSON(t, rec)["error"])
 		require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 	}
+	c, rec := handlerMCPContext(t, http.MethodPost, "https://attacker.example/api/v1/mcp/oauth/revoke", "client_id=c1&token=mcp_rt_x", "application/x-www-form-urlencoded")
+	h.RevokeToken(c)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Equal(t, "server_error", handlerMCPJSON(t, rec)["error"])
+	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 }
 
 func TestMCPOAuthHandlerConnectionConfigUsesCanonicalResource(t *testing.T) {

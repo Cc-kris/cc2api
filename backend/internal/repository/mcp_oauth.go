@@ -8,6 +8,7 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -21,6 +22,21 @@ type mcpOAuthRepository struct {
 
 func NewMCPOAuthRepository(client *dbent.Client, db *sql.DB) service.MCPOAuthRepository {
 	return &mcpOAuthRepository{client: client, db: db}
+}
+
+// ProvideMCPOAuthRepository creates the repository and, when MCP is enabled,
+// pre-warms the HMAC client ID signing key during startup so anonymous client
+// registration performs zero database writes even on a cold start.
+func ProvideMCPOAuthRepository(client *dbent.Client, db *sql.DB, cfg *config.Config) (service.MCPOAuthRepository, error) {
+	repo := &mcpOAuthRepository{client: client, db: db}
+	if cfg != nil && cfg.MCP.Enabled() && client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := repo.ClientIDKey(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return repo, nil
 }
 
 // ClientIDKey loads the key that signs stateless client IDs, creating it on
@@ -196,7 +212,27 @@ func (r *mcpOAuthRepository) consumeAndIssue(ctx context.Context, hash, grantID 
 }
 
 func (r *mcpOAuthRepository) TouchGrant(ctx context.Context, id string, at time.Time) error {
-	return mcpOAuthResult(r.db.ExecContext(ctx, `UPDATE mcp_oauth_grants SET last_used_at=$2 WHERE id=$1 AND revoked_at IS NULL AND expires_at>$2`, id, at))
+	result, err := r.db.ExecContext(ctx,
+		`UPDATE mcp_oauth_grants SET last_used_at=$2 WHERE id=$1 AND revoked_at IS NULL AND expires_at>$2 AND (last_used_at IS NULL OR last_used_at <= $2 - INTERVAL '1 minute')`,
+		id, at,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	// Distinguish throttled active grants (already touched within the last
+	// minute by a concurrent request) from revoked/expired/missing grants.
+	var active int
+	if err := r.db.QueryRowContext(ctx, `SELECT 1 FROM mcp_oauth_grants WHERE id=$1 AND revoked_at IS NULL AND expires_at>$2`, id, at).Scan(&active); err != nil {
+		return mcpOAuthSQLError(err)
+	}
+	return nil
 }
 
 func (r *mcpOAuthRepository) RevokeGrant(ctx context.Context, userID int64, id string, at time.Time) error {
@@ -204,17 +240,14 @@ func (r *mcpOAuthRepository) RevokeGrant(ctx context.Context, userID int64, id s
 }
 
 func (r *mcpOAuthRepository) RevokeUserGrants(ctx context.Context, userID int64, at time.Time) error {
-	return revokeMCPGrants(ctx, r.db, userID, false, at)
+	return revokeMCPGrants(ctx, r.db, userID, at)
 }
 
-// revokeMCPGrants persists revocation instead of relying on per-request user
-// checks, so restoring an account or role cannot revive earlier grants.
-func revokeMCPGrants(ctx context.Context, exec sqlExecutor, userID int64, adminOnly bool, at time.Time) error {
-	query := `UPDATE mcp_oauth_grants SET revoked_at=$2 WHERE user_id=$1 AND revoked_at IS NULL`
-	if adminOnly {
-		query += ` AND scope='admin'`
-	}
-	_, err := exec.ExecContext(ctx, query, userID, at)
+// revokeMCPGrants persists revocation across all active grants of a user
+// instead of relying on per-request user checks, so restoring an account or
+// role cannot revive earlier grants.
+func revokeMCPGrants(ctx context.Context, exec sqlExecutor, userID int64, at time.Time) error {
+	_, err := exec.ExecContext(ctx, `UPDATE mcp_oauth_grants SET revoked_at=$2 WHERE user_id=$1 AND revoked_at IS NULL`, userID, at)
 	return err
 }
 

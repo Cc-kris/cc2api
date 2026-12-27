@@ -275,6 +275,7 @@ func TestMCPOriginAuthenticationAndRequestLimits(t *testing.T) {
 	} {
 		req := httptest.NewRequest("POST", "http://platform.example/api/v1/mcp", strings.NewReader(strings.Repeat("x", tc.size)))
 		req.Header.Set("Origin", tc.origin)
+		req.Header.Set("Content-Type", "application/json")
 		if tc.token != "" {
 			req.Header.Set("Authorization", "Bearer "+tc.token)
 		}
@@ -297,21 +298,26 @@ func TestMCPTransportAcceptsAuthenticatedOriginsAndJSONMediaTypes(t *testing.T) 
 	r, _ := newTestEndpoint(http.NotFoundHandler())
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
 	for _, tc := range []struct {
-		name, origin, site, contentType string
-		status                          int
+		name, origin, site, contentType, body string
+		status                                int
 	}{
-		{"native", "", "", "application/json", 200},
-		{"same host", "https://platform.example", "same-origin", "application/json", 200},
-		{"allowlisted origin", "https://console.example", "cross-site", "application/json", 200},
-		{"allowlisted origin without fetch metadata", "https://console.example", "", "application/json", 200},
-		{"unlisted origin", "https://attacker.example", "cross-site", "application/json", 403},
-		{"json with charset", "", "", "application/json; charset=utf-8", 200},
-		{"text body", "", "", "text/plain", 415},
-		{"form body", "", "", "application/x-www-form-urlencoded", 415},
+		{"native", "", "", "application/json", body, 200},
+		{"same host", "https://platform.example", "same-origin", "application/json", body, 200},
+		{"allowlisted origin", "https://console.example", "cross-site", "application/json", body, 200},
+		{"allowlisted origin without fetch metadata", "https://console.example", "", "application/json", body, 200},
+		{"unlisted origin", "https://attacker.example", "cross-site", "application/json", body, 403},
+		{"json with charset", "", "", "application/json; charset=utf-8", body, 200},
+		{"text body with json payload", "", "", "text/plain", body, 415},
+		{"text body with raw text payload", "", "", "text/plain", "hello world", 415},
+		{"form body with json payload", "", "", "application/x-www-form-urlencoded", body, 415},
+		{"form body with form payload", "", "", "application/x-www-form-urlencoded", "method=tools/list&id=1", 415},
+		{"missing content type with raw text", "", "", "", "plain text", 415},
 	} {
-		req := httptest.NewRequest("POST", "http://platform.example/api/v1/mcp", strings.NewReader(body))
+		req := httptest.NewRequest("POST", "http://platform.example/api/v1/mcp", strings.NewReader(tc.body))
 		req.Header.Set("Authorization", "Bearer reader")
-		req.Header.Set("Content-Type", tc.contentType)
+		if tc.contentType != "" {
+			req.Header.Set("Content-Type", tc.contentType)
+		}
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		req.Header.Set("MCP-Protocol-Version", "2025-06-18")
 		if tc.origin != "" {
@@ -442,4 +448,72 @@ func TestMCPRedactsEveryAuthoritativeCredentialKey(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "canary")
 	require.Contains(t, string(encoded), "visible")
+}
+
+// Independent contract test (does not read redactedResultKeys) verifying
+// password, session, TOTP/recovery, and /data/key exception boundaries.
+func TestMCPRedactsPasswordSessionTOTPAndKeyBoundaries(t *testing.T) {
+	payload := map[string]any{
+		"data": map[string]any{
+			"id":               42,
+			"name":             "visible-user",
+			"totp_enabled":     true,
+			"password":         "canary-password",
+			"PASSWORD_HASH":    "canary-password-hash",
+			"new_password":     "canary-new-password",
+			"Current_Password": "canary-current-password",
+			"old_password":     "canary-old-password",
+			"totp_secret":      "canary-totp-secret",
+			"TOTP_CODE":        "canary-totp-code",
+			"recovery_code":    "canary-recovery-code",
+			"recovery_codes":   []any{"canary-recovery-1"},
+			"session_token":    "canary-session-token",
+			"Session_Cookie":   "canary-session-cookie",
+			"session_id":       "canary-session-id",
+			"nested": map[string]any{
+				"Password":              "canary-nested-password",
+				"client_secret":         "canary-client-secret",
+				"secret":                "canary-secret",
+				"totp_secret_encrypted": "canary-totp-enc",
+			},
+			"items": []any{
+				map[string]any{
+					"label":          "keep-me",
+					"password":       "canary-slice-password",
+					"session_cookie": "canary-slice-cookie",
+					"totp_code":      "canary-slice-totp",
+					"key":            "canary-slice-key",
+				},
+			},
+		},
+	}
+	redactResult(payload, false, "")
+	encoded, err := json.Marshal(payload)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "canary-")
+	require.Contains(t, string(encoded), "visible-user")
+	require.Contains(t, string(encoded), `"totp_enabled":true`)
+	require.Contains(t, string(encoded), "keep-me")
+
+	// Array under /data must still redact "key" even when revealCreatedKey is true.
+	arrayPayload := map[string]any{"data": []any{map[string]any{"id": 1, "key": "canary-array-key"}}}
+	redactResult(arrayPayload, true, "")
+	encoded, err = json.Marshal(arrayPayload)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "canary-array-key")
+
+	// Non-2xx user_create_api_key must NEVER reveal /data/key.
+	inner := gin.New()
+	inner.POST("/api/v1/keys", DispatchAuth(false), func(c *gin.Context) {
+		c.JSON(http.StatusConflict, gin.H{"message": "duplicate", "data": gin.H{"key": "canary-failed-create-key"}})
+	})
+	r, _ := newTestEndpoint(inner)
+	_, failed := rpc(t, r, "writer", "tools/call", map[string]any{
+		"name":      "user_create_api_key",
+		"arguments": map[string]any{"idempotency_key": "fail-create-1", "body": map[string]any{"name": "dup"}},
+	})
+	failedJSON, err := json.Marshal(failed)
+	require.NoError(t, err)
+	require.Equal(t, true, rpcObject(t, failed["result"])["isError"])
+	require.NotContains(t, string(failedJSON), "canary-failed-create-key")
 }

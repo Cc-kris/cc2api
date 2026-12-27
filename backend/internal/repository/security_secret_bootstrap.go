@@ -42,17 +42,22 @@ func ensureBootstrapSecrets(ctx context.Context, client *ent.Client, cfg *config
 			log.Println("Warning: configured JWT secret mismatches persisted value; using persisted secret for cross-instance consistency.")
 		}
 		cfg.JWT.Secret = storedSecret
-		return nil
+	} else {
+		secret, created, err := getOrCreateGeneratedSecuritySecret(ctx, client, securitySecretKeyJWT, 32)
+		if err != nil {
+			return fmt.Errorf("ensure jwt secret: %w", err)
+		}
+		cfg.JWT.Secret = secret
+
+		if created {
+			log.Println("Warning: JWT secret auto-generated and persisted to database. Consider rotating to a managed secret for production.")
+		}
 	}
 
-	secret, created, err := getOrCreateGeneratedSecuritySecret(ctx, client, securitySecretKeyJWT, 32)
-	if err != nil {
-		return fmt.Errorf("ensure jwt secret: %w", err)
-	}
-	cfg.JWT.Secret = secret
-
-	if created {
-		log.Println("Warning: JWT secret auto-generated and persisted to database. Consider rotating to a managed secret for production.")
+	if cfg.MCP.Enabled() {
+		if _, _, err := getOrCreateGeneratedSecuritySecret(ctx, client, mcpOAuthClientIDKeyName, 32); err != nil {
+			return fmt.Errorf("ensure mcp oauth client id key: %w", err)
+		}
 	}
 	return nil
 }

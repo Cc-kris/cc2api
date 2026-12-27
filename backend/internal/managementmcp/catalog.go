@@ -147,7 +147,6 @@ func ToolCatalog() []ToolSpec {
 			"days": catalogInteger("Additional validity in days", 1, 36500),
 		}, "days")),
 		catalogTool("admin_revoke_subscription", "Revoke a subscription immediately. The user loses the associated entitlement. Returns the revocation result.", "POST", "/admin/subscriptions/:id/revoke", nil, nil),
-		catalogTool("admin_get_ops_overview", "Get platform operational health, traffic, latency and error overview for troubleshooting.", "GET", "/admin/ops/dashboard/overview", nil, nil),
 	}
 	for i := range tools {
 		if tools[i].Name == "user_create_api_key" {

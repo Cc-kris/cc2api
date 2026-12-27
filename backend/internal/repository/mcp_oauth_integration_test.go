@@ -221,20 +221,33 @@ func TestMCPOAuthIntegrationAccountChangesRevokeGrantsPersistently(t *testing.T)
 		require.NoError(t, err)
 		require.Equal(t, revoked, grant.RevokedAt != nil, id)
 	}
-	// Demotion revokes administrator grants only; personal access remains.
+	// Demotion revokes ALL MCP grants (both admin and user scopes), and
+	// re-promoting the user must not revive any historical grant.
 	user.Role = service.RoleUser
 	require.NoError(t, users.Update(ctx, user, service.UserUpdateFields{Role: true}))
 	requireRevoked(adminGrant.ID, true)
-	requireRevoked(f.grantID, false)
+	requireRevoked(f.grantID, true)
+	user.Role = service.RoleAdmin
+	require.NoError(t, users.Update(ctx, user, service.UserUpdateFields{Role: true}))
+	requireRevoked(adminGrant.ID, true)
+	requireRevoked(f.grantID, true)
+	_, err = f.oauth.Token(ctx, f.input, mcpIntegrationResource)
+	requireMCPIntegrationInvalidGrant(t, err)
 
-	// Disabling revokes everything, and re-enabling must not revive it.
+	// Disabling also revokes all grants permanently, and re-enabling must not revive them.
+	freshGrant := &service.MCPOAuthGrant{
+		ID: "fresh-" + strings.Repeat("g", 20), ClientID: f.input.ClientID, ClientName: "Integration MCP client", UserID: f.userID, TokenVersion: 1,
+		Resource: mcpIntegrationResource, Scope: service.MCPScopeUser, ReadOnly: true, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	require.NoError(t, f.repo.CreateAuthorization(ctx, freshGrant, &service.MCPOAuthCode{
+		Hash: mcpIntegrationDigest(freshGrant.ID), GrantID: freshGrant.ID, ClientID: f.input.ClientID, RedirectURI: f.input.RedirectURI,
+		Resource: mcpIntegrationResource, CodeChallenge: strings.Repeat("d", 43), ExpiresAt: now.Add(time.Minute),
+	}, service.MCPOAuthGrantLimit))
 	user.Status = service.StatusDisabled
 	require.NoError(t, users.Update(ctx, user, service.UserUpdateFields{Status: true}))
 	user.Status = service.StatusActive
 	require.NoError(t, users.Update(ctx, user, service.UserUpdateFields{Status: true}))
-	requireRevoked(f.grantID, true)
-	_, err = f.oauth.Token(ctx, f.input, mcpIntegrationResource)
-	requireMCPIntegrationInvalidGrant(t, err)
+	requireRevoked(freshGrant.ID, true)
 }
 
 func TestMCPOAuthIntegrationClientIDKeyConvergesAcrossInstances(t *testing.T) {

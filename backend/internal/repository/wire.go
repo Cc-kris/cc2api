@@ -102,7 +102,7 @@ var ProviderSet = wire.NewSet(
 	ProvideGroupRepositories,
 	ProvideGroupUsageRollupStore,
 	NewUserRepository,
-	NewMCPOAuthRepository,
+	ProvideMCPOAuthRepository,
 	NewAPIKeyRepository,
 	NewGroupRepository,
 	NewCompositeModelRouteRepository,

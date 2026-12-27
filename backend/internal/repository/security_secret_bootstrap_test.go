@@ -127,6 +127,31 @@ func TestEnsureBootstrapSecretsConfiguredSecretDuplicateIgnored(t *testing.T) {
 	require.Equal(t, "existing-jwt-secret-32bytes-long!!!!", cfg.JWT.Secret)
 }
 
+func TestEnsureBootstrapSecretsBootstrapsMCPClientIDKeyOnlyWhenEnabled(t *testing.T) {
+	t.Run("disabled skips MCP key", func(t *testing.T) {
+		client := newSecuritySecretTestClient(t)
+		cfg := &config.Config{JWT: config.JWTConfig{Secret: "configured-jwt-secret-32bytes-long!!"}}
+		require.NoError(t, ensureBootstrapSecrets(context.Background(), client, cfg))
+		exists, err := client.SecuritySecret.Query().Where(securitysecret.KeyEQ(mcpOAuthClientIDKeyName)).Exist(context.Background())
+		require.NoError(t, err)
+		require.False(t, exists)
+	})
+
+	for _, presetJWT := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled_preset_jwt_%t", presetJWT), func(t *testing.T) {
+			client := newSecuritySecretTestClient(t)
+			cfg := &config.Config{MCP: config.MCPConfig{PublicURL: "https://api.example.com/api/v1/mcp"}}
+			if presetJWT {
+				cfg.JWT.Secret = "configured-jwt-secret-32bytes-long!!"
+			}
+			require.NoError(t, ensureBootstrapSecrets(context.Background(), client, cfg))
+			stored, err := client.SecuritySecret.Query().Where(securitysecret.KeyEQ(mcpOAuthClientIDKeyName)).Only(context.Background())
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, len([]byte(stored.Value)), 32)
+		})
+	}
+}
+
 func TestGetOrCreateGeneratedSecuritySecretTrimmedExistingValue(t *testing.T) {
 	client := newSecuritySecretTestClient(t)
 	_, err := client.SecuritySecret.Create().

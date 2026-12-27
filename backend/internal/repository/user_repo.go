@@ -369,15 +369,15 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 			return err
 		}
 	}
-	// 停用或降级时在同一事务内吊销 MCP 授权，恢复账号或角色后旧授权不会复活。
+	// 停用或管理员降级时在同一事务内吊销该用户全部 MCP 授权，恢复账号或角色后旧授权不会复活。
 	disabled := fields.Status && updated.Status != existing.Status && updated.Status != service.StatusActive
-	demoted := fields.Role && updated.Role != existing.Role && updated.Role != service.RoleAdmin
+	demoted := fields.Role && existing.Role == service.RoleAdmin && updated.Role != service.RoleAdmin
 	if disabled || demoted {
 		exec := txAwareSQLExecutor(txCtx, r.sql, r.client)
 		if exec == nil {
 			return fmt.Errorf("sql executor is not configured")
 		}
-		if err := revokeMCPGrants(txCtx, exec, updated.ID, !disabled, time.Now().UTC()); err != nil {
+		if err := revokeMCPGrants(txCtx, exec, updated.ID, time.Now().UTC()); err != nil {
 			return err
 		}
 	}

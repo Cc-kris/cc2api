@@ -67,6 +67,14 @@ func NewHandler(dispatcher http.Handler, allowedOrigins []string) http.Handler {
 			http.Error(w, "This stateless MCP endpoint only supports POST", http.StatusMethodNotAllowed)
 			return
 		}
+		// Validate media type before reading or inspecting the JSON payload so
+		// non-JSON bodies (text/plain, form-encoded, etc.) always receive 415.
+		// The SDK compares Content-Type verbatim, so normalize valid parameters.
+		if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+			http.Error(w, "Content-Type must be 'application/json'", http.StatusUnsupportedMediaType)
+			return
+		}
+		r.Header.Set("Content-Type", "application/json")
 		// Bound the JSON-RPC envelope before the SDK allocates for it.
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 		if err != nil {
@@ -80,13 +88,6 @@ func NewHandler(dispatcher http.Handler, allowedOrigins []string) http.Handler {
 			http.Error(w, "MCP requests must contain a single JSON-RPC object; batches are not supported", http.StatusBadRequest)
 			return
 		}
-		// The SDK compares Content-Type verbatim; accept JSON with parameters such
-		// as charset, while form and text bodies are still refused.
-		if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
-			http.Error(w, "Content-Type must be 'application/json'", http.StatusUnsupportedMediaType)
-			return
-		}
-		r.Header.Set("Content-Type", "application/json")
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		transport.ServeHTTP(noStoreResponse{w}, r)
 	})
@@ -218,13 +219,16 @@ func (w noStoreResponse) Flush() {
 }
 func (w noStoreResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// redactedResultKeys derives from the authoritative credential table so new
-// upstream secret kinds are removed from tool results without a second list.
+// redactedResultKeys derives from the authoritative credential table plus
+// password, session, and TOTP/recovery fields so sensitive material is removed
+// recursively from tool results.
 var redactedResultKeys = func() map[string]struct{} {
 	keys := map[string]struct{}{}
 	for _, key := range append([]string{
-		"credentials", "password_hash", "session_token", "client_secret", "secret",
-		"totp_secret", "totp_secret_encrypted",
+		"credentials", "client_secret", "secret",
+		"password", "password_hash", "new_password", "current_password", "old_password", "confirm_password", "passwd",
+		"session_token", "session_cookie", "session_id", "session_key", "cookie", "cookies", "set_cookie",
+		"totp_secret", "totp_secret_encrypted", "totp_code", "totp_uri", "otp_secret", "recovery_code", "recovery_codes", "backup_codes",
 	}, service.SensitiveCredentialKeys...) {
 		keys[strings.ToLower(key)] = struct{}{}
 	}

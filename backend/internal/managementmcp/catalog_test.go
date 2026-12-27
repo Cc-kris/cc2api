@@ -140,15 +140,12 @@ func TestToolCatalogExcludesCCAILocalFinanceAndGovernanceRoutes(t *testing.T) {
 	for _, spec := range ToolCatalog() {
 		for _, excluded := range []string{
 			"/finance", "/upstreams", "/upstream-wallets",
-			"/content-moderation", "/prompt-audit", "/announcements",
-			"/channel-monitors", "/settings", "/audit-logs",
+			"/ops", "/content-moderation", "/prompt-audit",
+			"/announcements", "/channel-monitors", "/settings", "/audit-logs",
 		} {
 			if strings.Contains(spec.Path, excluded) {
-				t.Fatalf("%s must not expose CCAI local route %s by default", spec.Name, spec.Path)
+				t.Fatalf("%s must not expose CCAI local or ops route %s by default", spec.Name, spec.Path)
 			}
-		}
-		if strings.Contains(spec.Path, "/ops/") && (!spec.ReadOnly || spec.Path != "/api/v1/admin/ops/dashboard/overview") {
-			t.Fatalf("%s exposes unapproved ops route %s", spec.Name, spec.Path)
 		}
 	}
 }
