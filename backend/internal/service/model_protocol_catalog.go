@@ -82,27 +82,27 @@ func (c *modelProtocolCatalog) capacityLimit() int {
 	return modelProtocolCatalogMaxEntries
 }
 
+// entryLocked 获取或创建 key 对应的条目；插入新键前先执行空闲回收与硬容量淘汰。
+// 若所有现存条目均在 refreshing 导致无可淘汰项，返回 nil 以守住 maxEntries 硬上限。
 func (c *modelProtocolCatalog) entryLocked(key string, now time.Time) *modelProtocolCatalogEntry {
 	if c.entries == nil {
 		c.entries = make(map[string]*modelProtocolCatalogEntry)
 	}
-	entry := c.entries[key]
-	if entry == nil {
-		entry = &modelProtocolCatalogEntry{}
-		c.entries[key] = entry
+	if entry := c.entries[key]; entry != nil {
+		entry.lastAccessAt = now
+		c.evictIdleLocked(now, key)
+		return entry
 	}
-	entry.lastAccessAt = now
-	c.evictLocked(now, key)
+	if !c.ensureCapacityForInsertLocked(now) {
+		return nil
+	}
+	entry := &modelProtocolCatalogEntry{lastAccessAt: now}
+	c.entries[key] = entry
 	return entry
 }
 
-// evictLocked 清理超期空闲条目并在超出容量上限时按 LRU 淘汰，
-// 始终跳过 keepKey 与正在后台刷新的条目，优先保留仍处失败退避期的条目。
-func (c *modelProtocolCatalog) evictLocked(now time.Time, keepKey string) {
-	if len(c.entries) == 0 {
-		return
-	}
-	// Pass 1：回收长时间未访问且不在刷新、不在失败退避期内的空闲条目。
+// evictIdleLocked 清理超期空闲且不在刷新、不在失败退避期内的条目。
+func (c *modelProtocolCatalog) evictIdleLocked(now time.Time, keepKey string) {
 	for key, entry := range c.entries {
 		if key == keepKey || entry.refreshing || now.Before(entry.retryAt) {
 			continue
@@ -111,14 +111,20 @@ func (c *modelProtocolCatalog) evictLocked(now time.Time, keepKey string) {
 			delete(c.entries, key)
 		}
 	}
+}
+
+// ensureCapacityForInsertLocked 在插入新键前确保 len(c.entries) < capacityLimit()：
+// 先做空闲回收，再按 LRU 优先淘汰非退避条目、其次淘汰最旧退避条目，始终跳过 refreshing 条目。
+// 若所有条目均处于 refreshing 导致无法腾出槽位，返回 false，调用方不得突破硬上限。
+func (c *modelProtocolCatalog) ensureCapacityForInsertLocked(now time.Time) bool {
+	c.evictIdleLocked(now, "")
 	limit := c.capacityLimit()
-	for len(c.entries) > limit {
+	for len(c.entries) >= limit {
 		evictKey := ""
 		var evictTime time.Time
-		// 优先淘汰非退避期中最久未访问的条目；若全部剩余可淘汰条目均在退避期，再淘汰最旧退避条目以守住内存上限。
 		for _, allowBackoff := range []bool{false, true} {
 			for key, entry := range c.entries {
-				if key == keepKey || entry.refreshing {
+				if entry.refreshing {
 					continue
 				}
 				if !allowBackoff && now.Before(entry.retryAt) {
@@ -134,14 +140,15 @@ func (c *modelProtocolCatalog) evictLocked(now time.Time, keepKey string) {
 			}
 		}
 		if evictKey == "" {
-			// 剩余全部为正在刷新的单飞条目或 keepKey，严禁淘汰正在刷新的条目。
-			break
+			return false
 		}
 		delete(c.entries, evictKey)
 	}
+	return true
 }
 
-// lookup 返回 key 目录中 model 支持的协议；目录尚未就绪或模型不在目录中时返回 nil。
+// lookup 返回 key 目录中 model 支持的协议；目录尚未就绪、缓存已满且全员刷新中或模型
+// 不在目录中时返回 nil（平滑回退默认路由，绝不突破硬容量上限）。
 // 目录缺失或过期、且不在刷新中也不在失败退避期时，异步调用 refresh（由其调用 store）；
 // 目录从未加载成功且刷新进行中时，只等待本轮冷启动窗口的剩余时间。
 func (c *modelProtocolCatalog) lookup(ctx context.Context, key, model string, now time.Time, refresh func()) []string {
@@ -154,6 +161,9 @@ func (c *modelProtocolCatalog) lookup(ctx context.Context, key, model string, no
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry := c.entryLocked(key, now)
+	if entry == nil {
+		return nil
+	}
 	stale := entry.models == nil || now.Sub(entry.fetchedAt) >= modelProtocolCatalogTTL
 	if stale && !entry.refreshing && !now.Before(entry.retryAt) && refresh != nil {
 		entry.refreshing = true
@@ -187,6 +197,9 @@ func (c *modelProtocolCatalog) store(key string, models map[string][]string, err
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry := c.entryLocked(key, now)
+	if entry == nil {
+		return
+	}
 	entry.refreshing = false
 	if entry.done != nil {
 		close(entry.done)

@@ -15,7 +15,95 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 )
+
+const nativeAnthropicPreviousResponseIDMessage = "previous_response_id is not supported by this Anthropic compatibility route; send the complete conversation in input"
+
+// anthropicUsageToOpenAIUsage 将 Anthropic 协议的 usage（input_tokens 已不含缓存读取
+// 与缓存写入）转换为 OpenAIGatewayService.RecordUsage 约定的 OpenAIUsage 口径：
+// RecordUsage 会计算 actualInputTokens = InputTokens - CacheReadInputTokens，
+// 因此 InputTokens 必须为 non-cached input + cache_read，避免普通输入 token 被二次扣减。
+func anthropicUsageToOpenAIUsage(u apicompat.AnthropicUsage) OpenAIUsage {
+	reconciled := apicompat.ReconcileAnthropicUsage(apicompat.AnthropicUsage{}, u)
+	input := max(reconciled.InputTokens, 0)
+	cacheRead := max(reconciled.CacheReadInputTokens, 0)
+	cacheCreation := max(reconciled.CacheCreationInputTokens, 0)
+	output := max(reconciled.OutputTokens, 0)
+	return OpenAIUsage{
+		InputTokens:              input + cacheRead,
+		OutputTokens:             output,
+		CacheReadInputTokens:     cacheRead,
+		CacheCreationInputTokens: cacheCreation,
+	}
+}
+
+func writeNativeAnthropicResponsesSSEError(c *gin.Context, state *apicompat.AnthropicEventToResponsesState, errCode, errMsg string) {
+	responseID := ""
+	model := ""
+	created := time.Now().Unix()
+	seq := 0
+	if state != nil {
+		responseID = state.ResponseID
+		model = state.Model
+		if state.Created > 0 {
+			created = state.Created
+		}
+		seq = state.SequenceNumber
+		state.SequenceNumber++
+	}
+	if responseID == "" {
+		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	}
+	if strings.TrimSpace(errCode) == "" {
+		errCode = "server_error"
+	}
+	if strings.TrimSpace(errMsg) == "" {
+		errMsg = "Upstream stream failed"
+	}
+	evt := apicompat.ResponsesStreamEvent{
+		Type:           "response.failed",
+		SequenceNumber: seq,
+		Response: &apicompat.ResponsesResponse{
+			ID:        responseID,
+			Object:    "response",
+			CreatedAt: created,
+			Model:     model,
+			Status:    "failed",
+			Output:    []apicompat.ResponsesOutput{},
+			Error:     &apicompat.ResponsesError{Code: errCode, Message: errMsg},
+		},
+	}
+	payload, err := json.Marshal(evt)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(c.Writer, "event: response.failed\ndata: %s\n\n", payload)
+	c.Writer.Flush()
+	MarkResponseCommitted(c)
+}
+
+func writeNativeAnthropicChatSSEError(c *gin.Context, errType, errMsg string) {
+	if strings.TrimSpace(errType) == "" {
+		errType = "server_error"
+	}
+	if strings.TrimSpace(errMsg) == "" {
+		errMsg = "Upstream stream failed"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"error": map[string]string{
+			"type":    errType,
+			"message": errMsg,
+		},
+	})
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", payload)
+	c.Writer.Flush()
+	MarkResponseCommitted(c)
+}
 
 func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 	ctx context.Context,
@@ -100,6 +188,15 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return nil, errors.New("model is required")
 	}
+	if strings.TrimSpace(responsesReq.PreviousResponseID) != "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": nativeAnthropicPreviousResponseIDMessage,
+			},
+		})
+		return nil, errors.New(nativeAnthropicPreviousResponseIDMessage)
+	}
 	clientStream := responsesReq.Stream
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
@@ -141,14 +238,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		}
 		c.JSON(http.StatusOK, responsesResp)
 		return &OpenAIForwardResult{
-			RequestID: resp.Header.Get("x-request-id"),
-			ResponseID: message.ID,
-			Usage: OpenAIUsage{
-				InputTokens:              message.Usage.InputTokens,
-				OutputTokens:             message.Usage.OutputTokens,
-				CacheReadInputTokens:     message.Usage.CacheReadInputTokens,
-				CacheCreationInputTokens: message.Usage.CacheCreationInputTokens,
-			},
+			RequestID:              resp.Header.Get("x-request-id"),
+			ResponseID:             message.ID,
+			Usage:                  anthropicUsageToOpenAIUsage(message.Usage),
 			Model:                  originalModel,
 			BillingModel:           billingModel,
 			UpstreamModel:          upstreamModel,
@@ -158,22 +250,48 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		}, nil
 	}
 
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
+	return s.streamNativeAnthropicToResponses(ctx, c, resp, originalModel, billingModel, upstreamModel, startTime)
+}
 
+func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
+	ctx context.Context,
+	c *gin.Context,
+	resp *http.Response,
+	originalModel, billingModel, upstreamModel string,
+	startTime time.Time,
+) (*OpenAIForwardResult, error) {
 	state := apicompat.NewAnthropicEventToResponsesState()
 	state.Model = originalModel
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), defaultMaxLineSize)
-	var usage OpenAIUsage
-	var responseID string
-	var firstTokenMs *int
+
+	var (
+		rawUsage          apicompat.AnthropicUsage
+		responseID        string
+		firstTokenMs      *int
+		sseCommitted      bool
+		receivedDataEvent bool
+		sawMessageStop    bool
+		streamErr         error
+		streamErrCode     string
+		streamErrMsg      string
+	)
+
+	ensureSSEHeaders := func() {
+		if sseCommitted {
+			return
+		}
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		sseCommitted = true
+	}
 
 	writeResponsesEvent := func(evt apicompat.ResponsesStreamEvent) error {
+		ensureSSEHeaders()
 		data, err := json.Marshal(evt)
 		if err != nil {
 			return err
@@ -183,6 +301,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	}
 
 	for scanner.Scan() {
+		if ctx != nil && ctx.Err() != nil {
+			streamErr = ctx.Err()
+			streamErrCode = "request_cancelled"
+			streamErrMsg = "Request cancelled before stream completed"
+			break
+		}
 		trimmed := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(trimmed, "data:") {
 			continue
@@ -193,19 +317,38 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		}
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+			streamErr = fmt.Errorf("parse native Anthropic stream event: %w", err)
+			streamErrCode = "stream_malformed_event"
+			streamErrMsg = "Upstream stream sent malformed event"
+			break
+		}
+		if event.Type == "ping" {
 			continue
 		}
+		if event.Type == "error" {
+			errType := strings.TrimSpace(gjson.Get(raw, "error.type").String())
+			if errType == "" {
+				errType = "upstream_error"
+			}
+			errMsg := strings.TrimSpace(gjson.Get(raw, "error.message").String())
+			if errMsg == "" {
+				errMsg = "Upstream stream returned an error event"
+			}
+			streamErr = fmt.Errorf("upstream Anthropic stream error (%s): %s", errType, errMsg)
+			streamErrCode = errType
+			streamErrMsg = errMsg
+			break
+		}
+		receivedDataEvent = true
 		if event.Message != nil {
 			responseID = event.Message.ID
-			usage = OpenAIUsage{
-				InputTokens:              event.Message.Usage.InputTokens,
-				OutputTokens:             event.Message.Usage.OutputTokens,
-				CacheReadInputTokens:     event.Message.Usage.CacheReadInputTokens,
-				CacheCreationInputTokens: event.Message.Usage.CacheCreationInputTokens,
-			}
+			rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, event.Message.Usage)
 		}
 		if event.Usage != nil {
-			usage.OutputTokens = event.Usage.OutputTokens
+			rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, *event.Usage)
+		}
+		if event.Type == "message_stop" {
+			sawMessageStop = true
 		}
 		events := apicompat.AnthropicEventToResponsesEvents(&event, state)
 		for _, evt := range events {
@@ -221,9 +364,38 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 			c.Writer.Flush()
 		}
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
-		return nil, fmt.Errorf("read native Anthropic stream: %w", err)
+
+	if streamErr == nil {
+		if err := scanner.Err(); err != nil {
+			streamErr = fmt.Errorf("read native Anthropic stream: %w", err)
+			streamErrCode = "stream_read_error"
+			streamErrMsg = "Upstream stream read failed"
+		} else if ctx != nil && ctx.Err() != nil && !sawMessageStop {
+			streamErr = ctx.Err()
+			streamErrCode = "request_cancelled"
+			streamErrMsg = "Request cancelled before stream completed"
+		} else if !sawMessageStop {
+			if !receivedDataEvent {
+				streamErr = errors.New("upstream native Anthropic stream ended without events")
+				streamErrCode = "server_error"
+				streamErrMsg = "Upstream stream ended without events"
+			} else {
+				streamErr = errors.New("upstream native Anthropic stream ended before message_stop")
+				streamErrCode = "stream_incomplete"
+				streamErrMsg = "Upstream stream ended unexpectedly before completion"
+			}
+		}
 	}
+
+	if streamErr != nil {
+		if sseCommitted {
+			writeNativeAnthropicResponsesSSEError(c, state, streamErrCode, streamErrMsg)
+		} else {
+			writeResponsesError(c, http.StatusBadGateway, streamErrCode, streamErrMsg)
+		}
+		return nil, streamErr
+	}
+
 	for _, evt := range apicompat.FinalizeAnthropicResponsesStream(state) {
 		if err := writeResponsesEvent(evt); err != nil {
 			return nil, fmt.Errorf("write final Responses stream event: %w", err)
@@ -233,7 +405,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	return &OpenAIForwardResult{
 		RequestID:     resp.Header.Get("x-request-id"),
 		ResponseID:    responseID,
-		Usage:         usage,
+		Usage:         anthropicUsageToOpenAIUsage(rawUsage),
 		Model:         originalModel,
 		BillingModel:  billingModel,
 		UpstreamModel: upstreamModel,
@@ -243,9 +415,11 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	}, nil
 }
 
-// forwardChatCompletionsViaNativeAnthropic converts an inbound OpenAI Chat
-// Completions request (CC → Responses → Anthropic) and forwards it to the
-// account's native Anthropic endpoint, converting the response back to Chat Completions.
+// forwardChatCompletionsViaNativeAnthropic handles /v1/chat/completions traffic
+// routed to a native Anthropic upstream. Both standard Chat Completions bodies
+// and Cursor-style Responses-shaped bodies (`input` without `messages`) are
+// accepted and preserved when converting to Anthropic Messages, while the
+// downstream response is ALWAYS emitted in Chat Completions wire format.
 func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	ctx context.Context,
 	c *gin.Context,
@@ -256,22 +430,50 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	startTime := time.Now()
 	SetActualOpenAIUpstreamEndpoint(c, "/v1/messages")
 
-	var chatReq apicompat.ChatCompletionsRequest
-	if err := json.Unmarshal(body, &chatReq); err != nil {
-		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
-		return nil, fmt.Errorf("parse chat completions request: %w", err)
+	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
+
+	var (
+		originalModel string
+		clientStream  bool
+		responsesReq  *apicompat.ResponsesRequest
+		err           error
+	)
+	if isResponsesShape {
+		var parsed apicompat.ResponsesRequest
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+			return nil, fmt.Errorf("parse responses-shaped chat completions request: %w", err)
+		}
+		originalModel = strings.TrimSpace(parsed.Model)
+		if originalModel == "" {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
+			return nil, errors.New("model is required")
+		}
+		if strings.TrimSpace(parsed.PreviousResponseID) != "" {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", nativeAnthropicPreviousResponseIDMessage)
+			return nil, errors.New(nativeAnthropicPreviousResponseIDMessage)
+		}
+		clientStream = parsed.Stream
+		responsesReq = &parsed
+	} else {
+		var chatReq apicompat.ChatCompletionsRequest
+		if err := json.Unmarshal(body, &chatReq); err != nil {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+			return nil, fmt.Errorf("parse chat completions request: %w", err)
+		}
+		originalModel = strings.TrimSpace(chatReq.Model)
+		if originalModel == "" {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
+			return nil, errors.New("model is required")
+		}
+		clientStream = chatReq.Stream
+		responsesReq, err = chatCompletionsToResponses(s.cfg, &chatReq)
+		if err != nil {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to convert request")
+			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
+		}
 	}
-	originalModel := strings.TrimSpace(chatReq.Model)
-	if originalModel == "" {
-		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
-		return nil, errors.New("model is required")
-	}
-	clientStream := chatReq.Stream
-	responsesReq, err := chatCompletionsToResponses(s.cfg, &chatReq)
-	if err != nil {
-		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to convert request")
-		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
-	}
+
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	responsesReq.Model = upstreamModel
@@ -310,14 +512,9 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		}
 		c.JSON(http.StatusOK, chatResp)
 		return &OpenAIForwardResult{
-			RequestID:  resp.Header.Get("x-request-id"),
-			ResponseID: message.ID,
-			Usage: OpenAIUsage{
-				InputTokens:              message.Usage.InputTokens,
-				OutputTokens:             message.Usage.OutputTokens,
-				CacheReadInputTokens:     message.Usage.CacheReadInputTokens,
-				CacheCreationInputTokens: message.Usage.CacheCreationInputTokens,
-			},
+			RequestID:              resp.Header.Get("x-request-id"),
+			ResponseID:             message.ID,
+			Usage:                  anthropicUsageToOpenAIUsage(message.Usage),
 			Model:                  originalModel,
 			BillingModel:           billingModel,
 			UpstreamModel:          upstreamModel,
@@ -327,24 +524,50 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		}, nil
 	}
 
-	if s.responseHeaderFilter != nil {
-		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	}
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
+	return s.streamNativeAnthropicToChat(ctx, c, resp, originalModel, billingModel, upstreamModel, startTime)
+}
 
+func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
+	ctx context.Context,
+	c *gin.Context,
+	resp *http.Response,
+	originalModel, billingModel, upstreamModel string,
+	startTime time.Time,
+) (*OpenAIForwardResult, error) {
 	anthState := apicompat.NewAnthropicEventToResponsesState()
 	anthState.Model = originalModel
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), defaultMaxLineSize)
-	var usage OpenAIUsage
-	var responseID string
-	var firstTokenMs *int
+
+	var (
+		rawUsage          apicompat.AnthropicUsage
+		responseID        string
+		firstTokenMs      *int
+		sseCommitted      bool
+		receivedDataEvent bool
+		sawMessageStop    bool
+		streamErr         error
+		streamErrType     string
+		streamErrMsg      string
+	)
+
+	ensureSSEHeaders := func() {
+		if sseCommitted {
+			return
+		}
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		}
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		sseCommitted = true
+	}
 
 	writeChunk := func(chunk apicompat.ChatCompletionsChunk) error {
+		ensureSSEHeaders()
 		sse, err := apicompat.ChatChunkToSSE(chunk)
 		if err != nil {
 			return err
@@ -354,6 +577,12 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	}
 
 	for scanner.Scan() {
+		if ctx != nil && ctx.Err() != nil {
+			streamErr = ctx.Err()
+			streamErrType = "request_cancelled"
+			streamErrMsg = "Request cancelled before stream completed"
+			break
+		}
 		trimmed := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(trimmed, "data:") {
 			continue
@@ -364,19 +593,38 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		}
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+			streamErr = fmt.Errorf("parse native Anthropic stream event: %w", err)
+			streamErrType = "stream_malformed_event"
+			streamErrMsg = "Upstream stream sent malformed event"
+			break
+		}
+		if event.Type == "ping" {
 			continue
 		}
+		if event.Type == "error" {
+			errType := strings.TrimSpace(gjson.Get(raw, "error.type").String())
+			if errType == "" {
+				errType = "upstream_error"
+			}
+			errMsg := strings.TrimSpace(gjson.Get(raw, "error.message").String())
+			if errMsg == "" {
+				errMsg = "Upstream stream returned an error event"
+			}
+			streamErr = fmt.Errorf("upstream Anthropic stream error (%s): %s", errType, errMsg)
+			streamErrType = errType
+			streamErrMsg = errMsg
+			break
+		}
+		receivedDataEvent = true
 		if event.Message != nil {
 			responseID = event.Message.ID
-			usage = OpenAIUsage{
-				InputTokens:              event.Message.Usage.InputTokens,
-				OutputTokens:             event.Message.Usage.OutputTokens,
-				CacheReadInputTokens:     event.Message.Usage.CacheReadInputTokens,
-				CacheCreationInputTokens: event.Message.Usage.CacheCreationInputTokens,
-			}
+			rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, event.Message.Usage)
 		}
 		if event.Usage != nil {
-			usage.OutputTokens = event.Usage.OutputTokens
+			rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, *event.Usage)
+		}
+		if event.Type == "message_stop" {
+			sawMessageStop = true
 		}
 		wrote := false
 		for _, resEvt := range apicompat.AnthropicEventToResponsesEvents(&event, anthState) {
@@ -395,9 +643,38 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 			c.Writer.Flush()
 		}
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
-		return nil, fmt.Errorf("read native Anthropic stream: %w", err)
+
+	if streamErr == nil {
+		if err := scanner.Err(); err != nil {
+			streamErr = fmt.Errorf("read native Anthropic stream: %w", err)
+			streamErrType = "stream_read_error"
+			streamErrMsg = "Upstream stream read failed"
+		} else if ctx != nil && ctx.Err() != nil && !sawMessageStop {
+			streamErr = ctx.Err()
+			streamErrType = "request_cancelled"
+			streamErrMsg = "Request cancelled before stream completed"
+		} else if !sawMessageStop {
+			if !receivedDataEvent {
+				streamErr = errors.New("upstream native Anthropic stream ended without events")
+				streamErrType = "server_error"
+				streamErrMsg = "Upstream stream ended without events"
+			} else {
+				streamErr = errors.New("upstream native Anthropic stream ended before message_stop")
+				streamErrType = "stream_incomplete"
+				streamErrMsg = "Upstream stream ended unexpectedly before completion"
+			}
+		}
 	}
+
+	if streamErr != nil {
+		if sseCommitted {
+			writeNativeAnthropicChatSSEError(c, streamErrType, streamErrMsg)
+		} else {
+			writeChatCompletionsError(c, http.StatusBadGateway, streamErrType, streamErrMsg)
+		}
+		return nil, streamErr
+	}
+
 	for _, resEvt := range apicompat.FinalizeAnthropicResponsesStream(anthState) {
 		for _, chunk := range apicompat.ResponsesEventToChatChunks(&resEvt, ccState) {
 			if err := writeChunk(chunk); err != nil {
@@ -410,12 +687,13 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 			return nil, fmt.Errorf("write final Chat Completions stream chunk: %w", err)
 		}
 	}
+	ensureSSEHeaders()
 	_, _ = fmt.Fprint(c.Writer, "data: [DONE]\n\n")
 	c.Writer.Flush()
 	return &OpenAIForwardResult{
 		RequestID:     resp.Header.Get("x-request-id"),
 		ResponseID:    responseID,
-		Usage:         usage,
+		Usage:         anthropicUsageToOpenAIUsage(rawUsage),
 		Model:         originalModel,
 		BillingModel:  billingModel,
 		UpstreamModel: upstreamModel,

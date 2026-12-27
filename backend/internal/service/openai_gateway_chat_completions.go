@@ -148,9 +148,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	routingModel := upstreamRoutingModel(account, body, defaultMappedModel)
 	switch s.resolveUpstreamProtocolFor(ctx, account, inboundProtocol, routingModel) {
 	case APIProtocolAnthropic:
-		if convertResponsesShape {
-			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
-		}
+		// /v1/chat/completions 入口无论入站为标准 Chat 还是 Cursor Responses 形状，
+		// 均统一走 forwardChatCompletionsViaNativeAnthropic：完整保留输入并在下游
+		// 始终输出 Chat Completions 协议（JSON 或 Chat chunks + [DONE]）。
 		return s.forwardChatCompletionsViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
 	case APIProtocolChatCompletions:
 		if convertResponsesShape {

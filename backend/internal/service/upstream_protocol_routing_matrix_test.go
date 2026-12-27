@@ -263,11 +263,17 @@ func TestUpstreamProtocolRoutingMatrix_RealGatewayConflictingProtocolRules(t *te
 			Body:       io.NopCloser(bytes.NewBufferString(fmt.Sprintf(`{"id":"chatcmpl_1","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`, model))),
 		}
 	}
-	newResponsesResp := func(model string) *http.Response {
+	newResponsesSSEResp := func(model string) *http.Response {
+		sse := fmt.Sprintf(
+			"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":%q,\"output\":[]}}\n\n"+
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n"+
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":%q,\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}\n\n",
+			model, model,
+		)
 		return &http.Response{
 			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"req-resp"}},
-			Body:       io.NopCloser(bytes.NewBufferString(fmt.Sprintf(`{"id":"resp_1","object":"response","status":"completed","model":%q,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":5,"output_tokens":3}}`, model))),
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"req-resp-sse"}},
+			Body:       io.NopCloser(bytes.NewBufferString(sse)),
 		}
 	}
 	newGinCtx := func(path string, body []byte) (*gin.Context, *httptest.ResponseRecorder) {
@@ -323,6 +329,8 @@ func TestUpstreamProtocolRoutingMatrix_RealGatewayConflictingProtocolRules(t *te
 		require.Equal(t, "kimi-anth-1", gjson.GetBytes(upstream.lastBody, "model").String())
 		require.True(t, gjson.GetBytes(upstream.lastBody, "messages").IsArray())
 		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "message", gjson.Get(rec.Body.String(), "type").String())
+		require.Equal(t, OpenAIUsage{InputTokens: 5, OutputTokens: 3}, res.Usage)
 	})
 
 	t.Run("responses_ingress_rule_overrides_native_responses_to_chat", func(t *testing.T) {
@@ -339,6 +347,8 @@ func TestUpstreamProtocolRoutingMatrix_RealGatewayConflictingProtocolRules(t *te
 		require.Equal(t, "tenant-alpha", getHeaderRaw(upstream.lastReq.Header, "x-rule-tenant"))
 		require.True(t, gjson.GetBytes(upstream.lastBody, "messages").IsArray())
 		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "response", gjson.Get(rec.Body.String(), "object").String())
+		require.Equal(t, OpenAIUsage{InputTokens: 5, OutputTokens: 3}, res.Usage)
 	})
 
 	t.Run("responses_ingress_rule_routes_to_native_anthropic", func(t *testing.T) {
@@ -356,6 +366,7 @@ func TestUpstreamProtocolRoutingMatrix_RealGatewayConflictingProtocolRules(t *te
 		require.True(t, gjson.GetBytes(upstream.lastBody, "messages").IsArray())
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Equal(t, "response", gjson.Get(rec.Body.String(), "object").String())
+		require.Equal(t, OpenAIUsage{InputTokens: 5, OutputTokens: 3}, res.Usage)
 	})
 
 	t.Run("chat_ingress_rule_routes_to_native_anthropic", func(t *testing.T) {
@@ -373,20 +384,28 @@ func TestUpstreamProtocolRoutingMatrix_RealGatewayConflictingProtocolRules(t *te
 		require.True(t, gjson.GetBytes(upstream.lastBody, "messages").IsArray())
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Equal(t, "chat.completion", gjson.Get(rec.Body.String(), "object").String())
+		require.Equal(t, "ok", gjson.Get(rec.Body.String(), "choices.0.message.content").String())
+		require.Equal(t, OpenAIUsage{InputTokens: 5, OutputTokens: 3}, res.Usage)
 	})
 
 	t.Run("chat_ingress_rule_routes_to_native_responses", func(t *testing.T) {
-		upstream := &httpUpstreamRecorder{resp: newResponsesResp("kimi-resp-1")}
+		upstream := &httpUpstreamRecorder{resp: newResponsesSSEResp("kimi-resp-1")}
 		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 		body := []byte(`{"model":"kimi-resp-1","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
-		c, _ := newGinCtx("/v1/chat/completions", body)
+		c, rec := newGinCtx("/v1/chat/completions", body)
 
-		_, _ = svc.ForwardAsChatCompletions(context.Background(), c, ruledKimi(), body, "", "")
+		res, err := svc.ForwardAsChatCompletions(context.Background(), c, ruledKimi(), body, "", "")
+		require.NoError(t, err)
+		require.NotNil(t, res)
 		require.NotNil(t, upstream.lastReq)
 		require.Equal(t, "https://resp.rule.example/v1/responses", upstream.lastReq.URL.String())
 		require.Equal(t, "Bearer sk-kimi-rule", upstream.lastReq.Header.Get("Authorization"))
 		require.Equal(t, "tenant-alpha", getHeaderRaw(upstream.lastReq.Header, "x-rule-tenant"))
 		require.True(t, gjson.GetBytes(upstream.lastBody, "input").Exists())
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "chat.completion", gjson.Get(rec.Body.String(), "object").String())
+		require.Equal(t, "ok", gjson.Get(rec.Body.String(), "choices.0.message.content").String())
+		require.Equal(t, OpenAIUsage{InputTokens: 5, OutputTokens: 3}, res.Usage)
 	})
 
 	t.Run("chat_ingress_responses_shaped_body_converts_when_routed_to_chat", func(t *testing.T) {
@@ -402,6 +421,8 @@ func TestUpstreamProtocolRoutingMatrix_RealGatewayConflictingProtocolRules(t *te
 		require.True(t, gjson.GetBytes(upstream.lastBody, "messages").IsArray())
 		require.Equal(t, "cursor-hello", gjson.GetBytes(upstream.lastBody, "messages.0.content").String())
 		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "ok", gjson.Get(rec.Body.String(), "choices.0.message.content").String())
+		require.Equal(t, OpenAIUsage{InputTokens: 5, OutputTokens: 3}, res.Usage)
 	})
 
 	t.Run("aggregator_conflicting_account_rule_beats_profile_default_in_messages_gateway", func(t *testing.T) {
@@ -434,6 +455,8 @@ func TestUpstreamProtocolRoutingMatrix_RealGatewayConflictingProtocolRules(t *te
 		require.Equal(t, "https://agg-chat.example/v1/chat/completions", upstream.lastReq.URL.String())
 		require.Equal(t, "Bearer user_test_key", upstream.lastReq.Header.Get("Authorization"))
 		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "message", gjson.Get(rec.Body.String(), "type").String())
+		require.Equal(t, OpenAIUsage{InputTokens: 5, OutputTokens: 3}, res.Usage)
 	})
 }
 

@@ -185,6 +185,26 @@ func TestProviderProfile_BaseURLGetterPrecedenceConsistency(t *testing.T) {
 	require.Equal(t, "https://anth.relay.example.com", acct.GetCNProtocolBaseURL(APIProtocolAnthropic))
 	require.Equal(t, "https://anth.relay.example.com", acct.GetAnthropicProtocolBaseURL())
 
+	// 2b. P2-R2-02：adaptive / 缺省协议同时配置了 base_url 与 api_base_urls.chat_completions 时，
+	// GetOpenAIFormatBaseURL 必须优先返回 api_base_urls.chat_completions，而非被通用 base_url 遮蔽。
+	for _, proto := range []string{"", APIProtocolAdaptive, APIProtocolChatCompletions, APIProtocolAnthropic} {
+		conflictAcct := &Account{
+			Platform: PlatformKimi,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":      "sk-test",
+				"api_protocol": proto,
+				"base_url":     "https://generic-fallback.example.com/",
+				"api_base_urls": map[string]any{
+					APIProtocolChatCompletions: "https://chat-specific.example.com/v1/",
+					APIProtocolAnthropic:       "https://anth-specific.example.com/",
+				},
+			},
+		}
+		require.Equal(t, "https://chat-specific.example.com/v1", conflictAcct.GetOpenAIFormatBaseURL(), "proto=%q", proto)
+		require.Equal(t, "https://chat-specific.example.com/v1", conflictAcct.GetCNProtocolBaseURL(APIProtocolChatCompletions), "proto=%q", proto)
+	}
+
 	// 3. 固定 anthropic 协议且仅配置了 base_url：GetOpenAIFormatBaseURL 不得跳过 base_url 回退官方地址。
 	fixedAnth := &Account{
 		Platform: PlatformDeepSeek,

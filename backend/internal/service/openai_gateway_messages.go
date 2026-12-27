@@ -751,7 +751,7 @@ func (s *OpenAIGatewayService) forwardNativeAnthropicJSON(resp *http.Response, c
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
 	c.Data(http.StatusOK, "application/json", body)
-	return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: message.ID, Usage: OpenAIUsage{InputTokens: message.Usage.InputTokens, OutputTokens: message.Usage.OutputTokens, CacheReadInputTokens: message.Usage.CacheReadInputTokens, CacheCreationInputTokens: message.Usage.CacheCreationInputTokens}, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: false, Duration: time.Since(startTime), UpstreamBillingPayload: append([]byte(nil), body...)}, nil
+	return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: message.ID, Usage: anthropicUsageToOpenAIUsage(message.Usage), Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: false, Duration: time.Since(startTime), UpstreamBillingPayload: append([]byte(nil), body...)}, nil
 }
 
 func (s *OpenAIGatewayService) forwardNativeAnthropicStream(resp *http.Response, c *gin.Context, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
@@ -765,7 +765,7 @@ func (s *OpenAIGatewayService) forwardNativeAnthropicStream(resp *http.Response,
 	// form while capturing terminal usage for billing.
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), defaultMaxLineSize)
-	var usage OpenAIUsage
+	var rawUsage apicompat.AnthropicUsage
 	var responseID string
 	var firstTokenMs *int
 	for scanner.Scan() {
@@ -776,10 +776,10 @@ func (s *OpenAIGatewayService) forwardNativeAnthropicStream(resp *http.Response,
 			if payload != "" && json.Unmarshal([]byte(payload), &event) == nil {
 				if event.Message != nil {
 					responseID = event.Message.ID
-					usage = OpenAIUsage{InputTokens: event.Message.Usage.InputTokens, OutputTokens: event.Message.Usage.OutputTokens, CacheReadInputTokens: event.Message.Usage.CacheReadInputTokens, CacheCreationInputTokens: event.Message.Usage.CacheCreationInputTokens}
+					rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, event.Message.Usage)
 				}
 				if event.Usage != nil {
-					usage.OutputTokens = event.Usage.OutputTokens
+					rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, *event.Usage)
 				}
 				if firstTokenMs == nil {
 					value := int(time.Since(startTime).Milliseconds())
@@ -795,7 +795,7 @@ func (s *OpenAIGatewayService) forwardNativeAnthropicStream(resp *http.Response,
 	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
 		return nil, fmt.Errorf("read native Anthropic stream: %w", err)
 	}
-	return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: responseID, Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: true, Duration: time.Since(startTime), FirstTokenMs: firstTokenMs}, nil
+	return &OpenAIForwardResult{RequestID: resp.Header.Get("x-request-id"), ResponseID: responseID, Usage: anthropicUsageToOpenAIUsage(rawUsage), Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Stream: true, Duration: time.Since(startTime), FirstTokenMs: firstTokenMs}, nil
 }
 
 func applyMessagesReasoningPolicy(ctx context.Context, c *gin.Context, body []byte) ([]byte, bool, error) {

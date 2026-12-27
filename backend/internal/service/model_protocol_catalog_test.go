@@ -301,6 +301,63 @@ func TestModelProtocolCatalogEvictsIdleAndRespectsCapacityCap(t *testing.T) {
 	})
 }
 
+// P2-R2-01：当全部容量槽位都处于 refreshing 状态无可淘汰时，拒绝新增无界条目并立即返回 nil，
+// 严格守住 maxEntries 硬容量上限；待任一刷新完成后可恢复写入并维持上限。
+func TestModelProtocolCatalogHardCapWhenAllEntriesRefreshing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		catalog := modelProtocolCatalog{maxEntries: 2}
+		models := map[string][]string{"gpt-5.5": {APIProtocolResponses}}
+		release1, release2 := make(chan struct{}), make(chan struct{})
+		var k3Refreshes atomic.Int32
+
+		go func() {
+			_ = catalog.lookup(t.Context(), "k1", "gpt-5.5", time.Now(), func() {
+				<-release1
+				catalog.store("k1", models, nil, time.Now())
+			})
+		}()
+		go func() {
+			_ = catalog.lookup(t.Context(), "k2", "gpt-5.5", time.Now(), func() {
+				<-release2
+				catalog.store("k2", models, nil, time.Now())
+			})
+		}()
+		synctest.Wait()
+
+		// 两个槽位均在 refreshing 中：k3 必须被拒绝入表，直接回落 nil，不得触发刷新或突破上限。
+		require.Nil(t, catalog.lookup(t.Context(), "k3", "gpt-5.5", time.Now(), func() {
+			k3Refreshes.Add(1)
+		}))
+		require.Zero(t, k3Refreshes.Load(), "saturated refreshing cache must not spawn unbounded refresh")
+		catalog.mu.Lock()
+		require.Len(t, catalog.entries, 2, "entry count must never exceed maxEntries hard cap")
+		require.Contains(t, catalog.entries, "k1")
+		require.Contains(t, catalog.entries, "k2")
+		require.NotContains(t, catalog.entries, "k3")
+		catalog.mu.Unlock()
+
+		// 直接 store 新键同样不得突破硬上限。
+		catalog.store("k3", models, nil, time.Now())
+		catalog.mu.Lock()
+		require.Len(t, catalog.entries, 2)
+		require.NotContains(t, catalog.entries, "k3")
+		catalog.mu.Unlock()
+
+		// 释放 k1 后 k1 变为可淘汰条目，k3 恢复可写且依然维持 len <= 2。
+		close(release1)
+		synctest.Wait()
+		catalog.store("k3", models, nil, time.Now().Add(time.Second))
+		catalog.mu.Lock()
+		require.Len(t, catalog.entries, 2)
+		require.Contains(t, catalog.entries, "k2", "still-refreshing k2 must remain protected")
+		require.Contains(t, catalog.entries, "k3")
+		catalog.mu.Unlock()
+
+		close(release2)
+		synctest.Wait()
+	})
+}
+
 // 官方默认地址和自定义上游均按「账号身份 + 规范化 URL」隔离；请求头覆写正常生效。
 func TestModelProtocolCatalogKeyAndHeaders(t *testing.T) {
 	registerTestCatalogAggregatorProfile(t)

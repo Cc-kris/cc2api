@@ -1578,14 +1578,20 @@ func (a *Account) GetCNProtocolBaseURL(protocol string) string {
 }
 
 // GetOpenAIFormatBaseURL 返回供 OpenAI 格式端点（/v1/models、/v1/chat/completions 等）
-// 使用的 base。固定 anthropic 协议时遵循与 GetCNProtocolBaseURL(chat_completions) 一致的
-// 优先级（api_base_urls.chat_completions > base_url > profile 默认端点），不静默跳过显式 base_url。
+// 使用的 base。对多协议账号（adaptive / anthropic / chat_completions）按统一优先级
+// api_base_urls.chat_completions > base_url > profile 默认端点解析，避免 adaptive 模式下
+// api_base_urls.chat_completions 被通用 base_url 遮蔽。
 func (a *Account) GetOpenAIFormatBaseURL() string {
-	if a == nil || !a.IsAnthropicProtocol() {
-		return a.GetOpenAIBaseURL()
+	if a == nil {
+		return ""
 	}
-	if baseURL := a.resolveMultiProtocolBaseURL(APIProtocolChatCompletions); baseURL != "" {
-		return baseURL
+	if a.IsMultiProtocolAPIKey() {
+		switch a.GetOpenAIAPIProtocol() {
+		case OpenAIAPIProtocolAdaptive, OpenAIAPIProtocolAnthropic, OpenAIAPIProtocolChat:
+			if baseURL := a.resolveMultiProtocolBaseURL(APIProtocolChatCompletions); baseURL != "" {
+				return baseURL
+			}
+		}
 	}
 	return a.GetOpenAIBaseURL()
 }
