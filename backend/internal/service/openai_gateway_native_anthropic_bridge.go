@@ -422,25 +422,23 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 		}
 	}
 
-	if streamErr == nil {
+	if streamErr == nil && !sawMessageStop {
 		if err := scanner.Err(); err != nil {
 			streamErr = fmt.Errorf("read native Anthropic stream: %w", err)
 			streamErrCode = "stream_read_error"
 			streamErrMsg = "Upstream stream read failed"
-		} else if ctx != nil && ctx.Err() != nil && !sawMessageStop {
+		} else if ctx != nil && ctx.Err() != nil {
 			streamErr = ctx.Err()
 			streamErrCode = "request_cancelled"
 			streamErrMsg = "Request cancelled before stream completed"
-		} else if !sawMessageStop {
-			if !receivedDataEvent {
-				streamErr = errors.New("upstream native Anthropic stream ended without events")
-				streamErrCode = "server_error"
-				streamErrMsg = "Upstream stream ended without events"
-			} else {
-				streamErr = errors.New("upstream native Anthropic stream ended before message_stop")
-				streamErrCode = "stream_incomplete"
-				streamErrMsg = "Upstream stream ended unexpectedly before completion"
-			}
+		} else if !receivedDataEvent {
+			streamErr = errors.New("upstream native Anthropic stream ended without events")
+			streamErrCode = "server_error"
+			streamErrMsg = "Upstream stream ended without events"
+		} else {
+			streamErr = errors.New("upstream native Anthropic stream ended before message_stop")
+			streamErrCode = "stream_incomplete"
+			streamErrMsg = "Upstream stream ended unexpectedly before completion"
 		}
 	}
 
@@ -720,25 +718,23 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 		}
 	}
 
-	if streamErr == nil {
+	if streamErr == nil && !sawMessageStop {
 		if err := scanner.Err(); err != nil {
 			streamErr = fmt.Errorf("read native Anthropic stream: %w", err)
 			streamErrType = "stream_read_error"
 			streamErrMsg = "Upstream stream read failed"
-		} else if ctx != nil && ctx.Err() != nil && !sawMessageStop {
+		} else if ctx != nil && ctx.Err() != nil {
 			streamErr = ctx.Err()
 			streamErrType = "request_cancelled"
 			streamErrMsg = "Request cancelled before stream completed"
-		} else if !sawMessageStop {
-			if !receivedDataEvent {
-				streamErr = errors.New("upstream native Anthropic stream ended without events")
-				streamErrType = "server_error"
-				streamErrMsg = "Upstream stream ended without events"
-			} else {
-				streamErr = errors.New("upstream native Anthropic stream ended before message_stop")
-				streamErrType = "stream_incomplete"
-				streamErrMsg = "Upstream stream ended unexpectedly before completion"
-			}
+		} else if !receivedDataEvent {
+			streamErr = errors.New("upstream native Anthropic stream ended without events")
+			streamErrType = "server_error"
+			streamErrMsg = "Upstream stream ended without events"
+		} else {
+			streamErr = errors.New("upstream native Anthropic stream ended before message_stop")
+			streamErrType = "stream_incomplete"
+			streamErrMsg = "Upstream stream ended unexpectedly before completion"
 		}
 	}
 

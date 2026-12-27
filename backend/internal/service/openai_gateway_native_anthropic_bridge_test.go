@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -207,6 +208,35 @@ func TestNativeAnthropicBridgeStreamingLifecycle(t *testing.T) {
 				} else {
 					require.Equal(t, 1, strings.Count(wire, "event: response.completed\n"))
 					require.NotContains(t, wire, "event: response.failed\n", "must never emit response.failed after response.completed")
+				}
+			})
+
+			t.Run("valid_message_stop_with_same_read_non_eof_error_single_terminal", func(t *testing.T) {
+				// 模拟最后一次 Read 同时返回含合法 message_stop 的完整数据与非 EOF 错误，
+				// 使 bufio.Scanner 在吐出 message_stop 时 scanner.Err() 已经非 nil；
+				// 此时合法终态已成立，绝不能再追加错误事件导致“先成功再失败”双终态。
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: &sameReadErrorBody{
+						data: []byte(validSSE),
+						err:  errors.New("connection reset by peer"),
+					},
+				}
+				upstream := &httpUpstreamRecorder{resp: resp}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				c, rec := nativeAnthropicBridgeGinCtx(sp.path, sp.body)
+
+				res, err := sp.forward(svc, context.Background(), c, account, sp.body)
+				require.NoError(t, err, "valid message_stop must not be overwritten by same-read trailing error")
+				require.NotNil(t, res)
+				wire := rec.Body.String()
+				if sp.isChat {
+					require.Equal(t, 1, strings.Count(wire, "data: [DONE]\n\n"))
+					require.NotContains(t, wire, `"error":`)
+				} else {
+					require.Equal(t, 1, strings.Count(wire, "event: response.completed\n"))
+					require.NotContains(t, wire, "event: response.failed\n")
 				}
 			})
 
@@ -794,6 +824,35 @@ func TestNativeAnthropicBridgeRejectsPreviousResponseID(t *testing.T) {
 			body:    `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"continue"}],"previous_response_id":"resp_prev_8","stream":false}`,
 			useChat: true,
 		},
+		{
+			name: "cold_catalog_aggregator_static_responses_zero_models_call",
+			account: func() *Account {
+				a := testCatalogAggregatorAccount(99104)
+				a.Credentials["api_base_urls"] = map[string]any{
+					APIProtocolChatCompletions: "https://cold-agg-4.example/v1",
+					APIProtocolResponses:       "https://cold-agg-4.example/v1",
+					APIProtocolAnthropic:       "https://cold-agg-4.example",
+				}
+				return a
+			}(),
+			path: "/v1/responses",
+			body: `{"model":"gpt-5.5","input":"continue","previous_response_id":"resp_prev_9","stream":false}`,
+		},
+		{
+			name: "cold_catalog_aggregator_chat_responses_shape_static_responses_zero_models_call",
+			account: func() *Account {
+				a := testCatalogAggregatorAccount(99105)
+				a.Credentials["api_base_urls"] = map[string]any{
+					APIProtocolChatCompletions: "https://cold-agg-5.example/v1",
+					APIProtocolResponses:       "https://cold-agg-5.example/v1",
+					APIProtocolAnthropic:       "https://cold-agg-5.example",
+				}
+				return a
+			}(),
+			path:    "/v1/chat/completions",
+			body:    `{"model":"gpt-5.5","input":"continue","previous_response_id":"resp_prev_10","stream":false}`,
+			useChat: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -820,3 +879,20 @@ func TestNativeAnthropicBridgeRejectsPreviousResponseID(t *testing.T) {
 		})
 	}
 }
+
+type sameReadErrorBody struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *sameReadErrorBody) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, r.err
+	}
+	r.done = true
+	n := copy(p, r.data)
+	return n, r.err
+}
+
+func (r *sameReadErrorBody) Close() error { return nil }

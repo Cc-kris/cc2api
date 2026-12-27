@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -445,23 +446,25 @@ func (s *OpenAIGatewayService) resolveUpstreamProtocolFor(ctx context.Context, a
 	return resolveUpstreamProtocol(account, inbound, model, s.modelCatalogProtocols(ctx, account, model))
 }
 
+const coldCatalogPreviousResponseIDMessage = "previous_response_id is not supported when model protocol catalog is uninitialized; send the complete conversation in input or configure api_protocol/protocol_rules explicitly"
+
 // resolveUpstreamProtocolForRequest 在 resolveUpstreamProtocolFor 基础上保护携带
-// previous_response_id 的请求：若不依赖冷启动 /models 目录即可判定不会走原生 Responses
-// （固定非 Responses、规则命中非 Responses、该模式无原生 Responses、或冷目录下静态规则非 Responses），
-// 则绝不触发冷启动 /models 网络请求，确保后续拒绝路径严格 0 次上游调用。
-func (s *OpenAIGatewayService) resolveUpstreamProtocolForRequest(ctx context.Context, account *Account, inbound, model string, body []byte) string {
+// previous_response_id 的请求：当需要依赖模型目录判定且缓存未命中（冷缓存）时，
+// 只要账号未显式固定 api_protocol=responses 且未显式命中 protocol_rules，
+// 严禁发起冷启动 /models 网络探测并直接拒绝，确保严格 0 次上游调用。
+func (s *OpenAIGatewayService) resolveUpstreamProtocolForRequest(ctx context.Context, account *Account, inbound, model string, body []byte) (string, error) {
 	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) == "" || account == nil || !account.routesByModel() {
-		return s.resolveUpstreamProtocolFor(ctx, account, inbound, model)
+		return s.resolveUpstreamProtocolFor(ctx, account, inbound, model), nil
 	}
 	if !account.providerSupportsProtocol(APIProtocolResponses) {
-		return resolveUpstreamProtocol(account, inbound, model, nil)
+		return resolveUpstreamProtocol(account, inbound, model, nil), nil
 	}
 	if account.GetAPIProtocol() != APIProtocolAdaptive {
-		return resolveUpstreamProtocol(account, inbound, model, nil)
+		return resolveUpstreamProtocol(account, inbound, model, nil), nil
 	}
 	if rules, configured, err := account.parseConfiguredProtocolRules(); configured && err == nil {
 		if _, matched := matchProtocolRuleSet(model, rules); matched {
-			return resolveUpstreamProtocol(account, inbound, model, nil)
+			return resolveUpstreamProtocol(account, inbound, model, nil), nil
 		}
 	}
 	if profile := account.providerProfile(); profile != nil && profile.ModelCatalog {
@@ -469,13 +472,15 @@ func (s *OpenAIGatewayService) resolveUpstreamProtocolForRequest(ctx context.Con
 		if base != "" {
 			key := modelProtocolCatalogKey(account, buildOpenAIModelsURL(base))
 			if cached, ok := upstreamModelProtocols.lookupCached(key, model, time.Now()); ok {
-				return resolveUpstreamProtocol(account, inbound, model, cached)
+				return resolveUpstreamProtocol(account, inbound, model, cached), nil
 			}
 		}
-		// 目录冷启动时若静态规则已指向非 Responses（如 Anthropic / Chat），跳过 /models 探测直接拒绝。
-		if staticProto := resolveUpstreamProtocol(account, inbound, model, nil); staticProto != APIProtocolResponses {
-			return staticProto
+		// 冷缓存且无显式固定 api_protocol=responses 或 protocol_rules 命中：
+		// 严禁回落联网拉取 /models；静态为 Anthropic 仍交由原生桥拒绝，其余直接拒绝以保证 0 次上游调用。
+		if staticProto := resolveUpstreamProtocol(account, inbound, model, nil); staticProto == APIProtocolAnthropic {
+			return staticProto, nil
 		}
+		return "", errors.New(coldCatalogPreviousResponseIDMessage)
 	}
-	return s.resolveUpstreamProtocolFor(ctx, account, inbound, model)
+	return resolveUpstreamProtocol(account, inbound, model, nil), nil
 }

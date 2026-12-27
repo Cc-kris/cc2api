@@ -2961,7 +2961,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// 上游协议统一由 resolveUpstreamProtocolForRequest 判定（按模型分流或账号配置了
 	// credentials.protocol_rules 时按映射后的模型匹配规则，并结合模型协议目录）。
 	routingModel := upstreamRoutingModel(account, body, "")
-	switch s.resolveUpstreamProtocolForRequest(ctx, account, APIProtocolResponses, routingModel, body) {
+	upstreamProtocol, routeErr := s.resolveUpstreamProtocolForRequest(ctx, account, APIProtocolResponses, routingModel, body)
+	if routeErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": routeErr.Error(),
+			},
+		})
+		return nil, routeErr
+	}
+	switch upstreamProtocol {
 	case APIProtocolAnthropic:
 		return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
 	case APIProtocolChatCompletions:
