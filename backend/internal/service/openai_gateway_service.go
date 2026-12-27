@@ -2958,10 +2958,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		originalModel = reqModel
 		ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	}
-	// 上游协议统一由 resolveUpstreamProtocolFor 判定（按模型分流或账号配置了
+	// 上游协议统一由 resolveUpstreamProtocolForRequest 判定（按模型分流或账号配置了
 	// credentials.protocol_rules 时按映射后的模型匹配规则，并结合模型协议目录）。
 	routingModel := upstreamRoutingModel(account, body, "")
-	switch s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel) {
+	switch s.resolveUpstreamProtocolForRequest(ctx, account, APIProtocolResponses, routingModel, body) {
 	case APIProtocolAnthropic:
 		return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
 	case APIProtocolChatCompletions:

@@ -105,12 +105,57 @@ func writeNativeAnthropicChatSSEError(c *gin.Context, errType, errMsg string) {
 	MarkResponseCommitted(c)
 }
 
+// writeNativeAnthropicOpenAIErrorResponse 将原生 Anthropic 上游的非 failover HTTP 错误
+// 转换为 OpenAI 错误信封 {"error":{"type":...,"message":...}} 写给 Responses/Chat 客户端，
+// 避免泄漏 Anthropic 顶层 "type":"error" 字段；若 SSE 已提前提交（例如排队心跳），改写协议级 SSE 错误事件。
+func writeNativeAnthropicOpenAIErrorResponse(c *gin.Context, statusCode int, respBody []byte, isResponses bool) error {
+	errMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
+	if errMsg == "" {
+		errMsg = "Upstream request failed"
+	}
+	errType := strings.TrimSpace(gjson.GetBytes(respBody, "error.type").String())
+	if errType == "" {
+		switch {
+		case statusCode == http.StatusUnauthorized:
+			errType = "authentication_error"
+		case statusCode == http.StatusForbidden:
+			errType = "permission_error"
+		case statusCode == http.StatusTooManyRequests:
+			errType = "rate_limit_error"
+		case statusCode >= http.StatusInternalServerError:
+			errType = "server_error"
+		default:
+			errType = "invalid_request_error"
+		}
+	}
+	if c != nil {
+		if c.Writer.Written() {
+			if isResponses {
+				writeNativeAnthropicResponsesSSEError(c, nil, errType, errMsg)
+			} else {
+				writeNativeAnthropicChatSSEError(c, errType, errMsg)
+			}
+		} else {
+			errObj := gin.H{
+				"type":    errType,
+				"message": errMsg,
+			}
+			if errCode := strings.TrimSpace(gjson.GetBytes(respBody, "error.code").String()); errCode != "" {
+				errObj["code"] = errCode
+			}
+			c.JSON(statusCode, gin.H{"error": errObj})
+		}
+	}
+	return fmt.Errorf("upstream native Anthropic returned HTTP %d: %s", statusCode, errMsg)
+}
+
 func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 	ctx context.Context,
 	c *gin.Context,
 	account *Account,
 	payload []byte,
 	stream bool,
+	isResponses bool,
 ) (*http.Response, error) {
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil || strings.TrimSpace(token) == "" {
@@ -158,9 +203,7 @@ func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
 			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, ResponseHeaders: resp.Header.Clone()}
 		}
-		resp.Body = io.NopCloser(bytes.NewReader(respBody))
-		_, err = s.handleAnthropicErrorResponse(resp, c, account)
-		return nil, err
+		return nil, writeNativeAnthropicOpenAIErrorResponse(c, resp.StatusCode, respBody, isResponses)
 	}
 	return resp, nil
 }
@@ -214,7 +257,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
 
-	resp, err := s.sendNativeAnthropicUpstreamRequest(ctx, c, account, payload, clientStream)
+	resp, err := s.sendNativeAnthropicUpstreamRequest(ctx, c, account, payload, clientStream, true)
 	if err != nil {
 		return nil, err
 	}
@@ -269,8 +312,9 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 		rawUsage          apicompat.AnthropicUsage
 		responseID        string
 		firstTokenMs      *int
-		sseCommitted      bool
+		sseCommitted      = c != nil && c.Writer.Written()
 		receivedDataEvent bool
+		sawMessageStart   bool
 		sawMessageStop    bool
 		streamErr         error
 		streamErrCode     string
@@ -340,6 +384,9 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 			break
 		}
 		receivedDataEvent = true
+		if event.Type == "message_start" {
+			sawMessageStart = true
+		}
 		if event.Message != nil {
 			responseID = event.Message.ID
 			rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, event.Message.Usage)
@@ -348,6 +395,12 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 			rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, *event.Usage)
 		}
 		if event.Type == "message_stop" {
+			if !sawMessageStart {
+				streamErr = errors.New("upstream native Anthropic stream sent message_stop without message_start")
+				streamErrCode = "stream_incomplete"
+				streamErrMsg = "Upstream stream sent message_stop without message_start"
+				break
+			}
 			sawMessageStop = true
 		}
 		events := apicompat.AnthropicEventToResponsesEvents(&event, state)
@@ -362,6 +415,10 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToResponses(
 		}
 		if len(events) > 0 {
 			c.Writer.Flush()
+		}
+		// 收到合法终态 message_stop 后立即退出扫描循环，避免读取后续拖尾脏数据触发双终态。
+		if sawMessageStop {
+			break
 		}
 	}
 
@@ -430,6 +487,11 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	startTime := time.Now()
 	SetActualOpenAIUpstreamEndpoint(c, "/v1/messages")
 
+	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", nativeAnthropicPreviousResponseIDMessage)
+		return nil, errors.New(nativeAnthropicPreviousResponseIDMessage)
+	}
+
 	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
 
 	var (
@@ -490,7 +552,7 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
 
-	resp, err := s.sendNativeAnthropicUpstreamRequest(ctx, c, account, payload, clientStream)
+	resp, err := s.sendNativeAnthropicUpstreamRequest(ctx, c, account, payload, clientStream, false)
 	if err != nil {
 		return nil, err
 	}
@@ -545,8 +607,9 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 		rawUsage          apicompat.AnthropicUsage
 		responseID        string
 		firstTokenMs      *int
-		sseCommitted      bool
+		sseCommitted      = c != nil && c.Writer.Written()
 		receivedDataEvent bool
+		sawMessageStart   bool
 		sawMessageStop    bool
 		streamErr         error
 		streamErrType     string
@@ -616,6 +679,9 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 			break
 		}
 		receivedDataEvent = true
+		if event.Type == "message_start" {
+			sawMessageStart = true
+		}
 		if event.Message != nil {
 			responseID = event.Message.ID
 			rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, event.Message.Usage)
@@ -624,6 +690,12 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 			rawUsage = apicompat.ReconcileAnthropicUsage(rawUsage, *event.Usage)
 		}
 		if event.Type == "message_stop" {
+			if !sawMessageStart {
+				streamErr = errors.New("upstream native Anthropic stream sent message_stop without message_start")
+				streamErrType = "stream_incomplete"
+				streamErrMsg = "Upstream stream sent message_stop without message_start"
+				break
+			}
 			sawMessageStop = true
 		}
 		wrote := false
@@ -641,6 +713,10 @@ func (s *OpenAIGatewayService) streamNativeAnthropicToChat(
 		}
 		if wrote {
 			c.Writer.Flush()
+		}
+		// 收到合法终态 message_stop 后立即退出扫描循环，避免读取后续拖尾脏数据触发双终态。
+		if sawMessageStop {
+			break
 		}
 	}
 

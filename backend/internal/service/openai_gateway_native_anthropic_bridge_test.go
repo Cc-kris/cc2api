@@ -124,6 +124,14 @@ func TestNativeAnthropicBridgeStreamingLifecycle(t *testing.T) {
 			`data: {"type":"message_start","message":{"id":"msg_bad","type":"message","role":"assistant","model":"kimi-k2","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}` + "\n\n" +
 			"event: content_block_delta\n" +
 			"data: {not-valid-json\n\n"
+
+		orphanMessageStopSSE = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+		trailingGarbageAfterStopSSE = validSSE +
+			"event: content_block_delta\n" +
+			"data: {corrupt-trailing-json\n\n" +
+			"event: error\n" +
+			`data: {"type":"error","error":{"type":"overloaded_error","message":"late error after stop"}}` + "\n\n"
 	)
 
 	type streamPath struct {
@@ -184,6 +192,47 @@ func TestNativeAnthropicBridgeStreamingLifecycle(t *testing.T) {
 				}
 			})
 
+			t.Run("trailing_garbage_after_valid_message_stop_ignored", func(t *testing.T) {
+				upstream := &httpUpstreamRecorder{resp: nativeAnthropicSSEResp(trailingGarbageAfterStopSSE)}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				c, rec := nativeAnthropicBridgeGinCtx(sp.path, sp.body)
+
+				res, err := sp.forward(svc, context.Background(), c, account, sp.body)
+				require.NoError(t, err, "valid message_stop must finalize once and ignore trailing garbage")
+				require.NotNil(t, res)
+				wire := rec.Body.String()
+				if sp.isChat {
+					require.Equal(t, 1, strings.Count(wire, "data: [DONE]\n\n"))
+					require.NotContains(t, wire, `"error":`, "must never emit error frame after successful terminal")
+				} else {
+					require.Equal(t, 1, strings.Count(wire, "event: response.completed\n"))
+					require.NotContains(t, wire, "event: response.failed\n", "must never emit response.failed after response.completed")
+				}
+			})
+
+			t.Run("precommitted_sse_first_event_failure_emits_sse_error_not_json", func(t *testing.T) {
+				upstream := &httpUpstreamRecorder{resp: nativeAnthropicSSEResp("")}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				c, rec := nativeAnthropicBridgeGinCtx(sp.path, sp.body)
+				// 模拟排队心跳已提前提交 200 SSE 响应。
+				c.Writer.Header().Set("Content-Type", "text/event-stream")
+				_, _ = c.Writer.WriteString(": heartbeat\n\n")
+				c.Writer.Flush()
+				require.True(t, c.Writer.Written())
+
+				res, err := sp.forward(svc, context.Background(), c, account, sp.body)
+				require.Error(t, err)
+				require.Nil(t, res)
+				wire := rec.Body.String()
+				require.NotContains(t, wire, "event: response.completed")
+				require.NotContains(t, wire, "data: [DONE]")
+				if sp.isChat {
+					require.Contains(t, wire, `data: {"error":`, "pre-committed SSE must end with Chat SSE error frame, not bare JSON")
+				} else {
+					require.Contains(t, wire, "event: response.failed\n", "pre-committed SSE must end with response.failed SSE event, not bare JSON")
+				}
+			})
+
 			for _, failCase := range []struct {
 				name        string
 				sse         string
@@ -223,6 +272,13 @@ func TestNativeAnthropicBridgeStreamingLifecycle(t *testing.T) {
 					sse:         malformedJSONSSE,
 					wantErrPart: "parse native Anthropic stream event",
 					wantCode:    "stream_malformed_event",
+				},
+				{
+					name:        "orphan_message_stop_without_message_start",
+					sse:         orphanMessageStopSSE,
+					wantErrPart: "without message_start",
+					wantCode:    "stream_incomplete",
+					uncommitted: true,
 				},
 				{
 					name:        "context_cancelled",
@@ -584,43 +640,180 @@ func TestNativeAnthropicBridgeChatIngressResponsesShapeMatrix(t *testing.T) {
 	}
 }
 
-// P1-R2-04：Responses→Anthropic（含固定 Anthropic、规则路由 Anthropic 与 Chat 入口
-// Responses 形状）在请求携带 previous_response_id 时直接返回 400 且 0 次上游调用。
+// P1-R2-03 尾项：非 failover 上游 HTTP 4xx/5xx 返回 OpenAI 错误信封，不泄漏 Anthropic 顶层 type:"error"。
+func TestNativeAnthropicBridgeUpstreamHTTPErrorReturnsOpenAIEnvelope(t *testing.T) {
+	account := nativeAnthropicBridgeTestAccount(APIProtocolAnthropic, nil)
+
+	for _, tc := range []struct {
+		name           string
+		status         int
+		upstreamBody   string
+		wantErrType    string
+		wantErrMessage string
+	}{
+		{
+			name:           "non_failover_400_anthropic_error",
+			status:         http.StatusBadRequest,
+			upstreamBody:   `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens must be positive"}}`,
+			wantErrType:    "invalid_request_error",
+			wantErrMessage: "max_tokens must be positive",
+		},
+		{
+			name:           "non_failover_500_cyber_policy",
+			status:         http.StatusInternalServerError,
+			upstreamBody:   `{"type":"error","error":{"type":"api_error","code":"cyber_policy","message":"blocked by cyber policy"}}`,
+			wantErrType:    "api_error",
+			wantErrMessage: "blocked by cyber policy",
+		},
+	} {
+		for _, path := range []string{"/v1/responses", "/v1/chat/completions"} {
+			t.Run(tc.name+path, func(t *testing.T) {
+				upstream := &httpUpstreamRecorder{resp: &http.Response{
+					StatusCode: tc.status,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tc.upstreamBody)),
+				}}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				var (
+					body []byte
+					res  *OpenAIForwardResult
+					err  error
+				)
+				if path == "/v1/responses" {
+					body = []byte(`{"model":"kimi-k2","input":"hi","stream":false}`)
+				} else {
+					body = []byte(`{"model":"kimi-k2","messages":[{"role":"user","content":"hi"}],"stream":false}`)
+				}
+				c, rec := nativeAnthropicBridgeGinCtx(path, body)
+				if path == "/v1/responses" {
+					res, err = svc.Forward(context.Background(), c, account, body)
+				} else {
+					res, err = svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+				}
+				require.Error(t, err)
+				require.Nil(t, res)
+				require.Equal(t, tc.status, rec.Code)
+				wire := rec.Body.String()
+				require.False(t, gjson.Get(wire, "type").Exists(), "OpenAI client must not receive Anthropic top-level type:error")
+				require.Equal(t, tc.wantErrType, gjson.Get(wire, "error.type").String())
+				require.Contains(t, gjson.Get(wire, "error.message").String(), tc.wantErrMessage)
+			})
+		}
+	}
+}
+
+// P1-R2-04：Responses→Anthropic、标准 Chat 携带 previous_response_id、以及冷目录聚合平台
+// 在请求携带 previous_response_id 时均直接返回 400 且严格 0 次上游调用（含 0 次 /models 请求）。
 func TestNativeAnthropicBridgeRejectsPreviousResponseID(t *testing.T) {
+	registerTestCatalogAggregatorProfile(t)
 	rule := []any{map[string]any{"pattern": "kimi-anth-*", "protocol": APIProtocolAnthropic}}
 
 	cases := []struct {
-		name     string
-		protocol string
-		rules    []any
-		path     string
-		useChat  bool
+		name    string
+		account *Account
+		path    string
+		body    string
+		useChat bool
 	}{
-		{name: "fixed_anthropic_responses", protocol: APIProtocolAnthropic, path: "/v1/responses"},
-		{name: "rule_routed_anthropic_responses", protocol: APIProtocolAdaptive, rules: rule, path: "/v1/responses"},
-		{name: "chat_ingress_responses_shape_anthropic", protocol: APIProtocolAdaptive, rules: rule, path: "/v1/chat/completions", useChat: true},
+		{
+			name:    "fixed_anthropic_responses",
+			account: nativeAnthropicBridgeTestAccount(APIProtocolAnthropic, nil),
+			path:    "/v1/responses",
+			body:    `{"model":"kimi-anth-1","input":"continue","previous_response_id":"resp_prev_1","stream":false}`,
+		},
+		{
+			name:    "rule_routed_anthropic_responses",
+			account: nativeAnthropicBridgeTestAccount(APIProtocolAdaptive, rule),
+			path:    "/v1/responses",
+			body:    `{"model":"kimi-anth-1","input":"continue","previous_response_id":"resp_prev_2","stream":false}`,
+		},
+		{
+			name:    "chat_ingress_responses_shape_anthropic",
+			account: nativeAnthropicBridgeTestAccount(APIProtocolAdaptive, rule),
+			path:    "/v1/chat/completions",
+			body:    `{"model":"kimi-anth-1","input":"continue","previous_response_id":"resp_prev_3","stream":false}`,
+			useChat: true,
+		},
+		{
+			name:    "standard_chat_messages_fixed_anthropic",
+			account: nativeAnthropicBridgeTestAccount(APIProtocolAnthropic, nil),
+			path:    "/v1/chat/completions",
+			body:    `{"model":"kimi-anth-1","messages":[{"role":"user","content":"continue"}],"previous_response_id":"resp_prev_4","stream":false}`,
+			useChat: true,
+		},
+		{
+			name:    "standard_chat_messages_rule_anthropic",
+			account: nativeAnthropicBridgeTestAccount(APIProtocolAdaptive, rule),
+			path:    "/v1/chat/completions",
+			body:    `{"model":"kimi-anth-1","messages":[{"role":"user","content":"continue"}],"previous_response_id":"resp_prev_5","stream":false}`,
+			useChat: true,
+		},
+		{
+			name: "cold_catalog_aggregator_profile_rule_anthropic_zero_models_call",
+			account: func() *Account {
+				a := testCatalogAggregatorAccount(99101)
+				a.Credentials["api_base_urls"] = map[string]any{
+					APIProtocolChatCompletions: "https://cold-agg-1.example/v1",
+					APIProtocolResponses:       "https://cold-agg-1.example/v1",
+					APIProtocolAnthropic:       "https://cold-agg-1.example",
+				}
+				return a
+			}(),
+			path: "/v1/responses",
+			body: `{"model":"claude-sonnet-4-6","input":"continue","previous_response_id":"resp_prev_6","stream":false}`,
+		},
+		{
+			name: "cold_catalog_aggregator_account_rule_anthropic_zero_models_call",
+			account: func() *Account {
+				a := testCatalogAggregatorAccount(99102)
+				a.Credentials["api_base_urls"] = map[string]any{
+					APIProtocolChatCompletions: "https://cold-agg-2.example/v1",
+					APIProtocolResponses:       "https://cold-agg-2.example/v1",
+					APIProtocolAnthropic:       "https://cold-agg-2.example",
+				}
+				a.Credentials["protocol_rules"] = []any{
+					map[string]any{"pattern": "gpt-*", "protocol": APIProtocolAnthropic},
+				}
+				return a
+			}(),
+			path: "/v1/responses",
+			body: `{"model":"gpt-5.5","input":"continue","previous_response_id":"resp_prev_7","stream":false}`,
+		},
+		{
+			name: "cold_catalog_aggregator_standard_chat_zero_models_call",
+			account: func() *Account {
+				a := testCatalogAggregatorAccount(99103)
+				a.Credentials["api_base_urls"] = map[string]any{
+					APIProtocolChatCompletions: "https://cold-agg-3.example/v1",
+					APIProtocolResponses:       "https://cold-agg-3.example/v1",
+					APIProtocolAnthropic:       "https://cold-agg-3.example",
+				}
+				return a
+			}(),
+			path:    "/v1/chat/completions",
+			body:    `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"continue"}],"previous_response_id":"resp_prev_8","stream":false}`,
+			useChat: true,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := &httpUpstreamRecorder{}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
-			acct := nativeAnthropicBridgeTestAccount(tc.protocol, tc.rules)
-			body := []byte(`{"model":"kimi-anth-1","input":"continue","previous_response_id":"resp_prev_999","stream":false}`)
-			c, rec := nativeAnthropicBridgeGinCtx(tc.path, body)
+			c, rec := nativeAnthropicBridgeGinCtx(tc.path, []byte(tc.body))
 
 			var (
 				res *OpenAIForwardResult
 				err error
 			)
 			if tc.useChat {
-				res, err = svc.ForwardAsChatCompletions(context.Background(), c, acct, body, "", "")
+				res, err = svc.ForwardAsChatCompletions(context.Background(), c, tc.account, []byte(tc.body), "", "")
 			} else {
-				res, err = svc.Forward(context.Background(), c, acct, body)
+				res, err = svc.Forward(context.Background(), c, tc.account, []byte(tc.body))
 			}
 			require.Error(t, err)
 			require.Nil(t, res)
-			require.Empty(t, upstream.requests, "must reject previous_response_id with 0 upstream calls")
+			require.Empty(t, upstream.requests, "must reject previous_response_id with strictly 0 upstream calls (including /models)")
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
 			require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), "previous_response_id is not supported")

@@ -417,8 +417,65 @@ func (s *OpenAIGatewayService) fetchModelProtocolCatalog(ctx context.Context, ta
 	return parseModelProtocolCatalog(body)
 }
 
+// lookupCached 仅读取已缓存的模型协议，不触发网络刷新也不阻塞等待。
+func (c *modelProtocolCatalog) lookupCached(key, model string, now time.Time) ([]string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil, false
+	}
+	entry := c.entries[key]
+	if entry == nil || entry.models == nil {
+		return nil, false
+	}
+	entry.lastAccessAt = now
+	return entry.models[strings.ToLower(strings.TrimSpace(model))], true
+}
+
 // resolveUpstreamProtocolFor 是网关入口使用的 resolveUpstreamProtocol：按模型分流且平台
-// 提供模型目录时，带上目录中该模型支持的协议。
+// 提供模型目录时，带上目录中该模型支持的协议；若账号 protocol_rules 已命中该模型则跳过目录请求。
 func (s *OpenAIGatewayService) resolveUpstreamProtocolFor(ctx context.Context, account *Account, inbound, model string) string {
+	if account != nil && account.routesByModel() {
+		if rules, configured, err := account.parseConfiguredProtocolRules(); configured && err == nil {
+			if _, matched := matchProtocolRuleSet(model, rules); matched {
+				return resolveUpstreamProtocol(account, inbound, model, nil)
+			}
+		}
+	}
 	return resolveUpstreamProtocol(account, inbound, model, s.modelCatalogProtocols(ctx, account, model))
+}
+
+// resolveUpstreamProtocolForRequest 在 resolveUpstreamProtocolFor 基础上保护携带
+// previous_response_id 的请求：若不依赖冷启动 /models 目录即可判定不会走原生 Responses
+// （固定非 Responses、规则命中非 Responses、该模式无原生 Responses、或冷目录下静态规则非 Responses），
+// 则绝不触发冷启动 /models 网络请求，确保后续拒绝路径严格 0 次上游调用。
+func (s *OpenAIGatewayService) resolveUpstreamProtocolForRequest(ctx context.Context, account *Account, inbound, model string, body []byte) string {
+	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) == "" || account == nil || !account.routesByModel() {
+		return s.resolveUpstreamProtocolFor(ctx, account, inbound, model)
+	}
+	if !account.providerSupportsProtocol(APIProtocolResponses) {
+		return resolveUpstreamProtocol(account, inbound, model, nil)
+	}
+	if account.GetAPIProtocol() != APIProtocolAdaptive {
+		return resolveUpstreamProtocol(account, inbound, model, nil)
+	}
+	if rules, configured, err := account.parseConfiguredProtocolRules(); configured && err == nil {
+		if _, matched := matchProtocolRuleSet(model, rules); matched {
+			return resolveUpstreamProtocol(account, inbound, model, nil)
+		}
+	}
+	if profile := account.providerProfile(); profile != nil && profile.ModelCatalog {
+		base := strings.TrimSpace(account.GetCNProtocolBaseURL(APIProtocolChatCompletions))
+		if base != "" {
+			key := modelProtocolCatalogKey(account, buildOpenAIModelsURL(base))
+			if cached, ok := upstreamModelProtocols.lookupCached(key, model, time.Now()); ok {
+				return resolveUpstreamProtocol(account, inbound, model, cached)
+			}
+		}
+		// 目录冷启动时若静态规则已指向非 Responses（如 Anthropic / Chat），跳过 /models 探测直接拒绝。
+		if staticProto := resolveUpstreamProtocol(account, inbound, model, nil); staticProto != APIProtocolResponses {
+			return staticProto
+		}
+	}
+	return s.resolveUpstreamProtocolFor(ctx, account, inbound, model)
 }
