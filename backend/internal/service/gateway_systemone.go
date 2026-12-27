@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"mime"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 type SystemOneForwardResult struct {
@@ -84,11 +87,14 @@ func (s *GatewayService) ForwardSystemOne(ctx context.Context, c *gin.Context, a
 		})
 		return nil, err
 	}
+	requestID := resp.Header.Get("x-request-id")
+	usage := ClaudeUsage{InputTokens: decoded.Usage.InputTokens, OutputTokens: decoded.Usage.OutputTokens}
+	clampSystemOneUsageTokensForStorage(account, requestID, &usage)
 	return &SystemOneForwardResult{
 		ForwardResult: ForwardResult{
-			RequestID:             resp.Header.Get("x-request-id"),
+			RequestID:             requestID,
 			UpstreamHeaders:       resp.Header.Clone(),
-			Usage:                 ClaudeUsage{InputTokens: decoded.Usage.InputTokens, OutputTokens: decoded.Usage.OutputTokens},
+			Usage:                 usage,
 			Model:                 typesafe.JevLatestModel,
 			UpstreamResponseModel: decoded.Model,
 			Duration:              time.Since(started),
@@ -231,4 +237,50 @@ func (s *GatewayService) fallbackTypeSafeBillingModel(ctx context.Context, apiKe
 		}
 	}
 	return typesafe.JevLatestModel
+}
+
+func isServableTypeSafeAccount(acc *Account) bool {
+	return acc != nil && acc.IsTypeSafe() && acc.Type == AccountTypeAPIKey && acc.IsSchedulable()
+}
+
+// clampSystemOneUsageTokensForStorage keeps billing and usage_logs persistence
+// strictly consistent when an upstream System One response reports tokens above
+// PostgreSQL INT4 (math.MaxInt32) while preserving pkg/typesafe's 1<<40 decoder
+// contract.
+func clampSystemOneUsageTokensForStorage(account *Account, requestID string, usage *ClaudeUsage) {
+	if usage == nil {
+		return
+	}
+	rawIn, rawOut := usage.InputTokens, usage.OutputTokens
+	clamped := false
+	if usage.InputTokens < 0 {
+		usage.InputTokens = 0
+		clamped = true
+	} else if usage.InputTokens > math.MaxInt32 {
+		usage.InputTokens = math.MaxInt32
+		clamped = true
+	}
+	if usage.OutputTokens < 0 {
+		usage.OutputTokens = 0
+		clamped = true
+	} else if usage.OutputTokens > math.MaxInt32 {
+		usage.OutputTokens = math.MaxInt32
+		clamped = true
+	}
+	if !clamped {
+		return
+	}
+	var accountID int64
+	if account != nil {
+		accountID = account.ID
+	}
+	logger.L().Warn("systemone.usage_tokens_clamped_for_int32_storage",
+		zap.Int64("account_id", accountID),
+		zap.String("request_id", requestID),
+		zap.Int("raw_input_tokens", rawIn),
+		zap.Int("raw_output_tokens", rawOut),
+		zap.Int("clamped_input_tokens", usage.InputTokens),
+		zap.Int("clamped_output_tokens", usage.OutputTokens),
+		zap.Int("int32_max", math.MaxInt32),
+	)
 }

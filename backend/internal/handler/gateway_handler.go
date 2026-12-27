@@ -23,7 +23,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -1196,11 +1195,7 @@ func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 	case service.PlatformGemini:
 		writeCatalogModels(c, geminicli.DefaultModels, modelID, func(m geminicli.Model) string { return m.ID })
 	case service.PlatformTypeSafe:
-		models := claudeModelsFromIDs([]string{typesafe.JevLatestModel})
-		if availableModels != nil {
-			models = []claude.Model{}
-		}
-		writeCatalogModels(c, models, modelID, func(m claude.Model) string { return m.ID })
+		writeCatalogModels(c, []claude.Model{}, modelID, func(m claude.Model) string { return m.ID })
 	default:
 		writeCatalogModels(c, claude.DefaultModels, modelID, func(m claude.Model) string { return m.ID })
 	}
@@ -1365,6 +1360,9 @@ func grokModelSupportsConfigurableReasoning(modelID string) bool {
 // AntigravityModels 返回 Antigravity 支持的全部模型
 // GET /antigravity/models
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
+	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && rejectSystemOneOnlyPlatform(c, apiKey, h.errorResponse) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"object": "list",
 		"data":   antigravity.DefaultModels(),

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -461,4 +462,41 @@ func TestPromptSnapshotTypeSafeSystemOneAuditsKeyOnlyPayloads(t *testing.T) {
 		require.Contains(t, snapshot.ScanText, "HIDDEN_STATE_KEY")
 		require.Contains(t, snapshot.ScanText, "HIDDEN_QUESTION_ID")
 	}
+}
+
+func TestPromptSnapshotAndModerationShareKeyOrderInvariantSystemOneExtraction(t *testing.T) {
+	bodyA := []byte(`{
+		"model": "jev-latest",
+		"stream": false,
+		"state": {"z": "tail", "a": ["item1", {"k2": "v2", "k1": "v1"}, "item2"]},
+		"questions": {
+			"q2": {"type": "choice", "instructions": "pick", "criteria": {"b": "beta", "a": "alpha"}, "x_ext": "extra"},
+			"q1": {"type": "noul", "criteria": {"true": "yes", "false": "no"}, "instructions": "judge"}
+		},
+		"ext_z": {"b": "2", "a": "1"},
+		"ext_a": "first-ext"
+	}`)
+	bodyB := []byte(`{
+		"ext_a": "first-ext",
+		"ext_z": {"a": "1", "b": "2"},
+		"questions": {
+			"q1": {"instructions": "judge", "criteria": {"false": "no", "true": "yes"}, "type": "noul"},
+			"q2": {"x_ext": "extra", "criteria": {"a": "alpha", "b": "beta"}, "instructions": "pick", "type": "choice"}
+		},
+		"state": {"a": ["item1", {"k1": "v1", "k2": "v2"}, "item2"], "z": "tail"},
+		"stream": false,
+		"model": "jev-latest"
+	}`)
+
+	modA := service.ExtractContentModerationInput(service.ContentModerationProtocolTypeSafeSystemOne, bodyA)
+	modB := service.ExtractContentModerationInput(service.ContentModerationProtocolTypeSafeSystemOne, bodyB)
+	require.Equal(t, modA.Text, modB.Text)
+	require.Equal(t, modA.Hash(), modB.Hash())
+
+	snapA, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: bodyA})
+	require.NoError(t, err)
+	snapB, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: bodyB})
+	require.NoError(t, err)
+	require.Equal(t, snapA.PromptHash, snapB.PromptHash)
+	require.Equal(t, snapA.ScanText, snapB.ScanText)
 }

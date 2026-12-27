@@ -91,9 +91,11 @@ func TestRejectSystemOneOnlyPlatform(t *testing.T) {
 	c, _ = newTypeSafeGroupContext(t, "/v1/messages", `{}`, service.PlatformAnthropic)
 	require.False(t, rejectSystemOneOnlyPlatform(c, mustAPIKey(t, c), write))
 
-	c, _ = newTypeSafeGroupContext(t, "/antigravity/v1/messages", `{}`, service.PlatformTypeSafe)
+	c, recorder = newTypeSafeGroupContext(t, "/antigravity/v1/messages", `{}`, service.PlatformTypeSafe)
 	c.Set(string(middleware2.ContextKeyForcePlatform), service.PlatformAntigravity)
-	require.False(t, rejectSystemOneOnlyPlatform(c, mustAPIKey(t, c), write))
+	require.True(t, rejectSystemOneOnlyPlatform(c, mustAPIKey(t, c), write))
+	require.Equal(t, http.StatusNotFound, recorder.Code)
+	require.Contains(t, recorder.Body.String(), systemOneOnlyPlatformMessage)
 }
 
 func mustAPIKey(t *testing.T, c *gin.Context) *service.APIKey {
@@ -108,19 +110,45 @@ func TestTypeSafeGroupsRejectNonSystemOneProtocolsBeforeScheduling(t *testing.T)
 		cfg:            &config.Config{Gateway: config.GatewayConfig{MaxBodySize: 1 << 20}},
 		gatewayService: &service.GatewayService{},
 	}
+	oa := &OpenAIGatewayHandler{}
 	for _, tc := range []struct {
-		name    string
-		path    string
-		body    string
-		handler func(*gin.Context)
+		name          string
+		method        string
+		path          string
+		body          string
+		forcePlatform string
+		wsHeaders     bool
+		handler       func(*gin.Context)
 	}{
-		{"messages", "/v1/messages", `{"model":"jev-latest","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`, h.Messages},
-		{"count_tokens", "/v1/messages/count_tokens", `{"model":"jev-latest","messages":[{"role":"user","content":"hi"}]}`, h.CountTokens},
-		{"chat_completions", "/v1/chat/completions", `{"model":"jev-latest","messages":[{"role":"user","content":"hi"}]}`, h.ChatCompletions},
-		{"responses", "/v1/responses", `{"model":"jev-latest","input":"hi"}`, h.Responses},
+		{"messages", http.MethodPost, "/v1/messages", `{"model":"jev-latest","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`, "", false, h.Messages},
+		{"count_tokens", http.MethodPost, "/v1/messages/count_tokens", `{"model":"jev-latest","messages":[{"role":"user","content":"hi"}]}`, "", false, h.CountTokens},
+		{"chat_completions", http.MethodPost, "/v1/chat/completions", `{"model":"jev-latest","messages":[{"role":"user","content":"hi"}]}`, "", false, h.ChatCompletions},
+		{"responses", http.MethodPost, "/v1/responses", `{"model":"jev-latest","input":"hi"}`, "", false, h.Responses},
+		{"responses_ws_upgrade", http.MethodGet, "/v1/responses", "", "", true, oa.ResponsesWebSocket},
+		{"responses_ws_plain", http.MethodGet, "/v1/responses", "", "", false, oa.ResponsesWebSocket},
+		{"antigravity_messages", http.MethodPost, "/antigravity/v1/messages", `{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`, service.PlatformAntigravity, false, h.Messages},
+		{"antigravity_count_tokens", http.MethodPost, "/antigravity/v1/messages/count_tokens", `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`, service.PlatformAntigravity, false, h.CountTokens},
+		{"antigravity_models", http.MethodGet, "/antigravity/models", "", service.PlatformAntigravity, false, h.AntigravityModels},
+		{"gemini_list_models", http.MethodGet, "/v1beta/models", "", "", false, h.GeminiV1BetaListModels},
+		{"gemini_get_model", http.MethodGet, "/v1beta/models/gemini-2.5-flash", "", "", false, h.GeminiV1BetaGetModel},
+		{"gemini_generate", http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", `{"contents":[{"parts":[{"text":"hi"}]}]}`, "", false, h.GeminiV1BetaModels},
+		{"antigravity_gemini_list_models", http.MethodGet, "/antigravity/v1beta/models", "", service.PlatformAntigravity, false, h.GeminiV1BetaListModels},
+		{"antigravity_gemini_get_model", http.MethodGet, "/antigravity/v1beta/models/gemini-2.5-flash", "", service.PlatformAntigravity, false, h.GeminiV1BetaGetModel},
+		{"antigravity_gemini_generate", http.MethodPost, "/antigravity/v1beta/models/gemini-2.5-flash:generateContent", `{"contents":[{"parts":[{"text":"hi"}]}]}`, service.PlatformAntigravity, false, h.GeminiV1BetaModels},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, recorder := newTypeSafeGroupContext(t, tc.path, tc.body, service.PlatformTypeSafe)
+			c.Request = httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.body != "" {
+				c.Request.Header.Set("Content-Type", "application/json")
+			}
+			if tc.wsHeaders {
+				c.Request.Header.Set("Connection", "Upgrade")
+				c.Request.Header.Set("Upgrade", "websocket")
+			}
+			if tc.forcePlatform != "" {
+				c.Set(string(middleware2.ContextKeyForcePlatform), tc.forcePlatform)
+			}
 			tc.handler(c)
 			require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
 			require.Contains(t, recorder.Body.String(), systemOneOnlyPlatformMessage)

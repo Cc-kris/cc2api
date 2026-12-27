@@ -59,6 +59,15 @@ func resolveCompositeJSON(gateway compositeGateway, endpoint string, next gin.Ha
 			return
 		}
 		platform, _ := service.ResolvedTargetPlatformFromContext(ctx)
+		if platform == service.PlatformTypeSafe {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+			body := gin.H{"error": gin.H{"type": "not_found_error", "message": "TypeSafe models are only available through POST /v1/systemone"}}
+			if endpoint == service.CompositeRouteEndpointMessages || endpoint == service.CompositeRouteEndpointCountTokens {
+				body["type"] = "error"
+			}
+			c.AbortWithStatusJSON(http.StatusNotFound, body)
+			return
+		}
 		if (endpoint == service.CompositeRouteEndpointEmbeddings && platform != service.PlatformOpenAI) ||
 			(service.IsOpenAIResponsesInputTokensRequestPath(c) && !domain.UsesOpenAIGateway(platform)) {
 			writeCompositeRoutingError(c, endpoint, http.StatusBadRequest, "The resolved provider does not support this endpoint", "")

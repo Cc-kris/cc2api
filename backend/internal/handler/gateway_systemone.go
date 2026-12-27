@@ -23,9 +23,6 @@ const systemOneOnlyPlatformMessage = "TypeSafe models are only available through
 // foreign payloads (and the account key) to the wrong upstream path and feed
 // the resulting auth failures back into account state.
 func rejectSystemOneOnlyPlatform(c *gin.Context, apiKey *service.APIKey, writeError func(*gin.Context, int, string, string)) bool {
-	if _, forced := middleware2.GetForcePlatformFromContext(c); forced {
-		return false
-	}
 	if effectiveGatewayGroupPlatform(c.Request.Context(), apiKey) != service.PlatformTypeSafe {
 		return false
 	}

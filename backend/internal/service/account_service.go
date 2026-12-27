@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -546,7 +548,17 @@ func (s *AccountService) TestCredentials(ctx context.Context, id int64) error {
 	case PlatformGrok:
 		return nil
 	case PlatformTypeSafe:
-		// TypeSafe credentials are API keys; inference failures drive health and cooldown state.
+		if account.Type != AccountTypeAPIKey {
+			return errors.New("typesafe accounts only support apikey credentials")
+		}
+		if account.GetTypeSafeAPIKey() == "" {
+			return errors.New("typesafe api key is missing")
+		}
+		baseURL := account.GetTypeSafeBaseURL()
+		parsed, err := url.Parse(baseURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
+			return fmt.Errorf("invalid typesafe base_url: %q", baseURL)
+		}
 		return nil
 	case PlatformGemini:
 		// TODO: 测试Gemini API凭证

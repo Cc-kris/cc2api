@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/tidwall/gjson"
 )
 
@@ -56,81 +57,23 @@ func extractContentModerationInput(protocol string, body []byte, filterReminders
 	case ContentModerationProtocolTypeSafeSystemOne:
 		// System One carries no client-harness reminder blocks, so a literal
 		// <system-reminder> is ordinary user text and must never be skipped.
-		moderationTextCollector{}.collectSystemOneInput(body, &parts)
+		// Reuse the shared sorted extractor with securityaudit so moderation text,
+		// PreHashCheckEnabled hashes, and V08 PromptHash stay invariant to JSON key order.
+		parts = append(parts, typesafe.ExtractSystemOneTextsFromJSON(body)...)
 	default:
 		collector.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, &images)
 		collector.collectLastRoleMessage(gjson.GetBytes(body, "messages"), "user", &parts, &images)
 		collector.collectLastGeminiContent(gjson.GetBytes(body, "contents"), &parts, &images)
 	}
 	out := ContentModerationInput{
-		Text:   normalizeContentModerationText(strings.Join(parts, "\n")),
-		Images: normalizeModerationImages(images),
+		Text:             normalizeContentModerationText(strings.Join(parts, "\n")),
+		Images:           normalizeModerationImages(images),
+		preserveFullText: protocol == ContentModerationProtocolTypeSafeSystemOne,
 	}
 	if filterReminders {
 		out.Normalize()
 	}
 	return out
-}
-
-// collectSystemOneInput moderates every client-controlled text of a System One
-// request: question IDs, every question field except the validated type,
-// unknown top-level extension fields, and the evaluated state. Object keys are
-// sent to Jev as part of the JSON, so they are moderated like values.
-func (collector moderationTextCollector) collectSystemOneInput(body []byte, parts *[]string) {
-	root := gjson.ParseBytes(body)
-	questions := root.Get("questions")
-	if !questions.IsObject() {
-		collector.collectSystemOneText(questions, parts)
-	}
-	questions.ForEach(func(id, question gjson.Result) bool {
-		collector.addModerationText(parts, id.String())
-		if !question.IsObject() {
-			collector.collectSystemOneText(question, parts)
-			return true
-		}
-		question.ForEach(func(field, value gjson.Result) bool {
-			switch field.String() {
-			case "type":
-				return true
-			case "instructions", "criteria":
-			default:
-				collector.addModerationText(parts, field.String())
-			}
-			collector.collectSystemOneText(value, parts)
-			return true
-		})
-		return true
-	})
-	root.ForEach(func(field, value gjson.Result) bool {
-		switch field.String() {
-		case "model", "stream", "state", "questions":
-			return true
-		}
-		collector.addModerationText(parts, field.String())
-		collector.collectSystemOneText(value, parts)
-		return true
-	})
-	collector.collectSystemOneText(root.Get("state"), parts)
-}
-
-func (collector moderationTextCollector) collectSystemOneText(value gjson.Result, parts *[]string) {
-	switch {
-	case !value.Exists():
-		return
-	case value.Type == gjson.String:
-		collector.addModerationText(parts, value.String())
-	case value.IsArray():
-		value.ForEach(func(_, child gjson.Result) bool {
-			collector.collectSystemOneText(child, parts)
-			return true
-		})
-	case value.IsObject():
-		value.ForEach(func(key, child gjson.Result) bool {
-			collector.addModerationText(parts, key.String())
-			collector.collectSystemOneText(child, parts)
-			return true
-		})
-	}
 }
 
 func (collector moderationTextCollector) collectLastRoleMessage(messages gjson.Result, role string, parts *[]string, images *[]string) {

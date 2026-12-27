@@ -128,3 +128,42 @@ func TestDecodeSystemOneResponseRejectsNonObjects(t *testing.T) {
 	_, err := DecodeSystemOneResponse(strings.NewReader(`{"pad":"` + strings.Repeat("a", MaxSystemOneResponseBytes) + `"}`))
 	require.ErrorIs(t, err, ErrSystemOneResponseTooLarge)
 }
+
+func TestExtractSystemOneTextsDeterministicKeyOrder(t *testing.T) {
+	bodyA := []byte(`{
+		"model": "jev-latest",
+		"stream": false,
+		"state": {"z_key": "z_val", "a_key": ["first", {"b": "2", "a": "1"}, "third"]},
+		"questions": {
+			"q_beta": {"type": "noul", "ext_z": "ez", "instructions": "inst beta", "criteria": {"true": "yes", "false": "no"}, "ext_a": "ea"},
+			"q_alpha": {"type": "score", "criteria": ["level-0", {"b": "hb", "a": "ha"}]}
+		},
+		"z_top": {"k2": "v2", "k1": "v1"},
+		"a_top": "top-a"
+	}`)
+	bodyB := []byte(`{
+		"a_top": "top-a",
+		"z_top": {"k1": "v1", "k2": "v2"},
+		"questions": {
+			"q_alpha": {"criteria": ["level-0", {"a": "ha", "b": "hb"}], "type": "score"},
+			"q_beta": {"ext_a": "ea", "criteria": {"false": "no", "true": "yes"}, "instructions": "inst beta", "ext_z": "ez", "type": "noul"}
+		},
+		"state": {"a_key": ["first", {"a": "1", "b": "2"}, "third"], "z_key": "z_val"},
+		"stream": false,
+		"model": "jev-latest"
+	}`)
+
+	gotA := ExtractSystemOneTextsFromJSON(bodyA)
+	gotB := ExtractSystemOneTextsFromJSON(bodyB)
+	require.Equal(t, gotA, gotB)
+	require.Equal(t, []string{
+		"q_alpha", "level-0", "a", "ha", "b", "hb",
+		"q_beta", "false", "no", "true", "yes", "ext_a", "ea", "ext_z", "ez", "inst beta",
+		"a_top", "top-a",
+		"z_top", "k1", "v1", "k2", "v2",
+		"a_key", "first", "a", "1", "b", "2", "third", "z_key", "z_val",
+	}, gotA)
+	require.NotContains(t, gotA, "noul")
+	require.NotContains(t, gotA, "score")
+	require.NotContains(t, gotA, "jev-latest")
+}

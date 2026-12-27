@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -262,4 +263,96 @@ func checkNestedDuplicateKeys(raw json.RawMessage, scope string) error {
 		}
 	}
 	return nil
+}
+
+// ExtractSystemOneTexts recursively extracts every client-controlled text from a
+// decoded System One JSON document in deterministic, key-order-independent order:
+//   1. questions (sorted by question ID; question fields sorted by key, skipping
+//      the validated "type" field and canonical "instructions"/"criteria" names,
+//      including unknown question extension keys and values)
+//   2. unknown top-level extension fields (sorted by key, excluding "model",
+//      "stream", "state", "questions")
+//   3. state (emitted last so prioritized latest-segment scans favor state)
+//
+// Nested object keys are sorted with sort.Strings and emitted alongside their
+// values; arrays preserve their original element order.
+func ExtractSystemOneTexts(document any) []string {
+	root, ok := document.(map[string]any)
+	if !ok || root == nil {
+		return nil
+	}
+	texts := make([]string, 0, 4)
+	questions, isObject := root["questions"].(map[string]any)
+	if !isObject {
+		texts = appendSystemOneTexts(texts, root["questions"])
+	}
+	for _, id := range sortedSystemOneMapKeys(questions) {
+		texts = appendSystemOneTexts(texts, id)
+		question, ok := questions[id].(map[string]any)
+		if !ok {
+			texts = appendSystemOneTexts(texts, questions[id])
+			continue
+		}
+		for _, field := range sortedSystemOneMapKeys(question) {
+			switch field {
+			case "type":
+				continue
+			case "instructions", "criteria":
+			default:
+				texts = appendSystemOneTexts(texts, field)
+			}
+			texts = appendSystemOneTexts(texts, question[field])
+		}
+	}
+	for _, field := range sortedSystemOneMapKeys(root) {
+		switch field {
+		case "model", "stream", "state", "questions":
+			continue
+		}
+		texts = appendSystemOneTexts(texts, field)
+		texts = appendSystemOneTexts(texts, root[field])
+	}
+	texts = appendSystemOneTexts(texts, root["state"])
+	return texts
+}
+
+// ExtractSystemOneTextsFromJSON decodes raw JSON and extracts every
+// client-controlled System One text in deterministic sorted-key order.
+func ExtractSystemOneTextsFromJSON(body []byte) []string {
+	if len(body) == 0 {
+		return nil
+	}
+	var document any
+	if err := json.Unmarshal(body, &document); err != nil {
+		return nil
+	}
+	return ExtractSystemOneTexts(document)
+}
+
+func appendSystemOneTexts(texts []string, value any) []string {
+	switch typed := value.(type) {
+	case string:
+		if text := strings.TrimSpace(typed); text != "" {
+			texts = append(texts, text)
+		}
+	case []any:
+		for _, item := range typed {
+			texts = appendSystemOneTexts(texts, item)
+		}
+	case map[string]any:
+		for _, key := range sortedSystemOneMapKeys(typed) {
+			texts = appendSystemOneTexts(texts, key)
+			texts = appendSystemOneTexts(texts, typed[key])
+		}
+	}
+	return texts
+}
+
+func sortedSystemOneMapKeys(values map[string]any) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }

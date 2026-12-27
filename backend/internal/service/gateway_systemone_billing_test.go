@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -157,5 +158,38 @@ func TestTypeSafeRecordUsage_DefaultAndPerRequestBillingWritesFinanceFields(t *t
 		require.NoError(t, err)
 		require.NotNil(t, usageRepo.lastLog)
 		require.InDelta(t, 0.042, usageRepo.lastLog.TotalCost, 1e-12)
+	})
+
+	t.Run("1<<40 tokens are clamped to math.MaxInt32 consistently for billing and usage_logs", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		svc := newGatewayRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+
+		groupID := int64(804)
+		group := &Group{ID: groupID, Platform: PlatformTypeSafe, RateMultiplier: 1.0}
+		account := &Account{ID: 704, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey}
+		err := svc.RecordUsage(context.Background(), &RecordUsageInput{
+			Result: &ForwardResult{
+				RequestID: "req-ts-huge-tokens",
+				Model:     typesafe.JevLatestModel,
+				Usage:     ClaudeUsage{InputTokens: 1 << 40, OutputTokens: 1 << 40},
+				Duration:  40 * time.Millisecond,
+			},
+			APIKey:           &APIKey{ID: 504, GroupID: &groupID, Group: group},
+			User:             &User{ID: 604},
+			Account:          account,
+			InboundEndpoint:  "/v1/systemone",
+			UpstreamEndpoint: "/v1/systemone",
+			QuotaPlatform:    PlatformTypeSafe,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, usageRepo.calls)
+		require.NotNil(t, usageRepo.lastLog)
+		require.Equal(t, math.MaxInt32, usageRepo.lastLog.InputTokens)
+		require.Equal(t, math.MaxInt32, usageRepo.lastLog.OutputTokens)
+
+		// Cost must match the exact math.MaxInt32 clamped usage so billing and persisted rows never diverge.
+		expectedCost := float64(math.MaxInt32) * 0.042 / 1_000_000.0
+		require.InDelta(t, expectedCost, usageRepo.lastLog.TotalCost, 1e-6)
+		require.InDelta(t, expectedCost, usageRepo.lastLog.ActualCost, 1e-6)
 	})
 }

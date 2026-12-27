@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
@@ -66,6 +67,7 @@ const (
 	defaultContentModerationTimeoutMS = 3000
 	maxContentModerationTimeoutMS     = 30000
 	maxModerationInputRunes           = 12000
+	moderationChunkOverlapRunes       = 256
 	maxModerationExcerptRunes         = 240
 
 	defaultContentModerationWorkerCount          = 4
@@ -313,15 +315,20 @@ type ContentModerationCheckInput struct {
 }
 
 type ContentModerationInput struct {
-	Text   string
-	Images []string
+	Text             string
+	Images           []string
+	preserveFullText bool
 }
 
 func (in *ContentModerationInput) Normalize() {
 	if in == nil {
 		return
 	}
-	in.Text = trimRunes(normalizeContentModerationText(in.Text), maxModerationInputRunes)
+	normalized := normalizeContentModerationText(in.Text)
+	if !in.preserveFullText {
+		normalized = trimRunes(normalized, maxModerationInputRunes)
+	}
+	in.Text = normalized
 	in.Images = normalizeModerationImages(in.Images)
 }
 
@@ -345,6 +352,41 @@ func (in ContentModerationInput) ModerationInput() any {
 		})
 	}
 	return parts
+}
+
+// ModerationInputs returns the moderation API payload(s) for this input.
+// Protocols that preserve full text (such as TypeSafe System One) split inputs
+// longer than maxModerationInputRunes into overlapping windows so trailing
+// state or extension text is never dropped before semantic moderation.
+func (in ContentModerationInput) ModerationInputs() []any {
+	return in.moderationInputsWithLimit(maxModerationInputRunes, moderationChunkOverlapRunes)
+}
+
+func (in ContentModerationInput) moderationInputsWithLimit(maxRunes, overlapRunes int) []any {
+	if !in.preserveFullText || maxRunes <= 0 || utf8.RuneCountInString(in.Text) <= maxRunes {
+		return []any{in.ModerationInput()}
+	}
+	runes := []rune(in.Text)
+	if overlapRunes < 0 || overlapRunes >= maxRunes {
+		overlapRunes = 0
+	}
+	step := maxRunes - overlapRunes
+	chunks := make([]any, 0, (len(runes)+step-1)/step)
+	for start := 0; start < len(runes); start += step {
+		end := start + maxRunes
+		if end > len(runes) {
+			end = len(runes)
+		}
+		chunk := ContentModerationInput{Text: string(runes[start:end])}
+		if start == 0 {
+			chunk.Images = in.Images
+		}
+		chunks = append(chunks, chunk.ModerationInput())
+		if end == len(runes) {
+			break
+		}
+	}
+	return chunks
 }
 
 func (in ContentModerationInput) ExcerptText() string {
@@ -1024,10 +1066,58 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 
 func (s *ContentModerationService) checkSync(ctx context.Context, input ContentModerationCheckInput, cfg *ContentModerationConfig, content ContentModerationInput, hashText string, queueDelay *int, allowBlock bool) *ContentModerationDecision {
 	allow := &ContentModerationDecision{Allowed: true, Action: ContentModerationActionAllow}
+	inputs := content.ModerationInputs()
 	start := time.Now()
-	result, err := s.callModeration(ctx, cfg, content.ModerationInput())
+	var (
+		flagged         bool
+		highestCategory string
+		highestScore    float64
+		mergedScores    map[string]float64
+		engineMeta      *ContentModerationEngineMeta
+		chunkErr        error
+	)
+	for _, modInput := range inputs {
+		result, err := s.callModeration(ctx, cfg, modInput)
+		if err != nil {
+			if chunkErr == nil {
+				chunkErr = err
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		if result == nil {
+			continue
+		}
+		if engineMeta == nil {
+			engineMeta = result.EngineMeta
+		}
+		if result.CategoryScores != nil {
+			if mergedScores == nil {
+				mergedScores = make(map[string]float64, len(result.CategoryScores))
+			}
+			for category, score := range result.CategoryScores {
+				if existing, ok := mergedScores[category]; !ok || score > existing {
+					mergedScores[category] = score
+				}
+			}
+		}
+		chunkFlagged, chunkCategory, chunkScore := evaluateModerationScores(result.CategoryScores, cfg.Thresholds)
+		if chunkFlagged {
+			flagged = true
+			highestCategory = chunkCategory
+			highestScore = chunkScore
+			engineMeta = result.EngineMeta
+			break
+		}
+		if chunkScore > highestScore || (highestCategory == "" && chunkCategory != "") {
+			highestCategory = chunkCategory
+			highestScore = chunkScore
+		}
+	}
 	latency := int(time.Since(start).Milliseconds())
-	if err != nil {
+	if !flagged && chunkErr != nil {
 		slog.Warn("content_moderation.audit_api_failed",
 			"audit_engine", cfg.Engine,
 			"user_id", input.UserID,
@@ -1039,19 +1129,18 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 			"allow_block", allowBlock,
 			"queue_delay_ms", queueDelay,
 			"latency_ms", latency,
-			"error", err)
+			"error", chunkErr)
 		if queueDelay != nil {
 			s.asyncErrors.Add(1)
 		}
 		if cfg.RecordNonHits {
-			log := s.buildLog(input, cfg, ContentModerationActionError, false, "", 0, nil, content.ExcerptText(), &latency, queueDelay, err.Error())
+			log := s.buildLog(input, cfg, ContentModerationActionError, false, "", 0, nil, content.ExcerptText(), &latency, queueDelay, chunkErr.Error())
 			log.EngineMeta = moderationAttemptMeta(cfg, content)
 			_ = s.repo.CreateLog(ctx, log)
 		}
 		return allow
 	}
 
-	flagged, highestCategory, highestScore := evaluateModerationScores(result.CategoryScores, cfg.Thresholds)
 	action := ContentModerationActionAllow
 	blocked := false
 	if allowBlock && !input.riskControlLogOnly && flagged && cfg.Mode == ContentModerationModePreBlock {
@@ -1075,8 +1164,8 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 		"latency_ms", latency,
 		"queue_delay_ms", queueDelay)
 	if flagged || cfg.RecordNonHits {
-		log := s.buildLog(input, cfg, action, flagged, highestCategory, highestScore, result.CategoryScores, content.ExcerptText(), &latency, queueDelay, "")
-		log.EngineMeta = result.EngineMeta
+		log := s.buildLog(input, cfg, action, flagged, highestCategory, highestScore, mergedScores, content.ExcerptText(), &latency, queueDelay, "")
+		log.EngineMeta = engineMeta
 		if flagged && !input.riskControlLogOnly && s.hashCache != nil {
 			if err := s.hashCache.RecordFlaggedInputHash(ctx, hashText); err != nil {
 				slog.Warn("content_moderation.record_hash_failed", "user_id", input.UserID, "endpoint", input.Endpoint, "error", err)
@@ -1094,7 +1183,7 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 			StatusCode:      cfg.BlockStatus,
 			HighestCategory: highestCategory,
 			HighestScore:    highestScore,
-			CategoryScores:  result.CategoryScores,
+			CategoryScores:  mergedScores,
 			Action:          action,
 		}
 	}
@@ -1104,7 +1193,7 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 		Message:         "",
 		HighestCategory: highestCategory,
 		HighestScore:    highestScore,
-		CategoryScores:  result.CategoryScores,
+		CategoryScores:  mergedScores,
 		Action:          action,
 	}
 }

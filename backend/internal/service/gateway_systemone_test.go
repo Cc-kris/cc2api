@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -397,8 +398,17 @@ func TestTypeSafeAccountBaseURLNeverFallsBackToAnthropic(t *testing.T) {
 }
 
 func TestTypeSafeModelsListCandidatesAndCodexManifestIsolation(t *testing.T) {
-	require.Equal(t, []string{typesafe.JevLatestModel}, defaultModelsListCandidateIDs(PlatformTypeSafe))
+	require.Empty(t, defaultModelsListCandidateIDs(PlatformTypeSafe))
 	require.NotContains(t, compositeDefaultModelsListCandidateIDs(), typesafe.JevLatestModel)
+
+	adminSvc := &adminServiceImpl{}
+	tsCandidates, err := adminSvc.GetGroupModelsListCandidates(context.Background(), 0, PlatformTypeSafe)
+	require.NoError(t, err)
+	require.Empty(t, tsCandidates)
+
+	compCandidates, err := adminSvc.GetGroupModelsListCandidates(context.Background(), 0, PlatformComposite)
+	require.NoError(t, err)
+	require.NotContains(t, compCandidates, typesafe.JevLatestModel)
 
 	platform, ok := DetectModelPlatform("jev-latest")
 	require.True(t, ok)
@@ -416,6 +426,61 @@ func TestTypeSafeModelsListCandidatesAndCodexManifestIsolation(t *testing.T) {
 	codexIDs := compositeCodexManifestModelIDs(routes)
 	require.Contains(t, codexIDs, "gpt-5.4")
 	require.NotContains(t, codexIDs, "jev-latest")
+}
+
+func TestForwardSystemOneClampsExcessiveTokenCountsToInt32(t *testing.T) {
+	const excessive = `{"answers":{},"usage":{"input_tokens":1099511627776,"output_tokens":"1099511627776"}}`
+	// Package decoder retains the 1<<40 AC51 contract.
+	decoded, err := typesafe.DecodeSystemOneResponse(strings.NewReader(excessive))
+	require.NoError(t, err)
+	require.Equal(t, 1<<40, decoded.Usage.InputTokens)
+	require.Equal(t, 1<<40, decoded.Usage.OutputTokens)
+
+	// Gateway forwarding clamps excessive counts to PostgreSQL INT4 max before billing/persistence.
+	upstream := &systemOneHTTPUpstream{do: func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"X-Request-Id": []string{"req-huge-tokens"}},
+			Body:       io.NopCloser(strings.NewReader(excessive)),
+		}, nil
+	}}
+	account := &Account{ID: 28, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "http://typesafe.test", "api_key": "ts-secret"}}
+	result, err := newSystemOneTestService(upstream).ForwardSystemOne(context.Background(), newSystemOneTestContext(), account, []byte(`{}`))
+	require.NoError(t, err)
+	require.Equal(t, math.MaxInt32, result.Usage.InputTokens)
+	require.Equal(t, math.MaxInt32, result.Usage.OutputTokens)
+}
+
+type testCredentialsAccountRepoStub struct {
+	AccountRepository
+	byID map[int64]*Account
+}
+
+func (r *testCredentialsAccountRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
+	acc, ok := r.byID[id]
+	if !ok {
+		return nil, ErrAccountNotFound
+	}
+	return acc, nil
+}
+
+func TestAccountServiceTestCredentials_TypeSafe(t *testing.T) {
+	repo := &testCredentialsAccountRepoStub{byID: map[int64]*Account{
+		1: {ID: 1, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{}},
+		2: {ID: 2, Platform: PlatformTypeSafe, Type: AccountTypeOAuth, Credentials: map[string]any{"api_key": "ts-key"}},
+		3: {ID: 3, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "ftp://api.typesafe.ai"}},
+		4: {ID: 4, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "://bad-url"}},
+		5: {ID: 5, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key"}},
+		6: {ID: 6, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "https://proxy.example/v1"}},
+	}}
+	svc := NewAccountService(repo, nil)
+
+	require.ErrorContains(t, svc.TestCredentials(context.Background(), 1), "typesafe api key is missing")
+	require.ErrorContains(t, svc.TestCredentials(context.Background(), 2), "only support apikey credentials")
+	require.ErrorContains(t, svc.TestCredentials(context.Background(), 3), "invalid typesafe base_url")
+	require.ErrorContains(t, svc.TestCredentials(context.Background(), 4), "invalid typesafe base_url")
+	require.NoError(t, svc.TestCredentials(context.Background(), 5))
+	require.NoError(t, svc.TestCredentials(context.Background(), 6))
 }
 
 func TestChannelMonitorRejectsTypeSafeProvider(t *testing.T) {

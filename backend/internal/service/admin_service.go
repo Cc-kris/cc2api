@@ -27,7 +27,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/httputil"
 	"github.com/shopspring/decimal"
@@ -2350,7 +2349,9 @@ func defaultModelsListCandidateIDs(platform string) []string {
 	case PlatformGrok:
 		return xai.DefaultModelIDs()
 	case PlatformTypeSafe:
-		return []string{typesafe.JevLatestModel}
+		// TypeSafe stays out of static group candidates; jev-latest is only listed
+		// dynamically by /v1/models when servable TypeSafe accounts exist.
+		return []string{}
 	case PlatformComposite:
 		return compositeDefaultModelsListCandidateIDs()
 	default:
