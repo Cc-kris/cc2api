@@ -70,8 +70,27 @@ func (r *cachedBillingRepo) GetForOwner(_ context.Context, apiKeyID int64, publi
 	return &cp, nil
 }
 
-func (r *cachedBillingRepo) ListForOwner(context.Context, int64, int64, time.Time, int64, int) ([]*service.GeminiCachedContent, error) {
-	return nil, nil
+func (r *cachedBillingRepo) ListForOwner(_ context.Context, apiKeyID, groupID int64, activeAt time.Time, beforeID int64, limit int) ([]*service.GeminiCachedContent, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*service.GeminiCachedContent
+	for _, record := range r.records {
+		if record.APIKeyID != apiKeyID || record.GroupID != groupID || r.liveLocked(record.ID) == nil {
+			continue
+		}
+		if !record.ExpireTime.After(activeAt) {
+			continue
+		}
+		if beforeID > 0 && record.ID >= beforeID {
+			continue
+		}
+		cp := *record
+		out = append(out, &cp)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // liveLocked 返回未删除的记录；调用方须持有 mu。
@@ -671,6 +690,143 @@ func TestGeminiCachedContentsCreate_ActualTokensExceedBudgetDeletesUpstreamAndBi
 	totals := env.waitForUsage(t, 1)
 	require.Len(t, totals, 1)
 	require.InDelta(t, cachedBillingTokens*cachedBillingInputPrice, totals[0], 1e-9, "只收已发生的缓存 token 输入费")
+}
+
+// Create 正常路径落账失败时绝不吞错返回 200：撤销本地绑定、清理上游缓存、不暴露缓存名、不写 $0 毒化行、释放预占并返回 503；
+// 首次失败但立即同步重试成功时正常返回 200 且在 ON CONFLICT DO NOTHING 下仅 1 条非零账单。
+func TestGeminiCachedContentsCreate_BillingFailureAbortsCleansUpAndNeverReturns200(t *testing.T) {
+	t.Run("persistent billing failure revokes binding cleans upstream and returns 503", func(t *testing.T) {
+		env := newCachedBillingEnv(t, 500, 900)
+		resCache := &cachedBillingReservationCache{balance: 500}
+		enableCachedBillingReservations(t, env, resCache)
+		env.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))
+		env.applyRepo.failNext = 2 // 首次 + 立即同步重试均失败
+
+		rec := env.create()
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		require.NotContains(t, rec.Body.String(), "cachedContents/", "计费失败绝不向客户端暴露缓存资源名")
+		require.Equal(t, 1, env.upstream.methodCalls(http.MethodDelete), "计费失败必须清理刚创建的上游缓存")
+		require.Len(t, env.repo.deleted, 1, "必须撤销已落库的本地绑定")
+		require.Empty(t, env.usage.all(), "扣费失败绝不写入 actual_cost=0 占位行")
+		require.Len(t, env.applyRepo.requestIDs, 2, "首次落账失败须立即同步重试一次")
+		require.Equal(t, env.applyRepo.requestIDs[0], env.applyRepo.requestIDs[1], "重试必须复用同一确定性 request_id")
+		require.True(t, strings.HasPrefix(env.applyRepo.requestIDs[0], "gcache:create:"))
+
+		// 本地绑定撤销后，GET 与 LIST 均不可见该未计费缓存。
+		var createdPublicID string
+		for pubID := range env.repo.records {
+			createdPublicID = pubID
+		}
+		require.NotEmpty(t, createdPublicID)
+		getRec := env.serve(http.MethodGet, "/v1beta/cachedContents/"+createdPublicID, "",
+			gin.Params{{Key: "cacheID", Value: createdPublicID}}, env.h.GeminiCachedContentsGet)
+		require.Equal(t, http.StatusNotFound, getRec.Code, "被撤销的未计费绑定对 GET 返回 404")
+		listRec := env.serve(http.MethodGet, "/v1beta/cachedContents", "", nil, env.h.GeminiCachedContentsList)
+		require.Equal(t, http.StatusOK, listRec.Code)
+		require.NotContains(t, listRec.Body.String(), createdPublicID, "被撤销的未计费绑定不得出现在 LIST 中")
+
+		resCache.mu.Lock()
+		remaining := len(resCache.reserved[fmt.Sprintf("user:%d", env.apiKey.UserID)])
+		resCache.mu.Unlock()
+		require.Zero(t, remaining, "handler 返回后在途预占全部释放")
+	})
+
+	t.Run("persistent billing failure with upstream delete failure still revokes local binding and returns 503", func(t *testing.T) {
+		env := newCachedBillingEnv(t, 500, 900)
+		env.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))
+		env.upstream.failures = map[string]cachedBillingUpstreamFailure{
+			http.MethodDelete: {status: http.StatusInternalServerError, body: `{"error":{"code":500,"message":"upstream delete failed"}}`},
+		}
+		env.applyRepo.failNext = 2
+
+		rec := env.create()
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		require.NotContains(t, rec.Body.String(), "cachedContents/")
+		require.Equal(t, 1, env.upstream.methodCalls(http.MethodDelete))
+		require.Len(t, env.repo.deleted, 1, "即使上游清理失败，本地绑定仍须撤销，绝不暴露免费缓存")
+		require.Empty(t, env.usage.all())
+	})
+
+	t.Run("transient first billing error recovers on sync retry without zero poison row", func(t *testing.T) {
+		env := newCachedBillingEnv(t, 500, 900)
+		env.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))
+		env.applyRepo.failNext = 1 // 首次失败、立即同步重试成功
+
+		rec := env.create()
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Zero(t, env.upstream.methodCalls(http.MethodDelete))
+		require.Empty(t, env.repo.deleted)
+		require.Len(t, env.applyRepo.requestIDs, 2)
+		require.Equal(t, env.applyRepo.requestIDs[0], env.applyRepo.requestIDs[1])
+		logs := env.usage.all()
+		require.Len(t, logs, 1, "首次失败不写 $0 占位行，同步重试后仅 1 条有效账单")
+		require.InDelta(t, cachedBillingTokens*cachedBillingInputPrice+cachedBillingTokens*cachedBillingStoragePrice*24, logs[0].ActualCost, 1e-9)
+	})
+}
+
+// Create 补差失败且输入费同步落账也失败时：绝不吞错掩盖在额度错误后面；
+// 清理上游缓存、返回 503、记录确定性 request_id，且在配置工作池时异步补偿落账并延续/释放预留。
+func TestGeminiCachedContentsCreate_TopUpFailureInputBillingErrorSurfaces503AndCompensates(t *testing.T) {
+	t.Run("without worker pool returns 503 and does not swallow billing error", func(t *testing.T) {
+		env := newCachedBillingEnv(t, 1, 900)
+		resCache := &cachedBillingReservationCache{balance: 1}
+		enableCachedBillingReservations(t, env, resCache)
+		env.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))
+		env.applyRepo.failNext = 2 // 首次 + 立即同步重试均失败
+
+		rec := env.create()
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		require.NotContains(t, rec.Body.String(), "cachedContents/")
+		require.Equal(t, 1, env.upstream.methodCalls(http.MethodDelete), "补差失败必须删除上游缓存")
+		require.Empty(t, env.repo.records, "不登记本地绑定")
+		require.Empty(t, env.usage.all(), "输入费落账失败时不写 $0 占位行")
+		require.Len(t, env.applyRepo.requestIDs, 2)
+		require.Equal(t, env.applyRepo.requestIDs[0], env.applyRepo.requestIDs[1])
+		require.True(t, strings.HasPrefix(env.applyRepo.requestIDs[0], "gcache:create:"))
+		require.LessOrEqual(t, len(env.applyRepo.requestIDs[0]), 64)
+
+		resCache.mu.Lock()
+		remaining := len(resCache.reserved[fmt.Sprintf("user:%d", env.apiKey.UserID)])
+		resCache.mu.Unlock()
+		require.Zero(t, remaining, "无补偿池时预占立即释放")
+	})
+
+	t.Run("with worker pool returns 503 and asynchronously settles deterministic input-only charge", func(t *testing.T) {
+		env := newCachedBillingEnv(t, 1, 900)
+		resCache := &cachedBillingReservationCache{balance: 1}
+		enableCachedBillingReservations(t, env, resCache)
+		pool := service.NewUsageRecordWorkerPoolWithOptions(service.UsageRecordWorkerPoolOptions{
+			WorkerCount:    2,
+			QueueSize:      16,
+			TaskTimeout:    2 * time.Second,
+			OverflowPolicy: config.UsageRecordOverflowPolicySync,
+		})
+		t.Cleanup(pool.Stop)
+		env.h.usageRecordWorkerPool = pool
+		env.upstream.createBody = cachedBillingCreateBody(time.Now().Add(24 * time.Hour))
+		env.applyRepo.failNext = 2 // 前两次同步尝试失败，第三次异步补偿成功
+
+		rec := env.create()
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		require.Equal(t, 1, env.upstream.methodCalls(http.MethodDelete))
+		require.Empty(t, env.repo.records)
+
+		totals := env.waitForUsage(t, 1)
+		require.Len(t, totals, 1)
+		require.InDelta(t, cachedBillingTokens*cachedBillingInputPrice, totals[0], 1e-9, "异步补偿按同一确定性 request_id 补齐输入费")
+		env.applyRepo.mu.Lock()
+		reqIDs := append([]string(nil), env.applyRepo.requestIDs...)
+		env.applyRepo.mu.Unlock()
+		require.Len(t, reqIDs, 3)
+		require.Equal(t, reqIDs[0], reqIDs[1])
+		require.Equal(t, reqIDs[0], reqIDs[2], "异步补偿必须复用完全相同的确定性 request_id 保持幂等")
+
+		require.Eventually(t, func() bool {
+			resCache.mu.Lock()
+			defer resCache.mu.Unlock()
+			return len(resCache.reserved[fmt.Sprintf("user:%d", env.apiKey.UserID)]) == 0
+		}, time.Second, 10*time.Millisecond, "异步补偿完成后在途预占自动释放")
+	})
 }
 
 func TestGeminiCachedContentsCreate_UnusableUpstreamResponseCleansUpWithoutRetry(t *testing.T) {
