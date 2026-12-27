@@ -168,16 +168,28 @@ func reserveInflightFixedCharge(
 	return res.HandlerDone, nil
 }
 
-// wrapUsageRecordTaskInflight 计费任务接管请求的在途预占引用（上游 wrapUsageRecordTaskContext）。
-// 任务执行结束（含 panic）时归还；返回的 abandon 在任务未被执行（被丢弃）时必须调用。
+// wrapUsageRecordTaskInflight 计费任务接管请求的全部在途预占引用（上游 wrapUsageRecordTaskContext）。
+// 任务执行结束（含 panic）时依次归还；返回的 abandon 在任务未被执行（被丢弃）时必须调用。
 // 余额缓存在计费路径中同步扣减（syncBalanceCacheAfterDeduction），所以归还时准入已能看到扣费。
 func wrapUsageRecordTaskInflight(parent context.Context, task service.UsageRecordTask) (service.UsageRecordTask, func()) {
 	if task == nil {
 		return nil, inflightNoop
 	}
-	done := inflightNoop
+	var releases []func()
 	if parent != nil {
-		done = service.InflightReservationFromContext(parent).Acquire()
+		for _, res := range service.InflightReservationsFromContext(parent) {
+			if res != nil {
+				releases = append(releases, res.Acquire())
+			}
+		}
+	}
+	if len(releases) == 0 {
+		return task, inflightNoop
+	}
+	done := func() {
+		for _, rel := range releases {
+			rel()
+		}
 	}
 	return func(ctx context.Context) {
 		defer done()

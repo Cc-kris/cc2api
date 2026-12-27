@@ -578,7 +578,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		// 缓存只存在于绑定账号：排除分组内其余账号，短路 V04 sticky 与 failover，失败不换号。
 		maxAccountSwitches = 0
 		sessionBoundAccountID = cachedContentBinding.AccountID
-		c.Request = c.Request.WithContext(service.WithGeminiCachedContentBound(c.Request.Context()))
+		c.Request = c.Request.WithContext(service.WithGeminiCachedContentBound(c.Request.Context(), cachedContentBinding))
 		cachedContentExclusions, err = h.gatewayService.GeminiExplicitCacheExclusions(c.Request.Context(), apiKey.GroupID, cachedContentBinding.AccountID)
 		if err != nil {
 			reqLog.Warn("gemini.cached_content.list_accounts_failed", zap.Error(err))
@@ -617,7 +617,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			}
 			if cachedContentBinding != nil {
 				if fs.LastFailoverErr != nil {
-					h.handleGeminiCachedContentFailoverExhausted(c, fs.LastFailoverErr)
+					h.handleGeminiCachedContentFailoverExhausted(c, fs.LastFailoverErr, cachedContentBinding)
 					return
 				}
 				reqLog.Info("gemini.cached_content.bound_account_unavailable", zap.Int64("account_id", cachedContentBinding.AccountID), zap.Error(err))
@@ -750,7 +750,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 					continue
 				case FailoverExhausted:
 					if cachedContentBinding != nil {
-						h.handleGeminiCachedContentFailoverExhausted(c, fs.LastFailoverErr)
+						h.handleGeminiCachedContentFailoverExhausted(c, fs.LastFailoverErr, cachedContentBinding)
 						return
 					}
 					h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)

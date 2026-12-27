@@ -22,6 +22,7 @@ var inflightFixtureScripts = []*redis.Script{
 	renewInflightBalanceScript,
 	releaseInflightBalanceScript,
 	reserveInflightScopeScript,
+	renewInflightScopeScript,
 	releaseInflightScopeScript,
 	deductBalanceScript,
 }
@@ -549,4 +550,117 @@ func TestReserveFixedCharge_ConcurrentChargesAdmitOnlyWhatSubscriptionLimitCover
 	remaining, err := cache.rdb.ZCard(ctx, zkey).Result()
 	require.NoError(t, err)
 	require.Zero(t, remaining)
+}
+
+type inflightFailCloseUserRepo struct {
+	service.UserRepository
+	balance float64
+	err     error
+}
+
+func (r *inflightFailCloseUserRepo) GetByID(_ context.Context, id int64) (*service.User, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return &service.User{ID: id, Balance: r.balance}, nil
+}
+
+type failingScopeBillingCache struct {
+	*billingCache
+	balanceReserveErr error
+	scopeErr          error
+}
+
+func (c *failingScopeBillingCache) ReserveInflightBalanceCovered(ctx context.Context, userID int64, requestID string, amount, balance float64, ttl time.Duration) (bool, float64, error) {
+	if c.balanceReserveErr != nil {
+		return false, 0, c.balanceReserveErr
+	}
+	return c.billingCache.ReserveInflightBalanceCovered(ctx, userID, requestID, amount, balance, ttl)
+}
+
+func (c *failingScopeBillingCache) ReserveInflightScope(ctx context.Context, scope, requestID string, amount float64, ttl time.Duration) (float64, error) {
+	if c.scopeErr != nil {
+		return 0, c.scopeErr
+	}
+	return c.billingCache.ReserveInflightScope(ctx, scope, requestID, amount, ttl)
+}
+
+// P0-02: 确定金额 ReserveFixedCharge 在 Redis 故障（余额预留或 scope 预留失败）或余额读取失败时必须 fail-close 返回错误并回滚已登记预留。
+func TestReserveFixedCharge_FailClosedOnRedisErrorAndRollsBack(t *testing.T) {
+	ctx := context.Background()
+	t.Run("redis unavailable fails closed on balance dimension", func(t *testing.T) {
+		_, baseCache, _ := newInflightTestEnv(t, true, 60)
+		cache := &failingScopeBillingCache{billingCache: baseCache, balanceReserveErr: errors.New("redis balance reserve down")}
+		cfg := &config.Config{}
+		cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+		svc := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(svc.Stop)
+
+		require.NoError(t, baseCache.SetUserBalance(ctx, 91, 100))
+		res, err := svc.ReserveFixedCharge(ctx, &service.User{ID: 91}, nil, nil, nil, 1.0)
+		require.ErrorIs(t, err, service.ErrBillingServiceUnavailable)
+		require.Nil(t, res)
+	})
+
+	t.Run("balance read error fails closed", func(t *testing.T) {
+		_, cache, _ := newInflightTestEnv(t, true, 60)
+		cfg := &config.Config{}
+		cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+		svc := service.NewBillingCacheService(cache, &inflightFailCloseUserRepo{err: errors.New("db down")}, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(svc.Stop)
+
+		res, err := svc.ReserveFixedCharge(ctx, &service.User{ID: 94}, nil, nil, nil, 1.0)
+		require.ErrorIs(t, err, service.ErrBillingServiceUnavailable)
+		require.Nil(t, res)
+	})
+
+	t.Run("scope reserve failure rolls back balance reservation", func(t *testing.T) {
+		_, baseCache, _ := newInflightTestEnv(t, true, 60)
+		cache := &failingScopeBillingCache{billingCache: baseCache, scopeErr: errors.New("redis scope down")}
+		cfg := &config.Config{}
+		cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+		svc := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(svc.Stop)
+
+		user := &service.User{ID: 92}
+		apiKey := &service.APIKey{ID: 19, UserID: user.ID, Quota: 10}
+		require.NoError(t, baseCache.SetUserBalance(ctx, user.ID, 100))
+
+		res, err := svc.ReserveFixedCharge(ctx, user, apiKey, nil, nil, 2.5)
+		require.ErrorIs(t, err, service.ErrBillingServiceUnavailable)
+		require.Nil(t, res)
+		require.Equal(t, int64(0), inflightCount(t, baseCache, user.ID), "scope 预留失败后已登记的余额预留必须完整回滚")
+	})
+}
+
+// P1-01: ReserveFixedCharge 同时为余额维度与 scope 维度（API Key / 订阅）续期，直至 HandlerDone 释放。
+func TestReserveFixedCharge_RenewsBalanceAndScopesUntilHandlerDone(t *testing.T) {
+	mr, cache, svc := newInflightTestEnv(t, true, 1)
+	ctx := context.Background()
+	user := &service.User{ID: 93}
+	apiKey := &service.APIKey{ID: 29, UserID: user.ID, Quota: 10}
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 100))
+
+	res, err := svc.ReserveFixedCharge(ctx, user, apiKey, nil, nil, 2.0)
+	require.NoError(t, err)
+	require.NotNil(t, res)
+
+	balZKey, _ := billingInflightKeys(user.ID)
+	scopeZKey, _ := billingInflightScopeKeys("apikey:29")
+	balScore1, err := mr.ZScore(balZKey, res.RequestID())
+	require.NoError(t, err)
+	scopeScore1, err := mr.ZScore(scopeZKey, res.RequestID())
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		balScore2, err1 := mr.ZScore(balZKey, res.RequestID())
+		scopeScore2, err2 := mr.ZScore(scopeZKey, res.RequestID())
+		return err1 == nil && err2 == nil && balScore2 > balScore1 && scopeScore2 > scopeScore1
+	}, 2*time.Second, 50*time.Millisecond, "余额与 scope 预留均须自动续期")
+
+	res.HandlerDone()
+	require.Equal(t, int64(0), inflightCount(t, cache, user.ID))
+	scopeRemaining, err := cache.rdb.ZCard(ctx, scopeZKey).Result()
+	require.NoError(t, err)
+	require.Zero(t, scopeRemaining)
 }

@@ -32,6 +32,28 @@ func isGeminiFlashPromoActiveAt(at time.Time) bool {
 	return at.UTC().Before(geminiFlashPromoEndUTC)
 }
 
+// isGeminiFlashPromoModel 判断模型是否属于 3.6/3.7/3.8 Flash 优惠窗型号（不含 cyber 与 flash-lite 变体）。
+func isGeminiFlashPromoModel(model string) bool {
+	name := lastSegment(strings.ToLower(strings.TrimSpace(model)))
+	if name == "" || strings.Contains(name, "cyber") {
+		return false
+	}
+	parts := strings.Split(name, "-")
+	if slices.Contains(parts, "lite") {
+		return false
+	}
+	for _, prefix := range []string{
+		"gemini-3.6-flash", "gemini-3-6-flash",
+		"gemini-3.7-flash", "gemini-3-7-flash",
+		"gemini-3.8-flash", "gemini-3-8-flash",
+	} {
+		if name == prefix || strings.HasPrefix(name, prefix+"-") {
+			return true
+		}
+	}
+	return false
+}
+
 // geminiCacheStorageModelPrices 是已发布型号的存储单价。模型名等于前缀，或以「前缀-」开头
 // （-preview、-customtools、-001 等变体）即命中；更具体的前缀排在前面。
 var geminiCacheStorageModelPrices = []struct {

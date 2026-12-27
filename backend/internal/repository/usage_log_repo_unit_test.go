@@ -3,11 +3,15 @@
 package repository
 
 import (
+	"context"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,4 +68,34 @@ func TestBuildUsageLogBatchInsertQuery_UsesConflictDoNothing(t *testing.T) {
 
 	require.Contains(t, query, "ON CONFLICT (request_id, api_key_id) DO NOTHING")
 	require.NotContains(t, strings.ToUpper(query), "DO UPDATE")
+}
+
+// P1-10: Gemini 模拟配额请求计数 SQL 必须排除显式缓存纯存储续期（gcache:patch:%），避免纯续期消耗模型请求次数。
+func TestGetGeminiUsageTotalsBatch_ExcludesCachePatchStorageOnlyRequests(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	start := time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+	accountIDs := []int64{42, 43}
+
+	mock.ExpectQuery(
+		regexp.QuoteMeta("COALESCE(SUM(CASE WHEN COALESCE(request_id, '') LIKE 'gcache:patch:%' THEN 0 WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 1 ELSE 0 END), 0) AS flash_requests") +
+			`[\s\S]*` +
+			regexp.QuoteMeta("COALESCE(SUM(CASE WHEN COALESCE(request_id, '') LIKE 'gcache:patch:%' THEN 0 WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 0 ELSE 1 END), 0) AS pro_requests"),
+	).WithArgs(pq.Array(accountIDs), start, end).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"account_id", "flash_requests", "pro_requests", "flash_tokens", "pro_tokens", "flash_cost", "pro_cost",
+		}).AddRow(int64(42), int64(1), int64(2), int64(1000), int64(2000), 0.15, 0.45))
+
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	got, err := repo.GetGeminiUsageTotalsBatch(context.Background(), accountIDs, start, end)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), got[42].FlashRequests)
+	require.Equal(t, int64(2), got[42].ProRequests)
+	require.InDelta(t, 0.15, got[42].FlashCost, 1e-12)
+	require.InDelta(t, 0.45, got[42].ProCost, 1e-12)
+	require.Zero(t, got[43].FlashRequests)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

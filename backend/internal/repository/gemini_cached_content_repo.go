@@ -165,9 +165,34 @@ func (r *geminiCachedContentRepository) ListStaleMutations(ctx context.Context, 
 
 func (r *geminiCachedContentRepository) SoftDelete(ctx context.Context, id int64) error {
 	_, err := r.sql.ExecContext(ctx, `UPDATE gemini_cached_contents
- SET deleted_at = NOW(), updated_at = NOW()
+ SET deleted_at = NOW(), updated_at = NOW(), mutation_token = NULL, mutation_lease_until = NULL
  WHERE id = $1 AND deleted_at IS NULL`, id)
 	return err
+}
+
+func (r *geminiCachedContentRepository) SoftDeleteWithMutation(ctx context.Context, id int64, token string) error {
+	result, err := r.sql.ExecContext(ctx, `UPDATE gemini_cached_contents
+ SET deleted_at = NOW(), updated_at = NOW(), mutation_token = NULL, mutation_lease_until = NULL
+ WHERE id = $1 AND deleted_at IS NULL AND mutation_token = $2`, id, token)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected > 0 {
+		return nil
+	}
+	var exists bool
+	if err := r.sql.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT 1 FROM gemini_cached_contents WHERE id = $1 AND deleted_at IS NULL)`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	return service.ErrGeminiCachedContentMutationConflict
 }
 
 type geminiCachedContentScanner interface {

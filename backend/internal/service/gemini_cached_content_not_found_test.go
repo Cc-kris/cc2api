@@ -220,3 +220,25 @@ func TestGeminiForwardNative_VertexCachedContentNotFoundReturnsStandardForbidden
 		})
 	}
 }
+
+// P1-05: 必须基于结构化 Google/Vertex 错误 JSON（error.status / error.message）识别缓存不存在，
+// 原始正文或非 message 扩展字段碰巧含关键字时绝不误判。
+func TestIsGeminiCachedContentNotFound_RequiresStructuredErrorMessage(t *testing.T) {
+	require.True(t, isGeminiCachedContentNotFound(http.StatusForbidden,
+		[]byte(`{"error":{"code":403,"message":"CachedContent not found (or permission denied)","status":"PERMISSION_DENIED"}}`)))
+	require.True(t, isGeminiCachedContentNotFound(http.StatusForbidden,
+		[]byte(`[{"error":{"code":403,"message":"CachedContent not found (or permission denied)","status":"PERMISSION_DENIED"}}]`)))
+	require.True(t, isGeminiCachedContentNotFound(http.StatusBadRequest,
+		[]byte(`{"error":{"code":400,"message":"Invalid resource state for cache content 12345.","status":"INVALID_ARGUMENT"}}`)))
+	require.True(t, isGeminiCachedContentNotFound(http.StatusNotFound,
+		[]byte(`{"error":{"code":404,"message":"Cached content 12345 is not found.","status":"NOT_FOUND"}}`)))
+
+	// 非 JSON 正文或非 message 字段碰巧出现字样，必须返回 false
+	require.False(t, isGeminiCachedContentNotFound(http.StatusForbidden, []byte(`CachedContent not found`)))
+	require.False(t, isGeminiCachedContentNotFound(http.StatusForbidden,
+		[]byte(`{"error":{"code":403,"message":"Your project has been denied access","status":"PERMISSION_DENIED","details":[{"userPrompt":"CachedContent not found"}]}}`)))
+	require.False(t, isGeminiCachedContentNotFound(http.StatusForbidden,
+		[]byte(`{"error":{"code":403,"message":"CachedContent not found","status":"UNAUTHENTICATED"}}`)))
+	require.False(t, isGeminiCachedContentNotFound(http.StatusNotFound,
+		[]byte(`{"error":{"code":404,"message":"Model gemini-3.8-flash is not found.","status":"NOT_FOUND","details":[{"hint":"cached content"}]}}`)))
+}

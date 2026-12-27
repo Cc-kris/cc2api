@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,9 @@ const (
 	GeminiCachedContentNamePrefix = "cachedContents/"
 	// GeminiCachedContentNotFoundMessage 与上游对不存在、已过期或无权访问的缓存返回的文案一致。
 	GeminiCachedContentNotFoundMessage = "CachedContent not found (or permission denied)"
-	// GeminiCachedContentNotFoundResponse 是网关对引用不存在缓存统一返回的 403 响应体（与 AI Studio 上游一致）。
+	// GeminiCachedContentLocalNotFoundMessage 是网关本地查无缓存或跨 Key 访问时统一返回的 404 文案（不泄露存在性）。
+	GeminiCachedContentLocalNotFoundMessage = "CachedContent not found"
+	// GeminiCachedContentNotFoundResponse 是网关对上游报告缓存不存在统一返回的 403 响应体（与 AI Studio 上游一致）。
 	GeminiCachedContentNotFoundResponse = `{"error":{"code":403,"message":"CachedContent not found (or permission denied)","status":"PERMISSION_DENIED"}}`
 
 	geminiCachedContentDefaultTTL          = time.Hour
@@ -134,6 +137,9 @@ type GeminiCachedContentRepository interface {
 	// ListStaleMutations 返回修改意图租约已过期的未删除记录 id。
 	ListStaleMutations(ctx context.Context, limit int) ([]int64, error)
 	SoftDelete(ctx context.Context, id int64) error
+	// SoftDeleteWithMutation 仅在 mutation_token 仍匹配 token 时软删记录并清除修改意图；
+	// 记录仍未删除但 token 已变更时返回 ErrGeminiCachedContentMutationConflict，已删除时幂等返回 nil。
+	SoftDeleteWithMutation(ctx context.Context, id int64, token string) error
 }
 
 // IsGeminiExplicitCacheAccountType 只按平台与账号类型判断是否可能支持显式缓存，适用于调度快照账号。
@@ -243,13 +249,83 @@ func GeminiCachedContentCreateUsageRequestID(publicID string) string {
 	return GeminiCachedContentUsageRequestIDPrefix + "create:" + publicID
 }
 
-// GeminiCachedContentPatchUsageRequestID 返回一次延长费用的 request_id（"gcache:patch:{id}:{8 位随机}"）；每次延长各自唯一。
-func GeminiCachedContentPatchUsageRequestID(publicID string) string {
-	var b [5]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return GeminiCachedContentUsageRequestIDPrefix + "patch:" + publicID + ":" + strconv.FormatInt(time.Now().UnixNano()%(1<<40), 32)
+// GeminiCachedContentPatchUsageRequestID 返回与本次 mutationToken 确定性绑定的延长费用 request_id
+// （"gcache:patch:{publicID}:{10 位 token 摘要}"，总长 <= 64 字符）；同一 mutation 重放始终生成相同 ID，
+// 配合 usage_billing_dedup 保证幂等不重复扣费。
+func GeminiCachedContentPatchUsageRequestID(publicID, mutationToken string) string {
+	token := strings.TrimSpace(mutationToken)
+	if token == "" {
+		var b [5]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return GeminiCachedContentUsageRequestIDPrefix + "patch:" + publicID + ":" + strconv.FormatInt(time.Now().UnixNano()%(1<<40), 32)
+		}
+		return GeminiCachedContentUsageRequestIDPrefix + "patch:" + publicID + ":" + strings.ToLower(geminiCachedContentPublicIDEncoding.EncodeToString(b[:]))
 	}
-	return GeminiCachedContentUsageRequestIDPrefix + "patch:" + publicID + ":" + strings.ToLower(geminiCachedContentPublicIDEncoding.EncodeToString(b[:]))
+	sum := sha256.Sum256([]byte(token))
+	// 10 个 base32 字符 = 50 bit 熵；"gcache:patch:"(13) + 40 + ":"(1) + 10 = 64 字符，满足 usage_logs.request_id VARCHAR(64)。
+	suffix := strings.ToLower(geminiCachedContentPublicIDEncoding.EncodeToString(sum[:7]))[:10]
+	return GeminiCachedContentUsageRequestIDPrefix + "patch:" + publicID + ":" + suffix
+}
+
+// EstimateGeminiCachedContentInputTokens 在调用上游创建缓存前，按请求体大小下界（len/4）估算输入 token 数；
+// 若请求体中显式提供了更大的正数 usageMetadata.totalTokenCount，则取较大值，避免客户端低报。
+func EstimateGeminiCachedContentInputTokens(body []byte) int64 {
+	estimated := int64(len(body)) / inflightInputBytesPerTokenEstimate
+	if estimated < 1 {
+		estimated = 1
+	}
+	for _, path := range []string{"usageMetadata.totalTokenCount", "usage_metadata.total_token_count"} {
+		if v := gjson.GetBytes(body, path); v.Exists() && v.Int() > estimated {
+			estimated = v.Int()
+		}
+	}
+	return estimated
+}
+
+// SanitizeGeminiCachedContentErrorBody 过滤并脱敏错误体中可能泄露的上游缓存资源名（含 Vertex 完整路径与原始 ID）。
+func SanitizeGeminiCachedContentErrorBody(body []byte, upstreamName, publicName string) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	upstreamName = strings.TrimSpace(upstreamName)
+	if upstreamName == "" {
+		return body
+	}
+	replacement := strings.TrimSpace(publicName)
+	if replacement == "" {
+		replacement = GeminiCachedContentNamePrefix + "[redacted]"
+	}
+	publicID := strings.TrimPrefix(replacement, GeminiCachedContentNamePrefix)
+	text := string(body)
+	text = strings.ReplaceAll(text, upstreamName, replacement)
+	if idx := strings.LastIndex(upstreamName, GeminiCachedContentNamePrefix); idx > 0 {
+		shortUpstream := upstreamName[idx:]
+		text = strings.ReplaceAll(text, shortUpstream, replacement)
+	}
+	if slash := strings.LastIndex(upstreamName, "/"); slash >= 0 && slash < len(upstreamName)-1 {
+		rawID := upstreamName[slash+1:]
+		if len(rawID) >= 3 && rawID != publicID && !isThreeDigitHTTPStatus(rawID) {
+			idRepl := publicID
+			if idRepl == "" {
+				idRepl = "[redacted]"
+			}
+			text = strings.ReplaceAll(text, rawID, idRepl)
+		}
+	}
+	return []byte(text)
+}
+
+func isThreeDigitHTTPStatus(s string) bool {
+	if len(s) != 3 {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 100 && n <= 599
 }
 
 // ParseGeminiCachedContentPublicID 从 "cachedContents/{id}" 或裸 id 中解析缓存 ID。
@@ -263,16 +339,37 @@ func ParseGeminiCachedContentPublicID(name string) (string, bool) {
 
 type geminiCachedContentBoundCtxKey struct{}
 
-// WithGeminiCachedContentBound 标记请求引用了显式缓存并已硬绑定到持有账号。
-func WithGeminiCachedContentBound(ctx context.Context) context.Context {
-	return context.WithValue(ctx, geminiCachedContentBoundCtxKey{}, true)
+type geminiCachedContentBoundInfo struct {
+	upstreamName string
+	publicName   string
+}
+
+// WithGeminiCachedContentBound 标记请求引用了显式缓存并已硬绑定到持有账号；
+// 可选传入绑定记录以供下游错误脱敏过滤 upstreamName。
+func WithGeminiCachedContentBound(ctx context.Context, records ...*GeminiCachedContent) context.Context {
+	info := geminiCachedContentBoundInfo{}
+	if len(records) > 0 && records[0] != nil {
+		info.upstreamName = records[0].UpstreamName
+		info.publicName = records[0].PublicName()
+	}
+	return context.WithValue(ctx, geminiCachedContentBoundCtxKey{}, info)
+}
+
+func geminiCachedContentBoundInfoFromContext(ctx context.Context) (upstreamName, publicName string, bound bool) {
+	if ctx == nil {
+		return "", "", false
+	}
+	if info, ok := ctx.Value(geminiCachedContentBoundCtxKey{}).(geminiCachedContentBoundInfo); ok {
+		return info.upstreamName, info.publicName, true
+	}
+	if b, ok := ctx.Value(geminiCachedContentBoundCtxKey{}).(bool); ok && b {
+		return "", "", true
+	}
+	return "", "", false
 }
 
 func geminiCachedContentBoundFromContext(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	bound, _ := ctx.Value(geminiCachedContentBoundCtxKey{}).(bool)
+	_, _, bound := geminiCachedContentBoundInfoFromContext(ctx)
 	return bound
 }
 
@@ -483,16 +580,102 @@ func ParseGeminiCachedContentPatchRequest(body []byte, updateMask string, now ti
 
 // geminiCachedContentFieldAliases 是缓存元数据字段的 snake_case 写法到 camelCase 的映射。
 var geminiCachedContentFieldAliases = map[string]string{
-	"display_name":   "displayName",
-	"expire_time":    "expireTime",
-	"create_time":    "createTime",
-	"update_time":    "updateTime",
-	"usage_metadata": "usageMetadata",
+	"display_name":       "displayName",
+	"expire_time":        "expireTime",
+	"create_time":        "createTime",
+	"update_time":        "updateTime",
+	"usage_metadata":     "usageMetadata",
+	"system_instruction": "systemInstruction",
 }
 
-// decodeGeminiCachedContentPayload 解码缓存请求体（数字保留原文），并把 snake_case 写法的元数据字段改为 camelCase；
-// 同一字段两种写法同时出现时报错。
+// checkNoDuplicateJSONKeys 在解码为 map 前遍历 JSON token 流，拒绝任何层级的重复键及尾随非法数据，
+// 防止重复键被 map 解码静默覆盖造成策略/计费绕过。
+func checkNoDuplicateJSONKeys(body []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("request body must be a JSON object")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("request body must be a JSON object")
+	}
+	if err := scanJSONObjectNoDuplicateKeys(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("request body must be a JSON object")
+	}
+	return nil
+}
+
+func scanJSONObjectNoDuplicateKeys(dec *json.Decoder) error {
+	seen := make(map[string]struct{})
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return errors.New("request body must be a JSON object")
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return errors.New("request body must be a JSON object")
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate %s field", key)
+		}
+		seen[key] = struct{}{}
+		if err := scanJSONValueNoDuplicateKeys(dec); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return errors.New("request body must be a JSON object")
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return errors.New("request body must be a JSON object")
+	}
+	return nil
+}
+
+func scanJSONValueNoDuplicateKeys(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("request body must be a JSON object")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		return scanJSONObjectNoDuplicateKeys(dec)
+	case '[':
+		for dec.More() {
+			if err := scanJSONValueNoDuplicateKeys(dec); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return errors.New("request body must be a JSON object")
+		}
+		if d, ok := endTok.(json.Delim); !ok || d != ']' {
+			return errors.New("request body must be a JSON object")
+		}
+		return nil
+	default:
+		return errors.New("request body must be a JSON object")
+	}
+}
+
+// decodeGeminiCachedContentPayload 解码缓存请求体（先校验无重复键，数字保留原文），
+// 并把 snake_case 写法的元数据字段改为 camelCase；同一字段两种写法同时出现时报错。
 func decodeGeminiCachedContentPayload(body []byte) (map[string]any, error) {
+	if err := checkNoDuplicateJSONKeys(body); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var payload map[string]any
@@ -577,8 +760,9 @@ type GeminiCachedContentUpstream struct {
 
 // GeminiCachedContentUpstreamError 是上游返回的非 2xx 响应。
 type GeminiCachedContentUpstreamError struct {
-	StatusCode int
-	Body       []byte
+	StatusCode  int
+	Body        []byte
+	ContentType string
 	// UpstreamGateway 表示响应来自声明实现显式缓存的上游网关账号：限流 / 不可用反映的是持有缓存的上游账号状态。
 	UpstreamGateway bool
 }
@@ -590,6 +774,20 @@ func (e *GeminiCachedContentUpstreamError) Error() string {
 // NotFound 判断上游是否报告缓存不存在（含已过期、已删除）。
 func (e *GeminiCachedContentUpstreamError) NotFound() bool {
 	return e != nil && isGeminiCachedContentNotFound(e.StatusCode, e.Body)
+}
+
+// DefiniteClientRejection 判断上游非 2xx 响应是否属于明确未变更上游状态的业务/权限拒绝
+// （400/401/403/404/422）；5xx、429 等不确定上游是否已执行的错误返回 false，以便保留 mutation 走后台恢复。
+func (e *GeminiCachedContentUpstreamError) DefiniteClientRejection() bool {
+	if e == nil {
+		return false
+	}
+	switch e.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
 }
 
 // GeminiCachedContentMalformedResponseError 表示上游返回 2xx 但响应体不可用；Name 非空时上游资源已经创建。
@@ -607,16 +805,34 @@ func (e *GeminiCachedContentMalformedResponseError) Unwrap() error {
 }
 
 // RetryableOnOtherAccount 判断创建失败是否值得换一个账号重试（账号凭据、配额或上游可用性问题）。
+// 非账号故障的 403 资源错误（例如 CachedContent 不存在或客户端引用的文件/资源无权访问）不换号重试。
 func (e *GeminiCachedContentUpstreamError) RetryableOnOtherAccount() bool {
 	if e == nil {
 		return false
 	}
+	if e.NotFound() {
+		return false
+	}
 	switch e.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+	case http.StatusUnauthorized, http.StatusTooManyRequests:
 		return true
+	case http.StatusForbidden:
+		return !isGeminiCachedContentClientResourceForbidden(e.Body)
 	default:
 		return e.StatusCode >= 500
 	}
+}
+
+func isGeminiCachedContentClientResourceForbidden(body []byte) bool {
+	_, message, ok := extractStructuredGoogleError(body)
+	if !ok {
+		return false
+	}
+	msg := strings.ToLower(message)
+	return strings.Contains(msg, "cachedcontent") ||
+		strings.Contains(msg, "cached content") ||
+		strings.Contains(msg, "files/") ||
+		strings.Contains(msg, "you do not have permission to access the file")
 }
 
 // GeminiCachedContentService 管理显式缓存的上游资源与网关绑定。
@@ -744,6 +960,14 @@ func (m *GeminiCachedContentMutation) Baseline() time.Time {
 	return m.baseline
 }
 
+// Token 返回本次修改租约的唯一 token，用于将续期计费 request_id 与 mutation 确定性绑定。
+func (m *GeminiCachedContentMutation) Token() string {
+	if m == nil {
+		return ""
+	}
+	return m.token
+}
+
 // BeginMutation 登记修改 record 有效期的意图并取得租约。同一缓存有进行中的修改，或库中到期时间已不是
 // record.ExpireTime 时返回 ErrGeminiCachedContentMutationConflict；租约已过期的遗留意图先回滚恢复再登记。
 func (s *GeminiCachedContentService) BeginMutation(ctx context.Context, record *GeminiCachedContent) (*GeminiCachedContentMutation, error) {
@@ -786,6 +1010,11 @@ func (s *GeminiCachedContentService) CommitMutation(ctx context.Context, m *Gemi
 // ReleaseMutation 放弃修改并清除修改意图，用于上游明确未改变有效期的情形。
 func (s *GeminiCachedContentService) ReleaseMutation(ctx context.Context, m *GeminiCachedContentMutation) error {
 	return s.repo.ReleaseMutation(ctx, m.record.ID, m.token)
+}
+
+// ForgetWithMutation 在仍持有修改意图租约 token 时软删本地记录并清除修改意图。
+func (s *GeminiCachedContentService) ForgetWithMutation(ctx context.Context, m *GeminiCachedContentMutation) error {
+	return s.repo.SoftDeleteWithMutation(ctx, m.record.ID, m.token)
 }
 
 // RecoverStaleMutations 回滚恢复一批租约已过期的修改意图，返回完成恢复的数量。
@@ -835,22 +1064,22 @@ func (s *GeminiCachedContentService) recoverStaleMutation(ctx context.Context, i
 		return false, err
 	}
 	if forget {
-		return true, s.repo.SoftDelete(ctx, record.ID)
+		return true, s.repo.SoftDeleteWithMutation(ctx, record.ID, token)
 	}
 	return true, s.repo.ReleaseMutation(ctx, record.ID, token)
 }
 
 // rollbackUpstream 把上游有效期改回 record.ExpireTime，剩余不足 1 秒时删除上游缓存；
-// 返回 true 表示上游缓存已不存在、或已没有凭据可触达（持有账号已删除），本地记录应移除。
-// 持有账号存在但当前不支持显式缓存时不改动上游，修改意图保留到账号恢复后重试；账号可用时总是先向上游回滚。
-// 两种情况下只要 mutationUpstreamMustHaveExpired 成立（上游缓存必已自行过期），本地记录直接作废，不再重试。
+// 返回 true 表示上游缓存必已自行过期、上游已不存在或持有账号已删除（无凭据可触达），本地记录应作废移除。
+// 优先判定 mutationUpstreamMustHaveExpired：一旦超过 old_expiry + maxTTL + 1h，直接本地作废、0 次上游调用。
+// 持有账号存在但当前不支持显式缓存时不改动上游，修改意图保留到账号恢复后重试（或过期作废）。
 func (s *GeminiCachedContentService) rollbackUpstream(ctx context.Context, record *GeminiCachedContent) (bool, error) {
+	if s.mutationUpstreamMustHaveExpired(record) {
+		logger.LegacyPrintf("service.gemini_cached_content", "Warning: gemini cached content %d (upstream %s) stale mutation exceeded expiry+maxTTL+grace; dropping the local record without touching upstream", record.ID, record.UpstreamName)
+		return true, nil
+	}
 	account, err := s.boundAccount(ctx, record)
 	if errors.Is(err, errGeminiCachedContentAccountUnsupported) {
-		if s.mutationUpstreamMustHaveExpired(record) {
-			logger.LegacyPrintf("service.gemini_cached_content", "Warning: gemini cached content %d (upstream %s) has a pending mutation but account %d stopped supporting explicit caching and the upstream cache has expired since; dropping the local record", record.ID, record.UpstreamName, record.AccountID)
-			return true, nil
-		}
 		return false, fmt.Errorf("%w (account %d)", err, record.AccountID)
 	}
 	if err != nil {
@@ -871,10 +1100,6 @@ func (s *GeminiCachedContentService) rollbackUpstream(ctx context.Context, recor
 		return true, nil
 	}
 	if err != nil {
-		if s.mutationUpstreamMustHaveExpired(record) {
-			logger.LegacyPrintf("service.gemini_cached_content", "Warning: gemini cached content %d (upstream %s) rollback keeps failing on account %d but the upstream cache has expired since; dropping the local record: %v", record.ID, record.UpstreamName, record.AccountID, err)
-			return true, nil
-		}
 		return false, err
 	}
 	return remaining < time.Second, nil
@@ -904,6 +1129,21 @@ func (s *GeminiCachedContentService) BoundAccount(ctx context.Context, record *G
 		return nil, nil
 	}
 	return account, err
+}
+
+// BoundAccountWithStatus 返回持有缓存的账号，并区分“账号已删除”(account==nil, unsupported==false)
+// 与“账号存在但当前不再支持显式缓存”(account==nil, unsupported==true)。
+func (s *GeminiCachedContentService) BoundAccountWithStatus(ctx context.Context, record *GeminiCachedContent) (*Account, bool, error) {
+	account, err := s.boundAccount(ctx, record)
+	if errors.Is(err, errGeminiCachedContentAccountUnsupported) {
+		return nil, true, nil
+	}
+	return account, false, err
+}
+
+// MutationUpstreamMustHaveExpired 判断上游缓存是否必然已自行过期（超过 old_expiry + maxTTL + 1h）。
+func (s *GeminiCachedContentService) MutationUpstreamMustHaveExpired(record *GeminiCachedContent) bool {
+	return s.mutationUpstreamMustHaveExpired(record)
 }
 
 // boundAccount 返回持有缓存的账号：账号已删除返回 nil；账号存在但当前不支持显式缓存返回
@@ -991,6 +1231,8 @@ func (s *GeminiCachedContentService) CreateUpstream(ctx context.Context, account
 }
 
 // PatchUpstream 把上游缓存的有效期改为自现在起 ttl。
+// 上游 2xx 响应必须返回可解析的有效 expireTime；缺失或畸形时返回 GeminiCachedContentMalformedResponseError
+// （按未知结果处理，保留修改意图由后台回滚恢复，不推进本地 expiry 也不收费）。
 func (s *GeminiCachedContentService) PatchUpstream(ctx context.Context, account *Account, record *GeminiCachedContent, ttl time.Duration) (*GeminiCachedContentUpstream, error) {
 	resourceURL, err := s.upstreamResourceURL(account, record)
 	if err != nil {
@@ -1002,13 +1244,18 @@ func (s *GeminiCachedContentService) PatchUpstream(ctx context.Context, account 
 	if err != nil {
 		return nil, err
 	}
-	out := &GeminiCachedContentUpstream{Name: record.UpstreamName}
-	if raw := gjson.GetBytes(respBody, "expireTime").String(); raw != "" {
-		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			out.ExpireTime = t
-		}
+	if !gjson.ValidBytes(respBody) || !gjson.ParseBytes(respBody).IsObject() {
+		return nil, &GeminiCachedContentMalformedResponseError{Name: record.UpstreamName, Err: errors.New("patch response is not a JSON object")}
 	}
-	return out, nil
+	rawExpire := strings.TrimSpace(gjson.GetBytes(respBody, "expireTime").String())
+	if rawExpire == "" {
+		return nil, &GeminiCachedContentMalformedResponseError{Name: record.UpstreamName, Err: errors.New("missing expireTime in patch response")}
+	}
+	parsedExpire, err := time.Parse(time.RFC3339Nano, rawExpire)
+	if err != nil || parsedExpire.IsZero() {
+		return nil, &GeminiCachedContentMalformedResponseError{Name: record.UpstreamName, Err: fmt.Errorf("invalid expireTime %q in patch response", rawExpire)}
+	}
+	return &GeminiCachedContentUpstream{Name: record.UpstreamName, ExpireTime: parsedExpire}, nil
 }
 
 // DeleteUpstream 删除上游缓存。
@@ -1094,7 +1341,12 @@ func (s *GeminiCachedContentService) doUpstream(ctx context.Context, account *Ac
 		return nil, err
 	}
 	if !success {
-		return nil, &GeminiCachedContentUpstreamError{StatusCode: resp.StatusCode, Body: respBody, UpstreamGateway: account.GeminiExplicitCacheUpstreamEnabled()}
+		return nil, &GeminiCachedContentUpstreamError{
+			StatusCode:      resp.StatusCode,
+			Body:            respBody,
+			ContentType:     resp.Header.Get("Content-Type"),
+			UpstreamGateway: account.GeminiExplicitCacheUpstreamEnabled(),
+		}
 	}
 	return respBody, nil
 }

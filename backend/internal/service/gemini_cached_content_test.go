@@ -90,6 +90,10 @@ func (r *geminiCachedContentRepoStub) SoftDelete(_ context.Context, id int64) er
 	return nil
 }
 
+func (r *geminiCachedContentRepoStub) SoftDeleteWithMutation(ctx context.Context, id int64, _ string) error {
+	return r.SoftDelete(ctx, id)
+}
+
 func TestParseGeminiCachedContentCreateRequest(t *testing.T) {
 	now := time.Date(2026, 10, 9, 8, 0, 0, 0, time.UTC)
 	maxTTL := 24 * time.Hour
@@ -291,7 +295,19 @@ func TestGeminiCachedContentUpstreamErrorClassification(t *testing.T) {
 	var upErr *GeminiCachedContentUpstreamError
 	require.ErrorAs(t, err, &upErr)
 	require.True(t, upErr.NotFound())
-	require.True(t, upErr.RetryableOnOtherAccount())
+	require.False(t, upErr.RetryableOnOtherAccount(), "缓存不存在 403 是资源错误，不应换号重试")
+
+	filePermErr := &GeminiCachedContentUpstreamError{
+		StatusCode: http.StatusForbidden,
+		Body:       []byte(`{"error":{"code":403,"message":"You do not have permission to access the File files/abc123","status":"PERMISSION_DENIED"}}`),
+	}
+	require.False(t, filePermErr.RetryableOnOtherAccount(), "客户端文件资源 403 不应换号重试")
+
+	accountForbidden := &GeminiCachedContentUpstreamError{
+		StatusCode: http.StatusForbidden,
+		Body:       []byte(`{"error":{"code":403,"message":"Your project has been denied access","status":"PERMISSION_DENIED"}}`),
+	}
+	require.True(t, accountForbidden.RetryableOnOtherAccount(), "账号/项目级 403 仍允许换号重试")
 
 	quota := &GeminiCachedContentUpstreamError{StatusCode: http.StatusTooManyRequests}
 	require.True(t, quota.RetryableOnOtherAccount())
@@ -351,10 +367,11 @@ func TestGeminiCachedContentPublicIDAndUsageRequestIDs(t *testing.T) {
 	require.Equal(t, id, parsed)
 
 	create := GeminiCachedContentCreateUsageRequestID(id)
-	patch := GeminiCachedContentPatchUsageRequestID(id)
+	patch := GeminiCachedContentPatchUsageRequestID(id, "mut-token-1")
 	require.Equal(t, "gcache:create:"+id, create)
 	require.True(t, strings.HasPrefix(patch, "gcache:patch:"+id+":"))
-	require.NotEqual(t, patch, GeminiCachedContentPatchUsageRequestID(id), "每次延长各自唯一")
+	require.Equal(t, patch, GeminiCachedContentPatchUsageRequestID(id, "mut-token-1"), "同一 mutation_token 必须生成确定性相同 ID 以配合去重幂等")
+	require.NotEqual(t, patch, GeminiCachedContentPatchUsageRequestID(id, "mut-token-2"), "不同 mutation_token 生成不同 ID")
 	require.LessOrEqual(t, len(create), 64, "usage_logs.request_id 列长 64")
 	require.LessOrEqual(t, len(patch), 64, "usage_logs.request_id 列长 64")
 	require.True(t, isForcedUsageBillingRequestID(create))

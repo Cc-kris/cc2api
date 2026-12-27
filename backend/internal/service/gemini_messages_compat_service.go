@@ -1713,7 +1713,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				sleepGeminiBackoff(attempt)
 				continue
 			}
-			if action == "countTokens" {
+			if action == "countTokens" && !geminiCachedContentBoundFromContext(ctx) {
 				estimated := estimateGeminiCountTokens(body)
 				c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
 				return &ForwardResult{
@@ -1797,7 +1797,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				sleepGeminiBackoff(attempt)
 				continue
 			}
-			if action == "countTokens" {
+			if action == "countTokens" && !geminiCachedContentBoundFromContext(ctx) {
 				estimated := estimateGeminiCountTokens(body)
 				c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
 				return &ForwardResult{
@@ -1841,12 +1841,13 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 		// 上游网关的限流 / 不可用只针对其持有缓存的账号：不改本账号状态，按池模式配置同账号重试，用尽后透传。
 		if isGeminiBoundCacheUpstreamPassthrough(ctx, account, resp.StatusCode) {
-			return nil, s.boundCacheUpstreamPassthroughError(c, account, resp.StatusCode, respBody, requestID)
+			return nil, s.boundCacheUpstreamPassthroughError(ctx, c, account, resp.StatusCode, resp.Header, respBody, requestID)
 		}
 		// Best-effort fallback for OAuth tokens missing AI Studio scopes when calling countTokens.
 		// This avoids Gemini SDKs failing hard during preflight token counting.
 		// Checked before error policy so it always works regardless of custom error codes.
-		if action == "countTokens" && isOAuth && isGeminiInsufficientScope(resp.Header, respBody) {
+		// 绑定显式缓存的 countTokens 绝不静默降级为本地估算 200（本地估算不含缓存 token 且会掩盖上游错误）。
+		if action == "countTokens" && !geminiCachedContentBoundFromContext(ctx) && isOAuth && isGeminiInsufficientScope(resp.Header, respBody) {
 			estimated := estimateGeminiCountTokens(body)
 			c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
 			return &ForwardResult{
@@ -2250,7 +2251,10 @@ func (s *GeminiMessagesCompatService) cachedContentPassthroughInLoop(ctx context
 // 同账号重试，用尽或不可重试时原样回写上游响应。故障在上游网关持有缓存的账号上，与本账号健康无关，
 // 因此可重试的错误标为请求级瞬时故障：重试用尽也不临时封禁本账号。可重试时每次尝试登记一条 retry 事件，
 // 重试成功的请求在 ops 记为恢复。
-func (s *GeminiMessagesCompatService) boundCacheUpstreamPassthroughError(c *gin.Context, account *Account, statusCode int, respBody []byte, upstreamRequestID string) *UpstreamFailoverError {
+func (s *GeminiMessagesCompatService) boundCacheUpstreamPassthroughError(ctx context.Context, c *gin.Context, account *Account, statusCode int, headers http.Header, respBody []byte, upstreamRequestID string) *UpstreamFailoverError {
+	if upstreamName, publicName, bound := geminiCachedContentBoundInfoFromContext(ctx); bound && upstreamName != "" {
+		respBody = SanitizeGeminiCachedContentErrorBody(respBody, upstreamName, publicName)
+	}
 	retryable := account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
 	if retryable {
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -2266,29 +2270,76 @@ func (s *GeminiMessagesCompatService) boundCacheUpstreamPassthroughError(c *gin.
 			Detail:             s.upstreamErrorDetail(respBody),
 		})
 	}
+	var clonedHeaders http.Header
+	if headers != nil {
+		clonedHeaders = headers.Clone()
+	}
 	return &UpstreamFailoverError{
 		StatusCode:               statusCode,
 		ResponseBody:             respBody,
+		ResponseHeaders:          clonedHeaders,
 		BoundUpstreamPassthrough: true,
 		RetryableOnSameAccount:   retryable,
 		RequestScopedTransient:   retryable,
 	}
 }
 
+// extractStructuredGoogleError 从 Google / Vertex 错误响应 JSON 中提取结构化的 error.status 与 error.message
+// （兼容单个对象 {"error":...} 与流式数组 [{"error":...}]，拒绝非结构化正文碰巧含关键字导致的误分类）。
+func extractStructuredGoogleError(body []byte) (status string, message string, ok bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "", "", false
+	}
+	type googleErrEnvelope struct {
+		Error *struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	var single googleErrEnvelope
+	if err := json.Unmarshal(trimmed, &single); err == nil && single.Error != nil {
+		return strings.TrimSpace(single.Error.Status), strings.TrimSpace(single.Error.Message), true
+	}
+	var arr []googleErrEnvelope
+	if err := json.Unmarshal(trimmed, &arr); err == nil {
+		for _, item := range arr {
+			if item.Error != nil {
+				return strings.TrimSpace(item.Error.Status), strings.TrimSpace(item.Error.Message), true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // isGeminiCachedContentNotFound 识别请求引用的显式缓存不存在（含已过期、已删除、不属于当前项目）时上游的响应，
-// 这类响应由请求的 cachedContent 决定，与账号凭据状态无关：
-//   - AI Studio 及本系统网关：一律 403 "CachedContent not found (or permission denied)"；
-//   - Vertex 生成请求：400 "Invalid resource state for cache content {id}."；
-//   - Vertex 缓存资源 GET / PATCH / DELETE：404 "Cached content {id} is not found."。
+// 仅基于结构化 Google / Vertex 错误 JSON 的 error.status 与 error.message 判定，避免对原始正文做宽泛子串匹配：
+//   - AI Studio 及本系统网关：403 PERMISSION_DENIED + "CachedContent not found (or permission denied)"；
+//   - Vertex 生成请求：400 INVALID_ARGUMENT/FAILED_PRECONDITION + "Invalid resource state for cache content {id}."；
+//   - Vertex 缓存资源 GET / PATCH / DELETE：404 NOT_FOUND + "Cached content {id} is not found."。
 func isGeminiCachedContentNotFound(statusCode int, body []byte) bool {
-	lower := strings.ToLower(string(body))
+	status, message, ok := extractStructuredGoogleError(body)
+	if !ok {
+		return false
+	}
+	msg := strings.ToLower(message)
+	st := strings.ToUpper(status)
 	switch statusCode {
 	case http.StatusForbidden:
-		return strings.Contains(lower, "cachedcontent not found")
+		if st != "" && st != "PERMISSION_DENIED" {
+			return false
+		}
+		return strings.Contains(msg, "cachedcontent not found")
 	case http.StatusBadRequest:
-		return strings.Contains(lower, "invalid resource state for cache content")
+		if st != "" && st != "INVALID_ARGUMENT" && st != "FAILED_PRECONDITION" {
+			return false
+		}
+		return strings.Contains(msg, "invalid resource state for cache content")
 	case http.StatusNotFound:
-		return strings.Contains(lower, "cached content") && strings.Contains(lower, "not found")
+		if st != "" && st != "NOT_FOUND" {
+			return false
+		}
+		return (strings.Contains(msg, "cached content") || strings.Contains(msg, "cachedcontent")) && strings.Contains(msg, "not found")
 	default:
 		return false
 	}
@@ -2298,6 +2349,11 @@ func isGeminiCachedContentNotFound(statusCode int, body []byte) bool {
 // 并记录 ops 错误事件。状态码保真：下游据此区分请求级错误与可重试的链路故障。
 func (s *GeminiMessagesCompatService) writeGeminiNativeUpstreamError(c *gin.Context, account *Account, resp *http.Response, respBody []byte, requestID string, isOAuth bool) error {
 	respBody = unwrapIfNeeded(isOAuth, respBody)
+	if c != nil && c.Request != nil {
+		if upstreamName, publicName, bound := geminiCachedContentBoundInfoFromContext(c.Request.Context()); bound && upstreamName != "" {
+			respBody = SanitizeGeminiCachedContentErrorBody(respBody, upstreamName, publicName)
+		}
+	}
 	upstreamMsg := s.recordGeminiNativeUpstreamError(c, account, resp.StatusCode, respBody, requestID)
 
 	contentType := resp.Header.Get("Content-Type")

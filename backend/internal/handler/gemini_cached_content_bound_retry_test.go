@@ -28,6 +28,7 @@ type boundRetryUpstream struct {
 	mu         sync.Mutex
 	failures   int
 	failStatus int
+	failBody   string
 	bodies     []string
 }
 
@@ -39,6 +40,13 @@ func (u *boundRetryUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*h
 	u.mu.Unlock()
 	header := http.Header{"Content-Type": []string{"application/json"}}
 	if n <= u.failures {
+		if u.failBody != "" {
+			status := u.failStatus
+			if status == 0 {
+				status = http.StatusTooManyRequests
+			}
+			return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(u.failBody))}, nil
+		}
 		if u.failStatus == http.StatusBadGateway {
 			return &http.Response{StatusCode: http.StatusBadGateway, Header: header, Body: io.NopCloser(strings.NewReader(boundRetryUpstream502))}, nil
 		}
@@ -133,4 +141,33 @@ func TestGeminiV1BetaModels_BoundCacheDeletedAccountDoesNotFailover(t *testing.T
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), geminiCachedContentUnavailableMessage)
 	require.Empty(t, upstream.requestBodies(), "绑定账号不存在时绝不换号发往其他账号")
+}
+
+// P1-06: 绑定显式缓存的 countTokens 重试耗尽时必须返回对应错误语义，绝不静默降级为本地估算 200。
+func TestGeminiV1BetaModels_BoundCacheCountTokensExhaustedDoesNotFallbackToLocalEstimate(t *testing.T) {
+	upstream := &boundRetryUpstream{failures: 10, failStatus: http.StatusBadGateway}
+	env := newBoundRetryEnv(t, upstream, 429, 502)
+
+	rec := env.serve(http.MethodPost, "/v1beta/models/gemini-2.5-pro:countTokens",
+		`{"generateContentRequest":{"cachedContent":"cachedContents/abc","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`,
+		gin.Params{{Key: "modelAction", Value: "/gemini-2.5-pro:countTokens"}}, env.h.GeminiV1BetaModels)
+
+	require.Equal(t, http.StatusBadGateway, rec.Code, "绑定缓存的 countTokens 失败不得返回本地估算 200")
+	require.NotContains(t, rec.Body.String(), `"totalTokens"`)
+}
+
+// P1-04: 自定义上游网关透传 429/5xx 时，响应体中若包含上游缓存资源名必须替换为网关 public_name。
+func TestGeminiV1BetaModels_BoundCachePassthroughRedactsUpstreamName(t *testing.T) {
+	upstream := &boundRetryUpstream{
+		failures:   10,
+		failStatus: http.StatusTooManyRequests,
+		failBody:   `{"error":{"code":429,"message":"rate limited on cachedContents/up1","status":"RESOURCE_EXHAUSTED"}}`,
+	}
+	env := newBoundRetryEnv(t, upstream, 429)
+
+	rec := env.generateWithCache()
+
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.Contains(t, rec.Body.String(), "cachedContents/abc")
+	require.NotContains(t, rec.Body.String(), "cachedContents/up1", "绝不对外泄露上游资源名")
 }

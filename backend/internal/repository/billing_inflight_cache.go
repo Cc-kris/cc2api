@@ -129,6 +129,29 @@ var (
 		redis.call('HDEL', KEYS[2], ARGV[1])
 		return 1
 	`)
+
+	// KEYS: [1]=zset [2]=hash  ARGV: [1]=member [2]=expire_at_ms [3]=key_ttl_ms [4]=now_ms
+	// 仅当成员仍存在且尚未过期（score > now）时续期（XX），并把两个 key 的 TTL 至少延长到 key_ttl_ms。
+	renewInflightScopeScript = redis.NewScript(`
+		local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+		if not score then
+			return 0
+		end
+		if tonumber(score) <= tonumber(ARGV[4]) then
+			redis.call('ZREM', KEYS[1], ARGV[1])
+			redis.call('HDEL', KEYS[2], ARGV[1])
+			return 0
+		end
+		redis.call('ZADD', KEYS[1], 'XX', tonumber(ARGV[2]), ARGV[1])
+		local ttl = tonumber(ARGV[3])
+		if redis.call('PTTL', KEYS[1]) < ttl then
+			redis.call('PEXPIRE', KEYS[1], ttl)
+		end
+		if redis.call('PTTL', KEYS[2]) < ttl then
+			redis.call('PEXPIRE', KEYS[2], ttl)
+		end
+		return 1
+	`)
 )
 
 // ReserveInflightBalance 实现 service.InflightBalanceReservationCache。
@@ -168,10 +191,19 @@ func (c *billingCache) reserveInflightBalance(ctx context.Context, userID int64,
 	if len(res) < 2 {
 		return false, 0, fmt.Errorf("unexpected inflight reservation reply: %v", res)
 	}
-	allowed, _ := res[0].(int64)
+	allowed, ok := res[0].(int64)
+	if !ok {
+		return false, 0, fmt.Errorf("unexpected inflight reservation allowed flag: %T", res[0])
+	}
 	var sum float64
 	if s, ok := res[1].(string); ok {
-		sum, _ = strconv.ParseFloat(s, 64)
+		parsed, parseErr := strconv.ParseFloat(s, 64)
+		if parseErr != nil {
+			return false, 0, fmt.Errorf("parse inflight reservation sum %q: %w", s, parseErr)
+		}
+		sum = parsed
+	} else {
+		return false, 0, fmt.Errorf("unexpected inflight reservation sum type: %T", res[1])
 	}
 	return allowed == 1, sum, nil
 }
@@ -224,9 +256,25 @@ func (c *billingCache) ReleaseInflightScope(ctx context.Context, scope, requestI
 	return releaseInflightScopeScript.Run(ctx, c.rdb, []string{zkey, hkey}, requestID).Err()
 }
 
+// RenewInflightScope 实现 service.InflightScopeReservationRenewer。
+func (c *billingCache) RenewInflightScope(ctx context.Context, scope, requestID string, ttl time.Duration) (bool, error) {
+	zkey, hkey := billingInflightScopeKeys(scope)
+	ttlMs := ttl.Milliseconds()
+	if ttlMs <= 0 {
+		ttlMs = 1
+	}
+	now := time.Now().UnixMilli()
+	n, err := renewInflightScopeScript.Run(ctx, c.rdb, []string{zkey, hkey}, requestID, now+ttlMs, ttlMs, now).Int64()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 var (
 	_ service.InflightBalanceReservationCache   = (*billingCache)(nil)
 	_ service.InflightBalanceReservationRenewer = (*billingCache)(nil)
 	_ service.InflightBalanceCoveredReserver    = (*billingCache)(nil)
 	_ service.InflightScopeReservationCache     = (*billingCache)(nil)
+	_ service.InflightScopeReservationRenewer   = (*billingCache)(nil)
 )

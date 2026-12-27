@@ -125,7 +125,94 @@ func TestGeminiCachedContentStorageOnlyIsNotARequest(t *testing.T) {
 
 	extended := record(0)
 	require.InDelta(t, storage, extended.TotalCost, 1e-12, "延长有效期不算一次请求，只收存储费")
-	require.Nil(t, extended.AccountStatsCost, "账号统计成本回落 total_cost，不套按次规则")
+	require.NotNil(t, extended.AccountStatsCost, "纯存储续期须显式写入非空 AccountStatsCost，避免报表漏算")
+	require.InDelta(t, storage, *extended.AccountStatsCost, 1e-12, "纯存储续期 AccountStatsCost 仅计官方存储费，不套按次规则")
+}
+
+// P1-09: 销售定价 V2 与 Shadow 模式下，显式缓存创建与纯续期的 TotalCost、ActualCost、UsageListValue、
+// SalesPricingSnapshot（含 cache_storage）与 SalesPricingShadowDelta 必须完全同口径，且 AccountStatsCost 非空。
+func TestGeminiCachedContentV2AndShadowSalesPricingConsistency(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(35)
+	for _, version := range []SalesPricingVersion{SalesPricingVersionV2, SalesPricingVersionShadow} {
+		t.Run(string(version), func(t *testing.T) {
+			svc, usageRepo := newGeminiCacheBillingGatewayForTest(t)
+			settingRepo := &stubSalesPricingSettingRepo{
+				values: map[string]string{
+					SettingKeySalesPricingResolverEnabled: "true",
+					SettingKeySalesPricingVersion:         string(version),
+				},
+			}
+			svc.settingService = NewSettingService(settingRepo, svc.cfg)
+			svc.resolver = NewModelPricingResolver(nil, svc.billingService, nil)
+
+			apiKey := &APIKey{
+				ID: 823, GroupID: &groupID, User: &User{ID: 623},
+				Group: &Group{ID: groupID, Platform: PlatformGemini, RateMultiplier: 2, Hydrated: true},
+			}
+			account := &Account{ID: 714, Platform: PlatformGemini}
+			tokenHours := 20000.0
+			storage := tokenHours * 0.0000005 // 0.01
+
+			// 1) 创建：10000 input tokens ($0.0075) + storage ($0.01) = $0.0175, *2 = $0.035
+			require.NoError(t, svc.RecordUsage(ctx, &RecordUsageInput{
+				Result: &ForwardResult{
+					RequestID: "gcache:create:v2test", Model: "gemini-3.8-flash",
+					Usage: ClaudeUsage{InputTokens: 10000}, CacheStorageTokenHours: tokenHours,
+				},
+				APIKey: apiKey, User: apiKey.User, Account: account,
+			}))
+			created := usageRepo.lastLog
+			require.InDelta(t, 0.0175, created.TotalCost, 1e-12)
+			require.InDelta(t, 0.035, created.ActualCost, 1e-12)
+			require.NotNil(t, created.UsageListValue)
+			require.InDelta(t, created.ActualCost, created.UsageListValue.InexactFloat64(), 1e-9, "UsageListValue 与 ActualCost 一致")
+			require.NotNil(t, created.AccountStatsCost)
+			require.InDelta(t, 0.0175, *created.AccountStatsCost, 1e-12)
+			amounts, ok := created.SalesPricingSnapshot["amounts"].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, "0.0100000000", amounts["cache_storage"])
+			require.Equal(t, "0.0175000000", amounts["original_total"])
+			require.Equal(t, "0.0350000000", amounts["multiplier_total"])
+			if version == SalesPricingVersionShadow {
+				require.NotNil(t, created.SalesPricingShadowDelta)
+				require.Zero(t, created.SalesPricingShadowDelta.InexactFloat64(), "Shadow 模式下存储费两端一致，delta 为 0")
+			}
+
+			// 2) 纯存储续期：storage ($0.01) *2 = $0.02
+			require.NoError(t, svc.RecordUsage(ctx, &RecordUsageInput{
+				Result: &ForwardResult{
+					RequestID: "gcache:patch:v2test:tok1", Model: "gemini-3.8-flash",
+					CacheStorageTokenHours: tokenHours,
+				},
+				APIKey: apiKey, User: apiKey.User, Account: account,
+			}))
+			patched := usageRepo.lastLog
+			require.InDelta(t, storage, patched.TotalCost, 1e-12)
+			require.InDelta(t, storage*2, patched.ActualCost, 1e-12)
+			require.NotNil(t, patched.UsageListValue)
+			require.InDelta(t, storage*2, patched.UsageListValue.InexactFloat64(), 1e-9)
+			require.NotNil(t, patched.AccountStatsCost)
+			require.InDelta(t, storage, *patched.AccountStatsCost, 1e-12)
+			patchAmounts, ok := patched.SalesPricingSnapshot["amounts"].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, "0.0100000000", patchAmounts["cache_storage"])
+			require.Equal(t, "0.0200000000", patchAmounts["multiplier_total"])
+		})
+	}
+}
+
+type stubSalesPricingSettingRepo struct {
+	SettingRepository
+	values map[string]string
+}
+
+func (r *stubSalesPricingSettingRepo) GetValue(_ context.Context, key string) (string, error) {
+	v, ok := r.values[key]
+	if !ok {
+		return "", ErrSettingNotFound
+	}
+	return v, nil
 }
 
 func TestFindGeminiCachedContentReferenceRejectsAmbiguousKeys(t *testing.T) {
@@ -175,11 +262,26 @@ func TestGeminiCachedContentPayloadNormalization(t *testing.T) {
 	}
 
 	for name, body := range map[string]string{
-		"both spellings": `{"model":"gemini-3.8-flash","displayName":"a","display_name":"b"}`,
-		"trailing data":  `{"model":"gemini-3.8-flash"} {"model":"x"}`,
+		"both spellings":          `{"model":"gemini-3.8-flash","displayName":"a","display_name":"b"}`,
+		"both systemInstruction":  `{"model":"gemini-3.8-flash","systemInstruction":{},"system_instruction":{}}`,
+		"duplicate model":         `{"model":"gemini-3.8-flash","model":"gemini-2.5-pro"}`,
+		"duplicate ttl":           `{"model":"gemini-3.8-flash","ttl":"60s","ttl":"86400s"}`,
+		"duplicate nested key":    `{"model":"gemini-3.8-flash","contents":[{"role":"user","role":"model","parts":[{"text":"hi"}]}]}`,
+		"trailing data":           `{"model":"gemini-3.8-flash"} {"model":"x"}`,
 	} {
-		t.Run("rejects "+name, func(t *testing.T) {
+		t.Run("rejects create "+name, func(t *testing.T) {
 			_, err := ParseGeminiCachedContentCreateRequest([]byte(body), now, maxTTL)
+			require.Error(t, err)
+		})
+	}
+
+	for name, body := range map[string]string{
+		"duplicate ttl":         `{"ttl":"60s","ttl":"86400s"}`,
+		"duplicate expire_time": `{"expire_time":"2026-10-09T09:00:00Z","expire_time":"2026-10-09T10:00:00Z"}`,
+		"both spellings":        `{"expireTime":"2026-10-09T09:00:00Z","expire_time":"2026-10-09T10:00:00Z"}`,
+	} {
+		t.Run("rejects patch "+name, func(t *testing.T) {
+			_, err := ParseGeminiCachedContentPatchRequest([]byte(body), "ttl", now, maxTTL)
 			require.Error(t, err)
 		})
 	}

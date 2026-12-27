@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -182,12 +183,13 @@ type UsageTokens struct {
 
 // CostBreakdown 费用明细
 type CostBreakdown struct {
-	InputCost         float64 // 文本输入费用（不含图片输入，图片输入单独记入 ImageInputCost）
-	ImageInputCost    float64 // 图片输入 token 费用（V03-T14）
-	OutputCost        float64
-	ImageOutputCost   float64
-	CacheCreationCost float64
-	CacheReadCost     float64
+	InputCost                 float64 // 文本输入费用（不含图片输入，图片输入单独记入 ImageInputCost）
+	ImageInputCost            float64 // 图片输入 token 费用（V03-T14）
+	OutputCost                float64
+	ImageOutputCost           float64
+	CacheCreationCost         float64
+	CacheReadCost             float64
+	CacheStorageCost          float64 // Gemini 显式上下文缓存存储费（倍率前 USD，V11-R07）
 	TotalCost                 float64
 	ActualCost                float64 // 应用倍率后的实际费用
 	BillingMode               string  // 计费模式（"token"/"per_request"/"image"/"per_second"），由 CalculateCostUnified 填充
@@ -696,10 +698,49 @@ func (s *BillingService) CacheStoragePricePerTokenHour(model string) float64 {
 func (s *BillingService) CacheStoragePricePerTokenHourAt(model string, at time.Time) float64 {
 	if s != nil && s.pricingService != nil {
 		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && pricing.CacheStorageCostPerTokenPerHour > 0 {
-			return pricing.CacheStorageCostPerTokenPerHour
+			price := pricing.CacheStorageCostPerTokenPerHour
+			// 动态目录中仍保留 3.6/3.7/3.8 Flash 优惠存储价 $0.50/1M 时，2027-01-01 UTC 起自动恢复标准价 $1.00/1M。
+			if isGeminiFlashPromoModel(model) && !isGeminiFlashPromoActiveAt(at) && math.Abs(price-geminiFlashPromoCacheStoragePrice) < 1e-12 {
+				return geminiFlashCacheStoragePrice
+			}
+			return price
 		}
 	}
 	return builtinGeminiCacheStoragePriceAt(model, at)
+}
+
+// restoreExpiredGeminiFlashPromoPricing 在 2027-01-01 00:00:00 UTC 及之后，将动态价格目录中尚未更新的
+// Gemini 3.6/3.7/3.8 Flash 优惠 token 价（$0.75 / $3.75 / $0.075）自动恢复为标准价（$1.50 / $7.50 / $0.15）。
+// 运营商自定义非优惠价覆盖不受影响。
+func restoreExpiredGeminiFlashPromoPricing(model string, pricing *ModelPricing, at time.Time) {
+	if pricing == nil || !isGeminiFlashPromoModel(model) || isGeminiFlashPromoActiveAt(at) {
+		return
+	}
+	const (
+		promoIn        = 0.75e-6
+		promoOut       = 3.75e-6
+		promoCacheRead = 0.075e-6
+		stdIn          = 1.50e-6
+		stdOut         = 7.50e-6
+		stdCacheRead   = 0.15e-6
+		tol            = 1e-12
+	)
+	if math.Abs(pricing.InputPricePerToken-promoIn) < tol && math.Abs(pricing.OutputPricePerToken-promoOut) < tol {
+		pricing.InputPricePerToken = stdIn
+		pricing.OutputPricePerToken = stdOut
+		if math.Abs(pricing.CacheReadPricePerToken-promoCacheRead) < tol {
+			pricing.CacheReadPricePerToken = stdCacheRead
+		}
+		if math.Abs(pricing.CacheCreationPricePerToken-promoIn) < tol {
+			pricing.CacheCreationPricePerToken = stdIn
+		}
+		if math.Abs(pricing.CacheCreation5mPrice-promoIn) < tol {
+			pricing.CacheCreation5mPrice = stdIn
+		}
+		if math.Abs(pricing.CacheCreation1hPrice-promoIn) < tol {
+			pricing.CacheCreation1hPrice = stdIn
+		}
+	}
 }
 
 // GetModelPricing 获取模型价格配置
@@ -722,7 +763,7 @@ func (s *BillingService) GetModelPricingAt(model string, at time.Time) (*ModelPr
 			price5m := litellmPricing.CacheCreationInputTokenCost
 			price1h := litellmPricing.CacheCreationInputTokenCostAbove1hr
 			enableBreakdown := price1h > 0 && price1h > price5m
-			return s.applyModelSpecificPricingPolicy(model, &ModelPricing{
+			mp := &ModelPricing{
 				InputPricePerToken:             litellmPricing.InputCostPerToken,
 				InputPricePerTokenPriority:     litellmPricing.InputCostPerTokenPriority,
 				OutputPricePerToken:            litellmPricing.OutputCostPerToken,
@@ -742,7 +783,9 @@ func (s *BillingService) GetModelPricingAt(model string, at time.Time) (*ModelPr
 				ImageInputPricePerToken:        litellmPricing.InputCostPerImageToken,
 				ImageCacheReadPricePerToken:    litellmPricing.CacheReadInputImageTokenCost,
 				ImageOutputPricePerToken:       litellmPricing.OutputCostPerImageToken,
-			}), nil
+			}
+			restoreExpiredGeminiFlashPromoPricing(model, mp, at)
+			return s.applyModelSpecificPricingPolicy(model, mp), nil
 		}
 	}
 
@@ -1104,20 +1147,25 @@ func LongContextPricingEnabledForGroup(group *Group) bool {
 // CalculateCostForGroup 与 CalculateCostWithServiceTier 相同，但目录长上下文阶梯受分组开关控制。
 // 用于不经过 ModelPricingResolver 的计费路径。
 func (s *BillingService) CalculateCostForGroup(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, group *Group) (*CostBreakdown, error) {
-	return s.calculateCostInternalWithPolicy(model, tokens, rateMultiplier, serviceTier, nil, LongContextPricingEnabledForGroup(group))
+	return s.calculateCostInternalWithPolicyAt(model, tokens, rateMultiplier, serviceTier, nil, LongContextPricingEnabledForGroup(group), time.Now().UTC())
+}
+
+// CalculateCostForGroupAt 在指定计价时刻 at 计算费用（用于显式缓存创建等需要报价与结算同口径时点的场景）。
+func (s *BillingService) CalculateCostForGroupAt(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, group *Group, at time.Time) (*CostBreakdown, error) {
+	return s.calculateCostInternalWithPolicyAt(model, tokens, rateMultiplier, serviceTier, nil, LongContextPricingEnabledForGroup(group), at)
 }
 
 func (s *BillingService) calculateCostInternal(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, channelPricing *ChannelModelPricing) (*CostBreakdown, error) {
-	return s.calculateCostInternalWithPolicy(model, tokens, rateMultiplier, serviceTier, channelPricing, true)
+	return s.calculateCostInternalWithPolicyAt(model, tokens, rateMultiplier, serviceTier, channelPricing, true, time.Now().UTC())
 }
 
-func (s *BillingService) calculateCostInternalWithPolicy(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, channelPricing *ChannelModelPricing, longContextEnabled bool) (*CostBreakdown, error) {
+func (s *BillingService) calculateCostInternalWithPolicyAt(model string, tokens UsageTokens, rateMultiplier float64, serviceTier string, channelPricing *ChannelModelPricing, longContextEnabled bool, at time.Time) (*CostBreakdown, error) {
 	var pricing *ModelPricing
 	var err error
 	if channelPricing != nil {
 		pricing, err = s.GetModelPricingWithChannel(model, channelPricing)
 	} else {
-		pricing, err = s.GetModelPricing(model)
+		pricing, err = s.GetModelPricingAt(model, at)
 	}
 	if err != nil {
 		return nil, err
