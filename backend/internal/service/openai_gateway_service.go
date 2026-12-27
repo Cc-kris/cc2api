@@ -2769,7 +2769,7 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 			}
 			return apiKey, "apikey", nil
 		}
-		apiKey := account.GetOpenAIApiKey()
+		apiKey := account.GetOpenAIProtocolAPIKey()
 		if apiKey == "" {
 			return "", "", errors.New("api_key not found in credentials")
 		}
@@ -2958,12 +2958,23 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		originalModel = reqModel
 		ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	}
-	if ((account.Platform == PlatformKimi || account.Platform == PlatformZhipu) && !account.UsesNativeResponsesForDomesticProvider()) ||
-		(account.Platform == PlatformDeepSeek && !account.UsesNativeResponsesForDomesticProvider()) {
-		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
+	// 上游协议统一由 resolveUpstreamProtocolForRequest 判定（按模型分流或账号配置了
+	// credentials.protocol_rules 时按映射后的模型匹配规则，并结合模型协议目录）。
+	routingModel := upstreamRoutingModel(account, body, "")
+	upstreamProtocol, routeErr := s.resolveUpstreamProtocolForRequest(ctx, account, APIProtocolResponses, routingModel, body)
+	if routeErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": routeErr.Error(),
+			},
+		})
+		return nil, routeErr
 	}
-
-	if account.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(account.Extra) {
+	switch upstreamProtocol {
+	case APIProtocolAnthropic:
+		return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
+	case APIProtocolChatCompletions:
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body)
 	}
 	if account.IsOpenAIOAuthLike() {
@@ -8774,11 +8785,12 @@ func buildOpenAIResponsesURL(base string) string {
 	return buildOpenAIEndpointURL(base, "/v1/responses")
 }
 
-// buildOpenAIResponsesURLForPlatform 组装按平台区分的 Responses 端点。DeepSeek
-// 官方原生端点为 /responses（无 /v1），其余平台沿用 buildOpenAIResponsesURL。
+// buildOpenAIResponsesURLForPlatform 组装按平台区分的 Responses 端点。
+// 若 provider profile 声明了 ResponsesPath（如 DeepSeek 为 /responses），按该路径拼接；
+// 其余平台沿用 buildOpenAIResponsesURL。
 func buildOpenAIResponsesURLForPlatform(platform, base string) string {
-	if platform == PlatformDeepSeek {
-		return buildOpenAIEndpointURL(base, "/responses")
+	if profile := LookupProviderProfile(platform); profile != nil && profile.ResponsesPath != "" {
+		return buildOpenAIEndpointURL(base, profile.ResponsesPath)
 	}
 	return buildOpenAIResponsesURL(base)
 }

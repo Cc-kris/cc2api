@@ -3579,6 +3579,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := NormalizeHeaderOverrideCredentials(effectiveCredentials); err != nil {
 		return nil, err
 	}
+	if err := NormalizeProtocolRulesCredentials(effectiveCredentials); err != nil {
+		return nil, err
+	}
 	if err := NormalizeAndValidateAccountModelMapping(effectiveCredentials); err != nil {
 		return nil, err
 	}
@@ -3848,6 +3851,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err := NormalizeHeaderOverrideCredentials(effectiveCredentials); err != nil {
 			return nil, err
 		}
+		if err := NormalizeProtocolRulesCredentials(effectiveCredentials); err != nil {
+			return nil, err
+		}
 		if err := NormalizeAndValidateAccountModelMapping(effectiveCredentials); err != nil {
 			return nil, err
 		}
@@ -4039,6 +4045,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 	// 批量更新按 JSONB 顶层键合并，只校验本次增量。
 	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
+		return nil, err
+	}
+	if err := NormalizeProtocolRulesCredentials(input.Credentials); err != nil {
 		return nil, err
 	}
 	if len(input.AccountIDs) == 0 && input.Filters != nil {
