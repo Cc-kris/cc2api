@@ -438,7 +438,7 @@ func TestInflightReservation_MaxReservationCapsEstimateNotFixedCharge(t *testing
 	require.InDelta(t, 0.5, res.Amount(), 1e-12, "estimate capped by max_reservation_usd")
 	res.HandlerDone()
 
-	res, err = svc.ReserveFixedCharge(ctx, &User{ID: 1}, nil, nil, 3)
+	res, err = svc.ReserveFixedCharge(ctx, &User{ID: 1}, nil, nil, nil, 3)
 	require.NoError(t, err)
 	require.InDelta(t, 3, res.Amount(), 1e-12, "fixed charge is exact and not capped")
 	res.HandlerDone()

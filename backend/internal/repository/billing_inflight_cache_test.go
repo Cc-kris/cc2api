@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,7 +18,12 @@ import (
 )
 
 var inflightFixtureScripts = []*redis.Script{
-	reserveInflightBalanceScript, renewInflightBalanceScript, releaseInflightBalanceScript, deductBalanceScript,
+	reserveInflightBalanceScript,
+	renewInflightBalanceScript,
+	releaseInflightBalanceScript,
+	reserveInflightScopeScript,
+	releaseInflightScopeScript,
+	deductBalanceScript,
 }
 
 func newInflightTestEnv(t *testing.T, enabled bool, ttlSeconds int) (*miniredis.Miniredis, *billingCache, *service.BillingCacheService) {
@@ -351,17 +357,17 @@ func TestInflightReservation_FixedChargeRequiresCover(t *testing.T) {
 	user := &service.User{ID: 80}
 	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 0.03))
 
-	first, err := svc.ReserveFixedCharge(ctx, user, nil, nil, 0.025)
+	first, err := svc.ReserveFixedCharge(ctx, user, nil, nil, nil, 0.025)
 	require.NoError(t, err)
 	require.NotNil(t, first)
-	_, err = svc.ReserveFixedCharge(ctx, user, nil, nil, 0.025)
+	_, err = svc.ReserveFixedCharge(ctx, user, nil, nil, nil, 0.025)
 	require.ErrorIs(t, err, service.ErrInsufficientBalance)
 	first.HandlerDone()
 	require.Equal(t, int64(0), inflightCount(t, cache, user.ID))
 
 	// 没有在途请求时，金额超过余额也拒绝（与 ReserveInflight 的「首个请求总是放行」不同）。
 	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 0.02))
-	_, err = svc.ReserveFixedCharge(ctx, user, nil, nil, 0.025)
+	_, err = svc.ReserveFixedCharge(ctx, user, nil, nil, nil, 0.025)
 	require.ErrorIs(t, err, service.ErrInsufficientBalance)
 	require.Equal(t, int64(0), inflightCount(t, cache, user.ID))
 }
@@ -382,7 +388,7 @@ func TestInflightReservation_FixedChargeConcurrentAtomic(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			res, err := svc.ReserveFixedCharge(ctx, user, nil, nil, 0.025)
+			res, err := svc.ReserveFixedCharge(ctx, user, nil, nil, nil, 0.025)
 			if err != nil {
 				if !errors.Is(err, service.ErrInsufficientBalance) {
 					t.Errorf("unexpected error: %v", err)
@@ -405,20 +411,142 @@ func TestInflightReservation_FixedChargeConcurrentAtomic(t *testing.T) {
 	require.Equal(t, int64(0), inflightCount(t, cache, user.ID))
 }
 
-func TestInflightReservation_FixedChargeDisabledOrSubscriptionSkips(t *testing.T) {
+func TestInflightReservation_FixedChargeDisabledStillChecksAffordabilityAndSubscriptionNoLimitSkips(t *testing.T) {
 	_, cache, svc := newInflightTestEnv(t, false, 60)
 	ctx := context.Background()
 	user := &service.User{ID: 82}
 	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 0.01))
-	res, err := svc.ReserveFixedCharge(ctx, user, nil, nil, 1)
-	require.NoError(t, err, "disabled: admission is decided by CheckBillingEligibility only")
+	res, err := svc.ReserveFixedCharge(ctx, user, nil, nil, nil, 1)
+	require.ErrorIs(t, err, service.ErrInsufficientBalance, "V11-R07: 确定金额费用即使关闭在途预占也要校验余额覆盖")
 	require.Nil(t, res)
+
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 2.0))
+	res, err = svc.ReserveFixedCharge(ctx, user, nil, nil, nil, 1)
+	require.NoError(t, err)
+	require.Nil(t, res, "关闭在途预占且余额充足时不登记 Redis 预留")
 
 	_, cache2, svc2 := newInflightTestEnv(t, true, 60)
 	require.NoError(t, cache2.SetUserBalance(ctx, user.ID, 0))
 	group := &service.Group{ID: 2, SubscriptionType: service.SubscriptionTypeSubscription}
-	res, err = svc2.ReserveFixedCharge(ctx, user, group, &service.UserSubscription{ID: 2}, 1)
+	res, err = svc2.ReserveFixedCharge(ctx, user, nil, group, &service.UserSubscription{ID: 2}, 1)
 	require.NoError(t, err)
 	require.Nil(t, res)
 	require.Equal(t, int64(0), inflightCount(t, cache2, user.ID))
+}
+
+func TestInflightScopeReservation_ReturnsOthersAndReleases(t *testing.T) {
+	mr, cache, _ := newInflightTestEnv(t, true, 60)
+	ctx := context.Background()
+
+	others, err := cache.ReserveInflightScope(ctx, "apikey:7", "r1", 3, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, others)
+	others, err = cache.ReserveInflightScope(ctx, "apikey:7", "r2", 2, time.Minute)
+	require.NoError(t, err)
+	require.InDelta(t, 3, others, 1e-9, "返回登记前其他在途预留的合计")
+	others, err = cache.ReserveInflightScope(ctx, "sub:7", "r3", 5, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, others, "不同维度互不影响")
+
+	require.NoError(t, cache.ReleaseInflightScope(ctx, "apikey:7", "r1"))
+	require.NoError(t, cache.ReleaseInflightScope(ctx, "apikey:7", "r1"))
+	others, err = cache.ReserveInflightScope(ctx, "apikey:7", "r4", 1, time.Minute)
+	require.NoError(t, err)
+	require.InDelta(t, 2, others, 1e-9)
+
+	mr.FastForward(2 * time.Minute)
+	others, err = cache.ReserveInflightScope(ctx, "apikey:7", "r5", 1, time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, others, "过期预留不再计入")
+}
+
+func TestReserveFixedCharge_ConcurrentChargesAdmitOnlyWhatAPIKeyQuotaCovers(t *testing.T) {
+	_, cache, svc := newInflightTestEnv(t, true, 60)
+	ctx := context.Background()
+	user := &service.User{ID: 42}
+	apiKey := &service.APIKey{ID: 9, UserID: user.ID, Quota: 1.0}
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 100))
+
+	const n = 20
+	var admitted atomic.Int32
+	reservations := make(chan *service.InflightReservation, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			res, err := svc.ReserveFixedCharge(ctx, user, apiKey, nil, nil, 0.3)
+			if err != nil {
+				if !errors.Is(err, service.ErrAPIKeyQuotaExhausted) {
+					t.Errorf("unexpected error: %v", err)
+				}
+				return
+			}
+			admitted.Add(1)
+			reservations <- res
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(reservations)
+
+	require.Equal(t, int32(3), admitted.Load(), "Key 额度 1.0、每笔 0.3：同时在途的不超过 3 笔")
+	for res := range reservations {
+		res.Release()
+	}
+	zkey, _ := billingInflightScopeKeys("apikey:9")
+	remaining, err := cache.rdb.ZCard(ctx, zkey).Result()
+	require.NoError(t, err)
+	require.Zero(t, remaining)
+	require.Equal(t, int64(0), inflightCount(t, cache, user.ID))
+}
+
+func TestReserveFixedCharge_ConcurrentChargesAdmitOnlyWhatSubscriptionLimitCovers(t *testing.T) {
+	mr, cache, svc := newInflightTestEnv(t, true, 60)
+	ctx := context.Background()
+	user := &service.User{ID: 43}
+	daily := 1.0
+	group := &service.Group{ID: 55, SubscriptionType: service.SubscriptionTypeSubscription, DailyLimitUSD: &daily}
+	sub := &service.UserSubscription{ID: 77, UserID: user.ID, GroupID: group.ID}
+	mr.HSet(billingSubKey(user.ID, group.ID),
+		subFieldStatus, service.SubscriptionStatusActive,
+		subFieldExpiresAt, strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10),
+		subFieldDailyUsage, "0.1",
+	)
+
+	const n = 15
+	var admitted atomic.Int32
+	reservations := make(chan *service.InflightReservation, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			res, err := svc.ReserveFixedCharge(ctx, user, nil, group, sub, 0.3)
+			if err != nil {
+				if !errors.Is(err, service.ErrDailyLimitExceeded) {
+					t.Errorf("unexpected error: %v", err)
+				}
+				return
+			}
+			admitted.Add(1)
+			reservations <- res
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(reservations)
+
+	require.Equal(t, int32(3), admitted.Load(), "订阅日剩余 0.9、每笔 0.3：同时在途不超过 3 笔")
+	for res := range reservations {
+		res.Release()
+	}
+	zkey, _ := billingInflightScopeKeys("sub:77")
+	remaining, err := cache.rdb.ZCard(ctx, zkey).Result()
+	require.NoError(t, err)
+	require.Zero(t, remaining)
 }

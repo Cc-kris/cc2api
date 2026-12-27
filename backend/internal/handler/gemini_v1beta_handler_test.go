@@ -285,7 +285,7 @@ func TestGeminiV1BetaCompositeAntigravityRouteAC211(t *testing.T) {
 		concurrency, service.NewBillingService(cfg, nil), nil, billing, nil, upstream, &service.DeferredService{}, nil, nil, nil,
 		nil, settings, nil, nil, nil, nil, nil, nil, service.NewCompositeRouteResolver(routes))
 	ag := service.NewAntigravityGatewayService(repo, nil, nil, &service.AntigravityTokenProvider{}, nil, upstream, settings, nil)
-	h := ProvideGatewayHandler(gateway, nil, ag, nil, concurrency, billing, nil, &service.APIKeyService{}, nil, nil, nil, nil, cfg, settings, nil)
+	h := ProvideGatewayHandler(gateway, nil, ag, nil, concurrency, billing, nil, &service.APIKeyService{}, nil, nil, nil, nil, cfg, settings, nil, nil)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), key)

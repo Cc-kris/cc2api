@@ -151,13 +151,13 @@ func reserveInflightFixedCharge(
 	subscription *service.UserSubscription,
 	amount float64,
 ) (func(), error) {
-	if c == nil || c.Request == nil || billing == nil || apiKey == nil || apiKey.User == nil {
+	if c == nil || c.Request == nil || billing == nil || apiKey == nil || apiKey.User == nil || !billing.InflightReservationEnabled() {
 		return inflightNoop, nil
 	}
 	if service.InflightReservationFromContext(c.Request.Context()) != nil {
 		return inflightNoop, nil
 	}
-	res, err := billing.ReserveFixedCharge(c.Request.Context(), apiKey.User, apiKey.Group, subscription, amount)
+	res, err := billing.ReserveFixedCharge(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, amount)
 	if err != nil {
 		return inflightNoop, err
 	}

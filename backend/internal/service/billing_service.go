@@ -545,6 +545,23 @@ func (s *BillingService) initFallbackPricing() {
 
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+	return s.getFallbackPricingAt(model, time.Now().UTC())
+}
+
+func (s *BillingService) geminiFlashPromoOrStandardFallback(key string, at time.Time) *ModelPricing {
+	base := s.fallbackPrices[key]
+	if base == nil || isGeminiFlashPromoActiveAt(at) {
+		return base
+	}
+	// 2027-01-01 起 3.6/3.7/3.8 Flash 官方价恢复 $1.50 输入 / $7.50 输出 / $0.15 缓存读 per MTok。
+	restored := *base
+	restored.InputPricePerToken = 1.5e-6
+	restored.OutputPricePerToken = 7.5e-6
+	restored.CacheReadPricePerToken = 0.15e-6
+	return &restored
+}
+
+func (s *BillingService) getFallbackPricingAt(model string, at time.Time) *ModelPricing {
 	if isKimiK3Model(model) {
 		if price := s.fallbackPrices["kimi-k3"]; price != nil {
 			cloned := *price // prevent channel overrides from changing the shared card
@@ -625,13 +642,13 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		return s.fallbackPrices["gemini-3.1-pro"]
 	}
 	if strings.Contains(modelLower, "gemini-3.6-flash") || strings.Contains(modelLower, "gemini-3-6-flash") {
-		return s.fallbackPrices["gemini-3.6-flash"]
+		return s.geminiFlashPromoOrStandardFallback("gemini-3.6-flash", at)
 	}
 	if strings.Contains(modelLower, "gemini-3.7-flash") || strings.Contains(modelLower, "gemini-3-7-flash") {
-		return s.fallbackPrices["gemini-3.7-flash"]
+		return s.geminiFlashPromoOrStandardFallback("gemini-3.7-flash", at)
 	}
 	if strings.Contains(modelLower, "gemini-3.8-flash") || strings.Contains(modelLower, "gemini-3-8-flash") {
-		return s.fallbackPrices["gemini-3.8-flash"]
+		return s.geminiFlashPromoOrStandardFallback("gemini-3.8-flash", at)
 	}
 	// Cyber 变体不享受 Gemini 4 Argon 的优惠价，必须先于 "gemini-4-argon" 判。
 	if strings.Contains(modelLower, "gemini-4-argon-cyber") {
@@ -668,8 +685,30 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	return nil
 }
 
+// CacheStoragePricePerTokenHour 返回模型的显式上下文缓存存储单价（每 token 每小时，USD）。
+// 优先级：价格表（override_file 等）按确定性识别配置的值 > 内置型号价 > 内置 Pro/Flash 系列兜底价；
+// 均未命中返回 0。
+func (s *BillingService) CacheStoragePricePerTokenHour(model string) float64 {
+	return s.CacheStoragePricePerTokenHourAt(model, time.Now().UTC())
+}
+
+// CacheStoragePricePerTokenHourAt 返回指定时刻 at 的显式上下文缓存存储单价（每 token 每小时，USD）。
+func (s *BillingService) CacheStoragePricePerTokenHourAt(model string, at time.Time) float64 {
+	if s != nil && s.pricingService != nil {
+		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && pricing.CacheStorageCostPerTokenPerHour > 0 {
+			return pricing.CacheStorageCostPerTokenPerHour
+		}
+	}
+	return builtinGeminiCacheStoragePriceAt(model, at)
+}
+
 // GetModelPricing 获取模型价格配置
 func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
+	return s.GetModelPricingAt(model, time.Now().UTC())
+}
+
+// GetModelPricingAt 获取指定时刻 at 的模型价格配置（便于在优惠窗边界测试和历史时点复算）。
+func (s *BillingService) GetModelPricingAt(model string, at time.Time) (*ModelPricing, error) {
 	// 标准化模型名称（转小写）
 	model = strings.ToLower(model)
 
@@ -708,7 +747,7 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 	}
 
 	// 2. 使用硬编码回退价格
-	fallback := s.getFallbackPricing(model)
+	fallback := s.getFallbackPricingAt(model, at)
 	if fallback != nil {
 		log.Printf("[Billing] Using fallback pricing for model: %s", model)
 		return s.applyModelSpecificPricingPolicy(model, fallback), nil

@@ -377,7 +377,7 @@ func TestXSearch_InflightFixedChargeRejectsSecondConcurrentRequest(t *testing.T)
 	h := newXSearchInflightHandler(t, billing)
 
 	// 第一个 x_search 请求正在途（0.025）。
-	held, err := billing.ReserveFixedCharge(context.Background(), &service.User{ID: 38}, nil, nil, 0.025)
+	held, err := billing.ReserveFixedCharge(context.Background(), &service.User{ID: 38}, nil, nil, nil, 0.025)
 	require.NoError(t, err)
 	defer held.HandlerDone()
 
