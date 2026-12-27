@@ -334,3 +334,76 @@ func TestGrokBillingURLFollowsAccountBaseURL(t *testing.T) {
 		require.EqualError(t, err, "invalid base url: base URL rejected by URL security policy")
 	})
 }
+
+func TestBuildGrokVoiceURL(t *testing.T) {
+	t.Run("oauth CLI proxy and empty base fall back to official api.x.ai", func(t *testing.T) {
+		for _, base := range []string{"", xai.DefaultCLIBaseURL} {
+			account := &Account{
+				Platform:    PlatformGrok,
+				Type:        AccountTypeOAuth,
+				Credentials: map[string]any{"base_url": base},
+			}
+			for _, ep := range []string{"tts", "stt", "custom-voices", "realtime"} {
+				got, err := buildGrokVoiceURL(account, nil, ep)
+				require.NoError(t, err)
+				require.Equal(t, xai.DefaultBaseURL+"/"+ep, got)
+			}
+		}
+	})
+
+	t.Run("apikey CLI proxy falls back to official api.x.ai", func(t *testing.T) {
+		account := &Account{
+			Platform:    PlatformGrok,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"base_url": xai.DefaultCLIBaseURL},
+		}
+		got, err := buildGrokVoiceURL(account, nil, "tts")
+		require.NoError(t, err)
+		require.Equal(t, xai.DefaultBaseURL+"/tts", got)
+	})
+
+	t.Run("oauth untrusted custom relay falls back to api.x.ai while allowlisted relay is honored", func(t *testing.T) {
+		const relay = "https://relay.example.test/xai/v1"
+		account := &Account{
+			Platform:    PlatformGrok,
+			Type:        AccountTypeOAuth,
+			Credentials: map[string]any{"base_url": relay},
+		}
+		got, err := buildGrokVoiceURL(account, &config.Config{}, "tts")
+		require.NoError(t, err)
+		require.Equal(t, xai.DefaultBaseURL+"/tts", got)
+
+		cfg := &config.Config{}
+		cfg.Security.URLAllowlist.Enabled = true
+		cfg.Security.URLAllowlist.UpstreamHosts = []string{"relay.example.test"}
+		got, err = buildGrokVoiceURL(account, cfg, "tts")
+		require.NoError(t, err)
+		require.Equal(t, relay+"/tts", got)
+	})
+
+	t.Run("oauth regional api endpoint allowed under restrictive allowlist", func(t *testing.T) {
+		account := &Account{
+			Platform:    PlatformGrok,
+			Type:        AccountTypeOAuth,
+			Credentials: map[string]any{"base_url": "https://us-west-2.api.x.ai/v1"},
+		}
+		cfg := &config.Config{}
+		cfg.Security.URLAllowlist.Enabled = true
+		cfg.Security.URLAllowlist.UpstreamHosts = []string{"other.example.test"}
+		got, err := buildGrokVoiceURL(account, cfg, "realtime")
+		require.NoError(t, err)
+		require.Equal(t, "https://us-west-2.api.x.ai/v1/realtime", got)
+	})
+
+	t.Run("escapes custom voice path segments and rejects invalid paths", func(t *testing.T) {
+		account := &Account{Platform: PlatformGrok, Type: AccountTypeOAuth}
+		got, err := buildGrokVoiceURL(account, nil, "custom-voices/voice 1/audio")
+		require.NoError(t, err)
+		require.Equal(t, xai.DefaultBaseURL+"/custom-voices/voice%201/audio", got)
+
+		for _, bad := range []string{"", "  ", "custom-voices/../audio", "custom-voices/./audio", "custom-voices/a?b", "custom-voices/a#b"} {
+			_, err := buildGrokVoiceURL(account, nil, bad)
+			require.Error(t, err, "endpoint=%q", bad)
+		}
+	})
+}

@@ -618,6 +618,12 @@ type ClaudeUsage struct {
 	Speed string `json:"speed,omitempty"`
 }
 
+// AudioUsage carries Voice billing units (realtime minutes, TTS million chars, STT hours).
+type AudioUsage struct {
+	Mode            string  // realtime | tts | stt
+	DurationOrUnits float64 // minutes / million-chars / hours
+}
+
 // ForwardResult 转发结果
 type ForwardResult struct {
 	RequestID string
@@ -9734,6 +9740,32 @@ func isForcedUsageBillingRequestID(requestID string) bool {
 		}
 	}
 	return false
+}
+
+// StableGrokAudioBillingRequestID is the durable usage_logs / dedup key for
+// one Grok Voice HTTP call (TTS / STT).
+func StableGrokAudioBillingRequestID(upstreamRequestID string) string {
+	upstreamRequestID = strings.TrimSpace(upstreamRequestID)
+	if strings.HasPrefix(upstreamRequestID, "grok_audio:") {
+		return upstreamRequestID
+	}
+	if upstreamRequestID == "" {
+		upstreamRequestID = generateRequestID()
+	}
+	return "grok_audio:" + upstreamRequestID
+}
+
+// StableGrokRealtimeBillingRequestID is the durable usage_logs / dedup key for
+// one Grok Voice Realtime WebSocket session.
+func StableGrokRealtimeBillingRequestID(sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if strings.HasPrefix(sessionID, "grok_realtime:") {
+		return sessionID
+	}
+	if sessionID == "" {
+		sessionID = generateRequestID()
+	}
+	return "grok_realtime:" + sessionID
 }
 
 func resolveUsageBillingRequestID(ctx context.Context, upstreamRequestID string) string {

@@ -398,3 +398,113 @@ func TestGatewayRoutesRootModelRetrieveRejectsUnauthenticatedLikeV1(t *testing.T
 		require.Contains(t, w.Body.String(), "authentication_error", path)
 	}
 }
+
+func TestGatewayRoutesGrokVoiceAndCustomVoiceCRUDPathsAreRegistered(t *testing.T) {
+	router := newGatewayRoutesTestRouterForPlatform(service.PlatformGrok)
+	registered := make(map[string]bool)
+	for _, route := range router.Routes() {
+		registered[route.Method+" "+route.Path] = true
+	}
+	for _, route := range []string{
+		"POST /v1/tts",
+		"POST /v1/stt",
+		"POST /v1/custom-voices",
+		"GET /v1/custom-voices",
+		"GET /v1/custom-voices/:voice_id",
+		"PUT /v1/custom-voices/:voice_id",
+		"PATCH /v1/custom-voices/:voice_id",
+		"DELETE /v1/custom-voices/:voice_id",
+		"GET /v1/custom-voices/:voice_id/audio",
+		"POST /v1/custom-voices/:voice_id/audio",
+		"GET /v1/realtime",
+		"POST /tts",
+		"POST /stt",
+		"POST /custom-voices",
+		"GET /custom-voices",
+		"GET /custom-voices/:voice_id",
+		"PUT /custom-voices/:voice_id",
+		"PATCH /custom-voices/:voice_id",
+		"DELETE /custom-voices/:voice_id",
+		"GET /custom-voices/:voice_id/audio",
+		"POST /custom-voices/:voice_id/audio",
+		"GET /realtime",
+	} {
+		require.True(t, registered[route], "%s should be registered", route)
+	}
+}
+
+func TestGrokCustomVoiceEndpointUsesRouteTemplateNotRawPath(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	var got string
+	capture := func(c *gin.Context) {
+		got = grokCustomVoiceEndpoint(c)
+		c.Status(http.StatusOK)
+	}
+	router.GET("/v1/custom-voices/:voice_id/audio", capture)
+	router.POST("/v1/custom-voices/:voice_id/audio", capture)
+	router.GET("/v1/custom-voices/:voice_id", capture)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{method: http.MethodGet, path: "/v1/custom-voices/voice-123", want: "custom-voices/voice-123"},
+		{method: http.MethodGet, path: "/v1/custom-voices/voice-123/audio", want: "custom-voices/voice-123/audio"},
+		{method: http.MethodPost, path: "/v1/custom-voices/voice-123/audio", want: "custom-voices/voice-123/audio"},
+		// A voice literally named "audio" matches /:voice_id, not /:voice_id/audio.
+		{method: http.MethodGet, path: "/v1/custom-voices/audio", want: "custom-voices/audio"},
+		{method: http.MethodGet, path: "/v1/custom-voices/audio/audio", want: "custom-voices/audio/audio"},
+	} {
+		got = ""
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, "path=%s", tc.path)
+		require.Equal(t, tc.want, got, "path=%s", tc.path)
+	}
+}
+
+func TestGatewayRoutesGrokVoiceRejectsNonGrokAndPreservesSeedance(t *testing.T) {
+	for _, platform := range []string{service.PlatformOpenAI, service.PlatformSeedace, service.PlatformAnthropic} {
+		router := newGatewayRoutesTestRouterForPlatform(platform)
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/v1/tts"},
+			{http.MethodPost, "/v1/stt"},
+			{http.MethodGet, "/v1/custom-voices"},
+			{http.MethodPost, "/v1/custom-voices"},
+			{http.MethodGet, "/v1/custom-voices/audio"},
+			{http.MethodGet, "/v1/custom-voices/v1/audio"},
+			{http.MethodDelete, "/v1/custom-voices/v1"},
+			{http.MethodGet, "/v1/realtime"},
+			{http.MethodPost, "/tts"},
+			{http.MethodPost, "/stt"},
+			{http.MethodGet, "/custom-voices"},
+			{http.MethodGet, "/realtime"},
+		} {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+			require.Equal(t, http.StatusNotFound, w.Code, "platform=%s %s %s body=%s", platform, tc.method, tc.path, w.Body.String())
+			require.Contains(t, w.Body.String(), "not_found_error")
+		}
+	}
+
+	// Regression: Seedance video routes remain unaffected.
+	seedanceRouter := newGatewayRoutesTestRouterForPlatform(service.PlatformSeedace)
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/v1/video/generations"},
+		{http.MethodGet, "/v1/video/generations/task-123"},
+	} {
+		w := httptest.NewRecorder()
+		seedanceRouter.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, "%s %s", tc.method, tc.path)
+		require.Contains(t, w.Body.String(), "Seedace video service is unavailable")
+	}
+}

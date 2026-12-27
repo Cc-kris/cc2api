@@ -407,6 +407,7 @@ type OpenAIForwardResult struct {
 	VideoResolution       string
 	VideoDurationSeconds  int
 	WebSearchCalls        int
+	AudioUsage            *AudioUsage
 	AuxiliaryUsages       []OpenAIAuxiliaryUsage
 	GrokMediaResponseBody []byte
 	GrokMediaStatusCode   int
@@ -9356,7 +9357,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	} else {
 		multiplier = s.usageRateMultiplier(ctx, apiKey, user.ID)
 	}
-	// 图片/视频倍率基于不含高峰的基础倍率；高峰只乘入文本 token 倍率，且不作用于报价固定的搜索计费。
+	// 图片/视频/音频倍率基于不含高峰的基础倍率；高峰只乘入文本 token 倍率，且不作用于报价固定的搜索计费。
+	baseMultiplier := multiplier
 	imageMultiplier := resolveImageRateMultiplier(apiKey, multiplier)
 	videoMultiplier := resolveVideoRateMultiplier(apiKey, multiplier)
 	if !standaloneSearch && input.AlphaSearchQuote == nil {
@@ -9411,7 +9413,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		quotedCost := input.AlphaSearchQuote.cost
 		cost = &quotedCost
 	} else {
-		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier, account.IsGrok())
+		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier, account.IsGrok(), baseMultiplier)
 		if err != nil {
 			if nativeSearch || input.grokVideoSettlementID != "" || errors.Is(err, errGrokMediaPricingUnavailable) || !isUsagePricingUnavailableError(err) {
 				return err
@@ -9535,7 +9537,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.ActualCost = cost.ActualCost
 		usageLog.LongContextBillingApplied = cost.LongContextBillingApplied
 	}
-	if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
+	if result.AudioUsage != nil {
+		usageLog.RateMultiplier = baseMultiplier
+	} else if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = videoMultiplier
 	} else if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = imageMultiplier
@@ -9598,9 +9602,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	)
 	if !standaloneSearch {
 		pricingResolver, pricingSettings := s.resolver, s.settingService
-		if input.AlphaSearchQuote != nil {
-			// Snapshot the realized per-call price. Model/channel pricing, including v2,
-			// must not replace a charge that was already admitted.
+		if input.AlphaSearchQuote != nil || result.AudioUsage != nil {
+			// Snapshot the realized per-call/audio price. Model/channel pricing, including v2,
+			// must not replace an admitted search quote or explicit group audio charge.
 			pricingResolver, pricingSettings = nil, nil
 		}
 		pricingContext, pricingErr := ResolveLegacySalesPricingContext(
@@ -9775,6 +9779,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	tokens UsageTokens,
 	serviceTier string,
 	grokAccount bool,
+	audioMultiplierOpt ...float64,
 ) (*CostBreakdown, error) {
 	if result != nil && result.WebSearchCalls > 0 {
 		// Codex alpha/search 网页搜索按次计费：显式搜索次数 × 单次价 × 分组倍率。
@@ -9788,6 +9793,14 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 			return nil, err
 		}
 		return s.billingService.CalculateWebSearchCostAtPrice(result.WebSearchCalls, price, multiplier), nil
+	}
+	if result != nil && result.AudioUsage != nil {
+		audioMultiplier := multiplier
+		if len(audioMultiplierOpt) > 0 {
+			audioMultiplier = audioMultiplierOpt[0]
+		}
+		cfg := groupAudioPriceConfigFromAPIKey(apiKey)
+		return s.billingService.CalculateAudioCost(result.AudioUsage.Mode, result.AudioUsage.DurationOrUnits, cfg, audioMultiplier), nil
 	}
 	billingModel := firstUsageBillingModel(billingModels)
 	// Final forwarded effort selects the reasoning-effort multiplier (V09-R10).

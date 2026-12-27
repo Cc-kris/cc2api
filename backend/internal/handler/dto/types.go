@@ -130,8 +130,11 @@ type Group struct {
 	VideoRateMultiplier  float64                       `json:"video_rate_multiplier"`
 	VideoPrice480P       *float64                      `json:"video_price_480p"`
 	VideoPrice720P       *float64                      `json:"video_price_720p"`
-	VideoPrice1080P      *float64                      `json:"video_price_1080p"`
-	VideoModelPrices     map[string]map[string]float64 `json:"video_model_prices,omitempty"`
+	VideoPrice1080P              *float64                      `json:"video_price_1080p"`
+	VideoModelPrices             map[string]map[string]float64 `json:"video_model_prices,omitempty"`
+	AudioRealtimePricePerMin     *float64                      `json:"audio_realtime_price_per_min"`
+	AudioTtsPricePerMillionChars *float64                      `json:"audio_tts_price_per_million_chars"`
+	AudioSttPricePerHour         *float64                      `json:"audio_stt_price_per_hour"`
 
 	// Claude Code 客户端限制
 	ClaudeCodeOnly  bool   `json:"claude_code_only"`
