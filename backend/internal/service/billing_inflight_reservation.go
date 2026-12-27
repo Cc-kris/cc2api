@@ -61,9 +61,17 @@ type InflightScopeReservationRenewer interface {
 }
 
 // InflightBalanceCoveredReserver 可选：确定金额费用的预占，即使没有在途预占也要求
-// balance - sum(在途) >= amount（ReserveFixedCharge 使用）。
+// balance - sum(在途) >= amount（ReserveFixedCharge 兼容回退使用）。
 type InflightBalanceCoveredReserver interface {
 	ReserveInflightBalanceCovered(ctx context.Context, userID int64, requestID string, amount, balance float64, ttl time.Duration) (bool, float64, error)
+}
+
+// InflightBalancePendingReserver 确定金额费用的先登记后核验余额预占接口：
+// 原子清理过期成员并登记本次预留，返回登记前其他在途预留合计 pendingBefore，
+// 调用方随后读取权威余额比较 pendingBefore + amount <= balance（不足立即 Release），
+// 消除“先读旧余额 → 他人扣款释放 → Lua 见旧余额 + 少 pending”的并发覆盖窗口。
+type InflightBalancePendingReserver interface {
+	ReserveInflightBalancePending(ctx context.Context, userID int64, requestID string, amount float64, ttl time.Duration) (float64, error)
 }
 
 const (
@@ -353,11 +361,13 @@ func (s *BillingCacheService) ReserveInflight(ctx context.Context, user *User, g
 
 // ReserveFixedCharge 为扣费前即可确定金额的费用（倍率后 USD，如显式缓存存储费、x_search、Seedance 视频）做准入并登记在途预占。
 //
-// 余额模式要求缓存余额覆盖 amount 及用户的其他在途预留（Lua 内原子 ReserveInflightBalanceCovered 判定）；
-// 订阅模式要求日 / 周 / 月剩余额度覆盖 amount；API Key 总额度与限速窗口同样叠加 amount。
-// 订阅与 API Key 的用量取库中权威值，并叠加同一订阅 / Key 上其他在途预留：先登记本次预留再读用量，
-// 并发的两笔费用中后读用量的一方必然看到另一方（预留或已落库的扣费）；任一维度校验或 Redis 预留失败时
-// fail-close 返回错误并释放已登记的所有预留。
+// 并发一致性策略（余额、订阅、API Key 三维度统一「先原子登记本次预留，再读权威状态校验覆盖」）：
+//   - 余额模式：先在 Redis 原子登记本次预留并取得登记前在途合计 pendingBefore，再读取权威余额校验
+//     pendingBefore + amount <= balance（不足立即释放），彻底消除旧余额快照被并发扣款穿透的窗口；
+//   - 订阅模式：先登记 sub:{id} 预留再读权威订阅用量校验日 / 周 / 月剩余额度；
+//   - API Key：先登记 apikey:{id} 预留再读权威 Key 用量校验总额度与限速窗口；
+//   - 显式启用在途预留时，缺失所需缓存接口、Redis 写结果不确定（超时/网络错/解析错）或权威读失败一律
+//     fail-close 返回错误，并对已分配 requestID 的全部维度（含当前不确定失败维度）执行独立 2s 超时幂等补偿释放。
 // 成功返回的句柄自动启动余额与 scope 维度续期，调用方须在 handler 结束时调用 HandlerDone，预留在计费任务落库后释放。
 // 须在 CheckBillingEligibility 通过后调用；简易模式不校验。
 func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User, apiKey *APIKey, group *Group, subscription *UserSubscription, amount float64) (*InflightReservation, error) {
@@ -372,33 +382,142 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 		return nil, nil
 	}
 	subscriptionBill := group != nil && group.IsSubscriptionType() && subscription != nil
+	needSubScope := subscriptionBill && (group.HasDailyLimit() || group.HasWeeklyLimit() || group.HasMonthlyLimit())
+	needAPIKeyScope := apiKey != nil && (apiKey.Quota > 0 || apiKey.HasRateLimits())
+
+	cfg, inflightEnabled := s.inflightReservationConfig()
+	if !inflightEnabled {
+		// 未启用在途预占时仍同步校验三维度可用额度覆盖 amount，不登记 Redis 预留。
+		if !subscriptionBill {
+			balance, err := s.readFixedChargeAuthoritativeBalance(ctx, user.ID)
+			if err != nil {
+				return nil, ErrBillingServiceUnavailable.WithCause(err)
+			}
+			if QuantizeUsageBillingAmount(amount) > QuantizeUsageBillingAmount(balance) {
+				return nil, ErrInsufficientBalance
+			}
+		}
+		if subscriptionBill {
+			if err := s.checkFixedChargeSubscription(ctx, user.ID, group, amount); err != nil {
+				return nil, err
+			}
+		}
+		if apiKey != nil {
+			if err := s.checkFixedChargeAPIKey(ctx, apiKey, amount); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+
+	// 显式启用预留时，缺失必要缓存接口必须 fail-close，绝不静默降级为无预留放行。
+	var (
+		rc              InflightBalanceReservationCache
+		pendingReserver InflightBalancePendingReserver
+		coveredReserver InflightBalanceCoveredReserver
+		sc              InflightScopeReservationCache
+	)
 	if !subscriptionBill {
-		balance, err := s.GetUserBalance(ctx, user.ID)
-		if err != nil {
-			return nil, ErrBillingServiceUnavailable.WithCause(err)
+		var ok bool
+		rc, ok = s.cache.(InflightBalanceReservationCache)
+		if !ok || rc == nil {
+			return nil, ErrBillingServiceUnavailable
 		}
-		if balance < amount {
-			return nil, ErrInsufficientBalance
+		pendingReserver, _ = s.cache.(InflightBalancePendingReserver)
+		coveredReserver, _ = s.cache.(InflightBalanceCoveredReserver)
+		if pendingReserver == nil && coveredReserver == nil {
+			return nil, ErrBillingServiceUnavailable
 		}
 	}
-	// 先不启动续期协程，待所有适用维度预留与校验全部通过后再统一启动，避免并发写 scopes 及提前启协程。
-	res, err := s.reserveInflight(ctx, user, group, subscription, amount, false, false, true, true)
-	if err != nil {
-		return nil, err
+	if needSubScope || needAPIKeyScope {
+		var ok bool
+		sc, ok = s.cache.(InflightScopeReservationCache)
+		if !ok || sc == nil {
+			return nil, ErrBillingServiceUnavailable
+		}
 	}
+
+	ttl := s.inflightReservationTTL(cfg)
+	var res *InflightReservation
+	ensureRes := func() *InflightReservation {
+		if res == nil {
+			res = &InflightReservation{userID: user.ID, requestID: uuid.NewString(), amount: amount, ttl: ttl}
+			res.refs.Store(1)
+		}
+		return res
+	}
+
+	var balancePendingBefore float64
+	usedPendingBalance := false
+	if !subscriptionBill {
+		r := ensureRes()
+		r.cache = rc
+		reserveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inflightReservationReserveTimeout)
+		if pendingReserver != nil {
+			usedPendingBalance = true
+			pending, err := pendingReserver.ReserveInflightBalancePending(reserveCtx, user.ID, r.requestID, amount, ttl)
+			cancel()
+			if err != nil || math.IsNaN(pending) || math.IsInf(pending, 0) || pending < 0 {
+				logger.LegacyPrintf("service.billing_cache", "Error: fixed-charge balance reservation uncertain/failed for user %d (fail-closed, compensating release): err=%v pending=%.8f", user.ID, err, pending)
+				r.Release()
+				if err != nil {
+					return nil, ErrBillingServiceUnavailable.WithCause(err)
+				}
+				return nil, ErrBillingServiceUnavailable
+			}
+			balancePendingBefore = pending
+		} else {
+			cancel()
+			balance, balErr := s.readFixedChargeAuthoritativeBalance(ctx, user.ID)
+			if balErr != nil {
+				return nil, ErrBillingServiceUnavailable.WithCause(balErr)
+			}
+			if QuantizeUsageBillingAmount(amount) > QuantizeUsageBillingAmount(balance) {
+				return nil, ErrInsufficientBalance
+			}
+			covCtx, covCancel := context.WithTimeout(context.WithoutCancel(ctx), inflightReservationReserveTimeout)
+			allowed, inflight, err := coveredReserver.ReserveInflightBalanceCovered(covCtx, user.ID, r.requestID, amount, balance, ttl)
+			covCancel()
+			if err != nil {
+				logger.LegacyPrintf("service.billing_cache", "Error: fixed-charge covered balance reservation failed for user %d (fail-closed, compensating release): %v", user.ID, err)
+				r.Release()
+				return nil, ErrBillingServiceUnavailable.WithCause(err)
+			}
+			if !allowed {
+				logger.LegacyPrintf("service.billing_cache", "inflight reservation rejected: user=%d balance=%.8f inflight=%.8f estimate=%.8f", user.ID, balance, inflight, amount)
+				return nil, ErrInsufficientBalance
+			}
+		}
+	}
+
 	var subscriptionPending, apiKeyPending float64
-	if subscriptionBill && (group.HasDailyLimit() || group.HasWeeklyLimit() || group.HasMonthlyLimit()) {
-		res, subscriptionPending, err = s.reserveInflightScope(ctx, res, user.ID, inflightSubscriptionScope(subscription.ID), amount)
+	var err error
+	if needSubScope {
+		res, subscriptionPending, err = s.reserveInflightScope(ctx, ensureRes(), sc, inflightSubscriptionScope(subscription.ID), amount)
 		if err != nil {
 			res.Release()
 			return nil, err
 		}
 	}
-	if apiKey != nil && (apiKey.Quota > 0 || apiKey.HasRateLimits()) {
-		res, apiKeyPending, err = s.reserveInflightScope(ctx, res, user.ID, inflightAPIKeyScope(apiKey.ID), amount)
+	if needAPIKeyScope {
+		res, apiKeyPending, err = s.reserveInflightScope(ctx, ensureRes(), sc, inflightAPIKeyScope(apiKey.ID), amount)
 		if err != nil {
 			res.Release()
 			return nil, err
+		}
+	}
+
+	// 所有适用维度均已原子登记预留后再读取权威余额/用量，确保后读方必然观测到并发请求（在途预留或已落库扣款）。
+	if usedPendingBalance {
+		balance, balErr := s.readFixedChargeAuthoritativeBalance(ctx, user.ID)
+		if balErr != nil {
+			res.Release()
+			return nil, ErrBillingServiceUnavailable.WithCause(balErr)
+		}
+		if QuantizeUsageBillingAmount(balancePendingBefore+amount) > QuantizeUsageBillingAmount(balance) {
+			logger.LegacyPrintf("service.billing_cache", "inflight reservation rejected: user=%d balance=%.8f inflight=%.8f estimate=%.8f", user.ID, balance, balancePendingBefore, amount)
+			res.Release()
+			return nil, ErrInsufficientBalance
 		}
 	}
 	if subscriptionBill {
@@ -419,6 +538,15 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 	return res, nil
 }
 
+// readFixedChargeAuthoritativeBalance 读取确定金额费用核验所用的权威余额：
+// 接入 userRepo 时直读库中权威余额，避免读到过期的缓存余额快照；未接入时回退到缓存读取。
+func (s *BillingCacheService) readFixedChargeAuthoritativeBalance(ctx context.Context, userID int64) (float64, error) {
+	if s.userRepo != nil {
+		return s.getUserBalanceFromDB(ctx, userID)
+	}
+	return s.GetUserBalance(ctx, userID)
+}
+
 // inflightSubscriptionScope / inflightAPIKeyScope 是订阅 / API Key 维度在途预留的 scope 名。
 func inflightSubscriptionScope(subscriptionID int64) string {
 	return "sub:" + strconv.FormatInt(subscriptionID, 10)
@@ -428,39 +556,23 @@ func inflightAPIKeyScope(apiKeyID int64) string {
 	return "apikey:" + strconv.FormatInt(apiKeyID, 10)
 }
 
-// reserveInflightScope 在 scope 维度为 amount 登记在途预留并挂到 res 上（res 为 nil 时新建句柄），
-// 返回句柄与登记前该 scope 下其他在途预留的合计。
-// 开关关闭或缓存未实现 InflightScopeReservationCache 时不登记；Redis 执行失败或返回非法金额时 fail-close 返回错误。
-func (s *BillingCacheService) reserveInflightScope(ctx context.Context, res *InflightReservation, userID int64, scope string, amount float64) (*InflightReservation, float64, error) {
-	cfg, ok := s.inflightReservationConfig()
-	if !ok {
-		return res, 0, nil
-	}
-	sc, ok := s.cache.(InflightScopeReservationCache)
-	if !ok || sc == nil {
-		return res, 0, nil
-	}
-	if res == nil {
-		ttl := s.inflightReservationTTL(cfg)
-		res = &InflightReservation{userID: userID, requestID: uuid.NewString(), amount: amount, ttl: ttl}
-		res.refs.Store(1)
-	}
+// reserveInflightScope 在 scope 维度为 amount 登记在途预留并挂到 res 上，返回登记前该 scope 下其他在途预留的合计。
+// 在调用 Redis 前即将 scope 登记到 res.scopes，确保 Redis 写结果不确定（超时/解析错/网络错）时，
+// 上层 res.Release() 会一并对该失败维度执行独立 2s 超时的幂等补偿释放，杜绝悬空预留。
+func (s *BillingCacheService) reserveInflightScope(ctx context.Context, res *InflightReservation, sc InflightScopeReservationCache, scope string, amount float64) (*InflightReservation, float64, error) {
+	res.scopeCache = sc
+	res.scopes = append(res.scopes, scope)
 	reserveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inflightReservationReserveTimeout)
 	pending, err := sc.ReserveInflightScope(reserveCtx, scope, res.requestID, amount, res.ttl)
 	cancel()
 	if err != nil {
-		logger.LegacyPrintf("service.billing_cache", "Error: inflight scope reservation failed for %s (fail-closed): %v", scope, err)
+		logger.LegacyPrintf("service.billing_cache", "Error: inflight scope reservation failed for %s (fail-closed, compensating release): %v", scope, err)
 		return res, 0, ErrBillingServiceUnavailable.WithCause(err)
 	}
 	if math.IsNaN(pending) || math.IsInf(pending, 0) || pending < 0 {
-		logger.LegacyPrintf("service.billing_cache", "Error: invalid inflight scope pending amount %.8f for %s (fail-closed)", pending, scope)
-		relCtx, relCancel := context.WithTimeout(context.Background(), inflightReservationReleaseTimeout)
-		_ = sc.ReleaseInflightScope(relCtx, scope, res.requestID)
-		relCancel()
+		logger.LegacyPrintf("service.billing_cache", "Error: invalid inflight scope pending amount %.8f for %s (fail-closed, compensating release)", pending, scope)
 		return res, 0, ErrBillingServiceUnavailable
 	}
-	res.scopeCache = sc
-	res.scopes = append(res.scopes, scope)
 	return res, pending, nil
 }
 

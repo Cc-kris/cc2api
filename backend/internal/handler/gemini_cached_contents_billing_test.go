@@ -310,10 +310,13 @@ type cachedBillingUsageRepo struct {
 	service.UsageLogRepository
 	mu          sync.Mutex
 	logs        []*service.UsageLog
+	seenKeys    map[string]struct{}
 	failNext    int
 	createCalls int
 }
 
+// Create 真实模拟生产 usage_logs 唯一约束 ON CONFLICT (request_id, api_key_id) DO NOTHING：
+// 若先写入了同键的 actual_cost=0 占位行，后续重试将因冲突被静默忽略。
 func (r *cachedBillingUsageRepo) Create(_ context.Context, log *service.UsageLog) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -322,7 +325,18 @@ func (r *cachedBillingUsageRepo) Create(_ context.Context, log *service.UsageLog
 		r.failNext--
 		return false, errors.New("transient usage db write error")
 	}
-	r.logs = append(r.logs, log)
+	if log != nil && log.RequestID != "" {
+		if r.seenKeys == nil {
+			r.seenKeys = map[string]struct{}{}
+		}
+		key := fmt.Sprintf("%s#%d", log.RequestID, log.APIKeyID)
+		if _, dup := r.seenKeys[key]; dup {
+			return false, nil
+		}
+		r.seenKeys[key] = struct{}{}
+	}
+	cp := *log
+	r.logs = append(r.logs, &cp)
 	return true, nil
 }
 
@@ -351,13 +365,14 @@ func (r *cachedBillingUsageRepo) totals() []float64 {
 }
 
 type cachedBillingEnv struct {
-	h        *GatewayHandler
-	repo     *cachedBillingRepo
-	upstream *cachedBillingUpstream
-	userRepo *cachedBillingUserRepo
-	usage    *cachedBillingUsageRepo
-	apiKey   *service.APIKey
-	group    *service.Group
+	h         *GatewayHandler
+	repo      *cachedBillingRepo
+	upstream  *cachedBillingUpstream
+	userRepo  *cachedBillingUserRepo
+	applyRepo *cachedBillingRetryApplyRepo
+	usage     *cachedBillingUsageRepo
+	apiKey    *service.APIKey
+	group     *service.Group
 	// accounts 是调度快照桩直接返回的账号对象，测试可改其凭据。
 	accounts map[int64]*service.Account
 }
@@ -391,11 +406,12 @@ func newCachedBillingEnv(t *testing.T, balance float64, accountIDs ...int64) *ca
 		scheduled = append(scheduled, account)
 	}
 	userRepo := &cachedBillingUserRepo{balance: balance}
+	applyRepo := &cachedBillingRetryApplyRepo{}
 	usage := &cachedBillingUsageRepo{}
 	bcs := service.NewBillingCacheService(nil, userRepo, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(bcs.Stop)
 	snapshot := service.NewSchedulerSnapshotService(&fakeSchedulerCache{accounts: scheduled}, nil, nil, nil, nil)
-	gw := service.NewGatewayService(nil, &fakeGroupRepo{group: group}, usage, nil, userRepo, nil, nil, nil, cfg, snapshot, nil,
+	gw := service.NewGatewayService(nil, &fakeGroupRepo{group: group}, usage, applyRepo, userRepo, nil, nil, nil, cfg, snapshot, nil,
 		billing, nil, &service.BillingCacheService{}, nil, nil, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	upstream := &cachedBillingUpstream{}
 	compat := service.NewGeminiMessagesCompatService(&cachedBillingAccountRepo{accounts: accounts}, nil, nil, nil, nil, nil, upstream, nil, cfg)
@@ -408,7 +424,7 @@ func newCachedBillingEnv(t *testing.T, balance float64, accountIDs ...int64) *ca
 	}
 	apiKey := &service.APIKey{ID: 7, UserID: 3, GroupID: &groupID, Group: group, Status: service.StatusActive,
 		User: &service.User{ID: 3, Concurrency: 10, Balance: balance}}
-	return &cachedBillingEnv{h: h, repo: repo, upstream: upstream, userRepo: userRepo, usage: usage, apiKey: apiKey, group: group, accounts: accounts}
+	return &cachedBillingEnv{h: h, repo: repo, upstream: upstream, userRepo: userRepo, applyRepo: applyRepo, usage: usage, apiKey: apiKey, group: group, accounts: accounts}
 }
 
 // TestGeminiExplicitCacheExclusions_FiltersUnsupportedAccountsFromSnapshot 候选过滤直接按快照里的凭据判定：
@@ -487,6 +503,7 @@ func TestGeminiCachedContentsPatch_UsesChannelUsageRecordedAtCreate(t *testing.T
 	require.NotNil(t, usageLog.ChannelID)
 	require.Equal(t, int64(5), *usageLog.ChannelID)
 	require.True(t, strings.HasPrefix(usageLog.RequestID, "gcache:patch:abc:"), usageLog.RequestID)
+	require.LessOrEqual(t, len(usageLog.RequestID), 64, "PATCH request_id 不得超过 usage_logs.request_id VARCHAR(64) 上限")
 }
 
 func cachedBillingCreateBody(expire time.Time) string {
@@ -704,20 +721,21 @@ func TestGeminiCachedContentsPatch_ConcurrentUpdateConflictsAndKeepsUpstreamInSy
 	require.InDelta(t, cachedBillingTokens*cachedBillingStoragePrice, totals[0], cachedBillingTokens*cachedBillingStoragePrice*time.Minute.Hours(), "只收推进的 1 小时")
 }
 
-// 上游已修改但本地写回失败：不计费并保留修改意图；租约内的修改返回 409，
-// 租约过期后后台恢复把上游有效期回滚到修改前的到期时间并清除意图。
-func TestGeminiCachedContentsPatch_CommitFailureRollsBackUpstreamWithoutCharge(t *testing.T) {
+// P0-03: 上游 PATCH 成功后先同步计费落账，计费失败时绝不提交本地 expiry 且保留修改意图（不写 0 金额占位日志）；
+// 租约内的并发修改返回 409，租约过期后后台恢复把上游有效期回滚到修改前的到期时间并清除意图。
+func TestGeminiCachedContentsPatch_BillingFailureKeepsMutationAndRollsBackWithoutCharge(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	baseline := time.Now().Add(time.Hour)
 	env.seed(baseline)
-	env.repo.failCommit = true
+	env.applyRepo.failNext = 2 // 首次 + 立即同步重试均失败
 
 	require.Equal(t, http.StatusInternalServerError, env.patch().Code)
 	require.Equal(t, 1, env.upstream.methodCalls(http.MethodPatch))
-	require.True(t, env.repo.pendingMutation(100), "上游可能已修改：保留修改意图")
-	require.Empty(t, env.usage.totals(), "未提交的修改不收费")
+	require.True(t, env.repo.pendingMutation(100), "计费失败不得清空 lease，必须保留修改意图待恢复")
+	require.True(t, env.repo.records["abc"].ExpireTime.Equal(baseline), "计费失败不得推进本地到期时间")
+	require.Empty(t, env.usage.totals(), "扣费失败绝不写入 actual_cost=0 占位日志")
 
-	env.repo.failCommit = false
+	env.applyRepo.failNext = 0
 	require.Equal(t, http.StatusConflict, env.patch().Code, "租约内的修改被拒绝")
 	require.Equal(t, 1, env.upstream.methodCalls(http.MethodPatch))
 
@@ -737,9 +755,9 @@ func TestGeminiCachedContentsPatch_StaleMutationRolledBackBeforeNextUpdate(t *te
 	env := newCachedBillingEnv(t, 1000, 900)
 	baseline := time.Now().Add(time.Hour)
 	env.seed(baseline)
-	env.repo.failCommit = true
+	env.applyRepo.failNext = 2
 	require.Equal(t, http.StatusInternalServerError, env.patch().Code)
-	env.repo.failCommit = false
+	env.applyRepo.failNext = 0
 	env.repo.expireLease(100)
 
 	rec := env.patch()
@@ -832,39 +850,28 @@ func (r *cachedBillingRetryApplyRepo) Apply(_ context.Context, cmd *service.Usag
 	return &service.UsageBillingApplyResult{Applied: true}, nil
 }
 
-// P0-03: 同步计费首次 Apply 失败时立即同步重试一次，以同一确定性 mutation request_id 完成落账。
+// P0-03: 同步计费首次 Apply 失败时绝不写入 actual_cost=0 占位行（防止生产 ON CONFLICT DO NOTHING 毒化账单），
+// 立即同步重试以同一确定性 mutation request_id（<=64 字符）完成落账，最终仅 1 条非零账单记录。
 func TestGeminiCachedContentsPatch_SyncBillingRetryFallback(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	env.seed(time.Now().Add(time.Hour))
-
-	// 构造携带 UsageBillingRepository 的 GatewayService 以实测生产落账路径的同步重试
-	applyRepo := &cachedBillingRetryApplyRepo{failNext: 1}
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "model_pricing.json"), []byte(fmt.Sprintf(`{"gemini-2.5-pro":{
-		"litellm_provider":"gemini","mode":"chat","input_cost_per_token":%g,"output_cost_per_token":0.00001,
-		"cache_storage_cost_per_token_per_hour":%g}}`, cachedBillingInputPrice, cachedBillingStoragePrice)), 0o644))
-	cfg := &config.Config{}
-	cfg.Pricing.DataDir = dir
-	cfg.Pricing.UpdateIntervalHours = 100000
-	cfg.Default.RateMultiplier = 1
-	pricing := service.NewPricingService(cfg, nil)
-	require.NoError(t, pricing.Initialize())
-	billing := service.NewBillingService(cfg, pricing)
-	env.h.gatewayService = service.NewGatewayService(nil, &fakeGroupRepo{group: env.group}, env.usage, applyRepo, env.userRepo, nil, nil, nil, cfg, nil, nil,
-		billing, nil, &service.BillingCacheService{}, nil, nil, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	env.applyRepo.failNext = 1
 
 	rec := env.patch()
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	require.Len(t, applyRepo.requestIDs, 2, "首次 Apply 失败后须立即同步重试")
-	require.Equal(t, applyRepo.requestIDs[0], applyRepo.requestIDs[1], "重试必须复用与 mutation_token 确定的同一个 request_id")
-	require.True(t, strings.HasPrefix(applyRepo.requestIDs[1], "gcache:patch:abc:"))
-	require.Len(t, applyRepo.appliedCosts, 1)
-	require.Positive(t, applyRepo.appliedCosts[0])
+	require.Len(t, env.applyRepo.requestIDs, 2, "首次 Apply 失败后须立即同步重试")
+	require.Equal(t, env.applyRepo.requestIDs[0], env.applyRepo.requestIDs[1], "重试必须复用与 mutation_token 确定的同一个 request_id")
+	require.True(t, strings.HasPrefix(env.applyRepo.requestIDs[1], "gcache:patch:abc:"))
+	require.LessOrEqual(t, len(env.applyRepo.requestIDs[1]), 64, "PATCH request_id 长度不得超过 64")
+	require.Len(t, env.applyRepo.appliedCosts, 1)
+	require.Positive(t, env.applyRepo.appliedCosts[0])
+
 	logs := env.usage.all()
-	require.NotEmpty(t, logs)
-	last := logs[len(logs)-1]
-	require.NotNil(t, last.AccountStatsCost)
-	require.Positive(t, last.ActualCost)
+	require.Len(t, logs, 1, "首次失败不写 0 金额占位行，重试成功后最终仅 1 条有效账单（ON CONFLICT DO NOTHING 模拟）")
+	require.Equal(t, env.applyRepo.requestIDs[1], logs[0].RequestID)
+	require.NotNil(t, logs[0].AccountStatsCost)
+	require.Positive(t, *logs[0].AccountStatsCost)
+	require.InDelta(t, cachedBillingTokens*cachedBillingStoragePrice*23, logs[0].ActualCost, 0.01)
 }
 
 // P1-07: DELETE 纳入 mutation lease 串行化（并发 PATCH 返回 409），且区分账号已删除（软删本地）与账号暂不支持显式缓存（返回 503 保留记录）。
@@ -979,6 +986,13 @@ func (c *cachedBillingReservationCache) ReserveInflightBalanceCovered(_ context.
 		return false, others, nil
 	}
 	return true, others, nil
+}
+
+func (c *cachedBillingReservationCache) ReserveInflightBalancePending(_ context.Context, userID int64, requestID string, amount float64, _ time.Duration) (float64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := fmt.Sprintf("user:%d", userID)
+	return c.reserveLocked(key, requestID, amount), nil
 }
 
 func (c *cachedBillingReservationCache) ReleaseInflightBalance(_ context.Context, userID int64, requestID string) error {
@@ -1132,11 +1146,11 @@ func TestGeminiCachedContentMutationRecovery_KeepsIntentWhileAccountCannotCache(
 	env.accounts[900].Credentials[service.GeminiExplicitCacheUpstreamCredentialKey] = true
 	baseline := time.Now().Add(time.Hour)
 	env.seed(baseline)
-	env.repo.failCommit = true
+	env.applyRepo.failNext = 2
 	require.Equal(t, http.StatusInternalServerError, env.patch().Code)
 	require.True(t, env.repo.pendingMutation(100))
 	require.Equal(t, 1, env.upstream.methodCalls(http.MethodPatch))
-	env.repo.failCommit = false
+	env.applyRepo.failNext = 0
 	env.repo.expireLease(100)
 
 	env.accounts[900].Credentials[service.GeminiExplicitCacheUpstreamCredentialKey] = false
@@ -1166,9 +1180,9 @@ func TestGeminiCachedContentMutationRecovery_AbandonsIntentOnceUpstreamMustHaveE
 	env.accounts[900].Credentials["base_url"] = "https://gw.example.com"
 	env.accounts[900].Credentials[service.GeminiExplicitCacheUpstreamCredentialKey] = true
 	env.seed(time.Now().Add(time.Hour))
-	env.repo.failCommit = true
+	env.applyRepo.failNext = 2
 	require.Equal(t, http.StatusInternalServerError, env.patch().Code)
-	env.repo.failCommit = false
+	env.applyRepo.failNext = 0
 	env.repo.expireLease(100)
 	env.accounts[900].Credentials[service.GeminiExplicitCacheUpstreamCredentialKey] = false
 
@@ -1266,10 +1280,10 @@ func TestGeminiCachedContentMutationRecovery_AbandonsIntentWhenRollbackKeepsFail
 func TestGeminiCachedContentMutationRecovery_ForgetsRecordWhenAccountDeleted(t *testing.T) {
 	env := newCachedBillingEnv(t, 1000, 900)
 	env.seed(time.Now().Add(time.Hour))
-	env.repo.failCommit = true
+	env.applyRepo.failNext = 2
 	require.Equal(t, http.StatusInternalServerError, env.patch().Code)
 	require.True(t, env.repo.pendingMutation(100))
-	env.repo.failCommit = false
+	env.applyRepo.failNext = 0
 	env.repo.expireLease(100)
 
 	delete(env.accounts, 900)

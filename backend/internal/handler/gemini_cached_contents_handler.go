@@ -306,7 +306,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		if err := reserveUpTo(amount); err != nil {
 			reqLog.Info("gemini.cached_content.storage_charge_rejected", zap.Float64("amount", amount), zap.Error(err))
 			h.cleanupGeminiCachedContentUpstream(reqLog, account, upstream.Name)
-			h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
+			_ = h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
 				service.GeminiCachedContentCreateUsageRequestID(publicID), modelName, mappedModel, int(tokens), 0, usageFields, body)
 			writeGeminiCachedContentBillingError(c, err)
 			return
@@ -337,7 +337,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			return
 		}
 
-		h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
+		_ = h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
 			service.GeminiCachedContentCreateUsageRequestID(publicID), modelName, mappedModel, int(tokens), storageTokenHours, usageFields, body)
 		c.JSON(http.StatusOK, service.GeminiCachedContentView(record))
 		return
@@ -546,6 +546,18 @@ func (h *GatewayHandler) GeminiCachedContentsPatch(c *gin.Context) {
 		return
 	}
 	expireTime := service.ClampGeminiCachedContentExpire(upstream.ExpireTime, requestedExpire)
+	// P0-03: 上游 PATCH 确认成功后，先以确定性 request_id（绑定 mutation_token）同步完成计费落账，
+	// 计费失败直接报错并保留 mutation_token 租约以便后台恢复回滚，消除“先清空 lease 后崩溃漏扣”窗口；
+	// 落账成功后再 CommitMutation，即使此后崩溃重启，usage_billing_dedup 也按同一 request_id 保证幂等不重复扣费。
+	if extended := expireTime.Sub(mutation.Baseline()); extended > 0 {
+		if billErr := h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
+			service.GeminiCachedContentPatchUsageRequestID(record.PublicID, mutation.Token()), record.Model, record.UpstreamModelID(), 0,
+			service.GeminiCachedContentStorageTokenHours(record.TotalTokenCount, extended), record.ChannelUsage, body); billErr != nil {
+			reqLog.Error("gemini.cached_content.patch_billing_failed", zap.Int64("account_id", account.ID), zap.Error(billErr))
+			googleError(c, http.StatusInternalServerError, "Failed to bill cached content extension")
+			return
+		}
+	}
 	persistCtx, cancelPersist := geminiCachedContentPersistContext(c)
 	err = svc.CommitMutation(persistCtx, mutation, expireTime)
 	cancelPersist()
@@ -557,12 +569,6 @@ func (h *GatewayHandler) GeminiCachedContentsPatch(c *gin.Context) {
 		}
 		googleError(c, http.StatusInternalServerError, "Failed to persist cached content expiration")
 		return
-	}
-	// 提交前库中的到期时间一直是修改前的值：按本次实际推进的时长收费，请求 ID 确定性绑定 mutation_token。
-	if extended := expireTime.Sub(mutation.Baseline()); extended > 0 {
-		h.submitGeminiCachedContentUsage(c, apiKey, account, subscription, pricingAt,
-			service.GeminiCachedContentPatchUsageRequestID(record.PublicID, mutation.Token()), record.Model, record.UpstreamModelID(), 0,
-			service.GeminiCachedContentStorageTokenHours(record.TotalTokenCount, extended), record.ChannelUsage, body)
 	}
 	c.JSON(http.StatusOK, service.GeminiCachedContentView(record))
 }
@@ -737,8 +743,9 @@ func (h *GatewayHandler) acquireGeminiCachedContentAccountSlot(c *gin.Context, r
 	return wrapReleaseOnDone(c.Request.Context(), release), true
 }
 
-// submitGeminiCachedContentUsage 记录缓存创建 / 延长的计费：inputTokens 按输入价计，storageTokenHours 按计费模型的存储单价计；
-// requestID 是带固定前缀的费用行标识（见 GeminiCachedContentUsageRequestIDPrefix），落库时不被请求 id 覆盖。
+// submitGeminiCachedContentUsage 同步记录缓存创建 / 延长的计费：inputTokens 按输入价计，
+// storageTokenHours 按计费模型的存储单价计；requestID 是带固定前缀的费用行标识（见 GeminiCachedContentUsageRequestIDPrefix）。
+// 首次落账失败立即同步重试一次；重试仍失败时返回错误供调用方保留恢复意图并中止提交。
 func (h *GatewayHandler) submitGeminiCachedContentUsage(
 	c *gin.Context,
 	apiKey *service.APIKey,
@@ -752,9 +759,9 @@ func (h *GatewayHandler) submitGeminiCachedContentUsage(
 	storageTokenHours float64,
 	usageFields service.ChannelUsageFields,
 	payload []byte,
-) {
+) (finalErr error) {
 	if inputTokens <= 0 && storageTokenHours <= 0 {
-		return
+		return nil
 	}
 	if upstreamModel == model {
 		upstreamModel = ""
@@ -805,6 +812,7 @@ func (h *GatewayHandler) submitGeminiCachedContentUsage(
 			retryErr := h.gatewayService.RecordUsage(retryCtx, input)
 			retryCancel()
 			if retryErr != nil {
+				finalErr = retryErr
 				logger.L().With(
 					zap.String("component", "handler.gemini_v1beta.cached_contents"),
 					zap.Int64("api_key_id", apiKey.ID),
@@ -819,6 +827,7 @@ func (h *GatewayHandler) submitGeminiCachedContentUsage(
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			abandon()
+			finalErr = fmt.Errorf("record usage panic: %v", recovered)
 			logger.L().With(
 				zap.String("component", "handler.gemini_v1beta.cached_contents"),
 				zap.Int64("api_key_id", apiKey.ID),
@@ -829,6 +838,7 @@ func (h *GatewayHandler) submitGeminiCachedContentUsage(
 		}
 	}()
 	task(billingCtx)
+	return finalErr
 }
 
 // geminiCachedContentPersistContext 返回与客户端连接脱钩的落库 context：上游操作已生效时，客户端断开不应让本地记录缺失。

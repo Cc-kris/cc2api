@@ -29,7 +29,7 @@ func billingInflightKeys(userID int64) (string, string) {
 //   - billing:inflight_scope:{scope}      ZSET  member=requestID score=过期时间(ms)
 //   - billing:inflight_scope_amt:{scope}  HASH  field=requestID value=预留金额(USD)
 //
-// 过期清理与释放语义与余额维度相同，不续期。
+// 过期清理与释放语义与余额维度相同，支持通过 renewInflightScopeScript 续期。
 const (
 	billingInflightScopeKeyPrefix    = "billing:inflight_scope:"
 	billingInflightScopeAmtKeyPrefix = "billing:inflight_scope_amt:"
@@ -41,11 +41,12 @@ func billingInflightScopeKeys(scope string) (string, string) {
 
 var (
 	// KEYS: [1]=zset [2]=hash
-	// ARGV: [1]=now_ms [2]=expire_at_ms [3]=member [4]=amount [5]=balance [6]=key_ttl_ms [7]=require_cover
+	// ARGV: [1]=now_ms [2]=expire_at_ms [3]=member [4]=amount [5]=balance [6]=key_ttl_ms [7]=mode
 	// 返回 {allowed, inflight_sum(string), inflight_count}
-	// 规则：先清理已过期成员；若无在途预占且 require_cover=0 则直接放行（与旧行为一致，外层已校验余额 > 0）；
-	// 否则要求 balance - sum(在途) >= amount。放行时登记预占。
-	// require_cover=1 用于确定金额费用（ReserveFixedCharge）：即使没有在途预占也要求余额覆盖本笔金额。
+	// mode:
+	//   0 = 普通估算预占（无在途时直接放行，有在途时校验 balance - sum >= amount）
+	//   1 = 确定金额覆盖预占（无论是否有在途均校验 balance - sum >= amount）
+	//   2 = 确定金额先登记后权威余额核验（无条件原子登记并返回登记前 sum，由调用方再读权威余额比较 pendingBefore + amount <= balance，不足则 Release）
 	reserveInflightBalanceScript = redis.NewScript(`
 		local now = tonumber(ARGV[1])
 		local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)
@@ -61,8 +62,8 @@ var (
 		local count = redis.call('ZCARD', KEYS[1])
 		local amount = tonumber(ARGV[4])
 		local balance = tonumber(ARGV[5])
-		local requireCover = tonumber(ARGV[7]) == 1
-		if (count > 0 or requireCover) and (balance - sum) < amount then
+		local mode = tonumber(ARGV[7]) or 0
+		if mode ~= 2 and (count > 0 or mode == 1) and (balance - sum) < amount then
 			return {0, tostring(sum), count}
 		end
 		redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), ARGV[3])
@@ -156,25 +157,28 @@ var (
 
 // ReserveInflightBalance 实现 service.InflightBalanceReservationCache。
 func (c *billingCache) ReserveInflightBalance(ctx context.Context, userID int64, requestID string, amount, balance float64, ttl time.Duration) (bool, float64, error) {
-	return c.reserveInflightBalance(ctx, userID, requestID, amount, balance, ttl, false)
+	return c.reserveInflightBalance(ctx, userID, requestID, amount, balance, ttl, 0)
 }
 
 // ReserveInflightBalanceCovered 实现 service.InflightBalanceCoveredReserver：
 // 与 ReserveInflightBalance 相同，但即使没有在途预占也要求余额覆盖本笔金额（确定金额费用）。
 func (c *billingCache) ReserveInflightBalanceCovered(ctx context.Context, userID int64, requestID string, amount, balance float64, ttl time.Duration) (bool, float64, error) {
-	return c.reserveInflightBalance(ctx, userID, requestID, amount, balance, ttl, true)
+	return c.reserveInflightBalance(ctx, userID, requestID, amount, balance, ttl, 1)
 }
 
-func (c *billingCache) reserveInflightBalance(ctx context.Context, userID int64, requestID string, amount, balance float64, ttl time.Duration, requireCover bool) (bool, float64, error) {
+// ReserveInflightBalancePending 实现 service.InflightBalancePendingReserver：
+// 先原子清理过期预占并登记本次预留，返回登记前其他在途预留合计，供调用方随后读取权威余额核验覆盖。
+func (c *billingCache) ReserveInflightBalancePending(ctx context.Context, userID int64, requestID string, amount float64, ttl time.Duration) (float64, error) {
+	_, sum, err := c.reserveInflightBalance(ctx, userID, requestID, amount, 0, ttl, 2)
+	return sum, err
+}
+
+func (c *billingCache) reserveInflightBalance(ctx context.Context, userID int64, requestID string, amount, balance float64, ttl time.Duration, mode int) (bool, float64, error) {
 	zkey, hkey := billingInflightKeys(userID)
 	now := time.Now().UnixMilli()
 	ttlMs := ttl.Milliseconds()
 	if ttlMs <= 0 {
 		ttlMs = 1
-	}
-	cover := 0
-	if requireCover {
-		cover = 1
 	}
 	res, err := reserveInflightBalanceScript.Run(ctx, c.rdb, []string{zkey, hkey},
 		now,
@@ -183,7 +187,7 @@ func (c *billingCache) reserveInflightBalance(ctx context.Context, userID int64,
 		strconv.FormatFloat(amount, 'f', -1, 64),
 		strconv.FormatFloat(balance, 'f', -1, 64),
 		ttlMs,
-		cover,
+		mode,
 	).Slice()
 	if err != nil {
 		return false, 0, err
@@ -275,6 +279,7 @@ var (
 	_ service.InflightBalanceReservationCache   = (*billingCache)(nil)
 	_ service.InflightBalanceReservationRenewer = (*billingCache)(nil)
 	_ service.InflightBalanceCoveredReserver    = (*billingCache)(nil)
+	_ service.InflightBalancePendingReserver    = (*billingCache)(nil)
 	_ service.InflightScopeReservationCache     = (*billingCache)(nil)
 	_ service.InflightScopeReservationRenewer   = (*billingCache)(nil)
 )

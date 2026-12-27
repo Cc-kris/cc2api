@@ -241,6 +241,9 @@ func ResolveV2SalesPricingContextAndCost(
 			input.ServiceTier = *log.ServiceTier
 		}
 	}
+	if input.RequestStartedAt.IsZero() && ctx != nil {
+		input.RequestStartedAt, _ = ctx.Value(channelPricingStartKey{}).(time.Time)
+	}
 	resolved, err := resolveUnifiedSalesPricing(ctx, resolver, channels, groupID, input)
 	if err != nil {
 		return nil, nil, err
@@ -442,10 +445,20 @@ func ResolveLegacySalesPricingContext(
 	if billingMode == "" {
 		billingMode = BillingModeToken
 	}
+	var pricingAt time.Time
+	if ctx != nil {
+		pricingAt, _ = ctx.Value(channelPricingStartKey{}).(time.Time)
+	}
+	getBasePricing := func(model string) (*ModelPricing, error) {
+		if pricingAt.IsZero() {
+			return billingService.GetModelPricing(model)
+		}
+		return billingService.GetModelPricingAt(model, pricingAt)
+	}
 	if len(settingServices) > 0 && settingServices[0] != nil && !settingServices[0].IsSalesPricingResolverEnabled(ctx) {
 		resolved := &ResolvedPricing{Mode: billingMode, Source: "system"}
 		if billingMode == BillingModeToken && billingService != nil {
-			if pricing, err := billingService.GetModelPricing(effectiveModel); err == nil {
+			if pricing, err := getBasePricing(effectiveModel); err == nil {
 				resolved.BasePricing = pricing
 			}
 		} else if billingMode != BillingModeToken {
@@ -470,9 +483,9 @@ func ResolveLegacySalesPricingContext(
 	var resolved *ResolvedPricing
 	if billingMode == BillingModeToken {
 		if resolver != nil {
-			resolved = resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID})
+			resolved = resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID, RequestStartedAt: pricingAt})
 		} else if billingService != nil {
-			pricing, err := billingService.GetModelPricing(effectiveModel)
+			pricing, err := getBasePricing(effectiveModel)
 			if err == nil {
 				resolved = &ResolvedPricing{Mode: BillingModeToken, BasePricing: pricing, Source: "system"}
 			}
@@ -481,7 +494,7 @@ func ResolveLegacySalesPricingContext(
 			resolved = &ResolvedPricing{Mode: BillingModeToken, Source: "system"}
 		}
 	} else if resolver != nil {
-		candidate := resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID})
+		candidate := resolver.Resolve(ctx, PricingInput{Model: effectiveModel, GroupID: groupID, RequestStartedAt: pricingAt})
 		if candidate != nil && candidate.Mode == billingMode {
 			resolved = candidate
 		}

@@ -232,8 +232,12 @@ func TestIsGeminiCachedContentNotFound_RequiresStructuredErrorMessage(t *testing
 		[]byte(`{"error":{"code":400,"message":"Invalid resource state for cache content 12345.","status":"INVALID_ARGUMENT"}}`)))
 	require.True(t, isGeminiCachedContentNotFound(http.StatusNotFound,
 		[]byte(`{"error":{"code":404,"message":"Cached content 12345 is not found.","status":"NOT_FOUND"}}`)))
+	require.True(t, isGeminiCachedContentNotFound(http.StatusNotFound,
+		[]byte(`{"error":{"code":404,"message":"cachedContents/abc123 not found","status":"NOT_FOUND"}}`)))
+	require.True(t, isGeminiCachedContentNotFound(http.StatusNotFound,
+		[]byte(`{"error":{"code":404,"message":"Cached content not found","status":"NOT_FOUND"}}`)))
 
-	// 非 JSON 正文或非 message 字段碰巧出现字样，必须返回 false
+	// 非 JSON 正文、非 message 字段或描述其他资源不存在（如 model not found），必须返回 false
 	require.False(t, isGeminiCachedContentNotFound(http.StatusForbidden, []byte(`CachedContent not found`)))
 	require.False(t, isGeminiCachedContentNotFound(http.StatusForbidden,
 		[]byte(`{"error":{"code":403,"message":"Your project has been denied access","status":"PERMISSION_DENIED","details":[{"userPrompt":"CachedContent not found"}]}}`)))
@@ -241,4 +245,30 @@ func TestIsGeminiCachedContentNotFound_RequiresStructuredErrorMessage(t *testing
 		[]byte(`{"error":{"code":403,"message":"CachedContent not found","status":"UNAUTHENTICATED"}}`)))
 	require.False(t, isGeminiCachedContentNotFound(http.StatusNotFound,
 		[]byte(`{"error":{"code":404,"message":"Model gemini-3.8-flash is not found.","status":"NOT_FOUND","details":[{"hint":"cached content"}]}}`)))
+	require.False(t, isGeminiCachedContentNotFound(http.StatusNotFound,
+		[]byte(`{"error":{"code":404,"message":"Cached content update failed: model not found","status":"NOT_FOUND"}}`)))
+	require.False(t, isGeminiCachedContentNotFound(http.StatusNotFound,
+		[]byte(`{"error":{"code":404,"message":"Cached content generation failed: resource foo not found","status":"NOT_FOUND"}}`)))
+}
+
+// P1-04: 原生非 failover 错误直出出口（如 400 Invalid Argument）同样必须过滤/脱敏绑定缓存的 upstream_name。
+func TestGeminiForwardNative_NonFailoverErrorRedactsBoundUpstreamName(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstreamErrBody := `{"error":{"code":400,"message":"Invalid argument for projects/proj-1/locations/global/cachedContents/8079767076522164224","status":"INVALID_ARGUMENT"}}`
+	svc, _, _ := newGeminiCachedContentTestService(http.StatusBadRequest, upstreamErrBody)
+	c, rec := newGeminiNativeTestContext(t)
+	binding := &GeminiCachedContent{
+		PublicID:     "pubabc123",
+		UpstreamName: "projects/proj-1/locations/global/cachedContents/8079767076522164224",
+	}
+	ctx := WithGeminiCachedContentBound(context.Background(), binding)
+	c.Request = c.Request.WithContext(ctx)
+
+	result, err := svc.ForwardNative(ctx, c, geminiDefaultPolicyAPIKeyAccount(),
+		"gemini-3.8-flash", "generateContent", false, []byte(geminiCachedContentRequestBody))
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "cachedContents/pubabc123")
+	require.NotContains(t, rec.Body.String(), "8079767076522164224", "非 failover 错误直出出口绝不能泄露上游资源名")
 }

@@ -567,8 +567,22 @@ func (r *inflightFailCloseUserRepo) GetByID(_ context.Context, id int64) (*servi
 
 type failingScopeBillingCache struct {
 	*billingCache
-	balanceReserveErr error
-	scopeErr          error
+	balanceReserveErr         error
+	balanceWriteThenReturnErr error
+	scopeErr                  error
+	scopeWriteThenReturnErr   error
+}
+
+func (c *failingScopeBillingCache) ReserveInflightBalancePending(ctx context.Context, userID int64, requestID string, amount float64, ttl time.Duration) (float64, error) {
+	if c.balanceWriteThenReturnErr != nil {
+		// 模拟 Redis 已成功写入预留但客户端收到超时/网络错误（写结果不确定）
+		_, _ = c.billingCache.ReserveInflightBalancePending(ctx, userID, requestID, amount, ttl)
+		return 0, c.balanceWriteThenReturnErr
+	}
+	if c.balanceReserveErr != nil {
+		return 0, c.balanceReserveErr
+	}
+	return c.billingCache.ReserveInflightBalancePending(ctx, userID, requestID, amount, ttl)
 }
 
 func (c *failingScopeBillingCache) ReserveInflightBalanceCovered(ctx context.Context, userID int64, requestID string, amount, balance float64, ttl time.Duration) (bool, float64, error) {
@@ -579,10 +593,136 @@ func (c *failingScopeBillingCache) ReserveInflightBalanceCovered(ctx context.Con
 }
 
 func (c *failingScopeBillingCache) ReserveInflightScope(ctx context.Context, scope, requestID string, amount float64, ttl time.Duration) (float64, error) {
+	if c.scopeWriteThenReturnErr != nil {
+		_, _ = c.billingCache.ReserveInflightScope(ctx, scope, requestID, amount, ttl)
+		return 0, c.scopeWriteThenReturnErr
+	}
 	if c.scopeErr != nil {
 		return 0, c.scopeErr
 	}
 	return c.billingCache.ReserveInflightScope(ctx, scope, requestID, amount, ttl)
+}
+
+type bareBillingCacheNoInflight struct {
+	service.BillingCache
+	balance float64
+}
+
+func (c *bareBillingCacheNoInflight) GetUserBalance(context.Context, int64) (float64, error) {
+	return c.balance, nil
+}
+
+// P0-02: Redis 写入已落地但返回超时/错误（写结果不确定）时，必须对当前失败维度与先前已登记维度全部执行补偿释放，不留悬空预留。
+func TestReserveFixedCharge_CompensatesReleaseWhenRedisWriteSucceededBeforeError(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("balance write succeeded then returned error compensates release", func(t *testing.T) {
+		_, baseCache, _ := newInflightTestEnv(t, true, 60)
+		cache := &failingScopeBillingCache{
+			billingCache:              baseCache,
+			balanceWriteThenReturnErr: errors.New("i/o timeout after redis write"),
+		}
+		cfg := &config.Config{}
+		cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+		svc := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(svc.Stop)
+
+		require.NoError(t, baseCache.SetUserBalance(ctx, 95, 100))
+		res, err := svc.ReserveFixedCharge(ctx, &service.User{ID: 95}, nil, nil, nil, 5.0)
+		require.ErrorIs(t, err, service.ErrBillingServiceUnavailable)
+		require.Nil(t, res)
+		require.Equal(t, int64(0), inflightCount(t, baseCache, 95), "余额维度不确定失败时必须补偿释放已写入的预留")
+	})
+
+	t.Run("scope write succeeded then returned error compensates both scope and balance", func(t *testing.T) {
+		_, baseCache, _ := newInflightTestEnv(t, true, 60)
+		cache := &failingScopeBillingCache{
+			billingCache:            baseCache,
+			scopeWriteThenReturnErr: errors.New("i/o timeout after scope write"),
+		}
+		cfg := &config.Config{}
+		cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+		svc := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+		t.Cleanup(svc.Stop)
+
+		user := &service.User{ID: 96}
+		apiKey := &service.APIKey{ID: 39, UserID: user.ID, Quota: 100}
+		require.NoError(t, baseCache.SetUserBalance(ctx, user.ID, 100))
+
+		res, err := svc.ReserveFixedCharge(ctx, user, apiKey, nil, nil, 5.0)
+		require.ErrorIs(t, err, service.ErrBillingServiceUnavailable)
+		require.Nil(t, res)
+		require.Equal(t, int64(0), inflightCount(t, baseCache, user.ID), "余额维度必须已回滚")
+		scopeZKey, _ := billingInflightScopeKeys("apikey:39")
+		scopeRemaining, err := baseCache.rdb.ZCard(ctx, scopeZKey).Result()
+		require.NoError(t, err)
+		require.Zero(t, scopeRemaining, "当前失败的 scope 维度也必须补偿释放，不得留下悬空预留")
+	})
+}
+
+// P0-02: 显式启用在途预留但缓存缺失所需接口时，ReserveFixedCharge 必须 fail-close，普通 V03 ReserveInflight 保持 fail-open。
+func TestReserveFixedCharge_MissingRequiredInterfaceFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{}
+	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+	svc := service.NewBillingCacheService(&bareBillingCacheNoInflight{balance: 100}, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(svc.Stop)
+
+	user := &service.User{ID: 97}
+	res, err := svc.ReserveFixedCharge(ctx, user, nil, nil, nil, 1.0)
+	require.ErrorIs(t, err, service.ErrBillingServiceUnavailable, "确定金额 ReserveFixedCharge 缺失预留接口时必须 fail-close")
+	require.Nil(t, res)
+
+	// 普通 V03 ReserveInflight 保持原有 fail-open 行为
+	estRes, estErr := svc.ReserveInflight(ctx, user, nil, nil, 1.0)
+	require.NoError(t, estErr)
+	require.Nil(t, estRes)
+}
+
+// P0-01: 余额维度采用“先原子登记本次预留获取 pendingBefore，再读权威余额比较 pendingBefore + amount <= balance”：
+// 即使缓存快照是旧的 100 美元、同时权威余额已被并发扣减至 0.4 美元，仍按权威余额精确拒绝，彻底消除旧余额穿透窗口。
+func TestReserveFixedCharge_BalancePendingRegisteredBeforeAuthoritativeRead(t *testing.T) {
+	_, cache, _ := newInflightTestEnv(t, true, 60)
+	ctx := context.Background()
+	user := &service.User{ID: 98}
+	// 故意在 Redis 缓存里放陈旧的高余额 100，而权威 DB 余额只剩 1.0
+	require.NoError(t, cache.SetUserBalance(ctx, user.ID, 100))
+	authoritativeRepo := &inflightFailCloseUserRepo{balance: 1.0}
+	cfg := &config.Config{}
+	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60}
+	svc := service.NewBillingCacheService(cache, authoritativeRepo, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(svc.Stop)
+
+	const n = 12
+	var admitted atomic.Int32
+	holds := make(chan *service.InflightReservation, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			res, err := svc.ReserveFixedCharge(ctx, user, nil, nil, nil, 0.3)
+			if err != nil {
+				if !errors.Is(err, service.ErrInsufficientBalance) {
+					t.Errorf("unexpected error: %v", err)
+				}
+				return
+			}
+			admitted.Add(1)
+			holds <- res
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(holds)
+
+	require.Equal(t, int32(3), admitted.Load(), "权威余额 1.0、每笔 0.3：即使缓存是陈旧的 100，也只放行 3 笔")
+	for res := range holds {
+		res.HandlerDone()
+	}
+	require.Equal(t, int64(0), inflightCount(t, cache, user.ID))
 }
 
 // P0-02: 确定金额 ReserveFixedCharge 在 Redis 故障（余额预留或 scope 预留失败）或余额读取失败时必须 fail-close 返回错误并回滚已登记预留。

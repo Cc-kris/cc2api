@@ -99,3 +99,32 @@ func TestGetGeminiUsageTotalsBatch_ExcludesCachePatchStorageOnlyRequests(t *test
 	require.Zero(t, got[43].FlashRequests)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+// P1-10: 单账号模型聚合 SQL（GetModelStatsWithFilters）同样必须排除显式缓存纯存储续期（gcache:patch:%）的请求次数，同时保留费用汇总。
+func TestGetModelStatsWithFilters_ExcludesCachePatchStorageOnlyRequests(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	start := time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+
+	mock.ExpectQuery(
+		regexp.QuoteMeta("COALESCE(SUM(CASE WHEN COALESCE(request_id, '') LIKE 'gcache:patch:%' THEN 0 ELSE 1 END), 0) as requests") +
+			`[\s\S]*` +
+			regexp.QuoteMeta("AND account_id = $3"),
+	).WithArgs(start, end, int64(42)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"model", "requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens",
+			"total_tokens", "cost", "actual_cost", "account_cost",
+		}).AddRow("gemini-2.5-pro", int64(1), int64(1000), int64(0), int64(0), int64(0), int64(1000), 12.5, 12.5, 12.5))
+
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	stats, err := repo.GetModelStatsWithFilters(context.Background(), start, end, 0, 0, 42, 0, nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, stats, 1)
+	require.Equal(t, "gemini-2.5-pro", stats[0].Model)
+	require.Equal(t, int64(1), stats[0].Requests)
+	require.InDelta(t, 12.5, stats[0].ActualCost, 1e-12)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

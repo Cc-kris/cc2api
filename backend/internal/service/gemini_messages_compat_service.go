@@ -1843,6 +1843,38 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if isGeminiBoundCacheUpstreamPassthrough(ctx, account, resp.StatusCode) {
 			return nil, s.boundCacheUpstreamPassthroughError(ctx, c, account, resp.StatusCode, resp.Header, respBody, requestID)
 		}
+		// P1-06: 绑定显式缓存的官方账号（非自定义显式缓存网关）收到 401/403 凭据/权限错误时，
+		// 即使 pool_mode 重试列表不含 401/403，也不得经 writeGeminiNativeUpstreamError 透传原始 401/403；
+		// 统一交由 handler 映射 502 脱敏错误（注意 403 CachedContent not found 已在上方先行直通）。
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+			geminiCachedContentBoundFromContext(ctx) && !account.GeminiExplicitCacheUpstreamEnabled() {
+			if !account.IsPoolMode() {
+				s.handleGeminiUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+			}
+			evBody := unwrapIfNeeded(isOAuth, respBody)
+			if upstreamName, publicName, bound := geminiCachedContentBoundInfoFromContext(ctx); bound && upstreamName != "" {
+				evBody = SanitizeGeminiCachedContentErrorBody(evBody, upstreamName, publicName)
+			}
+			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(evBody)))
+			upstreamDetail := s.upstreamErrorDetail(evBody)
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				ProxyID:            opsUpstreamProxyID(account),
+				ProxyName:          opsUpstreamProxyName(account),
+				Platform:           account.Platform,
+				AccountID:          account.ID,
+				AccountName:        account.Name,
+				UpstreamStatusCode: resp.StatusCode,
+				UpstreamRequestID:  requestID,
+				Kind:               "failover",
+				Message:            upstreamMsg,
+				Detail:             upstreamDetail,
+			})
+			return nil, &UpstreamFailoverError{
+				SameAccountRetryBudgetExhausted: budgetExhausted,
+				StatusCode:                      resp.StatusCode,
+				ResponseBody:                    evBody,
+			}
+		}
 		// Best-effort fallback for OAuth tokens missing AI Studio scopes when calling countTokens.
 		// This avoids Gemini SDKs failing hard during preflight token counting.
 		// Checked before error policy so it always works regardless of custom error codes.
@@ -1967,6 +1999,13 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 
 		respBody = unwrapIfNeeded(isOAuth, respBody)
+		if upstreamName, publicName, bound := geminiCachedContentBoundInfoFromContext(ctx); bound && upstreamName != "" {
+			respBody = SanitizeGeminiCachedContentErrorBody(respBody, upstreamName, publicName)
+		} else if c != nil && c.Request != nil {
+			if upstreamName, publicName, bound := geminiCachedContentBoundInfoFromContext(c.Request.Context()); bound && upstreamName != "" {
+				respBody = SanitizeGeminiCachedContentErrorBody(respBody, upstreamName, publicName)
+			}
+		}
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		upstreamDetail := ""
@@ -2312,11 +2351,15 @@ func extractStructuredGoogleError(body []byte) (status string, message string, o
 	return "", "", false
 }
 
+// geminiCachedContent404NotFoundPattern 精确匹配 404 下关于缓存资源本身不存在的消息，
+// 拒绝诸如 "Cached content update failed: model not found" 等其他资源不存在导致的误分类。
+var geminiCachedContent404NotFoundPattern = regexp.MustCompile(`(?i)\b(?:cachedcontent\s+(?:[a-z0-9_./-]+\s+)?(?:is\s+|was\s+)?not\s+found|cached\s+content\s+(?:[a-z0-9_./-]+\s+)?(?:is\s+|was\s+)?not\s+found|cachedcontents/[a-z0-9_-]+\s+(?:is\s+|was\s+)?not\s+found)\b`)
+
 // isGeminiCachedContentNotFound 识别请求引用的显式缓存不存在（含已过期、已删除、不属于当前项目）时上游的响应，
 // 仅基于结构化 Google / Vertex 错误 JSON 的 error.status 与 error.message 判定，避免对原始正文做宽泛子串匹配：
 //   - AI Studio 及本系统网关：403 PERMISSION_DENIED + "CachedContent not found (or permission denied)"；
 //   - Vertex 生成请求：400 INVALID_ARGUMENT/FAILED_PRECONDITION + "Invalid resource state for cache content {id}."；
-//   - Vertex 缓存资源 GET / PATCH / DELETE：404 NOT_FOUND + "Cached content {id} is not found."。
+//   - Vertex 缓存资源 GET / PATCH / DELETE：404 NOT_FOUND + 精确 cached content / cachedContents/<id> not found。
 func isGeminiCachedContentNotFound(statusCode int, body []byte) bool {
 	status, message, ok := extractStructuredGoogleError(body)
 	if !ok {
@@ -2339,7 +2382,7 @@ func isGeminiCachedContentNotFound(statusCode int, body []byte) bool {
 		if st != "" && st != "NOT_FOUND" {
 			return false
 		}
-		return (strings.Contains(msg, "cached content") || strings.Contains(msg, "cachedcontent")) && strings.Contains(msg, "not found")
+		return geminiCachedContent404NotFoundPattern.MatchString(message)
 	default:
 		return false
 	}

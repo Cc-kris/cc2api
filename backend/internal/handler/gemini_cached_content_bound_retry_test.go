@@ -171,3 +171,59 @@ func TestGeminiV1BetaModels_BoundCachePassthroughRedactsUpstreamName(t *testing.
 	require.Contains(t, rec.Body.String(), "cachedContents/abc")
 	require.NotContains(t, rec.Body.String(), "cachedContents/up1", "绝不对外泄露上游资源名")
 }
+
+// P1-06: 绑定缓存的官方账号即使开启 pool_mode 且重试状态列表不含 401/403，
+// 收到 401/403 凭据错误也绝不走 writeGeminiNativeUpstreamError 透传原始 401/403，必须统一映射为 502 脱敏错误；
+// 同时 403 CachedContent not found 仍精确直通 403。
+func TestGeminiV1BetaModels_BoundCacheOfficialPoolMode401And403MapTo502(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus int
+		forbidSub  string
+	}{
+		{
+			name:       "official pool mode 401 maps to 502",
+			status:     http.StatusUnauthorized,
+			body:       `{"error":{"code":401,"message":"API key invalid secret-token","status":"UNAUTHENTICATED"}}`,
+			wantStatus: http.StatusBadGateway,
+			forbidSub:  "secret-token",
+		},
+		{
+			name:       "official pool mode 403 account error maps to 502",
+			status:     http.StatusForbidden,
+			body:       `{"error":{"code":403,"message":"Your project 12345 has been suspended","status":"PERMISSION_DENIED"}}`,
+			wantStatus: http.StatusBadGateway,
+			forbidSub:  "12345",
+		},
+		{
+			name:       "official pool mode 403 CachedContent not found still returns 403",
+			status:     http.StatusForbidden,
+			body:       `{"error":{"code":403,"message":"CachedContent not found (or permission denied)","status":"PERMISSION_DENIED"}}`,
+			wantStatus: http.StatusForbidden,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &boundRetryUpstream{failures: 10, failStatus: tc.status, failBody: tc.body}
+			env := newCachedBillingEnv(t, 500, 900)
+			// 官方 AI Studio 账号（不设置 explicit_cache_upstream），开启 pool_mode 且重试列表仅含 429/503（不含 401/403）
+			env.accounts[900].Credentials["pool_mode"] = true
+			env.accounts[900].Credentials["pool_mode_retry_count"] = float64(2)
+			env.accounts[900].Credentials["pool_mode_retry_status_codes"] = []any{float64(429), float64(503)}
+			env.seed(time.Now().Add(time.Hour))
+			env.h.geminiCompatService = service.NewGeminiMessagesCompatService(
+				&cachedBillingAccountRepo{accounts: env.accounts},
+				nil, nil, nil, nil,
+				service.NewRateLimitService(&cachedBillingAccountRepo{accounts: env.accounts}, nil, &config.Config{}, nil, nil),
+				upstream, nil, &config.Config{},
+			)
+
+			rec := env.generateWithCache()
+			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			if tc.forbidSub != "" {
+				require.NotContains(t, rec.Body.String(), tc.forbidSub)
+			}
+		})
+	}
+}

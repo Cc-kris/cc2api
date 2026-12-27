@@ -151,6 +151,7 @@ func TestGeminiCachedContentV2AndShadowSalesPricingConsistency(t *testing.T) {
 				Group: &Group{ID: groupID, Platform: PlatformGemini, RateMultiplier: 2, Hydrated: true},
 			}
 			account := &Account{ID: 714, Platform: PlatformGemini}
+			fixedPricingAt := time.Date(2026, 10, 9, 8, 0, 0, 0, time.UTC)
 			tokenHours := 20000.0
 			storage := tokenHours * 0.0000005 // 0.01
 
@@ -160,7 +161,7 @@ func TestGeminiCachedContentV2AndShadowSalesPricingConsistency(t *testing.T) {
 					RequestID: "gcache:create:v2test", Model: "gemini-3.8-flash",
 					Usage: ClaudeUsage{InputTokens: 10000}, CacheStorageTokenHours: tokenHours,
 				},
-				APIKey: apiKey, User: apiKey.User, Account: account,
+				APIKey: apiKey, User: apiKey.User, Account: account, PricingAt: fixedPricingAt,
 			}))
 			created := usageRepo.lastLog
 			require.InDelta(t, 0.0175, created.TotalCost, 1e-12)
@@ -185,7 +186,7 @@ func TestGeminiCachedContentV2AndShadowSalesPricingConsistency(t *testing.T) {
 					RequestID: "gcache:patch:v2test:tok1", Model: "gemini-3.8-flash",
 					CacheStorageTokenHours: tokenHours,
 				},
-				APIKey: apiKey, User: apiKey.User, Account: account,
+				APIKey: apiKey, User: apiKey.User, Account: account, PricingAt: fixedPricingAt,
 			}))
 			patched := usageRepo.lastLog
 			require.InDelta(t, storage, patched.TotalCost, 1e-12)
@@ -213,6 +214,82 @@ func (r *stubSalesPricingSettingRepo) GetValue(_ context.Context, key string) (s
 		return "", ErrSettingNotFound
 	}
 	return v, nil
+}
+
+// P1-11: 仅有输出价与存储价、缺失输入 token 价的混合配置必须被 CacheCreatePriced 拒绝；
+// 且跨 2027-01-01 优惠截止窗时，QuoteUsageCost / RecordUsage / V2 快照全链路严格使用同一 PricingAt。
+func TestGeminiCachedContentCreate_RejectsMissingInputPriceAndHonorsPricingAtAcrossCutoff(t *testing.T) {
+	ctx := context.Background()
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newGatewayRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+	pricing := &PricingService{}
+	data, err := pricing.parsePricingData([]byte(`{
+		"gemini-3.6-flash": {
+			"litellm_provider": "gemini",
+			"input_cost_per_token": 0.00000075,
+			"output_cost_per_token": 0.00000375,
+			"cache_read_input_token_cost": 0.000000075,
+			"cache_storage_cost_per_token_per_hour": 0.0000005
+		},
+		"gemini-output-only-flash": {
+			"litellm_provider": "gemini",
+			"output_cost_per_token": 0.00000375,
+			"cache_storage_cost_per_token_per_hour": 0.000001
+		}
+	}`))
+	require.NoError(t, err)
+	pricing.pricingData = data
+	svc.billingService = NewBillingService(svc.cfg, pricing)
+	settingRepo := &stubSalesPricingSettingRepo{
+		values: map[string]string{
+			SettingKeySalesPricingResolverEnabled: "true",
+			SettingKeySalesPricingVersion:         string(SalesPricingVersionV2),
+		},
+	}
+	svc.settingService = NewSettingService(settingRepo, svc.cfg)
+	svc.resolver = NewModelPricingResolver(nil, svc.billingService, nil)
+
+	groupID := int64(36)
+	apiKey := &APIKey{
+		ID: 824, GroupID: &groupID, User: &User{ID: 624},
+		Group: &Group{ID: groupID, Platform: PlatformGemini, RateMultiplier: 1, Hydrated: true},
+	}
+	account := &Account{ID: 715, Platform: PlatformGemini}
+
+	// 仅配置 output + storage 而缺 input_cost_per_token：必须拒绝创建
+	require.False(t, svc.CacheCreatePriced(ctx, &RecordUsageInput{
+		Result: &ForwardResult{Model: "gemini-output-only-flash", CacheStorageTokenHours: 1},
+		APIKey: apiKey,
+	}), "仅有输出价+存储价但缺失输入价时必须拒绝创建")
+
+	// 跨 2027-01-01 优惠截止窗：PricingAt 贯通 QuoteUsageCost、RecordUsage 与 V2 快照
+	beforeCutoff := time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)
+	atCutoff := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		pricingAt time.Time
+		wantTotal float64
+	}{
+		{name: "before cutoff uses promo rates", pricingAt: beforeCutoff, wantTotal: 1_000_000*0.75e-6 + 1_000_000*0.50e-6},
+		{name: "at cutoff restores standard rates", pricingAt: atCutoff, wantTotal: 1_000_000*1.50e-6 + 1_000_000*1.00e-6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := &RecordUsageInput{
+				Result: &ForwardResult{
+					RequestID: "gcache:create:" + tc.name, Model: "gemini-3.6-flash",
+					Usage: ClaudeUsage{InputTokens: 1_000_000}, CacheStorageTokenHours: 1_000_000,
+				},
+				APIKey: apiKey, User: apiKey.User, Account: account, PricingAt: tc.pricingAt,
+			}
+			require.True(t, svc.CacheCreatePriced(ctx, input))
+			quoted := svc.QuoteUsageCost(ctx, input)
+			require.InDelta(t, tc.wantTotal, quoted, 1e-9)
+			require.NoError(t, svc.RecordUsage(ctx, input))
+			require.InDelta(t, quoted, usageRepo.lastLog.ActualCost, 1e-9, "V2 落账金额必须与同一 PricingAt 报价完全一致")
+			require.NotNil(t, usageRepo.lastLog.UsageListValue)
+			require.InDelta(t, quoted, usageRepo.lastLog.UsageListValue.InexactFloat64(), 1e-9)
+		})
+	}
 }
 
 func TestFindGeminiCachedContentReferenceRejectsAmbiguousKeys(t *testing.T) {
@@ -533,6 +610,11 @@ func (s *fixedChargeCacheStub) ReserveInflightBalanceCovered(_ context.Context, 
 		return false, others, nil
 	}
 	return true, others, nil
+}
+
+func (s *fixedChargeCacheStub) ReserveInflightBalancePending(_ context.Context, userID int64, requestID string, amount float64, _ time.Duration) (float64, error) {
+	key := fmt.Sprintf("user:%d", userID)
+	return s.reserve(key, requestID, amount), nil
 }
 
 func (s *fixedChargeCacheStub) ReleaseInflightBalance(_ context.Context, userID int64, requestID string) error {

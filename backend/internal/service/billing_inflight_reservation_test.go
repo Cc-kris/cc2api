@@ -289,6 +289,22 @@ func (m *memInflightCache) ReserveInflightBalanceCovered(_ context.Context, _ in
 	return m.reserve(id, amount, balance, ttl, true)
 }
 
+func (m *memInflightCache) ReserveInflightBalancePending(_ context.Context, _ int64, id string, amount float64, ttl time.Duration) (float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failRes {
+		return 0, errors.New("redis down")
+	}
+	m.gc()
+	sum := 0.0
+	for _, v := range m.res {
+		sum += v
+	}
+	m.res[id] = amount
+	m.exp[id] = time.Now().Add(ttl)
+	return sum, nil
+}
+
 func (m *memInflightCache) ReleaseInflightBalance(_ context.Context, _ int64, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
