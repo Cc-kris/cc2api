@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 // Command Code 用量超限的响应式处理，依据官方错误说明
@@ -49,12 +51,23 @@ const (
 	// commandCodeAccountSpendLimitRecheck 是账号级花费上限（或作用域不明）的最长冷却：
 	// 管理员可能随时调高上限，到期后由下一次请求重新确认。
 	commandCodeAccountSpendLimitRecheck = time.Hour
+	// commandCodeWindowLimitFallbackCooldown 是已识别窗口用满但响应与快照均无重置时间时的
+	// 有上限临时冷却，避免交回通用 403 永久禁用账号。
+	commandCodeWindowLimitFallbackCooldown = time.Hour
 )
 
 var (
-	// commandCodeModelSpendLimitPattern 匹配组织为成员某个模型设的花费上限
-	// （"... spending limit your organization set for GLM-5."）；成员总额度没有 "for <模型>"。
-	commandCodeModelSpendLimitPattern = regexp.MustCompile(`(?i)spending limit your organization set for\s+([^.\s][^.]*)`)
+	// 锚定完整结构化错误消息模板，拒绝引号包装、请求参数回显、metadata 或非 JSON 响应。
+	commandCodeSpendLimitPattern = regexp.MustCompile(
+		`(?i)^(?:you(?:'ve| have) reached (?:the [^\n"']+? )?spending limit(?: your organization set(?:\s+for\s+([^\s."'][^."'\n]*))?)?|(?:organization\s+)?spending limit(?:\s+your organization set(?:\s+for\s+([^\s."'][^."'\n]*))?)?(?:\s+(?:reached|exceeded))?)\.?(?:\s*(?:it\s+)?resets in\s+[^"'\n]+)?\.?$`,
+	)
+	commandCodeModelSpendLimitPattern = regexp.MustCompile(`(?i)spending limit your organization set for\s+([^\s."'][^."'\n]*)`)
+	commandCodeWindowLimitPattern     = regexp.MustCompile(
+		`(?i)^you(?:'ve| have) reached your(?:\s+(?:5-hour|5\s*hour|weekly|monthly))?\s+usage limit\.?(?:\s*(?:it\s+)?resets in\s+[^"'\n]+)?\.?$`,
+	)
+	commandCodeCreditsExhaustedPattern = regexp.MustCompile(
+		`(?i)^(?:insufficient\s+(?:credits?|balance)|out of credits|no credits left|monthly credits (?:spent|exhausted)|usage exceeded|余额不足|balance is not enough|no enough balance)(?:\b[^"'\n]{0,80})?\.?$`,
+	)
 
 	openCodeGoUsageLimitResetPattern        = regexp.MustCompile(`(?i)\bresets\s+in\s+`)
 	openCodeGoUsageLimitDurationPartPattern = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks)\b`)
@@ -169,51 +182,104 @@ func cnProviderQuotaSnapshotReset(account *Account, now time.Time) *time.Time {
 	return earliest
 }
 
-// commandCodeSpendLimitIsModelScoped 报告花费上限是否只针对单个模型。
-func commandCodeSpendLimitIsModelScoped(body []byte) bool {
-	match := commandCodeModelSpendLimitPattern.FindSubmatch(body)
+// commandCodeSpendLimitIsModelScoped 报告已验证花费上限错误消息是否只针对单个模型。
+func commandCodeSpendLimitIsModelScoped(message string) bool {
+	match := commandCodeModelSpendLimitPattern.FindStringSubmatch(strings.TrimSpace(message))
 	if match == nil {
 		return false
 	}
-	target := strings.ToLower(strings.TrimSpace(string(match[1])))
+	target := strings.ToLower(strings.TrimSpace(match[1]))
 	return target != "" && !strings.HasPrefix(target, "you")
 }
 
-func classifyCommandCodeUsageError(body []byte) commandCodeUsageErrorKind {
-	text := strings.ToLower(string(body))
+// parseCommandCodeUsageError 严格从合法 JSON 的 error 对象中提取错误分类与对应的已验证错误消息。
+// 不扫描全响应 body、metadata、root 请求回显字段或非法 JSON；后续 reset 时长与模型范围
+// 必须只从返回的已验证消息解析。
+func parseCommandCodeUsageError(body []byte) (commandCodeUsageErrorKind, string) {
+	if !gjson.ValidBytes(body) {
+		return commandCodeUsageErrorNone, ""
+	}
+	errObj := gjson.GetBytes(body, "error")
+	if !errObj.IsObject() {
+		return commandCodeUsageErrorNone, ""
+	}
+
+	var errType, errCode string
+	if v := errObj.Get("type"); v.Type == gjson.String {
+		errType = strings.ToLower(strings.TrimSpace(v.String()))
+	}
+	if v := errObj.Get("code"); v.Type == gjson.String {
+		errCode = strings.ToLower(strings.TrimSpace(v.String()))
+	}
+
+	var messages []string
+	for _, path := range []string{"message", "details.message"} {
+		if v := errObj.Get(path); v.Type == gjson.String {
+			if trimmed := strings.TrimSpace(v.String()); trimmed != "" {
+				messages = append(messages, trimmed)
+			}
+		}
+	}
+
+	// 普通频率限制不应被当成用量窗口/积分耗尽。
+	if errType == "rate_limit" || errType == "rate_limit_error" || errCode == "rate_limit" || errCode == "rate_limit_error" {
+		return commandCodeUsageErrorNone, ""
+	}
+
+	// 1. 优先按已验证消息识别具体子类型（花费上限 > 滚动窗口 > 积分耗尽），
+	//    因为 usage_exceeded 错误类型同时覆盖三者。
+	for _, msg := range messages {
+		if commandCodeSpendLimitPattern.MatchString(msg) {
+			return commandCodeUsageSpendLimit, msg
+		}
+		if commandCodeWindowLimitPattern.MatchString(msg) {
+			return commandCodeUsageWindowLimit, msg
+		}
+	}
+	for _, msg := range messages {
+		if commandCodeCreditsExhaustedPattern.MatchString(msg) {
+			return commandCodeUsageCreditsExhausted, msg
+		}
+	}
+
+	// 2. 兜底匹配结构化 error.type / error.code（如 insufficient_credits / usage_exceeded）。
 	switch {
-	case strings.Contains(text, "spending limit"):
-		return commandCodeUsageSpendLimit
-	case strings.Contains(text, "usage limit"):
-		return commandCodeUsageWindowLimit
-	case cnProviderResponseIndicatesInsufficientBalance(body),
-		strings.Contains(text, "insufficient credit"),
-		strings.Contains(text, "out of credits"),
-		strings.Contains(text, "usage_exceeded"),
-		strings.Contains(text, "usage exceeded"):
-		return commandCodeUsageCreditsExhausted
+	case errType == "insufficient_credits" || errType == "insufficient_credit" ||
+		errType == "insufficient_balance" || errType == "out_of_credits" || errType == "usage_exceeded" ||
+		errCode == "insufficient_credits" || errCode == "insufficient_credit" ||
+		errCode == "insufficient_balance" || errCode == "out_of_credits" || errCode == "usage_exceeded":
+		msg := ""
+		if len(messages) > 0 {
+			msg = messages[0]
+		}
+		return commandCodeUsageCreditsExhausted, msg
 	default:
-		return commandCodeUsageErrorNone
+		return commandCodeUsageErrorNone, ""
 	}
 }
 
-// commandCodeResetAt 解析文案中的 "Resets in 2h 41m" / "resets in 3 days"；无法解析
-// 或超过 maxWait 时返回 nil。
-func commandCodeResetAt(body []byte, now time.Time, maxWait time.Duration) *time.Time {
-	after := parseOpenCodeGoUsageLimitResetDuration(extractUpstreamErrorMessage(body))
-	if after <= 0 {
-		after = parseOpenCodeGoUsageLimitResetDuration(string(body))
-	}
+func classifyCommandCodeUsageError(body []byte) commandCodeUsageErrorKind {
+	kind, _ := parseCommandCodeUsageError(body)
+	return kind
+}
+
+// commandCodeResetAt 仅从已验证错误消息中解析 "Resets in 2h 41m" / "resets in 3 days"；
+// 无法解析或超过 maxWait 时返回 nil。
+func commandCodeResetAt(message string, now time.Time, maxWait time.Duration) *time.Time {
+	after := parseOpenCodeGoUsageLimitResetDuration(message)
 	if after <= 0 || after > maxWait {
 		return nil
 	}
-	until := now.Add(after)
+	until := now.Add(after).UTC().Truncate(time.Microsecond)
 	return &until
 }
 
 // handleCommandCodeUsageError 处理已识别的 Command Code 用量超限；handled=false 时由
 // 调用方继续走默认逻辑。shouldDisable 与同类状态码的既有口径一致：429 不置位；
-// 只限单个模型时也不置位，避免调用方把整个账号拉黑。
+// 只限单个模型或正充值积分忽略窗口限额时也不置位，避免调用方把整个账号拉黑。
+//
+// 已识别为可恢复限额错误时（即使缺 reset 或持久化失败），handled 始终为 true，
+// 绝不交回通用 403 鉴权错误分支将账号永久 SetError。
 func (s *RateLimitService) handleCommandCodeUsageError(
 	ctx context.Context,
 	account *Account,
@@ -222,32 +288,42 @@ func (s *RateLimitService) handleCommandCodeUsageError(
 	upstreamMsg string,
 ) (handled, shouldDisable bool) {
 	accountWide := statusCode != http.StatusTooManyRequests
-	now := time.Now()
-	switch classifyCommandCodeUsageError(responseBody) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	kind, limitMessage := parseCommandCodeUsageError(responseBody)
+	switch kind {
 	case commandCodeUsageWindowLimit:
-		until := commandCodeResetAt(responseBody, now, commandCodeMaxWindowCooldown)
+		// 有正充值积分时账号不受滚动窗口约束：绝不触发窗口停调，但返回 handled=true
+		// 防止 402/403 落入通用余额不足或永久鉴权错误分支。
+		if !commandCodeWindowsBinding(account.Extra) {
+			slog.Info("command_code_window_limit_ignored_purchased_credits",
+				"account_id", account.ID, "status_code", statusCode)
+			return true, false
+		}
+		until := commandCodeResetAt(limitMessage, now, commandCodeMaxWindowCooldown)
 		if until == nil {
 			until = cnProviderQuotaSnapshotReset(account, now)
 		}
 		if until == nil {
-			return false, false
+			fallback := now.Add(commandCodeWindowLimitFallbackCooldown)
+			until = &fallback
 		}
+		untilUTC := until.UTC().Truncate(time.Microsecond)
 		reason := commandCodeUsageLimitReason
 		if msg := strings.TrimSpace(upstreamMsg); msg != "" {
 			reason += ": " + msg
 		}
-		s.notifyAccountSchedulingBlocked(account, *until, commandCodeUsageLimitReason)
-		if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, *until, reason); err != nil {
-			slog.Warn("command_code_usage_limit_set_failed", "account_id", account.ID, "error", err)
-			return false, false
+		s.notifyAccountSchedulingBlocked(account, untilUTC, commandCodeUsageLimitReason)
+		if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, untilUTC, reason); err != nil {
+			slog.Warn("command_code_usage_limit_set_failed", "account_id", account.ID, "status_code", statusCode, "error", err)
+			return true, accountWide
 		}
-		slog.Info("command_code_usage_limit", "account_id", account.ID, "status_code", statusCode, "reset_at", until.UTC())
+		slog.Info("command_code_usage_limit", "account_id", account.ID, "status_code", statusCode, "reset_at", untilUTC)
 		return true, accountWide
 	case commandCodeUsageCreditsExhausted:
 		s.handleCNProviderInsufficientBalance(ctx, account, upstreamMsg)
 		return true, accountWide
 	case commandCodeUsageSpendLimit:
-		return true, s.handleCommandCodeSpendLimit(ctx, account, statusCode, responseBody, now)
+		return true, s.handleCommandCodeSpendLimit(ctx, account, statusCode, limitMessage, now)
 	default:
 		return false, false
 	}
@@ -257,36 +333,36 @@ func (s *RateLimitService) handleCommandCodeUsageError(
 // 模型，冷却到文案中的重置时间；成员总额度或作用域不明时整个账号冷却，但最长
 // commandCodeAccountSpendLimitRecheck，避免管理员调高上限后账号仍停用数天，也不会
 // 因累积 403 被永久禁用。
-func (s *RateLimitService) handleCommandCodeSpendLimit(ctx context.Context, account *Account, statusCode int, responseBody []byte, now time.Time) (shouldDisable bool) {
-	reset := commandCodeResetAt(responseBody, now, commandCodeMaxSpendLimitCooldown)
+func (s *RateLimitService) handleCommandCodeSpendLimit(ctx context.Context, account *Account, statusCode int, limitMessage string, now time.Time) (shouldDisable bool) {
+	reset := commandCodeResetAt(limitMessage, now, commandCodeMaxSpendLimitCooldown)
 	modelKey := upstreamErrorModel(ctx, account)
-	if modelKey != "" && commandCodeSpendLimitIsModelScoped(responseBody) {
+	if modelKey != "" && commandCodeSpendLimitIsModelScoped(limitMessage) {
 		until := reset
 		if until == nil {
 			fallback, ok := s.get429FallbackCooldown(ctx, account)
 			if !ok || fallback <= 0 {
 				fallback = time.Duration(defaultRateLimit429CooldownSeconds) * time.Second
 			}
-			next := now.Add(fallback)
+			next := now.Add(fallback).UTC().Truncate(time.Microsecond)
 			until = &next
 		}
-		setAccountModelRateLimitSnapshot(account, modelKey, *until, commandCodeSpendLimitReason, now)
 		if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, modelKey, *until, commandCodeSpendLimitReason); err != nil {
 			slog.Warn("command_code_spend_limit_set_failed", "account_id", account.ID, "model", modelKey, "error", err)
 		} else {
+			setAccountModelRateLimitSnapshot(account, modelKey, *until, commandCodeSpendLimitReason, now)
 			s.notifyModelCooldownPersisted(ctx, account.ID)
 		}
 		slog.Info("command_code_spend_limit", "account_id", account.ID, "model", modelKey, "status_code", statusCode, "reset_at", until.UTC())
 		return false
 	}
-	until := now.Add(commandCodeAccountSpendLimitRecheck)
+	until := now.Add(commandCodeAccountSpendLimitRecheck).UTC().Truncate(time.Microsecond)
 	if reset != nil && reset.Before(until) {
-		until = *reset
+		until = reset.UTC().Truncate(time.Microsecond)
 	}
 	s.notifyAccountSchedulingBlocked(account, until, commandCodeSpendLimitReason)
 	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, commandCodeSpendLimitReason); err != nil {
 		slog.Warn("command_code_spend_limit_set_failed", "account_id", account.ID, "error", err)
 	}
-	slog.Info("command_code_spend_limit", "account_id", account.ID, "status_code", statusCode, "until", until.UTC())
+	slog.Info("command_code_spend_limit", "account_id", account.ID, "status_code", statusCode, "until", until)
 	return statusCode != http.StatusTooManyRequests
 }

@@ -9413,6 +9413,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	hadBillingModels := len(billingModels) > 0
 	billingModels = s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
+	if account.IsCNProvider() && isClaudeModelName(billingModel) && !s.hasExplicitOpenAIModelPricing(ctx, billingModel, apiKey) && len(billingModels) > 0 {
+		billingModel = billingModels[0]
+	}
 	serviceTier := ""
 	if result.ServiceTier != nil {
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
@@ -9623,6 +9626,14 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		result.UpstreamModel,
 	)
 	if !standaloneSearch {
+		salesPricingCtx := ctx
+		if account.IsCNProvider() {
+			var group *Group
+			if apiKey != nil {
+				group = apiKey.Group
+			}
+			salesPricingCtx = withCNProviderClaudeExplicitPricingOnly(salesPricingCtx, group)
+		}
 		pricingResolver, pricingSettings := s.resolver, s.settingService
 		if input.AlphaSearchQuote != nil {
 			// Snapshot the realized per-call price. Model/channel pricing, including v2,
@@ -9630,7 +9641,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			pricingResolver, pricingSettings = nil, nil
 		}
 		pricingContext, pricingErr := ResolveLegacySalesPricingContext(
-			ctx,
+			salesPricingCtx,
 			pricingResolver,
 			s.billingService,
 			requestedModel,
@@ -9648,7 +9659,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			logger.L().With(zap.String("component", "service.openai_gateway"), zap.String("billing_model", billingModel)).Warn("usage.sales_pricing_snapshot_failed", zap.Error(pricingErr))
 		} else {
 			appliedCost, applyErr := ApplyConfiguredSalesPricing(
-				ctx, pricingSettings, pricingResolver, s.channelService, s.billingService,
+				salesPricingCtx, pricingSettings, pricingResolver, s.channelService, s.billingService,
 				apiKey.GroupID, requestedModel, usageLog, pricingContext, cost,
 				decimal.NewFromFloat(usageLog.RateMultiplier),
 			)
@@ -10163,21 +10174,38 @@ func (s *OpenAIGatewayService) filterCNProviderBillingModelCandidates(ctx contex
 // hasExplicitOpenAIModelPricing 报告模型在当前分组/渠道下是否配置了显式定价
 // （渠道定价或分组级 ModelPricing 显式价格字段）。
 func (s *OpenAIGatewayService) hasExplicitOpenAIModelPricing(ctx context.Context, billingModel string, apiKey *APIKey) bool {
-	if apiKey == nil || apiKey.Group == nil {
+	if apiKey == nil {
 		return false
 	}
-	if s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey) != nil {
-		return true
+	var groupID *int64
+	if apiKey.Group != nil {
+		gid := apiKey.Group.ID
+		groupID = &gid
+	} else if apiKey.GroupID != nil {
+		groupID = apiKey.GroupID
+	}
+	if groupID == nil {
+		return false
+	}
+	resolverEnabled := s.settingService == nil || s.settingService.IsSalesPricingResolverEnabled(ctx)
+	if resolverEnabled {
+		if s.resolver != nil {
+			resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: groupID})
+			if resolved != nil && resolved.Source == PricingSourceChannel {
+				return true
+			}
+		}
+		if s.channelService != nil && s.channelService.GetChannelModelPricing(ctx, *groupID, billingModel) != nil {
+			return true
+		}
 	}
 	if groupHasExplicitModelPricing(apiKey.Group, billingModel) {
 		return true
 	}
-	if s.resolver != nil && (s.settingService == nil || s.settingService.IsSalesPricingResolverEnabled(ctx)) {
-		if s.resolver.groupRepo != nil {
-			if group, err := s.resolver.groupRepo.GetByIDLite(ctx, apiKey.Group.ID); err == nil && group != nil {
-				if groupHasExplicitModelPricing(group, billingModel) {
-					return true
-				}
+	if resolverEnabled && s.resolver != nil && s.resolver.groupRepo != nil {
+		if group, err := s.resolver.groupRepo.GetByIDLite(ctx, *groupID); err == nil && group != nil {
+			if groupHasExplicitModelPricing(group, billingModel) {
+				return true
 			}
 		}
 	}

@@ -26,9 +26,18 @@ type commandCodeAlphaUpstream struct {
 }
 
 type commandCodeAlphaResponse struct {
-	status int
-	body   string
+	status    int
+	body      string
+	readErr   error
+	onRequest func(*http.Request)
 }
+
+type commandCodeErrReadCloser struct {
+	err error
+}
+
+func (e commandCodeErrReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e commandCodeErrReadCloser) Close() error             { return nil }
 
 func (u *commandCodeAlphaUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	u.mu.Lock()
@@ -38,9 +47,16 @@ func (u *commandCodeAlphaUpstream) Do(req *http.Request, _ string, _ int64, _ in
 	if !ok {
 		resp = commandCodeAlphaResponse{status: http.StatusNotFound, body: `{"error":"not found"}`}
 	}
+	if resp.onRequest != nil {
+		resp.onRequest(req)
+	}
+	var body io.ReadCloser = io.NopCloser(strings.NewReader(resp.body))
+	if resp.readErr != nil {
+		body = commandCodeErrReadCloser{err: resp.readErr}
+	}
 	return &http.Response{
 		StatusCode: resp.status,
-		Body:       io.NopCloser(strings.NewReader(resp.body)),
+		Body:       body,
 		Header:     make(http.Header),
 		Request:    req,
 	}, nil
@@ -338,12 +354,103 @@ func TestCommandCodeWindowsIgnoredWithPurchasedCredits(t *testing.T) {
 		"command_code_5h_reset_at":       future,
 		"command_code_purchased_credits": 0.0,
 	}
-	require.NotEmpty(t, cnProviderThresholdCandidates(account, PlatformCommandCode))
+	require.True(t, commandCodeWindowsBinding(account.Extra))
 	require.NotNil(t, cnProviderQuotaSnapshotReset(account, time.Now()))
 
 	account.Extra["command_code_purchased_credits"] = 12.5
-	require.Empty(t, cnProviderThresholdCandidates(account, PlatformCommandCode))
+	require.False(t, commandCodeWindowsBinding(account.Extra))
 	require.Nil(t, cnProviderQuotaSnapshotReset(account, time.Now()))
+}
+
+// 正充值积分账号不受滚动窗口约束：无论响应携带明确 reset、无 reset 还是存在旧窗口快照，
+// 均不得触发窗口停调，也不得落入通用 402/403 永久禁用；但真实积分不足与组织花费上限仍照常生效。
+func TestHandleUpstreamError_CommandCodePositivePurchasedCreditsIgnoresWindowLimit(t *testing.T) {
+	future := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+	windowCases := []struct {
+		name     string
+		body     string
+		snapshot bool
+	}{
+		{"with explicit reset", `{"error":{"type":"usage_exceeded","message":"You've reached your 5-hour usage limit. Resets in 2h 41m (3:00 PM)."}}`, false},
+		{"without reset", `{"error":{"message":"You've reached your weekly usage limit."}}`, false},
+		{"with stale window snapshot", `{"error":{"message":"You've reached your 5-hour usage limit."}}`, true},
+	}
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests} {
+		for _, tc := range windowCases {
+			t.Run(http.StatusText(status)+"/"+tc.name, func(t *testing.T) {
+				repo := &commandCodeRateLimitRepo{}
+				account := commandCodeUsageAccount()
+				account.Extra = map[string]any{"command_code_purchased_credits": 12.5}
+				if tc.snapshot {
+					account.Extra["command_code_5h_used_percent"] = 100.0
+					account.Extra["command_code_5h_reset_at"] = future
+				}
+				shouldDisable := NewRateLimitService(repo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+					context.Background(), account, status, http.Header{}, []byte(tc.body))
+				require.False(t, shouldDisable)
+				require.Zero(t, repo.tempCalls)
+				require.Zero(t, repo.setErrorCalls)
+				require.Zero(t, repo.rateLimitedCalls)
+				require.Empty(t, repo.modelLimits)
+			})
+		}
+	}
+
+	// 正充值积分不豁免真实积分不足。
+	creditsRepo := &commandCodeRateLimitRepo{}
+	creditsAccount := commandCodeUsageAccount()
+	creditsAccount.Extra = map[string]any{"command_code_purchased_credits": 12.5}
+	shouldDisable := NewRateLimitService(creditsRepo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+		context.Background(), creditsAccount, http.StatusPaymentRequired, http.Header{}, []byte(`{"error":{"message":"Insufficient credits"}}`))
+	require.True(t, shouldDisable)
+	require.Equal(t, 1, creditsRepo.tempCalls)
+	require.Zero(t, creditsRepo.setErrorCalls)
+
+	// 正充值积分不豁免组织花费上限。
+	spendRepo := &commandCodeRateLimitRepo{}
+	spendAccount := commandCodeUsageAccount()
+	spendAccount.Extra = map[string]any{"command_code_purchased_credits": 12.5}
+	shouldDisable = NewRateLimitService(spendRepo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+		context.Background(), spendAccount, http.StatusForbidden, http.Header{}, []byte(commandCodeMemberSpendLimitBody), "glm-5")
+	require.True(t, shouldDisable)
+	require.Equal(t, 1, spendRepo.tempCalls)
+	require.Equal(t, commandCodeSpendLimitReason, spendRepo.lastTempReason)
+	require.Zero(t, spendRepo.setErrorCalls)
+}
+
+type commandCodeTempFailRepo struct {
+	commandCodeRateLimitRepo
+}
+
+func (r *commandCodeTempFailRepo) SetTempUnschedulable(context.Context, int64, time.Time, string) error {
+	return errors.New("db unavailable")
+}
+
+// 已识别的 Command Code 403 限额错误在无 reset 且无快照、或冷却写入失败时，
+// 均采用可恢复语义，绝不落入通用 403 -> SetError 永久禁用账号。
+func TestHandleUpstreamError_CommandCode403RecognizedLimitNeverSetsError(t *testing.T) {
+	t.Run("window limit without reset and without snapshot uses bounded cooldown", func(t *testing.T) {
+		repo := &commandCodeRateLimitRepo{}
+		account := commandCodeUsageAccount()
+		shouldDisable := NewRateLimitService(repo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+			context.Background(), account, http.StatusForbidden, http.Header{},
+			[]byte(`{"error":{"message":"You've reached your weekly usage limit."}}`))
+		require.True(t, shouldDisable)
+		require.Zero(t, repo.setErrorCalls)
+		require.Equal(t, 1, repo.tempCalls)
+		require.True(t, strings.HasPrefix(repo.lastTempReason, commandCodeUsageLimitReason))
+		require.WithinDuration(t, time.Now().Add(commandCodeWindowLimitFallbackCooldown), repo.tempUntil, time.Minute)
+	})
+
+	t.Run("window limit persistence failure does not fall through to SetError", func(t *testing.T) {
+		repo := &commandCodeTempFailRepo{}
+		account := commandCodeUsageAccount()
+		shouldDisable := NewRateLimitService(repo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+			context.Background(), account, http.StatusForbidden, http.Header{},
+			[]byte(`{"error":{"type":"usage_exceeded","message":"You've reached your 5-hour usage limit. Resets in 2h 41m."}}`))
+		require.True(t, shouldDisable)
+		require.Zero(t, repo.setErrorCalls)
+	})
 }
 
 // 积分不足（402）是可恢复状态：临时停调，不能永久置 error。
@@ -522,21 +629,26 @@ func TestHandleUpstreamError_CommandCodeSpendLimitWithoutModelShortCooldown(t *t
 }
 
 func TestCommandCodeSpendLimitScope(t *testing.T) {
-	require.True(t, commandCodeSpendLimitIsModelScoped([]byte(commandCodeSpendLimitBody)))
-	require.True(t, commandCodeSpendLimitIsModelScoped([]byte(`spending limit your organization set for gpt-5.5. It resets in 2 days.`)))
-	require.False(t, commandCodeSpendLimitIsModelScoped([]byte(commandCodeMemberSpendLimitBody)))
-	require.False(t, commandCodeSpendLimitIsModelScoped([]byte(`You've reached the $50.00/mo spending limit your organization set for you.`)))
-	require.False(t, commandCodeSpendLimitIsModelScoped([]byte(`spending limit reached`)))
+	_, msg := parseCommandCodeUsageError([]byte(commandCodeSpendLimitBody))
+	require.True(t, commandCodeSpendLimitIsModelScoped(msg))
+	require.True(t, commandCodeSpendLimitIsModelScoped(`spending limit your organization set for gpt-5.5. It resets in 2 days.`))
+	_, memberMsg := parseCommandCodeUsageError([]byte(commandCodeMemberSpendLimitBody))
+	require.False(t, commandCodeSpendLimitIsModelScoped(memberMsg))
+	require.False(t, commandCodeSpendLimitIsModelScoped(`You've reached the $50.00/mo spending limit your organization set for you.`))
+	require.False(t, commandCodeSpendLimitIsModelScoped(`spending limit reached`))
 }
 
-// commandCodeStatefulRepo 把停调写回同一个账号对象，用于验证完整的状态转换。
+// commandCodeStatefulRepo 把停调写回同一个账号对象，并支持按 (reason, until) 条件清除。
 type commandCodeStatefulRepo struct {
 	AccountRepository
+	mu         sync.Mutex
 	account    *Account
 	clearCalls int
 }
 
 func (r *commandCodeStatefulRepo) GetByID(_ context.Context, _ int64) (*Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	clone := *r.account
 	return &clone, nil
 }
@@ -546,16 +658,35 @@ func (r *commandCodeStatefulRepo) UpdateExtra(_ context.Context, _ int64, _ map[
 }
 
 func (r *commandCodeStatefulRepo) SetTempUnschedulable(_ context.Context, _ int64, until time.Time, reason string) error {
-	r.account.TempUnschedulableUntil = &until
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u := until.UTC().Truncate(time.Microsecond)
+	r.account.TempUnschedulableUntil = &u
 	r.account.TempUnschedulableReason = reason
 	return nil
 }
 
 func (r *commandCodeStatefulRepo) ClearTempUnschedulable(_ context.Context, _ int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.clearCalls++
 	r.account.TempUnschedulableUntil = nil
 	r.account.TempUnschedulableReason = ""
 	return nil
+}
+
+func (r *commandCodeStatefulRepo) ClearTempUnschedulableIfMatches(_ context.Context, _ int64, expectedReason string, expectedUntil time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.account.TempUnschedulableUntil == nil ||
+		!r.account.TempUnschedulableUntil.UTC().Equal(expectedUntil.UTC()) ||
+		r.account.TempUnschedulableReason != expectedReason {
+		return false, nil
+	}
+	r.clearCalls++
+	r.account.TempUnschedulableUntil = nil
+	r.account.TempUnschedulableReason = ""
+	return true, nil
 }
 
 func commandCodeCreditsBody(purchased float64) string {
@@ -624,4 +755,120 @@ func TestClassifyCommandCodeUsageError(t *testing.T) {
 	for body, want := range cases {
 		require.Equal(t, want, classifyCommandCodeUsageError([]byte(body)), body)
 	}
+}
+
+// 并发交错测试：恢复探针飞行期间并发写入 command_code_spend_limit，旧快照探针完成时
+// 必须条件拒绝清除，保留新的非窗口停调。
+func TestCommandCodeTopUpProbeRacePreservesNewerSpendLimit(t *testing.T) {
+	account := commandCodeUsageAccount()
+	account.Schedulable = true
+	repo := &commandCodeStatefulRepo{account: account}
+	rateLimit := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+
+	rateLimit.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{},
+		[]byte(`{"error":{"message":"You've reached your 5-hour usage limit. Resets in 3h 10m."}}`))
+	require.True(t, strings.HasPrefix(account.TempUnschedulableReason, commandCodeUsageLimitReason))
+
+	// 复制探针开始时观察到的旧快照。
+	probeSnapshot := *account
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	upstream := newCommandCodeAlphaUpstream(`{"org": null}`)
+	upstream.responses["/alpha/billing/credits"] = commandCodeAlphaResponse{
+		status: http.StatusOK,
+		body:   commandCodeCreditsBody(25),
+		onRequest: func(*http.Request) {
+			close(entered)
+			<-release
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := newCommandCodeQuotaService(repo, upstream).GetSnapshot(context.Background(), &probeSnapshot, true)
+		done <- err
+	}()
+
+	<-entered
+	rateLimit.HandleUpstreamError(context.Background(), account, http.StatusForbidden, http.Header{}, []byte(commandCodeMemberSpendLimitBody), "glm-5")
+	close(release)
+
+	require.NoError(t, <-done)
+	require.Zero(t, repo.clearCalls, "stale probe snapshot must not clear newer spend limit")
+	stored, err := repo.GetByID(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, commandCodeSpendLimitReason, stored.TempUnschedulableReason)
+	require.False(t, stored.IsSchedulable())
+}
+
+// whoami 身份结构不完整时必须显式失败，绝不回退个人钱包去请求 /alpha/billing/credits。
+func TestCommandCodeWhoamiIncompleteIdentityRejectsFallback(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty object":  `{}`,
+		"json null":     `null`,
+		"empty org":     `{"org":{}}`,
+		"empty org id":  `{"org":{"id":""}}`,
+		"blank org id":  `{"org":{"id":"   "}}`,
+		"null org id":   `{"org":{"id":null}}`,
+		"string org":    `{"org":"team"}`,
+		"number org id": `{"org":{"id":123}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			upstream := newCommandCodeAlphaUpstream(body)
+			fetcher := NewHTTPCNProviderQuotaFetcher(upstream, clineTestConfig(), nil)
+
+			_, err := fetcher.fetchCommandCodeQuotaSnapshot(context.Background(), commandCodeUsageAccount(), true)
+			require.ErrorIs(t, err, errCommandCodeInvalidResponse)
+			require.Nil(t, upstream.request("/alpha/billing/credits"), "must not fall back to personal wallet")
+		})
+	}
+}
+
+// Command Code 仅从结构化 error 对象提取已验证错误消息，拒绝回显/metadata/非 JSON，
+// 且只从同一已验证错误消息中解析 reset 时长。
+func TestCommandCodeUsageErrorRejectsUnstructuredAndEchoes(t *testing.T) {
+	for name, body := range map[string]string{
+		"plain text window":      `You've reached your 5-hour usage limit. Resets in 2h.`,
+		"malformed json":         `{"error":{"message":"Insufficient credits"}`,
+		"root message":           `{"message":"You've reached your 5-hour usage limit. Resets in 2h."}`,
+		"metadata window":        `{"error":{"type":"rate_limit","message":"Rate limit exceeded","metadata":{"message":"You've reached your 5-hour usage limit. Resets in 2h."}}}`,
+		"metadata spend":         `{"error":{"message":"Invalid request","metadata":{"message":"You've reached the $10.00/mo spending limit your organization set for GLM-5."}}}`,
+		"request echo":           `{"error":{"message":"Invalid model"},"request":{"prompt":"You've reached your weekly usage limit."}}`,
+		"quoted window in error": `{"error":{"code":"invalid_request_error","message":"Model \"You've reached your 5-hour usage limit.\" not found"}}`,
+		"quoted spend in error":  `{"error":{"message":"Invalid model: 'You've reached the $10.00/mo spending limit your organization set for GLM-5.'"}}`,
+		"quoted credits in err":  `{"error":{"message":"Invalid parameter: insufficient credits is not valid"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, commandCodeUsageErrorNone, classifyCommandCodeUsageError([]byte(body)))
+			repo := &commandCodeRateLimitRepo{}
+			NewRateLimitService(repo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+				context.Background(), commandCodeUsageAccount(), http.StatusTooManyRequests, http.Header{}, []byte(body))
+			require.Zero(t, repo.tempCalls)
+			require.Empty(t, repo.modelLimits)
+		})
+	}
+
+	// reset 时长只能从已验证 error.message 解析，忽略 metadata 中伪造的 "Resets in 6 days"。
+	repo := &commandCodeRateLimitRepo{}
+	body := `{"error":{"message":"You've reached your 5-hour usage limit."},"metadata":{"hint":"Resets in 6 days"}}`
+	NewRateLimitService(repo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+		context.Background(), commandCodeUsageAccount(), http.StatusTooManyRequests, http.Header{}, []byte(body))
+	require.Equal(t, 1, repo.tempCalls)
+	require.WithinDuration(t, time.Now().Add(commandCodeWindowLimitFallbackCooldown), repo.tempUntil, time.Minute, "must ignore metadata reset hint")
+}
+
+// 响应读取错误与超过 providerUsageMaxBodyBytes 的响应体必须显式报错，不能静默截断。
+func TestCommandCodeUsageClientRejectsReadErrorAndOversizedBody(t *testing.T) {
+	account := commandCodeUsageAccount()
+
+	readErrUpstream := newCommandCodeAlphaUpstream(`{"org": null}`)
+	readErrUpstream.responses["/alpha/whoami"] = commandCodeAlphaResponse{status: http.StatusOK, readErr: errors.New("unexpected EOF")}
+	_, err := NewHTTPCNProviderQuotaFetcher(readErrUpstream, clineTestConfig(), nil).fetchCommandCodeQuotaSnapshot(context.Background(), account, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unexpected EOF")
+
+	oversizedUpstream := newCommandCodeAlphaUpstream(`{"org": null, "pad": "` + strings.Repeat("a", providerUsageMaxBodyBytes) + `"}`)
+	_, err = NewHTTPCNProviderQuotaFetcher(oversizedUpstream, clineTestConfig(), nil).fetchCommandCodeQuotaSnapshot(context.Background(), account, true)
+	require.ErrorIs(t, err, errCommandCodeInvalidResponse)
+	require.Nil(t, oversizedUpstream.request("/alpha/billing/credits"))
 }

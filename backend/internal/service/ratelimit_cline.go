@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"log/slog"
-	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -72,10 +71,12 @@ const (
 )
 
 var (
-	// clinePassLimitPattern 与 Cline 客户端的判定一致："you have reached your" 开头、
-	// "please try again later." 结尾，中间含 "clinepass limit"。
-	clinePassLimitPattern = regexp.MustCompile(`(?is)you have reached your(.*?)clinepass limit.*?please try again later\.`)
-	clineTryAgainPattern  = regexp.MustCompile(`(?i)\btry\s+again\s+in\s+`)
+	// 锚定完整官方文案模板，拒绝带引号、前缀或参数回显包装的非限额错误消息。
+	clinePassLimitPattern         = regexp.MustCompile(`(?i)^you have reached your([^"'\n]{0,40})clinepass limit([^"'\n]{0,80})please try again later\.?$`)
+	clinePassNotSubscribedPattern = regexp.MustCompile(`(?i)^the user is not subscribed to required model plan\.?$`)
+	clinePassOrgAccountPattern    = regexp.MustCompile(`(?i)^organization accounts cannot use individual model inference subscriptions\.?$`)
+	clineFreeModelLimitPattern    = regexp.MustCompile(`(?i)^free limit reached on model\s+[^\s"']+?(?:[.,]\s*(?:please\s+)?try again in\s+[0-9a-z.\s]+)?\.?$`)
+	clineTryAgainPattern          = regexp.MustCompile(`(?i)\btry\s+again\s+in\s+`)
 )
 
 // parseClineError 返回错误分类与命中的限额消息，后者用于解析窗口和重试时间。
@@ -124,14 +125,14 @@ func classifyClineErrorCode(code string) clineErrorKind {
 }
 
 func classifyClineLimitMessage(message string) clineErrorKind {
-	text := strings.ToLower(message)
+	trimmed := strings.TrimSpace(message)
 	switch {
-	case strings.Contains(text, "organization accounts cannot use individual model inference subscriptions"),
-		strings.Contains(text, "the user is not subscribed to required model plan"):
+	case clinePassOrgAccountPattern.MatchString(trimmed),
+		clinePassNotSubscribedPattern.MatchString(trimmed):
 		return clinePassUnavailable
-	case strings.Contains(text, "free limit reached on model"):
+	case clineFreeModelLimitPattern.MatchString(trimmed):
 		return clineFreeModelLimit
-	case clinePassLimitPattern.MatchString(message):
+	case clinePassLimitPattern.MatchString(trimmed):
 		return clinePassLimit
 	default:
 		return clineErrorNone
@@ -150,13 +151,13 @@ func clineErrorWallet(kind clineErrorKind) string {
 	}
 }
 
-// clinePassWindow 返回 ClinePass 超限文案所指的窗口（5h / weekly / monthly）。
-func clinePassWindow(body []byte) string {
-	match := clinePassLimitPattern.FindSubmatch(body)
+// clinePassWindow 返回已验证 ClinePass 超限消息所指的窗口（5h / weekly / monthly）。
+func clinePassWindow(message string) string {
+	match := clinePassLimitPattern.FindStringSubmatch(strings.TrimSpace(message))
 	if match == nil {
 		return "5h"
 	}
-	window := strings.ToLower(string(match[1]))
+	window := strings.ToLower(match[1])
 	switch {
 	case strings.Contains(window, "month"):
 		return "monthly"
@@ -205,22 +206,25 @@ func clinePassLimitCooldown(account *Account, window string, now time.Time) time
 	}
 }
 
-// clineFreeModelResetAfter 解析 "try again in 3h 20m"；无法解析或超出上限时返回 0。
-func clineFreeModelResetAfter(body []byte) time.Duration {
-	text := string(body)
-	loc := clineTryAgainPattern.FindStringIndex(text)
+// clineFreeModelResetAfter 解析已验证免费模型超限消息中的 "try again in 3h 20m"；
+// 无法解析或超出上限时返回 0。
+func clineFreeModelResetAfter(message string) time.Duration {
+	loc := clineTryAgainPattern.FindStringIndex(message)
 	if loc == nil {
 		return 0
 	}
-	after := parseOpenCodeGoUsageLimitResetDuration("resets in " + text[loc[1]:])
+	after := parseOpenCodeGoUsageLimitResetDuration("resets in " + message[loc[1]:])
 	if after <= 0 || after > clineFreeModelMaxCooldown {
 		return 0
 	}
 	return after
 }
 
-// handleClineError 处理已识别的 Cline 上游错误：冷却对应钱包（或免费模型本身），不停
-// 整个账号。handled=false 时由调用方继续走默认逻辑。
+// handleClineError 处理已识别的 Cline 上游错误：仅凭结构化限额证据冷却对应钱包
+// （或免费模型本身），不停整个账号。
+//
+// 返回值语义为“是否已识别为 Cline 限额错误”，与“冷却是否持久化成功”解耦：
+// 即使冷却落库失败，也不得交回通用 402/403 鉴权错误分支将账号永久置为 error。
 func (s *RateLimitService) handleClineError(
 	ctx context.Context,
 	account *Account,
@@ -229,10 +233,6 @@ func (s *RateLimitService) handleClineError(
 	upstreamMsg string,
 ) bool {
 	kind, limitMessage := parseClineError(responseBody)
-	if kind == clineErrorNone && statusCode == http.StatusPaymentRequired {
-		// 402 只会来自积分不足（ClinePass 超限走 429 等其他状态码）。
-		kind = clineCreditsExhausted
-	}
 	if kind == clineErrorNone {
 		return false
 	}
@@ -246,7 +246,8 @@ func (s *RateLimitService) handleClineError(
 		}
 	}
 	if scope == "" {
-		return false
+		slog.Warn("cline_limit_missing_scope", "account_id", account.ID, "status_code", statusCode, "kind", kind)
+		return true
 	}
 
 	var cooldown time.Duration
@@ -262,11 +263,11 @@ func (s *RateLimitService) handleClineError(
 			cooldown = clinePassLimitCooldown(account, "5h", now)
 		}
 	case clinePassLimit:
-		cooldown, reason = clinePassLimitCooldown(account, clinePassWindow([]byte(limitMessage)), now), clinePassLimitReason
+		cooldown, reason = clinePassLimitCooldown(account, clinePassWindow(limitMessage), now), clinePassLimitReason
 	case clinePassUnavailable:
 		cooldown, reason = clineLimitRecheck, clinePassUnavailableReason
 	case clineFreeModelLimit:
-		cooldown, reason = clineFreeModelResetAfter([]byte(limitMessage)), clineFreeModelLimitReason
+		cooldown, reason = clineFreeModelResetAfter(limitMessage), clineFreeModelLimitReason
 		if cooldown <= 0 {
 			cooldown = clineLimitRecheck
 		}
@@ -276,11 +277,11 @@ func (s *RateLimitService) handleClineError(
 		reason += ": " + msg
 	}
 
-	setAccountModelRateLimitSnapshot(account, scope, until, reason, now)
 	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, scope, until, reason); err != nil {
-		slog.Warn("cline_limit_set_failed", "account_id", account.ID, "scope", scope, "error", err)
-		return false
+		slog.Warn("cline_limit_set_failed", "account_id", account.ID, "scope", scope, "status_code", statusCode, "error", err)
+		return true
 	}
+	setAccountModelRateLimitSnapshot(account, scope, until, reason, now)
 	s.notifyModelCooldownPersisted(ctx, account.ID)
 	slog.Info("cline_limit", "account_id", account.ID, "scope", scope, "model", modelKey,
 		"status_code", statusCode, "until", until.UTC())

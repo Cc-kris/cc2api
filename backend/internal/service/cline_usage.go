@@ -192,9 +192,15 @@ func (c *clineAccountClient) get(ctx context.Context, path string) (gjson.Result
 		return gjson.Result{}, fmt.Errorf("upstream request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, providerUsageMaxBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, providerUsageMaxBodyBytes+1))
+	if err != nil {
+		return gjson.Result{}, fmt.Errorf("read upstream response failed: %w", err)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return gjson.Result{}, &clineHTTPError{status: resp.StatusCode, body: truncateProbeBody(string(body), 240)}
+	}
+	if len(body) > providerUsageMaxBodyBytes {
+		return gjson.Result{}, fmt.Errorf("%w: %s: response body exceeds %d bytes", errClineInvalidResponse, path, providerUsageMaxBodyBytes)
 	}
 	if !gjson.ValidBytes(body) {
 		return gjson.Result{}, fmt.Errorf("%w: %s", errClineInvalidResponse, path)
@@ -348,12 +354,36 @@ func buildClineUsageExtraUpdates(tiers []CNQuotaTier, balanceUSD *float64, now t
 	return updates
 }
 
+// clineWalletManageablePrefixes 返回探针可证实恢复、允许探针设置与清除的冷却原因前缀。
+// 组织花费上限、推理额度上限、请求侧未订阅/组织账号限制无法通过用量接口证实，
+// 探针既不能覆盖也不能提前解除仍处于有效期的此类冷却。
+func clineWalletManageablePrefixes(scope string) []string {
+	switch scope {
+	case clinePassRateLimitKey:
+		return []string{clinePassLimitReason, clinePassNoSubscriptionReason}
+	case clineCreditsRateLimitKey:
+		return []string{clineCreditsReason, clineCreditsLowReason}
+	default:
+		return nil
+	}
+}
+
+func clineWalletReasonProbeManageable(scope, reason string) bool {
+	for _, prefix := range clineWalletManageablePrefixes(scope) {
+		if strings.HasPrefix(reason, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // applyClineWallets 按探测结果设置或解除两个钱包的冷却：
-//   - ClinePass：未订阅，或有窗口用满（≥100%）时冷却到该窗口的重置时间；可用时只解除
-//     窗口用满与未订阅的冷却（组织账户、所需订阅档位与推理额度上限反映不到用量接口里，
-//     仍等到期后由请求重新确认）；
-//   - 积分：余额低于阈值（<=0 或 < threshold）时冷却，恢复后只解除积分类原因的冷却
-//     （组织花费上限无从探测，仍等到期后由请求重新确认）。
+//   - 设置与清除双向受约束：若当前钱包存在尚未过期的不可证实原因（如组织花费上限、
+//     组织账号/订阅档位不足、推理额度上限），探针绝不覆盖该原因，避免后续正常探测
+//     误清原始限制；
+//   - ClinePass：未订阅，或有窗口用满（≥100%）时冷却到该窗口的重置时间；可用时只按
+//     快照条件解除窗口用满与探针未订阅冷却；
+//   - 积分：余额低于阈值（<=0 或 < threshold）时冷却，恢复后只按快照条件解除积分类冷却。
 //
 // 没有重置时间时冷却 cnBalanceCheckCooldown，由下一次探测续期或解除。
 func (s *CNProviderQuotaService) applyClineWallets(ctx context.Context, account *Account, subscribed bool, tiers []CNQuotaTier, balanceUSD *float64, threshold float64, now time.Time) {
@@ -362,28 +392,20 @@ func (s *CNProviderQuotaService) applyClineWallets(ctx context.Context, account 
 	}
 	fallback := now.Add(cnBalanceCheckCooldown(nil))
 
-	switch until, reason := clinePassWalletState(subscribed, tiers, now, fallback); {
-	case until != nil:
-		s.setClineWalletLimit(ctx, account, clinePassRateLimitKey, *until, reason, now)
-	case account.isRateLimitActiveForKey(clinePassRateLimitKey):
-		reason := account.modelRateLimitReason(clinePassRateLimitKey)
-		if strings.HasPrefix(reason, clinePassLimitReason) || strings.HasPrefix(reason, clinePassNoSubscriptionReason) {
-			s.setClineWalletLimit(ctx, account, clinePassRateLimitKey, now, "", now)
-		}
+	if until, reason := clinePassWalletState(subscribed, tiers, now, fallback); until != nil {
+		s.setClineWalletLimitIfManageable(ctx, account, clinePassRateLimitKey, *until, reason, now)
+	} else {
+		s.clearClineWalletLimitIfManageable(ctx, account, clinePassRateLimitKey, now)
 	}
 
 	if balanceUSD == nil {
 		return
 	}
-	switch low := *balanceUSD <= 0 || *balanceUSD < threshold; {
-	case low:
-		s.setClineWalletLimit(ctx, account, clineCreditsRateLimitKey, fallback,
+	if *balanceUSD <= 0 || *balanceUSD < threshold {
+		s.setClineWalletLimitIfManageable(ctx, account, clineCreditsRateLimitKey, fallback,
 			fmt.Sprintf("%s: balance %.4g USD below threshold %.2f", clineCreditsLowReason, *balanceUSD, threshold), now)
-	case account.isRateLimitActiveForKey(clineCreditsRateLimitKey):
-		reason := account.modelRateLimitReason(clineCreditsRateLimitKey)
-		if strings.HasPrefix(reason, clineCreditsReason) || strings.HasPrefix(reason, clineCreditsLowReason) {
-			s.setClineWalletLimit(ctx, account, clineCreditsRateLimitKey, now, "", now)
-		}
+	} else {
+		s.clearClineWalletLimitIfManageable(ctx, account, clineCreditsRateLimitKey, now)
 	}
 }
 
@@ -414,15 +436,71 @@ func clinePassWalletState(subscribed bool, tiers []CNQuotaTier, now, fallback ti
 	return until, clinePassLimitReason + ": " + strings.Join(exhausted, ", ") + " window used up"
 }
 
-// setClineWalletLimit 写钱包冷却；until 不晚于 now 时即解除。
-func (s *CNProviderQuotaService) setClineWalletLimit(ctx context.Context, account *Account, scope string, until time.Time, reason string, now time.Time) {
-	setAccountModelRateLimitSnapshot(account, scope, until, reason, now)
+// setClineWalletLimitIfManageable 仅在当前钱包无有效冷却或现有原因可被探针证实恢复时写入冷却。
+func (s *CNProviderQuotaService) setClineWalletLimitIfManageable(ctx context.Context, account *Account, scope string, until time.Time, reason string, now time.Time) {
+	existingReset := account.modelRateLimitResetAt(scope)
+	if existingReset != nil && existingReset.After(now) && !clineWalletReasonProbeManageable(scope, account.modelRateLimitReason(scope)) {
+		slog.Info("cline_wallet_limit_preserve_unprovable", "account_id", account.ID, "scope", scope)
+		return
+	}
 	if s.accountRepo == nil {
+		setAccountModelRateLimitSnapshot(account, scope, until, reason, now)
+		return
+	}
+	if conditional, ok := s.accountRepo.(conditionalModelRateLimitRepo); ok {
+		updated, err := conditional.SetModelRateLimitIfManageable(ctx, account.ID, scope, until, reason, clineWalletManageablePrefixes(scope), now)
+		if err != nil {
+			slog.Warn("cline_wallet_limit_set_failed", "account_id", account.ID, "scope", scope, "error", err)
+			return
+		}
+		if !updated {
+			slog.Info("cline_wallet_limit_preserve_concurrent", "account_id", account.ID, "scope", scope)
+			return
+		}
+		setAccountModelRateLimitSnapshot(account, scope, until, reason, now)
+		slog.Info("cline_wallet_limit", "account_id", account.ID, "scope", scope, "until", until.UTC(), "cleared", false)
 		return
 	}
 	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, scope, until, reason); err != nil {
 		slog.Warn("cline_wallet_limit_set_failed", "account_id", account.ID, "scope", scope, "error", err)
 		return
 	}
-	slog.Info("cline_wallet_limit", "account_id", account.ID, "scope", scope, "until", until.UTC(), "cleared", !until.After(now))
+	setAccountModelRateLimitSnapshot(account, scope, until, reason, now)
+	slog.Info("cline_wallet_limit", "account_id", account.ID, "scope", scope, "until", until.UTC(), "cleared", false)
+}
+
+// clearClineWalletLimitIfManageable 仅在当前冷却原因可被探针证实恢复且 DB 状态仍与快照一致时解除冷却。
+func (s *CNProviderQuotaService) clearClineWalletLimitIfManageable(ctx context.Context, account *Account, scope string, now time.Time) {
+	existingReset := account.modelRateLimitResetAt(scope)
+	if existingReset == nil || !existingReset.After(now) {
+		return
+	}
+	existingReason := account.modelRateLimitReason(scope)
+	if !clineWalletReasonProbeManageable(scope, existingReason) {
+		return
+	}
+	if s.accountRepo == nil {
+		setAccountModelRateLimitSnapshot(account, scope, now, "", now)
+		return
+	}
+	if conditional, ok := s.accountRepo.(conditionalModelRateLimitRepo); ok {
+		cleared, err := conditional.ClearModelRateLimitIfMatches(ctx, account.ID, scope, existingReason, *existingReset, now)
+		if err != nil {
+			slog.Warn("cline_wallet_limit_clear_failed", "account_id", account.ID, "scope", scope, "error", err)
+			return
+		}
+		if !cleared {
+			slog.Info("cline_wallet_limit_clear_skipped_changed", "account_id", account.ID, "scope", scope)
+			return
+		}
+		setAccountModelRateLimitSnapshot(account, scope, now, "", now)
+		slog.Info("cline_wallet_limit", "account_id", account.ID, "scope", scope, "until", now.UTC(), "cleared", true)
+		return
+	}
+	if err := persistAccountModelRateLimit(ctx, s.accountRepo, account.ID, scope, now, ""); err != nil {
+		slog.Warn("cline_wallet_limit_clear_failed", "account_id", account.ID, "scope", scope, "error", err)
+		return
+	}
+	setAccountModelRateLimitSnapshot(account, scope, now, "", now)
+	slog.Info("cline_wallet_limit", "account_id", account.ID, "scope", scope, "until", now.UTC(), "cleared", true)
 }

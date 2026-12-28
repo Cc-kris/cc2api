@@ -316,7 +316,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		if s.handleClineError(ctx, account, statusCode, responseBody, upstreamMsg) {
 			return false
 		}
-		// 402 只会是积分不足：冷却没写进去也不能落到下面的 402 默认分支永久置 error。
+		// 402 未携带可信结构化限额证据时不建立钱包冷却，也不落到下面的 402 默认分支永久置 error。
 		if statusCode == http.StatusPaymentRequired {
 			return false
 		}

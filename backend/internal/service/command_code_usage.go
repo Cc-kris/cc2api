@@ -19,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/tidwall/gjson"
 )
 
 // Command Code 的积分与用量窗口来自 /alpha 下四个只读接口（官方 CLI /usage 同源，
@@ -203,9 +204,15 @@ func (c *commandCodeUsageClient) get(ctx context.Context, path string, query url
 		return fmt.Errorf("upstream request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, providerUsageMaxBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, providerUsageMaxBodyBytes+1))
+	if err != nil {
+		return fmt.Errorf("read upstream response failed: %w", err)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &commandCodeHTTPError{status: resp.StatusCode, body: truncateProbeBody(string(body), 240)}
+	}
+	if len(body) > providerUsageMaxBodyBytes {
+		return fmt.Errorf("%w: %s: response body exceeds %d bytes", errCommandCodeInvalidResponse, path, providerUsageMaxBodyBytes)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("%w: %s: %v", errCommandCodeInvalidResponse, path, err)
@@ -213,21 +220,50 @@ func (c *commandCodeUsageClient) get(ctx context.Context, path string, query url
 	return nil
 }
 
-// fetch 取积分与窗口；withPeriod 时再取订阅周期与本周期用量以还原月度窗口。
-// whoami 用来取 orgId，任何失败都整体返回：无从判断是否组织账户时，按个人账户查会把
-// 组织账号查成成员的个人钱包，并据此按余额停调。
-func (c *commandCodeUsageClient) fetch(ctx context.Context, withPeriod bool) (*commandCodeUsage, error) {
-	var whoami struct {
-		Org *struct {
-			ID string `json:"id"`
-		} `json:"org"`
+// parseCommandCodeWhoamiOrgID 严格校验 /alpha/whoami 身份结构：
+//   - 明确个人账号：根为 JSON 对象且显式包含 "org": null；
+//   - 明确组织账号：根为 JSON 对象且 "org" 为对象并包含非空字符串 "id"；
+//   - 缺失 "org"、根为 null、org 为空对象/空白 id 等均视为结构不完整，绝不回退个人钱包。
+func parseCommandCodeWhoamiOrgID(raw json.RawMessage) (string, error) {
+	if !gjson.ValidBytes(raw) {
+		return "", fmt.Errorf("%w: /alpha/whoami: invalid json", errCommandCodeInvalidResponse)
 	}
+	parsed := gjson.ParseBytes(raw)
+	if !parsed.IsObject() {
+		return "", fmt.Errorf("%w: /alpha/whoami: expected object", errCommandCodeInvalidResponse)
+	}
+	org := parsed.Get("org")
+	if !org.Exists() {
+		return "", fmt.Errorf("%w: /alpha/whoami: missing org field", errCommandCodeInvalidResponse)
+	}
+	if org.Type == gjson.Null {
+		return "", nil
+	}
+	if !org.IsObject() {
+		return "", fmt.Errorf("%w: /alpha/whoami: invalid org field", errCommandCodeInvalidResponse)
+	}
+	id := org.Get("id")
+	if id.Type != gjson.String || strings.TrimSpace(id.String()) == "" {
+		return "", fmt.Errorf("%w: /alpha/whoami: missing org id", errCommandCodeInvalidResponse)
+	}
+	return strings.TrimSpace(id.String()), nil
+}
+
+// fetch 取积分与窗口；withPeriod 时再取订阅周期与本周期用量以还原月度窗口。
+// whoami 用来取 orgId，任何失败或结构不完整都整体返回：无从判断是否组织账户时，
+// 按个人账户查会把组织账号查成成员的个人钱包，并据此按余额停调。
+func (c *commandCodeUsageClient) fetch(ctx context.Context, withPeriod bool) (*commandCodeUsage, error) {
+	var rawWhoami json.RawMessage
 	query := url.Values{}
-	if err := c.get(ctx, "/alpha/whoami", nil, &whoami); err != nil {
+	if err := c.get(ctx, "/alpha/whoami", nil, &rawWhoami); err != nil {
 		return nil, err
 	}
-	if whoami.Org != nil && strings.TrimSpace(whoami.Org.ID) != "" {
-		query.Set("orgId", strings.TrimSpace(whoami.Org.ID))
+	orgID, err := parseCommandCodeWhoamiOrgID(rawWhoami)
+	if err != nil {
+		return nil, err
+	}
+	if orgID != "" {
+		query.Set("orgId", orgID)
 	}
 
 	usage := &commandCodeUsage{}
@@ -362,9 +398,16 @@ func (u *commandCodeUsage) totalCreditsUSD() float64 {
 	return math.Round(total*10000) / 10000
 }
 
+// conditionalTempUnschedulableClearRepo 是可选扩展接口，供恢复探针按原因与截止时间
+// 条件清除临时停调，避免并发期间写入的新非窗口停调被旧快照误清。
+type conditionalTempUnschedulableClearRepo interface {
+	ClearTempUnschedulableIfMatches(ctx context.Context, id int64, expectedReason string, expectedUntil time.Time) (bool, error)
+}
+
 // clearCommandCodeWindowCooldown 在探测到充值积分时解除窗口用满的临时停调：充值积分
-// 不受滚动窗口限制，上游已允许继续请求。只清除 commandCodeUsageLimitReason 前缀的停调，
-// 积分不足、花费上限、管理员规则等其他原因的停调不受影响。
+// 不受滚动窗口限制，上游已允许继续请求。只按快照中的原因与截止时间条件清除
+// commandCodeUsageLimitReason 前缀的停调，积分不足、花费上限、管理员规则以及
+// 探测期间并发写入的新停调均不受影响。
 func clearCommandCodeWindowCooldown(ctx context.Context, repo AccountRepository, account *Account, usage *commandCodeUsage, now time.Time) bool {
 	if repo == nil || account == nil || usage == nil || usage.credits.Credits == nil || usage.credits.Credits.PurchasedCredits <= 0 {
 		return false
@@ -373,10 +416,34 @@ func clearCommandCodeWindowCooldown(ctx context.Context, repo AccountRepository,
 		!strings.HasPrefix(account.TempUnschedulableReason, commandCodeUsageLimitReason) {
 		return false
 	}
-	if err := repo.ClearTempUnschedulable(ctx, account.ID); err != nil {
-		slog.Warn("command_code_usage_limit_clear_failed", "account_id", account.ID, "error", err)
-		return false
+	expectedReason := account.TempUnschedulableReason
+	expectedUntil := account.TempUnschedulableUntil.UTC()
+	if conditional, ok := repo.(conditionalTempUnschedulableClearRepo); ok {
+		cleared, err := conditional.ClearTempUnschedulableIfMatches(ctx, account.ID, expectedReason, expectedUntil)
+		if err != nil {
+			slog.Warn("command_code_usage_limit_clear_failed", "account_id", account.ID, "error", err)
+			return false
+		}
+		if !cleared {
+			slog.Info("command_code_usage_limit_clear_skipped_changed", "account_id", account.ID)
+			return false
+		}
+	} else {
+		if latest, err := repo.GetByID(ctx, account.ID); err == nil && latest != nil {
+			if latest.TempUnschedulableUntil == nil ||
+				!latest.TempUnschedulableUntil.UTC().Equal(expectedUntil) ||
+				latest.TempUnschedulableReason != expectedReason {
+				slog.Info("command_code_usage_limit_clear_skipped_changed", "account_id", account.ID)
+				return false
+			}
+		}
+		if err := repo.ClearTempUnschedulable(ctx, account.ID); err != nil {
+			slog.Warn("command_code_usage_limit_clear_failed", "account_id", account.ID, "error", err)
+			return false
+		}
 	}
+	account.TempUnschedulableUntil = nil
+	account.TempUnschedulableReason = ""
 	slog.Info("command_code_usage_limit_cleared", "account_id", account.ID,
 		"purchased_credits", float64(usage.credits.Credits.PurchasedCredits))
 	return true

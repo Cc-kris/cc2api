@@ -132,6 +132,70 @@ func ResolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResol
 	return resolveUnifiedSalesPricing(ctx, resolver, channels, groupID, PricingInput{Model: requestedModel})
 }
 
+type cnProviderClaudeExplicitPricingPolicy struct {
+	group *Group
+}
+
+type cnProviderClaudeExplicitOnlyKey struct{}
+
+var errCNProviderClaudeRequiresExplicitPricing = errors.New("cn provider claude model requires explicit pricing")
+
+func withCNProviderClaudeExplicitPricingOnly(ctx context.Context, group *Group) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, cnProviderClaudeExplicitOnlyKey{}, cnProviderClaudeExplicitPricingPolicy{group: group})
+}
+
+func cnProviderClaudeExplicitPricingOnly(ctx context.Context) (cnProviderClaudeExplicitPricingPolicy, bool) {
+	if ctx == nil {
+		return cnProviderClaudeExplicitPricingPolicy{}, false
+	}
+	policy, ok := ctx.Value(cnProviderClaudeExplicitOnlyKey{}).(cnProviderClaudeExplicitPricingPolicy)
+	return policy, ok
+}
+
+func isClaudeModelName(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude")
+}
+
+// cnProviderClaudeBlocksDefaultSalesPricing reports whether ctx restricts CN provider
+// Claude models to explicit channel/group pricing and the given model lacks such explicit pricing.
+func cnProviderClaudeBlocksDefaultSalesPricing(
+	ctx context.Context,
+	resolver *ModelPricingResolver,
+	channels *ChannelService,
+	groupID *int64,
+	model string,
+) bool {
+	policy, restricted := cnProviderClaudeExplicitPricingOnly(ctx)
+	if !restricted || !isClaudeModelName(model) {
+		return false
+	}
+	if groupHasExplicitModelPricing(policy.group, model) {
+		return false
+	}
+	if groupID == nil {
+		return true
+	}
+	if channels != nil && channels.GetChannelModelPricing(ctx, *groupID, model) != nil {
+		return false
+	}
+	if resolver != nil {
+		if resolver.channelService != nil && resolver.channelService.GetChannelModelPricing(ctx, *groupID, model) != nil {
+			return false
+		}
+		if resolver.groupRepo != nil {
+			if group, err := resolver.groupRepo.GetByIDLite(ctx, *groupID); err == nil && group != nil {
+				if groupHasExplicitModelPricing(group, model) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func resolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResolver, channels *ChannelService, groupID *int64, input PricingInput) (*ResolvedPricing, error) {
 	if resolver == nil {
 		return nil, errors.New("model pricing resolver is required")
@@ -139,6 +203,9 @@ func resolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResol
 	model := strings.TrimSpace(input.Model)
 	if model == "" {
 		return nil, errors.New("requested model is required")
+	}
+	if cnProviderClaudeBlocksDefaultSalesPricing(ctx, resolver, channels, groupID, model) {
+		return nil, errCNProviderClaudeRequiresExplicitPricing
 	}
 	input.Model = model
 	resolved := resolver.Resolve(ctx, input)
@@ -306,10 +373,24 @@ func ApplyConfiguredSalesPricing(
 	if compositeUsage {
 		requestedModel = legacyContext.EffectiveModel
 	}
+	// 国产平台 Claude 未配置显式渠道/分组定价时，禁止 Shadow/V2 退回内置默认 Claude 价覆盖零成本
+	// （含 composite 组最终路由到国产平台 Claude 有效模型的情况）。
+	if legacyContext != nil && cnProviderClaudeBlocksDefaultSalesPricing(ctx, resolver, channels, groupID, legacyContext.EffectiveModel) {
+		if err := ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost); err != nil {
+			return legacyCost, err
+		}
+		return legacyCost, nil
+	}
 	switch version {
 	case SalesPricingVersionShadow:
 		v2Context, v2Cost, err := ResolveV2SalesPricingContextAndCost(ctx, resolver, channels, billingService, groupID, requestedModel, log, multiplier)
 		if err != nil {
+			if errors.Is(err, errCNProviderClaudeRequiresExplicitPricing) {
+				if applyErr := ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost); applyErr != nil {
+					return legacyCost, applyErr
+				}
+				return legacyCost, nil
+			}
 			_ = ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost)
 			return legacyCost, err
 		}
@@ -324,6 +405,12 @@ func ApplyConfiguredSalesPricing(
 	case SalesPricingVersionV2:
 		v2Context, v2Cost, err := ResolveV2SalesPricingContextAndCost(ctx, resolver, channels, billingService, groupID, requestedModel, log, multiplier)
 		if err != nil {
+			if errors.Is(err, errCNProviderClaudeRequiresExplicitPricing) {
+				if applyErr := ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost); applyErr != nil {
+					return legacyCost, applyErr
+				}
+				return legacyCost, nil
+			}
 			_ = ApplySalesPricingContextToUsageLog(log, legacyContext, legacyCost)
 			return legacyCost, err
 		}
@@ -391,6 +478,9 @@ func ResolveLegacySalesPricingContext(
 ) (*SalesPricingContext, error) {
 	if billingMode == "" {
 		billingMode = BillingModeToken
+	}
+	if billingMode == BillingModeToken && cnProviderClaudeBlocksDefaultSalesPricing(ctx, resolver, nil, groupID, effectiveModel) {
+		return BuildLegacySalesPricingContext(requestedModel, effectiveModel, legacySource, "", &ResolvedPricing{Mode: BillingModeToken, Source: "system"}, multiplier)
 	}
 	if len(settingServices) > 0 && settingServices[0] != nil && !settingServices[0].IsSalesPricingResolverEnabled(ctx) {
 		resolved := &ResolvedPricing{Mode: billingMode, Source: "system"}

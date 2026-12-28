@@ -28,6 +28,13 @@ func TestClassifyClineErrorRequiresStructuredFields(t *testing.T) {
 		"plain code":                   `Model SPEND_LIMIT_EXCEEDED not found`,
 		"plain pass message":           `You have reached your weekly ClinePass limit. Please try again later.`,
 		"malformed json":               `{"error":{"code":"insufficient_credits"}`,
+		"quoted pass echo prefix":      `{"error":{"message":"Invalid model: \"You have reached your weekly ClinePass limit. Please try again later.\""}}`,
+		"quoted pass echo suffix":      `{"error":{"message":"You have reached your weekly ClinePass limit. Please try again later. (invalid parameter)"}}`,
+		"quoted free model echo":       `{"error":{"message":"Model \"Free limit reached on model x\" not found"}}`,
+		"free model echo suffix":       `{"error":{"message":"Free limit reached on model x not found"}}`,
+		"entitlement echo prefix":      `{"error":{"message":"Invalid parameter: the user is not subscribed to required model plan"}}`,
+		"entitlement echo suffix":      `{"error":{"message":"The user is not subscribed to required model plan is not a valid model"}}`,
+		"org account echo wrapper":     `{"error":{"message":"Echo: organization accounts cannot use individual model inference subscriptions"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			kind, _ := parseClineError([]byte(body))
@@ -62,18 +69,63 @@ func TestHandleUpstreamError_Cline400DoesNotCoolWallet(t *testing.T) {
 	}
 }
 
-func TestHandleUpstreamError_Cline429EchoedKeywordsDoNotCoolWallet(t *testing.T) {
-	for name, body := range map[string]string{
-		"message without code": `{"error":{"message":"Model INFERENCE_CAP_ERROR not found"}}`,
-		"metadata model":       `{"error":{"code":429,"message":"Rate limit exceeded","metadata":{"model":"SPEND_LIMIT_EXCEEDED"}}}`,
-		"request model":        `{"error":{"code":429,"message":"Rate limit exceeded"},"request":{"model":"insufficient_credits"}}`,
-		"plain text":           `Model SPEND_LIMIT_EXCEEDED not found`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			repo := &commandCodeRateLimitRepo{}
-			NewRateLimitService(repo, nil, &config.Config{}, nil, nil).HandleUpstreamError(context.Background(),
-				clineTestAccount(429), http.StatusTooManyRequests, http.Header{}, []byte(body), "deepseek/deepseek-v4-flash")
-			require.Empty(t, repo.modelLimits)
+func TestHandleUpstreamError_ClineUnstructured402_403_429DoNotCoolWallet(t *testing.T) {
+	bodies := map[string]string{
+		"generic payment required": `{"error":{"message":"Payment required"}}`,
+		"message without code":     `{"error":{"message":"Model INFERENCE_CAP_ERROR not found"}}`,
+		"metadata model":           `{"error":{"code":429,"message":"Rate limit exceeded","metadata":{"model":"SPEND_LIMIT_EXCEEDED"}}}`,
+		"metadata code":            `{"error":{"code":402,"message":"Billing error","metadata":{"code":"insufficient_credits"}}}`,
+		"request model":            `{"error":{"code":429,"message":"Rate limit exceeded"},"request":{"model":"insufficient_credits"}}`,
+		"root message":             `{"message":"You have reached your monthly ClinePass limit. Please try again later."}`,
+		"plain text":               `Model SPEND_LIMIT_EXCEEDED not found`,
+		"malformed json":           `{"error":{"code":"insufficient_credits"}`,
+		"quoted pass echo":         `{"error":{"message":"Invalid prompt: 'You have reached your weekly ClinePass limit. Please try again later.'"}}`,
+		"quoted free echo":         `{"error":{"message":"Model \"Free limit reached on model x\" not found"}}`,
+	}
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests} {
+		for name, body := range bodies {
+			t.Run(http.StatusText(status)+"/"+name, func(t *testing.T) {
+				repo := &commandCodeRateLimitRepo{}
+				account := clineTestAccount(429)
+				shouldDisable := NewRateLimitService(repo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+					context.Background(), account, status, http.Header{}, []byte(body), "deepseek/deepseek-v4-flash")
+				require.Empty(t, repo.modelLimits)
+				require.False(t, account.isModelRateLimitedWithContext(context.Background(), "deepseek/deepseek-v4-flash"))
+				require.False(t, account.isModelRateLimitedWithContext(context.Background(), "cline-pass/glm-5.3"))
+				if status == http.StatusPaymentRequired {
+					require.False(t, shouldDisable)
+					require.Zero(t, repo.setErrorCalls, "unstructured 402 must neither cool wallet nor permanently disable account")
+				}
+			})
+		}
+	}
+}
+
+// 已识别的 Cline 403 限额错误即使冷却持久化失败或缺少免费模型 scope，也不得交回通用 403 永久 SetError。
+func TestHandleUpstreamError_Cline403RecognizedLimitWriteFailureNeverSetsError(t *testing.T) {
+	cases := []struct {
+		name  string
+		body  string
+		model string
+	}{
+		{"not subscribed", clineNotSubscribedBody, "cline-pass/glm-5.3"},
+		{"org pass", clineOrgPassBody, "cline-pass/glm-5.3"},
+		{"pass weekly", clinePassWeeklyBody, "cline-pass/glm-5.3"},
+		{"spend limit", clineSpendLimitBody, "deepseek/deepseek-v4-flash"},
+		{"free limit missing model scope", clineFreeModelLimitBody, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &clineModelLimitFailRepo{}
+			var models []string
+			if tc.model != "" {
+				models = []string{tc.model}
+			}
+			shouldDisable := NewRateLimitService(repo, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+				context.Background(), clineTestAccount(431), http.StatusForbidden, http.Header{}, []byte(tc.body), models...)
+			require.False(t, shouldDisable)
+			require.Zero(t, repo.setErrorCalls)
+			require.Zero(t, repo.tempCalls)
 		})
 	}
 }

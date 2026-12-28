@@ -2299,6 +2299,139 @@ func (r *accountRepository) SetModelRateLimitWithReason(ctx context.Context, id 
 	return r.setModelRateLimit(ctx, id, scope, resetAt, reason, nil)
 }
 
+// SetModelRateLimitIfManageable updates extra.model_rate_limits[scope] only when
+// the existing entry is absent/expired or carries a reason starting with one of
+// manageablePrefixes. Used by Cline quota probes so an active unprovable reason
+// (such as cline_spend_limit or cline_inference_cap) is never overwritten.
+func (r *accountRepository) SetModelRateLimitIfManageable(
+	ctx context.Context,
+	id int64,
+	scope string,
+	resetAt time.Time,
+	reason string,
+	manageablePrefixes []string,
+	now time.Time,
+) (bool, error) {
+	if scope == "" {
+		return false, nil
+	}
+	nowUTC := now.UTC()
+	if nowUTC.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+	payload := map[string]string{
+		"rate_limited_at":     nowUTC.Format(time.RFC3339),
+		"rate_limit_reset_at": resetAt.UTC().Format(time.RFC3339),
+	}
+	if trimmedReason := strings.TrimSpace(reason); trimmedReason != "" {
+		payload["reason"] = trimmedReason
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+
+	client := clientFromContext(ctx, r.client)
+	var updated, exists bool
+	err = scanSingleRow(ctx, client, `WITH updated AS (
+		UPDATE accounts SET
+			extra = jsonb_set(
+				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
+				ARRAY['model_rate_limits', $1]::text[],
+				$2::jsonb,
+				true
+			),
+			updated_at = NOW()
+		WHERE id = $3 AND deleted_at IS NULL
+			AND (
+				NOT COALESCE(jsonb_path_match_tz(
+					'null'::jsonb, '$current.datetime() > $now.datetime()',
+					jsonb_build_object('current', extra #> ARRAY['model_rate_limits', $1, 'rate_limit_reset_at']::text[], 'now', $4::text), true
+				), false)
+				OR EXISTS (
+					SELECT 1 FROM unnest($5::text[]) AS p
+					WHERE left(COALESCE(extra #>> ARRAY['model_rate_limits', $1, 'reason']::text[], ''), char_length(p)) = p
+				)
+			)
+		RETURNING id
+	)
+	SELECT EXISTS (SELECT 1 FROM updated), EXISTS (SELECT 1 FROM accounts WHERE id = $3 AND deleted_at IS NULL)`,
+		[]any{scope, raw, id, nowUTC.Format(time.RFC3339), pq.Array(manageablePrefixes)}, &updated, &exists,
+	)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, service.ErrAccountNotFound
+	}
+	if updated {
+		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue model rate limit failed: account=%d err=%v", id, err)
+		}
+	}
+	return updated, nil
+}
+
+// ClearModelRateLimitIfMatches expires extra.model_rate_limits[scope] only when
+// both stored reason and rate_limit_reset_at still match the snapshot observed by
+// the recovery probe, preventing stale probes from wiping concurrent limits.
+func (r *accountRepository) ClearModelRateLimitIfMatches(
+	ctx context.Context,
+	id int64,
+	scope string,
+	expectedReason string,
+	expectedResetAt time.Time,
+	clearAt time.Time,
+) (bool, error) {
+	if scope == "" {
+		return false, nil
+	}
+	clearUTC := clearAt.UTC()
+	if clearUTC.IsZero() {
+		clearUTC = time.Now().UTC()
+	}
+	payload := map[string]string{
+		"rate_limited_at":     clearUTC.Format(time.RFC3339),
+		"rate_limit_reset_at": clearUTC.Format(time.RFC3339),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+
+	client := clientFromContext(ctx, r.client)
+	var updated, exists bool
+	err = scanSingleRow(ctx, client, `WITH updated AS (
+		UPDATE accounts SET
+			extra = jsonb_set(
+				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
+				ARRAY['model_rate_limits', $1]::text[],
+				$2::jsonb,
+				true
+			),
+			updated_at = NOW()
+		WHERE id = $3 AND deleted_at IS NULL
+			AND COALESCE(extra #>> ARRAY['model_rate_limits', $1, 'reason']::text[], '') = $4
+			AND COALESCE(extra #>> ARRAY['model_rate_limits', $1, 'rate_limit_reset_at']::text[], '') = $5
+		RETURNING id
+	)
+	SELECT EXISTS (SELECT 1 FROM updated), EXISTS (SELECT 1 FROM accounts WHERE id = $3 AND deleted_at IS NULL)`,
+		[]any{scope, raw, id, expectedReason, expectedResetAt.UTC().Format(time.RFC3339)}, &updated, &exists,
+	)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, service.ErrAccountNotFound
+	}
+	if updated {
+		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear model rate limit failed: account=%d err=%v", id, err)
+		}
+	}
+	return updated, nil
+}
+
 func (r *accountRepository) SetGrokModelRateLimitIfGeneration(ctx context.Context, id int64, scope string, resetAt time.Time, generation uint64) error {
 	expected := strconv.FormatUint(generation, 10)
 	return r.setModelRateLimit(ctx, id, scope, resetAt, "", &expected)
@@ -2419,6 +2552,39 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear temp unschedulable failed: account=%d err=%v", id, err)
 	}
 	return nil
+}
+
+// ClearTempUnschedulableIfMatches clears temp_unschedulable_* only when both
+// temp_unschedulable_reason and temp_unschedulable_until still match the values
+// observed before the probe ran, preventing stale probes from wiping newer pauses.
+func (r *accountRepository) ClearTempUnschedulableIfMatches(ctx context.Context, id int64, expectedReason string, expectedUntil time.Time) (bool, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ClearTempUnschedulableIfMatches(ctx, id, expectedReason, expectedUntil)
+	}
+	result, err := r.sql.ExecContext(ctx, `
+		UPDATE accounts
+		SET temp_unschedulable_until = NULL,
+			temp_unschedulable_reason = NULL,
+			updated_at = NOW()
+		WHERE id = $1
+			AND deleted_at IS NULL
+			AND temp_unschedulable_reason = $2
+			AND temp_unschedulable_until = $3
+	`, id, expectedReason, expectedUntil.UTC())
+	if err != nil {
+		return false, err
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if rowsAffected == 0 {
+		return false, nil
+	}
+	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear temp unschedulable failed: account=%d err=%v", id, err)
+	}
+	return true, nil
 }
 
 func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error {

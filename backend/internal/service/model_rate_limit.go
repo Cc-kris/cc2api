@@ -203,6 +203,13 @@ type modelRateLimitWithReasonRepo interface {
 	SetModelRateLimitWithReason(ctx context.Context, id int64, scope string, resetAt time.Time, reason string) error
 }
 
+// conditionalModelRateLimitRepo 是可选扩展接口，供探针按条件写入/清除模型级冷却，
+// 防止旧快照竞争覆盖或误清并发写入的不可探测冷却原因。
+type conditionalModelRateLimitRepo interface {
+	SetModelRateLimitIfManageable(ctx context.Context, id int64, scope string, resetAt time.Time, reason string, manageablePrefixes []string, now time.Time) (bool, error)
+	ClearModelRateLimitIfMatches(ctx context.Context, id int64, scope string, expectedReason string, expectedResetAt time.Time, clearAt time.Time) (bool, error)
+}
+
 func persistAccountModelRateLimit(ctx context.Context, repo AccountRepository, id int64, scope string, resetAt time.Time, reason string) error {
 	if repo == nil {
 		return nil

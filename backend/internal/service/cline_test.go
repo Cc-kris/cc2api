@@ -279,11 +279,15 @@ func TestClassifyClineError(t *testing.T) {
 		require.Equal(t, want, kind, body)
 	}
 
-	require.Equal(t, "5h", clinePassWindow([]byte(clinePass5hBody)))
-	require.Equal(t, "weekly", clinePassWindow([]byte(clinePassWeeklyBody)))
-	require.Equal(t, "monthly", clinePassWindow([]byte(clinePassMonthlyBody)))
-	require.Equal(t, 3*time.Hour+20*time.Minute, clineFreeModelResetAfter([]byte(clineFreeModelLimitBody)))
-	require.Zero(t, clineFreeModelResetAfter([]byte(`Free limit reached on model x. Try again in 3 weeks`)))
+	_, msg5h := parseClineError([]byte(clinePass5hBody))
+	_, msgWeekly := parseClineError([]byte(clinePassWeeklyBody))
+	_, msgMonthly := parseClineError([]byte(clinePassMonthlyBody))
+	_, msgFree := parseClineError([]byte(clineFreeModelLimitBody))
+	require.Equal(t, "5h", clinePassWindow(msg5h))
+	require.Equal(t, "weekly", clinePassWindow(msgWeekly))
+	require.Equal(t, "monthly", clinePassWindow(msgMonthly))
+	require.Equal(t, 3*time.Hour+20*time.Minute, clineFreeModelResetAfter(msgFree))
+	require.Zero(t, clineFreeModelResetAfter(`Free limit reached on model x. Try again in 3 weeks`))
 }
 
 // ClinePass 超限冷却到快照中该窗口的重置时间；没有可用快照时按窗口估计。
@@ -350,7 +354,6 @@ func TestHandleUpstreamError_ClineCoolsDownWallet(t *testing.T) {
 		{"pass 5h from snapshot", snapshot, pass, http.StatusTooManyRequests, clinePass5hBody, clinePassRateLimitKey, 2 * time.Hour, clinePassLimitReason},
 		{"not subscribed", clineTestAccount(11), pass, http.StatusForbidden, clineNotSubscribedBody, clinePassRateLimitKey, clineLimitRecheck, clinePassUnavailableReason},
 		{"credits", clineTestAccount(12), paid, http.StatusPaymentRequired, clineInsufficientCreditsBody, clineCreditsRateLimitKey, cnBalanceCheckCooldown(nil), clineCreditsReason},
-		{"unrecognized 402", clineTestAccount(13), paid, http.StatusPaymentRequired, `{"error":{"message":"Payment required"}}`, clineCreditsRateLimitKey, cnBalanceCheckCooldown(nil), clineCreditsReason},
 		{"spend limit", clineTestAccount(14), paid, http.StatusTooManyRequests, clineSpendLimitBody, clineCreditsRateLimitKey, clineLimitRecheck, clineSpendLimitReason},
 		{"inference cap on paid model", clineTestAccount(15), paid, http.StatusTooManyRequests, clineInferenceCapBody, clineCreditsRateLimitKey, clineLimitRecheck, clineInferenceCapReason},
 		{"inference cap on pass model", clineTestAccount(16), pass, http.StatusTooManyRequests, clineInferenceCapBody, clinePassRateLimitKey, clineLimitRecheck, clineInferenceCapReason},
@@ -449,9 +452,16 @@ func (r *clineAccountRepo) SetModelRateLimit(_ context.Context, id int64, scope 
 	return r.SetModelRateLimitWithReason(context.Background(), id, scope, resetAt, "")
 }
 
-func (r *clineAccountRepo) SetModelRateLimitWithReason(_ context.Context, id int64, scope string, resetAt time.Time, reason string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *clineAccountRepo) findAccountLocked(id int64) *Account {
+	for i := range r.accounts {
+		if r.accounts[i].ID == id {
+			return &r.accounts[i]
+		}
+	}
+	return nil
+}
+
+func (r *clineAccountRepo) recordModelLimitLocked(id int64, scope string, resetAt time.Time, reason string, now time.Time) {
 	if r.modelLimits == nil {
 		r.modelLimits = map[int64]map[string]time.Time{}
 		r.reasons = map[int64]map[string]string{}
@@ -462,7 +472,52 @@ func (r *clineAccountRepo) SetModelRateLimitWithReason(_ context.Context, id int
 	}
 	r.modelLimits[id][scope] = resetAt
 	r.reasons[id][scope] = reason
+	if acc := r.findAccountLocked(id); acc != nil {
+		setAccountModelRateLimitSnapshot(acc, scope, resetAt, reason, now)
+	}
+}
+
+func (r *clineAccountRepo) SetModelRateLimitWithReason(_ context.Context, id int64, scope string, resetAt time.Time, reason string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recordModelLimitLocked(id, scope, resetAt, reason, time.Now())
 	return nil
+}
+
+func (r *clineAccountRepo) SetModelRateLimitIfManageable(_ context.Context, id int64, scope string, resetAt time.Time, reason string, manageablePrefixes []string, now time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if acc := r.findAccountLocked(id); acc != nil {
+		existingReset := acc.modelRateLimitResetAt(scope)
+		if existingReset != nil && existingReset.After(now) {
+			existingReason := acc.modelRateLimitReason(scope)
+			manageable := false
+			for _, prefix := range manageablePrefixes {
+				if strings.HasPrefix(existingReason, prefix) {
+					manageable = true
+					break
+				}
+			}
+			if !manageable {
+				return false, nil
+			}
+		}
+	}
+	r.recordModelLimitLocked(id, scope, resetAt, reason, now)
+	return true, nil
+}
+
+func (r *clineAccountRepo) ClearModelRateLimitIfMatches(_ context.Context, id int64, scope string, expectedReason string, expectedResetAt time.Time, clearAt time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if acc := r.findAccountLocked(id); acc != nil {
+		existingReset := acc.modelRateLimitResetAt(scope)
+		if existingReset == nil || !existingReset.UTC().Equal(expectedResetAt.UTC()) || acc.modelRateLimitReason(scope) != expectedReason {
+			return false, nil
+		}
+	}
+	r.recordModelLimitLocked(id, scope, clearAt, "", clearAt)
+	return true, nil
 }
 
 func (r *clineAccountRepo) SetTempUnschedulable(_ context.Context, id int64, _ time.Time, _ string) error {
@@ -734,4 +789,162 @@ func TestClineRejectedByChannelMonitorValidation(t *testing.T) {
 	require.ErrorIs(t, monitorAccountQuotaCapability(clineTestAccount(70)), ErrChannelMonitorAccountNotSupportable)
 	_, err := (&AccountUsageService{}).GetUsageForAccount(context.Background(), clineTestAccount(70))
 	require.ErrorIs(t, err, ErrChannelMonitorAccountNotSupportable)
+}
+
+// 探针遇到未过期的不可证实原因（组织花费上限 / 组织账号限制 / 推理额度上限）时，
+// 既不覆盖该原因也不在随后恢复探针中误清除原始冷却。
+func TestClineUsageProbeDoesNotOverwriteOrClearUnprovableReason(t *testing.T) {
+	t.Run("credits spend limit preserved across low then healthy probes", func(t *testing.T) {
+		account := clineTestAccount(71)
+		now := time.Now().UTC().Truncate(time.Second)
+		spendReset := now.Add(time.Hour)
+		spendReason := clineSpendLimitReason + ": Organization spend limit exceeded"
+		setAccountModelRateLimitSnapshot(account, clineCreditsRateLimitKey, spendReset, spendReason, now)
+		repo := &clineAccountRepo{accounts: []Account{*account}}
+
+		// 低余额探针不得把 cline_spend_limit 覆盖成 cline_credits_low。
+		lowUpstream := newClineAccountUpstream(commandCodeAlphaResponse{status: http.StatusOK, body: clineUsageLimitsBody}, `{"success":true,"data":{"balance":100000}}`)
+		_, err := newClineQuotaService(repo, lowUpstream, 0.5).GetSnapshot(context.Background(), account, true)
+		require.NoError(t, err)
+		require.Empty(t, repo.modelLimits[71])
+		require.Equal(t, spendReason, account.modelRateLimitReason(clineCreditsRateLimitKey))
+		require.True(t, account.isRateLimitActiveForKey(clineCreditsRateLimitKey))
+
+		// 随后正常余额探针也不得清除原本的 cline_spend_limit。
+		okUpstream := newClineAccountUpstream(commandCodeAlphaResponse{status: http.StatusOK, body: clineUsageLimitsBody}, `{"success":true,"data":{"balance":5000000}}`)
+		_, err = newClineQuotaService(repo, okUpstream, 0.5).GetSnapshot(context.Background(), account, true)
+		require.NoError(t, err)
+		require.Empty(t, repo.modelLimits[71])
+		require.Equal(t, spendReason, account.modelRateLimitReason(clineCreditsRateLimitKey))
+		require.True(t, account.isRateLimitActiveForKey(clineCreditsRateLimitKey))
+	})
+
+	t.Run("pass unprovable reason preserved across exhausted then healthy probes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{"org pass", http.StatusForbidden, clineOrgPassBody},
+			{"not subscribed", http.StatusForbidden, clineNotSubscribedBody},
+			{"inference cap", http.StatusTooManyRequests, clineInferenceCapBody},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				account := clineTestAccount(72)
+				NewRateLimitService(&commandCodeRateLimitRepo{}, nil, &config.Config{}, nil, nil).HandleUpstreamError(
+					context.Background(), account, tc.status, http.Header{}, []byte(tc.body), "cline-pass/glm-5.3")
+				origReason := account.modelRateLimitReason(clinePassRateLimitKey)
+				require.NotEmpty(t, origReason)
+				repo := &clineAccountRepo{accounts: []Account{*account}}
+
+				exhaustedBody := `{"data":{"limits":[{"type":"five_hour","percentUsed":100,"resetsAt":"2099-01-01T05:00:00Z"}]},"success":true}`
+				exhaustedUpstream := newClineAccountUpstream(commandCodeAlphaResponse{status: http.StatusOK, body: exhaustedBody}, `{"success":true,"data":{"balance":5000000}}`)
+				_, err := newClineQuotaService(repo, exhaustedUpstream, 0.5).GetSnapshot(context.Background(), account, true)
+				require.NoError(t, err)
+				require.NotContains(t, repo.modelLimits[72], clinePassRateLimitKey)
+				require.Equal(t, origReason, account.modelRateLimitReason(clinePassRateLimitKey))
+
+				okUpstream := newClineAccountUpstream(commandCodeAlphaResponse{status: http.StatusOK, body: clineUsageLimitsBody}, `{"success":true,"data":{"balance":5000000}}`)
+				_, err = newClineQuotaService(repo, okUpstream, 0.5).GetSnapshot(context.Background(), account, true)
+				require.NoError(t, err)
+				require.NotContains(t, repo.modelLimits[72], clinePassRateLimitKey)
+				require.Equal(t, origReason, account.modelRateLimitReason(clinePassRateLimitKey))
+				require.True(t, account.isRateLimitActiveForKey(clinePassRateLimitKey))
+			})
+		}
+	})
+}
+
+// 并发交错测试：探针飞行期间网关写入 cline_spend_limit，探针完成时无论试图清除还是设置，
+// 条件保护都必须保留更新后的不可证实冷却。
+func TestClineUsageProbeConcurrentGatewayLimitPreserved(t *testing.T) {
+	t.Run("clear race does not wipe concurrent spend limit", func(t *testing.T) {
+		account := clineTestAccount(73)
+		now := time.Now().UTC().Truncate(time.Second)
+		setAccountModelRateLimitSnapshot(account, clineCreditsRateLimitKey, now.Add(20*time.Minute), clineCreditsLowReason+": low", now)
+		repo := &clineAccountRepo{accounts: []Account{*account}}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		upstream := newClineAccountUpstream(commandCodeAlphaResponse{
+			status: http.StatusOK,
+			body:   clineUsageLimitsBody,
+			onRequest: func(*http.Request) {
+				close(entered)
+				<-release
+			},
+		}, `{"success":true,"data":{"balance":5000000}}`)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := newClineQuotaService(repo, upstream, 0.5).GetSnapshot(context.Background(), account, true)
+			done <- err
+		}()
+
+		<-entered
+		spendReset := now.Add(time.Hour)
+		spendReason := clineSpendLimitReason + ": org limit"
+		require.NoError(t, repo.SetModelRateLimitWithReason(context.Background(), 73, clineCreditsRateLimitKey, spendReset, spendReason))
+		close(release)
+
+		require.NoError(t, <-done)
+		stored, err := repo.GetByID(context.Background(), 73)
+		require.NoError(t, err)
+		require.Equal(t, spendReason, stored.modelRateLimitReason(clineCreditsRateLimitKey))
+		require.True(t, stored.isRateLimitActiveForKey(clineCreditsRateLimitKey))
+	})
+
+	t.Run("set race does not overwrite concurrent spend limit", func(t *testing.T) {
+		account := clineTestAccount(74)
+		now := time.Now().UTC().Truncate(time.Second)
+		repo := &clineAccountRepo{accounts: []Account{*account}}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		upstream := newClineAccountUpstream(commandCodeAlphaResponse{
+			status: http.StatusOK,
+			body:   clineUsageLimitsBody,
+			onRequest: func(*http.Request) {
+				close(entered)
+				<-release
+			},
+		}, `{"success":true,"data":{"balance":100000}}`)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := newClineQuotaService(repo, upstream, 0.5).GetSnapshot(context.Background(), account, true)
+			done <- err
+		}()
+
+		<-entered
+		spendReset := now.Add(time.Hour)
+		spendReason := clineSpendLimitReason + ": org limit"
+		require.NoError(t, repo.SetModelRateLimitWithReason(context.Background(), 74, clineCreditsRateLimitKey, spendReset, spendReason))
+		close(release)
+
+		require.NoError(t, <-done)
+		stored, err := repo.GetByID(context.Background(), 74)
+		require.NoError(t, err)
+		require.Equal(t, spendReason, stored.modelRateLimitReason(clineCreditsRateLimitKey))
+		require.True(t, stored.isRateLimitActiveForKey(clineCreditsRateLimitKey))
+	})
+}
+
+// 响应读取错误与超过 providerUsageMaxBodyBytes 的响应体必须显式报错，不能静默截断。
+func TestClineAccountClientRejectsReadErrorAndOversizedBody(t *testing.T) {
+	account := clineTestAccount(75)
+
+	readErrUpstream := &commandCodeAlphaUpstream{responses: map[string]commandCodeAlphaResponse{
+		clineUsageLimitsPath: {status: http.StatusOK, readErr: errors.New("connection reset")},
+	}}
+	_, _, err := newClineAccountClient(clineTestConfig(), readErrUpstream, nil, account, "", "CN_QUOTA").passLimits(context.Background())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "connection reset")
+
+	oversized := `{"success":true,"data":{"limits":[],"pad":"` + strings.Repeat("a", providerUsageMaxBodyBytes) + `"}}`
+	oversizedUpstream := &commandCodeAlphaUpstream{responses: map[string]commandCodeAlphaResponse{
+		clineUsageLimitsPath: {status: http.StatusOK, body: oversized},
+	}}
+	_, _, err = newClineAccountClient(clineTestConfig(), oversizedUpstream, nil, account, "", "CN_QUOTA").passLimits(context.Background())
+	require.ErrorIs(t, err, errClineInvalidResponse)
 }
