@@ -546,6 +546,7 @@ func (s *OpenAIGatewayService) retainUnsavedLiveCallUntilExpiry(
 	if record == nil {
 		return
 	}
+	closedEarly := false
 	if wait := time.Until(record.ExpiresAt); wait > 0 {
 		refreshTicker := time.NewTicker(liveLeaseRefreshInterval)
 		defer refreshTicker.Stop()
@@ -557,12 +558,63 @@ func (s *OpenAIGatewayService) retainUnsavedLiveCallUntilExpiry(
 			case <-maxTimer.C:
 				break loop
 			case <-refreshTicker.C:
-				s.refreshLiveLease(record)
+				refreshed, err := s.refreshLiveLeaseDetailed(record)
+				if err != nil {
+					logger.FromContext(context.Background()).Warn(
+						"OpenAI Live 孤儿会话租约续租失败",
+						zap.Int64("account_id", record.AccountID),
+						zap.String("error_type", fmt.Sprintf("%T", err)),
+					)
+					if s.tryCloseUpstreamLiveCall(account, record, attestation) {
+						closedEarly = true
+						break loop
+					}
+					continue
+				}
+				if !refreshed {
+					if s.tryCloseUpstreamLiveCall(account, record, attestation) {
+						closedEarly = true
+						break loop
+					}
+					reacquired, reacquireErr := s.reacquireOrphanLiveLease(record)
+					logger.FromContext(context.Background()).Warn(
+						"OpenAI Live 孤儿会话租约已过期并尝试恢复并发占位",
+						zap.Int64("account_id", record.AccountID),
+						zap.Bool("reacquired", reacquired),
+						zap.Bool("reacquire_failed", reacquireErr != nil),
+					)
+				}
 			}
 		}
 	}
-	_ = s.tryCloseUpstreamLiveCall(account, record, attestation)
+	if !closedEarly {
+		_ = s.tryCloseUpstreamLiveCall(account, record, attestation)
+	}
 	s.finalizeUnsavedLiveCall(record)
+}
+
+func (s *OpenAIGatewayService) reacquireOrphanLiveLease(record *LiveCallRecord) (bool, error) {
+	if record == nil {
+		return false, nil
+	}
+	cache, err := s.liveConcurrencyCache()
+	if err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
+	defer cancel()
+	// 上游会话仍在活跃且无法确认关闭：accountMax/userMax 传 0 以无条件恢复同一 LeaseID 的并发计数，
+	// 防止剩余有效期内被后续请求持续超发。
+	return cache.AcquireLiveLease(
+		ctx,
+		record.AccountID,
+		0,
+		record.UserID,
+		0,
+		record.APIKeyID,
+		record.LeaseID,
+		false,
+	)
 }
 
 func (s *OpenAIGatewayService) finalizeUnsavedLiveCall(record *LiveCallRecord) {
@@ -914,14 +966,18 @@ func (s *OpenAIGatewayService) finalizeLiveCallAfterExpiry(record *LiveCallRecor
 	s.finalizeLiveCall(record)
 }
 
-func (s *OpenAIGatewayService) refreshLiveLease(record *LiveCallRecord) bool {
+func (s *OpenAIGatewayService) refreshLiveLeaseDetailed(record *LiveCallRecord) (bool, error) {
 	cache, err := s.liveConcurrencyCache()
 	if err != nil {
-		return false
+		return false, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
 	defer cancel()
-	refreshed, err := cache.RefreshLiveLease(ctx, record.AccountID, record.UserID, record.APIKeyID, record.LeaseID)
+	return cache.RefreshLiveLease(ctx, record.AccountID, record.UserID, record.APIKeyID, record.LeaseID)
+}
+
+func (s *OpenAIGatewayService) refreshLiveLease(record *LiveCallRecord) bool {
+	refreshed, err := s.refreshLiveLeaseDetailed(record)
 	return err == nil && refreshed
 }
 

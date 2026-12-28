@@ -255,11 +255,20 @@ func (s *liveTestStore) MarkLiveCallClosed(_ context.Context, callHash string, _
 	return true, nil
 }
 
+type liveTestRefreshOutcome struct {
+	refreshed bool
+	err       error
+}
+
 type liveTestConcurrencyCache struct {
 	ConcurrencyCache
-	mu        sync.Mutex
-	refreshes int
-	releases  int
+	mu              sync.Mutex
+	acquires        int
+	acquiredLeases  []string
+	refreshes       int
+	refreshErr      error
+	refreshOutcomes []liveTestRefreshOutcome
+	releases        int
 }
 
 func (c *liveTestConcurrencyCache) AcquireAccountSlot(context.Context, int64, int, string) (bool, error) {
@@ -282,15 +291,19 @@ func (c *liveTestConcurrencyCache) GetAccountsLoadBatch(
 }
 
 func (c *liveTestConcurrencyCache) AcquireLiveLease(
-	context.Context,
-	int64,
-	int,
-	int64,
-	int,
-	int64,
-	string,
-	bool,
+	_ context.Context,
+	_ int64,
+	_ int,
+	_ int64,
+	_ int,
+	_ int64,
+	leaseID string,
+	_ bool,
 ) (bool, error) {
+	c.mu.Lock()
+	c.acquires++
+	c.acquiredLeases = append(c.acquiredLeases, leaseID)
+	c.mu.Unlock()
 	return true, nil
 }
 
@@ -302,8 +315,16 @@ func (c *liveTestConcurrencyCache) RefreshLiveLease(
 	string,
 ) (bool, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.refreshes++
-	c.mu.Unlock()
+	if len(c.refreshOutcomes) > 0 {
+		outcome := c.refreshOutcomes[0]
+		c.refreshOutcomes = c.refreshOutcomes[1:]
+		return outcome.refreshed, outcome.err
+	}
+	if c.refreshErr != nil {
+		return false, c.refreshErr
+	}
 	return true, nil
 }
 
@@ -1001,4 +1022,216 @@ func TestCreateLiveCallSaveFailureUnconfirmedCloseRetainsLeaseUntilExpiry(t *tes
 	require.Zero(t, usageRepo.logs[0].TotalCost)
 	require.Zero(t, usageRepo.logs[0].ActualCost)
 	usageRepo.mu.Unlock()
+}
+
+func TestRetainUnsavedLiveCallRefreshExpiredAndErrorRecovery(t *testing.T) {
+	restoreRefresh := liveLeaseRefreshInterval
+	liveLeaseRefreshInterval = 10 * time.Millisecond
+	t.Cleanup(func() { liveLeaseRefreshInterval = restoreRefresh })
+
+	account := &Account{
+		ID:          7,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{
+			"access_token":       "test-access-token",
+			"chatgpt_account_id": "acct_test",
+		},
+	}
+
+	t.Run("refresh false and upstream close confirmed exits early", func(t *testing.T) {
+		store := &liveTestStore{}
+		concurrencyCache := &liveTestConcurrencyCache{
+			refreshOutcomes: []liveTestRefreshOutcome{{refreshed: false, err: nil}},
+		}
+		usageRepo := &liveTestUsageRepo{}
+		dialer := &liveTestDialer{dialErr: errors.New("not found"), dialStatus: http.StatusNotFound}
+		svc := newLiveCreateTestService(store, concurrencyCache, usageRepo, dialer)
+
+		record := &LiveCallRecord{
+			CallID:          "call_expired_close_early",
+			CallHash:        hashLiveCallID("call_expired_close_early"),
+			AccountID:       account.ID,
+			APIKeyID:        22,
+			UserID:          33,
+			GroupID:         44,
+			LeaseID:         "lease-expired-early",
+			Model:           "gpt-live-test",
+			CreatedAt:       time.Now().Add(-time.Second),
+			ExpiresAt:       time.Now().Add(time.Hour), // 远未到期，确认关闭应立即结束
+			InboundEndpoint: "/v1/live",
+		}
+
+		done := make(chan struct{})
+		go func() {
+			svc.retainUnsavedLiveCallUntilExpiry(account, record, `{"v":1,"s":0,"t":"v1.test"}`)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("上游确认关闭后应提前退出保留循环，不能傻等到 ExpiresAt")
+		}
+
+		dialer.mu.Lock()
+		require.Equal(t, 1, dialer.dialCalls)
+		dialer.mu.Unlock()
+		concurrencyCache.mu.Lock()
+		require.Equal(t, 0, concurrencyCache.acquires, "已确认关闭无需重新申领租约")
+		require.Equal(t, 1, concurrencyCache.releases)
+		concurrencyCache.mu.Unlock()
+		usageRepo.mu.Lock()
+		require.Len(t, usageRepo.logs, 1)
+		require.Equal(t, RequestTypeLive, usageRepo.logs[0].RequestType)
+		require.Zero(t, usageRepo.logs[0].TotalCost)
+		require.Zero(t, usageRepo.logs[0].ActualCost)
+		usageRepo.mu.Unlock()
+	})
+
+	t.Run("refresh false and upstream close unconfirmed reacquires lease until expiry", func(t *testing.T) {
+		store := &liveTestStore{}
+		concurrencyCache := &liveTestConcurrencyCache{
+			refreshOutcomes: []liveTestRefreshOutcome{
+				{refreshed: false, err: nil},
+				{refreshed: true, err: nil},
+			},
+		}
+		usageRepo := &liveTestUsageRepo{}
+		dialer := &liveTestDialer{dialErr: errors.New("upstream 502"), dialStatus: http.StatusBadGateway}
+		svc := newLiveCreateTestService(store, concurrencyCache, usageRepo, dialer)
+
+		record := &LiveCallRecord{
+			CallID:          "call_expired_reacquire",
+			CallHash:        hashLiveCallID("call_expired_reacquire"),
+			AccountID:       account.ID,
+			APIKeyID:        22,
+			UserID:          33,
+			GroupID:         44,
+			LeaseID:         "lease-reacquire-1",
+			Model:           "gpt-live-test",
+			CreatedAt:       time.Now().Add(-time.Second),
+			ExpiresAt:       time.Now().Add(70 * time.Millisecond),
+			InboundEndpoint: "/v1/live",
+		}
+
+		done := make(chan struct{})
+		go func() {
+			svc.retainUnsavedLiveCallUntilExpiry(account, record, `{"v":1,"s":0,"t":"v1.test"}`)
+			close(done)
+		}()
+
+		require.Eventually(t, func() bool {
+			concurrencyCache.mu.Lock()
+			defer concurrencyCache.mu.Unlock()
+			return concurrencyCache.acquires >= 1
+		}, time.Second, 5*time.Millisecond, "租约过期且无法确认关闭时必须调用 AcquireLiveLease 恢复并发占位")
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("到期后未正常退出保留循环")
+		}
+
+		concurrencyCache.mu.Lock()
+		require.Equal(t, 1, concurrencyCache.acquires)
+		require.Equal(t, []string{"lease-reacquire-1"}, concurrencyCache.acquiredLeases)
+		require.Equal(t, 1, concurrencyCache.releases)
+		concurrencyCache.mu.Unlock()
+		usageRepo.mu.Lock()
+		require.Len(t, usageRepo.logs, 1)
+		require.Equal(t, RequestTypeLive, usageRepo.logs[0].RequestType)
+		require.Zero(t, usageRepo.logs[0].TotalCost)
+		require.Zero(t, usageRepo.logs[0].ActualCost)
+		usageRepo.mu.Unlock()
+	})
+
+	t.Run("refresh error retries upstream close and exits early when confirmed", func(t *testing.T) {
+		store := &liveTestStore{}
+		concurrencyCache := &liveTestConcurrencyCache{
+			refreshErr: errors.New("redis: i/o timeout"),
+		}
+		usageRepo := &liveTestUsageRepo{}
+		dialer := &liveTestDialer{dialErr: errors.New("not found"), dialStatus: http.StatusNotFound}
+		svc := newLiveCreateTestService(store, concurrencyCache, usageRepo, dialer)
+
+		record := &LiveCallRecord{
+			CallID:          "call_refresh_err_close",
+			CallHash:        hashLiveCallID("call_refresh_err_close"),
+			AccountID:       account.ID,
+			APIKeyID:        22,
+			UserID:          33,
+			GroupID:         44,
+			LeaseID:         "lease-refresh-err",
+			Model:           "gpt-live-test",
+			CreatedAt:       time.Now().Add(-time.Second),
+			ExpiresAt:       time.Now().Add(time.Hour),
+			InboundEndpoint: "/v1/live",
+		}
+
+		done := make(chan struct{})
+		go func() {
+			svc.retainUnsavedLiveCallUntilExpiry(account, record, `{"v":1,"s":0,"t":"v1.test"}`)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("refresh 报错后重试关闭成功应提前退出")
+		}
+
+		dialer.mu.Lock()
+		require.Equal(t, 1, dialer.dialCalls)
+		dialer.mu.Unlock()
+		concurrencyCache.mu.Lock()
+		require.Equal(t, 1, concurrencyCache.releases)
+		concurrencyCache.mu.Unlock()
+		usageRepo.mu.Lock()
+		require.Len(t, usageRepo.logs, 1)
+		require.Equal(t, RequestTypeLive, usageRepo.logs[0].RequestType)
+		usageRepo.mu.Unlock()
+	})
+
+	t.Run("refresh error with unconfirmed close keeps retrying until expiry", func(t *testing.T) {
+		store := &liveTestStore{}
+		concurrencyCache := &liveTestConcurrencyCache{
+			refreshErr: errors.New("redis: i/o timeout"),
+		}
+		usageRepo := &liveTestUsageRepo{}
+		dialer := &liveTestDialer{dialErr: errors.New("upstream 502"), dialStatus: http.StatusBadGateway}
+		svc := newLiveCreateTestService(store, concurrencyCache, usageRepo, dialer)
+
+		record := &LiveCallRecord{
+			CallID:          "call_refresh_err_expiry",
+			CallHash:        hashLiveCallID("call_refresh_err_expiry"),
+			AccountID:       account.ID,
+			APIKeyID:        22,
+			UserID:          33,
+			GroupID:         44,
+			LeaseID:         "lease-refresh-err-expiry",
+			Model:           "gpt-live-test",
+			CreatedAt:       time.Now().Add(-time.Second),
+			ExpiresAt:       time.Now().Add(50 * time.Millisecond),
+			InboundEndpoint: "/v1/live",
+		}
+
+		svc.retainUnsavedLiveCallUntilExpiry(account, record, `{"v":1,"s":0,"t":"v1.test"}`)
+
+		dialer.mu.Lock()
+		require.GreaterOrEqual(t, dialer.dialCalls, 2, "refresh 报错期间应持续尝试关闭直至到期")
+		dialer.mu.Unlock()
+		concurrencyCache.mu.Lock()
+		require.Equal(t, 1, concurrencyCache.releases)
+		concurrencyCache.mu.Unlock()
+		usageRepo.mu.Lock()
+		require.Len(t, usageRepo.logs, 1)
+		require.Equal(t, RequestTypeLive, usageRepo.logs[0].RequestType)
+		require.Zero(t, usageRepo.logs[0].TotalCost)
+		require.Zero(t, usageRepo.logs[0].ActualCost)
+		usageRepo.mu.Unlock()
+	})
 }
