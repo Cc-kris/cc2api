@@ -16,7 +16,11 @@ func TestAllPlatformsIncludesEveryConcretePlatform(t *testing.T) {
 		"kimi",
 		"zhipu",
 		"deepseek",
+		"minimax",
+		"command_code",
+		"cline",
 		"typesafe",
+		"opencode_go",
 	}, AllPlatforms())
 	require.NotContains(t, AllPlatforms(), "seedace")
 	require.NotContains(t, AllPlatforms(), "ollama")
