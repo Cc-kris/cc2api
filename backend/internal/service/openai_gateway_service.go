@@ -10153,7 +10153,7 @@ func (s *OpenAIGatewayService) resolveOpenAIChannelPricing(ctx context.Context, 
 	}
 	gid := apiKey.Group.ID
 	resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid})
-	if resolved != nil && (resolved.Source == PricingSourceChannel || resolved.Source == PricingSourceMixed) {
+	if resolved != nil && (resolved.Source == PricingSourceChannel || resolved.Source == PricingSourceMixed) && isExplicitCustomSalesPricing(resolved) {
 		return resolved
 	}
 	return nil

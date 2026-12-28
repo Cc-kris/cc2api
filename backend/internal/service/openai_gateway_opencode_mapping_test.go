@@ -253,19 +253,19 @@ func TestOpenCodeRateLimitBoundaries_Zen402_CF1010_Go429(t *testing.T) {
 func TestOpenCodeRecordUsage_SalesPricingV2_ClaudeProtection(t *testing.T) {
 	const claudeModel = "claude-sonnet-4"
 
-	newV2OpenCodeGateway := func(t *testing.T, group *Group, channels *ChannelService) (*OpenAIGatewayService, *openAIRecordUsageLogRepoStub) {
+	newSalesPricingOpenCodeGateway := func(t *testing.T, version SalesPricingVersion, group *Group, channels *ChannelService) (*OpenAIGatewayService, *openAIRecordUsageLogRepoStub) {
 		t.Helper()
 		repo := &openAIRecordUsageLogRepoStub{inserted: true}
 		gw := newCompositeBillableUsageService(t, repo, group)
 		gw.settingService = NewSettingService(&salesPricingSettingRepoStub{values: map[string]string{
 			SettingKeySalesPricingResolverEnabled: "true",
-			SettingKeySalesPricingVersion:         string(SalesPricingVersionV2),
+			SettingKeySalesPricingVersion:         string(version),
 		}}, nil)
 		if channels != nil {
 			gw.channelService = channels
-			gw.resolver = NewModelPricingResolver(channels, gw.billingService, nil)
+			gw.resolver = NewModelPricingResolver(channels, gw.billingService, &compositeBillableGroupRepo{group: group})
 		}
-		// Verify built-in Claude fallback pricing is indeed non-zero so Case A proves V2 bypass is blocked.
+		// Verify built-in Claude fallback pricing is indeed non-zero so zero-cost cases prove fallback is blocked.
 		basePricing, err := gw.billingService.GetModelPricing(claudeModel)
 		require.NoError(t, err)
 		require.NotNil(t, basePricing)
@@ -276,7 +276,7 @@ func TestOpenCodeRecordUsage_SalesPricingV2_ClaudeProtection(t *testing.T) {
 	t.Run("case A: Sales Pricing V2 without explicit channel pricing preserves zero cost for OpenCode Claude", func(t *testing.T) {
 		groupID := int64(9801)
 		group := &Group{ID: groupID, Platform: PlatformOpenCodeGo, RateMultiplier: 1.5}
-		gw, repo := newV2OpenCodeGateway(t, group, nil)
+		gw, repo := newSalesPricingOpenCodeGateway(t, SalesPricingVersionV2, group, nil)
 
 		account := &Account{ID: 9811, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey}
 		apiKey := &APIKey{ID: 9821, GroupID: &groupID, Group: group}
@@ -322,7 +322,7 @@ func TestOpenCodeRecordUsage_SalesPricingV2_ClaudeProtection(t *testing.T) {
 			}},
 		}}, map[int64]string{groupID: PlatformOpenCodeGo}))
 
-		gw, repo := newV2OpenCodeGateway(t, group, channels)
+		gw, repo := newSalesPricingOpenCodeGateway(t, SalesPricingVersionV2, group, channels)
 		account := &Account{ID: 9812, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey}
 		apiKey := &APIKey{ID: 9822, GroupID: &groupID, Group: group}
 		err := gw.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
@@ -347,4 +347,166 @@ func TestOpenCodeRecordUsage_SalesPricingV2_ClaudeProtection(t *testing.T) {
 		require.InDelta(t, wantTotal, repo.lastLog.TotalCost, 1e-12)
 		require.InDelta(t, wantTotal*1.5, repo.lastLog.ActualCost, 1e-12)
 	})
+
+	t.Run("case C: Sales Pricing Shadow without explicit pricing preserves zero cost for OpenCode Claude", func(t *testing.T) {
+		groupID := int64(9803)
+		group := &Group{ID: groupID, Platform: PlatformOpenCodeGo, RateMultiplier: 1.5}
+		gw, repo := newSalesPricingOpenCodeGateway(t, SalesPricingVersionShadow, group, nil)
+
+		account := &Account{ID: 9813, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey}
+		apiKey := &APIKey{ID: 9823, GroupID: &groupID, Group: group}
+		err := gw.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "req-opencode-shadow-zero",
+				Model:         claudeModel,
+				UpstreamModel: claudeModel,
+				Usage:         OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+			},
+			APIKey:  apiKey,
+			User:    &User{ID: 9833},
+			Account: account,
+			ChannelUsageFields: ChannelUsageFields{
+				OriginalModel: claudeModel,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, repo.lastLog)
+		require.Zero(t, repo.lastLog.TotalCost)
+		require.Zero(t, repo.lastLog.ActualCost)
+		if repo.lastLog.UsageListValue != nil {
+			require.True(t, repo.lastLog.UsageListValue.IsZero())
+		}
+		require.Nil(t, repo.lastLog.SalesPricingShadowSnapshot, "shadow must not record built-in Claude fallback pricing")
+		require.Nil(t, repo.lastLog.SalesPricingShadowDelta)
+	})
+
+	t.Run("case D: Sales Pricing V2 with explicit group pricing bills configured group rate for OpenCode Claude", func(t *testing.T) {
+		groupID := int64(9804)
+		group := &Group{
+			ID:             groupID,
+			Platform:       PlatformOpenCodeGo,
+			RateMultiplier: 1.5,
+			ModelPricing: map[string]GroupModelPricing{
+				claudeModel: {
+					Input:  "1.5e-6",
+					Output: "6e-6",
+				},
+			},
+		}
+		gw, repo := newSalesPricingOpenCodeGateway(t, SalesPricingVersionV2, group, nil)
+		account := &Account{ID: 9814, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey}
+		apiKey := &APIKey{ID: 9824, GroupID: &groupID, Group: group}
+		err := gw.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "req-opencode-v2-group-explicit",
+				Model:         claudeModel,
+				UpstreamModel: claudeModel,
+				Usage:         OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+			},
+			APIKey:  apiKey,
+			User:    &User{ID: 9834},
+			Account: account,
+			ChannelUsageFields: ChannelUsageFields{
+				OriginalModel: claudeModel,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, repo.lastLog)
+		require.NotNil(t, repo.lastLog.SalesPricingVersion)
+		require.Equal(t, string(SalesPricingVersionV2), *repo.lastLog.SalesPricingVersion)
+		wantTotal := 1000*1.5e-6 + 500*6e-6
+		require.InDelta(t, wantTotal, repo.lastLog.TotalCost, 1e-12)
+		require.InDelta(t, wantTotal*1.5, repo.lastLog.ActualCost, 1e-12)
+	})
+
+	t.Run("case E: Sales Pricing V2 with metadata-only group rule preserves zero cost for OpenCode Claude", func(t *testing.T) {
+		groupID := int64(9805)
+		group := &Group{
+			ID:             groupID,
+			Platform:       PlatformOpenCodeGo,
+			RateMultiplier: 1.5,
+			ModelPricing: map[string]GroupModelPricing{
+				claudeModel: {
+					ReasoningEffortMultipliers: map[string]string{"high": "1.5"},
+				},
+			},
+		}
+		gw, repo := newSalesPricingOpenCodeGateway(t, SalesPricingVersionV2, group, nil)
+		account := &Account{ID: 9815, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey}
+		apiKey := &APIKey{ID: 9825, GroupID: &groupID, Group: group}
+		err := gw.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "req-opencode-v2-group-metadata-only",
+				Model:         claudeModel,
+				UpstreamModel: claudeModel,
+				Usage:         OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+			},
+			APIKey:  apiKey,
+			User:    &User{ID: 9835},
+			Account: account,
+			ChannelUsageFields: ChannelUsageFields{
+				OriginalModel: claudeModel,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, repo.lastLog)
+		require.Zero(t, repo.lastLog.TotalCost)
+		require.Zero(t, repo.lastLog.ActualCost)
+	})
+}
+
+func TestResolveOpenAIChannelPricing_MetadataOnlyGroupDoesNotPreemptImageBilling(t *testing.T) {
+	const model = "gpt-5.4"
+	groupID := int64(9850)
+	imgPrice1K := 0.05
+	group := &Group{
+		ID:             groupID,
+		Platform:       PlatformOpenAI,
+		RateMultiplier: 1.2,
+		ImagePrice1K:   &imgPrice1K,
+		ModelPricing: map[string]GroupModelPricing{
+			model: {
+				// Metadata-only override: no price fields, only reasoning effort multiplier.
+				ReasoningEffortMultipliers: map[string]string{"high": "1.5"},
+			},
+		},
+	}
+
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	gw := newCompositeBillableUsageService(t, repo, group)
+	gw.settingService = NewSettingService(&salesPricingSettingRepoStub{values: map[string]string{
+		SettingKeySalesPricingResolverEnabled: "true",
+		SettingKeySalesPricingVersion:         string(SalesPricingVersionLegacy),
+	}}, nil)
+
+	apiKey := &APIKey{ID: 9851, GroupID: &groupID, Group: group}
+
+	// 1. Metadata-only group rule must not be treated as explicit channel/group pricing.
+	require.Nil(t, gw.resolveOpenAIChannelPricing(context.Background(), model, apiKey))
+
+	// 2. Non-image-endpoint request producing images must still bill per-image price,
+	//    not be preempted into token billing by the metadata-only PricingSourceMixed entry.
+	account := &Account{ID: 9852, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	err := gw.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID:     "req-metadata-only-image-billing",
+			Model:         model,
+			UpstreamModel: model,
+			ImageCount:    2,
+			ImageSize:     "1K",
+			ImageEndpoint: false,
+			Usage:         OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+		},
+		APIKey:  apiKey,
+		User:    &User{ID: 9853},
+		Account: account,
+		ChannelUsageFields: ChannelUsageFields{
+			OriginalModel: model,
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, repo.lastLog)
+	wantImageTotal := 2 * imgPrice1K // 0.10 (vs token cost 0.002 if wrongly preempted)
+	require.InDelta(t, wantImageTotal, repo.lastLog.TotalCost, 1e-12)
+	require.InDelta(t, wantImageTotal*1.2, repo.lastLog.ActualCost, 1e-12)
 }
