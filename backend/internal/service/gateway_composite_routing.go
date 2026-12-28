@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
@@ -86,7 +87,7 @@ func (s *GatewayService) ResolveCompositeGatewayRoute(ctx context.Context, group
 // CompositePublicModels lists enabled exact aliases. A prefix is a rule, not
 // a model identifier, and must not be exposed as a callable model.
 func (s *GatewayService) CompositePublicModels(ctx context.Context, groupID int64) ([]string, error) {
-	return s.compositePublicModels(ctx, groupID, false)
+	return s.compositePublicModels(ctx, groupID, false, true)
 }
 
 // compositePlatformModels uses the same account snapshot for mapping and
@@ -118,7 +119,10 @@ func compositePlatformModels(platform string, accounts []Account) []string {
 // schedulable platforms. It is intentionally limited to the public /v1 model
 // catalog; Codex and Gemini native catalogs retain their alias-only semantics.
 func (s *GatewayService) CompositeCatalogModels(ctx context.Context, groupID int64) ([]string, error) {
-	aliases, err := s.CompositePublicModels(ctx, groupID)
+	if s == nil || s.compositeResolver == nil || s.compositeResolver.repo == nil {
+		return nil, fmt.Errorf("composite routing is not configured")
+	}
+	routes, err := s.compositeResolver.repo.ListByGroup(ctx, groupID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -130,11 +134,31 @@ func (s *GatewayService) CompositeCatalogModels(ctx context.Context, groupID int
 		return nil, err
 	}
 	byPlatform := make(map[string][]Account)
-	for _, account := range accounts {
+	for i := range accounts {
+		account := accounts[i]
 		switch account.Platform {
 		case PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok:
 			byPlatform[account.Platform] = append(byPlatform[account.Platform], account)
+		case PlatformTypeSafe:
+			if isServableTypeSafeAccount(&account) {
+				byPlatform[account.Platform] = append(byPlatform[account.Platform], account)
+			}
 		}
+	}
+	hasServableTypeSafe := len(byPlatform[PlatformTypeSafe]) > 0
+	ownershipAccounts := accounts
+	if !hasServableTypeSafe {
+		if owners, ok := s.accountRepo.(CompositeOwnershipRepository); ok {
+			loaded, ownerErr := owners.ListByGroupForCompositeOwnership(ctx, groupID)
+			if ownerErr != nil {
+				return nil, fmt.Errorf("load composite model ownership: %w", ownerErr)
+			}
+			ownershipAccounts = loaded
+		}
+	}
+	aliases, err := compositePublicModelsFromRoutes(routes, false, hasServableTypeSafe)
+	if err != nil {
+		return nil, err
 	}
 	models := aliases
 	for platform, pool := range byPlatform {
@@ -150,11 +174,71 @@ func (s *GatewayService) CompositeCatalogModels(ctx context.Context, groupID int
 		if _, ok := seen[model]; ok {
 			continue
 		}
+		if !hasServableTypeSafe && compositeModelTargetsOnlyTypeSafe(routes, ownershipAccounts, model) {
+			continue
+		}
 		seen[model] = struct{}{}
 		result = append(result, model)
 	}
 	slices.Sort(result)
 	return result, nil
+}
+
+var compositeNonAnyRouteEndpoints = []string{
+	CompositeRouteEndpointMessages,
+	CompositeRouteEndpointCountTokens,
+	CompositeRouteEndpointChatCompletions,
+	CompositeRouteEndpointResponses,
+	CompositeRouteEndpointEmbeddings,
+	CompositeRouteEndpointImages,
+	CompositeRouteEndpointGemini,
+}
+
+// compositeModelTargetsOnlyTypeSafe reports whether a composite catalog
+// candidate effectively resolves only to PlatformTypeSafe (via explicit exact
+// or prefix route, account ownership, or detector fallback), so it is filtered
+// out of /v1/models whenever no servable TypeSafe account exists even if
+// another platform's account mapping advertises the same model ID.
+func compositeModelTargetsOnlyTypeSafe(routes []CompositeModelRoute, accounts []Account, model string) bool {
+	anyDecision, anyErr := resolveCompositeRule(routes, model, CompositeRouteEndpointAny)
+	if anyErr == nil && anyDecision != nil && anyDecision.Matched {
+		if anyDecision.TargetPlatform != PlatformTypeSafe {
+			return false
+		}
+		for _, ep := range compositeNonAnyRouteEndpoints {
+			epDecision, epErr := resolveCompositeRule(routes, model, ep)
+			if epErr == nil && epDecision != nil && epDecision.Matched && epDecision.TargetPlatform != PlatformTypeSafe {
+				return false
+			}
+		}
+		return true
+	}
+	matchedAnyEndpointRule := false
+	hasNonTypeSafeEndpointRule := false
+	for _, ep := range compositeNonAnyRouteEndpoints {
+		epDecision, epErr := resolveCompositeRule(routes, model, ep)
+		if epErr == nil && epDecision != nil && epDecision.Matched {
+			matchedAnyEndpointRule = true
+			if epDecision.TargetPlatform != PlatformTypeSafe {
+				hasNonTypeSafeEndpointRule = true
+				break
+			}
+		}
+	}
+	if matchedAnyEndpointRule {
+		return !hasNonTypeSafeEndpointRule
+	}
+	ownership := resolveCompositeAccountModel(model, accounts)
+	if ownership.Matched {
+		return ownership.TargetPlatform == PlatformTypeSafe
+	}
+	if ownership.Ambiguous && compositeOwnershipRequiresExplicitRoute(model, accounts) {
+		return false
+	}
+	if platform, ok := DetectModelPlatform(model); ok {
+		return platform == PlatformTypeSafe
+	}
+	return false
 }
 
 func compositeFallbackDefaultModelIDs(platform string) []string {
@@ -178,6 +262,8 @@ func compositeFallbackDefaultModelIDs(platform string) []string {
 		return ids
 	case PlatformGrok:
 		return xai.DefaultModelIDs()
+	case PlatformTypeSafe:
+		return []string{typesafe.JevLatestModel}
 	default:
 		return nil
 	}
@@ -185,7 +271,7 @@ func compositeFallbackDefaultModelIDs(platform string) []string {
 
 // CompositeGeminiModels lists public aliases usable on the native /v1beta endpoint.
 func (s *GatewayService) CompositeGeminiModels(ctx context.Context, groupID int64) ([]string, error) {
-	return s.compositePublicModels(ctx, groupID, true)
+	return s.compositePublicModels(ctx, groupID, true, false)
 }
 
 func IsCompositeAntigravityGemini(platform, model string) bool {
@@ -193,7 +279,7 @@ func IsCompositeAntigravityGemini(platform, model string) bool {
 	return platform == PlatformAntigravity && ok && family == PlatformGemini && IsSafeGeminiModelPathSegment(model)
 }
 
-func (s *GatewayService) compositePublicModels(ctx context.Context, groupID int64, geminiOnly bool) ([]string, error) {
+func (s *GatewayService) compositePublicModels(ctx context.Context, groupID int64, geminiOnly bool, includeTypeSafe bool) ([]string, error) {
 	if s == nil || s.compositeResolver == nil || s.compositeResolver.repo == nil {
 		return nil, fmt.Errorf("composite routing is not configured")
 	}
@@ -201,6 +287,10 @@ func (s *GatewayService) compositePublicModels(ctx context.Context, groupID int6
 	if err != nil {
 		return nil, err
 	}
+	return compositePublicModelsFromRoutes(routes, geminiOnly, includeTypeSafe)
+}
+
+func compositePublicModelsFromRoutes(routes []CompositeModelRoute, geminiOnly bool, includeTypeSafe bool) ([]string, error) {
 	// Resolve each alias from a single catalog snapshot. An applicable exact
 	// rule always beats a prefix, including an endpoint-specific prefix.
 	models := make(map[string][]CompositeModelRoute)
@@ -222,6 +312,17 @@ func (s *GatewayService) compositePublicModels(ctx context.Context, groupID int6
 				return nil, err
 			}
 			if decision == nil || !IsCompositeAntigravityGemini(decision.TargetPlatform, decision.UpstreamModel) {
+				continue
+			}
+		} else if !includeTypeSafe {
+			hasNonTypeSafe := false
+			for _, row := range rows {
+				if row.TargetPlatform != PlatformTypeSafe {
+					hasNonTypeSafe = true
+					break
+				}
+			}
+			if !hasNonTypeSafe {
 				continue
 			}
 		}

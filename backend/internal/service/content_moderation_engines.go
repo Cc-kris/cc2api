@@ -8,12 +8,14 @@ import (
 )
 
 const (
-	ContentModerationEngineOpenAI = "openai"
+	ContentModerationEngineOpenAI   = "openai"
+	ContentModerationEngineTypeSafe = "typesafe"
 )
 
 type ContentModerationEngineConfig struct {
 	BaseURL    string             `json:"base_url"`
 	Model      string             `json:"model"`
+	ProxyID    *int64             `json:"proxy_id,omitempty"`
 	APIKeys    []string           `json:"api_keys,omitempty"`
 	TimeoutMS  int                `json:"timeout_ms"`
 	RetryCount int                `json:"retry_count"`
@@ -23,6 +25,7 @@ type ContentModerationEngineConfig struct {
 type UpdateContentModerationEngineInput struct {
 	BaseURL            *string             `json:"base_url"`
 	Model              *string             `json:"model"`
+	ProxyID            *int64              `json:"proxy_id"`
 	APIKey             *string             `json:"api_key"`
 	APIKeys            *[]string           `json:"api_keys"`
 	APIKeysMode        string              `json:"api_keys_mode"`
@@ -49,28 +52,48 @@ func moderationEngine(engine string) string {
 }
 
 func validModerationEngine(engine string) bool {
-	return moderationEngine(engine) == ContentModerationEngineOpenAI
+	eng := moderationEngine(engine)
+	return eng == ContentModerationEngineOpenAI || eng == ContentModerationEngineTypeSafe
 }
 
-func moderationEngineDefaults(_ string) *ContentModerationEngineConfig {
-	return &ContentModerationEngineConfig{
+func moderationEngineDefaults(engine string) *ContentModerationEngineConfig {
+	p := &ContentModerationEngineConfig{
 		BaseURL:    defaultContentModerationBaseURL,
 		Model:      defaultContentModerationModel,
 		TimeoutMS:  defaultContentModerationTimeoutMS,
 		RetryCount: defaultContentModerationRetryCount,
 		Thresholds: ContentModerationDefaultThresholds(),
 	}
+	if moderationEngine(engine) == ContentModerationEngineTypeSafe {
+		p.BaseURL = "https://api.typesafe.ai"
+		p.Model = "jev-latest"
+		// Provisional independent thresholds, not a calibration of OpenAI scores.
+		for k := range p.Thresholds {
+			p.Thresholds[k] = 0.8
+		}
+	}
+	return p
 }
 
-func (cfg *ContentModerationConfig) engineProfile(_ string) *ContentModerationEngineConfig {
-	p := ContentModerationEngineConfig{
-		BaseURL:    cfg.BaseURL,
-		Model:      cfg.Model,
-		APIKeys:    cfg.apiKeys(),
-		TimeoutMS:  cfg.TimeoutMS,
-		RetryCount: cfg.RetryCount,
-		Thresholds: cfg.Thresholds,
+func (cfg *ContentModerationConfig) engineProfile(engine string) *ContentModerationEngineConfig {
+	var p ContentModerationEngineConfig
+	if moderationEngine(engine) == ContentModerationEngineTypeSafe {
+		if cfg.TypeSafe == nil {
+			return moderationEngineDefaults(engine)
+		}
+		p = *cfg.TypeSafe
+	} else {
+		p = ContentModerationEngineConfig{
+			BaseURL:    cfg.BaseURL,
+			Model:      cfg.Model,
+			ProxyID:    cfg.ProxyID,
+			APIKeys:    cfg.apiKeys(),
+			TimeoutMS:  cfg.TimeoutMS,
+			RetryCount: cfg.RetryCount,
+			Thresholds: cfg.Thresholds,
+		}
 	}
+	p.ProxyID = cloneInt64Ptr(p.ProxyID)
 	p.APIKeys = append([]string(nil), p.APIKeys...)
 	p.Thresholds = cloneFloatMap(p.Thresholds)
 	return &p
@@ -79,6 +102,7 @@ func (cfg *ContentModerationConfig) engineProfile(_ string) *ContentModerationEn
 func (cfg *ContentModerationConfig) applyEngineProfile(p *ContentModerationEngineConfig) {
 	cfg.BaseURL = p.BaseURL
 	cfg.Model = p.Model
+	cfg.ProxyID = cloneInt64Ptr(p.ProxyID)
 	cfg.APIKey = ""
 	cfg.APIKeys = append([]string(nil), p.APIKeys...)
 	cfg.TimeoutMS = p.TimeoutMS
@@ -110,6 +134,13 @@ func (s *ContentModerationService) updateEngineProfile(ctx context.Context, cfg 
 		p.Model = strings.TrimSpace(*input.Model)
 		if p.Model == "" {
 			p.Model = defaults.Model
+		}
+	}
+	if input.ProxyID != nil {
+		if *input.ProxyID > 0 {
+			p.ProxyID = cloneInt64Ptr(input.ProxyID)
+		} else {
+			p.ProxyID = nil
 		}
 	}
 	if input.TimeoutMS != nil {
@@ -148,19 +179,25 @@ func (s *ContentModerationService) updateEngineProfile(ctx context.Context, cfg 
 	p = &ContentModerationEngineConfig{
 		BaseURL:    check.BaseURL,
 		Model:      check.Model,
+		ProxyID:    cloneInt64Ptr(check.ProxyID),
 		APIKeys:    check.APIKeys,
 		TimeoutMS:  check.TimeoutMS,
 		RetryCount: check.RetryCount,
 		Thresholds: check.Thresholds,
 	}
-	cfg.applyEngineProfile(p)
+	if engine == ContentModerationEngineTypeSafe {
+		cfg.TypeSafe = p
+	} else {
+		cfg.applyEngineProfile(p)
+	}
 	return nil
 }
 
 func (s *ContentModerationService) engineConfigView(cfg *ContentModerationConfig) *ContentModerationConfigView {
 	view := s.configView(cfg.effectiveEngine(cfg.Engine))
-	view.EngineConfigs = map[string]*ContentModerationConfigView{
-		ContentModerationEngineOpenAI: s.configView(cfg.effectiveEngine(ContentModerationEngineOpenAI)),
+	view.EngineConfigs = map[string]*ContentModerationConfigView{}
+	for _, engine := range []string{ContentModerationEngineOpenAI, ContentModerationEngineTypeSafe} {
+		view.EngineConfigs[engine] = s.configView(cfg.effectiveEngine(engine))
 	}
 	return view
 }
@@ -173,12 +210,4 @@ func scopedModerationKeyHash(key string, engine ...string) string {
 		}
 	}
 	return moderationAPIKeyHash(key)
-}
-
-func moderationAttemptMeta(cfg *ContentModerationConfig) *ContentModerationEngineMeta {
-	engine := ContentModerationEngineOpenAI
-	if cfg != nil {
-		engine = moderationEngine(cfg.Engine)
-	}
-	return &ContentModerationEngineMeta{Engine: engine}
 }

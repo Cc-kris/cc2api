@@ -292,6 +292,10 @@ func (s *AccountTestService) testOtherAccountConnection(c *gin.Context, account 
 		return s.routeAntigravityTest(c, account, modelID, prompt)
 	}
 
+	if account.IsTypeSafe() {
+		return s.testTypeSafeAccountConnection(c, account, prompt)
+	}
+
 	return s.testClaudeAccountConnection(c, account, modelID)
 }
 

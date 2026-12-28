@@ -34,6 +34,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
@@ -10298,6 +10299,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	subscription := input.Subscription
 	s.rateLimitService.noteOllamaCloudUsageActivity(ctx, account)
 	ApplyForwardImageBillingResolution(result)
+	if account != nil && account.IsTypeSafe() {
+		clampSystemOneUsageTokensForStorage(account, result.RequestID, &result.Usage)
+	}
 	logServiceTierBillingDowngrade("service.gateway", account, result.RequestID, ApplyForwardServiceTierBillingResolution(result))
 
 	// 强制缓存计费：将 input_tokens 转为 cache_read_input_tokens
@@ -10339,6 +10343,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	} else if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
 		billingModel = input.OriginalModel
 	}
+	billingModel = s.fallbackTypeSafeBillingModel(ctx, apiKey, account, result, billingModel)
 
 	// 确定 RequestedModel（渠道映射前的原始模型）
 	requestedModel := result.Model
@@ -11481,8 +11486,12 @@ func (s *GatewayService) HasSchedulableOAuthAccount(ctx context.Context, groupID
 }
 
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	// TypeSafe model visibility depends on live servable account availability, so
+	// skip modelsListCache reads/writes to prevent 15s stale listings after account
+	// disabling, expiration, or rate limiting.
+	useCache := platform != PlatformTypeSafe
 	cacheKey := modelsListCacheKey(groupID, platform)
-	if s.modelsListCache != nil {
+	if useCache && s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if models, ok := cached.([]string); ok {
 				modelsListCacheHitTotal.Add(1)
@@ -11490,10 +11499,19 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 			}
 		}
 	}
-	modelsListCacheMissTotal.Add(1)
+	if useCache {
+		modelsListCacheMissTotal.Add(1)
+	}
 
 	var accounts []Account
 	var err error
+
+	if s.accountRepo == nil {
+		if platform == PlatformTypeSafe {
+			return []string{}
+		}
+		return nil
+	}
 
 	if groupID != nil {
 		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, *groupID)
@@ -11502,18 +11520,31 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	}
 
 	if err != nil || len(accounts) == 0 {
+		if platform == PlatformTypeSafe {
+			// Authoritative empty: never cache transient repo errors and never
+			// let callers fall back to static jev-latest without a servable account.
+			return []string{}
+		}
 		return nil
 	}
 
 	// Filter by platform if specified
 	if platform != "" {
 		filtered := make([]Account, 0)
-		for _, acc := range accounts {
-			if acc.Platform == platform {
-				filtered = append(filtered, acc)
+		for i := range accounts {
+			acc := accounts[i]
+			if acc.Platform != platform {
+				continue
 			}
+			if platform == PlatformTypeSafe && !isServableTypeSafeAccount(&acc) {
+				continue
+			}
+			filtered = append(filtered, acc)
 		}
 		accounts = filtered
+	}
+	if platform == PlatformTypeSafe && len(accounts) == 0 {
+		return []string{}
 	}
 
 	// Collect unique models from all accounts. A passthrough account accepts
@@ -11553,8 +11584,12 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 			return models
 		}
 	}
-	// If no account has model_mapping, return nil (use default)
+	// If no account has model_mapping, return nil (use default) for standard
+	// platforms, or jev-latest for TypeSafe once a servable account is confirmed.
 	if !hasAnyMapping {
+		if platform == PlatformTypeSafe {
+			return []string{typesafe.JevLatestModel}
+		}
 		if s.modelsListCache != nil {
 			s.modelsListCache.Set(cacheKey, []string(nil), s.modelsListCacheTTL)
 			modelsListCacheStoreTotal.Add(1)
@@ -11577,7 +11612,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		}
 	}
 
-	if s.modelsListCache != nil {
+	if useCache && s.modelsListCache != nil {
 		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
 		modelsListCacheStoreTotal.Add(1)
 	}

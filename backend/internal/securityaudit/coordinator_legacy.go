@@ -24,12 +24,19 @@ func (a *LegacyModerationAdapter) Check(ctx context.Context, req Request) (*Lega
 		GroupName: req.GroupName, Endpoint: req.Endpoint, Provider: req.Provider,
 		Model: req.Model, Protocol: req.Protocol, Body: req.Body, SuppressExcerpt: req.SuppressExcerpt,
 	})
-	if err != nil || decision == nil {
+	if decision == nil {
 		return nil, err
 	}
-	return &LegacyDecision{
+	legacy := &LegacyDecision{
 		Allowed: decision.Allowed, Blocked: decision.Blocked, Flagged: decision.Flagged,
 		Message: decision.Message, StatusCode: decision.StatusCode,
 		ErrorCode: "content_policy_violation", Action: decision.Action,
-	}, nil
+	}
+	if err != nil {
+		if decision.Blocked {
+			return legacy, err
+		}
+		return nil, err
+	}
+	return legacy, nil
 }

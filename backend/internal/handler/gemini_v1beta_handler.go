@@ -31,6 +31,12 @@ import (
 // 匹配格式: /Users/xxx/.gemini/tmp/[64位十六进制哈希]
 var geminiCLITmpDirRegex = regexp.MustCompile(`/\.gemini/tmp/([A-Fa-f0-9]{64})`)
 
+func rejectSystemOneOnlyGoogle(c *gin.Context, apiKey *service.APIKey) bool {
+	return rejectSystemOneOnlyPlatform(c, apiKey, func(c *gin.Context, status int, _ string, message string) {
+		googleError(c, status, message)
+	})
+}
+
 // Native Gemini requests carry the public model in the URL, not the JSON
 // body. Pin the decision before account selection, without changing the key.
 func (h *GatewayHandler) resolveCompositeGemini(c *gin.Context, key *service.APIKey, model string) (string, bool) {
@@ -41,6 +47,11 @@ func (h *GatewayHandler) resolveCompositeGemini(c *gin.Context, key *service.API
 	}
 	platform, _ := service.ResolvedTargetPlatformFromContext(ctx)
 	upstream, _ := service.ResolvedUpstreamModelFromContext(ctx)
+	if platform == service.PlatformTypeSafe {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+		googleError(c, http.StatusNotFound, systemOneOnlyPlatformMessage)
+		return "", false
+	}
 	if !service.IsCompositeAntigravityGemini(platform, upstream) {
 		googleError(c, http.StatusBadRequest, "Composite route does not support Gemini models")
 		return "", false
@@ -55,6 +66,9 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil {
 		googleError(c, http.StatusUnauthorized, "Invalid API key")
+		return
+	}
+	if rejectSystemOneOnlyGoogle(c, apiKey) {
 		return
 	}
 	// 检查平台：优先使用强制平台（/antigravity 路由），否则要求 gemini 分组
@@ -203,6 +217,9 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 		googleError(c, http.StatusUnauthorized, "Invalid API key")
 		return
 	}
+	if rejectSystemOneOnlyGoogle(c, apiKey) {
+		return
+	}
 	// 检查平台：优先使用强制平台（/antigravity 路由），否则要求 gemini 分组
 	forcePlatform, hasForcePlatform := middleware.GetForcePlatformFromContext(c)
 	composite := !hasForcePlatform && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite
@@ -296,6 +313,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil {
 		googleError(c, http.StatusUnauthorized, "Invalid API key")
+		return
+	}
+	if rejectSystemOneOnlyGoogle(c, apiKey) {
 		return
 	}
 	authSubject, ok := middleware.GetAuthSubjectFromContext(c)

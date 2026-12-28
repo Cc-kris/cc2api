@@ -1,14 +1,18 @@
 package securityaudit
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 )
 
 var (
@@ -71,8 +75,14 @@ func ExtractBlockingPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnap
 }
 
 func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, error) {
+	dec := json.NewDecoder(bytes.NewReader(req.Body))
+	dec.UseNumber()
 	var document any
-	if err := json.Unmarshal(req.Body, &document); err != nil {
+	if err := dec.Decode(&document); err != nil {
+		return PromptSnapshot{}, errors.New("prompt audit request JSON is invalid")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return PromptSnapshot{}, errors.New("prompt audit request JSON is invalid")
 	}
 	extracted := extractProtocolSegments(req.Protocol, document)
@@ -144,6 +154,8 @@ func extractProtocolSegments(protocol string, document any) []promptSegment {
 		return append(extractInstructions(root["instructions"]), extractResponses(root["input"])...)
 	case "openai_images", "grok_media", "media", "images":
 		return userPromptSegments(extractMediaPrompts(root))
+	case "typesafe_systemone":
+		return userPromptSegments(typesafe.ExtractSystemOneTexts(root))
 	default:
 		if segments := extractChatLikeSegments(root); len(segments) > 0 {
 			return segments

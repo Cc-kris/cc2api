@@ -2,12 +2,14 @@ package securityaudit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -172,5 +174,80 @@ func TestCoordinatorAsyncEnqueueFailuresNeverChangeResponseOrDownstreamDispatch(
 		require.Equal(t, 1, downstreamDispatches)
 		require.Equal(t, int64(1), prompt.enqueues.Load())
 		require.Zero(t, prompt.evaluates.Load())
+	}
+}
+
+type legacyAdapterTestSettingRepo struct {
+	service.SettingRepository
+	values map[string]string
+}
+
+func (r *legacyAdapterTestSettingRepo) GetValue(_ context.Context, key string) (string, error) {
+	if v, ok := r.values[key]; ok {
+		return v, nil
+	}
+	return "", service.ErrSettingNotFound
+}
+
+func (r *legacyAdapterTestSettingRepo) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := r.values[k]; ok {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+type legacyAdapterTestModRepo struct {
+	service.ContentModerationRepository
+}
+
+func (*legacyAdapterTestModRepo) CreateLog(context.Context, *service.ContentModerationLog) error {
+	return nil
+}
+
+func TestLegacyModerationAdapterPreservesBlockDecisionWhenCheckReturnsError(t *testing.T) {
+	cfg := &service.ContentModerationConfig{
+		Enabled:      true,
+		Mode:         service.ContentModerationModePreBlock,
+		BaseURL:      "https://moderation.invalid",
+		Model:        "omni-moderation-latest",
+		APIKeys:      []string{"sk-test"},
+		SampleRate:   100,
+		AllGroups:    true,
+		BlockStatus:  http.StatusForbidden,
+		BlockMessage: "blocked malformed payload",
+	}
+	rawCfg, err := json.Marshal(cfg)
+	require.NoError(t, err)
+
+	modSvc := service.NewContentModerationService(
+		&legacyAdapterTestSettingRepo{values: map[string]string{
+			service.SettingKeyRiskControlEnabled:      "true",
+			service.SettingKeyContentModerationConfig: string(rawCfg),
+		}},
+		&legacyAdapterTestModRepo{},
+		nil, nil, nil, nil, nil, nil,
+	)
+	adapter := NewLegacyModerationAdapter(modSvc)
+	coord := NewCoordinator(adapter, nil)
+
+	for _, body := range []string{"   ", `{"state":`} {
+		req := Request{
+			Protocol: service.ContentModerationProtocolTypeSafeSystemOne,
+			Endpoint: "/v1/systemone",
+			Model:    "jev-latest",
+			Body:     []byte(body),
+		}
+		legacyDec, checkErr := adapter.Check(context.Background(), req)
+		require.Error(t, checkErr, body)
+		require.NotNil(t, legacyDec, body)
+		require.True(t, legacyDec.Blocked, body)
+
+		coordDec := coord.Check(context.Background(), req)
+		require.Equal(t, DecisionBlock, coordDec.Kind, body)
+		require.False(t, coordDec.AllowNextStage, body)
+		require.Equal(t, http.StatusForbidden, coordDec.HTTPStatus, body)
 	}
 }

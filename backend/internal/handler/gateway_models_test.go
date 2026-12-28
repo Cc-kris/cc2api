@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -477,7 +478,11 @@ func TestGatewayModels_CompositeCatalogReadErrors(t *testing.T) {
 				listErr: tc.accountErr,
 			})
 			h.gatewayService.SetCompositeRouteResolver(service.NewCompositeRouteResolver(&gatewayModelsCompositeRouteRepoStub{
-				routes:  []service.CompositeModelRoute{{GroupID: group.ID, PublicModel: "alias", MatchType: service.CompositeRouteMatchExact, Enabled: true}},
+				routes: []service.CompositeModelRoute{
+					{GroupID: group.ID, PublicModel: "alias", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI, Enabled: true},
+					{GroupID: group.ID, PublicModel: "jev-latest", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformTypeSafe, UpstreamModel: "jev-latest", Enabled: true},
+					{GroupID: group.ID, PublicModel: "judge-alias", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformTypeSafe, UpstreamModel: "jev-latest", Enabled: true},
+				},
 				listErr: tc.routeErr,
 			}))
 			rec := httptest.NewRecorder()
@@ -487,6 +492,8 @@ func TestGatewayModels_CompositeCatalogReadErrors(t *testing.T) {
 			h.Models(c)
 			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 			require.JSONEq(t, `{"error":{"type":"server_error","message":"Composite routing is unavailable"}}`, rec.Body.String())
+			require.NotContains(t, rec.Body.String(), "jev-latest")
+			require.NotContains(t, rec.Body.String(), "judge-alias")
 		})
 	}
 }
@@ -494,6 +501,276 @@ func TestGatewayModels_CompositeCatalogReadErrors(t *testing.T) {
 func TestGatewayModels_DefaultModelIDsForPlatformUnknownReturnsNil(t *testing.T) {
 	require.Empty(t, defaultModelIDsForPlatform("not-a-provider"))
 	require.Contains(t, defaultModelIDsForPlatform(service.PlatformAnthropic), "claude-sonnet-4-6")
+	require.Empty(t, defaultModelIDsForPlatform(service.PlatformTypeSafe))
+	require.NotContains(t, defaultModelIDsForPlatform(service.PlatformComposite), "jev-latest")
+}
+
+func TestGatewayModels_TypeSafeGroupListingRequiresServableAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	future := time.Now().Add(time.Hour)
+
+	listAndRetrieve := func(t *testing.T, repo service.AccountRepository, group *service.Group) ([]string, int) {
+		t.Helper()
+		h := newGatewayModelsHandlerForTest(repo)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
+		h.Models(c)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var models gatewayModelsResponseForTest
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &models))
+
+		retrieveRec := httptest.NewRecorder()
+		rc, _ := gin.CreateTestContext(retrieveRec)
+		rc.Request = httptest.NewRequest(http.MethodGet, "/v1/models/jev-latest", nil)
+		rc.Params = gin.Params{{Key: "model", Value: "jev-latest"}}
+		rc.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
+		h.ModelsRetrieve(rc)
+		return modelIDsForTest(models.Data), retrieveRec.Code
+	}
+
+	t.Run("ordinary group with no accounts returns empty", func(t *testing.T) {
+		group := &service.Group{ID: 651, Platform: service.PlatformTypeSafe}
+		ids, retrieveStatus := listAndRetrieve(t, &gatewayModelsAccountRepoStub{}, group)
+		require.Empty(t, ids)
+		require.Equal(t, http.StatusNotFound, retrieveStatus)
+	})
+
+	t.Run("ordinary group repo query failure returns empty", func(t *testing.T) {
+		group := &service.Group{ID: 652, Platform: service.PlatformTypeSafe}
+		ids, retrieveStatus := listAndRetrieve(t, &gatewayModelsAccountRepoStub{listErr: errors.New("db down")}, group)
+		require.Empty(t, ids)
+		require.Equal(t, http.StatusNotFound, retrieveStatus)
+	})
+
+	t.Run("ordinary group with only non-schedulable or wrong-type accounts returns empty", func(t *testing.T) {
+		group := &service.Group{ID: 653, Platform: service.PlatformTypeSafe}
+		ids, retrieveStatus := listAndRetrieve(t, &gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{
+				group.ID: {
+					{ID: 1, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: false},
+					{ID: 2, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusError, Schedulable: true},
+					{ID: 3, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, RateLimitResetAt: &future},
+					{ID: 4, Platform: service.PlatformTypeSafe, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true},
+				},
+			},
+		}, group)
+		require.Empty(t, ids)
+		require.Equal(t, http.StatusNotFound, retrieveStatus)
+	})
+
+	t.Run("ordinary group with servable account and no custom mapping lists jev-latest", func(t *testing.T) {
+		group := &service.Group{ID: 654, Platform: service.PlatformTypeSafe}
+		ids, retrieveStatus := listAndRetrieve(t, &gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{
+				group.ID: {{ID: 1, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true}},
+			},
+		}, group)
+		require.Equal(t, []string{"jev-latest"}, ids)
+		require.Equal(t, http.StatusOK, retrieveStatus)
+	})
+
+	t.Run("ordinary group with servable account and custom mapping lists mapped IDs", func(t *testing.T) {
+		group := &service.Group{ID: 655, Platform: service.PlatformTypeSafe}
+		ids, retrieveStatus := listAndRetrieve(t, &gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{
+				group.ID: {{
+					ID: 1, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true,
+					Credentials: map[string]any{"model_mapping": map[string]any{"judge-custom": "jev-latest"}},
+				}},
+			},
+		}, group)
+		require.Equal(t, []string{"judge-custom"}, ids)
+		require.Equal(t, http.StatusNotFound, retrieveStatus)
+	})
+
+	t.Run("same GatewayService reflects active -> disabled -> restored -> rate-limited transitions without cache staleness", func(t *testing.T) {
+		group := &service.Group{ID: 656, Platform: service.PlatformTypeSafe}
+		repo := &gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{
+				group.ID: {{ID: 1, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true}},
+			},
+		}
+		// Reuse a single GatewayHandler / GatewayService instance (with live 15s modelsListCache)
+		// and never call InvalidateAvailableModelsCache between transitions.
+		h := newGatewayModelsHandlerForTest(repo)
+		query := func(modelID string) ([]string, int) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
+			h.Models(c)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var list gatewayModelsResponseForTest
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+
+			rRec := httptest.NewRecorder()
+			rc, _ := gin.CreateTestContext(rRec)
+			rc.Request = httptest.NewRequest(http.MethodGet, "/v1/models/"+modelID, nil)
+			rc.Params = gin.Params{{Key: "model", Value: modelID}}
+			rc.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
+			h.ModelsRetrieve(rc)
+			return modelIDsForTest(list.Data), rRec.Code
+		}
+
+		// 1. Active & schedulable -> lists jev-latest, retrieve 200.
+		ids, status := query("jev-latest")
+		require.Equal(t, []string{"jev-latest"}, ids)
+		require.Equal(t, http.StatusOK, status)
+
+		// 2. Disabled immediately -> empty list, retrieve 404 (no 15s stale positive cache).
+		repo.byGroup[group.ID][0].Schedulable = false
+		ids, status = query("jev-latest")
+		require.Empty(t, ids)
+		require.Equal(t, http.StatusNotFound, status)
+
+		// 3. Restored -> immediately lists jev-latest, retrieve 200.
+		repo.byGroup[group.ID][0].Schedulable = true
+		ids, status = query("jev-latest")
+		require.Equal(t, []string{"jev-latest"}, ids)
+		require.Equal(t, http.StatusOK, status)
+
+		// 4. Rate-limited -> immediately empty, retrieve 404.
+		repo.byGroup[group.ID][0].RateLimitResetAt = &future
+		ids, status = query("jev-latest")
+		require.Empty(t, ids)
+		require.Equal(t, http.StatusNotFound, status)
+
+		// 5. Restored with custom mapping, then expired -> immediately reflects both transitions.
+		repo.byGroup[group.ID][0].RateLimitResetAt = nil
+		repo.byGroup[group.ID][0].Credentials = map[string]any{"model_mapping": map[string]any{"judge-live": "jev-latest"}}
+		ids, status = query("judge-live")
+		require.Equal(t, []string{"judge-live"}, ids)
+		require.Equal(t, http.StatusOK, status)
+
+		past := time.Now().Add(-time.Minute)
+		repo.byGroup[group.ID][0].AutoPauseOnExpired = true
+		repo.byGroup[group.ID][0].ExpiresAt = &past
+		ids, status = query("judge-live")
+		require.Empty(t, ids)
+		require.Equal(t, http.StatusNotFound, status)
+	})
+}
+
+func TestGatewayModels_CompositeTypeSafeListingScope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID = int64(66)
+	future := time.Now().Add(time.Hour)
+	tsRoutes := []service.CompositeModelRoute{
+		{ID: 1, GroupID: groupID, PublicModel: "jev-latest", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformTypeSafe, UpstreamModel: "jev-latest", Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+		{ID: 2, GroupID: groupID, PublicModel: "judge-alias", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformTypeSafe, UpstreamModel: "jev-latest", Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+		{ID: 3, GroupID: groupID, PublicModel: "claude-alias", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformAnthropic, UpstreamModel: "claude-opus-4-6", Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+	}
+
+	// With a servable TypeSafe account (no custom mapping), /v1/models dynamically lists jev-latest.
+	withTS := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+		{ID: 2, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+	}, nil)
+	require.Contains(t, withTS, "jev-latest")
+	require.Contains(t, withTS, "claude-opus-4-6")
+
+	// With a servable TypeSafe account and explicit TypeSafe aliases, aliases are listed.
+	withTSRoutes := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+		{ID: 2, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+	}, tsRoutes)
+	require.Contains(t, withTSRoutes, "jev-latest")
+	require.Contains(t, withTSRoutes, "judge-alias")
+	require.Contains(t, withTSRoutes, "claude-alias")
+
+	// Composite with enabled TypeSafe routes but NO TypeSafe accounts must exclude jev-latest and TypeSafe aliases.
+	withoutTS := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+	}, tsRoutes)
+	require.NotContains(t, withoutTS, "jev-latest")
+	require.NotContains(t, withoutTS, "judge-alias")
+	require.Contains(t, withoutTS, "claude-alias")
+
+	// Composite with only non-schedulable / wrong-type TypeSafe accounts must also exclude jev-latest and TypeSafe aliases.
+	unschedulableTS := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true},
+		{ID: 2, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: false},
+		{ID: 3, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, OverloadUntil: &future},
+		{ID: 4, Platform: service.PlatformTypeSafe, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true},
+	}, tsRoutes)
+	require.NotContains(t, unschedulableTS, "jev-latest")
+	require.NotContains(t, unschedulableTS, "judge-alias")
+	require.Contains(t, unschedulableTS, "claude-alias")
+
+	// Final merge filtering: when no servable TypeSafe account exists, models advertised by
+	// another platform's model_mapping whose effective composite route (exact or prefix) still
+	// belongs exclusively to PlatformTypeSafe must be filtered out; models with a non-TypeSafe
+	// concrete endpoint route remain visible.
+	crossPlatformRoutes := []service.CompositeModelRoute{
+		{ID: 10, GroupID: groupID, PublicModel: "jev-latest", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformTypeSafe, UpstreamModel: "jev-latest", Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+		{ID: 11, GroupID: groupID, PublicModel: "judge-prefix-", MatchType: service.CompositeRouteMatchPrefix, TargetPlatform: service.PlatformTypeSafe, UpstreamModel: "jev-latest", Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+		{ID: 12, GroupID: groupID, PublicModel: "hybrid-model", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformTypeSafe, UpstreamModel: "jev-latest", Endpoint: service.CompositeRouteEndpointAny, Enabled: true},
+		{ID: 13, GroupID: groupID, PublicModel: "hybrid-model", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformAnthropic, UpstreamModel: "claude-opus-4-6", Endpoint: service.CompositeRouteEndpointMessages, Enabled: true},
+	}
+	mergedFiltered := compositeCatalogIDsForTest(t, &service.Group{ID: groupID, Platform: service.PlatformComposite}, []service.Account{
+		{
+			ID: 20, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true,
+			Credentials: map[string]any{"model_mapping": map[string]any{
+				"jev-latest":     "gpt-5.4",
+				"judge-prefix-1": "gpt-5.4",
+				"gpt-5.4":        "gpt-5.4",
+			}},
+		},
+	}, crossPlatformRoutes)
+	require.NotContains(t, mergedFiltered, "jev-latest")
+	require.NotContains(t, mergedFiltered, "judge-prefix-1")
+	require.Contains(t, mergedFiltered, "gpt-5.4")
+	require.Contains(t, mergedFiltered, "hybrid-model")
+
+	// Ownership snapshot alignment: disabled TypeSafe account + active OpenAI account both map
+	// jev-latest (no explicit route). Request routing resolves jev-latest to TypeSafe via the
+	// ownership snapshot (ListByGroupForCompositeOwnership + detector), so /v1/models must use
+	// the same ownership snapshot and exclude jev-latest instead of drifting from request routing.
+	openAIAcc := service.Account{
+		ID: 30, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true,
+		Credentials: map[string]any{"model_mapping": map[string]any{"jev-latest": "gpt-5.4", "gpt-5.4": "gpt-5.4"}},
+	}
+	disabledTSAcc := service.Account{
+		ID: 31, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Status: service.StatusDisabled, Schedulable: false,
+		Credentials: map[string]any{"model_mapping": map[string]any{"jev-latest": "jev-latest"}},
+	}
+	ownershipRepo := &gatewayModelsOwnershipAccountRepoStub{
+		gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{
+			byGroup: map[int64][]service.Account{groupID: {openAIAcc}},
+		},
+		ownershipByGroup: map[int64][]service.Account{groupID: {openAIAcc, disabledTSAcc}},
+	}
+	hOwnership := newGatewayModelsHandlerForTest(ownershipRepo)
+	hOwnership.gatewayService.SetCompositeRouteResolver(service.NewCompositeRouteResolver(&gatewayModelsCompositeRouteRepoStub{}))
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
+		GroupID: func() *int64 { id := groupID; return &id }(),
+		Group:   &service.Group{ID: groupID, Platform: service.PlatformComposite},
+	})
+	hOwnership.Models(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var ownershipResp gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ownershipResp))
+	ownershipIDs := modelIDsForTest(ownershipResp.Data)
+	require.NotContains(t, ownershipIDs, "jev-latest")
+	require.Contains(t, ownershipIDs, "gpt-5.4")
+}
+
+type gatewayModelsOwnershipAccountRepoStub struct {
+	gatewayModelsAccountRepoStub
+	ownershipByGroup map[int64][]service.Account
+}
+
+func (s *gatewayModelsOwnershipAccountRepoStub) ListByGroupForCompositeOwnership(_ context.Context, groupID int64) ([]service.Account, error) {
+	accounts := s.ownershipByGroup[groupID]
+	out := make([]service.Account, len(accounts))
+	copy(out, accounts)
+	return out, nil
 }
 
 func modelIDsForTest(models []gatewayModelItemForTest) []string {

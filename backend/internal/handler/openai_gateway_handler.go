@@ -2183,6 +2183,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 }
 
 func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Context, resolve func(context.Context, *service.APIKey, string, string) (context.Context, error)) {
+	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && rejectSystemOneOnlyPlatform(c, apiKey, h.errorResponse) {
+		return
+	}
 	if !isOpenAIWSUpgradeRequest(c.Request) {
 		h.errorResponse(c, http.StatusUpgradeRequired, "invalid_request_error", "WebSocket upgrade required (Upgrade: websocket)")
 		return
@@ -2298,6 +2301,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocketWithCompositeRouting(c *gin.Con
 			return
 		}
 		platform, _ := service.ResolvedTargetPlatformFromContext(resolved)
+		if platform == service.PlatformTypeSafe {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+			writeCompositeWSRoutingError(ctx, wsConn, http.StatusNotFound, systemOneOnlyPlatformMessage, "")
+			return
+		}
 		if !domain.UsesOpenAIGateway(platform) {
 			writeCompositeWSRoutingError(ctx, wsConn, http.StatusBadRequest, "The resolved provider does not support Responses WebSocket", "")
 			return

@@ -129,6 +129,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return
 	}
+	if rejectSystemOneOnlyPlatform(c, apiKey, h.errorResponse) {
+		return
+	}
 	reqLog := requestLogger(
 		c,
 		"handler.gateway.messages",
@@ -1191,6 +1194,8 @@ func (h *GatewayHandler) writeModelCatalog(c *gin.Context, modelID string) {
 		writeCatalogModels(c, models, modelID, func(m openai.Model) string { return m.ID })
 	case service.PlatformGemini:
 		writeCatalogModels(c, geminicli.DefaultModels, modelID, func(m geminicli.Model) string { return m.ID })
+	case service.PlatformTypeSafe:
+		writeCatalogModels(c, []claude.Model{}, modelID, func(m claude.Model) string { return m.ID })
 	default:
 		writeCatalogModels(c, claude.DefaultModels, modelID, func(m claude.Model) string { return m.ID })
 	}
@@ -1355,6 +1360,9 @@ func grokModelSupportsConfigurableReasoning(modelID string) bool {
 // AntigravityModels 返回 Antigravity 支持的全部模型
 // GET /antigravity/models
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
+	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && rejectSystemOneOnlyPlatform(c, apiKey, h.errorResponse) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"object": "list",
 		"data":   antigravity.DefaultModels(),
@@ -1889,6 +1897,9 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	_, ok = middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
+		return
+	}
+	if rejectSystemOneOnlyPlatform(c, apiKey, h.errorResponse) {
 		return
 	}
 	reqLog := requestLogger(

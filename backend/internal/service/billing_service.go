@@ -542,10 +542,23 @@ func (s *BillingService) initFallbackPricing() {
 		CacheReadPricePerTokenPriority: 0.3e-6,
 		SupportsCacheBreakdown:         false,
 	}
+
+	// TypeSafe Jev bills input tokens only: $0.042 per million tokens.
+	s.fallbackPrices["jev-latest"] = &ModelPricing{
+		InputPricePerToken:  0.042 / 1_000_000,
+		OutputPricePerToken: 0,
+	}
 }
 
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+	if strings.EqualFold(model, "jev-latest") {
+		if price := s.fallbackPrices["jev-latest"]; price != nil {
+			cloned := *price
+			return &cloned
+		}
+		return nil
+	}
 	if isKimiK3Model(model) {
 		if price := s.fallbackPrices["kimi-k3"]; price != nil {
 			cloned := *price // prevent channel overrides from changing the shared card

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -427,4 +428,103 @@ func mustJSON(t *testing.T, value string) []byte {
 
 func metadataTextForTest(scanText string) string {
 	return strings.Replace(scanText, promptAuditPrioritySeparator, "\n\n", 1)
+}
+
+func TestPromptSnapshotTypeSafeSystemOneCollectsStateAndQuestions(t *testing.T) {
+	body := `{"model":"jev-latest","state":{"STATE_KEY":"STATE_TITLE","items":["STATE_ITEM",{"text":"STATE_NESTED"},3]},` +
+		`"questions":{"b":{"type":"choice","instructions":"CHOICE_INSTRUCTIONS","criteria":{"OPTION_LABEL":{"description":"OPTION_DESC"},"empty":null}},` +
+		`"a":{"type":"noul","instructions":["NOUL_INSTRUCTIONS"],"criteria":{"true":"NOUL_TRUE","false":"NOUL_FALSE"},"EXTENSION_KEY":"EXTENSION_VALUE"},` +
+		`"QUESTION_ID":{"type":"score","criteria":["SCORE_LOW",{"description":"SCORE_HIGH"}]}},"TOP_EXTENSION":{"x":"TOP_VALUE"}}`
+
+	snapshot, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: []byte(body)})
+	require.NoError(t, err)
+	for _, text := range []string{"STATE_KEY", "STATE_TITLE", "STATE_ITEM", "STATE_NESTED", "CHOICE_INSTRUCTIONS", "OPTION_LABEL", "OPTION_DESC",
+		"NOUL_INSTRUCTIONS", "NOUL_TRUE", "NOUL_FALSE", "EXTENSION_KEY", "EXTENSION_VALUE", "QUESTION_ID", "SCORE_LOW", "SCORE_HIGH",
+		"TOP_EXTENSION", "TOP_VALUE"} {
+		require.Contains(t, snapshot.ScanText, text)
+	}
+	// Canonical field names and validated enum values are not client text.
+	for _, text := range []string{"jev-latest", "instructions", "criteria", "questions", "choice", "score"} {
+		require.NotContains(t, snapshot.ScanText, text)
+	}
+
+	// Map iteration order must not change the audited text or its hash.
+	for range 20 {
+		again, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: []byte(body)})
+		require.NoError(t, err)
+		require.Equal(t, snapshot.PromptHash, again.PromptHash)
+		require.Equal(t, snapshot.ScanText, again.ScanText)
+	}
+
+	blocking, err := ExtractBlockingPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: []byte(body)}, true)
+	require.NoError(t, err)
+	require.Contains(t, blocking.ScanText, "STATE_TITLE")
+	require.Contains(t, blocking.ScanText, "CHOICE_INSTRUCTIONS")
+	require.Contains(t, blocking.ScanText, "QUESTION_ID")
+}
+
+func TestPromptSnapshotTypeSafeSystemOneStringStateIsPrioritized(t *testing.T) {
+	snapshot, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: []byte(`{"model":"jev-latest","state":"plain state","questions":{"q":{"type":"noul"}}}`)})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(snapshot.ScanText, "plain state"))
+	require.Equal(t, 2, snapshot.MessageCount)
+}
+
+func TestPromptSnapshotTypeSafeSystemOneAuditsKeyOnlyPayloads(t *testing.T) {
+	body := `{"model":"jev-latest","state":{"HIDDEN_STATE_KEY":1},"questions":{"HIDDEN_QUESTION_ID":{"type":"noul"}}}`
+	for _, latestTurnOnly := range []bool{false, true} {
+		snapshot, err := ExtractBlockingPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: []byte(body)}, latestTurnOnly)
+		require.NoError(t, err)
+		require.Contains(t, snapshot.ScanText, "HIDDEN_STATE_KEY")
+		require.Contains(t, snapshot.ScanText, "HIDDEN_QUESTION_ID")
+	}
+}
+
+func TestPromptSnapshotAndModerationShareKeyOrderInvariantSystemOneExtraction(t *testing.T) {
+	bodyA := []byte(`{
+		"model": "jev-latest",
+		"stream": false,
+		"state": {"z": "tail", "a": ["item1", {"k2": "v2", "k1": "v1"}, "item2"]},
+		"questions": {
+			"q2": {"type": "choice", "instructions": "pick", "criteria": {"b": "beta", "a": "alpha"}, "x_ext": "extra"},
+			"q1": {"type": "noul", "criteria": {"true": "yes", "false": "no"}, "instructions": "judge"}
+		},
+		"ext_z": {"b": "2", "a": "1"},
+		"ext_a": "first-ext"
+	}`)
+	bodyB := []byte(`{
+		"ext_a": "first-ext",
+		"ext_z": {"a": "1", "b": "2"},
+		"questions": {
+			"q1": {"instructions": "judge", "criteria": {"false": "no", "true": "yes"}, "type": "noul"},
+			"q2": {"x_ext": "extra", "criteria": {"a": "alpha", "b": "beta"}, "instructions": "pick", "type": "choice"}
+		},
+		"state": {"a": ["item1", {"k1": "v1", "k2": "v2"}, "item2"], "z": "tail"},
+		"stream": false,
+		"model": "jev-latest"
+	}`)
+
+	modA := service.ExtractContentModerationInput(service.ContentModerationProtocolTypeSafeSystemOne, bodyA)
+	modB := service.ExtractContentModerationInput(service.ContentModerationProtocolTypeSafeSystemOne, bodyB)
+	require.Equal(t, modA.Text, modB.Text)
+	require.Equal(t, modA.Hash(), modB.Hash())
+
+	snapA, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: bodyA})
+	require.NoError(t, err)
+	snapB, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: bodyB})
+	require.NoError(t, err)
+	require.Equal(t, snapA.PromptHash, snapB.PromptHash)
+	require.Equal(t, snapA.ScanText, snapB.ScanText)
+}
+
+func TestPromptSnapshotTypeSafeSystemOneAcceptsLargeJSONNumbers(t *testing.T) {
+	body := []byte(`{"model":"jev-latest","state":{"big":1e400,"secret":"SENSITIVE_LARGE_NUM_TEXT"},"questions":{"q":{"type":"noul","instructions":"audit"}}}`)
+	mod, err := service.ExtractContentModerationInputE(service.ContentModerationProtocolTypeSafeSystemOne, body)
+	require.NoError(t, err)
+	require.Contains(t, mod.Text, "SENSITIVE_LARGE_NUM_TEXT")
+
+	snap, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: body})
+	require.NoError(t, err)
+	require.Contains(t, snap.ScanText, "SENSITIVE_LARGE_NUM_TEXT")
+	require.NotEmpty(t, snap.PromptHash)
 }
