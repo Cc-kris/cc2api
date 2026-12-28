@@ -117,9 +117,14 @@ type PromptSnapshot struct {
 	ScanText string `json:"-"`
 }
 
+func (s PromptSnapshot) ShouldSuppressExcerpt() bool {
+	return s.SuppressExcerpt || isExcerptSuppressedEndpoint(s.Endpoint)
+}
+
 func (s PromptSnapshot) Redacted() PromptSnapshot {
 	s.ScanText = ""
-	if s.SuppressExcerpt {
+	if s.ShouldSuppressExcerpt() {
+		s.SuppressExcerpt = true
 		s.RedactedPreview = ""
 		s.FullPrompt = ""
 	}

@@ -340,7 +340,7 @@ func insertEvent(ctx context.Context, queryer sqlQueryer, jobID int64, snapshot 
 	matched, _ := json.Marshal(result.MatchedScanners)
 	scores, _ := json.Marshal(result.ScannerScores)
 	evidence := make(map[string]string, len(result.ScannerEvidence))
-	if !snapshot.SuppressExcerpt {
+	if !snapshot.ShouldSuppressExcerpt() {
 		for key, value := range result.ScannerEvidence {
 			evidence[key] = RedactPreview(value, 160)
 		}
@@ -383,6 +383,11 @@ func scanJob(row rowScanner) (*Job, error) {
 	)
 	if err != nil {
 		return nil, err
+	}
+	if isExcerptSuppressedEndpoint(job.Snapshot.Endpoint) {
+		job.Snapshot.SuppressExcerpt = true
+		job.Snapshot.RedactedPreview = ""
+		job.Snapshot.FullPrompt = ""
 	}
 	job.Snapshot.UserID = nullableInt64Value(userID)
 	job.Snapshot.APIKeyID = nullableInt64Value(apiKeyID)

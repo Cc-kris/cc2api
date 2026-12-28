@@ -684,10 +684,101 @@ func TestAsyncEnqueueProcessCompleteSuppressExcerpt(t *testing.T) {
 			require.True(t, repo.completedSnapshot.SuppressExcerpt)
 			require.Empty(t, repo.completedSnapshot.FullPrompt, "async worker must never reconstruct FullPrompt when SuppressExcerpt is true")
 			require.Empty(t, repo.completedSnapshot.RedactedPreview, "async worker must never persist RedactedPreview when SuppressExcerpt is true")
+			require.Empty(t, repo.completedResult.ScannerEvidence, "async worker must clear ScannerEvidence when SuppressExcerpt is true")
 		})
 	}
 
-	// Defensive repository/snapshot Redacted() enforcement.
+	// Rolling-upgrade compatibility: legacy unprefixed Redis payloads for TTS
+	// endpoints (/tts, /v1/tts, /xai/v1/tts) must still suppress FullPrompt,
+	// RedactedPreview, and ScannerEvidence on both risk hits and store_pass_events=true.
+	for _, endpoint := range []string{"/tts", "/v1/tts", "/xai/v1/tts"} {
+		for _, tc := range []struct {
+			name            string
+			storePassEvents bool
+			scanResult      *NormalizedResult
+		}{
+			{
+				name:            "legacy_unprefixed_risk_hit",
+				storePassEvents: false,
+				scanResult: &NormalizedResult{
+					Decision:        EventCritical,
+					RiskLevel:       RiskCritical,
+					Action:          ActionBlock,
+					Safety:          "Unsafe",
+					Categories:      []string{"jailbreak"},
+					ScannerEvidence: map[string]string{"quote": secretTTS},
+					GuardEndpointID: "ep-1",
+				},
+			},
+			{
+				name:            "legacy_unprefixed_store_pass_events",
+				storePassEvents: true,
+				scanResult: &NormalizedResult{
+					Decision:        EventPass,
+					RiskLevel:       RiskLow,
+					Action:          ActionAllow,
+					Safety:          "Safe",
+					ScannerEvidence: map[string]string{"quote": secretTTS},
+					GuardEndpointID: "ep-1",
+				},
+			},
+		} {
+			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
+				cfg := asyncConfig()
+				cfg.Endpoints[0].InputLimit = 256
+				cfg.StorePassEvents = tc.storePassEvents
+				repo := &fakeJobRepository{}
+				// Raw unprefixed scanText in Redis (simulating pre-upgrade enqueued job).
+				payload := &fakePayloadStore{values: map[int64]string{42: secretTTS}}
+				cfgStore := &fakeConfigStore{cfg: cfg, active: true}
+
+				legacyJob := &Job{
+					ID:            42,
+					ClaimVersion:  1,
+					Attempts:      1,
+					MaxAttempts:   3,
+					ConfigVersion: cfg.ConfigVersion,
+					Snapshot: PromptSnapshot{
+						RequestID:       "req-tts-legacy",
+						Endpoint:        endpoint,
+						Protocol:        "openai_chat_completions",
+						Model:           "grok-4.5",
+						PromptLength:    len([]rune(secretTTS)),
+						RedactedPreview: "legacy-preview-should-clear",
+						SuppressExcerpt: false,
+					},
+				}
+
+				var scanned []string
+				scanner := PromptScannerFunc(func(_ context.Context, _ ActiveEndpoint, chunk string, _ []string) (*NormalizedResult, error) {
+					scanned = append(scanned, chunk)
+					return tc.scanResult, nil
+				})
+				runner := NewRunner(cfgStore, repo, payload, scanner, NewAtomicMetrics())
+				runner.clock = fixedClock{now: time.Unix(2_100, 0).UTC()}
+
+				err := runner.processJob(context.Background(), 0, cfg, legacyJob)
+				require.NoError(t, err)
+				require.Equal(t, []string{secretTTS}, scanned)
+				require.Equal(t, 1, repo.completeCount)
+				require.Equal(t, 1, repo.eventCount)
+				require.True(t, repo.completedSnapshot.SuppressExcerpt)
+				require.Empty(t, repo.completedSnapshot.FullPrompt)
+				require.Empty(t, repo.completedSnapshot.RedactedPreview)
+				require.Empty(t, repo.completedResult.ScannerEvidence)
+			})
+		}
+	}
+
+	// Non-TTS endpoint must NOT be treated as excerpt-suppressed by endpoint fallback.
+	require.False(t, isExcerptSuppressedEndpoint("/v1/chat/completions"))
+	require.False(t, isExcerptSuppressedEndpoint("/v1/responses"))
+	require.False(t, isExcerptSuppressedEndpoint("/v1/my-tts"))
+	require.True(t, isExcerptSuppressedEndpoint("/tts"))
+	require.True(t, isExcerptSuppressedEndpoint("/v1/tts"))
+	require.True(t, isExcerptSuppressedEndpoint("/xai/v1/tts?voice=Ara"))
+
+	// Defensive repository/snapshot Redacted() enforcement (both explicit flag and endpoint fallback).
 	leaked := PromptSnapshot{
 		RedactedPreview: "should-clear",
 		FullPrompt:      "should-clear",
@@ -697,4 +788,16 @@ func TestAsyncEnqueueProcessCompleteSuppressExcerpt(t *testing.T) {
 	require.Empty(t, leaked.RedactedPreview)
 	require.Empty(t, leaked.FullPrompt)
 	require.Empty(t, leaked.ScanText)
+
+	leakedByEndpoint := PromptSnapshot{
+		Endpoint:        "/v1/tts",
+		RedactedPreview: "should-clear",
+		FullPrompt:      "should-clear",
+		ScanText:        "should-clear",
+		SuppressExcerpt: false,
+	}.Redacted()
+	require.True(t, leakedByEndpoint.SuppressExcerpt)
+	require.Empty(t, leakedByEndpoint.RedactedPreview)
+	require.Empty(t, leakedByEndpoint.FullPrompt)
+	require.Empty(t, leakedByEndpoint.ScanText)
 }

@@ -40,6 +40,19 @@ func decodePromptAuditPayload(raw string) (string, bool) {
 	return raw, false
 }
 
+// isExcerptSuppressedEndpoint provides rolling-upgrade fallback protection for
+// endpoints whose spoken/audio payload must never be persisted (such as Grok
+// TTS `/tts`, `/v1/tts`, `/xai/v1/tts`), even for legacy queued jobs created
+// before the payload suppress marker existed.
+func isExcerptSuppressedEndpoint(endpoint string) bool {
+	path := strings.TrimSpace(endpoint)
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		path = path[:idx]
+	}
+	path = strings.ToLower(strings.TrimRight(strings.TrimSpace(path), "/"))
+	return path == "tts" || path == "/tts" || strings.HasSuffix(path, "/tts")
+}
+
 type promptSegment struct {
 	text string
 	user bool
@@ -76,9 +89,10 @@ func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, er
 	if stage == "" {
 		stage = "http"
 	}
+	suppressExcerpt := req.SuppressExcerpt || isExcerptSuppressedEndpoint(req.Endpoint)
 	redactedPreview := BuildPromptPreview(metadataText, DefaultPromptPreviewMaxRunes)
 	fullPrompt := BuildFullPrompt(metadataText, DefaultFullPromptMaxRunes)
-	if req.SuppressExcerpt {
+	if suppressExcerpt {
 		redactedPreview = ""
 		fullPrompt = ""
 	}
@@ -88,9 +102,9 @@ func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, er
 		GroupID: cloneInt64Ptr(req.GroupID), GroupName: req.GroupName, Provider: req.Provider,
 		Endpoint: req.Endpoint, Protocol: req.Protocol, Model: req.Model,
 		PromptHash: hex.EncodeToString(digest[:]), RedactedPreview: redactedPreview,
-		FullPrompt:   fullPrompt,
-		PromptLength: utf8.RuneCountInString(metadataText), MessageCount: len(segments), Stage: stage,
-		SuppressExcerpt: req.SuppressExcerpt,
+		FullPrompt:      fullPrompt,
+		PromptLength:    utf8.RuneCountInString(metadataText), MessageCount: len(segments), Stage: stage,
+		SuppressExcerpt: suppressExcerpt,
 		ScanText:        scanText,
 	}, nil
 }
