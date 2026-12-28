@@ -256,5 +256,8 @@ func (h *AuthHandler) resolveOAuthRedirectFromCookie(c *gin.Context, cookieName,
 		}
 		return sanitizeFrontendRedirectPath(stored)
 	}
+	if len(raw) > oauthRedirectCookieInlineMaxLen {
+		return ""
+	}
 	return sanitizeFrontendRedirectPath(raw)
 }

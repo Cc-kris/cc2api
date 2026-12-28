@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,6 +61,7 @@ func TestSanitizeFrontendRedirectPath_MCPOAuthAndSecurity(t *testing.T) {
 		{"mcp_encoded_query", testMCPOAuthAuthorizeRedirect, testMCPOAuthAuthorizeRedirect},
 		{"mcp_unencoded_scheme_in_query", mcpWithUnencodedScheme, mcpWithUnencodedScheme},
 		{"root_with_scheme_in_query", "/?redirect_uri=https://client.example/cb", "/?redirect_uri=https://client.example/cb"},
+		{"root_with_encoded_scheme_in_query", "/?redirect_uri=https%3A%2F%2Fclient.example", "/?redirect_uri=https%3A%2F%2Fclient.example"},
 		{"long_mcp_3600_bytes", buildLongMCPOAuthRedirect(3600), buildLongMCPOAuthRedirect(3600)},
 		{"exact_max_8192_bytes", exactMax, exactMax},
 	}
@@ -86,6 +89,13 @@ func TestSanitizeFrontendRedirectPath_MCPOAuthAndSecurity(t *testing.T) {
 		{"backslash_in_path", `/foo\bar?a=1`},
 		{"encoded_backslash_in_path", `/%5cevil.example`},
 		{"encoded_double_slash_in_path", `/%2f/evil.example`},
+		{"internal_double_slash_in_path", `/foo//bar`},
+		{"encoded_internal_double_slash_in_path", `/foo%2F%2Fbar`},
+		{"encoded_lf_in_path", `/foo%0Abar`},
+		{"encoded_cr_in_path", `/foo%0Dbar`},
+		{"encoded_nul_in_path", `/foo%00bar`},
+		{"encoded_tab_in_path", `/foo%09bar`},
+		{"encoded_del_in_path", `/foo%7Fbar`},
 		{"scheme_in_path", `/https://evil.example`},
 		{"scheme_in_path_before_query", `/foo://bar?a=1`},
 		{"encoded_scheme_in_path", `/https%3A%2F%2Fevil.example`},
@@ -669,4 +679,103 @@ func TestOAuthLongMCPRedirect_GitHubEndToEndViaRedisAndMemoryStoreIsolation(t *t
 	_, ok, err = mem.Consume(ctx, memTok, "dingtalk", "dt-state")
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+func TestOAuthRedirectCookieInlineBoundaryAndConcurrentConsume(t *testing.T) {
+	ctx := context.Background()
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	h := &AuthHandler{}
+	h.SetOAuthRedirectRedisClient(rdb)
+
+	exactInline := buildLongMCPOAuthRedirect(oauthRedirectCookieInlineMaxLen)
+	require.Len(t, exactInline, oauthRedirectCookieInlineMaxLen)
+	overInline := buildLongMCPOAuthRedirect(oauthRedirectCookieInlineMaxLen + 1)
+	require.Len(t, overInline, oauthRedirectCookieInlineMaxLen+1)
+	exactMax := buildLongMCPOAuthRedirect(oauthMaxRedirectLen)
+	require.Len(t, exactMax, oauthMaxRedirectLen)
+	overMax := buildLongMCPOAuthRedirect(oauthMaxRedirectLen + 1)
+	require.Len(t, overMax, oauthMaxRedirectLen+1)
+
+	t.Run("inline_1536_accepted_and_not_spilled", func(t *testing.T) {
+		encoded, err := h.encodeOAuthRedirectCookieValue(ctx, "github", "st-1536", exactInline)
+		require.NoError(t, err)
+		require.Equal(t, exactInline, decodeCookieValueForTest(t, encoded))
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		req := httptest.NewRequest(http.MethodGet, "/callback", nil)
+		req.AddCookie(&http.Cookie{Name: emailOAuthRedirectCookie, Value: encoded})
+		c.Request = req
+		require.Equal(t, exactInline, h.resolveOAuthRedirectFromCookie(c, emailOAuthRedirectCookie, "github", "st-1536"))
+	})
+
+	t.Run("tampered_inline_1537_rejected_on_read", func(t *testing.T) {
+		// Simulate an attacker forging an inline 1537-byte cookie to bypass server-side state-bound storage.
+		tamperedVal := encodeCookieValue(overInline)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		req := httptest.NewRequest(http.MethodGet, "/callback", nil)
+		req.AddCookie(&http.Cookie{Name: emailOAuthRedirectCookie, Value: tamperedVal})
+		c.Request = req
+		require.Empty(t, h.resolveOAuthRedirectFromCookie(c, emailOAuthRedirectCookie, "github", "st-1537"))
+	})
+
+	t.Run("legitimate_1537_and_8192_spilled_and_8193_rejected", func(t *testing.T) {
+		for _, want := range []string{overInline, exactMax} {
+			encoded, err := h.encodeOAuthRedirectCookieValue(ctx, "linuxdo", "st-spill", want)
+			require.NoError(t, err)
+			require.True(t, strings.HasPrefix(decodeCookieValueForTest(t, encoded), oauthRedirectRefPrefix))
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			req := httptest.NewRequest(http.MethodGet, "/callback", nil)
+			req.AddCookie(&http.Cookie{Name: linuxDoOAuthRedirectCookie, Value: encoded})
+			c.Request = req
+			require.Equal(t, want, h.resolveOAuthRedirectFromCookie(c, linuxDoOAuthRedirectCookie, "linuxdo", "st-spill"))
+		}
+
+		encodedOverMax, err := h.encodeOAuthRedirectCookieValue(ctx, "linuxdo", "st-overmax", overMax)
+		require.NoError(t, err)
+		require.Empty(t, encodedOverMax)
+	})
+
+	t.Run("concurrent_one_time_consume_redis_and_memory", func(t *testing.T) {
+		stores := []struct {
+			name  string
+			store oauthRedirectStore
+		}{
+			{"redis", newRedisOAuthRedirectStore(rdb)},
+			{"memory", newMemoryOAuthRedirectStore()},
+		}
+		for _, sc := range stores {
+			t.Run(sc.name, func(t *testing.T) {
+				tok, err := sc.store.Store(ctx, "oidc", "st-race", overInline, time.Minute)
+				require.NoError(t, err)
+
+				const workers = 16
+				var wins atomic.Int32
+				startCh := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Add(workers)
+				for range workers {
+					go func() {
+						defer wg.Done()
+						<-startCh
+						got, ok, consumeErr := sc.store.Consume(ctx, tok, "oidc", "st-race")
+						require.NoError(t, consumeErr)
+						if ok {
+							require.Equal(t, overInline, got)
+							wins.Add(1)
+						} else {
+							require.Empty(t, got)
+						}
+					}()
+				}
+				close(startCh)
+				wg.Wait()
+				require.Equal(t, int32(1), wins.Load(), "server-side redirect must be consumed strictly once")
+			})
+		}
+	})
 }

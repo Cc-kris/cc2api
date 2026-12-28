@@ -976,35 +976,52 @@ func singleLine(value string) string {
 	return strings.Join(strings.Fields(value), " ")
 }
 
+func hasASCIIControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeRedirectPathSegment(segment string) bool {
+	if !strings.HasPrefix(segment, "/") {
+		return false
+	}
+	if strings.Contains(segment, "//") {
+		return false
+	}
+	if strings.Contains(segment, "\\") {
+		return false
+	}
+	if strings.Contains(segment, "://") {
+		return false
+	}
+	if hasASCIIControlChar(segment) {
+		return false
+	}
+	return true
+}
+
 func sanitizeFrontendRedirectPath(path string) string {
 	// Trim only ASCII spaces so control characters (e.g. \t, \r, \n, NUL) are always rejected.
 	path = strings.Trim(path, " ")
 	if path == "" || len(path) > oauthMaxRedirectLen {
 		return ""
 	}
-	for i := 0; i < len(path); i++ {
-		b := path[i]
-		if b < 0x20 || b == 0x7f {
-			return ""
-		}
+	if hasASCIIControlChar(path) {
+		return ""
 	}
 
-	// 严格分离路径与 query/fragment：仅对路径部分校验同源相对路径规则，
-	// 允许 query 合法携带 redirect_uri=https://... / resource=https://... 等参数。
+	// 严格分离路径与 query/fragment：对原始路径段与 url.Parse 解码后的路径统一校验同源相对路径规则，
+	// 允许 query 合法携带 redirect_uri=https://... / resource=https://... 等编码或未编码参数。
 	pathPart := path
 	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
 		pathPart = path[:idx]
 	}
-	if !strings.HasPrefix(pathPart, "/") {
-		return ""
-	}
-	if strings.HasPrefix(pathPart, "//") {
-		return ""
-	}
-	if strings.Contains(pathPart, "\\") {
-		return ""
-	}
-	if strings.Contains(pathPart, "://") {
+	if !isSafeRedirectPathSegment(pathPart) {
 		return ""
 	}
 
@@ -1015,10 +1032,7 @@ func sanitizeFrontendRedirectPath(path string) string {
 	if parsed.Scheme != "" || parsed.Host != "" || parsed.Opaque != "" || parsed.User != nil {
 		return ""
 	}
-	if !strings.HasPrefix(parsed.Path, "/") || strings.HasPrefix(parsed.Path, "//") {
-		return ""
-	}
-	if strings.Contains(parsed.Path, "\\") || strings.Contains(parsed.Path, "://") {
+	if !isSafeRedirectPathSegment(parsed.Path) {
 		return ""
 	}
 	return path
