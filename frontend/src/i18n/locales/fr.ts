@@ -876,6 +876,7 @@ export default {
     "stream": "Flux",
     "sync": "Synchronisation",
     "cyberBlocked": "Bloqué par cyber",
+    "live": "Live",
     "nativeCompactionV2": "Compaction",
     "compactionFilter": "Type de requête",
     "allCompactionTypes": "Toutes les requêtes",

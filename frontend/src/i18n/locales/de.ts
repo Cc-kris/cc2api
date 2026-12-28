@@ -876,6 +876,7 @@ export default {
     "stream": "Strom",
     "sync": "Sync",
     "cyberBlocked": "Cyber blockiert",
+    "live": "Live",
     "nativeCompactionV2": "Kompaktierung",
     "compactionFilter": "Anfragetyp",
     "allCompactionTypes": "Alle Anfragen",

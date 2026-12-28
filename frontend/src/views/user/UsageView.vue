@@ -840,6 +840,8 @@ const getRequestTypeLabel = (log: UsageLog): string => {
   if (requestType === 'ws_v2') return t('usage.ws')
   if (requestType === 'stream') return t('usage.stream')
   if (requestType === 'sync') return t('usage.sync')
+  if (requestType === 'cyber_blocked') return t('usage.cyberBlocked')
+  if (requestType === 'live') return t('usage.live')
   return t('usage.unknown')
 }
 
@@ -848,6 +850,8 @@ const getRequestTypeBadgeClass = (log: UsageLog): string => {
   if (requestType === 'ws_v2') return 'bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-200'
   if (requestType === 'stream') return 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200'
   if (requestType === 'sync') return 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-200'
+  if (requestType === 'cyber_blocked') return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
+  if (requestType === 'live') return 'bg-teal-100 text-teal-800 dark:bg-teal-900 dark:text-teal-200'
   return 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200'
 }
 
@@ -857,6 +861,8 @@ const getRequestTypeExportText = (log: UsageLog): string => {
   if (requestType === 'ws_v2') return 'WS'
   if (requestType === 'stream') return 'Stream'
   if (requestType === 'sync') return 'Sync'
+  if (requestType === 'cyber_blocked') return 'Cyber Blocked'
+  if (requestType === 'live') return 'Live'
   return 'Unknown'
 }
 

@@ -876,6 +876,7 @@ export default {
     "stream": "поток",
     "sync": "синхронизация",
     "cyberBlocked": "Заблокировано cyber",
+    "live": "Live",
     "nativeCompactionV2": "Компакция",
     "compactionFilter": "Тип запроса",
     "allCompactionTypes": "Все запросы",

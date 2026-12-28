@@ -31,6 +31,7 @@
 import { computed, ref, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account, GeminiCredentials } from '@/types'
+import { isGeminiThirdPartyApiKeyBaseUrl } from '@/utils/geminiExplicitCache'
 
 const props = defineProps<{
   account: Account
@@ -53,6 +54,13 @@ const isCodeAssist = computed(() => {
 const isGoogleOne = computed(() => {
   const creds = props.account.credentials as GeminiCredentials | undefined
   return creds?.oauth_type === 'google_one'
+})
+
+const isThirdPartyApiKey = computed(() => {
+  if (props.account.platform !== 'gemini' || props.account.type !== 'apikey') return false
+  const creds = props.account.credentials as Record<string, unknown> | undefined
+  const baseUrl = typeof creds?.base_url === 'string' ? creds.base_url : ''
+  return isGeminiThirdPartyApiKeyBaseUrl(baseUrl)
 })
 
 // 是否应该显示配额信息
@@ -88,7 +96,10 @@ const tierLabel = computed(() => {
     return 'Google One'
   }
 
-  // API Key: 显示 AI Studio
+  // API Key: 第三方上游不显示 AI Studio tier
+  if (isThirdPartyApiKey.value) {
+    return t('admin.accounts.gemini.quotaPolicy.thirdPartyApiKey')
+  }
   const tier = (creds?.tier_id || '').toString().trim().toLowerCase()
   if (tier === 'aistudio_paid') return 'AI Studio Pay-as-you-go'
   if (tier === 'aistudio_free') return 'AI Studio Free Tier'
@@ -121,6 +132,9 @@ const tierBadgeClass = computed(() => {
     return 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300'
   }
 
+  if (isThirdPartyApiKey.value) {
+    return 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+  }
   // AI Studio 默认样式：蓝色
   const tier = (creds?.tier_id || '').toString().trim().toLowerCase()
   if (tier === 'aistudio_paid') return 'bg-blue-100 text-blue-600 dark:bg-blue-900/40 dark:text-blue-300'

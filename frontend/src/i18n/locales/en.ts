@@ -1156,6 +1156,7 @@ export default {
     stream: 'Stream',
     sync: 'Sync',
     cyberBlocked: 'Cyber blocked',
+    live: 'Live',
     nativeCompactionV2: 'Compaction',
     compactionFilter: 'Request Kind',
     allCompactionTypes: 'All Requests',
@@ -2985,6 +2986,28 @@ export default {
         videoMultiplier: 'Video multiplier',
         modeHint: 'Video cost = per-second price × duration × output count × effective multiplier. Shared mode uses the current effective group multiplier.'
       },
+      audioPricing: {
+        title: 'Grok Voice Audio Pricing',
+        description: 'Configure optional base prices for Grok Voice endpoints. Leave blank to use defaults; enter 0 for free.',
+        realtimeLabel: 'Realtime ($/min)',
+        ttsLabel: 'TTS ($/1M chars)',
+        sttLabel: 'STT ($/hour)',
+        hint: 'Defaults: Realtime $0.05/min, TTS $15/1M chars, STT $0.10/hour. Blank submits null (default); 0 submits 0 (free).',
+        invalid: 'Audio prices must be non-negative finite numbers or blank.'
+      },
+      openaiLive: {
+        title: 'ChatGPT Live',
+        allow: 'Allow Live sessions',
+        enabled: 'Enabled for this OpenAI group',
+        disabled: 'Disabled (default)',
+        hint: 'Requires a compatible server-side attestation runtime. Turning this on checks server capability first.',
+        warningTitle: 'Server Live Attestation Unavailable',
+        unsupportedMessage: 'This server runtime does not support ChatGPT Live attestation. Live sessions will fail unless the server environment is supported. Enable anyway?',
+        unsupportedReason: 'This server runtime does not support ChatGPT Live attestation: {reason}. Live sessions will fail unless the server environment is supported. Enable anyway?',
+        checkFailedMessage: 'Failed to verify server-side Live attestation capability. Enable this switch anyway?',
+        checkFailedReason: 'Failed to verify server-side Live attestation capability: {reason}. Enable this switch anyway?',
+        confirmEnable: 'Enable anyway'
+      },
       claudeCode: {
         title: 'Claude Code Client Restriction',
         tooltip: 'When enabled, this group only allows official Claude Code clients. Non-Claude Code requests will be rejected or fallback to the specified group.',
@@ -4452,6 +4475,7 @@ export default {
       vertexLabel: 'Vertex',
       vertexDesc: 'Service Account',
       vertexAnthropicHint: 'Use a Google Cloud Service Account JSON to call Anthropic Claude via Vertex AI. It is recommended to configure model mapping to map client Claude model names to Vertex model IDs.',
+      vertexGeminiLabel: 'Agent Platform (Vertex)',
       vertexGeminiDesc: 'Service Account / API Key',
       vertexGeminiHint: 'Call Gemini via Agent Platform (Vertex) with a Service Account JSON or an API key. It is recommended to place these accounts in a separate group to avoid mixing with AI Studio/Gemini OAuth on the same models.',
       vertexAuthMode: 'Authentication',
@@ -5354,6 +5378,14 @@ export default {
           'All model requests are forwarded directly to the Gemini API without model restrictions or mappings.',
         baseUrlHint: 'Leave default for official Gemini API',
         apiKeyHint: 'New AI Studio keys start with AQ. (legacy keys start with AIza); for a third-party upstream, use the key it provides',
+        explicitCache: {
+          upstreamLabel: 'Upstream supports explicit context caching',
+          upstreamHint: 'Enable only when this custom upstream implements /v1beta/cachedContents and binds caches to the creating account.',
+          maxTtlLabel: 'Upstream max TTL (seconds)',
+          maxTtlPlaceholder: 'Leave blank for global default',
+          maxTtlHint: 'Optional cap in seconds for explicit cache TTL on this upstream account. Blank uses the server global default.',
+          maxTtlInvalid: 'Upstream max TTL must be a positive integer number of seconds or blank.'
+        },
         tier: {
           label: 'Account Tier',
           hint: 'Tip: The system will try to auto-detect the tier first; if auto-detection is unavailable or fails, your selected tier is used as a fallback (simulated quota).',
@@ -5429,8 +5461,9 @@ export default {
           docs: {
             codeAssist: 'Code Assist Quotas',
             aiStudio: 'AI Studio Pricing',
-            vertex: 'Vertex AI Quotas'
+            vertex: 'Agent Platform (Vertex) Quotas'
           },
+          thirdPartyApiKey: 'Third-party API Key',
           simulatedNote: 'Simulated quota, for reference only',
           rows: {
             googleOne: {

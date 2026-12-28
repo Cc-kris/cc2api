@@ -1162,6 +1162,7 @@ export default {
     stream: '流式',
     sync: '同步',
     cyberBlocked: 'Cyber 拦截',
+    live: 'Live',
     nativeCompactionV2: '压缩',
     compactionFilter: '请求类别',
     allCompactionTypes: '全部请求',
@@ -3074,6 +3075,28 @@ export default {
         videoMultiplier: '视频独立倍率',
         modeHint: '视频费用 = 每秒价格 × 视频时长 × 生成数量 × 有效倍率。关闭独立倍率时使用当前分组有效倍率。'
       },
+      audioPricing: {
+        title: 'Grok Voice 音频计费',
+        description: '为 Grok Voice 接口配置可选基础单价。留空走默认价，填 0 表示免费。',
+        realtimeLabel: 'Realtime ($/分钟)',
+        ttsLabel: 'TTS ($/百万字符)',
+        sttLabel: 'STT ($/小时)',
+        hint: '默认价：Realtime $0.05/分钟，TTS $15/百万字符，STT $0.10/小时。留空提交 null（默认价）；填 0 提交 0（免费）。',
+        invalid: '音频单价必须为非负有限数字或留空。'
+      },
+      openaiLive: {
+        title: 'ChatGPT Live',
+        allow: '允许 Live 会话',
+        enabled: '当前 OpenAI 分组已开启',
+        disabled: '已关闭（默认）',
+        hint: '依赖服务端运行环境支持 Live attestation。开启前会自动检查服务端能力。',
+        warningTitle: '服务端 Live 能力不可用',
+        unsupportedMessage: '当前服务端运行环境不支持 ChatGPT Live attestation，开启后会话可能无法建立。是否仍然开启当前表单开关？',
+        unsupportedReason: '当前服务端运行环境不支持 ChatGPT Live attestation：{reason}。开启后会话可能无法建立。是否仍然开启当前表单开关？',
+        checkFailedMessage: '检查服务端 Live attestation 能力失败，是否仍然开启当前表单开关？',
+        checkFailedReason: '检查服务端 Live attestation 能力失败：{reason}。是否仍然开启当前表单开关？',
+        confirmEnable: '仍然开启'
+      },
       claudeCode: {
         title: 'Claude Code 客户端限制',
         tooltip:
@@ -4639,6 +4662,7 @@ export default {
       vertexLabel: 'Vertex',
       vertexDesc: 'Service Account',
       vertexAnthropicHint: '使用 Google Cloud Service Account JSON 通过 Vertex AI 调用 Anthropic Claude。建议配置模型映射，将客户端 Claude 模型名映射到 Vertex 模型 ID。',
+      vertexGeminiLabel: 'Agent Platform (Vertex)',
       vertexGeminiDesc: 'Service Account / API Key',
       vertexGeminiHint: '通过 Agent Platform (Vertex) 调用 Gemini，支持 Service Account JSON 或 API Key 认证。建议将此类账号放入独立分组，避免和 AI Studio/Gemini OAuth 同模型混调。',
       vertexAuthMode: '认证方式',
@@ -5516,6 +5540,14 @@ export default {
         modelPassthroughDesc: '所有模型请求将直接转发至 Gemini API，不进行模型限制或映射。',
         baseUrlHint: '留空使用官方 Gemini API',
         apiKeyHint: 'AI Studio 新建的 Key 以 AQ. 开头（旧版以 AIza 开头）；第三方上游填写其提供的 Key',
+        explicitCache: {
+          upstreamLabel: '上游支持显式上下文缓存',
+          upstreamHint: '仅当此自定义上游实现了 /v1beta/cachedContents 并能绑定到创建账号时开启。',
+          maxTtlLabel: '上游最大 TTL（秒）',
+          maxTtlPlaceholder: '留空使用全局默认上限',
+          maxTtlHint: '可选：限制此上游账号显式缓存最长有效期（秒）。留空则沿用服务端全局默认值。',
+          maxTtlInvalid: '上游最大 TTL 必须为正整数秒数或留空。'
+        },
         tier: {
           label: '账号等级',
           hint: '提示：系统会优先尝试自动识别账号等级；若自动识别不可用或失败，则使用你选择的等级作为回退（本地模拟配额）。',
@@ -5590,8 +5622,9 @@ export default {
           docs: {
             codeAssist: 'Code Assist 配额',
             aiStudio: 'AI Studio 定价',
-            vertex: 'Vertex AI 配额'
+            vertex: 'Agent Platform (Vertex) 配额'
           },
+          thirdPartyApiKey: '第三方 API Key',
           simulatedNote: '本地模拟配额，仅供参考',
           rows: {
             googleOne: {

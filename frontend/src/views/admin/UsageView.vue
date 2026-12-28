@@ -582,6 +582,8 @@ const getRequestTypeLabel = (log: AdminUsageLog): string => {
   if (requestType === 'ws_v2') return t('usage.ws')
   if (requestType === 'stream') return t('usage.stream')
   if (requestType === 'sync') return t('usage.sync')
+  if (requestType === 'cyber_blocked') return t('usage.cyberBlocked')
+  if (requestType === 'live') return t('usage.live')
   return t('usage.unknown')
 }
 

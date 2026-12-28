@@ -11,7 +11,8 @@ const VALID_REQUEST_TYPES = new Set<UsageRequestType>([
   'sync',
   'stream',
   'ws_v2',
-  'cyber_blocked'
+  'cyber_blocked',
+  'live'
 ])
 
 export const isUsageRequestType = (value: unknown): value is UsageRequestType => {
@@ -29,9 +30,9 @@ export const resolveUsageRequestType = (value: UsageRequestTypeLike): UsageReque
 }
 
 export const requestTypeToLegacyStream = (requestType?: UsageRequestType | null): boolean | null | undefined => {
-  if (!requestType || requestType === 'unknown' || requestType === 'cyber_blocked') {
-    // A cyber block is neither a successful sync nor a successful stream
-    // request; do not narrow the legacy stream filter for it.
+  if (!requestType || requestType === 'unknown' || requestType === 'cyber_blocked' || requestType === 'live') {
+    // Cyber blocks and Live calls are neither legacy sync nor stream requests;
+    // do not narrow the legacy stream filter for them.
     return null
   }
   if (requestType === 'sync') {

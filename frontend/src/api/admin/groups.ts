@@ -486,12 +486,59 @@ export async function getCapacitySummary(): Promise<
   return data
 }
 
+/**
+ * Live attestation capability reported by the server runtime.
+ */
+export interface LiveCapability {
+  supported: boolean
+  reason?: string
+}
+
+let liveCapabilityCache: LiveCapability | null = null
+let liveCapabilityInFlight: Promise<LiveCapability> | null = null
+
+export function clearLiveCapabilityCache(): void {
+  liveCapabilityCache = null
+  liveCapabilityInFlight = null
+}
+
+/**
+ * Check whether the server runtime supports Live attestation.
+ * Deduplicates concurrent requests and caches the last successful response.
+ */
+export async function getLiveCapability(options?: { force?: boolean }): Promise<LiveCapability> {
+  if (!options?.force && liveCapabilityCache !== null) {
+    return liveCapabilityCache
+  }
+  if (!options?.force && liveCapabilityInFlight) {
+    return liveCapabilityInFlight
+  }
+  const request = apiClient
+    .get<LiveCapability>('/admin/groups/live-capability')
+    .then(({ data }) => {
+      const normalized: LiveCapability = {
+        supported: data?.supported === true,
+        ...(data?.reason ? { reason: data.reason } : {})
+      }
+      liveCapabilityCache = normalized
+      return normalized
+    })
+    .finally(() => {
+      if (liveCapabilityInFlight === request) {
+        liveCapabilityInFlight = null
+      }
+    })
+  liveCapabilityInFlight = request
+  return request
+}
+
 export const groupsAPI = {
   list,
   getAll,
   getByPlatform,
   getById,
   getModelsListCandidates,
+  getLiveCapability,
   create,
   duplicate,
   update,

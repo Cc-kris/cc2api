@@ -564,7 +564,7 @@
             </div>
             <div>
               <span class="block text-sm font-medium text-gray-900 dark:text-white">
-                Vertex
+                {{ t('admin.accounts.vertexGeminiLabel') }}
               </span>
               <span class="text-xs text-gray-500 dark:text-gray-400">
                 {{ t('admin.accounts.vertexGeminiDesc') }}
@@ -1380,6 +1380,38 @@
             <option value="aistudio_paid">{{ t('admin.accounts.gemini.tier.aiStudio.paid') }}</option>
           </select>
           <p class="input-hint">{{ t('admin.accounts.gemini.tier.aiStudioHint') }}</p>
+        </div>
+
+        <!-- Gemini custom upstream explicit caching toggle -->
+        <div
+          v-if="showGeminiExplicitCacheUpstream"
+          class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50"
+          data-testid="gemini-explicit-cache-section"
+        >
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <label class="input-label mb-0">{{ t('admin.accounts.gemini.explicitCache.upstreamLabel') }}</label>
+              <p class="input-hint mt-0.5">{{ t('admin.accounts.gemini.explicitCache.upstreamHint') }}</p>
+            </div>
+            <input
+              v-model="geminiExplicitCacheUpstream"
+              type="checkbox"
+              data-testid="gemini-explicit-cache-upstream-toggle"
+              class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+            />
+          </div>
+          <div v-if="geminiExplicitCacheUpstream">
+            <label class="input-label">{{ t('admin.accounts.gemini.explicitCache.maxTtlLabel') }}</label>
+            <input
+              v-model="geminiExplicitCacheMaxTTLSeconds"
+              type="text"
+              inputmode="numeric"
+              data-testid="gemini-explicit-cache-max-ttl-input"
+              class="input font-mono"
+              :placeholder="t('admin.accounts.gemini.explicitCache.maxTtlPlaceholder')"
+            />
+            <p class="input-hint">{{ t('admin.accounts.gemini.explicitCache.maxTtlHint') }}</p>
+          </div>
         </div>
 
         <div v-if="form.platform === 'seedace'" class="rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
@@ -3912,6 +3944,10 @@ import OAuthAuthorizationFlow from './OAuthAuthorizationFlow.vue'
 import CNQuotaFields from './CNQuotaFields.vue'
 import OllamaCloudSessionField from './OllamaCloudSessionField.vue'
 import { canConfigureOllamaCloudSession, setOllamaCloudSession } from '@/utils/ollamaCloudUsage'
+import {
+  applyGeminiExplicitCacheSettings,
+  canConfigureGeminiExplicitCacheUpstream
+} from '@/utils/geminiExplicitCache'
 import { applyCNQuotaForm, readCNQuotaForm, type CNQuotaForm } from './cnQuotaCredentials'
 
 // Type for exposed OAuthAuthorizationFlow component
@@ -4091,6 +4127,11 @@ const defaultAPIKeyBaseURL = (platform: AccountPlatform, mode: 'payg' | 'coding'
 const showOllamaCloudSession = computed(() => canConfigureOllamaCloudSession(
   form.platform, form.type, apiKeyBaseUrl.value.trim() || defaultAPIKeyBaseURL(form.platform, cnQuotaForm.value.accountMode)
 ))
+const geminiExplicitCacheUpstream = ref(false)
+const geminiExplicitCacheMaxTTLSeconds = ref('')
+const showGeminiExplicitCacheUpstream = computed(() =>
+  canConfigureGeminiExplicitCacheUpstream(form.platform, form.type, apiKeyBaseUrl.value)
+)
 
 const updateCreateCNQuotaMode = (mode: 'payg' | 'coding') => {
   const platform = form.platform
@@ -4901,6 +4942,8 @@ watch(
   (newPlatform) => {
     // Reset base URL based on platform
     ollamaCloudSession.value = ''
+    geminiExplicitCacheUpstream.value = false
+    geminiExplicitCacheMaxTTLSeconds.value = ''
     apiKeyBaseUrl.value = defaultAPIKeyBaseURL(newPlatform)
     apiProtocol.value = 'adaptive'
     apiBaseUrls.chat_completions = apiKeyBaseUrl.value
@@ -5464,6 +5507,8 @@ const resetForm = () => {
   geminiTierGoogleOne.value = 'google_one_free'
   geminiTierGcp.value = 'gcp_standard'
   geminiTierAIStudio.value = 'aistudio_free'
+  geminiExplicitCacheUpstream.value = false
+  geminiExplicitCacheMaxTTLSeconds.value = ''
   oauth.resetState()
   openaiOAuth.resetState()
   geminiOAuth.resetState()
@@ -5880,6 +5925,17 @@ const handleSubmit = async () => {
   }
   if (form.platform === 'gemini') {
     credentials.tier_id = geminiTierAIStudio.value
+    if (
+      !applyGeminiExplicitCacheSettings(
+        credentials,
+        showGeminiExplicitCacheUpstream.value,
+        geminiExplicitCacheUpstream.value,
+        geminiExplicitCacheMaxTTLSeconds.value
+      )
+    ) {
+      appStore.showError(t('admin.accounts.gemini.explicitCache.maxTtlInvalid'))
+      return
+    }
   }
 
   // Add model mapping if configured（OpenAI 开启自动透传时不应用）

@@ -918,4 +918,58 @@ describe('EditAccountModal upstream request id header', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toBeDefined()
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('images_url_to_b64_json')
   })
+
+  it('loads and saves Gemini custom upstream explicit cache settings', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'gemini',
+      type: 'apikey',
+      credentials: {
+        base_url: 'https://relay.example.com',
+        explicit_cache_upstream: true,
+        explicit_cache_upstream_max_ttl_seconds: 1800
+      },
+      credentials_status: { has_api_key: true }
+    } as any
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-gemini-explicit-cache-upstream-toggle"]')
+    const ttlInput = wrapper.get('[data-testid="edit-gemini-explicit-cache-max-ttl-input"]')
+    expect((toggle.element as HTMLInputElement).checked).toBe(true)
+    expect((ttlInput.element as HTMLInputElement).value).toBe('1800')
+
+    await ttlInput.setValue('3600')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).toMatchObject({
+      explicit_cache_upstream: true,
+      explicit_cache_upstream_max_ttl_seconds: 3600
+    })
+
+    // Blank TTL clears the cap while keeping the toggle enabled.
+    await ttlInput.setValue('')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledTimes(2)
+    expect(updateAccountMock.mock.calls[1]?.[1]?.credentials?.explicit_cache_upstream).toBe(true)
+    expect(updateAccountMock.mock.calls[1]?.[1]?.credentials).not.toHaveProperty(
+      'explicit_cache_upstream_max_ttl_seconds'
+    )
+  })
+
+  it('hides Gemini explicit cache upstream toggle for official AI Studio base URL', async () => {
+    const account = {
+      ...buildAccount(),
+      platform: 'gemini',
+      type: 'apikey',
+      credentials: { base_url: 'https://generativelanguage.googleapis.com' },
+      credentials_status: { has_api_key: true }
+    } as any
+    const wrapper = mountModal(account)
+    expect(wrapper.find('[data-testid="edit-gemini-explicit-cache-section"]').exists()).toBe(false)
+  })
 })
