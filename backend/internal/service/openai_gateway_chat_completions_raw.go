@@ -108,6 +108,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		upstreamBody = ReplaceModelInBody(body, upstreamModel)
 	}
 	upstreamBody = normalizeGLMChatRequestEffort(upstreamBody, upstreamModel)
+	if ResolveThinkingProtocol(upstreamModel) == ThinkingProtocolPassbackRequired {
+		if rewritten, applied := NormalizeChineseLLMThinking(upstreamBody, upstreamModel); applied {
+			upstreamBody = rewritten
+			logger.LegacyPrintf("service.openai_gateway", "Account %d: rewrote thinking.type for %s (Anthropic-SDK default 'enabled' -> vendor-specific)", account.ID, upstreamModel)
+		}
+	}
 	if account.IsGrok() {
 		var err error
 		upstreamBody, err = normalizeGrokHighReasoningEffort(upstreamBody, upstreamModel, "reasoning_effort", "reasoningEffort")

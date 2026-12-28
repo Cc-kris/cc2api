@@ -236,7 +236,12 @@ func (a *Account) IsCNQuotaExhausted() bool {
 	return cnProviderSnapshotBlocksScheduling(snapshot, time.Now())
 }
 
-// IsCNProvider 报告账号是否属于国产供应商（kimi/zhipu/deepseek）。
+// IsMiniMax 报告账号是否属于 MiniMax 平台。
+func (a *Account) IsMiniMax() bool {
+	return a != nil && a.Platform == PlatformMiniMax
+}
+
+// IsCNProvider 报告账号是否属于国产供应商（kimi/zhipu/deepseek/minimax）。
 // 余额不足、配额耗尽等可恢复状态走 ratelimit_cn_providers.go 的临时冷却路径。
 func (a *Account) IsCNProvider() bool {
 	return a != nil && isDomesticOpenAICompatiblePlatform(a.Platform)
@@ -1425,7 +1430,7 @@ func (a *Account) GetAccountMode() string {
 // remove trailing slashes or otherwise turn a rejected path into an official one.
 func (a *Account) codingPlanBaseURL() string {
 	protocol := a.GetOpenAIAPIProtocol()
-	if protocol == OpenAIAPIProtocolResponses && a.Platform != PlatformDeepSeek {
+	if protocol == OpenAIAPIProtocolResponses && a.Platform != PlatformDeepSeek && !a.UsesNativeResponsesForDomesticProvider() {
 		protocol = OpenAIAPIProtocolChat
 	}
 	if protocol != OpenAIAPIProtocolAdaptive {
@@ -1467,7 +1472,23 @@ func (a *Account) GetCodingPlanProvider() string {
 			}
 		}
 	}
+	if a.Platform == PlatformMiniMax && isMiniMaxCodingBaseURL(base) {
+		return PlatformMiniMax
+	}
 	return ""
+}
+
+func isMiniMaxCodingBaseURL(baseURL string) bool {
+	parsed, ok := officialCodingURL(baseURL, "api.minimaxi.com", "api.minimax.io")
+	if !ok {
+		return false
+	}
+	switch parsed.EscapedPath() {
+	case "", "/", "/v1", "/v1/", "/anthropic", "/anthropic/", "/anthropic/v1", "/anthropic/v1/":
+		return true
+	default:
+		return false
+	}
 }
 
 func officialCodingURL(baseURL string, hosts ...string) (*url.URL, bool) {
@@ -1702,10 +1723,10 @@ func ValidateDomesticOpenAIAccountCredentials(platform, accountType string, cred
 	// for adaptive accounts, where the gateway chooses a controlled default or
 	// a protocol-specific override.
 	selectedProtocol := protocol
-	// Kimi uses its explicit Responses endpoint when configured. Legacy Kimi
-	// accounts and Zhipu continue to require the Chat endpoint for the bridge.
+	// Kimi and MiniMax use their explicit Responses endpoint when configured.
+	// Legacy Kimi/MiniMax accounts and Zhipu continue to require the Chat endpoint for the bridge.
 	if protocol == OpenAIAPIProtocolResponses && platform != PlatformDeepSeek &&
-		(platform != PlatformKimi || !hasProtocolBaseURL(credentials, OpenAIAPIProtocolResponses)) {
+		((platform != PlatformKimi && platform != PlatformMiniMax) || !hasProtocolBaseURL(credentials, OpenAIAPIProtocolResponses)) {
 		selectedProtocol = OpenAIAPIProtocolChat
 	}
 	if protocol != OpenAIAPIProtocolAdaptive && !hasProtocolBaseURL(credentials, selectedProtocol) {

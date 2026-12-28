@@ -17,11 +17,14 @@ const (
 	DefaultZhipuPayGBaseURL   = "https://open.bigmodel.cn/api/paas"
 	DefaultZhipuCodingBaseURL = "https://open.bigmodel.cn/api/coding/paas/v4"
 	DefaultDeepSeekBaseURL    = "https://api.deepseek.com"
+	// MiniMax 按量付费与 Coding/Token Plan 共用推理域名，靠 API Key 区分套餐。
+	DefaultMiniMaxBaseURL = "https://api.minimaxi.com/v1"
 
 	DefaultKimiPayGAnthropicBaseURL   = "https://api.moonshot.cn/anthropic"
 	DefaultKimiCodingAnthropicBaseURL = "https://api.kimi.com/coding"
 	DefaultZhipuAnthropicBaseURL      = "https://open.bigmodel.cn/api/anthropic"
 	DefaultDeepSeekAnthropicBaseURL   = "https://api.deepseek.com/anthropic"
+	DefaultMiniMaxAnthropicBaseURL    = "https://api.minimaxi.com/anthropic"
 )
 
 // ProviderEndpoints 是多协议 API Key 供应商在某个接入模式下的官方默认端点与
@@ -159,6 +162,28 @@ var providerProfiles = map[string]*ProviderProfile{
 					APIProtocolChatCompletions: DefaultDeepSeekBaseURL,
 					APIProtocolResponses:       DefaultDeepSeekBaseURL,
 					APIProtocolAnthropic:       DefaultDeepSeekAnthropicBaseURL,
+				},
+			},
+		},
+	},
+	PlatformMiniMax: {
+		Platform:    PlatformMiniMax,
+		DefaultMode: AccountModePayG,
+		Routing:     ProviderRoutingByInbound,
+		Modes: map[string]ProviderEndpoints{
+			// 按量付费与 Coding/Token Plan 共用推理域名，靠 API Key 区分套餐。
+			AccountModePayG: {
+				BaseURLs: map[string]string{
+					APIProtocolChatCompletions: DefaultMiniMaxBaseURL,
+					APIProtocolResponses:       DefaultMiniMaxBaseURL,
+					APIProtocolAnthropic:       DefaultMiniMaxAnthropicBaseURL,
+				},
+			},
+			AccountModeCoding: {
+				BaseURLs: map[string]string{
+					APIProtocolChatCompletions: DefaultMiniMaxBaseURL,
+					APIProtocolResponses:       DefaultMiniMaxBaseURL,
+					APIProtocolAnthropic:       DefaultMiniMaxAnthropicBaseURL,
 				},
 			},
 		},

@@ -3,7 +3,7 @@ package service
 import "testing"
 
 func TestChineseProviderPlatformContracts(t *testing.T) {
-	for _, platform := range []string{PlatformKimi, PlatformZhipu, PlatformDeepSeek} {
+	for _, platform := range []string{PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax} {
 		if !IsAllowedQuotaPlatform(platform) {
 			t.Fatalf("%s must be available to the platform quota contract", platform)
 		}
@@ -15,6 +15,7 @@ func TestChineseProviderOpenAICompatibilityContract(t *testing.T) {
 		PlatformKimi:     "https://api.moonshot.cn",
 		PlatformZhipu:    "https://open.bigmodel.cn/api/paas",
 		PlatformDeepSeek: "https://api.deepseek.com",
+		PlatformMiniMax:  "https://api.minimaxi.com/v1",
 	}
 	for platform, base := range wantBase {
 		account := &Account{Platform: platform, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "key"}}

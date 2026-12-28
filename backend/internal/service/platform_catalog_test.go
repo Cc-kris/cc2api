@@ -171,6 +171,21 @@ func TestBuildPlatformCatalogJSONShape(t *testing.T) {
 	require.Equal(t, "/responses", deepseek.ResponsesPath)
 	require.Equal(t, DefaultDeepSeekBaseURL, deepseek.Modes[0].BaseURLs[APIProtocolChatCompletions])
 	require.Equal(t, DefaultDeepSeekAnthropicBaseURL, deepseek.Modes[0].BaseURLs[APIProtocolAnthropic])
+
+	minimax := byID[PlatformMiniMax].MultiProtocol
+	require.NotNil(t, minimax)
+	require.Equal(t, AccountModePayG, minimax.DefaultMode)
+	require.Equal(t, string(ProviderRoutingByInbound), minimax.Routing)
+	require.Empty(t, minimax.ResponsesPath)
+	require.Len(t, minimax.Modes, 2)
+	require.Equal(t, AccountModePayG, minimax.Modes[0].Mode)
+	require.Equal(t, DefaultMiniMaxBaseURL, minimax.Modes[0].BaseURLs[APIProtocolChatCompletions])
+	require.Equal(t, DefaultMiniMaxBaseURL, minimax.Modes[0].BaseURLs[APIProtocolResponses])
+	require.Equal(t, DefaultMiniMaxAnthropicBaseURL, minimax.Modes[0].BaseURLs[APIProtocolAnthropic])
+	require.Equal(t, AccountModeCoding, minimax.Modes[1].Mode)
+	require.Equal(t, DefaultMiniMaxBaseURL, minimax.Modes[1].BaseURLs[APIProtocolChatCompletions])
+	require.Equal(t, DefaultMiniMaxBaseURL, minimax.Modes[1].BaseURLs[APIProtocolResponses])
+	require.Equal(t, DefaultMiniMaxAnthropicBaseURL, minimax.Modes[1].BaseURLs[APIProtocolAnthropic])
 }
 
 // 下发的是副本：调用方修改结果不影响内置 profile。
@@ -192,4 +207,5 @@ func TestBuildPlatformCatalogReturnsCopies(t *testing.T) {
 	require.Equal(t, DefaultKimiPayGBaseURL, LookupProviderProfile(PlatformKimi).DefaultBaseURL(AccountModePayG, APIProtocolChatCompletions))
 	require.Equal(t, DefaultZhipuCodingBaseURL, LookupProviderProfile(PlatformZhipu).DefaultBaseURL(AccountModeCoding, APIProtocolChatCompletions))
 	require.Equal(t, DefaultDeepSeekBaseURL, LookupProviderProfile(PlatformDeepSeek).DefaultBaseURL(AccountModePayG, APIProtocolChatCompletions))
+	require.Equal(t, DefaultMiniMaxBaseURL, LookupProviderProfile(PlatformMiniMax).DefaultBaseURL(AccountModePayG, APIProtocolChatCompletions))
 }

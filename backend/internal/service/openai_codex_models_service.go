@@ -1325,7 +1325,7 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 		switch account.Platform {
 		case PlatformZhipu:
 			return true
-		case PlatformKimi, PlatformDeepSeek:
+		case PlatformKimi, PlatformDeepSeek, PlatformMiniMax:
 			return !account.UsesNativeResponsesForDomesticProvider()
 		default:
 			return false

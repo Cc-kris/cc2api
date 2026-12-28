@@ -2026,7 +2026,8 @@ func setDefaults() {
 		"open.bigmodel.cn",
 		"api.z.ai",
 		"api.deepseek.com",
-		"api.minimaxi.com",
+		"api.minimaxi.com", // MiniMax CN quota + inference
+		"api.minimax.io",   // MiniMax intl; frozen allowlists must add this host to use the intl site
 		"generativelanguage.googleapis.com",
 		"cloudcode-pa.googleapis.com",
 		"*.openai.azure.com",

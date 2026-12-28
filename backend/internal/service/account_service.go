@@ -541,7 +541,7 @@ func (s *AccountService) TestCredentials(ctx context.Context, id int64) error {
 	case PlatformOpenAI:
 		// TODO: 测试OpenAI API凭证
 		return nil
-	case PlatformKimi, PlatformZhipu, PlatformDeepSeek:
+	case PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax:
 		// OpenAI-compatible domestic providers use the same API-key contract.
 		return nil
 	case PlatformGrok:

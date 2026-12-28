@@ -35,7 +35,9 @@ func TestPricingProviderForPlatform(t *testing.T) {
 		"kimi":        {"moonshot"},
 		"zhipu":       {"zhipu"},
 		"deepseek":    {"deepseek"},
+		"minimax":     {"minimax"},
 		"KIMI":        {"moonshot"},
+		"MINIMAX":     {"minimax"},
 	}
 	for platform, expected := range tests {
 		actual, ok := PricingProvidersForPlatform(platform)
@@ -78,13 +80,14 @@ func TestPricingServiceModelCatalogSnapshotIncludesDomesticProviders(t *testing.
 			"kimi-k2":     {LiteLLMProvider: "moonshot"},
 			"glm-5":       {LiteLLMProvider: "zhipu"},
 			"deepseek-v4": {LiteLLMProvider: "deepseek"},
+			"minimax-m3":  {LiteLLMProvider: "minimax"},
 			"unrelated":   {LiteLLMProvider: "openai"},
 		},
 		localHash: "catalog-checksum",
 	}
 	catalog := NewPricingServiceModelCatalog(pricing)
 	for platform, expected := range map[string]string{
-		"kimi": "kimi-k2", "zhipu": "glm-5", "deepseek": "deepseek-v4",
+		"kimi": "kimi-k2", "zhipu": "glm-5", "deepseek": "deepseek-v4", "minimax": "minimax-m3",
 	} {
 		snapshot, err := catalog.SnapshotForPlatform(platform)
 		require.NoError(t, err)

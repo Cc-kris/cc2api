@@ -231,16 +231,16 @@ func TestProviderProfile_BaseURLGetterPrecedenceConsistency(t *testing.T) {
 }
 
 func TestProviderProfile_ProfilesMatchInitialThreePlatforms(t *testing.T) {
-	// V11-R01 首批仅登记 kimi / zhipu / deepseek 三家。
-	require.Len(t, providerProfiles, 3)
+	// V11-R01 + V11-R02 登记 kimi / zhipu / deepseek / minimax 四家国产多协议供应商。
+	require.Len(t, providerProfiles, 4)
 
 	for _, platform := range []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
 		PlatformSeedace, PlatformOllama,
-		PlatformKimi, PlatformZhipu, PlatformDeepSeek,
-		PlatformComposite, "", "minimax", "opencode_go", "cline", "command_code",
+		PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
+		PlatformComposite, "", "opencode_go", "cline", "command_code",
 	} {
-		want := platform == PlatformKimi || platform == PlatformZhipu || platform == PlatformDeepSeek
+		want := platform == PlatformKimi || platform == PlatformZhipu || platform == PlatformDeepSeek || platform == PlatformMiniMax
 		require.Equal(t, want, IsMultiProtocolAPIKeyProvider(platform), platform)
 		require.Equal(t, want, LookupProviderProfile(platform) != nil, platform)
 	}
@@ -257,10 +257,11 @@ func TestProviderProfile_NativeResponsesMatchesLegacy(t *testing.T) {
 	legacy := map[string]bool{
 		PlatformDeepSeek: true,
 		PlatformKimi:     true,
+		PlatformMiniMax:  true,
 		PlatformZhipu:    false,
 	}
 	modes := []string{"", AccountModePayG, AccountModeCoding, "unknown"}
-	for _, platform := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek} {
+	for _, platform := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax} {
 		for _, mode := range modes {
 			account := &Account{Platform: platform, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": mode}}
 			require.Equal(t, legacy[platform], account.SupportsNativeCNResponses(), platform+"/"+mode)

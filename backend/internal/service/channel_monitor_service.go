@@ -334,6 +334,8 @@ func monitorProviderFromAccountPlatform(platform string) (string, bool) {
 		return MonitorProviderZhipu, true
 	case PlatformDeepSeek:
 		return MonitorProviderDeepSeek, true
+	case PlatformMiniMax:
+		return MonitorProviderMiniMax, true
 	default:
 		return "", false
 	}
@@ -363,6 +365,11 @@ func monitorEndpointFromAccount(provider string, a *Account) (string, bool) {
 		raw = strings.TrimSpace(a.GetCredential("base_url"))
 		if raw == "" {
 			raw = strings.TrimSpace(a.GetBaseURL())
+		}
+	case MonitorProviderMiniMax:
+		raw = strings.TrimSpace(a.GetCredential("base_url"))
+		if raw == "" {
+			raw = strings.TrimSpace(a.GetOpenAIBaseURL())
 		}
 	default:
 		return "", false
@@ -422,6 +429,8 @@ func monitorPrimaryModelForProvider(provider string) string {
 		return "glm-4.5"
 	case MonitorProviderDeepSeek:
 		return "deepseek-chat"
+	case MonitorProviderMiniMax:
+		return "MiniMax-M2.7"
 	default:
 		return ""
 	}

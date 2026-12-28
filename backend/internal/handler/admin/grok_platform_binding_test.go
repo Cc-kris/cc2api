@@ -42,6 +42,21 @@ func TestGrokPlatformBindings(t *testing.T) {
 			body: `{"name":"Grok","provider":"grok"}`,
 			new:  func() any { return &channelMonitorTemplateCreateRequest{} },
 		},
+		{
+			name: "minimax group create",
+			body: `{"name":"MiniMax","platform":"minimax"}`,
+			new:  func() any { return &CreateGroupRequest{} },
+		},
+		{
+			name: "minimax monitor create",
+			body: `{"name":"MiniMax","provider":"minimax","endpoint":"https://api.minimaxi.com","api_key":"test","primary_model":"MiniMax-M2.7","interval_seconds":60}`,
+			new:  func() any { return &channelMonitorCreateRequest{} },
+		},
+		{
+			name: "minimax monitor template create",
+			body: `{"name":"MiniMax","provider":"minimax"}`,
+			new:  func() any { return &channelMonitorTemplateCreateRequest{} },
+		},
 	}
 
 	for _, tt := range tests {
