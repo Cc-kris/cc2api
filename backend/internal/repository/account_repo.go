@@ -2292,15 +2292,19 @@ func (r *accountRepository) SetOllamaCloudRateLimitedIfLater(ctx context.Context
 }
 
 func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time) error {
-	return r.setModelRateLimit(ctx, id, scope, resetAt, nil)
+	return r.setModelRateLimit(ctx, id, scope, resetAt, "", nil)
+}
+
+func (r *accountRepository) SetModelRateLimitWithReason(ctx context.Context, id int64, scope string, resetAt time.Time, reason string) error {
+	return r.setModelRateLimit(ctx, id, scope, resetAt, reason, nil)
 }
 
 func (r *accountRepository) SetGrokModelRateLimitIfGeneration(ctx context.Context, id int64, scope string, resetAt time.Time, generation uint64) error {
 	expected := strconv.FormatUint(generation, 10)
-	return r.setModelRateLimit(ctx, id, scope, resetAt, &expected)
+	return r.setModelRateLimit(ctx, id, scope, resetAt, "", &expected)
 }
 
-func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, expectedGeneration *string) error {
+func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, reason string, expectedGeneration *string) error {
 	if scope == "" {
 		return nil
 	}
@@ -2308,6 +2312,9 @@ func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, sco
 	payload := map[string]string{
 		"rate_limited_at":     now.Format(time.RFC3339),
 		"rate_limit_reset_at": resetAt.UTC().Format(time.RFC3339),
+	}
+	if trimmedReason := strings.TrimSpace(reason); trimmedReason != "" {
+		payload["reason"] = trimmedReason
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

@@ -17,11 +17,17 @@ const (
 	DefaultZhipuPayGBaseURL   = "https://open.bigmodel.cn/api/paas"
 	DefaultZhipuCodingBaseURL = "https://open.bigmodel.cn/api/coding/paas/v4"
 	DefaultDeepSeekBaseURL    = "https://api.deepseek.com"
+	// Command Code Provider API：Chat Completions / Responses / models 共用 /provider/v1 基址。
+	DefaultCommandCodeBaseURL = "https://api.commandcode.ai/provider/v1"
+	// Cline API：只提供 Chat Completions（{base}/chat/completions）与模型列表。
+	DefaultClineBaseURL = "https://api.cline.bot/api/v1"
 
 	DefaultKimiPayGAnthropicBaseURL   = "https://api.moonshot.cn/anthropic"
 	DefaultKimiCodingAnthropicBaseURL = "https://api.kimi.com/coding"
 	DefaultZhipuAnthropicBaseURL      = "https://open.bigmodel.cn/api/anthropic"
 	DefaultDeepSeekAnthropicBaseURL   = "https://api.deepseek.com/anthropic"
+	// Command Code 的 Anthropic 端点为 /provider/v1/messages（Claude 系模型只在此端点提供）。
+	DefaultCommandCodeAnthropicBaseURL = "https://api.commandcode.ai/provider"
 )
 
 // ProviderEndpoints 是多协议 API Key 供应商在某个接入模式下的官方默认端点与
@@ -75,6 +81,11 @@ func (a *Account) providerDefaultTestModel() string {
 	profile := a.providerProfile()
 	if profile == nil {
 		return ""
+	}
+	// Cline 订阅了 ClinePass 的账号用订阅模型测试，不消耗积分；ClinePass 钱包冷却中
+	// （窗口用满等）时改用按量模型，否则测试必然失败，而积分模型照常可用。
+	if a.IsCline() && a.clinePassSubscribed() && !a.isRateLimitActiveForKey(clinePassRateLimitKey) {
+		return DefaultClinePassTestModel
 	}
 	return profile.DefaultTestModel
 }
@@ -159,6 +170,39 @@ var providerProfiles = map[string]*ProviderProfile{
 					APIProtocolChatCompletions: DefaultDeepSeekBaseURL,
 					APIProtocolResponses:       DefaultDeepSeekBaseURL,
 					APIProtocolAnthropic:       DefaultDeepSeekAnthropicBaseURL,
+				},
+			},
+		},
+	},
+	PlatformCommandCode: {
+		Platform:         PlatformCommandCode,
+		DefaultMode:      AccountModePayG,
+		Routing:          ProviderRoutingByModel,
+		DefaultTestModel: DefaultCommandCodeTestModel,
+		ModelCatalog:     true,
+		// 订阅套餐与 Provider 按量计费共用同一个 API Key 与端点，只有一个接入模式。
+		Modes: map[string]ProviderEndpoints{
+			AccountModePayG: {
+				BaseURLs: map[string]string{
+					APIProtocolChatCompletions: DefaultCommandCodeBaseURL,
+					APIProtocolResponses:       DefaultCommandCodeBaseURL,
+					APIProtocolAnthropic:       DefaultCommandCodeAnthropicBaseURL,
+				},
+				ProtocolRules: DefaultCommandCodeProtocolRules(),
+			},
+		},
+	},
+	PlatformCline: {
+		Platform:         PlatformCline,
+		DefaultMode:      AccountModePayG,
+		Routing:          ProviderRoutingByInbound,
+		DefaultTestModel: DefaultClineTestModel,
+		// 按量积分与 ClinePass 订阅共用同一个 API Key 与端点，由模型名决定扣哪一边
+		// （cline-pass/* 走订阅），只有一个接入模式；两边的超限分别冷却（见 cline.go）。
+		Modes: map[string]ProviderEndpoints{
+			AccountModePayG: {
+				BaseURLs: map[string]string{
+					APIProtocolChatCompletions: DefaultClineBaseURL,
 				},
 			},
 		},

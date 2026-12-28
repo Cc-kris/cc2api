@@ -143,10 +143,11 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	switch capability {
 	case OpenAIEndpointCapabilityChatCompletions:
 	case OpenAIEndpointCapabilityResponses:
-		// Domestic OpenAI-compatible API-key providers commonly expose only
-		// /v1/chat/completions. The gateway transparently converts Responses
-		// requests to that endpoint, so both capabilities are schedulable.
-		if isDomesticOpenAICompatiblePlatform(a.Platform) {
+		// Domestic and multi-protocol API-key providers may expose only
+		// /v1/chat/completions or route per model across native protocols.
+		// The gateway transparently bridges/routes Responses requests, so both
+		// capabilities are schedulable.
+		if isDomesticOpenAICompatiblePlatform(a.Platform) || a.IsMultiProtocolAPIKey() {
 			capability = OpenAIEndpointCapabilityChatCompletions
 		} else {
 			if a.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(a.Extra) {

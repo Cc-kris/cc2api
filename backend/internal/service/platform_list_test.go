@@ -11,23 +11,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 改造前 AllowedQuotaPlatforms 的手写列表（9 项），作为派生等价基准。
+// 改造前 AllowedQuotaPlatforms 的手写列表及后续新增的 Command Code、Cline，作为派生等价基准。
 var legacyQuotaPlatforms = []string{
 	PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
 	PlatformGrok, PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+	PlatformCommandCode, PlatformCline,
 }
 
-// TestPlatformListQuotaMatchesLegacy 断言派生列表与旧手写列表完全相等（含顺序），
-// 差异只允许新增 grok、kimi、zhipu、deepseek 四项（相对更早的 5 项基线），
+// TestPlatformListQuotaMatchesLegacy 断言派生列表与等价基准完全相等（含顺序），
 // 且不包含 ollama、composite 或任何未登记平台。
 func TestPlatformListQuotaMatchesLegacy(t *testing.T) {
 	require.Equal(t, legacyQuotaPlatforms, AllowedQuotaPlatforms)
 	require.Equal(t, domain.QuotaPlatformIDs(), AllowedQuotaPlatforms)
 
-	// 只允许新增的四项（grok/kimi/zhipu/deepseek 在旧 5 项基础上补齐）。
+	// 只允许在旧 5 项基础上补齐已登记的新增平台。
 	legacyFive := []string{PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformSeedace}
 	require.ElementsMatch(t,
-		[]string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek},
+		[]string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformCommandCode, PlatformCline},
 		diffStringSets(AllowedQuotaPlatforms, legacyFive),
 	)
 
@@ -53,8 +53,8 @@ func TestPlatformListDerivedPredicatesMatchLegacy(t *testing.T) {
 	require.False(t, IsAllowedQuotaPlatform(PlatformOllama))
 	require.False(t, domain.UsesOpenAIGateway(PlatformOllama))
 
-	// 保留旧 OpenAI 账号范围，确保账号与 HTTP 网关使用同一平台判断。
-	for _, p := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek} {
+	// 保留旧 OpenAI 账号范围并包含新接入的 Command Code / Cline，确保账号与 HTTP 网关使用同一平台判断。
+	for _, p := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformCommandCode, PlatformCline} {
 		require.True(t, domain.UsesOpenAIGateway(p), p)
 		require.True(t, (&Account{Platform: p}).IsOpenAICompatible(), p)
 	}
@@ -68,6 +68,7 @@ func TestPlatformListGatewayConsumers(t *testing.T) {
 	want := []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
 		PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+		PlatformCommandCode, PlatformCline,
 	}
 	// AC03: every chat gateway platform gets both canonical scheduler modes.
 	require.ElementsMatch(t, want, schedulerSnapshotPlatforms())
@@ -106,6 +107,7 @@ func TestSchedulerRealtimeBucketsTrackGatewayManifest(t *testing.T) {
 		[]string{
 			PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
 			PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek,
+			PlatformCommandCode, PlatformCline,
 		},
 		gatewayPlatforms,
 	)

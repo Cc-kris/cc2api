@@ -9411,6 +9411,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			result.Model,
 		)
 	}
+	hadBillingModels := len(billingModels) > 0
+	billingModels = s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
 	serviceTier := ""
 	if result.ServiceTier != nil {
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
@@ -9422,6 +9424,18 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		// Copy the admitted quote: a later group price change must not change settlement.
 		quotedCost := input.AlphaSearchQuote.cost
 		cost = &quotedCost
+	} else if hadBillingModels && len(billingModels) == 0 {
+		// 国产平台未配置显式分组/渠道定价的 claude-* 候选已被过滤，走既有零成本告警路径，
+		// 绝不按 Claude 默认价误计费。
+		logger.L().With(
+			zap.String("component", "service.openai_gateway"),
+			zap.String("requested_model", input.OriginalModel),
+			zap.String("mapped_model", input.ChannelMappedModel),
+			zap.String("upstream_model", result.UpstreamModel),
+			zap.Int64("api_key_id", apiKey.ID),
+			zap.Int64("account_id", account.ID),
+		).Warn("openai_usage.pricing_missing_record_zero_cost", zap.String("reason", "cn_provider_claude_requires_explicit_pricing"))
+		cost = &CostBreakdown{BillingMode: string(BillingModeToken)}
 	} else {
 		cost, err = s.calculateOpenAIRecordUsageCost(ctx, result, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, tokens, serviceTier, account.IsGrok())
 		if err != nil {
@@ -10122,6 +10136,81 @@ func (s *OpenAIGatewayService) resolveOpenAIChannelPricing(ctx context.Context, 
 		return resolved
 	}
 	return nil
+}
+
+// filterCNProviderBillingModelCandidates 过滤国产单一厂商（kimi/zhipu/deepseek）
+// 账号的计费候选模型名：claude-* 候选仅在运营者显式配置了分组/渠道定价时保留。
+// 聚合平台（Command Code / Cline）真正提供 Claude 模型，适用默认定价，不在此过滤范围内。
+func (s *OpenAIGatewayService) filterCNProviderBillingModelCandidates(ctx context.Context, account *Account, apiKey *APIKey, candidates []string) []string {
+	if account == nil || !account.IsCNProvider() {
+		return candidates
+	}
+	out := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(trimmed), "claude") &&
+			!s.hasExplicitOpenAIModelPricing(ctx, trimmed, apiKey) {
+			continue
+		}
+		out = append(out, candidate)
+	}
+	return out
+}
+
+// hasExplicitOpenAIModelPricing 报告模型在当前分组/渠道下是否配置了显式定价
+// （渠道定价或分组级 ModelPricing 显式价格字段）。
+func (s *OpenAIGatewayService) hasExplicitOpenAIModelPricing(ctx context.Context, billingModel string, apiKey *APIKey) bool {
+	if apiKey == nil || apiKey.Group == nil {
+		return false
+	}
+	if s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey) != nil {
+		return true
+	}
+	if groupHasExplicitModelPricing(apiKey.Group, billingModel) {
+		return true
+	}
+	if s.resolver != nil && (s.settingService == nil || s.settingService.IsSalesPricingResolverEnabled(ctx)) {
+		if s.resolver.groupRepo != nil {
+			if group, err := s.resolver.groupRepo.GetByIDLite(ctx, apiKey.Group.ID); err == nil && group != nil {
+				if groupHasExplicitModelPricing(group, billingModel) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func groupHasExplicitModelPricing(group *Group, model string) bool {
+	if group == nil || len(group.ModelPricing) == 0 {
+		return false
+	}
+	gp, ok := group.ModelPricing[model]
+	if !ok {
+		for name, pricing := range group.ModelPricing {
+			if strings.EqualFold(name, model) {
+				gp, ok = pricing, true
+				break
+			}
+		}
+	}
+	if !ok {
+		return false
+	}
+	if parseGroupPrice(gp.Input) != nil || parseGroupPrice(gp.Output) != nil || parseGroupPrice(gp.CacheRead) != nil {
+		return true
+	}
+	if group.LongContextPricingEnabled {
+		for _, iv := range gp.Intervals {
+			if parseGroupPrice(iv.Input) != nil || parseGroupPrice(iv.Output) != nil || parseGroupPrice(iv.CacheRead) != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ParseCodexRateLimitHeaders extracts Codex usage limits from response headers.

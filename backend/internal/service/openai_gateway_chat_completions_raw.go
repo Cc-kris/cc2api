@@ -74,6 +74,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return nil, fmt.Errorf("missing model in request")
 	}
+	ctx = upstreamErrorModelContext(ctx, []string{originalModel})
 	clientStream := gjson.GetBytes(body, "stream").Bool()
 
 	// 1b. Extract service tier from the raw body before any transformation.

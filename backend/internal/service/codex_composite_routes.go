@@ -534,11 +534,6 @@ func hasOpenAISeriesPrefix(model string) bool {
 }
 
 func isConcreteRequestPlatform(platform string) bool {
-	switch platform {
-	case PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
-		PlatformKimi, PlatformZhipu, PlatformDeepSeek:
-		return true
-	default:
-		return false
-	}
+	spec, ok := domain.LookupPlatform(platform)
+	return ok && spec.Gateway != domain.PlatformGatewayNone
 }

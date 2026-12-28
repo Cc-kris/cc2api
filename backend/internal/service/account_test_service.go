@@ -598,8 +598,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	ctx := c.Request.Context()
 	mode = normalizeAccountTestMode(mode)
 
-	// Default to openai.DefaultTestModel for OpenAI testing
-	testModelID := modelID
+	// Default to provider profile test model (e.g., Cline / Command Code) or openai.DefaultTestModel.
+	testModelID := strings.TrimSpace(modelID)
+	if testModelID == "" {
+		testModelID = account.providerDefaultTestModel()
+	}
 	if testModelID == "" {
 		testModelID = openai.DefaultTestModel
 	}
@@ -650,27 +653,41 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		apiURL = chatgptCodexAPIURL
 	} else if account.Type == "apikey" {
 		// API Key - use Platform API
-		authToken = account.GetOpenAIApiKey()
+		authToken = account.GetOpenAIProtocolAPIKey()
 		if authToken == "" {
 			return s.sendErrorAndEnd(c, "No API key available")
 		}
 
-		probeProtocol := account.GetOpenAIAPIProtocol()
-		if probeProtocol == OpenAIAPIProtocolResponses && account.Platform != PlatformDeepSeek &&
-			!account.UsesNativeResponsesForDomesticProvider() {
-			// Domestic accounts without native Responses support use the
-			// configured Chat endpoint, matching the gateway bridge.
-			probeProtocol = OpenAIAPIProtocolChat
-		}
-		if probeProtocol == OpenAIAPIProtocolAdaptive {
-			if account.UsesNativeResponsesForDomesticProvider() {
-				probeProtocol = OpenAIAPIProtocolResponses
-			} else if !account.IsOpenAICompatible() && openai_compat.ShouldUseResponsesAPI(account.Extra) {
-				probeProtocol = OpenAIAPIProtocolResponses
-			} else if account.Platform == PlatformOpenAI && openai_compat.ShouldUseResponsesAPI(account.Extra) {
-				probeProtocol = OpenAIAPIProtocolResponses
+		var probeProtocol string
+		if account.routesByModel() {
+			// 按模型分流的多模型聚合平台（如 Command Code）：与网关同一判定（含上游模型目录）；
+			// 测试没有入站协议，取模型的首选协议。
+			if s.openaiGatewayService != nil {
+				probeProtocol = s.openaiGatewayService.resolveUpstreamProtocolFor(ctx, account, "", testModelID)
 			} else {
+				probeProtocol = account.resolveModelRoutedProtocol(testModelID)
+			}
+		} else {
+			probeProtocol = account.GetOpenAIAPIProtocol()
+			if probeProtocol == OpenAIAPIProtocolResponses && account.Platform != PlatformDeepSeek &&
+				!account.UsesNativeResponsesForDomesticProvider() {
+				// Domestic accounts without native Responses support use the
+				// configured Chat endpoint, matching the gateway bridge.
 				probeProtocol = OpenAIAPIProtocolChat
+			}
+			if probeProtocol == OpenAIAPIProtocolAdaptive {
+				if account.RoutesProtocolByInbound() && !account.IsCNProvider() {
+					// 单一端点/按入站分流的非国产多协议供应商（如 Cline）按 profile 支持能力选择端点。
+					probeProtocol = OpenAIAPIProtocolChat
+				} else if account.UsesNativeResponsesForDomesticProvider() {
+					probeProtocol = OpenAIAPIProtocolResponses
+				} else if !account.IsOpenAICompatible() && openai_compat.ShouldUseResponsesAPI(account.Extra) {
+					probeProtocol = OpenAIAPIProtocolResponses
+				} else if account.Platform == PlatformOpenAI && openai_compat.ShouldUseResponsesAPI(account.Extra) {
+					probeProtocol = OpenAIAPIProtocolResponses
+				} else {
+					probeProtocol = OpenAIAPIProtocolChat
+				}
 			}
 		}
 		baseURL := account.GetOpenAIBaseURLForProtocol(probeProtocol)
