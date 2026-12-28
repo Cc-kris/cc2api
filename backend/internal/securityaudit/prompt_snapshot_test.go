@@ -64,6 +64,22 @@ func TestSnapshotFullPromptKeepsUnredactedText(t *testing.T) {
 	require.Equal(t, snapshot.FullPrompt, snapshot.Redacted().FullPrompt)
 }
 
+func TestSnapshotSuppressExcerptClearsPersistedPromptText(t *testing.T) {
+	const secretTTS = "SPOKEN_TTS_SECRET_TEXT_MUST_NOT_PERSIST"
+	body := `{"messages":[{"role":"user","content":"` + secretTTS + `"}]}`
+	snapshot, err := ExtractPromptSnapshot(Request{
+		Protocol:        "openai_chat_completions",
+		Body:            []byte(body),
+		SuppressExcerpt: true,
+	})
+	require.NoError(t, err)
+	require.Contains(t, snapshot.ScanText, secretTTS, "moderation scanning must still receive the spoken text")
+	require.NotEmpty(t, snapshot.PromptHash)
+	require.Empty(t, snapshot.RedactedPreview, "persisted preview must be empty when SuppressExcerpt is true")
+	require.Empty(t, snapshot.FullPrompt, "persisted full prompt must be empty when SuppressExcerpt is true")
+	require.Empty(t, snapshot.Redacted().FullPrompt)
+}
+
 func TestBuildFullPromptStripsNULAndTruncates(t *testing.T) {
 	require.Equal(t, "abcd", BuildFullPrompt("ab\x00cd", 0))
 	long := strings.Repeat("长", DefaultFullPromptMaxRunes+10)

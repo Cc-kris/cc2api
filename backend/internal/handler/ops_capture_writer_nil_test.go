@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,7 @@ func TestOpsCaptureWriter_NilAndReleasedGuardsNoPanic(t *testing.T) {
 		require.Error(t, err)
 		_, err = nilWriter.WriteString("hello")
 		require.Error(t, err)
+		require.Error(t, nilWriter.SetReadDeadline(time.Now().Add(time.Second)))
 		require.Nil(t, nilWriter.capturedBytes())
 	})
 
@@ -55,6 +57,7 @@ func TestOpsCaptureWriter_NilAndReleasedGuardsNoPanic(t *testing.T) {
 		require.Error(t, err)
 		_, err = w.WriteString("after release")
 		require.Error(t, err)
+		require.Error(t, w.SetReadDeadline(time.Now().Add(time.Second)))
 		require.Nil(t, w.capturedBytes())
 	})
 }

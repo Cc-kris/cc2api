@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -144,4 +146,44 @@ func buildGrokMediaURL(account *Account, cfg *config.Config, endpoint GrokMediaE
 	default:
 		return "", fmt.Errorf("unsupported grok media endpoint: %s", endpoint)
 	}
+}
+
+// buildGrokVoiceURL returns the official xAI Voice API endpoint on api.x.ai.
+// Voice HTTP (/tts, /stt, /custom-voices) and WS (/realtime) are fixed to
+// xai.DefaultBaseURL (https://api.x.ai/v1); CLI proxy, regional, and custom
+// base_url values always fall back to the official api.x.ai host while account
+// proxy configuration continues to apply independently.
+func buildGrokVoiceURL(account *Account, _ *config.Config, endpoint string) (string, error) {
+	if account == nil || !account.IsGrok() {
+		return "", fmt.Errorf("grok account is required")
+	}
+	switch account.Type {
+	case AccountTypeOAuth, AccountTypeAPIKey:
+	default:
+		return "", fmt.Errorf("unsupported grok account type: %s", account.Type)
+	}
+	validated, err := xai.ValidateTrustedBaseURL(xai.DefaultBaseURL)
+	if err != nil {
+		return "", err
+	}
+	ep := strings.Trim(strings.TrimSpace(endpoint), "/")
+	if ep == "" {
+		return "", fmt.Errorf("voice endpoint is required")
+	}
+	parts := strings.Split(ep, "/")
+	encoded := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" || part == "." || part == ".." || strings.ContainsAny(part, "?#\\") {
+			return "", fmt.Errorf("invalid voice endpoint path")
+		}
+		encoded = append(encoded, url.PathEscape(part))
+	}
+	parsedBase, err := url.Parse(validated)
+	if err != nil {
+		return "", err
+	}
+	baseRaw := parsedBase.EscapedPath()
+	parsedBase.Path = strings.TrimRight(parsedBase.Path, "/") + "/" + strings.Join(parts, "/")
+	parsedBase.RawPath = strings.TrimRight(baseRaw, "/") + "/" + strings.Join(encoded, "/")
+	return parsedBase.String(), nil
 }

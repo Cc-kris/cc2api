@@ -352,6 +352,8 @@ const (
 	InflightEstimateImage
 	// InflightEstimateVideo 视频生成：按秒 × 条数。
 	InflightEstimateVideo
+	// InflightEstimateAudio Grok Voice 音频（realtime/tts/stt）：按分组音频单价或默认价。
+	InflightEstimateAudio
 )
 
 // InflightEstimateRequest 单请求估算输入。
@@ -375,6 +377,9 @@ type InflightEstimateRequest struct {
 	// 视频：分辨率与时长（秒）。
 	VideoResolution      string
 	VideoDurationSeconds int
+	// 音频：模式（realtime/tts/stt）与单位数（分钟 / 百万字符 / 小时）。
+	AudioMode  string
+	AudioUnits float64
 }
 
 // inflightSyntheticUsage 是喂给 RecordUsage 计费函数的合成用量。
@@ -387,6 +392,8 @@ type inflightSyntheticUsage struct {
 	VideoCount           int
 	VideoResolution      string
 	VideoDurationSeconds int
+	AudioMode            string
+	AudioUnits           float64
 }
 
 // inflightRates 与 RecordUsage 同源的倍率（用户专属倍率优先，分组兜底，系统默认最后）。
@@ -511,6 +518,11 @@ func (e inflightCostEstimator) syntheticUsages(req InflightEstimateRequest) []in
 	sizes := []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K}
 	var out []inflightSyntheticUsage
 	switch req.Kind {
+	case InflightEstimateAudio:
+		out = append(out, inflightSyntheticUsage{
+			AudioMode:  req.AudioMode,
+			AudioUnits: req.AudioUnits,
+		})
 	case InflightEstimateVideo:
 		out = append(out, inflightSyntheticUsage{
 			Tokens:               UsageTokens{InputTokens: inputTokens},
@@ -561,7 +573,7 @@ func (e inflightCostEstimator) salesPricingV2Active(ctx context.Context) bool {
 
 // v2Cost 构造合成 UsageLog，调用 RecordUsage 在销售定价 v2 下使用的同一个函数。
 func (e inflightCostEstimator) v2Cost(ctx context.Context, apiKey *APIKey, model string, rates inflightRates, usage inflightSyntheticUsage) (float64, bool) {
-	if e.resolver == nil || e.billing == nil || apiKey == nil {
+	if e.resolver == nil || e.billing == nil || apiKey == nil || usage.AudioMode != "" {
 		return 0, false
 	}
 	log := &UsageLog{
@@ -783,6 +795,12 @@ func (s *OpenAIGatewayService) inflightLegacyCost(ctx context.Context, apiKey *A
 		VideoCount:           usage.VideoCount,
 		VideoResolution:      usage.VideoResolution,
 		VideoDurationSeconds: usage.VideoDurationSeconds,
+	}
+	if usage.AudioMode != "" {
+		result.AudioUsage = &AudioUsage{
+			Mode:            usage.AudioMode,
+			DurationOrUnits: usage.AudioUnits,
+		}
 	}
 	tier := strings.TrimSpace(usage.ServiceTier)
 	if tier != "" {

@@ -648,6 +648,17 @@ func (w *opsCaptureWriter) Pusher() http.Pusher {
 	return nil
 }
 
+// SetReadDeadline forwards ResponseController.SetReadDeadline through the
+// pooled capture wrapper while preserving its generation-checked lease.
+func (w *opsCaptureWriter) SetReadDeadline(deadline time.Time) error {
+	rw, s := w.begin()
+	if rw == nil {
+		return errOpsWriterReleased
+	}
+	defer s.pending.Done()
+	return http.NewResponseController(rw).SetReadDeadline(deadline)
+}
+
 // OpsErrorLoggerMiddleware records error responses (status >= 400) into ops_error_logs.
 //
 // Notes:

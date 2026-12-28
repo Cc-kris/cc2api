@@ -334,3 +334,55 @@ func TestGrokBillingURLFollowsAccountBaseURL(t *testing.T) {
 		require.EqualError(t, err, "invalid base url: base URL rejected by URL security policy")
 	})
 }
+
+func TestBuildGrokVoiceURL(t *testing.T) {
+	t.Run("oauth and apikey always target official api.x.ai regardless of base_url or allowlist", func(t *testing.T) {
+		t.Setenv("XAI_ALLOW_UNSAFE_URL_OVERRIDES", "true")
+		allowCfg := &config.Config{}
+		allowCfg.Security.URLAllowlist.Enabled = true
+		allowCfg.Security.URLAllowlist.UpstreamHosts = []string{"relay.example.test", "custom.voice.invalid"}
+		allowCfg.Security.URLAllowlist.AllowInsecureHTTP = true
+
+		bases := []string{
+			"",
+			xai.DefaultCLIBaseURL,
+			"https://us-west-2.api.x.ai/v1",
+			"https://relay.example.test/xai/v1",
+			"http://custom.voice.invalid/v1",
+		}
+		for _, accountType := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+			for _, base := range bases {
+				account := &Account{
+					Platform:    PlatformGrok,
+					Type:        accountType,
+					Credentials: map[string]any{"base_url": base},
+				}
+				for _, ep := range []string{"tts", "stt", "custom-voices", "realtime"} {
+					got, err := buildGrokVoiceURL(account, allowCfg, ep)
+					require.NoError(t, err, "type=%s base=%q ep=%s", accountType, base, ep)
+					require.Equal(t, xai.DefaultBaseURL+"/"+ep, got, "type=%s base=%q ep=%s", accountType, base, ep)
+				}
+			}
+		}
+	})
+
+	t.Run("escapes custom voice path segments without double-encoding and rejects invalid paths", func(t *testing.T) {
+		account := &Account{Platform: PlatformGrok, Type: AccountTypeOAuth}
+		got, err := buildGrokVoiceURL(account, nil, "custom-voices/voice 1/audio")
+		require.NoError(t, err)
+		require.Equal(t, xai.DefaultBaseURL+"/custom-voices/voice%201/audio", got)
+
+		got, err = buildGrokVoiceURL(account, nil, "custom-voices/voice%201/audio")
+		require.NoError(t, err)
+		require.Equal(t, xai.DefaultBaseURL+"/custom-voices/voice%25201/audio", got)
+
+		got, err = buildGrokVoiceURL(account, nil, "custom-voices/voice+a[1] 音/audio")
+		require.NoError(t, err)
+		require.Equal(t, xai.DefaultBaseURL+"/custom-voices/voice+a%5B1%5D%20%E9%9F%B3/audio", got)
+
+		for _, bad := range []string{"", "  ", "custom-voices/../audio", "custom-voices/./audio", "custom-voices/a?b", "custom-voices/a#b", `custom-voices/a\b`} {
+			_, err := buildGrokVoiceURL(account, nil, bad)
+			require.Error(t, err, "endpoint=%q", bad)
+		}
+	})
+}

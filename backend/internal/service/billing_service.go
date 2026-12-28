@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -1238,6 +1239,60 @@ const (
 
 // defaultOpenAIWebSearchPricePerCallUSD is independent of Grok search pricing.
 const defaultOpenAIWebSearchPricePerCallUSD = 0.01
+
+// Grok Voice 默认单价（分组列 NULL 时使用；显式配 0 表示免费）。
+const (
+	defaultAudioRealtimePricePerMin     = 0.05
+	defaultAudioTTSPricePerMillionChars = 15.0
+	defaultAudioSTTPricePerHour         = 0.10
+)
+
+type audioPriceConfig struct {
+	RealtimePerMin *float64
+	TTSPerMChars   *float64
+	STTPerHour     *float64
+}
+
+// CalculateAudioCost calculates Grok Voice audio cost for realtime (per min),
+// tts (per million chars), and stt (per hour).
+// Missing (nil) group prices fall back to official defaults; explicit 0 means free.
+func (s *BillingService) CalculateAudioCost(mode string, durationOrUnits float64, groupConfig *audioPriceConfig, rateMultiplier float64) *CostBreakdown {
+	if durationOrUnits <= 0 || math.IsNaN(durationOrUnits) || math.IsInf(durationOrUnits, 0) {
+		return &CostBreakdown{}
+	}
+	var unitPrice float64
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "realtime":
+		unitPrice = defaultAudioRealtimePricePerMin
+		if groupConfig != nil && groupConfig.RealtimePerMin != nil {
+			unitPrice = *groupConfig.RealtimePerMin
+		}
+	case "tts":
+		unitPrice = defaultAudioTTSPricePerMillionChars
+		if groupConfig != nil && groupConfig.TTSPerMChars != nil {
+			unitPrice = *groupConfig.TTSPerMChars
+		}
+	case "stt":
+		unitPrice = defaultAudioSTTPricePerHour
+		if groupConfig != nil && groupConfig.STTPerHour != nil {
+			unitPrice = *groupConfig.STTPerHour
+		}
+	default:
+		return &CostBreakdown{}
+	}
+	if unitPrice <= 0 || math.IsNaN(unitPrice) || math.IsInf(unitPrice, 0) {
+		return &CostBreakdown{}
+	}
+	if rateMultiplier < 0 || math.IsNaN(rateMultiplier) || math.IsInf(rateMultiplier, 0) {
+		rateMultiplier = 0
+	}
+	total := unitPrice * durationOrUnits
+	return &CostBreakdown{
+		TotalCost:   total,
+		ActualCost:  total * rateMultiplier,
+		BillingMode: string(BillingModePerRequest),
+	}
+}
 
 // CalculateWebSearchCost 计算 OpenAI 网页搜索（alpha/search）按次费用。
 // callCount: 显式搜索调用次数（上游 usage 字段不参与计费）。

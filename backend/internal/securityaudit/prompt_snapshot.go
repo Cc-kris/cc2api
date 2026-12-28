@@ -21,7 +21,37 @@ var (
 	phonePattern  = regexp.MustCompile(`(?:\+?\d[\d\s().-]{8,}\d)`)
 )
 
-const promptAuditPrioritySeparator = "\x00SUB2API_PROMPT_AUDIT_PRIORITY_END\x00"
+const (
+	promptAuditPrioritySeparator     = "\x00SUB2API_PROMPT_AUDIT_PRIORITY_END\x00"
+	promptAuditSuppressExcerptPrefix = "\x00SUB2API_PROMPT_AUDIT_SUPPRESS_EXCERPT\x00"
+)
+
+func encodePromptAuditPayload(scanText string, suppressExcerpt bool) string {
+	if !suppressExcerpt {
+		return scanText
+	}
+	return promptAuditSuppressExcerptPrefix + scanText
+}
+
+func decodePromptAuditPayload(raw string) (string, bool) {
+	if trimmed, ok := strings.CutPrefix(raw, promptAuditSuppressExcerptPrefix); ok {
+		return trimmed, true
+	}
+	return raw, false
+}
+
+// isExcerptSuppressedEndpoint provides rolling-upgrade fallback protection for
+// endpoints whose spoken/audio payload must never be persisted (such as Grok
+// TTS `/tts`, `/v1/tts`, `/xai/v1/tts`), even for legacy queued jobs created
+// before the payload suppress marker existed.
+func isExcerptSuppressedEndpoint(endpoint string) bool {
+	path := strings.TrimSpace(endpoint)
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		path = path[:idx]
+	}
+	path = strings.ToLower(strings.TrimRight(strings.TrimSpace(path), "/"))
+	return path == "tts" || path == "/tts" || strings.HasSuffix(path, "/tts")
+}
 
 type promptSegment struct {
 	text string
@@ -59,15 +89,23 @@ func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, er
 	if stage == "" {
 		stage = "http"
 	}
+	suppressExcerpt := req.SuppressExcerpt || isExcerptSuppressedEndpoint(req.Endpoint)
+	redactedPreview := BuildPromptPreview(metadataText, DefaultPromptPreviewMaxRunes)
+	fullPrompt := BuildFullPrompt(metadataText, DefaultFullPromptMaxRunes)
+	if suppressExcerpt {
+		redactedPreview = ""
+		fullPrompt = ""
+	}
 	return PromptSnapshot{
 		RequestID: req.RequestID, UserID: req.UserID, UsernameSnapshot: req.Username,
 		UserEmailSnapshot: req.UserEmail, APIKeyID: req.APIKeyID, APIKeyNameSnapshot: req.APIKeyName,
 		GroupID: cloneInt64Ptr(req.GroupID), GroupName: req.GroupName, Provider: req.Provider,
 		Endpoint: req.Endpoint, Protocol: req.Protocol, Model: req.Model,
-		PromptHash: hex.EncodeToString(digest[:]), RedactedPreview: BuildPromptPreview(metadataText, DefaultPromptPreviewMaxRunes),
-		FullPrompt:   BuildFullPrompt(metadataText, DefaultFullPromptMaxRunes),
-		PromptLength: utf8.RuneCountInString(metadataText), MessageCount: len(segments), Stage: stage,
-		ScanText: scanText,
+		PromptHash: hex.EncodeToString(digest[:]), RedactedPreview: redactedPreview,
+		FullPrompt:      fullPrompt,
+		PromptLength:    utf8.RuneCountInString(metadataText), MessageCount: len(segments), Stage: stage,
+		SuppressExcerpt: suppressExcerpt,
+		ScanText:        scanText,
 	}, nil
 }
 

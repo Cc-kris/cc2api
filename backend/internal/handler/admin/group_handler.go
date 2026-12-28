@@ -326,6 +326,9 @@ type CreateGroupRequest struct {
 	VideoPrice720P                  *float64             `json:"video_price_720p"`
 	VideoPrice1080P                 *float64             `json:"video_price_1080p"`
 	VideoModelPrices                videoModelPriceField `json:"video_model_prices"`
+	AudioRealtimePricePerMin        *float64             `json:"audio_realtime_price_per_min"`
+	AudioTtsPricePerMillionChars    *float64             `json:"audio_tts_price_per_million_chars"`
+	AudioSttPricePerHour            *float64             `json:"audio_stt_price_per_hour"`
 	ClaudeCodeOnly                  bool                 `json:"claude_code_only"`
 	FallbackGroupID                 *int64               `json:"fallback_group_id"`
 	FallbackGroupIDOnInvalidRequest *int64               `json:"fallback_group_id_on_invalid_request"`
@@ -402,6 +405,9 @@ type UpdateGroupRequest struct {
 	VideoPrice720P                  *float64             `json:"video_price_720p"`
 	VideoPrice1080P                 *float64             `json:"video_price_1080p"`
 	VideoModelPrices                videoModelPriceField `json:"video_model_prices"`
+	AudioRealtimePricePerMin        *float64             `json:"audio_realtime_price_per_min"`
+	AudioTtsPricePerMillionChars    *float64             `json:"audio_tts_price_per_million_chars"`
+	AudioSttPricePerHour            *float64             `json:"audio_stt_price_per_hour"`
 	ClaudeCodeOnly                  *bool                `json:"claude_code_only"`
 	FallbackGroupID                 *int64               `json:"fallback_group_id"`
 	FallbackGroupIDOnInvalidRequest *int64               `json:"fallback_group_id_on_invalid_request"`
@@ -593,6 +599,9 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,
 		VideoModelPrices:                req.VideoModelPrices,
+		AudioRealtimePricePerMin:        req.AudioRealtimePricePerMin,
+		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars,
+		AudioSTTPricePerHour:            req.AudioSttPricePerHour,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
@@ -710,6 +719,9 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		VideoPrice720P:                  req.VideoPrice720P,
 		VideoPrice1080P:                 req.VideoPrice1080P,
 		VideoModelPrices:                req.VideoModelPrices,
+		AudioRealtimePricePerMin:        req.AudioRealtimePricePerMin,
+		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars,
+		AudioSTTPricePerHour:            req.AudioSttPricePerHour,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
