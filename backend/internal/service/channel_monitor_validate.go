@@ -61,6 +61,10 @@ func monitorAccountQuotaCapability(account *Account) error {
 		if account.Platform == PlatformZhipu || account.Platform == PlatformMiniMax {
 			return ErrChannelMonitorAccountNotSupportable
 		}
+	case PlatformOpenCodeGo:
+		if !account.IsOpenCodeGoPlan() {
+			return ErrChannelMonitorAccountNotSupportable
+		}
 	case PlatformAnthropic:
 		if account.Type != AccountTypeOAuth && account.Type != AccountTypeSetupToken {
 			return ErrChannelMonitorAccountNotSupportable

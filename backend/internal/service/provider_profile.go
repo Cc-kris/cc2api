@@ -232,6 +232,30 @@ var providerProfiles = map[string]*ProviderProfile{
 			},
 		},
 	},
+	PlatformOpenCodeGo: {
+		Platform:         PlatformOpenCodeGo,
+		DefaultMode:      AccountModeGo,
+		Routing:          ProviderRoutingByModel,
+		DefaultTestModel: DefaultOpenCodeGoTestModel,
+		Modes: map[string]ProviderEndpoints{
+			AccountModeGo: {
+				BaseURLs: map[string]string{
+					APIProtocolChatCompletions: DefaultOpenCodeGoBaseURL,
+					APIProtocolResponses:       DefaultOpenCodeGoBaseURL,
+					APIProtocolAnthropic:       DefaultOpenCodeGoAnthropicBaseURL,
+				},
+				ProtocolRules: DefaultOpenCodeGoProtocolRules(),
+			},
+			AccountModeZen: {
+				BaseURLs: map[string]string{
+					APIProtocolChatCompletions: DefaultOpenCodeZenBaseURL,
+					APIProtocolResponses:       DefaultOpenCodeZenBaseURL,
+					APIProtocolAnthropic:       DefaultOpenCodeZenAnthropicBaseURL,
+				},
+				ProtocolRules: DefaultOpenCodeZenProtocolRules(),
+			},
+		},
+	},
 }
 
 // LookupProviderProfile 返回 platform 对应的多协议供应商 profile；非此类平台返回 nil。
@@ -263,6 +287,9 @@ func (a *Account) providerProfile() *ProviderProfile {
 func (a *Account) providerAccountMode() string {
 	if a == nil {
 		return ""
+	}
+	if a.IsOpenCodeGo() {
+		return a.GetOpenCodeAccountMode()
 	}
 	if a.IsCNProvider() {
 		return a.GetAccountMode()

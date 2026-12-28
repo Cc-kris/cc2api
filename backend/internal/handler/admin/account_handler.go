@@ -76,6 +76,7 @@ type AccountHandler struct {
 	rpmCache                service.RPMCache
 	tokenCacheInvalidator   service.TokenCacheInvalidator
 	claudeResetCredits      claudeResetReader
+	opencodeGoUsage         *service.OpenCodeGoUsageService
 	cfg                     *config.Config
 }
 
@@ -83,6 +84,12 @@ func (h *AccountHandler) SetGrokServices(oauth service.GrokOAuthTokenService, pr
 	if h != nil {
 		h.grokOAuthService = oauth
 		h.grokImportProber = prober
+	}
+}
+
+func (h *AccountHandler) SetOpenCodeGoUsageService(svc *service.OpenCodeGoUsageService) {
+	if h != nil {
+		h.opencodeGoUsage = svc
 	}
 }
 
@@ -328,6 +335,16 @@ func (h *AccountHandler) List(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if h.opencodeGoUsage != nil && len(accounts) > 0 {
+		accountPointers := make([]*service.Account, len(accounts))
+		for i := range accounts {
+			accountPointers[i] = &accounts[i]
+		}
+		if err := h.opencodeGoUsage.ResolveOpenCodeGoUsageAccounts(c.Request.Context(), accountPointers); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 
 	// Get current concurrency counts for all accounts
@@ -640,6 +657,12 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if h.opencodeGoUsage != nil {
+		if err := h.opencodeGoUsage.ResolveOpenCodeGoUsageAccounts(c.Request.Context(), []*service.Account{account}); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 
 	result := h.buildAccountResponseWithRuntime(c.Request.Context(), account)

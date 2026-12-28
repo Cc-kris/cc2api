@@ -204,7 +204,9 @@ func (s *OpenAIGatewayService) sendNativeAnthropicUpstreamRequest(
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
+	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, payload)
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()

@@ -206,15 +206,17 @@ var providerAdapters = map[string]providerAdapter{
 		},
 		textPath: "candidates.0.content.parts.0.text",
 	},
-	MonitorProviderKimi:     providerOpenAICompatibleAdapter,
-	MonitorProviderZhipu:    providerOpenAICompatibleAdapter,
-	MonitorProviderDeepSeek: providerOpenAICompatibleAdapter,
-	MonitorProviderMiniMax:  providerOpenAICompatibleAdapter,
+	MonitorProviderKimi:       providerOpenAICompatibleAdapter,
+	MonitorProviderZhipu:      providerOpenAICompatibleAdapter,
+	MonitorProviderDeepSeek:   providerOpenAICompatibleAdapter,
+	MonitorProviderMiniMax:    providerOpenAICompatibleAdapter,
+	MonitorProviderOpenCodeGo: providerOpenAICompatibleAdapter,
 }
 
 var supportedMonitorProviders = map[string]struct{}{
 	MonitorProviderOpenAI: {}, MonitorProviderAnthropic: {}, MonitorProviderGemini: {}, MonitorProviderGrok: {},
 	MonitorProviderAntigravity: {}, MonitorProviderKimi: {}, MonitorProviderZhipu: {}, MonitorProviderDeepSeek: {}, MonitorProviderMiniMax: {},
+	MonitorProviderOpenCodeGo: {},
 }
 
 //nolint:gochecknoglobals // 适配器表是只读静态数据，初始化后不变更。

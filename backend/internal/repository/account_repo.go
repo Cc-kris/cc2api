@@ -107,7 +107,7 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, nil))).
+		SetExtra(normalizeJSONMap(stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(account.Extra, nil)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -190,7 +190,7 @@ func (r *accountRepository) CreateWithUpstreamMultiplierAudit(ctx context.Contex
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeManagedCatalogExtra(account.Extra, nil))).
+		SetExtra(normalizeJSONMap(stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(account.Extra, nil)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -440,7 +440,7 @@ func (r *accountRepository) UpdateAccountWithUpstreamMultiplierAudit(
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeAccountExtraForUpdate(account.Extra, current.Extra))).
+		SetExtra(normalizeJSONMap(mergeOpenCodeGoManagedExtraForUpdate(account, current, mergeAccountExtraForUpdate(account.Extra, current.Extra)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -955,10 +955,12 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 		defer func() { _ = tx.Rollback() }()
 		client = tx.Client()
 	}
-	// Preserve sync-owned JSON under the same row lock as the edit. A
-	// service-level merge from the pre-edit read can still race catalog CAS.
+	// Preserve sync-owned JSON and OpenCode managed usage state under the same
+	// row lock as the edit. A service-level merge from the pre-edit read can
+	// still race catalog CAS or concurrent usage refresh writes.
 	current, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).
-		Select(dbaccount.FieldExtra).ForUpdate().Only(ctx)
+		Select(dbaccount.FieldPlatform, dbaccount.FieldType, dbaccount.FieldCredentials, dbaccount.FieldProxyID, dbaccount.FieldExtra).
+		ForUpdate().Only(ctx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
 	}
@@ -968,7 +970,7 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(account.Credentials))).
-		SetExtra(normalizeJSONMap(mergeAccountExtraForUpdate(account.Extra, current.Extra))).
+		SetExtra(normalizeJSONMap(mergeOpenCodeGoManagedExtraForUpdate(account, current, mergeAccountExtraForUpdate(account.Extra, current.Extra)))).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -1143,15 +1145,57 @@ func (r *accountRepository) SaveOAuthCredentials(ctx context.Context, existing *
 }
 
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
-	_, err := r.client.Account.UpdateOneID(id).
-		SetCredentials(normalizeJSONMap(service.SanitizeStoredCredentials(credentials))).
-		Save(ctx)
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.UpdateCredentials(ctx, id, credentials)
+	}
+	normalized := normalizeJSONMap(service.SanitizeStoredCredentials(credentials))
+	payload, err := json.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	res, err := clientFromContext(ctx, r.client).ExecContext(ctx, updateAccountCredentialsSQL, string(payload), id)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrAccountNotFound
 	}
 	r.syncSchedulerAccountSnapshot(ctx, id)
 	return nil
 }
+
+const updateAccountCredentialsSQL = `
+	UPDATE accounts
+	SET
+		credentials = $1::jsonb,
+		extra = CASE
+			WHEN type = 'apikey'
+				AND credentials IS DISTINCT FROM $1::jsonb
+				AND (
+					(platform = 'opencode_go'
+						AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true))
+					OR (platform IN (` + opencodeGoUsageMountPlatformsSQL + `)
+						AND ` + opencodeGoBaseURLMatchSQLPrefix + `credentials ->> 'base_url'` + opencodeGoBaseURLMatchSQLSuffix + `)
+				)
+				AND (
+					credentials -> 'api_key' IS DISTINCT FROM $1::jsonb -> 'api_key'
+					OR (platform = 'opencode_go'
+						AND COALESCE(btrim($1::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE)
+					OR (platform IN (` + opencodeGoUsageMountPlatformsSQL + `)
+						AND (` + opencodeGoBaseURLMatchSQLPrefix + `$1::jsonb ->> 'base_url'` + opencodeGoBaseURLMatchSQLSuffix + `) IS NOT TRUE)
+				)
+			THEN COALESCE(extra, '{}'::jsonb)
+				- 'opencode_go_usage_auto_refresh'
+				- 'opencode_go_usage_snapshot'
+			ELSE extra
+		END,
+		updated_at = NOW()
+	WHERE id = $2 AND deleted_at IS NULL
+`
 
 func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
@@ -2742,7 +2786,7 @@ const restoreProxyFromFallbackOriginSQL = `
 			SET proxy_id = $1::bigint,
 				proxy_fallback_origin_id = NULL,
 				extra = CASE WHEN a.type = $7::text AND a.proxy_id IS DISTINCT FROM $1::bigint
-					THEN COALESCE(a.extra, '{}'::jsonb) - $8::text
+					THEN COALESCE(a.extra, '{}'::jsonb) - $8::text - 'opencode_go_usage_snapshot'
 					ELSE a.extra END,
 				updated_at = NOW()
 			WHERE a.id = $2::bigint
@@ -2871,7 +2915,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.UpdateExtra(ctx, id, updates)
 	}
-	updates = mergeManagedCatalogExtra(updates, nil)
+	updates = stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(updates, nil))
 	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
 	if len(updates) == 0 {
 		return nil
@@ -3024,6 +3068,62 @@ func mergeAccountExtraForUpdate(incoming, current map[string]any) map[string]any
 	return incoming
 }
 
+func stripOpenCodeGoManagedExtra(incoming map[string]any) map[string]any {
+	if incoming == nil {
+		return nil
+	}
+	_, hasAuto := incoming[service.OpenCodeGoUsageAutoRefreshExtraKey]
+	_, hasSnapshot := incoming[service.OpenCodeGoUsageSnapshotExtraKey]
+	if !hasAuto && !hasSnapshot {
+		return incoming
+	}
+	extra := maps.Clone(incoming)
+	delete(extra, service.OpenCodeGoUsageAutoRefreshExtraKey)
+	delete(extra, service.OpenCodeGoUsageSnapshotExtraKey)
+	return extra
+}
+
+// mergeOpenCodeGoManagedExtraForUpdate enforces the OpenCode Go managed usage
+// state matrix under the UPDATE row lock:
+//   - client-supplied managed keys are always stripped first;
+//   - when group identity is unchanged and the updated row remains eligible,
+//     auto_refresh is backfilled from the locked DB row, and snapshot is
+//     backfilled iff proxy_id is also unchanged;
+//   - when group identity changes or eligibility is lost, both keys are cleared.
+func mergeOpenCodeGoManagedExtraForUpdate(account *service.Account, current *dbent.Account, merged map[string]any) map[string]any {
+	extra := stripOpenCodeGoManagedExtra(merged)
+	if account == nil || current == nil || !service.IsOpenCodeGoUsageAccount(account) {
+		return extra
+	}
+	oldAccount := &service.Account{
+		Platform:    current.Platform,
+		Type:        current.Type,
+		Credentials: current.Credentials,
+		ProxyID:     current.ProxyID,
+	}
+	if !service.OpenCodeGoUsageGroupIdentityEqual(oldAccount, account) {
+		return extra
+	}
+	autoVal, hasAuto := current.Extra[service.OpenCodeGoUsageAutoRefreshExtraKey]
+	proxyUnchanged := (current.ProxyID == nil && account.ProxyID == nil) ||
+		(current.ProxyID != nil && account.ProxyID != nil && *current.ProxyID == *account.ProxyID)
+	snapVal, hasSnap := current.Extra[service.OpenCodeGoUsageSnapshotExtraKey]
+	if !hasAuto && (!proxyUnchanged || !hasSnap) {
+		return extra
+	}
+	out := maps.Clone(extra)
+	if out == nil {
+		out = make(map[string]any, 2)
+	}
+	if hasAuto {
+		out[service.OpenCodeGoUsageAutoRefreshExtraKey] = autoVal
+	}
+	if proxyUnchanged && hasSnap {
+		out[service.OpenCodeGoUsageSnapshotExtraKey] = snapVal
+	}
+	return out
+}
+
 func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (string, []any, bool, error) {
 	if len(ids) == 0 {
 		return "", nil, false, nil
@@ -3038,12 +3138,16 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 		args = append(args, *updates.Name)
 		idx++
 	}
+	proxyChangedExpr := ""
 	if updates.ProxyID != nil {
 		// 0 表示清除代理（前端发送 0 而不是 null 来表达清除意图）
 		if *updates.ProxyID == 0 {
 			setClauses = append(setClauses, "proxy_id = NULL")
+			proxyChangedExpr = "proxy_id IS NOT NULL"
 		} else {
-			setClauses = append(setClauses, "proxy_id = $"+itoa(idx))
+			proxyPlaceholder := "$" + itoa(idx)
+			setClauses = append(setClauses, "proxy_id = "+proxyPlaceholder)
+			proxyChangedExpr = "proxy_id IS DISTINCT FROM " + proxyPlaceholder + "::bigint"
 			args = append(args, *updates.ProxyID)
 			idx++
 		}
@@ -3083,40 +3187,88 @@ func buildAccountBulkUpdateSQL(ids []int64, updates service.AccountBulkUpdate) (
 		idx++
 	}
 	// JSONB 需要合并而非覆盖，使用 raw SQL 保持旧行为。
-	if credentials := service.SanitizeStoredCredentials(updates.Credentials); len(credentials) > 0 {
+	credentialPlaceholder := ""
+	credentials := service.SanitizeStoredCredentials(updates.Credentials)
+	if len(credentials) > 0 {
 		payload, err := json.Marshal(credentials)
 		if err != nil {
 			return "", nil, false, err
 		}
-		setClauses = append(setClauses, "credentials = COALESCE(credentials, '{}'::jsonb) || $"+itoa(idx)+"::jsonb")
+		credentialPlaceholder = "$" + itoa(idx)
+		setClauses = append(setClauses, "credentials = COALESCE(credentials, '{}'::jsonb) || "+credentialPlaceholder+"::jsonb")
 		args = append(args, payload)
 		idx++
+	}
+	// OpenCode Go 身份清理：组身份（api_key / 挂载平台 base_url / opencode_go
+	// account_mode 转 zen）变更时清除开关与快照；仅代理变更时清除快照保留开关。
+	opencodeOldBaseURL := opencodeGoBaseURLMatchSQLPrefix + "credentials ->> 'base_url'" + opencodeGoBaseURLMatchSQLSuffix
+	opencodeOldUsageIdentity := "((platform = 'opencode_go' AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true))" +
+		" OR (platform IN (" + opencodeGoUsageMountPlatformsSQL + ") AND " + opencodeOldBaseURL + "))"
+	opencodeEligibleAccount := "type = 'apikey' AND " + opencodeOldUsageIdentity
+	opencodeGroupIdentityChanges := make([]string, 0, 3)
+	if credentialPlaceholder != "" {
+		if _, ok := credentials["api_key"]; ok {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges,
+				opencodeOldUsageIdentity+" AND credentials -> 'api_key' IS DISTINCT FROM "+credentialPlaceholder+"::jsonb -> 'api_key'")
+		}
+		if _, ok := credentials["base_url"]; ok {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges,
+				"platform IN ("+opencodeGoUsageMountPlatformsSQL+") AND "+opencodeOldBaseURL+
+					" AND ("+opencodeGoBaseURLMatchSQLPrefix+credentialPlaceholder+"::jsonb ->> 'base_url'"+opencodeGoBaseURLMatchSQLSuffix+") IS NOT TRUE")
+		}
+		if _, ok := credentials["account_mode"]; ok {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges,
+				"platform = 'opencode_go' AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true)"+
+					" AND COALESCE(btrim("+credentialPlaceholder+"::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE")
+		}
+	}
+	opencodeGroupIdentityChanged := ""
+	if len(opencodeGroupIdentityChanges) > 0 {
+		opencodeGroupIdentityChanged = "(" + opencodeEligibleAccount + " AND (" + joinClauses(opencodeGroupIdentityChanges, " OR ") + "))"
+	}
+	opencodeSnapshotIdentityChanged := ""
+	if proxyChangedExpr != "" {
+		opencodeSnapshotIdentityChanged = "(" + opencodeEligibleAccount + " AND " + proxyChangedExpr + ")"
 	}
 	// extra 只允许一条赋值：PostgreSQL 对同一列重复赋值会报
-	// "multiple assignments to same column"。调用方 extra 与指纹种子
-	// 同时存在时合并成一个 JSONB 表达式，先合并调用方 extra，再确保种子存在。
-	extraExpr := ""
-	// 防御性剥离：批量路径与 UpdateExtra 一样不允许调用方手写种子，
-	// 否则合并 SQL 会先写入该值，ensure 的 COALESCE 随后保留它。
-	if extra := mergeManagedCatalogExtra(stripCodexFingerprintSeedFromBulkExtra(updates.Extra), nil); len(extra) > 0 {
-		payload, err := json.Marshal(extra)
-		if err != nil {
-			return "", nil, false, err
+	// "multiple assignments to same column"。调用方 extra、受管清理与指纹种子
+	// 同时存在时合并成一个 JSONB 表达式。
+	extra := stripOpenCodeGoManagedExtra(mergeManagedCatalogExtra(stripCodexFingerprintSeedFromBulkExtra(updates.Extra), nil))
+	if len(extra) > 0 || opencodeGroupIdentityChanged != "" || opencodeSnapshotIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
+		baseExtra := "COALESCE(extra, '{}'::jsonb)"
+		elseExtra := "extra"
+		if len(extra) > 0 {
+			payload, err := json.Marshal(extra)
+			if err != nil {
+				return "", nil, false, err
+			}
+			baseExtra = "COALESCE(extra, '{}'::jsonb) || $" + itoa(idx) + "::jsonb"
+			elseExtra = baseExtra
+			args = append(args, payload)
+			idx++
 		}
-		extraExpr = "COALESCE(extra, '{}'::jsonb) || $" + itoa(idx) + "::jsonb"
-		args = append(args, payload)
-		idx++
-	}
-	if updates.EnsureCodexFingerprintSeed {
-		// 使用 || 操作确保种子无条件存在
-		ensure := ensureCodexFingerprintSeedSQL()
-		if extraExpr == "" {
-			extraExpr = "COALESCE(extra, '{}'::jsonb) || " + ensure
-		} else {
-			extraExpr += " || " + ensure
+		extraExpr := baseExtra
+		caseBranches := make([]string, 0, 2)
+		if opencodeGroupIdentityChanged != "" {
+			caseBranches = append(caseBranches,
+				" WHEN "+opencodeGroupIdentityChanged+" THEN ("+baseExtra+") - 'opencode_go_usage_auto_refresh' - 'opencode_go_usage_snapshot'")
 		}
-	}
-	if extraExpr != "" {
+		if opencodeSnapshotIdentityChanged != "" {
+			caseBranches = append(caseBranches,
+				" WHEN "+opencodeSnapshotIdentityChanged+" THEN ("+baseExtra+") - 'opencode_go_usage_snapshot'")
+		}
+		if len(caseBranches) > 0 {
+			extraExpr = "CASE" + strings.Join(caseBranches, "") + " ELSE " + elseExtra + " END"
+		}
+		if updates.EnsureCodexFingerprintSeed {
+			// 使用 || 操作确保种子无条件存在
+			ensure := ensureCodexFingerprintSeedSQL()
+			if len(caseBranches) > 0 && len(extra) == 0 {
+				extraExpr = "COALESCE(" + extraExpr + ", '{}'::jsonb) || " + ensure
+			} else {
+				extraExpr += " || " + ensure
+			}
+		}
 		setClauses = append(setClauses, "extra = "+extraExpr)
 	}
 

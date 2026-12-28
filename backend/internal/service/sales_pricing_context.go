@@ -197,6 +197,34 @@ func cnProviderClaudeBlocksDefaultSalesPricing(
 	return true
 }
 
+type rejectBuiltinClaudeFallbackPricingKey struct{}
+
+// WithRejectBuiltinClaudeFallbackPricing marks a billing context (used for
+// OpenCode and CN providers) so Sales Pricing legacy snapshot, shadow, and V2
+// never fall back to built-in Claude system/LiteLLM/fallback pricing when the
+// model is a claude-* name without explicit channel or group custom pricing.
+func WithRejectBuiltinClaudeFallbackPricing(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, rejectBuiltinClaudeFallbackPricingKey{}, true)
+}
+
+func shouldRejectBuiltinClaudeFallbackPricing(ctx context.Context, model string) bool {
+	if ctx == nil {
+		return false
+	}
+	reject, _ := ctx.Value(rejectBuiltinClaudeFallbackPricingKey{}).(bool)
+	return reject && strings.Contains(strings.ToLower(strings.TrimSpace(model)), "claude")
+}
+
+func isExplicitCustomSalesPricing(resolved *ResolvedPricing) bool {
+	if resolved == nil {
+		return false
+	}
+	return resolved.ExplicitChannelPrice || resolved.ExplicitGroupPrice
+}
+
 func resolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResolver, channels *ChannelService, groupID *int64, input PricingInput) (*ResolvedPricing, error) {
 	if resolver == nil {
 		return nil, errors.New("model pricing resolver is required")
@@ -220,6 +248,9 @@ func resolveUnifiedSalesPricing(ctx context.Context, resolver *ModelPricingResol
 	}
 	if resolved == nil {
 		return nil, errors.New("sales pricing is unavailable")
+	}
+	if shouldRejectBuiltinClaudeFallbackPricing(ctx, model) && !isExplicitCustomSalesPricing(resolved) {
+		return nil, ErrModelPricingUnavailable
 	}
 	resolver.ApplyGroupLongContextGate(ctx, groupID, resolved)
 	return resolved, nil
@@ -547,7 +578,7 @@ func ResolveLegacySalesPricingContext(
 	}
 	if len(settingServices) > 0 && settingServices[0] != nil && !settingServices[0].IsSalesPricingResolverEnabled(ctx) {
 		resolved := &ResolvedPricing{Mode: billingMode, Source: "system"}
-		if billingMode == BillingModeToken && billingService != nil {
+		if billingMode == BillingModeToken && billingService != nil && !shouldRejectBuiltinClaudeFallbackPricing(ctx, effectiveModel) {
 			if pricing, err := getBasePricing(effectiveModel); err == nil {
 				resolved.BasePricing = pricing
 			}
@@ -579,6 +610,9 @@ func ResolveLegacySalesPricingContext(
 			if err == nil {
 				resolved = &ResolvedPricing{Mode: BillingModeToken, BasePricing: pricing, Source: "system"}
 			}
+		}
+		if shouldRejectBuiltinClaudeFallbackPricing(ctx, effectiveModel) && !isExplicitCustomSalesPricing(resolved) {
+			resolved = &ResolvedPricing{Mode: BillingModeToken, Source: "system"}
 		}
 		if resolved == nil {
 			resolved = &ResolvedPricing{Mode: BillingModeToken, Source: "system"}

@@ -110,6 +110,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
 ) (*OpenAIForwardResult, error) {
+	rememberOpenCodeInboundBody(c, body)
 	if account.IsGrok() {
 		if account.IsGrokOAuth() {
 			if eligible, reason := grokChatResponsesBridgeEligibility(body); eligible {
@@ -146,6 +147,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	convertResponsesShape := isResponsesShape && (account.routesByModel() || account.IsAdaptiveAPIProtocol() || account.hasConfiguredProtocolRules())
 	// 上游协议统一由 resolveUpstreamProtocolForRequest 判定。
 	routingModel := upstreamRoutingModel(account, body, defaultMappedModel)
+	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
+		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
+	}
 	upstreamProtocol, routeErr := s.resolveUpstreamProtocolForRequest(ctx, account, inboundProtocol, routingModel, body)
 	if routeErr != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", routeErr.Error())

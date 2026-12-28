@@ -219,6 +219,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
+	upstreamBody = ensureDeepSeekChatReasoningPlaceholders(account, upstreamBody)
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(upstreamBody))
 	releaseUpstreamCtx()
@@ -257,7 +258,9 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletions(
 		if customUA := account.GetOpenAIUserAgent(); customUA != "" {
 			upstreamReq.Header.Set("user-agent", customUA)
 		}
+		applyOpenCodeUpstreamUserAgent(account, targetURL, upstreamReq.Header)
 		account.ApplyHeaderOverrides(upstreamReq.Header)
+		applyOpenCodeSessionHeader(c, account, targetURL, upstreamReq.Header, upstreamBody)
 	}
 
 	// 6. Send request

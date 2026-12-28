@@ -66,6 +66,7 @@ const (
 	MonitorProviderZhipu       = "zhipu"
 	MonitorProviderDeepSeek    = "deepseek"
 	MonitorProviderMiniMax     = "minimax"
+	MonitorProviderOpenCodeGo  = "opencode_go"
 	MonitorModeActive          = "active"
 	MonitorModePassive         = "passive"
 	MonitorModeQuota           = "quota"
@@ -129,7 +130,7 @@ var (
 		"CHANNEL_MONITOR_NOT_FOUND", "channel monitor not found",
 	)
 	ErrChannelMonitorInvalidProvider = infraerrors.New(http.StatusUnprocessableEntity,
-		"CHANNEL_MONITOR_INVALID_PROVIDER", "provider must be one of openai/anthropic/gemini/grok/antigravity/kimi/zhipu/deepseek/minimax",
+		"CHANNEL_MONITOR_INVALID_PROVIDER", "provider must be one of openai/anthropic/gemini/grok/antigravity/kimi/zhipu/deepseek/minimax/opencode_go",
 	)
 	ErrChannelMonitorInvalidMode = infraerrors.BadRequest(
 		"CHANNEL_MONITOR_INVALID_MODE", "channel monitor mode must be active, passive, or quota",

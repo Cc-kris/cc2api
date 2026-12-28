@@ -2933,6 +2933,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 
 	originalBody := body
+	rememberOpenCodeInboundBody(c, originalBody)
 	rememberOpenAIResponsesClientInstructions(c, body)
 	reqModel, reqStream, promptCacheKey := extractOpenAIRequestMetaFromBody(body)
 	originalModel := reqModel
@@ -2967,6 +2968,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// 上游协议统一由 resolveUpstreamProtocolForRequest 判定（按模型分流或账号配置了
 	// credentials.protocol_rules 时按映射后的模型匹配规则，并结合模型协议目录）。
 	routingModel := upstreamRoutingModel(account, body, "")
+	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
+		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
+	}
 	upstreamProtocol, routeErr := s.resolveUpstreamProtocolForRequest(ctx, account, APIProtocolResponses, routingModel, body)
 	if routeErr != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -4966,7 +4970,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
 	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body)
 	return req, nil
 }
 
@@ -6500,7 +6506,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	}
 	applyOpenAICodexBetaFeatures(c, account, req.Header)
 	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body, openCodeSessionHintBody(promptCacheKey))
 	return req, nil
 }
 
@@ -6579,6 +6587,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	canonicalModel ...string,
 ) (*OpenAIForwardResult, error) {
 	_ = canonicalModel
+	scheduleOpenCodeGoUsageActivity(s.deferredService, account)
 	body, _ := s.readUpstreamErrorBodyWithError(resp)
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
@@ -9434,7 +9443,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	hadBillingModels := len(billingModels) > 0
 	billingModels = s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
-	if account.IsCNProvider() && isClaudeModelName(billingModel) && !s.hasExplicitOpenAIModelPricing(ctx, billingModel, apiKey) && len(billingModels) > 0 {
+	if (account.IsCNProvider() || account.IsOpenCodeGo()) && isClaudeModelName(billingModel) && !s.hasExplicitOpenAIModelPricing(ctx, billingModel, apiKey) && len(billingModels) > 0 {
 		billingModel = billingModels[0]
 	}
 	serviceTier := ""
@@ -9662,6 +9671,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			// Snapshot the realized per-call/audio price. Model/channel pricing, including v2,
 			// must not replace an admitted search quote or explicit group audio charge.
 			pricingResolver, pricingSettings = nil, nil
+		}
+		if account != nil && (account.IsOpenCodeGo() || account.IsCNProvider()) {
+			salesPricingCtx = WithRejectBuiltinClaudeFallbackPricing(salesPricingCtx)
 		}
 		pricingContext, pricingErr := ResolveLegacySalesPricingContext(
 			salesPricingCtx,
@@ -9909,7 +9921,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 		return s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, billingModel, multiplier, tokens, serviceTier, true, reasoningEffort)
 	}
 	if len(billingModels) == 0 || billingModel == "" {
-		return nil, errors.New("openai usage billing model is empty")
+		return nil, fmt.Errorf("%w: openai usage billing model is empty", ErrModelPricingUnavailable)
 	}
 	if len(result.AuxiliaryUsages) > 0 {
 		mainTokens := tokens
@@ -10031,6 +10043,28 @@ func isGrokVideoUsageResult(result *OpenAIForwardResult, billingModels []string)
 		}
 	}
 	return false
+}
+
+// filterCNProviderBillingModelCandidates 过滤国产单一厂商（kimi/zhipu/deepseek/minimax）与 OpenCode 账号的
+// 计费候选模型名：claude-* 候选仅在运营者显式配置了分组/渠道定价时保留，避免无显式定价时按 Claude 原价静默出账。
+// 聚合平台（Command Code / Cline）真正提供 Claude 模型，适用默认定价，不在此过滤范围内。
+func (s *OpenAIGatewayService) filterCNProviderBillingModelCandidates(ctx context.Context, account *Account, apiKey *APIKey, candidates []string) []string {
+	if account == nil || (!account.IsCNProvider() && !account.IsOpenCodeGo()) {
+		return candidates
+	}
+	out := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(trimmed), "claude") &&
+			!s.hasExplicitOpenAIModelPricing(ctx, trimmed, apiKey) {
+			continue
+		}
+		out = append(out, candidate)
+	}
+	return out
 }
 
 func isUsagePricingUnavailableError(err error) bool {
@@ -10175,32 +10209,10 @@ func (s *OpenAIGatewayService) resolveOpenAIChannelPricing(ctx context.Context, 
 	}
 	gid := apiKey.Group.ID
 	resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid})
-	if resolved.Source == PricingSourceChannel {
+	if resolved != nil && (resolved.Source == PricingSourceChannel || resolved.Source == PricingSourceMixed) && isExplicitCustomSalesPricing(resolved) {
 		return resolved
 	}
 	return nil
-}
-
-// filterCNProviderBillingModelCandidates 过滤国产单一厂商（kimi/zhipu/deepseek）
-// 账号的计费候选模型名：claude-* 候选仅在运营者显式配置了分组/渠道定价时保留。
-// 聚合平台（Command Code / Cline）真正提供 Claude 模型，适用默认定价，不在此过滤范围内。
-func (s *OpenAIGatewayService) filterCNProviderBillingModelCandidates(ctx context.Context, account *Account, apiKey *APIKey, candidates []string) []string {
-	if account == nil || !account.IsCNProvider() {
-		return candidates
-	}
-	out := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		trimmed := strings.TrimSpace(candidate)
-		if trimmed == "" {
-			continue
-		}
-		if strings.Contains(strings.ToLower(trimmed), "claude") &&
-			!s.hasExplicitOpenAIModelPricing(ctx, trimmed, apiKey) {
-			continue
-		}
-		out = append(out, candidate)
-	}
-	return out
 }
 
 // hasExplicitOpenAIModelPricing 报告模型在当前分组/渠道下是否配置了显式定价
@@ -10223,7 +10235,7 @@ func (s *OpenAIGatewayService) hasExplicitOpenAIModelPricing(ctx context.Context
 	if resolverEnabled {
 		if s.resolver != nil {
 			resolved := s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: groupID})
-			if resolved != nil && resolved.Source == PricingSourceChannel {
+			if isExplicitCustomSalesPricing(resolved) {
 				return true
 			}
 		}

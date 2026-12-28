@@ -375,8 +375,12 @@ func modelProtocolCatalogKey(account *Account, rawURL string) string {
 
 // applyMultiProtocolCatalogUserAgent 为有官方 UA 约定的多协议目录端点写入默认 UA。
 // 调用方会在之后应用账号请求头覆写，账号覆写始终拥有最终决定权。
-func applyMultiProtocolCatalogUserAgent(_ *Account, targetURL string, headers http.Header) {
-	if headers == nil || !isOfficialCommandCodeHost(targetURL) {
+func applyMultiProtocolCatalogUserAgent(account *Account, targetURL string, headers http.Header) {
+	if headers == nil {
+		return
+	}
+	applyOpenCodeUpstreamUserAgent(account, targetURL, headers)
+	if !isOfficialCommandCodeHost(targetURL) {
 		return
 	}
 	userAgent := strings.TrimSpace(CodexCanonicalUserAgent())

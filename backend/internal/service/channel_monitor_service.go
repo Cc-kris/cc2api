@@ -336,6 +336,8 @@ func monitorProviderFromAccountPlatform(platform string) (string, bool) {
 		return MonitorProviderDeepSeek, true
 	case PlatformMiniMax:
 		return MonitorProviderMiniMax, true
+	case PlatformOpenCodeGo:
+		return MonitorProviderOpenCodeGo, true
 	default:
 		return "", false
 	}
@@ -361,10 +363,14 @@ func monitorEndpointFromAccount(provider string, a *Account) (string, bool) {
 		}
 	case MonitorProviderGemini:
 		raw = a.GetGeminiBaseURL("https://generativelanguage.googleapis.com")
-	case MonitorProviderAntigravity, MonitorProviderKimi, MonitorProviderZhipu, MonitorProviderDeepSeek:
+	case MonitorProviderAntigravity, MonitorProviderKimi, MonitorProviderZhipu, MonitorProviderDeepSeek, MonitorProviderOpenCodeGo:
 		raw = strings.TrimSpace(a.GetCredential("base_url"))
 		if raw == "" {
-			raw = strings.TrimSpace(a.GetBaseURL())
+			if provider == MonitorProviderOpenCodeGo {
+				raw = strings.TrimSpace(a.GetOpenAIBaseURL())
+			} else {
+				raw = strings.TrimSpace(a.GetBaseURL())
+			}
 		}
 	case MonitorProviderMiniMax:
 		raw = strings.TrimSpace(a.GetCredential("base_url"))
@@ -431,6 +437,8 @@ func monitorPrimaryModelForProvider(provider string) string {
 		return "deepseek-chat"
 	case MonitorProviderMiniMax:
 		return "MiniMax-M2.7"
+	case MonitorProviderOpenCodeGo:
+		return DefaultOpenCodeGoTestModel
 	default:
 		return ""
 	}
@@ -699,7 +707,7 @@ func (s *ChannelMonitorService) GetQuotaSnapshot(ctx context.Context, m *Channel
 	result := s.quotaUsage(ctx, m.Provider, *m.AccountID)
 	usage := result.usage
 	if result.err != nil || usage == nil {
-		if isDomesticOpenAICompatiblePlatform(m.Provider) {
+		if isDomesticOpenAICompatiblePlatform(m.Provider) || m.Provider == MonitorProviderOpenCodeGo {
 			return &ChannelMonitorQuotaSnapshot{State: cnMonitorErrorState(result.err)}
 		}
 		return &ChannelMonitorQuotaSnapshot{State: "failed"}

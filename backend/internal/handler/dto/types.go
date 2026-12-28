@@ -221,8 +221,9 @@ type Account struct {
 	PlanType                        string          `json:"plan_type,omitempty"`
 	Credentials                     map[string]any  `json:"credentials"`
 	CredentialsStatus               map[string]bool `json:"credentials_status,omitempty"`
-	OllamaCloudUsageEligible        bool            `json:"ollama_cloud_usage_eligible"`
-	OllamaCloudSessionConfigured    bool            `json:"ollama_cloud_session_configured"`
+	OllamaCloudUsageEligible        bool                          `json:"ollama_cloud_usage_eligible"`
+	OllamaCloudSessionConfigured    bool                          `json:"ollama_cloud_session_configured"`
+	OpenCodeGoUsage                 *service.OpenCodeGoUsageState `json:"opencode_go_usage,omitempty"`
 	Extra                           map[string]any  `json:"extra"`
 	ProxyID                         *int64          `json:"proxy_id"`
 	Concurrency                     int             `json:"concurrency"`

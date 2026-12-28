@@ -15,7 +15,7 @@ import (
 var legacyQuotaPlatforms = []string{
 	PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
 	PlatformGrok, PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
-	PlatformCommandCode, PlatformCline, PlatformTypeSafe,
+	PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 }
 
 // TestPlatformListQuotaMatchesLegacy 断言派生列表与等价基准完全相等（含顺序），
@@ -27,7 +27,7 @@ func TestPlatformListQuotaMatchesLegacy(t *testing.T) {
 	// 只允许在旧 5 项基础上补齐已登记的新增平台。
 	legacyFive := []string{PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformSeedace}
 	require.ElementsMatch(t,
-		[]string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformCommandCode, PlatformCline, PlatformTypeSafe},
+		[]string{PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo},
 		diffStringSets(AllowedQuotaPlatforms, legacyFive),
 	)
 
@@ -53,8 +53,8 @@ func TestPlatformListDerivedPredicatesMatchLegacy(t *testing.T) {
 	require.False(t, IsAllowedQuotaPlatform(PlatformOllama))
 	require.False(t, domain.UsesOpenAIGateway(PlatformOllama))
 
-	// 保留旧 OpenAI 账号范围并包含新接入的 MiniMax / Command Code / Cline，确保账号与 HTTP 网关使用同一平台判断。
-	for _, p := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformCommandCode, PlatformCline} {
+	// 保留旧 OpenAI 账号范围并包含新接入的 MiniMax / Command Code / Cline / OpenCode，确保账号与 HTTP 网关使用同一平台判断。
+	for _, p := range []string{PlatformOpenAI, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax, PlatformCommandCode, PlatformCline, PlatformOpenCodeGo} {
 		require.True(t, domain.UsesOpenAIGateway(p), p)
 		require.True(t, (&Account{Platform: p}).IsOpenAICompatible(), p)
 	}
@@ -68,7 +68,7 @@ func TestPlatformListGatewayConsumers(t *testing.T) {
 	want := []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
 		PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
-		PlatformCommandCode, PlatformCline, PlatformTypeSafe,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 	}
 	// AC03: every chat gateway platform gets both canonical scheduler modes.
 	require.ElementsMatch(t, want, schedulerSnapshotPlatforms())
@@ -108,7 +108,7 @@ func TestSchedulerRealtimeBucketsTrackGatewayManifest(t *testing.T) {
 		[]string{
 			PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity,
 			PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
-			PlatformCommandCode, PlatformCline, PlatformTypeSafe,
+			PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 		},
 		gatewayPlatforms,
 	)

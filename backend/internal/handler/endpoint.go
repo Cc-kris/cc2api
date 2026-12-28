@@ -248,7 +248,7 @@ func GetUpstreamEndpoint(c *gin.Context, platform string) string {
 	// paths there may be no ForwardResult, and reporting the inbound endpoint
 	// (e.g. /v1/responses) as the upstream one would be wrong for a forced
 	// Chat Completions retry.
-	if platform == service.PlatformOpenAI || platform == service.PlatformGrok || domain.IsCNProviderPlatform(platform) {
+	if domain.UsesOpenAIGateway(platform) {
 		if endpoint := service.GetActualOpenAIUpstreamEndpoint(c); endpoint != "" {
 			return endpoint
 		}

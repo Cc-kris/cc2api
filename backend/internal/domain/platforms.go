@@ -57,6 +57,7 @@ var platformList = []PlatformSpec{
 	{ID: PlatformCommandCode, DisplayName: "Command Code", Gateway: PlatformGatewayOpenAI, GroupPlatform: true, QuotaPlatform: true},
 	{ID: PlatformCline, DisplayName: "Cline", Gateway: PlatformGatewayOpenAI, GroupPlatform: true, QuotaPlatform: true},
 	{ID: PlatformTypeSafe, DisplayName: "TypeSafe / Jev", Gateway: PlatformGatewayAnthropic, LiteLLMProvider: "typesafe", GroupPlatform: true, QuotaPlatform: true},
+	{ID: PlatformOpenCodeGo, DisplayName: "OpenCode", Gateway: PlatformGatewayOpenAI, LiteLLMProvider: "opencode-go", GroupPlatform: true, QuotaPlatform: true},
 }
 
 var platformIndex = func() map[string]int {

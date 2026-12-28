@@ -8354,6 +8354,7 @@ func isCountTokensUnsupported404(statusCode int, body []byte) bool {
 }
 
 func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account) (*ForwardResult, error) {
+	scheduleOpenCodeGoUsageActivity(s.deferredService, account)
 	body, _ := s.readGatewayUpstreamErrorBody(resp)
 
 	// 调试日志：打印上游错误响应

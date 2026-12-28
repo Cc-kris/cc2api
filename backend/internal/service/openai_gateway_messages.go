@@ -43,6 +43,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// Clear first: the early returns below (thinking prep, schema sanitize) must
 	// not leave the previous failover attempt's endpoint visible to the handler.
 	ClearActualOpenAIUpstreamEndpoint(c)
+	rememberOpenCodeInboundBody(c, body)
 	// Account-local thinking credentials cannot follow this request to a different
 	// account. Keep this before all routing branches, including raw Messages.
 	preparedBody, prepareErr := prepareMessagesThinkingForAccount(c, account, body)
@@ -72,6 +73,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 上游协议统一由 resolveUpstreamProtocolFor 判定：显式 api_protocol / 账号
 	// credentials.protocol_rules / 模型协议目录 / 国产受控桥接与 OpenAI 探针在此收口。
 	routingModel := upstreamRoutingModel(account, body, defaultMappedModel)
+	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
+		return nil, writeOpenCodeUnsupportedModelError(c, true, routingModel)
+	}
 	switch s.resolveUpstreamProtocolFor(ctx, account, APIProtocolAnthropic, routingModel) {
 	case APIProtocolAnthropic:
 		return s.forwardAnthropicViaNativeMessages(ctx, c, account, body, defaultMappedModel)
@@ -667,7 +671,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeMessages(ctx context.Con
 	if request.Stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
+	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 	account.ApplyHeaderOverrides(req.Header)
+	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, payload, body)
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
@@ -900,8 +906,15 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("invalid base_url: %w", err)
 	}
+	targetURL := buildOpenAIChatCompletionsURL(validatedURL)
+	chatBody, err = normalizeStrictChatDeveloperRoles(account, targetURL, chatBody)
+	if err != nil {
+		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
+	chatBody = ensureDeepSeekChatReasoningPlaceholders(account, chatBody)
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, buildOpenAIChatCompletionsURL(validatedURL), bytes.NewReader(chatBody))
+	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(chatBody))
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
@@ -924,7 +937,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	} else {
 		upstreamReq.Header.Set("Accept", "application/json")
 	}
+	applyOpenCodeUpstreamUserAgent(account, targetURL, upstreamReq.Header)
 	account.ApplyHeaderOverrides(upstreamReq.Header)
+	applyOpenCodeSessionHeader(c, account, targetURL, upstreamReq.Header, chatBody, body)
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()

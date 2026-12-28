@@ -2365,6 +2365,8 @@ func defaultModelsListCandidateIDs(platform string) []string {
 		// TypeSafe stays out of static group candidates; jev-latest is only listed
 		// dynamically by /v1/models when servable TypeSafe accounts exist.
 		return []string{}
+	case PlatformOpenCodeGo:
+		return DefaultOpenCodeGoModelIDs()
 	case PlatformComposite:
 		return compositeDefaultModelsListCandidateIDs()
 	default:
@@ -3642,6 +3644,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		return nil, err
 	}
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
+	// 忽略客户端创建时伪造的 OpenCode Go 受管用量状态键。
+	delete(accountExtra, OpenCodeGoUsageAutoRefreshExtraKey)
+	delete(accountExtra, OpenCodeGoUsageSnapshotExtraKey)
 	// 绑定分组
 	groupIDs := input.GroupIDs
 	// 如果没有指定分组,自动绑定对应平台的默认分组
@@ -3904,6 +3909,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	account := &workingAccount
 	account.Credentials = cloneCredentialMap(loadedAccount.Credentials)
 	account.Extra = cloneCredentialMap(loadedAccount.Extra)
+	previousOpenCodeSnapshot := Account{
+		Platform:    loadedAccount.Platform,
+		Type:        loadedAccount.Type,
+		Credentials: cloneCredentialMap(loadedAccount.Credentials),
+		ProxyID:     loadedAccount.ProxyID,
+	}
 	wasOveragesEnabled := account.IsOveragesEnabled()
 	var originalUpstreamMultiplier *decimal.Decimal
 	if account.UpstreamCostMultiplier != nil {
@@ -3973,8 +3984,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		extra = normalizedExtra
 		extra = prepareCodexFingerprintExtraForUpdate(account, extra)
 		dropDeprecatedUpstreamWarningExtra(extra)
+		// 忽略客户端伪造的 OpenCode Go 受管键，随后按已存值回填并按身份矩阵裁剪。
+		delete(extra, OpenCodeGoUsageAutoRefreshExtraKey)
+		delete(extra, OpenCodeGoUsageSnapshotExtraKey)
 		// 保留配额用量字段，防止编辑账号时意外重置
-		for _, key := range []string{"quota_used", "quota_daily_used", "quota_daily_start", "quota_weekly_used", "quota_weekly_start", OpenAIAutoResetCreditStateExtraKey} {
+		for _, key := range []string{"quota_used", "quota_daily_used", "quota_daily_start", "quota_weekly_used", "quota_weekly_start", OpenAIAutoResetCreditStateExtraKey, OpenCodeGoUsageAutoRefreshExtraKey, OpenCodeGoUsageSnapshotExtraKey} {
 			if v, ok := account.Extra[key]; ok {
 				extra[key] = deepCloneCredentialValue(v)
 			}
@@ -4013,6 +4027,18 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			account.ProxyID = input.ProxyID
 		}
 		account.Proxy = nil // 清除关联对象，防止 GORM Save 时根据 Proxy.ID 覆盖 ProxyID
+	}
+	if account.Extra != nil {
+		if !IsOpenCodeGoUsageAccount(account) || !OpenCodeGoUsageGroupIdentityEqual(&previousOpenCodeSnapshot, account) {
+			delete(account.Extra, OpenCodeGoUsageAutoRefreshExtraKey)
+			delete(account.Extra, OpenCodeGoUsageSnapshotExtraKey)
+		} else {
+			proxyChanged := (previousOpenCodeSnapshot.ProxyID == nil) != (account.ProxyID == nil) ||
+				(previousOpenCodeSnapshot.ProxyID != nil && *previousOpenCodeSnapshot.ProxyID != *account.ProxyID)
+			if proxyChanged {
+				delete(account.Extra, OpenCodeGoUsageSnapshotExtraKey)
+			}
+		}
 	}
 	// A missing field preserves the stored value. An explicit nonpositive
 	// value selects the default only for Grok OAuth accounts.
@@ -4132,6 +4158,8 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		return nil, infraerrors.BadRequest("PLAN_TYPE_NOT_ALLOWED", "set plan_type on an individual OpenAI OAuth account")
 	}
 	input.Extra = stripOpenAIAutoResetCreditManagedExtra(input.Extra, true)
+	delete(input.Extra, OpenCodeGoUsageAutoRefreshExtraKey)
+	delete(input.Extra, OpenCodeGoUsageSnapshotExtraKey)
 	// V04：池模式重试状态码先做结构与范围校验，避免非法值写入 credentials。
 	if err := ValidatePoolModeRetryStatusCodes(input.Credentials); err != nil {
 		return nil, err

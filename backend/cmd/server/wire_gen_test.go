@@ -95,6 +95,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // auditLog
 		nil, // promptAudit
 		nil, // ollamaCloudProbeRuntime
+		nil, // opencodeGoUsage
 	)
 
 	require.NotPanics(t, func() {

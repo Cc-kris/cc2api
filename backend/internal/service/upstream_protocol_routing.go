@@ -51,7 +51,7 @@ func normalizeProtocolSet(preferred string, protocols []string) []string {
 }
 
 func normalizeProtocolRuleModelID(model string) string {
-	return strings.ToLower(strings.TrimSpace(model))
+	return normalizeOpenCodeGoModelID(model)
 }
 
 func protocolRulePatternMatches(pattern, model string) bool {

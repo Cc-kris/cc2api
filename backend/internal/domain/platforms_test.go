@@ -14,25 +14,25 @@ var (
 	legacyDisplayOrder = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
 		PlatformSeedace, PlatformOllama, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
-		PlatformCommandCode, PlatformCline, PlatformTypeSafe,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 	}
 	// legacyQuotaPlatforms 对应 service/domain_constants.go 改造前的 AllowedQuotaPlatforms。
 	legacyQuotaPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
 		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
-		PlatformCommandCode, PlatformCline, PlatformTypeSafe,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 	}
 	// legacyGroupPlatforms 对应 handler/admin/group_handler.go 改造前的 oneof 列表。
 	legacyGroupPlatforms = []string{
 		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
 		PlatformSeedace, PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
-		PlatformCommandCode, PlatformCline, PlatformTypeSafe,
+		PlatformCommandCode, PlatformCline, PlatformTypeSafe, PlatformOpenCodeGo,
 	}
 	// legacyOpenAIGateway 对应 server/routes/gateway.go 改造前的 isOpenAICompatiblePlatform。
 	legacyOpenAIGateway = []string{
 		PlatformOpenAI, PlatformGrok,
 		PlatformKimi, PlatformZhipu, PlatformDeepSeek, PlatformMiniMax,
-		PlatformCommandCode, PlatformCline,
+		PlatformCommandCode, PlatformCline, PlatformOpenCodeGo,
 	}
 )
 
@@ -55,7 +55,7 @@ func TestPlatformListMatchesLegacyLists(t *testing.T) {
 }
 
 func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
-	require.Len(t, ConcretePlatformIDs(), 14)
+	require.Len(t, ConcretePlatformIDs(), 15)
 	require.Contains(t, ConcretePlatformIDs(), PlatformSeedace)
 	require.Contains(t, ConcretePlatformIDs(), PlatformOllama)
 	require.Contains(t, ConcretePlatformIDs(), PlatformMiniMax)
@@ -63,7 +63,8 @@ func TestPlatformCatalogSeedaceAndOllama(t *testing.T) {
 	require.Contains(t, ConcretePlatformIDs(), PlatformCline)
 	require.Contains(t, ConcretePlatformIDs(), PlatformTypeSafe)
 
-	require.Len(t, QuotaPlatformIDs(), 13)
+	require.Contains(t, ConcretePlatformIDs(), PlatformOpenCodeGo)
+	require.Len(t, QuotaPlatformIDs(), 14)
 
 	require.True(t, IsGroupPlatform(PlatformSeedace))
 	require.False(t, IsGroupPlatform(PlatformOllama))

@@ -259,7 +259,10 @@ func accountExtraForResponse(extra map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(extra))
 	for k, v := range extra {
-		if k == "grok_observed_models" || service.IsSensitiveAccountExtraKey(k) {
+		if k == "grok_observed_models" ||
+			k == service.OpenCodeGoUsageAutoRefreshExtraKey ||
+			k == service.OpenCodeGoUsageSnapshotExtraKey ||
+			service.IsSensitiveAccountExtraKey(k) {
 			continue
 		}
 		out[k] = v
@@ -281,6 +284,10 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		session, _ := a.Credentials[service.OllamaCloudSessionCookieCredential].(string)
 		ollamaSessionConfigured = strings.TrimSpace(session) != ""
 	}
+	var openCodeGoUsage *service.OpenCodeGoUsageState
+	if state := service.OpenCodeGoUsageStateFromAccount(a); state != nil && state.Eligible {
+		openCodeGoUsage = state
+	}
 	var upstreamCostMultiplier *string
 	if a.UpstreamCostMultiplier != nil {
 		value := a.UpstreamCostMultiplier.StringFixed(4)
@@ -298,6 +305,7 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		OllamaCloudUsageEligible:        ollamaUsageEligible,
 		CNProviderQuotaSnapshot:         a.CNProviderQuotaDisplay(),
 		OllamaCloudSessionConfigured:    ollamaSessionConfigured,
+		OpenCodeGoUsage:                 openCodeGoUsage,
 		Extra:                           accountExtraForResponse(a.Extra),
 		ProxyID:                         a.ProxyID,
 		Concurrency:                     a.Concurrency,
