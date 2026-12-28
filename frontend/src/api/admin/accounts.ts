@@ -12,6 +12,8 @@ import type {
   UpdateAccountRequest,
   PaginatedResponse,
   AccountUsageInfo,
+  OpenCodeGoUsageSettings,
+  OpenCodeGoUsageState,
   WindowStats,
   ClaudeModel,
   AccountUsageStatsResponse,
@@ -514,6 +516,39 @@ export async function getBatchUsage(
     account_ids: accountIds,
     force
   }, { signal })
+  return data
+}
+
+export async function getOpenCodeGoUsageSettings(signal?: AbortSignal): Promise<OpenCodeGoUsageSettings> {
+  const { data } = await apiClient.get<OpenCodeGoUsageSettings>('/admin/accounts/opencode-go-usage/settings', { signal })
+  return data
+}
+
+export async function updateOpenCodeGoUsageSettings(
+  settings: OpenCodeGoUsageSettings
+): Promise<OpenCodeGoUsageSettings> {
+  const { data } = await apiClient.put<OpenCodeGoUsageSettings>('/admin/accounts/opencode-go-usage/settings', settings)
+  return data
+}
+
+export async function getOpenCodeGoUsage(
+  id: number,
+  signal?: AbortSignal
+): Promise<OpenCodeGoUsageState> {
+  const { data } = await apiClient.get<OpenCodeGoUsageState>(`/admin/accounts/${id}/opencode-go-usage`, { signal })
+  return data
+}
+
+export async function setOpenCodeGoUsageAutoRefresh(
+  id: number,
+  enabled: boolean
+): Promise<OpenCodeGoUsageState> {
+  const { data } = await apiClient.put<OpenCodeGoUsageState>(`/admin/accounts/${id}/opencode-go-usage/auto-refresh`, { enabled })
+  return data
+}
+
+export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsageState> {
+  const { data } = await apiClient.post<OpenCodeGoUsageState>(`/admin/accounts/${id}/opencode-go-usage/refresh`)
   return data
 }
 
@@ -1149,6 +1184,11 @@ export const accountsAPI = {
   clearError,
   getUsage,
   getBatchUsage,
+  getOpenCodeGoUsageSettings,
+  updateOpenCodeGoUsageSettings,
+  getOpenCodeGoUsage,
+  setOpenCodeGoUsageAutoRefresh,
+  refreshOpenCodeGoUsage,
   getTodayStats,
   getBatchTodayStats,
   clearRateLimit,

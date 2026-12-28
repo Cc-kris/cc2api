@@ -138,6 +138,18 @@
                       ? (cnQuotaForm.accountMode === 'coding'
                           ? 'https://api.kimi.com/coding/v1'
                           : 'https://api.moonshot.cn')
+                    : account.platform === 'minimax'
+                      ? 'https://api.minimaxi.com/v1'
+                    : account.platform === 'command_code'
+                      ? 'https://api.commandcode.ai/provider/v1'
+                    : account.platform === 'cline'
+                      ? 'https://api.cline.bot/api/v1'
+                    : account.platform === 'typesafe'
+                      ? 'https://api.typesafe.ai'
+                    : account.platform === 'opencode_go'
+                      ? (openCodeAccountMode === 'zen'
+                          ? 'https://opencode.ai/zen/v1'
+                          : 'https://opencode.ai/zen/go/v1')
                     : account.platform === 'ollama'
                       ? 'https://ollama.com'
                     : 'https://api.anthropic.com'
@@ -238,18 +250,57 @@
           </div>
         </div>
 
-        <div v-if="isDomesticOpenAICompatiblePlatform(account.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50">
-          <label class="input-label">协议模式</label>
-          <select v-model="apiProtocol" class="input">
-            <option value="adaptive">自适应（推荐）</option>
-            <option value="chat_completions">Chat Completions</option>
-            <option value="anthropic">Anthropic Messages</option>
-            <option value="responses">Responses</option>
+        <div v-if="account.platform === 'opencode_go'" class="space-y-2 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50" data-testid="edit-opencode-go-mode-section">
+          <label for="edit-opencode-account-mode" class="input-label">{{ t('admin.accounts.opencodeGo.accountMode') }}</label>
+          <select
+            id="edit-opencode-account-mode"
+            v-model="openCodeAccountMode"
+            name="opencode_account_mode"
+            class="input"
+            @change="updateEditOpenCodeMode(openCodeAccountMode)"
+          >
+            <option value="go">{{ t('admin.accounts.opencodeGo.modeGo') }}</option>
+            <option value="zen">{{ t('admin.accounts.opencodeGo.modeZen') }}</option>
           </select>
-          <p class="input-hint">{{ t('admin.accounts.cnProtocolHint') }}</p>
-          <input v-model.trim="apiBaseUrls.chat_completions" type="url" class="input" placeholder="Chat Completions endpoint base URL" />
-          <input v-model.trim="apiBaseUrls.anthropic" type="url" class="input" placeholder="Anthropic Messages endpoint base URL" />
-          <input v-model.trim="apiBaseUrls.responses" type="url" class="input" :placeholder="t('admin.accounts.cnResponsesBaseUrlPlaceholder')" />
+          <p class="input-hint">
+            {{ openCodeAccountMode === 'zen' ? t('admin.accounts.opencodeGo.modeZenHint') : t('admin.accounts.opencodeGo.modeGoHint') }}
+          </p>
+        </div>
+
+        <div v-if="isMultiProtocolFormPlatform(account.platform)" class="space-y-3 rounded-lg bg-gray-50 p-4 dark:bg-dark-700/50" data-testid="edit-multi-protocol-section">
+          <template v-if="account.platform !== 'cline'">
+            <label class="input-label">{{ t('admin.accounts.multiProtocol.protocolMode') }}</label>
+            <select v-model="apiProtocol" class="input" data-testid="edit-api-protocol-select">
+              <option value="adaptive">{{ t('admin.accounts.multiProtocol.adaptive') }}</option>
+              <option value="chat_completions">Chat Completions</option>
+              <option value="anthropic">Anthropic Messages</option>
+              <option value="responses">Responses</option>
+            </select>
+            <p class="input-hint">{{ isDomesticOpenAICompatiblePlatform(account.platform) ? t('admin.accounts.cnProtocolHint') : t('admin.accounts.multiProtocol.routingHint') }}</p>
+          </template>
+          <input
+            v-model.trim="apiBaseUrls.chat_completions"
+            type="url"
+            name="api_base_url_chat_completions"
+            class="input"
+            :placeholder="defaultProtocolBaseURLPlaceholder('chat_completions')"
+          />
+          <template v-if="account.platform !== 'cline'">
+            <input
+              v-model.trim="apiBaseUrls.anthropic"
+              type="url"
+              name="api_base_url_anthropic"
+              class="input"
+              :placeholder="defaultProtocolBaseURLPlaceholder('anthropic')"
+            />
+            <input
+              v-model.trim="apiBaseUrls.responses"
+              type="url"
+              name="api_base_url_responses"
+              class="input"
+              :placeholder="isDomesticOpenAICompatiblePlatform(account.platform) ? t('admin.accounts.cnResponsesBaseUrlPlaceholder') : defaultProtocolBaseURLPlaceholder('responses')"
+            />
+          </template>
         </div>
         <CNQuotaFields
           v-if="isDomesticOpenAICompatiblePlatform(account.platform)"
@@ -3072,6 +3123,15 @@ const baseUrlHint = computed(() => {
       ? t('admin.accounts.kimi.codingBaseUrlHint')
       : t('admin.accounts.kimi.baseUrlHint')
   }
+  if (props.account.platform === 'opencode_go') {
+    return openCodeAccountMode.value === 'zen'
+      ? t('admin.accounts.opencodeGo.modeZenHint')
+      : t('admin.accounts.opencodeGo.modeGoHint')
+  }
+  if (props.account.platform === 'typesafe') return t('admin.accounts.typesafe.baseUrlHint')
+  if (props.account.platform === 'cline') return t('admin.accounts.cline.baseUrlHint')
+  if (props.account.platform === 'command_code') return t('admin.accounts.commandCode.baseUrlHint')
+  if (props.account.platform === 'minimax') return t('admin.accounts.minimax.baseUrlHint')
   if (props.account.platform === 'grok' || props.account.platform === 'ollama') return ''
   return t('admin.accounts.baseUrlHint')
 })
@@ -3109,9 +3169,16 @@ const teamWorkspaceStatusError = ref(false)
 const editBaseUrl = ref('https://api.anthropic.com')
 const apiProtocol = ref<'adaptive' | 'chat_completions' | 'anthropic' | 'responses'>('adaptive')
 const apiBaseUrls = reactive({ chat_completions: '', anthropic: '', responses: '' })
+const openCodeAccountMode = ref<'go' | 'zen'>('go')
 const cnQuotaForm = ref<CNQuotaForm>(readCNQuotaForm())
 const isDomesticOpenAICompatiblePlatform = (platform: string): boolean =>
-  platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek'
+  platform === 'kimi' || platform === 'zhipu' || platform === 'deepseek' || platform === 'minimax'
+
+const isMultiProtocolFormPlatform = (platform: string): boolean =>
+  isDomesticOpenAICompatiblePlatform(platform) ||
+  platform === 'opencode_go' ||
+  platform === 'command_code' ||
+  platform === 'cline'
 const editApiKey = ref('')
 const ollamaCloudSession = ref('')
 const removeOllamaCloudSession = ref(false)
@@ -3612,7 +3679,61 @@ const tempUnschedPresets = computed(() => [
 const defaultDomesticBaseURL = (platform: string, mode: 'payg' | 'coding') => {
   if (platform === 'kimi') return mode === 'coding' ? 'https://api.kimi.com/coding/v1' : 'https://api.moonshot.cn'
   if (platform === 'zhipu') return mode === 'coding' ? 'https://open.bigmodel.cn/api/coding/paas/v4' : 'https://open.bigmodel.cn/api/paas'
+  if (platform === 'minimax') return 'https://api.minimaxi.com/v1'
   return 'https://api.deepseek.com'
+}
+
+const defaultOpenCodeBaseURL = (mode: 'go' | 'zen') =>
+  mode === 'zen' ? 'https://opencode.ai/zen/v1' : 'https://opencode.ai/zen/go/v1'
+
+const defaultOpenCodeAnthropicBaseURL = (mode: 'go' | 'zen') =>
+  mode === 'zen' ? 'https://opencode.ai/zen' : 'https://opencode.ai/zen/go'
+
+const defaultProtocolBaseURLPlaceholder = (protocol: 'chat_completions' | 'anthropic' | 'responses'): string => {
+  const platform = props.account?.platform ?? ''
+  if (platform === 'opencode_go') {
+    return protocol === 'anthropic'
+      ? defaultOpenCodeAnthropicBaseURL(openCodeAccountMode.value)
+      : defaultOpenCodeBaseURL(openCodeAccountMode.value)
+  }
+  if (platform === 'command_code') {
+    return protocol === 'anthropic' ? 'https://api.commandcode.ai/provider' : 'https://api.commandcode.ai/provider/v1'
+  }
+  if (platform === 'cline') return 'https://api.cline.bot/api/v1'
+  if (platform === 'minimax') {
+    return protocol === 'anthropic' ? 'https://api.minimaxi.com/anthropic' : 'https://api.minimaxi.com/v1'
+  }
+  if (platform === 'kimi') {
+    return protocol === 'anthropic'
+      ? (cnQuotaForm.value.accountMode === 'coding' ? 'https://api.kimi.com/coding' : 'https://api.moonshot.cn/anthropic')
+      : defaultDomesticBaseURL('kimi', cnQuotaForm.value.accountMode)
+  }
+  if (platform === 'zhipu') {
+    return protocol === 'anthropic'
+      ? 'https://open.bigmodel.cn/api/anthropic'
+      : defaultDomesticBaseURL('zhipu', cnQuotaForm.value.accountMode)
+  }
+  if (platform === 'deepseek') {
+    return protocol === 'anthropic' ? 'https://api.deepseek.com/anthropic' : 'https://api.deepseek.com'
+  }
+  return defaultBaseUrl.value
+}
+
+const updateEditOpenCodeMode = (mode: 'go' | 'zen') => {
+  const prev: 'go' | 'zen' = mode === 'zen' ? 'go' : 'zen'
+  const oldChat = defaultOpenCodeBaseURL(prev)
+  const nextChat = defaultOpenCodeBaseURL(mode)
+  const oldAnthropic = defaultOpenCodeAnthropicBaseURL(prev)
+  const nextAnthropic = defaultOpenCodeAnthropicBaseURL(mode)
+  const replace = (current: string, oldDefault: string, nextDefault: string, replaceEmpty = true) => {
+    const trimmed = current.trim()
+    if (!trimmed) return replaceEmpty ? nextDefault : current
+    return trimmed === oldDefault ? nextDefault : current
+  }
+  editBaseUrl.value = replace(editBaseUrl.value, oldChat, nextChat)
+  apiBaseUrls.chat_completions = replace(apiBaseUrls.chat_completions, oldChat, nextChat)
+  apiBaseUrls.anthropic = replace(apiBaseUrls.anthropic, oldAnthropic, nextAnthropic)
+  apiBaseUrls.responses = replace(apiBaseUrls.responses, oldChat, nextChat, false)
 }
 
 const updateEditCNQuotaMode = (mode: 'payg' | 'coding') => {
@@ -3645,6 +3766,10 @@ const defaultBaseUrl = computed(() => {
   if (props.account?.platform === 'grok') return 'https://api.x.ai/v1'
   if (props.account?.platform === 'seedace') return 'https://ai.silkroadai.io/v1'
   if (props.account?.platform === 'ollama') return 'https://ollama.com'
+  if (props.account?.platform === 'command_code') return 'https://api.commandcode.ai/provider/v1'
+  if (props.account?.platform === 'cline') return 'https://api.cline.bot/api/v1'
+  if (props.account?.platform === 'typesafe') return 'https://api.typesafe.ai'
+  if (props.account?.platform === 'opencode_go') return defaultOpenCodeBaseURL(openCodeAccountMode.value)
   if (props.account && isDomesticOpenAICompatiblePlatform(props.account.platform)) {
     return defaultDomesticBaseURL(props.account.platform, cnQuotaForm.value.accountMode)
   }
@@ -4060,18 +4185,30 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   // Initialize API Key fields for apikey type
   if (newAccount.type === 'apikey' && newAccount.credentials) {
     const credentials = newAccount.credentials as Record<string, unknown>
+    openCodeAccountMode.value =
+      newAccount.platform === 'opencode_go' && String(credentials.account_mode || '').trim() === 'zen'
+        ? 'zen'
+        : 'go'
     const platformDefaultUrl =
       isDomesticOpenAICompatiblePlatform(newAccount.platform)
         ? defaultDomesticBaseURL(newAccount.platform, readCNQuotaForm(credentials).accountMode)
-        : newAccount.platform === 'openai'
-          ? 'https://api.openai.com'
-          : newAccount.platform === 'gemini'
-            ? 'https://generativelanguage.googleapis.com'
-            : newAccount.platform === 'seedace'
-              ? 'https://ai.silkroadai.io/v1'
-              : newAccount.platform === 'ollama'
-                ? 'https://ollama.com'
-                : 'https://api.anthropic.com'
+        : newAccount.platform === 'opencode_go'
+          ? defaultOpenCodeBaseURL(openCodeAccountMode.value)
+          : newAccount.platform === 'command_code'
+            ? 'https://api.commandcode.ai/provider/v1'
+            : newAccount.platform === 'cline'
+              ? 'https://api.cline.bot/api/v1'
+              : newAccount.platform === 'typesafe'
+                ? 'https://api.typesafe.ai'
+                : newAccount.platform === 'openai'
+                  ? 'https://api.openai.com'
+                  : newAccount.platform === 'gemini'
+                    ? 'https://generativelanguage.googleapis.com'
+                    : newAccount.platform === 'seedace'
+                      ? 'https://ai.silkroadai.io/v1'
+                      : newAccount.platform === 'ollama'
+                        ? 'https://ollama.com'
+                        : 'https://api.anthropic.com'
     editBaseUrl.value = (credentials.base_url as string) || platformDefaultUrl
     if (newAccount.platform === 'gemini') {
       const explicitCache = readGeminiExplicitCacheSettings(credentials)
@@ -4081,11 +4218,20 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       editGeminiExplicitCacheUpstream.value = false
       editGeminiExplicitCacheMaxTTLSeconds.value = ''
     }
-    apiProtocol.value = (credentials.api_protocol as typeof apiProtocol.value) || 'adaptive'
+    apiProtocol.value = (credentials.api_protocol as typeof apiProtocol.value) || (newAccount.platform === 'cline' ? 'chat_completions' : 'adaptive')
     const configuredBaseURLs = (credentials.api_base_urls as Record<string, unknown>) || {}
     apiBaseUrls.chat_completions = String(configuredBaseURLs.chat_completions || editBaseUrl.value)
-    apiBaseUrls.anthropic = String(configuredBaseURLs.anthropic || editBaseUrl.value)
-    apiBaseUrls.responses = String(configuredBaseURLs.responses || '')
+    apiBaseUrls.anthropic = newAccount.platform === 'cline'
+      ? ''
+      : String(
+          configuredBaseURLs.anthropic ||
+          (newAccount.platform === 'opencode_go'
+            ? defaultOpenCodeAnthropicBaseURL(openCodeAccountMode.value)
+            : newAccount.platform === 'command_code'
+              ? 'https://api.commandcode.ai/provider'
+              : editBaseUrl.value)
+        )
+    apiBaseUrls.responses = newAccount.platform === 'cline' ? '' : String(configuredBaseURLs.responses || '')
     cnQuotaForm.value = readCNQuotaForm(credentials)
 
     // Load model mappings and detect mode
@@ -4982,6 +5128,31 @@ const handleSubmit = async () => {
         if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
         newCredentials.api_base_urls = baseURLs
         applyCNQuotaForm(newCredentials, props.account.platform, cnQuotaForm.value)
+      } else if (props.account.platform === 'opencode_go') {
+        const mode = openCodeAccountMode.value
+        newCredentials.account_mode = mode
+        newCredentials.api_protocol = apiProtocol.value
+        const baseURLs: Record<string, string> = {
+          chat_completions: apiBaseUrls.chat_completions.trim() || defaultOpenCodeBaseURL(mode),
+          anthropic: apiBaseUrls.anthropic.trim() || defaultOpenCodeAnthropicBaseURL(mode),
+        }
+        if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
+        newCredentials.api_base_urls = baseURLs
+      } else if (props.account.platform === 'command_code') {
+        newCredentials.account_mode = 'payg'
+        newCredentials.api_protocol = apiProtocol.value
+        const baseURLs: Record<string, string> = {
+          chat_completions: apiBaseUrls.chat_completions.trim() || 'https://api.commandcode.ai/provider/v1',
+          anthropic: apiBaseUrls.anthropic.trim() || 'https://api.commandcode.ai/provider',
+        }
+        if (apiBaseUrls.responses.trim()) baseURLs.responses = apiBaseUrls.responses.trim()
+        newCredentials.api_base_urls = baseURLs
+      } else if (props.account.platform === 'cline') {
+        newCredentials.account_mode = 'payg'
+        newCredentials.api_protocol = 'chat_completions'
+        newCredentials.api_base_urls = {
+          chat_completions: apiBaseUrls.chat_completions.trim() || 'https://api.cline.bot/api/v1',
+        }
       }
 
       // Handle API key

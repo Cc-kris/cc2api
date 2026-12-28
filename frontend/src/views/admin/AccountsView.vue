@@ -131,6 +131,12 @@
                       </span>
                       <span class="flex-1 text-left">{{ t('admin.tlsFingerprintProfiles.title') }}</span>
                     </button>
+                    <button class="account-tools-menu-item" data-testid="opencode-go-usage-settings-btn" @click="openOpenCodeGoUsageSettings">
+                      <span class="account-tools-menu-icon bg-pink-50 text-pink-600 dark:bg-pink-900/30 dark:text-pink-300">
+                        <Icon name="cog" size="sm" />
+                      </span>
+                      <span class="flex-1 text-left">{{ t('admin.accounts.opencodeGo.settingsTitle') }}</span>
+                    </button>
                     <button class="account-tools-menu-item" :disabled="batchTesting" @click="handleBatchTestActive">
                       <span class="account-tools-menu-icon bg-emerald-50 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
                         <Icon name="bolt" size="sm" />
@@ -359,8 +365,13 @@
             <AccountGroupsCell :groups="accountGroups(row)" :max-display="4" />
           </template>
           <template #cell-usage="{ row }">
+            <OpenCodeGoUsageCell
+              v-if="isOpenCodeGoUsageAccount(row)"
+              :account="row"
+              @account-updated="handleAccountUpdated"
+            />
             <CNProviderQuotaCell
-              v-if="isCNProviderQuotaPlatform(row.platform) && !isOfficialOllamaCloudAccount(row)"
+              v-else-if="isCNProviderQuotaPlatform(row.platform) && !isOfficialOllamaCloudAccount(row)"
               :account-id="row.id"
               :snapshot="row.cn_provider_quota_snapshot"
             />
@@ -473,6 +484,7 @@
     </ConfirmDialog>
     <ErrorPassthroughRulesModal :show="showErrorPassthrough" @close="showErrorPassthrough = false" />
     <TLSFingerprintProfilesModal :show="showTLSFingerprintProfiles" @close="showTLSFingerprintProfiles = false" />
+    <OpenCodeGoUsageSettingsModal :show="showOpenCodeGoUsageSettings" @close="showOpenCodeGoUsageSettings = false" />
     <TotpStepUpDialog :controller="accountExportStepUp" />
   </AppLayout>
 </template>
@@ -525,7 +537,9 @@ const schedulingThresholdDescription = (account: Account) => {
   return t('admin.accounts.status.usageThresholdDetail', { window: reason?.window || '-', used: reason?.used_percent ?? '-', threshold: reason?.threshold_percent ?? '-' })
 }
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
+import OpenCodeGoUsageCell from '@/components/account/OpenCodeGoUsageCell.vue'
 import CNProviderQuotaCell from '@/components/admin/account/CNProviderQuotaCell.vue'
+import OpenCodeGoUsageSettingsModal from '@/components/admin/account/OpenCodeGoUsageSettingsModal.vue'
 import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
@@ -538,6 +552,7 @@ import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfil
 import { ACCOUNT_USAGE_DESKTOP_QUERY, buildGrokUsageRefreshKey, buildOpenAIUsageRefreshKey, getGrokAccountPlan } from '@/utils/accountUsageRefresh'
 import { useAccountUsageBatch } from '@/composables/useAccountUsageBatch'
 import { isOfficialOllamaCloudAccount } from '@/utils/ollamaCloudUsage'
+import { isOpenCodeGoUsageAccount } from '@/utils/opencodeGoUsage'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import type { Account, AccountPlatform, AccountType, Proxy as AccountProxy, SimpleModeGroupResponse, WindowStats, ClaudeModel } from '@/types'
@@ -545,7 +560,7 @@ import type { Account, AccountPlatform, AccountType, Proxy as AccountProxy, Simp
 const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
-const isCNProviderQuotaPlatform = (platform: AccountPlatform) => ['kimi', 'zhipu', 'deepseek'].includes(platform)
+const isCNProviderQuotaPlatform = (platform: AccountPlatform) => ['kimi', 'zhipu', 'deepseek', 'minimax', 'cline', 'command_code'].includes(platform)
 const batchTesting = ref(false)
 
 const proxies = ref<AccountProxy[]>([])
@@ -612,6 +627,7 @@ const showTest = ref(false)
 const showStats = ref(false)
 const showErrorPassthrough = ref(false)
 const showTLSFingerprintProfiles = ref(false)
+const showOpenCodeGoUsageSettings = ref(false)
 const edAcc = ref<Account | null>(null)
 const tempUnschedAcc = ref<Account | null>(null)
 const deletingAcc = ref<Account | null>(null)
@@ -1199,6 +1215,11 @@ const openErrorPassthrough = () => {
 const openTLSFingerprintProfiles = () => {
   closeAccountToolsDropdown()
   showTLSFingerprintProfiles.value = true
+}
+
+const openOpenCodeGoUsageSettings = () => {
+  closeAccountToolsDropdown()
+  showOpenCodeGoUsageSettings.value = true
 }
 
 const syncPendingListChanges = handleManualRefresh

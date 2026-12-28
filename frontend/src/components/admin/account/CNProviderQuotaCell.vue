@@ -28,10 +28,10 @@
       v-for="window in windows"
       :key="window.id"
       :data-testid="`quota-window-${window.id}`"
-      :label="t(window.id === '5h' ? 'channelStatus.quota.windows.5h' : 'channelStatus.quota.windows.week')"
+      :label="window.id === 'monthly' ? '1m' : t(window.id === '5h' ? 'channelStatus.quota.windows.5h' : 'channelStatus.quota.windows.week')"
       :utilization="window.utilization"
       :resets-at="window.resetsAt"
-      :color="window.id === '5h' ? 'indigo' : 'purple'"
+      :color="window.id === '5h' ? 'indigo' : window.id === 'weekly' ? 'purple' : 'emerald'"
       label-width="wide"
     >
       <template #reset="{ countdown }">
@@ -123,11 +123,11 @@ const progress = computed(() => {
   }
   return null
 })
-const showAbsoluteReset = ref({ '5h': false, weekly: false })
+const showAbsoluteReset = ref({ '5h': false, weekly: false, monthly: false })
 const windows = computed(() => {
   const snapshot = currentSnapshot.value
   if (!snapshot || !['fresh', 'stale'].includes(snapshot.state)) return []
-  return (['5h', 'weekly'] as const).flatMap((id) => {
+  return (['5h', 'weekly', 'monthly'] as const).flatMap((id) => {
     const tier = snapshot.tiers?.find((item) => item.window === id)
     if (!tier || !validAmount(tier.used_percent)) return []
     const resetsAt = tier.reset_at && Number.isFinite(Date.parse(tier.reset_at)) ? tier.reset_at : null

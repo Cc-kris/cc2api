@@ -961,7 +961,9 @@ export default {
       "antigravity": "Antigravity",
       "kimi": "Kimi",
       "zhipu": "Zhipu",
-      "deepseek": "DeepSeek"
+      "deepseek": "DeepSeek",
+      "minimax": "MiniMax",
+      "opencode_go": "OpenCode"
     },
     "quotaState": {
       "fresh": "Квота актуальна",
@@ -1710,6 +1712,60 @@ export default {
         "sevenDay": "7 дней",
         "resetsAt": "Сброс: {time}",
         "localCounts": "Запросы: {requests} · Токены: {tokens}"
+      },
+      "opencodeGo": {
+        "title": "Использование OpenCode Go",
+        "accountMode": "Режим аккаунта",
+        "modeGo": "Подписка Go",
+        "modeZen": "Zen (оплата по факту)",
+        "modeGoHint": "Официальные конечные точки Go: https://opencode.ai/zen/go/v1 (Chat/Responses) и https://opencode.ai/zen/go (Anthropic). Включает окна 5h/7d/1m.",
+        "modeZenHint": "Официальные конечные точки Zen: https://opencode.ai/zen/v1 (Chat/Responses) и https://opencode.ai/zen (Anthropic). Без окон подписки Go.",
+        "refresh": "Обновить",
+        "refreshing": "Обновление…",
+        "query": "Запросить",
+        "autoRefresh": "Автообновление",
+        "noData": "Данных об использовании пока нет",
+        "resetsAt": "Сброс: {time}",
+        "forbidden": "403 Доступ ограничен",
+        "forbiddenHint": "Апстрим вернул 403 при запросе квоты Go; последние известные окна сохранены.",
+        "unauthorized": "Не авторизовано",
+        "failed": "Ошибка обновления",
+        "rateLimited": "Ручное обновление доступно не чаще одного раза в 30 секунд.",
+        "rateLimitedWithSeconds": "Ручное обновление ограничено; повторите через {seconds} с.",
+        "queryFailed": "Не удалось загрузить данные OpenCode Go",
+        "refreshFailed": "Не удалось обновить данные OpenCode Go",
+        "toggleFailed": "Не удалось изменить настройку автообновления OpenCode Go",
+        "settingsTitle": "Обновление использования OpenCode Go",
+        "settingsDescription": "Настройте фоновое обновление по активности для аккаунтов с включённым автообновлением OpenCode Go.",
+        "settingsEnabled": "Включить фоновое обновление",
+        "settingsEnabledHint": "Обновляются только группы, в которых были запросы к моделям после последнего опроса.",
+        "debounceMinutes": "Тихий период (минуты задержки)",
+        "debounceMinutesHint": "Целое число 1–60, строго меньше максимального интервала ожидания.",
+        "intervalMinutes": "Максимальный интервал ожидания (минуты)",
+        "intervalMinutesHint": "Целое число 5–1440. При постоянном трафике обновление выполнится принудительно по истечении этого срока.",
+        "intervalInvalid": "Максимальный интервал ожидания должен быть целым числом от 5 до 1440 минут.",
+        "debounceInvalid": "Тихий период должен быть целым числом от 1 до 60 минут.",
+        "debounceMustBeLess": "Тихий период должен быть строго меньше максимального интервала ожидания.",
+        "settingsSaved": "Настройки обновления OpenCode Go сохранены",
+        "settingsLoadFailed": "Не удалось загрузить настройки обновления OpenCode Go",
+        "settingsSaveFailed": "Не удалось сохранить настройки обновления OpenCode Go"
+      },
+      "multiProtocol": {
+        "protocolMode": "Режим протокола",
+        "adaptive": "Адаптивный (рекомендуется)",
+        "routingHint": "Адаптивный режим направляет запросы на соответствующую нативную конечную точку по профилю провайдера."
+      },
+      "minimax": {
+        "baseUrlHint": "Официальные конечные точки MiniMax: https://api.minimaxi.com/v1 (Chat/Responses) и https://api.minimaxi.com/anthropic (Anthropic)."
+      },
+      "commandCode": {
+        "baseUrlHint": "Официальные конечные точки Command Code: https://api.commandcode.ai/provider/v1 (Chat/Responses) и https://api.commandcode.ai/provider (Anthropic)."
+      },
+      "cline": {
+        "baseUrlHint": "Официальная конечная точка Cline: https://api.cline.bot/api/v1 (только Chat Completions)."
+      },
+      "typesafe": {
+        "baseUrlHint": "Официальная конечная точка TypeSafe / Jev System One: https://api.typesafe.ai (модель по умолчанию: jev-latest)."
       },
       "cnProtocolHint": "Фиксированный режим Anthropic использует конечную точку Messages. Kimi и DeepSeek используют нативный Responses, если конечная точка Responses настроена в режиме Responses или адаптивном режиме. Существующие аккаунты Kimi без конечной точки Responses и аккаунты Zhipu продолжают передавать Responses через конечную точку Chat.",
       "cnResponsesBaseUrlPlaceholder": "Базовый URL конечной точки Responses (нативный Kimi / DeepSeek)",

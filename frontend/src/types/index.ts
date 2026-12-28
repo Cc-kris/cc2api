@@ -938,13 +938,49 @@ export interface UpdateGroupRequest {
 // ==================== Account & Proxy Types ====================
 
 /** Platforms with built-in labels, icons, colors or account forms. */
-export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek'
+export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'seedace' | 'ollama' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'command_code' | 'cline' | 'typesafe' | 'opencode_go'
 /** Keep literal completion for built-ins while accepting newly registered backend platforms. */
 export type AccountPlatform = KnownAccountPlatform | (string & {})
 export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account'
 
+export interface OpenCodeGoUsageSettings {
+  enabled: boolean
+  interval_minutes: number
+  debounce_minutes: number
+}
+
+export interface OpenCodeGoUsageWindow {
+  status: string
+  percent: number
+  resets_at: string
+}
+
+export interface OpenCodeGoUsageData {
+  rolling: OpenCodeGoUsageWindow
+  weekly: OpenCodeGoUsageWindow
+  monthly: OpenCodeGoUsageWindow
+}
+
+export interface OpenCodeGoUsageSnapshot {
+  status: 'ok' | 'unauthorized' | 'failed'
+  data?: OpenCodeGoUsageData
+  fetched_at?: string
+  last_attempt_at: string
+  next_refresh_at: string
+  failure_count?: number
+  http_status?: number
+  last_error?: string
+}
+
+export interface OpenCodeGoUsageState {
+  account_id: number
+  eligible: boolean
+  auto_refresh_enabled: boolean
+  snapshot?: OpenCodeGoUsageSnapshot
+}
+
 export interface CNProviderQuotaTier {
-  window: '5h' | 'weekly'
+  window: '5h' | 'weekly' | 'monthly'
   used_percent: number
   reset_at?: string | null
 }
@@ -1124,6 +1160,7 @@ export interface Account {
   credentials_status?: Record<string, boolean>
   ollama_cloud_usage_eligible?: boolean
   ollama_cloud_session_configured?: boolean
+  opencode_go_usage?: OpenCodeGoUsageState
   // Extra fields including Codex usage, OpenAI compact capability, and model-level rate limits.
   extra?: (CodexUsageSnapshot & OpenAICompactState & {
     model_rate_limits?: Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>

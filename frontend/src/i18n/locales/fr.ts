@@ -961,7 +961,9 @@ export default {
       "antigravity": "Antigravity",
       "kimi": "Kimi",
       "zhipu": "Zhipu",
-      "deepseek": "DeepSeek"
+      "deepseek": "DeepSeek",
+      "minimax": "MiniMax",
+      "opencode_go": "OpenCode"
     },
     "quotaState": {
       "fresh": "Quota à jour",
@@ -1710,6 +1712,60 @@ export default {
         "sevenDay": "7 jours",
         "resetsAt": "Réinitialisation : {time}",
         "localCounts": "Requêtes : {requests} · Jetons : {tokens}"
+      },
+      "opencodeGo": {
+        "title": "Utilisation OpenCode Go",
+        "accountMode": "Mode du compte",
+        "modeGo": "Abonnement Go",
+        "modeZen": "Zen (paiement à l'usage)",
+        "modeGoHint": "Points de terminaison officiels Go : https://opencode.ai/zen/go/v1 (Chat/Responses) et https://opencode.ai/zen/go (Anthropic). Inclut les fenêtres 5h/7d/1m.",
+        "modeZenHint": "Points de terminaison officiels Zen : https://opencode.ai/zen/v1 (Chat/Responses) et https://opencode.ai/zen (Anthropic). Aucune fenêtre d'abonnement Go.",
+        "refresh": "Actualiser",
+        "refreshing": "Actualisation…",
+        "query": "Consulter",
+        "autoRefresh": "Actualisation auto",
+        "noData": "Aucune donnée d'utilisation",
+        "resetsAt": "Réinitialisation : {time}",
+        "forbidden": "403 Interdit",
+        "forbiddenHint": "Le fournisseur a renvoyé 403 lors de la consultation Go ; les dernières fenêtres connues sont conservées.",
+        "unauthorized": "Non autorisé",
+        "failed": "Échec de l'actualisation",
+        "rateLimited": "L'actualisation manuelle est limitée à une fois toutes les 30 secondes.",
+        "rateLimitedWithSeconds": "Actualisation manuelle limitée ; réessayez dans {seconds} s.",
+        "queryFailed": "Échec du chargement de l'utilisation OpenCode Go",
+        "refreshFailed": "Échec de l'actualisation de l'utilisation OpenCode Go",
+        "toggleFailed": "Échec de la mise à jour de l'actualisation auto OpenCode Go",
+        "settingsTitle": "Actualisation de l'utilisation OpenCode Go",
+        "settingsDescription": "Configurez l'actualisation en arrière-plan pilotée par l'activité pour les comptes avec l'actualisation auto OpenCode Go activée.",
+        "settingsEnabled": "Activer l'actualisation en arrière-plan",
+        "settingsEnabledHint": "Actualise uniquement les groupes ayant reçu du trafic modèle depuis le dernier relevé.",
+        "debounceMinutes": "Période de calme (minutes de debounce)",
+        "debounceMinutesHint": "Entier 1–60, doit être strictement inférieur à l'intervalle d'attente maximal.",
+        "intervalMinutes": "Intervalle d'attente maximal (minutes)",
+        "intervalMinutesHint": "Entier 5–1440. Force une actualisation après cette durée si le trafic continue.",
+        "intervalInvalid": "L'intervalle d'attente maximal doit être un entier compris entre 5 et 1440 minutes.",
+        "debounceInvalid": "La période de calme doit être un entier compris entre 1 et 60 minutes.",
+        "debounceMustBeLess": "La période de calme doit être strictement inférieure à l'intervalle d'attente maximal.",
+        "settingsSaved": "Paramètres d'actualisation OpenCode Go enregistrés",
+        "settingsLoadFailed": "Échec du chargement des paramètres d'actualisation OpenCode Go",
+        "settingsSaveFailed": "Échec de l'enregistrement des paramètres d'actualisation OpenCode Go"
+      },
+      "multiProtocol": {
+        "protocolMode": "Mode de protocole",
+        "adaptive": "Adaptatif (recommandé)",
+        "routingHint": "Le mode adaptatif dirige les requêtes vers le point de terminaison natif approprié selon le profil du fournisseur."
+      },
+      "minimax": {
+        "baseUrlHint": "Points de terminaison officiels MiniMax : https://api.minimaxi.com/v1 (Chat/Responses) et https://api.minimaxi.com/anthropic (Anthropic)."
+      },
+      "commandCode": {
+        "baseUrlHint": "Points de terminaison officiels Command Code : https://api.commandcode.ai/provider/v1 (Chat/Responses) et https://api.commandcode.ai/provider (Anthropic)."
+      },
+      "cline": {
+        "baseUrlHint": "Point de terminaison officiel Cline : https://api.cline.bot/api/v1 (Chat Completions uniquement)."
+      },
+      "typesafe": {
+        "baseUrlHint": "Point de terminaison officiel TypeSafe / Jev System One : https://api.typesafe.ai (modèle par défaut : jev-latest)."
       },
       "cnProtocolHint": "Le mode Anthropic fixe utilise le point de terminaison Messages. Kimi et DeepSeek utilisent Responses en natif lorsqu’un point de terminaison Responses est configuré en mode Responses ou adaptatif. Les anciens comptes Kimi sans point de terminaison Responses et les comptes Zhipu continuent de relayer Responses via le point de terminaison Chat.",
       "cnResponsesBaseUrlPlaceholder": "URL de base du point de terminaison Responses (natif Kimi / DeepSeek)",

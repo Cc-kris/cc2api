@@ -286,8 +286,12 @@ import {
   PROVIDER_KIMI,
   PROVIDER_ZHIPU,
   PROVIDER_DEEPSEEK,
+  PROVIDER_MINIMAX,
+  PROVIDER_OPENCODE_GO,
   DEFAULT_GROK_ENDPOINT,
   DEFAULT_GROK_MODEL,
+  DEFAULT_MINIMAX_MODEL,
+  DEFAULT_OPENCODE_GO_MODEL,
   API_MODE_CHAT_COMPLETIONS,
   API_MODE_RESPONSES,
   DEFAULT_INTERVAL_SECONDS,
@@ -613,6 +617,8 @@ const providerOptions = computed<ProviderOption[]>(() => [
   { value: PROVIDER_KIMI, label: t('monitorCommon.providers.kimi') },
   { value: PROVIDER_ZHIPU, label: t('monitorCommon.providers.zhipu') },
   { value: PROVIDER_DEEPSEEK, label: t('monitorCommon.providers.deepseek') },
+  { value: PROVIDER_MINIMAX, label: t('monitorCommon.providers.minimax') },
+  { value: PROVIDER_OPENCODE_GO, label: t('monitorCommon.providers.opencode_go') },
 ])
 
 function clearQuotaPlaceholder() {
@@ -632,7 +638,10 @@ function selectProvider(provider: Provider) {
   if (form.provider === provider) return
   const previousProvider = form.provider
   const clearGrokEndpoint = previousProvider === PROVIDER_GROK && form.endpoint === DEFAULT_GROK_ENDPOINT
-  const clearGrokModel = previousProvider === PROVIDER_GROK && form.primary_model === DEFAULT_GROK_MODEL
+  const clearDefaultModel =
+    (previousProvider === PROVIDER_GROK && form.primary_model === DEFAULT_GROK_MODEL) ||
+    (previousProvider === PROVIDER_MINIMAX && form.primary_model === DEFAULT_MINIMAX_MODEL) ||
+    (previousProvider === PROVIDER_OPENCODE_GO && form.primary_model === DEFAULT_OPENCODE_GO_MODEL)
   form.provider = provider
   clearAccount()
   accountSearch.value = ''
@@ -648,7 +657,12 @@ function selectProvider(provider: Provider) {
     return
   }
   if (clearGrokEndpoint) form.endpoint = ''
-  if (clearGrokModel) form.primary_model = ''
+  if (clearDefaultModel) form.primary_model = ''
+  if (provider === PROVIDER_MINIMAX && !form.primary_model.trim()) {
+    form.primary_model = DEFAULT_MINIMAX_MODEL
+  } else if (provider === PROVIDER_OPENCODE_GO && !form.primary_model.trim()) {
+    form.primary_model = DEFAULT_OPENCODE_GO_MODEL
+  }
 }
 
 // Clear api_key whenever provider changes to avoid cross-provider key mismatch.
