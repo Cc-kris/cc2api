@@ -178,7 +178,31 @@ func IsGeminiExplicitCacheAccount(account *Account) bool {
 const (
 	GeminiExplicitCacheUpstreamCredentialKey       = "explicit_cache_upstream"
 	GeminiExplicitCacheUpstreamMaxTTLCredentialKey = "explicit_cache_upstream_max_ttl_seconds"
+
+	// geminiCachedContentMaxSafeTTLSeconds 是 Go time.Duration（int64 纳秒）按整秒换算不溢出的最大秒数（9223372036）。
+	geminiCachedContentMaxSafeTTLSeconds = math.MaxInt64 / int64(time.Second)
+	geminiCachedContentMaxSafeTTL        = time.Duration(geminiCachedContentMaxSafeTTLSeconds) * time.Second
 )
+
+func clampGeminiCachedContentTTLSecondsInt(seconds int64) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	if seconds > geminiCachedContentMaxSafeTTLSeconds {
+		return geminiCachedContentMaxSafeTTL
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func clampGeminiCachedContentTTLSecondsFloat(seconds float64) time.Duration {
+	if seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return 0
+	}
+	if seconds >= float64(geminiCachedContentMaxSafeTTLSeconds) {
+		return geminiCachedContentMaxSafeTTL
+	}
+	return time.Duration(int64(seconds)) * time.Second
+}
 
 // GeminiExplicitCacheUpstreamEnabled 判断 API Key 账号是否声明其上游实现了显式缓存接口，
 // 并保证缓存只在创建它的上游账号上使用（本系统同版本网关）。
@@ -190,28 +214,39 @@ func (a *Account) GeminiExplicitCacheUpstreamEnabled() bool {
 	return enabled
 }
 
-// GeminiExplicitCacheUpstreamMaxTTL 返回上游网关允许的缓存最长有效期；0 表示未配置。
+// GeminiExplicitCacheUpstreamMaxTTL 返回上游网关允许的缓存最长有效期；0 表示未配置或非法值。
+// 超过 Go time.Duration 安全整秒上限的值会被钳制在 geminiCachedContentMaxSafeTTL，防止乘法溢出为负值。
 func (a *Account) GeminiExplicitCacheUpstreamMaxTTL() time.Duration {
 	if !a.GeminiExplicitCacheUpstreamEnabled() {
 		return 0
 	}
-	var seconds float64
 	switch v := a.Credentials[GeminiExplicitCacheUpstreamMaxTTLCredentialKey].(type) {
-	case float64:
-		seconds = v
 	case int:
-		seconds = float64(v)
+		return clampGeminiCachedContentTTLSecondsInt(int64(v))
 	case int64:
-		seconds = float64(v)
+		return clampGeminiCachedContentTTLSecondsInt(v)
+	case float64:
+		return clampGeminiCachedContentTTLSecondsFloat(v)
 	case json.Number:
-		seconds, _ = v.Float64()
+		if i, err := v.Int64(); err == nil {
+			return clampGeminiCachedContentTTLSecondsInt(i)
+		}
+		if f, err := v.Float64(); err == nil {
+			return clampGeminiCachedContentTTLSecondsFloat(f)
+		}
+		return 0
 	case string:
-		seconds, _ = strconv.ParseFloat(strings.TrimSpace(v), 64)
-	}
-	if seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		s := strings.TrimSpace(v)
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return clampGeminiCachedContentTTLSecondsInt(i)
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return clampGeminiCachedContentTTLSecondsFloat(f)
+		}
+		return 0
+	default:
 		return 0
 	}
-	return time.Duration(seconds) * time.Second
 }
 
 // geminiCachedContentAPIBase 返回 API Key 账号缓存接口的上游根地址。
@@ -498,7 +533,7 @@ func (r *GeminiCachedContentCreateRequest) TTLSeconds() int64 {
 // TTLForAccount 返回在账号上创建缓存使用的整秒有效期。账号上限小于请求有效期时：
 // 未显式指定有效期的请求按账号上限创建，显式指定的返回 false（该账号不可用）。
 func (r *GeminiCachedContentCreateRequest) TTLForAccount(account *Account) (time.Duration, bool) {
-	ttl := time.Duration(r.TTLSeconds()) * time.Second
+	ttl := clampGeminiCachedContentTTLSecondsInt(r.TTLSeconds())
 	limit := account.GeminiExplicitCacheUpstreamMaxTTL()
 	if limit <= 0 || ttl <= limit {
 		return ttl, true
@@ -741,7 +776,11 @@ func parseGeminiCachedContentExpiration(payload map[string]any, now time.Time) (
 		if ttl <= 0 {
 			return 0, errors.New("expireTime must be in the future")
 		}
-		return time.Duration(math.Ceil(ttl.Seconds())) * time.Second, nil
+		seconds := math.Ceil(ttl.Seconds())
+		if seconds > float64(geminiCachedContentMaxSafeTTLSeconds) {
+			return 0, errors.New("expireTime is too far in the future")
+		}
+		return time.Duration(int64(seconds)) * time.Second, nil
 	}
 	return 0, nil
 }
@@ -758,10 +797,10 @@ func parseGoogleDurationSeconds(raw string) (time.Duration, error) {
 	if seconds <= 0 {
 		return 0, errors.New("ttl must be positive")
 	}
-	if seconds > float64(math.MaxInt64/int64(time.Second)) {
+	if seconds > float64(geminiCachedContentMaxSafeTTLSeconds) {
 		return 0, errors.New("ttl is too large")
 	}
-	return time.Duration(math.Ceil(seconds)) * time.Second, nil
+	return time.Duration(int64(math.Ceil(seconds))) * time.Second, nil
 }
 
 // GeminiCachedContentUpstream 是上游缓存资源的元数据。
@@ -906,7 +945,7 @@ func (s *GeminiCachedContentService) Now() time.Time {
 // MaxTTL 返回单次创建或延长允许的最长有效期。
 func (s *GeminiCachedContentService) MaxTTL() time.Duration {
 	if s.cfg != nil && s.cfg.Gateway.GeminiCachedContentMaxTTLSeconds > 0 {
-		return time.Duration(s.cfg.Gateway.GeminiCachedContentMaxTTLSeconds) * time.Second
+		return clampGeminiCachedContentTTLSecondsInt(int64(s.cfg.Gateway.GeminiCachedContentMaxTTLSeconds))
 	}
 	return geminiCachedContentDefaultMaxTTL
 }
@@ -1137,7 +1176,7 @@ func (s *GeminiCachedContentService) mutationUpstreamMustHaveExpired(record *Gem
 	if maxTTL < geminiCachedContentDefaultMaxTTL {
 		maxTTL = geminiCachedContentDefaultMaxTTL
 	}
-	return s.now().After(record.ExpireTime.Add(maxTTL + geminiCachedContentMutationAbandonGrace))
+	return s.now().After(record.ExpireTime.Add(maxTTL).Add(geminiCachedContentMutationAbandonGrace))
 }
 
 func (s *GeminiCachedContentService) Forget(ctx context.Context, record *GeminiCachedContent) error {

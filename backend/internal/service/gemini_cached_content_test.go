@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -534,6 +535,95 @@ func TestGeminiExplicitCacheUpstreamTTL(t *testing.T) {
 	ttl, ok = explicit.TTLForAccount(official)
 	require.True(t, ok)
 	require.Equal(t, time.Hour, ttl)
+}
+
+func TestGeminiExplicitCacheUpstreamMaxTTLOverflowSafety(t *testing.T) {
+	const maxSafeSec int64 = math.MaxInt64 / int64(time.Second) // 9223372036
+	maxSafeTTL := time.Duration(maxSafeSec) * time.Second
+	require.Equal(t, int64(9223372036), maxSafeSec)
+	require.Greater(t, maxSafeTTL, time.Duration(0))
+
+	newAccount := func(raw any) *Account {
+		return &Account{
+			Platform: PlatformGemini,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":                 "k",
+				"base_url":                "https://relay.example.com",
+				"explicit_cache_upstream": true,
+				"explicit_cache_upstream_max_ttl_seconds": raw,
+			},
+		}
+	}
+
+	// Safe boundary (9223372036) and overflowing values (9223372037, wrap-around, MaxInt64, huge floats/strings)
+	// must all stay positive and never overflow to negative or wrap around to a small positive duration.
+	for _, tc := range []struct {
+		name string
+		raw  any
+		want time.Duration
+	}{
+		{"boundary int64 9223372036", int64(9223372036), maxSafeTTL},
+		{"boundary int 9223372036", int(9223372036), maxSafeTTL},
+		{"boundary float64 9223372036", float64(9223372036), maxSafeTTL},
+		{"boundary json.Number 9223372036", json.Number("9223372036"), maxSafeTTL},
+		{"boundary string 9223372036", "9223372036", maxSafeTTL},
+		{"overflow int64 9223372037", int64(9223372037), maxSafeTTL},
+		{"overflow int 9223372037", int(9223372037), maxSafeTTL},
+		{"overflow float64 9223372037", float64(9223372037), maxSafeTTL},
+		{"overflow json.Number 9223372037", json.Number("9223372037"), maxSafeTTL},
+		{"overflow string 9223372037", "9223372037", maxSafeTTL},
+		{"wrap-around int64 18446744075", int64(18446744075), maxSafeTTL},
+		{"overflow MaxInt64", int64(math.MaxInt64), maxSafeTTL},
+		{"overflow float64 1e18", float64(1e18), maxSafeTTL},
+		{"overflow float64 1e300", float64(1e300), maxSafeTTL},
+		{"overflow huge json.Number", json.Number("99999999999999999999"), maxSafeTTL},
+		{"overflow huge string", "99999999999999999999", maxSafeTTL},
+		{"zero", float64(0), 0},
+		{"negative float64", float64(-60), 0},
+		{"negative int64", int64(-9223372037), 0},
+		{"NaN float64", math.NaN(), 0},
+		{"+Inf float64", math.Inf(1), 0},
+		{"-Inf float64", math.Inf(-1), 0},
+		{"NaN string", "NaN", 0},
+		{"+Inf string", "+Inf", 0},
+		{"-Inf string", "-Inf", 0},
+		{"float64 overflow string", "1e999", 0},
+		{"non-numeric string", "abc", 0},
+		{"empty string", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newAccount(tc.raw).GeminiExplicitCacheUpstreamMaxTTL()
+			require.GreaterOrEqual(t, got, time.Duration(0), "duration must never be negative")
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	// MaxTTL and MaxTTLForAccount must also clamp safely without negative overflow.
+	svcDefault := NewGeminiCachedContentService(newGeminiCachedContentRepoStub(), nil, &config.Config{})
+	require.Equal(t, 24*time.Hour, svcDefault.MaxTTLForAccount(newAccount(int64(9223372036))))
+	require.Equal(t, 24*time.Hour, svcDefault.MaxTTLForAccount(newAccount(int64(9223372037))))
+
+	for _, globalSec := range []int{9223372036, 9223372037, math.MaxInt} {
+		svcLarge := NewGeminiCachedContentService(newGeminiCachedContentRepoStub(), nil, &config.Config{
+			Gateway: config.GatewayConfig{GeminiCachedContentMaxTTLSeconds: globalSec},
+		})
+		require.Equal(t, maxSafeTTL, svcLarge.MaxTTL())
+		require.Equal(t, maxSafeTTL, svcLarge.MaxTTLForAccount(newAccount(int64(9223372037))))
+		require.Equal(t, 30*time.Minute, svcLarge.MaxTTLForAccount(newAccount(int64(1800))))
+	}
+
+	// TTLForAccount must not fail or treat an overflowing upstream cap as negative.
+	now := time.Date(2026, 10, 9, 8, 0, 0, 0, time.UTC)
+	req, err := ParseGeminiCachedContentCreateRequest([]byte(`{"model":"gemini-3.8-flash","ttl":"3600s"}`), now, 24*time.Hour)
+	require.NoError(t, err)
+	ttl, ok := req.TTLForAccount(newAccount(int64(9223372037)))
+	require.True(t, ok)
+	require.Equal(t, time.Hour, ttl)
+
+	// Far-future expireTime must be rejected rather than overflowing time.Duration to negative.
+	_, err = ParseGeminiCachedContentCreateRequest([]byte(`{"model":"gemini-3.8-flash","expireTime":"2400-01-01T00:00:00Z"}`), now, maxSafeTTL)
+	require.Error(t, err)
 }
 
 func TestGeminiCachedContentCreateUpstreamGateway(t *testing.T) {
