@@ -5,13 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/shopspring/decimal"
 )
 
@@ -555,9 +554,8 @@ func (s *AccountService) TestCredentials(ctx context.Context, id int64) error {
 			return errors.New("typesafe api key is missing")
 		}
 		baseURL := account.GetTypeSafeBaseURL()
-		parsed, err := url.Parse(baseURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
-			return fmt.Errorf("invalid typesafe base_url: %q", baseURL)
+		if _, err := urlvalidator.ValidateURLFormat(baseURL, true); err != nil {
+			return fmt.Errorf("invalid typesafe base_url: %w", err)
 		}
 		return nil
 	case PlatformGemini:

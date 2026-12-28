@@ -153,8 +153,10 @@ func TestExtractSystemOneTextsDeterministicKeyOrder(t *testing.T) {
 		"model": "jev-latest"
 	}`)
 
-	gotA := ExtractSystemOneTextsFromJSON(bodyA)
-	gotB := ExtractSystemOneTextsFromJSON(bodyB)
+	gotA, err := ExtractSystemOneTextsFromJSON(bodyA)
+	require.NoError(t, err)
+	gotB, err := ExtractSystemOneTextsFromJSON(bodyB)
+	require.NoError(t, err)
 	require.Equal(t, gotA, gotB)
 	require.Equal(t, []string{
 		"q_alpha", "level-0", "a", "ha", "b", "hb",
@@ -166,4 +168,27 @@ func TestExtractSystemOneTextsDeterministicKeyOrder(t *testing.T) {
 	require.NotContains(t, gotA, "noul")
 	require.NotContains(t, gotA, "score")
 	require.NotContains(t, gotA, "jev-latest")
+}
+
+func TestExtractSystemOneTextsFromJSONLargeNumberAndErrors(t *testing.T) {
+	// 1e400 overflows float64 but is syntactically valid JSON accepted by ValidateSystemOneRequest.
+	largeNumBody := []byte(`{"model":"jev-latest","state":{"big":1e400,"payload":"must audit this"},"questions":{"q":{"type":"noul","instructions":"check"}}}`)
+	model, err := ValidateSystemOneRequest(largeNumBody)
+	require.NoError(t, err)
+	require.Equal(t, JevLatestModel, model)
+
+	texts, err := ExtractSystemOneTextsFromJSON(largeNumBody)
+	require.NoError(t, err)
+	require.Equal(t, []string{"q", "check", "big", "payload", "must audit this"}, texts)
+
+	// Valid JSON containing no client text returns empty slice with nil error.
+	noText, err := ExtractSystemOneTextsFromJSON([]byte(`{"model":"jev-latest","state":[1,2,1e400],"questions":{}}`))
+	require.NoError(t, err)
+	require.Empty(t, noText)
+
+	// Malformed or trailing-token JSON must return an explicit decode error.
+	for _, invalid := range []string{"", "   ", "{", `{"state":"ok"} trailing`} {
+		_, err := ExtractSystemOneTextsFromJSON([]byte(invalid))
+		require.Error(t, err, invalid)
+	}
 }

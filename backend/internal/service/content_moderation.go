@@ -939,7 +939,10 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 	}
 	if cfg.Mode == ContentModerationModePreBlock {
 		if cfg.KeywordBlockingMode != ContentModerationKeywordModeAPIOnly && len(cfg.BlockedKeywords) > 0 {
-			keywordText := extractContentModerationKeywordText(input.Protocol, input.Body)
+			keywordText, kwErr := extractContentModerationKeywordTextE(input.Protocol, input.Body)
+			if kwErr != nil {
+				return s.handleModerationExtractError(ctx, input, cfg, kwErr)
+			}
 			if keyword, hit := runtimeSnapshot.matchBlockedKeyword(keywordText); hit {
 				slog.Info("content_moderation.keyword_block",
 					"user_id", input.UserID,
@@ -968,6 +971,9 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			}
 		}
 		if cfg.KeywordBlockingMode == ContentModerationKeywordModeKeywordOnly {
+			if _, kwErr := extractContentModerationKeywordTextE(input.Protocol, input.Body); kwErr != nil {
+				return s.handleModerationExtractError(ctx, input, cfg, kwErr)
+			}
 			slog.Info("content_moderation.skip_api_keyword_only",
 				"user_id", input.UserID,
 				"api_key_id", input.APIKeyID,
@@ -977,7 +983,10 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			return allow, nil
 		}
 	}
-	content := ExtractContentModerationInput(input.Protocol, input.Body)
+	content, extractErr := ExtractContentModerationInputE(input.Protocol, input.Body)
+	if extractErr != nil {
+		return s.handleModerationExtractError(ctx, input, cfg, extractErr)
+	}
 	if content.IsEmpty() {
 		slog.Info("content_moderation.skip_empty_input",
 			"user_id", input.UserID,
@@ -1064,29 +1073,63 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 	return s.checkSync(ctx, input, cfg, content, hashText, nil, true), nil
 }
 
+func (s *ContentModerationService) handleModerationExtractError(ctx context.Context, input ContentModerationCheckInput, cfg *ContentModerationConfig, extractErr error) (*ContentModerationDecision, error) {
+	slog.Warn("content_moderation.extract_input_failed",
+		"user_id", input.UserID,
+		"api_key_id", input.APIKeyID,
+		"group_id", contentModerationLogGroupID(input.GroupID),
+		"endpoint", input.Endpoint,
+		"protocol", input.Protocol,
+		"mode", cfg.Mode,
+		"error", extractErr)
+	if cfg.RecordNonHits {
+		log := s.buildLog(input, cfg, ContentModerationActionError, false, "", 0, nil, string(input.Body), nil, nil, extractErr.Error())
+		log.EngineMeta = moderationAttemptMeta(cfg, ContentModerationInput{})
+		_ = s.repo.CreateLog(ctx, log)
+	}
+	if cfg.Mode == ContentModerationModePreBlock && !input.riskControlLogOnly {
+		return &ContentModerationDecision{
+			Allowed:    false,
+			Blocked:    true,
+			Flagged:    false,
+			Message:    cfg.BlockMessage,
+			StatusCode: cfg.BlockStatus,
+			Action:     ContentModerationActionError,
+		}, extractErr
+	}
+	return &ContentModerationDecision{Allowed: true, Action: ContentModerationActionError}, extractErr
+}
+
 func (s *ContentModerationService) checkSync(ctx context.Context, input ContentModerationCheckInput, cfg *ContentModerationConfig, content ContentModerationInput, hashText string, queueDelay *int, allowBlock bool) *ContentModerationDecision {
 	allow := &ContentModerationDecision{Allowed: true, Action: ContentModerationActionAllow}
 	inputs := content.ModerationInputs()
 	start := time.Now()
 	var (
-		flagged         bool
-		highestCategory string
-		highestScore    float64
 		mergedScores    map[string]float64
 		engineMeta      *ContentModerationEngineMeta
-		chunkErr        error
+		chunkErrs       []string
+		failedChunks    int
+		succeededChunks int
 	)
-	for _, modInput := range inputs {
+	for idx, modInput := range inputs {
 		result, err := s.callModeration(ctx, cfg, modInput)
 		if err != nil {
-			if chunkErr == nil {
-				chunkErr = err
+			failedChunks++
+			if len(inputs) > 1 {
+				chunkErrs = append(chunkErrs, fmt.Sprintf("chunk %d/%d: %v", idx+1, len(inputs), err))
+			} else {
+				chunkErrs = append(chunkErrs, err.Error())
 			}
 			if ctx.Err() != nil {
+				if remaining := len(inputs) - (idx + 1); remaining > 0 {
+					failedChunks += remaining
+					chunkErrs = append(chunkErrs, fmt.Sprintf("%d remaining chunk(s) skipped: %v", remaining, ctx.Err()))
+				}
 				break
 			}
 			continue
 		}
+		succeededChunks++
 		if result == nil {
 			continue
 		}
@@ -1103,21 +1146,14 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 				}
 			}
 		}
-		chunkFlagged, chunkCategory, chunkScore := evaluateModerationScores(result.CategoryScores, cfg.Thresholds)
-		if chunkFlagged {
-			flagged = true
-			highestCategory = chunkCategory
-			highestScore = chunkScore
-			engineMeta = result.EngineMeta
-			break
-		}
-		if chunkScore > highestScore || (highestCategory == "" && chunkCategory != "") {
-			highestCategory = chunkCategory
-			highestScore = chunkScore
-		}
 	}
 	latency := int(time.Since(start).Milliseconds())
-	if !flagged && chunkErr != nil {
+	flagged, highestCategory, highestScore := evaluateModerationScores(mergedScores, cfg.Thresholds)
+	partialErrText := strings.Join(chunkErrs, "; ")
+	if failedChunks > 0 && succeededChunks > 0 {
+		partialErrText = fmt.Sprintf("partial moderation failure (%d/%d chunks failed): %s", failedChunks, len(inputs), partialErrText)
+	}
+	if !flagged && failedChunks > 0 {
 		slog.Warn("content_moderation.audit_api_failed",
 			"audit_engine", cfg.Engine,
 			"user_id", input.UserID,
@@ -1129,16 +1165,44 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 			"allow_block", allowBlock,
 			"queue_delay_ms", queueDelay,
 			"latency_ms", latency,
-			"error", chunkErr)
+			"total_chunks", len(inputs),
+			"succeeded_chunks", succeededChunks,
+			"failed_chunks", failedChunks,
+			"error", partialErrText)
 		if queueDelay != nil {
 			s.asyncErrors.Add(1)
 		}
 		if cfg.RecordNonHits {
-			log := s.buildLog(input, cfg, ContentModerationActionError, false, "", 0, nil, content.ExcerptText(), &latency, queueDelay, chunkErr.Error())
-			log.EngineMeta = moderationAttemptMeta(cfg, content)
+			log := s.buildLog(input, cfg, ContentModerationActionError, false, highestCategory, highestScore, mergedScores, content.ExcerptText(), &latency, queueDelay, partialErrText)
+			if engineMeta != nil {
+				log.EngineMeta = engineMeta
+			} else {
+				log.EngineMeta = moderationAttemptMeta(cfg, content)
+			}
 			_ = s.repo.CreateLog(ctx, log)
 		}
 		return allow
+	}
+
+	if failedChunks > 0 {
+		slog.Warn("content_moderation.partial_audit_failure",
+			"audit_engine", cfg.Engine,
+			"user_id", input.UserID,
+			"api_key_id", input.APIKeyID,
+			"group_id", contentModerationLogGroupID(input.GroupID),
+			"endpoint", input.Endpoint,
+			"protocol", input.Protocol,
+			"mode", cfg.Mode,
+			"allow_block", allowBlock,
+			"queue_delay_ms", queueDelay,
+			"latency_ms", latency,
+			"total_chunks", len(inputs),
+			"succeeded_chunks", succeededChunks,
+			"failed_chunks", failedChunks,
+			"error", partialErrText)
+		if queueDelay != nil {
+			s.asyncErrors.Add(1)
+		}
 	}
 
 	action := ContentModerationActionAllow
@@ -1162,9 +1226,11 @@ func (s *ContentModerationService) checkSync(ctx context.Context, input ContentM
 		"highest_category", highestCategory,
 		"highest_score", highestScore,
 		"latency_ms", latency,
-		"queue_delay_ms", queueDelay)
+		"queue_delay_ms", queueDelay,
+		"total_chunks", len(inputs),
+		"failed_chunks", failedChunks)
 	if flagged || cfg.RecordNonHits {
-		log := s.buildLog(input, cfg, action, flagged, highestCategory, highestScore, mergedScores, content.ExcerptText(), &latency, queueDelay, "")
+		log := s.buildLog(input, cfg, action, flagged, highestCategory, highestScore, mergedScores, content.ExcerptText(), &latency, queueDelay, partialErrText)
 		log.EngineMeta = engineMeta
 		if flagged && !input.riskControlLogOnly && s.hashCache != nil {
 			if err := s.hashCache.RecordFlaggedInputHash(ctx, hashText); err != nil {

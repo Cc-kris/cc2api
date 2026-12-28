@@ -243,30 +243,36 @@ func isServableTypeSafeAccount(acc *Account) bool {
 	return acc != nil && acc.IsTypeSafe() && acc.Type == AccountTypeAPIKey && acc.IsSchedulable()
 }
 
+// maxSystemOneStorageTokensPerField caps each persisted System One token column
+// to math.MaxInt32/4 (536,870,911) so that the intra-row sum of all four INT4
+// token columns (input + output + cache_creation + cache_read) stays <=
+// 2,147,483,644 (< math.MaxInt32) and cannot overflow PostgreSQL INT4 sums.
+const maxSystemOneStorageTokensPerField = math.MaxInt32 / 4
+
 // clampSystemOneUsageTokensForStorage keeps billing and usage_logs persistence
 // strictly consistent when an upstream System One response reports tokens above
-// PostgreSQL INT4 (math.MaxInt32) while preserving pkg/typesafe's 1<<40 decoder
-// contract.
+// the safe PostgreSQL INT4 per-field cap while preserving pkg/typesafe's 1<<40
+// decoder contract.
 func clampSystemOneUsageTokensForStorage(account *Account, requestID string, usage *ClaudeUsage) {
 	if usage == nil {
 		return
 	}
 	rawIn, rawOut := usage.InputTokens, usage.OutputTokens
+	rawCacheCreate, rawCacheRead := usage.CacheCreationInputTokens, usage.CacheReadInputTokens
 	clamped := false
-	if usage.InputTokens < 0 {
-		usage.InputTokens = 0
-		clamped = true
-	} else if usage.InputTokens > math.MaxInt32 {
-		usage.InputTokens = math.MaxInt32
-		clamped = true
+	clampField := func(v *int) {
+		if *v < 0 {
+			*v = 0
+			clamped = true
+		} else if *v > maxSystemOneStorageTokensPerField {
+			*v = maxSystemOneStorageTokensPerField
+			clamped = true
+		}
 	}
-	if usage.OutputTokens < 0 {
-		usage.OutputTokens = 0
-		clamped = true
-	} else if usage.OutputTokens > math.MaxInt32 {
-		usage.OutputTokens = math.MaxInt32
-		clamped = true
-	}
+	clampField(&usage.InputTokens)
+	clampField(&usage.OutputTokens)
+	clampField(&usage.CacheCreationInputTokens)
+	clampField(&usage.CacheReadInputTokens)
 	if !clamped {
 		return
 	}
@@ -279,8 +285,12 @@ func clampSystemOneUsageTokensForStorage(account *Account, requestID string, usa
 		zap.String("request_id", requestID),
 		zap.Int("raw_input_tokens", rawIn),
 		zap.Int("raw_output_tokens", rawOut),
+		zap.Int("raw_cache_creation_tokens", rawCacheCreate),
+		zap.Int("raw_cache_read_tokens", rawCacheRead),
 		zap.Int("clamped_input_tokens", usage.InputTokens),
 		zap.Int("clamped_output_tokens", usage.OutputTokens),
-		zap.Int("int32_max", math.MaxInt32),
+		zap.Int("clamped_cache_creation_tokens", usage.CacheCreationInputTokens),
+		zap.Int("clamped_cache_read_tokens", usage.CacheReadInputTokens),
+		zap.Int("storage_field_max", maxSystemOneStorageTokensPerField),
 	)
 }

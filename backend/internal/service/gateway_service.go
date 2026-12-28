@@ -11454,8 +11454,12 @@ func (s *GatewayService) HasSchedulableOAuthAccount(ctx context.Context, groupID
 }
 
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	// TypeSafe model visibility depends on live servable account availability, so
+	// skip modelsListCache reads/writes to prevent 15s stale listings after account
+	// disabling, expiration, or rate limiting.
+	useCache := platform != PlatformTypeSafe
 	cacheKey := modelsListCacheKey(groupID, platform)
-	if s.modelsListCache != nil {
+	if useCache && s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if models, ok := cached.([]string); ok {
 				modelsListCacheHitTotal.Add(1)
@@ -11463,7 +11467,9 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 			}
 		}
 	}
-	modelsListCacheMissTotal.Add(1)
+	if useCache {
+		modelsListCacheMissTotal.Add(1)
+	}
 
 	var accounts []Account
 	var err error
@@ -11550,12 +11556,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	// platforms, or jev-latest for TypeSafe once a servable account is confirmed.
 	if !hasAnyMapping {
 		if platform == PlatformTypeSafe {
-			models := []string{typesafe.JevLatestModel}
-			if s.modelsListCache != nil {
-				s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
-				modelsListCacheStoreTotal.Add(1)
-			}
-			return models
+			return []string{typesafe.JevLatestModel}
 		}
 		if s.modelsListCache != nil {
 			s.modelsListCache.Set(cacheKey, []string(nil), s.modelsListCacheTTL)
@@ -11579,7 +11580,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 		}
 	}
 
-	if s.modelsListCache != nil {
+	if useCache && s.modelsListCache != nil {
 		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
 		modelsListCacheStoreTotal.Add(1)
 	}

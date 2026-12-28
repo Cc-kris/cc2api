@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 )
@@ -316,17 +317,35 @@ func ExtractSystemOneTexts(document any) []string {
 	return texts
 }
 
-// ExtractSystemOneTextsFromJSON decodes raw JSON and extracts every
-// client-controlled System One text in deterministic sorted-key order.
-func ExtractSystemOneTextsFromJSON(body []byte) []string {
-	if len(body) == 0 {
-		return nil
+// DecodeSystemOneJSON decodes raw System One JSON with UseNumber so arbitrarily
+// large valid JSON numbers (such as 1e400) match the wire validator's acceptance
+// boundary instead of failing float64 conversion.
+func DecodeSystemOneJSON(body []byte) (any, error) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, errors.New("empty JSON body")
 	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	var document any
-	if err := json.Unmarshal(body, &document); err != nil {
-		return nil
+	if err := dec.Decode(&document); err != nil {
+		return nil, err
 	}
-	return ExtractSystemOneTexts(document)
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON data")
+	}
+	return document, nil
+}
+
+// ExtractSystemOneTextsFromJSON decodes raw JSON using UseNumber and extracts
+// every client-controlled System One text in deterministic sorted-key order.
+// Callers must distinguish decode failures from valid JSON with no text.
+func ExtractSystemOneTextsFromJSON(body []byte) ([]string, error) {
+	document, err := DecodeSystemOneJSON(body)
+	if err != nil {
+		return nil, err
+	}
+	return ExtractSystemOneTexts(document), nil
 }
 
 func appendSystemOneTexts(texts []string, value any) []string {

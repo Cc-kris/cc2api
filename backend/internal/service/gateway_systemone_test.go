@@ -436,7 +436,8 @@ func TestForwardSystemOneClampsExcessiveTokenCountsToInt32(t *testing.T) {
 	require.Equal(t, 1<<40, decoded.Usage.InputTokens)
 	require.Equal(t, 1<<40, decoded.Usage.OutputTokens)
 
-	// Gateway forwarding clamps excessive counts to PostgreSQL INT4 max before billing/persistence.
+	// Gateway forwarding clamps excessive counts to math.MaxInt32/4 so all 4 INT4 columns
+	// sum strictly below math.MaxInt32 without intra-row PostgreSQL INT4 overflow.
 	upstream := &systemOneHTTPUpstream{do: func(*http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -447,8 +448,9 @@ func TestForwardSystemOneClampsExcessiveTokenCountsToInt32(t *testing.T) {
 	account := &Account{ID: 28, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "http://typesafe.test", "api_key": "ts-secret"}}
 	result, err := newSystemOneTestService(upstream).ForwardSystemOne(context.Background(), newSystemOneTestContext(), account, []byte(`{}`))
 	require.NoError(t, err)
-	require.Equal(t, math.MaxInt32, result.Usage.InputTokens)
-	require.Equal(t, math.MaxInt32, result.Usage.OutputTokens)
+	require.Equal(t, maxSystemOneStorageTokensPerField, result.Usage.InputTokens)
+	require.Equal(t, maxSystemOneStorageTokensPerField, result.Usage.OutputTokens)
+	require.LessOrEqual(t, int64(result.Usage.InputTokens)+int64(result.Usage.OutputTokens)+int64(result.Usage.CacheCreationInputTokens)+int64(result.Usage.CacheReadInputTokens), int64(math.MaxInt32))
 }
 
 type testCredentialsAccountRepoStub struct {
@@ -466,12 +468,16 @@ func (r *testCredentialsAccountRepoStub) GetByID(_ context.Context, id int64) (*
 
 func TestAccountServiceTestCredentials_TypeSafe(t *testing.T) {
 	repo := &testCredentialsAccountRepoStub{byID: map[int64]*Account{
-		1: {ID: 1, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{}},
-		2: {ID: 2, Platform: PlatformTypeSafe, Type: AccountTypeOAuth, Credentials: map[string]any{"api_key": "ts-key"}},
-		3: {ID: 3, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "ftp://api.typesafe.ai"}},
-		4: {ID: 4, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "://bad-url"}},
-		5: {ID: 5, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key"}},
-		6: {ID: 6, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "https://proxy.example/v1"}},
+		1:  {ID: 1, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{}},
+		2:  {ID: 2, Platform: PlatformTypeSafe, Type: AccountTypeOAuth, Credentials: map[string]any{"api_key": "ts-key"}},
+		3:  {ID: 3, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "ftp://api.typesafe.ai"}},
+		4:  {ID: 4, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "://bad-url"}},
+		5:  {ID: 5, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key"}},
+		6:  {ID: 6, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "https://proxy.example/v1"}},
+		7:  {ID: 7, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "https://:8080"}},
+		8:  {ID: 8, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "https://api.typesafe.ai:99999"}},
+		9:  {ID: 9, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "https://api.typesafe.ai:0"}},
+		10: {ID: 10, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "ts-key", "base_url": "http://127.0.0.1:8080"}},
 	}}
 	svc := NewAccountService(repo, nil)
 
@@ -481,6 +487,10 @@ func TestAccountServiceTestCredentials_TypeSafe(t *testing.T) {
 	require.ErrorContains(t, svc.TestCredentials(context.Background(), 4), "invalid typesafe base_url")
 	require.NoError(t, svc.TestCredentials(context.Background(), 5))
 	require.NoError(t, svc.TestCredentials(context.Background(), 6))
+	require.ErrorContains(t, svc.TestCredentials(context.Background(), 7), "invalid typesafe base_url")
+	require.ErrorContains(t, svc.TestCredentials(context.Background(), 8), "invalid typesafe base_url")
+	require.ErrorContains(t, svc.TestCredentials(context.Background(), 9), "invalid typesafe base_url")
+	require.NoError(t, svc.TestCredentials(context.Background(), 10))
 }
 
 func TestChannelMonitorRejectsTypeSafeProvider(t *testing.T) {

@@ -500,3 +500,15 @@ func TestPromptSnapshotAndModerationShareKeyOrderInvariantSystemOneExtraction(t 
 	require.Equal(t, snapA.PromptHash, snapB.PromptHash)
 	require.Equal(t, snapA.ScanText, snapB.ScanText)
 }
+
+func TestPromptSnapshotTypeSafeSystemOneAcceptsLargeJSONNumbers(t *testing.T) {
+	body := []byte(`{"model":"jev-latest","state":{"big":1e400,"secret":"SENSITIVE_LARGE_NUM_TEXT"},"questions":{"q":{"type":"noul","instructions":"audit"}}}`)
+	mod, err := service.ExtractContentModerationInputE(service.ContentModerationProtocolTypeSafeSystemOne, body)
+	require.NoError(t, err)
+	require.Contains(t, mod.Text, "SENSITIVE_LARGE_NUM_TEXT")
+
+	snap, err := ExtractPromptSnapshot(Request{Protocol: "typesafe_systemone", Body: body})
+	require.NoError(t, err)
+	require.Contains(t, snap.ScanText, "SENSITIVE_LARGE_NUM_TEXT")
+	require.NotEmpty(t, snap.PromptHash)
+}

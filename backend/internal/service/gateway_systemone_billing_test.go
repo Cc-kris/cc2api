@@ -160,7 +160,7 @@ func TestTypeSafeRecordUsage_DefaultAndPerRequestBillingWritesFinanceFields(t *t
 		require.InDelta(t, 0.042, usageRepo.lastLog.TotalCost, 1e-12)
 	})
 
-	t.Run("1<<40 tokens are clamped to math.MaxInt32 consistently for billing and usage_logs", func(t *testing.T) {
+	t.Run("1<<40 tokens are clamped to math.MaxInt32/4 consistently for billing and intra-row INT4-safe usage_logs", func(t *testing.T) {
 		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 		svc := newGatewayRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
 
@@ -171,8 +171,13 @@ func TestTypeSafeRecordUsage_DefaultAndPerRequestBillingWritesFinanceFields(t *t
 			Result: &ForwardResult{
 				RequestID: "req-ts-huge-tokens",
 				Model:     typesafe.JevLatestModel,
-				Usage:     ClaudeUsage{InputTokens: 1 << 40, OutputTokens: 1 << 40},
-				Duration:  40 * time.Millisecond,
+				Usage: ClaudeUsage{
+					InputTokens:              1 << 40,
+					OutputTokens:             1 << 40,
+					CacheCreationInputTokens: 1 << 40,
+					CacheReadInputTokens:     1 << 40,
+				},
+				Duration: 40 * time.Millisecond,
 			},
 			APIKey:           &APIKey{ID: 504, GroupID: &groupID, Group: group},
 			User:             &User{ID: 604},
@@ -184,11 +189,20 @@ func TestTypeSafeRecordUsage_DefaultAndPerRequestBillingWritesFinanceFields(t *t
 		require.NoError(t, err)
 		require.Equal(t, 1, usageRepo.calls)
 		require.NotNil(t, usageRepo.lastLog)
-		require.Equal(t, math.MaxInt32, usageRepo.lastLog.InputTokens)
-		require.Equal(t, math.MaxInt32, usageRepo.lastLog.OutputTokens)
+		require.Equal(t, maxSystemOneStorageTokensPerField, usageRepo.lastLog.InputTokens)
+		require.Equal(t, maxSystemOneStorageTokensPerField, usageRepo.lastLog.OutputTokens)
+		require.Equal(t, maxSystemOneStorageTokensPerField, usageRepo.lastLog.CacheCreationTokens)
+		require.Equal(t, maxSystemOneStorageTokensPerField, usageRepo.lastLog.CacheReadTokens)
 
-		// Cost must match the exact math.MaxInt32 clamped usage so billing and persisted rows never diverge.
-		expectedCost := float64(math.MaxInt32) * 0.042 / 1_000_000.0
+		// All four INT4 token columns combined must remain strictly <= math.MaxInt32.
+		rowSum := int64(usageRepo.lastLog.InputTokens) +
+			int64(usageRepo.lastLog.OutputTokens) +
+			int64(usageRepo.lastLog.CacheCreationTokens) +
+			int64(usageRepo.lastLog.CacheReadTokens)
+		require.LessOrEqual(t, rowSum, int64(math.MaxInt32))
+
+		// Cost must match the exact clamped usage so billing and persisted rows never diverge.
+		expectedCost := float64(maxSystemOneStorageTokensPerField) * 0.042 / 1_000_000.0
 		require.InDelta(t, expectedCost, usageRepo.lastLog.TotalCost, 1e-6)
 		require.InDelta(t, expectedCost, usageRepo.lastLog.ActualCost, 1e-6)
 	})

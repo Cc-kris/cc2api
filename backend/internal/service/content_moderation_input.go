@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/rand"
 	"fmt"
 	"math/big"
@@ -15,23 +16,59 @@ func ExtractContentModerationText(protocol string, body []byte) string {
 }
 
 func ExtractContentModerationInput(protocol string, body []byte) ContentModerationInput {
+	input, _ := ExtractContentModerationInputE(protocol, body)
+	return input
+}
+
+// ExtractContentModerationInputE extracts moderation input and surfaces decode
+// errors explicitly for protocols with structured JSON extraction (such as
+// TypeSafe System One), so callers never mistake invalid JSON for empty text.
+func ExtractContentModerationInputE(protocol string, body []byte) (ContentModerationInput, error) {
 	return extractContentModerationInput(protocol, body, true)
 }
 
 // Keyword checks share semantic moderation's current-user boundaries, but must
 // inspect client-supplied reminder blocks as ordinary user text.
 func extractContentModerationKeywordText(protocol string, body []byte) string {
-	return extractContentModerationInput(protocol, body, false).Text
+	text, _ := extractContentModerationKeywordTextE(protocol, body)
+	return text
+}
+
+func extractContentModerationKeywordTextE(protocol string, body []byte) (string, error) {
+	input, err := extractContentModerationInput(protocol, body, false)
+	return input.Text, err
 }
 
 type moderationTextCollector struct {
 	filterReminders bool
 }
 
-func extractContentModerationInput(protocol string, body []byte, filterReminders bool) ContentModerationInput {
+func extractContentModerationInput(protocol string, body []byte, filterReminders bool) (ContentModerationInput, error) {
 	collector := moderationTextCollector{filterReminders: filterReminders}
+	if protocol == ContentModerationProtocolTypeSafeSystemOne {
+		if len(bytes.TrimSpace(body)) == 0 {
+			return ContentModerationInput{}, nil
+		}
+		// System One carries no client-harness reminder blocks, so a literal
+		// <system-reminder> is ordinary user text and must never be skipped.
+		// Reuse the shared sorted UseNumber extractor with securityaudit so
+		// moderation text, PreHashCheckEnabled hashes, and V08 PromptHash stay
+		// invariant to JSON key order and large valid JSON numbers.
+		parts, err := typesafe.ExtractSystemOneTextsFromJSON(body)
+		if err != nil {
+			return ContentModerationInput{}, fmt.Errorf("decode typesafe systemone moderation input: %w", err)
+		}
+		out := ContentModerationInput{
+			Text:             normalizeContentModerationText(strings.Join(parts, "\n")),
+			preserveFullText: true,
+		}
+		if filterReminders {
+			out.Normalize()
+		}
+		return out, nil
+	}
 	if len(body) == 0 || !gjson.ValidBytes(body) {
-		return ContentModerationInput{}
+		return ContentModerationInput{}, nil
 	}
 	var parts []string
 	var images []string
@@ -54,26 +91,19 @@ func extractContentModerationInput(protocol string, body []byte, filterReminders
 	case ContentModerationProtocolOpenAIImages:
 		collector.addModerationText(&parts, gjson.GetBytes(body, "prompt").String())
 		collector.collectContentValue(gjson.GetBytes(body, "images"), &parts, &images)
-	case ContentModerationProtocolTypeSafeSystemOne:
-		// System One carries no client-harness reminder blocks, so a literal
-		// <system-reminder> is ordinary user text and must never be skipped.
-		// Reuse the shared sorted extractor with securityaudit so moderation text,
-		// PreHashCheckEnabled hashes, and V08 PromptHash stay invariant to JSON key order.
-		parts = append(parts, typesafe.ExtractSystemOneTextsFromJSON(body)...)
 	default:
 		collector.collectLastResponsesInput(gjson.GetBytes(body, "input"), &parts, &images)
 		collector.collectLastRoleMessage(gjson.GetBytes(body, "messages"), "user", &parts, &images)
 		collector.collectLastGeminiContent(gjson.GetBytes(body, "contents"), &parts, &images)
 	}
 	out := ContentModerationInput{
-		Text:             normalizeContentModerationText(strings.Join(parts, "\n")),
-		Images:           normalizeModerationImages(images),
-		preserveFullText: protocol == ContentModerationProtocolTypeSafeSystemOne,
+		Text:   normalizeContentModerationText(strings.Join(parts, "\n")),
+		Images: normalizeModerationImages(images),
 	}
 	if filterReminders {
 		out.Normalize()
 	}
-	return out
+	return out, nil
 }
 
 func (collector moderationTextCollector) collectLastRoleMessage(messages gjson.Result, role string, parts *[]string, images *[]string) {

@@ -1,10 +1,12 @@
 package securityaudit
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"sort"
 	"strings"
@@ -43,8 +45,14 @@ func ExtractBlockingPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnap
 }
 
 func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, error) {
+	dec := json.NewDecoder(bytes.NewReader(req.Body))
+	dec.UseNumber()
 	var document any
-	if err := json.Unmarshal(req.Body, &document); err != nil {
+	if err := dec.Decode(&document); err != nil {
+		return PromptSnapshot{}, errors.New("prompt audit request JSON is invalid")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return PromptSnapshot{}, errors.New("prompt audit request JSON is invalid")
 	}
 	extracted := extractProtocolSegments(req.Protocol, document)
