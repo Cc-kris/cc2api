@@ -70,6 +70,18 @@ type SettingRepository interface {
 	Delete(ctx context.Context, key string) error
 }
 
+// TransactionalSettingWriter is an optional extension for SettingRepository implementations
+// that can run a read-validate-write settings batch inside a single database transaction
+// protected by an exclusive advisory lock on PostgreSQL.
+type TransactionalSettingWriter interface {
+	RunSettingsUpdateTx(
+		ctx context.Context,
+		lockKey string,
+		keys []string,
+		fn func(stored map[string]string) (map[string]string, error),
+	) error
+}
+
 // cachedVersionBounds 缓存 Claude Code 版本号上下限（进程内缓存，60s TTL）
 type cachedVersionBounds struct {
 	min       string // 空字符串 = 不检查

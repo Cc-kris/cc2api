@@ -2595,6 +2595,19 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		},
 		ForceEmailOnThirdPartySignup: boolValueOrDefault(req.ForceEmailOnThirdPartySignup, previousAuthSourceDefaults.ForceEmailOnThirdPartySignup),
 	}
+
+	// Pre-validate payment configuration before committing general system settings
+	// so invalid payment payloads return 400 without leaving partial non-payment writes.
+	var paymentReq *service.UpdatePaymentConfigRequest
+	if h.paymentConfigService != nil && hasPaymentFields(req) {
+		r := buildPaymentConfigUpdateRequest(req)
+		if err := h.paymentConfigService.ValidateUpdatePaymentConfig(c.Request.Context(), r); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		paymentReq = &r
+	}
+
 	if err := h.settingService.UpdateSettingsWithAuthSourceDefaultsOmitting(c.Request.Context(), settings, authSourceDefaults, omitted); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -2614,38 +2627,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 
 	// Update payment configuration (integrated into system settings).
 	// Skip if no payment fields were provided (prevents accidental wipe).
-	if h.paymentConfigService != nil && hasPaymentFields(req) {
-		paymentReq := service.UpdatePaymentConfigRequest{
-			Enabled:                   req.PaymentEnabled,
-			MinAmount:                 req.PaymentMinAmount,
-			MaxAmount:                 req.PaymentMaxAmount,
-			QuickAmounts:              req.PaymentQuickAmounts,
-			CustomAmountEnabled:       req.PaymentCustomAmountEnabled,
-			DailyLimit:                req.PaymentDailyLimit,
-			OrderTimeoutMin:           req.PaymentOrderTimeoutMin,
-			MaxPendingOrders:          req.PaymentMaxPendingOrders,
-			EnabledTypes:              req.PaymentEnabledTypes,
-			BalanceDisabled:                  req.PaymentBalanceDisabled,
-			BalanceRechargeMultiplier:        req.PaymentBalanceRechargeMultiplier,
-			SubscriptionCNYConversionEnabled: req.PaymentSubscriptionCNYConversionEnabled,
-			RechargeFeeRate:                  req.PaymentRechargeFeeRate,
-			RechargeBonusTiers:               rechargeBonusTiersFromDTO(req.PaymentRechargeBonusTiers),
-			RechargeBonusMode:                req.PaymentRechargeBonusMode,
-			RechargeBonusNotice:              req.PaymentRechargeBonusNotice,
-			LoadBalanceStrategy:              req.PaymentLoadBalanceStrat,
-			ProductNamePrefix:                req.PaymentProductNamePrefix,
-			ProductNameSuffix:                req.PaymentProductNameSuffix,
-			HelpImageURL:                     req.PaymentHelpImageURL,
-			HelpText:                         req.PaymentHelpText,
-			CancelRateLimitEnabled:           req.PaymentCancelRateLimitEnabled,
-			CancelRateLimitMax:               req.PaymentCancelRateLimitMax,
-			CancelRateLimitWindow:            req.PaymentCancelRateLimitWindow,
-			CancelRateLimitUnit:              req.PaymentCancelRateLimitUnit,
-			CancelRateLimitMode:              req.PaymentCancelRateLimitMode,
-			AlipayForceQRCode:                req.PaymentAlipayForceQRCode,
-			AlipayMobilePrecreateDeepLink:    req.PaymentAlipayMobilePrecreateDeepLink,
-		}
-		if err := h.paymentConfigService.UpdatePaymentConfig(c.Request.Context(), paymentReq); err != nil {
+	if paymentReq != nil {
+		if err := h.paymentConfigService.UpdatePaymentConfig(c.Request.Context(), *paymentReq); err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
@@ -2961,6 +2944,39 @@ func mapDingTalkValidateError(err error) string {
 		return "dingtalk_app_kind_invalid"
 	default:
 		return "dingtalk_corp_config_invalid"
+	}
+}
+
+func buildPaymentConfigUpdateRequest(req UpdateSettingsRequest) service.UpdatePaymentConfigRequest {
+	return service.UpdatePaymentConfigRequest{
+		Enabled:                          req.PaymentEnabled,
+		MinAmount:                        req.PaymentMinAmount,
+		MaxAmount:                        req.PaymentMaxAmount,
+		QuickAmounts:                     req.PaymentQuickAmounts,
+		CustomAmountEnabled:              req.PaymentCustomAmountEnabled,
+		DailyLimit:                       req.PaymentDailyLimit,
+		OrderTimeoutMin:                  req.PaymentOrderTimeoutMin,
+		MaxPendingOrders:                 req.PaymentMaxPendingOrders,
+		EnabledTypes:                     req.PaymentEnabledTypes,
+		BalanceDisabled:                  req.PaymentBalanceDisabled,
+		BalanceRechargeMultiplier:        req.PaymentBalanceRechargeMultiplier,
+		SubscriptionCNYConversionEnabled: req.PaymentSubscriptionCNYConversionEnabled,
+		RechargeFeeRate:                  req.PaymentRechargeFeeRate,
+		RechargeBonusTiers:               rechargeBonusTiersFromDTO(req.PaymentRechargeBonusTiers),
+		RechargeBonusMode:                req.PaymentRechargeBonusMode,
+		RechargeBonusNotice:              req.PaymentRechargeBonusNotice,
+		LoadBalanceStrategy:              req.PaymentLoadBalanceStrat,
+		ProductNamePrefix:                req.PaymentProductNamePrefix,
+		ProductNameSuffix:                req.PaymentProductNameSuffix,
+		HelpImageURL:                     req.PaymentHelpImageURL,
+		HelpText:                         req.PaymentHelpText,
+		CancelRateLimitEnabled:           req.PaymentCancelRateLimitEnabled,
+		CancelRateLimitMax:               req.PaymentCancelRateLimitMax,
+		CancelRateLimitWindow:            req.PaymentCancelRateLimitWindow,
+		CancelRateLimitUnit:              req.PaymentCancelRateLimitUnit,
+		CancelRateLimitMode:              req.PaymentCancelRateLimitMode,
+		AlipayForceQRCode:                req.PaymentAlipayForceQRCode,
+		AlipayMobilePrecreateDeepLink:    req.PaymentAlipayMobilePrecreateDeepLink,
 	}
 }
 

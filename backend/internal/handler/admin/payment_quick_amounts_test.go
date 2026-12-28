@@ -115,3 +115,71 @@ func TestAdminPaymentConfigAndSettingsQuickAmountsUnified(t *testing.T) {
 	require.Contains(t, recOmit.Body.String(), `"payment_quick_amounts":[]`)
 	require.Contains(t, recOmit.Body.String(), `"payment_custom_amount_enabled":true`)
 }
+
+func TestAdminSettings_InvalidPaymentConfigDoesNotPersistGeneralSettings(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("invalid quick_amounts + custom_amount_enabled=false leaves site_name untouched", func(t *testing.T) {
+		repo := &settingHandlerRepoStub{values: map[string]string{
+			service.SettingKeySiteName:         "InitialSite",
+			service.SettingQuickAmounts:        "[10,50]",
+			service.SettingCustomAmountEnabled: "false",
+		}}
+		cfgSvc := service.NewPaymentConfigService(nil, repo, nil)
+		settingSvc := service.NewSettingService(repo, &config.Config{Default: config.DefaultConfig{UserConcurrency: 5}})
+		settingHandler := NewSettingHandler(settingSvc, nil, nil, nil, cfgSvc, nil, nil)
+
+		r := gin.New()
+		r.GET("/api/v1/admin/settings", settingHandler.GetSettings)
+		r.PUT("/api/v1/admin/settings", settingHandler.UpdateSettings)
+
+		body := `{"site_name":"MutatedSite","payment_quick_amounts":[],"payment_custom_amount_enabled":false}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/settings", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Body.String(), "INVALID_QUICK_AMOUNTS")
+		require.Equal(t, "InitialSite", repo.values[service.SettingKeySiteName])
+		require.Equal(t, "[10,50]", repo.values[service.SettingQuickAmounts])
+		require.Equal(t, "false", repo.values[service.SettingCustomAmountEnabled])
+
+		recGet := httptest.NewRecorder()
+		r.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings", nil))
+		require.Equal(t, http.StatusOK, recGet.Code)
+		var resp struct {
+			Code int                `json:"code"`
+			Data dto.SystemSettings `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recGet.Body.Bytes(), &resp))
+		require.Equal(t, "InitialSite", resp.Data.SiteName)
+		require.Equal(t, []float64{10, 50}, resp.Data.PaymentQuickAmounts)
+		require.False(t, resp.Data.PaymentCustomAmountEnabled)
+	})
+
+	t.Run("disabling custom_amount_enabled against stored empty quick_amounts leaves general settings untouched", func(t *testing.T) {
+		repo := &settingHandlerRepoStub{values: map[string]string{
+			service.SettingKeySiteName:         "KeepMe",
+			service.SettingQuickAmounts:        "[]",
+			service.SettingCustomAmountEnabled: "true",
+		}}
+		cfgSvc := service.NewPaymentConfigService(nil, repo, nil)
+		settingSvc := service.NewSettingService(repo, &config.Config{Default: config.DefaultConfig{UserConcurrency: 5}})
+		settingHandler := NewSettingHandler(settingSvc, nil, nil, nil, cfgSvc, nil, nil)
+
+		r := gin.New()
+		r.PUT("/api/v1/admin/settings", settingHandler.UpdateSettings)
+
+		body := `{"site_name":"ShouldNotWrite","payment_custom_amount_enabled":false}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/settings", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Contains(t, rec.Body.String(), "INVALID_QUICK_AMOUNTS")
+		require.Equal(t, "KeepMe", repo.values[service.SettingKeySiteName])
+		require.Equal(t, "true", repo.values[service.SettingCustomAmountEnabled])
+	})
+}

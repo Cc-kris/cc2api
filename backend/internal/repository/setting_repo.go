@@ -3,8 +3,10 @@ package repository
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
+	"entgo.io/ent/dialect"
 	"github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/setting"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -122,6 +124,69 @@ func (r *settingRepository) SetMultiple(ctx context.Context, settings map[string
 		OnConflictColumns(setting.FieldKey).
 		UpdateNewValues().
 		Exec(ctx)
+}
+
+// RunSettingsUpdateTx runs a read-validate-write settings update atomically inside a
+// database transaction. On PostgreSQL, it acquires a transaction-scoped advisory lock
+// before reading keys so concurrent multi-instance updates serialize cleanly.
+func (r *settingRepository) RunSettingsUpdateTx(
+	ctx context.Context,
+	lockKey string,
+	keys []string,
+	fn func(stored map[string]string) (map[string]string, error),
+) error {
+	tx, err := r.client.Tx(ctx)
+	if err != nil && !errors.Is(err, ent.ErrTxStarted) {
+		return err
+	}
+	client := r.client
+	if err == nil {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
+	}
+	if lockKey != "" && client.Driver().Dialect() == dialect.Postgres {
+		if _, err := client.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, lockKey); err != nil {
+			return err
+		}
+	}
+	stored := make(map[string]string, len(keys))
+	if len(keys) > 0 {
+		rows, err := client.Setting.Query().Where(setting.KeyIn(keys...)).All(ctx)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			stored[row.Key] = row.Value
+		}
+	}
+	updates, err := fn(stored)
+	if err != nil {
+		return err
+	}
+	if len(updates) > 0 {
+		sortedKeys := make([]string, 0, len(updates))
+		for key := range updates {
+			sortedKeys = append(sortedKeys, key)
+		}
+		sort.Strings(sortedKeys)
+
+		now := time.Now()
+		builders := make([]*ent.SettingCreate, 0, len(sortedKeys))
+		for _, key := range sortedKeys {
+			builders = append(builders, client.Setting.Create().SetKey(key).SetValue(updates[key]).SetUpdatedAt(now))
+		}
+		if err := client.Setting.
+			CreateBulk(builders...).
+			OnConflictColumns(setting.FieldKey).
+			UpdateNewValues().
+			Exec(ctx); err != nil {
+			return err
+		}
+	}
+	if tx != nil {
+		return tx.Commit()
+	}
+	return nil
 }
 
 func (r *settingRepository) GetAll(ctx context.Context) (map[string]string, error) {

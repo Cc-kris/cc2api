@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -108,20 +107,11 @@ func parseQuickAmounts(raw string) []float64 {
 	return out
 }
 
-// resolveQuickAmountsUpdate validates QuickAmounts and CustomAmountEnabled together
-// (loading stored peer setting when only one field is provided).
-// Rejects disabling custom amount while effective quick amounts is empty.
-func (s *PaymentConfigService) resolveQuickAmountsUpdate(ctx context.Context, req UpdatePaymentConfigRequest) (string, error) {
+// resolveQuickAmountsUpdateFromStored validates QuickAmounts and CustomAmountEnabled together
+// using already-fetched stored values. Rejects disabling custom amount while effective quick amounts is empty.
+func resolveQuickAmountsUpdateFromStored(req UpdatePaymentConfigRequest, stored map[string]string) (string, error) {
 	if req.QuickAmounts == nil && req.CustomAmountEnabled == nil {
 		return "", nil
-	}
-	stored := map[string]string{}
-	if (req.QuickAmounts == nil || req.CustomAmountEnabled == nil) && s != nil && s.settingRepo != nil {
-		var err error
-		stored, err = s.settingRepo.GetMultiple(ctx, []string{SettingQuickAmounts, SettingCustomAmountEnabled})
-		if err != nil {
-			return "", fmt.Errorf("get quick amount settings: %w", err)
-		}
 	}
 
 	var effectiveAmounts []float64

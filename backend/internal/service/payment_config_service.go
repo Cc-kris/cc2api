@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
@@ -46,8 +47,9 @@ const (
 
 // Default values for payment configuration settings.
 const (
-	defaultOrderTimeoutMin  = 30
-	defaultMaxPendingOrders = 3
+	defaultOrderTimeoutMin             = 30
+	defaultMaxPendingOrders            = 3
+	paymentConfigUpdateAdvisoryLockKey = "payment_config_quick_custom"
 )
 
 // PaymentConfig holds the payment system configuration.
@@ -215,6 +217,7 @@ type PaymentConfigService struct {
 	settingRepo   SettingRepository
 	encryptionKey []byte
 	onUpdate      func()
+	updateMu      sync.Mutex
 }
 
 // NewPaymentConfigService creates a new PaymentConfigService.
@@ -349,41 +352,128 @@ func (s *PaymentConfigService) getStripePublishableKey(ctx context.Context) stri
 	return cfg[payment.ConfigKeyPublishableKey]
 }
 
-// UpdatePaymentConfig updates the payment configuration settings.
+// ValidateUpdatePaymentConfig validates a payment config update against current stored
+// settings without writing any changes. Callers that persist non-payment settings first
+// (such as PUT /api/v1/admin/settings) should call this beforehand to avoid partial commits.
+func (s *PaymentConfigService) ValidateUpdatePaymentConfig(ctx context.Context, req UpdatePaymentConfigRequest) error {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	neededKeys := paymentConfigCrossValidationKeys(req)
+	stored := map[string]string{}
+	if len(neededKeys) > 0 && s != nil && s.settingRepo != nil {
+		var err error
+		stored, err = s.settingRepo.GetMultiple(ctx, neededKeys)
+		if err != nil {
+			return fmt.Errorf("get payment config settings for validation: %w", err)
+		}
+	}
+	_, err := buildPaymentConfigUpdatesFromStored(req, stored)
+	return err
+}
+
+// UpdatePaymentConfig updates the payment configuration settings atomically.
+// Paired settings (QuickAmounts + CustomAmountEnabled, RechargeBonusTiers + RechargeBonusMode)
+// are serialized both in-process via updateMu and across instances via TransactionalSettingWriter
+// (PostgreSQL pg_advisory_xact_lock inside a single DB transaction).
+func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req UpdatePaymentConfigRequest) error {
+	neededKeys := paymentConfigCrossValidationKeys(req)
+	updated := false
+
+	err := func() error {
+		s.updateMu.Lock()
+		defer s.updateMu.Unlock()
+
+		if txWriter, ok := s.settingRepo.(TransactionalSettingWriter); ok {
+			return txWriter.RunSettingsUpdateTx(ctx, paymentConfigUpdateAdvisoryLockKey, neededKeys, func(stored map[string]string) (map[string]string, error) {
+				m, err := buildPaymentConfigUpdatesFromStored(req, stored)
+				if err != nil {
+					return nil, err
+				}
+				if len(m) > 0 {
+					updated = true
+				}
+				return m, nil
+			})
+		}
+
+		stored := map[string]string{}
+		if len(neededKeys) > 0 && s.settingRepo != nil {
+			var err error
+			stored, err = s.settingRepo.GetMultiple(ctx, neededKeys)
+			if err != nil {
+				return fmt.Errorf("get payment config settings: %w", err)
+			}
+		}
+		m, err := buildPaymentConfigUpdatesFromStored(req, stored)
+		if err != nil {
+			return err
+		}
+		if len(m) == 0 {
+			return nil
+		}
+		if err := s.settingRepo.SetMultiple(ctx, m); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	}()
+	if err != nil {
+		return err
+	}
+	if updated && s.onUpdate != nil {
+		s.onUpdate()
+	}
+	return nil
+}
+
+func paymentConfigCrossValidationKeys(req UpdatePaymentConfigRequest) []string {
+	keys := make([]string, 0, 4)
+	if (req.QuickAmounts == nil) != (req.CustomAmountEnabled == nil) {
+		keys = append(keys, SettingQuickAmounts, SettingCustomAmountEnabled)
+	}
+	if (req.RechargeBonusTiers == nil) != (req.RechargeBonusMode == nil) {
+		keys = append(keys, SettingRechargeBonusTiers, SettingRechargeBonusMode)
+	}
+	return keys
+}
+
+// buildPaymentConfigUpdatesFromStored validates req against stored peer values and builds
+// the key/value map to persist.
 // NOTE: This function exceeds 30 lines because each field requires an independent
 // nil-check before serialisation — this is inherent to patch-style update patterns
 // and cannot be meaningfully decomposed without introducing unnecessary abstraction.
-func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req UpdatePaymentConfigRequest) error {
+func buildPaymentConfigUpdatesFromStored(req UpdatePaymentConfigRequest, stored map[string]string) (map[string]string, error) {
 	if req.BalanceRechargeMultiplier != nil {
 		v := *req.BalanceRechargeMultiplier
 		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-			return infraerrors.BadRequest("INVALID_BALANCE_RECHARGE_MULTIPLIER", "balance recharge multiplier must be greater than 0")
+			return nil, infraerrors.BadRequest("INVALID_BALANCE_RECHARGE_MULTIPLIER", "balance recharge multiplier must be greater than 0")
 		}
 		if balanceRechargeMultiplierHasExcessPrecision(v) {
-			return infraerrors.BadRequest("INVALID_BALANCE_RECHARGE_MULTIPLIER", "balance recharge multiplier allows at most 6 decimal places")
+			return nil, infraerrors.BadRequest("INVALID_BALANCE_RECHARGE_MULTIPLIER", "balance recharge multiplier allows at most 6 decimal places")
 		}
 	}
 	if req.RechargeFeeRate != nil {
 		v := *req.RechargeFeeRate
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
-			return infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate must be between 0 and 100")
+			return nil, infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate must be between 0 and 100")
 		}
 		// Enforce max 2 decimal places
 		if math.Round(v*100) != v*100 {
-			return infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate allows at most 2 decimal places")
+			return nil, infraerrors.BadRequest("INVALID_RECHARGE_FEE_RATE", "recharge fee rate allows at most 2 decimal places")
 		}
 	}
-	quickAmountsValue, err := s.resolveQuickAmountsUpdate(ctx, req)
+	quickAmountsValue, err := resolveQuickAmountsUpdateFromStored(req, stored)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	rechargeBonusTiersValue, rechargeBonusModeValue, err := s.resolveRechargeBonusUpdate(ctx, req)
+	rechargeBonusTiersValue, rechargeBonusModeValue, err := resolveRechargeBonusUpdateFromStored(req, stored)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if req.RechargeBonusNotice != nil {
 		if err := validateRechargeBonusNotice(*req.RechargeBonusNotice); err != nil {
-			return infraerrors.BadRequest("INVALID_RECHARGE_BONUS_NOTICE", err.Error())
+			return nil, infraerrors.BadRequest("INVALID_RECHARGE_BONUS_NOTICE", err.Error())
 		}
 	}
 	m := make(map[string]string)
@@ -483,16 +573,7 @@ func (s *PaymentConfigService) UpdatePaymentConfig(ctx context.Context, req Upda
 	if req.VisibleMethodWxpayEnabled != nil {
 		m[SettingPaymentVisibleMethodWxpayEnabled] = formatBoolOrEmpty(req.VisibleMethodWxpayEnabled)
 	}
-	if len(m) == 0 {
-		return nil
-	}
-	if err := s.settingRepo.SetMultiple(ctx, m); err != nil {
-		return err
-	}
-	if s.onUpdate != nil {
-		s.onUpdate()
-	}
-	return nil
+	return m, nil
 }
 
 const balanceRechargeMultiplierMaxDecimals = 6

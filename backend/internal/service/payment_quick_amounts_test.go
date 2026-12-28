@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
@@ -370,5 +372,237 @@ func TestValidateOrderInputAndCreateOrderQuickAmountsEnforcement(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, gotPlan)
 		require.Equal(t, plan.ID, gotPlan.ID)
+	})
+}
+
+type concurrentSettingRepoStub struct {
+	mu     sync.RWMutex
+	values map[string]string
+}
+
+func (s *concurrentSettingRepoStub) Get(context.Context, string) (*Setting, error) { return nil, nil }
+func (s *concurrentSettingRepoStub) GetValue(_ context.Context, key string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.values[key], nil
+}
+func (s *concurrentSettingRepoStub) Set(context.Context, string, string) error { return nil }
+func (s *concurrentSettingRepoStub) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	s.mu.RLock()
+	out := make(map[string]string, len(keys))
+	for _, key := range keys {
+		out[key] = s.values[key]
+	}
+	s.mu.RUnlock()
+	// Yield to maximize interleaving window if caller failed to serialize.
+	runtime.Gosched()
+	return out, nil
+}
+func (s *concurrentSettingRepoStub) SetMultiple(_ context.Context, values map[string]string) error {
+	runtime.Gosched()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.values == nil {
+		s.values = map[string]string{}
+	}
+	for key, value := range values {
+		s.values[key] = value
+	}
+	return nil
+}
+func (s *concurrentSettingRepoStub) GetAll(context.Context) (map[string]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(s.values))
+	for k, v := range s.values {
+		out[k] = v
+	}
+	return out, nil
+}
+func (s *concurrentSettingRepoStub) Delete(context.Context, string) error { return nil }
+
+type txSettingRepoStub struct {
+	concurrentSettingRepoStub
+	txMu        sync.Mutex
+	lastLockKey string
+	lastKeys    []string
+	txCalls     int
+}
+
+func (s *txSettingRepoStub) RunSettingsUpdateTx(
+	_ context.Context,
+	lockKey string,
+	keys []string,
+	fn func(stored map[string]string) (map[string]string, error),
+) error {
+	s.txMu.Lock()
+	defer s.txMu.Unlock()
+	s.txCalls++
+	s.lastLockKey = lockKey
+	s.lastKeys = append([]string(nil), keys...)
+
+	stored := make(map[string]string, len(keys))
+	s.mu.RLock()
+	for _, k := range keys {
+		stored[k] = s.values[k]
+	}
+	s.mu.RUnlock()
+
+	updates, err := fn(stored)
+	if err != nil {
+		return err
+	}
+	if len(updates) > 0 {
+		s.mu.Lock()
+		if s.values == nil {
+			s.values = map[string]string{}
+		}
+		for k, v := range updates {
+			s.values[k] = v
+		}
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+func TestUpdatePaymentConfig_ConcurrentQuickAmountsAndCustomToggleNeverCorruptsState(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("concurrent A(clear+enable) and B(disable only) never produces empty+disabled", func(t *testing.T) {
+		for round := 0; round < 40; round++ {
+			repo := &concurrentSettingRepoStub{values: map[string]string{
+				SettingQuickAmounts:        "[10,50,100,500]",
+				SettingCustomAmountEnabled: "false",
+			}}
+			svc := &PaymentConfigService{settingRepo: repo}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var errA, errB error
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				empty := []float64{}
+				enable := true
+				errA = svc.UpdatePaymentConfig(ctx, UpdatePaymentConfigRequest{
+					QuickAmounts:        &empty,
+					CustomAmountEnabled: &enable,
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				disable := false
+				errB = svc.UpdatePaymentConfig(ctx, UpdatePaymentConfigRequest{
+					CustomAmountEnabled: &disable,
+				})
+			}()
+
+			close(start)
+			wg.Wait()
+
+			require.NoError(t, errA, "round %d: A(clear+enable) must always be valid", round)
+			if errB != nil {
+				require.Equal(t, 400, infraerrors.Code(errB))
+				require.Equal(t, "INVALID_QUICK_AMOUNTS", infraerrors.Reason(errB))
+			}
+
+			cfg, err := svc.GetPaymentConfig(ctx)
+			require.NoError(t, err)
+			require.False(t, len(cfg.QuickAmounts) == 0 && !cfg.CustomAmountEnabled,
+				"round %d: illegal persisted state quick_amounts=[] && custom_amount_enabled=false", round)
+		}
+	})
+
+	t.Run("concurrent A(clear only) and B(disable only) from enabled state allows exactly one", func(t *testing.T) {
+		for round := 0; round < 40; round++ {
+			repo := &concurrentSettingRepoStub{values: map[string]string{
+				SettingQuickAmounts:        "[10,50]",
+				SettingCustomAmountEnabled: "true",
+			}}
+			svc := &PaymentConfigService{settingRepo: repo}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var errA, errB error
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				empty := []float64{}
+				errA = svc.UpdatePaymentConfig(ctx, UpdatePaymentConfigRequest{
+					QuickAmounts: &empty,
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				disable := false
+				errB = svc.UpdatePaymentConfig(ctx, UpdatePaymentConfigRequest{
+					CustomAmountEnabled: &disable,
+				})
+			}()
+
+			close(start)
+			wg.Wait()
+
+			// Exactly one must succeed and the other must fail with INVALID_QUICK_AMOUNTS.
+			require.True(t, (errA == nil) != (errB == nil),
+				"round %d: expected exactly one success, got errA=%v errB=%v", round, errA, errB)
+			if errA != nil {
+				require.Equal(t, 400, infraerrors.Code(errA))
+				require.Equal(t, "INVALID_QUICK_AMOUNTS", infraerrors.Reason(errA))
+			}
+			if errB != nil {
+				require.Equal(t, 400, infraerrors.Code(errB))
+				require.Equal(t, "INVALID_QUICK_AMOUNTS", infraerrors.Reason(errB))
+			}
+
+			cfg, err := svc.GetPaymentConfig(ctx)
+			require.NoError(t, err)
+			require.False(t, len(cfg.QuickAmounts) == 0 && !cfg.CustomAmountEnabled,
+				"round %d: illegal persisted state quick_amounts=[] && custom_amount_enabled=false", round)
+		}
+	})
+
+	t.Run("uses TransactionalSettingWriter with advisory lock key and skips onUpdate on failure", func(t *testing.T) {
+		repo := &txSettingRepoStub{
+			concurrentSettingRepoStub: concurrentSettingRepoStub{
+				values: map[string]string{
+					SettingQuickAmounts:        "[]",
+					SettingCustomAmountEnabled: "true",
+				},
+			},
+		}
+		invalidations := 0
+		svc := &PaymentConfigService{
+			settingRepo: repo,
+			onUpdate:    func() { invalidations++ },
+		}
+
+		disable := false
+		err := svc.UpdatePaymentConfig(ctx, UpdatePaymentConfigRequest{
+			CustomAmountEnabled: &disable,
+		})
+		require.Error(t, err)
+		require.Equal(t, "INVALID_QUICK_AMOUNTS", infraerrors.Reason(err))
+		require.Equal(t, 1, repo.txCalls)
+		require.Equal(t, paymentConfigUpdateAdvisoryLockKey, repo.lastLockKey)
+		require.ElementsMatch(t, []string{SettingQuickAmounts, SettingCustomAmountEnabled}, repo.lastKeys)
+		require.Equal(t, 0, invalidations)
+
+		validAmounts := []float64{25, 100}
+		err = svc.UpdatePaymentConfig(ctx, UpdatePaymentConfigRequest{
+			QuickAmounts:        &validAmounts,
+			CustomAmountEnabled: &disable,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, repo.txCalls)
+		require.Equal(t, 1, invalidations)
+		require.Equal(t, "[25,100]", repo.values[SettingQuickAmounts])
+		require.Equal(t, "false", repo.values[SettingCustomAmountEnabled])
 	})
 }

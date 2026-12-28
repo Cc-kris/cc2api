@@ -174,18 +174,10 @@ func validateRechargeBonusNotice(notice string) error {
 	return nil
 }
 
-// resolveRechargeBonusUpdate 校验并归一化阶梯/模式更新。任一字段缺省时读取现值做交叉校验
-// （折扣模式下所有档位百分比必须 < 100）。返回值仅在对应请求字段非 nil 时有意义。
-func (s *PaymentConfigService) resolveRechargeBonusUpdate(ctx context.Context, req UpdatePaymentConfigRequest) (tiersValue string, modeValue string, err error) {
+// resolveRechargeBonusUpdateFromStored 校验并归一化阶梯/模式更新（基于已读取的 stored 现值）。
+func resolveRechargeBonusUpdateFromStored(req UpdatePaymentConfigRequest, stored map[string]string) (tiersValue string, modeValue string, err error) {
 	if req.RechargeBonusTiers == nil && req.RechargeBonusMode == nil {
 		return "", "", nil
-	}
-	stored := map[string]string{}
-	if (req.RechargeBonusTiers == nil || req.RechargeBonusMode == nil) && s != nil && s.settingRepo != nil {
-		stored, err = s.settingRepo.GetMultiple(ctx, []string{SettingRechargeBonusTiers, SettingRechargeBonusMode})
-		if err != nil {
-			return "", "", fmt.Errorf("get recharge bonus settings: %w", err)
-		}
 	}
 
 	var tiers []RechargeBonusTier
