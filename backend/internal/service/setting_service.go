@@ -70,6 +70,18 @@ type SettingRepository interface {
 	Delete(ctx context.Context, key string) error
 }
 
+// TransactionalSettingWriter is an optional extension for SettingRepository implementations
+// that can run a read-validate-write settings batch inside a single database transaction
+// protected by an exclusive advisory lock on PostgreSQL.
+type TransactionalSettingWriter interface {
+	RunSettingsUpdateTx(
+		ctx context.Context,
+		lockKey string,
+		keys []string,
+		fn func(stored map[string]string) (map[string]string, error),
+	) error
+}
+
 // cachedVersionBounds 缓存 Claude Code 版本号上下限（进程内缓存，60s TTL）
 type cachedVersionBounds struct {
 	min       string // 空字符串 = 不检查
@@ -2105,6 +2117,19 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaults(ctx context.Contex
 // auth-source defaults in a single write, leaving the keys in omitted at their
 // stored value.
 func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx context.Context, settings *SystemSettings, authDefaults *AuthSourceDefaultSettings, omitted OmittedSettingKeys) error {
+	return s.UpdateSettingsWithAuthSourceDefaultsAndWriterOmitting(ctx, settings, authDefaults, omitted, nil)
+}
+
+// UpdateSettingsWithAuthSourceDefaultsAndWriterOmitting validates and builds system
+// settings + auth-source defaults updates, then delegates persistence to writeFn when
+// provided (e.g., to commit paired payment settings atomically in the same lock/transaction).
+func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsAndWriterOmitting(
+	ctx context.Context,
+	settings *SystemSettings,
+	authDefaults *AuthSourceDefaultSettings,
+	omitted OmittedSettingKeys,
+	writeFn func(ctx context.Context, updates map[string]string) error,
+) error {
 	updates, err := s.buildSystemSettingsUpdates(ctx, settings)
 	if err != nil {
 		return err
@@ -2119,7 +2144,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 	}
 	omitted.dropFrom(updates)
 
-	return s.persistSystemSettings(ctx, updates, settings, omitted)
+	return s.persistSystemSettingsWithWriter(ctx, updates, settings, omitted, writeFn)
 }
 
 // refreshCachedSettingsAfterWrite keeps the in-process caches in step with the
