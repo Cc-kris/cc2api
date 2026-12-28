@@ -34,7 +34,6 @@ func TestMiniMaxAccountHelpersAndCodingPlanURLs(t *testing.T) {
 		{"default cn", "", "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains"},
 		{"explicit cn v1", "https://api.minimaxi.com/v1", "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains"},
 		{"explicit cn anthropic", "https://api.minimaxi.com/anthropic", "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains"},
-		{"explicit minimax.com v1", "https://api.minimax.com/v1", "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains"},
 		{"explicit intl v1", "https://api.minimax.io/v1", "https://api.minimax.io/v1/api/openplatform/coding_plan/remains"},
 		{"explicit intl anthropic", "https://api.minimax.io/anthropic/", "https://api.minimax.io/v1/api/openplatform/coding_plan/remains"},
 		{"explicit intl port 443", "https://api.minimax.io:443/v1", "https://api.minimax.io/v1/api/openplatform/coding_plan/remains"},
@@ -50,9 +49,11 @@ func TestMiniMaxAccountHelpersAndCodingPlanURLs(t *testing.T) {
 		})
 	}
 
-	// PayG, relays, spoofed hosts, non-HTTPS, and arbitrary paths must be rejected.
+	// PayG, non-allowlisted hosts (including api.minimax.com), relays, spoofed hosts, non-HTTPS, and arbitrary paths must be rejected.
 	require.Empty(t, (&Account{Platform: PlatformMiniMax, Type: AccountTypeAPIKey, Credentials: map[string]any{"account_mode": AccountModePayG}}).GetCodingPlanProvider())
 	for _, raw := range []string{
+		"https://api.minimax.com/v1",
+		"https://api.minimax.com/anthropic",
 		"https://relay.example.com/v1",
 		"https://api.minimaxi.com.attacker.example/v1",
 		"https://api.minimax.io.attacker.example/v1",
@@ -322,6 +323,188 @@ func TestMiniMaxNativeAnthropicForwardRewritesThinkingEnabledToAdaptive(t *testi
 	_, err = svc.forwardAnthropicViaNativeMessages(context.Background(), c2, account, disabledBody, "")
 	require.NoError(t, err)
 	require.Equal(t, "disabled", gjson.GetBytes(upstream.lastBody, "thinking.type").String())
+}
+
+func TestMiniMaxAnthropicAPIKeyPassthroughRewritesThinkingEnabledOnlyForMiniMax(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const okResp = `{"id":"msg_pt","type":"message","role":"assistant","model":"MiniMax-M3","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`
+
+	for _, tc := range []struct {
+		name          string
+		model         string
+		body          string
+		wantThinking  string
+		wantUnchanged bool
+	}{
+		{
+			name:         "minimax m3 enabled rewritten to adaptive while preserving other fields",
+			model:        "MiniMax-M3",
+			body:         `{"model":"MiniMax-M3","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":4096},"custom_passthrough_field":"keep-me","messages":[{"role":"user","content":"hi"}]}`,
+			wantThinking: "adaptive",
+		},
+		{
+			name:          "minimax m3 disabled left unchanged",
+			model:         "MiniMax-M3",
+			body:          `{"model":"MiniMax-M3","max_tokens":1024,"thinking":{"type":"disabled"},"custom_passthrough_field":"keep-me","messages":[{"role":"user","content":"hi"}]}`,
+			wantThinking:  "disabled",
+			wantUnchanged: true,
+		},
+		{
+			name:          "claude sonnet enabled left unchanged",
+			model:         "claude-sonnet-4-5",
+			body:          `{"model":"claude-sonnet-4-5","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":4096},"custom_passthrough_field":"keep-me","messages":[{"role":"user","content":"hi"}]}`,
+			wantThinking:  "enabled",
+			wantUnchanged: true,
+		},
+		{
+			name:          "deepseek v4-pro enabled left unchanged",
+			model:         "deepseek-v4-pro",
+			body:          `{"model":"deepseek-v4-pro","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":4096},"custom_passthrough_field":"keep-me","messages":[{"role":"user","content":"hi"}]}`,
+			wantThinking:  "enabled",
+			wantUnchanged: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := newAnthropicAPIKeyAccountForTest()
+			account.Credentials["base_url"] = "https://api.minimaxi.com/anthropic"
+			account.Credentials["api_key"] = "mm-passthrough-key"
+			account.Extra["anthropic_passthrough"] = true
+
+			upstream := &minimaxCaptureUpstream{response: okResp}
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.Enabled = false
+			svc := &GatewayService{cfg: cfg, httpUpstream: upstream, rateLimitService: &RateLimitService{cfg: cfg}}
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+			parsed, err := ParseGatewayRequest([]byte(tc.body), PlatformAnthropic)
+			require.NoError(t, err)
+			res, err := svc.Forward(c.Request.Context(), c, account, parsed)
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.Equal(t, tc.wantThinking, gjson.GetBytes(upstream.lastBody, "thinking.type").String())
+			require.Equal(t, "keep-me", gjson.GetBytes(upstream.lastBody, "custom_passthrough_field").String())
+			if tc.wantUnchanged {
+				require.Equal(t, tc.body, string(upstream.lastBody))
+			} else {
+				require.Equal(t, int64(4096), gjson.GetBytes(upstream.lastBody, "thinking.budget_tokens").Int())
+			}
+		})
+	}
+}
+
+func TestMiniMaxOpenAICompatPassthroughRewritesThinkingEnabledOnlyForMiniMax(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const responsesOK = `{"id":"resp_mm_pt","object":"response","status":"completed","model":"MiniMax-M3","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}`
+	const chatOK = `{"id":"chatcmpl_mm_pt","object":"chat.completion","model":"MiniMax-M3","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+
+	t.Run("forwardOpenAIPassthrough", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			model         string
+			body          string
+			wantThinking  string
+			wantUnchanged bool
+		}{
+			{
+				name:         "minimax m3 enabled rewritten to adaptive",
+				model:        "MiniMax-M3",
+				body:         `{"model":"MiniMax-M3","thinking":{"type":"enabled","budget_tokens":2048},"custom_tag":"preserve","input":"hi"}`,
+				wantThinking: "adaptive",
+			},
+			{
+				name:          "deepseek v4-pro enabled untouched",
+				model:         "deepseek-v4-pro",
+				body:          `{"model":"deepseek-v4-pro","thinking":{"type":"enabled","budget_tokens":2048},"custom_tag":"preserve","input":"hi"}`,
+				wantThinking:  "enabled",
+				wantUnchanged: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				upstream := &minimaxCaptureUpstream{response: responsesOK}
+				cfg := &config.Config{}
+				cfg.Security.URLAllowlist.Enabled = false
+				svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+				account := &Account{
+					ID:       62,
+					Platform: PlatformMiniMax,
+					Type:     AccountTypeAPIKey,
+					Credentials: map[string]any{
+						"api_key":  "mm-key",
+						"base_url": "https://api.minimaxi.com/v1",
+					},
+					Extra: map[string]any{"openai_passthrough": true},
+				}
+
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+				res, err := svc.forwardOpenAIPassthrough(context.Background(), c, account, []byte(tc.body), tc.model, nil, false, time.Now())
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.Equal(t, tc.wantThinking, gjson.GetBytes(upstream.lastBody, "thinking.type").String())
+				require.Equal(t, "preserve", gjson.GetBytes(upstream.lastBody, "custom_tag").String())
+				if tc.wantUnchanged {
+					require.Equal(t, tc.body, string(upstream.lastBody))
+				}
+			})
+		}
+	})
+
+	t.Run("forwardAsRawChatCompletions", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			body          string
+			wantThinking  string
+			wantUnchanged bool
+		}{
+			{
+				name:         "minimax m2.7 enabled rewritten to adaptive",
+				body:         `{"model":"MiniMax-M2.7","thinking":{"type":"enabled","budget_tokens":2048},"custom_tag":"preserve","messages":[{"role":"user","content":"hi"}]}`,
+				wantThinking: "adaptive",
+			},
+			{
+				name:          "glm-5.1 enabled untouched",
+				body:          `{"model":"glm-5.1","thinking":{"type":"enabled","budget_tokens":2048},"custom_tag":"preserve","messages":[{"role":"user","content":"hi"}]}`,
+				wantThinking:  "enabled",
+				wantUnchanged: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				upstream := &minimaxCaptureUpstream{response: chatOK}
+				cfg := &config.Config{}
+				cfg.Security.URLAllowlist.Enabled = false
+				svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+				account := &Account{
+					ID:       63,
+					Platform: PlatformMiniMax,
+					Type:     AccountTypeAPIKey,
+					Credentials: map[string]any{
+						"api_key":  "mm-key",
+						"base_url": "https://api.minimaxi.com/v1",
+					},
+				}
+
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+				res, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, []byte(tc.body), "")
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.Equal(t, tc.wantThinking, gjson.GetBytes(upstream.lastBody, "thinking.type").String())
+				require.Equal(t, "preserve", gjson.GetBytes(upstream.lastBody, "custom_tag").String())
+				if tc.wantUnchanged {
+					require.Equal(t, tc.body, string(upstream.lastBody))
+				}
+			})
+		}
+	})
 }
 
 type minimaxUsageLogCaptureRepo struct {

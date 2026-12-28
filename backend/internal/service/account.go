@@ -1441,7 +1441,7 @@ func (a *Account) GetCodingPlanProvider() string {
 }
 
 func isMiniMaxCodingBaseURL(baseURL string) bool {
-	parsed, ok := officialCodingURL(baseURL, "api.minimaxi.com", "api.minimax.io", "api.minimax.com")
+	parsed, ok := officialCodingURL(baseURL, "api.minimaxi.com", "api.minimax.io")
 	if !ok {
 		return false
 	}

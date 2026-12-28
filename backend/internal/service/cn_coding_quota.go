@@ -36,10 +36,10 @@ func zhipuQuotaURL(baseURL string) string {
 }
 
 // minimaxQuotaURL 根据官方推理域名选择 MiniMax Coding Plan 额度端点。
-// 国际站走 api.minimax.io，国内站（含 api.minimaxi.com / api.minimax.com）走 api.minimaxi.com。
+// 国际站走 api.minimax.io，国内站走 api.minimaxi.com（与默认出站 allowlist 严格一致）。
 // 非官方域名返回空串，避免把自定义中转 Key 发往官方额度端点。
 func minimaxQuotaURL(baseURL string) string {
-	parsed, ok := officialCodingURL(baseURL, "api.minimaxi.com", "api.minimax.io", "api.minimax.com")
+	parsed, ok := officialCodingURL(baseURL, "api.minimaxi.com", "api.minimax.io")
 	if !ok || !isMiniMaxCodingBaseURL(baseURL) {
 		return ""
 	}
